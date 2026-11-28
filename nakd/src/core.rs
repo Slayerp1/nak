@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use quinn_proto::{
-    Connection, ConnectionHandle, DatagramEvent, Dir, EcnCodepoint, Endpoint, EndpointConfig,
-    Event, ReadError, StreamEvent, StreamId, Transmit, VarInt, WriteError,
+    Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, EcnCodepoint, Endpoint,
+    EndpointConfig, Event, FinishError, ReadError, StreamEvent, StreamId, Transmit, VarInt,
+    WriteError,
 };
 use rustls::ServerConnection;
 
@@ -26,17 +27,24 @@ use nak_abi::wire::{
     validate_meta_bytes, validate_request_header,
 };
 use nak_transport::{
-    Clock, MuxEvent, ServerSessionStore, TLS_MUX_SCRATCH_SIZE, TlsMux, TlsMuxError,
-    build_server_quic_config, build_server_tls_config,
+    Clock, MuxError, MuxEvent, SERVER_SEND_WINDOW, ServerSessionStore, TLS_MUX_SCRATCH_SIZE,
+    TlsMux, TlsMuxError, build_server_quic_config, build_server_tls_config,
 };
 
 use crate::catalog::{Catalog, Route};
+use crate::limits::{
+    HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, IpKey, PeerGuard, QuicDecision, RejectionReason,
+    SharedLimits,
+};
 use crate::startup::Site;
 
 const RESPONSE_CHUNK_SIZE: usize = 64 * 1024;
+const MAX_ENDPOINT_REPLIES: usize = 512;
 const TIMER_FLOOR: Duration = Duration::from_millis(1);
 const FLIGHT1_REQUEST_SIZE: usize = size_of::<Flight1RequestHeader>();
 const REQUEST_SIZE: usize = size_of::<RequestHeader>();
+const QUIC_CRYPTO_ERROR_START: u64 = 0x0100;
+const QUIC_CRYPTO_ERROR_END: u64 = 0x01FF;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct TcpId(pub(crate) usize);
@@ -55,12 +63,13 @@ pub(crate) enum TcpState {
     Closed,
 }
 
-/// Shared endpoint, QUIC, and TLS configurations across server I/O threads (reset key, token log, and ticket store).
+/// Shared endpoint, QUIC, TLS, and admission state across server I/O threads (reset key, token log, tickets, and limits).
 #[derive(Clone)]
 pub(crate) struct ServerConfigs {
     pub(crate) endpoint: Arc<EndpointConfig>,
     pub(crate) quic: Arc<quinn_proto::ServerConfig>,
     pub(crate) tcp: Arc<rustls::ServerConfig>,
+    pub(crate) shared: Arc<SharedLimits>,
 }
 
 impl ServerConfigs {
@@ -75,29 +84,35 @@ impl ServerConfigs {
         .map_err(|error| format!("failed to build QUIC config: {error}"))?;
         let tcp = build_server_tls_config(site.cert_der.clone(), &site.server_seed, clock)
             .map_err(|error| format!("failed to build TLS config: {error}"))?;
+        let shared = SharedLimits::new(site.limits, site.not_after, site.startup_secs);
         Ok(Self {
             endpoint: Arc::new(EndpointConfig::default()),
             quic,
             tcp,
+            shared,
         })
     }
 }
 
 #[rustfmt::skip]
 pub(crate) struct ServerCore {
-    catalog          : Arc<Catalog>,
-    tcp_config       : Arc<rustls::ServerConfig>,
-    endpoint         : Endpoint,
-    quic             : HashMap<ConnectionHandle, QuicPeer>,
-    next_quic_gen    : u64,
+    catalog            : Arc<Catalog>,
+    tcp_config         : Arc<rustls::ServerConfig>,
+    shared             : Arc<SharedLimits>,
+    endpoint           : Endpoint,
+    quic               : HashMap<ConnectionHandle, QuicPeer>,
+    next_quic_gen      : u64,
     /// Active QUIC connections with pending transmits, rotated one batch per `poll_transmit` call for fairness.
-    ready_quic       : VecDeque<(ConnectionHandle, u64)>,
-    tcp              : HashMap<TcpId, TcpPeer>,
-    next_tcp_id      : usize,
-    ready_tcp        : VecDeque<TcpId>,
-    timers           : BTreeSet<(Instant, TimerTarget)>,
-    endpoint_replies : VecDeque<(Transmit, Vec<u8>)>,
-    scratch          : Box<[u8]>,
+    ready_quic         : VecDeque<(ConnectionHandle, u64)>,
+    paused_quic        : VecDeque<(ConnectionHandle, u64)>,
+    tcp                : HashMap<TcpId, TcpPeer>,
+    next_tcp_id        : usize,
+    ready_tcp          : VecDeque<TcpId>,
+    paused_tcp         : VecDeque<TcpId>,
+    timers             : BTreeSet<(Instant, TimerTarget)>,
+    endpoint_replies   : VecDeque<(Transmit, Vec<u8>)>,
+    next_from_endpoint : bool,
+    scratch            : Box<[u8]>,
 }
 
 impl ServerCore {
@@ -105,6 +120,7 @@ impl ServerCore {
         Self {
             catalog,
             tcp_config: configs.tcp.clone(),
+            shared: configs.shared.clone(),
             endpoint: Endpoint::new(
                 configs.endpoint.clone(),
                 Some(configs.quic.clone()),
@@ -114,13 +130,20 @@ impl ServerCore {
             quic: HashMap::new(),
             next_quic_gen: 0,
             ready_quic: VecDeque::new(),
+            paused_quic: VecDeque::new(),
             tcp: HashMap::new(),
             next_tcp_id: 0,
             ready_tcp: VecDeque::new(),
+            paused_tcp: VecDeque::new(),
             timers: BTreeSet::new(),
             endpoint_replies: VecDeque::new(),
+            next_from_endpoint: true,
             scratch: vec![0; TLS_MUX_SCRATCH_SIZE].into_boxed_slice(),
         }
+    }
+
+    pub(crate) fn shared(&self) -> &Arc<SharedLimits> {
+        &self.shared
     }
 
     pub(crate) fn handle_datagram(
@@ -137,28 +160,52 @@ impl ServerCore {
             .handle(now, remote, local_ip, ecn, data, &mut buffer)
         {
             Some(DatagramEvent::NewConnection(incoming)) => {
+                let ip_key = IpKey::from_ip(incoming.remote_address().ip());
+                let is_validated = incoming.remote_address_validated();
                 let mut reply = Vec::new();
-                match self.endpoint.accept(incoming, now, &mut reply, None) {
-                    Ok((handle, connection)) => {
-                        let generation = self.next_quic_gen;
-                        self.next_quic_gen += 1;
-                        self.quic.insert(
-                            handle,
-                            QuicPeer {
-                                connection,
-                                exchanges: HashMap::new(),
-                                generation,
-                                queued_tx: false,
-                                armed_deadline: None,
-                            },
-                        );
-                        self.drive_quic(handle, now);
-                    }
-                    Err(error) => {
-                        if let Some(transmit) = error.response {
-                            self.endpoint_replies.push_back((transmit, reply));
+                match self.shared.admit_quic(ip_key, is_validated, now) {
+                    QuicDecision::Accept(guard) => {
+                        match self.endpoint.accept(incoming, now, &mut reply, None) {
+                            Ok((handle, connection)) => {
+                                let generation = self.next_quic_gen;
+                                self.next_quic_gen += 1;
+                                self.quic.insert(
+                                    handle,
+                                    QuicPeer {
+                                        connection,
+                                        exchanges: HashMap::new(),
+                                        paused_reads: VecDeque::new(),
+                                        ip_key,
+                                        guard,
+                                        handshake_deadline: Some(now + HANDSHAKE_TIMEOUT),
+                                        generation,
+                                        queued_tx: false,
+                                        is_mem_paused: false,
+                                        armed_deadline: None,
+                                    },
+                                );
+                                self.drive_quic(handle, now);
+                            }
+                            Err(error) => {
+                                drop(guard);
+                                self.shared
+                                    .record_rejection(classify_quic_error(&error.cause), now);
+                                if let Some(transmit) = error.response {
+                                    self.push_endpoint_reply(transmit, reply);
+                                }
+                            }
                         }
                     }
+                    QuicDecision::Retry => {
+                        if let Ok(transmit) = self.endpoint.retry(incoming, &mut reply) {
+                            self.push_endpoint_reply(transmit, reply);
+                        }
+                    }
+                    QuicDecision::Refuse => {
+                        let transmit = self.endpoint.refuse(incoming, &mut reply);
+                        self.push_endpoint_reply(transmit, reply);
+                    }
+                    QuicDecision::Ignore => self.endpoint.ignore(incoming),
                 }
             }
             Some(DatagramEvent::ConnectionEvent(handle, event)) => {
@@ -168,7 +215,7 @@ impl ServerCore {
                 }
             }
             Some(DatagramEvent::Response(transmit)) => {
-                self.endpoint_replies.push_back((transmit, buffer));
+                self.push_endpoint_reply(transmit, buffer);
             }
             None => {}
         }
@@ -181,10 +228,13 @@ impl ServerCore {
         buffer: &mut Vec<u8>,
     ) -> Option<Transmit> {
         buffer.clear();
-        if let Some((transmit, bytes)) = self.endpoint_replies.pop_front() {
+        let prefer_endpoint = self.next_from_endpoint || self.ready_quic.is_empty();
+        if prefer_endpoint && let Some((transmit, bytes)) = self.endpoint_replies.pop_front() {
+            self.next_from_endpoint = false;
             buffer.extend_from_slice(&bytes);
             return Some(transmit);
         }
+        self.next_from_endpoint = true;
         while let Some((handle, generation)) = self.ready_quic.pop_front() {
             let Some(peer) = self.quic.get_mut(&handle) else {
                 continue;
@@ -204,41 +254,52 @@ impl ServerCore {
                 return Some(transmit);
             }
         }
+        if let Some((transmit, bytes)) = self.endpoint_replies.pop_front() {
+            buffer.extend_from_slice(&bytes);
+            return Some(transmit);
+        }
         None
     }
 
-    pub(crate) fn accept_tcp(&mut self, now: Instant) -> TcpId {
+    pub(crate) fn accept_tcp(&mut self, remote: SocketAddr, now: Instant) -> Option<TcpId> {
+        let ip_key = IpKey::from_ip(remote.ip());
+        let guard = self.shared.admit_tcp(ip_key, now)?;
         let tls = ServerConnection::new(self.tcp_config.clone())
             .expect("a config built by build_server_tls_config opens a connection");
         let id = TcpId(self.next_tcp_id);
         self.next_tcp_id += 1;
         let link = TlsMux::new(tls, now);
-        let deadline = link.mux().poll_timeout();
         self.tcp.insert(
             id,
             TcpPeer {
                 link,
                 exchanges: HashMap::new(),
+                guard,
+                handshake_deadline: Some(now + HANDSHAKE_TIMEOUT),
                 queued_flush: false,
-                armed_deadline: deadline,
+                armed_deadline: None,
             },
         );
-        if let Some(at) = deadline {
-            self.timers.insert((at, TimerTarget::Tcp(id.0)));
-        }
-        id
+        self.sync_tcp_timer(id);
+        Some(id)
     }
 
     pub(crate) fn handle_tcp_bytes(&mut self, id: TcpId, bytes: &[u8], now: Instant) -> bool {
+        self.pause_tcp_credit(id);
         let Some(peer) = self.tcp.get_mut(&id) else {
             return false;
         };
         let mut events = Vec::new();
         let fed = peer.link.feed_tls(bytes, now, &mut events);
+        if peer.link.is_ready() {
+            peer.handshake_deadline = None;
+        }
         let mut has_violation = false;
         for event in events {
-            if peer.handle_event(event, &self.catalog).is_err() {
+            if peer.handle_event(event, &self.catalog, now).is_err() {
                 peer.close();
+                self.shared
+                    .record_rejection(RejectionReason::ProtocolError, now);
                 has_violation = true;
                 break;
             }
@@ -247,18 +308,36 @@ impl ServerCore {
             match fed {
                 Ok(()) => {}
                 // rustls already queued the fatal alert record, which flushes on the next poll without sending close_notify
-                Err(TlsMuxError::Tls(_)) => peer.exchanges.clear(),
+                Err(TlsMuxError::Tls(_)) => {
+                    peer.exchanges.clear();
+                    self.shared
+                        .record_rejection(RejectionReason::TlsOrAlpn, now);
+                }
+                Err(TlsMuxError::NoApplicationProtocol) => {
+                    peer.close();
+                    self.shared
+                        .record_rejection(RejectionReason::TlsOrAlpn, now);
+                }
+                Err(TlsMuxError::Mux(MuxError::Protocol(_))) => {
+                    peer.close();
+                    self.shared
+                        .record_rejection(RejectionReason::ProtocolError, now);
+                }
                 Err(_) => peer.close(),
             }
         }
+        peer.sync_memory();
         let is_open = !peer.link.is_closing();
+        self.pause_tcp_credit(id);
+        self.resume_memory_paused(now);
         self.sync_tcp_timer(id);
         self.enqueue_tcp(id);
         is_open
     }
 
-    pub(crate) fn handle_tcp_eof(&mut self, id: TcpId) {
+    pub(crate) fn handle_tcp_eof(&mut self, id: TcpId, now: Instant) {
         self.remove_tcp(id);
+        self.resume_memory_paused(now);
     }
 
     pub(crate) fn poll_ready_tcp(&mut self) -> Option<TcpId> {
@@ -276,7 +355,12 @@ impl ServerCore {
         None
     }
 
-    pub(crate) fn poll_tcp_bytes(&mut self, id: TcpId, socket: &mut dyn Write) -> TcpState {
+    pub(crate) fn poll_tcp_bytes(
+        &mut self,
+        id: TcpId,
+        socket: &mut dyn Write,
+        now: Instant,
+    ) -> TcpState {
         let Some(peer) = self.tcp.get_mut(&id) else {
             return TcpState::Closed;
         };
@@ -298,7 +382,14 @@ impl ServerCore {
         };
         if state == TcpState::Closed {
             self.remove_tcp(id);
+        } else {
+            if let Some(peer) = self.tcp.get_mut(&id) {
+                peer.sync_memory();
+            }
+            self.sync_tcp_timer(id);
+            self.pause_tcp_credit(id);
         }
+        self.resume_memory_paused(now);
         state
     }
 
@@ -320,8 +411,21 @@ impl ServerCore {
                     let handle = ConnectionHandle(index);
                     if let Some(peer) = self.quic.get_mut(&handle) {
                         peer.armed_deadline = None;
+                        if !peer.connection.is_closed() {
+                            if peer.handshake_deadline.is_some_and(|due| now >= due) {
+                                peer.close_connection(now, ERR_PROTOCOL);
+                                self.shared
+                                    .record_rejection(RejectionReason::HandshakeTimeout, now);
+                            } else if find_header_deadline(&peer.exchanges)
+                                .is_some_and(|due| now >= due)
+                            {
+                                peer.close_connection(now, ERR_PROTOCOL);
+                                self.shared
+                                    .record_rejection(RejectionReason::HeaderTimeout, now);
+                            }
+                        }
                         peer.connection.handle_timeout(now);
-                        self.drive_quic_with_floor(handle, now, floor);
+                        self.drive_quic_inner(handle, now, floor);
                     }
                 }
                 TimerTarget::Tcp(raw_id) => {
@@ -333,11 +437,23 @@ impl ServerCore {
                     if peer.link.is_closing() {
                         continue;
                     }
-                    if peer.link.mux_mut().handle_timeout(now).is_err() {
+                    let timeout_reason = if peer.handshake_deadline.is_some_and(|due| now >= due) {
+                        Some(Some(RejectionReason::HandshakeTimeout))
+                    } else if peer.find_header_deadline().is_some_and(|due| now >= due) {
+                        Some(Some(RejectionReason::HeaderTimeout))
+                    } else if peer.link.mux_mut().handle_timeout(now).is_err() {
+                        Some(None)
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = timeout_reason {
                         let was_queued = peer.queued_flush;
                         self.tcp.remove(&id);
                         if !was_queued {
                             self.ready_tcp.push_back(id);
+                        }
+                        if let Some(reason) = reason {
+                            self.shared.record_rejection(reason, now);
                         }
                     } else {
                         self.sync_tcp_timer(id);
@@ -345,29 +461,138 @@ impl ServerCore {
                 }
             }
         }
+        self.resume_memory_paused_with_floor(now, floor);
     }
 
-    fn drive_quic(&mut self, handle: ConnectionHandle, now: Instant) {
-        self.drive_quic_with_floor(handle, now, None);
+    pub(crate) fn resume_memory_paused(&mut self, now: Instant) {
+        self.resume_memory_paused_with_floor(now, None);
     }
 
-    fn drive_quic_with_floor(
+    fn resume_memory_paused_with_floor(&mut self, now: Instant, floor: Option<Instant>) {
+        while !self.paused_quic.is_empty() || !self.paused_tcp.is_empty() {
+            if self.shared.should_pause_for_memory() {
+                break;
+            }
+            if let Some((handle, generation)) = self.paused_quic.pop_front() {
+                let should_resume = match self.quic.get_mut(&handle) {
+                    Some(peer) if peer.generation == generation => {
+                        peer.is_mem_paused = false;
+                        !peer.connection.is_closed() && !peer.paused_reads.is_empty()
+                    }
+                    _ => false,
+                };
+                if should_resume {
+                    self.resume_quic_reads(handle, now, floor);
+                }
+            } else if let Some(id) = self.paused_tcp.pop_front() {
+                let needs_flush = match self.tcp.get_mut(&id) {
+                    Some(peer) if !peer.link.is_closing() => {
+                        peer.link.mux_mut().set_credit_paused(false);
+                        peer.link.mux().has_pending_write()
+                    }
+                    _ => false,
+                };
+                if needs_flush {
+                    self.enqueue_tcp(id);
+                }
+            }
+        }
+    }
+
+    fn resume_quic_reads(
         &mut self,
         handle: ConnectionHandle,
         now: Instant,
         floor: Option<Instant>,
     ) {
         loop {
+            let Some(peer) = self.quic.get(&handle) else {
+                return;
+            };
+            if peer.connection.is_closed() || peer.paused_reads.is_empty() {
+                if let Some(peer) = self.quic.get_mut(&handle)
+                    && peer.connection.is_closed()
+                {
+                    peer.paused_reads.clear();
+                }
+                break;
+            }
+            if self.shared.should_pause_for_memory() {
+                break;
+            }
             let Some(peer) = self.quic.get_mut(&handle) else {
                 return;
             };
-            while let Some(event) = peer.connection.poll() {
-                if peer.handle_event(event, &self.catalog).is_err() {
-                    peer.connection
-                        .close(now, VarInt::from_u32(ERR_PROTOCOL), Bytes::new());
-                    peer.exchanges.clear();
+            let Some(stream_id) = peer.paused_reads.pop_front() else {
+                break;
+            };
+            if let Some(exchange) = peer.exchanges.get_mut(&stream_id) {
+                exchange.is_read_paused = false;
+                if exchange.header_deadline.is_some() {
+                    exchange.header_deadline = Some(now + HEADER_TIMEOUT);
                 }
             }
+            if peer.read_stream(stream_id, &self.catalog, now).is_err() {
+                peer.close_connection(now, ERR_PROTOCOL);
+                self.shared
+                    .record_rejection(RejectionReason::ProtocolError, now);
+                break;
+            }
+            peer.sync_memory();
+        }
+        self.drive_quic_inner(handle, now, floor);
+    }
+
+    fn pause_tcp_credit(&mut self, id: TcpId) {
+        let can_pause = self
+            .tcp
+            .get(&id)
+            .is_some_and(|peer| !peer.link.is_closing() && !peer.link.mux().is_credit_paused());
+        if can_pause
+            && self.shared.should_pause_for_memory()
+            && let Some(peer) = self.tcp.get_mut(&id)
+        {
+            peer.link.mux_mut().set_credit_paused(true);
+            self.paused_tcp.push_back(id);
+        }
+    }
+
+    fn push_endpoint_reply(&mut self, transmit: Transmit, bytes: Vec<u8>) {
+        if self.endpoint_replies.len() < MAX_ENDPOINT_REPLIES {
+            self.endpoint_replies.push_back((transmit, bytes));
+        }
+    }
+
+    fn drive_quic(&mut self, handle: ConnectionHandle, now: Instant) {
+        self.drive_quic_inner(handle, now, None);
+        self.resume_memory_paused(now);
+    }
+
+    fn drive_quic_inner(&mut self, handle: ConnectionHandle, now: Instant, floor: Option<Instant>) {
+        loop {
+            let Some(peer) = self.quic.get_mut(&handle) else {
+                return;
+            };
+            while !peer.connection.is_closed() {
+                let Some(event) = peer.connection.poll() else {
+                    break;
+                };
+                if peer
+                    .handle_event(event, &self.catalog, &self.shared, now)
+                    .is_err()
+                {
+                    peer.close_connection(now, ERR_PROTOCOL);
+                    self.shared
+                        .record_rejection(RejectionReason::ProtocolError, now);
+                    break;
+                }
+            }
+            if !peer.paused_reads.is_empty() && !peer.is_mem_paused && !peer.connection.is_closed()
+            {
+                peer.is_mem_paused = true;
+                self.paused_quic.push_back((handle, peer.generation));
+            }
+            peer.sync_memory();
             let mut has_replies = false;
             while let Some(event) = peer.connection.poll_endpoint_events() {
                 let is_drained = event.is_drained();
@@ -418,10 +643,21 @@ impl ServerCore {
         let Some(peer) = self.quic.get_mut(&handle) else {
             return;
         };
-        let next = peer
+        let quinn_next = peer
             .connection
             .poll_timeout()
             .map(|at| floor.map_or(at, |min| at.max(min)));
+        let is_open = !peer.connection.is_closed();
+        let next = [
+            quinn_next,
+            is_open.then_some(peer.handshake_deadline).flatten(),
+            is_open
+                .then(|| find_header_deadline(&peer.exchanges))
+                .flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         update_timer(
             &mut self.timers,
             &mut peer.armed_deadline,
@@ -435,7 +671,16 @@ impl ServerCore {
             return;
         };
         let next = (!peer.link.is_closing())
-            .then(|| peer.link.mux().poll_timeout())
+            .then(|| {
+                [
+                    peer.link.mux().poll_timeout(),
+                    peer.handshake_deadline,
+                    peer.find_header_deadline(),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+            })
             .flatten();
         update_timer(
             &mut self.timers,
@@ -443,6 +688,35 @@ impl ServerCore {
             next,
             TimerTarget::Tcp(id.0),
         );
+    }
+}
+
+fn find_header_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<Instant> {
+    exchanges
+        .values()
+        .filter(|exchange| !exchange.is_read_paused)
+        .filter_map(|exchange| exchange.header_deadline)
+        .min()
+}
+
+fn classify_quic_error(error: &ConnectionError) -> RejectionReason {
+    match error {
+        ConnectionError::TimedOut => RejectionReason::HandshakeTimeout,
+        ConnectionError::TransportError(err)
+            if (QUIC_CRYPTO_ERROR_START..=QUIC_CRYPTO_ERROR_END).contains(&u64::from(err.code)) =>
+        {
+            RejectionReason::TlsOrAlpn
+        }
+        ConnectionError::ConnectionClosed(close)
+            if (QUIC_CRYPTO_ERROR_START..=QUIC_CRYPTO_ERROR_END)
+                .contains(&u64::from(close.error_code)) =>
+        {
+            RejectionReason::TlsOrAlpn
+        }
+        ConnectionError::TransportError(_) | ConnectionError::VersionMismatch => {
+            RejectionReason::ProtocolError
+        }
+        _ => RejectionReason::TlsOrAlpn,
     }
 }
 
@@ -469,27 +743,104 @@ struct Violation;
 
 #[rustfmt::skip]
 struct QuicPeer {
-    connection     : Connection,
-    exchanges      : HashMap<StreamId, Exchange>,
-    generation     : u64,
-    queued_tx      : bool,
-    armed_deadline : Option<Instant>,
+    connection         : Connection,
+    exchanges          : HashMap<StreamId, Exchange>,
+    paused_reads       : VecDeque<StreamId>,
+    ip_key             : IpKey,
+    guard              : PeerGuard,
+    handshake_deadline : Option<Instant>,
+    generation         : u64,
+    queued_tx          : bool,
+    is_mem_paused      : bool,
+    armed_deadline     : Option<Instant>,
 }
 
 impl QuicPeer {
-    fn handle_event(&mut self, event: Event, catalog: &Catalog) -> Result<(), Violation> {
+    fn close_connection(&mut self, now: Instant, code: u32) {
+        self.connection
+            .close(now, VarInt::from_u32(code), Bytes::new());
+        self.clear_state();
+    }
+
+    fn clear_state(&mut self) {
+        self.handshake_deadline = None;
+        self.guard.finish_handshake();
+        self.exchanges.clear();
+        self.paused_reads.clear();
+    }
+
+    fn pause_stream_read(&mut self, id: StreamId) {
+        if let Some(exchange) = self.exchanges.get_mut(&id)
+            && !exchange.is_read_paused
+        {
+            exchange.is_read_paused = true;
+            self.paused_reads.push_back(id);
+        }
+    }
+
+    fn sync_memory(&mut self) {
+        let request_bytes: usize = self
+            .exchanges
+            .values()
+            .map(|exchange| exchange.request.capacity())
+            .sum();
+        let send_bytes: usize = self
+            .exchanges
+            .values()
+            .map(|exchange| exchange.blocked_send_bytes)
+            .sum();
+        self.guard
+            .sync_memory(request_bytes + send_bytes.min(SERVER_SEND_WINDOW as usize));
+    }
+
+    fn handle_event(
+        &mut self,
+        event: Event,
+        catalog: &Catalog,
+        shared: &Arc<SharedLimits>,
+        now: Instant,
+    ) -> Result<(), Violation> {
         match event {
+            Event::Connected => {
+                self.handshake_deadline = None;
+                self.guard.finish_handshake();
+                if !self.guard.admit_ip(self.ip_key, now) {
+                    self.close_connection(now, ERR_PROTOCOL);
+                }
+            }
+            Event::ConnectionLost { reason } => {
+                if self.guard.is_handshaking() {
+                    shared.record_rejection(classify_quic_error(&reason), now);
+                }
+                self.clear_state();
+            }
             Event::Stream(StreamEvent::Opened { dir: Dir::Bi }) => {
                 while let Some(id) = self.connection.streams().accept(Dir::Bi) {
                     // @SECURITY Server connections drop 1-RTT packets during the handshake, so streams opened while
                     // handshaking arrived in 0-RTT
                     let is_early = self.connection.is_handshaking();
                     self.exchanges.insert(id, Exchange::new(is_early));
-                    self.read_stream(id, catalog)?;
+                    if shared.should_pause_for_memory() {
+                        self.pause_stream_read(id);
+                    } else {
+                        self.read_stream(id, catalog, now)?;
+                    }
                 }
             }
-            Event::Stream(StreamEvent::Readable { id }) => self.read_stream(id, catalog)?,
+            Event::Stream(StreamEvent::Readable { id }) => {
+                if shared.should_pause_for_memory() {
+                    self.pause_stream_read(id);
+                } else {
+                    self.read_stream(id, catalog, now)?;
+                }
+            }
             Event::Stream(StreamEvent::Writable { id }) => self.write_stream(id),
+            Event::Stream(StreamEvent::Finished { id }) => {
+                if let Some(exchange) = self.exchanges.get_mut(&id) {
+                    exchange.end_send();
+                }
+                forget_if_done(&mut self.exchanges, id);
+            }
             Event::Stream(StreamEvent::Stopped { id, error_code }) => {
                 let _ = self.connection.send_stream(id).reset(error_code);
                 if let Some(exchange) = self.exchanges.get_mut(&id) {
@@ -502,7 +853,12 @@ impl QuicPeer {
         Ok(())
     }
 
-    fn read_stream(&mut self, id: StreamId, catalog: &Catalog) -> Result<(), Violation> {
+    fn read_stream(
+        &mut self,
+        id: StreamId,
+        catalog: &Catalog,
+        now: Instant,
+    ) -> Result<(), Violation> {
         let Some(exchange) = self.exchanges.get_mut(&id) else {
             return Ok(());
         };
@@ -538,12 +894,17 @@ impl QuicPeer {
         }
         let _ = chunks.finalize();
         outcome?;
-        if exchange.is_recv_done && exchange.expected_len.is_none() {
-            let _ = self
-                .connection
-                .send_stream(id)
-                .reset(VarInt::from_u32(ERR_CANCELLED));
-            exchange.end_send();
+        if exchange.is_recv_done {
+            exchange.header_deadline = None;
+            if exchange.expected_len.is_none() {
+                let _ = self
+                    .connection
+                    .send_stream(id)
+                    .reset(VarInt::from_u32(ERR_CANCELLED));
+                exchange.end_send();
+            }
+        } else if exchange.expected_len.is_none() {
+            exchange.header_deadline.get_or_insert(now + HEADER_TIMEOUT);
         }
         if let Some(parsed) = parsed {
             if parsed.stops_body && !exchange.is_recv_done {
@@ -574,12 +935,26 @@ impl QuicPeer {
             [response.head, response.body] = parts;
             let is_sent = response.head.is_empty() && response.body.is_empty();
             match written {
-                Ok(_) if is_sent => {
-                    let _ = send.finish();
-                    exchange.end_send();
-                    break;
+                Ok(written) => {
+                    exchange.blocked_send_bytes = (exchange.blocked_send_bytes + written.bytes)
+                        .min(SERVER_SEND_WINDOW as usize);
+                    if is_sent {
+                        exchange.response = None;
+                        match send.finish() {
+                            // Retain `blocked_send_bytes` until the stream `Finished` event confirms peer ACKs
+                            Ok(()) => break,
+                            Err(FinishError::Stopped(code)) => {
+                                let _ = send.reset(code);
+                                exchange.end_send();
+                                break;
+                            }
+                            Err(FinishError::ClosedStream) => {
+                                exchange.end_send();
+                                break;
+                            }
+                        }
+                    }
                 }
-                Ok(_) => {}
                 Err(WriteError::Blocked) => return,
                 Err(WriteError::Stopped(code)) => {
                     let _ = send.reset(code);
@@ -596,27 +971,59 @@ impl QuicPeer {
     }
 }
 
+#[rustfmt::skip]
 struct TcpPeer {
-    link: TlsMux,
-    exchanges: HashMap<u32, Exchange>,
-    queued_flush: bool,
-    armed_deadline: Option<Instant>,
+    link               : TlsMux,
+    exchanges          : HashMap<u32, Exchange>,
+    guard              : PeerGuard,
+    handshake_deadline : Option<Instant>,
+    queued_flush       : bool,
+    armed_deadline     : Option<Instant>,
 }
 
 impl TcpPeer {
     fn close(&mut self) {
         self.link.close();
+        self.handshake_deadline = None;
         self.exchanges.clear();
     }
 
-    // @INVARIANT Each payload is copied into the stream request buffer and credited back on stream 0 immediately
-    fn handle_event(&mut self, event: MuxEvent, catalog: &Catalog) -> Result<(), Violation> {
+    fn sync_memory(&mut self) {
+        let request_bytes: usize = self
+            .exchanges
+            .values()
+            .map(|exchange| exchange.request.capacity())
+            .sum();
+        self.guard
+            .sync_memory(self.link.buffered_bytes() + request_bytes);
+    }
+
+    fn find_header_deadline(&self) -> Option<Instant> {
+        let partial = self
+            .link
+            .partial_since()
+            .map(|since| since + HEADER_TIMEOUT);
+        [partial, find_header_deadline(&self.exchanges)]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    // @INVARIANT Partial request headers stay unconsumed in `TcpMux` against the 512 KB window until parsed
+    fn handle_event(
+        &mut self,
+        event: MuxEvent,
+        catalog: &Catalog,
+        now: Instant,
+    ) -> Result<(), Violation> {
         match event {
             MuxEvent::Headers { stream_id, payload } => {
                 self.exchanges.insert(stream_id, Exchange::new(false));
-                self.take(stream_id, &payload, catalog)?;
+                self.take(stream_id, &payload, catalog, now)?;
             }
-            MuxEvent::Data { stream_id, payload } => self.take(stream_id, &payload, catalog)?,
+            MuxEvent::Data { stream_id, payload } => {
+                self.take(stream_id, &payload, catalog, now)?;
+            }
             MuxEvent::Fin { stream_id } => {
                 let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
                     return Ok(());
@@ -625,6 +1032,7 @@ impl TcpPeer {
                     return Err(Violation);
                 }
                 exchange.is_recv_done = true;
+                exchange.header_deadline = None;
                 forget_if_done(&mut self.exchanges, stream_id);
             }
             MuxEvent::Reset { stream_id, .. } => {
@@ -632,6 +1040,7 @@ impl TcpPeer {
                     return Ok(());
                 };
                 exchange.is_recv_done = true;
+                exchange.header_deadline = None;
                 if exchange.expected_len.is_none() {
                     self.link.mux_mut().reset_send(stream_id, ERR_CANCELLED);
                     exchange.end_send();
@@ -650,18 +1059,31 @@ impl TcpPeer {
         Ok(())
     }
 
-    fn take(&mut self, stream_id: u32, bytes: &[u8], catalog: &Catalog) -> Result<(), Violation> {
+    fn take(
+        &mut self,
+        stream_id: u32,
+        bytes: &[u8],
+        catalog: &Catalog,
+        now: Instant,
+    ) -> Result<(), Violation> {
         let mux = self.link.mux_mut();
-        mux.on_bytes_consumed(
-            stream_id,
-            bytes.len() as u32,
-            MUX_INITIAL_REQ_STREAM_CREDIT,
-            false,
-        );
         let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
+            mux.on_bytes_consumed(
+                stream_id,
+                bytes.len() as u32,
+                MUX_INITIAL_REQ_STREAM_CREDIT,
+                false,
+            );
             return Ok(());
         };
+        let was_parsed = exchange.expected_len.is_some();
         if let Some(parsed) = exchange.take(bytes, true, catalog)? {
+            mux.on_bytes_consumed(
+                stream_id,
+                exchange.received as u32,
+                MUX_INITIAL_REQ_STREAM_CREDIT,
+                false,
+            );
             if let Some(response) = &mut exchange.response {
                 mux.send_headers(stream_id, mem::take(&mut response.head).to_vec());
             }
@@ -669,6 +1091,15 @@ impl TcpPeer {
                 mux.stop_recv(stream_id, ERR_BODY_IGNORED);
                 exchange.is_recv_done = true;
             }
+        } else if was_parsed {
+            mux.on_bytes_consumed(
+                stream_id,
+                bytes.len() as u32,
+                MUX_INITIAL_REQ_STREAM_CREDIT,
+                false,
+            );
+        } else if !exchange.is_recv_done {
+            exchange.header_deadline.get_or_insert(now + HEADER_TIMEOUT);
         }
         forget_if_done(&mut self.exchanges, stream_id);
         Ok(())
@@ -700,13 +1131,16 @@ impl TcpPeer {
 
 #[rustfmt::skip]
 struct Exchange {
-    request      : Vec<u8>,
-    received     : usize,
-    expected_len : Option<usize>,
-    is_early     : bool,
-    response     : Option<Response>,
-    is_recv_done : bool,
-    is_send_done : bool,
+    request            : Vec<u8>,
+    received           : usize,
+    expected_len       : Option<usize>,
+    header_deadline    : Option<Instant>,
+    blocked_send_bytes : usize,
+    is_early           : bool,
+    is_read_paused     : bool,
+    response           : Option<Response>,
+    is_recv_done       : bool,
+    is_send_done       : bool,
 }
 
 impl Exchange {
@@ -715,7 +1149,10 @@ impl Exchange {
             request: Vec::new(),
             received: 0,
             expected_len: None,
+            header_deadline: None,
+            blocked_send_bytes: 0,
             is_early,
+            is_read_paused: false,
             response: None,
             is_recv_done: false,
             is_send_done: false,
@@ -736,9 +1173,16 @@ impl Exchange {
                 Ok(None)
             };
         }
-        let room = MAX_REQUEST_HEADERS_BYTES as usize - self.request.len();
-        self.request
-            .extend_from_slice(&bytes[..bytes.len().min(room)]);
+        let max_head = MAX_REQUEST_HEADERS_BYTES as usize;
+        let slice = &bytes[..bytes.len().min(max_head - self.request.len())];
+        let needed = self.request.len() + slice.len();
+        if needed > self.request.capacity() {
+            let target = needed
+                .max(self.request.capacity().saturating_mul(2))
+                .min(max_head);
+            self.request.reserve_exact(target - self.request.len());
+        }
+        self.request.extend_from_slice(slice);
         let Some(request) = parse_request(&self.request, self.is_early, is_tcp)? else {
             return Ok(None);
         };
@@ -747,6 +1191,7 @@ impl Exchange {
             return Err(Violation);
         }
         self.expected_len = Some(expected);
+        self.header_deadline = None;
         if !self.is_send_done {
             self.response = Some(answer(&request.op, catalog));
         }
@@ -759,6 +1204,7 @@ impl Exchange {
 
     fn end_send(&mut self) {
         self.response = None;
+        self.blocked_send_bytes = 0;
         self.is_send_done = true;
     }
 

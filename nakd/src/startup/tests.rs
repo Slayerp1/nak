@@ -333,6 +333,7 @@ fn prepare_target(
             .collect(),
         port: None,
         keys,
+        limits: ServerLimits::default(),
     };
     Site::prepare(&options, now)
 }

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 
+use nak_abi::wire::{NAK1_WIRE_VERSION, RequestHeader};
 use nak_abi::{
     ABI_VERSION, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
     SYM_TAG_PREFIX, SYM_TAG_SIZE, TLV_TAG_TITLE,
@@ -65,6 +66,26 @@ pub(crate) fn build_symbols(image: &[u8]) -> Vec<u8> {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     format!("{SYM_TAG_PREFIX}{tag}\n00000000 4 nak_render\n").into_bytes()
+}
+
+pub(crate) fn build_request(
+    op: u8,
+    slug: &[u8],
+    path: &[u8],
+    meta: &[u8],
+    body_len: u32,
+) -> Vec<u8> {
+    let header = RequestHeader {
+        wire_version: NAK1_WIRE_VERSION,
+        wire_op: op,
+        flags: 0,
+        content_type: 0,
+        slug_len: slug.len() as u16,
+        path_len: path.len() as u16,
+        meta_len: meta.len() as u16,
+        body_len,
+    };
+    [&header.to_le_bytes()[..], slug, path, meta].concat()
 }
 
 fn build_image_of_code(key: &[u8; 32], title: Option<&str>, code: &[u8]) -> Vec<u8> {

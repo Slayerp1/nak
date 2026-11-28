@@ -484,8 +484,8 @@ impl UdpEndpoint {
         if self.port.has_blocked() {
             return;
         }
-        let max_datagrams = self.port.max_datagrams();
         loop {
+            let max_datagrams = self.port.max_datagrams();
             buffer.clear();
             let Some(transmit) = quic.connection.poll_transmit(now, max_datagrams, buffer) else {
                 return;

@@ -83,6 +83,8 @@ pub struct TcpMux {
     /// Client streams waiting for connection credit in FIFO order.
     credit_waiters : VecDeque<u32>,
     inbound        : Vec<u8>,
+    queued_bytes   : usize,
+    partial_since  : Option<Instant>,
     last_activity  : Instant,
     next_ping_at   : Option<Instant>,
 }
@@ -97,6 +99,7 @@ impl TcpMux {
             unopened: VecDeque::new(),
             conn_credit: ConnCredit {
                 is_server: role == MuxRole::Server,
+                is_paused: false,
                 send: MUX_INITIAL_REQ_CONN_CREDIT,
                 recv: MUX_INITIAL_REQ_CONN_CREDIT,
                 unreturned: 0,
@@ -108,6 +111,8 @@ impl TcpMux {
             ready: VecDeque::new(),
             credit_waiters: VecDeque::new(),
             inbound: Vec::new(),
+            queued_bytes: 0,
+            partial_since: None,
             last_activity: now,
             next_ping_at: None,
         }
@@ -133,12 +138,14 @@ impl TcpMux {
         let mut stream = MuxStream::new(MUX_INITIAL_REQ_STREAM_CREDIT, credit);
         stream.is_opening_sent = false;
         stream.opening_credit = credit;
+        let headers_len = headers.len();
         self.unopened.push_back(UnopenedStream {
             stream_id,
-            headers_len: headers.len() as u32,
+            headers_len: headers_len as u32,
         });
         stream.outgoing.push_back(Outgoing::Headers(headers));
         stream.is_fin_queued = fin_after_headers;
+        self.queued_bytes += headers_len;
         self.streams.insert(stream_id, stream);
         self.schedule(stream_id);
         Some(stream_id)
@@ -161,6 +168,7 @@ impl TcpMux {
             return;
         }
         if !bytes.is_empty() {
+            self.queued_bytes += bytes.len();
             stream.outgoing.push_back(Outgoing::Data { bytes, sent: 0 });
         }
         stream.is_fin_queued = fin;
@@ -179,15 +187,63 @@ impl TcpMux {
         if !is_valid {
             return;
         }
+        self.queued_bytes += headers.len();
         stream.response_headers += 1;
         stream.outgoing.push_back(Outgoing::Headers(headers));
         self.schedule(stream_id);
     }
 
     pub fn queued_send_len(&self, stream_id: u32) -> usize {
-        self.streams.get(&stream_id).map_or(0, |stream| {
-            stream.outgoing.iter().map(Outgoing::unsent_len).sum()
-        })
+        self.streams
+            .get(&stream_id)
+            .map_or(0, MuxStream::unsent_len)
+    }
+
+    pub fn buffered_bytes(&self) -> usize {
+        self.inbound.len() + self.queued_bytes
+    }
+
+    pub fn partial_frame_since(&self) -> Option<Instant> {
+        self.partial_since
+    }
+
+    pub fn has_pending_write(&self) -> bool {
+        self.pending_pong
+            || self.pending_ping
+            || self.conn_credit.pending > 0
+            || !self.control.is_empty()
+            || !self.ready.is_empty()
+    }
+
+    pub fn touch_activity(&mut self, now: Instant) {
+        self.last_activity = now;
+    }
+
+    pub fn is_credit_paused(&self) -> bool {
+        self.conn_credit.is_paused
+    }
+
+    /// Pauses or resumes server request `CREDIT` replenishment while global memory is over cap.
+    pub fn set_credit_paused(&mut self, is_paused: bool) {
+        if self.role != MuxRole::Server || self.conn_credit.is_paused == is_paused {
+            return;
+        }
+        self.conn_credit.is_paused = is_paused;
+        if is_paused {
+            return;
+        }
+        self.conn_credit.return_bytes(0);
+        for (&stream_id, stream) in &mut self.streams {
+            if stream.recv == RecvHalf::Open {
+                replenish_stream_credit(
+                    stream_id,
+                    stream,
+                    MUX_INITIAL_REQ_STREAM_CREDIT,
+                    false,
+                    &mut self.control,
+                );
+            }
+        }
     }
 
     pub fn grant_credit(&mut self, stream_id: u32, delta: u32) {
@@ -221,20 +277,20 @@ impl TcpMux {
         let count = count.min(stream.recv_unconsumed);
         stream.recv_unconsumed -= count;
         self.conn_credit.return_bytes(count);
-        if stream.recv != RecvHalf::Open {
+        if stream.recv != RecvHalf::Open || self.conn_credit.is_paused {
             return;
         }
         let cap = match self.role {
             MuxRole::Client => MUX_MAX_RESP_STREAM_CREDIT,
             MuxRole::Server => MUX_INITIAL_REQ_STREAM_CREDIT,
         };
-        let desired = desired_window.min(cap);
-        let delta = desired.saturating_sub(stream.recv_window + stream.recv_unconsumed);
-        let is_due = delta >= (desired / 2).max(1) || stream.recv_window == 0 || force_flush;
-        if delta > 0 && is_due {
-            stream.recv_window += delta;
-            queue_credit(stream_id, stream, delta, &mut self.control);
-        }
+        replenish_stream_credit(
+            stream_id,
+            stream,
+            desired_window.min(cap),
+            force_flush,
+            &mut self.control,
+        );
     }
 
     /// Sends `STOP` on the receive half and discards incoming data within granted credit until `FIN` or `RESET`.
@@ -267,6 +323,7 @@ impl TcpMux {
         if !matches!(stream.send, SendHalf::Open | SendHalf::Stopped) {
             return;
         }
+        self.queued_bytes -= stream.unsent_len();
         if !stream.is_opening_sent {
             self.streams.remove(&stream_id);
             self.unopened
@@ -316,6 +373,11 @@ impl TcpMux {
             at += FRAME_HEADER_SIZE + payload_len;
         }
         inbound.drain(..at);
+        if inbound.is_empty() {
+            self.partial_since = None;
+        } else if at > 0 || self.partial_since.is_none() {
+            self.partial_since = Some(now);
+        }
         self.inbound = inbound;
         // @INVARIANT Incoming frames shrink `conn_credit.recv`, so flush owed connection credit if under one max HEADERS
         self.conn_credit.return_bytes(0);
@@ -558,6 +620,7 @@ impl TcpMux {
                 }
                 // @SECURITY Retain the stream slot until the caller replies with `RESET` (RFC 9000 section 3.5) to bound
                 // active slots
+                self.queued_bytes -= stream.unsent_len();
                 stream.outgoing.clear();
                 stream.is_fin_queued = false;
                 stream.send = SendHalf::Stopped;
@@ -651,6 +714,7 @@ impl TcpMux {
                         stream.send_credit -= len as u32;
                         self.conn_credit.send -= len as u32;
                     }
+                    self.queued_bytes -= len;
                     stream.outgoing.pop_front();
                     if !stream.is_opening_sent {
                         // @INVARIANT Emit initial `CREDIT` and `STOP` right after opening `HEADERS` so frames cannot
@@ -697,6 +761,7 @@ impl TcpMux {
                     written +=
                         write_frame(&mut out[written..], frame, &bytes[*sent..*sent + allowed]);
                     *sent += allowed;
+                    self.queued_bytes -= allowed;
                     stream.send_credit -= allowed as u32;
                     if is_client {
                         self.conn_credit.send -= allowed as u32;
@@ -796,6 +861,7 @@ struct UnopenedStream {
 #[rustfmt::skip]
 struct ConnCredit {
     is_server  : bool,
+    is_paused  : bool,
     /// Remaining request bytes the client may send.
     send       : u32,
     /// Remaining request bytes the server still accepts from the client.
@@ -812,6 +878,9 @@ impl ConnCredit {
             return;
         }
         self.unreturned += count;
+        if self.is_paused {
+            return;
+        }
         let is_due = self.unreturned >= MUX_INITIAL_REQ_CONN_CREDIT / 2
             || self.recv < MAX_REQUEST_HEADERS_BYTES;
         if self.unreturned > 0 && is_due {
@@ -863,6 +932,10 @@ impl MuxStream {
 
     fn has_output(&self) -> bool {
         self.send == SendHalf::Open && (!self.outgoing.is_empty() || self.is_fin_queued)
+    }
+
+    fn unsent_len(&self) -> usize {
+        self.outgoing.iter().map(Outgoing::unsent_len).sum()
     }
 }
 
@@ -922,6 +995,21 @@ fn find_stream(
         _ => Err(MuxError::Protocol(
             "a frame on a stream that was not opened",
         )),
+    }
+}
+
+fn replenish_stream_credit(
+    stream_id: u32,
+    stream: &mut MuxStream,
+    desired: u32,
+    force_flush: bool,
+    control: &mut VecDeque<MuxFrameHeader>,
+) {
+    let delta = desired.saturating_sub(stream.recv_window + stream.recv_unconsumed);
+    let is_due = delta >= (desired / 2).max(1) || stream.recv_window == 0 || force_flush;
+    if delta > 0 && is_due {
+        stream.recv_window += delta;
+        queue_credit(stream_id, stream, delta, control);
     }
 }
 

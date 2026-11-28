@@ -37,6 +37,7 @@ impl LocalServer {
             binds: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             port: Some(0),
             keys: KeyFiles::Publisher(key_path),
+            limits: nakd::ServerLimits::default(),
         };
         let site = Site::prepare(&options, now_secs).expect("nakd accepts the test folder");
         let server = Server::start(&site).expect("nakd binds a loopback port");

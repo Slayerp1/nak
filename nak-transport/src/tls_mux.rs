@@ -27,11 +27,14 @@ pub enum TlsMuxError {
     Io(io::Error),
 }
 
+#[rustfmt::skip]
 pub struct TlsMux {
-    tls: Connection,
-    mux: TcpMux,
-    is_ready: bool,
-    is_closing: bool,
+    tls                  : Connection,
+    mux                  : TcpMux,
+    tls_buffered         : usize,
+    partial_record_since : Option<Instant>,
+    is_ready             : bool,
+    is_closing           : bool,
 }
 
 impl TlsMux {
@@ -45,6 +48,8 @@ impl TlsMux {
         Self {
             tls,
             mux: TcpMux::new(role, now),
+            tls_buffered: 0,
+            partial_record_since: None,
             is_ready: false,
             is_closing: false,
         }
@@ -60,6 +65,18 @@ impl TlsMux {
 
     pub fn mux_mut(&mut self) -> &mut TcpMux {
         &mut self.mux
+    }
+
+    pub fn buffered_bytes(&self) -> usize {
+        self.mux.buffered_bytes() + self.tls_buffered
+    }
+
+    /// Earliest start time of an incomplete post-handshake TLS record or incomplete mux frame.
+    pub fn partial_since(&self) -> Option<Instant> {
+        [self.partial_record_since, self.mux.partial_frame_since()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     pub fn is_ready(&self) -> bool {
@@ -93,6 +110,8 @@ impl TlsMux {
 
     pub fn close(&mut self) {
         self.tls.send_close_notify();
+        self.tls_buffered = 0;
+        self.partial_record_since = None;
         self.is_closing = true;
     }
 
@@ -102,11 +121,12 @@ impl TlsMux {
             while self.tls.wants_write() {
                 match self.tls.write_tls(out) {
                     Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                    Ok(_) => {}
+                    Ok(written) => self.tls_buffered = self.tls_buffered.saturating_sub(written),
                     Err(error) if error.kind() == ErrorKind::Interrupted => {}
                     Err(error) => return Err(error),
                 }
             }
+            self.tls_buffered = 0;
             if !self.is_ready || self.is_closing {
                 return Ok(());
             }
@@ -117,6 +137,7 @@ impl TlsMux {
                 return Ok(());
             }
             self.tls.writer().write_all(&scratch[..len])?;
+            self.tls_buffered = len;
         }
     }
 
@@ -128,15 +149,19 @@ impl TlsMux {
     ) -> Result<(), TlsMuxError> {
         let mut rest = bytes;
         while !rest.is_empty() {
+            let was_ready = self.is_ready;
             self.tls.read_tls(&mut rest).map_err(TlsMuxError::Io)?;
-            self.tls.process_new_packets().map_err(TlsMuxError::Tls)?;
+            let io_state = self.tls.process_new_packets().map_err(TlsMuxError::Tls)?;
+            self.tls_buffered = io_state.tls_bytes_to_write();
             if !self.is_ready && !self.tls.is_handshaking() {
                 // @SECURITY Reject peers that fail to negotiate the `nak/1` ALPN protocol
                 if self.tls.alpn_protocol() != Some(ALPN_NAK_1) {
                     return Err(TlsMuxError::NoApplicationProtocol);
                 }
                 self.is_ready = true;
+                self.mux.touch_activity(now);
             }
+            let mut has_plaintext = false;
             loop {
                 let mut reader = self.tls.reader();
                 let plaintext = match reader.fill_buf() {
@@ -145,10 +170,16 @@ impl TlsMux {
                     Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                     Err(error) => return Err(TlsMuxError::Io(error)),
                 };
+                has_plaintext = true;
                 let len = plaintext.len();
                 let fed = self.mux.feed_bytes(plaintext, now);
                 reader.consume(len);
                 events.extend(fed.map_err(TlsMuxError::Mux)?);
+            }
+            if has_plaintext {
+                self.partial_record_since = None;
+            } else if was_ready && io_state.tls_bytes_to_write() == 0 {
+                self.partial_record_since.get_or_insert(now);
             }
         }
         Ok(())

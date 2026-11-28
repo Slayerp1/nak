@@ -22,8 +22,10 @@ use nak_transport::{
 };
 
 use super::*;
-use crate::startup::{KeyFiles, ServeOptions};
-use crate::test_support::{PUBLISHER_KEY, TempDir, build_image, build_large_image, build_symbols};
+use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
+use crate::test_support::{
+    PUBLISHER_KEY, TempDir, build_image, build_large_image, build_request, build_symbols,
+};
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
 const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
@@ -206,7 +208,7 @@ fn a_tcp_client_without_alpn_is_refused_after_the_handshake() {
     config.alpn_protocols.clear();
     let name = ServerName::try_from(SERVER_NAME).unwrap();
     let mut tls = ClientConnection::new(Arc::new(config), name).unwrap();
-    let id = harness.core.accept_tcp(harness.now);
+    let id = harness.core.accept_tcp(CLIENT, harness.now).unwrap();
     let mut is_closed = false;
     while !is_closed {
         let mut to_server = Vec::new();
@@ -215,7 +217,7 @@ fn a_tcp_client_without_alpn_is_refused_after_the_handshake() {
         }
         harness.core.handle_tcp_bytes(id, &to_server, harness.now);
         let mut to_client = Vec::new();
-        let state = harness.core.poll_tcp_bytes(id, &mut to_client);
+        let state = harness.core.poll_tcp_bytes(id, &mut to_client, harness.now);
         tls.read_tls(&mut &to_client[..]).unwrap();
         tls.process_new_packets().unwrap();
         is_closed = state == TcpState::Closed;
@@ -305,7 +307,9 @@ fn an_idle_tcp_peer_with_unread_response_bytes_goes_at_its_idle_expiry() {
     assert!(harness.core.tcp.is_empty());
     assert_eq!(harness.core.poll_timeout(), None);
     assert_eq!(
-        harness.core.poll_tcp_bytes(client.id, &mut Vec::new()),
+        harness
+            .core
+            .poll_tcp_bytes(client.id, &mut Vec::new(), harness.now + IDLE_TIMEOUT),
         TcpState::Closed
     );
 }
@@ -484,22 +488,8 @@ fn concurrent_large_quic_responses_drain_past_the_connection_send_window() {
     let mut done = vec![false; streams.len()];
     for _ in 0..64 {
         for (index, &stream) in streams.iter().enumerate() {
-            if done[index] {
-                continue;
-            }
-            let mut recv = client.connection.recv_stream(stream);
-            if let Ok(mut chunks) = recv.read(true) {
-                loop {
-                    match chunks.next(usize::MAX) {
-                        Ok(Some(chunk)) => replies[index].extend_from_slice(&chunk.bytes),
-                        Ok(None) => {
-                            done[index] = true;
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let _ = chunks.finalize();
+            if !done[index] {
+                done[index] = client.drain_available(stream, &mut replies[index]);
             }
         }
         if done.iter().all(|&is_done| is_done) {
@@ -587,35 +577,13 @@ fn ready_quic_rotates_active_transmitters_one_batch_each_and_omits_idle_connecti
     let mut first_done = false;
     let mut second_done = false;
     for _ in 0..64 {
-        for (client, stream, reply, is_done) in [
-            (&mut first, first_stream, &mut first_reply, &mut first_done),
-            (
-                &mut second,
-                second_stream,
-                &mut second_reply,
-                &mut second_done,
-            ),
-        ] {
-            if *is_done {
-                continue;
-            }
-            let mut recv = client.connection.recv_stream(stream);
-            if let Ok(mut chunks) = recv.read(true) {
-                loop {
-                    match chunks.next(usize::MAX) {
-                        Ok(Some(chunk)) => reply.extend_from_slice(&chunk.bytes),
-                        Ok(None) => {
-                            *is_done = true;
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let _ = chunks.finalize();
-            }
+        if !first_done {
+            first_done = first.drain_available(first_stream, &mut first_reply);
         }
-        harness.pump_quic(&mut first);
-        harness.pump_quic(&mut second);
+        if !second_done {
+            second_done = second.drain_available(second_stream, &mut second_reply);
+        }
+        harness.pump_quic_clients(&mut [&mut first, &mut second]);
         if first_done && second_done {
             break;
         }
@@ -687,7 +655,7 @@ fn ordered_timers_report_the_earliest_deadline_and_wake_only_expired_connections
         Some(t0 + std::time::Duration::from_secs(35) + IDLE_TIMEOUT)
     );
 
-    harness.core.handle_tcp_eof(late_tcp.id);
+    harness.core.handle_tcp_eof(late_tcp.id, harness.now);
     assert_eq!(harness.core.poll_timeout(), None);
 }
 
@@ -711,6 +679,7 @@ fn handle_timeout_floors_untransmitted_pto_deadlines_and_skips_reused_quic_handl
     }
     // Emit one response datagram without client ACKs, then jump forward 30s without `poll_transmit`
     let _ = harness.core.poll_transmit(harness.now, 1, &mut out);
+    out.clear();
     let jumped = harness.now + std::time::Duration::from_secs(30);
     harness.core.handle_timeout(jumped);
     assert_eq!(
@@ -755,6 +724,7 @@ fn handle_timeout_floors_untransmitted_pto_deadlines_and_skips_reused_quic_handl
 struct Harness {
     _dir    : TempDir,
     _keys   : TempDir,
+    configs : ServerConfigs,
     core    : ServerCore,
     catalog : Arc<Catalog>,
     index   : Vec<u8>,
@@ -763,6 +733,10 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_limits(ServerLimits::default())
+    }
+
+    fn with_limits(limits: ServerLimits) -> Self {
         let dir = TempDir::create("core");
         let index = build_image(&PUBLISHER_KEY, None);
         dir.write("index.nak", &index);
@@ -778,6 +752,7 @@ impl Harness {
             binds: vec![SERVER.ip()],
             port: Some(SERVER.port()),
             keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
+            limits,
         };
         let now_secs = SystemClock.unix_secs().unwrap();
         let site = Site::prepare(&options, now_secs).unwrap();
@@ -786,6 +761,7 @@ impl Harness {
         Self {
             _dir: dir,
             _keys: keys,
+            configs,
             catalog: site.catalog.clone(),
             core,
             index,
@@ -843,36 +819,55 @@ impl Harness {
     }
 
     fn ask_quic(&mut self, client: &mut QuicClient, request: &[u8]) -> Reply {
-        let stream = client.write(request, true);
+        let Some(stream) = client.try_write(request, true) else {
+            return Reply::Closed;
+        };
         self.pump_quic(client);
         client.read(stream)
     }
 
     fn pump_quic(&mut self, client: &mut QuicClient) {
+        self.pump_quic_clients(&mut [client]);
+    }
+
+    fn pump_quic_clients(&mut self, clients: &mut [&mut QuicClient]) {
         let now = self.now;
+        let mut buffer = Vec::new();
         loop {
             let mut has_moved = false;
-            let mut buffer = Vec::new();
-            while let Some(transmit) = client.connection.poll_transmit(now, 1, &mut buffer) {
-                let datagram = BytesMut::from(&buffer[..transmit.size]);
-                self.core
-                    .handle_datagram(now, client.addr, Some(SERVER.ip()), None, datagram);
-                buffer.clear();
-                has_moved = true;
-            }
-            while let Some(event) = client.connection.poll_endpoint_events() {
-                if let Some(reply) = client.endpoint.handle_event(client.handle, event) {
-                    client.connection.handle_event(reply);
+            for client in clients.iter_mut() {
+                while let Some(transmit) = client.connection.poll_transmit(now, 1, &mut buffer) {
+                    let datagram = BytesMut::from(&buffer[..transmit.size]);
+                    self.core
+                        .handle_datagram(now, client.addr, Some(SERVER.ip()), None, datagram);
+                    buffer.clear();
+                    has_moved = true;
+                }
+                while let Some(event) = client.connection.poll_endpoint_events() {
+                    if let Some(reply) = client.endpoint.handle_event(client.handle, event) {
+                        client.connection.handle_event(reply);
+                    }
                 }
             }
             while let Some(transmit) = self.core.poll_transmit(now, 1, &mut buffer) {
                 let datagram = BytesMut::from(&buffer[..transmit.size]);
-                let event =
-                    client
-                        .endpoint
-                        .handle(now, SERVER, None, None, datagram, &mut Vec::new());
-                if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
-                    client.connection.handle_event(event);
+                buffer.clear();
+                if let Some(client) = clients
+                    .iter_mut()
+                    .find(|client| client.addr == transmit.destination)
+                {
+                    let event =
+                        client
+                            .endpoint
+                            .handle(now, SERVER, None, None, datagram, &mut Vec::new());
+                    if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
+                        client.connection.handle_event(event);
+                    }
+                    while let Some(event) = client.connection.poll_endpoint_events() {
+                        if let Some(reply) = client.endpoint.handle_event(client.handle, event) {
+                            client.connection.handle_event(reply);
+                        }
+                    }
                 }
                 has_moved = true;
             }
@@ -883,16 +878,21 @@ impl Harness {
     }
 
     fn connect_tcp(&mut self) -> TcpClient {
+        self.connect_tcp_at(CLIENT).expect("TCP client admitted")
+    }
+
+    fn connect_tcp_at(&mut self, addr: SocketAddr) -> Option<TcpClient> {
+        let id = self.core.accept_tcp(addr, self.now)?;
         let config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
         let name = ServerName::try_from(SERVER_NAME).unwrap();
         let mut client = TcpClient {
-            id: self.core.accept_tcp(self.now),
+            id,
             link: TlsMux::new(ClientConnection::new(config, name).unwrap(), self.now),
             is_closed: false,
         };
         self.pump_tcp(&mut client);
         assert!(client.link.is_ready());
-        client
+        Some(client)
     }
 
     fn read_tcp_reply(&mut self, client: &mut TcpClient, stream: u32) -> Reply {
@@ -943,7 +943,9 @@ impl Harness {
         loop {
             let has_sent = self.push_tcp(client);
             let mut to_client = Vec::new();
-            let state = self.core.poll_tcp_bytes(client.id, &mut to_client);
+            let state = self
+                .core
+                .poll_tcp_bytes(client.id, &mut to_client, self.now);
             if !to_client.is_empty()
                 && client
                     .link
@@ -971,13 +973,17 @@ struct QuicClient {
 
 impl QuicClient {
     fn write(&mut self, request: &[u8], fin: bool) -> StreamId {
-        let stream = self.connection.streams().open(Dir::Bi).unwrap();
+        self.try_write(request, fin).unwrap()
+    }
+
+    fn try_write(&mut self, request: &[u8], fin: bool) -> Option<StreamId> {
+        let stream = self.connection.streams().open(Dir::Bi)?;
         let mut send = self.connection.send_stream(stream);
         assert_eq!(send.write(request).unwrap(), request.len());
         if fin {
             send.finish().unwrap();
         }
-        stream
+        Some(stream)
     }
 
     fn read(&mut self, stream: StreamId) -> Reply {
@@ -1006,6 +1012,25 @@ impl QuicClient {
         let _ = chunks.finalize();
         Reply::Bytes(bytes)
     }
+
+    fn drain_available(&mut self, stream: StreamId, out: &mut Vec<u8>) -> bool {
+        let mut is_eof = false;
+        let mut recv = self.connection.recv_stream(stream);
+        if let Ok(mut chunks) = recv.read(true) {
+            loop {
+                match chunks.next(usize::MAX) {
+                    Ok(Some(chunk)) => out.extend_from_slice(&chunk.bytes),
+                    Ok(None) => {
+                        is_eof = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = chunks.finalize();
+        }
+        is_eof
+    }
 }
 
 struct TcpClient {
@@ -1024,20 +1049,6 @@ fn build_open(path: &[u8], flags: u16) -> Vec<u8> {
         cached_nak_sha256: [0; 32],
     };
     [&header.to_le_bytes()[..], path].concat()
-}
-
-fn build_request(op: u8, slug: &[u8], path: &[u8], meta: &[u8], body_len: u32) -> Vec<u8> {
-    let header = RequestHeader {
-        wire_version: NAK1_WIRE_VERSION,
-        wire_op: op,
-        flags: 0,
-        content_type: 0,
-        slug_len: slug.len() as u16,
-        path_len: path.len() as u16,
-        meta_len: meta.len() as u16,
-        body_len,
-    };
-    [&header.to_le_bytes()[..], slug, path, meta].concat()
 }
 
 fn build_meta(key: &[u8], value: &[u8]) -> Vec<u8> {
@@ -1071,3 +1082,5 @@ fn build_gateway_error(code: u32) -> Vec<u8> {
     .to_le_bytes()
     .to_vec()
 }
+
+mod hostile;

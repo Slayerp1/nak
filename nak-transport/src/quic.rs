@@ -22,7 +22,7 @@ use crate::{
 const TOKEN_LOG_BYTES: usize = 2 << 20;
 const TOKEN_LOG_EXPECTED_HITS: u64 = 200_000;
 /// Per-connection unacknowledged server send window (four client stream windows).
-const SERVER_SEND_WINDOW: u64 = 2 << 20;
+pub const SERVER_SEND_WINDOW: u64 = 2 << 20;
 const RING_HOLDS_INITIAL_SUITE: &str =
     "ring provider includes TLS13_AES_128_GCM_SHA256 for QUIC Initial packets";
 

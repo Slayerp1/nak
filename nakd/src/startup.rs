@@ -14,10 +14,14 @@ use nak_transport::{DelegationCheckError, verify_delegation};
 use crate::catalog::{Catalog, read_single_file_stem};
 
 const CLOCK_SKEW_SECS: u64 = 5 * 60;
-const SECS_PER_DAY: u64 = 86_400;
+pub(crate) const SECS_PER_DAY: u64 = 86_400;
 const DEV_DELEGATION_DAYS: u64 = 90;
 const EXPIRY_WARNING_DAYS: u64 = 14;
 const KEY_SIZE: usize = 32;
+pub const DEFAULT_MAX_MEMORY_MIB: usize = 512;
+pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
+pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 64;
+pub const DEFAULT_MAX_HANDSHAKES_PER_IP: u32 = 128;
 const LOOPBACK_SANS: [DelegationSan<'static>; 3] = [
     DelegationSan::Dns("localhost"),
     DelegationSan::Ipv4([127, 0, 0, 1]),
@@ -25,12 +29,51 @@ const LOOPBACK_SANS: [DelegationSan<'static>; 3] = [
 ];
 const DELEGATE_COMMAND: &str = "nak-pack delegate --key <publisher.key> --server-key <server.key> --san <name> --out <cert.der>";
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ServerLimits {
+    pub max_memory_bytes: usize,
+    pub max_connections: usize,
+    pub max_connections_per_ip: usize,
+    pub max_handshakes_per_ip: u32,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        Self {
+            max_memory_bytes: DEFAULT_MAX_MEMORY_MIB << 20,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_connections_per_ip: DEFAULT_MAX_CONNECTIONS_PER_IP,
+            max_handshakes_per_ip: DEFAULT_MAX_HANDSHAKES_PER_IP,
+        }
+    }
+}
+
+impl ServerLimits {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_memory_bytes == 0 {
+            return Err("--max-memory must be greater than 0".to_owned());
+        }
+        if self.max_connections == 0 {
+            return Err("--max-connections must be greater than 0".to_owned());
+        }
+        if self.max_connections_per_ip == 0 {
+            return Err("--max-connections-per-ip must be greater than 0".to_owned());
+        }
+        if self.max_handshakes_per_ip == 0 {
+            return Err("--max-handshakes-per-ip must be greater than 0".to_owned());
+        }
+        Ok(())
+    }
+}
+
+#[rustfmt::skip]
 pub struct ServeOptions {
-    pub target: PathBuf,
-    pub binds: Vec<IpAddr>,
+    pub target : PathBuf,
+    pub binds  : Vec<IpAddr>,
     /// Defaults to `DEFAULT_DEV_PORT` on dev binds and `DEFAULT_PORT` on public binds. `Some(0)` binds an OS-assigned port.
-    pub port: Option<u16>,
-    pub keys: KeyFiles,
+    pub port   : Option<u16>,
+    pub keys   : KeyFiles,
+    pub limits : ServerLimits,
 }
 
 pub enum KeyFiles {
@@ -40,12 +83,14 @@ pub enum KeyFiles {
 
 #[rustfmt::skip]
 pub struct Site {
-    pub(crate) catalog     : Arc<Catalog>,
-    pub(crate) cert_der    : Vec<u8>,
-    pub(crate) server_seed : [u8; KEY_SIZE],
-    pub(crate) not_after   : u64,
-    pub(crate) binds       : Vec<IpAddr>,
-    pub(crate) port        : u16,
+    pub(crate) catalog      : Arc<Catalog>,
+    pub(crate) cert_der     : Vec<u8>,
+    pub(crate) server_seed  : [u8; KEY_SIZE],
+    pub(crate) not_after    : u64,
+    pub(crate) startup_secs : u64,
+    pub(crate) binds        : Vec<IpAddr>,
+    pub(crate) port         : u16,
+    pub(crate) limits       : ServerLimits,
     is_dev    : bool,
     link_host : String,
     publisher : [u8; KEY_SIZE],
@@ -54,6 +99,7 @@ pub struct Site {
 
 impl Site {
     pub fn prepare(options: &ServeOptions, now_secs: u64) -> Result<Self, String> {
+        options.limits.validate()?;
         let Some(&first_bind) = options.binds.first() else {
             return Err("at least one --bind address is required".to_owned());
         };
@@ -131,12 +177,8 @@ impl Site {
                     .to_owned(),
             );
         }
-        let days_left = (delegation.not_after - now_secs) / SECS_PER_DAY;
-        if days_left < EXPIRY_WARNING_DAYS {
-            notices.push(format!(
-                "warning: delegation expires at {} (in {days_left} days), renew it with '{DELEGATE_COMMAND}'",
-                format_utc(delegation.not_after)
-            ));
+        if now_secs >= first_expiry_warning_secs(delegation.not_after) {
+            notices.push(format_expiry_warning(delegation.not_after, now_secs));
         }
         let link_host = if is_dev {
             format_host(first_bind)
@@ -160,8 +202,10 @@ impl Site {
             cert_der,
             server_seed,
             not_after,
+            startup_secs: now_secs,
             binds: options.binds.clone(),
             port,
+            limits: options.limits,
             is_dev,
             link_host,
             publisher,
@@ -185,6 +229,24 @@ impl Site {
             .map(|app| format!("nak://{}:{port}/{}?nak-key={key}", self.link_host, app.slug))
             .collect()
     }
+}
+
+pub(crate) fn first_expiry_warning_secs(not_after: u64) -> u64 {
+    not_after.saturating_sub(EXPIRY_WARNING_DAYS * SECS_PER_DAY - 1)
+}
+
+pub(crate) fn format_expiry_warning(not_after: u64, now_secs: u64) -> String {
+    if now_secs >= not_after {
+        return format!(
+            "warning: delegation expired at {}, renew it with '{DELEGATE_COMMAND}'",
+            format_utc(not_after)
+        );
+    }
+    let days_left = (not_after - now_secs) / SECS_PER_DAY;
+    format!(
+        "warning: delegation expires at {} (in {days_left} days), renew it with '{DELEGATE_COMMAND}'",
+        format_utc(not_after)
+    )
 }
 
 /// Loopback, RFC 1918, IPv6 ULA, and `100.64.0.0/10` (CGNAT/Tailscale) addresses eligible for dev mode.

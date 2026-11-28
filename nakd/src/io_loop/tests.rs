@@ -4,16 +4,13 @@ use std::net::{IpAddr, Ipv4Addr};
 use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
 
-use nak_abi::wire::{
-    MUX_FILE_INITIAL_CREDIT, NAK1_WIRE_VERSION, RequestHeader, WIRE_OP_ACTION, WIRE_OP_LIST_APPS,
-};
+use nak_abi::wire::{MUX_FILE_INITIAL_CREDIT, WIRE_OP_ACTION, WIRE_OP_LIST_APPS};
 use nak_transport::{
     Clock, IDLE_TIMEOUT, MuxEvent, TLS_MUX_SCRATCH_SIZE, TlsMux, build_client_tls_config,
 };
 
-use crate::startup::KeyFiles;
-use crate::startup::ServeOptions;
-use crate::test_support::{PUBLISHER_KEY, TempDir, build_image};
+use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
+use crate::test_support::{PUBLISHER_KEY, TempDir, build_image, build_request};
 
 use super::*;
 
@@ -26,6 +23,7 @@ fn start_test_loop(name: &str) -> (TempDir, TempDir, IoLoop, SocketAddr) {
         binds: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
         port: Some(0),
         keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
+        limits: ServerLimits::default(),
     };
     let site = Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap();
     let configs = ServerConfigs::build(&site, Arc::new(SystemClock)).unwrap();
@@ -33,7 +31,7 @@ fn start_test_loop(name: &str) -> (TempDir, TempDir, IoLoop, SocketAddr) {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), sockets.port);
     let poll = Poll::new().unwrap();
     let core = ServerCore::new(site.catalog.clone(), &configs);
-    let io_loop = IoLoop::new(poll, sockets, core, Arc::new(AtomicBool::new(false))).unwrap();
+    let io_loop = IoLoop::new(poll, sockets, core, Arc::new(AtomicBool::new(false)), true).unwrap();
     (dir, keys, io_loop, addr)
 }
 
@@ -49,7 +47,37 @@ fn step_io_loop_with_budget(
         .unwrap_or(Duration::from_secs(2))
         .min(Duration::from_secs(2));
     io_loop.poll.poll(events, Some(timeout)).unwrap();
-    io_loop.run_turn(events, Instant::now(), budget);
+    io_loop.run_turn(events, now, budget);
+}
+
+fn connect_handshaked_tcp(
+    io_loop: &mut IoLoop,
+    events: &mut Events,
+    addr: SocketAddr,
+    now: Instant,
+) -> (std::net::TcpStream, TlsMux) {
+    let mut socket = std::net::TcpStream::connect(addr).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let tls_config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
+    let mut client = TlsMux::new(
+        ClientConnection::new(tls_config, ServerName::try_from("127.0.0.1").unwrap()).unwrap(),
+        now,
+    );
+    let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+    let mut rx_buf = [0u8; 16 * 1024];
+    while !client.is_ready() || client.has_unsent() {
+        let _ = client.write_tls(&mut scratch, &mut socket);
+        step_io_loop_with_budget(io_loop, events, now, TCP_READ_BUDGET);
+        while let Ok(len) = socket.read(&mut rx_buf) {
+            if len == 0 {
+                break;
+            }
+            client
+                .feed_tls(&rx_buf[..len], now, &mut Vec::new())
+                .unwrap();
+        }
+    }
+    (socket, client)
 }
 
 #[test]
@@ -103,27 +131,10 @@ fn a_tcp_burst_past_the_read_budget_yields_between_turns_and_rearms_socket_readi
     let mut events = Events::with_capacity(16);
     let now = Instant::now();
 
-    let mut client_socket = std::net::TcpStream::connect(addr).unwrap();
-    client_socket.set_nonblocking(true).unwrap();
-    let tls_config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
-    let mut client = TlsMux::new(
-        ClientConnection::new(tls_config, ServerName::try_from("127.0.0.1").unwrap()).unwrap(),
-        now,
-    );
+    let (mut client_socket, mut client) =
+        connect_handshaked_tcp(&mut io_loop, &mut events, addr, now);
     let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
     let mut rx_buf = [0u8; 16 * 1024];
-    while !client.is_ready() || client.has_unsent() {
-        let _ = client.write_tls(&mut scratch, &mut client_socket);
-        step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), TCP_READ_BUDGET);
-        while let Ok(len) = client_socket.read(&mut rx_buf) {
-            if len == 0 {
-                break;
-            }
-            client
-                .feed_tls(&rx_buf[..len], Instant::now(), &mut Vec::new())
-                .unwrap();
-        }
-    }
     assert_eq!(io_loop.links.len(), 1);
     assert!(io_loop.ready_reads.is_empty());
 
@@ -131,18 +142,7 @@ fn a_tcp_burst_past_the_read_budget_yields_between_turns_and_rearms_socket_readi
     let test_budget = 16 * 1024;
     for _ in 0..3 {
         let body = vec![b'x'; 16 * 1024];
-        let header = RequestHeader {
-            wire_version: NAK1_WIRE_VERSION,
-            wire_op: WIRE_OP_ACTION,
-            flags: 0,
-            content_type: 0,
-            slug_len: 0,
-            path_len: 5,
-            meta_len: 0,
-            body_len: body.len() as u32,
-        };
-        let mut payload = header.to_le_bytes().to_vec();
-        payload.extend_from_slice(b"/post");
+        let payload = build_request(WIRE_OP_ACTION, b"", b"/post", b"", body.len() as u32);
         let stream = client
             .mux_mut()
             .open_stream(payload, MUX_FILE_INITIAL_CREDIT, false)
@@ -180,20 +180,10 @@ fn a_tcp_burst_past_the_read_budget_yields_between_turns_and_rearms_socket_readi
     assert!(io_loop.ready_reads.is_empty());
 
     // A fresh request on the same socket wakes mio Poll again (verifying Windows `AFD_POLL` re-armed on `WouldBlock`)
-    let list_header = RequestHeader {
-        wire_version: NAK1_WIRE_VERSION,
-        wire_op: WIRE_OP_LIST_APPS,
-        flags: 0,
-        content_type: 0,
-        slug_len: 0,
-        path_len: 0,
-        meta_len: 0,
-        body_len: 0,
-    };
     let list_stream = client
         .mux_mut()
         .open_stream(
-            list_header.to_le_bytes().to_vec(),
+            build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0),
             MUX_FILE_INITIAL_CREDIT,
             true,
         )
@@ -229,26 +219,23 @@ fn an_idle_timeout_closes_and_deregisters_the_expired_tcp_socket_without_touchin
     let mut events = Events::with_capacity(16);
     let t0 = Instant::now();
 
-    let mut expired = std::net::TcpStream::connect(addr).unwrap();
-    io_loop
-        .poll
-        .poll(&mut events, Some(Duration::from_secs(2)))
-        .unwrap();
-    io_loop.accept(0, t0);
+    let (mut expired, _expired_tls) = connect_handshaked_tcp(&mut io_loop, &mut events, addr, t0);
     assert_eq!(io_loop.links.len(), 1);
 
-    let _alive = std::net::TcpStream::connect(addr).unwrap();
-    io_loop
-        .poll
-        .poll(&mut events, Some(Duration::from_secs(2)))
-        .unwrap();
-    io_loop.accept(0, t0 + Duration::from_secs(20));
+    let (_alive, _alive_tls) = connect_handshaked_tcp(
+        &mut io_loop,
+        &mut events,
+        addr,
+        t0 + Duration::from_secs(20),
+    );
     assert_eq!(io_loop.links.len(), 2);
 
-    io_loop.core.handle_timeout(t0 + IDLE_TIMEOUT);
-    io_loop.flush_links();
+    let expired_at = t0 + IDLE_TIMEOUT;
+    io_loop.core.handle_timeout(expired_at);
+    io_loop.flush_links(expired_at);
     assert_eq!(io_loop.links.len(), 1);
 
+    expired.set_nonblocking(false).unwrap();
     expired
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();

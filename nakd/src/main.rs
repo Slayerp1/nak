@@ -14,7 +14,10 @@ use std::vec;
 use nak_abi::RELEASE_DATE;
 use nak_abi::wire::{DEFAULT_DEV_PORT, DEFAULT_PORT};
 use nak_transport::{Clock, SystemClock};
-use nakd::{KeyFiles, ServeOptions, Server, Site};
+use nakd::{
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_IP, DEFAULT_MAX_HANDSHAKES_PER_IP,
+    DEFAULT_MAX_MEMORY_MIB, KeyFiles, ServeOptions, Server, ServerLimits, Site,
+};
 
 const USAGE_EXIT_CODE: u8 = 2;
 const DESCRIPTION: &str = "Serves signed .nak apps over nak://.";
@@ -94,12 +97,16 @@ enum Action {
 #[rustfmt::skip]
 #[derive(Default)]
 struct ParsedFlags {
-    port       : Option<u16>,
-    binds      : Vec<IpAddr>,
-    key        : Option<PathBuf>,
-    delegation : Option<PathBuf>,
-    server_key : Option<PathBuf>,
-    target     : Option<PathBuf>,
+    port                   : Option<u16>,
+    binds                  : Vec<IpAddr>,
+    key                    : Option<PathBuf>,
+    delegation             : Option<PathBuf>,
+    server_key             : Option<PathBuf>,
+    max_memory_bytes       : Option<usize>,
+    max_connections        : Option<usize>,
+    max_connections_per_ip : Option<usize>,
+    max_handshakes_per_ip  : Option<u32>,
+    target                 : Option<PathBuf>,
 }
 
 fn parse_options(args: Vec<OsString>) -> Result<Action, String> {
@@ -139,6 +146,28 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, String> {
             }
             Some(flag @ "--server-key") => {
                 read_value(flag, &mut args, &mut flags.server_key, read_path)
+            }
+            Some(flag @ "--max-memory") => {
+                read_value(flag, &mut args, &mut flags.max_memory_bytes, |arg| {
+                    let mib: usize = parse_nonzero(flag, "a positive MiB limit", arg)?;
+                    mib.checked_mul(1 << 20)
+                        .ok_or_else(|| format!("{flag} exceeds maximum addressable memory"))
+                })
+            }
+            Some(flag @ "--max-connections") => {
+                read_value(flag, &mut args, &mut flags.max_connections, |arg| {
+                    parse_nonzero(flag, "a positive connection count", arg)
+                })
+            }
+            Some(flag @ "--max-connections-per-ip") => {
+                read_value(flag, &mut args, &mut flags.max_connections_per_ip, |arg| {
+                    parse_nonzero(flag, "a positive per-IP connection count", arg)
+                })
+            }
+            Some(flag @ "--max-handshakes-per-ip") => {
+                read_value(flag, &mut args, &mut flags.max_handshakes_per_ip, |arg| {
+                    parse_nonzero(flag, "a positive per-IP handshake count", arg)
+                })
             }
             _ if is_flag(&arg) => Err(format!("unknown option '{}'", arg.display())),
             _ if flags.target.is_some() => Err(format!(
@@ -180,11 +209,23 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, String> {
     if flags.binds.is_empty() {
         flags.binds.push(DEFAULT_IP);
     }
+    let defaults = ServerLimits::default();
+    let limits = ServerLimits {
+        max_memory_bytes: flags.max_memory_bytes.unwrap_or(defaults.max_memory_bytes),
+        max_connections: flags.max_connections.unwrap_or(defaults.max_connections),
+        max_connections_per_ip: flags
+            .max_connections_per_ip
+            .unwrap_or(defaults.max_connections_per_ip),
+        max_handshakes_per_ip: flags
+            .max_handshakes_per_ip
+            .unwrap_or(defaults.max_handshakes_per_ip),
+    };
     Ok(Action::Serve(ServeOptions {
         target,
         binds: flags.binds,
         port: flags.port,
         keys,
+        limits,
     }))
 }
 
@@ -211,6 +252,18 @@ fn parse_text<T: FromStr>(flag: &str, expected: &str, arg: OsString) -> Result<T
     arg.to_str()
         .and_then(|text| text.parse().ok())
         .ok_or_else(|| format!("{flag} expects {expected}, got '{}'", arg.display()))
+}
+
+fn parse_nonzero<T: FromStr + Default + PartialEq>(
+    flag: &str,
+    expected: &str,
+    arg: OsString,
+) -> Result<T, String> {
+    let parsed = parse_text::<T>(flag, expected, arg)?;
+    if parsed == T::default() {
+        return Err(format!("{flag} must be greater than 0"));
+    }
+    Ok(parsed)
 }
 
 fn is_flag(arg: &OsStr) -> bool {
@@ -275,6 +328,28 @@ fn format_help(has_colors: bool) -> String {
         flag("-V"),
         flag("--version")
     );
+    let _ = writeln!(help);
+    let _ = writeln!(help, "{}", paint("LIMITS", HEADING_STYLE, has_colors));
+    let _ = writeln!(
+        help,
+        "      {} <MiB>                Maximum server buffer memory in MiB (default: {DEFAULT_MAX_MEMORY_MIB})",
+        flag("--max-memory")
+    );
+    let _ = writeln!(
+        help,
+        "      {} <N>             Maximum concurrent connections (default: {DEFAULT_MAX_CONNECTIONS})",
+        flag("--max-connections")
+    );
+    let _ = writeln!(
+        help,
+        "      {} <N>      Maximum concurrent connections per IP or /64 (default: {DEFAULT_MAX_CONNECTIONS_PER_IP})",
+        flag("--max-connections-per-ip")
+    );
+    let _ = writeln!(
+        help,
+        "      {} <N>       Maximum handshakes per 10s per IP or /64 (default: {DEFAULT_MAX_HANDSHAKES_PER_IP})",
+        flag("--max-handshakes-per-ip")
+    );
     help
 }
 
@@ -314,9 +389,9 @@ mod tests {
     use std::ffi::OsString;
     use std::net::IpAddr;
 
-    use nakd::KeyFiles;
+    use nakd::{KeyFiles, ServerLimits};
 
-    use super::{Action, parse_options};
+    use super::{Action, format_help, parse_options};
 
     fn parse(args: &[&str]) -> Result<Action, String> {
         parse_options(args.iter().map(OsString::from).collect())
@@ -389,6 +464,76 @@ mod tests {
             assert!(
                 matches!(parse(args), Err(ref error) if error.contains(fragment)),
                 "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn limits_flags_default_cleanly_override_independently_and_refuse_zero() {
+        let help = format_help(false);
+        for item in [
+            "LIMITS\n",
+            "--max-memory <MiB>",
+            "--max-connections <N>",
+            "--max-connections-per-ip <N>",
+            "--max-handshakes-per-ip <N>",
+        ] {
+            assert!(help.contains(item), "missing {item} in help");
+        }
+
+        let Ok(Action::Serve(defaults)) = parse(&["dist", "--key", "dev.key"]) else {
+            panic!("default limits parse");
+        };
+        assert_eq!(defaults.limits, ServerLimits::default());
+
+        let Ok(Action::Serve(single)) = parse(&["dist", "--key", "dev.key", "--max-memory", "64"])
+        else {
+            panic!("single limit flag parses");
+        };
+        assert_eq!(
+            single.limits,
+            ServerLimits {
+                max_memory_bytes: 64 << 20,
+                ..ServerLimits::default()
+            }
+        );
+
+        let Ok(Action::Serve(custom)) = parse(&[
+            "dist",
+            "--key",
+            "dev.key",
+            "--max-memory",
+            "128",
+            "--max-connections",
+            "2048",
+            "--max-connections-per-ip",
+            "32",
+            "--max-handshakes-per-ip",
+            "96",
+        ]) else {
+            panic!("custom limits parse");
+        };
+        assert_eq!(
+            custom.limits,
+            ServerLimits {
+                max_memory_bytes: 128 << 20,
+                max_connections: 2048,
+                max_connections_per_ip: 32,
+                max_handshakes_per_ip: 96,
+            }
+        );
+
+        for flag in [
+            "--max-memory",
+            "--max-connections",
+            "--max-connections-per-ip",
+            "--max-handshakes-per-ip",
+        ] {
+            let expected = format!("{flag} must be greater than 0");
+            assert_eq!(
+                parse(&["dist", "--key", "dev.key", flag, "0"]).err(),
+                Some(expected),
+                "{flag}"
             );
         }
     }

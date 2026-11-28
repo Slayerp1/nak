@@ -5,10 +5,14 @@
 mod catalog;
 mod core;
 mod io_loop;
+mod limits;
 mod startup;
 
 #[cfg(test)]
 mod test_support;
 
 pub use io_loop::Server;
-pub use startup::{KeyFiles, ServeOptions, Site};
+pub use startup::{
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_IP, DEFAULT_MAX_HANDSHAKES_PER_IP,
+    DEFAULT_MAX_MEMORY_MIB, KeyFiles, ServeOptions, ServerLimits, Site,
+};

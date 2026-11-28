@@ -2,7 +2,7 @@
 //! Runs UDP sends and receives inside `mio` `try_io` so Windows re-arms readiness after `WouldBlock`.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -29,6 +29,7 @@ const EVENT_CAPACITY: usize = 256;
 const LISTEN_BACKLOG: i32 = 1024;
 const BIND_ATTEMPTS: usize = 64;
 const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
+const TCP_READ_BUDGET: usize = TCP_READ_BUFFER_SIZE;
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 
 pub struct Server {
@@ -102,6 +103,7 @@ struct TcpLink {
     socket: TcpStream,
     id: TcpId,
     is_write_armed: bool,
+    is_read_queued: bool,
 }
 
 #[rustfmt::skip]
@@ -110,7 +112,7 @@ struct IoLoop {
     udp                 : Vec<UdpPort>,
     listeners           : Vec<TcpListener>,
     links               : HashMap<Token, TcpLink>,
-    next_token          : usize,
+    ready_reads         : VecDeque<Token>,
     core                : ServerCore,
     recv_buffer         : Vec<u8>,
     send_buffer         : Vec<u8>,
@@ -149,7 +151,7 @@ impl IoLoop {
             udp,
             listeners,
             links: HashMap::new(),
-            next_token: FIRST_STREAM,
+            ready_reads: VecDeque::new(),
             core,
             recv_buffer: vec![0; UDP_RECV_BUFFER_SIZE],
             send_buffer: Vec::new(),
@@ -165,7 +167,7 @@ impl IoLoop {
         loop {
             let now = Instant::now();
             let timeout = self
-                .next_deadline()
+                .next_deadline(now)
                 .map(|at| at.saturating_duration_since(now));
             match self.poll.poll(&mut events, timeout) {
                 Ok(()) => {}
@@ -175,31 +177,38 @@ impl IoLoop {
             if self.stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            let now = Instant::now();
-            self.resume_paused(now);
-            for event in events.iter() {
-                let runs_read = event_runs_read(event);
-                let runs_write = event_runs_write(event);
-                match event.token() {
-                    WAKER => {}
-                    Token(index) if index < FIRST_LISTENER => {
-                        self.serve_udp(index - FIRST_UDP, runs_read, runs_write, now);
-                    }
-                    Token(index) if index < FIRST_STREAM => {
-                        if self.accept_paused_until.is_none() {
-                            self.accept(index - FIRST_LISTENER, now);
-                        }
-                    }
-                    token => self.serve_link(token, runs_read, runs_write, now),
-                }
-            }
-            self.core.handle_timeout(now);
-            self.flush_udp(now);
-            self.flush_links();
+            self.run_turn(&events, Instant::now(), TCP_READ_BUDGET);
         }
     }
 
-    fn next_deadline(&mut self) -> Option<Instant> {
+    fn run_turn(&mut self, events: &Events, now: Instant, read_budget: usize) {
+        self.resume_paused(now);
+        for event in events.iter() {
+            let runs_read = event_runs_read(event);
+            let runs_write = event_runs_write(event);
+            match event.token() {
+                WAKER => {}
+                Token(index) if index < FIRST_LISTENER => {
+                    self.serve_udp(index - FIRST_UDP, runs_read, runs_write, now);
+                }
+                Token(index) if index < FIRST_STREAM => {
+                    if self.accept_paused_until.is_none() {
+                        self.accept(index - FIRST_LISTENER, now);
+                    }
+                }
+                token => self.queue_link(token, runs_read, runs_write),
+            }
+        }
+        self.drain_reads_with(now, read_budget);
+        self.core.handle_timeout(now);
+        self.flush_udp(now);
+        self.flush_links();
+    }
+
+    fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        if !self.ready_reads.is_empty() {
+            return Some(now);
+        }
         [
             self.core.poll_timeout(),
             self.accept_paused_until,
@@ -300,72 +309,117 @@ impl IoLoop {
                     return;
                 }
             };
-            let token = Token(self.next_token);
-            self.next_token += 1;
+            let id = self.core.accept_tcp(now);
+            let token = link_token(id);
             let registered = socket.set_nodelay(true).and_then(|()| {
                 self.poll
                     .registry()
                     .register(&mut socket, token, Interest::READABLE)
             });
             if registered.is_err() {
+                self.core.handle_tcp_eof(id);
                 continue;
             }
-            let id = self.core.accept_tcp(now);
             self.links.insert(
                 token,
                 TcpLink {
                     socket,
                     id,
                     is_write_armed: false,
+                    is_read_queued: false,
                 },
             );
         }
     }
 
-    fn serve_link(&mut self, token: Token, runs_read: bool, runs_write: bool, now: Instant) {
-        if runs_write
-            && let Some(mut link) = self.links.remove(&token)
-            && flush_link(&mut self.core, self.poll.registry(), token, &mut link)
-        {
-            self.links.insert(token, link);
+    fn queue_link(&mut self, token: Token, runs_read: bool, runs_write: bool) {
+        if runs_write {
+            self.flush_one_link(token);
         }
         if runs_read {
-            self.read_link(token, now);
+            self.enqueue_read(token);
         }
     }
 
-    fn read_link(&mut self, token: Token, now: Instant) {
+    fn enqueue_read(&mut self, token: Token) {
+        if let Some(link) = self.links.get_mut(&token)
+            && !link.is_read_queued
+        {
+            link.is_read_queued = true;
+            self.ready_reads.push_back(token);
+        }
+    }
+
+    fn drain_reads_with(&mut self, now: Instant, budget: usize) {
+        for _ in 0..self.ready_reads.len() {
+            let Some(token) = self.ready_reads.pop_front() else {
+                break;
+            };
+            let Some(link) = self.links.get_mut(&token) else {
+                continue;
+            };
+            link.is_read_queued = false;
+            if self.read_link(token, now, budget) {
+                self.enqueue_read(token);
+            }
+        }
+    }
+
+    /// Reads up to `budget` bytes from `token`, returning `true` when the budget stopped the loop before `WouldBlock`.
+    fn read_link(&mut self, token: Token, now: Instant, budget: usize) -> bool {
         let Some(link) = self.links.get_mut(&token) else {
-            return;
+            return false;
         };
-        loop {
-            match link.socket.read(&mut self.tcp_buffer) {
+        let mut total_read = 0;
+        while total_read < budget {
+            let room = (budget - total_read).min(self.tcp_buffer.len());
+            match link.socket.read(&mut self.tcp_buffer[..room]) {
                 Ok(0) => break,
                 Ok(len) => {
+                    total_read += len;
                     if !self
                         .core
                         .handle_tcp_bytes(link.id, &self.tcp_buffer[..len], now)
                     {
-                        return;
+                        return false;
                     }
                 }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return false,
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
+        }
+        if total_read >= budget {
+            return true;
         }
         self.core.handle_tcp_eof(link.id);
         if let Some(mut link) = self.links.remove(&token) {
             let _ = self.poll.registry().deregister(&mut link.socket);
         }
+        false
+    }
+
+    fn flush_one_link(&mut self, token: Token) {
+        if let Some(mut link) = self.links.remove(&token)
+            && flush_link(&mut self.core, self.poll.registry(), token, &mut link)
+        {
+            self.links.insert(token, link);
+        }
     }
 
     fn flush_links(&mut self) {
-        let Self {
-            poll, links, core, ..
-        } = self;
-        links.retain(|&token, link| flush_link(core, poll.registry(), token, link));
+        while let Some(id) = self.core.poll_ready_tcp() {
+            self.flush_one_link(link_token(id));
+        }
     }
+}
+
+fn link_token(id: TcpId) -> Token {
+    Token(
+        FIRST_STREAM
+            .checked_add(id.0)
+            .expect("TCP connection id fits in mio Token"),
+    )
 }
 
 fn flush_link(

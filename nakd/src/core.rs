@@ -1,13 +1,13 @@
 //! Sans-IO `nak/1` server state machine driving `quinn-proto` QUIC and the TLS-over-TCP credit mux on one I/O thread.
 //! Callers supply `now` on every event so tests can drive the core deterministically without sockets or timers.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::Hash;
 use std::io::{ErrorKind, Write};
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use quinn_proto::{
@@ -34,11 +34,18 @@ use crate::catalog::{Catalog, Route};
 use crate::startup::Site;
 
 const RESPONSE_CHUNK_SIZE: usize = 64 * 1024;
+const TIMER_FLOOR: Duration = Duration::from_millis(1);
 const FLIGHT1_REQUEST_SIZE: usize = size_of::<Flight1RequestHeader>();
 const REQUEST_SIZE: usize = size_of::<RequestHeader>();
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct TcpId(u64);
+pub(crate) struct TcpId(pub(crate) usize);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TimerTarget {
+    Quic(usize),
+    Tcp(usize),
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TcpState {
@@ -82,11 +89,13 @@ pub(crate) struct ServerCore {
     tcp_config       : Arc<rustls::ServerConfig>,
     endpoint         : Endpoint,
     quic             : HashMap<ConnectionHandle, QuicPeer>,
-    /// Round-robin transmit order starting at `next_quic` so a single busy connection cannot starve others.
-    quic_order       : Vec<ConnectionHandle>,
-    next_quic        : usize,
+    next_quic_gen    : u64,
+    /// Active QUIC connections with pending transmits, rotated one batch per `poll_transmit` call for fairness.
+    ready_quic       : VecDeque<(ConnectionHandle, u64)>,
     tcp              : HashMap<TcpId, TcpPeer>,
-    next_tcp_id      : u64,
+    next_tcp_id      : usize,
+    ready_tcp        : VecDeque<TcpId>,
+    timers           : BTreeSet<(Instant, TimerTarget)>,
     endpoint_replies : VecDeque<(Transmit, Vec<u8>)>,
     scratch          : Box<[u8]>,
 }
@@ -103,10 +112,12 @@ impl ServerCore {
                 None,
             ),
             quic: HashMap::new(),
-            quic_order: Vec::new(),
-            next_quic: 0,
+            next_quic_gen: 0,
+            ready_quic: VecDeque::new(),
             tcp: HashMap::new(),
             next_tcp_id: 0,
+            ready_tcp: VecDeque::new(),
+            timers: BTreeSet::new(),
             endpoint_replies: VecDeque::new(),
             scratch: vec![0; TLS_MUX_SCRATCH_SIZE].into_boxed_slice(),
         }
@@ -129,14 +140,18 @@ impl ServerCore {
                 let mut reply = Vec::new();
                 match self.endpoint.accept(incoming, now, &mut reply, None) {
                     Ok((handle, connection)) => {
+                        let generation = self.next_quic_gen;
+                        self.next_quic_gen += 1;
                         self.quic.insert(
                             handle,
                             QuicPeer {
                                 connection,
                                 exchanges: HashMap::new(),
+                                generation,
+                                queued_tx: false,
+                                armed_deadline: None,
                             },
                         );
-                        self.quic_order.push(handle);
                         self.drive_quic(handle, now);
                     }
                     Err(error) => {
@@ -170,12 +185,22 @@ impl ServerCore {
             buffer.extend_from_slice(&bytes);
             return Some(transmit);
         }
-        for _ in 0..self.quic_order.len() {
-            let at = self.next_quic % self.quic_order.len();
-            self.next_quic = at + 1;
-            if let Some(peer) = self.quic.get_mut(&self.quic_order[at])
-                && let Some(transmit) = peer.connection.poll_transmit(now, max_datagrams, buffer)
-            {
+        while let Some((handle, generation)) = self.ready_quic.pop_front() {
+            let Some(peer) = self.quic.get_mut(&handle) else {
+                continue;
+            };
+            if peer.generation != generation {
+                continue;
+            }
+            let transmit = peer.connection.poll_transmit(now, max_datagrams, buffer);
+            if transmit.is_some() {
+                self.ready_quic.push_back((handle, generation));
+            } else {
+                peer.queued_tx = false;
+            }
+            // @INVARIANT `quinn-proto` updates PTO and pacing deadlines inside `poll_transmit`
+            self.sync_quic_timer(handle, None);
+            if let Some(transmit) = transmit {
                 return Some(transmit);
             }
         }
@@ -187,13 +212,20 @@ impl ServerCore {
             .expect("a config built by build_server_tls_config opens a connection");
         let id = TcpId(self.next_tcp_id);
         self.next_tcp_id += 1;
+        let link = TlsMux::new(tls, now);
+        let deadline = link.mux().poll_timeout();
         self.tcp.insert(
             id,
             TcpPeer {
-                link: TlsMux::new(tls, now),
+                link,
                 exchanges: HashMap::new(),
+                queued_flush: false,
+                armed_deadline: deadline,
             },
         );
+        if let Some(at) = deadline {
+            self.timers.insert((at, TimerTarget::Tcp(id.0)));
+        }
         id
     }
 
@@ -203,29 +235,52 @@ impl ServerCore {
         };
         let mut events = Vec::new();
         let fed = peer.link.feed_tls(bytes, now, &mut events);
+        let mut has_violation = false;
         for event in events {
             if peer.handle_event(event, &self.catalog).is_err() {
                 peer.close();
-                return false;
+                has_violation = true;
+                break;
             }
         }
-        match fed {
-            Ok(()) => {}
-            // rustls already queued the fatal alert record, which flushes on the next poll without sending close_notify
-            Err(TlsMuxError::Tls(_)) => peer.exchanges.clear(),
-            Err(_) => peer.close(),
+        if !has_violation {
+            match fed {
+                Ok(()) => {}
+                // rustls already queued the fatal alert record, which flushes on the next poll without sending close_notify
+                Err(TlsMuxError::Tls(_)) => peer.exchanges.clear(),
+                Err(_) => peer.close(),
+            }
         }
-        !peer.link.is_closing()
+        let is_open = !peer.link.is_closing();
+        self.sync_tcp_timer(id);
+        self.enqueue_tcp(id);
+        is_open
     }
 
     pub(crate) fn handle_tcp_eof(&mut self, id: TcpId) {
-        self.tcp.remove(&id);
+        self.remove_tcp(id);
+    }
+
+    pub(crate) fn poll_ready_tcp(&mut self) -> Option<TcpId> {
+        while let Some(id) = self.ready_tcp.pop_front() {
+            match self.tcp.get_mut(&id) {
+                Some(peer) if peer.queued_flush => {
+                    peer.queued_flush = false;
+                    return Some(id);
+                }
+                Some(_) => {}
+                // Yield removed connections (such as idle timeouts) so `IoLoop` closes and deregisters their socket
+                None => return Some(id),
+            }
+        }
+        None
     }
 
     pub(crate) fn poll_tcp_bytes(&mut self, id: TcpId, socket: &mut dyn Write) -> TcpState {
         let Some(peer) = self.tcp.get_mut(&id) else {
             return TcpState::Closed;
         };
+        peer.queued_flush = false;
         let written = loop {
             let has_refilled = !peer.link.is_closing() && peer.refill_responses();
             match peer.link.write_tls(&mut self.scratch, socket) {
@@ -242,47 +297,66 @@ impl ServerCore {
             _ => TcpState::Closed,
         };
         if state == TcpState::Closed {
-            self.tcp.remove(&id);
+            self.remove_tcp(id);
         }
         state
     }
 
-    pub(crate) fn poll_timeout(&mut self) -> Option<Instant> {
-        let quic = self
-            .quic
-            .values_mut()
-            .filter_map(|peer| peer.connection.poll_timeout());
-        let tcp = self
-            .tcp
-            .values()
-            .filter(|peer| !peer.link.is_closing())
-            .filter_map(|peer| peer.link.mux().poll_timeout());
-        quic.chain(tcp).min()
+    pub(crate) fn poll_timeout(&self) -> Option<Instant> {
+        self.timers.first().map(|&(at, _)| at)
     }
 
     pub(crate) fn handle_timeout(&mut self, now: Instant) {
-        for handle in &self.quic_order {
-            if let Some(peer) = self.quic.get_mut(handle) {
-                peer.connection.handle_timeout(now);
+        // @INVARIANT `quinn-proto` advances `last_ack_eliciting` inside `poll_transmit`, so floor post-timeout deadlines
+        // to `now + 1 ms` so each peer runs at most once per tick and blocked UDP sockets sleep between retries
+        let floor = now.checked_add(TIMER_FLOOR);
+        while let Some(&(at, target)) = self.timers.first() {
+            if at > now {
+                break;
             }
-        }
-        self.drive_every_quic(now);
-        self.tcp.retain(|_, peer| {
-            peer.link.is_closing() || peer.link.mux_mut().handle_timeout(now).is_ok()
-        });
-    }
-
-    fn drive_every_quic(&mut self, now: Instant) {
-        let mut at = 0;
-        while let Some(&handle) = self.quic_order.get(at) {
-            self.drive_quic(handle, now);
-            if self.quic_order.get(at) == Some(&handle) {
-                at += 1;
+            self.timers.pop_first();
+            match target {
+                TimerTarget::Quic(index) => {
+                    let handle = ConnectionHandle(index);
+                    if let Some(peer) = self.quic.get_mut(&handle) {
+                        peer.armed_deadline = None;
+                        peer.connection.handle_timeout(now);
+                        self.drive_quic_with_floor(handle, now, floor);
+                    }
+                }
+                TimerTarget::Tcp(raw_id) => {
+                    let id = TcpId(raw_id);
+                    let Some(peer) = self.tcp.get_mut(&id) else {
+                        continue;
+                    };
+                    peer.armed_deadline = None;
+                    if peer.link.is_closing() {
+                        continue;
+                    }
+                    if peer.link.mux_mut().handle_timeout(now).is_err() {
+                        let was_queued = peer.queued_flush;
+                        self.tcp.remove(&id);
+                        if !was_queued {
+                            self.ready_tcp.push_back(id);
+                        }
+                    } else {
+                        self.sync_tcp_timer(id);
+                    }
+                }
             }
         }
     }
 
     fn drive_quic(&mut self, handle: ConnectionHandle, now: Instant) {
+        self.drive_quic_with_floor(handle, now, None);
+    }
+
+    fn drive_quic_with_floor(
+        &mut self,
+        handle: ConnectionHandle,
+        now: Instant,
+        floor: Option<Instant>,
+    ) {
         loop {
             let Some(peer) = self.quic.get_mut(&handle) else {
                 return;
@@ -302,24 +376,104 @@ impl ServerCore {
                     has_replies = true;
                 }
                 if is_drained {
-                    self.quic.remove(&handle);
-                    self.quic_order.retain(|&kept| kept != handle);
+                    if let Some(removed) = self.quic.remove(&handle)
+                        && let Some(at) = removed.armed_deadline
+                    {
+                        self.timers.remove(&(at, TimerTarget::Quic(handle.0)));
+                    }
                     return;
                 }
             }
             if !has_replies {
+                if let Some(peer) = self.quic.get_mut(&handle)
+                    && !peer.queued_tx
+                {
+                    peer.queued_tx = true;
+                    self.ready_quic.push_back((handle, peer.generation));
+                }
+                self.sync_quic_timer(handle, floor);
                 return;
             }
         }
     }
+
+    fn enqueue_tcp(&mut self, id: TcpId) {
+        if let Some(peer) = self.tcp.get_mut(&id)
+            && !peer.queued_flush
+        {
+            peer.queued_flush = true;
+            self.ready_tcp.push_back(id);
+        }
+    }
+
+    fn remove_tcp(&mut self, id: TcpId) {
+        if let Some(removed) = self.tcp.remove(&id)
+            && let Some(at) = removed.armed_deadline
+        {
+            self.timers.remove(&(at, TimerTarget::Tcp(id.0)));
+        }
+    }
+
+    fn sync_quic_timer(&mut self, handle: ConnectionHandle, floor: Option<Instant>) {
+        let Some(peer) = self.quic.get_mut(&handle) else {
+            return;
+        };
+        let next = peer
+            .connection
+            .poll_timeout()
+            .map(|at| floor.map_or(at, |min| at.max(min)));
+        update_timer(
+            &mut self.timers,
+            &mut peer.armed_deadline,
+            next,
+            TimerTarget::Quic(handle.0),
+        );
+    }
+
+    fn sync_tcp_timer(&mut self, id: TcpId) {
+        let Some(peer) = self.tcp.get_mut(&id) else {
+            return;
+        };
+        let next = (!peer.link.is_closing())
+            .then(|| peer.link.mux().poll_timeout())
+            .flatten();
+        update_timer(
+            &mut self.timers,
+            &mut peer.armed_deadline,
+            next,
+            TimerTarget::Tcp(id.0),
+        );
+    }
+}
+
+fn update_timer(
+    timers: &mut BTreeSet<(Instant, TimerTarget)>,
+    armed: &mut Option<Instant>,
+    next: Option<Instant>,
+    target: TimerTarget,
+) {
+    if *armed == next {
+        return;
+    }
+    if let Some(old) = *armed {
+        timers.remove(&(old, target));
+    }
+    if let Some(at) = next {
+        timers.insert((at, target));
+    }
+    *armed = next;
 }
 
 #[derive(Debug)]
 struct Violation;
 
+#[rustfmt::skip]
 struct QuicPeer {
-    connection: Connection,
-    exchanges: HashMap<StreamId, Exchange>,
+    connection     : Connection,
+    exchanges      : HashMap<StreamId, Exchange>,
+    generation     : u64,
+    queued_tx      : bool,
+    armed_deadline : Option<Instant>,
 }
 
 impl QuicPeer {
@@ -445,6 +599,8 @@ impl QuicPeer {
 struct TcpPeer {
     link: TlsMux,
     exchanges: HashMap<u32, Exchange>,
+    queued_flush: bool,
+    armed_deadline: Option<Instant>,
 }
 
 impl TcpPeer {

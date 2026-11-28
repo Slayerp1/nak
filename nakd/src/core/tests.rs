@@ -524,6 +524,233 @@ fn a_request_ended_before_its_declared_body_length_closes_the_connection() {
     assert_eq!(harness.ask(Transport::Quic, &truncated), Reply::Closed);
 }
 
+#[test]
+fn ready_quic_rotates_active_transmitters_one_batch_each_and_omits_idle_connections() {
+    let mut harness = Harness::new();
+    let addr = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let config = || build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let idle = harness.connect_quic_at(config(), addr(50_001));
+    let mut first = harness.connect_quic_at(config(), addr(50_002));
+    let mut second = harness.connect_quic_at(config(), addr(50_003));
+    assert!(harness.core.ready_quic.is_empty());
+
+    let first_stream = first.write(&build_open(b"/large", 0), true);
+    let second_stream = second.write(&build_open(b"/large", 0), true);
+    for client in [&mut first, &mut second] {
+        let mut out = Vec::new();
+        while let Some(transmit) = client.connection.poll_transmit(harness.now, 1, &mut out) {
+            harness.core.handle_datagram(
+                harness.now,
+                client.addr,
+                Some(SERVER.ip()),
+                None,
+                BytesMut::from(&out[..transmit.size]),
+            );
+            out.clear();
+        }
+    }
+    assert_eq!(harness.core.ready_quic.len(), 2);
+    assert!(!harness.core.quic[&idle.handle].queued_tx);
+
+    let mut destinations = Vec::new();
+    let mut buffer = Vec::new();
+    for _ in 0..4 {
+        let transmit = harness
+            .core
+            .poll_transmit(harness.now, 1, &mut buffer)
+            .expect("active QUIC response produces a datagram");
+        destinations.push(transmit.destination);
+        let target = if transmit.destination == first.addr {
+            &mut first
+        } else {
+            &mut second
+        };
+        let event = target.endpoint.handle(
+            harness.now,
+            SERVER,
+            None,
+            None,
+            BytesMut::from(&buffer[..transmit.size]),
+            &mut Vec::new(),
+        );
+        if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
+            target.connection.handle_event(event);
+        }
+    }
+    assert_eq!(
+        destinations,
+        vec![first.addr, second.addr, first.addr, second.addr]
+    );
+
+    let mut first_reply = Vec::new();
+    let mut second_reply = Vec::new();
+    let mut first_done = false;
+    let mut second_done = false;
+    for _ in 0..64 {
+        for (client, stream, reply, is_done) in [
+            (&mut first, first_stream, &mut first_reply, &mut first_done),
+            (
+                &mut second,
+                second_stream,
+                &mut second_reply,
+                &mut second_done,
+            ),
+        ] {
+            if *is_done {
+                continue;
+            }
+            let mut recv = client.connection.recv_stream(stream);
+            if let Ok(mut chunks) = recv.read(true) {
+                loop {
+                    match chunks.next(usize::MAX) {
+                        Ok(Some(chunk)) => reply.extend_from_slice(&chunk.bytes),
+                        Ok(None) => {
+                            *is_done = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = chunks.finalize();
+            }
+        }
+        harness.pump_quic(&mut first);
+        harness.pump_quic(&mut second);
+        if first_done && second_done {
+            break;
+        }
+    }
+    assert!(first_done && second_done);
+    assert!(harness.core.ready_quic.is_empty());
+    assert!(first_reply.len() > LARGE_IMAGE_CODE_LEN);
+    assert!(second_reply.len() > LARGE_IMAGE_CODE_LEN);
+}
+
+#[test]
+fn ordered_timers_report_the_earliest_deadline_and_wake_only_expired_connections() {
+    let mut harness = Harness::new();
+    let t0 = harness.now;
+
+    harness.now = t0 + std::time::Duration::from_secs(2);
+    let early_tcp = harness.connect_tcp();
+    while harness.core.poll_ready_tcp().is_some() {}
+
+    harness.now = t0 + std::time::Duration::from_secs(5);
+    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let mut quic = harness.connect_quic(config);
+    // Advance past `quinn-proto` post-handshake `max_ack_delay` and 3-PTO key-discard timers so only `IDLE_TIMEOUT` remains
+    harness.now = t0 + std::time::Duration::from_secs(8);
+    harness.core.handle_timeout(harness.now);
+    harness.pump_quic(&mut quic);
+    let quic_idle_at = harness.core.quic[&quic.handle].armed_deadline.unwrap();
+    assert!(quic_idle_at > t0 + std::time::Duration::from_secs(2) + IDLE_TIMEOUT);
+
+    harness.now = t0 + std::time::Duration::from_secs(20);
+    let mut late_tcp = harness.connect_tcp();
+    while harness.core.poll_ready_tcp().is_some() {}
+    assert_eq!(
+        harness.core.poll_timeout(),
+        Some(t0 + std::time::Duration::from_secs(2) + IDLE_TIMEOUT)
+    );
+
+    harness.now = t0 + std::time::Duration::from_secs(35);
+    let stream = late_tcp
+        .link
+        .mux_mut()
+        .open_stream(
+            build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0),
+            MUX_FILE_INITIAL_CREDIT,
+            true,
+        )
+        .unwrap();
+    let Reply::Bytes(_) = harness.read_tcp_reply(&mut late_tcp, stream) else {
+        panic!("late TCP client stays open");
+    };
+    while harness.core.poll_ready_tcp().is_some() {}
+
+    harness
+        .core
+        .handle_timeout(t0 + std::time::Duration::from_secs(2) + IDLE_TIMEOUT);
+    assert!(!harness.core.tcp.contains_key(&early_tcp.id));
+    assert!(!harness.core.quic.is_empty());
+    assert!(harness.core.tcp.contains_key(&late_tcp.id));
+    assert_eq!(harness.core.poll_ready_tcp(), Some(early_tcp.id));
+    assert_eq!(harness.core.poll_ready_tcp(), None);
+    assert_eq!(harness.core.poll_timeout(), Some(quic_idle_at));
+
+    harness
+        .core
+        .handle_timeout(quic_idle_at + std::time::Duration::from_secs(5));
+    assert!(harness.core.quic.is_empty());
+    assert_eq!(
+        harness.core.poll_timeout(),
+        Some(t0 + std::time::Duration::from_secs(35) + IDLE_TIMEOUT)
+    );
+
+    harness.core.handle_tcp_eof(late_tcp.id);
+    assert_eq!(harness.core.poll_timeout(), None);
+}
+
+#[test]
+fn handle_timeout_floors_untransmitted_pto_deadlines_and_skips_reused_quic_handles() {
+    let mut harness = Harness::new();
+    let addr = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let config = || build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let mut first = harness.connect_quic_at(config(), addr(50_010));
+    let _stream = first.write(&build_open(b"/large", 0), true);
+    let mut out = Vec::new();
+    while let Some(transmit) = first.connection.poll_transmit(harness.now, 1, &mut out) {
+        harness.core.handle_datagram(
+            harness.now,
+            first.addr,
+            Some(SERVER.ip()),
+            None,
+            BytesMut::from(&out[..transmit.size]),
+        );
+        out.clear();
+    }
+    // Emit one response datagram without client ACKs, then jump forward 30s without `poll_transmit`
+    let _ = harness.core.poll_transmit(harness.now, 1, &mut out);
+    let jumped = harness.now + std::time::Duration::from_secs(30);
+    harness.core.handle_timeout(jumped);
+    assert_eq!(
+        harness.core.poll_timeout(),
+        Some(jumped + std::time::Duration::from_millis(1))
+    );
+
+    // Expire `first` past idle + drain while its stale entry sits in `ready_quic`, then accept `second` on reused handle 0
+    let drained_at = jumped + IDLE_TIMEOUT + std::time::Duration::from_secs(10);
+    harness.core.handle_timeout(drained_at);
+    harness
+        .core
+        .handle_timeout(drained_at + std::time::Duration::from_secs(10));
+    assert!(harness.core.quic.is_empty());
+    assert!(!harness.core.ready_quic.is_empty());
+
+    harness.now = drained_at + std::time::Duration::from_secs(11);
+    let second = harness.start_quic_at(config(), addr(50_011));
+    let mut initial = second;
+    while let Some(transmit) = initial.connection.poll_transmit(harness.now, 1, &mut out) {
+        harness.core.handle_datagram(
+            harness.now,
+            initial.addr,
+            Some(SERVER.ip()),
+            None,
+            BytesMut::from(&out[..transmit.size]),
+        );
+        out.clear();
+    }
+    assert_eq!(harness.core.quic.len(), 1);
+    let live_gen = harness.core.quic.values().next().unwrap().generation;
+    let matching_entries = harness
+        .core
+        .ready_quic
+        .iter()
+        .filter(|&&(_, generation)| generation == live_gen)
+        .count();
+    assert_eq!(matching_entries, 1);
+}
+
 #[rustfmt::skip]
 struct Harness {
     _dir    : TempDir,
@@ -588,13 +815,21 @@ impl Harness {
     }
 
     fn connect_quic(&mut self, config: ClientConfig) -> QuicClient {
-        let mut client = self.start_quic(config);
+        self.connect_quic_at(config, CLIENT)
+    }
+
+    fn connect_quic_at(&mut self, config: ClientConfig, addr: SocketAddr) -> QuicClient {
+        let mut client = self.start_quic_at(config, addr);
         self.pump_quic(&mut client);
         client
     }
 
     /// Starts a connection without a flight, so a request written next leaves in 0-RTT when the config holds a ticket.
     fn start_quic(&mut self, config: ClientConfig) -> QuicClient {
+        self.start_quic_at(config, CLIENT)
+    }
+
+    fn start_quic_at(&mut self, config: ClientConfig, addr: SocketAddr) -> QuicClient {
         let mut endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
         let (handle, connection) = endpoint
             .connect(self.now, config, SERVER, SERVER_NAME)
@@ -603,6 +838,7 @@ impl Harness {
             endpoint,
             handle,
             connection,
+            addr,
         }
     }
 
@@ -620,7 +856,7 @@ impl Harness {
             while let Some(transmit) = client.connection.poll_transmit(now, 1, &mut buffer) {
                 let datagram = BytesMut::from(&buffer[..transmit.size]);
                 self.core
-                    .handle_datagram(now, CLIENT, Some(SERVER.ip()), None, datagram);
+                    .handle_datagram(now, client.addr, Some(SERVER.ip()), None, datagram);
                 buffer.clear();
                 has_moved = true;
             }
@@ -730,6 +966,7 @@ struct QuicClient {
     endpoint: Endpoint,
     handle: ConnectionHandle,
     connection: Connection,
+    addr: SocketAddr,
 }
 
 impl QuicClient {

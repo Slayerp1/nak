@@ -149,9 +149,9 @@ impl QuicPair {
             &[DelegationSan::Ipv4([127, 0, 0, 1])],
         )
         .unwrap();
-        let sessions = Arc::new(ServerSessionStore::new(not_after, clock.clone()));
+        let sessions = Arc::new(ServerSessionStore::new(not_after, 1024, clock.clone()));
         let server_config =
-            build_server_quic_config(cert, &SERVER_KEY, sessions, clock.clone()).unwrap();
+            build_server_quic_config(cert, &SERVER_KEY, sessions, 1000, clock.clone()).unwrap();
         let config = Arc::new(EndpointConfig::default());
         let server_endpoint = Endpoint::new(config.clone(), Some(server_config), true, None);
         let mut client_endpoint = Endpoint::new(config, None, true, None);

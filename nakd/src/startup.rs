@@ -1,6 +1,8 @@
-//! Startup validation for `nakd` bind addresses, delegation certificates, and app catalogs.
+//! Startup validation for `nakd` bind addresses, delegation certificates, and app catalogs, and the sizing of the server.
 //! Local dev binds sign an ephemeral in-memory delegation, while public or wildcard binds load a pre-signed delegation.
+#![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -29,6 +31,18 @@ const LOOPBACK_SANS: [DelegationSan<'static>; 3] = [
     DelegationSan::Ipv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
 ];
 const DELEGATE_COMMAND: &str = "nak-pack delegate --key <publisher.key> --server-key <server.key> --san <name> --out <cert.der>";
+const BASE_SESSION_TICKETS: usize = 16_384;
+const BASE_TOKEN_USES: u64 = 200_000;
+const BASE_OPEN_FILES: usize = 1024;
+const CONNECTIONS_PER_OPEN_FILE: usize = 4;
+const MIN_DISK_WORKERS: usize = 2;
+const MAX_DISK_WORKERS: usize = 16;
+const SPARE_FDS: usize = 64;
+const FDS_PER_IO_WORKER: usize = 4;
+const FDS_PER_BIND: usize = 2;
+const MIN_TCP_CONNECTIONS: usize = 16;
+const MIN_OPEN_FILES: usize = 16;
+const NOFILE_HINT: &str = "LimitNOFILE= in a systemd unit, ulimit -n in a shell";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ServerLimits {
@@ -243,6 +257,90 @@ impl Site {
     }
 }
 
+#[rustfmt::skip]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ServerSizing {
+    pub(crate) io_workers          : usize,
+    pub(crate) disk_workers        : usize,
+    pub(crate) max_tcp_connections : usize,
+    pub(crate) max_open_files      : usize,
+    pub(crate) ticket_capacity     : usize,
+    pub(crate) expected_token_uses : u64,
+    max_connections : usize,
+    open_file_limit : Option<u64>,
+    wanted_fds      : usize,
+}
+
+impl ServerSizing {
+    pub(crate) fn calculate(
+        limits: &ServerLimits,
+        bind_count: usize,
+        io_workers: usize,
+        parallelism: usize,
+        open_file_limit: Option<u64>,
+    ) -> Result<Self, String> {
+        let memory_scale = (limits.max_memory_bytes / (DEFAULT_MAX_MEMORY_MIB << 20)).max(1);
+        let wanted_files =
+            (limits.max_connections / CONNECTIONS_PER_OPEN_FILE).max(BASE_OPEN_FILES);
+        let fixed_fds = SPARE_FDS.saturating_add(
+            io_workers.saturating_mul(FDS_PER_IO_WORKER + FDS_PER_BIND * bind_count),
+        );
+        let wanted_fds = fixed_fds
+            .saturating_add(limits.max_connections)
+            .saturating_add(wanted_files);
+        let (max_tcp_connections, max_open_files) = match open_file_limit {
+            Some(limit) => {
+                fit_open_file_limit(limit, fixed_fds, limits.max_connections, wanted_files)?
+            }
+            None => (limits.max_connections, wanted_files),
+        };
+        Ok(Self {
+            io_workers,
+            disk_workers: parallelism.clamp(MIN_DISK_WORKERS, MAX_DISK_WORKERS),
+            max_tcp_connections,
+            max_open_files,
+            ticket_capacity: BASE_SESSION_TICKETS.saturating_mul(memory_scale),
+            expected_token_uses: BASE_TOKEN_USES.saturating_mul(memory_scale as u64),
+            max_connections: limits.max_connections,
+            open_file_limit,
+            wanted_fds,
+        })
+    }
+
+    pub(crate) fn format_notices(&self) -> Vec<String> {
+        let mut line = format!(
+            "{} and {}, up to {} ({} over TCP), {} and {}",
+            format_count(self.io_workers, "I/O thread"),
+            format_count(self.disk_workers, "disk thread"),
+            format_count(self.max_connections, "connection"),
+            self.max_tcp_connections,
+            format_count(self.max_open_files, "open static file"),
+            format_count(self.ticket_capacity, "resumption ticket"),
+        );
+        if let Some(limit) = self.open_file_limit {
+            let _ = write!(line, ", open file limit {limit}");
+        }
+        let mut notices = vec![line];
+        if self.max_tcp_connections < self.max_connections
+            && let Some(limit) = self.open_file_limit
+        {
+            notices.push(format!(
+                "warning: the open file limit of {limit} leaves room for {} of the {} connections over TCP, raise it to {} ({NOFILE_HINT})",
+                self.max_tcp_connections, self.max_connections, self.wanted_fds
+            ));
+        }
+        notices
+    }
+}
+
+pub(crate) fn format_count(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
 pub(crate) fn first_expiry_warning_secs(not_after: u64) -> u64 {
     not_after.saturating_sub(EXPIRY_WARNING_DAYS * SECS_PER_DAY - 1)
 }
@@ -381,6 +479,34 @@ fn is_inside(path: &Path, dir: &Path) -> bool {
         (Ok(path), Ok(dir)) => path.starts_with(dir),
         _ => false,
     }
+}
+
+fn fit_open_file_limit(
+    limit: u64,
+    fixed_fds: usize,
+    max_connections: usize,
+    wanted_files: usize,
+) -> Result<(usize, usize), String> {
+    let room = usize::try_from(limit)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(fixed_fds);
+    let wanted = max_connections.saturating_add(wanted_files);
+    if room < MIN_TCP_CONNECTIONS + MIN_OPEN_FILES {
+        return Err(format!(
+            "the open file limit of {limit} leaves room for fewer than {MIN_TCP_CONNECTIONS} TCP connections and \
+             {MIN_OPEN_FILES} open files, raise it to {} ({NOFILE_HINT})",
+            fixed_fds.saturating_add(wanted)
+        ));
+    }
+    if room >= wanted {
+        return Ok((max_connections, wanted_files));
+    }
+    let proportional = (wanted_files as u128 * room as u128 / wanted as u128) as usize;
+    let max_open_files = proportional.clamp(
+        MIN_OPEN_FILES,
+        room - MIN_TCP_CONNECTIONS.min(max_connections),
+    );
+    Ok(((room - max_open_files).min(max_connections), max_open_files))
 }
 
 #[cfg(test)]

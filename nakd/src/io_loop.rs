@@ -1,5 +1,6 @@
 //! Non-blocking `mio` worker loops driving per-core UDP and TCP sockets alongside the shared static-file `DiskPool`.
 //! Bounds per-turn accept, UDP receive, TCP read, and TCP write budgets so bursts on one socket cannot starve peers.
+#![forbid(unsafe_code)]
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
@@ -23,7 +24,8 @@ use nak_transport::{
 
 use crate::core::{ServerConfigs, ServerCore, TcpId, TcpState};
 use crate::limits::SharedLimits;
-use crate::startup::Site;
+use crate::os::raise_open_file_limit;
+use crate::startup::{ServerSizing, Site};
 use crate::static_files::{DiskCompletion, DiskRequest, StaticDir};
 
 const WAKER: Token = Token(0);
@@ -37,8 +39,6 @@ const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
 const TCP_READ_BUDGET: usize = TCP_READ_BUFFER_SIZE;
 const TCP_ACCEPT_BUDGET: usize = 64;
 const UDP_RECV_BATCH_BUDGET: usize = 64;
-const MIN_DISK_THREADS: usize = 2;
-const MAX_DISK_THREADS: usize = 4;
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 const LOG_PREFIX: &str = "[nakd]";
 
@@ -49,15 +49,29 @@ pub struct Server {
     shared    : Arc<SharedLimits>,
     disk_pool : Arc<DiskPool>,
     threads   : Vec<JoinHandle<io::Result<()>>>,
+    notices   : Vec<String>,
 }
 
 impl Server {
     /// Binds TCP and UDP sockets on every address in `site` and spawns the I/O and disk-read worker threads.
     /// When `site.port` is `0`, worker `0` binds TCP first to pick an ephemeral port shared across all workers and UDP.
+    /// Raises the open file limit and sizes the server from it before the first socket opens.
     pub fn start(site: &Site) -> Result<Self, String> {
-        let configs = ServerConfigs::build(site, Arc::new(SystemClock))?;
-        let worker_count = read_io_worker_count();
-        let (worker_sockets, port) = bind_worker_sockets(&site.binds, site.port, worker_count)
+        let parallelism = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let worker_count = if cfg!(target_os = "linux") {
+            parallelism
+        } else {
+            1
+        };
+        let sizing = ServerSizing::calculate(
+            &site.limits,
+            site.binds.len(),
+            worker_count,
+            parallelism,
+            raise_open_file_limit(),
+        )?;
+        let configs = ServerConfigs::build(site, &sizing, Arc::new(SystemClock))?;
+        let (worker_sockets, port) = bind_worker_sockets(&site.binds, site.port, sizing.io_workers)
             .map_err(|error| match error.kind() {
                 ErrorKind::AddrInUse => format!(
                     "port {} is already in use (choose another port with --port <N>): {error}",
@@ -65,7 +79,7 @@ impl Server {
                 ),
                 _ => format!("cannot bind port {}: {error}", site.port),
             })?;
-        let disk_pool = DiskPool::start(configs.static_dir.clone())?;
+        let disk_pool = DiskPool::start(configs.static_dir.clone(), sizing.disk_workers)?;
         let stop = Arc::new(AtomicBool::new(false));
         let mut wakers = Vec::with_capacity(worker_sockets.len());
         let mut loops = Vec::with_capacity(worker_sockets.len());
@@ -73,7 +87,7 @@ impl Server {
             let poll = Poll::new().map_err(|error| error.to_string())?;
             let waker =
                 Arc::new(Waker::new(poll.registry(), WAKER).map_err(|error| error.to_string())?);
-            let core = ServerCore::new(site.catalog.clone(), &configs);
+            let core = ServerCore::new(site.catalog.clone(), &configs, index);
             let io_loop = IoLoop::new(
                 poll,
                 waker.clone(),
@@ -122,11 +136,16 @@ impl Server {
             shared: configs.shared,
             disk_pool,
             threads,
+            notices: sizing.format_notices(),
         })
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub fn notices(&self) -> &[String] {
+        &self.notices
     }
 
     pub fn wait(mut self) -> Result<(), String> {
@@ -172,10 +191,7 @@ struct DiskPool {
 }
 
 impl DiskPool {
-    fn start(static_dir: Arc<StaticDir>) -> Result<Arc<Self>, String> {
-        let count = thread::available_parallelism()
-            .map_or(MIN_DISK_THREADS, NonZeroUsize::get)
-            .clamp(MIN_DISK_THREADS, MAX_DISK_THREADS);
+    fn start(static_dir: Arc<StaticDir>, count: usize) -> Result<Arc<Self>, String> {
         let queue = Arc::new((
             Mutex::new(DiskQueue {
                 jobs: VecDeque::new(),
@@ -579,7 +595,8 @@ impl IoLoop {
                     accepted_attempts += 1;
                     continue;
                 }
-                Err(_) => {
+                Err(error) => {
+                    self.core.shared().record_accept_pause(&error, now);
                     self.accept_paused_until = Some(now + RETRY_PAUSE);
                     return false;
                 }
@@ -788,16 +805,6 @@ fn pick_port(ports: &[UdpPort], transmit: &quinn_proto::Transmit) -> usize {
         })
         .or_else(|| find(&|port| port.local_addr().is_ipv6() == is_v6))
         .unwrap_or(0)
-}
-
-#[cfg(target_os = "linux")]
-fn read_io_worker_count() -> usize {
-    thread::available_parallelism().map_or(1, NonZeroUsize::get)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn read_io_worker_count() -> usize {
-    1
 }
 
 fn bind_worker_sockets(

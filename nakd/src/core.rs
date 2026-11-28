@@ -1,5 +1,6 @@
 //! Sans-IO `nak/1` server state machine driving `quinn-proto` QUIC and the TLS-over-TCP credit mux on one I/O thread.
 //! Callers supply `now` on every event so tests can drive the core deterministically without sockets or timers.
+#![forbid(unsafe_code)]
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::Hash;
@@ -38,7 +39,7 @@ use crate::limits::{
     HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, IpKey, PeerGuard, QuicDecision, RejectionReason,
     SharedLimits,
 };
-use crate::startup::Site;
+use crate::startup::{ServerSizing, Site};
 use crate::static_files::{
     DiskCompletion, DiskOutcome, DiskRequest, DiskTarget, STATIC_CHUNK_SIZE, StaticDir,
     StaticOpenError, StaticReader,
@@ -76,18 +77,27 @@ pub(crate) struct ServerConfigs {
 }
 
 impl ServerConfigs {
-    pub(crate) fn build(site: &Site, clock: Arc<dyn Clock>) -> Result<Self, String> {
-        let sessions = Arc::new(ServerSessionStore::new(site.not_after, clock.clone()));
+    pub(crate) fn build(
+        site: &Site,
+        sizing: &ServerSizing,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, String> {
+        let sessions = Arc::new(ServerSessionStore::new(
+            site.not_after,
+            sizing.ticket_capacity,
+            clock.clone(),
+        ));
         let quic = build_server_quic_config(
             site.cert_der.clone(),
             &site.server_seed,
             sessions,
+            sizing.expected_token_uses,
             clock.clone(),
         )
         .map_err(|error| format!("failed to build QUIC config: {error}"))?;
         let tcp = build_server_tls_config(site.cert_der.clone(), &site.server_seed, clock)
             .map_err(|error| format!("failed to build TLS config: {error}"))?;
-        let shared = SharedLimits::new(site.limits, site.not_after, site.startup_secs);
+        let shared = SharedLimits::new(site.limits, sizing, site.not_after, site.startup_secs);
         Ok(Self {
             endpoint: Arc::new(EndpointConfig::default()),
             quic,
@@ -119,12 +129,13 @@ pub(crate) struct ServerCore {
 }
 
 impl ServerCore {
-    pub(crate) fn new(catalog: Arc<Catalog>, configs: &ServerConfigs) -> Self {
+    pub(crate) fn new(catalog: Arc<Catalog>, configs: &ServerConfigs, worker: usize) -> Self {
         Self {
             catalog,
             tcp_config: configs.tcp.clone(),
             disk: DiskQueues {
                 shared: configs.shared.clone(),
+                worker,
                 pending: VecDeque::new(),
                 paused_reads: VecDeque::new(),
                 paused_opens: VecDeque::new(),
@@ -214,7 +225,6 @@ impl ServerCore {
                             Err(error) => {
                                 drop(guard);
                                 self.disk
-                                    .shared
                                     .record_rejection(classify_quic_error(&error.cause), now);
                                 if let Some(transmit) = error.response {
                                     self.push_endpoint_reply(transmit, reply);
@@ -227,11 +237,15 @@ impl ServerCore {
                             self.push_endpoint_reply(transmit, reply);
                         }
                     }
-                    QuicDecision::Refuse => {
+                    QuicDecision::Refuse(reason) => {
+                        self.disk.record_rejection(reason, now);
                         let transmit = self.endpoint.refuse(incoming, &mut reply);
                         self.push_endpoint_reply(transmit, reply);
                     }
-                    QuicDecision::Ignore => self.endpoint.ignore(incoming),
+                    QuicDecision::Ignore(reason) => {
+                        self.disk.record_rejection(reason, now);
+                        self.endpoint.ignore(incoming);
+                    }
                 }
             }
             Some(DatagramEvent::ConnectionEvent(handle, event)) => {
@@ -289,7 +303,13 @@ impl ServerCore {
 
     pub(crate) fn accept_tcp(&mut self, remote: SocketAddr, now: Instant) -> Option<TcpId> {
         let ip_key = IpKey::from_ip(remote.ip());
-        let guard = self.disk.shared.admit_tcp(ip_key, now)?;
+        let guard = match self.disk.shared.admit_tcp(ip_key, now) {
+            Ok(guard) => guard,
+            Err(reason) => {
+                self.disk.record_rejection(reason, now);
+                return None;
+            }
+        };
         let tls = ServerConnection::new(self.tcp_config.clone())
             .expect("a config built by build_server_tls_config opens a connection");
         let id = TcpId(self.next_tcp_id);
@@ -331,7 +351,6 @@ impl ServerCore {
                 {
                     peer.close();
                     self.disk
-                        .shared
                         .record_rejection(RejectionReason::ProtocolError, now);
                     has_violation = true;
                     break;
@@ -343,20 +362,15 @@ impl ServerCore {
                     // rustls already queued the fatal alert record, which flushes on the next poll without sending close_notify
                     Err(TlsMuxError::Tls(_)) => {
                         peer.exchanges.clear();
-                        self.disk
-                            .shared
-                            .record_rejection(RejectionReason::TlsOrAlpn, now);
+                        self.disk.record_rejection(RejectionReason::TlsOrAlpn, now);
                     }
                     Err(TlsMuxError::NoApplicationProtocol) => {
                         peer.close();
-                        self.disk
-                            .shared
-                            .record_rejection(RejectionReason::TlsOrAlpn, now);
+                        self.disk.record_rejection(RejectionReason::TlsOrAlpn, now);
                     }
                     Err(TlsMuxError::Mux(MuxError::Protocol(_))) => {
                         peer.close();
                         self.disk
-                            .shared
                             .record_rejection(RejectionReason::ProtocolError, now);
                     }
                     Err(_) => peer.close(),
@@ -525,14 +539,12 @@ impl ServerCore {
                             if peer.handshake_deadline.is_some_and(|due| now >= due) {
                                 peer.close_connection(now, ERR_PROTOCOL);
                                 self.disk
-                                    .shared
                                     .record_rejection(RejectionReason::HandshakeTimeout, now);
                             } else if find_header_deadline(&peer.exchanges)
                                 .is_some_and(|due| now >= due)
                             {
                                 peer.close_connection(now, ERR_PROTOCOL);
                                 self.disk
-                                    .shared
                                     .record_rejection(RejectionReason::HeaderTimeout, now);
                             } else if find_send_deadline(&peer.exchanges)
                                 .is_some_and(|due| now >= due)
@@ -570,7 +582,7 @@ impl ServerCore {
                         self.tcp.remove(&id);
                         self.ready_tcp.push_back(id);
                         if let Some(reason) = reason {
-                            self.disk.shared.record_rejection(reason, now);
+                            self.disk.record_rejection(reason, now);
                         }
                     } else {
                         self.sync_tcp_timer(id);
@@ -843,7 +855,6 @@ impl ServerCore {
             {
                 peer.close_connection(now, ERR_PROTOCOL);
                 self.disk
-                    .shared
                     .record_rejection(RejectionReason::ProtocolError, now);
                 break;
             }
@@ -891,7 +902,6 @@ impl ServerCore {
                     {
                         peer.close_connection(now, ERR_PROTOCOL);
                         self.disk
-                            .shared
                             .record_rejection(RejectionReason::ProtocolError, now);
                         break;
                     }
@@ -902,7 +912,6 @@ impl ServerCore {
                         if let Event::ConnectionLost { reason } = event {
                             if peer.guard.is_handshaking() {
                                 self.disk
-                                    .shared
                                     .record_rejection(classify_quic_error(&reason), now);
                             }
                             peer.clear_state();
@@ -1043,11 +1052,19 @@ impl DiskTarget {
     }
 }
 
+#[rustfmt::skip]
 struct DiskQueues {
-    shared: Arc<SharedLimits>,
-    pending: VecDeque<DiskRequest>,
-    paused_reads: VecDeque<PeerTarget>,
-    paused_opens: VecDeque<PeerTarget>,
+    shared       : Arc<SharedLimits>,
+    worker       : usize,
+    pending      : VecDeque<DiskRequest>,
+    paused_reads : VecDeque<PeerTarget>,
+    paused_opens : VecDeque<PeerTarget>,
+}
+
+impl DiskQueues {
+    fn record_rejection(&self, reason: RejectionReason, now: Instant) {
+        self.shared.record_rejection(self.worker, reason, now);
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1347,14 +1364,14 @@ impl QuicPeer {
             Event::Connected => {
                 self.handshake_deadline = None;
                 self.guard.finish_handshake();
-                if !self.guard.admit_ip(self.ip_key, now) {
+                if let Err(reason) = self.guard.admit_ip(self.ip_key, now) {
+                    disk.record_rejection(reason, now);
                     self.close_connection(now, ERR_PROTOCOL);
                 }
             }
             Event::ConnectionLost { reason } => {
                 if self.guard.is_handshaking() {
-                    disk.shared
-                        .record_rejection(classify_quic_error(&reason), now);
+                    disk.record_rejection(classify_quic_error(&reason), now);
                 }
                 self.clear_state();
             }

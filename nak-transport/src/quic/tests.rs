@@ -17,7 +17,8 @@ use nak_pack::derive_pubkey;
 
 use super::*;
 use crate::test_support::{
-    NOT_AFTER, NOT_BEFORE, NOW, PUBLISHER_KEY, SANS, SERVER_KEY, TestClock, build_leaf,
+    NOT_AFTER, NOT_BEFORE, NOW, PUBLISHER_KEY, SANS, SERVER_KEY, TICKET_CAPACITY, TOKEN_USES,
+    TestClock, build_leaf,
 };
 use crate::{PeerDelegationError, read_peer_delegation, wrap_ed25519_pkcs8};
 
@@ -367,7 +368,7 @@ impl Side {
 fn build_server(leaf: Vec<u8>) -> Arc<quinn_proto::ServerConfig> {
     let clock = TestClock::new(NOW);
     let sessions = build_sessions(&clock);
-    build_server_quic_config(leaf, &SERVER_KEY, sessions, clock).unwrap()
+    build_server_quic_config(leaf, &SERVER_KEY, sessions, TOKEN_USES, clock).unwrap()
 }
 
 // Bypasses `with_single_cert` validation so tests can present mismatched keys or multi-cert chains.
@@ -384,11 +385,15 @@ fn build_server_with_chain(
         any_supported_type(&wrap_ed25519_pkcs8(signing_key)).unwrap(),
     );
     Arc::get_mut(&mut tls).unwrap().cert_resolver = Arc::new(SingleCertAndKey::from(certified));
-    wrap_server_tls(tls, clock)
+    wrap_server_tls(tls, TOKEN_USES, clock)
 }
 
 fn build_sessions(clock: &Arc<TestClock>) -> Arc<ServerSessionStore> {
-    Arc::new(ServerSessionStore::new(NOT_AFTER, clock.clone()))
+    Arc::new(ServerSessionStore::new(
+        NOT_AFTER,
+        TICKET_CAPACITY,
+        clock.clone(),
+    ))
 }
 
 fn build_client(expected: Option<[u8; 32]>, now: u64) -> quinn_proto::ClientConfig {

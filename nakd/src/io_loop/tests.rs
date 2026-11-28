@@ -9,13 +9,16 @@ use nak_transport::{
     Clock, IDLE_TIMEOUT, MuxEvent, TLS_MUX_SCRATCH_SIZE, TlsMux, build_client_tls_config,
 };
 
+use crate::limits::REJECTION_SUMMARY_INTERVAL;
 use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
-use crate::test_support::{PUBLISHER_KEY, TempDir, build_image, build_request};
+use crate::test_support::{PUBLISHER_KEY, TempDir, build_image, build_request, build_test_sizing};
 
 use super::*;
 
+const ACCEPT_ERROR_CODE: i32 = 24;
+
 #[test]
-fn an_accept_error_pauses_the_listener_without_spinning_and_drains_the_backlog_at_expiry() {
+fn an_accept_error_pauses_the_listener_counts_the_pause_and_drains_the_backlog_at_expiry() {
     let (_dir, _keys, mut io_loop, addr) = start_test_loop("accept-pause");
 
     let _first = std::net::TcpStream::connect(addr).unwrap();
@@ -33,9 +36,21 @@ fn an_accept_error_pauses_the_listener_without_spinning_and_drains_the_backlog_a
 
     let started = Instant::now();
     io_loop.accept_from(0, started, TCP_ACCEPT_BUDGET, |_| {
-        Err(io::Error::other("descriptor limit"))
+        Err(io::Error::from_raw_os_error(ACCEPT_ERROR_CODE))
     });
     assert_eq!(io_loop.accept_paused_until, Some(started + RETRY_PAUSE));
+    let now_secs = SystemClock.unix_secs().unwrap();
+    let lines = io_loop
+        .core
+        .shared()
+        .run_housekeeping(started + REJECTION_SUMMARY_INTERVAL, now_secs);
+    let os_text = io::Error::from_raw_os_error(ACCEPT_ERROR_CODE).to_string();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("TCP accept paused 1 time ") && line.ends_with(&os_text)),
+        "{lines:?}"
+    );
     assert_eq!(
         io_loop.find_next_deadline(started),
         Some(started + RETRY_PAUSE)
@@ -325,13 +340,14 @@ fn start_test_loop(name: &str) -> (TempDir, TempDir, IoLoop, SocketAddr) {
         limits: ServerLimits::default(),
     };
     let site = Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap();
-    let configs = ServerConfigs::build(&site, Arc::new(SystemClock)).unwrap();
+    let sizing = build_test_sizing(&site.limits);
+    let configs = ServerConfigs::build(&site, &sizing, Arc::new(SystemClock)).unwrap();
     let sockets = bind_sockets(&site.binds, 0).unwrap();
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), sockets.port);
     let poll = Poll::new().unwrap();
     let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
-    let disk_pool = DiskPool::start(site.static_dir.clone()).unwrap();
-    let core = ServerCore::new(site.catalog.clone(), &configs);
+    let disk_pool = DiskPool::start(site.static_dir.clone(), sizing.disk_workers).unwrap();
+    let core = ServerCore::new(site.catalog.clone(), &configs, 0);
     let io_loop = IoLoop::new(
         poll,
         waker,

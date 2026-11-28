@@ -13,6 +13,8 @@ pub const SERVER_KEY: [u8; 32] = [0x22; 32];
 pub const NOW: u64 = 1_795_737_600;
 pub const NOT_BEFORE: u64 = NOW - 300;
 pub const NOT_AFTER: u64 = NOW + 3600;
+pub const TICKET_CAPACITY: usize = 1024;
+pub const TOKEN_USES: u64 = 1000;
 pub const SANS: [DelegationSan<'static>; 3] = [
     DelegationSan::Dns("nak.example"),
     DelegationSan::Ipv4([192, 0, 2, 1]),

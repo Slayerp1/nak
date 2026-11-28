@@ -1,11 +1,14 @@
 //! Shared cross-worker connection, per-IP, open-file, and memory admission limits with periodic log aggregation.
 //! Peer addresses enter the mutable per-IP table strictly after a completed handshake proves live ownership.
+#![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::hash::{BuildHasher, RandomState};
+use std::io;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use mio::Waker;
@@ -13,12 +16,12 @@ use mio::Waker;
 use nak_abi::wire::MAX_SQE_SEND_BYTES_PER_FRAME;
 
 use crate::startup::{
-    SECS_PER_DAY, ServerLimits, first_expiry_warning_secs, format_expiry_warning,
+    SECS_PER_DAY, ServerLimits, ServerSizing, first_expiry_warning_secs, format_count,
+    format_expiry_warning,
 };
 use crate::static_files::STATIC_CHUNK_SIZE;
 
 pub(crate) const RETRY_THRESHOLD: usize = 128;
-pub(crate) const MAX_OPEN_STATIC_FILES: usize = 1024;
 pub(crate) const HANDSHAKE_WINDOW: Duration = Duration::from_secs(10);
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,6 +29,9 @@ pub(crate) const REJECTION_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_EXPIRY_POLL_SECS: u64 = 365 * SECS_PER_DAY;
 const REJECTION_COUNT: usize = 8;
 const IP_SHARE_MULTIPLIER: usize = 8;
+const IP_SHARDS: usize = 64;
+const TRACKED_IPS_PER_CONNECTION: usize = 4;
+const MIN_TRACKED_IPS: usize = 1024;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum IpKey {
@@ -88,8 +94,8 @@ impl RejectionReason {
 pub(crate) enum QuicDecision {
     Accept(PeerGuard),
     Retry,
-    Refuse,
-    Ignore,
+    Refuse(RejectionReason),
+    Ignore(RejectionReason),
 }
 
 #[derive(Default)]
@@ -100,25 +106,37 @@ pub(crate) struct IpCounters {
 
 #[rustfmt::skip]
 pub(crate) struct SharedLimits {
-    limits             : ServerLimits,
-    ip_memory_cap      : usize,
-    ip_file_cap        : usize,
-    not_after          : u64,
-    memory_used        : AtomicUsize,
-    active_connections : AtomicUsize,
-    half_open_quic     : AtomicUsize,
-    open_files         : AtomicUsize,
-    has_memory_waiters : AtomicBool,
-    has_file_waiters   : AtomicBool,
-    summary_armed      : AtomicBool,
-    rejections         : [AtomicU64; REJECTION_COUNT],
-    wakers             : OnceLock<Vec<Arc<Waker>>>,
-    per_ip             : Mutex<HashMap<IpKey, IpEntry>>,
-    housekeeping       : Mutex<Housekeeping>,
+    limits                 : ServerLimits,
+    max_tcp_connections    : usize,
+    max_open_files         : usize,
+    ip_memory_cap          : usize,
+    ip_file_cap            : usize,
+    max_ip_shard_entries   : usize,
+    not_after              : u64,
+    memory_used            : AtomicUsize,
+    active_connections     : AtomicUsize,
+    active_tcp_connections : AtomicUsize,
+    half_open_quic         : AtomicUsize,
+    open_files             : AtomicUsize,
+    has_memory_waiters     : AtomicBool,
+    has_file_waiters       : AtomicBool,
+    summary_armed          : AtomicBool,
+    rejections             : Box<[CacheAligned<[AtomicU64; REJECTION_COUNT]>]>,
+    accept_pauses          : AtomicU64,
+    last_accept_error      : AtomicI32,
+    wakers                 : OnceLock<Vec<Arc<Waker>>>,
+    ip_hasher              : RandomState,
+    per_ip                 : [CacheAligned<Mutex<HashMap<IpKey, IpEntry>>>; IP_SHARDS],
+    housekeeping           : Mutex<Housekeeping>,
 }
 
 impl SharedLimits {
-    pub(crate) fn new(limits: ServerLimits, not_after: u64, startup_secs: u64) -> Arc<Self> {
+    pub(crate) fn new(
+        limits: ServerLimits,
+        sizing: &ServerSizing,
+        not_after: u64,
+        startup_secs: u64,
+    ) -> Arc<Self> {
         // @SECURITY Scale per-IP memory and file shares from the connection ratio (1/8 at defaults, up to 1/1 for
         // single-IP load tests), flooring memory at one full request body plus one static chunk so a single stream
         // cannot stall on its own share
@@ -132,7 +150,11 @@ impl SharedLimits {
         let memory_floor = (MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_SIZE)
             .min(limits.max_memory_bytes);
         let ip_memory_cap = scaled_memory.max(memory_floor);
-        let ip_file_cap = ((MAX_OPEN_STATIC_FILES * share_num) / share_den).max(1);
+        let ip_file_cap = ((sizing.max_open_files * share_num) / share_den).max(1);
+        let tracked_ips = limits
+            .max_connections
+            .saturating_mul(TRACKED_IPS_PER_CONNECTION)
+            .max(MIN_TRACKED_IPS);
 
         let warn_from = first_expiry_warning_secs(not_after);
         let next_expiry_warning_secs = if startup_secs >= warn_from {
@@ -142,19 +164,28 @@ impl SharedLimits {
         };
         Arc::new(Self {
             limits,
+            max_tcp_connections: sizing.max_tcp_connections,
+            max_open_files: sizing.max_open_files,
             ip_memory_cap,
             ip_file_cap,
+            max_ip_shard_entries: tracked_ips.div_ceil(IP_SHARDS),
             not_after,
             memory_used: AtomicUsize::new(0),
             active_connections: AtomicUsize::new(0),
+            active_tcp_connections: AtomicUsize::new(0),
             half_open_quic: AtomicUsize::new(0),
             open_files: AtomicUsize::new(0),
             has_memory_waiters: AtomicBool::new(false),
             has_file_waiters: AtomicBool::new(false),
             summary_armed: AtomicBool::new(false),
-            rejections: std::array::from_fn(|_| AtomicU64::new(0)),
+            rejections: (0..sizing.io_workers)
+                .map(|_| CacheAligned(std::array::from_fn(|_| AtomicU64::new(0))))
+                .collect(),
+            accept_pauses: AtomicU64::new(0),
+            last_accept_error: AtomicI32::new(0),
             wakers: OnceLock::new(),
-            per_ip: Mutex::new(HashMap::new()),
+            ip_hasher: RandomState::new(),
+            per_ip: std::array::from_fn(|_| CacheAligned(Mutex::new(HashMap::new()))),
             housekeeping: Mutex::new(Housekeeping {
                 next_summary_at: None,
                 last_ip_sweep_at: None,
@@ -193,11 +224,11 @@ impl SharedLimits {
         if self.should_pause_for_memory(None) {
             return true;
         }
-        if self.open_files.load(Ordering::Relaxed) < MAX_OPEN_STATIC_FILES {
+        if self.open_files.load(Ordering::Relaxed) < self.max_open_files {
             return false;
         }
         self.has_file_waiters.store(true, Ordering::SeqCst);
-        self.open_files.load(Ordering::SeqCst) >= MAX_OPEN_STATIC_FILES
+        self.open_files.load(Ordering::SeqCst) >= self.max_open_files
     }
 
     /// Reserves one open static file slot under both the global and per-IP memory and open-file caps.
@@ -215,7 +246,7 @@ impl SharedLimits {
         }
         if !try_increment_with_waiter(
             &self.open_files,
-            MAX_OPEN_STATIC_FILES,
+            self.max_open_files,
             &self.has_file_waiters,
         ) {
             self.release_files(0, ip_counters);
@@ -234,11 +265,10 @@ impl SharedLimits {
         now: Instant,
     ) -> QuicDecision {
         let reject = |reason| {
-            self.record_rejection(reason, now);
             if is_validated {
-                QuicDecision::Refuse
+                QuicDecision::Refuse(reason)
             } else {
-                QuicDecision::Ignore
+                QuicDecision::Ignore(reason)
             }
         };
         if self.is_over_memory_cap() {
@@ -270,52 +300,47 @@ impl SharedLimits {
             self.half_open_quic.fetch_sub(1, Ordering::Relaxed);
             return reject(RejectionReason::MaxConnections);
         }
-        QuicDecision::Accept(PeerGuard::new(self.clone(), None, None, true))
+        QuicDecision::Accept(PeerGuard::new(self.clone(), None, None, false))
     }
 
-    pub(crate) fn admit_tcp(self: &Arc<Self>, ip_key: IpKey, now: Instant) -> Option<PeerGuard> {
+    pub(crate) fn admit_tcp(
+        self: &Arc<Self>,
+        ip_key: IpKey,
+        now: Instant,
+    ) -> Result<PeerGuard, RejectionReason> {
         if self.is_over_memory_cap() {
-            self.record_rejection(RejectionReason::MemoryCap, now);
-            return None;
+            return Err(RejectionReason::MemoryCap);
         }
         if !try_increment_bounded(&self.active_connections, self.limits.max_connections) {
-            self.record_rejection(RejectionReason::MaxConnections, now);
-            return None;
+            return Err(RejectionReason::MaxConnections);
         }
-        let counters = match self.try_claim_ip(ip_key, now, true) {
-            Ok(counters) => counters,
-            Err(reason) => {
-                self.active_connections.fetch_sub(1, Ordering::Relaxed);
-                self.record_rejection(reason, now);
-                return None;
-            }
-        };
-        Some(PeerGuard::new(
+        if !try_increment_bounded(&self.active_tcp_connections, self.max_tcp_connections) {
+            self.active_connections.fetch_sub(1, Ordering::Relaxed);
+            return Err(RejectionReason::MaxConnections);
+        }
+        let counters = self.try_claim_ip(ip_key, now, true).inspect_err(|_| {
+            self.active_tcp_connections.fetch_sub(1, Ordering::Relaxed);
+            self.active_connections.fetch_sub(1, Ordering::Relaxed);
+        })?;
+        Ok(PeerGuard::new(
             self.clone(),
             Some(ip_key),
             Some(counters),
-            false,
+            true,
         ))
     }
 
-    pub(crate) fn record_rejection(&self, reason: RejectionReason, now: Instant) {
-        self.rejections[reason as usize].fetch_add(1, Ordering::SeqCst);
-        if self.summary_armed.load(Ordering::SeqCst) {
-            return;
-        }
-        let should_wake = {
-            let mut state = self.housekeeping.lock().expect("housekeeping poisoned");
-            if state.next_summary_at.is_none() {
-                state.next_summary_at = Some(now + REJECTION_SUMMARY_INTERVAL);
-                self.summary_armed.store(true, Ordering::SeqCst);
-                true
-            } else {
-                false
-            }
-        };
-        if should_wake && let Some(primary) = self.wakers.get().and_then(|wakers| wakers.first()) {
-            let _ = primary.wake();
-        }
+    /// Counts one rejection on the cache line of `worker`, so workers rejecting a flood do not share a written line.
+    pub(crate) fn record_rejection(&self, worker: usize, reason: RejectionReason, now: Instant) {
+        self.rejections[worker].0[reason as usize].fetch_add(1, Ordering::SeqCst);
+        self.arm_summary(now);
+    }
+
+    pub(crate) fn record_accept_pause(&self, error: &io::Error, now: Instant) {
+        self.last_accept_error
+            .store(error.raw_os_error().unwrap_or(0), Ordering::SeqCst);
+        self.accept_pauses.fetch_add(1, Ordering::SeqCst);
+        self.arm_summary(now);
     }
 
     pub(crate) fn find_next_housekeeping_at(&self, now: Instant, now_secs: u64) -> Option<Instant> {
@@ -338,9 +363,8 @@ impl SharedLimits {
             if state.next_summary_at.is_some_and(|at| now >= at) {
                 state.next_summary_at = None;
                 self.summary_armed.store(false, Ordering::SeqCst);
-                if let Some(summary) = self.take_rejection_summary() {
-                    lines.push(summary);
-                }
+                lines.extend(self.take_rejection_summary());
+                lines.extend(self.take_accept_pause_summary());
             }
             if now_secs >= state.next_expiry_warning_secs {
                 lines.push(format_expiry_warning(self.not_after, now_secs));
@@ -355,19 +379,40 @@ impl SharedLimits {
             due
         };
         if should_sweep_ips {
-            let mut table = self.per_ip.lock().expect("per-IP table poisoned");
-            sweep_expired_ips(&mut table, now);
+            for shard in &self.per_ip {
+                sweep_expired_ips(&mut lock_ip_table(&shard.0), now);
+            }
         }
         lines
     }
 
+    fn arm_summary(&self, now: Instant) {
+        if self.summary_armed.load(Ordering::SeqCst) {
+            return;
+        }
+        let should_wake = {
+            let mut state = self.housekeeping.lock().expect("housekeeping poisoned");
+            if state.next_summary_at.is_none() {
+                state.next_summary_at = Some(now + REJECTION_SUMMARY_INTERVAL);
+                self.summary_armed.store(true, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        };
+        if should_wake && let Some(primary) = self.wakers.get().and_then(|wakers| wakers.first()) {
+            let _ = primary.wake();
+        }
+    }
+
     fn take_rejection_summary(&self) -> Option<String> {
         let mut counts = [0u64; REJECTION_COUNT];
-        let mut total = 0u64;
-        for (slot, counter) in counts.iter_mut().zip(&self.rejections) {
-            *slot = counter.swap(0, Ordering::SeqCst);
-            total += *slot;
+        for worker in &self.rejections {
+            for (slot, counter) in counts.iter_mut().zip(&worker.0) {
+                *slot += counter.swap(0, Ordering::SeqCst);
+            }
         }
+        let total: u64 = counts.iter().sum();
         if total == 0 {
             return None;
         }
@@ -376,7 +421,10 @@ impl SharedLimits {
         } else {
             "connections"
         };
-        let mut line = format!("rejected {total} {noun} in last 60s (");
+        let mut line = format!(
+            "rejected {total} {noun} in last {}s (",
+            REJECTION_SUMMARY_INTERVAL.as_secs()
+        );
         let mut is_first = true;
         for (reason, count) in RejectionReason::ALL.into_iter().zip(counts) {
             if count == 0 {
@@ -392,8 +440,30 @@ impl SharedLimits {
         Some(line)
     }
 
+    fn take_accept_pause_summary(&self) -> Option<String> {
+        let pauses = self.accept_pauses.swap(0, Ordering::SeqCst);
+        if pauses == 0 {
+            return None;
+        }
+        let mut line = format!(
+            "TCP accept paused {} in last {}s",
+            format_count(pauses as usize, "time"),
+            REJECTION_SUMMARY_INTERVAL.as_secs()
+        );
+        let code = self.last_accept_error.load(Ordering::SeqCst);
+        if code != 0 {
+            let _ = write!(line, ", last error: {}", io::Error::from_raw_os_error(code));
+        }
+        Some(line)
+    }
+
+    fn lock_ip_shard(&self, ip_key: IpKey) -> MutexGuard<'_, HashMap<IpKey, IpEntry>> {
+        let shard = self.ip_hasher.hash_one(ip_key) as usize % IP_SHARDS;
+        lock_ip_table(&self.per_ip[shard].0)
+    }
+
     fn check_ip_room(&self, ip_key: IpKey, now: Instant) -> Result<(), RejectionReason> {
-        let table = self.per_ip.lock().expect("per-IP table poisoned");
+        let table = self.lock_ip_shard(ip_key);
         let Some(entry) = table.get(&ip_key) else {
             return Ok(());
         };
@@ -412,7 +482,7 @@ impl SharedLimits {
     }
 
     fn bind_ip_counters(&self, ip_key: IpKey, now: Instant) -> Arc<IpCounters> {
-        let mut table = self.per_ip.lock().expect("per-IP table poisoned");
+        let mut table = self.lock_ip_shard(ip_key);
         self.evict_idle_ips_if_full(&mut table, ip_key, now);
         table
             .entry(ip_key)
@@ -427,7 +497,7 @@ impl SharedLimits {
         now: Instant,
         check_memory: bool,
     ) -> Result<Arc<IpCounters>, RejectionReason> {
-        let mut table = self.per_ip.lock().expect("per-IP table poisoned");
+        let mut table = self.lock_ip_shard(ip_key);
         self.evict_idle_ips_if_full(&mut table, ip_key, now);
         let entry = table.entry(ip_key).or_insert_with(|| IpEntry::new(now));
         if check_memory && entry.counters.memory.load(Ordering::Relaxed) >= self.ip_memory_cap {
@@ -454,19 +524,18 @@ impl SharedLimits {
         ip_key: IpKey,
         now: Instant,
     ) {
-        let max_entries = self.limits.max_connections.saturating_mul(4).max(1024);
-        if !table.contains_key(&ip_key) && table.len() >= max_entries {
+        if !table.contains_key(&ip_key) && table.len() >= self.max_ip_shard_entries {
             sweep_expired_ips(table, now);
             // @SECURITY Drop idle rate-window entries under /64 churn while retaining any entry whose `IpCounters`
             // are still held by an in-flight guard so a reconnecting IP cannot reset its active memory or file share
-            if table.len() > max_entries / 2 {
+            if table.len() > self.max_ip_shard_entries / 2 {
                 table.retain(|_, entry| is_ip_retained(entry));
             }
         }
     }
 
     fn release_ip(&self, ip_key: IpKey) {
-        let mut table = self.per_ip.lock().expect("per-IP table poisoned");
+        let mut table = self.lock_ip_shard(ip_key);
         if let Some(entry) = table.get_mut(&ip_key) {
             entry.connections = entry.connections.saturating_sub(1);
         }
@@ -491,7 +560,7 @@ impl SharedLimits {
     fn release_files(&self, global_delta: usize, ip_counters: Option<&Arc<IpCounters>>) {
         let global_crossed = if global_delta > 0 {
             let prev = self.open_files.fetch_sub(global_delta, Ordering::SeqCst);
-            prev >= MAX_OPEN_STATIC_FILES && prev - global_delta < MAX_OPEN_STATIC_FILES
+            prev >= self.max_open_files && prev - global_delta < self.max_open_files
         } else {
             false
         };
@@ -512,6 +581,7 @@ pub(crate) struct PeerGuard {
     counted_ip      : Option<IpKey>,
     ip_counters     : Option<Arc<IpCounters>>,
     is_handshaking  : bool,
+    is_tcp          : bool,
 }
 
 impl PeerGuard {
@@ -550,29 +620,22 @@ impl PeerGuard {
         self.ip_counters = Some(counters);
     }
 
-    pub(crate) fn admit_ip(&mut self, ip_key: IpKey, now: Instant) -> bool {
+    pub(crate) fn admit_ip(&mut self, ip_key: IpKey, now: Instant) -> Result<(), RejectionReason> {
         if self.counted_ip.is_some() {
-            return true;
+            return Ok(());
         }
         let check_memory = self.ip_counters.is_none();
-        match self.shared.try_claim_ip(ip_key, now, check_memory) {
-            Ok(counters) => {
-                if self.ip_counters.is_none() {
-                    if self.accounted_bytes > 0 {
-                        counters
-                            .memory
-                            .fetch_add(self.accounted_bytes, Ordering::SeqCst);
-                    }
-                    self.ip_counters = Some(counters);
-                }
-                self.counted_ip = Some(ip_key);
-                true
+        let counters = self.shared.try_claim_ip(ip_key, now, check_memory)?;
+        if self.ip_counters.is_none() {
+            if self.accounted_bytes > 0 {
+                counters
+                    .memory
+                    .fetch_add(self.accounted_bytes, Ordering::SeqCst);
             }
-            Err(reason) => {
-                self.shared.record_rejection(reason, now);
-                false
-            }
+            self.ip_counters = Some(counters);
         }
+        self.counted_ip = Some(ip_key);
+        Ok(())
     }
 
     pub(crate) fn sync_memory(&mut self, live_bytes: usize) {
@@ -594,14 +657,15 @@ impl PeerGuard {
         shared: Arc<SharedLimits>,
         counted_ip: Option<IpKey>,
         ip_counters: Option<Arc<IpCounters>>,
-        is_handshaking: bool,
+        is_tcp: bool,
     ) -> Self {
         Self {
             shared,
             accounted_bytes: 0,
             counted_ip,
             ip_counters,
-            is_handshaking,
+            is_handshaking: !is_tcp,
+            is_tcp,
         }
     }
 }
@@ -613,6 +677,11 @@ impl Drop for PeerGuard {
             .release_memory(self.accounted_bytes, self.ip_counters.as_ref());
         if let Some(ip_key) = self.counted_ip.take() {
             self.shared.release_ip(ip_key);
+        }
+        if self.is_tcp {
+            self.shared
+                .active_tcp_connections
+                .fetch_sub(1, Ordering::Relaxed);
         }
         self.shared
             .active_connections
@@ -655,6 +724,10 @@ struct Housekeeping {
     next_expiry_warning_secs: u64,
 }
 
+/// Aligns a value to 128 bytes so another value does not share its cache lines, since x86 cores prefetch lines in pairs.
+#[repr(align(128))]
+struct CacheAligned<T>(T);
+
 fn try_increment_bounded(counter: &AtomicUsize, cap: usize) -> bool {
     counter
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -674,6 +747,12 @@ fn try_increment_with_waiter(counter: &AtomicUsize, cap: usize, waiter_flag: &At
             (current < cap).then_some(current + 1)
         })
         .is_ok()
+}
+
+fn lock_ip_table(
+    shard: &Mutex<HashMap<IpKey, IpEntry>>,
+) -> MutexGuard<'_, HashMap<IpKey, IpEntry>> {
+    shard.lock().expect("per-IP table poisoned")
 }
 
 fn is_ip_retained(entry: &IpEntry) -> bool {
@@ -705,7 +784,14 @@ impl SharedLimits {
         self.open_files.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn max_open_files(&self) -> usize {
+        self.max_open_files
+    }
+
     pub(crate) fn tracked_ip_count(&self) -> usize {
-        self.per_ip.lock().expect("per-IP table poisoned").len()
+        self.per_ip
+            .iter()
+            .map(|shard| lock_ip_table(&shard.0).len())
+            .sum()
     }
 }

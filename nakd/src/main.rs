@@ -75,6 +75,9 @@ fn serve(options: &ServeOptions) -> Result<(), String> {
     }
     let mode = if site.is_dev() { "dev" } else { "production" };
     let server = Server::start(&site)?;
+    for notice in server.notices() {
+        println!("{LOG_PREFIX} {notice}");
+    }
     let links = site.format_links(server.port());
     let plural = if links.len() == 1 { "" } else { "s" };
     println!(

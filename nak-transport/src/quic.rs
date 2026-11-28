@@ -2,10 +2,12 @@
 //! Server endpoints sharing a config share one bounded address-token log and one single-use resumption ticket store.
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use quinn_proto::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn_proto::{
-    BloomTokenLog, ClientConfig, IdleTimeout, ServerConfig, TransportConfig, VarInt,
+    BloomTokenLog, ClientConfig, IdleTimeout, ServerConfig, TokenLog, TokenReuseError,
+    TransportConfig, VarInt,
 };
 
 use nak_abi::wire::{
@@ -18,9 +20,12 @@ use crate::{
     build_server_quic_tls_config,
 };
 
-/// Address-validation token Bloom filter size (2 MiB, replacing `quinn-proto`'s 10 MiB default).
-const TOKEN_LOG_BYTES: usize = 2 << 20;
-const TOKEN_LOG_EXPECTED_HITS: u64 = 200_000;
+/// Address-validation token Bloom filter bits per expected token use, split by `quinn-proto` between two period filters.
+const TOKEN_LOG_BITS_PER_USE: u64 = 84;
+/// Hashes for the 42 bits per use of one period filter, false positives near 2e-9 at the expected load.
+const TOKEN_LOG_HASHES: u32 = 29;
+/// Expected uses of one token log shard, where the switch of `quinn-proto` from a set to a Bloom filter took 4 ms.
+const TOKEN_USES_PER_SHARD: u64 = 200_000;
 /// Per-connection unacknowledged server send window (four client stream windows).
 const SERVER_SEND_WINDOW: u64 = 2 << 20;
 const RING_HOLDS_INITIAL_SUITE: &str =
@@ -30,10 +35,11 @@ pub fn build_server_quic_config(
     cert_der: Vec<u8>,
     server_seed: &[u8; 32],
     sessions: Arc<ServerSessionStore>,
+    expected_token_uses: u64,
     clock: Arc<dyn Clock>,
 ) -> Result<Arc<ServerConfig>, rustls::Error> {
     let tls = build_server_quic_tls_config(cert_der, server_seed, sessions, clock.clone())?;
-    Ok(wrap_server_tls(tls, clock))
+    Ok(wrap_server_tls(tls, expected_token_uses, clock))
 }
 
 /// Callers keep one config per `(origin, expected_publisher_key)` so connections share one token store.
@@ -46,7 +52,11 @@ pub fn build_client_quic_config(
     Ok(wrap_client_tls(tls))
 }
 
-fn wrap_server_tls(tls: Arc<rustls::ServerConfig>, clock: Arc<dyn Clock>) -> Arc<ServerConfig> {
+fn wrap_server_tls(
+    tls: Arc<rustls::ServerConfig>,
+    expected_token_uses: u64,
+    clock: Arc<dyn Clock>,
+) -> Arc<ServerConfig> {
     let crypto = QuicServerConfig::try_from(tls).expect(RING_HOLDS_INITIAL_SUITE);
     let mut transport = TransportConfig::default();
     transport
@@ -67,11 +77,8 @@ fn wrap_server_tls(tls: Arc<rustls::ServerConfig>, clock: Arc<dyn Clock>) -> Arc
     config
         .validation_token
         .sent(1)
-        .lifetime(std::time::Duration::from_secs(crate::MAX_TICKET_TTL_SECS))
-        .log(Arc::new(BloomTokenLog::new_expected_items(
-            TOKEN_LOG_BYTES,
-            TOKEN_LOG_EXPECTED_HITS,
-        )));
+        .lifetime(Duration::from_secs(crate::MAX_TICKET_TTL_SECS))
+        .log(Arc::new(ShardedTokenLog::new(expected_token_uses)));
     Arc::new(config)
 }
 
@@ -90,6 +97,39 @@ fn wrap_client_tls(tls: Arc<rustls::ClientConfig>) -> ClientConfig {
     let mut config = ClientConfig::new(Arc::new(crypto));
     config.transport_config(Arc::new(transport));
     config
+}
+
+// @PERF `quinn-proto 0.11.19` fills each period filter as a set and rebuilds it as a Bloom filter under its lock, so one
+// shared log of a large server stalls every worker for seconds, and shards of a fixed size keep that switch short
+struct ShardedTokenLog {
+    shards: Box<[BloomTokenLog]>,
+}
+
+impl ShardedTokenLog {
+    fn new(expected_token_uses: u64) -> Self {
+        let shard_count = expected_token_uses.div_ceil(TOKEN_USES_PER_SHARD).max(1);
+        let shard_uses = expected_token_uses.div_ceil(shard_count);
+        let shard_bytes = shard_uses.saturating_mul(TOKEN_LOG_BITS_PER_USE) / 8;
+        let shard_bytes = usize::try_from(shard_bytes).unwrap_or(usize::MAX);
+        Self {
+            shards: (0..shard_count)
+                .map(|_| BloomTokenLog::new(shard_bytes, TOKEN_LOG_HASHES))
+                .collect(),
+        }
+    }
+}
+
+impl TokenLog for ShardedTokenLog {
+    fn check_and_insert(
+        &self,
+        nonce: u128,
+        issued: SystemTime,
+        lifetime: Duration,
+    ) -> Result<(), TokenReuseError> {
+        // `quinn-proto` keeps the low 64 bits of the random nonce in the filter, so the shard reads the high 64
+        let shard = ((nonce >> 64) as u64 % self.shards.len() as u64) as usize;
+        self.shards[shard].check_and_insert(nonce, issued, lifetime)
+    }
 }
 
 fn build_idle_timeout() -> IdleTimeout {

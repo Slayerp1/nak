@@ -5,7 +5,7 @@ use rustls::{ClientConnection, Connection, HandshakeKind, InconsistentKeys, Serv
 use rustls_pki_types::ServerName;
 
 use super::*;
-use crate::test_support::{NOT_AFTER, NOW, SERVER_KEY, TestClock, build_leaf};
+use crate::test_support::{NOT_AFTER, NOW, SERVER_KEY, TICKET_CAPACITY, TestClock, build_leaf};
 
 #[test]
 fn a_server_refuses_the_leaf_of_another_key() {
@@ -42,8 +42,13 @@ fn a_repeat_tcp_connection_does_not_resume_and_a_tcp_server_does_not_issue_a_tic
     ];
     for (name, is_quic_client, is_quic_server, expected_tickets, second_handshake) in rows {
         let clock: Arc<dyn Clock> = TestClock::new(NOW);
-        let store =
-            is_quic_server.then(|| Arc::new(ServerSessionStore::new(NOT_AFTER, clock.clone())));
+        let store = is_quic_server.then(|| {
+            Arc::new(ServerSessionStore::new(
+                NOT_AFTER,
+                TICKET_CAPACITY,
+                clock.clone(),
+            ))
+        });
         let server = match &store {
             Some(store) => build_server_quic_tls_config(
                 build_leaf(),
@@ -75,7 +80,7 @@ fn a_repeat_tcp_connection_does_not_resume_and_a_tcp_server_does_not_issue_a_tic
 #[test]
 fn a_ticket_resumes_once_within_the_delegation_and_the_store_stays_bounded() {
     let clock = TestClock::new(NOW);
-    let store = ServerSessionStore::new(NOT_AFTER, clock.clone());
+    let store = ServerSessionStore::new(NOT_AFTER, TICKET_CAPACITY, clock.clone());
     assert!(store.put(vec![1; 32], vec![0xAA]));
     assert_eq!(store.take(&[1; 32]), Some(vec![0xAA]));
     assert_eq!(store.take(&[1; 32]), None);
@@ -86,13 +91,14 @@ fn a_ticket_resumes_once_within_the_delegation_and_the_store_stays_bounded() {
     assert!(!store.put(vec![3; 32], vec![0xCC]));
 
     let far = TestClock::new(NOW);
-    let store = ServerSessionStore::new(NOW + 10 * MAX_TICKET_TTL_SECS, far.clone());
+    let store =
+        ServerSessionStore::new(NOW + 10 * MAX_TICKET_TTL_SECS, TICKET_CAPACITY, far.clone());
     assert!(store.put(vec![4; 32], vec![0xDD]));
     far.set(Some(NOW + MAX_TICKET_TTL_SECS));
     assert_eq!(store.take(&[4; 32]), None);
 
-    let full = ServerSessionStore::new(NOT_AFTER, TestClock::new(NOW));
-    let per_shard = (SESSION_CAPACITY / SESSION_SHARDS) as u32;
+    let full = ServerSessionStore::new(NOT_AFTER, TICKET_CAPACITY, TestClock::new(NOW));
+    let per_shard = full.shard_capacity as u32;
     let key_of = |i: u32| [&[0][..], &i.to_le_bytes()].concat();
     for i in 0..=per_shard {
         assert!(full.put(key_of(i), vec![0xEE]));
@@ -100,12 +106,30 @@ fn a_ticket_resumes_once_within_the_delegation_and_the_store_stays_bounded() {
     assert_eq!(full.take(&key_of(0)), None);
     assert_eq!(full.take(&key_of(1)), Some(vec![0xEE]));
     assert_eq!(full.take(&key_of(per_shard)), Some(vec![0xEE]));
+
+    // A full shard skips the entry of taken ticket 1 and evicts ticket 2, the oldest one it still holds
+    for i in per_shard + 1..=per_shard + 3 {
+        assert!(full.put(key_of(i), vec![0xEE]));
+    }
+    assert_eq!(full.take(&key_of(2)), None);
+    assert_eq!(full.take(&key_of(3)), Some(vec![0xEE]));
+
+    for i in 0..1000 {
+        let key = key_of(1_000_000 + i);
+        assert!(full.put(key.clone(), vec![0xEE]));
+        assert_eq!(full.take(&key), Some(vec![0xEE]));
+    }
+    let order_len = full.shards[0].lock().unwrap().order.len();
+    assert!(order_len < 1000, "{order_len}");
+
+    let large = ServerSessionStore::new(NOT_AFTER, 1 << 21, TestClock::new(NOW));
+    assert!(large.shard_capacity <= TICKETS_PER_SHARD);
 }
 
 #[test]
 fn a_store_refuses_and_drops_its_tickets_while_the_clock_reads_before_1970() {
     let clock = TestClock::new(NOW);
-    let store = ServerSessionStore::new(NOT_AFTER, clock.clone());
+    let store = ServerSessionStore::new(NOT_AFTER, TICKET_CAPACITY, clock.clone());
     assert!(store.put(vec![1; 32], vec![0xAA]));
     clock.set(None);
     assert!(!store.can_cache());

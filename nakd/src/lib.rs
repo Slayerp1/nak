@@ -1,11 +1,12 @@
 //! `nak/1` server daemon serving signed `.nak` apps over QUIC and TLS 1.3 over TCP.
 //! Startup validates the server delegation and preloads verified apps before launching the `mio` I/O loop.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod catalog;
 mod core;
 mod io_loop;
 mod limits;
+mod os;
 mod startup;
 mod static_files;
 

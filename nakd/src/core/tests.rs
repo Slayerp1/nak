@@ -25,7 +25,7 @@ use super::*;
 use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
 use crate::test_support::{
     PUBLISHER_KEY, TempDir, build_image, build_large_image, build_open, build_request,
-    build_symbols,
+    build_symbols, build_test_sizing,
 };
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
@@ -1018,8 +1018,9 @@ impl Harness {
     fn from_options(dir: TempDir, keys: TempDir, options: &ServeOptions, index: Vec<u8>) -> Self {
         let now_secs = SystemClock.unix_secs().unwrap();
         let site = Site::prepare(options, now_secs).unwrap();
-        let configs = ServerConfigs::build(&site, Arc::new(SystemClock)).unwrap();
-        let core = ServerCore::new(site.catalog.clone(), &configs);
+        let sizing = build_test_sizing(&site.limits);
+        let configs = ServerConfigs::build(&site, &sizing, Arc::new(SystemClock)).unwrap();
+        let core = ServerCore::new(site.catalog.clone(), &configs, 0);
         Self {
             dir,
             _keys: keys,

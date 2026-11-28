@@ -13,17 +13,17 @@ use nak_pack::{build_delegation, derive_pubkey};
 
 use super::*;
 use crate::limits::{
-    HANDSHAKE_TIMEOUT, HANDSHAKE_WINDOW, HEADER_TIMEOUT, MAX_OPEN_STATIC_FILES,
-    REJECTION_SUMMARY_INTERVAL, RETRY_THRESHOLD,
+    HANDSHAKE_TIMEOUT, HANDSHAKE_WINDOW, HEADER_TIMEOUT, REJECTION_SUMMARY_INTERVAL,
+    RETRY_THRESHOLD,
 };
 use crate::startup::{SECS_PER_DAY, first_expiry_warning_secs};
 use crate::static_files::{STATIC_CHUNK_SIZE, StaticOpenError};
-use crate::test_support::{NOW, SERVER_KEY};
+use crate::test_support::{NOW, SERVER_KEY, build_test_sizing};
 
 #[test]
 fn cross_endpoint_zero_rtt_ticket_replay_is_rejected_on_the_second_core() {
     let mut harness = Harness::new();
-    let mut second_core = ServerCore::new(harness.catalog.clone(), &harness.configs);
+    let mut second_core = ServerCore::new(harness.catalog.clone(), &harness.configs, 1);
     let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
 
     // Warm one single-use session ticket on the first ServerCore
@@ -848,8 +848,9 @@ fn mux_protocol_error_rejection_summary_60s_cadence_and_daily_delegation_warning
     };
     let site = Site::prepare(&options, NOW).unwrap();
     assert!(site.notices().is_empty());
-    let configs = ServerConfigs::build(&site, Arc::new(SystemClock)).unwrap();
-    let mut core = ServerCore::new(site.catalog.clone(), &configs);
+    let sizing = build_test_sizing(&site.limits);
+    let configs = ServerConfigs::build(&site, &sizing, Arc::new(SystemClock)).unwrap();
+    let mut core = ServerCore::new(site.catalog.clone(), &configs, 0);
     let t0 = Instant::now();
 
     // Quiet interval emits zero log lines
@@ -1647,7 +1648,10 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
         harness.pump_tcp(&mut client);
         other_hogs.push(client);
     }
-    assert_eq!(harness.core.shared().open_files(), MAX_OPEN_STATIC_FILES);
+    assert_eq!(
+        harness.core.shared().open_files(),
+        harness.core.shared().max_open_files()
+    );
 
     let mut waiting_honest = harness.connect_tcp_at(ipv4_client(90, 58_300)).unwrap();
     let paused_honest_sid = waiting_honest
@@ -2141,14 +2145,11 @@ fn releasing_memory_or_file_caps_wakes_all_registered_worker_polls() {
     let mut poll_b = Poll::new().unwrap();
     let waker_a = Arc::new(Waker::new(poll_a.registry(), Token(1)).unwrap());
     let waker_b = Arc::new(Waker::new(poll_b.registry(), Token(2)).unwrap());
-    let shared = SharedLimits::new(
-        ServerLimits {
-            max_memory_bytes: 1024,
-            ..ServerLimits::default()
-        },
-        NOW + 3600,
-        NOW,
-    );
+    let limits = ServerLimits {
+        max_memory_bytes: 1024,
+        ..ServerLimits::default()
+    };
+    let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
     shared.register_wakers(vec![waker_a, waker_b]);
 
     let mut guard = shared
@@ -2168,12 +2169,18 @@ fn releasing_memory_or_file_caps_wakes_all_registered_worker_polls() {
     // Open-file waiter wakeup across both registered worker polls
     let mut file_poll_a = Poll::new().unwrap();
     let mut file_poll_b = Poll::new().unwrap();
-    let file_shared = SharedLimits::new(ServerLimits::default(), NOW + 3600, NOW);
+    let file_limits = ServerLimits::default();
+    let file_shared = SharedLimits::new(
+        file_limits,
+        &build_test_sizing(&file_limits),
+        NOW + 3600,
+        NOW,
+    );
     file_shared.register_wakers(vec![
         Arc::new(Waker::new(file_poll_a.registry(), Token(1)).unwrap()),
         Arc::new(Waker::new(file_poll_b.registry(), Token(2)).unwrap()),
     ]);
-    let mut guards: Vec<_> = (0..MAX_OPEN_STATIC_FILES)
+    let mut guards: Vec<_> = (0..file_shared.max_open_files())
         .map(|_| file_shared.try_acquire_file(None).unwrap())
         .collect();
     assert!(file_shared.try_acquire_file(None).is_none());
@@ -2191,14 +2198,11 @@ fn releasing_memory_or_file_caps_wakes_all_registered_worker_polls() {
 
 #[test]
 fn per_ip_table_sweeps_idle_slash64_entries_at_capacity_and_housekeeping() {
-    let shared = SharedLimits::new(
-        ServerLimits {
-            max_connections: 1,
-            ..ServerLimits::default()
-        },
-        NOW + 3600,
-        NOW,
-    );
+    let limits = ServerLimits {
+        max_connections: 1,
+        ..ServerLimits::default()
+    };
+    let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
     let t0 = Instant::now();
 
     // Hold one in-flight OpenFileGuard after its connection closes so its IpCounters stay retained across sweeps
@@ -2277,6 +2281,48 @@ fn endpoint_reply_queue_caps_at_512_and_alternates_fairly_with_ready_connections
         .filter(|(tx, bytes)| tx.destination != live.addr && (bytes[0] & 0xF0) == 0xF0)
         .count();
     assert_eq!(retry_count, MAX_ENDPOINT_REPLIES);
+}
+
+#[test]
+fn tcp_stops_at_the_cap_of_the_open_file_limit_while_quic_still_admits() {
+    let limits = ServerLimits::default();
+    let sizing = ServerSizing::calculate(&limits, 1, 2, 2, Some(2048)).unwrap();
+    assert!(sizing.max_tcp_connections < limits.max_connections);
+    let shared = SharedLimits::new(limits, &sizing, NOW + 3600, NOW);
+    let now = Instant::now();
+
+    let mut guards: Vec<_> = (0..sizing.max_tcp_connections as u32)
+        .map(|host| shared.admit_tcp(IpKey::V4(host), now).unwrap())
+        .collect();
+    let next = IpKey::V4(u32::MAX);
+    assert_eq!(
+        shared.admit_tcp(next, now).err(),
+        Some(RejectionReason::MaxConnections)
+    );
+    assert_eq!(shared.active_connections(), sizing.max_tcp_connections);
+    assert!(matches!(
+        shared.admit_quic(next, false, now),
+        QuicDecision::Accept(_)
+    ));
+
+    guards.pop();
+    assert!(shared.admit_tcp(next, now).is_ok());
+}
+
+#[test]
+fn one_summary_adds_up_the_rejections_of_every_worker() {
+    let limits = ServerLimits::default();
+    let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
+    let t0 = Instant::now();
+    shared.record_rejection(0, RejectionReason::MaxConnections, t0);
+    shared.record_rejection(1, RejectionReason::MaxConnections, t0);
+    shared.record_rejection(1, RejectionReason::ProtocolError, t0);
+
+    let lines = shared.run_housekeeping(t0 + REJECTION_SUMMARY_INTERVAL, NOW + 60);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("rejected 3 connections"), "{lines:?}");
+    assert!(lines[0].contains("max_connections=2"), "{lines:?}");
+    assert!(lines[0].contains("protocol_error=1"), "{lines:?}");
 }
 
 struct CappedWriter<'a> {

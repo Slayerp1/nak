@@ -35,8 +35,8 @@ pub(crate) const MAX_TICKET_TTL_SECS: u64 = 86_400;
 const ED25519_PKCS8_V1_PREFIX: [u8; 16] = [
     0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
-const SESSION_SHARDS: usize = 16;
-const SESSION_CAPACITY: usize = 16_384;
+const MIN_SESSION_SHARDS: usize = 16;
+const TICKETS_PER_SHARD: usize = 1024;
 
 pub trait Clock: TimeProvider + TimeSource {
     /// Unix seconds since 1970-01-01 UTC, or `None` if the clock is set before 1970.
@@ -74,15 +74,22 @@ pub enum PeerDelegationError {
 
 // @SECURITY `take` removes tickets atomically so each ticket resumes at most one connection across all server endpoints
 pub struct ServerSessionStore {
-    shards: [Mutex<SessionShard>; SESSION_SHARDS],
+    shards: Box<[Mutex<SessionShard>]>,
+    shard_capacity: usize,
     delegation_not_after: u64,
     clock: Arc<dyn Clock>,
 }
 
 impl ServerSessionStore {
-    pub fn new(delegation_not_after: u64, clock: Arc<dyn Clock>) -> Self {
+    pub fn new(delegation_not_after: u64, capacity: usize, clock: Arc<dyn Clock>) -> Self {
+        // @PERF A shard holds about `TICKETS_PER_SHARD` tickets at every capacity, so its eviction and trim stay short
+        let shard_count = capacity
+            .div_ceil(TICKETS_PER_SHARD)
+            .next_power_of_two()
+            .clamp(MIN_SESSION_SHARDS, usize::from(u16::MAX) + 1);
         Self {
-            shards: std::array::from_fn(|_| Mutex::default()),
+            shards: (0..shard_count).map(|_| Mutex::default()).collect(),
+            shard_capacity: (capacity / shard_count).max(1),
             delegation_not_after,
             clock,
         }
@@ -93,6 +100,7 @@ impl ServerSessionStore {
 impl fmt::Debug for ServerSessionStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerSessionStore")
+            .field("shard_capacity", &self.shard_capacity)
             .field("delegation_not_after", &self.delegation_not_after)
             .finish_non_exhaustive()
     }
@@ -111,17 +119,7 @@ impl StoresServerSessions for ServerSessionStore {
         let expires_at = now
             .saturating_add(MAX_TICKET_TTL_SECS)
             .min(self.delegation_not_after);
-        let mut shard = lock_shard(&self.shards, &key);
-        if shard.tickets.len() >= SESSION_CAPACITY / SESSION_SHARDS
-            && !shard.tickets.contains_key(&key)
-            && let Some(oldest) = shard.order.pop_front()
-        {
-            shard.tickets.remove(&oldest);
-        }
-        let ticket = StoredTicket { value, expires_at };
-        if shard.tickets.insert(key.clone(), ticket).is_none() {
-            shard.order.push_back(key);
-        }
+        lock_shard(&self.shards, &key).insert(key, value, expires_at, self.shard_capacity);
         true
     }
 
@@ -132,11 +130,7 @@ impl StoresServerSessions for ServerSessionStore {
 
     fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
         let now = self.clock.unix_secs();
-        let mut shard = lock_shard(&self.shards, key);
-        let ticket = shard.tickets.remove(key)?;
-        if let Some(at) = shard.order.iter().position(|stored| stored == key) {
-            shard.order.remove(at);
-        }
+        let ticket = lock_shard(&self.shards, key).tickets.remove(key)?;
         now.is_some_and(|now| now < ticket.expires_at)
             .then_some(ticket.value)
     }
@@ -294,10 +288,31 @@ impl ServerCertVerifier for DelegationCertVerifier {
     }
 }
 
+/// Tickets of one shard and their insertion order, where `take` leaves the entry of a taken ticket behind.
 #[derive(Default)]
 struct SessionShard {
     tickets: HashMap<Vec<u8>, StoredTicket>,
     order: VecDeque<Vec<u8>>,
+}
+
+impl SessionShard {
+    fn insert(&mut self, key: Vec<u8>, value: Vec<u8>, expires_at: u64, capacity: usize) {
+        if !self.tickets.contains_key(&key) {
+            while self.tickets.len() >= capacity
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.tickets.remove(&oldest);
+            }
+        }
+        let ticket = StoredTicket { value, expires_at };
+        if self.tickets.insert(key.clone(), ticket).is_none() {
+            self.order.push_back(key);
+        }
+        if self.order.len() >= 2 * capacity {
+            let tickets = &self.tickets;
+            self.order.retain(|key| tickets.contains_key(key));
+        }
+    }
 }
 
 struct StoredTicket {
@@ -356,15 +371,15 @@ fn is_named_by(delegation: &ParsedDelegation<'_>, server_name: &ServerName<'_>) 
         })
 }
 
-/// Selects a shard from the first byte of the random `rustls` ticket identifier.
-fn lock_shard<'a>(
-    shards: &'a [Mutex<SessionShard>; SESSION_SHARDS],
-    key: &[u8],
-) -> MutexGuard<'a, SessionShard> {
-    let shard = key
-        .first()
-        .map_or(0, |&byte| usize::from(byte) % SESSION_SHARDS);
-    shards[shard].lock().unwrap_or_else(PoisonError::into_inner)
+/// Selects a shard from the first two bytes of the random `rustls` ticket identifier.
+fn lock_shard<'a>(shards: &'a [Mutex<SessionShard>], key: &[u8]) -> MutexGuard<'a, SessionShard> {
+    let prefix = match key {
+        [first, second, ..] => u16::from_le_bytes([*first, *second]),
+        _ => 0,
+    };
+    shards[usize::from(prefix) % shards.len()]
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]

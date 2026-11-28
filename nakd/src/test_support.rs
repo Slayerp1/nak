@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,6 +14,8 @@ use nak_abi::{
     ABI_VERSION, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
     SYM_TAG_PREFIX, SYM_TAG_SIZE, TLV_TAG_TITLE,
 };
+
+use crate::startup::{ServerLimits, ServerSizing};
 
 pub(crate) const PUBLISHER_KEY: [u8; 32] = [0x15; 32];
 pub(crate) const OTHER_KEY: [u8; 32] = [0x51; 32];
@@ -49,6 +53,11 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+/// Sizes a test server as two I/O workers without an open file limit, so the caps are the same on every machine.
+pub(crate) fn build_test_sizing(limits: &ServerLimits) -> ServerSizing {
+    ServerSizing::calculate(limits, 1, 2, 2, None).unwrap()
 }
 
 pub(crate) fn build_image(key: &[u8; 32], title: Option<&str>) -> Vec<u8> {

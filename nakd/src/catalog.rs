@@ -1,5 +1,6 @@
 //! Preloaded `.nak` app catalog and serialized `LIST_APPS` payload for a served folder or single `.nak` file.
 //! Folder scans skip invalid `.nak` files with a notice, whereas serving a single invalid `.nak` file fails startup.
+#![forbid(unsafe_code)]
 
 use std::fs::{self, File};
 use std::io::Read;

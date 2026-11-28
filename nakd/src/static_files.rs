@@ -1,5 +1,6 @@
 //! Static asset resolver and chunked file reader for `StaticDir` `QUERY` jobs on local storage.
 //! Enforces canonical containment inside each app's asset root and reads regular files off `mio` threads.
+#![forbid(unsafe_code)]
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read};

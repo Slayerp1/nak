@@ -8,17 +8,11 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use crate::encoded_images::{
     BrokenImage, DecodedLevels, EncodedId, EncodedImages, EncodedSource, decode_levels,
-};
-use crate::fetch::{
-    FetchedBody, LoadError, LoadResult, LoadTimings, RemoteAddress, WakeProxy, is_nak_address,
-    spawn_fetch, spawn_symbol_fetch,
 };
 use crate::glyphs::{HostFonts, TextMetrics};
 use crate::input_region::{
@@ -27,6 +21,9 @@ use crate::input_region::{
 use crate::layout::{
     CapturedFrame, CaretTarget, ClipRect, FocusedField, LayoutError, LayoutSolveResult,
     LayoutSolver, TextSelection, TipTrigger, capture_hidden_output,
+};
+use crate::net::{
+    FetchedBody, LoadError, LoadTimings, NetClient, RemoteAddress, RemoteLoad, is_nak_address,
 };
 use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
@@ -45,7 +42,7 @@ use nak_abi::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN,
     FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
     FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, GpuPrimitive, MAX_IMAGE_SIZE, NAK_FILE_SUFFIX,
-    NakHeader, TextSplice, WatchEntry, WireRequest, WireResponse,
+    NakHeader, TextSplice, WatchEntry,
 };
 use nak_ui::{TextSpliceInput, Tone};
 
@@ -236,7 +233,7 @@ impl View {
         instance: NakInstance,
         static_title: Option<String>,
         verify_us: f64,
-        timings: Option<LoadTimings>,
+        remote_load: Option<RemoteLoad>,
     ) -> Self {
         Self::from_source(ViewSource::Guest(Guest {
             uses_jit: instance.uses_jit(),
@@ -252,7 +249,7 @@ impl View {
             dynamic_title: String::new(),
             fault_symbol: FaultSymbol::Unresolved,
             verify_us,
-            timings,
+            remote_load,
             broken_images: 0,
         }))
     }
@@ -261,11 +258,7 @@ impl View {
         Self::from_source(ViewSource::Page(page))
     }
 
-    pub fn open(
-        text: &str,
-        load_sender: &Sender<LoadResult>,
-        wake: &WakeProxy,
-    ) -> Result<Self, String> {
+    pub fn open(text: &str, net: &NetClient) -> Result<Self, String> {
         let text = text.trim();
         let is_page = text
             .get(..ABOUT_SCHEME.len())
@@ -275,7 +268,7 @@ impl View {
         }
         match GuestAddress::parse(text)? {
             GuestAddress::File(path) => Self::open_file(&path),
-            GuestAddress::Remote(remote) => Ok(Self::open_remote(remote, load_sender, wake)),
+            GuestAddress::Remote(remote) => Ok(Self::open_remote(remote, net)),
         }
     }
 
@@ -283,18 +276,9 @@ impl View {
         Self::load_file(path).map_err(|error| format!("{}: {error}", path.display()))
     }
 
-    pub fn open_remote(
-        remote: RemoteAddress,
-        load_sender: &Sender<LoadResult>,
-        wake: &WakeProxy,
-    ) -> Self {
+    pub fn open_remote(remote: RemoteAddress, net: &NetClient) -> Self {
         let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
-        spawn_fetch(
-            remote.clone(),
-            ticket,
-            load_sender.clone(),
-            Arc::clone(wake),
-        );
+        net.load(&remote, ticket);
         let mut view = Self::from_source(ViewSource::Remote(remote));
         view.state = ViewState::Loading {
             ticket,
@@ -303,18 +287,14 @@ impl View {
         view
     }
 
-    pub fn clone_fresh(
-        &self,
-        load_sender: &Sender<LoadResult>,
-        wake: &WakeProxy,
-    ) -> Result<Self, String> {
+    pub fn clone_fresh(&self, net: &NetClient) -> Result<Self, String> {
         match &self.source {
             ViewSource::Page(page) => Ok(Self::from_page(*page)),
             ViewSource::Remote(remote)
             | ViewSource::Guest(Guest {
                 address: GuestAddress::Remote(remote),
                 ..
-            }) => Ok(Self::open_remote(remote.clone(), load_sender, wake)),
+            }) => Ok(Self::open_remote(remote.clone(), net)),
             ViewSource::Guest(Guest {
                 address: GuestAddress::File(path),
                 ..
@@ -331,8 +311,8 @@ impl View {
                 static_title: Some(title),
                 ..
             }) => Cow::Borrowed(title),
-            ViewSource::Guest(guest) => strip_image_extension(guest.address.get_title()),
-            ViewSource::Remote(remote) => strip_image_extension(Cow::Borrowed(remote.get_name())),
+            ViewSource::Guest(guest) => guest.format_fallback_title(),
+            ViewSource::Remote(remote) => remote.format_title(),
             ViewSource::Page(page) => Cow::Borrowed(page.get_title()),
         }
     }
@@ -1673,7 +1653,7 @@ impl View {
         self.calculate_box_length(bar) * PAGE_STEP_EIGHTHS / 8
     }
 
-    pub fn reload(&mut self, load_sender: &Sender<LoadResult>, wake: &WakeProxy) -> bool {
+    pub fn reload(&mut self, net: &NetClient) -> bool {
         let previous_pubkey = self.get_guest().map(|guest| guest.read_header().pubkey);
         let remote = match &self.source {
             ViewSource::Page(_) => return false,
@@ -1686,7 +1666,8 @@ impl View {
                 }
             },
         };
-        self.replace(Self::open_remote(remote, load_sender, wake));
+        self.cancel_loads(net);
+        self.replace(Self::open_remote(remote, net));
         if let ViewState::Loading {
             previous_pubkey: kept,
             ..
@@ -1695,6 +1676,17 @@ impl View {
             *kept = previous_pubkey;
         }
         true
+    }
+
+    pub fn cancel_loads(&self, net: &NetClient) {
+        if let ViewState::Loading { ticket, .. } = self.state {
+            net.cancel(ticket);
+        }
+        if let ViewSource::Guest(guest) = &self.source
+            && let FaultSymbol::LookingUp { ticket } = guest.fault_symbol
+        {
+            net.cancel(ticket);
+        }
     }
 
     pub fn finish_load(&mut self, outcome: Result<FetchedBody, LoadError>) {
@@ -1709,15 +1701,16 @@ impl View {
             _ => None,
         };
         let loaded = outcome.and_then(|fetched| {
-            let created = create_instance(&fetched.body, remote.get_key())?;
+            let created = create_instance(&fetched.body, Some(&fetched.publisher))?;
             let pubkey = read_header(&fetched.body).pubkey;
+            let FetchedBody { body, load, .. } = fetched;
             let mut view = Self::new(
                 GuestAddress::Remote(remote),
-                fetched.body,
+                body,
                 created.instance,
                 created.static_title,
                 created.verify_us,
-                Some(fetched.timings),
+                Some(load),
             );
             if previous_pubkey != Some(pubkey) {
                 view.bar_reveal = BarReveal::Pending;
@@ -1735,16 +1728,16 @@ impl View {
         }
     }
 
-    pub fn request_symbol_table(&mut self, load_sender: &Sender<LoadResult>, wake: &WakeProxy) {
+    pub fn request_symbol_table(&mut self, net: &NetClient) {
         if let ViewSource::Guest(guest) = &mut self.source
             && guest.fault_symbol == FaultSymbol::Unresolved
             && let GuestAddress::Remote(remote) = &guest.address
         {
-            guest.fault_symbol = start_symbol_fetch(remote, load_sender, wake);
+            guest.fault_symbol = start_symbol_fetch(remote, guest.slug(), net);
         }
     }
 
-    pub fn request_fault_symbol(&mut self, load_sender: &Sender<LoadResult>, wake: &WakeProxy) {
+    pub fn request_fault_symbol(&mut self, net: &NetClient) {
         let Some(lookup) = self.find_fault_lookup() else {
             return;
         };
@@ -1759,7 +1752,7 @@ impl View {
                 FaultSymbol::from(read_fault_symbol(path, &lookup))
             }
             (FaultSymbol::Unresolved, GuestAddress::Remote(remote)) => {
-                start_symbol_fetch(remote, load_sender, wake)
+                start_symbol_fetch(remote, guest.slug(), net)
             }
             _ => return,
         };
@@ -2178,15 +2171,6 @@ impl GuestAddress {
             Self::Remote(remote) => Cow::Owned(remote.to_string()),
         }
     }
-
-    fn get_title(&self) -> Cow<'_, str> {
-        match self {
-            Self::File(path) => path
-                .file_name()
-                .map_or(Cow::Borrowed(""), |name| name.to_string_lossy()),
-            Self::Remote(remote) => Cow::Borrowed(remote.get_name()),
-        }
-    }
 }
 
 #[rustfmt::skip]
@@ -2198,7 +2182,7 @@ pub struct Guest {
     dynamic_title   : String,
     fault_symbol    : FaultSymbol,
     verify_us       : f64,
-    timings         : Option<LoadTimings>,
+    remote_load     : Option<RemoteLoad>,
     uses_jit        : bool,
     has_native_code : bool,
     broken_images   : usize,
@@ -2222,7 +2206,7 @@ impl Guest {
     }
 
     pub fn get_timings(&self) -> Option<LoadTimings> {
-        self.timings
+        self.remote_load.as_ref().map(|load| load.timings)
     }
 
     pub fn format_address_without_key(&self) -> Cow<'_, str> {
@@ -2256,19 +2240,31 @@ impl Guest {
         )))
     }
 
-    pub fn calculate_tx_bytes(&self) -> Option<usize> {
-        match &self.address {
-            GuestAddress::File(_) => None,
-            GuestAddress::Remote(remote) => {
-                Some(size_of::<WireRequest>() + remote.get_name().len())
-            }
-        }
+    pub fn tx_bytes(&self) -> Option<usize> {
+        self.remote_load.as_ref().map(|load| load.tx_bytes)
     }
 
-    pub fn calculate_rx_bytes(&self) -> Option<usize> {
-        match self.address {
-            GuestAddress::File(_) => None,
-            GuestAddress::Remote(_) => Some(size_of::<WireResponse>() + self.image.len()),
+    pub fn rx_bytes(&self) -> Option<usize> {
+        self.remote_load.as_ref().map(|load| load.rx_bytes)
+    }
+
+    pub fn slug(&self) -> &str {
+        self.remote_load
+            .as_ref()
+            .map_or("", |load| load.slug.as_str())
+    }
+
+    pub fn format_fallback_title(&self) -> Cow<'_, str> {
+        match (&self.address, &self.remote_load) {
+            (GuestAddress::File(path), _) => strip_image_extension(
+                path.file_name()
+                    .map_or(Cow::Borrowed(""), |name| name.to_string_lossy()),
+            ),
+            (GuestAddress::Remote(_), Some(load)) if !load.slug.is_empty() => {
+                Cow::Borrowed(&load.slug)
+            }
+            (GuestAddress::Remote(remote), Some(_)) => remote.format_host(),
+            (GuestAddress::Remote(remote), None) => remote.format_title(),
         }
     }
 
@@ -2277,7 +2273,7 @@ impl Guest {
     }
 
     pub fn is_verified_by_link(&self) -> bool {
-        matches!(&self.address, GuestAddress::Remote(remote) if remote.get_key().is_some())
+        matches!(&self.address, GuestAddress::Remote(remote) if remote.key().is_some())
     }
 
     pub fn uses_jit(&self) -> bool {
@@ -2411,15 +2407,16 @@ pub(crate) enum ViewError {
     Load(LoadError),
 }
 
+/// `publisher` is the key of the delegation of a remote load, which signs every app its server serves.
 pub(crate) fn create_instance(
     image: &[u8],
-    key: Option<&[u8; 32]>,
+    publisher: Option<&[u8; 32]>,
 ) -> Result<CreatedInstance, LoadError> {
     let verify_started = Instant::now();
     let verified = verify_nak(image).map_err(LoadError::Verify)?;
     let verify_us = calculate_elapsed_us(verify_started);
-    if key.is_some_and(|key| *key != read_header(image).pubkey) {
-        return Err(LoadError::KeyMismatch);
+    if publisher.is_some_and(|publisher| *publisher != read_header(image).pubkey) {
+        return Err(LoadError::PublisherMismatch);
     }
     let instance =
         NakInstance::new(&verified).map_err(|error| LoadError::Sandbox(error.to_string()))?;
@@ -2553,18 +2550,9 @@ fn read_header(image: &[u8]) -> NakHeader {
     bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()])
 }
 
-fn start_symbol_fetch(
-    remote: &RemoteAddress,
-    load_sender: &Sender<LoadResult>,
-    wake: &WakeProxy,
-) -> FaultSymbol {
+fn start_symbol_fetch(remote: &RemoteAddress, slug: &str, net: &NetClient) -> FaultSymbol {
     let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
-    spawn_symbol_fetch(
-        remote.clone(),
-        ticket,
-        load_sender.clone(),
-        Arc::clone(wake),
-    );
+    net.fetch_symbols(remote, slug, ticket);
     FaultSymbol::LookingUp { ticket }
 }
 

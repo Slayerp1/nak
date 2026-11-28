@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use winit::dpi::PhysicalPosition;
 use winit::raw_window_handle::RawWindowHandle;
 
-use crate::fetch::WakeProxy;
+use crate::net::WakeProxy;
 pub use os::{
     DRAWS_IN_RESIZE, IS_SMOOTH_SCROLL_SETTABLE, add_window_icons, read_scroll_preferences,
 };
@@ -73,7 +73,7 @@ mod os {
     use winit::window::{Icon, WindowAttributes};
 
     use super::{CHANGE_CLOCK, CHANGE_ENVIRONMENT, OS_CHANGES};
-    use crate::fetch::WakeProxy;
+    use crate::net::WakeProxy;
     use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences, WheelStep};
 
     pub const IS_SMOOTH_SCROLL_SETTABLE: bool = true;
@@ -212,7 +212,7 @@ mod os {
     use x11rb::protocol::xproto::ConnectionExt;
 
     use super::{CHANGE_CLOCK, CHANGE_ENVIRONMENT, OS_CHANGES};
-    use crate::fetch::WakeProxy;
+    use crate::net::WakeProxy;
     use crate::os::portal;
     use crate::scroll::ScrollPreferences;
 

@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::fetch::WakeProxy;
+use crate::net::WakeProxy;
 use crate::view::RenderJob;
 
 const MAX_WORKERS: usize = 4;

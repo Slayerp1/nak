@@ -22,7 +22,7 @@ mod os {
     use winit::monitor::MonitorHandle;
     use winit::platform::windows::MonitorHandleExtWindows;
 
-    use crate::fetch::WakeProxy;
+    use crate::net::WakeProxy;
 
     pub const PACES_REDRAW: bool = true;
     const LEASE_TICKS: u8 = 2;
@@ -522,7 +522,7 @@ mod os {
 
     use winit::monitor::MonitorHandle;
 
-    use crate::fetch::WakeProxy;
+    use crate::net::WakeProxy;
 
     pub const PACES_REDRAW: bool = false;
 

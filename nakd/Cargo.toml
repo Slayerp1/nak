@@ -11,7 +11,19 @@ categories = ["network-programming", "command-line-utilities"]
 
 [dependencies]
 nak-abi.workspace = true
+nak-pack.workspace = true
+nak-transport.workspace = true
 bytemuck.workspace = true
+bytes.workspace = true
+sha2.workspace = true
+quinn-proto.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+mio.workspace = true
+socket2.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
 
 [lints]
 workspace = true

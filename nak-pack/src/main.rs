@@ -106,7 +106,7 @@ fn write_key(path: &Path) -> Result<String, String> {
     file.write_all(&key)
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(format!(
-        "wrote a new 32 byte key to {}, public key {}",
+        "wrote 32-byte key to {}, public key {}",
         path.display(),
         format_pubkey_hex(&derive_pubkey(&key))
     ))
@@ -143,13 +143,13 @@ fn write_pack(
 fn write_delegate(delegate: &Delegate) -> Result<String, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| "the clock of this computer is set before 1970".to_owned())?
+        .map_err(|_| "system clock is set before 1970".to_owned())?
         .as_secs();
     let cert = build_delegate(delegate, now)?;
     fs::write(&delegate.out, &cert)
         .map_err(|e| format!("cannot write {}: {e}", delegate.out.display()))?;
     Ok(format!(
-        "wrote a delegation of {} bytes to {}, valid for {} days",
+        "wrote {}-byte delegation to {} (valid for {} days)",
         cert.len(),
         delegate.out.display(),
         delegate.days
@@ -163,13 +163,12 @@ fn build_delegate(delegate: &Delegate, now: u64) -> Result<Vec<u8>, String> {
         ServerKey::Pubkey(pubkey) => *pubkey,
     };
     if !VerifyingKey::from_bytes(&server_pubkey).is_ok_and(|key| !key.is_weak()) {
-        return Err(
-            "--server-pubkey is a point off the Ed25519 curve or of small order".to_owned(),
-        );
+        return Err("--server-pubkey is not a valid non-weak Ed25519 public key".to_owned());
     }
     if server_pubkey == derive_pubkey(&publisher_key) {
         return Err(
-            "the server key is the publisher key, which would go online on the server".to_owned(),
+            "server key must differ from the publisher key so the publisher key stays offline"
+                .to_owned(),
         );
     }
     let sans = delegate
@@ -187,9 +186,12 @@ fn build_delegate(delegate: &Delegate, now: u64) -> Result<Vec<u8>, String> {
     )
     .map_err(|e| match e {
         DelegationError::TimeOutOfRange(_) => {
-            format!("--days {} ends past the year 9999", delegate.days)
+            format!(
+                "--days {} exceeds the maximum validity year (9999)",
+                delegate.days
+            )
         }
-        e => format!("cannot build the delegation: {e:?}"),
+        e => format!("failed to build delegation: {e:?}"),
     })
 }
 
@@ -197,7 +199,7 @@ fn read_key(path: &Path) -> Result<[u8; 32], String> {
     let key = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     key.as_slice().try_into().map_err(|_| {
         format!(
-            "{} holds {} bytes and a key is 32 bytes",
+            "invalid key {}: expected 32 bytes, got {}",
             path.display(),
             key.len()
         )
@@ -217,7 +219,9 @@ fn parse_san(text: &str) -> Result<DelegationSan<'_>, String> {
     }
     validate_dns_name(text)
         .map(|()| DelegationSan::Dns(text))
-        .map_err(|_| format!("--san '{text}' is neither an IP address nor a lowercase DNS name"))
+        .map_err(|_| {
+            format!("invalid --san '{text}': expected an IP address or a lowercase DNS name")
+        })
 }
 
 fn generate_serial() -> u64 {
@@ -341,7 +345,7 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
     let mut words = words.into_iter();
     let command = words
         .next()
-        .ok_or("nak-pack needs a command, keygen, pubkey, pack or delegate")?;
+        .ok_or("missing command (expected keygen, pubkey, pack, or delegate)")?;
     let allowed: &[&str] = match command.to_str() {
         Some("keygen" | "pubkey") => &[],
         Some("pack") => &PACK_FLAGS,
@@ -355,43 +359,45 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
         Some("keygen") => Action::WriteKey(
             words
                 .next()
-                .ok_or("keygen needs the file to write the key to")?,
+                .ok_or("keygen requires an output key file path")?,
         ),
-        Some("pubkey") => Action::PrintPubkey(words.next().ok_or("pubkey needs the key file")?),
+        Some("pubkey") => {
+            Action::PrintPubkey(words.next().ok_or("pubkey requires a key file path")?)
+        }
         Some("pack") => Action::WritePack {
-            elf: words.next().ok_or("pack needs the ELF file")?,
-            key: options.key.ok_or("pack needs --key <file>")?,
-            out: options.out.ok_or("pack needs --out <nak>")?,
+            elf: words.next().ok_or("pack requires an input ELF path")?,
+            key: options.key.ok_or("pack requires --key <file>")?,
+            out: options.out.ok_or("pack requires --out <nak>")?,
             title: options.title,
             description: options.description,
         },
         _ => Action::WriteDelegate(parse_delegate(options)?),
     };
     match words.next() {
-        Some(word) => Err(format!("'{}' is one argument too many", word.display())),
+        Some(word) => Err(format!("unexpected extra argument '{}'", word.display())),
         None => Ok(action),
     }
 }
 
 fn parse_delegate(options: Options) -> Result<Delegate, String> {
-    let key = options
-        .key
-        .ok_or("delegate needs --key <file>, the publisher key")?;
+    let key = options.key.ok_or("delegate requires --key <file>")?;
     let server_key = match (options.server_key, options.server_pubkey) {
         (Some(path), None) => ServerKey::File(path),
         (None, Some(hex)) => {
             ServerKey::Pubkey(parse_pubkey_hex(&hex).map_err(|e| format!("--server-pubkey {e}"))?)
         }
         (Some(_), Some(_)) => {
-            return Err("delegate takes one of --server-key and --server-pubkey".to_owned());
+            return Err("cannot combine --server-key and --server-pubkey".to_owned());
         }
         (None, None) => {
-            return Err("delegate needs --server-key <file> or --server-pubkey <hex>".to_owned());
+            return Err(
+                "delegate requires --server-key <file> or --server-pubkey <hex>".to_owned(),
+            );
         }
     };
     if !(1..=MAX_DELEGATION_SANS).contains(&options.sans.len()) {
         return Err(format!(
-            "delegate needs 1 to {MAX_DELEGATION_SANS} --san names, and {} were given",
+            "delegate requires 1 to {MAX_DELEGATION_SANS} --san entries, got {}",
             options.sans.len()
         ));
     }
@@ -400,7 +406,7 @@ fn parse_delegate(options: Options) -> Result<Delegate, String> {
             .parse::<u32>()
             .ok()
             .filter(|&days| days > 0)
-            .ok_or_else(|| format!("--days needs a whole number from 1 to {}", u32::MAX))?,
+            .ok_or_else(|| format!("--days expects an integer from 1 to {}", u32::MAX))?,
         None => DEFAULT_DELEGATION_DAYS,
     };
     Ok(Delegate {
@@ -408,7 +414,7 @@ fn parse_delegate(options: Options) -> Result<Delegate, String> {
         server_key,
         sans: options.sans,
         days,
-        out: options.out.ok_or("delegate needs --out <cert>")?,
+        out: options.out.ok_or("delegate requires --out <cert>")?,
     })
 }
 
@@ -420,9 +426,9 @@ fn read_path(
     let arg = args
         .next_if(|next| !is_flag(next))
         .filter(|arg| !arg.is_empty())
-        .ok_or_else(|| format!("{flag} needs a path"))?;
+        .ok_or_else(|| format!("{flag} requires a path"))?;
     match path.replace(PathBuf::from(arg)) {
-        Some(_) => Err(format!("{flag} is given twice")),
+        Some(_) => Err(format!("cannot pass {flag} more than once")),
         None => Ok(()),
     }
 }
@@ -435,12 +441,12 @@ fn read_text(
     let arg = args
         .next_if(|next| !is_flag(next))
         .filter(|arg| !arg.is_empty())
-        .ok_or_else(|| format!("{flag} needs a text"))?;
+        .ok_or_else(|| format!("{flag} requires a value"))?;
     let arg = arg
         .into_string()
-        .map_err(|_| format!("{flag} needs a text in UTF-8"))?;
+        .map_err(|_| format!("{flag} requires valid UTF-8"))?;
     match text.replace(arg) {
-        Some(_) => Err(format!("{flag} is given twice")),
+        Some(_) => Err(format!("cannot pass {flag} more than once")),
         None => Ok(()),
     }
 }
@@ -471,65 +477,65 @@ fn format_help(has_colors: bool) -> String {
     let _ = writeln!(help, "{}", heading("COMMANDS"));
     let _ = writeln!(
         help,
-        "  {}                 write a new 32 byte signing key to <file> and print its public key",
+        "  {}                 Generate a new 32-byte signing key at <file> and print its public key",
         name("keygen")
     );
     let _ = writeln!(
         help,
-        "  {}                 print the public key of the signing key in <file> as 64 hex digits",
+        "  {}                 Print the 64-digit hex public key for the signing key in <file>",
         name("pubkey")
     );
     let _ = writeln!(
         help,
-        "  {}                   sign <elf> into <nak> and its symbols into a .sym",
+        "  {}                   Package and sign <elf> into <nak> and write its .sym symbol table",
         name("pack")
     );
     let _ = writeln!(
         help,
-        "  {}               sign a delegation of the server key for the --san names into <cert>",
+        "  {}               Sign an X.509v3 server delegation certificate into <cert>",
         name("delegate")
     );
     let _ = writeln!(help);
     let _ = writeln!(help, "{}", heading("OPTIONS"));
     let _ = writeln!(
         help,
-        "  {} <text>         the title of the app, which replaces the title in its ELF",
+        "  {} <text>         Override the app title from the ELF manifest",
         name("--title")
     );
     let _ = writeln!(
         help,
-        "  {} <text>   the description of the app, which replaces the one in its ELF",
+        "  {} <text>   Override the app description from the ELF manifest",
         name("--description")
     );
     let _ = writeln!(
         help,
-        "  {} <file>    the TLS key of the server, read for its public key",
+        "  {} <file>    Server TLS private key file (reads its public key)",
         name("--server-key")
     );
     let _ = writeln!(
         help,
-        "  {} <hex>  the public key of the server, so its TLS key stays on the server",
+        "  {} <hex>  Server TLS public key (64 hex digits, keeps the server key on the server)",
         name("--server-pubkey")
     );
     let _ = writeln!(
         help,
-        "  {} <name>           a DNS name or IP address of the server, given 1 to 8 times",
+        "  {} <name>           Server DNS name or IP address, repeatable (1 to 8 entries)",
         name("--san")
     );
     let _ = writeln!(
         help,
-        "  {} <n>             the days the delegation stays valid, 90 by default",
+        "  {} <n>             Delegation validity in days (default: 90)",
         name("--days")
     );
     let _ = writeln!(
         help,
-        "  {}, {}             print this help",
+        "  {}, {}             Print help",
         name("-h"),
         name("--help")
     );
     let _ = writeln!(
         help,
-        "  {}, {}          print the version",
+        "  {}, {}          Print version",
         name("-V"),
         name("--version")
     );
@@ -558,7 +564,7 @@ fn format_usage(has_colors: bool) -> String {
 
 fn format_usage_error(message: &str, has_colors: bool) -> String {
     format!(
-        "{label} {message}\n\n{usage}\nRun 'nak-pack --help' for every option.\n",
+        "{label} {message}\n\n{usage}\nRun 'nak-pack --help' for all options.\n",
         label = paint(ERROR_LABEL, ERROR_STYLE, has_colors),
         usage = format_usage(has_colors),
     )
@@ -631,27 +637,26 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["pack", "a.elf", "--key", "dev.key", "--out", "a.nak", "--key", "other.key"]),
-            Err(message) if message == "--key is given twice"
+            Err(message) if message == "cannot pass --key more than once"
         ));
     }
 
     #[test]
-    fn a_dash_argument_is_never_a_path() {
+    fn dash_prefixed_arguments_are_parsed_as_flags() {
         assert!(
             matches!(parse(&["keygen", "-o"]), Err(message) if message == "unknown option '-o'")
         );
         assert!(matches!(
             parse(&["pack", "a.elf", "--key", "-k", "--out", "a.nak"]),
-            Err(message) if message == "--key needs a path"
+            Err(message) if message == "--key requires a path"
         ));
         assert!(
             matches!(parse(&["keygen", "./-o"]), Ok(Action::WriteKey(path)) if path.as_os_str() == "./-o")
         );
     }
 
-    // Catches a title or a description that the pack drops, one that keygen takes, and one given twice.
     #[test]
-    fn the_title_and_the_description_reach_the_pack_once_and_never_keygen() {
+    fn title_and_description_apply_once_to_pack_and_are_rejected_by_keygen() {
         let args = [
             "pack",
             "a.elf",
@@ -675,7 +680,7 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["pack", "a.elf", "--key", "k", "--out", "a.nak", "--title", "A", "--title", "B"]),
-            Err(message) if message == "--title is given twice"
+            Err(message) if message == "cannot pass --title more than once"
         ));
     }
 
@@ -727,28 +732,29 @@ mod tests {
         ));
         let nine_names: Vec<&str> = ["--san", "a.example"].repeat(8);
         let short_pubkey = "AB".repeat(31) + "A";
-        let short_pubkey_error =
-            format!("--server-pubkey a public key is 64 hex digits and '{short_pubkey}' holds 63");
+        let short_pubkey_error = format!(
+            "--server-pubkey expected 64 hex digits for public key, got 63 in '{short_pubkey}'"
+        );
         let rows: [(&[&str], &str); 7] = [
             (
                 &["--server-key", "s.key", "--server-pubkey", &pubkey],
-                "delegate takes one of --server-key and --server-pubkey",
+                "cannot combine --server-key and --server-pubkey",
             ),
             (
                 &[],
-                "delegate needs --server-key <file> or --server-pubkey <hex>",
+                "delegate requires --server-key <file> or --server-pubkey <hex>",
             ),
             (
                 &["--server-key", "s.key", "--days", "0"],
-                "--days needs a whole number from 1 to 4294967295",
+                "--days expects an integer from 1 to 4294967295",
             ),
             (
                 &["--server-key", "s.key", "--days", "4294967296"],
-                "--days needs a whole number from 1 to 4294967295",
+                "--days expects an integer from 1 to 4294967295",
             ),
             (
                 &[["--server-key", "s.key"].as_slice(), &nine_names].concat(),
-                "delegate needs 1 to 8 --san names, and 9 were given",
+                "delegate requires 1 to 8 --san entries, got 9",
             ),
             (
                 &["--server-key", "s.key", "--title", "T"],
@@ -764,7 +770,7 @@ mod tests {
         }
         assert!(matches!(
             parse(&["delegate", "--key", "p.key", "--server-key", "s.key", "--out", "c.der"]),
-            Err(message) if message == "delegate needs 1 to 8 --san names, and 0 were given"
+            Err(message) if message == "delegate requires 1 to 8 --san entries, got 0"
         ));
         assert!(matches!(
             parse(&["pack", "a.elf", "--key", "k", "--out", "a.nak", "--san", "localhost"]),
@@ -827,7 +833,9 @@ mod tests {
         };
         assert_eq!(
             build_delegate(&own, NOW).err().as_deref(),
-            Some("the server key is the publisher key, which would go online on the server")
+            Some(
+                "server key must differ from the publisher key so the publisher key stays offline"
+            )
         );
         let mut off_curve = [0; 32];
         off_curve[0] = 2;
@@ -841,7 +849,7 @@ mod tests {
             };
             assert_eq!(
                 build_delegate(&weak, NOW).err().as_deref(),
-                Some("--server-pubkey is a point off the Ed25519 curve or of small order")
+                Some("--server-pubkey is not a valid non-weak Ed25519 public key")
             );
         }
         let upper = Delegate {
@@ -850,7 +858,7 @@ mod tests {
         };
         assert_eq!(
             build_delegate(&upper, NOW).err().as_deref(),
-            Some("--san 'Nak-labs.org' is neither an IP address nor a lowercase DNS name")
+            Some("invalid --san 'Nak-labs.org': expected an IP address or a lowercase DNS name")
         );
     }
 }

@@ -1,0 +1,648 @@
+//! Per-origin client connection wrapper abstracting `quinn-proto` QUIC and TLS-over-TCP mux links into `Signal` events.
+//! Both transports verify the server's delegation certificate on completion and report uniform stream and error signals.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, ErrorKind, Read};
+use std::ops::RangeInclusive;
+use std::slice;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use mio::net::TcpStream;
+use mio::{Registry, Token};
+use quinn_proto::{
+    Connection, ConnectionError, ConnectionHandle, Dir, Endpoint, Event, ReadError, StreamEvent,
+    StreamId, VarInt, WriteError,
+};
+use rustls::{AlertDescription, CertificateError};
+use rustls_pki_types::CertificateDer;
+
+use super::LoadError;
+use nak_abi::wire::{ERR_CANCELLED, MUX_FILE_INITIAL_CREDIT};
+use nak_transport::{
+    FALLBACK_DELAY, MuxEvent, PeerDelegationError, TcpMux, TlsMux, TlsMuxError, Transport, UdpPort,
+    read_peer_delegation, rearm_writable,
+};
+
+pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+const PROBE_RTTS: u32 = 8;
+const CRYPTO_ERROR_CODES: RangeInclusive<u64> = 0x100..=0x1FF;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum AttemptError {
+    KeyMismatch,
+    Tls(String),
+    Connect(String),
+    Refused(String),
+}
+
+impl AttemptError {
+    pub(super) fn into_load_error(self) -> LoadError {
+        match self {
+            Self::KeyMismatch => LoadError::KeyMismatch,
+            Self::Tls(alert) => LoadError::Tls(alert),
+            Self::Connect(reason) | Self::Refused(reason) => LoadError::Connect(reason),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum StreamKey {
+    Quic(StreamId),
+    Tcp(u32),
+}
+
+impl StreamKey {
+    pub(super) fn transport(self) -> Transport {
+        match self {
+            Self::Quic(_) => Transport::Quic,
+            Self::Tcp(_) => Transport::Tcp,
+        }
+    }
+}
+
+pub(super) enum Signal {
+    Connected { not_after: u64 },
+    Failed(AttemptError),
+    Bytes { stream: StreamKey, bytes: Bytes },
+    End { stream: StreamKey },
+    Reset { stream: StreamKey },
+}
+
+#[rustfmt::skip]
+pub(super) struct Conn {
+    pub(super) link         : Link,
+    pub(super) started      : Instant,
+    pub(super) publisher    : Option<[u8; 32]>,
+    pub(super) not_after    : Option<u64>,
+    pub(super) connected_at : Option<Instant>,
+}
+
+impl Conn {
+    pub(super) fn new(link: Link, now: Instant) -> Self {
+        Self {
+            link,
+            started: now,
+            publisher: None,
+            not_after: None,
+            connected_at: None,
+        }
+    }
+
+    pub(super) fn is_expired(&self, now_secs: u64) -> bool {
+        self.not_after
+            .is_some_and(|not_after| now_secs >= not_after)
+    }
+
+    pub(super) fn quic_mut(&mut self) -> Option<&mut QuicConn> {
+        match &mut self.link {
+            Link::Quic(quic) => Some(quic),
+            Link::Tcp(_) => None,
+        }
+    }
+
+    pub(super) fn tcp_mut(&mut self) -> Option<&mut TcpConn> {
+        match &mut self.link {
+            Link::Tcp(tcp) => Some(tcp),
+            Link::Quic(_) => None,
+        }
+    }
+
+    pub(super) fn can_send_early(&self) -> bool {
+        match &self.link {
+            Link::Quic(quic) => quic.connection.is_handshaking() && quic.connection.has_0rtt(),
+            Link::Tcp(_) => false,
+        }
+    }
+
+    /// Returns `false` if QUIC rejected 0-RTT early data, requiring early streams to be resent on 1-RTT.
+    pub(super) fn keeps_early_streams(&self) -> bool {
+        match &self.link {
+            Link::Quic(quic) => quic.connection.accepted_0rtt(),
+            Link::Tcp(_) => true,
+        }
+    }
+
+    pub(super) fn is_unanswered(&self) -> bool {
+        match &self.link {
+            Link::Quic(quic) => quic.connection.stats().udp_rx.datagrams == 0,
+            Link::Tcp(_) => false,
+        }
+    }
+
+    pub(super) fn open(&mut self, request: Vec<u8>) -> Option<StreamKey> {
+        match &mut self.link {
+            Link::Quic(quic) => {
+                let stream = quic.connection.streams().open(Dir::Bi)?;
+                quic.unsent.insert(stream, Bytes::from(request));
+                quic.write_unsent(stream);
+                Some(StreamKey::Quic(stream))
+            }
+            Link::Tcp(tcp) => {
+                if !tcp.link.is_ready() || tcp.failure.is_some() {
+                    return None;
+                }
+                let stream =
+                    tcp.link
+                        .mux_mut()
+                        .open_stream(request, MUX_FILE_INITIAL_CREDIT, true)?;
+                Some(StreamKey::Tcp(stream))
+            }
+        }
+    }
+
+    pub(super) fn consume(&mut self, stream: StreamKey, len: usize) {
+        if let (Link::Tcp(tcp), StreamKey::Tcp(stream)) = (&mut self.link, stream) {
+            tcp.link.mux_mut().on_bytes_consumed(
+                stream,
+                len as u32,
+                MUX_FILE_INITIAL_CREDIT,
+                false,
+            );
+        }
+    }
+
+    pub(super) fn abandon(&mut self, stream: StreamKey) {
+        let code = VarInt::from_u32(ERR_CANCELLED);
+        match (&mut self.link, stream) {
+            (Link::Quic(quic), StreamKey::Quic(stream)) => {
+                if quic.unsent.remove(&stream).is_some() {
+                    let _ = quic.connection.send_stream(stream).reset(code);
+                }
+                let _ = quic.connection.recv_stream(stream).stop(code);
+            }
+            (Link::Tcp(tcp), StreamKey::Tcp(stream)) => {
+                // @INVARIANT Calling `reset_send` first drops an unsent stream silently before `stop_recv` can emit
+                // HEADERS and STOP
+                let mux = tcp.link.mux_mut();
+                mux.reset_send(stream, ERR_CANCELLED);
+                mux.stop_recv(stream, ERR_CANCELLED);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn start_probe(&mut self, now: Instant) {
+        if let Link::Quic(quic) = &mut self.link
+            && quic.probe.is_none()
+        {
+            let wait =
+                (PROBE_RTTS * quic.connection.rtt()).clamp(FALLBACK_DELAY, HANDSHAKE_TIMEOUT);
+            quic.probe = Some(Probe {
+                frames: count_authenticated_frames(&quic.connection),
+                deadline: now + wait,
+            });
+        }
+    }
+
+    pub(super) fn clear_probe(&mut self) {
+        if let Link::Quic(quic) = &mut self.link {
+            quic.probe = None;
+        }
+    }
+
+    pub(super) fn has_lost_server(&mut self, now: Instant) -> bool {
+        let Link::Quic(quic) = &mut self.link else {
+            return false;
+        };
+        let Some(probe) = quic.probe else {
+            return false;
+        };
+        if count_authenticated_frames(&quic.connection) != probe.frames {
+            quic.probe = None;
+            return false;
+        }
+        now >= probe.deadline
+    }
+
+    pub(super) fn find_probe_deadline(&self) -> Option<Instant> {
+        match &self.link {
+            Link::Quic(quic) => quic.probe.map(|probe| probe.deadline),
+            Link::Tcp(_) => None,
+        }
+    }
+
+    pub(super) fn take_signals(&mut self, now: Instant, now_secs: u64) -> Vec<Signal> {
+        let mut signals = Vec::new();
+        match &mut self.link {
+            Link::Quic(quic) => {
+                while let Some(event) = quic.connection.poll() {
+                    match event {
+                        Event::Connected => {
+                            match read_quic_delegation(&quic.connection, now_secs) {
+                                Ok((publisher, not_after)) => {
+                                    self.publisher = Some(publisher);
+                                    self.not_after = Some(not_after);
+                                    self.connected_at = Some(now);
+                                    signals.push(Signal::Connected { not_after });
+                                }
+                                Err(error) => {
+                                    signals.push(Signal::Failed(error));
+                                    break;
+                                }
+                            }
+                        }
+                        Event::ConnectionLost { reason } => {
+                            signals.push(Signal::Failed(classify_quic_error(&reason)));
+                        }
+                        Event::Stream(StreamEvent::Readable { id }) => {
+                            read_quic_stream(&mut quic.connection, id, &mut signals);
+                        }
+                        Event::Stream(StreamEvent::Writable { id }) => quic.write_unsent(id),
+                        _ => {}
+                    }
+                }
+            }
+            Link::Tcp(tcp) => {
+                while let Some(input) = tcp.inbox.pop_front() {
+                    match input {
+                        TcpInput::HandshakeDone => {
+                            match read_tcp_delegation(tcp.link.tls(), now_secs) {
+                                Ok((publisher, not_after)) => {
+                                    self.publisher = Some(publisher);
+                                    self.not_after = Some(not_after);
+                                    self.connected_at = Some(now);
+                                    signals.push(Signal::Connected { not_after });
+                                }
+                                Err(error) => {
+                                    tcp.fail(error);
+                                    tcp.inbox.clear();
+                                }
+                            }
+                        }
+                        TcpInput::Mux(event) => read_mux_event(tcp, event, &mut signals),
+                    }
+                }
+                signals.extend(tcp.failure.clone().map(Signal::Failed));
+            }
+        }
+        signals
+    }
+}
+
+pub(super) enum Link {
+    Quic(QuicConn),
+    Tcp(Box<TcpConn>),
+}
+
+#[rustfmt::skip]
+pub(super) struct QuicConn {
+    pub(super) family     : usize,
+    pub(super) handle     : ConnectionHandle,
+    pub(super) connection : Connection,
+    pub(super) is_drained : bool,
+    unsent : HashMap<StreamId, Bytes>,
+    probe  : Option<Probe>,
+}
+
+impl QuicConn {
+    pub(super) fn new(family: usize, handle: ConnectionHandle, connection: Connection) -> Self {
+        Self {
+            family,
+            handle,
+            connection,
+            is_drained: false,
+            unsent: HashMap::new(),
+            probe: None,
+        }
+    }
+
+    fn write_unsent(&mut self, stream: StreamId) {
+        let Some(tail) = self.unsent.get_mut(&stream) else {
+            return;
+        };
+        let mut send = self.connection.send_stream(stream);
+        // @INVARIANT `quinn-proto` emits `Writable` only after returning `Blocked`, so partial writes loop until `Blocked`
+        loop {
+            match send.write_chunks(slice::from_mut(tail)) {
+                Ok(_) if tail.is_empty() => {
+                    let _ = send.finish();
+                    break;
+                }
+                Ok(_) => {}
+                Err(WriteError::Blocked) => return,
+                Err(WriteError::Stopped(code)) => {
+                    let _ = send.reset(code);
+                    break;
+                }
+                Err(WriteError::ClosedStream) => break,
+            }
+        }
+        self.unsent.remove(&stream);
+    }
+}
+
+#[rustfmt::skip]
+pub(super) struct TcpConn {
+    pub(super) token : Token,
+    socket           : TcpStream,
+    link             : TlsMux,
+    is_connected     : bool,
+    is_write_armed   : bool,
+    inbox            : VecDeque<TcpInput>,
+    failure          : Option<AttemptError>,
+}
+
+impl TcpConn {
+    /// `socket` is registered for `READABLE` and `WRITABLE` while it connects.
+    pub(super) fn new(token: Token, socket: TcpStream, link: TlsMux) -> Self {
+        Self {
+            token,
+            socket,
+            link,
+            is_connected: false,
+            is_write_armed: true,
+            inbox: VecDeque::new(),
+            failure: None,
+        }
+    }
+
+    pub(super) fn serve(
+        &mut self,
+        runs_read: bool,
+        runs_write: bool,
+        buffer: &mut [u8],
+        scratch: &mut [u8],
+        now: Instant,
+    ) {
+        if runs_write {
+            self.check_connect();
+            self.flush(scratch);
+        }
+        if runs_read {
+            self.read_socket(buffer, now);
+        }
+    }
+
+    pub(super) fn flush(&mut self, scratch: &mut [u8]) {
+        if !self.is_connected || self.failure.is_some() {
+            return;
+        }
+        match self.link.write_tls(scratch, &mut self.socket) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => self.fail(AttemptError::Connect(error.to_string())),
+        }
+    }
+
+    pub(super) fn rearm(&mut self, registry: &Registry) {
+        let wants_writable =
+            self.failure.is_none() && (!self.is_connected || self.link.has_unsent());
+        rearm_writable(
+            registry,
+            &mut self.socket,
+            self.token,
+            &mut self.is_write_armed,
+            wants_writable,
+        );
+    }
+
+    pub(super) fn has_failure(&self) -> bool {
+        self.failure.is_some()
+    }
+
+    pub(super) fn mux_mut(&mut self) -> &mut TcpMux {
+        self.link.mux_mut()
+    }
+
+    pub(super) fn deregister(&mut self, registry: &Registry) {
+        let _ = registry.deregister(&mut self.socket);
+    }
+
+    pub(super) fn fail(&mut self, error: AttemptError) {
+        self.failure.get_or_insert(error);
+    }
+
+    fn check_connect(&mut self) {
+        if self.is_connected || self.failure.is_some() {
+            return;
+        }
+        match (self.socket.take_error(), self.socket.peer_addr()) {
+            (Ok(Some(error)) | Err(error), _) => self.fail(classify_connect_error(&error)),
+            // Windows AFD clears WRITABLE when delivering an event without WouldBlock, so rearm restores it
+            (Ok(None), Err(error)) if error.kind() == ErrorKind::NotConnected => {
+                self.is_write_armed = false;
+            }
+            (Ok(None), Err(error)) => self.fail(classify_connect_error(&error)),
+            (Ok(None), Ok(_)) => {
+                self.is_connected = true;
+                let _ = self.socket.set_nodelay(true);
+            }
+        }
+    }
+
+    fn read_socket(&mut self, buffer: &mut [u8], now: Instant) {
+        if !self.is_connected || self.failure.is_some() {
+            return;
+        }
+        loop {
+            let len = match self.socket.read(buffer) {
+                Ok(0) => {
+                    return self.fail(AttemptError::Connect(
+                        "server closed the connection".to_owned(),
+                    ));
+                }
+                Ok(len) => len,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return self.fail(AttemptError::Connect(error.to_string())),
+            };
+            let was_ready = self.link.is_ready();
+            let mut events = Vec::new();
+            let fed = self.link.feed_tls(&buffer[..len], now, &mut events);
+            if !was_ready && self.link.is_ready() {
+                self.inbox.push_back(TcpInput::HandshakeDone);
+            }
+            self.inbox.extend(events.into_iter().map(TcpInput::Mux));
+            if let Err(error) = fed {
+                return self.fail(classify_link_error(error));
+            }
+        }
+    }
+}
+
+pub(super) struct UdpEndpoint {
+    pub(super) port: UdpPort,
+    pub(super) endpoint: Endpoint,
+}
+
+impl UdpEndpoint {
+    pub(super) fn new(port: UdpPort, endpoint: Endpoint) -> Self {
+        Self { port, endpoint }
+    }
+
+    pub(super) fn flush(&mut self, quic: &mut QuicConn, now: Instant, buffer: &mut Vec<u8>) {
+        while let Some(event) = quic.connection.poll_endpoint_events() {
+            if event.is_drained() {
+                quic.is_drained = true;
+            }
+            if let Some(reply) = self.endpoint.handle_event(quic.handle, event) {
+                quic.connection.handle_event(reply);
+            }
+        }
+        if self.port.has_blocked() {
+            return;
+        }
+        let max_datagrams = self.port.max_datagrams();
+        loop {
+            buffer.clear();
+            let Some(transmit) = quic.connection.poll_transmit(now, max_datagrams, buffer) else {
+                return;
+            };
+            let bytes = &buffer[..transmit.size];
+            if !self.port.send(transmit, bytes) {
+                return;
+            }
+        }
+    }
+}
+
+/// Classifies a QUIC connection failure, mapping only locally generated `UnknownCA` alerts to `KeyMismatch`.
+pub(super) fn classify_quic_error(error: &ConnectionError) -> AttemptError {
+    let (code, is_local) = match error {
+        ConnectionError::TransportError(error) => (u64::from(error.code), true),
+        ConnectionError::ConnectionClosed(close) => (u64::from(close.error_code), false),
+        error => return AttemptError::Connect(error.to_string()),
+    };
+    if !CRYPTO_ERROR_CODES.contains(&code) {
+        return AttemptError::Connect(error.to_string());
+    }
+    match AlertDescription::from((code - CRYPTO_ERROR_CODES.start()) as u8) {
+        AlertDescription::UnknownCA if is_local => AttemptError::KeyMismatch,
+        alert => AttemptError::Tls(format!("{alert:?}")),
+    }
+}
+
+pub(super) fn classify_tls_error(error: &rustls::Error) -> AttemptError {
+    match error {
+        rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer) => {
+            AttemptError::KeyMismatch
+        }
+        rustls::Error::InvalidCertificate(error) => {
+            AttemptError::Tls(format!("{:?}", AlertDescription::from(error.clone())))
+        }
+        rustls::Error::AlertReceived(alert) => AttemptError::Tls(format!("{alert:?}")),
+        rustls::Error::NoApplicationProtocol => {
+            AttemptError::Tls(format!("{:?}", AlertDescription::NoApplicationProtocol))
+        }
+        error => AttemptError::Tls(error.to_string()),
+    }
+}
+
+enum TcpInput {
+    HandshakeDone,
+    Mux(MuxEvent),
+}
+
+#[derive(Copy, Clone)]
+struct Probe {
+    frames: u64,
+    deadline: Instant,
+}
+
+fn count_authenticated_frames(connection: &Connection) -> u64 {
+    let rx = &connection.stats().frame_rx;
+    rx.acks + rx.stream
+}
+
+fn classify_link_error(error: TlsMuxError) -> AttemptError {
+    match error {
+        TlsMuxError::Tls(error) => classify_tls_error(&error),
+        TlsMuxError::NoApplicationProtocol => {
+            classify_tls_error(&rustls::Error::NoApplicationProtocol)
+        }
+        TlsMuxError::Mux(error) => AttemptError::Connect(format!("{error:?}")),
+        TlsMuxError::Closed => AttemptError::Connect("server closed the connection".to_owned()),
+        TlsMuxError::Io(error) => AttemptError::Connect(error.to_string()),
+    }
+}
+
+fn classify_connect_error(error: &io::Error) -> AttemptError {
+    if error.kind() == ErrorKind::ConnectionRefused {
+        AttemptError::Refused(error.to_string())
+    } else {
+        AttemptError::Connect(error.to_string())
+    }
+}
+
+fn read_mux_event(tcp: &mut TcpConn, event: MuxEvent, signals: &mut Vec<Signal>) {
+    match event {
+        MuxEvent::Headers { stream_id, payload } | MuxEvent::Data { stream_id, payload } => {
+            signals.push(Signal::Bytes {
+                stream: StreamKey::Tcp(stream_id),
+                bytes: Bytes::from(payload),
+            });
+        }
+        MuxEvent::Fin { stream_id } => signals.push(Signal::End {
+            stream: StreamKey::Tcp(stream_id),
+        }),
+        MuxEvent::Reset { stream_id, .. } => signals.push(Signal::Reset {
+            stream: StreamKey::Tcp(stream_id),
+        }),
+        MuxEvent::Stopped { stream_id, code } => tcp.link.mux_mut().reset_send(stream_id, code),
+    }
+}
+
+fn read_quic_stream(connection: &mut Connection, id: StreamId, signals: &mut Vec<Signal>) {
+    let stream = StreamKey::Quic(id);
+    let mut recv = connection.recv_stream(id);
+    let Ok(mut chunks) = recv.read(true) else {
+        return;
+    };
+    loop {
+        match chunks.next(usize::MAX) {
+            Ok(Some(chunk)) => signals.push(Signal::Bytes {
+                stream,
+                bytes: chunk.bytes,
+            }),
+            Ok(None) => {
+                signals.push(Signal::End { stream });
+                break;
+            }
+            Err(ReadError::Blocked) => break,
+            Err(ReadError::Reset(_)) => {
+                signals.push(Signal::Reset { stream });
+                break;
+            }
+        }
+    }
+    let _ = chunks.finalize();
+}
+
+// @SECURITY Resumed QUIC sessions carry the ticket's leaf certificate, so re-check delegation expiry on every connect
+fn read_quic_delegation(
+    connection: &Connection,
+    now_secs: u64,
+) -> Result<([u8; 32], u64), AttemptError> {
+    let certs = connection
+        .crypto_session()
+        .peer_identity()
+        .and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok())
+        .ok_or_else(|| AttemptError::Tls("BadCertificate".to_owned()))?;
+    read_delegation_keys(&certs, now_secs)
+}
+
+fn read_tcp_delegation(
+    tls: &rustls::Connection,
+    now_secs: u64,
+) -> Result<([u8; 32], u64), AttemptError> {
+    let certs = tls
+        .peer_certificates()
+        .ok_or_else(|| AttemptError::Tls("BadCertificate".to_owned()))?;
+    read_delegation_keys(certs, now_secs)
+}
+
+fn read_delegation_keys(
+    certs: &[CertificateDer<'_>],
+    now_secs: u64,
+) -> Result<([u8; 32], u64), AttemptError> {
+    let delegation = read_peer_delegation(certs, now_secs).map_err(|error| match error {
+        PeerDelegationError::NotValidAt(_) => AttemptError::Tls("CertificateExpired".to_owned()),
+        _ => AttemptError::Tls("BadCertificate".to_owned()),
+    })?;
+    Ok((delegation.publisher_pubkey, delegation.not_after))
+}
+
+#[cfg(test)]
+mod tests;

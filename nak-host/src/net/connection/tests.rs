@@ -1,0 +1,284 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use bytes::BytesMut;
+use quinn_proto::{
+    ApplicationClose, ConnectionClose, DatagramEvent, EndpointConfig, TransportError,
+    TransportErrorCode,
+};
+
+use nak_abi::delegation::DelegationSan;
+use nak_abi::wire::{Flight1RequestHeader, MAX_ROUTE_LEN, MUX_MAX_STREAMS};
+use nak_pack::{build_delegation, derive_pubkey};
+use nak_transport::{
+    Clock, ServerSessionStore, SystemClock, build_client_quic_config, build_server_quic_config,
+};
+
+use super::*;
+
+const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
+const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
+const PUBLISHER_KEY: [u8; 32] = [0x15; 32];
+const SERVER_KEY: [u8; 32] = [0x22; 32];
+const SECS_PER_DAY: u64 = 86_400;
+
+#[test]
+fn a_local_unknown_ca_reads_as_another_key_and_every_other_alert_as_a_tls_failure() {
+    let crypto = |alert: AlertDescription| TransportErrorCode::crypto(u8::from(alert));
+    let local = |alert| {
+        ConnectionError::TransportError(TransportError {
+            code: crypto(alert),
+            frame: None,
+            reason: String::new(),
+        })
+    };
+    let peer = |alert| {
+        ConnectionError::ConnectionClosed(ConnectionClose {
+            error_code: crypto(alert),
+            frame_type: None,
+            reason: Bytes::new(),
+        })
+    };
+    let tls = |alert: &str| AttemptError::Tls(alert.to_owned());
+    let rows = [
+        (
+            local(AlertDescription::UnknownCA),
+            AttemptError::KeyMismatch,
+        ),
+        (peer(AlertDescription::UnknownCA), tls("UnknownCA")),
+        (local(AlertDescription::DecryptError), tls("DecryptError")),
+        (
+            peer(AlertDescription::CertificateExpired),
+            tls("CertificateExpired"),
+        ),
+    ];
+    for (error, expected) in rows {
+        assert_eq!(classify_quic_error(&error), expected, "{error}");
+    }
+    for error in [
+        ConnectionError::TimedOut,
+        ConnectionError::Reset,
+        ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: VarInt::from_u32(6),
+            reason: Bytes::new(),
+        }),
+    ] {
+        assert!(
+            matches!(classify_quic_error(&error), AttemptError::Connect(_)),
+            "{error}"
+        );
+    }
+
+    let tls_rows = [
+        (
+            rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer),
+            AttemptError::KeyMismatch,
+        ),
+        (
+            rustls::Error::AlertReceived(AlertDescription::UnknownCA),
+            tls("UnknownCA"),
+        ),
+        (
+            rustls::Error::InvalidCertificate(CertificateError::BadSignature),
+            tls("DecryptError"),
+        ),
+        (
+            rustls::Error::AlertReceived(AlertDescription::NoApplicationProtocol),
+            tls("NoApplicationProtocol"),
+        ),
+        (
+            rustls::Error::NoApplicationProtocol,
+            tls("NoApplicationProtocol"),
+        ),
+    ];
+    for (error, expected) in tls_rows {
+        assert_eq!(classify_tls_error(&error), expected, "{error}");
+    }
+}
+
+#[test]
+fn a_request_past_the_connection_window_waits_for_credit_and_an_abandoned_tail_resets_its_stream() {
+    let mut pair = QuicPair::connect();
+    let request = vec![b'r'; size_of::<Flight1RequestHeader>() + MAX_ROUTE_LEN];
+    let streams: Vec<StreamKey> = (0..MUX_MAX_STREAMS)
+        .map(|_| {
+            pair.client
+                .open(request.clone())
+                .expect("a stream under the stream limit opens")
+        })
+        .collect();
+    let held = pair.client.quic_mut().unwrap().unsent.keys().max().copied();
+    let abandoned = StreamKey::Quic(held.expect("the connection window holds back a tail"));
+    pair.client.abandon(abandoned);
+    pair.pump();
+    for stream in streams {
+        let StreamKey::Quic(id) = stream else {
+            unreachable!("a QUIC connection opens QUIC streams");
+        };
+        let received = &pair.received[&id];
+        if stream == abandoned {
+            assert!(received.is_reset, "{id}");
+        } else {
+            assert!(received.is_finished, "{id}");
+            assert_eq!(received.bytes.len(), request.len(), "{id}");
+        }
+    }
+}
+
+#[rustfmt::skip]
+struct QuicPair {
+    client          : Conn,
+    client_endpoint : Endpoint,
+    server_endpoint : Endpoint,
+    server          : Option<(ConnectionHandle, Connection)>,
+    received        : HashMap<StreamId, Received>,
+    now             : Instant,
+}
+
+impl QuicPair {
+    fn connect() -> Self {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let now_secs = clock.unix_secs().unwrap();
+        let not_after = now_secs + SECS_PER_DAY;
+        let cert = build_delegation(
+            &PUBLISHER_KEY,
+            9,
+            now_secs - 60,
+            not_after,
+            derive_pubkey(&SERVER_KEY),
+            &[DelegationSan::Ipv4([127, 0, 0, 1])],
+        )
+        .unwrap();
+        let sessions = Arc::new(ServerSessionStore::new(not_after, clock.clone()));
+        let server_config =
+            build_server_quic_config(cert, &SERVER_KEY, sessions, clock.clone()).unwrap();
+        let config = Arc::new(EndpointConfig::default());
+        let server_endpoint = Endpoint::new(config.clone(), Some(server_config), true, None);
+        let mut client_endpoint = Endpoint::new(config, None, true, None);
+        let now = Instant::now();
+        let client_config = build_client_quic_config(None, clock).unwrap();
+        let (handle, connection) = client_endpoint
+            .connect(now, client_config, SERVER, "127.0.0.1")
+            .unwrap();
+        let mut pair = Self {
+            client: Conn::new(Link::Quic(QuicConn::new(0, handle, connection)), now),
+            client_endpoint,
+            server_endpoint,
+            server: None,
+            received: HashMap::new(),
+            now,
+        };
+        pair.pump();
+        assert!(pair.client.publisher.is_some(), "the handshake ends");
+        pair
+    }
+
+    fn pump(&mut self) {
+        let now = self.now;
+        let now_secs = SystemClock.unix_secs().unwrap();
+        let mut buffer = Vec::new();
+        loop {
+            let mut has_moved = false;
+            let quic = self.client.quic_mut().unwrap();
+            while let Some(transmit) = quic.connection.poll_transmit(now, 1, &mut buffer) {
+                let datagram = BytesMut::from(&buffer[..transmit.size]);
+                buffer.clear();
+                has_moved = true;
+                let event =
+                    self.server_endpoint
+                        .handle(now, CLIENT, None, None, datagram, &mut Vec::new());
+                match event {
+                    Some(DatagramEvent::NewConnection(incoming)) => {
+                        let accepted = self
+                            .server_endpoint
+                            .accept(incoming, now, &mut Vec::new(), None)
+                            .unwrap();
+                        self.server = Some(accepted);
+                    }
+                    Some(DatagramEvent::ConnectionEvent(_, event)) => {
+                        if let Some((_, server)) = &mut self.server {
+                            server.handle_event(event);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            while let Some(event) = quic.connection.poll_endpoint_events() {
+                if let Some(reply) = self.client_endpoint.handle_event(quic.handle, event) {
+                    quic.connection.handle_event(reply);
+                }
+            }
+            if let Some((handle, server)) = &mut self.server {
+                read_server_streams(server, &mut self.received);
+                while let Some(event) = server.poll_endpoint_events() {
+                    if let Some(reply) = self.server_endpoint.handle_event(*handle, event) {
+                        server.handle_event(reply);
+                    }
+                }
+                while let Some(transmit) = server.poll_transmit(now, 1, &mut buffer) {
+                    let datagram = BytesMut::from(&buffer[..transmit.size]);
+                    buffer.clear();
+                    has_moved = true;
+                    let event = self.client_endpoint.handle(
+                        now,
+                        SERVER,
+                        None,
+                        None,
+                        datagram,
+                        &mut Vec::new(),
+                    );
+                    if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
+                        quic.connection.handle_event(event);
+                    }
+                }
+            }
+            for signal in self.client.take_signals(now, now_secs) {
+                assert!(!matches!(signal, Signal::Failed(_)), "the connection fails");
+            }
+            if !has_moved {
+                return;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Received {
+    bytes: Vec<u8>,
+    is_finished: bool,
+    is_reset: bool,
+}
+
+fn read_server_streams(server: &mut Connection, received: &mut HashMap<StreamId, Received>) {
+    while let Some(event) = server.poll() {
+        if let Event::Stream(StreamEvent::Opened { dir: Dir::Bi }) = event {
+            while let Some(id) = server.streams().accept(Dir::Bi) {
+                received.entry(id).or_default();
+            }
+        }
+    }
+    for (&id, stream) in received.iter_mut() {
+        if stream.is_finished || stream.is_reset {
+            continue;
+        }
+        let mut recv = server.recv_stream(id);
+        let Ok(mut chunks) = recv.read(true) else {
+            continue;
+        };
+        loop {
+            match chunks.next(usize::MAX) {
+                Ok(Some(chunk)) => stream.bytes.extend_from_slice(&chunk.bytes),
+                Ok(None) => {
+                    stream.is_finished = true;
+                    break;
+                }
+                Err(ReadError::Blocked) => break,
+                Err(ReadError::Reset(_)) => {
+                    stream.is_reset = true;
+                    break;
+                }
+            }
+        }
+        let _ = chunks.finalize();
+    }
+}

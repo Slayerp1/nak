@@ -13,8 +13,8 @@ categories = ["command-line-utilities", "development-tools::build-utils", "crypt
 nak-abi.workspace = true
 bytemuck.workspace = true
 ed25519-dalek = { workspace = true, features = ["zeroize"] }
-getrandom.workspace = true
 sha2.workspace = true
+getrandom.workspace = true
 
 [lints]
 workspace = true

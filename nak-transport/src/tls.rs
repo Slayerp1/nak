@@ -27,17 +27,19 @@ use nak_abi::delegation::{
 };
 use nak_abi::wire::ALPN_NAK_1;
 
-/// The PKCS#8 v1 DER in front of the 32 byte seed of an Ed25519 key, RFC 8410 without the optional public key.
+use crate::{DelegationCheckError, verify_delegation};
+
+/// PKCS#8 v1 DER prefix before a 32-byte Ed25519 seed (RFC 8410 without the optional public key).
 const ED25519_PKCS8_V1_PREFIX: [u8; 16] = [
     0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
-/// `rustls` writes a lifetime of 24 hours into every ticket of the stateful store.
+/// Maximum lifetime `rustls` assigns to stateful TLS 1.3 tickets (24 hours).
 const MAX_TICKET_TTL_SECS: u64 = 86_400;
 const SESSION_SHARDS: usize = 16;
 const SESSION_CAPACITY: usize = 16_384;
 
 pub trait Clock: TimeProvider + TimeSource {
-    /// Seconds since 1970-01-01 UTC, and `None` for a clock set before 1970.
+    /// Unix seconds since 1970-01-01 UTC, or `None` if the clock is set before 1970.
     fn unix_secs(&self) -> Option<u64> {
         self.current_time().map(|time| time.as_secs())
     }
@@ -70,8 +72,7 @@ pub enum PeerDelegationError {
     NotValidAt(u64),
 }
 
-// @SECURITY `take` removes a ticket before it returns it, so one ticket resumes one connection on one `Endpoint` and
-// early data replayed to another `Endpoint` of the server finds it gone
+// @SECURITY `take` removes tickets atomically so each ticket resumes at most one connection across all server endpoints
 pub struct ServerSessionStore {
     shards: [Mutex<SessionShard>; SESSION_SHARDS],
     delegation_not_after: u64,
@@ -88,7 +89,7 @@ impl ServerSessionStore {
     }
 }
 
-// @SECURITY The tickets hold resumption secrets, so the `Debug` of the store does not print them
+// @SECURITY Omit stored tickets from `Debug` output so resumption secrets are not logged
 impl fmt::Debug for ServerSessionStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerSessionStore")
@@ -147,7 +148,7 @@ impl StoresServerSessions for ServerSessionStore {
     }
 }
 
-/// The config of the TCP fallback, which neither resumes nor issues a ticket.
+/// Builds a server TLS 1.3 config for the TCP fallback (stateless, zero resumption tickets, zero early data).
 pub fn build_server_tls_config(
     cert_der: Vec<u8>,
     server_seed: &[u8; 32],
@@ -160,7 +161,7 @@ pub fn build_server_tls_config(
     Ok(Arc::new(config))
 }
 
-/// The config of the TCP fallback, which does not resume.
+/// Builds a client TLS 1.3 config for the TCP fallback (session resumption and early data disabled).
 pub fn build_client_tls_config(
     expected_publisher_key: Option<[u8; 32]>,
     clock: Arc<dyn Clock>,
@@ -171,8 +172,7 @@ pub fn build_client_tls_config(
     Ok(Arc::new(config))
 }
 
-// @SECURITY A resumed session carries the certificate of its ticket, so this check bounds every chain of resumptions
-// by the end of the delegation
+// @SECURITY Resumed sessions reuse the certificate from their ticket, so re-checking bounds resumptions by `not_after`
 pub fn read_peer_delegation<'a>(
     certs: &'a [CertificateDer<'_>],
     now_secs: u64,
@@ -195,7 +195,7 @@ pub(crate) fn build_server_quic_tls_config(
 ) -> Result<Arc<ServerConfig>, Error> {
     let mut config = build_leaf_server_config(cert_der, server_seed, clock)?;
     config.session_storage = sessions;
-    // A client keeps one connection per origin and spends one ticket on it, and a spare ticket would fill the store
+    // Clients maintain one connection per origin and spend at most one ticket, avoiding unused tickets in the store
     config.send_tls13_tickets = 1;
     config.max_early_data_size = u32::MAX;
     Ok(Arc::new(config))
@@ -235,21 +235,16 @@ impl ServerCertVerifier for DelegationCertVerifier {
         if !intermediates.is_empty() {
             return Err(Error::InvalidCertificate(CertificateError::BadEncoding));
         }
-        let delegation = parse_delegation_cert(end_entity)
-            .map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?;
-        let publisher = VerifyingKey::from_bytes(&delegation.publisher_pubkey)
-            .map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?;
-        let signature = Signature::from_bytes(&delegation.publisher_sig);
-        publisher
-            .verify_strict(delegation.tbs_der, &signature)
-            .map_err(|_| Error::InvalidCertificate(CertificateError::BadSignature))?;
-        let now_secs = now.as_secs();
-        if now_secs < delegation.not_before {
-            return Err(Error::InvalidCertificate(CertificateError::NotValidYet));
-        }
-        if now_secs >= delegation.not_after {
-            return Err(Error::InvalidCertificate(CertificateError::Expired));
-        }
+        let delegation = verify_delegation(end_entity, now.as_secs()).map_err(|error| {
+            Error::InvalidCertificate(match error {
+                DelegationCheckError::Malformed(_) | DelegationCheckError::InvalidPublisherKey => {
+                    CertificateError::BadEncoding
+                }
+                DelegationCheckError::BadSignature => CertificateError::BadSignature,
+                DelegationCheckError::NotYetValid { .. } => CertificateError::NotValidYet,
+                DelegationCheckError::Expired { .. } => CertificateError::Expired,
+            })
+        })?;
         if !is_named_by(&delegation, server_name) {
             return Err(Error::InvalidCertificate(CertificateError::NotValidForName));
         }
@@ -361,7 +356,7 @@ fn is_named_by(delegation: &ParsedDelegation<'_>, server_name: &ServerName<'_>) 
         })
 }
 
-/// The shard of a ticket id, which `rustls` draws at random.
+/// Selects a shard from the first byte of the random `rustls` ticket identifier.
 fn lock_shard<'a>(
     shards: &'a [Mutex<SessionShard>; SESSION_SHARDS],
     key: &[u8],

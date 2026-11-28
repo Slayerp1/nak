@@ -13,18 +13,17 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::layout::CacheAlignedElement;
 use crate::scale::resolve_scale_permille;
 use interpreter::Cpu;
 use nak_abi::{
-    EnvelopeError, FRAME_ELEMENTS_OFFSET, FrameContext, HOST_INPUT_ALIGN, MAX_DESCRIPTION_SIZE,
-    MAX_EXT_WORDS, MAX_HOST_INPUT_DIVISOR, MAX_TITLE_SIZE, NakEnvelope, OS_PAGE_SIZE,
-    PAYLOAD_HASH_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SIGNED_PREFIX_SIZE, SectionLayout,
-    TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, UiElement, parse_nak_envelope,
+    EnvelopeError, FRAME_ELEMENTS_OFFSET, FrameContext, HOST_INPUT_ALIGN, MAX_EXT_WORDS,
+    MAX_HOST_INPUT_DIVISOR, NakEnvelope, OS_PAGE_SIZE, SectionLayout, TEXT_INPUT_HEADER_SIZE,
+    UiElement, parse_nak_envelope,
 };
+use nak_transport::{ManifestCheckError, verify_signed_manifest};
 
 mod interpreter;
 #[cfg(target_arch = "x86_64")]
@@ -39,16 +38,10 @@ const GUARD_BYTES: usize = 64 * 1024;
 const ARENA_BYTES: usize = 1 << 32;
 const TOTAL_RESERVE_BYTES: usize = ARENA_BYTES + 2 * GUARD_BYTES;
 const _: () = assert!(usize::BITS == 64, "the 4 GB Arena requires a 64-bit host");
-const SIGNED_MESSAGE_STACK_SIZE: usize = 1024;
 const COMPARED_CHUNK_BYTES: usize = 4096;
 /// The shortest copy that `copy_from_guest` hands to the AVX loads where the CPU has them.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 const WIDE_COPY_MIN_BYTES: usize = 4096;
-const _: () = assert!(
-    SIGNED_PREFIX_SIZE + 2 * TLV_HEADER_SIZE + MAX_TITLE_SIZE + MAX_DESCRIPTION_SIZE
-        <= SIGNED_MESSAGE_STACK_SIZE,
-    "the signed message of an app with the longest title and description fits the stack buffer"
-);
 
 /// Return address the Host plants in `ra`; a guest `ret` to it ends the call.
 // @SECURITY Never a valid code target (far above `.text`), so only `JALR` reaches it, and a guest that jumps there
@@ -97,32 +90,13 @@ impl VerifiedNak<'_> {
 /// Parses and verifies an untrusted `.nak` image straight from a network buffer of any alignment.
 pub fn verify_nak(bytes: &[u8]) -> Result<VerifiedNak<'_>, NakVerifyError> {
     let envelope = parse_nak_envelope(bytes).map_err(NakVerifyError::Envelope)?;
-    let key = VerifyingKey::from_bytes(&envelope.header.pubkey)
-        .map_err(|_| NakVerifyError::InvalidPubkey)?;
-    let signature = Signature::from_bytes(&envelope.header.signature);
-    // @PERF The message of an app with the longest title and description fits the stack, so a load allocates nothing for it
-    let mut on_stack = [0; SIGNED_MESSAGE_STACK_SIZE];
-    let mut on_heap = Vec::new();
-    let message_len = SIGNED_PREFIX_SIZE + envelope.trailing_tlv.len();
-    let message = match on_stack.get_mut(..message_len) {
-        Some(message) => message,
-        None => {
-            cold_path();
-            on_heap.resize(message_len, 0);
-            &mut on_heap[..]
-        }
-    };
-    let (domain, rest) = message.split_at_mut(SIG_DOMAIN.len());
-    let (signed_header, rest) = rest.split_at_mut(SIGNED_HEADER_SIZE);
-    let (payload_hash, trailing_tlv) = rest.split_at_mut(PAYLOAD_HASH_SIZE);
-    domain.copy_from_slice(SIG_DOMAIN);
-    signed_header.copy_from_slice(&bytes[..SIGNED_HEADER_SIZE]);
-    payload_hash.copy_from_slice(&Sha256::digest(envelope.payload));
-    trailing_tlv.copy_from_slice(envelope.trailing_tlv);
-    // @SECURITY `verify_strict` rejects small-order public keys (weak keys) and small-order `R`,
-    // closing the forgery paths that plain `verify` leaves open.
-    key.verify_strict(message, &signature)
-        .map_err(|_| NakVerifyError::BadSignature)?;
+    let payload_hash: [u8; 32] = Sha256::digest(envelope.payload).into();
+    verify_signed_manifest(&envelope.header, &payload_hash, envelope.trailing_tlv).map_err(
+        |error| match error {
+            ManifestCheckError::InvalidPublisherKey => NakVerifyError::InvalidPubkey,
+            ManifestCheckError::BadSignature => NakVerifyError::BadSignature,
+        },
+    )?;
     Ok(VerifiedNak { envelope })
 }
 

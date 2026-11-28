@@ -12,13 +12,16 @@ categories = ["network-programming", "cryptography"]
 
 [dependencies]
 nak-abi.workspace = true
+bytemuck.workspace = true
+bytes.workspace = true
 ed25519-dalek.workspace = true
 quinn-proto.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
+mio.workspace = true
+quinn-udp.workspace = true
 
 [dev-dependencies]
-bytes.workspace = true
 nak-pack.workspace = true
 
 [lints]

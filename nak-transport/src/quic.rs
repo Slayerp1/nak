@@ -18,13 +18,13 @@ use crate::{
     build_server_quic_tls_config,
 };
 
-/// The bytes of the log of address tokens a server has seen, in place of the 10 MiB `quinn-proto` takes by default.
+/// Address-validation token Bloom filter size (2 MiB, replacing `quinn-proto`'s 10 MiB default).
 const TOKEN_LOG_BYTES: usize = 2 << 20;
 const TOKEN_LOG_EXPECTED_HITS: u64 = 200_000;
-/// The unacknowledged response bytes `nakd` keeps for one connection, four streams at the stream window of a client.
+/// Per-connection unacknowledged server send window (four client stream windows).
 const SERVER_SEND_WINDOW: u64 = 2 << 20;
 const RING_HOLDS_INITIAL_SUITE: &str =
-    "the ring provider holds TLS13_AES_128_GCM_SHA256, the initial suite of QUIC";
+    "ring provider includes TLS13_AES_128_GCM_SHA256 for QUIC Initial packets";
 
 pub fn build_server_quic_config(
     cert_der: Vec<u8>,
@@ -36,9 +36,8 @@ pub fn build_server_quic_config(
     Ok(wrap_server_tls(tls, clock))
 }
 
-/// A caller keeps one config per origin and expected publisher key, so its connections share one store of tokens.
-// @SECURITY `rustls` resumes a ticket only under the verifier `Arc` that stored it, and the config holds that `Arc`, so
-// a ticket minted under another expected key does not resume
+/// Callers keep one config per `(origin, expected_publisher_key)` so connections share one token store.
+// @SECURITY `rustls` scopes ticket resumption to the verifier `Arc` that stored it, preventing cross-key resumption
 pub fn build_client_quic_config(
     expected_publisher_key: Option<[u8; 32]>,
     clock: Arc<dyn Clock>,
@@ -76,7 +75,7 @@ fn wrap_client_tls(tls: Arc<rustls::ClientConfig>) -> ClientConfig {
     let crypto = QuicClientConfig::try_from(tls).expect(RING_HOLDS_INITIAL_SUITE);
     let mut transport = TransportConfig::default();
     transport
-        // The connection window stays open, so a stream one View leaves unread does not stall another View of the origin
+        // Keep the connection window open so an unread stream in one View cannot stall other Views on the same origin
         .receive_window(VarInt::MAX)
         .stream_receive_window(VarInt::from_u32(MAX_STREAM_CHUNK_LEN))
         .max_concurrent_bidi_streams(VarInt::from_u32(0))

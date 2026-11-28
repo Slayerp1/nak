@@ -21,7 +21,7 @@ fn the_headers_of_a_stream_lead_its_frames_and_a_cancel_before_them_does_not_rea
     let mut client = TcpMux::new(MuxRole::Client, now);
     let mut server = TcpMux::new(MuxRole::Server, now);
     let busy = client.open_stream(REQUEST.to_vec(), 0, false).unwrap();
-    client.send_data(busy, vec![7; 200_000], true);
+    client.send_data(busy, vec![7; 200_000].into(), true);
     let opened = client
         .open_stream(REQUEST.to_vec(), MUX_FILE_INITIAL_CREDIT, true)
         .unwrap();
@@ -78,7 +78,7 @@ fn the_initial_credit_catches_an_oversized_body_at_once() {
     send_all(&mut client, &mut server, now);
     for stream_id in [query, silent] {
         server.send_headers(stream_id, RESPONSE.to_vec());
-        server.send_data(stream_id, vec![1; 5000], true);
+        server.send_data(stream_id, vec![1; 5000].into(), true);
     }
     let events = send_all(&mut server, &mut client, now);
     assert_eq!(count_body(&events, query), 1001);
@@ -107,9 +107,9 @@ fn a_route_payload_flows_after_a_small_image() {
     send_all(&mut client, &mut server, now);
     let image_headers = vec![0; 8 + 5];
     server.send_headers(open, image_headers.clone());
-    server.send_data(open, vec![2; image], false);
+    server.send_data(open, vec![2; image].into(), false);
     server.send_headers(open, RESPONSE.to_vec());
-    server.send_data(open, vec![3; route_body], true);
+    server.send_data(open, vec![3; route_body].into(), true);
     let mut image_left = image;
     let mut events = Vec::new();
     let mut step = [0; MUX_WRITE_SLICE_BYTES];
@@ -161,13 +161,41 @@ fn a_route_payload_flows_after_a_small_image() {
 }
 
 #[test]
+fn the_queued_bytes_of_a_stream_fall_as_its_frames_leave() {
+    let now = Instant::now();
+    let (mut client, mut server) = open_pair(now);
+    let open = client
+        .open_stream(REQUEST.to_vec(), MUX_FILE_INITIAL_CREDIT, true)
+        .unwrap();
+    assert_eq!(client.queued_send_len(open), REQUEST.len());
+    send_all(&mut client, &mut server, now);
+    assert_eq!(client.queued_send_len(open), 0);
+    server.send_headers(open, RESPONSE.to_vec());
+    server.send_data(open, vec![7; 100_000].into(), false);
+    server.send_data(open, vec![8; 50_000].into(), true);
+    let mut queued = server.queued_send_len(open);
+    assert_eq!(queued, RESPONSE.len() + 150_000);
+    let mut out = vec![0; MIN_WRITE_ROOM];
+    let mut body = 0;
+    while queued > 0 {
+        let len = server.poll_write(&mut out);
+        body += count_body(&client.feed_bytes(&out[..len], now).unwrap(), open);
+        let left = server.queued_send_len(open);
+        assert!(left < queued, "{left} bytes after {queued}");
+        queued = left;
+    }
+    assert_eq!(body, 150_000);
+    assert_eq!(server.queued_send_len(open + 1), 0);
+}
+
+#[test]
 fn a_grant_counts_the_bytes_a_client_holds_against_the_cap_of_a_stream() {
     let now = Instant::now();
     let (mut client, mut server) = open_pair(now);
     let stream_id = client.open_stream(REQUEST.to_vec(), 1000, true).unwrap();
     send_all(&mut client, &mut server, now);
     server.send_headers(stream_id, RESPONSE.to_vec());
-    server.send_data(stream_id, vec![6; 1000], false);
+    server.send_data(stream_id, vec![6; 1000].into(), false);
     send_all(&mut server, &mut client, now);
     client.grant_credit(stream_id, MUX_MAX_RESP_STREAM_CREDIT);
     client.grant_credit(stream_id, 1);
@@ -188,7 +216,7 @@ fn a_server_reads_an_exchange_fed_five_bytes_at_a_time() {
     let now = Instant::now();
     let (mut client, mut server) = open_pair(now);
     let stream_id = client.open_stream(REQUEST.to_vec(), 1000, false).unwrap();
-    client.send_data(stream_id, vec![8; 3000], true);
+    client.send_data(stream_id, vec![8; 3000].into(), true);
     let mut buffer = [0; MIN_WRITE_ROOM];
     let len = client.poll_write(&mut buffer);
     let mut events = Vec::new();
@@ -222,7 +250,7 @@ fn an_opening_that_does_not_fit_leaves_whole_before_other_streams_on_the_next_wr
     let large = client
         .open_stream(vec![b'h'; MAX_REQUEST_HEADERS_BYTES as usize], 0, true)
         .unwrap();
-    client.send_data(upload, vec![4; 60_000], true);
+    client.send_data(upload, vec![4; 60_000].into(), true);
     let writes: Vec<Vec<Frame>> = (0..2)
         .map(|_| {
             let len = client.poll_write(&mut buffer);
@@ -260,7 +288,7 @@ fn a_client_returns_credit_at_once_when_its_stream_window_reaches_zero() {
     let stream_id = client.open_stream(REQUEST.to_vec(), 1000, true).unwrap();
     send_all(&mut client, &mut server, now);
     server.send_headers(stream_id, RESPONSE.to_vec());
-    server.send_data(stream_id, vec![6; 1000], false);
+    server.send_data(stream_id, vec![6; 1000].into(), false);
     send_all(&mut server, &mut client, now);
     client.on_bytes_consumed(stream_id, 100, 1000, false);
     let mut buffer = [0; MIN_WRITE_ROOM];
@@ -293,7 +321,7 @@ fn twenty_thousand_streams_closed_every_way_return_all_the_credit_of_the_connect
                             false,
                         );
                         server.send_headers(stream_id, RESPONSE.to_vec());
-                        server.send_data(stream_id, vec![1; 100], true);
+                        server.send_data(stream_id, vec![1; 100].into(), true);
                     }
                 }
                 for event in send_all(&mut server, &mut client, now) {
@@ -304,7 +332,7 @@ fn twenty_thousand_streams_closed_every_way_return_all_the_credit_of_the_connect
             }
             1 => {
                 let stream_id = client.open_stream(REQUEST.to_vec(), 0, false).unwrap();
-                client.send_data(stream_id, vec![2; 20_000], false);
+                client.send_data(stream_id, vec![2; 20_000].into(), false);
                 let len = client.poll_write(&mut partial);
                 server.feed_bytes(&partial[..len], now).unwrap();
                 client.reset_send(stream_id, ERR_CANCELLED);
@@ -315,7 +343,7 @@ fn twenty_thousand_streams_closed_every_way_return_all_the_credit_of_the_connect
             }
             _ => {
                 let stream_id = client.open_stream(REQUEST.to_vec(), 1001, false).unwrap();
-                client.send_data(stream_id, vec![3; 20_000], true);
+                client.send_data(stream_id, vec![3; 20_000].into(), true);
                 let len = client.poll_write(&mut partial);
                 server.feed_bytes(&partial[..len], now).unwrap();
                 server.on_bytes_consumed(
@@ -326,7 +354,7 @@ fn twenty_thousand_streams_closed_every_way_return_all_the_credit_of_the_connect
                 );
                 server.stop_recv(stream_id, ERR_BODY_IGNORED);
                 server.send_headers(stream_id, RESPONSE.to_vec());
-                server.send_data(stream_id, Vec::new(), true);
+                server.send_data(stream_id, Bytes::new(), true);
                 send_all(&mut client, &mut server, now);
                 let stops = send_all(&mut server, &mut client, now);
                 reset_stopped_streams(&mut client, &stops);
@@ -354,7 +382,7 @@ fn a_hundred_and_twenty_eight_stalled_streams_stay_within_the_window_and_wake_in
     let streams: Vec<u32> = (0..MUX_MAX_STREAMS)
         .map(|_| {
             let stream_id = client.open_stream(REQUEST.to_vec(), 0, false).unwrap();
-            client.send_data(stream_id, vec![4; body], true);
+            client.send_data(stream_id, vec![4; body].into(), true);
             stream_id
         })
         .collect();
@@ -414,12 +442,12 @@ fn the_owed_credit_leaves_once_arrivals_leave_the_window_under_one_headers() {
     let now = Instant::now();
     let (mut client, mut server) = open_pair(now);
     let consumed = client.open_stream(REQUEST.to_vec(), 0, false).unwrap();
-    client.send_data(consumed, vec![1; 61_440], true);
+    client.send_data(consumed, vec![1; 61_440].into(), true);
     send_all(&mut client, &mut server, now);
     server.on_bytes_consumed(consumed, u32::MAX, MUX_INITIAL_REQ_STREAM_CREDIT, false);
     for _ in 0..7 {
         let unread = client.open_stream(REQUEST.to_vec(), 0, false).unwrap();
-        client.send_data(unread, vec![2; 65_472], false);
+        client.send_data(unread, vec![2; 65_472].into(), false);
     }
     send_all(&mut client, &mut server, now);
     let large = client
@@ -715,7 +743,7 @@ fn a_stop_drops_the_unsent_bytes_and_the_reset_leaves_when_the_app_sends_it() {
         .unwrap();
     send_all(&mut client, &mut server, now);
     server.send_headers(stream_id, RESPONSE.to_vec());
-    server.send_data(stream_id, vec![5; 500_000], true);
+    server.send_data(stream_id, vec![5; 500_000].into(), true);
     let stop = build_frame_bytes(stream_id, MUX_KIND_STOP, ERR_CANCELLED, &[]);
     assert_eq!(
         server.feed_bytes(&stop, now),
@@ -744,7 +772,7 @@ fn a_stream_stopped_before_its_response_drops_the_data_the_app_sends() {
     let mut server = TcpMux::new(MuxRole::Server, now);
     server.feed_bytes(&build_stopped_request(1), now).unwrap();
     server.send_headers(1, RESPONSE.to_vec());
-    server.send_data(1, vec![5; 100], true);
+    server.send_data(1, vec![5; 100].into(), true);
     assert_eq!(server.poll_write(&mut [0; MIN_WRITE_ROOM]), 0);
 }
 
@@ -779,7 +807,7 @@ fn control_frames_go_first_and_streams_take_turns() {
     send_all(&mut client, &mut server, now);
     for stream_id in [first, second] {
         server.send_headers(stream_id, RESPONSE.to_vec());
-        server.send_data(stream_id, vec![6; 64 * 1024], false);
+        server.send_data(stream_id, vec![6; 64 * 1024].into(), false);
     }
     server
         .feed_bytes(&build_frame_bytes(0, MUX_KIND_PING, 0, &[]), now)
@@ -879,10 +907,10 @@ impl WaitingOpening {
         let (mut client, mut server) = open_pair(now);
         for _ in 0..7 {
             let filler = client.open_stream(REQUEST.to_vec(), 0, false).unwrap();
-            client.send_data(filler, vec![4; 65_472], false);
+            client.send_data(filler, vec![4; 65_472].into(), false);
         }
         let upload = client.open_stream(REQUEST.to_vec(), 0, false).unwrap();
-        client.send_data(upload, vec![5; 1_000_000], true);
+        client.send_data(upload, vec![5; 1_000_000].into(), true);
         send_all(&mut client, &mut server, now);
         let request = client
             .open_stream(vec![b'h'; LARGE_HEADERS_LEN], 0, true)
@@ -940,7 +968,7 @@ fn build_server_with_closed_stream(now: Instant) -> TcpMux {
     .concat();
     server.feed_bytes(&request, now).unwrap();
     server.send_headers(1, RESPONSE.to_vec());
-    server.send_data(1, Vec::new(), true);
+    server.send_data(1, Bytes::new(), true);
     server.poll_write(&mut [0; MIN_WRITE_ROOM]);
     assert!(server.streams.is_empty());
     server

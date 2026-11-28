@@ -1,0 +1,313 @@
+//! Startup validation for `nakd` bind addresses, delegation certificates, and app catalogs.
+//! Local dev binds sign an ephemeral in-memory delegation, while public or wildcard binds load a pre-signed delegation.
+
+use std::fs;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use nak_abi::delegation::{DelegationSan, MAX_DELEGATION_CERT_LEN, MAX_DELEGATION_SANS};
+use nak_abi::wire::{DEFAULT_DEV_PORT, DEFAULT_PORT};
+use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex, generate_key};
+use nak_transport::{DelegationCheckError, verify_delegation};
+
+use crate::catalog::{Catalog, read_single_file_stem};
+
+const CLOCK_SKEW_SECS: u64 = 5 * 60;
+const SECS_PER_DAY: u64 = 86_400;
+const DEV_DELEGATION_DAYS: u64 = 90;
+const EXPIRY_WARNING_DAYS: u64 = 14;
+const KEY_SIZE: usize = 32;
+const LOOPBACK_SANS: [DelegationSan<'static>; 3] = [
+    DelegationSan::Dns("localhost"),
+    DelegationSan::Ipv4([127, 0, 0, 1]),
+    DelegationSan::Ipv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+];
+const DELEGATE_COMMAND: &str = "nak-pack delegate --key <publisher.key> --server-key <server.key> --san <name> --out <cert.der>";
+
+pub struct ServeOptions {
+    pub target: PathBuf,
+    pub binds: Vec<IpAddr>,
+    /// Defaults to `DEFAULT_DEV_PORT` on dev binds and `DEFAULT_PORT` on public binds. `Some(0)` binds an OS-assigned port.
+    pub port: Option<u16>,
+    pub keys: KeyFiles,
+}
+
+pub enum KeyFiles {
+    Publisher(PathBuf),
+    Delegation { cert: PathBuf, server_key: PathBuf },
+}
+
+#[rustfmt::skip]
+pub struct Site {
+    pub(crate) catalog     : Arc<Catalog>,
+    pub(crate) cert_der    : Vec<u8>,
+    pub(crate) server_seed : [u8; KEY_SIZE],
+    pub(crate) not_after   : u64,
+    pub(crate) binds       : Vec<IpAddr>,
+    pub(crate) port        : u16,
+    is_dev    : bool,
+    link_host : String,
+    publisher : [u8; KEY_SIZE],
+    notices   : Vec<String>,
+}
+
+impl Site {
+    pub fn prepare(options: &ServeOptions, now_secs: u64) -> Result<Self, String> {
+        let Some(&first_bind) = options.binds.first() else {
+            return Err("at least one --bind address is required".to_owned());
+        };
+        let is_dev = options.binds.iter().all(|&ip| is_dev_address(ip));
+        let port = options.port.unwrap_or(if is_dev {
+            DEFAULT_DEV_PORT
+        } else {
+            DEFAULT_PORT
+        });
+        let target = &options.target;
+        let metadata = fs::metadata(target)
+            .map_err(|error| format!("cannot read {}: {error}", target.display()))?;
+        let files_dir = if metadata.is_dir() {
+            target.clone()
+        } else {
+            let stem = read_single_file_stem(target)?;
+            target.with_file_name(stem)
+        };
+        let mut notices = Vec::new();
+        let (cert_der, server_seed) = match &options.keys {
+            KeyFiles::Publisher(key_path) => {
+                if let Some(&public) = options.binds.iter().find(|&&ip| !is_dev_address(ip)) {
+                    return Err(format!(
+                        "--key is only allowed on loopback or LAN binds, and {public} is a wildcard or public address. \
+                         For local testing, bind a specific LAN IP (--bind 192.168.x.y --key dev.key). \
+                         For public servers, sign a delegation with 'nak-pack delegate' and pass \
+                         --delegation <cert.der> with --server-key <server.key> so the publisher key stays offline"
+                    ));
+                }
+                let publisher_seed = read_key(key_path)?;
+                if is_inside(key_path, &files_dir) {
+                    notices.push(format!(
+                        "warning: --key {} is inside the served folder (excluded from served apps, move it outside to be safe)",
+                        key_path.display()
+                    ));
+                }
+                let server_seed = generate_key();
+                let sans = build_dev_sans(&options.binds)?;
+                let serial =
+                    u64::from_le_bytes(generate_key()[..8].try_into().expect("8 bytes")) | 1;
+                let cert = build_delegation(
+                    &publisher_seed,
+                    serial,
+                    now_secs.saturating_sub(CLOCK_SKEW_SECS),
+                    now_secs + DEV_DELEGATION_DAYS * SECS_PER_DAY,
+                    derive_pubkey(&server_seed),
+                    &sans,
+                )
+                .map_err(|error| format!("failed to sign dev delegation: {error:?}"))?;
+                (cert, server_seed)
+            }
+            KeyFiles::Delegation { cert, server_key } => {
+                let cert_der = read_delegation(cert)?;
+                let server_seed = read_key(server_key)?;
+                if is_inside(server_key, &files_dir) {
+                    return Err(format!(
+                        "--server-key {} is inside the served folder, where every file is public",
+                        server_key.display()
+                    ));
+                }
+                (cert_der, server_seed)
+            }
+        };
+        let delegation = verify_delegation(&cert_der, now_secs)
+            .map_err(|error| describe_delegation_error(error, &options.keys))?;
+        if delegation.server_pubkey == delegation.publisher_pubkey {
+            return Err(
+                "delegation uses the publisher key as the server key (generate a separate server key so the publisher key stays offline)"
+                    .to_owned(),
+            );
+        }
+        if derive_pubkey(&server_seed) != delegation.server_pubkey {
+            return Err(
+                "--server-key does not match the public key in the delegation certificate"
+                    .to_owned(),
+            );
+        }
+        let days_left = (delegation.not_after - now_secs) / SECS_PER_DAY;
+        if days_left < EXPIRY_WARNING_DAYS {
+            notices.push(format!(
+                "warning: delegation expires at {} (in {days_left} days), renew it with '{DELEGATE_COMMAND}'",
+                format_utc(delegation.not_after)
+            ));
+        }
+        let link_host = if is_dev {
+            format_host(first_bind)
+        } else {
+            match delegation.sans().first() {
+                Some(DelegationSan::Dns(name)) => (*name).to_owned(),
+                Some(DelegationSan::Ipv4(octets)) => format_host(IpAddr::from(*octets)),
+                Some(DelegationSan::Ipv6(octets)) => format_host(IpAddr::from(*octets)),
+                None => format_host(first_bind),
+            }
+        };
+        let publisher = delegation.publisher_pubkey;
+        let not_after = delegation.not_after;
+        let catalog = if metadata.is_dir() {
+            Catalog::load_folder(target, &publisher, &mut notices)?
+        } else {
+            Catalog::load_file(target, &publisher, &mut notices)?
+        };
+        Ok(Self {
+            catalog: Arc::new(catalog),
+            cert_der,
+            server_seed,
+            not_after,
+            binds: options.binds.clone(),
+            port,
+            is_dev,
+            link_host,
+            publisher,
+            notices,
+        })
+    }
+
+    pub fn notices(&self) -> &[String] {
+        &self.notices
+    }
+
+    pub fn is_dev(&self) -> bool {
+        self.is_dev
+    }
+
+    pub fn format_links(&self, port: u16) -> Vec<String> {
+        let key = format_pubkey_hex(&self.publisher);
+        self.catalog
+            .apps()
+            .iter()
+            .map(|app| format!("nak://{}:{port}/{}?nak-key={key}", self.link_host, app.slug))
+            .collect()
+    }
+}
+
+/// Loopback, RFC 1918, IPv6 ULA, and `100.64.0.0/10` (CGNAT/Tailscale) addresses eligible for dev mode.
+fn is_dev_address(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [first, second, ..] = v4.octets();
+            v4.is_loopback() || v4.is_private() || (first == 100 && second & 0xC0 == 64)
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.segments()[0] & 0xFE00 == 0xFC00,
+    }
+}
+
+fn format_utc(secs: u64) -> String {
+    let days = (secs / SECS_PER_DAY) as i64;
+    let secs_of_day = secs % SECS_PER_DAY;
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        secs_of_day / 3600,
+        secs_of_day / 60 % 60
+    )
+}
+
+fn format_host(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    }
+}
+
+fn build_dev_sans(binds: &[IpAddr]) -> Result<Vec<DelegationSan<'static>>, String> {
+    let mut sans = Vec::new();
+    if binds.iter().any(IpAddr::is_loopback) {
+        sans.extend(LOOPBACK_SANS);
+    }
+    for &bind in binds {
+        let san = match bind {
+            IpAddr::V4(v4) => DelegationSan::Ipv4(v4.octets()),
+            IpAddr::V6(v6) => DelegationSan::Ipv6(v6.octets()),
+        };
+        if !sans.contains(&san) {
+            sans.push(san);
+        }
+    }
+    if sans.len() > MAX_DELEGATION_SANS {
+        return Err(format!(
+            "dev delegation includes {} SAN entries, exceeding the maximum of {MAX_DELEGATION_SANS}",
+            sans.len()
+        ));
+    }
+    Ok(sans)
+}
+
+fn describe_delegation_error(error: DelegationCheckError, keys: &KeyFiles) -> String {
+    let name = match keys {
+        KeyFiles::Publisher(_) => "dev delegation".to_owned(),
+        KeyFiles::Delegation { cert, .. } => format!("delegation {}", cert.display()),
+    };
+    match error {
+        DelegationCheckError::Malformed(error) => format!("invalid {name}: {error:?}"),
+        DelegationCheckError::InvalidPublisherKey => {
+            format!("{name} contains an invalid Ed25519 publisher public key")
+        }
+        DelegationCheckError::BadSignature => {
+            format!("{name} has an invalid publisher signature")
+        }
+        DelegationCheckError::NotYetValid { not_before } => format!(
+            "{name} is not valid until {} (check the system clock)",
+            format_utc(not_before)
+        ),
+        DelegationCheckError::Expired { not_after } => format!(
+            "{name} expired at {}, renew it with '{DELEGATE_COMMAND}'",
+            format_utc(not_after)
+        ),
+    }
+}
+
+fn read_key(path: &Path) -> Result<[u8; KEY_SIZE], String> {
+    let bytes =
+        fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    bytes.as_slice().try_into().map_err(|_| {
+        format!(
+            "invalid key {}: expected {KEY_SIZE} bytes, got {}",
+            path.display(),
+            bytes.len()
+        )
+    })
+}
+
+fn read_delegation(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes =
+        fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if bytes.len() > MAX_DELEGATION_CERT_LEN {
+        return Err(format!(
+            "delegation {} is {} bytes (maximum {MAX_DELEGATION_CERT_LEN} bytes)",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Returns `false` if either path cannot be canonicalized (such as a single-app asset folder that does not exist yet).
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    match (fs::canonicalize(path), fs::canonicalize(dir)) {
+        (Ok(path), Ok(dir)) => path.starts_with(dir),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests;

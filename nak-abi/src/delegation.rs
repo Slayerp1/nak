@@ -6,8 +6,7 @@ pub const MAX_DNS_NAME_LEN: usize = 253;
 /// Maximum `tbsCertificate` byte length, sized to hold eight max-length DNS SANs.
 pub const MAX_DELEGATION_TBS_LEN: usize = 2560;
 pub const MAX_DELEGATION_CERT_LEN: usize = MAX_DELEGATION_TBS_LEN + 128;
-// @SECURITY The issuer sets a delegation apart from every other message the publisher key signs, the `SIG_DOMAIN` of
-// a `.nak` included
+// @SECURITY Distinct issuer CN separates delegations from `.nak` signatures (`SIG_DOMAIN`) under the same publisher key
 pub const DELEGATION_ISSUER_CN: &[u8] = b"nak-delegation-v1";
 
 const MAX_DNS_LABEL_LEN: usize = 63;
@@ -75,8 +74,7 @@ const UTC_TIME_DIGITS: usize = 12;
 const GENERALIZED_TIME_DIGITS: usize = 14;
 const SAN_FILLER: DelegationSan<'static> = DelegationSan::Ipv4([0; 4]);
 
-/// One name a delegation is valid for. A client connecting to a DNS name matches only `Dns`, and one connecting to
-/// an IP literal only `Ipv4` or `Ipv6`.
+/// Subject Alternative Name entry in a delegation certificate (DNS names match only `Dns`, IP literals match `Ipv4` or `Ipv6`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DelegationSan<'a> {
     Dns(&'a str),
@@ -94,7 +92,7 @@ impl DelegationSan<'_> {
     }
 }
 
-/// The times are seconds since 1970-01-01 UTC.
+/// Parameters for encoding a delegation `tbsCertificate` (timestamps are Unix seconds since 1970-01-01 UTC).
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug)]
 pub struct DelegationParams<'a> {
@@ -113,9 +111,9 @@ pub struct ParsedDelegation<'a> {
     pub serial           : u64,
     pub not_before       : u64,
     pub not_after        : u64,
-    /// The key the `authorityKeyIdentifier` names, which signed `tbs_der`.
+    /// Offline publisher public key (`authorityKeyIdentifier`) that signed `tbs_der`.
     pub publisher_pubkey : [u8; 32],
-    /// The key of the `subjectPublicKeyInfo`, which signs the TLS handshakes of the server.
+    /// Ephemeral or online server public key (`subjectPublicKeyInfo`) that signs TLS 1.3 handshakes.
     pub server_pubkey    : [u8; 32],
     pub publisher_sig    : [u8; 64],
     pub tbs_der          : &'a [u8],
@@ -147,8 +145,8 @@ pub enum DelegationError {
     NotCanonical,
 }
 
-// @SECURITY A final label made only of digits or starting with `0x` reads as an IPv4 literal to some resolvers, the octal
-// `0177.0.0.1` and the short `127.1` among them, so a name that a resolver would turn into an address does not pass
+// @SECURITY Reject all-digit or `0x`-prefixed final labels (such as `0177.0.0.1` or `127.1`) that some resolvers parse
+// as IPv4 literals
 pub fn validate_dns_name(name: &str) -> Result<(), DelegationError> {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_DNS_NAME_LEN {
@@ -271,8 +269,7 @@ pub fn encode_delegation_cert(
     Ok(writer.at)
 }
 
-// @SECURITY The canonical check does not leave a second encoding of a delegation, so a length smuggled in a long form, an
-// extension given twice, an unknown extension or a tag of another type does not reach a verifier
+// @SECURITY Re-encoding `tbsCertificate` rejects non-canonical lengths, duplicate or unknown extensions, and unexpected tags
 pub fn parse_delegation_cert(der: &[u8]) -> Result<ParsedDelegation<'_>, DelegationError> {
     if der.len() > MAX_DELEGATION_CERT_LEN {
         return Err(DelegationError::TooLong(der.len()));
@@ -368,7 +365,7 @@ impl DerWriter<'_> {
         Ok(())
     }
 
-    /// The caps on the SANs keep every length under 64 KiB, the most two length bytes hold.
+    /// SAN count and length caps keep every TLV value under 64 KiB (at most two DER length octets).
     fn write_header(&mut self, tag: u8, len: usize) -> Result<(), DelegationError> {
         let [_, _, high, low] = (len as u32).to_be_bytes();
         match len {
@@ -390,7 +387,7 @@ struct DerElement<'a> {
 }
 
 impl<'a> DerReader<'a> {
-    /// Reads one element whose length takes the fewest bytes DER allows.
+    /// Reads one DER TLV element, enforcing minimal-length encoding.
     fn read_element(&mut self) -> Result<DerElement<'a>, DelegationError> {
         let bytes = self.rest;
         let (&tag, after_tag) = bytes.split_first().ok_or(DelegationError::Malformed)?;
@@ -483,7 +480,7 @@ impl SerialBytes {
     }
 }
 
-/// A `UTCTime` up to 2049 or a `GeneralizedTime` from 2050 on, both in UTC to the second.
+/// Encoded X.509 time (`UTCTime` through 2049, `GeneralizedTime` from 2050 onward, in whole UTC seconds).
 #[derive(Copy, Clone)]
 struct DerTime {
     tag: u8,
@@ -544,7 +541,7 @@ struct CivilTime {
 }
 
 impl CivilTime {
-    /// The days since 1970-01-01 turn into a date through the era arithmetic of Howard Hinnant's `civil_from_days`.
+    /// Converts Unix seconds since 1970-01-01 UTC to civil date-time via Howard Hinnant's `civil_from_days`.
     fn from_unix_secs(unix_secs: u64) -> Self {
         let days = unix_secs / SECS_PER_DAY;
         let second_of_day = unix_secs % SECS_PER_DAY;
@@ -572,7 +569,7 @@ impl CivilTime {
         }
     }
 
-    /// The seconds since 1970-01-01, through Howard Hinnant's `days_from_civil`, for a date from 1970 on.
+    /// Converts a civil date-time (1970 or later) to Unix seconds via Howard Hinnant's `days_from_civil`.
     fn calculate_unix_secs(&self) -> u64 {
         let year = if self.month <= 2 {
             self.year - 1
@@ -643,8 +640,8 @@ fn parse_der_time(element: DerElement<'_>) -> Result<u64, DelegationError> {
         minute: next()?,
         second: next()?,
     };
-    // @INVARIANT These bounds keep `calculate_unix_secs` from an underflow, and the canonical compare refuses every
-    // other field past its range, since February 30 encodes back as a date in March
+    // @INVARIANT Year, month, and nonzero day checks prevent underflow in `calculate_unix_secs`, while canonical
+    // re-encoding rejects out-of-range calendar dates like February 30
     if time.year < 1970 || !(1..=12).contains(&time.month) || time.day == 0 {
         return Err(DelegationError::Malformed);
     }

@@ -1,0 +1,96 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use ed25519_dalek::{Signer, SigningKey};
+use sha2::{Digest, Sha256};
+
+use nak_abi::{
+    ABI_VERSION, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
+    SYM_TAG_PREFIX, SYM_TAG_SIZE, TLV_TAG_TITLE,
+};
+
+pub(crate) const PUBLISHER_KEY: [u8; 32] = [0x15; 32];
+pub(crate) const OTHER_KEY: [u8; 32] = [0x51; 32];
+pub(crate) const SERVER_KEY: [u8; 32] = [0x22; 32];
+pub(crate) const NOW: u64 = 1_795_737_600;
+const NOP: [u8; 4] = [0x13, 0, 0, 0];
+
+static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    pub(crate) fn create(label: &str) -> Self {
+        let serial = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("nakd-{}-{label}-{serial}", process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create the test folder");
+        Self { path }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.path.join(name);
+        fs::write(&path, bytes).expect("write a test file");
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+pub(crate) fn build_image(key: &[u8; 32], title: Option<&str>) -> Vec<u8> {
+    build_image_of_code(key, title, &NOP)
+}
+
+pub(crate) fn build_large_image(key: &[u8; 32], code_len: usize) -> Vec<u8> {
+    build_image_of_code(key, None, &NOP.repeat(code_len / NOP.len()))
+}
+
+pub(crate) fn build_symbols(image: &[u8]) -> Vec<u8> {
+    let header: NakHeader = bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()]);
+    let tag: String = header.signature[..SYM_TAG_SIZE]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{SYM_TAG_PREFIX}{tag}\n00000000 4 nak_render\n").into_bytes()
+}
+
+fn build_image_of_code(key: &[u8; 32], title: Option<&str>, code: &[u8]) -> Vec<u8> {
+    let signing_key = SigningKey::from_bytes(key);
+    let mut header = NakHeader {
+        magic: NAK_MAGIC,
+        abi_version: ABI_VERSION,
+        code_size: code.len() as u32,
+        stack_size: OS_PAGE_SIZE,
+        frame_arena_size: OS_PAGE_SIZE,
+        pubkey: signing_key.verifying_key().to_bytes(),
+        ..bytemuck::Zeroable::zeroed()
+    };
+    let mut tlv = Vec::new();
+    if let Some(title) = title {
+        tlv.extend_from_slice(&TLV_TAG_TITLE.to_le_bytes());
+        tlv.extend_from_slice(&(title.len() as u32).to_le_bytes());
+        tlv.extend_from_slice(title.as_bytes());
+    }
+    let message = [
+        &SIG_DOMAIN[..],
+        &bytemuck::bytes_of(&header)[..SIGNED_HEADER_SIZE],
+        &Sha256::digest(code),
+        &tlv,
+    ]
+    .concat();
+    header.signature = signing_key.sign(&message).to_bytes();
+    [bytemuck::bytes_of(&header), code, &tlv].concat()
+}

@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use crate::encoded_images::{BrokenImage, DecodedLevels, EncodedId, EncodedSource, decode_levels};
-use crate::fetch::WakeProxy;
+use crate::net::WakeProxy;
 use crate::os::startup::lower_thread_priority;
 use crate::view::image_decodes::DecodeRequest;
 

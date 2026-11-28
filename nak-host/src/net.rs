@@ -1,0 +1,291 @@
+//! Background `nak/1` client running on a single `mio` thread over QUIC with TCP fallback, spawned on first remote load.
+//! Delivers `LoadResult` items over an `mpsc` channel and wakes the `winit` event loop through `WakeProxy`.
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::sync::mpsc::{self, SendError, Sender};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread::{self, JoinHandle};
+
+use mio::Waker;
+use winit::event_loop::EventLoopProxy;
+
+use crate::sandbox::NakVerifyError;
+use job::JobKind;
+use nak_abi::MAX_IMAGE_SIZE;
+use net_loop::{Command, NetLoop};
+
+pub use address::{RemoteAddress, is_nak_address};
+
+mod address;
+mod connection;
+mod job;
+mod net_loop;
+#[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
+mod tests;
+
+pub type WakeProxy = Arc<Mutex<Option<EventLoopProxy<()>>>>;
+
+#[derive(Copy, Clone, Debug)]
+pub struct LoadTimings {
+    pub connect_us: f64,
+    pub first_byte_us: f64,
+    pub total_us: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteLoad {
+    pub slug: String,
+    pub tx_bytes: usize,
+    pub rx_bytes: usize,
+    pub timings: LoadTimings,
+}
+
+#[derive(Debug)]
+pub struct FetchedBody {
+    pub body: Vec<u8>,
+    pub publisher: [u8; 32],
+    /// True when the request was sent in 0-RTT early data and accepted by the server.
+    pub sent_early: bool,
+    pub load: RemoteLoad,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadError {
+    File(String),
+    TooLarge(u64),
+    Resolve(String),
+    Connect(String),
+    Io(String),
+    TimedOut,
+    Truncated,
+    NotFound,
+    Catalog,
+    Protocol(String),
+    Tls(String),
+    KeyMismatch,
+    PublisherMismatch,
+    Verify(NakVerifyError),
+    Sandbox(String),
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File(error) => write!(f, "failed to read file: {error}"),
+            Self::TooLarge(size) => write!(
+                f,
+                "app image is {size} bytes, exceeding the {MAX_IMAGE_SIZE}-byte limit"
+            ),
+            Self::Resolve(error) => write!(f, "failed to resolve host: {error}"),
+            Self::Connect(error) => write!(f, "failed to connect to server: {error}"),
+            Self::Io(error) => write!(f, "connection error: {error}"),
+            Self::TimedOut => f.write_str("request timed out waiting for app image"),
+            Self::Truncated => {
+                f.write_str("server closed the stream before sending the full app image")
+            }
+            Self::NotFound => f.write_str("app was not found at this path"),
+            Self::Catalog => f.write_str(
+                "server returned an app catalog, which this client version cannot display yet",
+            ),
+            Self::Protocol(error) => write!(f, "nak/1 protocol error: {error}"),
+            Self::Tls(alert) => write!(f, "TLS handshake failed ({alert})"),
+            Self::KeyMismatch => {
+                f.write_str("server delegation key does not match the pinned nak-key in the URL")
+            }
+            Self::PublisherMismatch => {
+                f.write_str("app signature key does not match the server's publisher key")
+            }
+            Self::Verify(error) => write!(f, "app verification failed: {error:?}"),
+            Self::Sandbox(error) => write!(f, "failed to initialize guest sandbox: {error}"),
+        }
+    }
+}
+
+pub struct LoadResult {
+    pub ticket: u64,
+    pub payload: LoadPayload,
+}
+
+pub enum LoadPayload {
+    Image(Result<FetchedBody, LoadError>),
+    Symbol(Option<Vec<u8>>),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Transports {
+    pub quic: bool,
+    pub tcp: bool,
+}
+
+impl Transports {
+    pub const BOTH: Self = Self {
+        quic: true,
+        tcp: true,
+    };
+    #[cfg(test)]
+    pub const QUIC_ONLY: Self = Self {
+        quic: true,
+        tcp: false,
+    };
+    #[cfg(test)]
+    pub const TCP_ONLY: Self = Self {
+        quic: false,
+        tcp: true,
+    };
+}
+
+pub struct NetClient {
+    results: Sender<LoadResult>,
+    wake: WakeProxy,
+    transports: Transports,
+    worker: OnceLock<Option<Worker>>,
+}
+
+impl NetClient {
+    pub fn new(results: Sender<LoadResult>, wake: WakeProxy) -> Self {
+        Self {
+            results,
+            wake,
+            transports: Transports::BOTH,
+            worker: OnceLock::new(),
+        }
+    }
+
+    pub fn load(&self, remote: &RemoteAddress, ticket: u64) {
+        self.send(Command::Load {
+            ticket,
+            remote: remote.clone(),
+            kind: JobKind::Image,
+        });
+    }
+
+    pub fn fetch_symbols(&self, remote: &RemoteAddress, slug: &str, ticket: u64) {
+        self.send(Command::Load {
+            ticket,
+            remote: remote.clone(),
+            kind: JobKind::Symbols {
+                slug: slug.to_owned(),
+            },
+        });
+    }
+
+    /// Cancels an in-flight load silently without spawning the network thread if it has not started yet.
+    pub fn cancel(&self, ticket: u64) {
+        if let Some(Some(worker)) = self.worker.get()
+            && worker.commands.send(Command::Cancel { ticket }).is_ok()
+        {
+            let _ = worker.waker.wake();
+        }
+    }
+
+    fn send(&self, command: Command) {
+        let worker = self.worker.get_or_init(|| {
+            Worker::spawn(
+                self.results.clone(),
+                Arc::clone(&self.wake),
+                self.transports,
+            )
+        });
+        let refused = match worker {
+            Some(worker) => match worker.commands.send(command) {
+                Ok(()) => {
+                    let _ = worker.waker.wake();
+                    return;
+                }
+                Err(SendError(command)) => command,
+            },
+            None => command,
+        };
+        if let Command::Load { ticket, kind, .. } = refused {
+            let error = LoadError::Io("network thread is unavailable".to_owned());
+            let payload = kind.build_failure(&error);
+            notify(&self.results, &self.wake, LoadResult { ticket, payload });
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_transports(
+        results: Sender<LoadResult>,
+        wake: WakeProxy,
+        transports: Transports,
+    ) -> Self {
+        Self {
+            results,
+            wake,
+            transports,
+            worker: OnceLock::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn idle(results: Sender<LoadResult>, wake: WakeProxy) -> Self {
+        let client = Self::new(results, wake);
+        let _ = client.worker.set(None);
+        client
+    }
+
+    #[cfg(test)]
+    pub fn deliver(&self, result: LoadResult) {
+        notify(&self.results, &self.wake, result);
+    }
+
+    #[cfg(test)]
+    pub fn close_connections(&self) {
+        self.send(Command::CloseConnections);
+    }
+}
+
+impl Drop for NetClient {
+    fn drop(&mut self) {
+        if let Some(Some(mut worker)) = self.worker.take() {
+            worker.stop();
+        }
+    }
+}
+
+struct Worker {
+    commands: Sender<Command>,
+    waker: Arc<Waker>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    fn spawn(results: Sender<LoadResult>, wake: WakeProxy, transports: Transports) -> Option<Self> {
+        let (commands, received) = mpsc::channel();
+        let net_loop = match NetLoop::new(received, results, wake, transports) {
+            Ok(net_loop) => net_loop,
+            Err(error) => {
+                eprintln!("[nak] failed to start network thread: {error}");
+                return None;
+            }
+        };
+        let waker = net_loop.clone_waker();
+        let thread = thread::Builder::new()
+            .name("nak-net".to_owned())
+            .spawn(move || net_loop.run())
+            .ok()?;
+        Some(Self {
+            commands,
+            waker,
+            thread: Some(thread),
+        })
+    }
+
+    fn stop(&mut self) {
+        let _ = self.commands.send(Command::Stop);
+        let _ = self.waker.wake();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn notify(results: &Sender<LoadResult>, wake: &WakeProxy, result: LoadResult) {
+    let _ = results.send(result);
+    if let Some(proxy) = &*wake.lock().unwrap_or_else(PoisonError::into_inner) {
+        let _ = proxy.send_event(());
+    }
+}

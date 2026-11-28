@@ -1,4 +1,4 @@
-//! Socket-free `nak/1` TLS, QUIC, TCP credit mux, and connect-racing state machines shared by the client and `nakd`.
+//! Shared `nak/1` TLS, QUIC, TCP credit mux, connect-racing state machines, and non-blocking UDP socket helpers.
 //! Connections trust peers only through publisher-signed delegation leaves checked against a caller-supplied clock.
 #![forbid(unsafe_code)]
 
@@ -6,6 +6,9 @@ mod quic;
 mod racer;
 mod tcp_mux;
 mod tls;
+mod tls_mux;
+mod trust;
+mod udp_io;
 
 #[cfg(test)]
 mod test_support;
@@ -16,7 +19,10 @@ pub use quic::*;
 pub use racer::*;
 pub use tcp_mux::*;
 pub use tls::*;
+pub use tls_mux::*;
+pub use trust::*;
+pub use udp_io::*;
 
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// The keep alive `PING` interval of a connection that holds a stream open or waits on a long operation.
+/// Keep-alive `PING` interval for connections with open streams or long-running operations.
 pub const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(25);

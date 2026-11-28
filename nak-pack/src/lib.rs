@@ -46,7 +46,7 @@ pub struct Packed {
     pub symbols: Vec<Symbol>,
 }
 
-/// A title or a description given here replaces the one of the `.nak_manifest` of the ELF.
+/// Optional CLI title and description overrides replacing the values in the ELF `.nak_manifest` section.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct PackOptions<'a> {
     pub title: Option<&'a str>,
@@ -96,7 +96,7 @@ pub fn pack(elf: &[u8], key: &[u8; 32]) -> Result<Packed, PackError> {
     pack_with_options(elf, key, PackOptions::default())
 }
 
-/// Like `pack`, where a title or a description of `options` replaces the one of the `.nak_manifest`.
+/// Packages and signs `elf`, applying any title or description overrides in `options`.
 pub fn pack_with_options(
     elf: &[u8],
     key: &[u8; 32],
@@ -144,35 +144,21 @@ pub fn derive_pubkey(key: &[u8; 32]) -> [u8; 32] {
 }
 
 pub fn format_pubkey_hex(pubkey: &[u8; 32]) -> String {
-    let mut text = String::with_capacity(2 * pubkey.len());
-    for byte in pubkey {
-        write!(text, "{byte:02x}").expect("writing to a String");
-    }
-    text
+    String::from_utf8(nak_abi::encode_pubkey_hex(pubkey).to_vec()).expect("ASCII hex digits")
 }
 
 pub fn parse_pubkey_hex(text: &str) -> Result<[u8; 32], String> {
-    let digits = text.as_bytes();
-    if digits.len() != 64 {
-        return Err(format!(
-            "a public key is 64 hex digits and '{text}' holds {}",
-            text.len()
-        ));
-    }
-    let read_digit = |digit: u8| char::from(digit).to_digit(16);
-    let mut pubkey = [0; 32];
-    for (byte, &[high, low]) in pubkey.iter_mut().zip(digits.as_chunks::<2>().0) {
-        let (Some(high), Some(low)) = (read_digit(high), read_digit(low)) else {
-            return Err(format!(
-                "'{text}' holds a character that is not a hex digit"
-            ));
-        };
-        *byte = (high << 4 | low) as u8;
-    }
-    Ok(pubkey)
+    nak_abi::decode_pubkey_hex(text).map_err(|error| match error {
+        nak_abi::PubkeyHexError::WrongLength(len) => {
+            format!("expected 64 hex digits for public key, got {len} in '{text}'")
+        }
+        nak_abi::PubkeyHexError::InvalidHexDigit => {
+            format!("public key '{text}' contains a non-hex character")
+        }
+    })
 }
 
-/// The times are seconds since 1970-01-01 UTC.
+/// Encodes and signs a canonical X.509v3 delegation certificate (`not_before` and `not_after` are Unix seconds).
 pub fn build_delegation(
     publisher_key: &[u8; 32],
     serial: u64,
@@ -406,7 +392,7 @@ fn build_header(guest: &GuestElf<'_>, pubkey: [u8; 32]) -> Result<NakHeader, Pac
     Ok(header)
 }
 
-/// The header followed by `.text`, `.rodata` and `.data`, each padded with zeros to its size in the header.
+/// Concatenates `header` with zero-padded `.text`, `.rodata`, and `.data` sections.
 fn build_image(header: &NakHeader, guest: &GuestElf<'_>) -> Vec<u8> {
     let sections = [
         (Some(guest.text), header.code_size),
@@ -489,7 +475,7 @@ fn collect_functions(
         }
     }
     functions.append(&mut locals);
-    // @INVARIANT The sort is stable, so a global name stays ahead of a local alias at its address and the dedup keeps the global one
+    // @INVARIANT Stable sort keeps global symbols ahead of local aliases at the same address so dedup retains globals
     functions.sort_by_key(|s| s.addr);
     functions.dedup_by_key(|s| s.addr);
     Ok(functions)
@@ -637,8 +623,7 @@ mod tests {
         );
     }
 
-    // Catches a title or a description that misses the signed TLV records, an option that loses to the manifest, and a
-    // manifest field or an option that carries hidden bytes or a BiDi control into the image.
+    // Verifies signed TLV emission for manifest and CLI title/description fields, plus NUL-padding and BiDi checks.
     #[test]
     fn the_title_and_the_description_of_the_manifest_or_the_options_become_signed_tlv_records() {
         build_guests();
@@ -665,7 +650,7 @@ mod tests {
         assert_eq!(
             read_back(&elf, PackOptions::default()),
             (None, 0),
-            "an ELF with no title"
+            "an ELF without a title"
         );
         let records = 2 * TLV_HEADER_SIZE + "Hello".len() + "Demo".len();
         assert_eq!(
@@ -754,7 +739,7 @@ mod tests {
                 let h: Elf32Shdr = read_pod(elf, at, "section table").unwrap();
                 read_name(names, h.sh_name, "string table").unwrap() == name.as_bytes()
             })
-            .unwrap_or_else(|| panic!("the ELF has no {name} section"))
+            .unwrap_or_else(|| panic!("missing {name} section in ELF"))
     }
 
     fn read_u32(elf: &[u8], at: usize) -> u32 {

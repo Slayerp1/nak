@@ -6,7 +6,7 @@ use std::array;
 use std::collections::HashMap;
 use std::mem;
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -16,7 +16,6 @@ use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::CursorIcon;
 
-use crate::fetch::{LoadPayload, LoadResult, RemoteAddress, WakeProxy};
 use crate::frame_log::{FrameRecord, RESERVED_FRAMES};
 use crate::glyphs::HostFonts;
 use crate::input_region::HostEnvironment;
@@ -24,6 +23,7 @@ use crate::layout::{
     ClipRect, FocusedField, FontMetrics, GroupStep, LayoutSolveResult, LayoutSolver, OpenLayer,
     PressDismissals, SizeMetrics, TextPos, TextSelection, TipTrigger,
 };
+use crate::net::{LoadPayload, LoadResult, NetClient, RemoteAddress, WakeProxy};
 use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
 use crate::pages::{HostPage, find_settings_action};
@@ -168,7 +168,7 @@ pub struct Shell {
     fractional_wheel_at    : Option<Instant>,
     wheel_latch            : Option<WheelLatch>,
     zoom_wheel_remainder   : f64,
-    load_sender            : Sender<LoadResult>,
+    net                    : NetClient,
     loads                  : Receiver<LoadResult>,
     wake                   : WakeProxy,
     workers                : RenderWorkers,
@@ -234,7 +234,7 @@ impl Shell {
             fractional_wheel_at: None,
             wheel_latch: None,
             zoom_wheel_remainder: 0.0,
-            load_sender,
+            net: NetClient::new(load_sender, Arc::clone(&wake)),
             loads,
             workers: RenderWorkers::new(Arc::clone(&wake)),
             decoders: DecodeThreads::new(Arc::clone(&wake)),
@@ -257,7 +257,7 @@ impl Shell {
 
     pub fn open_remote(remote: RemoteAddress) -> Self {
         let mut shell = Self::new(View::from_page(HostPage::Home));
-        let view = View::open_remote(remote, &shell.load_sender, &shell.wake);
+        let view = View::open_remote(remote, &shell.net);
         shell.tabs[0].views[0] = view;
         shell
     }
@@ -400,7 +400,7 @@ impl Shell {
                         let view = &mut views[view_index];
                         view.finish_load(outcome);
                         if self.settings.values.fetches_symbols_on_load {
-                            view.request_symbol_table(&self.load_sender, &self.wake);
+                            view.request_symbol_table(&self.net);
                         }
                         if tab_index == self.active {
                             self.send_view_opening_frame(view_index, window_w, window_h);
@@ -1679,7 +1679,7 @@ impl Shell {
         let view = &mut self.tabs[tab_index].views[index];
         let title = view.get_title().into_owned();
         view.adopt_render(job, deadlines, &mut FrameTimings::default());
-        view.request_fault_symbol(&self.load_sender, &self.wake);
+        view.request_fault_symbol(&self.net);
         view.get_title() != title
     }
 
@@ -1690,7 +1690,7 @@ impl Shell {
         let spent = job.calculate_fuel().instructions;
         let view = &mut self.tabs[tab_index].views[index];
         let has_new_title = view.adopt_hidden_render(job, now_us);
-        view.request_fault_symbol(&self.load_sender, &self.wake);
+        view.request_fault_symbol(&self.net);
         if let Some(pubkey) = view.get_pubkey() {
             (self.hidden_budgets.entry(pubkey))
                 .or_insert_with(|| HiddenBudget::new(now_us))
@@ -1795,7 +1795,7 @@ impl Shell {
         let mut timings = FrameTimings::default();
         view.adopt_render(job, deadlines, &mut timings);
         self.has_adopted_job = true;
-        view.request_fault_symbol(&self.load_sender, &self.wake);
+        view.request_fault_symbol(&self.net);
         let requested_focus = self.get_view(index).get_solver().get_requested_focus();
         let is_active = index == self.get_tab().active_view;
         // @INVARIANT A focus request loses to text typed or a field picked after its job left, read before the adoption because a field the job dropped looks like unsent input after it
@@ -2469,9 +2469,7 @@ impl Shell {
     fn reload_view(&mut self, index: usize, window_w: u32, window_h: u32) {
         self.cancel_pointer_buttons();
         self.get_view_mut(index).input.tips.clear();
-        let load_sender = self.load_sender.clone();
-        let wake = Arc::clone(&self.wake);
-        if self.get_view_mut(index).reload(&load_sender, &wake) {
+        if self.tabs[self.active].views[index].reload(&self.net) {
             self.end_drag();
             self.wheel_latch = None;
             self.send_view_opening_frame(index, window_w, window_h);
@@ -2505,6 +2503,7 @@ impl Shell {
             self.end_drag();
             self.close_address_edit();
             self.devtools.inspected_element = None;
+            self.get_tab().views[index].cancel_loads(&self.net);
             self.get_tab_mut().remove_view(index);
             self.revealed_view = self.find_reveal_zone_view();
             return;
@@ -2529,10 +2528,8 @@ impl Shell {
             return;
         }
         let opened = match self.get_address_edit() {
-            Some(edit) => View::open(edit.get_text(), &self.load_sender, &self.wake),
-            None => tab
-                .get_active_view()
-                .clone_fresh(&self.load_sender, &self.wake),
+            Some(edit) => View::open(edit.get_text(), &self.net),
+            None => tab.get_active_view().clone_fresh(&self.net),
         };
         match opened {
             Ok(view) if in_new_view => {
@@ -2952,7 +2949,7 @@ impl Shell {
         let Some(edit) = self.get_address_edit() else {
             return;
         };
-        let opened = View::open(edit.get_text(), &self.load_sender, &self.wake);
+        let opened = View::open(edit.get_text(), &self.net);
         let index = self.get_tab().active_view;
         self.load_into_view(index, opened, window_w, window_h);
     }
@@ -2965,6 +2962,9 @@ impl Shell {
         window_h: u32,
     ) {
         self.cancel_pointer_buttons();
+        if opened.is_ok() {
+            self.get_tab().views[index].cancel_loads(&self.net);
+        }
         let tab = self.get_tab_mut();
         match opened {
             Ok(mut view) => {
@@ -3085,6 +3085,9 @@ impl Shell {
             return;
         }
         self.leave_active_tab();
+        for view in &self.tabs[index].views {
+            view.cancel_loads(&self.net);
+        }
         self.tabs.remove(index);
         if index < self.active {
             self.active -= 1;

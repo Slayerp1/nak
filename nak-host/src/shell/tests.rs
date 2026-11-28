@@ -12,7 +12,6 @@ use super::*;
 use crate::data_dir::tests::TempDir;
 use crate::encoded_images::tests::PNG;
 use crate::encoded_images::{DecodedLevels, EncodedId, decode_levels, parse_header};
-use crate::fetch::{FetchedBody, LoadError, LoadTimings};
 use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::HostEnvironment;
 use crate::layout::tests::{
@@ -22,6 +21,8 @@ use crate::layout::{
     LayoutSolver, MASK_CHAR, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width,
 };
 use crate::measure::measure;
+use crate::net::test_support::{LocalServer, build_idle_client};
+use crate::net::{FetchedBody, LoadError, LoadTimings, RemoteLoad};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::{ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
 use crate::sandbox::test_support::{
@@ -492,9 +493,8 @@ fn a_reload_forgets_the_inspected_element_and_the_selection() {
 
 #[test]
 fn a_long_load_error_wraps_inside_its_pane_and_keeps_the_reload_button_inside() {
-    let remote = RemoteAddress::parse("nak://127.0.0.1:1/hello.nak").unwrap();
-    let (load_sender, _) = mpsc::channel();
-    let mut view = View::open_remote(remote, &load_sender, &Arc::new(Mutex::new(None)));
+    let remote = RemoteAddress::parse("nak://127.0.0.1:1/hello").unwrap();
+    let mut view = View::open_remote(remote, &build_idle_client());
     let message = "word ".repeat(40);
     view.finish_load(Err(LoadError::Connect(message.trim_end().to_owned())));
     let mut shell = Shell::new(view);
@@ -551,13 +551,9 @@ fn the_symbol_table_of_a_served_crash_reaches_the_banner_through_the_load_channe
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("hang.nak"), &packed.image).unwrap();
     fs::write(dir.join("hang.sym"), packed.format_symbols()).unwrap();
-    let bind = "127.0.0.1:0".parse().unwrap();
-    let server =
-        nakd::Server::bind(&dir, bind, nakd::MAX_ACTIVE_CONNECTIONS, nakd::IO_TIMEOUT).unwrap();
-    let addr = server.read_local_addr().unwrap();
-    thread::spawn(move || server.serve());
+    let server = LocalServer::start(&dir, &TEST_KEY);
 
-    let remote = RemoteAddress::parse(&format!("nak://{addr}/hang")).unwrap();
+    let remote = RemoteAddress::parse(&server.format_link("/hang", None)).unwrap();
     let mut shell = Shell::open_remote(remote);
     let mut buffers = FrameBuffers::new();
     let read_banner = |shell: &Shell| shell.get_view(0).get_banner().map(|banner| banner.text);
@@ -580,19 +576,10 @@ fn the_symbol_table_comes_with_the_load_under_on_load_and_with_the_fault_under_o
     let table = packed.format_symbols();
     fs::write(dir.path.join("hang.nak"), &packed.image).unwrap();
     fs::write(&table_path, &table).unwrap();
-    let bind = "127.0.0.1:0".parse().unwrap();
-    let server = nakd::Server::bind(
-        &dir.path,
-        bind,
-        nakd::MAX_ACTIVE_CONNECTIONS,
-        nakd::IO_TIMEOUT,
-    )
-    .unwrap();
-    let addr = server.read_local_addr().unwrap();
-    thread::spawn(move || server.serve());
+    let server = LocalServer::start(&dir.path, &TEST_KEY);
 
     let open = |fetches_symbols_on_load: bool| {
-        let remote = RemoteAddress::parse(&format!("nak://{addr}/hang")).unwrap();
+        let remote = RemoteAddress::parse(&server.format_link("/hang", None)).unwrap();
         let mut shell = Shell::open_remote(remote);
         shell.settings.values.fetches_symbols_on_load = fetches_symbols_on_load;
         shell
@@ -600,7 +587,7 @@ fn the_symbol_table_comes_with_the_load_under_on_load_and_with_the_fault_under_o
     let apply_next_load = |shell: &mut Shell| {
         let result = shell.loads.recv_timeout(LOAD_WAIT).unwrap();
         let is_table = matches!(result.payload, LoadPayload::Symbol(_));
-        shell.load_sender.send(result).unwrap();
+        shell.net.deliver(result);
         assert!(shell.apply_loads(1280, 800));
         is_table
     };
@@ -5790,17 +5777,8 @@ fn an_opening_frame_out_past_the_deadline_holds_up_one_frame_after_its_handler()
 #[test]
 fn a_remote_guest_counts_as_loading_until_its_opening_frame_is_adopted_even_with_no_elements() {
     let files = GuestFiles::write("remote_opening", 1);
-    let bind = "127.0.0.1:0".parse().unwrap();
-    let server = nakd::Server::bind(
-        &files.directory,
-        bind,
-        nakd::MAX_ACTIVE_CONNECTIONS,
-        nakd::IO_TIMEOUT,
-    )
-    .unwrap();
-    let addr = server.read_local_addr().unwrap();
-    thread::spawn(move || server.serve());
-    let mut shell = Shell::open_remote(RemoteAddress::parse(&format!("nak://{addr}/0")).unwrap());
+    let server = LocalServer::start(&files.directory, &TEST_KEY);
+    let mut shell = Shell::open_remote(server.parse_link("/0"));
     let give_up = Instant::now() + LOAD_WAIT;
     while !shell.apply_loads(1280, 800) {
         assert!(Instant::now() < give_up);
@@ -5924,8 +5902,8 @@ fn a_split_tab_lists_every_view_inside_its_label_with_the_dot_of_the_least_trust
             .unwrap()
     };
     let key = "8f".repeat(32);
-    let verified = format!("nak://127.0.0.1:65535/verified_guest_with_a_long_name.nak#{key}");
-    let unverified = "nak://127.0.0.1:65535/unverified_guest_with_a_long_name.nak";
+    let verified = format!("nak://127.0.0.1:65535/verified_guest_with_a_long_name?nak-key={key}");
+    let unverified = "nak://127.0.0.1:65535/unverified_guest_with_a_long_name";
     let mut shell = Shell::new(open_remote_guest(&verified));
     shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
@@ -5976,16 +5954,22 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
     let t1 = t0 + BAR_REVEAL_DURATION;
     let fetch_body = || FetchedBody {
         body: counted_loop_image(1),
-        timings: LoadTimings {
-            connect_us: 0.0,
-            first_byte_us: 0.0,
-            total_us: 0.0,
+        publisher: nak_pack::derive_pubkey(&TEST_KEY),
+        sent_early: false,
+        load: RemoteLoad {
+            slug: "bar".to_owned(),
+            tx_bytes: 0,
+            rx_bytes: 0,
+            timings: LoadTimings {
+                connect_us: 0.0,
+                first_byte_us: 0.0,
+                total_us: 0.0,
+            },
         },
     };
     let open_loaded_remote = || {
-        let remote = RemoteAddress::parse("nak://127.0.0.1:1/bar.nak").unwrap();
-        let (load_sender, _) = mpsc::channel();
-        let mut view = View::open_remote(remote, &load_sender, &Arc::new(Mutex::new(None)));
+        let remote = RemoteAddress::parse("nak://127.0.0.1:1/bar").unwrap();
+        let mut view = View::open_remote(remote, &build_idle_client());
         view.finish_load(Ok(fetch_body()));
         view
     };

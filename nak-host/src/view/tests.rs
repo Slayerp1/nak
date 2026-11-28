@@ -3,21 +3,22 @@ use std::fs;
 use std::ops::Range;
 use std::path::Path;
 use std::process;
-use std::sync::Mutex;
-use std::sync::mpsc;
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::data_dir::tests::TempDir;
 use crate::encoded_images::tests::{PNG, encode_png};
 use crate::encoded_images::{BrokenImage, EncodedId, EncodedPicture, IMAGE_CLOCK, parse_header};
-use crate::fetch::LoadPayload;
-use crate::fetch::tests::{build_header, parse_link, serve_reply};
 use crate::glyphs::HostFonts;
 use crate::layout::tests::{
     SCROLLED_LIST, TestArena, VIRTUAL_BOX, VIRTUAL_PAGE, VirtualGuest, build_list_frame,
     capture_host_frame, find_anchor, find_element, find_last_row_gap,
 };
 use crate::layout::{GlyphBitmaps, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos};
+use crate::net::test_support::{LocalServer, build_idle_client, connect_client, wait_for_result};
+use crate::net::{FetchedBody, LoadPayload, LoadResult, LoadTimings, RemoteLoad, Transports};
 use crate::pages::HostPage;
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::MAX_KEPT_BYTES;
@@ -33,8 +34,7 @@ use crate::scroll::{Scrollbar, VERTICAL};
 use nak_abi::{
     ARENA_CODE_OFFSET, CONTAINER_COL, CONTAINER_ROW, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD,
     LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
-    LEAF_KIND_MASK, NAK_MAGIC, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, UiElement, WIRE_STATUS_OK,
-    WIRE_VERSION,
+    LEAF_KIND_MASK, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, UiElement,
 };
 use nak_ui::{Style, Variant, item_id, item_index};
 use winit::event::Ime;
@@ -75,7 +75,6 @@ const INIT_LOOP_ITERATIONS: u32 = (calculate_hot_frame_instructions(MAX_FIRST_FR
 const RUNAWAY_INIT_LOOP_ITERATIONS: u32 = MAX_FIRST_FRAME_INSTRUCTIONS / 2;
 const LICENSES_VIEW_H: i32 = 200;
 const THUMB_SHIFT_PX: i32 = 10;
-const LOAD_WAIT: Duration = Duration::from_secs(5);
 const OTHER_KEY: [u8; 32] = [0x11; 32];
 const MARK_DEADLINE: Duration = Duration::from_millis(1);
 const SPLICE_FIELD: u64 = 7;
@@ -474,8 +473,7 @@ fn the_first_render_of_an_instance_runs_under_the_first_frame_limit_and_every_la
     let path = env::temp_dir().join(format!("nak-first-frame-{}.nak", process::id()));
     fs::write(&path, counted_loop_image(INIT_LOOP_ITERATIONS)).unwrap();
     let mut view = View::open_file(&path).unwrap();
-    let (load_sender, _loads) = mpsc::channel();
-    let wake = Arc::new(Mutex::new(None));
+    let net = build_idle_client();
     let mut timings = FrameTimings::default();
     view.render(FrameContext::default(), &mut timings);
     assert_eq!(view.state, ViewState::Running { hot_frames: 1 });
@@ -485,7 +483,7 @@ fn the_first_render_of_an_instance_runs_under_the_first_frame_limit_and_every_la
     );
     view.render(FrameContext::default(), &mut timings);
     assert_out_of_fuel(&view, &timings, MAX_FRAME_INSTRUCTIONS);
-    assert!(view.reload(&load_sender, &wake));
+    assert!(view.reload(&net));
     view.render(FrameContext::default(), &mut timings);
     fs::remove_file(&path).unwrap();
     assert!(view.is_running(), "{:?}", view.state);
@@ -628,19 +626,18 @@ fn a_guest_titles_its_view_over_its_manifest_and_an_empty_title_shows_the_name_o
 // Catches an address bar that hands an about address to the file system, an unknown page that opens anyway, and a view that scrolls content that fits or scrolls past its end.
 #[test]
 fn about_addresses_open_pages_paths_open_guests_and_the_scroll_stops_at_the_content() {
-    let (load_sender, _) = mpsc::channel();
-    let wake = Arc::new(Mutex::new(None));
-    let licenses = View::open("about:licenses", &load_sender, &wake).unwrap();
+    let net = build_idle_client();
+    let licenses = View::open("about:licenses", &net).unwrap();
     assert!(matches!(
         licenses.source,
         ViewSource::Page(HostPage::Licenses)
     ));
     assert_eq!(licenses.get_title(), "Licenses");
-    assert!(View::open("about:nothing", &load_sender, &wake).is_err());
+    assert!(View::open("about:unknown", &net).is_err());
 
     let path = env::temp_dir().join(format!("nak-view-test-{}.nak", process::id()));
     fs::write(&path, counted_loop_image(1)).unwrap();
-    let opened = View::open(path.to_str().unwrap(), &load_sender, &wake);
+    let opened = View::open(path.to_str().unwrap(), &net);
     fs::remove_file(&path).unwrap();
     assert!(matches!(opened.unwrap().source, ViewSource::Guest(_)));
 
@@ -717,37 +714,52 @@ fn the_scroll_thumb_spans_the_pane_keeps_its_minimum_and_moves_the_content_by_it
 
 #[test]
 fn a_nak_link_opens_only_under_the_key_it_names_and_a_reload_checks_the_key_again() {
-    let image = counted_loop_image(1);
-    let pubkey = read_header(&image).pubkey;
-    let mut reply = build_header(NAK_MAGIC, WIRE_VERSION, WIRE_STATUS_OK, image.len() as u32);
-    reply.extend_from_slice(&image);
-    let addr = serve_reply(reply, false);
-    let (load_sender, loads) = mpsc::channel::<LoadResult>();
-    let wake = Arc::new(Mutex::new(None));
-    let finish = |view: &mut View| {
-        let result = loads
-            .recv_timeout(LOAD_WAIT)
-            .expect("the fetch thread reports");
-        assert!(view.holds_load_ticket(result.ticket));
-        let LoadPayload::Image(outcome) = result.payload else {
-            panic!("the fetch thread reports an image");
-        };
-        view.finish_load(outcome);
-    };
+    let dir = TempDir::create("view-key");
+    fs::write(dir.path.join("index.nak"), counted_loop_image(1)).unwrap();
+    let server = LocalServer::start(&dir.path, &TEST_KEY);
     let mismatch = ViewState::Failed(ViewError::Load(LoadError::KeyMismatch));
+    let other = RemoteAddress::parse(&server.format_link("/", Some(&OTHER_KEY))).unwrap();
+    for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
+        let (net, loads) = connect_client(transports);
+        let mut view = View::open_remote(other.clone(), &net);
+        finish_remote_load(&mut view, &loads);
+        assert_eq!(view.state, mismatch, "{transports:?}");
+        assert!(!view.is_running());
 
-    let mut other = View::open_remote(parse_link(addr, Some(&OTHER_KEY)), &load_sender, &wake);
-    finish(&mut other);
-    assert_eq!(other.state, mismatch);
-    assert!(!other.is_running());
-    assert!(other.reload(&load_sender, &wake));
-    assert!(other.is_loading());
-    finish(&mut other);
-    assert_eq!(other.state, mismatch);
+        let mut named = View::open_remote(server.parse_link("/"), &net);
+        finish_remote_load(&mut named, &loads);
+        assert!(named.is_running(), "{transports:?} {:?}", named.state);
+    }
+    let (net, loads) = connect_client(Transports::BOTH);
+    let mut view = View::open_remote(other, &net);
+    finish_remote_load(&mut view, &loads);
+    assert!(view.reload(&net));
+    assert!(view.is_loading());
+    finish_remote_load(&mut view, &loads);
+    assert_eq!(view.state, mismatch);
+}
 
-    let mut named = View::open_remote(parse_link(addr, Some(&pubkey)), &load_sender, &wake);
-    finish(&mut named);
-    assert!(named.is_running(), "{:?}", named.state);
+#[test]
+fn a_remote_image_of_another_publisher_than_the_delegation_fails_its_view() {
+    let remote = RemoteAddress::parse("nak://127.0.0.1:1/").unwrap();
+    let mut view = View::open_remote(remote, &build_idle_client());
+    view.finish_load(Ok(build_fetched_body(OTHER_KEY, "")));
+    assert_eq!(
+        view.state,
+        ViewState::Failed(ViewError::Load(LoadError::PublisherMismatch))
+    );
+}
+
+#[test]
+fn a_remote_guest_without_a_manifest_title_takes_its_slug_and_the_root_app_its_host() {
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    for (slug, title) in [("docs", "docs"), ("", "127.0.0.1")] {
+        let remote = RemoteAddress::parse("nak://127.0.0.1:1/docs/page").unwrap();
+        let mut view = View::open_remote(remote, &build_idle_client());
+        view.finish_load(Ok(build_fetched_body(publisher, slug)));
+        assert!(view.get_guest().is_some(), "{slug:?} {:?}", view.state);
+        assert_eq!(view.get_title(), title, "{slug:?}");
+    }
 }
 
 // Catches a solve cache that hands back primitives, a result or a solver state that a full solve of the same state would not give, after an event that changes the content or an input of the solve.
@@ -806,9 +818,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     view.input.selection = Some(find_text_selection(&view));
     solve_idle_frames(&mut view, &mut fonts, narrow, NO_POINTER);
 
-    let (load_sender, _loads) = mpsc::channel();
-    let wake = Arc::new(Mutex::new(None));
-    assert!(view.reload(&load_sender, &wake));
+    assert!(view.reload(&build_idle_client()));
     fs::remove_file(&path).unwrap();
     view.render(viewport, &mut timings);
     solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
@@ -819,7 +829,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     assert_ne!(view.solve_cache.idle_frames, COPY_IDLE_FRAMES);
     solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
 
-    let remote = RemoteAddress::parse("nak://127.0.0.1:9/absent.nak").unwrap();
+    let remote = RemoteAddress::parse("nak://127.0.0.1:9/absent").unwrap();
     let mut failed = View::from_source(ViewSource::Remote(remote));
     failed.render(viewport, &mut timings);
     solve_idle_frames(&mut failed, &mut fonts, wide, NO_POINTER);
@@ -1369,8 +1379,7 @@ fn a_reloaded_view_keeps_its_scale() {
     fs::write(&path, build_static_frame_image(&build_scaled_card(), "")).unwrap();
     let mut view = View::open_file(&path).unwrap();
     view.set_scale(1250);
-    let (load_sender, _loads) = mpsc::channel();
-    assert!(view.reload(&load_sender, &WakeProxy::default()));
+    assert!(view.reload(&build_idle_client()));
     fs::remove_file(&path).unwrap();
     assert_eq!(view.scale_permille(), 1250);
     let scaled = FrameContext {
@@ -2666,5 +2675,32 @@ impl GalleryFrames {
 
     fn find_slot(&self, view: &View, id: u64) -> u32 {
         self.find_picture(view, id).kind_and_offset & SLOT_BITS
+    }
+}
+
+fn finish_remote_load(view: &mut View, loads: &Receiver<LoadResult>) {
+    let (ticket, payload) = wait_for_result(loads);
+    assert!(view.holds_load_ticket(ticket));
+    let LoadPayload::Image(outcome) = payload else {
+        panic!("the network thread reports an image");
+    };
+    view.finish_load(outcome);
+}
+
+fn build_fetched_body(publisher: [u8; 32], slug: &str) -> FetchedBody {
+    FetchedBody {
+        body: counted_loop_image(1),
+        publisher,
+        sent_early: false,
+        load: RemoteLoad {
+            slug: slug.to_owned(),
+            tx_bytes: 0,
+            rx_bytes: 0,
+            timings: LoadTimings {
+                connect_us: 0.0,
+                first_byte_us: 0.0,
+                total_us: 0.0,
+            },
+        },
     }
 }

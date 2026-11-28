@@ -2,11 +2,11 @@
 
 pub mod data_dir;
 pub mod encoded_images;
-pub mod fetch;
 pub mod frame_log;
 pub mod glyphs;
 pub mod input_region;
 pub mod layout;
+pub mod net;
 pub mod os;
 pub mod pages;
 pub mod renderer;
@@ -42,8 +42,8 @@ use nak_abi::{DEFAULT_SCALE_PERMILLE, RELEASE_DATE};
 use winit::event_loop::EventLoop;
 
 use crate::data_dir::{CRASHES_DIR_NAME, DATA_DIR_VARIABLE, find_data_dir};
-use crate::fetch::WakeProxy;
 use crate::frame_log::format_frame_log;
+use crate::net::{NetClient, WakeProxy};
 use crate::os::startup::StartupTimer;
 use crate::pages::HostPage;
 use crate::renderer::{RendererError, VulkanBase};
@@ -56,7 +56,7 @@ use crate::window::{App, VulkanStartup};
 
 const USAGE_EXIT_CODE: u8 = 2;
 const DESCRIPTION: &str = "Runs .nak apps from a file or a nak:// address.";
-const ADDRESS_USAGE: &str = "nak [options] [<file.nak> | nak://host[:port]/name[#key]]";
+const ADDRESS_USAGE: &str = "nak [options] [<file.nak> | nak://host[:port]/path[?nak-key=<key>]]";
 const ERROR_LABEL: &str = "error:";
 const EXPERIMENTAL_LABEL: &str = "[Experimental]";
 const HEADING_STYLE: &str = "1";
@@ -214,12 +214,11 @@ fn run_screenshot(
     mut timer: StartupTimer,
 ) -> Result<(), String> {
     let (load_sender, loads) = mpsc::channel();
+    let net = NetClient::new(load_sender, WakeProxy::default());
     let mut view = match address {
         None => View::from_page(HostPage::Home),
         Some(GuestAddress::File(path)) => open_guest(&path, &mut timer)?,
-        Some(GuestAddress::Remote(remote)) => {
-            View::open_remote(remote, &load_sender, &WakeProxy::default())
-        }
+        Some(GuestAddress::Remote(remote)) => View::open_remote(remote, &net),
     };
     let validation = cfg!(debug_assertions);
     let name_of_gpu = options.name_of_gpu.as_deref();

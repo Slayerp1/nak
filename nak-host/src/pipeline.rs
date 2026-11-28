@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs;
@@ -7,20 +6,14 @@ use std::iter;
 use std::mem::offset_of;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex, Once};
-use std::thread;
-use std::time::Duration;
+use std::sync::Once;
 
 use ash::vk;
-use nakd::{IO_TIMEOUT, MAX_ACTIVE_CONNECTIONS, Server};
 
 use crate::encoded_images::tests::{FILES, PNG, encode_png};
 use crate::encoded_images::{
     EncodedImages, MAX_ENCODED_BYTES, calculate_level_bytes, decode_levels, parse_header,
 };
-use crate::fetch::tests::parse_link;
-use crate::fetch::{LoadError, LoadPayload, LoadResult, RemoteAddress};
 use crate::glyphs::{GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::{InputQueue, write_input_region};
 use crate::layout::tests::{
@@ -31,6 +24,8 @@ use crate::layout::{
     ClipRect, FontMetrics, GlyphBitmaps, IdRefusal, LayoutError, LayoutSolveResult, LayoutSolver,
     NodeRect, OVERLAY, PIXELS_LEAF, SizeMetrics, TEXT_INPUT_LEAF,
 };
+use crate::net::test_support::{LOAD_WAIT, LocalServer, connect_client, wait_for_result};
+use crate::net::{LoadError, LoadPayload, RemoteAddress, Transports};
 use crate::os::startup::StartupTimer;
 use crate::renderer::{
     CLEAR_RGBA, ImageKey, ImageSource, RendererError, VulkanBase, read_validation_message_count,
@@ -51,6 +46,7 @@ use crate::view::image_decodes::ImageDecodes;
 use crate::view::{
     FrameTimings, GuestAddress, View, ViewError, calculate_hot_frame_instructions, create_instance,
 };
+use nak_abi::wire::{Flight1RequestHeader, Flight1ResponseHeader};
 use nak_abi::{
     A11Y_KNOWN_BITS, A11Y_PASSWORD, ABI_VERSION, ALIGN_CENTER, ANCHOR_CENTER_BLOCK,
     ARENA_CODE_OFFSET, BORDER_BOTTOM, BORDER_LEFT, CONTAINER_MODE_MASK, CONTAINER_ROW,
@@ -73,8 +69,8 @@ use nak_abi::{
     PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y,
     PLACEMENT_TOP_LAYER, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, PRIM_KIND_SHADOW,
     SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE,
-    TextSplice, UiElement, WATCH_MASK, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WireRequest,
-    WireResponse, count_ext_record_words, parse_nak_envelope,
+    TextSplice, UiElement, WATCH_MASK, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
+    count_ext_record_words, parse_nak_envelope,
 };
 use nak_ui::{TextSpliceInput, U32_DIGITS};
 
@@ -251,7 +247,6 @@ const SHOWCASE_ANIMATION_STEP_US: u64 = 2_000;
 const SHOWCASE_START_US: u64 = 1_000_000;
 const SHOWCASE_FRAME_STEPS: u64 = 20;
 const SHOWCASE_GAP_US: u64 = 10_000_000;
-const SERVED_NAME: &str = "hello.nak";
 const STRESS_PAINTS: usize = 200;
 const STRESS_PAINT_MIN_W: u32 = 8;
 const STRESS_LARGEST_EXT_WORDS: usize = 2048;
@@ -266,11 +261,9 @@ const DASHBOARD_NARROW_VIEW_W: u16 = 480;
 const DASHBOARD_BAR: u64 = nak_ui::id("bar");
 const DASHBOARD_VALUE_OFFSET: usize = 4;
 const DASHBOARD_VALUE_DIGITS: [usize; 3] = [1, 2, 5];
-const LOAD_WAIT: Duration = Duration::from_secs(5);
 const OFF_CURVE_PUBKEY: [u8; 32] = [0x02; 32];
 const UNKNOWN_CRITICAL_TAG: u16 = 0x8001;
 const UNKNOWN_INFORMATIONAL_TAG: u16 = 0x007F;
-const OTHER_PUBKEY: [u8; 32] = [0x2A; 32];
 const PASS0_FRAME_ARENA_SIZE: u32 = 256 * 1024;
 const PASS0_DATA_BYTES: usize = 64;
 const SCREENSHOT_SIZE: PageSize = PageSize {
@@ -1964,27 +1957,6 @@ fn render_first_frame(mut instance: NakInstance) -> Result<(), ViewError> {
         .map_err(ViewError::Layout)
 }
 
-fn load_over_nak_with_another_key(image: &[u8]) -> Option<String> {
-    let dir = env::temp_dir().join(format!("nak-pipeline-hostile-{}", process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create the served directory");
-    fs::write(dir.join(SERVED_NAME), image).expect("write the served image");
-    let bind = "127.0.0.1:0".parse().expect("a loopback address");
-    let server = Server::bind(&dir, bind, MAX_ACTIVE_CONNECTIONS, IO_TIMEOUT).expect("bind nakd");
-    let addr = server.read_local_addr().expect("read the nakd address");
-    thread::spawn(move || server.serve());
-    let (load_sender, loads) = mpsc::channel::<LoadResult>();
-    let remote = parse_link(addr, Some(&OTHER_PUBKEY));
-    let mut view = View::open_remote(remote, &load_sender, &Arc::new(Mutex::new(None)));
-    let result = loads.recv().expect("the fetch thread reports");
-    let LoadPayload::Image(outcome) = result.payload else {
-        panic!("the fetch thread reports an image");
-    };
-    view.finish_load(outcome);
-    fs::remove_dir_all(&dir).expect("remove the served directory");
-    view.format_load_status().map(Cow::into_owned)
-}
-
 #[test]
 fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_zero_copy_text() {
     build_guests();
@@ -2114,59 +2086,53 @@ fn every_hostile_image_stops_at_its_guard_on_both_engines() {
         "rows that miss their guard, with the stop on each engine:\n{}",
         misjudged.join("\n")
     );
-    assert_eq!(
-        load_over_nak_with_another_key(&sign_code(&[ret()])),
-        Some(LoadError::KeyMismatch.to_string()),
-        "an image that nakd serves under a link with another key"
-    );
 }
 
 #[test]
-fn hello_served_by_nakd_loads_verified_over_nak_and_lays_out_its_frame() {
+fn hello_served_by_nakd_loads_verified_over_quic_and_tcp_and_lays_out_its_frame() {
     build_guests();
     let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack the hello ELF");
     let dir = env::temp_dir().join(format!("nak-pipeline-nakd-{}", process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create the served directory");
-    fs::write(dir.join(SERVED_NAME), &packed.image).expect("write hello.nak");
-    let bind = "127.0.0.1:0".parse().expect("a loopback address");
-    let server = Server::bind(&dir, bind, MAX_ACTIVE_CONNECTIONS, IO_TIMEOUT).expect("bind nakd");
-    let addr = server.read_local_addr().expect("read the nakd address");
-    thread::spawn(move || server.serve());
+    fs::write(dir.join("hello.nak"), &packed.image).expect("write hello.nak");
+    let server = LocalServer::start(&dir, &TEST_KEY);
 
-    let header: NakHeader = bytemuck::pod_read_unaligned(&packed.image[..HEADER_BYTES]);
-    let remote = parse_link(addr, Some(&header.pubkey));
-    let link = remote.to_string();
-    let (load_sender, loads) = mpsc::channel::<LoadResult>();
-    let mut view = View::open_remote(remote, &load_sender, &Arc::new(Mutex::new(None)));
-    let result = loads
-        .recv_timeout(LOAD_WAIT)
-        .expect("the fetch thread reports");
-    assert!(view.holds_load_ticket(result.ticket));
-    let LoadPayload::Image(outcome) = result.payload else {
-        panic!("the fetch thread reports an image");
-    };
-    view.finish_load(outcome);
-    fs::remove_dir_all(&dir).expect("remove the served directory");
+    let mut loaded = None;
+    for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
+        let remote = server.parse_link("/hello");
+        let link = remote.to_string();
+        let route_len = remote.route().len();
+        let (net, loads) = connect_client(transports);
+        let mut view = View::open_remote(remote, &net);
+        assert_eq!(view.get_title(), "hello");
+        let (ticket, payload) = wait_for_result(&loads);
+        assert!(view.holds_load_ticket(ticket));
+        let LoadPayload::Image(outcome) = payload else {
+            panic!("the network thread reports an image");
+        };
+        view.finish_load(outcome);
 
-    let guest = view.get_guest().expect("the image loads");
-    assert_eq!(view.get_address(), link);
-    assert_eq!(guest.format_key_status().as_deref(), Some("Verified"));
-    assert_eq!(guest.get_image_len(), packed.image.len());
-    assert_eq!(
-        guest.calculate_tx_bytes(),
-        Some(size_of::<WireRequest>() + SERVED_NAME.len())
-    );
-    assert_eq!(
-        guest.calculate_rx_bytes(),
-        Some(size_of::<WireResponse>() + packed.image.len())
-    );
-    let timings = guest
-        .get_timings()
-        .expect("a remote load keeps its timings");
-    assert!(timings.connect_us <= timings.first_byte_us);
-    assert!(timings.first_byte_us <= timings.total_us);
-
+        let guest = view.get_guest().expect("the image loads");
+        assert_eq!(view.get_address(), link);
+        assert_eq!(guest.format_key_status().as_deref(), Some("Verified"));
+        assert_eq!(guest.get_image_len(), packed.image.len());
+        assert_eq!(
+            guest.tx_bytes(),
+            Some(size_of::<Flight1RequestHeader>() + route_len)
+        );
+        assert_eq!(
+            guest.rx_bytes(),
+            Some(size_of::<Flight1ResponseHeader>() + "hello".len() + packed.image.len())
+        );
+        let timings = guest
+            .get_timings()
+            .expect("a remote load keeps its timings");
+        assert!(timings.connect_us <= timings.first_byte_us);
+        assert!(timings.first_byte_us <= timings.total_us);
+        loaded = Some(view);
+    }
+    let mut view = loaded.expect("each transport loads hello");
     let viewport = FrameContext {
         viewport_w: 800,
         viewport_h: 600,
@@ -2184,9 +2150,11 @@ fn hello_served_by_nakd_loads_verified_over_nak_and_lays_out_its_frame() {
     );
     assert!(solved.emitted_primitives > 0);
     assert_eq!(view.count_elements(), 5);
+    drop(server);
+    fs::remove_dir_all(&dir).expect("remove the served directory");
 }
 
-// Catches a crash banner that never names the faulting function, a table of another build or with a control character in a name that reaches the banner, and a late table taken by the View a Reload replaced.
+// Catches a crash banner that does not name the faulting function, a table of another build or with a control character in a name that reaches the banner, and a result of the View a Reload replaced that the new View takes.
 #[test]
 fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     build_guests();
@@ -2208,16 +2176,12 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
         fs::write(dir.join(format!("{stem}.nak")), &hang.image).expect("write the image");
         fs::write(dir.join(format!("{stem}.sym")), table).expect("write the symbol table");
     }
-    let bind = "127.0.0.1:0".parse().expect("a loopback address");
-    let server = Server::bind(&dir, bind, MAX_ACTIVE_CONNECTIONS, IO_TIMEOUT).expect("bind nakd");
-    let addr = server.read_local_addr().expect("read the nakd address");
-    thread::spawn(move || server.serve());
+    let server = LocalServer::start(&dir, &TEST_KEY);
 
-    let (load_sender, loads) = mpsc::channel::<LoadResult>();
-    let wake = Arc::new(Mutex::new(None));
+    let (net, loads) = connect_client(Transports::BOTH);
     let crash = |view: &mut View| {
         view.render(FrameContext::default(), &mut FrameTimings::default());
-        view.request_fault_symbol(&load_sender, &wake);
+        view.request_fault_symbol(&net);
     };
     let deliver = |view: &mut View| {
         let result = loads
@@ -2233,8 +2197,9 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
         is_held
     };
     let open = |stem: &str| {
-        let remote = RemoteAddress::parse(&format!("nak://{addr}/{stem}")).expect("a test link");
-        let mut view = View::open_remote(remote, &load_sender, &wake);
+        let remote = RemoteAddress::parse(&server.format_link(&format!("/{stem}"), None))
+            .expect("a test link");
+        let mut view = View::open_remote(remote, &net);
         assert!(deliver(&mut view));
         crash(&mut view);
         view
@@ -2269,22 +2234,16 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     }
 
     let mut reloaded = open("named");
-    assert!(reloaded.reload(&load_sender, &wake));
-    let mut stale_ticket = None;
-    for _ in 0..2 {
-        let result = loads
-            .recv_timeout(LOAD_WAIT)
-            .expect("the fetch thread reports");
-        match result.payload {
-            LoadPayload::Image(outcome) => reloaded.finish_load(outcome),
-            LoadPayload::Symbol(_) => stale_ticket = Some(result.ticket),
-        }
-    }
-    let stale_ticket = stale_ticket.expect("the table asked for before the Reload arrives");
+    assert!(reloaded.reload(&net));
+    // The Reload cancels the table the replaced View asked for, which still arrives when its answer came first
+    let deliver_held = |view: &mut View| {
+        while !deliver(view) {}
+    };
+    deliver_held(&mut reloaded);
     crash(&mut reloaded);
-    assert!(!reloaded.holds_load_ticket(stale_ticket));
-    assert!(deliver(&mut reloaded));
+    deliver_held(&mut reloaded);
     assert!(names_render(&reloaded), "{}", read_banner(&reloaded));
+    drop(server);
     fs::remove_dir_all(&dir).expect("remove the served directory");
 }
 

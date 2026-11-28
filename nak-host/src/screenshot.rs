@@ -7,10 +7,10 @@ use std::sync::mpsc::Receiver;
 use ash::vk;
 use png::{BitDepth, ColorType, Encoder, EncodingError};
 
-use crate::fetch::{LoadPayload, LoadResult};
 use crate::glyphs::HostFonts;
 use crate::input_region::HostEnvironment;
 use crate::layout::{ClipRect, LayoutSolveResult};
+use crate::net::{LoadPayload, LoadResult};
 use crate::renderer::{FrameSlot, ImageTable, VulkanBase};
 use crate::scale::to_logical_size;
 use crate::settings::SettingsState;

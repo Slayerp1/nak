@@ -54,21 +54,13 @@ pub const TLV_TAG_DESCRIPTION: u16 = 0x0002;
 /// The bits of `NakHeader::permissions` the Host knows, and a header with any other bit fails to load.
 pub const KNOWN_PERMISSIONS_MASK: u32 = 0;
 
-/// Default TCP port for `nak://` (`0x15` = 21 repeated: `2121`, or `9000` in dev).
-pub const DEFAULT_PORT: u16 = 9000;
 pub const NAK_FILE_SUFFIX: &str = ".nak";
-/// Suffix of the symbol table beside an image, and of a wire request for the symbol table of the image named by the rest.
+/// Suffix of the symbol table beside an image.
 pub const SYM_FILE_SUFFIX: &str = ".sym";
 /// First line of a symbol table, followed by the first `SYM_TAG_SIZE` of the image's `NakHeader::signature` in lowercase hex.
 pub const SYM_TAG_PREFIX: &str = "sig ";
 pub const SYM_TAG_SIZE: usize = 16;
 pub const SYM_NAME_BYTE_RANGE: RangeInclusive<u8> = 0x21..=0x7E;
-
-pub const WIRE_VERSION: u16 = 1;
-pub const MAX_WIRE_NAME_SIZE: u16 = 255;
-pub const WIRE_STATUS_OK: u16 = 0;
-pub const WIRE_STATUS_NOT_FOUND: u16 = 1;
-pub const WIRE_STATUS_UNSUPPORTED_VERSION: u16 = 2;
 
 /// Hardware L1 data cache line size (x86-64 / ARM64 / RISC-V).
 pub const CPU_CACHE_LINE_SIZE: usize = 64;
@@ -533,21 +525,56 @@ pub fn strip_sym_tag<'a>(table: &'a [u8], signature: &[u8; 64]) -> Option<&'a [u
     };
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     let digits = line.strip_prefix(SYM_TAG_PREFIX.as_bytes())?;
-    let to_hex = |nibble: u8| {
-        if nibble < 10 {
-            b'0' + nibble
-        } else {
-            b'a' + nibble - 10
-        }
-    };
     let is_this_build = digits.len() == 2 * SYM_TAG_SIZE
         && digits
             .as_chunks::<2>()
             .0
             .iter()
             .zip(&signature[..SYM_TAG_SIZE])
-            .all(|(pair, &byte)| *pair == [to_hex(byte >> 4), to_hex(byte & 0xF)]);
+            .all(|(pair, &byte)| {
+                *pair == [encode_hex_nibble(byte >> 4), encode_hex_nibble(byte & 0xF)]
+            });
     is_this_build.then_some(body)
+}
+
+pub const PUBKEY_HEX_LEN: usize = 64;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PubkeyHexError {
+    WrongLength(usize),
+    InvalidHexDigit,
+}
+
+pub fn encode_pubkey_hex(pubkey: &[u8; 32]) -> [u8; PUBKEY_HEX_LEN] {
+    let mut out = [0; PUBKEY_HEX_LEN];
+    for (pair, &byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(pubkey) {
+        *pair = [encode_hex_nibble(byte >> 4), encode_hex_nibble(byte & 0xF)];
+    }
+    out
+}
+
+pub fn decode_pubkey_hex(text: &str) -> Result<[u8; 32], PubkeyHexError> {
+    let digits = text.as_bytes();
+    if digits.len() != PUBKEY_HEX_LEN {
+        return Err(PubkeyHexError::WrongLength(text.len()));
+    }
+    let read_digit = |digit: u8| char::from(digit).to_digit(16);
+    let mut pubkey = [0; 32];
+    for (byte, &[high, low]) in pubkey.iter_mut().zip(digits.as_chunks::<2>().0) {
+        let (Some(high), Some(low)) = (read_digit(high), read_digit(low)) else {
+            return Err(PubkeyHexError::InvalidHexDigit);
+        };
+        *byte = (high << 4 | low) as u8;
+    }
+    Ok(pubkey)
+}
+
+const fn encode_hex_nibble(nibble: u8) -> u8 {
+    if nibble < 10 {
+        b'0' + nibble
+    } else {
+        b'a' + nibble - 10
+    }
 }
 
 /// Rejection reasons for a `NakHeader` whose sizes violate the protocol caps or alignment rules.
@@ -1192,23 +1219,6 @@ impl GpuPrimitive {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
-pub struct WireRequest {
-    pub magic: [u8; 4],
-    pub version: u16,
-    pub name_size: u16,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
-pub struct WireResponse {
-    pub magic: [u8; 4],
-    pub version: u16,
-    pub status: u16,
-    pub body_size: u32,
-}
-
 const fn align_up(x: u32, alignment: u32) -> u32 {
     (x + (alignment - 1)) & !(alignment - 1)
 }
@@ -1492,8 +1502,6 @@ const _: () = {
         Err(_) => panic!("the edge header must pass validation"),
     }
 
-    assert!(size_of::<WireRequest>() == 8);
-    assert!(size_of::<WireResponse>() == 12);
     assert!(MAX_IMAGE_SIZE <= u32::MAX as u64);
     assert!(MAX_SYM_SIZE <= u32::MAX as u64);
 

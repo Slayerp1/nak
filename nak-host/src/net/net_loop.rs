@@ -1,0 +1,1241 @@
+//! Non-blocking `mio` client loop managing per-family QUIC endpoints, TCP fallback sockets, and origin connection pools.
+//! Races QUIC against TCP across resolved addresses for each `(host, port, pinned_key)` origin.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, ErrorKind};
+use std::mem;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use mio::net::{TcpStream, UdpSocket};
+use mio::{Events, Interest, Poll, Token, Waker};
+use quinn_proto::{ClientConfig, DatagramEvent, Endpoint, EndpointConfig, VarInt};
+use rustls::ClientConnection;
+use rustls_pki_types::ServerName;
+
+use super::address::{Host, RemoteAddress, filter_resolved};
+use super::connection::{
+    AttemptError, Conn, HANDSHAKE_TIMEOUT, Link, QuicConn, Signal, StreamKey, TcpConn, UdpEndpoint,
+};
+use super::job::{Job, JobKind, JobProgress, Reply, Sent};
+use super::{
+    FetchedBody, LoadError, LoadResult, LoadTimings, RemoteLoad, Transports, WakeProxy, notify,
+};
+use nak_transport::{
+    Clock, ConnectRacer, RacerAction, SystemClock, TLS_MUX_SCRATCH_SIZE, TlsMux, Transport,
+    UDP_RECV_BUFFER_SIZE, UdpPort, build_client_quic_config, build_client_tls_config,
+    event_runs_read, event_runs_write,
+};
+
+const WAKER: Token = Token(0);
+const UDP_TOKENS: [Token; 2] = [Token(1), Token(2)];
+const FIRST_TCP: usize = 16;
+const EVENT_CAPACITY: usize = 64;
+const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const UDP_RETRY_PAUSE: Duration = Duration::from_millis(100);
+const MAX_CACHED_ORIGINS: usize = 64;
+const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
+const MICROS_PER_SEC: f64 = 1e6;
+
+pub(super) enum Command {
+    Load {
+        ticket: u64,
+        remote: RemoteAddress,
+        kind: JobKind,
+    },
+    Cancel {
+        ticket: u64,
+    },
+    Stop,
+    #[cfg(test)]
+    CloseConnections,
+}
+
+#[rustfmt::skip]
+pub(super) struct NetLoop {
+    poll             : Poll,
+    waker            : Arc<Waker>,
+    commands         : Receiver<Command>,
+    lookups          : Receiver<Lookup>,
+    lookup_sender    : Sender<Lookup>,
+    results          : Sender<LoadResult>,
+    wake             : WakeProxy,
+    transports       : Transports,
+    udp              : [Option<UdpEndpoint>; 2],
+    udp_paused_until : Option<Instant>,
+    configs          : ConfigCache,
+    origins          : HashMap<OriginKey, Origin>,
+    closing          : Vec<QuicConn>,
+    next_token       : usize,
+    buffers          : Buffers,
+}
+
+impl NetLoop {
+    pub(super) fn new(
+        commands: Receiver<Command>,
+        results: Sender<LoadResult>,
+        wake: WakeProxy,
+        transports: Transports,
+    ) -> io::Result<Self> {
+        let poll = Poll::new()?;
+        let waker = Arc::new(Waker::new(poll.registry(), WAKER)?);
+        let (lookup_sender, lookups) = mpsc::channel();
+        Ok(Self {
+            poll,
+            waker,
+            commands,
+            lookups,
+            lookup_sender,
+            results,
+            wake,
+            transports,
+            udp: [None, None],
+            udp_paused_until: None,
+            configs: ConfigCache::default(),
+            origins: HashMap::new(),
+            closing: Vec::new(),
+            next_token: FIRST_TCP,
+            buffers: Buffers {
+                recv: vec![0; UDP_RECV_BUFFER_SIZE],
+                send: Vec::new(),
+                tcp_read: vec![0; TCP_READ_BUFFER_SIZE],
+                scratch: vec![0; TLS_MUX_SCRATCH_SIZE],
+            },
+        })
+    }
+
+    pub(super) fn clone_waker(&self) -> Arc<Waker> {
+        Arc::clone(&self.waker)
+    }
+
+    pub(super) fn run(mut self) {
+        let mut events = Events::with_capacity(EVENT_CAPACITY);
+        loop {
+            let now = Instant::now();
+            let timeout = self
+                .find_next_deadline()
+                .map(|at| at.saturating_duration_since(now));
+            if let Err(error) = self.poll.poll(&mut events, timeout)
+                && error.kind() != ErrorKind::Interrupted
+            {
+                eprintln!("[nak] network poll failed: {error}");
+                self.shut_down(&LoadError::Io(format!("network poll failed: {error}")));
+                return;
+            }
+            let now = Instant::now();
+            if self.udp_paused_until.is_some_and(|at| now >= at) {
+                self.udp_paused_until = None;
+                for family in 0..self.udp.len() {
+                    self.receive(family, now);
+                    if self.udp_paused_until.is_some() {
+                        break;
+                    }
+                }
+            }
+            for event in events.iter() {
+                let runs_read = event_runs_read(event);
+                let runs_write = event_runs_write(event);
+                match event.token() {
+                    WAKER => {}
+                    token if UDP_TOKENS.contains(&token) => {
+                        self.serve_udp(token.0 - UDP_TOKENS[0].0, runs_read, runs_write, now);
+                    }
+                    token => self.serve_tcp(token, runs_read, runs_write, now),
+                }
+            }
+            if !self.take_commands(now) {
+                return;
+            }
+            self.take_lookups(now);
+            self.handle_timeouts(now);
+            let mut origins = mem::take(&mut self.origins);
+            origins.retain(|key, origin| self.step_origin(key, origin, now));
+            self.origins = origins;
+            self.flush(now);
+        }
+    }
+
+    fn take_commands(&mut self, now: Instant) -> bool {
+        loop {
+            match self.commands.try_recv() {
+                Ok(Command::Load {
+                    ticket,
+                    remote,
+                    kind,
+                }) => self.start_job(ticket, &remote, kind, now),
+                Ok(Command::Cancel { ticket }) => self.cancel_job(ticket),
+                Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return false,
+                Err(TryRecvError::Empty) => return true,
+                #[cfg(test)]
+                Ok(Command::CloseConnections) => self.close_idle_connections(now),
+            }
+        }
+    }
+
+    fn start_job(&mut self, ticket: u64, remote: &RemoteAddress, kind: JobKind, now: Instant) {
+        let key = OriginKey {
+            host: remote.host().clone(),
+            port: remote.port(),
+            expected: remote.key().copied(),
+        };
+        let job = Job::new(ticket, kind, remote.route(), now);
+        if let Some(origin) = self.origins.get_mut(&key) {
+            origin.jobs.push(job);
+            return;
+        }
+        match self.start_lookup(&key, now) {
+            Ok(phase) => {
+                self.origins.insert(
+                    key,
+                    Origin {
+                        jobs: vec![job],
+                        phase,
+                    },
+                );
+            }
+            Err(error) => notify(&self.results, &self.wake, job.into_failure(&error)),
+        }
+    }
+
+    /// Starts racing immediately for IP literals, or spawns a DNS lookup thread that wakes the loop on completion.
+    fn start_lookup(&mut self, key: &OriginKey, now: Instant) -> Result<Phase, LoadError> {
+        let name = match &key.host {
+            Host::Ip(ip) => {
+                let address = SocketAddr::new(*ip, key.port);
+                return self
+                    .start_race(key, address, VecDeque::new(), None, now)
+                    .map(Phase::Racing);
+            }
+            Host::Name(name) => name.clone(),
+        };
+        let sender = self.lookup_sender.clone();
+        let waker = Arc::clone(&self.waker);
+        let port = key.port;
+        let lookup_key = key.clone();
+        thread::Builder::new()
+            .name("nak-dns".to_owned())
+            .spawn(move || {
+                let result = (name.as_str(), port)
+                    .to_socket_addrs()
+                    .map(|addresses| addresses.map(|address| address.ip()).collect())
+                    .map_err(|error| error.to_string());
+                let _ = sender.send(Lookup {
+                    key: lookup_key,
+                    result,
+                });
+                let _ = waker.wake();
+            })
+            .map(|_| Phase::Resolving)
+            .map_err(|error| LoadError::Resolve(error.to_string()))
+    }
+
+    fn cancel_job(&mut self, ticket: u64) {
+        for origin in self.origins.values_mut() {
+            if let Some(at) = origin.jobs.iter().position(|job| job.ticket == ticket) {
+                let job = origin.jobs.remove(at);
+                if let Some(sent) = job.sent {
+                    origin.phase.abandon(sent.stream);
+                }
+                if origin.jobs.is_empty()
+                    && let Phase::Live(conn) = &mut origin.phase
+                {
+                    conn.clear_probe();
+                }
+                return;
+            }
+        }
+    }
+
+    fn take_lookups(&mut self, now: Instant) {
+        while let Ok(lookup) = self.lookups.try_recv() {
+            let is_resolving = self
+                .origins
+                .get(&lookup.key)
+                .is_some_and(|origin| matches!(origin.phase, Phase::Resolving));
+            if !is_resolving {
+                continue;
+            }
+            let resolved = match lookup.result {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    self.end_origin(&lookup.key, LoadError::Resolve(error), now);
+                    continue;
+                }
+            };
+            let mut addresses: VecDeque<SocketAddr> =
+                match filter_resolved(&lookup.key.host, resolved) {
+                    Ok(addresses) => addresses
+                        .into_iter()
+                        .map(|ip| SocketAddr::new(ip, lookup.key.port))
+                        .collect(),
+                    Err(error) => {
+                        self.end_origin(&lookup.key, LoadError::Connect(error), now);
+                        continue;
+                    }
+                };
+            let Some(first) = addresses.pop_front() else {
+                let error = LoadError::Resolve("host resolved to zero addresses".to_owned());
+                self.end_origin(&lookup.key, error, now);
+                continue;
+            };
+            let Some(mut origin) = self.origins.remove(&lookup.key) else {
+                continue;
+            };
+            match self.start_race(&lookup.key, first, addresses, None, now) {
+                Ok(race) => {
+                    origin.phase = Phase::Racing(race);
+                    self.origins.insert(lookup.key, origin);
+                }
+                Err(error) => origin.fail_jobs(&error, &self.results, &self.wake),
+            }
+        }
+    }
+
+    fn start_race(
+        &mut self,
+        key: &OriginKey,
+        address: SocketAddr,
+        remaining: VecDeque<SocketAddr>,
+        last_error: Option<LoadError>,
+        now: Instant,
+    ) -> Result<Box<Race>, LoadError> {
+        let now_secs = SystemClock.unix_secs().unwrap_or(u64::MAX);
+        let configs = self.configs.find_or_build(key, now_secs)?;
+        let mut race = Box::new(Race {
+            address,
+            remaining,
+            server_name: format_server_name(&key.host),
+            racer: ConnectRacer::new(now),
+            quic: None,
+            tcp: None,
+            quic_error: None,
+            tcp_error: None,
+            last_error,
+            tcp_config: configs.tcp,
+        });
+        if !self.transports.quic {
+            let action = race.racer.on_quic_terminal_error();
+            self.act_on(&mut race, action, now);
+            return Ok(race);
+        }
+        match self.connect_quic(address, configs.quic, &race.server_name, now) {
+            Ok(conn) => race.quic = Some(conn),
+            Err(error) => {
+                race.quic_error = Some(AttemptError::Connect(error));
+                let action = race.racer.on_quic_terminal_error();
+                self.act_on(&mut race, action, now);
+            }
+        }
+        Ok(race)
+    }
+
+    fn connect_quic(
+        &mut self,
+        address: SocketAddr,
+        config: ClientConfig,
+        server_name: &str,
+        now: Instant,
+    ) -> Result<Conn, String> {
+        let family = usize::from(address.is_ipv6());
+        let udp = self.bind_udp(family)?;
+        let (handle, connection) = udp
+            .endpoint
+            .connect(now, config, address, server_name)
+            .map_err(|error| error.to_string())?;
+        Ok(Conn::new(
+            Link::Quic(QuicConn::new(family, handle, connection)),
+            now,
+        ))
+    }
+
+    /// Binds the UDP socket lazily per address family so IPv4-only machines only fail on IPv6 targets.
+    fn bind_udp(&mut self, family: usize) -> Result<&mut UdpEndpoint, String> {
+        if self.udp[family].is_none() {
+            let any: SocketAddr = if family == 0 {
+                (Ipv4Addr::UNSPECIFIED, 0).into()
+            } else {
+                (Ipv6Addr::UNSPECIFIED, 0).into()
+            };
+            let socket = UdpSocket::bind(any).map_err(|error| error.to_string())?;
+            let port = UdpPort::new(socket, self.poll.registry(), UDP_TOKENS[family])
+                .map_err(|error| error.to_string())?;
+            let endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+            self.udp[family] = Some(UdpEndpoint::new(port, endpoint));
+        }
+        Ok(self.udp[family].as_mut().expect("bound above"))
+    }
+
+    fn act_on(&mut self, race: &mut Race, action: Option<RacerAction>, now: Instant) {
+        match action {
+            Some(RacerAction::StartTcp) => self.start_tcp(race, now),
+            Some(RacerAction::AbortQuic) => {
+                if let Some(conn) = race.quic.take() {
+                    self.retire_conn(conn, now);
+                }
+            }
+            Some(RacerAction::AbortTcp) => {
+                if let Some(conn) = race.tcp.take() {
+                    self.retire_conn(conn, now);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn start_tcp(&mut self, race: &mut Race, now: Instant) {
+        if !self.transports.tcp {
+            race.racer.on_tcp_terminal_error();
+            return;
+        }
+        match self.connect_tcp(
+            race.address,
+            race.tcp_config.clone(),
+            &race.server_name,
+            now,
+        ) {
+            Ok(conn) => race.tcp = Some(conn),
+            Err(error) => {
+                race.tcp_error = Some(AttemptError::Connect(error));
+                race.racer.on_tcp_terminal_error();
+            }
+        }
+    }
+
+    fn connect_tcp(
+        &mut self,
+        address: SocketAddr,
+        config: Arc<rustls::ClientConfig>,
+        server_name: &str,
+        now: Instant,
+    ) -> Result<Conn, String> {
+        let name =
+            ServerName::try_from(server_name.to_owned()).map_err(|error| error.to_string())?;
+        let tls = ClientConnection::new(config, name).map_err(|error| error.to_string())?;
+        let mut socket = TcpStream::connect(address).map_err(|error| error.to_string())?;
+        let token = Token(self.next_token);
+        self.next_token += 1;
+        self.poll
+            .registry()
+            .register(&mut socket, token, Interest::READABLE | Interest::WRITABLE)
+            .map_err(|error| error.to_string())?;
+        let tcp = TcpConn::new(token, socket, TlsMux::new(tls, now));
+        Ok(Conn::new(Link::Tcp(Box::new(tcp)), now))
+    }
+
+    fn serve_udp(&mut self, family: usize, runs_read: bool, runs_write: bool, now: Instant) {
+        if runs_read && self.udp_paused_until.is_none() {
+            self.receive(family, now);
+        }
+        if runs_write && let Some(udp) = &mut self.udp[family] {
+            udp.port.flush_blocked();
+        }
+    }
+
+    fn receive(&mut self, family: usize, now: Instant) {
+        let Self {
+            udp,
+            udp_paused_until,
+            origins,
+            closing,
+            buffers,
+            ..
+        } = self;
+        let Some(udp) = &mut udp[family] else {
+            return;
+        };
+        let drained = udp
+            .port
+            .receive(&mut buffers.recv, |addr, dst_ip, ecn, datagram| {
+                let event = udp
+                    .endpoint
+                    .handle(now, addr, dst_ip, ecn, datagram, &mut Vec::new());
+                let Some(DatagramEvent::ConnectionEvent(handle, event)) = event else {
+                    return;
+                };
+                let mut quic = origins
+                    .values_mut()
+                    .flat_map(|origin| origin.phase.conns_mut())
+                    .filter_map(Conn::quic_mut)
+                    .chain(closing.iter_mut());
+                if let Some(conn) = quic.find(|conn| conn.family == family && conn.handle == handle)
+                {
+                    conn.connection.handle_event(event);
+                }
+            });
+        if !drained {
+            *udp_paused_until = Some(now + UDP_RETRY_PAUSE);
+        }
+    }
+
+    fn serve_tcp(&mut self, token: Token, runs_read: bool, runs_write: bool, now: Instant) {
+        let Self {
+            origins, buffers, ..
+        } = self;
+        let conn = origins
+            .values_mut()
+            .flat_map(|origin| origin.phase.conns_mut())
+            .filter_map(Conn::tcp_mut)
+            .find(|conn| conn.token == token);
+        if let Some(conn) = conn {
+            conn.serve(
+                runs_read,
+                runs_write,
+                &mut buffers.tcp_read,
+                &mut buffers.scratch,
+                now,
+            );
+        }
+    }
+
+    fn handle_timeouts(&mut self, now: Instant) {
+        let is_due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
+        for quic in &mut self.closing {
+            if is_due(quic.connection.poll_timeout()) {
+                quic.connection.handle_timeout(now);
+            }
+        }
+        for conn in self
+            .origins
+            .values_mut()
+            .flat_map(|origin| origin.phase.conns_mut())
+        {
+            match &mut conn.link {
+                Link::Quic(quic) => {
+                    if is_due(quic.connection.poll_timeout()) {
+                        quic.connection.handle_timeout(now);
+                    }
+                }
+                Link::Tcp(tcp) => {
+                    let mux = tcp.mux_mut();
+                    if is_due(mux.poll_timeout()) && mux.handle_timeout(now).is_err() {
+                        tcp.fail(AttemptError::Connect(
+                            "connection timed out while idle".to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn step_origin(&mut self, key: &OriginKey, origin: &mut Origin, now: Instant) -> bool {
+        let now_secs = SystemClock.unix_secs().unwrap_or(u64::MAX);
+        let phase = match mem::replace(&mut origin.phase, Phase::Resolving) {
+            Phase::Resolving => Some(Phase::Resolving),
+            Phase::Racing(race) => match self.step_race(key, origin, race, now, now_secs) {
+                RaceStep::Racing(race) => Some(Phase::Racing(race)),
+                RaceStep::Won(conn) => Some(Phase::Live(conn)),
+                RaceStep::Lost(race) => self.race_next_address(key, origin, *race, now),
+            },
+            Phase::Live(conn) => self.step_live(key, origin, conn, now, now_secs),
+        };
+        let Some(phase) = phase else {
+            return false;
+        };
+        origin.phase = phase;
+        origin.expire_jobs(now, &self.results, &self.wake);
+        if origin.jobs.is_empty() && !matches!(origin.phase, Phase::Live(_)) {
+            let phase = mem::replace(&mut origin.phase, Phase::Resolving);
+            self.retire_phase(phase, now);
+            return false;
+        }
+        true
+    }
+
+    fn step_race(
+        &mut self,
+        key: &OriginKey,
+        origin: &mut Origin,
+        mut race: Box<Race>,
+        now: Instant,
+        now_secs: u64,
+    ) -> RaceStep {
+        if race.racer.poll_timeout().is_some_and(|at| at <= now) {
+            let action = race.racer.handle_timeout(now);
+            self.act_on(&mut race, action, now);
+        }
+        for transport in [Transport::Quic, Transport::Tcp] {
+            let Some(mut conn) = race.slot_mut(transport).take() else {
+                continue;
+            };
+            if conn.started + HANDSHAKE_TIMEOUT <= now && conn.publisher.is_none() {
+                let error = AttemptError::Connect("connection handshake timed out".to_owned());
+                self.lose(&mut race, transport, error, origin, conn, now);
+                continue;
+            }
+            if conn.can_send_early() {
+                origin.send_jobs(&mut conn, true, now, false);
+            }
+            let mut failure = None;
+            for signal in conn.take_signals(now, now_secs) {
+                match signal {
+                    Signal::Connected { not_after } => {
+                        if transport == Transport::Quic {
+                            self.configs.record_not_after(key, not_after);
+                        }
+                        if !conn.keeps_early_streams() {
+                            origin.forget_sent(transport);
+                        }
+                        let action = match transport {
+                            Transport::Quic => race.racer.on_quic_connected(),
+                            Transport::Tcp => race.racer.on_tcp_connected(),
+                        };
+                        self.act_on(&mut race, action, now);
+                    }
+                    Signal::Failed(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                    signal => origin.deliver(&mut conn, signal, now, &self.results, &self.wake),
+                }
+            }
+            match failure {
+                Some(error) => self.lose(&mut race, transport, error, origin, conn, now),
+                None => *race.slot_mut(transport) = Some(conn),
+            }
+        }
+        match race.racer {
+            ConnectRacer::Won(transport) => {
+                let winner = race.slot_mut(transport).take();
+                for conn in [race.quic.take(), race.tcp.take()].into_iter().flatten() {
+                    self.retire_conn(conn, now);
+                }
+                match winner {
+                    Some(mut conn) => {
+                        origin.forget_sent(other_transport(transport));
+                        origin.send_jobs(&mut conn, false, now, false);
+                        RaceStep::Won(conn)
+                    }
+                    None => RaceStep::Lost(race),
+                }
+            }
+            ConnectRacer::Lost => RaceStep::Lost(race),
+            _ => RaceStep::Racing(race),
+        }
+    }
+
+    fn race_next_address(
+        &mut self,
+        key: &OriginKey,
+        origin: &mut Origin,
+        race: Race,
+        now: Instant,
+    ) -> Option<Phase> {
+        let Race {
+            mut remaining,
+            quic_error,
+            tcp_error,
+            last_error,
+            ..
+        } = race;
+        let last_error = match decide_after_lost(quic_error, tcp_error, last_error) {
+            LostStep::Fail(error) => {
+                origin.fail_jobs(&error, &self.results, &self.wake);
+                return None;
+            }
+            LostStep::TryNext(last_error) => last_error,
+        };
+        let Some(next) = remaining.pop_front() else {
+            origin.fail_jobs(&last_error, &self.results, &self.wake);
+            return None;
+        };
+        match self.start_race(key, next, remaining, Some(last_error), now) {
+            Ok(race) => Some(Phase::Racing(race)),
+            Err(error) => {
+                origin.fail_jobs(&error, &self.results, &self.wake);
+                None
+            }
+        }
+    }
+
+    fn step_live(
+        &mut self,
+        key: &OriginKey,
+        origin: &mut Origin,
+        mut conn: Conn,
+        now: Instant,
+        now_secs: u64,
+    ) -> Option<Phase> {
+        let mut failure = None;
+        for signal in conn.take_signals(now, now_secs) {
+            match signal {
+                Signal::Failed(error) => {
+                    failure = Some(error);
+                    break;
+                }
+                signal => origin.deliver(&mut conn, signal, now, &self.results, &self.wake),
+            }
+        }
+        if origin.jobs.is_empty() {
+            conn.clear_probe();
+        }
+        let lost = match failure {
+            Some(AttemptError::Connect(reason) | AttemptError::Refused(reason)) => {
+                Some(LoadError::Io(reason))
+            }
+            Some(error) => Some(error.into_load_error()),
+            None if conn.has_lost_server(now) => Some(LoadError::Io(
+                "server stopped responding on connection".to_owned(),
+            )),
+            None => None,
+        };
+        let Some(error) = lost else {
+            if conn.is_expired(now_secs) {
+                if origin.jobs.iter().any(|job| job.sent.is_some()) {
+                    return Some(Phase::Live(conn));
+                }
+                self.retire_conn(conn, now);
+                if origin.jobs.is_empty() {
+                    return None;
+                }
+                return match self.start_lookup(key, now) {
+                    Ok(phase) => Some(phase),
+                    Err(error) => {
+                        origin.fail_jobs(&error, &self.results, &self.wake);
+                        None
+                    }
+                };
+            }
+            origin.send_jobs(&mut conn, false, now, true);
+            return Some(Phase::Live(conn));
+        };
+        self.retire_conn(conn, now);
+        origin.keep_jobs_to_race_again(&error, &self.results, &self.wake);
+        if origin.jobs.is_empty() {
+            return None;
+        }
+        match self.start_lookup(key, now) {
+            Ok(phase) => Some(phase),
+            Err(error) => {
+                origin.fail_jobs(&error, &self.results, &self.wake);
+                None
+            }
+        }
+    }
+
+    fn lose(
+        &mut self,
+        race: &mut Race,
+        transport: Transport,
+        error: AttemptError,
+        origin: &mut Origin,
+        conn: Conn,
+        now: Instant,
+    ) {
+        origin.forget_sent(transport);
+        self.retire_conn(conn, now);
+        match transport {
+            Transport::Quic => {
+                race.quic_error = Some(error);
+                let action = race.racer.on_quic_terminal_error();
+                self.act_on(race, action, now);
+            }
+            Transport::Tcp => {
+                let is_refused = matches!(error, AttemptError::Refused(_));
+                race.tcp_error = Some(error);
+                race.racer.on_tcp_terminal_error();
+                // If TCP is refused before QUIC receives any datagram, the port is closed so abort QUIC immediately too
+                if is_refused
+                    && race.quic.as_ref().is_some_and(Conn::is_unanswered)
+                    && let Some(quic) = race.quic.take()
+                {
+                    origin.forget_sent(Transport::Quic);
+                    self.retire_conn(quic, now);
+                    let action = race.racer.on_quic_terminal_error();
+                    self.act_on(race, action, now);
+                }
+            }
+        }
+    }
+
+    fn end_origin(&mut self, key: &OriginKey, error: LoadError, now: Instant) {
+        if let Some(mut origin) = self.origins.remove(key) {
+            origin.fail_jobs(&error, &self.results, &self.wake);
+            self.retire_phase(origin.phase, now);
+        }
+    }
+
+    fn retire_phase(&mut self, phase: Phase, now: Instant) {
+        match phase {
+            Phase::Resolving => {}
+            Phase::Racing(race) => {
+                for conn in [race.quic, race.tcp].into_iter().flatten() {
+                    self.retire_conn(conn, now);
+                }
+            }
+            Phase::Live(conn) => self.retire_conn(conn, now),
+        }
+    }
+
+    fn retire_conn(&mut self, conn: Conn, now: Instant) {
+        match conn.link {
+            Link::Quic(mut quic) => {
+                quic.connection
+                    .close(now, VarInt::from_u32(0), bytes::Bytes::new());
+                self.closing.push(quic);
+            }
+            Link::Tcp(mut tcp) => tcp.deregister(self.poll.registry()),
+        }
+    }
+
+    fn flush(&mut self, now: Instant) {
+        let Self {
+            poll,
+            udp,
+            origins,
+            closing,
+            buffers,
+            ..
+        } = self;
+        for conn in origins
+            .values_mut()
+            .flat_map(|origin| origin.phase.conns_mut())
+        {
+            match &mut conn.link {
+                Link::Quic(quic) => {
+                    if let Some(udp) = &mut udp[quic.family] {
+                        udp.flush(quic, now, &mut buffers.send);
+                    }
+                }
+                Link::Tcp(tcp) => {
+                    tcp.flush(&mut buffers.scratch);
+                    tcp.rearm(poll.registry());
+                }
+            }
+        }
+        closing.retain_mut(|quic| {
+            if let Some(udp) = &mut udp[quic.family] {
+                udp.flush(quic, now, &mut buffers.send);
+            }
+            while quic.connection.poll().is_some() {}
+            !quic.is_drained
+        });
+        for (family, udp) in udp.iter_mut().enumerate() {
+            if let Some(udp) = udp {
+                udp.port.rearm(poll.registry(), UDP_TOKENS[family]);
+            }
+        }
+    }
+
+    fn find_next_deadline(&mut self) -> Option<Instant> {
+        let mut next: Option<Instant> = None;
+        let mut take = |at: Option<Instant>| {
+            if let Some(at) = at {
+                next = Some(next.map_or(at, |next| next.min(at)));
+            }
+        };
+        take(self.udp_paused_until);
+        for quic in &mut self.closing {
+            take(quic.connection.poll_timeout());
+        }
+        for origin in self.origins.values_mut() {
+            for job in &origin.jobs {
+                take(Some(job.started + LOAD_TIMEOUT));
+            }
+            if let Phase::Racing(race) = &origin.phase {
+                take(race.racer.poll_timeout());
+            }
+            let is_racing = matches!(origin.phase, Phase::Racing(_));
+            for conn in origin.phase.conns_mut() {
+                if is_racing && conn.publisher.is_none() {
+                    take(Some(conn.started + HANDSHAKE_TIMEOUT));
+                }
+                take(conn.find_probe_deadline());
+                match &mut conn.link {
+                    Link::Quic(quic) => take(quic.connection.poll_timeout()),
+                    Link::Tcp(tcp) => {
+                        if tcp.has_failure() {
+                            take(Some(conn.started));
+                        } else {
+                            take(tcp.mux_mut().poll_timeout());
+                        }
+                    }
+                }
+            }
+        }
+        next
+    }
+
+    fn shut_down(&mut self, error: &LoadError) {
+        while let Ok(command) = self.commands.try_recv() {
+            if let Command::Load { ticket, kind, .. } = command {
+                let payload = kind.build_failure(error);
+                notify(&self.results, &self.wake, LoadResult { ticket, payload });
+            }
+        }
+        for (_, mut origin) in self.origins.drain() {
+            origin.fail_jobs(error, &self.results, &self.wake);
+        }
+    }
+
+    #[cfg(test)]
+    fn close_idle_connections(&mut self, now: Instant) {
+        let idle: Vec<OriginKey> = self
+            .origins
+            .iter()
+            .filter(|(_, origin)| matches!(origin.phase, Phase::Live(_)) && origin.jobs.is_empty())
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in idle {
+            if let Some(origin) = self.origins.remove(&key) {
+                self.retire_phase(origin.phase, now);
+            }
+        }
+    }
+}
+
+/// Chooses the terminal error or next-address fallback once both transports fail on an address.
+/// `KeyMismatch` takes priority over other TLS alerts, while connect errors advance to the next address.
+fn decide_after_lost(
+    quic: Option<AttemptError>,
+    tcp: Option<AttemptError>,
+    last_error: Option<LoadError>,
+) -> LostStep {
+    let errors = [tcp, quic];
+    if errors
+        .iter()
+        .flatten()
+        .any(|error| *error == AttemptError::KeyMismatch)
+    {
+        return LostStep::Fail(LoadError::KeyMismatch);
+    }
+    if let Some(AttemptError::Tls(alert)) = errors
+        .iter()
+        .flatten()
+        .find(|error| matches!(error, AttemptError::Tls(_)))
+    {
+        return LostStep::Fail(LoadError::Tls(alert.clone()));
+    }
+    let connect = errors.into_iter().flatten().find_map(|error| match error {
+        AttemptError::Connect(reason) | AttemptError::Refused(reason) => {
+            Some(LoadError::Connect(reason))
+        }
+        _ => None,
+    });
+    LostStep::TryNext(
+        connect
+            .or(last_error)
+            .unwrap_or_else(|| LoadError::Connect("server did not respond".to_owned())),
+    )
+}
+
+fn format_server_name(host: &Host) -> String {
+    match host {
+        Host::Name(name) => name.clone(),
+        Host::Ip(ip) => ip.to_string(),
+    }
+}
+
+fn other_transport(transport: Transport) -> Transport {
+    match transport {
+        Transport::Quic => Transport::Tcp,
+        Transport::Tcp => Transport::Quic,
+    }
+}
+
+fn calculate_us(from: Instant, to: Instant) -> f64 {
+    to.saturating_duration_since(from).as_secs_f64() * MICROS_PER_SEC
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct OriginKey {
+    host: Host,
+    port: u16,
+    expected: Option<[u8; 32]>,
+}
+
+struct Lookup {
+    key: OriginKey,
+    result: Result<Vec<IpAddr>, String>,
+}
+
+struct Buffers {
+    recv: Vec<u8>,
+    send: Vec<u8>,
+    tcp_read: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LostStep {
+    Fail(LoadError),
+    TryNext(LoadError),
+}
+
+enum RaceStep {
+    Racing(Box<Race>),
+    Won(Conn),
+    Lost(Box<Race>),
+}
+
+struct Origin {
+    jobs: Vec<Job>,
+    phase: Phase,
+}
+
+impl Origin {
+    /// Starts a liveness probe whenever new requests are sent over an existing idle QUIC connection.
+    fn send_jobs(&mut self, conn: &mut Conn, is_early: bool, now: Instant, is_reused: bool) {
+        let mut has_sent = false;
+        for job in self.jobs.iter_mut().filter(|job| job.sent.is_none()) {
+            let request = job.build_request(is_early);
+            let len = request.len();
+            let Some(stream) = conn.open(request) else {
+                break;
+            };
+            job.mark_sent(Sent { stream, is_early }, len);
+            has_sent = true;
+        }
+        if has_sent && is_reused {
+            conn.start_probe(now);
+        }
+    }
+
+    fn forget_sent(&mut self, transport: Transport) {
+        for job in &mut self.jobs {
+            if job
+                .sent
+                .is_some_and(|sent| sent.stream.transport() == transport)
+            {
+                job.sent = None;
+            }
+        }
+    }
+
+    fn deliver(
+        &mut self,
+        conn: &mut Conn,
+        signal: Signal,
+        now: Instant,
+        results: &Sender<LoadResult>,
+        wake: &WakeProxy,
+    ) {
+        let (stream, bytes_len) = match &signal {
+            Signal::Bytes { stream, bytes } => (*stream, bytes.len()),
+            Signal::End { stream } | Signal::Reset { stream } => (*stream, 0),
+            Signal::Connected { .. } | Signal::Failed(_) => return,
+        };
+        let Some(index) = self
+            .jobs
+            .iter()
+            .position(|job| job.sent.is_some_and(|sent| sent.stream == stream))
+        else {
+            return;
+        };
+        let job = &mut self.jobs[index];
+        let progress = match signal {
+            Signal::Bytes { bytes, .. } => job.take(&bytes, now),
+            Signal::End { .. } => job.end(),
+            _ => JobProgress::Failed(LoadError::Truncated),
+        };
+        match progress {
+            JobProgress::Waiting => {
+                if bytes_len > 0 {
+                    conn.consume(stream, bytes_len);
+                }
+            }
+            JobProgress::Resend => {
+                conn.abandon(stream);
+                job.has_retried = true;
+                job.sent = None;
+                self.send_jobs(conn, false, now, false);
+            }
+            JobProgress::Done(reply) => {
+                conn.abandon(stream);
+                let job = self.jobs.remove(index);
+                let payload = match reply {
+                    Reply::Image { body, slug } => super::LoadPayload::Image(Ok(FetchedBody {
+                        body,
+                        publisher: conn.publisher.unwrap_or_default(),
+                        sent_early: job.sent.is_some_and(|sent| sent.is_early),
+                        load: RemoteLoad {
+                            slug,
+                            tx_bytes: job.tx_bytes,
+                            rx_bytes: job.rx_bytes,
+                            timings: LoadTimings {
+                                connect_us: calculate_us(
+                                    job.started,
+                                    conn.connected_at.unwrap_or(now),
+                                ),
+                                first_byte_us: calculate_us(
+                                    job.started,
+                                    job.first_byte_at.unwrap_or(now),
+                                ),
+                                total_us: calculate_us(job.started, now),
+                            },
+                        },
+                    })),
+                    Reply::Symbols(table) => super::LoadPayload::Symbol(table),
+                };
+                notify(
+                    results,
+                    wake,
+                    LoadResult {
+                        ticket: job.ticket,
+                        payload,
+                    },
+                );
+            }
+            JobProgress::Failed(error) => {
+                conn.abandon(stream);
+                let job = self.jobs.remove(index);
+                notify(results, wake, job.into_failure(&error));
+            }
+        }
+    }
+
+    fn expire_jobs(&mut self, now: Instant, results: &Sender<LoadResult>, wake: &WakeProxy) {
+        let mut index = 0;
+        while index < self.jobs.len() {
+            if self.jobs[index].started + LOAD_TIMEOUT <= now {
+                let job = self.jobs.remove(index);
+                if let Some(sent) = job.sent {
+                    self.phase.abandon(sent.stream);
+                }
+                notify(results, wake, job.into_failure(&LoadError::TimedOut));
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn keep_jobs_to_race_again(
+        &mut self,
+        error: &LoadError,
+        results: &Sender<LoadResult>,
+        wake: &WakeProxy,
+    ) {
+        for mut job in mem::take(&mut self.jobs) {
+            if job.first_byte_at.is_none() && !job.is_reraced {
+                job.is_reraced = true;
+                job.sent = None;
+                self.jobs.push(job);
+            } else {
+                notify(results, wake, job.into_failure(error));
+            }
+        }
+    }
+
+    fn fail_jobs(&mut self, error: &LoadError, results: &Sender<LoadResult>, wake: &WakeProxy) {
+        for job in self.jobs.drain(..) {
+            notify(results, wake, job.into_failure(error));
+        }
+    }
+}
+
+enum Phase {
+    Resolving,
+    Racing(Box<Race>),
+    Live(Conn),
+}
+
+impl Phase {
+    fn conns_mut(&mut self) -> impl Iterator<Item = &mut Conn> {
+        let (first, second) = match self {
+            Self::Resolving => (None, None),
+            Self::Racing(race) => (race.quic.as_mut(), race.tcp.as_mut()),
+            Self::Live(conn) => (Some(conn), None),
+        };
+        first.into_iter().chain(second)
+    }
+
+    fn abandon(&mut self, stream: StreamKey) {
+        let conn = match self {
+            Self::Resolving => None,
+            Self::Racing(race) => race.slot_mut(stream.transport()).as_mut(),
+            Self::Live(conn) => Some(conn),
+        };
+        if let Some(conn) = conn {
+            conn.abandon(stream);
+        }
+    }
+}
+
+#[rustfmt::skip]
+struct Race {
+    address     : SocketAddr,
+    remaining   : VecDeque<SocketAddr>,
+    server_name : String,
+    racer       : ConnectRacer,
+    quic        : Option<Conn>,
+    tcp         : Option<Conn>,
+    quic_error  : Option<AttemptError>,
+    tcp_error   : Option<AttemptError>,
+    last_error  : Option<LoadError>,
+    tcp_config  : Arc<rustls::ClientConfig>,
+}
+
+impl Race {
+    fn slot_mut(&mut self, transport: Transport) -> &mut Option<Conn> {
+        match transport {
+            Transport::Quic => &mut self.quic,
+            Transport::Tcp => &mut self.tcp,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ConfigCache {
+    entries: HashMap<OriginKey, CachedConfig>,
+    uses: u64,
+}
+
+impl ConfigCache {
+    fn find_or_build(&mut self, key: &OriginKey, now_secs: u64) -> Result<Configs, LoadError> {
+        // @SECURITY Evict configs once their last seen delegation expires so expired tickets cannot send 0-RTT data
+        self.entries
+            .retain(|_, entry| entry.not_after.is_none_or(|not_after| now_secs < not_after));
+        self.uses += 1;
+        if !self.entries.contains_key(key) {
+            if self.entries.len() >= MAX_CACHED_ORIGINS
+                && let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_use)
+                    .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+            let clock = Arc::new(SystemClock);
+            let quic = build_client_quic_config(key.expected, clock.clone())
+                .map_err(|error| LoadError::Tls(error.to_string()))?;
+            let tcp = build_client_tls_config(key.expected, clock)
+                .map_err(|error| LoadError::Tls(error.to_string()))?;
+            self.entries.insert(
+                key.clone(),
+                CachedConfig {
+                    configs: Configs { quic, tcp },
+                    not_after: None,
+                    last_use: 0,
+                },
+            );
+        }
+        let entry = self.entries.get_mut(key).expect("inserted above");
+        entry.last_use = self.uses;
+        Ok(entry.configs.clone())
+    }
+
+    fn record_not_after(&mut self, key: &OriginKey, not_after: u64) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.not_after = Some(not_after);
+        }
+    }
+}
+
+/// Per-origin client configs cached across connections so subsequent QUIC handshakes can resume in 0-RTT.
+struct CachedConfig {
+    configs: Configs,
+    not_after: Option<u64>,
+    last_use: u64,
+}
+
+#[derive(Clone)]
+struct Configs {
+    quic: ClientConfig,
+    tcp: Arc<rustls::ClientConfig>,
+}
+
+#[cfg(test)]
+mod tests;

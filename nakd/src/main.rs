@@ -3,20 +3,24 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
-use std::io::{self, ErrorKind, IsTerminal, Write};
+use std::io::{self, IsTerminal, Write};
 use std::iter::Peekable;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::vec;
 
-use nak_abi::{DEFAULT_PORT, RELEASE_DATE};
-use nakd::{IO_TIMEOUT, MAX_ACTIVE_CONNECTIONS, Server};
+use nak_abi::RELEASE_DATE;
+use nak_abi::wire::{DEFAULT_DEV_PORT, DEFAULT_PORT};
+use nak_transport::{Clock, SystemClock};
+use nakd::{KeyFiles, ServeOptions, Server, Site};
 
 const USAGE_EXIT_CODE: u8 = 2;
-const DESCRIPTION: &str = "Serves the .nak apps of a folder over nak://.";
+const DESCRIPTION: &str = "Serves signed .nak apps over nak://.";
+const PUBLIC_NOTE: &str = "Every file inside the folder is public.";
 const DEFAULT_IP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const LOG_PREFIX: &str = "[nakd]";
 const ERROR_LABEL: &str = "error:";
 const HEADING_STYLE: &str = "1";
 const FLAG_STYLE: &str = "32";
@@ -30,8 +34,8 @@ const ANSI_TERMINAL_VARIABLES: [&str; 5] = [
 ];
 
 fn main() -> ExitCode {
-    let (dir, address) = match parse_options(env::args_os().skip(1).collect()) {
-        Ok(Action::Serve { dir, address }) => (dir, address),
+    let options = match parse_options(env::args_os().skip(1).collect()) {
+        Ok(Action::Serve(options)) => options,
         Ok(Action::PrintHelp) => {
             let mut stdout = io::stdout();
             let _ = stdout.write_all(format_help(supports_colors(&stdout)).as_bytes());
@@ -48,7 +52,7 @@ fn main() -> ExitCode {
             return ExitCode::from(USAGE_EXIT_CODE);
         }
     };
-    match serve(&dir, address) {
+    match serve(&options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             let label = paint(ERROR_LABEL, ERROR_STYLE, supports_colors(&io::stderr()));
@@ -58,27 +62,49 @@ fn main() -> ExitCode {
     }
 }
 
-fn serve(dir: &Path, address: SocketAddr) -> Result<(), String> {
-    let server = Server::bind(dir, address, MAX_ACTIVE_CONNECTIONS, IO_TIMEOUT).map_err(
-        |error| match error.kind() {
-            ErrorKind::AddrInUse => format!("{error}, pick another port with --port <N>"),
-            _ => error.to_string(),
-        },
-    )?;
-    server.serve()
+fn serve(options: &ServeOptions) -> Result<(), String> {
+    let now = SystemClock
+        .unix_secs()
+        .ok_or("system clock is set before 1970")?;
+    let site = Site::prepare(options, now)?;
+    for notice in site.notices() {
+        println!("{LOG_PREFIX} {notice}");
+    }
+    let mode = if site.is_dev() { "dev" } else { "production" };
+    let server = Server::start(&site)?;
+    let links = site.format_links(server.port());
+    let plural = if links.len() == 1 { "" } else { "s" };
+    println!(
+        "{LOG_PREFIX} Serving {} app{plural} on port {} in {mode} mode",
+        links.len(),
+        server.port()
+    );
+    for link in &links {
+        println!("{LOG_PREFIX} {link}");
+    }
+    server.wait()
 }
 
 enum Action {
-    Serve { dir: PathBuf, address: SocketAddr },
+    Serve(ServeOptions),
     PrintHelp,
     PrintVersion,
 }
 
+#[rustfmt::skip]
+#[derive(Default)]
+struct ParsedFlags {
+    port       : Option<u16>,
+    binds      : Vec<IpAddr>,
+    key        : Option<PathBuf>,
+    delegation : Option<PathBuf>,
+    server_key : Option<PathBuf>,
+    target     : Option<PathBuf>,
+}
+
 fn parse_options(args: Vec<OsString>) -> Result<Action, String> {
     let mut args = args.into_iter().peekable();
-    let mut port = None;
-    let mut ip = None;
-    let mut dir = None;
+    let mut flags = ParsedFlags::default();
     let mut action = None;
     let mut first_error = None;
     while let Some(arg) = args.next() {
@@ -91,15 +117,36 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, String> {
                 action.get_or_insert(Action::PrintVersion);
                 Ok(())
             }
-            Some(flag @ "--port") => read_value(flag, "a port number", &mut args, &mut port),
-            Some(flag @ "--bind") => read_value(flag, "an IP address", &mut args, &mut ip),
+            Some(flag @ "--port") => read_value(flag, &mut args, &mut flags.port, |arg| {
+                parse_text(flag, "a port number", arg)
+            }),
+            Some(flag @ "--bind") => {
+                let mut bind: Option<IpAddr> = None;
+                read_value(flag, &mut args, &mut bind, |arg| {
+                    parse_text(flag, "an IP address", arg)
+                })
+                .map(|()| {
+                    if let Some(ip) = bind
+                        && !flags.binds.contains(&ip)
+                    {
+                        flags.binds.push(ip);
+                    }
+                })
+            }
+            Some(flag @ "--key") => read_value(flag, &mut args, &mut flags.key, read_path),
+            Some(flag @ "--delegation") => {
+                read_value(flag, &mut args, &mut flags.delegation, read_path)
+            }
+            Some(flag @ "--server-key") => {
+                read_value(flag, &mut args, &mut flags.server_key, read_path)
+            }
             _ if is_flag(&arg) => Err(format!("unknown option '{}'", arg.display())),
-            _ if dir.is_some() => Err(format!(
-                "nakd serves one folder, and '{}' is a second",
+            _ if flags.target.is_some() => Err(format!(
+                "unexpected extra argument '{}' (expected one folder or .nak file)",
                 arg.display()
             )),
             _ => {
-                dir = Some(PathBuf::from(arg));
+                flags.target = Some(PathBuf::from(arg));
                 Ok(())
             }
         };
@@ -113,28 +160,57 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, String> {
     if let Some(error) = first_error {
         return Err(error);
     }
-    let dir = dir.ok_or("nakd needs the folder to serve")?;
-    let address = SocketAddr::new(ip.unwrap_or(DEFAULT_IP), port.unwrap_or(DEFAULT_PORT));
-    Ok(Action::Serve { dir, address })
+    let target = flags.target.ok_or("missing folder or .nak file to serve")?;
+    let keys = match (flags.key, flags.delegation, flags.server_key) {
+        (Some(key), None, None) => KeyFiles::Publisher(key),
+        (None, Some(cert), Some(server_key)) => KeyFiles::Delegation { cert, server_key },
+        (None, None, None) => {
+            return Err(
+                "pass --key <publisher.key> for local dev, or --delegation <cert.der> with --server-key <server.key>"
+                    .to_owned(),
+            );
+        }
+        (Some(_), _, _) => {
+            return Err("cannot combine --key with --delegation or --server-key".to_owned());
+        }
+        (None, _, _) => {
+            return Err("--delegation and --server-key must be passed together".to_owned());
+        }
+    };
+    if flags.binds.is_empty() {
+        flags.binds.push(DEFAULT_IP);
+    }
+    Ok(Action::Serve(ServeOptions {
+        target,
+        binds: flags.binds,
+        port: flags.port,
+        keys,
+    }))
 }
 
-fn read_value<T: FromStr>(
+fn read_value<T>(
     flag: &str,
-    expected: &str,
     args: &mut Peekable<vec::IntoIter<OsString>>,
     value: &mut Option<T>,
+    parse: impl FnOnce(OsString) -> Result<T, String>,
 ) -> Result<(), String> {
     let arg = args
         .next_if(|next| !is_flag(next))
-        .ok_or_else(|| format!("{flag} needs a value"))?;
-    let parsed = arg
-        .to_str()
-        .and_then(|text| text.parse().ok())
-        .ok_or_else(|| format!("{flag} takes {expected}, got '{}'", arg.display()))?;
-    match value.replace(parsed) {
-        Some(_) => Err(format!("{flag} is given twice")),
+        .ok_or_else(|| format!("{flag} requires a value"))?;
+    match value.replace(parse(arg)?) {
+        Some(_) => Err(format!("cannot pass {flag} more than once")),
         None => Ok(()),
     }
+}
+
+fn read_path(arg: OsString) -> Result<PathBuf, String> {
+    Ok(PathBuf::from(arg))
+}
+
+fn parse_text<T: FromStr>(flag: &str, expected: &str, arg: OsString) -> Result<T, String> {
+    arg.to_str()
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| format!("{flag} expects {expected}, got '{}'", arg.display()))
 }
 
 fn is_flag(arg: &OsStr) -> bool {
@@ -155,30 +231,47 @@ fn is_set(variable: &str) -> bool {
 fn format_help(has_colors: bool) -> String {
     let flag = |name: &str| paint(name, FLAG_STYLE, has_colors);
     let mut help = format!(
-        "{}\n{DESCRIPTION}\n\n{}\n",
+        "{}\n{DESCRIPTION}\n\n{}\n{PUBLIC_NOTE}\n\n",
         format_version(),
         format_usage(has_colors)
     );
     let _ = writeln!(help, "{}", paint("OPTIONS", HEADING_STYLE, has_colors));
     let _ = writeln!(
         help,
-        "      {} <N>     the port to listen on, {DEFAULT_PORT} by default",
+        "      {} <N>                  Port to listen on (default: {DEFAULT_DEV_PORT} for local/LAN binds, {DEFAULT_PORT} for public/wildcard binds)",
         flag("--port")
     );
     let _ = writeln!(
         help,
-        "      {} <ip>    the address to listen on, {DEFAULT_IP} by default",
+        "      {} <ip>                 IP address to listen on, repeatable (default: {DEFAULT_IP})",
         flag("--bind")
     );
     let _ = writeln!(
         help,
-        "  {}, {}         print this help",
+        "      {} <publisher.key>       Publisher key for local/LAN dev mode (signs an in-memory delegation)",
+        flag("--key")
+    );
+    let _ = writeln!(
+        help,
+        "      {} <cert.der>     Delegation certificate from 'nak-pack delegate' (requires {})",
+        flag("--delegation"),
+        flag("--server-key")
+    );
+    let _ = writeln!(
+        help,
+        "      {} <server.key>   Server TLS private key matching {}",
+        flag("--server-key"),
+        flag("--delegation")
+    );
+    let _ = writeln!(
+        help,
+        "  {}, {}                      Print help",
         flag("-h"),
         flag("--help")
     );
     let _ = writeln!(
         help,
-        "  {}, {}      print the version",
+        "  {}, {}                   Print version",
         flag("-V"),
         flag("--version")
     );
@@ -187,14 +280,14 @@ fn format_help(has_colors: bool) -> String {
 
 fn format_usage(has_colors: bool) -> String {
     format!(
-        "{}\n  nakd [options] <dir>\n",
+        "{}\n  nakd [options] <dir | file.nak>\n",
         paint("USAGE", HEADING_STYLE, has_colors)
     )
 }
 
 fn format_usage_error(message: &str, has_colors: bool) -> String {
     format!(
-        "{label} {message}\n\n{usage}\nRun 'nakd --help' for every option.\n",
+        "{label} {message}\n\n{usage}\nRun 'nakd --help' for all options.\n",
         label = paint(ERROR_LABEL, ERROR_STYLE, has_colors),
         usage = format_usage(has_colors),
     )
@@ -219,6 +312,9 @@ fn paint(text: &str, style: &str, has_colors: bool) -> String {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::net::IpAddr;
+
+    use nakd::KeyFiles;
 
     use super::{Action, parse_options};
 
@@ -227,13 +323,13 @@ mod tests {
     }
 
     #[test]
-    fn a_dash_argument_is_a_flag_and_never_the_folder_or_a_value() {
+    fn a_dash_argument_is_a_flag_and_not_the_folder_or_a_value() {
         assert!(matches!(parse(&["-v"]), Err(message) if message == "unknown option '-v'"));
         assert!(
-            matches!(parse(&["--port", "-1", "dist"]), Err(message) if message == "--port needs a value")
+            matches!(parse(&["--port", "-1", "dist"]), Err(message) if message == "--port requires a value")
         );
         assert!(
-            matches!(parse(&["./-v"]), Ok(Action::Serve { dir, .. }) if dir.as_os_str() == "./-v")
+            matches!(parse(&["./-v", "--key", "dev.key"]), Ok(Action::Serve(options)) if options.target.as_os_str() == "./-v")
         );
     }
 
@@ -245,7 +341,55 @@ mod tests {
         ));
         assert!(matches!(parse(&["a", "b", "-V"]), Ok(Action::PrintVersion)));
         assert!(
-            matches!(parse(&["--port", "1", "--port", "2", "dist"]), Err(message) if message == "--port is given twice")
+            matches!(parse(&["--port", "1", "--port", "2", "dist"]), Err(message) if message == "cannot pass --port more than once")
         );
+    }
+
+    #[test]
+    fn the_keys_come_as_one_key_or_as_a_delegation_with_its_server_key() {
+        let Ok(Action::Serve(options)) = parse(&["dist", "--key", "dev.key"]) else {
+            panic!("a publisher key serves");
+        };
+        assert!(matches!(options.keys, KeyFiles::Publisher(path) if path.as_os_str() == "dev.key"));
+        assert_eq!(options.binds, ["127.0.0.1".parse::<IpAddr>().unwrap()]);
+        let Ok(Action::Serve(options)) = parse(&[
+            "dist",
+            "--bind",
+            "0.0.0.0",
+            "--bind",
+            "::",
+            "--delegation",
+            "cert.der",
+            "--server-key",
+            "server.key",
+        ]) else {
+            panic!("a delegation with its server key serves");
+        };
+        assert!(matches!(options.keys, KeyFiles::Delegation { .. }));
+        assert_eq!(
+            options.binds,
+            ["0.0.0.0".parse::<IpAddr>().unwrap(), "::".parse().unwrap()]
+        );
+        for (args, fragment) in [
+            (&["dist"][..], "--key <publisher.key>"),
+            (
+                &[
+                    "dist",
+                    "--key",
+                    "a",
+                    "--delegation",
+                    "c",
+                    "--server-key",
+                    "s",
+                ],
+                "cannot combine --key",
+            ),
+            (&["dist", "--delegation", "c"], "must be passed together"),
+        ] {
+            assert!(
+                matches!(parse(args), Err(ref error) if error.contains(fragment)),
+                "{args:?}"
+            );
+        }
     }
 }

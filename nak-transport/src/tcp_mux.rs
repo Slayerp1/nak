@@ -4,6 +4,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
+use bytes::Bytes;
+
 use nak_abi::wire::{
     MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MUX_INITIAL_REQ_CONN_CREDIT,
     MUX_INITIAL_REQ_STREAM_CREDIT, MUX_KIND_CREDIT, MUX_KIND_DATA, MUX_KIND_FIN, MUX_KIND_HEADERS,
@@ -14,12 +16,12 @@ use nak_abi::wire::{
 
 use crate::{IDLE_TIMEOUT, KEEP_ALIVE_INTERVAL};
 
-/// The smallest buffer `poll_write` takes, an opening `HEADERS` of the largest size and the frames that ride after it.
+/// Minimum `poll_write` buffer capacity (fits a maximum-size opening `HEADERS` plus its trailing control frames).
 pub const MIN_WRITE_ROOM: usize =
     FRAME_HEADER_SIZE + MAX_REQUEST_HEADERS_BYTES as usize + OPENING_TAIL_SIZE;
 
 const FRAME_HEADER_SIZE: usize = size_of::<MuxFrameHeader>();
-/// The frames that ride right after the `HEADERS` of a client, its initial `CREDIT` and a `STOP`.
+/// Space reserved after a client's opening `HEADERS` for its initial `CREDIT` and optional `STOP` frames.
 const OPENING_TAIL_SIZE: usize = 2 * FRAME_HEADER_SIZE;
 const MAX_RESPONSE_HEADERS: u8 = 2;
 const MAX_CONTROL_FRAMES: usize = 16 * MUX_MAX_STREAMS;
@@ -48,8 +50,7 @@ pub enum MuxEvent {
         stream_id: u32,
         code: u32,
     },
-    /// The peer stopped reading the stream, and the mux dropped the unsent bytes. The stream holds its slot until the
-    /// caller answers with `reset_send` and `code`.
+    /// Peer sent `STOP` and unsent data was dropped. The stream keeps its slot until `reset_send` replies with `code`.
     Stopped {
         stream_id: u32,
         code: u32,
@@ -59,7 +60,7 @@ pub enum MuxEvent {
 /// Fatal connection error requiring the caller to close the TCP connection.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MuxError {
-    /// The peer sent a frame the mux does not allow, an error sent on the wire as `ERR_PROTOCOL`.
+    /// Peer sent a disallowed frame, requiring `close_notify` and immediate TCP socket closure.
     Protocol(&'static str),
     IdleTimeout,
 }
@@ -71,7 +72,7 @@ pub struct TcpMux {
     /// Highest stream id whose opening `HEADERS` was sent (client) or read (server).
     max_seen_id    : u32,
     next_stream_id : u32,
-    /// Client streams whose opening `HEADERS` has not left, ordered by id.
+    /// Client streams waiting to emit their opening `HEADERS` frame, ordered by stream id.
     unopened       : VecDeque<UnopenedStream>,
     conn_credit    : ConnCredit,
     pending_pong   : bool,
@@ -112,8 +113,8 @@ impl TcpMux {
         }
     }
 
-    /// `headers` holds the request header with its slug, route and metadata. Returns `None` on the server, while
-    /// `MUX_MAX_STREAMS` streams are open and for headers of 0 bytes or past `MAX_REQUEST_HEADERS_BYTES`.
+    /// Queues a new client stream (`headers` packs the request header, slug, route, and metadata).
+    /// Returns `None` on servers, at `MUX_MAX_STREAMS`, or when `headers.len()` is outside `1..=MAX_REQUEST_HEADERS_BYTES`.
     pub fn open_stream(
         &mut self,
         headers: Vec<u8>,
@@ -143,8 +144,8 @@ impl TcpMux {
         Some(stream_id)
     }
 
-    /// A server stream takes `DATA` and its `FIN` once its first response `HEADERS` is queued.
-    pub fn send_data(&mut self, stream_id: u32, bytes: Vec<u8>, fin: bool) {
+    /// Queues `DATA` and optional `FIN` (requires the initial response `HEADERS` to be queued first on the server).
+    pub fn send_data(&mut self, stream_id: u32, bytes: Bytes, fin: bool) {
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             return;
         };
@@ -181,6 +182,12 @@ impl TcpMux {
         stream.response_headers += 1;
         stream.outgoing.push_back(Outgoing::Headers(headers));
         self.schedule(stream_id);
+    }
+
+    pub fn queued_send_len(&self, stream_id: u32) -> usize {
+        self.streams.get(&stream_id).map_or(0, |stream| {
+            stream.outgoing.iter().map(Outgoing::unsent_len).sum()
+        })
     }
 
     pub fn grant_credit(&mut self, stream_id: u32, delta: u32) {
@@ -230,8 +237,7 @@ impl TcpMux {
         }
     }
 
-    /// Stops reading a stream. The bytes the peer still sends within the credit it holds are dropped until its `FIN`
-    /// or `RESET` closes the half.
+    /// Sends `STOP` on the receive half and discards incoming data within granted credit until `FIN` or `RESET`.
     pub fn stop_recv(&mut self, stream_id: u32, code: u32) {
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             return;
@@ -252,8 +258,8 @@ impl TcpMux {
         }
     }
 
-    /// Abandons the send half of a stream with `code`, the answer to `MuxEvent::Stopped` included. A client stream
-    /// whose `HEADERS` has not left is dropped without a frame.
+    /// Resets the send half of a stream with `code` (including in reply to `Stopped`).
+    /// Client streams whose opening `HEADERS` frame has not been emitted yet are dropped without sending a frame.
     pub fn reset_send(&mut self, stream_id: u32, code: u32) {
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             return;
@@ -311,18 +317,22 @@ impl TcpMux {
         }
         inbound.drain(..at);
         self.inbound = inbound;
-        // @INVARIANT The arrivals above lower the window, so the owed credit leaves once less than one HEADERS is left
+        // @INVARIANT Incoming frames shrink `conn_credit.recv`, so flush owed connection credit if under one max HEADERS
         self.conn_credit.return_bytes(0);
         if self.control.len() > MAX_CONTROL_FRAMES {
             return Err(MuxError::Protocol(
-                "a peer that leaves its control frames unread",
+                "peer left too many control frames unread",
             ));
         }
         Ok(events)
     }
 
+    pub fn active_streams(&self) -> usize {
+        self.streams.len()
+    }
+
     pub fn poll_write(&mut self, out: &mut [u8]) -> usize {
-        debug_assert!(out.len() >= MIN_WRITE_ROOM);
+        assert!(out.len() >= MIN_WRITE_ROOM);
         let mut written = 0;
         for (is_pending, kind) in [
             (&mut self.pending_pong, MUX_KIND_PONG),
@@ -363,8 +373,8 @@ impl TcpMux {
                 }
                 SliceEnd::Idle => {}
             }
-            // @INVARIANT The next unopened stream joins Tier 1 after the match above queued the stream of this slice,
-            // so a stream that waits for credit does not sit in two queues
+            // @INVARIANT Schedule the next unopened stream only after handling the current stream so credit waiters are
+            // queued once
             if let Some(next) = self.unopened.front() {
                 self.schedule(next.stream_id);
             }
@@ -546,8 +556,8 @@ impl TcpMux {
                 if stream.send != SendHalf::Open {
                     return Ok(());
                 }
-                // @SECURITY The stream holds its slot until the caller answers with the RESET of RFC 9000 section 3.5,
-                // so a peer that stops every response still meets the cap of `MUX_MAX_STREAMS`
+                // @SECURITY Retain the stream slot until the caller replies with `RESET` (RFC 9000 section 3.5) to bound
+                // active slots
                 stream.outgoing.clear();
                 stream.is_fin_queued = false;
                 stream.send = SendHalf::Stopped;
@@ -611,8 +621,7 @@ impl TcpMux {
         let budget = out.len().min(MUX_WRITE_SLICE_BYTES);
         let mut written = 0;
         while let Some(item) = stream.outgoing.front_mut() {
-            // @INVARIANT A `HEADERS` does not split, so the DATA of other streams leaves the credit of the next opening
-            // untouched, read from the live front of `unopened` once this stream opened
+            // @INVARIANT `HEADERS` frames cannot be split, so reserve connection credit for the next queued opening `HEADERS`
             let reserved = match self.unopened.front() {
                 Some(next) if next.stream_id != stream_id => next.headers_len,
                 _ => 0,
@@ -644,8 +653,8 @@ impl TcpMux {
                     }
                     stream.outgoing.pop_front();
                     if !stream.is_opening_sent {
-                        // @INVARIANT The opening CREDIT and STOP ride right after the HEADERS, so the server does not
-                        // read a frame of a stream before the stream opens
+                        // @INVARIANT Emit initial `CREDIT` and `STOP` right after opening `HEADERS` so frames cannot
+                        // precede stream creation
                         stream.is_opening_sent = true;
                         self.max_seen_id = stream_id;
                         self.unopened.pop_front();
@@ -775,7 +784,7 @@ enum RecvHalf {
     Open,
     FinRecv,
     ResetRecv,
-    /// This side sent a `STOP` and drops what the peer sends until its `FIN` or `RESET`.
+    /// Local side sent `STOP` and discards incoming data until the peer sends `FIN` or `RESET`.
     StoppedWaitingPeer,
 }
 
@@ -797,8 +806,7 @@ struct ConnCredit {
 }
 
 impl ConnCredit {
-    // @INVARIANT A `HEADERS` frame does not split, so a window under `MAX_REQUEST_HEADERS_BYTES` that waited for half the
-    // window to be due would block the next request for good
+    // @INVARIANT `HEADERS` frames cannot split, so replenish connection credit whenever `recv` drops below one max HEADERS
     fn return_bytes(&mut self, count: u32) {
         if !self.is_server {
             return;
@@ -860,7 +868,16 @@ impl MuxStream {
 
 enum Outgoing {
     Headers(Vec<u8>),
-    Data { bytes: Vec<u8>, sent: usize },
+    Data { bytes: Bytes, sent: usize },
+}
+
+impl Outgoing {
+    fn unsent_len(&self) -> usize {
+        match self {
+            Self::Headers(headers) => headers.len(),
+            Self::Data { bytes, sent } => bytes.len() - sent,
+        }
+    }
 }
 
 struct Slice {
@@ -877,7 +894,7 @@ impl Slice {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum SliceEnd {
     MoreReady,
-    /// The buffer of the caller is full, so the stream keeps its turn for the next `poll_write`.
+    /// Output buffer is full, keeping this stream at the front of `ready` for the next `poll_write`.
     OutOfRoom,
     WaitsForConnCredit,
     Idle,

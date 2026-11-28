@@ -1,4 +1,4 @@
-//! Little endian `nak/1` wire contract, catalog and metadata parsers, and TCP mux framing for client, `nakd`, and gateways.
+//! Little-endian `nak/1` wire contract, catalog and metadata parsers, and TCP mux framing for client, `nakd`, and gateways.
 //! Every reader validates untrusted bytes in `#![no_std]` without heap allocation.
 
 use bytemuck::{Pod, Zeroable};
@@ -10,7 +10,9 @@ use crate::{
 
 pub const ALPN_NAK_1: &[u8] = b"nak/1";
 pub const NAK1_WIRE_VERSION: u8 = 1;
-/// The port `nakd` binds on a loopback, LAN or Tailscale address.
+/// Default `nak/1` port when a URL omits a port, and the default `nakd` port on wildcard or public binds.
+pub const DEFAULT_PORT: u16 = 443;
+/// Default `nakd` port on loopback, LAN, or Tailscale dev binds.
 pub const DEFAULT_DEV_PORT: u16 = 9000;
 
 pub const WIRE_OP_OPEN_APP: u8 = 1;
@@ -25,7 +27,7 @@ pub const REQ_FLAG_0RTT: u16 = 1 << 0;
 pub const OUTCOME_OK: u8 = 0;
 pub const OUTCOME_APP_ERROR: u8 = 1;
 pub const OUTCOME_GATEWAY_ERROR: u8 = 2;
-/// The server refused the early data of the request, which the client sends once more after the handshake.
+/// Server rejected 0-RTT early data so the client resends the request once the handshake completes.
 pub const OUTCOME_RETRY_1RTT: u8 = 3;
 
 pub const FLIGHT1_NAK_FOLLOWS: u8 = 0;
@@ -33,7 +35,7 @@ pub const FLIGHT1_NAK_UP_TO_DATE: u8 = 1;
 pub const FLIGHT1_CATALOG_FOLLOWS: u8 = 2;
 pub const FLIGHT1_NOT_FOUND: u8 = 3;
 pub const FLIGHT1_RETRY_1RTT: u8 = 4;
-/// Set in the `flags` of a `Flight1ResponseHeader` when a `ResponseHeader` and the body of the route follow the image.
+/// Flag in `Flight1ResponseHeader` indicating a `ResponseHeader` and route payload follow the `.nak` image.
 pub const FLIGHT1_HAS_ROUTE_PAYLOAD: u8 = 1 << 0;
 
 pub const CONTENT_BYTES: u16 = 0;
@@ -110,7 +112,7 @@ const CATALOG_PEER_PREFIX_SIZE: usize = size_of::<u16>();
 const META_PAIR_PREFIX_SIZE: usize = 2 * size_of::<u16>();
 const NAK_KEY_PREFIX: &[u8] = b"nak-";
 
-/// Followed by the slug, the route, the metadata and the body.
+/// Fixed request header followed by the slug, route, metadata pairs, and request body.
 #[rustfmt::skip]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
@@ -119,7 +121,7 @@ pub struct RequestHeader {
     pub wire_op      : u8,
     pub flags        : u16,
     pub content_type : u16,
-    /// 0 on `WIRE_OP_LIST_APPS` and toward a gateway, up to `MAX_SLUG_LEN` on the other ops.
+    /// Zero on `WIRE_OP_LIST_APPS` and gateway requests, up to `MAX_SLUG_LEN` otherwise.
     pub slug_len     : u16,
     pub path_len     : u16,
     pub meta_len     : u16,
@@ -145,7 +147,7 @@ pub struct ResponseHeader {
     pub reserved      : u8,
     pub content_type  : u16,
     pub code          : u32,
-    /// The exact bytes of the body, or `u32::MAX` when the server does not know them.
+    /// Exact body length in bytes, or `0xFFFF_FFFF` when the body length is streaming or unknown.
     pub body_len_hint : u32,
 }
 
@@ -159,7 +161,7 @@ impl ResponseHeader {
     }
 }
 
-/// Followed by the route of the first request of a connection.
+/// Opening request header on Flight 1, followed by the target route.
 #[rustfmt::skip]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
@@ -167,10 +169,10 @@ pub struct Flight1RequestHeader {
     pub wire_version      : u8,
     pub wire_op           : u8,
     pub flags             : u16,
-    /// 1 to `MAX_ROUTE_LEN`, the `/url_path?query` without `?nak-key` and without the `#fragment`.
+    /// Byte length (`1..=MAX_ROUTE_LEN`) of `/path?query` after stripping `nak-key` and `#fragment`.
     pub path_len          : u16,
     pub reserved          : u16,
-    /// The SHA-256 of the image the client holds for the route, or all zero.
+    /// SHA-256 of the client's cached `.nak` image for this route, or all zeros when uncached.
     pub cached_nak_sha256 : [u8; 32],
 }
 
@@ -186,7 +188,7 @@ impl Flight1RequestHeader {
     }
 }
 
-/// Followed by the slug, the image or the `CatalogBody`, and the route payload.
+/// Opening response header on Flight 1, followed by the slug, `.nak` image or `CatalogBody`, and optional route payload.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct Flight1ResponseHeader {
@@ -277,7 +279,7 @@ pub enum CatalogError {
     Truncated,
     ReservedNotZero,
     InvalidSlug,
-    /// The slugs of the apps are not in strictly ascending byte order, which also rejects a slug given twice.
+    /// Catalog app slugs are out of strictly ascending byte order or contain a duplicate.
     SlugOrder,
     Header(HeaderError),
     Tlv(EnvelopeError),
@@ -325,8 +327,8 @@ pub struct CatalogEntry<'a> {
 
 impl CatalogEntry<'_> {
     pub fn image_size(&self) -> u32 {
-        // @INVARIANT `SectionLayout::from_header` capped every section and `parse_trailing_tlv` capped the TLV records,
-        // so the sum stays under `MAX_IMAGE_SIZE`
+        // @INVARIANT `from_header` capped every section and `parse_trailing_tlv` capped the TLV records, keeping the sum
+        // within `MAX_IMAGE_SIZE`
         size_of::<NakHeader>() as u32
             + self.header.code_size
             + self.header.rodata_size
@@ -335,7 +337,7 @@ impl CatalogEntry<'_> {
     }
 }
 
-/// The empty slug names the root app.
+/// Returns `true` for valid slugs (`a-z`, `0-9`, `-`, `_`, up to `MAX_SLUG_LEN` bytes, or empty for the root app).
 pub fn is_valid_slug(slug: &[u8]) -> bool {
     slug.len() <= MAX_SLUG_LEN
         && slug.iter().all(|&byte| {
@@ -343,7 +345,7 @@ pub fn is_valid_slug(slug: &[u8]) -> bool {
         })
 }
 
-/// Checks a `RequestHeader` a client sent to `nakd`, apart from the bytes of its slug, route and metadata.
+/// Validates a client `RequestHeader` (excluding the variable-length slug, route, and metadata bytes).
 pub fn validate_request_header(header: &RequestHeader) -> Result<(), WireError> {
     if header.wire_version != NAK1_WIRE_VERSION {
         return Err(WireError::UnsupportedVersion(header.wire_version));
@@ -386,8 +388,8 @@ pub fn validate_request_header(header: &RequestHeader) -> Result<(), WireError> 
         op => return Err(WireError::UnknownOp(op)),
     }
     if header.flags & REQ_FLAG_0RTT != 0 {
-        // @SECURITY Early data can be replayed by anyone on the path, so only reads leave in it, and a query only
-        // without metadata and within `MAX_0RTT_REPLAY_BYTES`
+        // @SECURITY 0-RTT early data is replayable on the network path, so restrict it to idempotent reads and
+        // metadata-free queries within `MAX_0RTT_REPLAY_BYTES`
         let total = size_of::<RequestHeader>()
             + usize::from(header.slug_len)
             + usize::from(header.path_len)
@@ -429,7 +431,7 @@ pub fn validate_response_header(header: &ResponseHeader) -> Result<(), WireError
     Ok(())
 }
 
-/// Checks a `Flight1RequestHeader` a client sent to `nakd`, apart from the bytes of its route.
+/// Validates a client `Flight1RequestHeader` (excluding the variable-length route bytes).
 pub fn validate_flight1_request_header(header: &Flight1RequestHeader) -> Result<(), WireError> {
     if header.wire_version != NAK1_WIRE_VERSION {
         return Err(WireError::UnsupportedVersion(header.wire_version));
@@ -480,9 +482,8 @@ pub fn validate_flight1_response_header(header: &Flight1ResponseHeader) -> Resul
     Ok(())
 }
 
-/// Checks packed metadata pairs, each a little endian `u16` key length and `u16` value length followed by the key and
-/// the value, that end exactly at the end of `bytes`. A key holds `a` to `z`, `0` to `9` and `-`, and with
-/// `forbid_nak_prefix` it does not start with `nak-`. Returns the count of the pairs.
+/// Validates packed `(u16 key_len, u16 val_len, key, val)` metadata pairs filling `bytes` and returns the pair count.
+/// Keys allow `a-z`, `0-9`, and `-`, and `forbid_nak_prefix` rejects client-supplied `nak-` keys.
 pub fn validate_meta_bytes(
     bytes: &[u8],
     max_pairs: usize,
@@ -512,8 +513,8 @@ pub fn validate_meta_bytes(
         if !is_valid_key {
             return Err(MetaError::InvalidKey);
         }
-        // @SECURITY A client does not set a `nak-` key, so a gateway trusts the ones `nakd` appends. A key with any other
-        // byte could read as a `nak-` key to a gateway that folds case, trims or maps `_` to `-`
+        // @SECURITY Reject client `nak-` keys so gateways can trust `nakd`-injected headers, and restrict key characters
+        // to lowercase ASCII letters, digits, and `-` to prevent case-folding or underscore smuggling
         if forbid_nak_prefix && key.starts_with(NAK_KEY_PREFIX) {
             return Err(MetaError::ReservedKey);
         }
@@ -523,8 +524,8 @@ pub fn validate_meta_bytes(
     Ok(pairs)
 }
 
-/// Checks an untrusted `CatalogBody`, the little endian `app_count` and `peer_count` followed by the apps in strictly
-/// ascending slug order and by the peers, which end at the last byte. It does not check a signature.
+/// Parses an untrusted `CatalogBody` (`app_count`, `peer_count`, strictly ascending app entries, and peer URLs)
+/// without verifying Ed25519 signatures.
 pub fn parse_catalog(bytes: &[u8]) -> Result<CatalogView<'_>, CatalogError> {
     if bytes.len() > MAX_CATALOG_SIZE {
         return Err(CatalogError::TooLarge(bytes.len()));

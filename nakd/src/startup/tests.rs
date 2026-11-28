@@ -1,0 +1,348 @@
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+use nak_abi::NakHeader;
+use nak_abi::delegation::{DelegationSan, parse_delegation_cert};
+use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex};
+
+use super::*;
+use crate::test_support::{NOW, OTHER_KEY, PUBLISHER_KEY, SERVER_KEY, TempDir, build_image};
+
+const NOT_AFTER: u64 = NOW + 30 * SECS_PER_DAY;
+
+struct Fixture {
+    site: TempDir,
+    keys: TempDir,
+}
+
+impl Fixture {
+    fn new(label: &str) -> Self {
+        let site = TempDir::create(&format!("{label}-site"));
+        site.write("index.nak", &build_image(&PUBLISHER_KEY, None));
+        site.write("hello.nak", &build_image(&PUBLISHER_KEY, None));
+        let keys = TempDir::create(&format!("{label}-keys"));
+        keys.write("publisher.key", &PUBLISHER_KEY);
+        keys.write("server.key", &SERVER_KEY);
+        Self { site, keys }
+    }
+
+    fn write_delegation(&self, cert: &[u8]) -> KeyFiles {
+        KeyFiles::Delegation {
+            cert: self.keys.write("cert.der", cert),
+            server_key: self.keys.path().join("server.key"),
+        }
+    }
+
+    fn publisher_key(&self) -> KeyFiles {
+        KeyFiles::Publisher(self.keys.path().join("publisher.key"))
+    }
+
+    fn prepare(&self, binds: &[&str], keys: KeyFiles, now: u64) -> Result<Site, String> {
+        prepare_target(self.site.path().to_owned(), binds, keys, now)
+    }
+}
+
+#[test]
+fn a_loopback_bind_signs_a_dev_delegation_for_the_loopback_names() {
+    let fixture = Fixture::new("dev");
+    let site = fixture
+        .prepare(&["127.0.0.1"], fixture.publisher_key(), NOW)
+        .unwrap();
+    assert!(site.is_dev());
+    assert_eq!(site.port, DEFAULT_DEV_PORT);
+    let delegation = parse_delegation_cert(&site.cert_der).unwrap();
+    assert_eq!(delegation.sans(), LOOPBACK_SANS);
+    assert_eq!(delegation.publisher_pubkey, derive_pubkey(&PUBLISHER_KEY));
+    assert_eq!(delegation.server_pubkey, derive_pubkey(&site.server_seed));
+    assert!(delegation.not_before <= NOW && NOW < delegation.not_after);
+    let key = format_pubkey_hex(&derive_pubkey(&PUBLISHER_KEY));
+    assert_eq!(
+        site.format_links(9001),
+        [
+            format!("nak://127.0.0.1:9001/?nak-key={key}"),
+            format!("nak://127.0.0.1:9001/hello?nak-key={key}"),
+        ]
+    );
+
+    let site = fixture
+        .prepare(
+            &["::1", "192.168.1.5", "127.0.0.1"],
+            fixture.publisher_key(),
+            NOW,
+        )
+        .unwrap();
+    let delegation = parse_delegation_cert(&site.cert_der).unwrap();
+    assert_eq!(
+        delegation.sans(),
+        [&LOOPBACK_SANS[..], &[DelegationSan::Ipv4([192, 168, 1, 5])]].concat()
+    );
+    assert!(site.format_links(9000)[0].starts_with("nak://[::1]:9000/?nak-key="));
+
+    let lan = [
+        "10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5", "10.0.0.6",
+    ];
+    let site = fixture.prepare(&lan, fixture.publisher_key(), NOW).unwrap();
+    assert_eq!(
+        parse_delegation_cert(&site.cert_der).unwrap().sans().len(),
+        lan.len()
+    );
+    let crowded = [&lan[..], &["127.0.0.1"]].concat();
+    assert_eq!(
+        fixture
+            .prepare(&crowded, fixture.publisher_key(), NOW)
+            .err()
+            .as_deref(),
+        Some("dev delegation includes 9 SAN entries, exceeding the maximum of 8")
+    );
+}
+
+#[test]
+fn a_loopback_private_ula_or_shared_address_is_a_dev_bind() {
+    let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+    for text in [
+        "100.64.0.1",
+        "100.127.255.255",
+        "172.31.0.1",
+        "fd12::1",
+        "::ffff:10.0.0.1",
+    ] {
+        assert!(is_dev_address(ip(text)), "{text}");
+    }
+    for text in ["100.128.0.1", "172.32.0.1", "2001:db8::1"] {
+        assert!(!is_dev_address(ip(text)), "{text}");
+    }
+}
+
+#[test]
+fn a_wildcard_or_public_bind_takes_the_delegation_and_its_server_key() {
+    let fixture = Fixture::new("production");
+    let sans = [
+        DelegationSan::Dns("nak.example"),
+        DelegationSan::Ipv4([203, 0, 113, 5]),
+    ];
+    let cert = build_cert(
+        &PUBLISHER_KEY,
+        derive_pubkey(&SERVER_KEY),
+        NOW - 60,
+        NOT_AFTER,
+        &sans,
+    );
+    for binds in [
+        &["0.0.0.0"][..],
+        &["::"],
+        &["203.0.113.5"],
+        &["127.0.0.1", "::"],
+    ] {
+        let site = fixture
+            .prepare(binds, fixture.write_delegation(&cert), NOW)
+            .unwrap();
+        assert!(!site.is_dev(), "{binds:?}");
+        assert_eq!(site.port, DEFAULT_PORT, "{binds:?}");
+        assert!(site.format_links(443)[0].starts_with("nak://nak.example:443/?nak-key="));
+        assert!(site.notices().is_empty(), "{:?}", site.notices());
+    }
+    let site = fixture
+        .prepare(&["127.0.0.1"], fixture.write_delegation(&cert), NOW)
+        .unwrap();
+    assert!(site.is_dev());
+
+    for binds in [&["0.0.0.0"][..], &["127.0.0.1", "203.0.113.5"]] {
+        let error = fixture
+            .prepare(binds, fixture.publisher_key(), NOW)
+            .err()
+            .unwrap();
+        assert!(
+            error.starts_with("--key is only allowed on loopback or LAN binds"),
+            "{error}"
+        );
+        assert!(
+            error.contains("--bind 192.168.x.y --key dev.key"),
+            "{error}"
+        );
+        assert!(
+            error.contains("--delegation <cert.der> with --server-key <server.key>"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_delegation_that_fails_a_startup_check_stops_the_startup() {
+    let fixture = Fixture::new("refusals");
+    let sans = [DelegationSan::Dns("nak.example")];
+    let server = derive_pubkey(&SERVER_KEY);
+    let valid = build_cert(&PUBLISHER_KEY, server, NOW - 60, NOT_AFTER, &sans);
+    let mut forged = valid.clone();
+    let last = forged.len() - 1;
+    forged[last] ^= 1;
+    let rows: [(&str, Vec<u8>, u64, &[&str]); 5] = [
+        (
+            "an expired delegation",
+            valid.clone(),
+            NOT_AFTER,
+            &["2026-12-27 00:00 UTC", "nak-pack delegate"],
+        ),
+        (
+            "a delegation before its start",
+            valid.clone(),
+            NOW - 61,
+            &["2026-11-26 23:59 UTC"],
+        ),
+        (
+            "a broken publisher signature",
+            forged,
+            NOW,
+            &["publisher signature"],
+        ),
+        (
+            "the publisher key as the server key",
+            build_cert(
+                &PUBLISHER_KEY,
+                derive_pubkey(&PUBLISHER_KEY),
+                NOW - 60,
+                NOT_AFTER,
+                &sans,
+            ),
+            NOW,
+            &["the publisher key as the server key"],
+        ),
+        (
+            "another server key",
+            build_cert(
+                &PUBLISHER_KEY,
+                derive_pubkey(&OTHER_KEY),
+                NOW - 60,
+                NOT_AFTER,
+                &sans,
+            ),
+            NOW,
+            &["--server-key does not match"],
+        ),
+    ];
+    for (name, cert, now, fragments) in rows {
+        let error = fixture
+            .prepare(&["0.0.0.0"], fixture.write_delegation(&cert), now)
+            .err()
+            .unwrap_or_else(|| panic!("{name} starts"));
+        for fragment in fragments {
+            assert!(error.contains(fragment), "{name}: {error}");
+        }
+    }
+
+    let inside = KeyFiles::Delegation {
+        cert: fixture.keys.write("cert.der", &valid),
+        server_key: fixture.site.write("server.key", &SERVER_KEY),
+    };
+    let error = fixture.prepare(&["0.0.0.0"], inside, NOW).err().unwrap();
+    assert!(error.contains("inside the served folder"), "{error}");
+
+    let soon = build_cert(
+        &PUBLISHER_KEY,
+        server,
+        NOW - 60,
+        NOW + 3 * SECS_PER_DAY,
+        &sans,
+    );
+    let site = fixture
+        .prepare(&["0.0.0.0"], fixture.write_delegation(&soon), NOW)
+        .unwrap();
+    assert!(
+        site.notices()
+            .iter()
+            .any(|notice| notice.contains("2026-11-30 00:00 UTC") && notice.contains("in 3 days")),
+        "{:?}",
+        site.notices()
+    );
+
+    let site = fixture
+        .prepare(
+            &["127.0.0.1"],
+            KeyFiles::Publisher(fixture.site.write("dev.key", &PUBLISHER_KEY)),
+            NOW,
+        )
+        .unwrap();
+    assert!(
+        site.notices()
+            .iter()
+            .any(|notice| notice.contains("--key") && notice.contains("inside the served folder")),
+        "{:?}",
+        site.notices()
+    );
+}
+
+#[test]
+fn the_images_of_a_folder_and_of_a_single_file_pass_their_signature_and_publisher() {
+    let fixture = Fixture::new("images");
+    let mut broken = build_image(&PUBLISHER_KEY, None);
+    broken[size_of::<NakHeader>()] ^= 1;
+
+    let single = |name: &str, image: &[u8]| {
+        let path = fixture.keys.write(name, image);
+        prepare_target(path, &["127.0.0.1"], fixture.publisher_key(), NOW)
+    };
+    let image = build_image(&PUBLISHER_KEY, None);
+    let site = single("MyApp.nak", &image).unwrap();
+    assert_eq!(site.format_links(9000).len(), 1);
+    assert!(site.format_links(9000)[0].contains(":9000/?nak-key="));
+    for name in [".nak", "..nak", "...nak"] {
+        let error = single(name, &image)
+            .err()
+            .unwrap_or_else(|| panic!("{name} starts"));
+        assert!(error.starts_with("invalid file name"), "{name}: {error}");
+    }
+    let error = single("broken.nak", &broken).err().unwrap();
+    assert!(error.contains("broken.nak"), "{error}");
+    let error = single("other.nak", &build_image(&OTHER_KEY, None))
+        .err()
+        .unwrap();
+    assert!(error.contains("other.nak"), "{error}");
+
+    fixture
+        .site
+        .write("other.nak", &build_image(&OTHER_KEY, None));
+    let error = fixture
+        .prepare(&["127.0.0.1"], fixture.publisher_key(), NOW)
+        .err()
+        .unwrap();
+    assert!(error.contains("other.nak"), "{error}");
+}
+
+#[test]
+fn a_utc_date_reads_the_calendar_across_leap_days() {
+    for (secs, date) in [
+        (0, "1970-01-01 00:00 UTC"),
+        (951_782_400, "2000-02-29 00:00 UTC"),
+        (NOW + 3599, "2026-11-27 00:59 UTC"),
+        (4_107_542_400, "2100-03-01 00:00 UTC"),
+    ] {
+        assert_eq!(format_utc(secs), date, "{secs}");
+    }
+}
+
+fn prepare_target(
+    target: PathBuf,
+    binds: &[&str],
+    keys: KeyFiles,
+    now: u64,
+) -> Result<Site, String> {
+    let options = ServeOptions {
+        target,
+        binds: binds
+            .iter()
+            .map(|bind| bind.parse::<IpAddr>().unwrap())
+            .collect(),
+        port: None,
+        keys,
+    };
+    Site::prepare(&options, now)
+}
+
+fn build_cert(
+    publisher: &[u8; 32],
+    server: [u8; 32],
+    not_before: u64,
+    not_after: u64,
+    sans: &[DelegationSan<'_>],
+) -> Vec<u8> {
+    build_delegation(publisher, 7, not_before, not_after, server, sans).unwrap()
+}

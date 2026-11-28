@@ -16,17 +16,22 @@ path = "src/main.rs"
 [dependencies]
 nak-abi.workspace = true
 nak-ui.workspace = true
-ash.workspace = true
+nak-transport.workspace = true
 bytemuck.workspace = true
-ed25519-dalek.workspace = true
-image-webp.workspace = true
+bytes.workspace = true
 miniz_oxide.workspace = true
-png.workspace = true
 sha2.workspace = true
-skrifa.workspace = true
+quinn-proto.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+mio.workspace = true
+ash.workspace = true
 winit.workspace = true
+skrifa.workspace = true
 zeno.workspace = true
+png.workspace = true
 zune-jpeg.workspace = true
+image-webp.workspace = true
 
 [features]
 panic-probe = []
@@ -34,6 +39,7 @@ panic-probe = []
 [dev-dependencies]
 nak-pack.workspace = true
 nakd.workspace = true
+ed25519-dalek.workspace = true
 
 [build-dependencies]
 miniz_oxide.workspace = true

@@ -58,7 +58,7 @@ This builds `nak` and opens its built-in home page (`about:home`).
 cargo run --release -p nak-pack -- keygen dev.key
 ```
 
-You only need to generate `dev.key` once (keep it secret and out of version control). Its public key is your publisher identity across all apps you sign, and clients verify it on load and reload (or pin it in `nak://` URLs with `#<pubkey>`).
+You only need to generate `dev.key` once (keep it secret and out of version control). Its public key is your publisher identity across all apps you sign: clients verify publisher-signed delegation certificates for domain-bound servers and app signatures on load and reload, and URLs can pin it directly with `?nak-key=<pubkey>` (64 lowercase hex digits).
 
 ### 3. Build, pack, and open an example app
 
@@ -75,13 +75,13 @@ cargo run --release -p nak-host -- showcase.nak
 
 ### 4. Serve apps over `nak://` (optional)
 
-Start the local server `nakd` in the repository root to serve all packed `.nak` files:
+Start the local server `nakd` in the repository root to serve all packed `.nak` files in dev mode:
 
 ```bash
-cargo run --release -p nakd -- .
+cargo run --release -p nakd -- --key dev.key .
 ```
 
-Then open the served app from a second terminal (or paste the printed URL into the address bar):
+`nakd` prints the `nak://127.0.0.1:9000/...?nak-key=<pubkey>` URL for each served app. Open an app from a second terminal (or paste a printed URL into the address bar):
 
 ```bash
 cargo run --release -p nak-host -- nak://127.0.0.1:9000/showcase
@@ -106,11 +106,12 @@ cargo doc --no-deps -p nak-sdk -p nak-ui -p nak-abi --open
 | Path&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | What it is |
 | :--- | :--- |
 | [`nak-host`](./nak-host) | The native `nak` desktop client (sandbox, JIT/interpreter, layout engine, text rasterizer, Vulkan renderer, and shell UI). |
-| [`nakd`](./nakd) | Minimal server daemon that serves `.nak` apps over `nak://`. |
-| [`nak-pack`](./nak-pack) | CLI tool that generates signing keys and packages compiled apps into signed `.nak` files. |
+| [`nakd`](./nakd) | Minimal `nak/1` server daemon that serves signed `.nak` apps over QUIC and TLS 1.3 over TCP. |
+| [`nak-transport`](./nak-transport) | `#![forbid(unsafe_code)]` `nak/1` QUIC, TLS 1.3 delegation verifier, TCP credit mux, and connect racer. |
+| [`nak-pack`](./nak-pack) | CLI tool that generates signing keys, signs server delegations, and packages compiled apps into signed `.nak` files. |
 | [`nak-sdk`](./nak-sdk) | Rust SDK for building `.nak` apps (entrypoint macro, app state, and memory helpers). |
 | [`nak-ui`](./nak-ui) | Immediate-mode UI builder and widgets shared by apps and the client shell. |
-| [`nak-abi`](./nak-abi) | Shared binary format and wire protocol types between host and apps. |
+| [`nak-abi`](./nak-abi) | Shared binary format, `nak/1` wire contract, and delegation types between host, daemon, and apps. |
 | [`guests`](./guests) | Separate Cargo workspace of example apps (`hello`, `counter`, `form`, `animation`, `clock`, `keys`, `showcase`, `fluid`, `responsive`, `dashboard`, `doom`, and stress tests). |
 
 ## Compatibility

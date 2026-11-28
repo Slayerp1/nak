@@ -645,8 +645,8 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
         write_us_row(ui, "first byte", timings.first_byte_us);
         write_us_row(ui, "total", timings.total_us);
     }
-    if let Some(tx) = guest.calculate_tx_bytes()
-        && let Some(rx) = guest.calculate_rx_bytes()
+    if let Some(tx) = guest.tx_bytes()
+        && let Some(rx) = guest.rx_bytes()
     {
         write_row(ui, "TX / RX", format_args!("{tx} B / {rx} B"));
     }
@@ -807,11 +807,9 @@ mod tests {
 
     use super::*;
     use crate::glyphs::HostFonts;
-    use std::sync::mpsc;
-    use std::sync::{Arc, Mutex};
-
-    use crate::fetch::{LoadError, LoadTimings, RemoteAddress};
     use crate::layout::NodeRect;
+    use crate::net::test_support::build_idle_client;
+    use crate::net::{LoadError, LoadTimings, RemoteAddress, RemoteLoad};
     use crate::sandbox::test_support::{
         build_ranged_frame_image, build_static_frame_image, counted_loop_image,
     };
@@ -839,30 +837,34 @@ mod tests {
             first_byte_us: 8_000_000.0,
             total_us: 30_000_000.0,
         };
+        let slowest = RemoteLoad {
+            slug: "hello".to_owned(),
+            tx_bytes: 4096 + 40,
+            rx_bytes: 16 << 20,
+            timings: slowest,
+        };
         let guests = [
             (GuestAddress::File(PathBuf::from("guests/hello.nak")), None),
             (
-                remote(&format!("nak://127.0.0.1:65535/hello.nak#{key}")),
-                Some(slowest),
+                remote(&format!("nak://127.0.0.1:65535/hello?nak-key={key}")),
+                Some(slowest.clone()),
             ),
-            (remote("nak://127.0.0.1:65535/hello.nak"), Some(slowest)),
+            (remote("nak://127.0.0.1:65535/hello"), Some(slowest)),
         ];
-        let link = format!("nak://127.0.0.1:65535/hello.nak#{key}");
-        let (load_sender, _) = mpsc::channel();
-        let wake = Arc::new(Mutex::new(None));
-        let loading = View::open_remote(RemoteAddress::parse(&link).unwrap(), &load_sender, &wake);
+        let link = format!("nak://127.0.0.1:65535/hello?nak-key={key}");
+        let net = build_idle_client();
+        let loading = View::open_remote(RemoteAddress::parse(&link).unwrap(), &net);
         assert_tabs_fit(loading);
-        let mut failed =
-            View::open_remote(RemoteAddress::parse(&link).unwrap(), &load_sender, &wake);
+        let mut failed = View::open_remote(RemoteAddress::parse(&link).unwrap(), &net);
         failed.finish_load(Err(LoadError::Connect(
             "No connection could be made because the target machine actively refused it. (os error 10061)"
                 .to_owned(),
         )));
         assert_tabs_fit(failed);
-        for (address, load_timings) in guests {
+        for (address, remote_load) in guests {
             let image = counted_loop_image(1);
             let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-            let guest = View::new(address, image, instance, None, 12.3, load_timings);
+            let guest = View::new(address, image, instance, None, 12.3, remote_load);
             assert_tabs_fit(guest);
         }
         let root = UiElement {

@@ -1,0 +1,154 @@
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+
+use nak_abi::NakHeader;
+use nak_abi::wire::parse_catalog;
+use nak_pack::derive_pubkey;
+
+use super::*;
+use crate::test_support::{PUBLISHER_KEY, TempDir, build_image, build_symbols};
+
+#[test]
+fn the_catalog_of_a_folder_lists_the_root_app_first_and_the_slugs_in_order() {
+    let dir = TempDir::create("catalog");
+    let images = [
+        ("index", build_image(&PUBLISHER_KEY, Some("Home"))),
+        ("zeta", build_image(&PUBLISHER_KEY, None)),
+        ("alpha", build_image(&PUBLISHER_KEY, Some("Alpha"))),
+    ];
+    for (stem, image) in &images {
+        dir.write(&format!("{stem}.nak"), image);
+    }
+    let mut broken = build_image(&PUBLISHER_KEY, None);
+    broken[size_of::<NakHeader>()] ^= 1;
+    dir.write("broken.nak", &broken);
+    dir.write("Upper.nak", &images[1].1);
+    dir.write("notes.txt", &images[1].1);
+    let mut notices = Vec::new();
+    let catalog =
+        Catalog::load_folder(dir.path(), &derive_pubkey(&PUBLISHER_KEY), &mut notices).unwrap();
+
+    let view = parse_catalog(catalog.body()).unwrap();
+    let entries: Vec<_> = view.entries().collect();
+    let slugs: Vec<&str> = entries.iter().map(|entry| entry.slug).collect();
+    assert_eq!(slugs, ["", "alpha", "zeta"]);
+    assert_eq!(view.peers().count(), 0);
+    for (entry, stem) in entries.iter().zip(["index", "alpha", "zeta"]) {
+        let image = &images.iter().find(|(name, _)| *name == stem).unwrap().1;
+        let payload = &image[size_of::<NakHeader>()..size_of::<NakHeader>() + 4];
+        assert_eq!(
+            entry.payload_hash,
+            <[u8; 32]>::from(Sha256::digest(payload)),
+            "{stem}"
+        );
+        assert_eq!(entry.image_size() as usize, image.len(), "{stem}");
+    }
+    assert_eq!(entries[0].title, Some("Home"));
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.starts_with("Skipped broken.nak"))
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.starts_with("Skipped Upper.nak"))
+    );
+}
+
+#[test]
+fn a_path_opens_the_app_of_its_first_segment_then_the_root_app() {
+    let with_root = TempDir::create("route-root");
+    let without_root = TempDir::create("route-bare");
+    for dir in [&with_root, &without_root] {
+        dir.write("hello.nak", &build_image(&PUBLISHER_KEY, None));
+    }
+    with_root.write("index.nak", &build_image(&PUBLISHER_KEY, None));
+    let publisher = derive_pubkey(&PUBLISHER_KEY);
+    let load =
+        |dir: &TempDir| Catalog::load_folder(dir.path(), &publisher, &mut Vec::new()).unwrap();
+    let (rooted, bare) = (load(&with_root), load(&without_root));
+    let read = |catalog: &Catalog, path: &str| match catalog.route(path) {
+        Route::App(app) => format!("app {:?}", app.slug),
+        Route::Catalog => "catalog".to_owned(),
+        Route::NotFound => "not found".to_owned(),
+    };
+    for (path, with, without) in [
+        ("/hello", "app \"hello\"", "app \"hello\""),
+        ("/hello/page?x=1", "app \"hello\"", "app \"hello\""),
+        ("/hello?a=/b", "app \"hello\"", "app \"hello\""),
+        ("/hello.nak", "app \"\"", "not found"),
+        ("/hellofoo", "app \"\"", "not found"),
+        ("//hello", "app \"\"", "not found"),
+        ("/", "app \"\"", "catalog"),
+        ("/?hello", "app \"\"", "catalog"),
+    ] {
+        assert_eq!(read(&rooted, path), with, "{path} with index.nak");
+        assert_eq!(read(&bare, path), without, "{path} without index.nak");
+    }
+}
+
+#[test]
+fn a_symbol_table_of_another_build_stays_out_of_the_catalog() {
+    let dir = TempDir::create("symbols");
+    let image = build_image(&PUBLISHER_KEY, None);
+    dir.write("index.nak", &image);
+    dir.write("index.sym", &build_symbols(&image));
+    dir.write("stale.nak", &image);
+    dir.write(
+        "stale.sym",
+        &build_symbols(&build_image(&PUBLISHER_KEY, Some("Other"))),
+    );
+    let mut notices = Vec::new();
+    let catalog =
+        Catalog::load_folder(dir.path(), &derive_pubkey(&PUBLISHER_KEY), &mut notices).unwrap();
+    assert_eq!(
+        catalog.find_app(b"").unwrap().symbols.as_deref(),
+        Some(&build_symbols(&image)[..])
+    );
+    assert!(catalog.find_app(b"stale").unwrap().symbols.is_none());
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.starts_with("Skipped stale.sym")),
+        "{notices:?}"
+    );
+}
+
+#[test]
+fn a_device_name_of_windows_matches_on_its_stem_in_any_case() {
+    for name in [
+        "CON",
+        "con",
+        "CON ",
+        "con.txt",
+        "Con.tar.gz",
+        "AUX.",
+        "nul",
+        "CONIN$",
+        "conout$",
+        "COM1",
+        "lpt9",
+        "COM¹",
+        "lpt³",
+    ] {
+        assert!(is_windows_device_name(name), "{name}");
+    }
+    for name in ["CONSOLE", "COM0", "COM10", "LPT", "hello", "xcon", "COM¹¹"] {
+        assert!(!is_windows_device_name(name), "{name}");
+    }
+    for name in [
+        "CON.nak",
+        "com1.txt.nak",
+        ".nak",
+        "..nak",
+        "...nak",
+        "app..nak",
+        "app .nak",
+        "app:alt.nak",
+    ] {
+        assert!(read_single_file_stem(Path::new(name)).is_err(), "{name}");
+    }
+}

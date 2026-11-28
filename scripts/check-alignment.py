@@ -91,12 +91,11 @@ def check_struct(path, lines, start, end, body, fix, problems):
         if skipped:
             problems.append(f"{path}:{start + 1}: {len(fields)} fields, #[rustfmt::skip] is only for {MIN_FIELDS} or more: {name}")
         return 0
-    width = max(len(match.group(2)) for _, match in fields)
-    aligned = {}
-    for line_index, match in fields:
-        comment = match.group(4) or ""
-        aligned[line_index] = f"{match.group(1)}{match.group(2).ljust(width)} : {match.group(3)},{comment}"
-    misaligned = any(lines[i] != text for i, text in aligned.items())
+    one_column = align_fields(fields, lambda match: "")
+    aligned = align_fields(fields, parse_visibility)
+    # A struct that mixes visibilities aligns each visibility in a separate column, and one column for all fields stays
+    # valid too
+    misaligned = all(any(lines[i] != text for i, text in layout.items()) for layout in (one_column, aligned))
     if skipped and not misaligned:
         return 0
     problems.append(f"{path}:{start + 1}: {'columns not aligned' if skipped else 'needs #[rustfmt::skip] and aligned columns'}: {name}")
@@ -115,6 +114,24 @@ def check_struct(path, lines, start, end, body, fix, problems):
         first_attribute += 1
     lines.insert(first_attribute, f"{indent}{SKIP_ATTRIBUTE}")
     return 1
+
+
+def parse_visibility(match):
+    name = match.group(2)
+    return name.split()[0] if name.startswith("pub") else ""
+
+
+def align_fields(fields, group_of):
+    widths = {}
+    for _, match in fields:
+        group = group_of(match)
+        widths[group] = max(widths.get(group, 0), len(match.group(2)))
+    aligned = {}
+    for line_index, match in fields:
+        comment = match.group(4) or ""
+        width = widths[group_of(match)]
+        aligned[line_index] = f"{match.group(1)}{match.group(2).ljust(width)} : {match.group(3)},{comment}"
+    return aligned
 
 
 def check_table(path, lines, start, problems):

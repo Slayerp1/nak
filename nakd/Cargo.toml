@@ -22,6 +22,9 @@ rustls-pki-types.workspace = true
 mio.workspace = true
 socket2.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 ed25519-dalek.workspace = true
 

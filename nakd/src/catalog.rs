@@ -188,7 +188,7 @@ struct LoadedApp {
 
 /// Matches Windows reserved device names on the prefix before the first `.` after trimming trailing spaces and dots
 /// (matching Go `filepath.IsLocal` and CPython `ntpath.isreserved`).
-fn is_windows_device_name(name: &str) -> bool {
+pub(crate) fn is_windows_device_name(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()

@@ -7,6 +7,7 @@ mod core;
 mod io_loop;
 mod limits;
 mod startup;
+mod static_files;
 
 #[cfg(test)]
 mod test_support;

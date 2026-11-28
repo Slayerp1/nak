@@ -12,6 +12,7 @@ use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex, generate_key}
 use nak_transport::{DelegationCheckError, verify_delegation};
 
 use crate::catalog::{Catalog, read_single_file_stem};
+use crate::static_files::StaticDir;
 
 const CLOCK_SKEW_SECS: u64 = 5 * 60;
 pub(crate) const SECS_PER_DAY: u64 = 86_400;
@@ -84,6 +85,7 @@ pub enum KeyFiles {
 #[rustfmt::skip]
 pub struct Site {
     pub(crate) catalog      : Arc<Catalog>,
+    pub(crate) static_dir   : Arc<StaticDir>,
     pub(crate) cert_der     : Vec<u8>,
     pub(crate) server_seed  : [u8; KEY_SIZE],
     pub(crate) not_after    : u64,
@@ -118,6 +120,14 @@ impl Site {
             let stem = read_single_file_stem(target)?;
             target.with_file_name(stem)
         };
+        let abs_files_dir = std::path::absolute(&files_dir)
+            .map_err(|error| format!("cannot resolve {}: {error}", files_dir.display()))?;
+        let secret_key_path = match &options.keys {
+            KeyFiles::Publisher(key_path) => key_path,
+            KeyFiles::Delegation { server_key, .. } => server_key,
+        };
+        let abs_secret_key = std::path::absolute(secret_key_path)
+            .map_err(|error| format!("cannot resolve {}: {error}", secret_key_path.display()))?;
         let mut notices = Vec::new();
         let (cert_der, server_seed) = match &options.keys {
             KeyFiles::Publisher(key_path) => {
@@ -197,8 +207,10 @@ impl Site {
         } else {
             Catalog::load_file(target, &publisher, &mut notices)?
         };
+        let static_dir = Arc::new(StaticDir::new(abs_files_dir, abs_secret_key));
         Ok(Self {
             catalog: Arc::new(catalog),
+            static_dir,
             cert_der,
             server_seed,
             not_after,

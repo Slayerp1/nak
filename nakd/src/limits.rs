@@ -1,4 +1,4 @@
-//! Shared cross-worker connection, per-IP, and memory admission limits with periodic log aggregation.
+//! Shared cross-worker connection, per-IP, open-file, and memory admission limits with periodic log aggregation.
 //! Unvalidated peer addresses stay outside the per-IP table until a token or completed handshake proves ownership.
 
 use std::collections::HashMap;
@@ -15,6 +15,7 @@ use crate::startup::{
 };
 
 pub(crate) const RETRY_THRESHOLD: usize = 128;
+pub(crate) const MAX_OPEN_STATIC_FILES: usize = 1024;
 pub(crate) const HANDSHAKE_WINDOW: Duration = Duration::from_secs(10);
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -92,7 +93,9 @@ pub(crate) struct SharedLimits {
     memory_used        : AtomicUsize,
     active_connections : AtomicUsize,
     half_open_quic     : AtomicUsize,
+    open_files         : AtomicUsize,
     has_memory_waiters : AtomicBool,
+    has_file_waiters   : AtomicBool,
     summary_armed      : AtomicBool,
     rejections         : [AtomicU64; REJECTION_COUNT],
     wakers             : OnceLock<Vec<Arc<Waker>>>,
@@ -114,7 +117,9 @@ impl SharedLimits {
             memory_used: AtomicUsize::new(0),
             active_connections: AtomicUsize::new(0),
             half_open_quic: AtomicUsize::new(0),
+            open_files: AtomicUsize::new(0),
             has_memory_waiters: AtomicBool::new(false),
+            has_file_waiters: AtomicBool::new(false),
             summary_armed: AtomicBool::new(false),
             rejections: std::array::from_fn(|_| AtomicU64::new(0)),
             wakers: OnceLock::new(),
@@ -148,6 +153,24 @@ impl SharedLimits {
         }
         self.has_memory_waiters.store(true, Ordering::SeqCst);
         self.memory_used.load(Ordering::SeqCst) >= self.limits.max_memory_bytes
+    }
+
+    /// Reserves one open static file slot under both the global memory gate and `MAX_OPEN_STATIC_FILES`.
+    pub(crate) fn try_acquire_file(self: &Arc<Self>) -> Option<OpenFileGuard> {
+        if self.should_pause_for_memory() {
+            return None;
+        }
+        if try_increment_bounded(&self.open_files, MAX_OPEN_STATIC_FILES) {
+            return Some(OpenFileGuard(self.clone()));
+        }
+        // @INVARIANT `SeqCst` retry preserves StoreLoad ordering on ARM64 after arming `has_file_waiters`
+        self.has_file_waiters.store(true, Ordering::SeqCst);
+        self.open_files
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                (current < MAX_OPEN_STATIC_FILES).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| OpenFileGuard(self.clone()))
     }
 
     pub(crate) fn admit_quic(
@@ -288,6 +311,11 @@ impl SharedLimits {
     #[cfg(test)]
     pub(crate) fn half_open_quic(&self) -> usize {
         self.half_open_quic.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_files(&self) -> usize {
+        self.open_files.load(Ordering::SeqCst)
     }
 
     fn has_pending_rejections(&self) -> bool {
@@ -462,6 +490,19 @@ impl Drop for PeerGuard {
         self.shared
             .active_connections
             .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct OpenFileGuard(Arc<SharedLimits>);
+
+impl Drop for OpenFileGuard {
+    fn drop(&mut self) {
+        self.0.open_files.fetch_sub(1, Ordering::SeqCst);
+        if self.0.has_file_waiters.load(Ordering::SeqCst)
+            && self.0.has_file_waiters.swap(false, Ordering::SeqCst)
+        {
+            self.0.wake_all_workers();
+        }
     }
 }
 

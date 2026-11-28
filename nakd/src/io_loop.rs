@@ -5,10 +5,10 @@ use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read};
 use std::net::{IpAddr, SocketAddr};
-#[cfg(target_os = "linux")]
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,7 @@ use nak_transport::{
 use crate::core::{ServerConfigs, ServerCore, TcpId, TcpState};
 use crate::limits::SharedLimits;
 use crate::startup::Site;
+use crate::static_files::{DiskCompletion, DiskRequest, StaticDir};
 
 const WAKER: Token = Token(0);
 const FIRST_UDP: usize = 1;
@@ -35,18 +36,22 @@ const BIND_ATTEMPTS: usize = 64;
 const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
 const TCP_READ_BUDGET: usize = TCP_READ_BUFFER_SIZE;
 const UDP_RECV_BATCH_BUDGET: usize = 64;
+const MIN_DISK_THREADS: usize = 2;
+const MAX_DISK_THREADS: usize = 4;
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 const LOG_PREFIX: &str = "[nakd]";
 
+#[rustfmt::skip]
 pub struct Server {
-    port: u16,
-    stop: Arc<AtomicBool>,
-    shared: Arc<SharedLimits>,
-    threads: Vec<JoinHandle<io::Result<()>>>,
+    port      : u16,
+    stop      : Arc<AtomicBool>,
+    shared    : Arc<SharedLimits>,
+    disk_pool : Arc<DiskPool>,
+    threads   : Vec<JoinHandle<io::Result<()>>>,
 }
 
 impl Server {
-    /// Binds TCP and UDP sockets on every address in `site` and spawns the I/O worker threads.
+    /// Binds TCP and UDP sockets on every address in `site` and spawns the I/O and disk-read worker threads.
     /// When `site.port` is `0`, worker `0` binds TCP first to pick an ephemeral port shared across all workers and UDP.
     pub fn start(site: &Site) -> Result<Self, String> {
         let configs = ServerConfigs::build(site, Arc::new(SystemClock))?;
@@ -59,6 +64,7 @@ impl Server {
                 ),
                 _ => format!("cannot bind port {}: {error}", site.port),
             })?;
+        let disk_pool = DiskPool::start(configs.static_dir.clone())?;
         let stop = Arc::new(AtomicBool::new(false));
         let mut wakers = Vec::with_capacity(worker_sockets.len());
         let mut loops = Vec::with_capacity(worker_sockets.len());
@@ -67,8 +73,16 @@ impl Server {
             let waker =
                 Arc::new(Waker::new(poll.registry(), WAKER).map_err(|error| error.to_string())?);
             let core = ServerCore::new(site.catalog.clone(), &configs);
-            let io_loop = IoLoop::new(poll, sockets, core, stop.clone(), index == 0)
-                .map_err(|error| error.to_string())?;
+            let io_loop = IoLoop::new(
+                poll,
+                waker.clone(),
+                disk_pool.clone(),
+                sockets,
+                core,
+                stop.clone(),
+                index == 0,
+            )
+            .map_err(|error| error.to_string())?;
             wakers.push(waker);
             loops.push(io_loop);
         }
@@ -96,6 +110,7 @@ impl Server {
                     for handle in threads {
                         let _ = handle.join();
                     }
+                    disk_pool.shut_down();
                     return Err(format!("failed to spawn I/O thread: {error}"));
                 }
             }
@@ -104,6 +119,7 @@ impl Server {
             port,
             stop,
             shared: configs.shared,
+            disk_pool,
             threads,
         })
     }
@@ -119,6 +135,7 @@ impl Server {
                 first_error.get_or_insert(error);
             }
         }
+        self.disk_pool.shut_down();
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -132,6 +149,116 @@ impl Drop for Server {
         self.shared.wake_all_workers();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
+        }
+        self.disk_pool.shut_down();
+    }
+}
+
+struct DiskJob {
+    request: DiskRequest,
+    reply_tx: Sender<DiskCompletion>,
+    waker: Arc<Waker>,
+}
+
+struct DiskQueue {
+    jobs: VecDeque<DiskJob>,
+    stop: bool,
+}
+
+struct DiskPool {
+    queue: Arc<(Mutex<DiskQueue>, Condvar)>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl DiskPool {
+    fn start(static_dir: Arc<StaticDir>) -> Result<Arc<Self>, String> {
+        let count = thread::available_parallelism()
+            .map_or(MIN_DISK_THREADS, NonZeroUsize::get)
+            .clamp(MIN_DISK_THREADS, MAX_DISK_THREADS);
+        let queue = Arc::new((
+            Mutex::new(DiskQueue {
+                jobs: VecDeque::new(),
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let mut threads = Vec::with_capacity(count);
+        for index in 0..count {
+            let worker_queue = queue.clone();
+            let dir = static_dir.clone();
+            match thread::Builder::new()
+                .name(format!("nakd-disk-{index}"))
+                .spawn(move || run_disk_worker(worker_queue, dir))
+            {
+                Ok(handle) => threads.push(handle),
+                Err(error) => {
+                    {
+                        let (lock, cvar) = &*queue;
+                        lock.lock().expect("disk queue poisoned").stop = true;
+                        cvar.notify_all();
+                    }
+                    for handle in threads {
+                        let _ = handle.join();
+                    }
+                    return Err(format!("failed to spawn disk worker thread: {error}"));
+                }
+            }
+        }
+        Ok(Arc::new(Self {
+            queue,
+            threads: Mutex::new(threads),
+        }))
+    }
+
+    fn submit(&self, job: DiskJob) {
+        let (lock, cvar) = &*self.queue;
+        let mut guard = lock.lock().expect("disk queue poisoned");
+        if guard.stop {
+            return;
+        }
+        guard.jobs.push_back(job);
+        cvar.notify_one();
+    }
+
+    fn shut_down(&self) {
+        {
+            let (lock, cvar) = &*self.queue;
+            let mut guard = lock.lock().expect("disk queue poisoned");
+            guard.stop = true;
+            guard.jobs.clear();
+            cvar.notify_all();
+        }
+        let mut threads = self.threads.lock().expect("disk threads poisoned");
+        for handle in threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for DiskPool {
+    fn drop(&mut self) {
+        self.shut_down();
+    }
+}
+
+fn run_disk_worker(queue: Arc<(Mutex<DiskQueue>, Condvar)>, static_dir: Arc<StaticDir>) {
+    let (lock, cvar) = &*queue;
+    loop {
+        let job = {
+            let mut guard = lock.lock().expect("disk queue poisoned");
+            while guard.jobs.is_empty() && !guard.stop {
+                guard = cvar.wait(guard).expect("disk queue poisoned");
+            }
+            if guard.stop {
+                return;
+            }
+            guard.jobs.pop_front()
+        };
+        if let Some(job) = job {
+            let completion = job.request.execute(&static_dir);
+            if job.reply_tx.send(completion).is_ok() {
+                let _ = job.waker.wake();
+            }
         }
     }
 }
@@ -164,6 +291,10 @@ struct TcpLink {
 #[rustfmt::skip]
 struct IoLoop {
     poll                : Poll,
+    waker               : Arc<Waker>,
+    disk_pool           : Arc<DiskPool>,
+    disk_tx             : Sender<DiskCompletion>,
+    disk_rx             : Receiver<DiskCompletion>,
     udp                 : Vec<UdpPort>,
     udp_queued          : Vec<bool>,
     ready_udp           : VecDeque<usize>,
@@ -183,11 +314,14 @@ struct IoLoop {
 impl IoLoop {
     fn new(
         poll: Poll,
+        waker: Arc<Waker>,
+        disk_pool: Arc<DiskPool>,
         sockets: Sockets,
         core: ServerCore,
         stop: Arc<AtomicBool>,
         is_primary: bool,
     ) -> io::Result<Self> {
+        let (disk_tx, disk_rx) = mpsc::channel();
         let mut udp = Vec::new();
         for (index, socket) in sockets.udp.into_iter().enumerate() {
             udp.push(UdpPort::new(
@@ -208,6 +342,10 @@ impl IoLoop {
         }
         Ok(Self {
             poll,
+            waker,
+            disk_pool,
+            disk_tx,
+            disk_rx,
             udp,
             udp_queued: vec![false; udp_count],
             ready_udp: VecDeque::new(),
@@ -265,6 +403,7 @@ impl IoLoop {
         self.drain_udp_reads(now);
         self.drain_reads_with(now, read_budget);
         self.core.handle_timeout(now);
+        self.drain_disk_completions(now);
         if self.is_primary
             && let Some(now_secs) = SystemClock.unix_secs()
         {
@@ -272,8 +411,27 @@ impl IoLoop {
                 println!("{LOG_PREFIX} {line}");
             }
         }
-        self.flush_udp(now);
         self.flush_links(now);
+        self.flush_udp(now);
+        // @INVARIANT Submit disk jobs after `flush_links` and `flush_udp` so `ReadChunk` requests queued inside
+        // `poll_tcp_bytes` leave in the same turn without waiting for another socket event
+        self.submit_disk_requests();
+    }
+
+    fn drain_disk_completions(&mut self, now: Instant) {
+        while let Ok(completion) = self.disk_rx.try_recv() {
+            self.core.handle_disk_completion(completion, now);
+        }
+    }
+
+    fn submit_disk_requests(&mut self) {
+        while let Some(request) = self.core.poll_disk_request() {
+            self.disk_pool.submit(DiskJob {
+                request,
+                reply_tx: self.disk_tx.clone(),
+                waker: self.waker.clone(),
+            });
+        }
     }
 
     fn next_deadline(&self, now: Instant) -> Option<Instant> {

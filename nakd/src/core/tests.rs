@@ -722,13 +722,14 @@ fn handle_timeout_floors_untransmitted_pto_deadlines_and_skips_reused_quic_handl
 
 #[rustfmt::skip]
 struct Harness {
-    _dir    : TempDir,
-    _keys   : TempDir,
-    configs : ServerConfigs,
-    core    : ServerCore,
-    catalog : Arc<Catalog>,
-    index   : Vec<u8>,
-    now     : Instant,
+    dir       : TempDir,
+    _keys     : TempDir,
+    configs   : ServerConfigs,
+    core      : ServerCore,
+    catalog   : Arc<Catalog>,
+    index     : Vec<u8>,
+    now       : Instant,
+    hold_disk : bool,
 }
 
 impl Harness {
@@ -754,19 +755,37 @@ impl Harness {
             keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
             limits,
         };
+        Self::from_options(dir, keys, &options, index)
+    }
+
+    fn from_options(dir: TempDir, keys: TempDir, options: &ServeOptions, index: Vec<u8>) -> Self {
         let now_secs = SystemClock.unix_secs().unwrap();
-        let site = Site::prepare(&options, now_secs).unwrap();
+        let site = Site::prepare(options, now_secs).unwrap();
         let configs = ServerConfigs::build(&site, Arc::new(SystemClock)).unwrap();
         let core = ServerCore::new(site.catalog.clone(), &configs);
         Self {
-            _dir: dir,
+            dir,
             _keys: keys,
             configs,
             catalog: site.catalog.clone(),
             core,
             index,
             now: Instant::now(),
+            hold_disk: false,
         }
+    }
+
+    fn drain_disk(&mut self) -> bool {
+        if self.hold_disk {
+            return false;
+        }
+        let mut ran = false;
+        while let Some(request) = self.core.poll_disk_request() {
+            let completion = request.execute(&self.configs.static_dir);
+            self.core.handle_disk_completion(completion, self.now);
+            ran = true;
+        }
+        ran
     }
 
     fn ask(&mut self, transport: Transport, request: &[u8]) -> Reply {
@@ -848,6 +867,9 @@ impl Harness {
                         client.connection.handle_event(reply);
                     }
                 }
+            }
+            if self.drain_disk() {
+                has_moved = true;
             }
             while let Some(transmit) = self.core.poll_transmit(now, 1, &mut buffer) {
                 let datagram = BytesMut::from(&buffer[..transmit.size]);
@@ -935,7 +957,8 @@ impl Harness {
         let mut to_server = Vec::new();
         client.link.write_tls(&mut scratch, &mut to_server).unwrap();
         self.core.handle_tcp_bytes(client.id, &to_server, self.now);
-        !to_server.is_empty()
+        let ran_disk = self.drain_disk();
+        !to_server.is_empty() || ran_disk
     }
 
     fn pump_tcp(&mut self, client: &mut TcpClient) -> Vec<MuxEvent> {
@@ -946,6 +969,7 @@ impl Harness {
             let state = self
                 .core
                 .poll_tcp_bytes(client.id, &mut to_client, self.now);
+            let ran_disk = self.drain_disk();
             if !to_client.is_empty()
                 && client
                     .link
@@ -957,7 +981,7 @@ impl Harness {
             if state == TcpState::Closed {
                 client.is_closed = true;
             }
-            if (!has_sent && to_client.is_empty()) || client.is_closed {
+            if (!has_sent && to_client.is_empty() && !ran_disk) || client.is_closed {
                 return events;
             }
         }
@@ -1081,6 +1105,186 @@ fn build_gateway_error(code: u32) -> Vec<u8> {
     }
     .to_le_bytes()
     .to_vec()
+}
+
+fn build_unary_ok(body: &[u8]) -> Vec<u8> {
+    let header = ResponseHeader {
+        outcome: OUTCOME_OK,
+        reserved: 0,
+        content_type: CONTENT_BYTES,
+        code: 0,
+        body_len_hint: body.len() as u32,
+    };
+    [&header.to_le_bytes()[..], body].concat()
+}
+
+#[test]
+fn static_dir_serves_multi_chunk_empty_early_data_and_single_file_assets_while_isolating_roots() {
+    let banner: Vec<u8> = (0..(200 * 1024)).map(|i| (i * 7 + 3) as u8).collect();
+    let clip: Vec<u8> = (0..(150 * 1024)).map(|i| (i * 11 + 5) as u8).collect();
+
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut harness = Harness::new();
+        std::fs::create_dir_all(harness.dir.path().join("media")).unwrap();
+        std::fs::write(harness.dir.path().join("media/banner.bin"), &banner).unwrap();
+        std::fs::write(harness.dir.path().join("empty.bin"), b"").unwrap();
+        std::fs::create_dir_all(harness.dir.path().join("hello/data")).unwrap();
+        std::fs::write(harness.dir.path().join("hello/data/clip.bin"), &clip).unwrap();
+
+        // Multi-chunk root asset and query string containing colon and slash
+        assert_eq!(
+            harness.ask(
+                transport,
+                &build_request(
+                    WIRE_OP_QUERY,
+                    b"",
+                    b"/media/banner.bin?u=nak://host:443/a/b",
+                    b"",
+                    0
+                ),
+            ),
+            Reply::Bytes(build_unary_ok(&banner)),
+            "{transport:?} root multi-chunk"
+        );
+
+        // App-scoped asset under <dir>/hello/ isolated from root-only <dir>/media/
+        assert_eq!(
+            harness.ask(
+                transport,
+                &build_request(WIRE_OP_QUERY, b"hello", b"/data/clip.bin", b"", 0),
+            ),
+            Reply::Bytes(build_unary_ok(&clip)),
+            "{transport:?} slug multi-chunk"
+        );
+        assert_eq!(
+            harness.ask(
+                transport,
+                &build_request(WIRE_OP_QUERY, b"hello", b"/media/banner.bin", b"", 0),
+            ),
+            Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND)),
+            "{transport:?} slug cannot read parent root asset"
+        );
+
+        // Empty 0 B file and percent-encoded segments stay literal without decoding '..'
+        assert_eq!(
+            harness.ask(
+                transport,
+                &build_request(WIRE_OP_QUERY, b"", b"/empty.bin", b"", 0),
+            ),
+            Reply::Bytes(build_unary_ok(b"")),
+            "{transport:?} empty file"
+        );
+        assert_eq!(
+            harness.ask(
+                transport,
+                &build_request(WIRE_OP_QUERY, b"hello", b"/%2e%2e/empty.bin", b"", 0),
+            ),
+            Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND)),
+            "{transport:?} percent-encoded traversal stays literal"
+        );
+        assert_eq!(harness.core.shared().open_files(), 0);
+    }
+
+    // 0-RTT early-data QUERY and unread request body stopped with ERR_BODY_IGNORED
+    let mut harness = Harness::new();
+    harness.dir.write("asset.txt", b"early-static-payload");
+    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let mut warm = harness.connect_quic(config.clone());
+    let query_with_body = build_request(WIRE_OP_QUERY, b"", b"/asset.txt", b"", 500);
+    let body_stream = warm.write(&[query_with_body, b"ignored".to_vec()].concat(), false);
+    harness.pump_quic(&mut warm);
+    let mut saw_stop = false;
+    while let Some(event) = warm.connection.poll() {
+        if let Event::Stream(StreamEvent::Stopped { error_code, .. }) = event {
+            saw_stop = error_code == VarInt::from_u32(ERR_BODY_IGNORED);
+        }
+    }
+    assert!(saw_stop);
+    assert_eq!(
+        warm.read(body_stream),
+        Reply::Bytes(build_unary_ok(b"early-static-payload"))
+    );
+
+    let mut resumed = harness.start_quic(config);
+    assert!(resumed.connection.has_0rtt());
+    let early_stream = resumed.write(
+        &build_request(WIRE_OP_QUERY, b"", b"/asset.txt", b"", 0),
+        true,
+    );
+    harness.pump_quic(&mut resumed);
+    assert!(resumed.connection.accepted_0rtt());
+    assert_eq!(
+        resumed.read(early_stream),
+        Reply::Bytes(build_unary_ok(b"early-static-payload"))
+    );
+
+    // Folder without index.nak keeps <dir>/ unmounted while serving <dir>/hello/
+    let bare_dir = TempDir::create("bare-static");
+    bare_dir.write("hello.nak", &build_image(&PUBLISHER_KEY, None));
+    bare_dir.write("unmounted.txt", b"should stay hidden");
+    std::fs::create_dir_all(bare_dir.path().join("hello")).unwrap();
+    std::fs::write(bare_dir.path().join("hello/ok.txt"), b"mounted").unwrap();
+    let bare_keys = TempDir::create("bare-keys");
+    let bare_opts = ServeOptions {
+        target: bare_dir.path().to_owned(),
+        binds: vec![SERVER.ip()],
+        port: Some(SERVER.port()),
+        keys: KeyFiles::Publisher(bare_keys.write("publisher.key", &PUBLISHER_KEY)),
+        limits: ServerLimits::default(),
+    };
+    let mut bare = Harness::from_options(bare_dir, bare_keys, &bare_opts, vec![]);
+    assert_eq!(
+        bare.ask(
+            Transport::Quic,
+            &build_request(WIRE_OP_QUERY, b"", b"/unmounted.txt", b"", 0),
+        ),
+        Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND))
+    );
+    assert_eq!(
+        bare.ask(
+            Transport::Quic,
+            &build_request(WIRE_OP_QUERY, b"hello", b"/ok.txt", b"", 0),
+        ),
+        Reply::Bytes(build_unary_ok(b"mounted"))
+    );
+
+    // Single-file mode nakd ./site.nak keeps sibling parent files private before and after ./site/ creation
+    let single_parent = TempDir::create("single-file-parent");
+    let site_nak = single_parent.write("site.nak", &build_image(&PUBLISHER_KEY, None));
+    single_parent.write("sibling_secret.txt", b"parent folder stays private");
+    let single_keys = TempDir::create("single-keys");
+    let key_file = single_keys.write("pub.key", &PUBLISHER_KEY);
+    let single_opts = ServeOptions {
+        target: site_nak,
+        binds: vec![SERVER.ip()],
+        port: Some(SERVER.port()),
+        keys: KeyFiles::Publisher(key_file),
+        limits: ServerLimits::default(),
+    };
+    let mut single = Harness::from_options(single_parent, single_keys, &single_opts, vec![]);
+    assert_eq!(
+        single.ask(
+            Transport::Tcp,
+            &build_request(WIRE_OP_QUERY, b"", b"/sibling_secret.txt", b"", 0),
+        ),
+        Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND))
+    );
+    std::fs::create_dir_all(single.dir.path().join("site")).unwrap();
+    std::fs::write(single.dir.path().join("site/photo.bin"), b"from-stem-dir").unwrap();
+    assert_eq!(
+        single.ask(
+            Transport::Tcp,
+            &build_request(WIRE_OP_QUERY, b"", b"/sibling_secret.txt", b"", 0),
+        ),
+        Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND))
+    );
+    assert_eq!(
+        single.ask(
+            Transport::Tcp,
+            &build_request(WIRE_OP_QUERY, b"", b"/photo.bin", b"", 0),
+        ),
+        Reply::Bytes(build_unary_ok(b"from-stem-dir"))
+    );
 }
 
 mod hostile;

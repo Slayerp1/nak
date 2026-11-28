@@ -1,0 +1,319 @@
+//! Static asset resolver and sans-IO chunked file reader for `StaticDir` `QUERY` requests.
+//! Enforces canonical containment inside each app's asset root and reads regular files off `mio` threads.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
+
+use bytes::Bytes;
+use quinn_proto::{ConnectionHandle, StreamId};
+
+use nak_abi::wire::MAX_SQE_RECV_LEN;
+
+use crate::catalog::is_windows_device_name;
+use crate::core::TcpId;
+use crate::limits::OpenFileGuard;
+
+pub(crate) const STATIC_CHUNK_SIZE: usize = 64 * 1024;
+const FORBIDDEN_SUFFIXES: [&[u8]; 4] = [b".key", b".pem", b".nak", b".sym"];
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StaticOpenError {
+    NotFound,
+    Oversized,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DiskTarget {
+    Quic {
+        handle: ConnectionHandle,
+        generation: u64,
+        stream_id: StreamId,
+    },
+    Tcp {
+        id: TcpId,
+        stream_id: u32,
+    },
+}
+
+pub(crate) struct OpenedStatic {
+    pub(crate) total_len: u32,
+    pub(crate) first_chunk: Bytes,
+    pub(crate) reader: Option<StaticReader>,
+}
+
+pub(crate) struct StaticReader {
+    file: File,
+    remaining: usize,
+    _guard: OpenFileGuard,
+}
+
+impl StaticReader {
+    pub(crate) fn read_next_chunk(mut self) -> Result<(Bytes, Option<Self>), ()> {
+        let target = self.remaining.min(STATIC_CHUNK_SIZE);
+        let chunk = read_full_chunk(&mut self.file, target).map_err(|_| ())?;
+        if chunk.len() < target {
+            return Err(());
+        }
+        self.remaining -= chunk.len();
+        let next = (self.remaining > 0).then_some(self);
+        Ok((chunk, next))
+    }
+}
+
+pub(crate) enum DiskRequest {
+    Open {
+        target: DiskTarget,
+        slug: Box<str>,
+        route: Box<str>,
+        guard: OpenFileGuard,
+    },
+    ReadChunk {
+        target: DiskTarget,
+        reader: StaticReader,
+    },
+}
+
+impl DiskRequest {
+    pub(crate) fn execute(self, static_dir: &StaticDir) -> DiskCompletion {
+        match self {
+            Self::Open {
+                target,
+                slug,
+                route,
+                guard,
+            } => DiskCompletion {
+                target,
+                outcome: DiskOutcome::Opened(static_dir.open_and_read_first(&slug, &route, guard)),
+            },
+            Self::ReadChunk { target, reader } => DiskCompletion {
+                target,
+                outcome: DiskOutcome::Chunk(reader.read_next_chunk()),
+            },
+        }
+    }
+}
+
+pub(crate) struct DiskCompletion {
+    pub(crate) target: DiskTarget,
+    pub(crate) outcome: DiskOutcome,
+}
+
+pub(crate) enum DiskOutcome {
+    Opened(Result<OpenedStatic, StaticOpenError>),
+    Chunk(Result<(Bytes, Option<StaticReader>), ()>),
+}
+
+pub(crate) struct StaticDir {
+    files_dir: PathBuf,
+    excluded_key: PathBuf,
+    startup_canon_key: Option<PathBuf>,
+    #[cfg(unix)]
+    startup_key_inode: Option<(u64, u64)>,
+}
+
+impl StaticDir {
+    pub(crate) fn new(files_dir: PathBuf, excluded_key: PathBuf) -> Self {
+        let startup_canon_key = fs::canonicalize(&excluded_key).ok();
+        #[cfg(unix)]
+        let startup_key_inode = fs::metadata(&excluded_key)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()));
+        Self {
+            files_dir,
+            excluded_key,
+            startup_canon_key,
+            #[cfg(unix)]
+            startup_key_inode,
+        }
+    }
+
+    pub(crate) fn open_and_read_first(
+        &self,
+        slug: &str,
+        route: &str,
+        guard: OpenFileGuard,
+    ) -> Result<OpenedStatic, StaticOpenError> {
+        let raw_path = route.split_once('?').map_or(route, |(path, _)| path);
+        let rel_sub = validate_raw_relative_path(raw_path)?;
+        let app_root = if slug.is_empty() {
+            self.files_dir.clone()
+        } else {
+            self.files_dir.join(slug)
+        };
+        let candidate = app_root.join(&rel_sub);
+
+        // Layer 2 resolves 8.3 short names, case, trailing Win32 characters, and symlinks
+        let canon_base =
+            fs::canonicalize(&self.files_dir).map_err(|_| StaticOpenError::NotFound)?;
+        let canon_file = fs::canonicalize(&candidate).map_err(|_| StaticOpenError::NotFound)?;
+
+        // @SECURITY Layer 3 checks containment against `canon_base` first so `<dir>/<slug>` symlinks cannot escape
+        // `<dir>` or target hidden dotdirs inside `<dir>`
+        validate_canonical_relative(&canon_file, &canon_base)?;
+        if !slug.is_empty() {
+            let canon_slug = fs::canonicalize(&app_root).map_err(|_| StaticOpenError::NotFound)?;
+            validate_canonical_relative(&canon_file, &canon_slug)?;
+        }
+
+        let file_name = canon_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(StaticOpenError::NotFound)?;
+        if has_forbidden_suffix(file_name.as_bytes()) {
+            return Err(StaticOpenError::NotFound);
+        }
+        if self.startup_canon_key.as_deref() == Some(canon_file.as_path())
+            || fs::canonicalize(&self.excluded_key).is_ok_and(|canon_key| canon_key == canon_file)
+        {
+            return Err(StaticOpenError::NotFound);
+        }
+
+        // @SECURITY Layer 4 verifies a regular file via `symlink_metadata` before non-blocking open and re-checks the fd
+        let pre_meta = fs::symlink_metadata(&canon_file).map_err(|_| StaticOpenError::NotFound)?;
+        if !pre_meta.file_type().is_file() {
+            return Err(StaticOpenError::NotFound);
+        }
+        let mut file =
+            open_nonblocking_regular(&canon_file).map_err(|_| StaticOpenError::NotFound)?;
+        let post_meta = file.metadata().map_err(|_| StaticOpenError::NotFound)?;
+        if !post_meta.file_type().is_file() {
+            return Err(StaticOpenError::NotFound);
+        }
+        #[cfg(unix)]
+        {
+            let file_id = (post_meta.dev(), post_meta.ino());
+            if (pre_meta.dev(), pre_meta.ino()) != file_id || self.is_excluded_inode(file_id) {
+                return Err(StaticOpenError::NotFound);
+            }
+        }
+
+        let total_len = post_meta.len();
+        if total_len > u64::from(MAX_SQE_RECV_LEN) {
+            return Err(StaticOpenError::Oversized);
+        }
+
+        let total_usize = total_len as usize;
+        let first_target = total_usize.min(STATIC_CHUNK_SIZE);
+        let first_chunk =
+            read_full_chunk(&mut file, first_target).map_err(|_| StaticOpenError::NotFound)?;
+        if first_chunk.len() < first_target {
+            return Ok(OpenedStatic {
+                total_len: first_chunk.len() as u32,
+                first_chunk,
+                reader: None,
+            });
+        }
+        let remaining = total_usize - first_chunk.len();
+        let reader = (remaining > 0).then_some(StaticReader {
+            file,
+            remaining,
+            _guard: guard,
+        });
+        Ok(OpenedStatic {
+            total_len: total_len as u32,
+            first_chunk,
+            reader,
+        })
+    }
+
+    #[cfg(unix)]
+    fn is_excluded_inode(&self, file_id: (u64, u64)) -> bool {
+        self.startup_key_inode == Some(file_id)
+            || fs::metadata(&self.excluded_key)
+                .ok()
+                .is_some_and(|meta| (meta.dev(), meta.ino()) == file_id)
+    }
+}
+
+/// Layer 1 raw segment check rejecting `..`, `\`, NUL, colon, empty segments, dotfiles, trailing `.`/`' '`, and Win32 devices.
+fn validate_raw_relative_path(raw_path: &str) -> Result<PathBuf, StaticOpenError> {
+    let rel = raw_path
+        .strip_prefix('/')
+        .ok_or(StaticOpenError::NotFound)?;
+    if rel.is_empty() || rel.ends_with('/') {
+        return Err(StaticOpenError::NotFound);
+    }
+    let mut out = PathBuf::new();
+    for seg in rel.split('/') {
+        if !is_safe_segment(seg) {
+            return Err(StaticOpenError::NotFound);
+        }
+        out.push(seg);
+    }
+    Ok(out)
+}
+
+fn validate_canonical_relative(
+    canon_file: &Path,
+    canon_root: &Path,
+) -> Result<(), StaticOpenError> {
+    let rel = canon_file
+        .strip_prefix(canon_root)
+        .map_err(|_| StaticOpenError::NotFound)?;
+    let mut has_segment = false;
+    for component in rel.components() {
+        let Component::Normal(os_name) = component else {
+            return Err(StaticOpenError::NotFound);
+        };
+        let name = os_name.to_str().ok_or(StaticOpenError::NotFound)?;
+        if !is_safe_segment(name) {
+            return Err(StaticOpenError::NotFound);
+        }
+        has_segment = true;
+    }
+    if !has_segment {
+        return Err(StaticOpenError::NotFound);
+    }
+    Ok(())
+}
+
+fn is_safe_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.starts_with('.')
+        && !seg.ends_with(['.', ' '])
+        && !seg
+            .bytes()
+            .any(|byte| matches!(byte, b'/' | b'\\' | 0 | b':'))
+        && !is_windows_device_name(seg)
+}
+
+fn has_forbidden_suffix(file_name: &[u8]) -> bool {
+    FORBIDDEN_SUFFIXES.iter().any(|suffix| {
+        file_name.len() >= suffix.len()
+            && file_name[file_name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    })
+}
+
+#[cfg(unix)]
+fn open_nonblocking_regular(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_nonblocking_regular(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).open(path)
+}
+
+fn read_full_chunk(file: &mut File, target: usize) -> io::Result<Bytes> {
+    if target == 0 {
+        return Ok(Bytes::new());
+    }
+    let mut buf = vec![0u8; target];
+    let mut filled = 0;
+    while filled < target {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    buf.truncate(filled);
+    Ok(Bytes::from(buf))
+}

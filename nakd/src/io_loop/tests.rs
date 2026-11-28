@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
 
-use nak_abi::wire::{MUX_FILE_INITIAL_CREDIT, WIRE_OP_ACTION, WIRE_OP_LIST_APPS};
+use nak_abi::wire::{MUX_FILE_INITIAL_CREDIT, WIRE_OP_ACTION, WIRE_OP_LIST_APPS, WIRE_OP_QUERY};
 use nak_transport::{
     Clock, IDLE_TIMEOUT, MuxEvent, TLS_MUX_SCRATCH_SIZE, TlsMux, build_client_tls_config,
 };
@@ -30,8 +30,19 @@ fn start_test_loop(name: &str) -> (TempDir, TempDir, IoLoop, SocketAddr) {
     let sockets = bind_sockets(&site.binds, 0).unwrap();
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), sockets.port);
     let poll = Poll::new().unwrap();
+    let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
+    let disk_pool = DiskPool::start(site.static_dir.clone()).unwrap();
     let core = ServerCore::new(site.catalog.clone(), &configs);
-    let io_loop = IoLoop::new(poll, sockets, core, Arc::new(AtomicBool::new(false)), true).unwrap();
+    let io_loop = IoLoop::new(
+        poll,
+        waker,
+        disk_pool,
+        sockets,
+        core,
+        Arc::new(AtomicBool::new(false)),
+        true,
+    )
+    .unwrap();
     (dir, keys, io_loop, addr)
 }
 
@@ -241,4 +252,97 @@ fn an_idle_timeout_closes_and_deregisters_the_expired_tcp_socket_without_touchin
         .unwrap();
     let mut probe = [0u8; 1];
     assert_eq!(expired.read(&mut probe).unwrap(), 0);
+}
+
+#[test]
+fn server_streams_multi_chunk_static_query_over_real_disk_pool_threads() {
+    let dir = TempDir::create("disk-pool-e2e");
+    dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
+    let asset: Vec<u8> = (0..(256 * 1024)).map(|i| (i * 13 + 9) as u8).collect();
+    dir.write("bundle.bin", &asset);
+    let keys = TempDir::create("disk-pool-keys");
+    let options = ServeOptions {
+        target: dir.path().to_owned(),
+        binds: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        port: Some(0),
+        keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
+        limits: ServerLimits::default(),
+    };
+    let site = Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap();
+    let server = Server::start(&site).unwrap();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.port());
+
+    let mut socket = std::net::TcpStream::connect(addr).unwrap();
+    socket.set_nonblocking(true).unwrap();
+
+    let tls_config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
+    let mut client = TlsMux::new(
+        ClientConnection::new(tls_config, ServerName::try_from("127.0.0.1").unwrap()).unwrap(),
+        Instant::now(),
+    );
+    let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+    let mut rx_buf = [0u8; 32 * 1024];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !client.is_ready() || client.has_unsent() {
+        assert!(Instant::now() < deadline, "handshake timed out");
+        let _ = client.write_tls(&mut scratch, &mut socket);
+        while let Ok(len) = socket.read(&mut rx_buf) {
+            if len == 0 {
+                break;
+            }
+            client
+                .feed_tls(&rx_buf[..len], Instant::now(), &mut Vec::new())
+                .unwrap();
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    let stream = client
+        .mux_mut()
+        .open_stream(
+            build_request(WIRE_OP_QUERY, b"", b"/bundle.bin", b"", 0),
+            MUX_FILE_INITIAL_CREDIT,
+            true,
+        )
+        .unwrap();
+    let _ = client.write_tls(&mut scratch, &mut socket);
+
+    let mut received = Vec::new();
+    let mut is_done = false;
+    while !is_done {
+        assert!(Instant::now() < deadline, "static stream timed out");
+        let _ = client.write_tls(&mut scratch, &mut socket);
+        let mut events = Vec::new();
+        while let Ok(len) = socket.read(&mut rx_buf) {
+            if len == 0 {
+                break;
+            }
+            client
+                .feed_tls(&rx_buf[..len], Instant::now(), &mut events)
+                .unwrap();
+        }
+        for event in events {
+            match event {
+                MuxEvent::Headers { stream_id, payload } if stream_id == stream => {
+                    received.extend_from_slice(&payload);
+                }
+                MuxEvent::Data { stream_id, payload } if stream_id == stream => {
+                    client.mux_mut().on_bytes_consumed(
+                        stream,
+                        payload.len() as u32,
+                        MUX_FILE_INITIAL_CREDIT,
+                        false,
+                    );
+                    received.extend_from_slice(&payload);
+                }
+                MuxEvent::Fin { stream_id } if stream_id == stream => is_done = true,
+                _ => {}
+            }
+        }
+        if !is_done {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let head_size = size_of::<nak_abi::wire::ResponseHeader>();
+    assert_eq!(&received[head_size..], &asset[..]);
 }

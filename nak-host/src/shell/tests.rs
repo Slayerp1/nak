@@ -27,9 +27,9 @@ use crate::renderer::{ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
 use crate::sandbox::test_support::{
     DATA_PICTURE, TEST_KEY, build_banded_frame_image, build_extended_frame_image,
     build_field_steps_image, build_filled_field_image, build_hovering_frame_image,
-    build_panic_image, build_redrawing_picture_frame_image, build_static_frame_image,
-    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
-    counted_output_loop_image, signed_image, test_header,
+    build_panic_image, build_redrawing_picture_frame_image, build_slow_timed_redraw_image,
+    build_static_frame_image, build_timed_redraw_image, build_waking_frame_image,
+    counted_loop_image, counted_output_loop_image, signed_image, test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scale::{DEFAULT_ZOOM_PCT, rescale_device_px, to_logical_size};
@@ -98,6 +98,8 @@ const ANIMATION_WAIT: Duration = Duration::from_millis(20);
 const REDRAW_AT_US: u64 = 2_500;
 const REDRAW_WAKE: Duration = Duration::from_millis(3);
 const LATER_REDRAW_AT_US: u64 = 5_500;
+// Two instructions an iteration keep the render under MAX_FRAME_INSTRUCTIONS and out on a worker for milliseconds
+const SLOW_RENDER_ITERATIONS: u32 = 15_000_000;
 const LATER_REDRAW_WAKE: Duration = Duration::from_millis(6);
 const CLOCK_MARGIN: Duration = Duration::from_secs(3 * 60 * 60);
 // The counted loop runs two instructions per iteration, so this count lands each frame halfway between the hot threshold and the limit
@@ -3348,6 +3350,8 @@ fn a_redraw_time_wakes_the_loop_once_at_its_first_millisecond_and_never_while_th
     buffers.draw(&mut shell);
     let later_wake = shell.started + LATER_REDRAW_WAKE;
     assert_eq!(shell.get_next_deadline(), Some(later_wake));
+    let slow = build_slow_timed_redraw_image(SLOW_RENDER_ITERATIONS, LATER_REDRAW_AT_US);
+    shell.get_view_mut(0).replace_guest_instance(&slow);
     shell.get_view_mut(0).input.pending_click = Some(0);
     buffers.draw_past_deadline(&mut shell);
     assert!(shell.get_view(0).is_in_flight());

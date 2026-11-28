@@ -91,6 +91,7 @@ mod os {
     use std::env;
 
     use crate::input_region::HostEnvironment;
+    use crate::os::portal;
 
     const LOCALE_VARIABLES: [&str; 3] = ["LC_ALL", "LC_MESSAGES", "LANG"];
 
@@ -98,7 +99,8 @@ mod os {
         fn tzset();
     }
 
-    // The flags stay 0, because winit reads no theme on X11 and only the theme of the decorations on Wayland
+    // The flags come from the Settings portal, because winit reads no theme on X11 and only the theme of the decorations
+    // on Wayland
     pub(super) fn read_environment(_is_dark: bool) -> HostEnvironment {
         let locale = LOCALE_VARIABLES
             .iter()
@@ -108,7 +110,7 @@ mod os {
         HostEnvironment {
             locale,
             utc_offset_minutes: read_utc_offset_minutes(),
-            env_flags: 0,
+            env_flags: portal::read_env_flags(),
         }
     }
 

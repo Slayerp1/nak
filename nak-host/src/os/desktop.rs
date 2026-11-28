@@ -202,8 +202,8 @@ mod os {
 mod os {
     use std::io;
     use std::ptr;
-    use std::sync::PoisonError;
     use std::sync::atomic::Ordering;
+    use std::sync::{Arc, PoisonError};
     use std::thread;
 
     use winit::platform::wayland::WindowAttributesExtWayland;
@@ -213,6 +213,7 @@ mod os {
 
     use super::{CHANGE_CLOCK, CHANGE_ENVIRONMENT, OS_CHANGES};
     use crate::fetch::WakeProxy;
+    use crate::os::portal;
     use crate::scroll::ScrollPreferences;
 
     pub const IS_SMOOTH_SCROLL_SETTABLE: bool = true;
@@ -245,9 +246,16 @@ mod os {
     }
 
     // A timer of CLOCK_REALTIME with TFD_TIMER_CANCEL_ON_SET ends its read with ECANCELED when the clock is set and when
-    // the computer resumes, and never for a change of /etc/localtime or of the season, which move no clock
+    // the computer resumes, and never for a change of /etc/localtime or of the season, which move no clock. The display
+    // preferences come from the Settings portal on a second thread
     pub(super) fn watch_os_changes(_window: RawWindowHandle, wake: WakeProxy) {
+        let settings_wake = Arc::clone(&wake);
         thread::spawn(move || watch_clock(&wake));
+        // @SAFETY getuid takes no arguments and always succeeds
+        let uid = unsafe { libc::getuid() };
+        thread::spawn(move || {
+            portal::watch_settings(uid, || record_change(CHANGE_ENVIRONMENT, &settings_wake))
+        });
     }
 
     pub(super) fn set_transitions_disabled(_hwnd: isize, _disabled: bool) {}
@@ -297,10 +305,7 @@ mod os {
             let error = (read < 0).then(|| io::Error::last_os_error().raw_os_error());
             match error {
                 Some(Some(libc::ECANCELED)) => {
-                    OS_CHANGES.fetch_or(CHANGE_ENVIRONMENT | CHANGE_CLOCK, Ordering::Relaxed);
-                    if let Some(proxy) = &*wake.lock().unwrap_or_else(PoisonError::into_inner) {
-                        let _ = proxy.send_event(());
-                    }
+                    record_change(CHANGE_ENVIRONMENT | CHANGE_CLOCK, wake)
                 }
                 Some(Some(libc::EINTR)) | None => {}
                 Some(_) => break,
@@ -309,6 +314,13 @@ mod os {
         // @SAFETY The timer is open and nothing reads it past this point
         unsafe {
             libc::close(timer);
+        }
+    }
+
+    fn record_change(changes: u8, wake: &WakeProxy) {
+        OS_CHANGES.fetch_or(changes, Ordering::Relaxed);
+        if let Some(proxy) = &*wake.lock().unwrap_or_else(PoisonError::into_inner) {
+            let _ = proxy.send_event(());
         }
     }
 }

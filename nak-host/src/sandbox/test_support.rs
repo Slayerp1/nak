@@ -179,22 +179,18 @@ pub(crate) fn counted_output_loop_image(iterations: u32, output_flags: u32) -> V
 }
 
 pub(crate) fn build_timed_redraw_image(output_flags: u32, redraw_at_us: u64) -> Vec<u8> {
-    let flags = offset_of!(FrameContext, output_flags) as i32;
-    let redraw_at = offset_of!(FrameContext, redraw_at_us) as i32;
-    let words = [
-        (output_flags, flags),
-        (redraw_at_us as u32, redraw_at),
-        ((redraw_at_us >> 32) as u32, redraw_at + 4),
-    ];
-    let code: Vec<u32> = words
-        .into_iter()
-        .flat_map(|(value, offset)| {
-            let [upper, lower] = li(T1, value);
-            [upper, lower, s(SW, A0, T1, offset)]
-        })
-        .chain([ret()])
-        .collect();
-    sign_code(&code)
+    sign_code(&assemble_timed_redraw(output_flags, redraw_at_us))
+}
+
+/// A timed redraw after a loop of `iterations`, for a render that is still out on a worker when the test looks.
+pub(crate) fn build_slow_timed_redraw_image(iterations: u32, redraw_at_us: u64) -> Vec<u8> {
+    sign_code(
+        &[
+            &assemble_counted_loop(iterations)[..],
+            &assemble_timed_redraw(0, redraw_at_us),
+        ]
+        .concat(),
+    )
 }
 
 pub(crate) fn build_panic_image() -> Vec<u8> {
@@ -614,6 +610,24 @@ fn assemble_picture_frame_image(
         &vec![0; data_size as usize - size_of_val(elements) - data_picture.len()],
     ];
     signed_image(header, &payload.concat())
+}
+
+fn assemble_timed_redraw(output_flags: u32, redraw_at_us: u64) -> Vec<u32> {
+    let flags = offset_of!(FrameContext, output_flags) as i32;
+    let redraw_at = offset_of!(FrameContext, redraw_at_us) as i32;
+    let words = [
+        (output_flags, flags),
+        (redraw_at_us as u32, redraw_at),
+        ((redraw_at_us >> 32) as u32, redraw_at + 4),
+    ];
+    words
+        .into_iter()
+        .flat_map(|(value, offset)| {
+            let [upper, lower] = li(T1, value);
+            [upper, lower, s(SW, A0, T1, offset)]
+        })
+        .chain([ret()])
+        .collect()
 }
 
 fn assemble_counted_loop(iterations: u32) -> [u32; 4] {

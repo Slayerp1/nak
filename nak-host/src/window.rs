@@ -42,10 +42,13 @@ const RESIZE_STEPS_PER_SWEEP: u32 = 60;
 const RESIZE_INTERVAL: Duration = Duration::from_millis(16);
 const RESIZE_SETTLE_TIME: Duration = Duration::from_secs(3);
 const RESIZE_RUN_TIME: Duration = Duration::from_secs(20);
+const RESIZE_ROUNDING_PX: u32 = 2;
+const RESIZE_AWAIT_WAKE: Duration = Duration::from_millis(100);
 // @PERF Every change of the title redraws the button of the taskbar in explorer.exe, about 0.9 ms of its CPU, so a guest
 // with a counter in its title cost explorer 13 % of a core at 144 Hz
 const TITLE_INTERVAL: Duration = Duration::from_millis(250);
 const STALL_TIME: Duration = GPU_WAIT_TIMEOUT;
+const MINIMIZED_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 pub struct VulkanStartup {
     pub base: Result<VulkanBase, RendererError>,
@@ -78,6 +81,7 @@ pub struct App {
     failure                   : Option<String>,
     pending_redraw_since      : Option<Instant>,
     is_minimized              : bool,
+    minimized_poll_at         : Option<Instant>,
     is_stalled                : bool,
     is_gpu_stalled            : bool,
     pacer                     : Pacer,
@@ -121,6 +125,7 @@ impl App {
             failure: None,
             pending_redraw_since: None,
             is_minimized: false,
+            minimized_poll_at: None,
             is_stalled: false,
             is_gpu_stalled: false,
             pacer,
@@ -156,12 +161,17 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 let is_minimized = size.width == 0 || size.height == 0;
+                if let Some(run) = &mut self.resize_run {
+                    run.record_resized(size);
+                }
                 self.set_window_state(is_minimized, self.is_stalled);
                 self.apply_resize(event_loop);
             }
             WindowEvent::RedrawRequested => {
                 self.pending_redraw_since = None;
-                self.draw(event_loop, true);
+                if !self.read_minimized_property(Instant::now()) {
+                    self.draw(event_loop, true);
+                }
             }
             WindowEvent::ThemeChanged(theme) => self.apply_environment(theme == Theme::Dark),
             WindowEvent::ScaleFactorChanged {
@@ -258,6 +268,7 @@ impl ApplicationHandler for App {
         let now = Instant::now();
         self.apply_os_changes();
         let stall_wake = self.detect_stall(now);
+        let minimized_wake = self.poll_minimized_property(now);
         if self.shell.advance_deadlines(now) {
             self.request_arrival_redraw();
         }
@@ -275,6 +286,7 @@ impl ApplicationHandler for App {
             .chain(resize_wake)
             .chain(title_wake)
             .chain(stall_wake)
+            .chain(minimized_wake)
             .chain(pacer_wake)
             .chain(resource_wake)
             .min();
@@ -558,13 +570,15 @@ impl App {
             return None;
         }
         let Some(size) = run.find_next_size(now, scale_permille) else {
-            return Some(run.calculate_wake_time());
+            return Some(run.calculate_wake_time(now));
         };
         let window = self.window.as_ref()?;
         let before = window.inner_size();
         let applied = window.request_inner_size(size);
-        // A compositor that keeps the old size draws no frame for the request, so the run awaits none and goes on
-        let awaited_size = (applied != Some(before)).then(|| applied.unwrap_or(size));
+        // A compositor that keeps the old size draws no frame for the request, so the run awaits none and goes on. X11
+        // applies a size later, and a size that rounds to the old one changes nothing there either
+        let keeps_size = applied.map_or(is_rounded_to(size, before), |applied| applied == before);
+        let awaited_size = (!keeps_size).then(|| applied.unwrap_or(size));
         run.record_request(awaited_size, now, self.resizes);
         let Some(applied) = applied else {
             // Windows holds back the Resized of a size asked for inside a handler until the loop wakes again
@@ -574,7 +588,7 @@ impl App {
         if applied != before {
             self.apply_resize(event_loop);
         }
-        self.resize_run.as_ref().map(ResizeRun::calculate_wake_time)
+        (self.resize_run.as_ref()).map(|run| run.calculate_wake_time(now))
     }
 
     fn apply_key(&mut self, event: &KeyEvent) {
@@ -760,6 +774,36 @@ impl App {
         None
     }
 
+    // X11 keeps the size and the RedrawRequested of a minimized window, and a frame there waits up to a second for an image,
+    // so the window reads the state the window manager wrote before it draws. Windows gives a minimized window the size 0
+    // and Wayland reports no state, so neither takes this path
+    fn read_minimized_property(&mut self, now: Instant) -> bool {
+        let has_size =
+            (self.get_window_size()).is_some_and(|size| size.width > 0 && size.height > 0);
+        let is_minimized = has_size
+            && (self.window.as_ref()).and_then(|window| window.is_minimized()) == Some(true);
+        if is_minimized != self.minimized_poll_at.is_some() {
+            self.minimized_poll_at = is_minimized.then_some(now);
+            self.set_window_state(is_minimized, self.is_stalled);
+            if !is_minimized {
+                self.request_immediate_redraw();
+            }
+        }
+        if is_minimized {
+            self.minimized_poll_at = Some(now + MINIMIZED_POLL_INTERVAL);
+        }
+        is_minimized
+    }
+
+    // A minimized X11 window sends no event when it shows again, so the state is read again until it does
+    fn poll_minimized_property(&mut self, now: Instant) -> Option<Instant> {
+        let poll_at = self.minimized_poll_at?;
+        if now >= poll_at {
+            self.read_minimized_property(now);
+        }
+        self.minimized_poll_at
+    }
+
     // A window that is minimized, or stalled because it draws no frame, hides every View, so the guests run only for
     // their timers. A presented frame ends the stall. On Windows only a size of 0 marks a minimized window, and on Linux
     // the stall covers it
@@ -882,9 +926,16 @@ impl ResizeRun {
         is_due.then(|| calculate_resize_size(self.requested_sizes, scale_permille))
     }
 
-    fn calculate_wake_time(&self) -> Instant {
+    // winit can read the ConfigureNotify of X11 into its queue and sleep on the socket, so a wait for a size wakes the loop
+    // that drains the queue
+    fn calculate_wake_time(&self, now: Instant) -> Instant {
+        let awaited_wakes = (now.saturating_duration_since(self.requested_at)).as_millis()
+            / RESIZE_AWAIT_WAKE.as_millis()
+            + 1;
         match self.awaited_size {
-            Some(_) => self.ends_at,
+            Some(_) => self
+                .ends_at
+                .min(self.requested_at + RESIZE_AWAIT_WAKE * awaited_wakes as u32),
             None => self.ends_at.min(self.calculate_due_time()),
         }
     }
@@ -917,6 +968,20 @@ impl ResizeRun {
         }
     }
 
+    // A window manager rounds a size to its scale, which answers the request, and a size far from it replaced the
+    // request, as the first configure of GNOME does, so the run asks for the same size again
+    fn record_resized(&mut self, size: PhysicalSize<u32>) {
+        let Some(awaited) = self.awaited_size.filter(|&awaited| awaited != size) else {
+            return;
+        };
+        if is_rounded_to(awaited, size) {
+            self.awaited_size = Some(size);
+        } else {
+            self.awaited_size = None;
+            self.requested_sizes -= 1;
+        }
+    }
+
     fn print(&self, resizes: u64) {
         let sizes_requested = self.requested_sizes.saturating_sub(1);
         let resizes_drawn = self.resizes_before.map_or(0, |before| resizes - before);
@@ -939,6 +1004,11 @@ fn calculate_resize_size(step: u32, scale_permille: u16) -> PhysicalSize<u32> {
         shrink(LARGEST_RESIZE_PAGE.height, SMALLEST_RESIZE_PAGE.height)
             + to_device_px(BAR_HEIGHT.into(), scale_permille),
     )
+}
+
+fn is_rounded_to(asked: PhysicalSize<u32>, size: PhysicalSize<u32>) -> bool {
+    asked.width.abs_diff(size.width) <= RESIZE_ROUNDING_PX
+        && asked.height.abs_diff(size.height) <= RESIZE_ROUNDING_PX
 }
 
 fn read_refresh_period(monitor: Option<&MonitorHandle>) -> Duration {
@@ -1051,25 +1121,46 @@ mod tests {
         assert_eq!(settle, Some(sweep_size(0)));
         run.record_request(settle, start, 1);
         assert_eq!(find_next_size(&run, at(40)), None);
-        assert_eq!(run.calculate_wake_time(), at(23_000));
+        assert_eq!(run.calculate_wake_time(at(40)), at(100));
+        assert_eq!(run.calculate_wake_time(at(150)), at(200));
         run.record_presented(sweep_size(5));
         assert_eq!(find_next_size(&run, at(40)), None);
         run.record_presented(sweep_size(0));
         assert_eq!(find_next_size(&run, at(2_999)), None);
-        assert_eq!(run.calculate_wake_time(), at(3_000));
+        assert_eq!(run.calculate_wake_time(at(2_999)), at(3_000));
         let first = find_next_size(&run, at(3_000));
         assert_eq!(first, Some(sweep_size(1)));
         run.record_request(first, at(3_000), 4);
         run.record_presented(sweep_size(1));
         assert_eq!(find_next_size(&run, at(3_015)), None);
-        assert_eq!(run.calculate_wake_time(), at(3_016));
+        assert_eq!(run.calculate_wake_time(at(3_015)), at(3_016));
         assert_eq!(find_next_size(&run, at(3_016)), Some(sweep_size(2)));
         run.record_request(None, at(3_016), 5);
         assert_eq!(find_next_size(&run, at(3_032)), Some(sweep_size(3)));
         assert_eq!(run.resizes_before, Some(4));
         run.record_request(Some(sweep_size(3)), at(22_990), 5);
         run.record_presented(sweep_size(3));
-        assert_eq!(run.calculate_wake_time(), at(23_000));
+        assert_eq!(run.calculate_wake_time(at(22_995)), at(23_000));
         assert_eq!(find_next_size(&run, at(23_000)), None);
+    }
+
+    // Catches a run that waits to its end for a size the window manager rounded to its scale, or for a size that the first
+    // configure of the compositor replaced.
+    #[test]
+    fn a_rounded_size_answers_the_request_and_a_size_far_from_it_asks_again() {
+        let start = Instant::now();
+        let size = calculate_resize_size(0, DEFAULT_SCALE_PERMILLE);
+        let mut run = ResizeRun::new(start);
+        run.record_request(Some(size), start, 0);
+        run.record_resized(PhysicalSize::new(1600, 956));
+        assert_eq!(
+            run.find_next_size(start, DEFAULT_SCALE_PERMILLE),
+            Some(size)
+        );
+        run.record_request(Some(size), start, 0);
+        let rounded = PhysicalSize::new(size.width, size.height + 1);
+        run.record_resized(rounded);
+        run.record_presented(rounded);
+        assert_eq!(run.awaited_size, None);
     }
 }

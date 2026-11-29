@@ -41,13 +41,13 @@
 //! # Styles
 //!
 //! Every builder accepts a `Style` configured via `const` methods such as
-//! `Style::new().gap(8).pad(12).bg(0x1E1E_2EFF)`.
+//! `Style::new().gap(8).pad(12).bg(hex("#1E1E2E"))`.
 //! Reusable styles can live in `const` values, in helper functions taking `&Theme`, or in
 //! conditional chains using `Style::when`.
 //! Extended styles (`Style<Ext>`, carrying hover/active paints, size bounds, weights, or fluid
 //! lengths) can be baked once before a loop with `Ui::bake`.
 //! Sizes are integer logical pixels scaled to the display by the Host, and colors use
-//! straight-alpha `0xRRGGBBAA` (`0xFF00_0080` is 50% red).
+//! straight-alpha `0xRRGGBBAA` values written with `rgb`, `rgba` or `hex` (`rgba(255, 0, 0, 128)` is 50% red).
 //! Containers default to vertical columns, while `Ui::row` emits a horizontal row.
 //!
 //! # Ids and input

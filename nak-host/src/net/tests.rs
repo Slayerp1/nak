@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -20,8 +20,11 @@ use crate::sandbox::test_support::{NOP, TEST_KEY, counted_loop_image, sign_code}
 const SECS_PER_DAY: u64 = 86_400;
 /// Past the 90 days of a dev delegation, so a server started that many days ago presents an expired leaf.
 const EXPIRED_START_DAYS: u64 = 91;
-const FORWARD_ATTEMPTS: usize = 16;
+const DYNAMIC_PORT_START: u16 = 49_152;
+const SILENT_PORT_CANDIDATES: u16 = 64;
 const RELAY_DATAGRAM_SIZE: usize = 65_536;
+
+static NEXT_SILENT_PORT: AtomicU16 = AtomicU16::new(0);
 
 struct Relay {
     socket: Arc<UdpSocket>,
@@ -338,10 +341,16 @@ fn create_folder(label: &str, files: &[(&str, &[u8])]) -> TempDir {
     folder
 }
 
+// A bind to port 0 takes the next free UDP port, so a block that Windows reserves for TCP holds every pick in a row. Each
+// call takes the next candidate, so a port that one test closes stays closed while the tests beside it bind theirs.
 fn bind_silent_port() -> (UdpSocket, TcpListener) {
-    for _ in 0..FORWARD_ATTEMPTS {
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = udp.local_addr().unwrap().port();
+    let stride = (u16::MAX - DYNAMIC_PORT_START) / SILENT_PORT_CANDIDATES;
+    for _ in 0..SILENT_PORT_CANDIDATES {
+        let index = NEXT_SILENT_PORT.fetch_add(1, Ordering::Relaxed) % SILENT_PORT_CANDIDATES;
+        let port = DYNAMIC_PORT_START + index * stride;
+        let Ok(udp) = UdpSocket::bind(("127.0.0.1", port)) else {
+            continue;
+        };
         if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
             return (udp, listener);
         }

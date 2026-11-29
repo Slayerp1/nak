@@ -48,7 +48,8 @@ use crate::startup::{ServerSizing, Site};
 use crate::static_files::{DiskRequest, STATIC_CHUNK_SIZE, StaticDir, StaticReader};
 use crate::stream::StreamFeed;
 use crate::upstream::{
-    BodyStep, ForwardedHead, ResponseReader, UpstreamAddress, Upstreams, encode_request,
+    BodyStep, ForwardedHead, PAST_BODY_TEXT, ResponseReader, UpstreamAddress, Upstreams,
+    encode_request,
 };
 
 pub(crate) const RESPONSE_CHUNK_SIZE: usize = 64 * 1024;
@@ -88,6 +89,23 @@ pub(crate) enum UpstreamState {
     /// The write failed, and the loop reads the socket once more for a response the upstream already sent.
     ReadOnce,
     Closed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UpstreamReady {
+    /// The id has a conn, and the loop reads its socket or gives it one: an idle socket of `address` while
+    /// `may_reuse` holds, a dial otherwise.
+    Open {
+        id: UpstreamId,
+        address: UpstreamAddress,
+        may_reuse: bool,
+    },
+    /// The conn ended with its socket in step, which may idle for the next request to `address`.
+    Idle {
+        id: UpstreamId,
+        address: UpstreamAddress,
+    },
+    Close(UpstreamId),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -648,33 +666,52 @@ impl ServerCore {
 
     /// A handle dropped after the last drain of a turn, as by a QUIC close inside `flush_links`, asks for a turn too.
     pub(crate) fn has_ready_upstreams(&self) -> bool {
-        !self.jobs.upstreams.ready.is_empty() || self.jobs.upstreams.has_dropped()
+        !self.jobs.upstreams.ready.is_empty()
+            || !self.jobs.upstreams.idle.is_empty()
+            || self.jobs.upstreams.has_dropped()
     }
 
-    /// The loop dials an id that has a conn and lacks a socket, closes the socket of an id that the core dropped, and
-    /// reads a socket whose read resumed.
-    pub(crate) fn poll_ready_upstream(&mut self, now: Instant) -> Option<UpstreamId> {
+    /// The sockets that may idle come first, so a request opened in the same turn takes the socket that the request
+    /// before it left.
+    pub(crate) fn poll_ready_upstream(&mut self, now: Instant) -> Option<UpstreamReady> {
         self.jobs.upstreams.drain_dropped(now);
-        self.jobs.upstreams.ready.pop_front()
+        let table = &mut self.jobs.upstreams;
+        if let Some(idle) = table.idle.pop_front() {
+            let address = self.backends.upstreams.address(idle.upstream).clone();
+            return Some(UpstreamReady::Idle {
+                id: idle.id,
+                address,
+            });
+        }
+        let id = table.ready.pop_front()?;
+        Some(match table.conns.get(&id) {
+            Some(conn) => UpstreamReady::Open {
+                id,
+                address: self.backends.upstreams.address(conn.upstream).clone(),
+                may_reuse: conn.may_reuse(),
+            },
+            None => UpstreamReady::Close(id),
+        })
     }
 
-    pub(crate) fn upstream_address(&self, id: UpstreamId) -> Option<&UpstreamAddress> {
-        let conn = self.jobs.upstreams.conns.get(&id)?;
-        Some(self.backends.upstreams.address(conn.upstream))
-    }
-
-    pub(crate) fn handle_upstream_connected(&mut self, id: UpstreamId, now: Instant) {
+    pub(crate) fn handle_upstream_connected(
+        &mut self,
+        id: UpstreamId,
+        is_reused: bool,
+        now: Instant,
+    ) {
         self.jobs.upstreams.drain_dropped(now);
         if let Some(conn) = self.jobs.upstreams.conns.get_mut(&id) {
-            conn.dial_state = DialState::Connected;
+            conn.dial_state = DialState::Connected { is_reused };
             conn.restart_clock(now);
             self.jobs.upstreams.sync_deadline(id);
         }
     }
 
-    /// Ends `id` on a failed dial or a failed read. A `WouldBlock` on a pending dial is the full backlog of a `unix:`
-    /// socket, which dials again after a delay that doubles. On a connected socket it comes from the read after a
-    /// failed write, and it ends the socket only while zero response bytes arrived.
+    /// Ends `id` on a failed dial or a failed read, or moves a request on a reused socket to a fresh dial. A
+    /// `WouldBlock` on a pending dial is the full backlog of a `unix:` socket, which dials again after a delay that
+    /// doubles. On a connected socket it comes from the read after a failed write, and it ends the socket only while
+    /// zero response bytes arrived.
     pub(crate) fn handle_upstream_failed(
         &mut self,
         id: UpstreamId,
@@ -704,7 +741,11 @@ impl ServerCore {
         } else {
             error.to_string()
         };
-        self.fail_upstream(id, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, text, now);
+        if conn.may_retry() {
+            self.retry_upstream(id, now);
+        } else {
+            self.fail_upstream(id, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, text, now);
+        }
         self.resume_memory_paused(now);
     }
 
@@ -747,6 +788,14 @@ impl ServerCore {
         conn.restart_clock(now);
         let target = conn.target;
         if !conn.response.has_head() {
+            if !conn.response.has_bytes()
+                && conn
+                    .request
+                    .as_ref()
+                    .is_some_and(|request| request.find_unsent().is_some())
+            {
+                conn.is_answered_mid_request = true;
+            }
             let header = conn.response.take_head(bytes);
             conn.free_written_request();
             self.jobs.upstreams.sync_deadline(id);
@@ -767,18 +816,14 @@ impl ServerCore {
                 BodyStep::Chunk { len, is_end } => {
                     self.deliver_upstream(target, &bytes[..len], is_end);
                     if is_end {
-                        self.end_upstream(id, UpstreamEnd::Done, now);
+                        self.end_upstream(id, UpstreamEnd::Exact, now);
                     } else {
                         self.flush_client(target, now, None);
                     }
                 }
                 BodyStep::PastEnd { len } => {
                     self.deliver_upstream(target, &bytes[..len], true);
-                    self.record_upstream_failure(
-                        id,
-                        "a byte past the end of the response body",
-                        now,
-                    );
+                    self.record_upstream_failure(id, PAST_BODY_TEXT, now);
                     self.end_upstream(id, UpstreamEnd::Done, now);
                 }
                 BodyStep::PastCap => {
@@ -796,8 +841,12 @@ impl ServerCore {
             return;
         };
         if !conn.response.has_head() {
-            let text = "an EOF before the response head".to_owned();
-            self.fail_upstream(id, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, text, now);
+            if conn.may_retry() {
+                self.retry_upstream(id, now);
+            } else {
+                let text = "an EOF before the response head".to_owned();
+                self.fail_upstream(id, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, text, now);
+            }
         } else if conn.response.ends_on_eof() {
             let target = conn.target;
             self.deliver_upstream(target, &[], true);
@@ -852,8 +901,10 @@ impl ServerCore {
                 state
             }
             Err(error) => {
-                conn.request = None;
                 conn.write_error = Some(error.to_string());
+                if !conn.may_retry() {
+                    conn.request = None;
+                }
                 UpstreamState::ReadOnce
             }
         };
@@ -1447,7 +1498,7 @@ impl ServerCore {
             exchange.response = Some(Response::body_head(head, Bytes::new(), is_end));
         }
         if is_end {
-            self.end_upstream(id, UpstreamEnd::Done, now);
+            self.end_upstream(id, UpstreamEnd::Exact, now);
         } else {
             self.flush_client(target, now, None);
         }
@@ -1502,14 +1553,14 @@ impl ServerCore {
                     HANDSHAKE_TIMEOUT.as_secs()
                 ),
             ),
-            DialState::Connected if conn.is_frozen() => (
+            DialState::Connected { .. } if conn.is_frozen() => (
                 TRANSPORT_ERR_TIMEOUT,
                 format!(
                     "a response head later than {}s after its client cancelled",
                     UPSTREAM_TIMEOUT.as_secs()
                 ),
             ),
-            DialState::Connected => (
+            DialState::Connected { .. } => (
                 TRANSPORT_ERR_TIMEOUT,
                 format!("{}s without progress", UPSTREAM_TIMEOUT.as_secs()),
             ),
@@ -1539,8 +1590,32 @@ impl ServerCore {
         self.end_upstream(id, end, now);
     }
 
+    /// Moves a request whose reused socket failed before a response byte to a fresh id that dials, with its slot and its
+    /// request. The loop closes the dead socket under the old id, and the drop of the old handle finds an id without
+    /// a conn.
+    fn retry_upstream(&mut self, id: UpstreamId, now: Instant) {
+        let Some(mut conn) = self.jobs.upstreams.close(id, false) else {
+            return;
+        };
+        conn.retry(now);
+        let target = conn.target;
+        let handle = self.jobs.upstreams.insert(conn);
+        if let Some(exchange) = self.find_exchange(target)
+            && matches!(&exchange.body_flow, BodyFlow::Upstream(old) if old.id == id)
+        {
+            exchange.body_flow = BodyFlow::Upstream(handle);
+        }
+    }
+
     fn end_upstream(&mut self, id: UpstreamId, end: UpstreamEnd, now: Instant) {
-        let Some(conn) = self.jobs.upstreams.close(id) else {
+        let may_idle = end == UpstreamEnd::Exact
+            && self
+                .jobs
+                .upstreams
+                .conns
+                .get(&id)
+                .is_some_and(UpstreamConn::is_read_in_step);
+        let Some(conn) = self.jobs.upstreams.close(id, may_idle) else {
             return;
         };
         let reset = match (conn.phase, end) {
@@ -1723,6 +1798,7 @@ struct UpstreamTable {
     conns     : HashMap<UpstreamId, UpstreamConn>,
     next_id   : usize,
     ready     : VecDeque<UpstreamId>,
+    idle      : VecDeque<IdleReturn>,
     deadlines : BTreeSet<(Instant, UpstreamId)>,
     dropped   : Arc<Mutex<Vec<UpstreamId>>>,
 }
@@ -1741,35 +1817,38 @@ impl UpstreamTable {
             mut guard,
         } = start;
         guard.pass_gate();
+        self.insert(UpstreamConn {
+            upstream: call.upstream,
+            target,
+            op: call.op,
+            request: Some(ForwardedRequest {
+                head: call.head,
+                body,
+                sent: 0,
+                _guard: guard,
+            }),
+            response: ResponseReader::new(),
+            phase: ConnPhase::Unsent,
+            park: None,
+            deadline: Some(now + HANDSHAKE_TIMEOUT),
+            armed_deadline: None,
+            write_error: None,
+            dial_state: DialState::Pending {
+                end: now + HANDSHAKE_TIMEOUT,
+                retry_delay: FIRST_DIAL_RETRY_DELAY,
+            },
+            is_early: call.is_early,
+            is_live_stream: false,
+            is_retry: false,
+            is_answered_mid_request: false,
+            _slot: slot,
+        })
+    }
+
+    fn insert(&mut self, conn: UpstreamConn) -> UpstreamHandle {
         let id = UpstreamId(self.next_id);
         self.next_id += 1;
-        self.conns.insert(
-            id,
-            UpstreamConn {
-                upstream: call.upstream,
-                target,
-                op: call.op,
-                request: Some(ForwardedRequest {
-                    head: call.head,
-                    body,
-                    sent: 0,
-                    _guard: guard,
-                }),
-                response: ResponseReader::new(),
-                phase: ConnPhase::Unsent,
-                park: None,
-                deadline: Some(now + HANDSHAKE_TIMEOUT),
-                armed_deadline: None,
-                write_error: None,
-                dial_state: DialState::Pending {
-                    end: now + HANDSHAKE_TIMEOUT,
-                    retry_delay: FIRST_DIAL_RETRY_DELAY,
-                },
-                is_early: call.is_early,
-                is_live_stream: false,
-                _slot: slot,
-            },
-        );
+        self.conns.insert(id, conn);
         self.sync_deadline(id);
         self.ready.push_back(id);
         UpstreamHandle {
@@ -1795,7 +1874,11 @@ impl UpstreamTable {
                 conn.freeze(now);
                 self.sync_deadline(id);
             } else {
-                self.close(id);
+                let may_idle = conn.phase == ConnPhase::Unsent
+                    && conn.is_connected()
+                    && !conn.response.has_bytes()
+                    && conn.write_error.is_none();
+                self.close(id, may_idle);
             }
         }
     }
@@ -1856,12 +1939,19 @@ impl UpstreamTable {
         }
     }
 
-    fn close(&mut self, id: UpstreamId) -> Option<UpstreamConn> {
+    fn close(&mut self, id: UpstreamId, may_idle: bool) -> Option<UpstreamConn> {
         let conn = self.conns.remove(&id)?;
         if let Some(at) = conn.armed_deadline {
             self.deadlines.remove(&(at, id));
         }
-        self.ready.push_back(id);
+        if may_idle {
+            self.idle.push_back(IdleReturn {
+                id,
+                upstream: conn.upstream,
+            });
+        } else {
+            self.ready.push_back(id);
+        }
         Some(conn)
     }
 
@@ -1884,25 +1974,48 @@ impl UpstreamTable {
 
 #[rustfmt::skip]
 struct UpstreamConn {
-    upstream       : usize,
-    target         : ExchangeTarget,
-    op             : CallOp,
-    request        : Option<ForwardedRequest>,
-    response       : ResponseReader,
-    phase          : ConnPhase,
-    park           : Option<Park>,
-    deadline       : Option<Instant>,
-    armed_deadline : Option<Instant>,
-    write_error    : Option<String>,
-    dial_state     : DialState,
-    is_early       : bool,
-    is_live_stream : bool,
-    _slot          : UpstreamSlot,
+    upstream                : usize,
+    target                  : ExchangeTarget,
+    op                      : CallOp,
+    request                 : Option<ForwardedRequest>,
+    response                : ResponseReader,
+    phase                   : ConnPhase,
+    park                    : Option<Park>,
+    deadline                : Option<Instant>,
+    armed_deadline          : Option<Instant>,
+    write_error             : Option<String>,
+    dial_state              : DialState,
+    is_early                : bool,
+    is_live_stream          : bool,
+    is_retry                : bool,
+    is_answered_mid_request : bool,
+    _slot                   : UpstreamSlot,
 }
 
 impl UpstreamConn {
     fn is_connected(&self) -> bool {
-        self.dial_state == DialState::Connected
+        matches!(self.dial_state, DialState::Connected { .. })
+    }
+
+    /// Only a `QUERY` takes a reused socket, since the FIN of an upstream that closes after its response can reach the
+    /// socket after the 1-byte read, and only a `QUERY` goes once more. A retry dials.
+    fn may_reuse(&self) -> bool {
+        self.op == CallOp::Query && !self.is_retry
+    }
+
+    /// A request on a reused socket goes once more over a fresh dial while zero response bytes arrived and its client
+    /// neither stopped it nor left.
+    fn may_retry(&self) -> bool {
+        self.dial_state == (DialState::Connected { is_reused: true })
+            && !self.response.has_bytes()
+            && matches!(self.phase, ConnPhase::Unsent | ConnPhase::Sent)
+            && self.request.is_some()
+    }
+
+    /// A unary response read to its exact end leaves the socket in step when it started after the last request byte,
+    /// since an upstream that answers early may leave the rest of the body unread.
+    fn is_read_in_step(&self) -> bool {
+        self.op != CallOp::Stream && !self.is_answered_mid_request && self.write_error.is_none()
     }
 
     fn is_frozen(&self) -> bool {
@@ -1924,14 +2037,29 @@ impl UpstreamConn {
         self.deadline = Some(self.deadline.map_or(cap, |due| due.min(cap)));
     }
 
-    /// Drops the request with its memory once it is written and a response byte arrived.
+    fn retry(&mut self, now: Instant) {
+        self.dial_state = DialState::Pending {
+            end: now + HANDSHAKE_TIMEOUT,
+            retry_delay: FIRST_DIAL_RETRY_DELAY,
+        };
+        self.phase = ConnPhase::Unsent;
+        self.deadline = Some(now + HANDSHAKE_TIMEOUT);
+        self.armed_deadline = None;
+        self.write_error = None;
+        self.is_retry = true;
+        if let Some(request) = &mut self.request {
+            request.sent = 0;
+        }
+    }
+
+    /// Drops the request with its memory once a response byte arrived after its write finished or failed.
     fn free_written_request(&mut self) {
-        if self.response.has_bytes()
-            && self
+        let is_written = self.write_error.is_some()
+            || self
                 .request
                 .as_ref()
-                .is_some_and(|request| request.find_unsent().is_none())
-        {
+                .is_some_and(|request| request.find_unsent().is_none());
+        if self.response.has_bytes() && is_written {
             self.request = None;
         }
     }
@@ -1969,7 +2097,12 @@ enum ConnPhase {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum DialState {
     Pending { end: Instant, retry_delay: Duration },
-    Connected,
+    Connected { is_reused: bool },
+}
+
+struct IdleReturn {
+    id: UpstreamId,
+    upstream: usize,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1978,8 +2111,10 @@ enum Park {
     Gate,
 }
 
+/// `Exact` is a body read to its hint, which may leave the socket in step for the next request.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum UpstreamEnd {
+    Exact,
     Done,
     Error(u32),
     Cancelled,

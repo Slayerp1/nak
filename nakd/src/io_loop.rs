@@ -28,14 +28,14 @@ use nak_transport::{
 
 use crate::core::{
     Completion, CompletionSender, Job, ServerConfigs, ServerCore, TcpId, TcpState, UpstreamId,
-    UpstreamState,
+    UpstreamReady, UpstreamState,
 };
 use crate::limits::SharedLimits;
 use crate::os::raise_open_file_limit;
 use crate::router::{Router, RouterJob, install_panic_hook};
 use crate::startup::{ServerSizing, Site};
 use crate::static_files::{DiskRequest, StaticDir};
-use crate::upstream::UpstreamAddress;
+use crate::upstream::{PAST_BODY_TEXT, UpstreamAddress};
 
 const WAKER: Token = Token(0);
 const FIRST_UDP: usize = 1;
@@ -49,6 +49,7 @@ const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
 const TCP_READ_BUDGET: usize = TCP_READ_BUFFER_SIZE;
 const TCP_ACCEPT_BUDGET: usize = 64;
 const UPSTREAM_BUFFER_SIZE: usize = 64 * 1024;
+const IDLE_UPSTREAM_TTL: Duration = Duration::from_secs(25);
 const UDP_RECV_BATCH_BUDGET: usize = 64;
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 const LOG_PREFIX: &str = "[nakd]";
@@ -118,6 +119,7 @@ impl Server {
                 core,
                 stop.clone(),
                 index == 0,
+                sizing.idle_upstream_sockets,
             )
             .map_err(|error| error.to_string())?;
             wakers.push(waker);
@@ -445,11 +447,129 @@ struct UpstreamLink {
     is_queued      : bool,
 }
 
-/// `Fin` is for the passive side, after the upstream closed first.
+/// `Fin` is for the passive side, after the upstream closed first, and for an idle socket that reached its TTL, so an
+/// idle upstream reads an EOF.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum CloseKind {
     Reset,
     Fin,
+}
+
+/// The idle sockets of one I/O thread, a LIFO for each upstream address with its oldest socket at the bottom. An idle
+/// socket holds neither a conn nor a slot, and stays registered `READABLE` under the token of its last id, so the EOF
+/// of an upstream closes it early.
+struct IdlePool {
+    sockets: HashMap<UpstreamAddress, Vec<IdleSocket>>,
+    capacity: usize,
+}
+
+struct IdleSocket {
+    socket: UpstreamSocket,
+    token: Token,
+    idle_since: Instant,
+}
+
+impl IdlePool {
+    fn new(capacity: usize) -> Self {
+        Self {
+            sockets: HashMap::new(),
+            capacity,
+        }
+    }
+
+    /// A full LIFO closes its oldest socket with a reset.
+    fn park(
+        &mut self,
+        registry: &Registry,
+        address: UpstreamAddress,
+        token: Token,
+        mut socket: UpstreamSocket,
+        now: Instant,
+    ) {
+        if registry
+            .reregister(&mut socket, token, Interest::READABLE)
+            .is_err()
+        {
+            close_socket(registry, socket, CloseKind::Reset);
+            return;
+        }
+        let sockets = self.sockets.entry(address).or_default();
+        if sockets.len() == self.capacity {
+            close_socket(registry, sockets.remove(0).socket, CloseKind::Reset);
+        }
+        sockets.push(IdleSocket {
+            socket,
+            token,
+            idle_since: now,
+        });
+    }
+
+    /// Takes the newest socket of `address` that a 1-byte read finds in step, and closes the ones above it that hold an
+    /// EOF, a stray byte or an error.
+    fn take(
+        &mut self,
+        registry: &Registry,
+        address: &UpstreamAddress,
+        shared: &SharedLimits,
+        now: Instant,
+    ) -> Option<UpstreamSocket> {
+        let sockets = self.sockets.get_mut(address)?;
+        while let Some(mut idle) = sockets.pop() {
+            match probe_idle(&mut idle.socket) {
+                IdleProbe::InStep => return Some(idle.socket),
+                probe => end_idle(registry, idle.socket, probe, address, shared, now),
+            }
+        }
+        None
+    }
+
+    fn handle_event(
+        &mut self,
+        registry: &Registry,
+        token: Token,
+        shared: &SharedLimits,
+        now: Instant,
+    ) {
+        for (address, sockets) in &mut self.sockets {
+            let Some(index) = sockets.iter().position(|idle| idle.token == token) else {
+                continue;
+            };
+            let probe = probe_idle(&mut sockets[index].socket);
+            if probe != IdleProbe::InStep {
+                let idle = sockets.remove(index);
+                end_idle(registry, idle.socket, probe, address, shared, now);
+            }
+            return;
+        }
+    }
+
+    fn expire(&mut self, registry: &Registry, now: Instant) {
+        for sockets in self.sockets.values_mut() {
+            let expired = sockets
+                .iter()
+                .take_while(|idle| idle.idle_since + IDLE_UPSTREAM_TTL <= now)
+                .count();
+            for idle in sockets.drain(..expired) {
+                close_socket(registry, idle.socket, CloseKind::Fin);
+            }
+        }
+    }
+
+    fn find_next_expiry(&self) -> Option<Instant> {
+        self.sockets
+            .values()
+            .filter_map(|sockets| sockets.first())
+            .map(|idle| idle.idle_since + IDLE_UPSTREAM_TTL)
+            .min()
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum IdleProbe {
+    InStep,
+    Eof,
+    StrayByte,
+    Failed,
 }
 
 #[rustfmt::skip]
@@ -469,6 +589,7 @@ struct IoLoop {
     ready_reads         : VecDeque<Token>,
     upstream_links      : HashMap<Token, UpstreamLink>,
     upstream_events     : VecDeque<Token>,
+    idle_upstreams      : IdlePool,
     core                : ServerCore,
     recv_buffer         : Vec<u8>,
     send_buffer         : Vec<u8>,
@@ -489,6 +610,7 @@ impl IoLoop {
         core: ServerCore,
         stop: Arc<AtomicBool>,
         is_primary: bool,
+        idle_upstream_sockets: usize,
     ) -> io::Result<Self> {
         let (completion_tx, completion_rx) = mpsc::channel();
         let mut udp = Vec::new();
@@ -526,6 +648,7 @@ impl IoLoop {
             ready_reads: VecDeque::new(),
             upstream_links: HashMap::new(),
             upstream_events: VecDeque::new(),
+            idle_upstreams: IdlePool::new(idle_upstream_sockets),
             core,
             recv_buffer: vec![0; UDP_RECV_BUFFER_SIZE],
             send_buffer: Vec::new(),
@@ -572,7 +695,15 @@ impl IoLoop {
                     }
                 }
                 Token(index) if index & UPSTREAM_TOKEN_BIT != 0 => {
-                    self.queue_upstream(event.token(), runs_read, runs_write);
+                    let token = event.token();
+                    if self.upstream_links.contains_key(&token) {
+                        self.queue_upstream(token, runs_read, runs_write);
+                    } else {
+                        let registry = self.poll.registry();
+                        let shared = self.core.shared();
+                        self.idle_upstreams
+                            .handle_event(registry, token, shared, now);
+                    }
                 }
                 token => self.queue_link(token, runs_read, runs_write),
             }
@@ -583,6 +714,8 @@ impl IoLoop {
         self.drain_upstream_events(now, read_budget);
         self.core.handle_timeout(now);
         self.drain_completions(now);
+        // A socket past its TTL closes before a request of the same turn can take it
+        self.idle_upstreams.expire(self.poll.registry(), now);
         self.serve_ready_upstreams(now, read_budget);
         if self.is_primary
             && let Some(now_secs) = SystemClock.unix_secs()
@@ -642,6 +775,7 @@ impl IoLoop {
             self.accept_paused_until,
             self.udp_paused_until,
             housekeeping.flatten(),
+            self.idle_upstreams.find_next_expiry(),
         ]
         .into_iter()
         .flatten()
@@ -907,7 +1041,7 @@ impl IoLoop {
                 match link.socket.check_connect() {
                     Ok(true) => {
                         link.is_connected = true;
-                        self.core.handle_upstream_connected(link.id, now);
+                        self.core.handle_upstream_connected(link.id, false, now);
                     }
                     Ok(false) => {
                         // Windows AFD clears WRITABLE when it delivers an event without `WouldBlock`, so rearm restores it
@@ -942,16 +1076,71 @@ impl IoLoop {
     }
 
     fn serve_ready_upstreams(&mut self, now: Instant, budget: usize) {
-        while let Some(id) = self.core.poll_ready_upstream(now) {
-            let token = upstream_token(id);
-            let has_link = self.upstream_links.contains_key(&token);
-            match (has_link, self.core.upstream_address(id).cloned()) {
-                (false, Some(address)) => self.dial_upstream(id, &address, now),
-                (true, None) => self.close_upstream(token, CloseKind::Reset),
-                (true, Some(_)) => self.read_upstream(token, now, budget, false),
-                (false, None) => {}
+        while let Some(ready) = self.core.poll_ready_upstream(now) {
+            match ready {
+                UpstreamReady::Open {
+                    id,
+                    address,
+                    may_reuse,
+                } => {
+                    let token = upstream_token(id);
+                    if self.upstream_links.contains_key(&token) {
+                        self.read_upstream(token, now, budget, false);
+                    } else if !(may_reuse && self.reuse_upstream(id, &address, now, budget)) {
+                        self.dial_upstream(id, &address, now);
+                    }
+                }
+                UpstreamReady::Idle { id, address } => {
+                    let token = upstream_token(id);
+                    if let Some(link) = self.upstream_links.remove(&token) {
+                        let registry = self.poll.registry();
+                        self.idle_upstreams
+                            .park(registry, address, token, link.socket, now);
+                    }
+                }
+                UpstreamReady::Close(id) => {
+                    self.close_upstream(upstream_token(id), CloseKind::Reset);
+                }
             }
         }
+    }
+
+    fn reuse_upstream(
+        &mut self,
+        id: UpstreamId,
+        address: &UpstreamAddress,
+        now: Instant,
+        budget: usize,
+    ) -> bool {
+        let token = upstream_token(id);
+        let registry = self.poll.registry();
+        let shared = self.core.shared();
+        let Some(mut socket) = self.idle_upstreams.take(registry, address, shared, now) else {
+            return false;
+        };
+        if registry
+            .reregister(&mut socket, token, Interest::READABLE)
+            .is_err()
+        {
+            close_socket(registry, socket, CloseKind::Reset);
+            return false;
+        }
+        self.upstream_links.insert(
+            token,
+            UpstreamLink {
+                socket,
+                id,
+                is_connected: true,
+                is_write_armed: false,
+                wants_read: false,
+                wants_write: false,
+                is_queued: false,
+            },
+        );
+        self.core.handle_upstream_connected(id, true, now);
+        self.write_upstream(token, now, budget);
+        self.read_upstream(token, now, budget, false);
+        true
     }
 
     fn dial_upstream(&mut self, id: UpstreamId, address: &UpstreamAddress, now: Instant) {
@@ -1063,11 +1252,8 @@ impl IoLoop {
     }
 
     fn close_upstream(&mut self, token: Token, kind: CloseKind) {
-        if let Some(mut link) = self.upstream_links.remove(&token) {
-            let _ = self.poll.registry().deregister(&mut link.socket);
-            if kind == CloseKind::Reset {
-                link.socket.arm_reset();
-            }
+        if let Some(link) = self.upstream_links.remove(&token) {
+            close_socket(self.poll.registry(), link.socket, kind);
         }
     }
 
@@ -1125,6 +1311,46 @@ fn run_pool_worker<J>(
         {
             job.reply.send(completion);
         }
+    }
+}
+
+/// Reads one byte of an idle socket: `WouldBlock` leaves it in step for the next request.
+fn probe_idle(socket: &mut impl Read) -> IdleProbe {
+    loop {
+        match socket.read(&mut [0u8; 1]) {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return IdleProbe::InStep,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return IdleProbe::Failed,
+            Ok(0) => return IdleProbe::Eof,
+            Ok(_) => return IdleProbe::StrayByte,
+        }
+    }
+}
+
+/// A byte left unread at the end of an exchange counts as a failure of its upstream.
+fn end_idle(
+    registry: &Registry,
+    socket: UpstreamSocket,
+    probe: IdleProbe,
+    address: &UpstreamAddress,
+    shared: &SharedLimits,
+    now: Instant,
+) {
+    let kind = match probe {
+        IdleProbe::Eof => CloseKind::Fin,
+        IdleProbe::StrayByte => {
+            shared.record_upstream_failure(address.to_string(), PAST_BODY_TEXT.to_owned(), now);
+            CloseKind::Reset
+        }
+        IdleProbe::InStep | IdleProbe::Failed => CloseKind::Reset,
+    };
+    close_socket(registry, socket, kind);
+}
+
+fn close_socket(registry: &Registry, mut socket: UpstreamSocket, kind: CloseKind) {
+    let _ = registry.deregister(&mut socket);
+    if kind == CloseKind::Reset {
+        socket.arm_reset();
     }
 }
 

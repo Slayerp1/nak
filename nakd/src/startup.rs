@@ -46,6 +46,8 @@ const MIN_TCP_CONNECTIONS: usize = 16;
 const MIN_OPEN_FILES: usize = 16;
 const BASE_UPSTREAM_SOCKETS: usize = 1024;
 const MIN_UPSTREAM_SOCKETS: usize = 16;
+const IDLE_UPSTREAM_SOCKETS: usize = 64;
+const MIN_IDLE_UPSTREAM_SOCKETS: usize = 2;
 const NOFILE_HINT: &str = "LimitNOFILE= in a systemd unit, ulimit -n in a shell";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -276,18 +278,21 @@ impl Site {
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ServerSizing {
-    pub(crate) io_workers           : usize,
-    pub(crate) disk_workers         : usize,
-    pub(crate) router_workers       : usize,
-    pub(crate) max_router_jobs      : usize,
-    pub(crate) max_tcp_connections  : usize,
-    pub(crate) max_open_files       : usize,
-    pub(crate) max_upstream_sockets : usize,
-    pub(crate) ticket_capacity      : usize,
-    pub(crate) expected_token_uses  : u64,
+    pub(crate) io_workers            : usize,
+    pub(crate) disk_workers          : usize,
+    pub(crate) router_workers        : usize,
+    pub(crate) max_router_jobs       : usize,
+    pub(crate) max_tcp_connections   : usize,
+    pub(crate) max_open_files        : usize,
+    pub(crate) max_upstream_sockets  : usize,
+    /// The idle sockets that one I/O thread keeps for each upstream address.
+    pub(crate) idle_upstream_sockets : usize,
+    pub(crate) ticket_capacity       : usize,
+    pub(crate) expected_token_uses   : u64,
     max_connections : usize,
     open_file_limit : Option<u64>,
     wanted_fds      : usize,
+    idle_fds        : usize,
 }
 
 impl ServerSizing {
@@ -306,9 +311,19 @@ impl ServerSizing {
         let memory_scale = (limits.max_memory_bytes / (DEFAULT_MAX_MEMORY_MIB << 20)).max(1);
         let wanted_files =
             (limits.max_connections / CONNECTIONS_PER_OPEN_FILE).max(BASE_OPEN_FILES);
-        let fixed_fds = SPARE_FDS.saturating_add(
-            io_workers.saturating_mul(FDS_PER_IO_WORKER + FDS_PER_BIND * bind_count),
-        );
+        let idle_upstream_sockets = if upstream_addresses > 0 {
+            (IDLE_UPSTREAM_SOCKETS / io_workers.max(1)).max(MIN_IDLE_UPSTREAM_SOCKETS)
+        } else {
+            0
+        };
+        let idle_fds = upstream_addresses
+            .saturating_mul(io_workers)
+            .saturating_mul(idle_upstream_sockets);
+        let fixed_fds = SPARE_FDS
+            .saturating_add(
+                io_workers.saturating_mul(FDS_PER_IO_WORKER + FDS_PER_BIND * bind_count),
+            )
+            .saturating_add(idle_fds);
         let wanted_sockets = if upstream_addresses > 0 {
             limits.max_connections.max(BASE_UPSTREAM_SOCKETS)
         } else {
@@ -335,11 +350,13 @@ impl ServerSizing {
             max_tcp_connections: fitted.tcp_connections,
             max_open_files: fitted.open_files,
             max_upstream_sockets: fitted.upstream_sockets,
+            idle_upstream_sockets,
             ticket_capacity: BASE_SESSION_TICKETS.saturating_mul(memory_scale),
             expected_token_uses: BASE_TOKEN_USES.saturating_mul(memory_scale as u64),
             max_connections: limits.max_connections,
             open_file_limit,
             wanted_fds,
+            idle_fds,
         })
     }
 
@@ -360,8 +377,9 @@ impl ServerSizing {
         };
         let sockets = if self.max_upstream_sockets > 0 {
             format!(
-                ", {}",
-                format_count(self.max_upstream_sockets, "upstream socket")
+                ", {} ({} idle)",
+                format_count(self.max_upstream_sockets, "upstream socket"),
+                self.idle_fds
             )
         } else {
             String::new()

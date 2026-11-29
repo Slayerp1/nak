@@ -23,6 +23,7 @@ const META_PAIR_PREFIX_SIZE: usize = 2 * size_of::<u16>();
 const CLIENT_IP_KEY: &[u8] = b"nak-client-ip";
 const EARLY_DATA_KEY: &[u8] = b"nak-early-data";
 const UNIX_SCHEME: &str = "unix:";
+pub(crate) const PAST_BODY_TEXT: &str = "a byte past the end of the response body";
 const ADDRESS_FORMS: &str =
     "an IP address with a port (127.0.0.1:9001 or [::1]:9001) or unix:/absolute/path";
 
@@ -123,7 +124,7 @@ impl Upstreams {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum UpstreamAddress {
     Ip(SocketAddr),
     #[cfg(unix)]

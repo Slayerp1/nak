@@ -314,7 +314,7 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         (tiny, 1, 1, None, 0, 1),
         (small, 2, 8, Some(1_048_576), 8, 2),
         (small, 1, 8, Some(1024), 0, 1),
-        (small, 1, 4, Some(256), 4, 3),
+        (small, 1, 4, Some(512), 4, 3),
         (large, 2, 64, Some(65_536), 0, 1),
     ];
     for (limits, binds, workers, open_file_limit, router_workers, upstreams) in rows {
@@ -354,8 +354,15 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
             0
         };
         assert_eq!(unbounded.max_upstream_sockets, wanted_sockets, "{row}");
+        let idle_per_thread = if upstreams > 0 {
+            (IDLE_UPSTREAM_SOCKETS / workers).max(MIN_IDLE_UPSTREAM_SOCKETS)
+        } else {
+            0
+        };
+        let idle = upstreams * workers * idle_per_thread;
+        assert_eq!(sizing.idle_upstream_sockets, idle_per_thread, "{row}");
         assert_eq!(
-            sizing.format_notices()[0].contains("upstream socket"),
+            sizing.format_notices()[0].contains(&format!("upstream sockets ({idle} idle)")),
             upstreams > 0,
             "{row}"
         );
@@ -395,6 +402,7 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         let opened = sizing.max_tcp_connections
             + sizing.max_open_files
             + sizing.max_upstream_sockets
+            + idle
             + workers * (2 + 2 * binds)
             + 3;
         assert!(opened as u64 <= limit, "{row}");

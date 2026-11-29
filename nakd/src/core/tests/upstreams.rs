@@ -13,7 +13,7 @@ use super::*;
 use crate::limits::{IpCounters, REJECTION_SUMMARY_INTERVAL};
 use crate::test_support::NOW;
 
-const UPSTREAM: &str = "127.0.0.1:9001";
+pub(super) const UPSTREAM: &str = "127.0.0.1:9001";
 const BODY_16_MIB: usize = MAX_SQE_SEND_BYTES_PER_FRAME as usize;
 const GATE_BODY: usize = 1 << 20;
 
@@ -2513,6 +2513,27 @@ impl Client {
 }
 
 impl Harness {
+    pub(super) fn dial_upstream(&mut self) -> UpstreamId {
+        let id = self.find_dial();
+        self.core.handle_upstream_connected(id, false, self.now);
+        id
+    }
+
+    pub(super) fn feed_upstream(&mut self, id: UpstreamId, bytes: &[u8]) -> usize {
+        let mut fed = 0;
+        while fed < bytes.len() {
+            let room = self.core.poll_upstream_read(id, self.now);
+            if room == 0 {
+                break;
+            }
+            let len = room.min(bytes.len() - fed);
+            self.core
+                .handle_upstream_bytes(id, &bytes[fed..fed + len], self.now);
+            fed += len;
+        }
+        fed
+    }
+
     fn next_ready_upstream(&mut self) -> UpstreamId {
         self.poll_ready_id()
             .expect("an upstream socket waits for the loop")
@@ -2591,32 +2612,11 @@ impl Harness {
         }
     }
 
-    fn dial_upstream(&mut self) -> UpstreamId {
-        let id = self.find_dial();
-        self.core.handle_upstream_connected(id, false, self.now);
-        id
-    }
-
     fn write_upstream(&mut self, id: UpstreamId) -> Vec<u8> {
         let mut forwarded = Vec::new();
         let state = self.core.poll_upstream_bytes(id, &mut forwarded, self.now);
         assert_eq!(state, UpstreamState::Open);
         forwarded
-    }
-
-    fn feed_upstream(&mut self, id: UpstreamId, bytes: &[u8]) -> usize {
-        let mut fed = 0;
-        while fed < bytes.len() {
-            let room = self.core.poll_upstream_read(id, self.now);
-            if room == 0 {
-                break;
-            }
-            let len = room.min(bytes.len() - fed);
-            self.core
-                .handle_upstream_bytes(id, &bytes[fed..fed + len], self.now);
-            fed += len;
-        }
-        fed
     }
 
     fn take_summary(&mut self) -> Vec<String> {

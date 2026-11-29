@@ -14,6 +14,7 @@ use nak_transport::{
     Clock, IDLE_TIMEOUT, MuxEvent, TLS_MUX_SCRATCH_SIZE, TlsMux, build_client_tls_config,
 };
 
+use crate::counting_allocator::read_live_bytes;
 use crate::limits::REJECTION_SUMMARY_INTERVAL;
 use crate::router::{AppError, Reply};
 use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
@@ -463,6 +464,36 @@ fn the_idle_pool_hands_out_its_newest_socket_and_resets_its_oldest_when_it_is_fu
         pool.take(bench.registry(), &bench.address, &bench.shared, now)
             .is_none()
     );
+}
+
+#[test]
+fn an_idle_socket_holds_the_same_heap_whatever_its_upstream_writes_to_it() {
+    let mut left = Vec::new();
+    for size in [1, UPSTREAM_BUFFER_SIZE] {
+        let stray = vec![0x21u8; size];
+        let mut bench = PoolBench::new();
+        let mut pool = IdlePool::new(8);
+        let now = Instant::now();
+        let baseline = read_live_bytes();
+        let (socket, mut upstream) = bench.connect(Token(0));
+        pool.park(
+            bench.registry(),
+            bench.address.clone(),
+            Token(0),
+            socket,
+            now,
+        );
+        println!("an idle socket {} B", read_live_bytes() - baseline);
+        upstream.write_all(&stray).unwrap();
+        bench.wait_readable(Token(0));
+        pool.handle_event(bench.registry(), Token(0), &bench.shared, now);
+        assert!(
+            pool.take(bench.registry(), &bench.address, &bench.shared, now)
+                .is_none()
+        );
+        left.push(read_live_bytes() - baseline);
+    }
+    assert!(left[0].abs_diff(left[1]) <= 4096, "{left:?}");
 }
 
 #[test]

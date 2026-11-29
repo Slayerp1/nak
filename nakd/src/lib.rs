@@ -15,6 +15,8 @@ mod stream;
 mod upstream;
 
 #[cfg(test)]
+mod counting_allocator;
+#[cfg(test)]
 mod test_support;
 
 pub use bytes::Bytes;

@@ -2,6 +2,7 @@ use std::io::Read;
 use std::mem::offset_of;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::thread;
 use std::time::Instant;
 
 use bytes::{Bytes, BytesMut};
@@ -22,6 +23,7 @@ use nak_transport::{
 };
 
 use super::*;
+use crate::limits::CounterSnapshot;
 use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
 use crate::test_support::{
     PUBLISHER_KEY, TempDir, build_image, build_large_image, build_open, build_request,
@@ -1038,9 +1040,9 @@ impl Harness {
             return false;
         }
         let mut ran = false;
-        while let Some(request) = self.core.poll_disk_request() {
+        while let Some(Job::Disk(request)) = self.core.poll_job() {
             let completion = request.execute(&self.configs.static_dir);
-            self.core.handle_disk_completion(completion, self.now);
+            self.core.handle_completion(completion, self.now);
             ran = true;
         }
         ran
@@ -1243,6 +1245,22 @@ impl Harness {
                 return events;
             }
         }
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            return;
+        }
+        self.core.quic.clear();
+        self.core.tcp.clear();
+        self.hold_disk = false;
+        self.drain_disk();
+        assert_eq!(
+            self.configs.shared.collect_counters(),
+            CounterSnapshot::default()
+        );
     }
 }
 

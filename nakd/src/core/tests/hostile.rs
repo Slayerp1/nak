@@ -1999,19 +1999,19 @@ fn paused_reads_dispatch_ahead_of_paused_opens_when_memory_recovers() {
     blocker_tcp.link.mux_mut().stop_recv(block_a, ERR_CANCELLED);
     mem_harness.pump_tcp(&mut blocker_tcp);
 
-    let first_job = mem_harness
+    let Job::Disk(first_job) = mem_harness
         .core
-        .poll_disk_request()
+        .poll_job()
         .expect("PausedRead dispatches first");
     assert!(matches!(first_job, DiskRequest::ReadChunk { .. }));
-    assert!(mem_harness.core.poll_disk_request().is_none());
+    assert!(mem_harness.core.poll_job().is_none());
 
     blocker_tcp.link.mux_mut().stop_recv(block_b, ERR_CANCELLED);
     mem_harness.pump_tcp(&mut blocker_tcp);
     let first_done = first_job.execute(&mem_harness.configs.static_dir);
     mem_harness
         .core
-        .handle_disk_completion(first_done, mem_harness.now);
+        .handle_completion(first_done, mem_harness.now);
 
     mem_harness.hold_disk = false;
     mem_harness.drain_disk();

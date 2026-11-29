@@ -9,12 +9,13 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use bytes::Bytes;
-use quinn_proto::{ConnectionHandle, StreamId};
 
-use nak_abi::wire::MAX_SQE_RECV_LEN;
+use nak_abi::wire::{
+    CONTENT_BYTES, MAX_SQE_RECV_LEN, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED,
+};
 
 use crate::catalog::is_windows_device_name;
-use crate::core::TcpId;
+use crate::core::{BodyOutcome, Completion, ExchangeTarget, RequestHead};
 use crate::limits::OpenFileGuard;
 
 pub(crate) const STATIC_CHUNK_SIZE: usize = 64 * 1024;
@@ -25,23 +26,19 @@ pub(crate) enum StaticOpenError {
     Oversized,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DiskTarget {
-    Quic {
-        handle: ConnectionHandle,
-        generation: u64,
-        stream_id: StreamId,
-    },
-    Tcp {
-        id: TcpId,
-        stream_id: u32,
-    },
+impl StaticOpenError {
+    fn transport_code(self) -> u32 {
+        match self {
+            Self::NotFound => TRANSPORT_ERR_NOT_FOUND,
+            Self::Oversized => TRANSPORT_ERR_OVERSIZED,
+        }
+    }
 }
 
 pub(crate) struct OpenedStatic {
     pub(crate) total_len: u32,
-    pub(crate) first_chunk: Bytes,
-    pub(crate) reader: Option<StaticReader>,
+    first_chunk: Bytes,
+    reader: Option<StaticReader>,
 }
 
 pub(crate) struct StaticReader {
@@ -51,59 +48,57 @@ pub(crate) struct StaticReader {
 }
 
 impl StaticReader {
-    fn read_next_chunk(mut self) -> Result<(Bytes, Option<Self>), ()> {
+    fn read_next_chunk(mut self) -> BodyOutcome {
         let target = self.remaining.min(STATIC_CHUNK_SIZE);
-        let chunk = read_full_chunk(&mut self.file, target).map_err(|_| ())?;
+        let Ok(chunk) = read_full_chunk(&mut self.file, target) else {
+            return BodyOutcome::Aborted;
+        };
         if chunk.len() < target {
-            return Err(());
+            return BodyOutcome::Aborted;
         }
         self.remaining -= chunk.len();
         let next = (self.remaining > 0).then_some(self);
-        Ok((chunk, next))
+        BodyOutcome::Chunk { chunk, next }
     }
 }
 
 pub(crate) enum DiskRequest {
     Open {
-        target: DiskTarget,
-        slug: Box<str>,
-        route: Box<str>,
+        target: ExchangeTarget,
+        head: RequestHead,
         guard: OpenFileGuard,
     },
     ReadChunk {
-        target: DiskTarget,
+        target: ExchangeTarget,
         reader: StaticReader,
     },
 }
 
 impl DiskRequest {
-    pub(crate) fn execute(self, static_dir: &StaticDir) -> DiskCompletion {
+    pub(crate) fn execute(self, static_dir: &StaticDir) -> Completion {
         match self {
             Self::Open {
                 target,
-                slug,
-                route,
+                head,
                 guard,
-            } => DiskCompletion {
+            } => {
+                let outcome = match static_dir.open_and_read_first(&head.slug, &head.route, guard) {
+                    Ok(opened) => BodyOutcome::Head {
+                        content_type: CONTENT_BYTES,
+                        total_len: opened.total_len,
+                        chunk: opened.first_chunk,
+                        next: opened.reader,
+                    },
+                    Err(error) => BodyOutcome::Failed(error.transport_code()),
+                };
+                Completion::Disk { target, outcome }
+            }
+            Self::ReadChunk { target, reader } => Completion::Disk {
                 target,
-                outcome: DiskOutcome::Opened(static_dir.open_and_read_first(&slug, &route, guard)),
-            },
-            Self::ReadChunk { target, reader } => DiskCompletion {
-                target,
-                outcome: DiskOutcome::Chunk(reader.read_next_chunk()),
+                outcome: reader.read_next_chunk(),
             },
         }
     }
-}
-
-pub(crate) struct DiskCompletion {
-    pub(crate) target: DiskTarget,
-    pub(crate) outcome: DiskOutcome,
-}
-
-pub(crate) enum DiskOutcome {
-    Opened(Result<OpenedStatic, StaticOpenError>),
-    Chunk(Result<(Bytes, Option<StaticReader>), ()>),
 }
 
 pub(crate) struct StaticDir {

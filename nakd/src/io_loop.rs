@@ -1,4 +1,4 @@
-//! Non-blocking `mio` worker loops driving per-core UDP and TCP sockets alongside the shared static-file `DiskPool`.
+//! Non-blocking `mio` worker loops driving per-core UDP and TCP sockets alongside the shared `WorkerPool` threads.
 //! Bounds per-turn accept, UDP receive, TCP read, and TCP write budgets so bursts on one socket cannot starve peers.
 #![forbid(unsafe_code)]
 
@@ -22,11 +22,11 @@ use nak_transport::{
     event_runs_write, rearm_writable,
 };
 
-use crate::core::{ServerConfigs, ServerCore, TcpId, TcpState};
+use crate::core::{Completion, Job, ServerConfigs, ServerCore, TcpId, TcpState};
 use crate::limits::SharedLimits;
 use crate::os::raise_open_file_limit;
 use crate::startup::{ServerSizing, Site};
-use crate::static_files::{DiskCompletion, DiskRequest, StaticDir};
+use crate::static_files::{DiskRequest, StaticDir};
 
 const WAKER: Token = Token(0);
 const FIRST_UDP: usize = 1;
@@ -47,7 +47,7 @@ pub struct Server {
     port      : u16,
     stop      : Arc<AtomicBool>,
     shared    : Arc<SharedLimits>,
-    disk_pool : Arc<DiskPool>,
+    disk_pool : Arc<WorkerPool<DiskRequest>>,
     threads   : Vec<JoinHandle<io::Result<()>>>,
     notices   : Vec<String>,
 }
@@ -79,7 +79,7 @@ impl Server {
                 ),
                 _ => format!("cannot bind port {}: {error}", site.port),
             })?;
-        let disk_pool = DiskPool::start(configs.static_dir.clone(), sizing.disk_workers)?;
+        let disk_pool = start_disk_pool(configs.static_dir.clone(), sizing.disk_workers)?;
         let stop = Arc::new(AtomicBool::new(false));
         let mut wakers = Vec::with_capacity(worker_sockets.len());
         let mut loops = Vec::with_capacity(worker_sockets.len());
@@ -174,50 +174,55 @@ impl Drop for Server {
     }
 }
 
-struct DiskJob {
-    request: DiskRequest,
-    reply_tx: Sender<DiskCompletion>,
+struct PoolJob<J> {
+    job: J,
+    reply_tx: Sender<Completion>,
     waker: Arc<Waker>,
 }
 
-struct DiskQueue {
-    jobs: VecDeque<DiskJob>,
+struct PoolQueue<J> {
+    jobs: VecDeque<PoolJob<J>>,
     stop: bool,
 }
 
-struct DiskPool {
-    queue: Arc<(Mutex<DiskQueue>, Condvar)>,
+struct WorkerPool<J> {
+    queue: Arc<(Mutex<PoolQueue<J>>, Condvar)>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
-impl DiskPool {
-    fn start(static_dir: Arc<StaticDir>, count: usize) -> Result<Arc<Self>, String> {
+impl<J: Send + 'static> WorkerPool<J> {
+    fn start(
+        name: &str,
+        count: usize,
+        run_job: impl Fn(J) -> Completion + Send + Sync + 'static,
+    ) -> Result<Arc<Self>, String> {
         let queue = Arc::new((
-            Mutex::new(DiskQueue {
+            Mutex::new(PoolQueue {
                 jobs: VecDeque::new(),
                 stop: false,
             }),
             Condvar::new(),
         ));
+        let run_job = Arc::new(run_job);
         let mut threads = Vec::with_capacity(count);
         for index in 0..count {
             let worker_queue = queue.clone();
-            let dir = static_dir.clone();
+            let worker_run_job = run_job.clone();
             match thread::Builder::new()
-                .name(format!("nakd-disk-{index}"))
-                .spawn(move || run_disk_worker(worker_queue, dir))
+                .name(format!("nakd-{name}-{index}"))
+                .spawn(move || run_pool_worker(&worker_queue, &*worker_run_job))
             {
                 Ok(handle) => threads.push(handle),
                 Err(error) => {
                     {
                         let (lock, cvar) = &*queue;
-                        lock.lock().expect("disk queue poisoned").stop = true;
+                        lock.lock().expect("pool queue poisoned").stop = true;
                         cvar.notify_all();
                     }
                     for handle in threads {
                         let _ = handle.join();
                     }
-                    return Err(format!("failed to spawn disk worker thread: {error}"));
+                    return Err(format!("failed to spawn {name} worker thread: {error}"));
                 }
             }
         }
@@ -226,10 +231,12 @@ impl DiskPool {
             threads: Mutex::new(threads),
         }))
     }
+}
 
-    fn submit(&self, job: DiskJob) {
+impl<J> WorkerPool<J> {
+    fn submit(&self, job: PoolJob<J>) {
         let (lock, cvar) = &*self.queue;
-        let mut guard = lock.lock().expect("disk queue poisoned");
+        let mut guard = lock.lock().expect("pool queue poisoned");
         if guard.stop {
             return;
         }
@@ -240,19 +247,19 @@ impl DiskPool {
     fn shut_down(&self) {
         {
             let (lock, cvar) = &*self.queue;
-            let mut guard = lock.lock().expect("disk queue poisoned");
+            let mut guard = lock.lock().expect("pool queue poisoned");
             guard.stop = true;
             guard.jobs.clear();
             cvar.notify_all();
         }
-        let mut threads = self.threads.lock().expect("disk threads poisoned");
+        let mut threads = self.threads.lock().expect("pool threads poisoned");
         for handle in threads.drain(..) {
             let _ = handle.join();
         }
     }
 }
 
-impl Drop for DiskPool {
+impl<J> Drop for WorkerPool<J> {
     fn drop(&mut self) {
         self.shut_down();
     }
@@ -287,9 +294,9 @@ struct TcpLink {
 struct IoLoop {
     poll                : Poll,
     waker               : Arc<Waker>,
-    disk_pool           : Arc<DiskPool>,
-    disk_tx             : Sender<DiskCompletion>,
-    disk_rx             : Receiver<DiskCompletion>,
+    disk_pool           : Arc<WorkerPool<DiskRequest>>,
+    completion_tx       : Sender<Completion>,
+    completion_rx       : Receiver<Completion>,
     udp                 : Vec<UdpPort>,
     udp_queued          : Vec<bool>,
     ready_udp           : VecDeque<usize>,
@@ -312,13 +319,13 @@ impl IoLoop {
     fn new(
         poll: Poll,
         waker: Arc<Waker>,
-        disk_pool: Arc<DiskPool>,
+        disk_pool: Arc<WorkerPool<DiskRequest>>,
         sockets: Sockets,
         core: ServerCore,
         stop: Arc<AtomicBool>,
         is_primary: bool,
     ) -> io::Result<Self> {
-        let (disk_tx, disk_rx) = mpsc::channel();
+        let (completion_tx, completion_rx) = mpsc::channel();
         let mut udp = Vec::new();
         for (index, socket) in sockets.udp.into_iter().enumerate() {
             udp.push(UdpPort::new(
@@ -342,8 +349,8 @@ impl IoLoop {
             poll,
             waker,
             disk_pool,
-            disk_tx,
-            disk_rx,
+            completion_tx,
+            completion_rx,
             udp,
             udp_queued: vec![false; udp_count],
             ready_udp: VecDeque::new(),
@@ -404,7 +411,7 @@ impl IoLoop {
         self.drain_udp_reads(now);
         self.drain_reads_with(now, read_budget);
         self.core.handle_timeout(now);
-        self.drain_disk_completions(now);
+        self.drain_completions(now);
         if self.is_primary
             && let Some(now_secs) = SystemClock.unix_secs()
         {
@@ -414,24 +421,26 @@ impl IoLoop {
         }
         self.flush_links(now);
         self.flush_udp(now);
-        // @INVARIANT Submit disk jobs after `flush_links` and `flush_udp` so `ReadChunk` requests queued inside
+        // @INVARIANT Submit jobs after `flush_links` and `flush_udp` so `ReadChunk` requests queued inside
         // `poll_tcp_bytes` leave in the same turn without waiting for another socket event
-        self.submit_disk_requests();
+        self.submit_jobs();
     }
 
-    fn drain_disk_completions(&mut self, now: Instant) {
-        while let Ok(completion) = self.disk_rx.try_recv() {
-            self.core.handle_disk_completion(completion, now);
+    fn drain_completions(&mut self, now: Instant) {
+        while let Ok(completion) = self.completion_rx.try_recv() {
+            self.core.handle_completion(completion, now);
         }
     }
 
-    fn submit_disk_requests(&mut self) {
-        while let Some(request) = self.core.poll_disk_request() {
-            self.disk_pool.submit(DiskJob {
-                request,
-                reply_tx: self.disk_tx.clone(),
-                waker: self.waker.clone(),
-            });
+    fn submit_jobs(&mut self) {
+        while let Some(job) = self.core.poll_job() {
+            match job {
+                Job::Disk(request) => self.disk_pool.submit(PoolJob {
+                    job: request,
+                    reply_tx: self.completion_tx.clone(),
+                    waker: self.waker.clone(),
+                }),
+            }
         }
     }
 
@@ -713,13 +722,22 @@ impl IoLoop {
     }
 }
 
-fn run_disk_worker(queue: Arc<(Mutex<DiskQueue>, Condvar)>, static_dir: Arc<StaticDir>) {
-    let (lock, cvar) = &*queue;
+fn start_disk_pool(
+    static_dir: Arc<StaticDir>,
+    count: usize,
+) -> Result<Arc<WorkerPool<DiskRequest>>, String> {
+    WorkerPool::start("disk", count, move |request: DiskRequest| {
+        request.execute(&static_dir)
+    })
+}
+
+fn run_pool_worker<J>(queue: &(Mutex<PoolQueue<J>>, Condvar), run_job: &impl Fn(J) -> Completion) {
+    let (lock, cvar) = queue;
     loop {
         let job = {
-            let mut guard = lock.lock().expect("disk queue poisoned");
+            let mut guard = lock.lock().expect("pool queue poisoned");
             while guard.jobs.is_empty() && !guard.stop {
-                guard = cvar.wait(guard).expect("disk queue poisoned");
+                guard = cvar.wait(guard).expect("pool queue poisoned");
             }
             if guard.stop {
                 return;
@@ -727,7 +745,7 @@ fn run_disk_worker(queue: Arc<(Mutex<DiskQueue>, Condvar)>, static_dir: Arc<Stat
             guard.jobs.pop_front()
         };
         if let Some(job) = job {
-            let completion = job.request.execute(&static_dir);
+            let completion = run_job(job.job);
             if job.reply_tx.send(completion).is_ok() {
                 let _ = job.waker.wake();
             }

@@ -797,4 +797,37 @@ impl SharedLimits {
             .map(|shard| lock_ip_table(&shard.0).len())
             .sum()
     }
+
+    pub(crate) fn collect_counters(&self) -> CounterSnapshot {
+        let mut snapshot = CounterSnapshot {
+            memory_used: self.memory_used.load(Ordering::SeqCst),
+            open_files: self.open_files.load(Ordering::SeqCst),
+            active_connections: self.active_connections.load(Ordering::SeqCst),
+            active_tcp_connections: self.active_tcp_connections.load(Ordering::SeqCst),
+            half_open_quic: self.half_open_quic.load(Ordering::SeqCst),
+            ..CounterSnapshot::default()
+        };
+        for shard in &self.per_ip {
+            for entry in lock_ip_table(&shard.0).values() {
+                snapshot.ip_connections += entry.connections;
+                snapshot.ip_memory += entry.counters.memory.load(Ordering::SeqCst);
+                snapshot.ip_files += entry.counters.files.load(Ordering::SeqCst);
+            }
+        }
+        snapshot
+    }
+}
+
+#[cfg(test)]
+#[rustfmt::skip]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct CounterSnapshot {
+    memory_used            : usize,
+    open_files             : usize,
+    active_connections     : usize,
+    active_tcp_connections : usize,
+    half_open_quic         : usize,
+    ip_connections         : usize,
+    ip_memory              : usize,
+    ip_files               : usize,
 }

@@ -346,7 +346,7 @@ fn start_test_loop(name: &str) -> (TempDir, TempDir, IoLoop, SocketAddr) {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), sockets.port);
     let poll = Poll::new().unwrap();
     let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
-    let disk_pool = DiskPool::start(site.static_dir.clone(), sizing.disk_workers).unwrap();
+    let disk_pool = start_disk_pool(site.static_dir.clone(), sizing.disk_workers).unwrap();
     let core = ServerCore::new(site.catalog.clone(), &configs, 0);
     let io_loop = IoLoop::new(
         poll,

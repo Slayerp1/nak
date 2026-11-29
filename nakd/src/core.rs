@@ -25,9 +25,8 @@ use nak_abi::wire::{
     Flight1ResponseHeader, MAX_REQUEST_HEADERS_BYTES, MAX_SQE_META_PAIRS,
     MUX_INITIAL_REQ_STREAM_CREDIT, MUX_MAX_STREAMS, OUTCOME_GATEWAY_ERROR, OUTCOME_OK,
     REQ_FLAG_0RTT, RequestHeader, ResponseHeader, TRANSPORT_ERR_INVALID_ARG,
-    TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS,
-    WIRE_OP_OPEN_APP, WIRE_OP_QUERY, is_valid_slug, validate_flight1_request_header,
-    validate_meta_bytes, validate_request_header,
+    TRANSPORT_ERR_NOT_FOUND, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY,
+    is_valid_slug, validate_flight1_request_header, validate_meta_bytes, validate_request_header,
 };
 use nak_transport::{
     Clock, IDLE_TIMEOUT, MuxError, MuxEvent, ServerSessionStore, TLS_MUX_SCRATCH_SIZE, TlsMux,
@@ -40,10 +39,7 @@ use crate::limits::{
     SharedLimits,
 };
 use crate::startup::{ServerSizing, Site};
-use crate::static_files::{
-    DiskCompletion, DiskOutcome, DiskRequest, DiskTarget, STATIC_CHUNK_SIZE, StaticDir,
-    StaticOpenError, StaticReader,
-};
+use crate::static_files::{DiskRequest, STATIC_CHUNK_SIZE, StaticDir, StaticReader};
 
 const RESPONSE_CHUNK_SIZE: usize = 64 * 1024;
 const TCP_WRITE_BUDGET: usize = 256 * 1024;
@@ -63,6 +59,61 @@ pub(crate) enum TcpState {
     Blocked,
     /// Connection was removed from the core and its socket should close.
     Closed,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExchangeTarget {
+    Quic {
+        handle: ConnectionHandle,
+        generation: u64,
+        stream_id: StreamId,
+    },
+    Tcp {
+        id: TcpId,
+        stream_id: u32,
+    },
+}
+
+impl ExchangeTarget {
+    fn peer(self) -> PeerTarget {
+        match self {
+            Self::Quic {
+                handle, generation, ..
+            } => PeerTarget::Quic(handle, generation),
+            Self::Tcp { id, .. } => PeerTarget::Tcp(id),
+        }
+    }
+}
+
+pub(crate) struct RequestHead {
+    pub(crate) slug: Box<str>,
+    pub(crate) route: Box<str>,
+}
+
+pub(crate) enum Job {
+    Disk(DiskRequest),
+}
+
+pub(crate) enum Completion {
+    Disk {
+        target: ExchangeTarget,
+        outcome: BodyOutcome,
+    },
+}
+
+pub(crate) enum BodyOutcome {
+    Head {
+        content_type: u16,
+        total_len: u32,
+        chunk: Bytes,
+        next: Option<StaticReader>,
+    },
+    Chunk {
+        chunk: Bytes,
+        next: Option<StaticReader>,
+    },
+    Failed(u32),
+    Aborted,
 }
 
 /// Shared endpoint, QUIC, TLS, static root, and admission state across server I/O threads.
@@ -164,7 +215,7 @@ impl ServerCore {
         &self.disk.shared
     }
 
-    pub(crate) fn poll_disk_request(&mut self) -> Option<DiskRequest> {
+    pub(crate) fn poll_job(&mut self) -> Option<Job> {
         self.disk.pending.pop_front()
     }
 
@@ -471,48 +522,9 @@ impl ServerCore {
         state
     }
 
-    pub(crate) fn handle_disk_completion(&mut self, completion: DiskCompletion, now: Instant) {
-        let DiskCompletion { target, outcome } = completion;
-        match target {
-            DiskTarget::Quic {
-                handle,
-                generation,
-                stream_id,
-            } => {
-                let is_live = match self.quic.get_mut(&handle) {
-                    Some(peer) if peer.generation == generation && !peer.connection.is_closed() => {
-                        let _ = peer.finish_disk(handle, stream_id, outcome, &mut self.disk, now);
-                        peer.sync_memory();
-                        true
-                    }
-                    _ => {
-                        drop(outcome);
-                        false
-                    }
-                };
-                if is_live {
-                    self.drive_quic_and_resume(handle, now);
-                } else {
-                    self.resume_memory_paused(now);
-                }
-            }
-            DiskTarget::Tcp { id, stream_id } => {
-                let is_live = match self.tcp.get_mut(&id) {
-                    Some(peer) if !peer.link.is_closing() => {
-                        peer.finish_disk(stream_id, outcome);
-                        peer.sync_memory();
-                        true
-                    }
-                    _ => {
-                        drop(outcome);
-                        false
-                    }
-                };
-                if is_live {
-                    self.enqueue_tcp(id);
-                }
-                self.resume_memory_paused(now);
-            }
+    pub(crate) fn handle_completion(&mut self, completion: Completion, now: Instant) {
+        match completion {
+            Completion::Disk { target, outcome } => self.finish_body(target, outcome, now),
         }
     }
 
@@ -595,6 +607,50 @@ impl ServerCore {
 
     pub(crate) fn resume_memory_paused(&mut self, now: Instant) {
         self.resume_memory_paused_with_floor(now, None);
+    }
+
+    fn finish_body(&mut self, target: ExchangeTarget, outcome: BodyOutcome, now: Instant) {
+        match target {
+            ExchangeTarget::Quic {
+                handle,
+                generation,
+                stream_id,
+            } => {
+                let is_live = match self.quic.get_mut(&handle) {
+                    Some(peer) if peer.generation == generation && !peer.connection.is_closed() => {
+                        let _ = peer.finish_body(handle, stream_id, outcome, &mut self.disk, now);
+                        peer.sync_memory();
+                        true
+                    }
+                    _ => {
+                        drop(outcome);
+                        false
+                    }
+                };
+                if is_live {
+                    self.drive_quic_and_resume(handle, now);
+                } else {
+                    self.resume_memory_paused(now);
+                }
+            }
+            ExchangeTarget::Tcp { id, stream_id } => {
+                let is_live = match self.tcp.get_mut(&id) {
+                    Some(peer) if !peer.link.is_closing() => {
+                        peer.finish_body(stream_id, outcome);
+                        peer.sync_memory();
+                        true
+                    }
+                    _ => {
+                        drop(outcome);
+                        false
+                    }
+                };
+                if is_live {
+                    self.enqueue_tcp(id);
+                }
+                self.resume_memory_paused(now);
+            }
+        }
     }
 
     fn resume_memory_paused_with_floor(&mut self, now: Instant, floor: Option<Instant>) {
@@ -720,7 +776,7 @@ impl ServerCore {
                         peer.disk_state.step_paused_read(
                             &mut peer.exchanges,
                             &mut self.disk,
-                            |stream_id| DiskTarget::Quic {
+                            |stream_id| ExchangeTarget::Quic {
                                 handle,
                                 generation,
                                 stream_id,
@@ -744,7 +800,7 @@ impl ServerCore {
                         peer.disk_state.step_paused_read(
                             &mut peer.exchanges,
                             &mut self.disk,
-                            |stream_id| DiskTarget::Tcp { id, stream_id },
+                            |stream_id| ExchangeTarget::Tcp { id, stream_id },
                         );
                         peer.sync_memory();
                         false
@@ -781,7 +837,7 @@ impl ServerCore {
                         &mut peer.exchanges,
                         &peer.guard,
                         &mut self.disk,
-                        |stream_id| DiskTarget::Quic {
+                        |stream_id| ExchangeTarget::Quic {
                             handle,
                             generation,
                             stream_id,
@@ -804,7 +860,7 @@ impl ServerCore {
                         &mut peer.exchanges,
                         &peer.guard,
                         &mut self.disk,
-                        |stream_id| DiskTarget::Tcp { id, stream_id },
+                        |stream_id| ExchangeTarget::Tcp { id, stream_id },
                     );
                     if outcome == OpenStep::Dispatched {
                         peer.sync_memory();
@@ -1041,22 +1097,11 @@ enum PeerTarget {
     Tcp(TcpId),
 }
 
-impl DiskTarget {
-    fn peer(self) -> PeerTarget {
-        match self {
-            Self::Quic {
-                handle, generation, ..
-            } => PeerTarget::Quic(handle, generation),
-            Self::Tcp { id, .. } => PeerTarget::Tcp(id),
-        }
-    }
-}
-
 #[rustfmt::skip]
 struct DiskQueues {
     shared       : Arc<SharedLimits>,
     worker       : usize,
-    pending      : VecDeque<DiskRequest>,
+    pending      : VecDeque<Job>,
     paused_reads : VecDeque<PeerTarget>,
     paused_opens : VecDeque<PeerTarget>,
 }
@@ -1090,25 +1135,23 @@ impl PeerDiskState {
         &mut self,
         exchanges: &mut HashMap<S, Exchange>,
         guard: &PeerGuard,
-        target: DiskTarget,
+        target: ExchangeTarget,
         stream_id: S,
-        slug: Box<str>,
-        route: Box<str>,
+        head: RequestHead,
         disk: &mut DiskQueues,
     ) {
         let Some(exchange) = exchanges.get_mut(&stream_id) else {
             return;
         };
         if let Some(file_guard) = disk.shared.try_acquire_file(guard.ip_counters()) {
-            exchange.static_flow = StaticFlow::InFlight(None);
-            disk.pending.push_back(DiskRequest::Open {
+            exchange.body_flow = BodyFlow::InFlight(None);
+            disk.pending.push_back(Job::Disk(DiskRequest::Open {
                 target,
-                slug,
-                route,
+                head,
                 guard: file_guard,
-            });
+            }));
         } else {
-            exchange.static_flow = StaticFlow::PausedOpen { slug, route };
+            exchange.body_flow = BodyFlow::PausedOpen(head);
             if !self.is_open_paused {
                 self.is_open_paused = true;
                 disk.paused_opens.push_back(target.peer());
@@ -1120,7 +1163,7 @@ impl PeerDiskState {
         &mut self,
         exchanges: &mut HashMap<S, Exchange>,
         guard: &PeerGuard,
-        target: DiskTarget,
+        target: ExchangeTarget,
         stream_id: S,
         disk: &mut DiskQueues,
     ) {
@@ -1130,16 +1173,15 @@ impl PeerDiskState {
         if exchange.response.is_some() {
             return;
         }
-        let StaticFlow::Idle(reader) = mem::replace(&mut exchange.static_flow, StaticFlow::None)
-        else {
+        let BodyFlow::Idle(reader) = mem::replace(&mut exchange.body_flow, BodyFlow::None) else {
             return;
         };
         if !guard.should_pause_for_memory() {
-            exchange.static_flow = StaticFlow::InFlight(None);
+            exchange.body_flow = BodyFlow::InFlight(None);
             disk.pending
-                .push_back(DiskRequest::ReadChunk { target, reader });
+                .push_back(Job::Disk(DiskRequest::ReadChunk { target, reader }));
         } else {
-            exchange.static_flow = StaticFlow::PausedRead(reader);
+            exchange.body_flow = BodyFlow::PausedRead(reader);
             if !self.is_read_paused {
                 self.is_read_paused = true;
                 disk.paused_reads.push_back(target.peer());
@@ -1151,15 +1193,15 @@ impl PeerDiskState {
         &mut self,
         exchanges: &mut HashMap<S, Exchange>,
         disk: &mut DiskQueues,
-        make_target: impl FnOnce(S) -> DiskTarget,
+        make_target: impl FnOnce(S) -> ExchangeTarget,
     ) {
         let mut dispatched = None;
         let mut has_more = false;
         for (&stream_id, exchange) in exchanges.iter_mut() {
-            if matches!(exchange.static_flow, StaticFlow::PausedRead(_)) {
+            if matches!(exchange.body_flow, BodyFlow::PausedRead(_)) {
                 if dispatched.is_none() {
-                    if let StaticFlow::PausedRead(reader) =
-                        mem::replace(&mut exchange.static_flow, StaticFlow::InFlight(None))
+                    if let BodyFlow::PausedRead(reader) =
+                        mem::replace(&mut exchange.body_flow, BodyFlow::InFlight(None))
                     {
                         dispatched = Some((stream_id, reader));
                     }
@@ -1173,7 +1215,7 @@ impl PeerDiskState {
             let target = make_target(stream_id);
             let peer = target.peer();
             disk.pending
-                .push_back(DiskRequest::ReadChunk { target, reader });
+                .push_back(Job::Disk(DiskRequest::ReadChunk { target, reader }));
             if has_more {
                 disk.paused_reads.push_back(peer);
             } else {
@@ -1189,12 +1231,12 @@ impl PeerDiskState {
         exchanges: &mut HashMap<S, Exchange>,
         guard: &PeerGuard,
         disk: &mut DiskQueues,
-        make_target: impl FnOnce(S) -> DiskTarget,
+        make_target: impl FnOnce(S) -> ExchangeTarget,
     ) -> OpenStep {
         let mut candidate = None;
         let mut has_more = false;
         for (&stream_id, exchange) in exchanges.iter() {
-            if matches!(exchange.static_flow, StaticFlow::PausedOpen { .. }) {
+            if matches!(exchange.body_flow, BodyFlow::PausedOpen(_)) {
                 if candidate.is_none() {
                     candidate = Some(stream_id);
                 } else {
@@ -1211,17 +1253,16 @@ impl PeerDiskState {
             return OpenStep::Blocked;
         };
         if let Some(exchange) = exchanges.get_mut(&stream_id)
-            && let StaticFlow::PausedOpen { slug, route } =
-                mem::replace(&mut exchange.static_flow, StaticFlow::InFlight(None))
+            && let BodyFlow::PausedOpen(head) =
+                mem::replace(&mut exchange.body_flow, BodyFlow::InFlight(None))
         {
             let target = make_target(stream_id);
             let peer = target.peer();
-            disk.pending.push_back(DiskRequest::Open {
+            disk.pending.push_back(Job::Disk(DiskRequest::Open {
                 target,
-                slug,
-                route,
+                head,
                 guard: file_guard,
-            });
+            }));
             if has_more {
                 disk.paused_opens.push_back(peer);
             } else {
@@ -1333,15 +1374,15 @@ impl QuicPeer {
             .sync_memory(stream_bytes + self.tracked_send.load(Ordering::Relaxed));
     }
 
-    fn finish_disk(
+    fn finish_body(
         &mut self,
         handle: ConnectionHandle,
         id: StreamId,
-        outcome: DiskOutcome,
+        outcome: BodyOutcome,
         disk: &mut DiskQueues,
         now: Instant,
     ) -> Option<()> {
-        match self.exchanges.get_mut(&id)?.finish_disk(outcome) {
+        match self.exchanges.get_mut(&id)?.finish_body(outcome) {
             Ok(true) => self.write_stream(handle, id, disk, now, false),
             Ok(false) => {}
             Err(code) => {
@@ -1439,6 +1480,7 @@ impl QuicPeer {
         };
         let mut parsed = None;
         let mut outcome = Ok(());
+        let mut send_reset = None;
         loop {
             match chunks.next(usize::MAX) {
                 Ok(Some(chunk)) => match exchange.take(&chunk.bytes, false, catalog) {
@@ -1450,31 +1492,24 @@ impl QuicPeer {
                     }
                 },
                 Ok(None) => {
-                    exchange.is_recv_done = true;
-                    if exchange.expected_len != Some(exchange.received) {
-                        outcome = Err(Violation);
-                    }
+                    outcome = exchange.on_recv_fin();
                     break;
                 }
                 Err(ReadError::Blocked) => break,
                 Err(ReadError::Reset(_)) => {
-                    exchange.is_recv_done = true;
+                    send_reset = exchange.on_recv_reset();
                     break;
                 }
             }
         }
         let _ = chunks.finalize();
         outcome?;
-        if exchange.is_recv_done {
-            exchange.header_deadline = None;
-            if exchange.expected_len.is_none() {
-                let _ = self
-                    .connection
-                    .send_stream(id)
-                    .reset(VarInt::from_u32(ERR_CANCELLED));
-                exchange.end_send();
-            }
-        } else if exchange.expected_len.is_none() {
+        if let Some(code) = send_reset {
+            let _ = self
+                .connection
+                .send_stream(id)
+                .reset(VarInt::from_u32(code));
+        } else if !exchange.is_recv_done && exchange.expected_len.is_none() {
             exchange.header_deadline.get_or_insert(now + HEADER_TIMEOUT);
         }
         if let Some(parsed) = parsed {
@@ -1485,8 +1520,8 @@ impl QuicPeer {
                     .stop(VarInt::from_u32(ERR_BODY_IGNORED));
                 exchange.is_recv_done = true;
             }
-            if let Some((slug, route)) = parsed.static_query {
-                let target = DiskTarget::Quic {
+            if let Some(head) = parsed.static_query {
+                let target = ExchangeTarget::Quic {
                     handle,
                     generation: self.generation,
                     stream_id: id,
@@ -1496,8 +1531,7 @@ impl QuicPeer {
                     &self.guard,
                     target,
                     id,
-                    slug,
-                    route,
+                    head,
                     disk,
                 );
             } else {
@@ -1605,7 +1639,7 @@ impl QuicPeer {
                 }
             }
         }
-        let target = DiskTarget::Quic {
+        let target = ExchangeTarget::Quic {
             handle,
             generation: self.generation,
             stream_id: id,
@@ -1658,11 +1692,11 @@ impl TcpPeer {
             .min()
     }
 
-    fn finish_disk(&mut self, stream_id: u32, outcome: DiskOutcome) {
+    fn finish_body(&mut self, stream_id: u32, outcome: BodyOutcome) {
         let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
             return;
         };
-        if let Err(code) = exchange.finish_disk(outcome) {
+        if let Err(code) = exchange.finish_body(outcome) {
             self.link
                 .mux_mut()
                 .reset_send(stream_id, code.into_inner() as u32);
@@ -1691,22 +1725,15 @@ impl TcpPeer {
                 let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
                     return Ok(());
                 };
-                if exchange.expected_len != Some(exchange.received) {
-                    return Err(Violation);
-                }
-                exchange.is_recv_done = true;
-                exchange.header_deadline = None;
+                exchange.on_recv_fin()?;
                 forget_if_done(&mut self.exchanges, stream_id);
             }
             MuxEvent::Reset { stream_id, .. } => {
                 let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
                     return Ok(());
                 };
-                exchange.is_recv_done = true;
-                exchange.header_deadline = None;
-                if exchange.expected_len.is_none() {
-                    self.link.mux_mut().reset_send(stream_id, ERR_CANCELLED);
-                    exchange.end_send();
+                if let Some(code) = exchange.on_recv_reset() {
+                    self.link.mux_mut().reset_send(stream_id, code);
                 }
                 forget_if_done(&mut self.exchanges, stream_id);
             }
@@ -1767,14 +1794,13 @@ impl TcpPeer {
         } else if !exchange.is_recv_done {
             exchange.header_deadline.get_or_insert(now + HEADER_TIMEOUT);
         }
-        if let Some((slug, route)) = static_open {
+        if let Some(head) = static_open {
             self.disk_state.start_open(
                 &mut self.exchanges,
                 &self.guard,
-                DiskTarget::Tcp { id, stream_id },
+                ExchangeTarget::Tcp { id, stream_id },
                 stream_id,
-                slug,
-                route,
+                head,
                 disk,
             );
         }
@@ -1817,7 +1843,7 @@ impl TcpPeer {
             }
             if exchange.response.is_none()
                 && mux.queued_send_len(stream_id) == 0
-                && matches!(exchange.static_flow, StaticFlow::Idle(_))
+                && matches!(exchange.body_flow, BodyFlow::Idle(_))
             {
                 ready_streams.push(stream_id);
             }
@@ -1826,7 +1852,7 @@ impl TcpPeer {
             self.disk_state.schedule_next_chunk(
                 &mut self.exchanges,
                 &self.guard,
-                DiskTarget::Tcp { id, stream_id },
+                ExchangeTarget::Tcp { id, stream_id },
                 stream_id,
                 disk,
             );
@@ -1836,9 +1862,9 @@ impl TcpPeer {
     }
 }
 
-enum StaticFlow {
+enum BodyFlow {
     None,
-    PausedOpen { slug: Box<str>, route: Box<str> },
+    PausedOpen(RequestHead),
     InFlight(Option<VarInt>),
     Idle(StaticReader),
     PausedRead(StaticReader),
@@ -1858,7 +1884,7 @@ struct Exchange {
     is_early            : bool,
     is_read_paused      : bool,
     response            : Option<Response>,
-    static_flow         : StaticFlow,
+    body_flow           : BodyFlow,
     is_recv_done        : bool,
     is_send_done        : bool,
 }
@@ -1878,7 +1904,7 @@ impl Exchange {
             is_early,
             is_read_paused: false,
             response: None,
-            static_flow: StaticFlow::None,
+            body_flow: BodyFlow::None,
             is_recv_done: false,
             is_send_done: false,
         }
@@ -1889,7 +1915,7 @@ impl Exchange {
     }
 
     fn heap_bytes(&self) -> usize {
-        let inflight = if matches!(self.static_flow, StaticFlow::InFlight(_)) {
+        let inflight = if matches!(self.body_flow, BodyFlow::InFlight(_)) {
             STATIC_CHUNK_SIZE
         } else {
             0
@@ -1898,10 +1924,10 @@ impl Exchange {
     }
 
     fn defer_stop(&mut self, code: VarInt) -> bool {
-        let StaticFlow::InFlight(stopped) = &mut self.static_flow else {
+        let BodyFlow::InFlight(stopped) = &mut self.body_flow else {
             return false;
         };
-        // Hold the stream slot until the in-flight disk operation finishes
+        // Hold the stream slot until the in-flight job finishes
         self.response = None;
         self.outgoing = [Bytes::new(), Bytes::new()];
         self.last_unacked_chunks = self.unacked_chunks.load(Ordering::Relaxed);
@@ -1911,51 +1937,47 @@ impl Exchange {
         true
     }
 
-    fn finish_disk(&mut self, outcome: DiskOutcome) -> Result<bool, VarInt> {
+    fn finish_body(&mut self, outcome: BodyOutcome) -> Result<bool, VarInt> {
         if self.is_send_done {
             return Ok(false);
         }
-        if let StaticFlow::InFlight(Some(code)) = self.static_flow {
+        if let BodyFlow::InFlight(Some(code)) = self.body_flow {
             drop(outcome);
             self.end_send();
             return Err(code);
         }
-        if !self.apply_disk_outcome(outcome) {
+        if !self.apply_body_outcome(outcome) {
             self.end_send();
             return Err(VarInt::from_u32(ERR_CANCELLED));
         }
         Ok(true)
     }
 
-    fn apply_disk_outcome(&mut self, outcome: DiskOutcome) -> bool {
+    fn apply_body_outcome(&mut self, outcome: BodyOutcome) -> bool {
         match outcome {
-            DiskOutcome::Opened(Ok(opened)) => {
-                let is_fin = opened.reader.is_none();
-                self.static_flow = opened.reader.map_or(StaticFlow::None, StaticFlow::Idle);
-                self.response = Some(Response::static_head(
-                    opened.total_len,
-                    opened.first_chunk,
-                    is_fin,
-                ));
+            BodyOutcome::Head {
+                content_type,
+                total_len,
+                chunk,
+                next,
+            } => {
+                let is_fin = next.is_none();
+                self.body_flow = next.map_or(BodyFlow::None, BodyFlow::Idle);
+                self.response = Some(Response::body_head(content_type, total_len, chunk, is_fin));
                 true
             }
-            DiskOutcome::Opened(Err(StaticOpenError::NotFound)) => {
-                self.static_flow = StaticFlow::None;
-                self.response = Some(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND));
+            BodyOutcome::Chunk { chunk, next } => {
+                let is_fin = next.is_none();
+                self.body_flow = next.map_or(BodyFlow::None, BodyFlow::Idle);
+                self.response = Some(Response::body_chunk(chunk, is_fin));
                 true
             }
-            DiskOutcome::Opened(Err(StaticOpenError::Oversized)) => {
-                self.static_flow = StaticFlow::None;
-                self.response = Some(Response::gateway_error(TRANSPORT_ERR_OVERSIZED));
+            BodyOutcome::Failed(code) => {
+                self.body_flow = BodyFlow::None;
+                self.response = Some(Response::gateway_error(code));
                 true
             }
-            DiskOutcome::Chunk(Ok((chunk, next_reader))) => {
-                let is_fin = next_reader.is_none();
-                self.static_flow = next_reader.map_or(StaticFlow::None, StaticFlow::Idle);
-                self.response = Some(Response::static_chunk(chunk, is_fin));
-                true
-            }
-            DiskOutcome::Chunk(Err(())) => false,
+            BodyOutcome::Aborted => false,
         }
     }
 
@@ -1996,7 +2018,7 @@ impl Exchange {
         if !self.is_send_done {
             match answer(&request.op, catalog) {
                 Answer::Immediate(response) => self.response = Some(response),
-                Answer::Static { slug, route } => static_query = Some((slug, route)),
+                Answer::Static(head) => static_query = Some(head),
             }
         }
         let parsed = Parsed {
@@ -2007,13 +2029,32 @@ impl Exchange {
         Ok(Some(parsed))
     }
 
+    fn on_recv_fin(&mut self) -> Result<(), Violation> {
+        if self.expected_len != Some(self.received) {
+            return Err(Violation);
+        }
+        self.is_recv_done = true;
+        self.header_deadline = None;
+        Ok(())
+    }
+
+    fn on_recv_reset(&mut self) -> Option<u32> {
+        self.is_recv_done = true;
+        self.header_deadline = None;
+        if self.expected_len.is_some() {
+            return None;
+        }
+        self.end_send();
+        Some(ERR_CANCELLED)
+    }
+
     fn end_send(&mut self) {
         self.response = None;
         self.outgoing = [Bytes::new(), Bytes::new()];
         self.last_unacked_chunks = 0;
         self.awaiting_fin_ack = false;
         self.send_deadline = None;
-        self.static_flow = StaticFlow::None;
+        self.body_flow = BodyFlow::None;
         self.is_send_done = true;
     }
 
@@ -2024,12 +2065,12 @@ impl Exchange {
 
 struct Parsed {
     stops_body: bool,
-    static_query: Option<(Box<str>, Box<str>)>,
+    static_query: Option<RequestHead>,
 }
 
 enum Answer {
     Immediate(Response),
-    Static { slug: Box<str>, route: Box<str> },
+    Static(RequestHead),
 }
 
 struct Response {
@@ -2081,16 +2122,16 @@ impl Response {
         }
     }
 
-    fn static_head(total_len: u32, first_chunk: Bytes, is_fin: bool) -> Self {
+    fn body_head(content_type: u16, total_len: u32, chunk: Bytes, is_fin: bool) -> Self {
         Self {
-            head: Self::header_bytes(OUTCOME_OK, CONTENT_BYTES, 0, total_len),
-            body: first_chunk,
+            head: Self::header_bytes(OUTCOME_OK, content_type, 0, total_len),
+            body: chunk,
             is_heap: true,
             is_fin,
         }
     }
 
-    fn static_chunk(chunk: Bytes, is_fin: bool) -> Self {
+    fn body_chunk(chunk: Bytes, is_fin: bool) -> Self {
         Self {
             head: Bytes::new(),
             body: chunk,
@@ -2290,10 +2331,10 @@ fn answer(op: &Op<'_>, catalog: &Catalog) -> Answer {
             None => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
         },
         Op::Query { slug, path } => match catalog.find_app(slug.as_bytes()) {
-            Some(_) => Answer::Static {
+            Some(_) => Answer::Static(RequestHead {
                 slug: (*slug).into(),
                 route: (*path).into(),
-            },
+            }),
             None => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
         },
         Op::InvalidMeta => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_INVALID_ARG)),

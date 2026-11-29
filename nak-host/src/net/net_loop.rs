@@ -26,7 +26,7 @@ use super::{
 };
 use nak_transport::{
     Clock, ConnectRacer, RacerAction, SystemClock, TLS_MUX_SCRATCH_SIZE, TlsMux, Transport,
-    UDP_RECV_BUFFER_SIZE, UdpPort, UdpRecvOutcome, build_client_quic_config,
+    UDP_RECV_BATCH_SIZE, UDP_RECV_BUFFER_SIZE, UdpPort, UdpRecvOutcome, build_client_quic_config,
     build_client_tls_config, event_runs_read, event_runs_write,
 };
 
@@ -38,10 +38,10 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const UDP_RETRY_PAUSE: Duration = Duration::from_millis(100);
 const MAX_CACHED_ORIGINS: usize = 64;
 const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
-const UDP_RECV_BATCH_BUDGET: usize = 64;
+const UDP_DATAGRAMS_PER_TURN: usize = 64;
 const TURN_BUDGET: TurnBudget = TurnBudget {
     tcp_bytes: TCP_READ_BUFFER_SIZE,
-    udp_batches: UDP_RECV_BATCH_BUDGET,
+    udp_datagrams: UDP_DATAGRAMS_PER_TURN,
 };
 const MICROS_PER_SEC: f64 = 1e6;
 
@@ -166,7 +166,8 @@ impl NetLoop {
                 token => self.serve_tcp(token, runs_read, runs_write),
             }
         }
-        self.drain_udp(now, budget.udp_batches);
+        // A kernel batch holds one datagram on Windows and 32 on Linux, so both read the same count a turn
+        self.drain_udp(now, budget.udp_datagrams.div_ceil(UDP_RECV_BATCH_SIZE));
         self.drain_reads(now, budget.tcp_bytes);
         if !self.take_commands(now) {
             return false;
@@ -1027,7 +1028,7 @@ struct Buffers {
 #[derive(Copy, Clone)]
 struct TurnBudget {
     tcp_bytes: usize,
-    udp_batches: usize,
+    udp_datagrams: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]

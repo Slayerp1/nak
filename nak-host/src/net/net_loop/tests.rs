@@ -15,7 +15,7 @@ use crate::sandbox::test_support::TEST_KEY;
 const NOW_SECS: u64 = 1_795_737_600;
 const TEST_BUDGET: TurnBudget = TurnBudget {
     tcp_bytes: 4 * 1024,
-    udp_batches: 1,
+    udp_datagrams: 1,
 };
 const FLOOD_BUDGETS: usize = 8;
 const FLOOD_LEN: usize = FLOOD_BUDGETS * TEST_BUDGET.tcp_bytes;

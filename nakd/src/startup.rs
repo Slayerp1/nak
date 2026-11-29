@@ -15,6 +15,7 @@ use nak_transport::{DelegationCheckError, verify_delegation};
 
 use crate::catalog::{Catalog, read_single_file_stem};
 use crate::static_files::StaticDir;
+use crate::upstream::Upstreams;
 
 pub const DEFAULT_MAX_MEMORY_MIB: usize = 512;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
@@ -43,6 +44,8 @@ const FDS_PER_IO_WORKER: usize = 4;
 const FDS_PER_BIND: usize = 2;
 const MIN_TCP_CONNECTIONS: usize = 16;
 const MIN_OPEN_FILES: usize = 16;
+const BASE_UPSTREAM_SOCKETS: usize = 1024;
+const MIN_UPSTREAM_SOCKETS: usize = 16;
 const NOFILE_HINT: &str = "LimitNOFILE= in a systemd unit, ulimit -n in a shell";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -84,12 +87,14 @@ impl ServerLimits {
 
 #[rustfmt::skip]
 pub struct ServeOptions {
-    pub target : PathBuf,
-    pub binds  : Vec<IpAddr>,
+    pub target    : PathBuf,
+    pub binds     : Vec<IpAddr>,
     /// Defaults to `DEFAULT_DEV_PORT` on dev binds and `DEFAULT_PORT` on public binds. `Some(0)` binds an OS-assigned port.
-    pub port   : Option<u16>,
-    pub keys   : KeyFiles,
-    pub limits : ServerLimits,
+    pub port      : Option<u16>,
+    pub keys      : KeyFiles,
+    pub limits    : ServerLimits,
+    /// The texts of `--upstream`, each `[slug[:prefix]=]addr`, which `Site::prepare` parses and checks.
+    pub upstreams : Vec<String>,
 }
 
 pub enum KeyFiles {
@@ -109,6 +114,7 @@ pub struct Site {
     pub(crate) port         : u16,
     pub(crate) limits       : ServerLimits,
     pub(crate) single_file  : Option<PathBuf>,
+    pub(crate) upstreams    : Arc<Upstreams>,
     is_dev    : bool,
     link_host : String,
     publisher : [u8; KEY_SIZE],
@@ -223,7 +229,13 @@ impl Site {
         } else {
             Catalog::load_file(target, &publisher, &mut notices)?
         };
-        let static_dir = Arc::new(StaticDir::new(abs_files_dir, abs_secret_key));
+        let upstreams = Upstreams::parse(&options.upstreams, &catalog)?;
+        let hidden_folders = upstreams.collect_hidden_folders(&abs_files_dir);
+        let static_dir = Arc::new(StaticDir::new(
+            abs_files_dir,
+            abs_secret_key,
+            hidden_folders,
+        ));
         Ok(Self {
             catalog: Arc::new(catalog),
             static_dir,
@@ -235,6 +247,7 @@ impl Site {
             port,
             limits: options.limits,
             single_file: (!metadata.is_dir()).then(|| target.clone()),
+            upstreams: Arc::new(upstreams),
             is_dev,
             link_host,
             publisher,
@@ -263,22 +276,24 @@ impl Site {
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ServerSizing {
-    pub(crate) io_workers          : usize,
-    pub(crate) disk_workers        : usize,
-    pub(crate) router_workers      : usize,
-    pub(crate) max_router_jobs     : usize,
-    pub(crate) max_tcp_connections : usize,
-    pub(crate) max_open_files      : usize,
-    pub(crate) ticket_capacity     : usize,
-    pub(crate) expected_token_uses : u64,
+    pub(crate) io_workers           : usize,
+    pub(crate) disk_workers         : usize,
+    pub(crate) router_workers       : usize,
+    pub(crate) max_router_jobs      : usize,
+    pub(crate) max_tcp_connections  : usize,
+    pub(crate) max_open_files       : usize,
+    pub(crate) max_upstream_sockets : usize,
+    pub(crate) ticket_capacity      : usize,
+    pub(crate) expected_token_uses  : u64,
     max_connections : usize,
     open_file_limit : Option<u64>,
     wanted_fds      : usize,
 }
 
 impl ServerSizing {
-    /// Sizes a server from its flags, its cores, its open file limit and the `router_workers` of its `Router`, `0`
-    /// for a `Router` without routes.
+    /// Sizes a server from its flags, its cores, its open file limit, the `router_workers` of its `Router`, `0` for a
+    /// `Router` without routes, and the count of its distinct upstream addresses. Without an upstream the server holds
+    /// zero upstream sockets.
     pub(crate) fn calculate(
         limits: &ServerLimits,
         bind_count: usize,
@@ -286,6 +301,7 @@ impl ServerSizing {
         parallelism: usize,
         open_file_limit: Option<u64>,
         router_workers: usize,
+        upstream_addresses: usize,
     ) -> Result<Self, String> {
         let memory_scale = (limits.max_memory_bytes / (DEFAULT_MAX_MEMORY_MIB << 20)).max(1);
         let wanted_files =
@@ -293,22 +309,32 @@ impl ServerSizing {
         let fixed_fds = SPARE_FDS.saturating_add(
             io_workers.saturating_mul(FDS_PER_IO_WORKER + FDS_PER_BIND * bind_count),
         );
+        let wanted_sockets = if upstream_addresses > 0 {
+            limits.max_connections.max(BASE_UPSTREAM_SOCKETS)
+        } else {
+            0
+        };
         let wanted_fds = fixed_fds
             .saturating_add(limits.max_connections)
-            .saturating_add(wanted_files);
-        let (max_tcp_connections, max_open_files) = match open_file_limit {
-            Some(limit) => {
-                fit_open_file_limit(limit, fixed_fds, limits.max_connections, wanted_files)?
-            }
-            None => (limits.max_connections, wanted_files),
+            .saturating_add(wanted_files)
+            .saturating_add(wanted_sockets);
+        let wanted = FdCounts {
+            tcp_connections: limits.max_connections,
+            open_files: wanted_files,
+            upstream_sockets: wanted_sockets,
+        };
+        let fitted = match open_file_limit {
+            Some(limit) => fit_open_file_limit(limit, fixed_fds, wanted)?,
+            None => wanted,
         };
         Ok(Self {
             io_workers,
             disk_workers: parallelism.clamp(MIN_DISK_WORKERS, MAX_DISK_WORKERS),
             router_workers,
             max_router_jobs: router_workers.saturating_mul(ROUTER_JOBS_PER_WORKER),
-            max_tcp_connections,
-            max_open_files,
+            max_tcp_connections: fitted.tcp_connections,
+            max_open_files: fitted.open_files,
+            max_upstream_sockets: fitted.upstream_sockets,
             ticket_capacity: BASE_SESSION_TICKETS.saturating_mul(memory_scale),
             expected_token_uses: BASE_TOKEN_USES.saturating_mul(memory_scale as u64),
             max_connections: limits.max_connections,
@@ -332,8 +358,16 @@ impl ServerSizing {
                 format_count(self.disk_workers, "disk thread"),
             )
         };
+        let sockets = if self.max_upstream_sockets > 0 {
+            format!(
+                ", {}",
+                format_count(self.max_upstream_sockets, "upstream socket")
+            )
+        } else {
+            String::new()
+        };
         let mut line = format!(
-            "{threads}, up to {} ({} over TCP), {} and {}",
+            "{threads}, up to {} ({} over TCP), {}{sockets} and {}",
             format_count(self.max_connections, "connection"),
             self.max_tcp_connections,
             format_count(self.max_open_files, "open static file"),
@@ -503,32 +537,51 @@ fn is_inside(path: &Path, dir: &Path) -> bool {
     }
 }
 
-fn fit_open_file_limit(
-    limit: u64,
-    fixed_fds: usize,
-    max_connections: usize,
-    wanted_files: usize,
-) -> Result<(usize, usize), String> {
+fn fit_open_file_limit(limit: u64, fixed_fds: usize, wanted: FdCounts) -> Result<FdCounts, String> {
     let room = usize::try_from(limit)
         .unwrap_or(usize::MAX)
         .saturating_sub(fixed_fds);
-    let wanted = max_connections.saturating_add(wanted_files);
-    if room < MIN_TCP_CONNECTIONS + MIN_OPEN_FILES {
+    let total = wanted
+        .tcp_connections
+        .saturating_add(wanted.open_files)
+        .saturating_add(wanted.upstream_sockets);
+    let min_sockets = if wanted.upstream_sockets > 0 {
+        MIN_UPSTREAM_SOCKETS
+    } else {
+        0
+    };
+    if room < MIN_TCP_CONNECTIONS + MIN_OPEN_FILES + min_sockets {
+        let sockets = if min_sockets > 0 {
+            format!(", {MIN_OPEN_FILES} open files and {MIN_UPSTREAM_SOCKETS} upstream sockets")
+        } else {
+            format!(" and {MIN_OPEN_FILES} open files")
+        };
         return Err(format!(
-            "the open file limit of {limit} leaves room for fewer than {MIN_TCP_CONNECTIONS} TCP connections and \
-             {MIN_OPEN_FILES} open files, raise it to {} ({NOFILE_HINT})",
-            fixed_fds.saturating_add(wanted)
+            "the open file limit of {limit} leaves room for fewer than {MIN_TCP_CONNECTIONS} TCP connections{sockets}, \
+             raise it to {} ({NOFILE_HINT})",
+            fixed_fds.saturating_add(total)
         ));
     }
-    if room >= wanted {
-        return Ok((max_connections, wanted_files));
+    if room >= total {
+        return Ok(wanted);
     }
-    let proportional = (wanted_files as u128 * room as u128 / wanted as u128) as usize;
-    let max_open_files = proportional.clamp(
-        MIN_OPEN_FILES,
-        room - MIN_TCP_CONNECTIONS.min(max_connections),
-    );
-    Ok(((room - max_open_files).min(max_connections), max_open_files))
+    let min_tcp = MIN_TCP_CONNECTIONS.min(wanted.tcp_connections);
+    let scale = |count: usize| (count as u128 * room as u128 / total as u128) as usize;
+    let open_files = scale(wanted.open_files).clamp(MIN_OPEN_FILES, room - min_tcp - min_sockets);
+    let upstream_sockets =
+        scale(wanted.upstream_sockets).clamp(min_sockets, room - min_tcp - open_files);
+    Ok(FdCounts {
+        tcp_connections: (room - open_files - upstream_sockets).min(wanted.tcp_connections),
+        open_files,
+        upstream_sockets,
+    })
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct FdCounts {
+    tcp_connections: usize,
+    open_files: usize,
+    upstream_sockets: usize,
 }
 
 #[cfg(test)]

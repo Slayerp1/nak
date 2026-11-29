@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::mpsc;
 
@@ -329,13 +329,99 @@ fn a_hub_thread_pushes_into_an_open_stream_of_a_real_server_and_its_dropped_writ
     assert_eq!(client.read_reply(stream, usize::MAX), b"ab   c");
 }
 
+#[test]
+fn a_real_server_forwards_a_query_and_an_action_to_an_upstream_that_the_test_thread_accepts_and_answers()
+ {
+    let dir = TempDir::create("upstream-real");
+    dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
+    let keys = TempDir::create("upstream-real-keys");
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let server = start_server_with_upstreams(&dir, &keys, Router::new(), vec![address]);
+    assert!(
+        server.notices()[0].contains("upstream sockets"),
+        "{:?}",
+        server.notices()
+    );
+    let mut client = RealClient::connect(server.port());
+    let head_size = size_of::<ResponseHeader>();
+    for (op, body) in [
+        (WIRE_OP_QUERY, &b""[..]),
+        (WIRE_OP_ACTION, &b"amount=7"[..]),
+    ] {
+        let request = [
+            build_request(op, b"", b"/feed?x=1", b"", body.len() as u32),
+            body.to_vec(),
+        ]
+        .concat();
+        let stream = client.open(request);
+        let (mut upstream, _) = listener.accept().unwrap();
+        let mut header = [0u8; 16];
+        upstream.read_exact(&mut header).unwrap();
+        let header = nak_abi::wire::RequestHeader::from_le_bytes(&header);
+        assert_eq!((header.wire_op, header.slug_len), (op, 0));
+        let mut rest =
+            vec![0; usize::from(header.path_len) + usize::from(header.meta_len) + body.len()];
+        upstream.read_exact(&mut rest).unwrap();
+        assert!(rest.starts_with(b"/feed?x=1"));
+        assert!(rest.ends_with(&[b"nak-client-ip127.0.0.1".as_slice(), body].concat()));
+        let reply = ResponseHeader {
+            outcome: nak_abi::wire::OUTCOME_OK,
+            reserved: 0,
+            content_type: CONTENT_BYTES,
+            code: 0,
+            body_len_hint: 5,
+        };
+        upstream.write_all(&reply.to_le_bytes()).unwrap();
+        upstream.write_all(b"fresh").unwrap();
+        let received = client.read_reply(stream, usize::MAX);
+        assert_eq!(&received[head_size..], b"fresh");
+        assert_eq!(
+            upstream.read(&mut [0; 1]).unwrap_err().kind(),
+            ErrorKind::ConnectionReset,
+            "nakd closes the socket with a reset"
+        );
+    }
+}
+
+#[test]
+fn an_upstream_socket_locks_64_kib_of_kernel_buffer_in_each_direction() {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let socket =
+        UpstreamSocket::dial(&UpstreamAddress::Ip(listener.local_addr().unwrap())).unwrap();
+    let socket = match &socket {
+        UpstreamSocket::Tcp(socket) => SockRef::from(socket),
+        #[cfg(unix)]
+        UpstreamSocket::Unix(_) => unreachable!("an IP address dials TCP"),
+    };
+    let sizes = (
+        socket.recv_buffer_size().unwrap(),
+        socket.send_buffer_size().unwrap(),
+    );
+    // Linux reports twice the size that was set, for its bookkeeping
+    assert!(
+        matches!(sizes, (65536, 65536) | (131072, 131072)),
+        "{sizes:?}"
+    );
+}
+
 fn start_server(dir: &TempDir, keys: &TempDir, router: Router) -> Server {
+    start_server_with_upstreams(dir, keys, router, Vec::new())
+}
+
+fn start_server_with_upstreams(
+    dir: &TempDir,
+    keys: &TempDir,
+    router: Router,
+    upstreams: Vec<String>,
+) -> Server {
     let options = ServeOptions {
         target: dir.path().to_owned(),
         binds: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
         port: Some(0),
         keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
         limits: ServerLimits::default(),
+        upstreams,
     };
     let site = Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap();
     Server::start(&site, router).unwrap()
@@ -441,6 +527,7 @@ fn start_test_loop(name: &str) -> (TempDir, TempDir, IoLoop, SocketAddr) {
         port: Some(0),
         keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
         limits: ServerLimits::default(),
+        upstreams: Vec::new(),
     };
     let site = Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap();
     let sizing = build_test_sizing(&site.limits);

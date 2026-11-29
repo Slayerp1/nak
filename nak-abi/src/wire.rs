@@ -72,6 +72,8 @@ pub const MAX_SQE_META_LEN: usize = 4096;
 /// Maximum metadata size forwarded to a gateway, leaving headroom for `nakd`-appended pairs.
 pub const MAX_UPSTREAM_META_LEN: usize = MAX_SQE_META_LEN + 256;
 pub const MAX_SQE_META_PAIRS: usize = 32;
+/// Maximum metadata pairs forwarded to a gateway, the pairs of a client and the two that `nakd` appends.
+pub const MAX_UPSTREAM_META_PAIRS: usize = MAX_SQE_META_PAIRS + 2;
 /// Maximum request bytes submitted in one frame, which also caps any single request body.
 pub const MAX_SQE_SEND_BYTES_PER_FRAME: u32 = 16 * 1024 * 1024;
 pub const MAX_SQE_RECV_LEN: u32 = 16 * 1024 * 1024;
@@ -347,64 +349,25 @@ pub fn is_valid_slug(slug: &[u8]) -> bool {
 
 /// Validates a client `RequestHeader` (excluding the variable-length slug, route, and metadata bytes).
 pub fn validate_request_header(header: &RequestHeader) -> Result<(), WireError> {
-    if header.wire_version != NAK1_WIRE_VERSION {
-        return Err(WireError::UnsupportedVersion(header.wire_version));
+    validate_header_fields(header, MAX_SQE_META_LEN)
+}
+
+/// Validates a `RequestHeader` that `nakd` forwards to an upstream, a `QUERY`, `ACTION` or `STREAM` without a slug or
+/// flags whose metadata may reach `MAX_UPSTREAM_META_LEN` with the pairs that `nakd` appends.
+pub fn validate_upstream_request_header(header: &RequestHeader) -> Result<(), WireError> {
+    if !matches!(
+        header.wire_op,
+        WIRE_OP_QUERY | WIRE_OP_ACTION | WIRE_OP_STREAM
+    ) {
+        return Err(WireError::UnknownOp(header.wire_op));
     }
-    if header.flags & !REQ_FLAG_0RTT != 0 {
+    if header.flags != 0 {
         return Err(WireError::UnknownFlags(header.flags));
     }
-    if usize::from(header.slug_len) > MAX_SLUG_LEN {
+    if header.slug_len != 0 {
         return Err(WireError::SlugLength(header.slug_len));
     }
-    match header.wire_op {
-        WIRE_OP_LIST_APPS | WIRE_OP_FETCH_SYM => {
-            if header.content_type != 0 {
-                return Err(WireError::ContentType(header.content_type));
-            }
-            if header.wire_op == WIRE_OP_LIST_APPS && header.slug_len != 0 {
-                return Err(WireError::SlugLength(header.slug_len));
-            }
-            if header.path_len != 0 {
-                return Err(WireError::PathLength(header.path_len));
-            }
-            if header.meta_len != 0 {
-                return Err(WireError::MetaLength(header.meta_len));
-            }
-            if header.body_len != 0 {
-                return Err(WireError::BodyLength(header.body_len));
-            }
-        }
-        WIRE_OP_QUERY | WIRE_OP_ACTION | WIRE_OP_STREAM => {
-            if !(1..=MAX_ROUTE_LEN).contains(&usize::from(header.path_len)) {
-                return Err(WireError::PathLength(header.path_len));
-            }
-            if usize::from(header.meta_len) > MAX_SQE_META_LEN {
-                return Err(WireError::MetaLength(header.meta_len));
-            }
-            if header.body_len > MAX_SQE_SEND_BYTES_PER_FRAME {
-                return Err(WireError::BodyLength(header.body_len));
-            }
-        }
-        op => return Err(WireError::UnknownOp(op)),
-    }
-    if header.flags & REQ_FLAG_0RTT != 0 {
-        // @SECURITY 0-RTT early data is replayable on the network path, so restrict it to idempotent reads and
-        // metadata-free queries within `MAX_0RTT_REPLAY_BYTES`
-        let total = size_of::<RequestHeader>()
-            + usize::from(header.slug_len)
-            + usize::from(header.path_len)
-            + usize::from(header.meta_len)
-            + header.body_len as usize;
-        let is_eligible = match header.wire_op {
-            WIRE_OP_LIST_APPS | WIRE_OP_FETCH_SYM => true,
-            WIRE_OP_QUERY => header.meta_len == 0 && total <= MAX_0RTT_REPLAY_BYTES,
-            _ => false,
-        };
-        if !is_eligible {
-            return Err(WireError::EarlyDataNotAllowed);
-        }
-    }
-    Ok(())
+    validate_header_fields(header, MAX_UPSTREAM_META_LEN)
 }
 
 pub fn validate_response_header(header: &ResponseHeader) -> Result<(), WireError> {
@@ -602,6 +565,67 @@ struct SplitEntry<'a> {
 struct SplitPeer<'a> {
     url: &'a str,
     rest: &'a [u8],
+}
+
+fn validate_header_fields(header: &RequestHeader, max_meta_len: usize) -> Result<(), WireError> {
+    if header.wire_version != NAK1_WIRE_VERSION {
+        return Err(WireError::UnsupportedVersion(header.wire_version));
+    }
+    if header.flags & !REQ_FLAG_0RTT != 0 {
+        return Err(WireError::UnknownFlags(header.flags));
+    }
+    if usize::from(header.slug_len) > MAX_SLUG_LEN {
+        return Err(WireError::SlugLength(header.slug_len));
+    }
+    match header.wire_op {
+        WIRE_OP_LIST_APPS | WIRE_OP_FETCH_SYM => {
+            if header.content_type != 0 {
+                return Err(WireError::ContentType(header.content_type));
+            }
+            if header.wire_op == WIRE_OP_LIST_APPS && header.slug_len != 0 {
+                return Err(WireError::SlugLength(header.slug_len));
+            }
+            if header.path_len != 0 {
+                return Err(WireError::PathLength(header.path_len));
+            }
+            if header.meta_len != 0 {
+                return Err(WireError::MetaLength(header.meta_len));
+            }
+            if header.body_len != 0 {
+                return Err(WireError::BodyLength(header.body_len));
+            }
+        }
+        WIRE_OP_QUERY | WIRE_OP_ACTION | WIRE_OP_STREAM => {
+            if !(1..=MAX_ROUTE_LEN).contains(&usize::from(header.path_len)) {
+                return Err(WireError::PathLength(header.path_len));
+            }
+            if usize::from(header.meta_len) > max_meta_len {
+                return Err(WireError::MetaLength(header.meta_len));
+            }
+            if header.body_len > MAX_SQE_SEND_BYTES_PER_FRAME {
+                return Err(WireError::BodyLength(header.body_len));
+            }
+        }
+        op => return Err(WireError::UnknownOp(op)),
+    }
+    if header.flags & REQ_FLAG_0RTT != 0 {
+        // @SECURITY 0-RTT early data is replayable on the network path, so restrict it to idempotent reads and
+        // metadata-free queries within `MAX_0RTT_REPLAY_BYTES`
+        let total = size_of::<RequestHeader>()
+            + usize::from(header.slug_len)
+            + usize::from(header.path_len)
+            + usize::from(header.meta_len)
+            + header.body_len as usize;
+        let is_eligible = match header.wire_op {
+            WIRE_OP_LIST_APPS | WIRE_OP_FETCH_SYM => true,
+            WIRE_OP_QUERY => header.meta_len == 0 && total <= MAX_0RTT_REPLAY_BYTES,
+            _ => false,
+        };
+        if !is_eligible {
+            return Err(WireError::EarlyDataNotAllowed);
+        }
+    }
+    Ok(())
 }
 
 fn split_catalog_entry(bytes: &[u8]) -> Result<SplitEntry<'_>, CatalogError> {

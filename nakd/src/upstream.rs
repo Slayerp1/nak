@@ -1,0 +1,440 @@
+//! The `--upstream [slug[:prefix]=]addr` gateway of `nakd`, with the parse and the startup checks of the flag and the
+//! match of a request. It encodes the request forwarded to an upstream with the gateway metadata and parses the response.
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use bytes::{BufMut, Bytes, BytesMut};
+
+use nak_abi::wire::{
+    MAX_ROUTE_LEN, MAX_SQE_RECV_LEN, NAK1_WIRE_VERSION, RequestHeader, ResponseHeader, WireError,
+    is_valid_slug, validate_response_header,
+};
+
+use crate::catalog::Catalog;
+use crate::router::Router;
+
+const REQUEST_SIZE: usize = size_of::<RequestHeader>();
+const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
+const MAX_READ_LEN: usize = 64 * 1024;
+const META_PAIR_PREFIX_SIZE: usize = 2 * size_of::<u16>();
+const CLIENT_IP_KEY: &[u8] = b"nak-client-ip";
+const EARLY_DATA_KEY: &[u8] = b"nak-early-data";
+const UNIX_SCHEME: &str = "unix:";
+const ADDRESS_FORMS: &str =
+    "an IP address with a port (127.0.0.1:9001 or [::1]:9001) or unix:/absolute/path";
+
+#[derive(Default)]
+pub(crate) struct Upstreams {
+    entries: Vec<Upstream>,
+}
+
+impl Upstreams {
+    pub(crate) fn parse(texts: &[String], catalog: &Catalog) -> Result<Self, String> {
+        let mut entries: Vec<Upstream> = Vec::with_capacity(texts.len());
+        for text in texts {
+            let upstream = parse_upstream(text)?;
+            if catalog.find_app(upstream.slug.as_bytes()).is_none() {
+                return Err(if upstream.slug.is_empty() {
+                    format!(
+                        "--upstream '{text}' sends requests of the root app, which needs index.nak in the served folder"
+                    )
+                } else {
+                    format!(
+                        "--upstream '{text}' sends requests of the app '{}', which needs {}.nak in the served folder",
+                        upstream.slug, upstream.slug
+                    )
+                });
+            }
+            if entries.iter().any(|other| other.slug == upstream.slug) {
+                return Err(format!(
+                    "{} has two --upstream flags, and an app has one upstream",
+                    format_app(&upstream.slug)
+                ));
+            }
+            entries.push(upstream);
+        }
+        Ok(Self { entries })
+    }
+
+    pub(crate) fn check_mounts(&self, router: &Router) -> Result<(), String> {
+        match self
+            .entries
+            .iter()
+            .find(|upstream| router.has_mount(&upstream.slug))
+        {
+            Some(upstream) => Err(format!(
+                "{} has a Router mount and an --upstream, and an app has one of them",
+                format_app(&upstream.slug)
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// The folders whose files the upstreams take over: `<dir>/<slug>/<prefix>` for an upstream with a prefix, and
+    /// `<dir>/<slug>` for one without a prefix on a slug other than the root.
+    pub(crate) fn collect_hidden_folders(&self, files_dir: &Path) -> Vec<PathBuf> {
+        self.entries
+            .iter()
+            .filter_map(|upstream| {
+                let mut path = files_dir.to_owned();
+                if !upstream.slug.is_empty() {
+                    path.push(upstream.slug.as_ref());
+                }
+                match &upstream.prefix {
+                    Some(prefix) => {
+                        for segment in prefix[1..].split('/') {
+                            // A segment such as `c:x` parses as a drive on Windows, where `push` replaces the path and
+                            // a folder of that name cannot exist
+                            if Path::new(segment).file_name() != Some(segment.as_ref()) {
+                                return None;
+                            }
+                            path.push(segment);
+                        }
+                    }
+                    None if upstream.slug.is_empty() => return None,
+                    None => {}
+                }
+                Some(path)
+            })
+            .collect()
+    }
+
+    pub(crate) fn find(&self, slug: &str, route: &str) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|upstream| upstream.slug.as_ref() == slug && upstream.matches(route))
+    }
+
+    pub(crate) fn address(&self, index: usize) -> &UpstreamAddress {
+        &self.entries[index].address
+    }
+
+    pub(crate) fn count_addresses(&self) -> usize {
+        let mut seen: Vec<&UpstreamAddress> = Vec::with_capacity(self.entries.len());
+        for upstream in &self.entries {
+            if !seen.contains(&&upstream.address) {
+                seen.push(&upstream.address);
+            }
+        }
+        seen.len()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UpstreamAddress {
+    Ip(SocketAddr),
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+impl fmt::Display for UpstreamAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ip(address) => write!(f, "{address}"),
+            #[cfg(unix)]
+            Self::Unix(path) => write!(f, "{UNIX_SCHEME}{}", path.display()),
+        }
+    }
+}
+
+#[rustfmt::skip]
+pub(crate) struct ForwardedHead<'a> {
+    pub(crate) wire_op      : u8,
+    pub(crate) content_type : u16,
+    pub(crate) path         : &'a str,
+    pub(crate) meta         : &'a [u8],
+    pub(crate) body_len     : u32,
+    pub(crate) peer_ip      : IpAddr,
+    pub(crate) is_early     : bool,
+}
+
+/// Encodes `[RequestHeader | path | metadata | gateway pairs]` once, with `slug_len = 0` and `flags = 0`. The gateway
+/// pairs are `nak-client-ip`, and `nak-early-data` set to `1` on an early `QUERY`.
+pub(crate) fn encode_request(head: &ForwardedHead<'_>) -> Bytes {
+    let client_ip = head.peer_ip.to_canonical().to_string();
+    let mut pairs: [(&[u8], &[u8]); 2] = [(CLIENT_IP_KEY, client_ip.as_bytes()), (b"", b"")];
+    let mut pair_count = 1;
+    if head.is_early {
+        pairs[1] = (EARLY_DATA_KEY, b"1");
+        pair_count = 2;
+    }
+    let pairs = &pairs[..pair_count];
+    let gateway_len: usize = pairs
+        .iter()
+        .map(|(key, value)| META_PAIR_PREFIX_SIZE + key.len() + value.len())
+        .sum();
+    let meta_len = head.meta.len() + gateway_len;
+    let header = RequestHeader {
+        wire_version: NAK1_WIRE_VERSION,
+        wire_op: head.wire_op,
+        flags: 0,
+        content_type: head.content_type,
+        slug_len: 0,
+        path_len: head.path.len() as u16,
+        meta_len: meta_len as u16,
+        body_len: head.body_len,
+    };
+    let mut bytes = BytesMut::with_capacity(REQUEST_SIZE + head.path.len() + meta_len);
+    bytes.put_slice(&header.to_le_bytes());
+    bytes.put_slice(head.path.as_bytes());
+    bytes.put_slice(head.meta);
+    for (key, value) in pairs {
+        bytes.put_u16_le(key.len() as u16);
+        bytes.put_u16_le(value.len() as u16);
+        bytes.put_slice(key);
+        bytes.put_slice(value);
+    }
+    bytes.freeze()
+}
+
+#[rustfmt::skip]
+pub(crate) struct ResponseReader {
+    head          : [u8; RESPONSE_SIZE],
+    head_len      : usize,
+    body_len_hint : u32,
+    received      : usize,
+    is_capped     : bool,
+}
+
+pub(crate) enum BodyStep {
+    Chunk { len: usize, is_end: bool },
+    PastEnd { len: usize },
+    PastCap,
+}
+
+impl ResponseReader {
+    pub(crate) fn new() -> Self {
+        Self {
+            head: [0; RESPONSE_SIZE],
+            head_len: 0,
+            body_len_hint: 0,
+            received: 0,
+            is_capped: true,
+        }
+    }
+
+    pub(crate) fn has_head(&self) -> bool {
+        self.head_len == RESPONSE_SIZE
+    }
+
+    pub(crate) fn has_bytes(&self) -> bool {
+        self.head_len > 0
+    }
+
+    pub(crate) fn head_bytes(&self) -> &[u8; RESPONSE_SIZE] {
+        &self.head
+    }
+
+    /// The length of the next read. It is the rest of the head, then one byte past what the body may still hold, so
+    /// the read that would pass its end finds the byte.
+    pub(crate) fn read_len(&self) -> usize {
+        if !self.has_head() {
+            return RESPONSE_SIZE - self.head_len;
+        }
+        match self.find_remaining() {
+            Some(remaining) => (remaining + 1).min(MAX_READ_LEN),
+            None => MAX_READ_LEN,
+        }
+    }
+
+    pub(crate) fn take_head(&mut self, bytes: &[u8]) -> Option<Result<ResponseHeader, WireError>> {
+        self.head[self.head_len..self.head_len + bytes.len()].copy_from_slice(bytes);
+        self.head_len += bytes.len();
+        if !self.has_head() {
+            return None;
+        }
+        let header = ResponseHeader::from_le_bytes(&self.head);
+        self.body_len_hint = header.body_len_hint;
+        Some(validate_response_header(&header).map(|()| header))
+    }
+
+    pub(crate) fn lift_cap(&mut self) {
+        self.is_capped = false;
+    }
+
+    pub(crate) fn is_body_done(&self) -> bool {
+        self.has_head()
+            && self.body_len_hint != u32::MAX
+            && self.received == self.body_len_hint as usize
+    }
+
+    pub(crate) fn ends_on_eof(&self) -> bool {
+        self.body_len_hint == u32::MAX
+    }
+
+    pub(crate) fn take_body(&mut self, len: usize) -> BodyStep {
+        match self.find_remaining() {
+            Some(remaining) if len > remaining => {
+                if self.body_len_hint == u32::MAX {
+                    BodyStep::PastCap
+                } else {
+                    self.received += remaining;
+                    BodyStep::PastEnd { len: remaining }
+                }
+            }
+            _ => {
+                self.received += len;
+                BodyStep::Chunk {
+                    len,
+                    is_end: self.is_body_done(),
+                }
+            }
+        }
+    }
+
+    fn find_remaining(&self) -> Option<usize> {
+        if self.body_len_hint != u32::MAX {
+            Some(self.body_len_hint as usize - self.received)
+        } else if self.is_capped {
+            Some(MAX_SQE_RECV_LEN as usize - self.received)
+        } else {
+            None
+        }
+    }
+}
+
+struct Upstream {
+    slug: Box<str>,
+    prefix: Option<Box<str>>,
+    address: UpstreamAddress,
+}
+
+impl Upstream {
+    /// Matches the path of `route` without its `?query`, byte for byte, when it equals the prefix or continues it
+    /// with `/`.
+    fn matches(&self, route: &str) -> bool {
+        let Some(prefix) = &self.prefix else {
+            return true;
+        };
+        let path = route.split_once('?').map_or(route, |(path, _)| path);
+        path.strip_prefix(prefix.as_ref())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }
+}
+
+fn parse_upstream(text: &str) -> Result<Upstream, String> {
+    let (spec, address) = match text.split_once('=') {
+        Some((spec, address)) => (Some(spec), address),
+        None => (None, text),
+    };
+    let (slug, prefix) = match spec {
+        None => ("", None),
+        Some("") => {
+            return Err(format!(
+                "--upstream '{text}' names neither an app nor a prefix before '='"
+            ));
+        }
+        Some(spec) if spec.starts_with('/') => ("", Some(spec)),
+        Some(spec) => match spec.split_once(':') {
+            Some((slug, prefix)) => (slug, Some(prefix)),
+            None => (spec, None),
+        },
+    };
+    if spec.is_some_and(|spec| !spec.starts_with('/')) {
+        if slug.is_empty() {
+            return Err(format!("--upstream '{text}' names an empty app before ':'"));
+        }
+        if !is_valid_slug(slug.as_bytes()) {
+            return Err(format!(
+                "--upstream '{text}' names the app '{slug}', and a slug holds a-z, 0-9, '-' and '_' up to 64 bytes"
+            ));
+        }
+    }
+    if let Some(prefix) = prefix
+        && let Err(reason) = check_prefix(prefix)
+    {
+        return Err(format!(
+            "--upstream '{text}' has the prefix '{prefix}', which {reason}"
+        ));
+    }
+    Ok(Upstream {
+        slug: slug.into(),
+        prefix: prefix.map(Into::into),
+        address: parse_address(text, address)?,
+    })
+}
+
+fn check_prefix(prefix: &str) -> Result<(), &'static str> {
+    let Some(rest) = prefix.strip_prefix('/') else {
+        return Err("does not start with '/'");
+    };
+    if prefix.len() > MAX_ROUTE_LEN {
+        return Err("is longer than a route of 4096 bytes");
+    }
+    for segment in rest.split('/') {
+        if segment.is_empty() {
+            return Err("has an empty segment");
+        }
+        if matches!(segment, "." | "..") {
+            return Err("has a '.' or '..' segment");
+        }
+        let has_refused_byte = segment
+            .bytes()
+            .any(|byte| byte <= 0x20 || matches!(byte, 0x7F | b'?' | b'#' | b'\\'));
+        if has_refused_byte {
+            return Err("holds a space, a control byte, '?', '#' or '\\'");
+        }
+    }
+    Ok(())
+}
+
+fn parse_address(text: &str, address: &str) -> Result<UpstreamAddress, String> {
+    if let Some(path) = address.strip_prefix(UNIX_SCHEME) {
+        return parse_unix_address(text, path);
+    }
+    let Ok(socket) = address.parse::<SocketAddr>() else {
+        return Err(format!(
+            "--upstream '{text}' has the address '{address}', and an upstream is {ADDRESS_FORMS}, since nakd does not resolve host names"
+        ));
+    };
+    if socket.port() == 0 {
+        return Err(format!(
+            "--upstream '{text}' has port 0, and an upstream needs the port it listens on"
+        ));
+    }
+    let ip = socket.ip().to_canonical();
+    let is_broadcast = matches!(ip, IpAddr::V4(ip) if ip.is_broadcast());
+    if ip.is_unspecified() || ip.is_multicast() || is_broadcast {
+        return Err(format!(
+            "--upstream '{text}' has the address {ip}, which is unspecified, multicast or broadcast"
+        ));
+    }
+    Ok(UpstreamAddress::Ip(socket))
+}
+
+#[cfg(unix)]
+fn parse_unix_address(text: &str, path: &str) -> Result<UpstreamAddress, String> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return Err(format!(
+            "--upstream '{text}' has a relative unix: path, and a socket path starts with '/'"
+        ));
+    }
+    if std::os::unix::net::SocketAddr::from_pathname(path).is_err() {
+        return Err(format!(
+            "--upstream '{text}' has a unix: path that a socket address cannot hold (a NUL byte, or a length past the limit of this system)"
+        ));
+    }
+    Ok(UpstreamAddress::Unix(path.to_owned()))
+}
+
+#[cfg(not(unix))]
+fn parse_unix_address(text: &str, _path: &str) -> Result<UpstreamAddress, String> {
+    Err(format!(
+        "--upstream '{text}' has a unix: address, and this system does not support Unix sockets"
+    ))
+}
+
+fn format_app(slug: &str) -> String {
+    if slug.is_empty() {
+        "the root app".to_owned()
+    } else {
+        format!("the app '{slug}'")
+    }
+}
+
+#[cfg(test)]
+mod tests;

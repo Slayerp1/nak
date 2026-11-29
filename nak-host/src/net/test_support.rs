@@ -38,6 +38,7 @@ impl LocalServer {
             port: Some(0),
             keys: KeyFiles::Publisher(key_path),
             limits: nakd::ServerLimits::default(),
+            upstreams: Vec::new(),
         };
         let site = Site::prepare(&options, now_secs).expect("nakd accepts the test folder");
         let server = Server::start(&site, nakd::Router::new()).expect("nakd binds a loopback port");

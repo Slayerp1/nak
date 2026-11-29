@@ -156,6 +156,7 @@ struct ParsedFlags {
     max_connections        : Option<usize>,
     max_connections_per_ip : Option<usize>,
     max_handshakes_per_ip  : Option<u32>,
+    upstreams              : Vec<String>,
     target                 : Option<PathBuf>,
 }
 
@@ -196,6 +197,15 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, String> {
             }
             Some(flag @ "--server-key") => {
                 read_value(flag, &mut args, &mut flags.server_key, read_path)
+            }
+            Some(flag @ "--upstream") => {
+                let mut upstream = None;
+                read_value(flag, &mut args, &mut upstream, |arg| {
+                    arg.into_string().map_err(|arg| {
+                        format!("{flag} expects UTF-8 text, got '{}'", arg.display())
+                    })
+                })
+                .map(|()| flags.upstreams.extend(upstream))
             }
             Some(flag @ "--max-memory") => {
                 read_value(flag, &mut args, &mut flags.max_memory_bytes, |arg| {
@@ -276,6 +286,7 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, String> {
         port: flags.port,
         keys,
         limits,
+        upstreams: flags.upstreams,
     }))
 }
 
@@ -365,6 +376,19 @@ fn format_help(binary: &str, has_colors: bool) -> String {
         "      {} <server.key>   Server TLS private key matching {}",
         flag("--server-key"),
         flag("--delegation")
+    );
+    let _ = writeln!(help, "      {} <[slug[:prefix]=]addr>", flag("--upstream"));
+    let _ = writeln!(
+        help,
+        "                                  Upstream server for the requests of the root app or of slug, repeatable (addr is IP:port or unix:/path)"
+    );
+    let _ = writeln!(
+        help,
+        "                                  A prefix sends the requests under it, and the files of the app under it stay unserved"
+    );
+    let _ = writeln!(
+        help,
+        "                                  The hop to the upstream is plain nak/1 over TCP or a Unix socket"
     );
     let _ = writeln!(
         help,

@@ -913,6 +913,7 @@ fn static_dir_serves_multi_chunk_empty_early_data_and_single_file_assets_while_i
         port: Some(SERVER.port()),
         keys: KeyFiles::Publisher(bare_keys.write("publisher.key", &PUBLISHER_KEY)),
         limits: ServerLimits::default(),
+        upstreams: Vec::new(),
     };
     let mut bare = Harness::from_options(bare_dir, bare_keys, &bare_opts, vec![], Router::new());
     assert_eq!(
@@ -942,6 +943,7 @@ fn static_dir_serves_multi_chunk_empty_early_data_and_single_file_assets_while_i
         port: Some(SERVER.port()),
         keys: KeyFiles::Publisher(key_file),
         limits: ServerLimits::default(),
+        upstreams: Vec::new(),
     };
     let mut single = Harness::from_options(
         single_parent,
@@ -1012,6 +1014,14 @@ impl Harness {
     }
 
     fn with_router(limits: ServerLimits, router: Router) -> Self {
+        Self::with_backends(limits, router, &[])
+    }
+
+    fn with_upstreams(limits: ServerLimits, upstreams: &[&str]) -> Self {
+        Self::with_backends(limits, Router::new(), upstreams)
+    }
+
+    fn with_backends(limits: ServerLimits, router: Router, upstreams: &[&str]) -> Self {
         let dir = TempDir::create("core");
         let index = build_image(&PUBLISHER_KEY, None);
         dir.write("index.nak", &index);
@@ -1028,6 +1038,7 @@ impl Harness {
             port: Some(SERVER.port()),
             keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
             limits,
+            upstreams: upstreams.iter().map(|text| (*text).to_owned()).collect(),
         };
         Self::from_options(dir, keys, &options, index, router)
     }
@@ -1362,6 +1373,7 @@ impl Drop for Harness {
         }
         self.core.quic.clear();
         self.core.tcp.clear();
+        self.core.jobs.upstreams.conns.clear();
         self.hold_jobs = false;
         self.drain_jobs();
         assert_eq!(
@@ -1512,3 +1524,4 @@ mod hostile;
 mod memory;
 mod routes;
 mod streams;
+mod upstreams;

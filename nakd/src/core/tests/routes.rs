@@ -495,6 +495,7 @@ fn the_startup_refuses_a_router_that_the_folder_or_its_shape_cannot_serve() {
             port: Some(0),
             keys: KeyFiles::Publisher(key.clone()),
             limits: ServerLimits::default(),
+            upstreams: Vec::new(),
         };
         Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap()
     };
@@ -611,7 +612,7 @@ fn an_ip_at_its_share_of_router_jobs_waits_while_another_ip_passes() {
     let busy_streams: Vec<StreamId> = (0..17).map(|_| busy.write(&query, true)).collect();
     harness.pump_quic(&mut busy);
     assert_eq!(harness.core.jobs.pending.len(), 16);
-    assert!(harness.core.quic[&busy.handle].gates.is_start_paused);
+    assert!(harness.core.quic[&busy.handle].gates.is_paused(Gate::Start));
 
     let mut other = harness.connect_quic_at(config, ipv4_client(11, 51_201));
     let other_stream = other.write(&query, true);

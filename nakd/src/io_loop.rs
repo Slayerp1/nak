@@ -4,7 +4,8 @@
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
+use std::mem;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,32 +14,41 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use mio::event::Source;
+#[cfg(unix)]
+use mio::net::UnixStream;
 use mio::net::{TcpListener, TcpStream, UdpSocket};
 use mio::{Events, Interest, Poll, Registry, Token, Waker};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use nak_transport::{
     Clock, SystemClock, UDP_RECV_BUFFER_SIZE, UdpPort, UdpRecvOutcome, event_runs_read,
     event_runs_write, rearm_writable,
 };
 
-use crate::core::{Completion, CompletionSender, Job, ServerConfigs, ServerCore, TcpId, TcpState};
+use crate::core::{
+    Completion, CompletionSender, Job, ServerConfigs, ServerCore, TcpId, TcpState, UpstreamId,
+    UpstreamState,
+};
 use crate::limits::SharedLimits;
 use crate::os::raise_open_file_limit;
 use crate::router::{Router, RouterJob, install_panic_hook};
 use crate::startup::{ServerSizing, Site};
 use crate::static_files::{DiskRequest, StaticDir};
+use crate::upstream::UpstreamAddress;
 
 const WAKER: Token = Token(0);
 const FIRST_UDP: usize = 1;
 const FIRST_LISTENER: usize = 1 << 16;
 const FIRST_STREAM: usize = 1 << 20;
+const UPSTREAM_TOKEN_BIT: usize = 1 << (usize::BITS - 1);
 const EVENT_CAPACITY: usize = 256;
 const LISTEN_BACKLOG: i32 = 1024;
 const BIND_ATTEMPTS: usize = 64;
 const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
 const TCP_READ_BUDGET: usize = TCP_READ_BUFFER_SIZE;
 const TCP_ACCEPT_BUDGET: usize = 64;
+const UPSTREAM_BUFFER_SIZE: usize = 64 * 1024;
 const UDP_RECV_BATCH_BUDGET: usize = 64;
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 const LOG_PREFIX: &str = "[nakd]";
@@ -61,6 +71,7 @@ impl Server {
     /// Raises the open file limit and sizes the server from it before the first socket opens.
     pub fn start(site: &Site, router: Router) -> Result<Self, String> {
         router.check(&site.catalog, site.single_file.as_deref())?;
+        site.upstreams.check_mounts(&router)?;
         let parallelism = thread::available_parallelism().map_or(1, NonZeroUsize::get);
         let worker_count = if cfg!(target_os = "linux") {
             parallelism
@@ -74,6 +85,7 @@ impl Server {
             parallelism,
             raise_open_file_limit(),
             router.calculate_workers(parallelism),
+            site.upstreams.count_addresses(),
         )?;
         if sizing.router_workers > 0 {
             install_panic_hook();
@@ -303,6 +315,143 @@ struct TcpLink {
     is_read_queued: bool,
 }
 
+enum UpstreamSocket {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl UpstreamSocket {
+    /// Locks both kernel buffers of a TCP socket at `UPSTREAM_BUFFER_SIZE` before a byte moves, which also turns the
+    /// autotuning of Linux off.
+    fn dial(address: &UpstreamAddress) -> io::Result<Self> {
+        match address {
+            UpstreamAddress::Ip(address) => {
+                let socket = TcpStream::connect(*address)?;
+                let socket_ref = SockRef::from(&socket);
+                let _ = socket_ref.set_recv_buffer_size(UPSTREAM_BUFFER_SIZE);
+                let _ = socket_ref.set_send_buffer_size(UPSTREAM_BUFFER_SIZE);
+                Ok(Self::Tcp(socket))
+            }
+            #[cfg(unix)]
+            UpstreamAddress::Unix(path) => UnixStream::connect(path).map(Self::Unix),
+        }
+    }
+
+    /// Makes the drop of a TCP socket send a reset, so `nakd` keeps zero `TIME_WAIT` for it.
+    fn arm_reset(&self) {
+        match self {
+            Self::Tcp(socket) => {
+                let _ = SockRef::from(socket).set_linger(Some(Duration::ZERO));
+            }
+            #[cfg(unix)]
+            Self::Unix(_) => {}
+        }
+    }
+
+    /// Reads the outcome of a non-blocking connect on its first event. `Ok(false)` means the connect still runs.
+    fn check_connect(&mut self) -> io::Result<bool> {
+        let (error, peer) = match self {
+            Self::Tcp(socket) => (socket.take_error(), socket.peer_addr().map(drop)),
+            #[cfg(unix)]
+            Self::Unix(socket) => (socket.take_error(), socket.peer_addr().map(drop)),
+        };
+        match (error, peer) {
+            (Ok(Some(error)) | Err(error), _) => Err(error),
+            (Ok(None), Err(error)) if error.kind() == ErrorKind::NotConnected => Ok(false),
+            (Ok(None), Err(error)) => Err(error),
+            (Ok(None), Ok(())) => {
+                match self {
+                    Self::Tcp(socket) => {
+                        let _ = socket.set_nodelay(true);
+                    }
+                    #[cfg(unix)]
+                    Self::Unix(_) => {}
+                }
+                Ok(true)
+            }
+        }
+    }
+}
+
+impl Read for UpstreamSocket {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(socket) => socket.read(buffer),
+            #[cfg(unix)]
+            Self::Unix(socket) => socket.read(buffer),
+        }
+    }
+}
+
+impl Write for UpstreamSocket {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(socket) => socket.write(bytes),
+            #[cfg(unix)]
+            Self::Unix(socket) => socket.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Source for UpstreamSocket {
+    fn register(
+        &mut self,
+        registry: &Registry,
+        token: Token,
+        interests: Interest,
+    ) -> io::Result<()> {
+        match self {
+            Self::Tcp(socket) => socket.register(registry, token, interests),
+            #[cfg(unix)]
+            Self::Unix(socket) => socket.register(registry, token, interests),
+        }
+    }
+
+    fn reregister(
+        &mut self,
+        registry: &Registry,
+        token: Token,
+        interests: Interest,
+    ) -> io::Result<()> {
+        match self {
+            Self::Tcp(socket) => socket.reregister(registry, token, interests),
+            #[cfg(unix)]
+            Self::Unix(socket) => socket.reregister(registry, token, interests),
+        }
+    }
+
+    fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
+        match self {
+            Self::Tcp(socket) => socket.deregister(registry),
+            #[cfg(unix)]
+            Self::Unix(socket) => socket.deregister(registry),
+        }
+    }
+}
+
+#[rustfmt::skip]
+struct UpstreamLink {
+    socket         : UpstreamSocket,
+    id             : UpstreamId,
+    is_connected   : bool,
+    is_write_armed : bool,
+    wants_read     : bool,
+    wants_write    : bool,
+    is_queued      : bool,
+}
+
+/// `Fin` is for the passive side, after the upstream closed first.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CloseKind {
+    Reset,
+    Fin,
+}
+
 #[rustfmt::skip]
 struct IoLoop {
     poll                : Poll,
@@ -318,6 +467,8 @@ struct IoLoop {
     ready_listeners     : VecDeque<usize>,
     links               : HashMap<Token, TcpLink>,
     ready_reads         : VecDeque<Token>,
+    upstream_links      : HashMap<Token, UpstreamLink>,
+    upstream_events     : VecDeque<Token>,
     core                : ServerCore,
     recv_buffer         : Vec<u8>,
     send_buffer         : Vec<u8>,
@@ -373,6 +524,8 @@ impl IoLoop {
             ready_listeners: VecDeque::new(),
             links: HashMap::new(),
             ready_reads: VecDeque::new(),
+            upstream_links: HashMap::new(),
+            upstream_events: VecDeque::new(),
             core,
             recv_buffer: vec![0; UDP_RECV_BUFFER_SIZE],
             send_buffer: Vec::new(),
@@ -418,14 +571,19 @@ impl IoLoop {
                         self.enqueue_listener(index - FIRST_LISTENER);
                     }
                 }
+                Token(index) if index & UPSTREAM_TOKEN_BIT != 0 => {
+                    self.queue_upstream(event.token(), runs_read, runs_write);
+                }
                 token => self.queue_link(token, runs_read, runs_write),
             }
         }
         self.drain_accepts(now);
         self.drain_udp_reads(now);
         self.drain_reads_with(now, read_budget);
+        self.drain_upstream_events(now, read_budget);
         self.core.handle_timeout(now);
         self.drain_completions(now);
+        self.serve_ready_upstreams(now, read_budget);
         if self.is_primary
             && let Some(now_secs) = SystemClock.unix_secs()
         {
@@ -469,6 +627,8 @@ impl IoLoop {
             || has_ready_listeners
             || has_ready_udp
             || self.core.has_ready_tcp()
+            || !self.upstream_events.is_empty()
+            || self.core.has_ready_upstreams()
         {
             return Some(now);
         }
@@ -721,6 +881,196 @@ impl IoLoop {
         false
     }
 
+    fn queue_upstream(&mut self, token: Token, runs_read: bool, runs_write: bool) {
+        if let Some(link) = self.upstream_links.get_mut(&token) {
+            link.wants_read |= runs_read;
+            link.wants_write |= runs_write;
+            if !link.is_queued {
+                link.is_queued = true;
+                self.upstream_events.push_back(token);
+            }
+        }
+    }
+
+    fn drain_upstream_events(&mut self, now: Instant, budget: usize) {
+        for _ in 0..self.upstream_events.len() {
+            let Some(token) = self.upstream_events.pop_front() else {
+                break;
+            };
+            let Some(link) = self.upstream_links.get_mut(&token) else {
+                continue;
+            };
+            link.is_queued = false;
+            let wants_read = mem::take(&mut link.wants_read);
+            let wants_write = mem::take(&mut link.wants_write);
+            if !link.is_connected {
+                match link.socket.check_connect() {
+                    Ok(true) => {
+                        link.is_connected = true;
+                        self.core.handle_upstream_connected(link.id, now);
+                    }
+                    Ok(false) => {
+                        // Windows AFD clears WRITABLE when it delivers an event without `WouldBlock`, so rearm restores it
+                        link.is_write_armed = false;
+                        rearm_writable(
+                            self.poll.registry(),
+                            &mut link.socket,
+                            token,
+                            &mut link.is_write_armed,
+                            true,
+                        );
+                        continue;
+                    }
+                    Err(error) => {
+                        let id = link.id;
+                        self.core.handle_upstream_failed(id, &error, now);
+                        self.close_upstream(token, CloseKind::Reset);
+                        continue;
+                    }
+                }
+                self.write_upstream(token, now, budget);
+                self.read_upstream(token, now, budget, false);
+                continue;
+            }
+            if wants_write {
+                self.write_upstream(token, now, budget);
+            }
+            if wants_read {
+                self.read_upstream(token, now, budget, false);
+            }
+        }
+    }
+
+    fn serve_ready_upstreams(&mut self, now: Instant, budget: usize) {
+        while let Some(id) = self.core.poll_ready_upstream(now) {
+            let token = upstream_token(id);
+            let has_link = self.upstream_links.contains_key(&token);
+            match (has_link, self.core.upstream_address(id).cloned()) {
+                (false, Some(address)) => self.dial_upstream(id, &address, now),
+                (true, None) => self.close_upstream(token, CloseKind::Reset),
+                (true, Some(_)) => self.read_upstream(token, now, budget, false),
+                (false, None) => {}
+            }
+        }
+    }
+
+    fn dial_upstream(&mut self, id: UpstreamId, address: &UpstreamAddress, now: Instant) {
+        let token = upstream_token(id);
+        let dialed = UpstreamSocket::dial(address).and_then(|mut socket| {
+            self.poll.registry().register(
+                &mut socket,
+                token,
+                Interest::READABLE | Interest::WRITABLE,
+            )?;
+            Ok(socket)
+        });
+        match dialed {
+            Ok(socket) => {
+                self.upstream_links.insert(
+                    token,
+                    UpstreamLink {
+                        socket,
+                        id,
+                        is_connected: false,
+                        is_write_armed: true,
+                        wants_read: false,
+                        wants_write: false,
+                        is_queued: false,
+                    },
+                );
+            }
+            Err(error) => self.core.handle_upstream_failed(id, &error, now),
+        }
+    }
+
+    fn write_upstream(&mut self, token: Token, now: Instant, budget: usize) {
+        let Some(link) = self.upstream_links.get_mut(&token) else {
+            return;
+        };
+        match self
+            .core
+            .poll_upstream_bytes(link.id, &mut link.socket, now)
+        {
+            UpstreamState::Closed => self.close_upstream(token, CloseKind::Reset),
+            UpstreamState::ReadOnce => {
+                rearm_writable(
+                    self.poll.registry(),
+                    &mut link.socket,
+                    token,
+                    &mut link.is_write_armed,
+                    false,
+                );
+                self.read_upstream(token, now, budget, true);
+            }
+            state => rearm_writable(
+                self.poll.registry(),
+                &mut link.socket,
+                token,
+                &mut link.is_write_armed,
+                state == UpstreamState::Blocked,
+            ),
+        }
+    }
+
+    /// A `WouldBlock` after a failed write tells the core that the socket held zero bytes more.
+    fn read_upstream(
+        &mut self,
+        token: Token,
+        now: Instant,
+        budget: usize,
+        is_after_write_error: bool,
+    ) {
+        let Some(link) = self.upstream_links.get_mut(&token) else {
+            return;
+        };
+        let id = link.id;
+        let mut total_read = 0;
+        while total_read < budget {
+            let room = self
+                .core
+                .poll_upstream_read(id, now)
+                .min(self.tcp_buffer.len())
+                .min(budget - total_read);
+            if room == 0 {
+                return;
+            }
+            match link.socket.read(&mut self.tcp_buffer[..room]) {
+                Ok(0) => {
+                    self.core.handle_upstream_eof(id, now);
+                    self.close_upstream(token, CloseKind::Fin);
+                    return;
+                }
+                Ok(len) => {
+                    total_read += len;
+                    self.core
+                        .handle_upstream_bytes(id, &self.tcp_buffer[..len], now);
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    if is_after_write_error {
+                        self.core.handle_upstream_failed(id, &error, now);
+                    }
+                    return;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => {
+                    self.core.handle_upstream_failed(id, &error, now);
+                    self.close_upstream(token, CloseKind::Reset);
+                    return;
+                }
+            }
+        }
+        self.queue_upstream(token, true, false);
+    }
+
+    fn close_upstream(&mut self, token: Token, kind: CloseKind) {
+        if let Some(mut link) = self.upstream_links.remove(&token) {
+            let _ = self.poll.registry().deregister(&mut link.socket);
+            if kind == CloseKind::Reset {
+                link.socket.arm_reset();
+            }
+        }
+    }
+
     fn flush_one_link(&mut self, token: Token, now: Instant) {
         if let Some(mut link) = self.links.remove(&token)
             && flush_link(&mut self.core, self.poll.registry(), token, &mut link, now)
@@ -776,6 +1126,12 @@ fn run_pool_worker<J>(
             job.reply.send(completion);
         }
     }
+}
+
+// @INVARIANT TCP ids grow from `FIRST_STREAM` without reuse, and the targets of `nakd` hold 64-bit tokens, so a link
+// token stays below `UPSTREAM_TOKEN_BIT`
+fn upstream_token(id: UpstreamId) -> Token {
+    Token(UPSTREAM_TOKEN_BIT | id.0)
 }
 
 fn link_token(id: TcpId) -> Token {

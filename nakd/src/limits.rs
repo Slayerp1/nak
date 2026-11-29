@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use mio::Waker;
 
-use nak_abi::wire::MAX_SQE_SEND_BYTES_PER_FRAME;
+use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, MUX_MAX_STREAMS};
 
 use crate::startup::{
     SECS_PER_DAY, ServerLimits, ServerSizing, first_expiry_warning_secs, format_count,
@@ -28,6 +28,7 @@ pub(crate) const HANDSHAKE_WINDOW: Duration = Duration::from_secs(10);
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const BODY_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const REJECTION_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_EXPIRY_POLL_SECS: u64 = 365 * SECS_PER_DAY;
 const REJECTION_COUNT: usize = 8;
@@ -35,6 +36,7 @@ const IP_SHARE_MULTIPLIER: usize = 8;
 const IP_SHARDS: usize = 64;
 const TRACKED_IPS_PER_CONNECTION: usize = 4;
 const MIN_TRACKED_IPS: usize = 1024;
+const STREAM_SHARE_DIVISOR: usize = 8;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum IpKey {
@@ -101,12 +103,20 @@ pub(crate) enum QuicDecision {
     Ignore(RejectionReason),
 }
 
+pub(crate) enum SocketAcquire {
+    Acquired(UpstreamSlot),
+    Blocked,
+    StreamShareFull,
+}
+
+#[rustfmt::skip]
 #[derive(Default)]
 pub(crate) struct IpCounters {
-    memory: AtomicUsize,
-    waiting: AtomicUsize,
-    files: AtomicUsize,
-    router_jobs: AtomicUsize,
+    memory           : AtomicUsize,
+    waiting          : AtomicUsize,
+    files            : AtomicUsize,
+    router_jobs      : AtomicUsize,
+    upstream_sockets : AtomicUsize,
 }
 
 /// The caps of the two memory rules, the fit of a request body and the rule of the gates, over the counters of a
@@ -158,8 +168,10 @@ pub(crate) struct SharedLimits {
     max_tcp_connections    : usize,
     max_open_files         : usize,
     max_router_jobs        : usize,
+    max_upstream_sockets   : usize,
     ip_file_cap            : usize,
     ip_router_job_cap      : usize,
+    ip_upstream_cap        : usize,
     max_ip_shard_entries   : usize,
     not_after              : u64,
     memory_used            : AtomicUsize,
@@ -169,16 +181,20 @@ pub(crate) struct SharedLimits {
     half_open_quic         : AtomicUsize,
     open_files             : AtomicUsize,
     router_jobs            : AtomicUsize,
+    upstream_sockets       : AtomicUsize,
     has_memory_waiters     : AtomicBool,
     has_gate_waiters       : AtomicBool,
     has_file_waiters       : AtomicBool,
     has_job_waiters        : AtomicBool,
+    has_upstream_waiters   : AtomicBool,
     summary_armed          : AtomicBool,
     rejections             : Box<[CacheAligned<[AtomicU64; REJECTION_COUNT]>]>,
     accept_pauses          : AtomicU64,
     last_accept_error      : AtomicI32,
     handler_panics         : AtomicU64,
     last_handler_panic     : Mutex<Option<String>>,
+    refused_streams        : AtomicU64,
+    upstream_failures      : Mutex<Vec<UpstreamFailures>>,
     wakers                 : OnceLock<Vec<Arc<Waker>>>,
     ip_hasher              : RandomState,
     per_ip                 : [CacheAligned<Mutex<HashMap<IpKey, IpEntry>>>; IP_SHARDS],
@@ -192,9 +208,9 @@ impl SharedLimits {
         not_after: u64,
         startup_secs: u64,
     ) -> Arc<Self> {
-        // @SECURITY Scale per-IP memory, file and router job shares from the connection ratio (1/8 at defaults, up to
-        // 1/1 for single-IP load tests), flooring memory at one full request body plus one static chunk so a single
-        // stream cannot stall on its own share
+        // @SECURITY Scale per-IP memory, file, router job and upstream socket shares from the connection ratio (1/8 at
+        // defaults, up to 1/1 for single-IP load tests), flooring memory at one full request body plus one static chunk
+        // so a single stream cannot stall on the share of its IP
         let share_num = limits
             .max_connections_per_ip
             .saturating_mul(IP_SHARE_MULTIPLIER)
@@ -209,6 +225,7 @@ impl SharedLimits {
         );
         let ip_file_cap = ((sizing.max_open_files * share_num) / share_den).max(1);
         let ip_router_job_cap = ((sizing.max_router_jobs * share_num) / share_den).max(1);
+        let ip_upstream_cap = ((sizing.max_upstream_sockets * share_num) / share_den).max(1);
         let tracked_ips = limits
             .max_connections
             .saturating_mul(TRACKED_IPS_PER_CONNECTION)
@@ -226,8 +243,10 @@ impl SharedLimits {
             max_tcp_connections: sizing.max_tcp_connections,
             max_open_files: sizing.max_open_files,
             max_router_jobs: sizing.max_router_jobs,
+            max_upstream_sockets: sizing.max_upstream_sockets,
             ip_file_cap,
             ip_router_job_cap,
+            ip_upstream_cap,
             max_ip_shard_entries: tracked_ips.div_ceil(IP_SHARDS),
             not_after,
             memory_used: AtomicUsize::new(0),
@@ -237,10 +256,12 @@ impl SharedLimits {
             half_open_quic: AtomicUsize::new(0),
             open_files: AtomicUsize::new(0),
             router_jobs: AtomicUsize::new(0),
+            upstream_sockets: AtomicUsize::new(0),
             has_memory_waiters: AtomicBool::new(false),
             has_gate_waiters: AtomicBool::new(false),
             has_file_waiters: AtomicBool::new(false),
             has_job_waiters: AtomicBool::new(false),
+            has_upstream_waiters: AtomicBool::new(false),
             summary_armed: AtomicBool::new(false),
             rejections: (0..sizing.io_workers)
                 .map(|_| CacheAligned(std::array::from_fn(|_| AtomicU64::new(0))))
@@ -249,6 +270,8 @@ impl SharedLimits {
             last_accept_error: AtomicI32::new(0),
             handler_panics: AtomicU64::new(0),
             last_handler_panic: Mutex::new(None),
+            refused_streams: AtomicU64::new(0),
+            upstream_failures: Mutex::new(Vec::new()),
             wakers: OnceLock::new(),
             ip_hasher: RandomState::new(),
             per_ip: std::array::from_fn(|_| CacheAligned(Mutex::new(HashMap::new()))),
@@ -314,6 +337,66 @@ impl SharedLimits {
                 self.max_router_jobs,
                 &self.has_job_waiters,
             )
+    }
+
+    pub(crate) fn is_globally_upstream_blocked(&self) -> bool {
+        !self.passes_memory_gates(None)
+            || !has_room_with_waiter(
+                &self.upstream_sockets,
+                self.max_upstream_sockets,
+                &self.has_upstream_waiters,
+            )
+    }
+
+    /// Reads the share of the sockets that a `STREAM` may hold, below an eighth of the sockets on the whole server and
+    /// on its IP, so the unary ops keep them whatever the open streams hold.
+    pub(crate) fn is_stream_share_full(&self, ip_counters: Option<&Arc<IpCounters>>) -> bool {
+        let cap = self.max_upstream_sockets;
+        if self.upstream_sockets.load(Ordering::SeqCst) >= cap - cap / STREAM_SHARE_DIVISOR {
+            return true;
+        }
+        ip_counters.is_some_and(|ip| {
+            let ip_cap = self.ip_upstream_cap;
+            let share = (ip_cap - ip_cap / STREAM_SHARE_DIVISOR).max(MUX_MAX_STREAMS.min(ip_cap));
+            ip.upstream_sockets.load(Ordering::SeqCst) >= share
+        })
+    }
+
+    /// Takes one upstream socket slot. A `STREAM` reads its share first, then every request reads the rule of the
+    /// gates, the count of its IP and the whole count, as a file open does. A full share leaves the waiter flag as it
+    /// was, since a request that meets it gets its answer at once.
+    pub(crate) fn try_acquire_upstream_socket(
+        self: &Arc<Self>,
+        ip_counters: Option<&Arc<IpCounters>>,
+        is_stream: bool,
+    ) -> SocketAcquire {
+        if is_stream && self.is_stream_share_full(ip_counters) {
+            return SocketAcquire::StreamShareFull;
+        }
+        if !self.passes_memory_gates(ip_counters) {
+            return SocketAcquire::Blocked;
+        }
+        if let Some(ip) = ip_counters
+            && !try_increment_with_waiter(
+                &ip.upstream_sockets,
+                self.ip_upstream_cap,
+                &self.has_upstream_waiters,
+            )
+        {
+            return SocketAcquire::Blocked;
+        }
+        if !try_increment_with_waiter(
+            &self.upstream_sockets,
+            self.max_upstream_sockets,
+            &self.has_upstream_waiters,
+        ) {
+            self.release_upstream_sockets(0, ip_counters);
+            return SocketAcquire::Blocked;
+        }
+        SocketAcquire::Acquired(UpstreamSlot {
+            shared: self.clone(),
+            ip_counters: ip_counters.cloned(),
+        })
     }
 
     /// Reserves one open static file slot under both the global and per-IP gates and open-file caps.
@@ -424,6 +507,32 @@ impl SharedLimits {
             .lock()
             .expect("handler panic text poisoned") = Some(text);
         self.handler_panics.fetch_add(1, Ordering::SeqCst);
+        self.arm_summary(now);
+    }
+
+    pub(crate) fn record_refused_stream(&self, now: Instant) {
+        self.refused_streams.fetch_add(1, Ordering::SeqCst);
+        self.arm_summary(now);
+    }
+
+    pub(crate) fn record_upstream_failure(&self, address: String, error: String, now: Instant) {
+        {
+            let mut failures = self
+                .upstream_failures
+                .lock()
+                .expect("upstream failures poisoned");
+            match failures.iter_mut().find(|entry| entry.address == address) {
+                Some(entry) => {
+                    entry.count += 1;
+                    entry.last = error;
+                }
+                None => failures.push(UpstreamFailures {
+                    address,
+                    count: 1,
+                    last: error,
+                }),
+            }
+        }
         self.arm_summary(now);
     }
 
@@ -538,6 +647,8 @@ impl SharedLimits {
                 lines.extend(self.take_rejection_summary());
                 lines.extend(self.take_accept_pause_summary());
                 lines.extend(self.take_handler_panic_summary());
+                lines.extend(self.take_upstream_failure_summary());
+                lines.extend(self.take_refused_stream_summary());
             }
             if now_secs >= state.next_expiry_warning_secs {
                 lines.push(format_expiry_warning(self.not_after, now_secs));
@@ -644,6 +755,39 @@ impl SharedLimits {
         Some(format!(
             "handler panicked {} in last {}s, last: {last}",
             format_count(panics as usize, "time"),
+            REJECTION_SUMMARY_INTERVAL.as_secs()
+        ))
+    }
+
+    fn take_upstream_failure_summary(&self) -> Vec<String> {
+        let failures = mem::take(
+            &mut *self
+                .upstream_failures
+                .lock()
+                .expect("upstream failures poisoned"),
+        );
+        failures
+            .into_iter()
+            .map(|entry| {
+                format!(
+                    "upstream {} failed {} in last {}s, last: {}",
+                    entry.address,
+                    format_count(entry.count as usize, "time"),
+                    REJECTION_SUMMARY_INTERVAL.as_secs(),
+                    entry.last
+                )
+            })
+            .collect()
+    }
+
+    fn take_refused_stream_summary(&self) -> Option<String> {
+        let refused = self.refused_streams.swap(0, Ordering::SeqCst);
+        if refused == 0 {
+            return None;
+        }
+        Some(format!(
+            "refused {} in last {}s (stream socket limit)",
+            format_count(refused as usize, "upstream stream"),
             REJECTION_SUMMARY_INTERVAL.as_secs()
         ))
     }
@@ -820,6 +964,23 @@ impl SharedLimits {
         }
     }
 
+    fn release_upstream_sockets(&self, global_delta: usize, ip_counters: Option<&Arc<IpCounters>>) {
+        let global_crossed = global_delta > 0 && {
+            let prev = self
+                .upstream_sockets
+                .fetch_sub(global_delta, Ordering::SeqCst);
+            prev >= self.max_upstream_sockets && prev - global_delta < self.max_upstream_sockets
+        };
+        let ip_crossed = ip_counters.is_some_and(|ip| {
+            let prev = ip.upstream_sockets.fetch_sub(1, Ordering::SeqCst);
+            prev >= self.ip_upstream_cap && prev - 1 < self.ip_upstream_cap
+        });
+        if (global_crossed || ip_crossed) && self.has_upstream_waiters.swap(false, Ordering::SeqCst)
+        {
+            self.wake_all_workers();
+        }
+    }
+
     fn release_files(&self, global_delta: usize, ip_counters: Option<&Arc<IpCounters>>) {
         let global_crossed = if global_delta > 0 {
             let prev = self.open_files.fetch_sub(global_delta, Ordering::SeqCst);
@@ -879,6 +1040,14 @@ impl PeerGuard {
 
     pub(crate) fn try_reserve_body(&self, guard: &mut MemoryGuard, len: usize) -> bool {
         self.shared.try_reserve_body(guard, len)
+    }
+
+    pub(crate) fn is_stream_share_full(&self) -> bool {
+        self.shared.is_stream_share_full(self.ip_counters.as_ref())
+    }
+
+    pub(crate) fn record_refused_stream(&self, now: Instant) {
+        self.shared.record_refused_stream(now);
     }
 
     // @SECURITY Attach per-IP memory and open-file counters as soon as a single-use 0-RTT session ticket opens an early
@@ -1081,6 +1250,24 @@ impl Drop for RouterJobSlot {
     }
 }
 
+pub(crate) struct UpstreamSlot {
+    shared: Arc<SharedLimits>,
+    ip_counters: Option<Arc<IpCounters>>,
+}
+
+impl Drop for UpstreamSlot {
+    fn drop(&mut self) {
+        self.shared
+            .release_upstream_sockets(1, self.ip_counters.as_ref());
+    }
+}
+
+struct UpstreamFailures {
+    address: String,
+    count: u64,
+    last: String,
+}
+
 struct IpEntry {
     connections: usize,
     window_start: Instant,
@@ -1183,6 +1370,13 @@ impl MemoryRules {
 }
 
 #[cfg(test)]
+impl IpCounters {
+    pub(crate) fn memory(&self) -> usize {
+        self.memory.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
 impl SharedLimits {
     pub(crate) fn memory_used(&self) -> usize {
         self.memory_used.load(Ordering::SeqCst)
@@ -1219,6 +1413,18 @@ impl SharedLimits {
         self.router_jobs.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn upstream_sockets(&self) -> usize {
+        self.upstream_sockets.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn max_upstream_sockets(&self) -> usize {
+        self.max_upstream_sockets
+    }
+
+    pub(crate) fn ip_upstream_cap(&self) -> usize {
+        self.ip_upstream_cap
+    }
+
     pub(crate) fn rules(&self) -> MemoryRules {
         self.rules
     }
@@ -1229,6 +1435,7 @@ impl SharedLimits {
             waiting_request_bytes: self.waiting_request_bytes.load(Ordering::SeqCst),
             open_files: self.open_files.load(Ordering::SeqCst),
             router_jobs: self.router_jobs.load(Ordering::SeqCst),
+            upstream_sockets: self.upstream_sockets.load(Ordering::SeqCst),
             active_connections: self.active_connections.load(Ordering::SeqCst),
             active_tcp_connections: self.active_tcp_connections.load(Ordering::SeqCst),
             half_open_quic: self.half_open_quic.load(Ordering::SeqCst),
@@ -1241,6 +1448,8 @@ impl SharedLimits {
                 snapshot.ip_waiting += entry.counters.waiting.load(Ordering::SeqCst);
                 snapshot.ip_files += entry.counters.files.load(Ordering::SeqCst);
                 snapshot.ip_router_jobs += entry.counters.router_jobs.load(Ordering::SeqCst);
+                snapshot.ip_upstream_sockets +=
+                    entry.counters.upstream_sockets.load(Ordering::SeqCst);
             }
         }
         snapshot
@@ -1255,6 +1464,7 @@ pub(crate) struct CounterSnapshot {
     waiting_request_bytes  : usize,
     open_files             : usize,
     router_jobs            : usize,
+    upstream_sockets       : usize,
     active_connections     : usize,
     active_tcp_connections : usize,
     half_open_quic         : usize,
@@ -1263,4 +1473,5 @@ pub(crate) struct CounterSnapshot {
     ip_waiting             : usize,
     ip_files               : usize,
     ip_router_jobs         : usize,
+    ip_upstream_sockets    : usize,
 }

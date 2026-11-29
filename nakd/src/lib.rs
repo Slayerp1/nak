@@ -12,6 +12,7 @@ mod router;
 mod startup;
 mod static_files;
 mod stream;
+mod upstream;
 
 #[cfg(test)]
 mod test_support;

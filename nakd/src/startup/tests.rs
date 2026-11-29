@@ -301,19 +301,26 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         max_connections_per_ip: 512,
         ..ServerLimits::default()
     };
-    let floors = ServerSizing::calculate(&small, 1, 1, 1, None, 0).unwrap();
+    let floors = ServerSizing::calculate(&small, 1, 1, 1, None, 0, 0).unwrap();
     let rows = [
-        (tiny, 1, 1, None, 0),
-        (small, 1, 1, None, 2),
-        (small, 2, 8, Some(1_048_576), 8),
-        (small, 1, 8, Some(1024), 0),
-        (small, 1, 4, Some(256), 4),
-        (large, 2, 64, Some(524_288), 16),
-        (large, 2, 64, Some(65_536), 0),
-        (large, 1, 64, None, 32),
+        (tiny, 1, 1, None, 0, 0),
+        (small, 1, 1, None, 2, 0),
+        (small, 2, 8, Some(1_048_576), 8, 0),
+        (small, 1, 8, Some(1024), 0, 0),
+        (small, 1, 4, Some(256), 4, 0),
+        (large, 2, 64, Some(524_288), 16, 0),
+        (large, 2, 64, Some(65_536), 0, 0),
+        (large, 1, 64, None, 32, 0),
+        (tiny, 1, 1, None, 0, 1),
+        (small, 2, 8, Some(1_048_576), 8, 2),
+        (small, 1, 8, Some(1024), 0, 1),
+        (small, 1, 4, Some(256), 4, 3),
+        (large, 2, 64, Some(65_536), 0, 1),
     ];
-    for (limits, binds, workers, open_file_limit, router_workers) in rows {
-        let row = format!("{limits:?} {binds} {workers} {open_file_limit:?} {router_workers}");
+    for (limits, binds, workers, open_file_limit, router_workers, upstreams) in rows {
+        let row = format!(
+            "{limits:?} {binds} {workers} {open_file_limit:?} {router_workers} {upstreams}"
+        );
         let calculate = |open_file_limit| {
             ServerSizing::calculate(
                 &limits,
@@ -322,6 +329,7 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
                 workers,
                 open_file_limit,
                 router_workers,
+                upstreams,
             )
         };
         let sizing = calculate(open_file_limit).unwrap_or_else(|error| panic!("{row} {error}"));
@@ -340,6 +348,35 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
             unbounded.max_tcp_connections, limits.max_connections,
             "{row}"
         );
+        let wanted_sockets = if upstreams > 0 {
+            limits.max_connections.max(BASE_UPSTREAM_SOCKETS)
+        } else {
+            0
+        };
+        assert_eq!(unbounded.max_upstream_sockets, wanted_sockets, "{row}");
+        assert_eq!(
+            sizing.format_notices()[0].contains("upstream socket"),
+            upstreams > 0,
+            "{row}"
+        );
+        if upstreams > 0 {
+            assert!(sizing.max_upstream_sockets >= MIN_UPSTREAM_SOCKETS, "{row}");
+        } else {
+            assert_eq!(
+                calculate(open_file_limit).unwrap(),
+                ServerSizing::calculate(
+                    &limits,
+                    binds,
+                    workers,
+                    workers,
+                    open_file_limit,
+                    router_workers,
+                    0
+                )
+                .unwrap(),
+                "{row}"
+            );
+        }
         assert!(unbounded.max_open_files >= floors.max_open_files, "{row}");
         assert!(sizing.ticket_capacity >= floors.ticket_capacity, "{row}");
         assert!(
@@ -355,8 +392,11 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         let Some(limit) = open_file_limit else {
             continue;
         };
-        let opened =
-            sizing.max_tcp_connections + sizing.max_open_files + workers * (2 + 2 * binds) + 3;
+        let opened = sizing.max_tcp_connections
+            + sizing.max_open_files
+            + sizing.max_upstream_sockets
+            + workers * (2 + 2 * binds)
+            + 3;
         assert!(opened as u64 <= limit, "{row}");
         let in_full = if limit >= sizing.wanted_fds as u64 {
             sizing
@@ -369,15 +409,23 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
             calculate(Some(sizing.wanted_fds as u64)).unwrap()
         };
         assert_eq!(
-            (in_full.max_tcp_connections, in_full.max_open_files),
-            (unbounded.max_tcp_connections, unbounded.max_open_files),
+            (
+                in_full.max_tcp_connections,
+                in_full.max_open_files,
+                in_full.max_upstream_sockets
+            ),
+            (
+                unbounded.max_tcp_connections,
+                unbounded.max_open_files,
+                unbounded.max_upstream_sockets
+            ),
             "{row}"
         );
         assert_eq!(in_full.format_notices().len(), 1, "{row}");
     }
 
-    let small_sizing = ServerSizing::calculate(&small, 1, 64, 64, None, 0).unwrap();
-    let large_sizing = ServerSizing::calculate(&large, 1, 64, 64, None, 0).unwrap();
+    let small_sizing = ServerSizing::calculate(&small, 1, 64, 64, None, 0, 0).unwrap();
+    let large_sizing = ServerSizing::calculate(&large, 1, 64, 64, None, 0, 0).unwrap();
     assert!(large_sizing.max_open_files > small_sizing.max_open_files);
     assert!(large_sizing.ticket_capacity > small_sizing.ticket_capacity);
     assert!(large_sizing.expected_token_uses > small_sizing.expected_token_uses);
@@ -386,10 +434,15 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         (MIN_DISK_WORKERS, MAX_DISK_WORKERS)
     );
 
-    let error = ServerSizing::calculate(&small, 1, 8, 8, Some(100), 0).unwrap_err();
-    let in_full = ServerSizing::calculate(&small, 1, 8, 8, None, 0).unwrap();
+    let error = ServerSizing::calculate(&small, 1, 8, 8, Some(100), 0, 0).unwrap_err();
+    let in_full = ServerSizing::calculate(&small, 1, 8, 8, None, 0, 0).unwrap();
     assert!(error.contains(&in_full.wanted_fds.to_string()), "{error}");
     assert!(error.contains(NOFILE_HINT), "{error}");
+    assert!(!error.contains("upstream"), "{error}");
+    let error = ServerSizing::calculate(&small, 1, 8, 8, Some(100), 0, 1).unwrap_err();
+    let in_full = ServerSizing::calculate(&small, 1, 8, 8, None, 0, 1).unwrap();
+    assert!(error.contains(&in_full.wanted_fds.to_string()), "{error}");
+    assert!(error.contains("16 upstream sockets"), "{error}");
 }
 
 struct Fixture {
@@ -439,6 +492,7 @@ fn prepare_target(
         port: None,
         keys,
         limits: ServerLimits::default(),
+        upstreams: Vec::new(),
     };
     Site::prepare(&options, now)
 }

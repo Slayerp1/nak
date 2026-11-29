@@ -18,6 +18,7 @@ const MODEL_REQUESTS: usize = 4;
 const MODEL_IPS: usize = 2;
 const FILE_CHUNKS: u8 = 3;
 const FILE_SLOTS: usize = 2;
+const SOCKET_SLOTS: usize = 2;
 const PHASE_BITS: usize = 4;
 
 #[test]
@@ -95,6 +96,38 @@ fn a_walk_with_file_slots_reads_the_next_chunk_on_the_rule_of_the_gates_without_
     assert!(
         whole_counter_stuck > 0,
         "a chunk read on the whole counter waits on the waiting opens"
+    );
+}
+
+#[test]
+fn a_walk_with_socket_slots_keeps_each_body_counted_until_its_response_starts_without_a_stuck_state()
+ {
+    let mut gated_stuck = 0;
+    for cap in 2..=28 {
+        for has_share in [false, true] {
+            for has_paused_heads in [false, true] {
+                let scaled = if has_share { cap / 4 } else { cap };
+                let walk = SocketWalk {
+                    rules: MemoryRules::new(cap, scaled, UNIT_FLOOR),
+                    has_paused_heads,
+                    is_head_gated: false,
+                };
+                assert_eq!(
+                    walk.run(),
+                    0,
+                    "cap {cap} share {has_share} heads through the pause {has_paused_heads}"
+                );
+                gated_stuck += SocketWalk {
+                    is_head_gated: true,
+                    ..walk
+                }
+                .run();
+            }
+        }
+    }
+    assert!(
+        gated_stuck > 0,
+        "a head read behind the rule of the gates waits on the bodies that its own requests hold"
     );
 }
 
@@ -282,7 +315,7 @@ fn a_small_query_at_the_cap_waits_at_the_router_gate_on_tcp_and_runs_once_the_me
         .unwrap();
     harness.pump_tcp(&mut client);
     assert!(harness.core.jobs.pending.is_empty());
-    assert!(harness.core.tcp[&client.id].gates.is_start_paused);
+    assert!(harness.core.tcp[&client.id].gates.is_paused(Gate::Start));
     assert!(harness.core.shared().waiting_request_bytes() > 0);
 
     for stream in &stalled {
@@ -685,6 +718,167 @@ impl FileWalk {
                     }
                 }
                 FilePhase::Done => {}
+            }
+        }
+        (moves, arrivals)
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+enum SocketPhase {
+    Absent,
+    Waiting(u8),
+    Sent(u8),
+    Reading { left: u8, is_held: bool },
+    Done,
+}
+
+impl SocketPhase {
+    fn code(self) -> usize {
+        match self {
+            Self::Absent => 0,
+            Self::Waiting(body) => 1 + usize::from(body),
+            Self::Sent(body) => 4 + usize::from(body),
+            Self::Reading { left, is_held } => 7 + 2 * usize::from(left) + usize::from(is_held),
+            Self::Done => 15,
+        }
+    }
+}
+
+/// The walk with file slots, with requests of one IP that carry a body, wait for a socket slot and keep their head and
+/// body counted past the gate until the head of their response.
+#[derive(Copy, Clone)]
+struct SocketWalk {
+    rules: MemoryRules,
+    has_paused_heads: bool,
+    is_head_gated: bool,
+}
+
+impl SocketWalk {
+    fn run(&self) -> usize {
+        let first = [SocketPhase::Absent; MODEL_REQUESTS];
+        let mut seen = vec![false; 1 << (PHASE_BITS * MODEL_REQUESTS)];
+        seen[encode_state(&first, SocketPhase::code)] = true;
+        let mut stack = vec![first];
+        let mut stuck_states = 0;
+        while let Some(state) = stack.pop() {
+            let (moves, arrivals) = self.find_successors(&state);
+            let is_busy = state.iter().any(|phase| {
+                matches!(
+                    phase,
+                    SocketPhase::Waiting(_) | SocketPhase::Sent(_) | SocketPhase::Reading { .. }
+                )
+            });
+            if is_busy && moves.is_empty() {
+                stuck_states += 1;
+            }
+            for next in moves.into_iter().chain(arrivals) {
+                let index = encode_state(&next, SocketPhase::code);
+                if !seen[index] {
+                    seen[index] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        stuck_states
+    }
+
+    fn find_successors(
+        &self,
+        state: &[SocketPhase; MODEL_REQUESTS],
+    ) -> (
+        Vec<[SocketPhase; MODEL_REQUESTS]>,
+        Vec<[SocketPhase; MODEL_REQUESTS]>,
+    ) {
+        let mut used = 0;
+        let mut waiting = 0;
+        let mut slots = 0;
+        for phase in state {
+            match *phase {
+                SocketPhase::Waiting(body) => {
+                    used += UNIT_HEAD + UNIT_BODIES[usize::from(body)];
+                    waiting += UNIT_HEAD + UNIT_BODIES[usize::from(body)];
+                }
+                SocketPhase::Sent(body) => {
+                    used += UNIT_HEAD + UNIT_BODIES[usize::from(body)];
+                    slots += 1;
+                }
+                SocketPhase::Reading { is_held, .. } => {
+                    slots += 1;
+                    if is_held {
+                        used += UNIT_CHUNK;
+                    }
+                }
+                SocketPhase::Absent | SocketPhase::Done => {}
+            }
+        }
+        let gate_open = gate_passes(used, waiting, self.rules.cap)
+            && gate_passes(used, waiting, self.rules.ip_cap);
+        let mut moves = Vec::new();
+        let mut arrivals = Vec::new();
+        for (index, &phase) in state.iter().enumerate() {
+            let moved = |next: SocketPhase, into: &mut Vec<[SocketPhase; MODEL_REQUESTS]>| {
+                let mut changed = *state;
+                changed[index] = next;
+                into.push(changed);
+            };
+            match phase {
+                SocketPhase::Absent => {
+                    let is_paused = used >= self.rules.cap || used >= self.rules.ip_cap;
+                    if is_paused && !self.has_paused_heads {
+                        continue;
+                    }
+                    for (body_index, &body) in UNIT_BODIES.iter().enumerate() {
+                        let fits = self.rules.body_fits(
+                            used + UNIT_HEAD,
+                            waiting + UNIT_HEAD,
+                            used + UNIT_HEAD,
+                            body,
+                        );
+                        let next = if fits {
+                            SocketPhase::Waiting(body_index as u8)
+                        } else {
+                            SocketPhase::Done
+                        };
+                        moved(next, &mut arrivals);
+                    }
+                }
+                SocketPhase::Waiting(body) => {
+                    if gate_open && slots < SOCKET_SLOTS {
+                        moved(SocketPhase::Sent(body), &mut moves);
+                    }
+                }
+                SocketPhase::Sent(_) => {
+                    if !self.is_head_gated || gate_open {
+                        let reading = SocketPhase::Reading {
+                            left: FILE_CHUNKS,
+                            is_held: false,
+                        };
+                        moved(reading, &mut moves);
+                    }
+                }
+                SocketPhase::Reading { left, is_held } => {
+                    if is_held {
+                        moved(
+                            SocketPhase::Reading {
+                                left,
+                                is_held: false,
+                            },
+                            &mut moves,
+                        );
+                    } else if left == 0 {
+                        moved(SocketPhase::Done, &mut moves);
+                    } else if gate_open {
+                        moved(
+                            SocketPhase::Reading {
+                                left: left - 1,
+                                is_held: true,
+                            },
+                            &mut moves,
+                        );
+                    }
+                }
+                SocketPhase::Done => {}
             }
         }
         (moves, arrivals)

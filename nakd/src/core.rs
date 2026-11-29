@@ -4,12 +4,12 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::Hash;
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -27,8 +27,9 @@ use nak_abi::wire::{
     Flight1ResponseHeader, MAX_REQUEST_HEADERS_BYTES, MAX_SQE_META_PAIRS,
     MUX_INITIAL_REQ_STREAM_CREDIT, MUX_MAX_STREAMS, OUTCOME_GATEWAY_ERROR, OUTCOME_OK,
     OUTCOME_RETRY_1RTT, REQ_FLAG_0RTT, RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY,
-    TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM,
-    WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY, is_valid_slug,
+    TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_PROTOCOL_ERROR,
+    TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM,
+    WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY, WIRE_OP_STREAM, is_valid_slug,
     validate_flight1_request_header, validate_meta_bytes, validate_request_header,
 };
 use nak_transport::{
@@ -38,13 +39,17 @@ use nak_transport::{
 
 use crate::catalog::{Catalog, Route};
 use crate::limits::{
-    BODY_TIMEOUT, HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, IpKey, MemoryGuard, PeerGuard, QuicDecision,
-    RejectionReason, SharedLimits,
+    BODY_TIMEOUT, HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, IpKey, MemoryGuard, OpenFileGuard, PeerGuard,
+    QuicDecision, RejectionReason, RouterJobSlot, SharedLimits, SocketAcquire, UPSTREAM_TIMEOUT,
+    UpstreamSlot,
 };
 use crate::router::{LeaseHandle, RouteMatch, Router, RouterJob, RouterStart};
 use crate::startup::{ServerSizing, Site};
 use crate::static_files::{DiskRequest, STATIC_CHUNK_SIZE, StaticDir, StaticReader};
 use crate::stream::StreamFeed;
+use crate::upstream::{
+    BodyStep, ForwardedHead, ResponseReader, UpstreamAddress, Upstreams, encode_request,
+};
 
 pub(crate) const RESPONSE_CHUNK_SIZE: usize = 64 * 1024;
 const TCP_WRITE_BUDGET: usize = 256 * 1024;
@@ -55,6 +60,9 @@ const REQUEST_SIZE: usize = size_of::<RequestHeader>();
 const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
 /// The allocation of `Bytes::from_owner` and the slot that `quinn-proto` or `TcpMux` keeps for each tracked chunk.
 const TRACKED_CHUNK_OVERHEAD: usize = 128;
+const GATE_COUNT: usize = 4;
+const FIRST_DIAL_RETRY_DELAY: Duration = Duration::from_millis(10);
+const MAX_DIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
 const QUIC_CRYPTO_ERROR_START: u64 = 0x0100;
 const QUIC_CRYPTO_ERROR_END: u64 = 0x01FF;
 
@@ -66,6 +74,19 @@ pub(crate) enum TcpState {
     Open,
     Blocked,
     /// Connection was removed from the core and its socket should close.
+    Closed,
+}
+
+/// An upstream socket of one I/O thread, numbered by a counter that does not reuse a value.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct UpstreamId(pub(crate) usize);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UpstreamState {
+    Open,
+    Blocked,
+    /// The write failed, and the loop reads the socket once more for a response the upstream already sent.
+    ReadOnce,
     Closed,
 }
 
@@ -202,6 +223,7 @@ pub(crate) struct ServerConfigs {
     pub(crate) tcp        : Arc<rustls::ServerConfig>,
     pub(crate) static_dir : Arc<StaticDir>,
     pub(crate) router     : Arc<Router>,
+    pub(crate) upstreams  : Arc<Upstreams>,
     pub(crate) shared     : Arc<SharedLimits>,
 }
 
@@ -234,6 +256,7 @@ impl ServerConfigs {
             tcp,
             static_dir: site.static_dir.clone(),
             router,
+            upstreams: site.upstreams.clone(),
             shared,
         })
     }
@@ -265,15 +288,15 @@ impl ServerCore {
             backends: Backends {
                 catalog,
                 router: configs.router.clone(),
+                upstreams: configs.upstreams.clone(),
             },
             tcp_config: configs.tcp.clone(),
             jobs: JobQueues {
                 shared: configs.shared.clone(),
                 worker,
                 pending: VecDeque::new(),
-                paused_reads: VecDeque::new(),
-                paused_opens: VecDeque::new(),
-                paused_starts: VecDeque::new(),
+                paused: Default::default(),
+                upstreams: UpstreamTable::default(),
             },
             endpoint: Endpoint::new(
                 configs.endpoint.clone(),
@@ -557,7 +580,7 @@ impl ServerCore {
             };
             peer.queued_flush = false;
             if !peer.link.is_closing() {
-                peer.refill_responses(id, &mut self.jobs, &mut parts);
+                peer.refill_responses(id, &mut self.jobs, &mut parts, now);
                 peer.sync_memory();
             }
             let mut budget_left = TCP_WRITE_BUDGET;
@@ -573,7 +596,7 @@ impl ServerCore {
                     Ok(false) => {
                         peer.sync_memory();
                         if peer.link.is_closing()
-                            || !peer.refill_responses(id, &mut self.jobs, &mut parts)
+                            || !peer.refill_responses(id, &mut self.jobs, &mut parts, now)
                         {
                             break Ok(());
                         }
@@ -623,8 +646,229 @@ impl ServerCore {
         }
     }
 
+    /// A handle dropped after the last drain of a turn, as by a QUIC close inside `flush_links`, asks for a turn too.
+    pub(crate) fn has_ready_upstreams(&self) -> bool {
+        !self.jobs.upstreams.ready.is_empty() || self.jobs.upstreams.has_dropped()
+    }
+
+    /// The loop dials an id that has a conn and lacks a socket, closes the socket of an id that the core dropped, and
+    /// reads a socket whose read resumed.
+    pub(crate) fn poll_ready_upstream(&mut self, now: Instant) -> Option<UpstreamId> {
+        self.jobs.upstreams.drain_dropped(now);
+        self.jobs.upstreams.ready.pop_front()
+    }
+
+    pub(crate) fn upstream_address(&self, id: UpstreamId) -> Option<&UpstreamAddress> {
+        let conn = self.jobs.upstreams.conns.get(&id)?;
+        Some(self.backends.upstreams.address(conn.upstream))
+    }
+
+    pub(crate) fn handle_upstream_connected(&mut self, id: UpstreamId, now: Instant) {
+        self.jobs.upstreams.drain_dropped(now);
+        if let Some(conn) = self.jobs.upstreams.conns.get_mut(&id) {
+            conn.dial_state = DialState::Connected;
+            conn.restart_clock(now);
+            self.jobs.upstreams.sync_deadline(id);
+        }
+    }
+
+    /// Ends `id` on a failed dial or a failed read. A `WouldBlock` on a pending dial is the full backlog of a `unix:`
+    /// socket, which dials again after a delay that doubles. On a connected socket it comes from the read after a
+    /// failed write, and it ends the socket only while zero response bytes arrived.
+    pub(crate) fn handle_upstream_failed(
+        &mut self,
+        id: UpstreamId,
+        error: &io::Error,
+        now: Instant,
+    ) {
+        self.jobs.upstreams.drain_dropped(now);
+        let Some(conn) = self.jobs.upstreams.conns.get_mut(&id) else {
+            return;
+        };
+        if error.kind() == ErrorKind::WouldBlock
+            && let DialState::Pending { end, retry_delay } = &mut conn.dial_state
+            && now < *end
+        {
+            conn.deadline = Some((now + *retry_delay).min(*end));
+            *retry_delay = (*retry_delay * 2).min(MAX_DIAL_RETRY_DELAY);
+            self.jobs.upstreams.sync_deadline(id);
+            return;
+        }
+        let text = if error.kind() == ErrorKind::WouldBlock {
+            if conn.response.has_bytes() {
+                return;
+            }
+            conn.write_error
+                .clone()
+                .unwrap_or_else(|| error.to_string())
+        } else {
+            error.to_string()
+        };
+        self.fail_upstream(id, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, text, now);
+        self.resume_memory_paused(now);
+    }
+
+    /// The head reads without a gate, since it frees the request that the gate counts. After the head a socket parks
+    /// where its read is refused, on its client or at `Gate::Read`, and returns where the refusal clears.
+    pub(crate) fn poll_upstream_read(&mut self, id: UpstreamId, now: Instant) -> usize {
+        self.jobs.upstreams.drain_dropped(now);
+        let Some(conn) = self.jobs.upstreams.conns.get(&id) else {
+            return 0;
+        };
+        if !conn.is_connected() {
+            return 0;
+        }
+        if !conn.response.has_head() {
+            return conn.response.read_len();
+        }
+        let target = conn.target;
+        let park = self.find_client_park(target);
+        let Some(conn) = self.jobs.upstreams.conns.get_mut(&id) else {
+            return 0;
+        };
+        match park {
+            Some(park) => {
+                conn.park = Some(park);
+                conn.restart_clock(now);
+                self.jobs.upstreams.sync_deadline(id);
+                0
+            }
+            None => conn.response.read_len(),
+        }
+    }
+
+    /// Takes the bytes that a read of at most `poll_upstream_read` returned, and syncs the memory of the peer before it
+    /// returns, so the next socket of the same turn reads a counter that holds the chunk.
+    pub(crate) fn handle_upstream_bytes(&mut self, id: UpstreamId, bytes: &[u8], now: Instant) {
+        self.jobs.upstreams.drain_dropped(now);
+        let Some(conn) = self.jobs.upstreams.conns.get_mut(&id) else {
+            return;
+        };
+        conn.restart_clock(now);
+        let target = conn.target;
+        if !conn.response.has_head() {
+            let header = conn.response.take_head(bytes);
+            conn.free_written_request();
+            self.jobs.upstreams.sync_deadline(id);
+            match header {
+                None => {}
+                Some(Err(error)) => self.fail_upstream(
+                    id,
+                    TRANSPORT_ERR_PROTOCOL_ERROR,
+                    format!("a response head that fails its check ({error:?})"),
+                    now,
+                ),
+                Some(Ok(header)) => self.answer_upstream_head(id, &header, now),
+            }
+        } else {
+            let step = conn.response.take_body(bytes.len());
+            self.jobs.upstreams.sync_deadline(id);
+            match step {
+                BodyStep::Chunk { len, is_end } => {
+                    self.deliver_upstream(target, &bytes[..len], is_end);
+                    if is_end {
+                        self.end_upstream(id, UpstreamEnd::Done, now);
+                    } else {
+                        self.flush_client(target, now, None);
+                    }
+                }
+                BodyStep::PastEnd { len } => {
+                    self.deliver_upstream(target, &bytes[..len], true);
+                    self.record_upstream_failure(
+                        id,
+                        "a byte past the end of the response body",
+                        now,
+                    );
+                    self.end_upstream(id, UpstreamEnd::Done, now);
+                }
+                BodyStep::PastCap => {
+                    self.record_upstream_failure(id, "a response body past 16 MiB", now);
+                    self.end_upstream(id, UpstreamEnd::Cancelled, now);
+                }
+            }
+        }
+        self.resume_memory_paused(now);
+    }
+
+    pub(crate) fn handle_upstream_eof(&mut self, id: UpstreamId, now: Instant) {
+        self.jobs.upstreams.drain_dropped(now);
+        let Some(conn) = self.jobs.upstreams.conns.get(&id) else {
+            return;
+        };
+        if !conn.response.has_head() {
+            let text = "an EOF before the response head".to_owned();
+            self.fail_upstream(id, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, text, now);
+        } else if conn.response.ends_on_eof() {
+            let target = conn.target;
+            self.deliver_upstream(target, &[], true);
+            self.end_upstream(id, UpstreamEnd::Done, now);
+        } else {
+            let text = "an EOF before the end of the response body".to_owned();
+            self.fail_upstream(id, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, text, now);
+        }
+        self.resume_memory_paused(now);
+    }
+
+    pub(crate) fn poll_upstream_bytes(
+        &mut self,
+        id: UpstreamId,
+        socket: &mut dyn Write,
+        now: Instant,
+    ) -> UpstreamState {
+        self.jobs.upstreams.drain_dropped(now);
+        let Some(conn) = self.jobs.upstreams.conns.get_mut(&id) else {
+            return UpstreamState::Closed;
+        };
+        if !conn.is_connected() {
+            return UpstreamState::Blocked;
+        }
+        let Some(request) = &mut conn.request else {
+            return UpstreamState::Open;
+        };
+        let mut has_written = false;
+        let written = loop {
+            let Some(unsent) = request.find_unsent() else {
+                break Ok(UpstreamState::Open);
+            };
+            match socket.write(unsent) {
+                Ok(0) => break Err(io::Error::from(ErrorKind::WriteZero)),
+                Ok(len) => {
+                    request.sent += len;
+                    has_written = true;
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    break Ok(UpstreamState::Blocked);
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => break Err(error),
+            }
+        };
+        if has_written && conn.phase == ConnPhase::Unsent {
+            conn.phase = ConnPhase::Sent;
+        }
+        let state = match written {
+            Ok(state) => {
+                conn.free_written_request();
+                state
+            }
+            Err(error) => {
+                conn.request = None;
+                conn.write_error = Some(error.to_string());
+                UpstreamState::ReadOnce
+            }
+        };
+        if has_written || conn.request.is_none() {
+            conn.restart_clock(now);
+        }
+        self.jobs.upstreams.sync_deadline(id);
+        self.resume_memory_paused(now);
+        state
+    }
+
     pub(crate) fn poll_timeout(&self) -> Option<Instant> {
-        self.timers.first().map(|&(at, _)| at)
+        let peers = self.timers.first().map(|&(at, _)| at);
+        let upstreams = self.jobs.upstreams.deadlines.first().map(|&(at, _)| at);
+        peers.into_iter().chain(upstreams).min()
     }
 
     pub(crate) fn handle_timeout(&mut self, now: Instant) {
@@ -643,6 +887,9 @@ impl ServerCore {
                     {
                         peer.armed_deadline = None;
                         if !peer.connection.is_closed() {
+                            for stream_id in answer_gate_timeouts(&mut peer.exchanges, now) {
+                                peer.write_stream(handle, stream_id, &mut self.jobs, now, false);
+                            }
                             if peer.handshake_deadline.is_some_and(|due| now >= due) {
                                 peer.close_connection(now, ERR_PROTOCOL);
                                 self.jobs
@@ -675,6 +922,7 @@ impl ServerCore {
                     if peer.link.is_closing() {
                         continue;
                     }
+                    let has_answers = !answer_gate_timeouts(&mut peer.exchanges, now).is_empty();
                     let timeout_reason = if peer.handshake_deadline.is_some_and(|due| now >= due) {
                         Some(Some(RejectionReason::HandshakeTimeout))
                     } else if peer.find_header_deadline().is_some_and(|due| now >= due) {
@@ -697,9 +945,22 @@ impl ServerCore {
                             self.jobs.record_rejection(reason, now);
                         }
                     } else {
+                        if has_answers {
+                            self.enqueue_tcp(id);
+                        }
                         self.sync_tcp_timer(id);
                     }
                 }
+            }
+        }
+        while let Some(&(at, id)) = self.jobs.upstreams.deadlines.first() {
+            if at > now {
+                break;
+            }
+            self.jobs.upstreams.deadlines.pop_first();
+            if let Some(conn) = self.jobs.upstreams.conns.get_mut(&id) {
+                conn.armed_deadline = None;
+                self.expire_upstream(id, now);
             }
         }
         self.resume_memory_paused_with_floor(now, floor);
@@ -792,8 +1053,11 @@ impl ServerCore {
     }
 
     fn resume_memory_paused_with_floor(&mut self, now: Instant, floor: Option<Instant>) {
+        self.jobs.upstreams.drain_dropped(now);
         self.compact_paused_peers();
-        self.resume_paused_disk_reads();
+        // @INVARIANT The next static chunk reads the rule of the gates, since a read on the whole counter closes a
+        // cycle with the waiting opens that hold the counter at the cap while the open files wait for it
+        self.resume_gate(Gate::Read, now, floor);
         let mut ip_blocked = Vec::new();
         while let Some(target) = self.paused_peers.pop_front() {
             if self.jobs.shared.should_pause_for_memory(None) {
@@ -841,8 +1105,9 @@ impl ServerCore {
             }
         }
         self.paused_peers.extend(ip_blocked);
-        self.resume_paused_disk_opens();
-        self.resume_paused_starts();
+        self.resume_gate(Gate::Open, now, floor);
+        self.resume_gate(Gate::Start, now, floor);
+        self.resume_gate(Gate::Upstream, now, floor);
     }
 
     fn compact_paused_peers(&mut self) {
@@ -862,182 +1127,31 @@ impl ServerCore {
                 }),
             });
         }
-        if self.jobs.paused_reads.len() > peer_cap {
+        for gate in Gate::ALL {
+            let paused = &mut self.jobs.paused[gate as usize];
+            if paused.len() <= peer_cap {
+                continue;
+            }
             let (quic, tcp) = (&self.quic, &self.tcp);
-            self.jobs.paused_reads.retain(|&target| match target {
+            paused.retain(|&target| match target {
                 PeerTarget::Quic(handle, generation) => quic.get(&handle).is_some_and(|peer| {
                     peer.generation == generation
                         && !peer.connection.is_closed()
-                        && peer.gates.is_read_paused
+                        && peer.gates.is_paused(gate)
                 }),
                 PeerTarget::Tcp(id) => tcp
                     .get(&id)
-                    .is_some_and(|peer| !peer.link.is_closing() && peer.gates.is_read_paused),
-            });
-        }
-        if self.jobs.paused_opens.len() > peer_cap {
-            let (quic, tcp) = (&self.quic, &self.tcp);
-            self.jobs.paused_opens.retain(|&target| match target {
-                PeerTarget::Quic(handle, generation) => quic.get(&handle).is_some_and(|peer| {
-                    peer.generation == generation
-                        && !peer.connection.is_closed()
-                        && peer.gates.is_open_paused
-                }),
-                PeerTarget::Tcp(id) => tcp
-                    .get(&id)
-                    .is_some_and(|peer| !peer.link.is_closing() && peer.gates.is_open_paused),
-            });
-        }
-        if self.jobs.paused_starts.len() > peer_cap {
-            let (quic, tcp) = (&self.quic, &self.tcp);
-            self.jobs.paused_starts.retain(|&target| match target {
-                PeerTarget::Quic(handle, generation) => quic.get(&handle).is_some_and(|peer| {
-                    peer.generation == generation
-                        && !peer.connection.is_closed()
-                        && peer.gates.is_start_paused
-                }),
-                PeerTarget::Tcp(id) => tcp
-                    .get(&id)
-                    .is_some_and(|peer| !peer.link.is_closing() && peer.gates.is_start_paused),
+                    .is_some_and(|peer| !peer.link.is_closing() && peer.gates.is_paused(gate)),
             });
         }
     }
 
-    // @INVARIANT The next static chunk reads the rule of the gates, since a read on the whole counter closes a cycle
-    // with the waiting opens that hold the counter at the cap while the open files wait for it
-    fn resume_paused_disk_reads(&mut self) {
+    fn resume_gate(&mut self, gate: Gate, now: Instant, floor: Option<Instant>) {
         let mut ip_blocked = Vec::new();
-        while let Some(target) = self.jobs.paused_reads.pop_front() {
-            if !self.jobs.shared.passes_memory_gates(None) {
-                self.jobs.paused_reads.push_front(target);
-                break;
-            }
-            let is_ip_blocked = match target {
-                PeerTarget::Quic(handle, generation) => {
-                    let Some(peer) = self.quic.get_mut(&handle) else {
-                        continue;
-                    };
-                    if peer.generation != generation {
-                        continue;
-                    }
-                    if peer.connection.is_closed() {
-                        peer.gates.clear();
-                        continue;
-                    }
-                    if !peer.guard.passes_memory_gates() {
-                        true
-                    } else {
-                        peer.gates.step_paused_read(
-                            &mut peer.exchanges,
-                            &mut self.jobs,
-                            |stream_id| ExchangeTarget::Quic {
-                                handle,
-                                generation,
-                                stream_id,
-                            },
-                        );
-                        peer.sync_memory();
-                        false
-                    }
-                }
-                PeerTarget::Tcp(id) => {
-                    let Some(peer) = self.tcp.get_mut(&id) else {
-                        continue;
-                    };
-                    if peer.link.is_closing() {
-                        peer.gates.clear();
-                        continue;
-                    }
-                    if !peer.guard.passes_memory_gates() {
-                        true
-                    } else {
-                        peer.gates.step_paused_read(
-                            &mut peer.exchanges,
-                            &mut self.jobs,
-                            |stream_id| ExchangeTarget::Tcp { id, stream_id },
-                        );
-                        peer.sync_memory();
-                        false
-                    }
-                }
-            };
-            if is_ip_blocked {
-                ip_blocked.push(target);
-            }
-        }
-        self.jobs.paused_reads.extend(ip_blocked);
-    }
-
-    fn resume_paused_disk_opens(&mut self) {
-        let mut ip_blocked = Vec::new();
-        while let Some(target) = self.jobs.paused_opens.pop_front() {
-            if self.jobs.shared.is_globally_open_blocked() {
-                self.jobs.paused_opens.push_front(target);
-                break;
-            }
-            let step = match target {
-                PeerTarget::Quic(handle, generation) => {
-                    let Some(peer) = self.quic.get_mut(&handle) else {
-                        continue;
-                    };
-                    if peer.generation != generation {
-                        continue;
-                    }
-                    if peer.connection.is_closed() {
-                        peer.gates.clear();
-                        continue;
-                    }
-                    let outcome = peer.gates.step_paused_open(
-                        &mut peer.exchanges,
-                        &peer.guard,
-                        &mut self.jobs,
-                        |stream_id| ExchangeTarget::Quic {
-                            handle,
-                            generation,
-                            stream_id,
-                        },
-                    );
-                    if outcome == GateStep::Dispatched {
-                        peer.sync_memory();
-                    }
-                    outcome
-                }
-                PeerTarget::Tcp(id) => {
-                    let Some(peer) = self.tcp.get_mut(&id) else {
-                        continue;
-                    };
-                    if peer.link.is_closing() {
-                        peer.gates.clear();
-                        continue;
-                    }
-                    let outcome = peer.gates.step_paused_open(
-                        &mut peer.exchanges,
-                        &peer.guard,
-                        &mut self.jobs,
-                        |stream_id| ExchangeTarget::Tcp { id, stream_id },
-                    );
-                    if outcome == GateStep::Dispatched {
-                        peer.sync_memory();
-                    }
-                    outcome
-                }
-            };
-            if step == GateStep::Blocked {
-                if self.jobs.shared.is_globally_open_blocked() {
-                    self.jobs.paused_opens.push_front(target);
-                    break;
-                }
-                ip_blocked.push(target);
-            }
-        }
-        self.jobs.paused_opens.extend(ip_blocked);
-    }
-
-    fn resume_paused_starts(&mut self) {
-        let mut ip_blocked = Vec::new();
-        while let Some(target) = self.jobs.paused_starts.pop_front() {
-            if self.jobs.shared.is_globally_start_blocked() {
-                self.jobs.paused_starts.push_front(target);
+        let mut answered = Vec::new();
+        while let Some(target) = self.jobs.paused[gate as usize].pop_front() {
+            if self.jobs.is_globally_blocked(gate) {
+                self.jobs.paused[gate as usize].push_front(target);
                 break;
             }
             let step = match target {
@@ -1053,7 +1167,8 @@ impl ServerCore {
                         continue;
                     }
                     let peer_ip = peer.connection.remote_address().ip();
-                    peer.gates.step_paused_start(
+                    let step = peer.gates.step(
+                        gate,
                         &mut peer.exchanges,
                         &peer.guard,
                         &mut self.jobs,
@@ -1063,7 +1178,12 @@ impl ServerCore {
                             generation,
                             stream_id,
                         },
-                    )
+                        now,
+                    );
+                    if step != GateStep::Blocked && step != GateStep::Empty {
+                        peer.sync_memory();
+                    }
+                    step
                 }
                 PeerTarget::Tcp(id) => {
                     let Some(peer) = self.tcp.get_mut(&id) else {
@@ -1073,24 +1193,36 @@ impl ServerCore {
                         peer.gates.clear();
                         continue;
                     }
-                    peer.gates.step_paused_start(
+                    let step = peer.gates.step(
+                        gate,
                         &mut peer.exchanges,
                         &peer.guard,
                         &mut self.jobs,
                         peer.remote_ip,
                         |stream_id| ExchangeTarget::Tcp { id, stream_id },
-                    )
+                        now,
+                    );
+                    if step != GateStep::Blocked && step != GateStep::Empty {
+                        peer.sync_memory();
+                    }
+                    step
                 }
             };
+            if let GateStep::Answered(target) = step {
+                answered.push(target);
+            }
             if step == GateStep::Blocked {
-                if self.jobs.shared.is_globally_start_blocked() {
-                    self.jobs.paused_starts.push_front(target);
+                if self.jobs.is_globally_blocked(gate) {
+                    self.jobs.paused[gate as usize].push_front(target);
                     break;
                 }
                 ip_blocked.push(target);
             }
         }
-        self.jobs.paused_starts.extend(ip_blocked);
+        self.jobs.paused[gate as usize].extend(ip_blocked);
+        for target in answered {
+            self.flush_client(target, now, floor);
+        }
     }
 
     fn resume_quic_reads(
@@ -1249,6 +1381,242 @@ impl ServerCore {
         }
     }
 
+    fn find_client_park(&mut self, target: ExchangeTarget) -> Option<Park> {
+        let (exchange, guard, gates) = match target {
+            ExchangeTarget::Quic {
+                handle,
+                generation,
+                stream_id,
+            } => {
+                let Some(peer) = self.quic.get_mut(&handle) else {
+                    return Some(Park::Client);
+                };
+                if peer.generation != generation || peer.connection.is_closed() {
+                    return Some(Park::Client);
+                }
+                let exchange = peer.exchanges.get(&stream_id);
+                (exchange, &peer.guard, &mut peer.gates)
+            }
+            ExchangeTarget::Tcp { id, stream_id } => {
+                let Some(peer) = self.tcp.get_mut(&id) else {
+                    return Some(Park::Client);
+                };
+                if peer.link.is_closing()
+                    || peer.link.mux().queued_send_len(stream_id) > RESPONSE_SIZE
+                {
+                    return Some(Park::Client);
+                }
+                let exchange = peer.exchanges.get(&stream_id);
+                (exchange, &peer.guard, &mut peer.gates)
+            }
+        };
+        if exchange.is_none_or(Exchange::holds_response) {
+            return Some(Park::Client);
+        }
+        if !guard.passes_memory_gates() {
+            gates.pause(Gate::Read, target.peer(), &mut self.jobs);
+            return Some(Park::Gate);
+        }
+        None
+    }
+
+    fn answer_upstream_head(&mut self, id: UpstreamId, header: &ResponseHeader, now: Instant) {
+        let Some(conn) = self.jobs.upstreams.conns.get_mut(&id) else {
+            return;
+        };
+        if header.outcome == OUTCOME_RETRY_1RTT && !conn.is_early {
+            let text = "OUTCOME_RETRY_1RTT to a request that was not early".to_owned();
+            self.fail_upstream(id, TRANSPORT_ERR_PROTOCOL_ERROR, text, now);
+            return;
+        }
+        if conn.phase != ConnPhase::Sent && conn.phase != ConnPhase::Unsent {
+            self.end_upstream(id, UpstreamEnd::Done, now);
+            return;
+        }
+        conn.phase = ConnPhase::Answered;
+        conn.is_live_stream = conn.op == CallOp::Stream && header.outcome == OUTCOME_OK;
+        if conn.is_live_stream {
+            conn.response.lift_cap();
+        }
+        conn.restart_clock(now);
+        let target = conn.target;
+        let head = Bytes::copy_from_slice(conn.response.head_bytes());
+        let is_end = conn.response.is_body_done();
+        self.jobs.upstreams.sync_deadline(id);
+        if let Some(exchange) = self.find_exchange(target) {
+            exchange.response = Some(Response::body_head(head, Bytes::new(), is_end));
+        }
+        if is_end {
+            self.end_upstream(id, UpstreamEnd::Done, now);
+        } else {
+            self.flush_client(target, now, None);
+        }
+    }
+
+    fn deliver_upstream(&mut self, target: ExchangeTarget, chunk: &[u8], is_fin: bool) {
+        if let Some(exchange) = self.find_exchange(target)
+            && !exchange.is_send_done
+        {
+            debug_assert!(
+                exchange.response.is_none(),
+                "a read past a chunk the exchange holds"
+            );
+            exchange.response = Some(Response::body_chunk(Bytes::copy_from_slice(chunk), is_fin));
+        }
+    }
+
+    fn find_exchange(&mut self, target: ExchangeTarget) -> Option<&mut Exchange> {
+        match target {
+            ExchangeTarget::Quic {
+                handle,
+                generation,
+                stream_id,
+            } => self
+                .quic
+                .get_mut(&handle)
+                .filter(|peer| peer.generation == generation && !peer.connection.is_closed())?
+                .exchanges
+                .get_mut(&stream_id),
+            ExchangeTarget::Tcp { id, stream_id } => self
+                .tcp
+                .get_mut(&id)
+                .filter(|peer| !peer.link.is_closing())?
+                .exchanges
+                .get_mut(&stream_id),
+        }
+    }
+
+    fn expire_upstream(&mut self, id: UpstreamId, now: Instant) {
+        let Some(conn) = self.jobs.upstreams.conns.get(&id) else {
+            return;
+        };
+        let (code, text) = match conn.dial_state {
+            DialState::Pending { end, .. } if now < end => {
+                self.jobs.upstreams.redial(id, end);
+                return;
+            }
+            DialState::Pending { .. } => (
+                TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
+                format!(
+                    "a dial without a connection in {}s",
+                    HANDSHAKE_TIMEOUT.as_secs()
+                ),
+            ),
+            DialState::Connected if conn.is_frozen() => (
+                TRANSPORT_ERR_TIMEOUT,
+                format!(
+                    "a response head later than {}s after its client cancelled",
+                    UPSTREAM_TIMEOUT.as_secs()
+                ),
+            ),
+            DialState::Connected => (
+                TRANSPORT_ERR_TIMEOUT,
+                format!("{}s without progress", UPSTREAM_TIMEOUT.as_secs()),
+            ),
+        };
+        self.fail_upstream(id, code, text, now);
+    }
+
+    fn record_upstream_failure(&self, id: UpstreamId, text: &str, now: Instant) {
+        if let Some(conn) = self.jobs.upstreams.conns.get(&id) {
+            let address = self.backends.upstreams.address(conn.upstream).to_string();
+            self.jobs
+                .shared
+                .record_upstream_failure(address, text.to_owned(), now);
+        }
+    }
+
+    fn fail_upstream(&mut self, id: UpstreamId, code: u32, text: String, now: Instant) {
+        let Some(conn) = self.jobs.upstreams.conns.get(&id) else {
+            return;
+        };
+        let end = if conn.phase == ConnPhase::Answered {
+            UpstreamEnd::Cancelled
+        } else {
+            UpstreamEnd::Error(code)
+        };
+        self.record_upstream_failure(id, &text, now);
+        self.end_upstream(id, end, now);
+    }
+
+    fn end_upstream(&mut self, id: UpstreamId, end: UpstreamEnd, now: Instant) {
+        let Some(conn) = self.jobs.upstreams.close(id) else {
+            return;
+        };
+        let reset = match (conn.phase, end) {
+            (ConnPhase::Orphaned, _) => return,
+            (ConnPhase::Stopped(code), _) => Some(code),
+            (_, UpstreamEnd::Cancelled) => Some(VarInt::from_u32(ERR_CANCELLED)),
+            _ => None,
+        };
+        let target = conn.target;
+        let Some(exchange) = self.find_exchange(target) else {
+            return;
+        };
+        if matches!(&exchange.body_flow, BodyFlow::Upstream(handle) if handle.id == id) {
+            exchange.body_flow = BodyFlow::None;
+        }
+        match (reset, end) {
+            (Some(_), _) => exchange.end_send(),
+            (None, UpstreamEnd::Error(code)) if !exchange.is_send_done => {
+                exchange.response = Some(Response::gateway_error(code));
+            }
+            _ => {}
+        }
+        match target {
+            ExchangeTarget::Quic {
+                handle, stream_id, ..
+            } => {
+                if let Some(peer) = self.quic.get_mut(&handle) {
+                    if let Some(code) = reset {
+                        let _ = peer.connection.send_stream(stream_id).reset(code);
+                        forget_if_done(&mut peer.exchanges, stream_id);
+                    } else {
+                        peer.write_stream(handle, stream_id, &mut self.jobs, now, false);
+                    }
+                }
+                self.drive_quic(handle, now, None);
+            }
+            ExchangeTarget::Tcp { id, stream_id } => {
+                if let Some(peer) = self.tcp.get_mut(&id) {
+                    if let Some(code) = reset {
+                        peer.link
+                            .mux_mut()
+                            .reset_send(stream_id, code.into_inner() as u32);
+                        forget_if_done(&mut peer.exchanges, stream_id);
+                    }
+                    peer.sync_memory();
+                }
+                self.enqueue_tcp(id);
+            }
+        }
+    }
+
+    fn flush_client(&mut self, target: ExchangeTarget, now: Instant, floor: Option<Instant>) {
+        match target {
+            ExchangeTarget::Quic {
+                handle,
+                generation,
+                stream_id,
+            } => {
+                let Some(peer) = self.quic.get_mut(&handle) else {
+                    return;
+                };
+                if peer.generation != generation || peer.connection.is_closed() {
+                    return;
+                }
+                peer.write_stream(handle, stream_id, &mut self.jobs, now, false);
+                self.drive_quic(handle, now, floor);
+            }
+            ExchangeTarget::Tcp { id, .. } => {
+                if let Some(peer) = self.tcp.get_mut(&id) {
+                    peer.sync_memory();
+                }
+                self.enqueue_tcp(id);
+            }
+        }
+    }
+
     fn sync_quic_timer(&mut self, handle: ConnectionHandle, floor: Option<Instant>) {
         let Some(peer) = self.quic.get_mut(&handle) else {
             return;
@@ -1269,6 +1637,9 @@ impl ServerCore {
                 .flatten(),
             is_open
                 .then(|| find_send_deadline(&peer.exchanges))
+                .flatten(),
+            is_open
+                .then(|| find_gate_deadline(&peer.exchanges))
                 .flatten(),
         ]
         .into_iter()
@@ -1294,6 +1665,7 @@ impl ServerCore {
                     peer.handshake_deadline,
                     peer.find_header_deadline(),
                     find_body_deadline(&peer.exchanges),
+                    find_gate_deadline(&peer.exchanges),
                 ]
                 .into_iter()
                 .flatten()
@@ -1317,44 +1689,365 @@ enum PeerTarget {
 
 #[rustfmt::skip]
 struct JobQueues {
-    shared        : Arc<SharedLimits>,
-    worker        : usize,
-    pending       : VecDeque<Job>,
-    paused_reads  : VecDeque<PeerTarget>,
-    paused_opens  : VecDeque<PeerTarget>,
-    paused_starts : VecDeque<PeerTarget>,
+    shared    : Arc<SharedLimits>,
+    worker    : usize,
+    pending   : VecDeque<Job>,
+    paused    : [VecDeque<PeerTarget>; GATE_COUNT],
+    upstreams : UpstreamTable,
 }
 
 impl JobQueues {
     fn record_rejection(&self, reason: RejectionReason, now: Instant) {
         self.shared.record_rejection(self.worker, reason, now);
     }
+
+    fn is_globally_blocked(&self, gate: Gate) -> bool {
+        match gate {
+            Gate::Read => !self.shared.passes_memory_gates(None),
+            Gate::Open => self.shared.is_globally_open_blocked(),
+            Gate::Start => self.shared.is_globally_start_blocked(),
+            Gate::Upstream => self.shared.is_globally_upstream_blocked(),
+        }
+    }
 }
 
 struct Backends {
     catalog: Arc<Catalog>,
     router: Arc<Router>,
+    upstreams: Arc<Upstreams>,
+}
+
+#[derive(Default)]
+#[rustfmt::skip]
+struct UpstreamTable {
+    conns     : HashMap<UpstreamId, UpstreamConn>,
+    next_id   : usize,
+    ready     : VecDeque<UpstreamId>,
+    deadlines : BTreeSet<(Instant, UpstreamId)>,
+    dropped   : Arc<Mutex<Vec<UpstreamId>>>,
+}
+
+impl UpstreamTable {
+    fn open(
+        &mut self,
+        start: UpstreamStart,
+        target: ExchangeTarget,
+        slot: UpstreamSlot,
+        now: Instant,
+    ) -> UpstreamHandle {
+        let UpstreamStart {
+            call,
+            body,
+            mut guard,
+        } = start;
+        guard.pass_gate();
+        let id = UpstreamId(self.next_id);
+        self.next_id += 1;
+        self.conns.insert(
+            id,
+            UpstreamConn {
+                upstream: call.upstream,
+                target,
+                op: call.op,
+                request: Some(ForwardedRequest {
+                    head: call.head,
+                    body,
+                    sent: 0,
+                    _guard: guard,
+                }),
+                response: ResponseReader::new(),
+                phase: ConnPhase::Unsent,
+                park: None,
+                deadline: Some(now + HANDSHAKE_TIMEOUT),
+                armed_deadline: None,
+                write_error: None,
+                dial_state: DialState::Pending {
+                    end: now + HANDSHAKE_TIMEOUT,
+                    retry_delay: FIRST_DIAL_RETRY_DELAY,
+                },
+                is_early: call.is_early,
+                is_live_stream: false,
+                _slot: slot,
+            },
+        );
+        self.sync_deadline(id);
+        self.ready.push_back(id);
+        UpstreamHandle {
+            id,
+            dropped: self.dropped.clone(),
+        }
+    }
+
+    fn drain_dropped(&mut self, now: Instant) {
+        let ids = {
+            let mut dropped = self.dropped.lock().expect("upstream reports poisoned");
+            if dropped.is_empty() {
+                return;
+            }
+            mem::take(&mut *dropped)
+        };
+        for id in ids {
+            let Some(conn) = self.conns.get_mut(&id) else {
+                continue;
+            };
+            if matches!(conn.phase, ConnPhase::Sent | ConnPhase::Stopped(_)) {
+                conn.phase = ConnPhase::Orphaned;
+                conn.freeze(now);
+                self.sync_deadline(id);
+            } else {
+                self.close(id);
+            }
+        }
+    }
+
+    fn has_dropped(&self) -> bool {
+        !self
+            .dropped
+            .lock()
+            .expect("upstream reports poisoned")
+            .is_empty()
+    }
+
+    fn defer_stop(&mut self, id: UpstreamId, code: VarInt, now: Instant) -> bool {
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return false;
+        };
+        if conn.phase != ConnPhase::Sent {
+            return false;
+        }
+        conn.phase = ConnPhase::Stopped(code);
+        conn.freeze(now);
+        self.sync_deadline(id);
+        true
+    }
+
+    fn is_parked_at_gate(&self, id: UpstreamId) -> bool {
+        self.conns
+            .get(&id)
+            .is_some_and(|conn| conn.park == Some(Park::Gate))
+    }
+
+    fn resume_from_client(&mut self, id: UpstreamId, now: Instant) {
+        self.resume(id, Park::Client, now);
+    }
+
+    fn resume_from_gate(&mut self, id: UpstreamId, now: Instant) {
+        self.resume(id, Park::Gate, now);
+    }
+
+    fn resume(&mut self, id: UpstreamId, park: Park, now: Instant) {
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return;
+        };
+        if conn.park != Some(park) {
+            return;
+        }
+        conn.park = None;
+        conn.restart_clock(now);
+        self.sync_deadline(id);
+        self.ready.push_back(id);
+    }
+
+    fn redial(&mut self, id: UpstreamId, end: Instant) {
+        if let Some(conn) = self.conns.get_mut(&id) {
+            conn.deadline = Some(end);
+            self.sync_deadline(id);
+            self.ready.push_back(id);
+        }
+    }
+
+    fn close(&mut self, id: UpstreamId) -> Option<UpstreamConn> {
+        let conn = self.conns.remove(&id)?;
+        if let Some(at) = conn.armed_deadline {
+            self.deadlines.remove(&(at, id));
+        }
+        self.ready.push_back(id);
+        Some(conn)
+    }
+
+    fn sync_deadline(&mut self, id: UpstreamId) {
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return;
+        };
+        if conn.armed_deadline == conn.deadline {
+            return;
+        }
+        if let Some(old) = conn.armed_deadline {
+            self.deadlines.remove(&(old, id));
+        }
+        if let Some(at) = conn.deadline {
+            self.deadlines.insert((at, id));
+        }
+        conn.armed_deadline = conn.deadline;
+    }
+}
+
+#[rustfmt::skip]
+struct UpstreamConn {
+    upstream       : usize,
+    target         : ExchangeTarget,
+    op             : CallOp,
+    request        : Option<ForwardedRequest>,
+    response       : ResponseReader,
+    phase          : ConnPhase,
+    park           : Option<Park>,
+    deadline       : Option<Instant>,
+    armed_deadline : Option<Instant>,
+    write_error    : Option<String>,
+    dial_state     : DialState,
+    is_early       : bool,
+    is_live_stream : bool,
+    _slot          : UpstreamSlot,
+}
+
+impl UpstreamConn {
+    fn is_connected(&self) -> bool {
+        self.dial_state == DialState::Connected
+    }
+
+    fn is_frozen(&self) -> bool {
+        matches!(self.phase, ConnPhase::Stopped(_) | ConnPhase::Orphaned)
+    }
+
+    fn restart_clock(&mut self, now: Instant) {
+        if self.is_frozen() || !self.is_connected() {
+            return;
+        }
+        let is_waiting = self.phase == ConnPhase::Answered
+            && self.request.is_none()
+            && (self.park.is_some() || self.is_live_stream);
+        self.deadline = (!is_waiting).then_some(now + UPSTREAM_TIMEOUT);
+    }
+
+    fn freeze(&mut self, now: Instant) {
+        let cap = now + UPSTREAM_TIMEOUT;
+        self.deadline = Some(self.deadline.map_or(cap, |due| due.min(cap)));
+    }
+
+    /// Drops the request with its memory once it is written and a response byte arrived.
+    fn free_written_request(&mut self) {
+        if self.response.has_bytes()
+            && self
+                .request
+                .as_ref()
+                .is_some_and(|request| request.find_unsent().is_none())
+        {
+            self.request = None;
+        }
+    }
+}
+
+struct ForwardedRequest {
+    head: Bytes,
+    body: Bytes,
+    sent: usize,
+    _guard: MemoryGuard,
+}
+
+impl ForwardedRequest {
+    fn find_unsent(&self) -> Option<&[u8]> {
+        let head_len = self.head.len();
+        if self.sent < head_len {
+            Some(&self.head[self.sent..])
+        } else if self.sent < head_len + self.body.len() {
+            Some(&self.body[self.sent - head_len..])
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ConnPhase {
+    Unsent,
+    Sent,
+    Stopped(VarInt),
+    Orphaned,
+    Answered,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DialState {
+    Pending { end: Instant, retry_delay: Duration },
+    Connected,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Park {
+    Client,
+    Gate,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum UpstreamEnd {
+    Done,
+    Error(u32),
+    Cancelled,
+}
+
+/// The hold of an exchange on its upstream socket. Its drop reports the id to the table, whichever code drops the
+/// flow, so a socket does not outlive its exchange by a missed path.
+struct UpstreamHandle {
+    id: UpstreamId,
+    dropped: Arc<Mutex<Vec<UpstreamId>>>,
+}
+
+impl Drop for UpstreamHandle {
+    fn drop(&mut self) {
+        self.dropped
+            .lock()
+            .expect("upstream reports poisoned")
+            .push(self.id);
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Gate {
+    Read,
+    Open,
+    Start,
+    Upstream,
+}
+
+impl Gate {
+    const ALL: [Self; GATE_COUNT] = [Self::Read, Self::Open, Self::Start, Self::Upstream];
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum GateStep {
     Dispatched,
+    Answered(ExchangeTarget),
     Blocked,
     Empty,
 }
 
+enum GatePass {
+    Read,
+    File(OpenFileGuard),
+    Job(RouterJobSlot),
+    Socket(UpstreamSlot),
+    StreamShareFull,
+}
+
 #[derive(Default)]
 struct PeerGates {
-    is_read_paused: bool,
-    is_open_paused: bool,
-    is_start_paused: bool,
+    is_paused: [bool; GATE_COUNT],
 }
 
 impl PeerGates {
     fn clear(&mut self) {
-        self.is_read_paused = false;
-        self.is_open_paused = false;
-        self.is_start_paused = false;
+        self.is_paused = [false; GATE_COUNT];
+    }
+
+    fn is_paused(&self, gate: Gate) -> bool {
+        self.is_paused[gate as usize]
+    }
+
+    fn pause(&mut self, gate: Gate, peer: PeerTarget, jobs: &mut JobQueues) {
+        if !self.is_paused[gate as usize] {
+            self.is_paused[gate as usize] = true;
+            jobs.paused[gate as usize].push_back(peer);
+        }
     }
 
     fn start_job<S: Copy + Eq + Hash>(
@@ -1376,58 +2069,8 @@ impl PeerGates {
             jobs.pending.push_back(Job::Router(job));
         } else {
             exchange.body_flow = BodyFlow::PausedStart(start);
-            if !self.is_start_paused {
-                self.is_start_paused = true;
-                jobs.paused_starts.push_back(target.peer());
-            }
+            self.pause(Gate::Start, target.peer(), jobs);
         }
-    }
-
-    fn step_paused_start<S: Copy + Eq + Hash>(
-        &mut self,
-        exchanges: &mut HashMap<S, Exchange>,
-        guard: &PeerGuard,
-        jobs: &mut JobQueues,
-        peer_ip: IpAddr,
-        make_target: impl FnOnce(S) -> ExchangeTarget,
-    ) -> GateStep {
-        let mut candidate = None;
-        let mut has_more = false;
-        for (&stream_id, exchange) in exchanges.iter() {
-            if matches!(exchange.body_flow, BodyFlow::PausedStart(_)) {
-                if candidate.is_none() {
-                    candidate = Some(stream_id);
-                } else {
-                    has_more = true;
-                    break;
-                }
-            }
-        }
-        let Some(stream_id) = candidate else {
-            self.is_start_paused = false;
-            return GateStep::Empty;
-        };
-        let Some(slot) = jobs.shared.try_acquire_router_job(guard.ip_counters()) else {
-            return GateStep::Blocked;
-        };
-        if let Some(exchange) = exchanges.get_mut(&stream_id)
-            && let BodyFlow::PausedStart(start) =
-                mem::replace(&mut exchange.body_flow, BodyFlow::None)
-        {
-            let target = make_target(stream_id);
-            let peer = target.peer();
-            let (job, lease) = start.into_job(target, slot, peer_ip);
-            exchange.body_flow = BodyFlow::InRouter(lease, None);
-            jobs.pending.push_back(Job::Router(job));
-            if has_more {
-                jobs.paused_starts.push_back(peer);
-            } else {
-                self.is_start_paused = false;
-            }
-        } else {
-            self.is_start_paused = false;
-        }
-        GateStep::Dispatched
     }
 
     fn start_open<S: Copy + Eq + Hash>(
@@ -1451,9 +2094,43 @@ impl PeerGates {
             }));
         } else {
             exchange.body_flow = BodyFlow::PausedOpen(head);
-            if !self.is_open_paused {
-                self.is_open_paused = true;
-                jobs.paused_opens.push_back(target.peer());
+            self.pause(Gate::Open, target.peer(), jobs);
+        }
+    }
+
+    fn start_upstream<S: Copy + Eq + Hash>(
+        &mut self,
+        exchanges: &mut HashMap<S, Exchange>,
+        guard: &PeerGuard,
+        target: ExchangeTarget,
+        stream_id: S,
+        start: Box<UpstreamStart>,
+        jobs: &mut JobQueues,
+        now: Instant,
+    ) -> bool {
+        let Some(exchange) = exchanges.get_mut(&stream_id) else {
+            return false;
+        };
+        let is_stream = start.call.op == CallOp::Stream;
+        match jobs
+            .shared
+            .try_acquire_upstream_socket(guard.ip_counters(), is_stream)
+        {
+            SocketAcquire::Acquired(slot) => {
+                exchange.body_flow =
+                    BodyFlow::Upstream(jobs.upstreams.open(*start, target, slot, now));
+                false
+            }
+            SocketAcquire::Blocked => {
+                exchange.body_flow = BodyFlow::PausedUpstream(start);
+                exchange.gate_deadline = Some(now + UPSTREAM_TIMEOUT);
+                self.pause(Gate::Upstream, target.peer(), jobs);
+                false
+            }
+            SocketAcquire::StreamShareFull => {
+                jobs.shared.record_refused_stream(now);
+                exchange.answer_gate(TRANSPORT_ERR_BUSY);
+                true
             }
         }
     }
@@ -1482,61 +2159,24 @@ impl PeerGates {
                 .push_back(Job::Disk(DiskRequest::ReadChunk { target, reader }));
         } else {
             exchange.body_flow = BodyFlow::PausedRead(reader);
-            if !self.is_read_paused {
-                self.is_read_paused = true;
-                jobs.paused_reads.push_back(target.peer());
-            }
+            self.pause(Gate::Read, target.peer(), jobs);
         }
     }
 
-    fn step_paused_read<S: Copy>(
+    fn step<S: Copy + Eq + Hash>(
         &mut self,
-        exchanges: &mut HashMap<S, Exchange>,
-        jobs: &mut JobQueues,
-        make_target: impl FnOnce(S) -> ExchangeTarget,
-    ) {
-        let mut dispatched = None;
-        let mut has_more = false;
-        for (&stream_id, exchange) in exchanges.iter_mut() {
-            if matches!(exchange.body_flow, BodyFlow::PausedRead(_)) {
-                if dispatched.is_none() {
-                    if let BodyFlow::PausedRead(reader) =
-                        mem::replace(&mut exchange.body_flow, BodyFlow::InFlight(None))
-                    {
-                        dispatched = Some((stream_id, reader));
-                    }
-                } else {
-                    has_more = true;
-                    break;
-                }
-            }
-        }
-        if let Some((stream_id, reader)) = dispatched {
-            let target = make_target(stream_id);
-            let peer = target.peer();
-            jobs.pending
-                .push_back(Job::Disk(DiskRequest::ReadChunk { target, reader }));
-            if has_more {
-                jobs.paused_reads.push_back(peer);
-            } else {
-                self.is_read_paused = false;
-            }
-        } else {
-            self.is_read_paused = false;
-        }
-    }
-
-    fn step_paused_open<S: Copy + Eq + Hash>(
-        &mut self,
+        gate: Gate,
         exchanges: &mut HashMap<S, Exchange>,
         guard: &PeerGuard,
         jobs: &mut JobQueues,
+        peer_ip: IpAddr,
         make_target: impl FnOnce(S) -> ExchangeTarget,
+        now: Instant,
     ) -> GateStep {
         let mut candidate = None;
         let mut has_more = false;
         for (&stream_id, exchange) in exchanges.iter() {
-            if matches!(exchange.body_flow, BodyFlow::PausedOpen(_)) {
+            if exchange.waits_at(gate, &jobs.upstreams) {
                 if candidate.is_none() {
                     candidate = Some(stream_id);
                 } else {
@@ -1546,32 +2186,51 @@ impl PeerGates {
             }
         }
         let Some(stream_id) = candidate else {
-            self.is_open_paused = false;
+            self.is_paused[gate as usize] = false;
             return GateStep::Empty;
         };
-        let Some(file_guard) = jobs.shared.try_acquire_file(guard.ip_counters()) else {
+        let pass = match gate {
+            Gate::Read => guard.passes_memory_gates().then_some(GatePass::Read),
+            Gate::Open => jobs
+                .shared
+                .try_acquire_file(guard.ip_counters())
+                .map(GatePass::File),
+            Gate::Start => jobs
+                .shared
+                .try_acquire_router_job(guard.ip_counters())
+                .map(GatePass::Job),
+            Gate::Upstream => {
+                let is_stream = exchanges
+                    .get(&stream_id)
+                    .is_some_and(Exchange::is_upstream_stream);
+                match jobs
+                    .shared
+                    .try_acquire_upstream_socket(guard.ip_counters(), is_stream)
+                {
+                    SocketAcquire::Acquired(slot) => Some(GatePass::Socket(slot)),
+                    SocketAcquire::Blocked => None,
+                    SocketAcquire::StreamShareFull => Some(GatePass::StreamShareFull),
+                }
+            }
+        };
+        let Some(pass) = pass else {
             return GateStep::Blocked;
         };
-        if let Some(exchange) = exchanges.get_mut(&stream_id)
-            && let BodyFlow::PausedOpen(head) =
-                mem::replace(&mut exchange.body_flow, BodyFlow::InFlight(None))
-        {
-            let target = make_target(stream_id);
-            let peer = target.peer();
-            jobs.pending.push_back(Job::Disk(DiskRequest::Open {
-                target,
-                head,
-                guard: file_guard,
-            }));
-            if has_more {
-                jobs.paused_opens.push_back(peer);
-            } else {
-                self.is_open_paused = false;
-            }
-        } else {
-            self.is_open_paused = false;
+        let target = make_target(stream_id);
+        let is_answered = matches!(pass, GatePass::StreamShareFull);
+        if let Some(exchange) = exchanges.get_mut(&stream_id) {
+            exchange.pass_gate(pass, target, peer_ip, jobs, now);
         }
-        GateStep::Dispatched
+        if has_more {
+            jobs.paused[gate as usize].push_back(target.peer());
+        } else {
+            self.is_paused[gate as usize] = false;
+        }
+        if is_answered {
+            GateStep::Answered(target)
+        } else {
+            GateStep::Dispatched
+        }
     }
 }
 
@@ -1767,7 +2426,7 @@ impl QuicPeer {
             }
             Event::Stream(StreamEvent::Stopped { id, error_code }) => {
                 if let Some(exchange) = self.exchanges.get_mut(&id) {
-                    if exchange.defer_stop(error_code) {
+                    if exchange.defer_stop(error_code, &mut jobs.upstreams, now) {
                         return Ok(());
                     }
                     if exchange.is_uploading() && !exchange.is_recv_done {
@@ -1780,6 +2439,8 @@ impl QuicPeer {
                     exchange.end_send();
                 }
                 let _ = self.connection.send_stream(id).reset(error_code);
+                // A `HEADERS` after the `STOP` in the same packet finds the socket slot of a stopped stream free
+                jobs.upstreams.drain_dropped(now);
                 forget_if_done(&mut self.exchanges, id);
             }
             _ => {}
@@ -1795,6 +2456,7 @@ impl QuicPeer {
         jobs: &mut JobQueues,
         now: Instant,
     ) -> Result<(), Violation> {
+        let peer_ip = self.connection.remote_address().ip();
         let Some(exchange) = self.exchanges.get_mut(&id) else {
             return Ok(());
         };
@@ -1808,7 +2470,7 @@ impl QuicPeer {
         loop {
             match chunks.next(usize::MAX) {
                 Ok(Some(chunk)) => {
-                    match exchange.take(&chunk.bytes, false, backends, &self.guard, now) {
+                    match exchange.take(&chunk.bytes, false, backends, &self.guard, peer_ip, now) {
                         // An upload returns a second `Taken` when its body completes, after a first one without a start
                         Ok(Some(taken)) => parsed = Some(taken),
                         Ok(None) => {}
@@ -1858,7 +2520,6 @@ impl QuicPeer {
                         .start_open(&mut self.exchanges, &self.guard, target, id, head, jobs);
                 }
                 Some(Start::Router(start)) => {
-                    let peer_ip = self.connection.remote_address().ip();
                     self.gates.start_job(
                         &mut self.exchanges,
                         &self.guard,
@@ -1868,6 +2529,20 @@ impl QuicPeer {
                         peer_ip,
                         jobs,
                     );
+                }
+                Some(Start::Upstream(start)) => {
+                    let is_answered = self.gates.start_upstream(
+                        &mut self.exchanges,
+                        &self.guard,
+                        target,
+                        id,
+                        start,
+                        jobs,
+                        now,
+                    );
+                    if is_answered {
+                        self.write_stream(handle, id, jobs, now, false);
+                    }
                 }
                 None => self.write_stream(handle, id, jobs, now, false),
             }
@@ -1940,6 +2615,7 @@ impl QuicPeer {
                 }
                 if exchange.outgoing[0].is_empty() && exchange.outgoing[1].is_empty() {
                     let Some(response) = exchange.response.take() else {
+                        exchange.resume_upstream(&mut jobs.upstreams, now);
                         break;
                     };
                     if response.is_fin {
@@ -2091,7 +2767,7 @@ impl TcpPeer {
             }
             MuxEvent::Stopped { stream_id, code } => {
                 if let Some(exchange) = self.exchanges.get_mut(&stream_id) {
-                    if exchange.defer_stop(VarInt::from_u32(code)) {
+                    if exchange.defer_stop(VarInt::from_u32(code), &mut jobs.upstreams, now) {
                         return Ok(());
                     }
                     if exchange.is_uploading() && !exchange.is_recv_done {
@@ -2101,6 +2777,7 @@ impl TcpPeer {
                     exchange.end_send();
                 }
                 self.link.mux_mut().reset_send(stream_id, code);
+                jobs.upstreams.drain_dropped(now);
                 forget_if_done(&mut self.exchanges, stream_id);
             }
         }
@@ -2127,7 +2804,7 @@ impl TcpPeer {
             return Ok(());
         };
         let was_parsed = exchange.expected_len.is_some();
-        let taken = exchange.take(bytes, true, backends, &self.guard, now)?;
+        let taken = exchange.take(bytes, true, backends, &self.guard, self.remote_ip, now)?;
         if was_parsed || taken.is_some() {
             let consumed = if was_parsed {
                 bytes.len()
@@ -2178,6 +2855,17 @@ impl TcpPeer {
                     jobs,
                 );
             }
+            Some(Start::Upstream(start)) => {
+                self.gates.start_upstream(
+                    &mut self.exchanges,
+                    &self.guard,
+                    target,
+                    stream_id,
+                    start,
+                    jobs,
+                    now,
+                );
+            }
             None => {}
         }
         forget_if_done(&mut self.exchanges, stream_id);
@@ -2189,6 +2877,7 @@ impl TcpPeer {
         id: TcpId,
         jobs: &mut JobQueues,
         parts: &mut Vec<MemoryGuard>,
+        now: Instant,
     ) -> bool {
         let mux = self.link.mux_mut();
         let mut has_queued = false;
@@ -2196,12 +2885,15 @@ impl TcpPeer {
         for (&stream_id, exchange) in &mut self.exchanges {
             loop {
                 // A stream chunk leaves the queue once the mux holds at most the head of the stream, so a stream without
-                // credit keeps its pushes in its queue, and the drain of the mux runs this refill again
-                if mux.queued_send_len(stream_id) <= RESPONSE_SIZE
-                    && let Some(mut part) = exchange.take_stream_chunk()
-                {
-                    self.guard.absorb(&mut part);
-                    parts.push(part);
+                // credit keeps its pushes in its queue, and the drain of the mux runs this refill again. An upstream
+                // read resumes under the same guard.
+                if mux.queued_send_len(stream_id) <= RESPONSE_SIZE {
+                    if let Some(mut part) = exchange.take_stream_chunk() {
+                        self.guard.absorb(&mut part);
+                        parts.push(part);
+                    } else if exchange.response.is_none() {
+                        exchange.resume_upstream(&mut jobs.upstreams, now);
+                    }
                 }
                 let Some(response) = &mut exchange.response else {
                     break;
@@ -2264,6 +2956,8 @@ enum BodyFlow {
     PausedStart(Box<RouterStart>),
     /// A job handed to the router threads, with the code of a `STOP` that waits for its completion.
     InRouter(LeaseHandle, Option<VarInt>),
+    PausedUpstream(Box<UpstreamStart>),
+    Upstream(UpstreamHandle),
     PausedOpen(RequestHead),
     InFlight(Option<VarInt>),
     Idle(StaticReader),
@@ -2271,13 +2965,16 @@ enum BodyFlow {
     Streaming(StreamFeed),
 }
 
-#[rustfmt::skip]
 struct Upload {
-    head     : RequestHead,
-    route    : RouteMatch,
-    body     : Vec<u8>,
-    body_len : usize,
-    guard    : MemoryGuard,
+    destination: Destination,
+    body: Vec<u8>,
+    body_len: usize,
+    guard: MemoryGuard,
+}
+
+enum Destination {
+    Router(RequestHead, RouteMatch),
+    Upstream(UpstreamCall),
 }
 
 #[rustfmt::skip]
@@ -2288,6 +2985,7 @@ struct Exchange {
     header_deadline     : Option<Instant>,
     body_deadline       : Option<Instant>,
     send_deadline       : Option<Instant>,
+    gate_deadline       : Option<Instant>,
     outgoing            : [Bytes; 2],
     unacked_chunks      : Arc<AtomicUsize>,
     last_unacked_chunks : usize,
@@ -2309,6 +3007,7 @@ impl Exchange {
             header_deadline: None,
             body_deadline: None,
             send_deadline: None,
+            gate_deadline: None,
             outgoing: [Bytes::new(), Bytes::new()],
             unacked_chunks: Arc::new(AtomicUsize::new(0)),
             last_unacked_chunks: 0,
@@ -2348,15 +3047,90 @@ impl Exchange {
         matches!(self.body_flow, BodyFlow::Uploading(_))
     }
 
-    fn defer_stop(&mut self, code: VarInt) -> bool {
-        let stopped = match &mut self.body_flow {
-            BodyFlow::InFlight(stopped) => stopped,
+    fn is_upstream_stream(&self) -> bool {
+        matches!(&self.body_flow, BodyFlow::PausedUpstream(start) if start.call.op == CallOp::Stream)
+    }
+
+    fn holds_response(&self) -> bool {
+        self.response.is_some() || !self.outgoing[0].is_empty() || !self.outgoing[1].is_empty()
+    }
+
+    fn waits_at(&self, gate: Gate, upstreams: &UpstreamTable) -> bool {
+        match (&self.body_flow, gate) {
+            (BodyFlow::PausedRead(_), Gate::Read)
+            | (BodyFlow::PausedOpen(_), Gate::Open)
+            | (BodyFlow::PausedStart(_), Gate::Start)
+            | (BodyFlow::PausedUpstream(_), Gate::Upstream) => true,
+            (BodyFlow::Upstream(handle), Gate::Read) => upstreams.is_parked_at_gate(handle.id),
+            _ => false,
+        }
+    }
+
+    fn answer_gate(&mut self, code: u32) {
+        self.body_flow = BodyFlow::None;
+        self.gate_deadline = None;
+        self.response = Some(Response::gateway_error(code));
+    }
+
+    fn resume_upstream(&self, upstreams: &mut UpstreamTable, now: Instant) {
+        if let BodyFlow::Upstream(handle) = &self.body_flow {
+            upstreams.resume_from_client(handle.id, now);
+        }
+    }
+
+    fn pass_gate(
+        &mut self,
+        pass: GatePass,
+        target: ExchangeTarget,
+        peer_ip: IpAddr,
+        jobs: &mut JobQueues,
+        now: Instant,
+    ) {
+        match (mem::replace(&mut self.body_flow, BodyFlow::None), pass) {
+            (BodyFlow::PausedRead(reader), GatePass::Read) => {
+                self.body_flow = BodyFlow::InFlight(None);
+                jobs.pending
+                    .push_back(Job::Disk(DiskRequest::ReadChunk { target, reader }));
+            }
+            (BodyFlow::PausedOpen(head), GatePass::File(guard)) => {
+                self.body_flow = BodyFlow::InFlight(None);
+                jobs.pending.push_back(Job::Disk(DiskRequest::Open {
+                    target,
+                    head,
+                    guard,
+                }));
+            }
+            (BodyFlow::PausedStart(start), GatePass::Job(slot)) => {
+                let (job, lease) = start.into_job(target, slot, peer_ip);
+                self.body_flow = BodyFlow::InRouter(lease, None);
+                jobs.pending.push_back(Job::Router(job));
+            }
+            (BodyFlow::PausedUpstream(start), GatePass::Socket(slot)) => {
+                self.gate_deadline = None;
+                self.body_flow = BodyFlow::Upstream(jobs.upstreams.open(*start, target, slot, now));
+            }
+            (BodyFlow::PausedUpstream(_), GatePass::StreamShareFull) => {
+                jobs.shared.record_refused_stream(now);
+                self.answer_gate(TRANSPORT_ERR_BUSY);
+            }
+            (BodyFlow::Upstream(handle), GatePass::Read) => {
+                jobs.upstreams.resume_from_gate(handle.id, now);
+                self.body_flow = BodyFlow::Upstream(handle);
+            }
+            (flow, _) => self.body_flow = flow,
+        }
+    }
+
+    fn defer_stop(&mut self, code: VarInt, upstreams: &mut UpstreamTable, now: Instant) -> bool {
+        match &mut self.body_flow {
+            BodyFlow::InFlight(stopped) => *stopped = Some(code),
             // A job still queued is cancelled, so its stream slot frees at once
-            BodyFlow::InRouter(lease, stopped) if !lease.try_cancel() => stopped,
+            BodyFlow::InRouter(lease, stopped) if !lease.try_cancel() => *stopped = Some(code),
+            // An upstream that saw a request byte holds the slot until its head, so a cancelled request costs it
+            // work for one stream slot at a time
+            BodyFlow::Upstream(handle) if upstreams.defer_stop(handle.id, code, now) => {}
             _ => return false,
-        };
-        // Hold the stream slot until the in-flight job finishes
-        *stopped = Some(code);
+        }
         self.response = None;
         self.outgoing = [Bytes::new(), Bytes::new()];
         self.last_unacked_chunks = self.unacked_chunks.load(Ordering::Relaxed);
@@ -2426,6 +3200,7 @@ impl Exchange {
         is_tcp: bool,
         backends: &Backends,
         guard: &PeerGuard,
+        peer_ip: IpAddr,
         now: Instant,
     ) -> Result<Option<Taken>, Violation> {
         self.received += bytes.len();
@@ -2464,32 +3239,42 @@ impl Exchange {
             start: None,
         };
         if !self.is_send_done {
-            match answer(&request.op, backends) {
-                Answer::Immediate(response) => self.response = Some(response),
-                Answer::Static(head) => taken.start = Some(Start::Static(head)),
-                Answer::Router(head, route) => {
-                    // The head is already in memory, so it is charged without a refusal and waits at its gate
-                    let mut memory = guard.charge_waiting(head.heap_len());
-                    if request.body_len == 0 {
-                        taken.start = Some(Start::Router(Box::new(RouterStart {
-                            head,
-                            route,
-                            body: Bytes::new(),
-                            guard: memory,
-                        })));
-                    } else if guard.try_reserve_body(&mut memory, request.body_len) {
-                        taken.stops_body = false;
-                        self.body_deadline = Some(now + BODY_TIMEOUT);
-                        self.body_flow = BodyFlow::Uploading(Box::new(Upload {
-                            head,
-                            route,
-                            body: Vec::new(),
-                            body_len: request.body_len,
-                            guard: memory,
-                        }));
-                    } else {
-                        self.response = Some(Response::gateway_error(TRANSPORT_ERR_BUSY));
-                    }
+            let destination = match answer(&request.op, backends, peer_ip) {
+                Answer::Immediate(response) => {
+                    self.response = Some(response);
+                    None
+                }
+                Answer::Static(head) => {
+                    taken.start = Some(Start::Static(head));
+                    None
+                }
+                Answer::Router(head, route) => Some(Destination::Router(head, route)),
+                // A refused stream answers before its body uploads
+                Answer::Upstream(call)
+                    if call.op == CallOp::Stream && guard.is_stream_share_full() =>
+                {
+                    guard.record_refused_stream(now);
+                    self.response = Some(Response::gateway_error(TRANSPORT_ERR_BUSY));
+                    None
+                }
+                Answer::Upstream(call) => Some(Destination::Upstream(call)),
+            };
+            if let Some(destination) = destination {
+                // The head is already in memory, so it is charged without a refusal and waits at its gate
+                let mut memory = guard.charge_waiting(destination.head_len());
+                if request.body_len == 0 {
+                    taken.start = Some(destination.into_start(Bytes::new(), memory));
+                } else if guard.try_reserve_body(&mut memory, request.body_len) {
+                    taken.stops_body = false;
+                    self.body_deadline = Some(now + BODY_TIMEOUT);
+                    self.body_flow = BodyFlow::Uploading(Box::new(Upload {
+                        destination,
+                        body: Vec::new(),
+                        body_len: request.body_len,
+                        guard: memory,
+                    }));
+                } else {
+                    self.response = Some(Response::gateway_error(TRANSPORT_ERR_BUSY));
                 }
             }
         }
@@ -2518,7 +3303,7 @@ impl Exchange {
         // A reset before the last byte cancels an upload, and a start that waits at its gate goes whole with it
         let is_cancelled = matches!(
             self.body_flow,
-            BodyFlow::Uploading(_) | BodyFlow::PausedStart(_)
+            BodyFlow::Uploading(_) | BodyFlow::PausedStart(_) | BodyFlow::PausedUpstream(_)
         );
         if self.expected_len.is_some() && !is_cancelled {
             return None;
@@ -2534,6 +3319,7 @@ impl Exchange {
         self.awaiting_fin_ack = false;
         self.send_deadline = None;
         self.body_deadline = None;
+        self.gate_deadline = None;
         self.body_flow = BodyFlow::None;
         self.is_send_done = true;
     }
@@ -2586,18 +3372,33 @@ impl Exchange {
             return None;
         };
         let Upload {
-            head,
-            route,
+            destination,
             body,
             guard,
             ..
         } = *upload;
-        Some(Start::Router(Box::new(RouterStart {
-            head,
-            route,
-            body: Bytes::from(body),
-            guard,
-        })))
+        Some(destination.into_start(Bytes::from(body), guard))
+    }
+}
+
+impl Destination {
+    fn head_len(&self) -> usize {
+        match self {
+            Self::Router(head, _) => head.heap_len(),
+            Self::Upstream(call) => call.head.len(),
+        }
+    }
+
+    fn into_start(self, body: Bytes, guard: MemoryGuard) -> Start {
+        match self {
+            Self::Router(head, route) => Start::Router(Box::new(RouterStart {
+                head,
+                route,
+                body,
+                guard,
+            })),
+            Self::Upstream(call) => Start::Upstream(Box::new(UpstreamStart { call, body, guard })),
+        }
     }
 }
 
@@ -2609,12 +3410,27 @@ struct Taken {
 enum Start {
     Static(RequestHead),
     Router(Box<RouterStart>),
+    Upstream(Box<UpstreamStart>),
 }
 
 enum Answer {
     Immediate(Response),
     Static(RequestHead),
     Router(RequestHead, RouteMatch),
+    Upstream(UpstreamCall),
+}
+
+struct UpstreamCall {
+    op: CallOp,
+    upstream: usize,
+    head: Bytes,
+    is_early: bool,
+}
+
+struct UpstreamStart {
+    call: UpstreamCall,
+    body: Bytes,
+    guard: MemoryGuard,
 }
 
 struct Response {
@@ -2712,6 +3528,24 @@ fn find_body_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<Instant> {
         .min()
 }
 
+fn find_gate_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<Instant> {
+    exchanges
+        .values()
+        .filter_map(|exchange| exchange.gate_deadline)
+        .min()
+}
+
+fn answer_gate_timeouts<K: Copy>(exchanges: &mut HashMap<K, Exchange>, now: Instant) -> Vec<K> {
+    let mut answered = Vec::new();
+    for (&key, exchange) in exchanges.iter_mut() {
+        if exchange.gate_deadline.is_some_and(|due| now >= due) {
+            exchange.answer_gate(TRANSPORT_ERR_TIMEOUT);
+            answered.push(key);
+        }
+    }
+    answered
+}
+
 fn find_send_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<Instant> {
     exchanges
         .values()
@@ -2780,6 +3614,7 @@ struct Call<'a> {
     path         : &'a str,
     meta         : &'a [u8],
     content_type : u16,
+    body_len     : u32,
     is_0rtt      : bool,
 }
 
@@ -2839,6 +3674,7 @@ fn parse_request(
                 path,
                 meta,
                 content_type: header.content_type,
+                body_len: header.body_len,
                 is_0rtt: header.flags & REQ_FLAG_0RTT != 0,
             };
             if validate_meta_bytes(meta, MAX_SQE_META_PAIRS, true).is_err() {
@@ -2877,7 +3713,7 @@ fn read_path(bytes: &[u8]) -> Result<&str, Violation> {
         .ok_or(Violation)
 }
 
-fn answer(op: &Op<'_>, backends: &Backends) -> Answer {
+fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
     let catalog = &backends.catalog;
     match op {
         Op::OpenApp { path } => match catalog.route(path) {
@@ -2901,11 +3737,29 @@ fn answer(op: &Op<'_>, backends: &Backends) -> Answer {
             None => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
         },
         Op::Query(call) | Op::Action(call) | Op::Stream(call) => {
-            let op = match op {
-                Op::Action(_) => CallOp::Action,
-                Op::Stream(_) => CallOp::Stream,
-                _ => CallOp::Query,
+            let (op, wire_op) = match op {
+                Op::Action(_) => (CallOp::Action, WIRE_OP_ACTION),
+                Op::Stream(_) => (CallOp::Stream, WIRE_OP_STREAM),
+                _ => (CallOp::Query, WIRE_OP_QUERY),
             };
+            // A slug has one dynamic backend, so its upstream answers before the routes and the files
+            if let Some(upstream) = backends.upstreams.find(call.slug, call.path) {
+                let head = encode_request(&ForwardedHead {
+                    wire_op,
+                    content_type: call.content_type,
+                    path: call.path,
+                    meta: call.meta,
+                    body_len: call.body_len,
+                    peer_ip,
+                    is_early: call.is_0rtt,
+                });
+                return Answer::Upstream(UpstreamCall {
+                    op,
+                    upstream,
+                    head,
+                    is_early: call.is_0rtt,
+                });
+            }
             let build_head = |meta: &[u8]| RequestHead {
                 slug: call.slug.into(),
                 route: call.path.into(),

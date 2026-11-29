@@ -81,6 +81,36 @@ fn the_keys_come_as_one_key_or_as_a_delegation_with_its_server_key() {
 }
 
 #[test]
+fn the_upstream_flag_repeats_and_keeps_its_texts_for_the_startup_checks() {
+    let Ok(Action::Serve(options)) = parse(&[
+        "dist",
+        "--key",
+        "dev.key",
+        "--upstream",
+        "127.0.0.1:9001",
+        "--upstream",
+        "chat:/api=unix:/run/chat.sock",
+    ]) else {
+        panic!("two upstreams parse");
+    };
+    assert_eq!(
+        options.upstreams,
+        ["127.0.0.1:9001", "chat:/api=unix:/run/chat.sock"]
+    );
+    assert!(
+        matches!(parse(&["dist", "--key", "k", "--upstream"]), Err(message) if message == "--upstream requires a value")
+    );
+    let help = format_help("nakd", false);
+    for item in [
+        "--upstream <[slug[:prefix]=]addr>",
+        "A prefix sends the requests under it",
+        "plain nak/1 over TCP or a Unix socket",
+    ] {
+        assert!(help.contains(item), "missing {item} in help");
+    }
+}
+
+#[test]
 fn limits_flags_default_cleanly_override_independently_and_refuse_zero() {
     let help = format_help("nakd", false);
     for item in [

@@ -845,6 +845,7 @@ fn mux_protocol_error_rejection_summary_60s_cadence_and_daily_delegation_warning
             max_connections: 1,
             ..ServerLimits::default()
         },
+        upstreams: Vec::new(),
     };
     let site = Site::prepare(&options, NOW).unwrap();
     assert!(site.notices().is_empty());
@@ -1004,6 +1005,7 @@ fn static_dir_four_layer_path_and_key_hardening_rejects_traversal_devices_symlin
         port: Some(SERVER.port()),
         keys: KeyFiles::Publisher(seed_in_dir.clone()),
         limits: ServerLimits::default(),
+        upstreams: Vec::new(),
     };
     let keys_unused = TempDir::create("static-hardening-unused");
     let mut harness = Harness::from_options(dir, keys_unused, &options, index, Router::new());
@@ -1171,6 +1173,7 @@ fn static_dir_four_layer_path_and_key_hardening_rejects_traversal_devices_symlin
             port: Some(SERVER.port()),
             keys: KeyFiles::Publisher(key_symlink.clone()),
             limits: ServerLimits::default(),
+            upstreams: Vec::new(),
         };
         let symlink_key_site = Site::prepare(&symlink_key_opts, NOW).unwrap();
         std::fs::remove_file(&key_symlink).unwrap();
@@ -1229,6 +1232,7 @@ fn static_dir_four_layer_path_and_key_hardening_rejects_traversal_devices_symlin
             server_key: server_seed.clone(),
         },
         limits: ServerLimits::default(),
+        upstreams: Vec::new(),
     };
     let prod_site = Site::prepare(&prod_opts, NOW).unwrap();
     let prod_guard = harness.core.shared().try_acquire_file(None).unwrap();
@@ -1682,7 +1686,7 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
         harness.pump_tcp(&mut transient);
         harness.core.handle_tcp_eof(transient.id, harness.now);
     }
-    assert!(harness.core.jobs.paused_opens.len() <= MUX_MAX_STREAMS);
+    assert!(harness.core.jobs.paused[Gate::Open as usize].len() <= MUX_MAX_STREAMS);
 
     // Freeing 1 slot on another IP rotates past still-capped hog_b at the queue head to dispatch waiting_honest
     other_hogs[0]
@@ -1985,8 +1989,16 @@ fn paused_reads_dispatch_ahead_of_paused_opens_when_memory_recovers() {
         .open_stream(query_small, MUX_FILE_INITIAL_CREDIT, true)
         .unwrap();
     mem_harness.pump_tcp(&mut opener_tcp);
-    assert!(mem_harness.core.tcp[&reader_tcp.id].gates.is_read_paused);
-    assert!(mem_harness.core.tcp[&opener_tcp.id].gates.is_open_paused);
+    assert!(
+        mem_harness.core.tcp[&reader_tcp.id]
+            .gates
+            .is_paused(Gate::Read)
+    );
+    assert!(
+        mem_harness.core.tcp[&opener_tcp.id]
+            .gates
+            .is_paused(Gate::Open)
+    );
 
     // Stopping only block_a frees 64 KiB (< 96 KiB cap), letting ReadChunk claim the sole slot while Open stays paused
     mem_harness.hold_jobs = true;
@@ -2279,7 +2291,7 @@ fn endpoint_reply_queue_caps_at_512_and_alternates_fairly_with_ready_connections
 #[test]
 fn tcp_stops_at_the_cap_of_the_open_file_limit_while_quic_still_admits() {
     let limits = ServerLimits::default();
-    let sizing = ServerSizing::calculate(&limits, 1, 2, 2, Some(2048), 0).unwrap();
+    let sizing = ServerSizing::calculate(&limits, 1, 2, 2, Some(2048), 0, 0).unwrap();
     assert!(sizing.max_tcp_connections < limits.max_connections);
     let shared = SharedLimits::new(limits, &sizing, NOW + 3600, NOW);
     let now = Instant::now();

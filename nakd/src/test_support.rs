@@ -59,10 +59,10 @@ impl Drop for TempDir {
     }
 }
 
-/// Sizes a test server as two I/O workers and two router threads without an open file limit, so the caps are the same
-/// on every machine.
+/// Sizes a test server as two I/O workers, two router threads and one upstream address without an open file limit,
+/// so the caps are the same on every machine.
 pub(crate) fn build_test_sizing(limits: &ServerLimits) -> ServerSizing {
-    ServerSizing::calculate(limits, 1, 2, 2, None, TEST_ROUTER_WORKERS).unwrap()
+    ServerSizing::calculate(limits, 1, 2, 2, None, TEST_ROUTER_WORKERS, 1).unwrap()
 }
 
 pub(crate) fn build_image(key: &[u8; 32], title: Option<&str>) -> Vec<u8> {

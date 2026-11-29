@@ -103,16 +103,22 @@ impl DiskRequest {
     }
 }
 
+#[rustfmt::skip]
 pub(crate) struct StaticDir {
-    files_dir: PathBuf,
-    excluded_key: PathBuf,
-    startup_canon_key: Option<PathBuf>,
+    files_dir         : PathBuf,
+    excluded_key      : PathBuf,
+    hidden_folders    : Vec<PathBuf>,
+    startup_canon_key : Option<PathBuf>,
     #[cfg(unix)]
-    startup_key_inode: Option<(u64, u64)>,
+    startup_key_inode : Option<(u64, u64)>,
 }
 
 impl StaticDir {
-    pub(crate) fn new(files_dir: PathBuf, excluded_key: PathBuf) -> Self {
+    pub(crate) fn new(
+        files_dir: PathBuf,
+        excluded_key: PathBuf,
+        hidden_folders: Vec<PathBuf>,
+    ) -> Self {
         let startup_canon_key = fs::canonicalize(&excluded_key).ok();
         #[cfg(unix)]
         let startup_key_inode = fs::metadata(&excluded_key)
@@ -121,6 +127,7 @@ impl StaticDir {
         Self {
             files_dir,
             excluded_key,
+            hidden_folders,
             startup_canon_key,
             #[cfg(unix)]
             startup_key_inode,
@@ -165,6 +172,9 @@ impl StaticDir {
         if self.startup_canon_key.as_deref() == Some(canon_file.as_path())
             || fs::canonicalize(&self.excluded_key).is_ok_and(|canon_key| canon_key == canon_file)
         {
+            return Err(StaticOpenError::NotFound);
+        }
+        if self.is_hidden(&canon_file, &canon_base) {
             return Err(StaticOpenError::NotFound);
         }
 
@@ -222,6 +232,35 @@ impl StaticDir {
             || fs::metadata(&self.excluded_key)
                 .ok()
                 .is_some_and(|meta| (meta.dev(), meta.ino()) == file_id)
+    }
+
+    // @SECURITY Every open checks every hidden folder, since the root app has `<dir>` as its root and an app folder that
+    // is a link reaches a hidden folder under another name. `realpath` keeps the case that a request wrote on a casefold
+    // mount (`ext4 +F`, APFS), so the folder and the ancestors of the file compare by inode. A folder that does not
+    // exist hides zero files.
+    #[cfg(unix)]
+    fn is_hidden(&self, canon_file: &Path, canon_base: &Path) -> bool {
+        let hidden: Vec<(u64, u64)> = self
+            .hidden_folders
+            .iter()
+            .filter_map(|folder| fs::metadata(folder).ok())
+            .map(|meta| (meta.dev(), meta.ino()))
+            .collect();
+        !hidden.is_empty()
+            && canon_file
+                .ancestors()
+                .take_while(|ancestor| *ancestor != canon_base)
+                .any(|ancestor| {
+                    fs::symlink_metadata(ancestor)
+                        .is_ok_and(|meta| hidden.contains(&(meta.dev(), meta.ino())))
+                })
+    }
+
+    #[cfg(not(unix))]
+    fn is_hidden(&self, canon_file: &Path, _canon_base: &Path) -> bool {
+        self.hidden_folders.iter().any(|folder| {
+            fs::canonicalize(folder).is_ok_and(|canon_hidden| canon_file.starts_with(canon_hidden))
+        })
     }
 }
 

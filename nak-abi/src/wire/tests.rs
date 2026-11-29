@@ -556,6 +556,102 @@ fn metadata_pairs_end_at_the_last_byte_and_a_client_cannot_set_a_nak_key() {
 }
 
 #[test]
+fn a_forwarded_head_holds_34_pairs_in_4352_bytes_of_metadata_past_the_limits_of_a_client() {
+    let value = [b'v'; 123];
+    let pairs: Vec<(&[u8], &[u8])> = vec![(b"k", &value); MAX_UPSTREAM_META_PAIRS];
+    let meta = build_meta(&pairs);
+    assert_eq!(
+        (pairs.len(), meta.len()),
+        (34, 4352),
+        "the rows hold the two limits"
+    );
+    assert_eq!(meta.len(), MAX_UPSTREAM_META_LEN);
+    let forwarded = RequestHeader {
+        wire_version: NAK1_WIRE_VERSION,
+        wire_op: WIRE_OP_QUERY,
+        flags: 0,
+        content_type: CONTENT_BYTES,
+        slug_len: 0,
+        path_len: 5,
+        meta_len: meta.len() as u16,
+        body_len: 0,
+    };
+    assert_eq!(validate_upstream_request_header(&forwarded), Ok(()));
+    assert_eq!(
+        validate_meta_bytes(&meta, MAX_UPSTREAM_META_PAIRS, false),
+        Ok(MAX_UPSTREAM_META_PAIRS)
+    );
+    assert_eq!(
+        validate_request_header(&forwarded),
+        Err(WireError::MetaLength(4352))
+    );
+    assert_eq!(
+        validate_meta_bytes(&meta, MAX_SQE_META_PAIRS, false),
+        Err(MetaError::TooManyPairs)
+    );
+    let rows: [(&str, RequestHeader, Result<(), WireError>); 6] = [
+        (
+            "an action",
+            RequestHeader {
+                wire_op: WIRE_OP_ACTION,
+                ..forwarded
+            },
+            Ok(()),
+        ),
+        (
+            "a stream with a body",
+            RequestHeader {
+                wire_op: WIRE_OP_STREAM,
+                body_len: MAX_SQE_SEND_BYTES_PER_FRAME,
+                ..forwarded
+            },
+            Ok(()),
+        ),
+        (
+            "one byte of metadata more",
+            RequestHeader {
+                meta_len: meta.len() as u16 + 1,
+                ..forwarded
+            },
+            Err(WireError::MetaLength(4353)),
+        ),
+        (
+            "a slug",
+            RequestHeader {
+                slug_len: 4,
+                ..forwarded
+            },
+            Err(WireError::SlugLength(4)),
+        ),
+        (
+            "the early data flag",
+            RequestHeader {
+                flags: REQ_FLAG_0RTT,
+                ..forwarded
+            },
+            Err(WireError::UnknownFlags(REQ_FLAG_0RTT)),
+        ),
+        (
+            "an app list",
+            RequestHeader {
+                wire_op: WIRE_OP_LIST_APPS,
+                path_len: 0,
+                meta_len: 0,
+                ..forwarded
+            },
+            Err(WireError::UnknownOp(WIRE_OP_LIST_APPS)),
+        ),
+    ];
+    for (name, header, expected) in rows {
+        assert_eq!(
+            validate_upstream_request_header(&header),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn a_query_splits_on_ampersands_and_its_escapes_decode_with_a_stray_percent_kept() {
     let pairs: Vec<(&str, &str)> = split_query_params("q=a%20b&&flag&x=1=2").collect();
     assert_eq!(pairs, [("q", "a%20b"), ("flag", ""), ("x", "1=2")]);

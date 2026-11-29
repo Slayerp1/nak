@@ -121,6 +121,14 @@ impl Router {
         !self.routes.is_empty() || self.apps.iter().any(|(_, app)| app.has_routes())
     }
 
+    pub(crate) fn has_mount(&self, slug: &str) -> bool {
+        if slug.is_empty() {
+            !self.routes.is_empty()
+        } else {
+            self.apps.iter().any(|(name, _)| name == slug)
+        }
+    }
+
     pub(crate) fn calculate_workers(&self, parallelism: usize) -> usize {
         if !self.has_routes() {
             return 0;

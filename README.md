@@ -98,7 +98,7 @@ See [`guests/README.md`](./guests/README.md) for a guide to writing your own `.n
 To browse the full API reference for the Rust SDK and UI widgets locally, generate the docs:
 
 ```bash
-cargo doc --no-deps -p nak-sdk -p nak-ui -p nak-abi --open
+cargo doc --no-deps -p nak-sdk -p nak-ui -p nak-abi -p nakd --open
 ```
 
 ## Repository Layout
@@ -106,7 +106,7 @@ cargo doc --no-deps -p nak-sdk -p nak-ui -p nak-abi --open
 | Path&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | What it is |
 | :--- | :--- |
 | [`nak-host`](./nak-host) | The native `nak` desktop client (sandbox, JIT/interpreter, layout engine, text rasterizer, Vulkan renderer, and shell UI). |
-| [`nakd`](./nakd) | Minimal `nak/1` server daemon that serves signed `.nak` apps over QUIC and TLS 1.3 over TCP. |
+| [`nakd`](./nakd) | `nak/1` server daemon and Rust library (`Router`) serving signed `.nak` apps, static assets, and `--upstream` gateways over QUIC and TLS 1.3 over TCP. |
 | [`nak-transport`](./nak-transport) | `#![forbid(unsafe_code)]` `nak/1` QUIC, TLS 1.3 delegation verifier, TCP credit mux, and connect racer. |
 | [`nak-pack`](./nak-pack) | CLI tool that generates signing keys, signs server delegations, and packages compiled apps into signed `.nak` files. |
 | [`nak-sdk`](./nak-sdk) | Rust SDK for building `.nak` apps (entrypoint macro, app state, and memory helpers). |

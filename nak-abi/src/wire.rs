@@ -114,7 +114,8 @@ const CATALOG_PEER_PREFIX_SIZE: usize = size_of::<u16>();
 const META_PAIR_PREFIX_SIZE: usize = 2 * size_of::<u16>();
 const NAK_KEY_PREFIX: &[u8] = b"nak-";
 
-/// Fixed request header followed by the slug, route, metadata pairs, and request body.
+/// Fixed little-endian request header followed by the slug, route, metadata pairs, and request body.
+/// Forwarded gateway requests from `nakd` follow the upstream hop contract on `validate_upstream_request_header`.
 #[rustfmt::skip]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
@@ -140,7 +141,9 @@ impl RequestHeader {
     }
 }
 
-/// Wire prefix for a response body, and for an optional route payload after a Flight 1 image.
+/// Fixed little-endian 12-byte response prefix followed by the response body bytes, or an optional route payload
+/// after a Flight 1 image. Upstream servers reply with this header under the contract on
+/// `validate_upstream_request_header`.
 #[rustfmt::skip]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
@@ -354,6 +357,62 @@ pub fn validate_request_header(header: &RequestHeader) -> Result<(), WireError> 
 
 /// Validates a `RequestHeader` that `nakd` forwards to an upstream, a `QUERY`, `ACTION` or `STREAM` without a slug or
 /// flags whose metadata may reach `MAX_UPSTREAM_META_LEN` with the pairs that `nakd` appends.
+///
+/// # Upstream Hop Contract
+///
+/// The hop from `nakd --upstream` to an upstream server runs plain `nak/1` over a TCP or Unix stream socket without
+/// TLS or mux framing.
+///
+/// ## Forwarded Request
+///
+/// Each request on the stream begins with the 16-byte little-endian `RequestHeader` checked by this function
+/// (`wire_version == NAK1_WIRE_VERSION`, `wire_op` in `WIRE_OP_QUERY`, `WIRE_OP_ACTION`, or `WIRE_OP_STREAM`,
+/// `flags == 0`, `slug_len == 0`), followed immediately by
+///
+/// 1. `path_len` UTF-8 bytes of the request path verbatim with its prefix and optional `?query`.
+/// 2. `meta_len` bytes of packed metadata pairs, up to `MAX_UPSTREAM_META_LEN` bytes and `MAX_UPSTREAM_META_PAIRS`
+///    pairs. Each pair is a little-endian `u16` `key_len`, a little-endian `u16` `val_len`, `key_len` ASCII key bytes,
+///    and `val_len` value bytes, validated with `validate_meta_bytes(meta, MAX_UPSTREAM_META_PAIRS, false)`.
+/// 3. `body_len` bytes of request body (at most `MAX_SQE_SEND_BYTES_PER_FRAME`, 16 MiB).
+///
+/// `nakd` rejects client metadata keys starting with `nak-` and appends its own gateway pairs at the end of the
+/// metadata block. Every forwarded request carries `nak-client-ip` set to the canonical client IP text. An eligible
+/// 0-RTT early `QUERY` also carries `nak-early-data` set to `"1"`, which 1-RTT requests omit.
+///
+/// ## Response
+///
+/// An upstream writes one response for each request, starting with the 12-byte little-endian `ResponseHeader`
+/// (`reserved == 0`, checked by `nakd` with `validate_response_header`), followed by the response body bytes.
+///
+/// - `OUTCOME_OK` and `OUTCOME_APP_ERROR` carry application `content_type`, `code`, and body bytes.
+/// - `OUTCOME_GATEWAY_ERROR` requires `code` in `TRANSPORT_ERR_INVALID_ARG..=TRANSPORT_ERR_OUT_OF_MEMORY` and is
+///   relayed to the client as received.
+/// - `OUTCOME_RETRY_1RTT` requires `body_len_hint == 0` and is valid only when the request carried `nak-early-data`
+///   set to `"1"`. Answering `OUTCOME_RETRY_1RTT` to any other request closes the connection and answers the client
+///   with `TRANSPORT_ERR_PROTOCOL_ERROR`.
+/// - Unary replies (`WIRE_OP_QUERY`, `WIRE_OP_ACTION`) and refused `WIRE_OP_STREAM` replies (any outcome other than
+///   `OUTCOME_OK`) cap the response body at `MAX_SQE_RECV_LEN` (16 MiB).
+/// - A `WIRE_OP_STREAM` answered with `OUTCOME_OK` and `body_len_hint == 0xFFFF_FFFF` lifts the 16 MiB body cap and
+///   runs without the 60 s progress timeout once the request body finishes writing.
+/// - A response with a finite `body_len_hint` (other than `0xFFFF_FFFF`) ends after `body_len_hint` bytes, leaving the
+///   socket in step for the next request. Any byte sent past `body_len_hint` closes the socket and counts as an
+///   upstream failure.
+/// - A response with `body_len_hint == 0xFFFF_FFFF` ends cleanly when the upstream closes its write side (EOF).
+///
+/// ## Connection Reuse and Close Rules
+///
+/// - Only `WIRE_OP_QUERY` reuses an idle pooled socket (retrying once on a fresh dial if the socket closes before a
+///   response byte arrives). `WIRE_OP_ACTION` and `WIRE_OP_STREAM` always dial a fresh socket, and an `ACTION` socket
+///   that completes an exact finite response still returns to the idle pool for later `QUERY` calls.
+/// - An upstream must read each request to the end of its `body_len` before reading the next request from the same
+///   connection.
+/// - An upstream that answers before reading a request to the end of its `body_len` must either read and discard the
+///   remaining request bytes, or shut down its write side and read until EOF or a reset before closing the socket.
+///   Closing directly with unread request bytes in the receive buffer causes the OS to send a TCP reset that can
+///   discard the response body in flight.
+/// - `nakd` may close an upstream TCP connection with a TCP reset (`SO_LINGER` zero), except after the upstream closed
+///   first or when an idle pooled socket expires at its 25 s TTL. An upstream should treat `ECONNRESET` at a request
+///   boundary as a normal close.
 pub fn validate_upstream_request_header(header: &RequestHeader) -> Result<(), WireError> {
     if !matches!(
         header.wire_op,
@@ -445,8 +504,9 @@ pub fn validate_flight1_response_header(header: &Flight1ResponseHeader) -> Resul
     Ok(())
 }
 
-/// Validates packed `(u16 key_len, u16 val_len, key, val)` metadata pairs filling `bytes` and returns the pair count.
-/// Keys allow `a-z`, `0-9`, and `-`, and `forbid_nak_prefix` rejects client-supplied `nak-` keys.
+/// Validates packed little-endian `(u16 key_len, u16 val_len, key, val)` metadata pairs filling `bytes` and returns
+/// the pair count. Keys allow `a-z`, `0-9`, and `-`, and `forbid_nak_prefix` rejects client-supplied `nak-` keys.
+/// Upstreams validating forwarded metadata from `nakd` pass `MAX_UPSTREAM_META_PAIRS` and `false`.
 pub fn validate_meta_bytes(
     bytes: &[u8],
     max_pairs: usize,

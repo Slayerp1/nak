@@ -385,18 +385,22 @@ fn format_help(binary: &str, has_colors: bool) -> String {
         flag("--server-key"),
         flag("--delegation")
     );
-    let _ = writeln!(help, "      {} <[slug[:prefix]=]addr>", flag("--upstream"));
     let _ = writeln!(
         help,
-        "                                  Upstream server for the requests of the root app or of slug, repeatable (addr is IP:port or unix:/path)"
+        "      {} <spec>           Upstream server, repeatable (addr, /prefix=addr, slug=addr, or slug:/prefix=addr)",
+        flag("--upstream")
     );
     let _ = writeln!(
         help,
-        "                                  A prefix sends the requests under it, and the files of the app under it stay unserved"
+        "                                  addr is IP:port or unix:/path. Without a prefix, every request of the app goes to the upstream"
     );
     let _ = writeln!(
         help,
-        "                                  The hop to the upstream is plain nak/1 over TCP or a Unix socket"
+        "                                  and its static files stay unserved. With a prefix, requests under it go to the upstream and"
+    );
+    let _ = writeln!(
+        help,
+        "                                  files under it stay unserved. Plain nak/1 over TCP or a Unix socket (see nak-abi docs)"
     );
     let _ = writeln!(
         help,

@@ -102,9 +102,10 @@ fn the_upstream_flag_repeats_and_keeps_its_texts_for_the_startup_checks() {
     );
     let help = format_help("nakd", false);
     for item in [
-        "--upstream <[slug[:prefix]=]addr>",
-        "A prefix sends the requests under it",
-        "plain nak/1 over TCP or a Unix socket",
+        "--upstream <spec>",
+        "addr, /prefix=addr, slug=addr, or slug:/prefix=addr",
+        "Without a prefix, every request of the app goes to the upstream",
+        "Plain nak/1 over TCP or a Unix socket",
     ] {
         assert!(help.contains(item), "missing {item} in help");
     }

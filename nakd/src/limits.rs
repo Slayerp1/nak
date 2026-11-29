@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use mio::Waker;
 
-use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, MUX_MAX_STREAMS};
+use nak_abi::wire::{MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, MUX_MAX_STREAMS};
 
 use crate::startup::{
     SECS_PER_DAY, ServerLimits, ServerSizing, first_expiry_warning_secs, format_count,
@@ -222,8 +222,11 @@ impl SharedLimits {
             MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_SIZE,
         );
         let ip_file_cap = calculate_share(sizing.max_open_files, share_num, share_den).max(1);
-        let ip_router_job_cap =
-            calculate_share(sizing.max_router_jobs, share_num, share_den).max(1);
+        // @SECURITY A job reads the gates before its reply exists, so the jobs of one IP that run at once follow its
+        // share of the router threads and the count of the largest replies its memory share holds
+        let ip_router_job_cap = calculate_share(sizing.router_workers, share_num, share_den)
+            .min(rules.ip_cap / MAX_SQE_RECV_LEN as usize)
+            .max(1);
         let ip_upstream_cap =
             calculate_share(sizing.max_upstream_sockets, share_num, share_den).max(1);
         let tracked_ips = limits

@@ -216,16 +216,17 @@ impl SharedLimits {
             .saturating_mul(IP_SHARE_MULTIPLIER)
             .min(limits.max_connections);
         let share_den = limits.max_connections.max(1);
-        let scaled_memory =
-            (limits.max_memory_bytes as u128 * share_num as u128 / share_den as u128) as usize;
+        let scaled_memory = calculate_share(limits.max_memory_bytes, share_num, share_den);
         let rules = MemoryRules::new(
             limits.max_memory_bytes,
             scaled_memory,
             MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_SIZE,
         );
-        let ip_file_cap = ((sizing.max_open_files * share_num) / share_den).max(1);
-        let ip_router_job_cap = ((sizing.max_router_jobs * share_num) / share_den).max(1);
-        let ip_upstream_cap = ((sizing.max_upstream_sockets * share_num) / share_den).max(1);
+        let ip_file_cap = calculate_share(sizing.max_open_files, share_num, share_den).max(1);
+        let ip_router_job_cap =
+            calculate_share(sizing.max_router_jobs, share_num, share_den).max(1);
+        let ip_upstream_cap =
+            calculate_share(sizing.max_upstream_sockets, share_num, share_den).max(1);
         let tracked_ips = limits
             .max_connections
             .saturating_mul(TRACKED_IPS_PER_CONNECTION)
@@ -1331,6 +1332,12 @@ fn try_add_within(counter: &AtomicUsize, len: usize, fits: impl Fn(usize) -> boo
             fits(current).then_some(current + len)
         })
         .is_ok()
+}
+
+/// A count without an open file limit to fit it can reach `usize::MAX`, so the product goes through `u128`, and with
+/// `share_num <= share_den` the share fits a `usize`.
+fn calculate_share(count: usize, share_num: usize, share_den: usize) -> usize {
+    (count as u128 * share_num as u128 / share_den as u128) as usize
 }
 
 fn lock_ip_table(

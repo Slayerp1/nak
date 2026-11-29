@@ -18,8 +18,9 @@ use nak_transport::{Clock, SystemClock};
 use crate::io_loop::Server;
 use crate::router::Router;
 use crate::startup::{
-    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_IP, DEFAULT_MAX_HANDSHAKES_PER_IP,
-    DEFAULT_MAX_MEMORY_MIB, KeyFiles, ServeOptions, ServerLimits, Site,
+    BASE_UPSTREAM_SOCKETS, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_IP,
+    DEFAULT_MAX_HANDSHAKES_PER_IP, DEFAULT_MAX_MEMORY_MIB, KeyFiles, ServeOptions, ServerLimits,
+    Site,
 };
 
 const DAEMON_NAME: &str = "nakd";
@@ -156,6 +157,7 @@ struct ParsedFlags {
     max_connections        : Option<usize>,
     max_connections_per_ip : Option<usize>,
     max_handshakes_per_ip  : Option<u32>,
+    max_upstream_sockets   : Option<usize>,
     upstreams              : Vec<String>,
     target                 : Option<PathBuf>,
 }
@@ -229,6 +231,11 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, String> {
                     parse_nonzero(flag, "a positive per-IP handshake count", arg)
                 })
             }
+            Some(flag @ "--max-upstream-sockets") => {
+                read_value(flag, &mut args, &mut flags.max_upstream_sockets, |arg| {
+                    parse_nonzero(flag, "a positive socket count", arg)
+                })
+            }
             _ if is_flag(&arg) => Err(format!("unknown option '{}'", arg.display())),
             _ if flags.target.is_some() => Err(format!(
                 "unexpected extra argument '{}' (expected one folder or .nak file)",
@@ -279,6 +286,7 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, String> {
         max_handshakes_per_ip: flags
             .max_handshakes_per_ip
             .unwrap_or(defaults.max_handshakes_per_ip),
+        max_upstream_sockets: flags.max_upstream_sockets.or(defaults.max_upstream_sockets),
     };
     Ok(Action::Serve(ServeOptions {
         target,
@@ -423,6 +431,12 @@ fn format_help(binary: &str, has_colors: bool) -> String {
         help,
         "      {} <N>       Maximum handshakes per 10s per IP or /64 (default: {DEFAULT_MAX_HANDSHAKES_PER_IP})",
         flag("--max-handshakes-per-ip")
+    );
+    let _ = writeln!(
+        help,
+        "      {} <N>        Maximum concurrent upstream sockets (default: {}, at least {BASE_UPSTREAM_SOCKETS})",
+        flag("--max-upstream-sockets"),
+        flag("--max-connections")
     );
     help
 }

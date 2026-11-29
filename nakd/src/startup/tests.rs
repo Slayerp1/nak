@@ -6,6 +6,7 @@ use nak_abi::delegation::{DelegationSan, parse_delegation_cert};
 use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex};
 
 use super::*;
+use crate::limits::{SharedLimits, SocketAcquire};
 use crate::test_support::{NOW, OTHER_KEY, PUBLISHER_KEY, SERVER_KEY, TempDir, build_image};
 
 const NOT_AFTER: u64 = NOW + 30 * SECS_PER_DAY;
@@ -301,6 +302,10 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         max_connections_per_ip: 512,
         ..ServerLimits::default()
     };
+    let with_sockets = |limits: ServerLimits, count: usize| ServerLimits {
+        max_upstream_sockets: Some(count),
+        ..limits
+    };
     let floors = ServerSizing::calculate(&small, 1, 1, 1, None, 0, 0).unwrap();
     let rows = [
         (tiny, 1, 1, None, 0, 0),
@@ -316,6 +321,10 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         (small, 1, 8, Some(1024), 0, 1),
         (small, 1, 4, Some(512), 4, 3),
         (large, 2, 64, Some(65_536), 0, 1),
+        (with_sockets(small, 8192), 1, 8, None, 0, 1),
+        (with_sockets(tiny, MIN_UPSTREAM_SOCKETS), 1, 1, None, 0, 1),
+        (with_sockets(small, 60_000), 1, 8, Some(16_384), 0, 1),
+        (with_sockets(large, 200_000), 2, 64, Some(1_048_576), 16, 2),
     ];
     for (limits, binds, workers, open_file_limit, router_workers, upstreams) in rows {
         let row = format!(
@@ -349,11 +358,33 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
             "{row}"
         );
         let wanted_sockets = if upstreams > 0 {
-            limits.max_connections.max(BASE_UPSTREAM_SOCKETS)
+            limits
+                .max_upstream_sockets
+                .unwrap_or(limits.max_connections.max(BASE_UPSTREAM_SOCKETS))
         } else {
             0
         };
         assert_eq!(unbounded.max_upstream_sockets, wanted_sockets, "{row}");
+        if upstreams > 0 && limits.max_upstream_sockets.is_none() {
+            let named = ServerLimits {
+                max_upstream_sockets: Some(wanted_sockets),
+                ..limits
+            };
+            assert_eq!(
+                ServerSizing::calculate(
+                    &named,
+                    binds,
+                    workers,
+                    workers,
+                    open_file_limit,
+                    router_workers,
+                    upstreams
+                )
+                .unwrap(),
+                sizing,
+                "{row} the default count sizes as the flag that names it"
+            );
+        }
         let idle_per_thread = if upstreams > 0 {
             (IDLE_UPSTREAM_SOCKETS / workers).max(MIN_IDLE_UPSTREAM_SOCKETS)
         } else {
@@ -409,11 +440,24 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         let in_full = if limit >= sizing.wanted_fds as u64 {
             sizing
         } else {
-            assert!(sizing.max_tcp_connections < limits.max_connections, "{row}");
+            let is_socket_cut = sizing.max_upstream_sockets < wanted_sockets;
+            assert!(
+                sizing.max_tcp_connections < limits.max_connections || is_socket_cut,
+                "{row}"
+            );
             let notices = sizing.format_notices();
             assert_eq!(notices.len(), 2, "{row}");
             assert!(notices[1].contains(&sizing.wanted_fds.to_string()), "{row}");
             assert!(notices[1].contains(NOFILE_HINT), "{row}");
+            let socket_cut = format!(
+                "{} of the {wanted_sockets} upstream sockets",
+                sizing.max_upstream_sockets
+            );
+            assert_eq!(
+                notices[1].contains(&socket_cut),
+                is_socket_cut,
+                "{row} {notices:?}"
+            );
             calculate(Some(sizing.wanted_fds as u64)).unwrap()
         };
         assert_eq!(
@@ -451,6 +495,82 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
     let in_full = ServerSizing::calculate(&small, 1, 8, 8, None, 0, 1).unwrap();
     assert!(error.contains(&in_full.wanted_fds.to_string()), "{error}");
     assert!(error.contains("16 upstream sockets"), "{error}");
+}
+
+#[test]
+fn the_upstream_socket_flag_needs_an_upstream_and_a_count_of_at_least_16() {
+    let fixture = Fixture::new("upstream-sockets");
+    let prepare = |count: usize, upstreams: &[&str]| {
+        let options = ServeOptions {
+            target: fixture.site.path().to_owned(),
+            binds: vec![IpAddr::from([127, 0, 0, 1])],
+            port: None,
+            keys: fixture.publisher_key(),
+            limits: ServerLimits {
+                max_upstream_sockets: Some(count),
+                ..ServerLimits::default()
+            },
+            upstreams: upstreams.iter().map(|text| (*text).to_owned()).collect(),
+        };
+        Site::prepare(&options, NOW).err()
+    };
+    assert_eq!(
+        prepare(64, &[]),
+        Some("--max-upstream-sockets needs at least one --upstream".to_owned())
+    );
+    assert_eq!(prepare(MIN_UPSTREAM_SOCKETS, &["127.0.0.1:9001"]), None);
+    assert_eq!(
+        prepare(MIN_UPSTREAM_SOCKETS - 1, &["127.0.0.1:9001"]),
+        Some(format!(
+            "--max-upstream-sockets must be at least {MIN_UPSTREAM_SOCKETS}"
+        ))
+    );
+    assert_eq!(
+        prepare(0, &["127.0.0.1:9001"]),
+        Some("--max-upstream-sockets must be greater than 0".to_owned())
+    );
+}
+
+#[test]
+fn the_upstream_socket_count_sets_the_stream_share_and_the_share_of_an_ip() {
+    let build_shared = |count: Option<usize>| {
+        let limits = ServerLimits {
+            max_upstream_sockets: count,
+            ..ServerLimits::default()
+        };
+        let sizing = ServerSizing::calculate(&limits, 1, 2, 2, None, 0, 1).unwrap();
+        SharedLimits::new(limits, &sizing, NOW + 3600, NOW)
+    };
+    let named = build_shared(Some(8192));
+    let default = build_shared(None);
+    assert_eq!(
+        (named.max_upstream_sockets(), default.max_upstream_sockets()),
+        (8192, DEFAULT_MAX_CONNECTIONS)
+    );
+    assert_eq!(named.ip_upstream_cap(), 2 * default.ip_upstream_cap());
+    let share = default.ip_upstream_cap() as u128;
+    let expected = (usize::MAX as u128 * share / DEFAULT_MAX_CONNECTIONS as u128) as usize;
+    assert_eq!(
+        build_shared(Some(usize::MAX)).ip_upstream_cap(),
+        expected,
+        "a count without an open file limit to fit it keeps the share of an IP"
+    );
+    let mut streams = Vec::new();
+    while let SocketAcquire::Acquired(slot) = named.try_acquire_upstream_socket(None, true) {
+        streams.push(slot);
+    }
+    assert_eq!(
+        streams.len(),
+        8192 - 8192 / 8,
+        "the streams stop at seven eighths"
+    );
+    assert!(
+        matches!(
+            named.try_acquire_upstream_socket(None, false),
+            SocketAcquire::Acquired(_)
+        ),
+        "a unary op takes the eighth kept for it"
+    );
 }
 
 struct Fixture {

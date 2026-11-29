@@ -119,6 +119,7 @@ fn limits_flags_default_cleanly_override_independently_and_refuse_zero() {
         "--max-connections <N>",
         "--max-connections-per-ip <N>",
         "--max-handshakes-per-ip <N>",
+        "--max-upstream-sockets <N>        Maximum concurrent upstream sockets (default: --max-connections, at least 1024)",
     ] {
         assert!(help.contains(item), "missing {item} in help");
     }
@@ -152,6 +153,8 @@ fn limits_flags_default_cleanly_override_independently_and_refuse_zero() {
         "32",
         "--max-handshakes-per-ip",
         "96",
+        "--max-upstream-sockets",
+        "8192",
     ]) else {
         panic!("custom limits parse");
     };
@@ -162,6 +165,7 @@ fn limits_flags_default_cleanly_override_independently_and_refuse_zero() {
             max_connections: 2048,
             max_connections_per_ip: 32,
             max_handshakes_per_ip: 96,
+            max_upstream_sockets: Some(8192),
         }
     );
 
@@ -170,6 +174,7 @@ fn limits_flags_default_cleanly_override_independently_and_refuse_zero() {
         "--max-connections",
         "--max-connections-per-ip",
         "--max-handshakes-per-ip",
+        "--max-upstream-sockets",
     ] {
         let expected = format!("{flag} must be greater than 0");
         assert_eq!(
@@ -178,6 +183,20 @@ fn limits_flags_default_cleanly_override_independently_and_refuse_zero() {
             "{flag}"
         );
     }
+    let sockets = |args: &[&str]| parse(&[&["dist", "--key", "dev.key"][..], args].concat()).err();
+    assert_eq!(
+        sockets(&["--max-upstream-sockets", "many"]),
+        Some("--max-upstream-sockets expects a positive socket count, got 'many'".to_owned())
+    );
+    assert_eq!(
+        sockets(&[
+            "--max-upstream-sockets",
+            "64",
+            "--max-upstream-sockets",
+            "128"
+        ]),
+        Some("cannot pass --max-upstream-sockets more than once".to_owned())
+    );
 }
 
 #[test]

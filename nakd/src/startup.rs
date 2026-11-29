@@ -22,6 +22,7 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
 pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 64;
 pub const DEFAULT_MAX_HANDSHAKES_PER_IP: u32 = 128;
 pub(crate) const SECS_PER_DAY: u64 = 86_400;
+pub(crate) const BASE_UPSTREAM_SOCKETS: usize = 1024;
 const CLOCK_SKEW_SECS: u64 = 5 * 60;
 const DEV_DELEGATION_DAYS: u64 = 90;
 const EXPIRY_WARNING_DAYS: u64 = 14;
@@ -44,18 +45,21 @@ const FDS_PER_IO_WORKER: usize = 4;
 const FDS_PER_BIND: usize = 2;
 const MIN_TCP_CONNECTIONS: usize = 16;
 const MIN_OPEN_FILES: usize = 16;
-const BASE_UPSTREAM_SOCKETS: usize = 1024;
 const MIN_UPSTREAM_SOCKETS: usize = 16;
 const IDLE_UPSTREAM_SOCKETS: usize = 64;
 const MIN_IDLE_UPSTREAM_SOCKETS: usize = 2;
 const NOFILE_HINT: &str = "LimitNOFILE= in a systemd unit, ulimit -n in a shell";
 
+#[rustfmt::skip]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ServerLimits {
-    pub max_memory_bytes: usize,
-    pub max_connections: usize,
-    pub max_connections_per_ip: usize,
-    pub max_handshakes_per_ip: u32,
+    pub max_memory_bytes       : usize,
+    pub max_connections        : usize,
+    pub max_connections_per_ip : usize,
+    pub max_handshakes_per_ip  : u32,
+    /// The count of sockets toward the upstreams, at least 16. `None` sizes it as the larger of `max_connections` and
+    /// 1024, and a server without an upstream refuses `Some`.
+    pub max_upstream_sockets   : Option<usize>,
 }
 
 impl Default for ServerLimits {
@@ -65,6 +69,7 @@ impl Default for ServerLimits {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_connections_per_ip: DEFAULT_MAX_CONNECTIONS_PER_IP,
             max_handshakes_per_ip: DEFAULT_MAX_HANDSHAKES_PER_IP,
+            max_upstream_sockets: None,
         }
     }
 }
@@ -83,7 +88,13 @@ impl ServerLimits {
         if self.max_handshakes_per_ip == 0 {
             return Err("--max-handshakes-per-ip must be greater than 0".to_owned());
         }
-        Ok(())
+        match self.max_upstream_sockets {
+            Some(0) => Err("--max-upstream-sockets must be greater than 0".to_owned()),
+            Some(count) if count < MIN_UPSTREAM_SOCKETS => Err(format!(
+                "--max-upstream-sockets must be at least {MIN_UPSTREAM_SOCKETS}"
+            )),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -232,6 +243,9 @@ impl Site {
             Catalog::load_file(target, &publisher, &mut notices)?
         };
         let upstreams = Upstreams::parse(&options.upstreams, &catalog)?;
+        if options.limits.max_upstream_sockets.is_some() && upstreams.count_addresses() == 0 {
+            return Err("--max-upstream-sockets needs at least one --upstream".to_owned());
+        }
         let hidden_folders = upstreams.collect_hidden_folders(&abs_files_dir);
         let static_dir = Arc::new(StaticDir::new(
             abs_files_dir,
@@ -289,10 +303,11 @@ pub(crate) struct ServerSizing {
     pub(crate) idle_upstream_sockets : usize,
     pub(crate) ticket_capacity       : usize,
     pub(crate) expected_token_uses   : u64,
-    max_connections : usize,
-    open_file_limit : Option<u64>,
-    wanted_fds      : usize,
-    idle_fds        : usize,
+    max_connections         : usize,
+    open_file_limit         : Option<u64>,
+    wanted_fds              : usize,
+    wanted_upstream_sockets : usize,
+    idle_fds                : usize,
 }
 
 impl ServerSizing {
@@ -325,7 +340,9 @@ impl ServerSizing {
             )
             .saturating_add(idle_fds);
         let wanted_sockets = if upstream_addresses > 0 {
-            limits.max_connections.max(BASE_UPSTREAM_SOCKETS)
+            limits
+                .max_upstream_sockets
+                .unwrap_or_else(|| limits.max_connections.max(BASE_UPSTREAM_SOCKETS))
         } else {
             0
         };
@@ -356,6 +373,7 @@ impl ServerSizing {
             max_connections: limits.max_connections,
             open_file_limit,
             wanted_fds,
+            wanted_upstream_sockets: wanted_sockets,
             idle_fds,
         })
     }
@@ -395,12 +413,26 @@ impl ServerSizing {
             let _ = write!(line, ", open file limit {limit}");
         }
         let mut notices = vec![line];
-        if self.max_tcp_connections < self.max_connections
+        let mut cuts = Vec::new();
+        if self.max_tcp_connections < self.max_connections {
+            cuts.push(format!(
+                "{} of the {} connections over TCP",
+                self.max_tcp_connections, self.max_connections
+            ));
+        }
+        if self.max_upstream_sockets < self.wanted_upstream_sockets {
+            cuts.push(format!(
+                "{} of the {} upstream sockets",
+                self.max_upstream_sockets, self.wanted_upstream_sockets
+            ));
+        }
+        if !cuts.is_empty()
             && let Some(limit) = self.open_file_limit
         {
             notices.push(format!(
-                "warning: the open file limit of {limit} leaves room for {} of the {} connections over TCP, raise it to {} ({NOFILE_HINT})",
-                self.max_tcp_connections, self.max_connections, self.wanted_fds
+                "warning: the open file limit of {limit} leaves room for {}, raise it to {} ({NOFILE_HINT})",
+                cuts.join(" and "),
+                self.wanted_fds
             ));
         }
         notices

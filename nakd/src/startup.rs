@@ -131,7 +131,12 @@ pub enum KeyFiles {
     /// Publisher key for loopback, private LAN, or Tailscale dev binds, signing an ephemeral in-memory delegation.
     Publisher(PathBuf),
     /// Pre-signed delegation certificate and matching online server key for production or wildcard binds.
-    Delegation { cert: PathBuf, server_key: PathBuf },
+    Delegation {
+        /// Path to the DER-encoded publisher delegation certificate (`--delegation`).
+        cert: PathBuf,
+        /// Path to the online Ed25519 server private key matching the delegation (`--server-key`).
+        server_key: PathBuf,
+    },
 }
 
 /// Validated startup configuration, delegation, preloaded app catalog, static root, and upstreams ready for

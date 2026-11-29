@@ -1,6 +1,16 @@
-//! `nak/1` server serving signed `.nak` apps and the routes of a `Router` over QUIC and TLS 1.3 over TCP.
-//! Startup validates the server delegation and preloads verified apps before launching the `mio` I/O loop.
+//! `nak/1` server over QUIC and TLS 1.3 over TCP, usable as the standalone binary or embedded in a Rust host.
+//! Startup validates the delegation and preloads signed `.nak` apps before launching the `mio` I/O and worker pools.
+//!
+//! Dynamic requests resolve across three backends in precedence order. An `--upstream` gateway forwards plain `nak/1`
+//! calls over TCP or Unix sockets for a matched app slug and optional path prefix. Programmatic `Router` handlers
+//! answer `.query`, `.action`, and `.stream` routes on dedicated router threads. Unmatched `QUERY` calls on a known
+//! app fall through to static files inside the served folder.
+//!
+//! Public entry points in reading order begin with `run` for the command line, followed by `ServeOptions`, `KeyFiles`,
+//! `ServerLimits`, `Site`, and `Server` for embedded startup. Programmatic handlers use `Router`, `Request`, `Reply`,
+//! `AppError`, `StreamWriter`, and `SendError`, alongside the re-exported `Bytes` and `CONTENT_*` constants.
 #![deny(unsafe_code)]
+#![deny(missing_docs)]
 
 mod catalog;
 mod cli;

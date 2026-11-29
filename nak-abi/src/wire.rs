@@ -139,7 +139,8 @@ pub const MAX_RESPONSE_HEADERS_BYTES: u32 =
 
 /// TCP mux frame kind (`0`) carrying stream payload bytes (`field` holds payload length).
 pub const MUX_KIND_DATA: u8 = 0;
-/// TCP mux frame kind (`1`) marking clean half-close of the sender stream side.
+/// TCP mux frame kind (`1`) marking clean half-close of the sender stream side. Requests end with `MUX_KIND_FIN` while
+/// the client keeps the TCP write side open, since a TCP write shutdown closes the connection without a reply.
 pub const MUX_KIND_FIN: u8 = 1;
 /// TCP mux frame kind (`2`) aborting the sender stream side (`field` holds `ERR_*` code).
 pub const MUX_KIND_RESET: u8 = 2;

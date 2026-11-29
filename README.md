@@ -12,7 +12,7 @@
   A <strong>Networked Application Platform</strong>: native desktop client, binary protocol (<code>nak://</code>), and tiny signed apps (<code>.nak</code>).
 </p>
 
-Instead of shipping megabytes of HTML, CSS, and JavaScript to a web browser, a NAK server delivers kilobyte-sized apps that the client verifies, sandboxes, lays out, and renders straight on your GPU. You get the responsive layout model and interactive UI feel you expect from modern web apps, running at native performance.
+A NAK server delivers kilobyte-sized apps that the client verifies, sandboxes, lays out, and renders straight on your GPU, replacing megabytes of browser HTML, CSS, and JavaScript. You get the responsive layout model and interactive UI feel you expect from modern web apps, running at native performance.
 
 ## Table of Contents
 

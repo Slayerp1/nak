@@ -131,7 +131,7 @@ In NAK, you do not run a 60 FPS loop by default. Between events your app consume
 
 The boundary between `frame` and `ui` follows one rule:
 
-- **`frame` (`&Frame`)** tells you what happened since the previous `render()`. Reading `frame` is free and never causes extra wakes.
+- **`frame` (`&Frame`)** tells you what happened since the previous `render()`. Reading `frame` is free and does not cause extra wakes.
 - **`ui` (`&mut Ui`)** is what you draw and what you ask from the Host. Querying `ui.viewport_w()`, `ui.viewport_h()`, or `ui.is_hovered(ID)` tells the Host when to run `render()` again.
 
 ### The three steps inside `render()`

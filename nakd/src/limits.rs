@@ -300,9 +300,8 @@ impl SharedLimits {
         self.memory_used.load(Ordering::Relaxed) >= self.limits.max_memory_bytes
     }
 
-    /// Reads the whole counter on the global and per-IP scopes, the rule of what comes before the gates (admissions,
-    /// reads of request bytes and the TCP credit). Arms cross-worker wakeup before re-reading so freeing threads wake
-    /// the waiters.
+    /// Reads the whole counter on the global and per-IP scopes, the rule of what comes before the gates (admissions and
+    /// TCP request credit). Arms cross-worker wakeup before re-reading so freeing threads wake the waiters.
     pub(crate) fn should_pause_for_memory(&self, ip_counters: Option<&Arc<IpCounters>>) -> bool {
         let is_ip_over =
             ip_counters.is_some_and(|ip| ip.memory.load(Ordering::Relaxed) >= self.rules.ip_cap);
@@ -927,9 +926,9 @@ impl SharedLimits {
         }
     }
 
-    /// Wakes readers waiting on the global cap when usage crosses below it, and gate waiters when a scope at or over
-    /// its cap opens its gate. A closed gate implies `used >= cap` and a release is the sole event that opens a gate,
-    /// so every waiting worker wakes.
+    /// Wakes peers waiting on the global or per-IP cap when usage crosses below it, and gate waiters when a scope at or
+    /// over its cap opens its gate. A closed gate implies `used >= cap` and a release is the sole event that opens a
+    /// gate, so every waiting worker wakes.
     fn release_memory(&self, delta: usize, ip_counters: Option<&Arc<IpCounters>>) {
         if delta == 0 {
             return;

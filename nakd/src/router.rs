@@ -54,6 +54,7 @@ pub struct Router {
 }
 
 impl Router {
+    /// Creates an empty `Router` with zero registered routes or mounted sub-apps.
     pub fn new() -> Self {
         Self::default()
     }
@@ -313,6 +314,7 @@ pub struct Reply {
 }
 
 impl Reply {
+    /// Creates an `OUTCOME_OK` reply with `content_type`, application code `0`, and `body`.
     pub fn new(content_type: u16, body: impl Into<Bytes>) -> Self {
         Self {
             content_type,
@@ -322,14 +324,17 @@ impl Reply {
         }
     }
 
+    /// Creates an `OUTCOME_OK` reply carrying `CONTENT_BYTES` payload `body` and code `0`.
     pub fn bytes(body: impl Into<Bytes>) -> Self {
         Self::new(CONTENT_BYTES, body)
     }
 
+    /// Creates an `OUTCOME_OK` reply carrying `CONTENT_UTF8` text `body` and code `0`.
     pub fn text(body: impl Into<String>) -> Self {
         Self::new(CONTENT_UTF8, body.into())
     }
 
+    /// Sets the 32-bit application status `code` returned in the response header.
     pub fn with_code(mut self, code: u32) -> Self {
         self.code = code;
         self
@@ -354,6 +359,7 @@ pub struct AppError {
 }
 
 impl AppError {
+    /// Creates an `OUTCOME_APP_ERROR` response with application status `code` and an empty body.
     pub fn new(code: u32) -> Self {
         Self {
             content_type: CONTENT_BYTES,
@@ -362,6 +368,7 @@ impl AppError {
         }
     }
 
+    /// Attaches a `content_type` payload `body` (up to 16 MiB) to this application error.
     pub fn with_body(mut self, content_type: u16, body: impl Into<Bytes>) -> Self {
         self.content_type = content_type;
         self.body = body.into();

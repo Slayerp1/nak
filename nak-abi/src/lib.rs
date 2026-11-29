@@ -1,6 +1,7 @@
 //! Shared `#![no_std]` binary contract for NAK guests, packager, daemon, and host.
 //! Defines the `.nak` envelope, sandbox memory layout, frame and GPU ABI, `nak/1` wire contract, and delegation DER.
 #![no_std]
+#![deny(missing_docs)]
 
 pub mod delegation;
 pub mod icon;
@@ -23,6 +24,7 @@ pub const MIN_ABI_VERSION: u16 = 2;
 /// The newest `NakHeader::abi_version` the `nak` client runs, and the version `nak-pack` writes.
 pub const ABI_VERSION: u16 = 2;
 
+/// Optional release date string stamped into release builds (`None` on development builds).
 pub const RELEASE_DATE: Option<&str> = None;
 
 /// Domain separation prefix of the signed message, followed by `NakHeader[0..96]`, the SHA-256 of the payload and
@@ -54,12 +56,15 @@ pub const TLV_TAG_DESCRIPTION: u16 = 0x0002;
 /// The bits of `NakHeader::permissions` the Host knows, and a header with any other bit fails to load.
 pub const KNOWN_PERMISSIONS_MASK: u32 = 0;
 
+/// File extension (`.nak`) for signed NAK guest application images.
 pub const NAK_FILE_SUFFIX: &str = ".nak";
 /// Suffix of the symbol table beside an image.
 pub const SYM_FILE_SUFFIX: &str = ".sym";
 /// First line of a symbol table, followed by the first `SYM_TAG_SIZE` of the image's `NakHeader::signature` in lowercase hex.
 pub const SYM_TAG_PREFIX: &str = "sig ";
+/// Leading byte count (`16`) of `NakHeader` signature encoded as lowercase hex on a `.sym` tag line.
 pub const SYM_TAG_SIZE: usize = 16;
+/// Allowed printable ASCII byte range (`0x21..=0x7E`) for symbol names inside a `.sym` file.
 pub const SYM_NAME_BYTE_RANGE: RangeInclusive<u8> = 0x21..=0x7E;
 
 /// Hardware L1 data cache line size (x86-64 / ARM64 / RISC-V).
@@ -113,10 +118,12 @@ pub const MAX_STACK_SIZE: u32 = 4 * 1024 * 1024;
 pub const MAX_FRAME_ARENA_SIZE: u32 = 16 * 1024 * 1024;
 /// Protocol hard upper limit for the Persistent App Heap (64 MB).
 pub const MAX_HEAP_SIZE: u32 = 64 * 1024 * 1024;
+/// Maximum valid `.nak` file size in bytes across header, code/rodata, data/bss, and trailing TLV caps.
 pub const MAX_IMAGE_SIZE: u64 = core::mem::size_of::<NakHeader>() as u64
     + MAX_CODE_RODATA_SIZE as u64
     + MAX_DATA_BSS_SIZE as u64
     + MAX_TRAILING_TLV_SIZE as u64;
+/// Maximum valid `.sym` symbol table file size in bytes (matching `MAX_CODE_RODATA_SIZE`).
 pub const MAX_SYM_SIZE: u64 = MAX_CODE_RODATA_SIZE as u64;
 
 /// The bytes of the input region at the top of the Frame Arena are at most `frame_arena_size / MAX_HOST_INPUT_DIVISOR`.
@@ -198,33 +205,48 @@ pub const EVENT_DROP: u16 = 8;
 /// innermost first.
 pub const EVENT_DISMISSED: u16 = 9;
 
-/// The `PointerEvent::pointer_kind` values.
+/// Mouse pointer device kind (`0`) in `PointerEvent`.
 pub const POINTER_KIND_MOUSE: u8 = 0;
+/// Touch contact pointer device kind (`1`) in `PointerEvent`.
 pub const POINTER_KIND_TOUCH: u8 = 1;
+/// Stylus or pen pointer device kind (`2`) in `PointerEvent`.
 pub const POINTER_KIND_PEN: u8 = 2;
-/// The bits of `PointerEvent::buttons`, and `PointerEvent::button` is the bit index plus 1.
+/// Primary (left) pointer button bit (`1 << 0`) in `PointerEvent` button mask (button index `1`).
 pub const POINTER_BUTTON_PRIMARY: u8 = 1 << 0;
+/// Secondary (right) pointer button bit (`1 << 1`) in `PointerEvent` button mask (button index `2`).
 pub const POINTER_BUTTON_SECONDARY: u8 = 1 << 1;
+/// Middle (wheel) pointer button bit (`1 << 2`) in `PointerEvent` button mask (button index `3`).
 pub const POINTER_BUTTON_MIDDLE: u8 = 1 << 2;
+/// Back side pointer button bit (`1 << 3`) in `PointerEvent` button mask (button index `4`).
 pub const POINTER_BUTTON_BACK: u8 = 1 << 3;
+/// Forward side pointer button bit (`1 << 4`) in `PointerEvent` button mask (button index `5`).
 pub const POINTER_BUTTON_FORWARD: u8 = 1 << 4;
-/// The `PointerEvent::action` values.
+/// Pointer movement action (`0`) in `PointerEvent`.
 pub const POINTER_ACTION_MOVE: u8 = 0;
+/// Pointer button press action (`1`) in `PointerEvent`.
 pub const POINTER_ACTION_DOWN: u8 = 1;
+/// Pointer button release action (`2`) in `PointerEvent`.
 pub const POINTER_ACTION_UP: u8 = 2;
+/// Pointer entered the View action (`3`) in `PointerEvent`.
 pub const POINTER_ACTION_ENTER: u8 = 3;
+/// Pointer left the View action (`4`) in `PointerEvent`.
 pub const POINTER_ACTION_LEAVE: u8 = 4;
+/// Pointer capture or touch sequence cancelled action (`5`) in `PointerEvent`.
 pub const POINTER_ACTION_CANCEL: u8 = 5;
 /// The sixteenths of a logical pixel, of a count of the mouse and of a `WHEEL_UNIT_*` that `PointerEvent` and `WheelEvent`
 /// carry their positions, motion and scrolls in.
 pub const SUBPX_PER_UNIT: i32 = 16;
-/// The `WheelEvent::unit` values.
+/// Wheel delta unit (`0`) measured in logical pixels (scaled by `SUBPX_PER_UNIT`).
 pub const WHEEL_UNIT_PIXEL: u8 = 0;
+/// Wheel delta unit (`1`) measured in text lines (scaled by `SUBPX_PER_UNIT`).
 pub const WHEEL_UNIT_LINE: u8 = 1;
+/// Wheel delta unit (`2`) measured in viewport pages (scaled by `SUBPX_PER_UNIT`).
 pub const WHEEL_UNIT_PAGE: u8 = 2;
-/// The bits of `EnvironmentEvent::env_flags`.
+/// User prefers dark color scheme (`1 << 0`) in `EnvironmentEvent` flags.
 pub const ENV_DARK: u16 = 1 << 0;
+/// User prefers reduced motion (`1 << 1`) in `EnvironmentEvent` flags.
 pub const ENV_REDUCED_MOTION: u16 = 1 << 1;
+/// User prefers high contrast (`1 << 2`) in `EnvironmentEvent` flags.
 pub const ENV_HIGH_CONTRAST: u16 = 1 << 2;
 
 /// Sentinel id for a disabled control or container. Passing `DISABLED_ID` to `button`, `icon_button`, `choice`,
@@ -260,13 +282,21 @@ pub const ICON_COUNT: u32 = 17;
 #[repr(C, align(4))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct NakManifestSection {
+    /// Sixteen-byte application identifier copied into `NakHeader`.
     pub app_id           : [u8; 16],
+    /// Application version number copied into `NakHeader` (must be below `0xFFFF_FFFF`).
     pub app_version      : u32,
+    /// Requested capability bitmask copied into `NakHeader` (must stay within `KNOWN_PERMISSIONS_MASK`).
     pub permissions      : u32,
+    /// Guest call stack size in bytes (16 KB multiple up to `MAX_STACK_SIZE`).
     pub stack_size       : u32,
+    /// Guest Ephemeral Frame Arena size in bytes (16 KB multiple up to `MAX_FRAME_ARENA_SIZE`).
     pub frame_arena_size : u32,
+    /// Guest Persistent App Heap size in bytes (0 or 16 KB multiple up to `MAX_HEAP_SIZE`).
     pub heap_size        : u32,
+    /// UTF-8 application title padded with trailing zero bytes (all zero when unset).
     pub title            : [u8; MAX_TITLE_SIZE],
+    /// UTF-8 application description padded with trailing zero bytes (all zero when unset).
     pub description      : [u8; MAX_DESCRIPTION_SIZE],
 }
 
@@ -285,26 +315,31 @@ impl NakManifestSection {
         }
     }
 
+    /// Sets `app_version` on the manifest.
     pub const fn app_version(mut self, app_version: u32) -> Self {
         self.app_version = app_version;
         self
     }
 
+    /// Sets the `permissions` bitmask on the manifest.
     pub const fn permissions(mut self, permissions: u32) -> Self {
         self.permissions = permissions;
         self
     }
 
+    /// Sets the guest call `stack_size` in bytes.
     pub const fn stack_size(mut self, stack_size: u32) -> Self {
         self.stack_size = stack_size;
         self
     }
 
+    /// Sets the guest `frame_arena_size` in bytes.
     pub const fn frame_arena_size(mut self, frame_arena_size: u32) -> Self {
         self.frame_arena_size = frame_arena_size;
         self
     }
 
+    /// Sets the guest persistent `heap_size` in bytes.
     pub const fn heap_size(mut self, heap_size: u32) -> Self {
         self.heap_size = heap_size;
         self
@@ -328,10 +363,15 @@ impl NakManifestSection {
 /// Why a title or a description of an app fails validation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MetadataTextError {
+    /// Metadata string had zero bytes.
     Empty,
+    /// Metadata string exceeded `MAX_TITLE_SIZE` or `MAX_DESCRIPTION_SIZE` (carries byte length).
     TooLong(usize),
+    /// Metadata bytes were invalid UTF-8.
     InvalidUtf8,
+    /// Metadata contained a control, BiDi, separator, or private-use character.
     ForbiddenChar(char),
+    /// Zero-padded manifest field had nonzero bytes after the first NUL terminator.
     BytesAfterNul,
 }
 
@@ -342,21 +382,37 @@ pub enum MetadataTextError {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct NakHeader {
+    /// Four-byte file magic, must equal `NAK_MAGIC`.
     pub magic            : [u8; 4],
+    /// Guest ABI version (`MIN_ABI_VERSION..=ABI_VERSION`).
     pub abi_version      : u16,
+    /// Reserved header flags bitmask, must be `0`.
     pub flags            : u16,
+    /// Requested guest capability bitmask (must stay within `KNOWN_PERMISSIONS_MASK`).
     pub permissions      : u32,
+    /// Publisher-assigned application version (`0..0xFFFF_FFFF`).
     pub app_version      : u32,
+    /// Sixteen-byte application identifier.
     pub app_id           : [u8; 16],
+    /// 4-byte-aligned offset of the `render()` entry point within `.text` (`< code_size`).
     pub entry_offset     : u32,
+    /// Byte length of the rv32im `.text` payload (4-byte multiple, at least 4).
     pub code_size        : u32,
+    /// Byte length of the read-only `.rodata` payload.
     pub rodata_size      : u32,
+    /// Byte length of the initialized read-write `.data` payload.
     pub data_size        : u32,
+    /// Byte length of zero-initialized `.bss` memory appended after `.data`.
     pub bss_size         : u32,
+    /// Guest call stack size in bytes (`OS_PAGE_SIZE..=MAX_STACK_SIZE`, page multiple).
     pub stack_size       : u32,
+    /// Ephemeral Frame Arena size in bytes (`OS_PAGE_SIZE..=MAX_FRAME_ARENA_SIZE`, page multiple).
     pub frame_arena_size : u32,
+    /// Persistent App Heap size in bytes (`0..=MAX_HEAP_SIZE`, page multiple).
     pub heap_size        : u32,
+    /// Ed25519 publisher public key that signs this image (at byte offset 64).
     pub pubkey           : [u8; 32],
+    /// Ed25519 signature over `SIG_DOMAIN`, `NakHeader[0..96]`, payload SHA-256, and trailing TLV.
     pub signature        : [u8; 64],
 }
 
@@ -472,6 +528,7 @@ pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError
     })
 }
 
+/// Parses and validates strictly ascending trailing TLV records up to `MAX_TRAILING_TLV_SIZE`, returning extracted metadata.
 pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, EnvelopeError> {
     if trailing_tlv.len() > MAX_TRAILING_TLV_SIZE {
         return Err(EnvelopeError::TrailingTlvTooLarge(trailing_tlv.len()));
@@ -518,6 +575,7 @@ pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, Envelo
     Ok(metadata)
 }
 
+/// Checks that the leading `sig <hex>` line of a `.sym` table matches `signature` and returns the remaining body bytes.
 pub fn strip_sym_tag<'a>(table: &'a [u8], signature: &[u8; 64]) -> Option<&'a [u8]> {
     let (line, body) = match table.iter().position(|&byte| byte == b'\n') {
         Some(end) => (&table[..end], &table[end + 1..]),
@@ -537,14 +595,19 @@ pub fn strip_sym_tag<'a>(table: &'a [u8], signature: &[u8; 64]) -> Option<&'a [u
     is_this_build.then_some(body)
 }
 
+/// Hex string length (`64` ASCII bytes) of a 32-byte Ed25519 public key.
 pub const PUBKEY_HEX_LEN: usize = 64;
 
+/// Failure returned by `decode_pubkey_hex` when parsing a hex-encoded Ed25519 public key.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PubkeyHexError {
+    /// Input length differed from `PUBKEY_HEX_LEN` (carries actual byte length).
     WrongLength(usize),
+    /// Input contained a byte outside ASCII hexadecimal digits.
     InvalidHexDigit,
 }
 
+/// Encodes a 32-byte Ed25519 public key as 64 lowercase ASCII hex bytes.
 pub fn encode_pubkey_hex(pubkey: &[u8; 32]) -> [u8; PUBKEY_HEX_LEN] {
     let mut out = [0; PUBKEY_HEX_LEN];
     for (pair, &byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(pubkey) {
@@ -553,6 +616,7 @@ pub fn encode_pubkey_hex(pubkey: &[u8; 32]) -> [u8; PUBKEY_HEX_LEN] {
     out
 }
 
+/// Decodes a 64-character ASCII hex string into a 32-byte Ed25519 public key.
 pub fn decode_pubkey_hex(text: &str) -> Result<[u8; 32], PubkeyHexError> {
     let digits = text.as_bytes();
     if digits.len() != PUBKEY_HEX_LEN {
@@ -580,32 +644,62 @@ const fn encode_hex_nibble(nibble: u8) -> u8 {
 /// Rejection reasons for a `NakHeader` whose sizes violate the protocol caps or alignment rules.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum HeaderError {
+    /// Leading 4 bytes did not match `NAK_MAGIC`.
     BadMagic,
+    /// `abi_version` fell outside `MIN_ABI_VERSION..=ABI_VERSION`.
     UnsupportedAbiVersion(u16),
+    /// Header `flags` carried unknown nonzero bits.
     UnsupportedFlags(u16),
+    /// Header `permissions` carried bits outside `KNOWN_PERMISSIONS_MASK`.
     UnsupportedPermissions(u32),
+    /// Header `app_version` equaled the reserved sentinel `0xFFFF_FFFF`.
     InvalidAppVersion(u32),
+    /// Combined `code_size + rodata_size` exceeded `MAX_CODE_RODATA_SIZE`.
     CodeRodataTooLarge,
+    /// Combined `data_size + bss_size` exceeded `MAX_DATA_BSS_SIZE`.
     DataBssTooLarge,
+    /// `code_size` was below 4 bytes or misaligned to 4 bytes.
     InvalidCodeSize(u32),
+    /// `entry_offset` reached or passed `code_size` or was misaligned to 4 bytes.
     InvalidEntryOffset(u32),
+    /// `stack_size` fell outside `OS_PAGE_SIZE..=MAX_STACK_SIZE` or was misaligned to `OS_PAGE_SIZE`.
     InvalidStackSize(u32),
+    /// `frame_arena_size` fell outside `OS_PAGE_SIZE..=MAX_FRAME_ARENA_SIZE` or was misaligned to `OS_PAGE_SIZE`.
     InvalidFrameArenaSize(u32),
+    /// `heap_size` exceeded `MAX_HEAP_SIZE` or was misaligned to `OS_PAGE_SIZE`.
     InvalidHeapSize(u32),
 }
 
 /// Why the bytes of a `.nak` image fail `parse_nak_envelope`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EnvelopeError {
-    TooShort { len: usize },
+    /// Image buffer was shorter than the 160-byte `NakHeader`.
+    TooShort {
+        /// Actual input byte length.
+        len: usize,
+    },
+    /// Embedded `NakHeader` failed `SectionLayout` validation.
     Header(HeaderError),
-    TruncatedPayload { expected: u64, actual: u64 },
+    /// Image buffer ended before the declared `code`, `.rodata`, and `.data` payload bytes.
+    TruncatedPayload {
+        /// Minimum byte length required by `NakHeader` section sizes.
+        expected: u64,
+        /// Actual input byte length.
+        actual: u64,
+    },
+    /// Trailing TLV slice exceeded `MAX_TRAILING_TLV_SIZE`.
     TrailingTlvTooLarge(usize),
+    /// A trailing TLV record was truncated mid-header or mid-value.
     MalformedTlv,
+    /// A TLV record used reserved tag `0` (with or without `TLV_CRITICAL_BIT`).
     ReservedTlvTag(u16),
+    /// A TLV tag was less than or equal to the preceding tag.
     NonAscendingTlvTag(u16),
+    /// An unknown TLV tag set `TLV_CRITICAL_BIT` and must be rejected.
     UnsupportedCriticalTag(u16),
+    /// `TLV_TAG_TITLE` payload failed metadata string validation.
     InvalidTitle(MetadataTextError),
+    /// `TLV_TAG_DESCRIPTION` payload failed metadata string validation.
     InvalidDescription(MetadataTextError),
 }
 
@@ -613,22 +707,32 @@ pub enum EnvelopeError {
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug)]
 pub struct NakEnvelope<'a> {
+    /// Validated 160-byte `NakHeader` copied from the image prefix.
     pub header       : NakHeader,
+    /// Derived 4 GB sandbox section offsets for this header.
     pub layout       : SectionLayout,
+    /// Guest rv32im `.text` instruction bytes.
     pub code         : &'a [u8],
+    /// Guest read-only `.rodata` bytes.
     pub rodata       : &'a [u8],
+    /// Guest initialized `.data` bytes.
     pub data         : &'a [u8],
     /// The code, the `.rodata` and the `.data` bytes, whose SHA-256 the signed message holds.
     pub payload      : &'a [u8],
     /// The TLV records after the payload, signed as they are.
     pub trailing_tlv : &'a [u8],
+    /// Optional validated app title from `TLV_TAG_TITLE`.
     pub title        : Option<&'a str>,
+    /// Optional validated app description from `TLV_TAG_DESCRIPTION`.
     pub description  : Option<&'a str>,
 }
 
+/// Validated optional app metadata extracted from trailing TLV records by `parse_trailing_tlv`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TlvMetadata<'a> {
+    /// App title from `TLV_TAG_TITLE`, if present.
     pub title: Option<&'a str>,
+    /// App description from `TLV_TAG_DESCRIPTION`, if present.
     pub description: Option<&'a str>,
 }
 
@@ -653,16 +757,27 @@ pub struct TlvMetadata<'a> {
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SectionLayout {
+    /// Guest virtual entry PC (`ARENA_CODE_OFFSET + entry_offset`).
     pub entry_pc           : u32,
+    /// Guest virtual start address of `.rodata` (16 KB aligned).
     pub rodata_offset      : u32,
+    /// Unrounded `.rodata` byte size from `NakHeader`.
     pub rodata_size        : u32,
+    /// Guest virtual start address of `.data` (64 KB aligned, guarded from `.rodata`).
     pub data_offset        : u32,
+    /// Combined `.data + .bss` byte size.
     pub data_bss_size      : u32,
+    /// Lowest mapped guest address of the Call Stack (`STACK_TOP - stack_size`).
     pub stack_offset       : u32,
+    /// Initial stack pointer and exclusive upper bound of the Call Stack (`STACK_TOP`).
     pub stack_top          : u32,
+    /// Guest virtual start address of the Ephemeral Frame Arena (64 KB aligned).
     pub frame_arena_offset : u32,
+    /// Ephemeral Frame Arena byte size (16 KB multiple).
     pub frame_arena_size   : u32,
+    /// Guest virtual start address of the Persistent App Heap (64 KB aligned).
     pub heap_offset        : u32,
+    /// Persistent App Heap byte size (0 or 16 KB multiple).
     pub heap_size          : u32,
 }
 
@@ -913,9 +1028,13 @@ impl FrameContext {
 pub struct TextSplice {
     /// The id of the text input the edit and the Enter belong to, also after the focus left it.
     pub field_id     : u64,
+    /// Expected byte length of the guest text buffer before applying this splice.
     pub base_len     : u32,
+    /// UTF-8 character-boundary byte offset where replacement begins.
     pub start        : u32,
+    /// Byte count removed starting at `start` (ending on a character boundary).
     pub removed      : u32,
+    /// Byte length of the UTF-8 replacement slice immediately following this struct.
     pub inserted_len : u32,
 }
 
@@ -954,20 +1073,35 @@ pub struct TextSplice {
 #[repr(C, align(8))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct WatchEntry {
+    /// Unique watched element `id` from `UiElement`.
     pub id            : u64,
+    /// Scroll-anchoring target element `id` in a `LAYOUT_SCROLL_Y` container, or `0`.
     pub anchor_id     : u64,
+    /// Content-box left coordinate in View logical pixels after ancestor scroll offsets.
     pub x             : i32,
+    /// Content-box top coordinate in View logical pixels after ancestor scroll offsets.
     pub y             : i32,
+    /// Content-box width in logical pixels that fits inside its device-pixel box.
     pub w             : u32,
+    /// Content-box height in logical pixels (or scrollport height for `EXT_VIRTUAL_LIST`).
     pub h             : u32,
+    /// Total scrollable content width in logical pixels (equals `w` without `LAYOUT_SCROLL_X`).
     pub content_w     : u32,
+    /// Total scrollable content height in logical pixels (equals `h` without `LAYOUT_SCROLL_Y`).
     pub content_h     : u32,
+    /// Current horizontal scroll offset in logical pixels (`0` without `LAYOUT_SCROLL_X`).
     pub scroll_x      : i32,
+    /// Current vertical scroll offset in logical pixels (or list offset for `EXT_VIRTUAL_LIST`).
     pub scroll_y      : i32,
+    /// Distance in logical pixels of `anchor_id` below the scrollport content top (`0` when unanchored).
     pub anchor_offset : i32,
+    /// Height in logical pixels of written virtual-list rows (`0` without `EXT_VIRTUAL_LIST`).
     pub rendered_h    : u32,
+    /// Content-box width in physical device pixels.
     pub dev_inner_w   : u16,
+    /// Content-box height in physical device pixels.
     pub dev_inner_h   : u16,
+    /// Watch status bitmask (`WATCH_FLAG_VISIBLE`).
     pub flags         : u32,
 }
 
@@ -977,8 +1111,11 @@ pub struct WatchEntry {
 #[repr(C, align(4))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct InputEvent {
+    /// Event discriminant (`EVENT_KEY_DOWN` through `EVENT_DISMISSED`).
     pub kind: u16,
+    /// Active `MOD_*` modifier mask when this event was recorded.
     pub modifiers: u16,
+    /// 28-byte event-specific payload decoded by the accessor matching `kind`.
     pub payload: [u32; 7],
 }
 
@@ -1029,10 +1166,12 @@ pub struct KeyEvent {
     pub scancode    : u16,
     /// 1 for a key held long enough to repeat, 0 for the first press and for a release.
     pub repeat      : u8,
+    /// Reserved alignment padding, always `0`.
     pub reserved0   : u8,
     /// The Unicode scalar of the key in the layout of the keyboard, `key::NAMED_BIT` with the `key::*` usage of a named key
     /// (Enter, Tab, Escape, Backspace, Delete, Space, the arrows, Home, End, Page Up, Page Down, F1 to F24), or 0.
     pub logical_key : u32,
+    /// Reserved trailing payload words, always `0`.
     pub reserved    : [u32; 5],
 }
 
@@ -1040,8 +1179,11 @@ pub struct KeyEvent {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct TextCommittedEvent {
+    /// Guest address of the committed UTF-8 bytes inside the input region.
     pub text_offset: u32,
+    /// Byte length of the committed UTF-8 string at `text_offset`.
     pub text_len: u32,
+    /// Reserved trailing payload words, always `0`.
     pub reserved: [u32; 5],
 }
 
@@ -1052,22 +1194,31 @@ pub struct TextCommittedEvent {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct PointerEvent {
+    /// Pointer X coordinate in sixteenths of a View logical pixel (lock point under capture).
     pub x_subpx      : i32,
+    /// Pointer Y coordinate in sixteenths of a View logical pixel (lock point under capture).
     pub y_subpx      : i32,
+    /// Relative horizontal mouse motion in sixteenths of a count under capture (`0` outside capture).
     pub delta_x      : i32,
+    /// Relative vertical mouse motion in sixteenths of a count under capture (`0` outside capture).
     pub delta_y      : i32,
+    /// Stable identifier distinguishing simultaneous pointers or touch contacts.
     pub pointer_id   : u16,
     /// A `POINTER_KIND_*`.
     pub pointer_kind : u8,
     /// The `POINTER_BUTTON_*` bits held after this event.
     pub buttons      : u8,
+    /// Normalized stylus or touch pressure (`0..=65535`).
     pub pressure     : u16,
+    /// Stylus X tilt angle in degrees (`-90..=90`, `0` when unavailable).
     pub tilt_x       : i8,
+    /// Stylus Y tilt angle in degrees (`-90..=90`, `0` when unavailable).
     pub tilt_y       : i8,
     /// A `POINTER_ACTION_*`.
     pub action       : u8,
     /// The button of a press or a release, 1 to 5 for the bits of `POINTER_BUTTON_*` in order, 0 for a move.
     pub button       : u8,
+    /// Reserved alignment padding, always `0`.
     pub reserved0    : u16,
 }
 
@@ -1080,10 +1231,15 @@ pub struct PointerEvent {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct WheelEvent {
+    /// Horizontal scroll delta in sixteenths of `unit` (positive scrolls right).
     pub dx_subpx  : i32,
+    /// Vertical scroll delta in sixteenths of `unit` (positive scrolls down).
     pub dy_subpx  : i32,
+    /// Scroll unit discriminant (`WHEEL_UNIT_PIXEL`, `WHEEL_UNIT_LINE`, or `WHEEL_UNIT_PAGE`).
     pub unit      : u8,
+    /// Reserved alignment padding, always `0`.
     pub reserved0 : [u8; 3],
+    /// Reserved trailing payload words, always `0`.
     pub reserved  : [u32; 4],
 }
 
@@ -1093,7 +1249,9 @@ pub struct WheelEvent {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct EnvironmentEvent {
+    /// Guest address of the UTF-8 BCP 47 locale tag in the input region (`0` if empty).
     pub locale_offset      : u32,
+    /// Byte length of the BCP 47 locale tag at `locale_offset`.
     pub locale_len         : u32,
     /// The minutes the local time is ahead of UTC.
     pub utc_offset_minutes : i16,
@@ -1101,7 +1259,9 @@ pub struct EnvironmentEvent {
     pub env_flags          : u16,
     /// The `ABI_VERSION` of the Host.
     pub host_abi_version   : u16,
+    /// Reserved alignment padding, always `0`.
     pub reserved0          : u16,
+    /// Reserved trailing payload words, always `0`.
     pub reserved           : [u32; 3],
 }
 
@@ -1109,8 +1269,11 @@ pub struct EnvironmentEvent {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct DismissedEvent {
+    /// Low 32 bits of the dismissed top layer `u64` id.
     pub id_low: u32,
+    /// High 32 bits of the dismissed top layer `u64` id.
     pub id_high: u32,
+    /// Reserved trailing payload words, always `0`.
     pub reserved: [u32; 5],
 }
 
@@ -1142,28 +1305,45 @@ impl DismissedEvent {
 #[repr(C, align(8))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct UiElement {
+    /// Element identity for hit-testing, focus, scroll state, and watches (`0` anonymous, `DISABLED_ID` disabled).
     pub id            : u64,
+    /// Index of the parent `UiElement` (`< self_idx`), or `0xFFFF_FFFF` on the root element `0`.
     pub parent_idx    : u32,
+    /// Packed container mode, alignments, placement, scroll, watch, leaf kind, and layout bit flags.
     pub layout_flags  : u32,
+    /// Guest address of UTF-8 text, `LEAF_TEXT_INPUT` header+buffer, or `LEAF_PIXELS` image bytes (`0` when empty).
     pub text_offset   : u32,
+    /// Byte length of text or image payload, or buffer capacity in bytes for `LEAF_TEXT_INPUT`.
     pub text_len      : u32,
+    /// Explicit width in logical pixels (or permille with `LAYOUT_WIDTH_PERMILLE`), `0` for auto sizing.
     pub width         : u16,
+    /// Explicit height in logical pixels (or permille with `LAYOUT_HEIGHT_PERMILLE`), `0` for auto sizing.
     pub height        : u16,
     /// `[top, right, bottom, left]` in LTR (block start, inline end, block end, inline start).
     pub padding       : [u16; 4],
+    /// Packed font pixel size in bits `0..10` (`0` uses `DEFAULT_FONT_PX`) and `FONT_*` style bits in `10..16`.
     pub font_size     : u16,
+    /// Spacing in logical pixels between consecutive flow children (and default line gap for wrapping containers).
     pub gap           : u16,
+    /// Straight-alpha `0xRRGGBBAA` background color (or drop shadow color on `PRIM_KIND_SHADOW`).
     pub bg_color      : u32,
+    /// Straight-alpha `0xRRGGBBAA` inner border color.
     pub border_color  : u32,
+    /// Straight-alpha `0xRRGGBBAA` text and icon tint color.
     pub text_color    : u32,
+    /// Uniform corner radius in logical pixels.
     pub corner_radius : u16,
+    /// Uniform inner border thickness in logical pixels.
     pub border_width  : u8,
+    /// Drop shadow blur radius in logical pixels (`0` disables the shadow).
     pub shadow_blur   : u8,
     /// 0 names no ext record, and `1..=MAX_EXT_WORDS` names the record that starts at word `ext_idx - 1` of the ext table.
     pub ext_idx       : u32,
+    /// Semantic accessibility role (`ROLE_NONE..=MAX_ROLE`).
     pub role          : u8,
     /// The `DIR_*` direction in bits 0 and 1 and the heading level from `HEADING_LEVEL_SHIFT`.
     pub dir_and_level : u8,
+    /// Packed accessibility state bitmask (`A11Y_*`, restricted to `A11Y_KNOWN_BITS`).
     pub a11y_flags    : u16,
 }
 
@@ -1176,42 +1356,55 @@ pub struct UiElement {
 #[repr(C, align(16))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuPrimitive {
+    /// Top-left primitive origin `[x, y]` in physical device pixels.
     pub pos                    : [f32; 2],
+    /// Primitive extent `[width, height]` in physical device pixels.
     pub size                   : [f32; 2],
+    /// Straight-alpha `0xRRGGBBAA` fill, glyph tint, or shadow color unpacked in the shader.
     pub bg_color               : u32,
+    /// Straight-alpha `0xRRGGBBAA` inner border color unpacked in the shader.
     pub border_color           : u32,
+    /// Corner radius in physical device pixels.
     pub radius                 : f32,
     /// `f32::to_bits` of the blur in device pixels for `PRIM_KIND_BOX` and `PRIM_KIND_SHADOW`, and the drawn size of a
     /// `PRIM_KIND_IMAGE`.
     pub shadow_blur            : u32,
+    /// Packed clip-rect minimum corner `x | (y << 16)` in device pixels.
     pub clip_min_xy            : u32,
+    /// Packed clip-rect maximum corner `x | (y << 16)` in device pixels.
     pub clip_max_xy            : u32,
+    /// Packed `PRIM_KIND_*` in bits `24..32` and 24-bit glyph atlas offset or bindless image slot in `0..24`.
     pub kind_and_offset        : u32,
     /// The width in device pixels in bits 0 to 7 and the `BORDER_*` sides it draws in bits 8 to 11, where 0 draws all four.
     pub border_width_and_sides : u32,
 }
 
 impl GpuPrimitive {
+    /// Packs device-pixel `[x, y]` coordinates into a single `u32` for `clip_min_xy` or `clip_max_xy`.
     #[inline]
     pub const fn pack_xy(x: u16, y: u16) -> u32 {
         (x as u32) | ((y as u32) << 16)
     }
 
+    /// Packs an 8-bit `PRIM_KIND_*` discriminant and 24-bit atlas byte offset or image slot.
     #[inline]
     pub const fn pack_kind_and_offset(kind: u32, offset_or_slot: u32) -> u32 {
         ((kind & 0xFF) << 24) | (offset_or_slot & 0x00FF_FFFF)
     }
 
+    /// Packs an 8-bit device-pixel border width and 4-bit `BORDER_*` side mask.
     #[inline]
     pub const fn pack_border_width_and_sides(width: u8, sides: u8) -> u32 {
         (width as u32) | (((sides & 0xF) as u32) << 8)
     }
 
+    /// Packs the low 16 bits of `[width, height]` drawn image size into `shadow_blur` for `PRIM_KIND_IMAGE`.
     #[inline]
     pub const fn pack_image_dest(dest: [u32; 2]) -> u32 {
         (dest[0] & 0xFFFF) | (dest[1] & 0xFFFF) << 16
     }
 
+    /// Packs high 4-bit image extents, 8-bit opacity, and nearest-sampler bit into `border_width_and_sides`.
     #[inline]
     pub const fn pack_image_fields(dest: [u32; 2], opacity: u8, is_nearest: bool) -> u32 {
         let dest_high = (dest[0] >> 16 & 0xF) | (dest[1] >> 16 & 0xF) << 4;

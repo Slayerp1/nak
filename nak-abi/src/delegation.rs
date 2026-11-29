@@ -1,11 +1,15 @@
 //! Canonical DER encoder and parser for the X.509v3 leaf delegating a server TLS key under an offline publisher key.
 //! Parsing round-trips against the encoder so every valid delegation has one unique byte representation.
 
+/// Maximum Subject Alternative Name entries allowed in one delegation certificate.
 pub const MAX_DELEGATION_SANS: usize = 8;
+/// Maximum byte length of a DNS name in a delegation SAN (RFC 1035 limit).
 pub const MAX_DNS_NAME_LEN: usize = 253;
 /// Maximum `tbsCertificate` byte length, sized to hold eight max-length DNS SANs.
 pub const MAX_DELEGATION_TBS_LEN: usize = 2560;
+/// Maximum DER byte length of a signed delegation certificate, covering `MAX_DELEGATION_TBS_LEN` and signature wrapper.
 pub const MAX_DELEGATION_CERT_LEN: usize = MAX_DELEGATION_TBS_LEN + 128;
+/// UTF-8 issuer Common Name embedded in every delegation certificate.
 // @SECURITY Distinct issuer CN separates delegations from `.nak` signatures (`SIG_DOMAIN`) under the same publisher key
 pub const DELEGATION_ISSUER_CN: &[u8] = b"nak-delegation-v1";
 
@@ -77,8 +81,11 @@ const SAN_FILLER: DelegationSan<'static> = DelegationSan::Ipv4([0; 4]);
 /// Subject Alternative Name entry in a delegation certificate (DNS names match only `Dns`, IP literals match `Ipv4` or `Ipv6`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DelegationSan<'a> {
+    /// Lowercase ASCII DNS hostname validated by `validate_dns_name`, encoded with DER tag `0x82`.
     Dns(&'a str),
+    /// Four-octet IPv4 address literal, encoded with DER tag `0x87`.
     Ipv4([u8; 4]),
+    /// Sixteen-octet IPv6 address literal, encoded with DER tag `0x87`.
     Ipv6([u8; 16]),
 }
 
@@ -96,11 +103,17 @@ impl DelegationSan<'_> {
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug)]
 pub struct DelegationParams<'a> {
+    /// Nonzero certificate serial number encoded as a minimal big-endian DER integer.
     pub serial           : u64,
+    /// Inclusive start of the validity window in Unix seconds since 1970-01-01 UTC.
     pub not_before       : u64,
+    /// Exclusive end of the validity window in Unix seconds since 1970-01-01 UTC (must exceed `not_before`).
     pub not_after        : u64,
+    /// Offline Ed25519 publisher public key written into the `authorityKeyIdentifier` extension.
     pub publisher_pubkey : [u8; 32],
+    /// Online Ed25519 server public key written into `subjectPublicKeyInfo` for TLS 1.3 handshakes.
     pub server_pubkey    : [u8; 32],
+    /// Between 1 and `MAX_DELEGATION_SANS` Subject Alternative Names bound to the server key.
     pub sans             : &'a [DelegationSan<'a>],
 }
 
@@ -108,43 +121,61 @@ pub struct DelegationParams<'a> {
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ParsedDelegation<'a> {
+    /// Nonzero certificate serial number parsed from the `tbsCertificate` integer field.
     pub serial           : u64,
+    /// Inclusive start of the validity window in Unix seconds since 1970-01-01 UTC.
     pub not_before       : u64,
+    /// Exclusive end of the validity window in Unix seconds since 1970-01-01 UTC.
     pub not_after        : u64,
     /// Offline publisher public key (`authorityKeyIdentifier`) that signed `tbs_der`.
     pub publisher_pubkey : [u8; 32],
     /// Ephemeral or online server public key (`subjectPublicKeyInfo`) that signs TLS 1.3 handshakes.
     pub server_pubkey    : [u8; 32],
+    /// Raw 64-byte Ed25519 signature over `tbs_der` extracted from the outer certificate.
     pub publisher_sig    : [u8; 64],
+    /// Exact canonical DER slice of `tbsCertificate` that callers verify with `publisher_pubkey` and `publisher_sig`.
     pub tbs_der          : &'a [u8],
     sans                 : [DelegationSan<'a>; MAX_DELEGATION_SANS],
     san_count            : usize,
 }
 
 impl<'a> ParsedDelegation<'a> {
+    /// Returns the parsed Subject Alternative Name slice (1 to `MAX_DELEGATION_SANS` entries).
     pub fn sans(&self) -> &[DelegationSan<'a>] {
         &self.sans[..self.san_count]
     }
 
+    /// Returns `true` when `now_secs` (Unix seconds UTC) lies in `[not_before, not_after)`.
     pub const fn is_valid_at(&self, now_secs: u64) -> bool {
         self.not_before <= now_secs && now_secs < self.not_after
     }
 }
 
+/// Validation or DER encoding failure returned while building or parsing a delegation certificate.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DelegationError {
+    /// Output slice lacked space for the encoded DER bytes.
     BufferTooSmall,
+    /// Certificate serial number was zero.
     SerialZero,
+    /// Validity window had `not_before >= not_after`.
     InvalidValidity,
+    /// Unix timestamp exceeded the X.509 `GeneralizedTime` ceiling (year 9999 UTC).
     TimeOutOfRange(u64),
+    /// Subject Alternative Name count was zero or exceeded `MAX_DELEGATION_SANS`.
     SanCount(usize),
+    /// DNS SAN failed lowercase LDH syntax, length bounds, or numeric final-label checks.
     InvalidDnsName,
+    /// Input or encoded `tbsCertificate` exceeded `MAX_DELEGATION_TBS_LEN` or `MAX_DELEGATION_CERT_LEN`.
     TooLong(usize),
+    /// DER tags, minimal length encoding, fixed Ed25519 OIDs, or field boundaries failed parsing.
     Malformed,
     /// The DER parsed, but re-encoding its fields produces different bytes.
     NotCanonical,
 }
 
+/// Checks that `name` is a lowercase ASCII LDH DNS name within `MAX_DNS_NAME_LEN` bytes whose final label
+/// cannot parse as an IPv4 literal.
 // @SECURITY Reject all-digit or `0x`-prefixed final labels (such as `0177.0.0.1` or `127.1`) that some resolvers parse
 // as IPv4 literals
 pub fn validate_dns_name(name: &str) -> Result<(), DelegationError> {
@@ -169,6 +200,7 @@ pub fn validate_dns_name(name: &str) -> Result<(), DelegationError> {
     Ok(())
 }
 
+/// Encodes canonical DER `tbsCertificate` bytes from `params` into `out` and returns the written byte length.
 pub fn encode_delegation_tbs(
     params: &DelegationParams<'_>,
     out: &mut [u8],
@@ -247,6 +279,8 @@ pub fn encode_delegation_tbs(
     Ok(writer.at)
 }
 
+/// Wraps canonical `tbs_der` and its 64-byte Ed25519 `publisher_sig` into a complete X.509v3 DER certificate in `out`.
+/// Returns the written byte length.
 pub fn encode_delegation_cert(
     tbs_der: &[u8],
     publisher_sig: &[u8; 64],
@@ -269,6 +303,8 @@ pub fn encode_delegation_cert(
     Ok(writer.at)
 }
 
+/// Parses a DER X.509v3 delegation certificate and re-encodes `tbsCertificate` to enforce canonical encoding.
+/// Callers must verify `publisher_sig` over `tbs_der` with `publisher_pubkey` before trusting the result.
 // @SECURITY Re-encoding `tbsCertificate` rejects non-canonical lengths, duplicate or unknown extensions, and unexpected tags
 pub fn parse_delegation_cert(der: &[u8]) -> Result<ParsedDelegation<'_>, DelegationError> {
     if der.len() > MAX_DELEGATION_CERT_LEN {

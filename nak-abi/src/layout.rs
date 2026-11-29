@@ -5,9 +5,13 @@ use crate::MAX_FRAME_ARENA_SIZE;
 /// The `CONTAINER_*` values are numbered in the order Hosts implement them, so the modes one Host lays out run from 0 to
 /// its highest.
 pub const CONTAINER_MODE_MASK: u32 = 0xF;
+/// Stacks flow children vertically along the block axis (top to bottom).
 pub const CONTAINER_COL: u32 = 0;
+/// Arranges flow children horizontally along the inline axis on one line.
 pub const CONTAINER_ROW: u32 = 1;
+/// Wraps flow children across horizontal lines, packing each line greedily before starting the next.
 pub const CONTAINER_WRAP_GREEDY: u32 = 2;
+/// Places flow children into equal-width columns, assigning each child to the shortest column.
 pub const CONTAINER_WRAP_MASONRY: u32 = 3;
 /// Lays all the children out on one line when they fit, and one child on each line when they do not.
 pub const CONTAINER_WRAP_STACK: u32 = 4;
@@ -15,7 +19,9 @@ pub const CONTAINER_WRAP_STACK: u32 = 4;
 /// that has a `width` or `min_w` to an equal column width (as in `CONTAINER_WRAP_MASONRY`). Lines do not distribute
 /// leftover width, so a short last line keeps the same column width.
 pub const CONTAINER_WRAP_COLUMNS: u32 = 5;
+/// Bit shift of the 2-bit main-axis alignment field in `layout_flags` of `UiElement`.
 pub const MAIN_ALIGN_SHIFT: u32 = 4;
+/// Bit mask covering the 2-bit main-axis alignment field in `layout_flags` of `UiElement`.
 pub const MAIN_ALIGN_MASK: u32 = 3 << MAIN_ALIGN_SHIFT;
 /// Scrolls the children of the container vertically inside its box, the root included, with the wheel, the keys, the
 /// overlay scrollbar and the focus. A container other than the root needs an `id` other than 0 and `DISABLED_ID` that no
@@ -32,22 +38,31 @@ pub const LAYOUT_SCROLL_X: u32 = 1 << 7;
 // flow and bits 11 and 12 are the sticky axes, and no sticky value sets bit 10, so the Host tells an overlay by one bit.
 // `ALIGN_CENTER` and `PLACEMENT_OVERLAY` both sit below bit 11, so a guest sets them with one `ori`, and at bit 11 the
 // dashboard ran one instruction more for each card
+/// Bit shift of the 2-bit cross-axis alignment field in `layout_flags` of `UiElement`.
 pub const CROSS_ALIGN_SHIFT: u32 = 8;
+/// Bit mask covering the 2-bit cross-axis alignment field in `layout_flags` of `UiElement`.
 pub const CROSS_ALIGN_MASK: u32 = 3 << CROSS_ALIGN_SHIFT;
+/// Aligns children to the start edge of the axis (value `0` for main or cross alignment).
 pub const ALIGN_START: u32 = 0;
+/// Centers children along the axis (value `1` for main or cross alignment).
 pub const ALIGN_CENTER: u32 = 1;
+/// Aligns children to the end edge of the axis (value `2` for main or cross alignment).
 pub const ALIGN_END: u32 = 2;
+/// Distributes leftover main-axis space evenly between children (value `3` for main alignment).
 pub const ALIGN_SPACE_BETWEEN: u32 = 3;
 /// Aligns children on their first text baseline across a row or across each line of a wrapping row, column grid
 /// (`CONTAINER_WRAP_COLUMNS`), or stack (`CONTAINER_WRAP_STACK`). Columns ignore it and align at the start.
 pub const ALIGN_BASELINE: u32 = 3;
+/// Bit shift of the 3-bit placement field in `layout_flags` of `UiElement`.
 pub const PLACEMENT_SHIFT: u32 = 10;
 /// Element placement mode. Bit 0 takes the element out of flow, and bits 1 and 2 mark sticky positioning on y and x.
 /// Value 3 is invalid, and Pass 0 rejects it as well as any sticky element combined with `ANCHOR_CENTER_*`.
 /// `PLACEMENT_TOP_LAYER` (5) and `PLACEMENT_TOP_LAYER_HOVER` (7) combine bit 0 with the sticky-x bit, so Hosts must
 /// check sticky bits together with bit 0.
 pub const PLACEMENT_MASK: u32 = 7 << PLACEMENT_SHIFT;
+/// Participates in normal parent container flow (placement value `0`).
 pub const PLACEMENT_FLOW: u32 = 0;
+/// Positions the element out of flow relative to its parent inner box using `ANCHOR_*` bits and `EXT_OFFSET`.
 pub const PLACEMENT_OVERLAY: u32 = 1;
 /// Keeps the element in the flow and holds it against the top edge of the content box of the nearest ancestor that
 /// scrolls on y, the root when none does, as sticky positioning does in CSS. It stays inside the content box of its
@@ -88,17 +103,22 @@ pub const PLACEMENT_TOP_LAYER_HOVER: u32 = 7;
 /// container opens at its bottom. A user scroll up lets it go, and a scroll back to the bottom, End or the thumb dragged to
 /// the bottom keeps it there again. An element with it and no `LAYOUT_SCROLL_Y` fails Pass 0.
 pub const LAYOUT_STICK_TO_BOTTOM: u32 = 1 << 13;
+/// Grows the element width to consume free horizontal space in its parent container.
 pub const LAYOUT_EXPAND_W: u32 = 1 << 14;
+/// Grows the element height to consume free vertical space in its parent container.
 pub const LAYOUT_EXPAND_H: u32 = 1 << 15;
 /// Reads `width` as thousandths (`0..=1000`) of the inner width of the parent, and a value above 1000 counts as 1000.
 pub const LAYOUT_WIDTH_PERMILLE: u32 = 1 << 16;
+/// Reads `height` as thousandths (`0..=1000`) of the parent inner height, clamping values above `1000` to `1000`.
 pub const LAYOUT_HEIGHT_PERMILLE: u32 = 1 << 17;
 /// Anchors an overlay to its parent's inline-end inner edge (right edge in LTR text).
 /// The four `ANCHOR_*` bits position overlays and sticky elements, while `LAYER_*` shares these bits for top layers.
 pub const ANCHOR_INLINE_END: u32 = 1 << 18;
 /// Anchors an overlay to its parent's block-end inner edge (bottom edge).
 pub const ANCHOR_BLOCK_END: u32 = 1 << 19;
+/// Centers an overlay along its parent inline axis.
 pub const ANCHOR_CENTER_INLINE: u32 = 1 << 20;
+/// Centers an overlay along its parent block axis.
 pub const ANCHOR_CENTER_BLOCK: u32 = 1 << 21;
 /// Anchor side for a top layer. Flipping the low bit (`^ (1 << 18)`) produces the opposite side.
 pub const LAYER_SIDE_MASK: u32 = 3 << 18;
@@ -114,14 +134,18 @@ pub const LAYER_SIDE_INLINE_START: u32 = 3 << 18;
 pub const LAYER_ALIGN_MASK: u32 = 3 << 20;
 /// Aligns the top layer's start edge with the anchor's start edge.
 pub const LAYER_ALIGN_START: u32 = 0;
+/// Centers the top layer along its anchor edge.
 pub const LAYER_ALIGN_CENTER: u32 = 1 << 20;
 /// Aligns the top layer's end edge with the anchor's end edge.
 pub const LAYER_ALIGN_END: u32 = 2 << 20;
 /// Places the top layer over the anchor's border box from its start corner with no View margin (used for modal
 /// backdrops over the root). Pass 0 rejects it when combined with any side other than `LAYER_SIDE_BLOCK_END`.
 pub const LAYER_ALIGN_INSIDE: u32 = 3 << 20;
+/// Bit shift of the 2-bit layout watch mode in `layout_flags` of `UiElement`.
 pub const WATCH_SHIFT: u32 = 22;
+/// Bit mask covering the 2-bit layout watch mode in `layout_flags` of `UiElement`.
 pub const WATCH_MASK: u32 = 3 << WATCH_SHIFT;
+/// Disables `WatchEntry` reporting for this element (watch value `0`).
 pub const WATCH_NONE: u32 = 0;
 /// Hands the guest the `WatchEntry` of the element in every frame, and runs `render()` when its `w`, `h`, `dev_inner_w`,
 /// `dev_inner_h` or `WATCH_FLAG_VISIBLE` changes or the element first gets one. The id of the element is unique in the
@@ -130,8 +154,11 @@ pub const WATCH_SIZE_AND_VISIBILITY: u32 = 1;
 /// Like `WATCH_SIZE_AND_VISIBILITY`, and also runs `render()` when the scroll, the content size, the anchor or `rendered_h`
 /// changes.
 pub const WATCH_SCROLL: u32 = 2;
+/// Bit shift of the 2-bit leaf kind field in `layout_flags` of `UiElement`.
 pub const LEAF_KIND_SHIFT: u32 = 24;
+/// Bit mask covering the 2-bit leaf kind field in `layout_flags` of `UiElement`.
 pub const LEAF_KIND_MASK: u32 = 3 << LEAF_KIND_SHIFT;
+/// Ordinary container or text leaf element (leaf kind value `0`).
 pub const LEAF_BOX: u32 = 0;
 /// Marks a text input. In a guest frame `text_offset` points at a 4-byte aligned `u32` length followed by
 /// `text_len` bytes in `.data + .bss` or the heap, so `text_len` is the capacity.
@@ -146,7 +173,9 @@ pub const LEAF_TEXT_INPUT: u32 = 1;
 /// picture fits the box, the sampler and the opacity. The Host draws the picture over `bg_color` with SDF rounded corners
 /// and border.
 pub const LEAF_PIXELS: u32 = 2;
+/// Wraps element text across multiple lines at its content width (and enables multiline editing in `LEAF_TEXT_INPUT`).
 pub const LAYOUT_TEXT_WRAP: u32 = 1 << 26;
+/// Excludes the element text from user pointer text selection and copy.
 pub const LAYOUT_NO_SELECT: u32 = 1 << 27;
 /// Allows a `CONTAINER_ROW` or `CONTAINER_WRAP_STACK` that overflows at preferred widths to hide this element and its
 /// subtree, together with every other optional element that frees row width, before shrinking remaining children or
@@ -182,55 +211,89 @@ pub const FONT_STRIKETHROUGH: u16 = 1 << 14;
 /// the last of them ends with `…` when more text follows. A wrapped text grows to all its lines unless `height` or a
 /// `max_h` bounds it. A text input draws `…` only while it lacks the focus.
 pub const FONT_ELLIPSIS: u16 = 1 << 15;
+/// Default semantic role for generic containers and plain text (`0`).
 pub const ROLE_NONE: u8 = 0;
+/// Clickable action button role (`1`), eligible for keyboard focus and activation.
 pub const ROLE_BUTTON: u8 = 1;
+/// Navigational hyperlink role (`2`), eligible for keyboard focus and activation.
 pub const ROLE_LINK: u8 = 2;
+/// Editable text field role (`3`), paired with `LEAF_TEXT_INPUT`.
 pub const ROLE_TEXT_INPUT: u8 = 3;
+/// Checkable boolean control role (`4`), reporting checked state via `A11Y_TOGGLED`.
 pub const ROLE_CHECKBOX: u8 = 4;
+/// On/off toggle switch role (`5`), reporting active state via `A11Y_TOGGLED`.
 pub const ROLE_SWITCH: u8 = 5;
+/// Tab selector role (`6`), reporting active tab via `A11Y_SELECTED`.
 pub const ROLE_TAB: u8 = 6;
+/// Section heading role (`7`), paired with a heading level `1..=6` in `dir_and_level`.
 pub const ROLE_HEADING: u8 = 7;
+/// Dialog container role (`8`), optionally marked modal via `A11Y_MODAL`.
 pub const ROLE_DIALOG: u8 = 8;
+/// Top-level banner or status strip role (`9`).
 pub const ROLE_BANNER: u8 = 9;
+/// Progress indicator role (`10`).
 pub const ROLE_PROGRESS: u8 = 10;
+/// Graphic or picture role (`11`).
 pub const ROLE_IMAGE: u8 = 11;
+/// Mutually exclusive radio option role (`12`), reporting selection via `A11Y_SELECTED`.
 pub const ROLE_RADIO: u8 = 12;
+/// Container grouping related `ROLE_RADIO` options (`13`).
 pub const ROLE_RADIO_GROUP: u8 = 13;
+/// Continuous or stepped range slider role (`14`).
 pub const ROLE_SLIDER: u8 = 14;
 /// A list of commands in a top layer. `ArrowUp`, `ArrowDown`, `Home`, and `End` move focus across its `ROLE_MENU_ITEM`
 /// elements.
 pub const ROLE_MENU: u8 = 15;
+/// Command item inside a `ROLE_MENU` top layer (`16`).
 pub const ROLE_MENU_ITEM: u8 = 16;
 /// A list of choices in a top layer. `ArrowUp`, `ArrowDown`, `Home`, and `End` move focus across its `ROLE_OPTION`
 /// elements.
 pub const ROLE_LISTBOX: u8 = 17;
 /// An option inside a `ROLE_LISTBOX`, marked with `A11Y_SELECTED` when active.
 pub const ROLE_OPTION: u8 = 18;
+/// Advisory tooltip role (`19`), paired with `PLACEMENT_TOP_LAYER_HOVER`.
 pub const ROLE_TOOLTIP: u8 = 19;
+/// Highest valid `ROLE_*` value accepted by Pass 0.
 pub const MAX_ROLE: u8 = ROLE_TOOLTIP;
+/// Low 2-bit mask extracting text direction (`DIR_*`) from `dir_and_level` of `UiElement`.
 pub const DIR_MASK: u8 = 0b11;
+/// Inherits writing direction from the parent element (`0`).
 pub const DIR_INHERIT: u8 = 0;
+/// Forces left-to-right writing direction (`1`).
 pub const DIR_LTR: u8 = 1;
+/// Forces right-to-left writing direction (`2`).
 pub const DIR_RTL: u8 = 2;
+/// Derives writing direction from the element text content (`3`).
 pub const DIR_AUTO: u8 = 3;
 /// Shift of the three bits of the heading level in `UiElement::dir_and_level`, 0 for none and 1 to 6 for the levels.
 pub const HEADING_LEVEL_SHIFT: u8 = 2;
+/// Bit mask covering the 3-bit heading level (`0..=6`) in `dir_and_level` of `UiElement`.
 pub const HEADING_LEVEL_MASK: u8 = 0b111 << HEADING_LEVEL_SHIFT;
+/// Highest heading level allowed in `dir_and_level` (matches HTML `h1` through `h6`).
 pub const MAX_HEADING_LEVEL: u8 = 6;
 /// The bits 5 to 7 of `UiElement::dir_and_level`, 0 in every element.
 pub const DIR_AND_LEVEL_RESERVED_BITS: u8 = 0b111 << 5;
+/// Marks the control as disabled in accessibility metadata (`1 << 0`).
 pub const A11Y_DISABLED: u16 = 1 << 0;
+/// Marks a checkbox, switch, or toggle button as pressed or checked (`1 << 1`).
 pub const A11Y_TOGGLED: u16 = 1 << 1;
+/// Marks a tab, radio button, or listbox option as selected (`1 << 2`).
 pub const A11Y_SELECTED: u16 = 1 << 2;
+/// Marks a disclosure, dropdown trigger, or collapsible section as expanded (`1 << 3`).
 pub const A11Y_EXPANDED: u16 = 1 << 3;
+/// Marks an input or form control as failing validation (`1 << 4`).
 pub const A11Y_INVALID: u16 = 1 << 4;
+/// Marks a text input as focusable and selectable while blocking edits (`1 << 5`).
 pub const A11Y_READ_ONLY: u16 = 1 << 5;
 /// Masks a single-line text input as a password: renders `•` per character, blocks copy, cut, and IME access, and moves
 /// or selects across the value as one word. Pass 0 rejects this flag on a `LAYOUT_TEXT_WRAP` text input. Other elements
 /// ignore it.
 pub const A11Y_PASSWORD: u16 = 1 << 6;
+/// Marks a top-layer dialog as modal, trapping keyboard focus and blocking underlying interaction (`1 << 7`).
 pub const A11Y_MODAL: u16 = 1 << 7;
+/// Marks a region whose text updates announce dynamically to assistive technology (`1 << 8`).
 pub const A11Y_LIVE: u16 = 1 << 8;
+/// Marks a container or control as busy loading or updating (`1 << 9`).
 pub const A11Y_BUSY: u16 = 1 << 9;
 /// Shows the full text in a Host tooltip whenever `FONT_ELLIPSIS` truncates it with `…`, and shows nothing while the
 /// text fits.
@@ -360,9 +423,11 @@ pub const IMAGE_FIT_FILL: u32 = 2;
 pub const IMAGE_FIT_SCALE_DOWN: u32 = 3;
 /// Draws the picture at its logical size, centered and cut by the box, as the `none` of CSS `object-fit` does.
 pub const IMAGE_FIT_NONE: u32 = 4;
+/// Low 3-bit mask extracting an `IMAGE_FIT_*` mode from word 1 of an `EXT_IMAGE` block.
 pub const IMAGE_FIT_MASK: u32 = 7;
 /// Draws each pixel of the screen from the nearest pixel of the picture, where without it the Host filters between them.
 pub const IMAGE_PIXELATED: u32 = 1 << 3;
+/// Bit shift of the 8-bit `255 - opacity` byte in word 1 of an `EXT_IMAGE` block.
 pub const IMAGE_TRANSPARENCY_SHIFT: u32 = 8;
 /// The bits word 1 of an image block may set.
 pub const IMAGE_MODE_BITS: u32 =
@@ -406,6 +471,7 @@ pub const MAX_CURSOR: u8 = CURSOR_NOT_ALLOWED;
 /// Shift of the `BORDER_*` sides that draw the border of an element in the mask word of an ext record. With no side set the
 /// border draws all four.
 pub const EXT_BORDER_SIDES_SHIFT: u32 = 26;
+/// Four-bit mask selecting drawn `BORDER_*` sides in an ext record mask word.
 pub const EXT_BORDER_SIDES_MASK: u32 = 0xF << EXT_BORDER_SIDES_SHIFT;
 /// Interprets the `x` offset in thousandths of the parent's inner width (overlays and top layers) or the sticky
 /// scroll ancestor's content-box width (sticky elements).
@@ -413,10 +479,13 @@ pub const EXT_OFFSET_X_PERMILLE: u32 = 1 << 30;
 /// Interprets the `y` offset in thousandths of the parent's inner height (overlays and top layers) or the sticky
 /// scroll ancestor's content-box height (sticky elements).
 pub const EXT_OFFSET_Y_PERMILLE: u32 = 1 << 31;
-/// The sides of `EXT_BORDER_SIDES_MASK` and of `GpuPrimitive::border_width_and_sides`, in the order of `UiElement::padding`.
+/// Draws the top border edge (block start, `1 << 0`), matching `padding` order in `UiElement` and `GpuPrimitive`.
 pub const BORDER_TOP: u8 = 1;
+/// Draws the right border edge (inline end in LTR, `1 << 1`).
 pub const BORDER_RIGHT: u8 = 1 << 1;
+/// Draws the bottom border edge (block end, `1 << 2`).
 pub const BORDER_BOTTOM: u8 = 1 << 2;
+/// Draws the left border edge (inline start in LTR, `1 << 3`).
 pub const BORDER_LEFT: u8 = 1 << 3;
 /// Maximum absolute pixel offset allowed in an `EXT_OFFSET` block.
 pub const MAX_OFFSET_PX: i32 = 1 << 29;
@@ -441,17 +510,25 @@ pub const EXT_MASK_BITS: u32 = ((1 << 15) - 1)
     | EXT_OFFSET_Y_PERMILLE;
 /// The words of one paint block of an ext record.
 pub const EXT_PAINT_BLOCK_WORDS: usize = 4;
+/// Word count (`u32`) of an `EXT_SIZING` block in an ext record.
 pub const EXT_SIZING_BLOCK_WORDS: usize = 4;
 /// Bit shift of the 8-bit width grow weight in word 2 of an `EXT_SIZING` block.
 pub const EXT_SIZING_W_WEIGHT_SHIFT: u32 = 16;
 /// Bit shift of the 8-bit height grow weight in word 2 of an `EXT_SIZING` block.
 pub const EXT_SIZING_H_WEIGHT_SHIFT: u32 = 24;
+/// Word count (`u32`) of an `EXT_CQ_LERP` block in an ext record.
 pub const EXT_CQ_LERP_BLOCK_WORDS: usize = 6;
+/// Word count (`u32`) of an `EXT_OFFSET` block in an ext record.
 pub const EXT_OFFSET_BLOCK_WORDS: usize = 2;
+/// Word count (`u32`) of an `EXT_CQ_TRACK` block in an ext record.
 pub const EXT_CQ_TRACK_BLOCK_WORDS: usize = 2;
+/// Word count (`u32`) of an `EXT_VIRTUAL_LIST` block in an ext record.
 pub const EXT_VIRTUAL_LIST_BLOCK_WORDS: usize = 2;
+/// Word count (`u32`) of an `EXT_IMAGE` block in an ext record.
 pub const EXT_IMAGE_BLOCK_WORDS: usize = 4;
+/// Maximum word count (`u32`) of a single ext record when every ext block is present.
 pub const MAX_EXT_RECORD_WORDS: usize = count_ext_record_words(EXT_MASK_BITS);
+/// Byte length of the leading `u32` current-length header preceding a `LEAF_TEXT_INPUT` buffer.
 pub const TEXT_INPUT_HEADER_SIZE: usize = size_of::<u32>();
 
 /// Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`) and the extension (`56..64B`).

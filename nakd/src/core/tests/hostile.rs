@@ -2390,6 +2390,90 @@ pub(super) fn drain_closed_quic(harness: &mut Harness, addrs: &[SocketAddr]) {
     }
 }
 
+#[test]
+fn a_tcp_stream_stopped_in_the_batch_that_opened_it_opens_no_file_and_takes_no_job_slot() {
+    let router = Router::new().query("/feed", |_| Ok(RouteReply::text("feed")));
+    let mut harness = Harness::with_router(ServerLimits::default(), router);
+    harness.dir.write("page.bin", b"page");
+    let mut client = harness.connect_tcp();
+    for path in [b"/page.bin".as_slice(), b"/feed"] {
+        let query = build_request(WIRE_OP_QUERY, b"", path, b"", 0);
+        let (_, is_open) = send_in_one_batch(&mut harness, &mut client, &query, true);
+        assert!(is_open);
+        assert!(harness.core.jobs.pending.is_empty());
+        assert_eq!(harness.core.shared().open_files(), 0);
+        assert_eq!(harness.core.shared().router_jobs(), 0);
+        assert!(harness.core.tcp[&client.id].exchanges.is_empty());
+    }
+    harness.pump_tcp(&mut client);
+    let stream = client
+        .link
+        .mux_mut()
+        .open_stream(
+            build_request(WIRE_OP_QUERY, b"", b"/page.bin", b"", 0),
+            MUX_FILE_INITIAL_CREDIT,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        harness.read_tcp_reply(&mut client, stream),
+        Reply::Bytes(build_unary_ok(b"page"))
+    );
+}
+
+#[test]
+fn a_malformed_head_stopped_in_the_batch_that_opened_it_closes_the_tcp_connection() {
+    let mut harness = Harness::new();
+    let mut client = harness.connect_tcp();
+    let mut query = build_request(WIRE_OP_QUERY, b"", b"/hello.bin", b"", 0);
+    query[offset_of!(RequestHeader, wire_version)] = 9;
+    let (_, is_open) = send_in_one_batch(&mut harness, &mut client, &query, true);
+    assert!(!is_open);
+}
+
+#[test]
+fn a_tcp_query_reset_without_a_stop_in_the_batch_that_opened_it_gets_its_response() {
+    let mut harness = Harness::new();
+    harness.dir.write("page.bin", b"page");
+    let mut client = harness.connect_tcp();
+    let query = build_request(WIRE_OP_QUERY, b"", b"/page.bin", b"", 0);
+    let (stream, is_open) = send_in_one_batch(&mut harness, &mut client, &query, false);
+    assert!(is_open);
+    assert_eq!(
+        harness.read_tcp_reply(&mut client, stream),
+        Reply::Bytes(build_unary_ok(b"page"))
+    );
+}
+
+/// Sends the `HEADERS` of `request`, then its `RESET` and on `stops` its `STOP`, as one run of TLS bytes, so the
+/// server reads every frame in one batch of mux events. Returns the stream and whether the connection stays open.
+fn send_in_one_batch(
+    harness: &mut Harness,
+    client: &mut TcpClient,
+    request: &[u8],
+    stops: bool,
+) -> (u32, bool) {
+    let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+    let mut batch = Vec::new();
+    let stream = client
+        .link
+        .mux_mut()
+        .open_stream(request.to_vec(), MUX_FILE_INITIAL_CREDIT, false)
+        .unwrap();
+    // @INVARIANT The opening leaves the mux first, since a reset of an unsent stream drops it without a frame
+    client.link.write_tls(&mut scratch, &mut batch).unwrap();
+    let mux = client.link.mux_mut();
+    mux.reset_send(stream, ERR_CANCELLED);
+    if stops {
+        mux.stop_recv(stream, ERR_CANCELLED);
+    }
+    client.link.write_tls(&mut scratch, &mut batch).unwrap();
+    let is_open = harness
+        .core
+        .handle_tcp_bytes(client.id, &batch, harness.now);
+    (stream, is_open)
+}
+
 fn connect_raw_tls(
     core: &mut ServerCore,
     addr: SocketAddr,

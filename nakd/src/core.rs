@@ -6,7 +6,7 @@ mod exchange;
 mod gates;
 mod upstream_table;
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::io::{self, ErrorKind, Write};
 use std::mem;
@@ -517,10 +517,31 @@ impl ServerCore {
             if peer.link.is_ready() {
                 peer.handshake_deadline = None;
             }
+            // @SECURITY A stream stopped in the batch that opened it costs the parse of its head and no start, as on
+            // QUIC, where the reset reaches the core before the head
+            let stopped: Option<HashSet<u32>> = events
+                .iter()
+                .any(|event| matches!(event, MuxEvent::Stopped { .. }))
+                .then(|| {
+                    events
+                        .iter()
+                        .filter_map(|event| match event {
+                            MuxEvent::Stopped { stream_id, .. } => Some(*stream_id),
+                            _ => None,
+                        })
+                        .collect()
+                });
             let mut has_violation = false;
             for event in events {
                 if peer
-                    .handle_event(id, event, &self.backends, &mut self.jobs, now)
+                    .handle_event(
+                        id,
+                        event,
+                        stopped.as_ref(),
+                        &self.backends,
+                        &mut self.jobs,
+                        now,
+                    )
                     .is_err()
                 {
                     peer.close();
@@ -2168,13 +2189,16 @@ impl TcpPeer {
         &mut self,
         id: TcpId,
         event: MuxEvent,
+        stopped: Option<&HashSet<u32>>,
         backends: &Backends,
         jobs: &mut JobQueues,
         now: Instant,
     ) -> Result<(), Violation> {
         match event {
             MuxEvent::Headers { stream_id, payload } => {
-                self.exchanges.insert(stream_id, Exchange::new(false));
+                let mut exchange = Exchange::new(false);
+                exchange.is_send_done = stopped.is_some_and(|ids| ids.contains(&stream_id));
+                self.exchanges.insert(stream_id, exchange);
                 self.take(id, stream_id, &payload, backends, jobs, now)?;
             }
             MuxEvent::Data { stream_id, payload } => {

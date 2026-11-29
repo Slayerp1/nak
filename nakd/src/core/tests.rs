@@ -2,10 +2,12 @@ use std::io::Read;
 use std::mem::offset_of;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Instant;
 
 use bytes::{Bytes, BytesMut};
+use mio::{Poll, Token};
 use quinn_proto::{
     ApplicationClose, ClientConfig, Connection, ConnectionError, ConnectionHandle, DatagramEvent,
     Endpoint, EndpointConfig, Event, StreamId,
@@ -35,7 +37,6 @@ const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000
 const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
 const SERVER_NAME: &str = "127.0.0.1";
 const LARGE_IMAGE_CODE_LEN: usize = 1100 * 1024;
-const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
 const FLIGHT1_RESPONSE_SIZE: usize = size_of::<Flight1ResponseHeader>();
 
 #[test]
@@ -996,6 +997,9 @@ struct Harness {
     index     : Vec<u8>,
     now       : Instant,
     hold_jobs : bool,
+    ready     : CompletionSender,
+    ready_rx  : Receiver<Completion>,
+    _poll     : Poll,
 }
 
 impl Harness {
@@ -1044,6 +1048,9 @@ impl Harness {
         let configs =
             ServerConfigs::build(&site, &sizing, Arc::new(SystemClock), Arc::new(router)).unwrap();
         let core = ServerCore::new(site.catalog.clone(), &configs, 0);
+        let poll = Poll::new().unwrap();
+        let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
+        let (ready_tx, ready_rx) = mpsc::channel();
         Self {
             dir,
             _keys: keys,
@@ -1053,6 +1060,9 @@ impl Harness {
             index,
             now: Instant::now(),
             hold_jobs: false,
+            ready: CompletionSender::new(ready_tx, waker),
+            ready_rx,
+            _poll: poll,
         }
     }
 
@@ -1061,17 +1071,20 @@ impl Harness {
             return false;
         }
         let mut ran = false;
-        while let Some(job) = self.core.poll_job() {
-            let completion = match job {
-                Job::Disk(request) => Some(request.execute(&self.configs.static_dir)),
-                Job::Router(job) => job.start().map(|job| job.run(self.now)),
+        loop {
+            let completion = match self.core.poll_job() {
+                Some(Job::Disk(request)) => Some(request.execute(&self.configs.static_dir)),
+                Some(Job::Router(job)) => job.start().map(|job| job.run(self.now, &self.ready)),
+                None => match self.ready_rx.try_recv() {
+                    Ok(completion) => Some(completion),
+                    Err(_) => return ran,
+                },
             };
             if let Some(completion) = completion {
                 self.core.handle_completion(completion, self.now);
             }
             ran = true;
         }
-        ran
     }
 
     fn ask(&mut self, transport: Transport, request: &[u8]) -> Reply {
@@ -1498,3 +1511,4 @@ fn build_unary_ok(body: &[u8]) -> Vec<u8> {
 mod hostile;
 mod memory;
 mod routes;
+mod streams;

@@ -9,9 +9,11 @@ use std::mem;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use mio::Waker;
 use quinn_proto::{
     Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, EcnCodepoint, Endpoint,
     EndpointConfig, Event, FinishError, ReadError, StreamEvent, StreamId, Transmit, VarInt,
@@ -42,13 +44,17 @@ use crate::limits::{
 use crate::router::{LeaseHandle, RouteMatch, Router, RouterJob, RouterStart};
 use crate::startup::{ServerSizing, Site};
 use crate::static_files::{DiskRequest, STATIC_CHUNK_SIZE, StaticDir, StaticReader};
+use crate::stream::StreamFeed;
 
-const RESPONSE_CHUNK_SIZE: usize = 64 * 1024;
+pub(crate) const RESPONSE_CHUNK_SIZE: usize = 64 * 1024;
 const TCP_WRITE_BUDGET: usize = 256 * 1024;
 const MAX_ENDPOINT_REPLIES: usize = 512;
 const TIMER_FLOOR: Duration = Duration::from_millis(1);
 const FLIGHT1_REQUEST_SIZE: usize = size_of::<Flight1RequestHeader>();
 const REQUEST_SIZE: usize = size_of::<RequestHeader>();
+const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
+/// The allocation of `Bytes::from_owner` and the slot that `quinn-proto` or `TcpMux` keeps for each tracked chunk.
+const TRACKED_CHUNK_OVERHEAD: usize = 128;
 const QUIC_CRYPTO_ERROR_START: u64 = 0x0100;
 const QUIC_CRYPTO_ERROR_END: u64 = 0x01FF;
 
@@ -91,6 +97,7 @@ impl ExchangeTarget {
 pub(crate) enum CallOp {
     Query,
     Action,
+    Stream,
 }
 
 #[rustfmt::skip]
@@ -123,6 +130,27 @@ pub(crate) enum Completion {
         outcome: BodyOutcome,
         reply: MemoryGuard,
     },
+    /// The queue of an open stream took bytes after a drain to empty, or lost its writer.
+    StreamReady(ExchangeTarget),
+}
+
+/// The channel of the I/O thread that handed out a job, with the `Waker` of its loop.
+#[derive(Clone)]
+pub(crate) struct CompletionSender {
+    tx: Sender<Completion>,
+    waker: Arc<Waker>,
+}
+
+impl CompletionSender {
+    pub(crate) fn new(tx: Sender<Completion>, waker: Arc<Waker>) -> Self {
+        Self { tx, waker }
+    }
+
+    pub(crate) fn send(&self, completion: Completion) {
+        if self.tx.send(completion).is_ok() {
+            let _ = self.waker.wake();
+        }
+    }
 }
 
 pub(crate) enum BodyOutcome {
@@ -138,6 +166,10 @@ pub(crate) enum BodyOutcome {
         chunk: Bytes,
         next: Option<StaticReader>,
     },
+    Stream {
+        content_type: u16,
+        feed: StreamFeed,
+    },
     Failed(u32),
     Aborted,
 }
@@ -146,7 +178,7 @@ impl BodyOutcome {
     pub(crate) fn chunk_len(&self) -> usize {
         match self {
             Self::Head { chunk, .. } | Self::Chunk { chunk, .. } => chunk.len(),
-            Self::Failed(_) | Self::Aborted => 0,
+            Self::Stream { .. } | Self::Failed(_) | Self::Aborted => 0,
         }
     }
 
@@ -517,13 +549,15 @@ impl ServerCore {
         now: Instant,
     ) -> TcpState {
         let mut hit_budget = false;
+        // The drained parts of a stream that the peer could not take over drop after the peer counts their bytes
+        let mut parts = Vec::new();
         let state = {
             let Some(peer) = self.tcp.get_mut(&id) else {
                 return TcpState::Closed;
             };
             peer.queued_flush = false;
             if !peer.link.is_closing() {
-                peer.refill_responses(id, &mut self.jobs);
+                peer.refill_responses(id, &mut self.jobs, &mut parts);
                 peer.sync_memory();
             }
             let mut budget_left = TCP_WRITE_BUDGET;
@@ -538,7 +572,9 @@ impl ServerCore {
                     }
                     Ok(false) => {
                         peer.sync_memory();
-                        if peer.link.is_closing() || !peer.refill_responses(id, &mut self.jobs) {
+                        if peer.link.is_closing()
+                            || !peer.refill_responses(id, &mut self.jobs, &mut parts)
+                        {
                             break Ok(());
                         }
                         peer.sync_memory();
@@ -583,6 +619,7 @@ impl ServerCore {
                 outcome,
                 reply,
             } => self.finish_body(target, outcome, Some(reply), now),
+            Completion::StreamReady(target) => self.resume_stream(target, now),
         }
     }
 
@@ -731,6 +768,26 @@ impl ServerCore {
                 }
                 self.resume_memory_paused(now);
             }
+        }
+    }
+
+    fn resume_stream(&mut self, target: ExchangeTarget, now: Instant) {
+        match target {
+            ExchangeTarget::Quic {
+                handle,
+                generation,
+                stream_id,
+            } => {
+                let Some(peer) = self.quic.get_mut(&handle) else {
+                    return;
+                };
+                if peer.generation != generation || peer.connection.is_closed() {
+                    return;
+                }
+                peer.write_stream(handle, stream_id, &mut self.jobs, now, false);
+                self.drive_quic_and_resume(handle, now);
+            }
+            ExchangeTarget::Tcp { id, .. } => self.enqueue_tcp(id),
         }
     }
 
@@ -1533,7 +1590,7 @@ impl AsRef<[u8]> for TrackedBytes {
 impl Drop for TrackedBytes {
     fn drop(&mut self) {
         if let Some(memory) = &self.memory {
-            memory.fetch_sub(self.bytes.len(), Ordering::Relaxed);
+            memory.fetch_sub(self.bytes.len() + TRACKED_CHUNK_OVERHEAD, Ordering::Relaxed);
         }
         if let Some(chunks) = &self.unacked_chunks {
             chunks.fetch_sub(1, Ordering::Relaxed);
@@ -1552,7 +1609,7 @@ fn track_bytes(
         return bytes;
     }
     if let Some(counter) = memory {
-        counter.fetch_add(bytes.len(), Ordering::Relaxed);
+        counter.fetch_add(bytes.len() + TRACKED_CHUNK_OVERHEAD, Ordering::Relaxed);
     }
     if let Some(chunks) = unacked_chunks {
         chunks.fetch_add(1, Ordering::Relaxed);
@@ -1850,11 +1907,17 @@ impl QuicPeer {
         now: Instant,
         is_from_writable: bool,
     ) {
+        // The drained parts of a stream that the peer could not take over drop after the peer counts their bytes
+        let mut parts = Vec::new();
         if let Some(exchange) = self.exchanges.get_mut(&id) {
             let mut send = self.connection.send_stream(id);
             // @INVARIANT `quinn-proto 0.11.19` emits `Writable` only after returning `Blocked`, so partial writes
             // loop until `Blocked`
             loop {
+                if let Some(mut part) = exchange.take_stream_chunk() {
+                    self.guard.absorb(&mut part);
+                    parts.push(part);
+                }
                 if exchange.outgoing[0].is_empty()
                     && exchange.outgoing[1].is_empty()
                     && let Some(response) = &mut exchange.response
@@ -1889,7 +1952,7 @@ impl QuicPeer {
                             Err(FinishError::ClosedStream) => exchange.end_send(),
                         }
                     }
-                    break;
+                    continue;
                 }
                 // Track whether `outgoing[1]` (body `DATA`) shrinks on a peer `Writable` grant
                 let body_before = exchange.outgoing[1].len();
@@ -2121,12 +2184,28 @@ impl TcpPeer {
         Ok(())
     }
 
-    fn refill_responses(&mut self, id: TcpId, jobs: &mut JobQueues) -> bool {
+    fn refill_responses(
+        &mut self,
+        id: TcpId,
+        jobs: &mut JobQueues,
+        parts: &mut Vec<MemoryGuard>,
+    ) -> bool {
         let mux = self.link.mux_mut();
         let mut has_queued = false;
         let mut ready_streams = Vec::new();
         for (&stream_id, exchange) in &mut self.exchanges {
-            if let Some(response) = &mut exchange.response {
+            loop {
+                // A stream chunk leaves the queue once the mux holds at most the head of the stream, so a stream without
+                // credit keeps its pushes in its queue, and the drain of the mux runs this refill again
+                if mux.queued_send_len(stream_id) <= RESPONSE_SIZE
+                    && let Some(mut part) = exchange.take_stream_chunk()
+                {
+                    self.guard.absorb(&mut part);
+                    parts.push(part);
+                }
+                let Some(response) = &mut exchange.response else {
+                    break;
+                };
                 if !response.head.is_empty() {
                     mux.send_headers(stream_id, mem::take(&mut response.head).to_vec());
                     has_queued = true;
@@ -2152,6 +2231,9 @@ impl TcpPeer {
                         }
                         break;
                     }
+                }
+                if exchange.response.is_some() {
+                    break;
                 }
             }
             if exchange.response.is_none()
@@ -2186,6 +2268,7 @@ enum BodyFlow {
     InFlight(Option<VarInt>),
     Idle(StaticReader),
     PausedRead(StaticReader),
+    Streaming(StreamFeed),
 }
 
 #[rustfmt::skip]
@@ -2320,6 +2403,12 @@ impl Exchange {
                 self.response = Some(Response::body_chunk(chunk, is_fin));
                 true
             }
+            BodyOutcome::Stream { content_type, feed } => {
+                self.body_flow = BodyFlow::Streaming(feed);
+                let head = Response::header_bytes(OUTCOME_OK, content_type, 0, u32::MAX);
+                self.response = Some(Response::body_head(head, Bytes::new(), false));
+                true
+            }
             BodyOutcome::Failed(code) => {
                 self.body_flow = BodyFlow::None;
                 self.response = Some(Response::gateway_error(code));
@@ -2451,6 +2540,21 @@ impl Exchange {
 
     fn is_done(&self) -> bool {
         self.is_send_done && self.is_recv_done
+    }
+
+    fn take_stream_chunk(&mut self) -> Option<MemoryGuard> {
+        if self.response.is_some() || self.is_send_done {
+            return None;
+        }
+        let BodyFlow::Streaming(feed) = &self.body_flow else {
+            return None;
+        };
+        let chunk = feed.take_chunk()?;
+        if chunk.is_last {
+            self.body_flow = BodyFlow::None;
+        }
+        self.response = Some(Response::body_chunk(chunk.bytes, chunk.is_last));
+        Some(chunk.memory)
     }
 
     /// Grows the body of an upload with the bytes that arrive, so a head that claims `16 MB` holds `0 B` until bytes
@@ -2666,7 +2770,7 @@ enum Op<'a> {
     FetchSym { slug: &'a [u8] },
     Query(Call<'a>),
     Action(Call<'a>),
-    Stream,
+    Stream(Call<'a>),
     InvalidMeta,
 }
 
@@ -2744,7 +2848,7 @@ fn parse_request(
             } else if wire_op == WIRE_OP_ACTION {
                 Op::Action(call)
             } else {
-                Op::Stream
+                Op::Stream(call)
             }
         }
     };
@@ -2796,9 +2900,10 @@ fn answer(op: &Op<'_>, backends: &Backends) -> Answer {
             Some(table) => Answer::Immediate(Response::unary(CONTENT_UTF8, table)),
             None => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
         },
-        Op::Query(call) | Op::Action(call) => {
+        Op::Query(call) | Op::Action(call) | Op::Stream(call) => {
             let op = match op {
                 Op::Action(_) => CallOp::Action,
+                Op::Stream(_) => CallOp::Stream,
                 _ => CallOp::Query,
             };
             let build_head = |meta: &[u8]| RequestHead {
@@ -2817,7 +2922,6 @@ fn answer(op: &Op<'_>, backends: &Backends) -> Answer {
                 None => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
             }
         }
-        Op::Stream => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
         Op::InvalidMeta => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_INVALID_ARG)),
     }
 }

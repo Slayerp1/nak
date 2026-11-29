@@ -1032,6 +1032,31 @@ impl MemoryGuard {
             waiting: 0,
         }
     }
+
+    pub(crate) fn len(&self) -> usize {
+        self.bytes
+    }
+
+    pub(crate) fn passes_gates(&self) -> bool {
+        self.shared
+            .read_memory_gates(self.ip_counters.as_ref(), 0, Ordering::SeqCst)
+    }
+
+    pub(crate) fn grow(&mut self, len: usize) {
+        self.shared.add_memory(len, self.ip_counters.as_ref());
+        self.bytes += len;
+    }
+
+    /// Moves `len` of the counted bytes into a new guard on the same scopes, so the counters stay put.
+    pub(crate) fn split_off(&mut self, len: usize) -> Self {
+        self.bytes -= len;
+        Self {
+            shared: self.shared.clone(),
+            ip_counters: self.ip_counters.clone(),
+            bytes: len,
+            waiting: 0,
+        }
+    }
 }
 
 impl Drop for MemoryGuard {

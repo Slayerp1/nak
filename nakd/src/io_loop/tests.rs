@@ -1,12 +1,14 @@
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::mpsc;
 
 use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
 
 use nak_abi::wire::{
-    MUX_FILE_INITIAL_CREDIT, OUTCOME_GATEWAY_ERROR, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
-    WIRE_OP_ACTION, WIRE_OP_LIST_APPS, WIRE_OP_QUERY,
+    CONTENT_BYTES, MUX_FILE_INITIAL_CREDIT, OUTCOME_GATEWAY_ERROR, ResponseHeader,
+    TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_ACTION, WIRE_OP_LIST_APPS, WIRE_OP_QUERY,
+    WIRE_OP_STREAM,
 };
 use nak_transport::{
     Clock, IDLE_TIMEOUT, MuxEvent, TLS_MUX_SCRATCH_SIZE, TlsMux, build_client_tls_config,
@@ -297,6 +299,36 @@ fn a_handler_that_panics_on_a_router_thread_answers_and_leaves_the_thread_servin
     );
 }
 
+#[test]
+fn a_hub_thread_pushes_into_an_open_stream_of_a_real_server_and_its_dropped_writer_ends_the_stream()
+{
+    let dir = TempDir::create("router-stream");
+    dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
+    let keys = TempDir::create("router-stream-keys");
+    let (hub_tx, hub_rx) = mpsc::channel();
+    let router =
+        Router::new()
+            .router_workers(1)
+            .stream("/room", CONTENT_BYTES, move |_, writer| {
+                let _ = hub_tx.send(writer);
+                Ok(())
+            });
+    let server = start_server(&dir, &keys, router);
+    let mut client = RealClient::connect(server.port());
+    let stream = client.open(build_request(WIRE_OP_STREAM, b"", b"/room", b"", 0));
+    let head = client.read_reply(stream, size_of::<ResponseHeader>());
+    assert_eq!(
+        ResponseHeader::from_le_bytes(head[..].try_into().unwrap()).body_len_hint,
+        u32::MAX
+    );
+
+    let writer = hub_rx.recv().unwrap();
+    assert_eq!(writer.try_send_chunk(&b"ab"[..]), Ok(()));
+    assert_eq!(writer.try_send_msg(&b"c"[..]), Ok(()));
+    drop(writer);
+    assert_eq!(client.read_reply(stream, usize::MAX), b"ab   c");
+}
+
 fn start_server(dir: &TempDir, keys: &TempDir, router: Router) -> Server {
     let options = ServeOptions {
         target: dir.path().to_owned(),
@@ -345,6 +377,11 @@ impl RealClient {
     }
 
     fn ask(&mut self, request: Vec<u8>) -> Vec<u8> {
+        let stream = self.open(request);
+        self.read_reply(stream, usize::MAX)
+    }
+
+    fn open(&mut self, request: Vec<u8>) -> u32 {
         let stream = self
             .link
             .mux_mut()
@@ -353,9 +390,13 @@ impl RealClient {
         self.link
             .write_tls(&mut self.scratch, &mut self.socket)
             .unwrap();
+        stream
+    }
+
+    fn read_reply(&mut self, stream: u32, len: usize) -> Vec<u8> {
         let mut rx_buf = [0u8; 32 * 1024];
         let mut received = Vec::new();
-        loop {
+        while received.len() < len {
             if self.link.mux().has_pending_write() || self.link.has_unsent() {
                 self.link
                     .write_tls(&mut self.scratch, &mut self.socket)
@@ -386,6 +427,7 @@ impl RealClient {
                 }
             }
         }
+        received
     }
 }
 

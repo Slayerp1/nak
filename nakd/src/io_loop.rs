@@ -8,7 +8,7 @@ use std::io::{self, ErrorKind, Read};
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ use nak_transport::{
     event_runs_write, rearm_writable,
 };
 
-use crate::core::{Completion, Job, ServerConfigs, ServerCore, TcpId, TcpState};
+use crate::core::{Completion, CompletionSender, Job, ServerConfigs, ServerCore, TcpId, TcpState};
 use crate::limits::SharedLimits;
 use crate::os::raise_open_file_limit;
 use crate::router::{Router, RouterJob, install_panic_hook};
@@ -190,8 +190,7 @@ impl Drop for Server {
 
 struct PoolJob<J> {
     job: J,
-    reply_tx: Sender<Completion>,
-    waker: Arc<Waker>,
+    reply: CompletionSender,
 }
 
 struct PoolQueue<J> {
@@ -208,7 +207,7 @@ impl<J: Send + 'static> WorkerPool<J> {
     fn start(
         name: &str,
         count: usize,
-        run_job: impl Fn(J) -> Option<Completion> + Send + Sync + 'static,
+        run_job: impl Fn(J, &CompletionSender) -> Option<Completion> + Send + Sync + 'static,
     ) -> Result<Arc<Self>, String> {
         let queue = Arc::new((
             Mutex::new(PoolQueue {
@@ -307,10 +306,9 @@ struct TcpLink {
 #[rustfmt::skip]
 struct IoLoop {
     poll                : Poll,
-    waker               : Arc<Waker>,
     disk_pool           : Arc<WorkerPool<DiskRequest>>,
     router_pool         : Arc<WorkerPool<RouterJob>>,
-    completion_tx       : Sender<Completion>,
+    completions         : CompletionSender,
     completion_rx       : Receiver<Completion>,
     udp                 : Vec<UdpPort>,
     udp_queued          : Vec<bool>,
@@ -363,10 +361,9 @@ impl IoLoop {
         let listener_count = listeners.len();
         Ok(Self {
             poll,
-            waker,
             disk_pool,
             router_pool,
-            completion_tx,
+            completions: CompletionSender::new(completion_tx, waker),
             completion_rx,
             udp,
             udp_queued: vec![false; udp_count],
@@ -454,13 +451,11 @@ impl IoLoop {
             match job {
                 Job::Disk(request) => self.disk_pool.submit(PoolJob {
                     job: request,
-                    reply_tx: self.completion_tx.clone(),
-                    waker: self.waker.clone(),
+                    reply: self.completions.clone(),
                 }),
                 Job::Router(job) => self.router_pool.submit(PoolJob {
                     job,
-                    reply_tx: self.completion_tx.clone(),
-                    waker: self.waker.clone(),
+                    reply: self.completions.clone(),
                 }),
             }
         }
@@ -748,20 +743,20 @@ fn start_disk_pool(
     static_dir: Arc<StaticDir>,
     count: usize,
 ) -> Result<Arc<WorkerPool<DiskRequest>>, String> {
-    WorkerPool::start("disk", count, move |request: DiskRequest| {
+    WorkerPool::start("disk", count, move |request: DiskRequest, _| {
         Some(request.execute(&static_dir))
     })
 }
 
 fn start_router_pool(count: usize) -> Result<Arc<WorkerPool<RouterJob>>, String> {
-    WorkerPool::start("router", count, |job: RouterJob| {
-        job.start().map(|job| job.run(Instant::now()))
+    WorkerPool::start("router", count, |job: RouterJob, ready| {
+        job.start().map(|job| job.run(Instant::now(), ready))
     })
 }
 
 fn run_pool_worker<J>(
     queue: &(Mutex<PoolQueue<J>>, Condvar),
-    run_job: &impl Fn(J) -> Option<Completion>,
+    run_job: &impl Fn(J, &CompletionSender) -> Option<Completion>,
 ) {
     let (lock, cvar) = queue;
     loop {
@@ -776,10 +771,9 @@ fn run_pool_worker<J>(
             guard.jobs.pop_front()
         };
         if let Some(job) = job
-            && let Some(completion) = run_job(job.job)
-            && job.reply_tx.send(completion).is_ok()
+            && let Some(completion) = run_job(job.job, &job.reply)
         {
-            let _ = job.waker.wake();
+            job.reply.send(completion);
         }
     }
 }

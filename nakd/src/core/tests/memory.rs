@@ -315,7 +315,7 @@ fn a_reply_is_counted_before_the_reservation_of_its_request_goes() {
     };
     let before = harness.core.shared().memory_used();
     assert!(before >= body.len(), "{before}");
-    let completion = job.start().unwrap().run(harness.now);
+    let completion = job.start().unwrap().run(harness.now, &harness.ready);
     let reply_len = 2 * body.len();
     let after = harness.core.shared().memory_used();
     assert!(
@@ -357,7 +357,7 @@ fn a_router_reply_passes_to_its_peer_without_a_second_count_on_the_share_of_its_
     let Some(Job::Router(job)) = harness.core.poll_job() else {
         panic!("the query is a router job");
     };
-    let completion = job.start().unwrap().run(harness.now);
+    let completion = job.start().unwrap().run(harness.now, &harness.ready);
 
     // A full share on another IP arms the wake that a release crossing the share of the client would fire
     let mut full_ip = harness
@@ -718,7 +718,7 @@ fn build_shared_with_polls(limits: ServerLimits) -> (Vec<Poll>, Arc<SharedLimits
     (polls, shared)
 }
 
-fn has_woken(poll: &mut Poll) -> bool {
+pub(super) fn has_woken(poll: &mut Poll) -> bool {
     let mut events = Events::with_capacity(4);
     poll.poll(&mut events, Some(Duration::ZERO)).unwrap();
     !events.is_empty()

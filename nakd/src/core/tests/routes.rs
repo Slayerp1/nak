@@ -658,9 +658,9 @@ fn a_reply_that_fills_the_cap_between_the_gate_and_the_pop_answers_busy_without_
     else {
         panic!("both queries pass their gate as router jobs");
     };
-    let big_done = big.start().unwrap().run(harness.now);
+    let big_done = big.start().unwrap().run(harness.now, &harness.ready);
     assert!(harness.core.shared().is_over_memory_cap());
-    let small_done = small_job.start().unwrap().run(harness.now);
+    let small_done = small_job.start().unwrap().run(harness.now, &harness.ready);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     harness.core.handle_completion(big_done, harness.now);
     harness.core.handle_completion(small_done, harness.now);
@@ -736,7 +736,7 @@ fn a_stop_cancels_a_queued_job_and_frees_its_slot_at_once_and_waits_for_a_runnin
             .exchanges
             .contains_key(&running)
     );
-    let completion = started.run(harness.now);
+    let completion = started.run(harness.now, &harness.ready);
     harness.core.handle_completion(completion, harness.now);
     harness.pump_quic(&mut client);
     assert!(

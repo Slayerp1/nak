@@ -21,8 +21,9 @@ use nak_abi::wire::{
 };
 
 use crate::catalog::Catalog;
-use crate::core::{BodyOutcome, CallOp, Completion, ExchangeTarget, RequestHead};
+use crate::core::{BodyOutcome, CallOp, Completion, CompletionSender, ExchangeTarget, RequestHead};
 use crate::limits::{MemoryGuard, RouterJobSlot};
+use crate::stream::{StreamWriter, open_stream};
 
 const MIN_ROUTER_WORKERS: usize = 2;
 const MAX_ROUTER_WORKERS: usize = 16;
@@ -39,13 +40,15 @@ thread_local! {
 static PANIC_HOOK: Once = Once::new();
 
 type Handler = dyn Fn(&Request) -> Result<Reply, AppError> + Send + Sync;
+type StreamHandler = dyn Fn(&Request, StreamWriter) -> Result<(), AppError> + Send + Sync;
 
 /// The routes of an app served by `nakd`, passed to `nakd::run`. `Router::new()` holds the routes of the root app, and
 /// `.app(slug, router)` mounts the routes of the app `slug`. A `Router` without routes serves the folder as `nakd` does.
 ///
 /// A route pattern holds static segments, named segments that start with a colon and a last rest segment that starts
 /// with `*`. A path matches the static segments first, then the named ones, then the rest segment, and `/` holds zero
-/// segments. A `QUERY` without a matching route reads a static file, and an `ACTION` without one answers `NotFound`.
+/// segments. A `QUERY` without a matching route reads a static file, and an `ACTION` or a `STREAM` without one answers
+/// `NotFound`.
 #[derive(Default)]
 pub struct Router {
     routes: Vec<Route>,
@@ -66,7 +69,11 @@ impl Router {
         pattern: &str,
         handler: impl Fn(&Request) -> Result<Reply, AppError> + Send + Sync + 'static,
     ) -> Self {
-        self.add_route(CallOp::Query, pattern, Arc::new(handler))
+        self.add_route(
+            CallOp::Query,
+            pattern,
+            RouteHandler::Unary(Arc::new(handler)),
+        )
     }
 
     /// Adds an `ACTION` route. Its handler starts once the last byte of the request body has arrived.
@@ -75,7 +82,26 @@ impl Router {
         pattern: &str,
         handler: impl Fn(&Request) -> Result<Reply, AppError> + Send + Sync + 'static,
     ) -> Self {
-        self.add_route(CallOp::Action, pattern, Arc::new(handler))
+        self.add_route(
+            CallOp::Action,
+            pattern,
+            RouteHandler::Unary(Arc::new(handler)),
+        )
+    }
+
+    /// Adds a `STREAM` route that answers with `content_type`. Its handler gets the `StreamWriter` of the stream, and
+    /// the stream opens with what was pushed once the handler returns `Ok`. An `Err` answers the error and drops them.
+    pub fn stream(
+        self,
+        pattern: &str,
+        content_type: u16,
+        handler: impl Fn(&Request, StreamWriter) -> Result<(), AppError> + Send + Sync + 'static,
+    ) -> Self {
+        let handler = RouteHandler::Stream {
+            content_type,
+            handler: Arc::new(handler),
+        };
+        self.add_route(CallOp::Stream, pattern, handler)
     }
 
     /// Mounts the routes of the app `slug`, whose `.nak` sits in the served folder.
@@ -175,7 +201,7 @@ impl Router {
             .map(|(_, found)| found)
     }
 
-    fn add_route(mut self, op: CallOp, pattern: &str, handler: Arc<Handler>) -> Self {
+    fn add_route(mut self, op: CallOp, pattern: &str, handler: RouteHandler) -> Self {
         match parse_pattern(pattern) {
             Ok(segments) => self.routes.push(Route {
                 op,
@@ -332,7 +358,7 @@ impl AppError {
 }
 
 pub(crate) struct RouteMatch {
-    handler: Arc<Handler>,
+    handler: RouteHandler,
     params: Vec<ParamSpan>,
 }
 
@@ -376,7 +402,7 @@ impl RouterStart {
 pub(crate) struct RouterJob {
     target  : ExchangeTarget,
     lease   : Arc<JobLease>,
-    handler : Arc<Handler>,
+    handler : RouteHandler,
     request : Request,
     guard   : MemoryGuard,
     _slot   : RouterJobSlot,
@@ -397,19 +423,34 @@ pub(crate) struct StartedJob(RouterJob);
 
 impl StartedJob {
     /// Runs the handler unless memory arrived since the job passed its gate. The reply is counted before the memory of
-    /// its request and its job slot go.
-    pub(crate) fn run(self, now: Instant) -> Completion {
-        let Self(job) = self;
-        let outcome = if job.guard.passes_gates_again() {
-            match run_handler(&*job.handler, &job.request) {
-                Ok(result) => build_outcome(result, job.request.is_0rtt()),
-                Err(text) => {
-                    job.guard.shared().record_handler_panic(text, now);
-                    BodyOutcome::Failed(TRANSPORT_ERR_UPSTREAM_UNAVAILABLE)
-                }
-            }
-        } else {
+    /// its request and its job slot go. The writer of a stream sends its `StreamReady` through `ready`.
+    pub(crate) fn run(self, now: Instant, ready: &CompletionSender) -> Completion {
+        let Self(mut job) = self;
+        let outcome = if !job.guard.passes_gates_again() {
             BodyOutcome::Failed(TRANSPORT_ERR_BUSY)
+        } else {
+            let ran = match &job.handler {
+                RouteHandler::Unary(handler) => run_handler(|| handler(&job.request))
+                    .map(|result| build_outcome(result, job.request.is_0rtt())),
+                RouteHandler::Stream {
+                    content_type,
+                    handler,
+                } => {
+                    let (writer, feed) =
+                        open_stream(job.guard.split_off(0), job.target, ready.clone());
+                    run_handler(|| handler(&job.request, writer)).map(|result| match result {
+                        Ok(()) => BodyOutcome::Stream {
+                            content_type: *content_type,
+                            feed,
+                        },
+                        Err(error) => build_outcome(Err(error), false),
+                    })
+                }
+            };
+            ran.unwrap_or_else(|text| {
+                job.guard.shared().record_handler_panic(text, now);
+                BodyOutcome::Failed(TRANSPORT_ERR_UPSTREAM_UNAVAILABLE)
+            })
         };
         let reply = job.guard.charge_reply(outcome.chunk_len());
         let target = job.target;
@@ -472,7 +513,7 @@ impl JobLease {
 struct Route {
     op: CallOp,
     segments: Vec<Segment>,
-    handler: Arc<Handler>,
+    handler: RouteHandler,
 }
 
 impl Route {
@@ -521,6 +562,15 @@ impl Route {
             params,
         }
     }
+}
+
+#[derive(Clone)]
+enum RouteHandler {
+    Unary(Arc<Handler>),
+    Stream {
+        content_type: u16,
+        handler: Arc<StreamHandler>,
+    },
 }
 
 enum Segment {
@@ -602,9 +652,9 @@ fn decode_component(raw: &str) -> Cow<'_, str> {
     Cow::Owned(String::from_utf8_lossy(decoded).into_owned())
 }
 
-fn run_handler(handler: &Handler, request: &Request) -> Result<Result<Reply, AppError>, String> {
+fn run_handler<T>(call: impl FnOnce() -> T) -> Result<T, String> {
     RUNS_HANDLER.set(true);
-    let result = panic::catch_unwind(AssertUnwindSafe(|| handler(request)));
+    let result = panic::catch_unwind(AssertUnwindSafe(call));
     RUNS_HANDLER.set(false);
     result.map_err(|_| {
         HANDLER_PANIC

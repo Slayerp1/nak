@@ -11,6 +11,7 @@ mod os;
 mod router;
 mod startup;
 mod static_files;
+mod stream;
 
 #[cfg(test)]
 mod test_support;
@@ -23,3 +24,4 @@ pub use startup::{
     DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_IP, DEFAULT_MAX_HANDSHAKES_PER_IP,
     DEFAULT_MAX_MEMORY_MIB, KeyFiles, ServeOptions, ServerLimits, Site,
 };
+pub use stream::{SendError, StreamWriter};

@@ -16,18 +16,22 @@ use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
 
 use nak_abi::wire::{
-    FLIGHT1_NAK_FOLLOWS, MAX_ROUTE_LEN, MAX_SQE_META_LEN, MUX_FILE_INITIAL_CREDIT,
-    MUX_INITIAL_REQ_CONN_CREDIT, MUX_MAX_RESP_STREAM_CREDIT, OUTCOME_GATEWAY_ERROR, WIRE_OP_ACTION,
-    WIRE_OP_QUERY,
+    CONTENT_BYTES, CONTENT_UTF8, FLIGHT1_NAK_FOLLOWS, Flight1ResponseHeader,
+    MAX_REQUEST_HEADERS_BYTES, MAX_ROUTE_LEN, MAX_SQE_META_LEN, MUX_FILE_INITIAL_CREDIT,
+    MUX_INITIAL_REQ_CONN_CREDIT, MUX_MAX_RESP_STREAM_CREDIT, OUTCOME_GATEWAY_ERROR, REQ_FLAG_0RTT,
+    RequestHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND,
+    WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_QUERY,
 };
 use nak_transport::{
     IDLE_TIMEOUT, MuxEvent, SystemClock, build_client_quic_config, build_client_tls_config,
 };
 
+use super::exchange::{FLIGHT1_REQUEST_SIZE, REQUEST_SIZE};
 use super::*;
-use crate::limits::CounterSnapshot;
+use crate::limits::{CounterSnapshot, SocketAcquire, UpstreamSlot};
 use crate::router::install_panic_hook;
 use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
+use crate::static_files::STATIC_CHUNK_SIZE;
 use crate::test_support::{
     PUBLISHER_KEY, TempDir, build_image, build_large_image, build_open, build_request,
     build_symbols, build_test_sizing, mark_early,

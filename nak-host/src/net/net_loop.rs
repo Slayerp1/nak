@@ -26,8 +26,8 @@ use super::{
 };
 use nak_transport::{
     Clock, ConnectRacer, RacerAction, SystemClock, TLS_MUX_SCRATCH_SIZE, TlsMux, Transport,
-    UDP_RECV_BUFFER_SIZE, UdpPort, build_client_quic_config, build_client_tls_config,
-    event_runs_read, event_runs_write,
+    UDP_RECV_BUFFER_SIZE, UdpPort, UdpRecvOutcome, build_client_quic_config,
+    build_client_tls_config, event_runs_read, event_runs_write,
 };
 
 const WAKER: Token = Token(0);
@@ -38,6 +38,11 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const UDP_RETRY_PAUSE: Duration = Duration::from_millis(100);
 const MAX_CACHED_ORIGINS: usize = 64;
 const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
+const UDP_RECV_BATCH_BUDGET: usize = 64;
+const TURN_BUDGET: TurnBudget = TurnBudget {
+    tcp_bytes: TCP_READ_BUFFER_SIZE,
+    udp_batches: UDP_RECV_BATCH_BUDGET,
+};
 const MICROS_PER_SEC: f64 = 1e6;
 
 pub(super) enum Command {
@@ -71,6 +76,8 @@ pub(super) struct NetLoop {
     closing          : Vec<QuicConn>,
     next_token       : usize,
     buffers          : Buffers,
+    ready_reads      : VecDeque<Token>,
+    ready_udp        : VecDeque<usize>,
 }
 
 impl NetLoop {
@@ -104,6 +111,8 @@ impl NetLoop {
                 tcp_read: vec![0; TCP_READ_BUFFER_SIZE],
                 scratch: vec![0; TLS_MUX_SCRATCH_SIZE],
             },
+            ready_reads: VecDeque::new(),
+            ready_udp: VecDeque::new(),
         })
     }
 
@@ -115,9 +124,12 @@ impl NetLoop {
         let mut events = Events::with_capacity(EVENT_CAPACITY);
         loop {
             let now = Instant::now();
-            let timeout = self
-                .find_next_deadline()
-                .map(|at| at.saturating_duration_since(now));
+            let timeout = if self.has_ready_reads() {
+                Some(Duration::ZERO)
+            } else {
+                self.find_next_deadline()
+                    .map(|at| at.saturating_duration_since(now))
+            };
             if let Err(error) = self.poll.poll(&mut events, timeout)
                 && error.kind() != ErrorKind::Interrupted
             {
@@ -125,37 +137,47 @@ impl NetLoop {
                 self.shut_down(&LoadError::Io(format!("network poll failed: {error}")));
                 return;
             }
-            let now = Instant::now();
-            if self.udp_paused_until.is_some_and(|at| now >= at) {
-                self.udp_paused_until = None;
-                for family in 0..self.udp.len() {
-                    self.receive(family, now);
-                    if self.udp_paused_until.is_some() {
-                        break;
-                    }
-                }
-            }
-            for event in events.iter() {
-                let runs_read = event_runs_read(event);
-                let runs_write = event_runs_write(event);
-                match event.token() {
-                    WAKER => {}
-                    token if UDP_TOKENS.contains(&token) => {
-                        self.serve_udp(token.0 - UDP_TOKENS[0].0, runs_read, runs_write, now);
-                    }
-                    token => self.serve_tcp(token, runs_read, runs_write, now),
-                }
-            }
-            if !self.take_commands(now) {
+            if !self.run_turn(&events, Instant::now(), TURN_BUDGET) {
                 return;
             }
-            self.take_lookups(now);
-            self.handle_timeouts(now);
-            let mut origins = mem::take(&mut self.origins);
-            origins.retain(|key, origin| self.step_origin(key, origin, now));
-            self.origins = origins;
-            self.flush(now);
         }
+    }
+
+    /// One turn reads at most `budget` from each socket that holds bytes. A socket still readable after its budget waits
+    /// in a ready list for the next turn, since `mio` reports it once, so the commands, the timeouts and the expiry of
+    /// loads run between turns whatever a peer sends. Returns `false` on `Stop`.
+    fn run_turn(&mut self, events: &Events, now: Instant, budget: TurnBudget) -> bool {
+        if self.udp_paused_until.is_some_and(|at| now >= at) {
+            self.udp_paused_until = None;
+            for family in 0..self.udp.len() {
+                if self.udp[family].is_some() {
+                    self.enqueue_udp(family);
+                }
+            }
+        }
+        for event in events.iter() {
+            let runs_read = event_runs_read(event);
+            let runs_write = event_runs_write(event);
+            match event.token() {
+                WAKER => {}
+                token if UDP_TOKENS.contains(&token) => {
+                    self.serve_udp(token.0 - UDP_TOKENS[0].0, runs_read, runs_write);
+                }
+                token => self.serve_tcp(token, runs_read, runs_write),
+            }
+        }
+        self.drain_udp(now, budget.udp_batches);
+        self.drain_reads(now, budget.tcp_bytes);
+        if !self.take_commands(now) {
+            return false;
+        }
+        self.take_lookups(now);
+        self.handle_timeouts(now);
+        let mut origins = mem::take(&mut self.origins);
+        origins.retain(|key, origin| self.step_origin(key, origin, now));
+        self.origins = origins;
+        self.flush(now);
+        true
     }
 
     fn take_commands(&mut self, now: Instant) -> bool {
@@ -425,30 +447,53 @@ impl NetLoop {
         Ok(Conn::new(Link::Tcp(Box::new(tcp)), now))
     }
 
-    fn serve_udp(&mut self, family: usize, runs_read: bool, runs_write: bool, now: Instant) {
-        if runs_read && self.udp_paused_until.is_none() {
-            self.receive(family, now);
+    fn serve_udp(&mut self, family: usize, runs_read: bool, runs_write: bool) {
+        if runs_read {
+            self.enqueue_udp(family);
         }
         if runs_write && let Some(udp) = &mut self.udp[family] {
             udp.port.flush_blocked();
         }
     }
 
-    fn receive(&mut self, family: usize, now: Instant) {
+    fn enqueue_udp(&mut self, family: usize) {
+        if !self.ready_udp.contains(&family) {
+            self.ready_udp.push_back(family);
+        }
+    }
+
+    fn drain_udp(&mut self, now: Instant, batches: usize) {
+        if self.udp_paused_until.is_some() {
+            return;
+        }
+        for _ in 0..self.ready_udp.len() {
+            let Some(family) = self.ready_udp.pop_front() else {
+                break;
+            };
+            match self.receive(family, now, batches) {
+                UdpRecvOutcome::Drained => {}
+                UdpRecvOutcome::BudgetReached => self.ready_udp.push_back(family),
+                UdpRecvOutcome::Failed => {
+                    self.udp_paused_until = Some(now + UDP_RETRY_PAUSE);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn receive(&mut self, family: usize, now: Instant, batches: usize) -> UdpRecvOutcome {
         let Self {
             udp,
-            udp_paused_until,
             origins,
             closing,
             buffers,
             ..
         } = self;
         let Some(udp) = &mut udp[family] else {
-            return;
+            return UdpRecvOutcome::Drained;
         };
-        let drained = udp
-            .port
-            .receive(&mut buffers.recv, |addr, dst_ip, ecn, datagram| {
+        udp.port
+            .receive_bounded(&mut buffers.recv, batches, |addr, dst_ip, ecn, datagram| {
                 let event = udp
                     .endpoint
                     .handle(now, addr, dst_ip, ecn, datagram, &mut Vec::new());
@@ -464,30 +509,42 @@ impl NetLoop {
                 {
                     conn.connection.handle_event(event);
                 }
-            });
-        if !drained {
-            *udp_paused_until = Some(now + UDP_RETRY_PAUSE);
+            })
+    }
+
+    fn serve_tcp(&mut self, token: Token, runs_read: bool, runs_write: bool) {
+        if runs_write {
+            let Self {
+                origins, buffers, ..
+            } = self;
+            if let Some(conn) = find_tcp(origins, token) {
+                conn.serve_write(&mut buffers.scratch);
+            }
+        }
+        if runs_read && !self.ready_reads.contains(&token) {
+            self.ready_reads.push_back(token);
         }
     }
 
-    fn serve_tcp(&mut self, token: Token, runs_read: bool, runs_write: bool, now: Instant) {
-        let Self {
-            origins, buffers, ..
-        } = self;
-        let conn = origins
-            .values_mut()
-            .flat_map(|origin| origin.phase.conns_mut())
-            .filter_map(Conn::tcp_mut)
-            .find(|conn| conn.token == token);
-        if let Some(conn) = conn {
-            conn.serve(
-                runs_read,
-                runs_write,
-                &mut buffers.tcp_read,
-                &mut buffers.scratch,
-                now,
-            );
+    fn drain_reads(&mut self, now: Instant, budget: usize) {
+        for _ in 0..self.ready_reads.len() {
+            let Some(token) = self.ready_reads.pop_front() else {
+                break;
+            };
+            let Self {
+                origins, buffers, ..
+            } = self;
+            let has_more = find_tcp(origins, token)
+                .is_some_and(|conn| conn.read_socket(&mut buffers.tcp_read, now, budget));
+            if has_more {
+                self.ready_reads.push_back(token);
+            }
         }
+    }
+
+    fn has_ready_reads(&self) -> bool {
+        !self.ready_reads.is_empty()
+            || (!self.ready_udp.is_empty() && self.udp_paused_until.is_none())
     }
 
     fn handle_timeouts(&mut self, now: Instant) {
@@ -921,6 +978,14 @@ fn decide_after_lost(
     )
 }
 
+fn find_tcp(origins: &mut HashMap<OriginKey, Origin>, token: Token) -> Option<&mut TcpConn> {
+    origins
+        .values_mut()
+        .flat_map(|origin| origin.phase.conns_mut())
+        .filter_map(Conn::tcp_mut)
+        .find(|conn| conn.token == token)
+}
+
 fn format_server_name(host: &Host) -> String {
     match host {
         Host::Name(name) => name.clone(),
@@ -956,6 +1021,13 @@ struct Buffers {
     send: Vec<u8>,
     tcp_read: Vec<u8>,
     scratch: Vec<u8>,
+}
+
+/// The most that one turn reads from one socket.
+#[derive(Copy, Clone)]
+struct TurnBudget {
+    tcp_bytes: usize,
+    udp_batches: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]

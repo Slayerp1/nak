@@ -358,21 +358,49 @@ impl TcpConn {
         }
     }
 
-    pub(super) fn serve(
-        &mut self,
-        runs_read: bool,
-        runs_write: bool,
-        buffer: &mut [u8],
-        scratch: &mut [u8],
-        now: Instant,
-    ) {
-        if runs_write {
-            self.check_connect();
-            self.flush(scratch);
+    pub(super) fn serve_write(&mut self, scratch: &mut [u8]) {
+        self.check_connect();
+        self.flush(scratch);
+    }
+
+    /// Reads at most `budget` bytes and returns `true` when the budget stopped the read before `WouldBlock`, so the
+    /// socket still holds bytes that a later turn reads.
+    pub(super) fn read_socket(&mut self, buffer: &mut [u8], now: Instant, budget: usize) -> bool {
+        if !self.is_connected || self.failure.is_some() {
+            return false;
         }
-        if runs_read {
-            self.read_socket(buffer, now);
+        let mut total_read = 0;
+        while total_read < budget {
+            let room = (budget - total_read).min(buffer.len());
+            let len = match self.socket.read(&mut buffer[..room]) {
+                Ok(0) => {
+                    self.fail(AttemptError::Connect(
+                        "server closed the connection".to_owned(),
+                    ));
+                    return false;
+                }
+                Ok(len) => len,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return false,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    self.fail(AttemptError::Connect(error.to_string()));
+                    return false;
+                }
+            };
+            total_read += len;
+            let was_ready = self.link.is_ready();
+            let mut events = Vec::new();
+            let fed = self.link.feed_tls(&buffer[..len], now, &mut events);
+            if !was_ready && self.link.is_ready() {
+                self.inbox.push_back(TcpInput::HandshakeDone);
+            }
+            self.inbox.extend(events.into_iter().map(TcpInput::Mux));
+            if let Err(error) = fed {
+                self.fail(classify_link_error(error));
+                return false;
+            }
         }
+        true
     }
 
     pub(super) fn flush(&mut self, scratch: &mut [u8]) {
@@ -414,6 +442,11 @@ impl TcpConn {
         self.failure.get_or_insert(error);
     }
 
+    #[cfg(test)]
+    pub(super) fn peek_unread_len(&self, buffer: &mut [u8]) -> usize {
+        self.socket.peek(buffer).unwrap_or(0)
+    }
+
     fn check_connect(&mut self) {
         if self.is_connected || self.failure.is_some() {
             return;
@@ -428,35 +461,6 @@ impl TcpConn {
             (Ok(None), Ok(_)) => {
                 self.is_connected = true;
                 let _ = self.socket.set_nodelay(true);
-            }
-        }
-    }
-
-    fn read_socket(&mut self, buffer: &mut [u8], now: Instant) {
-        if !self.is_connected || self.failure.is_some() {
-            return;
-        }
-        loop {
-            let len = match self.socket.read(buffer) {
-                Ok(0) => {
-                    return self.fail(AttemptError::Connect(
-                        "server closed the connection".to_owned(),
-                    ));
-                }
-                Ok(len) => len,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return,
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return self.fail(AttemptError::Connect(error.to_string())),
-            };
-            let was_ready = self.link.is_ready();
-            let mut events = Vec::new();
-            let fed = self.link.feed_tls(&buffer[..len], now, &mut events);
-            if !was_ready && self.link.is_ready() {
-                self.inbox.push_back(TcpInput::HandshakeDone);
-            }
-            self.inbox.extend(events.into_iter().map(TcpInput::Mux));
-            if let Err(error) = fed {
-                return self.fail(classify_link_error(error));
             }
         }
     }

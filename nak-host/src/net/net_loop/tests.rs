@@ -1,13 +1,25 @@
-use std::net::TcpListener;
+use std::io::Write;
+use std::net::{TcpListener, UdpSocket as StdUdpSocket};
 
-use nak_abi::wire::MUX_FILE_INITIAL_CREDIT;
+use rustls::{ServerConnection, StreamOwned};
 
-use nak_transport::FALLBACK_DELAY;
+use nak_abi::delegation::DelegationSan;
+use nak_abi::wire::{MUX_FILE_INITIAL_CREDIT, MUX_KIND_PING, MuxFrameHeader};
+use nak_pack::{build_delegation, derive_pubkey};
+use nak_transport::{FALLBACK_DELAY, build_server_tls_config};
 
 use super::*;
 use crate::net::LoadPayload;
+use crate::sandbox::test_support::TEST_KEY;
 
 const NOW_SECS: u64 = 1_795_737_600;
+const TEST_BUDGET: TurnBudget = TurnBudget {
+    tcp_bytes: 4 * 1024,
+    udp_batches: 1,
+};
+const FLOOD_BUDGETS: usize = 8;
+const FLOOD_LEN: usize = FLOOD_BUDGETS * TEST_BUDGET.tcp_bytes;
+const JUNK_DATAGRAMS: usize = 100;
 
 #[test]
 fn a_lost_address_reports_a_tls_failure_and_moves_on_with_the_tcp_error_after_a_connect_failure() {
@@ -179,6 +191,100 @@ fn a_loop_that_stops_on_a_poll_error_fails_the_loads_it_holds_and_the_ones_it_ha
     assert_eq!(failed, [1, 2]);
 }
 
+#[test]
+fn a_flooded_socket_reads_one_budget_a_turn_and_the_other_connection_reads_in_between() {
+    let (mut net_loop, _commands, _loads) = build_loop();
+    let peers = [
+        spawn_flooding_peer(FLOOD_LEN),
+        spawn_flooding_peer(FLOOD_LEN),
+    ];
+    let tokens: Vec<Token> = peers
+        .iter()
+        .map(|peer| connect_live(&mut net_loop, peer.address, Vec::new()))
+        .collect();
+    complete_handshakes(&mut net_loop);
+    for peer in &peers {
+        peer.flood();
+    }
+    for &token in &tokens {
+        wait_unread(&mut net_loop, token, FLOOD_LEN);
+        net_loop.serve_tcp(token, true, false);
+    }
+    let events = Events::with_capacity(1);
+    let now = Instant::now();
+    assert!(net_loop.run_turn(&events, now, TEST_BUDGET));
+    assert_eq!(Vec::from(net_loop.ready_reads.clone()), tokens);
+    let mut turns = 1;
+    while !net_loop.ready_reads.is_empty() {
+        assert!(net_loop.run_turn(&events, now, TEST_BUDGET));
+        turns += 1;
+        assert!(turns <= 64 * FLOOD_BUDGETS, "the flood does not drain");
+    }
+    assert!(turns >= FLOOD_BUDGETS, "{turns} turns");
+}
+
+#[test]
+fn a_load_times_out_at_its_bound_while_its_socket_stays_readable() {
+    let (mut net_loop, _commands, loads) = build_loop();
+    let peer = spawn_flooding_peer(FLOOD_LEN);
+    let started = Instant::now();
+    let job = Job::new(1, JobKind::Image, "/", started);
+    let token = connect_live(&mut net_loop, peer.address, vec![job]);
+    complete_handshakes(&mut net_loop);
+    peer.flood();
+    wait_unread(&mut net_loop, token, FLOOD_LEN);
+    net_loop.serve_tcp(token, true, false);
+    let events = Events::with_capacity(1);
+    assert!(net_loop.run_turn(&events, started + LOAD_TIMEOUT, TEST_BUDGET));
+    let expired = loads.try_recv().unwrap();
+    assert_eq!(expired.ticket, 1);
+    assert!(matches!(
+        expired.payload,
+        LoadPayload::Image(Err(LoadError::TimedOut))
+    ));
+    assert_eq!(Vec::from(net_loop.ready_reads.clone()), [token]);
+}
+
+#[test]
+fn a_flooded_udp_socket_reads_one_batch_a_turn() {
+    let (mut net_loop, _commands, _loads) = build_loop();
+    let port = net_loop.bind_udp(0).unwrap().port.local_addr().port();
+    let peer = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    for index in 0..JUNK_DATAGRAMS {
+        let mut junk = vec![0u8; 20 + index];
+        junk[0] = 0x40;
+        peer.send_to(&junk, ("127.0.0.1", port)).unwrap();
+    }
+    wait_udp_readable(&mut net_loop);
+    net_loop.serve_udp(0, true, false);
+    let events = Events::with_capacity(1);
+    let now = Instant::now();
+    assert!(net_loop.run_turn(&events, now, TEST_BUDGET));
+    assert_eq!(Vec::from(net_loop.ready_udp.clone()), [0]);
+    let mut turns = 1;
+    while !net_loop.ready_udp.is_empty() {
+        assert!(net_loop.run_turn(&events, now, TEST_BUDGET));
+        turns += 1;
+        assert!(turns <= JUNK_DATAGRAMS + 1, "the datagrams do not drain");
+    }
+    assert!(turns >= 2, "{turns} turns");
+}
+
+/// A `nak/1` TLS server of `TEST_KEY` on loopback that writes its `PING` frames once `flood` is called, and holds its
+/// connection until the row drops it.
+struct FloodingPeer {
+    address: SocketAddr,
+    go: Sender<()>,
+    written: Receiver<()>,
+}
+
+impl FloodingPeer {
+    fn flood(&self) {
+        self.go.send(()).unwrap();
+        self.written.recv().unwrap();
+    }
+}
+
 fn build_tcp_conn(now: Instant) -> (Conn, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -187,4 +293,140 @@ fn build_tcp_conn(now: Instant) -> (Conn, TcpListener) {
     let tls = ClientConnection::new(config, name).unwrap();
     let tcp = TcpConn::new(Token(FIRST_TCP), socket, TlsMux::new(tls, now));
     (Conn::new(Link::Tcp(Box::new(tcp)), now), listener)
+}
+
+fn build_loop() -> (NetLoop, Sender<Command>, Receiver<LoadResult>) {
+    let (commands, received) = mpsc::channel();
+    let (results, loads) = mpsc::channel();
+    let net_loop = NetLoop::new(
+        received,
+        results,
+        WakeProxy::default(),
+        Transports::TCP_ONLY,
+    )
+    .unwrap();
+    (net_loop, commands, loads)
+}
+
+fn spawn_flooding_peer(flood: usize) -> FloodingPeer {
+    let server_key = [0x44; 32];
+    let now_secs = SystemClock.unix_secs().unwrap();
+    let cert = build_delegation(
+        &TEST_KEY,
+        9,
+        now_secs - 60,
+        now_secs + 86_400,
+        derive_pubkey(&server_key),
+        &[DelegationSan::Ipv4([127, 0, 0, 1])],
+    )
+    .unwrap();
+    let config = build_server_tls_config(cert, &server_key, Arc::new(SystemClock)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (go, go_rx) = mpsc::channel();
+    let (written_tx, written) = mpsc::channel();
+    thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut tls = StreamOwned::new(ServerConnection::new(config).unwrap(), socket);
+        while tls.conn.is_handshaking() {
+            if tls.conn.complete_io(&mut tls.sock).is_err() {
+                return;
+            }
+        }
+        if go_rx.recv().is_err() {
+            return;
+        }
+        let ping = MuxFrameHeader::new(0, MUX_KIND_PING, 0)
+            .unwrap()
+            .to_le_bytes();
+        let pings: Vec<u8> = ping.iter().copied().cycle().take(flood).collect();
+        tls.write_all(&pings).unwrap();
+        tls.flush().unwrap();
+        written_tx.send(()).unwrap();
+        let _ = go_rx.recv();
+    });
+    FloodingPeer {
+        address,
+        go,
+        written,
+    }
+}
+
+fn connect_live(net_loop: &mut NetLoop, address: SocketAddr, jobs: Vec<Job>) -> Token {
+    let config =
+        build_client_tls_config(Some(derive_pubkey(&TEST_KEY)), Arc::new(SystemClock)).unwrap();
+    let conn = net_loop
+        .connect_tcp(address, config, "127.0.0.1", Instant::now())
+        .unwrap();
+    let token = Token(net_loop.next_token - 1);
+    let key = OriginKey {
+        host: Host::Ip(address.ip()),
+        port: address.port(),
+        expected: Some(derive_pubkey(&TEST_KEY)),
+    };
+    net_loop.origins.insert(
+        key,
+        Origin {
+            jobs,
+            phase: Phase::Live(conn),
+        },
+    );
+    token
+}
+
+/// Runs turns on real readiness until every live connection holds the delegation of its server.
+fn complete_handshakes(net_loop: &mut NetLoop) {
+    let mut events = Events::with_capacity(EVENT_CAPACITY);
+    for _ in 0..1000 {
+        let is_connected = net_loop
+            .origins
+            .values()
+            .all(|origin| matches!(&origin.phase, Phase::Live(conn) if conn.publisher.is_some()));
+        if is_connected {
+            return;
+        }
+        net_loop
+            .poll
+            .poll(&mut events, Some(Duration::from_millis(10)))
+            .unwrap();
+        assert!(net_loop.run_turn(&events, Instant::now(), TURN_BUDGET));
+    }
+    panic!("the handshakes end");
+}
+
+/// Waits on the poll of the loop until the socket of `token` holds `len` unread bytes, so a row reads the flood
+/// whatever the moment the kernel delivers it.
+fn wait_unread(net_loop: &mut NetLoop, token: Token, len: usize) {
+    let mut events = Events::with_capacity(EVENT_CAPACITY);
+    let mut buffer = vec![0; len];
+    for _ in 0..1000 {
+        let unread = find_tcp(&mut net_loop.origins, token)
+            .unwrap()
+            .peek_unread_len(&mut buffer);
+        if unread >= len {
+            return;
+        }
+        net_loop
+            .poll
+            .poll(&mut events, Some(Duration::from_millis(10)))
+            .unwrap();
+    }
+    panic!("the flood arrives");
+}
+
+fn wait_udp_readable(net_loop: &mut NetLoop) {
+    let mut events = Events::with_capacity(EVENT_CAPACITY);
+    for _ in 0..1000 {
+        net_loop
+            .poll
+            .poll(&mut events, Some(Duration::from_millis(10)))
+            .unwrap();
+        if events
+            .iter()
+            .any(|event| event.token() == UDP_TOKENS[0] && event.is_readable())
+        {
+            return;
+        }
+    }
+    panic!("the datagrams arrive");
 }

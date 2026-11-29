@@ -1,0 +1,639 @@
+//! Programmatic `nakd::Router` of an app, its segment matcher, and the jobs that run its handlers on the router threads.
+//! A handler runs once or not at all, and a panic inside it answers its request and leaves its router thread alive.
+#![forbid(unsafe_code)]
+
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::fmt::Write as _;
+use std::net::IpAddr;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Once};
+use std::time::Instant;
+
+use bytes::Bytes;
+
+use nak_abi::wire::{
+    CONTENT_BYTES, CONTENT_UTF8, MAX_SQE_RECV_LEN, OUTCOME_APP_ERROR, OUTCOME_OK,
+    OUTCOME_RETRY_1RTT, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR,
+    TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, decode_percent, split_query_params,
+};
+
+use crate::catalog::Catalog;
+use crate::core::{BodyOutcome, CallOp, Completion, ExchangeTarget, RequestHead};
+use crate::limits::{MemoryGuard, RouterJobSlot};
+
+const MIN_ROUTER_WORKERS: usize = 2;
+const MAX_ROUTER_WORKERS: usize = 16;
+const META_PAIR_PREFIX_SIZE: usize = 4;
+const JOB_QUEUED: u8 = 0;
+const JOB_RUNNING: u8 = 1;
+const JOB_CANCELLED: u8 = 2;
+
+thread_local! {
+    static RUNS_HANDLER: Cell<bool> = const { Cell::new(false) };
+    static HANDLER_PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+static PANIC_HOOK: Once = Once::new();
+
+type Handler = dyn Fn(&Request) -> Result<Reply, AppError> + Send + Sync;
+
+/// The routes of an app served by `nakd`, passed to `nakd::run`. `Router::new()` holds the routes of the root app, and
+/// `.app(slug, router)` mounts the routes of the app `slug`. A `Router` without routes serves the folder as `nakd` does.
+///
+/// A route pattern holds static segments, named segments that start with a colon and a last rest segment that starts
+/// with `*`. A path matches the static segments first, then the named ones, then the rest segment, and `/` holds zero
+/// segments. A `QUERY` without a matching route reads a static file, and an `ACTION` without one answers `NotFound`.
+#[derive(Default)]
+pub struct Router {
+    routes: Vec<Route>,
+    apps: Vec<(String, Router)>,
+    router_workers: Option<usize>,
+    errors: Vec<String>,
+}
+
+impl Router {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a `QUERY` route. A query is eligible for 0-RTT, so a handler that needs 1-RTT returns
+    /// `Reply::retry_1rtt()` when `req.is_0rtt()`.
+    pub fn query(
+        self,
+        pattern: &str,
+        handler: impl Fn(&Request) -> Result<Reply, AppError> + Send + Sync + 'static,
+    ) -> Self {
+        self.add_route(CallOp::Query, pattern, Arc::new(handler))
+    }
+
+    /// Adds an `ACTION` route. Its handler starts once the last byte of the request body has arrived.
+    pub fn action(
+        self,
+        pattern: &str,
+        handler: impl Fn(&Request) -> Result<Reply, AppError> + Send + Sync + 'static,
+    ) -> Self {
+        self.add_route(CallOp::Action, pattern, Arc::new(handler))
+    }
+
+    /// Mounts the routes of the app `slug`, whose `.nak` sits in the served folder.
+    pub fn app(mut self, slug: &str, router: Router) -> Self {
+        self.apps.push((slug.to_owned(), router));
+        self
+    }
+
+    /// Sets the number of router threads that run the handlers, `available_parallelism` clamped to `2..=16` by
+    /// default. It belongs on the top `Router`.
+    pub fn router_workers(mut self, count: usize) -> Self {
+        self.router_workers = Some(count);
+        self
+    }
+
+    pub(crate) fn has_routes(&self) -> bool {
+        !self.routes.is_empty() || self.apps.iter().any(|(_, app)| app.has_routes())
+    }
+
+    pub(crate) fn calculate_workers(&self, parallelism: usize) -> usize {
+        if !self.has_routes() {
+            return 0;
+        }
+        self.router_workers
+            .unwrap_or(parallelism.clamp(MIN_ROUTER_WORKERS, MAX_ROUTER_WORKERS))
+    }
+
+    pub(crate) fn check(
+        &self,
+        catalog: &Catalog,
+        single_file: Option<&Path>,
+    ) -> Result<(), String> {
+        if let Some(error) = self.errors.first() {
+            return Err(error.clone());
+        }
+        if self.router_workers == Some(0) {
+            return Err(".router_workers(n) needs at least 1 router thread".to_owned());
+        }
+        if !self.routes.is_empty() && catalog.find_app(b"").is_none() {
+            return Err(
+                "the routes of the root app need index.nak in the served folder".to_owned(),
+            );
+        }
+        for (index, (slug, app)) in self.apps.iter().enumerate() {
+            if slug.is_empty() {
+                return Err(
+                    ".app(\"\", ..) names the root app, whose routes go on the top Router"
+                        .to_owned(),
+                );
+            }
+            if self.apps[..index].iter().any(|(other, _)| other == slug) {
+                return Err(format!("the app '{slug}' is mounted twice"));
+            }
+            if let Some(error) = app.errors.first() {
+                return Err(error.clone());
+            }
+            if app.router_workers.is_some() {
+                return Err(format!(
+                    ".router_workers(n) is set on the Router of the app '{slug}', and it belongs on the top Router"
+                ));
+            }
+            if !app.apps.is_empty() {
+                return Err(format!(
+                    "the Router of the app '{slug}' mounts further apps, and apps mount on the top Router"
+                ));
+            }
+            if catalog.find_app(slug.as_bytes()).is_none() {
+                let mut error =
+                    format!("the routes of the app '{slug}' need {slug}.nak in the served folder");
+                if let Some(file) = single_file {
+                    let _ = write!(error, ", and {} is served as the root app", file.display());
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Finds the route of `head`, ranking static segments over named ones over the rest segment, and takes the first
+    /// route on a tie.
+    pub(crate) fn find_route(&self, head: &RequestHead) -> Option<RouteMatch> {
+        let app = if head.slug.is_empty() {
+            self
+        } else {
+            &self.apps.iter().find(|(slug, _)| **slug == *head.slug)?.1
+        };
+        let (path, _) = split_route(&head.route);
+        let parts = split_path(path);
+        app.routes
+            .iter()
+            .filter(|route| route.op == head.op)
+            .filter_map(|route| route.match_path(path.len(), &parts))
+            .min_by(|(rank, _), (other, _)| rank.cmp(other))
+            .map(|(_, found)| found)
+    }
+
+    fn add_route(mut self, op: CallOp, pattern: &str, handler: Arc<Handler>) -> Self {
+        match parse_pattern(pattern) {
+            Ok(segments) => self.routes.push(Route {
+                op,
+                segments,
+                handler,
+            }),
+            Err(error) => self.errors.push(error),
+        }
+        self
+    }
+}
+
+pub struct Request {
+    head: RequestHead,
+    params: Vec<ParamSpan>,
+    body: Bytes,
+    peer_ip: IpAddr,
+}
+
+impl Request {
+    pub fn slug(&self) -> &str {
+        &self.head.slug
+    }
+
+    /// The path of the route without its `?query`.
+    pub fn path(&self) -> &str {
+        split_route(&self.head.route).0
+    }
+
+    /// The query after the `?` of the route, empty when the route has none.
+    pub fn query(&self) -> &str {
+        split_route(&self.head.route).1
+    }
+
+    pub fn raw_route(&self) -> &str {
+        &self.head.route
+    }
+
+    /// The named or rest segment `name` of the route pattern, percent-decoded and borrowed without a `%`.
+    pub fn param(&self, name: &str) -> Option<Cow<'_, str>> {
+        let span = self.params.iter().find(|span| &*span.name == name)?;
+        Some(decode_component(&self.head.route[span.start..span.end]))
+    }
+
+    /// The first query parameter `name`, percent-decoded and borrowed without a `%`.
+    pub fn query_param(&self, name: &str) -> Option<Cow<'_, str>> {
+        split_query_params(self.query())
+            .find(|(key, _)| decode_component(key) == name)
+            .map(|(_, value)| decode_component(value))
+    }
+
+    pub fn content_type(&self) -> u16 {
+        self.head.content_type
+    }
+
+    /// The whole body, which a handler keeps by cloning it in O(1).
+    pub fn body(&self) -> &Bytes {
+        &self.body
+    }
+
+    /// The validated metadata pairs as they came on the wire.
+    pub fn meta(&self) -> &[u8] {
+        &self.head.meta
+    }
+
+    pub fn meta_get(&self, key: &str) -> Option<&[u8]> {
+        let mut rest = &*self.head.meta;
+        while let Some((lens, tail)) = rest.split_first_chunk::<META_PAIR_PREFIX_SIZE>() {
+            let key_len = usize::from(u16::from_le_bytes([lens[0], lens[1]]));
+            let value_len = usize::from(u16::from_le_bytes([lens[2], lens[3]]));
+            let (pair_key, tail) = tail.split_at_checked(key_len)?;
+            let (value, tail) = tail.split_at_checked(value_len)?;
+            if pair_key == key.as_bytes() {
+                return Some(value);
+            }
+            rest = tail;
+        }
+        None
+    }
+
+    pub fn peer_ip(&self) -> IpAddr {
+        self.peer_ip
+    }
+
+    /// Whether the client sent the request in 0-RTT early data, which an on-path attacker can replay.
+    pub fn is_0rtt(&self) -> bool {
+        self.head.is_0rtt
+    }
+}
+
+/// The answer of a handler, sent as `OUTCOME_OK` with its content type and code.
+pub struct Reply {
+    content_type: u16,
+    code: u32,
+    body: Bytes,
+    is_retry: bool,
+}
+
+impl Reply {
+    pub fn new(content_type: u16, body: impl Into<Bytes>) -> Self {
+        Self {
+            content_type,
+            code: 0,
+            body: body.into(),
+            is_retry: false,
+        }
+    }
+
+    pub fn bytes(body: impl Into<Bytes>) -> Self {
+        Self::new(CONTENT_BYTES, body)
+    }
+
+    pub fn text(body: impl Into<String>) -> Self {
+        Self::new(CONTENT_UTF8, body.into())
+    }
+
+    pub fn with_code(mut self, code: u32) -> Self {
+        self.code = code;
+        self
+    }
+
+    /// Asks the client to send the request again once the handshake completes. On a request that was not 0-RTT the
+    /// client reads it as a protocol error.
+    pub fn retry_1rtt() -> Self {
+        Self {
+            is_retry: true,
+            ..Self::bytes(Bytes::new())
+        }
+    }
+}
+
+/// The error of a handler, sent as `OUTCOME_APP_ERROR` with its code and an optional body.
+pub struct AppError {
+    content_type: u16,
+    code: u32,
+    body: Bytes,
+}
+
+impl AppError {
+    pub fn new(code: u32) -> Self {
+        Self {
+            content_type: CONTENT_BYTES,
+            code,
+            body: Bytes::new(),
+        }
+    }
+
+    pub fn with_body(mut self, content_type: u16, body: impl Into<Bytes>) -> Self {
+        self.content_type = content_type;
+        self.body = body.into();
+        self
+    }
+}
+
+pub(crate) struct RouteMatch {
+    handler: Arc<Handler>,
+    params: Vec<ParamSpan>,
+}
+
+/// A complete request to a route that waits for its gate, with its bytes in `guard` as waiting bytes.
+pub(crate) struct RouterStart {
+    pub(crate) head: RequestHead,
+    pub(crate) route: RouteMatch,
+    pub(crate) body: Bytes,
+    pub(crate) guard: MemoryGuard,
+}
+
+impl RouterStart {
+    /// Hands the start to the router threads once it passed its gate, which takes its bytes out of the waiting bytes.
+    pub(crate) fn into_job(
+        mut self,
+        target: ExchangeTarget,
+        slot: RouterJobSlot,
+        peer_ip: IpAddr,
+    ) -> (RouterJob, LeaseHandle) {
+        self.guard.pass_gate();
+        let lease = Arc::new(JobLease(AtomicU8::new(JOB_QUEUED)));
+        let job = RouterJob {
+            target,
+            lease: lease.clone(),
+            handler: self.route.handler,
+            request: Request {
+                head: self.head,
+                params: self.route.params,
+                body: self.body,
+                peer_ip,
+            },
+            guard: self.guard,
+            _slot: slot,
+        };
+        (job, LeaseHandle(lease))
+    }
+}
+
+/// A job on its way to a router thread, which carries the memory of its request and its job slot.
+#[rustfmt::skip]
+pub(crate) struct RouterJob {
+    target  : ExchangeTarget,
+    lease   : Arc<JobLease>,
+    handler : Arc<Handler>,
+    request : Request,
+    guard   : MemoryGuard,
+    _slot   : RouterJobSlot,
+}
+
+impl RouterJob {
+    /// Takes the job on a router thread, or drops it with its memory and its job slot when the I/O thread cancelled it
+    /// while it was queued, so its handler does not run.
+    pub(crate) fn start(self) -> Option<StartedJob> {
+        self.lease
+            .try_move(JOB_QUEUED, JOB_RUNNING)
+            .then_some(StartedJob(self))
+    }
+}
+
+/// A job that a router thread took, which a `STOP` on the I/O thread cannot cancel any more.
+pub(crate) struct StartedJob(RouterJob);
+
+impl StartedJob {
+    /// Runs the handler unless memory arrived since the job passed its gate. The reply is counted before the memory of
+    /// its request and its job slot go.
+    pub(crate) fn run(self, now: Instant) -> Completion {
+        let Self(job) = self;
+        let outcome = if job.guard.passes_gates_again() {
+            match run_handler(&*job.handler, &job.request) {
+                Ok(result) => build_outcome(result, job.request.is_0rtt()),
+                Err(text) => {
+                    job.guard.shared().record_handler_panic(text, now);
+                    BodyOutcome::Failed(TRANSPORT_ERR_UPSTREAM_UNAVAILABLE)
+                }
+            }
+        } else {
+            BodyOutcome::Failed(TRANSPORT_ERR_BUSY)
+        };
+        let reply = job.guard.charge_reply(outcome.chunk_len());
+        let target = job.target;
+        drop(job);
+        Completion::Router {
+            target,
+            outcome,
+            reply,
+        }
+    }
+}
+
+/// The hold of the I/O thread on a job it handed to the router threads. Dropping it cancels a job still queued.
+pub(crate) struct LeaseHandle(Arc<JobLease>);
+
+impl LeaseHandle {
+    /// Moves a queued job to cancelled, so the router thread drops it without running its handler. Returns `false`
+    /// when the handler already runs and the stream waits for its completion.
+    pub(crate) fn try_cancel(&self) -> bool {
+        self.0.try_move(JOB_QUEUED, JOB_CANCELLED)
+    }
+}
+
+impl Drop for LeaseHandle {
+    fn drop(&mut self) {
+        self.try_cancel();
+    }
+}
+
+/// Installs the panic hook of the router threads once per process. A panic inside a handler keeps its text and
+/// location for the summary and stays silent on stderr, and every other panic reaches the hook it found.
+pub(crate) fn install_panic_hook() {
+    PANIC_HOOK.call_once(|| {
+        let print_panic = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if !RUNS_HANDLER.get() {
+                print_panic(info);
+                return;
+            }
+            let message = info.payload_as_str().unwrap_or("a panic without a text");
+            let text = match info.location() {
+                Some(location) => format!("{message} at {}:{}", location.file(), location.line()),
+                None => message.to_owned(),
+            };
+            HANDLER_PANIC.set(Some(text));
+        }));
+    });
+}
+
+struct JobLease(AtomicU8);
+
+impl JobLease {
+    fn try_move(&self, from: u8, to: u8) -> bool {
+        self.0
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+struct Route {
+    op: CallOp,
+    segments: Vec<Segment>,
+    handler: Arc<Handler>,
+}
+
+impl Route {
+    /// Matches the segments of a path and returns the rank of the match, one kind per segment in order.
+    fn match_path(&self, path_len: usize, parts: &[PathPart<'_>]) -> Option<(Vec<u8>, RouteMatch)> {
+        let mut rank = Vec::with_capacity(self.segments.len());
+        let mut params = Vec::new();
+        for (index, segment) in self.segments.iter().enumerate() {
+            match segment {
+                Segment::Static(name) => {
+                    if parts.get(index)?.text != &**name {
+                        return None;
+                    }
+                    rank.push(0);
+                }
+                Segment::Param(name) => {
+                    let part = parts.get(index)?;
+                    if part.text.is_empty() {
+                        return None;
+                    }
+                    params.push(ParamSpan {
+                        name: name.clone(),
+                        start: part.start,
+                        end: part.start + part.text.len(),
+                    });
+                    rank.push(1);
+                }
+                Segment::Rest(name) => {
+                    let start = parts.get(index).map_or(path_len, |part| part.start);
+                    params.push(ParamSpan {
+                        name: name.clone(),
+                        start,
+                        end: path_len,
+                    });
+                    rank.push(2);
+                    return Some((rank, self.build_match(params)));
+                }
+            }
+        }
+        (parts.len() == self.segments.len()).then(|| (rank, self.build_match(params)))
+    }
+
+    fn build_match(&self, params: Vec<ParamSpan>) -> RouteMatch {
+        RouteMatch {
+            handler: self.handler.clone(),
+            params,
+        }
+    }
+}
+
+enum Segment {
+    Static(Box<str>),
+    Param(Arc<str>),
+    Rest(Arc<str>),
+}
+
+struct ParamSpan {
+    name: Arc<str>,
+    start: usize,
+    end: usize,
+}
+
+struct PathPart<'a> {
+    start: usize,
+    text: &'a str,
+}
+
+fn parse_pattern(pattern: &str) -> Result<Vec<Segment>, String> {
+    let Some(rest) = pattern.strip_prefix('/') else {
+        return Err(format!(
+            "the route pattern '{pattern}' does not start with '/'"
+        ));
+    };
+    if rest.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parts: Vec<&str> = rest.split('/').collect();
+    let mut segments = Vec::with_capacity(parts.len());
+    for (index, part) in parts.iter().enumerate() {
+        if matches!(*part, "" | ":" | "*") {
+            return Err(format!(
+                "the route pattern '{pattern}' has an empty segment"
+            ));
+        }
+        let segment = if let Some(name) = part.strip_prefix(':') {
+            Segment::Param(name.into())
+        } else if let Some(name) = part.strip_prefix('*') {
+            if index + 1 != parts.len() {
+                return Err(format!(
+                    "the route pattern '{pattern}' has *{name} before its last segment"
+                ));
+            }
+            Segment::Rest(name.into())
+        } else {
+            Segment::Static((*part).into())
+        };
+        segments.push(segment);
+    }
+    Ok(segments)
+}
+
+fn split_route(route: &str) -> (&str, &str) {
+    route.split_once('?').unwrap_or((route, ""))
+}
+
+fn split_path(path: &str) -> Vec<PathPart<'_>> {
+    let rest = path.strip_prefix('/').unwrap_or(path);
+    if rest.is_empty() {
+        return Vec::new();
+    }
+    let mut start = path.len() - rest.len();
+    rest.split('/')
+        .map(|text| {
+            let part = PathPart { start, text };
+            start += text.len() + 1;
+            part
+        })
+        .collect()
+}
+
+fn decode_component(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('%') {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = vec![0; raw.len()];
+    let decoded = decode_percent(raw, &mut out).unwrap_or_default();
+    Cow::Owned(String::from_utf8_lossy(decoded).into_owned())
+}
+
+fn run_handler(handler: &Handler, request: &Request) -> Result<Result<Reply, AppError>, String> {
+    RUNS_HANDLER.set(true);
+    let result = panic::catch_unwind(AssertUnwindSafe(|| handler(request)));
+    RUNS_HANDLER.set(false);
+    result.map_err(|_| {
+        HANDLER_PANIC
+            .take()
+            .unwrap_or_else(|| "a handler panicked".to_owned())
+    })
+}
+
+fn build_outcome(result: Result<Reply, AppError>, is_0rtt: bool) -> BodyOutcome {
+    let (outcome, content_type, code, body) = match result {
+        Ok(reply) if reply.is_retry => {
+            if !is_0rtt {
+                return BodyOutcome::Failed(TRANSPORT_ERR_PROTOCOL_ERROR);
+            }
+            (OUTCOME_RETRY_1RTT, 0, 0, Bytes::new())
+        }
+        Ok(reply) => (OUTCOME_OK, reply.content_type, reply.code, reply.body),
+        Err(error) => (
+            OUTCOME_APP_ERROR,
+            error.content_type,
+            error.code,
+            error.body,
+        ),
+    };
+    if body.len() > MAX_SQE_RECV_LEN as usize {
+        return BodyOutcome::Failed(TRANSPORT_ERR_OVERSIZED);
+    }
+    BodyOutcome::Head {
+        outcome,
+        content_type,
+        code,
+        total_len: body.len() as u32,
+        chunk: body,
+        next: None,
+    }
+}

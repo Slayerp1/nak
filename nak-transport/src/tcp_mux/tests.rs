@@ -722,6 +722,48 @@ fn a_window_under_one_headers_returns_the_dropped_bytes_in_one_credit() {
 }
 
 #[test]
+fn a_paused_server_returns_the_credit_of_reserved_and_dropped_bytes_and_keeps_the_heads_parked() {
+    let now = Instant::now();
+    let mut server = TcpMux::new(MuxRole::Server, now);
+    let (reserved, head, dropped) = (1, 2, 3);
+    server
+        .feed_bytes(&build_requests(3, REQUEST.len(), 0), now)
+        .unwrap();
+    server.set_credit_paused(true);
+    for stream_id in [reserved, head] {
+        server.on_bytes_consumed(stream_id, u32::MAX, MUX_INITIAL_REQ_STREAM_CREDIT, false);
+    }
+    server.skip_credit_pause(reserved);
+    server.stop_recv(dropped, ERR_BODY_IGNORED);
+    let body = [
+        build_frame_bytes(reserved, MUX_KIND_DATA, 40_000, &[1; 40_000]),
+        build_frame_bytes(dropped, MUX_KIND_DATA, 500, &[3; 500]),
+    ]
+    .concat();
+    let events = server.feed_bytes(&body, now).unwrap();
+    assert_eq!(count_body(&events, reserved), 40_000);
+    server.on_bytes_consumed(reserved, 40_000, MUX_INITIAL_REQ_STREAM_CREDIT, false);
+    assert_eq!(count_conn_credit(&server), MUX_INITIAL_REQ_CONN_CREDIT);
+    assert_eq!(server.conn_credit.unreturned, 2 * REQUEST.len() as u32);
+
+    let mut buffer = [0; MIN_WRITE_ROOM];
+    let len = server.poll_write(&mut buffer);
+    let frames = decode_frames(&buffer[..len]);
+    let credits: Vec<(u32, u32)> = frames
+        .iter()
+        .filter(|frame| frame.kind == MUX_KIND_CREDIT)
+        .map(|frame| (frame.stream_id, frame.field))
+        .collect();
+    assert_eq!(
+        credits,
+        [
+            (0, 40_000 + REQUEST.len() as u32 + 500),
+            (reserved, 40_000 + REQUEST.len() as u32)
+        ]
+    );
+}
+
+#[test]
 fn crossing_frames_on_a_closed_stream_pass() {
     let now = Instant::now();
     let mut server = build_server_with_closed_stream(now);
@@ -948,7 +990,22 @@ fn send_all(from: &mut TcpMux, to: &mut TcpMux, now: Instant) -> Vec<MuxEvent> {
             return events;
         }
         events.extend(to.feed_bytes(&buffer[..len], now).unwrap());
+        for mux in [&*from, &*to] {
+            if mux.role == MuxRole::Server {
+                assert_eq!(count_conn_credit(mux), MUX_INITIAL_REQ_CONN_CREDIT);
+            }
+        }
     }
+}
+
+/// Adds up the request credit a server holds, which stays at the window of the connection after every event.
+fn count_conn_credit(server: &TcpMux) -> u32 {
+    let unconsumed: u32 = server
+        .streams
+        .values()
+        .map(|stream| stream.recv_unconsumed)
+        .sum();
+    server.conn_credit.recv + server.conn_credit.unreturned + unconsumed
 }
 
 fn reset_stopped_streams(mux: &mut TcpMux, events: &[MuxEvent]) {

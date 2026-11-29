@@ -2,6 +2,7 @@
 
 use std::env;
 use std::fs;
+use std::mem::offset_of;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -9,7 +10,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 
-use nak_abi::wire::{Flight1RequestHeader, NAK1_WIRE_VERSION, RequestHeader, WIRE_OP_OPEN_APP};
+use nak_abi::wire::{
+    Flight1RequestHeader, NAK1_WIRE_VERSION, REQ_FLAG_0RTT, RequestHeader, WIRE_OP_OPEN_APP,
+};
 use nak_abi::{
     ABI_VERSION, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
     SYM_TAG_PREFIX, SYM_TAG_SIZE, TLV_TAG_TITLE,
@@ -21,6 +24,7 @@ pub(crate) const PUBLISHER_KEY: [u8; 32] = [0x15; 32];
 pub(crate) const OTHER_KEY: [u8; 32] = [0x51; 32];
 pub(crate) const SERVER_KEY: [u8; 32] = [0x22; 32];
 pub(crate) const NOW: u64 = 1_795_737_600;
+const TEST_ROUTER_WORKERS: usize = 2;
 const NOP: [u8; 4] = [0x13, 0, 0, 0];
 
 static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
@@ -55,9 +59,10 @@ impl Drop for TempDir {
     }
 }
 
-/// Sizes a test server as two I/O workers without an open file limit, so the caps are the same on every machine.
+/// Sizes a test server as two I/O workers and two router threads without an open file limit, so the caps are the same
+/// on every machine.
 pub(crate) fn build_test_sizing(limits: &ServerLimits) -> ServerSizing {
-    ServerSizing::calculate(limits, 1, 2, 2, None).unwrap()
+    ServerSizing::calculate(limits, 1, 2, 2, None, TEST_ROUTER_WORKERS).unwrap()
 }
 
 pub(crate) fn build_image(key: &[u8; 32], title: Option<&str>) -> Vec<u8> {
@@ -107,6 +112,12 @@ pub(crate) fn build_request(
         body_len,
     };
     [&header.to_le_bytes()[..], slug, path, meta].concat()
+}
+
+pub(crate) fn mark_early(mut request: Vec<u8>) -> Vec<u8> {
+    let flags = offset_of!(RequestHeader, flags);
+    request[flags..flags + 2].copy_from_slice(&REQ_FLAG_0RTT.to_le_bytes());
+    request
 }
 
 fn build_image_of_code(key: &[u8; 32], title: Option<&str>, code: &[u8]) -> Vec<u8> {

@@ -37,6 +37,7 @@ const BASE_OPEN_FILES: usize = 1024;
 const CONNECTIONS_PER_OPEN_FILE: usize = 4;
 const MIN_DISK_WORKERS: usize = 2;
 const MAX_DISK_WORKERS: usize = 16;
+const ROUTER_JOBS_PER_WORKER: usize = 64;
 const SPARE_FDS: usize = 64;
 const FDS_PER_IO_WORKER: usize = 4;
 const FDS_PER_BIND: usize = 2;
@@ -107,6 +108,7 @@ pub struct Site {
     pub(crate) binds        : Vec<IpAddr>,
     pub(crate) port         : u16,
     pub(crate) limits       : ServerLimits,
+    pub(crate) single_file  : Option<PathBuf>,
     is_dev    : bool,
     link_host : String,
     publisher : [u8; KEY_SIZE],
@@ -232,6 +234,7 @@ impl Site {
             binds: options.binds.clone(),
             port,
             limits: options.limits,
+            single_file: (!metadata.is_dir()).then(|| target.clone()),
             is_dev,
             link_host,
             publisher,
@@ -262,6 +265,8 @@ impl Site {
 pub(crate) struct ServerSizing {
     pub(crate) io_workers          : usize,
     pub(crate) disk_workers        : usize,
+    pub(crate) router_workers      : usize,
+    pub(crate) max_router_jobs     : usize,
     pub(crate) max_tcp_connections : usize,
     pub(crate) max_open_files      : usize,
     pub(crate) ticket_capacity     : usize,
@@ -272,12 +277,15 @@ pub(crate) struct ServerSizing {
 }
 
 impl ServerSizing {
+    /// Sizes a server from its flags, its cores, its open file limit and the `router_workers` of its `Router`, `0`
+    /// for a `Router` without routes.
     pub(crate) fn calculate(
         limits: &ServerLimits,
         bind_count: usize,
         io_workers: usize,
         parallelism: usize,
         open_file_limit: Option<u64>,
+        router_workers: usize,
     ) -> Result<Self, String> {
         let memory_scale = (limits.max_memory_bytes / (DEFAULT_MAX_MEMORY_MIB << 20)).max(1);
         let wanted_files =
@@ -297,6 +305,8 @@ impl ServerSizing {
         Ok(Self {
             io_workers,
             disk_workers: parallelism.clamp(MIN_DISK_WORKERS, MAX_DISK_WORKERS),
+            router_workers,
+            max_router_jobs: router_workers.saturating_mul(ROUTER_JOBS_PER_WORKER),
             max_tcp_connections,
             max_open_files,
             ticket_capacity: BASE_SESSION_TICKETS.saturating_mul(memory_scale),
@@ -308,10 +318,22 @@ impl ServerSizing {
     }
 
     pub(crate) fn format_notices(&self) -> Vec<String> {
+        let threads = if self.router_workers > 0 {
+            format!(
+                "{}, {} and {}",
+                format_count(self.io_workers, "I/O thread"),
+                format_count(self.disk_workers, "disk thread"),
+                format_count(self.router_workers, "router thread"),
+            )
+        } else {
+            format!(
+                "{} and {}",
+                format_count(self.io_workers, "I/O thread"),
+                format_count(self.disk_workers, "disk thread"),
+            )
+        };
         let mut line = format!(
-            "{} and {}, up to {} ({} over TCP), {} and {}",
-            format_count(self.io_workers, "I/O thread"),
-            format_count(self.disk_workers, "disk thread"),
+            "{threads}, up to {} ({} over TCP), {} and {}",
             format_count(self.max_connections, "connection"),
             self.max_tcp_connections,
             format_count(self.max_open_files, "open static file"),

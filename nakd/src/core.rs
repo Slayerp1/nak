@@ -24,9 +24,10 @@ use nak_abi::wire::{
     FLIGHT1_CATALOG_FOLLOWS, FLIGHT1_NAK_FOLLOWS, FLIGHT1_NOT_FOUND, Flight1RequestHeader,
     Flight1ResponseHeader, MAX_REQUEST_HEADERS_BYTES, MAX_SQE_META_PAIRS,
     MUX_INITIAL_REQ_STREAM_CREDIT, MUX_MAX_STREAMS, OUTCOME_GATEWAY_ERROR, OUTCOME_OK,
-    REQ_FLAG_0RTT, RequestHeader, ResponseHeader, TRANSPORT_ERR_INVALID_ARG,
-    TRANSPORT_ERR_NOT_FOUND, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY,
-    is_valid_slug, validate_flight1_request_header, validate_meta_bytes, validate_request_header,
+    OUTCOME_RETRY_1RTT, REQ_FLAG_0RTT, RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY,
+    TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM,
+    WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY, is_valid_slug,
+    validate_flight1_request_header, validate_meta_bytes, validate_request_header,
 };
 use nak_transport::{
     Clock, IDLE_TIMEOUT, MuxError, MuxEvent, ServerSessionStore, TLS_MUX_SCRATCH_SIZE, TlsMux,
@@ -35,9 +36,10 @@ use nak_transport::{
 
 use crate::catalog::{Catalog, Route};
 use crate::limits::{
-    HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, IpKey, PeerGuard, QuicDecision, RejectionReason,
-    SharedLimits,
+    BODY_TIMEOUT, HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, IpKey, MemoryGuard, PeerGuard, QuicDecision,
+    RejectionReason, SharedLimits,
 };
+use crate::router::{LeaseHandle, RouteMatch, Router, RouterJob, RouterStart};
 use crate::startup::{ServerSizing, Site};
 use crate::static_files::{DiskRequest, STATIC_CHUNK_SIZE, StaticDir, StaticReader};
 
@@ -85,13 +87,31 @@ impl ExchangeTarget {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CallOp {
+    Query,
+    Action,
+}
+
+#[rustfmt::skip]
 pub(crate) struct RequestHead {
-    pub(crate) slug: Box<str>,
-    pub(crate) route: Box<str>,
+    pub(crate) op           : CallOp,
+    pub(crate) slug         : Box<str>,
+    pub(crate) route        : Box<str>,
+    pub(crate) meta         : Box<[u8]>,
+    pub(crate) content_type : u16,
+    pub(crate) is_0rtt      : bool,
+}
+
+impl RequestHead {
+    fn heap_len(&self) -> usize {
+        self.slug.len() + self.route.len() + self.meta.len()
+    }
 }
 
 pub(crate) enum Job {
     Disk(DiskRequest),
+    Router(RouterJob),
 }
 
 pub(crate) enum Completion {
@@ -99,11 +119,18 @@ pub(crate) enum Completion {
         target: ExchangeTarget,
         outcome: BodyOutcome,
     },
+    Router {
+        target: ExchangeTarget,
+        outcome: BodyOutcome,
+        reply: MemoryGuard,
+    },
 }
 
 pub(crate) enum BodyOutcome {
     Head {
+        outcome: u8,
         content_type: u16,
+        code: u32,
         total_len: u32,
         chunk: Bytes,
         next: Option<StaticReader>,
@@ -116,7 +143,26 @@ pub(crate) enum BodyOutcome {
     Aborted,
 }
 
-/// Shared endpoint, QUIC, TLS, static root, and admission state across server I/O threads.
+impl BodyOutcome {
+    pub(crate) fn chunk_len(&self) -> usize {
+        match self {
+            Self::Head { chunk, .. } | Self::Chunk { chunk, .. } => chunk.len(),
+            Self::Failed(_) | Self::Aborted => 0,
+        }
+    }
+
+    fn is_retry_1rtt(&self) -> bool {
+        matches!(
+            self,
+            Self::Head {
+                outcome: OUTCOME_RETRY_1RTT,
+                ..
+            }
+        )
+    }
+}
+
+/// Shared endpoint, QUIC, TLS, static root, routes, and admission state across server I/O threads.
 #[rustfmt::skip]
 #[derive(Clone)]
 pub(crate) struct ServerConfigs {
@@ -124,6 +170,7 @@ pub(crate) struct ServerConfigs {
     pub(crate) quic       : Arc<quinn_proto::ServerConfig>,
     pub(crate) tcp        : Arc<rustls::ServerConfig>,
     pub(crate) static_dir : Arc<StaticDir>,
+    pub(crate) router     : Arc<Router>,
     pub(crate) shared     : Arc<SharedLimits>,
 }
 
@@ -132,6 +179,7 @@ impl ServerConfigs {
         site: &Site,
         sizing: &ServerSizing,
         clock: Arc<dyn Clock>,
+        router: Arc<Router>,
     ) -> Result<Self, String> {
         let sessions = Arc::new(ServerSessionStore::new(
             site.not_after,
@@ -154,6 +202,7 @@ impl ServerConfigs {
             quic,
             tcp,
             static_dir: site.static_dir.clone(),
+            router,
             shared,
         })
     }
@@ -161,9 +210,9 @@ impl ServerConfigs {
 
 #[rustfmt::skip]
 pub(crate) struct ServerCore {
-    catalog            : Arc<Catalog>,
+    backends           : Backends,
     tcp_config         : Arc<rustls::ServerConfig>,
-    disk               : DiskQueues,
+    jobs               : JobQueues,
     endpoint           : Endpoint,
     quic               : HashMap<ConnectionHandle, QuicPeer>,
     next_quic_gen      : u64,
@@ -182,14 +231,18 @@ pub(crate) struct ServerCore {
 impl ServerCore {
     pub(crate) fn new(catalog: Arc<Catalog>, configs: &ServerConfigs, worker: usize) -> Self {
         Self {
-            catalog,
+            backends: Backends {
+                catalog,
+                router: configs.router.clone(),
+            },
             tcp_config: configs.tcp.clone(),
-            disk: DiskQueues {
+            jobs: JobQueues {
                 shared: configs.shared.clone(),
                 worker,
                 pending: VecDeque::new(),
                 paused_reads: VecDeque::new(),
                 paused_opens: VecDeque::new(),
+                paused_starts: VecDeque::new(),
             },
             endpoint: Endpoint::new(
                 configs.endpoint.clone(),
@@ -212,11 +265,11 @@ impl ServerCore {
     }
 
     pub(crate) fn shared(&self) -> &Arc<SharedLimits> {
-        &self.disk.shared
+        &self.jobs.shared
     }
 
     pub(crate) fn poll_job(&mut self) -> Option<Job> {
-        self.disk.pending.pop_front()
+        self.jobs.pending.pop_front()
     }
 
     pub(crate) fn ready_tcp_len(&self) -> usize {
@@ -248,7 +301,7 @@ impl ServerCore {
                 let ip_key = IpKey::from_ip(incoming.remote_address().ip());
                 let is_validated = incoming.remote_address_validated();
                 let mut reply = Vec::new();
-                match self.disk.shared.admit_quic(ip_key, is_validated, now) {
+                match self.jobs.shared.admit_quic(ip_key, is_validated, now) {
                     QuicDecision::Accept(guard) => {
                         match self.endpoint.accept(incoming, now, &mut reply, None) {
                             Ok((handle, connection)) => {
@@ -260,7 +313,7 @@ impl ServerCore {
                                         connection,
                                         exchanges: HashMap::new(),
                                         paused_reads: VecDeque::new(),
-                                        disk_state: PeerDiskState::default(),
+                                        gates: PeerGates::default(),
                                         tracked_send: Arc::new(AtomicUsize::new(0)),
                                         ip_key,
                                         guard,
@@ -275,7 +328,7 @@ impl ServerCore {
                             }
                             Err(error) => {
                                 drop(guard);
-                                self.disk
+                                self.jobs
                                     .record_rejection(classify_quic_error(&error.cause), now);
                                 if let Some(transmit) = error.response {
                                     self.push_endpoint_reply(transmit, reply);
@@ -289,12 +342,12 @@ impl ServerCore {
                         }
                     }
                     QuicDecision::Refuse(reason) => {
-                        self.disk.record_rejection(reason, now);
+                        self.jobs.record_rejection(reason, now);
                         let transmit = self.endpoint.refuse(incoming, &mut reply);
                         self.push_endpoint_reply(transmit, reply);
                     }
                     QuicDecision::Ignore(reason) => {
-                        self.disk.record_rejection(reason, now);
+                        self.jobs.record_rejection(reason, now);
                         self.endpoint.ignore(incoming);
                     }
                 }
@@ -354,10 +407,10 @@ impl ServerCore {
 
     pub(crate) fn accept_tcp(&mut self, remote: SocketAddr, now: Instant) -> Option<TcpId> {
         let ip_key = IpKey::from_ip(remote.ip());
-        let guard = match self.disk.shared.admit_tcp(ip_key, now) {
+        let guard = match self.jobs.shared.admit_tcp(ip_key, now) {
             Ok(guard) => guard,
             Err(reason) => {
-                self.disk.record_rejection(reason, now);
+                self.jobs.record_rejection(reason, now);
                 return None;
             }
         };
@@ -371,9 +424,10 @@ impl ServerCore {
             TcpPeer {
                 link,
                 exchanges: HashMap::new(),
-                disk_state: PeerDiskState::default(),
+                gates: PeerGates::default(),
                 tracked_send: Arc::new(AtomicUsize::new(0)),
                 guard,
+                remote_ip: remote.ip(),
                 handshake_deadline: Some(now + HANDSHAKE_TIMEOUT),
                 queued_flush: false,
                 armed_deadline: None,
@@ -397,11 +451,11 @@ impl ServerCore {
             let mut has_violation = false;
             for event in events {
                 if peer
-                    .handle_event(id, event, &self.catalog, &mut self.disk, now)
+                    .handle_event(id, event, &self.backends, &mut self.jobs, now)
                     .is_err()
                 {
                     peer.close();
-                    self.disk
+                    self.jobs
                         .record_rejection(RejectionReason::ProtocolError, now);
                     has_violation = true;
                     break;
@@ -413,15 +467,15 @@ impl ServerCore {
                     // rustls already queued the fatal alert record, which flushes on the next poll without sending close_notify
                     Err(TlsMuxError::Tls(_)) => {
                         peer.exchanges.clear();
-                        self.disk.record_rejection(RejectionReason::TlsOrAlpn, now);
+                        self.jobs.record_rejection(RejectionReason::TlsOrAlpn, now);
                     }
                     Err(TlsMuxError::NoApplicationProtocol) => {
                         peer.close();
-                        self.disk.record_rejection(RejectionReason::TlsOrAlpn, now);
+                        self.jobs.record_rejection(RejectionReason::TlsOrAlpn, now);
                     }
                     Err(TlsMuxError::Mux(MuxError::Protocol(_))) => {
                         peer.close();
-                        self.disk
+                        self.jobs
                             .record_rejection(RejectionReason::ProtocolError, now);
                     }
                     Err(_) => peer.close(),
@@ -470,7 +524,7 @@ impl ServerCore {
             };
             peer.queued_flush = false;
             if !peer.link.is_closing() {
-                peer.refill_responses(id, &mut self.disk);
+                peer.refill_responses(id, &mut self.jobs);
                 peer.sync_memory();
             }
             let mut budget_left = TCP_WRITE_BUDGET;
@@ -485,7 +539,7 @@ impl ServerCore {
                     }
                     Ok(false) => {
                         peer.sync_memory();
-                        if peer.link.is_closing() || !peer.refill_responses(id, &mut self.disk) {
+                        if peer.link.is_closing() || !peer.refill_responses(id, &mut self.jobs) {
                             break Ok(());
                         }
                         peer.sync_memory();
@@ -524,7 +578,12 @@ impl ServerCore {
 
     pub(crate) fn handle_completion(&mut self, completion: Completion, now: Instant) {
         match completion {
-            Completion::Disk { target, outcome } => self.finish_body(target, outcome, now),
+            Completion::Disk { target, outcome } => self.finish_body(target, outcome, None, now),
+            Completion::Router {
+                target,
+                outcome,
+                reply,
+            } => self.finish_body(target, outcome, Some(reply), now),
         }
     }
 
@@ -550,14 +609,18 @@ impl ServerCore {
                         if !peer.connection.is_closed() {
                             if peer.handshake_deadline.is_some_and(|due| now >= due) {
                                 peer.close_connection(now, ERR_PROTOCOL);
-                                self.disk
+                                self.jobs
                                     .record_rejection(RejectionReason::HandshakeTimeout, now);
                             } else if find_header_deadline(&peer.exchanges)
                                 .is_some_and(|due| now >= due)
                             {
                                 peer.close_connection(now, ERR_PROTOCOL);
-                                self.disk
+                                self.jobs
                                     .record_rejection(RejectionReason::HeaderTimeout, now);
+                            } else if find_body_deadline(&peer.exchanges)
+                                .is_some_and(|due| now >= due)
+                            {
+                                peer.close_connection(now, ERR_PROTOCOL);
                             } else if find_send_deadline(&peer.exchanges)
                                 .is_some_and(|due| now >= due)
                             {
@@ -580,10 +643,11 @@ impl ServerCore {
                         Some(Some(RejectionReason::HandshakeTimeout))
                     } else if peer.find_header_deadline().is_some_and(|due| now >= due) {
                         Some(Some(RejectionReason::HeaderTimeout))
-                    } else if peer
-                        .link
-                        .write_stall_deadline()
-                        .is_some_and(|due| now >= due)
+                    } else if find_body_deadline(&peer.exchanges).is_some_and(|due| now >= due)
+                        || peer
+                            .link
+                            .write_stall_deadline()
+                            .is_some_and(|due| now >= due)
                         || peer.link.mux_mut().handle_timeout(now).is_err()
                     {
                         Some(None)
@@ -594,7 +658,7 @@ impl ServerCore {
                         self.tcp.remove(&id);
                         self.ready_tcp.push_back(id);
                         if let Some(reason) = reason {
-                            self.disk.record_rejection(reason, now);
+                            self.jobs.record_rejection(reason, now);
                         }
                     } else {
                         self.sync_tcp_timer(id);
@@ -609,7 +673,15 @@ impl ServerCore {
         self.resume_memory_paused_with_floor(now, None);
     }
 
-    fn finish_body(&mut self, target: ExchangeTarget, outcome: BodyOutcome, now: Instant) {
+    /// Applies a completion to its exchange. The peer counts the bytes of a reply before `reply` lets them go, so they
+    /// stay counted across the hand from the router thread.
+    fn finish_body(
+        &mut self,
+        target: ExchangeTarget,
+        outcome: BodyOutcome,
+        reply: Option<MemoryGuard>,
+        now: Instant,
+    ) {
         match target {
             ExchangeTarget::Quic {
                 handle,
@@ -618,12 +690,14 @@ impl ServerCore {
             } => {
                 let is_live = match self.quic.get_mut(&handle) {
                     Some(peer) if peer.generation == generation && !peer.connection.is_closed() => {
-                        let _ = peer.finish_body(handle, stream_id, outcome, &mut self.disk, now);
+                        let _ = peer.finish_body(handle, stream_id, outcome, &mut self.jobs, now);
                         peer.sync_memory();
+                        drop(reply);
                         true
                     }
                     _ => {
                         drop(outcome);
+                        drop(reply);
                         false
                     }
                 };
@@ -638,10 +712,12 @@ impl ServerCore {
                     Some(peer) if !peer.link.is_closing() => {
                         peer.finish_body(stream_id, outcome);
                         peer.sync_memory();
+                        drop(reply);
                         true
                     }
                     _ => {
                         drop(outcome);
+                        drop(reply);
                         false
                     }
                 };
@@ -658,7 +734,7 @@ impl ServerCore {
         self.resume_paused_disk_reads();
         let mut ip_blocked = Vec::new();
         while let Some(target) = self.paused_peers.pop_front() {
-            if self.disk.shared.should_pause_for_memory(None) {
+            if self.jobs.shared.should_pause_for_memory(None) {
                 self.paused_peers.push_front(target);
                 break;
             }
@@ -704,6 +780,7 @@ impl ServerCore {
         }
         self.paused_peers.extend(ip_blocked);
         self.resume_paused_disk_opens();
+        self.resume_paused_starts();
     }
 
     fn compact_paused_peers(&mut self) {
@@ -723,39 +800,54 @@ impl ServerCore {
                 }),
             });
         }
-        if self.disk.paused_reads.len() > peer_cap {
+        if self.jobs.paused_reads.len() > peer_cap {
             let (quic, tcp) = (&self.quic, &self.tcp);
-            self.disk.paused_reads.retain(|&target| match target {
+            self.jobs.paused_reads.retain(|&target| match target {
                 PeerTarget::Quic(handle, generation) => quic.get(&handle).is_some_and(|peer| {
                     peer.generation == generation
                         && !peer.connection.is_closed()
-                        && peer.disk_state.is_read_paused
+                        && peer.gates.is_read_paused
                 }),
                 PeerTarget::Tcp(id) => tcp
                     .get(&id)
-                    .is_some_and(|peer| !peer.link.is_closing() && peer.disk_state.is_read_paused),
+                    .is_some_and(|peer| !peer.link.is_closing() && peer.gates.is_read_paused),
             });
         }
-        if self.disk.paused_opens.len() > peer_cap {
+        if self.jobs.paused_opens.len() > peer_cap {
             let (quic, tcp) = (&self.quic, &self.tcp);
-            self.disk.paused_opens.retain(|&target| match target {
+            self.jobs.paused_opens.retain(|&target| match target {
                 PeerTarget::Quic(handle, generation) => quic.get(&handle).is_some_and(|peer| {
                     peer.generation == generation
                         && !peer.connection.is_closed()
-                        && peer.disk_state.is_open_paused
+                        && peer.gates.is_open_paused
                 }),
                 PeerTarget::Tcp(id) => tcp
                     .get(&id)
-                    .is_some_and(|peer| !peer.link.is_closing() && peer.disk_state.is_open_paused),
+                    .is_some_and(|peer| !peer.link.is_closing() && peer.gates.is_open_paused),
+            });
+        }
+        if self.jobs.paused_starts.len() > peer_cap {
+            let (quic, tcp) = (&self.quic, &self.tcp);
+            self.jobs.paused_starts.retain(|&target| match target {
+                PeerTarget::Quic(handle, generation) => quic.get(&handle).is_some_and(|peer| {
+                    peer.generation == generation
+                        && !peer.connection.is_closed()
+                        && peer.gates.is_start_paused
+                }),
+                PeerTarget::Tcp(id) => tcp
+                    .get(&id)
+                    .is_some_and(|peer| !peer.link.is_closing() && peer.gates.is_start_paused),
             });
         }
     }
 
+    // @INVARIANT The next static chunk reads the rule of the gates, since a read on the whole counter closes a cycle
+    // with the waiting opens that hold the counter at the cap while the open files wait for it
     fn resume_paused_disk_reads(&mut self) {
         let mut ip_blocked = Vec::new();
-        while let Some(target) = self.disk.paused_reads.pop_front() {
-            if self.disk.shared.should_pause_for_memory(None) {
-                self.disk.paused_reads.push_front(target);
+        while let Some(target) = self.jobs.paused_reads.pop_front() {
+            if !self.jobs.shared.passes_memory_gates(None) {
+                self.jobs.paused_reads.push_front(target);
                 break;
             }
             let is_ip_blocked = match target {
@@ -767,15 +859,15 @@ impl ServerCore {
                         continue;
                     }
                     if peer.connection.is_closed() {
-                        peer.disk_state.clear();
+                        peer.gates.clear();
                         continue;
                     }
-                    if peer.guard.should_pause_for_memory() {
+                    if !peer.guard.passes_memory_gates() {
                         true
                     } else {
-                        peer.disk_state.step_paused_read(
+                        peer.gates.step_paused_read(
                             &mut peer.exchanges,
-                            &mut self.disk,
+                            &mut self.jobs,
                             |stream_id| ExchangeTarget::Quic {
                                 handle,
                                 generation,
@@ -791,15 +883,15 @@ impl ServerCore {
                         continue;
                     };
                     if peer.link.is_closing() {
-                        peer.disk_state.clear();
+                        peer.gates.clear();
                         continue;
                     }
-                    if peer.guard.should_pause_for_memory() {
+                    if !peer.guard.passes_memory_gates() {
                         true
                     } else {
-                        peer.disk_state.step_paused_read(
+                        peer.gates.step_paused_read(
                             &mut peer.exchanges,
-                            &mut self.disk,
+                            &mut self.jobs,
                             |stream_id| ExchangeTarget::Tcp { id, stream_id },
                         );
                         peer.sync_memory();
@@ -811,14 +903,14 @@ impl ServerCore {
                 ip_blocked.push(target);
             }
         }
-        self.disk.paused_reads.extend(ip_blocked);
+        self.jobs.paused_reads.extend(ip_blocked);
     }
 
     fn resume_paused_disk_opens(&mut self) {
         let mut ip_blocked = Vec::new();
-        while let Some(target) = self.disk.paused_opens.pop_front() {
-            if self.disk.shared.is_globally_open_blocked() {
-                self.disk.paused_opens.push_front(target);
+        while let Some(target) = self.jobs.paused_opens.pop_front() {
+            if self.jobs.shared.is_globally_open_blocked() {
+                self.jobs.paused_opens.push_front(target);
                 break;
             }
             let step = match target {
@@ -830,20 +922,20 @@ impl ServerCore {
                         continue;
                     }
                     if peer.connection.is_closed() {
-                        peer.disk_state.clear();
+                        peer.gates.clear();
                         continue;
                     }
-                    let outcome = peer.disk_state.step_paused_open(
+                    let outcome = peer.gates.step_paused_open(
                         &mut peer.exchanges,
                         &peer.guard,
-                        &mut self.disk,
+                        &mut self.jobs,
                         |stream_id| ExchangeTarget::Quic {
                             handle,
                             generation,
                             stream_id,
                         },
                     );
-                    if outcome == OpenStep::Dispatched {
+                    if outcome == GateStep::Dispatched {
                         peer.sync_memory();
                     }
                     outcome
@@ -853,30 +945,90 @@ impl ServerCore {
                         continue;
                     };
                     if peer.link.is_closing() {
-                        peer.disk_state.clear();
+                        peer.gates.clear();
                         continue;
                     }
-                    let outcome = peer.disk_state.step_paused_open(
+                    let outcome = peer.gates.step_paused_open(
                         &mut peer.exchanges,
                         &peer.guard,
-                        &mut self.disk,
+                        &mut self.jobs,
                         |stream_id| ExchangeTarget::Tcp { id, stream_id },
                     );
-                    if outcome == OpenStep::Dispatched {
+                    if outcome == GateStep::Dispatched {
                         peer.sync_memory();
                     }
                     outcome
                 }
             };
-            if step == OpenStep::Blocked {
-                if self.disk.shared.is_globally_open_blocked() {
-                    self.disk.paused_opens.push_front(target);
+            if step == GateStep::Blocked {
+                if self.jobs.shared.is_globally_open_blocked() {
+                    self.jobs.paused_opens.push_front(target);
                     break;
                 }
                 ip_blocked.push(target);
             }
         }
-        self.disk.paused_opens.extend(ip_blocked);
+        self.jobs.paused_opens.extend(ip_blocked);
+    }
+
+    fn resume_paused_starts(&mut self) {
+        let mut ip_blocked = Vec::new();
+        while let Some(target) = self.jobs.paused_starts.pop_front() {
+            if self.jobs.shared.is_globally_start_blocked() {
+                self.jobs.paused_starts.push_front(target);
+                break;
+            }
+            let step = match target {
+                PeerTarget::Quic(handle, generation) => {
+                    let Some(peer) = self.quic.get_mut(&handle) else {
+                        continue;
+                    };
+                    if peer.generation != generation {
+                        continue;
+                    }
+                    if peer.connection.is_closed() {
+                        peer.gates.clear();
+                        continue;
+                    }
+                    let peer_ip = peer.connection.remote_address().ip();
+                    peer.gates.step_paused_start(
+                        &mut peer.exchanges,
+                        &peer.guard,
+                        &mut self.jobs,
+                        peer_ip,
+                        |stream_id| ExchangeTarget::Quic {
+                            handle,
+                            generation,
+                            stream_id,
+                        },
+                    )
+                }
+                PeerTarget::Tcp(id) => {
+                    let Some(peer) = self.tcp.get_mut(&id) else {
+                        continue;
+                    };
+                    if peer.link.is_closing() {
+                        peer.gates.clear();
+                        continue;
+                    }
+                    peer.gates.step_paused_start(
+                        &mut peer.exchanges,
+                        &peer.guard,
+                        &mut self.jobs,
+                        peer.remote_ip,
+                        |stream_id| ExchangeTarget::Tcp { id, stream_id },
+                    )
+                }
+            };
+            if step == GateStep::Blocked {
+                if self.jobs.shared.is_globally_start_blocked() {
+                    self.jobs.paused_starts.push_front(target);
+                    break;
+                }
+                ip_blocked.push(target);
+            }
+        }
+        self.jobs.paused_starts.extend(ip_blocked);
     }
 
     fn resume_quic_reads(
@@ -906,11 +1058,11 @@ impl ServerCore {
                 }
             }
             if peer
-                .read_stream(handle, stream_id, &self.catalog, &mut self.disk, now)
+                .read_stream(handle, stream_id, &self.backends, &mut self.jobs, now)
                 .is_err()
             {
                 peer.close_connection(now, ERR_PROTOCOL);
-                self.disk
+                self.jobs
                     .record_rejection(RejectionReason::ProtocolError, now);
                 break;
             }
@@ -953,11 +1105,11 @@ impl ServerCore {
                         break;
                     };
                     if peer
-                        .handle_event(handle, event, &self.catalog, &mut self.disk, now)
+                        .handle_event(handle, event, &self.backends, &mut self.jobs, now)
                         .is_err()
                     {
                         peer.close_connection(now, ERR_PROTOCOL);
-                        self.disk
+                        self.jobs
                             .record_rejection(RejectionReason::ProtocolError, now);
                         break;
                     }
@@ -967,7 +1119,7 @@ impl ServerCore {
                     while let Some(event) = peer.connection.poll() {
                         if let Event::ConnectionLost { reason } = event {
                             if peer.guard.is_handshaking() {
-                                self.disk
+                                self.jobs
                                     .record_rejection(classify_quic_error(&reason), now);
                             }
                             peer.clear_state();
@@ -1051,6 +1203,9 @@ impl ServerCore {
                 .then(|| find_header_deadline(&peer.exchanges))
                 .flatten(),
             is_open
+                .then(|| find_body_deadline(&peer.exchanges))
+                .flatten(),
+            is_open
                 .then(|| find_send_deadline(&peer.exchanges))
                 .flatten(),
         ]
@@ -1076,6 +1231,7 @@ impl ServerCore {
                     peer.link.write_stall_deadline(),
                     peer.handshake_deadline,
                     peer.find_header_deadline(),
+                    find_body_deadline(&peer.exchanges),
                 ]
                 .into_iter()
                 .flatten()
@@ -1098,37 +1254,118 @@ enum PeerTarget {
 }
 
 #[rustfmt::skip]
-struct DiskQueues {
-    shared       : Arc<SharedLimits>,
-    worker       : usize,
-    pending      : VecDeque<Job>,
-    paused_reads : VecDeque<PeerTarget>,
-    paused_opens : VecDeque<PeerTarget>,
+struct JobQueues {
+    shared        : Arc<SharedLimits>,
+    worker        : usize,
+    pending       : VecDeque<Job>,
+    paused_reads  : VecDeque<PeerTarget>,
+    paused_opens  : VecDeque<PeerTarget>,
+    paused_starts : VecDeque<PeerTarget>,
 }
 
-impl DiskQueues {
+impl JobQueues {
     fn record_rejection(&self, reason: RejectionReason, now: Instant) {
         self.shared.record_rejection(self.worker, reason, now);
     }
 }
 
+struct Backends {
+    catalog: Arc<Catalog>,
+    router: Arc<Router>,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum OpenStep {
+enum GateStep {
     Dispatched,
     Blocked,
     Empty,
 }
 
 #[derive(Default)]
-struct PeerDiskState {
+struct PeerGates {
     is_read_paused: bool,
     is_open_paused: bool,
+    is_start_paused: bool,
 }
 
-impl PeerDiskState {
+impl PeerGates {
     fn clear(&mut self) {
         self.is_read_paused = false;
         self.is_open_paused = false;
+        self.is_start_paused = false;
+    }
+
+    fn start_job<S: Copy + Eq + Hash>(
+        &mut self,
+        exchanges: &mut HashMap<S, Exchange>,
+        guard: &PeerGuard,
+        target: ExchangeTarget,
+        stream_id: S,
+        start: Box<RouterStart>,
+        peer_ip: IpAddr,
+        jobs: &mut JobQueues,
+    ) {
+        let Some(exchange) = exchanges.get_mut(&stream_id) else {
+            return;
+        };
+        if let Some(slot) = jobs.shared.try_acquire_router_job(guard.ip_counters()) {
+            let (job, lease) = start.into_job(target, slot, peer_ip);
+            exchange.body_flow = BodyFlow::InRouter(lease, None);
+            jobs.pending.push_back(Job::Router(job));
+        } else {
+            exchange.body_flow = BodyFlow::PausedStart(start);
+            if !self.is_start_paused {
+                self.is_start_paused = true;
+                jobs.paused_starts.push_back(target.peer());
+            }
+        }
+    }
+
+    fn step_paused_start<S: Copy + Eq + Hash>(
+        &mut self,
+        exchanges: &mut HashMap<S, Exchange>,
+        guard: &PeerGuard,
+        jobs: &mut JobQueues,
+        peer_ip: IpAddr,
+        make_target: impl FnOnce(S) -> ExchangeTarget,
+    ) -> GateStep {
+        let mut candidate = None;
+        let mut has_more = false;
+        for (&stream_id, exchange) in exchanges.iter() {
+            if matches!(exchange.body_flow, BodyFlow::PausedStart(_)) {
+                if candidate.is_none() {
+                    candidate = Some(stream_id);
+                } else {
+                    has_more = true;
+                    break;
+                }
+            }
+        }
+        let Some(stream_id) = candidate else {
+            self.is_start_paused = false;
+            return GateStep::Empty;
+        };
+        let Some(slot) = jobs.shared.try_acquire_router_job(guard.ip_counters()) else {
+            return GateStep::Blocked;
+        };
+        if let Some(exchange) = exchanges.get_mut(&stream_id)
+            && let BodyFlow::PausedStart(start) =
+                mem::replace(&mut exchange.body_flow, BodyFlow::None)
+        {
+            let target = make_target(stream_id);
+            let peer = target.peer();
+            let (job, lease) = start.into_job(target, slot, peer_ip);
+            exchange.body_flow = BodyFlow::InRouter(lease, None);
+            jobs.pending.push_back(Job::Router(job));
+            if has_more {
+                jobs.paused_starts.push_back(peer);
+            } else {
+                self.is_start_paused = false;
+            }
+        } else {
+            self.is_start_paused = false;
+        }
+        GateStep::Dispatched
     }
 
     fn start_open<S: Copy + Eq + Hash>(
@@ -1138,14 +1375,14 @@ impl PeerDiskState {
         target: ExchangeTarget,
         stream_id: S,
         head: RequestHead,
-        disk: &mut DiskQueues,
+        jobs: &mut JobQueues,
     ) {
         let Some(exchange) = exchanges.get_mut(&stream_id) else {
             return;
         };
-        if let Some(file_guard) = disk.shared.try_acquire_file(guard.ip_counters()) {
+        if let Some(file_guard) = jobs.shared.try_acquire_file(guard.ip_counters()) {
             exchange.body_flow = BodyFlow::InFlight(None);
-            disk.pending.push_back(Job::Disk(DiskRequest::Open {
+            jobs.pending.push_back(Job::Disk(DiskRequest::Open {
                 target,
                 head,
                 guard: file_guard,
@@ -1154,7 +1391,7 @@ impl PeerDiskState {
             exchange.body_flow = BodyFlow::PausedOpen(head);
             if !self.is_open_paused {
                 self.is_open_paused = true;
-                disk.paused_opens.push_back(target.peer());
+                jobs.paused_opens.push_back(target.peer());
             }
         }
     }
@@ -1165,26 +1402,27 @@ impl PeerDiskState {
         guard: &PeerGuard,
         target: ExchangeTarget,
         stream_id: S,
-        disk: &mut DiskQueues,
+        jobs: &mut JobQueues,
     ) {
         let Some(exchange) = exchanges.get_mut(&stream_id) else {
             return;
         };
-        if exchange.response.is_some() {
+        // A write runs on every flow, so the flow leaves its place only when it is a reader that waits for its next chunk
+        if exchange.response.is_some() || !matches!(exchange.body_flow, BodyFlow::Idle(_)) {
             return;
         }
         let BodyFlow::Idle(reader) = mem::replace(&mut exchange.body_flow, BodyFlow::None) else {
             return;
         };
-        if !guard.should_pause_for_memory() {
+        if guard.passes_memory_gates() {
             exchange.body_flow = BodyFlow::InFlight(None);
-            disk.pending
+            jobs.pending
                 .push_back(Job::Disk(DiskRequest::ReadChunk { target, reader }));
         } else {
             exchange.body_flow = BodyFlow::PausedRead(reader);
             if !self.is_read_paused {
                 self.is_read_paused = true;
-                disk.paused_reads.push_back(target.peer());
+                jobs.paused_reads.push_back(target.peer());
             }
         }
     }
@@ -1192,7 +1430,7 @@ impl PeerDiskState {
     fn step_paused_read<S: Copy>(
         &mut self,
         exchanges: &mut HashMap<S, Exchange>,
-        disk: &mut DiskQueues,
+        jobs: &mut JobQueues,
         make_target: impl FnOnce(S) -> ExchangeTarget,
     ) {
         let mut dispatched = None;
@@ -1214,10 +1452,10 @@ impl PeerDiskState {
         if let Some((stream_id, reader)) = dispatched {
             let target = make_target(stream_id);
             let peer = target.peer();
-            disk.pending
+            jobs.pending
                 .push_back(Job::Disk(DiskRequest::ReadChunk { target, reader }));
             if has_more {
-                disk.paused_reads.push_back(peer);
+                jobs.paused_reads.push_back(peer);
             } else {
                 self.is_read_paused = false;
             }
@@ -1230,9 +1468,9 @@ impl PeerDiskState {
         &mut self,
         exchanges: &mut HashMap<S, Exchange>,
         guard: &PeerGuard,
-        disk: &mut DiskQueues,
+        jobs: &mut JobQueues,
         make_target: impl FnOnce(S) -> ExchangeTarget,
-    ) -> OpenStep {
+    ) -> GateStep {
         let mut candidate = None;
         let mut has_more = false;
         for (&stream_id, exchange) in exchanges.iter() {
@@ -1247,10 +1485,10 @@ impl PeerDiskState {
         }
         let Some(stream_id) = candidate else {
             self.is_open_paused = false;
-            return OpenStep::Empty;
+            return GateStep::Empty;
         };
-        let Some(file_guard) = disk.shared.try_acquire_file(guard.ip_counters()) else {
-            return OpenStep::Blocked;
+        let Some(file_guard) = jobs.shared.try_acquire_file(guard.ip_counters()) else {
+            return GateStep::Blocked;
         };
         if let Some(exchange) = exchanges.get_mut(&stream_id)
             && let BodyFlow::PausedOpen(head) =
@@ -1258,20 +1496,20 @@ impl PeerDiskState {
         {
             let target = make_target(stream_id);
             let peer = target.peer();
-            disk.pending.push_back(Job::Disk(DiskRequest::Open {
+            jobs.pending.push_back(Job::Disk(DiskRequest::Open {
                 target,
                 head,
                 guard: file_guard,
             }));
             if has_more {
-                disk.paused_opens.push_back(peer);
+                jobs.paused_opens.push_back(peer);
             } else {
                 self.is_open_paused = false;
             }
         } else {
             self.is_open_paused = false;
         }
-        OpenStep::Dispatched
+        GateStep::Dispatched
     }
 }
 
@@ -1326,7 +1564,7 @@ struct QuicPeer {
     connection         : Connection,
     exchanges          : HashMap<StreamId, Exchange>,
     paused_reads       : VecDeque<StreamId>,
-    disk_state         : PeerDiskState,
+    gates              : PeerGates,
     tracked_send       : Arc<AtomicUsize>,
     ip_key             : IpKey,
     guard              : PeerGuard,
@@ -1349,7 +1587,7 @@ impl QuicPeer {
         self.guard.finish_handshake();
         self.exchanges.clear();
         self.paused_reads.clear();
-        self.disk_state.clear();
+        self.gates.clear();
     }
 
     fn pause_stream_read(&mut self, id: StreamId) {
@@ -1363,15 +1601,19 @@ impl QuicPeer {
 
     fn sync_memory(&mut self) {
         if self.connection.is_closed() {
-            self.guard.sync_memory(0);
+            self.guard.sync_memory(0, 0);
             return;
         }
         let mut stream_bytes = 0usize;
+        let mut waiting_bytes = 0usize;
         for exchange in self.exchanges.values() {
             stream_bytes += exchange.heap_bytes();
+            waiting_bytes += exchange.waiting_bytes();
         }
-        self.guard
-            .sync_memory(stream_bytes + self.tracked_send.load(Ordering::Relaxed));
+        self.guard.sync_memory(
+            stream_bytes + self.tracked_send.load(Ordering::Relaxed),
+            waiting_bytes,
+        );
     }
 
     fn finish_body(
@@ -1379,11 +1621,22 @@ impl QuicPeer {
         handle: ConnectionHandle,
         id: StreamId,
         outcome: BodyOutcome,
-        disk: &mut DiskQueues,
+        jobs: &mut JobQueues,
         now: Instant,
     ) -> Option<()> {
-        match self.exchanges.get_mut(&id)?.finish_body(outcome) {
-            Ok(true) => self.write_stream(handle, id, disk, now, false),
+        let is_retry = outcome.is_retry_1rtt();
+        let exchange = self.exchanges.get_mut(&id)?;
+        match exchange.finish_body(outcome) {
+            Ok(true) => {
+                if is_retry && !exchange.is_recv_done {
+                    let _ = self
+                        .connection
+                        .recv_stream(id)
+                        .stop(VarInt::from_u32(ERR_BODY_IGNORED));
+                    exchange.is_recv_done = true;
+                }
+                self.write_stream(handle, id, jobs, now, false);
+            }
             Ok(false) => {}
             Err(code) => {
                 let _ = self.connection.send_stream(id).reset(code);
@@ -1397,8 +1650,8 @@ impl QuicPeer {
         &mut self,
         handle: ConnectionHandle,
         event: Event,
-        catalog: &Catalog,
-        disk: &mut DiskQueues,
+        backends: &Backends,
+        jobs: &mut JobQueues,
         now: Instant,
     ) -> Result<(), Violation> {
         match event {
@@ -1406,13 +1659,13 @@ impl QuicPeer {
                 self.handshake_deadline = None;
                 self.guard.finish_handshake();
                 if let Err(reason) = self.guard.admit_ip(self.ip_key, now) {
-                    disk.record_rejection(reason, now);
+                    jobs.record_rejection(reason, now);
                     self.close_connection(now, ERR_PROTOCOL);
                 }
             }
             Event::ConnectionLost { reason } => {
                 if self.guard.is_handshaking() {
-                    disk.record_rejection(classify_quic_error(&reason), now);
+                    jobs.record_rejection(classify_quic_error(&reason), now);
                 }
                 self.clear_state();
             }
@@ -1428,19 +1681,21 @@ impl QuicPeer {
                     if self.guard.should_pause_for_memory() {
                         self.pause_stream_read(id);
                     } else {
-                        self.read_stream(handle, id, catalog, disk, now)?;
+                        self.read_stream(handle, id, backends, jobs, now)?;
                     }
                 }
             }
             Event::Stream(StreamEvent::Readable { id }) => {
-                if self.guard.should_pause_for_memory() {
+                // The bytes of a reserved body fill memory counted before they arrived, so its reads skip the pause
+                let is_uploading = self.exchanges.get(&id).is_some_and(Exchange::is_uploading);
+                if !is_uploading && self.guard.should_pause_for_memory() {
                     self.pause_stream_read(id);
                 } else {
-                    self.read_stream(handle, id, catalog, disk, now)?;
+                    self.read_stream(handle, id, backends, jobs, now)?;
                 }
             }
             Event::Stream(StreamEvent::Writable { id }) => {
-                self.write_stream(handle, id, disk, now, true);
+                self.write_stream(handle, id, jobs, now, true);
             }
             Event::Stream(StreamEvent::Finished { id }) => {
                 if let Some(exchange) = self.exchanges.get_mut(&id) {
@@ -1467,8 +1722,8 @@ impl QuicPeer {
         &mut self,
         handle: ConnectionHandle,
         id: StreamId,
-        catalog: &Catalog,
-        disk: &mut DiskQueues,
+        backends: &Backends,
+        jobs: &mut JobQueues,
         now: Instant,
     ) -> Result<(), Violation> {
         let Some(exchange) = self.exchanges.get_mut(&id) else {
@@ -1483,14 +1738,17 @@ impl QuicPeer {
         let mut send_reset = None;
         loop {
             match chunks.next(usize::MAX) {
-                Ok(Some(chunk)) => match exchange.take(&chunk.bytes, false, catalog) {
-                    Ok(Some(taken)) => parsed = Some(taken),
-                    Ok(None) => {}
-                    Err(violation) => {
-                        outcome = Err(violation);
-                        break;
+                Ok(Some(chunk)) => {
+                    match exchange.take(&chunk.bytes, false, backends, &self.guard, now) {
+                        // An upload returns a second `Taken` when its body completes, after a first one without a start
+                        Ok(Some(taken)) => parsed = Some(taken),
+                        Ok(None) => {}
+                        Err(violation) => {
+                            outcome = Err(violation);
+                            break;
+                        }
                     }
-                },
+                }
                 Ok(None) => {
                     outcome = exchange.on_recv_fin();
                     break;
@@ -1520,22 +1778,29 @@ impl QuicPeer {
                     .stop(VarInt::from_u32(ERR_BODY_IGNORED));
                 exchange.is_recv_done = true;
             }
-            if let Some(head) = parsed.static_query {
-                let target = ExchangeTarget::Quic {
-                    handle,
-                    generation: self.generation,
-                    stream_id: id,
-                };
-                self.disk_state.start_open(
-                    &mut self.exchanges,
-                    &self.guard,
-                    target,
-                    id,
-                    head,
-                    disk,
-                );
-            } else {
-                self.write_stream(handle, id, disk, now, false);
+            let target = ExchangeTarget::Quic {
+                handle,
+                generation: self.generation,
+                stream_id: id,
+            };
+            match parsed.start {
+                Some(Start::Static(head)) => {
+                    self.gates
+                        .start_open(&mut self.exchanges, &self.guard, target, id, head, jobs);
+                }
+                Some(Start::Router(start)) => {
+                    let peer_ip = self.connection.remote_address().ip();
+                    self.gates.start_job(
+                        &mut self.exchanges,
+                        &self.guard,
+                        target,
+                        id,
+                        start,
+                        peer_ip,
+                        jobs,
+                    );
+                }
+                None => self.write_stream(handle, id, jobs, now, false),
             }
         }
         forget_if_done(&mut self.exchanges, id);
@@ -1569,7 +1834,7 @@ impl QuicPeer {
         &mut self,
         handle: ConnectionHandle,
         id: StreamId,
-        disk: &mut DiskQueues,
+        jobs: &mut JobQueues,
         now: Instant,
         is_from_writable: bool,
     ) {
@@ -1644,8 +1909,8 @@ impl QuicPeer {
             generation: self.generation,
             stream_id: id,
         };
-        self.disk_state
-            .schedule_next_chunk(&mut self.exchanges, &self.guard, target, id, disk);
+        self.gates
+            .schedule_next_chunk(&mut self.exchanges, &self.guard, target, id, jobs);
         self.sync_memory();
         forget_if_done(&mut self.exchanges, id);
     }
@@ -1655,9 +1920,10 @@ impl QuicPeer {
 struct TcpPeer {
     link               : TlsMux,
     exchanges          : HashMap<u32, Exchange>,
-    disk_state         : PeerDiskState,
+    gates              : PeerGates,
     tracked_send       : Arc<AtomicUsize>,
     guard              : PeerGuard,
+    remote_ip          : IpAddr,
     handshake_deadline : Option<Instant>,
     queued_flush       : bool,
     armed_deadline     : Option<Instant>,
@@ -1668,16 +1934,19 @@ impl TcpPeer {
         self.link.close();
         self.handshake_deadline = None;
         self.exchanges.clear();
-        self.disk_state.clear();
+        self.gates.clear();
     }
 
     fn sync_memory(&mut self) {
         let mut extra_bytes = 0usize;
+        let mut waiting_bytes = 0usize;
         for exchange in self.exchanges.values() {
             extra_bytes += exchange.heap_bytes();
+            waiting_bytes += exchange.waiting_bytes();
         }
         self.guard.sync_memory(
             self.link.buffered_bytes() + extra_bytes + self.tracked_send.load(Ordering::Relaxed),
+            waiting_bytes,
         );
     }
 
@@ -1696,11 +1965,19 @@ impl TcpPeer {
         let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
             return;
         };
-        if let Err(code) = exchange.finish_body(outcome) {
-            self.link
-                .mux_mut()
-                .reset_send(stream_id, code.into_inner() as u32);
-            forget_if_done(&mut self.exchanges, stream_id);
+        let is_retry = outcome.is_retry_1rtt();
+        match exchange.finish_body(outcome) {
+            Ok(true) if is_retry && !exchange.is_recv_done => {
+                self.link.mux_mut().stop_recv(stream_id, ERR_BODY_IGNORED);
+                exchange.is_recv_done = true;
+            }
+            Ok(_) => {}
+            Err(code) => {
+                self.link
+                    .mux_mut()
+                    .reset_send(stream_id, code.into_inner() as u32);
+                forget_if_done(&mut self.exchanges, stream_id);
+            }
         }
     }
 
@@ -1709,17 +1986,17 @@ impl TcpPeer {
         &mut self,
         id: TcpId,
         event: MuxEvent,
-        catalog: &Catalog,
-        disk: &mut DiskQueues,
+        backends: &Backends,
+        jobs: &mut JobQueues,
         now: Instant,
     ) -> Result<(), Violation> {
         match event {
             MuxEvent::Headers { stream_id, payload } => {
                 self.exchanges.insert(stream_id, Exchange::new(false));
-                self.take(id, stream_id, &payload, catalog, disk, now)?;
+                self.take(id, stream_id, &payload, backends, jobs, now)?;
             }
             MuxEvent::Data { stream_id, payload } => {
-                self.take(id, stream_id, &payload, catalog, disk, now)?;
+                self.take(id, stream_id, &payload, backends, jobs, now)?;
             }
             MuxEvent::Fin { stream_id } => {
                 let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
@@ -1756,8 +2033,8 @@ impl TcpPeer {
         id: TcpId,
         stream_id: u32,
         bytes: &[u8],
-        catalog: &Catalog,
-        disk: &mut DiskQueues,
+        backends: &Backends,
+        jobs: &mut JobQueues,
         now: Instant,
     ) -> Result<(), Violation> {
         let mux = self.link.mux_mut();
@@ -1771,44 +2048,64 @@ impl TcpPeer {
             return Ok(());
         };
         let was_parsed = exchange.expected_len.is_some();
-        let mut static_open = None;
-        if let Some(parsed) = exchange.take(bytes, true, catalog)? {
+        let taken = exchange.take(bytes, true, backends, &self.guard, now)?;
+        if was_parsed || taken.is_some() {
+            let consumed = if was_parsed {
+                bytes.len()
+            } else {
+                exchange.received
+            };
             mux.on_bytes_consumed(
                 stream_id,
-                exchange.received as u32,
-                MUX_INITIAL_REQ_STREAM_CREDIT,
-                false,
-            );
-            if parsed.stops_body && !exchange.is_recv_done {
-                mux.stop_recv(stream_id, ERR_BODY_IGNORED);
-                exchange.is_recv_done = true;
-            }
-            static_open = parsed.static_query;
-        } else if was_parsed {
-            mux.on_bytes_consumed(
-                stream_id,
-                bytes.len() as u32,
+                consumed as u32,
                 MUX_INITIAL_REQ_STREAM_CREDIT,
                 false,
             );
         } else if !exchange.is_recv_done {
             exchange.header_deadline.get_or_insert(now + HEADER_TIMEOUT);
         }
-        if let Some(head) = static_open {
-            self.disk_state.start_open(
-                &mut self.exchanges,
-                &self.guard,
-                ExchangeTarget::Tcp { id, stream_id },
-                stream_id,
-                head,
-                disk,
-            );
+        if exchange.is_uploading() {
+            // The head stays parked with the other heads, and the body bytes after it return their credit at once
+            mux.skip_credit_pause(stream_id);
+        }
+        let mut start = None;
+        if let Some(taken) = taken {
+            if taken.stops_body && !exchange.is_recv_done {
+                mux.stop_recv(stream_id, ERR_BODY_IGNORED);
+                exchange.is_recv_done = true;
+            }
+            start = taken.start;
+        }
+        let target = ExchangeTarget::Tcp { id, stream_id };
+        match start {
+            Some(Start::Static(head)) => {
+                self.gates.start_open(
+                    &mut self.exchanges,
+                    &self.guard,
+                    target,
+                    stream_id,
+                    head,
+                    jobs,
+                );
+            }
+            Some(Start::Router(start)) => {
+                self.gates.start_job(
+                    &mut self.exchanges,
+                    &self.guard,
+                    target,
+                    stream_id,
+                    start,
+                    self.remote_ip,
+                    jobs,
+                );
+            }
+            None => {}
         }
         forget_if_done(&mut self.exchanges, stream_id);
         Ok(())
     }
 
-    fn refill_responses(&mut self, id: TcpId, disk: &mut DiskQueues) -> bool {
+    fn refill_responses(&mut self, id: TcpId, jobs: &mut JobQueues) -> bool {
         let mux = self.link.mux_mut();
         let mut has_queued = false;
         let mut ready_streams = Vec::new();
@@ -1849,12 +2146,12 @@ impl TcpPeer {
             }
         }
         for stream_id in ready_streams {
-            self.disk_state.schedule_next_chunk(
+            self.gates.schedule_next_chunk(
                 &mut self.exchanges,
                 &self.guard,
                 ExchangeTarget::Tcp { id, stream_id },
                 stream_id,
-                disk,
+                jobs,
             );
         }
         self.exchanges.retain(|_, exchange| !exchange.is_done());
@@ -1864,10 +2161,24 @@ impl TcpPeer {
 
 enum BodyFlow {
     None,
+    Uploading(Box<Upload>),
+    /// A complete request to a route that waits at the router gate, freed whole by the I/O thread.
+    PausedStart(Box<RouterStart>),
+    /// A job handed to the router threads, with the code of a `STOP` that waits for its completion.
+    InRouter(LeaseHandle, Option<VarInt>),
     PausedOpen(RequestHead),
     InFlight(Option<VarInt>),
     Idle(StaticReader),
     PausedRead(StaticReader),
+}
+
+#[rustfmt::skip]
+struct Upload {
+    head     : RequestHead,
+    route    : RouteMatch,
+    body     : Vec<u8>,
+    body_len : usize,
+    guard    : MemoryGuard,
 }
 
 #[rustfmt::skip]
@@ -1876,6 +2187,7 @@ struct Exchange {
     received            : usize,
     expected_len        : Option<usize>,
     header_deadline     : Option<Instant>,
+    body_deadline       : Option<Instant>,
     send_deadline       : Option<Instant>,
     outgoing            : [Bytes; 2],
     unacked_chunks      : Arc<AtomicUsize>,
@@ -1896,6 +2208,7 @@ impl Exchange {
             received: 0,
             expected_len: None,
             header_deadline: None,
+            body_deadline: None,
             send_deadline: None,
             outgoing: [Bytes::new(), Bytes::new()],
             unacked_chunks: Arc::new(AtomicUsize::new(0)),
@@ -1914,26 +2227,42 @@ impl Exchange {
         self.response.as_ref().map_or(0, Response::heap_len)
     }
 
+    // @INVARIANT `InFlight` charges the chunk a disk thread reads, while the bytes of an upload and of a router job sit
+    // in their `MemoryGuard`, so those states do not add to this sum and their bytes count once
     fn heap_bytes(&self) -> usize {
-        let inflight = if matches!(self.body_flow, BodyFlow::InFlight(_)) {
-            STATIC_CHUNK_SIZE
-        } else {
-            0
+        let flow = match &self.body_flow {
+            BodyFlow::InFlight(_) => STATIC_CHUNK_SIZE,
+            BodyFlow::PausedOpen(head) => head.heap_len(),
+            _ => 0,
         };
-        self.request.capacity() + self.heap_response_bytes() + inflight
+        self.request.capacity() + self.heap_response_bytes() + flow
+    }
+
+    fn waiting_bytes(&self) -> usize {
+        match &self.body_flow {
+            BodyFlow::PausedOpen(head) => head.heap_len(),
+            _ => 0,
+        }
+    }
+
+    fn is_uploading(&self) -> bool {
+        matches!(self.body_flow, BodyFlow::Uploading(_))
     }
 
     fn defer_stop(&mut self, code: VarInt) -> bool {
-        let BodyFlow::InFlight(stopped) = &mut self.body_flow else {
-            return false;
+        let stopped = match &mut self.body_flow {
+            BodyFlow::InFlight(stopped) => stopped,
+            // A job still queued is cancelled, so its stream slot frees at once
+            BodyFlow::InRouter(lease, stopped) if !lease.try_cancel() => stopped,
+            _ => return false,
         };
         // Hold the stream slot until the in-flight job finishes
+        *stopped = Some(code);
         self.response = None;
         self.outgoing = [Bytes::new(), Bytes::new()];
         self.last_unacked_chunks = self.unacked_chunks.load(Ordering::Relaxed);
         self.awaiting_fin_ack = false;
         self.send_deadline = None;
-        *stopped = Some(code);
         true
     }
 
@@ -1941,7 +2270,7 @@ impl Exchange {
         if self.is_send_done {
             return Ok(false);
         }
-        if let BodyFlow::InFlight(Some(code)) = self.body_flow {
+        if let BodyFlow::InFlight(Some(code)) | BodyFlow::InRouter(_, Some(code)) = self.body_flow {
             drop(outcome);
             self.end_send();
             return Err(code);
@@ -1956,14 +2285,17 @@ impl Exchange {
     fn apply_body_outcome(&mut self, outcome: BodyOutcome) -> bool {
         match outcome {
             BodyOutcome::Head {
+                outcome,
                 content_type,
+                code,
                 total_len,
                 chunk,
                 next,
             } => {
                 let is_fin = next.is_none();
                 self.body_flow = next.map_or(BodyFlow::None, BodyFlow::Idle);
-                self.response = Some(Response::body_head(content_type, total_len, chunk, is_fin));
+                let head = Response::header_bytes(outcome, content_type, code, total_len);
+                self.response = Some(Response::body_head(head, chunk, is_fin));
                 true
             }
             BodyOutcome::Chunk { chunk, next } => {
@@ -1981,52 +2313,88 @@ impl Exchange {
         }
     }
 
+    /// Takes the bytes of a request. Returns a `Taken` when its head parses and again when the body of an upload
+    /// completes, and the handler of a route starts there without a wait for the `FIN`.
     fn take(
         &mut self,
         bytes: &[u8],
         is_tcp: bool,
-        catalog: &Catalog,
-    ) -> Result<Option<Parsed>, Violation> {
+        backends: &Backends,
+        guard: &PeerGuard,
+        now: Instant,
+    ) -> Result<Option<Taken>, Violation> {
         self.received += bytes.len();
         if let Some(expected) = self.expected_len {
-            return if self.received > expected {
-                Err(Violation)
-            } else {
-                Ok(None)
-            };
+            if self.received > expected {
+                return Err(Violation);
+            }
+            self.append_upload(bytes, now);
+            return Ok(self.finish_upload().map(|start| Taken {
+                stops_body: false,
+                start: Some(start),
+            }));
         }
         let max_head = MAX_REQUEST_HEADERS_BYTES as usize;
-        let slice = &bytes[..bytes.len().min(max_head - self.request.len())];
-        let needed = self.request.len() + slice.len();
+        let slice_len = bytes.len().min(max_head - self.request.len());
+        let needed = self.request.len() + slice_len;
         if needed > self.request.capacity() {
             let target = needed
                 .max(self.request.capacity().saturating_mul(2))
                 .min(max_head);
             self.request.reserve_exact(target - self.request.len());
         }
-        self.request.extend_from_slice(slice);
+        self.request.extend_from_slice(&bytes[..slice_len]);
         let Some(request) = parse_request(&self.request, self.is_early, is_tcp)? else {
             return Ok(None);
         };
-        let expected = request.head_len + request.body_len;
+        let head_len = request.head_len;
+        let expected = head_len + request.body_len;
         if self.received > expected {
             return Err(Violation);
         }
         self.expected_len = Some(expected);
         self.header_deadline = None;
-        let mut static_query = None;
+        let mut taken = Taken {
+            stops_body: request.body_len > 0,
+            start: None,
+        };
         if !self.is_send_done {
-            match answer(&request.op, catalog) {
+            match answer(&request.op, backends) {
                 Answer::Immediate(response) => self.response = Some(response),
-                Answer::Static(head) => static_query = Some(head),
+                Answer::Static(head) => taken.start = Some(Start::Static(head)),
+                Answer::Router(head, route) => {
+                    // The head is already in memory, so it is charged without a refusal and waits at its gate
+                    let mut memory = guard.charge_waiting(head.heap_len());
+                    if request.body_len == 0 {
+                        taken.start = Some(Start::Router(Box::new(RouterStart {
+                            head,
+                            route,
+                            body: Bytes::new(),
+                            guard: memory,
+                        })));
+                    } else if guard.try_reserve_body(&mut memory, request.body_len) {
+                        taken.stops_body = false;
+                        self.body_deadline = Some(now + BODY_TIMEOUT);
+                        self.body_flow = BodyFlow::Uploading(Box::new(Upload {
+                            head,
+                            route,
+                            body: Vec::new(),
+                            body_len: request.body_len,
+                            guard: memory,
+                        }));
+                    } else {
+                        self.response = Some(Response::gateway_error(TRANSPORT_ERR_BUSY));
+                    }
+                }
             }
         }
-        let parsed = Parsed {
-            stops_body: request.body_len > 0,
-            static_query,
-        };
-        self.request = Vec::new();
-        Ok(Some(parsed))
+        let head_buffer = mem::take(&mut self.request);
+        self.append_upload(&head_buffer[head_len..], now);
+        self.append_upload(&bytes[slice_len..], now);
+        if let Some(start) = self.finish_upload() {
+            taken.start = Some(start);
+        }
+        Ok(Some(taken))
     }
 
     fn on_recv_fin(&mut self) -> Result<(), Violation> {
@@ -2041,7 +2409,13 @@ impl Exchange {
     fn on_recv_reset(&mut self) -> Option<u32> {
         self.is_recv_done = true;
         self.header_deadline = None;
-        if self.expected_len.is_some() {
+        self.body_deadline = None;
+        // A reset before the last byte cancels an upload, and a start that waits at its gate goes whole with it
+        let is_cancelled = matches!(
+            self.body_flow,
+            BodyFlow::Uploading(_) | BodyFlow::PausedStart(_)
+        );
+        if self.expected_len.is_some() && !is_cancelled {
             return None;
         }
         self.end_send();
@@ -2054,6 +2428,7 @@ impl Exchange {
         self.last_unacked_chunks = 0;
         self.awaiting_fin_ack = false;
         self.send_deadline = None;
+        self.body_deadline = None;
         self.body_flow = BodyFlow::None;
         self.is_send_done = true;
     }
@@ -2061,16 +2436,65 @@ impl Exchange {
     fn is_done(&self) -> bool {
         self.is_send_done && self.is_recv_done
     }
+
+    /// Grows the body of an upload with the bytes that arrive, so a head that claims `16 MB` holds `0 B` until bytes
+    /// come. The buffer stays inside the reservation of its `MemoryGuard`.
+    fn append_upload(&mut self, part: &[u8], now: Instant) {
+        let BodyFlow::Uploading(upload) = &mut self.body_flow else {
+            return;
+        };
+        if part.is_empty() {
+            return;
+        }
+        let needed = upload.body.len() + part.len();
+        if needed > upload.body.capacity() {
+            let target = needed
+                .max(upload.body.capacity().saturating_mul(2))
+                .min(upload.body_len);
+            upload.body.reserve_exact(target - upload.body.len());
+        }
+        upload.body.extend_from_slice(part);
+        self.body_deadline = Some(now + BODY_TIMEOUT);
+    }
+
+    fn finish_upload(&mut self) -> Option<Start> {
+        if !self.is_uploading() || self.expected_len != Some(self.received) {
+            return None;
+        }
+        self.body_deadline = None;
+        let BodyFlow::Uploading(upload) = mem::replace(&mut self.body_flow, BodyFlow::None) else {
+            return None;
+        };
+        let Upload {
+            head,
+            route,
+            body,
+            guard,
+            ..
+        } = *upload;
+        Some(Start::Router(Box::new(RouterStart {
+            head,
+            route,
+            body: Bytes::from(body),
+            guard,
+        })))
+    }
 }
 
-struct Parsed {
+struct Taken {
     stops_body: bool,
-    static_query: Option<RequestHead>,
+    start: Option<Start>,
+}
+
+enum Start {
+    Static(RequestHead),
+    Router(Box<RouterStart>),
 }
 
 enum Answer {
     Immediate(Response),
     Static(RequestHead),
+    Router(RequestHead, RouteMatch),
 }
 
 struct Response {
@@ -2122,9 +2546,9 @@ impl Response {
         }
     }
 
-    fn body_head(content_type: u16, total_len: u32, chunk: Bytes, is_fin: bool) -> Self {
+    fn body_head(head: Bytes, chunk: Bytes, is_fin: bool) -> Self {
         Self {
-            head: Self::header_bytes(OUTCOME_OK, content_type, 0, total_len),
+            head,
             body: chunk,
             is_heap: true,
             is_fin,
@@ -2158,6 +2582,13 @@ fn find_header_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<Instant> 
         .values()
         .filter(|exchange| !exchange.is_read_paused)
         .filter_map(|exchange| exchange.header_deadline)
+        .min()
+}
+
+fn find_body_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<Instant> {
+    exchanges
+        .values()
+        .filter_map(|exchange| exchange.body_deadline)
         .min()
 }
 
@@ -2217,13 +2648,22 @@ enum Op<'a> {
     OpenApp { path: &'a str },
     ListApps,
     FetchSym { slug: &'a [u8] },
-    Query { slug: &'a str, path: &'a str },
+    Query(Call<'a>),
+    Action(Call<'a>),
+    Stream,
     InvalidMeta,
-    Unserved,
+}
+
+#[rustfmt::skip]
+struct Call<'a> {
+    slug         : &'a str,
+    path         : &'a str,
+    meta         : &'a [u8],
+    content_type : u16,
+    is_0rtt      : bool,
 }
 
 /// Parses a stream's opening request once its header, slug, route, and metadata have arrived.
-/// On 0-RTT streams, `REQ_FLAG_0RTT` is ORed in so header validation rejects non-0-RTT operations.
 fn parse_request(
     bytes: &[u8],
     is_early: bool,
@@ -2232,18 +2672,13 @@ fn parse_request(
     let Some(&op) = bytes.get(1) else {
         return Ok(None);
     };
-    let early_flag = if is_early { REQ_FLAG_0RTT } else { 0 };
     if op == WIRE_OP_OPEN_APP {
         let Some(head) = bytes.first_chunk::<FLIGHT1_REQUEST_SIZE>() else {
             return Ok(None);
         };
         let header = Flight1RequestHeader::from_le_bytes(head);
-        if is_tcp && header.flags & REQ_FLAG_0RTT != 0 {
-            return Err(Violation);
-        }
-        let flags = header.flags | early_flag;
-        validate_flight1_request_header(&Flight1RequestHeader { flags, ..header })
-            .map_err(|_| Violation)?;
+        check_early_flag(header.flags, is_early, is_tcp)?;
+        validate_flight1_request_header(&header).map_err(|_| Violation)?;
         let head_len = FLIGHT1_REQUEST_SIZE + usize::from(header.path_len);
         let Some(path) = bytes.get(FLIGHT1_REQUEST_SIZE..head_len) else {
             return Ok(None);
@@ -2260,11 +2695,8 @@ fn parse_request(
         return Ok(None);
     };
     let header = RequestHeader::from_le_bytes(head);
-    if is_tcp && header.flags & REQ_FLAG_0RTT != 0 {
-        return Err(Violation);
-    }
-    let flags = header.flags | early_flag;
-    validate_request_header(&RequestHeader { flags, ..header }).map_err(|_| Violation)?;
+    check_early_flag(header.flags, is_early, is_tcp)?;
+    validate_request_header(&header).map_err(|_| Violation)?;
     let slug_end = REQUEST_SIZE + usize::from(header.slug_len);
     let path_end = slug_end + usize::from(header.path_len);
     let head_len = path_end + usize::from(header.meta_len);
@@ -2278,19 +2710,25 @@ fn parse_request(
     let op = match header.wire_op {
         WIRE_OP_LIST_APPS => Op::ListApps,
         WIRE_OP_FETCH_SYM => Op::FetchSym { slug },
-        _ => {
+        wire_op => {
             let slug_str = core::str::from_utf8(slug).map_err(|_| Violation)?;
             let path = read_path(&bytes[slug_end..path_end])?;
             let meta = &bytes[path_end..head_len];
+            let call = Call {
+                slug: slug_str,
+                path,
+                meta,
+                content_type: header.content_type,
+                is_0rtt: header.flags & REQ_FLAG_0RTT != 0,
+            };
             if validate_meta_bytes(meta, MAX_SQE_META_PAIRS, true).is_err() {
                 Op::InvalidMeta
-            } else if header.wire_op == WIRE_OP_QUERY {
-                Op::Query {
-                    slug: slug_str,
-                    path,
-                }
+            } else if wire_op == WIRE_OP_QUERY {
+                Op::Query(call)
+            } else if wire_op == WIRE_OP_ACTION {
+                Op::Action(call)
             } else {
-                Op::Unserved
+                Op::Stream
             }
         }
     };
@@ -2301,6 +2739,17 @@ fn parse_request(
     }))
 }
 
+// @SECURITY On QUIC a stream opened while handshaking arrived in 0-RTT, so a header there without `REQ_FLAG_0RTT` is
+// a `Violation` and the validators check the flag the client sent. A flagged stream after the handshake stays legal,
+// since `quinn-proto 0.11.19` still decrypts 0-RTT packets after `Finished`. TCP does not carry early data.
+fn check_early_flag(flags: u16, is_early: bool, is_tcp: bool) -> Result<(), Violation> {
+    let is_flagged = flags & REQ_FLAG_0RTT != 0;
+    if (is_tcp && is_flagged) || (is_early && !is_flagged) {
+        return Err(Violation);
+    }
+    Ok(())
+}
+
 fn read_path(bytes: &[u8]) -> Result<&str, Violation> {
     core::str::from_utf8(bytes)
         .ok()
@@ -2308,7 +2757,8 @@ fn read_path(bytes: &[u8]) -> Result<&str, Violation> {
         .ok_or(Violation)
 }
 
-fn answer(op: &Op<'_>, catalog: &Catalog) -> Answer {
+fn answer(op: &Op<'_>, backends: &Backends) -> Answer {
+    let catalog = &backends.catalog;
     match op {
         Op::OpenApp { path } => match catalog.route(path) {
             Route::App(app) => Answer::Immediate(Response::flight1(
@@ -2330,15 +2780,33 @@ fn answer(op: &Op<'_>, catalog: &Catalog) -> Answer {
             Some(table) => Answer::Immediate(Response::unary(CONTENT_UTF8, table)),
             None => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
         },
-        Op::Query { slug, path } => match catalog.find_app(slug.as_bytes()) {
-            Some(_) => Answer::Static(RequestHead {
-                slug: (*slug).into(),
-                route: (*path).into(),
-            }),
-            None => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
-        },
+        Op::Query(call) | Op::Action(call) => {
+            let op = match op {
+                Op::Action(_) => CallOp::Action,
+                _ => CallOp::Query,
+            };
+            let head = RequestHead {
+                op,
+                slug: call.slug.into(),
+                route: call.path.into(),
+                meta: call.meta.into(),
+                content_type: call.content_type,
+                is_0rtt: call.is_0rtt,
+            };
+            if let Some(route) = backends.router.find_route(&head) {
+                return Answer::Router(head, route);
+            }
+            if head.op == CallOp::Query && catalog.find_app(call.slug.as_bytes()).is_some() {
+                // A static open reads the slug and the route, so it does not hold the metadata
+                return Answer::Static(RequestHead {
+                    meta: Box::default(),
+                    ..head
+                });
+            }
+            Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND))
+        }
+        Op::Stream => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
         Op::InvalidMeta => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_INVALID_ARG)),
-        Op::Unserved => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
     }
 }
 

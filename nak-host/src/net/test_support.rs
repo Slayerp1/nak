@@ -40,7 +40,7 @@ impl LocalServer {
             limits: nakd::ServerLimits::default(),
         };
         let site = Site::prepare(&options, now_secs).expect("nakd accepts the test folder");
-        let server = Server::start(&site).expect("nakd binds a loopback port");
+        let server = Server::start(&site, nakd::Router::new()).expect("nakd binds a loopback port");
         Self {
             server: Some(server),
             _keys: keys,

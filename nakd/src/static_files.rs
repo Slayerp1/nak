@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use bytes::Bytes;
 
 use nak_abi::wire::{
-    CONTENT_BYTES, MAX_SQE_RECV_LEN, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED,
+    CONTENT_BYTES, MAX_SQE_RECV_LEN, OUTCOME_OK, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED,
 };
 
 use crate::catalog::is_windows_device_name;
@@ -84,7 +84,9 @@ impl DiskRequest {
             } => {
                 let outcome = match static_dir.open_and_read_first(&head.slug, &head.route, guard) {
                     Ok(opened) => BodyOutcome::Head {
+                        outcome: OUTCOME_OK,
                         content_type: CONTENT_BYTES,
+                        code: 0,
                         total_len: opened.total_len,
                         chunk: opened.first_chunk,
                         next: opened.reader,

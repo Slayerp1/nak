@@ -18,7 +18,7 @@ use crate::limits::{
 };
 use crate::startup::{SECS_PER_DAY, first_expiry_warning_secs};
 use crate::static_files::{STATIC_CHUNK_SIZE, StaticOpenError};
-use crate::test_support::{NOW, SERVER_KEY, build_test_sizing};
+use crate::test_support::{NOW, SERVER_KEY, build_test_sizing, mark_early};
 
 #[test]
 fn cross_endpoint_zero_rtt_ticket_replay_is_rejected_on_the_second_core() {
@@ -36,7 +36,7 @@ fn cross_endpoint_zero_rtt_ticket_replay_is_rejected_on_the_second_core() {
 
     let mut first = harness.start_quic_at(config, ipv4_client(1, 51_000));
     assert!(first.connection.has_0rtt());
-    let early_stream = first.write(&list, true);
+    let early_stream = first.write(&mark_early(list), true);
 
     // Capture the raw Initial + 0-RTT UDP datagrams so an identical copy can be replayed to second_core
     let mut captured = Vec::new();
@@ -163,7 +163,7 @@ fn catalog_responses_stay_uncounted_while_static_chunks_count_in_flight_and_rele
     let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
 
     // Static QUERY reserves STATIC_CHUNK_SIZE while InFlight and keeps the chunk counted until ACKed
-    harness.hold_disk = true;
+    harness.hold_jobs = true;
     let mut static_quic = harness.connect_quic_at(config.clone(), ipv4_client(18, 52_800));
     let chunk_stream = static_quic.write(
         &build_request(WIRE_OP_QUERY, b"", b"/chunk.bin", b"", 0),
@@ -172,8 +172,8 @@ fn catalog_responses_stay_uncounted_while_static_chunks_count_in_flight_and_rele
     send_client_flight(&mut harness.core, &mut static_quic, harness.now);
     assert!(harness.core.shared().memory_used() >= STATIC_CHUNK_SIZE);
 
-    harness.hold_disk = false;
-    assert!(harness.drain_disk());
+    harness.hold_jobs = false;
+    assert!(harness.drain_jobs());
     let static_packets = drain_server_flight(&mut harness.core, harness.now);
     assert!(harness.core.shared().memory_used() >= STATIC_CHUNK_SIZE);
     feed_client_packets(&mut static_quic, &static_packets, harness.now);
@@ -261,7 +261,7 @@ fn global_memory_cap_pauses_admissions_and_inbound_reads_and_recovers_without_de
     // Slow client requests /big.bin (256 KB) without acknowledging packets so unacked chunks pass 96 KB
     let big_stream = slow_client.write(&query_big, true);
     send_client_flight(&mut harness.core, &mut slow_client, harness.now);
-    while harness.drain_disk() {}
+    while harness.drain_jobs() {}
     let mut initial_packets = drain_server_flight(&mut harness.core, harness.now);
     assert!(harness.core.shared().is_over_memory_cap());
 
@@ -849,7 +849,8 @@ fn mux_protocol_error_rejection_summary_60s_cadence_and_daily_delegation_warning
     let site = Site::prepare(&options, NOW).unwrap();
     assert!(site.notices().is_empty());
     let sizing = build_test_sizing(&site.limits);
-    let configs = ServerConfigs::build(&site, &sizing, Arc::new(SystemClock)).unwrap();
+    let configs =
+        ServerConfigs::build(&site, &sizing, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut core = ServerCore::new(site.catalog.clone(), &configs, 0);
     let t0 = Instant::now();
 
@@ -1005,7 +1006,7 @@ fn static_dir_four_layer_path_and_key_hardening_rejects_traversal_devices_symlin
         limits: ServerLimits::default(),
     };
     let keys_unused = TempDir::create("static-hardening-unused");
-    let mut harness = Harness::from_options(dir, keys_unused, &options, index);
+    let mut harness = Harness::from_options(dir, keys_unused, &options, index, Router::new());
 
     // Direct 16 MiB exact boundary succeeds
     let guard_ok = harness.core.shared().try_acquire_file(None).unwrap();
@@ -1495,7 +1496,7 @@ fn outbound_stall_deadlines_close_credit_and_socket_stalled_connections_while_sl
         true,
     );
     send_client_flight(&mut harness.core, &mut quic_unacked, t_unacked);
-    while harness.drain_disk() {}
+    while harness.drain_jobs() {}
     let _ = drain_server_flight(&mut harness.core, t_unacked);
     assert!(harness.core.shared().memory_used() >= 4 * STATIC_CHUNK_SIZE);
 
@@ -1661,7 +1662,7 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
         .unwrap();
     assert!(harness.pump_tcp(&mut waiting_honest).is_empty());
 
-    // 160 transient TCP connections churning while open_files == 1024 compact DiskQueues paused_opens
+    // 160 transient TCP connections churning while open_files == 1024 compact JobQueues paused_opens
     for conn_idx in 0..160u16 {
         let addr = SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(
@@ -1681,7 +1682,7 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
         harness.pump_tcp(&mut transient);
         harness.core.handle_tcp_eof(transient.id, harness.now);
     }
-    assert!(harness.core.disk.paused_opens.len() <= MUX_MAX_STREAMS);
+    assert!(harness.core.jobs.paused_opens.len() <= MUX_MAX_STREAMS);
 
     // Freeing 1 slot on another IP rotates past still-capped hog_b at the queue head to dispatch waiting_honest
     other_hogs[0]
@@ -1727,7 +1728,7 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
             client.write(&query_three_mb, true);
         }
         send_client_flight(&mut harness.core, &mut client, harness.now);
-        while harness.drain_disk() {}
+        while harness.drain_jobs() {}
         mem_hogs.push(client);
     }
     assert!(!harness.core.shared().is_over_memory_cap());
@@ -1739,7 +1740,7 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
     );
     let paused_hog_sid = hog_waiter.write(&query_small, true);
     send_client_flight(&mut harness.core, &mut hog_waiter, harness.now);
-    assert!(!harness.drain_disk());
+    assert!(!harness.drain_jobs());
 
     let mut unaffected = harness.connect_quic_at(quic_cfg, ipv4_client(121, 58_700));
     assert_eq!(
@@ -1792,15 +1793,16 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
     let mut early_a = harness.start_quic_at(early_cfg_a, SocketAddr::new(early_ip, 58_720));
     let mut early_b = harness.start_quic_at(early_cfg_b, SocketAddr::new(early_ip, 58_721));
     assert!(early_a.connection.has_0rtt() && early_b.connection.has_0rtt());
+    let early_query_big = mark_early(query_big);
     for client in [&mut early_a, &mut early_b] {
         while let Some(stream) = client.connection.streams().open(Dir::Bi) {
             let mut send = client.connection.send_stream(stream);
-            send.write(&query_big).unwrap();
+            send.write(&early_query_big).unwrap();
             send.finish().unwrap();
         }
         send_client_flight(&mut harness.core, client, harness.now);
     }
-    while harness.drain_disk() {}
+    while harness.drain_jobs() {}
     assert_eq!(harness.core.shared().open_files(), 128);
 
     // Validated NEW_TOKEN half-open bursts cap at one quarter of max_connections, preserving TCP admission
@@ -1847,7 +1849,7 @@ fn deferred_stop_on_in_flight_disk_job_holds_stream_slot_until_completion_on_qui
     let query_small = build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", 0);
 
     // QUIC STOP_SENDING while Open is InFlight
-    harness.hold_disk = true;
+    harness.hold_jobs = true;
     let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
     let mut quic_client = harness.connect_quic_at(config, ipv4_client(92, 58_301));
     let q_sid = quic_client.write(&query_small, true);
@@ -1866,8 +1868,8 @@ fn deferred_stop_on_in_flight_disk_job_holds_stream_slot_until_completion_on_qui
     );
     assert_eq!(harness.core.shared().open_files(), 1);
 
-    harness.hold_disk = false;
-    assert!(harness.drain_disk());
+    harness.hold_jobs = false;
+    assert!(harness.drain_jobs());
     harness.pump_quic(&mut quic_client);
     assert!(
         !harness.core.quic[&quic_client.handle]
@@ -1877,7 +1879,7 @@ fn deferred_stop_on_in_flight_disk_job_holds_stream_slot_until_completion_on_qui
     assert_eq!(harness.core.shared().open_files(), 0);
 
     // TCP MUX_KIND_STOP while Open is InFlight
-    harness.hold_disk = true;
+    harness.hold_jobs = true;
     let mut tcp_client = harness.connect_tcp_at(ipv4_client(92, 58_302)).unwrap();
     let t_sid = tcp_client
         .link
@@ -1898,8 +1900,8 @@ fn deferred_stop_on_in_flight_disk_job_holds_stream_slot_until_completion_on_qui
             .exchanges
             .contains_key(&t_sid)
     );
-    harness.hold_disk = false;
-    assert!(harness.drain_disk());
+    harness.hold_jobs = false;
+    assert!(harness.drain_jobs());
     let after_events = harness.pump_tcp(&mut tcp_client);
     assert!(after_events.is_empty());
     assert_eq!(tcp_client.link.mux().active_streams(), 0);
@@ -1983,26 +1985,17 @@ fn paused_reads_dispatch_ahead_of_paused_opens_when_memory_recovers() {
         .open_stream(query_small, MUX_FILE_INITIAL_CREDIT, true)
         .unwrap();
     mem_harness.pump_tcp(&mut opener_tcp);
-    assert!(
-        mem_harness.core.tcp[&reader_tcp.id]
-            .disk_state
-            .is_read_paused
-    );
-    assert!(
-        mem_harness.core.tcp[&opener_tcp.id]
-            .disk_state
-            .is_open_paused
-    );
+    assert!(mem_harness.core.tcp[&reader_tcp.id].gates.is_read_paused);
+    assert!(mem_harness.core.tcp[&opener_tcp.id].gates.is_open_paused);
 
     // Stopping only block_a frees 64 KiB (< 96 KiB cap), letting ReadChunk claim the sole slot while Open stays paused
-    mem_harness.hold_disk = true;
+    mem_harness.hold_jobs = true;
     blocker_tcp.link.mux_mut().stop_recv(block_a, ERR_CANCELLED);
     mem_harness.pump_tcp(&mut blocker_tcp);
 
-    let Job::Disk(first_job) = mem_harness
-        .core
-        .poll_job()
-        .expect("PausedRead dispatches first");
+    let Some(Job::Disk(first_job)) = mem_harness.core.poll_job() else {
+        panic!("PausedRead dispatches first");
+    };
     assert!(matches!(first_job, DiskRequest::ReadChunk { .. }));
     assert!(mem_harness.core.poll_job().is_none());
 
@@ -2013,8 +2006,8 @@ fn paused_reads_dispatch_ahead_of_paused_opens_when_memory_recovers() {
         .core
         .handle_completion(first_done, mem_harness.now);
 
-    mem_harness.hold_disk = false;
-    mem_harness.drain_disk();
+    mem_harness.hold_jobs = false;
+    mem_harness.drain_jobs();
     let mut two_done = false;
     for _ in 0..6 {
         for event in mem_harness.pump_tcp(&mut reader_tcp) {
@@ -2104,7 +2097,7 @@ fn resuming_memory_paused_quic_partial_header_refreshes_header_deadline() {
         true,
     );
     send_client_flight(&mut harness.core, &mut blocker, harness.now);
-    while harness.drain_disk() {}
+    while harness.drain_jobs() {}
     let _ = drain_server_flight(&mut harness.core, harness.now);
     assert!(harness.core.shared().is_over_memory_cap());
 
@@ -2155,9 +2148,9 @@ fn releasing_memory_or_file_caps_wakes_all_registered_worker_polls() {
     let mut guard = shared
         .admit_tcp(IpKey::from_ip(CLIENT.ip()), Instant::now())
         .unwrap();
-    guard.sync_memory(1024);
+    guard.sync_memory(1024, 0);
     assert!(shared.should_pause_for_memory(None));
-    guard.sync_memory(0);
+    guard.sync_memory(0, 0);
 
     let mut events_a = Events::with_capacity(4);
     let mut events_b = Events::with_capacity(4);
@@ -2286,7 +2279,7 @@ fn endpoint_reply_queue_caps_at_512_and_alternates_fairly_with_ready_connections
 #[test]
 fn tcp_stops_at_the_cap_of_the_open_file_limit_while_quic_still_admits() {
     let limits = ServerLimits::default();
-    let sizing = ServerSizing::calculate(&limits, 1, 2, 2, Some(2048)).unwrap();
+    let sizing = ServerSizing::calculate(&limits, 1, 2, 2, Some(2048), 0).unwrap();
     assert!(sizing.max_tcp_connections < limits.max_connections);
     let shared = SharedLimits::new(limits, &sizing, NOW + 3600, NOW);
     let now = Instant::now();

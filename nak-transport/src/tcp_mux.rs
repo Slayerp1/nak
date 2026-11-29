@@ -222,7 +222,7 @@ impl TcpMux {
         if is_paused {
             return;
         }
-        self.conn_credit.return_bytes(0);
+        self.conn_credit.return_bytes(0, false);
         for (&stream_id, stream) in &mut self.streams {
             if stream.recv == RecvHalf::Open {
                 replenish_stream_credit(
@@ -266,8 +266,11 @@ impl TcpMux {
         };
         let count = count.min(stream.recv_unconsumed);
         stream.recv_unconsumed -= count;
-        self.conn_credit.return_bytes(count);
-        if stream.recv != RecvHalf::Open || self.conn_credit.is_paused {
+        self.conn_credit
+            .return_bytes(count, stream.skips_credit_pause);
+        if stream.recv != RecvHalf::Open
+            || (self.conn_credit.is_paused && !stream.skips_credit_pause)
+        {
             return;
         }
         let cap = match self.role {
@@ -283,6 +286,14 @@ impl TcpMux {
         );
     }
 
+    /// Lets the bytes a server consumes on `stream_id` return their connection credit and its stream credit while the
+    /// credit is paused, for a stream whose bytes fill memory the server reserved before they arrived.
+    pub fn skip_credit_pause(&mut self, stream_id: u32) {
+        if let Some(stream) = self.streams.get_mut(&stream_id) {
+            stream.skips_credit_pause = true;
+        }
+    }
+
     /// Sends `STOP` on the receive half and discards incoming data within granted credit until `FIN` or `RESET`.
     pub fn stop_recv(&mut self, stream_id: u32, code: u32) {
         let Some(stream) = self.streams.get_mut(&stream_id) else {
@@ -292,7 +303,7 @@ impl TcpMux {
             return;
         }
         stream.recv = RecvHalf::StoppedWaitingPeer;
-        self.conn_credit.return_bytes(stream.recv_unconsumed);
+        self.conn_credit.return_bytes(stream.recv_unconsumed, true);
         stream.recv_unconsumed = 0;
         if stream.is_opening_sent {
             self.control
@@ -370,7 +381,7 @@ impl TcpMux {
         }
         self.inbound = inbound;
         // @INVARIANT Incoming frames shrink `conn_credit.recv`, so flush owed connection credit if under one max HEADERS
-        self.conn_credit.return_bytes(0);
+        self.conn_credit.return_bytes(0, false);
         if self.control.len() > MAX_CONTROL_FRAMES {
             return Err(MuxError::Protocol(
                 "peer left too many control frames unread",
@@ -585,7 +596,7 @@ impl TcpMux {
                         payload: payload.to_vec(),
                     });
                 } else {
-                    self.conn_credit.return_bytes(len);
+                    self.conn_credit.return_bytes(len, true);
                 }
             }
             MUX_KIND_FIN => {
@@ -619,7 +630,7 @@ impl TcpMux {
                     });
                 }
                 stream.recv = RecvHalf::ResetRecv;
-                self.conn_credit.return_bytes(stream.recv_unconsumed);
+                self.conn_credit.return_bytes(stream.recv_unconsumed, true);
                 stream.recv_unconsumed = 0;
                 self.remove_if_closed(stream_id);
             }
@@ -852,7 +863,7 @@ impl TcpMux {
         }
         let unconsumed = stream.recv_unconsumed;
         self.streams.remove(&stream_id);
-        self.conn_credit.return_bytes(unconsumed);
+        self.conn_credit.return_bytes(unconsumed, true);
     }
 }
 
@@ -893,14 +904,21 @@ struct ConnCredit {
 
 impl ConnCredit {
     // @INVARIANT `HEADERS` frames cannot split, so replenish connection credit whenever `recv` drops below one max HEADERS
-    fn return_bytes(&mut self, count: u32) {
+    fn return_bytes(&mut self, count: u32, skips_pause: bool) {
         if !self.is_server {
             return;
         }
-        self.unreturned += count;
         if self.is_paused {
+            // Bytes that do not add memory return at once, and the parked bytes of other streams stay parked
+            if skips_pause {
+                self.pending += count;
+                self.recv += count;
+            } else {
+                self.unreturned += count;
+            }
             return;
         }
+        self.unreturned += count;
         let is_due = self.unreturned >= MUX_INITIAL_REQ_CONN_CREDIT / 2
             || self.recv < MAX_REQUEST_HEADERS_BYTES;
         if self.unreturned > 0 && is_due {
@@ -931,6 +949,7 @@ struct MuxStream {
     /// Count of response `HEADERS` frames sent (server) or received (client).
     response_headers   : u8,
     is_queued          : bool,
+    skips_credit_pause : bool,
 }
 
 impl MuxStream {
@@ -949,6 +968,7 @@ impl MuxStream {
             recv_unconsumed: 0,
             response_headers: 0,
             is_queued: false,
+            skips_credit_pause: false,
         }
     }
 

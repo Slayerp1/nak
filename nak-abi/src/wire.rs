@@ -524,6 +524,43 @@ pub fn validate_meta_bytes(
     Ok(pairs)
 }
 
+/// Splits a query (the part of a route after its `?`) into its `key=value` pairs on `&`, skipping empty pairs.
+/// A pair without `=` has an empty value, and both halves stay percent-encoded for `decode_percent`.
+pub fn split_query_params(query: &str) -> impl Iterator<Item = (&str, &str)> {
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+}
+
+/// Decodes the `%XX` escapes of `raw` into `out` and returns the decoded bytes, or `None` when `out` is shorter than
+/// `raw`. A `%` without two hex digits after it stays a literal byte, the rule of the WHATWG URL standard.
+pub fn decode_percent<'a>(raw: &str, out: &'a mut [u8]) -> Option<&'a [u8]> {
+    let bytes = raw.as_bytes();
+    let out = out.get_mut(..bytes.len())?;
+    let mut read = 0;
+    let mut written = 0;
+    while let Some(&byte) = bytes.get(read) {
+        let escaped = if byte == b'%' {
+            bytes.get(read + 1..read + 3).and_then(read_hex_pair)
+        } else {
+            None
+        };
+        match escaped {
+            Some(value) => {
+                out[written] = value;
+                read += 3;
+            }
+            None => {
+                out[written] = byte;
+                read += 1;
+            }
+        }
+        written += 1;
+    }
+    Some(&out[..written])
+}
+
 /// Parses an untrusted `CatalogBody` (`app_count`, `peer_count`, strictly ascending app entries, and peer URLs)
 /// without verifying Ed25519 signatures.
 pub fn parse_catalog(bytes: &[u8]) -> Result<CatalogView<'_>, CatalogError> {
@@ -623,6 +660,12 @@ fn split_catalog_peer(bytes: &[u8]) -> Result<SplitPeer<'_>, CatalogError> {
     let url =
         validate_metadata_str(url, MAX_CATALOG_PEER_URL_LEN).map_err(|_| CatalogError::PeerUrl)?;
     Ok(SplitPeer { url, rest })
+}
+
+fn read_hex_pair(pair: &[u8]) -> Option<u8> {
+    let high = char::from(pair[0]).to_digit(16)?;
+    let low = char::from(pair[1]).to_digit(16)?;
+    Some((high * 16 + low) as u8)
 }
 
 fn read_u16(bytes: &[u8], at: usize) -> u16 {

@@ -25,6 +25,7 @@ use nak_transport::{
 use crate::core::{Completion, Job, ServerConfigs, ServerCore, TcpId, TcpState};
 use crate::limits::SharedLimits;
 use crate::os::raise_open_file_limit;
+use crate::router::{Router, RouterJob, install_panic_hook};
 use crate::startup::{ServerSizing, Site};
 use crate::static_files::{DiskRequest, StaticDir};
 
@@ -44,19 +45,22 @@ const LOG_PREFIX: &str = "[nakd]";
 
 #[rustfmt::skip]
 pub struct Server {
-    port      : u16,
-    stop      : Arc<AtomicBool>,
-    shared    : Arc<SharedLimits>,
-    disk_pool : Arc<WorkerPool<DiskRequest>>,
-    threads   : Vec<JoinHandle<io::Result<()>>>,
-    notices   : Vec<String>,
+    port        : u16,
+    stop        : Arc<AtomicBool>,
+    shared      : Arc<SharedLimits>,
+    disk_pool   : Arc<WorkerPool<DiskRequest>>,
+    router_pool : Arc<WorkerPool<RouterJob>>,
+    threads     : Vec<JoinHandle<io::Result<()>>>,
+    notices     : Vec<String>,
 }
 
 impl Server {
-    /// Binds TCP and UDP sockets on every address in `site` and spawns the I/O and disk-read worker threads.
+    /// Binds TCP and UDP sockets on every address in `site` and spawns the I/O, disk-read and router threads, the last
+    /// only when `router` holds routes. A `Router::new()` without routes serves the folder of `site` as `nakd` does.
     /// When `site.port` is `0`, worker `0` binds TCP first to pick an ephemeral port shared across all workers and UDP.
     /// Raises the open file limit and sizes the server from it before the first socket opens.
-    pub fn start(site: &Site) -> Result<Self, String> {
+    pub fn start(site: &Site, router: Router) -> Result<Self, String> {
+        router.check(&site.catalog, site.single_file.as_deref())?;
         let parallelism = thread::available_parallelism().map_or(1, NonZeroUsize::get);
         let worker_count = if cfg!(target_os = "linux") {
             parallelism
@@ -69,8 +73,12 @@ impl Server {
             worker_count,
             parallelism,
             raise_open_file_limit(),
+            router.calculate_workers(parallelism),
         )?;
-        let configs = ServerConfigs::build(site, &sizing, Arc::new(SystemClock))?;
+        if sizing.router_workers > 0 {
+            install_panic_hook();
+        }
+        let configs = ServerConfigs::build(site, &sizing, Arc::new(SystemClock), Arc::new(router))?;
         let (worker_sockets, port) = bind_worker_sockets(&site.binds, site.port, sizing.io_workers)
             .map_err(|error| match error.kind() {
                 ErrorKind::AddrInUse => format!(
@@ -80,6 +88,7 @@ impl Server {
                 _ => format!("cannot bind port {}: {error}", site.port),
             })?;
         let disk_pool = start_disk_pool(configs.static_dir.clone(), sizing.disk_workers)?;
+        let router_pool = start_router_pool(sizing.router_workers)?;
         let stop = Arc::new(AtomicBool::new(false));
         let mut wakers = Vec::with_capacity(worker_sockets.len());
         let mut loops = Vec::with_capacity(worker_sockets.len());
@@ -92,6 +101,7 @@ impl Server {
                 poll,
                 waker.clone(),
                 disk_pool.clone(),
+                router_pool.clone(),
                 sockets,
                 core,
                 stop.clone(),
@@ -126,6 +136,7 @@ impl Server {
                         let _ = handle.join();
                     }
                     disk_pool.shut_down();
+                    router_pool.shut_down();
                     return Err(format!("failed to spawn I/O thread: {error}"));
                 }
             }
@@ -135,6 +146,7 @@ impl Server {
             stop,
             shared: configs.shared,
             disk_pool,
+            router_pool,
             threads,
             notices: sizing.format_notices(),
         })
@@ -156,6 +168,7 @@ impl Server {
             }
         }
         self.disk_pool.shut_down();
+        self.router_pool.shut_down();
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -171,6 +184,7 @@ impl Drop for Server {
             let _ = thread.join();
         }
         self.disk_pool.shut_down();
+        self.router_pool.shut_down();
     }
 }
 
@@ -194,7 +208,7 @@ impl<J: Send + 'static> WorkerPool<J> {
     fn start(
         name: &str,
         count: usize,
-        run_job: impl Fn(J) -> Completion + Send + Sync + 'static,
+        run_job: impl Fn(J) -> Option<Completion> + Send + Sync + 'static,
     ) -> Result<Arc<Self>, String> {
         let queue = Arc::new((
             Mutex::new(PoolQueue {
@@ -295,6 +309,7 @@ struct IoLoop {
     poll                : Poll,
     waker               : Arc<Waker>,
     disk_pool           : Arc<WorkerPool<DiskRequest>>,
+    router_pool         : Arc<WorkerPool<RouterJob>>,
     completion_tx       : Sender<Completion>,
     completion_rx       : Receiver<Completion>,
     udp                 : Vec<UdpPort>,
@@ -320,6 +335,7 @@ impl IoLoop {
         poll: Poll,
         waker: Arc<Waker>,
         disk_pool: Arc<WorkerPool<DiskRequest>>,
+        router_pool: Arc<WorkerPool<RouterJob>>,
         sockets: Sockets,
         core: ServerCore,
         stop: Arc<AtomicBool>,
@@ -349,6 +365,7 @@ impl IoLoop {
             poll,
             waker,
             disk_pool,
+            router_pool,
             completion_tx,
             completion_rx,
             udp,
@@ -437,6 +454,11 @@ impl IoLoop {
             match job {
                 Job::Disk(request) => self.disk_pool.submit(PoolJob {
                     job: request,
+                    reply_tx: self.completion_tx.clone(),
+                    waker: self.waker.clone(),
+                }),
+                Job::Router(job) => self.router_pool.submit(PoolJob {
+                    job,
                     reply_tx: self.completion_tx.clone(),
                     waker: self.waker.clone(),
                 }),
@@ -727,11 +749,20 @@ fn start_disk_pool(
     count: usize,
 ) -> Result<Arc<WorkerPool<DiskRequest>>, String> {
     WorkerPool::start("disk", count, move |request: DiskRequest| {
-        request.execute(&static_dir)
+        Some(request.execute(&static_dir))
     })
 }
 
-fn run_pool_worker<J>(queue: &(Mutex<PoolQueue<J>>, Condvar), run_job: &impl Fn(J) -> Completion) {
+fn start_router_pool(count: usize) -> Result<Arc<WorkerPool<RouterJob>>, String> {
+    WorkerPool::start("router", count, |job: RouterJob| {
+        job.start().map(|job| job.run(Instant::now()))
+    })
+}
+
+fn run_pool_worker<J>(
+    queue: &(Mutex<PoolQueue<J>>, Condvar),
+    run_job: &impl Fn(J) -> Option<Completion>,
+) {
     let (lock, cvar) = queue;
     loop {
         let job = {
@@ -744,11 +775,11 @@ fn run_pool_worker<J>(queue: &(Mutex<PoolQueue<J>>, Condvar), run_job: &impl Fn(
             }
             guard.jobs.pop_front()
         };
-        if let Some(job) = job {
-            let completion = run_job(job.job);
-            if job.reply_tx.send(completion).is_ok() {
-                let _ = job.waker.wake();
-            }
+        if let Some(job) = job
+            && let Some(completion) = run_job(job.job)
+            && job.reply_tx.send(completion).is_ok()
+        {
+            let _ = job.waker.wake();
         }
     }
 }

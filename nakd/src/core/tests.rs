@@ -24,10 +24,11 @@ use nak_transport::{
 
 use super::*;
 use crate::limits::CounterSnapshot;
+use crate::router::install_panic_hook;
 use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
 use crate::test_support::{
     PUBLISHER_KEY, TempDir, build_image, build_large_image, build_open, build_request,
-    build_symbols, build_test_sizing,
+    build_symbols, build_test_sizing, mark_early,
 };
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
@@ -256,14 +257,14 @@ fn early_data_takes_a_read_and_an_early_action_closes_the_connection() {
 
     let mut resumed = harness.start_quic(config.clone());
     assert!(resumed.connection.has_0rtt());
-    let stream = resumed.write(&list, true);
+    let stream = resumed.write(&mark_early(list), true);
     harness.pump_quic(&mut resumed);
     assert!(resumed.connection.accepted_0rtt());
     assert!(matches!(resumed.read(stream), Reply::Bytes(_)));
 
     let mut replayed = harness.start_quic(config);
     assert!(replayed.connection.has_0rtt());
-    let action = build_request(WIRE_OP_ACTION, b"", b"/pay", b"", 0);
+    let action = mark_early(build_request(WIRE_OP_ACTION, b"", b"/pay", b"", 0));
     let stream = replayed.write(&action, true);
     harness.pump_quic(&mut replayed);
     assert_eq!(replayed.read(stream), Reply::Closed);
@@ -760,7 +761,7 @@ fn stale_disk_completion_after_quic_handle_reuse_does_not_corrupt_new_connection
     harness.dir.write("new.txt", b"fresh-for-second");
 
     let mut first = harness.connect_quic_at(config(), addr(50_110));
-    harness.hold_disk = true;
+    harness.hold_jobs = true;
     let _old_stream = first.write(
         &build_request(WIRE_OP_QUERY, b"", b"/old.txt", b"", 0),
         true,
@@ -779,7 +780,7 @@ fn stale_disk_completion_after_quic_handle_reuse_does_not_corrupt_new_connection
     harness.core.handle_timeout(harness.now);
     assert!(harness.core.quic.is_empty());
 
-    // `second` reuses `ConnectionHandle(0)` on stream 0 before the held `DiskCompletion` of `first` arrives
+    // `second` reuses `ConnectionHandle(0)` on stream 0 before the held `Completion::Disk` of `first` arrives
     let mut second = harness.connect_quic_at(config(), addr(50_111));
     assert!(harness.core.quic.contains_key(&ConnectionHandle(0)));
     let new_stream = second.write(
@@ -788,8 +789,8 @@ fn stale_disk_completion_after_quic_handle_reuse_does_not_corrupt_new_connection
     );
     harness.pump_quic(&mut second);
 
-    harness.hold_disk = false;
-    harness.drain_disk();
+    harness.hold_jobs = false;
+    harness.drain_jobs();
     harness.pump_quic(&mut second);
     assert_eq!(
         second.read(new_stream),
@@ -888,7 +889,7 @@ fn static_dir_serves_multi_chunk_empty_early_data_and_single_file_assets_while_i
     let mut resumed = harness.start_quic(config);
     assert!(resumed.connection.has_0rtt());
     let early_stream = resumed.write(
-        &build_request(WIRE_OP_QUERY, b"", b"/asset.txt", b"", 0),
+        &mark_early(build_request(WIRE_OP_QUERY, b"", b"/asset.txt", b"", 0)),
         true,
     );
     harness.pump_quic(&mut resumed);
@@ -912,7 +913,7 @@ fn static_dir_serves_multi_chunk_empty_early_data_and_single_file_assets_while_i
         keys: KeyFiles::Publisher(bare_keys.write("publisher.key", &PUBLISHER_KEY)),
         limits: ServerLimits::default(),
     };
-    let mut bare = Harness::from_options(bare_dir, bare_keys, &bare_opts, vec![]);
+    let mut bare = Harness::from_options(bare_dir, bare_keys, &bare_opts, vec![], Router::new());
     assert_eq!(
         bare.ask(
             Transport::Quic,
@@ -941,7 +942,13 @@ fn static_dir_serves_multi_chunk_empty_early_data_and_single_file_assets_while_i
         keys: KeyFiles::Publisher(key_file),
         limits: ServerLimits::default(),
     };
-    let mut single = Harness::from_options(single_parent, single_keys, &single_opts, vec![]);
+    let mut single = Harness::from_options(
+        single_parent,
+        single_keys,
+        &single_opts,
+        vec![],
+        Router::new(),
+    );
     assert_eq!(
         single.ask(
             Transport::Tcp,
@@ -973,7 +980,7 @@ enum Transport {
     Tcp,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Reply {
     Bytes(Vec<u8>),
     Closed,
@@ -988,7 +995,7 @@ struct Harness {
     catalog   : Arc<Catalog>,
     index     : Vec<u8>,
     now       : Instant,
-    hold_disk : bool,
+    hold_jobs : bool,
 }
 
 impl Harness {
@@ -997,6 +1004,10 @@ impl Harness {
     }
 
     fn with_limits(limits: ServerLimits) -> Self {
+        Self::with_router(limits, Router::new())
+    }
+
+    fn with_router(limits: ServerLimits, router: Router) -> Self {
         let dir = TempDir::create("core");
         let index = build_image(&PUBLISHER_KEY, None);
         dir.write("index.nak", &index);
@@ -1014,14 +1025,24 @@ impl Harness {
             keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
             limits,
         };
-        Self::from_options(dir, keys, &options, index)
+        Self::from_options(dir, keys, &options, index, router)
     }
 
-    fn from_options(dir: TempDir, keys: TempDir, options: &ServeOptions, index: Vec<u8>) -> Self {
+    fn from_options(
+        dir: TempDir,
+        keys: TempDir,
+        options: &ServeOptions,
+        index: Vec<u8>,
+        router: Router,
+    ) -> Self {
         let now_secs = SystemClock.unix_secs().unwrap();
         let site = Site::prepare(options, now_secs).unwrap();
         let sizing = build_test_sizing(&site.limits);
-        let configs = ServerConfigs::build(&site, &sizing, Arc::new(SystemClock)).unwrap();
+        if router.has_routes() {
+            install_panic_hook();
+        }
+        let configs =
+            ServerConfigs::build(&site, &sizing, Arc::new(SystemClock), Arc::new(router)).unwrap();
         let core = ServerCore::new(site.catalog.clone(), &configs, 0);
         Self {
             dir,
@@ -1031,18 +1052,23 @@ impl Harness {
             core,
             index,
             now: Instant::now(),
-            hold_disk: false,
+            hold_jobs: false,
         }
     }
 
-    fn drain_disk(&mut self) -> bool {
-        if self.hold_disk {
+    fn drain_jobs(&mut self) -> bool {
+        if self.hold_jobs {
             return false;
         }
         let mut ran = false;
-        while let Some(Job::Disk(request)) = self.core.poll_job() {
-            let completion = request.execute(&self.configs.static_dir);
-            self.core.handle_completion(completion, self.now);
+        while let Some(job) = self.core.poll_job() {
+            let completion = match job {
+                Job::Disk(request) => Some(request.execute(&self.configs.static_dir)),
+                Job::Router(job) => job.start().map(|job| job.run(self.now)),
+            };
+            if let Some(completion) = completion {
+                self.core.handle_completion(completion, self.now);
+            }
             ran = true;
         }
         ran
@@ -1128,7 +1154,7 @@ impl Harness {
                     }
                 }
             }
-            if self.drain_disk() {
+            if self.drain_jobs() {
                 has_moved = true;
             }
             while let Some(transmit) = self.core.poll_transmit(now, 1, &mut buffer) {
@@ -1212,13 +1238,81 @@ impl Harness {
         }
     }
 
+    fn send_quic(&mut self, client: &mut QuicClient, request: &[u8], fin: bool) -> StreamId {
+        let stream = client.connection.streams().open(Dir::Bi).unwrap();
+        self.write_quic(client, stream, request, fin);
+        stream
+    }
+
+    fn write_quic(&mut self, client: &mut QuicClient, stream: StreamId, bytes: &[u8], fin: bool) {
+        let mut sent = 0;
+        let mut blocked_rounds = 0;
+        while sent < bytes.len() {
+            match client.connection.send_stream(stream).write(&bytes[sent..]) {
+                Ok(written) => {
+                    sent += written;
+                    blocked_rounds = 0;
+                }
+                Err(error) => {
+                    blocked_rounds += 1;
+                    assert!(
+                        blocked_rounds < 8,
+                        "the request stalls at {sent} bytes with {error:?}"
+                    );
+                }
+            }
+            self.pump_quic(client);
+        }
+        if fin {
+            client.connection.send_stream(stream).finish().unwrap();
+            self.pump_quic(client);
+        }
+    }
+
+    /// Reads the replies of `streams` together, so the bytes of one stream that arrive while another is read stay.
+    fn read_tcp_replies(
+        &mut self,
+        client: &mut TcpClient,
+        streams: &[u32],
+    ) -> HashMap<u32, Vec<u8>> {
+        let mut replies: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut finished = 0;
+        while finished < streams.len() {
+            let events = self.pump_tcp(client);
+            assert!(
+                !events.is_empty() && !client.is_closed,
+                "{finished} of {} replies arrived",
+                streams.len()
+            );
+            for event in events {
+                match event {
+                    MuxEvent::Headers { stream_id, payload } => {
+                        replies.entry(stream_id).or_default().extend(payload);
+                    }
+                    MuxEvent::Data { stream_id, payload } => {
+                        client.link.mux_mut().on_bytes_consumed(
+                            stream_id,
+                            payload.len() as u32,
+                            MUX_FILE_INITIAL_CREDIT,
+                            false,
+                        );
+                        replies.entry(stream_id).or_default().extend(payload);
+                    }
+                    MuxEvent::Fin { stream_id } if streams.contains(&stream_id) => finished += 1,
+                    _ => {}
+                }
+            }
+        }
+        replies
+    }
+
     fn push_tcp(&mut self, client: &mut TcpClient) -> bool {
         let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
         let mut to_server = Vec::new();
         client.link.write_tls(&mut scratch, &mut to_server).unwrap();
         self.core.handle_tcp_bytes(client.id, &to_server, self.now);
-        let ran_disk = self.drain_disk();
-        !to_server.is_empty() || ran_disk
+        let ran_jobs = self.drain_jobs();
+        !to_server.is_empty() || ran_jobs
     }
 
     fn pump_tcp(&mut self, client: &mut TcpClient) -> Vec<MuxEvent> {
@@ -1229,7 +1323,7 @@ impl Harness {
             let state = self
                 .core
                 .poll_tcp_bytes(client.id, &mut to_client, self.now);
-            let ran_disk = self.drain_disk();
+            let ran_jobs = self.drain_jobs();
             if !to_client.is_empty()
                 && client
                     .link
@@ -1241,7 +1335,7 @@ impl Harness {
             if state == TcpState::Closed {
                 client.is_closed = true;
             }
-            if (!has_sent && to_client.is_empty() && !ran_disk) || client.is_closed {
+            if (!has_sent && to_client.is_empty() && !ran_jobs) || client.is_closed {
                 return events;
             }
         }
@@ -1255,8 +1349,8 @@ impl Drop for Harness {
         }
         self.core.quic.clear();
         self.core.tcp.clear();
-        self.hold_disk = false;
-        self.drain_disk();
+        self.hold_jobs = false;
+        self.drain_jobs();
         assert_eq!(
             self.configs.shared.collect_counters(),
             CounterSnapshot::default()
@@ -1371,6 +1465,25 @@ fn build_gateway_error(code: u32) -> Vec<u8> {
     .to_vec()
 }
 
+fn build_upload(op: u8, path: &[u8], body: &[u8]) -> Vec<u8> {
+    [
+        build_request(op, b"", path, b"", body.len() as u32),
+        body.to_vec(),
+    ]
+    .concat()
+}
+
+fn build_reply(outcome: u8, content_type: u16, code: u32, body: &[u8]) -> Vec<u8> {
+    let header = ResponseHeader {
+        outcome,
+        reserved: 0,
+        content_type,
+        code,
+        body_len_hint: body.len() as u32,
+    };
+    [&header.to_le_bytes()[..], body].concat()
+}
+
 fn build_unary_ok(body: &[u8]) -> Vec<u8> {
     let header = ResponseHeader {
         outcome: OUTCOME_OK,
@@ -1383,3 +1496,5 @@ fn build_unary_ok(body: &[u8]) -> Vec<u8> {
 }
 
 mod hostile;
+mod memory;
+mod routes;

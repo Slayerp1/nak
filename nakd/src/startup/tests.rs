@@ -301,22 +301,41 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         max_connections_per_ip: 512,
         ..ServerLimits::default()
     };
-    let floors = ServerSizing::calculate(&small, 1, 1, 1, None).unwrap();
+    let floors = ServerSizing::calculate(&small, 1, 1, 1, None, 0).unwrap();
     let rows = [
-        (tiny, 1, 1, None),
-        (small, 1, 1, None),
-        (small, 2, 8, Some(1_048_576)),
-        (small, 1, 8, Some(1024)),
-        (small, 1, 4, Some(256)),
-        (large, 2, 64, Some(524_288)),
-        (large, 2, 64, Some(65_536)),
-        (large, 1, 64, None),
+        (tiny, 1, 1, None, 0),
+        (small, 1, 1, None, 2),
+        (small, 2, 8, Some(1_048_576), 8),
+        (small, 1, 8, Some(1024), 0),
+        (small, 1, 4, Some(256), 4),
+        (large, 2, 64, Some(524_288), 16),
+        (large, 2, 64, Some(65_536), 0),
+        (large, 1, 64, None, 32),
     ];
-    for (limits, binds, workers, open_file_limit) in rows {
-        let row = format!("{limits:?} {binds} {workers} {open_file_limit:?}");
-        let sizing = ServerSizing::calculate(&limits, binds, workers, workers, open_file_limit)
-            .unwrap_or_else(|error| panic!("{row} {error}"));
-        let unbounded = ServerSizing::calculate(&limits, binds, workers, workers, None).unwrap();
+    for (limits, binds, workers, open_file_limit, router_workers) in rows {
+        let row = format!("{limits:?} {binds} {workers} {open_file_limit:?} {router_workers}");
+        let calculate = |open_file_limit| {
+            ServerSizing::calculate(
+                &limits,
+                binds,
+                workers,
+                workers,
+                open_file_limit,
+                router_workers,
+            )
+        };
+        let sizing = calculate(open_file_limit).unwrap_or_else(|error| panic!("{row} {error}"));
+        let unbounded = calculate(None).unwrap();
+        assert_eq!(
+            (sizing.router_workers, sizing.max_router_jobs),
+            (router_workers, router_workers * ROUTER_JOBS_PER_WORKER),
+            "{row}"
+        );
+        assert_eq!(
+            sizing.format_notices()[0].contains("router thread"),
+            router_workers > 0,
+            "{row}"
+        );
         assert_eq!(
             unbounded.max_tcp_connections, limits.max_connections,
             "{row}"
@@ -347,14 +366,7 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
             assert_eq!(notices.len(), 2, "{row}");
             assert!(notices[1].contains(&sizing.wanted_fds.to_string()), "{row}");
             assert!(notices[1].contains(NOFILE_HINT), "{row}");
-            ServerSizing::calculate(
-                &limits,
-                binds,
-                workers,
-                workers,
-                Some(sizing.wanted_fds as u64),
-            )
-            .unwrap()
+            calculate(Some(sizing.wanted_fds as u64)).unwrap()
         };
         assert_eq!(
             (in_full.max_tcp_connections, in_full.max_open_files),
@@ -364,8 +376,8 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         assert_eq!(in_full.format_notices().len(), 1, "{row}");
     }
 
-    let small_sizing = ServerSizing::calculate(&small, 1, 64, 64, None).unwrap();
-    let large_sizing = ServerSizing::calculate(&large, 1, 64, 64, None).unwrap();
+    let small_sizing = ServerSizing::calculate(&small, 1, 64, 64, None, 0).unwrap();
+    let large_sizing = ServerSizing::calculate(&large, 1, 64, 64, None, 0).unwrap();
     assert!(large_sizing.max_open_files > small_sizing.max_open_files);
     assert!(large_sizing.ticket_capacity > small_sizing.ticket_capacity);
     assert!(large_sizing.expected_token_uses > small_sizing.expected_token_uses);
@@ -374,8 +386,8 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         (MIN_DISK_WORKERS, MAX_DISK_WORKERS)
     );
 
-    let error = ServerSizing::calculate(&small, 1, 8, 8, Some(100)).unwrap_err();
-    let in_full = ServerSizing::calculate(&small, 1, 8, 8, None).unwrap();
+    let error = ServerSizing::calculate(&small, 1, 8, 8, Some(100), 0).unwrap_err();
+    let in_full = ServerSizing::calculate(&small, 1, 8, 8, None, 0).unwrap();
     assert!(error.contains(&in_full.wanted_fds.to_string()), "{error}");
     assert!(error.contains(NOFILE_HINT), "{error}");
 }

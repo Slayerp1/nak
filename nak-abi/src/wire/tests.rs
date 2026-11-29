@@ -555,6 +555,19 @@ fn metadata_pairs_end_at_the_last_byte_and_a_client_cannot_set_a_nak_key() {
     );
 }
 
+#[test]
+fn a_query_splits_on_ampersands_and_its_escapes_decode_with_a_stray_percent_kept() {
+    let pairs: Vec<(&str, &str)> = split_query_params("q=a%20b&&flag&x=1=2").collect();
+    assert_eq!(pairs, [("q", "a%20b"), ("flag", ""), ("x", "1=2")]);
+    let mut out = [0u8; 16];
+    assert_eq!(decode_percent("a%20b%2", &mut out), Some(&b"a b%2"[..]));
+    assert_eq!(
+        decode_percent("%e2%9C%93%zz", &mut out),
+        Some("\u{2713}%zz".as_bytes())
+    );
+    assert_eq!(decode_percent("longer-than-four", &mut [0; 4]), None);
+}
+
 fn build_header() -> NakHeader {
     NakHeader {
         magic: NAK_MAGIC,

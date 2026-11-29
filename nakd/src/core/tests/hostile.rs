@@ -1002,6 +1002,14 @@ fn mux_protocol_error_rejection_summary_60s_cadence_and_daily_delegation_warning
         .run_housekeeping(t_warn, warn_start + SECS_PER_DAY);
     assert_eq!(day_2.len(), 1);
     assert!(day_2[0].contains("in 12 days"), "{day_2:?}");
+    let last_days = [(12, "(in 1 day)"), (13, "(in under a day)")];
+    for (day, left) in last_days {
+        let warning = core
+            .shared()
+            .run_housekeeping(t_warn, warn_start + day * SECS_PER_DAY);
+        assert_eq!(warning.len(), 1);
+        assert!(warning[0].contains(left), "{warning:?}");
+    }
 
     let post_expiry = core.shared().run_housekeeping(t_warn, not_after + 10);
     assert_eq!(post_expiry.len(), 1);

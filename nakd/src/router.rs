@@ -4,6 +4,8 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::error::Error;
+use std::fmt;
 use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::panic::{self, AssertUnwindSafe};
@@ -31,16 +33,6 @@ const META_PAIR_PREFIX_SIZE: usize = 4;
 const JOB_QUEUED: u8 = 0;
 const JOB_RUNNING: u8 = 1;
 const JOB_CANCELLED: u8 = 2;
-
-thread_local! {
-    static RUNS_HANDLER: Cell<bool> = const { Cell::new(false) };
-    static HANDLER_PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
-}
-
-static PANIC_HOOK: Once = Once::new();
-
-type Handler = dyn Fn(&Request) -> Result<Reply, AppError> + Send + Sync;
-type StreamHandler = dyn Fn(&Request, StreamWriter) -> Result<(), AppError> + Send + Sync;
 
 /// The routes of an app served by `nakd`, passed to `nakd::run`. `Router::new()` holds the routes of the root app, and
 /// `.app(slug, router)` mounts the routes of the app `slug`. A `Router` without routes serves the folder as `nakd` does.
@@ -302,6 +294,7 @@ impl Request {
 }
 
 /// The answer of a handler, sent as `OUTCOME_OK` with its content type and code.
+#[derive(Debug)]
 pub struct Reply {
     content_type: u16,
     code: u32,
@@ -343,6 +336,7 @@ impl Reply {
 }
 
 /// The error of a handler, sent as `OUTCOME_APP_ERROR` with its code and an optional body.
+#[derive(Debug)]
 pub struct AppError {
     content_type: u16,
     code: u32,
@@ -364,6 +358,14 @@ impl AppError {
         self
     }
 }
+
+impl fmt::Display for AppError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "app error {}", self.code)
+    }
+}
+
+impl Error for AppError {}
 
 pub(crate) struct RouteMatch {
     handler: RouteHandler,
@@ -508,6 +510,13 @@ pub(crate) fn install_panic_hook() {
     });
 }
 
+thread_local! {
+    static RUNS_HANDLER: Cell<bool> = const { Cell::new(false) };
+    static HANDLER_PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+static PANIC_HOOK: Once = Once::new();
+
 struct JobLease(AtomicU8);
 
 impl JobLease {
@@ -571,6 +580,9 @@ impl Route {
         }
     }
 }
+
+type Handler = dyn Fn(&Request) -> Result<Reply, AppError> + Send + Sync;
+type StreamHandler = dyn Fn(&Request, StreamWriter) -> Result<(), AppError> + Send + Sync;
 
 #[derive(Clone)]
 enum RouteHandler {

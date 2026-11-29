@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
+use std::error::Error;
+use std::fmt;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -21,19 +23,6 @@ const MAX_TAIL_LEN: usize = RESPONSE_CHUNK_SIZE;
 /// The sending end of a stream, owned by the app and `Send`, so a hub can keep it. Every send returns at once, and
 /// dropping the writer ends the stream with a `FIN` after its queued chunks.
 pub struct StreamWriter(Arc<StreamQueue>);
-
-/// The reason a send did not queue its bytes, with the bytes given back.
-#[derive(Debug, PartialEq, Eq)]
-pub enum SendError {
-    /// The queue of the stream holds `512 KiB` until its client reads.
-    Full(Bytes),
-    /// The memory of the server past its gates sits at its cap, on the whole server or on the share of the client IP.
-    Busy(Bytes),
-    /// A chunk past `512 KiB`, or a message past `512 KiB` with its prefix, which does not fit any queue.
-    Oversized(Bytes),
-    /// The client stopped the stream or left, or the handler returned an error.
-    Closed,
-}
 
 impl StreamWriter {
     /// Queues `chunk` as raw bytes of the stream. A chunk of `0 B` returns `Ok` and does not wake the I/O thread.
@@ -65,15 +54,35 @@ impl Drop for StreamWriter {
     }
 }
 
+/// The reason a send did not queue its bytes, with the bytes given back.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendError {
+    /// The queue of the stream holds `512 KiB` until its client reads.
+    Full(Bytes),
+    /// The memory of the server past its gates sits at its cap, on the whole server or on the share of the client IP.
+    Busy(Bytes),
+    /// A chunk past `512 KiB`, or a message past `512 KiB` with its prefix, which does not fit any queue.
+    Oversized(Bytes),
+    /// The client stopped the stream or left, or the handler returned an error.
+    Closed,
+}
+
+impl fmt::Display for SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Full(_) => "the stream queue is full",
+            Self::Busy(_) => "the server memory is at its cap",
+            Self::Oversized(_) => "the chunk does not fit a stream queue",
+            Self::Closed => "the stream is closed",
+        })
+    }
+}
+
+impl Error for SendError {}
+
 /// The hold of the I/O thread on the queue of its stream. Dropping it cancels the stream, frees the queued chunks with
 /// their memory, and turns every later send into `Closed`.
 pub(crate) struct StreamFeed(Arc<StreamQueue>);
-
-pub(crate) struct DrainedChunk {
-    pub(crate) bytes: Bytes,
-    pub(crate) memory: MemoryGuard,
-    pub(crate) is_last: bool,
-}
 
 impl StreamFeed {
     /// Takes the oldest queued chunk, the tail once the chunks before it left. A drained queue of a live writer returns
@@ -110,6 +119,12 @@ impl Drop for StreamFeed {
         drop(state);
         drop(released);
     }
+}
+
+pub(crate) struct DrainedChunk {
+    pub(crate) bytes: Bytes,
+    pub(crate) memory: MemoryGuard,
+    pub(crate) is_last: bool,
 }
 
 /// Opens the queue of a stream on the scopes of `memory`. Its flag starts set, so the pushes of the handler and of a

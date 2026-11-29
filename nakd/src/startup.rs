@@ -2,6 +2,7 @@
 //! Local dev binds sign an ephemeral in-memory delegation, while public or wildcard binds load a pre-signed delegation.
 #![forbid(unsafe_code)]
 
+use std::fmt;
 use std::fmt::Write as _;
 use std::fs;
 use std::net::IpAddr;
@@ -17,10 +18,10 @@ use crate::catalog::{Catalog, read_single_file_stem};
 use crate::static_files::StaticDir;
 use crate::upstream::Upstreams;
 
-pub const DEFAULT_MAX_MEMORY_MIB: usize = 512;
-pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
-pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 64;
-pub const DEFAULT_MAX_HANDSHAKES_PER_IP: u32 = 128;
+pub(crate) const DEFAULT_MAX_MEMORY_MIB: usize = 512;
+pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 4096;
+pub(crate) const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 64;
+pub(crate) const DEFAULT_MAX_HANDSHAKES_PER_IP: u32 = 128;
 pub(crate) const SECS_PER_DAY: u64 = 86_400;
 pub(crate) const BASE_UPSTREAM_SOCKETS: usize = 1024;
 const CLOCK_SKEW_SECS: u64 = 5 * 60;
@@ -75,7 +76,7 @@ impl Default for ServerLimits {
 }
 
 impl ServerLimits {
-    pub fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         if self.max_memory_bytes == 0 {
             return Err("--max-memory must be greater than 0".to_owned());
         }
@@ -99,6 +100,7 @@ impl ServerLimits {
 }
 
 #[rustfmt::skip]
+#[derive(Debug)]
 pub struct ServeOptions {
     pub target    : PathBuf,
     pub binds     : Vec<IpAddr>,
@@ -110,6 +112,7 @@ pub struct ServeOptions {
     pub upstreams : Vec<String>,
 }
 
+#[derive(Debug)]
 pub enum KeyFiles {
     Publisher(PathBuf),
     Delegation { cert: PathBuf, server_key: PathBuf },
@@ -177,7 +180,7 @@ impl Site {
                 let publisher_seed = read_key(key_path)?;
                 if is_inside(key_path, &files_dir) {
                     notices.push(format!(
-                        "warning: --key {} is inside the served folder (excluded from served apps, move it outside to be safe)",
+                        "warning: --key {} is inside the served folder (excluded from the served files, move it outside to be safe)",
                         key_path.display()
                     ));
                 }
@@ -242,7 +245,8 @@ impl Site {
         } else {
             Catalog::load_file(target, &publisher, &mut notices)?
         };
-        let upstreams = Upstreams::parse(&options.upstreams, &catalog)?;
+        let single_file = (!metadata.is_dir()).then_some(target.as_path());
+        let upstreams = Upstreams::parse(&options.upstreams, &catalog, single_file)?;
         if options.limits.max_upstream_sockets.is_some() && upstreams.count_addresses() == 0 {
             return Err("--max-upstream-sockets needs at least one --upstream".to_owned());
         }
@@ -286,6 +290,21 @@ impl Site {
             .iter()
             .map(|app| format!("nak://{}:{port}/{}?nak-key={key}", self.link_host, app.slug))
             .collect()
+    }
+}
+
+/// Leaves out the server seed, the certificate and the loaded apps.
+impl fmt::Debug for Site {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Site")
+            .field("binds", &self.binds)
+            .field("port", &self.port)
+            .field("is_dev", &self.is_dev)
+            .field("link_host", &self.link_host)
+            .field("not_after", &self.not_after)
+            .field("limits", &self.limits)
+            .field("single_file", &self.single_file)
+            .finish_non_exhaustive()
     }
 }
 
@@ -458,9 +477,12 @@ pub(crate) fn format_expiry_warning(not_after: u64, now_secs: u64) -> String {
             format_utc(not_after)
         );
     }
-    let days_left = (not_after - now_secs) / SECS_PER_DAY;
+    let time_left = match (not_after - now_secs) / SECS_PER_DAY {
+        0 => "under a day".to_owned(),
+        days => format_count(days as usize, "day"),
+    };
     format!(
-        "warning: delegation expires at {} (in {days_left} days), renew it with '{DELEGATE_COMMAND}'",
+        "warning: delegation expires at {} (in {time_left}), renew it with '{DELEGATE_COMMAND}'",
         format_utc(not_after)
     )
 }

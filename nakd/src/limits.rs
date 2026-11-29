@@ -787,7 +787,7 @@ impl SharedLimits {
             return None;
         }
         Some(format!(
-            "refused {} in last {}s (stream socket limit)",
+            "refused {} in last {}s (stream share of --max-upstream-sockets)",
             format_count(refused as usize, "upstream stream"),
             REJECTION_SUMMARY_INTERVAL.as_secs()
         ))

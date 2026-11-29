@@ -114,6 +114,11 @@ fn a_wildcard_or_public_bind_takes_the_delegation_and_its_server_key() {
         .prepare(&["127.0.0.1"], fixture.write_delegation(&cert), NOW)
         .unwrap();
     assert!(site.is_dev());
+    let printed = format!("{site:?}");
+    assert!(
+        printed.starts_with("Site {") && !printed.contains(&format!("{SERVER_KEY:?}")),
+        "{printed}"
+    );
 
     for binds in [&["0.0.0.0"][..], &["127.0.0.1", "203.0.113.5"]] {
         let error = fixture

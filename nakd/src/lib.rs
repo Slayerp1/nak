@@ -17,12 +17,10 @@ mod upstream;
 #[cfg(test)]
 mod test_support;
 
+pub use bytes::Bytes;
 pub use cli::run;
 pub use io_loop::Server;
 pub use nak_abi::wire::{CONTENT_BYTES, CONTENT_JSON, CONTENT_POD, CONTENT_POSTCARD, CONTENT_UTF8};
 pub use router::{AppError, Reply, Request, Router};
-pub use startup::{
-    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_IP, DEFAULT_MAX_HANDSHAKES_PER_IP,
-    DEFAULT_MAX_MEMORY_MIB, KeyFiles, ServeOptions, ServerLimits, Site,
-};
+pub use startup::{KeyFiles, ServeOptions, ServerLimits, Site};
 pub use stream::{SendError, StreamWriter};

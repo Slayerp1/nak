@@ -328,7 +328,10 @@ fn a_hub_thread_pushes_into_an_open_stream_of_a_real_server_and_its_dropped_writ
     assert_eq!(writer.try_send_chunk(&b"ab"[..]), Ok(()));
     assert_eq!(writer.try_send_msg(&b"c"[..]), Ok(()));
     drop(writer);
-    assert_eq!(client.read_reply(stream, usize::MAX), b"ab   c");
+    assert_eq!(
+        client.read_reply(stream, usize::MAX),
+        b"ab\x01\x00\x00\x00c"
+    );
 }
 
 #[test]

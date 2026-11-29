@@ -784,7 +784,7 @@ fn the_unary_ops_keep_an_eighth_of_the_sockets_and_a_stream_at_its_share_answers
         let summary = harness.take_summary();
         assert_eq!(
             summary,
-            ["refused 1 upstream stream in last 60s (stream socket limit)"],
+            ["refused 1 upstream stream in last 60s (stream share of --max-upstream-sockets)"],
             "{transport:?}"
         );
         drop(held);
@@ -842,7 +842,7 @@ fn a_stream_parked_at_a_closed_gate_answers_busy_from_its_step_once_the_share_fi
         assert_eq!(shared.waiting_request_bytes(), 0, "{transport:?}");
         assert_eq!(
             harness.take_summary(),
-            ["refused 1 upstream stream in last 60s (stream socket limit)"],
+            ["refused 1 upstream stream in last 60s (stream share of --max-upstream-sockets)"],
             "{transport:?}"
         );
         drop((held, filler));
@@ -2247,7 +2247,8 @@ fn the_summary_has_one_line_for_each_failing_address_and_one_for_the_refused_str
         [
             format!("upstream 127.0.0.1:9001 failed 2 times in last 60s, last: {timed_out}"),
             format!("upstream 127.0.0.1:9002 failed 1 time in last 60s, last: {refused}"),
-            "refused 1 upstream stream in last 60s (stream socket limit)".to_owned(),
+            "refused 1 upstream stream in last 60s (stream share of --max-upstream-sockets)"
+                .to_owned(),
         ]
     );
 }

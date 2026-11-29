@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,7 @@ use nak_abi::wire::{
 use crate::catalog::Catalog;
 use crate::router::Router;
 
+pub(crate) const PAST_BODY_TEXT: &str = "a byte past the end of the response body";
 const REQUEST_SIZE: usize = size_of::<RequestHeader>();
 const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
 const MAX_READ_LEN: usize = 64 * 1024;
@@ -23,7 +25,6 @@ const META_PAIR_PREFIX_SIZE: usize = 2 * size_of::<u16>();
 const CLIENT_IP_KEY: &[u8] = b"nak-client-ip";
 const EARLY_DATA_KEY: &[u8] = b"nak-early-data";
 const UNIX_SCHEME: &str = "unix:";
-pub(crate) const PAST_BODY_TEXT: &str = "a byte past the end of the response body";
 const ADDRESS_FORMS: &str =
     "an IP address with a port (127.0.0.1:9001 or [::1]:9001) or unix:/absolute/path";
 
@@ -33,21 +34,28 @@ pub(crate) struct Upstreams {
 }
 
 impl Upstreams {
-    pub(crate) fn parse(texts: &[String], catalog: &Catalog) -> Result<Self, String> {
+    pub(crate) fn parse(
+        texts: &[String],
+        catalog: &Catalog,
+        single_file: Option<&Path>,
+    ) -> Result<Self, String> {
         let mut entries: Vec<Upstream> = Vec::with_capacity(texts.len());
         for text in texts {
             let upstream = parse_upstream(text)?;
             if catalog.find_app(upstream.slug.as_bytes()).is_none() {
-                return Err(if upstream.slug.is_empty() {
-                    format!(
+                if upstream.slug.is_empty() {
+                    return Err(format!(
                         "--upstream '{text}' sends requests of the root app, which needs index.nak in the served folder"
-                    )
-                } else {
-                    format!(
-                        "--upstream '{text}' sends requests of the app '{}', which needs {}.nak in the served folder",
-                        upstream.slug, upstream.slug
-                    )
-                });
+                    ));
+                }
+                let mut error = format!(
+                    "--upstream '{text}' sends requests of the app '{}', which needs {}.nak in the served folder",
+                    upstream.slug, upstream.slug
+                );
+                if let Some(file) = single_file {
+                    let _ = write!(error, ", and {} is served as the root app", file.display());
+                }
+                return Err(error);
             }
             if entries.iter().any(|other| other.slug == upstream.slug) {
                 return Err(format!(
@@ -200,12 +208,6 @@ pub(crate) struct ResponseReader {
     is_capped     : bool,
 }
 
-pub(crate) enum BodyStep {
-    Chunk { len: usize, is_end: bool },
-    PastEnd { len: usize },
-    PastCap,
-}
-
 impl ResponseReader {
     pub(crate) fn new() -> Self {
         Self {
@@ -295,6 +297,12 @@ impl ResponseReader {
             None
         }
     }
+}
+
+pub(crate) enum BodyStep {
+    Chunk { len: usize, is_end: bool },
+    PastEnd { len: usize },
+    PastCap,
 }
 
 struct Upstream {

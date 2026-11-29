@@ -4,6 +4,7 @@
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
@@ -199,6 +200,15 @@ impl Drop for Server {
         }
         self.disk_pool.shut_down();
         self.router_pool.shut_down();
+    }
+}
+
+impl fmt::Debug for Server {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Server")
+            .field("port", &self.port)
+            .field("threads", &self.threads.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -463,12 +473,6 @@ struct IdlePool {
     capacity: usize,
 }
 
-struct IdleSocket {
-    socket: UpstreamSocket,
-    token: Token,
-    idle_since: Instant,
-}
-
 impl IdlePool {
     fn new(capacity: usize) -> Self {
         Self {
@@ -562,6 +566,12 @@ impl IdlePool {
             .map(|idle| idle.idle_since + IDLE_UPSTREAM_TTL)
             .min()
     }
+}
+
+struct IdleSocket {
+    socket: UpstreamSocket,
+    token: Token,
+    idle_since: Instant,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1314,7 +1324,7 @@ fn run_pool_worker<J>(
     }
 }
 
-/// Reads one byte of an idle socket: `WouldBlock` leaves it in step for the next request.
+/// Reads one byte of an idle socket. A `WouldBlock` leaves the socket in step for the next request.
 fn probe_idle(socket: &mut impl Read) -> IdleProbe {
     loop {
         match socket.read(&mut [0u8; 1]) {

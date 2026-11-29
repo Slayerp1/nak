@@ -93,8 +93,8 @@ pub(crate) enum UpstreamState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UpstreamReady {
-    /// The id has a conn, and the loop reads its socket or gives it one: an idle socket of `address` while
-    /// `may_reuse` holds, a dial otherwise.
+    /// The id has a conn, and the loop reads its socket or gives it one. That socket is an idle socket of `address`
+    /// while `may_reuse` holds, and a dial otherwise.
     Open {
         id: UpstreamId,
         address: UpstreamAddress,
@@ -3107,11 +3107,6 @@ struct Upload {
     guard: MemoryGuard,
 }
 
-enum Destination {
-    Router(RequestHead, RouteMatch),
-    Upstream(UpstreamCall),
-}
-
 #[rustfmt::skip]
 struct Exchange {
     request             : Vec<u8>,
@@ -3514,6 +3509,11 @@ impl Exchange {
         } = *upload;
         Some(destination.into_start(Bytes::from(body), guard))
     }
+}
+
+enum Destination {
+    Router(RequestHead, RouteMatch),
+    Upstream(UpstreamCall),
 }
 
 impl Destination {

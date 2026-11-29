@@ -292,7 +292,7 @@ pub(crate) struct ServerCore {
     tcp                : HashMap<TcpId, TcpPeer>,
     next_tcp_id        : usize,
     ready_tcp          : VecDeque<TcpId>,
-    paused_peers       : VecDeque<PeerTarget>,
+    credit_paused      : VecDeque<TcpId>,
     timers             : BTreeSet<(Instant, PeerTarget)>,
     endpoint_replies   : VecDeque<(Transmit, Vec<u8>)>,
     next_from_endpoint : bool,
@@ -327,7 +327,7 @@ impl ServerCore {
             tcp: HashMap::new(),
             next_tcp_id: 0,
             ready_tcp: VecDeque::new(),
-            paused_peers: VecDeque::new(),
+            credit_paused: VecDeque::new(),
             timers: BTreeSet::new(),
             endpoint_replies: VecDeque::new(),
             next_from_endpoint: true,
@@ -383,7 +383,6 @@ impl ServerCore {
                                     QuicPeer {
                                         connection,
                                         exchanges: HashMap::new(),
-                                        paused_reads: VecDeque::new(),
                                         gates: PeerGates::default(),
                                         tracked_send: Arc::new(AtomicUsize::new(0)),
                                         ip_key,
@@ -391,7 +390,6 @@ impl ServerCore {
                                         handshake_deadline: Some(now + HANDSHAKE_TIMEOUT),
                                         generation,
                                         queued_tx: false,
-                                        is_mem_paused: false,
                                         armed_deadline: None,
                                     },
                                 );
@@ -1110,52 +1108,28 @@ impl ServerCore {
         // cycle with the waiting opens that hold the counter at the cap while the open files wait for it
         self.resume_gate(Gate::Read, now, floor);
         let mut ip_blocked = Vec::new();
-        while let Some(target) = self.paused_peers.pop_front() {
+        while let Some(id) = self.credit_paused.pop_front() {
             if self.jobs.shared.should_pause_for_memory(None) {
-                self.paused_peers.push_front(target);
+                self.credit_paused.push_front(id);
                 break;
             }
-            match target {
-                PeerTarget::Quic(handle, generation) => {
-                    let should_resume = match self.quic.get_mut(&handle) {
-                        Some(peer) if peer.generation == generation => {
-                            if peer.connection.is_closed() {
-                                peer.is_mem_paused = false;
-                                false
-                            } else if peer.guard.should_pause_for_memory() {
-                                ip_blocked.push(target);
-                                false
-                            } else {
-                                peer.is_mem_paused = false;
-                                !peer.paused_reads.is_empty()
-                            }
-                        }
-                        _ => false,
-                    };
-                    if should_resume {
-                        self.resume_quic_reads(handle, now, floor);
+            let needs_flush = match self.tcp.get_mut(&id) {
+                Some(peer) if !peer.link.is_closing() => {
+                    if peer.guard.should_pause_for_memory() {
+                        ip_blocked.push(id);
+                        false
+                    } else {
+                        peer.link.mux_mut().set_credit_paused(false);
+                        peer.link.mux().has_pending_write()
                     }
                 }
-                PeerTarget::Tcp(id) => {
-                    let needs_flush = match self.tcp.get_mut(&id) {
-                        Some(peer) if !peer.link.is_closing() => {
-                            if peer.guard.should_pause_for_memory() {
-                                ip_blocked.push(target);
-                                false
-                            } else {
-                                peer.link.mux_mut().set_credit_paused(false);
-                                peer.link.mux().has_pending_write()
-                            }
-                        }
-                        _ => false,
-                    };
-                    if needs_flush {
-                        self.enqueue_tcp(id);
-                    }
-                }
+                _ => false,
+            };
+            if needs_flush {
+                self.enqueue_tcp(id);
             }
         }
-        self.paused_peers.extend(ip_blocked);
+        self.credit_paused.extend(ip_blocked);
         self.resume_gate(Gate::Open, now, floor);
         self.resume_gate(Gate::Start, now, floor);
         self.resume_gate(Gate::Upstream, now, floor);
@@ -1165,17 +1139,12 @@ impl ServerCore {
         let peer_cap = (self.quic.len() + self.tcp.len())
             .saturating_mul(2)
             .max(MUX_MAX_STREAMS);
-        if self.paused_peers.len() > peer_cap {
-            let (quic, tcp) = (&self.quic, &self.tcp);
-            self.paused_peers.retain(|&target| match target {
-                PeerTarget::Quic(handle, generation) => quic.get(&handle).is_some_and(|peer| {
-                    peer.generation == generation
-                        && !peer.connection.is_closed()
-                        && peer.is_mem_paused
-                }),
-                PeerTarget::Tcp(id) => tcp.get(&id).is_some_and(|peer| {
+        if self.credit_paused.len() > peer_cap {
+            let tcp = &self.tcp;
+            self.credit_paused.retain(|id| {
+                tcp.get(id).is_some_and(|peer| {
                     !peer.link.is_closing() && peer.link.mux().is_credit_paused()
-                }),
+                })
             });
         }
         for gate in Gate::ALL {
@@ -1276,46 +1245,6 @@ impl ServerCore {
         }
     }
 
-    fn resume_quic_reads(
-        &mut self,
-        handle: ConnectionHandle,
-        now: Instant,
-        floor: Option<Instant>,
-    ) {
-        loop {
-            let Some(peer) = self.quic.get_mut(&handle) else {
-                return;
-            };
-            if peer.connection.is_closed() {
-                peer.paused_reads.clear();
-                break;
-            }
-            if peer.paused_reads.is_empty() || peer.guard.should_pause_for_memory() {
-                break;
-            }
-            let Some(stream_id) = peer.paused_reads.pop_front() else {
-                break;
-            };
-            if let Some(exchange) = peer.exchanges.get_mut(&stream_id) {
-                exchange.is_read_paused = false;
-                if exchange.header_deadline.is_some() {
-                    exchange.header_deadline = Some(now + HEADER_TIMEOUT);
-                }
-            }
-            if peer
-                .read_stream(handle, stream_id, &self.backends, &mut self.jobs, now)
-                .is_err()
-            {
-                peer.close_connection(now, ERR_PROTOCOL);
-                self.jobs
-                    .record_rejection(RejectionReason::ProtocolError, now);
-                break;
-            }
-            peer.sync_memory();
-        }
-        self.drive_quic(handle, now, floor);
-    }
-
     fn pause_tcp_credit(&mut self, id: TcpId) {
         if let Some(peer) = self.tcp.get_mut(&id)
             && !peer.link.is_closing()
@@ -1323,7 +1252,7 @@ impl ServerCore {
             && peer.guard.should_pause_for_memory()
         {
             peer.link.mux_mut().set_credit_paused(true);
-            self.paused_peers.push_back(PeerTarget::Tcp(id));
+            self.credit_paused.push_back(id);
         }
     }
 
@@ -1370,14 +1299,6 @@ impl ServerCore {
                             peer.clear_state();
                         }
                     }
-                }
-                if !peer.paused_reads.is_empty()
-                    && !peer.is_mem_paused
-                    && !peer.connection.is_closed()
-                {
-                    peer.is_mem_paused = true;
-                    self.paused_peers
-                        .push_back(PeerTarget::Quic(handle, peer.generation));
                 }
                 peer.refresh_send_deadlines(now);
                 peer.sync_memory();
@@ -1831,7 +1752,6 @@ fn track_bytes(
 struct QuicPeer {
     connection         : Connection,
     exchanges          : HashMap<StreamId, Exchange>,
-    paused_reads       : VecDeque<StreamId>,
     gates              : PeerGates,
     tracked_send       : Arc<AtomicUsize>,
     ip_key             : IpKey,
@@ -1839,7 +1759,6 @@ struct QuicPeer {
     handshake_deadline : Option<Instant>,
     generation         : u64,
     queued_tx          : bool,
-    is_mem_paused      : bool,
     armed_deadline     : Option<Instant>,
 }
 
@@ -1854,17 +1773,7 @@ impl QuicPeer {
         self.handshake_deadline = None;
         self.guard.finish_handshake();
         self.exchanges.clear();
-        self.paused_reads.clear();
         self.gates.clear();
-    }
-
-    fn pause_stream_read(&mut self, id: StreamId) {
-        if let Some(exchange) = self.exchanges.get_mut(&id)
-            && !exchange.is_read_paused
-        {
-            exchange.is_read_paused = true;
-            self.paused_reads.push_back(id);
-        }
     }
 
     /// A closed connection keeps the unacked chunks of its send buffers until `Drained`, so they stay counted through
@@ -1940,21 +1849,11 @@ impl QuicPeer {
                         self.guard.bind_early_ip(self.ip_key, now);
                     }
                     self.exchanges.insert(id, Exchange::new(is_early));
-                    if self.guard.should_pause_for_memory() {
-                        self.pause_stream_read(id);
-                    } else {
-                        self.read_stream(handle, id, backends, jobs, now)?;
-                    }
+                    self.read_stream(handle, id, backends, jobs, now)?;
                 }
             }
             Event::Stream(StreamEvent::Readable { id }) => {
-                // The bytes of a reserved body fill memory counted before they arrived, so its reads skip the pause
-                let is_uploading = self.exchanges.get(&id).is_some_and(Exchange::is_uploading);
-                if !is_uploading && self.guard.should_pause_for_memory() {
-                    self.pause_stream_read(id);
-                } else {
-                    self.read_stream(handle, id, backends, jobs, now)?;
-                }
+                self.read_stream(handle, id, backends, jobs, now)?;
             }
             Event::Stream(StreamEvent::Writable { id }) => {
                 self.write_stream(handle, id, jobs, now, true);
@@ -2009,9 +1908,15 @@ impl QuicPeer {
         let mut outcome = Ok(());
         let mut send_reset = None;
         loop {
-            match chunks.next(usize::MAX) {
+            // @SECURITY A read stops at the end of the head, so a body byte leaves `quinn-proto` only after `take`
+            // reserved the body, and a full memory counter answers every head on both transports alike
+            match chunks.next(exchange.calculate_read_limit()) {
                 Ok(Some(chunk)) => {
                     match exchange.take(&chunk.bytes, false, backends, &self.guard, peer_ip, now) {
+                        Ok(Some(taken)) if taken.stops_body => {
+                            parsed = Some(taken);
+                            break;
+                        }
                         // An upload returns a second `Taken` when its body completes, after a first one without a start
                         Ok(Some(taken)) => parsed = Some(taken),
                         Ok(None) => {}

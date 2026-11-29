@@ -77,7 +77,6 @@ pub(super) struct Exchange {
     pub(super) unacked_chunks      : Option<Arc<AtomicUsize>>,
     pub(super) last_unacked_chunks : usize,
     pub(super) awaiting_fin_ack    : bool,
-    pub(super) is_read_paused      : bool,
     pub(super) response            : Option<Response>,
     pub(super) body_flow           : BodyFlow,
     pub(super) is_recv_done        : bool,
@@ -99,7 +98,6 @@ impl Exchange {
             last_unacked_chunks: 0,
             awaiting_fin_ack: false,
             is_early,
-            is_read_paused: false,
             response: None,
             body_flow: BodyFlow::None,
             is_recv_done: false,
@@ -109,6 +107,15 @@ impl Exchange {
 
     pub(super) fn is_uploading(&self) -> bool {
         matches!(self.body_flow, BodyFlow::Uploading(_))
+    }
+
+    /// The most bytes the next read of a QUIC stream takes, the rest of the fixed part and then the rest of the
+    /// exact `head_len` while the head is incomplete.
+    pub(super) fn calculate_read_limit(&self) -> usize {
+        if self.expected_len.is_some() {
+            return usize::MAX;
+        }
+        calculate_head_len(&self.request) - self.request.len()
     }
 
     pub(super) fn gate_deadline(&self) -> Option<Instant> {
@@ -412,11 +419,9 @@ impl Exchange {
         }
     }
 
-    /// A read paused on memory holds its header deadline back until it resumes.
     fn next_deadline(&self) -> Option<Instant> {
-        let header = self.header_deadline.filter(|_| !self.is_read_paused);
         [
-            header,
+            self.header_deadline,
             self.body_deadline(),
             self.send_deadline,
             self.gate_deadline(),
@@ -618,7 +623,6 @@ pub(super) struct Violation;
 pub(super) fn find_header_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<Instant> {
     exchanges
         .values()
-        .filter(|exchange| !exchange.is_read_paused)
         .filter_map(|exchange| exchange.header_deadline)
         .min()
 }
@@ -732,6 +736,29 @@ struct Call<'a> {
     content_type : u16,
     body_len     : u32,
     is_0rtt      : bool,
+}
+
+/// The length of a head as far as its first bytes tell it, the fixed part of its op until that part arrived and then
+/// the fixed part with its slug, path and metadata. Before the op byte arrived it is the fixed part of a
+/// `RequestHeader`, the shorter of the two.
+fn calculate_head_len(bytes: &[u8]) -> usize {
+    if bytes.get(1) == Some(&WIRE_OP_OPEN_APP) {
+        return bytes
+            .first_chunk::<FLIGHT1_REQUEST_SIZE>()
+            .map_or(FLIGHT1_REQUEST_SIZE, |head| {
+                let header = Flight1RequestHeader::from_le_bytes(head);
+                FLIGHT1_REQUEST_SIZE + usize::from(header.path_len)
+            });
+    }
+    bytes
+        .first_chunk::<REQUEST_SIZE>()
+        .map_or(REQUEST_SIZE, |head| {
+            let header = RequestHeader::from_le_bytes(head);
+            REQUEST_SIZE
+                + usize::from(header.slug_len)
+                + usize::from(header.path_len)
+                + usize::from(header.meta_len)
+        })
 }
 
 /// Parses a stream's opening request once its header, slug, route, and metadata have arrived.

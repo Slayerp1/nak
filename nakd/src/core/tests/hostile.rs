@@ -303,7 +303,7 @@ fn a_closed_quic_peer_counts_its_unacked_chunks_until_drained_and_a_request_they
 }
 
 #[test]
-fn global_memory_cap_pauses_admissions_and_inbound_reads_and_recovers_without_deadlock() {
+fn global_memory_cap_pauses_admissions_and_the_tcp_credit_and_recovers_without_deadlock() {
     let small_limits = ServerLimits {
         max_memory_bytes: 96 * 1024,
         ..ServerLimits::default()
@@ -363,14 +363,14 @@ fn global_memory_cap_pauses_admissions_and_inbound_reads_and_recovers_without_de
             .is_none()
     );
 
-    // Already-open waiting_client sends LIST_APPS, whose stream read pauses without answering yet
-    let paused_stream =
-        waiting_client.write(&build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0), true);
-    harness.pump_quic(&mut waiting_client);
-    let mut paused_recv = waiting_client.connection.recv_stream(paused_stream);
-    let mut paused_chunks = paused_recv.read(true).unwrap();
-    assert!(matches!(paused_chunks.next(1), Err(ReadError::Blocked)));
-    let _ = paused_chunks.finalize();
+    // Already-open waiting_client sends LIST_APPS, which needs no memory and gets its answer over the cap
+    let Reply::Bytes(listed) = harness.ask_quic(
+        &mut waiting_client,
+        &build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0),
+    ) else {
+        panic!("a request without memory answers over the cap");
+    };
+    assert_eq!(&listed[RESPONSE_SIZE..], &harness.catalog.body()[..]);
 
     // Outbound writes and ACKs drain unhindered on slow_client, freeing memory and waking waiting_client
     feed_client_packets(&mut slow_client, &initial_packets, harness.now);
@@ -389,11 +389,6 @@ fn global_memory_cap_pauses_admissions_and_inbound_reads_and_recovers_without_de
     assert!(is_eof);
     assert!(!harness.core.shared().is_over_memory_cap());
     assert_eq!(drained, build_unary_ok(&big_file));
-
-    let Reply::Bytes(listed) = waiting_client.read(paused_stream) else {
-        panic!("paused QUIC stream recovers once memory drops below cap");
-    };
-    assert_eq!(&listed[RESPONSE_SIZE..], &harness.catalog.body()[..]);
 
     harness.now += Duration::from_millis(30);
     slow_client.connection.handle_timeout(harness.now);
@@ -2159,77 +2154,6 @@ fn paused_reads_dispatch_ahead_of_paused_opens_when_memory_recovers() {
     mem_harness.pump_quic(&mut quic_reader);
     assert_eq!(mem_harness.core.shared().open_files(), 0);
     assert_eq!(mem_harness.core.shared().memory_used(), 0);
-}
-
-#[test]
-fn resuming_memory_paused_quic_partial_header_refreshes_header_deadline() {
-    let mut harness = Harness::with_limits(ServerLimits {
-        max_memory_bytes: 96 * 1024,
-        ..ServerLimits::default()
-    });
-    harness
-        .dir
-        .write("big.bin", &vec![0x42u8; 4 * STATIC_CHUNK_SIZE]);
-    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
-    let mut blocker = harness.connect_quic_at(config.clone(), ipv4_client(97, 58_800));
-    let blocker_handle = *harness.core.quic.keys().next().unwrap();
-    let mut partial = harness.connect_quic_at(config, ipv4_client(98, 58_801));
-    let partial_handle = *harness
-        .core
-        .quic
-        .keys()
-        .find(|&&handle| handle != blocker_handle)
-        .unwrap();
-
-    // Start a partial header at t0, then pause stream reads on partial by pushing blocker past 96 KB
-    let full_open = build_open(b"/hello", 0);
-    let stream = partial.connection.streams().open(Dir::Bi).unwrap();
-    partial
-        .connection
-        .send_stream(stream)
-        .write(&full_open[..4])
-        .unwrap();
-    harness.pump_quic(&mut partial);
-
-    blocker.write(
-        &build_request(WIRE_OP_QUERY, b"", b"/big.bin", b"", 0),
-        true,
-    );
-    send_client_flight(&mut harness.core, &mut blocker, harness.now);
-    while harness.drain_jobs() {}
-    let _ = drain_server_flight(&mut harness.core, harness.now);
-    assert!(harness.core.shared().is_over_memory_cap());
-
-    partial
-        .connection
-        .send_stream(stream)
-        .write(&full_open[4..8])
-        .unwrap();
-    harness.pump_quic(&mut partial);
-
-    // Pause for 15s (> HEADER_TIMEOUT = 10s) without closing the paused stream
-    harness.now += Duration::from_secs(15);
-    harness.core.handle_timeout(harness.now);
-    assert!(!harness.core.quic[&partial_handle].connection.is_closed());
-
-    // Closing blocker frees its unacked chunks once it drains, so partial resumes with a refreshed 10s header_deadline
-    blocker
-        .connection
-        .close(harness.now, VarInt::from_u32(0), Bytes::new());
-    harness.pump_quic_clients(&mut [&mut blocker, &mut partial]);
-    drain_closed_quic(&mut harness, &[blocker.addr]);
-    assert!(!harness.core.shared().is_over_memory_cap());
-
-    // Four seconds after resume (19s since stream start), refreshed header_deadline still holds
-    harness.now += Duration::from_secs(4);
-    harness.core.handle_timeout(harness.now);
-    assert!(!harness.core.quic[&partial_handle].connection.is_closed());
-
-    let mut send = partial.connection.send_stream(stream);
-    send.write(&full_open[8..]).unwrap();
-    send.finish().unwrap();
-    harness.pump_quic(&mut partial);
-    assert!(matches!(partial.read(stream), Reply::Bytes(_)));
 }
 
 #[test]

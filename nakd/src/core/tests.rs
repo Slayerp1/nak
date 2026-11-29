@@ -488,13 +488,20 @@ fn concurrent_large_quic_responses_drain_past_the_connection_send_window() {
 
 #[test]
 fn a_request_ended_before_its_declared_body_length_closes_the_connection() {
-    let mut harness = Harness::new();
     let truncated = [
-        build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 10),
+        build_request(WIRE_OP_ACTION, b"", b"/feed", b"", 10),
         b"abc".to_vec(),
     ]
     .concat();
-    assert_eq!(harness.ask(Transport::Quic, &truncated), Reply::Closed);
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let router = Router::new().action("/feed", |_| Ok(crate::router::Reply::text("fed")));
+        let mut harness = Harness::with_router(ServerLimits::default(), router);
+        assert_eq!(
+            harness.ask(transport, &truncated),
+            Reply::Closed,
+            "{transport:?}"
+        );
+    }
 }
 
 #[test]

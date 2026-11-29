@@ -1,12 +1,13 @@
 use std::time::Duration;
 
 use mio::{Events, Poll, Token, Waker};
+use quinn_proto::Dir;
 
 use nak_abi::wire::{MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
 
 use super::streams::read_tcp_stream;
 use super::*;
-use crate::limits::{MemoryRules, gate_passes};
+use crate::limits::{HEADER_TIMEOUT, MemoryRules, gate_passes};
 use crate::router::Reply as RouteReply;
 use crate::test_support::NOW;
 
@@ -943,6 +944,213 @@ impl SocketWalk {
             }
         }
         (moves, arrivals)
+    }
+}
+
+#[test]
+fn an_action_with_a_body_at_a_full_memory_counter_answers_busy_at_once_on_both_transports() {
+    let upload = build_upload(WIRE_OP_ACTION, b"/grow", &[1u8; 1024]);
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let router = Router::new().action("/grow", |_| Ok(RouteReply::text("grown")));
+        let mut harness = Harness::with_router(ServerLimits::default(), router);
+        assert_eq!(
+            ask_at_full_memory(&mut harness, transport, &upload, upload.len() - 1024),
+            Reply::Bytes(build_gateway_error(TRANSPORT_ERR_BUSY)),
+            "{transport:?}"
+        );
+    }
+}
+
+#[test]
+fn a_head_cut_short_at_a_full_memory_counter_closes_its_connection_at_the_header_deadline_on_both_transports()
+ {
+    let open = build_open(b"/hello", 0);
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut harness = Harness::new();
+        let start = harness.now;
+        let _filler = send_at_full_memory(&mut harness, transport, &open[..10]);
+        harness
+            .core
+            .handle_timeout(start + HEADER_TIMEOUT - Duration::from_secs(1));
+        assert!(is_connected(&harness, transport), "{transport:?}");
+        harness.core.handle_timeout(start + HEADER_TIMEOUT);
+        assert!(!is_connected(&harness, transport), "{transport:?}");
+    }
+}
+
+#[test]
+fn a_request_that_needs_no_memory_answers_at_once_at_a_full_memory_counter_on_both_transports() {
+    let requests = [
+        build_open(b"/hello", 0),
+        build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0),
+        build_request(WIRE_OP_QUERY, b"absent", b"/a.bin", b"", 0),
+    ];
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut harness = Harness::new();
+        for request in &requests {
+            let free = harness.ask(transport, request);
+            assert!(matches!(free, Reply::Bytes(_)), "{transport:?}");
+            assert_eq!(
+                ask_at_full_memory(&mut harness, transport, request, request.len()),
+                free,
+                "{transport:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_reserved_body_finishes_beside_eight_streams_that_sent_a_head_and_64_kib_at_a_full_memory_counter_on_both_transports()
+ {
+    let body = vec![9u8; 256 * 1024];
+    let upload = build_upload(WIRE_OP_ACTION, b"/up", &body);
+    let head_len = upload.len() - body.len();
+    let first = head_len + 64 * 1024;
+    let refused = build_upload(WIRE_OP_ACTION, b"/up", &vec![8u8; 1 << 20]);
+    let refused_head_len = refused.len() - (1 << 20);
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let router = Router::new().action("/up", |req| {
+            Ok(RouteReply::text(req.body().len().to_string()))
+        });
+        let mut harness = Harness::with_router(ServerLimits::default(), router);
+        let reply = match transport {
+            Transport::Quic => {
+                let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+                let mut client = harness.connect_quic(config);
+                let stream = harness.send_quic(&mut client, &upload[..first], false);
+                let _filler = fill_memory(&harness);
+                for _ in 0..8 {
+                    let refused_stream = client.connection.streams().open(Dir::Bi).unwrap();
+                    let _ = client
+                        .connection
+                        .send_stream(refused_stream)
+                        .write(&refused);
+                }
+                harness.pump_quic(&mut client);
+                harness.write_quic(&mut client, stream, &upload[first..], true);
+                client.read(stream)
+            }
+            Transport::Tcp => {
+                let mut client = harness.connect_tcp();
+                let mux = client.link.mux_mut();
+                let stream = mux
+                    .open_stream(upload[..head_len].to_vec(), MUX_FILE_INITIAL_CREDIT, false)
+                    .unwrap();
+                mux.send_data(
+                    stream,
+                    Bytes::copy_from_slice(&upload[head_len..first]),
+                    false,
+                );
+                harness.pump_tcp(&mut client);
+                let _filler = fill_memory(&harness);
+                for _ in 0..8 {
+                    let mux = client.link.mux_mut();
+                    let refused_stream = mux
+                        .open_stream(
+                            refused[..refused_head_len].to_vec(),
+                            MUX_FILE_INITIAL_CREDIT,
+                            false,
+                        )
+                        .unwrap();
+                    mux.send_data(
+                        refused_stream,
+                        Bytes::copy_from_slice(&refused[refused_head_len..]),
+                        false,
+                    );
+                }
+                harness.pump_tcp(&mut client);
+                client.link.mux_mut().send_data(
+                    stream,
+                    Bytes::copy_from_slice(&upload[first..]),
+                    true,
+                );
+                harness.read_tcp_reply(&mut client, stream)
+            }
+        };
+        assert_eq!(
+            reply,
+            Reply::Bytes(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"262144")),
+            "{transport:?}"
+        );
+    }
+}
+
+/// Holds the memory counter at its cap with waiting bytes of no peer, the way reserved uploads of other clients hold
+/// it, so the rule of the gates stays open while every read before a gate meets the full counter.
+fn fill_memory(harness: &Harness) -> MemoryGuard {
+    let shared = harness.core.shared();
+    shared.charge_waiting(None, shared.rules().cap)
+}
+
+/// Asks `request` on a connection made before the counter fills, since a full counter refuses new connections.
+fn ask_at_full_memory(
+    harness: &mut Harness,
+    transport: Transport,
+    request: &[u8],
+    head_len: usize,
+) -> Reply {
+    match transport {
+        Transport::Quic => {
+            let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+            let mut client = harness.connect_quic(config);
+            let _filler = fill_memory(harness);
+            harness.ask_quic(&mut client, request)
+        }
+        Transport::Tcp => {
+            let mut client = harness.connect_tcp();
+            let _filler = fill_memory(harness);
+            let is_head_only = head_len == request.len();
+            let mux = client.link.mux_mut();
+            let stream = mux
+                .open_stream(
+                    request[..head_len].to_vec(),
+                    MUX_FILE_INITIAL_CREDIT,
+                    is_head_only,
+                )
+                .unwrap();
+            if !is_head_only {
+                mux.send_data(stream, Bytes::copy_from_slice(&request[head_len..]), true);
+            }
+            harness.read_tcp_reply(&mut client, stream)
+        }
+    }
+}
+
+/// Sends `part` on a new stream of a connection made before the counter fills, and returns the guard that holds the
+/// counter full for as long as the row keeps it.
+fn send_at_full_memory(harness: &mut Harness, transport: Transport, part: &[u8]) -> MemoryGuard {
+    match transport {
+        Transport::Quic => {
+            let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+            let mut client = harness.connect_quic(config);
+            let filler = fill_memory(harness);
+            let stream = client.connection.streams().open(Dir::Bi).unwrap();
+            client.connection.send_stream(stream).write(part).unwrap();
+            harness.pump_quic(&mut client);
+            filler
+        }
+        Transport::Tcp => {
+            let mut client = harness.connect_tcp();
+            let filler = fill_memory(harness);
+            client
+                .link
+                .mux_mut()
+                .open_stream(part.to_vec(), MUX_FILE_INITIAL_CREDIT, false)
+                .unwrap();
+            harness.pump_tcp(&mut client);
+            filler
+        }
+    }
+}
+
+fn is_connected(harness: &Harness, transport: Transport) -> bool {
+    match transport {
+        Transport::Quic => harness
+            .core
+            .quic
+            .values()
+            .any(|peer| !peer.connection.is_closed()),
+        Transport::Tcp => !harness.core.tcp.is_empty(),
     }
 }
 

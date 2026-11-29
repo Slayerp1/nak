@@ -1461,6 +1461,20 @@ const _: () = {
     // 1. NakHeader is 160 bytes at the 4-byte alignment of its `u32` fields, with `pubkey` at 64 and `signature` at 96.
     assert!(size_of::<NakHeader>() == 160);
     assert!(align_of::<NakHeader>() == 4);
+    assert!(offset_of!(NakHeader, magic) == 0);
+    assert!(offset_of!(NakHeader, abi_version) == 4);
+    assert!(offset_of!(NakHeader, flags) == 6);
+    assert!(offset_of!(NakHeader, permissions) == 8);
+    assert!(offset_of!(NakHeader, app_version) == 12);
+    assert!(offset_of!(NakHeader, app_id) == 16);
+    assert!(offset_of!(NakHeader, entry_offset) == 32);
+    assert!(offset_of!(NakHeader, code_size) == 36);
+    assert!(offset_of!(NakHeader, rodata_size) == 40);
+    assert!(offset_of!(NakHeader, data_size) == 44);
+    assert!(offset_of!(NakHeader, bss_size) == 48);
+    assert!(offset_of!(NakHeader, stack_size) == 52);
+    assert!(offset_of!(NakHeader, frame_arena_size) == 56);
+    assert!(offset_of!(NakHeader, heap_size) == 60);
     assert!(offset_of!(NakHeader, pubkey) == CPU_CACHE_LINE_SIZE);
     assert!(offset_of!(NakHeader, signature) == SIGNED_HEADER_SIZE);
 
@@ -1528,7 +1542,13 @@ const _: () = {
     assert!(offset_of!(FrameContext, host_input_bytes) == 248);
     assert!(offset_of!(FrameContext, reserved_in) == 252);
     assert!(size_of::<TextSplice>() == 24 && align_of::<TextSplice>() == 8);
+    assert!(offset_of!(TextSplice, field_id) == 0);
+    assert!(offset_of!(TextSplice, base_len) == 8);
+    assert!(offset_of!(TextSplice, start) == 12);
+    assert!(offset_of!(TextSplice, removed) == 16);
+    assert!(offset_of!(TextSplice, inserted_len) == 20);
     assert!(size_of::<WatchEntry>() == 64 && align_of::<WatchEntry>() == 8);
+    assert!(offset_of!(WatchEntry, id) == 0);
     assert!(offset_of!(WatchEntry, anchor_id) == 8);
     assert!(offset_of!(WatchEntry, x) == 16 && offset_of!(WatchEntry, y) == 20);
     assert!(offset_of!(WatchEntry, w) == 24 && offset_of!(WatchEntry, h) == 28);
@@ -1548,6 +1568,42 @@ const _: () = {
             && offset_of!(PointerEvent, action) + 4 == 28
     );
     assert!(offset_of!(EnvironmentEvent, host_abi_version) + 4 == 16);
+    assert!(offset_of!(InputEvent, kind) == 0);
+    assert!(offset_of!(InputEvent, modifiers) == 2);
+    assert!(offset_of!(InputEvent, payload) == 4);
+    assert!(offset_of!(KeyEvent, scancode) == 0);
+    assert!(offset_of!(KeyEvent, repeat) == 2);
+    assert!(offset_of!(KeyEvent, reserved0) == 3);
+    assert!(offset_of!(KeyEvent, logical_key) == 4);
+    assert!(offset_of!(KeyEvent, reserved) == 8);
+    assert!(offset_of!(TextCommittedEvent, text_offset) == 0);
+    assert!(offset_of!(TextCommittedEvent, text_len) == 4);
+    assert!(offset_of!(TextCommittedEvent, reserved) == 8);
+    assert!(offset_of!(PointerEvent, x_subpx) == 0);
+    assert!(offset_of!(PointerEvent, y_subpx) == 4);
+    assert!(offset_of!(PointerEvent, delta_x) == 8);
+    assert!(offset_of!(PointerEvent, delta_y) == 12);
+    assert!(offset_of!(PointerEvent, pointer_kind) == 18);
+    assert!(offset_of!(PointerEvent, buttons) == 19);
+    assert!(offset_of!(PointerEvent, pressure) == 20);
+    assert!(offset_of!(PointerEvent, tilt_x) == 22);
+    assert!(offset_of!(PointerEvent, tilt_y) == 23);
+    assert!(offset_of!(PointerEvent, button) == 25);
+    assert!(offset_of!(PointerEvent, reserved0) == 26);
+    assert!(offset_of!(WheelEvent, dx_subpx) == 0);
+    assert!(offset_of!(WheelEvent, dy_subpx) == 4);
+    assert!(offset_of!(WheelEvent, unit) == 8);
+    assert!(offset_of!(WheelEvent, reserved0) == 9);
+    assert!(offset_of!(WheelEvent, reserved) == 12);
+    assert!(offset_of!(EnvironmentEvent, locale_offset) == 0);
+    assert!(offset_of!(EnvironmentEvent, locale_len) == 4);
+    assert!(offset_of!(EnvironmentEvent, utc_offset_minutes) == 8);
+    assert!(offset_of!(EnvironmentEvent, env_flags) == 10);
+    assert!(offset_of!(EnvironmentEvent, reserved0) == 14);
+    assert!(offset_of!(EnvironmentEvent, reserved) == 16);
+    assert!(offset_of!(DismissedEvent, id_low) == 0);
+    assert!(offset_of!(DismissedEvent, id_high) == 4);
+    assert!(offset_of!(DismissedEvent, reserved) == 8);
     assert!(
         (size_of::<TextSplice>() as u32).is_multiple_of(HOST_INPUT_ALIGN)
             && (size_of::<InputEvent>() as u32).is_multiple_of(HOST_INPUT_ALIGN)
@@ -1562,7 +1618,22 @@ const _: () = {
     // fields of layout_flags cover every bit apart from the reserved ones, and no two of them share a bit
     assert!(size_of::<UiElement>() == CPU_CACHE_LINE_SIZE);
     assert!(align_of::<UiElement>() == 8);
+    assert!(offset_of!(UiElement, id) == 0);
+    assert!(offset_of!(UiElement, parent_idx) == 8);
+    assert!(offset_of!(UiElement, layout_flags) == 12);
+    assert!(offset_of!(UiElement, text_offset) == 16);
+    assert!(offset_of!(UiElement, text_len) == 20);
+    assert!(offset_of!(UiElement, width) == 24);
+    assert!(offset_of!(UiElement, height) == 26);
+    assert!(offset_of!(UiElement, padding) == 28);
+    assert!(offset_of!(UiElement, font_size) == 36);
+    assert!(offset_of!(UiElement, gap) == 38);
     assert!(offset_of!(UiElement, bg_color) == UI_ELEMENT_HOT_SIZE);
+    assert!(offset_of!(UiElement, border_color) == 44);
+    assert!(offset_of!(UiElement, text_color) == 48);
+    assert!(offset_of!(UiElement, corner_radius) == 52);
+    assert!(offset_of!(UiElement, border_width) == 54);
+    assert!(offset_of!(UiElement, shadow_blur) == 55);
     assert!(offset_of!(UiElement, ext_idx) == 56);
     assert!(offset_of!(UiElement, role) == 60);
     assert!(offset_of!(UiElement, dir_and_level) == 61);
@@ -1618,6 +1689,14 @@ const _: () = {
     assert!(size_of::<GpuPrimitive>() == 48);
     assert!(size_of::<GpuPrimitive>() <= CPU_CACHE_LINE_SIZE);
     assert!(align_of::<GpuPrimitive>() == 16);
+    assert!(offset_of!(GpuPrimitive, pos) == 0);
+    assert!(offset_of!(GpuPrimitive, size) == 8);
+    assert!(offset_of!(GpuPrimitive, bg_color) == 16);
+    assert!(offset_of!(GpuPrimitive, border_color) == 20);
+    assert!(offset_of!(GpuPrimitive, radius) == 24);
+    assert!(offset_of!(GpuPrimitive, shadow_blur) == 28);
+    assert!(offset_of!(GpuPrimitive, clip_min_xy) == 32);
+    assert!(offset_of!(GpuPrimitive, clip_max_xy) == 36);
     assert!(offset_of!(GpuPrimitive, kind_and_offset) == 40);
     assert!(offset_of!(GpuPrimitive, border_width_and_sides) == 44);
 
@@ -1700,6 +1779,8 @@ const _: () = {
 
     // 7. Verify wire sizes, field offsets, zero padding, and cap bounds for nak/1 and TCP mux headers (little endian)
     assert!(size_of::<wire::RequestHeader>() == 16 && align_of::<wire::RequestHeader>() == 4);
+    assert!(offset_of!(wire::RequestHeader, wire_version) == 0);
+    assert!(offset_of!(wire::RequestHeader, wire_op) == 1);
     assert!(offset_of!(wire::RequestHeader, flags) == 2);
     assert!(offset_of!(wire::RequestHeader, content_type) == 4);
     assert!(offset_of!(wire::RequestHeader, slug_len) == 6);
@@ -1707,6 +1788,8 @@ const _: () = {
     assert!(offset_of!(wire::RequestHeader, meta_len) == 10);
     assert!(offset_of!(wire::RequestHeader, body_len) == 12);
     assert!(size_of::<wire::ResponseHeader>() == 12 && align_of::<wire::ResponseHeader>() == 4);
+    assert!(offset_of!(wire::ResponseHeader, outcome) == 0);
+    assert!(offset_of!(wire::ResponseHeader, reserved) == 1);
     assert!(offset_of!(wire::ResponseHeader, content_type) == 2);
     assert!(offset_of!(wire::ResponseHeader, code) == 4);
     assert!(offset_of!(wire::ResponseHeader, body_len_hint) == 8);
@@ -1714,6 +1797,9 @@ const _: () = {
         size_of::<wire::Flight1RequestHeader>() == 40
             && align_of::<wire::Flight1RequestHeader>() == 2
     );
+    assert!(offset_of!(wire::Flight1RequestHeader, wire_version) == 0);
+    assert!(offset_of!(wire::Flight1RequestHeader, wire_op) == 1);
+    assert!(offset_of!(wire::Flight1RequestHeader, flags) == 2);
     assert!(offset_of!(wire::Flight1RequestHeader, path_len) == 4);
     assert!(offset_of!(wire::Flight1RequestHeader, reserved) == 6);
     assert!(offset_of!(wire::Flight1RequestHeader, cached_nak_sha256) == 8);
@@ -1721,9 +1807,13 @@ const _: () = {
         size_of::<wire::Flight1ResponseHeader>() == 8
             && align_of::<wire::Flight1ResponseHeader>() == 4
     );
+    assert!(offset_of!(wire::Flight1ResponseHeader, status) == 0);
+    assert!(offset_of!(wire::Flight1ResponseHeader, flags) == 1);
     assert!(offset_of!(wire::Flight1ResponseHeader, slug_len) == 2);
     assert!(offset_of!(wire::Flight1ResponseHeader, nak_len) == 4);
     assert!(size_of::<wire::MuxFrameHeader>() == 8 && align_of::<wire::MuxFrameHeader>() == 4);
+    assert!(offset_of!(wire::MuxFrameHeader, stream_id) == 0);
+    assert!(offset_of!(wire::MuxFrameHeader, kind_and_len) == 4);
     assert!(wire::MAX_REQUEST_HEADERS_BYTES == 8272 && wire::MAX_RESPONSE_HEADERS_BYTES == 72);
     assert!(wire::MAX_ROUTE_LEN <= u16::MAX as usize);
     assert!(wire::MAX_UPSTREAM_META_LEN <= u16::MAX as usize);

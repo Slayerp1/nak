@@ -463,8 +463,8 @@ impl Exchange {
         }
     }
 
-    /// Grows the body of an upload with the bytes that arrive, so a head that claims `16 MB` holds `0 B` until bytes
-    /// come. The buffer stays inside the reservation of its `MemoryGuard`.
+    /// Grows the upload buffer as bytes arrive, so a header claiming `16 MiB` holds `0 B` until payload arrives.
+    /// The buffer stays inside the reservation of its `MemoryGuard`.
     fn append_upload(&mut self, part: &[u8], now: Instant) {
         let BodyFlow::Uploading(upload) = &mut self.body_flow else {
             return;

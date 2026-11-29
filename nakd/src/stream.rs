@@ -20,8 +20,9 @@ const MSG_PREFIX_SIZE: usize = size_of::<u32>();
 const COPY_LIMIT: usize = 4 * 1024;
 const MAX_TAIL_LEN: usize = RESPONSE_CHUNK_SIZE;
 
-/// The sending end of a stream, owned by the app and `Send`, so a hub can keep it. Every send returns at once, and
-/// dropping the writer ends the stream with a `FIN` after its queued chunks.
+/// The sending end of a stream, owned by the app and both `Send` and `Sync` so a shared hub can store and write to it
+/// through `&self` from any thread. Every send returns at once, and dropping the writer finishes the stream with a
+/// `FIN` after its queued chunks drain.
 pub struct StreamWriter(Arc<StreamQueue>);
 
 impl StreamWriter {

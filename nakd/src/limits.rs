@@ -1,6 +1,5 @@
-//! Shared cross-worker connection, per-IP, open-file, router job and memory limits with periodic log aggregation.
-//! Memory reads the whole counter before the gates and the rule of the gates past them, and bodies reserve before reads.
-//! Peer addresses enter the mutable per-IP table strictly after a completed handshake proves live ownership.
+//! Shared cross-worker connection, per-IP, open-file, router job, upstream socket, and memory limits with log summaries.
+//! Uses a two-tier memory rule (global cap before gates, gate headroom past them) and admits IPs only after handshake.
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
@@ -349,8 +348,8 @@ impl SharedLimits {
             )
     }
 
-    /// Reads the share of the sockets that a `STREAM` may hold, below an eighth of the sockets on the whole server and
-    /// on its IP, so the unary ops keep them whatever the open streams hold.
+    /// Returns `true` once open streams fill their share (seven eighths of the server cap or IP share), leaving one
+    /// eighth of the upstream sockets available for unary ops.
     pub(crate) fn is_stream_share_full(&self, ip_counters: Option<&Arc<IpCounters>>) -> bool {
         let cap = self.max_upstream_sockets;
         if self.upstream_sockets.load(Ordering::SeqCst) >= cap - cap / STREAM_SHARE_DIVISOR {
@@ -925,9 +924,9 @@ impl SharedLimits {
         }
     }
 
-    /// Wakes the readers of the whole counter when a scope crosses below its cap, and the waiters at a gate when a
-    /// scope at or over its cap opens its gate, so a gate that opens over the cap wakes them. A closed gate implies
-    /// `used >= cap` on its scope and a release is the one event that opens a gate, so the wake misses none.
+    /// Wakes readers waiting on the global cap when usage crosses below it, and gate waiters when a scope at or over
+    /// its cap opens its gate. A closed gate implies `used >= cap` and a release is the sole event that opens a gate,
+    /// so every waiting worker wakes.
     fn release_memory(&self, delta: usize, ip_counters: Option<&Arc<IpCounters>>) {
         if delta == 0 {
             return;

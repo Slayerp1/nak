@@ -1,5 +1,5 @@
-//! The `--upstream [slug[:prefix]=]addr` gateway of `nakd`, with the parse and the startup checks of the flag and the
-//! match of a request. It encodes the request forwarded to an upstream with the gateway metadata and parses the response.
+//! App-scoped upstream gateway parsing, prefix matching, request encoding, and response framing for `nakd`.
+//! Encodes forwarded `nak/1` requests with gateway metadata and tracks finite, capped, and streaming response lengths.
 #![forbid(unsafe_code)]
 
 use std::fmt;
@@ -82,8 +82,8 @@ impl Upstreams {
         }
     }
 
-    /// The folders whose files the upstreams take over: `<dir>/<slug>/<prefix>` for an upstream with a prefix, and
-    /// `<dir>/<slug>` for one without a prefix on a slug other than the root.
+    /// Builds the folders hidden by configured upstreams, `<dir>/<slug>/<prefix>` for prefixed entries and
+    /// `<dir>/<slug>` for unprefixed entries on slugs other than the root app.
     pub(crate) fn collect_hidden_folders(&self, files_dir: &Path) -> Vec<PathBuf> {
         self.entries
             .iter()

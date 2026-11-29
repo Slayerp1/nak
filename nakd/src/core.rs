@@ -663,7 +663,8 @@ impl ServerCore {
         }
     }
 
-    /// A handle dropped after the last drain of a turn, as by a QUIC close inside `flush_links`, asks for a turn too.
+    /// Returns `true` while queued upstream work or dropped exchange handles need a turn, including handles dropped
+    /// during `flush_links` or `flush_udp`.
     pub(crate) fn has_ready_upstreams(&self) -> bool {
         !self.jobs.upstreams.ready.is_empty()
             || !self.jobs.upstreams.idle.is_empty()

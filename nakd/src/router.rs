@@ -34,13 +34,17 @@ const JOB_QUEUED: u8 = 0;
 const JOB_RUNNING: u8 = 1;
 const JOB_CANCELLED: u8 = 2;
 
-/// The routes of an app served by `nakd`, passed to `nakd::run`. `Router::new()` holds the routes of the root app, and
-/// `.app(slug, router)` mounts the routes of the app `slug`. A `Router` without routes serves the folder as `nakd` does.
+/// The routes of an app served by `nakd`, passed to `nakd::run` or `Server::start`. `Router::new()` holds the routes
+/// of the root app, and `.app(slug, router)` mounts the routes of the app `slug`. A `Router` without routes serves
+/// the folder as `nakd` does.
 ///
-/// A route pattern holds static segments, named segments that start with a colon and a last rest segment that starts
-/// with `*`. A path matches the static segments first, then the named ones, then the rest segment, and `/` holds zero
-/// segments. A `QUERY` without a matching route reads a static file, and an `ACTION` or a `STREAM` without one answers
-/// `NotFound`.
+/// A route pattern holds static segments, named segments starting with a colon, and an optional trailing rest segment
+/// starting with `*`. Matching ranks static segments over named ones over a rest segment, `/` holds zero segments,
+/// and ties go to the route added first. Invalid patterns, `.router_workers(0)`, `.app("", ..)`, duplicate mounts,
+/// missing apps, and conflicts with `--upstream` are reported when `Server::start` runs.
+///
+/// A `QUERY` without a matching route reads a static file, while an `ACTION` or `STREAM` without one answers
+/// `NotFound`. `Reply` and `AppError` bodies are capped at 16 MiB (`TRANSPORT_ERR_OVERSIZED` above that).
 #[derive(Default)]
 pub struct Router {
     routes: Vec<Route>,
@@ -214,6 +218,7 @@ impl Router {
     }
 }
 
+/// Decoded request passed to a `Router` handler.
 pub struct Request {
     head: RequestHead,
     params: Vec<ParamSpan>,
@@ -222,6 +227,7 @@ pub struct Request {
 }
 
 impl Request {
+    /// Target app slug, empty (`""`) for the root app.
     pub fn slug(&self) -> &str {
         &self.head.slug
     }
@@ -236,6 +242,7 @@ impl Request {
         split_route(&self.head.route).1
     }
 
+    /// Raw `/path?query` as sent by the client without percent-decoding.
     pub fn raw_route(&self) -> &str {
         &self.head.route
     }
@@ -254,6 +261,7 @@ impl Request {
             .map(|(_, value)| decode_component(value))
     }
 
+    /// Wire content type (`CONTENT_*` constant) declared by the client.
     pub fn content_type(&self) -> u16 {
         self.head.content_type
     }
@@ -268,6 +276,7 @@ impl Request {
         &self.head.meta
     }
 
+    /// Returns the value of the first metadata pair matching `key`.
     pub fn meta_get(&self, key: &str) -> Option<&[u8]> {
         let mut rest = &*self.head.meta;
         while let Some((lens, tail)) = rest.split_first_chunk::<META_PAIR_PREFIX_SIZE>() {
@@ -283,6 +292,7 @@ impl Request {
         None
     }
 
+    /// Remote IP address of the client connection.
     pub fn peer_ip(&self) -> IpAddr {
         self.peer_ip
     }
@@ -293,7 +303,7 @@ impl Request {
     }
 }
 
-/// The answer of a handler, sent as `OUTCOME_OK` with its content type and code.
+/// The answer of a handler, sent as `OUTCOME_OK` with its content type, code, and body (up to 16 MiB).
 #[derive(Debug)]
 pub struct Reply {
     content_type: u16,
@@ -335,7 +345,7 @@ impl Reply {
     }
 }
 
-/// The error of a handler, sent as `OUTCOME_APP_ERROR` with its code and an optional body.
+/// The error of a handler, sent as `OUTCOME_APP_ERROR` with its code and an optional body (up to 16 MiB).
 #[derive(Debug)]
 pub struct AppError {
     content_type: u16,

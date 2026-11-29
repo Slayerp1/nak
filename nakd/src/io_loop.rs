@@ -55,6 +55,8 @@ const UDP_RECV_BATCH_BUDGET: usize = 64;
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 const LOG_PREFIX: &str = "[nakd]";
 
+/// Running `nakd` server owning the I/O, disk-read, and optional router worker threads. Dropping `Server` signals
+/// shutdown, wakes every I/O loop, and joins all worker threads.
 #[rustfmt::skip]
 pub struct Server {
     port        : u16,
@@ -67,10 +69,13 @@ pub struct Server {
 }
 
 impl Server {
-    /// Binds TCP and UDP sockets on every address in `site` and spawns the I/O, disk-read and router threads, the last
-    /// only when `router` holds routes. A `Router::new()` without routes serves the folder of `site` as `nakd` does.
-    /// When `site.port` is `0`, worker `0` binds TCP first to pick an ephemeral port shared across all workers and UDP.
-    /// Raises the open file limit and sizes the server from it before the first socket opens.
+    /// Validates `router` against `site`, raises the open file limit, binds TCP and UDP sockets on every address in
+    /// `site`, and spawns the I/O, disk-read, and optional router threads. A `Router::new()` without routes serves
+    /// the folder and upstreams of `site` as the `nakd` binary does.
+    ///
+    /// When `ServeOptions::port` is `Some(0)`, worker `0` binds TCP first to pick an ephemeral port shared across all
+    /// workers and UDP. When `router` holds routes, this installs a process-wide `std::panic::set_hook` once so
+    /// handler panics are recorded and silenced on stderr while other panics forward to the previous hook.
     pub fn start(site: &Site, router: Router) -> Result<Self, String> {
         router.check(&site.catalog, site.single_file.as_deref())?;
         site.upstreams.check_mounts(&router)?;
@@ -167,14 +172,17 @@ impl Server {
         })
     }
 
+    /// Bound TCP and UDP port shared by every worker (the OS-assigned port when `ServeOptions::port` was `Some(0)`).
     pub fn port(&self) -> u16 {
         self.port
     }
 
+    /// Sizing summary line and any open-file limit warnings computed at startup.
     pub fn notices(&self) -> &[String] {
         &self.notices
     }
 
+    /// Blocks until every I/O thread exits, shuts down the disk and router pools, and returns the first thread error.
     pub fn wait(mut self) -> Result<(), String> {
         let mut first_error = None;
         for thread in self.threads.drain(..) {

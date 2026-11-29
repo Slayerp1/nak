@@ -51,15 +51,22 @@ const IDLE_UPSTREAM_SOCKETS: usize = 64;
 const MIN_IDLE_UPSTREAM_SOCKETS: usize = 2;
 const NOFILE_HINT: &str = "LimitNOFILE= in a systemd unit, ulimit -n in a shell";
 
+/// Resource limits enforced across the server and per canonical client IP (`/32` IPv4, `/64` IPv6).
+/// `Default` uses `512 MiB` of buffer memory, `4096` connections, `64` connections per IP, `128` handshakes per 10 s
+/// per IP, and an upstream socket cap derived from `max_connections`. `Site::prepare` validates every field.
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ServerLimits {
+    /// Maximum counted heap buffer memory in bytes across the server.
     pub max_memory_bytes       : usize,
+    /// Maximum concurrent QUIC and TCP connections across the server.
     pub max_connections        : usize,
+    /// Maximum concurrent connections from one client IP or `/64` prefix.
     pub max_connections_per_ip : usize,
+    /// Maximum completed handshakes per 10 s window from one client IP or `/64` prefix.
     pub max_handshakes_per_ip  : u32,
-    /// The count of sockets toward the upstreams, at least 16. `None` sizes it as the larger of `max_connections` and
-    /// 1024, and a server without an upstream refuses `Some`.
+    /// Maximum concurrent sockets toward configured upstreams, at least 16. `None` sizes it as the larger of
+    /// `max_connections` and 1024, and a server without an upstream refuses `Some`.
     pub max_upstream_sockets   : Option<usize>,
 }
 
@@ -99,25 +106,36 @@ impl ServerLimits {
     }
 }
 
+/// Configuration passed to `Site::prepare` when embedding `nakd` as a library.
 #[rustfmt::skip]
 #[derive(Debug)]
 pub struct ServeOptions {
+    /// Served folder containing `.nak` apps and static assets, or a single `.nak` file served as the root app.
     pub target    : PathBuf,
+    /// Local IP addresses to bind on both UDP (QUIC) and TCP (TLS 1.3 mux).
     pub binds     : Vec<IpAddr>,
-    /// Defaults to `DEFAULT_DEV_PORT` on dev binds and `DEFAULT_PORT` on public binds. `Some(0)` binds an OS-assigned port.
+    /// Port to bind. Defaults to `9000` on loopback, LAN, or Tailscale dev binds and `443` on public or wildcard
+    /// binds, while `Some(0)` binds an OS-assigned ephemeral port.
     pub port      : Option<u16>,
+    /// Key material for dev or production mode.
     pub keys      : KeyFiles,
+    /// Server and per-IP resource limits.
     pub limits    : ServerLimits,
-    /// The texts of `--upstream`, each `[slug[:prefix]=]addr`, which `Site::prepare` parses and checks.
+    /// Raw `--upstream` specs (`addr`, `/prefix=addr`, `slug=addr`, or `slug:/prefix=addr`) parsed by `Site::prepare`.
     pub upstreams : Vec<String>,
 }
 
+/// Key material selecting dev mode or production delegation mode in `Site::prepare`.
 #[derive(Debug)]
 pub enum KeyFiles {
+    /// Publisher key for loopback, private LAN, or Tailscale dev binds, signing an ephemeral in-memory delegation.
     Publisher(PathBuf),
+    /// Pre-signed delegation certificate and matching online server key for production or wildcard binds.
     Delegation { cert: PathBuf, server_key: PathBuf },
 }
 
+/// Validated startup configuration, delegation, preloaded app catalog, static root, and upstreams ready for
+/// `Server::start`.
 #[rustfmt::skip]
 pub struct Site {
     pub(crate) catalog      : Arc<Catalog>,
@@ -138,6 +156,8 @@ pub struct Site {
 }
 
 impl Site {
+    /// Validates `options`, loads the delegation and `.nak` catalog, and checks `--upstream` specs against `now_secs`
+    /// (Unix epoch seconds).
     pub fn prepare(options: &ServeOptions, now_secs: u64) -> Result<Self, String> {
         options.limits.validate()?;
         let Some(&first_bind) = options.binds.first() else {
@@ -275,14 +295,18 @@ impl Site {
         })
     }
 
+    /// Startup warnings from validation and catalog loading (such as expiring delegations, skipped `.nak` files, or a
+    /// dev key inside the served folder). Sizing notices come from `Server::notices`.
     pub fn notices(&self) -> &[String] {
         &self.notices
     }
 
+    /// Returns `true` when every configured bind address is a loopback, private LAN, or Tailscale dev address.
     pub fn is_dev(&self) -> bool {
         self.is_dev
     }
 
+    /// Formats a `nak://` link with `?nak-key=<64-hex>` for every preloaded app on `port`.
     pub fn format_links(&self, port: u16) -> Vec<String> {
         let key = format_pubkey_hex(&self.publisher);
         self.catalog

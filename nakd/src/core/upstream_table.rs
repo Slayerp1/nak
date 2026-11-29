@@ -215,8 +215,8 @@ impl UpstreamConn {
         matches!(self.dial_state, DialState::Connected { .. })
     }
 
-    /// Only a `QUERY` takes a reused socket, since the FIN of an upstream that closes after its response can reach the
-    /// socket after the 1-byte read, and only a `QUERY` goes once more. A retry dials.
+    /// Only a `QUERY` takes a reused socket, since the FIN of an upstream that closes after its response can arrive
+    /// after the 1-byte probe and only a `QUERY` may retry. A retry always dials.
     pub(super) fn may_reuse(&self) -> bool {
         self.op == CallOp::Query && !self.is_retry
     }

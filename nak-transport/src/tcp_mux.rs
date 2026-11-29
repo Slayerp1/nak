@@ -286,8 +286,8 @@ impl TcpMux {
         );
     }
 
-    /// Lets the bytes a server consumes on `stream_id` return their connection credit and its stream credit while the
-    /// credit is paused, for a stream whose bytes fill memory the server reserved before they arrived.
+    /// Marks `stream_id` so consumed bytes still return connection and stream credit while request credit is paused,
+    /// used for streams whose incoming bytes fill memory already reserved by the server.
     pub fn skip_credit_pause(&mut self, stream_id: u32) {
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             stream.skips_credit_pause = true;

@@ -4,6 +4,7 @@ use mio::{Events, Poll, Token, Waker};
 
 use nak_abi::wire::{MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
 
+use super::streams::read_tcp_stream;
 use super::*;
 use crate::limits::{MemoryRules, gate_passes};
 use crate::router::Reply as RouteReply;
@@ -412,6 +413,66 @@ fn a_router_reply_passes_to_its_peer_without_a_second_count_on_the_share_of_its_
         !has_woken(&mut poll),
         "a reply counted twice crosses the share of its IP"
     );
+}
+
+#[test]
+fn a_router_reply_past_one_chunk_stays_counted_whole_while_its_client_reads_it_on_both_transports()
+{
+    for reply_len in [RESPONSE_CHUNK_SIZE, 1 << 20] {
+        let router =
+            Router::new().query("/big", move |_| Ok(RouteReply::bytes(vec![7u8; reply_len])));
+        let mut harness = Harness::with_router(ServerLimits::default(), router);
+        let request = build_request(WIRE_OP_QUERY, b"", b"/big", b"", 0);
+        let expected = build_unary_ok(&vec![7u8; reply_len]);
+
+        // The window of a client holds 512 KiB, so the server keeps the rest of a larger reply until the client reads
+        let mut quic =
+            harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+        let stream = quic.write(&request, true);
+        let mut received = Vec::new();
+        loop {
+            let before = received.len();
+            harness.pump_quic(&mut quic);
+            if quic.drain_available(stream, &mut received) {
+                break;
+            }
+            assert!(
+                received.len() > before,
+                "the reply stalls at {before} bytes"
+            );
+            assert_counted_whole(&harness, reply_len);
+        }
+        assert_eq!(received, expected);
+        harness.now += Duration::from_millis(30);
+        quic.connection.handle_timeout(harness.now);
+        harness.pump_quic(&mut quic);
+        assert_eq!(harness.core.shared().memory_used(), 0);
+        assert_eq!(harness.core.shared().collect_counters().ip_memory(), 0);
+
+        let mut tcp = harness.connect_tcp();
+        let stream = tcp
+            .link
+            .mux_mut()
+            .open_stream(request, MUX_FILE_INITIAL_CREDIT, true)
+            .unwrap();
+        let mut received = Vec::new();
+        loop {
+            let (bytes, is_fin) = read_tcp_stream(&mut harness, &mut tcp, stream);
+            assert!(
+                !bytes.is_empty(),
+                "the reply stalls at {} bytes",
+                received.len()
+            );
+            received.extend(bytes);
+            if is_fin {
+                break;
+            }
+            assert_counted_whole(&harness, reply_len);
+        }
+        assert_eq!(received, expected);
+        assert_eq!(harness.core.shared().memory_used(), 0);
+        assert_eq!(harness.core.shared().collect_counters().ip_memory(), 0);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -910,6 +971,15 @@ fn build_shared_with_polls(limits: ServerLimits) -> (Vec<Poll>, Arc<SharedLimits
             .collect(),
     );
     (polls, shared)
+}
+
+pub(super) fn assert_counted_whole(harness: &Harness, len: usize) {
+    let used = harness.core.shared().memory_used();
+    let ip_used = harness.core.shared().collect_counters().ip_memory();
+    assert!(
+        used >= len && ip_used >= len,
+        "{used} B counted and {ip_used} B on the IP for a body of {len} B"
+    );
 }
 
 pub(super) fn has_woken(poll: &mut Poll) -> bool {

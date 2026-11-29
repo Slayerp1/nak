@@ -4,7 +4,7 @@ use mio::{Poll, Token, Waker};
 
 use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, OUTCOME_APP_ERROR, WIRE_OP_STREAM};
 
-use super::memory::has_woken;
+use super::memory::{assert_counted_whole, has_woken};
 use super::*;
 use crate::router::{AppError, Reply as RouteReply};
 use crate::stream::{SendError, StreamWriter};
@@ -447,6 +447,79 @@ fn a_tcp_stream_without_credit_keeps_its_pushes_in_its_queue_and_sends_them_in_o
     assert_eq!(received, pushed);
 }
 
+#[test]
+fn a_stream_chunk_past_one_chunk_stays_counted_whole_while_its_client_reads_it_on_both_transports()
+{
+    for chunk_len in [RESPONSE_CHUNK_SIZE, 300 * 1024] {
+        let hub = Hub::default();
+        let mut harness = Harness::with_router(ServerLimits::default(), build_hub_router(&hub));
+        let chunk = vec![6u8; chunk_len];
+        let expected = [chunk.as_slice(), &chunk].concat();
+
+        // Two chunks pass the window of 512 KiB, so the server keeps the rest of the second until the client reads
+        let mut quic =
+            harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+        let stream = open_quic_room(&mut harness, &mut quic);
+        let writer = hub.lock().unwrap().pop().unwrap();
+        for _ in 0..2 {
+            assert_eq!(writer.try_send_chunk(chunk.clone()), Ok(()));
+            assert_eq!(deliver_ready(&mut harness, &mut quic), 1);
+        }
+        let mut received = Vec::new();
+        loop {
+            let before = received.len();
+            quic.drain_available(stream, &mut received);
+            if received.len() == expected.len() {
+                break;
+            }
+            assert!(
+                received.len() > before,
+                "the stream stalls at {before} bytes"
+            );
+            assert_counted_whole(&harness, chunk_len);
+            harness.pump_quic(&mut quic);
+        }
+        assert_eq!(received, expected);
+        harness.now += Duration::from_millis(30);
+        quic.connection.handle_timeout(harness.now);
+        harness.pump_quic(&mut quic);
+        assert_eq!(harness.core.shared().memory_used(), 0);
+        assert_eq!(harness.core.shared().collect_counters().ip_memory(), 0);
+
+        let mut tcp = harness.connect_tcp();
+        let stream = open_tcp_room(&mut harness, &mut tcp);
+        let writer = hub.lock().unwrap().pop().unwrap();
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            assert_eq!(writer.try_send_chunk(chunk.clone()), Ok(()));
+            let ready: Vec<Completion> = harness.ready_rx.try_iter().collect();
+            for completion in ready {
+                harness.core.handle_completion(completion, harness.now);
+            }
+            received.extend(take_tcp_stream(&mut harness, &mut tcp, stream));
+        }
+        tcp.link.mux_mut().on_bytes_consumed(
+            stream,
+            received.len() as u32,
+            MUX_FILE_INITIAL_CREDIT,
+            true,
+        );
+        while received.len() < expected.len() {
+            assert_counted_whole(&harness, chunk_len);
+            let (bytes, _) = read_tcp_stream(&mut harness, &mut tcp, stream);
+            assert!(
+                !bytes.is_empty(),
+                "the stream stalls at {} bytes",
+                received.len()
+            );
+            received.extend(bytes);
+        }
+        assert_eq!(received, expected);
+        assert_eq!(harness.core.shared().memory_used(), 0);
+        assert_eq!(harness.core.shared().collect_counters().ip_memory(), 0);
+    }
+}
+
 fn build_hub_router(hub: &Hub) -> Router {
     let hub = hub.clone();
     Router::new().stream("/room", CONTENT_BYTES, move |_, writer| {
@@ -500,7 +573,11 @@ fn open_tcp_room(harness: &mut Harness, client: &mut TcpClient) -> u32 {
     stream
 }
 
-fn read_tcp_stream(harness: &mut Harness, client: &mut TcpClient, stream: u32) -> (Vec<u8>, bool) {
+pub(super) fn read_tcp_stream(
+    harness: &mut Harness,
+    client: &mut TcpClient,
+    stream: u32,
+) -> (Vec<u8>, bool) {
     let mut bytes = Vec::new();
     let mut is_fin = false;
     for event in harness.pump_tcp(client) {
@@ -522,6 +599,19 @@ fn read_tcp_stream(harness: &mut Harness, client: &mut TcpClient, stream: u32) -
         }
     }
     (bytes, is_fin)
+}
+
+/// Keeps the bytes of `stream` that arrive and leaves them unconsumed, so the server gets no credit back for them.
+fn take_tcp_stream(harness: &mut Harness, client: &mut TcpClient, stream: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for event in harness.pump_tcp(client) {
+        if let MuxEvent::Data { stream_id, payload } = event
+            && stream_id == stream
+        {
+            bytes.extend_from_slice(&payload);
+        }
+    }
+    bytes
 }
 
 fn deliver_ready(harness: &mut Harness, client: &mut QuicClient) -> usize {

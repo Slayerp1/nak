@@ -1482,3 +1482,10 @@ pub(crate) struct CounterSnapshot {
     ip_router_jobs         : usize,
     ip_upstream_sockets    : usize,
 }
+
+#[cfg(test)]
+impl CounterSnapshot {
+    pub(crate) fn ip_memory(&self) -> usize {
+        self.ip_memory
+    }
+}

@@ -16,6 +16,7 @@ use crate::limits::{
     HANDSHAKE_TIMEOUT, HANDSHAKE_WINDOW, HEADER_TIMEOUT, REJECTION_SUMMARY_INTERVAL,
     RETRY_THRESHOLD,
 };
+use crate::router::Reply as RouteReply;
 use crate::startup::{SECS_PER_DAY, first_expiry_warning_secs};
 use crate::static_files::{STATIC_CHUNK_SIZE, StaticOpenError};
 use crate::test_support::{NOW, SERVER_KEY, build_test_sizing, mark_early};
@@ -225,6 +226,81 @@ fn catalog_responses_stay_uncounted_while_static_chunks_count_in_flight_and_rele
         harness.ask_quic(&mut honest, &build_open(b"/", 0)),
         Reply::Bytes(_)
     ));
+}
+
+#[test]
+fn a_closed_quic_peer_counts_its_unacked_chunks_until_drained_and_a_request_they_held_at_a_gate_runs_after()
+ {
+    for is_closed_by_server in [true, false] {
+        let router = Router::new().query("/feed", |_| Ok(RouteReply::text("feed")));
+        let limits = ServerLimits {
+            max_memory_bytes: 96 * 1024,
+            ..ServerLimits::default()
+        };
+        let mut harness = Harness::with_router(limits, router);
+        harness
+            .dir
+            .write("two_chunks.bin", &vec![0x42u8; 2 * STATIC_CHUNK_SIZE]);
+        let start = harness.now;
+        let mut waiting = harness.connect_tcp_at(ipv4_client(40, 53_200)).unwrap();
+        waiting.link.mux_mut().set_keep_alive(true, start);
+        let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+        let mut stalled = harness.connect_quic_at(config, ipv4_client(41, 53_201));
+
+        // The packets of the server do not reach the client, so both chunks stay unacked in its send buffer
+        stalled.write(
+            &build_request(WIRE_OP_QUERY, b"", b"/two_chunks.bin", b"", 0),
+            true,
+        );
+        send_client_flight(&mut harness.core, &mut stalled, harness.now);
+        harness.drain_jobs();
+        drain_server_flight(&mut harness.core, harness.now);
+        assert!(harness.core.shared().is_over_memory_cap());
+        let feed = waiting
+            .link
+            .mux_mut()
+            .open_stream(
+                build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0),
+                MUX_FILE_INITIAL_CREDIT,
+                true,
+            )
+            .unwrap();
+        harness.pump_tcp(&mut waiting);
+        assert!(harness.core.tcp[&waiting.id].gates.is_paused(Gate::Start));
+
+        if is_closed_by_server {
+            // Both clients ping, and the server closes on the send deadline of the ACKs that do not come
+            for step in [25u64, 50] {
+                harness.now = start + Duration::from_secs(step);
+                stalled.connection.ping();
+                send_client_flight(&mut harness.core, &mut stalled, harness.now);
+                drain_server_flight(&mut harness.core, harness.now);
+                waiting.link.mux_mut().handle_timeout(harness.now).unwrap();
+                harness.push_tcp(&mut waiting);
+                harness.core.handle_timeout(harness.now);
+            }
+            harness.now = start + IDLE_TIMEOUT;
+            harness.core.handle_timeout(harness.now);
+        } else {
+            stalled
+                .connection
+                .close(harness.now, VarInt::from_u32(0), Bytes::new());
+            send_client_flight(&mut harness.core, &mut stalled, harness.now);
+        }
+        let server = *harness.core.quic.keys().next().unwrap();
+        assert!(harness.core.quic[&server].connection.is_closed());
+        while harness.core.quic.contains_key(&server) {
+            assert!(harness.core.shared().memory_used() >= 2 * STATIC_CHUNK_SIZE);
+            assert!(harness.core.tcp[&waiting.id].gates.is_paused(Gate::Start));
+            harness.now = harness.core.poll_timeout().unwrap();
+            harness.core.handle_timeout(harness.now);
+        }
+        assert_eq!(
+            harness.read_tcp_reply(&mut waiting, feed),
+            Reply::Bytes(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"feed"))
+        );
+        assert_eq!(harness.core.shared().memory_used(), 0);
+    }
 }
 
 #[test]
@@ -1515,6 +1591,7 @@ fn outbound_stall_deadlines_close_credit_and_socket_stalled_connections_while_sl
     harness.now = t_unacked + IDLE_TIMEOUT;
     harness.core.handle_timeout(harness.now);
     assert!(harness.core.quic[&unacked_handle].connection.is_closed());
+    drain_closed_quic(&mut harness, &[quic_unacked.addr]);
     assert_eq!(harness.core.shared().memory_used(), 0);
 
     // Honest slow TCP download starting at 0 credit then granting CREDIT at +5s while draining 2 KiB every 20s survives past +60s
@@ -1752,7 +1829,7 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
         Reply::Bytes(build_unary_ok(b"small-ok"))
     );
 
-    // Closing two stalled connections drops mem_hog_ip below its 18 MiB share and wakes its paused stream
+    // Two stalled connections that close and drain drop mem_hog_ip below its 18 MiB share and wake its paused stream
     for hog in &mut mem_hogs[..2] {
         hog.connection
             .close(harness.now, VarInt::from_u32(0), Bytes::new());
@@ -1760,7 +1837,10 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
     let [hog_0, hog_1, ..] = mem_hogs.as_mut_slice() else {
         unreachable!();
     };
+    let closed = [hog_0.addr, hog_1.addr];
     harness.pump_quic_clients(&mut [hog_0, hog_1, &mut hog_waiter]);
+    drain_closed_quic(&mut harness, &closed);
+    harness.pump_quic(&mut hog_waiter);
     assert_eq!(
         hog_waiter.read(paused_hog_sid),
         Reply::Bytes(build_unary_ok(b"small-ok"))
@@ -2125,11 +2205,12 @@ fn resuming_memory_paused_quic_partial_header_refreshes_header_deadline() {
     harness.core.handle_timeout(harness.now);
     assert!(!harness.core.quic[&partial_handle].connection.is_closed());
 
-    // Closing blocker frees its unacked chunks so partial resumes with a refreshed 10s header_deadline
+    // Closing blocker frees its unacked chunks once it drains, so partial resumes with a refreshed 10s header_deadline
     blocker
         .connection
         .close(harness.now, VarInt::from_u32(0), Bytes::new());
     harness.pump_quic_clients(&mut [&mut blocker, &mut partial]);
+    drain_closed_quic(&mut harness, &[blocker.addr]);
     assert!(!harness.core.shared().is_over_memory_cap());
 
     // Four seconds after resume (19s since stream start), refreshed header_deadline still holds
@@ -2451,6 +2532,22 @@ fn feed_client_packets(client: &mut QuicClient, packets: &[(Transmit, Vec<u8>)],
         if let Some(reply) = client.endpoint.handle_event(client.handle, event) {
             client.connection.handle_event(reply);
         }
+    }
+}
+
+fn drain_closed_quic(harness: &mut Harness, addrs: &[SocketAddr]) {
+    while harness
+        .core
+        .quic
+        .values()
+        .any(|peer| addrs.contains(&peer.connection.remote_address()))
+    {
+        let at = harness
+            .core
+            .poll_timeout()
+            .expect("a closed connection keeps its drain timer");
+        harness.now = harness.now.max(at);
+        harness.core.handle_timeout(harness.now);
     }
 }
 

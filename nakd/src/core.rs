@@ -2455,11 +2455,9 @@ impl QuicPeer {
         }
     }
 
+    /// A closed connection keeps the unacked chunks of its send buffers until `Drained`, so they stay counted through
+    /// `tracked_send` after `clear_state` emptied the exchanges.
     fn sync_memory(&mut self) {
-        if self.connection.is_closed() {
-            self.guard.sync_memory(0, 0);
-            return;
-        }
         let mut stream_bytes = 0usize;
         let mut waiting_bytes = 0usize;
         for exchange in self.exchanges.values() {
@@ -2739,10 +2737,11 @@ impl QuicPeer {
                             None,
                         );
                     }
+                    response.track_whole_body(&self.tracked_send);
                     let len = response.body.len().min(RESPONSE_CHUNK_SIZE);
                     if len > 0 {
                         let chunk = response.body.split_to(len);
-                        let mem_counter = response.is_heap.then_some(&self.tracked_send);
+                        let mem_counter = response.needs_count.then_some(&self.tracked_send);
                         exchange.outgoing[1] =
                             track_bytes(chunk, mem_counter, Some(&exchange.unacked_chunks));
                         exchange.last_unacked_chunks += 1;
@@ -3038,11 +3037,12 @@ impl TcpPeer {
                     has_queued = true;
                 }
                 while mux.queued_send_len(stream_id) < RESPONSE_CHUNK_SIZE {
+                    response.track_whole_body(&self.tracked_send);
                     let len = response.body.len().min(RESPONSE_CHUNK_SIZE);
                     let chunk = response.body.split_to(len);
                     let send_fin = response.body.is_empty() && response.is_fin;
                     if !chunk.is_empty() || send_fin {
-                        let tracked = if response.is_heap {
+                        let tracked = if response.needs_count {
                             track_bytes(chunk, Some(&self.tracked_send), None)
                         } else {
                             chunk
@@ -3571,7 +3571,9 @@ struct UpstreamStart {
 struct Response {
     head: Bytes,
     body: Bytes,
-    is_heap: bool,
+    /// The exchange counts the body, through `heap_len` while it holds it and through each slice as it leaves. A
+    /// catalog slice and a body that `track_whole_body` wrapped read `false`.
+    needs_count: bool,
     is_fin: bool,
 }
 
@@ -3590,7 +3592,16 @@ impl Response {
     }
 
     fn heap_len(&self) -> usize {
-        if self.is_heap { self.body.len() } else { 0 }
+        if self.needs_count { self.body.len() } else { 0 }
+    }
+
+    /// Wraps a counted body past one chunk in one owner on `tracked_send` before its first slice. Every slice shares
+    /// the allocation of the whole body, so the whole length stays counted until the last slice drops.
+    fn track_whole_body(&mut self, tracked_send: &Arc<AtomicUsize>) {
+        if self.needs_count && self.body.len() > RESPONSE_CHUNK_SIZE {
+            self.body = track_bytes(mem::take(&mut self.body), Some(tracked_send), None);
+            self.needs_count = false;
+        }
     }
 
     fn flight1(status: u8, slug: &str, body: Bytes) -> Self {
@@ -3603,7 +3614,7 @@ impl Response {
         Self {
             head: [&header.to_le_bytes()[..], slug.as_bytes()].concat().into(),
             body,
-            is_heap: false,
+            needs_count: false,
             is_fin: true,
         }
     }
@@ -3612,7 +3623,7 @@ impl Response {
         Self {
             head: Self::header_bytes(OUTCOME_OK, content_type, 0, body.len() as u32),
             body,
-            is_heap: false,
+            needs_count: false,
             is_fin: true,
         }
     }
@@ -3621,7 +3632,7 @@ impl Response {
         Self {
             head,
             body: chunk,
-            is_heap: true,
+            needs_count: true,
             is_fin,
         }
     }
@@ -3630,7 +3641,7 @@ impl Response {
         Self {
             head: Bytes::new(),
             body: chunk,
-            is_heap: true,
+            needs_count: true,
             is_fin,
         }
     }
@@ -3639,7 +3650,7 @@ impl Response {
         Self {
             head: Self::header_bytes(OUTCOME_GATEWAY_ERROR, CONTENT_BYTES, code, 0),
             body: Bytes::new(),
-            is_heap: false,
+            needs_count: false,
             is_fin: true,
         }
     }

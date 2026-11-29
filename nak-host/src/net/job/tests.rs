@@ -1,5 +1,7 @@
 use quinn_proto::{Dir, Side, StreamId};
 
+use nak_abi::MAX_IMAGE_SIZE;
+
 use super::*;
 
 #[test]
@@ -132,6 +134,32 @@ fn an_image_reply_fails_on_a_status_a_slug_or_a_length_off_its_header() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn an_image_body_grows_with_the_bytes_that_arrive_up_to_the_length_its_head_announces() {
+    let len = MAX_IMAGE_SIZE as usize;
+    let mut job = start_job();
+    let head = build_head(FLIGHT1_NAK_FOLLOWS, 0, b"", len as u32);
+    assert!(matches!(
+        job.take(&head, Instant::now()),
+        JobProgress::Waiting
+    ));
+    assert_eq!(job.body.as_ref().unwrap().bytes.capacity(), 0);
+    let chunk = vec![7u8; 64 * 1024];
+    let mut arrived = 0;
+    while arrived < len / 2 {
+        assert!(matches!(
+            job.take(&chunk, Instant::now()),
+            JobProgress::Waiting
+        ));
+        arrived += chunk.len();
+    }
+    let capacity = job.body.as_ref().unwrap().bytes.capacity();
+    assert!(
+        arrived <= capacity && capacity <= 2 * arrived,
+        "{capacity} B held for {arrived} B"
+    );
 }
 
 fn start_job() -> Job {

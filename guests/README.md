@@ -118,7 +118,7 @@ Packing also writes a matching `<name>.sym` symbol table next to the `.nak` file
 
 ### Mental model: Host vs Guest
 
-In NAK, you do not run a 60 FPS loop by default. Between events your app consumes **zero CPU**, so the first design question for any behavior is: **is this the Host's job or my guest app's job?**
+In NAK, you do not run a 60 FPS loop by default. Between events your app consumes **zero CPU**, so the first design question for any behavior is whether it is **the Host's job or your guest app's job**.
 
 | What you want | Who does it | What to use | Guest `render()` runs? |
 | :--- | :--- | :--- | :--- |
@@ -144,7 +144,7 @@ Every guest follows the same top-down flow so every widget in the frame sees the
 
 ### Event-driven immediate-mode UI
 
-Every time `nak` invokes `render(frame, ui, app)`, your app emits its full UI tree for the current state. Building the UI performs **zero heap allocations** (no allocator, no garbage collector, no virtual DOM): every element, formatted string, and style extension is written directly into a pre-allocated Frame Arena that resets for free after each frame. Your persistent state lives in `App`, and between events your app consumes zero CPU.
+Every time `nak` invokes `render(frame, ui, app)`, your app emits its full UI tree for the current state. Building the UI performs **zero heap allocations** (no allocator, no garbage collector, no virtual DOM). Every element, formatted string, and style extension is written directly into a pre-allocated Frame Arena that resets for free after each frame. Your persistent state lives in `App`, and between events your app consumes zero CPU.
 
 `nak` calls `render` on:
 
@@ -286,7 +286,7 @@ nak_main!(render, state: App = App { rows: [const { TextBuffer::new() }; 32] });
 
 ### Heap-allocated pixel canvas
 
-Avoid storing a large fixed array like `pixels: [[u8; 4]; WIDTH * HEIGHT]` directly inside `App`: it locks the buffer to a compile-time size, bloats static memory, and embeds the entire array into your `.nak` binary on disk if any field in `App` is non-zero. Instead, store an 8-byte slice reference (`&'static mut [[u8; 4]]`) in `App` and allocate the backing buffer once on the persistent heap (default 1 MB, configurable with `heap_size`):
+Avoid storing a large fixed array like `pixels: [[u8; 4]; WIDTH * HEIGHT]` directly inside `App`. It locks the buffer to a compile-time size, bloats static memory, and embeds the entire array into your `.nak` binary on disk if any field in `App` is non-zero. Instead, store an 8-byte slice reference (`&'static mut [[u8; 4]]`) in `App` and allocate the backing buffer once on the persistent heap (default 1 MB, configurable with `heap_size`):
 
 ```rust
 struct App {

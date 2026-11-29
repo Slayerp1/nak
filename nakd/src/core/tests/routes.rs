@@ -791,7 +791,3 @@ fn build_counted_post(calls: &Arc<AtomicUsize>) -> Router {
         Ok(RouteReply::text("ok"))
     })
 }
-
-fn ipv4_client(host: u8, port: u16) -> SocketAddr {
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, host)), port)
-}

@@ -985,7 +985,7 @@ fn four_uploads_of_16_mib_from_one_ip_read_their_heads_while_the_gates_are_close
     let paused = peer
         .exchanges
         .values()
-        .filter(|exchange| matches!(exchange.body_flow, BodyFlow::PausedUpstream(_)))
+        .filter(|exchange| matches!(exchange.body_flow, BodyFlow::PausedUpstream { .. }))
         .count();
     assert_eq!(paused, 2);
     assert!(
@@ -2050,7 +2050,7 @@ fn a_stop_at_the_socket_gate_frees_the_request_and_its_deadline_does_not_fire_la
                     (
                         exchange.is_send_done,
                         exchange.response.is_some(),
-                        exchange.gate_deadline,
+                        exchange.gate_deadline(),
                     )
                 })
             };
@@ -2644,33 +2644,6 @@ struct FailingWriter(Option<ErrorKind>);
 impl Write for FailingWriter {
     fn write(&mut self, _: &[u8]) -> io::Result<usize> {
         Err(self.0.unwrap_or(ErrorKind::WouldBlock).into())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-struct CappedWriter<'a> {
-    out: &'a mut Vec<u8>,
-    remaining: usize,
-}
-
-impl<'a> CappedWriter<'a> {
-    fn new(out: &'a mut Vec<u8>, remaining: usize) -> Self {
-        Self { out, remaining }
-    }
-}
-
-impl Write for CappedWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.remaining == 0 {
-            return Err(ErrorKind::WouldBlock.into());
-        }
-        let len = bytes.len().min(self.remaining);
-        self.out.extend_from_slice(&bytes[..len]);
-        self.remaining -= len;
-        Ok(len)
     }
 
     fn flush(&mut self) -> io::Result<()> {

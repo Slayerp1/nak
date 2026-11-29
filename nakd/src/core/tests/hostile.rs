@@ -1,4 +1,3 @@
-use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -2417,37 +2416,6 @@ fn one_summary_adds_up_the_rejections_of_every_worker() {
     assert!(lines[0].contains("rejected 3 connections"), "{lines:?}");
     assert!(lines[0].contains("max_connections=2"), "{lines:?}");
     assert!(lines[0].contains("protocol_error=1"), "{lines:?}");
-}
-
-struct CappedWriter<'a> {
-    out: &'a mut Vec<u8>,
-    remaining: usize,
-}
-
-impl<'a> CappedWriter<'a> {
-    fn new(out: &'a mut Vec<u8>, remaining: usize) -> Self {
-        Self { out, remaining }
-    }
-}
-
-impl Write for CappedWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.remaining == 0 {
-            return Err(ErrorKind::WouldBlock.into());
-        }
-        let n = buf.len().min(self.remaining);
-        self.out.extend_from_slice(&buf[..n]);
-        self.remaining -= n;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn ipv4_client(host: u8, port: u16) -> SocketAddr {
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, host)), port)
 }
 
 fn connect_raw_tls(

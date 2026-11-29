@@ -258,6 +258,10 @@ impl ResponseReader {
         self.is_capped = false;
     }
 
+    pub(crate) fn is_capped(&self) -> bool {
+        self.is_capped
+    }
+
     pub(crate) fn is_body_done(&self) -> bool {
         self.has_head()
             && self.body_len_hint != u32::MAX

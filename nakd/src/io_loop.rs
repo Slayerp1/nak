@@ -520,8 +520,8 @@ impl IdlePool {
         let sockets = self.sockets.get_mut(address)?;
         while let Some(mut idle) = sockets.pop() {
             match probe_idle(&mut idle.socket) {
-                IdleProbe::InStep => return Some(idle.socket),
-                probe => end_idle(registry, idle.socket, probe, address, shared, now),
+                None => return Some(idle.socket),
+                Some(end) => end_idle(registry, idle.socket, end, address, shared, now),
             }
         }
         None
@@ -538,10 +538,9 @@ impl IdlePool {
             let Some(index) = sockets.iter().position(|idle| idle.token == token) else {
                 continue;
             };
-            let probe = probe_idle(&mut sockets[index].socket);
-            if probe != IdleProbe::InStep {
+            if let Some(end) = probe_idle(&mut sockets[index].socket) {
                 let idle = sockets.remove(index);
-                end_idle(registry, idle.socket, probe, address, shared, now);
+                end_idle(registry, idle.socket, end, address, shared, now);
             }
             return;
         }
@@ -575,8 +574,7 @@ struct IdleSocket {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum IdleProbe {
-    InStep,
+enum IdleEnd {
     Eof,
     StrayByte,
     Failed,
@@ -1324,15 +1322,16 @@ fn run_pool_worker<J>(
     }
 }
 
-/// Reads one byte of an idle socket. A `WouldBlock` leaves the socket in step for the next request.
-fn probe_idle(socket: &mut impl Read) -> IdleProbe {
+/// Reads one byte of an idle socket. A `WouldBlock` returns `None`, which leaves the socket in step for the next
+/// request.
+fn probe_idle(socket: &mut impl Read) -> Option<IdleEnd> {
     loop {
         match socket.read(&mut [0u8; 1]) {
-            Err(error) if error.kind() == ErrorKind::WouldBlock => return IdleProbe::InStep,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return None,
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(_) => return IdleProbe::Failed,
-            Ok(0) => return IdleProbe::Eof,
-            Ok(_) => return IdleProbe::StrayByte,
+            Err(_) => return Some(IdleEnd::Failed),
+            Ok(0) => return Some(IdleEnd::Eof),
+            Ok(_) => return Some(IdleEnd::StrayByte),
         }
     }
 }
@@ -1341,18 +1340,18 @@ fn probe_idle(socket: &mut impl Read) -> IdleProbe {
 fn end_idle(
     registry: &Registry,
     socket: UpstreamSocket,
-    probe: IdleProbe,
+    end: IdleEnd,
     address: &UpstreamAddress,
     shared: &SharedLimits,
     now: Instant,
 ) {
-    let kind = match probe {
-        IdleProbe::Eof => CloseKind::Fin,
-        IdleProbe::StrayByte => {
+    let kind = match end {
+        IdleEnd::Eof => CloseKind::Fin,
+        IdleEnd::StrayByte => {
             shared.record_upstream_failure(address.to_string(), PAST_BODY_TEXT.to_owned(), now);
             CloseKind::Reset
         }
-        IdleProbe::InStep | IdleProbe::Failed => CloseKind::Reset,
+        IdleEnd::Failed => CloseKind::Reset,
     };
     close_socket(registry, socket, kind);
 }

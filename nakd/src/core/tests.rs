@@ -1458,6 +1458,37 @@ struct TcpClient {
     is_closed: bool,
 }
 
+struct CappedWriter<'a> {
+    out: &'a mut Vec<u8>,
+    remaining: usize,
+}
+
+impl<'a> CappedWriter<'a> {
+    fn new(out: &'a mut Vec<u8>, remaining: usize) -> Self {
+        Self { out, remaining }
+    }
+}
+
+impl Write for CappedWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let len = bytes.len().min(self.remaining);
+        self.out.extend_from_slice(&bytes[..len]);
+        self.remaining -= len;
+        Ok(len)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn ipv4_client(host: u8, port: u16) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, host)), port)
+}
+
 fn build_meta(key: &[u8], value: &[u8]) -> Vec<u8> {
     [
         &(key.len() as u16).to_le_bytes()[..],

@@ -29,7 +29,7 @@ use nak_abi::wire::{
     OUTCOME_RETRY_1RTT, REQ_FLAG_0RTT, RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY,
     TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_PROTOCOL_ERROR,
     TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM,
-    WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY, WIRE_OP_STREAM, is_valid_slug,
+    WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY, is_valid_slug,
     validate_flight1_request_header, validate_meta_bytes, validate_request_header,
 };
 use nak_transport::{
@@ -1041,7 +1041,7 @@ impl ServerCore {
                         if let Some(reply) = &mut reply {
                             peer.guard.absorb(reply);
                         }
-                        let _ = peer.finish_body(handle, stream_id, outcome, &mut self.jobs, now);
+                        peer.finish_body(handle, stream_id, outcome, &mut self.jobs, now);
                         peer.sync_memory();
                         drop(reply);
                         true
@@ -1485,8 +1485,7 @@ impl ServerCore {
             return;
         }
         conn.phase = ConnPhase::Answered;
-        conn.is_live_stream = conn.op == CallOp::Stream && header.outcome == OUTCOME_OK;
-        if conn.is_live_stream {
+        if conn.op == CallOp::Stream && header.outcome == OUTCOME_OK {
             conn.response.lift_cap();
         }
         conn.restart_clock(now);
@@ -1705,16 +1704,7 @@ impl ServerCore {
             quinn_next,
             is_open.then_some(peer.handshake_deadline).flatten(),
             is_open
-                .then(|| find_header_deadline(&peer.exchanges))
-                .flatten(),
-            is_open
-                .then(|| find_body_deadline(&peer.exchanges))
-                .flatten(),
-            is_open
-                .then(|| find_send_deadline(&peer.exchanges))
-                .flatten(),
-            is_open
-                .then(|| find_gate_deadline(&peer.exchanges))
+                .then(|| find_next_deadline(&peer.exchanges))
                 .flatten(),
         ]
         .into_iter()
@@ -1738,9 +1728,8 @@ impl ServerCore {
                     peer.link.mux().poll_timeout(),
                     peer.link.write_stall_deadline(),
                     peer.handshake_deadline,
-                    peer.find_header_deadline(),
-                    find_body_deadline(&peer.exchanges),
-                    find_gate_deadline(&peer.exchanges),
+                    peer.find_partial_deadline(),
+                    find_next_deadline(&peer.exchanges),
                 ]
                 .into_iter()
                 .flatten()
@@ -1838,7 +1827,6 @@ impl UpstreamTable {
                 retry_delay: FIRST_DIAL_RETRY_DELAY,
             },
             is_early: call.is_early,
-            is_live_stream: false,
             is_retry: false,
             is_answered_mid_request: false,
             _slot: slot,
@@ -1956,19 +1944,14 @@ impl UpstreamTable {
     }
 
     fn sync_deadline(&mut self, id: UpstreamId) {
-        let Some(conn) = self.conns.get_mut(&id) else {
-            return;
-        };
-        if conn.armed_deadline == conn.deadline {
-            return;
+        if let Some(conn) = self.conns.get_mut(&id) {
+            update_timer(
+                &mut self.deadlines,
+                &mut conn.armed_deadline,
+                conn.deadline,
+                id,
+            );
         }
-        if let Some(old) = conn.armed_deadline {
-            self.deadlines.remove(&(old, id));
-        }
-        if let Some(at) = conn.deadline {
-            self.deadlines.insert((at, id));
-        }
-        conn.armed_deadline = conn.deadline;
     }
 }
 
@@ -1986,7 +1969,6 @@ struct UpstreamConn {
     write_error             : Option<String>,
     dial_state              : DialState,
     is_early                : bool,
-    is_live_stream          : bool,
     is_retry                : bool,
     is_answered_mid_request : bool,
     _slot                   : UpstreamSlot,
@@ -2028,7 +2010,7 @@ impl UpstreamConn {
         }
         let is_waiting = self.phase == ConnPhase::Answered
             && self.request.is_none()
-            && (self.park.is_some() || self.is_live_stream);
+            && (self.park.is_some() || !self.response.is_capped());
         self.deadline = (!is_waiting).then_some(now + UPSTREAM_TIMEOUT);
     }
 
@@ -2185,6 +2167,34 @@ impl PeerGates {
         }
     }
 
+    /// Returns `true` when the exchange holds its answer at once.
+    fn dispatch_start<S: Copy + Eq + Hash>(
+        &mut self,
+        exchanges: &mut HashMap<S, Exchange>,
+        guard: &PeerGuard,
+        target: ExchangeTarget,
+        stream_id: S,
+        start: Option<Start>,
+        peer_ip: IpAddr,
+        jobs: &mut JobQueues,
+        now: Instant,
+    ) -> bool {
+        match start {
+            Some(Start::Static(head)) => {
+                self.start_open(exchanges, guard, target, stream_id, head, jobs);
+                false
+            }
+            Some(Start::Router(start)) => {
+                self.start_job(exchanges, guard, target, stream_id, start, peer_ip, jobs);
+                false
+            }
+            Some(Start::Upstream(start)) => {
+                self.start_upstream(exchanges, guard, target, stream_id, start, jobs, now)
+            }
+            None => true,
+        }
+    }
+
     fn start_job<S: Copy + Eq + Hash>(
         &mut self,
         exchanges: &mut HashMap<S, Exchange>,
@@ -2257,8 +2267,10 @@ impl PeerGates {
                 false
             }
             SocketAcquire::Blocked => {
-                exchange.body_flow = BodyFlow::PausedUpstream(start);
-                exchange.gate_deadline = Some(now + UPSTREAM_TIMEOUT);
+                exchange.body_flow = BodyFlow::PausedUpstream {
+                    start,
+                    deadline: now + UPSTREAM_TIMEOUT,
+                };
                 self.pause(Gate::Upstream, target.peer(), jobs);
                 false
             }
@@ -2458,15 +2470,10 @@ impl QuicPeer {
     /// A closed connection keeps the unacked chunks of its send buffers until `Drained`, so they stay counted through
     /// `tracked_send` after `clear_state` emptied the exchanges.
     fn sync_memory(&mut self) {
-        let mut stream_bytes = 0usize;
-        let mut waiting_bytes = 0usize;
-        for exchange in self.exchanges.values() {
-            stream_bytes += exchange.heap_bytes();
-            waiting_bytes += exchange.waiting_bytes();
-        }
+        let counted = calculate_counted_bytes(&self.exchanges);
         self.guard.sync_memory(
-            stream_bytes + self.tracked_send.load(Ordering::Relaxed),
-            waiting_bytes,
+            counted.live + self.tracked_send.load(Ordering::Relaxed),
+            counted.waiting,
         );
     }
 
@@ -2477,9 +2484,11 @@ impl QuicPeer {
         outcome: BodyOutcome,
         jobs: &mut JobQueues,
         now: Instant,
-    ) -> Option<()> {
+    ) {
         let is_retry = outcome.is_retry_1rtt();
-        let exchange = self.exchanges.get_mut(&id)?;
+        let Some(exchange) = self.exchanges.get_mut(&id) else {
+            return;
+        };
         match exchange.finish_body(outcome) {
             Ok(true) => {
                 if is_retry && !exchange.is_recv_done {
@@ -2497,7 +2506,6 @@ impl QuicPeer {
                 forget_if_done(&mut self.exchanges, id);
             }
         }
-        Some(())
     }
 
     fn handle_event(
@@ -2647,37 +2655,18 @@ impl QuicPeer {
                 generation: self.generation,
                 stream_id: id,
             };
-            match parsed.start {
-                Some(Start::Static(head)) => {
-                    self.gates
-                        .start_open(&mut self.exchanges, &self.guard, target, id, head, jobs);
-                }
-                Some(Start::Router(start)) => {
-                    self.gates.start_job(
-                        &mut self.exchanges,
-                        &self.guard,
-                        target,
-                        id,
-                        start,
-                        peer_ip,
-                        jobs,
-                    );
-                }
-                Some(Start::Upstream(start)) => {
-                    let is_answered = self.gates.start_upstream(
-                        &mut self.exchanges,
-                        &self.guard,
-                        target,
-                        id,
-                        start,
-                        jobs,
-                        now,
-                    );
-                    if is_answered {
-                        self.write_stream(handle, id, jobs, now, false);
-                    }
-                }
-                None => self.write_stream(handle, id, jobs, now, false),
+            let has_answer = self.gates.dispatch_start(
+                &mut self.exchanges,
+                &self.guard,
+                target,
+                id,
+                parsed.start,
+                peer_ip,
+                jobs,
+                now,
+            );
+            if has_answer {
+                self.write_stream(handle, id, jobs, now, false);
             }
         }
         forget_if_done(&mut self.exchanges, id);
@@ -2689,7 +2678,7 @@ impl QuicPeer {
             return;
         }
         for exchange in self.exchanges.values_mut() {
-            let live = exchange.unacked_chunks.load(Ordering::Relaxed);
+            let live = exchange.unacked_chunk_count();
             if live < exchange.last_unacked_chunks {
                 exchange.send_deadline = Some(now + IDLE_TIMEOUT);
             }
@@ -2742,8 +2731,10 @@ impl QuicPeer {
                     if len > 0 {
                         let chunk = response.body.split_to(len);
                         let mem_counter = response.needs_count.then_some(&self.tracked_send);
-                        exchange.outgoing[1] =
-                            track_bytes(chunk, mem_counter, Some(&exchange.unacked_chunks));
+                        let unacked = exchange
+                            .unacked_chunks
+                            .get_or_insert_with(|| Arc::new(AtomicUsize::new(0)));
+                        exchange.outgoing[1] = track_bytes(chunk, mem_counter, Some(&*unacked));
                         exchange.last_unacked_chunks += 1;
                     }
                 }
@@ -2823,27 +2814,28 @@ impl TcpPeer {
     }
 
     fn sync_memory(&mut self) {
-        let mut extra_bytes = 0usize;
-        let mut waiting_bytes = 0usize;
-        for exchange in self.exchanges.values() {
-            extra_bytes += exchange.heap_bytes();
-            waiting_bytes += exchange.waiting_bytes();
-        }
+        let counted = calculate_counted_bytes(&self.exchanges);
         self.guard.sync_memory(
-            self.link.buffered_bytes() + extra_bytes + self.tracked_send.load(Ordering::Relaxed),
-            waiting_bytes,
+            self.link.buffered_bytes() + counted.live + self.tracked_send.load(Ordering::Relaxed),
+            counted.waiting,
         );
     }
 
     fn find_header_deadline(&self) -> Option<Instant> {
-        let partial = self
-            .link
+        [
+            self.find_partial_deadline(),
+            find_header_deadline(&self.exchanges),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// The header deadline of request bytes that `TcpMux` holds before their stream has a whole head.
+    fn find_partial_deadline(&self) -> Option<Instant> {
+        self.link
             .partial_since()
-            .map(|since| since + HEADER_TIMEOUT);
-        [partial, find_header_deadline(&self.exchanges)]
-            .into_iter()
-            .flatten()
-            .min()
+            .map(|since| since + HEADER_TIMEOUT)
     }
 
     fn finish_body(&mut self, stream_id: u32, outcome: BodyOutcome) {
@@ -2966,42 +2958,17 @@ impl TcpPeer {
             }
             start = taken.start;
         }
-        let target = ExchangeTarget::Tcp { id, stream_id };
-        match start {
-            Some(Start::Static(head)) => {
-                self.gates.start_open(
-                    &mut self.exchanges,
-                    &self.guard,
-                    target,
-                    stream_id,
-                    head,
-                    jobs,
-                );
-            }
-            Some(Start::Router(start)) => {
-                self.gates.start_job(
-                    &mut self.exchanges,
-                    &self.guard,
-                    target,
-                    stream_id,
-                    start,
-                    self.remote_ip,
-                    jobs,
-                );
-            }
-            Some(Start::Upstream(start)) => {
-                self.gates.start_upstream(
-                    &mut self.exchanges,
-                    &self.guard,
-                    target,
-                    stream_id,
-                    start,
-                    jobs,
-                    now,
-                );
-            }
-            None => {}
-        }
+        // An answer that the exchange holds at once leaves on the refill of the next poll
+        self.gates.dispatch_start(
+            &mut self.exchanges,
+            &self.guard,
+            ExchangeTarget::Tcp { id, stream_id },
+            stream_id,
+            start,
+            self.remote_ip,
+            jobs,
+            now,
+        );
         forget_if_done(&mut self.exchanges, stream_id);
         Ok(())
     }
@@ -3091,7 +3058,10 @@ enum BodyFlow {
     PausedStart(Box<RouterStart>),
     /// A job handed to the router threads, with the code of a `STOP` that waits for its completion.
     InRouter(LeaseHandle, Option<VarInt>),
-    PausedUpstream(Box<UpstreamStart>),
+    PausedUpstream {
+        start: Box<UpstreamStart>,
+        deadline: Instant,
+    },
     Upstream(UpstreamHandle),
     PausedOpen(RequestHead),
     InFlight(Option<VarInt>),
@@ -3100,11 +3070,13 @@ enum BodyFlow {
     Streaming(StreamFeed),
 }
 
+#[rustfmt::skip]
 struct Upload {
-    destination: Destination,
-    body: Vec<u8>,
-    body_len: usize,
-    guard: MemoryGuard,
+    destination : Destination,
+    body        : Vec<u8>,
+    body_len    : usize,
+    deadline    : Instant,
+    guard       : MemoryGuard,
 }
 
 #[rustfmt::skip]
@@ -3113,11 +3085,9 @@ struct Exchange {
     received            : usize,
     expected_len        : Option<usize>,
     header_deadline     : Option<Instant>,
-    body_deadline       : Option<Instant>,
     send_deadline       : Option<Instant>,
-    gate_deadline       : Option<Instant>,
     outgoing            : [Bytes; 2],
-    unacked_chunks      : Arc<AtomicUsize>,
+    unacked_chunks      : Option<Arc<AtomicUsize>>,
     last_unacked_chunks : usize,
     awaiting_fin_ack    : bool,
     is_early            : bool,
@@ -3135,11 +3105,9 @@ impl Exchange {
             received: 0,
             expected_len: None,
             header_deadline: None,
-            body_deadline: None,
             send_deadline: None,
-            gate_deadline: None,
             outgoing: [Bytes::new(), Bytes::new()],
-            unacked_chunks: Arc::new(AtomicUsize::new(0)),
+            unacked_chunks: None,
             last_unacked_chunks: 0,
             awaiting_fin_ack: false,
             is_early,
@@ -3177,8 +3145,42 @@ impl Exchange {
         matches!(self.body_flow, BodyFlow::Uploading(_))
     }
 
+    fn body_deadline(&self) -> Option<Instant> {
+        match &self.body_flow {
+            BodyFlow::Uploading(upload) => Some(upload.deadline),
+            _ => None,
+        }
+    }
+
+    fn gate_deadline(&self) -> Option<Instant> {
+        match &self.body_flow {
+            BodyFlow::PausedUpstream { deadline, .. } => Some(*deadline),
+            _ => None,
+        }
+    }
+
+    /// A read paused on memory holds its header deadline back until it resumes.
+    fn next_deadline(&self) -> Option<Instant> {
+        let header = self.header_deadline.filter(|_| !self.is_read_paused);
+        [
+            header,
+            self.body_deadline(),
+            self.send_deadline,
+            self.gate_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn unacked_chunk_count(&self) -> usize {
+        self.unacked_chunks
+            .as_ref()
+            .map_or(0, |chunks| chunks.load(Ordering::Relaxed))
+    }
+
     fn is_upstream_stream(&self) -> bool {
-        matches!(&self.body_flow, BodyFlow::PausedUpstream(start) if start.call.op == CallOp::Stream)
+        matches!(&self.body_flow, BodyFlow::PausedUpstream { start, .. } if start.call.op == CallOp::Stream)
     }
 
     fn holds_response(&self) -> bool {
@@ -3190,7 +3192,7 @@ impl Exchange {
             (BodyFlow::PausedRead(_), Gate::Read)
             | (BodyFlow::PausedOpen(_), Gate::Open)
             | (BodyFlow::PausedStart(_), Gate::Start)
-            | (BodyFlow::PausedUpstream(_), Gate::Upstream) => true,
+            | (BodyFlow::PausedUpstream { .. }, Gate::Upstream) => true,
             (BodyFlow::Upstream(handle), Gate::Read) => upstreams.is_parked_at_gate(handle.id),
             _ => false,
         }
@@ -3198,7 +3200,6 @@ impl Exchange {
 
     fn answer_gate(&mut self, code: u32) {
         self.body_flow = BodyFlow::None;
-        self.gate_deadline = None;
         self.response = Some(Response::gateway_error(code));
     }
 
@@ -3235,11 +3236,10 @@ impl Exchange {
                 self.body_flow = BodyFlow::InRouter(lease, None);
                 jobs.pending.push_back(Job::Router(job));
             }
-            (BodyFlow::PausedUpstream(start), GatePass::Socket(slot)) => {
-                self.gate_deadline = None;
+            (BodyFlow::PausedUpstream { start, .. }, GatePass::Socket(slot)) => {
                 self.body_flow = BodyFlow::Upstream(jobs.upstreams.open(*start, target, slot, now));
             }
-            (BodyFlow::PausedUpstream(_), GatePass::StreamShareFull) => {
+            (BodyFlow::PausedUpstream { .. }, GatePass::StreamShareFull) => {
                 jobs.shared.record_refused_stream(now);
                 self.answer_gate(TRANSPORT_ERR_BUSY);
             }
@@ -3263,7 +3263,7 @@ impl Exchange {
         }
         self.response = None;
         self.outgoing = [Bytes::new(), Bytes::new()];
-        self.last_unacked_chunks = self.unacked_chunks.load(Ordering::Relaxed);
+        self.last_unacked_chunks = self.unacked_chunk_count();
         self.awaiting_fin_ack = false;
         self.send_deadline = None;
         true
@@ -3396,11 +3396,11 @@ impl Exchange {
                     taken.start = Some(destination.into_start(Bytes::new(), memory));
                 } else if guard.try_reserve_body(&mut memory, request.body_len) {
                     taken.stops_body = false;
-                    self.body_deadline = Some(now + BODY_TIMEOUT);
                     self.body_flow = BodyFlow::Uploading(Box::new(Upload {
                         destination,
                         body: Vec::new(),
                         body_len: request.body_len,
+                        deadline: now + BODY_TIMEOUT,
                         guard: memory,
                     }));
                 } else {
@@ -3429,11 +3429,10 @@ impl Exchange {
     fn on_recv_reset(&mut self) -> Option<u32> {
         self.is_recv_done = true;
         self.header_deadline = None;
-        self.body_deadline = None;
         // A reset before the last byte cancels an upload, and a start that waits at its gate goes whole with it
         let is_cancelled = matches!(
             self.body_flow,
-            BodyFlow::Uploading(_) | BodyFlow::PausedStart(_) | BodyFlow::PausedUpstream(_)
+            BodyFlow::Uploading(_) | BodyFlow::PausedStart(_) | BodyFlow::PausedUpstream { .. }
         );
         if self.expected_len.is_some() && !is_cancelled {
             return None;
@@ -3448,8 +3447,6 @@ impl Exchange {
         self.last_unacked_chunks = 0;
         self.awaiting_fin_ack = false;
         self.send_deadline = None;
-        self.body_deadline = None;
-        self.gate_deadline = None;
         self.body_flow = BodyFlow::None;
         self.is_send_done = true;
     }
@@ -3490,14 +3487,13 @@ impl Exchange {
             upload.body.reserve_exact(target - upload.body.len());
         }
         upload.body.extend_from_slice(part);
-        self.body_deadline = Some(now + BODY_TIMEOUT);
+        upload.deadline = now + BODY_TIMEOUT;
     }
 
     fn finish_upload(&mut self) -> Option<Start> {
         if !self.is_uploading() || self.expected_len != Some(self.received) {
             return None;
         }
-        self.body_deadline = None;
         let BodyFlow::Uploading(upload) = mem::replace(&mut self.body_flow, BodyFlow::None) else {
             return None;
         };
@@ -3668,23 +3664,17 @@ fn find_header_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<Instant> 
 }
 
 fn find_body_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<Instant> {
-    exchanges
-        .values()
-        .filter_map(|exchange| exchange.body_deadline)
-        .min()
+    exchanges.values().filter_map(Exchange::body_deadline).min()
 }
 
-fn find_gate_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<Instant> {
-    exchanges
-        .values()
-        .filter_map(|exchange| exchange.gate_deadline)
-        .min()
+fn find_next_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<Instant> {
+    exchanges.values().filter_map(Exchange::next_deadline).min()
 }
 
 fn answer_gate_timeouts<K: Copy>(exchanges: &mut HashMap<K, Exchange>, now: Instant) -> Vec<K> {
     let mut answered = Vec::new();
     for (&key, exchange) in exchanges.iter_mut() {
-        if exchange.gate_deadline.is_some_and(|due| now >= due) {
+        if exchange.gate_deadline().is_some_and(|due| now >= due) {
             exchange.answer_gate(TRANSPORT_ERR_TIMEOUT);
             answered.push(key);
         }
@@ -3720,20 +3710,20 @@ fn classify_quic_error(error: &ConnectionError) -> RejectionReason {
     }
 }
 
-fn update_timer(
-    timers: &mut BTreeSet<(Instant, PeerTarget)>,
+fn update_timer<K: Copy + Ord>(
+    timers: &mut BTreeSet<(Instant, K)>,
     armed: &mut Option<Instant>,
     next: Option<Instant>,
-    target: PeerTarget,
+    key: K,
 ) {
     if *armed == next {
         return;
     }
     if let Some(old) = *armed {
-        timers.remove(&(old, target));
+        timers.remove(&(old, key));
     }
     if let Some(at) = next {
-        timers.insert((at, target));
+        timers.insert((at, key));
     }
     *armed = next;
 }
@@ -3748,14 +3738,14 @@ enum Op<'a> {
     OpenApp { path: &'a str },
     ListApps,
     FetchSym { slug: &'a [u8] },
-    Query(Call<'a>),
-    Action(Call<'a>),
-    Stream(Call<'a>),
+    Call(Call<'a>),
     InvalidMeta,
 }
 
 #[rustfmt::skip]
 struct Call<'a> {
+    op           : CallOp,
+    wire_op      : u8,
     slug         : &'a str,
     path         : &'a str,
     meta         : &'a [u8],
@@ -3815,7 +3805,14 @@ fn parse_request(
             let slug_str = core::str::from_utf8(slug).map_err(|_| Violation)?;
             let path = read_path(&bytes[slug_end..path_end])?;
             let meta = &bytes[path_end..head_len];
+            let call_op = match wire_op {
+                WIRE_OP_QUERY => CallOp::Query,
+                WIRE_OP_ACTION => CallOp::Action,
+                _ => CallOp::Stream,
+            };
             let call = Call {
+                op: call_op,
+                wire_op,
                 slug: slug_str,
                 path,
                 meta,
@@ -3825,12 +3822,8 @@ fn parse_request(
             };
             if validate_meta_bytes(meta, MAX_SQE_META_PAIRS, true).is_err() {
                 Op::InvalidMeta
-            } else if wire_op == WIRE_OP_QUERY {
-                Op::Query(call)
-            } else if wire_op == WIRE_OP_ACTION {
-                Op::Action(call)
             } else {
-                Op::Stream(call)
+                Op::Call(call)
             }
         }
     };
@@ -3882,16 +3875,12 @@ fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
             Some(table) => Answer::Immediate(Response::unary(CONTENT_UTF8, table)),
             None => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
         },
-        Op::Query(call) | Op::Action(call) | Op::Stream(call) => {
-            let (op, wire_op) = match op {
-                Op::Action(_) => (CallOp::Action, WIRE_OP_ACTION),
-                Op::Stream(_) => (CallOp::Stream, WIRE_OP_STREAM),
-                _ => (CallOp::Query, WIRE_OP_QUERY),
-            };
+        Op::Call(call) => {
+            let op = call.op;
             // A slug has one dynamic backend, so its upstream answers before the routes and the files
             if let Some(upstream) = backends.upstreams.find(call.slug, call.path) {
                 let head = encode_request(&ForwardedHead {
-                    wire_op,
+                    wire_op: call.wire_op,
                     content_type: call.content_type,
                     path: call.path,
                     meta: call.meta,
@@ -3924,6 +3913,23 @@ fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
         }
         Op::InvalidMeta => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_INVALID_ARG)),
     }
+}
+
+struct CountedBytes {
+    live: usize,
+    waiting: usize,
+}
+
+fn calculate_counted_bytes<K>(exchanges: &HashMap<K, Exchange>) -> CountedBytes {
+    let mut counted = CountedBytes {
+        live: 0,
+        waiting: 0,
+    };
+    for exchange in exchanges.values() {
+        counted.live += exchange.heap_bytes();
+        counted.waiting += exchange.waiting_bytes();
+    }
+    counted
 }
 
 fn forget_if_done<K: Eq + Hash>(exchanges: &mut HashMap<K, Exchange>, id: K) {

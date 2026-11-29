@@ -95,7 +95,6 @@ pub(crate) enum CallOp {
 
 #[rustfmt::skip]
 pub(crate) struct RequestHead {
-    pub(crate) op           : CallOp,
     pub(crate) slug         : Box<str>,
     pub(crate) route        : Box<str>,
     pub(crate) meta         : Box<[u8]>,
@@ -673,13 +672,13 @@ impl ServerCore {
         self.resume_memory_paused_with_floor(now, None);
     }
 
-    /// Applies a completion to its exchange. The peer counts the bytes of a reply before `reply` lets them go, so they
-    /// stay counted across the hand from the router thread.
+    /// Applies a completion to its exchange. The peer takes over the count of a reply before it counts the reply, so
+    /// the bytes count once and stay counted across the hand from the router thread.
     fn finish_body(
         &mut self,
         target: ExchangeTarget,
         outcome: BodyOutcome,
-        reply: Option<MemoryGuard>,
+        mut reply: Option<MemoryGuard>,
         now: Instant,
     ) {
         match target {
@@ -690,6 +689,9 @@ impl ServerCore {
             } => {
                 let is_live = match self.quic.get_mut(&handle) {
                     Some(peer) if peer.generation == generation && !peer.connection.is_closed() => {
+                        if let Some(reply) = &mut reply {
+                            peer.guard.absorb(reply);
+                        }
                         let _ = peer.finish_body(handle, stream_id, outcome, &mut self.jobs, now);
                         peer.sync_memory();
                         drop(reply);
@@ -710,6 +712,9 @@ impl ServerCore {
             ExchangeTarget::Tcp { id, stream_id } => {
                 let is_live = match self.tcp.get_mut(&id) {
                     Some(peer) if !peer.link.is_closing() => {
+                        if let Some(reply) = &mut reply {
+                            peer.guard.absorb(reply);
+                        }
                         peer.finish_body(stream_id, outcome);
                         peer.sync_memory();
                         drop(reply);
@@ -1708,6 +1713,13 @@ impl QuicPeer {
                     if exchange.defer_stop(error_code) {
                         return Ok(());
                     }
+                    if exchange.is_uploading() && !exchange.is_recv_done {
+                        let _ = self
+                            .connection
+                            .recv_stream(id)
+                            .stop(VarInt::from_u32(ERR_BODY_IGNORED));
+                        exchange.is_recv_done = true;
+                    }
                     exchange.end_send();
                 }
                 let _ = self.connection.send_stream(id).reset(error_code);
@@ -2018,6 +2030,10 @@ impl TcpPeer {
                 if let Some(exchange) = self.exchanges.get_mut(&stream_id) {
                     if exchange.defer_stop(VarInt::from_u32(code)) {
                         return Ok(());
+                    }
+                    if exchange.is_uploading() && !exchange.is_recv_done {
+                        self.link.mux_mut().stop_recv(stream_id, ERR_BODY_IGNORED);
+                        exchange.is_recv_done = true;
                     }
                     exchange.end_send();
                 }
@@ -2785,25 +2801,21 @@ fn answer(op: &Op<'_>, backends: &Backends) -> Answer {
                 Op::Action(_) => CallOp::Action,
                 _ => CallOp::Query,
             };
-            let head = RequestHead {
-                op,
+            let build_head = |meta: &[u8]| RequestHead {
                 slug: call.slug.into(),
                 route: call.path.into(),
-                meta: call.meta.into(),
+                meta: meta.into(),
                 content_type: call.content_type,
                 is_0rtt: call.is_0rtt,
             };
-            if let Some(route) = backends.router.find_route(&head) {
-                return Answer::Router(head, route);
-            }
-            if head.op == CallOp::Query && catalog.find_app(call.slug.as_bytes()).is_some() {
+            match backends.router.find_route(op, call.slug, call.path) {
+                Some(route) => Answer::Router(build_head(call.meta), route),
                 // A static open reads the slug and the route, so it does not hold the metadata
-                return Answer::Static(RequestHead {
-                    meta: Box::default(),
-                    ..head
-                });
+                None if op == CallOp::Query && catalog.find_app(call.slug.as_bytes()).is_some() => {
+                    Answer::Static(build_head(&[]))
+                }
+                None => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
             }
-            Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND))
         }
         Op::Stream => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
         Op::InvalidMeta => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_INVALID_ARG)),

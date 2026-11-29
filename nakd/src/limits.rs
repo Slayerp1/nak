@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
+use std::mem;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -924,6 +925,17 @@ impl PeerGuard {
         }
         self.accounted_bytes = live_bytes;
         self.accounted_waiting = waiting_bytes;
+    }
+
+    pub(crate) fn absorb(&mut self, reply: &mut MemoryGuard) {
+        let is_same_ip = match (&self.ip_counters, &reply.ip_counters) {
+            (Some(own), Some(other)) => Arc::ptr_eq(own, other),
+            (None, None) => true,
+            _ => false,
+        };
+        if Arc::ptr_eq(&self.shared, &reply.shared) && is_same_ip && reply.waiting == 0 {
+            self.accounted_bytes += mem::take(&mut reply.bytes);
+        }
     }
 
     fn new(

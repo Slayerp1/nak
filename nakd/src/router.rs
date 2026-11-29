@@ -154,20 +154,23 @@ impl Router {
         Ok(())
     }
 
-    /// Finds the route of `head`, ranking static segments over named ones over the rest segment, and takes the first
-    /// route on a tie.
-    pub(crate) fn find_route(&self, head: &RequestHead) -> Option<RouteMatch> {
-        let app = if head.slug.is_empty() {
+    /// Finds the route of `op` on `route` of the app `slug`, ranking static segments over named ones over the rest
+    /// segment, and takes the first route on a tie.
+    pub(crate) fn find_route(&self, op: CallOp, slug: &str, route: &str) -> Option<RouteMatch> {
+        let app = if slug.is_empty() {
             self
         } else {
-            &self.apps.iter().find(|(slug, _)| **slug == *head.slug)?.1
+            &self.apps.iter().find(|(name, _)| name == slug)?.1
         };
-        let (path, _) = split_route(&head.route);
+        if app.routes.is_empty() {
+            return None;
+        }
+        let (path, _) = split_route(route);
         let parts = split_path(path);
         app.routes
             .iter()
-            .filter(|route| route.op == head.op)
-            .filter_map(|route| route.match_path(path.len(), &parts))
+            .filter(|candidate| candidate.op == op)
+            .filter_map(|candidate| candidate.match_path(path.len(), &parts))
             .min_by(|(rank, _), (other, _)| rank.cmp(other))
             .map(|(_, found)| found)
     }
@@ -211,7 +214,8 @@ impl Request {
         &self.head.route
     }
 
-    /// The named or rest segment `name` of the route pattern, percent-decoded and borrowed without a `%`.
+    /// The named or rest segment `name` of the route pattern, percent-decoded and borrowed without a `%`. The value is
+    /// input of the client and may hold `/`, `\`, `..` or a NUL byte, and `raw_route()` gives the route as it came.
     pub fn param(&self, name: &str) -> Option<Cow<'_, str>> {
         let span = self.params.iter().find(|span| &*span.name == name)?;
         Some(decode_component(&self.head.route[span.start..span.end]))

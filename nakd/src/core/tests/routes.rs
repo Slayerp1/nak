@@ -355,6 +355,60 @@ fn a_reset_in_the_middle_of_a_body_frees_its_reservation_and_its_stream_slot_wit
 }
 
 #[test]
+fn a_stop_in_the_middle_of_a_body_stops_its_receive_half_and_frees_its_reservation_and_its_exchange()
+ {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut harness = Harness::with_router(ServerLimits::default(), build_counted_post(&calls));
+    let head = build_request(WIRE_OP_ACTION, b"", b"/post", b"", 1 << 20);
+
+    let mut quic =
+        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let stream = quic.write(&[head.clone(), vec![0; 10]].concat(), false);
+    harness.pump_quic(&mut quic);
+    assert!(harness.core.shared().waiting_request_bytes() >= 1 << 20);
+    quic.connection
+        .recv_stream(stream)
+        .stop(VarInt::from_u32(ERR_CANCELLED))
+        .unwrap();
+    harness.pump_quic(&mut quic);
+    assert!(
+        !harness.core.quic[&quic.handle]
+            .exchanges
+            .contains_key(&stream)
+    );
+    assert_eq!(
+        quic.connection.send_stream(stream).stopped(),
+        Ok(Some(VarInt::from_u32(ERR_BODY_IGNORED)))
+    );
+    assert_eq!(harness.core.shared().waiting_request_bytes(), 0);
+    assert!(harness.core.shared().memory_used() < STATIC_CHUNK_SIZE);
+
+    let mut tcp = harness.connect_tcp();
+    let stream = tcp
+        .link
+        .mux_mut()
+        .open_stream(head, MUX_FILE_INITIAL_CREDIT, false)
+        .unwrap();
+    tcp.link
+        .mux_mut()
+        .send_data(stream, Bytes::from(vec![0; 10]), false);
+    harness.pump_tcp(&mut tcp);
+    assert!(harness.core.shared().waiting_request_bytes() >= 1 << 20);
+    tcp.link.mux_mut().stop_recv(stream, ERR_CANCELLED);
+    let events = harness.pump_tcp(&mut tcp);
+    assert!(events.contains(&MuxEvent::Stopped {
+        stream_id: stream,
+        code: ERR_BODY_IGNORED
+    }));
+    assert!(harness.core.tcp[&tcp.id].exchanges.is_empty());
+    assert_eq!(harness.core.shared().waiting_request_bytes(), 0);
+    tcp.link.mux_mut().reset_send(stream, ERR_BODY_IGNORED);
+    harness.pump_tcp(&mut tcp);
+    assert_eq!(harness.core.tcp[&tcp.id].link.mux().active_streams(), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn the_matcher_ranks_static_then_named_then_rest_segments_and_a_query_without_a_route_reads_a_file()
 {
     let router = Router::new()

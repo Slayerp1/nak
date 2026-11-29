@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use mio::{Events, Poll, Token, Waker};
 
-use nak_abi::wire::MAX_SQE_SEND_BYTES_PER_FRAME;
+use nak_abi::wire::{MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
 
 use super::*;
 use crate::limits::{MemoryRules, gate_passes};
@@ -330,6 +330,55 @@ fn a_reply_is_counted_before_the_reservation_of_its_request_goes() {
         panic!("the reply arrives");
     };
     assert_eq!(reply.len(), RESPONSE_SIZE + reply_len);
+}
+
+#[test]
+fn a_router_reply_passes_to_its_peer_without_a_second_count_on_the_share_of_its_ip() {
+    let limits = ServerLimits {
+        max_memory_bytes: 64 << 20,
+        ..ServerLimits::default()
+    };
+    let ip_cap = build_shared(limits.max_memory_bytes).rules().ip_cap;
+    let reply_len = ip_cap * 5 / 8;
+    assert!(reply_len <= MAX_SQE_RECV_LEN as usize);
+    let router = Router::new().query("/big", move |_| Ok(RouteReply::bytes(vec![7u8; reply_len])));
+    let mut poll = Poll::new().unwrap();
+    let mut harness = Harness::with_router(limits, router);
+    let waker = Waker::new(poll.registry(), Token(1)).unwrap();
+    harness.core.shared().register_wakers(vec![Arc::new(waker)]);
+    let mut client =
+        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    harness.hold_jobs = true;
+    harness.send_quic(
+        &mut client,
+        &build_request(WIRE_OP_QUERY, b"", b"/big", b"", 0),
+        true,
+    );
+    let Some(Job::Router(job)) = harness.core.poll_job() else {
+        panic!("the query is a router job");
+    };
+    let completion = job.start().unwrap().run(harness.now);
+
+    // A full share on another IP arms the wake that a release crossing the share of the client would fire
+    let mut full_ip = harness
+        .core
+        .shared()
+        .admit_tcp(IpKey::V4(9), harness.now)
+        .unwrap();
+    full_ip.sync_memory(ip_cap, 0);
+    assert!(
+        harness
+            .core
+            .shared()
+            .should_pause_for_memory(full_ip.ip_counters())
+    );
+    has_woken(&mut poll);
+    harness.core.handle_completion(completion, harness.now);
+    assert!(harness.core.shared().memory_used() >= ip_cap + reply_len);
+    assert!(
+        !has_woken(&mut poll),
+        "a reply counted twice crosses the share of its IP"
+    );
 }
 
 #[derive(Debug, Default)]

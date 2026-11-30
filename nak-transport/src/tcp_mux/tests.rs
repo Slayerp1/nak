@@ -7,6 +7,7 @@ use super::*;
 const REQUEST: [u8; 64] = [b'q'; 64];
 const RESPONSE: [u8; 12] = [b'r'; 12];
 const LARGE_HEADERS_LEN: usize = 5000;
+const CREDIT_FLOOD_FRAMES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Frame {
@@ -774,6 +775,19 @@ fn crossing_frames_on_a_closed_stream_pass() {
     ]
     .concat();
     assert_eq!(server.feed_bytes(&crossing, now), Ok(Vec::new()));
+}
+
+#[test]
+fn a_credit_flood_on_a_finished_send_half_leaves_the_stream_and_the_wire_unchanged() {
+    let now = Instant::now();
+    let mut client = TcpMux::new(MuxRole::Client, now);
+    let stream_id = client.open_stream(REQUEST.to_vec(), 10, true).unwrap();
+    client.poll_write(&mut [0; MIN_WRITE_ROOM]);
+    let credit = client.streams[&stream_id].send_credit;
+    let flood = build_frame_bytes(stream_id, MUX_KIND_CREDIT, 1, &[]).repeat(CREDIT_FLOOD_FRAMES);
+    assert_eq!(client.feed_bytes(&flood, now), Ok(Vec::new()));
+    assert_eq!(client.streams[&stream_id].send_credit, credit);
+    assert_eq!(client.poll_write(&mut [0; MIN_WRITE_ROOM]), 0);
 }
 
 #[test]

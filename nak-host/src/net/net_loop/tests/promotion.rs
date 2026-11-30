@@ -1,24 +1,17 @@
 use std::collections::HashSet;
-use std::io::{Read, Write};
-use std::net::TcpStream as StdTcpStream;
 
 use bytes::{Bytes, BytesMut};
 use quinn_proto::crypto::rustls::QuicServerConfig;
 use quinn_proto::{Connection, ConnectionHandle, Dir, Event, ServerConfig, StreamEvent, StreamId};
-use rustls::ServerConnection;
 
-use nak_abi::nak_file::NakHeader;
-use nak_abi::wire::{FLIGHT1_NAK_FOLLOWS, Flight1ResponseHeader};
-use nak_transport::{MuxEvent, ServerSessionStore, build_server_quic_config};
+use nak_transport::{ServerSessionStore, build_server_quic_config};
 
+use super::tcp_peer::{SECS_PER_DAY, SERVER_KEY, TcpPeer, build_test_delegation};
 use super::*;
 
 const QUIC_SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
 const QUIC_CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
-const SERVER_KEY: [u8; 32] = [0x44; 32];
 const OTHER_PUBLISHER_KEY: [u8; 32] = [0x2a; 32];
-const SLUG: &str = "app";
-const SECS_PER_DAY: u64 = 86_400;
 const WAIT_TURNS: usize = 1000;
 const POLL_WAIT: Duration = Duration::from_millis(10);
 const DEADLINE_TURNS: usize = 100;
@@ -182,7 +175,7 @@ fn quic_and_the_draining_tcp_connection_failing_together_race_again_with_the_job
     let mut results = rig.take_results();
     results.sort_by_key(|(ticket, _)| *ticket);
     assert_eq!(results, [(2, Ok(())), (3, Ok(()))]);
-    assert_eq!(rig.tcp.sessions.len(), 2);
+    assert_eq!(rig.tcp.session_count(), 2);
 }
 
 #[test]
@@ -462,136 +455,6 @@ impl Rig {
     }
 }
 
-#[rustfmt::skip]
-struct TcpPeer {
-    address      : SocketAddr,
-    listener     : TcpListener,
-    config       : Arc<rustls::ServerConfig>,
-    sessions     : Vec<TcpSession>,
-    is_answering : bool,
-}
-
-impl TcpPeer {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let cert = build_test_delegation(&TEST_KEY);
-        let config = build_server_tls_config(cert, &SERVER_KEY, Arc::new(SystemClock)).unwrap();
-        Self {
-            address: listener.local_addr().unwrap(),
-            listener,
-            config,
-            sessions: Vec::new(),
-            is_answering: false,
-        }
-    }
-
-    fn serve(&mut self) {
-        while let Ok((socket, _)) = self.listener.accept() {
-            socket.set_nonblocking(true).unwrap();
-            socket.set_nodelay(true).unwrap();
-            let tls = ServerConnection::new(Arc::clone(&self.config)).unwrap();
-            self.sessions.push(TcpSession {
-                socket,
-                link: TlsMux::new(tls, Instant::now()),
-                held: Vec::new(),
-            });
-        }
-        let is_answering = self.is_answering;
-        for session in &mut self.sessions {
-            session.read();
-            if is_answering {
-                session.answer_held(ResponsePart::Whole);
-            }
-            session.write();
-        }
-    }
-
-    fn held_len(&self) -> usize {
-        self.sessions.iter().map(|session| session.held.len()).sum()
-    }
-
-    fn answer_all(&mut self) {
-        self.is_answering = true;
-        for session in &mut self.sessions {
-            session.answer_held(ResponsePart::Whole);
-            session.write();
-        }
-    }
-
-    fn answer_heads(&mut self) {
-        for session in &mut self.sessions {
-            session.answer_held(ResponsePart::Head);
-            session.write();
-        }
-    }
-}
-
-struct TcpSession {
-    socket: StdTcpStream,
-    link: TlsMux,
-    held: Vec<HeldRequest>,
-}
-
-impl TcpSession {
-    fn read(&mut self) {
-        let mut buffer = vec![0; TCP_READ_BUFFER_SIZE];
-        let mut events = Vec::new();
-        while let Ok(len) = self.socket.read(&mut buffer) {
-            if len == 0
-                || self
-                    .link
-                    .feed_tls(&buffer[..len], Instant::now(), &mut events)
-                    .is_err()
-            {
-                break;
-            }
-        }
-        for event in events {
-            if let MuxEvent::Headers { stream_id, .. } = event {
-                self.held.push(HeldRequest {
-                    stream: stream_id,
-                    has_head: false,
-                });
-            }
-        }
-    }
-
-    fn answer_held(&mut self, part: ResponsePart) {
-        let mux = self.link.mux_mut();
-        for request in &mut self.held {
-            if !request.has_head {
-                mux.send_headers(request.stream, build_response_head());
-                request.has_head = true;
-            }
-            if part == ResponsePart::Whole {
-                let body = Bytes::from(vec![0; size_of::<NakHeader>()]);
-                mux.send_data(request.stream, body, true);
-            }
-        }
-        if part == ResponsePart::Whole {
-            self.held.clear();
-        }
-    }
-
-    fn write(&mut self) {
-        let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
-        let _ = self.link.write_tls(&mut scratch, &mut self.socket);
-        let _ = self.socket.flush();
-    }
-}
-
-struct HeldRequest {
-    stream: u32,
-    has_head: bool,
-}
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum ResponsePart {
-    Head,
-    Whole,
-}
-
 /// A QUIC server in memory whose datagrams move only when the row calls `exchange`, so a handshake completes in the
 /// turn the row picks.
 struct QuicPeer {
@@ -731,27 +594,4 @@ fn build_quic_server_without_nak_1() -> Arc<ServerConfig> {
     tls.alpn_protocols = vec![b"nak/0".to_vec()];
     let crypto = QuicServerConfig::try_from(Arc::new(tls)).unwrap();
     Arc::new(ServerConfig::with_crypto(Arc::new(crypto)))
-}
-
-fn build_test_delegation(publisher_key: &[u8; 32]) -> Vec<u8> {
-    let now_secs = SystemClock.unix_secs().unwrap();
-    build_delegation(
-        publisher_key,
-        9,
-        now_secs - 60,
-        now_secs + SECS_PER_DAY,
-        derive_pubkey(&SERVER_KEY),
-        &[DelegationSan::Ipv4([127, 0, 0, 1])],
-    )
-    .unwrap()
-}
-
-fn build_response_head() -> Vec<u8> {
-    let header = Flight1ResponseHeader {
-        status: FLIGHT1_NAK_FOLLOWS,
-        flags: 0,
-        slug_len: SLUG.len() as u16,
-        nak_len: size_of::<NakHeader>() as u32,
-    };
-    [&header.to_le_bytes()[..], SLUG.as_bytes()].concat()
 }

@@ -12,7 +12,9 @@ use super::*;
 use crate::net::LoadPayload;
 use crate::sandbox::test_support::TEST_KEY;
 
+mod hostile;
 mod promotion;
+mod tcp_peer;
 
 const NOW_SECS: u64 = 1_795_737_600;
 const TEST_BUDGET: TurnBudget = TurnBudget {

@@ -2254,37 +2254,41 @@ fn the_summary_has_one_line_for_each_failing_address_and_one_for_the_refused_str
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Seen {
+pub(super) enum Seen {
     Done(Vec<u8>),
     Reset(Vec<u8>, u32),
     Open(Vec<u8>),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-enum Key {
+pub(super) enum Key {
     Quic(StreamId),
     Tcp(u32),
 }
 
 /// A client reads a stream it stopped as closed, so it keeps a count at each stop, the `RESET_STREAM` frames of QUIC or
 /// the open streams of TCP, and a reset that arrives later shows with the code of the stop.
-struct Client {
-    link: Link,
-    seen: HashMap<Key, Seen>,
-    stops: HashMap<Key, (u64, u32)>,
+pub(super) struct Client {
+    pub(super) link: Link,
+    pub(super) seen: HashMap<Key, Seen>,
+    pub(super) stops: HashMap<Key, (u64, u32)>,
 }
 
-enum Link {
+pub(super) enum Link {
     Quic(QuicClient),
     Tcp(TcpClient, Vec<MuxEvent>),
 }
 
 impl Client {
-    fn connect(harness: &mut Harness, transport: Transport) -> Self {
+    pub(super) fn connect(harness: &mut Harness, transport: Transport) -> Self {
         Self::connect_at(harness, transport, CLIENT)
     }
 
-    fn connect_at(harness: &mut Harness, transport: Transport, addr: SocketAddr) -> Self {
+    pub(super) fn connect_at(
+        harness: &mut Harness,
+        transport: Transport,
+        addr: SocketAddr,
+    ) -> Self {
         match transport {
             Transport::Quic => Self::from_link(Link::Quic(
                 harness.connect_quic_at(build_quic_config(), addr),
@@ -2296,7 +2300,7 @@ impl Client {
         }
     }
 
-    fn from_link(link: Link) -> Self {
+    pub(super) fn from_link(link: Link) -> Self {
         Self {
             link,
             seen: HashMap::new(),
@@ -2304,7 +2308,7 @@ impl Client {
         }
     }
 
-    fn send(&mut self, harness: &mut Harness, request: &[u8]) -> Key {
+    pub(super) fn send(&mut self, harness: &mut Harness, request: &[u8]) -> Key {
         match &mut self.link {
             Link::Quic(client) => Key::Quic(harness.send_quic(client, request, true)),
             Link::Tcp(client, events) => {
@@ -2327,7 +2331,7 @@ impl Client {
         }
     }
 
-    fn send_unfinished(&mut self, harness: &mut Harness, request: &[u8]) -> Key {
+    pub(super) fn send_unfinished(&mut self, harness: &mut Harness, request: &[u8]) -> Key {
         match &mut self.link {
             Link::Quic(client) => Key::Quic(harness.send_quic(client, request, false)),
             Link::Tcp(client, events) => {
@@ -2343,7 +2347,7 @@ impl Client {
         }
     }
 
-    fn send_rest(&mut self, harness: &mut Harness, key: Key, rest: &[u8]) {
+    pub(super) fn send_rest(&mut self, harness: &mut Harness, key: Key, rest: &[u8]) {
         match (&mut self.link, key) {
             (Link::Quic(client), Key::Quic(stream)) => {
                 harness.write_quic(client, stream, rest, true);
@@ -2359,7 +2363,7 @@ impl Client {
         }
     }
 
-    fn send_open(&mut self, harness: &mut Harness, head: &[u8]) -> Key {
+    pub(super) fn send_open(&mut self, harness: &mut Harness, head: &[u8]) -> Key {
         match &mut self.link {
             Link::Quic(client) => Key::Quic(harness.send_quic(client, head, false)),
             Link::Tcp(client, events) => {
@@ -2374,7 +2378,7 @@ impl Client {
         }
     }
 
-    fn stop(&mut self, harness: &mut Harness, key: Key, code: u32) {
+    pub(super) fn stop(&mut self, harness: &mut Harness, key: Key, code: u32) {
         match (&mut self.link, key) {
             (Link::Quic(client), Key::Quic(stream)) => {
                 let resets = client.connection.stats().frame_rx.reset_stream;
@@ -2396,7 +2400,7 @@ impl Client {
         }
     }
 
-    fn read(&mut self, harness: &mut Harness, key: Key) -> Seen {
+    pub(super) fn read(&mut self, harness: &mut Harness, key: Key) -> Seen {
         let count = match &mut self.link {
             Link::Quic(client) => {
                 harness.pump_quic(client);
@@ -2454,7 +2458,13 @@ impl Client {
         entry.clone()
     }
 
-    fn relay(&mut self, harness: &mut Harness, key: Key, id: UpstreamId, reply: &[u8]) -> Seen {
+    pub(super) fn relay(
+        &mut self,
+        harness: &mut Harness,
+        key: Key,
+        id: UpstreamId,
+        reply: &[u8],
+    ) -> Seen {
         let mut fed = 0;
         let mut received = 0;
         let mut idle_rounds = 0;
@@ -2477,7 +2487,7 @@ impl Client {
         }
     }
 
-    fn wait(&mut self, harness: &mut Harness, total: Duration) {
+    pub(super) fn wait(&mut self, harness: &mut Harness, total: Duration) {
         let end = harness.now + total;
         if let Link::Tcp(client, _) = &mut self.link {
             client.link.mux_mut().set_keep_alive(true, harness.now);
@@ -2500,7 +2510,7 @@ impl Client {
         }
     }
 
-    fn end_with_eof(&mut self, harness: &mut Harness, key: Key, id: UpstreamId) -> Seen {
+    pub(super) fn end_with_eof(&mut self, harness: &mut Harness, key: Key, id: UpstreamId) -> Seen {
         for _ in 0..8 {
             if harness.core.poll_upstream_read(id, harness.now) > 0 {
                 harness.core.handle_upstream_eof(id, harness.now);
@@ -2532,6 +2542,22 @@ impl Harness {
             fed += len;
         }
         fed
+    }
+
+    pub(super) fn find_dial(&mut self) -> UpstreamId {
+        loop {
+            let id = self.next_ready_upstream();
+            if self
+                .core
+                .jobs
+                .upstreams
+                .conns
+                .get(&id)
+                .is_some_and(|conn| !conn.is_connected())
+            {
+                return id;
+            }
+        }
     }
 
     fn next_ready_upstream(&mut self) -> UpstreamId {
@@ -2594,22 +2620,6 @@ impl Harness {
                 .address(conn.upstream)
                 .to_string(),
         )
-    }
-
-    fn find_dial(&mut self) -> UpstreamId {
-        loop {
-            let id = self.next_ready_upstream();
-            if self
-                .core
-                .jobs
-                .upstreams
-                .conns
-                .get(&id)
-                .is_some_and(|conn| !conn.is_connected())
-            {
-                return id;
-            }
-        }
     }
 
     fn write_upstream(&mut self, id: UpstreamId) -> Vec<u8> {

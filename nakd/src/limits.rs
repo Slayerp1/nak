@@ -1489,4 +1489,18 @@ impl CounterSnapshot {
     pub(crate) fn ip_memory(&self) -> usize {
         self.ip_memory
     }
+
+    /// The counters a request moves the same way on both transports, without the connection counts each transport
+    /// keeps for itself and the memory, which QUIC and TCP buffer in different places.
+    pub(crate) fn without_connections_and_memory(self) -> Self {
+        Self {
+            memory_used: 0,
+            active_connections: 0,
+            active_tcp_connections: 0,
+            half_open_quic: 0,
+            ip_connections: 0,
+            ip_memory: 0,
+            ..self
+        }
+    }
 }

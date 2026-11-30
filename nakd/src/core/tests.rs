@@ -1566,6 +1566,7 @@ mod heap;
 mod hostile;
 mod measure;
 mod memory;
+mod parity;
 mod routes;
 mod streams;
 mod upstreams;

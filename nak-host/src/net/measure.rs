@@ -12,22 +12,11 @@ const TRANSPORTS: [(&str, Transports); 2] = [
     ("QUIC", Transports::QUIC_ONLY),
     ("TCP", Transports::TCP_ONLY),
 ];
+#[rustfmt::skip]
 const OPEN_CONNECTION_IMAGES: [ImageRow; 3] = [
-    ImageRow {
-        label: "1 KiB",
-        code_words: 256,
-        loads: 200,
-    },
-    ImageRow {
-        label: "64 KiB",
-        code_words: 16 * 1024,
-        loads: 100,
-    },
-    ImageRow {
-        label: "4 MiB",
-        code_words: 1024 * 1024,
-        loads: 10,
-    },
+    ImageRow { label: "1 KiB",  code_words: 256,         loads: 200 },
+    ImageRow { label: "64 KiB", code_words: 16 * 1024,   loads: 100 },
+    ImageRow { label: "4 MiB",  code_words: 1024 * 1024, loads: 10  },
 ];
 const SMALL_CODE_WORDS: usize = 256;
 const NEW_CONNECTION_LOADS: usize = 20;

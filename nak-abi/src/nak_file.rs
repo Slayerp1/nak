@@ -1,4 +1,7 @@
-//! The signed `.nak` image, its header, its trailing TLV records and the sections of its sandbox.
+//! Signed `.nak` binary format, trailing TLV metadata records, and deterministic guest sandbox memory layout.
+//!
+//! Start at [`NakHeader`] and [`NakEnvelope`] for the on-disk image, [`SectionLayout`] for guest VMA placement,
+//! [`NakManifestSection`] for packager metadata, and [`parse_trailing_tlv`] for signed TLV records.
 
 use core::ops::RangeInclusive;
 

@@ -1,4 +1,7 @@
-//! The `UiElement` nodes of a frame, their layout and font fields and their ext records.
+//! Flat 64-byte [`UiElement`] nodes emitted into the Frame Arena, their layout and font bitfields, and ext records.
+//!
+//! Start at [`UiElement`] for the node layout, followed by [`count_ext_record_words`] and
+//! [`count_ext_words_before`] for decoding the trailing ext word table.
 
 use core::hint::cold_path;
 
@@ -484,7 +487,7 @@ pub const EXT_OFFSET_X_PERMILLE: u32 = 1 << 30;
 /// Interprets the `y` offset in thousandths of the parent's inner height (overlays and top layers) or the sticky
 /// scroll ancestor's content-box height (sticky elements).
 pub const EXT_OFFSET_Y_PERMILLE: u32 = 1 << 31;
-/// Draws the top border edge (block start, `1 << 0`), matching `padding` order in `UiElement` and `GpuPrimitive`.
+/// Draws the top border edge (block start, `1 << 0`), matching `padding` order in `UiElement`.
 pub const BORDER_TOP: u8 = 1;
 /// Draws the right border edge (inline end in LTR, `1 << 1`).
 pub const BORDER_RIGHT: u8 = 1 << 1;
@@ -605,7 +608,7 @@ pub struct UiElement {
     pub font_size     : u16,
     /// Spacing in logical pixels between consecutive flow children (and default line gap for wrapping containers).
     pub gap           : u16,
-    /// Straight-alpha `0xRRGGBBAA` background color (or drop shadow color on `PRIM_KIND_SHADOW`).
+    /// Straight-alpha `0xRRGGBBAA` background color.
     pub bg_color      : u32,
     /// Straight-alpha `0xRRGGBBAA` inner border color.
     pub border_color  : u32,

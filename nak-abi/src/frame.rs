@@ -1,4 +1,7 @@
-//! The `FrameContext` at the start of the Frame Arena and the input region the Host writes for each `render()`.
+//! The [`FrameContext`] at the start of the Frame Arena and the host input region written for each `render()`.
+//!
+//! Start at [`FrameContext`] for the 256-byte frame header, [`WatchEntry`] for watched box reports, and
+//! [`TextSplice`] for text edit and submit payloads in the input region.
 
 use bytemuck::{Pod, Zeroable};
 

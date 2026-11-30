@@ -1,4 +1,7 @@
-//! The `InputEvent` records of the input region and the payload of each kind.
+//! Discrete [`InputEvent`] records delivered in the frame input region and their typed payloads.
+//!
+//! Start at [`InputEvent`] and its typed accessors for [`KeyEvent`], [`TextCommittedEvent`], [`PointerEvent`],
+//! [`WheelEvent`], [`EnvironmentEvent`], and [`DismissedEvent`].
 
 use bytemuck::{Pod, Zeroable};
 

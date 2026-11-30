@@ -1,4 +1,18 @@
-//! Shared `#![no_std]` binary contract for NAK guests, packager, daemon, and host.
+//! Shared `#![no_std]` binary contract between NAK guests, the packager (`nak-pack`), the server (`nakd`), and the Host.
+//! Every type uses fixed little-endian integer layouts with zero floating-point fields so guests target `rv32im`.
+//!
+//! Modules in reading order start with the per-frame UI and input contract, followed by packaging, networking, and tables.
+//!
+//! - [`element`] defines the 64-byte `UiElement` node, container and layout flags, font bits, and ext records.
+//! - [`frame`] defines `FrameContext` at the start of the Frame Arena, `WatchEntry`, `TextSplice`, and the input region.
+//! - [`event`] defines `InputEvent` and the decoded payload structs for keys, pointers, wheels, environment, and dismissals.
+//! - [`nak_file`] defines the `.nak` image (`NakHeader`, `NakEnvelope`, TLV records, `NakManifestSection`, `SectionLayout`).
+//! - [`wire`] defines the `nak/1` wire headers, status codes, catalog and metadata parsers, and TCP mux frame kinds.
+//! - [`delegation`] encodes and parses canonical DER X.509v3 delegations binding a server TLS key to a publisher key.
+//! - [`key`] holds USB HID keyboard scancodes, modifier masks, and logical key flags.
+//! - [`icon`] holds built-in Private Use Area icon characters and `COUNT`.
+//!
+//! The crate root holds `ABI_VERSION`, `MIN_ABI_VERSION`, `RELEASE_DATE`, and the Ed25519 hex key helpers.
 #![no_std]
 #![deny(missing_docs)]
 
@@ -11,9 +25,9 @@ pub mod key;
 pub mod nak_file;
 pub mod wire;
 
-/// The oldest `NakHeader::abi_version` the `nak` client runs.
+/// The oldest `abi_version` in [`nak_file`] (`NakHeader`) that the `nak` client runs.
 pub const MIN_ABI_VERSION: u16 = 2;
-/// The newest `NakHeader::abi_version` the `nak` client runs, and the version `nak-pack` writes.
+/// The newest `abi_version` in [`nak_file`] (`NakHeader`) that the `nak` client runs and `nak-pack` writes.
 pub const ABI_VERSION: u16 = 2;
 
 /// Optional release date string stamped into release builds (`None` on development builds).

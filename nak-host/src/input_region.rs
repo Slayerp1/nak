@@ -6,12 +6,13 @@
 use std::collections::VecDeque;
 use std::mem;
 
-use nak_abi::{
-    ABI_VERSION, DismissedEvent, EVENT_DISMISSED, EVENT_ENVIRONMENT, EVENT_KEY_DOWN, EVENT_KEY_UP,
-    EVENT_POINTER, EVENT_TEXT_COMMITTED, EVENT_WHEEL, EnvironmentEvent, FrameContext,
-    HOST_INPUT_ALIGN, InputEvent, KeyEvent, POINTER_ACTION_MOVE, PointerEvent, TextCommittedEvent,
-    TextSplice, WatchEntry, WheelEvent,
+use nak_abi::ABI_VERSION;
+use nak_abi::event::{
+    DismissedEvent, EVENT_DISMISSED, EVENT_ENVIRONMENT, EVENT_KEY_DOWN, EVENT_KEY_UP,
+    EVENT_POINTER, EVENT_TEXT_COMMITTED, EVENT_WHEEL, EnvironmentEvent, InputEvent, KeyEvent,
+    POINTER_ACTION_MOVE, PointerEvent, TextCommittedEvent, WheelEvent,
 };
+use nak_abi::frame::{FrameContext, HOST_INPUT_ALIGN, TextSplice, WatchEntry};
 use nak_ui::TextSpliceInput;
 
 const EVENT_BYTES: u32 = size_of::<InputEvent>() as u32;
@@ -338,7 +339,8 @@ fn build_environment_event(environment: &HostEnvironment) -> QueuedEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nak_abi::{POINTER_ACTION_DOWN, POINTER_BUTTON_PRIMARY, key};
+    use nak_abi::event::{POINTER_ACTION_DOWN, POINTER_BUTTON_PRIMARY};
+    use nak_abi::key;
 
     const ARENA_END: u32 = 0x0010_0000;
     const BUDGET: u32 = 256;

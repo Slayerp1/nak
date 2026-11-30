@@ -8,7 +8,7 @@ use std::thread;
 use rustls::{ServerConnection, StreamOwned};
 
 use nak_abi::delegation::DelegationSan;
-use nak_abi::{NakHeader, SYM_TAG_PREFIX, SYM_TAG_SIZE};
+use nak_abi::nak_file::{NakHeader, SYM_TAG_PREFIX, SYM_TAG_SIZE};
 use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{Clock, SystemClock, build_server_tls_config};
 

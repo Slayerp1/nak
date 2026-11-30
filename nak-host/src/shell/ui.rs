@@ -11,7 +11,8 @@ use crate::scale::{
     to_device_font_size, to_device_px, to_device_size, to_logical_offset, to_logical_size,
 };
 use crate::view::{BarReveal, Guest, View};
-use nak_abi::{DISABLED_ID, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, icon};
+use nak_abi::element::{DISABLED_ID, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK};
+use nak_abi::icon;
 use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ICON_FONT_SIZE, Style, TAB_MIN_WIDTH, Theme,
     Tone, Ui, Variant, icon_text, id, item_id,

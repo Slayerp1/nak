@@ -6,7 +6,7 @@ use core::hint::cold_path;
 use ed25519_dalek::{Signature, VerifyingKey};
 
 use nak_abi::delegation::{DelegationError, ParsedDelegation, parse_delegation_cert};
-use nak_abi::{
+use nak_abi::nak_file::{
     MAX_DESCRIPTION_SIZE, MAX_TITLE_SIZE, NakHeader, PAYLOAD_HASH_SIZE, SIG_DOMAIN,
     SIGNED_HEADER_SIZE, SIGNED_PREFIX_SIZE, TLV_HEADER_SIZE,
 };

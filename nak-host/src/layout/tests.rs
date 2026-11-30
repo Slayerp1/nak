@@ -19,15 +19,17 @@ use crate::scroll::{HORIZONTAL, SCROLLBAR_BAND_PX, THUMB_HOT_FILL, THUMB_REST_FI
 use crate::settings::SettingsState;
 use crate::text_edit::TextEdit;
 use crate::view::image_decodes::ImageDecodes;
-use nak_abi::{
+use nak_abi::element::{
     A11Y_BUSY, A11Y_DISABLED, A11Y_EXPANDED, A11Y_MODAL, A11Y_TOGGLED, BORDER_BOTTOM, BORDER_LEFT,
     BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER,
     EXT_IMAGE_BLOCK_WORDS, EXT_SIZING_BLOCK_WORDS, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK,
-    FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOLD, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, NakHeader,
-    PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK,
-    ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, SectionLayout,
-    TEXT_INPUT_HEADER_SIZE, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY, icon, max_watch_entries,
+    IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_CHECKBOX,
+    ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH,
+    ROLE_TAB, TEXT_INPUT_HEADER_SIZE, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
 };
+use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOLD, max_watch_entries};
+use nak_abi::icon;
+use nak_abi::nak_file::{NakHeader, SectionLayout};
 use nak_ui::{
     BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE,
     IntoStyle, MAX_EXT_DEDUP_WORDS, Paint, Style, Theme, Tone, Variant, id, item_id, item_index,
@@ -4005,7 +4007,7 @@ fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_gly
 #[test]
 fn a_press_on_an_icon_starts_no_selection() {
     let style = Style::new().font_size(10).text_color(HOST_TEXT_COLOR);
-    let icons: Vec<String> = (0..ICON_COUNT)
+    let icons: Vec<String> = (0..icon::COUNT)
         .filter_map(|offset| char::from_u32(icon::CLOSE as u32 + offset))
         .map(String::from)
         .collect();

@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 use winit::event::MouseScrollDelta;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
-use nak_abi::{
-    DEFAULT_SCALE_PERMILLE, SUBPX_PER_UNIT, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL, WheelEvent, key,
-};
+use nak_abi::event::{SUBPX_PER_UNIT, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL, WheelEvent};
+use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
+use nak_abi::key;
 
 const ESCAPE_HOLD: Duration = Duration::from_millis(600);
 

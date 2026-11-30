@@ -255,8 +255,8 @@ pub(crate) mod test_support {
     use std::time::Duration;
 
     use ash::vk;
-    use nak_abi::GpuPrimitive;
 
+    use crate::gpu_primitive::GpuPrimitive;
     use crate::renderer::vulkan_setup::{VALIDATION_MESSAGES, create_mapped_buffer, fail_in};
     use crate::renderer::{FrameSlot, RendererError, VulkanBase, open_ring_slot};
 

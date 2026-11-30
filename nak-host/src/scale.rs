@@ -11,9 +11,9 @@ use core::arch::x86_64::{
 use core::mem;
 
 use crate::layout::resolve_font_size;
-use nak_abi::{
-    DEFAULT_SCALE_PERMILLE, FONT_PX_MASK, LAYOUT_WIDTH_PERMILLE, SUBPX_PER_UNIT, UiElement,
-};
+use nak_abi::element::{FONT_PX_MASK, LAYOUT_WIDTH_PERMILLE, UiElement};
+use nak_abi::event::SUBPX_PER_UNIT;
+use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 
 pub(crate) const MIN_SCALE_PERMILLE: u16 = 250;
 pub(crate) const MAX_SCALE_PERMILLE: u16 = 10_000;

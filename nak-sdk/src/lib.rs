@@ -23,27 +23,36 @@ use core::mem::offset_of;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use nak_abi::{
+use nak_abi::element::{
+    MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, TEXT_INPUT_HEADER_SIZE, UiElement, count_ext_record_words,
+};
+use nak_abi::frame::{
     FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_HOVER_WAKE,
-    FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS,
-    TEXT_INPUT_HEADER_SIZE, UiElement, count_ext_record_words,
+    FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE,
 };
 use nak_ui::{ElementSink, TextPart, TextSpliceInput, U32_DIGITS, find_ext_idx};
 
-pub use nak_abi::{
-    DEFAULT_FRAME_ARENA_SIZE, DEFAULT_HEAP_SIZE, DEFAULT_STACK_SIZE, DISABLED_ID, DismissedEvent,
-    ENV_DARK, ENV_HIGH_CONTRAST, ENV_REDUCED_MOTION, EVENT_DISMISSED, EVENT_ENVIRONMENT,
-    EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_POINTER, EVENT_TEXT_COMMITTED, EVENT_WHEEL,
-    EnvironmentEvent, FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_HIDDEN,
-    FRAME_INPUT_SHOWN, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext,
-    InputEvent, KeyEvent, MAX_FRAME_ARENA_SIZE, MAX_HEAP_SIZE, MAX_STACK_SIZE,
-    POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_ENTER, POINTER_ACTION_LEAVE,
-    POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_BUTTON_BACK, POINTER_BUTTON_FORWARD,
-    POINTER_BUTTON_MIDDLE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, POINTER_KIND_MOUSE,
-    POINTER_KIND_PEN, POINTER_KIND_TOUCH, PointerEvent, SUBPX_PER_UNIT, TextCommittedEvent,
-    TextSplice, WATCH_FLAG_VISIBLE, WHEEL_UNIT_LINE, WHEEL_UNIT_PAGE, WHEEL_UNIT_PIXEL, WatchEntry,
-    WheelEvent, icon, key,
+pub use nak_abi::element::DISABLED_ID;
+pub use nak_abi::event::{
+    DismissedEvent, ENV_DARK, ENV_HIGH_CONTRAST, ENV_REDUCED_MOTION, EVENT_DISMISSED,
+    EVENT_ENVIRONMENT, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_POINTER, EVENT_TEXT_COMMITTED,
+    EVENT_WHEEL, EnvironmentEvent, InputEvent, KeyEvent, POINTER_ACTION_CANCEL,
+    POINTER_ACTION_DOWN, POINTER_ACTION_ENTER, POINTER_ACTION_LEAVE, POINTER_ACTION_MOVE,
+    POINTER_ACTION_UP, POINTER_BUTTON_BACK, POINTER_BUTTON_FORWARD, POINTER_BUTTON_MIDDLE,
+    POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, POINTER_KIND_MOUSE, POINTER_KIND_PEN,
+    POINTER_KIND_TOUCH, PointerEvent, SUBPX_PER_UNIT, TextCommittedEvent, WHEEL_UNIT_LINE,
+    WHEEL_UNIT_PAGE, WHEEL_UNIT_PIXEL, WheelEvent,
 };
+pub use nak_abi::frame::{
+    FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN,
+    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, TextSplice,
+    WATCH_FLAG_VISIBLE, WatchEntry,
+};
+pub use nak_abi::nak_file::{
+    DEFAULT_FRAME_ARENA_SIZE, DEFAULT_HEAP_SIZE, DEFAULT_STACK_SIZE, MAX_FRAME_ARENA_SIZE,
+    MAX_HEAP_SIZE, MAX_STACK_SIZE,
+};
+pub use nak_abi::{icon, key};
 pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE,
     CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint,
@@ -54,7 +63,7 @@ pub use nak_ui::{
 };
 
 #[doc(hidden)]
-pub use nak_abi::NakManifestSection;
+pub use nak_abi::nak_file::NakManifestSection;
 
 /// One mebibyte in bytes (`1024 * 1024`), for sizing regions in `nak_main!` such as `frame_arena_size = 4 * MB`.
 pub const MB: u32 = 1024 * 1024;
@@ -506,7 +515,7 @@ impl<const N: usize> TextBuffer<N> {
 
     fn apply_splice_in_frame(
         &mut self,
-        splice: &nak_abi::TextSplice,
+        splice: &nak_abi::frame::TextSplice,
         inserted: &str,
         frame_gen: u32,
     ) {
@@ -545,7 +554,7 @@ impl<const N: usize> TextInputBuffer for TextBuffer<N> {
         self.len() == 0
     }
 
-    fn apply_splice(&mut self, splice: &nak_abi::TextSplice, inserted: &str) {
+    fn apply_splice(&mut self, splice: &nak_abi::frame::TextSplice, inserted: &str) {
         self.apply_splice_in_frame(splice, inserted, FRAME_GEN.load(Ordering::Relaxed));
     }
 }
@@ -769,7 +778,7 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&Frame, &mut
     let usable_end = frame.0.calculate_input_base();
     let has_splice = frame.0.input_flags & (FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED)
         != 0
-        && frame.0.host_input_bytes as usize >= size_of::<nak_abi::TextSplice>();
+        && frame.0.host_input_bytes as usize >= size_of::<nak_abi::frame::TextSplice>();
     TEXT_SPLICE_OFFSET.store(if has_splice { usable_end } else { 0 }, Ordering::Relaxed);
     let sink = ArenaSink {
         low: frame.0.frame_arena_offset + FRAME_ELEMENTS_OFFSET,
@@ -962,8 +971,8 @@ unsafe fn read_frame_splice<'a>() -> Option<TextSpliceInput<'a>> {
     }
     // @SAFETY run_frame stores the address of the TextSplice at the 8-byte aligned start of the input region, which the
     // Host wrote before render() and the guest never writes
-    let splice = unsafe { locate(offset).cast::<nak_abi::TextSplice>().read() };
-    let bytes_offset = offset + size_of::<nak_abi::TextSplice>() as u32;
+    let splice = unsafe { locate(offset).cast::<nak_abi::frame::TextSplice>().read() };
+    let bytes_offset = offset + size_of::<nak_abi::frame::TextSplice>() as u32;
     // @SAFETY the inserted_len bytes after the TextSplice lie inside the input region and hold valid UTF-8 from the Host
     let inserted = unsafe {
         core::str::from_utf8_unchecked(core::slice::from_raw_parts(
@@ -1134,7 +1143,7 @@ mod tests {
     // twice in a frame, and one that wins over a write of the guest earlier in the same frame.
     #[test]
     fn a_splice_goes_into_the_buffer_it_was_made_for_once_per_frame() {
-        let splice = |base_len, start, removed, inserted: &str| nak_abi::TextSplice {
+        let splice = |base_len, start, removed, inserted: &str| nak_abi::frame::TextSplice {
             field_id: 1,
             base_len,
             start,

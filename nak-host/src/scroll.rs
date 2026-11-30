@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use crate::layout::{Anchor, ScrollContainer, VirtualList};
 use crate::scale::{rescale_device_px, to_device_size};
-use nak_abi::{DEFAULT_SCALE_PERMILLE, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y};
+use nak_abi::element::{LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y};
+use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 
 pub const DEFAULT_WHEEL_LINES: u32 = 3;
 /// The axis of a horizontal scroll in the two offsets of a container.

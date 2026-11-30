@@ -8,6 +8,7 @@ use crate::encoded_images::{
     EncodedImages, IMAGE_CLOCK, calculate_chain_bytes, decode_levels, parse_header,
 };
 use crate::glyphs::HostFonts;
+use crate::gpu_primitive::PRIM_KIND_IMAGE;
 use crate::layout::ClipRect;
 use crate::layout::tests::{
     TestArena, build_column_root, build_encoded_picture, build_image_record,
@@ -15,9 +16,7 @@ use crate::layout::tests::{
 use crate::renderer::{DecodedImage, ImageSource, MAX_DRAWN_BYTES, MAX_KEPT_BYTES};
 use crate::scroll::ScrollStates;
 use crate::shell::MAX_VIEWS;
-use nak_abi::{
-    CONTAINER_COL, CONTAINER_ROW, IMAGE_FIT_NONE, LAYOUT_SCROLL_Y, PRIM_KIND_IMAGE, UiElement,
-};
+use nak_abi::element::{CONTAINER_COL, CONTAINER_ROW, IMAGE_FIT_NONE, LAYOUT_SCROLL_Y, UiElement};
 
 const VIEW_SERIAL: u64 = 3;
 const PICTURE_PRIMITIVES: usize = 64;

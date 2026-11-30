@@ -3,6 +3,8 @@
 //! Every constant is a Private Use Area character that the Host strokes one em wide in the
 //! `text_color` of its element.
 
+/// Number of built-in `icon::*` PUA characters the Host rasterizes.
+pub const COUNT: u32 = 17;
 /// A cross.
 pub const CLOSE: char = '\u{E000}';
 /// Three horizontal bars.

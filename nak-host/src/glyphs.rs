@@ -25,7 +25,8 @@ use crate::layout::{
     FONT_FACE_BITS, FontMetrics, Fonts, GlyphBitmap, GlyphBitmaps, LineDecoration, SizeMetrics,
 };
 use crate::os::fonts::{FaceStyle, SystemFont, find_system_font};
-use nak_abi::{FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, ICON_COUNT, icon};
+use nak_abi::element::{FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK};
+use nak_abi::icon;
 
 /// The bytes of one of the two glyph pages at the start of the atlas.
 pub const GLYPH_PAGE_BYTES: u32 = 4 * 1024 * 1024;
@@ -99,7 +100,7 @@ const UNBAKED: GlyphBitmap = GlyphBitmap {
 };
 const ICON_FIRST: u32 = icon::CLOSE as u32;
 #[rustfmt::skip]
-const ICONS: [(char, &str); ICON_COUNT as usize] = [
+const ICONS: [(char, &str); icon::COUNT as usize] = [
     (icon::CLOSE,         "M6 6 L18 18 M18 6 L6 18"),
     (icon::MENU,          "M4 7 H20 M4 12 H20 M4 17 H20"),
     (icon::RELOAD,        "M20 12 A8 8 0 1 1 17.7 6.3 L20 9 M20 4 V9 H15"),
@@ -1073,7 +1074,7 @@ fn measure_face_units(font_size: u16, first: u32) -> FaceUnits {
     let mut is_mapped = false;
     let units = array::from_fn(|index| {
         let codepoint = first + index as u32;
-        if codepoint.wrapping_sub(ICON_FIRST) < ICON_COUNT {
+        if codepoint.wrapping_sub(ICON_FIRST) < icon::COUNT {
             is_mapped = true;
             return i32::from(units_per_em);
         }
@@ -1434,7 +1435,7 @@ mod tests {
     fn collect_test_chars() -> Vec<char> {
         (ASCII_FIRST..=ASCII_LAST)
             .chain(0x391..=0x3A9)
-            .chain(ICON_FIRST..ICON_FIRST + ICON_COUNT)
+            .chain(ICON_FIRST..ICON_FIRST + icon::COUNT)
             .filter_map(char::from_u32)
             .collect()
     }
@@ -1515,7 +1516,7 @@ mod tests {
     #[test]
     fn the_icons_keep_their_ink_inside_the_one_em_icon_box() {
         let mut glyphs = BakedGlyphs::new(GLYPH_PAGE_BYTES);
-        for icon in (ICON_FIRST..ICON_FIRST + ICON_COUNT).filter_map(char::from_u32) {
+        for icon in (ICON_FIRST..ICON_FIRST + icon::COUNT).filter_map(char::from_u32) {
             assert_eq!(
                 glyphs
                     .fonts
@@ -1568,7 +1569,7 @@ mod tests {
             let face = read_face(face_bits);
             let charmap = face.font.charmap();
             let codepoints: Vec<u32> = (charmap.mappings().map(|(codepoint, _)| codepoint))
-                .chain(ICON_FIRST..ICON_FIRST + ICON_COUNT)
+                .chain(ICON_FIRST..ICON_FIRST + icon::COUNT)
                 .chain([0x4E00, 0xE0001, 0x10FFFF])
                 .collect();
             let whole_sizes =
@@ -1585,7 +1586,7 @@ mod tests {
                     metrics.find_fractional_size(font_size, px_26_6)
                 };
                 for &codepoint in &codepoints {
-                    let is_icon = codepoint.wrapping_sub(ICON_FIRST) < ICON_COUNT;
+                    let is_icon = codepoint.wrapping_sub(ICON_FIRST) < icon::COUNT;
                     let expected = if is_icon {
                         px_26_6 as i32
                     } else {

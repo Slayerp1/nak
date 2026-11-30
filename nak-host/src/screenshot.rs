@@ -8,6 +8,7 @@ use ash::vk;
 use png::{BitDepth, ColorType, Encoder, EncodingError};
 
 use crate::glyphs::HostFonts;
+use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::HostEnvironment;
 use crate::layout::{ClipRect, LayoutSolveResult};
 use crate::net::{LoadPayload, LoadResult};
@@ -15,7 +16,7 @@ use crate::renderer::{FrameSlot, ImageTable, VulkanBase};
 use crate::scale::to_logical_size;
 use crate::settings::SettingsState;
 use crate::view::{FrameTimings, NO_POINTER, View};
-use nak_abi::{DEFAULT_SCALE_PERMILLE, FrameContext, GpuPrimitive};
+use nak_abi::frame::{DEFAULT_SCALE_PERMILLE, FrameContext};
 
 pub const DEFAULT_PAGE_SIZE: PageSize = PageSize {
     width: 1280,

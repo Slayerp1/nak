@@ -23,7 +23,7 @@ mod os {
     };
     use windows_sys::core::BOOL;
 
-    use nak_abi::{ENV_DARK, ENV_HIGH_CONTRAST, ENV_REDUCED_MOTION};
+    use nak_abi::event::{ENV_DARK, ENV_HIGH_CONTRAST, ENV_REDUCED_MOTION};
 
     use crate::input_region::HostEnvironment;
 

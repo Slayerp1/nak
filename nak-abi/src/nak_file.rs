@@ -1,0 +1,780 @@
+//! The signed `.nak` image, its header, its trailing TLV records and the sections of its sandbox.
+
+use core::ops::RangeInclusive;
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::{ABI_VERSION, CPU_CACHE_LINE_SIZE, MIN_ABI_VERSION, encode_hex_nibble};
+
+/// Magic bytes: 0x15 (ASCII 'NAK': Negative Acknowledge) followed by "NAK".
+pub const NAK_MAGIC: [u8; 4] = [0x15, b'N', b'A', b'K'];
+
+/// Domain separation prefix of the signed message, followed by `NakHeader[0..96]`, the SHA-256 of the payload and
+/// the trailing TLV.
+// @SECURITY Binds every signature to the `.nak` v2 format, so a signature the same key made for another protocol
+// or for the `nak-v1` layout never verifies as a `.nak` v2 image.
+pub const SIG_DOMAIN: &[u8; 7] = b"nak-v2\0";
+
+/// Leading `NakHeader` bytes covered by the signature (every field except `signature` itself).
+pub const SIGNED_HEADER_SIZE: usize = 96;
+/// The bytes of the SHA-256 of the payload in the signed message.
+pub const PAYLOAD_HASH_SIZE: usize = 32;
+/// The bytes of the signed message in front of the trailing TLV.
+pub const SIGNED_PREFIX_SIZE: usize = SIG_DOMAIN.len() + SIGNED_HEADER_SIZE + PAYLOAD_HASH_SIZE;
+/// The most bytes of the title of an app, in `NakManifestSection::title` and in the `TLV_TAG_TITLE` record.
+pub const MAX_TITLE_SIZE: usize = 128;
+/// The most bytes of the description of an app, in `NakManifestSection::description` and in the `TLV_TAG_DESCRIPTION` record.
+pub const MAX_DESCRIPTION_SIZE: usize = 512;
+/// The most bytes of the signed TLV records after the payload of an image.
+pub const MAX_TRAILING_TLV_SIZE: usize = 64 * 1024;
+/// The bytes in front of the value of a TLV record, a little endian `u16` tag and a little endian `u32` length.
+pub const TLV_HEADER_SIZE: usize = size_of::<u16>() + size_of::<u32>();
+/// Set in the tag of a TLV record that a Host which does not know the tag must reject. A Host skips an unknown tag without it.
+pub const TLV_CRITICAL_BIT: u16 = 0x8000;
+/// The tag of the TLV record that holds the title of the app in UTF-8.
+pub const TLV_TAG_TITLE: u16 = 0x0001;
+/// The tag of the TLV record that holds the description of the app in UTF-8.
+pub const TLV_TAG_DESCRIPTION: u16 = 0x0002;
+/// The bits of `NakHeader::permissions` the Host knows, and a header with any other bit fails to load.
+pub const KNOWN_PERMISSIONS_MASK: u32 = 0;
+
+/// File extension (`.nak`) for signed NAK guest application images.
+pub const NAK_FILE_SUFFIX: &str = ".nak";
+/// Suffix of the symbol table beside an image.
+pub const SYM_FILE_SUFFIX: &str = ".sym";
+/// First line of a symbol table, followed by the first `SYM_TAG_SIZE` of the image's `NakHeader::signature` in lowercase hex.
+pub const SYM_TAG_PREFIX: &str = "sig ";
+/// Leading byte count (`16`) of `NakHeader` signature encoded as lowercase hex on a `.sym` tag line.
+pub const SYM_TAG_SIZE: usize = 16;
+/// Allowed printable ASCII byte range (`0x21..=0x7E`) for symbol names inside a `.sym` file.
+pub const SYM_NAME_BYTE_RANGE: RangeInclusive<u8> = 0x21..=0x7E;
+
+/// Arena section page granularity (16 KB), a multiple of both 4 KB x86-64 pages and 16 KB ARM64 pages.
+/// Every section starts on a 16 KB boundary, and the stack, Frame Arena, and heap sizes are multiples of it.
+pub const OS_PAGE_SIZE: u32 = 16_384;
+/// The alignment of `.data + .bss`, the Frame Arena and the heap, and the least unmapped gap in front of the
+/// Frame Arena and of the heap, so a Windows view at its 64 KB granularity maps each of the three by itself.
+pub const SHARED_SECTION_ALIGN: u32 = 65_536;
+
+/// Fixed Arena byte offset of the guest `.text` VMA (`0x0001_0000`). `.rodata` starts on the next page boundary after the code.
+// @SECURITY The first 64 KB (`0x0000_0000 .. 0x0001_0000`) stay unmapped as a null guard, so guest pointers never
+// violate LLVM `nonnull` assumptions, C null dereferences trap, and addresses wrapping past `u32::MAX` via a 12-bit
+// immediate trap in both the JIT and the interpreter.
+// @SECURITY `.rodata` starts on a page boundary after the code, so the MMU seals it read-only apart from any writable section.
+pub const ARENA_CODE_OFFSET: u32 = 0x0001_0000;
+/// The initial `sp` of every guest and the top of its Call Stack, which ends at `STACK_TOP - NakHeader::stack_size`.
+// @SECURITY `[STACK_TOP .. 2^32)` stays unmapped, so `RETURN_SENTINEL_PC` and an address that wraps below 0 by a
+// 12-bit immediate trap in the JIT and in the interpreter alike.
+pub const STACK_TOP: u32 = 0xFFFE_0000;
+/// The lowest address a Call Stack of `MAX_STACK_SIZE` reaches.
+pub const STACK_REGION_OFFSET: u32 = STACK_TOP - MAX_STACK_SIZE;
+
+/// Default Call Stack size when `nak_main!` omits `stack_size`, 256 KB.
+pub const DEFAULT_STACK_SIZE: u32 = 256 * 1024;
+/// Default Frame Arena size when `nak_main!` omits `frame_arena_size`, 1 MB.
+pub const DEFAULT_FRAME_ARENA_SIZE: u32 = 1024 * 1024;
+/// Default Persistent App Heap size when `nak_main!` omits `heap_size`, 1 MB.
+pub const DEFAULT_HEAP_SIZE: u32 = 1024 * 1024;
+
+/// Protocol hard upper limit for `.text` + `.rodata` combined (16 MB).
+pub const MAX_CODE_RODATA_SIZE: u32 = 16 * 1024 * 1024;
+/// Protocol hard upper limit for `.data` + `.bss` combined (4 MB).
+pub const MAX_DATA_BSS_SIZE: u32 = 4 * 1024 * 1024;
+/// Protocol hard upper limit for the Guest Call Stack (4 MB).
+pub const MAX_STACK_SIZE: u32 = 4 * 1024 * 1024;
+/// Protocol hard upper limit for the Ephemeral Frame Arena (16 MB).
+pub const MAX_FRAME_ARENA_SIZE: u32 = 16 * 1024 * 1024;
+/// Protocol hard upper limit for the Persistent App Heap (64 MB).
+pub const MAX_HEAP_SIZE: u32 = 64 * 1024 * 1024;
+/// Maximum valid `.nak` file size in bytes across header, code/rodata, data/bss, and trailing TLV caps.
+pub const MAX_IMAGE_SIZE: u64 = core::mem::size_of::<NakHeader>() as u64
+    + MAX_CODE_RODATA_SIZE as u64
+    + MAX_DATA_BSS_SIZE as u64
+    + MAX_TRAILING_TLV_SIZE as u64;
+/// Maximum valid `.sym` symbol table file size in bytes (matching `MAX_CODE_RODATA_SIZE`).
+pub const MAX_SYM_SIZE: u64 = MAX_CODE_RODATA_SIZE as u64;
+
+/// App identity, runtime sizes, title and description that `nak_main!` places in the non-alloc `.nak_manifest` ELF section
+/// for `nak-pack`. The title and the description are UTF-8 padded with zero bytes, and an all zero field holds none.
+#[rustfmt::skip]
+#[repr(C, align(4))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct NakManifestSection {
+    /// Sixteen-byte application identifier copied into `NakHeader`.
+    pub app_id           : [u8; 16],
+    /// Application version number copied into `NakHeader` (must be below `0xFFFF_FFFF`).
+    pub app_version      : u32,
+    /// Requested capability bitmask copied into `NakHeader` (must stay within `KNOWN_PERMISSIONS_MASK`).
+    pub permissions      : u32,
+    /// Guest call stack size in bytes (16 KB multiple up to `MAX_STACK_SIZE`).
+    pub stack_size       : u32,
+    /// Guest Ephemeral Frame Arena size in bytes (16 KB multiple up to `MAX_FRAME_ARENA_SIZE`).
+    pub frame_arena_size : u32,
+    /// Guest Persistent App Heap size in bytes (0 or 16 KB multiple up to `MAX_HEAP_SIZE`).
+    pub heap_size        : u32,
+    /// UTF-8 application title padded with trailing zero bytes (all zero when unset).
+    pub title            : [u8; MAX_TITLE_SIZE],
+    /// UTF-8 application description padded with trailing zero bytes (all zero when unset).
+    pub description      : [u8; MAX_DESCRIPTION_SIZE],
+}
+
+impl NakManifestSection {
+    /// The manifest of `app_id` with version 1, no permissions, the default sizes and no title or description.
+    pub const fn new(app_id: [u8; 16]) -> Self {
+        Self {
+            app_id,
+            app_version: 1,
+            permissions: 0,
+            stack_size: DEFAULT_STACK_SIZE,
+            frame_arena_size: DEFAULT_FRAME_ARENA_SIZE,
+            heap_size: DEFAULT_HEAP_SIZE,
+            title: [0; MAX_TITLE_SIZE],
+            description: [0; MAX_DESCRIPTION_SIZE],
+        }
+    }
+
+    /// Sets `app_version` on the manifest.
+    pub const fn app_version(mut self, app_version: u32) -> Self {
+        self.app_version = app_version;
+        self
+    }
+
+    /// Sets the `permissions` bitmask on the manifest.
+    pub const fn permissions(mut self, permissions: u32) -> Self {
+        self.permissions = permissions;
+        self
+    }
+
+    /// Sets the guest call `stack_size` in bytes.
+    pub const fn stack_size(mut self, stack_size: u32) -> Self {
+        self.stack_size = stack_size;
+        self
+    }
+
+    /// Sets the guest `frame_arena_size` in bytes.
+    pub const fn frame_arena_size(mut self, frame_arena_size: u32) -> Self {
+        self.frame_arena_size = frame_arena_size;
+        self
+    }
+
+    /// Sets the guest persistent `heap_size` in bytes.
+    pub const fn heap_size(mut self, heap_size: u32) -> Self {
+        self.heap_size = heap_size;
+        self
+    }
+
+    /// Fails the build of the guest when `title` is empty, longer than `MAX_TITLE_SIZE` or holds a character that
+    /// `is_forbidden_metadata_char` rejects.
+    pub const fn title(mut self, title: &str) -> Self {
+        write_padded_metadata(&mut self.title, title);
+        self
+    }
+
+    /// Fails the build of the guest when `description` is empty, longer than `MAX_DESCRIPTION_SIZE` or holds a
+    /// character that `is_forbidden_metadata_char` rejects.
+    pub const fn description(mut self, description: &str) -> Self {
+        write_padded_metadata(&mut self.description, description);
+        self
+    }
+}
+
+/// Why a title or a description of an app fails validation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MetadataTextError {
+    /// Metadata string had zero bytes.
+    Empty,
+    /// Metadata string exceeded `MAX_TITLE_SIZE` or `MAX_DESCRIPTION_SIZE` (carries byte length).
+    TooLong(usize),
+    /// Metadata bytes were invalid UTF-8.
+    InvalidUtf8,
+    /// Metadata contained a control, BiDi, separator, or private-use character.
+    ForbiddenChar(char),
+    /// Zero-padded manifest field had nonzero bytes after the first NUL terminator.
+    BytesAfterNul,
+}
+
+/// Fixed 160-byte header at the start of every `.nak` binary image.
+// @SECURITY `signature` covers `SIG_DOMAIN`, `NakHeader[0..96]` (including `permissions`, `app_id`,
+// `app_version`, and all per-section sizes), the SHA-256 of the payload and the trailing TLV records.
+#[rustfmt::skip]
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct NakHeader {
+    /// Four-byte file magic, must equal `NAK_MAGIC`.
+    pub magic            : [u8; 4],
+    /// Guest ABI version (`MIN_ABI_VERSION..=ABI_VERSION`).
+    pub abi_version      : u16,
+    /// Reserved header flags bitmask, must be `0`.
+    pub flags            : u16,
+    /// Requested guest capability bitmask (must stay within `KNOWN_PERMISSIONS_MASK`).
+    pub permissions      : u32,
+    /// Publisher-assigned application version (`0..0xFFFF_FFFF`).
+    pub app_version      : u32,
+    /// Sixteen-byte application identifier.
+    pub app_id           : [u8; 16],
+    /// 4-byte-aligned offset of the `render()` entry point within `.text` (`< code_size`).
+    pub entry_offset     : u32,
+    /// Byte length of the rv32im `.text` payload (4-byte multiple, at least 4).
+    pub code_size        : u32,
+    /// Byte length of the read-only `.rodata` payload.
+    pub rodata_size      : u32,
+    /// Byte length of the initialized read-write `.data` payload.
+    pub data_size        : u32,
+    /// Byte length of zero-initialized `.bss` memory appended after `.data`.
+    pub bss_size         : u32,
+    /// Guest call stack size in bytes (`OS_PAGE_SIZE..=MAX_STACK_SIZE`, page multiple).
+    pub stack_size       : u32,
+    /// Ephemeral Frame Arena size in bytes (`OS_PAGE_SIZE..=MAX_FRAME_ARENA_SIZE`, page multiple).
+    pub frame_arena_size : u32,
+    /// Persistent App Heap size in bytes (`0..=MAX_HEAP_SIZE`, page multiple).
+    pub heap_size        : u32,
+    /// Ed25519 publisher public key that signs this image (at byte offset 64).
+    pub pubkey           : [u8; 32],
+    /// Ed25519 signature over `SIG_DOMAIN`, `NakHeader[0..96]`, payload SHA-256, and trailing TLV.
+    pub signature        : [u8; 64],
+}
+
+/// Rejection reasons for a `NakHeader` whose sizes violate the protocol caps or alignment rules.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HeaderError {
+    /// Leading 4 bytes did not match `NAK_MAGIC`.
+    BadMagic,
+    /// `abi_version` fell outside `MIN_ABI_VERSION..=ABI_VERSION`.
+    UnsupportedAbiVersion(u16),
+    /// Header `flags` carried unknown nonzero bits.
+    UnsupportedFlags(u16),
+    /// Header `permissions` carried bits outside `KNOWN_PERMISSIONS_MASK`.
+    UnsupportedPermissions(u32),
+    /// Header `app_version` equaled the reserved sentinel `0xFFFF_FFFF`.
+    InvalidAppVersion(u32),
+    /// Combined `code_size + rodata_size` exceeded `MAX_CODE_RODATA_SIZE`.
+    CodeRodataTooLarge,
+    /// Combined `data_size + bss_size` exceeded `MAX_DATA_BSS_SIZE`.
+    DataBssTooLarge,
+    /// `code_size` was below 4 bytes or misaligned to 4 bytes.
+    InvalidCodeSize(u32),
+    /// `entry_offset` reached or passed `code_size` or was misaligned to 4 bytes.
+    InvalidEntryOffset(u32),
+    /// `stack_size` fell outside `OS_PAGE_SIZE..=MAX_STACK_SIZE` or was misaligned to `OS_PAGE_SIZE`.
+    InvalidStackSize(u32),
+    /// `frame_arena_size` fell outside `OS_PAGE_SIZE..=MAX_FRAME_ARENA_SIZE` or was misaligned to `OS_PAGE_SIZE`.
+    InvalidFrameArenaSize(u32),
+    /// `heap_size` exceeded `MAX_HEAP_SIZE` or was misaligned to `OS_PAGE_SIZE`.
+    InvalidHeapSize(u32),
+}
+
+/// Why the bytes of a `.nak` image fail `parse_nak_envelope`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EnvelopeError {
+    /// Image buffer was shorter than the 160-byte `NakHeader`.
+    TooShort {
+        /// Actual input byte length.
+        len: usize,
+    },
+    /// Embedded `NakHeader` failed `SectionLayout` validation.
+    Header(HeaderError),
+    /// Image buffer ended before the declared `code`, `.rodata`, and `.data` payload bytes.
+    TruncatedPayload {
+        /// Minimum byte length required by `NakHeader` section sizes.
+        expected: u64,
+        /// Actual input byte length.
+        actual: u64,
+    },
+    /// Trailing TLV slice exceeded `MAX_TRAILING_TLV_SIZE`.
+    TrailingTlvTooLarge(usize),
+    /// A trailing TLV record was truncated mid-header or mid-value.
+    MalformedTlv,
+    /// A TLV record used reserved tag `0` (with or without `TLV_CRITICAL_BIT`).
+    ReservedTlvTag(u16),
+    /// A TLV tag was less than or equal to the preceding tag.
+    NonAscendingTlvTag(u16),
+    /// An unknown TLV tag set `TLV_CRITICAL_BIT` and must be rejected.
+    UnsupportedCriticalTag(u16),
+    /// `TLV_TAG_TITLE` payload failed metadata string validation.
+    InvalidTitle(MetadataTextError),
+    /// `TLV_TAG_DESCRIPTION` payload failed metadata string validation.
+    InvalidDescription(MetadataTextError),
+}
+
+/// The parts of a `.nak` image that `parse_nak_envelope` checked, borrowed from the image.
+#[rustfmt::skip]
+#[derive(Copy, Clone, Debug)]
+pub struct NakEnvelope<'a> {
+    /// Validated 160-byte `NakHeader` copied from the image prefix.
+    pub header       : NakHeader,
+    /// Derived 4 GB sandbox section offsets for this header.
+    pub layout       : SectionLayout,
+    /// Guest rv32im `.text` instruction bytes.
+    pub code         : &'a [u8],
+    /// Guest read-only `.rodata` bytes.
+    pub rodata       : &'a [u8],
+    /// Guest initialized `.data` bytes.
+    pub data         : &'a [u8],
+    /// The code, the `.rodata` and the `.data` bytes, whose SHA-256 the signed message holds.
+    pub payload      : &'a [u8],
+    /// The TLV records after the payload, signed as they are.
+    pub trailing_tlv : &'a [u8],
+    /// Optional validated app title from `TLV_TAG_TITLE`.
+    pub title        : Option<&'a str>,
+    /// Optional validated app description from `TLV_TAG_DESCRIPTION`.
+    pub description  : Option<&'a str>,
+}
+
+/// Validated optional app metadata extracted from trailing TLV records by `parse_trailing_tlv`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TlvMetadata<'a> {
+    /// App title from `TLV_TAG_TITLE`, if present.
+    pub title: Option<&'a str>,
+    /// App description from `TLV_TAG_DESCRIPTION`, if present.
+    pub description: Option<&'a str>,
+}
+
+/// Byte offsets of every guest section inside the 4 GB Arena, derived only from `NakHeader` sizes.
+///
+/// ```text
+/// 0x0000_0000 .. 0x0001_0000          Null Guard
+/// 0x0001_0000 .. rodata_offset        .text VMA (code lives in Host memory)
+/// rodata_offset .. +rodata_size       .rodata (read-only)
+/// [16 KB guard at least]
+/// data_offset .. +data_bss_size       .data then .bss (read-write)
+/// [64 KB guard at least]
+/// frame_arena_offset .. +size         Ephemeral Frame Arena (FrameContext at the start)
+/// [64 KB guard at least]
+/// heap_offset .. +heap_size           Persistent App Heap
+/// stack_offset .. STACK_TOP           Call Stack (sp starts at STACK_TOP)
+/// STACK_TOP .. 2^32                   unmapped
+/// ```
+// @INVARIANT `.rodata` and `.data` VMAs are baked into guest code by the linker (`AUIPC`). `nak-sdk/link.x` places
+// `.rodata` at `rodata_offset`, `.data` at `data_offset`, and `.bss` right after `.data` to match `SectionLayout`,
+// and `nak-pack` verifies every section VMA against these offsets.
+#[rustfmt::skip]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SectionLayout {
+    /// Guest virtual entry PC (`ARENA_CODE_OFFSET + entry_offset`).
+    pub entry_pc           : u32,
+    /// Guest virtual start address of `.rodata` (16 KB aligned).
+    pub rodata_offset      : u32,
+    /// Unrounded `.rodata` byte size from `NakHeader`.
+    pub rodata_size        : u32,
+    /// Guest virtual start address of `.data` (64 KB aligned, guarded from `.rodata`).
+    pub data_offset        : u32,
+    /// Combined `.data + .bss` byte size.
+    pub data_bss_size      : u32,
+    /// Lowest mapped guest address of the Call Stack (`STACK_TOP - stack_size`).
+    pub stack_offset       : u32,
+    /// Initial stack pointer and exclusive upper bound of the Call Stack (`STACK_TOP`).
+    pub stack_top          : u32,
+    /// Guest virtual start address of the Ephemeral Frame Arena (64 KB aligned).
+    pub frame_arena_offset : u32,
+    /// Ephemeral Frame Arena byte size (16 KB multiple).
+    pub frame_arena_size   : u32,
+    /// Guest virtual start address of the Persistent App Heap (64 KB aligned).
+    pub heap_offset        : u32,
+    /// Persistent App Heap byte size (0 or 16 KB multiple).
+    pub heap_size          : u32,
+}
+
+impl SectionLayout {
+    /// Validates every size cap and alignment rule of `h`, then computes the section offsets.
+    pub const fn from_header(h: &NakHeader) -> Result<Self, HeaderError> {
+        if !matches!(h.magic, NAK_MAGIC) {
+            return Err(HeaderError::BadMagic);
+        }
+        if h.abi_version < MIN_ABI_VERSION || h.abi_version > ABI_VERSION {
+            return Err(HeaderError::UnsupportedAbiVersion(h.abi_version));
+        }
+        if h.flags != 0 {
+            return Err(HeaderError::UnsupportedFlags(h.flags));
+        }
+        if (h.permissions & !KNOWN_PERMISSIONS_MASK) != 0 {
+            return Err(HeaderError::UnsupportedPermissions(h.permissions));
+        }
+        if h.app_version == u32::MAX {
+            return Err(HeaderError::InvalidAppVersion(h.app_version));
+        }
+        // @SECURITY Sums in `u64` so `code_size = 0xFFFF_F000, rodata_size = 0x2000` cannot wrap
+        // a `u32` addition below the cap.
+        if (h.code_size as u64) + (h.rodata_size as u64) > MAX_CODE_RODATA_SIZE as u64 {
+            return Err(HeaderError::CodeRodataTooLarge);
+        }
+        if (h.data_size as u64) + (h.bss_size as u64) > MAX_DATA_BSS_SIZE as u64 {
+            return Err(HeaderError::DataBssTooLarge);
+        }
+        if h.code_size < 4 || h.code_size & 3 != 0 {
+            return Err(HeaderError::InvalidCodeSize(h.code_size));
+        }
+        if h.entry_offset >= h.code_size || h.entry_offset & 3 != 0 {
+            return Err(HeaderError::InvalidEntryOffset(h.entry_offset));
+        }
+        if !is_page_multiple_in(h.stack_size, OS_PAGE_SIZE, MAX_STACK_SIZE) {
+            return Err(HeaderError::InvalidStackSize(h.stack_size));
+        }
+        if !is_page_multiple_in(h.frame_arena_size, OS_PAGE_SIZE, MAX_FRAME_ARENA_SIZE) {
+            return Err(HeaderError::InvalidFrameArenaSize(h.frame_arena_size));
+        }
+        if !is_page_multiple_in(h.heap_size, 0, MAX_HEAP_SIZE) {
+            return Err(HeaderError::InvalidHeapSize(h.heap_size));
+        }
+
+        // @INVARIANT The caps above bound every offset below the stack under `2^27`, so this `u32` arithmetic cannot
+        // overflow (proven at compile time by the worst-case header in the contract block).
+        let rodata_offset = align_up(ARENA_CODE_OFFSET + h.code_size, OS_PAGE_SIZE);
+        let rodata_end = rodata_offset + align_up(h.rodata_size, OS_PAGE_SIZE);
+        let data_offset = align_up(rodata_end + OS_PAGE_SIZE, SHARED_SECTION_ALIGN);
+        let data_bss_size = h.data_size + h.bss_size;
+        let data_bss_end = data_offset + align_up(data_bss_size, OS_PAGE_SIZE);
+        let frame_arena_offset =
+            align_up(data_bss_end + SHARED_SECTION_ALIGN, SHARED_SECTION_ALIGN);
+        let frame_arena_end = frame_arena_offset + h.frame_arena_size;
+        let heap_offset = align_up(frame_arena_end + SHARED_SECTION_ALIGN, SHARED_SECTION_ALIGN);
+
+        Ok(Self {
+            entry_pc: ARENA_CODE_OFFSET + h.entry_offset,
+            rodata_offset,
+            rodata_size: h.rodata_size,
+            data_offset,
+            data_bss_size,
+            stack_offset: STACK_TOP - h.stack_size,
+            stack_top: STACK_TOP,
+            frame_arena_offset,
+            frame_arena_size: h.frame_arena_size,
+            heap_offset,
+            heap_size: h.heap_size,
+        })
+    }
+}
+
+/// Whether `ch` is a character a title or a description of an app never holds. These are the C0 and C1 controls,
+/// DEL, the BiDi controls, the line and paragraph separators and the three Private Use ranges, where the `icon::*`
+/// characters of the Host lie.
+pub const fn is_forbidden_metadata_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0000}'..='\u{001F}'
+            | '\u{007F}'
+            | '\u{0080}'..='\u{009F}'
+            | '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{E000}'..='\u{F8FF}'
+            | '\u{F0000}'..='\u{FFFFD}'
+            | '\u{100000}'..='\u{10FFFD}'
+    )
+}
+
+/// The text of `bytes` when it holds 1 to `max_len` bytes of UTF-8 with no character `is_forbidden_metadata_char` rejects.
+pub const fn validate_metadata_str(
+    bytes: &[u8],
+    max_len: usize,
+) -> Result<&str, MetadataTextError> {
+    if bytes.is_empty() {
+        return Err(MetadataTextError::Empty);
+    }
+    if bytes.len() > max_len {
+        return Err(MetadataTextError::TooLong(bytes.len()));
+    }
+    let Ok(text) = core::str::from_utf8(bytes) else {
+        return Err(MetadataTextError::InvalidUtf8);
+    };
+    let mut at = 0;
+    while at < bytes.len() {
+        let (ch, len) = decode_valid_char(bytes, at);
+        if is_forbidden_metadata_char(ch) {
+            return Err(MetadataTextError::ForbiddenChar(ch));
+        }
+        at += len;
+    }
+    Ok(text)
+}
+
+/// The text of a title or a description field of `NakManifestSection`, or `None` for an all zero field.
+// @SECURITY Every byte after the first zero byte is zero too, so two manifests that show the same text never differ
+// in hidden bytes.
+pub const fn read_padded_metadata(field: &[u8]) -> Result<Option<&str>, MetadataTextError> {
+    let mut len = 0;
+    while len < field.len() && field[len] != 0 {
+        len += 1;
+    }
+    let mut at = len;
+    while at < field.len() {
+        if field[at] != 0 {
+            return Err(MetadataTextError::BytesAfterNul);
+        }
+        at += 1;
+    }
+    if len == 0 {
+        return Ok(None);
+    }
+    match validate_metadata_str(field.split_at(len).0, field.len()) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) => Err(error),
+    }
+}
+
+/// Splits an untrusted `.nak` image into its header, payload sections and trailing TLV records, and checks every
+/// size of the header, the length of the image and every TLV record. It checks no signature.
+pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError> {
+    let Some(header_bytes) = bytes.get(..size_of::<NakHeader>()) else {
+        return Err(EnvelopeError::TooShort { len: bytes.len() });
+    };
+    // @SECURITY `pod_read_unaligned` copies out of the buffer, and `bytemuck::from_bytes` would panic on a network
+    // buffer that is not aligned for the `u32` fields of `NakHeader`.
+    let header: NakHeader = bytemuck::pod_read_unaligned(header_bytes);
+    let layout = SectionLayout::from_header(&header).map_err(EnvelopeError::Header)?;
+    let code_end = size_of::<NakHeader>() as u64 + header.code_size as u64;
+    let rodata_end = code_end + header.rodata_size as u64;
+    let payload_end = rodata_end + header.data_size as u64;
+    if (bytes.len() as u64) < payload_end {
+        return Err(EnvelopeError::TruncatedPayload {
+            expected: payload_end,
+            actual: bytes.len() as u64,
+        });
+    }
+    // Every end is at most `bytes.len()`, so the casts are exact
+    let (code_end, rodata_end, payload_end) =
+        (code_end as usize, rodata_end as usize, payload_end as usize);
+    let trailing_tlv = &bytes[payload_end..];
+    let metadata = parse_trailing_tlv(trailing_tlv)?;
+    Ok(NakEnvelope {
+        header,
+        layout,
+        code: &bytes[size_of::<NakHeader>()..code_end],
+        rodata: &bytes[code_end..rodata_end],
+        data: &bytes[rodata_end..payload_end],
+        payload: &bytes[size_of::<NakHeader>()..payload_end],
+        trailing_tlv,
+        title: metadata.title,
+        description: metadata.description,
+    })
+}
+
+/// Parses and validates strictly ascending trailing TLV records up to `MAX_TRAILING_TLV_SIZE`, returning extracted metadata.
+pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, EnvelopeError> {
+    if trailing_tlv.len() > MAX_TRAILING_TLV_SIZE {
+        return Err(EnvelopeError::TrailingTlvTooLarge(trailing_tlv.len()));
+    }
+    let mut metadata = TlvMetadata {
+        title: None,
+        description: None,
+    };
+    let mut previous_tag = 0;
+    let mut records = trailing_tlv;
+    while !records.is_empty() {
+        let Some((record_header, rest)) = records.split_first_chunk::<TLV_HEADER_SIZE>() else {
+            return Err(EnvelopeError::MalformedTlv);
+        };
+        let [tag_low, tag_high, len @ ..] = *record_header;
+        let tag = u16::from_le_bytes([tag_low, tag_high]);
+        let Some((value, rest)) = rest.split_at_checked(u32::from_le_bytes(len) as usize) else {
+            return Err(EnvelopeError::MalformedTlv);
+        };
+        if (tag & !TLV_CRITICAL_BIT) == 0 {
+            return Err(EnvelopeError::ReservedTlvTag(tag));
+        }
+        // @SECURITY Strictly ascending tags do not leave room for a second title that a reader taking the last one would show
+        if tag <= previous_tag {
+            return Err(EnvelopeError::NonAscendingTlvTag(tag));
+        }
+        previous_tag = tag;
+        match tag {
+            TLV_TAG_TITLE => {
+                let text = validate_metadata_str(value, MAX_TITLE_SIZE);
+                metadata.title = Some(text.map_err(EnvelopeError::InvalidTitle)?);
+            }
+            TLV_TAG_DESCRIPTION => {
+                let text = validate_metadata_str(value, MAX_DESCRIPTION_SIZE);
+                metadata.description = Some(text.map_err(EnvelopeError::InvalidDescription)?);
+            }
+            _ if (tag & TLV_CRITICAL_BIT) != 0 => {
+                return Err(EnvelopeError::UnsupportedCriticalTag(tag));
+            }
+            _ => {}
+        }
+        records = rest;
+    }
+    Ok(metadata)
+}
+
+/// Checks that the leading `sig <hex>` line of a `.sym` table matches `signature` and returns the remaining body bytes.
+pub fn strip_sym_tag<'a>(table: &'a [u8], signature: &[u8; 64]) -> Option<&'a [u8]> {
+    let (line, body) = match table.iter().position(|&byte| byte == b'\n') {
+        Some(end) => (&table[..end], &table[end + 1..]),
+        None => (table, &table[table.len()..]),
+    };
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let digits = line.strip_prefix(SYM_TAG_PREFIX.as_bytes())?;
+    let is_this_build = digits.len() == 2 * SYM_TAG_SIZE
+        && digits
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(&signature[..SYM_TAG_SIZE])
+            .all(|(pair, &byte)| {
+                *pair == [encode_hex_nibble(byte >> 4), encode_hex_nibble(byte & 0xF)]
+            });
+    is_this_build.then_some(body)
+}
+
+const fn align_up(x: u32, alignment: u32) -> u32 {
+    (x + (alignment - 1)) & !(alignment - 1)
+}
+
+const fn is_page_multiple_in(size: u32, min: u32, max: u32) -> bool {
+    size >= min && size <= max && size.is_multiple_of(OS_PAGE_SIZE)
+}
+
+/// The character that starts at `bytes[at]` and its length in bytes, in text that is already valid UTF-8.
+const fn decode_valid_char(bytes: &[u8], at: usize) -> (char, usize) {
+    let lead = bytes[at] as u32;
+    let (len, mut code) = match lead {
+        0x00..0x80 => (1, lead),
+        0x80..0xE0 => (2, lead & 0x1F),
+        0xE0..0xF0 => (3, lead & 0x0F),
+        _ => (4, lead & 0x07),
+    };
+    let mut i = 1;
+    while i < len {
+        code = (code << 6) | (bytes[at + i] as u32 & 0x3F);
+        i += 1;
+    }
+    match char::from_u32(code) {
+        Some(ch) => (ch, len),
+        None => (char::REPLACEMENT_CHARACTER, len),
+    }
+}
+
+const fn write_padded_metadata(field: &mut [u8], text: &str) {
+    if validate_metadata_str(text.as_bytes(), field.len()).is_err() {
+        panic!(
+            "metadata title or description must be non-empty UTF-8 within its byte limit and contain no control, BiDi, separator, or private-use characters"
+        );
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < field.len() {
+        field[i] = if i < bytes.len() { bytes[i] } else { 0 };
+        i += 1;
+    }
+}
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+
+    // NakHeader is 160 bytes at the 4-byte alignment of its `u32` fields, with `pubkey` at 64 and `signature` at 96.
+    assert!(size_of::<NakHeader>() == 160);
+    assert!(align_of::<NakHeader>() == 4);
+    assert!(offset_of!(NakHeader, magic) == 0);
+    assert!(offset_of!(NakHeader, abi_version) == 4);
+    assert!(offset_of!(NakHeader, flags) == 6);
+    assert!(offset_of!(NakHeader, permissions) == 8);
+    assert!(offset_of!(NakHeader, app_version) == 12);
+    assert!(offset_of!(NakHeader, app_id) == 16);
+    assert!(offset_of!(NakHeader, entry_offset) == 32);
+    assert!(offset_of!(NakHeader, code_size) == 36);
+    assert!(offset_of!(NakHeader, rodata_size) == 40);
+    assert!(offset_of!(NakHeader, data_size) == 44);
+    assert!(offset_of!(NakHeader, bss_size) == 48);
+    assert!(offset_of!(NakHeader, stack_size) == 52);
+    assert!(offset_of!(NakHeader, frame_arena_size) == 56);
+    assert!(offset_of!(NakHeader, heap_size) == 60);
+    assert!(offset_of!(NakHeader, pubkey) == CPU_CACHE_LINE_SIZE);
+    assert!(offset_of!(NakHeader, signature) == SIGNED_HEADER_SIZE);
+
+    // NakManifestSection is the 676 byte ELF metadata section that nak-pack reads unaligned
+    assert!(size_of::<NakManifestSection>() == 676);
+    assert!(align_of::<NakManifestSection>() == 4);
+    assert!(offset_of!(NakManifestSection, app_id) == 0);
+    assert!(offset_of!(NakManifestSection, app_version) == 16);
+    assert!(offset_of!(NakManifestSection, permissions) == 20);
+    assert!(offset_of!(NakManifestSection, stack_size) == 24);
+    assert!(offset_of!(NakManifestSection, frame_arena_size) == 28);
+    assert!(offset_of!(NakManifestSection, heap_size) == 32);
+    assert!(offset_of!(NakManifestSection, title) == 36);
+    assert!(offset_of!(NakManifestSection, description) == 164);
+    assert!(SIGNED_PREFIX_SIZE == 135);
+
+    assert!(ARENA_CODE_OFFSET == SHARED_SECTION_ALIGN);
+    assert!(SHARED_SECTION_ALIGN.is_multiple_of(OS_PAGE_SIZE));
+    assert!(STACK_TOP.is_multiple_of(SHARED_SECTION_ALIGN));
+    assert!(STACK_REGION_OFFSET & 0xFFF == 0);
+    assert!((u32::MAX - STACK_TOP) as usize + 1 == 128 * 1024);
+
+    // SectionLayout. The worst-case header (every cap maxed, worst 16 KB rounding of code and rodata) evaluates
+    // without `u32` overflow, keeps the sections below the stack under `2^27` and clear of the stack region, and
+    // three edge headers keep an unmapped page between .rodata and .data and 64 KB in front of the Frame Arena and heap.
+    const fn has_unmapped_gaps(l: &SectionLayout) -> bool {
+        let rodata_end = l.rodata_offset + align_up(l.rodata_size, OS_PAGE_SIZE);
+        let data_bss_end = l.data_offset + align_up(l.data_bss_size, OS_PAGE_SIZE);
+        let frame_arena_end = l.frame_arena_offset + l.frame_arena_size;
+        l.data_offset >= rodata_end + OS_PAGE_SIZE
+            && l.frame_arena_offset >= data_bss_end + SHARED_SECTION_ALIGN
+            && l.heap_offset >= frame_arena_end + SHARED_SECTION_ALIGN
+            && l.stack_offset >= l.heap_offset + l.heap_size + SHARED_SECTION_ALIGN
+    }
+    let base = NakHeader {
+        magic: NAK_MAGIC,
+        abi_version: ABI_VERSION,
+        flags: 0,
+        permissions: 0,
+        app_version: 0,
+        app_id: [0; 16],
+        entry_offset: 0,
+        code_size: 4,
+        rodata_size: 0,
+        data_size: 0,
+        bss_size: 0,
+        stack_size: OS_PAGE_SIZE,
+        frame_arena_size: OS_PAGE_SIZE,
+        heap_size: OS_PAGE_SIZE,
+        pubkey: [0; 32],
+        signature: [0; 64],
+    };
+    let max_header = NakHeader {
+        rodata_size: MAX_CODE_RODATA_SIZE - 4,
+        data_size: MAX_DATA_BSS_SIZE,
+        stack_size: MAX_STACK_SIZE,
+        frame_arena_size: MAX_FRAME_ARENA_SIZE,
+        heap_size: MAX_HEAP_SIZE,
+        ..base
+    };
+    match SectionLayout::from_header(&max_header) {
+        Ok(l) => {
+            assert!((l.heap_offset as u64) + (l.heap_size as u64) < (1 << 27));
+            assert!(l.heap_offset + MAX_HEAP_SIZE + SHARED_SECTION_ALIGN <= STACK_REGION_OFFSET);
+            assert!(l.stack_offset == STACK_REGION_OFFSET);
+            assert!(has_unmapped_gaps(&l));
+        }
+        Err(_) => panic!("worst-case header must pass validation"),
+    }
+    let no_rodata = NakHeader {
+        data_size: 4,
+        ..base
+    };
+    let rodata_to_64k = NakHeader {
+        rodata_size: 0xC000,
+        data_size: 4,
+        ..base
+    };
+    let no_data_bss = NakHeader {
+        rodata_size: 4,
+        ..base
+    };
+    let edges = [no_rodata, rodata_to_64k, no_data_bss];
+    let mut i = 0;
+    while i < edges.len() {
+        match SectionLayout::from_header(&edges[i]) {
+            Ok(l) => assert!(has_unmapped_gaps(&l)),
+            Err(_) => panic!("every edge header must pass validation"),
+        }
+        i += 1;
+    }
+    match SectionLayout::from_header(&rodata_to_64k) {
+        Ok(l) => assert!((l.rodata_offset + l.rodata_size).is_multiple_of(SHARED_SECTION_ALIGN)),
+        Err(_) => panic!("the edge header must pass validation"),
+    }
+
+    assert!(MAX_IMAGE_SIZE <= u32::MAX as u64);
+    assert!(MAX_SYM_SIZE <= u32::MAX as u64);
+};

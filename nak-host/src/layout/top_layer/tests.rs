@@ -2,10 +2,11 @@ use super::*;
 use crate::layout::tests::{DeterministicFonts, PRIMITIVE_CAPACITY, TestArena, find_element};
 use crate::layout::{GpuPrimitive, NodeRect};
 use crate::scroll::{ScrollStates, VERTICAL};
-use nak_abi::{
+use nak_abi::element::{
     CONTAINER_COL, CURSOR_AUTO, DISABLED_ID, LAYER_SIDE_INLINE_END, PLACEMENT_SHIFT,
-    PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_DIALOG, ROLE_TOOLTIP, UiElement, icon,
+    PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_DIALOG, ROLE_TOOLTIP, UiElement,
 };
+use nak_abi::icon;
 use nak_ui::{Cursor, IntoStyle, Style, Ui, Variant, id, item_id};
 
 const VIEW: ClipRect = ClipRect::from_viewport(0, 0, 400, 300);

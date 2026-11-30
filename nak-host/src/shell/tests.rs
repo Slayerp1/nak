@@ -13,6 +13,7 @@ use crate::data_dir::tests::TempDir;
 use crate::encoded_images::tests::PNG;
 use crate::encoded_images::{DecodedLevels, EncodedId, decode_levels, parse_header};
 use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
+use crate::gpu_primitive::{IMAGE_SLOT_NONE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
 use crate::input_region::HostEnvironment;
 use crate::layout::tests::{
     SCROLLED_LIST, build_image_record, build_list_frame, collect_thumbs, find_anchor,
@@ -46,17 +47,22 @@ use crate::view::tests::{
 };
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
 use decode_threads::DecodeReply;
-use nak_abi::{
-    A11Y_DISABLED, A11Y_TOGGLED, CONTAINER_COL, CONTAINER_ROW, ENV_DARK, EVENT_KEY_DOWN,
-    EVENT_KEY_UP, EVENT_TEXT_COMMITTED, FONT_ELLIPSIS, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN,
-    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE,
-    IMAGE_SLOT_NONE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X,
-    LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, POINTER_ACTION_DOWN,
-    POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, ROLE_BUTTON, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER,
-    ROLE_TOOLTIP, UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WHEEL_UNIT_LINE,
-    WHEEL_UNIT_PIXEL, key,
+use nak_abi::element::{
+    A11Y_DISABLED, A11Y_TOGGLED, CONTAINER_COL, CONTAINER_ROW, FONT_ELLIPSIS, LAYOUT_EXPAND_H,
+    LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE,
+    LEAF_KIND_MASK, ROLE_BUTTON, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_TOOLTIP,
+    UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
 };
+use nak_abi::event::{
+    ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED, POINTER_ACTION_DOWN,
+    POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, WHEEL_UNIT_LINE,
+    WHEEL_UNIT_PIXEL,
+};
+use nak_abi::frame::{
+    FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
+    FRAME_OUTPUT_WANTS_CAPTURE,
+};
+use nak_abi::key;
 use nak_ui::Theme;
 use winit::event::MouseButton;
 use winit::keyboard::NamedKey::{ArrowDown, ArrowUp, End, Home, PageDown, Space};
@@ -4679,7 +4685,8 @@ fn a_paste_past_the_room_of_one_frame_reaches_the_guest_whole_over_several_frame
     let mut shell = open_workspace_guest(&files, "showcase");
     buffers.draw(&mut shell);
     assert!(shell.focus_field(0, NOTES));
-    let budget = (nak_abi::DEFAULT_FRAME_ARENA_SIZE / nak_abi::MAX_HOST_INPUT_DIVISOR) as usize;
+    let budget = (nak_abi::nak_file::DEFAULT_FRAME_ARENA_SIZE
+        / nak_abi::frame::MAX_HOST_INPUT_DIVISOR) as usize;
     let pasted = "αβγ 0123456789\n".repeat(budget / 8);
     assert!(shell.edit_focused_text(|edit| {
         edit.paste(&pasted);
@@ -4699,7 +4706,8 @@ fn a_paste_past_the_room_of_one_frame_reaches_the_guest_whole_over_several_frame
 // the splice cut the rest of the paste away.
 #[test]
 fn every_edit_the_focus_leaves_during_a_long_paste_reaches_the_guest() {
-    let budget = (nak_abi::DEFAULT_FRAME_ARENA_SIZE / nak_abi::MAX_HOST_INPUT_DIVISOR) as usize;
+    let budget = (nak_abi::nak_file::DEFAULT_FRAME_ARENA_SIZE
+        / nak_abi::frame::MAX_HOST_INPUT_DIVISOR) as usize;
     let pasted = "αβγ 0123456789\n".repeat(budget / 8);
     let [first, second] = [0, 1].map(|index| item_id(FIELD_ID_NAME, index));
     let draw_all = |shell: &mut Shell, buffers: &mut FrameBuffers| {
@@ -4748,7 +4756,8 @@ fn every_edit_the_focus_leaves_during_a_long_paste_reaches_the_guest() {
 // silently dropping the Enter the user pressed before focus moved away.
 #[test]
 fn a_departed_field_with_a_chunked_paste_still_delivers_its_enter() {
-    let budget = (nak_abi::DEFAULT_FRAME_ARENA_SIZE / nak_abi::MAX_HOST_INPUT_DIVISOR) as usize;
+    let budget = (nak_abi::nak_file::DEFAULT_FRAME_ARENA_SIZE
+        / nak_abi::frame::MAX_HOST_INPUT_DIVISOR) as usize;
     let pasted = "a".repeat(budget * 3 + budget / 2);
     let first = item_id(FIELD_ID_NAME, 0);
     let text_flags = FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED;
@@ -9072,7 +9081,7 @@ fn open_focused_text_area(
     let mut elements = build_list_page(root_flags, list_flags);
     elements[3] = UiElement {
         id: LIST_FIELD,
-        layout_flags: TEXT_INPUT_LEAF | nak_abi::LAYOUT_TEXT_WRAP,
+        layout_flags: TEXT_INPUT_LEAF | nak_abi::element::LAYOUT_TEXT_WRAP,
         height: LIST_ROW_H,
         text_len: 0,
         ..elements[3]

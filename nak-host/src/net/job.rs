@@ -4,7 +4,7 @@
 use std::mem;
 use std::time::Instant;
 
-use nak_abi::MAX_SYM_SIZE;
+use nak_abi::nak_file::MAX_SYM_SIZE;
 use nak_abi::wire::{
     FLIGHT1_CATALOG_FOLLOWS, FLIGHT1_HAS_ROUTE_PAYLOAD, FLIGHT1_NAK_FOLLOWS,
     FLIGHT1_NAK_UP_TO_DATE, FLIGHT1_NOT_FOUND, FLIGHT1_RETRY_1RTT, Flight1RequestHeader,

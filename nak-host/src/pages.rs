@@ -8,7 +8,8 @@ use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::scale::ZOOM_STEPS;
 use crate::scroll::WheelStep;
 use crate::settings::{CloseLastView, Settings, SettingsAction, SettingsState};
-use nak_abi::{DISABLED_ID, RELEASE_DATE, icon};
+use nak_abi::element::DISABLED_ID;
+use nak_abi::{RELEASE_DATE, icon};
 use nak_ui::{Ext, Style, Tone, Ui, Variant, icon_text, id, item_id, item_index};
 
 pub const ABOUT_SCHEME: &str = "about:";
@@ -768,7 +769,7 @@ mod tests {
     use crate::layout::{ClipRect, NodeRect};
     use crate::settings::tests::read_temp_settings;
     use crate::settings::{CrashReports, Settings};
-    use nak_abi::{
+    use nak_abi::element::{
         CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY,
         CURSOR_NOT_ALLOWED, DISABLED_ID, LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED, UiElement,
     };

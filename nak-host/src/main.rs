@@ -4,6 +4,7 @@ pub mod data_dir;
 pub mod encoded_images;
 pub mod frame_log;
 pub mod glyphs;
+pub mod gpu_primitive;
 pub mod input_region;
 pub mod layout;
 pub mod net;
@@ -38,7 +39,8 @@ use std::sync::mpsc;
 use std::thread;
 
 use ash::vk;
-use nak_abi::{DEFAULT_SCALE_PERMILLE, RELEASE_DATE};
+use nak_abi::RELEASE_DATE;
+use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 use winit::event_loop::EventLoop;
 
 use crate::data_dir::{CRASHES_DIR_NAME, DATA_DIR_VARIABLE, find_data_dir};

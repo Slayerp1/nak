@@ -1,6 +1,6 @@
 use quinn_proto::{Dir, Side, StreamId};
 
-use nak_abi::MAX_IMAGE_SIZE;
+use nak_abi::nak_file::MAX_IMAGE_SIZE;
 
 use super::*;
 

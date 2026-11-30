@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
-use nak_abi::{ENV_DARK, ENV_HIGH_CONTRAST, ENV_REDUCED_MOTION};
+use nak_abi::event::{ENV_DARK, ENV_HIGH_CONTRAST, ENV_REDUCED_MOTION};
 
 use super::dbus::{self, ERROR, METHOD_RETURN, SIGNAL};
 

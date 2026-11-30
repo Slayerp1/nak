@@ -12,7 +12,7 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::sandbox::NakVerifyError;
 use job::JobKind;
-use nak_abi::MAX_IMAGE_SIZE;
+use nak_abi::nak_file::MAX_IMAGE_SIZE;
 use net_loop::{Command, NetLoop};
 
 pub use address::{RemoteAddress, is_nak_address};

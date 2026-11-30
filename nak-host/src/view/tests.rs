@@ -12,6 +12,7 @@ use crate::data_dir::tests::TempDir;
 use crate::encoded_images::tests::{PNG, encode_png};
 use crate::encoded_images::{BrokenImage, EncodedId, EncodedPicture, IMAGE_CLOCK, parse_header};
 use crate::glyphs::HostFonts;
+use crate::gpu_primitive::{PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
 use crate::layout::tests::{
     SCROLLED_LIST, TestArena, VIRTUAL_BOX, VIRTUAL_PAGE, VirtualGuest, build_list_frame,
     capture_host_frame, find_anchor, find_element, find_last_row_gap,
@@ -31,11 +32,12 @@ use crate::sandbox::test_support::{
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use crate::scroll::{Scrollbar, VERTICAL};
-use nak_abi::{
-    ARENA_CODE_OFFSET, CONTAINER_COL, CONTAINER_ROW, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD,
-    LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
-    LEAF_KIND_MASK, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, UiElement,
+use nak_abi::element::{
+    CONTAINER_COL, CONTAINER_ROW, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
+    LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, UiElement,
 };
+use nak_abi::frame::{FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD};
+use nak_abi::nak_file::ARENA_CODE_OFFSET;
 use nak_ui::{Style, Variant, item_id, item_index};
 use winit::event::Ime;
 
@@ -113,7 +115,7 @@ const SLOT_BITS: u32 = 0x00FF_FFFF;
 
 /// An event of the input region of the last frame of a guest with the text it points at, as a test reads it back.
 pub(crate) struct SentEvent {
-    pub(crate) event: nak_abi::InputEvent,
+    pub(crate) event: nak_abi::event::InputEvent,
     pub(crate) text: String,
 }
 
@@ -214,7 +216,8 @@ impl View {
     pub(crate) fn read_guest_splice(&self) -> Option<SentSplice> {
         let arena = self.get_guest_instance().view();
         let context = arena.read_frame_context();
-        let splice_flags = nak_abi::FRAME_INPUT_TEXT_EDITED | nak_abi::FRAME_INPUT_TEXT_SUBMITTED;
+        let splice_flags =
+            nak_abi::frame::FRAME_INPUT_TEXT_EDITED | nak_abi::frame::FRAME_INPUT_TEXT_SUBMITTED;
         if context.input_flags & splice_flags == 0 {
             return None;
         }
@@ -233,12 +236,12 @@ impl View {
     pub(crate) fn read_guest_events(&self) -> Vec<SentEvent> {
         let arena = self.get_guest_instance().view();
         let context = arena.read_frame_context();
-        let len = context.events_count * size_of::<nak_abi::InputEvent>() as u32;
+        let len = context.events_count * size_of::<nak_abi::event::InputEvent>() as u32;
         let bytes = arena
             .slice(context.events_offset, len, 0)
             .unwrap_or_default();
-        let (chunks, _) = bytes.as_chunks::<{ size_of::<nak_abi::InputEvent>() }>();
-        let events: Vec<nak_abi::InputEvent> = chunks
+        let (chunks, _) = bytes.as_chunks::<{ size_of::<nak_abi::event::InputEvent>() }>();
+        let events: Vec<nak_abi::event::InputEvent> = chunks
             .iter()
             .map(|chunk| bytemuck::pod_read_unaligned(chunk))
             .collect();
@@ -1696,7 +1699,7 @@ fn the_focus_scrolls_a_list_and_its_page_until_the_element_is_in_sight() {
     };
     let button = UiElement {
         id: LIST_BUTTON,
-        role: nak_abi::ROLE_BUTTON,
+        role: nak_abi::element::ROLE_BUTTON,
         ..cell(100)
     };
     elements.splice(row + 1..row + 1, [cell(800), button]);
@@ -2027,7 +2030,7 @@ fn a_screenshot_decodes_a_picture_that_a_broken_body_brings_into_the_page() {
     let slots: Vec<_> = (drawn.iter())
         .map(|primitive| primitive.kind_and_offset & 0x00FF_FFFF)
         .collect();
-    assert!(slots.len() == 1 && slots[0] != nak_abi::IMAGE_SLOT_NONE & 0x00FF_FFFF);
+    assert!(slots.len() == 1 && slots[0] != crate::gpu_primitive::IMAGE_SLOT_NONE & 0x00FF_FFFF);
     assert_eq!(view.get_guest().unwrap().broken_images(), 1);
 }
 
@@ -2188,7 +2191,10 @@ fn the_frame_after_a_press_draws_the_viewer_from_the_image_of_its_thumbnail_unti
     assert_eq!(frames.find_slot(&view, VIEWER), thumbnail_slot);
     frames.settle(&mut view);
     let viewer_slot = frames.find_slot(&view, VIEWER);
-    assert!(viewer_slot != thumbnail_slot && viewer_slot != nak_abi::IMAGE_SLOT_NONE & SLOT_BITS);
+    assert!(
+        viewer_slot != thumbnail_slot
+            && viewer_slot != crate::gpu_primitive::IMAGE_SLOT_NONE & SLOT_BITS
+    );
 }
 
 // Catches a job adopted while its View hides that keeps the levels its Pass 0 decoded, which stay counted while the View

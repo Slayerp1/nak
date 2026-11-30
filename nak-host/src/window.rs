@@ -28,7 +28,7 @@ use crate::renderer::{
 use crate::scale::{MAX_SCALE_PERMILLE, MIN_SCALE_PERMILLE, to_device_px};
 use crate::shell::{BAR_HEIGHT, ImeFocus, MIN_RENDER_DEADLINE, Shell, VIEW_BAKE_BUDGET};
 use crate::view::calculate_elapsed_us;
-use nak_abi::DEFAULT_SCALE_PERMILLE;
+use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 
 const INITIAL_SIZE: LogicalSize<u32> = LogicalSize::new(1280, 800);
 const TRANSITION_FRAMES: u64 = 3;

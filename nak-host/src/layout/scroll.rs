@@ -9,6 +9,7 @@ use super::{
     is_baseline_row, is_fit_content_box, is_hover_layer, is_overlay, is_pixels, is_sticky,
     is_top_layer, measure_unwrapped_text, read_border_sides, read_size_bounds,
 };
+use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_BOX};
 use crate::scale::{to_device_px, to_device_size};
 
 use crate::scroll::{
@@ -16,12 +17,11 @@ use crate::scroll::{
     SCROLLBAR_THUMB_PX, ScrollStates, ScrollThumb, Scrollbar, THUMB_HOT_FILL, THUMB_REST_FILL,
     VERTICAL, calculate_scroll_thumb,
 };
-use nak_abi::{
+use nak_abi::element::{
     BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_ROW,
-    DISABLED_ID, EXT_VIRTUAL_LIST, GpuPrimitive, LAYOUT_EXPAND_H, LAYOUT_HIDE_SCROLLBAR,
-    LAYOUT_HOST_VIRTUAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM,
-    LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, MAIN_ALIGN_MASK, PRIM_KIND_BOX, UiElement,
-    count_ext_words_before,
+    DISABLED_ID, EXT_VIRTUAL_LIST, LAYOUT_EXPAND_H, LAYOUT_HIDE_SCROLLBAR, LAYOUT_HOST_VIRTUAL,
+    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
+    LAYOUT_WIDTH_PERMILLE, MAIN_ALIGN_MASK, UiElement, count_ext_words_before,
 };
 
 /// The `parent` that makes `close_scroll_containers` close every open container, the root included.

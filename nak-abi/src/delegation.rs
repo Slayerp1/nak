@@ -703,5 +703,10 @@ fn parse_san(element: DerElement<'_>) -> Result<DelegationSan<'_>, DelegationErr
     }
 }
 
+const _: () = {
+    assert!(MAX_DELEGATION_CERT_LEN <= u16::MAX as usize);
+    assert!(DELEGATION_ISSUER_CN.len() == 0x11);
+};
+
 #[cfg(test)]
 mod tests;

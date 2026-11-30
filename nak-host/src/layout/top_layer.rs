@@ -13,7 +13,7 @@ use std::ops::Range;
 use crate::layout::anchor::find_subtree_end;
 use crate::scale::to_device_size;
 use crate::scroll::{HORIZONTAL, VERTICAL};
-use nak_abi::{
+use nak_abi::element::{
     A11Y_MODAL, A11Y_TIP_WHEN_CUT, DISABLED_ID, FONT_ELLIPSIS, LAYER_ALIGN_CENTER, LAYER_ALIGN_END,
     LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_SIDE_BLOCK_END, LAYER_SIDE_INLINE_END,
     LAYER_SIDE_INLINE_START, LAYER_SIDE_MASK, LAYOUT_EXPAND_W, LAYOUT_TEXT_WRAP,

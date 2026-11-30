@@ -21,7 +21,7 @@ use super::os::{self, native_code};
 use super::{CRASH_DIR, GuestFault, MmuSandbox, SandboxTrap, TOTAL_RESERVE_BYTES, VerifiedNak};
 use crate::data_dir::{CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX};
 use crate::os::files::{restrict_dir_to_owner, restrict_file_to_owner};
-use nak_abi::{ARENA_CODE_OFFSET, OS_PAGE_SIZE};
+use nak_abi::nak_file::{ARENA_CODE_OFFSET, OS_PAGE_SIZE};
 use x86_64::{Encoder, GuestRegister, HostRegister, PINNED_COUNT};
 
 mod x86_64;
@@ -1122,7 +1122,8 @@ mod tests {
     use crate::sandbox::interpreter::{A0, EBREAK, ECALL, OP_SYSTEM, RA, SP, UNIMP};
     use crate::sandbox::test_support::*;
     use crate::sandbox::{NakInstance, verify_nak};
-    use nak_abi::{FrameContext, SectionLayout};
+    use nak_abi::frame::FrameContext;
+    use nak_abi::nak_file::SectionLayout;
     use nak_ui::id;
 
     const FIXED_SEEDS: u64 = 300;

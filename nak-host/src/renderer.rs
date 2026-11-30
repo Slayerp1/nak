@@ -18,6 +18,7 @@ use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use winit::window::Window;
 
 use crate::glyphs::GLYPH_PAGES_BYTES;
+use crate::gpu_primitive::GpuPrimitive;
 use crate::os::startup::StartupTimer;
 use crate::view::calculate_elapsed_us;
 pub use gpu_images::{
@@ -26,7 +27,7 @@ pub use gpu_images::{
 };
 use gpu_images::{ImageStore, open_staging_slot};
 pub(crate) use gpu_images::{MAX_STALLED_FRAMES, StagedStrips};
-use nak_abi::GpuPrimitive;
+
 use nak_ui::Theme;
 #[cfg(test)]
 pub(crate) use offscreen::test_support::read_validation_message_count;

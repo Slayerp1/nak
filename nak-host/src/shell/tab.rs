@@ -319,7 +319,7 @@ fn split_y(rect: ClipRect, y: i32) -> [ClipRect; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nak_abi::DEFAULT_SCALE_PERMILLE;
+    use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 
     // Catches panes that overlap, leave a gap or spill past the body below the 36 px bar for any count of Views and any layout of three, and a divider that runs over a pane, stops short of a pane edge or meets the other in a cross outside the grid.
     #[test]

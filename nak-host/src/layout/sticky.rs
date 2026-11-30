@@ -2,7 +2,7 @@ use super::{
     HOST_HIDDEN, LayoutSolver, MAX_PX, is_hover_layer, is_overlay, is_sticky, is_top_layer,
 };
 use crate::scroll::{HORIZONTAL, SCROLL_AXIS_BITS, VERTICAL};
-use nak_abi::{
+use nak_abi::element::{
     ANCHOR_BLOCK_END, ANCHOR_INLINE_END, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y,
     UiElement,
 };

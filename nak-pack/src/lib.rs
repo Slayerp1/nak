@@ -9,16 +9,16 @@ use bytemuck::{Pod, Zeroable};
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 
+use nak_abi::ABI_VERSION;
 use nak_abi::delegation::{
     DelegationError, DelegationParams, DelegationSan, MAX_DELEGATION_CERT_LEN,
     MAX_DELEGATION_TBS_LEN, encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert,
 };
-use nak_abi::{
-    ABI_VERSION, ARENA_CODE_OFFSET, HeaderError, MAX_DESCRIPTION_SIZE, MAX_TITLE_SIZE,
-    MetadataTextError, NAK_MAGIC, NakHeader, NakManifestSection, OS_PAGE_SIZE, SIG_DOMAIN,
-    SIGNED_HEADER_SIZE, SYM_NAME_BYTE_RANGE, SYM_TAG_PREFIX, SYM_TAG_SIZE, SectionLayout,
-    TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, parse_nak_envelope, read_padded_metadata,
-    validate_metadata_str,
+use nak_abi::nak_file::{
+    ARENA_CODE_OFFSET, HeaderError, MAX_DESCRIPTION_SIZE, MAX_TITLE_SIZE, MetadataTextError,
+    NAK_MAGIC, NakHeader, NakManifestSection, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
+    SYM_NAME_BYTE_RANGE, SYM_TAG_PREFIX, SYM_TAG_SIZE, SectionLayout, TLV_TAG_DESCRIPTION,
+    TLV_TAG_TITLE, parse_nak_envelope, read_padded_metadata, validate_metadata_str,
 };
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
@@ -530,7 +530,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
-    use nak_abi::{MAX_HEAP_SIZE, TLV_HEADER_SIZE};
+    use nak_abi::nak_file::{MAX_HEAP_SIZE, TLV_HEADER_SIZE};
 
     const TEST_KEY: [u8; 32] = [0x15; 32];
     const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");

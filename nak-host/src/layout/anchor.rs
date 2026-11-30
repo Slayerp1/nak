@@ -1,6 +1,6 @@
 use super::{FocusedField, HOST_HIDDEN, LayoutSolver, PlaceKey, ScrollContainer, clamp_to_i32};
 use crate::scroll::{ScrollStates, VERTICAL};
-use nak_abi::{DISABLED_ID, LAYOUT_SCROLL_Y, PLACEMENT_MASK, UiElement};
+use nak_abi::element::{DISABLED_ID, LAYOUT_SCROLL_Y, PLACEMENT_MASK, UiElement};
 
 /// The element a scroll container keeps in place on y when its content changes above it, chosen as CSS Scroll Anchoring
 /// chooses it, with its id, its index in the frame it was chosen in and its y in the content, its distance from the top of

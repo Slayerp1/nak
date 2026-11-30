@@ -9,11 +9,11 @@ use std::path::Path;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
-use nak_abi::wire::{MAX_CATALOG_SIZE, is_valid_slug};
-use nak_abi::{
+use nak_abi::nak_file::{
     MAX_IMAGE_SIZE, MAX_SYM_SIZE, NAK_FILE_SUFFIX, NakHeader, SYM_FILE_SUFFIX, parse_nak_envelope,
     strip_sym_tag,
 };
+use nak_abi::wire::{MAX_CATALOG_SIZE, is_valid_slug};
 use nak_transport::verify_signed_manifest;
 
 const ROOT_STEM: &str = "index";

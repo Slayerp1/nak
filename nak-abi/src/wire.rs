@@ -3,7 +3,7 @@
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::{
+use crate::nak_file::{
     EnvelopeError, HeaderError, MAX_IMAGE_SIZE, NakHeader, PAYLOAD_HASH_SIZE, SectionLayout,
     TlvMetadata, parse_trailing_tlv, validate_metadata_str,
 };
@@ -899,6 +899,49 @@ fn read_u16(bytes: &[u8], at: usize) -> u16 {
 fn read_u32(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+
+    // Verify wire sizes, field offsets, zero padding, and cap bounds for nak/1 and TCP mux headers (little endian)
+    assert!(size_of::<RequestHeader>() == 16 && align_of::<RequestHeader>() == 4);
+    assert!(offset_of!(RequestHeader, wire_version) == 0);
+    assert!(offset_of!(RequestHeader, wire_op) == 1);
+    assert!(offset_of!(RequestHeader, flags) == 2);
+    assert!(offset_of!(RequestHeader, content_type) == 4);
+    assert!(offset_of!(RequestHeader, slug_len) == 6);
+    assert!(offset_of!(RequestHeader, path_len) == 8);
+    assert!(offset_of!(RequestHeader, meta_len) == 10);
+    assert!(offset_of!(RequestHeader, body_len) == 12);
+    assert!(size_of::<ResponseHeader>() == 12 && align_of::<ResponseHeader>() == 4);
+    assert!(offset_of!(ResponseHeader, outcome) == 0);
+    assert!(offset_of!(ResponseHeader, reserved) == 1);
+    assert!(offset_of!(ResponseHeader, content_type) == 2);
+    assert!(offset_of!(ResponseHeader, code) == 4);
+    assert!(offset_of!(ResponseHeader, body_len_hint) == 8);
+    assert!(size_of::<Flight1RequestHeader>() == 40 && align_of::<Flight1RequestHeader>() == 2);
+    assert!(offset_of!(Flight1RequestHeader, wire_version) == 0);
+    assert!(offset_of!(Flight1RequestHeader, wire_op) == 1);
+    assert!(offset_of!(Flight1RequestHeader, flags) == 2);
+    assert!(offset_of!(Flight1RequestHeader, path_len) == 4);
+    assert!(offset_of!(Flight1RequestHeader, reserved) == 6);
+    assert!(offset_of!(Flight1RequestHeader, cached_nak_sha256) == 8);
+    assert!(size_of::<Flight1ResponseHeader>() == 8 && align_of::<Flight1ResponseHeader>() == 4);
+    assert!(offset_of!(Flight1ResponseHeader, status) == 0);
+    assert!(offset_of!(Flight1ResponseHeader, flags) == 1);
+    assert!(offset_of!(Flight1ResponseHeader, slug_len) == 2);
+    assert!(offset_of!(Flight1ResponseHeader, nak_len) == 4);
+    assert!(size_of::<MuxFrameHeader>() == 8 && align_of::<MuxFrameHeader>() == 4);
+    assert!(offset_of!(MuxFrameHeader, stream_id) == 0);
+    assert!(offset_of!(MuxFrameHeader, kind_and_len) == 4);
+    assert!(MAX_REQUEST_HEADERS_BYTES == 8272 && MAX_RESPONSE_HEADERS_BYTES == 72);
+    assert!(MAX_ROUTE_LEN <= u16::MAX as usize);
+    assert!(MAX_UPSTREAM_META_LEN <= u16::MAX as usize);
+    assert!(MUX_MAX_RESP_STREAM_CREDIT <= MUX_MAX_FIELD);
+    assert!(MUX_MAX_DATA_PAYLOAD <= MUX_MAX_FIELD);
+    assert!(MUX_INITIAL_REQ_STREAM_CREDIT >= MAX_REQUEST_HEADERS_BYTES);
+    assert!(MAX_CATALOG_SIZE <= u32::MAX as usize);
+};
 
 #[cfg(test)]
 mod tests;

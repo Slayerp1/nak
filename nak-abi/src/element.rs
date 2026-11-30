@@ -1,6 +1,11 @@
+//! The `UiElement` nodes of a frame, their layout and font fields and their ext records.
+
 use core::hint::cold_path;
 
-use crate::MAX_FRAME_ARENA_SIZE;
+use bytemuck::{Pod, Zeroable};
+
+use crate::CPU_CACHE_LINE_SIZE;
+use crate::nak_file::MAX_FRAME_ARENA_SIZE;
 
 /// The `CONTAINER_*` values are numbered in the order Hosts implement them, so the modes one Host lays out run from 0 to
 /// its highest.
@@ -531,6 +536,11 @@ pub const MAX_EXT_RECORD_WORDS: usize = count_ext_record_words(EXT_MASK_BITS);
 /// Byte length of the leading `u32` current-length header preceding a `LEAF_TEXT_INPUT` buffer.
 pub const TEXT_INPUT_HEADER_SIZE: usize = size_of::<u32>();
 
+/// Sentinel id for a disabled control or container. Passing `DISABLED_ID` to `button`, `icon_button`, `choice`,
+/// `toggle`, `checkbox`, `radio`, `slider`, `disclosure`, or `link` renders it disabled. The Host suppresses hover and
+/// active paints and never reports `DISABLED_ID` in `FrameContext::hover_ids`, `clicked_id`, or `pressed_id`.
+pub const DISABLED_ID: u64 = u64::MAX;
+
 /// Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`) and the extension (`56..64B`).
 pub const UI_ELEMENT_HOT_SIZE: usize = 40;
 
@@ -554,6 +564,68 @@ static EXT_LAYOUT_WORDS: [u8; EXT_LAYOUT_SETS] = {
     }
     words
 };
+
+/// Flat 64-byte UI node emitted by `.nak` guests into the Ephemeral Frame Arena from `FRAME_ELEMENTS_OFFSET`, after the
+/// `FrameContext`.
+///
+/// Its lengths are logical pixels, which the Host converts at `FrameContext::scale_permille` and caps at 65,535 device
+/// pixels, 52,428 logical pixels at 125 %. A width, a height, a border or a shadow that is not 0 stays at least 1 device
+/// pixel.
+///
+/// A C or Zig SDK writes an element as three copies of 28, 28 and 8 bytes, with the pointer of each copy passed
+/// through an empty `asm` that takes and returns it in one register. Clang and Zig at `-O3` on `riscv32` then store
+/// 16 words with no `memset` or `memcpy` call, where a plain `*slot = element` calls `memset`.
+// @PERF `align(8)` keeps every target at the 8-byte alignment of the `u64` id, and Pass 0 loads each element once into the
+// registers of the CPU and stores it from there into a snapshot whose elements each start a cache line. Split into Hot
+// (`0..40B`, Passes 0..3), Cold (`40..56B`, Pass 4) and the extension (`56..64B`, Pass 0, the sizing and placing of
+// Passes 1 to 3, the paints of Pass 4 and the focus walk).
+// @INVARIANT For every element at index `i > 0`, `parent_idx < i` (topological DAG order).
+// The root element (`i == 0`) uses `parent_idx == u32::MAX`.
+#[rustfmt::skip]
+#[repr(C, align(8))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct UiElement {
+    /// Element identity for hit-testing, focus, scroll state, and watches (`0` anonymous, `DISABLED_ID` disabled).
+    pub id            : u64,
+    /// Index of the parent `UiElement` (`< self_idx`), or `0xFFFF_FFFF` on the root element `0`.
+    pub parent_idx    : u32,
+    /// Packed container mode, alignments, placement, scroll, watch, leaf kind, and layout bit flags.
+    pub layout_flags  : u32,
+    /// Guest address of UTF-8 text, `LEAF_TEXT_INPUT` header+buffer, or `LEAF_PIXELS` image bytes (`0` when empty).
+    pub text_offset   : u32,
+    /// Byte length of text or image payload, or buffer capacity in bytes for `LEAF_TEXT_INPUT`.
+    pub text_len      : u32,
+    /// Explicit width in logical pixels (or permille with `LAYOUT_WIDTH_PERMILLE`), `0` for auto sizing.
+    pub width         : u16,
+    /// Explicit height in logical pixels (or permille with `LAYOUT_HEIGHT_PERMILLE`), `0` for auto sizing.
+    pub height        : u16,
+    /// `[top, right, bottom, left]` in LTR (block start, inline end, block end, inline start).
+    pub padding       : [u16; 4],
+    /// Packed font pixel size in bits `0..10` (`0` uses `DEFAULT_FONT_PX`) and `FONT_*` style bits in `10..16`.
+    pub font_size     : u16,
+    /// Spacing in logical pixels between consecutive flow children (and default line gap for wrapping containers).
+    pub gap           : u16,
+    /// Straight-alpha `0xRRGGBBAA` background color (or drop shadow color on `PRIM_KIND_SHADOW`).
+    pub bg_color      : u32,
+    /// Straight-alpha `0xRRGGBBAA` inner border color.
+    pub border_color  : u32,
+    /// Straight-alpha `0xRRGGBBAA` text and icon tint color.
+    pub text_color    : u32,
+    /// Uniform corner radius in logical pixels.
+    pub corner_radius : u16,
+    /// Uniform inner border thickness in logical pixels.
+    pub border_width  : u8,
+    /// Drop shadow blur radius in logical pixels (`0` disables the shadow).
+    pub shadow_blur   : u8,
+    /// 0 names no ext record, and `1..=MAX_EXT_WORDS` names the record that starts at word `ext_idx - 1` of the ext table.
+    pub ext_idx       : u32,
+    /// Semantic accessibility role (`ROLE_NONE..=MAX_ROLE`).
+    pub role          : u8,
+    /// The `DIR_*` direction in bits 0 and 1 and the heading level from `HEADING_LEVEL_SHIFT`.
+    pub dir_and_level : u8,
+    /// Packed accessibility state bitmask (`A11Y_*`, restricted to `A11Y_KNOWN_BITS`).
+    pub a11y_flags    : u16,
+}
 
 /// The words of the ext record that starts with `mask`, the mask word and one block for each component the mask names.
 // @PERF A record with paints only, the most common one, adds its two paint bits and reads no table, because rv32im has
@@ -584,6 +656,8 @@ pub const fn count_ext_words_before(mask: u32, component: u32) -> usize {
 }
 
 const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+
     // The layout components of an ext mask lie side by side, so every set of them has one entry of `EXT_LAYOUT_WORDS`
     assert!(EXT_LAYOUT_COMPONENTS >> EXT_LAYOUT_SHIFT == EXT_LAYOUT_SETS as u32 - 1);
     // The side and the alignment of a top layer take the four bits of the anchors of an overlay
@@ -595,4 +669,75 @@ const _: () = {
     let low_side_bit = LAYER_SIDE_MASK & !(LAYER_SIDE_MASK << 1);
     assert!(LAYER_SIDE_BLOCK_END ^ LAYER_SIDE_BLOCK_START == low_side_bit);
     assert!(LAYER_SIDE_INLINE_END ^ LAYER_SIDE_INLINE_START == low_side_bit);
+
+    // UiElement is one cache line, 8B-aligned, with the Hot and Cold split at 40B and the extension at 56B. The named
+    // fields of layout_flags cover every bit apart from the reserved ones, and no two of them share a bit
+    assert!(size_of::<UiElement>() == CPU_CACHE_LINE_SIZE);
+    assert!(align_of::<UiElement>() == 8);
+    assert!(offset_of!(UiElement, id) == 0);
+    assert!(offset_of!(UiElement, parent_idx) == 8);
+    assert!(offset_of!(UiElement, layout_flags) == 12);
+    assert!(offset_of!(UiElement, text_offset) == 16);
+    assert!(offset_of!(UiElement, text_len) == 20);
+    assert!(offset_of!(UiElement, width) == 24);
+    assert!(offset_of!(UiElement, height) == 26);
+    assert!(offset_of!(UiElement, padding) == 28);
+    assert!(offset_of!(UiElement, font_size) == 36);
+    assert!(offset_of!(UiElement, gap) == 38);
+    assert!(offset_of!(UiElement, bg_color) == UI_ELEMENT_HOT_SIZE);
+    assert!(offset_of!(UiElement, border_color) == 44);
+    assert!(offset_of!(UiElement, text_color) == 48);
+    assert!(offset_of!(UiElement, corner_radius) == 52);
+    assert!(offset_of!(UiElement, border_width) == 54);
+    assert!(offset_of!(UiElement, shadow_blur) == 55);
+    assert!(offset_of!(UiElement, ext_idx) == 56);
+    assert!(offset_of!(UiElement, role) == 60);
+    assert!(offset_of!(UiElement, dir_and_level) == 61);
+    assert!(offset_of!(UiElement, a11y_flags) == 62);
+    let layout_fields = [
+        CONTAINER_MODE_MASK,
+        MAIN_ALIGN_MASK,
+        LAYOUT_SCROLL_Y | LAYOUT_SCROLL_X,
+        CROSS_ALIGN_MASK,
+        PLACEMENT_MASK,
+        LAYOUT_STICK_TO_BOTTOM,
+        LAYOUT_EXPAND_W | LAYOUT_EXPAND_H | LAYOUT_WIDTH_PERMILLE | LAYOUT_HEIGHT_PERMILLE,
+        ANCHOR_INLINE_END | ANCHOR_BLOCK_END | ANCHOR_CENTER_INLINE | ANCHOR_CENTER_BLOCK,
+        WATCH_MASK,
+        LEAF_KIND_MASK,
+        LAYOUT_TEXT_WRAP | LAYOUT_NO_SELECT | LAYOUT_OPTIONAL,
+        LAYOUT_HIDE_SCROLLBAR,
+        LAYOUT_HOST_VIRTUAL,
+        LAYOUT_HOST_SIZED,
+    ];
+    let mut covered = 0u32;
+    let mut i = 0;
+    while i < layout_fields.len() {
+        assert!(covered & layout_fields[i] == 0);
+        covered |= layout_fields[i];
+        i += 1;
+    }
+    assert!(covered == u32::MAX);
+    let font_fields = [
+        FONT_PX_MASK,
+        FONT_BOLD,
+        FONT_ITALIC,
+        FONT_MONO,
+        FONT_UNDERLINE,
+        FONT_STRIKETHROUGH,
+        FONT_ELLIPSIS,
+    ];
+    let mut covered = 0u16;
+    let mut i = 0;
+    while i < font_fields.len() {
+        assert!(covered & font_fields[i] == 0);
+        covered |= font_fields[i];
+        i += 1;
+    }
+    assert!(covered == u16::MAX);
+    assert!(
+        DIR_MASK & HEADING_LEVEL_MASK == 0
+            && (DIR_MASK | HEADING_LEVEL_MASK) & DIR_AND_LEVEL_RESERVED_BITS == 0
+    );
+    assert!(DIR_MASK | HEADING_LEVEL_MASK | DIR_AND_LEVEL_RESERVED_BITS == u8::MAX);
 };

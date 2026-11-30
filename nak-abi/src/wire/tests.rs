@@ -4,8 +4,9 @@ use std::vec;
 use std::vec::Vec;
 
 use super::*;
-use crate::{
-    ABI_VERSION, NAK_MAGIC, OS_PAGE_SIZE, TLV_CRITICAL_BIT, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE,
+use crate::ABI_VERSION;
+use crate::nak_file::{
+    NAK_MAGIC, OS_PAGE_SIZE, TLV_CRITICAL_BIT, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE,
 };
 
 const PEERS: [&str; 2] = ["nak://peer.example", "nak://192.0.2.7:9000"];

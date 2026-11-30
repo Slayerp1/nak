@@ -5,12 +5,12 @@ use std::ops::RangeInclusive;
 use crate::encoded_images::{
     BrokenImage, DecodedLevels, EncodedId, EncodedPicture, count_levels, find_level_within,
 };
+use crate::gpu_primitive::{GpuPrimitive, IMAGE_SLOT_NONE};
 use crate::layout::{LayoutSolver, MarginPicture};
 use crate::renderer::{
     DecodedImage, FRAMES_IN_FLIGHT, FoundImage, ImageKey, ImageNeed, ImageTable,
     MAX_STALLED_FRAMES, StagedStrips,
 };
-use nak_abi::{GpuPrimitive, IMAGE_SLOT_NONE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DecodeRequest {

@@ -16,10 +16,13 @@ use super::interpreter::{
 use super::jit::NativeCode;
 use super::{GuestFault, MmuSandbox, VerifiedNak, verify_nak};
 use crate::layout::TEXT_INPUT_LEAF;
-use nak_abi::{
-    ABI_VERSION, FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
-    FrameContext, LEAF_KIND_MASK, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN,
-    SIGNED_HEADER_SIZE, SectionLayout, UiElement,
+use nak_abi::ABI_VERSION;
+use nak_abi::element::{LEAF_KIND_MASK, UiElement};
+use nak_abi::frame::{
+    FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext,
+};
+use nak_abi::nak_file::{
+    NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SectionLayout,
 };
 
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];

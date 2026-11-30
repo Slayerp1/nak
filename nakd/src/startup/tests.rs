@@ -1,8 +1,8 @@
 use std::net::IpAddr;
 use std::path::PathBuf;
 
-use nak_abi::NakHeader;
 use nak_abi::delegation::{DelegationSan, parse_delegation_cert};
+use nak_abi::nak_file::NakHeader;
 use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex};
 
 use super::*;

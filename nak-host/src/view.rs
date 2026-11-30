@@ -15,6 +15,7 @@ use crate::encoded_images::{
     BrokenImage, DecodedLevels, EncodedId, EncodedImages, EncodedSource, decode_levels,
 };
 use crate::glyphs::{HostFonts, TextMetrics};
+use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::{
     HostEnvironment, InputQueue, calculate_max_inserted, write_input_region,
 };
@@ -38,12 +39,12 @@ use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};
 use crate::text_edit::{TextEdit, TextUnit};
 use crate::tooltip::TipState;
 use image_decodes::{DecodeRequest, ImageDecodes};
-use nak_abi::{
+use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN,
     FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
-    FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, GpuPrimitive, MAX_IMAGE_SIZE, NAK_FILE_SUFFIX,
-    NakHeader, TextSplice, WatchEntry,
+    FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, TextSplice, WatchEntry,
 };
+use nak_abi::nak_file::{MAX_IMAGE_SIZE, NAK_FILE_SUFFIX, NakHeader};
 use nak_ui::{TextSpliceInput, Tone};
 
 pub(crate) mod image_decodes;

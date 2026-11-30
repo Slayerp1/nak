@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use std::{iter, mem, slice};
 
 use ash::{Device, Instance, vk};
-use nak_abi::{GpuPrimitive, IMAGE_SLOT_NONE, MAX_FRAME_ARENA_SIZE, PRIM_KIND_IMAGE};
+use nak_abi::nak_file::MAX_FRAME_ARENA_SIZE;
 
 use super::offscreen::choose_image_memory_type;
 use super::vulkan_setup::{
@@ -19,6 +19,7 @@ use crate::encoded_images::{
     DecodedLevels, EncodedId, IMAGE_CLOCK, MAX_UNSEEN_ENTRIES, calculate_chain_bytes,
     calculate_level_bytes, calculate_level_size, count_levels,
 };
+use crate::gpu_primitive::{GpuPrimitive, IMAGE_SLOT_NONE, PRIM_KIND_IMAGE};
 use crate::shell::MAX_VIEWS;
 
 pub const NEW_IMAGES_PER_FRAME: u32 = 256;
@@ -2054,7 +2055,7 @@ mod tests {
     use std::sync::{Arc, LazyLock};
 
     use super::*;
-    use nak_abi::{PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_SHADOW};
+    use crate::gpu_primitive::{PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_SHADOW};
 
     const KEY: ImageKey = raw_key(64);
     const PICTURE: DecodedImage = DecodedImage {

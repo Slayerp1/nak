@@ -7,7 +7,7 @@
 use core::hint::cold_path;
 
 use super::{GuestFault, MmuSandbox, RETURN_SENTINEL_PC, SandboxTrap, VerifiedNak};
-use nak_abi::ARENA_CODE_OFFSET;
+use nak_abi::nak_file::ARENA_CODE_OFFSET;
 
 pub(super) const RA: usize = 1;
 pub(super) const SP: usize = 2;

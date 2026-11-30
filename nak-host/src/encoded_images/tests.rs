@@ -7,7 +7,7 @@ use miniz_oxide::deflate::compress_to_vec_zlib;
 use super::*;
 use crate::layout::tests::{TestArena, build_column_root, build_encoded_picture};
 use crate::layout::{LayoutError, LayoutSolver};
-use nak_abi::UiElement;
+use nak_abi::element::UiElement;
 
 pub(crate) const PNG: &[u8] = include_bytes!("../../test-images/pattern.png");
 const JPEG: &[u8] = include_bytes!("../../test-images/pattern.jpg");

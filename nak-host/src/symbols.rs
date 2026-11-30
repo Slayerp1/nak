@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::Path;
 use std::str;
 
-use nak_abi::{MAX_SYM_SIZE, SYM_FILE_SUFFIX, SYM_NAME_BYTE_RANGE, strip_sym_tag};
+use nak_abi::nak_file::{MAX_SYM_SIZE, SYM_FILE_SUFFIX, SYM_NAME_BYTE_RANGE, strip_sym_tag};
 
 const MAX_SHOWN_NAME_BYTES: usize = 256;
 const CUT_NAME_MARK: &str = "...";
@@ -84,7 +84,7 @@ fn parse_symbol_line(line: &str) -> Option<SymbolLine<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nak_abi::{SYM_TAG_PREFIX, SYM_TAG_SIZE};
+    use nak_abi::nak_file::{SYM_TAG_PREFIX, SYM_TAG_SIZE};
 
     const SIGNATURE: [u8; 64] = [0xA5; 64];
     const PC: u32 = 0x1010;

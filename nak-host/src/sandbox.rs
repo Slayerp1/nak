@@ -18,10 +18,12 @@ use sha2::{Digest, Sha256};
 use crate::layout::CacheAlignedElement;
 use crate::scale::resolve_scale_permille;
 use interpreter::Cpu;
-use nak_abi::{
-    EnvelopeError, FRAME_ELEMENTS_OFFSET, FrameContext, HOST_INPUT_ALIGN, MAX_EXT_WORDS,
-    MAX_HOST_INPUT_DIVISOR, NakEnvelope, OS_PAGE_SIZE, SectionLayout, TEXT_INPUT_HEADER_SIZE,
-    UiElement, parse_nak_envelope,
+use nak_abi::element::{MAX_EXT_WORDS, TEXT_INPUT_HEADER_SIZE, UiElement};
+use nak_abi::frame::{
+    FRAME_ELEMENTS_OFFSET, FrameContext, HOST_INPUT_ALIGN, MAX_HOST_INPUT_DIVISOR,
+};
+use nak_abi::nak_file::{
+    EnvelopeError, NakEnvelope, OS_PAGE_SIZE, SectionLayout, parse_nak_envelope,
 };
 use nak_transport::{ManifestCheckError, verify_signed_manifest};
 
@@ -2129,7 +2131,7 @@ mod os {
 
 #[cfg(test)]
 impl<'a> GuestArena<'a> {
-    pub(crate) fn from_slice(bytes: &'a [u8], header: &nak_abi::NakHeader) -> Self {
+    pub(crate) fn from_slice(bytes: &'a [u8], header: &nak_abi::nak_file::NakHeader) -> Self {
         let layout = SectionLayout::from_header(header).expect("valid test header");
         let heap_end = (layout.heap_offset as usize) + (layout.heap_size as usize);
         assert!(
@@ -2185,12 +2187,13 @@ mod tests {
     use super::test_support::*;
     use super::*;
     use crate::encoded_images::EncodedImages;
+    use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_GLYPH_GRAY};
     use crate::layout::tests::{DeterministicFonts, PRIMITIVE_CAPACITY};
     use crate::layout::{ClipRect, LayoutSolver};
     use crate::measure::measure;
-    use nak_abi::{
-        ARENA_CODE_OFFSET, CONTAINER_COL, FRAME_HOVER_IDS, GpuPrimitive, PRIM_KIND_GLYPH_GRAY,
-    };
+    use nak_abi::element::CONTAINER_COL;
+    use nak_abi::frame::FRAME_HOVER_IDS;
+    use nak_abi::nak_file::ARENA_CODE_OFFSET;
 
     const MEASURED_SANDBOXES: u64 = 1_000;
 

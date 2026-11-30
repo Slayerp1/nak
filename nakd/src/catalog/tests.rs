@@ -2,7 +2,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use nak_abi::NakHeader;
+use nak_abi::nak_file::NakHeader;
 use nak_abi::wire::parse_catalog;
 use nak_pack::derive_pubkey;
 

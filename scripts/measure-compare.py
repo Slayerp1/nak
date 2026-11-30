@@ -1,10 +1,12 @@
-"""Compares the measure rows of a filter between a base commit and the working tree.
+"""Compares measure benchmark rows matching a filter between a base commit and the working tree.
 
     python scripts/measure-compare.py <base> <filter>
 
-Builds the base in a temporary worktree with a separate target folder, runs the rows five times on each build,
-alternated, and prints the five medians of each row with their range. Both builds align their code the same way.
-A row of the working tree is slower or faster when the median of its five medians leaves the range of the base.
+Checks out `<base>` in a temporary git worktree with its own target folder and builds both trees with identical
+code alignment. Runs matching rows five times per build in alternating order, flipping which build runs first on
+each round, and prints each row's five medians and range. A working tree row counts as slower or faster when the
+median of its five runs falls outside the base range. Removes the temporary worktree and target folder before
+exiting, including after a failed build (a forced kill can leave them under the system temp directory).
 """
 
 import json
@@ -59,11 +61,11 @@ def read_git(args):
 
 
 def build(tree, env):
-    """Builds the guests and every test binary of `tree` in the measure profile, and returns the binaries.
+    """Builds the guest ELFs and workspace test binaries in `tree` under the `measure` profile.
 
-    The guests keep the target folder of their tree, since the rows read their ELFs from `guests/target`. The test
-    binaries start every function on a line of 64 bytes and every jump target on 32 bytes, so a row moves with the
-    code it runs and stays put when unrelated code shifts.
+    Guest crates build into `tree/guests/target`, where the benchmark rows load their ELFs. Test binaries align
+    functions to 64 bytes and non-fallthrough jump targets to 32 bytes so unrelated layout shifts do not skew
+    timings. Returns `(executable, tree)` pairs for every test binary.
     """
     guest_env = {key: value for key, value in env.items() if key not in ("CARGO_TARGET_DIR", "RUSTFLAGS")}
     run_build(["cargo", "build", "--release", "--offline"], tree / "guests", guest_env)

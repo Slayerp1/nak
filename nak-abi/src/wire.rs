@@ -150,7 +150,8 @@ pub const MUX_KIND_STOP: u8 = 3;
 pub const MUX_KIND_CREDIT: u8 = 4;
 /// TCP mux frame kind (`5`) carrying request or response header bytes before stream data.
 pub const MUX_KIND_HEADERS: u8 = 5;
-/// TCP mux frame kind (`6`) probing TCP connection liveness (`stream_id == 0`).
+/// TCP mux frame kind (`6`) probing TCP connection liveness (`stream_id == 0`). Clients waiting on a slow response or
+/// open stream send `MUX_KIND_PING` before the 60 s idle timeout (every 25 s in `nak`) to keep the connection alive.
 pub const MUX_KIND_PING: u8 = 6;
 /// TCP mux frame kind (`7`) acknowledging a `MUX_KIND_PING` (`stream_id == 0`).
 pub const MUX_KIND_PONG: u8 = 7;

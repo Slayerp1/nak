@@ -1,4 +1,3 @@
-use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -12,9 +11,10 @@ use nak_abi::nak_file::{NakHeader, SYM_TAG_PREFIX, SYM_TAG_SIZE};
 use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{Clock, SystemClock, build_server_tls_config};
 
-use super::test_support::{LocalServer, connect_client, format_link_at, wait_for_result};
+use super::test_support::{
+    LocalServer, connect_client, create_folder, format_link_at, wait_for_result,
+};
 use super::*;
-use crate::data_dir::tests::TempDir;
 use crate::sandbox::test_support::{NOP, TEST_KEY, counted_loop_image, sign_code};
 
 const SECS_PER_DAY: u64 = 86_400;
@@ -331,14 +331,6 @@ fn a_load_after_the_network_thread_ended_fails_at_once_and_a_cancel_does_not_sta
     assert_eq!(ticket, 2);
     assert!(matches!(payload, LoadPayload::Image(Err(LoadError::Io(_)))));
     drop((silent_udp, listener));
-}
-
-fn create_folder(label: &str, files: &[(&str, &[u8])]) -> TempDir {
-    let folder = TempDir::create(&format!("net-{label}"));
-    for (name, bytes) in files {
-        fs::write(folder.path.join(name), bytes).unwrap();
-    }
-    folder
 }
 
 // A bind to port 0 takes the next free UDP port, so a block that Windows reserves for TCP holds every pick in a row. Each

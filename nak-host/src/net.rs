@@ -20,6 +20,8 @@ pub use address::{RemoteAddress, is_nak_address};
 mod address;
 mod connection;
 mod job;
+#[cfg(test)]
+mod measure;
 mod net_loop;
 #[cfg(test)]
 pub(crate) mod test_support;

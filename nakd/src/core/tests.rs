@@ -1564,6 +1564,7 @@ fn build_unary_ok(body: &[u8]) -> Vec<u8> {
 
 mod heap;
 mod hostile;
+mod measure;
 mod memory;
 mod routes;
 mod streams;

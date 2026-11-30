@@ -921,3 +921,6 @@ fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
         Op::InvalidMeta => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_INVALID_ARG)),
     }
 }
+
+#[cfg(any(test, fuzzing))]
+pub(super) mod fuzz;

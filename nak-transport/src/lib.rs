@@ -10,6 +10,9 @@ mod tls_mux;
 mod trust;
 mod udp_io;
 
+#[cfg(any(test, fuzzing))]
+#[doc(hidden)]
+pub mod fuzz;
 #[cfg(test)]
 mod test_support;
 

@@ -1,0 +1,98 @@
+[package]
+name = "nak-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+nak-abi = { path = "../nak-abi" }
+nak-transport = { path = "../nak-transport" }
+nakd = { path = "../nakd" }
+
+[profile.release]
+debug = 1
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "wire_headers"
+path = "fuzz_targets/wire_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_meta_query"
+path = "fuzz_targets/wire_meta_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "catalog"
+path = "fuzz_targets/catalog.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "delegation"
+path = "fuzz_targets/delegation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nak_envelope"
+path = "fuzz_targets/nak_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mux_single"
+path = "fuzz_targets/mux_single.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mux_pair"
+path = "fuzz_targets/mux_pair.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "core_tcp"
+path = "fuzz_targets/core_tcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nakd_parse_request"
+path = "fuzz_targets/nakd_parse_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nakd_response_reader"
+path = "fuzz_targets/nakd_response_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nakd_flags_paths"
+path = "fuzz_targets/nakd_flags_paths.rs"
+test = false
+doc = false
+bench = false

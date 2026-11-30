@@ -1,0 +1,213 @@
+extern crate std;
+
+use std::vec;
+
+use crate::nak_file::{
+    MAX_DESCRIPTION_SIZE, MAX_IMAGE_SIZE, MAX_TITLE_SIZE, NakHeader, SectionLayout,
+    is_forbidden_metadata_char, parse_nak_envelope, parse_trailing_tlv, strip_sym_tag,
+};
+use crate::wire::{
+    Flight1RequestHeader, Flight1ResponseHeader, MAX_CATALOG_PEER_URL_LEN,
+    MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MAX_ROUTE_LEN, MAX_SLUG_LEN,
+    MAX_SQE_META_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, MAX_UPSTREAM_META_LEN,
+    MUX_MAX_FIELD, MuxFrameHeader, REQ_FLAG_0RTT, RequestHeader, ResponseHeader, WIRE_OP_ACTION,
+    WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_QUERY, WIRE_OP_STREAM, decode_percent,
+    is_valid_slug, parse_catalog, split_query_params, validate_flight1_request_header,
+    validate_flight1_response_header, validate_meta_bytes, validate_request_header,
+    validate_response_header, validate_upstream_request_header,
+};
+use crate::{decode_pubkey_hex, encode_pubkey_hex};
+
+pub fn check_wire_headers(data: &[u8]) {
+    if let Some(bytes) = data.first_chunk() {
+        let header = RequestHeader::from_le_bytes(bytes);
+        if validate_upstream_request_header(&header).is_ok() {
+            assert!(header.slug_len == 0 && header.flags == 0);
+            assert!(matches!(
+                header.wire_op,
+                WIRE_OP_QUERY | WIRE_OP_ACTION | WIRE_OP_STREAM
+            ));
+            assert!(usize::from(header.meta_len) <= MAX_UPSTREAM_META_LEN);
+        }
+        if validate_request_header(&header).is_ok() {
+            let head_len = bytes.len()
+                + usize::from(header.slug_len)
+                + usize::from(header.path_len)
+                + usize::from(header.meta_len);
+            assert!(head_len <= MAX_REQUEST_HEADERS_BYTES as usize);
+            assert!(usize::from(header.slug_len) <= MAX_SLUG_LEN);
+            assert!(usize::from(header.meta_len) <= MAX_SQE_META_LEN);
+            assert!(header.body_len <= MAX_SQE_SEND_BYTES_PER_FRAME);
+            if header.flags & REQ_FLAG_0RTT != 0 {
+                assert!(matches!(
+                    header.wire_op,
+                    WIRE_OP_LIST_APPS | WIRE_OP_FETCH_SYM | WIRE_OP_QUERY
+                ));
+            }
+        }
+    }
+    if let Some(bytes) = data.first_chunk() {
+        let header = ResponseHeader::from_le_bytes(bytes);
+        if validate_response_header(&header).is_ok() {
+            assert!(header.body_len_hint == u32::MAX || header.body_len_hint <= MAX_SQE_RECV_LEN);
+            assert_eq!(header.reserved, 0);
+        }
+    }
+    if let Some(bytes) = data.first_chunk() {
+        let header = Flight1RequestHeader::from_le_bytes(bytes);
+        if validate_flight1_request_header(&header).is_ok() {
+            assert!((1..=MAX_ROUTE_LEN).contains(&usize::from(header.path_len)));
+            assert!(
+                bytes.len() + usize::from(header.path_len) <= MAX_REQUEST_HEADERS_BYTES as usize
+            );
+        }
+    }
+    if let Some(bytes) = data.first_chunk() {
+        let header = Flight1ResponseHeader::from_le_bytes(bytes);
+        if validate_flight1_response_header(&header).is_ok() {
+            assert!(u64::from(header.nak_len) <= MAX_IMAGE_SIZE);
+            assert!(
+                bytes.len() + usize::from(header.slug_len) <= MAX_RESPONSE_HEADERS_BYTES as usize
+            );
+        }
+        let frame = MuxFrameHeader::from_le_bytes(bytes);
+        assert_eq!(
+            MuxFrameHeader::new(frame.stream_id, frame.kind(), frame.field()),
+            Some(frame)
+        );
+        assert!(frame.kind() <= 0xF && frame.field() <= MUX_MAX_FIELD);
+    }
+}
+
+pub fn check_meta_and_query(data: &[u8]) {
+    let Some((&mode, rest)) = data.split_first() else {
+        return;
+    };
+    if mode & 1 == 0 {
+        let max_pairs = usize::from(mode >> 1);
+        for is_reserved_refused in [false, true] {
+            let Ok(pairs) = validate_meta_bytes(rest, max_pairs, is_reserved_refused) else {
+                continue;
+            };
+            assert!(pairs <= max_pairs);
+            let mut walk = rest;
+            let mut count = 0;
+            while !walk.is_empty() {
+                let key_len = usize::from(u16::from_le_bytes([walk[0], walk[1]]));
+                let value_len = usize::from(u16::from_le_bytes([walk[2], walk[3]]));
+                let key = &walk[4..4 + key_len];
+                assert!(!key.is_empty());
+                assert!(key.iter().all(|&byte| byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || byte == b'-'));
+                assert!(!is_reserved_refused || !key.starts_with(b"nak-"));
+                walk = &walk[4 + key_len + value_len..];
+                count += 1;
+            }
+            assert_eq!(count, pairs);
+        }
+        return;
+    }
+    let Ok(text) = core::str::from_utf8(rest) else {
+        return;
+    };
+    let mut out = vec![0; text.len()];
+    let decoded = decode_percent(text, &mut out).expect("a buffer as long as the text");
+    assert!(decoded.len() <= text.len());
+    if !text.contains('%') {
+        assert_eq!(decoded, text.as_bytes());
+    }
+    if !text.is_empty() {
+        let mut short = vec![0; text.len() - 1];
+        assert!(decode_percent(text, &mut short).is_none());
+    }
+    for (key, value) in split_query_params(text) {
+        assert!(!key.contains(['&', '=']) && !value.contains('&'));
+        assert!(decode_percent(key, &mut vec![0; key.len()]).is_some());
+        assert!(decode_percent(value, &mut vec![0; value.len()]).is_some());
+    }
+}
+
+pub fn check_catalog(data: &[u8]) {
+    let Ok(view) = parse_catalog(data) else {
+        return;
+    };
+    let app_count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+    let peer_count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    let mut previous: Option<&str> = None;
+    let mut apps = 0;
+    for entry in view.entries() {
+        assert!(is_valid_slug(entry.slug.as_bytes()));
+        assert!(previous.is_none_or(|slug| slug < entry.slug));
+        previous = Some(entry.slug);
+        let image_len = size_of::<NakHeader>() as u64
+            + u64::from(entry.header.code_size)
+            + u64::from(entry.header.rodata_size)
+            + u64::from(entry.header.data_size)
+            + entry.trailing_tlv.len() as u64;
+        assert_eq!(u64::from(entry.image_size()), image_len);
+        assert!(image_len <= MAX_IMAGE_SIZE);
+        apps += 1;
+    }
+    assert_eq!(apps, app_count);
+    let mut peers = 0;
+    for peer in view.peers() {
+        assert!(!peer.is_empty() && peer.len() <= MAX_CATALOG_PEER_URL_LEN);
+        peers += 1;
+    }
+    assert_eq!(peers, peer_count);
+}
+
+pub fn check_envelope(data: &[u8]) {
+    let Some((&mode, rest)) = data.split_first() else {
+        return;
+    };
+    match mode % 4 {
+        0 => {
+            let Ok(envelope) = parse_nak_envelope(rest) else {
+                return;
+            };
+            let len = size_of::<NakHeader>() + envelope.payload.len() + envelope.trailing_tlv.len();
+            assert_eq!(len, rest.len());
+            assert!(rest.len() as u64 <= MAX_IMAGE_SIZE);
+            assert_eq!(envelope.code.len(), envelope.header.code_size as usize);
+            assert!(SectionLayout::from_header(&envelope.header).is_ok());
+        }
+        1 => {
+            if let Ok(metadata) = parse_trailing_tlv(rest) {
+                if let Some(title) = metadata.title {
+                    assert!(title.len() <= MAX_TITLE_SIZE);
+                    assert!(!title.chars().any(is_forbidden_metadata_char));
+                }
+                if let Some(description) = metadata.description {
+                    assert!(description.len() <= MAX_DESCRIPTION_SIZE);
+                }
+            }
+            if let Some(bytes) = rest.get(..size_of::<NakHeader>()) {
+                let _ = SectionLayout::from_header(&bytemuck::pod_read_unaligned(bytes));
+            }
+        }
+        2 => {
+            let signature: [u8; 64] = core::array::from_fn(|index| (index as u8).wrapping_mul(17));
+            if let Some(body) = strip_sym_tag(rest, &signature) {
+                assert!(body.len() < rest.len());
+            }
+            if let Some((signature, table)) = rest.split_first_chunk() {
+                let _ = strip_sym_tag(table, signature);
+            }
+        }
+        _ => {
+            if let Ok(text) = core::str::from_utf8(rest)
+                && let Ok(key) = decode_pubkey_hex(text)
+            {
+                assert_eq!(
+                    &encode_pubkey_hex(&key)[..],
+                    text.to_ascii_lowercase().as_bytes()
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

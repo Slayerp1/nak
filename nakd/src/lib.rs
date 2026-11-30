@@ -26,7 +26,10 @@ mod upstream;
 
 #[cfg(test)]
 mod counting_allocator;
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
+#[doc(hidden)]
+pub mod fuzz;
+#[cfg(any(test, fuzzing))]
 mod test_support;
 
 pub use bytes::Bytes;

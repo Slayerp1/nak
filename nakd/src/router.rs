@@ -728,3 +728,6 @@ fn build_outcome(result: Result<Reply, AppError>, is_0rtt: bool) -> BodyOutcome 
         next: None,
     }
 }
+
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzz;

@@ -1,0 +1,98 @@
+use nak_abi::wire::{MAX_SQE_RECV_LEN, OUTCOME_OK, is_valid_slug};
+
+use super::{BodyStep, MAX_READ_LEN, RESPONSE_SIZE, ResponseReader, parse_upstream};
+
+const MAX_READS: usize = 100_000;
+
+/// A response that arrives in pieces of any size asks for 1 to `MAX_READ_LEN` bytes at each read, ends its body at the
+/// length of its hint, and a capped stream stops past `MAX_SQE_RECV_LEN`.
+pub fn play_upstream_response(data: &[u8]) {
+    let Some((&mode, rest)) = data.split_first() else {
+        return;
+    };
+    let is_stream = mode & 1 != 0;
+    let mut input = rest.iter().copied();
+    let mut reader = ResponseReader::new();
+    let mut head_len = 0;
+    let mut hint = 0;
+    let mut is_capped = true;
+    let mut received: u64 = 0;
+    for _ in 0..MAX_READS {
+        let want = reader.read_len();
+        assert!(want > 0 && want <= MAX_READ_LEN);
+        if !reader.has_head() {
+            let Some(byte) = input.next() else {
+                return;
+            };
+            let len = (usize::from(byte % 12) + 1).min(want);
+            let bytes: Vec<u8> = (0..len).map(|_| input.next().unwrap_or(0)).collect();
+            head_len += len;
+            match reader.take_head(&bytes) {
+                None => assert!(head_len < RESPONSE_SIZE),
+                Some(Err(_)) => return,
+                Some(Ok(header)) => {
+                    hint = header.body_len_hint;
+                    if is_stream && header.outcome == OUTCOME_OK {
+                        reader.lift_cap();
+                        is_capped = false;
+                    }
+                    if reader.is_body_done() {
+                        assert_eq!(hint, 0);
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(byte) = input.next() else {
+            return;
+        };
+        let len = match byte >> 6 {
+            0 => usize::from(byte & 0x3F) + 1,
+            1 => (usize::from(byte & 0x3F) + 1) * 1024,
+            _ => want,
+        }
+        .min(want);
+        match reader.take_body(len) {
+            BodyStep::Chunk { len: taken, is_end } => {
+                assert_eq!(taken, len);
+                received += taken as u64;
+                if hint == u32::MAX {
+                    assert!(!is_end);
+                    assert!(!is_capped || received <= u64::from(MAX_SQE_RECV_LEN));
+                } else {
+                    assert!(received <= u64::from(hint));
+                    assert_eq!(is_end, received == u64::from(hint));
+                }
+                if is_end {
+                    return;
+                }
+            }
+            BodyStep::PastEnd { len: taken } => {
+                assert!(taken < len && hint != u32::MAX);
+                assert_eq!(received + taken as u64, u64::from(hint));
+                return;
+            }
+            BodyStep::PastCap => {
+                assert!(is_capped && hint == u32::MAX);
+                return;
+            }
+        }
+    }
+}
+
+pub(crate) fn check_upstream_flag(text: &str) {
+    let (flag, route) = text.split_once('\n').unwrap_or((text, "/a/b?c"));
+    let Ok(upstream) = parse_upstream(flag) else {
+        return;
+    };
+    assert!(is_valid_slug(upstream.slug.as_bytes()));
+    if let Some(prefix) = &upstream.prefix {
+        let segments = prefix.strip_prefix('/').expect("a prefix starts with /");
+        for segment in segments.split('/') {
+            assert!(!matches!(segment, "" | "." | ".."));
+        }
+        assert!(upstream.matches(prefix));
+    }
+    let _ = upstream.matches(route);
+}

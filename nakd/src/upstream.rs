@@ -449,5 +449,7 @@ fn format_app(slug: &str) -> String {
     }
 }
 
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzz;
 #[cfg(test)]
 mod tests;

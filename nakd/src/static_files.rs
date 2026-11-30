@@ -371,3 +371,6 @@ fn read_full_chunk(file: &mut File, target: usize) -> io::Result<Bytes> {
     buf.truncate(filled);
     Ok(Bytes::from(buf))
 }
+
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzz;

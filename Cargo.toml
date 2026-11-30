@@ -61,6 +61,9 @@ windows-sys = { version = "0.61", default-features = false, features = ["Wdk_Gra
 libc = { version = "0.2", default-features = false }
 x11rb = { version = "0.13", default-features = false }
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 [workspace.lints.clippy]
 large_enum_variant = "allow"
 too_many_arguments = "allow"

@@ -25,6 +25,10 @@ pub mod key;
 pub mod nak_file;
 pub mod wire;
 
+#[cfg(any(test, fuzzing))]
+#[doc(hidden)]
+pub mod fuzz;
+
 /// The oldest `abi_version` in [`nak_file`] (`NakHeader`) that the `nak` client runs.
 pub const MIN_ABI_VERSION: u16 = 2;
 /// The newest `abi_version` in [`nak_file`] (`NakHeader`) that the `nak` client runs and `nak-pack` writes.

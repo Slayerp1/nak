@@ -54,6 +54,9 @@ use exchange::{
 use gates::{Gate, GateStep, PeerGates};
 use upstream_table::{ConnPhase, DialState, Park, UpstreamConn, UpstreamEnd, UpstreamTable};
 
+#[cfg(any(test, fuzzing))]
+pub use exchange::fuzz::check_request_head;
+
 pub(crate) const RESPONSE_CHUNK_SIZE: usize = 64 * 1024;
 const TCP_WRITE_BUDGET: usize = 256 * 1024;
 const MAX_ENDPOINT_REPLIES: usize = 512;

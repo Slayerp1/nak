@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(fuzzing, allow(dead_code))]
 
 use std::env;
 use std::fs;

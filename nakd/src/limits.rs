@@ -1384,7 +1384,8 @@ impl IpCounters {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
+#[cfg_attr(fuzzing, allow(dead_code))]
 impl SharedLimits {
     pub(crate) fn memory_used(&self) -> usize {
         self.memory_used.load(Ordering::SeqCst)
@@ -1464,7 +1465,7 @@ impl SharedLimits {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 #[rustfmt::skip]
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct CounterSnapshot {

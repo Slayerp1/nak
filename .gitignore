@@ -1,6 +1,10 @@
 /target
 /guests/target
 /guests/doom/target
+/fuzz/target
+/fuzz/artifacts
+/fuzz/corpus
+/fuzz/coverage
 **/*.rs.bk
 *.pdb
 *.key

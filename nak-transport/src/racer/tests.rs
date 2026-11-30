@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use super::*;
 
 #[test]
-fn tcp_starts_after_300_ms_or_on_a_quic_failure_and_the_loser_is_aborted() {
+fn tcp_starts_after_300_ms_or_on_a_quic_failure_and_only_a_quic_win_aborts_the_other() {
     let start = Instant::now();
     let mut slow = ConnectRacer::new(start);
     assert_eq!(
@@ -16,7 +16,7 @@ fn tcp_starts_after_300_ms_or_on_a_quic_failure_and_the_loser_is_aborted() {
         Some(RacerAction::StartTcp)
     );
     assert_eq!(slow.poll_timeout(), None);
-    assert_eq!(slow.on_tcp_connected(), Some(RacerAction::AbortQuic));
+    assert_eq!(slow.on_tcp_connected(), None);
     assert_eq!(slow, ConnectRacer::Won(Transport::Tcp));
 
     let mut refused = ConnectRacer::new(start);

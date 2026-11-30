@@ -394,11 +394,6 @@ impl NetLoop {
     fn act_on(&mut self, race: &mut Race, action: Option<RacerAction>, now: Instant) {
         match action {
             Some(RacerAction::StartTcp) => self.start_tcp(race, now),
-            Some(RacerAction::AbortQuic) => {
-                if let Some(conn) = race.quic.take() {
-                    self.retire_conn(conn, now);
-                }
-            }
             Some(RacerAction::AbortTcp) => {
                 if let Some(conn) = race.tcp.take() {
                     self.retire_conn(conn, now);

@@ -11,7 +11,6 @@ pub enum Transport {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RacerAction {
     StartTcp,
-    AbortQuic,
     AbortTcp,
 }
 
@@ -87,15 +86,13 @@ impl ConnectRacer {
         }
     }
 
+    /// A TCP win leaves a QUIC attempt still in its handshake running, so the caller can move the origin onto QUIC
+    /// once that handshake completes.
     pub fn on_tcp_connected(&mut self) -> Option<RacerAction> {
         match *self {
-            Self::WaitingOn(Transport::Tcp) => {
+            Self::WaitingOn(Transport::Tcp) | Self::RacingBoth => {
                 *self = Self::Won(Transport::Tcp);
                 None
-            }
-            Self::RacingBoth => {
-                *self = Self::Won(Transport::Tcp);
-                Some(RacerAction::AbortQuic)
             }
             Self::QuicOnly { .. }
             | Self::WaitingOn(Transport::Quic)

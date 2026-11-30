@@ -135,7 +135,7 @@ impl Job {
                 HeadStep::Body(body) => body,
             };
             let early_body = self.head.split_off(body.head_len);
-            self.body.insert(body).append(&early_body);
+            self.body.insert(body).bytes.extend_from_slice(&early_body);
         }
         let body = self.body.as_mut().expect("body initialized above");
         if body.bytes.len() + rest.len() > body.len {
@@ -143,7 +143,7 @@ impl Job {
                 "response exceeded announced body length".to_owned(),
             ));
         }
-        body.append(rest);
+        body.bytes.extend_from_slice(rest);
         if body.bytes.len() < body.len {
             return JobProgress::Waiting;
         }
@@ -208,19 +208,8 @@ impl Body {
             head_len,
             len,
             slug,
-            bytes: Vec::new(),
+            bytes: Vec::with_capacity(len),
         })
-    }
-
-    /// Grows the buffer with the bytes that arrive, toward twice its capacity and at most to the announced length, so a
-    /// head that announces `20 MiB` holds `0 B` until its body comes.
-    fn append(&mut self, part: &[u8]) {
-        let needed = self.bytes.len() + part.len();
-        if needed > self.bytes.capacity() {
-            let target = needed.max(self.bytes.capacity().saturating_mul(2).min(self.len));
-            self.bytes.reserve_exact(target - self.bytes.len());
-        }
-        self.bytes.extend_from_slice(part);
     }
 }
 

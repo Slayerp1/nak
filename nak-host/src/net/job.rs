@@ -161,6 +161,20 @@ impl Job {
         self.fail(LoadError::Truncated)
     }
 
+    /// A job goes out at most twice. A job whose request is lost before a byte of its reply goes out once more, and a
+    /// job that was not sent keeps its retry.
+    pub(super) fn spend_retry(&mut self) -> bool {
+        if self.sent.is_none() {
+            return true;
+        }
+        if self.first_byte_at.is_some() || self.is_reraced {
+            return false;
+        }
+        self.is_reraced = true;
+        self.sent = None;
+        true
+    }
+
     pub(super) fn into_failure(self, error: &LoadError) -> LoadResult {
         LoadResult {
             ticket: self.ticket,

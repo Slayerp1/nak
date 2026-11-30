@@ -45,6 +45,13 @@ impl AttemptError {
             Self::Connect(reason) | Self::Refused(reason) => LoadError::Connect(reason),
         }
     }
+
+    pub(super) fn into_lost_error(self) -> LoadError {
+        match self {
+            Self::Connect(reason) | Self::Refused(reason) => LoadError::Io(reason),
+            error => error.into_load_error(),
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -93,6 +100,13 @@ impl Conn {
     pub(super) fn is_expired(&self, now_secs: u64) -> bool {
         self.not_after
             .is_some_and(|not_after| now_secs >= not_after)
+    }
+
+    pub(super) fn transport(&self) -> Transport {
+        match &self.link {
+            Link::Quic(_) => Transport::Quic,
+            Link::Tcp(_) => Transport::Tcp,
+        }
     }
 
     pub(super) fn quic_mut(&mut self) -> Option<&mut QuicConn> {

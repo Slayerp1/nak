@@ -12,6 +12,8 @@ use super::*;
 use crate::net::LoadPayload;
 use crate::sandbox::test_support::TEST_KEY;
 
+mod promotion;
+
 const NOW_SECS: u64 = 1_795_737_600;
 const TEST_BUDGET: TurnBudget = TurnBudget {
     tcp_bytes: 4 * 1024,
@@ -143,7 +145,10 @@ fn an_expired_job_abandons_its_stream_before_its_headers_leave() {
     );
     let mut origin = Origin {
         jobs: vec![job],
-        phase: Phase::Live(conn),
+        phase: Phase::Live {
+            main: conn,
+            side: None,
+        },
     };
     let (results, loads) = mpsc::channel();
     origin.expire_jobs(now + LOAD_TIMEOUT, &results, &WakeProxy::default());
@@ -153,7 +158,7 @@ fn an_expired_job_abandons_its_stream_before_its_headers_leave() {
         expired.payload,
         LoadPayload::Image(Err(LoadError::TimedOut))
     ));
-    let Phase::Live(conn) = &mut origin.phase else {
+    let Phase::Live { main: conn, .. } = &mut origin.phase else {
         unreachable!("the phase stays live");
     };
     let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
@@ -368,7 +373,10 @@ fn connect_live(net_loop: &mut NetLoop, address: SocketAddr, jobs: Vec<Job>) -> 
         key,
         Origin {
             jobs,
-            phase: Phase::Live(conn),
+            phase: Phase::Live {
+                main: conn,
+                side: None,
+            },
         },
     );
     token
@@ -378,10 +386,9 @@ fn connect_live(net_loop: &mut NetLoop, address: SocketAddr, jobs: Vec<Job>) -> 
 fn complete_handshakes(net_loop: &mut NetLoop) {
     let mut events = Events::with_capacity(EVENT_CAPACITY);
     for _ in 0..1000 {
-        let is_connected = net_loop
-            .origins
-            .values()
-            .all(|origin| matches!(&origin.phase, Phase::Live(conn) if conn.publisher.is_some()));
+        let is_connected = net_loop.origins.values().all(
+            |origin| matches!(&origin.phase, Phase::Live { main, .. } if main.publisher.is_some()),
+        );
         if is_connected {
             return;
         }

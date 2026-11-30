@@ -262,11 +262,7 @@ impl NetLoop {
                 if let Some(sent) = job.sent {
                     origin.phase.abandon(sent.stream);
                 }
-                if origin.jobs.is_empty()
-                    && let Phase::Live(conn) = &mut origin.phase
-                {
-                    conn.clear_probe();
-                }
+                origin.clear_idle_probe();
                 return;
             }
         }
@@ -579,17 +575,19 @@ impl NetLoop {
             Phase::Resolving => Some(Phase::Resolving),
             Phase::Racing(race) => match self.step_race(key, origin, race, now, now_secs) {
                 RaceStep::Racing(race) => Some(Phase::Racing(race)),
-                RaceStep::Won(conn) => Some(Phase::Live(conn)),
+                RaceStep::Won { main, side } => Some(Phase::Live { main, side }),
                 RaceStep::Lost(race) => self.race_next_address(key, origin, *race, now),
             },
-            Phase::Live(conn) => self.step_live(key, origin, conn, now, now_secs),
+            Phase::Live { main, side } => self.step_live(key, origin, main, side, now, now_secs),
         };
         let Some(phase) = phase else {
             return false;
         };
         origin.phase = phase;
         origin.expire_jobs(now, &self.results, &self.wake);
-        if origin.jobs.is_empty() && !matches!(origin.phase, Phase::Live(_)) {
+        origin.clear_idle_probe();
+        self.retire_idle_tcp_side(origin, now);
+        if origin.jobs.is_empty() && !matches!(origin.phase, Phase::Live { .. }) {
             let phase = mem::replace(&mut origin.phase, Phase::Resolving);
             self.retire_phase(phase, now);
             return false;
@@ -652,17 +650,22 @@ impl NetLoop {
         match race.racer {
             ConnectRacer::Won(transport) => {
                 let winner = race.slot_mut(transport).take();
-                for conn in [race.quic.take(), race.tcp.take()].into_iter().flatten() {
+                let mut side = race.quic.take();
+                if let Some(conn) = race.tcp.take() {
                     self.retire_conn(conn, now);
                 }
-                match winner {
-                    Some(mut conn) => {
-                        origin.forget_sent(other_transport(transport));
-                        origin.send_jobs(&mut conn, false, now, false);
-                        RaceStep::Won(conn)
+                let Some(mut main) = winner else {
+                    if let Some(conn) = side {
+                        self.retire_conn(conn, now);
                     }
-                    None => RaceStep::Lost(race),
+                    return RaceStep::Lost(race);
+                };
+                if let Some(quic) = &mut side {
+                    origin.take_back_sent(quic);
                 }
+                origin.forget_sent(other_transport(transport));
+                origin.send_jobs(&mut main, false, now, false);
+                RaceStep::Won { main, side }
             }
             ConnectRacer::Lost => RaceStep::Lost(race),
             _ => RaceStep::Racing(race),
@@ -703,59 +706,142 @@ impl NetLoop {
         }
     }
 
+    /// Steps the side first, so a TCP side that fails moves its jobs onto `main` before `main` is judged, and two
+    /// connections that fail in one turn race again once.
     fn step_live(
         &mut self,
         key: &OriginKey,
         origin: &mut Origin,
-        mut conn: Conn,
+        mut main: Conn,
+        mut side: Option<Conn>,
         now: Instant,
         now_secs: u64,
     ) -> Option<Phase> {
+        if let Some(quic) = side.take_if(|conn| conn.transport() == Transport::Quic) {
+            side = self.step_quic_side(key, origin, &mut main, quic, now, now_secs);
+        }
+        if let Some(tcp) = side.take_if(|conn| conn.transport() == Transport::Tcp) {
+            side = self.step_tcp_side(origin, tcp, now, now_secs);
+        }
         let mut failure = None;
-        for signal in conn.take_signals(now, now_secs) {
+        for signal in main.take_signals(now, now_secs) {
             match signal {
                 Signal::Failed(error) => {
                     failure = Some(error);
                     break;
                 }
-                signal => origin.deliver(&mut conn, signal, now, &self.results, &self.wake),
+                signal => origin.deliver(&mut main, signal, now, &self.results, &self.wake),
             }
         }
-        if origin.jobs.is_empty() {
-            conn.clear_probe();
+        if !origin.has_jobs_on(main.transport()) {
+            main.clear_probe();
         }
         let lost = match failure {
-            Some(AttemptError::Connect(reason) | AttemptError::Refused(reason)) => {
-                Some(LoadError::Io(reason))
-            }
-            Some(error) => Some(error.into_load_error()),
-            None if conn.has_lost_server(now) => Some(LoadError::Io(
+            Some(error) => Some(error.into_lost_error()),
+            None if main.has_lost_server(now) => Some(LoadError::Io(
                 "server stopped responding on connection".to_owned(),
             )),
             None => None,
         };
         let Some(error) = lost else {
-            if conn.is_expired(now_secs) {
-                if origin.jobs.iter().any(|job| job.sent.is_some()) {
-                    return Some(Phase::Live(conn));
-                }
-                self.retire_conn(conn, now);
-                if origin.jobs.is_empty() {
+            return self.keep_live(key, origin, main, side, now, now_secs);
+        };
+        self.retire_conn(main, now);
+        if let Some(tcp) = side.take_if(|conn| conn.transport() == Transport::Tcp) {
+            origin.keep_jobs_sent_on(Transport::Quic, &error, &self.results, &self.wake);
+            return self.keep_live(key, origin, tcp, None, now, now_secs);
+        }
+        if let Some(quic) = side {
+            self.retire_conn(quic, now);
+        }
+        origin.keep_jobs_to_race_again(&error, &self.results, &self.wake);
+        self.race_again(key, origin, now)
+    }
+
+    /// Swaps a QUIC side whose handshake completes with a TCP `main` of the same publisher. Every failure of the side
+    /// retires it without an error, since TCP already checked the delegation and anyone on the path can forge the
+    /// close of an Initial.
+    fn step_quic_side(
+        &mut self,
+        key: &OriginKey,
+        origin: &mut Origin,
+        main: &mut Conn,
+        mut side: Conn,
+        now: Instant,
+        now_secs: u64,
+    ) -> Option<Conn> {
+        if side.started + HANDSHAKE_TIMEOUT <= now {
+            self.retire_conn(side, now);
+            return None;
+        }
+        let mut connected = None;
+        for signal in side.take_signals(now, now_secs) {
+            match signal {
+                Signal::Connected { not_after } => connected = Some(not_after),
+                Signal::Failed(_) => {
+                    self.retire_conn(side, now);
                     return None;
                 }
-                return match self.start_lookup(key, now) {
-                    Ok(phase) => Some(phase),
-                    Err(error) => {
-                        origin.fail_jobs(&error, &self.results, &self.wake);
-                        None
-                    }
-                };
+                Signal::Bytes { .. } | Signal::End { .. } | Signal::Reset { .. } => {}
             }
-            origin.send_jobs(&mut conn, false, now, true);
-            return Some(Phase::Live(conn));
+        }
+        let Some(not_after) = connected else {
+            return Some(side);
         };
-        self.retire_conn(conn, now);
-        origin.keep_jobs_to_race_again(&error, &self.results, &self.wake);
+        if side.publisher != main.publisher {
+            self.retire_conn(side, now);
+            return None;
+        }
+        self.configs.record_not_after(key, not_after);
+        mem::swap(main, &mut side);
+        origin.send_jobs(main, false, now, false);
+        Some(side)
+    }
+
+    fn step_tcp_side(
+        &mut self,
+        origin: &mut Origin,
+        mut side: Conn,
+        now: Instant,
+        now_secs: u64,
+    ) -> Option<Conn> {
+        for signal in side.take_signals(now, now_secs) {
+            match signal {
+                Signal::Failed(error) => {
+                    self.retire_conn(side, now);
+                    let error = error.into_lost_error();
+                    origin.keep_jobs_sent_on(Transport::Tcp, &error, &self.results, &self.wake);
+                    return None;
+                }
+                signal => origin.deliver(&mut side, signal, now, &self.results, &self.wake),
+            }
+        }
+        Some(side)
+    }
+
+    fn keep_live(
+        &mut self,
+        key: &OriginKey,
+        origin: &mut Origin,
+        mut main: Conn,
+        side: Option<Conn>,
+        now: Instant,
+        now_secs: u64,
+    ) -> Option<Phase> {
+        if main.is_expired(now_secs) {
+            if origin.jobs.iter().any(|job| job.sent.is_some()) {
+                return Some(Phase::Live { main, side });
+            }
+            for conn in [Some(main), side].into_iter().flatten() {
+                self.retire_conn(conn, now);
+            }
+            return self.race_again(key, origin, now);
+        }
+        origin.send_jobs(&mut main, false, now, true);
+        Some(Phase::Live { main, side })
+    }
+
+    fn race_again(&mut self, key: &OriginKey, origin: &mut Origin, now: Instant) -> Option<Phase> {
         if origin.jobs.is_empty() {
             return None;
         }
@@ -765,6 +851,21 @@ impl NetLoop {
                 origin.fail_jobs(&error, &self.results, &self.wake);
                 None
             }
+        }
+    }
+
+    fn retire_idle_tcp_side(&mut self, origin: &mut Origin, now: Instant) {
+        let has_tcp_side = matches!(
+            &origin.phase,
+            Phase::Live { side: Some(side), .. } if side.transport() == Transport::Tcp
+        );
+        if !has_tcp_side || origin.has_jobs_on(Transport::Tcp) {
+            return;
+        }
+        if let Phase::Live { side, .. } = &mut origin.phase
+            && let Some(tcp) = side.take()
+        {
+            self.retire_conn(tcp, now);
         }
     }
 
@@ -818,7 +919,11 @@ impl NetLoop {
                     self.retire_conn(conn, now);
                 }
             }
-            Phase::Live(conn) => self.retire_conn(conn, now),
+            Phase::Live { main, side } => {
+                for conn in [Some(main), side].into_iter().flatten() {
+                    self.retire_conn(conn, now);
+                }
+            }
         }
     }
 
@@ -890,9 +995,8 @@ impl NetLoop {
             if let Phase::Racing(race) = &origin.phase {
                 take(race.racer.poll_timeout());
             }
-            let is_racing = matches!(origin.phase, Phase::Racing(_));
             for conn in origin.phase.conns_mut() {
-                if is_racing && conn.publisher.is_none() {
+                if conn.publisher.is_none() {
                     take(Some(conn.started + HANDSHAKE_TIMEOUT));
                 }
                 take(conn.find_probe_deadline());
@@ -928,7 +1032,9 @@ impl NetLoop {
         let idle: Vec<OriginKey> = self
             .origins
             .iter()
-            .filter(|(_, origin)| matches!(origin.phase, Phase::Live(_)) && origin.jobs.is_empty())
+            .filter(|(_, origin)| {
+                matches!(origin.phase, Phase::Live { .. }) && origin.jobs.is_empty()
+            })
             .map(|(key, _)| key.clone())
             .collect();
         for key in idle {
@@ -1034,7 +1140,7 @@ enum LostStep {
 
 enum RaceStep {
     Racing(Box<Race>),
-    Won(Conn),
+    Won { main: Conn, side: Option<Conn> },
     Lost(Box<Race>),
 }
 
@@ -1058,6 +1164,38 @@ impl Origin {
         }
         if has_sent && is_reused {
             conn.start_probe(now);
+        }
+    }
+
+    fn has_jobs_on(&self, transport: Transport) -> bool {
+        self.jobs.iter().any(|job| {
+            job.sent
+                .is_some_and(|sent| sent.stream.transport() == transport)
+        })
+    }
+
+    /// Clears the probe of a live `main` while its transport does not carry a job, so a job that drains on a TCP side
+    /// does not leave a stale probe armed on QUIC.
+    fn clear_idle_probe(&mut self) {
+        let is_idle = match &self.phase {
+            Phase::Live { main, .. } => {
+                main.find_probe_deadline().is_some() && !self.has_jobs_on(main.transport())
+            }
+            Phase::Resolving | Phase::Racing(_) => false,
+        };
+        if is_idle && let Phase::Live { main, .. } = &mut self.phase {
+            main.clear_probe();
+        }
+    }
+
+    fn take_back_sent(&mut self, conn: &mut Conn) {
+        for job in &mut self.jobs {
+            if let Some(sent) = job.sent
+                && sent.stream.transport() == conn.transport()
+            {
+                conn.abandon(sent.stream);
+                job.sent = None;
+            }
         }
     }
 
@@ -1176,9 +1314,26 @@ impl Origin {
         wake: &WakeProxy,
     ) {
         for mut job in mem::take(&mut self.jobs) {
-            if job.first_byte_at.is_none() && !job.is_reraced {
-                job.is_reraced = true;
-                job.sent = None;
+            if job.spend_retry() {
+                self.jobs.push(job);
+            } else {
+                notify(results, wake, job.into_failure(error));
+            }
+        }
+    }
+
+    fn keep_jobs_sent_on(
+        &mut self,
+        transport: Transport,
+        error: &LoadError,
+        results: &Sender<LoadResult>,
+        wake: &WakeProxy,
+    ) {
+        for mut job in mem::take(&mut self.jobs) {
+            let is_sent_on = job
+                .sent
+                .is_some_and(|sent| sent.stream.transport() == transport);
+            if !is_sent_on || job.spend_retry() {
                 self.jobs.push(job);
             } else {
                 notify(results, wake, job.into_failure(error));
@@ -1196,7 +1351,12 @@ impl Origin {
 enum Phase {
     Resolving,
     Racing(Box<Race>),
-    Live(Conn),
+    /// A QUIC `side` is the attempt still in its handshake after a TCP win, and a TCP `side` is the connection that
+    /// drains after QUIC took over.
+    Live {
+        main: Conn,
+        side: Option<Conn>,
+    },
 }
 
 impl Phase {
@@ -1204,16 +1364,20 @@ impl Phase {
         let (first, second) = match self {
             Self::Resolving => (None, None),
             Self::Racing(race) => (race.quic.as_mut(), race.tcp.as_mut()),
-            Self::Live(conn) => (Some(conn), None),
+            Self::Live { main, side } => (Some(main), side.as_mut()),
         };
         first.into_iter().chain(second)
     }
 
     fn abandon(&mut self, stream: StreamKey) {
+        let transport = stream.transport();
         let conn = match self {
             Self::Resolving => None,
-            Self::Racing(race) => race.slot_mut(stream.transport()).as_mut(),
-            Self::Live(conn) => Some(conn),
+            Self::Racing(race) => race.slot_mut(transport).as_mut(),
+            Self::Live { main, side } => [Some(main), side.as_mut()]
+                .into_iter()
+                .flatten()
+                .find(|conn| conn.transport() == transport),
         };
         if let Some(conn) = conn {
             conn.abandon(stream);

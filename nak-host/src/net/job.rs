@@ -298,5 +298,7 @@ fn read_symbols_head(head: &[u8], may_retry: bool) -> HeadStep {
     }
 }
 
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzz;
 #[cfg(test)]
 mod tests;

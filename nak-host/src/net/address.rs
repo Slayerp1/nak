@@ -358,5 +358,7 @@ fn cut_key(query: &str, full: &str) -> Result<(Option<String>, Option<[u8; KEY_S
     Ok((Some(kept.join("&")), key))
 }
 
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzz;
 #[cfg(test)]
 mod tests;

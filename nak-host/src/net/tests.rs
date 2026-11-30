@@ -1,8 +1,11 @@
 use std::io::{self, ErrorKind, Read};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::{env, fs};
 
 use rustls::{ServerConnection, StreamOwned};
 
@@ -23,8 +26,11 @@ const EXPIRED_START_DAYS: u64 = 91;
 const DYNAMIC_PORT_START: u16 = 49_152;
 const SILENT_PORT_CANDIDATES: u16 = 64;
 const RELAY_DATAGRAM_SIZE: usize = 65_536;
+const CORPUS_VARIABLE: &str = "NAK_FUZZ_CORPUS";
 
 static NEXT_SILENT_PORT: AtomicU16 = AtomicU16::new(0);
+
+type FuzzTarget<'a> = (&'a str, &'a dyn Fn(&[u8]));
 
 struct Relay {
     socket: Arc<UdpSocket>,
@@ -333,6 +339,14 @@ fn a_load_after_the_network_thread_ended_fails_at_once_and_a_cancel_does_not_sta
     drop((silent_udp, listener));
 }
 
+#[test]
+fn every_corpus_input_passes_the_fuzz_targets_of_nak_host() {
+    replay_corpus(&[
+        ("host_address", &address::fuzz::check_address),
+        ("host_job", &job::fuzz::play_job),
+    ]);
+}
+
 // A bind to port 0 takes the next free UDP port, so a block that Windows reserves for TCP holds every pick in a row. Each
 // call takes the next candidate, so a port that one test closes stays closed while the tests beside it bind theirs.
 fn bind_silent_port() -> (UdpSocket, TcpListener) {
@@ -368,4 +382,26 @@ fn forward_tcp(listener: TcpListener, target: u16, has_forwarded: Arc<AtomicBool
         copy(client.try_clone().unwrap(), server.try_clone().unwrap());
         copy(server, client);
     });
+}
+
+/// A missing or empty folder fails, so a renamed target is not skipped.
+fn replay_corpus(targets: &[FuzzTarget]) {
+    let Some(corpus) = env::var_os(CORPUS_VARIABLE) else {
+        println!("{CORPUS_VARIABLE} is not set, so the corpus is not replayed");
+        return;
+    };
+    for &(target, check) in targets {
+        let folder = Path::new(&corpus).join(target);
+        let entries = fs::read_dir(&folder)
+            .unwrap_or_else(|error| panic!("{} cannot be read: {error}", folder.display()));
+        let mut count = 0;
+        for entry in entries {
+            let path = entry.unwrap().path();
+            let data = fs::read(&path).unwrap();
+            let outcome = panic::catch_unwind(AssertUnwindSafe(|| check(&data)));
+            assert!(outcome.is_ok(), "{target} fails on {}", path.display());
+            count += 1;
+        }
+        assert!(count > 0, "{} is empty", folder.display());
+    }
 }

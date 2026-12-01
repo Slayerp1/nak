@@ -571,6 +571,7 @@ impl NetLoop {
 
     fn step_origin(&mut self, key: &OriginKey, origin: &mut Origin, now: Instant) -> bool {
         let now_secs = SystemClock.unix_secs().unwrap_or(u64::MAX);
+        origin.expire_jobs(now, &self.results, &self.wake);
         let phase = match mem::replace(&mut origin.phase, Phase::Resolving) {
             Phase::Resolving => Some(Phase::Resolving),
             Phase::Racing(race) => match self.step_race(key, origin, race, now, now_secs) {
@@ -584,7 +585,6 @@ impl NetLoop {
             return false;
         };
         origin.phase = phase;
-        origin.expire_jobs(now, &self.results, &self.wake);
         origin.clear_idle_probe();
         self.retire_idle_tcp_side(origin, now);
         if origin.jobs.is_empty() && !matches!(origin.phase, Phase::Live { .. }) {

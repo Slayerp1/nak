@@ -64,6 +64,34 @@ fn withheld_fins_hold_the_stream_slots_of_an_origin_and_its_next_load_ends_at_th
     assert_eq!(rig.take_results(), [(ticket, Err(LoadError::TimedOut))]);
 }
 
+#[test]
+fn a_load_queued_behind_an_expired_load_on_a_connection_past_its_delegation_races_again() {
+    let started = Instant::now();
+    let mut rig = HostileRig::start(vec![Job::new(1, JobKind::Image, "/", started)], started);
+    rig.run_until(|rig| rig.peer.held_len() == 1);
+    let Phase::Live { main, .. } = &mut rig.find_origin().phase else {
+        panic!("the origin is live");
+    };
+    main.not_after = Some(0);
+    rig.now = started + Duration::from_secs(1);
+    rig.add_job(Job::new(2, JobKind::Image, "/", rig.now));
+    rig.turn();
+    assert!(rig.find_job(2).sent.is_none());
+    rig.now = started + LOAD_TIMEOUT;
+    rig.turn();
+    assert_eq!(rig.take_results(), [(1, Err(LoadError::TimedOut))]);
+    let is_racing = matches!(rig.find_origin().phase, Phase::Racing(_));
+    let next = rig
+        .net_loop
+        .find_next_deadline()
+        .expect("the loop holds a deadline");
+    assert!(
+        is_racing || next <= rig.now,
+        "the loop sleeps until {:?}",
+        next - started
+    );
+}
+
 #[rustfmt::skip]
 struct HostileRig {
     net_loop  : NetLoop,

@@ -76,15 +76,6 @@ impl UdpPort {
         self.blocked.is_some()
     }
 
-    /// Drains incoming datagrams until `WouldBlock` and returns `false` only when an unexpected OS error stopped the drain.
-    pub fn receive(
-        &mut self,
-        recv_buffer: &mut [u8],
-        on_datagram: impl FnMut(SocketAddr, Option<IpAddr>, Option<quinn_proto::EcnCodepoint>, BytesMut),
-    ) -> bool {
-        self.receive_bounded(recv_buffer, usize::MAX, on_datagram) != UdpRecvOutcome::Failed
-    }
-
     /// Reads up to `max_batches` kernel receive batches before yielding so line-rate UDP bursts cannot starve timers or TCP.
     pub fn receive_bounded(
         &mut self,

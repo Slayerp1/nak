@@ -2430,6 +2430,109 @@ fn a_refused_head_with_a_short_fin_keeps_the_tcp_connection_split_or_coalesced()
     }
 }
 
+#[test]
+fn a_head_with_its_fin_and_stop_sending_in_one_quic_packet_starts_no_work_as_on_tcp() {
+    let router = Router::new().query("/feed", |_| Ok(RouteReply::text("feed")));
+    let mut harness = Harness::with_router(ServerLimits::default(), router);
+    harness.dir.write("page.bin", b"page");
+    harness.hold_jobs = true;
+    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let mut client = harness.connect_quic(config);
+    let mut counts = Vec::new();
+    for path in [b"/page.bin".as_slice(), b"/feed"] {
+        let stream = client.write(&build_request(WIRE_OP_QUERY, b"", path, b"", 0), true);
+        client
+            .connection
+            .recv_stream(stream)
+            .stop(VarInt::from_u32(ERR_CANCELLED))
+            .unwrap();
+        send_one_datagram(&mut harness, &mut client);
+        counts.push((
+            String::from_utf8_lossy(path).into_owned(),
+            harness.core.jobs.pending.len(),
+            harness.core.shared().open_files(),
+            harness.core.shared().router_jobs(),
+        ));
+    }
+    let tcp_router = Router::new().query("/feed", |_| Ok(RouteReply::text("feed")));
+    let mut tcp_harness = Harness::with_router(ServerLimits::default(), tcp_router);
+    tcp_harness.dir.write("page.bin", b"page");
+    tcp_harness.hold_jobs = true;
+    let mut tcp = tcp_harness.connect_tcp();
+    let mut tcp_counts = Vec::new();
+    for path in [b"/page.bin".as_slice(), b"/feed"] {
+        let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+        let mut batch = Vec::new();
+        let mux = tcp.link.mux_mut();
+        let stream = mux
+            .open_stream(
+                build_request(WIRE_OP_QUERY, b"", path, b"", 0),
+                MUX_FILE_INITIAL_CREDIT,
+                true,
+            )
+            .unwrap();
+        tcp.link.write_tls(&mut scratch, &mut batch).unwrap();
+        tcp.link.mux_mut().stop_recv(stream, ERR_CANCELLED);
+        tcp.link.write_tls(&mut scratch, &mut batch).unwrap();
+        assert!(
+            tcp_harness
+                .core
+                .handle_tcp_bytes(tcp.id, &batch, tcp_harness.now)
+        );
+        tcp_counts.push((
+            String::from_utf8_lossy(path).into_owned(),
+            tcp_harness.core.jobs.pending.len(),
+            tcp_harness.core.shared().open_files(),
+            tcp_harness.core.shared().router_jobs(),
+        ));
+    }
+    assert_eq!(
+        counts, tcp_counts,
+        "QUIC against TCP for STOP in the batch of the head"
+    );
+}
+
+#[test]
+fn a_tcp_head_that_data_completes_in_the_batch_of_its_stop_starts_no_work() {
+    let mut harness = Harness::new();
+    harness.dir.write("page.bin", b"page");
+    harness.hold_jobs = true;
+    let mut client = harness.connect_tcp();
+    let request = build_request(WIRE_OP_QUERY, b"", b"/page.bin", b"", 0);
+    let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+    let mut batch = Vec::new();
+    let stream = client
+        .link
+        .mux_mut()
+        .open_stream(request[..1].to_vec(), MUX_FILE_INITIAL_CREDIT, false)
+        .unwrap();
+    client.link.write_tls(&mut scratch, &mut batch).unwrap();
+    assert!(
+        harness
+            .core
+            .handle_tcp_bytes(client.id, &batch, harness.now)
+    );
+    batch.clear();
+    let mux = client.link.mux_mut();
+    mux.send_data(stream, Bytes::copy_from_slice(&request[1..]), true);
+    client.link.write_tls(&mut scratch, &mut batch).unwrap();
+    client.link.mux_mut().stop_recv(stream, ERR_CANCELLED);
+    client.link.write_tls(&mut scratch, &mut batch).unwrap();
+    assert!(
+        harness
+            .core
+            .handle_tcp_bytes(client.id, &batch, harness.now)
+    );
+    assert_eq!(
+        (
+            harness.core.jobs.pending.len(),
+            harness.core.shared().open_files()
+        ),
+        (0, 0),
+        "pending jobs and open files after the head completed in the batch of its STOP"
+    );
+}
+
 pub(super) fn send_client_flight(
     core: &mut ServerCore,
     client: &mut QuicClient,
@@ -2625,6 +2728,26 @@ fn feed_client_packets(client: &mut QuicClient, packets: &[(Transmit, Vec<u8>)],
             client.connection.handle_event(reply);
         }
     }
+}
+
+fn send_one_datagram(harness: &mut Harness, client: &mut QuicClient) {
+    let mut buffer = Vec::new();
+    let transmit = client
+        .connection
+        .poll_transmit(harness.now, 1, &mut buffer)
+        .unwrap();
+    let datagram = BytesMut::from(&buffer[..transmit.size]);
+    buffer.clear();
+    assert!(
+        client
+            .connection
+            .poll_transmit(harness.now, 1, &mut buffer)
+            .is_none(),
+        "a second datagram"
+    );
+    harness
+        .core
+        .handle_datagram(harness.now, client.addr, Some(SERVER.ip()), None, datagram);
 }
 
 fn try_symlink_file(target: &std::path::Path, link: &std::path::Path) -> bool {

@@ -521,8 +521,8 @@ impl ServerCore {
             if peer.link.is_ready() {
                 peer.handshake_deadline = None;
             }
-            // @SECURITY A stream stopped in the batch that opened it costs the parse of its head and no start, as on
-            // QUIC, where the reset reaches the core before the head
+            // @SECURITY A stream stopped in the batch that opened it or completed its head costs the parse of its head
+            // and no start, as on QUIC, where the reset and the `STOP` reach the core before the head
             let stopped: Option<HashSet<u32>> = events
                 .iter()
                 .any(|event| matches!(event, MuxEvent::Stopped { .. }))
@@ -1932,6 +1932,12 @@ impl QuicPeer {
         let Some(exchange) = self.exchanges.get_mut(&id) else {
             return Ok(());
         };
+        // `quinn-proto` gives `Opened` before `Stopped`, so a `STOP` in the packet of the head is read off the send half
+        if exchange.expected_len.is_none()
+            && matches!(self.connection.send_stream(id).stopped(), Ok(Some(_)))
+        {
+            exchange.is_send_done = true;
+        }
         let mut recv = self.connection.recv_stream(id);
         let Ok(mut chunks) = recv.read(true) else {
             return Ok(());
@@ -2213,6 +2219,12 @@ impl TcpPeer {
                 self.take(id, stream_id, &payload, backends, jobs, now)?;
             }
             MuxEvent::Data { stream_id, payload } => {
+                if let Some(exchange) = self.exchanges.get_mut(&stream_id)
+                    && exchange.expected_len.is_none()
+                    && stopped.is_some_and(|ids| ids.contains(&stream_id))
+                {
+                    exchange.is_send_done = true;
+                }
                 self.take(id, stream_id, &payload, backends, jobs, now)?;
             }
             MuxEvent::Fin { stream_id } => {

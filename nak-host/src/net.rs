@@ -203,8 +203,11 @@ impl NetClient {
         };
         if let Command::Load { ticket, kind, .. } = refused {
             let error = LoadError::Io("network thread is unavailable".to_owned());
-            let payload = kind.build_failure(&error);
-            notify(&self.results, &self.wake, LoadResult { ticket, payload });
+            notify(
+                &self.results,
+                &self.wake,
+                build_failure(ticket, &kind, &error),
+            );
         }
     }
 
@@ -290,4 +293,12 @@ fn notify(results: &Sender<LoadResult>, wake: &WakeProxy, result: LoadResult) {
     if let Some(proxy) = &*wake.lock().unwrap_or_else(PoisonError::into_inner) {
         let _ = proxy.send_event(());
     }
+}
+
+fn build_failure(ticket: u64, kind: &JobKind, error: &LoadError) -> LoadResult {
+    let payload = match kind {
+        JobKind::Image => LoadPayload::Image(Err(error.clone())),
+        JobKind::Symbols { .. } => LoadPayload::Symbol(None),
+    };
+    LoadResult { ticket, payload }
 }

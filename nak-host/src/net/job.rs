@@ -13,8 +13,8 @@ use nak_abi::wire::{
     is_valid_slug, validate_flight1_response_header, validate_response_header,
 };
 
+use super::LoadError;
 use super::connection::StreamKey;
-use super::{LoadError, LoadPayload, LoadResult};
 
 const FLIGHT1_RESPONSE_SIZE: usize = size_of::<Flight1ResponseHeader>();
 const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
@@ -24,15 +24,6 @@ const HEAD_CAPACITY: usize = FLIGHT1_RESPONSE_SIZE + MAX_SLUG_LEN;
 pub(super) enum JobKind {
     Image,
     Symbols { slug: String },
-}
-
-impl JobKind {
-    pub(super) fn build_failure(&self, error: &LoadError) -> LoadPayload {
-        match self {
-            Self::Image => LoadPayload::Image(Err(error.clone())),
-            Self::Symbols { .. } => LoadPayload::Symbol(None),
-        }
-    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -51,7 +42,7 @@ pub(super) struct Job {
     pub(super) first_byte_at : Option<Instant>,
     pub(super) has_retried   : bool,
     pub(super) is_reraced    : bool,
-    kind  : JobKind,
+    pub(super) kind          : JobKind,
     route : String,
     head  : Vec<u8>,
     body  : Option<Body>,
@@ -173,13 +164,6 @@ impl Job {
         self.is_reraced = true;
         self.sent = None;
         true
-    }
-
-    pub(super) fn into_failure(self, error: &LoadError) -> LoadResult {
-        LoadResult {
-            ticket: self.ticket,
-            payload: self.kind.build_failure(error),
-        }
     }
 
     fn fail(&self, error: LoadError) -> JobProgress {

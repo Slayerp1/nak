@@ -22,7 +22,8 @@ use super::connection::{
 };
 use super::job::{Job, JobKind, JobProgress, Reply, Sent};
 use super::{
-    FetchedBody, LoadError, LoadResult, LoadTimings, RemoteLoad, Transports, WakeProxy, notify,
+    FetchedBody, LoadError, LoadResult, LoadTimings, RemoteLoad, Transports, WakeProxy,
+    build_failure, notify,
 };
 use nak_transport::{
     Clock, ConnectRacer, RacerAction, SystemClock, TLS_MUX_SCRATCH_SIZE, TlsMux, Transport,
@@ -219,7 +220,11 @@ impl NetLoop {
                     },
                 );
             }
-            Err(error) => notify(&self.results, &self.wake, job.into_failure(&error)),
+            Err(error) => notify(
+                &self.results,
+                &self.wake,
+                build_failure(job.ticket, &job.kind, &error),
+            ),
         }
     }
 
@@ -1019,8 +1024,11 @@ impl NetLoop {
     fn shut_down(&mut self, error: &LoadError) {
         while let Ok(command) = self.commands.try_recv() {
             if let Command::Load { ticket, kind, .. } = command {
-                let payload = kind.build_failure(error);
-                notify(&self.results, &self.wake, LoadResult { ticket, payload });
+                notify(
+                    &self.results,
+                    &self.wake,
+                    build_failure(ticket, &kind, error),
+                );
             }
         }
         for (_, mut origin) in self.origins.drain() {
@@ -1281,7 +1289,7 @@ impl Origin {
             JobProgress::Failed(error) => {
                 conn.abandon(stream);
                 let job = self.jobs.remove(index);
-                notify(results, wake, job.into_failure(&error));
+                notify(results, wake, build_failure(job.ticket, &job.kind, &error));
             }
         }
     }
@@ -1294,7 +1302,11 @@ impl Origin {
                 if let Some(sent) = job.sent {
                     self.phase.abandon(sent.stream);
                 }
-                notify(results, wake, job.into_failure(&LoadError::TimedOut));
+                notify(
+                    results,
+                    wake,
+                    build_failure(job.ticket, &job.kind, &LoadError::TimedOut),
+                );
             } else {
                 index += 1;
             }
@@ -1311,7 +1323,7 @@ impl Origin {
             if job.spend_retry() {
                 self.jobs.push(job);
             } else {
-                notify(results, wake, job.into_failure(error));
+                notify(results, wake, build_failure(job.ticket, &job.kind, error));
             }
         }
     }
@@ -1330,14 +1342,14 @@ impl Origin {
             if !is_sent_on || job.spend_retry() {
                 self.jobs.push(job);
             } else {
-                notify(results, wake, job.into_failure(error));
+                notify(results, wake, build_failure(job.ticket, &job.kind, error));
             }
         }
     }
 
     fn fail_jobs(&mut self, error: &LoadError, results: &Sender<LoadResult>, wake: &WakeProxy) {
         for job in self.jobs.drain(..) {
-            notify(results, wake, job.into_failure(error));
+            notify(results, wake, build_failure(job.ticket, &job.kind, error));
         }
     }
 }

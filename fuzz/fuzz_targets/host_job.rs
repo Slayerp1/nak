@@ -1,6 +1,6 @@
 #![no_main]
 
-// `nak-host` builds a binary, so `job.rs` compiles here from source beside the four types of `net` it names.
+// `nak-host` builds a binary, so `job.rs` compiles here from source beside the two types of `net` it names.
 #[allow(dead_code)]
 #[path = "../../nak-host/src/net"]
 mod net {
@@ -19,16 +19,6 @@ mod net {
         NotFound,
         Catalog,
         Protocol(String),
-    }
-
-    pub(crate) enum LoadPayload {
-        Image(Result<(), LoadError>),
-        Symbol(Option<Vec<u8>>),
-    }
-
-    pub(crate) struct LoadResult {
-        pub(crate) ticket: u64,
-        pub(crate) payload: LoadPayload,
     }
 }
 

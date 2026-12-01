@@ -2533,54 +2533,6 @@ fn a_tcp_head_that_data_completes_in_the_batch_of_its_stop_starts_no_work() {
     );
 }
 
-pub(super) fn send_client_flight(
-    core: &mut ServerCore,
-    client: &mut QuicClient,
-    now: Instant,
-) -> usize {
-    let mut sent = 0;
-    let mut buffer = Vec::new();
-    while let Some(transmit) = client.connection.poll_transmit(now, 1, &mut buffer) {
-        let datagram = BytesMut::from(&buffer[..transmit.size]);
-        core.handle_datagram(now, client.addr, Some(SERVER.ip()), None, datagram);
-        buffer.clear();
-        sent += 1;
-    }
-    while let Some(event) = client.connection.poll_endpoint_events() {
-        if let Some(reply) = client.endpoint.handle_event(client.handle, event) {
-            client.connection.handle_event(reply);
-        }
-    }
-    sent
-}
-
-pub(super) fn drain_server_flight(core: &mut ServerCore, now: Instant) -> Vec<(Transmit, Vec<u8>)> {
-    let mut packets = Vec::new();
-    let mut buffer = Vec::new();
-    while let Some(transmit) = core.poll_transmit(now, 1, &mut buffer) {
-        let bytes = buffer[..transmit.size].to_vec();
-        packets.push((transmit, bytes));
-        buffer.clear();
-    }
-    packets
-}
-
-pub(super) fn drain_closed_quic(harness: &mut Harness, addrs: &[SocketAddr]) {
-    while harness
-        .core
-        .quic
-        .values()
-        .any(|peer| addrs.contains(&peer.connection.remote_address()))
-    {
-        let at = harness
-            .core
-            .poll_timeout()
-            .expect("a closed connection keeps its drain timer");
-        harness.now = harness.now.max(at);
-        harness.core.handle_timeout(harness.now);
-    }
-}
-
 #[test]
 fn a_tcp_stream_stopped_in_the_batch_that_opened_it_opens_no_file_and_takes_no_job_slot() {
     let router = Router::new().query("/feed", |_| Ok(RouteReply::text("feed")));
@@ -2634,6 +2586,54 @@ fn a_tcp_query_reset_without_a_stop_in_the_batch_that_opened_it_gets_its_respons
         harness.read_tcp_reply(&mut client, stream),
         Reply::Bytes(build_unary_ok(b"page"))
     );
+}
+
+pub(super) fn send_client_flight(
+    core: &mut ServerCore,
+    client: &mut QuicClient,
+    now: Instant,
+) -> usize {
+    let mut sent = 0;
+    let mut buffer = Vec::new();
+    while let Some(transmit) = client.connection.poll_transmit(now, 1, &mut buffer) {
+        let datagram = BytesMut::from(&buffer[..transmit.size]);
+        core.handle_datagram(now, client.addr, Some(SERVER.ip()), None, datagram);
+        buffer.clear();
+        sent += 1;
+    }
+    while let Some(event) = client.connection.poll_endpoint_events() {
+        if let Some(reply) = client.endpoint.handle_event(client.handle, event) {
+            client.connection.handle_event(reply);
+        }
+    }
+    sent
+}
+
+pub(super) fn drain_server_flight(core: &mut ServerCore, now: Instant) -> Vec<(Transmit, Vec<u8>)> {
+    let mut packets = Vec::new();
+    let mut buffer = Vec::new();
+    while let Some(transmit) = core.poll_transmit(now, 1, &mut buffer) {
+        let bytes = buffer[..transmit.size].to_vec();
+        packets.push((transmit, bytes));
+        buffer.clear();
+    }
+    packets
+}
+
+pub(super) fn drain_closed_quic(harness: &mut Harness, addrs: &[SocketAddr]) {
+    while harness
+        .core
+        .quic
+        .values()
+        .any(|peer| addrs.contains(&peer.connection.remote_address()))
+    {
+        let at = harness
+            .core
+            .poll_timeout()
+            .expect("a closed connection keeps its drain timer");
+        harness.now = harness.now.max(at);
+        harness.core.handle_timeout(harness.now);
+    }
 }
 
 /// Sends the `HEADERS` of `request`, then its `RESET` and on `stops` its `STOP`, as one run of TLS bytes, so the

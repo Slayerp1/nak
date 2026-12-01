@@ -520,6 +520,34 @@ fn a_stream_chunk_past_one_chunk_stays_counted_whole_while_its_client_reads_it_o
     }
 }
 
+pub(super) fn read_tcp_stream(
+    harness: &mut Harness,
+    client: &mut TcpClient,
+    stream: u32,
+) -> (Vec<u8>, bool) {
+    let mut bytes = Vec::new();
+    let mut is_fin = false;
+    for event in harness.pump_tcp(client) {
+        match event {
+            MuxEvent::Headers { stream_id, payload } if stream_id == stream => {
+                bytes.extend(payload)
+            }
+            MuxEvent::Data { stream_id, payload } if stream_id == stream => {
+                client.link.mux_mut().on_bytes_consumed(
+                    stream,
+                    payload.len() as u32,
+                    MUX_FILE_INITIAL_CREDIT,
+                    false,
+                );
+                bytes.extend_from_slice(&payload);
+            }
+            MuxEvent::Fin { stream_id } if stream_id == stream => is_fin = true,
+            _ => {}
+        }
+    }
+    (bytes, is_fin)
+}
+
 fn build_hub_router(hub: &Hub) -> Router {
     let hub = hub.clone();
     Router::new().stream("/room", CONTENT_BYTES, move |_, writer| {
@@ -571,34 +599,6 @@ fn open_tcp_room(harness: &mut Harness, client: &mut TcpClient) -> u32 {
     }
     assert_eq!(head, build_stream_head(CONTENT_BYTES));
     stream
-}
-
-pub(super) fn read_tcp_stream(
-    harness: &mut Harness,
-    client: &mut TcpClient,
-    stream: u32,
-) -> (Vec<u8>, bool) {
-    let mut bytes = Vec::new();
-    let mut is_fin = false;
-    for event in harness.pump_tcp(client) {
-        match event {
-            MuxEvent::Headers { stream_id, payload } if stream_id == stream => {
-                bytes.extend(payload)
-            }
-            MuxEvent::Data { stream_id, payload } if stream_id == stream => {
-                client.link.mux_mut().on_bytes_consumed(
-                    stream,
-                    payload.len() as u32,
-                    MUX_FILE_INITIAL_CREDIT,
-                    false,
-                );
-                bytes.extend_from_slice(&payload);
-            }
-            MuxEvent::Fin { stream_id } if stream_id == stream => is_fin = true,
-            _ => {}
-        }
-    }
-    (bytes, is_fin)
 }
 
 /// Keeps the bytes of `stream` that arrive and leaves them unconsumed, so the server gets no credit back for them.

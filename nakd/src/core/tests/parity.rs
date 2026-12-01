@@ -935,7 +935,7 @@ fn build_scenarios() -> Vec<Scenario> {
         ("reset of the request after fin",     &[SendAll, ResetRequest, Read],                                            &[]),
         ("reset of the request before fin",    &[SendHead, ResetRequest, Read],                                           &[]),
         ("leave after the head",               &[SendAll, Leave],                                                         &[]),
-        ("slow reader 70s",                    &[SendAll, Pump, AdvanceQuiet(0), Advance(70), Read],                      &[Timeline]),
+        ("slow reader 70s",                    &[SendAll, Pump, Advance(70), Read],                                       &[Timeline]),
         ("jobs held then stop",                &[HoldJobs, SendAll, Stop, RunJobs, Read],                                 &[]),
         ("jobs held then leave",               &[HoldJobs, SendAll, Leave, RunJobs],                                      &[]),
         ("memory gate closed then opened",     &[CloseMemoryGate, SendAll, Read, OpenMemoryGate, Read],                   &[]),

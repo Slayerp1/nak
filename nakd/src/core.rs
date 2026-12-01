@@ -59,13 +59,13 @@ use upstream_table::{ConnPhase, DialState, Park, UpstreamConn, UpstreamEnd, Upst
 pub use exchange::fuzz::check_request_head;
 
 pub(crate) const RESPONSE_CHUNK_SIZE: usize = 64 * 1024;
+pub(crate) const GATE_COUNT: usize = 4;
 const TCP_WRITE_BUDGET: usize = 256 * 1024;
 const MAX_ENDPOINT_REPLIES: usize = 512;
 const TIMER_FLOOR: Duration = Duration::from_millis(1);
 const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
 /// The allocation of `Bytes::from_owner` and the slot that `quinn-proto` or `TcpMux` keeps for each tracked chunk.
 const TRACKED_CHUNK_OVERHEAD: usize = 128;
-pub(crate) const GATE_COUNT: usize = 4;
 const MAX_DIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
 const QUIC_CRYPTO_ERROR_START: u64 = 0x0100;
 const QUIC_CRYPTO_ERROR_END: u64 = 0x01FF;

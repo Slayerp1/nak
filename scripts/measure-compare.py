@@ -29,8 +29,10 @@ def main():
     if len(sys.argv) != 3:
         sys.exit("usage: python scripts/measure-compare.py <base> <filter>")
     base, row_filter = sys.argv[1], sys.argv[2]
+    if not row_filter:
+        sys.exit("the filter is empty, give a part of the names of the rows to compare")
     started = time.monotonic()
-    commit = read_git(["rev-parse", "--short", base])
+    commit = find_commit(base)
     work_dir = Path(tempfile.mkdtemp(prefix="nak-measure-compare-"))
     tree = work_dir / "tree"
     env = dict(os.environ, CARGO_INCREMENTAL="0", NAK_DATA_DIR=str(work_dir / "data"))
@@ -48,16 +50,24 @@ def main():
                 print(f"run {run + 1} of {RUNS}, {label}", file=sys.stderr, flush=True)
                 for name, median in run_rows(builds[label], row_filter, env).items():
                     medians[label].setdefault(name, []).append(median)
+        if not medians["base"] and not medians["work"]:
+            sys.exit(f"no row matches {row_filter!r} in either build")
         print_table(commit, medians)
     finally:
-        subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=ROOT)
+        if tree.exists():
+            subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=ROOT)
         shutil.rmtree(work_dir, ignore_errors=True)
+        subprocess.run(["git", "worktree", "prune"], cwd=ROOT)
     minutes, seconds = divmod(round(time.monotonic() - started), 60)
     print(f"\nThe comparison took {minutes} min {seconds} s.")
 
 
-def read_git(args):
-    return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
+def find_commit(base):
+    command = ["git", "rev-parse", "--verify", "--short", f"{base}^{{commit}}"]
+    found = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+    if found.returncode != 0:
+        sys.exit(f"{base} is not a commit of this repository")
+    return found.stdout.strip()
 
 
 def build(tree, env):
@@ -117,18 +127,19 @@ def print_table(commit, medians):
         if not work:
             verdict = "absent in the working tree"
         elif middle > high:
-            verdict = f"median {middle:.3f}, above the range of the base by {(middle - high) / high * 100:.1f} %"
+            verdict = f"median {middle:.3f}, above the range of the base by {format_percent(middle - high, high)}"
         elif middle < low:
-            verdict = f"median {middle:.3f}, below the range of the base by {(low - middle) / low * 100:.1f} %"
+            verdict = f"median {middle:.3f}, below the range of the base by {format_percent(low - middle, low)}"
         else:
             verdict = f"median {middle:.3f}, inside the range of the base"
         print(f"\n{name}")
-        print(f"  base  {format_values(base)}  range {low:.3f} .. {high:.3f}  ({spread(base):.1f} %)")
+        print(f"  base  {format_values(base)}  range {low:.3f} .. {high:.3f}  ({spread(base)})")
         if work:
-            print(f"  work  {format_values(work)}  range {min(work):.3f} .. {max(work):.3f}  ({spread(work):.1f} %)")
+            print(f"  work  {format_values(work)}  range {min(work):.3f} .. {max(work):.3f}  ({spread(work)})")
         print(f"  {verdict}")
-    for name in medians["work"].keys() - medians["base"].keys():
-        print(f"\n{name}\n  work  {format_values(medians['work'][name])}\n  absent in the base")
+    for name, work in medians["work"].items():
+        if name not in medians["base"]:
+            print(f"\n{name}\n  work  {format_values(work)}\n  absent in the base")
 
 
 def format_values(values):
@@ -136,7 +147,11 @@ def format_values(values):
 
 
 def spread(values):
-    return (max(values) - min(values)) / min(values) * 100
+    return format_percent(max(values) - min(values), min(values))
+
+
+def format_percent(part, whole):
+    return f"{part / whole * 100:.1f} %" if whole else "n/a"
 
 
 if __name__ == "__main__":

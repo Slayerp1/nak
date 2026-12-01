@@ -69,6 +69,12 @@ impl TcpPeer {
         self.sessions.len()
     }
 
+    pub(super) fn has_sent_server_flight(&self) -> bool {
+        self.sessions
+            .iter()
+            .any(|session| session.link.tls().alpn_protocol().is_some())
+    }
+
     /// Answers every held request whole, and every later one as it arrives.
     pub(super) fn answer_all(&mut self) {
         self.is_answering = true;

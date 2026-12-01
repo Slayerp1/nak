@@ -461,6 +461,11 @@ impl TcpConn {
         self.socket.peek(buffer).unwrap_or(0)
     }
 
+    #[cfg(test)]
+    pub(super) fn is_handshake_done(&self) -> bool {
+        self.link.is_ready()
+    }
+
     fn check_connect(&mut self) {
         if self.is_connected || self.failure.is_some() {
             return;

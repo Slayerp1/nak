@@ -654,15 +654,15 @@ impl NetLoop {
                 if let Some(conn) = race.tcp.take() {
                     self.retire_conn(conn, now);
                 }
+                if let Some(quic) = &mut side {
+                    origin.take_back_sent(quic);
+                }
                 let Some(mut main) = winner else {
                     if let Some(conn) = side {
                         self.retire_conn(conn, now);
                     }
                     return RaceStep::Lost(race);
                 };
-                if let Some(quic) = &mut side {
-                    origin.take_back_sent(quic);
-                }
                 origin.forget_sent(other_transport(transport));
                 origin.send_jobs(&mut main, false, now, false);
                 RaceStep::Won { main, side }

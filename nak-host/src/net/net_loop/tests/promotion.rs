@@ -225,6 +225,33 @@ fn an_early_quic_job_before_a_tcp_win_is_answered_once_from_tcp_and_its_quic_str
 }
 
 #[test]
+fn a_race_lost_in_the_turn_tcp_connects_takes_back_the_early_quic_job_before_the_next_address() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    let config = rig.build_quic_client();
+    let mut first = rig.quic.connect(config.clone(), rig.now);
+    rig.quic.exchange(vec![first.quic_mut().unwrap()], rig.now);
+    rig.race(vec![rig.create_job(1)], config);
+    rig.add_address(rig.tcp.address);
+    rig.turn();
+    assert!(matches!(
+        rig.find_job(1).sent,
+        Some(Sent {
+            stream: StreamKey::Quic(_),
+            is_early: true
+        })
+    ));
+    rig.now += FALLBACK_DELAY;
+    rig.send_server_flight();
+    rig.fail_tcp_after_its_handshake();
+    rig.turn();
+    assert!(matches!(
+        rig.net_loop.origins[&rig.key].phase,
+        Phase::Racing(_)
+    ));
+    assert_eq!(rig.find_job(1).sent.map(|sent| sent.stream), None);
+}
+
+#[test]
 fn a_cancelled_quic_job_clears_its_probe_while_a_job_drains_on_tcp() {
     let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
     rig.race(vec![rig.create_job(1)], rig.build_quic_client());
@@ -365,6 +392,53 @@ impl Rig {
         tcp.fail(AttemptError::Connect(
             "the row drops the connection".to_owned(),
         ));
+    }
+
+    fn add_address(&mut self, address: SocketAddr) {
+        let origin = self.net_loop.origins.get_mut(&self.key).unwrap();
+        let Phase::Racing(race) = &mut origin.phase else {
+            panic!("the origin races");
+        };
+        race.remaining.push_back(address);
+    }
+
+    /// The client turn runs before `serve`, so the client has not read the flight when this returns.
+    fn send_server_flight(&mut self) {
+        let mut events = Events::with_capacity(EVENT_CAPACITY);
+        for _ in 0..WAIT_TURNS {
+            self.net_loop
+                .poll
+                .poll(&mut events, Some(POLL_WAIT))
+                .unwrap();
+            assert!(self.net_loop.run_turn(&events, self.now, TURN_BUDGET));
+            self.tcp.serve();
+            if self.tcp.has_sent_server_flight() {
+                return;
+            }
+        }
+        panic!("the server writes its flight");
+    }
+
+    /// Reads the flight outside a turn, so the next turn takes `Connected` and `Failed` from one `take_signals`.
+    fn fail_tcp_after_its_handshake(&mut self) {
+        let mut buffer = vec![0; TCP_READ_BUFFER_SIZE];
+        let mut events = Events::with_capacity(EVENT_CAPACITY);
+        let now = self.now;
+        for _ in 0..WAIT_TURNS {
+            let tcp = self.find_live_conn(Transport::Tcp).tcp_mut().unwrap();
+            tcp.read_socket(&mut buffer, now, TURN_BUDGET.tcp_bytes);
+            if tcp.is_handshake_done() {
+                tcp.fail(AttemptError::Connect(
+                    "the server closes after its flight".to_owned(),
+                ));
+                return;
+            }
+            self.net_loop
+                .poll
+                .poll(&mut events, Some(POLL_WAIT))
+                .unwrap();
+        }
+        panic!("the client reads the flight of the server");
     }
 
     fn turn(&mut self) {

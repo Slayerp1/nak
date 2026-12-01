@@ -13,6 +13,8 @@ use super::*;
 pub(super) const SERVER_KEY: [u8; 32] = [0x44; 32];
 pub(super) const SECS_PER_DAY: u64 = 86_400;
 pub(super) const RESPONSE_HEAD_LEN: usize = size_of::<Flight1ResponseHeader>() + SLUG.len();
+pub(super) const WAIT_TURNS: usize = 1000;
+pub(super) const POLL_WAIT: Duration = Duration::from_millis(10);
 const SLUG: &str = "app";
 const IMAGE_LEN: usize = size_of::<NakHeader>();
 
@@ -111,6 +113,108 @@ impl ResponsePart {
         len: IMAGE_LEN,
         is_fin: true,
     };
+}
+
+#[rustfmt::skip]
+pub(super) struct ClientRig {
+    pub(super) net_loop : NetLoop,
+    /// Held open so `take_commands` does not read a closed channel as `Stop`.
+    _commands           : Sender<Command>,
+    loads               : Receiver<LoadResult>,
+    pub(super) results  : Vec<(u64, Result<(), LoadError>)>,
+    pub(super) tcp      : TcpPeer,
+    pub(super) now      : Instant,
+}
+
+impl ClientRig {
+    pub(super) fn start(now: Instant) -> Self {
+        let (net_loop, commands, loads) = build_loop();
+        Self {
+            net_loop,
+            _commands: commands,
+            loads,
+            results: Vec::new(),
+            tcp: TcpPeer::start(),
+            now,
+        }
+    }
+
+    pub(super) fn create_job(&self, ticket: u64) -> Job {
+        Job::new(ticket, JobKind::Image, "/", self.now)
+    }
+
+    pub(super) fn add_job(&mut self, ticket: u64) {
+        let job = self.create_job(ticket);
+        self.find_origin().jobs.push(job);
+    }
+
+    pub(super) fn turn(&mut self) {
+        self.tcp.serve();
+        let mut events = Events::with_capacity(EVENT_CAPACITY);
+        self.net_loop
+            .poll
+            .poll(&mut events, Some(Duration::ZERO))
+            .unwrap();
+        assert!(self.net_loop.run_turn(&events, self.now, TURN_BUDGET));
+        self.collect_results();
+    }
+
+    pub(super) fn run_until(&mut self, is_done: impl Fn(&Self) -> bool) {
+        let mut events = Events::with_capacity(EVENT_CAPACITY);
+        for _ in 0..WAIT_TURNS {
+            self.tcp.serve();
+            if is_done(self) {
+                return;
+            }
+            self.net_loop
+                .poll
+                .poll(&mut events, Some(POLL_WAIT))
+                .unwrap();
+            assert!(self.net_loop.run_turn(&events, self.now, TURN_BUDGET));
+            self.collect_results();
+        }
+        panic!("the loop reaches the state the row waits for");
+    }
+
+    pub(super) fn find_origin(&mut self) -> &mut Origin {
+        self.net_loop.origins.values_mut().next().unwrap()
+    }
+
+    pub(super) fn find_job(&self, ticket: u64) -> &Job {
+        let origin = self.net_loop.origins.values().next().unwrap();
+        origin
+            .jobs
+            .iter()
+            .find(|job| job.ticket == ticket)
+            .expect("the origin holds the job")
+    }
+
+    pub(super) fn live_transports(&self) -> Option<(Transport, Option<Transport>)> {
+        match &self.net_loop.origins.values().next()?.phase {
+            Phase::Live { main, side } => {
+                Some((main.transport(), side.as_ref().map(Conn::transport)))
+            }
+            Phase::Resolving | Phase::Racing(_) => None,
+        }
+    }
+
+    pub(super) fn loads_len(&self) -> usize {
+        self.results.len()
+    }
+
+    pub(super) fn take_results(&mut self) -> Vec<(u64, Result<(), LoadError>)> {
+        mem::take(&mut self.results)
+    }
+
+    fn collect_results(&mut self) {
+        for result in self.loads.try_iter() {
+            let outcome = match result.payload {
+                LoadPayload::Image(outcome) => outcome.map(|_| ()),
+                LoadPayload::Symbol(_) => unreachable!("the rows load images"),
+            };
+            self.results.push((result.ticket, outcome));
+        }
+    }
 }
 
 pub(super) fn build_test_delegation(publisher_key: &[u8; 32]) -> Vec<u8> {

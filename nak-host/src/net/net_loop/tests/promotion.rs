@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ops::{Deref, DerefMut};
 
 use bytes::{Bytes, BytesMut};
 use quinn_proto::crypto::rustls::QuicServerConfig;
@@ -6,14 +7,14 @@ use quinn_proto::{Connection, ConnectionHandle, Dir, Event, ServerConfig, Stream
 
 use nak_transport::{ServerSessionStore, build_server_quic_config};
 
-use super::tcp_peer::{SECS_PER_DAY, SERVER_KEY, TcpPeer, build_test_delegation};
+use super::tcp_peer::{
+    ClientRig, POLL_WAIT, SECS_PER_DAY, SERVER_KEY, WAIT_TURNS, build_test_delegation,
+};
 use super::*;
 
 const QUIC_SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
 const QUIC_CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
 const OTHER_PUBLISHER_KEY: [u8; 32] = [0x2a; 32];
-const WAIT_TURNS: usize = 1000;
-const POLL_WAIT: Duration = Duration::from_millis(10);
 const DEADLINE_TURNS: usize = 100;
 
 #[test]
@@ -297,45 +298,24 @@ fn a_cancelled_quic_job_clears_its_probe_while_a_job_drains_on_tcp() {
     assert!(rig.take_results().is_empty());
 }
 
-#[rustfmt::skip]
 struct Rig {
-    net_loop  : NetLoop,
-    /// Held open so `take_commands` does not read a closed channel as `Stop`.
-    _commands : Sender<Command>,
-    loads     : Receiver<LoadResult>,
-    results   : Vec<(u64, Result<(), LoadError>)>,
-    key       : OriginKey,
-    tcp       : TcpPeer,
-    quic      : QuicPeer,
-    now       : Instant,
+    client: ClientRig,
+    key: OriginKey,
+    quic: QuicPeer,
 }
 
 impl Rig {
     fn start(expected: Option<[u8; 32]>, quic_server: Arc<ServerConfig>) -> Self {
-        let (commands, received) = mpsc::channel();
-        let (results, loads) = mpsc::channel();
-        let net_loop = NetLoop::new(
-            received,
-            results,
-            WakeProxy::default(),
-            Transports::TCP_ONLY,
-        )
-        .unwrap();
-        let tcp = TcpPeer::start();
+        let client = ClientRig::start(Instant::now());
         let key = OriginKey {
             host: Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            port: tcp.address.port(),
+            port: client.tcp.address.port(),
             expected,
         };
         Self {
-            net_loop,
-            _commands: commands,
-            loads,
-            results: Vec::new(),
+            client,
             key,
-            tcp,
             quic: QuicPeer::new(quic_server),
-            now: Instant::now(),
         }
     }
 
@@ -343,36 +323,24 @@ impl Rig {
         build_client_quic_config(self.key.expected, Arc::new(SystemClock)).unwrap()
     }
 
-    fn create_job(&self, ticket: u64) -> Job {
-        Job::new(ticket, JobKind::Image, "/", self.now)
-    }
-
-    fn add_job(&mut self, ticket: u64) {
-        let job = self.create_job(ticket);
-        self.net_loop
-            .origins
-            .get_mut(&self.key)
-            .unwrap()
-            .jobs
-            .push(job);
-    }
-
     fn race(&mut self, jobs: Vec<Job>, quic_config: ClientConfig) {
         let tcp_config = build_client_tls_config(self.key.expected, Arc::new(SystemClock)).unwrap();
+        let now = self.now;
         let race = Box::new(Race {
             address: self.tcp.address,
             remaining: VecDeque::new(),
             server_name: "127.0.0.1".to_owned(),
-            racer: ConnectRacer::new(self.now),
-            quic: Some(self.quic.connect(quic_config, self.now)),
+            racer: ConnectRacer::new(now),
+            quic: Some(self.quic.connect(quic_config, now)),
             tcp: None,
             quic_error: None,
             tcp_error: None,
             last_error: None,
             tcp_config,
         });
+        let key = self.key.clone();
         self.net_loop.origins.insert(
-            self.key.clone(),
+            key,
             Origin {
                 jobs,
                 phase: Phase::Racing(race),
@@ -402,14 +370,15 @@ impl Rig {
     }
 
     fn exchange_quic(&mut self) {
-        let clients = self
+        let Self { client, quic, .. } = self;
+        let clients = client
             .net_loop
             .origins
             .values_mut()
             .flat_map(|origin| origin.phase.conns_mut())
             .filter_map(Conn::quic_mut)
             .collect();
-        self.quic.exchange(clients, self.now);
+        quic.exchange(clients, client.now);
     }
 
     fn fail_tcp(&mut self) {
@@ -422,12 +391,13 @@ impl Rig {
     /// The client turn runs before `serve`, so the client has not read the flight when this returns.
     fn send_server_flight(&mut self) {
         let mut events = Events::with_capacity(EVENT_CAPACITY);
+        let now = self.now;
         for _ in 0..WAIT_TURNS {
             self.net_loop
                 .poll
                 .poll(&mut events, Some(POLL_WAIT))
                 .unwrap();
-            assert!(self.net_loop.run_turn(&events, self.now, TURN_BUDGET));
+            assert!(self.net_loop.run_turn(&events, now, TURN_BUDGET));
             self.tcp.serve();
             if self.tcp.has_sent_server_flight() {
                 return;
@@ -458,50 +428,8 @@ impl Rig {
         panic!("the client reads the flight of the server");
     }
 
-    fn turn(&mut self) {
-        self.tcp.serve();
-        let mut events = Events::with_capacity(EVENT_CAPACITY);
-        self.net_loop
-            .poll
-            .poll(&mut events, Some(Duration::ZERO))
-            .unwrap();
-        assert!(self.net_loop.run_turn(&events, self.now, TURN_BUDGET));
-        self.collect_results();
-    }
-
-    /// Runs turns at the same `now` on real readiness until `is_done` holds, whatever the moment the kernel delivers
-    /// the bytes.
-    fn run_until(&mut self, is_done: impl Fn(&Self) -> bool) {
-        let mut events = Events::with_capacity(EVENT_CAPACITY);
-        for _ in 0..WAIT_TURNS {
-            self.tcp.serve();
-            self.net_loop
-                .poll
-                .poll(&mut events, Some(POLL_WAIT))
-                .unwrap();
-            assert!(self.net_loop.run_turn(&events, self.now, TURN_BUDGET));
-            self.collect_results();
-            if is_done(self) {
-                return;
-            }
-        }
-        panic!("the loop reaches the state the row waits for");
-    }
-
-    fn live_transports(&self) -> Option<(Transport, Option<Transport>)> {
-        match &self.net_loop.origins.get(&self.key)?.phase {
-            Phase::Live { main, side } => {
-                Some((main.transport(), side.as_ref().map(Conn::transport)))
-            }
-            Phase::Resolving | Phase::Racing(_) => None,
-        }
-    }
-
     fn find_live_conn(&mut self, transport: Transport) -> &mut Conn {
-        self.net_loop
-            .origins
-            .get_mut(&self.key)
-            .unwrap()
+        self.find_origin()
             .phase
             .conns_mut()
             .find(|conn| conn.transport() == transport)
@@ -513,36 +441,24 @@ impl Rig {
         conn.quic_mut().unwrap().connection.is_closed()
     }
 
-    fn find_job(&self, ticket: u64) -> &Job {
-        self.net_loop.origins[&self.key]
-            .jobs
-            .iter()
-            .find(|job| job.ticket == ticket)
-            .expect("the origin holds the job")
-    }
-
     fn find_sent_transport(&self, ticket: u64) -> Option<Transport> {
         self.find_job(ticket)
             .sent
             .map(|sent| sent.stream.transport())
     }
+}
 
-    fn loads_len(&self) -> usize {
-        self.results.len()
+impl Deref for Rig {
+    type Target = ClientRig;
+
+    fn deref(&self) -> &ClientRig {
+        &self.client
     }
+}
 
-    fn take_results(&mut self) -> Vec<(u64, Result<(), LoadError>)> {
-        mem::take(&mut self.results)
-    }
-
-    fn collect_results(&mut self) {
-        for result in self.loads.try_iter() {
-            let outcome = match result.payload {
-                LoadPayload::Image(outcome) => outcome.map(|_| ()),
-                LoadPayload::Symbol(_) => unreachable!("the rows load images"),
-            };
-            self.results.push((result.ticket, outcome));
-        }
+impl DerefMut for Rig {
+    fn deref_mut(&mut self) -> &mut ClientRig {
+        &mut self.client
     }
 }
 

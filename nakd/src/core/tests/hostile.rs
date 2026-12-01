@@ -2377,6 +2377,59 @@ fn one_summary_adds_up_the_rejections_of_every_worker() {
     assert!(lines[0].contains("protocol_error=1"), "{lines:?}");
 }
 
+#[test]
+fn a_refused_head_with_a_short_fin_keeps_the_tcp_connection_split_or_coalesced() {
+    for coalesced in [false, true] {
+        let mut harness = Harness::new();
+        harness.dir.write("page.bin", b"page");
+        let mut client = harness.connect_tcp();
+        let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+        let mut batch = Vec::new();
+        let mux = client.link.mux_mut();
+        let refused = mux
+            .open_stream(
+                build_request(WIRE_OP_QUERY, b"", b"/missing.bin", b"", 10),
+                MUX_FILE_INITIAL_CREDIT,
+                false,
+            )
+            .unwrap();
+        mux.send_data(refused, Bytes::from_static(b"abc"), false);
+        if !coalesced {
+            client.link.write_tls(&mut scratch, &mut batch).unwrap();
+            assert!(
+                harness
+                    .core
+                    .handle_tcp_bytes(client.id, &batch, harness.now)
+            );
+            batch.clear();
+        }
+        client.link.mux_mut().send_data(refused, Bytes::new(), true);
+        let sibling = client
+            .link
+            .mux_mut()
+            .open_stream(
+                build_request(WIRE_OP_QUERY, b"", b"/page.bin", b"", 0),
+                MUX_FILE_INITIAL_CREDIT,
+                true,
+            )
+            .unwrap();
+        client.link.write_tls(&mut scratch, &mut batch).unwrap();
+        let is_open = harness
+            .core
+            .handle_tcp_bytes(client.id, &batch, harness.now);
+        assert!(
+            is_open,
+            "coalesced {coalesced}: the short FIN of a refused stream"
+        );
+        let replies = harness.read_tcp_replies(&mut client, &[sibling]);
+        assert_eq!(
+            replies[&sibling],
+            build_unary_ok(b"page"),
+            "coalesced {coalesced}"
+        );
+    }
+}
+
 pub(super) fn send_client_flight(
     core: &mut ServerCore,
     client: &mut QuicClient,

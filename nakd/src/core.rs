@@ -2216,7 +2216,11 @@ impl TcpPeer {
                 self.take(id, stream_id, &payload, backends, jobs, now)?;
             }
             MuxEvent::Fin { stream_id } => {
-                let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
+                let Some(exchange) = self
+                    .exchanges
+                    .get_mut(&stream_id)
+                    .filter(|exchange| !exchange.is_recv_done)
+                else {
                     return Ok(());
                 };
                 exchange.on_recv_fin()?;
@@ -2260,7 +2264,13 @@ impl TcpPeer {
         now: Instant,
     ) -> Result<(), Violation> {
         let mux = self.link.mux_mut();
-        let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
+        // A refused head keeps its exchange until its answer leaves, so its later bytes in the batch read as on a
+        // forgotten stream
+        let Some(exchange) = self
+            .exchanges
+            .get_mut(&stream_id)
+            .filter(|exchange| !exchange.is_recv_done)
+        else {
             mux.on_bytes_consumed(
                 stream_id,
                 bytes.len() as u32,

@@ -889,7 +889,8 @@ fn handshake_5s_and_slowloris_10s_header_timeouts_close_stalled_quic_and_tcp_con
 }
 
 #[test]
-fn mux_protocol_error_rejection_summary_60s_cadence_and_daily_delegation_warning() {
+fn the_first_summary_prints_at_once_a_rollup_after_60s_and_the_first_one_after_a_quiet_minute_at_once()
+ {
     let dir = TempDir::create("logs-site");
     dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
     let keys = TempDir::create("logs-keys");
@@ -949,28 +950,37 @@ fn mux_protocol_error_rejection_summary_60s_cadence_and_daily_delegation_warning
     );
     assert_eq!(core.shared().active_connections(), 0);
 
-    // Before 60s elapses, rejection summary stays buffered
+    assert_eq!(core.shared().find_next_housekeeping_at(t0, NOW), Some(t0));
+    assert_eq!(
+        core.shared().run_housekeeping(t0, NOW),
+        ["rejected 2 connections (max_connections=1, protocol_error=1)"]
+    );
+
+    let t1 = t0 + Duration::from_secs(10);
+    core.shared()
+        .record_rejection(0, RejectionReason::MaxConnections, t1);
+    let rollup_at = t0 + REJECTION_SUMMARY_INTERVAL;
     assert!(
         core.shared()
-            .run_housekeeping(t0 + Duration::from_secs(59), NOW + 59)
+            .run_housekeeping(rollup_at - Duration::from_secs(1), NOW + 59)
+            .is_empty()
+    );
+    assert_eq!(
+        core.shared().run_housekeeping(rollup_at, NOW + 60),
+        ["rejected 1 connection in last 60s (max_connections=1)"]
+    );
+    assert!(
+        core.shared()
+            .run_housekeeping(rollup_at + REJECTION_SUMMARY_INTERVAL, NOW + 120)
             .is_empty()
     );
 
-    // At +60s, one aggregated summary line flushes grouped by reason, and the following quiet 60s stays silent
-    let lines = core
-        .shared()
-        .run_housekeeping(t0 + REJECTION_SUMMARY_INTERVAL, NOW + 60);
-    assert_eq!(lines.len(), 1);
-    assert!(
-        lines[0].contains("rejected 2 connections in last 60s"),
-        "{lines:?}"
-    );
-    assert!(lines[0].contains("max_connections=1"), "{lines:?}");
-    assert!(lines[0].contains("protocol_error=1"), "{lines:?}");
-    assert!(
-        core.shared()
-            .run_housekeeping(t0 + 2 * REJECTION_SUMMARY_INTERVAL, NOW + 120)
-            .is_empty()
+    let t2 = rollup_at + REJECTION_SUMMARY_INTERVAL + Duration::from_secs(5);
+    core.shared()
+        .record_rejection(0, RejectionReason::ProtocolError, t2);
+    assert_eq!(
+        core.shared().run_housekeeping(t2, NOW + 125),
+        ["rejected 1 connection (protocol_error=1)"]
     );
 
     // Daily delegation expiry warning fires upon entering the 14-day window, repeats every 24h, and handles post-expiry
@@ -2324,6 +2334,31 @@ fn tcp_stops_at_the_cap_of_the_open_file_limit_while_quic_still_admits() {
 
     guards.pop();
     assert!(shared.admit_tcp(next, now).is_ok());
+}
+
+#[test]
+fn a_connection_at_the_memory_share_of_its_ip_is_refused_as_per_ip_memory_on_both_transports() {
+    let limits = ServerLimits {
+        max_memory_bytes: 64 << 20,
+        ..ServerLimits::default()
+    };
+    let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
+    let now = Instant::now();
+    let ip = IpKey::V4(5);
+    let mut full = shared.admit_tcp(ip, now).unwrap();
+    full.sync_memory(shared.rules().ip_cap, 0);
+    assert!(!shared.is_over_memory_cap());
+    let refused = shared.admit_tcp(ip, now).err();
+    assert_eq!(refused, Some(RejectionReason::PerIpMemory));
+    assert!(matches!(
+        shared.admit_quic(ip, true, now),
+        QuicDecision::Refuse(RejectionReason::PerIpMemory)
+    ));
+    shared.record_rejection(0, refused.unwrap(), now);
+    assert_eq!(
+        shared.run_housekeeping(now, NOW),
+        ["rejected 1 connection (per_ip_memory=1)"]
+    );
 }
 
 #[test]

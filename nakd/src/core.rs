@@ -51,7 +51,8 @@ use exchange::{
     find_body_deadline, find_header_deadline, find_next_deadline, find_send_deadline,
     forget_if_done,
 };
-use gates::{Gate, GateStep, PeerGates};
+pub(crate) use gates::Gate;
+use gates::{GateStep, PeerGates};
 use upstream_table::{ConnPhase, DialState, Park, UpstreamConn, UpstreamEnd, UpstreamTable};
 
 #[cfg(any(test, fuzzing))]
@@ -64,7 +65,7 @@ const TIMER_FLOOR: Duration = Duration::from_millis(1);
 const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
 /// The allocation of `Bytes::from_owner` and the slot that `quinn-proto` or `TcpMux` keeps for each tracked chunk.
 const TRACKED_CHUNK_OVERHEAD: usize = 128;
-const GATE_COUNT: usize = 4;
+pub(crate) const GATE_COUNT: usize = 4;
 const MAX_DIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
 const QUIC_CRYPTO_ERROR_START: u64 = 0x0100;
 const QUIC_CRYPTO_ERROR_END: u64 = 0x01FF;
@@ -785,7 +786,7 @@ impl ServerCore {
             return conn.response.read_len();
         }
         let target = conn.target;
-        let park = self.find_client_park(target);
+        let park = self.find_client_park(target, now);
         let Some(conn) = self.jobs.upstreams.conns.get_mut(&id) else {
             return 0;
         };
@@ -960,7 +961,9 @@ impl ServerCore {
                     {
                         peer.armed_deadline = None;
                         if !peer.connection.is_closed() {
-                            for stream_id in answer_gate_timeouts(&mut peer.exchanges, now) {
+                            for stream_id in
+                                answer_gate_timeouts(&mut peer.exchanges, &self.jobs.shared, now)
+                            {
                                 peer.write_stream(handle, stream_id, &mut self.jobs, now, false);
                             }
                             if peer.handshake_deadline.is_some_and(|due| now >= due) {
@@ -995,7 +998,9 @@ impl ServerCore {
                     if peer.link.is_closing() {
                         continue;
                     }
-                    let has_answers = !answer_gate_timeouts(&mut peer.exchanges, now).is_empty();
+                    let has_answers =
+                        !answer_gate_timeouts(&mut peer.exchanges, &self.jobs.shared, now)
+                            .is_empty();
                     let timeout_reason = if peer.handshake_deadline.is_some_and(|due| now >= due) {
                         Some(Some(RejectionReason::HandshakeTimeout))
                     } else if peer.find_header_deadline().is_some_and(|due| now >= due) {
@@ -1377,7 +1382,7 @@ impl ServerCore {
         }
     }
 
-    fn find_client_park(&mut self, target: ExchangeTarget) -> Option<Park> {
+    fn find_client_park(&mut self, target: ExchangeTarget, now: Instant) -> Option<Park> {
         let (exchange, guard, gates) = match target {
             ExchangeTarget::Quic {
                 handle,
@@ -1410,6 +1415,7 @@ impl ServerCore {
             return Some(Park::Client);
         }
         if !guard.passes_memory_gates() {
+            self.jobs.shared.record_queued(Gate::Read, now);
             gates.pause(Gate::Read, target.peer(), &mut self.jobs);
             return Some(Park::Gate);
         }
@@ -2115,7 +2121,7 @@ impl QuicPeer {
             stream_id: id,
         };
         self.gates
-            .schedule_next_chunk(&mut self.exchanges, &self.guard, target, id, jobs);
+            .schedule_next_chunk(&mut self.exchanges, &self.guard, target, id, jobs, now);
         self.sync_memory();
         forget_if_done(&mut self.exchanges, id);
     }
@@ -2376,6 +2382,7 @@ impl TcpPeer {
                 ExchangeTarget::Tcp { id, stream_id },
                 stream_id,
                 jobs,
+                now,
             );
         }
         self.exchanges.retain(|_, exchange| !exchange.is_done());

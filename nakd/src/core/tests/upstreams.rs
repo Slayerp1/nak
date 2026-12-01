@@ -549,7 +549,8 @@ fn a_write_error_drops_the_request_and_a_response_already_sent_still_reaches_the
 }
 
 #[test]
-fn a_parked_upstream_read_resumes_without_a_socket_event_on_its_client_and_at_the_gate_of_reads() {
+fn a_parked_upstream_read_counts_as_a_reply_read_and_resumes_on_its_client_and_at_the_gate_of_reads()
+ {
     let body = vec![4u8; 3 * 64 * 1024];
     let reply = build_reply(OUTCOME_OK, CONTENT_BYTES, 0, &body);
     for transport in [Transport::Quic, Transport::Tcp] {
@@ -579,6 +580,18 @@ fn a_parked_upstream_read_resumes_without_a_socket_event_on_its_client_and_at_th
             "{transport:?}"
         );
         assert!(harness.core.jobs.upstreams.is_parked_at_gate(id));
+        let queued: Vec<String> = harness
+            .core
+            .shared()
+            .run_housekeeping(harness.now, 0)
+            .into_iter()
+            .filter(|line| line.starts_with("queued "))
+            .collect();
+        assert_eq!(
+            queued,
+            ["queued 1 operation (reply_read=1)"],
+            "{transport:?}"
+        );
         let deadline = harness.core.jobs.upstreams.conns[&id].deadline;
         assert_eq!(
             deadline, None,
@@ -784,7 +797,7 @@ fn the_unary_ops_keep_an_eighth_of_the_sockets_and_a_stream_at_its_share_answers
         let summary = harness.take_summary();
         assert_eq!(
             summary,
-            ["refused 1 upstream stream in last 60s (stream share of --max-upstream-sockets)"],
+            ["returned Busy for 1 request (stream_share=1)"],
             "{transport:?}"
         );
         drop(held);
@@ -818,6 +831,32 @@ fn the_unary_ops_keep_an_eighth_of_the_sockets_and_a_stream_at_its_share_answers
 }
 
 #[test]
+fn a_stream_whose_share_fills_while_its_body_uploads_answers_busy_at_its_start() {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
+        let shared = harness.core.shared().clone();
+        let cap = shared.max_upstream_sockets();
+        let mut client = Client::connect(&mut harness, transport);
+        let request = build_upload(WIRE_OP_STREAM, b"/chat", &[6u8; 1024]);
+        let (sent, last) = request.split_at(request.len() - 1);
+        let key = client.send_unfinished(&mut harness, sent);
+        let held = hold_sockets(&shared, cap - cap / 8);
+        client.send_rest(&mut harness, key, last);
+        assert_eq!(
+            client.read(&mut harness, key),
+            Seen::Done(build_gateway_error(TRANSPORT_ERR_BUSY)),
+            "{transport:?}"
+        );
+        assert_eq!(
+            harness.take_summary(),
+            ["returned Busy for 1 request (stream_share=1)"],
+            "{transport:?}"
+        );
+        drop(held);
+    }
+}
+
+#[test]
 fn a_stream_parked_at_a_closed_gate_answers_busy_from_its_step_once_the_share_fills() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
@@ -842,7 +881,7 @@ fn a_stream_parked_at_a_closed_gate_answers_busy_from_its_step_once_the_share_fi
         assert_eq!(shared.waiting_request_bytes(), 0, "{transport:?}");
         assert_eq!(
             harness.take_summary(),
-            ["refused 1 upstream stream in last 60s (stream share of --max-upstream-sockets)"],
+            ["returned Busy for 1 request (stream_share=1)"],
             "{transport:?}"
         );
         drop((held, filler));
@@ -876,6 +915,11 @@ fn a_request_at_the_socket_gate_answers_timeout_at_sixty_seconds_and_a_reset_can
             "{transport:?} the deadline answers without a socket event"
         );
         assert_eq!(shared.waiting_request_bytes(), 0, "{transport:?}");
+        assert_eq!(
+            harness.take_summary(),
+            ["returned Timeout for 1 request (upstream_socket_gate)"],
+            "{transport:?}"
+        );
 
         let key = client.send_unfinished(&mut harness, &request);
         assert!(shared.waiting_request_bytes() >= GATE_BODY, "{transport:?}");
@@ -1306,9 +1350,7 @@ fn a_dial_that_meets_a_full_backlog_dials_again_until_it_connects_or_its_five_se
     );
     assert_eq!(
         harness.take_summary(),
-        [
-            "upstream 127.0.0.1:9001 failed 1 time in last 60s, last: a dial without a connection in 5s"
-        ]
+        ["upstream 127.0.0.1:9001 failed 1 time, last: a dial without a connection in 5s"]
     );
 }
 
@@ -1756,9 +1798,7 @@ fn a_query_on_a_stale_reused_socket_goes_once_more_over_a_fresh_dial_and_the_fai
         );
         assert_eq!(
             harness.take_summary(),
-            [
-                "upstream 127.0.0.1:9001 failed 1 time in last 60s, last: an EOF before the response head"
-            ],
+            ["upstream 127.0.0.1:9001 failed 1 time, last: an EOF before the response head"],
             "{transport:?}"
         );
     }
@@ -2198,7 +2238,7 @@ fn a_live_stream_whose_upstream_stops_reading_its_body_after_ok_closes_after_six
 }
 
 #[test]
-fn the_summary_has_one_line_for_each_failing_address_and_one_for_the_refused_streams() {
+fn the_summary_has_one_line_for_each_failing_address_and_one_for_the_busy_answers() {
     let mut harness = Harness::with_upstreams(
         ServerLimits::default(),
         &["127.0.0.1:9001", "hello=127.0.0.1:9002"],
@@ -2245,12 +2285,60 @@ fn the_summary_has_one_line_for_each_failing_address_and_one_for_the_refused_str
     assert_eq!(
         harness.take_summary(),
         [
-            format!("upstream 127.0.0.1:9001 failed 2 times in last 60s, last: {timed_out}"),
-            format!("upstream 127.0.0.1:9002 failed 1 time in last 60s, last: {refused}"),
-            "refused 1 upstream stream in last 60s (stream share of --max-upstream-sockets)"
-                .to_owned(),
+            format!("upstream 127.0.0.1:9001 failed 2 times, last: {timed_out}"),
+            format!("upstream 127.0.0.1:9002 failed 1 time, last: {refused}"),
+            "returned Busy for 1 request (stream_share=1)".to_owned(),
         ]
     );
+}
+
+#[test]
+fn a_static_read_a_file_open_a_router_job_and_an_upstream_socket_that_wait_count_in_the_queued_line()
+ {
+    let router = Router::new().query("/q", |_| Ok(crate::router::Reply::text("q")));
+    let mut harness = Harness::with_backends(
+        ServerLimits {
+            max_memory_bytes: 1 << 20,
+            ..ServerLimits::default()
+        },
+        router,
+        &["hello=127.0.0.1:9001"],
+    );
+    harness
+        .dir
+        .write("big.bin", &vec![0x5Au8; 4 * STATIC_CHUNK_SIZE]);
+    harness.dir.write("small.txt", b"small");
+    let shared = harness.core.shared().clone();
+    let mut client = harness.connect_tcp();
+    let open = |harness: &mut Harness, client: &mut TcpClient, slug: &[u8], route: &[u8]| {
+        let request = build_request(WIRE_OP_QUERY, slug, route, b"", 0);
+        let stream = client.link.mux_mut().open_stream(request, 0, true).unwrap();
+        harness.pump_tcp(client);
+        stream
+    };
+    let held = hold_sockets(&shared, shared.max_upstream_sockets());
+    open(&mut harness, &mut client, b"hello", b"/feed");
+    let download = open(&mut harness, &mut client, b"", b"/big.bin");
+    let mut other = shared.admit_tcp(IpKey::V4(77), harness.now).unwrap();
+    other.sync_memory(shared.rules().cap, 0);
+    open(&mut harness, &mut client, b"", b"/q");
+    open(&mut harness, &mut client, b"", b"/small.txt");
+    client
+        .link
+        .mux_mut()
+        .grant_credit(download, MUX_FILE_INITIAL_CREDIT);
+    harness.pump_tcp(&mut client);
+
+    let queued: Vec<String> = shared
+        .run_housekeeping(harness.now, 0)
+        .into_iter()
+        .filter(|line| line.starts_with("queued "))
+        .collect();
+    assert_eq!(
+        queued,
+        ["queued 4 operations (reply_read=1, file_open=1, router_job=1, upstream_socket=1)"]
+    );
+    drop((held, other));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2635,7 +2723,7 @@ impl Harness {
             .shared()
             .run_housekeeping(at, 0)
             .into_iter()
-            .filter(|line| line.starts_with("upstream ") || line.starts_with("refused "))
+            .filter(|line| line.starts_with("upstream ") || line.starts_with("returned "))
             .collect()
     }
 }

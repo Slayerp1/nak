@@ -9,7 +9,8 @@ use std::time::Instant;
 use nak_abi::wire::TRANSPORT_ERR_BUSY;
 
 use crate::limits::{
-    OpenFileGuard, PeerGuard, RouterJobSlot, SocketAcquire, UPSTREAM_TIMEOUT, UpstreamSlot,
+    BusyReason, OpenFileGuard, PeerGuard, RouterJobSlot, SocketAcquire, UPSTREAM_TIMEOUT,
+    UpstreamSlot,
 };
 use crate::router::RouterStart;
 use crate::static_files::DiskRequest;
@@ -18,7 +19,7 @@ use super::exchange::{BodyFlow, Exchange, Start, UpstreamStart};
 use super::{CallOp, ExchangeTarget, GATE_COUNT, Job, JobQueues, PeerTarget, RequestHead};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum Gate {
+pub(crate) enum Gate {
     Read,
     Open,
     Start,
@@ -26,8 +27,17 @@ pub(super) enum Gate {
 }
 
 impl Gate {
-    pub(super) const ALL: [Self; GATE_COUNT] =
+    pub(crate) const ALL: [Self; GATE_COUNT] =
         [Self::Read, Self::Open, Self::Start, Self::Upstream];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Read => "reply_read",
+            Self::Open => "file_open",
+            Self::Start => "router_job",
+            Self::Upstream => "upstream_socket",
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -81,11 +91,13 @@ impl PeerGates {
     ) -> bool {
         match start {
             Some(Start::Static(head)) => {
-                self.start_open(exchanges, guard, target, stream_id, head, jobs);
+                self.start_open(exchanges, guard, target, stream_id, head, jobs, now);
                 false
             }
             Some(Start::Router(start)) => {
-                self.start_job(exchanges, guard, target, stream_id, start, peer_ip, jobs);
+                self.start_job(
+                    exchanges, guard, target, stream_id, start, peer_ip, jobs, now,
+                );
                 false
             }
             Some(Start::Upstream(start)) => {
@@ -102,6 +114,7 @@ impl PeerGates {
         target: ExchangeTarget,
         stream_id: S,
         jobs: &mut JobQueues,
+        now: Instant,
     ) {
         let Some(exchange) = exchanges.get_mut(&stream_id) else {
             return;
@@ -119,6 +132,7 @@ impl PeerGates {
                 .push_back(Job::Disk(DiskRequest::ReadChunk { target, reader }));
         } else {
             exchange.body_flow = BodyFlow::PausedRead(reader);
+            jobs.shared.record_queued(Gate::Read, now);
             self.pause(Gate::Read, target.peer(), jobs);
         }
     }
@@ -202,6 +216,7 @@ impl PeerGates {
         start: Box<RouterStart>,
         peer_ip: IpAddr,
         jobs: &mut JobQueues,
+        now: Instant,
     ) {
         let Some(exchange) = exchanges.get_mut(&stream_id) else {
             return;
@@ -212,6 +227,7 @@ impl PeerGates {
             jobs.pending.push_back(Job::Router(job));
         } else {
             exchange.body_flow = BodyFlow::PausedStart(start);
+            jobs.shared.record_queued(Gate::Start, now);
             self.pause(Gate::Start, target.peer(), jobs);
         }
     }
@@ -224,6 +240,7 @@ impl PeerGates {
         stream_id: S,
         head: RequestHead,
         jobs: &mut JobQueues,
+        now: Instant,
     ) {
         let Some(exchange) = exchanges.get_mut(&stream_id) else {
             return;
@@ -237,6 +254,7 @@ impl PeerGates {
             }));
         } else {
             exchange.body_flow = BodyFlow::PausedOpen(head);
+            jobs.shared.record_queued(Gate::Open, now);
             self.pause(Gate::Open, target.peer(), jobs);
         }
     }
@@ -269,11 +287,12 @@ impl PeerGates {
                     start,
                     deadline: now + UPSTREAM_TIMEOUT,
                 };
+                jobs.shared.record_queued(Gate::Upstream, now);
                 self.pause(Gate::Upstream, target.peer(), jobs);
                 false
             }
             SocketAcquire::StreamShareFull => {
-                jobs.shared.record_refused_stream(now);
+                jobs.shared.record_busy(BusyReason::StreamShare, now);
                 exchange.answer_gate(TRANSPORT_ERR_BUSY);
                 true
             }

@@ -1038,10 +1038,52 @@ fn a_panicking_handler_answers_upstream_unavailable_and_counts_once_in_the_summa
         .run_housekeeping(harness.now + REJECTION_SUMMARY_INTERVAL, now_secs);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
-        lines[0].starts_with("handler panicked 1 time in last 60s, last: boom on purpose at "),
+        lines[0].starts_with("handler panicked 1 time, last: boom on purpose at "),
         "{lines:?}"
     );
     assert!(lines[0].contains("routes.rs:"), "{lines:?}");
+}
+
+#[test]
+fn a_body_without_room_and_a_reply_whose_gates_closed_before_its_handler_count_in_the_busy_line() {
+    let router = Router::new()
+        .query("/small", |_| Ok(RouteReply::text("small")))
+        .action("/post", |_| Ok(RouteReply::text("post")));
+    let mut harness = Harness::with_router(
+        ServerLimits {
+            max_memory_bytes: 256 * 1024,
+            ..ServerLimits::default()
+        },
+        router,
+    );
+    let mut client =
+        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    harness.hold_jobs = true;
+    let small = client.write(&build_request(WIRE_OP_QUERY, b"", b"/small", b"", 0), true);
+    harness.pump_quic(&mut client);
+    let Some(Job::Router(job)) = harness.core.poll_job() else {
+        panic!("the query passes its gate as a router job");
+    };
+    let cap = harness.core.shared().rules().cap;
+    let mut other = harness
+        .core
+        .shared()
+        .admit_tcp(IpKey::V4(13), harness.now)
+        .unwrap();
+    other.sync_memory(cap, 0);
+    let completion = job.start().unwrap().run(harness.now, &harness.ready);
+    harness.core.handle_completion(completion, harness.now);
+    harness.hold_jobs = false;
+    harness.pump_quic(&mut client);
+    let busy = Reply::Bytes(build_gateway_error(TRANSPORT_ERR_BUSY));
+    assert_eq!(client.read(small), busy);
+    let post = client.write(&build_upload(WIRE_OP_ACTION, b"/post", &[4u8; 1024]), true);
+    harness.pump_quic(&mut client);
+    assert_eq!(client.read(post), busy);
+
+    let lines = harness.core.shared().run_housekeeping(harness.now, 0);
+    assert_eq!(lines, ["returned Busy for 2 requests (body=1, reply=1)"]);
+    other.sync_memory(0, 0);
 }
 
 fn build_counted_post(calls: &Arc<AtomicUsize>) -> Router {

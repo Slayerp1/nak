@@ -23,7 +23,7 @@ use nak_abi::wire::{
 };
 
 use crate::catalog::Route;
-use crate::limits::{BODY_TIMEOUT, MemoryGuard, PeerGuard};
+use crate::limits::{BODY_TIMEOUT, BusyReason, MemoryGuard, PeerGuard, SharedLimits};
 use crate::router::{LeaseHandle, RouteMatch, RouterStart};
 use crate::static_files::{DiskRequest, STATIC_CHUNK_SIZE, StaticReader};
 use crate::stream::StreamFeed;
@@ -192,7 +192,7 @@ impl Exchange {
                 self.body_flow = BodyFlow::Upstream(jobs.upstreams.open(*start, target, slot, now));
             }
             (BodyFlow::PausedUpstream { .. }, GatePass::StreamShareFull) => {
-                jobs.shared.record_refused_stream(now);
+                jobs.shared.record_busy(BusyReason::StreamShare, now);
                 self.answer_gate(TRANSPORT_ERR_BUSY);
             }
             (BodyFlow::Upstream(handle), GatePass::Read) => {
@@ -303,7 +303,7 @@ impl Exchange {
                 Answer::Upstream(call)
                     if call.op == CallOp::Stream && guard.is_stream_share_full() =>
                 {
-                    guard.record_refused_stream(now);
+                    guard.record_busy(BusyReason::StreamShare, now);
                     self.response = Some(Response::gateway_error(TRANSPORT_ERR_BUSY));
                     None
                 }
@@ -324,6 +324,7 @@ impl Exchange {
                         guard: memory,
                     }));
                 } else {
+                    guard.record_busy(BusyReason::Body, now);
                     self.response = Some(Response::gateway_error(TRANSPORT_ERR_BUSY));
                 }
             }
@@ -637,6 +638,7 @@ pub(super) fn find_next_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<
 
 pub(super) fn answer_gate_timeouts<K: Copy>(
     exchanges: &mut HashMap<K, Exchange>,
+    shared: &SharedLimits,
     now: Instant,
 ) -> Vec<K> {
     let mut answered = Vec::new();
@@ -646,6 +648,7 @@ pub(super) fn answer_gate_timeouts<K: Copy>(
             answered.push(key);
         }
     }
+    shared.record_gate_timeouts(answered.len(), now);
     answered
 }
 

@@ -48,6 +48,7 @@ fn an_accept_error_pauses_the_listener_counts_the_pause_and_drains_the_backlog_a
         Err(io::Error::from_raw_os_error(ACCEPT_ERROR_CODE))
     });
     assert_eq!(io_loop.accept_paused_until, Some(started + RETRY_PAUSE));
+    assert_eq!(io_loop.find_next_deadline(started), Some(started));
     let now_secs = SystemClock.unix_secs().unwrap();
     let lines = io_loop
         .core
@@ -57,7 +58,7 @@ fn an_accept_error_pauses_the_listener_counts_the_pause_and_drains_the_backlog_a
     assert!(
         lines
             .iter()
-            .any(|line| line.starts_with("TCP accept paused 1 time ") && line.ends_with(&os_text)),
+            .any(|line| line.starts_with("TCP accept paused 1 time, ") && line.ends_with(&os_text)),
         "{lines:?}"
     );
     assert_eq!(
@@ -268,8 +269,7 @@ fn server_streams_multi_chunk_static_query_over_real_disk_pool_threads() {
 }
 
 #[test]
-fn a_handler_that_panics_on_a_router_thread_answers_and_leaves_the_thread_serving_with_one_summary_line()
- {
+fn a_handler_that_panics_on_a_router_thread_answers_and_leaves_the_thread_serving() {
     let dir = TempDir::create("router-panic");
     dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
     let keys = TempDir::create("router-panic-keys");
@@ -291,15 +291,6 @@ fn a_handler_that_panics_on_a_router_thread_answers_and_leaves_the_thread_servin
     );
     let ok = client.ask(build_request(WIRE_OP_QUERY, b"", b"/ok", b"", 0));
     assert_eq!(&ok[head_size..], b"ok");
-    let lines = server.shared.run_housekeeping(
-        Instant::now() + REJECTION_SUMMARY_INTERVAL,
-        SystemClock.unix_secs().unwrap(),
-    );
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(
-        lines[0].contains("handler panicked 1 time in last 60s, last: boom on a router thread at "),
-        "{lines:?}"
-    );
 }
 
 #[test]
@@ -617,7 +608,7 @@ fn an_idle_socket_closes_at_the_eof_or_the_stray_byte_of_its_upstream_and_counts
     assert_eq!(
         summary,
         [format!(
-            "upstream {} failed 2 times in last 60s, last: a byte past the end of the response body",
+            "upstream {} failed 2 times, last: a byte past the end of the response body",
             bench.address
         )]
     );

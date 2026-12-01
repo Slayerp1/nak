@@ -16,6 +16,7 @@ use mio::Waker;
 
 use nak_abi::wire::{MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, MUX_MAX_STREAMS};
 
+use crate::core::{GATE_COUNT, Gate};
 use crate::startup::{
     SECS_PER_DAY, ServerLimits, ServerSizing, first_expiry_warning_secs, format_count,
     format_expiry_warning,
@@ -30,7 +31,8 @@ pub(crate) const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const REJECTION_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_EXPIRY_POLL_SECS: u64 = 365 * SECS_PER_DAY;
-const REJECTION_COUNT: usize = 8;
+const REJECTION_COUNT: usize = 9;
+const BUSY_COUNT: usize = 3;
 const IP_SHARE_MULTIPLIER: usize = 8;
 const IP_SHARDS: usize = 64;
 const TRACKED_IPS_PER_CONNECTION: usize = 4;
@@ -60,18 +62,20 @@ impl IpKey {
 #[repr(usize)]
 pub(crate) enum RejectionReason {
     MemoryCap = 0,
-    MaxConnections = 1,
-    PerIpConnections = 2,
-    PerIpHandshakes = 3,
-    HandshakeTimeout = 4,
-    HeaderTimeout = 5,
-    TlsOrAlpn = 6,
-    ProtocolError = 7,
+    PerIpMemory = 1,
+    MaxConnections = 2,
+    PerIpConnections = 3,
+    PerIpHandshakes = 4,
+    HandshakeTimeout = 5,
+    HeaderTimeout = 6,
+    TlsOrAlpn = 7,
+    ProtocolError = 8,
 }
 
 impl RejectionReason {
     const ALL: [Self; REJECTION_COUNT] = [
         Self::MemoryCap,
+        Self::PerIpMemory,
         Self::MaxConnections,
         Self::PerIpConnections,
         Self::PerIpHandshakes,
@@ -84,6 +88,7 @@ impl RejectionReason {
     const fn label(self) -> &'static str {
         match self {
             Self::MemoryCap => "memory_cap",
+            Self::PerIpMemory => "per_ip_memory",
             Self::MaxConnections => "max_connections",
             Self::PerIpConnections => "per_ip_connections",
             Self::PerIpHandshakes => "per_ip_handshakes",
@@ -91,6 +96,26 @@ impl RejectionReason {
             Self::HeaderTimeout => "header_timeout",
             Self::TlsOrAlpn => "tls_or_alpn",
             Self::ProtocolError => "protocol_error",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum BusyReason {
+    Body = 0,
+    Reply = 1,
+    StreamShare = 2,
+}
+
+impl BusyReason {
+    const ALL: [Self; BUSY_COUNT] = [Self::Body, Self::Reply, Self::StreamShare];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Body => "body",
+            Self::Reply => "reply",
+            Self::StreamShare => "stream_share",
         }
     }
 }
@@ -203,7 +228,9 @@ pub(crate) struct SharedLimits {
     last_accept_error      : AtomicI32,
     handler_panics         : AtomicU64,
     last_handler_panic     : Mutex<Option<String>>,
-    refused_streams        : AtomicU64,
+    busy                   : [AtomicU64; BUSY_COUNT],
+    gate_timeouts          : AtomicU64,
+    queued                 : [AtomicU64; GATE_COUNT],
     upstream_failures      : Mutex<Vec<UpstreamFailures>>,
     wakers                 : OnceLock<Vec<Arc<Waker>>>,
     ip_hasher              : RandomState,
@@ -285,13 +312,17 @@ impl SharedLimits {
             last_accept_error: AtomicI32::new(0),
             handler_panics: AtomicU64::new(0),
             last_handler_panic: Mutex::new(None),
-            refused_streams: AtomicU64::new(0),
+            busy: std::array::from_fn(|_| AtomicU64::new(0)),
+            gate_timeouts: AtomicU64::new(0),
+            queued: std::array::from_fn(|_| AtomicU64::new(0)),
             upstream_failures: Mutex::new(Vec::new()),
             wakers: OnceLock::new(),
             ip_hasher: RandomState::new(),
             per_ip: std::array::from_fn(|_| CacheAligned(Mutex::new(HashMap::new()))),
             housekeeping: Mutex::new(Housekeeping {
                 next_summary_at: None,
+                last_summary_at: None,
+                is_immediate: false,
                 last_ip_sweep_at: None,
                 next_expiry_warning_secs,
             }),
@@ -526,8 +557,20 @@ impl SharedLimits {
         self.arm_summary(now);
     }
 
-    pub(crate) fn record_refused_stream(&self, now: Instant) {
-        self.refused_streams.fetch_add(1, Ordering::SeqCst);
+    pub(crate) fn record_busy(&self, reason: BusyReason, now: Instant) {
+        self.busy[reason as usize].fetch_add(1, Ordering::SeqCst);
+        self.arm_summary(now);
+    }
+
+    pub(crate) fn record_gate_timeouts(&self, count: usize, now: Instant) {
+        if count > 0 {
+            self.gate_timeouts.fetch_add(count as u64, Ordering::SeqCst);
+            self.arm_summary(now);
+        }
+    }
+
+    pub(crate) fn record_queued(&self, gate: Gate, now: Instant) {
+        self.queued[gate as usize].fetch_add(1, Ordering::SeqCst);
         self.arm_summary(now);
     }
 
@@ -659,12 +702,20 @@ impl SharedLimits {
             let mut state = self.housekeeping.lock().expect("housekeeping poisoned");
             if state.next_summary_at.is_some_and(|at| now >= at) {
                 state.next_summary_at = None;
+                state.last_summary_at = Some(now);
                 self.summary_armed.store(false, Ordering::SeqCst);
-                lines.extend(self.take_rejection_summary());
-                lines.extend(self.take_accept_pause_summary());
-                lines.extend(self.take_handler_panic_summary());
-                lines.extend(self.take_upstream_failure_summary());
-                lines.extend(self.take_refused_stream_summary());
+                let window = if state.is_immediate {
+                    String::new()
+                } else {
+                    format!(" in last {}s", REJECTION_SUMMARY_INTERVAL.as_secs())
+                };
+                lines.extend(self.take_rejection_summary(&window));
+                lines.extend(self.take_accept_pause_summary(&window));
+                lines.extend(self.take_handler_panic_summary(&window));
+                lines.extend(self.take_upstream_failure_summary(&window));
+                lines.extend(self.take_busy_summary(&window));
+                lines.extend(self.take_gate_timeout_summary(&window));
+                lines.extend(self.take_queued_summary(&window));
             }
             if now_secs >= state.next_expiry_warning_secs {
                 lines.push(format_expiry_warning(self.not_after, now_secs));
@@ -686,6 +737,8 @@ impl SharedLimits {
         lines
     }
 
+    /// Arms the first summary at `now` and the first one after 60 s of silence, and a rollup 60 s after the last
+    /// summary inside them, so a flood prints one batch of lines a minute.
     fn arm_summary(&self, now: Instant) {
         if self.summary_armed.load(Ordering::SeqCst) {
             return;
@@ -693,7 +746,12 @@ impl SharedLimits {
         let should_wake = {
             let mut state = self.housekeeping.lock().expect("housekeeping poisoned");
             if state.next_summary_at.is_none() {
-                state.next_summary_at = Some(now + REJECTION_SUMMARY_INTERVAL);
+                let rollup_at = state
+                    .last_summary_at
+                    .map(|last| last + REJECTION_SUMMARY_INTERVAL)
+                    .filter(|&at| at > now);
+                state.is_immediate = rollup_at.is_none();
+                state.next_summary_at = Some(rollup_at.unwrap_or(now));
                 self.summary_armed.store(true, Ordering::SeqCst);
                 true
             } else {
@@ -705,50 +763,25 @@ impl SharedLimits {
         }
     }
 
-    fn take_rejection_summary(&self) -> Option<String> {
+    fn take_rejection_summary(&self, window: &str) -> Option<String> {
         let mut counts = [0u64; REJECTION_COUNT];
         for worker in &self.rejections {
             for (slot, counter) in counts.iter_mut().zip(&worker.0) {
                 *slot += counter.swap(0, Ordering::SeqCst);
             }
         }
-        let total: u64 = counts.iter().sum();
-        if total == 0 {
-            return None;
-        }
-        let noun = if total == 1 {
-            "connection"
-        } else {
-            "connections"
-        };
-        let mut line = format!(
-            "rejected {total} {noun} in last {}s (",
-            REJECTION_SUMMARY_INTERVAL.as_secs()
-        );
-        let mut is_first = true;
-        for (reason, count) in RejectionReason::ALL.into_iter().zip(counts) {
-            if count == 0 {
-                continue;
-            }
-            if !is_first {
-                line.push_str(", ");
-            }
-            is_first = false;
-            let _ = write!(line, "{}={count}", reason.label());
-        }
-        line.push(')');
-        Some(line)
+        let labels = RejectionReason::ALL.map(RejectionReason::label);
+        format_reason_line("rejected", "connection", window, &labels, &counts)
     }
 
-    fn take_accept_pause_summary(&self) -> Option<String> {
+    fn take_accept_pause_summary(&self, window: &str) -> Option<String> {
         let pauses = self.accept_pauses.swap(0, Ordering::SeqCst);
         if pauses == 0 {
             return None;
         }
         let mut line = format!(
-            "TCP accept paused {} in last {}s",
-            format_count(pauses as usize, "time"),
-            REJECTION_SUMMARY_INTERVAL.as_secs()
+            "TCP accept paused {}{window}",
+            format_count(pauses as usize, "time")
         );
         let code = self.last_accept_error.load(Ordering::SeqCst);
         if code != 0 {
@@ -757,7 +790,7 @@ impl SharedLimits {
         Some(line)
     }
 
-    fn take_handler_panic_summary(&self) -> Option<String> {
+    fn take_handler_panic_summary(&self, window: &str) -> Option<String> {
         let panics = self.handler_panics.swap(0, Ordering::SeqCst);
         if panics == 0 {
             return None;
@@ -769,13 +802,12 @@ impl SharedLimits {
             .take()
             .unwrap_or_default();
         Some(format!(
-            "handler panicked {} in last {}s, last: {last}",
-            format_count(panics as usize, "time"),
-            REJECTION_SUMMARY_INTERVAL.as_secs()
+            "handler panicked {}{window}, last: {last}",
+            format_count(panics as usize, "time")
         ))
     }
 
-    fn take_upstream_failure_summary(&self) -> Vec<String> {
+    fn take_upstream_failure_summary(&self, window: &str) -> Vec<String> {
         let failures = mem::take(
             &mut *self
                 .upstream_failures
@@ -786,26 +818,41 @@ impl SharedLimits {
             .into_iter()
             .map(|entry| {
                 format!(
-                    "upstream {} failed {} in last {}s, last: {}",
+                    "upstream {} failed {}{window}, last: {}",
                     entry.address,
                     format_count(entry.count as usize, "time"),
-                    REJECTION_SUMMARY_INTERVAL.as_secs(),
                     entry.last
                 )
             })
             .collect()
     }
 
-    fn take_refused_stream_summary(&self) -> Option<String> {
-        let refused = self.refused_streams.swap(0, Ordering::SeqCst);
-        if refused == 0 {
-            return None;
-        }
-        Some(format!(
-            "refused {} in last {}s (stream share of --max-upstream-sockets)",
-            format_count(refused as usize, "upstream stream"),
-            REJECTION_SUMMARY_INTERVAL.as_secs()
-        ))
+    fn take_busy_summary(&self, window: &str) -> Option<String> {
+        let counts = self
+            .busy
+            .each_ref()
+            .map(|counter| counter.swap(0, Ordering::SeqCst));
+        let labels = BusyReason::ALL.map(BusyReason::label);
+        format_reason_line("returned Busy for", "request", window, &labels, &counts)
+    }
+
+    fn take_gate_timeout_summary(&self, window: &str) -> Option<String> {
+        let timeouts = self.gate_timeouts.swap(0, Ordering::SeqCst);
+        (timeouts > 0).then(|| {
+            format!(
+                "returned Timeout for {}{window} (upstream_socket_gate)",
+                format_count(timeouts as usize, "request")
+            )
+        })
+    }
+
+    fn take_queued_summary(&self, window: &str) -> Option<String> {
+        let counts = self
+            .queued
+            .each_ref()
+            .map(|counter| counter.swap(0, Ordering::SeqCst));
+        let labels = Gate::ALL.map(Gate::label);
+        format_reason_line("queued", "operation", window, &labels, &counts)
     }
 
     fn read_memory_gates(
@@ -887,7 +934,7 @@ impl SharedLimits {
             return Ok(());
         };
         if entry.counters.memory.load(Ordering::Relaxed) >= self.rules.ip_cap {
-            return Err(RejectionReason::MemoryCap);
+            return Err(RejectionReason::PerIpMemory);
         }
         if entry.connections >= self.limits.max_connections_per_ip {
             return Err(RejectionReason::PerIpConnections);
@@ -920,7 +967,7 @@ impl SharedLimits {
         self.evict_idle_ips_if_full(&mut table, ip_key, now);
         let entry = table.entry(ip_key).or_insert_with(|| IpEntry::new(now));
         if check_memory && entry.counters.memory.load(Ordering::Relaxed) >= self.rules.ip_cap {
-            return Err(RejectionReason::MemoryCap);
+            return Err(RejectionReason::PerIpMemory);
         }
         if entry.connections >= self.limits.max_connections_per_ip {
             return Err(RejectionReason::PerIpConnections);
@@ -1099,8 +1146,8 @@ impl PeerGuard {
         self.shared.is_stream_share_full(self.ip_counters.as_ref())
     }
 
-    pub(crate) fn record_refused_stream(&self, now: Instant) {
-        self.shared.record_refused_stream(now);
+    pub(crate) fn record_busy(&self, reason: BusyReason, now: Instant) {
+        self.shared.record_busy(reason, now);
     }
 
     // @SECURITY Attach per-IP memory and open-file counters as soon as a single-use 0-RTT session ticket opens an early
@@ -1339,10 +1386,13 @@ impl IpEntry {
     }
 }
 
+#[rustfmt::skip]
 struct Housekeeping {
-    next_summary_at: Option<Instant>,
-    last_ip_sweep_at: Option<Instant>,
-    next_expiry_warning_secs: u64,
+    next_summary_at          : Option<Instant>,
+    last_summary_at          : Option<Instant>,
+    is_immediate             : bool,
+    last_ip_sweep_at         : Option<Instant>,
+    next_expiry_warning_secs : u64,
 }
 
 /// Aligns a value to 128 bytes so another value does not share its cache lines, since x86 cores prefetch lines in pairs.
@@ -1390,6 +1440,33 @@ fn try_add_within(counter: &AtomicUsize, len: usize, fits: impl Fn(usize) -> boo
 /// `share_num <= share_den` the share fits a `usize`.
 fn calculate_share(count: usize, share_num: usize, share_den: usize) -> usize {
     (count as u128 * share_num as u128 / share_den as u128) as usize
+}
+
+fn format_reason_line(
+    prefix: &str,
+    noun: &str,
+    window: &str,
+    labels: &[&'static str],
+    counts: &[u64],
+) -> Option<String> {
+    let total: u64 = counts.iter().sum();
+    if total == 0 {
+        return None;
+    }
+    let mut line = format!("{prefix} {}{window} (", format_count(total as usize, noun));
+    let mut is_first = true;
+    for (label, &count) in labels.iter().zip(counts) {
+        if count == 0 {
+            continue;
+        }
+        if !is_first {
+            line.push_str(", ");
+        }
+        is_first = false;
+        let _ = write!(line, "{label}={count}");
+    }
+    line.push(')');
+    Some(line)
 }
 
 fn lock_ip_table(

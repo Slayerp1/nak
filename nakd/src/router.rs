@@ -24,7 +24,7 @@ use nak_abi::wire::{
 
 use crate::catalog::Catalog;
 use crate::core::{BodyOutcome, CallOp, Completion, CompletionSender, ExchangeTarget, RequestHead};
-use crate::limits::{MemoryGuard, RouterJobSlot};
+use crate::limits::{BusyReason, MemoryGuard, RouterJobSlot};
 use crate::stream::{StreamWriter, open_stream};
 
 const MIN_ROUTER_WORKERS: usize = 2;
@@ -454,6 +454,7 @@ impl StartedJob {
     pub(crate) fn run(self, now: Instant, ready: &CompletionSender) -> Completion {
         let Self(mut job) = self;
         let outcome = if !job.guard.passes_gates_again() {
+            job.guard.shared().record_busy(BusyReason::Reply, now);
             BodyOutcome::Failed(TRANSPORT_ERR_BUSY)
         } else {
             let ran = match &job.handler {

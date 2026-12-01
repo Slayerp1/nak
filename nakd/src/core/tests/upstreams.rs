@@ -580,6 +580,11 @@ fn a_parked_upstream_read_counts_as_a_reply_read_and_resumes_on_its_client_and_a
             "{transport:?}"
         );
         assert!(harness.core.jobs.upstreams.is_parked_at_gate(id));
+        assert_eq!(
+            harness.core.poll_upstream_read(id, harness.now),
+            0,
+            "{transport:?}"
+        );
         let queued: Vec<String> = harness
             .core
             .shared()

@@ -786,12 +786,15 @@ impl ServerCore {
             return conn.response.read_len();
         }
         let target = conn.target;
-        let park = self.find_client_park(target, now);
+        let park = self.find_client_park(target);
         let Some(conn) = self.jobs.upstreams.conns.get_mut(&id) else {
             return 0;
         };
         match park {
             Some(park) => {
+                if park == Park::Gate && conn.park != Some(Park::Gate) {
+                    self.jobs.shared.record_queued(Gate::Read, now);
+                }
                 conn.park = Some(park);
                 conn.restart_clock(now);
                 self.jobs.upstreams.sync_deadline(id);
@@ -1382,7 +1385,7 @@ impl ServerCore {
         }
     }
 
-    fn find_client_park(&mut self, target: ExchangeTarget, now: Instant) -> Option<Park> {
+    fn find_client_park(&mut self, target: ExchangeTarget) -> Option<Park> {
         let (exchange, guard, gates) = match target {
             ExchangeTarget::Quic {
                 handle,
@@ -1415,7 +1418,6 @@ impl ServerCore {
             return Some(Park::Client);
         }
         if !guard.passes_memory_gates() {
-            self.jobs.shared.record_queued(Gate::Read, now);
             gates.pause(Gate::Read, target.peer(), &mut self.jobs);
             return Some(Park::Gate);
         }

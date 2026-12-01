@@ -702,7 +702,6 @@ impl SharedLimits {
             let mut state = self.housekeeping.lock().expect("housekeeping poisoned");
             if state.next_summary_at.is_some_and(|at| now >= at) {
                 state.next_summary_at = None;
-                state.last_summary_at = Some(now);
                 self.summary_armed.store(false, Ordering::SeqCst);
                 let window = if state.is_immediate {
                     String::new()
@@ -716,6 +715,9 @@ impl SharedLimits {
                 lines.extend(self.take_busy_summary(&window));
                 lines.extend(self.take_gate_timeout_summary(&window));
                 lines.extend(self.take_queued_summary(&window));
+                if !lines.is_empty() {
+                    state.last_summary_at = Some(now);
+                }
             }
             if now_secs >= state.next_expiry_warning_secs {
                 lines.push(format_expiry_warning(self.not_after, now_secs));
@@ -1633,3 +1635,6 @@ impl CounterSnapshot {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

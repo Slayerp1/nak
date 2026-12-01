@@ -781,6 +781,46 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
     );
 }
 
+#[test]
+fn each_bind_order_gives_one_port_to_tcp_and_udp_on_every_bind_address() {
+    let binds = [
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+    ];
+    for order in [BindOrder::TcpFirst, BindOrder::UdpFirst] {
+        // An excluded UDP range of Windows can hold the TCP ports of many binds in a row
+        let sockets = (0..BIND_ATTEMPTS * 64)
+            .find_map(|_| match bind_all(&binds, 0, false, order) {
+                Ok(sockets) => Some(sockets),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::AddrInUse | ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    None
+                }
+                Err(error) => panic!("{order:?}: {error}"),
+            })
+            .unwrap_or_else(|| panic!("{order:?} found a port"));
+        assert_ne!(sockets.port, 0);
+        assert_eq!(sockets.tcp.len(), binds.len());
+        assert_eq!(sockets.udp.len(), binds.len());
+        for (listener, &ip) in sockets.tcp.iter().zip(&binds) {
+            assert_eq!(
+                listener.local_addr().unwrap(),
+                SocketAddr::new(ip, sockets.port)
+            );
+        }
+        for (socket, &ip) in sockets.udp.iter().zip(&binds) {
+            assert_eq!(
+                socket.local_addr().unwrap(),
+                SocketAddr::new(ip, sockets.port)
+            );
+        }
+    }
+}
+
 fn start_server(dir: &TempDir, keys: &TempDir, router: Router) -> Server {
     start_server_with_upstreams(dir, keys, router, Vec::new())
 }

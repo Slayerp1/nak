@@ -46,6 +46,8 @@ const UPSTREAM_TOKEN_BIT: usize = 1 << (usize::BITS - 1);
 const EVENT_CAPACITY: usize = 256;
 const LISTEN_BACKLOG: i32 = 1024;
 const BIND_ATTEMPTS: usize = 64;
+// Windows hands out TCP ports in order, and its excluded UDP ranges can cover hundreds of ports in a row
+const ALTERNATES_BIND_ORDER: bool = cfg!(windows);
 const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
 const TCP_READ_BUDGET: usize = TCP_READ_BUFFER_SIZE;
 const TCP_ACCEPT_BUDGET: usize = 64;
@@ -74,7 +76,8 @@ impl Server {
     /// the folder and upstreams of `site` as the `nakd` binary does.
     ///
     /// When `ServeOptions::port` is `Some(0)`, worker `0` binds TCP first to pick an ephemeral port shared across all
-    /// workers and UDP. When `router` holds routes, this installs a process-wide `std::panic::set_hook` once so
+    /// workers and UDP, and on Windows an attempt after a failed one binds UDP first and TCP on the port UDP got.
+    /// When `router` holds routes, this installs a process-wide `std::panic::set_hook` once so
     /// handler panics are recorded and silenced on stderr while other panics forward to the previous hook.
     pub fn start(site: &Site, router: Router) -> Result<Self, String> {
         router.check(&site.catalog, site.single_file.as_deref())?;
@@ -326,6 +329,12 @@ struct Sockets {
     udp: Vec<UdpSocket>,
     tcp: Vec<TcpListener>,
     port: u16,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum BindOrder {
+    TcpFirst,
+    UdpFirst,
 }
 
 struct TcpLink {
@@ -1457,8 +1466,13 @@ fn bind_worker_sockets(
     let reuse_port = worker_count > 1;
     let attempts = if port == 0 { BIND_ATTEMPTS } else { 1 };
     let mut last_error = None;
-    for _ in 0..attempts {
-        match bind_all_workers(binds, port, worker_count, reuse_port) {
+    for attempt in 0..attempts {
+        let order = if ALTERNATES_BIND_ORDER && attempt % 2 == 1 {
+            BindOrder::UdpFirst
+        } else {
+            BindOrder::TcpFirst
+        };
+        match bind_all_workers(binds, port, worker_count, reuse_port, order) {
             Ok(bound) => return Ok(bound),
             // Windows rejects binds in excluded port ranges with `PermissionDenied`, so ephemeral port 0 retries on both errors
             Err(error)
@@ -1480,6 +1494,7 @@ fn bind_all_workers(
     port: u16,
     worker_count: usize,
     reuse_port: bool,
+    order: BindOrder,
 ) -> io::Result<(Vec<Sockets>, u16)> {
     #[cfg(target_os = "linux")]
     if reuse_port && port != 0 {
@@ -1489,11 +1504,11 @@ fn bind_all_workers(
         }
     }
     let mut workers = Vec::with_capacity(worker_count);
-    let first = bind_all(binds, port, reuse_port)?;
+    let first = bind_all(binds, port, reuse_port, order)?;
     let resolved_port = first.port;
     workers.push(first);
     for _ in 1..worker_count {
-        workers.push(bind_all(binds, resolved_port, reuse_port)?);
+        workers.push(bind_all(binds, resolved_port, reuse_port, order)?);
     }
     Ok((workers, resolved_port))
 }
@@ -1531,8 +1546,21 @@ fn probe_udp_available(address: SocketAddr) -> io::Result<()> {
     probe.bind(&address.into())
 }
 
-fn bind_all(binds: &[IpAddr], initial_port: u16, reuse_port: bool) -> io::Result<Sockets> {
-    // Binding TCP first on port 0 lets Windows skip Hyper-V excluded TCP port ranges without probing blocked UDP ports
+// TCP first on port 0 lets Windows skip its excluded TCP ranges without probing blocked UDP ports, and Linux keeps that
+// order with its probes. Windows retries UDP first, since its TCP ports in a row can sit inside one excluded UDP range
+fn bind_all(
+    binds: &[IpAddr],
+    initial_port: u16,
+    reuse_port: bool,
+    order: BindOrder,
+) -> io::Result<Sockets> {
+    match order {
+        BindOrder::TcpFirst => bind_tcp_first(binds, initial_port, reuse_port),
+        BindOrder::UdpFirst => bind_udp_first(binds, initial_port, reuse_port),
+    }
+}
+
+fn bind_tcp_first(binds: &[IpAddr], initial_port: u16, reuse_port: bool) -> io::Result<Sockets> {
     let mut tcp = Vec::new();
     let mut port = initial_port;
     for &ip in binds {
@@ -1556,6 +1584,21 @@ fn bind_all(binds: &[IpAddr], initial_port: u16, reuse_port: bool) -> io::Result
     let mut udp = Vec::new();
     for &ip in binds {
         udp.push(bind_udp(SocketAddr::new(ip, port), reuse_port)?);
+    }
+    Ok(Sockets { udp, tcp, port })
+}
+
+fn bind_udp_first(binds: &[IpAddr], initial_port: u16, reuse_port: bool) -> io::Result<Sockets> {
+    let mut udp = Vec::new();
+    let mut port = initial_port;
+    for &ip in binds {
+        let socket = bind_udp(SocketAddr::new(ip, port), reuse_port)?;
+        port = socket.local_addr()?.port();
+        udp.push(socket);
+    }
+    let mut tcp = Vec::new();
+    for &ip in binds {
+        tcp.push(bind_tcp(SocketAddr::new(ip, port), reuse_port)?);
     }
     Ok(Sockets { udp, tcp, port })
 }

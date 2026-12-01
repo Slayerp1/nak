@@ -88,17 +88,11 @@ impl ConnectRacer {
 
     /// A TCP win leaves a QUIC attempt still in its handshake running, so the caller can move the origin onto QUIC
     /// once that handshake completes.
-    pub fn on_tcp_connected(&mut self) -> Option<RacerAction> {
-        match *self {
-            Self::WaitingOn(Transport::Tcp) | Self::RacingBoth => {
-                *self = Self::Won(Transport::Tcp);
-                None
-            }
-            Self::QuicOnly { .. }
-            | Self::WaitingOn(Transport::Quic)
-            | Self::Won(_)
-            | Self::Lost => None,
-        }
+    pub fn on_tcp_connected(&mut self) {
+        *self = match *self {
+            Self::WaitingOn(Transport::Tcp) | Self::RacingBoth => Self::Won(Transport::Tcp),
+            state => state,
+        };
     }
 }
 

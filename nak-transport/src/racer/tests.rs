@@ -16,7 +16,7 @@ fn tcp_starts_after_300_ms_or_on_a_quic_failure_and_only_a_quic_win_aborts_the_o
         Some(RacerAction::StartTcp)
     );
     assert_eq!(slow.poll_timeout(), None);
-    assert_eq!(slow.on_tcp_connected(), None);
+    slow.on_tcp_connected();
     assert_eq!(slow, ConnectRacer::Won(Transport::Tcp));
 
     let mut refused = ConnectRacer::new(start);
@@ -28,7 +28,7 @@ fn tcp_starts_after_300_ms_or_on_a_quic_failure_and_only_a_quic_win_aborts_the_o
         refused.handle_timeout(start + Duration::from_millis(5)),
         None
     );
-    assert_eq!(refused.on_tcp_connected(), None);
+    refused.on_tcp_connected();
     assert_eq!(refused, ConnectRacer::Won(Transport::Tcp));
 
     let mut fast = ConnectRacer::new(start);
@@ -39,13 +39,13 @@ fn tcp_starts_after_300_ms_or_on_a_quic_failure_and_only_a_quic_win_aborts_the_o
     let mut late_quic = ConnectRacer::new(start);
     late_quic.handle_timeout(start + FALLBACK_DELAY);
     assert_eq!(late_quic.on_quic_connected(), Some(RacerAction::AbortTcp));
-    assert_eq!(late_quic.on_tcp_connected(), None);
+    late_quic.on_tcp_connected();
     assert_eq!(late_quic, ConnectRacer::Won(Transport::Quic));
 
     let mut late_callback = ConnectRacer::new(start);
     late_callback.on_quic_terminal_error();
     assert_eq!(late_callback.on_quic_connected(), None);
-    assert_eq!(late_callback.on_tcp_connected(), None);
+    late_callback.on_tcp_connected();
     assert_eq!(late_callback, ConnectRacer::Won(Transport::Tcp));
 
     let mut down = ConnectRacer::new(start);

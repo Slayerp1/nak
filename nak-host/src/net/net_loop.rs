@@ -642,11 +642,13 @@ impl NetLoop {
                 if !conn.keeps_early_streams() {
                     origin.forget_sent(transport);
                 }
-                let action = match transport {
-                    Transport::Quic => race.racer.on_quic_connected(),
+                match transport {
+                    Transport::Quic => {
+                        let action = race.racer.on_quic_connected();
+                        self.act_on(&mut race, action, now);
+                    }
                     Transport::Tcp => race.racer.on_tcp_connected(),
-                };
-                self.act_on(&mut race, action, now);
+                }
             }
             *race.slot_mut(transport) = Some(conn);
         }
@@ -663,7 +665,6 @@ impl NetLoop {
                 if let Some(quic) = &mut side {
                     origin.take_back_sent(quic);
                 }
-                origin.forget_sent(other_transport(transport));
                 origin.send_jobs(&mut main, false, now, false);
                 RaceStep::Won { main, side }
             }
@@ -1092,13 +1093,6 @@ fn format_server_name(host: &Host) -> String {
     match host {
         Host::Name(name) => name.clone(),
         Host::Ip(ip) => ip.to_string(),
-    }
-}
-
-fn other_transport(transport: Transport) -> Transport {
-    match transport {
-        Transport::Quic => Transport::Tcp,
-        Transport::Tcp => Transport::Quic,
     }
 }
 

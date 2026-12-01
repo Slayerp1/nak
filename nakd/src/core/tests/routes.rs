@@ -11,7 +11,9 @@ use nak_abi::wire::{
 use super::*;
 use crate::limits::{BODY_TIMEOUT, REJECTION_SUMMARY_INTERVAL};
 use crate::router::{AppError, Reply as RouteReply};
-use crate::startup::{DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_IP, ServerSizing};
+use crate::startup::{
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_IP, DEFAULT_MAX_MEMORY_MIB, ServerSizing,
+};
 use crate::test_support::NOW;
 
 #[test]
@@ -772,16 +774,141 @@ fn an_ip_that_does_not_read_runs_its_cap_of_router_jobs_and_the_next_ones_wait_a
 }
 
 #[test]
-fn a_reply_that_fills_the_cap_between_the_gate_and_the_pop_answers_busy_without_running_the_next_handler()
+fn jobs_of_many_ips_that_do_not_read_stay_within_the_free_memory_over_16_mib_and_peak_one_reply_over_the_cap()
  {
+    let reply_len = MAX_SQE_RECV_LEN as usize;
+    let router = Router::new().query("/big", move |_| Ok(RouteReply::bytes(vec![7u8; reply_len])));
+    let limits = ServerLimits {
+        max_memory_bytes: 64 << 20,
+        ..ServerLimits::default()
+    };
+    let mut harness = Harness::with_router(limits, router);
+    let cap = harness.core.shared().rules().cap;
+    let query = build_request(WIRE_OP_QUERY, b"", b"/big", b"", 0);
+    harness.hold_jobs = true;
+    let mut clients: Vec<(TcpClient, u32)> = (0..6)
+        .map(|host| {
+            let mut client = harness
+                .connect_tcp_at(ipv4_client(20 + host, 50_200))
+                .unwrap();
+            let stream = client
+                .link
+                .mux_mut()
+                .open_stream(query.clone(), 0, true)
+                .unwrap();
+            harness.pump_tcp(&mut client);
+            (client, stream)
+        })
+        .collect();
+    let mut peak = 0;
+    loop {
+        let free = cap.saturating_sub(harness.core.shared().memory_used());
+        // @INVARIANT The router threads take every job past the gate before the first reply is charged
+        let jobs: Vec<_> = std::iter::from_fn(|| match harness.core.poll_job() {
+            Some(Job::Router(job)) => job.start(),
+            _ => None,
+        })
+        .collect();
+        if jobs.is_empty() {
+            break;
+        }
+        assert!(
+            jobs.len() <= (free / reply_len).max(1),
+            "{} jobs past the gate with {free} B free",
+            jobs.len()
+        );
+        let completions: Vec<_> = jobs
+            .into_iter()
+            .map(|job| job.run(harness.now, &harness.ready))
+            .collect();
+        peak = peak.max(harness.core.shared().memory_used());
+        for completion in completions {
+            harness.core.handle_completion(completion, harness.now);
+        }
+    }
+    assert!(peak <= cap - 1 + reply_len, "a peak of {peak} B");
+    assert!(
+        clients
+            .iter()
+            .any(|(client, _)| harness.core.tcp[&client.id].gates.is_paused(Gate::Start))
+    );
+
+    harness.hold_jobs = false;
+    for (client, stream) in &mut clients {
+        let stream = *stream;
+        client
+            .link
+            .mux_mut()
+            .grant_credit(stream, MUX_FILE_INITIAL_CREDIT);
+        let replies = harness.read_tcp_replies(client, &[stream]);
+        assert_eq!(replies[&stream].len(), RESPONSE_SIZE + reply_len);
+    }
+}
+
+#[test]
+fn a_router_job_passes_on_an_idle_server_at_every_cap_and_beside_memory_that_leaves_less_than_one_reply_free()
+ {
+    let reply = MAX_SQE_RECV_LEN as usize;
+    for memory_mib in [1, 8, 17, 64] {
+        let limits = ServerLimits {
+            max_memory_bytes: memory_mib << 20,
+            ..ServerLimits::default()
+        };
+        let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
+        let cap = shared.rules().cap;
+        assert!(
+            shared.try_acquire_router_job(None).is_some(),
+            "an idle server of {memory_mib} MiB"
+        );
+        let mut peer = shared.admit_tcp(IpKey::V4(8), Instant::now()).unwrap();
+        peer.sync_memory(cap.saturating_sub(reply / 2), 0);
+        let first = shared.try_acquire_router_job(None);
+        assert!(
+            first.is_some(),
+            "{memory_mib} MiB with less than one reply free"
+        );
+        assert!(shared.try_acquire_router_job(None).is_none());
+    }
+}
+
+#[test]
+fn small_handlers_run_on_every_router_thread_at_once_beside_a_file_and_an_upload_at_the_default_sizing()
+ {
+    let router = Router::new().query("/q", |_| Ok(RouteReply::text("q")));
+    let workers = router.calculate_workers(16);
+    for memory_mib in [256, DEFAULT_MAX_MEMORY_MIB] {
+        let limits = ServerLimits {
+            max_memory_bytes: memory_mib << 20,
+            ..ServerLimits::default()
+        };
+        let sizing = ServerSizing::calculate(&limits, 1, 2, 16, None, workers, 0).unwrap();
+        let shared = SharedLimits::new(limits, &sizing, NOW + 3600, NOW);
+        let now = Instant::now();
+        let peers: Vec<_> = (0..workers as u32)
+            .map(|host| shared.admit_tcp(IpKey::V4(host), now).unwrap())
+            .collect();
+        let jobs: Vec<_> = peers
+            .iter()
+            .filter_map(|peer| shared.try_acquire_router_job(peer.ip_counters()))
+            .collect();
+        assert_eq!(jobs.len(), workers, "{memory_mib} MiB");
+
+        let reader = shared.admit_tcp(IpKey::V4(99), now).unwrap();
+        assert!(shared.try_acquire_file(reader.ip_counters()).is_some());
+        let mut upload = shared.charge_waiting(reader.ip_counters(), 64);
+        assert!(shared.try_reserve_body(&mut upload, MAX_SQE_RECV_LEN as usize));
+    }
+}
+
+#[test]
+fn memory_that_fills_the_cap_between_the_gate_and_the_pop_answers_busy_without_running_the_handler()
+{
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
-    let router = Router::new()
-        .query("/big", |_| Ok(RouteReply::bytes(vec![1u8; 300 * 1024])))
-        .query("/small", move |_| {
-            counted.fetch_add(1, Ordering::SeqCst);
-            Ok(RouteReply::text("small"))
-        });
+    let router = Router::new().query("/small", move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(RouteReply::text("small"))
+    });
     let mut harness = Harness::with_router(
         ServerLimits {
             max_memory_bytes: 256 * 1024,
@@ -790,43 +917,33 @@ fn a_reply_that_fills_the_cap_between_the_gate_and_the_pop_answers_busy_without_
         router,
     );
     let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
-    let mut client = harness.connect_quic(config.clone());
-    let mut other = harness.connect_quic_at(config, ipv4_client(12, 51_202));
+    let mut client = harness.connect_quic(config);
     let small = build_request(WIRE_OP_QUERY, b"", b"/small", b"", 0);
     harness.hold_jobs = true;
-    let big_stream = client.write(&build_request(WIRE_OP_QUERY, b"", b"/big", b"", 0), true);
-    let small_stream = other.write(&small, true);
-    harness.pump_quic_clients(&mut [&mut client, &mut other]);
-    let [Some(Job::Router(big)), Some(Job::Router(small_job)), None] =
-        [(); 3].map(|()| harness.core.poll_job())
-    else {
-        panic!("both queries pass their gate as router jobs");
+    let small_stream = client.write(&small, true);
+    harness.pump_quic(&mut client);
+    let Some(Job::Router(small_job)) = harness.core.poll_job() else {
+        panic!("the query passes its gate as a router job");
     };
-    let big_done = big.start().unwrap().run(harness.now, &harness.ready);
-    assert!(harness.core.shared().is_over_memory_cap());
+
+    let cap = harness.core.shared().rules().cap;
+    let mut other = harness
+        .core
+        .shared()
+        .admit_tcp(IpKey::V4(12), harness.now)
+        .unwrap();
+    other.sync_memory(cap, 0);
     let small_done = small_job.start().unwrap().run(harness.now, &harness.ready);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    harness.core.handle_completion(big_done, harness.now);
     harness.core.handle_completion(small_done, harness.now);
     harness.hold_jobs = false;
-    let mut big_reply = Vec::new();
-    for _ in 0..16 {
-        harness.now += Duration::from_millis(30);
-        client.connection.handle_timeout(harness.now);
-        harness.pump_quic_clients(&mut [&mut client, &mut other]);
-        if client.drain_available(big_stream, &mut big_reply) {
-            break;
-        }
-    }
-    assert_eq!(big_reply.len(), RESPONSE_SIZE + 300 * 1024);
+    harness.pump_quic(&mut client);
     assert_eq!(
-        other.read(small_stream),
+        client.read(small_stream),
         Reply::Bytes(build_gateway_error(TRANSPORT_ERR_BUSY))
     );
 
-    harness.now += Duration::from_millis(30);
-    client.connection.handle_timeout(harness.now);
-    harness.pump_quic(&mut client);
+    other.sync_memory(0, 0);
     assert!(!harness.core.shared().is_over_memory_cap());
     assert_eq!(
         harness.ask_quic(&mut client, &small),

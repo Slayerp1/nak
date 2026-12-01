@@ -160,6 +160,16 @@ pub(crate) fn gate_passes(used: usize, waiting: usize, cap: usize) -> bool {
     used.saturating_sub(waiting.saturating_sub(cap / 2)) < cap
 }
 
+/// The first job passes whatever is free, so a cap under one reply still runs one job.
+pub(crate) fn admits_router_job(
+    used: usize,
+    jobs: usize,
+    largest_reply: usize,
+    cap: usize,
+) -> bool {
+    jobs == 0 || used.saturating_add(largest_reply.saturating_mul(jobs + 1)) <= cap
+}
+
 #[rustfmt::skip]
 pub(crate) struct SharedLimits {
     limits                 : ServerLimits,
@@ -185,6 +195,7 @@ pub(crate) struct SharedLimits {
     has_gate_waiters       : AtomicBool,
     has_file_waiters       : AtomicBool,
     has_job_waiters        : AtomicBool,
+    has_ip_job_waiters     : AtomicBool,
     has_upstream_waiters   : AtomicBool,
     summary_armed          : AtomicBool,
     rejections             : Box<[CacheAligned<[AtomicU64; REJECTION_COUNT]>]>,
@@ -264,6 +275,7 @@ impl SharedLimits {
             has_gate_waiters: AtomicBool::new(false),
             has_file_waiters: AtomicBool::new(false),
             has_job_waiters: AtomicBool::new(false),
+            has_ip_job_waiters: AtomicBool::new(false),
             has_upstream_waiters: AtomicBool::new(false),
             summary_armed: AtomicBool::new(false),
             rejections: (0..sizing.io_workers)
@@ -333,12 +345,14 @@ impl SharedLimits {
     }
 
     pub(crate) fn is_globally_start_blocked(&self) -> bool {
-        !self.passes_memory_gates(None)
-            || !has_room_with_waiter(
-                &self.router_jobs,
-                self.max_router_jobs,
-                &self.has_job_waiters,
-            )
+        if !self.passes_memory_gates(None) {
+            return true;
+        }
+        if self.reads_router_job_room(Ordering::Relaxed) {
+            return false;
+        }
+        self.has_job_waiters.store(true, Ordering::SeqCst);
+        !self.reads_router_job_room(Ordering::SeqCst)
     }
 
     pub(crate) fn is_globally_upstream_blocked(&self) -> bool {
@@ -439,18 +453,18 @@ impl SharedLimits {
             && !try_increment_with_waiter(
                 &ip.router_jobs,
                 self.ip_router_job_cap,
-                &self.has_job_waiters,
+                &self.has_ip_job_waiters,
             )
         {
             return None;
         }
-        if !try_increment_with_waiter(
-            &self.router_jobs,
-            self.max_router_jobs,
-            &self.has_job_waiters,
-        ) {
-            self.release_router_jobs(0, ip_counters);
-            return None;
+        if !self.try_increment_router_jobs(Ordering::Relaxed) {
+            // @INVARIANT `SeqCst` retry preserves StoreLoad ordering on ARM64 after arming the waiter flag
+            self.has_job_waiters.store(true, Ordering::SeqCst);
+            if !self.try_increment_router_jobs(Ordering::SeqCst) {
+                self.release_router_jobs(0, ip_counters);
+                return None;
+            }
         }
         Some(RouterJobSlot {
             shared: self.clone(),
@@ -812,6 +826,26 @@ impl SharedLimits {
         })
     }
 
+    fn fits_router_job(&self, used: usize, jobs: usize) -> bool {
+        jobs < self.max_router_jobs
+            && admits_router_job(used, jobs, MAX_SQE_RECV_LEN as usize, self.rules.cap)
+    }
+
+    fn reads_router_job_room(&self, order: Ordering) -> bool {
+        let jobs = self.router_jobs.load(order);
+        self.fits_router_job(self.memory_used.load(order), jobs)
+    }
+
+    /// The closure reads `memory_used` on every attempt, so of two I/O threads that admit at once the later one counts both.
+    fn try_increment_router_jobs(&self, order: Ordering) -> bool {
+        self.router_jobs
+            .try_update(order, order, |jobs| {
+                self.fits_router_job(self.memory_used.load(order), jobs)
+                    .then_some(jobs + 1)
+            })
+            .is_ok()
+    }
+
     fn add_waiting(&self, len: usize, ip_counters: Option<&Arc<IpCounters>>) {
         if len == 0 {
             return;
@@ -926,9 +960,10 @@ impl SharedLimits {
         }
     }
 
-    /// Wakes peers waiting on the global or per-IP cap when usage crosses below it, and gate waiters when a scope at or
-    /// over its cap opens its gate. A closed gate implies `used >= cap` and a release is the sole event that opens a
-    /// gate, so every waiting worker wakes.
+    /// Wakes peers waiting on the global or per-IP cap when usage crosses below it, gate waiters when a scope at or
+    /// over its cap opens its gate, and job waiters whenever the counters after the release admit a router job. A
+    /// closed gate implies `used >= cap`, and a release is the sole event that opens a gate or the room of the jobs, so
+    /// every waiting worker wakes.
     fn release_memory(&self, delta: usize, ip_counters: Option<&Arc<IpCounters>>) {
         if delta == 0 {
             return;
@@ -947,23 +982,39 @@ impl SharedLimits {
         }
         let wakes_readers = is_crossed && self.has_memory_waiters.swap(false, Ordering::SeqCst);
         let wakes_gates = is_opened && self.has_gate_waiters.swap(false, Ordering::SeqCst);
-        if wakes_readers || wakes_gates {
+        let wakes_jobs = self.take_job_waiters_when(|| {
+            self.fits_router_job(prev - delta, self.router_jobs.load(Ordering::SeqCst))
+        });
+        if wakes_readers || wakes_gates || wakes_jobs {
             self.wake_all_workers();
         }
     }
 
+    /// Wakes job waiters whenever the counters after the release admit a router job, and the waiters at the cap of an
+    /// IP when its count crosses below it, so a job that waits at the cap of its IP wakes the workers once per slot.
     fn release_router_jobs(&self, global_delta: usize, ip_counters: Option<&Arc<IpCounters>>) {
-        let global_crossed = global_delta > 0 && {
+        let wakes_jobs = global_delta > 0 && {
             let prev = self.router_jobs.fetch_sub(global_delta, Ordering::SeqCst);
-            prev >= self.max_router_jobs && prev - global_delta < self.max_router_jobs
+            self.take_job_waiters_when(|| {
+                self.fits_router_job(self.memory_used.load(Ordering::SeqCst), prev - global_delta)
+            })
         };
         let ip_crossed = ip_counters.is_some_and(|ip| {
             let prev = ip.router_jobs.fetch_sub(1, Ordering::SeqCst);
             prev >= self.ip_router_job_cap && prev - 1 < self.ip_router_job_cap
         });
-        if (global_crossed || ip_crossed) && self.has_job_waiters.swap(false, Ordering::SeqCst) {
+        let wakes_ip = ip_crossed && self.has_ip_job_waiters.swap(false, Ordering::SeqCst);
+        if wakes_jobs || wakes_ip {
             self.wake_all_workers();
         }
+    }
+
+    /// Clears the flag of the job waiters when `admits` holds. The flag is read first, so a release while no job waits
+    /// reads one flag and leaves its cache line shared. It follows the store of the release, as the counters do.
+    fn take_job_waiters_when(&self, admits: impl FnOnce() -> bool) -> bool {
+        self.has_job_waiters.load(Ordering::SeqCst)
+            && admits()
+            && self.has_job_waiters.swap(false, Ordering::SeqCst)
     }
 
     fn release_upstream_sockets(&self, global_delta: usize, ip_counters: Option<&Arc<IpCounters>>) {

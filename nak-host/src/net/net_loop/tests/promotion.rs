@@ -225,30 +225,55 @@ fn an_early_quic_job_before_a_tcp_win_is_answered_once_from_tcp_and_its_quic_str
 }
 
 #[test]
-fn a_race_lost_in_the_turn_tcp_connects_takes_back_the_early_quic_job_before_the_next_address() {
+fn a_quic_attempt_that_connects_and_closes_in_one_turn_falls_back_to_tcp() {
     let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
-    let config = rig.build_quic_client();
-    let mut first = rig.quic.connect(config.clone(), rig.now);
-    rig.quic.exchange(vec![first.quic_mut().unwrap()], rig.now);
-    rig.race(vec![rig.create_job(1)], config);
-    rig.add_address(rig.tcp.address);
+    rig.race(vec![rig.create_job(1)], rig.build_quic_client());
+    rig.exchange_quic();
+    rig.quic.close_all(rig.now);
+    rig.exchange_quic();
+    rig.turn();
+    let results = rig.take_results();
+    assert!(results.is_empty(), "{results:?}");
+    rig.tcp.answer_all();
+    rig.run_until(|rig| rig.loads_len() == 1);
+    assert_eq!(rig.take_results(), [(1, Ok(()))]);
+}
+
+#[test]
+fn a_quic_attempt_that_connects_and_closes_in_one_turn_leaves_the_racing_tcp_attempt_to_load() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    rig.race(vec![rig.create_job(1)], rig.build_quic_client());
+    rig.now += FALLBACK_DELAY;
     rig.turn();
     assert!(matches!(
-        rig.find_job(1).sent,
-        Some(Sent {
-            stream: StreamKey::Quic(_),
-            is_early: true
-        })
+        &rig.net_loop.origins[&rig.key].phase,
+        Phase::Racing(race) if race.tcp.is_some()
     ));
+    rig.exchange_quic();
+    rig.quic.close_all(rig.now);
+    rig.exchange_quic();
+    rig.turn();
+    let results = rig.take_results();
+    assert!(results.is_empty(), "{results:?}");
+    rig.tcp.answer_all();
+    rig.run_until(|rig| rig.loads_len() == 1);
+    assert_eq!(rig.take_results(), [(1, Ok(()))]);
+}
+
+#[test]
+fn a_tcp_attempt_that_connects_and_fails_in_one_turn_leaves_the_racing_quic_attempt_to_win() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    rig.race(vec![rig.create_job(1)], rig.build_quic_client());
     rig.now += FALLBACK_DELAY;
     rig.send_server_flight();
     rig.fail_tcp_after_its_handshake();
     rig.turn();
-    assert!(matches!(
-        rig.net_loop.origins[&rig.key].phase,
-        Phase::Racing(_)
-    ));
-    assert_eq!(rig.find_job(1).sent.map(|sent| sent.stream), None);
+    let results = rig.take_results();
+    assert!(results.is_empty(), "{results:?}");
+    rig.exchange_quic();
+    rig.turn();
+    assert_eq!(rig.live_transports(), Some((Transport::Quic, None)));
+    assert_eq!(rig.find_sent_transport(1), Some(Transport::Quic));
 }
 
 #[test]
@@ -392,14 +417,6 @@ impl Rig {
         tcp.fail(AttemptError::Connect(
             "the row drops the connection".to_owned(),
         ));
-    }
-
-    fn add_address(&mut self, address: SocketAddr) {
-        let origin = self.net_loop.origins.get_mut(&self.key).unwrap();
-        let Phase::Racing(race) = &mut origin.phase else {
-            panic!("the origin races");
-        };
-        race.remaining.push_back(address);
     }
 
     /// The client turn runs before `serve`, so the client has not read the flight when this returns.

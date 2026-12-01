@@ -619,22 +619,11 @@ impl NetLoop {
             if conn.can_send_early() {
                 origin.send_jobs(&mut conn, true, now, false);
             }
+            let mut connected = None;
             let mut failure = None;
             for signal in conn.take_signals(now, now_secs) {
                 match signal {
-                    Signal::Connected { not_after } => {
-                        if transport == Transport::Quic {
-                            self.configs.record_not_after(key, not_after);
-                        }
-                        if !conn.keeps_early_streams() {
-                            origin.forget_sent(transport);
-                        }
-                        let action = match transport {
-                            Transport::Quic => race.racer.on_quic_connected(),
-                            Transport::Tcp => race.racer.on_tcp_connected(),
-                        };
-                        self.act_on(&mut race, action, now);
-                    }
+                    Signal::Connected { not_after } => connected = Some(not_after),
                     Signal::Failed(error) => {
                         failure = Some(error);
                         break;
@@ -642,14 +631,31 @@ impl NetLoop {
                     signal => origin.deliver(&mut conn, signal, now, &self.results, &self.wake),
                 }
             }
-            match failure {
-                Some(error) => self.lose(&mut race, transport, error, origin, conn, now),
-                None => *race.slot_mut(transport) = Some(conn),
+            if let Some(error) = failure {
+                self.lose(&mut race, transport, error, origin, conn, now);
+                continue;
             }
+            if let Some(not_after) = connected {
+                if transport == Transport::Quic {
+                    self.configs.record_not_after(key, not_after);
+                }
+                if !conn.keeps_early_streams() {
+                    origin.forget_sent(transport);
+                }
+                let action = match transport {
+                    Transport::Quic => race.racer.on_quic_connected(),
+                    Transport::Tcp => race.racer.on_tcp_connected(),
+                };
+                self.act_on(&mut race, action, now);
+            }
+            *race.slot_mut(transport) = Some(conn);
         }
         match race.racer {
             ConnectRacer::Won(transport) => {
-                let winner = race.slot_mut(transport).take();
+                let mut main = race
+                    .slot_mut(transport)
+                    .take()
+                    .expect("a transport wins with its connection");
                 let mut side = race.quic.take();
                 if let Some(conn) = race.tcp.take() {
                     self.retire_conn(conn, now);
@@ -657,12 +663,6 @@ impl NetLoop {
                 if let Some(quic) = &mut side {
                     origin.take_back_sent(quic);
                 }
-                let Some(mut main) = winner else {
-                    if let Some(conn) = side {
-                        self.retire_conn(conn, now);
-                    }
-                    return RaceStep::Lost(race);
-                };
                 origin.forget_sent(other_transport(transport));
                 origin.send_jobs(&mut main, false, now, false);
                 RaceStep::Won { main, side }

@@ -3004,6 +3004,11 @@ impl TcpPeer {
             jobs,
             now,
         )?;
+        if exchange.is_uploading() {
+            // The head stays parked with the other heads, and the body bytes after it return their credit at once. The
+            // mark comes before the consume, which a paused credit holds for a stream without it
+            mux.skip_credit_pause(stream_id);
+        }
         if was_parsed || taken.is_some() {
             let consumed = if was_parsed {
                 bytes.len()
@@ -3020,10 +3025,6 @@ impl TcpPeer {
             }
         } else if !exchange.is_recv_done {
             exchange.header_deadline.get_or_insert(now + HEADER_TIMEOUT);
-        }
-        if exchange.is_uploading() {
-            // The head stays parked with the other heads, and the body bytes after it return their credit at once
-            mux.skip_credit_pause(stream_id);
         }
         let mut start = None;
         if let Some(taken) = taken {

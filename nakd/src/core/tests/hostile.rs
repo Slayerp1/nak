@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use nak_abi::delegation::DelegationSan;
 use nak_abi::wire::{
-    ERR_CANCELLED, MAX_SLUG_LEN, MAX_SQE_RECV_LEN, MUX_KIND_DATA, MUX_MAX_STREAMS, MuxFrameHeader,
-    TRANSPORT_ERR_OVERSIZED,
+    ERR_CANCELLED, MAX_SLUG_LEN, MAX_SQE_RECV_LEN, MUX_KIND_CREDIT, MUX_KIND_DATA,
+    MUX_KIND_HEADERS, MUX_MAX_STREAMS, MuxFrameHeader, TRANSPORT_ERR_OVERSIZED,
 };
 use nak_pack::{build_delegation, derive_pubkey};
 
@@ -18,6 +18,8 @@ use crate::router::Reply as RouteReply;
 use crate::startup::{SECS_PER_DAY, first_expiry_warning_secs};
 use crate::static_files::{STATIC_CHUNK_SIZE, StaticOpenError};
 use crate::test_support::{NOW, SERVER_KEY, build_test_sizing, mark_early};
+
+const RAW_TLS_PART: usize = 16 << 10;
 
 #[test]
 fn cross_endpoint_zero_rtt_ticket_replay_is_rejected_on_the_second_core() {
@@ -2644,6 +2646,38 @@ fn a_tcp_query_reset_without_a_stop_in_the_batch_that_opened_it_gets_its_respons
     );
 }
 
+#[test]
+fn an_upload_admitted_at_once_whose_head_and_first_bytes_fill_its_stream_window_in_one_frame_gets_its_stream_credit_under_a_paused_tcp_credit()
+ {
+    let router = Router::new().action("/up", |_| Ok(RouteReply::text("up")));
+    let mut harness = Harness::with_router(ServerLimits::default(), router);
+    let now = harness.now;
+    let (id, mut tls) = connect_raw_tls(&mut harness.core, CLIENT, now);
+    let peer = harness.core.tcp.get_mut(&id).unwrap();
+    peer.link.mux_mut().set_credit_paused(true);
+    let upload = build_upload(WIRE_OP_ACTION, b"/up", &vec![3u8; 1 << 20]);
+    let window = MUX_INITIAL_REQ_STREAM_CREDIT as usize;
+    let headers = MuxFrameHeader::new(1, MUX_KIND_HEADERS, 1).unwrap();
+    let data = MuxFrameHeader::new(1, MUX_KIND_DATA, (window - 1) as u32).unwrap();
+    let frames = [
+        &headers.to_le_bytes()[..],
+        &upload[..1],
+        &data.to_le_bytes(),
+        &upload[1..window],
+    ]
+    .concat();
+    for part in frames.chunks(RAW_TLS_PART) {
+        push_raw_tls(&mut harness.core, id, &mut tls, part, now);
+    }
+    assert!(harness.core.tcp[&id].exchanges[&1].is_uploading());
+    let credits: Vec<u32> = read_raw_frames(&mut harness.core, id, &mut tls, now)
+        .into_iter()
+        .filter(|frame| frame.stream_id == 1 && frame.kind() == MUX_KIND_CREDIT)
+        .map(|frame| frame.field())
+        .collect();
+    assert_eq!(credits, [MUX_INITIAL_REQ_STREAM_CREDIT]);
+}
+
 pub(super) fn send_client_flight(
     core: &mut ServerCore,
     client: &mut QuicClient,
@@ -2788,6 +2822,36 @@ fn push_raw_tls(
         tls.write_tls(&mut cipher).unwrap();
     }
     core.handle_tcp_bytes(id, &cipher, now)
+}
+
+/// The mux frames the server writes to a raw TLS client, payloads skipped.
+fn read_raw_frames(
+    core: &mut ServerCore,
+    id: TcpId,
+    tls: &mut ClientConnection,
+    now: Instant,
+) -> Vec<MuxFrameHeader> {
+    let mut cipher = Vec::new();
+    core.poll_tcp_bytes(id, &mut cipher, now);
+    if cipher.is_empty() {
+        return Vec::new();
+    }
+    tls.read_tls(&mut &cipher[..]).unwrap();
+    tls.process_new_packets().unwrap();
+    let mut plain = Vec::new();
+    let read = tls.reader().read_to_end(&mut plain);
+    assert!(read.is_ok() || read.is_err_and(|error| error.kind() == ErrorKind::WouldBlock));
+    let mut frames = Vec::new();
+    let mut at = 0;
+    while let Some(head) = plain.get(at..at + 8) {
+        let frame = MuxFrameHeader::from_le_bytes(head.try_into().unwrap());
+        at += 8;
+        if matches!(frame.kind(), MUX_KIND_DATA | MUX_KIND_HEADERS) {
+            at += frame.field() as usize;
+        }
+        frames.push(frame);
+    }
+    frames
 }
 
 fn send_one_datagram(harness: &mut Harness, client: &mut QuicClient) {

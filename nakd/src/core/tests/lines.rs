@@ -12,6 +12,7 @@ use super::memory::{
 use super::upstreams::{Client, Key, Link, Seen};
 use super::*;
 use crate::limits::BODY_TIMEOUT;
+use crate::limits::clock::WINDOW_LEN;
 use crate::router::{Reply as RouteReply, RouteBound};
 use crate::test_support::NOW;
 
@@ -448,6 +449,9 @@ fn a_release_on_one_thread_serves_the_small_request_of_another_beside_parked_ask
         ),
         (5, 1)
     );
+    harness.now += WINDOW_LEN;
+    harness.core.handle_timeout(harness.now);
+    assert!(shared.has_running_clock());
     read_wakes(&mut polls);
 
     assert!(!harness.core.credit_paused.is_empty());
@@ -457,7 +461,7 @@ fn a_release_on_one_thread_serves_the_small_request_of_another_beside_parked_ask
         [true, true],
         "a release under the cap wakes the thread in the credit pause and the thread of the head"
     );
-    harness.now += GATE_TICK;
+    harness.now += WINDOW_LEN;
     harness.core.handle_timeout(harness.now);
     assert_eq!(
         read_wakes(&mut polls),

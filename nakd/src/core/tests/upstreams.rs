@@ -3190,7 +3190,7 @@ fn read_forwarded_header(forwarded: &[u8]) -> RequestHeader {
     RequestHeader::from_le_bytes(forwarded[..REQUEST_SIZE].try_into().unwrap())
 }
 
-fn find_head_len(request: &[u8]) -> usize {
+pub(super) fn find_head_len(request: &[u8]) -> usize {
     let header = RequestHeader::from_le_bytes(request[..REQUEST_SIZE].try_into().unwrap());
     REQUEST_SIZE
         + usize::from(header.slug_len)

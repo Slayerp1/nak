@@ -111,6 +111,7 @@ enum Act {
     FillIpShare(usize),
     OpenMemoryGate,
     ParkTwoBodies,
+    ParkBeside,
     HoldFiles,
     HoldJobSlots,
     HoldSockets,
@@ -392,6 +393,10 @@ impl Run {
                     self.send_beside(&upload);
                 }
                 assert_eq!(count_parked_bodies(&self.harness), 2);
+            }
+            Act::ParkBeside => {
+                self.send_beside(&build_query(b"", b"/f1.bin"));
+                assert_eq!(self.harness.core.shared().line_count(Gate::Open), 1);
             }
             Act::HoldFiles => {
                 let shared = self.harness.core.shared().clone();
@@ -1214,6 +1219,8 @@ fn build_scenarios() -> Vec<Scenario> {
             .differs(Rule::EarlyFlagOverTcp, &[Received, Closed]),
         Scenario::new("action body past the bounds by its head",   build_body_request(WIRE_OP_ACTION, b"", b"/a", MIB1),                &[SendAll, Read])
             .with_limits(cap_of_1m),
+        Scenario::new("router query 16m to a quiet client beside a parked open", build_query(b"", b"/q?n=16777216"), &[SendAll, Pump, Quiet(true), CloseMemoryGate, ParkBeside, AdvanceQuiet(3), Quiet(false), Read])
+            .differs(Rule::ResponseWindow, &[Received]),
         Scenario::new("upstream body past the bounds by its head", build_body_request(WIRE_OP_ACTION, b"hello", b"/up/a", MIB1),        &[SendAll, Read])
             .with_limits(cap_of_1m),
     ];

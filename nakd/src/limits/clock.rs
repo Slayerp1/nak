@@ -1,9 +1,11 @@
 use std::mem;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::pace::MAX_LEVEL;
+
+pub(crate) const WINDOW_LEN: Duration = Duration::from_secs(1);
 
 /// The starvation clock of one scope. An assertion and a step take the lock, and the state a pass reads is published
 /// in atomics written inside it, so two threads at one boundary move the level once and swap `pass_below` once.
@@ -24,10 +26,11 @@ impl Clock {
         }
     }
 
-    /// Records a starved ask of `window` whose pass ends under `value`, and returns whether it started the clock.
-    /// A running clock behind `window` first steps into it by the rule of `step`, and an assertion for a window the
-    /// clock already left counts for the window of the clock.
-    pub(crate) fn assert_starved(&self, window: u64, value: usize) -> bool {
+    /// Records starved asks of `window` that need `demand` bytes under `limit`, and returns whether it started the
+    /// clock. A window keeps the smallest limit and the sum of the demands. A running clock behind `window` first steps
+    /// into it by the rule of `step`, and an assertion for a window the clock already left counts for the window of
+    /// the clock.
+    pub(crate) fn assert_starved(&self, window: u64, limit: usize, demand: usize) -> bool {
         let mut state = self.state.lock().expect("clock poisoned");
         self.move_to_window(&mut state, window);
         let is_started = !self.is_running.load(Ordering::SeqCst);
@@ -37,15 +40,16 @@ impl Clock {
             self.is_running.store(true, Ordering::SeqCst);
         }
         state.asserted_window = state.window;
-        state.next_pass_below = state.next_pass_below.min(value);
+        state.limit = state.limit.min(limit);
+        state.demand = state.demand.saturating_add(demand);
         is_started
     }
 
     /// Moves the clock into `window` once, up by one level when the window it leaves was asserted and down by one for
     /// each window after that. It takes `pass_below` from the asks of the window it leaves when that window is the last
-    /// one, and `usize::MAX` after a quiet window. A clock at level 0 stops in `window`, so a later assertion for an
-    /// earlier window starts it there. A running clock stores `pass_below` before its level, so a reader that sees the
-    /// new level also sees the new `pass_below`.
+    /// one, the limit less the demand, and `usize::MAX` after a quiet window. A clock at level 0 stops in `window`, so a
+    /// later assertion for an earlier window starts it there. A running clock stores `pass_below` before its level, so
+    /// a reader that sees the new level also sees the new `pass_below`.
     pub(crate) fn step(&self, window: u64) {
         let mut state = self.state.lock().expect("clock poisoned");
         self.move_to_window(&mut state, window);
@@ -55,8 +59,14 @@ impl Clock {
         self.is_running.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
     pub(crate) fn level(&self) -> u32 {
         self.level.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pass_below(&self) -> usize {
+        self.pass_below.load(Ordering::SeqCst)
     }
 
     /// The level a pass applies on this scope with the counter `used`. A level applies while the last window was
@@ -84,18 +94,20 @@ impl Clock {
         if level == 0 {
             state.window = window;
             state.asserted_window = 0;
-            state.next_pass_below = usize::MAX;
+            state.limit = usize::MAX;
+            state.demand = 0;
             self.is_running.store(false, Ordering::SeqCst);
             self.level.store(0, Ordering::SeqCst);
             self.pass_below.store(usize::MAX, Ordering::SeqCst);
             return;
         }
         state.window = window;
-        let asked_below = mem::replace(&mut state.next_pass_below, usize::MAX);
+        let limit = mem::replace(&mut state.limit, usize::MAX);
+        let demand = mem::take(&mut state.demand);
         let pass_below = if quiet_windows > 0 {
             usize::MAX
         } else {
-            asked_below
+            limit.saturating_sub(demand)
         };
         self.pass_below.store(pass_below, Ordering::SeqCst);
         self.level.store(level, Ordering::SeqCst);
@@ -104,20 +116,27 @@ impl Clock {
 
 /// The window of `now`, the whole seconds since `start` plus 1, so 0 reads as none.
 pub(crate) fn calculate_window(start: Instant, now: Instant) -> u64 {
-    now.saturating_duration_since(start).as_secs() + 1
+    let elapsed = now.saturating_duration_since(start).as_nanos() / WINDOW_LEN.as_nanos();
+    u64::try_from(elapsed).map_or(u64::MAX, |windows| windows.saturating_add(1))
+}
+
+pub(crate) fn calculate_boundary(start: Instant, window: u64) -> Instant {
+    start + WINDOW_LEN * u32::try_from(window).unwrap_or(u32::MAX)
 }
 
 struct ClockState {
     window: u64,
     asserted_window: u64,
-    next_pass_below: usize,
+    limit: usize,
+    demand: usize,
 }
 
 impl ClockState {
     const STOPPED: Self = Self {
         window: 0,
         asserted_window: 0,
-        next_pass_below: usize::MAX,
+        limit: usize::MAX,
+        demand: 0,
     };
 }
 

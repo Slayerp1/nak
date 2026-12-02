@@ -1095,6 +1095,7 @@ impl Harness {
         let poll = Poll::new().unwrap();
         let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
         let (ready_tx, ready_rx) = mpsc::channel();
+        let now = configs.shared.started();
         Self {
             dir,
             _keys: keys,
@@ -1102,7 +1103,7 @@ impl Harness {
             catalog: site.catalog.clone(),
             core,
             index,
-            now: Instant::now(),
+            now,
             hold_jobs: false,
             ready: CompletionSender::new(ready_tx, waker),
             ready_rx,
@@ -1631,7 +1632,13 @@ fn park_in_server_line(
             test,
         },
     );
-    shared.create_ticket(worker, AskId { gate, key, seq }, TicketPlace::Server(seq))
+    shared.create_ticket(
+        worker,
+        AskId { gate, key, seq },
+        TicketPlace::Server(seq),
+        None,
+        shared.started(),
+    )
 }
 
 fn build_unary_ok(body: &[u8]) -> Vec<u8> {
@@ -1652,5 +1659,6 @@ mod measure;
 mod memory;
 mod parity;
 mod routes;
+mod starvation;
 mod streams;
 mod upstreams;

@@ -26,9 +26,9 @@ use quinn_proto::{
 use rustls::ServerConnection;
 
 use nak_abi::wire::{
-    ERR_BODY_IGNORED, ERR_CANCELLED, ERR_PROTOCOL, MUX_INITIAL_REQ_STREAM_CREDIT, OUTCOME_OK,
-    OUTCOME_RETRY_1RTT, ResponseHeader, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT,
-    TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
+    ERR_BODY_IGNORED, ERR_BUSY, ERR_CANCELLED, ERR_PROTOCOL, MUX_INITIAL_REQ_STREAM_CREDIT,
+    OUTCOME_OK, OUTCOME_RETRY_1RTT, ResponseHeader, TRANSPORT_ERR_BUSY,
+    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
 };
 use nak_transport::{
     Clock, IDLE_TIMEOUT, MuxError, MuxEvent, ServerSessionStore, TLS_MUX_SCRATCH_SIZE, TlsMux,
@@ -36,6 +36,7 @@ use nak_transport::{
 };
 
 use crate::catalog::Catalog;
+use crate::limits::clock::{WINDOW_LEN, calculate_boundary, calculate_window};
 use crate::limits::{
     AskId, HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, IpCounters, IpKey, LineTicket, MemoryGuard,
     PeerGuard, QuicDecision, Refusal, RejectionReason, SharedLimits, TicketPlace, UPSTREAM_TIMEOUT,
@@ -47,9 +48,9 @@ use crate::stream::StreamFeed;
 use crate::upstream::{BodyStep, PAST_BODY_TEXT, UpstreamAddress, Upstreams};
 
 use exchange::{
-    BodyFlow, Exchange, Response, Violation, answer_gate_timeouts, calculate_counted_bytes,
-    can_park_body, find_body_deadline, find_header_deadline, find_next_deadline,
-    find_send_deadline, forget_if_done,
+    Backlog, BodyFlow, Exchange, Response, Violation, answer_gate_timeouts,
+    calculate_counted_bytes, can_park_body, collect_backlogs, find_body_deadline,
+    find_header_deadline, find_next_deadline, find_send_deadline, forget_if_done,
 };
 pub(crate) use gates::{Ask, Gate};
 use gates::{AskTest, GatePass, PeerGates, try_pass};
@@ -69,8 +70,6 @@ const TRACKED_CHUNK_OVERHEAD: usize = 128;
 const MAX_DIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
 const QUIC_CRYPTO_ERROR_START: u64 = 0x0100;
 const QUIC_CRYPTO_ERROR_END: u64 = 0x01FF;
-/// The second check of the heads, `G`, at which a thread that parked asks reads the head of their line.
-const GATE_TICK: Duration = Duration::from_secs(1);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct TcpId(pub(crate) usize);
@@ -321,6 +320,9 @@ impl ServerCore {
                 addresses: HashMap::new(),
                 next_seq: 0,
                 next_tick: None,
+                last_tick_window: 0,
+                last_look_window: 0,
+                last_look_epoch: 0,
                 #[cfg(test)]
                 tries: 0,
             },
@@ -1071,9 +1073,7 @@ impl ServerCore {
                 self.expire_upstream(id, now);
             }
         }
-        if self.jobs.next_tick.is_some_and(|at| at <= now) {
-            self.check_heads(now);
-        }
+        self.handle_tick(now, floor);
         self.resume_memory_paused_with_floor(now, floor);
     }
 
@@ -1306,6 +1306,9 @@ impl ServerCore {
             test,
             ip,
         } = parked;
+        if self.find_ticket_mut(target, id.gate).is_none() {
+            return;
+        }
         let place = self
             .jobs
             .place_ask(id, target, test, ip.as_deref(), Refusal::Address);
@@ -1467,23 +1470,139 @@ impl ServerCore {
         }
     }
 
-    /// Reads, at a boundary of `G`, the test of the head of each line where this thread holds an ask, and wakes the
-    /// thread of a head that passes. The next boundary is `G` after this one while an ask stays parked.
-    fn check_heads(&mut self, now: Instant) {
+    /// At a new window it steps the clocks, asserts the aged asks and checks the heads of their gates, then looks at
+    /// the exchanges while a clock runs, so the resume after it in `handle_timeout` serves in the same turn the asks
+    /// that the look let pass.
+    fn handle_tick(&mut self, now: Instant, floor: Option<Instant>) {
+        let is_due = self.jobs.next_tick.is_some_and(|at| at <= now);
+        if !is_due && !(self.jobs.shared.has_running_clock() && self.has_peer()) {
+            return;
+        }
+        let started = self.jobs.shared.started();
+        let window = calculate_window(started, now);
+        if window == self.jobs.last_tick_window
+            && self.jobs.shared.clock_epoch() == self.jobs.last_look_epoch
+        {
+            return;
+        }
+        let shared = self.jobs.shared.clone();
         let worker = self.jobs.worker;
-        let mut is_parked = false;
-        for gate in Gate::ALL {
-            if self.jobs.shared.parked_count(worker, gate) == 0 {
+        if window > self.jobs.last_tick_window {
+            shared.step_clocks(window);
+            let parked = Gate::ALL.map(|gate| shared.parked_count(worker, gate) > 0);
+            if parked.contains(&true) {
+                let demands = self.assert_and_sum_aged_asks(&parked, now, window);
+                for gate in Gate::ALL {
+                    let index = gate as usize;
+                    if parked[index]
+                        && let Some(passing) = shared.check_head(gate, window, demands[index])
+                        && passing != worker
+                    {
+                        shared.wake_worker(passing);
+                    }
+                }
+            }
+            self.jobs.last_tick_window = window;
+        }
+        let is_watching = shared.has_running_clock() && self.has_peer();
+        let epoch = shared.clock_epoch();
+        if is_watching
+            && (window > self.jobs.last_look_window || epoch != self.jobs.last_look_epoch)
+        {
+            self.judge_exchanges(now, floor, epoch != self.jobs.last_look_epoch);
+            self.jobs.last_look_window = window;
+            self.jobs.last_look_epoch = epoch;
+        }
+        let is_parked = Gate::ALL
+            .into_iter()
+            .any(|gate| shared.parked_count(worker, gate) > 0);
+        self.jobs.next_tick =
+            (is_parked || is_watching).then(|| calculate_boundary(started, window));
+    }
+
+    fn has_peer(&self) -> bool {
+        !self.quic.is_empty() || !self.tcp.is_empty()
+    }
+
+    fn assert_and_sum_aged_asks(
+        &self,
+        parked: &[bool; GATE_COUNT],
+        now: Instant,
+        window: u64,
+    ) -> [Option<usize>; GATE_COUNT] {
+        let rules = self.jobs.shared.rules();
+        let mut demands: [Option<usize>; GATE_COUNT] = [None; GATE_COUNT];
+        let quic = self
+            .quic
+            .values()
+            .filter(|peer| !peer.connection.is_closed())
+            .flat_map(|peer| {
+                peer.exchanges
+                    .values()
+                    .map(|exchange| (exchange, &peer.guard))
+            });
+        let tcp = self
+            .tcp
+            .values()
+            .filter(|peer| !peer.link.is_closing())
+            .flat_map(|peer| {
+                peer.exchanges
+                    .values()
+                    .map(|exchange| (exchange, &peer.guard))
+            });
+        for (exchange, guard) in quic.chain(tcp) {
+            let Some(ticket) = self.find_flow_ticket(exchange) else {
+                continue;
+            };
+            let gate = ticket.id().gate;
+            if !parked[gate as usize]
+                || now.saturating_duration_since(ticket.parked_at()) < WINDOW_LEN
+            {
                 continue;
             }
-            is_parked = true;
-            if let Some(passing) = self.jobs.shared.find_passing_head(gate)
-                && passing != worker
-            {
-                self.jobs.shared.wake_worker(passing);
+            match ticket.place() {
+                TicketPlace::Server(_) => {
+                    let need = exchange.find_ask_test().map_or(0, |test| {
+                        rules.calculate_server_need(gate, test.read_need())
+                    });
+                    let demand = &mut demands[gate as usize];
+                    *demand = Some(demand.unwrap_or(0).saturating_add(need));
+                }
+                TicketPlace::Address => {
+                    if let Some(test) = exchange.find_ask_test()
+                        && let Some(ip) = guard.ip_counters()
+                    {
+                        self.jobs
+                            .shared
+                            .assert_address(gate, test.read_need(), ip, window);
+                    }
+                }
+                TicketPlace::Left => {}
             }
         }
-        self.jobs.next_tick = is_parked.then_some(now + GATE_TICK);
+        demands
+    }
+
+    fn judge_exchanges(&mut self, now: Instant, floor: Option<Instant>, is_fresh: bool) {
+        let handles: Vec<ConnectionHandle> = self.quic.keys().copied().collect();
+        for handle in handles {
+            let Some(peer) = self.quic.get_mut(&handle) else {
+                continue;
+            };
+            if peer.judge_exchanges(handle, &mut self.jobs, now, is_fresh) {
+                self.drive_quic(handle, now, floor);
+            }
+        }
+        let ids: Vec<TcpId> = self.tcp.keys().copied().collect();
+        for id in ids {
+            let Some(peer) = self.tcp.get_mut(&id) else {
+                continue;
+            };
+            if peer.judge_exchanges(&self.jobs.shared, now, is_fresh) {
+                self.sync_tcp_timer(id);
+                self.enqueue_tcp(id);
+            }
+        }
     }
 
     /// The ask of an exchange that waits at `gate`, read in one lookup of its exchange, or `None` when its peer or its
@@ -1506,14 +1625,7 @@ impl ServerCore {
                 (peer.exchanges.get(&stream_id)?, &peer.guard)
             }
         };
-        let ticket = match &exchange.body_flow {
-            BodyFlow::Upstream(handle) => match &self.jobs.upstreams.conns.get(&handle.id)?.park {
-                Some(Park::Gate(ticket)) => ticket,
-                _ => return None,
-            },
-            _ => exchange.ticket()?,
-        };
-        let id = ticket.id();
+        let id = self.find_flow_ticket(exchange)?.id();
         (id.gate == gate).then_some(())?;
         Some(ParkedAsk {
             id,
@@ -1521,6 +1633,16 @@ impl ServerCore {
             test: exchange.find_ask_test()?,
             ip: guard.ip_counters().cloned(),
         })
+    }
+
+    fn find_flow_ticket<'a>(&'a self, exchange: &'a Exchange) -> Option<&'a LineTicket> {
+        match &exchange.body_flow {
+            BodyFlow::Upstream(handle) => match &self.jobs.upstreams.conns.get(&handle.id)?.park {
+                Some(Park::Gate(ticket)) => Some(ticket),
+                _ => None,
+            },
+            _ => exchange.ticket(),
+        }
     }
 
     /// The ticket of an ask that waits at `gate`, inside the flow of its exchange or on its upstream socket at `Read`.
@@ -1791,6 +1913,7 @@ impl ServerCore {
         self.jobs.upstreams.sync_deadline(id);
         if let Some(exchange) = self.find_exchange(target) {
             exchange.response = Some(Response::body_head(head, Bytes::new(), is_end));
+            exchange.is_counted_reply = true;
         }
         if is_end {
             self.end_upstream(id, UpstreamEnd::Exact, now);
@@ -2048,18 +2171,22 @@ enum PeerTarget {
 }
 
 /// The work of one I/O thread, with the lines of the addresses whose share holds its asks. `next_seq` numbers the
-/// asks of the thread in order of arrival, and `next_tick` is the next boundary of `G` while an ask stays parked.
+/// asks of the thread in order of arrival, and `next_tick` is the next boundary of `G` while an ask stays parked or a
+/// clock runs.
 #[rustfmt::skip]
 struct JobQueues {
-    shared    : Arc<SharedLimits>,
-    worker    : usize,
-    pending   : VecDeque<Job>,
-    upstreams : UpstreamTable,
-    addresses : HashMap<IpKey, AddressEntry>,
-    next_seq  : u64,
-    next_tick : Option<Instant>,
+    shared           : Arc<SharedLimits>,
+    worker           : usize,
+    pending          : VecDeque<Job>,
+    upstreams        : UpstreamTable,
+    addresses        : HashMap<IpKey, AddressEntry>,
+    next_seq         : u64,
+    next_tick        : Option<Instant>,
+    last_tick_window : u64,
+    last_look_window : u64,
+    last_look_epoch  : u64,
     #[cfg(test)]
-    tries     : usize,
+    tries            : usize,
 }
 
 impl JobQueues {
@@ -2091,13 +2218,15 @@ impl JobQueues {
         id: AskId,
         target: ExchangeTarget,
         test: AskTest,
-        ip: Option<&IpCounters>,
+        ip: Option<&Arc<IpCounters>>,
         refusal: Refusal,
         now: Instant,
     ) -> LineTicket {
-        self.next_tick.get_or_insert(now + GATE_TICK);
-        let place = self.place_ask(id, target, test, ip, refusal);
-        self.shared.create_ticket(self.worker, id, place)
+        let started = self.shared.started();
+        self.next_tick
+            .get_or_insert_with(|| calculate_boundary(started, calculate_window(started, now)));
+        let place = self.place_ask(id, target, test, ip.map(Arc::as_ref), refusal);
+        self.shared.create_ticket(self.worker, id, place, ip, now)
     }
 
     /// The place of an ask that its arrival or its try did not pass. An ask whose address holds an older ask at its
@@ -2204,7 +2333,7 @@ struct Backends {
 struct TrackedBytes {
     bytes: Bytes,
     memory: Option<Arc<AtomicUsize>>,
-    unacked_chunks: Option<Arc<AtomicUsize>>,
+    unacked_bytes: Option<Arc<AtomicUsize>>,
 }
 
 impl AsRef<[u8]> for TrackedBytes {
@@ -2218,32 +2347,36 @@ impl Drop for TrackedBytes {
         if let Some(memory) = &self.memory {
             memory.fetch_sub(self.bytes.len() + TRACKED_CHUNK_OVERHEAD, Ordering::Relaxed);
         }
-        if let Some(chunks) = &self.unacked_chunks {
-            chunks.fetch_sub(1, Ordering::Relaxed);
+        if let Some(unacked) = &self.unacked_bytes {
+            unacked.fetch_sub(self.bytes.len(), Ordering::Relaxed);
         }
     }
 }
 
+fn calculate_backlog_sum<K>(backlogs: &[Backlog<K>]) -> usize {
+    backlogs.iter().map(|backlog| backlog.pending).sum()
+}
+
 // @SECURITY Charge `memory_used` strictly on heap-owned headers and dynamic bodies so zero-copy `Catalog` slices cannot
-// trip the memory cap, while counting unacknowledged QUIC body chunks on every stream to bound withheld-ACK stalls
+// trip the memory cap, while counting the unacknowledged bytes of QUIC bodies on every stream to bound withheld-ACK stalls
 fn track_bytes(
     bytes: Bytes,
     memory: Option<&Arc<AtomicUsize>>,
-    unacked_chunks: Option<&Arc<AtomicUsize>>,
+    unacked_bytes: Option<&Arc<AtomicUsize>>,
 ) -> Bytes {
-    if bytes.is_empty() || (memory.is_none() && unacked_chunks.is_none()) {
+    if bytes.is_empty() || (memory.is_none() && unacked_bytes.is_none()) {
         return bytes;
     }
     if let Some(counter) = memory {
         counter.fetch_add(bytes.len() + TRACKED_CHUNK_OVERHEAD, Ordering::Relaxed);
     }
-    if let Some(chunks) = unacked_chunks {
-        chunks.fetch_add(1, Ordering::Relaxed);
+    if let Some(unacked) = unacked_bytes {
+        unacked.fetch_add(bytes.len(), Ordering::Relaxed);
     }
     Bytes::from_owner(TrackedBytes {
         bytes,
         memory: memory.cloned(),
-        unacked_chunks: unacked_chunks.cloned(),
+        unacked_bytes: unacked_bytes.cloned(),
     })
 }
 
@@ -2519,21 +2652,76 @@ impl QuicPeer {
         true
     }
 
+    fn judge_exchanges(
+        &mut self,
+        handle: ConnectionHandle,
+        jobs: &mut JobQueues,
+        now: Instant,
+        is_fresh: bool,
+    ) -> bool {
+        if self.connection.is_closed() {
+            return false;
+        }
+        let backlogs = collect_backlogs(&self.exchanges, |_, exchange| exchange.unacked_len());
+        let is_under_floor = calculate_backlog_sum(&backlogs) < RESPONSE_CHUNK_SIZE;
+        let mut has_reset = false;
+        for backlog in backlogs {
+            let id = backlog.key;
+            let Some(exchange) = self.exchanges.get_mut(&id) else {
+                continue;
+            };
+            let is_upload = exchange.is_uploading();
+            let level = if is_under_floor {
+                0
+            } else {
+                let ip = self.guard.ip_counters().map(Arc::as_ref);
+                jobs.shared.calculate_pace_level(ip, is_upload)
+            };
+            if !exchange.judge_backlog(&backlog, level, now, is_fresh) {
+                continue;
+            }
+            has_reset = true;
+            jobs.shared.record_pace_reset(is_upload, now);
+            if is_upload {
+                exchange.answer_gate(TRANSPORT_ERR_BUSY);
+            } else {
+                let code = VarInt::from_u32(ERR_BUSY);
+                let _ = self.connection.send_stream(id).reset(code);
+                if !exchange.defer_reset_in_flight(code) {
+                    exchange.end_send();
+                }
+            }
+            if !exchange.is_recv_done {
+                let _ = self
+                    .connection
+                    .recv_stream(id)
+                    .stop(VarInt::from_u32(ERR_BODY_IGNORED));
+                exchange.is_recv_done = true;
+            }
+            if is_upload {
+                self.write_stream(handle, id, jobs, now, false);
+            }
+            forget_if_done(&mut self.exchanges, id);
+            self.sync_memory();
+        }
+        has_reset
+    }
+
     fn refresh_send_deadlines(&mut self, now: Instant) {
         if self.connection.is_closed() {
             return;
         }
         for exchange in self.exchanges.values_mut() {
-            let live = exchange.unacked_chunk_count();
-            if live < exchange.last_unacked_chunks {
+            let live = exchange.unacked_len();
+            if live < exchange.last_unacked_bytes {
                 exchange.send_deadline = Some(now + IDLE_TIMEOUT);
             }
-            exchange.last_unacked_chunks = live;
+            exchange.last_unacked_bytes = live;
             let is_holding_send = !exchange.is_send_done
                 && (live > 0
                     || !exchange.outgoing[0].is_empty()
                     || !exchange.outgoing[1].is_empty()
-                    || exchange.awaiting_fin_ack);
+                    || exchange.is_fin_queued);
             if is_holding_send {
                 exchange.send_deadline.get_or_insert(now + IDLE_TIMEOUT);
             } else {
@@ -2578,10 +2766,11 @@ impl QuicPeer {
                         let chunk = response.body.split_to(len);
                         let mem_counter = response.needs_count.then_some(&self.tracked_send);
                         let unacked = exchange
-                            .unacked_chunks
+                            .unacked_bytes
                             .get_or_insert_with(|| Arc::new(AtomicUsize::new(0)));
                         exchange.outgoing[1] = track_bytes(chunk, mem_counter, Some(&*unacked));
-                        exchange.last_unacked_chunks += 1;
+                        exchange.last_unacked_bytes += len;
+                        exchange.handed_len += len;
                     }
                 }
                 if exchange.outgoing[0].is_empty() && exchange.outgoing[1].is_empty() {
@@ -2591,7 +2780,7 @@ impl QuicPeer {
                     };
                     if response.is_fin {
                         match send.finish() {
-                            Ok(()) => exchange.awaiting_fin_ack = true,
+                            Ok(()) => exchange.is_fin_queued = true,
                             Err(FinishError::Stopped(code)) => {
                                 let _ = send.reset(code);
                                 exchange.end_send();
@@ -2886,6 +3075,50 @@ impl TcpPeer {
         self.sync_memory();
     }
 
+    fn judge_exchanges(&mut self, shared: &SharedLimits, now: Instant, is_fresh: bool) -> bool {
+        if self.link.is_closing() {
+            return false;
+        }
+        let mux = self.link.mux();
+        let backlogs = collect_backlogs(&self.exchanges, |stream_id, _| {
+            mux.queued_send_len(stream_id)
+        });
+        let is_under_floor = calculate_backlog_sum(&backlogs) < RESPONSE_CHUNK_SIZE;
+        let mut has_reset = false;
+        for backlog in backlogs {
+            let stream_id = backlog.key;
+            let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
+                continue;
+            };
+            let is_upload = exchange.is_uploading();
+            let level = if is_under_floor {
+                0
+            } else {
+                let ip = self.guard.ip_counters().map(Arc::as_ref);
+                shared.calculate_pace_level(ip, is_upload)
+            };
+            if !exchange.judge_backlog(&backlog, level, now, is_fresh) {
+                continue;
+            }
+            has_reset = true;
+            shared.record_pace_reset(is_upload, now);
+            let mux = self.link.mux_mut();
+            if is_upload {
+                exchange.answer_gate(TRANSPORT_ERR_BUSY);
+            } else {
+                mux.reset_send(stream_id, ERR_BUSY);
+                exchange.end_send();
+            }
+            if !exchange.is_recv_done {
+                mux.stop_recv(stream_id, ERR_BODY_IGNORED);
+                exchange.is_recv_done = true;
+            }
+            forget_if_done(&mut self.exchanges, stream_id);
+            self.sync_memory();
+        }
+        has_reset
+    }
+
     fn refill_responses(
         &mut self,
         id: TcpId,
@@ -2913,7 +3146,9 @@ impl TcpPeer {
                     break;
                 };
                 if !response.head.is_empty() {
-                    mux.send_headers(stream_id, mem::take(&mut response.head).to_vec());
+                    let head = mem::take(&mut response.head);
+                    exchange.handed_len += head.len();
+                    mux.send_headers(stream_id, head.to_vec());
                     has_queued = true;
                 }
                 while mux.queued_send_len(stream_id) < RESPONSE_CHUNK_SIZE {
@@ -2927,21 +3162,22 @@ impl TcpPeer {
                         } else {
                             chunk
                         };
+                        exchange.handed_len += len;
                         mux.send_data(stream_id, tracked, send_fin);
                         has_queued = true;
                     }
                     if response.body.is_empty() {
-                        if response.is_fin {
-                            exchange.end_send();
-                        } else {
-                            exchange.response = None;
-                        }
+                        exchange.is_fin_queued = response.is_fin;
+                        exchange.response = None;
                         break;
                     }
                 }
                 if exchange.response.is_some() {
                     break;
                 }
+            }
+            if exchange.is_fin_queued && mux.queued_send_len(stream_id) == 0 {
+                exchange.end_send();
             }
             if exchange.response.is_none()
                 && mux.queued_send_len(stream_id) == 0

@@ -140,7 +140,7 @@ impl PeerGates {
         };
         jobs.shared.record_queued(gate, now);
         let id = jobs.create_ask_id(gate, self.ip_key);
-        Err(jobs.park(id, target, test, ip.map(Arc::as_ref), refusal, now))
+        Err(jobs.park(id, target, test, ip, refusal, now))
     }
 
     /// Returns `true` when the exchange holds its answer at once.

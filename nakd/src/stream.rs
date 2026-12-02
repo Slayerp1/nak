@@ -107,6 +107,10 @@ impl StreamFeed {
             is_last,
         })
     }
+
+    pub(crate) fn queued_len(&self) -> usize {
+        self.0.lock().memory.len()
+    }
 }
 
 impl Drop for StreamFeed {

@@ -23,6 +23,7 @@ use nak_abi::wire::{
 };
 
 use crate::catalog::Route;
+use crate::limits::pace::{PaceMark, PaceVerdict, judge_pace};
 use crate::limits::{BODY_TIMEOUT, BusyReason, LineTicket, MemoryGuard, PeerGuard, SharedLimits};
 use crate::router::{LeaseHandle, RouteMatch, RouterStart};
 use crate::static_files::{DiskRequest, STATIC_CHUNK_SIZE, StaticReader};
@@ -72,29 +73,30 @@ pub(super) struct Upload {
     guard       : MemoryGuard,
 }
 
-#[rustfmt::skip]
 pub(super) struct ParkedBody {
-    destination : Destination,
-    body        : Vec<u8>,
-    body_len    : usize,
-    parked_at   : Instant,
-    ticket      : LineTicket,
+    destination: Destination,
+    body: Vec<u8>,
+    body_len: usize,
+    ticket: LineTicket,
 }
 
 #[rustfmt::skip]
 pub(super) struct Exchange {
-    pub(super) received            : usize,
-    pub(super) expected_len        : Option<usize>,
-    pub(super) header_deadline     : Option<Instant>,
-    pub(super) send_deadline       : Option<Instant>,
-    pub(super) outgoing            : [Bytes; 2],
-    pub(super) unacked_chunks      : Option<Arc<AtomicUsize>>,
-    pub(super) last_unacked_chunks : usize,
-    pub(super) awaiting_fin_ack    : bool,
-    pub(super) response            : Option<Response>,
-    pub(super) body_flow           : BodyFlow,
-    pub(super) is_recv_done        : bool,
-    pub(super) is_send_done        : bool,
+    pub(super) received           : usize,
+    pub(super) expected_len       : Option<usize>,
+    pub(super) header_deadline    : Option<Instant>,
+    pub(super) send_deadline      : Option<Instant>,
+    pub(super) outgoing           : [Bytes; 2],
+    pub(super) unacked_bytes      : Option<Arc<AtomicUsize>>,
+    pub(super) last_unacked_bytes : usize,
+    pub(super) is_fin_queued      : bool,
+    pub(super) handed_len         : usize,
+    pub(super) pace_mark          : Option<PaceMark>,
+    pub(super) is_counted_reply   : bool,
+    pub(super) response           : Option<Response>,
+    pub(super) body_flow          : BodyFlow,
+    pub(super) is_recv_done       : bool,
+    pub(super) is_send_done       : bool,
     request  : Vec<u8>,
     is_early : bool,
 }
@@ -108,9 +110,12 @@ impl Exchange {
             header_deadline: None,
             send_deadline: None,
             outgoing: [Bytes::new(), Bytes::new()],
-            unacked_chunks: None,
-            last_unacked_chunks: 0,
-            awaiting_fin_ack: false,
+            unacked_bytes: None,
+            last_unacked_bytes: 0,
+            is_fin_queued: false,
+            handed_len: 0,
+            pace_mark: None,
+            is_counted_reply: false,
             is_early,
             response: None,
             body_flow: BodyFlow::None,
@@ -144,15 +149,15 @@ impl Exchange {
     pub(super) fn gate_deadline(&self) -> Option<Instant> {
         match &self.body_flow {
             BodyFlow::PausedUpstream { deadline, .. } => Some(*deadline),
-            BodyFlow::PausedBody(parked) => Some(parked.parked_at + BODY_TIMEOUT),
+            BodyFlow::PausedBody(parked) => Some(parked.ticket.parked_at() + BODY_TIMEOUT),
             _ => None,
         }
     }
 
-    pub(super) fn unacked_chunk_count(&self) -> usize {
-        self.unacked_chunks
+    pub(super) fn unacked_len(&self) -> usize {
+        self.unacked_bytes
             .as_ref()
-            .map_or(0, |chunks| chunks.load(Ordering::Relaxed))
+            .map_or(0, |unacked| unacked.load(Ordering::Relaxed))
     }
 
     pub(super) fn holds_response(&self) -> bool {
@@ -208,6 +213,7 @@ impl Exchange {
         let BodyFlow::Uploading(upload) = mem::replace(&mut self.body_flow, BodyFlow::None) else {
             return None;
         };
+        self.pace_mark = None;
         let Upload {
             destination,
             body,
@@ -305,11 +311,18 @@ impl Exchange {
             BodyFlow::Upstream(handle) if upstreams.defer_stop(handle.id, code, now) => {}
             _ => return false,
         }
-        self.response = None;
-        self.outgoing = [Bytes::new(), Bytes::new()];
-        self.last_unacked_chunks = self.unacked_chunk_count();
-        self.awaiting_fin_ack = false;
-        self.send_deadline = None;
+        self.drop_unsent();
+        true
+    }
+
+    /// A static reply whose next chunk the disk thread reads keeps its exchange until the read lands, as `defer_stop`
+    /// keeps it, since `heap_bytes` charges that chunk until then.
+    pub(super) fn defer_reset_in_flight(&mut self, code: VarInt) -> bool {
+        let BodyFlow::InFlight(stopped) = &mut self.body_flow else {
+            return false;
+        };
+        *stopped = Some(code);
+        self.drop_unsent();
         true
     }
 
@@ -462,11 +475,14 @@ impl Exchange {
     pub(super) fn end_send(&mut self) {
         self.response = None;
         self.outgoing = [Bytes::new(), Bytes::new()];
-        self.last_unacked_chunks = 0;
-        self.awaiting_fin_ack = false;
+        self.last_unacked_bytes = 0;
+        self.is_fin_queued = false;
         self.send_deadline = None;
         self.body_flow = BodyFlow::None;
         self.is_send_done = true;
+        self.handed_len = 0;
+        self.pace_mark = None;
+        self.is_counted_reply = false;
     }
 
     pub(super) fn is_done(&self) -> bool {
@@ -486,6 +502,58 @@ impl Exchange {
         }
         self.response = Some(Response::body_chunk(chunk.bytes, chunk.is_last));
         Some(chunk.memory)
+    }
+
+    pub(super) fn calculate_pending(&self, in_transport: usize) -> usize {
+        if let BodyFlow::Uploading(upload) = &self.body_flow {
+            return upload.body_len.saturating_sub(upload.body.len());
+        }
+        if !self.is_counted_reply {
+            return 0;
+        }
+        let body = self
+            .response
+            .as_ref()
+            .map_or(0, |response| response.body.len());
+        let queued = match &self.body_flow {
+            BodyFlow::Streaming(feed) => feed.queued_len(),
+            _ => 0,
+        };
+        body + in_transport + queued
+    }
+
+    pub(super) fn judge_backlog(
+        &mut self,
+        backlog: &Backlog<impl Copy>,
+        level: u32,
+        now: Instant,
+        is_fresh: bool,
+    ) -> bool {
+        let Backlog {
+            pending,
+            in_transport,
+            ..
+        } = *backlog;
+        let delivered = match &self.body_flow {
+            BodyFlow::Uploading(upload) => upload.body.len(),
+            _ => self.handed_len.saturating_sub(in_transport),
+        };
+        let mark = if is_fresh { None } else { self.pace_mark };
+        match judge_pace(mark, pending, delivered, now, level) {
+            PaceVerdict::Keep(mark) => {
+                self.pace_mark = mark;
+                false
+            }
+            PaceVerdict::Reset => true,
+        }
+    }
+
+    fn drop_unsent(&mut self) {
+        self.response = None;
+        self.outgoing = [Bytes::new(), Bytes::new()];
+        self.last_unacked_bytes = self.unacked_len();
+        self.is_fin_queued = false;
+        self.send_deadline = None;
     }
 
     fn heap_response_bytes(&self) -> usize {
@@ -545,18 +613,21 @@ impl Exchange {
                 self.body_flow = next.map_or(BodyFlow::None, BodyFlow::Idle);
                 let head = Response::header_bytes(outcome, content_type, code, total_len);
                 self.response = Some(Response::body_head(head, chunk, is_fin));
+                self.is_counted_reply = true;
                 true
             }
             BodyOutcome::Chunk { chunk, next } => {
                 let is_fin = next.is_none();
                 self.body_flow = next.map_or(BodyFlow::None, BodyFlow::Idle);
                 self.response = Some(Response::body_chunk(chunk, is_fin));
+                self.is_counted_reply = true;
                 true
             }
             BodyOutcome::Stream { content_type, feed } => {
                 self.body_flow = BodyFlow::Streaming(feed);
                 let head = Response::header_bytes(OUTCOME_OK, content_type, 0, u32::MAX);
                 self.response = Some(Response::body_head(head, Bytes::new(), false));
+                self.is_counted_reply = true;
                 true
             }
             BodyOutcome::Failed(code) => {
@@ -625,7 +696,6 @@ impl Exchange {
                     destination,
                     body: Vec::new(),
                     body_len,
-                    parked_at: now,
                     ticket,
                 }));
             }
@@ -854,6 +924,30 @@ pub(super) fn calculate_counted_bytes<K>(exchanges: &HashMap<K, Exchange>) -> Co
         counted.waiting += exchange.waiting_bytes();
     }
     counted
+}
+
+/// The bytes an exchange holds for its client at a look, read once, with the part its transport holds.
+pub(super) struct Backlog<K> {
+    pub(super) key: K,
+    pub(super) pending: usize,
+    pub(super) in_transport: usize,
+}
+
+pub(super) fn collect_backlogs<K: Copy>(
+    exchanges: &HashMap<K, Exchange>,
+    read_in_transport: impl Fn(K, &Exchange) -> usize,
+) -> Vec<Backlog<K>> {
+    exchanges
+        .iter()
+        .map(|(&key, exchange)| {
+            let in_transport = read_in_transport(key, exchange);
+            Backlog {
+                key,
+                pending: exchange.calculate_pending(in_transport),
+                in_transport,
+            }
+        })
+        .collect()
 }
 
 pub(super) fn forget_if_done<K: Eq + Hash>(exchanges: &mut HashMap<K, Exchange>, id: K) {

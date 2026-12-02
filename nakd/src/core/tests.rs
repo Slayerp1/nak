@@ -18,9 +18,10 @@ use rustls_pki_types::ServerName;
 use nak_abi::wire::{
     CONTENT_BYTES, CONTENT_UTF8, FLIGHT1_NAK_FOLLOWS, Flight1ResponseHeader,
     MAX_REQUEST_HEADERS_BYTES, MAX_ROUTE_LEN, MAX_SQE_META_LEN, MUX_FILE_INITIAL_CREDIT,
-    MUX_INITIAL_REQ_CONN_CREDIT, MUX_MAX_RESP_STREAM_CREDIT, OUTCOME_GATEWAY_ERROR, REQ_FLAG_0RTT,
-    RequestHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND,
-    WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_QUERY,
+    MUX_INITIAL_REQ_CONN_CREDIT, MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS,
+    OUTCOME_GATEWAY_ERROR, REQ_FLAG_0RTT, RequestHeader, TRANSPORT_ERR_BUSY,
+    TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM,
+    WIRE_OP_LIST_APPS, WIRE_OP_QUERY,
 };
 use nak_transport::{
     IDLE_TIMEOUT, MuxEvent, SystemClock, build_client_quic_config, build_client_tls_config,
@@ -33,8 +34,8 @@ use crate::router::install_panic_hook;
 use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
 use crate::static_files::STATIC_CHUNK_SIZE;
 use crate::test_support::{
-    PUBLISHER_KEY, TempDir, build_image, build_large_image, build_open, build_request,
-    build_symbols, build_test_sizing, mark_early,
+    PUBLISHER_KEY, TEST_IO_WORKERS, TempDir, build_image, build_large_image, build_open,
+    build_request, build_symbols, build_test_sizing, build_test_sizing_for, mark_early,
 };
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
@@ -1033,6 +1034,16 @@ impl Harness {
     }
 
     fn with_backends(limits: ServerLimits, router: Router, upstreams: &[&str]) -> Self {
+        Self::with_workers(limits, router, upstreams, TEST_IO_WORKERS)
+    }
+
+    /// A harness whose server sizes its limits for `io_workers` threads, so a row can step a second core of any index.
+    fn with_workers(
+        limits: ServerLimits,
+        router: Router,
+        upstreams: &[&str],
+        io_workers: usize,
+    ) -> Self {
         let dir = TempDir::create("core");
         let index = build_image(&PUBLISHER_KEY, None);
         dir.write("index.nak", &index);
@@ -1051,7 +1062,7 @@ impl Harness {
             limits,
             upstreams: upstreams.iter().map(|text| (*text).to_owned()).collect(),
         };
-        Self::from_options(dir, keys, &options, index, router)
+        Self::from_sized_options(dir, keys, &options, index, router, io_workers)
     }
 
     fn from_options(
@@ -1061,9 +1072,20 @@ impl Harness {
         index: Vec<u8>,
         router: Router,
     ) -> Self {
+        Self::from_sized_options(dir, keys, options, index, router, TEST_IO_WORKERS)
+    }
+
+    fn from_sized_options(
+        dir: TempDir,
+        keys: TempDir,
+        options: &ServeOptions,
+        index: Vec<u8>,
+        router: Router,
+        io_workers: usize,
+    ) -> Self {
         let now_secs = SystemClock.unix_secs().unwrap();
         let site = Site::prepare(options, now_secs).unwrap();
-        let sizing = build_test_sizing(&site.limits);
+        let sizing = build_test_sizing_for(&site.limits, io_workers);
         if router.has_routes() {
             install_panic_hook();
         }
@@ -1555,6 +1577,63 @@ fn build_reply(outcome: u8, content_type: u16, code: u32, body: &[u8]) -> Vec<u8
     [&header.to_le_bytes()[..], body].concat()
 }
 
+/// Whether an exchange of a peer waits at `gate` with the ticket of its ask.
+fn holds_parked_ask<K>(exchanges: &HashMap<K, Exchange>, gate: Gate) -> bool {
+    exchanges.values().any(|exchange| {
+        !matches!(exchange.body_flow, BodyFlow::Upstream(_))
+            && exchange
+                .find_ask_test()
+                .is_some_and(|test| test.gate() == gate)
+    })
+}
+
+/// The asks that the thread of the core of `harness` holds at their addresses, over every gate.
+fn count_address_asks(harness: &Harness) -> usize {
+    (harness.core.jobs.addresses.values())
+        .flat_map(|entry| &entry.asks)
+        .map(|asks| asks.len())
+        .sum()
+}
+
+/// One `Poll` for each of `count` threads, with its `Waker` registered in `shared` by the index of its thread.
+fn register_polls(shared: &SharedLimits, count: usize) -> Vec<Poll> {
+    let polls: Vec<Poll> = (0..count).map(|_| Poll::new().unwrap()).collect();
+    shared.register_wakers(
+        polls
+            .iter()
+            .enumerate()
+            .map(|(index, poll)| Arc::new(Waker::new(poll.registry(), Token(index + 1)).unwrap()))
+            .collect(),
+    );
+    polls
+}
+
+/// Parks an ask of `worker` at the address `key` in the line of the server, as an arrival that the server refused
+/// does, and returns its ticket.
+fn park_in_server_line(
+    shared: &Arc<SharedLimits>,
+    worker: usize,
+    key: IpKey,
+    test: AskTest,
+) -> LineTicket {
+    let (gate, need) = (test.gate(), test.read_need());
+    let target = ExchangeTarget::Tcp {
+        id: TcpId(worker),
+        stream_id: 0,
+    };
+    let seq = shared.enter_line(
+        gate,
+        key,
+        need,
+        Ask {
+            worker,
+            target,
+            test,
+        },
+    );
+    shared.create_ticket(worker, AskId { gate, key, seq }, TicketPlace::Server(seq))
+}
+
 fn build_unary_ok(body: &[u8]) -> Vec<u8> {
     let header = ResponseHeader {
         outcome: OUTCOME_OK,
@@ -1568,6 +1647,7 @@ fn build_unary_ok(body: &[u8]) -> Vec<u8> {
 
 mod heap;
 mod hostile;
+mod lines;
 mod measure;
 mod memory;
 mod parity;

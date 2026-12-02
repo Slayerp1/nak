@@ -110,14 +110,6 @@ impl<T> GateLine<T> {
         self.len
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub(crate) fn entry_count(&self) -> usize {
-        self.entries.len()
-    }
-
     fn head_seq(&self) -> Option<u64> {
         self.by_finish.first_key_value().map(|(order, _)| order.seq)
     }
@@ -251,6 +243,21 @@ struct OrderKey {
 struct IdleKey {
     last_finish: u64,
     key: IpKey,
+}
+
+#[cfg(test)]
+impl<T> GateLine<T> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn max_entries(&self) -> usize {
+        self.max_entries
+    }
 }
 
 #[cfg(test)]

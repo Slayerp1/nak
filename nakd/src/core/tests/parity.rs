@@ -397,12 +397,12 @@ impl Run {
                 let shared = self.harness.core.shared().clone();
                 self.held
                     .files
-                    .extend(std::iter::from_fn(|| shared.try_acquire_file(None)));
+                    .extend(std::iter::from_fn(|| shared.try_acquire_file(None).ok()));
             }
             Act::HoldJobSlots => {
                 let shared = self.harness.core.shared().clone();
                 self.held.jobs.extend(std::iter::from_fn(|| {
-                    shared.try_acquire_router_job(None, STATIC_CHUNK_SIZE)
+                    shared.try_acquire_router_job(None, STATIC_CHUNK_SIZE).ok()
                 }));
             }
             Act::HoldSockets => self.hold_sockets(false),

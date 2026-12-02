@@ -14,6 +14,7 @@ use crate::limits::{
     job_passes,
 };
 use crate::router::Reply as RouteReply;
+use crate::router::RouteBound;
 use crate::test_support::NOW;
 
 const UNIT_HEAD: usize = 1;
@@ -27,7 +28,6 @@ const MODEL_REQUESTS: usize = 4;
 const MODEL_IPS: usize = 2;
 const MODEL_ROUTER_THREADS: usize = 2;
 const MODEL_DEPTH: usize = 3;
-const MAX_PAIR_CONNECTIONS: usize = 64;
 const FILE_CHUNKS: u8 = 3;
 const FILE_SLOTS: usize = 2;
 const SOCKET_SLOTS: usize = 2;
@@ -209,7 +209,7 @@ fn a_walk_with_socket_slots_keeps_each_body_counted_until_its_response_starts_wi
 }
 
 #[test]
-fn a_release_that_opens_a_gate_over_the_cap_wakes_both_cores_and_one_under_the_share_of_its_ip_wakes_none()
+fn a_release_that_opens_a_gate_over_the_cap_wakes_the_thread_of_its_head_and_a_release_of_an_address_the_threads_on_its_mask()
  {
     let (mut polls, shared) = build_shared_with_polls(ServerLimits {
         max_memory_bytes: 1024,
@@ -219,10 +219,13 @@ fn a_release_that_opens_a_gate_over_the_cap_wakes_both_cores_and_one_under_the_s
     let mut waiting_peer = shared.admit_tcp(IpKey::V4(1), now).unwrap();
     let heads = shared.charge_waiting(waiting_peer.ip_counters(), 600);
     waiting_peer.sync_memory(600, 0);
-    assert!(!shared.passes_memory_gates(None));
+    assert_eq!(shared.passes_memory_gates(None), Err(Refusal::Server));
+    let head = park_in_server_line(&shared, 1, IpKey::V4(9), AskTest::Read);
+    assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
     waiting_peer.sync_memory(500, 0);
     assert!(shared.memory_used() >= 1024);
-    assert!(polls.iter_mut().all(has_woken));
+    assert_eq!(read_wakes(&mut polls), [false, true]);
+    drop((head, heads));
 
     let (mut polls, shared) = build_shared_with_polls(ServerLimits {
         max_memory_bytes: 64 << 20,
@@ -230,48 +233,66 @@ fn a_release_that_opens_a_gate_over_the_cap_wakes_both_cores_and_one_under_the_s
     });
     let mut full_ip = shared.admit_tcp(IpKey::V4(2), now).unwrap();
     let mut quiet_ip = shared.admit_tcp(IpKey::V4(3), now).unwrap();
-    let ip_cap = shared.rules().ip_cap;
-    full_ip.sync_memory(ip_cap, 0);
-    assert!(!shared.passes_memory_gates(full_ip.ip_counters()));
+    full_ip.sync_memory(shared.rules().ip_cap, 0);
+    assert_eq!(
+        shared.passes_memory_gates(full_ip.ip_counters()),
+        Err(Refusal::Address)
+    );
+    shared.arm_address_wait(full_ip.ip_counters().unwrap(), 0);
     quiet_ip.sync_memory(4096, 0);
     quiet_ip.sync_memory(0, 0);
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
     full_ip.sync_memory(0, 0);
-    assert!(polls.iter_mut().all(has_woken));
-    drop(heads);
+    assert_eq!(read_wakes(&mut polls), [true, false]);
+    assert_eq!(shared.take_ready_addresses(0), [IpKey::V4(2)]);
+    assert!(shared.take_ready_addresses(1).is_empty());
 }
 
 #[test]
-fn a_waiter_at_the_router_gate_wakes_when_a_job_frees_its_reservation_or_memory_frees_under_the_cap()
+fn a_head_of_start_wakes_its_thread_when_a_job_ends_and_when_memory_frees_past_the_value_of_its_bound()
  {
     let (mut polls, shared) = build_shared_with_polls(ServerLimits {
         max_memory_bytes: 64 << 20,
         ..ServerLimits::default()
     });
+    let cap = shared.rules().cap;
     let bound = MAX_SQE_RECV_LEN as usize;
     let mut jobs: Vec<_> = (0..2)
         .map(|_| shared.try_acquire_router_job(None, bound).unwrap())
         .collect();
-    assert_eq!(shared.router_reserved_bytes(), shared.rules().cap / 2);
-    assert!(shared.try_acquire_router_job(None, bound).is_none());
-    for poll in &mut polls {
-        has_woken(poll);
-    }
-    let mut other = shared.admit_tcp(IpKey::V4(2), Instant::now()).unwrap();
-    other.sync_memory(4096, 0);
-    other.sync_memory(0, 0);
-    assert!(
-        polls.iter_mut().all(|poll| !has_woken(poll)),
-        "memory that frees beside the reservations at half of the cap"
+    let replies: Vec<_> = jobs.iter_mut().map(|job| job.take_reply(bound)).collect();
+    assert_eq!(shared.router_reserved_bytes(), cap / 2);
+    assert_eq!(
+        shared.try_acquire_router_job(None, bound).err(),
+        Some(Refusal::Server)
     );
+    let head = park_in_server_line(
+        &shared,
+        1,
+        IpKey::V4(9),
+        AskTest::Start(RouteBound::new(bound)),
+    );
+    assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
     jobs.pop();
-    assert!(polls.iter_mut().all(has_woken), "a job that ends");
+    assert_eq!(read_wakes(&mut polls), [false, true], "a job that ends");
+    drop((head, jobs, replies));
 
     let mut peer = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
-    peer.sync_memory(2 * bound, 0);
-    assert!(shared.try_acquire_router_job(None, bound).is_none());
-    peer.sync_memory(0, 0);
-    assert!(polls.iter_mut().all(has_woken), "memory that frees");
+    peer.sync_memory(cap, 0);
+    let head = park_in_server_line(
+        &shared,
+        1,
+        IpKey::V4(9),
+        AskTest::Start(RouteBound::new(bound)),
+    );
+    peer.sync_memory(cap - bound, 0);
+    assert!(
+        polls.iter_mut().all(|poll| !has_woken(poll)),
+        "a release that leaves no room for the bound"
+    );
+    peer.sync_memory(cap - bound - 1, 0);
+    assert_eq!(read_wakes(&mut polls), [false, true], "memory that frees");
+    drop(head);
 }
 
 #[test]
@@ -287,7 +308,7 @@ fn a_router_job_that_the_server_refuses_does_not_move_a_counter_or_wake_a_thread
     let take = |peer: &PeerGuard| {
         (shared.router_jobs() < depth)
             .then(|| shared.try_acquire_router_job(peer.ip_counters(), STATIC_CHUNK_SIZE))
-            .flatten()
+            .and_then(Result::ok)
     };
     let mut held: Vec<_> = std::iter::from_fn(|| take(&others[0])).collect();
     assert!(
@@ -303,7 +324,7 @@ fn a_router_job_that_the_server_refuses_does_not_move_a_counter_or_wake_a_thread
     }
     let before = shared.collect_counters();
     let refused = shared.try_acquire_router_job(fresh.ip_counters(), STATIC_CHUNK_SIZE);
-    assert!(refused.is_none());
+    assert!(refused.is_err());
     assert_eq!(shared.collect_counters(), before);
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
     drop(held);
@@ -341,20 +362,48 @@ fn a_reply_moves_out_of_the_reservation_of_its_slot_and_only_its_excess_is_charg
 }
 
 #[test]
-fn a_job_at_the_cap_of_its_ip_wakes_the_workers_when_its_ip_frees_a_slot() {
+fn a_job_at_the_cap_of_its_ip_wakes_the_thread_on_the_mask_of_its_ip_when_its_ip_frees_a_slot() {
     let (mut polls, shared) = build_shared_with_polls(ServerLimits::default());
     let busy = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
     let held = shared
         .try_acquire_router_job(busy.ip_counters(), STATIC_CHUNK_SIZE)
         .unwrap();
-    assert!(
+    assert_eq!(
         shared
             .try_acquire_router_job(busy.ip_counters(), STATIC_CHUNK_SIZE)
-            .is_none()
+            .err(),
+        Some(Refusal::Address)
     );
+    shared.arm_address_wait(busy.ip_counters().unwrap(), 1);
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
     drop(held);
-    assert!(polls.iter_mut().all(has_woken));
+    assert_eq!(read_wakes(&mut polls), [false, true]);
+    assert_eq!(shared.take_ready_addresses(1), [IpKey::V4(1)]);
+}
+
+#[test]
+fn a_job_of_16_mib_that_the_memory_of_its_address_holds_wakes_the_thread_on_its_mask_when_its_address_frees_memory()
+ {
+    let (mut polls, shared) = build_shared_with_polls(ServerLimits::default());
+    let bound = MAX_SQE_RECV_LEN as usize;
+    let mut busy = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
+    busy.sync_memory(shared.rules().ip_cap - bound + 1, 0);
+    assert_eq!(
+        shared
+            .try_acquire_router_job(busy.ip_counters(), bound)
+            .err(),
+        Some(Refusal::Address)
+    );
+    shared.arm_address_wait(busy.ip_counters().unwrap(), 1);
+    assert_eq!(read_wakes(&mut polls), [false, false]);
+    busy.sync_memory(0, 0);
+    assert_eq!(read_wakes(&mut polls), [false, true]);
+    assert_eq!(shared.take_ready_addresses(1), [IpKey::V4(1)]);
+    assert!(
+        shared
+            .try_acquire_router_job(busy.ip_counters(), bound)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -376,22 +425,23 @@ fn a_body_fits_the_global_cap_and_the_share_of_its_ip_exactly_and_an_upload_besi
     let mut chunks = shared.admit_tcp(IpKey::V4(1), now).unwrap();
     chunks.sync_memory(2 * STATIC_CHUNK_SIZE, 0);
     let need = 24 + MAX_SQE_SEND_BYTES_PER_FRAME as usize;
-    assert!(peer.try_reserve_body(need, true).is_none());
+    assert_eq!(peer.try_reserve_body(need).err(), Some(Refusal::Address));
+    shared.arm_address_wait(peer.ip_counters().unwrap(), 0);
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
     drop(chunks);
-    assert!(polls.iter_mut().all(has_woken));
-    let upload = peer.try_reserve_body(need, true);
-    assert!(upload.is_some());
+    assert_eq!(read_wakes(&mut polls), [true, false]);
+    let upload = peer.try_reserve_body(need);
+    assert!(upload.is_ok());
     let room = ip_cap - peer.ip_counters().unwrap().memory();
-    assert!(peer.try_reserve_body(room + 1, false).is_none());
-    let second = peer.try_reserve_body(room, false);
-    assert!(second.is_some());
+    assert!(peer.try_reserve_body(room + 1).is_err());
+    let second = peer.try_reserve_body(room);
+    assert!(second.is_ok());
     assert_eq!(peer.ip_counters().unwrap().memory(), ip_cap);
 
     // The upload of an IP that fills its share passes its gate on the bytes it brought
-    assert!(shared.passes_memory_gates(peer.ip_counters()));
+    assert!(shared.passes_memory_gates(peer.ip_counters()).is_ok());
     let slot = shared.try_acquire_router_job(peer.ip_counters(), STATIC_CHUNK_SIZE);
-    assert!(slot.is_some());
+    assert!(slot.is_ok());
     drop((upload, second, slot));
     assert_eq!(
         (
@@ -404,9 +454,9 @@ fn a_body_fits_the_global_cap_and_the_share_of_its_ip_exactly_and_an_upload_besi
 
     let small = build_shared(1 << 20);
     let peer = small.admit_tcp(IpKey::V4(4), now).unwrap();
-    let exact = peer.try_reserve_body(1 << 20, false);
-    assert!(exact.is_some());
-    assert!(peer.try_reserve_body(1, false).is_none());
+    let exact = peer.try_reserve_body(1 << 20);
+    assert!(exact.is_ok());
+    assert!(peer.try_reserve_body(1).is_err());
     assert_eq!(small.memory_used(), 1 << 20);
     drop(exact);
     assert_eq!(small.memory_used(), 0);
@@ -419,15 +469,10 @@ fn a_16_mib_body_with_its_head_fits_an_idle_server_of_17_mib_and_a_body_past_the
     let peer = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
     let honest = peer.try_reserve_body(
         MAX_REQUEST_HEADERS_BYTES as usize + MAX_SQE_SEND_BYTES_PER_FRAME as usize,
-        false,
     );
-    assert!(honest.is_some());
+    assert!(honest.is_ok());
     let other = shared.admit_tcp(IpKey::V4(2), Instant::now()).unwrap();
-    assert!(
-        other
-            .try_reserve_body(24 + STATIC_CHUNK_SIZE, false)
-            .is_none()
-    );
+    assert!(other.try_reserve_body(24 + STATIC_CHUNK_SIZE).is_err());
     assert_eq!(shared.waiting_request_bytes(), shared.memory_used());
     drop(honest);
     assert_eq!(shared.waiting_request_bytes(), 0);
@@ -453,14 +498,11 @@ fn a_body_that_the_share_of_its_ip_or_the_cap_refuses_does_not_move_a_counter_or
         0,
         rules.ip_cap
     ));
-    assert!(shared.try_acquire_router_job(None, body_len).is_none());
+    assert!(shared.try_acquire_router_job(None, body_len).is_err());
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
 
     let before = shared.collect_counters();
-    assert!(
-        full.try_reserve_body(24 + STATIC_CHUNK_SIZE, false)
-            .is_none()
-    );
+    assert!(full.try_reserve_body(24 + STATIC_CHUNK_SIZE).is_err());
     assert_eq!(
         shared.collect_counters(),
         before,
@@ -469,14 +511,9 @@ fn a_body_that_the_share_of_its_ip_or_the_cap_refuses_does_not_move_a_counter_or
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
 
     let before = shared.collect_counters();
-    assert!(second.try_reserve_body(24 + body_len, false).is_none());
+    assert!(second.try_reserve_body(24 + body_len).is_err());
     assert_eq!(shared.collect_counters(), before, "the cap refuses");
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
-    drop(others);
-    assert!(
-        polls.iter_mut().all(has_woken),
-        "a release wakes the job waiters that the refused job stored"
-    );
 }
 
 #[test]
@@ -572,7 +609,10 @@ fn a_small_query_at_the_cap_waits_at_the_router_gate_on_tcp_and_runs_once_the_me
         .unwrap();
     harness.pump_tcp(&mut client);
     assert!(harness.core.jobs.pending.is_empty());
-    assert!(harness.core.tcp[&client.id].gates.is_paused(Gate::Start));
+    assert!(holds_parked_ask(
+        &harness.core.tcp[&client.id].exchanges,
+        Gate::Start
+    ));
     assert!(harness.core.shared().waiting_request_bytes() > 0);
 
     for stream in &stalled {
@@ -905,7 +945,7 @@ fn a_reserved_body_finishes_beside_eight_bodies_at_a_full_memory_counter_where_t
 }
 
 #[test]
-fn a_parked_body_wakes_on_a_release_of_memory_and_of_waiting_bytes_and_a_release_without_room_for_a_byte_wakes_none()
+fn a_head_of_bodies_wakes_its_thread_on_a_release_of_memory_and_of_waiting_bytes_that_frees_its_need_and_on_none_short_of_it()
  {
     let (mut polls, shared) = build_shared_with_polls(ServerLimits {
         max_memory_bytes: 64 << 20,
@@ -913,57 +953,39 @@ fn a_parked_body_wakes_on_a_release_of_memory_and_of_waiting_bytes_and_a_release
     });
     let now = Instant::now();
     let rules = shared.rules();
-    let need = 24 + STATIC_CHUNK_SIZE;
-    let peer = shared.admit_tcp(IpKey::V4(1), now).unwrap();
+    let need = MAX_SQE_SEND_BYTES_PER_FRAME as usize;
     let mut others = shared.admit_tcp(IpKey::V4(2), now).unwrap();
-    let drain = |polls: &mut [Poll]| {
-        polls.iter_mut().for_each(|poll| {
-            has_woken(poll);
-        })
+    let park = |shared: &Arc<SharedLimits>| {
+        park_in_server_line(shared, 1, IpKey::V4(1), AskTest::Body { need })
     };
 
-    others.sync_memory(rules.cap + need, 0);
-    assert!(peer.try_reserve_body(need, true).is_none());
     others.sync_memory(rules.cap, 0);
+    let head = park(&shared);
+    others.sync_memory(rules.cap - need + 1, 0);
     assert!(
         polls.iter_mut().all(|poll| !has_woken(poll)),
-        "a release that leaves the counter at the cap"
+        "a release one byte short of the need"
     );
     others.sync_memory(rules.cap - need, 0);
-    assert!(polls.iter_mut().all(has_woken), "a release of memory");
-    let body = peer.try_reserve_body(need, true);
-    assert!(body.is_some());
-    drop(body);
+    assert_eq!(read_wakes(&mut polls), [false, true], "a release of memory");
+    drop(head);
     others.sync_memory(0, 0);
-    drain(&mut polls);
 
-    let full = rules.waiting_bound + need;
+    let full = rules.waiting_bound + 1;
     others.sync_memory(full, full);
-    assert!(peer.try_reserve_body(need, true).is_none());
-    others.sync_memory(full, rules.waiting_bound);
+    let head = park(&shared);
+    others.sync_memory(full, rules.waiting_bound - need + 1);
     assert!(
         polls.iter_mut().all(|poll| !has_woken(poll)),
-        "a release that leaves the waiting bytes at their bound"
+        "a release of waiting bytes one byte short of the need"
     );
     others.sync_memory(full, rules.waiting_bound - need);
-    assert!(
-        polls.iter_mut().all(has_woken),
+    assert_eq!(
+        read_wakes(&mut polls),
+        [false, true],
         "a release of waiting bytes"
     );
-    let body = peer.try_reserve_body(need, true);
-    assert!(body.is_some());
-    drop(body);
-    others.sync_memory(0, 0);
-    drain(&mut polls);
-
-    others.sync_memory(rules.cap, 0);
-    assert!(shared.is_globally_body_blocked());
-    others.sync_memory(rules.cap - 1, 0);
-    assert!(
-        polls.iter_mut().all(has_woken),
-        "a release after a blocked gate of bodies"
-    );
-    drop(others);
+    drop((head, others));
 }
 
 #[test]
@@ -1038,7 +1060,7 @@ fn a_quic_stream_with_a_parked_body_keeps_its_bytes_in_quinn_and_its_reset_is_se
 }
 
 #[test]
-fn of_two_parked_bodies_of_16_mib_and_1_kib_on_one_connection_the_small_one_passes_beside_its_room_on_both_transports()
+fn a_body_of_1_kib_of_another_address_passes_beside_a_parked_body_of_16_mib_and_one_sent_after_it_on_its_connection_waits_behind_it_on_both_transports()
  {
     let large = build_request(
         WIRE_OP_ACTION,
@@ -1047,84 +1069,65 @@ fn of_two_parked_bodies_of_16_mib_and_1_kib_on_one_connection_the_small_one_pass
         b"",
         MAX_SQE_SEND_BYTES_PER_FRAME,
     );
-    let large_len = large.len() + MAX_SQE_SEND_BYTES_PER_FRAME as usize;
     let small = build_upload(WIRE_OP_ACTION, b"/up", &[2u8; 1024]);
     let small_head = small.len() - 1024;
     let up = Reply::Bytes(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"up"));
+    let (first_addr, other_addr) = (ipv4_client(40, 54_100), ipv4_client(41, 54_101));
     for transport in [Transport::Quic, Transport::Tcp] {
         let router = Router::new().action("/up", |_| Ok(RouteReply::text("up")));
         let mut harness = Harness::with_router(ServerLimits::default(), router);
-        let cap = harness.core.shared().rules().cap;
-        let mut filler = fill_memory_of_another_ip(&harness, 0);
-        let addrs = (0..MAX_PAIR_CONNECTIONS as u8)
-            .map(|host| ipv4_client(40 + host, 54_100 + u16::from(host)));
-        let mut is_large_first = false;
-        let pairs = match transport {
+        let mut filler = fill_memory_of_another_ip(&harness, 1 << 20);
+        match transport {
             Transport::Quic => {
                 let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
-                let mut clients: Vec<(QuicClient, StreamId)> = Vec::new();
-                for addr in addrs {
-                    let mut client = harness.connect_quic_at(config.clone(), addr);
-                    client.write(&large, false);
-                    let stream = client.write(&small, true);
-                    harness.pump_quic(&mut client);
-                    clients.push((client, stream));
-                    let peer = harness
-                        .core
-                        .quic
-                        .values()
-                        .find(|peer| peer.connection.remote_address() == addr)
-                        .unwrap();
-                    if find_first_parked_len(&peer.exchanges) == Some(large_len) {
-                        is_large_first = true;
-                        break;
-                    }
-                }
-                assert_eq!(count_parked_bodies(&harness), 2 * clients.len());
-                filler.sync_memory(cap - (1 << 20), 0);
+                let mut first = harness.connect_quic_at(config.clone(), first_addr);
+                first.write(&large, false);
+                let behind = first.write(&small, true);
+                harness.pump_quic(&mut first);
+                assert_eq!(count_parked_bodies(&harness), 2, "{transport:?}");
+                let mut other = harness.connect_quic_at(config, other_addr);
+                let beside = other.write(&small, true);
+                harness.pump_quic(&mut other);
+                assert_eq!(other.read(beside), up, "{transport:?}");
+                assert_eq!(count_parked_bodies(&harness), 2, "{transport:?}");
+                filler.sync_memory(0, 0);
                 harness.core.resume_memory_paused(harness.now);
-                let mut links: Vec<&mut QuicClient> =
-                    clients.iter_mut().map(|(client, _)| client).collect();
-                harness.pump_quic_clients(&mut links);
-                for (client, stream) in &mut clients {
-                    assert_eq!(client.read(*stream), up, "{transport:?}");
-                }
-                clients.len()
+                harness.pump_quic(&mut first);
+                assert_eq!(first.read(behind), up, "{transport:?}");
             }
             Transport::Tcp => {
-                let mut clients: Vec<(TcpClient, u32)> = Vec::new();
-                for addr in addrs {
-                    let mut client = harness.connect_tcp_at(addr).unwrap();
-                    client
-                        .link
-                        .mux_mut()
-                        .open_stream(large.clone(), MUX_FILE_INITIAL_CREDIT, false)
-                        .unwrap();
-                    let stream = send_tcp_upload(&mut client, &small, small_head, true);
-                    harness.pump_tcp(&mut client);
-                    let exchanges = &harness.core.tcp[&client.id].exchanges;
-                    let is_found = find_first_parked_len(exchanges) == Some(large_len);
-                    clients.push((client, stream));
-                    if is_found {
-                        is_large_first = true;
-                        break;
-                    }
-                }
-                assert_eq!(count_parked_bodies(&harness), 2 * clients.len());
-                filler.sync_memory(cap - (1 << 20), 0);
+                let mut first = harness.connect_tcp_at(first_addr).unwrap();
+                first
+                    .link
+                    .mux_mut()
+                    .open_stream(large.clone(), MUX_FILE_INITIAL_CREDIT, false)
+                    .unwrap();
+                let behind = send_tcp_upload(&mut first, &small, small_head, true);
+                harness.pump_tcp(&mut first);
+                assert_eq!(count_parked_bodies(&harness), 2, "{transport:?}");
+                let mut other = harness.connect_tcp_at(other_addr).unwrap();
+                let beside = send_tcp_upload(&mut other, &small, small_head, true);
+                assert_eq!(
+                    harness.read_tcp_reply(&mut other, beside),
+                    up,
+                    "{transport:?}"
+                );
+                assert_eq!(count_parked_bodies(&harness), 2, "{transport:?}");
+                filler.sync_memory(0, 0);
                 harness.core.resume_memory_paused(harness.now);
-                for (client, stream) in &mut clients {
-                    assert_eq!(harness.read_tcp_reply(client, *stream), up, "{transport:?}");
-                }
-                clients.len()
+                assert_eq!(
+                    harness.read_tcp_reply(&mut first, behind),
+                    up,
+                    "{transport:?}"
+                );
             }
-        };
-        assert!(
-            is_large_first,
-            "{transport:?} a pair whose body of 16 MiB the gate of bodies tries first"
+        }
+        assert_eq!(count_parked_bodies(&harness), 0, "{transport:?}");
+        assert_eq!(
+            harness.core.shared().line_count(Gate::Body),
+            0,
+            "{transport:?}"
         );
-        assert_eq!(count_parked_bodies(&harness), pairs);
-        filler.sync_memory(0, 0);
     }
 }
 
@@ -1252,7 +1255,7 @@ fn a_promoted_body_past_64_kib_reads_and_returns_its_window_in_the_turn_of_its_p
                 let queued = client.link.mux().queued_send_len(stream);
                 assert!(queued > 0);
                 drop(filler);
-                harness.core.resume_gate(Gate::Body, harness.now, None);
+                harness.core.walk_line(Gate::Body, harness.now, None);
                 assert_eq!(count_parked_bodies(&harness), 0);
                 assert!(harness.core.tcp[&client.id].link.mux().is_credit_paused());
                 let mut to_client = Vec::new();
@@ -1307,6 +1310,10 @@ pub(super) fn assert_counted_whole(harness: &Harness, len: usize) {
     );
 }
 
+pub(super) fn read_wakes(polls: &mut [Poll]) -> Vec<bool> {
+    polls.iter_mut().map(has_woken).collect()
+}
+
 pub(super) fn has_woken(poll: &mut Poll) -> bool {
     let mut events = Events::with_capacity(4);
     poll.poll(&mut events, Some(Duration::ZERO)).unwrap();
@@ -1344,6 +1351,17 @@ pub(super) fn fill_memory_of_another_ip(harness: &Harness, room: usize) -> PeerG
     let shared = harness.core.shared();
     let mut filler = shared.admit_tcp(IpKey::V4(9), harness.now).unwrap();
     filler.sync_memory(shared.rules().cap - room, 0);
+    filler
+}
+
+/// Admits a guard at the address `key` and fills the share of the address with it.
+pub(super) fn fill_share_of_address(
+    shared: &Arc<SharedLimits>,
+    key: IpKey,
+    now: Instant,
+) -> PeerGuard {
+    let mut filler = shared.admit_tcp(key, now).unwrap();
+    filler.sync_memory(shared.rules().ip_cap, 0);
     filler
 }
 
@@ -1423,7 +1441,10 @@ impl WalkState {
 /// A small model of requests to one route over the two rules and the pass of a job, a head of one unit, the bodies
 /// and replies above, and two IPs that the requests take in turn. A job reserves the bound of the route when it
 /// passes, and a router thread takes the reply out of the slot and drops the request with the slot as two events, so
-/// the jobs of several threads interleave. A reply past the reservation raises the bound to its bucket.
+/// the jobs of several threads interleave. A reply past the reservation raises the bound to its bucket. A held
+/// request that its address refuses waits in the line of its address, every other one in the line of the server of its
+/// gate, and only the head of that line passes, any of them since the order of the line follows what each address was
+/// granted before.
 #[rustfmt::skip]
 #[derive(Copy, Clone)]
 struct RequestWalk {
@@ -1468,6 +1489,10 @@ impl RequestWalk {
     }
 
     fn admits_job(&self, counters: &ModelCounters, ip: usize, bucket: u8) -> bool {
+        self.admits_job_on_server(counters, bucket) && self.admits_job_on_ip(counters, ip, bucket)
+    }
+
+    fn admits_job_on_server(&self, counters: &ModelCounters, bucket: u8) -> bool {
         let bound = self.calculate_reservation(bucket);
         let rules = self.rules;
         counters.jobs < MODEL_DEPTH
@@ -1479,13 +1504,48 @@ impl RequestWalk {
                 bound,
                 counters.reserved == 0,
             )
-            && (self.pass)(
-                counters.ip_used[ip],
-                counters.ip_waiting[ip],
-                rules.ip_cap,
-                bound,
-                counters.ip_jobs[ip] == 0,
-            )
+    }
+
+    fn admits_job_on_ip(&self, counters: &ModelCounters, ip: usize, bucket: u8) -> bool {
+        (self.pass)(
+            counters.ip_used[ip],
+            counters.ip_waiting[ip],
+            self.rules.ip_cap,
+            self.calculate_reservation(bucket),
+            counters.ip_jobs[ip] == 0,
+        )
+    }
+
+    /// Whether a head of a line of the server passes on every order of the lines. The asks of one gate that their
+    /// address lets go wait in its line, and the line passes its head whichever ask that is only when each passes on
+    /// the server.
+    fn finds_passing_head(&self, state: &WalkState, counters: &ModelCounters) -> bool {
+        let mut lines = [(false, true); 2];
+        for (index, &phase) in state.phases.iter().enumerate() {
+            let ip = index % MODEL_IPS;
+            let (line, on_ip, on_server) = match phase {
+                Phase::Waiting(_) => (
+                    0,
+                    self.admits_job_on_ip(counters, ip, state.bucket),
+                    self.admits_job_on_server(counters, state.bucket),
+                ),
+                Phase::Parked(body) => {
+                    let need = UNIT_HEAD + self.bodies[usize::from(body)];
+                    (
+                        1,
+                        self.rules.body_fits(0, 0, counters.ip_used[ip], need),
+                        self.rules
+                            .body_fits(counters.used, counters.waiting, 0, need),
+                    )
+                }
+                _ => continue,
+            };
+            if on_ip {
+                lines[line].0 = true;
+                lines[line].1 &= on_server;
+            }
+        }
+        lines.iter().any(|&(has_asks, passes)| has_asks && passes)
     }
 
     /// The pass of a held request, a job for a whole body and the reservation of its need for a parked one.
@@ -1512,18 +1572,12 @@ impl RequestWalk {
             .phases
             .iter()
             .all(|phase| phase.job_bucket().is_none() && !matches!(phase, Phase::Draining(_)));
-        let mut held = state
+        let is_held = state
             .phases
             .iter()
-            .enumerate()
-            .filter(|(_, phase)| matches!(phase, Phase::Waiting(_) | Phase::Parked(_)))
-            .peekable();
-        if is_past_empty
-            && held.peek().is_some()
-            && !held.any(|(index, &phase)| {
-                self.passes_held(counters, index % MODEL_IPS, phase, state.bucket)
-            })
-        {
+            .any(|phase| matches!(phase, Phase::Waiting(_) | Phase::Parked(_)));
+        let passes = self.finds_passing_head(state, counters);
+        if is_past_empty && is_held && !passes {
             report.stuck_states += 1;
         }
         if state
@@ -1974,14 +2028,6 @@ fn fill_memory(harness: &Harness) -> MemoryGuard {
     shared.charge_waiting(None, shared.rules().cap)
 }
 
-/// The full length of the first parked body in the order that the gate of bodies walks the exchanges of a peer.
-fn find_first_parked_len<K>(exchanges: &HashMap<K, Exchange>) -> Option<usize> {
-    exchanges
-        .values()
-        .find(|exchange| exchange.is_body_parked())
-        .and_then(|exchange| exchange.expected_len)
-}
-
 /// Opens a connection, fills the counter and asks `request` on it.
 fn ask_at_full_memory(
     harness: &mut Harness,
@@ -2072,15 +2118,7 @@ fn build_shared(max_memory_bytes: usize) -> Arc<SharedLimits> {
     SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW)
 }
 
-fn build_shared_with_polls(limits: ServerLimits) -> (Vec<Poll>, Arc<SharedLimits>) {
-    let polls: Vec<Poll> = (0..2).map(|_| Poll::new().unwrap()).collect();
+pub(super) fn build_shared_with_polls(limits: ServerLimits) -> (Vec<Poll>, Arc<SharedLimits>) {
     let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
-    shared.register_wakers(
-        polls
-            .iter()
-            .enumerate()
-            .map(|(index, poll)| Arc::new(Waker::new(poll.registry(), Token(index + 1)).unwrap()))
-            .collect(),
-    );
-    (polls, shared)
+    (register_polls(&shared, TEST_IO_WORKERS), shared)
 }

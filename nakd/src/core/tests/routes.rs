@@ -622,7 +622,10 @@ fn an_ip_at_its_share_of_router_jobs_waits_while_another_ip_passes() {
     harness.pump_quic(&mut busy);
     let cap = harness.core.jobs.pending.len();
     assert!(cap < busy_streams.len(), "{cap} jobs of one IP");
-    assert!(harness.core.quic[&busy.handle].gates.is_paused(Gate::Start));
+    assert!(holds_parked_ask(
+        &harness.core.quic[&busy.handle].exchanges,
+        Gate::Start
+    ));
 
     let mut other = harness.connect_quic_at(config, ipv4_client(11, 51_201));
     let other_stream = other.write(&query, true);
@@ -708,20 +711,20 @@ fn a_second_job_of_16_mib_waits_on_the_memory_of_its_ip_while_its_count_leaves_a
     let bound = MAX_SQE_RECV_LEN as usize;
     let first = shared.try_acquire_router_job(peer.ip_counters(), bound);
     assert!(
-        first.is_some(),
+        first.is_ok(),
         "the first job of an idle IP passes on its share"
     );
     assert!(
         shared
             .try_acquire_router_job(peer.ip_counters(), bound)
-            .is_none(),
+            .is_err(),
         "the second job waits on the memory of its IP while its count leaves a slot"
     );
     drop(first);
     assert!(
         shared
             .try_acquire_router_job(peer.ip_counters(), bound)
-            .is_some()
+            .is_ok()
     );
 }
 
@@ -790,7 +793,7 @@ fn an_ip_that_does_not_read_runs_its_cap_of_router_jobs_and_the_next_ones_wait_a
     assert!(
         clients
             .iter()
-            .any(|client| harness.core.tcp[&client.id].gates.is_paused(Gate::Start))
+            .any(|client| holds_parked_ask(&harness.core.tcp[&client.id].exchanges, Gate::Start))
     );
 
     harness.hold_jobs = false;
@@ -820,20 +823,20 @@ fn a_query_with_a_bound_of_half_the_cap_passes_alone_beside_an_upload_in_transit
     let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
     let uploader = shared.admit_tcp(IpKey::V4(1), now).unwrap();
     let querier = shared.admit_tcp(IpKey::V4(2), now).unwrap();
-    let upload = uploader.try_reserve_body(24 + (15 << 20), false);
-    assert!(upload.is_some());
+    let upload = uploader.try_reserve_body(24 + (15 << 20));
+    assert!(upload.is_ok());
     let query = shared.try_acquire_router_job(querier.ip_counters(), bound);
-    assert!(query.is_some(), "a query of 0 B beside 15 MiB in transit");
+    assert!(query.is_ok(), "a query of 0 B beside 15 MiB in transit");
     assert!(
         shared
             .try_acquire_router_job(uploader.ip_counters(), STATIC_CHUNK_SIZE)
-            .is_none()
+            .is_err()
     );
     drop(query);
     assert!(
         shared
             .try_acquire_router_job(uploader.ip_counters(), STATIC_CHUNK_SIZE)
-            .is_some()
+            .is_ok()
     );
 
     for memory_mib in [24, 128, 200] {
@@ -843,12 +846,12 @@ fn a_query_with_a_bound_of_half_the_cap_passes_alone_beside_an_upload_in_transit
         };
         let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
         let peer = shared.admit_tcp(IpKey::V4(3), now).unwrap();
-        let upload = peer.try_reserve_body(24 + bound, false);
-        assert!(upload.is_some());
+        let upload = peer.try_reserve_body(24 + bound);
+        assert!(upload.is_ok());
         assert!(
             shared
                 .try_acquire_router_job(peer.ip_counters(), bound)
-                .is_some(),
+                .is_ok(),
             "an upload of 16 MiB at --max-memory {memory_mib}"
         );
     }
@@ -893,7 +896,10 @@ fn the_first_large_reply_of_a_route_passes_the_cap_by_its_excess_once_and_the_ne
     harness.hold_jobs = true;
     let second = open_held_stream(&mut harness, &mut client, &query);
     assert!(harness.core.jobs.pending.is_empty());
-    assert!(harness.core.tcp[&client.id].gates.is_paused(Gate::Start));
+    assert!(holds_parked_ask(
+        &harness.core.tcp[&client.id].exchanges,
+        Gate::Start
+    ));
     filler.sync_memory(0, 0);
     harness.core.resume_memory_paused(harness.now);
     let Some(Job::Router(job)) = harness.core.poll_job() else {
@@ -1035,17 +1041,21 @@ fn large_routes_reserve_half_of_the_cap_at_most_and_leave_the_other_half_to_tran
         .collect();
     let jobs: Vec<_> = peers
         .iter()
-        .filter_map(|peer| shared.try_acquire_router_job(peer.ip_counters(), bound))
+        .filter_map(|peer| {
+            shared
+                .try_acquire_router_job(peer.ip_counters(), bound)
+                .ok()
+        })
         .collect();
     let cap = shared.rules().cap;
     assert_eq!(jobs.len(), cap / 2 / bound);
     assert_eq!(shared.router_reserved_bytes(), cap / 2);
 
     let reader = shared.admit_tcp(IpKey::V4(99), now).unwrap();
-    assert!(shared.try_acquire_file(reader.ip_counters()).is_some());
-    let upload = shared.try_reserve_body(reader.ip_counters(), 64 + bound, false);
-    assert!(upload.is_some());
-    assert!(shared.passes_memory_gates(reader.ip_counters()));
+    assert!(shared.try_acquire_file(reader.ip_counters()).is_ok());
+    let upload = shared.try_reserve_body(reader.ip_counters(), 64 + bound);
+    assert!(upload.is_ok());
+    assert!(shared.passes_memory_gates(reader.ip_counters()).is_ok());
 }
 
 #[test]
@@ -1174,15 +1184,18 @@ fn small_handlers_run_on_every_router_thread_at_once_beside_a_file_and_an_upload
             .collect();
         let jobs: Vec<_> = peers
             .iter()
-            .filter_map(|peer| shared.try_acquire_router_job(peer.ip_counters(), STATIC_CHUNK_SIZE))
+            .filter_map(|peer| {
+                shared
+                    .try_acquire_router_job(peer.ip_counters(), STATIC_CHUNK_SIZE)
+                    .ok()
+            })
             .collect();
         assert_eq!(jobs.len(), workers, "{memory_mib} MiB");
 
         let reader = shared.admit_tcp(IpKey::V4(99), now).unwrap();
-        assert!(shared.try_acquire_file(reader.ip_counters()).is_some());
-        let upload =
-            shared.try_reserve_body(reader.ip_counters(), 64 + MAX_SQE_RECV_LEN as usize, false);
-        assert!(upload.is_some());
+        assert!(shared.try_acquire_file(reader.ip_counters()).is_ok());
+        let upload = shared.try_reserve_body(reader.ip_counters(), 64 + MAX_SQE_RECV_LEN as usize);
+        assert!(upload.is_ok());
     }
 }
 
@@ -1346,9 +1359,13 @@ fn open_held_stream(harness: &mut Harness, client: &mut TcpClient, request: &[u8
 /// Counts the router job slots that one IP takes before its cap refuses the next, with the memory counter at zero.
 fn count_ip_router_jobs(shared: &Arc<SharedLimits>) -> usize {
     let peer = shared.admit_tcp(IpKey::V4(7), Instant::now()).unwrap();
-    std::iter::from_fn(|| shared.try_acquire_router_job(peer.ip_counters(), STATIC_CHUNK_SIZE))
-        .collect::<Vec<_>>()
-        .len()
+    std::iter::from_fn(|| {
+        shared
+            .try_acquire_router_job(peer.ip_counters(), STATIC_CHUNK_SIZE)
+            .ok()
+    })
+    .collect::<Vec<_>>()
+    .len()
 }
 
 #[derive(Debug)]

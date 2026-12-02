@@ -23,13 +23,13 @@ use nak_abi::wire::{
 };
 
 use crate::catalog::Route;
-use crate::limits::{BODY_TIMEOUT, BusyReason, MemoryGuard, PeerGuard, SharedLimits};
+use crate::limits::{BODY_TIMEOUT, BusyReason, LineTicket, MemoryGuard, PeerGuard, SharedLimits};
 use crate::router::{LeaseHandle, RouteMatch, RouterStart};
 use crate::static_files::{DiskRequest, STATIC_CHUNK_SIZE, StaticReader};
 use crate::stream::StreamFeed;
 use crate::upstream::{ForwardedHead, encode_request};
 
-use super::gates::{Gate, GatePass};
+use super::gates::{AskTest, Gate, GatePass, PeerGates};
 use super::upstream_table::{UpstreamHandle, UpstreamTable};
 use super::{
     Backends, BodyOutcome, CallOp, ExchangeTarget, Job, JobQueues, RESPONSE_CHUNK_SIZE,
@@ -40,24 +40,26 @@ pub(super) const FLIGHT1_REQUEST_SIZE: usize = size_of::<Flight1RequestHeader>()
 pub(super) const REQUEST_SIZE: usize = size_of::<RequestHeader>();
 const PARKED_BODIES_PER_PEER: usize = 2;
 
+/// The flow of an exchange. Each flow that waits at a gate holds the ticket of its ask.
 pub(super) enum BodyFlow {
     None,
     Uploading(Box<Upload>),
     /// A body without room that waits at the gate of bodies, with its head and its buffer outside the counter.
     PausedBody(Box<ParkedBody>),
     /// A complete request to a route that waits at the router gate, freed whole by the I/O thread.
-    PausedStart(Box<RouterStart>),
+    PausedStart(Box<RouterStart>, LineTicket),
     /// A job handed to the router threads, with the code of a `STOP` that waits for its completion.
     InRouter(LeaseHandle, Option<VarInt>),
     PausedUpstream {
         start: Box<UpstreamStart>,
         deadline: Instant,
+        ticket: LineTicket,
     },
     Upstream(UpstreamHandle),
-    PausedOpen(RequestHead),
+    PausedOpen(RequestHead, LineTicket),
     InFlight(Option<VarInt>),
     Idle(StaticReader),
-    PausedRead(StaticReader),
+    PausedRead(StaticReader, LineTicket),
     Streaming(StreamFeed),
 }
 
@@ -70,11 +72,13 @@ pub(super) struct Upload {
     guard       : MemoryGuard,
 }
 
+#[rustfmt::skip]
 pub(super) struct ParkedBody {
-    destination: Destination,
-    body: Vec<u8>,
-    body_len: usize,
-    parked_at: Instant,
+    destination : Destination,
+    body        : Vec<u8>,
+    body_len    : usize,
+    parked_at   : Instant,
+    ticket      : LineTicket,
 }
 
 #[rustfmt::skip]
@@ -151,60 +155,50 @@ impl Exchange {
             .map_or(0, |chunks| chunks.load(Ordering::Relaxed))
     }
 
-    pub(super) fn is_upstream_stream(&self) -> bool {
-        matches!(&self.body_flow, BodyFlow::PausedUpstream { start, .. } if start.call.op == CallOp::Stream)
-    }
-
     pub(super) fn holds_response(&self) -> bool {
         self.response.is_some() || !self.outgoing[0].is_empty() || !self.outgoing[1].is_empty()
     }
 
-    pub(super) fn waits_at(&self, gate: Gate, upstreams: &UpstreamTable) -> bool {
-        match (&self.body_flow, gate) {
-            (BodyFlow::PausedRead(_), Gate::Read)
-            | (BodyFlow::PausedOpen(_), Gate::Open)
-            | (BodyFlow::PausedStart(_), Gate::Start)
-            | (BodyFlow::PausedUpstream { .. }, Gate::Upstream)
-            | (BodyFlow::PausedBody(_), Gate::Body) => true,
-            (BodyFlow::Upstream(handle), Gate::Read) => upstreams.is_parked_at_gate(handle.id),
-            _ => false,
-        }
-    }
-
-    pub(super) fn start_reply_bound(&self) -> Option<usize> {
+    /// The ticket of a flow that waits at a gate.
+    pub(super) fn ticket(&self) -> Option<&LineTicket> {
         match &self.body_flow {
-            BodyFlow::PausedStart(start) => Some(start.route.reply_bound()),
+            BodyFlow::PausedRead(_, ticket)
+            | BodyFlow::PausedOpen(_, ticket)
+            | BodyFlow::PausedStart(_, ticket)
+            | BodyFlow::PausedUpstream { ticket, .. } => Some(ticket),
+            BodyFlow::PausedBody(parked) => Some(&parked.ticket),
             _ => None,
         }
     }
 
-    /// Reserves the need of a parked request, its charged head with its whole body. The body then uploads from the
-    /// bytes it buffered, with the deadline of an upload.
-    pub(super) fn promote_body(&mut self, guard: &PeerGuard, now: Instant) -> bool {
-        let BodyFlow::PausedBody(parked) = &self.body_flow else {
-            return false;
-        };
-        let need = parked.destination.head_len() + parked.body_len;
-        let Some(memory) = guard.try_reserve_body(need, true) else {
-            return false;
-        };
-        let BodyFlow::PausedBody(parked) = mem::replace(&mut self.body_flow, BodyFlow::None) else {
-            return false;
-        };
-        let ParkedBody {
-            destination,
-            body,
-            body_len,
-            ..
-        } = *parked;
-        self.body_flow = BodyFlow::Uploading(Box::new(Upload {
-            destination,
-            body,
-            body_len,
-            deadline: now + BODY_TIMEOUT,
-            guard: memory,
-        }));
-        true
+    pub(super) fn ticket_mut(&mut self) -> Option<&mut LineTicket> {
+        match &mut self.body_flow {
+            BodyFlow::PausedRead(_, ticket)
+            | BodyFlow::PausedOpen(_, ticket)
+            | BodyFlow::PausedStart(_, ticket)
+            | BodyFlow::PausedUpstream { ticket, .. } => Some(ticket),
+            BodyFlow::PausedBody(parked) => Some(&mut parked.ticket),
+            _ => None,
+        }
+    }
+
+    /// The test of the ask of a flow that waits at a gate, and `Read` for a flow on an upstream socket, whose ask
+    /// sits on its socket.
+    pub(super) fn find_ask_test(&self) -> Option<AskTest> {
+        match &self.body_flow {
+            BodyFlow::PausedRead(..) | BodyFlow::Upstream(_) => Some(AskTest::Read),
+            BodyFlow::PausedOpen(..) => Some(AskTest::Open),
+            BodyFlow::PausedStart(start, _) => {
+                Some(AskTest::Start(start.route.route_bound().clone()))
+            }
+            BodyFlow::PausedUpstream { start, .. } => Some(AskTest::Upstream {
+                is_stream: start.call.op == CallOp::Stream,
+            }),
+            BodyFlow::PausedBody(parked) => Some(AskTest::Body {
+                need: parked.destination.head_len() + parked.body_len,
+            }),
+            _ => None,
+        }
     }
 
     pub(super) fn finish_upload(&mut self) -> Option<Start> {
@@ -234,6 +228,8 @@ impl Exchange {
         }
     }
 
+    /// Serves the pass of a flow that its walk took out of the line of the server, its ticket defused first. A body
+    /// takes the guard that the walk reserved and uploads from the bytes it buffered, with the deadline of an upload.
     pub(super) fn pass_gate(
         &mut self,
         pass: GatePass,
@@ -242,13 +238,16 @@ impl Exchange {
         jobs: &mut JobQueues,
         now: Instant,
     ) {
+        if let Some(ticket) = self.ticket_mut() {
+            ticket.defuse();
+        }
         match (mem::replace(&mut self.body_flow, BodyFlow::None), pass) {
-            (BodyFlow::PausedRead(reader), GatePass::Read) => {
+            (BodyFlow::PausedRead(reader, _), GatePass::Read) => {
                 self.body_flow = BodyFlow::InFlight(None);
                 jobs.pending
                     .push_back(Job::Disk(DiskRequest::ReadChunk { target, reader }));
             }
-            (BodyFlow::PausedOpen(head), GatePass::File(guard)) => {
+            (BodyFlow::PausedOpen(head, _), GatePass::File(guard)) => {
                 self.body_flow = BodyFlow::InFlight(None);
                 jobs.pending.push_back(Job::Disk(DiskRequest::Open {
                     target,
@@ -256,7 +255,7 @@ impl Exchange {
                     guard,
                 }));
             }
-            (BodyFlow::PausedStart(start), GatePass::Job(slot)) => {
+            (BodyFlow::PausedStart(start, _), GatePass::Job(slot)) => {
                 let (job, lease) = start.into_job(target, slot, peer_ip);
                 self.body_flow = BodyFlow::InRouter(lease, None);
                 jobs.pending.push_back(Job::Router(job));
@@ -267,6 +266,21 @@ impl Exchange {
             (BodyFlow::PausedUpstream { .. }, GatePass::StreamShareFull) => {
                 jobs.shared.record_busy(BusyReason::StreamShare, now);
                 self.answer_gate(TRANSPORT_ERR_BUSY);
+            }
+            (BodyFlow::PausedBody(parked), GatePass::Body(memory)) => {
+                let ParkedBody {
+                    destination,
+                    body,
+                    body_len,
+                    ..
+                } = *parked;
+                self.body_flow = BodyFlow::Uploading(Box::new(Upload {
+                    destination,
+                    body,
+                    body_len,
+                    deadline: now + BODY_TIMEOUT,
+                    guard: memory,
+                }));
             }
             (BodyFlow::Upstream(handle), GatePass::Read) => {
                 jobs.upstreams.resume_from_gate(handle.id, now);
@@ -317,15 +331,18 @@ impl Exchange {
 
     /// Takes the bytes of a request. Returns a `Taken` when its head parses and again when the body of an upload
     /// completes, and the handler of a route starts there without a wait for the `FIN`. With `can_park_body`, a body
-    /// without room parks at the gate of bodies.
+    /// without room parks at the gate of bodies, its ask at `target` among the asks of `gates`.
     pub(super) fn take(
         &mut self,
         bytes: &[u8],
         is_tcp: bool,
         can_park_body: bool,
         backends: &Backends,
+        gates: &PeerGates,
         guard: &PeerGuard,
+        target: ExchangeTarget,
         peer_ip: IpAddr,
+        jobs: &mut JobQueues,
         now: Instant,
     ) -> Result<Option<Taken>, Violation> {
         self.received += bytes.len();
@@ -396,7 +413,10 @@ impl Exchange {
                         destination,
                         request.body_len,
                         can_park_body,
+                        gates,
                         guard,
+                        target,
+                        jobs,
                         now,
                         &mut taken,
                     );
@@ -429,7 +449,7 @@ impl Exchange {
             self.body_flow,
             BodyFlow::Uploading(_)
                 | BodyFlow::PausedBody(_)
-                | BodyFlow::PausedStart(_)
+                | BodyFlow::PausedStart(..)
                 | BodyFlow::PausedUpstream { .. }
         );
         if self.expected_len.is_some() && !is_cancelled {
@@ -479,7 +499,7 @@ impl Exchange {
     fn heap_bytes(&self) -> usize {
         let flow = match &self.body_flow {
             BodyFlow::InFlight(_) => STATIC_CHUNK_SIZE,
-            BodyFlow::PausedOpen(head) => head.heap_len(),
+            BodyFlow::PausedOpen(head, _) => head.heap_len(),
             _ => 0,
         };
         self.request.capacity() + self.heap_response_bytes() + flow
@@ -487,7 +507,7 @@ impl Exchange {
 
     fn waiting_bytes(&self) -> usize {
         match &self.body_flow {
-            BodyFlow::PausedOpen(head) => head.heap_len(),
+            BodyFlow::PausedOpen(head, _) => head.heap_len(),
             _ => 0,
         }
     }
@@ -550,40 +570,65 @@ impl Exchange {
 
     /// Answers a body past every bound of the server with `Oversized`, and reserves the need of the others, the charged
     /// head of `destination` with its body. A body that does not fit parks while `can_park_body` holds, and gets `Busy`
-    /// when it does not. A parked or refused body does not move a counter.
+    /// when it does not. A body that cannot park gets `Busy` beside a line of bodies, since it would pass ahead of its
+    /// head. A parked or refused body does not move a counter.
     fn admit_body(
         &mut self,
         destination: Destination,
         body_len: usize,
         can_park_body: bool,
+        gates: &PeerGates,
         guard: &PeerGuard,
+        target: ExchangeTarget,
+        jobs: &mut JobQueues,
         now: Instant,
         taken: &mut Taken,
     ) {
         let need = destination.head_len() + body_len;
         if guard.is_oversized(need) {
             self.response = Some(Response::gateway_error(TRANSPORT_ERR_OVERSIZED));
-        } else if let Some(memory) = guard.try_reserve_body(need, can_park_body) {
-            taken.stops_body = false;
-            self.body_flow = BodyFlow::Uploading(Box::new(Upload {
-                destination,
-                body: Vec::new(),
-                body_len,
-                deadline: now + BODY_TIMEOUT,
-                guard: memory,
-            }));
-        } else if can_park_body {
-            taken.stops_body = false;
-            taken.is_parked = true;
-            self.body_flow = BodyFlow::PausedBody(Box::new(ParkedBody {
-                destination,
-                body: Vec::new(),
-                body_len,
-                parked_at: now,
-            }));
+            return;
+        }
+        let reserved = if can_park_body {
+            gates.arrive(
+                AskTest::Body { need },
+                target,
+                guard,
+                jobs,
+                now,
+                |shared, ip| shared.try_reserve_body(ip, need),
+            )
+        } else if jobs.shared.line_count(Gate::Body) == 0
+            && !jobs.has_older_address_ask(gates.ip_key, Gate::Body, jobs.next_seq)
+            && let Ok(memory) = guard.try_reserve_body(need)
+        {
+            Ok(memory)
         } else {
             guard.record_busy(BusyReason::Body, now);
             self.response = Some(Response::gateway_error(TRANSPORT_ERR_BUSY));
+            return;
+        };
+        taken.stops_body = false;
+        match reserved {
+            Ok(memory) => {
+                self.body_flow = BodyFlow::Uploading(Box::new(Upload {
+                    destination,
+                    body: Vec::new(),
+                    body_len,
+                    deadline: now + BODY_TIMEOUT,
+                    guard: memory,
+                }));
+            }
+            Err(ticket) => {
+                taken.is_parked = true;
+                self.body_flow = BodyFlow::PausedBody(Box::new(ParkedBody {
+                    destination,
+                    body: Vec::new(),
+                    body_len,
+                    parked_at: now,
+                    ticket,
+                }));
+            }
         }
     }
 

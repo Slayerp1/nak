@@ -1,8 +1,6 @@
 use std::net::{Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use mio::{Events, Poll, Token, Waker};
-
 use nak_abi::delegation::DelegationSan;
 use nak_abi::wire::{
     ERR_CANCELLED, MAX_SLUG_LEN, MAX_SQE_RECV_LEN, MUX_KIND_DATA, MUX_MAX_STREAMS, MuxFrameHeader,
@@ -10,6 +8,7 @@ use nak_abi::wire::{
 };
 use nak_pack::{build_delegation, derive_pubkey};
 
+use super::memory::read_wakes;
 use super::*;
 use crate::limits::{
     HANDSHAKE_TIMEOUT, HANDSHAKE_WINDOW, HEADER_TIMEOUT, REJECTION_SUMMARY_INTERVAL,
@@ -265,7 +264,10 @@ fn a_closed_quic_peer_counts_its_unacked_chunks_until_drained_and_a_request_they
             )
             .unwrap();
         harness.pump_tcp(&mut waiting);
-        assert!(harness.core.tcp[&waiting.id].gates.is_paused(Gate::Start));
+        assert!(holds_parked_ask(
+            &harness.core.tcp[&waiting.id].exchanges,
+            Gate::Start
+        ));
 
         if is_closed_by_server {
             // Both clients ping, and the server closes on the send deadline of the ACKs that do not come
@@ -290,7 +292,10 @@ fn a_closed_quic_peer_counts_its_unacked_chunks_until_drained_and_a_request_they
         assert!(harness.core.quic[&server].connection.is_closed());
         while harness.core.quic.contains_key(&server) {
             assert!(harness.core.shared().memory_used() >= 2 * STATIC_CHUNK_SIZE);
-            assert!(harness.core.tcp[&waiting.id].gates.is_paused(Gate::Start));
+            assert!(holds_parked_ask(
+                &harness.core.tcp[&waiting.id].exchanges,
+                Gate::Start
+            ));
             harness.now = harness.core.poll_timeout().unwrap();
             harness.core.handle_timeout(harness.now);
         }
@@ -1732,7 +1737,25 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
         harness.pump_tcp(&mut transient);
         harness.core.handle_tcp_eof(transient.id, harness.now);
     }
-    assert!(harness.core.jobs.paused[Gate::Open as usize].len() <= MUX_MAX_STREAMS);
+    let parked = harness
+        .core
+        .tcp
+        .values()
+        .flat_map(|peer| peer.exchanges.values())
+        .filter(|exchange| matches!(exchange.body_flow, BodyFlow::PausedOpen(..)))
+        .count();
+    let held: usize = harness
+        .core
+        .jobs
+        .addresses
+        .values()
+        .map(|entry| entry.asks[Gate::Open as usize].len())
+        .sum();
+    assert_eq!(
+        harness.core.shared().line_count(Gate::Open) + held,
+        parked,
+        "the asks of the transient connections left the lines with their peers"
+    );
 
     // Freeing 1 slot on another IP rotates past still-capped hog_b at the queue head to dispatch waiting_honest
     other_hogs[0]
@@ -2038,16 +2061,14 @@ fn paused_reads_dispatch_ahead_of_paused_opens_when_memory_recovers() {
         .open_stream(query_small, MUX_FILE_INITIAL_CREDIT, true)
         .unwrap();
     mem_harness.pump_tcp(&mut opener_tcp);
-    assert!(
-        mem_harness.core.tcp[&reader_tcp.id]
-            .gates
-            .is_paused(Gate::Read)
-    );
-    assert!(
-        mem_harness.core.tcp[&opener_tcp.id]
-            .gates
-            .is_paused(Gate::Open)
-    );
+    assert!(holds_parked_ask(
+        &mem_harness.core.tcp[&reader_tcp.id].exchanges,
+        Gate::Read
+    ));
+    assert!(holds_parked_ask(
+        &mem_harness.core.tcp[&opener_tcp.id].exchanges,
+        Gate::Open
+    ));
 
     // Stopping only block_a frees 64 KiB (< 96 KiB cap), letting ReadChunk claim the sole slot while Open stays paused
     mem_harness.hold_jobs = true;
@@ -2124,35 +2145,32 @@ fn paused_reads_dispatch_ahead_of_paused_opens_when_memory_recovers() {
 }
 
 #[test]
-fn releasing_memory_or_file_caps_wakes_all_registered_worker_polls() {
-    let mut poll_a = Poll::new().unwrap();
-    let mut poll_b = Poll::new().unwrap();
-    let waker_a = Arc::new(Waker::new(poll_a.registry(), Token(1)).unwrap());
-    let waker_b = Arc::new(Waker::new(poll_b.registry(), Token(2)).unwrap());
+fn a_release_under_the_cap_wakes_the_thread_in_the_credit_pause_and_the_thread_of_each_head_and_no_other()
+ {
     let limits = ServerLimits {
         max_memory_bytes: 1024,
         ..ServerLimits::default()
     };
     let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
-    shared.register_wakers(vec![waker_a, waker_b]);
-
+    let mut polls = register_polls(&shared, TEST_IO_WORKERS);
     let mut guard = shared
         .admit_tcp(IpKey::from_ip(CLIENT.ip()), Instant::now())
         .unwrap();
     guard.sync_memory(1024, 0);
     assert!(shared.should_pause_for_memory(None));
+    shared.arm_credit_wait(0);
+    guard.sync_memory(1023, 0);
+    assert_eq!(
+        read_wakes(&mut polls),
+        [true, false],
+        "the crossing of the cap"
+    );
+    guard.sync_memory(1024, 0);
+    let head = park_in_server_line(&shared, 1, IpKey::V4(9), AskTest::Read);
     guard.sync_memory(0, 0);
+    assert_eq!(read_wakes(&mut polls), [false, true], "the head of Read");
+    drop(head);
 
-    let mut events_a = Events::with_capacity(4);
-    let mut events_b = Events::with_capacity(4);
-    poll_a.poll(&mut events_a, Some(Duration::ZERO)).unwrap();
-    poll_b.poll(&mut events_b, Some(Duration::ZERO)).unwrap();
-    assert!(!events_a.is_empty());
-    assert!(!events_b.is_empty());
-
-    // Open-file waiter wakeup across both registered worker polls
-    let mut file_poll_a = Poll::new().unwrap();
-    let mut file_poll_b = Poll::new().unwrap();
     let file_limits = ServerLimits::default();
     let file_shared = SharedLimits::new(
         file_limits,
@@ -2160,24 +2178,18 @@ fn releasing_memory_or_file_caps_wakes_all_registered_worker_polls() {
         NOW + 3600,
         NOW,
     );
-    file_shared.register_wakers(vec![
-        Arc::new(Waker::new(file_poll_a.registry(), Token(1)).unwrap()),
-        Arc::new(Waker::new(file_poll_b.registry(), Token(2)).unwrap()),
-    ]);
+    let mut polls = register_polls(&file_shared, TEST_IO_WORKERS);
     let mut guards: Vec<_> = (0..file_shared.max_open_files())
         .map(|_| file_shared.try_acquire_file(None).unwrap())
         .collect();
-    assert!(file_shared.try_acquire_file(None).is_none());
+    assert_eq!(
+        file_shared.try_acquire_file(None).err(),
+        Some(Refusal::Server)
+    );
+    let head = park_in_server_line(&file_shared, 0, IpKey::V4(9), AskTest::Open);
     guards.pop();
-
-    file_poll_a
-        .poll(&mut events_a, Some(Duration::ZERO))
-        .unwrap();
-    file_poll_b
-        .poll(&mut events_b, Some(Duration::ZERO))
-        .unwrap();
-    assert!(!events_a.is_empty());
-    assert!(!events_b.is_empty());
+    assert_eq!(read_wakes(&mut polls), [true, false], "the head of Open");
+    drop(head);
 }
 
 #[test]

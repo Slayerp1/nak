@@ -26,6 +26,7 @@ pub(crate) const PUBLISHER_KEY: [u8; 32] = [0x15; 32];
 pub(crate) const OTHER_KEY: [u8; 32] = [0x51; 32];
 pub(crate) const SERVER_KEY: [u8; 32] = [0x22; 32];
 pub(crate) const NOW: u64 = 1_795_737_600;
+pub(crate) const TEST_IO_WORKERS: usize = 2;
 const TEST_ROUTER_WORKERS: usize = 2;
 const NOP: [u8; 4] = [0x13, 0, 0, 0];
 
@@ -64,7 +65,11 @@ impl Drop for TempDir {
 /// Sizes a test server as two I/O workers, two router threads and one upstream address without an open file limit,
 /// so the caps are the same on every machine.
 pub(crate) fn build_test_sizing(limits: &ServerLimits) -> ServerSizing {
-    ServerSizing::calculate(limits, 1, 2, 2, None, TEST_ROUTER_WORKERS, 1).unwrap()
+    build_test_sizing_for(limits, TEST_IO_WORKERS)
+}
+
+pub(crate) fn build_test_sizing_for(limits: &ServerLimits, io_workers: usize) -> ServerSizing {
+    ServerSizing::calculate(limits, 1, io_workers, 2, None, TEST_ROUTER_WORKERS, 1).unwrap()
 }
 
 pub(crate) fn build_image(key: &[u8; 32], title: Option<&str>) -> Vec<u8> {

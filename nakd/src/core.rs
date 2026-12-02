@@ -6,7 +6,7 @@ mod exchange;
 mod gates;
 mod upstream_table;
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::io::{self, ErrorKind, Write};
 use std::mem;
@@ -26,9 +26,9 @@ use quinn_proto::{
 use rustls::ServerConnection;
 
 use nak_abi::wire::{
-    ERR_BODY_IGNORED, ERR_CANCELLED, ERR_PROTOCOL, MUX_INITIAL_REQ_STREAM_CREDIT, MUX_MAX_STREAMS,
-    OUTCOME_OK, OUTCOME_RETRY_1RTT, ResponseHeader, TRANSPORT_ERR_PROTOCOL_ERROR,
-    TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
+    ERR_BODY_IGNORED, ERR_CANCELLED, ERR_PROTOCOL, MUX_INITIAL_REQ_STREAM_CREDIT, OUTCOME_OK,
+    OUTCOME_RETRY_1RTT, ResponseHeader, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT,
+    TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
 };
 use nak_transport::{
     Clock, IDLE_TIMEOUT, MuxError, MuxEvent, ServerSessionStore, TLS_MUX_SCRATCH_SIZE, TlsMux,
@@ -37,8 +37,8 @@ use nak_transport::{
 
 use crate::catalog::Catalog;
 use crate::limits::{
-    HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, IpKey, MemoryGuard, PeerGuard, QuicDecision,
-    RejectionReason, SharedLimits, UPSTREAM_TIMEOUT,
+    AskId, HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, IpCounters, IpKey, LineTicket, MemoryGuard,
+    PeerGuard, QuicDecision, Refusal, RejectionReason, SharedLimits, TicketPlace, UPSTREAM_TIMEOUT,
 };
 use crate::router::{Router, RouterJob};
 use crate::startup::{ServerSizing, Site};
@@ -51,8 +51,8 @@ use exchange::{
     can_park_body, find_body_deadline, find_header_deadline, find_next_deadline,
     find_send_deadline, forget_if_done,
 };
-pub(crate) use gates::Gate;
-use gates::{GateStep, PeerGates};
+pub(crate) use gates::{Ask, Gate};
+use gates::{AskTest, GatePass, PeerGates, try_pass};
 use upstream_table::{ConnPhase, DialState, Park, UpstreamConn, UpstreamEnd, UpstreamTable};
 
 #[cfg(any(test, fuzzing))]
@@ -69,6 +69,8 @@ const TRACKED_CHUNK_OVERHEAD: usize = 128;
 const MAX_DIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
 const QUIC_CRYPTO_ERROR_START: u64 = 0x0100;
 const QUIC_CRYPTO_ERROR_END: u64 = 0x01FF;
+/// The second check of the heads, `G`, at which a thread that parked asks reads the head of their line.
+const GATE_TICK: Duration = Duration::from_secs(1);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct TcpId(pub(crate) usize);
@@ -122,17 +124,6 @@ pub(crate) enum ExchangeTarget {
         id: TcpId,
         stream_id: u32,
     },
-}
-
-impl ExchangeTarget {
-    fn peer(self) -> PeerTarget {
-        match self {
-            Self::Quic {
-                handle, generation, ..
-            } => PeerTarget::Quic(handle, generation),
-            Self::Tcp { id, .. } => PeerTarget::Tcp(id),
-        }
-    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -306,7 +297,7 @@ pub(crate) struct ServerCore {
     tcp                : HashMap<TcpId, TcpPeer>,
     next_tcp_id        : usize,
     ready_tcp          : VecDeque<TcpId>,
-    credit_paused      : VecDeque<TcpId>,
+    credit_paused      : BTreeSet<TcpId>,
     timers             : BTreeSet<(Instant, PeerTarget)>,
     endpoint_replies   : VecDeque<(Transmit, Vec<u8>)>,
     next_from_endpoint : bool,
@@ -326,8 +317,12 @@ impl ServerCore {
                 shared: configs.shared.clone(),
                 worker,
                 pending: VecDeque::new(),
-                paused: Default::default(),
                 upstreams: UpstreamTable::default(),
+                addresses: HashMap::new(),
+                next_seq: 0,
+                next_tick: None,
+                #[cfg(test)]
+                tries: 0,
             },
             endpoint: Endpoint::new(
                 configs.endpoint.clone(),
@@ -341,7 +336,7 @@ impl ServerCore {
             tcp: HashMap::new(),
             next_tcp_id: 0,
             ready_tcp: VecDeque::new(),
-            credit_paused: VecDeque::new(),
+            credit_paused: BTreeSet::new(),
             timers: BTreeSet::new(),
             endpoint_replies: VecDeque::new(),
             next_from_endpoint: true,
@@ -397,9 +392,8 @@ impl ServerCore {
                                     QuicPeer {
                                         connection,
                                         exchanges: HashMap::new(),
-                                        gates: PeerGates::default(),
+                                        gates: PeerGates::new(ip_key),
                                         tracked_send: Arc::new(AtomicUsize::new(0)),
-                                        ip_key,
                                         guard,
                                         handshake_deadline: Some(now + HANDSHAKE_TIMEOUT),
                                         generation,
@@ -507,7 +501,7 @@ impl ServerCore {
             TcpPeer {
                 link,
                 exchanges: HashMap::new(),
-                gates: PeerGates::default(),
+                gates: PeerGates::new(ip_key),
                 tracked_send: Arc::new(AtomicUsize::new(0)),
                 guard,
                 remote_ip: remote.ip(),
@@ -795,16 +789,16 @@ impl ServerCore {
         if !conn.response.has_head() {
             return conn.response.read_len();
         }
-        let target = conn.target;
-        let park = self.find_client_park(target);
+        if conn.is_parked_at_gate() {
+            return 0;
+        }
+        let (target, has_read_pass) = (conn.target, conn.has_read_pass);
+        let park = self.find_client_park(target, has_read_pass, now);
         let Some(conn) = self.jobs.upstreams.conns.get_mut(&id) else {
             return 0;
         };
         match park {
             Some(park) => {
-                if park == Park::Gate && conn.park != Some(Park::Gate) {
-                    self.jobs.shared.record_queued(Gate::Read, now);
-                }
                 conn.park = Some(park);
                 conn.restart_clock(now);
                 self.jobs.upstreams.sync_deadline(id);
@@ -846,6 +840,7 @@ impl ServerCore {
                 Some(Ok(header)) => self.answer_upstream_head(id, &header, now),
             }
         } else {
+            conn.has_read_pass = false;
             let step = conn.response.take_body(bytes.len());
             self.jobs.upstreams.sync_deadline(id);
             match step {
@@ -955,7 +950,10 @@ impl ServerCore {
     pub(crate) fn poll_timeout(&self) -> Option<Instant> {
         let peers = self.timers.first().map(|&(at, _)| at);
         let upstreams = self.jobs.upstreams.deadlines.first().map(|&(at, _)| at);
-        peers.into_iter().chain(upstreams).min()
+        [peers, upstreams, self.jobs.next_tick]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     pub(crate) fn handle_timeout(&mut self, now: Instant) {
@@ -1049,7 +1047,7 @@ impl ServerCore {
                         None
                     };
                     if let Some(reason) = timeout_reason {
-                        self.tcp.remove(&id);
+                        self.remove_tcp(id);
                         self.ready_tcp.push_back(id);
                         if let Some(reason) = reason {
                             self.jobs.record_rejection(reason, now);
@@ -1072,6 +1070,9 @@ impl ServerCore {
                 conn.armed_deadline = None;
                 self.expire_upstream(id, now);
             }
+        }
+        if self.jobs.next_tick.is_some_and(|at| at <= now) {
+            self.check_heads(now);
         }
         self.resume_memory_paused_with_floor(now, floor);
     }
@@ -1162,155 +1163,393 @@ impl ServerCore {
         }
     }
 
+    /// Drains the asks that left the lines of their addresses and the addresses that a release let go, then walks
+    /// the lines of the gates whose head belongs to this thread, again while a walk serves an ask, since a pass can
+    /// start an ask at a gate walked before it.
     fn resume_memory_paused_with_floor(&mut self, now: Instant, floor: Option<Instant>) {
         self.jobs.upstreams.drain_dropped(now);
-        self.compact_paused_peers();
-        // @INVARIANT The next static chunk reads the rule of the gates, since a read on the whole counter closes a
-        // cycle with the waiting opens that hold the counter at the cap while the open files wait for it
-        self.resume_gate(Gate::Read, now, floor);
-        let mut ip_blocked = Vec::new();
-        while let Some(id) = self.credit_paused.pop_front() {
-            if self.jobs.shared.should_pause_for_memory(None) {
-                self.credit_paused.push_front(id);
+        self.resume_addresses(now, floor);
+        loop {
+            // @INVARIANT The next static chunk reads the rule of the gates, since a read on the whole counter closes a
+            // cycle with the waiting opens that hold the counter at the cap while the open files wait for it
+            let mut has_served = self.walk_line(Gate::Read, now, floor);
+            self.resume_credit_paused();
+            for gate in [Gate::Open, Gate::Start, Gate::Upstream, Gate::Body] {
+                has_served |= self.walk_line(gate, now, floor);
+            }
+            if !has_served {
                 break;
             }
-            let needs_flush = match self.tcp.get_mut(&id) {
-                Some(peer) if !peer.link.is_closing() => {
-                    if peer.guard.should_pause_for_memory() {
-                        ip_blocked.push(id);
-                        false
-                    } else {
-                        peer.link.mux_mut().set_credit_paused(false);
-                        peer.link.mux().has_pending_write()
-                    }
-                }
-                _ => false,
-            };
-            if needs_flush {
-                self.enqueue_tcp(id);
-            }
-        }
-        self.credit_paused.extend(ip_blocked);
-        self.resume_gate(Gate::Open, now, floor);
-        self.resume_gate(Gate::Start, now, floor);
-        self.resume_gate(Gate::Upstream, now, floor);
-        self.resume_gate(Gate::Body, now, floor);
-    }
-
-    fn compact_paused_peers(&mut self) {
-        let peer_cap = (self.quic.len() + self.tcp.len())
-            .saturating_mul(2)
-            .max(MUX_MAX_STREAMS);
-        if self.credit_paused.len() > peer_cap {
-            let tcp = &self.tcp;
-            self.credit_paused.retain(|id| {
-                tcp.get(id).is_some_and(|peer| {
-                    !peer.link.is_closing() && peer.link.mux().is_credit_paused()
-                })
-            });
-        }
-        for gate in Gate::ALL {
-            let paused = &mut self.jobs.paused[gate as usize];
-            if paused.len() <= peer_cap {
-                continue;
-            }
-            let (quic, tcp) = (&self.quic, &self.tcp);
-            paused.retain(|&target| match target {
-                PeerTarget::Quic(handle, generation) => quic.get(&handle).is_some_and(|peer| {
-                    peer.generation == generation
-                        && !peer.connection.is_closed()
-                        && peer.gates.is_paused(gate)
-                }),
-                PeerTarget::Tcp(id) => tcp
-                    .get(&id)
-                    .is_some_and(|peer| !peer.link.is_closing() && peer.gates.is_paused(gate)),
-            });
         }
     }
 
-    fn resume_gate(&mut self, gate: Gate, now: Instant, floor: Option<Instant>) {
-        let mut ip_blocked = Vec::new();
-        let mut answered = Vec::new();
-        let mut promoted = Vec::new();
-        while let Some(target) = self.jobs.paused[gate as usize].pop_front() {
-            if self.jobs.is_globally_blocked(gate) {
-                self.jobs.paused[gate as usize].push_front(target);
-                break;
+    /// Serves the heads of the line at `gate` that belong to this thread while they pass. The walk collects what it
+    /// serves and what its address holds under the lock and acts on them after it, and it installs the head it leaves.
+    /// Returns whether it served an ask.
+    fn walk_line(&mut self, gate: Gate, now: Instant, floor: Option<Instant>) -> bool {
+        let worker = self.jobs.worker;
+        if self.jobs.shared.head_worker(gate) != worker {
+            return false;
+        }
+        let shared = self.jobs.shared.clone();
+        let mut passes = Vec::new();
+        let mut held: Vec<ParkedAsk> = Vec::new();
+        let passing = {
+            let mut line = shared.lock_line(gate);
+            loop {
+                let Some(head) = line.head() else {
+                    break shared.install_head(gate, &line);
+                };
+                if head.payload.worker != worker {
+                    break shared.install_head(gate, &line);
+                }
+                let (key, seq, target) = (head.key, head.seq, head.payload.target);
+                self.jobs.count_try();
+                let Some(parked) = self.find_parked_ask(target, gate) else {
+                    line.remove(key, seq);
+                    continue;
+                };
+                let is_behind = held.iter().any(|ask| ask.id.key == key)
+                    || self.jobs.has_older_address_ask(key, gate, parked.id.seq);
+                let result = if is_behind {
+                    Err(Refusal::Address)
+                } else {
+                    try_pass(&shared, &parked.test, parked.ip.as_ref())
+                };
+                match result {
+                    Ok(pass) => {
+                        line.pass_head();
+                        passes.push((target, pass));
+                    }
+                    Err(Refusal::Address) => {
+                        line.remove(key, seq);
+                        held.push(parked);
+                    }
+                    Err(Refusal::Server) => match shared.install_head(gate, &line) {
+                        Some(passing) if passing == worker => {}
+                        passing => break passing,
+                    },
+                }
             }
-            let step = match target {
-                PeerTarget::Quic(handle, generation) => {
-                    let Some(peer) = self.quic.get_mut(&handle) else {
-                        continue;
-                    };
-                    if peer.generation != generation {
-                        continue;
-                    }
-                    if peer.connection.is_closed() {
-                        peer.gates.clear();
-                        continue;
-                    }
-                    let peer_ip = peer.connection.remote_address().ip();
-                    let step = peer.gates.step(
-                        gate,
-                        &mut peer.exchanges,
-                        &peer.guard,
-                        &mut self.jobs,
-                        peer_ip,
-                        |stream_id| ExchangeTarget::Quic {
-                            handle,
-                            generation,
-                            stream_id,
-                        },
-                        now,
-                    );
-                    if step != GateStep::Blocked && step != GateStep::Empty {
-                        peer.sync_memory();
-                    }
-                    step
+        };
+        if let Some(passing) = passing
+            && passing != worker
+        {
+            shared.wake_worker(passing);
+        }
+        let has_served = !passes.is_empty();
+        for (target, pass) in passes {
+            self.serve_pass(target, pass, now, floor);
+        }
+        for parked in held {
+            self.hold_at_address(parked);
+        }
+        has_served
+    }
+
+    /// Applies a pass to the flow of its exchange, which defuses its ticket, and sends an answer or reads a promoted
+    /// body in the same turn.
+    fn serve_pass(
+        &mut self,
+        target: ExchangeTarget,
+        pass: GatePass,
+        now: Instant,
+        floor: Option<Instant>,
+    ) {
+        let is_answer = matches!(pass, GatePass::StreamShareFull);
+        let is_body = matches!(pass, GatePass::Body(_));
+        match target {
+            ExchangeTarget::Quic {
+                handle,
+                generation,
+                stream_id,
+            } => {
+                let Some(peer) = self.quic.get_mut(&handle) else {
+                    return;
+                };
+                if peer.generation != generation || peer.connection.is_closed() {
+                    return;
                 }
-                PeerTarget::Tcp(id) => {
-                    let Some(peer) = self.tcp.get_mut(&id) else {
-                        continue;
-                    };
-                    if peer.link.is_closing() {
-                        peer.gates.clear();
-                        continue;
-                    }
-                    let step = peer.gates.step(
-                        gate,
-                        &mut peer.exchanges,
-                        &peer.guard,
-                        &mut self.jobs,
-                        peer.remote_ip,
-                        |stream_id| ExchangeTarget::Tcp { id, stream_id },
-                        now,
-                    );
-                    if step != GateStep::Blocked && step != GateStep::Empty {
-                        peer.sync_memory();
-                    }
-                    step
+                let peer_ip = peer.connection.remote_address().ip();
+                if let Some(exchange) = peer.exchanges.get_mut(&stream_id) {
+                    exchange.pass_gate(pass, target, peer_ip, &mut self.jobs, now);
                 }
-            };
-            match step {
-                GateStep::Answered(target) => answered.push(target),
-                GateStep::Promoted(target) => promoted.push(target),
-                _ => {}
+                peer.sync_memory();
             }
-            if step == GateStep::Blocked {
-                if self.jobs.is_globally_blocked(gate) {
-                    self.jobs.paused[gate as usize].push_front(target);
-                    break;
+            ExchangeTarget::Tcp { id, stream_id } => {
+                let Some(peer) = self.tcp.get_mut(&id) else {
+                    return;
+                };
+                if peer.link.is_closing() {
+                    return;
                 }
-                ip_blocked.push(target);
+                if let Some(exchange) = peer.exchanges.get_mut(&stream_id) {
+                    exchange.pass_gate(pass, target, peer.remote_ip, &mut self.jobs, now);
+                }
+                peer.sync_memory();
             }
         }
-        self.jobs.paused[gate as usize].extend(ip_blocked);
-        for target in answered {
+        if is_answer {
             self.flush_client(target, now, floor);
-        }
-        for target in promoted {
+        } else if is_body {
             self.resume_promoted_body(target, now, floor);
         }
+    }
+
+    /// Moves an ask of the head of the line of the server that its address refused, or that waits behind an older ask
+    /// of its address, to the line of its address, with its `last_finish` kept, or back into the line of the server
+    /// when the address lets it go on the second read.
+    fn hold_at_address(&mut self, parked: ParkedAsk) {
+        let ParkedAsk {
+            id,
+            target,
+            test,
+            ip,
+        } = parked;
+        let place = self
+            .jobs
+            .place_ask(id, target, test, ip.as_deref(), Refusal::Address);
+        if let Some(ticket) = self.find_ticket_mut(target, id.gate) {
+            ticket.move_to(place);
+        }
+    }
+
+    /// Takes the asks that left the lines of addresses first, then tries each address that a release let go.
+    fn resume_addresses(&mut self, now: Instant, floor: Option<Instant>) {
+        let worker = self.jobs.worker;
+        let mut keys = self.jobs.shared.take_ready_addresses(worker);
+        if !self.jobs.addresses.is_empty() {
+            for id in self.jobs.shared.take_dropped_asks(worker) {
+                let Some(entry) = self.jobs.addresses.get_mut(&id.key) else {
+                    continue;
+                };
+                entry.asks[id.gate as usize].remove(&id.seq);
+                if entry.is_empty() {
+                    self.jobs.addresses.remove(&id.key);
+                } else {
+                    keys.push(id.key);
+                }
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        for key in keys {
+            self.drain_address(key, now, floor);
+        }
+    }
+
+    /// Tries the asks of one address per gate in order of arrival until the first that the address refuses again,
+    /// with the bit of this thread set before that last read, and steps its paused TCP connections. An ask that the
+    /// address lets go passes, or enters the line of the server.
+    fn drain_address(&mut self, key: IpKey, now: Instant, floor: Option<Instant>) {
+        let worker = self.jobs.worker;
+        let shared = self.jobs.shared.clone();
+        for gate in Gate::ALL {
+            while let Some((seq, target)) = self
+                .jobs
+                .addresses
+                .get(&key)
+                .and_then(|entry| entry.asks[gate as usize].first_key_value())
+                .map(|(&seq, &target)| (seq, target))
+            {
+                let Some(ParkedAsk {
+                    id,
+                    test,
+                    ip: Some(ip),
+                    ..
+                }) = self.find_parked_ask(target, gate)
+                else {
+                    self.jobs.remove_address_ask(key, gate, seq);
+                    continue;
+                };
+                self.jobs.count_try();
+                let need = test.read_need();
+                if !shared.has_ip_room(gate, need, &ip, Ordering::Relaxed) {
+                    shared.arm_address_wait(&ip, worker);
+                    if !shared.has_ip_room(gate, need, &ip, Ordering::SeqCst) {
+                        break;
+                    }
+                }
+                self.jobs.remove_address_ask(key, gate, seq);
+                let refusal = if shared.line_count(gate) == 0 {
+                    match try_pass(&shared, &test, Some(&ip)) {
+                        Ok(pass) => {
+                            self.serve_pass(target, pass, now, floor);
+                            continue;
+                        }
+                        Err(refusal) => refusal,
+                    }
+                } else {
+                    Refusal::Server
+                };
+                let place = self.jobs.place_ask(id, target, test, Some(&ip), refusal);
+                let is_held = place == TicketPlace::Address;
+                if let Some(ticket) = self.find_ticket_mut(target, gate) {
+                    ticket.move_to(place);
+                }
+                if is_held {
+                    break;
+                }
+            }
+        }
+        let paused = self
+            .jobs
+            .addresses
+            .get_mut(&key)
+            .map(|entry| mem::take(&mut entry.paused_tcp))
+            .unwrap_or_default();
+        for id in paused {
+            self.settle_tcp_credit(id);
+        }
+        if self
+            .jobs
+            .addresses
+            .get(&key)
+            .is_some_and(AddressEntry::is_empty)
+        {
+            self.jobs.addresses.remove(&key);
+        }
+    }
+
+    /// Frees the connections in the credit pause once the counter is under the cap, the bit of this thread set before
+    /// the read, and moves a connection still at the share of its address to the entry of its address.
+    fn resume_credit_paused(&mut self) {
+        if self.credit_paused.is_empty() {
+            return;
+        }
+        self.jobs.shared.arm_credit_wait(self.jobs.worker);
+        if self.jobs.shared.is_over_memory_cap() {
+            return;
+        }
+        for id in mem::take(&mut self.credit_paused) {
+            self.settle_tcp_credit(id);
+        }
+    }
+
+    /// Puts a TCP connection whose credit is paused where it waits, in `credit_paused` at the cap or in the entry of
+    /// its address at its share, each after the bit of this thread and a second read, and frees it otherwise.
+    fn settle_tcp_credit(&mut self, id: TcpId) {
+        let worker = self.jobs.worker;
+        let Some(peer) = self
+            .tcp
+            .get_mut(&id)
+            .filter(|peer| !peer.link.is_closing() && peer.link.mux().is_credit_paused())
+        else {
+            return;
+        };
+        self.jobs.count_try();
+        let shared = &self.jobs.shared;
+        if shared.is_over_memory_cap() {
+            shared.arm_credit_wait(worker);
+            if shared.is_over_memory_cap() {
+                self.credit_paused.insert(id);
+                return;
+            }
+        }
+        if let Some(ip) = peer.guard.ip_counters()
+            && shared.is_ip_over_memory(ip)
+        {
+            shared.arm_address_wait(ip, worker);
+            if shared.is_ip_over_memory(ip) {
+                let key = peer.gates.ip_key;
+                self.jobs
+                    .addresses
+                    .entry(key)
+                    .or_default()
+                    .paused_tcp
+                    .insert(id);
+                return;
+            }
+        }
+        peer.link.mux_mut().set_credit_paused(false);
+        if peer.link.mux().has_pending_write() {
+            self.enqueue_tcp(id);
+        }
+    }
+
+    /// Reads, at a boundary of `G`, the test of the head of each line where this thread holds an ask, and wakes the
+    /// thread of a head that passes. The next boundary is `G` after this one while an ask stays parked.
+    fn check_heads(&mut self, now: Instant) {
+        let worker = self.jobs.worker;
+        let mut is_parked = false;
+        for gate in Gate::ALL {
+            if self.jobs.shared.parked_count(worker, gate) == 0 {
+                continue;
+            }
+            is_parked = true;
+            if let Some(passing) = self.jobs.shared.find_passing_head(gate)
+                && passing != worker
+            {
+                self.jobs.shared.wake_worker(passing);
+            }
+        }
+        self.jobs.next_tick = is_parked.then_some(now + GATE_TICK);
+    }
+
+    /// The ask of an exchange that waits at `gate`, read in one lookup of its exchange, or `None` when its peer or its
+    /// exchange is gone.
+    fn find_parked_ask(&self, target: ExchangeTarget, gate: Gate) -> Option<ParkedAsk> {
+        let (exchange, guard) = match target {
+            ExchangeTarget::Quic {
+                handle,
+                generation,
+                stream_id,
+            } => {
+                let peer = self
+                    .quic
+                    .get(&handle)
+                    .filter(|peer| peer.generation == generation && !peer.connection.is_closed())?;
+                (peer.exchanges.get(&stream_id)?, &peer.guard)
+            }
+            ExchangeTarget::Tcp { id, stream_id } => {
+                let peer = self.tcp.get(&id).filter(|peer| !peer.link.is_closing())?;
+                (peer.exchanges.get(&stream_id)?, &peer.guard)
+            }
+        };
+        let ticket = match &exchange.body_flow {
+            BodyFlow::Upstream(handle) => match &self.jobs.upstreams.conns.get(&handle.id)?.park {
+                Some(Park::Gate(ticket)) => ticket,
+                _ => return None,
+            },
+            _ => exchange.ticket()?,
+        };
+        let id = ticket.id();
+        (id.gate == gate).then_some(())?;
+        Some(ParkedAsk {
+            id,
+            target,
+            test: exchange.find_ask_test()?,
+            ip: guard.ip_counters().cloned(),
+        })
+    }
+
+    /// The ticket of an ask that waits at `gate`, inside the flow of its exchange or on its upstream socket at `Read`.
+    fn find_ticket_mut(&mut self, target: ExchangeTarget, gate: Gate) -> Option<&mut LineTicket> {
+        let exchange = match target {
+            ExchangeTarget::Quic {
+                handle,
+                generation,
+                stream_id,
+            } => self
+                .quic
+                .get_mut(&handle)
+                .filter(|peer| peer.generation == generation)?
+                .exchanges
+                .get_mut(&stream_id)?,
+            ExchangeTarget::Tcp { id, stream_id } => {
+                self.tcp.get_mut(&id)?.exchanges.get_mut(&stream_id)?
+            }
+        };
+        if let BodyFlow::Upstream(handle) = &exchange.body_flow {
+            let conn = self.jobs.upstreams.conns.get_mut(&handle.id)?;
+            return match &mut conn.park {
+                Some(Park::Gate(ticket)) if gate == Gate::Read => Some(ticket),
+                _ => None,
+            };
+        }
+        exchange
+            .ticket_mut()
+            .filter(|ticket| ticket.id().gate == gate)
     }
 
     /// Resumes a body that the gate of bodies promoted. QUIC reads the bytes that `quinn-proto` held and drives the
@@ -1364,7 +1603,7 @@ impl ServerCore {
             && peer.guard.should_pause_for_memory()
         {
             peer.link.mux_mut().set_credit_paused(true);
-            self.credit_paused.push_back(id);
+            self.settle_tcp_credit(id);
         }
     }
 
@@ -1457,15 +1696,32 @@ impl ServerCore {
         }
     }
 
+    /// Removes a TCP peer with its places in the credit pause, so both lose the connection when its peer goes.
     fn remove_tcp(&mut self, id: TcpId) {
-        if let Some(removed) = self.tcp.remove(&id)
-            && let Some(at) = removed.armed_deadline
-        {
+        let Some(removed) = self.tcp.remove(&id) else {
+            return;
+        };
+        if let Some(at) = removed.armed_deadline {
             self.timers.remove(&(at, PeerTarget::Tcp(id)));
+        }
+        self.credit_paused.remove(&id);
+        let key = removed.gates.ip_key;
+        if let Some(entry) = self.jobs.addresses.get_mut(&key) {
+            entry.paused_tcp.remove(&id);
+            if entry.is_empty() {
+                self.jobs.addresses.remove(&key);
+            }
         }
     }
 
-    fn find_client_park(&mut self, target: ExchangeTarget) -> Option<Park> {
+    /// Reads where a socket after its head waits for its read. A socket with the pass of `Read` reads one chunk
+    /// without an ask, and every other read asks `Read` as a new arrival.
+    fn find_client_park(
+        &mut self,
+        target: ExchangeTarget,
+        has_read_pass: bool,
+        now: Instant,
+    ) -> Option<Park> {
         let (exchange, guard, gates) = match target {
             ExchangeTarget::Quic {
                 handle,
@@ -1479,7 +1735,7 @@ impl ServerCore {
                     return Some(Park::Client);
                 }
                 let exchange = peer.exchanges.get(&stream_id);
-                (exchange, &peer.guard, &mut peer.gates)
+                (exchange, &peer.guard, &peer.gates)
             }
             ExchangeTarget::Tcp { id, stream_id } => {
                 let Some(peer) = self.tcp.get_mut(&id) else {
@@ -1491,17 +1747,24 @@ impl ServerCore {
                     return Some(Park::Client);
                 }
                 let exchange = peer.exchanges.get(&stream_id);
-                (exchange, &peer.guard, &mut peer.gates)
+                (exchange, &peer.guard, &peer.gates)
             }
         };
         if exchange.is_none_or(Exchange::holds_response) {
             return Some(Park::Client);
         }
-        if !guard.passes_memory_gates() {
-            gates.pause(Gate::Read, target.peer(), &mut self.jobs);
-            return Some(Park::Gate);
+        if has_read_pass {
+            return None;
         }
-        None
+        let arrival = gates.arrive(
+            AskTest::Read,
+            target,
+            guard,
+            &mut self.jobs,
+            now,
+            |shared, ip| shared.passes_memory_gates(ip),
+        );
+        arrival.err().map(Park::Gate)
     }
 
     fn answer_upstream_head(&mut self, id: UpstreamId, header: &ResponseHeader, now: Instant) {
@@ -1784,13 +2047,19 @@ enum PeerTarget {
     Tcp(TcpId),
 }
 
+/// The work of one I/O thread, with the lines of the addresses whose share holds its asks. `next_seq` numbers the
+/// asks of the thread in order of arrival, and `next_tick` is the next boundary of `G` while an ask stays parked.
 #[rustfmt::skip]
 struct JobQueues {
     shared    : Arc<SharedLimits>,
     worker    : usize,
     pending   : VecDeque<Job>,
-    paused    : [VecDeque<PeerTarget>; GATE_COUNT],
     upstreams : UpstreamTable,
+    addresses : HashMap<IpKey, AddressEntry>,
+    next_seq  : u64,
+    next_tick : Option<Instant>,
+    #[cfg(test)]
+    tries     : usize,
 }
 
 impl JobQueues {
@@ -1798,14 +2067,131 @@ impl JobQueues {
         self.shared.record_rejection(self.worker, reason, now);
     }
 
-    fn is_globally_blocked(&self, gate: Gate) -> bool {
-        match gate {
-            Gate::Read => !self.shared.passes_memory_gates(None),
-            Gate::Open => self.shared.is_globally_open_blocked(),
-            Gate::Start => self.shared.is_globally_start_blocked(),
-            Gate::Upstream => self.shared.is_globally_upstream_blocked(),
-            Gate::Body => self.shared.is_globally_body_blocked(),
+    /// Numbers a new ask of this thread in order of arrival.
+    fn create_ask_id(&mut self, gate: Gate, key: IpKey) -> AskId {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        AskId { gate, key, seq }
+    }
+
+    /// Whether this thread holds an ask at `gate` of the address `key` that arrived before the ask `seq`, one
+    /// `is_empty` of the map while the thread holds no ask at an address.
+    fn has_older_address_ask(&self, key: IpKey, gate: Gate, seq: u64) -> bool {
+        !self.addresses.is_empty()
+            && self.addresses.get(&key).is_some_and(|entry| {
+                entry.asks[gate as usize]
+                    .first_key_value()
+                    .is_some_and(|(&oldest, _)| oldest < seq)
+            })
+    }
+
+    /// Parks an ask that its arrival did not pass, and starts the tick of `G` with the first parked ask.
+    fn park(
+        &mut self,
+        id: AskId,
+        target: ExchangeTarget,
+        test: AskTest,
+        ip: Option<&IpCounters>,
+        refusal: Refusal,
+        now: Instant,
+    ) -> LineTicket {
+        self.next_tick.get_or_insert(now + GATE_TICK);
+        let place = self.place_ask(id, target, test, ip, refusal);
+        self.shared.create_ticket(self.worker, id, place)
+    }
+
+    /// The place of an ask that its arrival or its try did not pass. An ask whose address holds an older ask at its
+    /// gate waits behind it, whose front ask keeps the bit of the address set or its key in the list of ready
+    /// addresses. An ask that its address refused and holds on the second read waits in the line of its address, and
+    /// every other ask enters the line of the server.
+    fn place_ask(
+        &mut self,
+        id: AskId,
+        target: ExchangeTarget,
+        test: AskTest,
+        ip: Option<&IpCounters>,
+        refusal: Refusal,
+    ) -> TicketPlace {
+        if self.has_older_address_ask(id.key, id.gate, id.seq) {
+            self.addresses.entry(id.key).or_default().asks[id.gate as usize].insert(id.seq, target);
+            return TicketPlace::Address;
         }
+        let is_held = refusal == Refusal::Address
+            && ip.is_some_and(|ip| self.try_hold_at_address(id, target, test.read_need(), ip));
+        if is_held {
+            TicketPlace::Address
+        } else {
+            TicketPlace::Server(self.enter_server_line(id, target, test))
+        }
+    }
+
+    /// Puts an ask in the line of its address, sets the bit of this thread on the mask of the address and reads the
+    /// test of the address once more. Returns `false`, with the ask taken out again, when the address lets it go.
+    fn try_hold_at_address(
+        &mut self,
+        id: AskId,
+        target: ExchangeTarget,
+        need: usize,
+        ip: &IpCounters,
+    ) -> bool {
+        self.addresses.entry(id.key).or_default().asks[id.gate as usize].insert(id.seq, target);
+        self.shared.arm_address_wait(ip, self.worker);
+        if self.shared.has_ip_room(id.gate, need, ip, Ordering::SeqCst) {
+            self.remove_address_ask(id.key, id.gate, id.seq);
+            return false;
+        }
+        true
+    }
+
+    fn enter_server_line(&self, id: AskId, target: ExchangeTarget, test: AskTest) -> u64 {
+        let need = test.read_need();
+        let ask = Ask {
+            worker: self.worker,
+            target,
+            test,
+        };
+        self.shared.enter_line(id.gate, id.key, need, ask)
+    }
+
+    /// Takes one ask out of the line of its address, and the entry of the address once it is empty.
+    fn remove_address_ask(&mut self, key: IpKey, gate: Gate, seq: u64) {
+        let Some(entry) = self.addresses.get_mut(&key) else {
+            return;
+        };
+        entry.asks[gate as usize].remove(&seq);
+        if entry.is_empty() {
+            self.addresses.remove(&key);
+        }
+    }
+
+    /// Counts a try of an ask for the rows that read how many asks a resume tries.
+    fn count_try(&mut self) {
+        #[cfg(test)]
+        {
+            self.tries += 1;
+        }
+    }
+}
+
+/// An ask that waits at a gate, with the counters of its address, as one lookup of its exchange finds it.
+struct ParkedAsk {
+    id: AskId,
+    target: ExchangeTarget,
+    test: AskTest,
+    ip: Option<Arc<IpCounters>>,
+}
+
+/// The asks this thread holds at one address per gate in order of arrival, and its TCP connections whose credit is
+/// paused at the share of that address.
+#[derive(Default)]
+struct AddressEntry {
+    asks: [BTreeMap<u64, ExchangeTarget>; GATE_COUNT],
+    paused_tcp: BTreeSet<TcpId>,
+}
+
+impl AddressEntry {
+    fn is_empty(&self) -> bool {
+        self.paused_tcp.is_empty() && self.asks.iter().all(BTreeMap::is_empty)
     }
 }
 
@@ -1867,7 +2253,6 @@ struct QuicPeer {
     exchanges          : HashMap<StreamId, Exchange>,
     gates              : PeerGates,
     tracked_send       : Arc<AtomicUsize>,
-    ip_key             : IpKey,
     guard              : PeerGuard,
     handshake_deadline : Option<Instant>,
     generation         : u64,
@@ -1886,7 +2271,6 @@ impl QuicPeer {
         self.handshake_deadline = None;
         self.guard.finish_handshake();
         self.exchanges.clear();
-        self.gates.clear();
     }
 
     /// A closed connection keeps the unacked chunks of its send buffers until `Drained`, so they stay counted through
@@ -1942,7 +2326,7 @@ impl QuicPeer {
             Event::Connected => {
                 self.handshake_deadline = None;
                 self.guard.finish_handshake();
-                if let Err(reason) = self.guard.admit_ip(self.ip_key, now) {
+                if let Err(reason) = self.guard.admit_ip(self.gates.ip_key, now) {
                     jobs.record_rejection(reason, now);
                     self.close_connection(now, ERR_PROTOCOL);
                 }
@@ -1959,7 +2343,7 @@ impl QuicPeer {
                     // handshaking arrived in 0-RTT
                     let is_early = self.connection.is_handshaking();
                     if is_early {
-                        self.guard.bind_early_ip(self.ip_key, now);
+                        self.guard.bind_early_ip(self.gates.ip_key, now);
                     }
                     self.exchanges.insert(id, Exchange::new(is_early));
                     self.read_stream(handle, id, backends, jobs, now)?;
@@ -2023,6 +2407,11 @@ impl QuicPeer {
         {
             exchange.is_send_done = true;
         }
+        let target = ExchangeTarget::Quic {
+            handle,
+            generation: self.generation,
+            stream_id: id,
+        };
         let mut recv = self.connection.recv_stream(id);
         let Ok(mut chunks) = recv.read(true) else {
             return Ok(());
@@ -2042,8 +2431,11 @@ impl QuicPeer {
                         false,
                         can_park,
                         backends,
+                        &self.gates,
                         &self.guard,
+                        target,
                         peer_ip,
+                        jobs,
                         now,
                     ) {
                         Ok(Some(taken)) if taken.stops_body || taken.is_parked => {
@@ -2087,15 +2479,6 @@ impl QuicPeer {
                     .recv_stream(id)
                     .stop(VarInt::from_u32(ERR_BODY_IGNORED));
                 exchange.is_recv_done = true;
-            }
-            let target = ExchangeTarget::Quic {
-                handle,
-                generation: self.generation,
-                stream_id: id,
-            };
-            if parsed.is_parked {
-                jobs.shared.record_queued(Gate::Body, now);
-                self.gates.pause(Gate::Body, target.peer(), jobs);
             }
             let has_answer = self.gates.dispatch_start(
                 &mut self.exchanges,
@@ -2273,7 +2656,6 @@ impl TcpPeer {
         self.link.close();
         self.handshake_deadline = None;
         self.exchanges.clear();
-        self.gates.clear();
     }
 
     fn sync_memory(&mut self) {
@@ -2418,8 +2800,11 @@ impl TcpPeer {
             true,
             can_park,
             backends,
+            &self.gates,
             &self.guard,
+            ExchangeTarget::Tcp { id, stream_id },
             self.remote_ip,
+            jobs,
             now,
         )?;
         if was_parsed || taken.is_some() {
@@ -2448,10 +2833,6 @@ impl TcpPeer {
             if taken.stops_body && !exchange.is_recv_done {
                 mux.stop_recv(stream_id, ERR_BODY_IGNORED);
                 exchange.is_recv_done = true;
-            }
-            if taken.is_parked {
-                jobs.shared.record_queued(Gate::Body, now);
-                self.gates.pause(Gate::Body, PeerTarget::Tcp(id), jobs);
             }
             start = taken.start;
         }

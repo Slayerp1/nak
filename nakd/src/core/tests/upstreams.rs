@@ -9,7 +9,7 @@ use nak_abi::wire::{
     TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_STREAM, validate_upstream_request_header,
 };
 
-use super::memory::{count_parked_bodies, fill_memory_of_another_ip};
+use super::memory::{count_parked_bodies, fill_memory_of_another_ip, fill_share_of_address};
 use super::*;
 use crate::limits::{BODY_TIMEOUT, IpCounters, REJECTION_SUMMARY_INTERVAL};
 use crate::router::Reply as RouteReply;
@@ -583,7 +583,7 @@ fn a_parked_upstream_read_counts_as_a_reply_read_and_resumes_on_its_client_and_a
             0,
             "{transport:?}"
         );
-        assert!(harness.core.jobs.upstreams.is_parked_at_gate(id));
+        assert!(harness.core.jobs.upstreams.conns[&id].is_parked_at_gate());
         assert_eq!(
             harness.core.poll_upstream_read(id, harness.now),
             0,
@@ -682,8 +682,60 @@ fn a_chunk_counts_before_the_next_socket_of_the_turn_reads_so_the_second_socket_
             0,
             "{transport:?} the second socket reads a counter that holds the chunk"
         );
-        assert!(harness.core.jobs.upstreams.is_parked_at_gate(second_id));
+        assert!(harness.core.jobs.upstreams.conns[&second_id].is_parked_at_gate());
         drop(filler);
+    }
+}
+
+#[test]
+fn an_upstream_socket_that_passed_read_reads_its_chunk_beside_an_ask_of_another_thread_in_that_line_and_asks_again_for_the_next()
+ {
+    let reply = build_reply(OUTCOME_OK, CONTENT_BYTES, 0, &vec![4u8; 3 * 64 * 1024]);
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
+        let shared = harness.core.shared().clone();
+        let mut client = Client::connect(&mut harness, transport);
+        let key = client.send(
+            &mut harness,
+            &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0),
+        );
+        let id = harness.dial_upstream();
+        harness.write_upstream(id);
+        assert_eq!(
+            harness.feed_upstream(id, &reply[..RESPONSE_SIZE]),
+            RESPONSE_SIZE
+        );
+        client.read(&mut harness, key);
+        let mut filler = fill_memory_of_another_ip(&harness, 0);
+        assert_eq!(
+            harness.core.poll_upstream_read(id, harness.now),
+            0,
+            "{transport:?}"
+        );
+        let other = park_in_server_line(&shared, 1, IpKey::V4(10), AskTest::Read);
+        filler.sync_memory(0, 0);
+        harness.core.resume_memory_paused(harness.now);
+        assert_eq!(
+            shared.line_count(Gate::Read),
+            1,
+            "{transport:?} the ask of the other thread waits"
+        );
+        let chunk = harness.core.poll_upstream_read(id, harness.now);
+        assert!(chunk > 0, "{transport:?} the pass covers one chunk");
+        harness.core.handle_upstream_bytes(
+            id,
+            &reply[RESPONSE_SIZE..RESPONSE_SIZE + chunk],
+            harness.now,
+        );
+        client.read(&mut harness, key);
+        assert_eq!(
+            harness.core.poll_upstream_read(id, harness.now),
+            0,
+            "{transport:?} the next chunk asks again"
+        );
+        assert!(harness.core.jobs.upstreams.conns[&id].is_parked_at_gate());
+        assert_eq!(shared.line_count(Gate::Read), 2, "{transport:?}");
+        drop((other, filler));
     }
 }
 
@@ -866,7 +918,7 @@ fn a_stream_whose_share_fills_while_its_body_uploads_answers_busy_at_its_start()
 }
 
 #[test]
-fn a_stream_parked_at_a_closed_gate_answers_busy_from_its_step_once_the_share_fills() {
+fn a_stream_held_at_its_address_answers_busy_when_its_address_lets_it_go_beside_a_full_share() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
         let shared = harness.core.shared().clone();
@@ -881,10 +933,16 @@ fn a_stream_parked_at_a_closed_gate_answers_busy_from_its_step_once_the_share_fi
         let cap = shared.max_upstream_sockets();
         let held = hold_sockets(&shared, cap - cap / 8);
         harness.core.resume_memory_paused(harness.now);
+        assert!(
+            matches!(client.read(&mut harness, key), Seen::Open(bytes) if bytes.is_empty()),
+            "{transport:?} an event steps no ask that its address holds"
+        );
+        drop(filler);
+        harness.core.resume_memory_paused(harness.now);
         assert_eq!(
             client.read(&mut harness, key),
             Seen::Done(build_gateway_error(TRANSPORT_ERR_BUSY)),
-            "{transport:?} a full share and a closed gate answer from the step"
+            "{transport:?} a full share answers the stream that its address let go"
         );
         assert_eq!(shared.waiting_request_bytes(), 0, "{transport:?}");
         assert_eq!(
@@ -892,7 +950,41 @@ fn a_stream_parked_at_a_closed_gate_answers_busy_from_its_step_once_the_share_fi
             ["returned Busy for 1 request (stream_share=1)"],
             "{transport:?}"
         );
-        drop((held, filler));
+        drop(held);
+    }
+}
+
+#[test]
+fn a_stream_whose_address_is_at_its_share_of_memory_answers_busy_at_once_when_the_stream_share_is_full()
+ {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
+        let shared = harness.core.shared().clone();
+        let cap = shared.max_upstream_sockets();
+        let waiting = park_in_server_line(
+            &shared,
+            1,
+            IpKey::V4(10),
+            AskTest::Upstream { is_stream: false },
+        );
+        let mut client = Client::connect(&mut harness, transport);
+        let request = build_upload(WIRE_OP_STREAM, b"/chat", &[6u8; 1024]);
+        let (sent, last) = request.split_at(request.len() - 1);
+        let key = client.send_unfinished(&mut harness, sent);
+        let held = hold_sockets(&shared, cap - cap / 8);
+        let filler = fill_share_of_address(&shared, IpKey::from_ip(CLIENT.ip()), harness.now);
+        client.send_rest(&mut harness, key, last, true);
+        assert_eq!(
+            client.read(&mut harness, key),
+            Seen::Done(build_gateway_error(TRANSPORT_ERR_BUSY)),
+            "{transport:?}"
+        );
+        assert_eq!(
+            count_address_asks(&harness),
+            0,
+            "{transport:?} the address holds no ask"
+        );
+        drop((waiting, held, filler));
     }
 }
 
@@ -1148,34 +1240,26 @@ fn a_body_past_the_bounds_by_the_charged_length_of_its_head_gets_oversized_and_o
 }
 
 #[test]
-fn a_freed_socket_slot_wakes_both_workers_and_a_full_stream_share_arms_no_wake() {
+fn a_freed_socket_slot_wakes_the_thread_of_the_head_of_upstream() {
     let limits = ServerLimits::default();
-    let mut polls: Vec<Poll> = (0..2).map(|_| Poll::new().unwrap()).collect();
     let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
-    shared.register_wakers(
-        polls
-            .iter()
-            .enumerate()
-            .map(|(index, poll)| Arc::new(Waker::new(poll.registry(), Token(index + 1)).unwrap()))
-            .collect(),
-    );
+    let mut polls = register_polls(&shared, TEST_IO_WORKERS);
     let cap = shared.max_upstream_sockets();
     let mut held = hold_sockets(&shared, cap);
     assert!(matches!(
-        shared.try_acquire_upstream_socket(None, true),
-        SocketAcquire::StreamShareFull
-    ));
-    held.pop();
-    assert!(polls.iter_mut().all(|poll| !super::memory::has_woken(poll)));
-    held.extend(hold_sockets(&shared, 1));
-    assert!(matches!(
         shared.try_acquire_upstream_socket(None, false),
-        SocketAcquire::Blocked
+        SocketAcquire::Blocked(Refusal::Server)
     ));
+    let head = park_in_server_line(
+        &shared,
+        1,
+        IpKey::V4(9),
+        AskTest::Upstream { is_stream: false },
+    );
     held.pop();
-    assert!(polls.iter_mut().all(super::memory::has_woken));
+    assert_eq!(super::memory::read_wakes(&mut polls), [false, true]);
     assert_eq!(shared.upstream_sockets(), cap - 1);
-    drop(held);
+    drop((head, held));
     assert_eq!(shared.upstream_sockets(), 0);
 }
 
@@ -1227,8 +1311,12 @@ fn four_uploads_of_16_mib_from_one_ip_read_their_heads_while_the_gates_are_close
         .filter(|exchange| matches!(exchange.body_flow, BodyFlow::PausedUpstream { .. }))
         .count();
     assert_eq!(paused, 2);
-    assert!(
-        !peer.guard.passes_memory_gates(),
+    assert_eq!(
+        harness
+            .core
+            .shared()
+            .passes_memory_gates(peer.guard.ip_counters()),
+        Err(Refusal::Address),
         "the gate of the IP is closed"
     );
     let reply = build_reply(OUTCOME_OK, 0, 0, b"stored");
@@ -3032,11 +3120,11 @@ fn send_behind_closed_gate(
 ) -> (Key, PeerGuard) {
     let (sent, last) = request.split_at(request.len() - 1);
     let key = client.send_unfinished(harness, sent);
-    let shared = harness.core.shared();
-    let mut filler = shared
-        .admit_tcp(IpKey::from_ip(CLIENT.ip()), harness.now)
-        .unwrap();
-    filler.sync_memory(shared.rules().ip_cap, 0);
+    let filler = fill_share_of_address(
+        harness.core.shared(),
+        IpKey::from_ip(CLIENT.ip()),
+        harness.now,
+    );
     client.send_rest(harness, key, last, fin);
     (key, filler)
 }

@@ -1,23 +1,25 @@
 //! The five gates of a peer, where a request waits for memory, an open file, a router job, an upstream socket or the
-//! room of its body.
+//! room of its body, and the arrival of an ask at a gate.
 
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::mem;
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use nak_abi::wire::TRANSPORT_ERR_BUSY;
 
 use crate::limits::{
-    BusyReason, OpenFileGuard, PeerGuard, RouterJobSlot, SocketAcquire, UPSTREAM_TIMEOUT,
-    UpstreamSlot,
+    BusyReason, IpCounters, IpKey, LineTicket, MemoryGuard, OpenFileGuard, PeerGuard, Refusal,
+    RouterJobSlot, SharedLimits, SocketAcquire, UPSTREAM_TIMEOUT, UpstreamSlot,
 };
-use crate::router::RouterStart;
+use crate::router::{RouteBound, RouterStart};
 use crate::static_files::DiskRequest;
 
 use super::exchange::{BodyFlow, Exchange, Start, UpstreamStart};
-use super::{CallOp, ExchangeTarget, GATE_COUNT, Job, JobQueues, PeerTarget, RequestHead};
+use super::{CallOp, ExchangeTarget, GATE_COUNT, Job, JobQueues, RequestHead};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Gate {
@@ -48,14 +50,42 @@ impl Gate {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum GateStep {
-    Dispatched,
-    Answered(ExchangeTarget),
-    /// A parked body that reserved its room, whose transport reads it next.
-    Promoted(ExchangeTarget),
-    Blocked,
-    Empty,
+/// The payload of the line of the server, with the thread that owns the ask, its exchange and what its test reads.
+pub(crate) struct Ask {
+    pub(crate) worker: usize,
+    pub(crate) target: ExchangeTarget,
+    pub(crate) test: AskTest,
+}
+
+/// The test of an ask on the server, by its gate, with the live bound of its route at `Start` and its need at
+/// `Body`. A `STREAM` reads its share before the test.
+pub(crate) enum AskTest {
+    Read,
+    Open,
+    Start(Arc<RouteBound>),
+    Upstream { is_stream: bool },
+    Body { need: usize },
+}
+
+impl AskTest {
+    pub(crate) fn gate(&self) -> Gate {
+        match self {
+            Self::Read => Gate::Read,
+            Self::Open => Gate::Open,
+            Self::Start(_) => Gate::Start,
+            Self::Upstream { .. } => Gate::Upstream,
+            Self::Body { .. } => Gate::Body,
+        }
+    }
+
+    /// The bytes the ask needs now. A bound that rose while its ask waits is read at the next install.
+    pub(crate) fn read_need(&self) -> usize {
+        match self {
+            Self::Start(bound) => bound.bytes(),
+            Self::Body { need } => *need,
+            Self::Read | Self::Open | Self::Upstream { .. } => 0,
+        }
+    }
 }
 
 pub(super) enum GatePass {
@@ -63,33 +93,59 @@ pub(super) enum GatePass {
     File(OpenFileGuard),
     Job(RouterJobSlot),
     Socket(UpstreamSlot),
+    Body(MemoryGuard),
     StreamShareFull,
 }
 
-#[derive(Default)]
+/// The starts of the exchanges of one peer, each through the arrival of its ask at the address of the peer.
 pub(super) struct PeerGates {
-    is_paused: [bool; GATE_COUNT],
+    pub(super) ip_key: IpKey,
 }
 
 impl PeerGates {
-    pub(super) fn clear(&mut self) {
-        self.is_paused = [false; GATE_COUNT];
+    pub(super) fn new(ip_key: IpKey) -> Self {
+        Self { ip_key }
     }
 
-    pub(super) fn is_paused(&self, gate: Gate) -> bool {
-        self.is_paused[gate as usize]
-    }
-
-    pub(super) fn pause(&mut self, gate: Gate, peer: PeerTarget, jobs: &mut JobQueues) {
-        if !self.is_paused[gate as usize] {
-            self.is_paused[gate as usize] = true;
-            jobs.paused[gate as usize].push_back(peer);
-        }
+    /// Runs the arrival of an ask. On a line without asks the acquire runs at once, one load on a server with free
+    /// room. On a line with asks only the share of the address is read, so the ask does not pass ahead of the head.
+    /// An ask that its address refuses waits in the line of its address on this thread, every other ask in the line
+    /// of the server, and the ticket in the error holds its place.
+    pub(super) fn arrive<P>(
+        &self,
+        test: AskTest,
+        target: ExchangeTarget,
+        guard: &PeerGuard,
+        jobs: &mut JobQueues,
+        now: Instant,
+        acquire: impl FnOnce(&Arc<SharedLimits>, Option<&Arc<IpCounters>>) -> Result<P, Refusal>,
+    ) -> Result<P, LineTicket> {
+        let gate = test.gate();
+        let ip = guard.ip_counters();
+        let refusal = if jobs.has_older_address_ask(self.ip_key, gate, jobs.next_seq) {
+            Refusal::Address
+        } else if jobs.shared.line_count(gate) == 0 {
+            match acquire(&jobs.shared, ip) {
+                Ok(pass) => return Ok(pass),
+                Err(refusal) => refusal,
+            }
+        } else if ip.is_some_and(|ip| {
+            !jobs
+                .shared
+                .has_ip_room(gate, test.read_need(), ip, Ordering::Relaxed)
+        }) {
+            Refusal::Address
+        } else {
+            Refusal::Server
+        };
+        jobs.shared.record_queued(gate, now);
+        let id = jobs.create_ask_id(gate, self.ip_key);
+        Err(jobs.park(id, target, test, ip.map(Arc::as_ref), refusal, now))
     }
 
     /// Returns `true` when the exchange holds its answer at once.
     pub(super) fn dispatch_start<S: Copy + Eq + Hash>(
-        &mut self,
+        &self,
         exchanges: &mut HashMap<S, Exchange>,
         guard: &PeerGuard,
         target: ExchangeTarget,
@@ -118,7 +174,7 @@ impl PeerGates {
     }
 
     pub(super) fn schedule_next_chunk<S: Copy + Eq + Hash>(
-        &mut self,
+        &self,
         exchanges: &mut HashMap<S, Exchange>,
         guard: &PeerGuard,
         target: ExchangeTarget,
@@ -136,137 +192,21 @@ impl PeerGates {
         let BodyFlow::Idle(reader) = mem::replace(&mut exchange.body_flow, BodyFlow::None) else {
             return;
         };
-        if guard.passes_memory_gates() {
-            exchange.body_flow = BodyFlow::InFlight(None);
-            jobs.pending
-                .push_back(Job::Disk(DiskRequest::ReadChunk { target, reader }));
-        } else {
-            exchange.body_flow = BodyFlow::PausedRead(reader);
-            jobs.shared.record_queued(Gate::Read, now);
-            self.pause(Gate::Read, target.peer(), jobs);
-        }
-    }
-
-    pub(super) fn step<S: Copy + Eq + Hash>(
-        &mut self,
-        gate: Gate,
-        exchanges: &mut HashMap<S, Exchange>,
-        guard: &PeerGuard,
-        jobs: &mut JobQueues,
-        peer_ip: IpAddr,
-        make_target: impl FnOnce(S) -> ExchangeTarget,
-        now: Instant,
-    ) -> GateStep {
-        if gate == Gate::Body {
-            return self.step_body(exchanges, guard, jobs, make_target, now);
-        }
-        let mut candidate = None;
-        let mut has_more = false;
-        for (&stream_id, exchange) in exchanges.iter() {
-            if exchange.waits_at(gate, &jobs.upstreams) {
-                if candidate.is_none() {
-                    candidate = Some(stream_id);
-                } else {
-                    has_more = true;
-                    break;
-                }
+        let arrival = self.arrive(AskTest::Read, target, guard, jobs, now, |shared, ip| {
+            shared.passes_memory_gates(ip)
+        });
+        match arrival {
+            Ok(()) => {
+                exchange.body_flow = BodyFlow::InFlight(None);
+                jobs.pending
+                    .push_back(Job::Disk(DiskRequest::ReadChunk { target, reader }));
             }
+            Err(ticket) => exchange.body_flow = BodyFlow::PausedRead(reader, ticket),
         }
-        let Some(stream_id) = candidate else {
-            self.is_paused[gate as usize] = false;
-            return GateStep::Empty;
-        };
-        let pass = match gate {
-            Gate::Read => guard.passes_memory_gates().then_some(GatePass::Read),
-            Gate::Open => jobs
-                .shared
-                .try_acquire_file(guard.ip_counters())
-                .map(GatePass::File),
-            Gate::Start => exchanges
-                .get(&stream_id)
-                .and_then(Exchange::start_reply_bound)
-                .and_then(|bound| {
-                    jobs.shared
-                        .try_acquire_router_job(guard.ip_counters(), bound)
-                })
-                .map(GatePass::Job),
-            Gate::Body => unreachable!("a parked body steps in step_body"),
-            Gate::Upstream => {
-                let is_stream = exchanges
-                    .get(&stream_id)
-                    .is_some_and(Exchange::is_upstream_stream);
-                match jobs
-                    .shared
-                    .try_acquire_upstream_socket(guard.ip_counters(), is_stream)
-                {
-                    SocketAcquire::Acquired(slot) => Some(GatePass::Socket(slot)),
-                    SocketAcquire::Blocked => None,
-                    SocketAcquire::StreamShareFull => Some(GatePass::StreamShareFull),
-                }
-            }
-        };
-        let Some(pass) = pass else {
-            return GateStep::Blocked;
-        };
-        let target = make_target(stream_id);
-        let is_answered = matches!(pass, GatePass::StreamShareFull);
-        if let Some(exchange) = exchanges.get_mut(&stream_id) {
-            exchange.pass_gate(pass, target, peer_ip, jobs, now);
-        }
-        if has_more {
-            jobs.paused[gate as usize].push_back(target.peer());
-        } else {
-            self.is_paused[gate as usize] = false;
-        }
-        if is_answered {
-            GateStep::Answered(target)
-        } else {
-            GateStep::Dispatched
-        }
-    }
-
-    /// Tries every parked body of the peer, two at the most, and promotes the first that fits, so a large body does not
-    /// hold a small one beside free room.
-    fn step_body<S: Copy + Eq + Hash>(
-        &mut self,
-        exchanges: &mut HashMap<S, Exchange>,
-        guard: &PeerGuard,
-        jobs: &mut JobQueues,
-        make_target: impl FnOnce(S) -> ExchangeTarget,
-        now: Instant,
-    ) -> GateStep {
-        let mut promoted = None;
-        let mut is_parked = false;
-        let mut has_more = false;
-        for (&stream_id, exchange) in exchanges.iter_mut() {
-            if !exchange.waits_at(Gate::Body, &jobs.upstreams) {
-                continue;
-            }
-            is_parked = true;
-            if promoted.is_none() && exchange.promote_body(guard, now) {
-                promoted = Some(stream_id);
-            } else {
-                has_more = true;
-            }
-        }
-        if !is_parked {
-            self.is_paused[Gate::Body as usize] = false;
-            return GateStep::Empty;
-        }
-        let Some(stream_id) = promoted else {
-            return GateStep::Blocked;
-        };
-        let target = make_target(stream_id);
-        if has_more {
-            jobs.paused[Gate::Body as usize].push_back(target.peer());
-        } else {
-            self.is_paused[Gate::Body as usize] = false;
-        }
-        GateStep::Promoted(target)
     }
 
     fn start_job<S: Copy + Eq + Hash>(
-        &mut self,
+        &self,
         exchanges: &mut HashMap<S, Exchange>,
         guard: &PeerGuard,
         target: ExchangeTarget,
@@ -280,22 +220,22 @@ impl PeerGates {
             return;
         };
         let bound = start.route.reply_bound();
-        if let Some(slot) = jobs
-            .shared
-            .try_acquire_router_job(guard.ip_counters(), bound)
-        {
-            let (job, lease) = start.into_job(target, slot, peer_ip);
-            exchange.body_flow = BodyFlow::InRouter(lease, None);
-            jobs.pending.push_back(Job::Router(job));
-        } else {
-            exchange.body_flow = BodyFlow::PausedStart(start);
-            jobs.shared.record_queued(Gate::Start, now);
-            self.pause(Gate::Start, target.peer(), jobs);
+        let test = AskTest::Start(start.route.route_bound().clone());
+        let arrival = self.arrive(test, target, guard, jobs, now, |shared, ip| {
+            shared.try_acquire_router_job(ip, bound)
+        });
+        match arrival {
+            Ok(slot) => {
+                let (job, lease) = start.into_job(target, slot, peer_ip);
+                exchange.body_flow = BodyFlow::InRouter(lease, None);
+                jobs.pending.push_back(Job::Router(job));
+            }
+            Err(ticket) => exchange.body_flow = BodyFlow::PausedStart(start, ticket),
         }
     }
 
     fn start_open<S: Copy + Eq + Hash>(
-        &mut self,
+        &self,
         exchanges: &mut HashMap<S, Exchange>,
         guard: &PeerGuard,
         target: ExchangeTarget,
@@ -307,22 +247,25 @@ impl PeerGates {
         let Some(exchange) = exchanges.get_mut(&stream_id) else {
             return;
         };
-        if let Some(file_guard) = jobs.shared.try_acquire_file(guard.ip_counters()) {
-            exchange.body_flow = BodyFlow::InFlight(None);
-            jobs.pending.push_back(Job::Disk(DiskRequest::Open {
-                target,
-                head,
-                guard: file_guard,
-            }));
-        } else {
-            exchange.body_flow = BodyFlow::PausedOpen(head);
-            jobs.shared.record_queued(Gate::Open, now);
-            self.pause(Gate::Open, target.peer(), jobs);
+        let arrival = self.arrive(AskTest::Open, target, guard, jobs, now, |shared, ip| {
+            shared.try_acquire_file(ip)
+        });
+        match arrival {
+            Ok(file_guard) => {
+                exchange.body_flow = BodyFlow::InFlight(None);
+                jobs.pending.push_back(Job::Disk(DiskRequest::Open {
+                    target,
+                    head,
+                    guard: file_guard,
+                }));
+            }
+            Err(ticket) => exchange.body_flow = BodyFlow::PausedOpen(head, ticket),
         }
     }
 
+    /// A `STREAM` reads its share first, so a full share answers `Busy` at once whatever its address holds.
     fn start_upstream<S: Copy + Eq + Hash>(
-        &mut self,
+        &self,
         exchanges: &mut HashMap<S, Exchange>,
         guard: &PeerGuard,
         target: ExchangeTarget,
@@ -335,29 +278,70 @@ impl PeerGates {
             return false;
         };
         let is_stream = start.call.op == CallOp::Stream;
-        match jobs
-            .shared
-            .try_acquire_upstream_socket(guard.ip_counters(), is_stream)
-        {
-            SocketAcquire::Acquired(slot) => {
+        if is_stream && guard.is_stream_share_full() {
+            jobs.shared.record_busy(BusyReason::StreamShare, now);
+            exchange.answer_gate(TRANSPORT_ERR_BUSY);
+            return true;
+        }
+        let test = AskTest::Upstream { is_stream };
+        let arrival = self.arrive(test, target, guard, jobs, now, |shared, ip| {
+            acquire_socket(shared, ip, is_stream)
+        });
+        match arrival {
+            Ok(Some(slot)) => {
                 exchange.body_flow =
                     BodyFlow::Upstream(jobs.upstreams.open(*start, target, slot, now));
                 false
             }
-            SocketAcquire::Blocked => {
-                exchange.body_flow = BodyFlow::PausedUpstream {
-                    start,
-                    deadline: now + UPSTREAM_TIMEOUT,
-                };
-                jobs.shared.record_queued(Gate::Upstream, now);
-                self.pause(Gate::Upstream, target.peer(), jobs);
-                false
-            }
-            SocketAcquire::StreamShareFull => {
+            Ok(None) => {
                 jobs.shared.record_busy(BusyReason::StreamShare, now);
                 exchange.answer_gate(TRANSPORT_ERR_BUSY);
                 true
             }
+            Err(ticket) => {
+                exchange.body_flow = BodyFlow::PausedUpstream {
+                    start,
+                    deadline: now + UPSTREAM_TIMEOUT,
+                    ticket,
+                };
+                false
+            }
         }
+    }
+}
+
+/// Tries an ask that waits in a line on both scopes, the pre-check that only reads and then the chain of compare and
+/// swap, as its arrival does.
+pub(super) fn try_pass(
+    shared: &Arc<SharedLimits>,
+    test: &AskTest,
+    ip: Option<&Arc<IpCounters>>,
+) -> Result<GatePass, Refusal> {
+    match test {
+        AskTest::Read => shared.passes_memory_gates(ip).map(|()| GatePass::Read),
+        AskTest::Open => shared.try_acquire_file(ip).map(GatePass::File),
+        AskTest::Start(bound) => shared
+            .try_acquire_router_job(ip, bound.bytes())
+            .map(GatePass::Job),
+        AskTest::Upstream { is_stream } => {
+            acquire_socket(shared, ip, *is_stream).map(|slot| match slot {
+                Some(slot) => GatePass::Socket(slot),
+                None => GatePass::StreamShareFull,
+            })
+        }
+        AskTest::Body { need } => shared.try_reserve_body(ip, *need).map(GatePass::Body),
+    }
+}
+
+/// An upstream socket slot, or `None` when the share of streams is full.
+fn acquire_socket(
+    shared: &Arc<SharedLimits>,
+    ip: Option<&Arc<IpCounters>>,
+    is_stream: bool,
+) -> Result<Option<UpstreamSlot>, Refusal> {
+    match shared.try_acquire_upstream_socket(ip, is_stream) {
+        SocketAcquire::Acquired(slot) => Ok(Some(slot)),
+        SocketAcquire::Blocked(refusal) => Err(refusal),
+        SocketAcquire::StreamShareFull => Ok(None),
     }
 }

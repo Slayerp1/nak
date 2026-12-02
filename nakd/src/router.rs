@@ -397,7 +397,31 @@ pub(crate) struct RouteMatch {
 
 impl RouteMatch {
     pub(crate) fn reply_bound(&self) -> usize {
-        self.route_bound.bytes.load(Ordering::Relaxed)
+        self.route_bound.bytes()
+    }
+
+    pub(crate) fn route_bound(&self) -> &Arc<RouteBound> {
+        &self.route_bound
+    }
+}
+
+/// The reply bound of one route, which rises with its largest reply and which every ask of the route reads live.
+pub(crate) struct RouteBound {
+    op: CallOp,
+    pattern: Box<str>,
+    bytes: AtomicUsize,
+}
+
+impl RouteBound {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    fn raise(&self, len: usize) -> Option<usize> {
+        let bucket = len
+            .next_power_of_two()
+            .clamp(STATIC_CHUNK_SIZE, MAX_SQE_RECV_LEN as usize);
+        (self.bytes.fetch_max(bucket, Ordering::Relaxed) < bucket).then_some(bucket)
     }
 }
 
@@ -628,21 +652,6 @@ impl Route {
     }
 }
 
-struct RouteBound {
-    op: CallOp,
-    pattern: Box<str>,
-    bytes: AtomicUsize,
-}
-
-impl RouteBound {
-    fn raise(&self, len: usize) -> Option<usize> {
-        let bucket = len
-            .next_power_of_two()
-            .clamp(STATIC_CHUNK_SIZE, MAX_SQE_RECV_LEN as usize);
-        (self.bytes.fetch_max(bucket, Ordering::Relaxed) < bucket).then_some(bucket)
-    }
-}
-
 type Handler = dyn Fn(&Request) -> Result<Reply, AppError> + Send + Sync;
 type StreamHandler = dyn Fn(&Request, StreamWriter) -> Result<(), AppError> + Send + Sync;
 
@@ -771,6 +780,18 @@ fn build_outcome(result: Result<Reply, AppError>, is_0rtt: bool) -> BodyOutcome 
         total_len: body.len() as u32,
         chunk: body,
         next: None,
+    }
+}
+
+#[cfg(test)]
+impl RouteBound {
+    /// The bound of a `QUERY` route of `bytes`, for the rows of the lines that run without a router.
+    pub(crate) fn new(bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            op: CallOp::Query,
+            pattern: "/".into(),
+            bytes: AtomicUsize::new(bytes),
+        })
     }
 }
 

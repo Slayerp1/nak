@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use quinn_proto::VarInt;
 
-use crate::limits::{HANDSHAKE_TIMEOUT, MemoryGuard, UPSTREAM_TIMEOUT, UpstreamSlot};
+use crate::limits::{HANDSHAKE_TIMEOUT, LineTicket, MemoryGuard, UPSTREAM_TIMEOUT, UpstreamSlot};
 use crate::upstream::ResponseReader;
 
 use super::exchange::UpstreamStart;
@@ -55,6 +55,7 @@ impl UpstreamTable {
             response: ResponseReader::new(),
             phase: ConnPhase::Unsent,
             park: None,
+            has_read_pass: false,
             deadline: Some(now + HANDSHAKE_TIMEOUT),
             armed_deadline: None,
             write_error: None,
@@ -95,6 +96,7 @@ impl UpstreamTable {
             };
             if matches!(conn.phase, ConnPhase::Sent | ConnPhase::Stopped(_)) {
                 conn.phase = ConnPhase::Orphaned;
+                conn.park = None;
                 conn.freeze(now);
                 self.sync_deadline(id);
             } else {
@@ -128,18 +130,25 @@ impl UpstreamTable {
         true
     }
 
-    pub(super) fn is_parked_at_gate(&self, id: UpstreamId) -> bool {
-        self.conns
-            .get(&id)
-            .is_some_and(|conn| conn.park == Some(Park::Gate))
-    }
-
     pub(super) fn resume_from_client(&mut self, id: UpstreamId, now: Instant) {
-        self.resume(id, Park::Client, now);
+        if let Some(conn) = self.conns.get(&id)
+            && matches!(conn.park, Some(Park::Client))
+        {
+            self.resume(id, now);
+        }
     }
 
+    /// Returns a socket that passed `Read` to the ready sockets with its pass, which covers the read of one chunk.
     pub(super) fn resume_from_gate(&mut self, id: UpstreamId, now: Instant) {
-        self.resume(id, Park::Gate, now);
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return;
+        };
+        let Some(Park::Gate(ticket)) = &mut conn.park else {
+            return;
+        };
+        ticket.defuse();
+        conn.has_read_pass = true;
+        self.resume(id, now);
     }
 
     pub(super) fn redial(&mut self, id: UpstreamId, end: Instant) {
@@ -177,13 +186,10 @@ impl UpstreamTable {
         }
     }
 
-    fn resume(&mut self, id: UpstreamId, park: Park, now: Instant) {
+    fn resume(&mut self, id: UpstreamId, now: Instant) {
         let Some(conn) = self.conns.get_mut(&id) else {
             return;
         };
-        if conn.park != Some(park) {
-            return;
-        }
         conn.park = None;
         conn.restart_clock(now);
         self.sync_deadline(id);
@@ -200,6 +206,7 @@ pub(super) struct UpstreamConn {
     pub(super) response                : ResponseReader,
     pub(super) phase                   : ConnPhase,
     pub(super) park                    : Option<Park>,
+    pub(super) has_read_pass           : bool,
     pub(super) deadline                : Option<Instant>,
     pub(super) armed_deadline          : Option<Instant>,
     pub(super) write_error             : Option<String>,
@@ -213,6 +220,10 @@ pub(super) struct UpstreamConn {
 impl UpstreamConn {
     pub(super) fn is_connected(&self) -> bool {
         matches!(self.dial_state, DialState::Connected { .. })
+    }
+
+    pub(super) fn is_parked_at_gate(&self) -> bool {
+        matches!(self.park, Some(Park::Gate(_)))
     }
 
     /// Only a `QUERY` takes a reused socket, since the FIN of an upstream that closes after its response can arrive
@@ -323,10 +334,10 @@ pub(super) struct IdleReturn {
     pub(super) upstream: usize,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// Where a socket after its head waits for its read, on its client or at `Gate::Read` with the ticket of its ask.
 pub(super) enum Park {
     Client,
-    Gate,
+    Gate(LineTicket),
 }
 
 /// `Exact` is a body read to its hint, which may leave the socket in step for the next request.

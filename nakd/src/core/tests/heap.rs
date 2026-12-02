@@ -554,7 +554,7 @@ fn run_read_gate(transport: Transport, size: usize, stop: Stop) -> Option<isize>
     let filler = fill_memory_of_another_ip(&harness, 0);
     harness.core.handle_completion(completion, harness.now);
     link.pump(&mut harness, stream);
-    let is_paused = |exchange: &Exchange| matches!(exchange.body_flow, BodyFlow::PausedRead(_));
+    let is_paused = |exchange: &Exchange| matches!(exchange.body_flow, BodyFlow::PausedRead(..));
     let is_held = match stream {
         Key::Quic(id) => harness
             .core
@@ -586,7 +586,7 @@ fn run_open_gate(transport: Transport, route_len: usize, stop: Stop) -> Option<i
     let request = build_request(WIRE_OP_QUERY, b"", &route, b"", 0);
     let mut link = Link::connect(&mut harness, transport);
     let slots: Vec<OpenFileGuard> =
-        std::iter::from_fn(|| harness.core.shared().try_acquire_file(None)).collect();
+        std::iter::from_fn(|| harness.core.shared().try_acquire_file(None).ok()).collect();
     let meter = HeapMeter::start(&harness);
     let stream = link.send(&mut harness, &request);
     assert!(harness.core.jobs.pending.is_empty());
@@ -611,6 +611,7 @@ fn run_start_gate(transport: Transport, size: usize, stop: Stop) -> Option<isize
             .core
             .shared()
             .try_acquire_router_job(None, STATIC_CHUNK_SIZE)
+            .ok()
     })
     .collect();
     let meter = HeapMeter::start(&harness);
@@ -851,6 +852,7 @@ fn measure_connection(transport: Transport) -> ConnectionCost {
             .core
             .shared()
             .try_acquire_router_job(None, STATIC_CHUNK_SIZE)
+            .ok()
     })
     .collect();
     let connect_cold = |harness: &mut Harness| match transport {

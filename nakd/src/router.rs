@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Instant;
 
@@ -18,13 +18,14 @@ use bytes::Bytes;
 
 use nak_abi::wire::{
     CONTENT_BYTES, CONTENT_UTF8, MAX_SQE_RECV_LEN, OUTCOME_APP_ERROR, OUTCOME_OK,
-    OUTCOME_RETRY_1RTT, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR,
+    OUTCOME_RETRY_1RTT, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR,
     TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, decode_percent, split_query_params,
 };
 
 use crate::catalog::Catalog;
 use crate::core::{BodyOutcome, CallOp, Completion, CompletionSender, ExchangeTarget, RequestHead};
-use crate::limits::{BusyReason, MemoryGuard, RouterJobSlot};
+use crate::limits::{MemoryGuard, RouterJobSlot};
+use crate::static_files::STATIC_CHUNK_SIZE;
 use crate::stream::{StreamWriter, open_stream};
 
 const MIN_ROUTER_WORKERS: usize = 2;
@@ -200,7 +201,7 @@ impl Router {
         let parts = split_path(path);
         app.routes
             .iter()
-            .filter(|candidate| candidate.op == op)
+            .filter(|candidate| candidate.route_bound.op == op)
             .filter_map(|candidate| candidate.match_path(path.len(), &parts))
             .min_by(|(rank, _), (other, _)| rank.cmp(other))
             .map(|(_, found)| found)
@@ -209,9 +210,13 @@ impl Router {
     fn add_route(mut self, op: CallOp, pattern: &str, handler: RouteHandler) -> Self {
         match parse_pattern(pattern) {
             Ok(segments) => self.routes.push(Route {
-                op,
                 segments,
                 handler,
+                route_bound: Arc::new(RouteBound {
+                    op,
+                    pattern: pattern.into(),
+                    bytes: AtomicUsize::new(STATIC_CHUNK_SIZE),
+                }),
             }),
             Err(error) => self.errors.push(error),
         }
@@ -387,6 +392,13 @@ impl Error for AppError {}
 pub(crate) struct RouteMatch {
     handler: RouteHandler,
     params: Vec<ParamSpan>,
+    route_bound: Arc<RouteBound>,
+}
+
+impl RouteMatch {
+    pub(crate) fn reply_bound(&self) -> usize {
+        self.route_bound.bytes.load(Ordering::Relaxed)
+    }
 }
 
 /// A complete request to a route that waits for its gate, with its bytes in `guard` as waiting bytes.
@@ -418,7 +430,8 @@ impl RouterStart {
                 peer_ip,
             },
             guard: self.guard,
-            _slot: slot,
+            route_bound: self.route.route_bound,
+            slot,
         };
         (job, LeaseHandle(lease))
     }
@@ -427,12 +440,13 @@ impl RouterStart {
 /// A job on its way to a router thread, which carries the memory of its request and its job slot.
 #[rustfmt::skip]
 pub(crate) struct RouterJob {
-    target  : ExchangeTarget,
-    lease   : Arc<JobLease>,
-    handler : RouteHandler,
-    request : Request,
-    guard   : MemoryGuard,
-    _slot   : RouterJobSlot,
+    target      : ExchangeTarget,
+    lease       : Arc<JobLease>,
+    handler     : RouteHandler,
+    request     : Request,
+    guard       : MemoryGuard,
+    route_bound : Arc<RouteBound>,
+    slot        : RouterJobSlot,
 }
 
 impl RouterJob {
@@ -449,40 +463,54 @@ impl RouterJob {
 pub(crate) struct StartedJob(RouterJob);
 
 impl StartedJob {
-    /// Runs the handler unless memory arrived since the job passed its gate. The reply is counted before the memory of
-    /// its request and its job slot go. The writer of a stream sends its `StreamReady` through `ready`.
+    /// Runs the handler and takes its reply out of the reservation of the job slot, so the reply is counted before the
+    /// memory of its request and its job slot go. A reply past the reservation raises the bound of its route. The
+    /// writer of a stream sends its `StreamReady` through `ready`.
     pub(crate) fn run(self, now: Instant, ready: &CompletionSender) -> Completion {
         let Self(mut job) = self;
-        let outcome = if !job.guard.passes_gates_again() {
-            job.guard.shared().record_busy(BusyReason::Reply, now);
-            BodyOutcome::Failed(TRANSPORT_ERR_BUSY)
-        } else {
-            let ran = match &job.handler {
-                RouteHandler::Unary(handler) => run_handler(|| handler(&job.request))
-                    .map(|result| build_outcome(result, job.request.is_0rtt())),
-                RouteHandler::Stream {
-                    content_type,
-                    handler,
-                } => {
-                    let (writer, feed) =
-                        open_stream(job.guard.split_off(0), job.target, ready.clone());
-                    run_handler(|| handler(&job.request, writer)).map(|result| match result {
-                        Ok(()) => BodyOutcome::Stream {
-                            content_type: *content_type,
-                            feed,
-                        },
-                        Err(error) => build_outcome(Err(error), false),
-                    })
-                }
-            };
-            ran.unwrap_or_else(|text| {
-                job.guard.shared().record_handler_panic(text, now);
-                BodyOutcome::Failed(TRANSPORT_ERR_UPSTREAM_UNAVAILABLE)
-            })
+        let ran = match &job.handler {
+            RouteHandler::Unary(handler) => run_handler(|| handler(&job.request))
+                .map(|result| build_outcome(result, job.request.is_0rtt())),
+            RouteHandler::Stream {
+                content_type,
+                handler,
+            } => {
+                let (writer, feed) = open_stream(job.guard.split_off(0), job.target, ready.clone());
+                run_handler(|| handler(&job.request, writer)).map(|result| match result {
+                    Ok(()) => BodyOutcome::Stream {
+                        content_type: *content_type,
+                        feed,
+                    },
+                    Err(error) => build_outcome(Err(error), false),
+                })
+            }
         };
-        let reply = job.guard.charge_reply(outcome.chunk_len());
-        let target = job.target;
-        drop(job);
+        let outcome = ran.unwrap_or_else(|text| {
+            job.guard.shared().record_handler_panic(text, now);
+            BodyOutcome::Failed(TRANSPORT_ERR_UPSTREAM_UNAVAILABLE)
+        });
+        let reply = job.slot.take_reply(outcome.chunk_len());
+        if reply.len() > job.slot.bound()
+            && let Some(bound) = job.route_bound.raise(reply.len())
+        {
+            job.guard.shared().record_bound_rise(
+                &job.request.head.slug,
+                job.route_bound.op.label(),
+                &job.route_bound.pattern,
+                bound,
+                now,
+            );
+        }
+        let RouterJob {
+            target,
+            request,
+            guard,
+            slot,
+            ..
+        } = job;
+        drop(request);
+        drop(guard);
+        drop(slot);
         Completion::Router {
             target,
             outcome,
@@ -546,9 +574,9 @@ impl JobLease {
 }
 
 struct Route {
-    op: CallOp,
     segments: Vec<Segment>,
     handler: RouteHandler,
+    route_bound: Arc<RouteBound>,
 }
 
 impl Route {
@@ -595,7 +623,23 @@ impl Route {
         RouteMatch {
             handler: self.handler.clone(),
             params,
+            route_bound: self.route_bound.clone(),
         }
+    }
+}
+
+struct RouteBound {
+    op: CallOp,
+    pattern: Box<str>,
+    bytes: AtomicUsize,
+}
+
+impl RouteBound {
+    fn raise(&self, len: usize) -> Option<usize> {
+        let bucket = len
+            .next_power_of_two()
+            .clamp(STATIC_CHUNK_SIZE, MAX_SQE_RECV_LEN as usize);
+        (self.bytes.fetch_max(bucket, Ordering::Relaxed) < bucket).then_some(bucket)
     }
 }
 

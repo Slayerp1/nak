@@ -150,6 +150,13 @@ impl Exchange {
         }
     }
 
+    pub(super) fn start_reply_bound(&self) -> Option<usize> {
+        match &self.body_flow {
+            BodyFlow::PausedStart(start) => Some(start.route.reply_bound()),
+            _ => None,
+        }
+    }
+
     pub(super) fn answer_gate(&mut self, code: u32) {
         self.body_flow = BodyFlow::None;
         self.response = Some(Response::gateway_error(code));

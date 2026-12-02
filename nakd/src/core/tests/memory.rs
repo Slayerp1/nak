@@ -7,7 +7,7 @@ use nak_abi::wire::{MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
 
 use super::streams::read_tcp_stream;
 use super::*;
-use crate::limits::{HEADER_TIMEOUT, MemoryRules, admits_router_job, gate_passes};
+use crate::limits::{HEADER_TIMEOUT, MemoryRules, fits_router_reserved, gate_passes, job_passes};
 use crate::router::Reply as RouteReply;
 use crate::test_support::NOW;
 
@@ -16,90 +16,114 @@ const UNIT_BODIES: [usize; 3] = [0, 2, 6];
 const UNIT_REPLIES: [usize; 3] = [0, 2, 6];
 const UNIT_LARGEST_REPLY: usize = 6;
 const UNIT_CHUNK: usize = 2;
+const UNIT_BOUNDS: [usize; 2] = [UNIT_CHUNK, 8];
 const UNIT_FLOOR: usize = 6 + UNIT_CHUNK;
 const MODEL_REQUESTS: usize = 4;
 const MODEL_IPS: usize = 2;
 const MODEL_ROUTER_THREADS: usize = 2;
+const MODEL_DEPTH: usize = 3;
 const FILE_CHUNKS: u8 = 3;
 const FILE_SLOTS: usize = 2;
 const SOCKET_SLOTS: usize = 2;
 const PHASE_BITS: usize = 5;
+const JOB_CODES: usize = UNIT_BODIES.len() * UNIT_BOUNDS.len();
+const PASSED_CODE: usize = 1 + UNIT_BODIES.len();
+const RUNNING_CODE: usize = PASSED_CODE + JOB_CODES;
+const REPLIED_CODE: usize = RUNNING_CODE + JOB_CODES;
+const DRAINING_CODE: usize = REPLIED_CODE + JOB_CODES * UNIT_REPLIES.len();
+const PHASE_CODES: usize = DRAINING_CODE + UNIT_REPLIES.len() + 1;
 
 #[test]
 fn a_walk_of_every_state_finds_a_passing_request_a_bounded_peak_and_no_refused_honest_body() {
-    let reply = UNIT_LARGEST_REPLY;
+    let excess = (UNIT_LARGEST_REPLY - UNIT_CHUNK) * MODEL_DEPTH;
+    let largest_bound = UNIT_BOUNDS[UNIT_BOUNDS.len() - 1];
+    let mut stuck_without_alone_arm = 0;
+    let mut peaks_past_without_reservation = 0;
     let mut whole_counter_stuck = 0;
     let mut refusals_without_floor = 0;
-    let mut peaks_past_without_budget = 0;
-    let mut stuck_without_first_job = 0;
     for cap in 2..=28 {
         for has_share in [false, true] {
             for has_paused_heads in [false, true] {
-                let scaled = if has_share { cap / 4 } else { cap };
-                let walk = RequestWalk {
-                    rules: MemoryRules::new(cap, scaled, UNIT_FLOOR),
-                    bodies: &UNIT_BODIES,
-                    has_paused_heads,
-                    gate: gate_passes,
-                    budget: admits_router_job,
-                };
-                let row = format!(
-                    "cap {cap} share {has_share} heads through the pause {has_paused_heads}"
-                );
-                let report = walk.run();
-                assert_eq!(report.stuck_states, 0, "{row}");
-                assert_eq!(report.honest_refusals, 0, "{row}");
-                // A head that arrives while a handler runs, after its re-check, stops at the cap
-                let paused_heads = if has_paused_heads { UNIT_HEAD } else { 0 };
-                let jobs_alone = RequestWalk {
-                    bodies: &[0],
-                    ..walk
-                };
-                let peak = jobs_alone.run().peak_under_half;
-                assert!(peak <= cap + reply + paused_heads, "{row} {peak}");
-                // Below two of the largest replies one body passes half of the cap, the known item from 17 to 32 MiB
-                if cap >= 2 * reply {
-                    assert!(
-                        report.peak <= cap + walk.rules.waiting_bound,
-                        "{row} {report:?}"
+                for first_bucket in [0, 1] {
+                    let scaled = if has_share { cap / 4 } else { cap };
+                    let walk = RequestWalk {
+                        rules: MemoryRules::new(cap, scaled, UNIT_FLOOR),
+                        bodies: &UNIT_BODIES,
+                        has_paused_heads,
+                        first_bucket,
+                        is_reserving: true,
+                        pass: job_passes,
+                    };
+                    let row = format!(
+                        "cap {cap} share {has_share} heads through the pause {has_paused_heads} first bound {}",
+                        UNIT_BOUNDS[usize::from(first_bucket)]
                     );
-                }
-                let without_budget = RequestWalk {
-                    budget: |_, _, _, _| true,
-                    ..jobs_alone
-                };
-                if without_budget.run().peak_under_half > cap + reply + paused_heads {
-                    peaks_past_without_budget += 1;
-                }
-                let without_first_job = RequestWalk {
-                    budget: |used, jobs, reply, cap| used + (jobs + 1) * reply <= cap,
-                    ..jobs_alone
-                };
-                stuck_without_first_job += without_first_job.run().stuck_states;
-                if whole_counter_stuck == 0 {
-                    let whole_counter = RequestWalk {
-                        gate: |used, _, cap| used < cap,
+                    let report = walk.run();
+                    assert_eq!(report.stuck_states, 0, "{row}");
+                    assert_eq!(report.honest_refusals, 0, "{row}");
+                    let paused_heads = if has_paused_heads { UNIT_HEAD } else { 0 };
+                    let alone = if largest_bound >= cap / 2 {
+                        largest_bound
+                    } else {
+                        0
+                    };
+                    let jobs_alone = RequestWalk {
+                        bodies: &[0],
                         ..walk
                     };
-                    whole_counter_stuck = whole_counter.run().stuck_states;
-                }
-                if refusals_without_floor == 0 {
-                    let without_floor = RequestWalk {
-                        rules: MemoryRules::new(cap, scaled, 0),
-                        ..walk
-                    };
-                    refusals_without_floor = without_floor.run().honest_refusals;
+                    let peak = jobs_alone.run().peak_under_half;
+                    assert!(peak <= cap + paused_heads + excess + alone, "{row} {peak}");
+                    if cap >= 2 * largest_bound {
+                        let transitions = if first_bucket == 0 { excess } else { 0 };
+                        let ceiling = cap + walk.rules.waiting_bound + transitions;
+                        assert!(report.peak <= ceiling, "{row} {report:?}");
+                        if first_bucket == 1 && peaks_past_without_reservation == 0 {
+                            let without_reservation = RequestWalk {
+                                is_reserving: false,
+                                ..walk
+                            };
+                            if without_reservation.run().peak > ceiling {
+                                peaks_past_without_reservation += 1;
+                            }
+                        }
+                    }
+                    if stuck_without_alone_arm == 0 {
+                        let without_alone_arm = RequestWalk {
+                            pass: |used, waiting, cap, bound, _| {
+                                gate_passes(used, waiting, cap)
+                                    && gate_passes(used + bound, waiting, cap)
+                            },
+                            ..walk
+                        };
+                        stuck_without_alone_arm = without_alone_arm.run().stuck_states;
+                    }
+                    if whole_counter_stuck == 0 {
+                        let whole_counter = RequestWalk {
+                            pass: |used, _, cap, bound, is_idle| {
+                                used < cap && (used + bound < cap || (bound >= cap / 2 && is_idle))
+                            },
+                            ..walk
+                        };
+                        whole_counter_stuck = whole_counter.run().stuck_states;
+                    }
+                    if refusals_without_floor == 0 {
+                        let without_floor = RequestWalk {
+                            rules: MemoryRules::new(cap, scaled, 0),
+                            ..walk
+                        };
+                        refusals_without_floor = without_floor.run().honest_refusals;
+                    }
                 }
             }
         }
     }
     assert!(
-        peaks_past_without_budget > 0,
-        "jobs admitted without the budget pile one reply for each router thread over the cap"
+        peaks_past_without_reservation > 0,
+        "jobs that do not reserve pile their replies over the cap"
     );
     assert!(
-        stuck_without_first_job > 0,
-        "a budget that refuses the first job holds its waiting requests under one reply of memory"
+        stuck_without_alone_arm > 0,
+        "a pass that refuses a bound of half the cap alone holds its waiting requests"
     );
     assert!(
         whole_counter_stuck > 0,
@@ -205,42 +229,116 @@ fn a_release_that_opens_a_gate_over_the_cap_wakes_both_cores_and_one_under_the_s
 }
 
 #[test]
-fn a_waiter_at_the_router_gate_wakes_when_a_job_ends_or_memory_frees_under_the_cap_of_jobs_and_of_memory()
+fn a_waiter_at_the_router_gate_wakes_when_a_job_frees_its_reservation_or_memory_frees_under_the_cap()
  {
     let (mut polls, shared) = build_shared_with_polls(ServerLimits {
-        max_memory_bytes: 256 << 20,
+        max_memory_bytes: 64 << 20,
         ..ServerLimits::default()
     });
-    let reply = MAX_SQE_RECV_LEN as usize;
-    let mut peer = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
-    peer.sync_memory(reply, 0);
-    let mut jobs: Vec<_> = (0..15)
-        .map(|_| shared.try_acquire_router_job(None).unwrap())
+    let bound = MAX_SQE_RECV_LEN as usize;
+    let mut jobs: Vec<_> = (0..2)
+        .map(|_| shared.try_acquire_router_job(None, bound).unwrap())
         .collect();
-    assert!(shared.try_acquire_router_job(None).is_none());
+    assert_eq!(shared.router_reserved_bytes(), shared.rules().cap / 2);
+    assert!(shared.try_acquire_router_job(None, bound).is_none());
     for poll in &mut polls {
         has_woken(poll);
     }
+    let mut other = shared.admit_tcp(IpKey::V4(2), Instant::now()).unwrap();
+    other.sync_memory(4096, 0);
+    other.sync_memory(0, 0);
+    assert!(
+        polls.iter_mut().all(|poll| !has_woken(poll)),
+        "memory that frees beside the reservations at half of the cap"
+    );
     jobs.pop();
     assert!(polls.iter_mut().all(has_woken), "a job that ends");
 
-    jobs.push(shared.try_acquire_router_job(None).unwrap());
-    assert!(shared.try_acquire_router_job(None).is_none());
+    let mut peer = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
+    peer.sync_memory(2 * bound, 0);
+    assert!(shared.try_acquire_router_job(None, bound).is_none());
     peer.sync_memory(0, 0);
     assert!(polls.iter_mut().all(has_woken), "memory that frees");
 }
 
 #[test]
-fn a_job_at_the_cap_of_its_ip_wakes_the_workers_when_its_ip_frees_a_slot_and_a_release_of_memory_wakes_none()
+fn a_router_job_that_the_server_refuses_does_not_move_a_counter_or_wake_a_thread_beside_a_waiter_of_an_ip()
  {
     let (mut polls, shared) = build_shared_with_polls(ServerLimits::default());
     let now = Instant::now();
-    let busy = shared.admit_tcp(IpKey::V4(1), now).unwrap();
-    let mut other = shared.admit_tcp(IpKey::V4(2), now).unwrap();
-    let held = shared.try_acquire_router_job(busy.ip_counters()).unwrap();
-    assert!(shared.try_acquire_router_job(busy.ip_counters()).is_none());
-    other.sync_memory(4096, 0);
-    other.sync_memory(0, 0);
+    let depth = build_test_sizing(&ServerLimits::default()).max_router_jobs;
+    let peers: Vec<_> = (0..=depth as u32 + 1)
+        .map(|host| shared.admit_tcp(IpKey::V4(host), now).unwrap())
+        .collect();
+    let (fresh, others) = peers.split_last().unwrap();
+    let take = |peer: &PeerGuard| {
+        (shared.router_jobs() < depth)
+            .then(|| shared.try_acquire_router_job(peer.ip_counters(), STATIC_CHUNK_SIZE))
+            .flatten()
+    };
+    let mut held: Vec<_> = std::iter::from_fn(|| take(&others[0])).collect();
+    assert!(
+        shared.router_jobs() < depth,
+        "the IP refuses before the server"
+    );
+    for peer in &others[1..] {
+        held.extend(std::iter::from_fn(|| take(peer)));
+    }
+    assert_eq!(shared.router_jobs(), depth);
+    for poll in &mut polls {
+        has_woken(poll);
+    }
+    let before = shared.collect_counters();
+    let refused = shared.try_acquire_router_job(fresh.ip_counters(), STATIC_CHUNK_SIZE);
+    assert!(refused.is_none());
+    assert_eq!(shared.collect_counters(), before);
+    assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
+    drop(held);
+}
+
+#[test]
+fn a_reply_moves_out_of_the_reservation_of_its_slot_and_only_its_excess_is_charged() {
+    let shared = build_shared(64 << 20);
+    let now = Instant::now();
+    let small_peer = shared.admit_tcp(IpKey::V4(1), now).unwrap();
+    let large_peer = shared.admit_tcp(IpKey::V4(2), now).unwrap();
+    let start = shared.collect_counters();
+    let read = |peer: &PeerGuard| {
+        let ip = peer.ip_counters().unwrap().memory();
+        (shared.memory_used(), ip)
+    };
+
+    let mut small = shared
+        .try_acquire_router_job(small_peer.ip_counters(), STATIC_CHUNK_SIZE)
+        .unwrap();
+    let reserved = read(&small_peer);
+    let small_reply = small.take_reply(1000);
+    assert_eq!(read(&small_peer), reserved);
+
+    let mut large = shared
+        .try_acquire_router_job(large_peer.ip_counters(), STATIC_CHUNK_SIZE)
+        .unwrap();
+    let (used, ip_used) = read(&large_peer);
+    let large_reply = large.take_reply(1 << 20);
+    let excess = (1 << 20) - STATIC_CHUNK_SIZE;
+    assert_eq!(read(&large_peer), (used + excess, ip_used + excess));
+
+    drop((small_reply, small, large_reply, large));
+    assert_eq!(shared.collect_counters(), start);
+}
+
+#[test]
+fn a_job_at_the_cap_of_its_ip_wakes_the_workers_when_its_ip_frees_a_slot() {
+    let (mut polls, shared) = build_shared_with_polls(ServerLimits::default());
+    let busy = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
+    let held = shared
+        .try_acquire_router_job(busy.ip_counters(), STATIC_CHUNK_SIZE)
+        .unwrap();
+    assert!(
+        shared
+            .try_acquire_router_job(busy.ip_counters(), STATIC_CHUNK_SIZE)
+            .is_none()
+    );
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
     drop(held);
     assert!(polls.iter_mut().all(has_woken));
@@ -267,7 +365,7 @@ fn a_body_fits_the_global_cap_exactly_and_the_share_of_its_ip_by_one_body_at_mos
 
     // The upload of an IP that fills its share passes its gate on the bytes it brought
     assert!(shared.passes_memory_gates(peer.ip_counters()));
-    let slot = shared.try_acquire_router_job(peer.ip_counters());
+    let slot = shared.try_acquire_router_job(peer.ip_counters(), STATIC_CHUNK_SIZE);
     assert!(slot.is_some());
     drop((chunks, upload, second, slot));
     assert_eq!(
@@ -711,53 +809,93 @@ struct WalkReport {
 enum Phase {
     Absent,
     Waiting(u8),
-    Passed(u8),
-    Running(u8),
-    Charged { body: u8, reply: u8 },
+    Passed { body: u8, bucket: u8 },
+    Running { body: u8, bucket: u8 },
+    Replied { body: u8, bucket: u8, reply: u8 },
     Draining(u8),
     Done,
 }
 
 impl Phase {
     fn code(self) -> usize {
-        let replies = UNIT_REPLIES.len();
+        let job =
+            |body: u8, bucket: u8| usize::from(body) * UNIT_BOUNDS.len() + usize::from(bucket);
         match self {
             Self::Absent => 0,
             Self::Waiting(body) => 1 + usize::from(body),
-            Self::Passed(body) => 4 + usize::from(body),
-            Self::Running(body) => 7 + usize::from(body),
-            Self::Charged { body, reply } => 10 + replies * usize::from(body) + usize::from(reply),
-            Self::Draining(reply) => 19 + usize::from(reply),
-            Self::Done => 22,
+            Self::Passed { body, bucket } => PASSED_CODE + job(body, bucket),
+            Self::Running { body, bucket } => RUNNING_CODE + job(body, bucket),
+            Self::Replied {
+                body,
+                bucket,
+                reply,
+            } => REPLIED_CODE + job(body, bucket) * UNIT_REPLIES.len() + usize::from(reply),
+            Self::Draining(reply) => DRAINING_CODE + usize::from(reply),
+            Self::Done => PHASE_CODES - 1,
+        }
+    }
+
+    fn job_bucket(self) -> Option<u8> {
+        match self {
+            Self::Passed { bucket, .. }
+            | Self::Running { bucket, .. }
+            | Self::Replied { bucket, .. } => Some(bucket),
+            _ => None,
         }
     }
 }
 
-/// A small model of requests to routes over the two rules and the budget of router jobs, a head of one unit, the
-/// bodies and replies above, and two IPs that the requests take in turn. A router thread runs the re-check, the charge
-/// of the reply and the drop of the request as three events, so the jobs of several threads interleave.
+#[derive(Copy, Clone)]
+struct WalkState {
+    phases: [Phase; MODEL_REQUESTS],
+    bucket: u8,
+}
+
+impl WalkState {
+    fn calculate_index_in_ip_order(&self) -> usize {
+        let mut codes = self.phases.map(Phase::code);
+        for ip in 0..MODEL_IPS {
+            if codes[ip] > codes[ip + MODEL_IPS] {
+                codes.swap(ip, ip + MODEL_IPS);
+            }
+        }
+        let phases = codes
+            .iter()
+            .fold(0, |index, code| index * PHASE_CODES + code);
+        phases * UNIT_BOUNDS.len() + usize::from(self.bucket)
+    }
+}
+
+/// A small model of requests to one route over the two rules and the pass of a job, a head of one unit, the bodies
+/// and replies above, and two IPs that the requests take in turn. A job reserves the bound of the route when it
+/// passes, and a router thread takes the reply out of the slot and drops the request with the slot as two events, so
+/// the jobs of several threads interleave. A reply past the reservation raises the bound to its bucket.
 #[rustfmt::skip]
 #[derive(Copy, Clone)]
 struct RequestWalk {
     rules            : MemoryRules,
     bodies           : &'static [usize],
     has_paused_heads : bool,
-    gate             : fn(usize, usize, usize) -> bool,
-    budget           : fn(usize, usize, usize, usize) -> bool,
+    first_bucket     : u8,
+    is_reserving     : bool,
+    pass             : fn(usize, usize, usize, usize, bool) -> bool,
 }
 
 impl RequestWalk {
     fn run(&self) -> WalkReport {
         let mut report = WalkReport::default();
-        let first = [Phase::Absent; MODEL_REQUESTS];
-        let mut seen = vec![false; 1 << (PHASE_BITS * MODEL_REQUESTS)];
-        seen[encode_state(&first, Phase::code)] = true;
+        let first = WalkState {
+            phases: [Phase::Absent; MODEL_REQUESTS],
+            bucket: self.first_bucket,
+        };
+        let mut seen = vec![false; PHASE_CODES.pow(MODEL_REQUESTS as u32) * UNIT_BOUNDS.len()];
+        seen[first.calculate_index_in_ip_order()] = true;
         let mut stack = vec![first];
         while let Some(state) = stack.pop() {
-            let counters = ModelCounters::count(&state, self.bodies);
+            let counters = self.count(&state.phases);
             self.check(&state, &counters, &mut report);
             for next in self.find_successors(&state, &counters, &mut report) {
-                let index = encode_state(&next, Phase::code);
+                let index = next.calculate_index_in_ip_order();
                 if !seen[index] {
                     seen[index] = true;
                     stack.push(next);
@@ -767,41 +905,49 @@ impl RequestWalk {
         report
     }
 
-    fn passes(&self, counters: &ModelCounters, ip: usize, extra: usize) -> bool {
-        (self.gate)(counters.used, counters.waiting + extra, self.rules.cap)
-            && (self.gate)(
+    fn calculate_reservation(&self, bucket: u8) -> usize {
+        if self.is_reserving {
+            UNIT_BOUNDS[usize::from(bucket)]
+        } else {
+            0
+        }
+    }
+
+    fn admits_job(&self, counters: &ModelCounters, ip: usize, bucket: u8) -> bool {
+        let bound = self.calculate_reservation(bucket);
+        let rules = self.rules;
+        counters.jobs < MODEL_DEPTH
+            && fits_router_reserved(counters.reserved, bound, rules.cap)
+            && (self.pass)(
+                counters.used,
+                counters.waiting,
+                rules.cap,
+                bound,
+                counters.reserved == 0,
+            )
+            && (self.pass)(
                 counters.ip_used[ip],
-                counters.ip_waiting[ip] + extra,
-                self.rules.ip_cap,
+                counters.ip_waiting[ip],
+                rules.ip_cap,
+                bound,
+                counters.ip_jobs[ip] == 0,
             )
     }
 
-    fn admits_job(&self, counters: &ModelCounters) -> bool {
-        (self.budget)(
-            counters.used,
-            counters.jobs,
-            UNIT_LARGEST_REPLY,
-            self.rules.cap,
-        )
-    }
-
-    fn check(&self, state: &[Phase], counters: &ModelCounters, report: &mut WalkReport) {
-        let is_past_empty = state.iter().all(|phase| {
-            !matches!(
-                phase,
-                Phase::Passed(_) | Phase::Running(_) | Phase::Charged { .. } | Phase::Draining(_)
-            )
-        });
+    fn check(&self, state: &WalkState, counters: &ModelCounters, report: &mut WalkReport) {
+        let is_past_empty = state
+            .phases
+            .iter()
+            .all(|phase| phase.job_bucket().is_none() && !matches!(phase, Phase::Draining(_)));
         let mut waiting = state
+            .phases
             .iter()
             .enumerate()
             .filter(|(_, phase)| matches!(phase, Phase::Waiting(_)))
             .peekable();
         if is_past_empty
             && waiting.peek().is_some()
-            && !waiting.any(|(index, _)| {
-                self.passes(counters, index % MODEL_IPS, 0) && self.admits_job(counters)
-            })
+            && !waiting.any(|(index, _)| self.admits_job(counters, index % MODEL_IPS, state.bucket))
         {
             report.stuck_states += 1;
         }
@@ -813,17 +959,18 @@ impl RequestWalk {
 
     fn find_successors(
         &self,
-        state: &[Phase; MODEL_REQUESTS],
+        state: &WalkState,
         counters: &ModelCounters,
         report: &mut WalkReport,
-    ) -> Vec<[Phase; MODEL_REQUESTS]> {
+    ) -> Vec<WalkState> {
         let mut next = Vec::new();
-        let mut moved = |index: usize, phase: Phase| {
+        let mut moved = |index: usize, phase: Phase, bucket: u8| {
             let mut changed = *state;
-            changed[index] = phase;
+            changed.phases[index] = phase;
+            changed.bucket = bucket;
             next.push(changed);
         };
-        for (index, &phase) in state.iter().enumerate() {
+        for (index, &phase) in state.phases.iter().enumerate() {
             let ip = index % MODEL_IPS;
             match phase {
                 Phase::Absent => {
@@ -840,43 +987,91 @@ impl RequestWalk {
                             body,
                         );
                         if fits {
-                            moved(index, Phase::Waiting(body_index as u8));
+                            moved(index, Phase::Waiting(body_index as u8), state.bucket);
                         } else {
                             if counters.used == 0 && UNIT_HEAD + body <= self.rules.cap {
                                 report.honest_refusals += 1;
                             }
-                            moved(index, Phase::Done);
+                            moved(index, Phase::Done, state.bucket);
                         }
                     }
                 }
-                Phase::Waiting(body_index) => {
-                    if self.passes(counters, ip, 0) && self.admits_job(counters) {
-                        moved(index, Phase::Passed(body_index));
+                Phase::Waiting(body) => {
+                    if self.admits_job(counters, ip, state.bucket) {
+                        let bucket = state.bucket;
+                        moved(index, Phase::Passed { body, bucket }, bucket);
                     }
-                    moved(index, Phase::Done);
+                    moved(index, Phase::Done, state.bucket);
                 }
-                Phase::Passed(body_index) => {
-                    if counters.running == MODEL_ROUTER_THREADS {
-                        continue;
-                    }
-                    let size = UNIT_HEAD + self.bodies[usize::from(body_index)];
-                    if self.passes(counters, ip, size) {
-                        moved(index, Phase::Running(body_index));
-                    } else {
-                        moved(index, Phase::Done);
+                Phase::Passed { body, bucket } => {
+                    if counters.running < MODEL_ROUTER_THREADS {
+                        moved(index, Phase::Running { body, bucket }, state.bucket);
                     }
                 }
-                Phase::Running(body) => {
-                    for reply in 0..UNIT_REPLIES.len() as u8 {
-                        moved(index, Phase::Charged { body, reply });
+                Phase::Running { body, bucket } => {
+                    for (reply, &len) in UNIT_REPLIES.iter().enumerate() {
+                        let route = if len > UNIT_BOUNDS[usize::from(bucket)] {
+                            state.bucket.max(find_bucket(len))
+                        } else {
+                            state.bucket
+                        };
+                        let reply = reply as u8;
+                        moved(
+                            index,
+                            Phase::Replied {
+                                body,
+                                bucket,
+                                reply,
+                            },
+                            route,
+                        );
                     }
                 }
-                Phase::Charged { reply, .. } => moved(index, Phase::Draining(reply)),
-                Phase::Draining(_) => moved(index, Phase::Done),
+                Phase::Replied { reply, .. } => moved(index, Phase::Draining(reply), state.bucket),
+                Phase::Draining(_) => moved(index, Phase::Done, state.bucket),
                 Phase::Done => {}
             }
         }
         next
+    }
+
+    fn count(&self, phases: &[Phase]) -> ModelCounters {
+        let mut counters = ModelCounters::default();
+        for (index, &phase) in phases.iter().enumerate() {
+            let ip = index % MODEL_IPS;
+            let request = |body: u8| UNIT_HEAD + self.bodies[usize::from(body)];
+            let (used, waiting) = match phase {
+                Phase::Waiting(body) => (request(body), request(body)),
+                Phase::Passed { body, bucket } | Phase::Running { body, bucket } => {
+                    (request(body) + self.calculate_reservation(bucket), 0)
+                }
+                Phase::Replied {
+                    body,
+                    bucket,
+                    reply,
+                } => {
+                    let reply = UNIT_REPLIES[usize::from(reply)];
+                    (
+                        request(body) + self.calculate_reservation(bucket).max(reply),
+                        0,
+                    )
+                }
+                Phase::Draining(reply) => (UNIT_REPLIES[usize::from(reply)], 0),
+                Phase::Absent | Phase::Done => (0, 0),
+            };
+            let is_running = matches!(phase, Phase::Running { .. } | Phase::Replied { .. });
+            counters.used += used;
+            counters.waiting += waiting;
+            counters.ip_used[ip] += used;
+            counters.ip_waiting[ip] += waiting;
+            counters.running += usize::from(is_running);
+            if let Some(bucket) = phase.job_bucket() {
+                counters.jobs += 1;
+                counters.ip_jobs[ip] += 1;
+                counters.reserved += self.calculate_reservation(bucket);
+            }
+        }
+        counters
     }
 }
 
@@ -888,35 +1083,9 @@ struct ModelCounters {
     ip_used    : [usize; MODEL_IPS],
     ip_waiting : [usize; MODEL_IPS],
     jobs       : usize,
+    ip_jobs    : [usize; MODEL_IPS],
+    reserved   : usize,
     running    : usize,
-}
-
-impl ModelCounters {
-    fn count(state: &[Phase], bodies: &[usize]) -> Self {
-        let mut counters = Self::default();
-        for (index, phase) in state.iter().enumerate() {
-            let ip = index % MODEL_IPS;
-            let request = |body: u8| UNIT_HEAD + bodies[usize::from(body)];
-            let (used, waiting) = match *phase {
-                Phase::Waiting(body) => (request(body), request(body)),
-                Phase::Passed(body) | Phase::Running(body) => (request(body), 0),
-                Phase::Charged { body, reply } => {
-                    (request(body) + UNIT_REPLIES[usize::from(reply)], 0)
-                }
-                Phase::Draining(reply) => (UNIT_REPLIES[usize::from(reply)], 0),
-                Phase::Absent | Phase::Done => (0, 0),
-            };
-            let is_running = matches!(phase, Phase::Running(_) | Phase::Charged { .. });
-            let is_job = is_running || matches!(phase, Phase::Passed(_));
-            counters.used += used;
-            counters.waiting += waiting;
-            counters.ip_used[ip] += used;
-            counters.ip_waiting[ip] += waiting;
-            counters.jobs += usize::from(is_job);
-            counters.running += usize::from(is_running);
-        }
-        counters
-    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1293,6 +1462,13 @@ fn encode_state<P: Copy>(state: &[P], code: fn(P) -> usize) -> usize {
     state
         .iter()
         .fold(0, |index, &phase| (index << PHASE_BITS) | code(phase))
+}
+
+fn find_bucket(len: usize) -> u8 {
+    UNIT_BOUNDS
+        .iter()
+        .position(|&bound| bound >= len)
+        .unwrap_or(UNIT_BOUNDS.len() - 1) as u8
 }
 
 fn build_shared(max_memory_bytes: usize) -> Arc<SharedLimits> {

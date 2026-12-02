@@ -169,9 +169,13 @@ impl PeerGates {
                 .shared
                 .try_acquire_file(guard.ip_counters())
                 .map(GatePass::File),
-            Gate::Start => jobs
-                .shared
-                .try_acquire_router_job(guard.ip_counters())
+            Gate::Start => exchanges
+                .get(&stream_id)
+                .and_then(Exchange::start_reply_bound)
+                .and_then(|bound| {
+                    jobs.shared
+                        .try_acquire_router_job(guard.ip_counters(), bound)
+                })
                 .map(GatePass::Job),
             Gate::Upstream => {
                 let is_stream = exchanges
@@ -221,7 +225,11 @@ impl PeerGates {
         let Some(exchange) = exchanges.get_mut(&stream_id) else {
             return;
         };
-        if let Some(slot) = jobs.shared.try_acquire_router_job(guard.ip_counters()) {
+        let bound = start.route.reply_bound();
+        if let Some(slot) = jobs
+            .shared
+            .try_acquire_router_job(guard.ip_counters(), bound)
+        {
             let (job, lease) = start.into_job(target, slot, peer_ip);
             exchange.body_flow = BodyFlow::InRouter(lease, None);
             jobs.pending.push_back(Job::Router(job));

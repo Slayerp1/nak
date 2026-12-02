@@ -142,6 +142,16 @@ pub(crate) enum CallOp {
     Stream,
 }
 
+impl CallOp {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Query => "QUERY",
+            Self::Action => "ACTION",
+            Self::Stream => "STREAM",
+        }
+    }
+}
+
 #[rustfmt::skip]
 pub(crate) struct RequestHead {
     pub(crate) slug         : Box<str>,

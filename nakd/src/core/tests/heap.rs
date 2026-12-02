@@ -177,19 +177,22 @@ enum Leave {
 
 struct HeapMeter {
     baseline: isize,
+    counted: isize,
 }
 
 impl HeapMeter {
-    fn start() -> Self {
+    fn start(harness: &Harness) -> Self {
         Self {
             baseline: read_live_bytes(),
+            counted: harness.core.shared().memory_used() as isize,
         }
     }
 
     /// Drops the clients first, so the part that the row reads is what the server holds.
     fn read_uncounted<C>(&self, harness: &Harness, clients: C) -> isize {
         drop(clients);
-        read_live_bytes() - self.baseline - harness.core.shared().memory_used() as isize
+        let counted = harness.core.shared().memory_used() as isize - self.counted;
+        read_live_bytes() - self.baseline - counted
     }
 }
 
@@ -366,7 +369,7 @@ fn run_static_file(transport: Transport, size: usize, stop: Stop) -> Option<isiz
     match transport {
         Transport::Quic => {
             let mut client = harness.connect_quic(build_quic_config());
-            let meter = HeapMeter::start();
+            let meter = HeapMeter::start(&harness);
             let stream = client.write(&request, true);
             harness.pump_quic(&mut client);
             if stop == Stop::At(0) {
@@ -378,7 +381,7 @@ fn run_static_file(transport: Transport, size: usize, stop: Stop) -> Option<isiz
             let Link::Tcp(mut client, _) = Link::connect(&mut harness, Transport::Tcp) else {
                 unreachable!("a TCP link");
             };
-            let meter = HeapMeter::start();
+            let meter = HeapMeter::start(&harness);
             let stream = open_tcp(&mut client, request, MUX_FILE_INITIAL_CREDIT);
             take_tcp_discarding(&mut harness, &mut client, stream);
             if stop == Stop::At(0) {
@@ -398,7 +401,7 @@ fn run_upload(transport: Transport, size: usize, stop: Stop) -> Option<isize> {
     let request = build_upload(WIRE_OP_ACTION, b"/sink", &vec![5u8; size]);
     harness.hold_jobs = true;
     let mut link = Link::connect(&mut harness, transport);
-    let meter = HeapMeter::start();
+    let meter = HeapMeter::start(&harness);
     let stream = link.send(&mut harness, &request);
     assert_eq!(harness.core.jobs.pending.len(), 1);
     if stop == Stop::At(0) {
@@ -418,7 +421,7 @@ fn run_reply(transport: Transport, size: usize, stop: Stop) -> Option<isize> {
     match transport {
         Transport::Quic => {
             let mut client = harness.connect_quic(build_quic_config());
-            let meter = HeapMeter::start();
+            let meter = HeapMeter::start(&harness);
             let stream = client.write(&request, true);
             let target = (RESPONSE_SIZE + size).saturating_sub(1 + QUIC_WINDOW);
             read_quic_up_to(&mut harness, &mut client, stream, target);
@@ -431,7 +434,7 @@ fn run_reply(transport: Transport, size: usize, stop: Stop) -> Option<isize> {
             let Link::Tcp(mut client, _) = Link::connect(&mut harness, Transport::Tcp) else {
                 unreachable!("a TCP link");
             };
-            let meter = HeapMeter::start();
+            let meter = HeapMeter::start(&harness);
             let stream = open_tcp(&mut client, request, size as u32 - 1);
             take_tcp_discarding(&mut harness, &mut client, stream);
             if stop == Stop::At(0) {
@@ -452,7 +455,7 @@ fn run_stream_chunk(transport: Transport, size: usize, stop: Stop) -> Option<isi
     match transport {
         Transport::Quic => {
             let mut client = harness.connect_quic(build_quic_config());
-            let meter = HeapMeter::start();
+            let meter = HeapMeter::start(&harness);
             let stream = client.write(&request, true);
             harness.pump_quic(&mut client);
             let writer = hub.lock().unwrap().pop().unwrap();
@@ -470,7 +473,7 @@ fn run_stream_chunk(transport: Transport, size: usize, stop: Stop) -> Option<isi
             let Link::Tcp(mut client, _) = Link::connect(&mut harness, Transport::Tcp) else {
                 unreachable!("a TCP link");
             };
-            let meter = HeapMeter::start();
+            let meter = HeapMeter::start(&harness);
             let stream = open_tcp(&mut client, request, size as u32 - 1);
             take_tcp_discarding(&mut harness, &mut client, stream);
             let writer = hub.lock().unwrap().pop().unwrap();
@@ -494,7 +497,7 @@ fn run_stream_burst(transport: Transport, push_len: usize, stop: Stop) -> Option
     let (hub, mut harness) = build_hub();
     let request = build_request(WIRE_OP_STREAM, b"", b"/room", b"", 0);
     let mut link = Link::connect(&mut harness, transport);
-    let meter = HeapMeter::start();
+    let meter = HeapMeter::start(&harness);
     let stream = match &mut link {
         Link::Quic(client) => {
             let stream = client.write(&request, true);
@@ -534,7 +537,7 @@ fn run_read_gate(transport: Transport, size: usize, stop: Stop) -> Option<isize>
     harness.dir.write("big.bin", &vec![0x42u8; size]);
     let request = build_request(WIRE_OP_QUERY, b"", b"/big.bin", b"", 0);
     let mut link = Link::connect(&mut harness, transport);
-    let meter = HeapMeter::start();
+    let meter = HeapMeter::start(&harness);
     harness.hold_jobs = true;
     let stream = link.send(&mut harness, &request);
     let Some(Job::Disk(open)) = harness.core.poll_job() else {
@@ -577,7 +580,7 @@ fn run_open_gate(transport: Transport, route_len: usize, stop: Stop) -> Option<i
     let mut link = Link::connect(&mut harness, transport);
     let slots: Vec<OpenFileGuard> =
         std::iter::from_fn(|| harness.core.shared().try_acquire_file(None)).collect();
-    let meter = HeapMeter::start();
+    let meter = HeapMeter::start(&harness);
     let stream = link.send(&mut harness, &request);
     assert!(harness.core.jobs.pending.is_empty());
     if stop == Stop::At(0) {
@@ -596,9 +599,14 @@ fn run_start_gate(transport: Transport, size: usize, stop: Stop) -> Option<isize
     let mut harness = Harness::with_router(ServerLimits::default(), router);
     let request = build_upload(WIRE_OP_ACTION, b"/sink", &vec![5u8; size]);
     let mut link = Link::connect(&mut harness, transport);
-    let slots: Vec<RouterJobSlot> =
-        std::iter::from_fn(|| harness.core.shared().try_acquire_router_job(None)).collect();
-    let meter = HeapMeter::start();
+    let slots: Vec<RouterJobSlot> = std::iter::from_fn(|| {
+        harness
+            .core
+            .shared()
+            .try_acquire_router_job(None, STATIC_CHUNK_SIZE)
+    })
+    .collect();
+    let meter = HeapMeter::start(&harness);
     let stream = link.send(&mut harness, &request);
     assert!(harness.core.jobs.pending.is_empty());
     if stop == Stop::At(0) {
@@ -627,7 +635,7 @@ fn run_socket_gate(transport: Transport, size: usize, stop: Stop) -> Option<isiz
         }
     })
     .collect();
-    let meter = HeapMeter::start();
+    let meter = HeapMeter::start(&harness);
     let stream = link.send(&mut harness, &request);
     assert!(harness.core.jobs.upstreams.conns.is_empty());
     if stop == Stop::At(0) {
@@ -653,7 +661,7 @@ fn run_upstream_answer(transport: Transport, size: usize, stop: Stop) -> Option<
     let request = build_upload(WIRE_OP_ACTION, b"/feed", &vec![5u8; size]);
     let reply = build_unary_ok(&vec![9u8; size]);
     let mut link = Link::connect(&mut harness, transport);
-    let meter = HeapMeter::start();
+    let meter = HeapMeter::start(&harness);
     let stream = link.send(&mut harness, &request);
     if stop == Stop::At(0) {
         link.settle(&mut harness);
@@ -710,7 +718,7 @@ fn run_upstream_leave(
     let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
     let request = build_upload(WIRE_OP_ACTION, b"/feed", &vec![5u8; size]);
     let mut link = Link::connect(&mut harness, transport);
-    let meter = HeapMeter::start();
+    let meter = HeapMeter::start(&harness);
     let stream = link.send(&mut harness, &request);
     let id = harness.dial_upstream();
     harness
@@ -741,7 +749,7 @@ fn run_reply_leave(transport: Transport, leave: Leave, size: usize, stop: Stop) 
     let mut harness = Harness::with_router(ServerLimits::default(), router);
     let request = build_request(WIRE_OP_QUERY, b"", b"/reply", b"", 0);
     let mut link = Link::connect(&mut harness, transport);
-    let meter = HeapMeter::start();
+    let meter = HeapMeter::start(&harness);
     let stream = link.send(&mut harness, &request);
     let addr = link.leave(&mut harness, stream, leave);
     if stop == Stop::At(0) {
@@ -763,7 +771,7 @@ fn run_closed_peer(size: usize, stop: Stop) -> Option<isize> {
     let request = build_request(WIRE_OP_QUERY, b"", b"/chunks.bin", b"", 0);
     let mut client = harness.connect_quic(build_quic_config());
     let addr = client.addr;
-    let meter = HeapMeter::start();
+    let meter = HeapMeter::start(&harness);
     client.write(&request, true);
     send_client_flight(&mut harness.core, &mut client, harness.now);
     harness.drain_jobs();
@@ -793,22 +801,27 @@ fn measure_connection(transport: Transport) -> ConnectionCost {
     let router = Router::new().query("/wait", |_| Ok(RouteReply::text("ok")));
     let mut harness = Harness::with_router(ServerLimits::default(), router);
     let request = build_request(WIRE_OP_QUERY, b"", b"/wait", b"", 0);
-    let slots: Vec<RouterJobSlot> =
-        std::iter::from_fn(|| harness.core.shared().try_acquire_router_job(None)).collect();
+    let slots: Vec<RouterJobSlot> = std::iter::from_fn(|| {
+        harness
+            .core
+            .shared()
+            .try_acquire_router_job(None, STATIC_CHUNK_SIZE)
+    })
+    .collect();
     let connect_cold = |harness: &mut Harness| match transport {
         Transport::Quic => Link::Quic(harness.connect_quic(build_quic_config())),
         Transport::Tcp => Link::Tcp(harness.connect_tcp(), Vec::new()),
     };
     drop(Link::connect(&mut harness, transport));
-    let meter = HeapMeter::start();
+    let meter = HeapMeter::start(&harness);
     let link = connect_cold(&mut harness);
     let cold = meter.read_uncounted(&harness, link);
-    let meter = HeapMeter::start();
+    let meter = HeapMeter::start(&harness);
     let mut link = Link::connect(&mut harness, transport);
     link.settle(&mut harness);
     let warm = meter.read_uncounted(&harness, link);
     let mut link = connect_cold(&mut harness);
-    let meter = HeapMeter::start();
+    let meter = HeapMeter::start(&harness);
     for _ in 0..MUX_MAX_STREAMS {
         link.send(&mut harness, &request);
     }

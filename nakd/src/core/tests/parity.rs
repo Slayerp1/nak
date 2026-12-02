@@ -388,9 +388,9 @@ impl Run {
             }
             Act::HoldJobSlots => {
                 let shared = self.harness.core.shared().clone();
-                self.held
-                    .jobs
-                    .extend(std::iter::from_fn(|| shared.try_acquire_router_job(None)));
+                self.held.jobs.extend(std::iter::from_fn(|| {
+                    shared.try_acquire_router_job(None, STATIC_CHUNK_SIZE)
+                }));
             }
             Act::HoldSockets => self.hold_sockets(false),
             Act::HoldStreamShare => self.hold_sockets(true),

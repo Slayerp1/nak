@@ -1275,17 +1275,15 @@ impl SharedLimits {
     ) -> Result<RouterJobSlot, Refusal> {
         let rules = self.rules;
         if let Some(ip) = ip_counters {
-            let Ok(jobs) = ip
-                .router_jobs
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |jobs| {
-                    (jobs < self.ip_router_job_cap).then_some(jobs + 1)
-                })
-            else {
+            if !try_increment_bounded(&ip.router_jobs, self.ip_router_job_cap) {
                 return Err(Refusal::Address);
-            };
+            }
             if !try_add_within(&ip.memory, bound, |used| {
                 let waiting = ip.waiting.load(Ordering::SeqCst);
-                job_passes(used, waiting, rules.ip_cap, bound, jobs == 0)
+                // @INVARIANT Every attempt adds to the count before it reserves, so a count of 1 is this attempt with no
+                // job running and no other attempt between its add and its reservation
+                let is_idle = ip.router_jobs.load(Ordering::SeqCst) == 1;
+                job_passes(used, waiting, rules.ip_cap, bound, is_idle)
             }) {
                 self.release_router_jobs(0, 0, ip_counters);
                 return Err(Refusal::Address);

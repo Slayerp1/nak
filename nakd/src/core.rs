@@ -1912,8 +1912,7 @@ impl ServerCore {
         let is_end = conn.response.is_body_done();
         self.jobs.upstreams.sync_deadline(id);
         if let Some(exchange) = self.find_exchange(target) {
-            exchange.response = Some(Response::body_head(head, Bytes::new(), is_end));
-            exchange.is_counted_reply = true;
+            exchange.install_counted_body(Response::body_head(head, Bytes::new(), is_end));
         }
         if is_end {
             self.end_upstream(id, UpstreamEnd::Exact, now);
@@ -1930,7 +1929,8 @@ impl ServerCore {
                 exchange.response.is_none(),
                 "a read past a chunk the exchange holds"
             );
-            exchange.response = Some(Response::body_chunk(Bytes::copy_from_slice(chunk), is_fin));
+            exchange
+                .install_counted_body(Response::body_chunk(Bytes::copy_from_slice(chunk), is_fin));
         }
     }
 
@@ -2353,8 +2353,8 @@ impl Drop for TrackedBytes {
     }
 }
 
-fn calculate_backlog_sum<K>(backlogs: &[Backlog<K>]) -> usize {
-    backlogs.iter().map(|backlog| backlog.pending).sum()
+fn calculate_held_sum<K>(backlogs: &[Backlog<K>]) -> usize {
+    backlogs.iter().map(|backlog| backlog.held).sum()
 }
 
 // @SECURITY Charge `memory_used` strictly on heap-owned headers and dynamic bodies so zero-copy `Catalog` slices cannot
@@ -2663,7 +2663,7 @@ impl QuicPeer {
             return false;
         }
         let backlogs = collect_backlogs(&self.exchanges, |_, exchange| exchange.unacked_len());
-        let is_under_floor = calculate_backlog_sum(&backlogs) < RESPONSE_CHUNK_SIZE;
+        let is_under_floor = calculate_held_sum(&backlogs) < RESPONSE_CHUNK_SIZE;
         let mut has_reset = false;
         for backlog in backlogs {
             let id = backlog.key;
@@ -3083,7 +3083,7 @@ impl TcpPeer {
         let backlogs = collect_backlogs(&self.exchanges, |stream_id, _| {
             mux.queued_send_len(stream_id)
         });
-        let is_under_floor = calculate_backlog_sum(&backlogs) < RESPONSE_CHUNK_SIZE;
+        let is_under_floor = calculate_held_sum(&backlogs) < RESPONSE_CHUNK_SIZE;
         let mut has_reset = false;
         for backlog in backlogs {
             let stream_id = backlog.key;

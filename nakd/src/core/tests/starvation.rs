@@ -4,14 +4,19 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use mio::Poll;
+use quinn_proto::TransportConfig;
 
-use nak_abi::wire::{ERR_BUSY, MAX_SQE_SEND_BYTES_PER_FRAME, TRANSPORT_ERR_BUSY, WIRE_OP_STREAM};
+use nak_abi::wire::{
+    ERR_BUSY, MAX_ROUTE_LEN, MAX_SQE_META_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, TRANSPORT_ERR_BUSY,
+    WIRE_OP_STREAM,
+};
 
 use super::memory::{
     build_shared_with_polls, fill_memory_of_another_ip, fill_share_of_address, read_wakes,
 };
 use super::upstreams::{Client, Key, Link, Seen, find_head_len};
 use super::*;
+use crate::limits::BODY_TIMEOUT;
 use crate::limits::REJECTION_SUMMARY_INTERVAL;
 use crate::limits::clock::{WINDOW_LEN, calculate_boundary};
 use crate::limits::pace::MAX_LEVEL;
@@ -25,6 +30,9 @@ const WAVE_UPLOAD: usize = (8 << 20) - 1024;
 const SMALL_UPLOAD: usize = (1 << 20) - 1024;
 const SCOPE_HOLDER: usize = 5 << 20;
 const ADDRESS_REPLY: usize = 512 << 10;
+const FLOOR_REPLY: usize = 20 << 10;
+const UNDER_FLOOR_REPLY: usize = 63 << 10;
+const HEAD_UPLOADS: usize = 120;
 const HONEST_UPLOAD: usize = 16 << 20;
 const UPLOAD_PACE: usize = 2 << 20;
 const UPLOAD_BYTE: u8 = 2;
@@ -70,6 +78,89 @@ fn a_stalled_reply_of_16_mib_is_kept_at_2_g_and_reset_with_err_busy_at_3_g_where
         assert_eq!(
             waiter.read(&mut harness, ask),
             Seen::Done(build_unary_ok(b"small")),
+            "{transport:?}"
+        );
+    }
+}
+
+#[test]
+fn a_router_reply_of_16_mib_whose_client_took_all_but_its_last_byte_is_reset_with_err_busy_at_3_g_where_the_request_parked_at_0_passes_on_both_transports()
+ {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut harness = build_stall_harness(16 << 20, build_stall_router());
+        let shared = harness.core.shared().clone();
+        let mut waiter = Client::connect_at(&mut harness, transport, ipv4_client(30, 50_000));
+        let mut holder = Holder::stall_at_last_byte(
+            &mut harness,
+            transport,
+            ipv4_client(20, 50_000),
+            b"/big",
+            STALLED_REPLY,
+        );
+        assert!(
+            holder
+                .find_exchange(&harness)
+                .is_some_and(|exchange| exchange.calculate_pending(0) <= 1),
+            "{transport:?} the client took every byte but the last"
+        );
+        let ask = waiter.send(&mut harness, &build_query(b"/small"));
+        assert_eq!(shared.line_count(Gate::Start), 1, "{transport:?}");
+
+        for at in 1..=2 {
+            tick(&mut harness, at);
+            assert!(
+                holder.find_exchange(&harness).is_some(),
+                "{transport:?} at {at} G"
+            );
+        }
+        tick(&mut harness, 3);
+        assert!(holder.find_exchange(&harness).is_none(), "{transport:?}");
+        pump_clients(&mut harness, &mut [&mut holder.client, &mut waiter]);
+        assert!(
+            matches!(holder.read(&mut harness), Seen::Reset(_, ERR_BUSY)),
+            "{transport:?}"
+        );
+        assert_eq!(
+            waiter.read(&mut harness, ask),
+            Seen::Done(build_unary_ok(b"small")),
+            "{transport:?}"
+        );
+    }
+}
+
+#[test]
+fn an_upload_that_stops_one_byte_before_its_end_is_answered_busy_at_3_g_where_a_body_parked_at_0_passes_on_both_transports()
+ {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut harness = build_stall_harness(32 << 20, build_stall_router());
+        let shared = harness.core.shared().clone();
+        let mut waiter = Client::connect_at(&mut harness, transport, ipv4_client(30, 50_000));
+        let mut uploader = Client::connect_at(&mut harness, transport, ipv4_client(20, 50_000));
+        let request = build_upload(WIRE_OP_ACTION, b"/up", &vec![1u8; STALLED_UPLOAD]);
+        let key = uploader.send_unfinished(&mut harness, &request[..request.len() - 1]);
+        assert!(
+            find_exchange(&harness, &uploader, key)
+                .is_some_and(|exchange| exchange.calculate_pending(0) == 1),
+            "{transport:?} the upload stops one byte before its end"
+        );
+        let waiter_key = start_upload(&mut harness, &mut waiter, HONEST_UPLOAD);
+        assert_eq!(shared.line_count(Gate::Body), 1, "{transport:?}");
+
+        for at in 1..=2 {
+            tick(&mut harness, at);
+            assert!(
+                find_exchange(&harness, &uploader, key).is_some_and(Exchange::is_uploading),
+                "{transport:?} at {at} G"
+            );
+        }
+        tick(&mut harness, 3);
+        assert!(
+            find_exchange(&harness, &waiter, waiter_key).is_some_and(Exchange::is_uploading),
+            "{transport:?} the body passes at 3 G"
+        );
+        assert_eq!(
+            uploader.read(&mut harness, key),
+            Seen::Done(build_gateway_error(TRANSPORT_ERR_BUSY)),
             "{transport:?}"
         );
     }
@@ -320,6 +411,129 @@ fn a_connection_whose_stalled_replies_hold_under_64_kib_keeps_them_at_every_leve
             "{transport:?}"
         );
         assert!(under.find_exchange(harness).is_some(), "{transport:?}");
+    }
+}
+
+#[test]
+fn a_connection_whose_one_reply_under_one_chunk_waits_at_its_last_byte_is_skipped_at_level_8_where_four_replies_of_20_kib_at_their_last_byte_on_one_connection_are_reset_on_both_transports()
+ {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut scene = StarvedScene::new(transport);
+        let harness = &mut scene.harness;
+        let under = Holder::stall_at_last_byte(
+            harness,
+            transport,
+            ipv4_client(20, 50_000),
+            b"/k63",
+            UNDER_FLOOR_REPLY,
+        );
+        let mut over = Holder::stall_at_last_byte(
+            harness,
+            transport,
+            ipv4_client(21, 50_000),
+            b"/k20",
+            FLOOR_REPLY,
+        );
+        let mut keys = vec![over.key];
+        for _ in 1..4 {
+            keys.push(over.stall_another_at_last_byte(harness, b"/k20", FLOOR_REPLY));
+        }
+        scene.park_waiter();
+        let harness = &mut scene.harness;
+        for at in 1..=10 {
+            tick(harness, at);
+        }
+        assert_eq!(
+            harness.core.shared().server_clock().level(),
+            MAX_LEVEL,
+            "{transport:?}"
+        );
+        assert!(
+            under.find_exchange(harness).is_some(),
+            "{transport:?} the reply under one chunk is skipped"
+        );
+        assert!(
+            keys.iter()
+                .all(|&key| find_exchange(harness, &over.client, key).is_none()),
+            "{transport:?} the four replies are past the floor"
+        );
+    }
+}
+
+#[test]
+fn a_static_file_held_at_byte_65_535_of_its_chunk_is_past_the_floor_and_reset_at_the_look_of_level_7_on_both_transports()
+ {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut scene = StarvedScene::new(transport);
+        let file = vec![4u8; STATIC_CHUNK_SIZE];
+        std::fs::write(scene.harness.dir.path().join("chunk.bin"), file).unwrap();
+        let mut holder = Holder::stall_at_last_byte(
+            &mut scene.harness,
+            transport,
+            ipv4_client(20, 50_000),
+            b"/chunk.bin",
+            STATIC_CHUNK_SIZE,
+        );
+        assert!(
+            holder
+                .find_exchange(&scene.harness)
+                .is_some_and(|exchange| exchange.calculate_pending(0) <= 1),
+            "{transport:?}"
+        );
+        scene.park_waiter();
+        let harness = &mut scene.harness;
+        for at in 1..=7 {
+            tick(harness, at);
+            assert!(
+                holder.find_exchange(harness).is_some(),
+                "{transport:?} at {at} G"
+            );
+        }
+        tick(harness, 8);
+        assert!(
+            matches!(holder.read(harness), Seen::Reset(_, ERR_BUSY)),
+            "{transport:?}"
+        );
+    }
+}
+
+#[test]
+fn one_hundred_twenty_uploads_with_a_head_of_8_kib_and_a_body_of_one_byte_on_one_connection_are_past_the_floor_and_answered_busy_on_both_transports()
+ {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut harness = build_stall_harness(16 << 20, build_stall_router());
+        let shared = harness.core.shared().clone();
+        let mut waiter = Client::connect_at(&mut harness, transport, ipv4_client(30, 50_000));
+        let mut heads = Client::connect_at(&mut harness, transport, ipv4_client(20, 50_000));
+        let path = [b"/up?".as_slice(), &vec![b'h'; MAX_ROUTE_LEN - 4]].concat();
+        let meta = build_meta(b"warm", &vec![b'm'; MAX_SQE_META_LEN - 8]);
+        let head = build_request(WIRE_OP_ACTION, b"", &path, &meta, 1);
+        assert!(head.len() > 8 << 10, "{transport:?}");
+        let keys: Vec<Key> = (0..HEAD_UPLOADS)
+            .map(|_| heads.send_open(&mut harness, &head))
+            .collect();
+        assert!(
+            keys.iter().all(
+                |&key| find_exchange(&harness, &heads, key).is_some_and(Exchange::is_uploading)
+            ),
+            "{transport:?}"
+        );
+        let filler = fill_memory_of_another_ip(&harness, 0);
+        waiter.send(&mut harness, &build_query(b"/small"));
+        assert_eq!(shared.line_count(Gate::Start), 1, "{transport:?}");
+
+        let last = u32::try_from(BODY_TIMEOUT.as_secs()).unwrap();
+        let answered_at = (1..last).find(|&at| {
+            tick(&mut harness, at);
+            keys.iter().all(|&key| {
+                find_exchange(&harness, &heads, key).is_none_or(|exchange| !exchange.is_uploading())
+            })
+        });
+        assert!(
+            answered_at.is_some(),
+            "{transport:?} the uploads are answered before the deadline of their bodies"
+        );
+        drop(filler);
     }
 }
 
@@ -1183,6 +1397,35 @@ impl Holder {
         send_unread(harness, &mut self.client, &build_query(path), true, 0)
     }
 
+    /// A holder whose client takes every byte of its reply of `reply_len` bytes but the last, through the credit of its
+    /// TCP stream or the window of each QUIC stream, and gives back no credit.
+    fn stall_at_last_byte(
+        harness: &mut Harness,
+        transport: Transport,
+        addr: SocketAddr,
+        path: &[u8],
+        reply_len: usize,
+    ) -> Self {
+        let mut client = match transport {
+            Transport::Quic => {
+                let config = build_window_config(RESPONSE_SIZE + reply_len - 1);
+                Client::from_link(Link::Quic(harness.connect_quic_at(config, addr)))
+            }
+            Transport::Tcp => Client::connect_at(harness, transport, addr),
+        };
+        let key = send_up_to_last_byte(harness, &mut client, path, reply_len);
+        Self { client, key }
+    }
+
+    fn stall_another_at_last_byte(
+        &mut self,
+        harness: &mut Harness,
+        path: &[u8],
+        reply_len: usize,
+    ) -> Key {
+        send_up_to_last_byte(harness, &mut self.client, path, reply_len)
+    }
+
     fn read(&mut self, harness: &mut Harness) -> Seen {
         self.client.read(harness, self.key)
     }
@@ -1353,7 +1596,10 @@ fn build_stall_router() -> Router {
         .query("/read", |_| Ok(RouteReply::bytes(vec![7u8; READ_REPLY])))
         .query("/k512", |_| Ok(RouteReply::bytes(vec![7u8; ADDRESS_REPLY])))
         .query("/k64", |_| Ok(RouteReply::bytes(vec![7u8; 64 << 10])))
-        .query("/k63", |_| Ok(RouteReply::bytes(vec![7u8; 63 << 10])))
+        .query("/k20", |_| Ok(RouteReply::bytes(vec![7u8; FLOOR_REPLY])))
+        .query("/k63", |_| {
+            Ok(RouteReply::bytes(vec![7u8; UNDER_FLOOR_REPLY]))
+        })
         .query("/small", |_| Ok(RouteReply::bytes(b"small".to_vec())))
         .action("/up", |_| Ok(RouteReply::text("up")))
 }
@@ -1409,6 +1655,38 @@ fn send_unread(
             Key::Tcp(stream)
         }
     }
+}
+
+/// Sends a query whose reply of `reply_len` bytes the client takes to every byte but the last, and gives back no
+/// credit.
+fn send_up_to_last_byte(
+    harness: &mut Harness,
+    client: &mut Client,
+    path: &[u8],
+    reply_len: usize,
+) -> Key {
+    let credit = u32::try_from(reply_len - 1).unwrap();
+    let key = send_unread(harness, client, &build_query(path), true, credit);
+    match &mut client.link {
+        Link::Quic(quic) => harness.pump_quic(quic),
+        Link::Tcp(tcp, _) => {
+            harness.pump_tcp(tcp);
+        }
+    }
+    key
+}
+
+/// The QUIC config of a client that does not read, so the window of each stream stays at `window` bytes.
+fn build_window_config(window: usize) -> ClientConfig {
+    let mut config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let mut transport = TransportConfig::default();
+    transport
+        .receive_window(VarInt::MAX)
+        .stream_receive_window(VarInt::from_u32(u32::try_from(window).unwrap()))
+        .max_concurrent_bidi_streams(VarInt::from_u32(0))
+        .max_concurrent_uni_streams(VarInt::from_u32(0));
+    config.transport_config(Arc::new(transport));
+    config
 }
 
 fn build_query(path: &[u8]) -> Vec<u8> {

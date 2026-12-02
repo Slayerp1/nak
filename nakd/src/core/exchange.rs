@@ -93,6 +93,7 @@ pub(super) struct Exchange {
     pub(super) handed_len         : usize,
     pub(super) pace_mark          : Option<PaceMark>,
     pub(super) is_counted_reply   : bool,
+    pub(super) counted_reply_len  : usize,
     pub(super) response           : Option<Response>,
     pub(super) body_flow          : BodyFlow,
     pub(super) is_recv_done       : bool,
@@ -116,6 +117,7 @@ impl Exchange {
             handed_len: 0,
             pace_mark: None,
             is_counted_reply: false,
+            counted_reply_len: 0,
             is_early,
             response: None,
             body_flow: BodyFlow::None,
@@ -483,6 +485,14 @@ impl Exchange {
         self.handed_len = 0;
         self.pace_mark = None;
         self.is_counted_reply = false;
+        self.counted_reply_len = 0;
+    }
+
+    /// Installs a counted body with the length it keeps counted until its last slice leaves.
+    pub(super) fn install_counted_body(&mut self, response: Response) {
+        self.counted_reply_len = response.body.len();
+        self.is_counted_reply = true;
+        self.response = Some(response);
     }
 
     pub(super) fn is_done(&self) -> bool {
@@ -500,7 +510,7 @@ impl Exchange {
         if chunk.is_last {
             self.body_flow = BodyFlow::None;
         }
-        self.response = Some(Response::body_chunk(chunk.bytes, chunk.is_last));
+        self.install_counted_body(Response::body_chunk(chunk.bytes, chunk.is_last));
         Some(chunk.memory)
     }
 
@@ -511,15 +521,26 @@ impl Exchange {
         if !self.is_counted_reply {
             return 0;
         }
-        let body = self
-            .response
-            .as_ref()
-            .map_or(0, |response| response.body.len());
-        let queued = match &self.body_flow {
-            BodyFlow::Streaming(feed) => feed.queued_len(),
-            _ => 0,
+        self.calculate_in_flight(in_transport) + self.read_queued_len()
+    }
+
+    /// The counted bytes the exchange keeps alive for its client. A reply keeps its whole installed body counted while
+    /// any byte of it is unsent or in the transport, since its slices share one allocation, and an upload keeps its
+    /// whole reservation.
+    pub(super) fn calculate_held(&self, in_transport: usize) -> usize {
+        if let BodyFlow::Uploading(upload) = &self.body_flow {
+            return upload.guard.len();
+        }
+        if !self.is_counted_reply {
+            return 0;
+        }
+        let in_flight = self.calculate_in_flight(in_transport);
+        let held = if in_flight > 0 {
+            in_flight.max(self.counted_reply_len)
+        } else {
+            0
         };
-        body + in_transport + queued
+        held + self.read_queued_len()
     }
 
     pub(super) fn judge_backlog(
@@ -531,6 +552,7 @@ impl Exchange {
     ) -> bool {
         let Backlog {
             pending,
+            held,
             in_transport,
             ..
         } = *backlog;
@@ -539,12 +561,27 @@ impl Exchange {
             _ => self.handed_len.saturating_sub(in_transport),
         };
         let mark = if is_fresh { None } else { self.pace_mark };
-        match judge_pace(mark, pending, delivered, now, level) {
+        match judge_pace(mark, pending, held, delivered, now, level) {
             PaceVerdict::Keep(mark) => {
                 self.pace_mark = mark;
                 false
             }
             PaceVerdict::Reset => true,
+        }
+    }
+
+    fn calculate_in_flight(&self, in_transport: usize) -> usize {
+        let unsent = self
+            .response
+            .as_ref()
+            .map_or(0, |response| response.body.len());
+        unsent + in_transport
+    }
+
+    fn read_queued_len(&self) -> usize {
+        match &self.body_flow {
+            BodyFlow::Streaming(feed) => feed.queued_len(),
+            _ => 0,
         }
     }
 
@@ -612,22 +649,19 @@ impl Exchange {
                 let is_fin = next.is_none();
                 self.body_flow = next.map_or(BodyFlow::None, BodyFlow::Idle);
                 let head = Response::header_bytes(outcome, content_type, code, total_len);
-                self.response = Some(Response::body_head(head, chunk, is_fin));
-                self.is_counted_reply = true;
+                self.install_counted_body(Response::body_head(head, chunk, is_fin));
                 true
             }
             BodyOutcome::Chunk { chunk, next } => {
                 let is_fin = next.is_none();
                 self.body_flow = next.map_or(BodyFlow::None, BodyFlow::Idle);
-                self.response = Some(Response::body_chunk(chunk, is_fin));
-                self.is_counted_reply = true;
+                self.install_counted_body(Response::body_chunk(chunk, is_fin));
                 true
             }
             BodyOutcome::Stream { content_type, feed } => {
                 self.body_flow = BodyFlow::Streaming(feed);
                 let head = Response::header_bytes(OUTCOME_OK, content_type, 0, u32::MAX);
-                self.response = Some(Response::body_head(head, Bytes::new(), false));
-                self.is_counted_reply = true;
+                self.install_counted_body(Response::body_head(head, Bytes::new(), false));
                 true
             }
             BodyOutcome::Failed(code) => {
@@ -926,10 +960,12 @@ pub(super) fn calculate_counted_bytes<K>(exchanges: &HashMap<K, Exchange>) -> Co
     counted
 }
 
-/// The bytes an exchange holds for its client at a look, read once, with the part its transport holds.
+/// The bytes an exchange has left for its client and the bytes it keeps counted at a look, read once, with the part
+/// its transport holds.
 pub(super) struct Backlog<K> {
     pub(super) key: K,
     pub(super) pending: usize,
+    pub(super) held: usize,
     pub(super) in_transport: usize,
 }
 
@@ -944,6 +980,7 @@ pub(super) fn collect_backlogs<K: Copy>(
             Backlog {
                 key,
                 pending: exchange.calculate_pending(in_transport),
+                held: exchange.calculate_held(in_transport),
                 in_transport,
             }
         })

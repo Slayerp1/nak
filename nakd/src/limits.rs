@@ -40,7 +40,7 @@ const TRACKED_IPS_PER_CONNECTION: usize = 4;
 const MIN_TRACKED_IPS: usize = 1024;
 const STREAM_SHARE_DIVISOR: usize = 8;
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum IpKey {
     V4(u32),
     V6Prefix(u64),
@@ -1915,5 +1915,7 @@ impl CounterSnapshot {
     }
 }
 
+#[cfg(test)]
+mod line;
 #[cfg(test)]
 mod tests;

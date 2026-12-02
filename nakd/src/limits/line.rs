@@ -1,0 +1,257 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use super::IpKey;
+
+/// The asks that wait at one gate. The head is the front ask with the smallest `(finish, seq)` among the front asks of
+/// the addresses, and `vtime` follows the smallest start among them.
+#[rustfmt::skip]
+pub(crate) struct GateLine<T> {
+    entries          : HashMap<IpKey, LineEntry<T>>,
+    by_finish        : BTreeMap<OrderKey, IpKey>,
+    by_start         : BTreeMap<OrderKey, IpKey>,
+    by_idle          : BTreeSet<IdleKey>,
+    vtime            : u64,
+    forgotten_finish : u64,
+    next_seq         : u64,
+    len              : usize,
+    max_entries      : usize,
+}
+
+impl<T> GateLine<T> {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            by_finish: BTreeMap::new(),
+            by_start: BTreeMap::new(),
+            by_idle: BTreeSet::new(),
+            vtime: 0,
+            forgotten_finish: 0,
+            next_seq: 0,
+            len: 0,
+            max_entries,
+        }
+    }
+
+    pub(crate) fn enter(&mut self, key: IpKey, need: usize, payload: T) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            self.trim(self.max_entries.saturating_sub(1));
+        }
+        let forgotten_finish = self.forgotten_finish;
+        let entry = self
+            .entries
+            .entry(key)
+            .or_insert_with(|| LineEntry::new(forgotten_finish));
+        if entry.asks.is_empty() {
+            self.by_idle.remove(&IdleKey {
+                last_finish: entry.last_finish,
+                key,
+            });
+        }
+        entry.asks.insert(
+            seq,
+            LineAsk {
+                key,
+                seq,
+                need,
+                payload,
+            },
+        );
+        self.len += 1;
+        if entry.asks.len() == 1 {
+            self.tag_front(key);
+        }
+        seq
+    }
+
+    pub(crate) fn head(&self) -> Option<&LineAsk<T>> {
+        let (order, key) = self.by_finish.first_key_value()?;
+        self.entries.get(key)?.asks.get(&order.seq)
+    }
+
+    pub(crate) fn pass_head(&mut self) -> Option<T> {
+        let key = *self.by_finish.first_key_value()?.1;
+        self.untag_front(key);
+        let entry = self.entries.get_mut(&key)?;
+        let (_, ask) = entry.asks.pop_first()?;
+        entry.last_finish = entry.finish;
+        self.len -= 1;
+        if !self.clear_if_empty() {
+            self.tag_next_or_idle(key);
+        }
+        Some(ask.payload)
+    }
+
+    /// Takes the ask `seq` of `key` out, with `last_finish` of the address as it was. When it was the front ask of its
+    /// address, the next ask gets its tags and can become the head.
+    pub(crate) fn remove(&mut self, key: IpKey, seq: u64) -> Option<RemovedAsk<T>> {
+        let head = self.head_seq();
+        let entry = self.entries.get(&key)?;
+        if !entry.asks.contains_key(&seq) {
+            return None;
+        }
+        let is_front = entry.asks.keys().next() == Some(&seq);
+        if is_front {
+            self.untag_front(key);
+        }
+        let ask = self.entries.get_mut(&key)?.asks.remove(&seq)?;
+        self.len -= 1;
+        if is_front && !self.clear_if_empty() {
+            self.tag_next_or_idle(key);
+        }
+        Some(RemovedAsk {
+            payload: ask.payload,
+            changes_head: self.head_seq() != head,
+        })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn head_seq(&self) -> Option<u64> {
+        self.by_finish.first_key_value().map(|(order, _)| order.seq)
+    }
+
+    fn tag_front(&mut self, key: IpKey) {
+        // The clock moves to the smallest start among the front asks that wait, so it does not pass an ask that waits
+        if let Some((order, _)) = self.by_start.first_key_value() {
+            self.vtime = self.vtime.max(order.tag);
+        }
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return;
+        };
+        let Some((&seq, ask)) = entry.asks.first_key_value() else {
+            return;
+        };
+        entry.start = self.vtime.max(entry.last_finish);
+        entry.finish = entry.start + ask.need.max(1) as u64;
+        self.by_finish.insert(
+            OrderKey {
+                tag: entry.finish,
+                seq,
+            },
+            key,
+        );
+        self.by_start.insert(
+            OrderKey {
+                tag: entry.start,
+                seq,
+            },
+            key,
+        );
+    }
+
+    fn untag_front(&mut self, key: IpKey) {
+        let Some(entry) = self.entries.get(&key) else {
+            return;
+        };
+        let Some(&seq) = entry.asks.keys().next() else {
+            return;
+        };
+        self.by_finish.remove(&OrderKey {
+            tag: entry.finish,
+            seq,
+        });
+        self.by_start.remove(&OrderKey {
+            tag: entry.start,
+            seq,
+        });
+    }
+
+    fn tag_next_or_idle(&mut self, key: IpKey) {
+        let Some(entry) = self.entries.get(&key) else {
+            return;
+        };
+        if entry.asks.is_empty() {
+            self.by_idle.insert(IdleKey {
+                last_finish: entry.last_finish,
+                key,
+            });
+            self.trim(self.max_entries);
+        } else {
+            self.tag_front(key);
+        }
+    }
+
+    /// Forgets the idle entries with the smallest `last_finish` while the map holds more than `target` entries, and
+    /// lifts `forgotten_finish` to them, so an address the line forgot returns at its own `last_finish` or later.
+    fn trim(&mut self, target: usize) {
+        while self.entries.len() > target {
+            let Some(idle) = self.by_idle.pop_first() else {
+                return;
+            };
+            self.entries.remove(&idle.key);
+            self.forgotten_finish = self.forgotten_finish.max(idle.last_finish);
+        }
+    }
+
+    /// Clears the line when its last waiting ask left. `seq` keeps counting, so a `seq` names one ask for the life of
+    /// the process.
+    fn clear_if_empty(&mut self) -> bool {
+        if self.len > 0 {
+            return false;
+        }
+        debug_assert!(self.by_finish.is_empty() && self.by_start.is_empty());
+        self.entries.clear();
+        self.by_idle.clear();
+        self.vtime = 0;
+        self.forgotten_finish = 0;
+        true
+    }
+}
+
+/// One waiting ask. Its address and its `seq` name it for the life of the process.
+pub(crate) struct LineAsk<T> {
+    pub(crate) key: IpKey,
+    pub(crate) seq: u64,
+    pub(crate) need: usize,
+    pub(crate) payload: T,
+}
+
+pub(crate) struct RemovedAsk<T> {
+    pub(crate) payload: T,
+    pub(crate) changes_head: bool,
+}
+
+struct LineEntry<T> {
+    last_finish: u64,
+    start: u64,
+    finish: u64,
+    asks: BTreeMap<u64, LineAsk<T>>,
+}
+
+impl<T> LineEntry<T> {
+    fn new(last_finish: u64) -> Self {
+        Self {
+            last_finish,
+            start: 0,
+            finish: 0,
+            asks: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct OrderKey {
+    tag: u64,
+    seq: u64,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct IdleKey {
+    last_finish: u64,
+    key: IpKey,
+}
+
+#[cfg(test)]
+mod tests;

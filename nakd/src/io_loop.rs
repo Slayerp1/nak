@@ -32,7 +32,7 @@ use crate::core::{
     UpstreamReady, UpstreamState,
 };
 use crate::limits::SharedLimits;
-use crate::os::raise_open_file_limit;
+use crate::os::{raise_open_file_limit, set_allocator_thresholds};
 use crate::router::{Router, RouterJob, install_panic_hook};
 use crate::startup::{ServerSizing, Site};
 use crate::static_files::{DiskRequest, StaticDir};
@@ -71,9 +71,9 @@ pub struct Server {
 }
 
 impl Server {
-    /// Validates `router` against `site`, raises the open file limit, binds TCP and UDP sockets on every address in
-    /// `site`, and spawns the I/O, disk-read, and optional router threads. A `Router::new()` without routes serves
-    /// the folder and upstreams of `site` as the `nakd` binary does.
+    /// Validates `router` against `site`, sets the allocator thresholds, raises the open file limit, binds TCP and UDP
+    /// sockets on every address in `site`, and spawns the I/O, disk-read, and optional router threads. A
+    /// `Router::new()` without routes serves the folder and upstreams of `site` as the `nakd` binary does.
     ///
     /// When `ServeOptions::port` is `Some(0)`, worker `0` binds TCP first to pick an ephemeral port shared across all
     /// workers and UDP, and on Windows an attempt after a failed one binds UDP first and TCP on the port UDP got.
@@ -82,6 +82,7 @@ impl Server {
     pub fn start(site: &Site, router: Router) -> Result<Self, String> {
         router.check(&site.catalog, site.single_file.as_deref())?;
         site.upstreams.check_mounts(&router)?;
+        set_allocator_thresholds();
         let parallelism = thread::available_parallelism().map_or(1, NonZeroUsize::get);
         let worker_count = if cfg!(target_os = "linux") {
             parallelism

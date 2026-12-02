@@ -1,6 +1,40 @@
-//! Open file limit of the process, the only `unsafe` code of `nakd` and the one module that lifts `deny(unsafe_code)`.
-//! Linux raises the soft `RLIMIT_NOFILE` to the hard one before any socket opens, and other systems keep their limit.
+//! Open file limit and allocator thresholds of the process, the only `unsafe` code of `nakd` and the one module that
+//! lifts `deny(unsafe_code)`. Linux raises the soft `RLIMIT_NOFILE` to the hard one before any socket opens, and other
+//! systems keep their limit. Linux with `glibc` gets two thresholds of its allocator, and other systems keep theirs.
 #![allow(unsafe_code)]
+
+/// An allocation of this size or more comes from `mmap` and returns to the system when it is freed. `glibc` raises its
+/// own threshold to the size of each freed `mmap` chunk, up to `32 MiB`, so the replies of `16 MiB` of an attack stayed
+/// in its arenas after the attack.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const MMAP_THRESHOLD: libc::c_int = 4 * 1024 * 1024;
+/// An arena returns its top to the system once that holds this many free bytes. A threshold set by hand freezes this
+/// one at `128 KiB`, where every free of a large chunk returns pages that the next allocation takes again.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const TRIM_THRESHOLD: libc::c_int = 8 * 1024 * 1024;
+
+/// Sets the two thresholds of the `glibc` allocator, so the memory of large replies returns to the system when they
+/// are freed. A process whose environment already sets the allocator keeps the settings of its operator.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn set_allocator_thresholds() {
+    let names = std::env::vars_os().map(|(name, value)| {
+        (
+            name.to_string_lossy().into_owned(),
+            value.to_string_lossy().into_owned(),
+        )
+    });
+    if has_allocator_setting(names) {
+        return;
+    }
+    // @SAFETY `mallopt` takes two integers and changes settings of the allocator, with no pointer involved
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, MMAP_THRESHOLD);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, TRIM_THRESHOLD);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub(crate) fn set_allocator_thresholds() {}
 
 #[cfg(target_os = "linux")]
 pub(crate) fn raise_open_file_limit() -> Option<u64> {
@@ -29,3 +63,19 @@ pub(crate) fn raise_open_file_limit() -> Option<u64> {
 pub(crate) fn raise_open_file_limit() -> Option<u64> {
     None
 }
+
+/// Whether the environment sets one of the two thresholds, through its `MALLOC_` variable or its `glibc.malloc`
+/// tunable.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn has_allocator_setting(vars: impl Iterator<Item = (String, String)>) -> bool {
+    vars.into_iter().any(|(name, value)| {
+        name == "MALLOC_MMAP_THRESHOLD_"
+            || name == "MALLOC_TRIM_THRESHOLD_"
+            || (name == "GLIBC_TUNABLES"
+                && (value.contains("glibc.malloc.mmap_threshold")
+                    || value.contains("glibc.malloc.trim_threshold")))
+    })
+}
+
+#[cfg(test)]
+mod tests;

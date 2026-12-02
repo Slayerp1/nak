@@ -58,9 +58,9 @@ const RETRY_PAUSE: Duration = Duration::from_millis(100);
 // @PERF A spin open at every gap tripled the CPU per request at one connection, open under this gap it left that row as it was
 const DENSE_SUBMIT_GAP: Duration = Duration::from_micros(25);
 const MAX_SUBMIT_GAP_SAMPLE: Duration = Duration::from_millis(1);
-// @PERF With 50 µs and two spinners 64 QUIC connections of small queries went from 167,656 to 221,724 requests/s on the 5600
+// @PERF With one spinner of 50 µs a small query at 64 connections costs the 5600 29.8 µs of CPU over TCP and 33.4 µs over
+// QUIC, against 32.2 µs and 34.7 µs with two spinners, at 160,975 and 215,350 requests/s
 const POOL_SPIN: Duration = Duration::from_micros(50);
-const MAX_POOL_SPINNERS: usize = 2;
 // @PERF The same run of the 5600, where a router job of a small query returns inside 30 µs
 const COMPLETION_SPIN: Duration = Duration::from_micros(30);
 const LOG_PREFIX: &str = "[nakd]";
@@ -248,11 +248,11 @@ struct PoolQueue<J> {
 
 #[rustfmt::skip]
 struct PoolState<J> {
-    queue    : Mutex<PoolQueue<J>>,
-    wake     : Condvar,
-    queued   : AtomicUsize,
-    spinning : AtomicUsize,
-    is_dense : AtomicBool,
+    queue       : Mutex<PoolQueue<J>>,
+    wake        : Condvar,
+    queued      : AtomicUsize,
+    has_spinner : AtomicBool,
+    is_dense    : AtomicBool,
 }
 
 struct WorkerPool<J> {
@@ -276,7 +276,7 @@ impl<J: Send + 'static> WorkerPool<J> {
             }),
             wake: Condvar::new(),
             queued: AtomicUsize::new(0),
-            spinning: AtomicUsize::new(0),
+            has_spinner: AtomicBool::new(false),
             is_dense: AtomicBool::new(false),
         });
         let run_job = Arc::new(run_job);
@@ -328,7 +328,7 @@ impl<J> WorkerPool<J> {
             wakes_parked_worker(
                 guard.parked,
                 guard.jobs.len(),
-                state.spinning.load(Ordering::SeqCst),
+                state.has_spinner.load(Ordering::SeqCst),
             )
         };
         if wakes {
@@ -362,35 +362,33 @@ impl<J> Drop for WorkerPool<J> {
 }
 
 impl<J> PoolState<J> {
-    /// Polls for a job for `POOL_SPIN` while submits are dense and fewer than `MAX_POOL_SPINNERS` workers spin. A
-    /// spinner that takes a job leaves the count under the lock, so a submit reads only the spinners still free. One
-    /// that finds no job leaves it before `wait_for_job` takes the lock, which reads the queue again.
+    /// Polls for a job for `POOL_SPIN` while submits are dense and no other worker spins. A spinner that takes a job
+    /// lowers `has_spinner` under the lock, so a submit sees only a spinner still free. One that finds no job lowers
+    /// it before `wait_for_job` takes the lock, which reads the queue again.
     fn spin_for_job(&self) -> Option<PoolJob<J>> {
-        if !self.is_dense.load(Ordering::Relaxed) {
+        if !self.is_dense.load(Ordering::Relaxed) || self.has_spinner.swap(true, Ordering::SeqCst) {
             return None;
         }
-        if self.spinning.fetch_add(1, Ordering::SeqCst) < MAX_POOL_SPINNERS {
-            let deadline = Instant::now() + POOL_SPIN;
-            loop {
-                if self.queued.load(Ordering::SeqCst) > 0
-                    && let Ok(mut guard) = self.queue.try_lock()
-                {
-                    if guard.stop {
-                        break;
-                    }
-                    if let Some(job) = guard.jobs.pop_front() {
-                        self.queued.fetch_sub(1, Ordering::SeqCst);
-                        self.spinning.fetch_sub(1, Ordering::SeqCst);
-                        return Some(job);
-                    }
-                }
-                if Instant::now() >= deadline {
+        let deadline = Instant::now() + POOL_SPIN;
+        loop {
+            if self.queued.load(Ordering::SeqCst) > 0
+                && let Ok(mut guard) = self.queue.try_lock()
+            {
+                if guard.stop {
                     break;
                 }
-                std::hint::spin_loop();
+                if let Some(job) = guard.jobs.pop_front() {
+                    self.queued.fetch_sub(1, Ordering::SeqCst);
+                    self.has_spinner.store(false, Ordering::SeqCst);
+                    return Some(job);
+                }
             }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::hint::spin_loop();
         }
-        self.spinning.fetch_sub(1, Ordering::SeqCst);
+        self.has_spinner.store(false, Ordering::SeqCst);
         None
     }
 
@@ -1477,9 +1475,9 @@ fn run_pool_worker<J>(
     }
 }
 
-/// A parked worker is woken when the queue holds more jobs than the spinners can take.
-fn wakes_parked_worker(parked: usize, queued: usize, spinners: usize) -> bool {
-    parked > 0 && queued > spinners
+/// A parked worker is woken when the queue holds more jobs than the spinner can take.
+fn wakes_parked_worker(parked: usize, queued: usize, has_spinner: bool) -> bool {
+    parked > 0 && queued > usize::from(has_spinner)
 }
 
 /// The average gap between submits after one more sample, seven parts old to one part new.

@@ -32,8 +32,10 @@ const SCOPE_HOLDER: usize = 5 << 20;
 const ADDRESS_REPLY: usize = 512 << 10;
 const FLOOR_REPLY: usize = 20 << 10;
 const UNDER_FLOOR_REPLY: usize = 63 << 10;
+const STREAM_TAIL: usize = 100;
 const HEAD_UPLOADS: usize = 120;
 const HONEST_UPLOAD: usize = 16 << 20;
+const HONEST_BODY: usize = 64 << 10;
 const UPLOAD_PACE: usize = 2 << 20;
 const UPLOAD_BYTE: u8 = 2;
 const READ_REPLY: usize = 4 << 20;
@@ -498,6 +500,49 @@ fn a_static_file_held_at_byte_65_535_of_its_chunk_is_past_the_floor_and_reset_at
 }
 
 #[test]
+fn a_stream_held_at_byte_65_535_of_its_chunk_of_64_kib_keeps_that_chunk_counted_once_its_tail_of_100_b_is_installed_and_is_reset_at_the_look_of_level_7_on_both_transports()
+ {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let router = build_stall_router().stream("/feed", CONTENT_BYTES, |_, writer| {
+            writer
+                .try_send_chunk(vec![4u8; RESPONSE_CHUNK_SIZE])
+                .unwrap();
+            writer.try_send_chunk(vec![4u8; STREAM_TAIL]).unwrap();
+            Ok(())
+        });
+        let mut scene = StarvedScene::with_router(transport, router);
+        let open = build_request(WIRE_OP_STREAM, b"", b"/feed", b"", 0);
+        let mut holder = Holder::stall_request_at_last_byte(
+            &mut scene.harness,
+            transport,
+            ipv4_client(20, 50_000),
+            &open,
+            RESPONSE_CHUNK_SIZE,
+        );
+        assert!(
+            holder
+                .find_exchange(&scene.harness)
+                .is_some_and(|exchange| exchange.calculate_pending(0) <= 1 + STREAM_TAIL),
+            "{transport:?}"
+        );
+        scene.park_waiter();
+        let harness = &mut scene.harness;
+        for at in 1..=7 {
+            tick(harness, at);
+            assert!(
+                holder.find_exchange(harness).is_some(),
+                "{transport:?} at {at} G"
+            );
+        }
+        tick(harness, 8);
+        assert!(
+            matches!(holder.read(harness), Seen::Reset(_, ERR_BUSY)),
+            "{transport:?}"
+        );
+    }
+}
+
+#[test]
 fn one_hundred_twenty_uploads_with_a_head_of_8_kib_and_a_body_of_one_byte_on_one_connection_are_past_the_floor_and_answered_busy_on_both_transports()
  {
     for transport in [Transport::Quic, Transport::Tcp] {
@@ -675,9 +720,13 @@ fn after_an_ask_of_16_mib_passes_the_asks_of_64_kib_of_the_next_window_set_pass_
         let mut harness = Harness::with_router(limits, router);
         let shared = harness.core.shared().clone();
         let cap = shared.rules().cap;
-        let mut teacher = Client::connect_at(&mut harness, transport, ipv4_client(40, 50_000));
+        let mut teacher = Client::connect_at(&mut harness, Transport::Tcp, ipv4_client(40, 50_000));
         let lesson = teacher.send(&mut harness, &build_query(b"/learn"));
         while matches!(teacher.read(&mut harness, lesson), Seen::Open(_)) {}
+        assert!(
+            find_exchange(&harness, &teacher, lesson).is_none(),
+            "{transport:?} the ack of the last byte of the lesson reaches the server"
+        );
         let mut asks: Vec<Client> = (0..3)
             .map(|port| Client::connect_at(&mut harness, transport, ipv4_client(30, 50_000 + port)))
             .collect();
@@ -1048,7 +1097,7 @@ fn a_job_at_an_address_that_runs_one_asserts_its_address_with_the_room_past_its_
     let job = shared
         .try_acquire_router_job(Some(&ip), STATIC_CHUNK_SIZE)
         .unwrap();
-    shared.assert_address(Gate::Start, shared.rules().ip_cap, &ip, 1);
+    shared.assert_address(Gate::Start, shared.rules().ip_cap, &ip, 1, true);
     assert!(
         !ip.clock().is_running(),
         "a bound of the share beside a running job"
@@ -1116,7 +1165,7 @@ fn the_list_of_address_clocks_empties_max_level_plus_one_boundaries_after_the_la
     let last = levels + 1;
     for window in 1..=last {
         shared.step_clocks(window);
-        shared.assert_address(Gate::Read, 0, &ip, window);
+        shared.assert_address(Gate::Read, 0, &ip, window, true);
     }
     shared.step_clocks(last + 1);
     assert_eq!(ip.clock().level(), MAX_LEVEL);
@@ -1198,6 +1247,151 @@ fn a_core_that_ticked_in_the_window_where_the_clocks_stopped_takes_the_first_loo
             mark.is_some_and(|mark| mark.at == now),
             "{transport:?} the core takes the first look of the run in the window of its tick"
         );
+    }
+}
+
+#[test]
+fn a_core_that_ticked_a_window_without_a_peer_arms_its_tick_for_a_reply_that_stalls_later_in_that_window_and_resets_it_by_the_look_of_4_g()
+ {
+    let mut cores = TwoCores::new(16 << 20);
+    let shared = cores.harness.core.shared().clone();
+    let started = shared.started();
+    let mut teacher =
+        Client::connect_at(&mut cores.harness, Transport::Tcp, ipv4_client(40, 50_000));
+    let lesson = teacher.send(&mut cores.harness, &build_query(b"/big"));
+    while matches!(teacher.read(&mut cores.harness, lesson), Seen::Open(_)) {}
+    let mut waiter =
+        Client::connect_at(&mut cores.harness, Transport::Tcp, ipv4_client(30, 50_000));
+    let filler = fill_memory_of_another_ip(&cores.harness, 32 << 10);
+    start_upload(&mut cores.harness, &mut waiter, HONEST_BODY);
+    assert_eq!(shared.line_count(Gate::Body), 1);
+    let _peer = cores
+        .on_second(|harness| Client::connect_at(harness, Transport::Tcp, ipv4_client(50, 50_000)));
+    cores.tick_both(1);
+    cores.harness.now = started + WINDOW_LEN * 3 / 2;
+    cores.on_second(|harness| harness.core.tcp.clear());
+    cores.tick_both(2);
+
+    let arrival = started + WINDOW_LEN * 21 / 10;
+    cores.harness.now = arrival;
+    let mut late = cores.on_second(|harness| {
+        let holder = Holder::stall(harness, Transport::Tcp, ipv4_client(20, 50_000), b"/big");
+        harness.core.handle_timeout(arrival);
+        holder
+    });
+    assert!(late.find_exchange_on_second(&mut cores).is_some());
+    for second in 3..=4 {
+        let now = started + WINDOW_LEN * second;
+        cores.harness.now = now;
+        cores.harness.core.handle_timeout(now);
+        cores.on_second(|harness| {
+            if harness.core.poll_timeout().is_some_and(|due| due <= now) {
+                harness.core.handle_timeout(now);
+            }
+        });
+    }
+    assert!(
+        late.find_exchange_on_second(&mut cores).is_none(),
+        "the core takes its look after the stall"
+    );
+    let seen = cores.on_second(|harness| late.read(harness));
+    assert!(matches!(seen, Seen::Reset(_, ERR_BUSY)));
+    drop(filler);
+}
+
+#[test]
+fn an_honest_body_of_64_kib_behind_two_addresses_that_park_16_mib_again_every_800_ms_400_ms_apart_is_served_on_both_transports()
+ {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut harness = build_stall_harness(512 << 20, build_stall_router());
+        let shared = harness.core.shared().clone();
+        let started = shared.started();
+        let mut stalled = stall_uploads(&mut harness, transport, 100..131, WAVE_UPLOAD);
+        let mut honest = Client::connect_at(&mut harness, transport, ipv4_client(50, 50_000));
+        let prior = start_upload(&mut harness, &mut honest, HONEST_UPLOAD);
+        let mut rotators: Vec<(Client, Key)> = (60..62)
+            .map(|host| {
+                let mut client =
+                    Client::connect_at(&mut harness, transport, ipv4_client(host, 50_000));
+                let key = start_upload(&mut harness, &mut client, HONEST_UPLOAD);
+                (client, key)
+            })
+            .collect();
+        assert_eq!(shared.line_count(Gate::Body), 3, "{transport:?}");
+        for holder in stalled.drain(..2) {
+            let Holder { mut client, key } = holder;
+            client.reset_request(&mut harness, key);
+            harness.core.resume_memory_paused(harness.now);
+        }
+        assert!(
+            find_exchange(&harness, &honest, prior).is_some_and(Exchange::is_uploading),
+            "{transport:?} the honest address is served 16 MiB"
+        );
+        assert_eq!(shared.line_count(Gate::Body), 2, "{transport:?}");
+        let key = start_upload(&mut harness, &mut honest, HONEST_BODY);
+        assert_eq!(shared.line_count(Gate::Body), 3, "{transport:?}");
+
+        let served_at = (1..=50).find(|&step| {
+            let tenths = step * 2;
+            harness.now = started + Duration::from_millis(tenths * 100);
+            if tenths % 4 == 0 {
+                let (client, key) = &mut rotators[usize::from(tenths % 8 == 0)];
+                client.reset_request(&mut harness, *key);
+                *key = start_upload(&mut harness, client, HONEST_UPLOAD);
+            }
+            if tenths % 10 == 0 {
+                harness.core.handle_timeout(harness.now);
+            } else {
+                harness.core.resume_memory_paused(harness.now);
+            }
+            find_exchange(&harness, &honest, key).is_some_and(Exchange::is_uploading)
+        });
+        assert!(
+            served_at.is_some(),
+            "{transport:?} the honest body passes within 10 G"
+        );
+    }
+}
+
+#[test]
+fn a_reply_of_another_address_that_pauses_20_s_under_the_clock_of_one_address_is_reset_3_g_after_the_server_clock_starts_on_both_transports()
+ {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut harness = build_stall_harness(64 << 20, build_stall_router());
+        let shared = harness.core.shared().clone();
+        let address = ipv4_client(20, 50_000);
+        let mut starved = Client::connect_at(&mut harness, transport, address);
+        let share = fill_share_of_address(&shared, IpKey::from_ip(address.ip()), harness.now);
+        starved.send(&mut harness, &build_query(b"/small"));
+        assert_eq!(count_address_asks(&harness), 1, "{transport:?}");
+        let reply = Holder::stall(&mut harness, transport, ipv4_client(21, 50_000), b"/big");
+        let mut waiter = Client::connect_at(&mut harness, transport, ipv4_client(30, 50_000));
+        for at in 1..=21 {
+            tick(&mut harness, at);
+        }
+        assert!(
+            shared.has_running_clock() && !shared.server_clock().is_running(),
+            "{transport:?} only the clock of the address runs"
+        );
+        assert!(reply.find_exchange(&harness).is_some(), "{transport:?}");
+        let filler = fill_memory_of_another_ip(&harness, 0);
+        waiter.send(&mut harness, &build_query(b"/small"));
+        assert_eq!(shared.line_count(Gate::Start), 1, "{transport:?}");
+        for at in 22..=23 {
+            tick(&mut harness, at);
+            assert!(
+                reply.find_exchange(&harness).is_some(),
+                "{transport:?} at {at} G"
+            );
+        }
+        tick(&mut harness, 24);
+        assert!(reply.find_exchange(&harness).is_none(), "{transport:?}");
+        let lines = shared.run_housekeeping(harness.now + REJECTION_SUMMARY_INTERVAL, 0);
+        assert!(
+            lines.contains(&"reset 1 slow transfer (reply=1)".to_owned()),
+            "{transport:?} {lines:?}"
+        );
+        drop((share, filler));
     }
 }
 
@@ -1335,13 +1529,13 @@ fn a_clock_that_starts_inside_a_run_wakes_no_thread_and_the_start_that_opens_a_r
         .iter()
         .map(|guard| guard.ip_counters().unwrap().clone())
         .collect();
-    shared.assert_address(Gate::Read, 0, &ips[0], 1);
+    shared.assert_address(Gate::Read, 0, &ips[0], 1, true);
     assert_eq!(
         read_wakes(&mut polls),
         [true, true],
         "the start that opens a run"
     );
-    shared.assert_address(Gate::Read, 0, &ips[1], 1);
+    shared.assert_address(Gate::Read, 0, &ips[1], 1, true);
     assert!(ips[1].clock().is_running());
     assert_eq!(
         read_wakes(&mut polls),
@@ -1406,6 +1600,16 @@ impl Holder {
         path: &[u8],
         reply_len: usize,
     ) -> Self {
+        Self::stall_request_at_last_byte(harness, transport, addr, &build_query(path), reply_len)
+    }
+
+    fn stall_request_at_last_byte(
+        harness: &mut Harness,
+        transport: Transport,
+        addr: SocketAddr,
+        request: &[u8],
+        reply_len: usize,
+    ) -> Self {
         let mut client = match transport {
             Transport::Quic => {
                 let config = build_window_config(RESPONSE_SIZE + reply_len - 1);
@@ -1413,7 +1617,7 @@ impl Holder {
             }
             Transport::Tcp => Client::connect_at(harness, transport, addr),
         };
-        let key = send_up_to_last_byte(harness, &mut client, path, reply_len);
+        let key = send_up_to_last_byte(harness, &mut client, request, reply_len);
         Self { client, key }
     }
 
@@ -1423,7 +1627,7 @@ impl Holder {
         path: &[u8],
         reply_len: usize,
     ) -> Key {
-        send_up_to_last_byte(harness, &mut self.client, path, reply_len)
+        send_up_to_last_byte(harness, &mut self.client, &build_query(path), reply_len)
     }
 
     fn read(&mut self, harness: &mut Harness) -> Seen {
@@ -1432,6 +1636,10 @@ impl Holder {
 
     fn find_exchange<'a>(&self, harness: &'a Harness) -> Option<&'a Exchange> {
         find_exchange(harness, &self.client, self.key)
+    }
+
+    fn find_exchange_on_second(&self, cores: &mut TwoCores) -> Option<()> {
+        cores.on_second(|harness| self.find_exchange(harness).map(|_| ()))
     }
 
     /// Whether the server stopped the request of this holder with `code`, read before the events of the stream.
@@ -1462,7 +1670,11 @@ struct StarvedScene {
 
 impl StarvedScene {
     fn new(transport: Transport) -> Self {
-        let mut harness = build_stall_harness(16 << 20, build_stall_router());
+        Self::with_router(transport, build_stall_router())
+    }
+
+    fn with_router(transport: Transport, router: Router) -> Self {
+        let mut harness = build_stall_harness(16 << 20, router);
         let waiter = Client::connect_at(&mut harness, transport, ipv4_client(30, 50_000));
         Self {
             filler: None,
@@ -1662,11 +1874,11 @@ fn send_unread(
 fn send_up_to_last_byte(
     harness: &mut Harness,
     client: &mut Client,
-    path: &[u8],
+    request: &[u8],
     reply_len: usize,
 ) -> Key {
     let credit = u32::try_from(reply_len - 1).unwrap();
-    let key = send_unread(harness, client, &build_query(path), true, credit);
+    let key = send_unread(harness, client, request, true, credit);
     match &mut client.link {
         Link::Quic(quic) => harness.pump_quic(quic),
         Link::Tcp(tcp, _) => {

@@ -26,11 +26,18 @@ impl Clock {
         }
     }
 
-    /// Records starved asks of `window` that need `demand` bytes under `limit`, and returns whether it started the
-    /// clock. A window keeps the smallest limit and the sum of the demands. A running clock behind `window` first steps
-    /// into it by the rule of `step`, and an assertion for a window the clock already left counts for the window of
-    /// the clock.
-    pub(crate) fn assert_starved(&self, window: u64, limit: usize, demand: usize) -> bool {
+    /// Records starved asks of `window` that need `demand` bytes under `limit`, behind a head that needs `min_demand`,
+    /// and returns whether it started the clock. A window keeps the smallest limit, the sum of the demands and the
+    /// largest `min_demand`, so a head younger than one window still sets the room a pass frees. A running clock behind
+    /// `window` first steps into it by the rule of `step`, and an assertion for a window the clock already left counts
+    /// for the window of the clock.
+    pub(crate) fn assert_starved(
+        &self,
+        window: u64,
+        limit: usize,
+        demand: usize,
+        min_demand: usize,
+    ) -> bool {
         let mut state = self.state.lock().expect("clock poisoned");
         self.move_to_window(&mut state, window);
         let is_started = !self.is_running.load(Ordering::SeqCst);
@@ -42,12 +49,13 @@ impl Clock {
         state.asserted_window = state.window;
         state.limit = state.limit.min(limit);
         state.demand = state.demand.saturating_add(demand);
+        state.min_demand = state.min_demand.max(min_demand);
         is_started
     }
 
     /// Moves the clock into `window` once, up by one level when the window it leaves was asserted and down by one for
     /// each window after that. It takes `pass_below` from the asks of the window it leaves when that window is the last
-    /// one, the limit less the demand, and `usize::MAX` after a quiet window. A clock at level 0 stops in `window`, so a
+    /// one, the limit less the larger of the demand and `min_demand`, and `usize::MAX` after a quiet window. A clock at level 0 stops in `window`, so a
     /// later assertion for an earlier window starts it there. A running clock stores `pass_below` before its level, so
     /// a reader that sees the new level also sees the new `pass_below`.
     pub(crate) fn step(&self, window: u64) {
@@ -96,6 +104,7 @@ impl Clock {
             state.asserted_window = 0;
             state.limit = usize::MAX;
             state.demand = 0;
+            state.min_demand = 0;
             self.is_running.store(false, Ordering::SeqCst);
             self.level.store(0, Ordering::SeqCst);
             self.pass_below.store(usize::MAX, Ordering::SeqCst);
@@ -103,7 +112,7 @@ impl Clock {
         }
         state.window = window;
         let limit = mem::replace(&mut state.limit, usize::MAX);
-        let demand = mem::take(&mut state.demand);
+        let demand = mem::take(&mut state.demand).max(mem::take(&mut state.min_demand));
         let pass_below = if quiet_windows > 0 {
             usize::MAX
         } else {
@@ -124,11 +133,13 @@ pub(crate) fn calculate_boundary(start: Instant, window: u64) -> Instant {
     start + WINDOW_LEN * u32::try_from(window).unwrap_or(u32::MAX)
 }
 
+#[rustfmt::skip]
 struct ClockState {
-    window: u64,
-    asserted_window: u64,
-    limit: usize,
-    demand: usize,
+    window          : u64,
+    asserted_window : u64,
+    limit           : usize,
+    demand          : usize,
+    min_demand      : usize,
 }
 
 impl ClockState {
@@ -137,6 +148,7 @@ impl ClockState {
         asserted_window: 0,
         limit: usize::MAX,
         demand: 0,
+        min_demand: 0,
     };
 }
 

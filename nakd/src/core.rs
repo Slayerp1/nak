@@ -49,7 +49,7 @@ use crate::upstream::{BodyStep, PAST_BODY_TEXT, UpstreamAddress, Upstreams};
 
 use exchange::{
     Backlog, BodyFlow, Exchange, Response, Violation, answer_gate_timeouts,
-    calculate_counted_bytes, can_park_body, collect_backlogs, find_body_deadline,
+    calculate_counted_bytes, can_park_body, clear_pace_marks, collect_backlogs, find_body_deadline,
     find_header_deadline, find_next_deadline, find_send_deadline, forget_if_done,
 };
 pub(crate) use gates::{Ask, Gate};
@@ -1167,9 +1167,9 @@ impl ServerCore {
     /// the lines of the gates whose head belongs to this thread, again while a walk serves an ask, since a pass can
     /// start an ask at a gate walked before it.
     fn resume_memory_paused_with_floor(&mut self, now: Instant, floor: Option<Instant>) {
-        self.jobs.upstreams.drain_dropped(now);
-        self.resume_addresses(now, floor);
         loop {
+            self.jobs.upstreams.drain_dropped(now);
+            self.resume_addresses(now, floor);
             // @INVARIANT The next static chunk reads the rule of the gates, since a read on the whole counter closes a
             // cycle with the waiting opens that hold the counter at the cap while the open files wait for it
             let mut has_served = self.walk_line(Gate::Read, now, floor);
@@ -1474,24 +1474,28 @@ impl ServerCore {
     /// the exchanges while a clock runs, so the resume after it in `handle_timeout` serves in the same turn the asks
     /// that the look let pass.
     fn handle_tick(&mut self, now: Instant, floor: Option<Instant>) {
+        let shared = &self.jobs.shared;
         let is_due = self.jobs.next_tick.is_some_and(|at| at <= now);
-        if !is_due && !(self.jobs.shared.has_running_clock() && self.has_peer()) {
+        let is_watching = shared.has_running_clock() && self.has_peer();
+        if !is_due && !is_watching {
             return;
         }
-        let started = self.jobs.shared.started();
+        let started = shared.started();
         let window = calculate_window(started, now);
-        if window == self.jobs.last_tick_window
-            && self.jobs.shared.clock_epoch() == self.jobs.last_look_epoch
-        {
+        let epoch = shared.clock_epoch();
+        let needs_tick = window > self.jobs.last_tick_window;
+        let needs_look = is_watching
+            && (window > self.jobs.last_look_window || epoch != self.jobs.last_look_epoch);
+        if !needs_tick && !needs_look && self.jobs.next_tick.is_some() {
             return;
         }
-        let shared = self.jobs.shared.clone();
+        let shared = shared.clone();
         let worker = self.jobs.worker;
-        if window > self.jobs.last_tick_window {
+        if needs_tick {
             shared.step_clocks(window);
             let parked = Gate::ALL.map(|gate| shared.parked_count(worker, gate) > 0);
             if parked.contains(&true) {
-                let demands = self.assert_and_sum_aged_asks(&parked, now, window);
+                let demands = self.check_parked_asks(&parked, now, window);
                 for gate in Gate::ALL {
                     let index = gate as usize;
                     if parked[index]
@@ -1524,7 +1528,7 @@ impl ServerCore {
         !self.quic.is_empty() || !self.tcp.is_empty()
     }
 
-    fn assert_and_sum_aged_asks(
+    fn check_parked_asks(
         &self,
         parked: &[bool; GATE_COUNT],
         now: Instant,
@@ -1555,13 +1559,12 @@ impl ServerCore {
                 continue;
             };
             let gate = ticket.id().gate;
-            if !parked[gate as usize]
-                || now.saturating_duration_since(ticket.parked_at()) < WINDOW_LEN
-            {
+            if !parked[gate as usize] {
                 continue;
             }
+            let is_aged = now.saturating_duration_since(ticket.parked_at()) >= WINDOW_LEN;
             match ticket.place() {
-                TicketPlace::Server(_) => {
+                TicketPlace::Server(_) if is_aged => {
                     let need = exchange.find_ask_test().map_or(0, |test| {
                         rules.calculate_server_need(gate, test.read_need())
                     });
@@ -1571,13 +1574,18 @@ impl ServerCore {
                 TicketPlace::Address => {
                     if let Some(test) = exchange.find_ask_test()
                         && let Some(ip) = guard.ip_counters()
+                        && self.jobs.shared.assert_address(
+                            gate,
+                            test.read_need(),
+                            ip,
+                            window,
+                            is_aged,
+                        )
                     {
-                        self.jobs
-                            .shared
-                            .assert_address(gate, test.read_need(), ip, window);
+                        self.jobs.shared.add_ready_address(self.jobs.worker, ip.key);
                     }
                 }
-                TicketPlace::Left => {}
+                TicketPlace::Server(_) | TicketPlace::Left => {}
             }
         }
         demands
@@ -2662,6 +2670,11 @@ impl QuicPeer {
         if self.connection.is_closed() {
             return false;
         }
+        let ip = self.guard.ip_counters().cloned();
+        if !jobs.shared.has_scope_clock(ip.as_deref(), true) {
+            clear_pace_marks(&mut self.exchanges);
+            return false;
+        }
         let backlogs = collect_backlogs(&self.exchanges, |_, exchange| exchange.unacked_len());
         let is_under_floor = calculate_held_sum(&backlogs) < RESPONSE_CHUNK_SIZE;
         let mut has_reset = false;
@@ -2671,11 +2684,14 @@ impl QuicPeer {
                 continue;
             };
             let is_upload = exchange.is_uploading();
+            if !jobs.shared.has_scope_clock(ip.as_deref(), is_upload) {
+                exchange.pace_mark = None;
+                continue;
+            }
             let level = if is_under_floor {
                 0
             } else {
-                let ip = self.guard.ip_counters().map(Arc::as_ref);
-                jobs.shared.calculate_pace_level(ip, is_upload)
+                jobs.shared.calculate_pace_level(ip.as_deref(), is_upload)
             };
             if !exchange.judge_backlog(&backlog, level, now, is_fresh) {
                 continue;
@@ -3079,6 +3095,11 @@ impl TcpPeer {
         if self.link.is_closing() {
             return false;
         }
+        let ip = self.guard.ip_counters().cloned();
+        if !shared.has_scope_clock(ip.as_deref(), true) {
+            clear_pace_marks(&mut self.exchanges);
+            return false;
+        }
         let mux = self.link.mux();
         let backlogs = collect_backlogs(&self.exchanges, |stream_id, _| {
             mux.queued_send_len(stream_id)
@@ -3091,11 +3112,14 @@ impl TcpPeer {
                 continue;
             };
             let is_upload = exchange.is_uploading();
+            if !shared.has_scope_clock(ip.as_deref(), is_upload) {
+                exchange.pace_mark = None;
+                continue;
+            }
             let level = if is_under_floor {
                 0
             } else {
-                let ip = self.guard.ip_counters().map(Arc::as_ref);
-                shared.calculate_pace_level(ip, is_upload)
+                shared.calculate_pace_level(ip.as_deref(), is_upload)
             };
             if !exchange.judge_backlog(&backlog, level, now, is_fresh) {
                 continue;

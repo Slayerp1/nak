@@ -414,14 +414,14 @@ pub(crate) struct RouteBound {
 
 impl RouteBound {
     pub(crate) fn bytes(&self) -> usize {
-        self.bytes.load(Ordering::Relaxed)
+        self.bytes.load(Ordering::SeqCst)
     }
 
-    fn raise(&self, len: usize) -> Option<usize> {
+    pub(crate) fn raise(&self, len: usize) -> Option<usize> {
         let bucket = len
             .next_power_of_two()
             .clamp(STATIC_CHUNK_SIZE, MAX_SQE_RECV_LEN as usize);
-        (self.bytes.fetch_max(bucket, Ordering::Relaxed) < bucket).then_some(bucket)
+        (self.bytes.fetch_max(bucket, Ordering::SeqCst) < bucket).then_some(bucket)
     }
 }
 

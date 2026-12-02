@@ -488,9 +488,10 @@ impl Exchange {
         self.counted_reply_len = 0;
     }
 
-    /// Installs a counted body with the length it keeps counted until its last slice leaves.
+    /// Installs a counted body. The exchange keeps the length of the largest body it installed counted until the send
+    /// ends, since the transport can still hold a slice of one body when the next is installed.
     pub(super) fn install_counted_body(&mut self, response: Response) {
-        self.counted_reply_len = response.body.len();
+        self.counted_reply_len = self.counted_reply_len.max(response.body.len());
         self.is_counted_reply = true;
         self.response = Some(response);
     }
@@ -914,8 +915,16 @@ pub(super) fn answer_gate_timeouts<K: Copy>(
             answered.push(GateTimeout { key, stops_body });
         }
     }
-    shared.record_gate_timeouts(answered.len(), now);
+    let bodies = answered.iter().filter(|timeout| timeout.stops_body).count();
+    shared.record_gate_timeouts(answered.len() - bodies, bodies, now);
     answered
+}
+
+/// Clears the marks of a peer whose scopes run no clock, so a clock that starts later judges from its first look.
+pub(super) fn clear_pace_marks<K>(exchanges: &mut HashMap<K, Exchange>) {
+    for exchange in exchanges.values_mut() {
+        exchange.pace_mark = None;
+    }
 }
 
 pub(super) struct GateTimeout<K> {

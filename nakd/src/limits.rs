@@ -36,6 +36,7 @@ pub(crate) const REJECTION_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_EXPIRY_POLL_SECS: u64 = 365 * SECS_PER_DAY;
 const REJECTION_COUNT: usize = 8;
 const BUSY_COUNT: usize = 2;
+const GATE_TIMEOUT_COUNT: usize = 2;
 const IP_SHARE_MULTIPLIER: usize = 8;
 const IP_SHARDS: usize = 64;
 const TRACKED_IPS_PER_CONNECTION: usize = 4;
@@ -289,7 +290,7 @@ pub(crate) struct SharedLimits {
     busy                   : [AtomicU64; BUSY_COUNT],
     reset_replies          : AtomicU64,
     reset_bodies           : AtomicU64,
-    gate_timeouts          : AtomicU64,
+    gate_timeouts          : [AtomicU64; GATE_TIMEOUT_COUNT],
     queued                 : [AtomicU64; GATE_COUNT],
     upstream_failures      : Mutex<Vec<UpstreamFailures>>,
     bound_rises            : Mutex<Vec<BoundRise>>,
@@ -384,7 +385,7 @@ impl SharedLimits {
             busy: std::array::from_fn(|_| AtomicU64::new(0)),
             reset_replies: AtomicU64::new(0),
             reset_bodies: AtomicU64::new(0),
-            gate_timeouts: AtomicU64::new(0),
+            gate_timeouts: Default::default(),
             queued: std::array::from_fn(|_| AtomicU64::new(0)),
             upstream_failures: Mutex::new(Vec::new()),
             bound_rises: Mutex::new(Vec::new()),
@@ -447,6 +448,13 @@ impl SharedLimits {
             || !book.ip_clocks.is_empty();
         self.has_running_clock.store(is_running, Ordering::SeqCst);
         book.stepped_window = window;
+    }
+
+    /// Whether a clock of a scope of an exchange runs: the server, its address, and the waiting bytes for an upload.
+    pub(crate) fn has_scope_clock(&self, ip: Option<&IpCounters>, is_upload: bool) -> bool {
+        self.server_clock.is_running()
+            || ip.is_some_and(|ip| ip.clock.is_running())
+            || (is_upload && self.waiting_clock.is_running())
     }
 
     /// The level of a scope applies while an ask waits on it, so a waiter that a pass served drives no pass after it.
@@ -687,6 +695,18 @@ impl SharedLimits {
     /// whose slot is taken stores a memory value of 0, so the drop of a slot wakes it and a release of memory does not,
     /// and after the bit it reads its slot once more and stores its memory value when the slot freed in between.
     pub(crate) fn install_head(&self, gate: Gate, line: &GateLine<Ask>) -> Option<usize> {
+        self.install_head_around(gate, line, || {})
+    }
+
+    /// The body of `install_head`, with `between` run after the stores and before the bit, where a release reads no
+    /// head. After the bit it reads the need and the slot again, since a job can raise the bound of a route and drop
+    /// its slot before the bit.
+    pub(crate) fn install_head_around(
+        &self,
+        gate: Gate,
+        line: &GateLine<Ask>,
+        between: impl FnOnce(),
+    ) -> Option<usize> {
         let server_line = self.server_line(gate);
         let bit = gate_bit(gate);
         server_line.count.store(line.len(), Ordering::SeqCst);
@@ -719,13 +739,25 @@ impl SharedLimits {
                 .gate_wake_below
                 .store(wake_below, Ordering::SeqCst);
         }
+        between();
         self.active_heads.fetch_or(bit, Ordering::SeqCst);
-        if !has_slot && self.has_server_slot(gate, need, Ordering::SeqCst) {
-            server_line.gate_wake_below.store(
-                self.rules.calculate_gate_wake_below(gate, need),
-                Ordering::SeqCst,
-            );
-        }
+        let need = if gate == Gate::Body {
+            need
+        } else {
+            let read = ask.test.read_need();
+            let has_slot_now = self.has_server_slot(gate, read, Ordering::SeqCst);
+            if read != need || has_slot_now != has_slot {
+                let wake_below = if has_slot_now {
+                    self.rules.calculate_gate_wake_below(gate, read)
+                } else {
+                    0
+                };
+                server_line
+                    .gate_wake_below
+                    .store(wake_below, Ordering::SeqCst);
+            }
+            read
+        };
         self.has_server_room(gate, need, Ordering::SeqCst)
             .then_some(ask.worker)
     }
@@ -761,16 +793,26 @@ impl SharedLimits {
         passes.then_some(worker)
     }
 
+    /// Returns whether the ask held at its address has room there, read at every tick of its thread, since the bound
+    /// of its route can rise past half the share with no release of the address after it. An ask without room that
+    /// waited one window asserts the clock of its address.
     pub(crate) fn assert_address(
         &self,
         gate: Gate,
         need: usize,
         ip: &Arc<IpCounters>,
         window: u64,
-    ) {
+        is_aged: bool,
+    ) -> bool {
         let order = Ordering::SeqCst;
-        if !self.has_ip_slot(gate, ip, order) || self.has_ip_room(gate, need, ip, order) {
-            return;
+        if !self.has_ip_slot(gate, ip, order) {
+            return false;
+        }
+        if self.has_ip_room(gate, need, ip, order) {
+            return true;
+        }
+        if !is_aged {
+            return false;
         }
         let jobs = ip.router_jobs.load(order);
         let ip_cap = self.rules.ip_cap;
@@ -782,14 +824,15 @@ impl SharedLimits {
                 _ => 0,
             };
             if need >= ip_cap {
-                return;
+                return false;
             }
             let excess = ip.waiting.load(order).saturating_sub(ip_cap / 2);
             (ip_cap.saturating_add(excess), need)
         };
-        if ip.clock.assert_starved(window, limit, demand) {
+        if ip.clock.assert_starved(window, limit, demand, 0) {
             self.record_clock_start(Some(ip));
         }
+        false
     }
 
     pub(crate) fn wake_worker(&self, worker: usize) {
@@ -830,6 +873,14 @@ impl SharedLimits {
     pub(crate) fn arm_credit_wait(&self, worker: usize) {
         self.credit_waiting_workers
             .fetch_or(1 << (worker % WORKER_BITS), Ordering::SeqCst);
+    }
+
+    /// Hands `key` to the list of ready addresses of `worker`, which its next resume serves.
+    pub(crate) fn add_ready_address(&self, worker: usize, key: IpKey) {
+        let waits = &self.worker_waits[worker].0;
+        let mut keys = waits.ready_keys.lock().expect("ready addresses poisoned");
+        keys.push(key);
+        waits.has_ready.store(true, Ordering::SeqCst);
     }
 
     /// Takes the addresses whose release woke `worker`, one load when the list is empty.
@@ -883,9 +934,11 @@ impl SharedLimits {
         self.arm_summary(now);
     }
 
-    pub(crate) fn record_gate_timeouts(&self, count: usize, now: Instant) {
-        if count > 0 {
-            self.gate_timeouts.fetch_add(count as u64, Ordering::SeqCst);
+    pub(crate) fn record_gate_timeouts(&self, sockets: usize, bodies: usize, now: Instant) {
+        if sockets + bodies > 0 {
+            for (counter, count) in self.gate_timeouts.iter().zip([sockets, bodies]) {
+                counter.fetch_add(count as u64, Ordering::SeqCst);
+            }
             self.arm_summary(now);
         }
     }
@@ -1193,14 +1246,23 @@ impl SharedLimits {
         )
     }
 
+    /// A line with one reason prints its label in brackets, and a line with both reasons counts each.
     fn take_gate_timeout_summary(&self, window: &str) -> Option<String> {
-        let timeouts = self.gate_timeouts.swap(0, Ordering::SeqCst);
-        (timeouts > 0).then(|| {
-            format!(
-                "returned Timeout for {}{window} (upstream_socket_gate)",
-                format_count(timeouts as usize, "request")
-            )
-        })
+        let counts = self
+            .gate_timeouts
+            .each_ref()
+            .map(|counter| counter.swap(0, Ordering::SeqCst));
+        let reasons = ["upstream_socket_gate", "request_body"];
+        let prefix = "returned Timeout for";
+        match counts {
+            [0, 0] => None,
+            [count, 0] | [0, count] => {
+                let reason = reasons[usize::from(counts[0] == 0)];
+                let requests = format_count(count as usize, "request");
+                Some(format!("{prefix} {requests}{window} ({reason})"))
+            }
+            _ => format_reason_line(prefix, "request", window, &reasons, &counts),
+        }
     }
 
     fn take_queued_summary(&self, window: &str) -> Option<String> {
@@ -1558,14 +1620,18 @@ impl SharedLimits {
         let waiting = self.waiting_request_bytes.load(order);
         let mut is_started = false;
         if gate == Gate::Body {
-            let need = need.max(demand);
-            if !rules.fits_global(used, need) {
+            let fit = need.max(demand);
+            if !rules.fits_global(used, fit) {
                 let limit = rules.cap.saturating_add(1);
-                is_started |= self.server_clock.assert_starved(window, limit, demand);
+                is_started |= self
+                    .server_clock
+                    .assert_starved(window, limit, demand, need);
             }
-            if !rules.fits_waiting(waiting, need) {
+            if !rules.fits_waiting(waiting, fit) {
                 let limit = rules.waiting_bound.saturating_add(1);
-                is_started |= self.waiting_clock.assert_starved(window, limit, demand);
+                is_started |= self
+                    .waiting_clock
+                    .assert_starved(window, limit, demand, need);
             }
         } else {
             let demand = match gate {
@@ -1578,7 +1644,10 @@ impl SharedLimits {
             let limit = rules
                 .cap
                 .saturating_add(waiting.saturating_sub(rules.cap / 2));
-            is_started = self.server_clock.assert_starved(window, limit, demand);
+            let min_demand = rules.calculate_server_need(gate, need);
+            is_started = self
+                .server_clock
+                .assert_starved(window, limit, demand, min_demand);
         }
         if is_started {
             self.record_clock_start(None);
@@ -1663,11 +1732,7 @@ impl SharedLimits {
         }
         let mask = ip.waiting_workers.swap(0, Ordering::SeqCst);
         self.for_each_masked_worker(mask, |worker| {
-            let waits = &self.worker_waits[worker].0;
-            let mut keys = waits.ready_keys.lock().expect("ready addresses poisoned");
-            keys.push(ip.key);
-            waits.has_ready.store(true, Ordering::SeqCst);
-            drop(keys);
+            self.add_ready_address(worker, ip.key);
             self.wake_worker(worker);
         });
     }

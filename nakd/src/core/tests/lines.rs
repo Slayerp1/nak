@@ -12,6 +12,7 @@ use super::memory::{
 use super::upstreams::{Client, Key, Link, Seen};
 use super::*;
 use crate::limits::BODY_TIMEOUT;
+use crate::limits::REJECTION_SUMMARY_INTERVAL;
 use crate::limits::clock::WINDOW_LEN;
 use crate::router::{Reply as RouteReply, RouteBound};
 use crate::test_support::NOW;
@@ -612,6 +613,140 @@ fn each_path_that_ends_a_parked_body_takes_its_ask_out_of_the_line_of_the_server
             harness.core.tcp.clear();
             drop((head, filler));
         }
+    }
+}
+
+#[test]
+fn an_ask_held_at_its_address_is_served_at_the_next_tick_once_the_bound_of_its_route_passes_half_the_share_with_no_release_of_the_address_on_both_transports()
+ {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let router = Router::new().query("/r", move |_| {
+            let len = if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                16 << 20
+            } else {
+                1
+            };
+            Ok(RouteReply::bytes(vec![3u8; len]))
+        });
+        let limits = ServerLimits {
+            max_memory_bytes: 128 << 20,
+            ..ServerLimits::default()
+        };
+        let mut harness = Harness::with_router(limits, router);
+        let shared = harness.core.shared().clone();
+        let ip_cap = shared.rules().ip_cap;
+        let address = ipv4_client(20, 50_000);
+        let mut held = Client::connect_at(&mut harness, transport, address);
+        let mut downloads = shared
+            .admit_tcp(IpKey::from_ip(address.ip()), harness.now)
+            .unwrap();
+        downloads.sync_memory(ip_cap - (32 << 10), 0);
+        let query = build_request(WIRE_OP_QUERY, b"", b"/r", b"", 0);
+        let key = held.send(&mut harness, &query);
+        assert_eq!(count_address_asks(&harness), 1, "{transport:?}");
+        let mut other = Client::connect_at(&mut harness, transport, ipv4_client(21, 50_000));
+        other.send(&mut harness, &query);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{transport:?}");
+        assert_eq!(
+            count_address_asks(&harness),
+            1,
+            "{transport:?} no release of the address wakes the ask"
+        );
+
+        harness.now = shared.started() + WINDOW_LEN;
+        harness.core.handle_timeout(harness.now);
+        assert_eq!(count_address_asks(&harness), 0, "{transport:?}");
+        assert_eq!(
+            held.read(&mut harness, key),
+            Seen::Done(build_unary_ok(&[3u8])),
+            "{transport:?}"
+        );
+        drop(downloads);
+    }
+}
+
+#[test]
+fn a_job_that_raises_the_bound_of_a_route_past_half_the_cap_and_drops_its_slot_between_the_stores_of_an_install_and_its_bit_lets_the_head_pass_there()
+ {
+    let (_polls, shared) = build_shared_with_polls(ServerLimits {
+        max_memory_bytes: 24 << 20,
+        ..ServerLimits::default()
+    });
+    let cap = shared.rules().cap;
+    let jobs: Vec<_> =
+        std::iter::from_fn(|| shared.try_acquire_router_job(None, STATIC_CHUNK_SIZE).ok())
+            .collect();
+    let mut holder = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
+    holder.sync_memory(cap - (32 << 10), 0);
+    let bound = RouteBound::new(STATIC_CHUNK_SIZE);
+    let ask = Ask {
+        worker: 0,
+        target: ExchangeTarget::Tcp {
+            id: TcpId(0),
+            stream_id: 0,
+        },
+        test: AskTest::Start(bound.clone()),
+    };
+    let key = IpKey::V4(9);
+    let (seq, passing) = {
+        let mut line = shared.lock_line(Gate::Start);
+        let seq = line.enter(key, STATIC_CHUNK_SIZE, ask);
+        let passing = shared.install_head_around(Gate::Start, &line, || {
+            bound.raise(16 << 20);
+            drop(jobs);
+        });
+        (seq, passing)
+    };
+    assert_eq!(
+        passing,
+        Some(0),
+        "the install reads the need of the bound that rose"
+    );
+    let mut line = shared.lock_line(Gate::Start);
+    line.remove(key, seq);
+    shared.install_head(Gate::Start, &line);
+    drop(line);
+    drop(holder);
+}
+
+#[test]
+fn a_parked_body_past_its_deadline_counts_as_request_body_in_the_line_of_timeouts_and_two_reasons_count_each_on_both_transports()
+ {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let router = Router::new().action("/up", |_| Ok(RouteReply::text("up")));
+        let mut harness = Harness::with_router(ServerLimits::default(), router);
+        let shared = harness.core.shared().clone();
+        let mut client = Client::connect_at(&mut harness, transport, ipv4_client(20, 50_000));
+        let filler = fill_memory_of_another_ip(&harness, 0);
+        client.send(
+            &mut harness,
+            &build_upload(WIRE_OP_ACTION, b"/up", &[1u8; 1024]),
+        );
+        assert_eq!(shared.line_count(Gate::Body), 1, "{transport:?}");
+        harness.now += BODY_TIMEOUT;
+        harness.core.handle_timeout(harness.now);
+        let read_timeouts = |now| {
+            shared
+                .run_housekeeping(now + REJECTION_SUMMARY_INTERVAL, 0)
+                .into_iter()
+                .filter(|line| line.starts_with("returned Timeout"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            read_timeouts(harness.now),
+            ["returned Timeout for 1 request (request_body)"],
+            "{transport:?}"
+        );
+        let now = harness.now + 2 * REJECTION_SUMMARY_INTERVAL;
+        shared.record_gate_timeouts(1, 1, now);
+        assert_eq!(
+            read_timeouts(now),
+            ["returned Timeout for 2 requests (upstream_socket_gate=1, request_body=1)"],
+            "{transport:?}"
+        );
+        drop(filler);
     }
 }
 

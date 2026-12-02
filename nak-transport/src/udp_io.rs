@@ -14,7 +14,7 @@ pub use quinn_udp::BATCH_SIZE as UDP_RECV_BATCH_SIZE;
 
 pub const UDP_RECV_BUFFER_SIZE: usize = UDP_RECV_SLICE_SIZE * BATCH_SIZE;
 const UDP_RECV_SLICE_SIZE: usize = 64 * 1024;
-const MAX_TRANSMIT_SEGMENTS: usize = 10;
+pub const MAX_TRANSMIT_SEGMENTS: usize = 10;
 const UDP_SOCKET_BUFFER_SIZE: usize = 2 << 20;
 const WSAENETRESET: i32 = 10052;
 #[cfg(windows)]

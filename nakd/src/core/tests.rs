@@ -24,7 +24,8 @@ use nak_abi::wire::{
     WIRE_OP_LIST_APPS, WIRE_OP_QUERY,
 };
 use nak_transport::{
-    IDLE_TIMEOUT, MuxEvent, SystemClock, build_client_quic_config, build_client_tls_config,
+    IDLE_TIMEOUT, MAX_TRANSMIT_SEGMENTS, MuxEvent, SystemClock, build_client_quic_config,
+    build_client_tls_config,
 };
 
 use super::exchange::{FLIGHT1_REQUEST_SIZE, REQUEST_SIZE};
@@ -1199,10 +1200,22 @@ impl Harness {
         loop {
             let mut has_moved = false;
             for client in clients.iter_mut() {
-                while let Some(transmit) = client.connection.poll_transmit(now, 1, &mut buffer) {
-                    let datagram = BytesMut::from(&buffer[..transmit.size]);
-                    self.core
-                        .handle_datagram(now, client.addr, Some(SERVER.ip()), None, datagram);
+                while let Some(transmit) =
+                    client
+                        .connection
+                        .poll_transmit(now, MAX_TRANSMIT_SEGMENTS, &mut buffer)
+                {
+                    let segment = transmit.segment_size.unwrap_or(transmit.size);
+                    for datagram in buffer[..transmit.size].chunks(segment) {
+                        let datagram = BytesMut::from(datagram);
+                        self.core.handle_datagram(
+                            now,
+                            client.addr,
+                            Some(SERVER.ip()),
+                            None,
+                            datagram,
+                        );
+                    }
                     buffer.clear();
                     has_moved = true;
                 }
@@ -1215,19 +1228,28 @@ impl Harness {
             if self.drain_jobs() {
                 has_moved = true;
             }
-            while let Some(transmit) = self.core.poll_transmit(now, 1, &mut buffer) {
-                let datagram = BytesMut::from(&buffer[..transmit.size]);
-                buffer.clear();
+            while let Some(transmit) =
+                self.core
+                    .poll_transmit(now, MAX_TRANSMIT_SEGMENTS, &mut buffer)
+            {
                 if let Some(client) = clients
                     .iter_mut()
                     .find(|client| client.addr == transmit.destination)
                 {
-                    let event =
-                        client
-                            .endpoint
-                            .handle(now, SERVER, None, None, datagram, &mut Vec::new());
-                    if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
-                        client.connection.handle_event(event);
+                    let segment = transmit.segment_size.unwrap_or(transmit.size);
+                    for datagram in buffer[..transmit.size].chunks(segment) {
+                        let datagram = BytesMut::from(datagram);
+                        let event = client.endpoint.handle(
+                            now,
+                            SERVER,
+                            None,
+                            None,
+                            datagram,
+                            &mut Vec::new(),
+                        );
+                        if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
+                            client.connection.handle_event(event);
+                        }
                     }
                     while let Some(event) = client.connection.poll_endpoint_events() {
                         if let Some(reply) = client.endpoint.handle_event(client.handle, event) {
@@ -1235,6 +1257,7 @@ impl Harness {
                         }
                     }
                 }
+                buffer.clear();
                 has_moved = true;
             }
             if !has_moved {

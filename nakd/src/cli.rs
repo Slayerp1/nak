@@ -428,12 +428,12 @@ fn format_help(binary: &str, has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
-        "      {} <N>      Maximum concurrent connections per IP or /64 (default: {DEFAULT_MAX_CONNECTIONS_PER_IP})",
+        "      {} <N>      Maximum concurrent connections per IP or /56 (default: {DEFAULT_MAX_CONNECTIONS_PER_IP})",
         flag("--max-connections-per-ip")
     );
     let _ = writeln!(
         help,
-        "      {} <N>       Maximum handshakes per 10s per IP or /64 (default: {DEFAULT_MAX_HANDSHAKES_PER_IP})",
+        "      {} <N>       Maximum handshakes per 10s per IP or /56 (default: {DEFAULT_MAX_HANDSHAKES_PER_IP})",
         flag("--max-handshakes-per-ip")
     );
     let _ = writeln!(

@@ -51,7 +51,7 @@ const IDLE_UPSTREAM_SOCKETS: usize = 64;
 const MIN_IDLE_UPSTREAM_SOCKETS: usize = 2;
 const NOFILE_HINT: &str = "LimitNOFILE= in a systemd unit, ulimit -n in a shell";
 
-/// Resource limits enforced across the server and per canonical client IP (`/32` IPv4, `/64` IPv6).
+/// Resource limits enforced across the server and per canonical client IP (`/32` IPv4, `/56` IPv6).
 /// `Default` uses `512 MiB` of buffer memory, `4096` connections, `64` connections per IP, `128` handshakes per 10 s
 /// per IP, and an upstream socket cap derived from `max_connections`. `Site::prepare` validates every field.
 #[rustfmt::skip]
@@ -61,9 +61,9 @@ pub struct ServerLimits {
     pub max_memory_bytes       : usize,
     /// Maximum concurrent QUIC and TCP connections across the server.
     pub max_connections        : usize,
-    /// Maximum concurrent connections from one client IP or `/64` prefix.
+    /// Maximum concurrent connections from one client IP or `/56` prefix.
     pub max_connections_per_ip : usize,
-    /// Maximum completed handshakes per 10 s window from one client IP or `/64` prefix.
+    /// Maximum completed handshakes per 10 s window from one client IP or `/56` prefix.
     pub max_handshakes_per_ip  : u32,
     /// Maximum concurrent sockets toward configured upstreams, at least 16. `None` sizes it as the larger of
     /// `max_connections` and 1024, and a server without an upstream refuses `Some`.

@@ -46,13 +46,13 @@ pub(crate) enum IpKey {
 }
 
 impl IpKey {
-    // @SECURITY Canonicalize IPv4-mapped IPv6 addresses first so dual-stack IPv4 peers bucket by /32 outside the zero /64
+    // @SECURITY Canonicalize IPv4-mapped IPv6 addresses first so dual-stack IPv4 peers bucket by /32 outside the zero /56
     pub(crate) fn from_ip(ip: IpAddr) -> Self {
         match ip.to_canonical() {
             IpAddr::V4(v4) => Self::V4(u32::from_be_bytes(v4.octets())),
             IpAddr::V6(v6) => {
-                let [a, b, c, d, e, f, g, h, ..] = v6.octets();
-                Self::V6Prefix(u64::from_be_bytes([a, b, c, d, e, f, g, h]))
+                let [a, b, c, d, e, f, g, ..] = v6.octets();
+                Self::V6Prefix(u64::from_be_bytes([a, b, c, d, e, f, g, 0]))
             }
         }
     }
@@ -994,7 +994,7 @@ impl SharedLimits {
     ) {
         if !table.contains_key(&ip_key) && table.len() >= self.max_ip_shard_entries {
             sweep_expired_ips(table, now);
-            // @SECURITY Drop idle rate-window entries under /64 churn while retaining any entry whose `IpCounters`
+            // @SECURITY Drop idle rate-window entries under /56 churn while retaining any entry whose `IpCounters`
             // are still held by an in-flight guard so a reconnecting IP cannot reset its active memory or file share
             if table.len() > self.max_ip_shard_entries / 2 {
                 table.retain(|_, entry| is_ip_retained(entry));

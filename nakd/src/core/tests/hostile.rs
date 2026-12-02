@@ -581,7 +581,7 @@ fn quic_retry_activates_strictly_above_128_half_open_and_validated_tokens_bypass
 }
 
 #[test]
-fn per_ip_caps_count_validated_peers_only_with_canonical_v4_and_v6_slash64_buckets() {
+fn per_ip_caps_count_validated_peers_only_with_canonical_v4_and_v6_slash56_buckets() {
     let limits = ServerLimits {
         max_connections_per_ip: 2,
         max_handshakes_per_ip: 3,
@@ -631,7 +631,7 @@ fn per_ip_caps_count_validated_peers_only_with_canonical_v4_and_v6_slash64_bucke
         .connect_tcp_at(SocketAddr::new(victim, 55_101))
         .expect("second validated victim connection succeeds");
 
-    // Dual-stack IPv4-mapped IPv6 buckets with 198.51.100.77 (/32), leaving the zero /64 prefix free
+    // Dual-stack IPv4-mapped IPv6 buckets with 198.51.100.77 (/32), leaving the zero /56 prefix free
     let mapped_v6 = IpAddr::V6(Ipv4Addr::new(198, 51, 100, 77).to_ipv6_mapped());
     assert!(
         harness
@@ -639,10 +639,10 @@ fn per_ip_caps_count_validated_peers_only_with_canonical_v4_and_v6_slash64_bucke
             .accept_tcp(SocketAddr::new(mapped_v6, 55_102), harness.now)
             .is_none()
     );
-    let loopback_slash64 = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 2));
+    let loopback_slash56 = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 2));
     assert!(
         harness
-            .connect_tcp_at(SocketAddr::new(loopback_slash64, 55_103))
+            .connect_tcp_at(SocketAddr::new(loopback_slash56, 55_103))
             .is_some()
     );
 
@@ -673,11 +673,11 @@ fn per_ip_caps_count_validated_peers_only_with_canonical_v4_and_v6_slash64_bucke
             .is_some()
     );
 
-    // IPv6 /64 prefix bucketing groups addresses in one /64 subnet while keeping adjacent /64 subnets separate
+    // IPv6 /56 prefix bucketing groups addresses in one /56 subnet while keeping adjacent /56 subnets separate
     let v6_a = IpAddr::V6("2001:db8:1:2::1".parse().unwrap());
-    let v6_b = IpAddr::V6("2001:db8:1:2::ffff".parse().unwrap());
-    let v6_c = IpAddr::V6("2001:db8:1:2::42".parse().unwrap());
-    let v6_other = IpAddr::V6("2001:db8:1:3::1".parse().unwrap());
+    let v6_b = IpAddr::V6("2001:db8:1:ff::1".parse().unwrap());
+    let v6_c = IpAddr::V6("2001:db8:1:3::42".parse().unwrap());
+    let v6_other = IpAddr::V6("2001:db8:1:100::1".parse().unwrap());
     assert!(
         harness
             .connect_tcp_at(SocketAddr::new(v6_a, 55_200))
@@ -2224,7 +2224,7 @@ fn releasing_memory_or_file_caps_wakes_all_registered_worker_polls() {
 }
 
 #[test]
-fn per_ip_table_sweeps_idle_slash64_entries_at_capacity_and_housekeeping() {
+fn per_ip_table_sweeps_idle_slash56_entries_at_capacity_and_housekeeping() {
     let limits = ServerLimits {
         max_connections: 1,
         ..ServerLimits::default()
@@ -2253,6 +2253,23 @@ fn per_ip_table_sweeps_idle_slash64_entries_at_capacity_and_housekeeping() {
     drop(held_file);
     shared.run_housekeeping(t0 + 2 * REJECTION_SUMMARY_INTERVAL, NOW + 120);
     assert_eq!(shared.tracked_ip_count(), 0);
+}
+
+#[test]
+fn two_ipv6_addresses_of_one_slash56_share_one_ip_entry_and_the_next_slash56_reads_a_second() {
+    let limits = ServerLimits::default();
+    let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
+    let now = Instant::now();
+    let admit = |address: &str| {
+        let ip = IpAddr::V6(address.parse().unwrap());
+        shared.admit_tcp(IpKey::from_ip(ip), now).unwrap()
+    };
+
+    let _first = admit("2001:db8:1:2::1");
+    let _same_slash56 = admit("2001:db8:1:ff::1");
+    assert_eq!(shared.tracked_ip_count(), 1);
+    let _next_slash56 = admit("2001:db8:1:100::1");
+    assert_eq!(shared.tracked_ip_count(), 2);
 }
 
 #[test]

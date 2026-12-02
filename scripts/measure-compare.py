@@ -2,13 +2,17 @@
 
     python scripts/measure-compare.py <base> <filter>
 
-Checks out `<base>` in a temporary git worktree with its own target folder and builds both trees with identical
-code alignment. Runs matching rows five times per build in alternating order, flipping which build runs first on
-each round, and prints each row's five medians and range. A working tree row counts as slower or faster when the
-median of its five runs falls outside the base range. Removes the temporary worktree and target folder before
-exiting, including after a failed build (a forced kill can leave them under the system temp directory).
+With `NAK_HOLD_FILE` set, creates that file, which other sessions read before each build, and waits until no `cargo`
+or `rustc` of another session runs. Checks out `<base>` in a temporary git worktree with its own target folder and
+builds both trees with identical code alignment. Runs matching rows five times per build in alternating order,
+flipping which build runs first on each round, and prints each row's five medians and range. A working tree row
+counts as slower or faster when the median of its five runs falls outside the base range. Removes the temporary
+worktree and target folder before exiting, including after a failed build (a forced kill can leave them under the
+system temp directory), and removes the hold file when it created it.
 """
 
+import csv
+import io
 import json
 import os
 import re
@@ -23,6 +27,9 @@ RUNS = 5
 ROW_LINE = re.compile(r"^(?:test \S+ \.\.\. )?(?P<name>.+): (?P<best>[0-9.]+) ms best, (?P<median>[0-9.]+) ms median, ")
 ROOT = Path(__file__).resolve().parent.parent
 ALIGNED_RUSTFLAGS = "-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=5"
+HOLD_VARIABLE = "NAK_HOLD_FILE"
+BUILD_PROCESSES = {"cargo", "rustc"}
+BUILD_POLL_SECONDS = 5
 
 
 def main():
@@ -33,11 +40,18 @@ def main():
         sys.exit("the filter is empty, give a part of the names of the rows to compare")
     started = time.monotonic()
     commit = find_commit(base)
+    hold_file = Path(os.environ[HOLD_VARIABLE]) if os.environ.get(HOLD_VARIABLE) else None
+    is_holding = hold_file is not None and not hold_file.exists()
+    if is_holding:
+        hold_file.parent.mkdir(parents=True, exist_ok=True)
+        hold_file.touch()
     work_dir = Path(tempfile.mkdtemp(prefix="nak-measure-compare-"))
     tree = work_dir / "tree"
     env = dict(os.environ, CARGO_INCREMENTAL="0", NAK_DATA_DIR=str(work_dir / "data"))
     (work_dir / "data").mkdir()
     try:
+        if hold_file is not None:
+            wait_for_other_builds()
         subprocess.run(["git", "worktree", "add", "--detach", str(tree), commit], cwd=ROOT, check=True)
         builds = {
             "base": build(tree, dict(env, CARGO_TARGET_DIR=str(work_dir / "target"))),
@@ -58,6 +72,8 @@ def main():
             subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=ROOT)
         shutil.rmtree(work_dir, ignore_errors=True)
         subprocess.run(["git", "worktree", "prune"], cwd=ROOT)
+        if is_holding:
+            hold_file.unlink(missing_ok=True)
     minutes, seconds = divmod(round(time.monotonic() - started), 60)
     print(f"\nThe comparison took {minutes} min {seconds} s.")
 
@@ -68,6 +84,34 @@ def find_commit(base):
     if found.returncode != 0:
         sys.exit(f"{base} is not a commit of this repository")
     return found.stdout.strip()
+
+
+def wait_for_other_builds():
+    """Waits until no `cargo` or `rustc` runs, since a build started before the hold file existed does not read it."""
+    is_reported = False
+    while True:
+        running = sorted(find_build_processes())
+        if not running:
+            return
+        if not is_reported:
+            print(f"waiting for {', '.join(running)} to finish", file=sys.stderr, flush=True)
+            is_reported = True
+        time.sleep(BUILD_POLL_SECONDS)
+
+
+def find_build_processes():
+    """Returns `name pid` of each `cargo` or `rustc` process, all of another session before the builds start."""
+    if os.name == "nt":
+        command = [
+            "powershell", "-NoProfile", "-Command",
+            "Get-CimInstance Win32_Process | Select-Object ProcessId,Name | ConvertTo-Csv -NoTypeInformation",
+        ]
+        listing = subprocess.run(command, capture_output=True, text=True, check=True).stdout
+        rows = [(row["ProcessId"], row["Name"].removesuffix(".exe")) for row in csv.DictReader(io.StringIO(listing))]
+    else:
+        listing = subprocess.run(["ps", "-eo", "pid=,comm="], capture_output=True, text=True, check=True).stdout
+        rows = [tuple(line.split(None, 1)) for line in listing.splitlines()]
+    return {f"{name} {pid}" for pid, name in rows if name in BUILD_PROCESSES}
 
 
 def build(tree, env):

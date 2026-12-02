@@ -1232,6 +1232,7 @@ impl Harness {
             id,
             link: TlsMux::new(ClientConnection::new(config, name).unwrap(), self.now),
             is_closed: false,
+            scratch: vec![0; TLS_MUX_SCRATCH_SIZE],
         };
         self.pump_tcp(&mut client);
         assert!(client.link.is_ready());
@@ -1342,9 +1343,11 @@ impl Harness {
     }
 
     fn push_tcp(&mut self, client: &mut TcpClient) -> bool {
-        let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
         let mut to_server = Vec::new();
-        client.link.write_tls(&mut scratch, &mut to_server).unwrap();
+        client
+            .link
+            .write_tls(&mut client.scratch, &mut to_server)
+            .unwrap();
         self.core.handle_tcp_bytes(client.id, &to_server, self.now);
         let ran_jobs = self.drain_jobs();
         !to_server.is_empty() || ran_jobs
@@ -1467,6 +1470,7 @@ struct TcpClient {
     id: TcpId,
     link: TlsMux,
     is_closed: bool,
+    scratch: Vec<u8>,
 }
 
 struct CappedWriter<'a> {

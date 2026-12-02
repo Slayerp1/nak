@@ -12,7 +12,7 @@ use std::io::{self, ErrorKind, Write};
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -181,16 +181,43 @@ pub(crate) enum Completion {
 pub(crate) struct CompletionSender {
     tx: Sender<Completion>,
     waker: Arc<Waker>,
+    is_waiting: Option<Arc<AtomicBool>>,
 }
 
 impl CompletionSender {
-    pub(crate) fn new(tx: Sender<Completion>, waker: Arc<Waker>) -> Self {
-        Self { tx, waker }
+    /// A sender that wakes its loop only while `is_waiting` is up, which the loop raises before it blocks.
+    pub(crate) fn with_wait_flag(
+        tx: Sender<Completion>,
+        waker: Arc<Waker>,
+        is_waiting: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            tx,
+            waker,
+            is_waiting: Some(is_waiting),
+        }
     }
 
     pub(crate) fn send(&self, completion: Completion) {
-        if self.tx.send(completion).is_ok() {
+        if self.tx.send(completion).is_err() {
+            return;
+        }
+        let wakes = self
+            .is_waiting
+            .as_ref()
+            .is_none_or(|is_waiting| is_waiting.swap(false, Ordering::SeqCst));
+        if wakes {
             let _ = self.waker.wake();
+        }
+    }
+
+    /// A sender that wakes its loop on every send, for the harness and the fuzz target.
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn new(tx: Sender<Completion>, waker: Arc<Waker>) -> Self {
+        Self {
+            tx,
+            waker,
+            is_waiting: None,
         }
     }
 }

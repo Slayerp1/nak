@@ -9,7 +9,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -55,6 +55,14 @@ const UPSTREAM_BUFFER_SIZE: usize = 64 * 1024;
 const IDLE_UPSTREAM_TTL: Duration = Duration::from_secs(25);
 const UDP_RECV_BATCH_BUDGET: usize = 64;
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
+// @PERF A spin open at every gap tripled the CPU per request at one connection, open under this gap it left that row as it was
+const DENSE_SUBMIT_GAP: Duration = Duration::from_micros(25);
+const MAX_SUBMIT_GAP_SAMPLE: Duration = Duration::from_millis(1);
+// @PERF With 50 µs and two spinners 64 QUIC connections of small queries went from 167,656 to 221,724 requests/s on the 5600
+const POOL_SPIN: Duration = Duration::from_micros(50);
+const MAX_POOL_SPINNERS: usize = 2;
+// @PERF The same run of the 5600, where a router job of a small query returns inside 30 µs
+const COMPLETION_SPIN: Duration = Duration::from_micros(30);
 const LOG_PREFIX: &str = "[nakd]";
 
 /// Running `nakd` server owning the I/O, disk-read, and optional router worker threads. Dropping `Server` signals
@@ -229,13 +237,26 @@ struct PoolJob<J> {
     reply: CompletionSender,
 }
 
+#[rustfmt::skip]
 struct PoolQueue<J> {
-    jobs: VecDeque<PoolJob<J>>,
-    stop: bool,
+    jobs        : VecDeque<PoolJob<J>>,
+    stop        : bool,
+    parked      : usize,
+    last_submit : Option<Instant>,
+    submit_gap  : Duration,
+}
+
+#[rustfmt::skip]
+struct PoolState<J> {
+    queue    : Mutex<PoolQueue<J>>,
+    wake     : Condvar,
+    queued   : AtomicUsize,
+    spinning : AtomicUsize,
+    is_dense : AtomicBool,
 }
 
 struct WorkerPool<J> {
-    queue: Arc<(Mutex<PoolQueue<J>>, Condvar)>,
+    state: Arc<PoolState<J>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -245,29 +266,32 @@ impl<J: Send + 'static> WorkerPool<J> {
         count: usize,
         run_job: impl Fn(J, &CompletionSender) -> Option<Completion> + Send + Sync + 'static,
     ) -> Result<Arc<Self>, String> {
-        let queue = Arc::new((
-            Mutex::new(PoolQueue {
+        let state = Arc::new(PoolState {
+            queue: Mutex::new(PoolQueue {
                 jobs: VecDeque::new(),
                 stop: false,
+                parked: 0,
+                last_submit: None,
+                submit_gap: MAX_SUBMIT_GAP_SAMPLE,
             }),
-            Condvar::new(),
-        ));
+            wake: Condvar::new(),
+            queued: AtomicUsize::new(0),
+            spinning: AtomicUsize::new(0),
+            is_dense: AtomicBool::new(false),
+        });
         let run_job = Arc::new(run_job);
         let mut threads = Vec::with_capacity(count);
         for index in 0..count {
-            let worker_queue = queue.clone();
+            let worker_state = state.clone();
             let worker_run_job = run_job.clone();
             match thread::Builder::new()
                 .name(format!("nakd-{name}-{index}"))
-                .spawn(move || run_pool_worker(&worker_queue, &*worker_run_job))
+                .spawn(move || run_pool_worker(&worker_state, &*worker_run_job))
             {
                 Ok(handle) => threads.push(handle),
                 Err(error) => {
-                    {
-                        let (lock, cvar) = &*queue;
-                        lock.lock().expect("pool queue poisoned").stop = true;
-                        cvar.notify_all();
-                    }
+                    state.queue.lock().expect("pool queue poisoned").stop = true;
+                    state.wake.notify_all();
                     for handle in threads {
                         let _ = handle.join();
                     }
@@ -276,30 +300,53 @@ impl<J: Send + 'static> WorkerPool<J> {
             }
         }
         Ok(Arc::new(Self {
-            queue,
+            state,
             threads: Mutex::new(threads),
         }))
     }
 }
 
 impl<J> WorkerPool<J> {
+    /// Queues a job and wakes a parked worker after the lock is released, when the spinners cannot take every job.
     fn submit(&self, job: PoolJob<J>) {
-        let (lock, cvar) = &*self.queue;
-        let mut guard = lock.lock().expect("pool queue poisoned");
-        if guard.stop {
-            return;
+        let state = &*self.state;
+        let wakes = {
+            let mut guard = state.queue.lock().expect("pool queue poisoned");
+            if guard.stop {
+                return;
+            }
+            let now = Instant::now();
+            if let Some(last) = guard.last_submit {
+                guard.submit_gap = calculate_submit_gap(guard.submit_gap, now - last);
+                state
+                    .is_dense
+                    .store(guard.submit_gap <= DENSE_SUBMIT_GAP, Ordering::Relaxed);
+            }
+            guard.last_submit = Some(now);
+            guard.jobs.push_back(job);
+            state.queued.fetch_add(1, Ordering::SeqCst);
+            wakes_parked_worker(
+                guard.parked,
+                guard.jobs.len(),
+                state.spinning.load(Ordering::SeqCst),
+            )
+        };
+        if wakes {
+            state.wake.notify_one();
         }
-        guard.jobs.push_back(job);
-        cvar.notify_one();
+    }
+
+    fn is_dense(&self) -> bool {
+        self.state.is_dense.load(Ordering::Relaxed)
     }
 
     fn shut_down(&self) {
         {
-            let (lock, cvar) = &*self.queue;
-            let mut guard = lock.lock().expect("pool queue poisoned");
+            let mut guard = self.state.queue.lock().expect("pool queue poisoned");
             guard.stop = true;
             guard.jobs.clear();
-            cvar.notify_all();
+            self.state.queued.store(0, Ordering::SeqCst);
+            self.state.wake.notify_all();
         }
         let mut threads = self.threads.lock().expect("pool threads poisoned");
         for handle in threads.drain(..) {
@@ -311,6 +358,57 @@ impl<J> WorkerPool<J> {
 impl<J> Drop for WorkerPool<J> {
     fn drop(&mut self) {
         self.shut_down();
+    }
+}
+
+impl<J> PoolState<J> {
+    /// Polls for a job for `POOL_SPIN` while submits are dense and fewer than `MAX_POOL_SPINNERS` workers spin. A
+    /// spinner that takes a job leaves the count under the lock, so a submit reads only the spinners still free. One
+    /// that finds no job leaves it before `wait_for_job` takes the lock, which reads the queue again.
+    fn spin_for_job(&self) -> Option<PoolJob<J>> {
+        if !self.is_dense.load(Ordering::Relaxed) {
+            return None;
+        }
+        if self.spinning.fetch_add(1, Ordering::SeqCst) < MAX_POOL_SPINNERS {
+            let deadline = Instant::now() + POOL_SPIN;
+            loop {
+                if self.queued.load(Ordering::SeqCst) > 0
+                    && let Ok(mut guard) = self.queue.try_lock()
+                {
+                    if guard.stop {
+                        break;
+                    }
+                    if let Some(job) = guard.jobs.pop_front() {
+                        self.queued.fetch_sub(1, Ordering::SeqCst);
+                        self.spinning.fetch_sub(1, Ordering::SeqCst);
+                        return Some(job);
+                    }
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
+        self.spinning.fetch_sub(1, Ordering::SeqCst);
+        None
+    }
+
+    /// Reads the queue under the lock and parks until a job comes, or returns `None` once the pool stops.
+    fn wait_for_job(&self) -> Option<PoolJob<J>> {
+        let mut guard = self.queue.lock().expect("pool queue poisoned");
+        loop {
+            if guard.stop {
+                return None;
+            }
+            if let Some(job) = guard.jobs.pop_front() {
+                self.queued.fetch_sub(1, Ordering::SeqCst);
+                return Some(job);
+            }
+            guard.parked += 1;
+            guard = self.wake.wait(guard).expect("pool queue poisoned");
+            guard.parked -= 1;
+        }
     }
 }
 
@@ -604,6 +702,7 @@ struct IoLoop {
     disk_pool           : Arc<WorkerPool<DiskRequest>>,
     router_pool         : Arc<WorkerPool<RouterJob>>,
     completions         : CompletionSender,
+    is_waiting          : Arc<AtomicBool>,
     completion_rx       : Receiver<Completion>,
     udp                 : Vec<UdpPort>,
     udp_queued          : Vec<bool>,
@@ -639,6 +738,7 @@ impl IoLoop {
         idle_upstream_sockets: usize,
     ) -> io::Result<Self> {
         let (completion_tx, completion_rx) = mpsc::channel();
+        let is_waiting = Arc::new(AtomicBool::new(false));
         let mut udp = Vec::new();
         for (index, socket) in sockets.udp.into_iter().enumerate() {
             udp.push(UdpPort::new(
@@ -662,7 +762,8 @@ impl IoLoop {
             poll,
             disk_pool,
             router_pool,
-            completions: CompletionSender::new(completion_tx, waker),
+            completions: CompletionSender::with_wait_flag(completion_tx, waker, is_waiting.clone()),
+            is_waiting,
             completion_rx,
             udp,
             udp_queued: vec![false; udp_count],
@@ -690,10 +791,15 @@ impl IoLoop {
         let mut events = Events::with_capacity(EVENT_CAPACITY);
         loop {
             let now = Instant::now();
-            let timeout = self
-                .find_next_deadline(now)
-                .map(|at| at.saturating_duration_since(now));
-            match self.poll.poll(&mut events, timeout) {
+            let timeout = if self.take_completions_before_wait(now) {
+                Some(Duration::ZERO)
+            } else {
+                self.find_next_deadline(now)
+                    .map(|at| at.saturating_duration_since(now))
+            };
+            let polled = self.poll.poll(&mut events, timeout);
+            self.is_waiting.store(false, Ordering::SeqCst);
+            match polled {
                 Ok(()) => {}
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
@@ -754,6 +860,42 @@ impl IoLoop {
         self.flush_udp(now);
         // @INVARIANT Submit jobs after `flush_links` and `flush_udp` so `ReadChunk` requests queued inside
         // `poll_tcp_bytes` leave in the same turn without waiting for another socket event
+        if self.submit_jobs() && self.router_pool.is_dense() {
+            self.spin_for_completions();
+        }
+    }
+
+    /// Raises the wait flag and then takes what came before it went up, since those sends found the flag down and
+    /// wrote no wake. Returns `true` when a completion came, with the flag down, so the next poll does not wait.
+    fn take_completions_before_wait(&mut self, now: Instant) -> bool {
+        self.is_waiting.swap(true, Ordering::SeqCst);
+        let mut has_completed = false;
+        while let Ok(completion) = self.completion_rx.try_recv() {
+            self.core.handle_completion(completion, now);
+            has_completed = true;
+        }
+        if has_completed {
+            self.is_waiting.store(false, Ordering::SeqCst);
+        }
+        has_completed
+    }
+
+    /// Polls the channel for `COMPLETION_SPIN` after a turn that handed a dense router pool a job, and sends what a
+    /// completion produced in the same turn.
+    fn spin_for_completions(&mut self) {
+        let deadline = Instant::now() + COMPLETION_SPIN;
+        let completion = loop {
+            match self.completion_rx.try_recv() {
+                Ok(completion) => break completion,
+                Err(_) if Instant::now() >= deadline => return,
+                Err(_) => std::hint::spin_loop(),
+            }
+        };
+        let now = Instant::now();
+        self.core.handle_completion(completion, now);
+        self.drain_completions(now);
+        self.flush_links(now);
+        self.flush_udp(now);
         self.submit_jobs();
     }
 
@@ -763,19 +905,25 @@ impl IoLoop {
         }
     }
 
-    fn submit_jobs(&mut self) {
+    /// Hands the jobs of the core to the pools and returns `true` when one went to the router pool.
+    fn submit_jobs(&mut self) -> bool {
+        let mut has_router_job = false;
         while let Some(job) = self.core.poll_job() {
             match job {
                 Job::Disk(request) => self.disk_pool.submit(PoolJob {
                     job: request,
                     reply: self.completions.clone(),
                 }),
-                Job::Router(job) => self.router_pool.submit(PoolJob {
-                    job,
-                    reply: self.completions.clone(),
-                }),
+                Job::Router(job) => {
+                    has_router_job = true;
+                    self.router_pool.submit(PoolJob {
+                        job,
+                        reply: self.completions.clone(),
+                    });
+                }
             }
         }
+        has_router_job
     }
 
     fn find_next_deadline(&self, now: Instant) -> Option<Instant> {
@@ -1319,27 +1467,24 @@ fn start_router_pool(count: usize) -> Result<Arc<WorkerPool<RouterJob>>, String>
 }
 
 fn run_pool_worker<J>(
-    queue: &(Mutex<PoolQueue<J>>, Condvar),
+    state: &PoolState<J>,
     run_job: &impl Fn(J, &CompletionSender) -> Option<Completion>,
 ) {
-    let (lock, cvar) = queue;
-    loop {
-        let job = {
-            let mut guard = lock.lock().expect("pool queue poisoned");
-            while guard.jobs.is_empty() && !guard.stop {
-                guard = cvar.wait(guard).expect("pool queue poisoned");
-            }
-            if guard.stop {
-                return;
-            }
-            guard.jobs.pop_front()
-        };
-        if let Some(job) = job
-            && let Some(completion) = run_job(job.job, &job.reply)
-        {
+    while let Some(job) = state.spin_for_job().or_else(|| state.wait_for_job()) {
+        if let Some(completion) = run_job(job.job, &job.reply) {
             job.reply.send(completion);
         }
     }
+}
+
+/// A parked worker is woken when the queue holds more jobs than the spinners can take.
+fn wakes_parked_worker(parked: usize, queued: usize, spinners: usize) -> bool {
+    parked > 0 && queued > spinners
+}
+
+/// The average gap between submits after one more sample, seven parts old to one part new.
+fn calculate_submit_gap(average: Duration, sample: Duration) -> Duration {
+    (average * 7 + sample.min(MAX_SUBMIT_GAP_SAMPLE)) / 8
 }
 
 /// Reads one byte of an idle socket. A `WouldBlock` returns `None`, which leaves the socket in step for the next

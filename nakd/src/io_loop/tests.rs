@@ -14,6 +14,7 @@ use nak_transport::{
     Clock, IDLE_TIMEOUT, MuxEvent, TLS_MUX_SCRATCH_SIZE, TlsMux, build_client_tls_config,
 };
 
+use crate::core::ExchangeTarget;
 use crate::counting_allocator::read_live_bytes;
 use crate::limits::REJECTION_SUMMARY_INTERVAL;
 use crate::router::{AppError, Reply};
@@ -810,6 +811,86 @@ fn each_bind_order_gives_one_port_to_tcp_and_udp_on_every_bind_address() {
             );
         }
     }
+}
+
+#[test]
+fn the_gap_of_submits_turns_dense_under_short_gaps_and_sparse_under_long_ones_with_a_sample_capped_at_1_ms()
+ {
+    let mut gap = MAX_SUBMIT_GAP_SAMPLE;
+    for _ in 0..64 {
+        gap = calculate_submit_gap(gap, Duration::from_micros(5));
+    }
+    assert!(gap <= DENSE_SUBMIT_GAP, "{gap:?}");
+    for _ in 0..64 {
+        gap = calculate_submit_gap(gap, Duration::from_micros(200));
+    }
+    assert!(gap > DENSE_SUBMIT_GAP, "{gap:?}");
+    assert_eq!(
+        calculate_submit_gap(Duration::ZERO, Duration::from_secs(5)),
+        MAX_SUBMIT_GAP_SAMPLE / 8
+    );
+}
+
+#[test]
+fn a_submit_wakes_a_parked_worker_when_the_queue_holds_more_jobs_than_the_spinners() {
+    assert!(wakes_parked_worker(1, 2, 1));
+    assert!(!wakes_parked_worker(1, 1, 1));
+    assert!(wakes_parked_worker(1, 1, 0));
+    assert!(!wakes_parked_worker(0, 2, 0));
+}
+
+#[test]
+fn a_sender_with_a_wait_flag_wakes_its_loop_once_while_the_flag_is_up_and_queues_every_completion()
+{
+    let mut poll = Poll::new().unwrap();
+    let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
+    let (tx, rx) = mpsc::channel();
+    let is_waiting = Arc::new(AtomicBool::new(true));
+    let sender = CompletionSender::with_wait_flag(tx, waker, is_waiting.clone());
+    let ready = || {
+        Completion::StreamReady(ExchangeTarget::Tcp {
+            id: TcpId(0),
+            stream_id: 1,
+        })
+    };
+    let mut events = Events::with_capacity(4);
+
+    sender.send(ready());
+    assert!(!is_waiting.load(Ordering::SeqCst));
+    poll.poll(&mut events, Some(Duration::ZERO)).unwrap();
+    assert_eq!(
+        events.iter().filter(|event| event.token() == WAKER).count(),
+        1
+    );
+
+    sender.send(ready());
+    poll.poll(&mut events, Some(Duration::ZERO)).unwrap();
+    assert_eq!(events.iter().count(), 0);
+    assert_eq!(rx.try_iter().count(), 2);
+}
+
+#[test]
+fn a_pool_with_every_worker_parked_runs_a_submitted_job_and_joins_its_workers_at_shut_down() {
+    let (ran_tx, ran_rx) = mpsc::channel();
+    let pool = WorkerPool::start("test", 2, move |job: u32, _: &CompletionSender| {
+        ran_tx.send(job).unwrap();
+        None
+    })
+    .unwrap();
+    while pool.state.queue.lock().unwrap().parked < 2 {
+        std::hint::spin_loop();
+    }
+    let poll = Poll::new().unwrap();
+    let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
+    let (reply_tx, _reply_rx) = mpsc::channel();
+    pool.submit(PoolJob {
+        job: 7,
+        reply: CompletionSender::new(reply_tx, waker),
+    });
+    assert_eq!(ran_rx.recv().unwrap(), 7);
+
+    pool.shut_down();
+    assert!(pool.threads.lock().unwrap().is_empty());
 }
 
 fn start_server(dir: &TempDir, keys: &TempDir, router: Router) -> Server {

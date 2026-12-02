@@ -437,22 +437,7 @@ impl SharedLimits {
     /// step of `window` returns there, so no thread reads a level of the window before while the step runs.
     pub(crate) fn step_clocks(&self, window: u64) {
         let mut book = self.clock_book.lock().expect("clock book poisoned");
-        if book.stepped_window >= window {
-            return;
-        }
-        self.server_clock.step(window);
-        self.waiting_clock.step(window);
-        book.ip_clocks.retain(|ip| {
-            ip.upgrade().is_some_and(|ip| {
-                ip.clock.step(window);
-                ip.clock.is_running()
-            })
-        });
-        let is_running = self.server_clock.is_running()
-            || self.waiting_clock.is_running()
-            || !book.ip_clocks.is_empty();
-        self.has_running_clock.store(is_running, Ordering::SeqCst);
-        book.stepped_window = window;
+        self.step_book(&mut book, window);
     }
 
     /// Whether a clock of a scope of an exchange runs: the server, its address, and the waiting bytes for an upload.
@@ -811,9 +796,7 @@ impl SharedLimits {
             let excess = ip.waiting.load(order).saturating_sub(ip_cap / 2);
             (ip_cap.saturating_add(excess), need)
         };
-        if ip.clock.assert_starved(window, limit, demand, 0) {
-            self.record_clock_start(Some(ip));
-        }
+        self.assert_clock(&ip.clock, Some(ip), window, limit, demand, 0);
         false
     }
 
@@ -1593,20 +1576,15 @@ impl SharedLimits {
         let rules = self.rules;
         let used = self.memory_used.load(order);
         let waiting = self.waiting_request_bytes.load(order);
-        let mut is_started = false;
         if gate == Gate::Body {
             let fit = need.max(demand);
             if !rules.fits_global(used, fit) {
                 let limit = rules.cap.saturating_add(1);
-                is_started |= self
-                    .server_clock
-                    .assert_starved(window, limit, demand, need);
+                self.assert_clock(&self.server_clock, None, window, limit, demand, need);
             }
             if !rules.fits_waiting(waiting, fit) {
                 let limit = rules.waiting_bound.saturating_add(1);
-                is_started |= self
-                    .waiting_clock
-                    .assert_starved(window, limit, demand, need);
+                self.assert_clock(&self.waiting_clock, None, window, limit, demand, need);
             }
         } else {
             let demand = match gate {
@@ -1620,32 +1598,61 @@ impl SharedLimits {
                 .cap
                 .saturating_add(waiting.saturating_sub(rules.cap / 2));
             let min_demand = rules.calculate_server_need(gate, need);
-            is_started = self
-                .server_clock
-                .assert_starved(window, limit, demand, min_demand);
-        }
-        if is_started {
-            self.record_clock_start(None);
+            self.assert_clock(&self.server_clock, None, window, limit, demand, min_demand);
         }
     }
 
-    /// A start in the middle of a run wakes no thread, since every thread with a peer has its tick armed then.
-    fn record_clock_start(&self, ip: Option<&Arc<IpCounters>>) {
+    /// Asserts `clock` under the lock of the book, in the window of the book after it stepped into `window`, so a
+    /// start lands in the window the next step leaves. A start lists the clock of `ip`, and the start that opens a run
+    /// raises the epoch and wakes every thread after the lock. A start inside a run wakes no thread, since every
+    /// thread with a peer has its tick armed then.
+    fn assert_clock(
+        &self,
+        clock: &Clock,
+        ip: Option<&Arc<IpCounters>>,
+        window: u64,
+        limit: usize,
+        demand: usize,
+        min_demand: usize,
+    ) {
         let opens_run = {
             let mut book = self.clock_book.lock().expect("clock book poisoned");
+            self.step_book(&mut book, window);
+            if !clock.assert_starved(book.stepped_window, limit, demand, min_demand) {
+                return;
+            }
             if let Some(ip) = ip {
                 book.ip_clocks.push(Arc::downgrade(ip));
             }
-            let opens_run = !self.has_running_clock.load(Ordering::SeqCst);
+            let opens_run = !self.has_running_clock.swap(true, Ordering::SeqCst);
             if opens_run {
                 self.clock_epoch.fetch_add(1, Ordering::SeqCst);
             }
-            self.has_running_clock.store(true, Ordering::SeqCst);
             opens_run
         };
         if opens_run {
             self.wake_all_workers();
         }
+    }
+
+    /// Steps every clock into `window` on the locked book, once a window, and stores whether a clock runs.
+    fn step_book(&self, book: &mut ClockBook, window: u64) {
+        if book.stepped_window >= window {
+            return;
+        }
+        self.server_clock.step(window);
+        self.waiting_clock.step(window);
+        book.ip_clocks.retain(|ip| {
+            ip.upgrade().is_some_and(|ip| {
+                ip.clock.step(window);
+                ip.clock.is_running()
+            })
+        });
+        let is_running = self.server_clock.is_running()
+            || self.waiting_clock.is_running()
+            || !book.ip_clocks.is_empty();
+        self.has_running_clock.store(is_running, Ordering::SeqCst);
+        book.stepped_window = window;
     }
 
     /// The part of the test of an address at `gate` that a release of its memory opens.

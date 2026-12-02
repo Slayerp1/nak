@@ -151,6 +151,10 @@ impl Clock {
     pub(crate) fn pass_below(&self) -> usize {
         self.pass_below.load(Ordering::SeqCst)
     }
+
+    pub(crate) fn window(&self) -> u64 {
+        self.state.lock().expect("clock poisoned").window
+    }
 }
 
 #[cfg(test)]

@@ -5,9 +5,14 @@ use quinn_proto::Dir;
 
 use nak_abi::wire::{MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
 
+use super::hostile::{drain_server_flight, feed_client_packets};
 use super::streams::read_tcp_stream;
+use super::upstreams::{Client, Seen};
 use super::*;
-use crate::limits::{HEADER_TIMEOUT, MemoryRules, fits_router_reserved, gate_passes, job_passes};
+use crate::limits::{
+    HEADER_TIMEOUT, MemoryRules, REJECTION_SUMMARY_INTERVAL, fits_router_reserved, gate_passes,
+    job_passes,
+};
 use crate::router::Reply as RouteReply;
 use crate::test_support::NOW;
 
@@ -22,12 +27,14 @@ const MODEL_REQUESTS: usize = 4;
 const MODEL_IPS: usize = 2;
 const MODEL_ROUTER_THREADS: usize = 2;
 const MODEL_DEPTH: usize = 3;
+const MAX_PAIR_CONNECTIONS: usize = 64;
 const FILE_CHUNKS: u8 = 3;
 const FILE_SLOTS: usize = 2;
 const SOCKET_SLOTS: usize = 2;
 const PHASE_BITS: usize = 5;
 const JOB_CODES: usize = UNIT_BODIES.len() * UNIT_BOUNDS.len();
-const PASSED_CODE: usize = 1 + UNIT_BODIES.len();
+const PARKED_CODE: usize = 1 + UNIT_BODIES.len();
+const PASSED_CODE: usize = PARKED_CODE + UNIT_BODIES.len();
 const RUNNING_CODE: usize = PASSED_CODE + JOB_CODES;
 const REPLIED_CODE: usize = RUNNING_CODE + JOB_CODES;
 const DRAINING_CODE: usize = REPLIED_CODE + JOB_CODES * UNIT_REPLIES.len();
@@ -61,6 +68,12 @@ fn a_walk_of_every_state_finds_a_passing_request_a_bounded_peak_and_no_refused_h
                     let report = walk.run();
                     assert_eq!(report.stuck_states, 0, "{row}");
                     assert_eq!(report.honest_refusals, 0, "{row}");
+                    let can_park = UNIT_BODIES
+                        .iter()
+                        .any(|&body| body > 0 && !walk.rules.is_oversized(UNIT_HEAD + body));
+                    if can_park {
+                        assert!(report.parked_states > 0, "{row}");
+                    }
                     let paused_heads = if has_paused_heads { UNIT_HEAD } else { 0 };
                     let alone = if largest_bound >= cap / 2 {
                         largest_bound
@@ -345,10 +358,13 @@ fn a_job_at_the_cap_of_its_ip_wakes_the_workers_when_its_ip_frees_a_slot() {
 }
 
 #[test]
-fn a_body_fits_the_global_cap_and_the_share_of_its_ip_exactly_and_an_upload_beside_two_chunks_fits_once_they_drop()
+fn a_body_fits_the_global_cap_and_the_share_of_its_ip_exactly_and_an_upload_beside_two_chunks_waits_for_them()
  {
     let now = Instant::now();
-    let shared = build_shared(64 << 20);
+    let (mut polls, shared) = build_shared_with_polls(ServerLimits {
+        max_memory_bytes: 64 << 20,
+        ..ServerLimits::default()
+    });
     let peer = shared.admit_tcp(IpKey::V4(1), now).unwrap();
     let ip_cap = shared.rules().ip_cap;
     assert_eq!(
@@ -356,17 +372,20 @@ fn a_body_fits_the_global_cap_and_the_share_of_its_ip_exactly_and_an_upload_besi
         MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_SIZE
     );
 
-    // A 16 MB upload beside two static chunks at the floor of the share is refused, and passes once they drop
+    // A 16 MB upload beside two static chunks at the floor of the share waits for them, and passes once they drop
     let mut chunks = shared.admit_tcp(IpKey::V4(1), now).unwrap();
     chunks.sync_memory(2 * STATIC_CHUNK_SIZE, 0);
-    let mut upload = peer.charge_waiting(24);
-    assert!(!peer.try_reserve_body(&mut upload, MAX_SQE_SEND_BYTES_PER_FRAME as usize));
+    let need = 24 + MAX_SQE_SEND_BYTES_PER_FRAME as usize;
+    assert!(peer.try_reserve_body(need, true).is_none());
+    assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
     drop(chunks);
-    assert!(peer.try_reserve_body(&mut upload, MAX_SQE_SEND_BYTES_PER_FRAME as usize));
-    let mut second = peer.charge_waiting(24);
+    assert!(polls.iter_mut().all(has_woken));
+    let upload = peer.try_reserve_body(need, true);
+    assert!(upload.is_some());
     let room = ip_cap - peer.ip_counters().unwrap().memory();
-    assert!(!peer.try_reserve_body(&mut second, room + 1));
-    assert!(peer.try_reserve_body(&mut second, room));
+    assert!(peer.try_reserve_body(room + 1, false).is_none());
+    let second = peer.try_reserve_body(room, false);
+    assert!(second.is_some());
     assert_eq!(peer.ip_counters().unwrap().memory(), ip_cap);
 
     // The upload of an IP that fills its share passes its gate on the bytes it brought
@@ -385,12 +404,11 @@ fn a_body_fits_the_global_cap_and_the_share_of_its_ip_exactly_and_an_upload_besi
 
     let small = build_shared(1 << 20);
     let peer = small.admit_tcp(IpKey::V4(4), now).unwrap();
-    let mut exact = peer.charge_waiting(0);
-    assert!(peer.try_reserve_body(&mut exact, 1 << 20));
-    let mut over = peer.charge_waiting(0);
-    assert!(!peer.try_reserve_body(&mut over, 1));
+    let exact = peer.try_reserve_body(1 << 20, false);
+    assert!(exact.is_some());
+    assert!(peer.try_reserve_body(1, false).is_none());
     assert_eq!(small.memory_used(), 1 << 20);
-    drop((exact, over));
+    drop(exact);
     assert_eq!(small.memory_used(), 0);
 }
 
@@ -399,13 +417,19 @@ fn a_16_mib_body_with_its_head_fits_an_idle_server_of_17_mib_and_a_body_past_the
  {
     let shared = build_shared(17 << 20);
     let peer = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
-    let mut honest = peer.charge_waiting(MAX_REQUEST_HEADERS_BYTES as usize);
-    assert!(peer.try_reserve_body(&mut honest, MAX_SQE_SEND_BYTES_PER_FRAME as usize));
+    let honest = peer.try_reserve_body(
+        MAX_REQUEST_HEADERS_BYTES as usize + MAX_SQE_SEND_BYTES_PER_FRAME as usize,
+        false,
+    );
+    assert!(honest.is_some());
     let other = shared.admit_tcp(IpKey::V4(2), Instant::now()).unwrap();
-    let mut next = other.charge_waiting(24);
-    assert!(!other.try_reserve_body(&mut next, STATIC_CHUNK_SIZE));
+    assert!(
+        other
+            .try_reserve_body(24 + STATIC_CHUNK_SIZE, false)
+            .is_none()
+    );
     assert_eq!(shared.waiting_request_bytes(), shared.memory_used());
-    drop((honest, next));
+    drop(honest);
     assert_eq!(shared.waiting_request_bytes(), 0);
 }
 
@@ -432,9 +456,11 @@ fn a_body_that_the_share_of_its_ip_or_the_cap_refuses_does_not_move_a_counter_or
     assert!(shared.try_acquire_router_job(None, body_len).is_none());
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
 
-    let mut at_share = full.charge_waiting(24);
     let before = shared.collect_counters();
-    assert!(!full.try_reserve_body(&mut at_share, STATIC_CHUNK_SIZE));
+    assert!(
+        full.try_reserve_body(24 + STATIC_CHUNK_SIZE, false)
+            .is_none()
+    );
     assert_eq!(
         shared.collect_counters(),
         before,
@@ -442,9 +468,8 @@ fn a_body_that_the_share_of_its_ip_or_the_cap_refuses_does_not_move_a_counter_or
     );
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
 
-    let mut past_cap = second.charge_waiting(24);
     let before = shared.collect_counters();
-    assert!(!second.try_reserve_body(&mut past_cap, body_len));
+    assert!(second.try_reserve_body(24 + body_len, false).is_none());
     assert_eq!(shared.collect_counters(), before, "the cap refuses");
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
     drop(others);
@@ -452,7 +477,6 @@ fn a_body_that_the_share_of_its_ip_or_the_cap_refuses_does_not_move_a_counter_or
         polls.iter_mut().all(has_woken),
         "a release wakes the job waiters that the refused job stored"
     );
-    drop((at_share, past_cap));
 }
 
 #[test]
@@ -708,14 +732,52 @@ fn a_router_reply_past_one_chunk_stays_counted_whole_while_its_client_reads_it_o
 }
 
 #[test]
-fn an_action_with_a_body_at_a_full_memory_counter_answers_busy_at_once_on_both_transports() {
+fn an_action_with_a_body_at_a_full_memory_counter_parks_and_passes_when_memory_frees_on_both_transports()
+ {
     let upload = build_upload(WIRE_OP_ACTION, b"/grow", &[1u8; 1024]);
+    let head_len = upload.len() - 1024;
     for transport in [Transport::Quic, Transport::Tcp] {
         let router = Router::new().action("/grow", |_| Ok(RouteReply::text("grown")));
         let mut harness = Harness::with_router(ServerLimits::default(), router);
+        let reply = match transport {
+            Transport::Quic => {
+                let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+                let mut client = harness.connect_quic(config);
+                let filler = fill_memory(&harness);
+                let before = harness.core.shared().collect_counters();
+                let stream = client.write(&upload, true);
+                harness.pump_quic(&mut client);
+                assert_eq!(count_parked_bodies(&harness), 1, "{transport:?}");
+                assert_eq!(
+                    harness.core.shared().collect_counters(),
+                    before,
+                    "{transport:?} a parked body does not move a counter"
+                );
+                drop(filler);
+                harness.core.resume_memory_paused(harness.now);
+                harness.pump_quic(&mut client);
+                client.read(stream)
+            }
+            Transport::Tcp => {
+                let mut client = harness.connect_tcp();
+                let filler = fill_memory(&harness);
+                let before = harness.core.shared().collect_counters();
+                let stream = send_tcp_upload(&mut client, &upload, head_len, true);
+                harness.pump_tcp(&mut client);
+                assert_eq!(count_parked_bodies(&harness), 1, "{transport:?}");
+                assert_eq!(
+                    harness.core.shared().collect_counters(),
+                    before,
+                    "{transport:?} a parked body does not move a counter"
+                );
+                drop(filler);
+                harness.core.resume_memory_paused(harness.now);
+                harness.read_tcp_reply(&mut client, stream)
+            }
+        };
         assert_eq!(
-            ask_at_full_memory(&mut harness, transport, &upload, upload.len() - 1024),
-            Reply::Bytes(build_gateway_error(TRANSPORT_ERR_BUSY)),
+            reply,
+            Reply::Bytes(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"grown")),
             "{transport:?}"
         );
     }
@@ -760,7 +822,7 @@ fn a_request_that_needs_no_memory_answers_at_once_at_a_full_memory_counter_on_bo
 }
 
 #[test]
-fn a_reserved_body_finishes_beside_eight_streams_that_sent_a_head_and_64_kib_at_a_full_memory_counter_on_both_transports()
+fn a_reserved_body_finishes_beside_eight_bodies_at_a_full_memory_counter_where_two_park_and_six_get_busy_on_both_transports()
  {
     let body = vec![9u8; 256 * 1024];
     let upload = build_upload(WIRE_OP_ACTION, b"/up", &body);
@@ -787,6 +849,7 @@ fn a_reserved_body_finishes_beside_eight_streams_that_sent_a_head_and_64_kib_at_
                         .write(&refused);
                 }
                 harness.pump_quic(&mut client);
+                assert_eq!(count_parked_bodies(&harness), 2);
                 harness.write_quic(&mut client, stream, &upload[first..], true);
                 client.read(stream)
             }
@@ -819,6 +882,7 @@ fn a_reserved_body_finishes_beside_eight_streams_that_sent_a_head_and_64_kib_at_
                     );
                 }
                 harness.pump_tcp(&mut client);
+                assert_eq!(count_parked_bodies(&harness), 2);
                 client.link.mux_mut().send_data(
                     stream,
                     Bytes::copy_from_slice(&upload[first..]),
@@ -832,7 +896,406 @@ fn a_reserved_body_finishes_beside_eight_streams_that_sent_a_head_and_64_kib_at_
             Reply::Bytes(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"262144")),
             "{transport:?}"
         );
+        assert_eq!(
+            take_busy_lines(&harness),
+            ["returned Busy for 6 requests (body=6)"],
+            "{transport:?}"
+        );
     }
+}
+
+#[test]
+fn a_parked_body_wakes_on_a_release_of_memory_and_of_waiting_bytes_and_a_release_without_room_for_a_byte_wakes_none()
+ {
+    let (mut polls, shared) = build_shared_with_polls(ServerLimits {
+        max_memory_bytes: 64 << 20,
+        ..ServerLimits::default()
+    });
+    let now = Instant::now();
+    let rules = shared.rules();
+    let need = 24 + STATIC_CHUNK_SIZE;
+    let peer = shared.admit_tcp(IpKey::V4(1), now).unwrap();
+    let mut others = shared.admit_tcp(IpKey::V4(2), now).unwrap();
+    let drain = |polls: &mut [Poll]| {
+        polls.iter_mut().for_each(|poll| {
+            has_woken(poll);
+        })
+    };
+
+    others.sync_memory(rules.cap + need, 0);
+    assert!(peer.try_reserve_body(need, true).is_none());
+    others.sync_memory(rules.cap, 0);
+    assert!(
+        polls.iter_mut().all(|poll| !has_woken(poll)),
+        "a release that leaves the counter at the cap"
+    );
+    others.sync_memory(rules.cap - need, 0);
+    assert!(polls.iter_mut().all(has_woken), "a release of memory");
+    let body = peer.try_reserve_body(need, true);
+    assert!(body.is_some());
+    drop(body);
+    others.sync_memory(0, 0);
+    drain(&mut polls);
+
+    let full = rules.waiting_bound + need;
+    others.sync_memory(full, full);
+    assert!(peer.try_reserve_body(need, true).is_none());
+    others.sync_memory(full, rules.waiting_bound);
+    assert!(
+        polls.iter_mut().all(|poll| !has_woken(poll)),
+        "a release that leaves the waiting bytes at their bound"
+    );
+    others.sync_memory(full, rules.waiting_bound - need);
+    assert!(
+        polls.iter_mut().all(has_woken),
+        "a release of waiting bytes"
+    );
+    let body = peer.try_reserve_body(need, true);
+    assert!(body.is_some());
+    drop(body);
+    others.sync_memory(0, 0);
+    drain(&mut polls);
+
+    others.sync_memory(rules.cap, 0);
+    assert!(shared.is_globally_body_blocked());
+    others.sync_memory(rules.cap - 1, 0);
+    assert!(
+        polls.iter_mut().all(has_woken),
+        "a release after a blocked gate of bodies"
+    );
+    drop(others);
+}
+
+#[test]
+fn a_tcp_client_that_pushes_past_its_stream_window_on_a_parked_body_stays_at_64_kib_less_its_head()
+{
+    let router = Router::new().action("/up", |_| Ok(RouteReply::text("up")));
+    let mut harness = Harness::with_router(ServerLimits::default(), router);
+    let body = vec![3u8; 1 << 20];
+    let upload = build_upload(WIRE_OP_ACTION, b"/up", &body);
+    let head_len = upload.len() - body.len();
+    let mut client = harness.connect_tcp();
+    let filler = fill_memory_of_another_ip(&harness, body.len() / 2);
+    let before = harness.core.shared().collect_counters();
+    let stream = send_tcp_upload(&mut client, &upload, head_len, false);
+    for _ in 0..4 {
+        harness.pump_tcp(&mut client);
+    }
+    let peer = &harness.core.tcp[&client.id];
+    assert!(!peer.link.mux().is_credit_paused());
+    let exchange = &peer.exchanges[&stream];
+    assert!(exchange.is_body_parked());
+    assert_eq!(exchange.received, MUX_INITIAL_REQ_STREAM_CREDIT as usize);
+    assert_eq!(
+        harness.core.shared().collect_counters(),
+        before,
+        "a parked body does not move a counter"
+    );
+    drop(filler);
+}
+
+#[test]
+fn a_quic_stream_with_a_parked_body_keeps_its_bytes_in_quinn_and_its_reset_is_seen_without_a_read()
+{
+    let router = Router::new().action("/up", |_| Ok(RouteReply::text("up")));
+    let mut harness = Harness::with_router(ServerLimits::default(), router);
+    let body = vec![3u8; 256 * 1024];
+    let upload = build_upload(WIRE_OP_ACTION, b"/up", &body);
+    let head_len = upload.len() - body.len();
+    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let mut client = harness.connect_quic(config);
+    let filler = fill_memory(&harness);
+    let before = harness.core.shared().collect_counters();
+    let stream = client.connection.streams().open(Dir::Bi).unwrap();
+    for part in upload.chunks(16 * 1024).take(3) {
+        let _ = client.connection.send_stream(stream).write(part);
+        harness.pump_quic(&mut client);
+    }
+    let read_bytes = |harness: &Harness| {
+        harness
+            .core
+            .quic
+            .values()
+            .find_map(|peer| peer.exchanges.get(&stream))
+            .map(|exchange| (exchange.is_body_parked(), exchange.received))
+    };
+    assert_eq!(read_bytes(&harness), Some((true, head_len)));
+    assert_eq!(
+        harness.core.shared().collect_counters(),
+        before,
+        "a parked body does not move a counter"
+    );
+
+    client
+        .connection
+        .send_stream(stream)
+        .reset(VarInt::from_u32(ERR_CANCELLED))
+        .unwrap();
+    harness.pump_quic(&mut client);
+    assert_eq!(read_bytes(&harness), None);
+    assert_eq!(harness.core.shared().collect_counters(), before);
+    drop(filler);
+}
+
+#[test]
+fn of_two_parked_bodies_of_16_mib_and_1_kib_on_one_connection_the_small_one_passes_beside_its_room_on_both_transports()
+ {
+    let large = build_request(
+        WIRE_OP_ACTION,
+        b"",
+        b"/up",
+        b"",
+        MAX_SQE_SEND_BYTES_PER_FRAME,
+    );
+    let large_len = large.len() + MAX_SQE_SEND_BYTES_PER_FRAME as usize;
+    let small = build_upload(WIRE_OP_ACTION, b"/up", &[2u8; 1024]);
+    let small_head = small.len() - 1024;
+    let up = Reply::Bytes(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"up"));
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let router = Router::new().action("/up", |_| Ok(RouteReply::text("up")));
+        let mut harness = Harness::with_router(ServerLimits::default(), router);
+        let cap = harness.core.shared().rules().cap;
+        let mut filler = fill_memory_of_another_ip(&harness, 0);
+        let addrs = (0..MAX_PAIR_CONNECTIONS as u8)
+            .map(|host| ipv4_client(40 + host, 54_100 + u16::from(host)));
+        let mut is_large_first = false;
+        let pairs = match transport {
+            Transport::Quic => {
+                let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+                let mut clients: Vec<(QuicClient, StreamId)> = Vec::new();
+                for addr in addrs {
+                    let mut client = harness.connect_quic_at(config.clone(), addr);
+                    client.write(&large, false);
+                    let stream = client.write(&small, true);
+                    harness.pump_quic(&mut client);
+                    clients.push((client, stream));
+                    let peer = harness
+                        .core
+                        .quic
+                        .values()
+                        .find(|peer| peer.connection.remote_address() == addr)
+                        .unwrap();
+                    if find_first_parked_len(&peer.exchanges) == Some(large_len) {
+                        is_large_first = true;
+                        break;
+                    }
+                }
+                assert_eq!(count_parked_bodies(&harness), 2 * clients.len());
+                filler.sync_memory(cap - (1 << 20), 0);
+                harness.core.resume_memory_paused(harness.now);
+                let mut links: Vec<&mut QuicClient> =
+                    clients.iter_mut().map(|(client, _)| client).collect();
+                harness.pump_quic_clients(&mut links);
+                for (client, stream) in &mut clients {
+                    assert_eq!(client.read(*stream), up, "{transport:?}");
+                }
+                clients.len()
+            }
+            Transport::Tcp => {
+                let mut clients: Vec<(TcpClient, u32)> = Vec::new();
+                for addr in addrs {
+                    let mut client = harness.connect_tcp_at(addr).unwrap();
+                    client
+                        .link
+                        .mux_mut()
+                        .open_stream(large.clone(), MUX_FILE_INITIAL_CREDIT, false)
+                        .unwrap();
+                    let stream = send_tcp_upload(&mut client, &small, small_head, true);
+                    harness.pump_tcp(&mut client);
+                    let exchanges = &harness.core.tcp[&client.id].exchanges;
+                    let is_found = find_first_parked_len(exchanges) == Some(large_len);
+                    clients.push((client, stream));
+                    if is_found {
+                        is_large_first = true;
+                        break;
+                    }
+                }
+                assert_eq!(count_parked_bodies(&harness), 2 * clients.len());
+                filler.sync_memory(cap - (1 << 20), 0);
+                harness.core.resume_memory_paused(harness.now);
+                for (client, stream) in &mut clients {
+                    assert_eq!(harness.read_tcp_reply(client, *stream), up, "{transport:?}");
+                }
+                clients.len()
+            }
+        };
+        assert!(
+            is_large_first,
+            "{transport:?} a pair whose body of 16 MiB the gate of bodies tries first"
+        );
+        assert_eq!(count_parked_bodies(&harness), pairs);
+        filler.sync_memory(0, 0);
+    }
+}
+
+#[test]
+fn a_reset_and_a_stop_of_a_parked_body_free_its_head_and_its_place_among_the_two_on_both_transports()
+ {
+    let parked = build_request(WIRE_OP_ACTION, b"", b"/up", b"", 1 << 20);
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let router = Router::new().action("/up", |_| Ok(RouteReply::text("up")));
+        let mut harness = Harness::with_router(ServerLimits::default(), router);
+        let mut client = Client::connect(&mut harness, transport);
+        let filler = fill_memory(&harness);
+        let before = harness.core.shared().collect_counters();
+        let first = client.send_open(&mut harness, &parked);
+        let second = client.send_open(&mut harness, &parked);
+        let third = client.send_open(&mut harness, &parked);
+        assert_eq!(
+            client.read(&mut harness, third),
+            Seen::Done(build_gateway_error(TRANSPORT_ERR_BUSY)),
+            "{transport:?} a third body"
+        );
+        client.wait(&mut harness, Duration::from_millis(30));
+        assert_eq!(
+            harness.core.shared().collect_counters(),
+            before,
+            "{transport:?} two parked bodies and a third answered Busy do not move a counter"
+        );
+
+        client.reset_request(&mut harness, first);
+        assert_eq!(count_parked_bodies(&harness), 1, "{transport:?} a reset");
+        assert_eq!(
+            harness.core.shared().collect_counters(),
+            before,
+            "{transport:?} a reset"
+        );
+        client.send_open(&mut harness, &parked);
+        assert_eq!(count_parked_bodies(&harness), 2, "{transport:?}");
+
+        client.stop(&mut harness, second, ERR_CANCELLED);
+        assert_eq!(count_parked_bodies(&harness), 1, "{transport:?} a stop");
+        assert_eq!(
+            harness.core.shared().collect_counters(),
+            before,
+            "{transport:?} a stop"
+        );
+        assert_ne!(
+            harness.find_recv_done(second),
+            Some(false),
+            "{transport:?} the body of a stopped request is stopped"
+        );
+        client.send_open(&mut harness, &parked);
+        assert_eq!(count_parked_bodies(&harness), 2, "{transport:?}");
+        assert_eq!(
+            take_busy_lines(&harness),
+            ["returned Busy for 1 request (body=1)"],
+            "{transport:?}"
+        );
+        drop(filler);
+    }
+}
+
+#[test]
+fn a_promoted_body_past_64_kib_reads_and_returns_its_window_in_the_turn_of_its_promotion_on_both_transports()
+ {
+    let body = vec![6u8; 256 * 1024];
+    let upload = build_upload(WIRE_OP_ACTION, b"/up", &body);
+    let head_len = upload.len() - body.len();
+    let reply = Reply::Bytes(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"262144"));
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let router = Router::new().action("/up", |request| {
+            Ok(RouteReply::text(request.body().len().to_string()))
+        });
+        let mut harness = Harness::with_router(ServerLimits::default(), router);
+        match transport {
+            Transport::Quic => {
+                let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+                let mut client = harness.connect_quic(config);
+                let filler = fill_memory_of_another_ip(&harness, 0);
+                let stream = client.connection.streams().open(Dir::Bi).unwrap();
+                let sent = client
+                    .connection
+                    .send_stream(stream)
+                    .write(&upload)
+                    .unwrap();
+                harness.pump_quic(&mut client);
+                assert!(sent < upload.len());
+                assert!(matches!(
+                    client.connection.send_stream(stream).write(&upload[sent..]),
+                    Err(WriteError::Blocked)
+                ));
+                drop(filler);
+                harness.core.resume_memory_paused(harness.now);
+                let received = harness
+                    .core
+                    .quic
+                    .values()
+                    .find_map(|peer| peer.exchanges.get(&stream))
+                    .map(|exchange| exchange.received);
+                assert_eq!(
+                    received,
+                    Some(sent),
+                    "the bytes held in quinn read at the promotion"
+                );
+                let flight = drain_server_flight(&mut harness.core, harness.now);
+                feed_client_packets(&mut client, &flight, harness.now);
+                let written = client
+                    .connection
+                    .send_stream(stream)
+                    .write(&upload[sent..])
+                    .unwrap_or(0);
+                assert!(
+                    written > 0,
+                    "the window of the stream returns in the flight of the promotion"
+                );
+                harness.pump_quic(&mut client);
+                harness.write_quic(&mut client, stream, &upload[sent + written..], true);
+                assert_eq!(client.read(stream), reply);
+            }
+            Transport::Tcp => {
+                let mut client = harness.connect_tcp();
+                let filler = fill_memory_of_another_ip(&harness, 0);
+                let stream = send_tcp_upload(&mut client, &upload, head_len, true);
+                harness.pump_tcp(&mut client);
+                assert_eq!(count_parked_bodies(&harness), 1);
+                let queued = client.link.mux().queued_send_len(stream);
+                assert!(queued > 0);
+                drop(filler);
+                harness.core.resume_gate(Gate::Body, harness.now, None);
+                assert_eq!(count_parked_bodies(&harness), 0);
+                assert!(harness.core.tcp[&client.id].link.mux().is_credit_paused());
+                let mut to_client = Vec::new();
+                harness
+                    .core
+                    .poll_tcp_bytes(client.id, &mut to_client, harness.now);
+                client
+                    .link
+                    .feed_tls(&to_client, harness.now, &mut Vec::new())
+                    .unwrap();
+                let mut to_server = Vec::new();
+                client
+                    .link
+                    .write_tls(&mut client.scratch, &mut to_server)
+                    .unwrap();
+                assert!(
+                    client.link.mux().queued_send_len(stream) < queued,
+                    "the stream credit of the promotion reaches the client under a paused connection credit"
+                );
+                harness
+                    .core
+                    .handle_tcp_bytes(client.id, &to_server, harness.now);
+                assert_eq!(harness.read_tcp_reply(&mut client, stream), reply);
+            }
+        }
+    }
+}
+
+/// The bodies that wait at the gate of bodies, on every connection of both transports.
+pub(super) fn count_parked_bodies(harness: &Harness) -> usize {
+    let quic = harness
+        .core
+        .quic
+        .values()
+        .flat_map(|peer| peer.exchanges.values());
+    let tcp = harness
+        .core
+        .tcp
+        .values()
+        .flat_map(|peer| peer.exchanges.values());
+    quic.chain(tcp)
+        .filter(|exchange| exchange.is_body_parked())
+        .count()
 }
 
 pub(super) fn assert_counted_whole(harness: &Harness, len: usize) {
@@ -850,18 +1313,55 @@ pub(super) fn has_woken(poll: &mut Poll) -> bool {
     !events.is_empty()
 }
 
+pub(super) fn send_tcp_upload(
+    client: &mut TcpClient,
+    upload: &[u8],
+    head_len: usize,
+    fin: bool,
+) -> u32 {
+    let mux = client.link.mux_mut();
+    let stream = mux
+        .open_stream(upload[..head_len].to_vec(), MUX_FILE_INITIAL_CREDIT, false)
+        .unwrap();
+    mux.send_data(stream, Bytes::copy_from_slice(&upload[head_len..]), fin);
+    stream
+}
+
+pub(super) fn take_busy_lines(harness: &Harness) -> Vec<String> {
+    let at = harness.now + 2 * REJECTION_SUMMARY_INTERVAL;
+    harness
+        .core
+        .shared()
+        .run_housekeeping(at, 0)
+        .into_iter()
+        .filter(|line| line.starts_with("returned "))
+        .collect()
+}
+
+/// Holds the memory of another IP at `room` bytes under the cap, outside the waiting bytes. At 0 it closes the gates of
+/// every IP.
+pub(super) fn fill_memory_of_another_ip(harness: &Harness, room: usize) -> PeerGuard {
+    let shared = harness.core.shared();
+    let mut filler = shared.admit_tcp(IpKey::V4(9), harness.now).unwrap();
+    filler.sync_memory(shared.rules().cap - room, 0);
+    filler
+}
+
+#[rustfmt::skip]
 #[derive(Debug, Default)]
 struct WalkReport {
-    stuck_states: usize,
-    honest_refusals: usize,
-    peak_under_half: usize,
-    peak: usize,
+    stuck_states    : usize,
+    parked_states   : usize,
+    honest_refusals : usize,
+    peak_under_half : usize,
+    peak            : usize,
 }
 
 #[derive(Copy, Clone, Debug)]
 enum Phase {
     Absent,
     Waiting(u8),
+    Parked(u8),
     Passed { body: u8, bucket: u8 },
     Running { body: u8, bucket: u8 },
     Replied { body: u8, bucket: u8, reply: u8 },
@@ -876,6 +1376,7 @@ impl Phase {
         match self {
             Self::Absent => 0,
             Self::Waiting(body) => 1 + usize::from(body),
+            Self::Parked(body) => PARKED_CODE + usize::from(body),
             Self::Passed { body, bucket } => PASSED_CODE + job(body, bucket),
             Self::Running { body, bucket } => RUNNING_CODE + job(body, bucket),
             Self::Replied {
@@ -987,22 +1488,50 @@ impl RequestWalk {
             )
     }
 
+    /// The pass of a held request, a job for a whole body and the reservation of its need for a parked one.
+    fn passes_held(&self, counters: &ModelCounters, ip: usize, phase: Phase, bucket: u8) -> bool {
+        match phase {
+            Phase::Waiting(_) => self.admits_job(counters, ip, bucket),
+            Phase::Parked(body) => self.fits_need(counters, ip, self.bodies[usize::from(body)]),
+            _ => false,
+        }
+    }
+
+    /// The fit of the need of a request with a body, its head with its body, reserved in one step.
+    fn fits_need(&self, counters: &ModelCounters, ip: usize, body: usize) -> bool {
+        self.rules.body_fits(
+            counters.used,
+            counters.waiting,
+            counters.ip_used[ip],
+            UNIT_HEAD + body,
+        )
+    }
+
     fn check(&self, state: &WalkState, counters: &ModelCounters, report: &mut WalkReport) {
         let is_past_empty = state
             .phases
             .iter()
             .all(|phase| phase.job_bucket().is_none() && !matches!(phase, Phase::Draining(_)));
-        let mut waiting = state
+        let mut held = state
             .phases
             .iter()
             .enumerate()
-            .filter(|(_, phase)| matches!(phase, Phase::Waiting(_)))
+            .filter(|(_, phase)| matches!(phase, Phase::Waiting(_) | Phase::Parked(_)))
             .peekable();
         if is_past_empty
-            && waiting.peek().is_some()
-            && !waiting.any(|(index, _)| self.admits_job(counters, index % MODEL_IPS, state.bucket))
+            && held.peek().is_some()
+            && !held.any(|(index, &phase)| {
+                self.passes_held(counters, index % MODEL_IPS, phase, state.bucket)
+            })
         {
             report.stuck_states += 1;
+        }
+        if state
+            .phases
+            .iter()
+            .any(|phase| matches!(phase, Phase::Parked(_)))
+        {
+            report.parked_states += 1;
         }
         if counters.waiting <= self.rules.cap / 2 {
             report.peak_under_half = report.peak_under_half.max(counters.used);
@@ -1033,21 +1562,26 @@ impl RequestWalk {
                         continue;
                     }
                     for (body_index, &body) in self.bodies.iter().enumerate() {
-                        let fits = self.rules.body_fits(
-                            counters.used + UNIT_HEAD,
-                            counters.waiting + UNIT_HEAD,
-                            counters.ip_used[ip] + UNIT_HEAD,
-                            body,
-                        );
-                        if fits {
-                            moved(index, Phase::Waiting(body_index as u8), state.bucket);
-                        } else {
-                            if counters.used == 0 && UNIT_HEAD + body <= self.rules.cap {
+                        let body_index = body_index as u8;
+                        if body == 0 {
+                            moved(index, Phase::Waiting(body_index), state.bucket);
+                        } else if self.rules.is_oversized(UNIT_HEAD + body) {
+                            if UNIT_HEAD + body <= self.rules.cap {
                                 report.honest_refusals += 1;
                             }
                             moved(index, Phase::Done, state.bucket);
+                        } else if self.fits_need(counters, ip, body) {
+                            moved(index, Phase::Waiting(body_index), state.bucket);
+                        } else {
+                            moved(index, Phase::Parked(body_index), state.bucket);
                         }
                     }
+                }
+                Phase::Parked(body) => {
+                    if self.passes_held(counters, ip, phase, state.bucket) {
+                        moved(index, Phase::Waiting(body), state.bucket);
+                    }
+                    moved(index, Phase::Done, state.bucket);
                 }
                 Phase::Waiting(body) => {
                     if self.admits_job(counters, ip, state.bucket) {
@@ -1095,6 +1629,7 @@ impl RequestWalk {
             let request = |body: u8| UNIT_HEAD + self.bodies[usize::from(body)];
             let (used, waiting) = match phase {
                 Phase::Waiting(body) => (request(body), request(body)),
+                Phase::Parked(_) => (0, 0),
                 Phase::Passed { body, bucket } | Phase::Running { body, bucket } => {
                     (request(body) + self.calculate_reservation(bucket), 0)
                 }
@@ -1439,6 +1974,14 @@ fn fill_memory(harness: &Harness) -> MemoryGuard {
     shared.charge_waiting(None, shared.rules().cap)
 }
 
+/// The full length of the first parked body in the order that the gate of bodies walks the exchanges of a peer.
+fn find_first_parked_len<K>(exchanges: &HashMap<K, Exchange>) -> Option<usize> {
+    exchanges
+        .values()
+        .find(|exchange| exchange.is_body_parked())
+        .and_then(|exchange| exchange.expected_len)
+}
+
 /// Opens a connection, fills the counter and asks `request` on it.
 fn ask_at_full_memory(
     harness: &mut Harness,
@@ -1456,18 +1999,15 @@ fn ask_at_full_memory(
         Transport::Tcp => {
             let mut client = harness.connect_tcp();
             let _filler = fill_memory(harness);
-            let is_head_only = head_len == request.len();
-            let mux = client.link.mux_mut();
-            let stream = mux
-                .open_stream(
-                    request[..head_len].to_vec(),
-                    MUX_FILE_INITIAL_CREDIT,
-                    is_head_only,
-                )
-                .unwrap();
-            if !is_head_only {
-                mux.send_data(stream, Bytes::copy_from_slice(&request[head_len..]), true);
-            }
+            let stream = if head_len == request.len() {
+                client
+                    .link
+                    .mux_mut()
+                    .open_stream(request.to_vec(), MUX_FILE_INITIAL_CREDIT, true)
+                    .unwrap()
+            } else {
+                send_tcp_upload(&mut client, request, head_len, true)
+            };
             harness.read_tcp_reply(&mut client, stream)
         }
     }

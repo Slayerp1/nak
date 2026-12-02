@@ -160,6 +160,11 @@ impl MemoryRules {
         }
     }
 
+    /// A request of `len` bytes, its charged head with its body, that the server does not admit in any state.
+    pub(crate) fn is_oversized(&self, len: usize) -> bool {
+        len > self.waiting_bound || len > self.cap || len > self.ip_cap
+    }
+
     fn fits_waiting(&self, waiting: usize, len: usize) -> bool {
         waiting.saturating_add(len) <= self.waiting_bound
     }
@@ -226,6 +231,7 @@ pub(crate) struct SharedLimits {
     has_job_waiters        : AtomicBool,
     has_ip_job_waiters     : AtomicBool,
     has_upstream_waiters   : AtomicBool,
+    has_body_waiters       : AtomicBool,
     summary_armed          : AtomicBool,
     rejections             : Box<[CacheAligned<[AtomicU64; REJECTION_COUNT]>]>,
     accept_pauses          : AtomicU64,
@@ -308,6 +314,7 @@ impl SharedLimits {
             has_job_waiters: AtomicBool::new(false),
             has_ip_job_waiters: AtomicBool::new(false),
             has_upstream_waiters: AtomicBool::new(false),
+            has_body_waiters: AtomicBool::new(false),
             summary_armed: AtomicBool::new(false),
             rejections: (0..sizing.io_workers)
                 .map(|_| CacheAligned(std::array::from_fn(|_| AtomicU64::new(0))))
@@ -386,6 +393,14 @@ impl SharedLimits {
         }
         self.has_job_waiters.store(true, Ordering::SeqCst);
         !self.reads_smallest_job_room(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_globally_body_blocked(&self) -> bool {
+        if self.reads_smallest_body_room(Ordering::Relaxed) {
+            return false;
+        }
+        self.has_body_waiters.store(true, Ordering::SeqCst);
+        !self.reads_smallest_body_room(Ordering::SeqCst)
     }
 
     pub(crate) fn is_globally_upstream_blocked(&self) -> bool {
@@ -515,46 +530,30 @@ impl SharedLimits {
         }
     }
 
-    /// Adds a request body of `len` bytes to `guard` when it fits, as waiting bytes. A pre-check that only reads comes
-    /// first, so a refused body does not move a counter. The counters of the IP move before those of the server, `waiting`
-    /// before the memory on each scope, and a compare and swap that loses takes back what it added in the reverse order.
-    pub(crate) fn try_reserve_body(&self, guard: &mut MemoryGuard, len: usize) -> bool {
-        let ip_counters = guard.ip_counters.as_ref();
-        let rules = self.rules;
-        let fits = ip_counters
-            .is_none_or(|ip| rules.fits_ip(ip.memory.load(Ordering::Relaxed), len))
-            && rules.fits_waiting(self.waiting_request_bytes.load(Ordering::Relaxed), len)
-            && rules.fits_global(self.memory_used.load(Ordering::Relaxed), len);
-        if !fits {
-            return false;
-        }
-        if let Some(ip) = ip_counters {
-            ip.waiting.fetch_add(len, Ordering::SeqCst);
-            if !try_add_within(&ip.memory, len, |ip_used| rules.fits_ip(ip_used, len)) {
-                ip.waiting.fetch_sub(len, Ordering::SeqCst);
-                return false;
-            }
-        }
-        let take_back_ip = || {
-            if let Some(ip) = ip_counters {
-                self.release_scope_memory(0, len, ip_counters);
-                ip.waiting.fetch_sub(len, Ordering::SeqCst);
-            }
+    /// Reserves the need of a request with a body, `len` bytes of its charged head and its body, as waiting bytes in a
+    /// new guard when they fit. A pre-check that only reads comes first, so a refused request does not move a counter.
+    /// The counters of the IP move before those of the server, `waiting` before the memory on each scope, and a compare
+    /// and swap that loses takes back what it added in the reverse order. With `arms_waiter`, a body that can park
+    /// stores `has_body_waiters` after a refusal and reads its room again.
+    pub(crate) fn try_reserve_body(
+        self: &Arc<Self>,
+        ip_counters: Option<&Arc<IpCounters>>,
+        len: usize,
+        arms_waiter: bool,
+    ) -> Option<MemoryGuard> {
+        let reads_room = |order| self.fits_body(ip_counters, len, order);
+        let try_add = || self.try_add_body(ip_counters, len);
+        let is_reserved = if arms_waiter {
+            try_until_refused(&self.has_body_waiters, reads_room, try_add)
+        } else {
+            reads_room(Ordering::Relaxed) && try_add()
         };
-        if !try_add_within(&self.waiting_request_bytes, len, |waiting| {
-            rules.fits_waiting(waiting, len)
-        }) {
-            take_back_ip();
-            return false;
-        }
-        if !try_add_within(&self.memory_used, len, |used| rules.fits_global(used, len)) {
-            self.remove_waiting(len, None);
-            take_back_ip();
-            return false;
-        }
-        guard.bytes += len;
-        guard.waiting += len;
-        true
+        is_reserved.then(|| MemoryGuard {
+            shared: self.clone(),
+            ip_counters: ip_counters.cloned(),
+            bytes: len,
+            waiting: len,
+        })
     }
 
     pub(crate) fn record_handler_panic(&self, text: String, now: Instant) {
@@ -1003,6 +1002,52 @@ impl SharedLimits {
         })
     }
 
+    fn fits_body(
+        &self,
+        ip_counters: Option<&Arc<IpCounters>>,
+        len: usize,
+        order: Ordering,
+    ) -> bool {
+        let rules = self.rules;
+        ip_counters.is_none_or(|ip| rules.fits_ip(ip.memory.load(order), len))
+            && rules.fits_waiting(self.waiting_request_bytes.load(order), len)
+            && rules.fits_global(self.memory_used.load(order), len)
+    }
+
+    fn try_add_body(&self, ip_counters: Option<&Arc<IpCounters>>, len: usize) -> bool {
+        let rules = self.rules;
+        if let Some(ip) = ip_counters {
+            ip.waiting.fetch_add(len, Ordering::SeqCst);
+            if !try_add_within(&ip.memory, len, |ip_used| rules.fits_ip(ip_used, len)) {
+                ip.waiting.fetch_sub(len, Ordering::SeqCst);
+                return false;
+            }
+        }
+        let take_back_ip = || {
+            if let Some(ip) = ip_counters {
+                self.release_scope_memory(0, len, ip_counters);
+                ip.waiting.fetch_sub(len, Ordering::SeqCst);
+            }
+        };
+        if !try_add_within(&self.waiting_request_bytes, len, |waiting| {
+            rules.fits_waiting(waiting, len)
+        }) {
+            take_back_ip();
+            return false;
+        }
+        if !try_add_within(&self.memory_used, len, |used| rules.fits_global(used, len)) {
+            self.remove_waiting(len, None);
+            take_back_ip();
+            return false;
+        }
+        true
+    }
+
+    fn reads_smallest_body_room(&self, order: Ordering) -> bool {
+        self.waiting_request_bytes.load(order) < self.rules.waiting_bound
+            && self.memory_used.load(order) < self.rules.cap
+    }
+
     fn reads_smallest_job_room(&self, order: Ordering) -> bool {
         let jobs = self.router_jobs.load(order);
         let reserved = self.router_reserved_bytes.load(order);
@@ -1038,6 +1083,11 @@ impl SharedLimits {
         self.waiting_request_bytes.fetch_sub(len, Ordering::SeqCst);
         if let Some(ip) = ip_counters {
             ip.waiting.fetch_sub(len, Ordering::SeqCst);
+        }
+        if take_waiters_when(&self.has_body_waiters, || {
+            self.reads_smallest_body_room(Ordering::SeqCst)
+        }) {
+            self.wake_all_workers();
         }
     }
 
@@ -1140,9 +1190,10 @@ impl SharedLimits {
     }
 
     /// Wakes peers waiting on the global or per-IP cap when usage crosses below it, gate waiters when a scope at or
-    /// over its cap opens its gate, and the job waiters of a scope whenever the smallest job passes on it after the
-    /// release. A closed gate implies `used >= cap`, and a release is the sole event that opens a gate or the room of
-    /// the jobs, so every waiting worker wakes.
+    /// over its cap opens its gate, the job waiters of a scope whenever the smallest job passes on it after the
+    /// release, and the body waiters whenever a body of 1 byte fits the server after it. A closed gate implies
+    /// `used >= cap`, and a release is the sole event that opens a gate or the room of the jobs, so every waiting worker
+    /// wakes.
     fn release_scope_memory(
         &self,
         global_delta: usize,
@@ -1179,7 +1230,10 @@ impl SharedLimits {
                 self.reads_ip_smallest_job_room(ip, Ordering::SeqCst)
             })
         });
-        if wakes_readers || wakes_gates || wakes_jobs || wakes_ip_jobs {
+        let wakes_bodies = take_waiters_when(&self.has_body_waiters, || {
+            self.reads_smallest_body_room(Ordering::SeqCst)
+        });
+        if wakes_readers || wakes_gates || wakes_jobs || wakes_ip_jobs || wakes_bodies {
             self.wake_all_workers();
         }
     }
@@ -1287,8 +1341,13 @@ impl PeerGuard {
         self.shared.charge_waiting(self.ip_counters.as_ref(), len)
     }
 
-    pub(crate) fn try_reserve_body(&self, guard: &mut MemoryGuard, len: usize) -> bool {
-        self.shared.try_reserve_body(guard, len)
+    pub(crate) fn is_oversized(&self, len: usize) -> bool {
+        self.shared.rules.is_oversized(len)
+    }
+
+    pub(crate) fn try_reserve_body(&self, len: usize, arms_waiter: bool) -> Option<MemoryGuard> {
+        self.shared
+            .try_reserve_body(self.ip_counters.as_ref(), len, arms_waiter)
     }
 
     pub(crate) fn is_stream_share_full(&self) -> bool {
@@ -1617,9 +1676,30 @@ fn confirm_job_refusal<'a>(
     }
 }
 
-/// Clears the flag of the job waiters of a scope when `passes` holds. The flag is read first, so a release while a
-/// job does not wait reads one flag and leaves its cache line shared. It follows the store of the release, as the
-/// counters do.
+/// Tries `try_add` while `reads_room` passes, and stores `waiters` before each read after the first, so a release
+/// between a refusal and the store wakes the attempt. Returns `false` once a read after the store refuses.
+fn try_until_refused(
+    waiters: &AtomicBool,
+    mut reads_room: impl FnMut(Ordering) -> bool,
+    mut try_add: impl FnMut() -> bool,
+) -> bool {
+    if reads_room(Ordering::Relaxed) && try_add() {
+        return true;
+    }
+    loop {
+        // @INVARIANT `SeqCst` retry preserves StoreLoad ordering on ARM64 after arming the waiter flag
+        waiters.store(true, Ordering::SeqCst);
+        if !reads_room(Ordering::SeqCst) {
+            return false;
+        }
+        if try_add() {
+            return true;
+        }
+    }
+}
+
+/// Clears a flag of waiters when `passes` holds. The flag is read first, so a release while the flag is clear reads one
+/// flag and leaves its cache line shared. It follows the store of the release, as the counters do.
 fn take_waiters_when(waiters: &AtomicBool, passes: impl FnOnce() -> bool) -> bool {
     waiters.load(Ordering::SeqCst) && passes() && waiters.swap(false, Ordering::SeqCst)
 }

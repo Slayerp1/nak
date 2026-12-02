@@ -48,8 +48,8 @@ use crate::upstream::{BodyStep, PAST_BODY_TEXT, UpstreamAddress, Upstreams};
 
 use exchange::{
     BodyFlow, Exchange, Response, Violation, answer_gate_timeouts, calculate_counted_bytes,
-    find_body_deadline, find_header_deadline, find_next_deadline, find_send_deadline,
-    forget_if_done,
+    can_park_body, find_body_deadline, find_header_deadline, find_next_deadline,
+    find_send_deadline, forget_if_done,
 };
 pub(crate) use gates::Gate;
 use gates::{GateStep, PeerGates};
@@ -59,7 +59,7 @@ use upstream_table::{ConnPhase, DialState, Park, UpstreamConn, UpstreamEnd, Upst
 pub use exchange::fuzz::check_request_head;
 
 pub(crate) const RESPONSE_CHUNK_SIZE: usize = 64 * 1024;
-pub(crate) const GATE_COUNT: usize = 4;
+pub(crate) const GATE_COUNT: usize = 5;
 const TCP_WRITE_BUDGET: usize = 256 * 1024;
 const MAX_ENDPOINT_REPLIES: usize = 512;
 const TIMER_FLOOR: Duration = Duration::from_millis(1);
@@ -974,10 +974,20 @@ impl ServerCore {
                     {
                         peer.armed_deadline = None;
                         if !peer.connection.is_closed() {
-                            for stream_id in
+                            for timeout in
                                 answer_gate_timeouts(&mut peer.exchanges, &self.jobs.shared, now)
                             {
-                                peer.write_stream(handle, stream_id, &mut self.jobs, now, false);
+                                if timeout.stops_body
+                                    && let Some(exchange) = peer.exchanges.get_mut(&timeout.key)
+                                    && !exchange.is_recv_done
+                                {
+                                    let _ = peer
+                                        .connection
+                                        .recv_stream(timeout.key)
+                                        .stop(VarInt::from_u32(ERR_BODY_IGNORED));
+                                    exchange.is_recv_done = true;
+                                }
+                                peer.write_stream(handle, timeout.key, &mut self.jobs, now, false);
                             }
                             if peer.handshake_deadline.is_some_and(|due| now >= due) {
                                 peer.close_connection(now, ERR_PROTOCOL);
@@ -1011,9 +1021,18 @@ impl ServerCore {
                     if peer.link.is_closing() {
                         continue;
                     }
-                    let has_answers =
-                        !answer_gate_timeouts(&mut peer.exchanges, &self.jobs.shared, now)
-                            .is_empty();
+                    let answered =
+                        answer_gate_timeouts(&mut peer.exchanges, &self.jobs.shared, now);
+                    for timeout in &answered {
+                        if timeout.stops_body
+                            && let Some(exchange) = peer.exchanges.get_mut(&timeout.key)
+                            && !exchange.is_recv_done
+                        {
+                            peer.link.mux_mut().stop_recv(timeout.key, ERR_BODY_IGNORED);
+                            exchange.is_recv_done = true;
+                        }
+                    }
+                    let has_answers = !answered.is_empty();
                     let timeout_reason = if peer.handshake_deadline.is_some_and(|due| now >= due) {
                         Some(Some(RejectionReason::HandshakeTimeout))
                     } else if peer.find_header_deadline().is_some_and(|due| now >= due) {
@@ -1175,6 +1194,7 @@ impl ServerCore {
         self.resume_gate(Gate::Open, now, floor);
         self.resume_gate(Gate::Start, now, floor);
         self.resume_gate(Gate::Upstream, now, floor);
+        self.resume_gate(Gate::Body, now, floor);
     }
 
     fn compact_paused_peers(&mut self) {
@@ -1211,6 +1231,7 @@ impl ServerCore {
     fn resume_gate(&mut self, gate: Gate, now: Instant, floor: Option<Instant>) {
         let mut ip_blocked = Vec::new();
         let mut answered = Vec::new();
+        let mut promoted = Vec::new();
         while let Some(target) = self.jobs.paused[gate as usize].pop_front() {
             if self.jobs.is_globally_blocked(gate) {
                 self.jobs.paused[gate as usize].push_front(target);
@@ -1270,8 +1291,10 @@ impl ServerCore {
                     step
                 }
             };
-            if let GateStep::Answered(target) = step {
-                answered.push(target);
+            match step {
+                GateStep::Answered(target) => answered.push(target),
+                GateStep::Promoted(target) => promoted.push(target),
+                _ => {}
             }
             if step == GateStep::Blocked {
                 if self.jobs.is_globally_blocked(gate) {
@@ -1284,6 +1307,53 @@ impl ServerCore {
         self.jobs.paused[gate as usize].extend(ip_blocked);
         for target in answered {
             self.flush_client(target, now, floor);
+        }
+        for target in promoted {
+            self.resume_promoted_body(target, now, floor);
+        }
+    }
+
+    /// Resumes a body that the gate of bodies promoted. QUIC reads the bytes that `quinn-proto` held and drives the
+    /// connection, so their window leaves in the same turn, and TCP returns the credit of the bytes it buffered.
+    fn resume_promoted_body(
+        &mut self,
+        target: ExchangeTarget,
+        now: Instant,
+        floor: Option<Instant>,
+    ) {
+        match target {
+            ExchangeTarget::Quic {
+                handle,
+                generation,
+                stream_id,
+            } => {
+                let Some(peer) = self.quic.get_mut(&handle) else {
+                    return;
+                };
+                if peer.generation != generation || peer.connection.is_closed() {
+                    return;
+                }
+                if peer
+                    .read_stream(handle, stream_id, &self.backends, &mut self.jobs, now)
+                    .is_err()
+                {
+                    peer.close_connection(now, ERR_PROTOCOL);
+                    self.jobs
+                        .record_rejection(RejectionReason::ProtocolError, now);
+                }
+                self.drive_quic(handle, now, floor);
+            }
+            ExchangeTarget::Tcp { id, stream_id } => {
+                let Some(peer) = self.tcp.get_mut(&id) else {
+                    return;
+                };
+                if peer.link.is_closing() {
+                    return;
+                }
+                peer.resume_promoted_body(id, stream_id, &mut self.jobs, now);
+                self.sync_tcp_timer(id);
+                self.enqueue_tcp(id);
+            }
         }
     }
 
@@ -1734,6 +1804,7 @@ impl JobQueues {
             Gate::Open => self.shared.is_globally_open_blocked(),
             Gate::Start => self.shared.is_globally_start_blocked(),
             Gate::Upstream => self.shared.is_globally_upstream_blocked(),
+            Gate::Body => self.shared.is_globally_body_blocked(),
         }
     }
 }
@@ -1911,7 +1982,7 @@ impl QuicPeer {
                     if exchange.defer_stop(error_code, &mut jobs.upstreams, now) {
                         return Ok(());
                     }
-                    if exchange.is_uploading() && !exchange.is_recv_done {
+                    if exchange.is_receiving_body() && !exchange.is_recv_done {
                         let _ = self
                             .connection
                             .recv_stream(id)
@@ -1939,6 +2010,10 @@ impl QuicPeer {
         now: Instant,
     ) -> Result<(), Violation> {
         let peer_ip = self.connection.remote_address().ip();
+        let can_park = can_park_body(&self.exchanges, &id);
+        if self.holds_parked_stream(id) {
+            return Ok(());
+        }
         let Some(exchange) = self.exchanges.get_mut(&id) else {
             return Ok(());
         };
@@ -1957,11 +2032,21 @@ impl QuicPeer {
         let mut send_reset = None;
         loop {
             // @SECURITY A read stops at the end of the head, so a body byte leaves `quinn-proto` only after `take`
-            // reserved the body, and a full memory counter answers every head on both transports alike
+            // reserved the body, and a full memory counter answers every head on both transports alike. A stream with a
+            // parked body is not read until its promotion, since `Readable` fires for each later frame and a read there
+            // would take the body without a reservation and return its credit
             match chunks.next(exchange.calculate_read_limit()) {
                 Ok(Some(chunk)) => {
-                    match exchange.take(&chunk.bytes, false, backends, &self.guard, peer_ip, now) {
-                        Ok(Some(taken)) if taken.stops_body => {
+                    match exchange.take(
+                        &chunk.bytes,
+                        false,
+                        can_park,
+                        backends,
+                        &self.guard,
+                        peer_ip,
+                        now,
+                    ) {
+                        Ok(Some(taken)) if taken.stops_body || taken.is_parked => {
                             parsed = Some(taken);
                             break;
                         }
@@ -2008,6 +2093,10 @@ impl QuicPeer {
                 generation: self.generation,
                 stream_id: id,
             };
+            if parsed.is_parked {
+                jobs.shared.record_queued(Gate::Body, now);
+                self.gates.pause(Gate::Body, target.peer(), jobs);
+            }
             let has_answer = self.gates.dispatch_start(
                 &mut self.exchanges,
                 &self.guard,
@@ -2024,6 +2113,27 @@ impl QuicPeer {
         }
         forget_if_done(&mut self.exchanges, id);
         Ok(())
+    }
+
+    /// Leaves the bytes of a stream with a parked body in `quinn-proto` and takes its reset only, since `Readable` fires
+    /// for each later frame. Returns whether the stream holds a parked body.
+    fn holds_parked_stream(&mut self, id: StreamId) -> bool {
+        let Some(exchange) = self.exchanges.get_mut(&id) else {
+            return false;
+        };
+        if !exchange.is_body_parked() {
+            return false;
+        }
+        if let Ok(Some(_)) = self.connection.recv_stream(id).received_reset() {
+            if let Some(code) = exchange.on_recv_reset() {
+                let _ = self
+                    .connection
+                    .send_stream(id)
+                    .reset(VarInt::from_u32(code));
+            }
+            forget_if_done(&mut self.exchanges, id);
+        }
+        true
     }
 
     fn refresh_send_deadlines(&mut self, now: Instant) {
@@ -2262,7 +2372,7 @@ impl TcpPeer {
                     if exchange.defer_stop(VarInt::from_u32(code), &mut jobs.upstreams, now) {
                         return Ok(());
                     }
-                    if exchange.is_uploading() && !exchange.is_recv_done {
+                    if exchange.is_receiving_body() && !exchange.is_recv_done {
                         self.link.mux_mut().stop_recv(stream_id, ERR_BODY_IGNORED);
                         exchange.is_recv_done = true;
                     }
@@ -2285,6 +2395,7 @@ impl TcpPeer {
         jobs: &mut JobQueues,
         now: Instant,
     ) -> Result<(), Violation> {
+        let can_park = can_park_body(&self.exchanges, &stream_id);
         let mux = self.link.mux_mut();
         // A refused head keeps its exchange until its answer leaves, so its later bytes in the batch read as on a
         // forgotten stream
@@ -2302,19 +2413,29 @@ impl TcpPeer {
             return Ok(());
         };
         let was_parsed = exchange.expected_len.is_some();
-        let taken = exchange.take(bytes, true, backends, &self.guard, self.remote_ip, now)?;
+        let taken = exchange.take(
+            bytes,
+            true,
+            can_park,
+            backends,
+            &self.guard,
+            self.remote_ip,
+            now,
+        )?;
         if was_parsed || taken.is_some() {
             let consumed = if was_parsed {
                 bytes.len()
             } else {
                 exchange.received
             };
-            mux.on_bytes_consumed(
-                stream_id,
-                consumed as u32,
-                MUX_INITIAL_REQ_STREAM_CREDIT,
-                false,
-            );
+            if !exchange.is_body_parked() {
+                mux.on_bytes_consumed(
+                    stream_id,
+                    consumed as u32,
+                    MUX_INITIAL_REQ_STREAM_CREDIT,
+                    false,
+                );
+            }
         } else if !exchange.is_recv_done {
             exchange.header_deadline.get_or_insert(now + HEADER_TIMEOUT);
         }
@@ -2327,6 +2448,10 @@ impl TcpPeer {
             if taken.stops_body && !exchange.is_recv_done {
                 mux.stop_recv(stream_id, ERR_BODY_IGNORED);
                 exchange.is_recv_done = true;
+            }
+            if taken.is_parked {
+                jobs.shared.record_queued(Gate::Body, now);
+                self.gates.pause(Gate::Body, PeerTarget::Tcp(id), jobs);
             }
             start = taken.start;
         }
@@ -2343,6 +2468,41 @@ impl TcpPeer {
         );
         forget_if_done(&mut self.exchanges, stream_id);
         Ok(())
+    }
+
+    /// Returns the credit of a promoted body, the stream marked to skip the credit pause first, since a paused credit of
+    /// the connection does not return stream credit, and dispatches its start when the buffered bytes hold the whole body.
+    fn resume_promoted_body(
+        &mut self,
+        id: TcpId,
+        stream_id: u32,
+        jobs: &mut JobQueues,
+        now: Instant,
+    ) {
+        let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
+            return;
+        };
+        let mux = self.link.mux_mut();
+        mux.skip_credit_pause(stream_id);
+        mux.on_bytes_consumed(
+            stream_id,
+            exchange.received as u32,
+            MUX_INITIAL_REQ_STREAM_CREDIT,
+            false,
+        );
+        let start = exchange.finish_upload();
+        self.gates.dispatch_start(
+            &mut self.exchanges,
+            &self.guard,
+            ExchangeTarget::Tcp { id, stream_id },
+            stream_id,
+            start,
+            self.remote_ip,
+            jobs,
+            now,
+        );
+        forget_if_done(&mut self.exchanges, stream_id);
+        self.sync_memory();
     }
 
     fn refill_responses(

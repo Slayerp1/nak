@@ -56,3 +56,33 @@ fn the_refusal_of_a_router_job_stores_the_flag_of_each_scope_it_meets_until_one_
     assert!(reads.next().is_none());
     assert!(!address.load(Ordering::SeqCst) && server.load(Ordering::SeqCst));
 }
+
+#[test]
+fn a_body_that_can_park_stores_its_flag_before_each_read_after_a_refusal_and_tries_again_until_a_read_refuses()
+ {
+    let run = |rooms: &[bool], adds: &[bool]| {
+        let waiters = AtomicBool::new(false);
+        let mut reads = Vec::new();
+        let mut rooms = rooms.iter().copied();
+        let mut adds = adds.iter().copied();
+        let is_reserved = try_until_refused(
+            &waiters,
+            |order| {
+                reads.push((order, waiters.load(Ordering::SeqCst)));
+                rooms.next().unwrap()
+            },
+            || adds.next().unwrap(),
+        );
+        assert!(rooms.next().is_none() && adds.next().is_none());
+        (is_reserved, reads)
+    };
+    let first = (Ordering::Relaxed, false);
+    let stored = (Ordering::SeqCst, true);
+    assert_eq!(run(&[true], &[true]), (true, vec![first]));
+    assert_eq!(run(&[false, false], &[]), (false, vec![first, stored]));
+    assert_eq!(run(&[false, true], &[true]), (true, vec![first, stored]));
+    assert_eq!(
+        run(&[true, true, false], &[false, false]),
+        (false, vec![first, stored, stored])
+    );
+}

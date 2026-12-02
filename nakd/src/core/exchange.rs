@@ -15,11 +15,11 @@ use quinn_proto::VarInt;
 use nak_abi::wire::{
     CONTENT_BYTES, CONTENT_UTF8, ERR_CANCELLED, FLIGHT1_CATALOG_FOLLOWS, FLIGHT1_NAK_FOLLOWS,
     FLIGHT1_NOT_FOUND, Flight1RequestHeader, Flight1ResponseHeader, MAX_REQUEST_HEADERS_BYTES,
-    MAX_SQE_META_PAIRS, OUTCOME_GATEWAY_ERROR, OUTCOME_OK, REQ_FLAG_0RTT, RequestHeader,
-    ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND,
-    TRANSPORT_ERR_TIMEOUT, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP,
-    WIRE_OP_QUERY, is_valid_slug, validate_flight1_request_header, validate_meta_bytes,
-    validate_request_header,
+    MAX_SQE_META_PAIRS, MUX_INITIAL_REQ_STREAM_CREDIT, OUTCOME_GATEWAY_ERROR, OUTCOME_OK,
+    REQ_FLAG_0RTT, RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG,
+    TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_TIMEOUT, WIRE_OP_ACTION,
+    WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY, is_valid_slug,
+    validate_flight1_request_header, validate_meta_bytes, validate_request_header,
 };
 
 use crate::catalog::Route;
@@ -38,10 +38,13 @@ use super::{
 
 pub(super) const FLIGHT1_REQUEST_SIZE: usize = size_of::<Flight1RequestHeader>();
 pub(super) const REQUEST_SIZE: usize = size_of::<RequestHeader>();
+const PARKED_BODIES_PER_PEER: usize = 2;
 
 pub(super) enum BodyFlow {
     None,
     Uploading(Box<Upload>),
+    /// A body without room that waits at the gate of bodies, with its head and its buffer outside the counter.
+    PausedBody(Box<ParkedBody>),
     /// A complete request to a route that waits at the router gate, freed whole by the I/O thread.
     PausedStart(Box<RouterStart>),
     /// A job handed to the router threads, with the code of a `STOP` that waits for its completion.
@@ -65,6 +68,13 @@ pub(super) struct Upload {
     body_len    : usize,
     deadline    : Instant,
     guard       : MemoryGuard,
+}
+
+pub(super) struct ParkedBody {
+    destination: Destination,
+    body: Vec<u8>,
+    body_len: usize,
+    parked_at: Instant,
 }
 
 #[rustfmt::skip]
@@ -109,6 +119,15 @@ impl Exchange {
         matches!(self.body_flow, BodyFlow::Uploading(_))
     }
 
+    pub(super) fn is_body_parked(&self) -> bool {
+        matches!(self.body_flow, BodyFlow::PausedBody(_))
+    }
+
+    /// An upload or a parked body, whose recv half carries body bytes.
+    pub(super) fn is_receiving_body(&self) -> bool {
+        self.is_uploading() || self.is_body_parked()
+    }
+
     /// The most bytes the next read of a QUIC stream takes, the rest of the fixed part and then the rest of the
     /// exact `head_len` while the head is incomplete.
     pub(super) fn calculate_read_limit(&self) -> usize {
@@ -121,6 +140,7 @@ impl Exchange {
     pub(super) fn gate_deadline(&self) -> Option<Instant> {
         match &self.body_flow {
             BodyFlow::PausedUpstream { deadline, .. } => Some(*deadline),
+            BodyFlow::PausedBody(parked) => Some(parked.parked_at + BODY_TIMEOUT),
             _ => None,
         }
     }
@@ -144,7 +164,8 @@ impl Exchange {
             (BodyFlow::PausedRead(_), Gate::Read)
             | (BodyFlow::PausedOpen(_), Gate::Open)
             | (BodyFlow::PausedStart(_), Gate::Start)
-            | (BodyFlow::PausedUpstream { .. }, Gate::Upstream) => true,
+            | (BodyFlow::PausedUpstream { .. }, Gate::Upstream)
+            | (BodyFlow::PausedBody(_), Gate::Body) => true,
             (BodyFlow::Upstream(handle), Gate::Read) => upstreams.is_parked_at_gate(handle.id),
             _ => false,
         }
@@ -155,6 +176,51 @@ impl Exchange {
             BodyFlow::PausedStart(start) => Some(start.route.reply_bound()),
             _ => None,
         }
+    }
+
+    /// Reserves the need of a parked request, its charged head with its whole body. The body then uploads from the
+    /// bytes it buffered, with the deadline of an upload.
+    pub(super) fn promote_body(&mut self, guard: &PeerGuard, now: Instant) -> bool {
+        let BodyFlow::PausedBody(parked) = &self.body_flow else {
+            return false;
+        };
+        let need = parked.destination.head_len() + parked.body_len;
+        let Some(memory) = guard.try_reserve_body(need, true) else {
+            return false;
+        };
+        let BodyFlow::PausedBody(parked) = mem::replace(&mut self.body_flow, BodyFlow::None) else {
+            return false;
+        };
+        let ParkedBody {
+            destination,
+            body,
+            body_len,
+            ..
+        } = *parked;
+        self.body_flow = BodyFlow::Uploading(Box::new(Upload {
+            destination,
+            body,
+            body_len,
+            deadline: now + BODY_TIMEOUT,
+            guard: memory,
+        }));
+        true
+    }
+
+    pub(super) fn finish_upload(&mut self) -> Option<Start> {
+        if !self.is_uploading() || self.expected_len != Some(self.received) {
+            return None;
+        }
+        let BodyFlow::Uploading(upload) = mem::replace(&mut self.body_flow, BodyFlow::None) else {
+            return None;
+        };
+        let Upload {
+            destination,
+            body,
+            guard,
+            ..
+        } = *upload;
+        Some(destination.into_start(Bytes::from(body), guard))
     }
 
     pub(super) fn answer_gate(&mut self, code: u32) {
@@ -250,11 +316,13 @@ impl Exchange {
     }
 
     /// Takes the bytes of a request. Returns a `Taken` when its head parses and again when the body of an upload
-    /// completes, and the handler of a route starts there without a wait for the `FIN`.
+    /// completes, and the handler of a route starts there without a wait for the `FIN`. With `can_park_body`, a body
+    /// without room parks at the gate of bodies.
     pub(super) fn take(
         &mut self,
         bytes: &[u8],
         is_tcp: bool,
+        can_park_body: bool,
         backends: &Backends,
         guard: &PeerGuard,
         peer_ip: IpAddr,
@@ -268,6 +336,7 @@ impl Exchange {
             self.append_upload(bytes, now);
             return Ok(self.finish_upload().map(|start| Taken {
                 stops_body: false,
+                is_parked: false,
                 start: Some(start),
             }));
         }
@@ -293,6 +362,7 @@ impl Exchange {
         self.header_deadline = None;
         let mut taken = Taken {
             stops_body: request.body_len > 0,
+            is_parked: false,
             start: None,
         };
         if !self.is_send_done {
@@ -317,22 +387,19 @@ impl Exchange {
                 Answer::Upstream(call) => Some(Destination::Upstream(call)),
             };
             if let Some(destination) = destination {
-                // The head is already in memory, so it is charged without a refusal and waits at its gate
-                let mut memory = guard.charge_waiting(destination.head_len());
                 if request.body_len == 0 {
+                    // The head is already in memory, so it is charged without a refusal and waits at its gate
+                    let memory = guard.charge_waiting(destination.head_len());
                     taken.start = Some(destination.into_start(Bytes::new(), memory));
-                } else if guard.try_reserve_body(&mut memory, request.body_len) {
-                    taken.stops_body = false;
-                    self.body_flow = BodyFlow::Uploading(Box::new(Upload {
-                        destination,
-                        body: Vec::new(),
-                        body_len: request.body_len,
-                        deadline: now + BODY_TIMEOUT,
-                        guard: memory,
-                    }));
                 } else {
-                    guard.record_busy(BusyReason::Body, now);
-                    self.response = Some(Response::gateway_error(TRANSPORT_ERR_BUSY));
+                    self.admit_body(
+                        destination,
+                        request.body_len,
+                        can_park_body,
+                        guard,
+                        now,
+                        &mut taken,
+                    );
                 }
             }
         }
@@ -360,7 +427,10 @@ impl Exchange {
         // A reset before the last byte cancels an upload, and a start that waits at its gate goes whole with it
         let is_cancelled = matches!(
             self.body_flow,
-            BodyFlow::Uploading(_) | BodyFlow::PausedStart(_) | BodyFlow::PausedUpstream { .. }
+            BodyFlow::Uploading(_)
+                | BodyFlow::PausedBody(_)
+                | BodyFlow::PausedStart(_)
+                | BodyFlow::PausedUpstream { .. }
         );
         if self.expected_len.is_some() && !is_cancelled {
             return None;
@@ -403,7 +473,9 @@ impl Exchange {
     }
 
     // @INVARIANT `InFlight` charges the chunk a disk thread reads, while the bytes of an upload and of a router job sit
-    // in their `MemoryGuard`, so those states do not add to this sum and their bytes count once
+    // in their `MemoryGuard`, so those states do not add to this sum and their bytes count once. The head and the buffer
+    // of a parked body stay outside the counter inside the window of its stream, as the unread bytes of a QUIC stream
+    // do, so its need stays its charged head with its whole body
     fn heap_bytes(&self) -> usize {
         let flow = match &self.body_flow {
             BodyFlow::InFlight(_) => STATIC_CHUNK_SIZE,
@@ -476,45 +548,80 @@ impl Exchange {
         }
     }
 
+    /// Answers a body past every bound of the server with `Oversized`, and reserves the need of the others, the charged
+    /// head of `destination` with its body. A body that does not fit parks while `can_park_body` holds, and gets `Busy`
+    /// when it does not. A parked or refused body does not move a counter.
+    fn admit_body(
+        &mut self,
+        destination: Destination,
+        body_len: usize,
+        can_park_body: bool,
+        guard: &PeerGuard,
+        now: Instant,
+        taken: &mut Taken,
+    ) {
+        let need = destination.head_len() + body_len;
+        if guard.is_oversized(need) {
+            self.response = Some(Response::gateway_error(TRANSPORT_ERR_OVERSIZED));
+        } else if let Some(memory) = guard.try_reserve_body(need, can_park_body) {
+            taken.stops_body = false;
+            self.body_flow = BodyFlow::Uploading(Box::new(Upload {
+                destination,
+                body: Vec::new(),
+                body_len,
+                deadline: now + BODY_TIMEOUT,
+                guard: memory,
+            }));
+        } else if can_park_body {
+            taken.stops_body = false;
+            taken.is_parked = true;
+            self.body_flow = BodyFlow::PausedBody(Box::new(ParkedBody {
+                destination,
+                body: Vec::new(),
+                body_len,
+                parked_at: now,
+            }));
+        } else {
+            guard.record_busy(BusyReason::Body, now);
+            self.response = Some(Response::gateway_error(TRANSPORT_ERR_BUSY));
+        }
+    }
+
     /// Grows the upload buffer as bytes arrive, so a header claiming `16 MiB` holds `0 B` until payload arrives.
-    /// The buffer stays inside the reservation of its `MemoryGuard`.
+    /// The buffer of an upload stays inside the reservation of its `MemoryGuard`, and the buffer of a parked body holds
+    /// the stream window less the head at the most, reserved once, so it does not double past that window.
     fn append_upload(&mut self, part: &[u8], now: Instant) {
-        let BodyFlow::Uploading(upload) = &mut self.body_flow else {
-            return;
-        };
         if part.is_empty() {
             return;
         }
-        let needed = upload.body.len() + part.len();
-        if needed > upload.body.capacity() {
-            let target = needed
-                .max(upload.body.capacity().saturating_mul(2))
-                .min(upload.body_len);
-            upload.body.reserve_exact(target - upload.body.len());
+        match &mut self.body_flow {
+            BodyFlow::Uploading(upload) => {
+                let needed = upload.body.len() + part.len();
+                if needed > upload.body.capacity() {
+                    let target = needed
+                        .max(upload.body.capacity().saturating_mul(2))
+                        .min(upload.body_len);
+                    upload.body.reserve_exact(target - upload.body.len());
+                }
+                upload.body.extend_from_slice(part);
+                upload.deadline = now + BODY_TIMEOUT;
+            }
+            BodyFlow::PausedBody(parked) => {
+                if parked.body.capacity() == 0 {
+                    let head_len = self.expected_len.unwrap_or(0) - parked.body_len;
+                    let window = (MUX_INITIAL_REQ_STREAM_CREDIT as usize).saturating_sub(head_len);
+                    parked.body.reserve_exact(window.min(parked.body_len));
+                }
+                parked.body.extend_from_slice(part);
+            }
+            _ => {}
         }
-        upload.body.extend_from_slice(part);
-        upload.deadline = now + BODY_TIMEOUT;
-    }
-
-    fn finish_upload(&mut self) -> Option<Start> {
-        if !self.is_uploading() || self.expected_len != Some(self.received) {
-            return None;
-        }
-        let BodyFlow::Uploading(upload) = mem::replace(&mut self.body_flow, BodyFlow::None) else {
-            return None;
-        };
-        let Upload {
-            destination,
-            body,
-            guard,
-            ..
-        } = *upload;
-        Some(destination.into_start(Bytes::from(body), guard))
     }
 }
 
 pub(super) struct Taken {
     pub(super) stops_body: bool,
+    pub(super) is_parked: bool,
     pub(super) start: Option<Start>,
 }
 
@@ -643,20 +750,41 @@ pub(super) fn find_next_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<
     exchanges.values().filter_map(Exchange::next_deadline).min()
 }
 
+/// Answers `Timeout` to every exchange past the deadline of its gate. A parked body was answered with its recv half
+/// open, so its caller stops its body.
 pub(super) fn answer_gate_timeouts<K: Copy>(
     exchanges: &mut HashMap<K, Exchange>,
     shared: &SharedLimits,
     now: Instant,
-) -> Vec<K> {
+) -> Vec<GateTimeout<K>> {
     let mut answered = Vec::new();
     for (&key, exchange) in exchanges.iter_mut() {
         if exchange.gate_deadline().is_some_and(|due| now >= due) {
+            let stops_body = exchange.is_body_parked();
             exchange.answer_gate(TRANSPORT_ERR_TIMEOUT);
-            answered.push(key);
+            answered.push(GateTimeout { key, stops_body });
         }
     }
     shared.record_gate_timeouts(answered.len(), now);
     answered
+}
+
+pub(super) struct GateTimeout<K> {
+    pub(super) key: K,
+    pub(super) stops_body: bool,
+}
+
+/// Whether the exchange of `key`, whose head is not parsed yet, can park its body. Two parked bodies take a quarter of
+/// the window of a connection, so the streams in transit on it keep the rest.
+pub(super) fn can_park_body<K: Eq + Hash>(exchanges: &HashMap<K, Exchange>, key: &K) -> bool {
+    exchanges
+        .get(key)
+        .is_some_and(|exchange| exchange.expected_len.is_none())
+        && exchanges
+            .values()
+            .filter(|exchange| exchange.is_body_parked())
+            .count()
+            < PARKED_BODIES_PER_PEER
 }
 
 pub(super) fn find_send_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<Instant> {

@@ -9,6 +9,9 @@ use nak_abi::wire::{
     TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_STREAM,
 };
 
+use super::memory::{
+    count_parked_bodies, fill_memory_of_another_ip, send_tcp_upload, take_busy_lines,
+};
 use super::*;
 use crate::limits::{BODY_TIMEOUT, REJECTION_SUMMARY_INTERVAL};
 use crate::router::{AppError, Reply as RouteReply};
@@ -162,7 +165,7 @@ fn a_short_fin_closes_before_the_handler_runs_and_a_byte_past_the_body_closes_af
 }
 
 #[test]
-fn a_body_that_does_not_fit_gets_busy_with_a_stop_and_its_handler_does_not_run() {
+fn a_body_past_the_cap_gets_oversized_with_a_stop_and_its_handler_does_not_run() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut harness = Harness::with_router(
         ServerLimits {
@@ -178,7 +181,7 @@ fn a_body_that_does_not_fit_gets_busy_with_a_stop_and_its_handler_does_not_run()
         b"",
         MAX_SQE_SEND_BYTES_PER_FRAME,
     );
-    let busy = Reply::Bytes(build_gateway_error(TRANSPORT_ERR_BUSY));
+    let oversized = Reply::Bytes(build_gateway_error(TRANSPORT_ERR_OVERSIZED));
 
     let mut quic =
         harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
@@ -191,7 +194,7 @@ fn a_body_that_does_not_fit_gets_busy_with_a_stop_and_its_handler_does_not_run()
         }
     }
     assert_eq!(stopped, Some(VarInt::from_u32(ERR_BODY_IGNORED)));
-    assert_eq!(quic.read(stream), busy);
+    assert_eq!(quic.read(stream), oversized);
 
     let mut tcp = harness.connect_tcp();
     let stream = tcp
@@ -209,7 +212,7 @@ fn a_body_that_does_not_fit_gets_busy_with_a_stop_and_its_handler_does_not_run()
     }));
     assert!(events.contains(&MuxEvent::Headers {
         stream_id: stream,
-        payload: build_gateway_error(TRANSPORT_ERR_BUSY)
+        payload: build_gateway_error(TRANSPORT_ERR_OVERSIZED)
     }));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
@@ -817,8 +820,8 @@ fn a_query_with_a_bound_of_half_the_cap_passes_alone_beside_an_upload_in_transit
     let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
     let uploader = shared.admit_tcp(IpKey::V4(1), now).unwrap();
     let querier = shared.admit_tcp(IpKey::V4(2), now).unwrap();
-    let mut upload = uploader.charge_waiting(24);
-    assert!(uploader.try_reserve_body(&mut upload, 15 << 20));
+    let upload = uploader.try_reserve_body(24 + (15 << 20), false);
+    assert!(upload.is_some());
     let query = shared.try_acquire_router_job(querier.ip_counters(), bound);
     assert!(query.is_some(), "a query of 0 B beside 15 MiB in transit");
     assert!(
@@ -840,8 +843,8 @@ fn a_query_with_a_bound_of_half_the_cap_passes_alone_beside_an_upload_in_transit
         };
         let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
         let peer = shared.admit_tcp(IpKey::V4(3), now).unwrap();
-        let mut upload = peer.charge_waiting(24);
-        assert!(peer.try_reserve_body(&mut upload, bound));
+        let upload = peer.try_reserve_body(24 + bound, false);
+        assert!(upload.is_some());
         assert!(
             shared
                 .try_acquire_router_job(peer.ip_counters(), bound)
@@ -1040,8 +1043,8 @@ fn large_routes_reserve_half_of_the_cap_at_most_and_leave_the_other_half_to_tran
 
     let reader = shared.admit_tcp(IpKey::V4(99), now).unwrap();
     assert!(shared.try_acquire_file(reader.ip_counters()).is_some());
-    let mut upload = shared.charge_waiting(reader.ip_counters(), 64);
-    assert!(shared.try_reserve_body(&mut upload, bound));
+    let upload = shared.try_reserve_body(reader.ip_counters(), 64 + bound, false);
+    assert!(upload.is_some());
     assert!(shared.passes_memory_gates(reader.ip_counters()));
 }
 
@@ -1177,8 +1180,9 @@ fn small_handlers_run_on_every_router_thread_at_once_beside_a_file_and_an_upload
 
         let reader = shared.admit_tcp(IpKey::V4(99), now).unwrap();
         assert!(shared.try_acquire_file(reader.ip_counters()).is_some());
-        let mut upload = shared.charge_waiting(reader.ip_counters(), 64);
-        assert!(shared.try_reserve_body(&mut upload, MAX_SQE_RECV_LEN as usize));
+        let upload =
+            shared.try_reserve_body(reader.ip_counters(), 64 + MAX_SQE_RECV_LEN as usize, false);
+        assert!(upload.is_some());
     }
 }
 
@@ -1275,34 +1279,50 @@ fn a_panicking_handler_answers_upstream_unavailable_and_counts_once_in_the_summa
 }
 
 #[test]
-fn a_body_without_room_counts_in_the_busy_line() {
-    let router = Router::new().action("/post", |_| Ok(RouteReply::text("post")));
-    let mut harness = Harness::with_router(
-        ServerLimits {
-            max_memory_bytes: 256 * 1024,
-            ..ServerLimits::default()
-        },
-        router,
-    );
-    let mut client =
-        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
-    let cap = harness.core.shared().rules().cap;
-    let mut other = harness
-        .core
-        .shared()
-        .admit_tcp(IpKey::V4(13), harness.now)
-        .unwrap();
-    other.sync_memory(cap, 0);
-    let post = client.write(&build_upload(WIRE_OP_ACTION, b"/post", &[4u8; 1024]), true);
-    harness.pump_quic(&mut client);
-    assert_eq!(
-        client.read(post),
-        Reply::Bytes(build_gateway_error(TRANSPORT_ERR_BUSY))
-    );
-
-    let lines = harness.core.shared().run_housekeeping(harness.now, 0);
-    assert_eq!(lines, ["returned Busy for 1 request (body=1)"]);
-    other.sync_memory(0, 0);
+fn a_third_body_without_room_on_one_connection_gets_busy_beside_two_parked_ones_and_counts_in_the_busy_line_on_both_transports()
+ {
+    let post = build_upload(WIRE_OP_ACTION, b"/post", &[4u8; 1024]);
+    let head_len = post.len() - 1024;
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let router = Router::new().action("/post", |_| Ok(RouteReply::text("post")));
+        let mut harness = Harness::with_router(
+            ServerLimits {
+                max_memory_bytes: 256 * 1024,
+                ..ServerLimits::default()
+            },
+            router,
+        );
+        let (third, filler) = match transport {
+            Transport::Quic => {
+                let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+                let mut client = harness.connect_quic(config);
+                let filler = fill_memory_of_another_ip(&harness, 0);
+                let posts: Vec<StreamId> = (0..3).map(|_| client.write(&post, true)).collect();
+                harness.pump_quic(&mut client);
+                (client.read(posts[2]), filler)
+            }
+            Transport::Tcp => {
+                let mut client = harness.connect_tcp();
+                let filler = fill_memory_of_another_ip(&harness, 0);
+                let posts: Vec<u32> = (0..3)
+                    .map(|_| send_tcp_upload(&mut client, &post, head_len, true))
+                    .collect();
+                (harness.read_tcp_reply(&mut client, posts[2]), filler)
+            }
+        };
+        assert_eq!(
+            third,
+            Reply::Bytes(build_gateway_error(TRANSPORT_ERR_BUSY)),
+            "{transport:?}"
+        );
+        assert_eq!(count_parked_bodies(&harness), 2, "{transport:?}");
+        assert_eq!(
+            take_busy_lines(&harness),
+            ["returned Busy for 1 request (body=1)"],
+            "{transport:?}"
+        );
+        drop(filler);
+    }
 }
 
 fn build_counted_post(calls: &Arc<AtomicUsize>) -> Router {

@@ -2680,6 +2680,30 @@ pub(super) fn drain_closed_quic(harness: &mut Harness, addrs: &[SocketAddr]) {
     }
 }
 
+pub(super) fn feed_client_packets(
+    client: &mut QuicClient,
+    packets: &[(Transmit, Vec<u8>)],
+    now: Instant,
+) {
+    for (transmit, bytes) in packets {
+        if transmit.destination != client.addr {
+            continue;
+        }
+        let datagram = BytesMut::from(&bytes[..]);
+        let event = client
+            .endpoint
+            .handle(now, SERVER, None, None, datagram, &mut Vec::new());
+        if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
+            client.connection.handle_event(event);
+        }
+    }
+    while let Some(event) = client.connection.poll_endpoint_events() {
+        if let Some(reply) = client.endpoint.handle_event(client.handle, event) {
+            client.connection.handle_event(reply);
+        }
+    }
+}
+
 /// Sends the `HEADERS` of `request`, then its `RESET` and on `stops` its `STOP`, as one run of TLS bytes, so the
 /// server reads every frame in one batch of mux events. Returns the stream and whether the connection stays open.
 fn send_in_one_batch(
@@ -2752,26 +2776,6 @@ fn push_raw_tls(
         tls.write_tls(&mut cipher).unwrap();
     }
     core.handle_tcp_bytes(id, &cipher, now)
-}
-
-fn feed_client_packets(client: &mut QuicClient, packets: &[(Transmit, Vec<u8>)], now: Instant) {
-    for (transmit, bytes) in packets {
-        if transmit.destination != client.addr {
-            continue;
-        }
-        let datagram = BytesMut::from(&bytes[..]);
-        let event = client
-            .endpoint
-            .handle(now, SERVER, None, None, datagram, &mut Vec::new());
-        if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
-            client.connection.handle_event(event);
-        }
-    }
-    while let Some(event) = client.connection.poll_endpoint_events() {
-        if let Some(reply) = client.endpoint.handle_event(client.handle, event) {
-            client.connection.handle_event(reply);
-        }
-    }
 }
 
 fn send_one_datagram(harness: &mut Harness, client: &mut QuicClient) {

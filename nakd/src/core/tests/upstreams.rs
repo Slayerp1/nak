@@ -5,15 +5,19 @@ use quinn_proto::{ClientConfig, ReadError};
 
 use nak_abi::wire::{
     ERR_VIEW_CLOSED, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, OUTCOME_APP_ERROR,
-    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
-    WIRE_OP_STREAM, validate_upstream_request_header,
+    TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT,
+    TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_STREAM, validate_upstream_request_header,
 };
 
+use super::memory::{count_parked_bodies, fill_memory_of_another_ip};
 use super::*;
-use crate::limits::{IpCounters, REJECTION_SUMMARY_INTERVAL};
+use crate::limits::{BODY_TIMEOUT, IpCounters, REJECTION_SUMMARY_INTERVAL};
+use crate::router::Reply as RouteReply;
 use crate::test_support::NOW;
+use crate::upstream::{ForwardedHead, encode_request};
 
 pub(super) const UPSTREAM: &str = "127.0.0.1:9001";
+pub(super) const PREFIXED: &str = "hello:/up=127.0.0.1:9001";
 const BODY_16_MIB: usize = MAX_SQE_SEND_BYTES_PER_FRAME as usize;
 const GATE_BODY: usize = 1 << 20;
 
@@ -927,20 +931,7 @@ fn a_request_at_the_socket_gate_answers_timeout_at_sixty_seconds_and_a_reset_can
 
         let (key, filler) = send_behind_closed_gate(&mut harness, &mut client, &request, false);
         assert!(shared.waiting_request_bytes() >= GATE_BODY, "{transport:?}");
-        match (&mut client.link, key) {
-            (Link::Quic(quic), Key::Quic(stream)) => {
-                quic.connection
-                    .send_stream(stream)
-                    .reset(VarInt::from_u32(ERR_CANCELLED))
-                    .unwrap();
-                harness.pump_quic(quic);
-            }
-            (Link::Tcp(tcp, events), Key::Tcp(stream)) => {
-                tcp.link.mux_mut().reset_send(stream, ERR_CANCELLED);
-                events.extend(harness.pump_tcp(tcp));
-            }
-            _ => unreachable!("a key of the other transport"),
-        }
+        client.reset_request(&mut harness, key);
         // QUIC reads the reset once its reads resume, and the reads resume before the socket gate steps
         drop(filler);
         harness.core.resume_memory_paused(harness.now);
@@ -967,6 +958,191 @@ fn a_request_at_the_socket_gate_answers_timeout_at_sixty_seconds_and_a_reset_can
             client.relay(&mut harness, key, id, &up),
             Seen::Done(up),
             "{transport:?} the connection stays open"
+        );
+    }
+}
+
+#[test]
+fn a_parked_body_answers_timeout_at_its_deadline_with_its_body_stopped_and_a_request_at_the_socket_gate_keeps_its_recv_half()
+ {
+    let timeout = Seen::Done(build_gateway_error(TRANSPORT_ERR_TIMEOUT));
+    let gated_request = [
+        build_request(WIRE_OP_ACTION, b"hello", b"/up/a", b"", 1024),
+        vec![2u8; 1024],
+    ]
+    .concat();
+    let parked_head = build_request(WIRE_OP_ACTION, b"", b"/r", b"", 1 << 20);
+    let path = [b"/".as_slice(), &[b'p'; MAX_ROUTE_LEN - 1]].concat();
+    let meta = build_meta(b"k", &vec![b'v'; MAX_SQE_META_LEN - 5]);
+    let probe = build_request(WIRE_OP_QUERY, b"absent", &path, &meta, 0);
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let router = Router::new().action("/r", |_| Ok(RouteReply::text("r")));
+        let mut harness = Harness::with_backends(ServerLimits::default(), router, &[PREFIXED]);
+        let shared = harness.core.shared().clone();
+        let mut client = Client::connect(&mut harness, transport);
+        let held = hold_sockets(&shared, shared.max_upstream_sockets());
+        let gated = client.send_unfinished(&mut harness, &gated_request);
+        let filler = fill_memory_of_another_ip(&harness, 0);
+        let before = shared.collect_counters();
+        let parked = client.send_open(&mut harness, &parked_head);
+        client.send_rest(&mut harness, parked, &[3u8; 16 * 1024], false);
+        assert_eq!(count_parked_bodies(&harness), 1, "{transport:?}");
+        assert_eq!(
+            shared.collect_counters(),
+            before,
+            "{transport:?} a parked body does not move a counter"
+        );
+        let held_head = match &mut client.link {
+            Link::Tcp(tcp, events) => Some(send_until_credit_runs_out(
+                &mut harness,
+                tcp,
+                events,
+                &probe,
+            )),
+            Link::Quic(_) => None,
+        };
+
+        client.wait(&mut harness, BODY_TIMEOUT - Duration::from_millis(1));
+        assert_eq!(count_parked_bodies(&harness), 1, "{transport:?}");
+        assert_eq!(
+            client.read(&mut harness, parked),
+            Seen::Open(Vec::new()),
+            "{transport:?} the parked body before its deadline"
+        );
+        if let (Link::Tcp(tcp, _), Some(stream)) = (&client.link, held_head) {
+            assert!(tcp.link.mux().queued_send_len(stream) > 0);
+        }
+        client.wait(&mut harness, Duration::from_millis(1));
+        assert_eq!(
+            client.read(&mut harness, parked),
+            timeout,
+            "{transport:?} the parked body"
+        );
+        assert_eq!(
+            client.read(&mut harness, gated),
+            timeout,
+            "{transport:?} the request at the socket gate"
+        );
+        assert_eq!(shared.waiting_request_bytes(), 0, "{transport:?}");
+        assert_ne!(
+            harness.find_recv_done(parked),
+            Some(false),
+            "{transport:?} the body of the parked request is stopped"
+        );
+        assert_eq!(
+            harness.find_recv_done(gated),
+            Some(false),
+            "{transport:?} the request at the socket gate keeps its recv half"
+        );
+        if let (Link::Tcp(tcp, _), Some(stream)) = (&client.link, held_head) {
+            assert_eq!(
+                tcp.link.mux().queued_send_len(stream),
+                0,
+                "the stop of the parked body returns its buffered bytes to the credit of the connection"
+            );
+        }
+        drop((held, filler));
+    }
+}
+
+#[test]
+fn a_body_past_the_bounds_by_the_charged_length_of_its_head_gets_oversized_and_one_that_fits_an_idle_server_by_it_is_served()
+ {
+    let limits = ServerLimits {
+        max_memory_bytes: 1 << 20,
+        ..ServerLimits::default()
+    };
+    let oversized = Seen::Done(build_gateway_error(TRANSPORT_ERR_OVERSIZED));
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let router = Router::new().action("/r", |request| {
+            Ok(RouteReply::text(request.body().len().to_string()))
+        });
+        let mut harness = Harness::with_backends(limits, router, &[PREFIXED]);
+        let cap = harness.core.shared().rules().cap;
+        assert!(cap < MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_SIZE);
+        let mut client = Client::connect(&mut harness, transport);
+
+        let router_charged = build_request(WIRE_OP_ACTION, b"", b"/r", b"", 0).len() - REQUEST_SIZE;
+        let past = build_request(
+            WIRE_OP_ACTION,
+            b"",
+            b"/r",
+            b"",
+            (cap - router_charged + 1) as u32,
+        );
+        let key = client.send_open(&mut harness, &past);
+        assert_eq!(
+            client.read(&mut harness, key),
+            oversized,
+            "{transport:?} router"
+        );
+        let body = vec![1u8; cap - router_charged];
+        let fits = [
+            build_request(WIRE_OP_ACTION, b"", b"/r", b"", body.len() as u32),
+            body.clone(),
+        ]
+        .concat();
+        let key = client.send(&mut harness, &fits);
+        assert_eq!(
+            client.read(&mut harness, key),
+            Seen::Done(build_reply(
+                OUTCOME_OK,
+                CONTENT_UTF8,
+                0,
+                body.len().to_string().as_bytes()
+            )),
+            "{transport:?} router"
+        );
+
+        let upstream_charged = encode_request(&ForwardedHead {
+            wire_op: WIRE_OP_ACTION,
+            content_type: 0,
+            path: "/up/a",
+            meta: b"",
+            body_len: 0,
+            peer_ip: CLIENT.ip(),
+            is_early: false,
+        })
+        .len();
+        assert!(upstream_charged > build_request(WIRE_OP_ACTION, b"hello", b"/up/a", b"", 0).len());
+        let past = build_request(
+            WIRE_OP_ACTION,
+            b"hello",
+            b"/up/a",
+            b"",
+            (cap - upstream_charged + 1) as u32,
+        );
+        let key = client.send_open(&mut harness, &past);
+        assert_eq!(
+            client.read(&mut harness, key),
+            oversized,
+            "{transport:?} upstream"
+        );
+        let body = vec![1u8; cap - upstream_charged];
+        let fits_body_len = body.len();
+        let fits = [
+            build_request(WIRE_OP_ACTION, b"hello", b"/up/a", b"", body.len() as u32),
+            body,
+        ]
+        .concat();
+        let key = client.send(&mut harness, &fits);
+        let id = harness.dial_upstream();
+        let mut forwarded = Vec::new();
+        while forwarded.len() < upstream_charged + fits_body_len {
+            let written = harness.write_upstream(id);
+            assert!(
+                !written.is_empty(),
+                "{transport:?} the upstream call stalls"
+            );
+            forwarded.extend(written);
+            client.read(&mut harness, key);
+        }
+        assert_eq!(forwarded.len(), upstream_charged + fits_body_len);
+        let up = build_unary_ok(b"up");
+        assert_eq!(
+            client.relay(&mut harness, key, id, &up),
+            Seen::Done(up),
+            "{transport:?} upstream"
         );
     }
 }
@@ -2506,6 +2682,24 @@ impl Client {
         }
     }
 
+    pub(super) fn reset_request(&mut self, harness: &mut Harness, key: Key) {
+        match (&mut self.link, key) {
+            (Link::Quic(client), Key::Quic(stream)) => {
+                client
+                    .connection
+                    .send_stream(stream)
+                    .reset(VarInt::from_u32(ERR_CANCELLED))
+                    .unwrap();
+                harness.pump_quic(client);
+            }
+            (Link::Tcp(client, events), Key::Tcp(stream)) => {
+                client.link.mux_mut().reset_send(stream, ERR_CANCELLED);
+                events.extend(harness.pump_tcp(client));
+            }
+            _ => unreachable!("a key of the other transport"),
+        }
+    }
+
     pub(super) fn read(&mut self, harness: &mut Harness, key: Key) -> Seen {
         let count = match &mut self.link {
             Link::Quic(client) => {
@@ -2648,6 +2842,24 @@ impl Harness {
             fed += len;
         }
         fed
+    }
+
+    /// Whether the recv half of the exchange of `key` is done, `None` once the server forgot the exchange.
+    pub(super) fn find_recv_done(&self, key: Key) -> Option<bool> {
+        match key {
+            Key::Quic(stream) => self
+                .core
+                .quic
+                .values()
+                .find_map(|peer| peer.exchanges.get(&stream))
+                .map(|exchange| exchange.is_recv_done),
+            Key::Tcp(stream) => self
+                .core
+                .tcp
+                .values()
+                .find_map(|peer| peer.exchanges.get(&stream))
+                .map(|exchange| exchange.is_recv_done),
+        }
     }
 
     pub(super) fn find_dial(&mut self) -> UpstreamId {
@@ -2843,6 +3055,28 @@ fn link_folder(link: &std::path::Path, target: &std::path::Path) {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
     }
+}
+
+/// Opens streams with `head` until the credit of the connection holds the last one in the queue of the client, and
+/// returns that stream.
+fn send_until_credit_runs_out(
+    harness: &mut Harness,
+    client: &mut TcpClient,
+    events: &mut Vec<MuxEvent>,
+    head: &[u8],
+) -> u32 {
+    for _ in 0..MUX_MAX_STREAMS {
+        let stream = client
+            .link
+            .mux_mut()
+            .open_stream(head.to_vec(), MUX_FILE_INITIAL_CREDIT, true)
+            .unwrap();
+        events.extend(harness.pump_tcp(client));
+        if client.link.mux().queued_send_len(stream) > 0 {
+            return stream;
+        }
+    }
+    panic!("the credit of the connection holds {MUX_MAX_STREAMS} heads");
 }
 
 fn hold_sockets(shared: &Arc<SharedLimits>, count: usize) -> Vec<UpstreamSlot> {

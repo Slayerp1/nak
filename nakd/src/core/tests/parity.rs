@@ -10,7 +10,8 @@ use nak_abi::wire::{
     MAX_SQE_SEND_BYTES_PER_FRAME, NAK1_WIRE_VERSION, WIRE_OP_OPEN_APP, WIRE_OP_STREAM,
 };
 
-use super::upstreams::{Client, Key, Link, Seen};
+use super::memory::count_parked_bodies;
+use super::upstreams::{Client, Key, Link, PREFIXED, Seen};
 use super::*;
 use crate::limits::{OpenFileGuard, RouterJobSlot};
 use crate::router::{AppError, Reply as RouteReply};
@@ -22,6 +23,7 @@ const KIB64: usize = 64 * 1024;
 const MIB1: usize = 1 << 20;
 const MIB16: usize = MAX_SQE_SEND_BYTES_PER_FRAME as usize;
 const PUSH_LEN: usize = 300 * 1024;
+const PARKED_BODY_LEN: usize = 1024;
 const BIG_PART_LEN: usize = 200_000;
 const HEAD_PREFIX_LEN: usize = 12;
 const ACT_LABEL_LEN: usize = 40;
@@ -108,6 +110,7 @@ enum Act {
     CloseMemoryGate,
     FillIpShare(usize),
     OpenMemoryGate,
+    ParkTwoBodies,
     HoldFiles,
     HoldJobSlots,
     HoldSockets,
@@ -163,6 +166,7 @@ struct Scenario {
     head_len : usize,
     acts     : Vec<Act>,
     expected : Expected,
+    limits   : ServerLimits,
 }
 
 impl Scenario {
@@ -180,7 +184,13 @@ impl Scenario {
             head_len,
             acts: acts.to_vec(),
             expected: Expected::Same,
+            limits: ServerLimits::default(),
         }
+    }
+
+    fn with_limits(mut self, limits: ServerLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     fn differs(mut self, rule: Rule, fields: &[Field]) -> Self {
@@ -258,13 +268,9 @@ struct Run {
 }
 
 impl Run {
-    fn new(transport: Transport) -> Self {
+    fn new(transport: Transport, limits: ServerLimits) -> Self {
         let writers = Writers::default();
-        let mut harness = Harness::with_backends(
-            ServerLimits::default(),
-            build_router(&writers),
-            &["hello:/up=127.0.0.1:9001"],
-        );
+        let mut harness = Harness::with_backends(limits, build_router(&writers), &[PREFIXED]);
         for (name, len) in [
             ("f0.bin", 0),
             ("f1.bin", 1),
@@ -380,6 +386,13 @@ impl Run {
                 self.harness.core.resume_memory_paused(now);
                 self.pump();
             }
+            Act::ParkTwoBodies => {
+                let upload = build_body_request(WIRE_OP_ACTION, b"", b"/a", PARKED_BODY_LEN);
+                for _ in 0..2 {
+                    self.send_beside(&upload);
+                }
+                assert_eq!(count_parked_bodies(&self.harness), 2);
+            }
             Act::HoldFiles => {
                 let shared = self.harness.core.shared().clone();
                 self.held
@@ -459,6 +472,26 @@ impl Run {
                 }
             }
             _ => unreachable!("a key of the other transport"),
+        }
+    }
+
+    /// Sends `request` whole on a stream beside the stream of the scenario.
+    fn send_beside(&mut self, request: &[u8]) {
+        match &mut self.client.link {
+            Link::Quic(client) => {
+                let stream = client.connection.streams().open(Dir::Bi).unwrap();
+                let unsent = write_quic(&mut self.harness, client, stream, request, true);
+                assert!(unsent.is_none());
+            }
+            Link::Tcp(client, events) => {
+                let head_len = calculate_head_len(request);
+                let mux = client.link.mux_mut();
+                let stream = mux
+                    .open_stream(request[..head_len].to_vec(), MUX_FILE_INITIAL_CREDIT, false)
+                    .unwrap();
+                mux.send_data(stream, Bytes::copy_from_slice(&request[head_len..]), true);
+                events.extend(self.harness.pump_tcp(client));
+            }
         }
     }
 
@@ -739,7 +772,7 @@ fn judge_scenario(scenario: &Scenario) -> Option<String> {
 
 fn play(scenario: &Scenario, transport: Transport) -> Result<Vec<Step>, String> {
     panic::catch_unwind(AssertUnwindSafe(|| {
-        let mut run = Run::new(transport);
+        let mut run = Run::new(transport, scenario.limits);
         let mut steps = Vec::new();
         for &act in &scenario.acts {
             let timeline = run.apply(scenario, act);
@@ -953,12 +986,14 @@ fn build_scenarios() -> Vec<Scenario> {
         ("ip share short by 64k",                           &[FillIpShare(KIB64), SendAll, Read, OpenMemoryGate, Read],          &[]),
     ];
     #[rustfmt::skip]
-    let body_acts: [ActRow; 5] = [
-        ("stop mid-body",          &[SendHead, SendFirstHalf, Stop, Read, SendSecondHalf, Fin, Read], &[]),
-        ("reset mid-body",         &[SendHead, SendFirstHalf, ResetRequest, Read],                    &[]),
-        ("leave mid-body",         &[SendHead, SendFirstHalf, Leave],                                 &[]),
-        ("body stalls 70s",        &[SendHead, SendFirstHalf, Advance(70), Read],                     &[]),
-        ("whole body without fin", &[SendHead, SendBody, Read, Advance(15), Fin, Read],               &[]),
+    let body_acts: [ActRow; 7] = [
+        ("stop mid-body",                &[SendHead, SendFirstHalf, Stop, Read, SendSecondHalf, Fin, Read],             &[]),
+        ("reset mid-body",               &[SendHead, SendFirstHalf, ResetRequest, Read],                                &[]),
+        ("leave mid-body",               &[SendHead, SendFirstHalf, Leave],                                             &[]),
+        ("body stalls 70s",              &[SendHead, SendFirstHalf, Advance(70), Read],                                 &[]),
+        ("whole body without fin",       &[SendHead, SendBody, Read, Advance(15), Fin, Read],                           &[]),
+        ("parked body 70s",              &[CloseMemoryGate, SendAll, Advance(70), OpenMemoryGate, Read],                &[]),
+        ("third body beside two parked", &[CloseMemoryGate, ParkTwoBodies, SendAll, Read, OpenMemoryGate, Read],        &[]),
     ];
     #[rustfmt::skip]
     let action_acts: [ActRow; 3] = [
@@ -1160,6 +1195,10 @@ fn build_scenarios() -> Vec<Scenario> {
     let meta_at = build_meta(b"k", &vec![b'v'; MAX_SQE_META_LEN - 5]);
     let meta_past = build_meta(b"k", &vec![b'v'; MAX_SQE_META_LEN - 4]);
     let upstream_ok: &[Act] = &[SendAll, Dial, WriteUp, FeedUp(Small), Read];
+    let cap_of_1m = ServerLimits {
+        max_memory_bytes: MIB1,
+        ..ServerLimits::default()
+    };
     #[rustfmt::skip]
     let one_offs = [
         Scenario::new("idle connection keepalive 130s",           build_query(b"", b"/f1.bin"),                                          &[Advance(130), SendAll, Read]),
@@ -1173,6 +1212,10 @@ fn build_scenarios() -> Vec<Scenario> {
         Scenario::new("upstream stream body at the stream share", build_body_request(WIRE_OP_STREAM, b"hello", b"/up/s", MIB1),          &[HoldStreamShare, SendAll, Read]),
         Scenario::new("early flag",                               mark_early(build_query(b"", b"/f1.bin")),                                 &[SendAll, Read])
             .differs(Rule::EarlyFlagOverTcp, &[Received, Closed]),
+        Scenario::new("action body past the bounds by its head",   build_body_request(WIRE_OP_ACTION, b"", b"/a", MIB1),                &[SendAll, Read])
+            .with_limits(cap_of_1m),
+        Scenario::new("upstream body past the bounds by its head", build_body_request(WIRE_OP_ACTION, b"hello", b"/up/a", MIB1),        &[SendAll, Read])
+            .with_limits(cap_of_1m),
     ];
     rows.extend(one_offs);
     rows

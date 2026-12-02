@@ -1,4 +1,5 @@
-//! The four gates of a peer, where a request waits for memory, an open file, a router job or an upstream socket.
+//! The five gates of a peer, where a request waits for memory, an open file, a router job, an upstream socket or the
+//! room of its body.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -24,11 +25,17 @@ pub(crate) enum Gate {
     Open,
     Start,
     Upstream,
+    Body,
 }
 
 impl Gate {
-    pub(crate) const ALL: [Self; GATE_COUNT] =
-        [Self::Read, Self::Open, Self::Start, Self::Upstream];
+    pub(crate) const ALL: [Self; GATE_COUNT] = [
+        Self::Read,
+        Self::Open,
+        Self::Start,
+        Self::Upstream,
+        Self::Body,
+    ];
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
@@ -36,6 +43,7 @@ impl Gate {
             Self::Open => "file_open",
             Self::Start => "router_job",
             Self::Upstream => "upstream_socket",
+            Self::Body => "request_body",
         }
     }
 }
@@ -44,6 +52,8 @@ impl Gate {
 pub(super) enum GateStep {
     Dispatched,
     Answered(ExchangeTarget),
+    /// A parked body that reserved its room, whose transport reads it next.
+    Promoted(ExchangeTarget),
     Blocked,
     Empty,
 }
@@ -147,6 +157,9 @@ impl PeerGates {
         make_target: impl FnOnce(S) -> ExchangeTarget,
         now: Instant,
     ) -> GateStep {
+        if gate == Gate::Body {
+            return self.step_body(exchanges, guard, jobs, make_target, now);
+        }
         let mut candidate = None;
         let mut has_more = false;
         for (&stream_id, exchange) in exchanges.iter() {
@@ -177,6 +190,7 @@ impl PeerGates {
                         .try_acquire_router_job(guard.ip_counters(), bound)
                 })
                 .map(GatePass::Job),
+            Gate::Body => unreachable!("a parked body steps in step_body"),
             Gate::Upstream => {
                 let is_stream = exchanges
                     .get(&stream_id)
@@ -209,6 +223,46 @@ impl PeerGates {
         } else {
             GateStep::Dispatched
         }
+    }
+
+    /// Tries every parked body of the peer, two at the most, and promotes the first that fits, so a large body does not
+    /// hold a small one beside free room.
+    fn step_body<S: Copy + Eq + Hash>(
+        &mut self,
+        exchanges: &mut HashMap<S, Exchange>,
+        guard: &PeerGuard,
+        jobs: &mut JobQueues,
+        make_target: impl FnOnce(S) -> ExchangeTarget,
+        now: Instant,
+    ) -> GateStep {
+        let mut promoted = None;
+        let mut is_parked = false;
+        let mut has_more = false;
+        for (&stream_id, exchange) in exchanges.iter_mut() {
+            if !exchange.waits_at(Gate::Body, &jobs.upstreams) {
+                continue;
+            }
+            is_parked = true;
+            if promoted.is_none() && exchange.promote_body(guard, now) {
+                promoted = Some(stream_id);
+            } else {
+                has_more = true;
+            }
+        }
+        if !is_parked {
+            self.is_paused[Gate::Body as usize] = false;
+            return GateStep::Empty;
+        }
+        let Some(stream_id) = promoted else {
+            return GateStep::Blocked;
+        };
+        let target = make_target(stream_id);
+        if has_more {
+            jobs.paused[Gate::Body as usize].push_back(target.peer());
+        } else {
+            self.is_paused[Gate::Body as usize] = false;
+        }
+        GateStep::Promoted(target)
     }
 
     fn start_job<S: Copy + Eq + Hash>(

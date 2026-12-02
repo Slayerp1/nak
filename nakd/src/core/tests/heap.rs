@@ -6,6 +6,7 @@ use nak_abi::wire::{MAX_STREAM_CHUNK_LEN, MUX_MAX_DATA_PAYLOAD, WIRE_OP_STREAM};
 use nak_transport::KEEP_ALIVE_INTERVAL;
 
 use super::hostile::{drain_closed_quic, drain_server_flight, send_client_flight};
+use super::memory::{count_parked_bodies, fill_memory_of_another_ip};
 use super::upstreams::UPSTREAM;
 use super::*;
 use crate::counting_allocator::read_live_bytes;
@@ -99,6 +100,12 @@ fn a_request_held_at_each_gate_leaves_an_uncounted_part_flat_in_its_size() {
             [64 << 10, 1 << 20],
             1,
             |size, stop| run_socket_gate(transport, size, stop),
+        );
+        assert_flat(
+            &format!("body gate {transport:?}"),
+            [64 << 10, 1 << 20],
+            1,
+            |size, stop| run_body_gate(transport, size, stop),
         );
     }
 }
@@ -544,7 +551,7 @@ fn run_read_gate(transport: Transport, size: usize, stop: Stop) -> Option<isize>
         panic!("the query opens its file");
     };
     let completion = open.execute(&harness.configs.static_dir);
-    let filler = fill_memory(&harness);
+    let filler = fill_memory_of_another_ip(&harness, 0);
     harness.core.handle_completion(completion, harness.now);
     link.pump(&mut harness, stream);
     let is_paused = |exchange: &Exchange| matches!(exchange.body_flow, BodyFlow::PausedRead(_));
@@ -649,6 +656,44 @@ fn run_socket_gate(transport: Transport, size: usize, stop: Stop) -> Option<isiz
         .core
         .poll_upstream_bytes(id, &mut io::sink(), harness.now);
     harness.feed_upstream(id, &build_unary_ok(b""));
+    link.finish(&mut harness, stream);
+    assert_eq!(harness.core.shared().memory_used(), 0);
+    None
+}
+
+/// An upload of `size` bytes parked at the gate of bodies, read while the client holds its stream window full. The
+/// counter stays under the cap, so the credit of a TCP connection does not pause.
+fn run_body_gate(transport: Transport, size: usize, stop: Stop) -> Option<isize> {
+    let router = Router::new().action("/sink", |_| Ok(RouteReply::text("ok")));
+    let mut harness = Harness::with_router(ServerLimits::default(), router);
+    let request = build_upload(WIRE_OP_ACTION, b"/sink", &vec![5u8; size]);
+    let mut link = Link::connect(&mut harness, transport);
+    let filler = fill_memory_of_another_ip(&harness, size / 2);
+    let meter = HeapMeter::start(&harness);
+    let (stream, sent) = match &mut link {
+        Link::Quic(client) => {
+            let stream = client.connection.streams().open(Dir::Bi).unwrap();
+            let mut sent = 0;
+            for _ in 0..PUSHES {
+                let mut send = client.connection.send_stream(stream);
+                sent += send.write(&request[sent..]).unwrap_or(0);
+                harness.pump_quic(client);
+            }
+            assert!(sent < request.len());
+            (Key::Quic(stream), sent)
+        }
+        Link::Tcp(..) => (link.send(&mut harness, &request), request.len()),
+    };
+    assert_eq!(count_parked_bodies(&harness), 1);
+    if stop == Stop::At(0) {
+        link.settle(&mut harness);
+        return Some(meter.read_uncounted(&harness, link));
+    }
+    drop(filler);
+    harness.core.resume_memory_paused(harness.now);
+    if let (Link::Quic(client), Key::Quic(id)) = (&mut link, stream) {
+        harness.write_quic(client, id, &request[sent..], true);
+    }
     link.finish(&mut harness, stream);
     assert_eq!(harness.core.shared().memory_used(), 0);
     None
@@ -870,14 +915,6 @@ fn deliver_stream_ready(harness: &mut Harness) {
     for completion in ready {
         harness.core.handle_completion(completion, harness.now);
     }
-}
-
-/// Holds the memory of another IP at the cap, which closes the gates of every IP.
-fn fill_memory(harness: &Harness) -> PeerGuard {
-    let shared = harness.core.shared();
-    let mut filler = shared.admit_tcp(IpKey::V4(9), harness.now).unwrap();
-    filler.sync_memory(shared.rules().cap, 0);
-    filler
 }
 
 fn open_tcp(client: &mut TcpClient, request: Vec<u8>, credit: u32) -> u32 {

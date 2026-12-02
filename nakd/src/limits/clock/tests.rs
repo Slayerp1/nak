@@ -109,14 +109,6 @@ fn an_assertion_ahead_of_a_running_clock_steps_it_there_and_counts_for_the_next_
 }
 
 #[test]
-fn an_assertion_for_the_window_of_the_clock_changes_no_level() {
-    let clock = build_clock_at_level(3);
-    clock.assert_starved(FIRST_WINDOW + 3, LIMIT, SMALL_ASK, 0);
-    assert_eq!(read_state(&clock), (true, 3));
-    assert_eq!(clock.state.lock().unwrap().window, FIRST_WINDOW + 3);
-}
-
-#[test]
 fn an_assertion_starts_a_stopped_clock_at_level_0_once_and_the_next_step_reads_level_1() {
     let clock = Clock::new();
     assert_eq!(read_state(&clock), (false, 0));

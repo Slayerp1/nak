@@ -17,6 +17,8 @@ use crate::limits::clock::WINDOW_LEN;
 use crate::router::{Reply as RouteReply, RouteBound};
 use crate::test_support::NOW;
 
+const STALLED_REPLY: usize = 16 << 20;
+const ROOM_UNDER_SMALL: usize = 512;
 const WAKE_STATES: usize = 20_000;
 const WAKE_KINDS: usize = 6;
 const LARGE_FILE: usize = 4 << 20;
@@ -415,7 +417,7 @@ fn a_release_of_an_address_wakes_the_threads_on_its_bit_where_each_finds_its_ask
 }
 
 #[test]
-fn a_release_on_one_thread_serves_the_small_request_of_another_beside_parked_asks_and_the_tick_of_g_wakes_a_silent_head()
+fn a_release_that_fits_a_parked_ask_of_one_thread_serves_the_small_head_of_another_and_the_tick_of_g_wakes_a_silent_head()
  {
     let router = Router::new().action("/up", |_| Ok(RouteReply::text("up")));
     let mut harness = Harness::with_router(ServerLimits::default(), router);
@@ -456,12 +458,31 @@ fn a_release_on_one_thread_serves_the_small_request_of_another_beside_parked_ask
     read_wakes(&mut polls);
 
     assert!(!harness.core.credit_paused.is_empty());
-    filler.sync_memory(shared.rules().cap - (1 << 20), 0);
+    let hostile_need = harness
+        .core
+        .tcp
+        .values()
+        .flat_map(|peer| peer.exchanges.values())
+        .find_map(Exchange::find_ask_test)
+        .map(|test| test.read_need())
+        .unwrap();
+    filler.sync_memory(shared.rules().cap - hostile_need, 0);
     assert_eq!(
         read_wakes(&mut polls),
         [true, true],
         "a release under the cap wakes the thread in the credit pause and the thread of the head"
     );
+    harness.core.resume_memory_paused(harness.now);
+    assert_eq!(count_parked_bodies(&harness), 4);
+    assert_eq!(
+        (
+            shared.line_count(Gate::Body),
+            shared.head_worker(Gate::Body)
+        ),
+        (5, 1),
+        "the resume of the thread that runs first leaves the bytes to the head"
+    );
+    assert_eq!(read_wakes(&mut polls), [false, false]);
     harness.now += WINDOW_LEN;
     harness.core.handle_timeout(harness.now);
     assert_eq!(
@@ -480,6 +501,111 @@ fn a_release_on_one_thread_serves_the_small_request_of_another_beside_parked_ask
     mem::swap(&mut harness.core, &mut other);
     assert_eq!(count_parked_bodies(&harness), 4);
     drop(filler);
+}
+
+#[test]
+fn a_thread_whose_pass_frees_16_mib_leaves_them_to_the_small_head_of_another_thread_beside_its_parked_ask_that_fits_them_on_both_transports()
+ {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let router = Router::new()
+            .query("/big", |_| Ok(RouteReply::bytes(vec![7u8; STALLED_REPLY])))
+            .action("/up", |_| Ok(RouteReply::text("up")));
+        let mut harness = Harness::with_router(
+            ServerLimits {
+                max_memory_bytes: 64 << 20,
+                ..ServerLimits::default()
+            },
+            router,
+        );
+        let shared = harness.core.shared().clone();
+        let cap = shared.rules().cap;
+        let mut polls = register_polls(&shared, TEST_IO_WORKERS);
+        let mut other = ServerCore::new(harness.catalog.clone(), &harness.configs, 1);
+        let mut stalled = Client::connect_at(&mut harness, transport, ipv4_client(70, 57_000));
+        let stalled_key = stalled.send(
+            &mut harness,
+            &build_request(WIRE_OP_QUERY, b"", b"/big", b"", 0),
+        );
+        let mut filler = shared.admit_tcp(IpKey::V4(9), harness.now).unwrap();
+        filler.sync_memory(cap - ROOM_UNDER_SMALL - shared.memory_used(), 0);
+        let mut hostile = Client::connect_at(&mut harness, transport, ipv4_client(71, 57_000));
+        let large = build_request(
+            WIRE_OP_ACTION,
+            b"",
+            b"/up",
+            b"",
+            MAX_SQE_SEND_BYTES_PER_FRAME,
+        );
+        hostile.send_open(&mut harness, &large);
+        mem::swap(&mut harness.core, &mut other);
+        let mut honest = Client::connect_at(&mut harness, transport, ipv4_client(80, 57_100));
+        let key = honest.send(
+            &mut harness,
+            &build_upload(WIRE_OP_ACTION, b"/up", &[2u8; 1024]),
+        );
+        mem::swap(&mut harness.core, &mut other);
+        assert_eq!(
+            (
+                shared.line_count(Gate::Body),
+                shared.head_worker(Gate::Body)
+            ),
+            (2, 1),
+            "{transport:?}"
+        );
+        let hostile_need = harness
+            .core
+            .quic
+            .values()
+            .flat_map(|peer| peer.exchanges.values())
+            .chain(
+                harness
+                    .core
+                    .tcp
+                    .values()
+                    .flat_map(|peer| peer.exchanges.values()),
+            )
+            .find_map(Exchange::find_ask_test)
+            .map(|test| test.read_need())
+            .unwrap();
+
+        for at in 1..=3 {
+            harness.now = shared.started() + WINDOW_LEN * at;
+            harness.core.handle_timeout(harness.now);
+        }
+        assert!(
+            matches!(
+                stalled.read(&mut harness, stalled_key),
+                Seen::Reset(_, ERR_BUSY)
+            ),
+            "{transport:?} the pass at 3 G resets the stalled reply"
+        );
+        assert!(
+            shared.memory_used() + hostile_need <= cap,
+            "{transport:?} the parked ask fits the bytes the pass freed"
+        );
+        assert_eq!(count_parked_bodies(&harness), 1, "{transport:?}");
+        assert_eq!(
+            (
+                shared.line_count(Gate::Body),
+                shared.head_worker(Gate::Body)
+            ),
+            (2, 1),
+            "{transport:?}"
+        );
+        assert!(read_wakes(&mut polls)[1], "{transport:?}");
+
+        mem::swap(&mut harness.core, &mut other);
+        harness.core.resume_memory_paused(harness.now);
+        assert_eq!(
+            honest.read(&mut harness, key),
+            Seen::Done(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"up")),
+            "{transport:?}"
+        );
+        harness.core.quic.clear();
+        harness.core.tcp.clear();
+        mem::swap(&mut harness.core, &mut other);
+        drop(filler);
+    }
 }
 
 #[test]

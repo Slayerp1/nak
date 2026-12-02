@@ -7,7 +7,7 @@ use nak_abi::wire::{MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
 
 use super::hostile::{drain_server_flight, feed_client_packets};
 use super::streams::read_tcp_stream;
-use super::upstreams::{Client, Seen};
+use super::upstreams::{Client, Link, Seen};
 use super::*;
 use crate::limits::{
     HEADER_TIMEOUT, MemoryRules, REJECTION_SUMMARY_INTERVAL, fits_router_reserved, gate_passes,
@@ -17,6 +17,7 @@ use crate::router::Reply as RouteReply;
 use crate::router::RouteBound;
 use crate::test_support::NOW;
 
+const ROUTER_REPLY: usize = 1 << 20;
 const UNIT_HEAD: usize = 1;
 const UNIT_BODIES: [usize; 3] = [0, 2, 6];
 const UNIT_REPLIES: [usize; 3] = [0, 2, 6];
@@ -296,7 +297,7 @@ fn a_head_of_start_wakes_its_thread_when_a_job_ends_and_when_memory_frees_past_t
 }
 
 #[test]
-fn a_router_job_that_the_server_refuses_does_not_move_a_counter_or_wake_a_thread_beside_a_waiter_of_an_ip()
+fn a_router_job_that_the_server_refuses_does_not_move_a_counter_or_wake_the_waiter_of_its_ip_or_the_head_of_start()
  {
     let (mut polls, shared) = build_shared_with_polls(ServerLimits::default());
     let now = Instant::now();
@@ -319,6 +320,13 @@ fn a_router_job_that_the_server_refuses_does_not_move_a_counter_or_wake_a_thread
         held.extend(std::iter::from_fn(|| take(peer)));
     }
     assert_eq!(shared.router_jobs(), depth);
+    shared.arm_address_wait(fresh.ip_counters().unwrap(), 0);
+    let head = park_in_server_line(
+        &shared,
+        1,
+        IpKey::V4(depth as u32 + 2),
+        AskTest::Start(RouteBound::new(STATIC_CHUNK_SIZE)),
+    );
     for poll in &mut polls {
         has_woken(poll);
     }
@@ -327,7 +335,7 @@ fn a_router_job_that_the_server_refuses_does_not_move_a_counter_or_wake_a_thread
     assert!(refused.is_err());
     assert_eq!(shared.collect_counters(), before);
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
-    drop(held);
+    drop((head, held));
 }
 
 #[test]
@@ -479,7 +487,8 @@ fn a_16_mib_body_with_its_head_fits_an_idle_server_of_17_mib_and_a_body_past_the
 }
 
 #[test]
-fn a_body_that_the_share_of_its_ip_or_the_cap_refuses_does_not_move_a_counter_or_wake_a_thread() {
+fn a_body_that_the_share_of_its_ip_or_the_cap_refuses_does_not_move_a_counter_or_wake_the_waiter_of_its_ip_or_the_head_of_bodies()
+ {
     let (mut polls, shared) = build_shared_with_polls(ServerLimits {
         max_memory_bytes: 64 << 20,
         ..ServerLimits::default()
@@ -500,6 +509,12 @@ fn a_body_that_the_share_of_its_ip_or_the_cap_refuses_does_not_move_a_counter_or
     ));
     assert!(shared.try_acquire_router_job(None, body_len).is_err());
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
+    shared.arm_address_wait(full.ip_counters().unwrap(), 0);
+    shared.arm_address_wait(second.ip_counters().unwrap(), 0);
+    let head = park_in_server_line(&shared, 1, IpKey::V4(4), AskTest::Body { need: 1 });
+    for poll in &mut polls {
+        has_woken(poll);
+    }
 
     let before = shared.collect_counters();
     assert!(full.try_reserve_body(24 + STATIC_CHUNK_SIZE).is_err());
@@ -514,6 +529,7 @@ fn a_body_that_the_share_of_its_ip_or_the_cap_refuses_does_not_move_a_counter_or
     assert!(second.try_reserve_body(24 + body_len).is_err());
     assert_eq!(shared.collect_counters(), before, "the cap refuses");
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
+    drop(head);
 }
 
 #[test]
@@ -663,52 +679,35 @@ fn a_reply_is_counted_before_the_reservation_of_its_request_goes() {
 }
 
 #[test]
-fn a_router_reply_passes_to_its_peer_without_a_second_count_on_the_share_of_its_ip() {
-    let limits = ServerLimits {
-        max_memory_bytes: 64 << 20,
-        ..ServerLimits::default()
-    };
-    let ip_cap = build_shared(limits.max_memory_bytes).rules().ip_cap;
-    let reply_len = ip_cap * 5 / 8;
-    assert!(reply_len <= MAX_SQE_RECV_LEN as usize);
-    let router = Router::new().query("/big", move |_| Ok(RouteReply::bytes(vec![7u8; reply_len])));
-    let mut poll = Poll::new().unwrap();
-    let mut harness = Harness::with_router(limits, router);
-    let waker = Waker::new(poll.registry(), Token(1)).unwrap();
-    harness.core.shared().register_wakers(vec![Arc::new(waker)]);
-    let mut client =
-        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
-    harness.hold_jobs = true;
-    harness.send_quic(
-        &mut client,
-        &build_request(WIRE_OP_QUERY, b"", b"/big", b"", 0),
-        true,
-    );
-    let Some(Job::Router(job)) = harness.core.poll_job() else {
-        panic!("the query is a router job");
-    };
-    let completion = job.start().unwrap().run(harness.now, &harness.ready);
-
-    // A full share on another IP arms the wake that a release crossing the share of the client would fire
-    let mut full_ip = harness
-        .core
-        .shared()
-        .admit_tcp(IpKey::V4(9), harness.now)
-        .unwrap();
-    full_ip.sync_memory(ip_cap, 0);
-    assert!(
-        harness
-            .core
-            .shared()
-            .should_pause_for_memory(full_ip.ip_counters())
-    );
-    has_woken(&mut poll);
-    harness.core.handle_completion(completion, harness.now);
-    assert!(harness.core.shared().memory_used() >= ip_cap + reply_len);
-    assert!(
-        !has_woken(&mut poll),
-        "a reply counted twice crosses the share of its IP"
-    );
+fn a_router_reply_passes_to_its_peer_without_a_second_count_on_the_share_of_its_ip_on_both_transports()
+ {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let router =
+            Router::new().query("/big", |_| Ok(RouteReply::bytes(vec![7u8; ROUTER_REPLY])));
+        let mut poll = Poll::new().unwrap();
+        let mut harness = Harness::with_router(ServerLimits::default(), router);
+        let waker = Waker::new(poll.registry(), Token(1)).unwrap();
+        harness.core.shared().register_wakers(vec![Arc::new(waker)]);
+        let mut client = Client::connect(&mut harness, transport);
+        harness.hold_jobs = true;
+        client.send(
+            &mut harness,
+            &build_request(WIRE_OP_QUERY, b"", b"/big", b"", 0),
+        );
+        let Some(Job::Router(job)) = harness.core.poll_job() else {
+            panic!("{transport:?} the query is a router job");
+        };
+        let completion = job.start().unwrap().run(harness.now, &harness.ready);
+        let ip = find_ip(&harness, &client);
+        harness.core.shared().arm_address_wait(&ip, 0);
+        has_woken(&mut poll);
+        harness.core.handle_completion(completion, harness.now);
+        assert!(ip.memory() >= ROUTER_REPLY, "{transport:?}");
+        assert!(
+            !has_woken(&mut poll),
+            "{transport:?} a reply counted twice releases bytes of its address"
+        );
+    }
 }
 
 #[test]
@@ -1363,6 +1362,23 @@ pub(super) fn fill_share_of_address(
     let mut filler = shared.admit_tcp(key, now).unwrap();
     filler.sync_memory(shared.rules().ip_cap, 0);
     filler
+}
+
+/// The counters of the address of `client`, read on the server.
+pub(super) fn find_ip(harness: &Harness, client: &Client) -> Arc<IpCounters> {
+    let guard = match &client.link {
+        Link::Quic(quic) => {
+            &harness
+                .core
+                .quic
+                .values()
+                .find(|peer| peer.connection.remote_address() == quic.addr)
+                .unwrap()
+                .guard
+        }
+        Link::Tcp(tcp, _) => &harness.core.tcp[&tcp.id].guard,
+    };
+    guard.ip_counters().unwrap().clone()
 }
 
 #[rustfmt::skip]

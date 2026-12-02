@@ -9,9 +9,6 @@ use nak_abi::wire::{
     TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_STREAM,
 };
 
-use super::memory::{
-    count_parked_bodies, fill_memory_of_another_ip, send_tcp_upload, take_busy_lines,
-};
 use super::*;
 use crate::limits::{BODY_TIMEOUT, REJECTION_SUMMARY_INTERVAL};
 use crate::router::{AppError, Reply as RouteReply};
@@ -1289,53 +1286,6 @@ fn a_panicking_handler_answers_upstream_unavailable_and_counts_once_in_the_summa
         "{lines:?}"
     );
     assert!(lines[0].contains("routes.rs:"), "{lines:?}");
-}
-
-#[test]
-fn a_third_body_without_room_on_one_connection_gets_busy_beside_two_parked_ones_and_counts_in_the_busy_line_on_both_transports()
- {
-    let post = build_upload(WIRE_OP_ACTION, b"/post", &[4u8; 1024]);
-    let head_len = post.len() - 1024;
-    for transport in [Transport::Quic, Transport::Tcp] {
-        let router = Router::new().action("/post", |_| Ok(RouteReply::text("post")));
-        let mut harness = Harness::with_router(
-            ServerLimits {
-                max_memory_bytes: 256 * 1024,
-                ..ServerLimits::default()
-            },
-            router,
-        );
-        let (third, filler) = match transport {
-            Transport::Quic => {
-                let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
-                let mut client = harness.connect_quic(config);
-                let filler = fill_memory_of_another_ip(&harness, 0);
-                let posts: Vec<StreamId> = (0..3).map(|_| client.write(&post, true)).collect();
-                harness.pump_quic(&mut client);
-                (client.read(posts[2]), filler)
-            }
-            Transport::Tcp => {
-                let mut client = harness.connect_tcp();
-                let filler = fill_memory_of_another_ip(&harness, 0);
-                let posts: Vec<u32> = (0..3)
-                    .map(|_| send_tcp_upload(&mut client, &post, head_len, true))
-                    .collect();
-                (harness.read_tcp_reply(&mut client, posts[2]), filler)
-            }
-        };
-        assert_eq!(
-            third,
-            Reply::Bytes(build_gateway_error(TRANSPORT_ERR_BUSY)),
-            "{transport:?}"
-        );
-        assert_eq!(count_parked_bodies(&harness), 2, "{transport:?}");
-        assert_eq!(
-            take_busy_lines(&harness),
-            ["returned Busy for 1 request (body=1)"],
-            "{transport:?}"
-        );
-        drop(filler);
-    }
 }
 
 fn build_counted_post(calls: &Arc<AtomicUsize>) -> Router {

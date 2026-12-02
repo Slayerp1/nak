@@ -4,7 +4,8 @@ use mio::{Poll, Token, Waker};
 
 use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, OUTCOME_APP_ERROR, WIRE_OP_STREAM};
 
-use super::memory::{assert_counted_whole, has_woken};
+use super::memory::{assert_counted_whole, find_ip, has_woken};
+use super::upstreams::{Client, Link};
 use super::*;
 use crate::router::{AppError, Reply as RouteReply};
 use crate::stream::{SendError, StreamWriter};
@@ -156,56 +157,46 @@ fn a_writer_answers_busy_while_the_gates_are_closed_and_sends_while_its_ip_holds
 }
 
 #[test]
-fn a_stream_chunk_passes_to_its_peer_without_a_second_count_on_the_share_of_its_ip() {
-    let hub = Hub::default();
-    let router = build_hub_router(&hub).action("/upload", |_| Ok(RouteReply::text("ok")));
-    let mut poll = Poll::new().unwrap();
-    let mut harness = Harness::with_router(
-        ServerLimits {
-            max_memory_bytes: 64 << 20,
-            ..ServerLimits::default()
-        },
-        router,
-    );
-    let waker = Waker::new(poll.registry(), Token(1)).unwrap();
-    harness.core.shared().register_wakers(vec![Arc::new(waker)]);
-    let ip_cap = harness.core.shared().rules().ip_cap;
-    let mut client =
-        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
-    open_quic_room(&mut harness, &mut client);
-    let writer = hub.lock().unwrap().pop().unwrap();
-    let upload = build_request(
-        WIRE_OP_ACTION,
-        b"",
-        b"/upload",
-        b"",
-        MAX_SQE_SEND_BYTES_PER_FRAME,
-    );
-    client.write(&upload, false);
-    harness.pump_quic(&mut client);
-    harness.hold_jobs = true;
-    // The upload holds the share of the client within one chunk, so a chunk counted twice crosses it
-    let chunk_len = (ip_cap - MAX_SQE_SEND_BYTES_PER_FRAME as usize) * 3 / 4;
-    assert_eq!(writer.try_send_chunk(vec![6u8; chunk_len]), Ok(()));
-
-    let mut full_ip = harness
-        .core
-        .shared()
-        .admit_tcp(IpKey::V4(9), harness.now)
-        .unwrap();
-    full_ip.sync_memory(ip_cap, 0);
-    assert!(
-        harness
-            .core
-            .shared()
-            .should_pause_for_memory(full_ip.ip_counters())
-    );
-    has_woken(&mut poll);
-    assert_eq!(deliver_ready(&mut harness, &mut client), 1);
-    assert!(
-        !has_woken(&mut poll),
-        "a chunk counted twice crosses the share of its IP"
-    );
+fn a_stream_chunk_passes_to_its_peer_without_a_second_count_on_the_share_of_its_ip_on_both_transports()
+ {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let hub = Hub::default();
+        let mut poll = Poll::new().unwrap();
+        let mut harness = Harness::with_router(ServerLimits::default(), build_hub_router(&hub));
+        let waker = Waker::new(poll.registry(), Token(1)).unwrap();
+        harness.core.shared().register_wakers(vec![Arc::new(waker)]);
+        let mut client = Client::connect(&mut harness, transport);
+        let room = build_stream(b"/room");
+        if let Link::Tcp(tcp, _) = &mut client.link {
+            tcp.link.mux_mut().open_stream(room, 0, true).unwrap();
+            harness.pump_tcp(tcp);
+        } else {
+            client.send(&mut harness, &room);
+        }
+        let writer = hub.lock().unwrap().pop().unwrap();
+        let ip = find_ip(&harness, &client);
+        assert_eq!(
+            writer.try_send_chunk(vec![6u8; RESPONSE_CHUNK_SIZE]),
+            Ok(())
+        );
+        harness.core.shared().arm_address_wait(&ip, 0);
+        has_woken(&mut poll);
+        let ready: Vec<Completion> = harness.ready_rx.try_iter().collect();
+        assert_eq!(ready.len(), 1, "{transport:?}");
+        for completion in ready {
+            harness.core.handle_completion(completion, harness.now);
+        }
+        // A TCP stream takes its chunk where its connection writes, and a stream without credit keeps the chunk
+        // in the mux
+        if let Link::Tcp(tcp, _) = &mut client.link {
+            harness.pump_tcp(tcp);
+        }
+        assert!(ip.memory() >= RESPONSE_CHUNK_SIZE, "{transport:?}");
+        assert!(
+            !has_woken(&mut poll),
+            "{transport:?} a chunk counted twice releases bytes of its address"
+        );
+    }
 }
 
 #[test]

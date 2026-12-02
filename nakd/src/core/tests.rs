@@ -1169,7 +1169,7 @@ impl Harness {
     }
 
     fn start_quic_at(&mut self, config: ClientConfig, addr: SocketAddr) -> QuicClient {
-        let mut endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
+        let mut endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
         let (handle, connection) = endpoint
             .connect(self.now, config, SERVER, SERVER_NAME)
             .unwrap();

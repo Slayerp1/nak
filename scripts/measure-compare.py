@@ -3,7 +3,8 @@
     python scripts/measure-compare.py <base> <filter>
 
 With `NAK_HOLD_FILE` set, creates that file, which other sessions read before each build, and waits until no `cargo`
-or `rustc` of another session runs. Checks out `<base>` in a temporary git worktree with its own target folder and
+or `rustc` of another session runs. While the file of `NAK_BUILD_FILE`, which a building session writes, or the hold
+file of another measurement exists, looks again every 30 seconds before it creates its own. Checks out `<base>` in a temporary git worktree with its own target folder and
 builds both trees with identical code alignment. Runs matching rows five times per build in alternating order,
 flipping which build runs first on each round, and prints each row's five medians and range. A working tree row
 counts as slower or faster when the median of its five runs falls outside the base range. Removes the temporary
@@ -28,6 +29,8 @@ ROW_LINE = re.compile(r"^(?:test \S+ \.\.\. )?(?P<name>.+): (?P<best>[0-9.]+) ms
 ROOT = Path(__file__).resolve().parent.parent
 ALIGNED_RUSTFLAGS = "-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=5"
 HOLD_VARIABLE = "NAK_HOLD_FILE"
+BUILD_VARIABLE = "NAK_BUILD_FILE"
+HOLD_POLL_SECONDS = 30
 BUILD_PROCESSES = {"cargo", "rustc"}
 BUILD_POLL_SECONDS = 5
 
@@ -41,10 +44,10 @@ def main():
     started = time.monotonic()
     commit = find_commit(base)
     hold_file = Path(os.environ[HOLD_VARIABLE]) if os.environ.get(HOLD_VARIABLE) else None
-    is_holding = hold_file is not None and not hold_file.exists()
+    build_file = Path(os.environ[BUILD_VARIABLE]) if os.environ.get(BUILD_VARIABLE) else None
+    is_holding = hold_file is not None
     if is_holding:
-        hold_file.parent.mkdir(parents=True, exist_ok=True)
-        hold_file.touch()
+        take_hold(hold_file, build_file)
     work_dir = Path(tempfile.mkdtemp(prefix="nak-measure-compare-"))
     tree = work_dir / "tree"
     env = dict(os.environ, CARGO_INCREMENTAL="0", NAK_DATA_DIR=str(work_dir / "data"))
@@ -84,6 +87,27 @@ def find_commit(base):
     if found.returncode != 0:
         sys.exit(f"{base} is not a commit of this repository")
     return found.stdout.strip()
+
+
+def take_hold(hold_file, build_file):
+    """Creates `hold_file` once neither it nor `build_file` exists, and gives way to a build file written meanwhile."""
+    is_reported = False
+    hold_file.parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        if build_file is None or not build_file.exists():
+            try:
+                with open(hold_file, "x", encoding="utf-8") as file:
+                    print(f"measure-compare pid {os.getpid()} since {time.strftime('%H:%M:%S')}", file=file)
+            except FileExistsError:
+                pass
+            else:
+                if build_file is None or not build_file.exists():
+                    return
+                hold_file.unlink(missing_ok=True)
+        if not is_reported:
+            print("waiting for a build or another measurement to finish", file=sys.stderr, flush=True)
+            is_reported = True
+        time.sleep(HOLD_POLL_SECONDS)
 
 
 def wait_for_other_builds():

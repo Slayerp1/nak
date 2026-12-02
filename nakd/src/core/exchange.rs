@@ -30,7 +30,7 @@ use crate::static_files::{DiskRequest, STATIC_CHUNK_SIZE, StaticReader};
 use crate::stream::StreamFeed;
 use crate::upstream::{ForwardedHead, encode_request};
 
-use super::gates::{AskTest, Gate, GatePass, PeerGates};
+use super::gates::{AskTest, GatePass, PeerGates};
 use super::upstream_table::{UpstreamHandle, UpstreamTable};
 use super::{
     Backends, BodyOutcome, CallOp, ExchangeTarget, Job, JobQueues, RESPONSE_CHUNK_SIZE,
@@ -695,25 +695,19 @@ impl Exchange {
             self.response = Some(Response::gateway_error(TRANSPORT_ERR_OVERSIZED));
             return;
         }
-        let reserved = if can_park_body {
-            gates.arrive(
-                AskTest::Body { need },
-                target,
-                guard,
-                jobs,
-                now,
-                |shared, ip| shared.try_reserve_body(ip, need),
-            )
-        } else if jobs.shared.line_count(Gate::Body) == 0
-            && !jobs.has_older_address_ask(gates.ip_key, Gate::Body, jobs.next_seq)
-            && let Ok(memory) = guard.try_reserve_body(need)
-        {
-            Ok(memory)
-        } else {
+        if !can_park_body {
             guard.record_busy(BusyReason::Body, now);
             self.response = Some(Response::gateway_error(TRANSPORT_ERR_BUSY));
             return;
-        };
+        }
+        let reserved = gates.arrive(
+            AskTest::Body { need },
+            target,
+            guard,
+            jobs,
+            now,
+            |shared, ip| shared.try_reserve_body(ip, need),
+        );
         taken.stops_body = false;
         match reserved {
             Ok(memory) => {

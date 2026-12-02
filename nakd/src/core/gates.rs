@@ -219,8 +219,8 @@ impl PeerGates {
         let Some(exchange) = exchanges.get_mut(&stream_id) else {
             return;
         };
-        let bound = start.route.reply_bound();
         let test = AskTest::Start(start.route.route_bound().clone());
+        let bound = test.read_need();
         let arrival = self.arrive(test, target, guard, jobs, now, |shared, ip| {
             shared.try_acquire_router_job(ip, bound)
         });

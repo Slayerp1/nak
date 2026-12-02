@@ -17,7 +17,7 @@ pub(crate) struct Clock {
 }
 
 impl Clock {
-    pub(crate) fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             state: Mutex::new(ClockState::STOPPED),
             is_running: AtomicBool::new(false),
@@ -31,7 +31,7 @@ impl Clock {
     /// largest `min_demand`, so a head younger than one window still sets the room a pass frees. A running clock behind
     /// `window` first steps into it by the rule of `step`, and an assertion for a window the clock already left counts
     /// for the window of the clock.
-    pub(crate) fn assert_starved(
+    pub(super) fn assert_starved(
         &self,
         window: u64,
         limit: usize,
@@ -55,10 +55,10 @@ impl Clock {
 
     /// Moves the clock into `window` once, up by one level when the window it leaves was asserted and down by one for
     /// each window after that. It takes `pass_below` from the asks of the window it leaves when that window is the last
-    /// one, the limit less the larger of the demand and `min_demand`, and `usize::MAX` after a quiet window. A clock at level 0 stops in `window`, so a
-    /// later assertion for an earlier window starts it there. A running clock stores `pass_below` before its level, so
-    /// a reader that sees the new level also sees the new `pass_below`.
-    pub(crate) fn step(&self, window: u64) {
+    /// one, the limit less the larger of the demand and `min_demand`, and `usize::MAX` after a quiet window. A clock at
+    /// level 0 stops in `window`, so a later assertion for an earlier window starts it there. A running clock stores
+    /// `pass_below` before its level, so a reader that sees the new level also sees the new `pass_below`.
+    pub(super) fn step(&self, window: u64) {
         let mut state = self.state.lock().expect("clock poisoned");
         self.move_to_window(&mut state, window);
     }
@@ -67,20 +67,10 @@ impl Clock {
         self.is_running.load(Ordering::SeqCst)
     }
 
-    #[cfg(test)]
-    pub(crate) fn level(&self) -> u32 {
-        self.level.load(Ordering::SeqCst)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pass_below(&self) -> usize {
-        self.pass_below.load(Ordering::SeqCst)
-    }
-
     /// The level a pass applies on this scope with the counter `used`. A level applies while the last window was
     /// asserted, and a level of 2 or more only while `used` is at `pass_below` or over it, so a scope that a pass
     /// brought under its value does not lend its level to an exchange that another scope judges.
-    pub(crate) fn active_level(&self, used: usize) -> u32 {
+    pub(super) fn active_level(&self, used: usize) -> u32 {
         let level = self.level.load(Ordering::SeqCst);
         let pass_below = self.pass_below.load(Ordering::SeqCst);
         let is_active = pass_below < usize::MAX && (level == 1 || used >= pass_below);
@@ -150,6 +140,17 @@ impl ClockState {
         demand: 0,
         min_demand: 0,
     };
+}
+
+#[cfg(test)]
+impl Clock {
+    pub(crate) fn level(&self) -> u32 {
+        self.level.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn pass_below(&self) -> usize {
+        self.pass_below.load(Ordering::SeqCst)
+    }
 }
 
 #[cfg(test)]

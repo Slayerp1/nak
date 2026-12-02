@@ -9,13 +9,6 @@ const RESPONSE: [u8; 12] = [b'r'; 12];
 const LARGE_HEADERS_LEN: usize = 5000;
 const CREDIT_FLOOD_FRAMES: usize = 4096;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Frame {
-    stream_id: u32,
-    kind: u8,
-    field: u32,
-}
-
 #[test]
 fn the_headers_of_a_stream_lead_its_frames_and_a_cancel_before_them_does_not_reach_the_wire() {
     let now = Instant::now();
@@ -1207,4 +1200,11 @@ fn tally(event: &MuxEvent, received: &mut [usize], finished: &mut usize) {
         MuxEvent::Fin { .. } => *finished += 1,
         _ => {}
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Frame {
+    stream_id: u32,
+    kind: u8,
+    field: u32,
 }

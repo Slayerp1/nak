@@ -396,10 +396,6 @@ pub(crate) struct RouteMatch {
 }
 
 impl RouteMatch {
-    pub(crate) fn reply_bound(&self) -> usize {
-        self.route_bound.bytes()
-    }
-
     pub(crate) fn route_bound(&self) -> &Arc<RouteBound> {
         &self.route_bound
     }

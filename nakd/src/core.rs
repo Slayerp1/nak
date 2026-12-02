@@ -1323,13 +1323,7 @@ impl ServerCore {
         let mut keys = self.jobs.shared.take_ready_addresses(worker);
         if !self.jobs.addresses.is_empty() {
             for id in self.jobs.shared.take_dropped_asks(worker) {
-                let Some(entry) = self.jobs.addresses.get_mut(&id.key) else {
-                    continue;
-                };
-                entry.asks[id.gate as usize].remove(&id.seq);
-                if entry.is_empty() {
-                    self.jobs.addresses.remove(&id.key);
-                } else {
+                if self.jobs.remove_address_ask(id.key, id.gate, id.seq) {
                     keys.push(id.key);
                 }
             }
@@ -2258,7 +2252,12 @@ impl JobQueues {
         if is_held {
             TicketPlace::Address
         } else {
-            TicketPlace::Server(self.enter_server_line(id, target, test))
+            let ask = Ask {
+                worker: self.worker,
+                target,
+                test,
+            };
+            TicketPlace::Server(self.shared.enter_line(id.key, ask))
         }
     }
 
@@ -2280,25 +2279,18 @@ impl JobQueues {
         true
     }
 
-    fn enter_server_line(&self, id: AskId, target: ExchangeTarget, test: AskTest) -> u64 {
-        let need = test.read_need();
-        let ask = Ask {
-            worker: self.worker,
-            target,
-            test,
-        };
-        self.shared.enter_line(id.gate, id.key, need, ask)
-    }
-
-    /// Takes one ask out of the line of its address, and the entry of the address once it is empty.
-    fn remove_address_ask(&mut self, key: IpKey, gate: Gate, seq: u64) {
+    /// Takes one ask out of the line of its address, and the entry of the address once it is empty. Returns whether
+    /// the entry still holds an ask.
+    fn remove_address_ask(&mut self, key: IpKey, gate: Gate, seq: u64) -> bool {
         let Some(entry) = self.addresses.get_mut(&key) else {
-            return;
+            return false;
         };
         entry.asks[gate as usize].remove(&seq);
         if entry.is_empty() {
             self.addresses.remove(&key);
+            return false;
         }
+        true
     }
 
     /// Counts a try of an ask for the rows that read how many asks a resume tries.
@@ -2562,8 +2554,8 @@ impl QuicPeer {
         let mut send_reset = None;
         loop {
             // @SECURITY A read stops at the end of the head, so a body byte leaves `quinn-proto` only after `take`
-            // reserved the body, and a full memory counter answers every head on both transports alike. A stream with a
-            // parked body is not read until its promotion, since `Readable` fires for each later frame and a read there
+            // reserved the body, and a body without room parks on both transports alike. A stream with a parked body is
+            // not read until its promotion, since `Readable` fires for each later frame and a read there
             // would take the body without a reservation and return its credit
             match chunks.next(exchange.calculate_read_limit()) {
                 Ok(Some(chunk)) => {

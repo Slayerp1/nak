@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 pub(crate) const PACE_STEP: usize = 64 * 1024;
-pub(crate) const FINISH_ALLOWANCE: Duration = Duration::from_secs(300);
+const FINISH_ALLOWANCE: Duration = Duration::from_secs(300);
 pub(crate) const MAX_LEVEL: u32 = 8;
 
 /// The bytes an exchange had left for its client, the bytes it kept counted and the bytes it had delivered at the look

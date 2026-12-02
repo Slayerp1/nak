@@ -2910,6 +2910,14 @@ impl Client {
     }
 }
 
+pub(super) fn find_head_len(request: &[u8]) -> usize {
+    let header = RequestHeader::from_le_bytes(request[..REQUEST_SIZE].try_into().unwrap());
+    REQUEST_SIZE
+        + usize::from(header.slug_len)
+        + usize::from(header.path_len)
+        + usize::from(header.meta_len)
+}
+
 impl Harness {
     pub(super) fn dial_upstream(&mut self) -> UpstreamId {
         let id = self.find_dial();
@@ -3188,14 +3196,6 @@ fn hold_ip_sockets(
 
 fn read_forwarded_header(forwarded: &[u8]) -> RequestHeader {
     RequestHeader::from_le_bytes(forwarded[..REQUEST_SIZE].try_into().unwrap())
-}
-
-pub(super) fn find_head_len(request: &[u8]) -> usize {
-    let header = RequestHeader::from_le_bytes(request[..REQUEST_SIZE].try_into().unwrap());
-    REQUEST_SIZE
-        + usize::from(header.slug_len)
-        + usize::from(header.path_len)
-        + usize::from(header.meta_len)
 }
 
 fn build_quic_config() -> ClientConfig {

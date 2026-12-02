@@ -16,10 +16,9 @@ use super::memory::{
 };
 use super::upstreams::{Client, Key, Link, Seen, find_head_len};
 use super::*;
-use crate::limits::BODY_TIMEOUT;
-use crate::limits::REJECTION_SUMMARY_INTERVAL;
 use crate::limits::clock::{WINDOW_LEN, calculate_boundary};
 use crate::limits::pace::MAX_LEVEL;
+use crate::limits::{BODY_TIMEOUT, REJECTION_SUMMARY_INTERVAL};
 use crate::router::{Reply as RouteReply, RouteBound};
 use crate::stream::StreamWriter;
 

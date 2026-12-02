@@ -13,8 +13,7 @@ use crate::limits::{
     HEADER_TIMEOUT, MemoryRules, REJECTION_SUMMARY_INTERVAL, fits_router_reserved, gate_passes,
     job_passes,
 };
-use crate::router::Reply as RouteReply;
-use crate::router::RouteBound;
+use crate::router::{Reply as RouteReply, RouteBound};
 use crate::test_support::NOW;
 
 const ROUTER_REPLY: usize = 1 << 20;
@@ -1364,6 +1363,11 @@ pub(super) fn fill_share_of_address(
     filler
 }
 
+pub(super) fn build_shared_with_polls(limits: ServerLimits) -> (Vec<Poll>, Arc<SharedLimits>) {
+    let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
+    (register_polls(&shared, TEST_IO_WORKERS), shared)
+}
+
 /// The counters of the address of `client`, read on the server.
 pub(super) fn find_ip(harness: &Harness, client: &Client) -> Arc<IpCounters> {
     let guard = match &client.link {
@@ -2132,9 +2136,4 @@ fn build_shared(max_memory_bytes: usize) -> Arc<SharedLimits> {
         ..ServerLimits::default()
     };
     SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW)
-}
-
-pub(super) fn build_shared_with_polls(limits: ServerLimits) -> (Vec<Poll>, Arc<SharedLimits>) {
-    let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
-    (register_polls(&shared, TEST_IO_WORKERS), shared)
 }

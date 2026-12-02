@@ -1617,15 +1617,13 @@ fn park_in_server_line(
     key: IpKey,
     test: AskTest,
 ) -> LineTicket {
-    let (gate, need) = (test.gate(), test.read_need());
+    let gate = test.gate();
     let target = ExchangeTarget::Tcp {
         id: TcpId(worker),
         stream_id: 0,
     };
     let seq = shared.enter_line(
-        gate,
         key,
-        need,
         Ask {
             worker,
             target,

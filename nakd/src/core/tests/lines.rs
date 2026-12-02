@@ -11,9 +11,8 @@ use super::memory::{
 };
 use super::upstreams::{Client, Key, Link, Seen};
 use super::*;
-use crate::limits::BODY_TIMEOUT;
-use crate::limits::REJECTION_SUMMARY_INTERVAL;
 use crate::limits::clock::WINDOW_LEN;
+use crate::limits::{BODY_TIMEOUT, REJECTION_SUMMARY_INTERVAL};
 use crate::router::{Reply as RouteReply, RouteBound};
 use crate::test_support::NOW;
 
@@ -916,7 +915,7 @@ fn the_drop_of_the_ticket_of_a_head_installs_the_ask_behind_it_and_wakes_its_thr
         },
         test: AskTest::Read,
     };
-    shared.enter_line(Gate::Read, IpKey::V4(9), 0, behind);
+    shared.enter_line(IpKey::V4(9), behind);
     read_wakes(&mut polls);
     drop(head);
     assert_eq!(read_wakes(&mut polls), [true, false]);

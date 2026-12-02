@@ -1206,22 +1206,22 @@ fn build_scenarios() -> Vec<Scenario> {
     };
     #[rustfmt::skip]
     let one_offs = [
-        Scenario::new("idle connection keepalive 130s",           build_query(b"", b"/f1.bin"),                                          &[Advance(130), SendAll, Read]),
-        Scenario::new("oversized body len",                       build_request(WIRE_OP_ACTION, b"", b"/a", b"", MIB16 as u32 + 1),      &[SendAll, Read]),
-        Scenario::new("body past its len",                        [build_body_request(WIRE_OP_ACTION, b"", b"/a", 4), vec![1]].concat(), &[SendAll, Read]),
-        Scenario::new("router meta at limit",                     build_request(WIRE_OP_QUERY, b"", b"/q", &meta_at, 0),                 &[SendAll, Read]),
-        Scenario::new("router meta past limit",                   build_request(WIRE_OP_QUERY, b"", b"/q", &meta_past, 0),               &[SendAll, Read]),
-        Scenario::new("upstream meta at limit",                   build_request(WIRE_OP_QUERY, b"hello", b"/up/q", &meta_at, 0),         upstream_ok),
-        Scenario::new("upstream meta past limit",                 build_request(WIRE_OP_QUERY, b"hello", b"/up/q", &meta_past, 0),       &[SendAll, Read]),
-        Scenario::new("upstream query at the stream share",       upstream_query.clone(),                                                &[HoldStreamShare, SendAll, Dial, WriteUp, FeedUp(Small), Read]),
-        Scenario::new("upstream stream body at the stream share", build_body_request(WIRE_OP_STREAM, b"hello", b"/up/s", MIB1),          &[HoldStreamShare, SendAll, Read]),
-        Scenario::new("early flag",                               mark_early(build_query(b"", b"/f1.bin")),                                 &[SendAll, Read])
+        Scenario::new("idle connection keepalive 130s",                          build_query(b"", b"/f1.bin"),                                          &[Advance(130), SendAll, Read]),
+        Scenario::new("oversized body len",                                      build_request(WIRE_OP_ACTION, b"", b"/a", b"", MIB16 as u32 + 1),      &[SendAll, Read]),
+        Scenario::new("body past its len",                                       [build_body_request(WIRE_OP_ACTION, b"", b"/a", 4), vec![1]].concat(), &[SendAll, Read]),
+        Scenario::new("router meta at limit",                                    build_request(WIRE_OP_QUERY, b"", b"/q", &meta_at, 0),                 &[SendAll, Read]),
+        Scenario::new("router meta past limit",                                  build_request(WIRE_OP_QUERY, b"", b"/q", &meta_past, 0),               &[SendAll, Read]),
+        Scenario::new("upstream meta at limit",                                  build_request(WIRE_OP_QUERY, b"hello", b"/up/q", &meta_at, 0),         upstream_ok),
+        Scenario::new("upstream meta past limit",                                build_request(WIRE_OP_QUERY, b"hello", b"/up/q", &meta_past, 0),       &[SendAll, Read]),
+        Scenario::new("upstream query at the stream share",                      upstream_query.clone(),                                                &[HoldStreamShare, SendAll, Dial, WriteUp, FeedUp(Small), Read]),
+        Scenario::new("upstream stream body at the stream share",                build_body_request(WIRE_OP_STREAM, b"hello", b"/up/s", MIB1),          &[HoldStreamShare, SendAll, Read]),
+        Scenario::new("early flag",                                              mark_early(build_query(b"", b"/f1.bin")),                              &[SendAll, Read])
             .differs(Rule::EarlyFlagOverTcp, &[Received, Closed]),
-        Scenario::new("action body past the bounds by its head",   build_body_request(WIRE_OP_ACTION, b"", b"/a", MIB1),                &[SendAll, Read])
+        Scenario::new("action body past the bounds by its head",                 build_body_request(WIRE_OP_ACTION, b"", b"/a", MIB1),                  &[SendAll, Read])
             .with_limits(cap_of_1m),
-        Scenario::new("router query 16m to a quiet client beside a parked open", build_query(b"", b"/q?n=16777216"), &[SendAll, Pump, Quiet(true), CloseMemoryGate, ParkBeside, AdvanceQuiet(3), Quiet(false), Read])
+        Scenario::new("router query 16m to a quiet client beside a parked open", build_query(b"", b"/q?n=16777216"),                                    &[SendAll, Pump, Quiet(true), CloseMemoryGate, ParkBeside, AdvanceQuiet(3), Quiet(false), Read])
             .differs(Rule::ResponseWindow, &[Received]),
-        Scenario::new("upstream body past the bounds by its head", build_body_request(WIRE_OP_ACTION, b"hello", b"/up/a", MIB1),        &[SendAll, Read])
+        Scenario::new("upstream body past the bounds by its head",               build_body_request(WIRE_OP_ACTION, b"hello", b"/up/a", MIB1),          &[SendAll, Read])
             .with_limits(cap_of_1m),
     ];
     rows.extend(one_offs);

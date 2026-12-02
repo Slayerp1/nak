@@ -1,6 +1,11 @@
 //! Shared cross-worker connection, per-IP, open-file, router job, upstream socket, and memory limits with log summaries.
-//! Uses a two-tier memory rule (global cap before gates, gate headroom past them) and admits IPs only after handshake.
+//! An ask without room waits in the line of its gate, the TCP request credit pauses at the full counter, and IPs are
+//! admitted only after handshake.
 #![forbid(unsafe_code)]
+
+pub(crate) mod clock;
+mod line;
+pub(crate) mod pace;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -197,12 +202,6 @@ impl MemoryRules {
         len > self.waiting_bound || len > self.cap || len > self.ip_cap
     }
 
-    /// The value under which the gated bytes of a release let a head of `need` bytes at `gate` pass on the server.
-    pub(crate) fn calculate_gate_wake_below(&self, gate: Gate, need: usize) -> usize {
-        self.cap
-            .saturating_sub(self.calculate_server_need(gate, need))
-    }
-
     /// The bytes that an ask of `need` at `gate` waits for on the server. A head of `Start` whose bound is half of the
     /// cap or more passes on the plain gate while the server runs no job, so its need reads 0 there.
     pub(crate) fn calculate_server_need(&self, gate: Gate, need: usize) -> usize {
@@ -211,6 +210,12 @@ impl MemoryRules {
             Gate::Body => need,
             Gate::Read | Gate::Open | Gate::Upstream | Gate::Start => 0,
         }
+    }
+
+    /// The value under which the gated bytes of a release let a head of `need` bytes at `gate` pass on the server.
+    fn calculate_gate_wake_below(&self, gate: Gate, need: usize) -> usize {
+        self.cap
+            .saturating_sub(self.calculate_server_need(gate, need))
     }
 
     fn fits_waiting(&self, waiting: usize, len: usize) -> bool {
@@ -491,8 +496,8 @@ impl SharedLimits {
         ip.memory.load(Ordering::SeqCst) >= self.rules.ip_cap
     }
 
-    /// Reads the rule of the gates on the per-IP scope and then on the global scope, the rule of file opens, static
-    /// chunk reads and router jobs.
+    /// Reads the rule of the gates on the per-IP scope and then on the global scope, the rule of a static chunk read
+    /// and of an upstream read.
     pub(crate) fn passes_memory_gates(
         &self,
         ip_counters: Option<&Arc<IpCounters>>,
@@ -626,39 +631,12 @@ impl SharedLimits {
         ip: &IpCounters,
         order: Ordering,
     ) -> bool {
-        if !self.has_ip_slot(gate, ip, order) {
-            return false;
-        }
-        let rules = self.rules;
-        let used = ip.memory.load(order);
-        let waiting = ip.waiting.load(order);
-        match gate {
-            Gate::Read | Gate::Open | Gate::Upstream => gate_passes(used, waiting, rules.ip_cap),
-            Gate::Start => {
-                let is_idle = ip.router_jobs.load(order) == 0;
-                job_passes(used, waiting, rules.ip_cap, need, is_idle)
-            }
-            Gate::Body => rules.fits_ip(used, need),
-        }
+        self.has_ip_slot(gate, ip, order) && self.has_ip_memory_room(gate, need, ip, order)
     }
 
     /// Reads whether an ask of `need` bytes at `gate` passes on the server, the test of the head of a line.
     pub(crate) fn has_server_room(&self, gate: Gate, need: usize, order: Ordering) -> bool {
-        let rules = self.rules;
-        let used = self.memory_used.load(order);
-        let waiting = self.waiting_request_bytes.load(order);
-        match gate {
-            Gate::Read => gate_passes(used, waiting, rules.cap),
-            Gate::Open | Gate::Upstream => {
-                gate_passes(used, waiting, rules.cap) && self.has_server_slot(gate, need, order)
-            }
-            Gate::Start => {
-                let is_idle = self.router_reserved_bytes.load(order) == 0;
-                self.has_server_slot(gate, need, order)
-                    && job_passes(used, waiting, rules.cap, need, is_idle)
-            }
-            Gate::Body => rules.fits_waiting(waiting, need) && rules.fits_global(used, need),
-        }
+        self.has_server_slot(gate, need, order) && self.has_server_memory_room(gate, need, order)
     }
 
     /// The count of asks in the line of the server at `gate`, one load on the path of a server with free room.
@@ -673,9 +651,11 @@ impl SharedLimits {
             .expect("server line poisoned")
     }
 
-    /// Enters an ask of `need` bytes in the line at `gate` and installs the head when the head changed. Returns the `seq`
-    /// of the ask, and wakes the thread of a head that passes already.
-    pub(crate) fn enter_line(&self, gate: Gate, key: IpKey, need: usize, ask: Ask) -> u64 {
+    /// Enters `ask` in the line of its gate with the need of its test, and installs the head when the head changed.
+    /// Returns the `seq` of the ask, and wakes the thread of a head that passes already.
+    pub(crate) fn enter_line(&self, key: IpKey, ask: Ask) -> u64 {
+        let gate = ask.test.gate();
+        let need = ask.test.read_need();
         let (seq, passing) = {
             let mut line = self.lock_line(gate);
             let head = line.head().map(|head| head.seq);
@@ -689,8 +669,8 @@ impl SharedLimits {
         seq
     }
 
-    /// Stores the head of `line` for the releases, under its lock, in this order: its thread, its wake values and the
-    /// bit of its gate, then reads its test once more. Returns the thread of a head that passes already, which a
+    /// Stores the head of `line` for the releases under its lock. It stores its thread, its wake values and the bit of
+    /// its gate in this order, then reads its test once more. Returns the thread of a head that passes already, which a
     /// release between the stores and the read would have woken. An empty line clears the bit and the thread. A head
     /// whose slot is taken stores a memory value of 0, so the drop of a slot wakes it and a release of memory does not,
     /// and after the bit it reads its slot once more and stores its memory value when the slot freed in between.
@@ -786,8 +766,10 @@ impl SharedLimits {
             let ask = &line.head()?.payload;
             (ask.worker, ask.test.read_need())
         };
-        let passes = self.has_server_room(gate, need, Ordering::SeqCst);
-        if let Some(demand) = demand {
+        let order = Ordering::SeqCst;
+        let has_slot = self.has_server_slot(gate, need, order);
+        let passes = has_slot && self.has_server_memory_room(gate, need, order);
+        if has_slot && let Some(demand) = demand {
             self.assert_server(gate, need, demand, passes, window);
         }
         passes.then_some(worker)
@@ -808,7 +790,7 @@ impl SharedLimits {
         if !self.has_ip_slot(gate, ip, order) {
             return false;
         }
-        if self.has_ip_room(gate, need, ip, order) {
+        if self.has_ip_memory_room(gate, need, ip, order) {
             return true;
         }
         if !is_aged {
@@ -1034,7 +1016,7 @@ impl SharedLimits {
             self.half_open_quic.fetch_sub(1, Ordering::Relaxed);
             return reject(RejectionReason::MaxConnections);
         }
-        QuicDecision::Accept(PeerGuard::new(self.clone(), None, None, false))
+        QuicDecision::Accept(PeerGuard::new(self.clone(), None, false))
     }
 
     pub(crate) fn admit_tcp(
@@ -1056,12 +1038,7 @@ impl SharedLimits {
             self.active_tcp_connections.fetch_sub(1, Ordering::Relaxed);
             self.active_connections.fetch_sub(1, Ordering::Relaxed);
         })?;
-        Ok(PeerGuard::new(
-            self.clone(),
-            Some(ip_key),
-            Some(counters),
-            true,
-        ))
+        Ok(PeerGuard::new(self.clone(), Some(counters), true))
     }
 
     /// Counts one rejection on the cache line of `worker`, so workers rejecting a flood do not share a written line.
@@ -1609,12 +1586,10 @@ impl SharedLimits {
         }
     }
 
-    /// The demand of `Start` stops at half of the cap, the most that the reservations of the router threads hold.
+    /// The demand of `Start` stops at half of the cap, the most that the reservations of the router threads hold. A
+    /// head that waits for a slot asserts no clock, so the caller reads the slot first.
     fn assert_server(&self, gate: Gate, need: usize, demand: usize, passes: bool, window: u64) {
         let order = Ordering::SeqCst;
-        if !self.has_server_slot(gate, need, order) {
-            return;
-        }
         let rules = self.rules;
         let used = self.memory_used.load(order);
         let waiting = self.waiting_request_bytes.load(order);
@@ -1673,6 +1648,27 @@ impl SharedLimits {
         }
     }
 
+    /// The part of the test of an address at `gate` that a release of its memory opens.
+    fn has_ip_memory_room(
+        &self,
+        gate: Gate,
+        need: usize,
+        ip: &IpCounters,
+        order: Ordering,
+    ) -> bool {
+        let rules = self.rules;
+        let used = ip.memory.load(order);
+        let waiting = ip.waiting.load(order);
+        match gate {
+            Gate::Read | Gate::Open | Gate::Upstream => gate_passes(used, waiting, rules.ip_cap),
+            Gate::Start => {
+                let is_idle = ip.router_jobs.load(order) == 0;
+                job_passes(used, waiting, rules.ip_cap, need, is_idle)
+            }
+            Gate::Body => rules.fits_ip(used, need),
+        }
+    }
+
     fn has_ip_slot(&self, gate: Gate, ip: &IpCounters, order: Ordering) -> bool {
         match gate {
             Gate::Open => ip.files.load(order) < self.ip_file_cap,
@@ -1696,6 +1692,21 @@ impl SharedLimits {
                     )
             }
             Gate::Read | Gate::Body => true,
+        }
+    }
+
+    /// The part of the test of the server at `gate` that a release of memory opens.
+    fn has_server_memory_room(&self, gate: Gate, need: usize, order: Ordering) -> bool {
+        let rules = self.rules;
+        let used = self.memory_used.load(order);
+        let waiting = self.waiting_request_bytes.load(order);
+        match gate {
+            Gate::Read | Gate::Open | Gate::Upstream => gate_passes(used, waiting, rules.cap),
+            Gate::Start => {
+                let is_idle = self.router_reserved_bytes.load(order) == 0;
+                job_passes(used, waiting, rules.cap, need, is_idle)
+            }
+            Gate::Body => rules.fits_waiting(waiting, need) && rules.fits_global(used, need),
         }
     }
 
@@ -1795,8 +1806,8 @@ pub(crate) struct PeerGuard {
     shared            : Arc<SharedLimits>,
     accounted_bytes   : usize,
     accounted_waiting : usize,
-    counted_ip        : Option<IpKey>,
     ip_counters       : Option<Arc<IpCounters>>,
+    is_ip_claimed     : bool,
     is_handshaking    : bool,
     is_tcp            : bool,
 }
@@ -1830,10 +1841,6 @@ impl PeerGuard {
         self.shared.rules.is_oversized(len)
     }
 
-    pub(crate) fn try_reserve_body(&self, len: usize) -> Result<MemoryGuard, Refusal> {
-        self.shared.try_reserve_body(self.ip_counters.as_ref(), len)
-    }
-
     pub(crate) fn is_stream_share_full(&self) -> bool {
         self.shared.is_stream_share_full(self.ip_counters.as_ref())
     }
@@ -1853,7 +1860,7 @@ impl PeerGuard {
     }
 
     pub(crate) fn admit_ip(&mut self, ip_key: IpKey, now: Instant) -> Result<(), RejectionReason> {
-        if self.counted_ip.is_some() {
+        if self.is_ip_claimed {
             return Ok(());
         }
         let check_memory = self.ip_counters.is_none();
@@ -1861,7 +1868,7 @@ impl PeerGuard {
         if self.ip_counters.is_none() {
             self.attach_ip_counters(counters);
         }
-        self.counted_ip = Some(ip_key);
+        self.is_ip_claimed = true;
         Ok(())
     }
 
@@ -1899,17 +1906,12 @@ impl PeerGuard {
         }
     }
 
-    fn new(
-        shared: Arc<SharedLimits>,
-        counted_ip: Option<IpKey>,
-        ip_counters: Option<Arc<IpCounters>>,
-        is_tcp: bool,
-    ) -> Self {
+    fn new(shared: Arc<SharedLimits>, ip_counters: Option<Arc<IpCounters>>, is_tcp: bool) -> Self {
         Self {
             shared,
             accounted_bytes: 0,
             accounted_waiting: 0,
-            counted_ip,
+            is_ip_claimed: ip_counters.is_some(),
             ip_counters,
             is_handshaking: !is_tcp,
             is_tcp,
@@ -1931,8 +1933,10 @@ impl Drop for PeerGuard {
     fn drop(&mut self) {
         self.finish_handshake();
         self.sync_memory(0, 0);
-        if let Some(ip_key) = self.counted_ip.take() {
-            self.shared.release_ip(ip_key);
+        if self.is_ip_claimed
+            && let Some(ip) = &self.ip_counters
+        {
+            self.shared.release_ip(ip.key);
         }
         if self.is_tcp {
             self.shared
@@ -2172,8 +2176,8 @@ impl IpEntry {
     }
 }
 
-/// The line of the server at one gate, with what a release reads outside its lock: the count of its asks, the thread
-/// of its head and the values under which its head passes.
+/// The line of the server at one gate. Outside its lock, a release reads the count of its asks, the thread of its head
+/// and the values under which its head passes.
 #[rustfmt::skip]
 struct ServerLine {
     line               : Mutex<GateLine<Ask>>,
@@ -2477,6 +2481,13 @@ pub(crate) struct CounterSnapshot {
 }
 
 #[cfg(test)]
+impl PeerGuard {
+    pub(crate) fn try_reserve_body(&self, len: usize) -> Result<MemoryGuard, Refusal> {
+        self.shared.try_reserve_body(self.ip_counters.as_ref(), len)
+    }
+}
+
+#[cfg(test)]
 impl CounterSnapshot {
     pub(crate) fn ip_memory(&self) -> usize {
         self.ip_memory
@@ -2497,8 +2508,5 @@ impl CounterSnapshot {
     }
 }
 
-pub(crate) mod clock;
-mod line;
-pub(crate) mod pace;
 #[cfg(test)]
 mod tests;

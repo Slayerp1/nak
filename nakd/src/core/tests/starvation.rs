@@ -12,7 +12,8 @@ use nak_abi::wire::{
 };
 
 use super::memory::{
-    build_shared_with_polls, fill_memory_of_another_ip, fill_share_of_address, find_ip, read_wakes,
+    build_shared_with_polls, fill_memory_of_another_ip, fill_share_of_address, find_exchange,
+    find_ip, read_wakes,
 };
 use super::upstreams::{Client, Key, Link, Seen, find_head_len};
 use super::*;
@@ -2120,21 +2121,4 @@ fn run_next_disk_job(harness: &mut Harness) {
 fn tick(harness: &mut Harness, at: u32) {
     harness.now = harness.core.shared().started() + WINDOW_LEN * at;
     harness.core.handle_timeout(harness.now);
-}
-
-/// The exchange of `key` on the connection of `client`, since stream ids repeat across connections.
-fn find_exchange<'a>(harness: &'a Harness, client: &Client, key: Key) -> Option<&'a Exchange> {
-    match (&client.link, key) {
-        (Link::Quic(quic), Key::Quic(stream)) => harness
-            .core
-            .quic
-            .values()
-            .find(|peer| peer.connection.remote_address() == quic.addr)?
-            .exchanges
-            .get(&stream),
-        (Link::Tcp(tcp, _), Key::Tcp(stream)) => {
-            harness.core.tcp.get(&tcp.id)?.exchanges.get(&stream)
-        }
-        _ => None,
-    }
 }

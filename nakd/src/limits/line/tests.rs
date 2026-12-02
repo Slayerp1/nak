@@ -116,6 +116,37 @@ fn a_removal_keeps_last_finish_and_sets_the_flag_when_the_head_changes() {
 }
 
 #[test]
+fn a_removal_of_the_asks_of_one_worker_at_an_address_keeps_the_ask_of_another_worker_there_and_tags_it_as_the_front()
+ {
+    let mut line = GateLine::new(MODEL_TRACKED_IPS);
+    let shared = IpKey::V4(1);
+    line.enter(shared, SMALL, (0, "older"));
+    let kept = line.enter(shared, SMALL, (1, "other worker"));
+    line.enter(shared, LARGE, (0, "younger"));
+    line.enter(IpKey::V4(2), 2 * SMALL, (0, "third address"));
+    assert_eq!(line.head().unwrap().payload, (0, "older"));
+
+    let removed = line.remove_asks(shared, |&(worker, _)| worker == 0);
+    assert_eq!(removed, [(0, "older"), (0, "younger")]);
+    assert_eq!(line.len(), 2);
+    let entry = &line.entries[&shared];
+    assert_eq!(
+        (entry.last_finish, entry.start, entry.finish),
+        (0, 0, SMALL as u64)
+    );
+    let head = line.head().unwrap();
+    assert_eq!((head.key, head.seq), (shared, kept));
+    assert!(
+        line.remove_asks(shared, |&(worker, _)| worker == 0)
+            .is_empty()
+    );
+    assert_eq!(
+        collect_passes(&mut line),
+        [(1, "other worker"), (0, "third address")]
+    );
+}
+
+#[test]
 fn a_full_map_loses_its_idle_entry_with_the_smallest_last_finish_to_a_new_address_which_starts_at_it()
  {
     let mut line = GateLine::new(3);

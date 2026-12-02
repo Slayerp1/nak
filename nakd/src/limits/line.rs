@@ -106,6 +106,37 @@ impl<T> GateLine<T> {
         })
     }
 
+    /// Takes out every ask of `key` whose payload `accepts` reads true and returns them in the order of `seq`, with
+    /// `last_finish` of the address as it was. When the front ask of the address left, the next one gets its tags once.
+    pub(crate) fn remove_asks(&mut self, key: IpKey, accepts: impl Fn(&T) -> bool) -> Vec<T> {
+        let Some(entry) = self.entries.get(&key) else {
+            return Vec::new();
+        };
+        let seqs: Vec<u64> = entry
+            .asks
+            .values()
+            .filter(|ask| accepts(&ask.payload))
+            .map(|ask| ask.seq)
+            .collect();
+        let is_front = seqs.first() == entry.asks.keys().next();
+        if is_front {
+            self.untag_front(key);
+        }
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return Vec::new();
+        };
+        let removed: Vec<T> = seqs
+            .iter()
+            .filter_map(|seq| entry.asks.remove(seq))
+            .map(|ask| ask.payload)
+            .collect();
+        self.len -= removed.len();
+        if is_front && !self.clear_if_empty() {
+            self.tag_next_or_idle(key);
+        }
+        removed
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.len
     }

@@ -7,7 +7,7 @@ use nak_abi::wire::{MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
 
 use super::hostile::{drain_server_flight, feed_client_packets};
 use super::streams::read_tcp_stream;
-use super::upstreams::{Client, Link, Seen};
+use super::upstreams::{Client, Key, Link, Seen};
 use super::*;
 use crate::limits::{
     HEADER_TIMEOUT, MemoryRules, REJECTION_SUMMARY_INTERVAL, fits_router_reserved, gate_passes,
@@ -1366,6 +1366,27 @@ pub(super) fn fill_share_of_address(
 pub(super) fn build_shared_with_polls(limits: ServerLimits) -> (Vec<Poll>, Arc<SharedLimits>) {
     let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
     (register_polls(&shared, TEST_IO_WORKERS), shared)
+}
+
+/// The exchange of `key` on the connection of `client`, since stream ids repeat across connections.
+pub(super) fn find_exchange<'a>(
+    harness: &'a Harness,
+    client: &Client,
+    key: Key,
+) -> Option<&'a Exchange> {
+    match (&client.link, key) {
+        (Link::Quic(quic), Key::Quic(stream)) => harness
+            .core
+            .quic
+            .values()
+            .find(|peer| peer.connection.remote_address() == quic.addr)?
+            .exchanges
+            .get(&stream),
+        (Link::Tcp(tcp, _), Key::Tcp(stream)) => {
+            harness.core.tcp.get(&tcp.id)?.exchanges.get(&stream)
+        }
+        _ => None,
+    }
 }
 
 /// The counters of the address of `client`, read on the server.

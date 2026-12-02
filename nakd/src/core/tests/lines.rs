@@ -7,7 +7,7 @@ use nak_abi::wire::MAX_SQE_SEND_BYTES_PER_FRAME;
 
 use super::memory::{
     build_shared_with_polls, count_parked_bodies, fill_memory_of_another_ip, fill_share_of_address,
-    read_wakes,
+    find_exchange, find_ip, read_wakes,
 };
 use super::upstreams::{Client, Key, Link, Seen};
 use super::*;
@@ -17,6 +17,9 @@ use crate::router::{Reply as RouteReply, RouteBound};
 use crate::test_support::NOW;
 
 const STALLED_REPLY: usize = 16 << 20;
+const OLDER_BODY: usize = 1 << 20;
+const YOUNGER_BODY: usize = 4 << 20;
+const OTHER_BODY: usize = 2 << 20;
 const ROOM_UNDER_SMALL: usize = 512;
 const WAKE_STATES: usize = 20_000;
 const WAKE_KINDS: usize = 6;
@@ -608,6 +611,47 @@ fn a_thread_whose_pass_frees_16_mib_leaves_them_to_the_small_head_of_another_thr
 }
 
 #[test]
+fn an_address_that_refuses_its_front_ask_holds_its_younger_ask_of_that_thread_with_it_so_the_older_passes_first_once_room_opens_on_both_transports()
+ {
+    let open = |body_len: usize| build_request(WIRE_OP_ACTION, b"", b"/up", b"", body_len as u32);
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let router = Router::new().action("/up", |_| Ok(RouteReply::text("up")));
+        let limits = ServerLimits {
+            max_memory_bytes: 64 << 20,
+            ..ServerLimits::default()
+        };
+        let mut harness = Harness::with_router(limits, router);
+        let shared = harness.core.shared().clone();
+        let cap = shared.rules().cap;
+        let mut owner = Client::connect_at(&mut harness, transport, ipv4_client(60, 57_000));
+        let mut other = Client::connect_at(&mut harness, transport, ipv4_client(61, 57_000));
+        let mut filler = fill_memory_of_another_ip(&harness, 0);
+        let older = owner.send_open(&mut harness, &open(OLDER_BODY));
+        let younger = owner.send_open(&mut harness, &open(YOUNGER_BODY));
+        other.send_open(&mut harness, &open(OTHER_BODY));
+        assert_eq!(shared.line_count(Gate::Body), 3, "{transport:?}");
+
+        let share = fill_share_of_address(&shared, find_ip(&harness, &owner).key, harness.now);
+        harness.core.walk_line(Gate::Body, harness.now, None);
+        drop(share);
+        harness.core.resume_memory_paused(harness.now);
+        filler.sync_memory(cap - OLDER_BODY - OTHER_BODY - (64 << 10), 0);
+        harness.core.resume_memory_paused(harness.now);
+        assert!(
+            find_exchange(&harness, &owner, older).is_some_and(Exchange::is_uploading),
+            "{transport:?} the older ask passes"
+        );
+        assert!(
+            find_exchange(&harness, &owner, younger).is_some_and(Exchange::is_body_parked),
+            "{transport:?}"
+        );
+        harness.core.quic.clear();
+        harness.core.tcp.clear();
+        drop(filler);
+    }
+}
+
+#[test]
 fn a_resume_beside_512_peers_held_at_their_address_tries_no_ask_at_a_gate_on_quic_and_in_the_credit_pause_on_tcp()
  {
     let limits = ServerLimits {
@@ -1056,7 +1100,7 @@ fn a_head_behind_an_ask_that_the_same_walk_moves_to_its_address_moves_behind_it_
 }
 
 #[test]
-fn a_head_whose_address_holds_an_older_ask_of_its_thread_moves_behind_it_without_a_try_and_stays_there_across_the_turns_that_follow_on_both_transports()
+fn a_walk_that_holds_a_head_at_its_address_takes_the_younger_ask_of_its_thread_there_without_a_try_and_both_stay_across_the_turns_that_follow_on_both_transports()
  {
     let large = build_request(
         WIRE_OP_ACTION,
@@ -1099,18 +1143,11 @@ fn a_head_whose_address_holds_an_older_ask_of_its_thread_moves_behind_it_without
                 shared.line_count(Gate::Body),
                 count_address_asks(&harness)
             ),
-            (1, 2, 1),
-            "{transport:?} the walk holds the body of 16 MiB at its address and stops at a head of another thread"
+            (1, 1, 2),
+            "{transport:?} the walk holds the body of 16 MiB at its address with the body of 1 KiB behind it and stops at a head of another thread"
         );
         read_wakes(&mut polls);
         drop(between);
-        assert_eq!(read_wakes(&mut polls), [true, false], "{transport:?}");
-        harness.core.resume_memory_paused(harness.now);
-        assert_eq!(
-            (shared.line_count(Gate::Body), count_address_asks(&harness)),
-            (0, 2),
-            "{transport:?} the body of 1 KiB moves behind the body of 16 MiB"
-        );
         let tries = harness.core.jobs.tries;
         for _ in 0..3 {
             harness.core.resume_memory_paused(harness.now);

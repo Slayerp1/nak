@@ -1209,21 +1209,25 @@ impl ServerCore {
                     line.remove(key, seq);
                     continue;
                 };
-                let is_behind = held.iter().any(|ask| ask.id.key == key)
-                    || self.jobs.has_older_address_ask(key, gate, parked.id.seq);
-                let result = if is_behind {
-                    Err(Refusal::Address)
-                } else {
-                    try_pass(&shared, &parked.test, parked.ip.as_ref())
-                };
-                match result {
+                debug_assert!(
+                    !self.jobs.has_older_address_ask(key, gate, parked.id.seq),
+                    "a head of the line behind an older ask of its thread at its address"
+                );
+                match try_pass(&shared, &parked.test, parked.ip.as_ref()) {
                     Ok(pass) => {
                         line.pass_head();
                         passes.push((target, pass));
                     }
                     Err(Refusal::Address) => {
-                        line.remove(key, seq);
-                        held.push(parked);
+                        // Every ask of this thread at the address goes there with the head, in the order of arrival,
+                        // so a younger one left in the line does not pass ahead of it once the address frees
+                        let mut asks: Vec<ParkedAsk> = line
+                            .remove_asks(key, |ask| ask.worker == worker)
+                            .iter()
+                            .filter_map(|ask| self.find_parked_ask(ask.target, gate))
+                            .collect();
+                        asks.sort_by_key(|ask| ask.id.seq);
+                        held.extend(asks);
                     }
                     Err(Refusal::Server) => match shared.install_head(gate, &line) {
                         Some(passing) if passing == worker => {}

@@ -1471,6 +1471,28 @@ impl QuicClient {
         Reply::Bytes(bytes)
     }
 
+    /// Reads what arrived on `stream` without keeping it, the way the TCP relay of a measure row counts its `Data` events.
+    /// Returns the count of bytes read and whether the stream ended.
+    fn count_available(&mut self, stream: StreamId) -> (usize, bool) {
+        let mut len = 0;
+        let mut is_eof = false;
+        let mut recv = self.connection.recv_stream(stream);
+        if let Ok(mut chunks) = recv.read(true) {
+            loop {
+                match chunks.next(usize::MAX) {
+                    Ok(Some(chunk)) => len += chunk.bytes.len(),
+                    Ok(None) => {
+                        is_eof = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = chunks.finalize();
+        }
+        (len, is_eof)
+    }
+
     fn drain_available(&mut self, stream: StreamId, out: &mut Vec<u8>) -> bool {
         let mut is_eof = false;
         let mut recv = self.connection.recv_stream(stream);

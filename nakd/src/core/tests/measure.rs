@@ -335,23 +335,16 @@ impl Conn {
     ) -> usize {
         let mut len = 0;
         match (self, stream) {
-            (Self::Quic(client), SentStream::Quic(stream)) => {
-                let mut chunk = Vec::new();
-                loop {
-                    let fed = feed(harness);
-                    harness.pump_quic(client);
-                    let is_done = client.drain_available(stream, &mut chunk);
-                    len += chunk.len();
-                    if is_done {
-                        return len;
-                    }
-                    assert!(
-                        fed > 0 || !chunk.is_empty(),
-                        "the reply stalls at {len} bytes"
-                    );
-                    chunk.clear();
+            (Self::Quic(client), SentStream::Quic(stream)) => loop {
+                let fed = feed(harness);
+                harness.pump_quic(client);
+                let (read, is_done) = client.count_available(stream);
+                len += read;
+                if is_done {
+                    return len;
                 }
-            }
+                assert!(fed > 0 || read > 0, "the reply stalls at {len} bytes");
+            },
             (Self::Tcp(client), SentStream::Tcp(stream)) => loop {
                 let fed = feed(harness);
                 let events = harness.pump_tcp(client);

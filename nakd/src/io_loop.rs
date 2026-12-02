@@ -867,13 +867,15 @@ impl IoLoop {
             recv_buffer,
             ..
         } = self;
-        udp[port].receive_bounded(
+        let outcome = udp[port].receive_bounded(
             recv_buffer,
             UDP_RECV_BATCH_BUDGET,
             |addr, dst_ip, ecn, datagram| {
-                core.handle_datagram(now, addr, dst_ip, ecn, datagram);
+                core.receive_datagram(now, addr, dst_ip, ecn, datagram);
             },
-        )
+        );
+        core.drive_received(now);
+        outcome
     }
 
     fn flush_udp(&mut self, now: Instant) {

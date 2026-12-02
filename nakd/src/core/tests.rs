@@ -587,6 +587,52 @@ fn ready_quic_rotates_active_transmitters_one_batch_each_and_omits_idle_connecti
 }
 
 #[test]
+fn one_receive_batch_drives_each_connection_once_and_both_get_their_replies() {
+    let router = Router::new().action("/upload", |_| Ok(crate::router::Reply::text("stored")));
+    let mut harness = Harness::with_router(ServerLimits::default(), router);
+    let addr = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let config = || build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let mut first = harness.connect_quic_at(config(), addr(50_001));
+    let mut second = harness.connect_quic_at(config(), addr(50_002));
+    let body = vec![7u8; 6_000];
+    let request = [
+        build_request(WIRE_OP_ACTION, b"", b"/upload", b"", body.len() as u32),
+        body,
+    ]
+    .concat();
+    let first_stream = first.write(&request, true);
+    let second_stream = second.write(&request, true);
+    let mut batches = [Vec::new(), Vec::new()];
+    for (client, batch) in [&mut first, &mut second].into_iter().zip(&mut batches) {
+        let mut out = Vec::new();
+        while let Some(transmit) = client.connection.poll_transmit(harness.now, 1, &mut out) {
+            batch.push((client.addr, BytesMut::from(&out[..transmit.size])));
+            out.clear();
+        }
+    }
+    let [first_batch, second_batch] = batches;
+    assert!(first_batch.len() > 1 && second_batch.len() > 1);
+    let drives = harness.core.quic_drives;
+    for (addr, datagram) in first_batch
+        .into_iter()
+        .zip(second_batch)
+        .flat_map(|(a, b)| [a, b])
+    {
+        harness
+            .core
+            .receive_datagram(harness.now, addr, Some(SERVER.ip()), None, datagram);
+    }
+    assert_eq!(harness.core.quic_drives, drives);
+    harness.core.drive_received(harness.now);
+    assert_eq!(harness.core.quic_drives, drives + 2);
+
+    harness.pump_quic_clients(&mut [&mut first, &mut second]);
+    let stored = Reply::Bytes(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"stored"));
+    assert_eq!(first.read(first_stream), stored);
+    assert_eq!(second.read(second_stream), stored);
+}
+
+#[test]
 fn ordered_timers_report_the_earliest_deadline_and_wake_only_expired_connections() {
     let mut harness = Harness::new();
     let t0 = harness.now;
@@ -1208,7 +1254,7 @@ impl Harness {
                     let segment = transmit.segment_size.unwrap_or(transmit.size);
                     for datagram in buffer[..transmit.size].chunks(segment) {
                         let datagram = BytesMut::from(datagram);
-                        self.core.handle_datagram(
+                        self.core.receive_datagram(
                             now,
                             client.addr,
                             Some(SERVER.ip()),
@@ -1216,6 +1262,7 @@ impl Harness {
                             datagram,
                         );
                     }
+                    self.core.drive_received(now);
                     buffer.clear();
                     has_moved = true;
                 }

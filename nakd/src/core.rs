@@ -293,6 +293,7 @@ pub(crate) struct ServerCore {
     next_quic_gen      : u64,
     /// Active QUIC connections with pending transmits, rotated one batch per `poll_transmit` call for fairness.
     ready_quic         : VecDeque<(ConnectionHandle, u64)>,
+    received_quic      : Vec<ConnectionHandle>,
     tcp                : HashMap<TcpId, TcpPeer>,
     next_tcp_id        : usize,
     ready_tcp          : VecDeque<TcpId>,
@@ -301,6 +302,8 @@ pub(crate) struct ServerCore {
     endpoint_replies   : VecDeque<(Transmit, Vec<u8>)>,
     next_from_endpoint : bool,
     scratch            : Box<[u8]>,
+    #[cfg(test)]
+    quic_drives        : usize,
 }
 
 impl ServerCore {
@@ -335,6 +338,7 @@ impl ServerCore {
             quic: HashMap::new(),
             next_quic_gen: 0,
             ready_quic: VecDeque::new(),
+            received_quic: Vec::new(),
             tcp: HashMap::new(),
             next_tcp_id: 0,
             ready_tcp: VecDeque::new(),
@@ -343,6 +347,8 @@ impl ServerCore {
             endpoint_replies: VecDeque::new(),
             next_from_endpoint: true,
             scratch: vec![0; TLS_MUX_SCRATCH_SIZE].into_boxed_slice(),
+            #[cfg(test)]
+            quic_drives: 0,
         }
     }
 
@@ -366,7 +372,9 @@ impl ServerCore {
         self.enqueue_tcp(id);
     }
 
-    pub(crate) fn handle_datagram(
+    /// Hands one datagram of a receive batch to its connection and marks that connection, so `drive_received` drives
+    /// each connection of the batch once after its last datagram.
+    pub(crate) fn receive_datagram(
         &mut self,
         now: Instant,
         remote: SocketAddr,
@@ -400,10 +408,11 @@ impl ServerCore {
                                         handshake_deadline: Some(now + HANDSHAKE_TIMEOUT),
                                         generation,
                                         queued_tx: false,
+                                        is_received: false,
                                         armed_deadline: None,
                                     },
                                 );
-                                self.drive_quic_and_resume(handle, now);
+                                self.mark_received(handle);
                             }
                             Err(error) => {
                                 drop(guard);
@@ -434,7 +443,7 @@ impl ServerCore {
             Some(DatagramEvent::ConnectionEvent(handle, event)) => {
                 if let Some(peer) = self.quic.get_mut(&handle) {
                     peer.connection.handle_event(event);
-                    self.drive_quic_and_resume(handle, now);
+                    self.mark_received(handle);
                 }
             }
             Some(DatagramEvent::Response(transmit)) => {
@@ -442,6 +451,34 @@ impl ServerCore {
             }
             None => {}
         }
+    }
+
+    pub(crate) fn drive_received(&mut self, now: Instant) {
+        if self.received_quic.is_empty() {
+            return;
+        }
+        let mut received = mem::take(&mut self.received_quic);
+        for handle in received.drain(..) {
+            if let Some(peer) = self.quic.get_mut(&handle) {
+                peer.is_received = false;
+            }
+            self.drive_quic(handle, now, None);
+        }
+        self.received_quic = received;
+        self.resume_memory_paused(now);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handle_datagram(
+        &mut self,
+        now: Instant,
+        remote: SocketAddr,
+        local_ip: Option<IpAddr>,
+        ecn: Option<EcnCodepoint>,
+        data: BytesMut,
+    ) {
+        self.receive_datagram(now, remote, local_ip, ecn, data);
+        self.drive_received(now);
     }
 
     pub(crate) fn poll_transmit(
@@ -1747,6 +1784,10 @@ impl ServerCore {
     }
 
     fn drive_quic(&mut self, handle: ConnectionHandle, now: Instant, floor: Option<Instant>) {
+        #[cfg(test)]
+        {
+            self.quic_drives += 1;
+        }
         loop {
             {
                 let Some(peer) = self.quic.get_mut(&handle) else {
@@ -1812,6 +1853,15 @@ impl ServerCore {
                 self.sync_quic_timer(handle, floor);
                 return;
             }
+        }
+    }
+
+    fn mark_received(&mut self, handle: ConnectionHandle) {
+        if let Some(peer) = self.quic.get_mut(&handle)
+            && !peer.is_received
+        {
+            peer.is_received = true;
+            self.received_quic.push(handle);
         }
     }
 
@@ -2394,6 +2444,7 @@ struct QuicPeer {
     handshake_deadline : Option<Instant>,
     generation         : u64,
     queued_tx          : bool,
+    is_received        : bool,
     armed_deadline     : Option<Instant>,
 }
 

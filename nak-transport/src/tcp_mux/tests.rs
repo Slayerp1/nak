@@ -305,6 +305,70 @@ fn a_client_returns_credit_at_once_when_its_stream_window_reaches_zero() {
 }
 
 #[test]
+fn a_client_with_a_file_window_grants_every_64_kib_consumed() {
+    let now = Instant::now();
+    let (mut client, mut server) = open_pair(now);
+    let stream_id = client
+        .open_stream(REQUEST.to_vec(), MUX_FILE_INITIAL_CREDIT, true)
+        .unwrap();
+    send_all(&mut client, &mut server, now);
+    server.send_headers(stream_id, RESPONSE.to_vec());
+    server.send_data(
+        stream_id,
+        vec![6; MUX_MAX_DATA_PAYLOAD as usize].into(),
+        false,
+    );
+    send_all(&mut server, &mut client, now);
+    let mut buffer = [0; MIN_WRITE_ROOM];
+    client.on_bytes_consumed(
+        stream_id,
+        MUX_MAX_DATA_PAYLOAD - 1,
+        MUX_FILE_INITIAL_CREDIT,
+        false,
+    );
+    assert_eq!(client.poll_write(&mut buffer), 0);
+    client.on_bytes_consumed(stream_id, 1, MUX_FILE_INITIAL_CREDIT, false);
+    let len = client.poll_write(&mut buffer);
+    assert_eq!(
+        decode_frames(&buffer[..len]),
+        [Frame {
+            stream_id,
+            kind: MUX_KIND_CREDIT,
+            field: MUX_MAX_DATA_PAYLOAD
+        }]
+    );
+}
+
+#[test]
+fn a_server_grants_request_credit_at_half_of_its_stream_window() {
+    let now = Instant::now();
+    let (mut client, mut server) = open_pair(now);
+    let half = MUX_INITIAL_REQ_STREAM_CREDIT / 2;
+    let stream_id = client.open_stream(REQUEST.to_vec(), 0, false).unwrap();
+    client.send_data(
+        stream_id,
+        vec![5; (half as usize) - REQUEST.len()].into(),
+        false,
+    );
+    send_all(&mut client, &mut server, now);
+    let mut buffer = [0; MIN_WRITE_ROOM];
+    server.on_bytes_consumed(stream_id, half - 1, MUX_INITIAL_REQ_STREAM_CREDIT, false);
+    let len = server.poll_write(&mut buffer);
+    assert!(
+        decode_frames(&buffer[..len])
+            .iter()
+            .all(|frame| frame.stream_id != stream_id)
+    );
+    server.on_bytes_consumed(stream_id, 1, MUX_INITIAL_REQ_STREAM_CREDIT, false);
+    let len = server.poll_write(&mut buffer);
+    assert!(decode_frames(&buffer[..len]).contains(&Frame {
+        stream_id,
+        kind: MUX_KIND_CREDIT,
+        field: half
+    }));
+}
+
+#[test]
 fn twenty_thousand_streams_closed_every_way_return_all_the_credit_of_the_connection() {
     let now = Instant::now();
     let (mut client, mut server) = open_pair(now);

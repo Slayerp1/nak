@@ -1,0 +1,125 @@
+use std::mem;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::time::Instant;
+
+use super::pace::MAX_LEVEL;
+
+/// The starvation clock of one scope. An assertion and a step take the lock, and the state a pass reads is published
+/// in atomics written inside it, so two threads at one boundary move the level once and swap `pass_below` once.
+pub(crate) struct Clock {
+    state: Mutex<ClockState>,
+    is_running: AtomicBool,
+    level: AtomicU32,
+    pass_below: AtomicUsize,
+}
+
+impl Clock {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(ClockState::STOPPED),
+            is_running: AtomicBool::new(false),
+            level: AtomicU32::new(0),
+            pass_below: AtomicUsize::new(usize::MAX),
+        }
+    }
+
+    /// Records a starved ask of `window` whose pass ends under `value`, and returns whether it started the clock.
+    /// A running clock behind `window` first steps into it by the rule of `step`, and an assertion for a window the
+    /// clock already left counts for the window of the clock.
+    pub(crate) fn assert_starved(&self, window: u64, value: usize) -> bool {
+        let mut state = self.state.lock().expect("clock poisoned");
+        self.move_to_window(&mut state, window);
+        let is_started = !self.is_running.load(Ordering::SeqCst);
+        if is_started {
+            state.window = window.max(state.window);
+            self.level.store(0, Ordering::SeqCst);
+            self.is_running.store(true, Ordering::SeqCst);
+        }
+        state.asserted_window = state.window;
+        state.next_pass_below = state.next_pass_below.min(value);
+        is_started
+    }
+
+    /// Moves the clock into `window` once, up by one level when the window it leaves was asserted and down by one for
+    /// each window after that. It takes `pass_below` from the asks of the window it leaves when that window is the last
+    /// one, and `usize::MAX` after a quiet window. A clock at level 0 stops in `window`, so a later assertion for an
+    /// earlier window starts it there. A running clock stores `pass_below` before its level, so a reader that sees the
+    /// new level also sees the new `pass_below`.
+    pub(crate) fn step(&self, window: u64) {
+        let mut state = self.state.lock().expect("clock poisoned");
+        self.move_to_window(&mut state, window);
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.is_running.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn level(&self) -> u32 {
+        self.level.load(Ordering::SeqCst)
+    }
+
+    /// The level a pass applies on this scope with the counter `used`. A level applies while the last window was
+    /// asserted, and a level of 2 or more only while `used` is at `pass_below` or over it, so a scope that a pass
+    /// brought under its value does not lend its level to an exchange that another scope judges.
+    pub(crate) fn active_level(&self, used: usize) -> u32 {
+        let level = self.level.load(Ordering::SeqCst);
+        let pass_below = self.pass_below.load(Ordering::SeqCst);
+        let is_active = pass_below < usize::MAX && (level == 1 || used >= pass_below);
+        if is_active { level } else { 0 }
+    }
+
+    fn move_to_window(&self, state: &mut ClockState, window: u64) {
+        if !self.is_running.load(Ordering::SeqCst) || window <= state.window {
+            return;
+        }
+        let level = self.level.load(Ordering::SeqCst);
+        let level = if state.asserted_window == state.window {
+            (level + 1).min(MAX_LEVEL)
+        } else {
+            level.saturating_sub(1)
+        };
+        let quiet_windows = (window - state.window - 1).min(u64::from(MAX_LEVEL)) as u32;
+        let level = level.saturating_sub(quiet_windows);
+        if level == 0 {
+            state.window = window;
+            state.asserted_window = 0;
+            state.next_pass_below = usize::MAX;
+            self.is_running.store(false, Ordering::SeqCst);
+            self.level.store(0, Ordering::SeqCst);
+            self.pass_below.store(usize::MAX, Ordering::SeqCst);
+            return;
+        }
+        state.window = window;
+        let asked_below = mem::replace(&mut state.next_pass_below, usize::MAX);
+        let pass_below = if quiet_windows > 0 {
+            usize::MAX
+        } else {
+            asked_below
+        };
+        self.pass_below.store(pass_below, Ordering::SeqCst);
+        self.level.store(level, Ordering::SeqCst);
+    }
+}
+
+/// The window of `now`, the whole seconds since `start` plus 1, so 0 reads as none.
+pub(crate) fn calculate_window(start: Instant, now: Instant) -> u64 {
+    now.saturating_duration_since(start).as_secs() + 1
+}
+
+struct ClockState {
+    window: u64,
+    asserted_window: u64,
+    next_pass_below: usize,
+}
+
+impl ClockState {
+    const STOPPED: Self = Self {
+        window: 0,
+        asserted_window: 0,
+        next_pass_below: usize::MAX,
+    };
+}
+
+#[cfg(test)]
+mod tests;

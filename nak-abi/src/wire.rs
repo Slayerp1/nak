@@ -105,6 +105,8 @@ pub const ERR_BODY_IGNORED: u32 = 4;
 pub const ERR_VIEW_CLOSED: u32 = 5;
 /// Stream or connection error code (`6`) for a `nak/1` or TCP mux wire violation.
 pub const ERR_PROTOCOL: u32 = 6;
+/// Stream reset code (`7`) when the server resets a reply or a stream while requests wait for memory.
+pub const ERR_BUSY: u32 = 7;
 
 /// Maximum byte length of an app slug (`a-z`, `0-9`, `-`, `_`).
 pub const MAX_SLUG_LEN: usize = 64;

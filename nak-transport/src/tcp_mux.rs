@@ -253,7 +253,8 @@ impl TcpMux {
     }
 
     /// Marks `count` delivered bytes as consumed (including request `HEADERS` on the server) and replenishes stream
-    /// credit toward `desired_window` when at least half is due, the peer window is empty, or `force_flush` is set.
+    /// credit toward `desired_window` when the smaller of its half and `MUX_MAX_DATA_PAYLOAD` is due, the peer window
+    /// is empty, or `force_flush` is set.
     pub fn on_bytes_consumed(
         &mut self,
         stream_id: u32,
@@ -1048,7 +1049,9 @@ fn replenish_stream_credit(
     control: &mut VecDeque<MuxFrameHeader>,
 ) {
     let delta = desired.saturating_sub(stream.recv_window + stream.recv_unconsumed);
-    let is_due = delta >= (desired / 2).max(1) || stream.recv_window == 0 || force_flush;
+    let is_due = delta >= (desired / 2).clamp(1, MUX_MAX_DATA_PAYLOAD)
+        || stream.recv_window == 0
+        || force_flush;
     if delta > 0 && is_due {
         stream.recv_window += delta;
         queue_credit(stream_id, stream, delta, control);

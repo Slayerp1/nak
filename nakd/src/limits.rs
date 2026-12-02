@@ -2168,6 +2168,10 @@ impl CounterSnapshot {
     }
 }
 
+#[cfg(test)]
+mod clock;
 mod line;
+#[cfg(test)]
+mod pace;
 #[cfg(test)]
 mod tests;

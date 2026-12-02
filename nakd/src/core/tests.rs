@@ -1281,6 +1281,7 @@ impl Harness {
                             payload.len() as u32,
                             MUX_FILE_INITIAL_CREDIT,
                             false,
+                            self.now,
                         );
                         reply.extend_from_slice(&payload);
                     }
@@ -1354,6 +1355,7 @@ impl Harness {
                             payload.len() as u32,
                             MUX_FILE_INITIAL_CREDIT,
                             false,
+                            self.now,
                         );
                         replies.entry(stream_id).or_default().extend(payload);
                     }

@@ -8,6 +8,7 @@ const REQUEST: [u8; 64] = [b'q'; 64];
 const RESPONSE: [u8; 12] = [b'r'; 12];
 const LARGE_HEADERS_LEN: usize = 5000;
 const CREDIT_FLOOD_FRAMES: usize = 4096;
+const REPLY_BURST: u32 = 100 << 10;
 
 #[test]
 fn the_headers_of_a_stream_lead_its_frames_and_a_cancel_before_them_does_not_reach_the_wire() {
@@ -35,7 +36,13 @@ fn the_headers_of_a_stream_lead_its_frames_and_a_cancel_before_them_does_not_rea
         wire.extend_from_slice(&buffer[..len]);
         server.feed_bytes(&buffer[..len], now).unwrap();
         for stream_id in [busy, opened, next] {
-            server.on_bytes_consumed(stream_id, u32::MAX, MUX_INITIAL_REQ_STREAM_CREDIT, false);
+            server.on_bytes_consumed(
+                stream_id,
+                u32::MAX,
+                MUX_INITIAL_REQ_STREAM_CREDIT,
+                false,
+                now,
+            );
         }
         send_all(&mut server, &mut client, now);
     }
@@ -123,6 +130,7 @@ fn a_route_payload_flows_after_a_small_image() {
                         of_image as u32,
                         MUX_FILE_INITIAL_CREDIT,
                         is_last,
+                        now,
                     );
                 }
             }
@@ -284,7 +292,7 @@ fn a_client_returns_credit_at_once_when_its_stream_window_reaches_zero() {
     server.send_headers(stream_id, RESPONSE.to_vec());
     server.send_data(stream_id, vec![6; 1000].into(), false);
     send_all(&mut server, &mut client, now);
-    client.on_bytes_consumed(stream_id, 100, 1000, false);
+    client.on_bytes_consumed(stream_id, 100, 1000, false, now);
     let mut buffer = [0; MIN_WRITE_ROOM];
     let len = client.poll_write(&mut buffer);
     assert_eq!(
@@ -298,38 +306,85 @@ fn a_client_returns_credit_at_once_when_its_stream_window_reaches_zero() {
 }
 
 #[test]
-fn a_client_with_a_file_window_grants_every_64_kib_consumed() {
+fn a_reader_with_10_ms_or_more_between_its_steps_of_64_kib_grants_at_each_step() {
     let now = Instant::now();
-    let (mut client, mut server) = open_pair(now);
-    let stream_id = client
-        .open_stream(REQUEST.to_vec(), MUX_FILE_INITIAL_CREDIT, true)
-        .unwrap();
-    send_all(&mut client, &mut server, now);
-    server.send_headers(stream_id, RESPONSE.to_vec());
-    server.send_data(
-        stream_id,
-        vec![6; MUX_MAX_DATA_PAYLOAD as usize].into(),
-        false,
-    );
-    send_all(&mut server, &mut client, now);
-    let mut buffer = [0; MIN_WRITE_ROOM];
+    let (mut client, stream_id) = deliver_file_reply(now, now, 3 * MUX_MAX_DATA_PAYLOAD);
+    for step in 1..=3 {
+        let at = now + CREDIT_STEP_INTERVAL * step;
+        client.on_bytes_consumed(
+            stream_id,
+            MUX_MAX_DATA_PAYLOAD,
+            MUX_FILE_INITIAL_CREDIT,
+            false,
+            at,
+        );
+        assert_eq!(
+            read_credits(&mut client, stream_id),
+            [MUX_MAX_DATA_PAYLOAD],
+            "step {step}"
+        );
+    }
+}
+
+#[test]
+fn a_reader_that_consumes_steps_of_64_kib_inside_10_ms_grants_once_at_half_the_window() {
+    let now = Instant::now();
+    let (mut client, stream_id) = deliver_file_reply(now, now, 5 * MUX_MAX_DATA_PAYLOAD);
+    for millis in [1, 2, 3, 4, 12] {
+        let at = now + Duration::from_millis(millis);
+        client.on_bytes_consumed(
+            stream_id,
+            MUX_MAX_DATA_PAYLOAD,
+            MUX_FILE_INITIAL_CREDIT,
+            false,
+            at,
+        );
+        let expected: &[u32] = if millis == 4 {
+            &[MUX_FILE_INITIAL_CREDIT / 2]
+        } else {
+            &[]
+        };
+        assert_eq!(
+            read_credits(&mut client, stream_id),
+            expected,
+            "at {millis} ms"
+        );
+    }
+}
+
+#[test]
+fn a_burst_under_half_the_window_inside_10_ms_and_one_byte_after_10_ms_grant_the_whole_amount_due()
+{
+    let now = Instant::now();
+    let (mut client, stream_id) = deliver_file_reply(now, now, REPLY_BURST + 1);
+    let burst_at = now + Duration::from_millis(1);
     client.on_bytes_consumed(
         stream_id,
-        MUX_MAX_DATA_PAYLOAD - 1,
+        REPLY_BURST,
         MUX_FILE_INITIAL_CREDIT,
         false,
+        burst_at,
     );
-    assert_eq!(client.poll_write(&mut buffer), 0);
-    client.on_bytes_consumed(stream_id, 1, MUX_FILE_INITIAL_CREDIT, false);
-    let len = client.poll_write(&mut buffer);
-    assert_eq!(
-        decode_frames(&buffer[..len]),
-        [Frame {
-            stream_id,
-            kind: MUX_KIND_CREDIT,
-            field: MUX_MAX_DATA_PAYLOAD
-        }]
-    );
+    assert!(read_credits(&mut client, stream_id).is_empty());
+    let byte_at = now + CREDIT_STEP_INTERVAL;
+    client.on_bytes_consumed(stream_id, 1, MUX_FILE_INITIAL_CREDIT, false, byte_at);
+    assert_eq!(read_credits(&mut client, stream_id), [REPLY_BURST + 1]);
+}
+
+#[test]
+fn a_reply_under_half_the_window_consumed_inside_10_ms_of_its_headers_queues_no_credit_also_after_an_idle_connection()
+ {
+    let now = Instant::now();
+    for idle in [Duration::ZERO, Duration::from_secs(1)] {
+        let replied_at = now + idle;
+        let (mut client, stream_id) = deliver_file_reply(now, replied_at, REPLY_BURST);
+        let at = replied_at + Duration::from_millis(5);
+        client.on_bytes_consumed(stream_id, REPLY_BURST, MUX_FILE_INITIAL_CREDIT, false, at);
+        assert!(
+            read_credits(&mut client, stream_id).is_empty(),
+            "idle for {idle:?}"
+        );
+    }
 }
 
 #[test]
@@ -345,14 +400,20 @@ fn a_server_grants_request_credit_at_half_of_its_stream_window() {
     );
     send_all(&mut client, &mut server, now);
     let mut buffer = [0; MIN_WRITE_ROOM];
-    server.on_bytes_consumed(stream_id, half - 1, MUX_INITIAL_REQ_STREAM_CREDIT, false);
+    server.on_bytes_consumed(
+        stream_id,
+        half - 1,
+        MUX_INITIAL_REQ_STREAM_CREDIT,
+        false,
+        now,
+    );
     let len = server.poll_write(&mut buffer);
     assert!(
         decode_frames(&buffer[..len])
             .iter()
             .all(|frame| frame.stream_id != stream_id)
     );
-    server.on_bytes_consumed(stream_id, 1, MUX_INITIAL_REQ_STREAM_CREDIT, false);
+    server.on_bytes_consumed(stream_id, 1, MUX_INITIAL_REQ_STREAM_CREDIT, false, now);
     let len = server.poll_write(&mut buffer);
     assert!(decode_frames(&buffer[..len]).contains(&Frame {
         stream_id,
@@ -377,6 +438,7 @@ fn twenty_thousand_streams_closed_every_way_return_all_the_credit_of_the_connect
                             payload.len() as u32,
                             MUX_INITIAL_REQ_STREAM_CREDIT,
                             false,
+                            now,
                         );
                         server.send_headers(stream_id, RESPONSE.to_vec());
                         server.send_data(stream_id, vec![1; 100].into(), true);
@@ -384,7 +446,7 @@ fn twenty_thousand_streams_closed_every_way_return_all_the_credit_of_the_connect
                 }
                 for event in send_all(&mut server, &mut client, now) {
                     if let MuxEvent::Data { payload, .. } = event {
-                        client.on_bytes_consumed(stream_id, payload.len() as u32, 1001, false);
+                        client.on_bytes_consumed(stream_id, payload.len() as u32, 1001, false, now);
                     }
                 }
             }
@@ -409,6 +471,7 @@ fn twenty_thousand_streams_closed_every_way_return_all_the_credit_of_the_connect
                     REQUEST.len() as u32,
                     MUX_INITIAL_REQ_STREAM_CREDIT,
                     false,
+                    now,
                 );
                 server.stop_recv(stream_id, ERR_BODY_IGNORED);
                 server.send_headers(stream_id, RESPONSE.to_vec());
@@ -462,7 +525,7 @@ fn a_hundred_and_twenty_eight_stalled_streams_stay_within_the_window_and_wake_in
         })
         .unwrap();
     let first = streams[0];
-    server.on_bytes_consumed(first, u32::MAX, MUX_INITIAL_REQ_STREAM_CREDIT, false);
+    server.on_bytes_consumed(first, u32::MAX, MUX_INITIAL_REQ_STREAM_CREDIT, false, now);
     send_all(&mut server, &mut client, now);
     let mut buffer = [0; MIN_WRITE_ROOM];
     let len = client.poll_write(&mut buffer);
@@ -476,7 +539,13 @@ fn a_hundred_and_twenty_eight_stalled_streams_stay_within_the_window_and_wake_in
     }
     loop {
         for &stream_id in &streams {
-            server.on_bytes_consumed(stream_id, u32::MAX, MUX_INITIAL_REQ_STREAM_CREDIT, false);
+            server.on_bytes_consumed(
+                stream_id,
+                u32::MAX,
+                MUX_INITIAL_REQ_STREAM_CREDIT,
+                false,
+                now,
+            );
         }
         send_all(&mut server, &mut client, now);
         let events = send_all(&mut client, &mut server, now);
@@ -502,7 +571,13 @@ fn the_owed_credit_leaves_once_arrivals_leave_the_window_under_one_headers() {
     let consumed = client.open_stream(REQUEST.to_vec(), 0, false).unwrap();
     client.send_data(consumed, vec![1; 61_440].into(), true);
     send_all(&mut client, &mut server, now);
-    server.on_bytes_consumed(consumed, u32::MAX, MUX_INITIAL_REQ_STREAM_CREDIT, false);
+    server.on_bytes_consumed(
+        consumed,
+        u32::MAX,
+        MUX_INITIAL_REQ_STREAM_CREDIT,
+        false,
+        now,
+    );
     for _ in 0..7 {
         let unread = client.open_stream(REQUEST.to_vec(), 0, false).unwrap();
         client.send_data(unread, vec![2; 65_472].into(), false);
@@ -789,7 +864,13 @@ fn a_paused_server_returns_the_credit_of_reserved_and_dropped_bytes_and_keeps_th
         .unwrap();
     server.set_credit_paused(true);
     for stream_id in [reserved, head] {
-        server.on_bytes_consumed(stream_id, u32::MAX, MUX_INITIAL_REQ_STREAM_CREDIT, false);
+        server.on_bytes_consumed(
+            stream_id,
+            u32::MAX,
+            MUX_INITIAL_REQ_STREAM_CREDIT,
+            false,
+            now,
+        );
     }
     server.skip_credit_pause(reserved);
     server.stop_recv(dropped, ERR_BODY_IGNORED);
@@ -800,7 +881,7 @@ fn a_paused_server_returns_the_credit_of_reserved_and_dropped_bytes_and_keeps_th
     .concat();
     let events = server.feed_bytes(&body, now).unwrap();
     assert_eq!(count_body(&events, reserved), 40_000);
-    server.on_bytes_consumed(reserved, 40_000, MUX_INITIAL_REQ_STREAM_CREDIT, false);
+    server.on_bytes_consumed(reserved, 40_000, MUX_INITIAL_REQ_STREAM_CREDIT, false, now);
     assert_eq!(count_conn_credit(&server), MUX_INITIAL_REQ_CONN_CREDIT);
     assert_eq!(server.conn_credit.unreturned, 2 * REQUEST.len() as u32);
 
@@ -930,6 +1011,7 @@ fn control_frames_go_first_and_streams_take_turns() {
         REQUEST.len() as u32,
         MUX_INITIAL_REQ_STREAM_CREDIT,
         true,
+        now,
     );
     let mut buffer = vec![0; 256 * 1024];
     let len = server.poll_write(&mut buffer);
@@ -1039,10 +1121,35 @@ impl WaitingOpening {
 
     fn return_upload_credit(&mut self, count: u32, now: Instant) -> Vec<MuxEvent> {
         self.server
-            .on_bytes_consumed(self.upload, count, MUX_INITIAL_REQ_STREAM_CREDIT, true);
+            .on_bytes_consumed(self.upload, count, MUX_INITIAL_REQ_STREAM_CREDIT, true, now);
         send_all(&mut self.server, &mut self.client, now);
         send_all(&mut self.client, &mut self.server, now)
     }
+}
+
+/// A client with a stream at the window of a file on a connection opened at `connected_at`, which reads the `HEADERS`
+/// and the `len` bytes of its reply at `replied_at`.
+fn deliver_file_reply(connected_at: Instant, replied_at: Instant, len: u32) -> (TcpMux, u32) {
+    let (mut client, mut server) = open_pair(connected_at);
+    let stream_id = client
+        .open_stream(REQUEST.to_vec(), MUX_FILE_INITIAL_CREDIT, true)
+        .unwrap();
+    send_all(&mut client, &mut server, replied_at);
+    server.send_headers(stream_id, RESPONSE.to_vec());
+    server.send_data(stream_id, vec![6; len as usize].into(), false);
+    send_all(&mut server, &mut client, replied_at);
+    (client, stream_id)
+}
+
+/// The stream credit the client writes for `stream_id`.
+fn read_credits(client: &mut TcpMux, stream_id: u32) -> Vec<u32> {
+    let mut buffer = [0; MIN_WRITE_ROOM];
+    let len = client.poll_write(&mut buffer);
+    decode_frames(&buffer[..len])
+        .into_iter()
+        .filter(|frame| frame.stream_id == stream_id && frame.kind == MUX_KIND_CREDIT)
+        .map(|frame| frame.field)
+        .collect()
 }
 
 fn open_pair(now: Instant) -> (TcpMux, TcpMux) {

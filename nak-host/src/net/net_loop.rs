@@ -1241,7 +1241,7 @@ impl Origin {
         match progress {
             JobProgress::Waiting => {
                 if bytes_len > 0 {
-                    conn.consume(stream, bytes_len);
+                    conn.consume(stream, bytes_len, now);
                 }
             }
             JobProgress::Resend => {

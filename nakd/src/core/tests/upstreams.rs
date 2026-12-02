@@ -822,7 +822,7 @@ fn an_upstream_of_single_bytes_to_a_tcp_stream_without_credit_leaves_the_mux_que
     client
         .link
         .mux_mut()
-        .on_bytes_consumed(stream, 0, MUX_FILE_INITIAL_CREDIT, true);
+        .on_bytes_consumed(stream, 0, MUX_FILE_INITIAL_CREDIT, true, harness.now);
     let mut client = Client::from_link(Link::Tcp(client, events));
     assert_eq!(
         client.relay(&mut harness, Key::Tcp(stream), id, &reply[fed..]),
@@ -2181,7 +2181,7 @@ fn the_clock_of_a_socket_stands_while_its_client_does_not_read_and_runs_again_wh
     );
     tcp.link
         .mux_mut()
-        .on_bytes_consumed(stream, 0, MUX_FILE_INITIAL_CREDIT, true);
+        .on_bytes_consumed(stream, 0, MUX_FILE_INITIAL_CREDIT, true, harness.now);
     let mut client = Client::from_link(Link::Tcp(tcp, events));
     client.read(&mut harness, Key::Tcp(stream));
     assert_eq!(harness.next_ready_upstream(), id);
@@ -2810,6 +2810,7 @@ impl Client {
                                 payload.len() as u32,
                                 MUX_FILE_INITIAL_CREDIT,
                                 false,
+                                harness.now,
                             );
                             (stream_id, Ok(payload))
                         }

@@ -293,7 +293,7 @@ impl Link {
             (Self::Tcp(client, ended), Key::Tcp(stream)) => {
                 let is_end =
                     take_tcp_discarding(harness, client, stream).1 || ended.contains(&stream);
-                consume_tcp(client, stream);
+                consume_tcp(client, stream, harness.now);
                 is_end
             }
             _ => unreachable!("a key of the other transport"),
@@ -1002,11 +1002,11 @@ fn settle_tcp(harness: &mut Harness, client: &mut TcpClient) {
     harness.push_tcp(client);
 }
 
-fn consume_tcp(client: &mut TcpClient, stream: u32) {
+fn consume_tcp(client: &mut TcpClient, stream: u32, now: Instant) {
     client
         .link
         .mux_mut()
-        .on_bytes_consumed(stream, u32::MAX, MUX_FILE_INITIAL_CREDIT, true);
+        .on_bytes_consumed(stream, u32::MAX, MUX_FILE_INITIAL_CREDIT, true, now);
 }
 
 fn finish_quic(harness: &mut Harness, client: &mut QuicClient, stream: StreamId) {
@@ -1027,7 +1027,7 @@ fn finish_quic(harness: &mut Harness, client: &mut QuicClient, stream: StreamId)
 fn finish_tcp(harness: &mut Harness, client: &mut TcpClient, stream: u32) {
     let mut rounds = 0;
     loop {
-        consume_tcp(client, stream);
+        consume_tcp(client, stream, harness.now);
         if take_tcp_discarding(harness, client, stream).1 {
             break;
         }

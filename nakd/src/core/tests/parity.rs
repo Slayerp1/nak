@@ -467,6 +467,7 @@ impl Run {
                                 payload.len() as u32,
                                 MUX_FILE_INITIAL_CREDIT,
                                 false,
+                                self.harness.now,
                             );
                         }
                         events.push(event);

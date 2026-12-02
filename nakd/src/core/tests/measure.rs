@@ -371,6 +371,7 @@ impl Conn {
                                 payload.len() as u32,
                                 MUX_FILE_INITIAL_CREDIT,
                                 false,
+                                harness.now,
                             );
                             len += payload.len();
                         }

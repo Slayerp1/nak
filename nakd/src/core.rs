@@ -2992,6 +2992,7 @@ impl TcpPeer {
                 bytes.len() as u32,
                 MUX_INITIAL_REQ_STREAM_CREDIT,
                 false,
+                now,
             );
             return Ok(());
         };
@@ -3025,6 +3026,7 @@ impl TcpPeer {
                     consumed as u32,
                     MUX_INITIAL_REQ_STREAM_CREDIT,
                     false,
+                    now,
                 );
             }
         } else if !exchange.is_recv_done {
@@ -3072,6 +3074,7 @@ impl TcpPeer {
             exchange.received as u32,
             MUX_INITIAL_REQ_STREAM_CREDIT,
             false,
+            now,
         );
         let start = exchange.finish_upload();
         self.gates.dispatch_start(

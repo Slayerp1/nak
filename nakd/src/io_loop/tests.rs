@@ -912,6 +912,7 @@ impl RealClient {
                             payload.len() as u32,
                             MUX_FILE_INITIAL_CREDIT,
                             false,
+                            Instant::now(),
                         );
                         received.extend_from_slice(&payload);
                     }

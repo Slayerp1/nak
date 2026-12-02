@@ -166,13 +166,14 @@ impl Conn {
         }
     }
 
-    pub(super) fn consume(&mut self, stream: StreamKey, len: usize) {
+    pub(super) fn consume(&mut self, stream: StreamKey, len: usize, now: Instant) {
         if let (Link::Tcp(tcp), StreamKey::Tcp(stream)) = (&mut self.link, stream) {
             tcp.link.mux_mut().on_bytes_consumed(
                 stream,
                 len as u32,
                 MUX_FILE_INITIAL_CREDIT,
                 false,
+                now,
             );
         }
     }

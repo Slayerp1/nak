@@ -1378,6 +1378,7 @@ fn concurrent_static_file_truncation_resets_stream_and_releases_file_slot() {
                     payload.len() as u32,
                     MUX_FILE_INITIAL_CREDIT,
                     false,
+                    harness.now,
                 );
             }
             if matches!(event, MuxEvent::Reset { stream_id, code } if stream_id == trunc_stream && code == ERR_CANCELLED)
@@ -2051,6 +2052,7 @@ fn paused_reads_dispatch_ahead_of_paused_opens_when_memory_recovers() {
                     payload.len() as u32,
                     MUX_FILE_INITIAL_CREDIT,
                     false,
+                    mem_harness.now,
                 );
                 reader_bytes.extend_from_slice(&payload);
             }
@@ -2102,6 +2104,7 @@ fn paused_reads_dispatch_ahead_of_paused_opens_when_memory_recovers() {
                         payload.len() as u32,
                         MUX_FILE_INITIAL_CREDIT,
                         false,
+                        mem_harness.now,
                     );
                     reader_bytes.extend_from_slice(&payload);
                 }

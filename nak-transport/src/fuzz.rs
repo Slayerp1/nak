@@ -139,7 +139,7 @@ pub fn play_mux(data: &[u8]) {
                 let held = unread.entry(stream_id).or_default();
                 let count = u64::from(want).min(*held) as u32;
                 *held -= u64::from(count);
-                mux.on_bytes_consumed(stream_id, count, desired, is_forced);
+                mux.on_bytes_consumed(stream_id, count, desired, is_forced, now);
                 Ok(Vec::new())
             }
             7 => {
@@ -309,9 +309,9 @@ pub fn play_mux_pair(data: &[u8]) {
                     feed_honest(&mut client, &chunk, now),
                 );
             }
-            8 => consume_server_reads(&mut server, &mut exchanges),
+            8 => consume_server_reads(&mut server, &mut exchanges, now),
             9 => {
-                consume_client_reads(&mut client, &mut client_unread);
+                consume_client_reads(&mut client, &mut client_unread, now);
                 if let Some(&stream_id) = requests.keys().next() {
                     client.grant_credit(stream_id, u32::from(next()) << 10);
                 }
@@ -326,7 +326,7 @@ pub fn play_mux_pair(data: &[u8]) {
         to_server.extend_from_slice(&out[..client_len]);
         let chunk = std::mem::take(&mut to_server);
         take_server_events(&mut exchanges, feed_honest(&mut server, &chunk, now));
-        consume_server_reads(&mut server, &mut exchanges);
+        consume_server_reads(&mut server, &mut exchanges, now);
         let server_len = server.poll_write(&mut out);
         to_client.extend_from_slice(&out[..server_len]);
         let chunk = std::mem::take(&mut to_client);
@@ -337,7 +337,7 @@ pub fn play_mux_pair(data: &[u8]) {
         );
         for &stream_id in requests.keys() {
             let count = client_unread.insert(stream_id, 0).unwrap_or(0);
-            client.on_bytes_consumed(stream_id, count, MUX_MAX_RESP_STREAM_CREDIT, false);
+            client.on_bytes_consumed(stream_id, count, MUX_MAX_RESP_STREAM_CREDIT, false, now);
         }
         if client_len > 0 || server_len > 0 {
             quiet_rounds = 0;
@@ -527,20 +527,25 @@ fn take_client_events(
     }
 }
 
-fn consume_server_reads(server: &mut TcpMux, exchanges: &mut BTreeMap<u32, ServerExchange>) {
+fn consume_server_reads(
+    server: &mut TcpMux,
+    exchanges: &mut BTreeMap<u32, ServerExchange>,
+    now: Instant,
+) {
     for (&stream_id, exchange) in exchanges.iter_mut() {
         let count = std::mem::take(&mut exchange.unread);
-        server.on_bytes_consumed(stream_id, count, MUX_INITIAL_REQ_STREAM_CREDIT, false);
+        server.on_bytes_consumed(stream_id, count, MUX_INITIAL_REQ_STREAM_CREDIT, false, now);
     }
 }
 
-fn consume_client_reads(client: &mut TcpMux, unread: &mut HashMap<u32, u32>) {
+fn consume_client_reads(client: &mut TcpMux, unread: &mut HashMap<u32, u32>, now: Instant) {
     for (&stream_id, count) in unread.iter_mut() {
         client.on_bytes_consumed(
             stream_id,
             std::mem::take(count),
             MUX_MAX_RESP_STREAM_CREDIT,
             false,
+            now,
         );
     }
 }

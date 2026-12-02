@@ -2,7 +2,7 @@
 //! Enforces `HEADERS`-first stream opening, connection and stream credit bounds, and fatal failure on protocol errors.
 
 use std::collections::{HashMap, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
@@ -24,6 +24,8 @@ const FRAME_HEADER_SIZE: usize = size_of::<MuxFrameHeader>();
 const OPENING_TAIL_SIZE: usize = 2 * FRAME_HEADER_SIZE;
 const MAX_RESPONSE_HEADERS: u8 = 2;
 const MAX_CONTROL_FRAMES: usize = 16 * MUX_MAX_STREAMS;
+/// The time after the last grant of a stream when a grant is due at one payload, below half of its window.
+const CREDIT_STEP_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MuxRole {
@@ -132,7 +134,7 @@ impl TcpMux {
         let stream_id = self.next_stream_id;
         self.next_stream_id = stream_id.checked_add(1)?;
         let credit = initial_resp_credit.min(MUX_MAX_RESP_STREAM_CREDIT);
-        let mut stream = MuxStream::new(MUX_INITIAL_REQ_STREAM_CREDIT, credit);
+        let mut stream = MuxStream::new(MUX_INITIAL_REQ_STREAM_CREDIT, credit, self.last_activity);
         stream.is_opening_sent = false;
         stream.opening_credit = credit;
         let headers_len = headers.len();
@@ -223,6 +225,7 @@ impl TcpMux {
             return;
         }
         self.conn_credit.return_bytes(0, false);
+        let now = self.last_activity;
         for (&stream_id, stream) in &mut self.streams {
             if stream.recv == RecvHalf::Open {
                 replenish_stream_credit(
@@ -230,6 +233,7 @@ impl TcpMux {
                     stream,
                     MUX_INITIAL_REQ_STREAM_CREDIT,
                     false,
+                    now,
                     &mut self.control,
                 );
             }
@@ -253,14 +257,16 @@ impl TcpMux {
     }
 
     /// Marks `count` delivered bytes as consumed (including request `HEADERS` on the server) and replenishes stream
-    /// credit toward `desired_window` when the smaller of its half and `MUX_MAX_DATA_PAYLOAD` is due, the peer window
-    /// is empty, or `force_flush` is set.
+    /// credit toward `desired_window`. A grant is due at half the window, at the smaller of half the window and
+    /// `MUX_MAX_DATA_PAYLOAD` once `CREDIT_STEP_INTERVAL` passed at `now` since the last grant of the stream, when the
+    /// peer window is empty, or with `force_flush`.
     pub fn on_bytes_consumed(
         &mut self,
         stream_id: u32,
         count: u32,
         desired_window: u32,
         force_flush: bool,
+        now: Instant,
     ) {
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             return;
@@ -283,6 +289,7 @@ impl TcpMux {
             stream,
             desired_window.min(cap),
             force_flush,
+            now,
             &mut self.control,
         );
     }
@@ -562,6 +569,9 @@ impl TcpMux {
                     return Err(MuxError::Protocol("a third response HEADERS"));
                 }
                 stream.response_headers += 1;
+                if self.role == MuxRole::Client && stream.response_headers == 1 {
+                    stream.last_credit_at = self.last_activity;
+                }
                 if stream.recv == RecvHalf::Open {
                     events.push(MuxEvent::Headers {
                         stream_id,
@@ -691,7 +701,7 @@ impl TcpMux {
             return Err(MuxError::Protocol("HEADERS past the connection credit"));
         }
         self.conn_credit.recv -= len;
-        let mut stream = MuxStream::new(0, MUX_INITIAL_REQ_STREAM_CREDIT - len);
+        let mut stream = MuxStream::new(0, MUX_INITIAL_REQ_STREAM_CREDIT - len, self.last_activity);
         stream.recv_unconsumed = len;
         self.streams.insert(stream_id, stream);
         self.max_seen_id = stream_id;
@@ -951,10 +961,12 @@ struct MuxStream {
     response_headers   : u8,
     is_queued          : bool,
     skips_credit_pause : bool,
+    /// The time of the last grant of the stream, or of the first response `HEADERS` of a client stream.
+    last_credit_at     : Instant,
 }
 
 impl MuxStream {
-    fn new(send_credit: u32, recv_window: u32) -> Self {
+    fn new(send_credit: u32, recv_window: u32, last_credit_at: Instant) -> Self {
         Self {
             send: SendHalf::Open,
             recv: RecvHalf::Open,
@@ -970,6 +982,7 @@ impl MuxStream {
             response_headers: 0,
             is_queued: false,
             skips_credit_pause: false,
+            last_credit_at,
         }
     }
 
@@ -1046,14 +1059,17 @@ fn replenish_stream_credit(
     stream: &mut MuxStream,
     desired: u32,
     force_flush: bool,
+    now: Instant,
     control: &mut VecDeque<MuxFrameHeader>,
 ) {
     let delta = desired.saturating_sub(stream.recv_window + stream.recv_unconsumed);
-    let is_due = delta >= (desired / 2).clamp(1, MUX_MAX_DATA_PAYLOAD)
-        || stream.recv_window == 0
-        || force_flush;
+    let half = (desired / 2).max(1);
+    let is_step_due = delta >= half.min(MUX_MAX_DATA_PAYLOAD)
+        && now.saturating_duration_since(stream.last_credit_at) >= CREDIT_STEP_INTERVAL;
+    let is_due = delta >= half || is_step_due || stream.recv_window == 0 || force_flush;
     if delta > 0 && is_due {
         stream.recv_window += delta;
+        stream.last_credit_at = now;
         queue_credit(stream_id, stream, delta, control);
     }
 }

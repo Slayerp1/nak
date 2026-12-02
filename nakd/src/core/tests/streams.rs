@@ -494,6 +494,7 @@ fn a_stream_chunk_past_one_chunk_stays_counted_whole_while_its_client_reads_it_o
             received.len() as u32,
             MUX_FILE_INITIAL_CREDIT,
             true,
+            harness.now,
         );
         while received.len() < expected.len() {
             assert_counted_whole(&harness, chunk_len);
@@ -529,6 +530,7 @@ pub(super) fn read_tcp_stream(
                     payload.len() as u32,
                     MUX_FILE_INITIAL_CREDIT,
                     false,
+                    harness.now,
                 );
                 bytes.extend_from_slice(&payload);
             }

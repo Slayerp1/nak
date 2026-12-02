@@ -185,7 +185,7 @@ fn catalog_responses_stay_uncounted_while_static_chunks_count_in_flight_and_rele
     assert_eq!(harness.core.shared().memory_used(), 0);
 
     // One IP stalling 64 TCP connections * 128 zero-credit OPEN_APP /large streams plus 128 QUIC streams
-    // leaves zero-copy Catalog slices uncounted so global admissions stay open
+    // leaves zero-copy Catalog slices uncounted so the global counter stays under the cap
     let attacker_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 180));
     let open_large = build_open(b"/large", 0);
     let mut stalled_tcp = Vec::with_capacity(64);
@@ -303,7 +303,7 @@ fn a_closed_quic_peer_counts_its_unacked_chunks_until_drained_and_a_request_they
 }
 
 #[test]
-fn global_memory_cap_pauses_admissions_and_the_tcp_credit_and_recovers_without_deadlock() {
+fn global_memory_cap_pauses_the_tcp_credit_and_recovers_without_deadlock() {
     let small_limits = ServerLimits {
         max_memory_bytes: 96 * 1024,
         ..ServerLimits::default()
@@ -314,21 +314,7 @@ fn global_memory_cap_pauses_admissions_and_the_tcp_credit_and_recovers_without_d
     // QUIC pause and recovery on heap-backed static chunks
     let mut harness = Harness::with_limits(small_limits);
     harness.dir.write("big.bin", &big_file);
-    let clock = Arc::new(SystemClock);
-    let config = build_client_quic_config(None, clock.clone()).unwrap();
-    let validated_config = build_client_quic_config(None, clock).unwrap();
-
-    // Warm a NEW_TOKEN on validated_config before tripping the memory cap
-    let mut token_warm = harness.connect_quic_at(validated_config.clone(), ipv4_client(19, 52_999));
-    assert!(matches!(
-        harness.ask_quic(&mut token_warm, &build_open(b"/hello", 0)),
-        Reply::Bytes(_)
-    ));
-    harness.now += Duration::from_millis(30);
-    token_warm.connection.handle_timeout(harness.now);
-    harness.pump_quic(&mut token_warm);
-    assert_eq!(harness.core.shared().memory_used(), 0);
-
+    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
     let mut slow_client = harness.connect_quic_at(config.clone(), ipv4_client(20, 53_000));
     let mut waiting_client = harness.connect_quic_at(config.clone(), ipv4_client(21, 53_001));
     assert_eq!(harness.core.shared().memory_used(), 0);
@@ -339,29 +325,6 @@ fn global_memory_cap_pauses_admissions_and_the_tcp_credit_and_recovers_without_d
     while harness.drain_jobs() {}
     let mut initial_packets = drain_server_flight(&mut harness.core, harness.now);
     assert!(harness.core.shared().is_over_memory_cap());
-
-    // While over cap, unvalidated Initial is ignored (0 B), validated NEW_TOKEN is refused, and TCP returns None
-    let mut unvalidated = harness.start_quic_at(config.clone(), ipv4_client(22, 53_002));
-    send_client_flight(&mut harness.core, &mut unvalidated, harness.now);
-    assert!(drain_server_flight(&mut harness.core, harness.now).is_empty());
-
-    let mut validated_over_cap = harness.start_quic_at(validated_config, ipv4_client(19, 53_005));
-    send_client_flight(&mut harness.core, &mut validated_over_cap, harness.now);
-    let refused_packets = drain_server_flight(&mut harness.core, harness.now);
-    assert_eq!(refused_packets.len(), 1);
-    assert_ne!(refused_packets[0].1[0] & 0xF0, 0xF0);
-    feed_client_packets(&mut validated_over_cap, &refused_packets, harness.now);
-    assert!(matches!(
-        validated_over_cap.connection.poll(),
-        Some(Event::ConnectionLost { .. })
-    ));
-
-    assert!(
-        harness
-            .core
-            .accept_tcp(ipv4_client(23, 53_003), harness.now)
-            .is_none()
-    );
 
     // Already-open waiting_client sends LIST_APPS, which needs no memory and gets its answer over the cap
     let Reply::Bytes(listed) = harness.ask_quic(
@@ -420,12 +383,6 @@ fn global_memory_cap_pauses_admissions_and_the_tcp_credit_and_recovers_without_d
         .unwrap();
     tcp_harness.pump_tcp(&mut slow_tcp);
     assert!(tcp_harness.core.shared().is_over_memory_cap());
-    assert!(
-        tcp_harness
-            .core
-            .accept_tcp(ipv4_client(27, 53_012), tcp_harness.now)
-            .is_none()
-    );
 
     // Waiting TCP client exhausts its 512 KB request credit plus 1 waiter stream while server credit is paused
     let path = [b"/".as_slice(), &[b'p'; MAX_ROUTE_LEN - 1]].concat();
@@ -2376,6 +2333,76 @@ fn a_connection_at_the_memory_share_of_its_ip_is_refused_as_per_ip_memory_on_bot
         shared.run_housekeeping(now, NOW),
         ["rejected 1 connection (per_ip_memory=1)"]
     );
+}
+
+#[test]
+fn a_new_ip_connects_at_a_full_memory_counter_and_an_ip_at_its_share_stays_out_on_both_transports()
+{
+    let limits = ServerLimits {
+        max_memory_bytes: 96 * 1024,
+        ..ServerLimits::default()
+    };
+    let list = build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0);
+    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut harness = Harness::with_limits(limits);
+        let shared = harness.core.shared().clone();
+        let ip_at_share = ipv4_client(60, 54_000);
+        let holder = ipv4_client(61, 54_001);
+        let new_ip = ipv4_client(62, 54_002);
+        let mut at_share = shared
+            .admit_tcp(IpKey::from_ip(ip_at_share.ip()), harness.now)
+            .unwrap();
+        at_share.sync_memory(shared.rules().ip_cap, 0);
+        let mut first_of_holder = shared
+            .admit_tcp(IpKey::from_ip(holder.ip()), harness.now)
+            .unwrap();
+        first_of_holder.sync_memory(STATIC_CHUNK_SIZE, 0);
+        assert!(shared.is_over_memory_cap(), "{transport:?}");
+
+        for addr in [new_ip, holder] {
+            let reply = match transport {
+                Transport::Quic => {
+                    let mut client = harness.connect_quic_at(config.clone(), addr);
+                    harness.ask_quic(&mut client, &list)
+                }
+                Transport::Tcp => {
+                    let mut client = harness.connect_tcp_at(addr).expect("a TCP client admitted");
+                    let stream = client
+                        .link
+                        .mux_mut()
+                        .open_stream(list.clone(), MUX_FILE_INITIAL_CREDIT, true)
+                        .unwrap();
+                    harness.read_tcp_reply(&mut client, stream)
+                }
+            };
+            let Reply::Bytes(listed) = reply else {
+                panic!("{transport:?} {addr} connects and lists the apps at a full counter");
+            };
+            assert_eq!(&listed[RESPONSE_SIZE..], &harness.catalog.body()[..]);
+        }
+
+        let refused = SocketAddr::new(ip_at_share.ip(), 54_003);
+        match transport {
+            Transport::Quic => {
+                let mut client = harness.start_quic_at(config.clone(), refused);
+                send_client_flight(&mut harness.core, &mut client, harness.now);
+                assert!(drain_server_flight(&mut harness.core, harness.now).is_empty());
+            }
+            Transport::Tcp => assert!(harness.connect_tcp_at(refused).is_none()),
+        }
+        let at = harness.now + 2 * REJECTION_SUMMARY_INTERVAL;
+        let rejected: Vec<String> = shared
+            .run_housekeeping(at, NOW)
+            .into_iter()
+            .filter(|line| line.starts_with("rejected "))
+            .collect();
+        assert_eq!(
+            rejected,
+            ["rejected 1 connection (per_ip_memory=1)"],
+            "{transport:?}"
+        );
+    }
 }
 
 #[test]

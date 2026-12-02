@@ -345,7 +345,8 @@ fn a_job_at_the_cap_of_its_ip_wakes_the_workers_when_its_ip_frees_a_slot() {
 }
 
 #[test]
-fn a_body_fits_the_global_cap_exactly_and_the_share_of_its_ip_by_one_body_at_most() {
+fn a_body_fits_the_global_cap_and_the_share_of_its_ip_exactly_and_an_upload_beside_two_chunks_fits_once_they_drop()
+ {
     let now = Instant::now();
     let shared = build_shared(64 << 20);
     let peer = shared.admit_tcp(IpKey::V4(1), now).unwrap();
@@ -355,19 +356,24 @@ fn a_body_fits_the_global_cap_exactly_and_the_share_of_its_ip_by_one_body_at_mos
         MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_SIZE
     );
 
-    // A 16 MB upload beside two static chunks at the floor of the share passes, and one more byte waits for the share
+    // A 16 MB upload beside two static chunks at the floor of the share is refused, and passes once they drop
     let mut chunks = shared.admit_tcp(IpKey::V4(1), now).unwrap();
     chunks.sync_memory(2 * STATIC_CHUNK_SIZE, 0);
     let mut upload = peer.charge_waiting(24);
+    assert!(!peer.try_reserve_body(&mut upload, MAX_SQE_SEND_BYTES_PER_FRAME as usize));
+    drop(chunks);
     assert!(peer.try_reserve_body(&mut upload, MAX_SQE_SEND_BYTES_PER_FRAME as usize));
     let mut second = peer.charge_waiting(24);
-    assert!(!peer.try_reserve_body(&mut second, 1));
+    let room = ip_cap - peer.ip_counters().unwrap().memory();
+    assert!(!peer.try_reserve_body(&mut second, room + 1));
+    assert!(peer.try_reserve_body(&mut second, room));
+    assert_eq!(peer.ip_counters().unwrap().memory(), ip_cap);
 
     // The upload of an IP that fills its share passes its gate on the bytes it brought
     assert!(shared.passes_memory_gates(peer.ip_counters()));
     let slot = shared.try_acquire_router_job(peer.ip_counters(), STATIC_CHUNK_SIZE);
     assert!(slot.is_some());
-    drop((chunks, upload, second, slot));
+    drop((upload, second, slot));
     assert_eq!(
         (
             shared.memory_used(),
@@ -395,11 +401,58 @@ fn a_16_mib_body_with_its_head_fits_an_idle_server_of_17_mib_and_a_body_past_the
     let peer = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
     let mut honest = peer.charge_waiting(MAX_REQUEST_HEADERS_BYTES as usize);
     assert!(peer.try_reserve_body(&mut honest, MAX_SQE_SEND_BYTES_PER_FRAME as usize));
-    let mut next = peer.charge_waiting(24);
-    assert!(!peer.try_reserve_body(&mut next, STATIC_CHUNK_SIZE));
+    let other = shared.admit_tcp(IpKey::V4(2), Instant::now()).unwrap();
+    let mut next = other.charge_waiting(24);
+    assert!(!other.try_reserve_body(&mut next, STATIC_CHUNK_SIZE));
     assert_eq!(shared.waiting_request_bytes(), shared.memory_used());
     drop((honest, next));
     assert_eq!(shared.waiting_request_bytes(), 0);
+}
+
+#[test]
+fn a_body_that_the_share_of_its_ip_or_the_cap_refuses_does_not_move_a_counter_or_wake_a_thread() {
+    let (mut polls, shared) = build_shared_with_polls(ServerLimits {
+        max_memory_bytes: 64 << 20,
+        ..ServerLimits::default()
+    });
+    let now = Instant::now();
+    let rules = shared.rules();
+    let body_len = MAX_SQE_SEND_BYTES_PER_FRAME as usize;
+    assert_eq!(rules.ip_cap, body_len + STATIC_CHUNK_SIZE);
+    let mut full = shared.admit_tcp(IpKey::V4(1), now).unwrap();
+    full.sync_memory(rules.ip_cap, 0);
+    let mut others = shared.admit_tcp(IpKey::V4(3), now).unwrap();
+    others.sync_memory(rules.cap - body_len - rules.ip_cap, 0);
+    let second = shared.admit_tcp(IpKey::V4(2), now).unwrap();
+    assert!(!gate_passes(
+        full.ip_counters().unwrap().memory(),
+        0,
+        rules.ip_cap
+    ));
+    assert!(shared.try_acquire_router_job(None, body_len).is_none());
+    assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
+
+    let mut at_share = full.charge_waiting(24);
+    let before = shared.collect_counters();
+    assert!(!full.try_reserve_body(&mut at_share, STATIC_CHUNK_SIZE));
+    assert_eq!(
+        shared.collect_counters(),
+        before,
+        "the share of the IP refuses"
+    );
+    assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
+
+    let mut past_cap = second.charge_waiting(24);
+    let before = shared.collect_counters();
+    assert!(!second.try_reserve_body(&mut past_cap, body_len));
+    assert_eq!(shared.collect_counters(), before, "the cap refuses");
+    assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
+    drop(others);
+    assert!(
+        polls.iter_mut().all(has_woken),
+        "a release wakes the job waiters that the refused job stored"
+    );
+    drop((at_share, past_cap));
 }
 
 #[test]
@@ -1386,7 +1439,7 @@ fn fill_memory(harness: &Harness) -> MemoryGuard {
     shared.charge_waiting(None, shared.rules().cap)
 }
 
-/// Asks `request` on a connection made before the counter fills, since a full counter refuses new connections.
+/// Opens a connection, fills the counter and asks `request` on it.
 fn ask_at_full_memory(
     harness: &mut Harness,
     transport: Transport,
@@ -1420,8 +1473,8 @@ fn ask_at_full_memory(
     }
 }
 
-/// Sends `part` on a new stream of a connection made before the counter fills, and returns the guard that holds the
-/// counter full for as long as the row keeps it.
+/// Opens a connection, fills the counter and sends `part` on a new stream, and returns the guard that holds the counter
+/// full for as long as the row keeps it.
 fn send_at_full_memory(harness: &mut Harness, transport: Transport, part: &[u8]) -> MemoryGuard {
     match transport {
         Transport::Quic => {

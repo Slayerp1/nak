@@ -637,8 +637,7 @@ fn an_ip_at_its_share_of_router_jobs_waits_while_another_ip_passes() {
 }
 
 #[test]
-fn the_router_jobs_of_an_ip_follow_its_share_of_the_router_threads_and_the_largest_replies_its_memory_holds()
- {
+fn the_router_jobs_of_an_ip_follow_its_share_of_the_router_threads() {
     let rows = [
         IpJobCap {
             cores: 16,
@@ -650,7 +649,7 @@ fn the_router_jobs_of_an_ip_follow_its_share_of_the_router_threads_and_the_large
             cores: 64,
             memory_mib: 128,
             connections_per_ip: DEFAULT_MAX_CONNECTIONS_PER_IP,
-            jobs: 1,
+            jobs: 2,
         },
         IpJobCap {
             cores: 16,
@@ -668,7 +667,7 @@ fn the_router_jobs_of_an_ip_follow_its_share_of_the_router_threads_and_the_large
             cores: 16,
             memory_mib: 128,
             connections_per_ip: DEFAULT_MAX_CONNECTIONS,
-            jobs: 8,
+            jobs: 16,
         },
         IpJobCap {
             cores: 2,
@@ -692,6 +691,38 @@ fn the_router_jobs_of_an_ip_follow_its_share_of_the_router_threads_and_the_large
 }
 
 #[test]
+fn a_second_job_of_16_mib_waits_on_the_memory_of_its_ip_while_its_count_leaves_a_slot() {
+    let limits = ServerLimits {
+        max_memory_bytes: 128 << 20,
+        ..ServerLimits::default()
+    };
+    let router = Router::new().query("/q", |_| Ok(RouteReply::text("q")));
+    let sizing =
+        ServerSizing::calculate(&limits, 1, 2, 64, None, router.calculate_workers(64), 0).unwrap();
+    let shared = SharedLimits::new(limits, &sizing, NOW + 3600, NOW);
+    assert_eq!(count_ip_router_jobs(&shared), 2);
+    let peer = shared.admit_tcp(IpKey::V4(7), Instant::now()).unwrap();
+    let bound = MAX_SQE_RECV_LEN as usize;
+    let first = shared.try_acquire_router_job(peer.ip_counters(), bound);
+    assert!(
+        first.is_some(),
+        "the first job of an idle IP passes on its share"
+    );
+    assert!(
+        shared
+            .try_acquire_router_job(peer.ip_counters(), bound)
+            .is_none(),
+        "the second job waits on the memory of its IP while its count leaves a slot"
+    );
+    drop(first);
+    assert!(
+        shared
+            .try_acquire_router_job(peer.ip_counters(), bound)
+            .is_some()
+    );
+}
+
+#[test]
 fn an_ip_that_does_not_read_runs_its_cap_of_router_jobs_and_the_next_ones_wait_at_the_gate_until_it_reads()
  {
     let reply_len = MAX_SQE_RECV_LEN as usize;
@@ -703,7 +734,6 @@ fn an_ip_that_does_not_read_runs_its_cap_of_router_jobs_and_the_next_ones_wait_a
     let mut harness = Harness::with_router(limits, router);
     let ip_cap = harness.core.shared().rules().ip_cap;
     let cap = count_ip_router_jobs(harness.core.shared());
-    assert!(cap * reply_len <= ip_cap, "{cap} replies past {ip_cap} B");
     let query = build_request(WIRE_OP_QUERY, b"", b"/big", b"", 0);
     let mut clients: Vec<TcpClient> = (0..2)
         .map(|port| {

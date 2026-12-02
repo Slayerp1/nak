@@ -136,7 +136,6 @@ fn a_writer_answers_busy_while_the_gates_are_closed_and_sends_while_its_ip_holds
     );
     full.sync_memory(0, 0);
 
-    assert_eq!(writer.try_send_chunk(vec![3u8; QUEUE_SIZE / 2]), Ok(()));
     let upload = build_request(
         WIRE_OP_ACTION,
         b"",
@@ -147,6 +146,7 @@ fn a_writer_answers_busy_while_the_gates_are_closed_and_sends_while_its_ip_holds
     client.write(&upload, false);
     harness.pump_quic(&mut client);
     assert!(harness.core.shared().waiting_request_bytes() >= MAX_SQE_SEND_BYTES_PER_FRAME as usize);
+    assert_eq!(writer.try_send_chunk(vec![3u8; QUEUE_SIZE / 2]), Ok(()));
     let ip = harness.core.quic[&client.handle]
         .guard
         .ip_counters()

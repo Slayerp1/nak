@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use mio::Waker;
 
-use nak_abi::wire::{MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, MUX_MAX_STREAMS};
+use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, MUX_MAX_STREAMS};
 
 use crate::core::{GATE_COUNT, Gate};
 use crate::startup::{
@@ -32,7 +32,7 @@ pub(crate) const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const REJECTION_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_EXPIRY_POLL_SECS: u64 = 365 * SECS_PER_DAY;
-const REJECTION_COUNT: usize = 9;
+const REJECTION_COUNT: usize = 8;
 const BUSY_COUNT: usize = 2;
 const IP_SHARE_MULTIPLIER: usize = 8;
 const IP_SHARDS: usize = 64;
@@ -62,20 +62,18 @@ impl IpKey {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum RejectionReason {
-    MemoryCap = 0,
-    PerIpMemory = 1,
-    MaxConnections = 2,
-    PerIpConnections = 3,
-    PerIpHandshakes = 4,
-    HandshakeTimeout = 5,
-    HeaderTimeout = 6,
-    TlsOrAlpn = 7,
-    ProtocolError = 8,
+    PerIpMemory = 0,
+    MaxConnections = 1,
+    PerIpConnections = 2,
+    PerIpHandshakes = 3,
+    HandshakeTimeout = 4,
+    HeaderTimeout = 5,
+    TlsOrAlpn = 6,
+    ProtocolError = 7,
 }
 
 impl RejectionReason {
     const ALL: [Self; REJECTION_COUNT] = [
-        Self::MemoryCap,
         Self::PerIpMemory,
         Self::MaxConnections,
         Self::PerIpConnections,
@@ -88,7 +86,6 @@ impl RejectionReason {
 
     const fn label(self) -> &'static str {
         match self {
-            Self::MemoryCap => "memory_cap",
             Self::PerIpMemory => "per_ip_memory",
             Self::MaxConnections => "max_connections",
             Self::PerIpConnections => "per_ip_connections",
@@ -171,8 +168,8 @@ impl MemoryRules {
         used.saturating_add(len) <= self.cap
     }
 
-    fn fits_ip(&self, ip_used: usize) -> bool {
-        ip_used < self.ip_cap
+    fn fits_ip(&self, ip_used: usize, len: usize) -> bool {
+        ip_used.saturating_add(len) <= self.ip_cap
     }
 }
 
@@ -268,11 +265,9 @@ impl SharedLimits {
             MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_SIZE,
         );
         let ip_file_cap = calculate_share(sizing.max_open_files, share_num, share_den).max(1);
-        // @SECURITY A job reads the gates before its reply exists, so the jobs of one IP that run at once follow its
-        // share of the router threads and the count of the largest replies its memory share holds
-        let ip_router_job_cap = calculate_share(sizing.router_workers, share_num, share_den)
-            .min(rules.ip_cap / MAX_SQE_RECV_LEN as usize)
-            .max(1);
+        // @SECURITY The jobs of one IP that run at once follow its share of the router threads, and each reserves the
+        // bound of its route on the share of its IP, which holds the replies of the IP once that bound is learned
+        let ip_router_job_cap = calculate_share(sizing.router_workers, share_num, share_den).max(1);
         let ip_upstream_cap =
             calculate_share(sizing.max_upstream_sockets, share_num, share_den).max(1);
         let tracked_ips = limits
@@ -353,8 +348,8 @@ impl SharedLimits {
         self.memory_used.load(Ordering::Relaxed) >= self.limits.max_memory_bytes
     }
 
-    /// Reads the whole counter on the global and per-IP scopes, the rule of what comes before the gates (admissions and
-    /// TCP request credit). Arms cross-worker wakeup before re-reading so freeing threads wake the waiters.
+    /// Reads the whole counter on the global and per-IP scopes, the rule of the TCP request credit, which comes before
+    /// the gates. Arms cross-worker wakeup before re-reading so freeing threads wake the waiters.
     pub(crate) fn should_pause_for_memory(&self, ip_counters: Option<&Arc<IpCounters>>) -> bool {
         let is_ip_over =
             ip_counters.is_some_and(|ip| ip.memory.load(Ordering::Relaxed) >= self.rules.ip_cap);
@@ -520,28 +515,41 @@ impl SharedLimits {
         }
     }
 
-    /// Adds a request body of `len` bytes to `guard` when it fits, as waiting bytes. `waiting` rises before
-    /// `memory_used`, and a refusal takes back what it added in the reverse order.
+    /// Adds a request body of `len` bytes to `guard` when it fits, as waiting bytes. A pre-check that only reads comes
+    /// first, so a refused body does not move a counter. The counters of the IP move before those of the server, `waiting`
+    /// before the memory on each scope, and a compare and swap that loses takes back what it added in the reverse order.
     pub(crate) fn try_reserve_body(&self, guard: &mut MemoryGuard, len: usize) -> bool {
         let ip_counters = guard.ip_counters.as_ref();
         let rules = self.rules;
-        if !try_add_within(&self.waiting_request_bytes, len, |waiting| {
-            rules.fits_waiting(waiting, len)
-        }) {
+        let fits = ip_counters
+            .is_none_or(|ip| rules.fits_ip(ip.memory.load(Ordering::Relaxed), len))
+            && rules.fits_waiting(self.waiting_request_bytes.load(Ordering::Relaxed), len)
+            && rules.fits_global(self.memory_used.load(Ordering::Relaxed), len);
+        if !fits {
             return false;
         }
         if let Some(ip) = ip_counters {
             ip.waiting.fetch_add(len, Ordering::SeqCst);
+            if !try_add_within(&ip.memory, len, |ip_used| rules.fits_ip(ip_used, len)) {
+                ip.waiting.fetch_sub(len, Ordering::SeqCst);
+                return false;
+            }
         }
-        if !try_add_within(&self.memory_used, len, |used| rules.fits_global(used, len)) {
-            self.remove_waiting(len, ip_counters);
+        let take_back_ip = || {
+            if let Some(ip) = ip_counters {
+                self.release_scope_memory(0, len, ip_counters);
+                ip.waiting.fetch_sub(len, Ordering::SeqCst);
+            }
+        };
+        if !try_add_within(&self.waiting_request_bytes, len, |waiting| {
+            rules.fits_waiting(waiting, len)
+        }) {
+            take_back_ip();
             return false;
         }
-        if let Some(ip) = ip_counters
-            && !try_add_within(&ip.memory, len, |ip_used| rules.fits_ip(ip_used))
-        {
-            self.release_memory(len, None);
-            self.remove_waiting(len, ip_counters);
+        if !try_add_within(&self.memory_used, len, |used| rules.fits_global(used, len)) {
+            self.remove_waiting(len, None);
+            take_back_ip();
             return false;
         }
         guard.bytes += len;
@@ -635,9 +643,6 @@ impl SharedLimits {
                 QuicDecision::Ignore(reason)
             }
         };
-        if self.is_over_memory_cap() {
-            return reject(RejectionReason::MemoryCap);
-        }
         if self.active_connections.load(Ordering::Relaxed) >= self.limits.max_connections {
             return reject(RejectionReason::MaxConnections);
         }
@@ -672,9 +677,6 @@ impl SharedLimits {
         ip_key: IpKey,
         now: Instant,
     ) -> Result<PeerGuard, RejectionReason> {
-        if self.is_over_memory_cap() {
-            return Err(RejectionReason::MemoryCap);
-        }
         if self.active_connections.load(Ordering::Relaxed) >= self.limits.max_connections {
             return Err(RejectionReason::MaxConnections);
         }
@@ -1683,8 +1685,7 @@ fn sweep_expired_ips(table: &mut HashMap<IpKey, IpEntry>, now: Instant) {
 #[cfg(test)]
 impl MemoryRules {
     /// The fit of a body of `len` bytes as `try_reserve_body` applies it one counter at a time, exact on the global
-    /// cap and admitted on the IP share while the IP sits under it, inside the bound of waiting bytes. A body of `0`
-    /// bytes skips the rule and waits at its gate.
+    /// cap, on the IP share and on the bound of waiting bytes. A body of `0` bytes skips the rule and waits at its gate.
     pub(crate) fn body_fits(
         &self,
         used: usize,
@@ -1695,7 +1696,7 @@ impl MemoryRules {
         len == 0
             || (self.fits_waiting(waiting, len)
                 && self.fits_global(used, len)
-                && self.fits_ip(ip_used))
+                && self.fits_ip(ip_used, len))
     }
 }
 

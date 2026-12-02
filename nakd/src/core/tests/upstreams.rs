@@ -846,7 +846,7 @@ fn a_stream_whose_share_fills_while_its_body_uploads_answers_busy_at_its_start()
         let (sent, last) = request.split_at(request.len() - 1);
         let key = client.send_unfinished(&mut harness, sent);
         let held = hold_sockets(&shared, cap - cap / 8);
-        client.send_rest(&mut harness, key, last);
+        client.send_rest(&mut harness, key, last, true);
         assert_eq!(
             client.read(&mut harness, key),
             Seen::Done(build_gateway_error(TRANSPORT_ERR_BUSY)),
@@ -867,9 +867,8 @@ fn a_stream_parked_at_a_closed_gate_answers_busy_from_its_step_once_the_share_fi
         let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
         let shared = harness.core.shared().clone();
         let mut client = Client::connect(&mut harness, transport);
-        let filler = close_gate_behind(&harness);
         let request = build_upload(WIRE_OP_STREAM, b"/chat", &vec![1u8; GATE_BODY]);
-        let key = client.send(&mut harness, &request);
+        let (key, filler) = send_behind_closed_gate(&mut harness, &mut client, &request, true);
         assert!(
             harness.core.jobs.upstreams.conns.is_empty(),
             "{transport:?}"
@@ -900,8 +899,7 @@ fn a_request_at_the_socket_gate_answers_timeout_at_sixty_seconds_and_a_reset_can
         let shared = harness.core.shared().clone();
         let mut client = Client::connect(&mut harness, transport);
         let request = build_upload(WIRE_OP_ACTION, b"/pay", &vec![2u8; GATE_BODY]);
-        let filler = close_gate_behind(&harness);
-        let key = client.send(&mut harness, &request);
+        let (key, filler) = send_behind_closed_gate(&mut harness, &mut client, &request, true);
         assert!(shared.waiting_request_bytes() >= GATE_BODY, "{transport:?}");
         assert!(
             harness.core.jobs.upstreams.conns.is_empty(),
@@ -925,8 +923,9 @@ fn a_request_at_the_socket_gate_answers_timeout_at_sixty_seconds_and_a_reset_can
             ["returned Timeout for 1 request (upstream_socket_gate)"],
             "{transport:?}"
         );
+        drop(filler);
 
-        let key = client.send_unfinished(&mut harness, &request);
+        let (key, filler) = send_behind_closed_gate(&mut harness, &mut client, &request, false);
         assert!(shared.waiting_request_bytes() >= GATE_BODY, "{transport:?}");
         match (&mut client.link, key) {
             (Link::Quic(quic), Key::Quic(stream)) => {
@@ -1007,16 +1006,31 @@ fn a_freed_socket_slot_wakes_both_workers_and_a_full_stream_share_arms_no_wake()
 #[test]
 fn four_uploads_of_16_mib_from_one_ip_read_their_heads_while_the_gates_are_closed_and_free_their_bodies()
  {
-    let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
+    let limits = ServerLimits {
+        max_memory_bytes: 8 * (4 * BODY_16_MIB + (1 << 20)),
+        ..ServerLimits::default()
+    };
+    let mut harness = Harness::with_upstreams(limits, &[UPSTREAM]);
     let body = vec![6u8; BODY_16_MIB];
     let request = build_upload(WIRE_OP_ACTION, b"/upload", &body);
     let mut client = Client::connect(&mut harness, Transport::Tcp);
     let head_len = request.len() - body.len();
+    let ip_cap = harness.core.shared().rules().ip_cap;
+    assert!(
+        (4 * (BODY_16_MIB + head_len)..=4 * BODY_16_MIB + BODY_16_MIB / 2).contains(&ip_cap),
+        "the share of the IP holds four bodies with their heads and less than half a body more"
+    );
     let keys: Vec<Key> = (0..4)
         .map(|_| client.send_open(&mut harness, &request[..head_len]))
         .collect();
+    let mut filler = harness
+        .core
+        .shared()
+        .admit_tcp(IpKey::from_ip(CLIENT.ip()), harness.now)
+        .unwrap();
+    filler.sync_memory(BODY_16_MIB / 2, 0);
     for &key in &keys {
-        client.send_rest(&mut harness, key, &body);
+        client.send_rest(&mut harness, key, &body, true);
     }
     let mut dialed = Vec::new();
     while let Some(id) = harness.poll_ready_id() {
@@ -2074,9 +2088,8 @@ fn a_stop_at_the_socket_gate_frees_the_request_and_its_deadline_does_not_fire_la
         let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
         let shared = harness.core.shared().clone();
         let mut client = Client::connect(&mut harness, transport);
-        let filler = close_gate_behind(&harness);
         let request = build_upload(WIRE_OP_ACTION, b"/pay", &vec![2u8; GATE_BODY]);
-        let key = client.send_unfinished(&mut harness, &request);
+        let (key, filler) = send_behind_closed_gate(&mut harness, &mut client, &request, false);
         assert!(shared.waiting_request_bytes() >= GATE_BODY, "{transport:?}");
         client.stop(&mut harness, key, ERR_VIEW_CLOSED);
         assert_eq!(shared.waiting_request_bytes(), 0, "{transport:?}");
@@ -2440,16 +2453,16 @@ impl Client {
         }
     }
 
-    pub(super) fn send_rest(&mut self, harness: &mut Harness, key: Key, rest: &[u8]) {
+    pub(super) fn send_rest(&mut self, harness: &mut Harness, key: Key, rest: &[u8], fin: bool) {
         match (&mut self.link, key) {
             (Link::Quic(client), Key::Quic(stream)) => {
-                harness.write_quic(client, stream, rest, true);
+                harness.write_quic(client, stream, rest, fin);
             }
             (Link::Tcp(client, events), Key::Tcp(stream)) => {
                 client
                     .link
                     .mux_mut()
-                    .send_data(stream, Bytes::copy_from_slice(rest), true);
+                    .send_data(stream, Bytes::copy_from_slice(rest), fin);
                 events.extend(harness.pump_tcp(client));
             }
             _ => unreachable!("a key of the other transport"),
@@ -2796,15 +2809,24 @@ fn read_quic_stream(client: &mut QuicClient, stream: StreamId, seen: &mut Seen) 
     }
 }
 
-/// Holds the share of the IP of `CLIENT` short of half of `GATE_BODY`, so a request of the client reads its head and
-/// its body, and the body that it reserved closes the gate of its IP.
-fn close_gate_behind(harness: &Harness) -> PeerGuard {
+/// Sends `request` short of its last byte, so its head reserves its body, then holds the whole share of the IP of
+/// `CLIENT` and sends that byte, so the body meets the closed gate of its IP. A `fin` of `false` leaves the request
+/// half open.
+fn send_behind_closed_gate(
+    harness: &mut Harness,
+    client: &mut Client,
+    request: &[u8],
+    fin: bool,
+) -> (Key, PeerGuard) {
+    let (sent, last) = request.split_at(request.len() - 1);
+    let key = client.send_unfinished(harness, sent);
     let shared = harness.core.shared();
     let mut filler = shared
         .admit_tcp(IpKey::from_ip(CLIENT.ip()), harness.now)
         .unwrap();
-    filler.sync_memory(shared.rules().ip_cap - GATE_BODY / 2, 0);
-    filler
+    filler.sync_memory(shared.rules().ip_cap, 0);
+    client.send_rest(harness, key, last, fin);
+    (key, filler)
 }
 
 /// A symlink under Unix and a junction under Windows, which needs no privilege.

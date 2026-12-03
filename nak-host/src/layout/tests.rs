@@ -52,6 +52,9 @@ const FIELD: u64 = id("field");
 const OTHER_FIELD: u64 = id("other_field");
 const CARD: u64 = id("card");
 const CARD_BUTTON: u64 = id("card_button");
+const MENU_BUTTON: u64 = id("menu_button");
+const MENU_PANEL: u64 = id("menu_panel");
+const MENU_ITEM: u64 = id("menu_item");
 const ROW: u64 = id("row");
 const OTHER_ROW: u64 = id("other_row");
 const PRESS_ONLY: u64 = id("press_only");
@@ -8098,6 +8101,31 @@ fn the_hover_ids_are_the_id_under_the_pointer_and_its_nearest_five_ancestors_wit
         [ids[1], ids[0], 0, 0, 0, 0]
     );
     assert_eq!(solver.find_hover_ids(-1, -1), [0; FRAME_HOVER_IDS]);
+}
+
+// Catches a hover walk that climbs from a top layer to the element it opened from, so the button of an open menu takes
+// the hover id of an item and the hover and pressed paint of the item under the pointer
+#[test]
+fn an_item_of_an_open_menu_hovers_the_item_and_the_menu_and_leaves_the_button_at_rest() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().col().pad(8), |ui| {
+        let button = ui.style_button(MENU_BUTTON, Variant::Secondary);
+        ui.text(button, "Menu");
+        ui.dropdown(MENU_PANEL, |ui| ui.menu_item(MENU_ITEM, "Item"));
+    });
+    let rest = solve_painted(&mut solver, NO_POINTER, 0);
+    let button_rect = solver.get_node_rect(find_element(&solver, MENU_BUTTON));
+    let [mouse_x, mouse_y] = calculate_center(&solver, find_element(&solver, MENU_ITEM));
+    assert_eq!(solver.hit_test(mouse_x, mouse_y), MENU_ITEM);
+    assert_eq!(
+        solver.find_hover_ids(mouse_x, mouse_y),
+        [MENU_ITEM, MENU_PANEL, 0, 0, 0, 0]
+    );
+    for pressed_id in [0, MENU_ITEM] {
+        let prims = solve_painted(&mut solver, [mouse_x, mouse_y], pressed_id);
+        assert_eq!(find_box(&prims, button_rect), find_box(&rest, button_rect));
+    }
 }
 
 // Catches an is_hovered that reads only the id under the pointer, answers for the id 0, or leaves the wake unasked, and a frame of the Host that hands its hot id to no hover id.

@@ -2291,6 +2291,8 @@ impl LayoutSolver {
     }
 
     /// The id under the pointer and then the ids of its ancestors that have one, nearest first, with 0 in the slots left. The walk ends at a disabled control, so one under the pointer gives all zeros, and one above the pointer leaves itself and the ancestors past it out.
+    /// It also ends at a top layer after taking its id, as `find_cursor_at` does, so the anchor a menu opened from is not
+    /// hovered while the pointer is on the menu.
     pub fn find_hover_ids(&self, mouse_x: i32, mouse_y: i32) -> [u64; FRAME_HOVER_IDS] {
         let mut hover_ids = [0; FRAME_HOVER_IDS];
         let Some(mut index) = self.find_hot_index(mouse_x, mouse_y) else {
@@ -2306,7 +2308,7 @@ impl LayoutSolver {
                 hover_ids[count] = elem.id;
                 count += 1;
             }
-            if index == 0 || count == FRAME_HOVER_IDS {
+            if index == 0 || count == FRAME_HOVER_IDS || is_top_layer(elem.layout_flags) {
                 return hover_ids;
             }
             index = elem.parent_idx as usize;
@@ -5831,6 +5833,7 @@ impl LayoutSolver {
     }
 
     // @INVARIANT The walk climbs to lower indices, so the chain falls and the paint finds an owner on it by a binary search
+    // It ends at a top layer as `find_hover_ids` does, so the paint of the Host and `ui.is_hovered` of a guest agree
     fn collect_hover_chain(&mut self, hot_index: usize) {
         self.hover_chain.clear();
         let mut index = hot_index;
@@ -5842,7 +5845,7 @@ impl LayoutSolver {
             if elem.id != 0 {
                 self.hover_chain.push(index as u32);
             }
-            if index == 0 {
+            if index == 0 || is_top_layer(elem.layout_flags) {
                 return;
             }
             index = elem.parent_idx as usize;

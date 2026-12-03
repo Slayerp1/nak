@@ -145,7 +145,8 @@ pub struct FrameContext {
     pub heap_size          : u32,
     /// Hovered element id followed by its identified ancestors (nearest first), padded with `0`. The walk stops at
     /// `DISABLED_ID`, so hovering a disabled element leaves this array zeroed, and a disabled ancestor stops propagation
-    /// past itself. Deeper trees truncate the outermost ancestors.
+    /// past itself. The walk also stops at a top layer after taking its id, so the element a menu or a popover opened
+    /// from is absent while the pointer is on the layer. Deeper trees truncate the outermost ancestors.
     pub hover_ids          : [u64; FRAME_HOVER_IDS],
     /// The guest address of the route of the View in the input region, after the `WatchEntry` array. The route is the
     /// UTF-8 path of the app after its slug, with its `?query` and `#fragment`, and starts with `/`.

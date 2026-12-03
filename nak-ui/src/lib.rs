@@ -1321,6 +1321,8 @@ impl<S: ElementSink> Ui<S> {
     /// costs no `render()`.
     /// The Host sends the id under the pointer and the ids of up to `FRAME_HOVER_IDS - 1`
     /// ancestors, so an element with more ids between it and the pointer reads false.
+    /// The ids end at a top layer, so the button a menu opened from reads false while the
+    /// pointer is on the menu, and a guest that keeps a menu open on hover checks both ids.
     #[inline]
     pub fn is_hovered(&mut self, id: u64) -> bool {
         self.hover_wake_requested = true;

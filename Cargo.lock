@@ -896,6 +896,7 @@ dependencies = [
  "rustls-pki-types",
  "sha2",
  "skrifa",
+ "socket2",
  "windows-sys 0.61.2",
  "winit",
  "x11rb",

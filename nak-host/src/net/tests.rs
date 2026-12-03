@@ -8,6 +8,7 @@ use std::thread;
 use std::{env, fs};
 
 use rustls::{ServerConnection, StreamOwned};
+use socket2::{Domain, Protocol, Socket, Type};
 
 use nak_abi::delegation::DelegationSan;
 use nak_abi::nak_file::{NakHeader, SYM_TAG_PREFIX, SYM_TAG_SIZE};
@@ -288,11 +289,13 @@ fn a_tcp_server_that_does_not_select_nak_1_is_refused() {
     assert!(matches!(payload, LoadPayload::Image(Err(ref error)) if *error == refused));
 }
 
+// Catches a load of a closed port that does not end in the refusal of the OS, and a check of that text in English only
 #[test]
 fn a_port_without_a_server_fails_the_load_with_the_refusal_of_its_tcp_connect() {
-    let (silent_udp, listener) = bind_silent_port();
-    let port = listener.local_addr().unwrap().port();
-    drop((silent_udp, listener));
+    let (silent_udp, refusing_tcp) = bind_refusing_port();
+    let port = silent_udp.local_addr().unwrap().port();
+    let refusal = TcpStream::connect(("127.0.0.1", port)).unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::ConnectionRefused);
     let (net, loads) = connect_client(Transports::BOTH);
     net.load(
         &RemoteAddress::parse(&format_link_at(port, "/", None)).unwrap(),
@@ -303,7 +306,8 @@ fn a_port_without_a_server_fails_the_load_with_the_refusal_of_its_tcp_connect() 
     let LoadPayload::Image(Err(LoadError::Connect(reason))) = payload else {
         panic!("the load of a closed port fails to connect");
     };
-    assert!(reason.contains("refused"), "{reason}");
+    assert_eq!(reason, refusal.to_string());
+    drop((silent_udp, refusing_tcp));
 }
 
 #[test]
@@ -373,9 +377,22 @@ fn every_corpus_input_passes_the_fuzz_targets_of_nak_host() {
     ]);
 }
 
+fn bind_silent_port() -> (UdpSocket, TcpListener) {
+    bind_port_pair(|port| TcpListener::bind(("127.0.0.1", port)))
+}
+
+// A TCP socket bound without listen refuses a connect, and its port stays out of every other bind until the test drops it
+fn bind_refusing_port() -> (UdpSocket, Socket) {
+    bind_port_pair(|port| {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        socket.bind(&SocketAddr::from(([127, 0, 0, 1], port)).into())?;
+        Ok(socket)
+    })
+}
+
 // A bind to port 0 takes the next free UDP port, so a block that Windows reserves for TCP holds every pick in a row. Each
 // call takes the next candidate, so a port that one test closes stays closed while the tests beside it bind theirs.
-fn bind_silent_port() -> (UdpSocket, TcpListener) {
+fn bind_port_pair<T>(bind_tcp: impl Fn(u16) -> io::Result<T>) -> (UdpSocket, T) {
     let stride = (u16::MAX - DYNAMIC_PORT_START) / SILENT_PORT_CANDIDATES;
     for _ in 0..SILENT_PORT_CANDIDATES {
         let index = NEXT_SILENT_PORT.fetch_add(1, Ordering::Relaxed) % SILENT_PORT_CANDIDATES;
@@ -383,8 +400,8 @@ fn bind_silent_port() -> (UdpSocket, TcpListener) {
         let Ok(udp) = UdpSocket::bind(("127.0.0.1", port)) else {
             continue;
         };
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
-            return (udp, listener);
+        if let Ok(tcp) = bind_tcp(port) {
+            return (udp, tcp);
         }
     }
     panic!("a free port on both UDP and TCP");

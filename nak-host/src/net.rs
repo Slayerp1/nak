@@ -16,7 +16,7 @@ use job::JobKind;
 use nak_abi::nak_file::MAX_IMAGE_SIZE;
 use net_loop::{Command, NetLoop};
 
-pub use address::{RemoteAddress, is_nak_address};
+pub use address::{RemoteAddress, format_host_with_port, is_nak_address, is_public_server_name};
 
 mod address;
 mod connection;

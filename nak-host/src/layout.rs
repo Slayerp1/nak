@@ -84,6 +84,7 @@ pub(crate) const MASK_CHAR: char = '\u{2022}';
 pub(crate) const FONT_FACE_BITS: u16 = FONT_BOLD | FONT_ITALIC | FONT_MONO;
 const FONT_DECORATION_BITS: u16 = FONT_UNDERLINE | FONT_STRIKETHROUGH;
 const ELLIPSIS: &str = "\u{2026}";
+const MIN_CHARS_BEFORE_ELLIPSIS: usize = 3;
 const LINEAR_SENT_WATCHES: usize = 32;
 const BASELINE_CROSS: u32 = ALIGN_BASELINE << CROSS_ALIGN_SHIFT;
 // The bits of `layout_flags` this Host does not lay out yet, and the bits of the Host
@@ -5881,6 +5882,7 @@ impl LayoutSolver {
                     return ControlFlow::Continue(());
                 }
 
+                let full_len = line_str.len();
                 let (line_str, ellipsis) = if cuts {
                     let line_end = byte_offset + line_str.len();
                     let is_last = line_idx == max_lines
@@ -5890,7 +5892,13 @@ impl LayoutSolver {
                 } else {
                     (line_str, None)
                 };
-                let drawn_w = ellipsis.map_or(line_w_px, |ellipsis| ellipsis.end_x);
+                let drawn_w = match ellipsis {
+                    Some(ellipsis) => ellipsis.end_x,
+                    None if line_str.len() < full_len => {
+                        i64::from(measure_unwrapped_text(size, line_str, true).w)
+                    }
+                    None => line_w_px,
+                };
                 let start_x = if halves_h != 0 {
                     text_origin_x + (((inner_w - drawn_w).max(0) * halves_h) >> 1)
                 } else {
@@ -6092,6 +6100,8 @@ fn cut_line<'a>(
     let mut pen_26_6 = 0i64;
     let mut end = 0;
     let mut end_pen_26_6 = 0;
+    let mut fitting_end = 0;
+    let mut chars_before_ellipsis = 0;
     let mut overflows = false;
     for (index, ch) in line.char_indices() {
         pen_26_6 += i64::from(size.measure_advance_26_6(ch));
@@ -6099,13 +6109,22 @@ fn cut_line<'a>(
             overflows = true;
             break;
         }
+        if !ch.is_whitespace() {
+            fitting_end = index + ch.len_utf8();
+        }
         if pen_26_6 <= room_26_6 && !ch.is_whitespace() {
             end = index + ch.len_utf8();
             end_pen_26_6 = pen_26_6;
+            chars_before_ellipsis += 1;
         }
     }
     if !overflows && !is_last {
         return (line, None);
+    }
+    // A box too narrow for three characters and the ellipsis keeps the whole characters it holds, so a narrow tab shows
+    // letters
+    if chars_before_ellipsis < MIN_CHARS_BEFORE_ELLIPSIS && !line.trim().is_empty() {
+        return (&line[..fitting_end], None);
     }
     let ellipsis = LineEllipsis {
         x: (end_pen_26_6 + 63) >> 6,

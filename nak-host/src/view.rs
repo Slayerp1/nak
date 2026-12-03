@@ -28,7 +28,7 @@ use crate::net::{
 };
 use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{ABOUT_SCHEME, HostPage, build_pin_failure_page, build_status_page};
-use crate::pins::{KeyStatus, PinStore};
+use crate::pins::{KeyStatus, PinStore, read_genesis_key};
 use crate::renderer::{ImageKey, ImageSource, ImageTable};
 use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
 use crate::scale::resolve_scale_permille;
@@ -239,6 +239,7 @@ impl View {
         remote_load: Option<RemoteLoad>,
         key_status: KeyStatus,
     ) -> Self {
+        let genesis = read_genesis_key(&read_header(&image));
         Self::from_source(ViewSource::Guest(Guest {
             uses_jit: instance.uses_jit(),
             has_native_code: instance.has_native_code(),
@@ -256,6 +257,7 @@ impl View {
             remote_load,
             broken_images: 0,
             key_status,
+            genesis,
         }))
     }
 
@@ -2222,6 +2224,7 @@ pub struct Guest {
     has_native_code : bool,
     broken_images   : usize,
     key_status      : KeyStatus,
+    genesis         : [u8; 32],
 }
 
 impl Guest {
@@ -2266,12 +2269,12 @@ impl Guest {
             KeyStatus::Verified => Some(Cow::Borrowed(VERIFIED_STATUS)),
             KeyStatus::Pinned => Some(Cow::Borrowed(PINNED_STATUS)),
             KeyStatus::Unsaved | KeyStatus::FirstVisit => {
-                let pubkey = self.read_header().pubkey;
+                let genesis = &self.genesis;
                 Some(Cow::Owned(format!(
                     "Key {:02x}{:02x}..{:02x}",
-                    pubkey[0],
-                    pubkey[1],
-                    pubkey[pubkey.len() - 1]
+                    genesis[0],
+                    genesis[1],
+                    genesis[genesis.len() - 1]
                 )))
             }
         }
@@ -2279,6 +2282,17 @@ impl Guest {
 
     pub fn key_status(&self) -> KeyStatus {
         self.key_status
+    }
+
+    pub fn genesis_key(&self) -> &[u8; 32] {
+        &self.genesis
+    }
+
+    pub fn remote(&self) -> Option<&RemoteAddress> {
+        match &self.address {
+            GuestAddress::File(_) => None,
+            GuestAddress::Remote(remote) => Some(remote),
+        }
     }
 
     pub fn tx_bytes(&self) -> Option<usize> {
@@ -2307,10 +2321,6 @@ impl Guest {
             (GuestAddress::Remote(remote), Some(_)) => remote.format_host(),
             (GuestAddress::Remote(remote), None) => remote.format_title(),
         }
-    }
-
-    pub fn is_remote(&self) -> bool {
-        matches!(self.address, GuestAddress::Remote(_))
     }
 
     pub fn uses_jit(&self) -> bool {

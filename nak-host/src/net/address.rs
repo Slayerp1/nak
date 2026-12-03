@@ -117,7 +117,7 @@ impl RemoteAddress {
 
     pub fn has_public_host(&self) -> bool {
         match &self.host {
-            Host::Name(name) => name != LOCALHOST,
+            Host::Name(name) => is_public_server_name(name),
             Host::Ip(ip) => is_globally_reachable(*ip),
         }
     }
@@ -151,6 +151,10 @@ impl RemoteAddress {
         }
     }
 
+    pub fn format_host_with_port(&self) -> String {
+        format_host_with_port(&self.host.format_server_name(), self.port)
+    }
+
     fn write_location(&self, out: &mut impl fmt::Write) -> fmt::Result {
         write!(out, "{NAK_SCHEME}{}", self.host)?;
         if self.port != DEFAULT_PORT {
@@ -178,6 +182,27 @@ impl fmt::Display for RemoteAddress {
 
 pub fn is_nak_address(text: &str) -> bool {
     strip_scheme(text).is_some()
+}
+
+pub fn format_host_with_port(server_name: &str, port: u16) -> String {
+    let host = if server_name.contains(':') {
+        Cow::Owned(format!("[{server_name}]"))
+    } else {
+        Cow::Borrowed(server_name)
+    };
+    if port == DEFAULT_PORT {
+        host.into_owned()
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Whether the key of a host of this server name is saved and checked on a load.
+pub fn is_public_server_name(server_name: &str) -> bool {
+    match server_name.parse::<IpAddr>() {
+        Ok(ip) => is_globally_reachable(ip),
+        Err(_) => server_name != LOCALHOST,
+    }
 }
 
 /// Filters and orders resolved IPs for `host` (IPv4 before IPv6), enforcing loopback or global reachability rules.

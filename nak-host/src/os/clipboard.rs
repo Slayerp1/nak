@@ -1,7 +1,19 @@
 //! Host operating system boundary for the clipboard.
 //! Wraps the native clipboard on Windows and the X11 CLIPBOARD selection on Linux, which a separate thread serves to other programs.
+//! A test build keeps a written text in its thread and does not reach the clipboard of the system.
 
-pub use os::{read_clipboard, write_clipboard};
+pub use os::read_clipboard;
+#[cfg(test)]
+pub use test_clipboard::take_copied_text;
+
+pub fn write_clipboard(text: &str) {
+    if cfg!(test) {
+        #[cfg(test)]
+        test_clipboard::write_clipboard(text);
+    } else {
+        os::write_clipboard(text);
+    }
+}
 
 #[cfg(windows)]
 mod os {
@@ -284,5 +296,22 @@ mod os {
             return None;
         }
         String::from_utf8(reply.value).ok()
+    }
+}
+
+#[cfg(test)]
+mod test_clipboard {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static COPIED_TEXT: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    pub fn write_clipboard(text: &str) {
+        COPIED_TEXT.set(Some(text.to_owned()));
+    }
+
+    pub fn take_copied_text() -> Option<String> {
+        COPIED_TEXT.take()
     }
 }

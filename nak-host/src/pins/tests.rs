@@ -9,6 +9,7 @@ const LATER_SECS: u64 = PINNED_SECS + 5 * SECS_PER_DAY;
 pub(crate) const KEY_A: [u8; 32] = [0xa1; 32];
 const KEY_B: [u8; 32] = [0xb2; 32];
 const APP_ID: [u8; 16] = [0x07; 16];
+const OTHER_APP_ID: [u8; 16] = [0x08; 16];
 const EXTRA: [u8; 5] = [1, 2, 3, 4, 5];
 const UNKNOWN_KIND: u16 = 9;
 const UNKNOWN_PAYLOAD_LEN: usize = u16::MAX as usize;
@@ -449,6 +450,72 @@ fn a_valid_file_put_back_over_a_damaged_one_reads_again() {
         let saved = store.check_load(&remote).unwrap();
         assert_eq!(saved.map(|pin| pin.genesis), Some(KEY_A));
     }
+}
+
+// Catches a popover that names its own host or a local host of the file, counts its own app, drops the port or the
+// brackets of a host, or reads a damaged store as a key without other hosts
+#[test]
+fn the_same_key_names_the_other_hosts_with_their_ports_and_counts_the_other_apps() {
+    let mut store = build_memory_pins();
+    let first = parse_remote(PUBLIC_ADDRESS);
+    let second = parse_remote("nak://nak-labs.org/app");
+    record(&mut store, &first, KEY_A, 1);
+    assert_eq!(store.find_same_key(&KEY_A, Some(&first), &APP_ID), None);
+    record(&mut store, &second, KEY_A, 1);
+    let other_app = NakHeader {
+        pubkey: KEY_A,
+        app_id: OTHER_APP_ID,
+        app_version: 1,
+        ..bytemuck::Zeroable::zeroed()
+    };
+    store
+        .record_load(&second, bytemuck::bytes_of(&other_app))
+        .unwrap();
+    let expected = SameKey {
+        first_host: Some("nak-labs.org".to_owned()),
+        more_hosts: 0,
+        other_apps: 1,
+    };
+    assert_eq!(
+        store.find_same_key(&KEY_A, Some(&first), &APP_ID),
+        Some(expected)
+    );
+    let named = parse_remote("nak://example.org:9000/app");
+    let literal = parse_remote("nak://[2606:4700::1]:9000/app");
+    record(&mut store, &named, KEY_B, 1);
+    record(&mut store, &literal, KEY_B, 1);
+    let find_first_host = |store: &mut PinStore, own: &RemoteAddress| {
+        let same_key = store.find_same_key(&KEY_B, Some(own), &APP_ID).unwrap();
+        same_key.first_host.unwrap()
+    };
+    assert_eq!(find_first_host(&mut store, &named), "[2606:4700::1]:9000");
+    assert_eq!(find_first_host(&mut store, &literal), "example.org:9000");
+    let local_dir = TempDir::create("pins-same-key-local");
+    let file = encode_file(&[
+        (KIND_HOST_PIN, build_host_pin("example.org", 443, KEY_A)),
+        (KIND_HOST_PIN, build_host_pin("nak-labs.org", 443, KEY_A)),
+        (KIND_HOST_PIN, build_host_pin("localhost", 443, KEY_A)),
+        (KIND_HOST_PIN, build_host_pin("192.168.1.5", 443, KEY_A)),
+    ]);
+    fs::write(local_dir.path.join(PINS_FILE_NAME), file).unwrap();
+    let mut local = open_store(&local_dir);
+    let expected = SameKey {
+        first_host: Some("nak-labs.org".to_owned()),
+        more_hosts: 0,
+        other_apps: 0,
+    };
+    assert_eq!(
+        local.find_same_key(&KEY_A, Some(&first), &APP_ID),
+        Some(expected)
+    );
+    let dir = TempDir::create("pins-same-key-damaged");
+    let mut saved = open_store(&dir);
+    record(&mut saved, &first, KEY_A, 1);
+    record(&mut saved, &second, KEY_A, 1);
+    saved.wait_for_writes();
+    assert!(saved.find_same_key(&KEY_A, Some(&first), &APP_ID).is_some());
+    fs::write(dir.path.join(PINS_FILE_NAME), b"damaged").unwrap();
+    assert_eq!(saved.find_same_key(&KEY_A, Some(&first), &APP_ID), None);
 }
 
 // Catches a machine without a data folder that starts a thread or loses the pins of the run

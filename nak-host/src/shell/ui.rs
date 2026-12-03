@@ -4,9 +4,11 @@ use std::borrow::Cow;
 
 use super::shortcuts::{ShellAction, find_shortcut_label};
 use super::tab::{MAX_VIEWS, Tab};
-use super::{BAR_HEIGHT, BODY_PADDING, is_bar_always_shown};
+use super::{BAR_HEIGHT, BODY_PADDING, ShellPopover, is_bar_always_shown};
 use crate::glyphs::TextMetrics;
 use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
+use crate::pages::{pick_key_colors, write_key, write_key_dots};
+use crate::pins::{KeyStatus, SameKey};
 use crate::scale::{
     to_device_font_size, to_device_px, to_device_size, to_logical_offset, to_logical_size,
 };
@@ -14,8 +16,8 @@ use crate::view::{BarReveal, Guest, View};
 use nak_abi::element::{DISABLED_ID, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK};
 use nak_abi::icon;
 use nak_ui::{
-    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ICON_FONT_SIZE, Style, TAB_MIN_WIDTH, Theme,
-    Tone, Ui, Variant, icon_text, id, item_id,
+    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ButtonState, CLOSABLE_TAB_MIN_WIDTH,
+    ICON_FONT_SIZE, INACTIVE_TAB_MIN_WIDTH, Style, Tone, Ui, Variant, icon_text, id, item_id,
 };
 
 pub(super) const BAR_PADDING_X: u16 = 4;
@@ -27,6 +29,9 @@ pub(super) const BAR_RELOAD_ID_NAME: &str = "bar_reload";
 pub(super) const VIEW_CLOSE_ID_NAME: &str = "view_close";
 pub(super) const RESUME_ID_NAME: &str = "resume";
 pub(super) const ZOOM_RESET_ID_NAME: &str = "zoom_reset";
+pub(super) const KEY_ID_NAME: &str = "key";
+pub(super) const COPY_KEY: u64 = id("copy_key");
+pub(super) const KEY_PANEL: u64 = id("key_panel");
 pub(super) const MENU: u64 = id("menu");
 pub(super) const OPEN_LICENSES: u64 = id("open_licenses");
 pub(super) const OPEN_SETTINGS: u64 = id("open_settings");
@@ -46,6 +51,9 @@ pub(super) const DISMISS_OPEN_ERROR: u64 = id("dismiss_open_error");
 pub(super) const VIEW_BAR: u64 = id("view_bar");
 const BAR: u64 = id("bar");
 const MENU_PANEL: u64 = id("menu_panel");
+const KEY_PANEL_MAX_WIDTH: u16 = 332;
+const KEY_PANEL_GAP: u16 = 10;
+const KEY_TARGET_GAP: u16 = 6;
 const BAR_PADDING_Y: u16 = (BAR_HEIGHT - BUTTON_HEIGHT) / 2;
 const BAR_GAP: u16 = 4;
 const TAB_ROW_BUTTONS: u32 = 5;
@@ -106,6 +114,7 @@ pub(super) fn write_window_bar(
     has_capture: bool,
     has_settings_warning: bool,
     menu_visible: bool,
+    shows_tab_dots: bool,
     tips: &mut BarTips,
     scale_permille: u16,
 ) {
@@ -115,7 +124,7 @@ pub(super) fn write_window_bar(
         to_logical_offset(device_w.into(), scale_permille) as u32 + 2 * u32::from(BADGE_PADDING_X)
     });
     let logical_w = to_logical_size(window_w.into(), scale_permille) as u32;
-    let strip = calculate_tab_strip(logical_w, tabs.len(), capture_hint_w);
+    let strip = calculate_tab_strip(logical_w, tabs.len(), active, capture_hint_w);
     let theme = ui.theme;
     let bar = BAR_STYLE.bg(theme.bg).id(BAR);
     ui.container(bar, |ui| {
@@ -139,7 +148,9 @@ pub(super) fn write_window_bar(
             for (index, tab) in tabs.iter().enumerate() {
                 let width = strip.tab_width(index);
                 let is_active = index == active;
-                let dot_color = pick_trust_color(tab, theme);
+                let dot_colors = (tab.get_active_view().get_guest())
+                    .filter(|_| shows_tab_dots)
+                    .map(|guest| pick_key_colors(guest.genesis_key()));
                 let title = format_tab_title(tab);
                 let tab_id = item_id(TAB_ID_NAME, tab.serial);
                 let anchor = ui.element_count();
@@ -149,7 +160,7 @@ pub(super) fn write_window_bar(
                     &title,
                     width,
                     is_active,
-                    dot_color,
+                    dot_colors,
                 );
                 write_tip(ui, tips, anchor, tab_id, || format_tab_tip(tab));
             }
@@ -202,12 +213,16 @@ pub(super) fn write_cells(
     edited: Option<&str>,
     revealed_view: Option<usize>,
     always_shows_address_bar: bool,
+    key_popover: Option<(&ShellPopover, usize)>,
     tips: &mut BarTips,
 ) {
     ui.element(Style::new().expand_w().expand_h());
     for (index, &rect) in rects.iter().enumerate().take(tab.views.len()) {
         let edited = edited.filter(|_| index == tab.active_view);
         let is_revealed = revealed_view == Some(index);
+        let popover = key_popover
+            .filter(|&(_, view_index)| view_index == index)
+            .map(|(popover, _)| popover);
         write_cell(
             ui,
             tab,
@@ -216,9 +231,29 @@ pub(super) fn write_cells(
             edited,
             is_revealed,
             always_shows_address_bar,
+            popover,
             tips,
         );
     }
+}
+
+pub(super) fn format_same_key(same_key: &SameKey) -> [Option<String>; 2] {
+    let hosts = same_key
+        .first_host
+        .as_ref()
+        .map(|first| match same_key.more_hosts {
+            0 => format!("Also saved for {first}"),
+            1 => format!("Also saved for {first} and 1 more host"),
+            more => format!("Also saved for {first} and {more} more hosts"),
+        });
+    let apps = match same_key.other_apps {
+        0 => None,
+        1 => Some("Also signed 1 other app opened on this computer".to_owned()),
+        count => Some(format!(
+            "Also signed {count} other apps opened on this computer"
+        )),
+    };
+    [hosts, apps]
 }
 
 pub(super) fn write_dividers(
@@ -361,19 +396,31 @@ pub(super) fn write_box_at(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect, style
     });
 }
 
+#[rustfmt::skip]
 struct TabStrip {
-    width: u16,
-    base_tab_width: u16,
-    wider_tabs: usize,
+    width            : u16,
+    base_tab_width   : u16,
+    active_tab_width : u16,
+    active           : usize,
+    wider_tabs       : usize,
 }
 
 impl TabStrip {
     fn tab_width(&self, index: usize) -> u16 {
-        self.base_tab_width + u16::from(index < self.wider_tabs)
+        if index == self.active {
+            return self.active_tab_width;
+        }
+        let rank = index - usize::from(index > self.active);
+        self.base_tab_width + u16::from(rank < self.wider_tabs)
     }
 }
 
-fn calculate_tab_strip(window_w: u32, tab_count: usize, capture_hint_w: Option<u32>) -> TabStrip {
+fn calculate_tab_strip(
+    window_w: u32,
+    tab_count: usize,
+    active: usize,
+    capture_hint_w: Option<u32>,
+) -> TabStrip {
     let tab_count = tab_count as u32;
     let gap = u32::from(BAR_GAP);
     let fixed = 2 * u32::from(BAR_PADDING_X)
@@ -382,19 +429,42 @@ fn calculate_tab_strip(window_w: u32, tab_count: usize, capture_hint_w: Option<u
         + capture_hint_w.map_or(0, |width| width + gap);
     let space = window_w.saturating_sub(fixed);
     let tabs_space = space.saturating_sub((tab_count - 1) * gap);
+    let focused_min = u32::from(CLOSABLE_TAB_MIN_WIDTH);
     let share = tabs_space / tab_count;
-    let base_tab_width = share.clamp(u32::from(TAB_MIN_WIDTH), TAB_MAX_WIDTH);
-    let wider_tabs = if base_tab_width == share && base_tab_width < TAB_MAX_WIDTH {
-        tabs_space % tab_count
+    let (base_tab_width, active_tab_width, wider_tabs) = if share >= focused_min || tab_count == 1 {
+        let base = share.clamp(focused_min, TAB_MAX_WIDTH);
+        let spare = if base == share && base < TAB_MAX_WIDTH {
+            tabs_space % tab_count
+        } else {
+            0
+        };
+        let is_active_wider = (active as u32) < spare;
+        (
+            base,
+            base + u32::from(is_active_wider),
+            spare - u32::from(is_active_wider),
+        )
     } else {
-        0
+        let others = tab_count - 1;
+        let rest = tabs_space.saturating_sub(focused_min);
+        let others_share = rest / others;
+        let base = others_share.max(u32::from(INACTIVE_TAB_MIN_WIDTH));
+        let spare = if base == others_share {
+            rest % others
+        } else {
+            0
+        };
+        (base, focused_min, spare)
     };
-    let width = (tab_count * base_tab_width + wider_tabs + (tab_count - 1) * gap)
+    let others = tab_count - 1;
+    let width = (others * base_tab_width + active_tab_width + wider_tabs + others * gap)
         .min(space)
         .max(1);
     TabStrip {
         width: clamp_to_u16(width),
         base_tab_width: clamp_to_u16(base_tab_width),
+        active_tab_width: clamp_to_u16(active_tab_width),
+        active,
         wider_tabs: wider_tabs as usize,
     }
 }
@@ -447,21 +517,6 @@ fn format_action_tip(action: &str, shortcut: ShellAction) -> String {
     }
 }
 
-fn pick_trust_color(tab: &Tab, theme: &Theme) -> Option<u32> {
-    let all_checked = tab
-        .views
-        .iter()
-        .filter_map(View::get_guest)
-        .filter(|guest| guest.is_remote())
-        .map(|guest| guest.key_status().is_checked())
-        .reduce(|all, checked| all && checked)?;
-    Some(if all_checked {
-        theme.success
-    } else {
-        theme.text_muted
-    })
-}
-
 fn write_cell(
     ui: &mut Ui<&mut LayoutSolver>,
     tab: &Tab,
@@ -470,6 +525,7 @@ fn write_cell(
     edited: Option<&str>,
     is_revealed: bool,
     always_shows_address_bar: bool,
+    popover: Option<&ShellPopover>,
     tips: &mut BarTips,
 ) {
     let view = &tab.views[index];
@@ -483,6 +539,7 @@ fn write_cell(
         || edited.is_some()
         || is_revealed
         || has_banners
+        || popover.is_some()
         || view.bar_reveal != BarReveal::None;
     let cell = Style::new()
         .overlay()
@@ -491,7 +548,8 @@ fn write_cell(
         .h(rect.get_height());
     ui.device_px_container(cell, |ui| {
         if shows_bar {
-            write_view_bar(ui, index, view, edited, tab.views.len() > 1, tips);
+            let is_closable = tab.views.len() > 1;
+            write_view_bar(ui, index, view, edited, is_closable, popover, tips);
         }
         if !has_banners {
             return;
@@ -523,6 +581,7 @@ fn write_view_bar(
     view: &View,
     edited: Option<&str>,
     is_closable: bool,
+    popover: Option<&ShellPopover>,
     tips: &mut BarTips,
 ) {
     let theme = ui.theme;
@@ -542,10 +601,25 @@ fn write_view_bar(
             field
         };
         ui.text_field_copy(field, edited.unwrap_or(&address));
-        if let Some(guest) = view.get_guest()
-            && let Some(status) = guest.format_key_status()
-        {
-            ui.badge(&status, guest.pick_key_tone());
+        if let Some(guest) = view.get_guest() {
+            let target = (ui.style_button(item_id(KEY_ID_NAME, index as u32), Variant::Ghost))
+                .row()
+                .center_cross()
+                .gap(KEY_TARGET_GAP);
+            ui.container(target, |ui| {
+                write_key_dots(ui, guest.genesis_key());
+                if let Some(status) = guest.format_key_status() {
+                    ui.badge(&status, guest.pick_key_tone());
+                }
+            });
+            if let Some(ShellPopover::Key {
+                same_key,
+                is_copied,
+                ..
+            }) = popover
+            {
+                write_key_popover(ui, guest, same_key.as_ref(), *is_copied);
+            }
         }
         if let Some(zoom_pct) = view.zoom_pct() {
             let reset = item_id(ZOOM_RESET_ID_NAME, index as u32);
@@ -562,6 +636,51 @@ fn write_view_bar(
             });
         }
     });
+}
+
+fn write_key_popover(
+    ui: &mut Ui<&mut LayoutSolver>,
+    guest: &Guest,
+    same_key: Option<&SameKey>,
+    is_copied: bool,
+) {
+    let text = Style::new().wrap();
+    ui.popover(KEY_PANEL, |ui| {
+        let column = Style::new().max_w(KEY_PANEL_MAX_WIDTH).gap(KEY_PANEL_GAP);
+        ui.container(column, |ui| {
+            write_key(ui, "Publisher key", guest.genesis_key());
+            ui.text(text, format_key_sentence(guest).as_str());
+            for line in same_key
+                .map(format_same_key)
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                ui.text(text, line.as_str());
+            }
+            let state = if is_copied {
+                ButtonState::Success
+            } else {
+                ButtonState::Ready
+            };
+            ui.button_state(COPY_KEY, "Copy key", Variant::Secondary, state);
+        });
+    });
+}
+
+fn format_key_sentence(guest: &Guest) -> String {
+    let host = (guest.remote())
+        .map(|remote| remote.format_host_with_port())
+        .unwrap_or_default();
+    match guest.key_status() {
+        KeyStatus::Pinned => format!("{host} matched the key saved on an earlier visit."),
+        KeyStatus::FirstVisit => format!(
+            "This is the first visit to {host}. The key is saved and later visits must match it."
+        ),
+        KeyStatus::Verified => format!("The link included this key, and {host} matched it."),
+        KeyStatus::Unsaved => "Keys of local addresses are not saved.".to_owned(),
+        KeyStatus::File => "This file is signed with this key.".to_owned(),
+    }
 }
 
 fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: bool) {

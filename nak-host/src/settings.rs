@@ -25,7 +25,8 @@ const SYMBOL_FETCH_KEY: &str = "symbol_fetch";
 const DEFAULT_ZOOM_KEY: &str = "default_zoom";
 const UI_ZOOM_KEY: &str = "ui_zoom";
 const CTRL_WHEEL_ZOOM_KEY: &str = "ctrl_wheel_zoom";
-const KNOWN_KEYS: [&str; 9] = [
+const TAB_DOTS_KEY: &str = "tab_dots";
+const KNOWN_KEYS: [&str; 10] = [
     SMOOTH_SCROLL_KEY,
     WHEEL_LINES_KEY,
     SCROLLBAR_TRACK_KEY,
@@ -35,6 +36,7 @@ const KNOWN_KEYS: [&str; 9] = [
     DEFAULT_ZOOM_KEY,
     UI_ZOOM_KEY,
     CTRL_WHEEL_ZOOM_KEY,
+    TAB_DOTS_KEY,
 ];
 const ON: &str = "on";
 const OFF: &str = "off";
@@ -66,6 +68,7 @@ pub struct Settings {
     pub default_zoom_pct         : u16,
     pub ui_zoom_pct              : u16,
     pub zooms_with_wheel         : bool,
+    pub shows_tab_dots           : bool,
 }
 
 impl Default for Settings {
@@ -78,6 +81,7 @@ impl Default for Settings {
             default_zoom_pct: DEFAULT_ZOOM_PCT,
             ui_zoom_pct: DEFAULT_ZOOM_PCT,
             zooms_with_wheel: true,
+            shows_tab_dots: true,
         }
     }
 }
@@ -113,6 +117,7 @@ pub enum SettingsAction {
     SetDefaultZoom(u16),
     SetUiZoom(u16),
     ToggleWheelZoom,
+    ToggleTabDots,
     Register,
     Unregister,
     OpenLatestCrashReport,
@@ -191,6 +196,10 @@ impl SettingsState {
                     ON
                 };
                 self.write_key(CTRL_WHEEL_ZOOM_KEY, value);
+            }
+            SettingsAction::ToggleTabDots => {
+                let value = if self.values.shows_tab_dots { OFF } else { ON };
+                self.write_key(TAB_DOTS_KEY, value);
             }
             SettingsAction::Register => self.change_registration(register),
             SettingsAction::Unregister => self.change_registration(unregister),
@@ -442,6 +451,7 @@ fn apply_value(values: &mut Settings, key: &str, value: &str) -> Option<()> {
         DEFAULT_ZOOM_KEY => values.default_zoom_pct = parse_zoom(value)?,
         UI_ZOOM_KEY => values.ui_zoom_pct = parse_zoom(value)?,
         CTRL_WHEEL_ZOOM_KEY => values.zooms_with_wheel = parse_choice(value, OFF, ON)?,
+        TAB_DOTS_KEY => values.shows_tab_dots = parse_choice(value, OFF, ON)?,
         _ => {}
     }
     Some(())
@@ -541,6 +551,7 @@ pub(crate) mod tests {
         default_zoom_pct: DEFAULT_ZOOM_PCT,
         ui_zoom_pct: DEFAULT_ZOOM_PCT,
         zooms_with_wheel: true,
+        shows_tab_dots: true,
     };
 
     pub(crate) fn read_temp_settings(dir: &TempDir, os_defaults: Settings) -> SettingsState {
@@ -836,6 +847,21 @@ pub(crate) mod tests {
         assert_eq!(reports.count, 2);
         assert_eq!(reports.latest, crashes.join("nak-crash-100-7.txt"));
         assert!(!state.scan_crash_reports());
+    }
+
+    // Catches a switch of the tab dots that a write or a read loses
+    #[test]
+    fn the_switch_of_the_tab_dots_goes_to_the_file_and_reads_back() {
+        let dir = TempDir::create("settings-tab-dots");
+        let path = dir.path.join(SETTINGS_FILE_NAME);
+        let mut state = read_settings(&dir);
+        assert!(state.values.shows_tab_dots);
+        state.apply_action(SettingsAction::ToggleTabDots);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "tab_dots=off\n");
+        assert!(!state.values.shows_tab_dots);
+        assert!(!read_settings(&dir).values.shows_tab_dots);
+        state.apply_action(SettingsAction::ToggleTabDots);
+        assert!(read_settings(&dir).values.shows_tab_dots);
     }
 
     // Catches a zoom key that a write or a read loses, a zoom off the steps that the page could not mark as selected, and a

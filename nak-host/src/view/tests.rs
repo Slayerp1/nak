@@ -16,7 +16,8 @@ use crate::glyphs::HostFonts;
 use crate::gpu_primitive::{PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
 use crate::layout::tests::{
     SCROLLED_LIST, TestArena, VIRTUAL_BOX, VIRTUAL_PAGE, VirtualGuest, build_list_frame,
-    capture_host_frame, find_anchor, find_element, find_last_row_gap,
+    capture_host_frame, collect_dot_colors, find_anchor, find_element, find_last_row_gap,
+    has_cut_line,
 };
 use crate::layout::{GlyphBitmaps, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos};
 use crate::net::test_support::{
@@ -25,7 +26,7 @@ use crate::net::test_support::{
 use crate::net::{
     FetchedBody, KeySource, LoadPayload, LoadResult, LoadTimings, RemoteLoad, Transports, WakeProxy,
 };
-use crate::pages::{HostPage, PinFailureAction, find_pin_failure_action};
+use crate::pages::{HostPage, PinFailureAction, find_pin_failure_action, pick_key_colors};
 use crate::pins::tests::{KEY_A, PINNED_SECS, build_memory_pins, open_store, record};
 use crate::pins::{PINS_FILE_NAME, PinStoreError};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
@@ -43,6 +44,7 @@ use nak_abi::element::{
     CONTAINER_COL, CONTAINER_ROW, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
     LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, UiElement,
 };
+use nak_abi::encode_pubkey_hex;
 use nak_abi::frame::{FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD};
 use nak_abi::nak_file::ARENA_CODE_OFFSET;
 use nak_ui::{Style, Variant, item_id, item_index};
@@ -959,6 +961,59 @@ fn the_mismatch_page_of_a_server_dates_the_saved_key_and_offers_to_trust_the_new
     };
     assert!(has_page_text(&open_page(|| PINNED_SECS), "2026-12-03"));
     assert!(!has_page_text(&open_page(|| 0), "1970-01-01"));
+}
+
+// Catches a mismatch page that leaves out the dots of one of its two keys, or shows them in the other order
+#[test]
+fn a_mismatch_page_shows_the_dots_of_the_saved_key_and_then_of_the_key_shown() {
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    let expected = [pick_key_colors(&KEY_A), pick_key_colors(&publisher)].concat();
+    for source in [KeySource::Server, KeySource::Link] {
+        let mut view = open_mismatch_page(source);
+        let view_rect = ClipRect::from_viewport(0, 0, 800, 600);
+        view.solve(
+            view_rect,
+            -1,
+            -1,
+            &mut HostFonts::with_empty_system(),
+            &mut [],
+        );
+        assert_eq!(
+            collect_dot_colors(view.get_solver(), 0),
+            expected,
+            "{source:?}"
+        );
+    }
+}
+
+// Catches a mismatch page whose sentences or key run past a narrow pane, where they get cut
+#[test]
+fn a_mismatch_page_in_a_narrow_pane_breaks_its_texts_and_its_key_into_lines() {
+    let hex = encode_pubkey_hex(&KEY_A);
+    let first_group = std::str::from_utf8(&hex[..8]).unwrap();
+    for source in [KeySource::Server, KeySource::Link] {
+        let mut view = open_mismatch_page(source);
+        let mut fonts = HostFonts::with_empty_system();
+        let mut solve_key_height = |width| {
+            let view_rect = ClipRect::from_viewport(0, 0, width, 4000);
+            view.solve(view_rect, -1, -1, &mut fonts, &mut []);
+            let solver = view.get_solver();
+            for index in 0..solver.elements().len() {
+                let rect = solver.get_node_rect(index);
+                let is_inside = rect.x >= 0 && rect.x + rect.w <= width;
+                let is_text = !solver.get_element_text(index).is_empty();
+                let is_cut = is_text && has_cut_line(solver, index, &mut fonts.metrics);
+                assert!(!is_text || is_inside, "{source:?} {width} {rect:?}");
+                assert!(!is_cut, "{source:?} {width} {rect:?}");
+            }
+            let key = (0..solver.elements().len())
+                .find(|&index| solver.get_element_text(index).starts_with(first_group))
+                .expect("the page shows the saved key");
+            solver.get_node_rect(key).h
+        };
+        let wide = solve_key_height(800);
+        assert!(solve_key_height(300) > wide, "{source:?}");
+    }
 }
 
 // Catches a page of a rollback that does not tell the person which two versions met
@@ -2960,6 +3015,26 @@ fn render_page(view: &mut View, wall_clock_ms: u64) {
         ..FrameContext::default()
     };
     view.render(context, &mut FrameTimings::default());
+}
+
+fn open_mismatch_page(source: KeySource) -> View {
+    let mut pins = build_memory_pins();
+    record(&mut pins, &parse_public_remote(), KEY_A, 1);
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    let mut view = match source {
+        KeySource::Server => {
+            let mut view =
+                View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
+            view.finish_load(Ok(build_fetched_body(publisher, "app")), &mut pins);
+            view
+        }
+        KeySource::Link => {
+            let link = parse_public_remote_with_key(&publisher);
+            View::open_remote(link, &build_idle_client(), &mut pins)
+        }
+    };
+    render_page(&mut view, PINNED_SECS * 1000);
+    view
 }
 
 fn build_versioned_body(app_version: u32) -> FetchedBody {

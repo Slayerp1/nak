@@ -364,6 +364,14 @@ pub(super) fn write_inspector_boxes(
     );
 }
 
+pub(super) fn format_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
 struct LayoutFlagName {
     mask: u32,
     value: u32,
@@ -793,14 +801,6 @@ fn format_valid_range([min, end]: [u16; 2]) -> String {
         [min, 0] => format!("{min}.."),
         [min, end] => format!("{min}..{end}"),
     }
-}
-
-fn format_hex(bytes: &[u8]) -> String {
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
 }
 
 #[cfg(test)]

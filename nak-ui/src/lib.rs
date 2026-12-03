@@ -148,8 +148,11 @@ pub const MAX_EXT_DEDUP_WORDS: usize = 512;
 pub const TAB_FONT_SIZE: u16 = 14;
 /// The padding of `Ui::style_choice_group` and the room between two of its choices, in pixels.
 pub const CHOICE_GROUP_SPACING: u16 = 3;
-/// The narrowest `Ui::tab` in pixels, its padding and its close button.
-pub const TAB_MIN_WIDTH: u16 = 2 * TAB_PADDING + TAB_CLOSE_SIZE;
+/// The minimum width in pixels the Host window bar gives an inactive `Ui::tab`. Beside the dots, its label holds
+/// any capital letter at `TAB_FONT_SIZE` in the Host font.
+pub const INACTIVE_TAB_MIN_WIDTH: u16 = 42;
+/// The width in pixels from which `Ui::tab` gives a tab a close button whether it is `active` or not.
+pub const CLOSABLE_TAB_MIN_WIDTH: u16 = 80;
 /// The color the Host paints behind selected text, `0xRRGGBBAA`.
 pub const SELECTION_COLOR: u32 = with_alpha(MOCHA_BLUE, SELECTION_ALPHA);
 /// The height of `Ui::slider`, in pixels.
@@ -180,8 +183,9 @@ const PROGRESS_BAR_HEIGHT: u16 = 8;
 const PROGRESS_BAR_RADIUS: u16 = 4;
 const TAB_PADDING: u16 = 6;
 const TAB_GAP: u16 = 4;
-const TAB_DOT_SIZE: u16 = 7;
-const TAB_LABEL_MIN_WIDTH: u16 = 80;
+const TAB_DOT_SIZE: u16 = 5;
+const TAB_DOT_GAP: u16 = 2;
+const TAB_DOTS_WIDTH: u16 = 2 * TAB_DOT_SIZE + TAB_DOT_GAP;
 const TAB_CLOSE_SIZE: u16 = 20;
 const TAB_CLOSE_FONT_SIZE: u16 = 12;
 const CHOICE_PADDING_X: u16 = 14;
@@ -534,9 +538,10 @@ impl<S: ElementSink> Ui<S> {
         self.write_state_button(to_icon_button(BUTTON_STYLE), label, variant, state);
     }
 
-    /// Writes a tab of the window bar of the Host shell, `width` pixels wide, with a dot in `dot_color` when given, `label` in
-    /// the width `calculate_tab_label_width` leaves, cut with `…` when it is wider, and a close button with `close_id` when
-    /// `active` or 80 pixels wide or more.
+    /// Writes a tab of the Host window bar `width` pixels wide with `id`. With `dot_colors`, draws three 5 pixel dots in a
+    /// triangle before `label` from 29 pixels wide, or from 53 when `active`. Draws `label` in the width
+    /// `calculate_tab_label_width` leaves when above 0, cut with `…` when wider. Adds a close button with `close_id` when
+    /// `active` is `true` or `width` is 80 pixels or more.
     pub fn tab(
         &mut self,
         id: u64,
@@ -544,7 +549,7 @@ impl<S: ElementSink> Ui<S> {
         label: &str,
         width: u16,
         active: bool,
-        dot_color: Option<u32>,
+        dot_colors: Option<[u32; 3]>,
     ) {
         let theme = self.theme;
         let tab = BUTTON_STYLE
@@ -560,16 +565,27 @@ impl<S: ElementSink> Ui<S> {
             self.bake(tab.hover(Paint::new().bg(theme.surface_hover)))
         };
         let label_color = if active { theme.text } else { theme.text_muted };
-        let shows_close = active || width >= TAB_LABEL_MIN_WIDTH;
-        let label_width = calculate_tab_label_width(width, active, dot_color.is_some());
+        let shows_close = active || width >= CLOSABLE_TAB_MIN_WIDTH;
+        let label_width = calculate_tab_label_width(width, active, dot_colors.is_some());
+        let dot_colors = dot_colors.filter(|_| has_tab_dots(width, active));
         self.container(tab, |ui| {
-            if let Some(color) = dot_color {
-                let dot = Style::new()
-                    .w(TAB_DOT_SIZE)
-                    .h(TAB_DOT_SIZE)
-                    .radius(4)
-                    .bg(color);
-                ui.element(dot);
+            if let Some(colors) = dot_colors {
+                let [top, left, right] = colors;
+                let dot = |color| {
+                    Style::new()
+                        .w(TAB_DOT_SIZE)
+                        .h(TAB_DOT_SIZE)
+                        .radius(TAB_DOT_SIZE.div_ceil(2))
+                        .bg(color)
+                };
+                let column = Style::new().col().center_cross().gap(TAB_DOT_GAP);
+                ui.container(column, |ui| {
+                    ui.element(dot(top));
+                    ui.container(Style::new().row().gap(TAB_DOT_GAP), |ui| {
+                        ui.element(dot(left));
+                        ui.element(dot(right));
+                    });
+                });
             }
             if label_width > 0 {
                 let label_style = Style::new()
@@ -3695,16 +3711,15 @@ pub const fn to_pixel(rgba: u32) -> [u8; 4] {
     premultiply(rgba).to_be_bytes()
 }
 
-/// The width in pixels `Ui::tab` leaves for its label in a tab `width` pixels wide.
-pub const fn calculate_tab_label_width(width: u16, active: bool, has_dot: bool) -> u16 {
-    let mut taken = 2 * TAB_PADDING;
-    if active || width >= TAB_LABEL_MIN_WIDTH {
-        taken += TAB_GAP + TAB_CLOSE_SIZE;
+/// The width in pixels that `tab` on `Ui` leaves for its label at `width` pixels wide. Subtracts the padding, and also the close
+/// button when `active` is `true` or `width` reaches 80. When `has_dots` is `true` and at least 1 pixel remains past the dots and
+/// their gap, subtracts them too.
+pub const fn calculate_tab_label_width(width: u16, active: bool, has_dots: bool) -> u16 {
+    let room = calculate_tab_room(width, active);
+    if has_dots && has_tab_dots(width, active) {
+        return room.saturating_sub(TAB_DOTS_WIDTH + TAB_GAP);
     }
-    if has_dot {
-        taken += TAB_DOT_SIZE + TAB_GAP;
-    }
-    width.saturating_sub(taken)
+    room
 }
 
 /// The single-character string that `Ui::text` draws as `ch`, or `""` if `ch` is not an `icon::*` constant.
@@ -3724,6 +3739,7 @@ pub const fn icon_text(ch: char) -> &'static str {
         icon::CHECK => "\u{E00B}",
         icon::CHEVRON_RIGHT => "\u{E00F}",
         icon::CHEVRON_DOWN => "\u{E010}",
+        icon::INFO => "\u{E011}",
         _ => "",
     }
 }
@@ -4109,6 +4125,18 @@ const fn with_container_mode(flags: u32, mode: u32) -> u32 {
 
 const fn with_leaf_kind(flags: u32, kind: u32) -> u32 {
     (flags & !LEAF_KIND_MASK) | kind << LEAF_KIND_SHIFT
+}
+
+const fn calculate_tab_room(width: u16, active: bool) -> u16 {
+    let mut taken = 2 * TAB_PADDING;
+    if active || width >= CLOSABLE_TAB_MIN_WIDTH {
+        taken += TAB_GAP + TAB_CLOSE_SIZE;
+    }
+    width.saturating_sub(taken)
+}
+
+const fn has_tab_dots(width: u16, active: bool) -> bool {
+    calculate_tab_room(width, active) > TAB_DOTS_WIDTH + TAB_GAP
 }
 
 // The two placement bits that `PLACEMENT_TOP_LAYER` and `PLACEMENT_TOP_LAYER_HOVER` set together

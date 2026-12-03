@@ -7,7 +7,7 @@ use std::process;
 use std::rc::Rc;
 use std::thread;
 
-use super::ui::{BAR_PADDING_X, VIEW_BAR};
+use super::ui::{BAR_PADDING_X, KEY_PANEL, VIEW_BAR, format_same_key};
 use super::*;
 use crate::data_dir::tests::TempDir;
 use crate::encoded_images::tests::PNG;
@@ -16,7 +16,8 @@ use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
 use crate::gpu_primitive::{IMAGE_SLOT_NONE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
 use crate::input_region::HostEnvironment;
 use crate::layout::tests::{
-    SCROLLED_LIST, build_image_record, build_list_frame, collect_thumbs, find_anchor,
+    SCROLLED_LIST, build_image_record, build_list_frame, collect_dot_colors, collect_subtree,
+    collect_thumbs, find_anchor, has_cut_line,
 };
 use crate::layout::{
     LayoutSolver, MASK_CHAR, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width,
@@ -24,10 +25,12 @@ use crate::layout::{
 use crate::measure::measure;
 use crate::net::test_support::{LocalServer, build_idle_client};
 use crate::net::{FetchedBody, LoadError, LoadTimings, RemoteLoad};
+use crate::os::clipboard::take_copied_text;
+use crate::pages::pick_key_colors;
 use crate::pins::tests::{
     KEY_A, PINNED_SECS, build_memory_pins, build_test_image, open_store, record,
 };
-use crate::pins::{KeyStatus, PINS_FILE_NAME};
+use crate::pins::{KeyStatus, PINS_FILE_NAME, SameKey};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::{ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
 use crate::sandbox::test_support::{
@@ -68,10 +71,13 @@ use nak_abi::frame::{
     FRAME_OUTPUT_WANTS_CAPTURE,
 };
 use nak_abi::key;
-use nak_ui::Theme;
+use nak_ui::{
+    CLOSABLE_TAB_MIN_WIDTH, INACTIVE_TAB_MIN_WIDTH, TAB_FONT_SIZE, Theme, calculate_tab_label_width,
+};
 use winit::event::MouseButton;
 use winit::keyboard::NamedKey::{ArrowDown, ArrowUp, End, Home, PageDown, Space};
 
+const OTHER_SIGNING_KEY: [u8; 32] = [0x2A; 32];
 const ANIMATE: u64 = id("animate");
 const INPUT_LINE: u64 = id("input_line");
 const FIELD_ID_NAME: &str = "field";
@@ -2573,7 +2579,7 @@ fn the_window_bar_at_1250_ends_where_the_body_starts_and_keeps_its_tabs_and_its_
     }
     shell.close_address_edit();
     assert!(shell.set_scale(1250));
-    shell.menu_visible = true;
+    shell.open_popover = Some(ShellPopover::Menu);
     let mut buffers = FrameBuffers::new();
     buffers.draw_at(&mut shell, 1600, 1000);
     let bar = find_shell_rect(&shell, id("bar")).unwrap();
@@ -3298,6 +3304,7 @@ fn a_middle_click_on_a_tab_closes_that_tab_and_on_a_view_closes_nothing() {
     assert_eq!(serials, [1, 2]);
     assert_eq!(shell.get_tab().serial, 2);
 
+    shell.close_address_edit();
     frame.draw(&mut shell);
     shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
     assert!(!shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
@@ -3611,9 +3618,9 @@ fn enter_captures_a_pane_that_asked_with_nothing_in_focus_and_its_repeat_never_r
 
     let mut shell = open_workspace_guest(&files, "keys");
     buffers.draw(&mut shell);
-    shell.menu_visible = true;
+    shell.open_popover = Some(ShellPopover::Menu);
     assert!(!shell.can_capture_by_enter());
-    shell.menu_visible = false;
+    shell.open_popover = None;
     shell.get_view_mut(0).set_keyboard_focus(INPUT_LINE);
     assert!(!shell.can_capture_by_enter());
     shell.get_view_mut(0).set_keyboard_focus(0);
@@ -6103,10 +6110,9 @@ fn the_capture_hint_takes_its_room_from_the_tabs() {
     assert!(devtools.x + devtools.w <= 1280 - i32::from(BAR_PADDING_X));
 }
 
-// Catches a split tab that names only the active View, a title whose glyphs run past the label of the tab, and a green dot
-// while one nak link of the tab has no key.
+// Catches a split tab that names only the active View, and a title whose glyphs run past the label of the tab.
 #[test]
-fn a_split_tab_lists_every_view_inside_its_label_with_the_dot_of_the_least_trusted_link() {
+fn a_split_tab_lists_every_view_inside_its_label() {
     let open_remote_guest = |link: &str| {
         let image = counted_loop_image(1);
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
@@ -6119,14 +6125,6 @@ fn a_split_tab_lists_every_view_inside_its_label_with_the_dot_of_the_least_trust
         let address = GuestAddress::Remote(remote);
         View::new(address, image, instance, None, 0.0, None, key_status)
     };
-    let find_tab_element = |shell: &Shell| {
-        let tab_id = item_id(TAB_ID_NAME, shell.tabs[0].serial);
-        let elements = shell.shell_solver.elements();
-        elements
-            .iter()
-            .position(|element| element.id == tab_id)
-            .unwrap()
-    };
     let key = "8f".repeat(32);
     let verified = format!("nak://127.0.0.1:65535/verified_guest_with_a_long_name?nak-key={key}");
     let unverified = "nak://127.0.0.1:65535/unverified_guest_with_a_long_name";
@@ -6136,10 +6134,16 @@ fn a_split_tab_lists_every_view_inside_its_label_with_the_dot_of_the_least_trust
     shell.load_into_view(1, Ok(open_remote_guest(unverified)), 1280, 800);
     let mut buffers = FrameBuffers::new();
     let frame = buffers.draw(&mut shell);
-    let tab_index = find_tab_element(&shell);
+    let serial = shell.tabs[0].serial;
+    let tab_index = find_shell_index(&shell, item_id(TAB_ID_NAME, serial)).unwrap();
+    let close = find_shell_index(&shell, item_id(TAB_CLOSE_ID_NAME, serial)).unwrap();
     let solver = &shell.shell_solver;
     let elements = solver.elements();
-    let label = tab_index + 2;
+    let close_part = [vec![close], collect_subtree(solver, close)].concat();
+    let label = (collect_subtree(solver, tab_index).into_iter())
+        .filter(|index| !close_part.contains(index))
+        .find(|&index| !solver.get_element_text(index).is_empty())
+        .expect("the tab shows its title");
     let title = solver.get_element_text(label);
     assert!(
         title.starts_with("(2) verified_") && title.contains(" | unverified_"),
@@ -6161,15 +6165,441 @@ fn a_split_tab_lists_every_view_inside_its_label_with_the_dot_of_the_least_trust
     for glyph in label_glyphs {
         assert!(glyph.pos[0] + glyph.size[0] <= right, "{glyph:?}");
     }
-    assert_eq!(elements[tab_index + 1].bg_color, Theme::MOCHA.text_muted);
+}
 
-    let tab = shell.get_tab_mut();
-    tab.views.truncate(1);
-    tab.active_view = 0;
+// Catches a tab or a bar that shows the dots of another key, two apps of one key with other dots, and dots on a page of
+// the Host
+#[test]
+fn the_tab_and_the_bar_of_a_file_and_of_a_remote_app_show_the_dots_of_their_key_and_a_host_page_none()
+ {
+    let files = GuestFiles::write("key_dots", 1);
+    let (mut shell, _loads) = open_idle_shell(None);
+    shell.settings.values.always_shows_address_bar = true;
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let tab_index = find_tab_element(&shell);
-    let dot_color = shell.shell_solver.elements()[tab_index + 1].bg_color;
-    assert_eq!(dot_color, Theme::MOCHA.success);
+    assert!(collect_tab_dots(&shell, 0).is_empty());
+    assert!(find_shell_rect(&shell, item_id(KEY_ID_NAME, 0)).is_none());
+
+    fs::write(&files.paths[0], pack_guest("hello", &OTHER_SIGNING_KEY)).unwrap();
+    shell.open_tab(View::open_file(&files.paths[0]), 1280, 800);
+    let first_app = open_remote_app(&mut shell, pack_guest("counter", &TEST_KEY), &TEST_KEY);
+    shell.open_tab(Ok(first_app), 1280, 800);
+    let second_app = open_remote_app(&mut shell, pack_guest("hello", &TEST_KEY), &TEST_KEY);
+    shell.open_tab(Ok(second_app), 1280, 800);
+    let file_colors = pick_key_colors(&nak_pack::derive_pubkey(&OTHER_SIGNING_KEY));
+    let app_colors = pick_key_colors(&nak_pack::derive_pubkey(&TEST_KEY));
+    assert_ne!(file_colors, app_colors);
+    for (index, colors) in [(1, file_colors), (2, app_colors), (3, app_colors)] {
+        shell.select_tab(index);
+        buffers.draw(&mut shell);
+        assert_eq!(collect_tab_dots(&shell, index), colors, "tab {index}");
+        let target = item_id(KEY_ID_NAME, 0);
+        assert_eq!(collect_shell_dots(&shell, target), colors, "tab {index}");
+    }
+}
+
+// Catches an inactive tab at its minimum width whose label beside its dots cannot hold every capital letter of the font
+// of a tab
+#[test]
+fn an_inactive_tab_at_its_minimum_holds_the_widest_capital_beside_its_dots() {
+    let label_w = i32::from(calculate_tab_label_width(
+        INACTIVE_TAB_MIN_WIDTH,
+        false,
+        true,
+    ));
+    let mut fonts = HostFonts::new();
+    let advances: Vec<(char, i32)> = ('A'..='Z')
+        .map(|letter| {
+            let text = letter.to_string();
+            (
+                letter,
+                measure_text_width(&mut fonts.metrics, &text, TAB_FONT_SIZE),
+            )
+        })
+        .collect();
+    let widest = advances.iter().map(|&(_, width)| width).max().unwrap();
+    assert!(widest <= label_w, "label {label_w}, advances {advances:?}");
+}
+
+// Catches an active tab under the width of its close button, an inactive tab under its minimum, inactive tabs of
+// widths more than 1 px apart, a strip whose width differs from its tabs and their gaps, and a strip under the room of the
+// bar while its tabs are under their widest
+#[test]
+fn the_active_tab_keeps_its_close_button_width_and_the_others_their_minimum() {
+    let focused_min = i32::from(CLOSABLE_TAB_MIN_WIDTH);
+    let other_min = i32::from(INACTIVE_TAB_MIN_WIDTH);
+    for tab_count in [3, 16, 60] {
+        let mut shell = Shell::new(View::from_page(HostPage::Home));
+        for _ in 1..tab_count {
+            shell.apply_shell_action(NEW_TAB, 1280, 800);
+        }
+        let active = tab_count / 2;
+        shell.select_tab(active);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let rects: Vec<NodeRect> = (shell.tabs.iter())
+            .map(|tab| find_shell_rect(&shell, item_id(TAB_ID_NAME, tab.serial)).unwrap())
+            .collect();
+        let tab = find_shell_index(&shell, item_id(TAB_ID_NAME, shell.tabs[0].serial)).unwrap();
+        let strip_index = shell.shell_solver.elements()[tab].parent_idx as usize;
+        let strip = shell.shell_solver.get_node_rect(strip_index);
+        let others: Vec<i32> = (rects.iter().enumerate())
+            .filter(|&(index, _)| index != active)
+            .map(|(_, rect)| rect.w)
+            .collect();
+        let least = *others.iter().min().unwrap();
+        let most = *others.iter().max().unwrap();
+        let focused = rects[active].w;
+        let at = format!("{tab_count} tabs, widths {others:?}, focused {focused}");
+        assert!(focused >= focused_min && least >= other_min, "{at}");
+        assert!(most - least <= 1, "{at}");
+        let tabs_w: i32 = rects.iter().map(|rect| rect.w).sum();
+        let gaps_w = (rects[1].x - rects[0].x - rects[0].w) * (tab_count as i32 - 1);
+        match tab_count {
+            3 => {
+                assert!(focused - least <= 1, "{at}");
+                assert_eq!(strip.w, tabs_w + gaps_w, "{at}");
+            }
+            16 => {
+                assert_eq!(focused, focused_min, "{at}");
+                assert!(least > other_min && most < focused_min, "{at}");
+                assert_eq!(strip.w, tabs_w + gaps_w, "{at}");
+                let new_tab = find_shell_rect(&shell, NEW_TAB).unwrap();
+                let new_view = find_shell_rect(&shell, NEW_VIEW).unwrap();
+                let gap = rects[1].x - rects[0].x - rects[0].w;
+                assert_eq!(new_view.x - (new_tab.x + new_tab.w), 2 * gap, "{at}");
+            }
+            _ => {
+                assert_eq!(focused, focused_min, "{at}");
+                assert_eq!(most, other_min, "{at}");
+                assert!(strip.w < tabs_w + gaps_w, "{at}");
+            }
+        }
+    }
+}
+
+// Catches a tab that keeps its dots with the setting off, and a bar that loses its dots with it
+#[test]
+fn a_tab_without_dots_by_the_setting_keeps_the_dots_on_the_bar_of_its_view() {
+    let files = GuestFiles::write("tab_dots_off", 1);
+    let (mut shell, mut buffers) = open_file_shell(&files, true);
+    let colors = pick_key_colors(shell.get_view(0).get_guest().unwrap().genesis_key());
+    assert_eq!(collect_tab_dots(&shell, 0), colors);
+    shell.settings.values.shows_tab_dots = false;
+    shell.input.pending_shell_change = true;
+    buffers.draw(&mut shell);
+    assert!(collect_tab_dots(&shell, 0).is_empty());
+    assert_eq!(collect_shell_dots(&shell, item_id(KEY_ID_NAME, 0)), colors);
+}
+
+// Catches a tab that shows the dots of a View out of focus
+#[test]
+fn a_tab_of_two_keys_shows_the_dots_of_the_view_in_focus() {
+    let files = GuestFiles::write("key_dots_focus", 2);
+    fs::write(&files.paths[0], pack_guest("hello", &TEST_KEY)).unwrap();
+    fs::write(&files.paths[1], pack_guest("hello", &OTHER_SIGNING_KEY)).unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.render_opening_frame(1280, 800);
+    shell.apply_shell_action(NEW_VIEW, 1280, 800);
+    shell.load_into_view(1, View::open_file(&files.paths[1]), 1280, 800);
+    let mut buffers = FrameBuffers::new();
+    for (index, key) in [(0, TEST_KEY), (1, OTHER_SIGNING_KEY)] {
+        shell.get_tab_mut().active_view = index;
+        buffers.draw(&mut shell);
+        let colors = pick_key_colors(&nak_pack::derive_pubkey(&key));
+        assert_eq!(collect_tab_dots(&shell, 0), colors, "view {index}");
+    }
+}
+
+// Catches a popover of a local file that leaves out a host saved with its key, or that writes the store it reads
+#[test]
+fn a_press_on_the_dots_of_a_file_opens_its_popover_with_the_same_key_and_leaves_the_store_file_as_it_was()
+ {
+    let dir = TempDir::create("shell-same-key");
+    let files = GuestFiles::write("key_popover_store", 1);
+    let (mut shell, _loads) = open_idle_shell(Some(&dir));
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    record(&mut shell.pins, &parse_public_remote(), publisher, 1);
+    shell.pins.wait_for_writes();
+    let before = fs::read(dir.path.join(PINS_FILE_NAME)).unwrap();
+    fs::write(&files.paths[0], counted_loop_image(1)).unwrap();
+    shell.tabs[0].views[0] = View::open_file(&files.paths[0]).unwrap();
+    shell.settings.values.always_shows_address_bar = true;
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    press_key_dots(&mut shell, &mut buffers, 0);
+    let Some(ShellPopover::Key { same_key, .. }) = &shell.open_popover else {
+        panic!("the press opens the key popover");
+    };
+    let expected = SameKey {
+        first_host: Some("example.org".to_owned()),
+        more_hosts: 0,
+        other_apps: 1,
+    };
+    assert_eq!(same_key.as_ref(), Some(&expected));
+    assert!(!shell.pins.has_changes_to_write());
+    assert_eq!(fs::read(dir.path.join(PINS_FILE_NAME)).unwrap(), before);
+}
+
+// Catches a line of the same key that reads 0 hosts or apps, or that takes the plural for one
+#[test]
+fn the_lines_of_the_same_key_take_the_singular_for_one_and_the_plural_for_more() {
+    let cases = [
+        (None, 0, 0, [None, None]),
+        (
+            Some("nak-labs.org"),
+            0,
+            1,
+            [
+                Some("Also saved for nak-labs.org"),
+                Some("Also signed 1 other app opened on this computer"),
+            ],
+        ),
+        (
+            Some("nak-labs.org"),
+            1,
+            3,
+            [
+                Some("Also saved for nak-labs.org and 1 more host"),
+                Some("Also signed 3 other apps opened on this computer"),
+            ],
+        ),
+        (
+            Some("nak-labs.org"),
+            2,
+            0,
+            [Some("Also saved for nak-labs.org and 2 more hosts"), None],
+        ),
+    ];
+    for (first_host, more_hosts, other_apps, expected) in cases {
+        let same_key = SameKey {
+            first_host: first_host.map(str::to_owned),
+            more_hosts,
+            other_apps,
+        };
+        let lines = format_same_key(&same_key);
+        assert_eq!(
+            lines.each_ref().map(Option::as_deref),
+            expected,
+            "{same_key:?}"
+        );
+    }
+}
+
+// Catches an auto-hide bar that goes away under its open popover, an Esc that leaves the popover open, and a bar that
+// stays after the popover closed away from it
+#[test]
+fn the_bar_of_a_key_popover_stays_shown_until_esc_and_the_next_move_hides_it() {
+    let files = GuestFiles::write("key_popover_bar", 1);
+    let (mut shell, mut buffers) = open_file_shell(&files, false);
+    let top = shell.body_rect.min_y;
+    move_pointer(&mut shell, &mut buffers, 300, top + 10);
+    assert_eq!(shell.revealed_view, Some(0));
+    press_key_dots(&mut shell, &mut buffers, 0);
+    buffers.draw(&mut shell);
+    assert!(find_shell_rect(&shell, KEY_PANEL).is_some());
+    move_pointer(&mut shell, &mut buffers, 640, 500);
+    move_pointer(&mut shell, &mut buffers, 640, 520);
+    assert!(find_shell_rect(&shell, VIEW_BAR).is_some());
+    assert!(find_shell_rect(&shell, KEY_PANEL).is_some());
+    assert!(shell.apply_escape());
+    assert!(shell.open_popover.is_none());
+    move_pointer(&mut shell, &mut buffers, 640, 540);
+    assert!(find_shell_rect(&shell, VIEW_BAR).is_none());
+}
+
+// Catches a bar that goes away under the pointer when Esc closes its popover
+#[test]
+fn esc_with_the_pointer_back_in_the_bar_closes_the_popover_and_keeps_the_bar() {
+    let files = GuestFiles::write("key_popover_back", 1);
+    let (mut shell, mut buffers) = open_file_shell(&files, false);
+    let top = shell.body_rect.min_y;
+    move_pointer(&mut shell, &mut buffers, 300, top + 10);
+    press_key_dots(&mut shell, &mut buffers, 0);
+    buffers.draw(&mut shell);
+    let panel = find_shell_rect(&shell, KEY_PANEL).expect("the popover is open");
+    move_pointer(
+        &mut shell,
+        &mut buffers,
+        panel.x + 10,
+        panel.y + panel.h / 2,
+    );
+    move_pointer(&mut shell, &mut buffers, 300, top + 10);
+    assert!(shell.apply_escape());
+    assert!(shell.open_popover.is_none());
+    move_pointer(&mut shell, &mut buffers, 302, top + 10);
+    assert!(find_shell_rect(&shell, VIEW_BAR).is_some());
+    assert!(find_shell_rect(&shell, KEY_PANEL).is_none());
+}
+
+// Catches a key popover and a menu open at once, a way out of the popover that leaves it open on another View or page
+// or does not ask for a frame, a tab switch whose action leaves it open before the switch, and a fault that closes it
+#[test]
+fn the_menu_and_the_key_popover_share_one_state_and_every_way_out_closes_it() {
+    let files = GuestFiles::write("key_popover_exits", 2);
+    fs::write(&files.paths[1], build_panic_image()).unwrap();
+    let (mut shell, mut buffers) = open_file_shell(&files, true);
+    let is_key_open = |shell: &Shell| matches!(shell.open_popover, Some(ShellPopover::Key { .. }));
+    let menu = find_shell_rect(&shell, MENU).unwrap();
+    press_key_dots(&mut shell, &mut buffers, 0);
+    click_at(&mut shell, &mut buffers, menu.x + 4, menu.y + 4);
+    assert!(matches!(shell.open_popover, Some(ShellPopover::Menu)));
+    press_key_dots(&mut shell, &mut buffers, 0);
+    assert!(is_key_open(&shell));
+    press_key_dots(&mut shell, &mut buffers, 0);
+    assert!(shell.open_popover.is_none());
+
+    press_key_dots(&mut shell, &mut buffers, 0);
+    click_at(&mut shell, &mut buffers, 640, 500);
+    assert!(shell.open_popover.is_none());
+    press_key_dots(&mut shell, &mut buffers, 0);
+    move_pointer(&mut shell, &mut buffers, 640, 500);
+    shell.apply_mouse_button(MouseButton::Right, true, Instant::now(), 1280, 800);
+    shell.apply_mouse_button(MouseButton::Right, false, Instant::now(), 1280, 800);
+    assert!(shell.open_popover.is_none());
+    let tab = find_shell_rect(&shell, item_id(TAB_ID_NAME, shell.tabs[0].serial)).unwrap();
+    let bare_bar = [tab.x + tab.w + 300, tab.y + tab.h / 2];
+    for button in [MouseButton::Right, MouseButton::Middle] {
+        press_key_dots(&mut shell, &mut buffers, 0);
+        move_pointer(&mut shell, &mut buffers, bare_bar[0], bare_bar[1]);
+        let asks_frame = shell.apply_mouse_button(button, true, Instant::now(), 1280, 800);
+        assert!(asks_frame, "{button:?}");
+        assert!(shell.open_popover.is_none(), "{button:?}");
+        shell.apply_mouse_button(button, false, Instant::now(), 1280, 800);
+    }
+
+    press_key_dots(&mut shell, &mut buffers, 0);
+    shell.load_into_view(0, View::open_file(&files.paths[0]), 1280, 800);
+    buffers.draw(&mut shell);
+    assert!(shell.open_popover.is_none());
+    press_key_dots(&mut shell, &mut buffers, 0);
+    drop_files(&mut shell, 640.0, 500.0, &files.paths[..1]);
+    assert!(shell.open_popover.is_none());
+
+    buffers.draw(&mut shell);
+    press_key_dots(&mut shell, &mut buffers, 0);
+    shell.apply_shell_action(NEW_TAB, 1280, 800);
+    shell.select_tab(0);
+    buffers.draw(&mut shell);
+    assert!(shell.open_popover.is_none());
+
+    shell.apply_shell_action(NEW_VIEW, 1280, 800);
+    shell.load_into_view(1, View::open_file(&files.paths[1]), 1280, 800);
+    buffers.draw(&mut shell);
+    buffers.draw(&mut shell);
+    assert!(shell.get_view(1).get_guest().is_some());
+    assert!(!shell.get_view(1).is_running());
+    press_key_dots(&mut shell, &mut buffers, 1);
+    buffers.draw(&mut shell);
+    buffers.draw(&mut shell);
+    assert!(is_key_open(&shell));
+    shell.close_view(1, 1280, 800);
+    buffers.draw(&mut shell);
+    assert!(shell.open_popover.is_none());
+}
+
+// Catches a press on the copy button that closes the popover or copies another text than the key, a done button that the
+// next frame leaves out, a press inside the panel that closes it, and a popover opened again with its button still done
+#[test]
+fn copy_key_returns_the_key_and_a_press_on_its_button_or_the_panel_keeps_the_popover() {
+    let files = GuestFiles::write("key_popover_copy", 1);
+    let (mut shell, mut buffers) = open_file_shell(&files, true);
+    press_key_dots(&mut shell, &mut buffers, 0);
+    buffers.draw(&mut shell);
+    let button = find_shell_rect(&shell, COPY_KEY).expect("the popover holds the copy button");
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    click_at(
+        &mut shell,
+        &mut buffers,
+        button.x + button.w / 2,
+        button.y + button.h / 2,
+    );
+    assert_eq!(
+        take_copied_text(),
+        Some(nak_pack::format_pubkey_hex(&publisher))
+    );
+    assert!(matches!(
+        shell.open_popover,
+        Some(ShellPopover::Key {
+            is_copied: true,
+            ..
+        })
+    ));
+    buffers.draw(&mut shell);
+    assert!(find_shell_rect(&shell, COPY_KEY).is_none());
+    click_at(
+        &mut shell,
+        &mut buffers,
+        button.x + button.w / 2,
+        button.y + button.h / 2,
+    );
+    assert!(shell.open_popover.is_some());
+    let panel = find_shell_rect(&shell, KEY_PANEL).unwrap();
+    click_at(&mut shell, &mut buffers, panel.x + 6, panel.y + 6);
+    assert!(shell.open_popover.is_some());
+    press_key_dots(&mut shell, &mut buffers, 0);
+    press_key_dots(&mut shell, &mut buffers, 0);
+    buffers.draw(&mut shell);
+    assert!(find_shell_rect(&shell, COPY_KEY).is_some());
+}
+
+// Catches a key popover that reaches past a narrow window or past the window from the View at its lower right, or
+// cuts one of its texts at its edge
+#[test]
+fn the_key_popover_stays_inside_a_narrow_window_and_inside_the_window_from_the_lower_right_view() {
+    let files = GuestFiles::write("key_popover_edges", 1);
+    let assert_inside = |shell: &mut Shell, [window_w, window_h]: [i32; 2]| {
+        let panel = find_shell_index(shell, KEY_PANEL).expect("the popover is open");
+        let solver = &shell.shell_solver;
+        let metrics = &mut shell.fonts.metrics;
+        for index in [panel].into_iter().chain(collect_subtree(solver, panel)) {
+            let rect = solver.get_node_rect(index);
+            let is_inside = rect.x >= 0 && rect.y >= 0;
+            let is_inside = is_inside && rect.x + rect.w <= window_w && rect.y + rect.h <= window_h;
+            assert!(is_inside, "{rect:?}");
+            let is_text = !solver.get_element_text(index).is_empty();
+            assert!(
+                !is_text || !has_cut_line(solver, index, metrics),
+                "{rect:?}"
+            );
+        }
+    };
+    let (mut shell, _loads) = open_idle_shell(None);
+    shell.settings.values.always_shows_address_bar = true;
+    shell.render_opening_frame(300, 800);
+    let app = open_remote_app(&mut shell, pack_guest("hello", &TEST_KEY), &TEST_KEY);
+    shell.open_tab(Ok(app), 300, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw_at(&mut shell, 300, 800);
+    let target = find_shell_rect(&shell, item_id(KEY_ID_NAME, 0)).unwrap();
+    shell.record_pointer(PhysicalPosition::new(
+        f64::from(target.x + target.w / 2),
+        f64::from(target.y + target.h / 2),
+    ));
+    buffers.draw_at(&mut shell, 300, 800);
+    shell.apply_mouse_button(MouseButton::Left, true, Instant::now(), 300, 800);
+    shell.apply_mouse_button(MouseButton::Left, false, Instant::now(), 300, 800);
+    buffers.draw_at(&mut shell, 300, 800);
+    assert_inside(&mut shell, [300, 800]);
+
+    let (mut shell, mut buffers) = open_file_shell(&files, true);
+    for _ in 0..3 {
+        shell.apply_shell_action(NEW_VIEW, 1280, 800);
+        let index = shell.get_tab().views.len() - 1;
+        shell.load_into_view(index, View::open_file(&files.paths[0]), 1280, 800);
+    }
+    buffers.draw(&mut shell);
+    let lower_right = (0..4)
+        .max_by_key(|&index| {
+            let rect = find_shell_rect(&shell, item_id(KEY_ID_NAME, index as u32)).unwrap();
+            (rect.y, rect.x)
+        })
+        .unwrap();
+    press_key_dots(&mut shell, &mut buffers, lower_right);
+    buffers.draw(&mut shell);
+    assert_inside(&mut shell, [1280, 800]);
 }
 
 // Catches a nak load that opens no bar, a bar that stays past its deadline or after a click in its pane, a bar that closes under the pointer, and a Reload with the same key that opens the bar again.
@@ -8692,9 +9122,7 @@ fn collect_addresses(shell: &Shell) -> Vec<String> {
 }
 
 fn open_workspace_guest(files: &GuestFiles, name: &str) -> Shell {
-    build_guests();
-    let packed = nak_pack::pack(&read_guest_elf(name), &TEST_KEY).unwrap();
-    fs::write(&files.paths[0], packed.image).unwrap();
+    fs::write(&files.paths[0], pack_guest(name, &TEST_KEY)).unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
     shell.fonts = HostFonts::with_empty_system();
     shell.render_opening_frame(1280, 800);
@@ -9194,9 +9622,58 @@ fn read_scroll_thumb(shell: &Shell, index: usize) -> ScrollThumb {
         .unwrap()
 }
 
-fn find_shell_rect(shell: &Shell, id: u64) -> Option<NodeRect> {
+fn collect_shell_dots(shell: &Shell, id: u64) -> Vec<u32> {
+    let index = find_shell_index(shell, id);
+    index.map_or_else(Vec::new, |index| {
+        collect_dot_colors(&shell.shell_solver, index)
+    })
+}
+
+fn collect_tab_dots(shell: &Shell, index: usize) -> Vec<u32> {
+    collect_shell_dots(shell, item_id(TAB_ID_NAME, shell.tabs[index].serial))
+}
+
+fn pack_guest(name: &str, signing_key: &[u8; 32]) -> Vec<u8> {
+    build_guests();
+    nak_pack::pack(&read_guest_elf(name), signing_key)
+        .unwrap()
+        .image
+}
+
+fn open_remote_app(shell: &mut Shell, image: Vec<u8>, signing_key: &[u8; 32]) -> View {
+    let mut view = View::open_remote(parse_public_remote(), &shell.net, &mut shell.pins);
+    let publisher = nak_pack::derive_pubkey(signing_key);
+    let fetched = FetchedBody {
+        body: image,
+        ..build_fetched_body(publisher, "app")
+    };
+    view.finish_load(Ok(fetched), &mut shell.pins);
+    view
+}
+
+fn open_file_shell(files: &GuestFiles, always_shows_bar: bool) -> (Shell, FrameBuffers) {
+    fs::write(&files.paths[0], counted_loop_image(1)).unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.settings.values.always_shows_address_bar = always_shows_bar;
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    (shell, buffers)
+}
+
+fn press_key_dots(shell: &mut Shell, buffers: &mut FrameBuffers, index: usize) {
+    let target = item_id(KEY_ID_NAME, index as u32);
+    let rect = find_shell_rect(shell, target).expect("the bar shows the dots of the key");
+    click_at(shell, buffers, rect.x + rect.w / 2, rect.y + rect.h / 2);
+}
+
+fn find_shell_index(shell: &Shell, id: u64) -> Option<usize> {
     let elements = shell.shell_solver.elements();
-    let index = elements.iter().position(|element| element.id == id)?;
+    elements.iter().position(|element| element.id == id)
+}
+
+fn find_shell_rect(shell: &Shell, id: u64) -> Option<NodeRect> {
+    let index = find_shell_index(shell, id)?;
     Some(shell.shell_solver.get_node_rect(index))
 }
 

@@ -4,7 +4,7 @@
 //! `text_color` of its element.
 
 /// Number of built-in `icon::*` PUA characters the Host rasterizes.
-pub const COUNT: u32 = 17;
+pub const COUNT: u32 = 18;
 /// A cross.
 pub const CLOSE: char = '\u{E000}';
 /// Three horizontal bars.
@@ -39,3 +39,5 @@ pub const RESIZE_Y: char = '\u{E00E}';
 pub const CHEVRON_RIGHT: char = '\u{E00F}';
 /// A chevron that points down, the mark of an open disclosure.
 pub const CHEVRON_DOWN: char = '\u{E010}';
+/// A circle around a lowercase i, the mark of more information.
+pub const INFO: char = '\u{E011}';

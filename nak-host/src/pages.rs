@@ -58,6 +58,27 @@ const PIN_PAGE_MAX_WIDTH: u16 = 720;
 const PIN_PAGE_GAP: u16 = 16;
 const KEY_LINE_GAP: u16 = 4;
 const KEY_GROUP_DIGITS: usize = 8;
+const KEY_DOT_SIZE: u16 = 5;
+const KEY_DOT_GAP: u16 = 2;
+const KEY_DOT_COLORS: [u32; 16] = [
+    0xE619_4BFF,
+    0xF582_31FF,
+    0xFFE1_19FF,
+    0x84E1_2EFF,
+    0x3CB4_4BFF,
+    0xAAFF_C3FF,
+    0x00BF_A5FF,
+    0x42D4_F4FF,
+    0x5B7B_F0FF,
+    0xDCBE_FFFF,
+    0xB45E_E8FF,
+    0xF032_E6FF,
+    0xFF70_96FF,
+    0xB579_3AFF,
+    0xFFFF_FFFF,
+    0xA9A9_A9FF,
+];
+const TAB_DOTS_ON_COLORS: [u32; 3] = [KEY_DOT_COLORS[0], KEY_DOT_COLORS[4], KEY_DOT_COLORS[8]];
 const TRACK_SHORTCUT: &str = "Shift+click scrollbar";
 const SCROLL_BY_PAGE_TOWARD_POINTER: &str = "Scroll one page toward click";
 const JUMP_TO_CLICKED_SPOT_LABEL: &str = "Jump to clicked spot";
@@ -76,6 +97,8 @@ const FETCH_SYMBOLS_ON_LOAD: u64 = id("settings_fetch_symbols_on_load");
 const DEFAULT_ZOOM_ID_NAME: &str = "settings_default_zoom";
 const UI_ZOOM_ID_NAME: &str = "settings_ui_zoom";
 const WHEEL_ZOOM_TOGGLE: u64 = id("settings_wheel_zoom");
+const TAB_DOTS_TOGGLE: u64 = id("settings_tab_dots");
+const TAB_DOTS_INFO: u64 = id("settings_tab_dots_info");
 const REGISTER: u64 = id("settings_register");
 const UNREGISTER: u64 = id("settings_unregister");
 const OPEN_LATEST_CRASH_REPORT: u64 = id("settings_open_latest_crash_report");
@@ -234,7 +257,7 @@ pub fn build_pin_failure_page(
         .expand_w()
         .gap(PIN_PAGE_GAP)
         .max_w(PIN_PAGE_MAX_WIDTH);
-    let host = remote.format_host();
+    let host = remote.format_host_with_port();
     ui.container(page, |ui| {
         ui.container(column, |ui| match error {
             LoadError::PinMismatch {
@@ -321,6 +344,7 @@ pub fn find_settings_action(id: u64, values: &Settings) -> Option<SettingsAction
         FETCH_SYMBOLS_ON_FAULT => SettingsAction::FetchSymbolsOnFault,
         FETCH_SYMBOLS_ON_LOAD => SettingsAction::FetchSymbolsOnLoad,
         WHEEL_ZOOM_TOGGLE => SettingsAction::ToggleWheelZoom,
+        TAB_DOTS_TOGGLE => SettingsAction::ToggleTabDots,
         REGISTER => SettingsAction::Register,
         UNREGISTER => SettingsAction::Unregister,
         OPEN_LATEST_CRASH_REPORT => SettingsAction::OpenLatestCrashReport,
@@ -354,6 +378,33 @@ pub fn find_settings_action(id: u64, values: &Settings) -> Option<SettingsAction
     (!is_already_selected).then_some(action)
 }
 
+pub fn pick_key_colors(key: &[u8; 32]) -> [u32; 3] {
+    [0, 1, 2].map(|index| KEY_DOT_COLORS[usize::from(key[index] & 0x0F)])
+}
+
+pub fn write_key_dots(ui: &mut Ui<&mut LayoutSolver>, key: &[u8; 32]) {
+    write_dot_triangle(ui, pick_key_colors(key));
+}
+
+/// A key on a line under its dots and its label, in 8 groups of 8 hex digits, so a narrow pane wraps the line between
+/// two groups.
+pub fn write_key(ui: &mut Ui<&mut LayoutSolver>, label: &str, key: &[u8; 32]) {
+    let hex = encode_pubkey_hex(key);
+    let groups: Vec<&str> = hex
+        .chunks(KEY_GROUP_DIGITS)
+        .map(|group| std::str::from_utf8(group).expect("ASCII hex digits"))
+        .collect();
+    let line = groups.join(" ");
+    ui.container(Style::new().gap(KEY_LINE_GAP), |ui| {
+        let head = Style::new().row().center_cross().gap(CONTROL_GAP);
+        ui.container(head, |ui| {
+            write_key_dots(ui, key);
+            ui.text(Style::new().wrap(), label);
+        });
+        ui.text(Style::new().mono().wrap(), line.as_str());
+    });
+}
+
 struct ShortcutGroup {
     title: &'static str,
     shortcuts: &'static [(&'static str, &'static str)],
@@ -371,6 +422,22 @@ struct SettingStyles {
     text: Style,
 }
 
+struct SettingLabel<'a> {
+    text: &'a str,
+    info: Option<(u64, &'a str)>,
+    dot_colors: Option<[u32; 3]>,
+}
+
+impl<'a> From<&'a str> for SettingLabel<'a> {
+    fn from(text: &'a str) -> Self {
+        Self {
+            text,
+            info: None,
+            dot_colors: None,
+        }
+    }
+}
+
 fn write_saved_key(ui: &mut Ui<&mut LayoutSolver>, saved: &HostPin, now_secs: u64) {
     let label = format_pinned_date(saved.pinned_at, now_secs).map_or_else(
         || "Saved key".to_owned(),
@@ -380,7 +447,7 @@ fn write_saved_key(ui: &mut Ui<&mut LayoutSolver>, saved: &HostPin, now_secs: u6
 }
 
 fn write_line(ui: &mut Ui<&mut LayoutSolver>, text: &str) {
-    ui.text(Style::new(), text);
+    ui.text(Style::new().wrap(), text);
 }
 
 /// The first button is the main action of the row, the others are secondary.
@@ -394,20 +461,6 @@ fn write_buttons(ui: &mut Ui<&mut LayoutSolver>, buttons: &[(u64, &str)]) {
             };
             ui.button(id, label, variant);
         }
-    });
-}
-
-/// A key on a line under its label, in 8 groups of 8 hex digits, so a narrow pane wraps the line between two groups.
-fn write_key(ui: &mut Ui<&mut LayoutSolver>, label: &str, key: &[u8; 32]) {
-    let hex = encode_pubkey_hex(key);
-    let groups: Vec<&str> = hex
-        .chunks(KEY_GROUP_DIGITS)
-        .map(|group| std::str::from_utf8(group).expect("ASCII hex digits"))
-        .collect();
-    let line = groups.join(" ");
-    ui.container(Style::new().gap(KEY_LINE_GAP), |ui| {
-        ui.text(Style::new(), label);
-        ui.text(Style::new().mono(), line.as_str());
     });
 }
 
@@ -657,6 +710,25 @@ fn write_tab_settings(
                 ],
             );
         });
+        write_separator(ui);
+        let dots_notes = [
+            "Three colored dots before the title of each tab, derived from the publisher's public key",
+            "Helps tell publishers apart at a glance",
+        ];
+        let dots_info = "A different key can have the same colors, so the dots are not a complete proof of authenticity. Authenticity is assured by the full publisher key, which nak checks on every load.";
+        let dot_colors = if values.shows_tab_dots {
+            TAB_DOTS_ON_COLORS
+        } else {
+            [ui.theme.text_muted; 3]
+        };
+        let dots_label = SettingLabel {
+            text: "Publisher key dots on tabs",
+            info: Some((TAB_DOTS_INFO, dots_info)),
+            dot_colors: Some(dot_colors),
+        };
+        write_setting(ui, styles, dots_label, &dots_notes, |ui| {
+            ui.toggle(TAB_DOTS_TOGGLE, "", values.shows_tab_dots);
+        });
     });
 }
 
@@ -745,7 +817,7 @@ fn write_system_settings(
             }
             None => {
                 ui.container(styles.row, |ui| {
-                    write_setting_text(ui, styles, "Data folder", &["Unavailable"]);
+                    write_setting_text(ui, styles, "Data folder".into(), &["Unavailable"]);
                 });
             }
         }
@@ -786,10 +858,10 @@ fn write_section(
     });
 }
 
-fn write_setting(
+fn write_setting<'a>(
     ui: &mut Ui<&mut LayoutSolver>,
     styles: SettingStyles,
-    label: &str,
+    label: impl Into<SettingLabel<'a>>,
     notes: &[&str],
     controls: impl FnOnce(&mut Ui<&mut LayoutSolver>),
 ) {
@@ -802,7 +874,7 @@ fn write_setting(
     // A wrap row stacks its lines from its top, so the row around it centers one line of text and controls in the least height
     ui.container(styles.row, |ui| {
         ui.container(lines, |ui| {
-            write_setting_text(ui, styles, label, notes);
+            write_setting_text(ui, styles, label.into(), notes);
             let controls_style = Style::new().row().wrap().center_cross().gap(CONTROL_GAP);
             ui.container(controls_style, controls);
         });
@@ -812,16 +884,52 @@ fn write_setting(
 fn write_setting_text(
     ui: &mut Ui<&mut LayoutSolver>,
     styles: SettingStyles,
-    label: &str,
+    label: SettingLabel<'_>,
     notes: &[&str],
 ) {
     ui.container(styles.text, |ui| {
         let label_style = Style::new().wrap().font_size(LABEL_FONT_PX);
-        ui.text(label_style, label);
+        if label.info.is_none() && label.dot_colors.is_none() {
+            ui.text(label_style, label.text);
+        } else {
+            let title = Style::new().row().center_cross().gap(CONTROL_GAP);
+            ui.container(title, |ui| {
+                if let Some(colors) = label.dot_colors {
+                    write_dot_triangle(ui, colors);
+                }
+                ui.text(label_style, label.text);
+                if let Some((info_id, info)) = label.info {
+                    let icon_style = Style::new()
+                        .id(info_id)
+                        .font_size(LABEL_FONT_PX)
+                        .text_color(ui.theme.text_muted);
+                    ui.text(icon_style, icon_text(icon::INFO));
+                    ui.tooltip(info);
+                }
+            });
+        }
         let note_style = Style::new().wrap().expand_w();
         for note in notes {
             ui.text(note_style, *note);
         }
+    });
+}
+
+fn write_dot_triangle(ui: &mut Ui<&mut LayoutSolver>, [top, left, right]: [u32; 3]) {
+    let dot = |color| {
+        Style::new()
+            .w(KEY_DOT_SIZE)
+            .h(KEY_DOT_SIZE)
+            .radius(KEY_DOT_SIZE.div_ceil(2))
+            .bg(color)
+    };
+    let column = Style::new().col().center_cross().gap(KEY_DOT_GAP);
+    ui.container(column, |ui| {
+        ui.element(dot(top));
+        ui.container(Style::new().row().gap(KEY_DOT_GAP), |ui| {
+            ui.element(dot(left));
+            ui.element(dot(right));
+        });
     });
 }
 
@@ -914,13 +1022,14 @@ mod tests {
     use crate::data_dir::DataDir;
     use crate::data_dir::tests::TempDir;
     use crate::glyphs::HostFonts;
-    use crate::layout::tests::DeterministicFonts;
+    use crate::layout::tests::{DeterministicFonts, collect_dot_colors, find_element};
     use crate::layout::{ClipRect, NodeRect};
     use crate::settings::tests::read_temp_settings;
     use crate::settings::{CrashReports, Settings};
     use nak_abi::element::{
         CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY,
-        CURSOR_NOT_ALLOWED, DISABLED_ID, LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED, UiElement,
+        CURSOR_NOT_ALLOWED, DISABLED_ID, LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED, ROLE_TOOLTIP,
+        UiElement,
     };
 
     const PANE_WIDTHS: [i32; 5] = [320, 480, 640, 900, 1400];
@@ -1025,6 +1134,7 @@ mod tests {
             SettingsAction::ShowHomeOnEveryTab,
             SettingsAction::NeverShowHome,
             SettingsAction::AlwaysShowAddressBar,
+            SettingsAction::ToggleTabDots,
             SettingsAction::FetchSymbolsOnLoad,
             SettingsAction::Register,
         ];
@@ -1061,6 +1171,7 @@ mod tests {
             SettingsAction::ShowHomeOnLastTab,
             SettingsAction::ShowHomeOnEveryTab,
             SettingsAction::AutoHideAddressBar,
+            SettingsAction::ToggleTabDots,
             SettingsAction::FetchSymbolsOnFault,
             SettingsAction::Unregister,
             SettingsAction::OpenLatestCrashReport,
@@ -1294,6 +1405,7 @@ mod tests {
                     controls: solver.get_node_rect(children[1]),
                     descendants: (row + 1..elements.len())
                         .take_while(|&index| is_inside(index, row))
+                        .filter(|&index| elements[index].role != ROLE_TOOLTIP)
                         .collect(),
                 }
             })
@@ -1375,5 +1487,40 @@ mod tests {
             let pressed = solver.hit_test(x, y);
             assert!(find_settings_action(pressed, &Settings::default()).is_none());
         }
+    }
+
+    // Catches a setting of the tab dots without the triangle in its title, or with the colors of one state in the other
+    #[test]
+    fn the_setting_of_the_tab_dots_draws_its_triangle_in_color_when_on_and_muted_when_off() {
+        let mut settings = SettingsState::default();
+        for is_on in [true, false] {
+            settings.values.shows_tab_dots = is_on;
+            let solver = solve_settings_page(&settings, WIDE_PANE);
+            let solved = collect_settings(&solver);
+            let setting = &solved[find_setting_index(&solver, &solved, TAB_DOTS_TOGGLE)];
+            let info = find_element(&solver, TAB_DOTS_INFO);
+            assert!(setting.descendants.contains(&info));
+            let title = solver.elements()[info].parent_idx as usize;
+            let muted = solver.elements()[info].text_color;
+            let expected = if is_on {
+                TAB_DOTS_ON_COLORS
+            } else {
+                [muted; 3]
+            };
+            assert_eq!(collect_dot_colors(&solver, title), expected, "{is_on}");
+        }
+    }
+
+    // Catches dots read from another half byte or another byte of the key, and a palette where two values share a color
+    #[test]
+    fn the_three_dots_of_a_key_take_the_low_half_of_its_first_three_bytes() {
+        let mut key = [0; 32];
+        key[..3].copy_from_slice(&[0x10, 0x2F, 0xA3]);
+        let palette = KEY_DOT_COLORS;
+        assert_eq!(pick_key_colors(&key), [palette[0], palette[15], palette[3]]);
+        let mut colors = palette.to_vec();
+        colors.sort_unstable();
+        colors.dedup();
+        assert_eq!(colors.len(), palette.len());
     }
 }

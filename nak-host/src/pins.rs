@@ -17,7 +17,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use crate::data_dir::{format_file_error, rename_under_lock, update_atomically};
-use crate::net::{KeySource, LoadError, RemoteAddress, WakeProxy};
+use crate::net::{
+    KeySource, LoadError, RemoteAddress, WakeProxy, format_host_with_port, is_public_server_name,
+};
 use nak_abi::delegation::validate_dns_name;
 use nak_abi::nak_file::NakHeader;
 
@@ -63,6 +65,13 @@ impl KeyStatus {
 pub enum PinStoreError {
     Damaged(String),
     Newer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SameKey {
+    pub first_host: Option<String>,
+    pub more_hosts: usize,
+    pub other_apps: usize,
 }
 
 #[rustfmt::skip]
@@ -238,6 +247,37 @@ impl PinStore {
         self.write_error.as_deref()
     }
 
+    pub fn find_same_key(
+        &mut self,
+        genesis: &[u8; 32],
+        own_host: Option<&RemoteAddress>,
+        own_app: &[u8; 16],
+    ) -> Option<SameKey> {
+        self.refresh();
+        self.check_ready().ok()?;
+        let own_host = own_host.map(HostKey::from_remote);
+        let mut hosts = (self.pins.hosts.iter())
+            .filter(|(key, saved)| {
+                saved.value.genesis == *genesis
+                    && Some(*key) != own_host.as_ref()
+                    && is_public_server_name(&key.host)
+            })
+            .map(|(key, _)| key);
+        let first_host = hosts
+            .next()
+            .map(|key| format_host_with_port(&key.host, key.port));
+        let more_hosts = hosts.count();
+        let other_apps = (self.pins.floors.keys())
+            .filter(|key| key.genesis == *genesis && key.app_id != *own_app)
+            .count();
+        let same_key = SameKey {
+            first_host,
+            more_hosts,
+            other_apps,
+        };
+        (same_key.first_host.is_some() || other_apps > 0).then_some(same_key)
+    }
+
     /// Takes the answers of the writer, then reads the file again when its trailer moved and a write is not in flight.
     fn refresh(&mut self) {
         self.take_writer_answers();
@@ -379,6 +419,11 @@ pub fn format_pinned_date(pinned_at: u64, now_secs: u64) -> Option<String> {
     let days = (pinned_at / SECS_PER_DAY) as i64;
     let (year, month, day) = calculate_civil_date(days);
     Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// The key that the identity of a publisher starts from. It is the key of the header until a publisher rotates its key.
+pub(crate) fn read_genesis_key(header: &NakHeader) -> [u8; 32] {
+    header.pubkey
 }
 
 #[rustfmt::skip]
@@ -706,11 +751,6 @@ fn write_batch(dir: &Path, batch: &[PinChange]) -> Result<Written, WriteError> {
     Ok(written.expect("a write that passed encoded its pins"))
 }
 
-/// The key that the identity of a publisher starts from. It is the key of the header until a publisher rotates its key.
-fn read_genesis_key(header: &NakHeader) -> [u8; 32] {
-    header.pubkey
-}
-
 fn read_capped(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?
@@ -817,6 +857,10 @@ impl PinStore {
 
     pub fn is_unread(&self) -> bool {
         self.seen == Seen::Unread
+    }
+
+    pub fn has_changes_to_write(&self) -> bool {
+        self.in_flight.is_some() || !self.pending.is_empty()
     }
 
     pub fn replace_clock(&mut self, read_unix_secs: fn() -> u64) {

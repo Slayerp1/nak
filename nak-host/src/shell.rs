@@ -31,7 +31,7 @@ use crate::net::{
 use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
 use crate::pages::{HostPage, PinFailureAction, find_pin_failure_action, find_settings_action};
-use crate::pins::{PinStore, PinStoreError};
+use crate::pins::{PinStore, PinStoreError, SameKey};
 use crate::renderer::{FrameSlot, ImageTable, RING_SLOT_PRIMITIVES};
 use crate::scale::{
     compose_scale, find_zoom_step, resolve_scale_permille, to_device_font_size, to_device_px,
@@ -47,8 +47,8 @@ use crate::view::{
 };
 use decode_threads::{DecodeReply, DecodeThreads, order_decode_requests};
 use devtools::{
-    DEVTOOLS_TABS, DevTools, DevToolsTab, ENGINE, InspectedElement, PRESENT_MODE, write_devtools,
-    write_inspector_boxes,
+    DEVTOOLS_TABS, DevTools, DevToolsTab, ENGINE, InspectedElement, PRESENT_MODE, format_hex,
+    write_devtools, write_inspector_boxes,
 };
 use guest_input::{
     Capture, calculate_logical_key, calculate_modifiers, calculate_wheel, find_hid_scancode,
@@ -71,11 +71,12 @@ use shortcuts::{ShellAction, find_shortcut_action, is_letter_key};
 pub(crate) use tab::MAX_VIEWS;
 use tab::Tab;
 use ui::{
-    ADDRESS_ID_NAME, BAR_RELOAD_ID_NAME, BarTip, BarTips, CutTip, DEVTOOLS, DISMISS_OPEN_ERROR,
-    DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS, MENU, MENU_DEVTOOLS, NEW_TAB,
-    NEW_VIEW, OPEN_LICENSES, OPEN_SETTINGS, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, SPLIT,
-    TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME, write_active_border,
-    write_autoscroll_ring, write_cells, write_cut_tip, write_dividers, write_window_bar,
+    ADDRESS_ID_NAME, BAR_RELOAD_ID_NAME, BarTip, BarTips, COPY_KEY, CutTip, DEVTOOLS,
+    DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS, KEY_ID_NAME,
+    KEY_PANEL, MENU, MENU_DEVTOOLS, NEW_TAB, NEW_VIEW, OPEN_LICENSES, OPEN_SETTINGS,
+    RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME,
+    ZOOM_RESET_ID_NAME, write_active_border, write_autoscroll_ring, write_cells, write_cut_tip,
+    write_dividers, write_window_bar,
 };
 use workers::RenderWorkers;
 
@@ -157,7 +158,7 @@ pub struct Shell {
     mode                   : Mode,
     revealed_view          : Option<usize>,
     exit_requested         : bool,
-    menu_visible           : bool,
+    open_popover           : Option<ShellPopover>,
     shell_tips             : TipState,
     cut_tip_anchor         : Option<u32>,
     bar_tips               : Vec<BarTip>,
@@ -224,7 +225,7 @@ impl Shell {
             mode: Mode::Idle,
             revealed_view: None,
             exit_requested: false,
-            menu_visible: false,
+            open_popover: None,
             shell_tips: TipState::default(),
             cut_tip_anchor: None,
             bar_tips: Vec::new(),
@@ -937,11 +938,15 @@ impl Shell {
             }
             (MouseButton::Left, false) => self.end_drag() || was_pressed,
             (MouseButton::Middle, true) => {
-                self.close_tab_under_pointer(window_w, window_h) || self.start_autoscroll()
+                let dismissed = self.dismiss_on_press(self.find_shell_hot_id());
+                let acted =
+                    self.close_tab_under_pointer(window_w, window_h) || self.start_autoscroll();
+                acted || dismissed
             }
             (MouseButton::Right, true) => {
+                let dismissed = self.dismiss_on_press(self.find_shell_hot_id());
                 let index = self.find_pointer_view(self.find_shell_hot_id());
-                index.is_some_and(|index| {
+                let acted = index.is_some_and(|index| {
                     // A right press makes its View active as a left press does, so Esc and the keys reach its context menu
                     let is_activated = index != self.get_tab().active_view;
                     self.activate_view(index);
@@ -954,7 +959,8 @@ impl Shell {
                     let has_dismissed = !had_events && self.get_view(index).has_unsent_events();
                     let sent = delivers && self.send_pointer_button(index, button, true);
                     sent || has_dismissed || is_activated
-                })
+                });
+                acted || dismissed
             }
             _ => false,
         };
@@ -1146,6 +1152,7 @@ impl Shell {
         let is_first_file = !mem::replace(&mut self.input.pending_drop, true);
         self.input.pending_shell_change = true;
         self.release_capture();
+        self.open_popover = None;
         self.revealed_view = None;
         self.body_rect = calculate_body_rect(window_w, window_h, self.scale_permille());
         let body_rect = self.body_rect;
@@ -1209,14 +1216,7 @@ impl Shell {
                     self.open_address(window_w, window_h);
                     true
                 }
-                Key::Named(NamedKey::Escape)
-                    if self.menu_visible || self.get_address_edit().is_some() =>
-                {
-                    self.menu_visible = false;
-                    self.close_address_edit();
-                    true
-                }
-                Key::Named(NamedKey::Escape) => self.dismiss_innermost_layer(),
+                Key::Named(NamedKey::Escape) => self.apply_escape(),
                 _ => false,
             }
         };
@@ -2205,8 +2205,9 @@ impl Shell {
     }
 
     fn apply_shell_action(&mut self, id: u64, window_w: u32, window_h: u32) -> bool {
-        if id != MENU {
-            self.menu_visible = false;
+        let key_view = self.find_view_index(KEY_ID_NAME, id);
+        if ![MENU, COPY_KEY, KEY_PANEL].contains(&id) && key_view.is_none() {
+            self.close_popover();
         }
         if let Some(devtools_tab) = DEVTOOLS_TABS
             .into_iter()
@@ -2216,7 +2217,15 @@ impl Shell {
             return true;
         }
         match id {
-            MENU => self.menu_visible = !self.menu_visible,
+            MENU if matches!(self.open_popover, Some(ShellPopover::Menu)) => {
+                self.close_popover();
+            }
+            MENU => self.open_popover = Some(ShellPopover::Menu),
+            COPY_KEY => {
+                if let Some(text) = self.copy_open_key() {
+                    write_clipboard(&text);
+                }
+            }
             ZOOM_IN | ZOOM_OUT => {
                 let index = self.get_tab().active_view;
                 let steps = if id == ZOOM_IN { 1 } else { -1 };
@@ -2278,6 +2287,12 @@ impl Shell {
                     self.activate_view(index);
                 } else if let Some(index) = self.find_view_index(RESUME_ID_NAME, id) {
                     self.get_view_mut(index).resume();
+                } else if let Some(index) = key_view {
+                    if self.find_key_popover_view() == Some(index) {
+                        self.close_popover();
+                    } else {
+                        self.open_key_popover(index);
+                    }
                 } else if let Some(index) = self.find_view_index(ZOOM_RESET_ID_NAME, id) {
                     self.zoom_view(index, self.settings.values.default_zoom_pct);
                 } else {
@@ -2375,12 +2390,20 @@ impl Shell {
     }
 
     fn build_shell_ui(&mut self, window_w: u32) {
+        // @INVARIANT A key popover belongs to the View of its serial in the active tab, so a reload, a load, a closed View and
+        // a tab switch close it in the next shell frame
+        let key_popover_view = self.find_key_popover_view();
+        if key_popover_view.is_none() && matches!(self.open_popover, Some(ShellPopover::Key { .. }))
+        {
+            self.open_popover = None;
+        }
         let scale_permille = self.scale_permille();
         let view_rects = self.calculate_view_rects();
         let cut_tip = self.find_cut_tip(&view_rects);
         let revealed_view = self.revealed_view;
         let has_settings_warning = self.settings.get_banner().is_some();
         let always_shows_address_bar = self.settings.values.always_shows_address_bar;
+        let shows_tab_dots = self.settings.values.shows_tab_dots;
         let default_zoom_pct = self.settings.values.default_zoom_pct;
         let tabs = &self.tabs;
         let active = self.active;
@@ -2400,7 +2423,8 @@ impl Shell {
             _ => None,
         };
         let has_capture = self.has_capture();
-        let menu_visible = self.menu_visible;
+        let menu_visible = matches!(self.open_popover, Some(ShellPopover::Menu));
+        let popover = self.open_popover.as_ref();
         let mut tips = BarTips {
             shown_id: self.shell_tips.shown().map(|tip| tip.id),
             anchors: mem::take(&mut self.bar_tips),
@@ -2430,6 +2454,7 @@ impl Shell {
                 has_capture,
                 has_settings_warning,
                 menu_visible,
+                shows_tab_dots,
                 &mut tips,
                 scale_permille,
             );
@@ -2440,6 +2465,7 @@ impl Shell {
                 edited,
                 revealed_view,
                 always_shows_address_bar,
+                popover.zip(key_popover_view),
                 &mut tips,
             );
             let dividers = tab.calculate_dividers(body_rect);
@@ -2825,18 +2851,15 @@ impl Shell {
         was_pressed
     }
 
-    fn dismiss_on_press(&mut self, shell_clicked_id: u64) {
-        if shell_clicked_id != MENU && mem::take(&mut self.menu_visible) {
-            self.input.pending_shell_change = true;
-        }
+    fn dismiss_on_press(&mut self, shell_clicked_id: u64) -> bool {
+        let closed_popover = !self.is_press_on_popover(shell_clicked_id) && self.close_popover();
         // @INVARIANT A press on a tab or on the new tab button leaves the typed address open, so the tab switch can keep it in
         // its tab
-        if ![DISMISS_OPEN_ERROR, NEW_TAB].contains(&shell_clicked_id)
+        let closed_edit = ![DISMISS_OPEN_ERROR, NEW_TAB].contains(&shell_clicked_id)
             && !self.is_active_address(shell_clicked_id)
             && self.find_tab_by_id(shell_clicked_id).is_none()
-        {
-            self.close_address_edit();
-        }
+            && self.close_address_edit();
+        closed_popover || closed_edit
     }
 
     fn activate_view(&mut self, index: usize) {
@@ -3150,7 +3173,10 @@ impl Shell {
     // keeps stepping the zoom of the pane
     fn find_wheel_zoom_view(&self, shell_hot_id: u64) -> Option<usize> {
         let over_page = self.find_pointer_view(shell_hot_id);
-        if over_page.is_some() || self.menu_visible || matches!(self.mode, Mode::Dragging(_)) {
+        if over_page.is_some()
+            || self.open_popover.is_some()
+            || matches!(self.mode, Mode::Dragging(_))
+        {
             return over_page;
         }
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
@@ -3302,10 +3328,13 @@ impl Shell {
         };
     }
 
-    fn close_address_edit(&mut self) {
-        if matches!(self.mode, Mode::EditingAddress { .. }) {
+    fn close_address_edit(&mut self) -> bool {
+        let is_editing = matches!(self.mode, Mode::EditingAddress { .. });
+        if is_editing {
             self.mode = Mode::Idle;
         }
+        self.input.pending_shell_change |= is_editing;
+        is_editing
     }
 
     // A pane that loses activation, the address bar or a selection of the shell leaves no text field and no control with
@@ -3697,7 +3726,7 @@ impl Shell {
     fn can_capture_by_enter(&self) -> bool {
         let view = self.get_active_view();
         matches!(self.mode, Mode::Idle)
-            && !self.menu_visible
+            && self.open_popover.is_none()
             && view.wants_capture()
             && view.input.keyboard_focus == 0
             && view.input.field_edit.is_none()
@@ -3901,7 +3930,7 @@ impl Shell {
     }
 
     fn find_reveal_zone_view(&self) -> Option<usize> {
-        if self.menu_visible {
+        if self.open_popover.is_some() {
             return None;
         }
         let mouse_x = i32::from(self.input.mouse_x);
@@ -3921,6 +3950,80 @@ impl Shell {
         };
         let always_shows_address_bar = self.settings.values.always_shows_address_bar;
         (!is_bar_always_shown(&tab.views[index], always_shows_address_bar)).then_some(index)
+    }
+
+    fn apply_escape(&mut self) -> bool {
+        if self.open_popover.is_none() && self.get_address_edit().is_none() {
+            return self.dismiss_innermost_layer();
+        }
+        self.close_popover();
+        self.close_address_edit();
+        true
+    }
+
+    /// Clears the open popover. A key popover leaves the bar of its View revealed while that bar holds the pointer.
+    fn close_popover(&mut self) -> bool {
+        if let Some(index) = self.find_key_popover_view()
+            && self.is_pointer_in_bar(index)
+        {
+            self.revealed_view = Some(index);
+        }
+        let was_open = self.open_popover.take().is_some();
+        self.input.pending_shell_change |= was_open;
+        was_open
+    }
+
+    fn find_key_popover_view(&self) -> Option<usize> {
+        let Some(ShellPopover::Key { serial, .. }) = &self.open_popover else {
+            return None;
+        };
+        (self.get_tab().views.iter())
+            .position(|view| view.serial() == *serial && view.get_guest().is_some())
+    }
+
+    fn open_key_popover(&mut self, index: usize) {
+        let view = self.get_view(index);
+        let Some(guest) = view.get_guest() else {
+            return;
+        };
+        let serial = view.serial();
+        let genesis = *guest.genesis_key();
+        let remote = guest.remote().cloned();
+        let app_id = guest.read_header().app_id;
+        let same_key = self.pins.find_same_key(&genesis, remote.as_ref(), &app_id);
+        self.open_popover = Some(ShellPopover::Key {
+            serial,
+            same_key,
+            is_copied: false,
+        });
+        self.input.pending_shell_change = true;
+    }
+
+    fn copy_open_key(&mut self) -> Option<String> {
+        let index = self.find_key_popover_view()?;
+        let hex = format_hex(self.get_view(index).get_guest()?.genesis_key());
+        if let Some(ShellPopover::Key { is_copied, .. }) = &mut self.open_popover {
+            *is_copied = true;
+        }
+        self.input.pending_shell_change = true;
+        Some(hex)
+    }
+
+    // A press on the anchor of the open popover or inside its panel keeps it, so the anchor toggles it and its buttons
+    // take the press
+    fn is_press_on_popover(&self, shell_clicked_id: u64) -> bool {
+        let anchor = match &self.open_popover {
+            None => return false,
+            Some(ShellPopover::Menu) => MENU,
+            Some(ShellPopover::Key { .. }) => match self.find_key_popover_view() {
+                Some(index) => item_id(KEY_ID_NAME, index as u32),
+                None => return false,
+            },
+        };
+        let [mouse_x, mouse_y] = [self.input.mouse_x.into(), self.input.mouse_y.into()];
+        shell_clicked_id == anchor
+            || (self.shell_solver.find_hot_index(mouse_x, mouse_y))
+                .is_some_and(|index| self.shell_solver.find_layer_anchor_id(index) == anchor)
     }
 
     fn is_pointer_in_bar(&self, view_index: usize) -> bool {
@@ -4390,6 +4493,17 @@ impl Shell {
     fn calculate_clock_us(&self, instant: Instant) -> u64 {
         instant.saturating_duration_since(self.started).as_millis() as u64 * 1000
     }
+}
+
+/// The one panel the shell shows over its bars, the menu or the key of a View, so `Esc`, a press outside and a tab switch
+/// close either the same way.
+enum ShellPopover {
+    Menu,
+    Key {
+        serial: u64,
+        same_key: Option<SameKey>,
+        is_copied: bool,
+    },
 }
 
 enum Mode {

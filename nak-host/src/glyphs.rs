@@ -118,6 +118,7 @@ const ICONS: [(char, &str); icon::COUNT as usize] = [
     (icon::RESIZE_Y,      "M2 9 H22 M6 15 H18"),
     (icon::CHEVRON_RIGHT, "M9 6 L15 12 L9 18"),
     (icon::CHEVRON_DOWN,  "M6 9 L12 15 L18 9"),
+    (icon::INFO,          "M21 12 A9 9 0 1 1 3 12 A9 9 0 1 1 21 12 Z M12 11 V17 M12 7 V8.5"),
 ];
 const ICON_VIEWBOX: f32 = 24.0;
 const ICON_STROKE_WIDTH: f32 = 2.0;

@@ -55,6 +55,7 @@ const PRESS_ONLY: u64 = id("press_only");
 const PICTURE: u64 = id("picture");
 const TAB: u64 = id("tab");
 const TAB_CLOSE: u64 = id("tab_close");
+const TAB_DOT_COLORS: [u32; 3] = [0xE619_4BFF, 0x3CB4_4BFF, 0x5B7B_F0FF];
 pub(crate) const SCROLLED_LIST: u64 = id("scrolled_list");
 const OTHER_SCROLLED_LIST: u64 = id("other_scrolled_list");
 const THIRD_SCROLLED_LIST: u64 = id("third_scrolled_list");
@@ -382,6 +383,42 @@ pub(crate) fn collect_thumbs(prims: &[GpuPrimitive], rect: NodeRect) -> Vec<GpuP
                 && (rect.y..rect.y + rect.h).contains(&y)
         })
         .collect()
+}
+
+pub(crate) fn collect_dot_colors(solver: &LayoutSolver, root: usize) -> Vec<u32> {
+    let is_dot = |&index: &usize| {
+        let rect = solver.get_node_rect(index);
+        let radius = i32::from(solver.elements()[index].corner_radius);
+        rect.w > 0 && rect.w == rect.h && radius == (rect.w + 1) / 2
+    };
+    (collect_subtree(solver, root).into_iter())
+        .filter(is_dot)
+        .map(|index| solver.elements()[index].bg_color)
+        .collect()
+}
+
+pub(crate) fn collect_subtree(solver: &LayoutSolver, root: usize) -> Vec<usize> {
+    let mut subtree = vec![root];
+    for (index, element) in solver.elements().iter().enumerate().skip(root + 1) {
+        if subtree.contains(&(element.parent_idx as usize)) {
+            subtree.push(index);
+        }
+    }
+    subtree.split_off(1)
+}
+
+pub(crate) fn has_cut_line(
+    solver: &LayoutSolver,
+    index: usize,
+    metrics: &mut impl FontMetrics,
+) -> bool {
+    let inner_w = solver.get_solved_nodes()[index].inner_w;
+    let mut is_cut = false;
+    solver.for_each_visible_element_line(index, metrics, |size, line| {
+        let line_w = measure_unwrapped_text(size, line.text.trim_end(), true).w;
+        is_cut |= line.ellipsis.is_some() || line_w > inner_w;
+    });
+    is_cut
 }
 
 impl LayoutSolver {
@@ -4378,6 +4415,60 @@ fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_a
     assert_eq!(found, [true, true, true, false, false, false, true, false]);
 }
 
+// Catches a tab whose dots, title or close button reach past its box, a tab whose children leave part of its width
+// unused, and a tab that draws its dots where they do not fit beside a title
+#[test]
+fn a_tab_draws_its_three_dots_only_where_they_fit_and_keeps_every_child_inside_its_box() {
+    let cases = [
+        (32, true, false),
+        (32, false, true),
+        (52, true, false),
+        (53, true, true),
+        (80, false, true),
+    ];
+    for (width, active, has_dots) in cases {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new().row(), |ui| {
+            ui.tab(TAB, TAB_CLOSE, "a tab", width, active, Some(TAB_DOT_COLORS));
+        });
+        solve_at(&mut solver, 400, 0);
+        let tab = find_element(&solver, TAB);
+        let tab_rect = solver.get_node_rect(tab);
+        for index in collect_subtree(&solver, tab) {
+            let rect = solver.get_node_rect(index);
+            let is_inside = rect.x >= tab_rect.x && rect.x + rect.w <= tab_rect.x + tab_rect.w;
+            let is_inside =
+                is_inside && rect.y >= tab_rect.y && rect.y + rect.h <= tab_rect.y + tab_rect.h;
+            assert!(is_inside, "{width} {active} {rect:?}");
+        }
+        let element = solver.elements()[tab];
+        let children: Vec<usize> = (collect_subtree(&solver, tab).into_iter())
+            .filter(|&index| solver.elements()[index].parent_idx as usize == tab)
+            .collect();
+        let children_w: i32 = (children.iter())
+            .map(|&index| solver.get_node_rect(index).w)
+            .sum();
+        let gaps_w = i32::from(element.gap) * (children.len() as i32 - 1);
+        let padding_w = i32::from(element.padding[1]) + i32::from(element.padding[3]);
+        assert_eq!(
+            children_w + gaps_w + padding_w,
+            tab_rect.w,
+            "{width} {active}"
+        );
+        let expected = if has_dots {
+            TAB_DOT_COLORS.to_vec()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            collect_dot_colors(&solver, tab),
+            expected,
+            "{width} {active}"
+        );
+    }
+}
+
 // Catches an owner taken as the element itself, which leaves a track with no id dark under the label of its row, an element with no id that lights under another owner, an element with no owner that lights, an active block read past the record when no hover block comes before it, an active paint that shows under the pointer with no press, a baked Style that names no record, a table that takes a record again where an equal one lies after another record, and a paint that names another record than the equal one it found.
 #[test]
 fn an_element_with_no_id_lights_with_its_nearest_ancestor_with_an_id_and_with_no_other() {
@@ -8204,6 +8295,29 @@ fn a_line_wider_than_its_box_ends_with_the_ellipsis_inside_the_box_at_every_scal
         assert_eq!(draw("abc defgh"), "abc…", "{scale_permille}");
         assert_eq!(draw("abc"), "abc", "{scale_permille}");
     }
+}
+
+// Catches a box too narrow for three characters and `…` that draws `…` or drops the whole characters it holds, a box
+// narrower than one character that draws a glyph, and a box wide enough for three characters and `…` that loses its `…`
+#[test]
+fn a_box_too_narrow_for_three_characters_and_the_ellipsis_keeps_the_whole_characters_it_holds() {
+    let text = "abcdefghij";
+    let mut atlas = DeterministicAtlas::default();
+    let char_w = measure_text_width(&mut atlas, "a", 20);
+    let ellipsis_w = measure_text_width(&mut atlas, "…", 20);
+    let draw = |width: i32| {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0);
+        let style = (Style::new().w(width as u16).font_size(20)).text_color(HOST_TEXT_COLOR);
+        ui.container(Style::new(), |ui| ui.text(style.ellipsis(), text));
+        solve_drawn_glyphs(&mut solver, None, None).0
+    };
+    let narrow = char_w + ellipsis_w - 1;
+    assert_eq!(draw(narrow), text[..(narrow / char_w) as usize]);
+    let two = 2 * char_w + ellipsis_w;
+    assert_eq!(draw(two), text[..(two / char_w) as usize]);
+    assert_eq!(draw(char_w - 1), "");
+    assert_eq!(draw(3 * char_w + ellipsis_w), "abc…");
 }
 
 // Catches a wrapped text with `FONT_ELLIPSIS` that draws more lines than its height holds, a last line without `…` while

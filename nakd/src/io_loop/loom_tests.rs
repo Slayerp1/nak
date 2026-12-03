@@ -1,3 +1,6 @@
+use std::cell::Cell;
+use std::sync::Once;
+
 use loom::model::Builder;
 use loom::sync::Notify;
 
@@ -8,6 +11,12 @@ use super::*;
 const PREEMPTION_BOUND: usize = 3;
 const POOL_WORKERS: usize = 2;
 const SENDERS: u32 = 2;
+
+static FAILURE_HOOK: Once = Once::new();
+
+thread_local! {
+    static EXECUTIONS: Cell<usize> = const { Cell::new(0) };
+}
 
 #[derive(Copy, Clone)]
 enum ModelJob {
@@ -108,15 +117,21 @@ fn run_job_that_waits_for_the_next(is_dense: bool) -> usize {
 }
 
 fn check_model(model: impl Fn() + Sync + Send + 'static) -> usize {
-    let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counted = executions.clone();
+    FAILURE_HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            eprintln!("failed in execution {}", EXECUTIONS.with(Cell::get));
+            previous(info);
+        }));
+    });
+    EXECUTIONS.with(|executions| executions.set(0));
     let mut builder = Builder::new();
     builder.preemption_bound = Some(PREEMPTION_BOUND);
     builder.check(move || {
-        counted.fetch_add(1, Ordering::Relaxed);
+        EXECUTIONS.with(|executions| executions.set(executions.get() + 1));
         model();
     });
-    executions.load(Ordering::Relaxed)
+    EXECUTIONS.with(Cell::get)
 }
 
 fn build_ready_completion(stream_id: u32) -> Completion {

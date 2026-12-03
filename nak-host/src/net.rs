@@ -285,11 +285,6 @@ impl NetClient {
     }
 
     #[cfg(test)]
-    pub fn deliver(&self, result: LoadResult) {
-        notify(&self.results, &self.wake, result);
-    }
-
-    #[cfg(test)]
     pub fn close_connections(&self) {
         self.send(Command::CloseConnections);
     }

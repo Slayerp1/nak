@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process;
 use std::rc::Rc;
+use std::sync::mpsc::Sender;
 use std::thread;
 
 use super::ui::{BAR_PADDING_X, KEY_PANEL, VIEW_BAR, format_same_key};
@@ -787,19 +788,13 @@ fn the_symbol_table_comes_with_the_load_under_on_load_and_with_the_fault_under_o
         shell.settings.values.fetches_symbols_on_load = fetches_symbols_on_load;
         shell
     };
-    let apply_next_load = |shell: &mut Shell| {
-        let result = shell.loads.recv_timeout(LOAD_WAIT).unwrap();
-        let is_table = matches!(result.payload, LoadPayload::Symbol(_));
-        shell.net.deliver(result);
-        assert!(shell.apply_loads(1280, 800));
-        is_table
-    };
     let read_banner = |shell: &Shell| shell.get_view(0).get_banner().unwrap().text;
     let mut buffers = FrameBuffers::new();
 
     let mut before_fault = open(true);
-    assert!(!apply_next_load(&mut before_fault));
-    assert!(apply_next_load(&mut before_fault));
+    let loads = HeldLoads::take_from(&mut before_fault);
+    assert!(!loads.apply_next_load(&mut before_fault));
+    assert!(loads.apply_next_load(&mut before_fault));
     fs::remove_file(&table_path).unwrap();
     buffers.draw(&mut before_fault);
     let banner = read_banner(&before_fault);
@@ -807,19 +802,21 @@ fn the_symbol_table_comes_with_the_load_under_on_load_and_with_the_fault_under_o
 
     fs::write(&table_path, &table).unwrap();
     let mut after_fault = open(true);
-    assert!(!apply_next_load(&mut after_fault));
+    let loads = HeldLoads::take_from(&mut after_fault);
+    assert!(!loads.apply_next_load(&mut after_fault));
     buffers.draw(&mut after_fault);
     let banner = read_banner(&after_fault);
     assert!(
         banner.contains("pc 0x") && !banner.contains("+0x"),
         "{banner}"
     );
-    assert!(apply_next_load(&mut after_fault));
+    assert!(loads.apply_next_load(&mut after_fault));
     let banner = read_banner(&after_fault);
     assert!(banner.contains("(nak_render+0x"), "{banner}");
 
     let mut on_fault = open(false);
-    assert!(!apply_next_load(&mut on_fault));
+    let loads = HeldLoads::take_from(&mut on_fault);
+    assert!(!loads.apply_next_load(&mut on_fault));
     assert!(!on_fault.get_view(0).is_fetching_symbol_table());
     buffers.draw(&mut on_fault);
     assert!(on_fault.get_view(0).is_fetching_symbol_table());
@@ -9045,6 +9042,27 @@ impl ShownInput {
             scancodes: [low, high],
             buttons,
         }
+    }
+}
+
+struct HeldLoads {
+    fetched: Receiver<LoadResult>,
+    handed: Sender<LoadResult>,
+}
+
+impl HeldLoads {
+    fn take_from(shell: &mut Shell) -> Self {
+        let (handed, held) = mpsc::channel();
+        let fetched = mem::replace(&mut shell.loads, held);
+        Self { fetched, handed }
+    }
+
+    fn apply_next_load(&self, shell: &mut Shell) -> bool {
+        let result = self.fetched.recv_timeout(LOAD_WAIT).unwrap();
+        let is_table = matches!(result.payload, LoadPayload::Symbol(_));
+        self.handed.send(result).unwrap();
+        assert!(shell.apply_loads(1280, 800));
+        is_table
     }
 }
 

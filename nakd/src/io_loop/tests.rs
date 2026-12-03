@@ -816,19 +816,61 @@ fn each_bind_order_gives_one_port_to_tcp_and_udp_on_every_bind_address() {
 #[test]
 fn the_gap_of_submits_turns_dense_under_short_gaps_and_sparse_under_long_ones_with_a_sample_capped_at_1_ms()
  {
-    let mut gap = MAX_SUBMIT_GAP_SAMPLE;
+    let mut gap = MAX_AVERAGE_SAMPLE;
     for _ in 0..64 {
-        gap = calculate_submit_gap(gap, Duration::from_micros(5));
+        gap = calculate_average(gap, Duration::from_micros(5));
     }
     assert!(gap <= DENSE_SUBMIT_GAP, "{gap:?}");
     for _ in 0..64 {
-        gap = calculate_submit_gap(gap, Duration::from_micros(200));
+        gap = calculate_average(gap, Duration::from_micros(200));
     }
     assert!(gap > DENSE_SUBMIT_GAP, "{gap:?}");
     assert_eq!(
-        calculate_submit_gap(Duration::ZERO, Duration::from_secs(5)),
-        MAX_SUBMIT_GAP_SAMPLE / 8
+        calculate_average(Duration::ZERO, Duration::from_secs(5)),
+        MAX_AVERAGE_SAMPLE / 8
     );
+}
+
+#[test]
+fn the_job_time_of_a_worker_leaves_the_spin_window_under_jobs_of_140_us_and_returns_under_short_ones()
+ {
+    let mut job_time = Duration::ZERO;
+    for _ in 0..64 {
+        job_time = calculate_average(job_time, Duration::from_micros(140));
+    }
+    assert!(job_time > COMPLETION_SPIN, "{job_time:?}");
+    for _ in 0..64 {
+        job_time = calculate_average(job_time, Duration::from_micros(2));
+    }
+    assert!(job_time <= COMPLETION_SPIN, "{job_time:?}");
+}
+
+#[test]
+fn a_pool_whose_job_takes_2_ms_is_not_quick_and_does_not_turn_dense() {
+    let pool = WorkerPool::start("test", 1, |_: u32, _: &CompletionSender| {
+        thread::sleep(Duration::from_millis(2));
+        None
+    })
+    .unwrap();
+    assert!(pool.state.is_quick.load(Ordering::Relaxed));
+    let poll = Poll::new().unwrap();
+    let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
+    let (reply_tx, _reply_rx) = mpsc::channel();
+    let submit = |job| {
+        pool.submit(PoolJob {
+            job,
+            reply: CompletionSender::new(reply_tx.clone(), waker.clone()),
+        });
+    };
+    submit(1);
+    while pool.state.is_quick.load(Ordering::Relaxed) {
+        thread::yield_now();
+    }
+    for job in 2..66 {
+        submit(job);
+    }
+    assert!(!pool.is_dense());
+    pool.shut_down();
 }
 
 #[test]

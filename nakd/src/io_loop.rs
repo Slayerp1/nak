@@ -57,7 +57,7 @@ const UDP_RECV_BATCH_BUDGET: usize = 64;
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 // @PERF A spin open at every gap tripled the CPU per request at one connection, open under this gap it left that row as it was
 const DENSE_SUBMIT_GAP: Duration = Duration::from_micros(25);
-const MAX_SUBMIT_GAP_SAMPLE: Duration = Duration::from_millis(1);
+const MAX_AVERAGE_SAMPLE: Duration = Duration::from_millis(1);
 // @PERF With one spinner of 50 µs a small query at 64 connections costs the 5600 29.8 µs of CPU over TCP and 33.4 µs over
 // QUIC, against 32.2 µs and 34.7 µs with two spinners, at 160,975 and 215,350 requests/s
 const POOL_SPIN: Duration = Duration::from_micros(50);
@@ -65,7 +65,9 @@ const POOL_SPIN: Duration = Duration::from_micros(50);
 // went from 23.2 to 32.5 µs of CPU over TCP and from 27.6 to 37.4 µs over QUIC, and the p99 of QUIC at 64 connections from
 // 1.24 to 6.43 ms. On 4 CPUs at 64 connections it went from 23.2 to 20.9 µs over TCP and from 26.1 to 22.4 µs over QUIC
 const MIN_SPIN_CPUS: usize = 4;
-// @PERF The same run of the 5600, where a router job of a small query returns inside 30 µs
+// @PERF The same run of the 5600, where a router job of a small query returns inside 30 µs. With a handler of 140 µs at
+// 64 connections the spins of a pool raised the p99 from 3.9 to 4.4 ms and cut the requests/s from 57,218 to 55,927, so
+// a pool whose jobs take longer than this spin stays sparse, which gave 3.8 ms and 57,118
 const COMPLETION_SPIN: Duration = Duration::from_micros(30);
 const LOG_PREFIX: &str = "[nakd]";
 
@@ -257,6 +259,7 @@ struct PoolState<J> {
     queued      : AtomicUsize,
     has_spinner : AtomicBool,
     is_dense    : AtomicBool,
+    is_quick    : AtomicBool,
     can_spin    : bool,
 }
 
@@ -277,12 +280,13 @@ impl<J: Send + 'static> WorkerPool<J> {
                 stop: false,
                 parked: 0,
                 last_submit: None,
-                submit_gap: MAX_SUBMIT_GAP_SAMPLE,
+                submit_gap: MAX_AVERAGE_SAMPLE,
             }),
             wake: Condvar::new(),
             queued: AtomicUsize::new(0),
             has_spinner: AtomicBool::new(false),
             is_dense: AtomicBool::new(false),
+            is_quick: AtomicBool::new(true),
             can_spin: thread::available_parallelism().is_ok_and(|cpus| can_spin_on(cpus.get())),
         });
         let run_job = Arc::new(run_job);
@@ -323,9 +327,11 @@ impl<J> WorkerPool<J> {
             }
             let now = Instant::now();
             if let Some(last) = guard.last_submit {
-                guard.submit_gap = calculate_submit_gap(guard.submit_gap, now - last);
+                guard.submit_gap = calculate_average(guard.submit_gap, now - last);
                 state.is_dense.store(
-                    state.can_spin && guard.submit_gap <= DENSE_SUBMIT_GAP,
+                    state.can_spin
+                        && state.is_quick.load(Ordering::Relaxed)
+                        && guard.submit_gap <= DENSE_SUBMIT_GAP,
                     Ordering::Relaxed,
                 );
             }
@@ -369,9 +375,9 @@ impl<J> Drop for WorkerPool<J> {
 }
 
 impl<J> PoolState<J> {
-    /// Polls for a job for `POOL_SPIN` while submits are dense and no other worker spins. A spinner that takes a job
-    /// lowers `has_spinner` under the lock, so a submit sees only a spinner still free. One that finds no job lowers
-    /// it before `wait_for_job` takes the lock, which reads the queue again.
+    /// Polls for a job for `POOL_SPIN` while submits are dense, jobs are quick and no other worker spins. A spinner
+    /// that takes a job lowers `has_spinner` under the lock, so a submit sees only a spinner still free. One that
+    /// finds no job lowers it before `wait_for_job` takes the lock, which reads the queue again.
     fn spin_for_job(&self) -> Option<PoolJob<J>> {
         if !self.is_dense.load(Ordering::Relaxed) || self.has_spinner.swap(true, Ordering::SeqCst) {
             return None;
@@ -1475,9 +1481,18 @@ fn run_pool_worker<J>(
     state: &PoolState<J>,
     run_job: &impl Fn(J, &CompletionSender) -> Option<Completion>,
 ) {
+    let mut job_time = Duration::ZERO;
     while let Some(job) = state.spin_for_job().or_else(|| state.wait_for_job()) {
+        let started = Instant::now();
         if let Some(completion) = run_job(job.job, &job.reply) {
             job.reply.send(completion);
+        }
+        job_time = calculate_average(job_time, started.elapsed());
+        // Each worker keeps its average and writes the shared flag only when its verdict differs, so the cache line
+        // of the flag stays read-only between two changes
+        let is_quick = job_time <= COMPLETION_SPIN;
+        if state.is_quick.load(Ordering::Relaxed) != is_quick {
+            state.is_quick.store(is_quick, Ordering::Relaxed);
         }
     }
 }
@@ -1492,9 +1507,10 @@ fn wakes_parked_worker(parked: usize, queued: usize, has_spinner: bool) -> bool 
     parked > 0 && queued > usize::from(has_spinner)
 }
 
-/// The average gap between submits after one more sample, seven parts old to one part new.
-fn calculate_submit_gap(average: Duration, sample: Duration) -> Duration {
-    (average * 7 + sample.min(MAX_SUBMIT_GAP_SAMPLE)) / 8
+/// The average of the gaps between submits, or of the job times of a worker, after one more sample, seven parts old
+/// to one part new.
+fn calculate_average(average: Duration, sample: Duration) -> Duration {
+    (average * 7 + sample.min(MAX_AVERAGE_SAMPLE)) / 8
 }
 
 /// Reads one byte of an idle socket. A `WouldBlock` returns `None`, which leaves the socket in step for the next

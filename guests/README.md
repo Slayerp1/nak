@@ -124,12 +124,12 @@ In NAK, you do not run a 60 FPS loop by default. Between events your app consume
 
 | What you want | Who does it | What to use | Guest `render()` runs? |
 | :--- | :--- | :--- | :--- |
-| Hover/pressed look and tooltips | **Host** | `Style::hover(Paint)`, `Style::active(Paint)`, `ui.tooltip`, `Style::tooltip_when_cut` | **No** (0 guest CPU) |
+| Hover/pressed look on pointer targets, and tooltips | **Host** | `Style::hover(Paint)`, `Style::active(Paint)`, `Style::takes_pointer`, `ui.tooltip`, `Style::tooltip_when_cut` | **No** (0 guest CPU) |
 | Reflow, wrapping, grids, masonry, fluid sizing | **Host** | `Style::wrap`, `wrap_columns`, `row_or_col`, `masonry`, `grow_w`/`grow_h`, `optional`, `cq_track` / `cq_*` | **No** |
 | Scrolling, scrollbars, sticky headers, text selection, typing & caret | **Host** | `Style::scroll_y`, `scroll_x`, `sticky_y`, `ui.text_field` | Only when text changes or a watched list nears its edge |
 | Cursor shape and pointer drag capture | **Host** | `Style::cursor(Cursor::...)`, `Style::draggable()` | On drag moves/release |
 | App state changes (clicks, Enter, focus, dismissals, keys, timers, watches) | **Guest** | Read `frame` (`clicked_id`, `pressed_id`, `submitted_id`, `focused_id`, `dismissed`, `events`, `find_watch`) | Once per event |
-| Structural UI changes on hover or viewport width | **Guest** | Query `ui` (`ui.is_hovered(ID)`, `ui.viewport_w()`, `ui.viewport_h()`) | When hover changes or viewport crosses a compared width |
+| Structural UI changes on target hover or viewport width | **Guest** | Query `ui` (`ui.is_hovered(ID)`, `ui.viewport_w()`, `ui.viewport_h()`) | When hovered pointer target changes or viewport crosses a compared width |
 
 The boundary between `frame` and `ui` follows one rule:
 
@@ -153,7 +153,7 @@ Every time `nak` invokes `render(frame, ui, app)`, your app emits its full UI tr
 - Initial load
 - Clicks, keyboard activation (`Tab` / `Enter` / `Space`, plus arrow selection inside radio and choice groups), and text input edits (edits always arrive in an earlier frame before Enter)
 - Top-layer dismissals (clicking outside a popover, dropdown, select, or modal, or pressing `Esc`)
-- Hover changes for elements you query with `ui.is_hovered(id)`
+- Hover changes for pointer targets you query with `ui.is_hovered(id)`
 - Scheduled redraws and timers (`request_redraw`, `request_redraw_at`, `request_wake_at`)
 - Watch notifications (`Style::watch_size_and_visibility()` / `Style::watch_scroll()`) and raw input capture (`ui.request_capture()`)
 - Pointer moves, releases, and cancels while a `Style::draggable()` handle is dragged
@@ -175,7 +175,7 @@ Window resizes, wheel scrolling, and regular mouse movement do **not** run your 
 
 - **Scrolling:** Containers clip overflow unless given `scroll_y()` or `scroll_x()` (including the root). Every non-root scroll container needs a unique ID so scroll position persists across frames. Add `hide_scrollbar()` to hide the overlay thumb, or `stick_to_bottom()` for chat/log auto-scroll. Scroll anchoring keeps identified rows stable when content above them changes (see the `Scroll` section of [`showcase`](showcase/src/main.rs)).
 - **Virtual lists:** Combine `Style::virtual_list(above_h, below_h)` with a `const VirtualList` and `VirtualRows` in `App` to emit only the rows near the viewport (see the `100,000 rows` card in [`showcase`](showcase/src/main.rs)).
-- **Sticky headers:** `sticky_y()`, `sticky_x()`, and `sticky_xy()` pin elements inside their parent against the nearest scrolling ancestor (with `anchor_bottom()`, `anchor_right()`, and `offset(x, y)`). Give sticky elements an opaque background.
+- **Sticky headers:** `sticky_y()`, `sticky_x()`, and `sticky_xy()` pin elements inside their parent against the nearest scrolling ancestor (with `anchor_bottom()`, `anchor_right()`, and `offset(x, y)`). Give sticky elements an opaque background, and add `takes_pointer()` when controls scroll beneath them.
 
 ### Popups, tooltips, and controls
 
@@ -195,7 +195,7 @@ Window resizes, wheel scrolling, and regular mouse movement do **not** run your 
 
 ### IDs, focus, and interaction
 
-- **IDs:** Assign IDs with `id("save")`, `item_id("row", i)`, or `child_id(parent, part)` for clicks, focus, hover, scroll anchoring, and fragments. `nak_abi::id` defines them over bytes, and `nak_ui` and `nak_sdk` re-export them over `&str`. Use `0` (the default) to delegate pointer events to the nearest ancestor with an ID. Use `DISABLED_ID` to disable a control. Every non-zero ID takes clicks and hover over its box, and two elements with one ID share them. Keep section IDs distinct from widget IDs. In [`showcase`](showcase/src/main.rs), the canvas uses `id("wave_canvas")` while `write_section` gives the Canvas header row `id("canvas")`. When a card or row is clickable, put the fragment ID on that card or row itself.
+- **IDs:** Assign IDs with `id("save")`, `item_id("row", i)`, or `child_id(parent, part)` to name elements across frames. IDs serve clicks, focus, hover, watches, scroll state, scroll anchoring, and `#fragment` targets. `nak_abi::id` defines them over bytes, and `nak_ui` and `nak_sdk` re-export them over `&str`. An ID does not take the pointer. Add `Style::takes_pointer()` on custom clickable boxes, hover cards, and opaque bars (built-in controls set it automatically). Elements without `takes_pointer()` pass hover and presses through, and `DISABLED_ID` disables a control. Two pointer targets with one ID share clicks and hover. Keep section IDs distinct from widget IDs. In [`showcase`](showcase/src/main.rs), the canvas uses `id("wave_canvas")` while `write_section` gives the Canvas header row `id("canvas")`.
 - **Reading input:** Check `frame.clicked_id()`, `frame.pressed_id()`, `frame.submitted_id()`, `frame.focused_id()`, and `frame.dismissed(ID)` at the top of `render`.
 - **Keyboard navigation:** `Tab` / `Enter` / `Space` work automatically across interactive controls. Inside `ui.style_choice_group()` or `Style::radio_group()`, `Tab` stops once on the selected option and arrow keys cycle choices. Focused sliders forward arrows, `Home`, `End`, `PageUp`, and `PageDown` to `frame.events()`.
 
@@ -258,6 +258,7 @@ let row = ui.bake(
         .row()
         .expand_w()
         .pad(8)
+        .takes_pointer()
         .hover(Paint::new().bg(ui.theme.surface_hover)),
 );
 for i in 0..count {
@@ -265,7 +266,7 @@ for i in 0..count {
 }
 ```
 
-To group parent and child styles together without collisions (the Rust equivalent of scoped component styles), wrap them in a helper function such as `fn write_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui))`. Any child with `id == 0` (the default) inherits hover and active state from its nearest ancestor with an ID, enabling group hover effects.
+To group parent and child styles together without collisions (the Rust equivalent of scoped component styles), wrap them in a helper function such as `fn write_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui))`. A child without `takes_pointer()` follows the hover and active paints of its nearest pointer-target ancestor for group hover.
 
 ### Handle events at the top of `render`
 
@@ -378,7 +379,7 @@ ui.container(Style::new().overlay().offset(0, y - H), |ui| {
 
 ### IDs and watches
 
-- **Keep IDs unique:** Two elements with the same ID share clicks and hover, so use `item_id("row", i)` in loops. Every `text_field` / `text_area` and every watched element must have a unique ID that is neither `0` nor `DISABLED_ID` (violating this rejects the frame).
+- **Keep IDs unique:** Two pointer targets with the same ID share clicks and hover, so use `item_id("row", i)` in loops. Every `text_field` / `text_area` and every watched element must have a unique ID that is neither `0` nor `DISABLED_ID` (violating this rejects the frame).
 - **Watch limits:** Up to `max_watch_entries(frame_arena_size)` watched elements per frame, which is `frame_arena_size / 512`. That is 128 on the smallest arena of 64 KB and 32,768 on an arena of 16 MB. Watch boxes are reported starting on the frame after an element is first watched.
 
 ### Binary size, memory, and CPU budgets

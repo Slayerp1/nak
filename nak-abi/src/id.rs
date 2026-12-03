@@ -8,7 +8,7 @@ const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
 const ITEM_TAG_BIT: u32 = 1 << 31;
 
-/// FNV-1a 64 of `name` within `ID_PLAIN_MASK`, with 0 mapped to 1 because the Host hit tests only elements whose id is not 0.
+/// FNV-1a 64 of `name` within `ID_PLAIN_MASK`, with 0 mapped to 1 because 0 leaves an element without a name.
 pub const fn id(name: &[u8]) -> u64 {
     replace_zero(hash_fnv1a_64(FNV64_OFFSET_BASIS, name) & ID_PLAIN_MASK)
 }

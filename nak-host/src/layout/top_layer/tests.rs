@@ -3,8 +3,9 @@ use crate::layout::tests::{DeterministicFonts, PRIMITIVE_CAPACITY, TestArena, fi
 use crate::layout::{GpuPrimitive, NodeRect};
 use crate::scroll::{ScrollStates, VERTICAL};
 use nak_abi::element::{
-    CONTAINER_COL, CURSOR_AUTO, DISABLED_ID, LAYER_SIDE_INLINE_END, PLACEMENT_SHIFT,
-    PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_DIALOG, ROLE_TOOLTIP, UiElement,
+    A11Y_TAKES_POINTER, CONTAINER_COL, CURSOR_AUTO, DISABLED_ID, LAYER_SIDE_INLINE_END,
+    PLACEMENT_SHIFT, PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_DIALOG, ROLE_TOOLTIP,
+    UiElement,
 };
 use nak_abi::icon;
 use nak_ui::{Cursor, IntoStyle, Style, Ui, Variant, id, item_id};
@@ -14,6 +15,7 @@ const ANCHOR: u64 = id("anchor");
 const LAYER: u64 = id("layer");
 const INNER_LAYER: u64 = id("inner_layer");
 const PAGE_BOX: u64 = id("page_box");
+const LABEL: u64 = id("label");
 const ITEM_ID_NAME: &str = "item";
 const LIST: u64 = id("list");
 const MODAL_BACKDROP: u64 = id("modal_backdrop");
@@ -190,7 +192,7 @@ fn top_layers_paint_and_take_presses_above_the_page_in_the_order_of_the_frame() 
             });
         });
         let page_box = Style::new().overlay().offset(50, 80).w(300).h(150);
-        ui.element(page_box.bg(0x3333_33FF).id(PAGE_BOX));
+        ui.element(page_box.bg(0x3333_33FF).id(PAGE_BOX).takes_pointer());
     });
     let prims = solve(&mut solver, NO_POINTER);
     assert_eq!(solver.hit_test(100, 120), LAYER);
@@ -207,7 +209,7 @@ fn top_layers_paint_and_take_presses_above_the_page_in_the_order_of_the_frame() 
 
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
-        ui.element(Style::new().w(400).h(300).id(PAGE_BOX));
+        ui.element(Style::new().w(400).h(300).id(PAGE_BOX).takes_pointer());
         write_modal_with_dropdown(ui);
     });
     solve(&mut solver, NO_POINTER);
@@ -306,7 +308,8 @@ fn a_layer_hides_with_an_anchor_out_of_sight_and_a_hover_layer_shows_only_with_i
     assert_eq!(innermost, Some(INNER_LAYER));
 }
 
-// Catches a cursor hint of the anchor taken over a layer, and a tooltip that takes a press where its parts have no id.
+// Catches a cursor hint of the anchor taken over a layer, and a tooltip that takes a press where its parts do not take the
+// pointer.
 #[test]
 fn a_layer_takes_no_cursor_of_its_anchor_and_a_tooltip_lets_presses_through() {
     let mut solver = LayoutSolver::new();
@@ -351,7 +354,8 @@ fn a_layer_takes_no_cursor_of_its_anchor_and_a_tooltip_lets_presses_through() {
                 .offset(200, 80)
                 .w(100)
                 .h(50)
-                .id(item_id(ITEM_ID_NAME, 0)),
+                .id(item_id(ITEM_ID_NAME, 0))
+                .takes_pointer(),
         );
         ui.container(
             Style::new()
@@ -386,13 +390,15 @@ fn a_press_closes_the_layers_that_do_not_hold_it_and_reaches_the_page_unless_it_
                 .offset(300, 250)
                 .w(40)
                 .h(20)
-                .id(PAGE_BOX),
+                .id(PAGE_BOX)
+                .takes_pointer(),
         );
-        let anchor = Style::new().overlay().offset(50, 50).w(40).h(20).id(ANCHOR);
-        ui.container(anchor, |ui| {
+        let anchor = Style::new().overlay().offset(50, 50).w(40).h(20);
+        ui.container(anchor.id(ANCHOR).takes_pointer(), |ui| {
             let layer = Style::new().top_layer().w(150).h(100).id(LAYER);
             ui.container(layer, |ui| {
                 let item = Style::new().w(60).h(20).id(item_id(ITEM_ID_NAME, 0));
+                let item = item.takes_pointer();
                 ui.container(item, |ui| {
                     let inner = Style::new().top_layer().side_inline_end().w(80).h(40);
                     ui.element(inner.id(INNER_LAYER));
@@ -422,6 +428,7 @@ fn a_press_closes_the_layers_that_do_not_hold_it_and_reaches_the_page_unless_it_
         parent_idx: 0,
         width: 40,
         height: 20,
+        a11y_flags: A11Y_TAKES_POINTER,
         ..UiElement::default()
     };
     let modal = UiElement {
@@ -445,6 +452,7 @@ fn a_press_closes_the_layers_that_do_not_hold_it_and_reaches_the_page_unless_it_
         parent_idx: 0,
         width: 400,
         height: 50,
+        a11y_flags: A11Y_TAKES_POINTER,
         ..UiElement::default()
     };
     let elements = [root, anchor, modal, dialog, page];
@@ -669,6 +677,31 @@ fn a_control_with_an_open_menu_gives_no_tooltip() {
             solver.find_focus_tip_trigger(ANCHOR).is_some(),
         ];
         assert_eq!(has_tips, [!is_open; 3]);
+    }
+}
+
+// Catches a tooltip of a named child inside a control that covers the open menu of the control, since the climb to the
+// control stops at the first element with an id.
+#[test]
+fn a_named_child_with_a_tooltip_inside_a_control_with_an_open_menu_does_not_show_its_tooltip() {
+    let mut solver = LayoutSolver::new();
+    let mut fonts = DeterministicFonts::default();
+    for is_open in [false, true] {
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new(), |ui| {
+            let button = ui.style_button(ANCHOR, Variant::Secondary).row();
+            ui.container(button, |ui| {
+                ui.text(Style::new().id(LABEL), "Menu");
+                ui.tooltip("Opens the menu");
+            });
+            if is_open {
+                ui.dropdown(LIST, |ui| ui.menu_item(item_id(ITEM_ID_NAME, 0), "Item"));
+            }
+        });
+        solve(&mut solver, NO_POINTER);
+        let label = rect_of(&solver, LABEL);
+        let trigger = solver.find_tip_trigger(label.x + 5, label.y + 5, &mut fonts.metrics);
+        assert_eq!(trigger.is_some(), !is_open, "open {is_open}");
     }
 }
 

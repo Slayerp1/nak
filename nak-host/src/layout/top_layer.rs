@@ -5,7 +5,7 @@
 use super::{
     CapturedFrame, ClipRect, FontMetrics, HOST_HIDDEN, LayoutSolver, MAX_PX,
     calculate_permille_width, find_nearest_ancestor_role, is_focusable, is_hover_layer,
-    is_top_layer, read_size_bounds, resolve_font_size,
+    is_top_layer, read_size_bounds, resolve_font_size, takes_pointer,
 };
 use std::collections::HashSet;
 use std::ops::Range;
@@ -645,11 +645,11 @@ impl LayoutSolver {
         to_device_size(LAYER_MARGIN_PX, self.scale_permille()).into()
     }
 
-    // The element with an id that holds the element `index`, itself included, the control a pointer on it points at
+    // The element that takes the pointer and holds the element `index`, itself included, the control a pointer on it points at
     fn find_control(&self, index: usize) -> usize {
         let elements = self.frame.elements();
         let mut at = index;
-        while at != 0 && elements[at].id == 0 {
+        while at != 0 && !takes_pointer(&elements[at]) {
             at = elements[at].parent_idx as usize;
         }
         at

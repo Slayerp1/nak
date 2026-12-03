@@ -52,9 +52,11 @@
 //!
 //! # Ids and input
 //!
-//! Controls and `#name` or `#name-42` fragment targets use ids created with `id`, `item_id`, or
-//! `child_id`. An id of `0` delegates hover and presses to the nearest identified ancestor, while
-//! `DISABLED_ID` disables the element and blocks both hover and presses.
+//! Controls, scroll containers, watches, and `#name` or `#name-42` fragment targets use ids
+//! created with `id`, `item_id`, or `child_id`. An id names the element without taking the
+//! pointer, `Style::takes_pointer` declares a target of the pointer, the built-in controls set it
+//! when given an id other than `0`, and `DISABLED_ID` disables the element while blocking hover
+//! and presses.
 //! At the top of `render`, read what happened since the previous frame from `nak_sdk::Frame`
 //! (`clicked_id`, `pressed_id`, `submitted_id`, `focused_id`, `dismissed`, `events`, `find_watch`),
 //! update `App` state, and emit the tree into `Ui`.
@@ -83,19 +85,19 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use nak_abi::element::{
-    A11Y_BUSY, A11Y_EXPANDED, A11Y_MODAL, A11Y_PASSWORD, A11Y_SELECTED, A11Y_TIP_WHEN_CUT,
-    A11Y_TOGGLED, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ALIGN_START,
-    ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, BORDER_BOTTOM,
-    BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW,
-    CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK,
-    CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS,
-    CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH,
-    CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR,
-    CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING, CURSOR_MOVE, CURSOR_NESW_RESIZE,
-    CURSOR_NOT_ALLOWED, CURSOR_NWSE_RESIZE, CURSOR_POINTER, CURSOR_ROW_RESIZE, CURSOR_TEXT,
-    DEFAULT_FONT_PX, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK,
-    EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK,
-    EXT_CQ_TRACK_BLOCK_WORDS, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE,
+    A11Y_BUSY, A11Y_EXPANDED, A11Y_MODAL, A11Y_PASSWORD, A11Y_SELECTED, A11Y_TAKES_POINTER,
+    A11Y_TIP_WHEN_CUT, A11Y_TOGGLED, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN,
+    ALIGN_START, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END,
+    BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_MODE_MASK,
+    CONTAINER_ROW, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY,
+    CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT,
+    CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW,
+    CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, CURSOR_COL_RESIZE,
+    CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING, CURSOR_MOVE,
+    CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED, CURSOR_NWSE_RESIZE, CURSOR_POINTER, CURSOR_ROW_RESIZE,
+    CURSOR_TEXT, DEFAULT_FONT_PX, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT,
+    EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_LERP_BLOCK_WORDS,
+    EXT_CQ_TRACK, EXT_CQ_TRACK_BLOCK_WORDS, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE,
     EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_IMAGE_BLOCK_WORDS, EXT_LINK,
     EXT_LINK_BLOCK_WORDS, EXT_MORE, EXT_OFFSET, EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE,
     EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
@@ -578,7 +580,7 @@ impl<S: ElementSink> Ui<S> {
     ) {
         let theme = self.theme;
         let tab = BUTTON_STYLE
-            .id(id)
+            .control_id(id)
             .row()
             .w(width)
             .pad_xy(TAB_PADDING, 0)
@@ -700,7 +702,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Writes a small rounded label in the color of `tone` over a faint fill of that color.
-    /// A badge has no id and takes no press. A badge that does is `ui.text(ui.style_badge(tone).id(id), label)`.
+    /// A badge does not take a press. For one that does, pass `ui.style_badge(tone).id(id).takes_pointer()` to `ui.text`.
     pub fn badge(&mut self, label: impl TextSource, tone: Tone) {
         self.text(self.style_badge(tone), label);
     }
@@ -745,6 +747,7 @@ impl<S: ElementSink> Ui<S> {
             .pad(16)
             .gap(12)
             .id(child_id(backdrop_id, MODAL_PANEL))
+            .takes_pointer()
             .role(ROLE_DIALOG)
             .a11y(A11Y_MODAL);
         self.container(backdrop, |ui| {
@@ -1143,7 +1146,7 @@ impl<S: ElementSink> Ui<S> {
         };
         let hover = Paint::new().bg(hover_bg);
         let ext_idx = self.declare_component_paint(slot, hover, Paint::new().bg(active_bg));
-        let style = BUTTON_STYLE.id(id).bg(rest_bg).ext(ext_idx);
+        let style = BUTTON_STYLE.control_id(id).bg(rest_bg).ext(ext_idx);
         match variant {
             Variant::Primary => style.text_color(theme.on_primary),
             Variant::Secondary => style.text_color(theme.text).border(theme.border, 1),
@@ -1228,7 +1231,7 @@ impl<S: ElementSink> Ui<S> {
     /// The `Style` of `link`. A selection that crosses the link takes its text.
     pub fn style_link(&mut self, id: u64) -> Style {
         let theme = self.theme;
-        let style = Style::new().underline().id(id).role(ROLE_LINK);
+        let style = Style::new().underline().control_id(id).role(ROLE_LINK);
         if id == DISABLED_ID {
             let color = with_alpha(theme.primary, DISABLED_ALPHA);
             return style.text_color(color).ext(self.declare_disabled_cursor());
@@ -1244,7 +1247,7 @@ impl<S: ElementSink> Ui<S> {
     /// of the same server, and with two slashes any server. A press and a release over the element open the target,
     /// and the app does not get a `clicked_id` for it. On `DISABLED_ID` the style keeps neither a target nor a pointer.
     pub fn style_link_to(&mut self, id: u64, style: impl IntoStyle, target: &str) -> Style {
-        let style = style.into_style(self).id(id).role(ROLE_LINK);
+        let style = style.into_style(self).control_id(id).role(ROLE_LINK);
         if id == DISABLED_ID {
             return style;
         }
@@ -1301,15 +1304,17 @@ impl<S: ElementSink> Ui<S> {
             .pad_xy(TEXT_FIELD_PADDING, TEXT_AREA_PADDING_Y)
     }
 
-    /// Whether the pointer is over the element `id` or over an element inside it. An `id` of 0 or
-    /// `DISABLED_ID` reads false.
-    /// Reading it asks the Host to call `render()` again whenever the element under the pointer
-    /// changes, so a hover that only changes how an element looks goes into `Style::hover`, which
-    /// costs no `render()`.
-    /// The Host sends the id under the pointer and the ids of up to `FRAME_HOVER_IDS - 1`
-    /// ancestors, so an element with more ids between it and the pointer reads false.
-    /// The ids end at a top layer, so the button a menu opened from reads false while the
-    /// pointer is on the menu, and a guest that keeps a menu open on hover checks both ids.
+    /// Whether the pointer is over an element `id` that takes the pointer or over a descendant
+    /// inside it. An `id` of 0, `DISABLED_ID`, or an element that does not take the pointer reads
+    /// false.
+    /// Reading it asks the Host to call `render()` again whenever the pointer target changes, so
+    /// a hover that only changes how an element looks goes into `Style::hover` without a
+    /// `render()` call.
+    /// The Host sends the target `id` under the pointer and the `id`s of up to
+    /// `FRAME_HOVER_IDS - 1` ancestor targets, so an element with more named targets between it
+    /// and the pointer reads false.
+    /// The walk ends at a top layer, so the button a menu opened from reads false while the
+    /// pointer is on the menu, and a guest that keeps a menu open on hover checks both `id`s.
     #[inline]
     pub fn is_hovered(&mut self, id: u64) -> bool {
         self.hover_wake_requested = true;
@@ -1532,6 +1537,7 @@ impl<S: ElementSink> Ui<S> {
             .border(color, 1)
             .shadow(8)
             .id(BANNER_PANEL)
+            .takes_pointer()
             .role(ROLE_BANNER);
         self.container(banner, |ui| {
             if matches!(tone, Tone::Warning | Tone::Danger) {
@@ -1624,7 +1630,7 @@ impl<S: ElementSink> Ui<S> {
             .center_cross()
             .gap(8)
             .no_select()
-            .id(row_id)
+            .control_id(row_id)
             .ext(row_ext_idx)
             .a11y(toggled);
         SwitchPaint {
@@ -2393,7 +2399,9 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Takes the element out of the flow of its parent. It takes no room from its siblings and lies over the inner box of the parent, at its top left or where an `anchor_*` puts it. An overlay written after its siblings is drawn above them.
+    /// Takes the element out of the flow of its parent without taking room from its siblings, lying over the inner box
+    /// of the parent at its top left or where an `anchor_*` puts it. An overlay written after its siblings is drawn above
+    /// them. Add `takes_pointer` on an opaque overlay that covers controls so presses do not pass through to them.
     pub const fn overlay(mut self) -> Self {
         let flags = self.element.layout_flags & !PLACEMENT_MASK;
         self.element.layout_flags = flags | PLACEMENT_OVERLAY << PLACEMENT_SHIFT;
@@ -2402,11 +2410,12 @@ impl<E: Copy> Style<E> {
 
     /// Keeps the element in the flow of its parent and holds it at the top of the content box of the nearest scroll container
     /// above it that scrolls on y, or of the page, while the scroll would carry it out of view, like sticky positioning at
-    /// the top in CSS. It never leaves the inner box of its parent, so a section header gives way to the next section, and a
+    /// the top in CSS. It stays within the inner box of its parent, so a section header gives way to the next section, and a
     /// header that is a child of the scroll container stays through all of its content. `anchor_bottom` holds it at the
     /// bottom, and `offset` sets the distance from the edge. The element with its children is drawn after the flow siblings
-    /// written before the next overlay sibling, and after all of them when no overlay sibling follows it. Tab moves the
-    /// focus clear of it. It drops `overlay` and keeps `sticky_x`, so `sticky_y().sticky_x()` is `sticky_xy()`.
+    /// written before the next overlay sibling, and after all of them when none follows it. Add `takes_pointer` on an opaque
+    /// sticky bar over controls so presses do not reach them. Tab moves the focus clear of it. It drops `overlay` and keeps
+    /// `sticky_x`, so `sticky_y().sticky_x()` is `sticky_xy()`.
     pub const fn sticky_y(mut self) -> Self {
         let flags = self.element.layout_flags & !(PLACEMENT_OVERLAY << PLACEMENT_SHIFT);
         self.element.layout_flags = flags | PLACEMENT_STICKY_Y << PLACEMENT_SHIFT;
@@ -2415,7 +2424,7 @@ impl<E: Copy> Style<E> {
 
     /// Like `sticky_y` on x, at the left edge of the content box of the nearest scroll container above it that scrolls on x,
     /// or of the page, and at the right edge with `anchor_right`. The first column of a table that scrolls sideways stays in
-    /// view this way. It drops `overlay` and keeps `sticky_y`.
+    /// view this way, and an opaque cell over controls adds `takes_pointer`. It drops `overlay` and keeps `sticky_y`.
     pub const fn sticky_x(mut self) -> Self {
         let flags = self.element.layout_flags & !(PLACEMENT_OVERLAY << PLACEMENT_SHIFT);
         self.element.layout_flags = flags | PLACEMENT_STICKY_X << PLACEMENT_SHIFT;
@@ -2423,7 +2432,7 @@ impl<E: Copy> Style<E> {
     }
 
     /// `sticky_y` and `sticky_x` together, each axis to the nearest scroll container above it that scrolls on that axis, as
-    /// the corner cell of a table that scrolls both ways does.
+    /// the corner cell of a table that scrolls both ways does. Add `takes_pointer` when an opaque cell covers controls.
     pub const fn sticky_xy(mut self) -> Self {
         let flags = self.element.layout_flags & !(PLACEMENT_OVERLAY << PLACEMENT_SHIFT);
         self.element.layout_flags = flags | PLACEMENT_STICKY_XY << PLACEMENT_SHIFT;
@@ -2465,8 +2474,8 @@ impl<E: Copy> Style<E> {
     /// Places the element in the top layer (`PLACEMENT_TOP_LAYER`), anchored outside its parent's border box (defaulting
     /// to below, start-aligned, unless `side_*` or `layer_align_*` overrides it). The Host flips or clamps it inside the
     /// View and paints it above all non-top-layer elements. Without an explicit width it shrinks to content width up to
-    /// the View width, and `expand_w` matches its anchor's width. Requires a non-zero `id` (reported in `EVENT_DISMISSED`
-    /// on an outside press or `Esc`).
+    /// the View width, and `expand_w` matches its anchor's width. It takes the pointer by its placement and requires a
+    /// non-zero `id` other than `DISABLED_ID` (reported in `EVENT_DISMISSED` on an outside press or `Esc`).
     pub const fn top_layer(mut self) -> Self {
         let flags = self.element.layout_flags & !PLACEMENT_MASK;
         self.element.layout_flags = flags | PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT;
@@ -2474,8 +2483,8 @@ impl<E: Copy> Style<E> {
     }
 
     /// Places a Host-managed tooltip in the top layer (`PLACEMENT_TOP_LAYER_HOVER`), 4 logical pixels from its anchor,
-    /// shown automatically on hover or keyboard focus. Requires no `id`, and presses on parts with `id == 0` pass
-    /// through to underlying elements.
+    /// shown automatically on hover or keyboard focus. It does not need an `id`, and presses pass through its parts that
+    /// do not take the pointer.
     pub const fn hover_layer(mut self) -> Self {
         let flags = self.element.layout_flags & !PLACEMENT_MASK;
         self.element.layout_flags = flags | PLACEMENT_TOP_LAYER_HOVER << PLACEMENT_SHIFT;
@@ -2684,12 +2693,23 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Sets the id that `nak_sdk::Frame::clicked_id`, `nak_sdk::Frame::focused_id`, `nak_sdk::Frame::submitted_id`, hover
-    /// paints, and `Ui::is_hovered` know the element by. An element with the id 0 has no id of its own, so hover and presses
-    /// on it pass to the element with an id drawn below it, such as its parent. An element with `DISABLED_ID` stops hover
-    /// and presses at itself without reporting either to the guest or to its ancestors.
+    /// Sets the id that `nak_sdk::Frame::clicked_id`, `nak_sdk::Frame::pressed_id`, `nak_sdk::Frame::focused_id`,
+    /// `nak_sdk::Frame::submitted_id`, `nak_sdk::Frame::find_watch`, scroll state, scroll anchoring, `#fragment` routes,
+    /// and `Ui::is_hovered` know the element by. An `id` other than `DISABLED_ID` does not take the pointer without
+    /// `Style::takes_pointer`. `DISABLED_ID` stops hover and presses at itself without reporting either to the guest or to
+    /// its ancestors.
     pub const fn id(mut self, id: u64) -> Self {
         self.element.id = id;
+        self
+    }
+
+    /// Declares the element as a target of the pointer (`A11Y_TAKES_POINTER`) for a control built by hand, a box with its
+    /// own `Style::hover` paint, or an opaque bar over controls. Built-in controls set it when given an `id` other than 0,
+    /// and text inputs and `Style::top_layer` elements take the pointer by their kind without it. A target with an `id` of
+    /// 0 stops hover and presses and lights its `Style::hover` paint, while `Style::active` paint and the `Pointer` cursor
+    /// require an `id` other than 0.
+    pub const fn takes_pointer(mut self) -> Self {
+        self.element.a11y_flags |= A11Y_TAKES_POINTER;
         self
     }
 
@@ -2747,16 +2767,18 @@ impl<E: Copy> Style<E> {
 }
 
 impl Style {
-    /// The Host paints `paint` while the element with an id under the pointer is this element or
-    /// lies inside it without `DISABLED_ID` in between, and an element with the id 0 follows its
-    /// nearest ancestor with an id. Each call sets its own part of the record, the last call for a
-    /// part wins, what the `Style` already names (from `style_button` or `bake`) stays, and
-    /// `Paint::NONE` removes the hover.
+    /// The Host paints `paint` while the element under the pointer that takes it is this element or lies inside it without
+    /// `DISABLED_ID` in between. An element that does not take the pointer follows its nearest ancestor that takes it.
+    /// Each call sets its own part of the record, the last call for a part wins, what the `Style` already names (from
+    /// `style_button` or `bake`) stays, and `Paint::NONE` removes the hover.
     pub const fn hover(self, paint: Paint) -> Style<Ext> {
         self.to_ext().hover(paint)
     }
 
-    /// The Host paints `paint` over the hover paint while the element is hovered and the element under the pointer is the one pressed, and shows the `Pointer` over it. What the `Style` already names stays, and `Paint::NONE` removes the pressed paint and the `Pointer` with it.
+    /// The Host paints `paint` over the hover paint while the hovered pointer target has an `id` other than 0 and is the
+    /// pressed element, and shows the `Pointer` cursor over that target. An element that does not take the pointer follows
+    /// its nearest ancestor that takes it. What the `Style` already names stays, and `Paint::NONE` removes the pressed
+    /// paint and the `Pointer` cursor with it.
     pub const fn active(self, paint: Paint) -> Style<Ext> {
         self.to_ext().active(paint)
     }
@@ -2941,9 +2963,9 @@ impl Style {
         self.to_ext().cursor(cursor)
     }
 
-    /// Marks the element as a drag handle so a left press starts a Host pointer drag, suppresses page text selection,
-    /// locks the element cursor icon until release, and wakes the guest on pointer move, release and cancel. A handle
-    /// needs an `id`, since the press lands on the element with an id under the pointer.
+    /// Marks the element as a drag handle that takes the pointer, so a left press starts a Host pointer drag, keeps page
+    /// text selection off, locks the element cursor icon until release, and wakes the guest on pointer move, release and
+    /// cancel. Give a handle an `id` when the app reads which handle was pressed from `clicked_id`.
     pub const fn draggable(self) -> Style<Ext> {
         self.to_ext().draggable()
     }
@@ -3061,6 +3083,13 @@ impl Style {
     const fn text_input_leaf(mut self) -> Self {
         self.element.layout_flags = with_leaf_kind(self.element.layout_flags, LEAF_TEXT_INPUT);
         self.element.role = ROLE_TEXT_INPUT;
+        self
+    }
+
+    // A control with the id 0 stays a box, so a press on it reaches the card around it
+    const fn control_id(mut self, id: u64) -> Self {
+        self.element.id = id;
+        self.element.a11y_flags |= A11Y_TAKES_POINTER * (id != 0) as u16;
         self
     }
 
@@ -3271,6 +3300,7 @@ impl Style<Ext> {
     /// Like the `draggable` of `Style` above, on a style that already carries a record.
     pub const fn draggable(mut self) -> Self {
         self.ext.drag_capture = true;
+        self.element.a11y_flags |= A11Y_TAKES_POINTER;
         self
     }
 
@@ -3881,20 +3911,20 @@ pub enum Tone {
     Danger,
 }
 
-/// FNV-1a 64 of `name` within `ID_PLAIN_MASK`, with 0 mapped to 1 because the Host hit tests only elements whose id is not 0.
-/// Ids are global within a frame. Two elements with the same id share the click, `is_hovered` and the pressed state, and the
-/// Host paints a declared hover on the one under the pointer. A route whose fragment is `#name` scrolls to the first shown
-/// element with `id(name)`. Put a section id on a clickable card itself. A child with an id takes clicks over its box.
+/// FNV-1a 64 of `name` within `ID_PLAIN_MASK`, with 0 mapped to 1 because 0 leaves an element without a name.
+/// Ids are global within a frame. Two pointer targets with the same id share the click, `is_hovered` and the pressed
+/// state, and the Host paints a declared hover on the one under the pointer. A route whose fragment is `#name` scrolls
+/// to the first shown element with `id(name)`.
 pub const fn id(name: &str) -> u64 {
     nak_abi::id::id(name.as_bytes())
 }
 
 /// The id of item `idx` of the list `name`, with the tag of `name` in the upper 32 bits and `idx` in the lower 32 bits.
 /// The tag is the XOR of the two halves of FNV-1a 64 of `name` with bit 31 set, and `0xFFFF_FFFF` becomes `0xFFFF_FFFE`
-/// so that no item is `DISABLED_ID`. Two names with the same tag share their ids, about one pair in two billion.
-/// Ids are global within a frame. Two elements with the same id share the click, `is_hovered` and the pressed state, and the
-/// Host paints a declared hover on the one under the pointer. A route whose fragment is `#name-42` scrolls to the first
-/// shown element with `item_id(name, 42)`.
+/// so that an item does not equal `DISABLED_ID`. Two names with the same tag share their ids, about one pair in two
+/// billion. Ids are global within a frame. Two pointer targets with the same id share the click, `is_hovered` and the
+/// pressed state, and the Host paints a declared hover on the one under the pointer. A route whose fragment is
+/// `#name-42` scrolls to the first shown element with `item_id(name, 42)`.
 #[inline]
 pub const fn item_id(name: &str, idx: u32) -> u64 {
     nak_abi::id::item_id(name.as_bytes(), idx)

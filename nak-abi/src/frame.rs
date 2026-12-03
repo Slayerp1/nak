@@ -123,10 +123,13 @@ pub struct FrameContext {
     pub mouse_y            : i16,
     /// The `FRAME_INPUT_*` bits.
     pub input_flags        : u32,
-    /// Id of the element currently held down by the primary pointer button when the Host built this frame, or 0.
-    /// Already 0 on the frame whose events deliver the button release.
+    /// The `id` of the pointer target held down by the primary button when the Host built this frame, or 0 when that
+    /// target has an `id` of 0 or `DISABLED_ID`, or when the button is up. Already 0 on the frame whose events deliver
+    /// the button release.
     pub pressed_id         : u64,
-    /// The id of the element the left button pressed since the previous `render()`, or 0. It is the element under the pointer drawn last among those whose id is not 0, or 0 when that element has `DISABLED_ID`, so a press on an enabled or disabled child leaves its parent unclicked. The Host sets it on the press of the button.
+    /// The `id` of the pointer target the left button pressed since the previous `render()`, or 0. The target is the
+    /// element under the pointer drawn last among those that take the pointer, and reads 0 when its `id` is 0 or
+    /// `DISABLED_ID`, so a press on a child target leaves its parent unclicked. The Host sets it on the press.
     pub clicked_id         : u64,
     /// The id of the text input or the other control with the focus, or 0.
     pub focused_id         : u64,
@@ -143,10 +146,12 @@ pub struct FrameContext {
     pub heap_offset        : u32,
     /// The bytes of the Persistent App Heap, the `heap_size` of `nak_main!` rounded up to a 16 KB page.
     pub heap_size          : u32,
-    /// Hovered element id followed by its identified ancestors (nearest first), padded with `0`. The walk stops at
-    /// `DISABLED_ID`, so hovering a disabled element leaves this array zeroed, and a disabled ancestor stops propagation
-    /// past itself. The walk also stops at a top layer after taking its id, so the element a menu or a popover opened
-    /// from is absent while the pointer is on the layer. Deeper trees truncate the outermost ancestors.
+    /// The `id` of the element under the pointer that takes it, followed by the `id`s of its ancestors that take the
+    /// pointer and have an `id` (nearest first), padded with `0`. A target with an `id` of 0 is skipped without taking a
+    /// slot. The walk stops at `DISABLED_ID`, leaving this array zeroed when a disabled element is under the pointer and
+    /// omitting a disabled ancestor and everything past it. It also stops at a top layer after taking its `id`, so the
+    /// anchor a menu or a popover opened from is absent while the pointer is on the layer. Deeper trees drop the outermost
+    /// ancestors.
     pub hover_ids          : [u64; FRAME_HOVER_IDS],
     /// The guest address of the route of the View in the input region, after the `WatchEntry` array. The route is the
     /// UTF-8 path of the app after its slug, with its `?query` and `#fragment`, and starts with `/`.

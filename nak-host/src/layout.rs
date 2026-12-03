@@ -26,9 +26,9 @@ pub use anchor::Anchor;
 use anchor::find_subtree_end;
 use bytemuck::{Pod, Zeroable};
 use nak_abi::element::{
-    A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_TIP_WHEN_CUT, A11Y_TOGGLED,
-    ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END,
-    ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL,
+    A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_TAKES_POINTER,
+    A11Y_TIP_WHEN_CUT, A11Y_TOGGLED, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN,
+    ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL,
     CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY,
     CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
     CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING,
@@ -1934,6 +1934,11 @@ impl LayoutSolver {
         elem
     }
 
+    /// Whether the element `index` takes the pointer, by `A11Y_TAKES_POINTER`, by `DISABLED_ID` or by its kind.
+    pub fn is_pointer_target(&self, index: usize) -> bool {
+        takes_pointer(&self.frame.elements()[index])
+    }
+
     /// The progress in 16.16 of the track that the last solve gave the lengths of the element `index`.
     pub fn find_cq_progress(&self, index: usize) -> Option<u32> {
         if !self.frame.holds_cq_lengths {
@@ -2259,7 +2264,8 @@ impl LayoutSolver {
     // slower at 64 bytes per element than at 56
     pub fn find_hot_index(&self, mouse_x: i32, mouse_y: i32) -> Option<usize> {
         self.find_topmost_visible(|index, node| {
-            node.clip_rect.contains(mouse_x, mouse_y) && self.frame.elements()[index].id != 0
+            node.clip_rect.contains(mouse_x, mouse_y)
+                && takes_pointer(&self.frame.elements()[index])
         })
     }
 
@@ -2290,7 +2296,9 @@ impl LayoutSolver {
             .map_or(0, |index| self.frame.elements()[index].id)
     }
 
-    /// The id under the pointer and then the ids of its ancestors that have one, nearest first, with 0 in the slots left. The walk ends at a disabled control, so one under the pointer gives all zeros, and one above the pointer leaves itself and the ancestors past it out.
+    /// The id of the element under the pointer that takes it and then the ids of its ancestors that take the pointer and have
+    /// an id, nearest first, with 0 in the slots left. The walk ends at a disabled control, so one under the pointer gives all
+    /// zeros, and one above the pointer leaves itself and the ancestors past it out.
     /// It also ends at a top layer after taking its id, as `find_cursor_at` does, so the anchor a menu opened from is not
     /// hovered while the pointer is on the menu.
     pub fn find_hover_ids(&self, mouse_x: i32, mouse_y: i32) -> [u64; FRAME_HOVER_IDS] {
@@ -2304,7 +2312,7 @@ impl LayoutSolver {
             if elem.id == DISABLED_ID {
                 return hover_ids;
             }
-            if elem.id != 0 {
+            if takes_pointer(elem) && elem.id != 0 {
                 hover_ids[count] = elem.id;
                 count += 1;
             }
@@ -2591,7 +2599,7 @@ impl LayoutSolver {
 
     fn is_no_select_at(&self, mouse_x: i32, mouse_y: i32) -> bool {
         self.find_topmost_visible(|index, node| {
-            (self.frame.elements()[index].id != 0 || node.no_select)
+            (takes_pointer(&self.frame.elements()[index]) || node.no_select)
                 && node.clip_rect.contains(mouse_x, mouse_y)
         })
         .is_some_and(|index| self.get_solved_nodes()[index].no_select)
@@ -2647,7 +2655,7 @@ impl LayoutSolver {
         let start = self.find_topmost_visible(|index, node| {
             let elem = &self.frame.elements()[index];
             let is_filled = is_pixels(elem.layout_flags) || (elem.bg_color & 0xFF) != 0;
-            (elem.id != 0 || elem.text_len > 0 || is_filled)
+            (takes_pointer(elem) || elem.text_len > 0 || is_filled)
                 && node.clip_rect.contains(mouse_x, mouse_y)
         });
         let mut position = start
@@ -2774,7 +2782,8 @@ impl LayoutSolver {
         self.expand_h_indices.clear();
         // @INVARIANT The minimum widths follow the elements and their texts, so every run of Pass 1 drops them and the next row in deficit measures them again
         self.min_widths.clear();
-        // @INVARIANT The owners follow the ids and the parents of the elements, so every run of Pass 1 drops them and the next paint finds them again
+        // @INVARIANT The owners follow the elements that take the pointer and the parents of the elements, so every run of Pass 1
+        // drops them and the next paint finds them again
         self.owners.clear();
         for i in (0..n).rev() {
             if (self.frame.elements()[i].layout_flags & LAYOUT_HOST_SIZED) != 0 {
@@ -5789,7 +5798,10 @@ impl LayoutSolver {
             return;
         }
         let record = &self.frame.ext_words[record_start..];
-        if (mask & EXT_ACTIVE_PAINT) != 0 && self.hover_chain[0] == owner {
+        if (mask & EXT_ACTIVE_PAINT) != 0
+            && self.hover_chain[0] == owner
+            && self.frame.elements()[owner as usize].id != 0
+        {
             self.is_hot_pressable = true;
         }
         let has_hover = (mask & EXT_HOVER_PAINT) != 0;
@@ -5816,12 +5828,13 @@ impl LayoutSolver {
         }
     }
 
-    // @INVARIANT Pass 0 keeps every parent before its children, so one forward loop hands each element without an id the owner of its parent
+    // @INVARIANT Pass 0 keeps every parent before its children, so one forward loop hands each element that does not take
+    // the pointer the owner of its parent
     #[cold]
     #[inline(never)]
     fn collect_owners(&mut self) {
         for (i, elem) in self.frame.elements().iter().enumerate() {
-            let owner = if elem.id != 0 {
+            let owner = if takes_pointer(elem) {
                 i as u32
             } else if i == 0 {
                 NO_OWNER
@@ -5834,6 +5847,9 @@ impl LayoutSolver {
 
     // @INVARIANT The walk climbs to lower indices, so the chain falls and the paint finds an owner on it by a binary search
     // It ends at a top layer as `find_hover_ids` does, so the paint of the Host and `ui.is_hovered` of a guest agree
+    // @PERF Stays out of line, so the branches of `takes_pointer` stay out of `emit_primitives`. With it inlined the two hit test
+    // and emit rows of the dashboard were 1 to 2 % slower
+    #[inline(never)]
     fn collect_hover_chain(&mut self, hot_index: usize) {
         self.hover_chain.clear();
         let mut index = hot_index;
@@ -5842,7 +5858,7 @@ impl LayoutSolver {
             if elem.id == DISABLED_ID {
                 return;
             }
-            if elem.id != 0 {
+            if takes_pointer(elem) {
                 self.hover_chain.push(index as u32);
             }
             if index == 0 || is_top_layer(elem.layout_flags) {
@@ -7558,7 +7574,25 @@ fn has_valid_layout_blocks(record: &[u32], layout_flags: u32) -> bool {
 }
 
 fn is_host_link(elem: &UiElement) -> bool {
-    elem.role == ROLE_LINK && elem.id != 0 && elem.id != DISABLED_ID
+    elem.role == ROLE_LINK
+        && elem.id != 0
+        && elem.id != DISABLED_ID
+        && (elem.a11y_flags & A11Y_TAKES_POINTER) != 0
+}
+
+// @INVARIANT A text input and a top layer of the placement 5 have an id other than 0, which Pass 0 checks for a guest and the
+// shell keeps for its frames, so an element with the id 0 takes the pointer only by its bit. `collect_owners` asks this for
+// every element of the frame, so the two cheap tests come first
+#[inline(always)]
+const fn takes_pointer(elem: &UiElement) -> bool {
+    if (elem.a11y_flags & A11Y_TAKES_POINTER) != 0 {
+        return true;
+    }
+    if elem.id == 0 {
+        return false;
+    }
+    let flags = elem.layout_flags;
+    elem.id == DISABLED_ID || is_text_input(flags) || (flags & PLACEMENT_MASK) == TOP_LAYER
 }
 
 fn find_invalid_link_len(len: u32) -> Option<InvalidLink> {

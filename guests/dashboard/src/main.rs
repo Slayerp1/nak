@@ -28,7 +28,6 @@ const MASONRY_CHOICE: u64 = id("masonry");
 const LIVE_TOGGLE: u64 = id("live");
 const VIRTUAL_TOGGLE: u64 = id("virtual");
 const COUNT_FIELD: u64 = id("count");
-const BAR: u64 = id("bar");
 const BOARD: u64 = id("board");
 const OPEN_ID_NAME: &str = "open";
 const ROW_ID_NAME: &str = "row";
@@ -234,7 +233,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
 
 fn apply_click(app: &mut App, clicked_id: u64) {
     match clicked_id {
-        0 | COUNT_FIELD | BAR | BOARD => {}
+        0 | COUNT_FIELD => {}
         GRID_CHOICE => app.layout = Layout::Grid,
         MASONRY_CHOICE => app.layout = Layout::Masonry,
         LIVE_TOGGLE => app.live = !app.live,
@@ -243,9 +242,6 @@ fn apply_click(app: &mut App, clicked_id: u64) {
             app.grid_rows = [0, 0];
             app.masonry.needs_layout = true;
         }
-        other
-            if item_index(other, CARD_ID_NAME).is_some()
-                || item_index(other, ROW_ID_NAME).is_some() => {}
         _ => app.clicks = app.clicks.wrapping_add(1),
     }
 }
@@ -293,7 +289,11 @@ fn write_u32_into_count_text(count_text: &mut TextBuffer<COUNT_FIELD_BYTES>, mut
 
 fn write_bar(ui: &mut Ui, app: &mut App) {
     let theme = ui.theme;
-    let bar = Style::new().sticky_y().expand_w().bg(theme.bg).id(BAR);
+    let bar = Style::new()
+        .sticky_y()
+        .expand_w()
+        .bg(theme.bg)
+        .takes_pointer();
     ui.container(bar, |ui| {
         ui.element(Style::new().h(BAR_TOP_PADDING));
         let row = Style::new()

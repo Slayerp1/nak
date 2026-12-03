@@ -3281,7 +3281,7 @@ fn collect_solved_nodes(solver: &LayoutSolver) -> Vec<(NodeRect, ClipRect)> {
 fn find_clickable_center(view: &View, skipped_id: u64) -> (u64, [i32; 2]) {
     let solver = &view.solver;
     (1..solver.count_solved_nodes())
-        .filter(|&index| solver.elements()[index].id != 0)
+        .filter(|&index| solver.is_pointer_target(index))
         .find_map(|index| {
             let clip = solver.get_node_clip(index);
             let center = [(clip.min_x + clip.max_x) / 2, (clip.min_y + clip.max_y) / 2];

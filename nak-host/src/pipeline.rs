@@ -245,7 +245,6 @@ const TEXT_INVERSE_GAMMA: f64 = 1.0 / 1.45;
 const SHOWCASE_VIEW_W: u16 = 800;
 const SHOWCASE_VIEW_H: u16 = 300;
 const SHOWCASE_SCROLL_Y: i32 = 10_000;
-const SHOWCASE_BAR: u64 = nak_ui::id("bar");
 const SHOWCASE_GALLERY: u64 = nak_ui::id("gallery");
 const SHOWCASE_MAP: u64 = nak_ui::id("map");
 const SHOWCASE_MAP_HEADER: u64 = nak_ui::id("map_header");
@@ -273,7 +272,6 @@ const DASHBOARD_CARD_ELEMENTS: usize = 10;
 const DASHBOARD_CARDS_WITH_NOTE: usize = DASHBOARD_CARDS / 8 * 5;
 const DASHBOARD_SCROLL_Y: i32 = 500;
 const DASHBOARD_NARROW_VIEW_W: u16 = 480;
-const DASHBOARD_BAR: u64 = nak_ui::id("bar");
 const DASHBOARD_VALUE_OFFSET: usize = 4;
 const DASHBOARD_VALUE_DIGITS: [usize; 3] = [1, 2, 5];
 const OFF_CURVE_PUBKEY: [u8; 32] = [0x02; 32];
@@ -457,6 +455,14 @@ pub(crate) fn filter_primitives(primitives: &[GpuPrimitive], kind: u32) -> Vec<&
         .iter()
         .filter(|primitive| primitive.kind_and_offset >> 24 == kind)
         .collect()
+}
+
+pub(crate) fn find_sticky_bar(elements: &[UiElement]) -> usize {
+    (elements.iter())
+        .position(|element| {
+            (element.layout_flags & PLACEMENT_MASK) >> PLACEMENT_SHIFT == PLACEMENT_STICKY_Y
+        })
+        .expect("the page has a bar that sticks to the top")
 }
 
 fn create_guest_instance(name: &str) -> NakInstance {
@@ -2313,7 +2319,7 @@ fn showcase_served_by_nakd_at_a_fragment_draws_that_section_under_its_bar_in_its
         let index = (solver.elements().iter()).position(|element| element.id == id);
         solver.get_node_rect(index.expect("the frame holds the element"))
     };
-    let bar = find_rect(SHOWCASE_BAR);
+    let bar = solver.get_node_rect(find_sticky_bar(solver.elements()));
     assert!(view.read_root_scroll() > 0);
     assert_eq!(find_rect(SHOWCASE_GALLERY).y, bar.y + bar.h);
     drop(server);
@@ -2594,11 +2600,7 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         read_element_text(&instance, &solver, count_idx + 1),
         "cards"
     );
-    let bar = solver
-        .elements()
-        .iter()
-        .position(|element| element.id == DASHBOARD_BAR)
-        .expect("the dashboard has a bar");
+    let bar = find_sticky_bar(solver.elements());
     let bar_row = bar + 2;
     let clicks_idx = solver
         .elements()
@@ -2841,7 +2843,7 @@ fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewp
         assert_eq!(solver.hit_test(x, y), backdrop_id);
     }
     assert_eq!(
-        solver.get_node_rect(find_element(&solver, SHOWCASE_BAR)).y,
+        solver.get_node_rect(find_sticky_bar(solver.elements())).y,
         0
     );
     let open_button = find_element_by_text(&instance, &solver, "Open Modal");
@@ -2867,7 +2869,7 @@ fn showcase_bar_and_table_headers_stay_in_view_at_any_scroll() {
     solve_view(&mut solver, view_rect, 0);
     let rect = |solver: &LayoutSolver, id: u64| solver.get_node_rect(find_element(solver, id));
     let [map_y, table_y] = [SHOWCASE_MAP, SHOWCASE_TABLE].map(|id| rect(&solver, id).y);
-    let bar_h = rect(&solver, SHOWCASE_BAR).h;
+    let bar_h = solver.get_node_rect(find_sticky_bar(solver.elements())).h;
 
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let map_scroll = map_y - bar_h - 10;
@@ -2888,7 +2890,10 @@ fn showcase_bar_and_table_headers_stay_in_view_at_any_scroll() {
     );
     let map = rect(&solver, SHOWCASE_MAP);
     let [port_x, port_y, port_bottom] = [map.x, map.y, map.y + map.h];
-    assert_eq!(rect(&solver, SHOWCASE_BAR).y, 0);
+    assert_eq!(
+        solver.get_node_rect(find_sticky_bar(solver.elements())).y,
+        0
+    );
     assert_eq!(rect(&solver, SHOWCASE_MAP_HEADER).y, port_y);
     let corner = rect(&solver, SHOWCASE_MAP_CORNER);
     assert_eq!([corner.x, corner.y], [port_x, port_y]);
@@ -2904,8 +2909,9 @@ fn showcase_bar_and_table_headers_stay_in_view_at_any_scroll() {
     assert_eq!(label.x, port_x);
     let totals = rect(&solver, SHOWCASE_MAP_TOTALS);
     assert_eq!(totals.y + totals.h, port_bottom);
-    let [x, y] = calculate_node_center(&solver, find_element(&solver, SHOWCASE_MAP_CORNER));
-    assert_eq!(solver.hit_test(x, y), SHOWCASE_MAP_CORNER);
+    let corner_index = find_element(&solver, SHOWCASE_MAP_CORNER);
+    let [x, y] = calculate_node_center(&solver, corner_index);
+    assert_eq!(solver.hit_test_index(x, y), Some(corner_index));
 
     let scrolls = scroll_root(&solver, table_y + 40).add_offset(SHOWCASE_TABLE, HORIZONTAL, 100);
     solver.solve(
@@ -2924,6 +2930,52 @@ fn showcase_bar_and_table_headers_stay_in_view_at_any_scroll() {
     assert_eq!(rect(&solver, SHOWCASE_TABLE_HEADER).y, 0);
     let region = rect(&solver, nak_ui::item_id(SHOWCASE_REGION_ID_NAME, 3));
     assert_eq!(region.x, table.x);
+}
+
+// Catches a sticky bar that lets the pointer through to a control that scrolled under it, so a press on the bar between its
+// children presses the control.
+#[test]
+fn showcase_bar_takes_the_pointer_from_a_control_that_scrolled_under_it() {
+    let mut instance = create_guest_instance("showcase");
+    let mut solver = LayoutSolver::new();
+    let viewport = FrameContext {
+        viewport_w: SHOWCASE_VIEW_W,
+        viewport_h: SHOWCASE_TALL_VIEW_H,
+        timestamp_us: SHOWCASE_START_US,
+        ..FrameContext::default()
+    };
+    let view_rect = ClipRect::from_viewport(
+        0,
+        0,
+        i32::from(SHOWCASE_VIEW_W),
+        i32::from(SHOWCASE_TALL_VIEW_H),
+    );
+    render_frame(&mut instance, &mut solver, viewport);
+    solve_view(&mut solver, view_rect, 0);
+    let bar = find_sticky_bar(solver.elements());
+    let bar_rect = solver.get_node_rect(bar);
+    let controls: Vec<(usize, i32)> = (0..solver.elements().len())
+        .filter(|&index| solver.is_pointer_target(index) && solver.elements()[index].id != 0)
+        .map(|index| (index, solver.get_node_rect(index).y))
+        .filter(|&(_, y)| y >= bar_rect.y + bar_rect.h)
+        .collect();
+    let mut found = None;
+    for (control, control_y) in controls {
+        solve_view(&mut solver, view_rect, control_y - bar_rect.y);
+        let [bar_now, under] = [bar, control].map(|index| solver.get_node_rect(index));
+        let xs = under.x.max(bar_now.x)..(under.x + under.w).min(bar_now.x + bar_now.w);
+        let ys = under.y.max(bar_now.y)..(under.y + under.h).min(bar_now.y + bar_now.h);
+        found = (ys.step_by(2))
+            .flat_map(|y| xs.clone().step_by(2).map(move |x| [x, y]))
+            .find(|&[x, y]| solver.hit_test_index(x, y) == Some(bar));
+        if found.is_some() {
+            break;
+        }
+    }
+    let [x, y] =
+        found.expect("a control lies under the bar at a point between the children of the bar");
+    assert_eq!(solver.hit_test(x, y), 0);
+    assert_eq!(solver.find_hot_index(x, y), Some(bar));
 }
 
 // Catches an animation that adds the time before its press, jumps after a long gap or keeps moving once closed, and a value text whose parts come out of order.
@@ -2949,7 +3001,7 @@ fn showcase_animation_steps_with_the_clock_caps_a_long_gap_and_stops_where_it_wa
     find_element_by_text(&instance, &solver, "400 / 1000");
     let label = find_element_by_text(&instance, &solver, "Animate");
     let label_y = solver.get_node_rect(label).y;
-    let bar_h = solver.get_node_rect(find_element(&solver, SHOWCASE_BAR)).h;
+    let bar_h = solver.get_node_rect(find_sticky_bar(solver.elements())).h;
     solve_view(&mut solver, view_rect, label_y - bar_h);
     let [x, y] = calculate_node_center(&solver, label);
     let animate = solver.hit_test(x, y);

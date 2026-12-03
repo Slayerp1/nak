@@ -100,12 +100,13 @@ pub const PLACEMENT_STICKY_XY: u32 = 6;
 /// anchor's border box size. `EXT_OFFSET` shifts the box in `x` and `y`, negating the axis perpendicular to the anchor
 /// edge when flipped. Top layers hide automatically when their anchor scrolls out of view.
 ///
-/// Requires a non-zero `id` other than `DISABLED_ID`, blocking presses from reaching elements underneath and reporting
-/// that `id` in `EVENT_DISMISSED` on an outside press or `Esc`. Pass 0 rejects `PLACEMENT_TOP_LAYER` on the root.
+/// Requires an `id` other than 0 and `DISABLED_ID`, reported in `EVENT_DISMISSED` on an outside press or `Esc`. It takes
+/// the pointer by its placement, with or without `A11Y_TAKES_POINTER`, hiding elements painted beneath it from the pointer.
+/// Pass 0 rejects `PLACEMENT_TOP_LAYER` on the root.
 pub const PLACEMENT_TOP_LAYER: u32 = 5;
 /// Places a tooltip in the top layer 4 logical pixels from its anchor, matching `PLACEMENT_TOP_LAYER` positioning. The
-/// Host displays it automatically after hovering or keyboard-focusing the anchor, with zero guest `render()` calls. No
-/// `id` is required, and presses on parts with `id == 0` pass through to underlying elements.
+/// Host displays it automatically after hovering or keyboard-focusing the anchor, with zero guest `render()` calls. It
+/// does not need an `id`, and presses pass through its parts that do not take the pointer.
 pub const PLACEMENT_TOP_LAYER_HOVER: u32 = 7;
 /// Keeps a container with `LAYOUT_SCROLL_Y` at the bottom of its content while the content grows, as a chat does. The
 /// container opens at its bottom. A user scroll up lets it go, and a scroll back to the bottom, End or the thumb dragged to
@@ -171,7 +172,8 @@ pub const LEAF_BOX: u32 = 0;
 /// Marks a text input. In a guest frame `text_offset` points at a 4-byte aligned `u32` length followed by
 /// `text_len` bytes in `.data + .bss` or the heap, so `text_len` is the capacity.
 /// Pass 0 copies the first `len` bytes and drops `\n` and `\r` from a field without `LAYOUT_TEXT_WRAP`, and `text_len`
-/// becomes the length it kept. The Host draws the caret and the selection of the field with focus.
+/// becomes the length it kept. A text input takes the pointer by its leaf kind, with or without `A11Y_TAKES_POINTER`,
+/// and the Host draws the caret and the selection of the field with focus.
 pub const LEAF_TEXT_INPUT: u32 = 1;
 /// Marks a picture. With the width and the height of its pixels in the `EXT_IMAGE` block of its ext record, `text_offset`
 /// and `text_len` reference a buffer of premultiplied `[R, G, B, A]` pixels in the Arena, as `Ui::pixels` writes it.
@@ -306,13 +308,19 @@ pub const A11Y_BUSY: u16 = 1 << 9;
 /// Shows the full text in a Host tooltip whenever `FONT_ELLIPSIS` truncates it with `…`, and shows nothing while the
 /// text fits.
 pub const A11Y_TIP_WHEN_CUT: u16 = 1 << 10;
+/// Marks the element as a target of the pointer (`1 << 11`). It takes hover and presses and hides the elements painted
+/// beneath it from the pointer, with or without an `id`. `LEAF_TEXT_INPUT` and `PLACEMENT_TOP_LAYER` take the pointer by
+/// their kind without this bit.
+pub const A11Y_TAKES_POINTER: u16 = 1 << 11;
 /// The `A11Y_*` bits, and every other bit of `UiElement::a11y_flags` is 0.
-pub const A11Y_KNOWN_BITS: u16 = (1 << 11) - 1;
+pub const A11Y_KNOWN_BITS: u16 = (1 << 12) - 1;
 /// The most `u32` words an ext table at `FrameContext::ext_offset` holds, which is also the largest `UiElement::ext_idx`.
 pub const MAX_EXT_WORDS: u32 = MAX_FRAME_ARENA_SIZE / 4;
-/// Set in the mask word of an ext record when a block of 4 words with the paint of the element under the pointer follows the mask.
+/// Set in the mask word of an ext record when a 4-word hover paint block follows the mask. The paint lights when the
+/// element takes the pointer and is hovered, or when the nearest ancestor that takes the pointer is hovered.
 pub const EXT_HOVER_PAINT: u32 = 1 << 0;
-/// Set in the mask word of an ext record when a block of 4 words with the paint of the pressed element follows, after the hover block when both are there.
+/// Set in the mask word of an ext record when a 4-word pressed paint block follows, after the hover block when both are
+/// present. It lights over the hover paint while its hovered pointer target has an `id` other than 0 and is pressed.
 pub const EXT_ACTIVE_PAINT: u32 = 1 << 1;
 /// Shift of the six field bits of the hover block in the mask word.
 pub const EXT_HOVER_FIELDS_SHIFT: u32 = 2;
@@ -440,9 +448,9 @@ pub const IMAGE_TRANSPARENCY_SHIFT: u32 = 8;
 /// The bits word 1 of an image block may set.
 pub const IMAGE_MODE_BITS: u32 =
     IMAGE_FIT_MASK | IMAGE_PIXELATED | 0xFF << IMAGE_TRANSPARENCY_SHIFT;
-/// Set in the mask word of an ext record for a draggable element. A left press on the element starts a guest pointer drag in
-/// the Host, keeps page text selection off, locks the element cursor icon until release, and wakes the guest on pointer move,
-/// release and cancel.
+/// Set in the mask word of an ext record for a draggable element that takes the pointer. A left press on it starts a guest
+/// pointer drag in the Host, keeps page text selection off, locks the element cursor icon until release, and wakes the
+/// guest on pointer move, release and cancel.
 pub const EXT_DRAG_CAPTURE: u32 = 1 << 20;
 /// Shift of the four-bit `CURSOR_*` hint in the mask word of an ext record.
 pub const EXT_CURSOR_SHIFT: u32 = 21;
@@ -493,9 +501,9 @@ pub const EXT_OFFSET_Y_PERMILLE: u32 = 1 << 30;
 pub const EXT_MORE: u32 = 1 << 31;
 /// Set in `mask2` of an ext record when a link block of 2 words follows `mask2`. Word 0 is the guest address of the
 /// UTF-8 target, and word 1 holds its length in bytes in bits 0 to 15, with bits 16 to 31 reserved for link flags at 0.
-/// An element with the block, `ROLE_LINK` and an id other than 0 and `DISABLED_ID` is a link the Host follows. A target
-/// outside guest memory or a reserved bit fails Pass 0, and a target that is empty, past `MAX_ROUTE_LEN` or not UTF-8
-/// keeps the View and marks the link invalid.
+/// An element with the block, `ROLE_LINK`, `A11Y_TAKES_POINTER`, and an `id` other than 0 and `DISABLED_ID` is a link
+/// the Host follows. A target outside guest memory or a reserved bit fails Pass 0, and a target that is empty, past
+/// `MAX_ROUTE_LEN` or invalid UTF-8 keeps the View and marks the link invalid.
 pub const EXT_LINK: u32 = 1 << 0;
 /// The bits of `mask2` the Host knows.
 pub const EXT_MORE_BITS: u32 = EXT_LINK;
@@ -556,8 +564,9 @@ pub const MAX_EXT_RECORD_WORDS: usize =
 pub const TEXT_INPUT_HEADER_SIZE: usize = size_of::<u32>();
 
 /// Sentinel id for a disabled control or container. Passing `DISABLED_ID` to `button`, `icon_button`, `choice`,
-/// `toggle`, `checkbox`, `radio`, `slider`, `disclosure`, or `link` renders it disabled. The Host suppresses hover and
-/// active paints and never reports `DISABLED_ID` in `FrameContext::hover_ids`, `clicked_id`, or `pressed_id`.
+/// `toggle`, `checkbox`, `radio`, `slider`, `disclosure`, or `link` renders it disabled. It takes the pointer by its id,
+/// suppresses hover and active paints, and reports neither hover nor a press in `FrameContext::hover_ids`, `clicked_id`,
+/// or `pressed_id`.
 pub const DISABLED_ID: u64 = u64::MAX;
 
 /// Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`) and the extension (`56..64B`).
@@ -604,7 +613,8 @@ static EXT_LAYOUT_WORDS: [u8; EXT_LAYOUT_SETS] = {
 #[repr(C, align(8))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct UiElement {
-    /// Element identity for hit-testing, focus, scroll state, and watches (`0` anonymous, `DISABLED_ID` disabled).
+    /// Element name for events, focus, scroll state, watches, and `#fragment` targets (`0` unnamed, `DISABLED_ID` disabled).
+    /// An `id` other than `DISABLED_ID` does not take the pointer without `A11Y_TAKES_POINTER`.
     pub id            : u64,
     /// Index of the parent `UiElement` (`< self_idx`), or `0xFFFF_FFFF` on the root element `0`.
     pub parent_idx    : u32,

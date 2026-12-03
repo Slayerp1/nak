@@ -590,9 +590,9 @@ impl Frame {
         FRAME_GEN.load(Ordering::Relaxed) == 1
     }
 
-    /// The id of the element the left button pressed since the previous `render()`, or 0. It is the element under the
-    /// pointer drawn last among those whose id is not 0, or 0 when that element has `DISABLED_ID`, so a press on an
-    /// enabled or disabled child leaves its parent unclicked.
+    /// The `id` of the pointer target the left button pressed since the previous `render()`, or `0`. The target is the
+    /// element under the pointer drawn last among those that take the pointer, and reads `0` when its `id` is `0` or
+    /// `DISABLED_ID`, so a press on a child target leaves its parent unclicked.
     #[inline]
     pub fn clicked_id(&self) -> u64 {
         self.0.clicked_id
@@ -612,8 +612,9 @@ impl Frame {
         self.0.focused_id
     }
 
-    /// Id of the element currently held down by the primary pointer button when the Host built this frame, or `0`.
-    /// Already `0` on the frame whose `events` deliver the button release.
+    /// The `id` of the pointer target held down by the primary button when the Host built this frame, or `0` when that
+    /// target has an `id` of `0` or `DISABLED_ID`, or when the button is up. Already `0` on the frame whose `events`
+    /// deliver the button release.
     #[inline]
     pub fn pressed_id(&self) -> u64 {
         self.0.pressed_id

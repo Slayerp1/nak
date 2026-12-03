@@ -54,7 +54,9 @@ pub(super) const DISMISS_OPEN_ERROR: u64 = id("dismiss_open_error");
 pub(super) const ADDRESS_PREVIEW_FONT_PX: u16 = 14;
 pub(super) const ADDRESS_PREVIEW_PADDING_X: u16 = 6;
 pub(super) const ADDRESS_PREVIEW_PADDING_Y: u16 = 4;
-// These three ids give the shell hit test a nonzero id over the window bar, the View bars and the menu, which keeps hover and clicks away from the View underneath, and no code compares them. A banner carries the id the UI builder gives every banner
+// The window bar and the View bars take the pointer by `.takes_pointer()` and the menu by its kind as a top layer, which keeps
+// hover and clicks away from the View underneath. These three ids are the nonzero ids the shell hit test reads over them, and
+// the code does not compare them. A banner carries the id the UI builder gives every banner
 pub(super) const VIEW_BAR: u64 = id("view_bar");
 const BAR: u64 = id("bar");
 const MENU_PANEL: u64 = id("menu_panel");
@@ -134,7 +136,7 @@ pub(super) fn write_window_bar(
     let logical_w = to_logical_size(window_w.into(), scale_permille) as u32;
     let strip = calculate_tab_strip(logical_w, tabs.len(), active, capture_hint_w);
     let theme = ui.theme;
-    let bar = BAR_STYLE.bg(theme.bg).id(BAR);
+    let bar = BAR_STYLE.bg(theme.bg).id(BAR).takes_pointer();
     ui.container(bar, |ui| {
         ui.container(Style::new(), |ui| {
             let anchor = ui.element_count();
@@ -282,7 +284,11 @@ pub(super) fn write_dividers(
         } else {
             theme.border
         };
-        let band = Style::new().overlay().center_main().id(divider);
+        let band = Style::new()
+            .overlay()
+            .center_main()
+            .id(divider)
+            .takes_pointer();
         if divider == DIVIDER_CROSS {
             let cross = band
                 .offset(line.min_x - band_offset, line.min_y - band_offset)
@@ -317,8 +323,8 @@ pub(super) fn write_active_border(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect
     write_box_at(ui, rect, border);
 }
 
-// The address preview of a link target on an opaque background with a border, so a guest cannot hide it by painting the corner,
-// with id 0 and out of the selection. A refused target shows in the danger color, cut at its end
+// The address preview of a link target on an opaque background with a border, so a guest cannot hide it by painting the corner.
+// It does not take the pointer and stays out of the selection. A refused target shows in the danger color, cut at its end
 pub(super) fn write_address_preview(
     ui: &mut Ui<&mut LayoutSolver>,
     preview: &AddressPreview,
@@ -645,7 +651,7 @@ fn write_view_bar(
     tips: &mut BarTips,
 ) {
     let theme = ui.theme;
-    let bar = BAR_STYLE.bg(theme.bg).id(VIEW_BAR);
+    let bar = BAR_STYLE.bg(theme.bg).id(VIEW_BAR).takes_pointer();
     let address = view.get_address();
     ui.container(bar, |ui| {
         let steps = [

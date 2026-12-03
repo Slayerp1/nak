@@ -23,12 +23,13 @@ use crate::settings::SettingsState;
 use crate::text_edit::TextEdit;
 use crate::view::image_decodes::ImageDecodes;
 use nak_abi::element::{
-    A11Y_BUSY, A11Y_DISABLED, A11Y_EXPANDED, A11Y_MODAL, A11Y_TOGGLED, BORDER_BOTTOM, BORDER_LEFT,
-    BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER,
-    EXT_IMAGE_BLOCK_WORDS, EXT_LINK, EXT_LINK_BLOCK_WORDS, EXT_VIRTUAL_LIST_BLOCK_WORDS,
-    FONT_PX_MASK, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, PLACEMENT_TOP_LAYER, ROLE_BUTTON,
-    ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER,
-    ROLE_SWITCH, ROLE_TAB, TEXT_INPUT_HEADER_SIZE, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
+    A11Y_BUSY, A11Y_DISABLED, A11Y_EXPANDED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED,
+    BORDER_BOTTOM, BORDER_LEFT, BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED,
+    CURSOR_POINTER, EXT_IMAGE_BLOCK_WORDS, EXT_LINK, EXT_LINK_BLOCK_WORDS,
+    EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS,
+    PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK,
+    ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, TEXT_INPUT_HEADER_SIZE,
+    WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOLD, max_watch_entries};
 use nak_abi::icon;
@@ -839,6 +840,7 @@ fn build_card_list(cards: usize) -> Vec<UiElement> {
             height: 80,
             bg_color: 0x1E1E2EFF,
             shadow_blur: 4,
+            a11y_flags: A11Y_TAKES_POINTER,
             ..Default::default()
         });
     }
@@ -857,7 +859,12 @@ fn build_layout_tour(solver: &mut LayoutSolver) {
             ui.container(Style::new().row().expand_w().gap(8), |ui| {
                 ui.element(Style::new().w(16).h(16).bg(HOST_ROOT_BG));
                 ui.text(text.wrap().expand_w(), &words);
-                let card = Style::new().row().pad(4).bg(HOST_ROOT_BG).id(CARD);
+                let card = Style::new()
+                    .row()
+                    .pad(4)
+                    .bg(HOST_ROOT_BG)
+                    .id(CARD)
+                    .takes_pointer();
                 ui.container(
                     card.hover(Paint::new().border(PAINT_BORDER, 2).shadow(6)),
                     |ui| {
@@ -4196,6 +4203,37 @@ fn a_text_hit_resolves_inside_the_box_under_the_pointer() {
     assert_eq!(find_text_hit(&solver, [160, 110], true), Some(("c3", 2)));
 }
 
+// Catches a drag that starts on the text of a target without an id over a `no_select` target and does not select, a drag
+// that starts on a named box over a `no_select` target and selects, and a press on a text that a wide transparent named box
+// covers, which starts in the text at the far end of that box.
+#[test]
+fn a_selection_starts_by_the_elements_that_take_the_pointer_and_passes_a_named_box() {
+    let style = Style::new().font_size(10).text_color(HOST_TEXT_COLOR);
+    let mut solver = LayoutSolver::new();
+    for (over, expected) in [(style.takes_pointer(), Some("over")), (style.id(ROW), None)] {
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new().col(), |ui| {
+            ui.element(Style::new().w(200).h(40).no_select().takes_pointer());
+            ui.text(over.overlay().w(200).h(40), "over");
+        });
+        solve_painted(&mut solver, NO_POINTER, 0);
+        let hit = find_text_hit(&solver, [5, 5], false).map(|(text, _)| text);
+        assert_eq!(hit, expected);
+    }
+
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().col(), |ui| {
+        ui.text(style, "under");
+        ui.row(Style::new().overlay().w(300).h(40).id(ROW), |ui| {
+            ui.spacer();
+            ui.text(style, "far");
+        });
+    });
+    solve_painted(&mut solver, NO_POINTER, 0);
+    let hit = find_text_hit(&solver, [5, 5], false).map(|(text, _)| text);
+    assert_eq!(hit, Some("under"));
+}
+
 // Catches a field whose long text widens the row it expands in, an empty field with no height, a caret left outside the box at the end of a long text, glyphs or a caret painted over the padding, a press on the padding that misses the field, and a solve into an empty slice that drops the scroll of the field.
 #[test]
 fn a_focused_field_fills_its_row_scrolls_to_its_caret_and_paints_inside_its_padding() {
@@ -4338,7 +4376,10 @@ fn a_progress_bar_always_writes_its_fill_and_draws_it_only_past_zero_width() {
     }
 }
 
-// Catches a card that loses its hover while the pointer is on a child with or without an id, a hover that needs the owner to be the hot element, a chain without the ancestors of the hot element, a hover block read at the field shift of the active block, an active paint with no press, after a drag off the pressed button or under the hover fields it does not name, and a paint that outlives the pointer.
+// Catches a card that loses its hover while the pointer is on a child that does or does not take the pointer, a hover that
+// needs the owner to be the hot element, a chain without the ancestors of the hot element, a hover block read at the field
+// shift of the active block, an active paint without a press, after a drag off the pressed button or under the hover fields
+// it does not name, and a paint that outlives the pointer.
 #[test]
 fn a_card_lights_under_its_children_and_its_button_shows_its_active_paint_only_while_pressed_under_the_pointer()
  {
@@ -4352,10 +4393,14 @@ fn a_card_lights_under_its_children_and_its_button_shows_its_active_paint_only_w
                 .radius(10)
                 .bg(PAINT_REST_BG);
             let lit = Paint::new().border(PAINT_BORDER, 2).shadow(6);
-            ui.container(card.id(CARD).hover(lit), |ui| {
+            ui.container(card.id(CARD).takes_pointer().hover(lit), |ui| {
                 let line = Style::new().font_size(14).text_color(HOST_TEXT_COLOR);
                 ui.text(line, "a line of text");
-                let button = line.id(CARD_BUTTON).pad(4).bg(PAINT_REST_BG);
+                let button = line
+                    .id(CARD_BUTTON)
+                    .takes_pointer()
+                    .pad(4)
+                    .bg(PAINT_REST_BG);
                 let hover = Paint::new().bg(PAINT_HOVER_BG).border(PAINT_BORDER, 1);
                 let active = Paint::new().bg(PAINT_ACTIVE_BG);
                 ui.text(button.hover(hover).active(active), "go");
@@ -4414,7 +4459,7 @@ fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_a
         ui.toggle(ROW, "Live", true);
         let text = Style::new().font_size(14).text_color(HOST_TEXT_COLOR);
         let lit = Paint::new().bg(PAINT_HOVER_BG);
-        ui.text(text.id(CARD).hover(lit), "hover only");
+        ui.text(text.id(CARD).takes_pointer().hover(lit), "hover only");
         ui.text(text, "plain");
         ui.tab(TAB, TAB_CLOSE, "tab", 160, false, None);
         ui.tab(OTHER_TAB, OTHER_TAB_CLOSE, "active", 160, true, None);
@@ -4438,6 +4483,39 @@ fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_a
         solved.is_hot_pressable
     });
     assert_eq!(found, [true, true, true, false, false, false, true, false]);
+}
+
+// Catches a target without an id whose pressed paint shows the hand, while a press on it neither paints nor clicks.
+#[test]
+fn a_pressed_paint_on_a_target_without_an_id_does_not_make_it_pressable_and_with_an_id_does() {
+    for (id, is_pressable) in [(0, false), (CARD, true)] {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new().col().pad(8), |ui| {
+            let target = Style::new()
+                .w(80)
+                .h(30)
+                .bg(PAINT_REST_BG)
+                .id(id)
+                .takes_pointer();
+            ui.element(target.active(Paint::new().bg(PAINT_ACTIVE_BG)));
+        });
+        solve_painted(&mut solver, NO_POINTER, 0);
+        let [mouse_x, mouse_y] = calculate_center(&solver, 1);
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let solved = solver.solve(
+            ClipRect::from_viewport(0, 0, 400, 300),
+            &ScrollStates::default(),
+            mouse_x,
+            mouse_y,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut prims,
+        );
+        assert_eq!(solved.is_hot_pressable, is_pressable, "id {id}");
+    }
 }
 
 // Catches a tab whose dots, title or close button reach past its box, a tab whose children leave part of its width
@@ -4494,19 +4572,23 @@ fn a_tab_draws_its_three_dots_only_where_they_fit_and_keeps_every_child_inside_i
     }
 }
 
-// Catches an owner taken as the element itself, which leaves a track with no id dark under the label of its row, an element with no id that lights under another owner, an element with no owner that lights, an active block read past the record when no hover block comes before it, an active paint that shows under the pointer with no press, a baked Style that names no record, a table that takes a record again where an equal one lies after another record, and a paint that names another record than the equal one it found.
+// Catches an owner taken as the element itself, which leaves a track that does not take the pointer dark under the label of
+// its row, a box that lights under another owner, an element without an owner that lights, an active block read past the
+// record when a hover block does not come before it, an active paint that shows under the pointer without a press, a baked
+// Style that does not name a record, a table that takes a record again where an equal one lies after another record, and a
+// paint that names another record than the equal one it found.
 #[test]
-fn an_element_with_no_id_lights_with_its_nearest_ancestor_with_an_id_and_with_no_other() {
+fn an_element_that_does_not_take_the_pointer_lights_only_with_its_nearest_target() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().pad(8).gap(8), |ui| {
         let block = Style::new().w(40).h(20).bg(PAINT_REST_BG);
         let lit = Paint::new().bg(PAINT_HOVER_BG);
         let pressed = Paint::new().bg(PAINT_ACTIVE_BG);
-        let press_only = ui.bake(block.id(PRESS_ONLY).active(pressed));
+        let press_only = ui.bake(block.id(PRESS_ONLY).takes_pointer().active(pressed));
         let track = ui.bake(block.hover(lit));
         for row in [ROW, OTHER_ROW] {
-            ui.container(Style::new().row().gap(8).id(row), |ui| {
+            ui.container(Style::new().row().gap(8).id(row).takes_pointer(), |ui| {
                 ui.element(track);
                 ui.text(
                     Style::new().font_size(14).text_color(HOST_TEXT_COLOR),
@@ -4586,6 +4668,7 @@ fn a_picture_under_the_pointer_takes_its_hover_bg_and_border_and_keeps_its_buffe
         height: 20,
         bg_color: PAINT_REST_BG,
         ext_idx: 1,
+        a11y_flags: A11Y_TAKES_POINTER,
         ..Default::default()
     };
     let elements = [
@@ -6050,11 +6133,12 @@ fn a_shadow_reaches_into_its_list_from_a_card_scrolled_out_of_sight_inside_a_wra
 fn each_frame_paints_by_its_own_owners_while_the_ids_move_between_its_elements() {
     let mut solver = LayoutSolver::new();
     let mut lit = Vec::new();
+    let target = |style: Style, id: u64| style.id(id).when(id != 0, |style| style.takes_pointer());
     for [root, row, child] in [[0, ROW, 0], [0, 0, PRESS_ONLY], [CARD, 0, 0]] {
         let mut ui = solver.begin_host_frame(0);
-        ui.container(Style::new().col().pad(8).id(root), |ui| {
-            ui.container(Style::new().row().pad(4).id(row), |ui| {
-                let block = Style::new().w(40).h(20).bg(PAINT_REST_BG).id(child);
+        ui.container(target(Style::new().col().pad(8), root), |ui| {
+            ui.container(target(Style::new().row().pad(4), row), |ui| {
+                let block = target(Style::new().w(40).h(20).bg(PAINT_REST_BG), child);
                 ui.element(block.hover(Paint::new().bg(PAINT_HOVER_BG)));
             });
         });
@@ -6508,7 +6592,13 @@ fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_besid
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().pad(8), |ui| {
-        let card = Style::new().row().pad(8).gap(8).bg(PAINT_REST_BG).id(CARD);
+        let card = Style::new()
+            .row()
+            .pad(8)
+            .gap(8)
+            .bg(PAINT_REST_BG)
+            .id(CARD)
+            .takes_pointer();
         ui.container(card.hover(lit).active(pressed), |ui| {
             ui.button(DISABLED_ID, "off", Variant::Secondary);
             ui.text(
@@ -6652,7 +6742,13 @@ fn icon_button_takes_its_variant_and_id_0_delegates_to_its_card_while_disabled_i
     let mut ui = Ui::new(&mut solver, &frame);
     assert!(!ui.is_hovered(DISABLED_ID));
     ui.container(Style::new().col().gap(8), |ui| {
-        let card = Style::new().row().pad(8).gap(8).bg(PAINT_REST_BG).id(CARD);
+        let card = Style::new()
+            .row()
+            .pad(8)
+            .gap(8)
+            .bg(PAINT_REST_BG)
+            .id(CARD)
+            .takes_pointer();
         ui.container(card.hover(Paint::new().bg(PAINT_HOVER_BG)), |ui| {
             ui.button(0, "Open", Variant::Secondary);
             ui.icon_button(CARD_BUTTON, icon::PLUS, Variant::Secondary);
@@ -6685,7 +6781,12 @@ fn a_disabled_container_hides_itself_and_the_card_past_it_from_the_hover_of_a_co
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().pad(8), |ui| {
-        let card = Style::new().row().pad(8).bg(PAINT_REST_BG).id(CARD);
+        let card = Style::new()
+            .row()
+            .pad(8)
+            .bg(PAINT_REST_BG)
+            .id(CARD)
+            .takes_pointer();
         ui.container(card.hover(lit), |ui| {
             let off = ui.style_button(DISABLED_ID, Variant::Ghost).h(60).pad(8);
             ui.container(off, |ui| {
@@ -6703,6 +6804,197 @@ fn a_disabled_container_hides_itself_and_the_card_past_it_from_the_hover_of_a_co
     assert_eq!(lit_boxes.len(), rest.len());
     assert_eq!(lit_boxes[0], rest[0]);
     assert_ne!(lit_boxes.last(), rest.last());
+}
+
+// Catches a named child that takes the pointer from the target around it, which leaves the target out of the hit test,
+// its pressed paint off and its press not pressable, and a hover paint of the named child that stays off while the target
+// is hovered.
+#[test]
+fn a_named_child_inside_a_target_passes_the_pointer_to_the_target_and_lights_with_it() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().col().pad(8), |ui| {
+        let card = Style::new()
+            .row()
+            .pad(8)
+            .bg(PAINT_REST_BG)
+            .id(CARD)
+            .takes_pointer();
+        let pressed = Paint::new().bg(PAINT_ACTIVE_BG);
+        ui.container(
+            card.hover(Paint::new().bg(PAINT_HOVER_BG)).active(pressed),
+            |ui| {
+                let child = Style::new().w(40).h(20).bg(PAINT_REST_BG).id(ROW);
+                ui.element(child.hover(Paint::new().border(PAINT_BORDER, 2)));
+            },
+        );
+    });
+    let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
+    let [card, child] = rest[..] else {
+        panic!("two boxes, {rest:?}");
+    };
+    let on_child = calculate_center(&solver, 2);
+    assert_eq!(solver.hit_test(on_child[0], on_child[1]), CARD);
+    let lit_child = GpuPrimitive {
+        border_color: PAINT_BORDER,
+        border_width_and_sides: 2,
+        ..child
+    };
+    let [hovered_card, pressed_card] =
+        [PAINT_HOVER_BG, PAINT_ACTIVE_BG].map(|bg_color| GpuPrimitive { bg_color, ..card });
+    assert_eq!(
+        collect_boxes(&solve_painted(&mut solver, on_child, 0)),
+        [hovered_card, lit_child]
+    );
+    assert_eq!(
+        collect_boxes(&solve_painted(&mut solver, on_child, CARD)),
+        [pressed_card, lit_child]
+    );
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let solved = solver.solve(
+        ClipRect::from_viewport(0, 0, 400, 300),
+        &ScrollStates::default(),
+        on_child[0],
+        on_child[1],
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
+    assert!(solved.is_hot_pressable);
+}
+
+// Catches a target without an id that lets the pointer through to the named target painted beneath it, and a hover walk
+// that leaves a target without an id out, which keeps its own hover paint off.
+#[test]
+fn a_target_without_an_id_over_a_named_target_takes_the_pointer_and_lights_its_own_hover() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().col().pad(8), |ui| {
+        let below = Style::new()
+            .w(200)
+            .h(100)
+            .bg(PAINT_REST_BG)
+            .id(CARD)
+            .takes_pointer();
+        ui.element(below.hover(Paint::new().bg(PAINT_HOVER_BG)));
+        let cover = Style::new()
+            .overlay()
+            .w(200)
+            .h(100)
+            .bg(PAINT_REST_BG)
+            .takes_pointer();
+        ui.element(cover.hover(Paint::new().border(PAINT_BORDER, 2)));
+    });
+    let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
+    let [below, cover] = rest[..] else {
+        panic!("two boxes, {rest:?}");
+    };
+    let [mouse_x, mouse_y] = calculate_center(&solver, 2);
+    assert_eq!(solver.find_hot_index(mouse_x, mouse_y), Some(2));
+    assert_eq!(solver.hit_test(mouse_x, mouse_y), 0);
+    let lit_cover = GpuPrimitive {
+        border_color: PAINT_BORDER,
+        border_width_and_sides: 2,
+        ..cover
+    };
+    assert_eq!(
+        collect_boxes(&solve_painted(&mut solver, [mouse_x, mouse_y], 0)),
+        [below, lit_cover]
+    );
+}
+
+// Catches a hover walk that hands the guest the id of a named box between two targets, and one that hands it the 0 of a
+// target without an id ahead of the target around it.
+#[test]
+fn the_hover_ids_leave_out_a_named_box_and_a_target_without_an_id() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().col().pad(8), |ui| {
+        let outer = Style::new().col().pad(8).gap(8).id(CARD).takes_pointer();
+        ui.container(outer, |ui| {
+            ui.container(Style::new().pad(8).id(ROW), |ui| {
+                ui.element(Style::new().w(40).h(20).id(CARD_BUTTON).takes_pointer());
+            });
+            ui.element(Style::new().w(40).h(20).takes_pointer());
+        });
+    });
+    solve_painted(&mut solver, NO_POINTER, 0);
+    let [on_inner, on_unnamed] = [3, 4].map(|index| calculate_center(&solver, index));
+    assert_eq!(
+        solver.find_hover_ids(on_inner[0], on_inner[1]),
+        [CARD_BUTTON, CARD, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        solver.find_hover_ids(on_unnamed[0], on_unnamed[1]),
+        [CARD, 0, 0, 0, 0, 0]
+    );
+}
+
+// Catches a text input or a top layer of the placement 5 without the bit that lets a press reach the target beneath it, and
+// a hover layer that takes the press from the target beneath it.
+#[test]
+fn a_text_input_and_a_top_layer_take_the_pointer_by_their_kind_and_a_hover_layer_lets_it_through() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_COL,
+        ..UiElement::default()
+    };
+    let card = UiElement {
+        id: CARD,
+        parent_idx: 0,
+        layout_flags: CONTAINER_COL,
+        width: 300,
+        height: 200,
+        padding: [60, 8, 8, 8],
+        a11y_flags: A11Y_TAKES_POINTER,
+        ..UiElement::default()
+    };
+    let layer = |id: u64, placement: u32| UiElement {
+        id,
+        parent_idx: 1,
+        layout_flags: placement << PLACEMENT_SHIFT | LAYER_ALIGN_INSIDE,
+        width: 40,
+        height: 40,
+        ..UiElement::default()
+    };
+    let field = UiElement {
+        id: FIELD,
+        parent_idx: 1,
+        layout_flags: TEXT_INPUT_LEAF,
+        text_offset: arena.layout.data_offset,
+        text_len: 4,
+        width: 100,
+        height: 20,
+        ..UiElement::default()
+    };
+    let elements = [root, card, layer(MENU_PANEL, PLACEMENT_TOP_LAYER), field];
+    arena.capture(&mut solver, &elements, 0).unwrap();
+    solve_in_view_at(&mut solver, &ScrollStates::default());
+    for (index, id) in [(2, MENU_PANEL), (3, FIELD)] {
+        let [x, y] = calculate_center(&solver, index);
+        assert_eq!(solver.hit_test(x, y), id);
+    }
+
+    let elements = [
+        root,
+        card,
+        layer(MENU_PANEL, PLACEMENT_TOP_LAYER_HOVER),
+        field,
+    ];
+    arena.capture(&mut solver, &elements, 0).unwrap();
+    solver.set_shown_tip(Some(TipTrigger {
+        index: 1,
+        id: CARD,
+        is_cut_text: false,
+    }));
+    solve_in_view_at(&mut solver, &ScrollStates::default());
+    let on_tip = calculate_center(&solver, 2);
+    assert!(!solver.get_node_clip(2).is_empty());
+    assert_eq!(solver.hit_test(on_tip[0], on_tip[1]), CARD);
 }
 
 // Catches a builder that resets the parts set before it, a bound or a length written into the other half of its word or
@@ -6948,7 +7240,7 @@ fn a_selection_across_links_copies_their_text() {
 
 // Catches a link of the Host that loses its target, an invalid target that fails the frame where it keeps the View, a
 // target past `MAX_ROUTE_LEN` from `nak-ui` taken as valid, and a link block on an element other than a link of the Host
-// kept as a link.
+// kept as a link, a link that does not take the pointer among them.
 #[test]
 fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_failing_the_frame() {
     let mut arena = TestArena::new();
@@ -6969,6 +7261,7 @@ fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_faili
         parent_idx: 0,
         role,
         ext_idx: 1 + 4 * record,
+        a11y_flags: A11Y_TAKES_POINTER,
         ..UiElement::default()
     };
     let elements = [
@@ -6983,6 +7276,10 @@ fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_faili
         element(5, ROLE_BUTTON, 0),
         element(DISABLED_ID, ROLE_LINK, 0),
         element(0, ROLE_LINK, 0),
+        UiElement {
+            a11y_flags: 0,
+            ..element(6, ROLE_LINK, 0)
+        },
     ];
     let mut solver = LayoutSolver::new();
     arena.capture(&mut solver, &elements, table_bytes).unwrap();
@@ -6998,6 +7295,7 @@ fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_faili
             invalid(InvalidLink::Empty),
             invalid(InvalidLink::TooLong),
             invalid(InvalidLink::NotUtf8),
+            None,
             None,
             None,
             None
@@ -7031,6 +7329,7 @@ fn pass0_reads_only_the_range_of_another_element_and_counts_a_dropped_target_aga
             parent_idx: 0,
             role,
             ext_idx: 1,
+            a11y_flags: A11Y_TAKES_POINTER,
             ..UiElement::default()
         };
         [root]
@@ -8074,9 +8373,11 @@ fn a_virtual_list_writes_its_window_after_the_track_of_its_base() {
     assert!((1..5).all(|index| (elements[index].layout_flags & mask) == flags));
 }
 
-// Catches hover ids that start above the element under the pointer, come outermost first, take an element with no id, keep an id past the sixth or stay set with the pointer outside.
+// Catches hover ids that start above the target under the pointer, come outermost first, take a box or a target without an
+// id, keep an id past the sixth or stay set with the pointer outside.
 #[test]
-fn the_hover_ids_are_the_id_under_the_pointer_and_its_nearest_five_ancestors_with_one() {
+fn the_hover_ids_are_the_target_under_the_pointer_and_the_nearest_five_targets_around_it_with_an_id()
+ {
     let mut solver = LayoutSolver::new();
     let ids: [u64; 8] = array::from_fn(|depth| item_id("level", depth as u32));
     let mut ui = solver.begin_host_frame(0);
@@ -8085,7 +8386,7 @@ fn the_hover_ids_are_the_id_under_the_pointer_and_its_nearest_five_ancestors_wit
             ui.element(Style::new().w(20).h(20).bg(PAINT_REST_BG));
             return;
         };
-        ui.container(Style::new().col().pad(4).id(id), |ui| {
+        ui.container(Style::new().col().pad(4).id(id).takes_pointer(), |ui| {
             ui.container(Style::new().col().pad(4), |ui| write_level(ui, inner));
         });
     }
@@ -9008,7 +9309,14 @@ fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_devic
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         let lit = Paint::new().border(PAINT_BORDER, 1).radius(8);
-        let card = Style::new().id(CARD).w(21).h(21).pad(1).gap(3).radius(5);
+        let card = Style::new()
+            .id(CARD)
+            .takes_pointer()
+            .w(21)
+            .h(21)
+            .pad(1)
+            .gap(3)
+            .radius(5);
         let card = card.bg(PAINT_REST_BG).border(PAINT_BORDER, 1).shadow(1);
         ui.container(card.hover(lit), |_| {});
         ui.container(Style::new().w(1).h(1), |_| {});
@@ -9114,14 +9422,14 @@ fn a_device_box_of_the_host_keeps_what_it_wrote_beside_a_logical_box_that_shares
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().h(100), |ui| {
-            ui.device_px_container(shared.hover(lit).id(CARD), |_| {});
+            ui.device_px_container(shared.hover(lit).id(CARD).takes_pointer(), |_| {});
         });
         ui.container(Style::new().h(100), |ui| {
-            ui.container(shared.hover(lit).id(ROW), |_| {});
+            ui.container(shared.hover(lit).id(ROW).takes_pointer(), |_| {});
         });
         ui.container(Style::new().expand_w().h(100), |ui| {
             let moved = Style::new().overlay().offset(8, 4).w(10).h(10);
-            let moved = moved.bg(PAINT_REST_BG).id(PICTURE);
+            let moved = moved.bg(PAINT_REST_BG).id(PICTURE).takes_pointer();
             ui.device_px_container(moved.hover(lit), |_| {});
         });
     });
@@ -10219,12 +10527,27 @@ fn the_hover_radius_and_blur_of_an_element_follow_the_ratio_of_its_lengths() {
     capture_host_frame(&mut solver, |ui| {
         ui.container(Style::new().col().cq_track(400, 800), |ui| {
             let hover = Paint::new().radius(20).shadow(9);
-            let card = Style::new().id(CARD).w(80).h(30).bg(PAINT_REST_BG);
+            let card = Style::new()
+                .id(CARD)
+                .takes_pointer()
+                .w(80)
+                .h(30)
+                .bg(PAINT_REST_BG);
             let card = card.cq_radius(8, 16).cq_shadow(3, 6);
             ui.element(card.hover(hover));
-            let square = Style::new().id(ROW).w(80).h(30).bg(PAINT_REST_BG);
+            let square = Style::new()
+                .id(ROW)
+                .takes_pointer()
+                .w(80)
+                .h(30)
+                .bg(PAINT_REST_BG);
             ui.element(square.cq_radius(4, 0).hover(hover));
-            let pill = Style::new().id(OTHER_ROW).w(80).h(30).bg(PAINT_REST_BG);
+            let pill = Style::new()
+                .id(OTHER_ROW)
+                .takes_pointer()
+                .w(80)
+                .h(30)
+                .bg(PAINT_REST_BG);
             let pill = pill.cq_radius(5, 12);
             ui.element(pill.hover(Paint::new().radius(12)));
         });
@@ -11144,6 +11467,7 @@ fn each_scroll_container_closes_with_its_border_and_its_thumb_right_after_its_su
             .col()
             .scroll_y()
             .id(SCROLLED_LIST)
+            .takes_pointer()
             .w(300)
             .h(200);
         ui.container(list.border(LIST_BORDER, 2).hover(border), |ui| {
@@ -11228,6 +11552,7 @@ fn the_thumb_of_a_list_keeps_its_band_while_a_hover_thickens_the_border() {
             .col()
             .scroll_y()
             .id(SCROLLED_LIST)
+            .takes_pointer()
             .w(300)
             .h(200);
         let thick = Paint::new().border(PAINT_BORDER, 4);
@@ -12173,16 +12498,21 @@ fn sticky_subtrees_paint_after_their_flow_siblings_under_later_overlays_and_unde
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let solved = solve_scrolled(&mut solver, &scrolls, &mut prims);
         let prims = &prims[..solved.emitted_primitives];
+        let find_top_id =
+            |x, y| (solver.hit_test_index(x, y)).map(|index| solver.elements()[index].id);
         let top = if has_modal { BACKDROP } else { STICKY_BAR };
-        assert_eq!(solver.hit_test(5, 5), top);
+        assert_eq!(find_top_id(5, 5), Some(top));
         if has_modal {
             continue;
         }
         assert_eq!(solver.get_node_rect(find_element(&solver, BADGE)).y, -10);
-        assert_eq!(solver.hit_test(30, 100), MAP_CORNER);
-        assert_eq!(solver.hit_test(60, 100), item_id(MAP_HEAD_CELL_ID_NAME, 0));
-        assert_eq!(solver.hit_test(30, 135), item_id(MAP_LABEL_ID_NAME, 2));
-        assert_eq!(solver.hit_test(100, 300), LIST_HEAD);
+        assert_eq!(find_top_id(30, 100), Some(MAP_CORNER));
+        assert_eq!(
+            find_top_id(60, 100),
+            Some(item_id(MAP_HEAD_CELL_ID_NAME, 0))
+        );
+        assert_eq!(find_top_id(30, 135), Some(item_id(MAP_LABEL_ID_NAME, 2)));
+        assert_eq!(find_top_id(100, 300), Some(LIST_HEAD));
 
         let list = solver.get_node_rect(find_element(&solver, HEADED_LIST));
         let head = solver.get_node_rect(find_element(&solver, LIST_HEAD));

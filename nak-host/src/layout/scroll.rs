@@ -7,7 +7,7 @@ use super::{
     LayoutError, LayoutSolver, MAX_PX, PointerTarget, ScrollContainer, StickyNode, TopLayer,
     VirtualList, WrapLine, align_wrap_line, build_box_primitive, clamp_to_px, container_mode,
     is_baseline_row, is_fit_content_box, is_hover_layer, is_overlay, is_pixels, is_sticky,
-    is_top_layer, measure_unwrapped_text, read_border_sides, read_size_bounds,
+    is_top_layer, measure_unwrapped_text, read_border_sides, read_size_bounds, takes_pointer,
 };
 use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_BOX};
 use crate::scale::{to_device_px, to_device_size};
@@ -148,7 +148,7 @@ impl LayoutSolver {
     }
 
     /// What the pointer takes in the next solve on the boxes of the last placement, the bar under it when `scrolls` lets it
-    /// take one, and else the top element under it with an id.
+    /// take one, and else the top element under it that takes the pointer.
     pub fn find_pointer_target(
         &self,
         mouse_x: i32,
@@ -175,7 +175,7 @@ impl LayoutSolver {
             let index = index as usize;
             if solved_nodes[index].clip_rect.contains(mouse_x, mouse_y) {
                 top = top.or(Some(index));
-                if elements[index].id != 0 {
+                if takes_pointer(&elements[index]) {
                     hot_index = Some(index);
                     break;
                 }

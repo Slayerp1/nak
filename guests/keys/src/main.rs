@@ -92,7 +92,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
                 ui.badge(button.label, pick_tone(app.buttons & button.bit != 0));
             }
         });
-        let input_line = Style::new().id(INPUT_LINE);
+        let input_line = Style::new().id(INPUT_LINE).takes_pointer();
         ui.text(
             input_line,
             format_args!(

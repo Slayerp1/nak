@@ -25,6 +25,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
         ui.text(Style::new().font_size(20).text_color(TITLE_COLOR), GREETING);
         let button = Style::new()
             .id(BUTTON)
+            .takes_pointer()
             .w(120)
             .h(32)
             .bg(BUTTON_COLOR)

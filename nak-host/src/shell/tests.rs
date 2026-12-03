@@ -33,7 +33,7 @@ use crate::pins::tests::{
     KEY_A, PINNED_SECS, build_memory_pins, build_test_image, open_store, record,
 };
 use crate::pins::{KeyStatus, PINS_FILE_NAME, SameKey};
-use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
+use crate::pipeline::{build_guests, filter_primitives, find_sticky_bar, read_guest_elf};
 use crate::renderer::{ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
 use crate::sandbox::test_support::{
     DATA_PICTURE, TEST_KEY, TITLE_ADDRESS, build_banded_frame_image, build_extended_frame_image,
@@ -59,11 +59,11 @@ use crate::view::tests::{
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
 use decode_threads::DecodeReply;
 use nak_abi::element::{
-    A11Y_DISABLED, A11Y_MODAL, A11Y_TOGGLED, CONTAINER_COL, CONTAINER_ROW, EXT_LINK, EXT_MORE,
-    FONT_ELLIPSIS, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, PLACEMENT_SHIFT,
-    PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_DIALOG, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER,
-    ROLE_TOOLTIP, UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
+    A11Y_DISABLED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, CONTAINER_COL, CONTAINER_ROW,
+    EXT_LINK, EXT_MORE, FONT_ELLIPSIS, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
+    LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
+    PLACEMENT_SHIFT, PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_DIALOG, ROLE_RADIO, ROLE_RADIO_GROUP,
+    ROLE_SLIDER, ROLE_TOOLTIP, UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::event::{
     ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED, POINTER_ACTION_DOWN,
@@ -92,9 +92,8 @@ const MESSAGE: u64 = id("message");
 const CANVAS: u64 = id("wave_canvas");
 const OPEN_MODAL: u64 = id("open_modal");
 const CLOSE_MODAL: u64 = id("close_modal");
-const SHOWCASE_BAR: u64 = id("bar");
 const SHOWCASE_BAR_ONE_ROW_W: u32 = 1000;
-const SHOWCASE_PICTURE: u64 = id("picture");
+const SHOWCASE_THUMBNAIL: u64 = item_id("thumbnail", 0);
 const SHOWCASE_PROGRESS: u64 = id("progress");
 const SHOWCASE_FLUID_CARD: u64 = id("fluid_card");
 const SHOWCASE_SECTION_ID_NAME: &str = "section";
@@ -169,7 +168,6 @@ const SHOWCASE_WHEEL_NOTCHES: usize = 40;
 const SHOWCASE_SETTLE_DRAWS: usize = 6;
 const DASHBOARD_VIRTUAL_TOGGLE: u64 = id("virtual");
 const DASHBOARD_MASONRY_CHOICE: u64 = id("masonry");
-const DASHBOARD_BAR: u64 = id("bar");
 const DASHBOARD_OPEN_ID_NAME: &str = "open";
 const DASHBOARD_BOARD_GAP: i32 = 12;
 const DASHBOARD_CARD_COUNT: u32 = 10_000;
@@ -187,6 +185,7 @@ const SECOND_LINK: u64 = id("second_link");
 const GUEST_LINK: u64 = id("guest_link");
 const CARD_LINK: u64 = id("card_link");
 const CARD_BUTTON: u64 = id("card_button");
+const CARD_LABEL: u64 = id("card_label");
 const LINK_TARGET: &str = "/gallery";
 const WEB_TARGET: &str = "HTTPS://www.Rust-Lang.org";
 const WEB_ADDRESS: &str = "https://www.rust-lang.org/";
@@ -1277,6 +1276,7 @@ fn esc_back_to_a_link_the_guest_focused_keeps_enter_from_following_it() {
         role: ROLE_BUTTON,
         width: 20,
         height: 20,
+        a11y_flags: A11Y_TAKES_POINTER,
         ..UiElement::default()
     };
     let mut shell = open_link_guest(&files, id("inside"), &[layer, inside]);
@@ -1508,6 +1508,7 @@ fn the_address_preview_shows_the_target_of_the_link_under_the_pointer_or_the_foc
         ext_idx: 1,
         width: 120,
         height: 40,
+        a11y_flags: A11Y_TAKES_POINTER,
         ..UiElement::default()
     };
     let refusals = [
@@ -1534,6 +1535,37 @@ fn the_address_preview_shows_the_target_of_the_link_under_the_pointer_or_the_foc
         assert_eq!(preview.map(|preview| &preview.text), expected.as_ref());
         assert!(preview.is_none_or(|preview| preview.is_refused));
     }
+}
+
+// Catches a named child of a card link that takes the pointer from the card, so the address preview leaves over the child
+// and a press and a release there do not open the target of the card.
+#[test]
+fn a_named_child_of_a_card_link_shows_its_address_and_opens_its_target() {
+    let files = GuestFiles::write("named_card_child", 1);
+    let label = UiElement {
+        id: CARD_LABEL,
+        parent_idx: 4,
+        text_len: LINK_TARGET.len() as u32,
+        ..UiElement::default()
+    };
+    let mut shell = open_link_guest(&files, 0, &[label]);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let view = shell.get_view(0);
+    let rect = (view.get_solver()).get_node_rect(find_view_element(view, CARD_LABEL));
+    let on_label = [rect.x + rect.w / 2, rect.y + rect.h / 2];
+    assert_eq!(view.hit_test(on_label[0], on_label[1]), CARD_LINK);
+    record_pointer_at(&mut shell, on_label);
+    buffers.draw(&mut shell);
+    let preview = (shell.shown_address_preview.as_ref()).map(|preview| preview.text.as_str());
+    assert!(
+        preview.is_some_and(|text| text.ends_with(LINK_TARGET)),
+        "{preview:?}"
+    );
+    press_left(&mut shell);
+    assert_eq!(shell.get_view(0).input.pressed_id, CARD_LINK);
+    release_left(&mut shell);
+    assert_eq!(read_file_route(&shell), LINK_TARGET);
 }
 
 // Catches a symbol reply that apply_loads drops or hands to no View, so a served crash never names its function.
@@ -2844,10 +2876,8 @@ fn the_showcase_bar_takes_one_row_two_rows_or_a_menu_and_its_menu_closes_on_a_wi
     let mut buffers = FrameBuffers::new();
     let bar_h_at = |shell: &mut Shell, buffers: &mut FrameBuffers, window_w: u32| {
         buffers.draw_at(shell, window_w, 800);
-        let view = shell.get_view(0);
-        view.get_solver()
-            .get_node_rect(find_view_element(view, SHOWCASE_BAR))
-            .h
+        let solver = shell.get_view(0).get_solver();
+        solver.get_node_rect(find_sticky_bar(solver.elements())).h
     };
     let one_row_h = bar_h_at(&mut shell, &mut buffers, 1200);
     find_showcase_section(shell.get_view(0), "Canvas");
@@ -3927,6 +3957,61 @@ fn a_press_before_the_frame_that_follows_an_enter_reaches_the_field_under_the_po
     assert_eq!(read_frame_clicked_id(&shell), second);
 }
 
+// Catches a named child of a card that takes the press of the card, and a pointer that moves from the card onto that child
+// and asks for a frame after each solve, since the solve of a frame with a scroll container finds the element under the
+// pointer in a second walk beside `find_hot_index`.
+#[test]
+fn a_named_child_of_a_card_in_a_scrolled_page_clicks_the_card_and_keeps_its_hover() {
+    let files = GuestFiles::write("named_child_click", 1);
+    let frame = [
+        UiElement {
+            parent_idx: u32::MAX,
+            layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
+            padding: [200, 8, 8, 8],
+            ..UiElement::default()
+        },
+        UiElement {
+            id: CARD,
+            parent_idx: 0,
+            layout_flags: CONTAINER_COL,
+            padding: [20; 4],
+            a11y_flags: A11Y_TAKES_POINTER,
+            ..UiElement::default()
+        },
+        UiElement {
+            id: CARD_LABEL,
+            parent_idx: 1,
+            width: 100,
+            height: 30,
+            ..UiElement::default()
+        },
+        UiElement {
+            parent_idx: 0,
+            width: 10,
+            height: 2000,
+            ..UiElement::default()
+        },
+    ];
+    fs::write(&files.paths[0], build_static_frame_image(&frame, "")).unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let solver = shell.get_view(0).get_solver();
+    let [card, label] = [1, 2].map(|index| solver.get_node_rect(index));
+    move_pointer(&mut shell, &mut buffers, card.x + 5, card.y + 5);
+    let on_label = [label.x + label.w / 2, label.y + label.h / 2];
+    assert!(!record_pointer_at(&mut shell, on_label));
+    buffers.draw(&mut shell);
+    assert!(!shell.has_hover_changed(shell.find_shell_hot_id()));
+    press_left(&mut shell);
+    let input = &shell.get_view(0).input;
+    assert_eq!((input.pending_click, input.pressed_id), (Some(CARD), CARD));
+    release_left(&mut shell);
+    buffers.draw(&mut shell);
+    assert_eq!(read_frame_clicked_id(&shell), CARD);
+}
+
 // Catches a press on a disabled control that clicks it or the card around it, paints it as pressed or takes the focus from a field, a press beside it that stops clicking the card, and a press on a disabled button of the bar that clicks it or reaches the View.
 #[test]
 fn a_press_on_a_disabled_control_clicks_nothing_and_a_press_beside_it_clicks_its_card() {
@@ -3987,6 +4072,40 @@ fn the_elements_tab_reads_disabled_for_the_id_of_a_disabled_control() {
         .position(|index| solver.get_element_text(index) == "id")
         .expect("the Elements tab shows an id row");
     assert_eq!(solver.get_element_text(key + 1), "disabled");
+}
+
+// Catches an Elements tab that reads only the bit of an element, so the disabled control and a text input without the bit
+// read as boxes the pointer passes through, or that reads a box as a target.
+#[test]
+fn the_elements_tab_reads_whether_the_element_under_the_pointer_takes_it() {
+    let files = GuestFiles::write("pointer_inspected", 1);
+    let mut shell = open_disabled_card(&files);
+    shell.apply_shell_action(DEVTOOLS, 1280, 800);
+    shell.apply_shell_action(DevToolsTab::Elements.get_id(), 1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let solver = shell.get_view(0).get_solver();
+    let [card, disabled, beside, field] = [1, 2, 3, 4].map(|index| solver.get_node_rect(index));
+    let center = |rect: NodeRect| [rect.x + rect.w / 2, rect.y + rect.h / 2];
+    let read_pointer_row = |shell: &mut Shell, buffers: &mut FrameBuffers, [x, y]: [i32; 2]| {
+        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        buffers.draw(shell);
+        let solver = &shell.shell_solver;
+        let key = (0..solver.elements().len())
+            .position(|index| solver.get_element_text(index) == "pointer")
+            .expect("the Elements tab shows a pointer row");
+        solver.get_element_text(key + 1).to_owned()
+    };
+    let cases = [
+        ([card.x + 2, card.y + 2], "target"),
+        (center(disabled), "target"),
+        (center(field), "target"),
+        (center(beside), "passes through"),
+    ];
+    for (point, expected) in cases {
+        let row = read_pointer_row(&mut shell, &mut buffers, point);
+        assert_eq!(row, expected, "{point:?}");
+    }
 }
 
 // Catches a failed drop on another pane that carries the text typed for the active pane into the bar of the pane under the pointer.
@@ -4052,6 +4171,43 @@ fn the_margin_beside_a_banner_belongs_to_the_view() {
     let beside_banner = PhysicalPosition::new(4.0, f64::from(dismiss.y + 4));
     shell.record_pointer(beside_banner);
     assert_eq!(shell.find_pointer_view(shell.find_shell_hot_id()), Some(0));
+}
+
+// Catches a banner or a bar of a View that lets the pointer through to the View, so the text of the banner or a point of
+// the bar between its controls hovers and presses the page beneath it.
+#[test]
+fn the_text_of_a_banner_and_a_point_of_a_view_bar_between_its_controls_keep_the_pointer_from_the_view()
+ {
+    let mut shell = Shell::new(View::from_page(HostPage::Licenses));
+    let mut frame = FrameBuffers::new();
+    shell.render_opening_frame(1280, 800);
+    let missing = env::temp_dir().join(format!("nak-drop-{}-pointer.nak", process::id()));
+    drop_files(&mut shell, 640.0, 400.0, &[missing]);
+    frame.draw(&mut shell);
+    let error = shell
+        .get_tab()
+        .open_error
+        .clone()
+        .expect("the drop shows an open error");
+    let solver = &shell.shell_solver;
+    let message = (0..solver.elements().len())
+        .find(|&index| solver.get_element_text(index) == error)
+        .map(|index| solver.get_node_rect(index))
+        .expect("the banner shows the open error");
+    let bar_index = (solver.elements().iter())
+        .position(|element| element.id == VIEW_BAR)
+        .expect("a View with a banner shows its bar");
+    let bar = solver.get_node_rect(bar_index);
+    let on_bar = (bar.x..bar.x + bar.w)
+        .map(|x| [x, bar.y + 1])
+        .find(|&[x, y]| solver.hit_test_index(x, y) == Some(bar_index))
+        .expect("the bar has a point between its controls");
+    for [x, y] in [[message.x + 4, message.y + message.h / 2], on_bar] {
+        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        let shell_hot_id = shell.find_shell_hot_id();
+        assert_ne!(shell_hot_id, 0, "{x} {y}");
+        assert_eq!(shell.find_pointer_view(shell_hot_id), None, "{x} {y}");
+    }
 }
 
 // Catches a window bar that opens no pane bar, opens the bar of the pane beside the pointer, or keeps the first bar open once the pointer moves over the other pane.
@@ -4679,6 +4835,37 @@ fn a_drag_of_a_fluid_handle_wakes_the_guest_on_each_move_and_keeps_the_cursor_of
     assert!(!matches!(shell.mode, Mode::Dragging(_)));
 }
 
+// Catches a drawer panel that lets a press between its controls through to its backdrop, whose click closes the drawer.
+#[test]
+fn a_press_inside_the_drawer_of_fluid_between_its_controls_keeps_the_drawer_open() {
+    let files = GuestFiles::write("drawer_press", 1);
+    let mut shell = open_workspace_guest(&files, "fluid");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let drawer_backdrop = id("drawer_backdrop");
+    click_view_element(&mut shell, &mut buffers, id("open_drawer"));
+    buffers.draw(&mut shell);
+    let view = shell.get_view(0);
+    let solver = view.get_solver();
+    let panel = find_view_element(view, drawer_backdrop) + 1;
+    let rect = solver.get_node_rect(panel);
+    let [x, y] = (rect.y..rect.y + rect.h)
+        .rev()
+        .step_by(4)
+        .flat_map(|y| (rect.x..rect.x + rect.w).step_by(4).map(move |x| [x, y]))
+        .find(|&[x, y]| solver.hit_test_index(x, y) == Some(panel))
+        .expect("the drawer panel has a point between its controls");
+    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    assert_eq!(shell.find_pointer_view(shell.find_shell_hot_id()), Some(0));
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    buffers.draw(&mut shell);
+    release_left(&mut shell);
+    buffers.draw(&mut shell);
+    let elements = shell.get_view(0).get_solver().elements();
+    assert!(elements.iter().any(|element| element.id == drawer_backdrop));
+}
+
 // Catches a turn of the wheel lost or sent twice, a fraction of a line that is lost, a sign that scrolls the wrong way,
 // a touchpad scroll that reaches the guest in lines, and a turn that keeps the frames coming once it was sent.
 #[test]
@@ -4786,7 +4973,7 @@ fn a_pointer_that_moves_inside_an_element_of_a_stopped_pane_asks_for_no_frame() 
         .map(|index| solver.get_node_rect(index))
         .map(|rect| [rect.x + rect.w / 2, rect.y + rect.h / 2])
         .find(|&[x, y]| y > 400 && view.hit_test(x, y) != 0)
-        .expect("the showcase shows an element with an id below its banner");
+        .expect("the showcase shows a target with an id below its banner");
     let view = shell.get_view_mut(0);
     view.replace_guest_instance(&build_panic_image());
     view.input.pending_click = Some(0);
@@ -4878,7 +5065,8 @@ fn a_text_drag_that_leaves_the_hover_card_past_its_text_repaints_the_card_at_res
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     let view = shell.get_view(0);
-    let card = find_view_element(view, id("hover_card"));
+    let button = find_view_element(view, id("card_button"));
+    let card = view.get_solver().elements()[button].parent_idx as usize;
     let [card, line] = [card, card + 1].map(|index| view.get_solver().get_node_rect(index));
     let y = f64::from(line.y + line.h / 2);
     let mut draw_card = |shell: &mut Shell| {
@@ -4924,10 +5112,10 @@ fn a_hover_renders_only_a_guest_whose_last_frame_read_one() {
         .filter(|&(hot_index, _)| hot_index.is_some());
     let first = hot_points
         .next()
-        .expect("the showcase shows an element with an id below its banner");
+        .expect("the showcase shows an element that takes the pointer below its banner");
     let second = hot_points
         .find(|&(hot_index, _)| hot_index != first.0)
-        .expect("the showcase shows two elements with an id below its banner");
+        .expect("the showcase shows two elements that take the pointer below its banner");
     for (hot_index, [x, y]) in [first, second] {
         assert!(shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y))));
         assert!(!buffers.draw_and_detect_render(&mut shell));
@@ -5927,7 +6115,7 @@ fn tab_walks_the_controls_of_a_guest_and_enter_or_space_presses_the_one_with_foc
     let view = shell.get_view(0);
     let solver = view.get_solver();
     let index = solver.find_focusable_index(view.focused_id()).unwrap();
-    let bar = solver.get_node_rect(find_view_element(view, SHOWCASE_BAR));
+    let bar = solver.get_node_rect(find_sticky_bar(solver.elements()));
     assert_eq!(bar.y, solver.get_node_rect(0).y);
     assert!(solver.get_node_rect(index).y >= bar.y + bar.h);
 
@@ -6857,13 +7045,16 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     let view = shell.get_view_mut(0);
-    let [picture, pane] = [find_picture_rect(view), view.get_solver().get_node_rect(0)];
+    let [picture, pane] = [
+        find_thumbnail_rect(view),
+        view.get_solver().get_node_rect(0),
+    ];
     view.scroll_root_by(pane.y + pane.h - picture.y - picture.h - HOVER_SCROLL_PX);
     assert!(view.scroll_root_by(HOVER_SCROLL_PX));
     buffers.draw(&mut shell);
-    let picture = find_picture_rect(shell.get_view(0));
+    let picture = find_thumbnail_rect(shell.get_view(0));
     let [x, y] = [picture.x + picture.w / 2, picture.y - 1];
-    assert_ne!(shell.get_view(0).hit_test(x, y), SHOWCASE_PICTURE);
+    assert_ne!(shell.get_view(0).hit_test(x, y), SHOWCASE_THUMBNAIL);
     shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
     shell.get_view_mut(0).raise_hover_wake();
     buffers.draw(&mut shell);
@@ -6872,13 +7063,13 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
     assert!(view.scroll_root_by(-HOVER_SCROLL_PX));
     let frame = buffers.draw(&mut shell);
     let drawn = &buffers.primitives[..frame.primitive_count];
-    let picture = find_picture_rect(shell.get_view(0));
+    let picture = find_thumbnail_rect(shell.get_view(0));
     let at_picture = [picture.x, picture.y].map(|xy| xy as f32);
     let pictures = filter_primitives(drawn, PRIM_KIND_IMAGE);
     assert!(pictures.iter().any(|primitive| primitive.pos == at_picture));
     assert_eq!(
         shell.get_view(0).read_guest_frame_context().hover_ids[0],
-        SHOWCASE_PICTURE
+        SHOWCASE_THUMBNAIL
     );
 }
 
@@ -8562,6 +8753,7 @@ fn the_pointer_on_the_band_of_a_list_widens_its_thumb_and_takes_the_hover_from_t
     let mut buffers = FrameBuffers::new();
     let mut elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
     elements[3].id = LIST_ROW;
+    elements[3].a11y_flags = A11Y_TAKES_POINTER;
     let mut shell = open_list_page(&files, &elements, &mut buffers);
     let list = find_list_rect(&shell);
     move_pointer(&mut shell, &mut buffers, list.x + list.w - 20, list.y + 10);
@@ -9727,14 +9919,20 @@ fn a_right_press_on_the_showcase_opens_its_context_menu_at_the_pointer_with_the_
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     let [x, y] =
-        bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_CONTEXT_AREA, [1280, 800]);
+        bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_ACTIONS, [1280, 800]);
     move_pointer(&mut shell, &mut buffers, x, y);
     let view_rect = shell.calculate_view_rects()[0];
     shell.render_view(0, view_rect, true);
     assert_eq!(shell.get_view(0).get_solver().count_solved_nodes(), 0);
     shell.apply_mouse_button(MouseButton::Right, true, Instant::now(), 1280, 800);
     buffers.draw(&mut shell);
-    assert_eq!(shell.get_view(0).input.hover_ids[0], SHOWCASE_CONTEXT_AREA);
+    assert_eq!(shell.get_view(0).input.hover_ids[0], SHOWCASE_ACTIONS);
+    shell.apply_mouse_button(MouseButton::Right, false, Instant::now(), 1280, 800);
+    let [x, y] =
+        bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_CONTEXT_AREA, [1280, 800]);
+    move_pointer(&mut shell, &mut buffers, x, y);
+    shell.apply_mouse_button(MouseButton::Right, true, Instant::now(), 1280, 800);
+    buffers.draw(&mut shell);
     buffers.draw(&mut shell);
     let view = shell.get_view(0);
     let menu = view
@@ -10300,6 +10498,7 @@ fn open_disabled_card(files: &GuestFiles) -> Shell {
             layout_flags: CONTAINER_ROW,
             padding: [8; 4],
             gap: 8,
+            a11y_flags: A11Y_TAKES_POINTER,
             ..UiElement::default()
         },
         UiElement {
@@ -10386,12 +10585,12 @@ fn find_point_a_scroll_moves_onto_another_element(view: &View) -> [i32; 2] {
             let [here, below] = [y, y + HOVER_SCROLL_PX].map(|y| view.hit_test(x, y));
             (here != 0 && below != 0 && here != below).then_some([x, y])
         })
-        .expect("the showcase shows two elements with an id one scroll apart below its bar")
+        .expect("the showcase shows two targets with an id one scroll apart below its bar")
 }
 
-fn find_picture_rect(view: &View) -> NodeRect {
+fn find_thumbnail_rect(view: &View) -> NodeRect {
     view.get_solver()
-        .get_node_rect(find_view_element(view, SHOWCASE_PICTURE))
+        .get_node_rect(find_view_element(view, SHOWCASE_THUMBNAIL))
 }
 
 fn find_showcase_section(view: &View, label: &str) -> u64 {
@@ -10571,7 +10770,7 @@ fn settle_dashboard(shell: &mut Shell, buffers: &mut FrameBuffers) {
 fn is_dashboard_view_full(view: &View, is_masonry: bool) -> bool {
     let solver = view.get_solver();
     let elements = solver.elements();
-    let bar = solver.get_node_rect(find_view_element(view, DASHBOARD_BAR));
+    let bar = solver.get_node_rect(find_sticky_bar(solver.elements()));
     let root = solver.get_node_rect(0);
     let [top, bottom] = [bar.y + bar.h, root.y + root.h];
     let parent_of = |index: usize| elements[index].parent_idx as usize;
@@ -11085,6 +11284,7 @@ fn open_link_guest_to(
         role,
         text_len: target.len() as u32,
         ext_idx,
+        a11y_flags: A11Y_TAKES_POINTER,
         ..UiElement::default()
     };
     // The padding keeps the links below the zone at the top of the View that reveals its bar
@@ -11104,6 +11304,7 @@ fn open_link_guest_to(
             layout_flags: CONTAINER_COL,
             role: ROLE_LINK,
             ext_idx: 1,
+            a11y_flags: A11Y_TAKES_POINTER,
             ..UiElement::default()
         },
         text(CARD_BUTTON, ROLE_BUTTON, 4, 0),

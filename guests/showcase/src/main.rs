@@ -110,7 +110,6 @@ const SWATCHES: [Swatch; 6] = [
     Swatch { label: "oklch", color: oklch!(0.7, 0.15, 250.0) },
     Swatch { label: "oklch", color: oklch!(0.85, 0.15, 250.0) },
 ];
-const HOVER_CARD: u64 = id("hover_card");
 const CARD_BUTTON: u64 = id("card_button");
 const WARNING_TOGGLE: u64 = id("warning_toggle");
 const DANGER_TOGGLE: u64 = id("danger_toggle");
@@ -291,7 +290,6 @@ const MAP_TOTALS: u64 = id("map_totals");
 const MAP_ROW_LABEL_ID_NAME: &str = "map_row_label";
 const TABLE_HEADER: u64 = id("table_header");
 const REGION_ID_NAME: &str = "region";
-const BAR: u64 = id("bar");
 const CHAT: u64 = id("chat");
 const NEW_MESSAGE: u64 = id("new_message");
 const LOAD_OLDER: u64 = id("load_older");
@@ -656,7 +654,7 @@ fn write_section(ui: &mut Ui, section: u32, content: impl FnOnce(&mut Ui)) {
 
 fn write_bar(ui: &mut Ui, section: u32, is_one_row: bool, is_two_rows: bool, menu_open: bool) {
     let bar = Style::new().expand_w().gap(8);
-    ui.container(bar.sticky_y().bg(ui.theme.bg).id(BAR), |ui| {
+    ui.container(bar.sticky_y().bg(ui.theme.bg).takes_pointer(), |ui| {
         ui.row(Style::new().center_cross().expand_w().gap(8), |ui| {
             ui.text(Style::new().font_size(20), "Showcase");
             ui.badge(VERSION, Tone::Info);
@@ -744,7 +742,7 @@ fn write_controls(ui: &mut Ui, app: &mut App, route: &str) {
         ui.badge("Danger", Tone::Danger);
     });
     let theme = ui.theme;
-    let card = ui.style_panel().pad(12).gap(8).id(HOVER_CARD);
+    let card = ui.style_panel().pad(12).gap(8).takes_pointer();
     let hover = Paint::new().border(theme.primary, 2).shadow(8);
     ui.container(card.hover(hover), |ui| {
         let line = ui.style_text_muted();
@@ -1214,7 +1212,9 @@ fn write_gallery(ui: &mut Ui, app: &App) {
             let thumbnail = Style::new().w(w).h(h).fit_cover().radius(PHOTO_RADIUS);
             let thumbnail = thumbnail.cursor(Cursor::Pointer).bg(theme.bg);
             for (index, photo) in (0..).zip(&PHOTOS) {
-                let thumbnail = thumbnail.id(item_id(THUMBNAIL_ID_NAME, index));
+                let thumbnail = thumbnail
+                    .id(item_id(THUMBNAIL_ID_NAME, index))
+                    .takes_pointer();
                 let thumbnail = if index == app.photo {
                     thumbnail.border(theme.primary, SELECTED_BORDER)
                 } else {

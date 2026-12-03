@@ -119,7 +119,8 @@ const ELEMENTS_TAB: u64 = id("elements_tab");
 const MEMORY_TAB: u64 = id("memory_tab");
 const NETWORK_TAB: u64 = id("network_tab");
 const CONSOLE_TAB: u64 = id("console_tab");
-// The panel id gives the shell hit test a nonzero id over the DevTools box, which keeps hover and clicks away from the View underneath, and no code compares it
+// The panel takes the pointer by `.takes_pointer()`, which keeps hover and clicks away from the View underneath. Its id is the
+// nonzero id the shell hit test reads over the DevTools box, and the code does not compare it
 const DEVTOOLS_PANEL: u64 = id("devtools_panel");
 
 #[rustfmt::skip]
@@ -310,7 +311,8 @@ pub(super) fn write_devtools(
         .pad(DEVTOOLS_PADDING)
         .gap(DEVTOOLS_GAP)
         .bg(with_alpha(ui.theme.surface, DEVTOOLS_ALPHA))
-        .id(DEVTOOLS_PANEL);
+        .id(DEVTOOLS_PANEL)
+        .takes_pointer();
     ui.container(panel, |ui| {
         ui.container(ui.style_choice_group(), |ui| {
             for devtools_tab in DEVTOOLS_TABS {
@@ -558,6 +560,11 @@ fn write_elements_rows(
     write_row(ui, "gap", format_args!("{}", element.gap));
     write_row(ui, "font", &format_font(element.font_size));
     write_row(ui, "text", format_args!("{} B", element.text_len));
+    if solver.is_pointer_target(inspected.element_index) {
+        write_row(ui, "pointer", "target");
+    } else {
+        write_row(ui, "pointer", "passes through");
+    }
     match element.id {
         0 => {}
         DISABLED_ID => write_row(ui, "id", "disabled"),

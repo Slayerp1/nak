@@ -125,7 +125,8 @@ fn write_bar(ui: &mut Ui, app: &App, has_sidebar: bool, has_inline_nav: bool) {
         .gap(12)
         .sticky_y()
         .bg(theme.surface)
-        .border_bottom(theme.border, 1);
+        .border_bottom(theme.border, 1)
+        .takes_pointer();
     ui.row(bar, |ui| {
         ui.text(Style::new().bold().font_size(20), "Field Notes");
         if has_inline_nav {

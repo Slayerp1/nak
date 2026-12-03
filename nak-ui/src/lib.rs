@@ -4221,11 +4221,11 @@ const fn style_disabled_button(theme: &Theme, variant: Variant) -> Style {
             .text_color(with_alpha(theme.on_primary, DISABLED_ALPHA)),
         Variant::Secondary => style
             .bg(with_alpha(theme.surface, DISABLED_ALPHA))
-            .text_color(with_alpha(theme.text_muted, DISABLED_ALPHA))
+            .text_color(with_alpha(theme.text, DISABLED_ALPHA))
             .border(with_alpha(theme.border, DISABLED_ALPHA), 1),
         Variant::Ghost => style
             .bg(TRANSPARENT)
-            .text_color(with_alpha(theme.text_muted, DISABLED_ALPHA)),
+            .text_color(with_alpha(theme.text, DISABLED_ALPHA)),
     }
 }
 

@@ -6210,12 +6210,9 @@ fn a_component_with_disabled_id_is_disabled_in_the_faded_colors_of_its_state_at_
     assert_eq!(read_colors(1), [primary, on_primary, 0]);
     assert_eq!(read_colors(2), [fade(primary), fade(on_primary), 0]);
     assert_eq!(read_colors(3), [surface, text, border]);
-    assert_eq!(
-        read_colors(4),
-        [fade(surface), fade(text_muted), fade(border)]
-    );
+    assert_eq!(read_colors(4), [fade(surface), fade(text), fade(border)]);
     assert_eq!(read_colors(5), [0, text, 0]);
-    assert_eq!(read_colors(6), [0, fade(text_muted), 0]);
+    assert_eq!(read_colors(6), [0, fade(text), 0]);
     assert_eq!(read_toggle_colors(7), [surface_hover, text, text]);
     assert_eq!(
         read_toggle_colors(11),

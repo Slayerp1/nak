@@ -114,8 +114,8 @@ pub struct ServeOptions {
     pub target    : PathBuf,
     /// Local IP addresses to bind on both UDP (QUIC) and TCP (TLS 1.3 mux).
     pub binds     : Vec<IpAddr>,
-    /// Port to bind. Defaults to `9000` on loopback, LAN, or Tailscale dev binds and `443` on public or wildcard
-    /// binds, while `Some(0)` binds an OS-assigned ephemeral port.
+    /// Port to bind. Defaults to `9000` when every bind is loopback, or with `--key` a private LAN, ULA or Tailscale
+    /// address, and to `443` otherwise, while `Some(0)` binds an OS-assigned ephemeral port.
     pub port      : Option<u16>,
     /// Key material for dev or production mode.
     pub keys      : KeyFiles,
@@ -168,7 +168,13 @@ impl Site {
         let Some(&first_bind) = options.binds.first() else {
             return Err("at least one --bind address is required".to_owned());
         };
-        let is_dev = options.binds.iter().all(|&ip| is_dev_address(ip));
+        let is_dev = match options.keys {
+            KeyFiles::Publisher(_) => true,
+            KeyFiles::Delegation { .. } => options
+                .binds
+                .iter()
+                .all(|ip| ip.to_canonical().is_loopback()),
+        };
         let port = options.port.unwrap_or(if is_dev {
             DEFAULT_DEV_PORT
         } else {
@@ -194,7 +200,11 @@ impl Site {
         let mut notices = Vec::new();
         let (cert_der, server_seed) = match &options.keys {
             KeyFiles::Publisher(key_path) => {
-                if let Some(&public) = options.binds.iter().find(|&&ip| !is_dev_address(ip)) {
+                if let Some(&public) = options
+                    .binds
+                    .iter()
+                    .find(|&&ip| !is_local_network_address(ip))
+                {
                     return Err(format!(
                         "--key is only allowed on loopback or LAN binds, and {public} is a wildcard or public address. \
                          For local testing, bind a specific LAN IP (--bind 192.168.x.y --key dev.key). \
@@ -306,7 +316,7 @@ impl Site {
         &self.notices
     }
 
-    /// Returns `true` when every configured bind address is a loopback, private LAN, or Tailscale dev address.
+    /// Returns `true` when every bind is loopback, or with `--key` a loopback, private LAN, ULA or Tailscale address.
     pub fn is_dev(&self) -> bool {
         self.is_dev
     }
@@ -516,8 +526,8 @@ pub(crate) fn format_expiry_warning(not_after: u64, now_secs: u64) -> String {
     )
 }
 
-/// Loopback, RFC 1918, IPv6 ULA, and `100.64.0.0/10` (CGNAT/Tailscale) addresses eligible for dev mode.
-fn is_dev_address(ip: IpAddr) -> bool {
+/// Loopback, RFC 1918, IPv6 ULA and `100.64.0.0/10` (CGNAT/Tailscale) addresses, the binds that `--key` accepts.
+fn is_local_network_address(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
             let [first, second, ..] = v4.octets();

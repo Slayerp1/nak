@@ -72,7 +72,7 @@ fn a_loopback_bind_signs_a_dev_delegation_for_the_loopback_names() {
 }
 
 #[test]
-fn a_loopback_private_ula_or_shared_address_is_a_dev_bind() {
+fn a_loopback_private_ula_or_shared_address_is_a_local_network_address() {
     let ip = |text: &str| text.parse::<IpAddr>().unwrap();
     for text in [
         "100.64.0.1",
@@ -81,15 +81,15 @@ fn a_loopback_private_ula_or_shared_address_is_a_dev_bind() {
         "fd12::1",
         "::ffff:10.0.0.1",
     ] {
-        assert!(is_dev_address(ip(text)), "{text}");
+        assert!(is_local_network_address(ip(text)), "{text}");
     }
     for text in ["100.128.0.1", "172.32.0.1", "2001:db8::1"] {
-        assert!(!is_dev_address(ip(text)), "{text}");
+        assert!(!is_local_network_address(ip(text)), "{text}");
     }
 }
 
 #[test]
-fn a_wildcard_or_public_bind_takes_the_delegation_and_its_server_key() {
+fn a_delegation_outside_loopback_is_production_and_a_key_takes_only_dev_binds() {
     let fixture = Fixture::new("production");
     let sans = [
         DelegationSan::Dns("nak.example"),
@@ -107,6 +107,8 @@ fn a_wildcard_or_public_bind_takes_the_delegation_and_its_server_key() {
         &["::"],
         &["203.0.113.5"],
         &["127.0.0.1", "::"],
+        &["10.0.1.5"],
+        &["127.0.0.1", "fd12::1"],
     ] {
         let site = fixture
             .prepare(binds, fixture.write_delegation(&cert), NOW)
@@ -126,6 +128,11 @@ fn a_wildcard_or_public_bind_takes_the_delegation_and_its_server_key() {
         "{printed}"
     );
 
+    let lan = fixture
+        .prepare(&["10.0.1.5"], fixture.publisher_key(), NOW)
+        .unwrap();
+    assert!(lan.is_dev());
+    assert_eq!(lan.port, DEFAULT_DEV_PORT);
     for binds in [&["0.0.0.0"][..], &["127.0.0.1", "203.0.113.5"]] {
         let error = fixture
             .prepare(binds, fixture.publisher_key(), NOW)

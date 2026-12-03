@@ -360,7 +360,7 @@ fn format_help(binary: &str, has_colors: bool) -> String {
     let _ = writeln!(help, "{}", paint("OPTIONS", HEADING_STYLE, has_colors));
     let _ = writeln!(
         help,
-        "      {} <N>                  Port to listen on (default: {DEFAULT_DEV_PORT} for local/LAN binds, {DEFAULT_PORT} for public/wildcard binds)",
+        "      {} <N>                  Port to listen on (default: {DEFAULT_DEV_PORT} for loopback binds and LAN binds with --key, {DEFAULT_PORT} otherwise)",
         flag("--port")
     );
     let _ = writeln!(

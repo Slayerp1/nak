@@ -2,14 +2,19 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::layout::{Anchor, ScrollContainer, VirtualList};
 use crate::scale::{rescale_device_px, to_device_size};
 use nak_abi::element::{LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y};
 use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
+use nak_abi::id::{id, item_id};
+use nak_abi::route::decode_percent;
 
 pub const DEFAULT_WHEEL_LINES: u32 = 3;
+/// The value of an axis of a saved pair that landed already, which the scroll target leaves as the solve placed it.
+pub const LANDED_AXIS: i32 = -1;
+pub const TOP_FRAGMENT_ID: u64 = id(b"top");
 /// The axis of a horizontal scroll in the two offsets of a container.
 pub const HORIZONTAL: usize = 0;
 /// The axis of a vertical scroll in the two offsets of a container, the way `TextEdit::get_scroll_axis` numbers it.
@@ -24,6 +29,7 @@ pub const SCROLLBAR_HOT_THUMB_PX: u16 = 10;
 pub const SCROLL_THUMB_MIN_PX: u16 = 32;
 pub const THUMB_REST_FILL: u32 = 0xA6AD_C880;
 pub const THUMB_HOT_FILL: u32 = 0xA6AD_C8FF;
+const GLIDE_JUMP_PANES: i32 = 2;
 const GLIDE_ANGULAR_FREQUENCY: f64 = 44.0;
 const SETTLED_DISTANCE_PX: f64 = 0.5;
 const SETTLED_SPEED_PX_PER_S: f64 = GLIDE_ANGULAR_FREQUENCY * SETTLED_DISTANCE_PX;
@@ -112,6 +118,18 @@ impl Glide {
     }
 }
 
+pub fn calculate_glide_start(offset: i32, destination: i32, box_length: i32, glides: bool) -> i32 {
+    let reach = if glides {
+        GLIDE_JUMP_PANES.saturating_mul(box_length.max(0))
+    } else {
+        0
+    };
+    offset.clamp(
+        destination.saturating_sub(reach),
+        destination.saturating_add(reach),
+    )
+}
+
 /// One scrollbar of a View, the scroll container named by its key and the axis of the bar.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Scrollbar {
@@ -126,6 +144,100 @@ pub struct ScrollThumb {
     pub length: i32,
 }
 
+/// Where a navigation scrolls a View, which the first solve whose frame holds the place applies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScrollTarget {
+    /// The root at 0 on both axes, for an empty `#` and a link to the address on screen without a fragment.
+    Top,
+    /// The first shown element whose id is `plain` or `item`, the ids of a `#name` and of a `#name-42` fragment.
+    Fragment {
+        plain: u64,
+        item: Option<u64>,
+    },
+    Offsets(SavedScroll),
+}
+
+impl ScrollTarget {
+    /// The target of the fragment `fragment` of a route, without its `#`. The ids hash its percent-decoded bytes.
+    pub fn from_fragment(fragment: &str) -> Self {
+        let mut decoded = vec![0; fragment.len()];
+        let name = decode_percent(fragment, &mut decoded).unwrap_or_default();
+        if name.is_empty() {
+            return Self::Top;
+        }
+        let item = (name.iter().rposition(|&byte| byte == b'-'))
+            .filter(|&dash| dash > 0)
+            .and_then(|dash| {
+                Some(item_id(
+                    &name[..dash],
+                    parse_canonical_u32(&name[dash + 1..])?,
+                ))
+            });
+        Self::Fragment {
+            plain: id(name),
+            item,
+        }
+    }
+}
+
+/// Offsets in the device pixels of `scale_permille`. `stuck_ids` names the containers that kept to their bottom, which
+/// return to the bottom of their new content.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedScroll {
+    pub scale_permille: u16,
+    pub offsets: Vec<ScrollOffset>,
+    pub stuck_ids: Vec<u64>,
+}
+
+impl SavedScroll {
+    /// Puts each pair of `newer` in the place of the pair of the same container, at the scale of these offsets. An axis of
+    /// `newer` that landed keeps the value of these offsets.
+    pub fn merge(&mut self, newer: &SavedScroll) {
+        for pair in &newer.offsets {
+            let at = self.offsets.iter().position(|kept| kept.id == pair.id);
+            let kept = at.map_or([0; 2], |at| self.offsets[at].offset);
+            let offset = [HORIZONTAL, VERTICAL].map(|axis| match pair.offset[axis] {
+                LANDED_AXIS => kept[axis],
+                offset => rescale_device_px(offset, newer.scale_permille, self.scale_permille),
+            });
+            match at {
+                Some(at) => self.offsets[at].offset = offset,
+                None => self.offsets.push(ScrollOffset {
+                    id: pair.id,
+                    offset,
+                }),
+            }
+            if pair.offset[VERTICAL] != LANDED_AXIS {
+                self.stuck_ids.retain(|&id| id != pair.id);
+                if newer.stuck_ids.contains(&pair.id) {
+                    self.stuck_ids.push(pair.id);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TargetMove {
+    pub id: u64,
+    pub offset: [i32; 2],
+    pub sticks: bool,
+}
+
+/// The destination of each container a scroll target moved in one solve, and what of an `Offsets` target waits for a later
+/// solve.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TargetOutcome {
+    pub moves: Vec<TargetMove>,
+    pub left: Option<ScrollTarget>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ScrollOffset {
+    pub id: u64,
+    pub offset: [i32; 2],
+}
+
 /// The scroll of every scroll container of a View by its key, what the scrollbars of its next solve look like, and the bar its
 /// last solve drew wide.
 #[rustfmt::skip]
@@ -138,9 +250,13 @@ pub struct ScrollStates {
     pub hovers_bars           : bool,
     pub chrome_scale_permille : u16,
     pub draws_scrollbars      : bool,
+    pub is_smooth             : bool,
     by_id                     : HashMap<u64, ScrollState>,
     epoch                     : u64,
     kept_ids                  : Vec<u64>,
+    target                    : Option<ScrollTarget>,
+    target_allows_glide       : bool,
+    target_glided_at          : Option<Instant>,
 }
 
 impl Default for ScrollStates {
@@ -151,9 +267,13 @@ impl Default for ScrollStates {
             hovers_bars: true,
             chrome_scale_permille: DEFAULT_SCALE_PERMILLE,
             draws_scrollbars: true,
+            is_smooth: false,
             by_id: HashMap::new(),
             epoch: 0,
             kept_ids: Vec::new(),
+            target: None,
+            target_allows_glide: false,
+            target_glided_at: None,
         }
     }
 }
@@ -343,6 +463,7 @@ impl ScrollStates {
             state.offset = record.offset;
             state.anchor = anchor;
             state.anchored_offset = record.offset[VERTICAL];
+            state.sticks_to_bottom = record.sticks_to_bottom;
             let mut inner_lists = lists.iter().filter(|list| list.scroller == record.index);
             let seeks_end = state.seeks_end && inner_lists.clone().next().is_some();
             let follows_end = (record.sticks_to_bottom && state.is_stuck) || seeks_end;
@@ -362,6 +483,80 @@ impl ScrollStates {
             kept.sort_unstable();
             self.by_id.retain(|id, _| kept.binary_search(id).is_ok());
         }
+    }
+
+    /// Runs right after `keep_solved`, which writes the offsets these glides start from. The part of the target that waits
+    /// replaces the target with the epoch unmoved, and a glide that starts keeps the time of this solve for
+    /// `take_target_glide_start`.
+    pub fn keep_target_outcome(&mut self, outcome: &TargetOutcome) {
+        self.target = outcome.left.clone();
+        let mut has_glide = false;
+        for moved in &outcome.moves {
+            if let Some(state) = self.by_id.get_mut(&moved.id) {
+                has_glide |= state.take_target_glides(moved.offset, moved.sticks);
+            }
+        }
+        if has_glide {
+            self.target_glided_at = Some(Instant::now());
+        }
+    }
+
+    /// The time of the solve that started a glide of the scroll target since the last call, if one did.
+    pub fn take_target_glide_start(&mut self) -> Option<Instant> {
+        self.target_glided_at.take()
+    }
+
+    /// The offset of each container of the last solve, an offset of 0 included, and the destination of a container with a
+    /// glide, in the device pixels of `scale_permille`. A text area keeps its fraction under the id of the area and does not
+    /// give a pair. The containers that stick to the bottom and keep to it go into `stuck_ids`.
+    pub fn collect_offsets(&self, scale_permille: u16) -> SavedScroll {
+        let offsets = (self.kept_ids.iter())
+            .filter_map(|&id| {
+                let state = self.by_id.get(&id)?;
+                let offset = [HORIZONTAL, VERTICAL].map(|axis| {
+                    let destination = state.glides[axis].calculate_destination(state.offset[axis]);
+                    destination.clamp(0, state.max[axis])
+                });
+                Some(ScrollOffset { id, offset })
+            })
+            .collect();
+        let stuck_ids = (self.kept_ids.iter().copied())
+            .filter(|id| {
+                (self.by_id.get(id)).is_some_and(|state| state.sticks_to_bottom && state.is_stuck)
+            })
+            .collect();
+        SavedScroll {
+            scale_permille,
+            offsets,
+            stuck_ids,
+        }
+    }
+
+    pub fn forget_offsets(&mut self) {
+        self.by_id.clear();
+        self.kept_ids.clear();
+        self.target = None;
+        self.advance_epoch();
+    }
+
+    /// Arms `target` for the next solve that places, which applies it once its element or its containers are in the frame.
+    /// With `allows_glide` and `is_smooth` the containers glide to the place.
+    pub fn arm_target(&mut self, target: ScrollTarget, allows_glide: bool) {
+        self.target = Some(target);
+        self.target_allows_glide = allows_glide;
+        self.advance_epoch();
+    }
+
+    pub fn clear_target(&mut self) {
+        self.target = None;
+    }
+
+    pub fn target(&self) -> Option<&ScrollTarget> {
+        self.target.as_ref()
+    }
+
+    pub fn allows_target_glide(&self) -> bool {
+        self.target_allows_glide
     }
 
     /// Moves every offset, range and anchor to the device pixels of `to`, with the glides ended first and the fractions
@@ -446,14 +641,15 @@ pub enum WheelStep {
 // of a new frame holds no content until it is solved
 #[rustfmt::skip]
 struct ScrollState {
-    offset          : [i32; 2],
-    max             : [i32; 2],
-    remainder       : [f64; 2],
-    glides          : [Glide; 2],
-    is_stuck        : bool,
-    seeks_end       : bool,
-    anchor          : Anchor,
-    anchored_offset : i32,
+    offset           : [i32; 2],
+    max              : [i32; 2],
+    remainder        : [f64; 2],
+    glides           : [Glide; 2],
+    is_stuck         : bool,
+    sticks_to_bottom : bool,
+    seeks_end        : bool,
+    anchor           : Anchor,
+    anchored_offset  : i32,
 }
 
 // @INVARIANT A container starts stuck to the bottom, so a chat opens at its bottom and a content that fits keeps to the
@@ -466,11 +662,44 @@ impl Default for ScrollState {
             remainder: [0.0; 2],
             glides: Default::default(),
             is_stuck: true,
+            sticks_to_bottom: false,
             seeks_end: false,
             anchor: Anchor::default(),
             anchored_offset: 0,
         }
     }
+}
+
+impl ScrollState {
+    // @INVARIANT A container the scroll of a navigation moved lets go of its end unless its destination lies at its end, as a
+    // user move does, so `take_scroll_offsets` does not put it back at the bottom in the next solve
+    fn take_target_glides(&mut self, destination: [i32; 2], sticks: bool) -> bool {
+        let mut has_glide = false;
+        for axis in [HORIZONTAL, VERTICAL] {
+            self.glides[axis] = Glide::default();
+            let glide_px = self.offset[axis] - destination[axis];
+            if glide_px != 0 {
+                has_glide |= self.glides[axis].add(glide_px, self.offset[axis], self.max[axis]);
+            }
+        }
+        self.is_stuck = sticks;
+        self.seeks_end = false;
+        has_glide
+    }
+}
+
+fn parse_canonical_u32(digits: &[u8]) -> Option<u32> {
+    let is_canonical = match digits {
+        [b'0'] => true,
+        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
+        _ => false,
+    };
+    if !is_canonical {
+        return None;
+    }
+    (digits.iter()).try_fold(0u32, |value, &digit| {
+        value.checked_mul(10)?.checked_add(u32::from(digit - b'0'))
+    })
 }
 
 #[cfg(test)]

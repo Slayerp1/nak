@@ -47,7 +47,7 @@ use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scale::{DEFAULT_ZOOM_PCT, rescale_device_px, to_logical_size};
 use crate::scroll::{
     DEFAULT_WHEEL_LINES, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX,
-    ScrollPreferences, ScrollThumb, THUMB_HOT_FILL, THUMB_REST_FILL,
+    SavedScroll, ScrollPreferences, ScrollTarget, ScrollThumb, THUMB_HOT_FILL, THUMB_REST_FILL,
 };
 use crate::settings::tests::read_temp_settings;
 use crate::settings::{Settings, SettingsAction};
@@ -89,7 +89,7 @@ const FOCUS_FIELD: u64 = id("focus_field");
 const SENT: u64 = id("sent");
 const NOTES: u64 = id("notes");
 const MESSAGE: u64 = id("message");
-const CANVAS: u64 = id("canvas");
+const CANVAS: u64 = id("wave_canvas");
 const OPEN_MODAL: u64 = id("open_modal");
 const CLOSE_MODAL: u64 = id("close_modal");
 const SHOWCASE_BAR: u64 = id("bar");
@@ -153,6 +153,7 @@ const WIDE_ROW_W: u16 = 2000;
 const LIST_ROWS: usize = 20;
 const LIST_ROW_H: u16 = 40;
 const LIST_TEXT: &str = "a row of the nested list";
+const TARGET_ROW: u64 = id("target_row");
 const FIELD_LINES: &str = "a\nb\nc\nd\ne\nf";
 const GLIDE_REFRESH_RATES: [u32; 3] = [60, 144, 240];
 const SMALL_GLYPH_PAGE_BYTES: u32 = 4096;
@@ -862,6 +863,180 @@ fn an_answer_that_replaces_a_view_ends_its_press() {
     assert_eq!(shell.input.pointer_guest_view, None);
     assert_eq!(shell.input.pointer_buttons, 0);
     assert!(shell.input.pending_link.is_none());
+}
+
+// Catches a wheel move or a left, right or middle press that leaves the scroll of a navigation armed, and another button or
+// an Escape that closes a popover of the window that drops it. The keys check only the decision of `clear_target_on_key`,
+// since winit does not give a test a `KeyEvent`
+#[test]
+fn a_wheel_move_a_press_and_a_key_drop_the_scroll_of_a_navigation() {
+    let files = GuestFiles::write("target_clears", 1);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let rect = shell.calculate_view_rects()[0];
+    move_pointer(&mut shell, &mut buffers, rect.min_x + 50, rect.min_y + 200);
+    let has_target = |shell: &Shell| shell.get_view(0).scroll_target().is_some();
+    let aim = |shell: &mut Shell, buffers: &mut FrameBuffers| {
+        follow_file_route(shell, "/#missing");
+        buffers.draw(shell);
+        assert!(has_target(shell));
+    };
+
+    aim(&mut shell, &mut buffers);
+    shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now());
+    assert!(!has_target(&shell));
+    for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+        aim(&mut shell, &mut buffers);
+        shell.apply_mouse_button(button, true, Instant::now(), 1280, 800);
+        shell.apply_mouse_button(button, false, Instant::now(), 1280, 800);
+        assert!(!has_target(&shell), "{button:?}");
+    }
+    aim(&mut shell, &mut buffers);
+    shell.apply_mouse_button(MouseButton::Other(9), true, Instant::now(), 1280, 800);
+    assert!(has_target(&shell));
+    shell.open_popover = Some(ShellPopover::Menu);
+    shell.clear_target_on_key(0, &Key::Named(NamedKey::Escape));
+    assert!(has_target(&shell));
+    shell.open_popover = None;
+    aim(&mut shell, &mut buffers);
+    shell.clear_target_on_key(0, &Key::Named(NamedKey::Control));
+    assert!(has_target(&shell));
+    shell.clear_target_on_key(0, &Key::Character("x".into()));
+    assert!(!has_target(&shell));
+}
+
+// Catches a press on a loading page that drops the offsets the page carries for the app its load answers with
+#[test]
+fn a_press_on_a_loading_page_keeps_the_offsets_it_carries() {
+    let mut pins = build_memory_pins();
+    let net = build_idle_client();
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    let app = RemoteAddress::parse("nak://example.org/app").unwrap();
+    let mut view = View::open_remote(app.clone(), &net, &mut pins);
+    view.finish_load(Ok(build_fetched_body(publisher, "app")), &mut pins);
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.scroll_page_frame_to(300);
+    let other = RemoteAddress::parse("nak://example.org/other").unwrap();
+    view.leave_through_failure_page(other, app, &net, &mut pins);
+    let mut shell = Shell::new(view);
+    shell.render_opening_frame(1280, 800);
+    let rect = shell.calculate_view_rects()[0];
+    record_pointer_at(&mut shell, [rect.min_x + 100, rect.min_y + 300]);
+    press_left(&mut shell);
+    release_left(&mut shell);
+    let view = shell.get_view_mut(0);
+    view.finish_load(Ok(build_fetched_body(publisher, "app")), &mut pins);
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let target = view.scroll_target();
+    let keeps_page = |saved: &SavedScroll| saved.offsets.iter().any(|pair| pair.offset == [0, 300]);
+    assert!(
+        matches!(target, Some(ScrollTarget::Offsets(saved)) if keeps_page(saved)),
+        "{target:?}"
+    );
+}
+
+// Catches a Back that scrolls to the fragment of its entry over the offsets the entry saved, a Back to a page left at its
+// top that lands elsewhere, and a Back and a Forward before a frame that save the offsets of the entry they step over
+#[test]
+fn back_and_forward_return_to_the_offsets_each_entry_was_left_at() {
+    let files = GuestFiles::write("target_history", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    elements[3 + 10].id = TARGET_ROW;
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let read_offsets = |shell: &Shell| {
+        let scrolls = &shell.get_view(0).input.scrolls;
+        [
+            scrolls.find_offset(0)[VERTICAL],
+            scrolls.find_offset(SCROLLED_LIST)[VERTICAL],
+        ]
+    };
+    let step = |shell: &mut Shell, navigation: Navigation| {
+        shell.navigate(0, navigation, 1280, 800);
+    };
+    follow_file_route(&mut shell, "/#target_row");
+    buffers.draw(&mut shell);
+    let [page, list] = read_offsets(&shell);
+    assert!(page > 50 && list == 400, "{page} {list}");
+    (shell.get_view_mut(0).input.scrolls).scroll_to(Scrollbar::vertical(0), 50);
+    buffers.draw(&mut shell);
+
+    step(&mut shell, Navigation::Back);
+    buffers.draw(&mut shell);
+    assert_eq!(read_offsets(&shell), [0, 0]);
+    step(&mut shell, Navigation::Forward);
+    buffers.draw(&mut shell);
+    assert_eq!(read_offsets(&shell), [50, 400]);
+
+    step(&mut shell, Navigation::Back);
+    step(&mut shell, Navigation::Forward);
+    buffers.draw(&mut shell);
+    assert_eq!(read_offsets(&shell), [50, 400]);
+    step(&mut shell, Navigation::Back);
+    buffers.draw(&mut shell);
+    assert_eq!(read_offsets(&shell), [0, 0]);
+}
+
+// Catches a link to the address on screen that moves the page before the guest drew the change, a glide toward the top
+// that does not start, and a glide whose first vblank finds the clock unset and stays where it began
+#[test]
+fn a_link_to_the_address_on_screen_glides_to_the_top_from_the_frame_after_the_change() {
+    let files = GuestFiles::write("target_same_address", 1);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    shell.settings.values.scroll.is_smooth = true;
+    (shell.get_view_mut(0).input.scrolls).scroll_to(Scrollbar::vertical(0), 300);
+    buffers.draw(&mut shell);
+    follow_file_route(&mut shell, ROOT_ROUTE);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 300);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 300);
+    assert_eq!(shell.get_view(0).calculate_root_destination(), 0);
+    shell.step_scroll_glides(Instant::now() + GLIDE_FRAME);
+    assert!(shell.get_view(0).read_root_scroll() < 300);
+}
+
+// Catches a glide of a navigation that a hit-test solve outside the frame starts with the clock of the glides unset, so the
+// first vblank steps it by zero
+#[test]
+fn a_glide_started_by_a_hit_test_solve_moves_on_the_first_vblank() {
+    let files = GuestFiles::write("target_hit_test_glide", 1);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    shell.settings.values.scroll.is_smooth = true;
+    (shell.get_view_mut(0).input.scrolls).scroll_to(Scrollbar::vertical(0), 300);
+    buffers.draw(&mut shell);
+    follow_file_route(&mut shell, ROOT_ROUTE);
+    let rect = shell.calculate_view_rects()[0];
+    let context = shell.build_frame_context(0, rect, true, 0);
+    let mut awaited = [false; MAX_VIEWS];
+    awaited[0] = shell.send_awaited_view_render(0, context);
+    shell.wait_for_view_jobs(awaited, false);
+    assert!(shell.get_view(0).scroll_target().is_some());
+    shell.solve_view_hit_test(0);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 300);
+    assert_eq!(shell.get_view(0).calculate_root_destination(), 0);
+    shell.step_scroll_glides(Instant::now() + GLIDE_FRAME);
+    assert!(shell.get_view(0).read_root_scroll() < 300);
+}
+
+// Catches a fragment typed in the bar that loads the app again or opens a new instance
+#[test]
+fn a_fragment_typed_in_the_bar_changes_the_route_without_a_load() {
+    let (mut shell, loads) = open_answered_shell();
+    shell.render_opening_frame(1280, 800);
+    open_through_bar(&mut shell, "nak://example.org/app");
+    assert!(loads.answer(&mut shell, Ok("app")));
+    let serial = shell.get_view(0).serial();
+    open_through_bar(&mut shell, "nak://example.org/app#section");
+    assert!(loads.left.try_recv().is_err());
+    let view = shell.get_view(0);
+    assert_eq!(view.serial(), serial);
+    assert_eq!(view.get_address(), "nak://example.org/app#section");
+    assert!(view.has_unsent_route_change());
 }
 
 // Catches a Back to a local file that no longer opens that stays on the entry it left, and a Reload of that failure page
@@ -10792,4 +10967,18 @@ fn read_file_route(shell: &Shell) -> &str {
         GuestAddress::File { route, .. } => route,
         GuestAddress::Remote(_) => panic!("the guest is a local file"),
     }
+}
+
+fn follow_file_route(shell: &mut Shell, route: &str) {
+    let GuestAddress::File { path, .. } = shell.get_view(0).get_guest().unwrap().address().clone()
+    else {
+        panic!("the guest is a local file");
+    };
+    let route = route.to_owned();
+    shell.navigate(
+        0,
+        Navigation::Follow(GuestAddress::File { path, route }),
+        1280,
+        800,
+    );
 }

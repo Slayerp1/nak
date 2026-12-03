@@ -21,6 +21,17 @@ const SECTION_LABELS: [&str; 9] = [
     "Fluid",
     "Scroll",
 ];
+const SECTION_IDS: [u64; 9] = [
+    id("all"),
+    id("controls"),
+    id("telemetry"),
+    id("layout"),
+    id("canvas"),
+    id("gallery"),
+    id("text"),
+    id("fluid"),
+    id("scroll"),
+];
 const SECTION_RULE_PX: u16 = 14;
 const SECTION_GAP: u16 = 12;
 const SECTION_PAD: u16 = 16;
@@ -62,7 +73,7 @@ const ICONS: [char; 7] = [
     icon::WARNING,
     icon::NEW_VIEW,
 ];
-const CANVAS: u64 = id("canvas");
+const CANVAS: u64 = id("wave_canvas");
 const PICTURE: u64 = id("picture");
 const PROGRESS: u64 = id("progress");
 const FLUID_CARD: u64 = id("fluid_card");
@@ -155,6 +166,7 @@ const BACK_TO_ALL: u64 = id("back_to_all");
 const LOAD_FROM_ROOT: u64 = id("load_from_root");
 const OPEN_RUST_LANG: u64 = id("open_rust_lang");
 const WRITE_EMAIL: u64 = id("write_email");
+const JUMP_TO_GALLERY: u64 = id("jump_to_gallery");
 const CARD_WIDTH: u16 = 220;
 const GRID_CARDS: usize = 5;
 #[rustfmt::skip]
@@ -632,7 +644,8 @@ fn is_shown(section: u32, wanted: u32) -> bool {
 
 fn write_section(ui: &mut Ui, section: u32, content: impl FnOnce(&mut Ui)) {
     let theme = ui.theme;
-    ui.row(Style::new().expand_w().center_cross().gap(8), |ui| {
+    let rule = Style::new().expand_w().center_cross().gap(8);
+    ui.row(rule.id(SECTION_IDS[section as usize]), |ui| {
         let label = Style::new().font_size(SECTION_RULE_PX);
         ui.text(label, SECTION_LABELS[section as usize]);
         ui.element(Style::new().expand_w().h(1).bg(theme.border));
@@ -808,6 +821,7 @@ fn write_links(ui: &mut Ui, route: &str) {
         "Write an email to someone@example.org",
         "mailto:someone@example.org?subject=Hello%20from%20NAK",
     );
+    ui.link_to(JUMP_TO_GALLERY, "Jump to the Gallery section", "/#gallery");
 }
 
 fn write_action_items(ui: &mut Ui) {

@@ -97,7 +97,7 @@ const DOOM_FRAME_BYTES: usize = 320 * 200 * 4;
 const CANVAS_SCALE_PERMILLE: u16 = 2000;
 const CANVAS_VIEWPORT: [u16; 2] = [3200, 1600];
 const CANVAS_BYTES: usize = 2560 * 128 * 4;
-const CANVAS_ID_NAME: &str = "canvas";
+const CANVAS_ID_NAME: &str = "wave_canvas";
 const PICTURES_EXTENT: vk::Extent2D = vk::Extent2D {
     width: 64,
     height: 64,

@@ -15,7 +15,10 @@ use crate::pipeline::filter_primitives;
 use crate::renderer::{ImageTable, MAX_KEPT_BYTES};
 use crate::sandbox::test_support::test_header;
 use crate::scale::{CQ_PROGRESS_ONE, ZOOM_STEPS, compose_scale};
-use crate::scroll::{HORIZONTAL, SCROLLBAR_BAND_PX, THUMB_HOT_FILL, THUMB_REST_FILL, VERTICAL};
+use crate::scroll::{
+    HORIZONTAL, LANDED_AXIS, SCROLLBAR_BAND_PX, SavedScroll, ScrollOffset, ScrollTarget,
+    THUMB_HOT_FILL, THUMB_REST_FILL, VERTICAL,
+};
 use crate::settings::SettingsState;
 use crate::text_edit::TextEdit;
 use crate::view::image_decodes::ImageDecodes;
@@ -117,6 +120,22 @@ const KEPT_ROW_ID_NAME: &str = "kept_row";
 const VIRTUAL_LIST: u64 = id("virtual_list");
 const VIRTUAL_ROW_ID_NAME: &str = "virtual_row";
 const VIRTUAL_HEAD: u64 = id("virtual_head");
+const TARGET_PAGE: u64 = id("target_page");
+const TARGET_BAR: u64 = id("target_bar");
+const TARGET_LIST: u64 = id("target_list");
+const TARGET_ROW_ID_NAME: &str = "target_row";
+const TARGET_STRIP: u64 = id("target_strip");
+const TARGET_CELL_ID_NAME: &str = "target_cell";
+const LATE_TARGET: u64 = id("late_target");
+const ABSENT_LIST: u64 = id("absent_list");
+const INTRO: u64 = id("intro");
+const COMMENT_ID_NAME: &str = "comment";
+const TWIN: u64 = id("twin");
+const TIP_ANCHOR: u64 = id("tip_anchor");
+const TIP_CHILD: u64 = id("tip_child");
+const TWO_AXIS_LIST: u64 = id("two_axis_list");
+const TWO_AXIS_ROW_ID_NAME: &str = "two_axis_row";
+const LEAD_ROW_ID_NAME: &str = "lead_row";
 pub(crate) const VIRTUAL_BOX: u64 = id("virtual_box");
 pub(crate) const VIRTUAL_PAGE: u64 = id("virtual_page");
 const PAGE_LIST: u64 = id("page_list");
@@ -12334,6 +12353,338 @@ fn a_kept_anchor_that_leaves_the_scrollport_is_chosen_again() {
     }
 }
 
+// Catches a fragment that misses `id(name)` or `item_id(name, 42)`, one that lands on an element a compaction hid or inside a
+// closed tooltip, and one that takes the second of two elements with its id
+#[test]
+fn a_fragment_finds_the_first_shown_element_with_its_id() {
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, |ui| {
+        ui.container(Style::new().col(), |ui| {
+            let cell = Style::new().w(100).h(20);
+            ui.element(cell.id(INTRO));
+            ui.element(cell.id(item_id(COMMENT_ID_NAME, 42)));
+            ui.element(cell.id(TWIN));
+            ui.element(cell.id(TWIN));
+            ui.container(cell.id(TIP_ANCHOR), |ui| {
+                let layer = Style::new().hover_layer().w(50).h(20);
+                ui.container(layer, |ui| {
+                    ui.element(Style::new().w(10).h(10).id(TIP_CHILD))
+                });
+            });
+        });
+    });
+    solve_scrolled(&mut solver, &ScrollStates::default(), &mut []);
+    let first_twin = find_element(&solver, TWIN);
+    for (fragment, found) in [
+        ("intro", Some(find_element(&solver, INTRO))),
+        (
+            "comment-42",
+            Some(find_element(&solver, item_id(COMMENT_ID_NAME, 42))),
+        ),
+        ("twin", Some(first_twin)),
+        ("tip_child", None),
+        ("missing", None),
+    ] {
+        assert_eq!(
+            find_fragment_element(&solver, fragment),
+            found,
+            "{fragment}"
+        );
+    }
+
+    write_hidden_parts(&mut solver);
+    solve_at(&mut solver, 700, 0);
+    assert!(solver.find_element_by_ids(HIDDEN_BUTTON, None).is_some());
+    solve_at(&mut solver, 250, 0);
+    assert_eq!(solver.find_element_by_ids(HIDDEN_BUTTON, None), None);
+}
+
+// Catches a fragment that lands under a sticky bar, a container aligned to its end, a page aligned before the list inside it
+// moved, a horizontal target aligned to the start, and a target that stays after it applied
+#[test]
+fn a_fragment_lands_at_the_start_of_each_container_below_a_sticky_bar_and_at_the_nearest_edge_on_x()
+{
+    let mut solver = LayoutSolver::new();
+    let mut scrolls = ScrollStates::default();
+    write_target_page(&mut solver, 20, false);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    let fragment = ScrollTarget::from_fragment("target_row-5");
+    scrolls.arm_target(fragment, false);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert_eq!(scrolls.target(), None);
+    assert_eq!(scrolls.find_offset(TARGET_LIST), [0, 200]);
+    assert_eq!(scrolls.find_offset(TARGET_PAGE), [0, 100]);
+    let row = find_element(&solver, item_id(TARGET_ROW_ID_NAME, 5));
+    assert_eq!(solver.get_node_rect(row).y, 40);
+
+    scrolls.arm_target(ScrollTarget::from_fragment("target_cell-1"), false);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert_eq!(scrolls.find_offset(TARGET_STRIP), [200, 0]);
+    assert_eq!(scrolls.find_offset(TARGET_PAGE), [0, 400]);
+    assert_eq!(scrolls.find_offset(TARGET_LIST), [0, 200]);
+}
+
+// Catches a target on a container that moves the content inside the container, a missing target that clears, a missing
+// `#top` that keeps the page, and a target that waits in a frame without a scroll container
+#[test]
+fn a_target_moves_the_containers_around_its_element_once_the_element_is_in_the_frame() {
+    let mut solver = LayoutSolver::new();
+    let mut scrolls = ScrollStates::default();
+    write_target_page(&mut solver, 20, false);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert!(scrolls.scroll_to(Scrollbar::vertical(TARGET_LIST), 100));
+    scrolls.arm_target(ScrollTarget::from_fragment("target_list"), false);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert_eq!(scrolls.find_offset(TARGET_LIST), [0, 100]);
+    assert_eq!(scrolls.find_offset(TARGET_PAGE), [0, 100]);
+
+    scrolls.arm_target(ScrollTarget::from_fragment("late_target"), false);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert!(scrolls.target().is_some());
+    assert_eq!(scrolls.find_offset(TARGET_PAGE), [0, 100]);
+    write_target_page(&mut solver, 20, true);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert_eq!(scrolls.target(), None);
+    assert_eq!(scrolls.find_offset(TARGET_PAGE), [0, 440]);
+
+    scrolls.arm_target(ScrollTarget::from_fragment("top"), false);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert_eq!(scrolls.find_offset(TARGET_PAGE), [0, 0]);
+    assert_eq!(scrolls.find_offset(TARGET_LIST), [0, 100]);
+
+    capture_host_frame(&mut solver, |ui| {
+        ui.element(Style::new().w(100).h(20).id(INTRO));
+    });
+    for target in [ScrollTarget::Top, ScrollTarget::from_fragment("intro")] {
+        scrolls.arm_target(target, false);
+        solve_and_keep(&mut solver, &mut scrolls, None);
+        assert_eq!(scrolls.target(), None);
+    }
+}
+
+// Catches saved offsets that a short frame clamps and drops, a pair whose container the frame lacks that is dropped or
+// applied elsewhere, and a moved container that keeps the anchor it had before the target
+#[test]
+fn saved_offsets_wait_for_a_frame_tall_enough_and_a_moved_container_chooses_its_anchor_again() {
+    let saved = |pairs: &[(u64, [i32; 2])]| {
+        ScrollTarget::Offsets(SavedScroll {
+            scale_permille: DEFAULT_SCALE_PERMILLE,
+            stuck_ids: Vec::new(),
+            offsets: (pairs.iter())
+                .map(|&(id, offset)| ScrollOffset { id, offset })
+                .collect(),
+        })
+    };
+    let mut solver = LayoutSolver::new();
+    let mut scrolls = ScrollStates::default();
+    write_target_page(&mut solver, 5, false);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    scrolls.arm_target(saved(&[(TARGET_LIST, [0, 400])]), false);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert_eq!(scrolls.find_offset(TARGET_LIST), [0, 0]);
+    let waiting = saved(&[(TARGET_LIST, [LANDED_AXIS, 400])]);
+    assert_eq!(scrolls.target(), Some(&waiting));
+    write_target_page(&mut solver, 20, false);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert_eq!(scrolls.find_offset(TARGET_LIST), [0, 400]);
+    assert_eq!(scrolls.target(), None);
+
+    let pairs = [(ABSENT_LIST, [0, 50]), (TARGET_LIST, [0, 40])];
+    scrolls.arm_target(saved(&pairs), false);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert_eq!(scrolls.find_offset(TARGET_LIST), [0, 40]);
+    assert_eq!(scrolls.target(), Some(&saved(&pairs[..1])));
+    scrolls.clear_target();
+
+    assert!(scrolls.scroll_to(Scrollbar::vertical(TARGET_LIST), 100));
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert_eq!(
+        find_anchor(&solver, TARGET_LIST).id,
+        item_id(TARGET_ROW_ID_NAME, 2)
+    );
+    scrolls.arm_target(saved(&[(TARGET_LIST, [0, 60])]), false);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert_eq!(
+        find_anchor(&solver, TARGET_LIST).id,
+        item_id(TARGET_ROW_ID_NAME, 1)
+    );
+}
+
+// Catches a list stuck to its bottom that the next frame puts back at its end after a target moved it up, a save that leaves
+// out a container at 0 or turns the fraction of a text area into a pair, and a target glide that the states lose
+#[test]
+fn a_moved_container_lets_go_of_its_end_and_a_save_holds_each_container_of_the_frame() {
+    let saved_list = |y: i32| {
+        ScrollTarget::Offsets(SavedScroll {
+            scale_permille: DEFAULT_SCALE_PERMILLE,
+            stuck_ids: Vec::new(),
+            offsets: vec![ScrollOffset {
+                id: SCROLLED_LIST,
+                offset: [0, y],
+            }],
+        })
+    };
+    let mut solver = LayoutSolver::new();
+    let mut scrolls = ScrollStates::default();
+    write_kept_anchor_page(&mut solver, Style::new().stick_to_bottom(), 20);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert_eq!(scrolls.find_offset(SCROLLED_LIST), [0, 530]);
+    scrolls.arm_target(saved_list(100), false);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    write_kept_anchor_page(&mut solver, Style::new().stick_to_bottom(), 20);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert_eq!(scrolls.find_offset(SCROLLED_LIST), [0, 100]);
+    assert!(!scrolls.is_stuck(SCROLLED_LIST));
+
+    let find_max = |record: &ScrollContainer| solver.calculate_max_scroll(record);
+    let (records, anchors) = (solver.scroll_containers(), solver.scroll_anchors());
+    scrolls.keep_solved(records, anchors, solver.virtual_lists(), find_max, true);
+    scrolls.take_whole_px(Scrollbar::vertical(FIELD), 0.5);
+    let mut saved = scrolls.collect_offsets(DEFAULT_SCALE_PERMILLE).offsets;
+    saved.sort_by_key(|pair| pair.id);
+    let mut expected = [
+        ScrollOffset {
+            id: KEPT_PAGE,
+            offset: [0, 0],
+        },
+        ScrollOffset {
+            id: SCROLLED_LIST,
+            offset: [0, 100],
+        },
+    ];
+    expected.sort_by_key(|pair| pair.id);
+    assert_eq!(saved, expected);
+
+    scrolls.is_smooth = true;
+    scrolls.arm_target(saved_list(500), true);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    let bar = Scrollbar::vertical(SCROLLED_LIST);
+    assert_eq!(scrolls.find_offset(SCROLLED_LIST), [0, 100]);
+    assert_eq!(scrolls.calculate_glide_destination(bar), 500);
+    assert!(scrolls.is_gliding(bar) && !scrolls.is_stuck(SCROLLED_LIST));
+}
+
+// Catches a container left at its bottom that comes back above its new bottom, unpinned, after its content grew
+#[test]
+fn a_container_left_at_its_bottom_returns_to_its_new_bottom() {
+    let mut solver = LayoutSolver::new();
+    let mut scrolls = ScrollStates::default();
+    write_kept_anchor_page(&mut solver, Style::new().stick_to_bottom(), 20);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    let find_max = |record: &ScrollContainer| solver.calculate_max_scroll(record);
+    let (records, anchors) = (solver.scroll_containers(), solver.scroll_anchors());
+    scrolls.keep_solved(records, anchors, solver.virtual_lists(), find_max, true);
+    let saved = scrolls.collect_offsets(DEFAULT_SCALE_PERMILLE);
+    let mut returned = ScrollStates::default();
+    write_kept_anchor_page(&mut solver, Style::new().stick_to_bottom(), 22);
+    returned.arm_target(ScrollTarget::Offsets(saved), false);
+    solve_and_keep(&mut solver, &mut returned, None);
+    assert_eq!(returned.find_offset(SCROLLED_LIST), [0, 610]);
+    assert!(returned.is_stuck(SCROLLED_LIST));
+}
+
+// Catches a saved pair that waits on x and sets y back on every place, over the correction of its anchor
+#[test]
+fn a_pair_that_waits_on_x_keeps_the_anchor_correction_of_y() {
+    let mut solver = LayoutSolver::new();
+    let mut scrolls = ScrollStates::default();
+    write_two_axis_list(&mut solver, 0);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    let saved = SavedScroll {
+        scale_permille: DEFAULT_SCALE_PERMILLE,
+        stuck_ids: Vec::new(),
+        offsets: vec![ScrollOffset {
+            id: TWO_AXIS_LIST,
+            offset: [500, 400],
+        }],
+    };
+    scrolls.arm_target(ScrollTarget::Offsets(saved), false);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert_eq!(scrolls.find_offset(TWO_AXIS_LIST), [50, 400]);
+    write_two_axis_list(&mut solver, 1);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert_eq!(scrolls.find_offset(TWO_AXIS_LIST), [50, 440]);
+}
+
+// Catches a chat left at its top that a frame without a range makes stuck, so the next frame with messages snaps it to the
+// bottom
+#[test]
+fn a_container_left_at_its_top_stays_at_its_top_once_its_content_grows() {
+    let mut solver = LayoutSolver::new();
+    let mut scrolls = ScrollStates::default();
+    let saved = SavedScroll {
+        scale_permille: DEFAULT_SCALE_PERMILLE,
+        offsets: vec![ScrollOffset {
+            id: SCROLLED_LIST,
+            offset: [0, 0],
+        }],
+        stuck_ids: Vec::new(),
+    };
+    write_kept_anchor_page(&mut solver, Style::new().stick_to_bottom(), 5);
+    scrolls.arm_target(ScrollTarget::Offsets(saved), false);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    write_kept_anchor_page(&mut solver, Style::new().stick_to_bottom(), 150);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert_eq!(scrolls.find_offset(SCROLLED_LIST), [0, 0]);
+}
+
+// Catches a merge that writes the landed mark of a waiting pair into a save whose frame lost the container, and a merge
+// whose waiting pair landed on y and drops the stuck id the collected save holds
+#[test]
+fn a_merge_keeps_the_landed_mark_inside_the_waiting_target_and_the_stuck_ids_of_the_save() {
+    let save = |offsets: Vec<ScrollOffset>, stuck_ids: Vec<u64>| SavedScroll {
+        scale_permille: DEFAULT_SCALE_PERMILLE,
+        offsets,
+        stuck_ids,
+    };
+    let pair = |id: u64, offset: [i32; 2]| ScrollOffset { id, offset };
+    let mut collected = save(vec![pair(SCROLLED_LIST, [0, 500])], vec![SCROLLED_LIST]);
+    let waiting = save(
+        vec![
+            pair(TARGET_LIST, [LANDED_AXIS, 400]),
+            pair(SCROLLED_LIST, [80, LANDED_AXIS]),
+        ],
+        Vec::new(),
+    );
+    collected.merge(&waiting);
+    let expected = save(
+        vec![pair(SCROLLED_LIST, [80, 500]), pair(TARGET_LIST, [0, 400])],
+        vec![SCROLLED_LIST],
+    );
+    assert_eq!(collected, expected);
+}
+
+// Catches a walk of the focus that starts at the element itself, aligns a row below its list to the start of the list, or
+// leaves the sticky bar of the page over the row
+#[test]
+fn the_walk_of_the_focus_brings_a_row_to_the_nearest_edge_of_each_container_below_the_bar() {
+    let mut solver = LayoutSolver::new();
+    let mut scrolls = ScrollStates::default();
+    write_target_page(&mut solver, 20, false);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert!(scrolls.scroll_to(Scrollbar::vertical(TARGET_PAGE), 500));
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    let row = find_element(&solver, item_id(TARGET_ROW_ID_NAME, 10));
+    let expected = [
+        ScrollOffset {
+            id: TARGET_LIST,
+            offset: [0, 140],
+        },
+        ScrollOffset {
+            id: TARGET_PAGE,
+            offset: [0, 360],
+        },
+    ];
+    assert_eq!(
+        solver.calculate_into_view_offsets(row, false, |record| record.offset),
+        expected
+    );
+    let strip = find_element(&solver, TARGET_STRIP);
+    let walked = solver.calculate_into_view_offsets(strip, false, |record| record.offset);
+    let ids: Vec<u64> = walked.iter().map(|pair| pair.id).collect();
+    assert_eq!(ids, [TARGET_PAGE]);
+}
+
 // Catches written rows placed at the top of the list, a list whose height leaves out its window, and a window of (0, 0)
 // that lays out a list other than the same list with no block.
 #[test]
@@ -12967,6 +13318,67 @@ fn write_kept_anchor_page(solver: &mut LayoutSolver, list: Style, rows: u32) {
     });
 }
 
+fn write_target_page(solver: &mut LayoutSolver, rows: u32, has_late: bool) {
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().col().scroll_y().id(TARGET_PAGE), |ui| {
+        ui.element(Style::new().w(800).h(40).sticky_y().id(TARGET_BAR));
+        ui.element(Style::new().w(100).h(100));
+        let list = Style::new().col().w(400).h(300).scroll_y();
+        ui.container(list.id(TARGET_LIST), |ui| {
+            for row in 0..rows {
+                ui.element(
+                    Style::new()
+                        .w(400)
+                        .h(40)
+                        .id(item_id(TARGET_ROW_ID_NAME, row)),
+                );
+            }
+        });
+        let strip = Style::new().row().w(400).h(40).scroll_x();
+        ui.container(strip.id(TARGET_STRIP), |ui| {
+            for cell in 0..2 {
+                ui.element(
+                    Style::new()
+                        .w(300)
+                        .h(40)
+                        .id(item_id(TARGET_CELL_ID_NAME, cell)),
+                );
+            }
+        });
+        if has_late {
+            ui.element(Style::new().w(100).h(20).id(LATE_TARGET));
+        }
+        ui.element(Style::new().w(100).h(2000));
+    });
+}
+
+fn write_two_axis_list(solver: &mut LayoutSolver, lead_rows: u32) {
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().col(), |ui| {
+        let list = Style::new().col().w(400).h(300).scroll_x().scroll_y();
+        ui.container(list.id(TWO_AXIS_LIST), |ui| {
+            for row in 0..lead_rows {
+                ui.element(Style::new().w(450).h(40).id(item_id(LEAD_ROW_ID_NAME, row)));
+            }
+            for row in 0..20 {
+                ui.element(
+                    Style::new()
+                        .w(450)
+                        .h(40)
+                        .id(item_id(TWO_AXIS_ROW_ID_NAME, row)),
+                );
+            }
+        });
+    });
+}
+
+fn find_fragment_element(solver: &LayoutSolver, fragment: &str) -> Option<usize> {
+    match ScrollTarget::from_fragment(fragment) {
+        ScrollTarget::Fragment { plain, item, .. } => solver.find_element_by_ids(plain, item),
+        _ => None,
+    }
+}
+
 fn solve_and_keep(
     solver: &mut LayoutSolver,
     scrolls: &mut ScrollStates,
@@ -12974,7 +13386,7 @@ fn solve_and_keep(
 ) {
     let viewport = ClipRect::from_viewport(0, 0, 800, 600);
     let fonts = &mut DeterministicFonts::default();
-    solver.solve(
+    let solved = solver.solve_with_target(
         viewport,
         scrolls,
         -1,
@@ -12988,6 +13400,9 @@ fn solve_and_keep(
     let find_max = |record: &ScrollContainer| solver.calculate_max_scroll(record);
     let (records, anchors) = (solver.scroll_containers(), solver.scroll_anchors());
     scrolls.keep_solved(records, anchors, solver.virtual_lists(), find_max, false);
+    if let Some(outcome) = solved.target {
+        scrolls.keep_target_outcome(&outcome);
+    }
 }
 
 fn virtual_box() -> Style {

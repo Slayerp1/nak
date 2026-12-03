@@ -39,7 +39,7 @@ use crate::sandbox::test_support::{
     counted_output_loop_image, resign,
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
-use crate::scroll::{Scrollbar, VERTICAL};
+use crate::scroll::{ScrollOffset, Scrollbar, TOP_FRAGMENT_ID, VERTICAL, calculate_glide_start};
 use nak_abi::element::{
     CONTAINER_COL, CONTAINER_ROW, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
     LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, UiElement,
@@ -53,6 +53,9 @@ use winit::event::Ime;
 pub(crate) const PUBLIC_ADDRESS: &str = "nak://example.org/app";
 const ROUTED_ADDRESS: &str = "nak://example.org/doom/level?x=1#y";
 const ROUTED_GUEST_ROUTE: &str = "/level?x=1#y";
+const FAR_PAGE_BOXES: usize = 1300;
+const FOCUS_NEAR: u64 = nak_ui::id("focus_near");
+const FOCUS_FAR: u64 = nak_ui::id("focus_far");
 const CACHE_VIEW_W: u16 = 800;
 const CACHE_VIEW_H: u16 = 300;
 const CACHE_NARROW_VIEW_W: u16 = 560;
@@ -200,6 +203,34 @@ impl View {
             .get_node_rect(index.expect("the frame shows the element"))
             .y;
         self.scroll_root_to(y);
+    }
+
+    pub(crate) fn scroll_target(&self) -> Option<&ScrollTarget> {
+        self.input.scrolls.target()
+    }
+
+    pub(crate) fn scroll_page_frame_to(&mut self, offset: i32) {
+        write_anchored_page(self, 0, &[40; 20], Style::new().scroll_y());
+        solve_list_view(self, ClipRect::from_viewport(0, 0, 800, 600));
+        self.input.scrolls.scroll_to(PAGE_SCROLL_BAR, offset);
+    }
+
+    pub(crate) fn leave_through_failure_page(
+        &mut self,
+        failed: RemoteAddress,
+        app: RemoteAddress,
+        net: &NetClient,
+        pins: &mut PinStore,
+    ) {
+        let error = LoadError::Protocol("refused".to_owned());
+        let page = Self::from_failed_load(GuestAddress::Remote(failed), error);
+        self.replace(page, HistoryWrite::Push);
+        let leave = LoadRequest {
+            remote: app,
+            write: HistoryWrite::Leave,
+            keeps_same_app: false,
+        };
+        assert!(self.start_load(leave, net, pins));
     }
 
     pub(crate) fn scroll_root_by(&mut self, delta_px: i32) -> bool {
@@ -936,6 +967,349 @@ fn a_route_change_reaches_the_guest_in_the_next_frame_and_an_older_job_leaves_it
         .dispatch_hidden_render(HIDDEN_RUN_US, 0)
         .expect("a hidden guest View hands out a hidden frame");
     assert!(has_flag(&hidden));
+}
+
+// Catches a fragment with a name that differs from its id, an item id read from a number that is not canonical or past
+// `u32`, an empty name before the dash, and a `#top` with an id other than `TOP_FRAGMENT_ID`
+#[test]
+fn a_fragment_names_its_plain_id_and_its_item_id() {
+    let fragment = |plain: &str, item: Option<(&str, u32)>| ScrollTarget::Fragment {
+        plain: nak_ui::id(plain),
+        item: item.map(|(name, index)| item_id(name, index)),
+    };
+    let rows = [
+        ("gallery", fragment("gallery", None)),
+        ("comment-42", fragment("comment-42", Some(("comment", 42)))),
+        ("comment-042", fragment("comment-042", None)),
+        ("a-b-7", fragment("a-b-7", Some(("a-b", 7)))),
+        ("comment-", fragment("comment-", None)),
+        ("-5", fragment("-5", None)),
+        ("row-4294967296", fragment("row-4294967296", None)),
+        ("row-0", fragment("row-0", Some(("row", 0)))),
+        ("%C3%A9", fragment("\u{e9}", None)),
+        ("", ScrollTarget::Top),
+    ];
+    for (text, target) in rows {
+        assert_eq!(ScrollTarget::from_fragment(text), target, "{text}");
+    }
+    let top = ScrollTarget::Fragment {
+        plain: TOP_FRAGMENT_ID,
+        item: None,
+    };
+    assert_eq!(ScrollTarget::from_fragment("top"), top);
+}
+
+// Catches a target armed by a job sent before the navigation, by a hidden job, or by a job whose Pass 0 failed, and a
+// target of an earlier navigation that the next one leaves armed
+#[test]
+fn the_scroll_of_a_navigation_arms_with_the_first_job_on_screen_after_its_route_change() {
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    assert_eq!(
+        view.input.scrolls.target(),
+        Some(&ScrollTarget::from_fragment("y"))
+    );
+    assert!(!view.input.scrolls.allows_target_glide());
+
+    let early = dispatch_routed_job(&mut view);
+    move_routed_guest(&mut view, "/level?x=1#z", HistoryWrite::Push);
+    assert_eq!(view.input.scrolls.target(), None);
+    adopt_routed_job(&mut view, early);
+    assert_eq!(view.input.scrolls.target(), None);
+    let mut failed = dispatch_routed_job(&mut view);
+    failed.run();
+    failed.pass0 = Err(LayoutError::TextScratchOverflow);
+    view.adopt_render(failed, None, &mut FrameTimings::default());
+    assert_eq!(view.input.scrolls.target(), None);
+    view.state = ViewState::Running { hot_frames: 0 };
+    let told = dispatch_routed_job(&mut view);
+    adopt_routed_job(&mut view, told);
+    assert_eq!(
+        view.input.scrolls.target(),
+        Some(&ScrollTarget::from_fragment("z"))
+    );
+    assert!(view.input.scrolls.allows_target_glide());
+
+    move_routed_guest(&mut view, "/level?x=1#w", HistoryWrite::Push);
+    view.set_hidden(true);
+    let mut hidden = view.dispatch_hidden_render(HIDDEN_RUN_US, 0).unwrap();
+    hidden.run();
+    view.adopt_hidden_render(hidden, HIDDEN_RUN_US);
+    assert_eq!(view.input.scrolls.target(), None);
+    view.set_hidden(false);
+    let shown = dispatch_routed_job(&mut view);
+    adopt_routed_job(&mut view, shown);
+    assert_eq!(
+        view.input.scrolls.target(),
+        Some(&ScrollTarget::from_fragment("w"))
+    );
+}
+
+// Catches a page on screen that jumps under `smooth_scroll`, a glide that starts past two heights, a first frame that
+// needs a second solve, an unseen solve that spends the target, and a Back that glides
+#[test]
+fn a_fragment_on_the_page_on_screen_glides_and_a_returned_page_jumps() {
+    let view_rect = ClipRect::from_viewport(0, 0, 800, 600);
+    for is_smooth in [true, false] {
+        let mut view = open_routed_guest();
+        view.render(FrameContext::default(), &mut FrameTimings::default());
+        view.input.scrolls.is_smooth = is_smooth;
+        move_routed_guest(&mut view, "/level?x=1#anchored_row-0", HistoryWrite::Push);
+        let told = dispatch_routed_job(&mut view);
+        adopt_routed_job(&mut view, told);
+        write_anchored_page(
+            &mut view,
+            FAR_PAGE_BOXES,
+            &[40; 20],
+            Style::new().scroll_y(),
+        );
+        let fonts = &mut HostFonts::with_empty_system();
+        view.solve_unseen(view_rect, fonts, &mut []);
+        assert!(view.input.scrolls.target().is_some());
+        solve_list_view(&mut view, view_rect);
+        let destination = FAR_PAGE_BOXES as i32 * 40 + 100 + 19 * 40 - 500;
+        let start = calculate_glide_start(0, destination, 600, is_smooth);
+        assert_eq!(view.read_root_scroll(), start);
+        assert_eq!(view.calculate_root_destination(), destination);
+        assert_eq!(read_list_scroll(&view), if is_smooth { 0 } else { 500 });
+        assert_eq!(view.has_glide(), is_smooth);
+        view.finish_glides();
+
+        move_routed_guest(&mut view, "/level?x=1", HistoryWrite::Push);
+        move_routed_guest(
+            &mut view,
+            "/level?x=1#anchored_row-0",
+            HistoryWrite::Step(-1),
+        );
+        let told = dispatch_routed_job(&mut view);
+        adopt_routed_job(&mut view, told);
+        assert!(matches!(
+            view.input.scrolls.target(),
+            Some(ScrollTarget::Offsets(_))
+        ));
+        assert!(!view.input.scrolls.allows_target_glide());
+    }
+}
+
+// Catches a reset of a new path missing or early, a fragment that forgets a waiting reset, a query change that resets, and
+// saved offsets that land at the pixels of another scale
+#[test]
+fn a_new_path_drops_the_offsets_in_its_first_frame_and_a_return_lands_at_the_scale_of_the_view() {
+    let view_rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.clear_scroll_target();
+    let scroll_page = |view: &mut View| {
+        write_anchored_page(view, 0, &[40; 20], Style::new().scroll_y());
+        solve_list_view(view, view_rect);
+        view.input.scrolls.scroll_to(PAGE_SCROLL_BAR, 300);
+    };
+    scroll_page(&mut view);
+    move_routed_guest(&mut view, "/level?x=2", HistoryWrite::Push);
+    let told = dispatch_routed_job(&mut view);
+    adopt_routed_job(&mut view, told);
+    assert_eq!(view.input.scrolls.find_offset(ANCHORED_PAGE), [0, 300]);
+
+    for routes in [&["/other"][..], &["/a", "/a#anchored_row-3"][..]] {
+        scroll_page(&mut view);
+        for route in routes {
+            move_routed_guest(&mut view, route, HistoryWrite::Push);
+        }
+        assert_eq!(view.input.scrolls.find_offset(ANCHORED_PAGE), [0, 300]);
+        let told = dispatch_routed_job(&mut view);
+        adopt_routed_job(&mut view, told);
+        assert_eq!(view.input.scrolls.find_offset(ANCHORED_PAGE), [0, 0]);
+    }
+
+    scroll_page(&mut view);
+    move_routed_guest(&mut view, "/b", HistoryWrite::Push);
+    view.set_scale(1250);
+    move_routed_guest(&mut view, "/a#anchored_row-3", HistoryWrite::Step(-1));
+    let told = dispatch_routed_job(&mut view);
+    adopt_routed_job(&mut view, told);
+    write_anchored_page(&mut view, 0, &[40; 20], Style::new().scroll_y());
+    solve_list_view(&mut view, view_rect);
+    assert_eq!(view.read_root_scroll(), 375);
+}
+
+// Catches a Tab that sets back a scroll made after the last solve, on a page whose element is already in sight
+#[test]
+fn the_focus_keeps_a_scroll_made_after_the_last_solve() {
+    let mut view = View::from_page(HostPage::Home);
+    write_sticky_sections(&mut view);
+    solve_list_view(&mut view, ClipRect::from_viewport(0, 0, 800, 600));
+    assert!(view.scroll_root_by(-50));
+    view.show_keyboard_focus(item_id(SECTION_BUTTON_ID_NAME, 2));
+    assert_eq!(view.read_root_scroll(), 50);
+}
+
+// Catches a fragment that glides on a path whose first frame the guest has not drawn yet
+#[test]
+fn a_fragment_on_a_path_not_drawn_yet_jumps() {
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    for route in ["/a", "/b", "/b#sec"] {
+        move_routed_guest(&mut view, route, HistoryWrite::Push);
+    }
+    let told = dispatch_routed_job(&mut view);
+    adopt_routed_job(&mut view, told);
+    assert_eq!(
+        view.input.scrolls.target(),
+        Some(&ScrollTarget::from_fragment("sec"))
+    );
+    assert!(!view.input.scrolls.allows_target_glide());
+}
+
+// Catches a Back from a new path before its first frame that saves the offsets of the old page into the entry of the new
+// path, so a Forward opens the new path at them
+#[test]
+fn a_return_to_a_path_left_before_its_first_frame_does_not_take_the_offsets_of_the_page_before() {
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.clear_scroll_target();
+    write_anchored_page(&mut view, 0, &[40; 20], Style::new().scroll_y());
+    solve_list_view(&mut view, ClipRect::from_viewport(0, 0, 800, 600));
+    view.input.scrolls.scroll_to(PAGE_SCROLL_BAR, 300);
+    move_routed_guest(&mut view, "/b", HistoryWrite::Push);
+    move_routed_guest(&mut view, "/level?x=1#y", HistoryWrite::Step(-1));
+    move_routed_guest(&mut view, "/b", HistoryWrite::Step(1));
+    let told = dispatch_routed_job(&mut view);
+    adopt_routed_job(&mut view, told);
+    assert_eq!(view.input.scrolls.target(), None);
+}
+
+// Catches a Leave through a failure page whose load answers with a replace that drops the offsets the app was left at
+#[test]
+fn a_leave_through_a_failure_page_brings_the_app_back_at_its_offsets() {
+    let mut pins = build_memory_pins();
+    let net = build_idle_client();
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    let app = RemoteAddress::parse("nak://example.org/app").unwrap();
+    let mut view = View::open_remote(app.clone(), &net, &mut pins);
+    view.finish_load(Ok(build_fetched_body(publisher, "app")), &mut pins);
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    write_anchored_page(&mut view, 0, &[40; 20], Style::new().scroll_y());
+    solve_list_view(&mut view, ClipRect::from_viewport(0, 0, 800, 600));
+    view.input.scrolls.scroll_to(PAGE_SCROLL_BAR, 300);
+    let other = GuestAddress::Remote(RemoteAddress::parse("nak://example.org/other").unwrap());
+    let failed = View::from_failed_load(other, LoadError::Protocol("refused".to_owned()));
+    view.replace(failed, HistoryWrite::Push);
+    let request = LoadRequest {
+        remote: app,
+        write: HistoryWrite::Leave,
+        keeps_same_app: false,
+    };
+    assert!(view.start_load(request, &net, &mut pins));
+    view.finish_load(Ok(build_fetched_body(publisher, "app")), &mut pins);
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let saved_page = ScrollOffset {
+        id: ANCHORED_PAGE,
+        offset: [0, 300],
+    };
+    let target = view.input.scrolls.target();
+    assert!(
+        matches!(target, Some(ScrollTarget::Offsets(saved)) if saved.offsets.contains(&saved_page)),
+        "{target:?}"
+    );
+}
+
+// Catches a Tab after a scroll since the last solve that leaves a button above the View out of sight, or that moves the page
+// under a button already on screen
+#[test]
+fn the_focus_judges_sight_at_the_scroll_on_screen() {
+    let mut view = View::from_page(HostPage::Home);
+    capture_host_frame(&mut view.solver, |ui| {
+        ui.container(Style::new().col().scroll_y(), |ui| {
+            ui.element(Style::new().w(100).h(200));
+            ui.container(Style::new().w(100).h(40), |ui| {
+                ui.button(FOCUS_NEAR, "Near", Variant::Primary);
+            });
+            ui.element(Style::new().w(100).h(360));
+            ui.container(Style::new().w(100).h(40), |ui| {
+                ui.button(FOCUS_FAR, "Far", Variant::Primary);
+            });
+            ui.element(Style::new().w(100).h(2000));
+        });
+    });
+    view.has_unsolved_frame = true;
+    solve_list_view(&mut view, ClipRect::from_viewport(0, 0, 800, 600));
+    assert!(view.scroll_root_by(-500));
+    view.show_keyboard_focus(FOCUS_FAR);
+    assert_eq!(view.read_root_scroll(), 500);
+    view.show_keyboard_focus(FOCUS_NEAR);
+    assert_eq!(view.read_root_scroll(), 200);
+}
+
+// Catches a Back onto an entry of the same path that glides because the entry did not save offsets
+#[test]
+fn a_back_onto_an_entry_of_the_same_path_without_offsets_jumps() {
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    move_routed_guest(&mut view, "/doc#sec", HistoryWrite::Push);
+    move_routed_guest(&mut view, "/doc?x=1", HistoryWrite::Push);
+    let told = dispatch_routed_job(&mut view);
+    adopt_routed_job(&mut view, told);
+    move_routed_guest(&mut view, "/doc#sec", HistoryWrite::Step(-1));
+    let told = dispatch_routed_job(&mut view);
+    adopt_routed_job(&mut view, told);
+    assert_eq!(
+        view.input.scrolls.target(),
+        Some(&ScrollTarget::from_fragment("sec"))
+    );
+    assert!(!view.input.scrolls.allows_target_glide());
+}
+
+// Catches a failure page that saves an empty set of offsets, which a later Forward takes over the fragment of its entry
+#[test]
+fn a_forward_onto_an_entry_left_from_a_failure_page_lands_at_its_fragment() {
+    let mut pins = build_memory_pins();
+    let net = build_idle_client();
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    let mut view = open_routed_guest();
+    let gallery = RemoteAddress::parse("nak://example.org/doom/b#gallery").unwrap();
+    let failed = View::from_failed_load(
+        GuestAddress::Remote(gallery.clone()),
+        LoadError::Protocol("refused".to_owned()),
+    );
+    view.replace(failed, HistoryWrite::Push);
+    let back = LoadRequest {
+        remote: RemoteAddress::parse(ROUTED_ADDRESS).unwrap(),
+        write: HistoryWrite::Step(-1),
+        keeps_same_app: false,
+    };
+    assert!(view.start_load(back, &net, &mut pins));
+    view.finish_load(Ok(build_fetched_body(publisher, "doom")), &mut pins);
+    let forward = LoadRequest {
+        remote: gallery,
+        write: HistoryWrite::Step(1),
+        keeps_same_app: false,
+    };
+    view.start_load(forward, &net, &mut pins);
+    assert!(view.finish_load(Ok(build_fetched_body(publisher, "doom")), &mut pins));
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    assert_eq!(
+        view.input.scrolls.target(),
+        Some(&ScrollTarget::from_fragment("gallery"))
+    );
+}
+
+// Catches a save after a job whose Pass 0 failed and cleared the solver, which loses the list stuck to its bottom
+#[test]
+fn a_save_after_a_failed_frame_keeps_the_containers_stuck_to_their_bottom() {
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.clear_scroll_target();
+    let list = Style::new().scroll_y().stick_to_bottom();
+    write_anchored_page(&mut view, 0, &[40; 20], list);
+    solve_list_view(&mut view, ClipRect::from_viewport(0, 0, 800, 600));
+    let mut failed = dispatch_routed_job(&mut view);
+    failed.run();
+    failed.pass0 = Err(LayoutError::TextScratchOverflow);
+    view.adopt_render(failed, None, &mut FrameTimings::default());
+    view.state = ViewState::Running { hot_frames: 0 };
+    move_routed_guest(&mut view, "/next", HistoryWrite::Push);
+    let saved = view.history().peek(-1).unwrap().scroll.clone().unwrap();
+    assert!(saved.stuck_ids.contains(&SCROLLED_LIST), "{saved:?}");
 }
 
 // Catches a hidden frame, built apart from the frames on screen, that leaves the route out of its input region
@@ -2855,7 +3229,7 @@ fn solve_and_compare(
     let cached_nodes = collect_solved_nodes(&view.solver);
     let mut full_staging = vec![0u8; SOLVE_STAGING_BYTES];
     let mut full = vec![GpuPrimitive::default(); capacity];
-    let reference = view.run_solver(key, pointer, fonts, &mut full);
+    let reference = view.run_solver(key, pointer, fonts, &mut full).solved;
     let full_dropped = view.place_images(&mut build_image_table(), &mut full_staging, &mut full);
     assert_eq!(solved, reference);
     assert_eq!(dropped, full_dropped);
@@ -3225,4 +3599,21 @@ fn read_job_route(job: &RenderJob) -> &[u8] {
     let input_base = job.instance.calculate_arena_end() - job.input.len() as u32;
     let start = (job.context.route_offset - input_base) as usize;
     &job.input[start..start + job.context.route_len as usize]
+}
+
+fn dispatch_routed_job(view: &mut View) -> RenderJob {
+    let settings = SettingsState::default();
+    let mut timings = FrameTimings::default();
+    view.dispatch_render(FrameContext::default(), false, &settings, &mut timings)
+        .expect("a guest View that holds its instance hands out a job")
+}
+
+fn adopt_routed_job(view: &mut View, mut job: RenderJob) {
+    job.run();
+    view.adopt_render(job, None, &mut FrameTimings::default());
+}
+
+fn move_routed_guest(view: &mut View, route: &str, write: HistoryWrite) {
+    let remote = RemoteAddress::parse(&format!("nak://example.org/doom{route}")).unwrap();
+    view.change_route(GuestAddress::Remote(remote), write);
 }

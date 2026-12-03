@@ -52,9 +52,9 @@
 //!
 //! # Ids and input
 //!
-//! Interactive elements use ids created with `id`, `item_id`, or `child_id`. An id of `0`
-//! delegates hover and presses to the nearest identified ancestor, while `DISABLED_ID` disables
-//! the element and blocks both hover and presses.
+//! Controls and `#name` or `#name-42` fragment targets use ids created with `id`, `item_id`, or
+//! `child_id`. An id of `0` delegates hover and presses to the nearest identified ancestor, while
+//! `DISABLED_ID` disables the element and blocks both hover and presses.
 //! At the top of `render`, read what happened since the previous frame from `nak_sdk::Frame`
 //! (`clicked_id`, `pressed_id`, `submitted_id`, `focused_id`, `dismissed`, `events`, `find_watch`),
 //! update `App` state, and emit the tree into `Ui`.
@@ -125,6 +125,7 @@ use nak_abi::wire::MAX_ROUTE_LEN;
 use nak_abi::{icon, key};
 
 pub use color::{__oklch_to_rgba, hex, rgb, rgba};
+pub use nak_abi::id::{ID_PLAIN_MASK, child_id};
 
 /// The font size of `Ui::badge`, in pixels.
 pub const BADGE_FONT_SIZE: u16 = 14;
@@ -141,8 +142,6 @@ pub const CHECKBOX_SIZE: u16 = 16;
 pub const DISABLED_ALPHA: u8 = 0x60;
 /// The font size of the icon of `Ui::icon_button` and `Ui::banner`, in pixels.
 pub const ICON_FONT_SIZE: u16 = 18;
-/// The bits an `id` or a `child_id` can hold. Bit 63 is 1 in every `item_id` and in no other id, so the two kinds never meet.
-pub const ID_PLAIN_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
 /// The records an `ExtIndex` holds in one frame, half of its slots, so a search reaches an empty slot within a few
 /// steps. A record written after them is written again for each element that uses it.
 pub const MAX_EXT_INDEX_RECORDS: usize = 512;
@@ -167,8 +166,6 @@ pub const TOGGLE_HEIGHT: u16 = 22;
 pub const TOGGLE_WIDTH: u16 = 40;
 /// The most decimal digits of a `u32`, the room a sink needs for a number.
 pub const U32_DIGITS: usize = 10;
-const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
 const FNV32_OFFSET_BASIS: u32 = 0x811c_9dc5;
 const FNV32_PRIME: u32 = 0x0100_0193;
 const EXT_INDEX_SLOTS: usize = 2 * MAX_EXT_INDEX_RECORDS;
@@ -178,7 +175,6 @@ const EXT_INDEX_IDX_MASK: u32 = (1 << EXT_INDEX_IDX_BITS) - 1;
 const EXT_INDEX_LAST_FRAME: u32 = u32::MAX >> EXT_INDEX_IDX_BITS;
 const EXT_UNIQUE_RECORD: u32 = EXT_OFFSET | EXT_VIRTUAL_LIST | EXT_MORE;
 const _: () = assert!(EXT_INDEX_SLOTS.is_power_of_two() && MAX_EXT_WORDS <= EXT_INDEX_IDX_MASK);
-const ITEM_TAG_BIT: u32 = 1 << 31;
 const UNBOUNDED_END: u32 = 1 << 16;
 const BADGE_HEIGHT: u16 = 24;
 const CHECKBOX_RADIUS: u16 = 4;
@@ -3710,36 +3706,28 @@ pub enum Tone {
 
 /// FNV-1a 64 of `name` within `ID_PLAIN_MASK`, with 0 mapped to 1 because the Host hit tests only elements whose id is not 0.
 /// Ids are global within a frame. Two elements with the same id share the click, `is_hovered` and the pressed state, and the
-/// Host paints a declared hover on the one under the pointer.
+/// Host paints a declared hover on the one under the pointer. A route whose fragment is `#name` scrolls to the first shown
+/// element with `id(name)`. Put a section id on a clickable card itself. A child with an id takes clicks over its box.
 pub const fn id(name: &str) -> u64 {
-    replace_zero(hash_fnv1a_64(FNV64_OFFSET_BASIS, name.as_bytes()) & ID_PLAIN_MASK)
+    nak_abi::id::id(name.as_bytes())
 }
 
 /// The id of item `idx` of the list `name`, with the tag of `name` in the upper 32 bits and `idx` in the lower 32 bits.
 /// The tag is the XOR of the two halves of FNV-1a 64 of `name` with bit 31 set, and `0xFFFF_FFFF` becomes `0xFFFF_FFFE`
 /// so that no item is `DISABLED_ID`. Two names with the same tag share their ids, about one pair in two billion.
 /// Ids are global within a frame. Two elements with the same id share the click, `is_hovered` and the pressed state, and the
-/// Host paints a declared hover on the one under the pointer.
+/// Host paints a declared hover on the one under the pointer. A route whose fragment is `#name-42` scrolls to the first
+/// shown element with `item_id(name, 42)`.
 #[inline]
 pub const fn item_id(name: &str, idx: u32) -> u64 {
-    ((calculate_item_tag(name) as u64) << 32) | idx as u64
+    nak_abi::id::item_id(name.as_bytes(), idx)
 }
 
 /// The `idx` of `item_id(name, idx)` when `id` is that id, and `None` for any other id, 0 and `DISABLED_ID` included. It reads
 /// the item of a `clicked_id` and the row of the `anchor_id` a virtual list keeps in place.
 #[inline]
 pub const fn item_index(id: u64, name: &str) -> Option<u32> {
-    if (id >> 32) as u32 == calculate_item_tag(name) {
-        Some(id as u32)
-    } else {
-        None
-    }
-}
-
-/// The id of the part `part_id` inside the element `parent_id`, for a component that gives each of its parts an id, within
-/// `ID_PLAIN_MASK` and with 0 mapped to 1 like `id`.
-pub const fn child_id(parent_id: u64, part_id: u64) -> u64 {
-    replace_zero(hash_fnv1a_64(parent_id, &part_id.to_le_bytes()) & ID_PLAIN_MASK)
+    nak_abi::id::item_index(id, name.as_bytes())
 }
 
 /// Returns the top-layer listbox id for `Ui::select(select_id, ...)` (reported in `EVENT_DISMISSED` on close).
@@ -4268,27 +4256,6 @@ const fn pick_disabled_toggle_colors(theme: &Theme, on: bool) -> [u32; 3] {
     ]
 }
 
-const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {
-    let mut i = 0;
-    while i < bytes.len() {
-        hash ^= bytes[i] as u64;
-        hash = hash.wrapping_mul(FNV64_PRIME);
-        i += 1;
-    }
-    hash
-}
-
-const fn calculate_item_tag(name: &str) -> u32 {
-    let hash = hash_fnv1a_64(FNV64_OFFSET_BASIS, name.as_bytes());
-    let tag = ((hash >> 32) as u32 ^ hash as u32) & !ITEM_TAG_BIT;
-    let tag = if tag == !ITEM_TAG_BIT { tag - 1 } else { tag };
-    tag | ITEM_TAG_BIT
-}
-
-const fn replace_zero(hash: u64) -> u64 {
-    if hash == 0 { 1 } else { hash }
-}
-
 // The earlier of two times a frame asked for, with 0 for no time
 const fn keep_earliest(kept_us: u64, asked_us: u64) -> u64 {
     if asked_us != 0 && (kept_us == 0 || asked_us < kept_us) {
@@ -4327,9 +4294,6 @@ const fn is_top_layer(flags: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const LIST: &str = "col_0";
-    const OTHER_LIST: &str = "col_1";
 
     struct NullSink;
 
@@ -4624,30 +4588,6 @@ mod tests {
         ui.element(Style::new());
         ui.element(Style::new().hover(Paint::new().bg(1)));
         assert_eq!((ui.has_overflowed(), ui.element_count()), (false, 2));
-    }
-
-    // Catches an item_index that reads an index out of an item of another list, a plain id, 0 or DISABLED_ID
-    #[test]
-    fn item_index_reads_back_only_the_index_of_an_item_of_its_list() {
-        for idx in [0, 1, u32::MAX] {
-            assert_eq!(item_index(item_id(LIST, idx), LIST), Some(idx));
-            assert_eq!(item_index(item_id(OTHER_LIST, idx), LIST), None);
-        }
-        let others = [0, DISABLED_ID, id(LIST), child_id(item_id(LIST, 0), 1)];
-        for other in others {
-            assert_eq!(item_index(other, LIST), None);
-        }
-    }
-
-    // Catches an id or a child_id that keeps bit 63 of its hash, which lets a plain id be equal to an item_id
-    #[test]
-    fn plain_ids_keep_bit_63_clear_and_stay_nonzero() {
-        let parent = id(LIST);
-        for part in 0..16 {
-            for plain in [parent, child_id(parent, part)] {
-                assert!(plain & !ID_PLAIN_MASK == 0 && plain != 0);
-            }
-        }
     }
 
     // Catches a range of a virtual list that leaves `0..total`, heights around it that make the list grow or shrink as its

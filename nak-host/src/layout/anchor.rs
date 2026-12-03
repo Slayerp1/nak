@@ -1,5 +1,6 @@
+use super::scroll_target::is_target_moved;
 use super::{FocusedField, HOST_HIDDEN, LayoutSolver, PlaceKey, ScrollContainer, clamp_to_i32};
-use crate::scroll::{ScrollStates, VERTICAL};
+use crate::scroll::{ScrollStates, TargetOutcome, VERTICAL};
 use nak_abi::element::{DISABLED_ID, LAYOUT_SCROLL_Y, PLACEMENT_MASK, UiElement};
 
 /// The element a scroll container keeps in place on y when its content changes above it, chosen as CSS Scroll Anchoring
@@ -13,8 +14,8 @@ pub struct Anchor {
 }
 
 impl LayoutSolver {
-    // @PERF Stays cold and out of line, so the place of a frame with no scroll container pays one test of the length of the
-    // list. A place keeps the anchor of a container that has not scrolled since it was chosen, so a scroll of the page
+    // @PERF Stays cold and out of line, so the place of a frame without a scroll container or a scroll target pays two tests.
+    // A place keeps the anchor of a container that has not scrolled since it was chosen, so a scroll of the page
     // around a long list cut by the window walks none of its rows
     // @INVARIANT A solve that measured moves the scroll of each container by how far its anchor moved inside the content,
     // from the scroll the anchor was chosen at, and one second place settles nested containers too, since an outer scroll
@@ -28,25 +29,36 @@ impl LayoutSolver {
         has_measured: bool,
         placed: PlaceKey,
         focused_field: Option<FocusedField>,
-    ) {
+    ) -> Option<TargetOutcome> {
         if has_measured && self.correct_scroll_offsets(scrolls) {
-            if self.frame.aligns_baselines {
-                self.place_elements::<true>(placed);
-            } else {
-                self.place_elements::<false>(placed);
-            }
+            self.place_again(placed);
         }
+        let outcome = self.apply_scroll_target(scrolls, placed);
+        let moves = outcome
+            .as_ref()
+            .map_or(&[][..], |outcome| &outcome.moves[..]);
         let field_index = focused_field.and_then(|focus| self.find_field_index(focus.id));
         for at in 0..self.frame.scroll_containers.len() {
             let record = self.frame.scroll_containers[at];
             let anchor = if record.offset[VERTICAL] <= 0 {
                 Anchor::default()
-            } else if let Some(index) = self.find_kept_anchor(&record, scrolls) {
+            } else if !is_target_moved(moves, record.id)
+                && let Some(index) = self.find_kept_anchor(&record, scrolls)
+            {
                 self.build_anchor(&record, index)
             } else {
                 self.choose_anchor(&record, field_index)
             };
             self.frame.scroll_anchors[at] = anchor;
+        }
+        outcome
+    }
+
+    pub(super) fn place_again(&mut self, placed: PlaceKey) {
+        if self.frame.aligns_baselines {
+            self.place_elements::<true>(placed);
+        } else {
+            self.place_elements::<false>(placed);
         }
     }
 

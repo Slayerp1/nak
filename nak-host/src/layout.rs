@@ -21,7 +21,7 @@ use crate::scale::{
     calculate_cq_length, calculate_cq_progress, resolve_scale_permille, scale_element,
     to_device_font_size, to_device_px, to_device_size, to_logical_offset, to_logical_size,
 };
-use crate::scroll::{HORIZONTAL, SCROLL_BITS, ScrollStates, Scrollbar, VERTICAL};
+use crate::scroll::{HORIZONTAL, SCROLL_BITS, ScrollStates, Scrollbar, TargetOutcome, VERTICAL};
 pub use anchor::Anchor;
 use anchor::find_subtree_end;
 use bytemuck::{Pod, Zeroable};
@@ -71,6 +71,7 @@ use top_layer::{TopLayer, lies_in};
 
 mod anchor;
 mod scroll;
+mod scroll_target;
 mod sticky;
 mod top_layer;
 
@@ -700,6 +701,16 @@ pub struct LayoutSolveResult {
     pub is_hot_pressable   : bool,
     pub emitted_primitives : usize,
     pub dropped_primitives : usize,
+}
+
+/// A solve with what the scroll target of `ScrollStates` did in it.
+#[derive(Debug, Default)]
+pub struct TargetSolve {
+    pub solved: LayoutSolveResult,
+    /// The destinations the target moved its containers to and what of the target waits, for
+    /// `ScrollStates::keep_target_outcome`. `None` when the solve did not place the frame, the scroll states did not carry a
+    /// target, or a fragment did not find its element.
+    pub target: Option<Box<TargetOutcome>>,
 }
 
 /// An encoded picture the last solve did not draw whose box meets the grown clip of its parent, with the size it draws at
@@ -1992,6 +2003,33 @@ impl LayoutSolver {
         fonts: &mut Fonts<impl FontMetrics, impl GlyphBitmaps>,
         out_primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
+        self.solve_with_target(
+            view_rect,
+            scrolls,
+            mouse_x,
+            mouse_y,
+            pressed_id,
+            selection,
+            focused_field,
+            fonts,
+            out_primitives,
+        )
+        .solved
+    }
+
+    /// Runs `solve` and hands back what the scroll target of `scrolls` did in it.
+    pub fn solve_with_target(
+        &mut self,
+        view_rect: ClipRect,
+        scrolls: &ScrollStates,
+        mouse_x: i32,
+        mouse_y: i32,
+        pressed_id: u64,
+        selection: Option<TextSelection>,
+        focused_field: Option<FocusedField>,
+        fonts: &mut Fonts<impl FontMetrics, impl GlyphBitmaps>,
+        out_primitives: &mut [GpuPrimitive],
+    ) -> TargetSolve {
         let n = self.frame.elements.len();
         self.solved_field = None;
         self.field_lines.clear();
@@ -2004,7 +2042,7 @@ impl LayoutSolver {
         (self.encoded_draws).resize(self.frame.encoded_pictures.len(), [0; 2]);
         let preedit = mem::take(&mut self.preedit);
         if n == 0 {
-            return LayoutSolveResult::default();
+            return TargetSolve::default();
         }
         let scale_permille = self.scale_permille();
         if self.frame.scale_permille() != scale_permille {
@@ -2083,6 +2121,7 @@ impl LayoutSolver {
             scroll_epoch: scrolls.epoch(),
             shown_anchor: self.shown_anchor,
         };
+        let mut applied = None;
         if self.place_key != Some(place_key) {
             if !self.frame.scroll_containers.is_empty() {
                 self.take_scroll_offsets(scrolls);
@@ -2092,8 +2131,9 @@ impl LayoutSolver {
             } else {
                 self.place_elements::<false>(place_key);
             }
-            if !self.frame.scroll_containers.is_empty() {
-                self.anchor_scroll_containers(scrolls, has_measured, place_key, focused_field);
+            if !self.frame.scroll_containers.is_empty() || scrolls.target().is_some() {
+                applied =
+                    self.anchor_scroll_containers(scrolls, has_measured, place_key, focused_field);
             }
             self.place_key = Some(place_key);
         }
@@ -2131,11 +2171,15 @@ impl LayoutSolver {
         if !self.frame.encoded_pictures.is_empty() && !out_primitives.is_empty() {
             self.find_margin_pictures(view_rect);
         }
-        LayoutSolveResult {
+        let solved = LayoutSolveResult {
             hot_id,
             hot_index: hot_index.map(|index| index as u32),
             is_hot_pressable: self.is_hot_pressable,
             ..emitted
+        };
+        TargetSolve {
+            solved,
+            target: applied.map(Box::new),
         }
     }
 

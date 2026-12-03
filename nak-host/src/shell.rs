@@ -617,12 +617,18 @@ impl Shell {
         }
     }
 
+    // @INVARIANT A glide that the scroll of a navigation started inside any solve, a hit test or a second solve after a
+    // hover render included, starts a stopped clock at the time of that solve, so this step moves it by the time since then
     pub fn step_scroll_glides(&mut self, now: Instant) {
+        let target_start = (self.get_tab_mut().views.iter_mut())
+            .filter_map(|view| view.input.scrolls.take_target_glide_start())
+            .min();
         if !self.has_active_glide() {
             self.glided_at = None;
             return;
         }
-        let elapsed = self.glided_at.map_or(Duration::ZERO, |previous| {
+        let started = self.glided_at.or(target_start);
+        let elapsed = started.map_or(Duration::ZERO, |previous| {
             now.duration_since(previous).min(MAX_AUTO_SCROLL_STEP)
         });
         for view in &mut self.get_tab_mut().views {
@@ -934,7 +940,17 @@ impl Shell {
         window_w: u32,
         window_h: u32,
     ) -> bool {
-        if let Some(index) = self.get_capture().map(|capture| capture.view_index) {
+        let capture_index = self.get_capture().map(|capture| capture.view_index);
+        let pressed_index =
+            capture_index.or_else(|| self.find_input_view(self.find_shell_hot_id()));
+        let clears = matches!(
+            button,
+            MouseButton::Left | MouseButton::Middle | MouseButton::Right
+        );
+        if let Some(index) = pressed_index.filter(|_| is_pressed && clears) {
+            self.get_view_mut(index).clear_scroll_target();
+        }
+        if let Some(index) = capture_index {
             return self.send_pointer_button(index, button, is_pressed);
         }
         let tips_hid = is_pressed && self.silence_tooltips();
@@ -1044,8 +1060,11 @@ impl Shell {
 
     pub fn apply_key_press(&mut self, event: &KeyEvent, window_w: u32, window_h: u32) -> bool {
         let text = event.text.as_deref();
-        if matches!(self.mode, Mode::Captured(_)) && event.logical_key != Key::Named(NamedKey::F12)
+        if let Mode::Captured(capture) = &self.mode
+            && event.logical_key != Key::Named(NamedKey::F12)
         {
+            let index = capture.view_index;
+            self.clear_target_on_key(index, &event.logical_key);
             return self.apply_captured_key(
                 event.physical_key,
                 &event.logical_key,
@@ -1275,6 +1294,17 @@ impl Shell {
             .is_some()
     }
 
+    // @INVARIANT A key that View `index` takes drops the scroll a navigation asked for before the key acts, so an Enter that
+    // follows a link aims the new route. A bare modifier, a key of the address bar and an Escape that closes a popover of the
+    // window keep it, and `route_key_press` leaves the shortcuts of the window out
+    fn clear_target_on_key(&mut self, index: usize, logical_key: &Key) {
+        let closes_popover =
+            *logical_key == Key::Named(NamedKey::Escape) && self.open_popover.is_some();
+        if !is_modifier_key(logical_key) && self.get_address_edit().is_none() && !closes_popover {
+            self.get_view_mut(index).clear_scroll_target();
+        }
+    }
+
     fn route_key_press(&mut self, event: &KeyEvent, window_w: u32, window_h: u32) -> bool {
         let text = event.text.as_deref();
         let is_shortcut = self.modifiers.control_key() && !self.modifiers.alt_key();
@@ -1294,6 +1324,11 @@ impl Shell {
             self.input.pending_shell_change |= moved;
             return moved;
         }
+        let shortcut_id = self.find_shortcut_id(event, is_shortcut);
+        let index = self.get_tab().active_view;
+        if shortcut_id.is_none() {
+            self.clear_target_on_key(index, &event.logical_key);
+        }
         // @INVARIANT Enter and Ctrl+Enter on a focused link of the Host follow it ahead of the shortcuts, since Ctrl+Enter
         // reads as one
         let is_enter = event.logical_key == Key::Named(NamedKey::Enter);
@@ -1305,7 +1340,6 @@ impl Shell {
         {
             return true;
         }
-        let shortcut_id = self.find_shortcut_id(event, is_shortcut);
         let changes_shell = if event.repeat {
             false
         } else if let Some(id) = shortcut_id {
@@ -1400,10 +1434,7 @@ impl Shell {
             delta
         };
         let pointer_bar = self.find_pointer_bar(shell_hot_id);
-        let Some(index) = self
-            .find_pointer_view(shell_hot_id)
-            .or_else(|| pointer_bar.and_then(|_| self.find_view_under_pointer()))
-        else {
+        let Some(index) = self.find_input_view(shell_hot_id) else {
             return false;
         };
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
@@ -1416,6 +1447,7 @@ impl Shell {
         if parts[axis] == 0.0 {
             return false;
         }
+        self.get_view_mut(index).clear_scroll_target();
         let view = self.get_view(index);
         // @INVARIANT A target keeps the wheel for `WHEEL_LATCH` after its last event while it stays around the element under
         // the pointer, and takes both axes of every event it holds, so the end of an inner list never moves the page in the
@@ -2293,9 +2325,8 @@ impl Shell {
         let axes = [HORIZONTAL, VERTICAL].map(|axis| {
             let pulls: Vec<AxisVelocity> = (ids.iter())
                 .filter_map(|&id| {
-                    let index = (solver.scroll_containers().iter())
-                        .find(|record| record.id == id)?
-                        .index as usize;
+                    let at = solver.find_scroll_record_by_id(id)?;
+                    let index = solver.scroll_containers()[at].index as usize;
                     let [min, max] = solver.get_node_clip(index).span(axis);
                     let past_end = (pointer[axis] - (max - belt)).max(0);
                     let before_start = (min + belt - pointer[axis]).max(0);
@@ -2444,10 +2475,12 @@ impl Shell {
         };
         let dragged_bar = self.find_dragged_bar(index);
         let chrome_scale_permille = self.scale_permille();
+        let is_smooth = self.settings.values.scroll.is_smooth;
         let (view, fonts) = self.get_view_with_fonts(index);
         view.input.scrolls.dragged_bar = dragged_bar;
         view.input.scrolls.hovers_bars = hovers_bars;
         view.input.scrolls.chrome_scale_permille = chrome_scale_permille;
+        view.input.scrolls.is_smooth = is_smooth;
         let [mouse_x, mouse_y] = [mouse_x, mouse_y].map(i32::from);
         view.solve(view_rect, mouse_x, mouse_y, fonts, primitives)
     }
@@ -3270,6 +3303,14 @@ impl Shell {
             Navigation::Open(address) if address == view.to_entry().address => {
                 return self.reload_view(index, window_w, window_h);
             }
+            Navigation::Open(ViewAddress::Guest(GuestAddress::Remote(remote)))
+                if (view.find_running_guest().and_then(Guest::remote))
+                    .is_some_and(|running| running.is_same_document(&remote)) =>
+            {
+                self.get_tab_mut().open_error = None;
+                let address = GuestAddress::Remote(remote);
+                return self.change_view_route(index, address, HistoryWrite::Push);
+            }
             Navigation::Open(address) => (address, HistoryWrite::Push, false),
             Navigation::Follow(address) => {
                 return self.follow_link(index, address, window_w, window_h);
@@ -3338,9 +3379,6 @@ impl Shell {
             return self.load_address(index, address, HistoryWrite::Push, true, window_w, window_h);
         };
         self.change_view_route(index, address, write);
-        if write == HistoryWrite::Replace {
-            self.get_view_mut(index).scroll_root_to_start();
-        }
     }
 
     fn find_link_press(&self, index: usize, button: MouseButton) -> Option<LinkPress> {
@@ -4624,6 +4662,12 @@ impl Shell {
             view.input.scrolls.active_bar.is_some()
         };
         (!is_on_bar).then_some(index)
+    }
+
+    fn find_input_view(&self, shell_hot_id: u64) -> Option<usize> {
+        let pointer_bar = self.find_pointer_bar(shell_hot_id);
+        (self.find_pointer_view(shell_hot_id))
+            .or_else(|| pointer_bar.and_then(|_| self.find_view_under_pointer()))
     }
 
     fn find_view_under_pointer(&self) -> Option<usize> {

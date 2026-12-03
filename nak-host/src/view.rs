@@ -22,7 +22,7 @@ use crate::input_region::{
 };
 use crate::layout::{
     CapturedFrame, CaretTarget, ClipRect, FocusedField, LayoutError, LayoutSolveResult,
-    LayoutSolver, TextSelection, TipTrigger, capture_hidden_output,
+    LayoutSolver, ScrollContainer, TargetSolve, TextSelection, TipTrigger, capture_hidden_output,
 };
 use crate::net::{
     FetchedBody, LoadError, LoadTimings, NetClient, RemoteAddress, RemoteLoad, is_nak_address,
@@ -34,7 +34,8 @@ use crate::renderer::{ImageKey, ImageSource, ImageTable};
 use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
 use crate::scale::resolve_scale_permille;
 use crate::scroll::{
-    HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, ScrollStates, ScrollThumb, Scrollbar, VERTICAL,
+    HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, SavedScroll, ScrollStates, ScrollTarget,
+    ScrollThumb, Scrollbar, VERTICAL, calculate_glide_start,
 };
 use crate::settings::SettingsState;
 use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};
@@ -48,6 +49,7 @@ use nak_abi::frame::{
     FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, TextSplice, WatchEntry,
 };
 use nak_abi::nak_file::{MAX_IMAGE_SIZE, NAK_FILE_SUFFIX, NakHeader};
+use nak_abi::route::split_route;
 use nak_ui::{TextSpliceInput, Tone};
 
 pub mod history;
@@ -56,7 +58,6 @@ pub(crate) mod image_decodes;
 pub const SLOW_REDRAW_JOBS: u8 = 32;
 const HOT_FRAMES_BEFORE_THROTTLE: u32 = 3;
 const PAGE_STEP_EIGHTHS: i32 = 7;
-const GLIDE_JUMP_PANES: i32 = 2;
 const KEPT_SOLVE_IDLE_FRAMES: u32 = 2;
 const COPY_IDLE_FRAMES: u32 = 3;
 const BACK_UNDER_DEADLINE_RATIO: f64 = 0.75;
@@ -257,6 +258,7 @@ pub struct View {
     route_changes       : u32,
     told_route_changes  : u32,
     console             : ConsoleLog,
+    pending_scroll      : Option<PendingScroll>,
 }
 
 impl View {
@@ -1285,6 +1287,7 @@ impl View {
         self.solve_cache.forget();
         let mut ui = self.solver.begin_host_frame(0);
         page.build(&mut ui, settings);
+        self.arm_pending_scroll();
         self.sync_keyboard_focus(false);
     }
 
@@ -1335,6 +1338,7 @@ impl View {
         self.has_unsolved_frame = true;
         self.solve_cache.forget();
         self.mark_route_change_told(job.route_count);
+        let arms_scroll = job.result.is_ok() && job.pass0.is_ok();
         timings.guest_us = job.guest_us;
         timings.pass0_us = job.pass0_us;
         timings.guest_fuel = job.calculate_fuel();
@@ -1414,6 +1418,9 @@ impl View {
             images: job.images,
         };
         self.input_bytes = job.input;
+        if arms_scroll {
+            self.arm_pending_scroll();
+        }
         let dropped_field = self.sync_field_edit();
         self.sync_keyboard_focus(dropped_field);
     }
@@ -1500,13 +1507,14 @@ impl View {
             .count_idle_frames(key, out_primitives.len());
         let mut active_bar = key.active_bar;
         let is_copied = idle_frames >= COPY_IDLE_FRAMES;
+        let mut outcome = None;
         let solved = if is_copied {
             let cache = &mut self.solve_cache;
             out_primitives[..cache.primitives.len()].copy_from_slice(&cache.primitives);
             cache.idle_frames = COPY_IDLE_FRAMES;
             cache.result
         } else {
-            let solved = if idle_frames == KEPT_SOLVE_IDLE_FRAMES {
+            let TargetSolve { solved, target } = if idle_frames == KEPT_SOLVE_IDLE_FRAMES {
                 let mut kept = mem::take(&mut self.solve_cache.primitives);
                 // @INVARIANT The slice has one slot past the kept primitives where the slot of the frame has room for it. Past
                 // a full slice the solver counts every glyph as dropped, a glyph clipped out at the edge of the View too,
@@ -1514,16 +1522,17 @@ impl View {
                 let kept_primitives = self.solve_cache.result.emitted_primitives;
                 let room = (kept_primitives + 1).min(out_primitives.len());
                 kept.resize(room, GpuPrimitive::default());
-                let solved = self.run_solver(key, pointer, fonts, &mut kept);
-                kept.truncate(solved.emitted_primitives);
+                let ran = self.run_solver(key, pointer, fonts, &mut kept);
+                kept.truncate(ran.solved.emitted_primitives);
                 out_primitives[..kept.len()].copy_from_slice(&kept);
                 self.solve_cache.primitives = kept;
-                solved
+                ran
             } else {
                 self.run_solver(key, pointer, fonts, out_primitives)
             };
             // @INVARIANT A solve into an empty slice emits and counts no primitive, so its result is never kept
             let is_kept = !out_primitives.is_empty() && !has_preedit;
+            outcome = target;
             self.solve_cache.record(key, solved, is_kept, idle_frames);
             let is_pressed = self.is_pressed(solved.hot_id);
             active_bar = self.solver.find_marked_bar();
@@ -1545,6 +1554,9 @@ impl View {
             |record| solver.calculate_max_scroll(record),
             prunes_scrolls,
         );
+        if let Some(outcome) = outcome {
+            self.input.scrolls.keep_target_outcome(&outcome);
+        }
         // A control or a field that this solve hid loses the focus, as an element does that turns `display: none` in a
         // browser, so a key or Enter does not reach what the page does not show. The key of the next solve carries the focus
         // ring and the field, so the dropped focus solves again
@@ -1576,7 +1588,7 @@ impl View {
     ) {
         let field = self.input.field_edit.as_ref();
         let focused_field = field.map(|field| field.edit.to_focused_field(field.id));
-        self.solver.solve(
+        let solved = self.solver.solve_with_target(
             view_rect,
             &self.input.scrolls,
             NO_POINTER.into(),
@@ -1587,6 +1599,9 @@ impl View {
             fonts,
             out_primitives,
         );
+        if solved.target.is_some() {
+            self.solver.forget_solve();
+        }
     }
 
     /// Places the raw pictures of the last solve and stages their pixels, and points each encoded picture at the GPU image
@@ -1782,16 +1797,8 @@ impl View {
     pub fn scroll_page_to(&mut self, bar: Scrollbar, target: i32, glides: bool) -> bool {
         let max = self.calculate_max_scroll(bar);
         let target = target.clamp(0, max);
-        let glide_px = if glides {
-            GLIDE_JUMP_PANES * self.calculate_box_length(bar)
-        } else {
-            0
-        };
         let offset = self.input.scrolls.find_offset(bar.id)[bar.axis];
-        let start = offset.clamp(
-            target.saturating_sub(glide_px),
-            target.saturating_add(glide_px),
-        );
+        let start = calculate_glide_start(offset, target, self.calculate_box_length(bar), glides);
         let has_jumped = self.input.scrolls.scroll_to(bar, start);
         let has_glide = self.glide_by(bar, start - target);
         if bar.axis == VERTICAL {
@@ -1955,11 +1962,13 @@ impl View {
 
     /// Moves the guest on screen to `address` without a load, a route of its app or of its local file, and writes the
     /// entry. The guest reads `FRAME_INPUT_ROUTE_CHANGED` in its next frame, and an address equal to the one on screen
-    /// sets it too, so the app can go back to its first state.
+    /// sets it too, so the app can go back to its first state. A replace without a fragment, a link to the address on screen,
+    /// scrolls to the top.
     pub fn change_route(&mut self, address: GuestAddress, write: HistoryWrite) {
         let ViewSource::Guest(guest) = &mut self.source else {
             return;
         };
+        let old_route = mem::take(&mut guest.route);
         guest.route = match &address {
             GuestAddress::File { route, .. } => route.clone(),
             GuestAddress::Remote(remote) => {
@@ -1967,16 +1976,45 @@ impl View {
             }
         };
         guest.address = address;
+        let parts = split_route(&guest.route);
+        let has_new_path = split_route(&old_route).path != parts.path;
+        let fragment_target = parts.fragment.map(ScrollTarget::from_fragment);
         self.route_changes = self.route_changes.wrapping_add(1);
         self.has_immediate_input = true;
+        let left = self.collect_saved_scroll();
         let entry = self.to_entry();
-        self.history.write(write, entry);
+        let entered = self.history.write(write, entry, left);
+        let target = match (entered, fragment_target) {
+            (Some(saved), _) => Some(ScrollTarget::Offsets(saved)),
+            (None, Some(target)) => Some(target),
+            (None, None) if write == HistoryWrite::Replace => Some(ScrollTarget::Top),
+            (None, None) => None,
+        };
+        let resets = has_new_path
+            || self
+                .pending_scroll
+                .as_ref()
+                .is_some_and(|pending| pending.resets);
+        self.input.scrolls.clear_target();
+        let allows_glide = !resets && matches!(write, HistoryWrite::Push | HistoryWrite::Replace);
+        self.pending_scroll = (resets || target.is_some()).then_some(PendingScroll {
+            resets,
+            allows_glide,
+            target,
+        });
     }
 
-    pub fn scroll_root_to_start(&mut self) {
-        for axis in [HORIZONTAL, VERTICAL] {
-            if let Some(bar) = self.find_root_bar(axis) {
-                self.input.scrolls.scroll_to(bar, 0);
+    /// Keeps the reset of a new path that waits for its frame. A failure or loading page keeps its offsets for the View its
+    /// load answers with.
+    pub fn clear_scroll_target(&mut self) {
+        if matches!(self.source, ViewSource::Address(_)) {
+            return;
+        }
+        self.input.scrolls.clear_target();
+        if let Some(pending) = &mut self.pending_scroll {
+            pending.target = None;
+            if !pending.resets {
+                self.pending_scroll = None;
             }
         }
     }
@@ -1985,12 +2023,32 @@ impl View {
     /// entry of `view` by `write`. The serial is the one of `view`, so the jobs and the images of this View retire.
     pub fn replace(&mut self, view: Self, write: HistoryWrite) {
         let scale_permille = self.scale_permille();
+        let left = self.collect_saved_scroll();
         let old = mem::replace(self, view);
         self.zoom_pct = old.zoom_pct;
         self.history = old.history;
         self.console = old.console;
         let entry = self.to_entry();
-        self.history.write(write, entry);
+        // A failure or loading View hands its offsets to the View its load answers with, so a Leave from a failure page
+        // brings the app back where it was
+        let carried = match (write, &old.source, old.pending_scroll) {
+            (
+                HistoryWrite::Replace,
+                ViewSource::Address(_),
+                Some(PendingScroll {
+                    target: Some(ScrollTarget::Offsets(saved)),
+                    ..
+                }),
+            ) => Some(saved),
+            _ => None,
+        };
+        if let Some(saved) = self.history.write(write, entry, left).or(carried) {
+            self.pending_scroll = Some(PendingScroll {
+                resets: false,
+                allows_glide: false,
+                target: Some(ScrollTarget::Offsets(saved)),
+            });
+        }
         self.set_scale(scale_permille);
     }
 
@@ -2139,6 +2197,7 @@ impl View {
             route_changes: 0,
             told_route_changes: 0,
             console: ConsoleLog::default(),
+            pending_scroll: None,
             source,
         }
     }
@@ -2150,7 +2209,7 @@ impl View {
             path: path.to_path_buf(),
             route: route.to_owned(),
         };
-        Ok(Self::new(
+        let mut view = Self::new(
             address,
             image,
             created.instance,
@@ -2158,7 +2217,9 @@ impl View {
             created.verify_us,
             None,
             KeyStatus::File,
-        ))
+        );
+        view.set_fragment_scroll();
+        Ok(view)
     }
 
     fn from_failed_load(address: GuestAddress, error: LoadError) -> Self {
@@ -2196,6 +2257,7 @@ impl View {
         if let ViewSource::Guest(guest) = &mut view.source {
             guest.route = route;
         }
+        view.set_fragment_scroll();
         if previous_pubkey != Some(pubkey) {
             view.bar_reveal = BarReveal::Pending;
         }
@@ -2294,6 +2356,62 @@ impl View {
         }
     }
 
+    fn set_fragment_scroll(&mut self) {
+        let Some(guest) = self.get_guest() else {
+            return;
+        };
+        let target = split_route(&guest.route)
+            .fragment
+            .map(ScrollTarget::from_fragment);
+        self.pending_scroll = target.map(|target| PendingScroll {
+            resets: true,
+            allows_glide: false,
+            target: Some(target),
+        });
+    }
+
+    // @INVARIANT The scroll of a navigation applies in the first frame that holds the route it changed to, so the frame before
+    // keeps its scroll and the new one draws scrolled with one solve
+    fn arm_pending_scroll(&mut self) {
+        if self.find_untold_route_change().is_some() {
+            return;
+        }
+        let Some(pending) = self.pending_scroll.take() else {
+            return;
+        };
+        if pending.resets {
+            self.input.scrolls.forget_offsets();
+        }
+        if let Some(target) = pending.target {
+            self.input.scrolls.arm_target(target, pending.allows_glide);
+        }
+    }
+
+    // The offsets the View leaves an entry with, with the saved pairs that still wait for their containers over them, so a
+    // fast Back and Forward keeps the offsets of the entry. While a reset waits, the offsets on screen belong to the page
+    // before, and a failure or loading page shows none, so only the waiting offsets count
+    fn collect_saved_scroll(&self) -> Option<SavedScroll> {
+        let is_address = matches!(self.source, ViewSource::Address(_));
+        let pending = self.pending_scroll.as_ref();
+        if is_address || pending.is_some_and(|pending| pending.resets) {
+            return match pending.and_then(|pending| pending.target.as_ref()) {
+                Some(ScrollTarget::Offsets(saved)) => Some(saved.clone()),
+                _ => None,
+            };
+        }
+        let mut saved = self.input.scrolls.collect_offsets(self.scale_permille());
+        let pending = self
+            .pending_scroll
+            .as_ref()
+            .and_then(|pending| pending.target.as_ref());
+        for waiting in [self.input.scrolls.target(), pending].into_iter().flatten() {
+            if let ScrollTarget::Offsets(waiting) = waiting {
+                saved.merge(waiting);
+            }
+        }
+        Some(saved)
+    }
+
     fn reload_file(&mut self, path: &Path, route: &str) -> bool {
         self.input = InputState::default();
         self.focus_ring_index = None;
@@ -2319,12 +2437,12 @@ impl View {
         [mouse_x, mouse_y]: [i32; 2],
         fonts: &mut HostFonts,
         out_primitives: &mut [GpuPrimitive],
-    ) -> LayoutSolveResult {
+    ) -> TargetSolve {
         if let Some(field) = &self.input.field_edit {
             self.solver.set_preedit(field.edit.get_preedit());
         }
         self.solver.set_shown_tip(key.shown_tip);
-        let mut solved = self.solver.solve(
+        let TargetSolve { mut solved, target } = self.solver.solve_with_target(
             key.view_rect,
             &self.input.scrolls,
             mouse_x,
@@ -2353,7 +2471,7 @@ impl View {
             self.has_unsent_watch =
                 (self.solver).build_watch_entries(&self.sent_watches, &mut self.watches);
         }
-        solved
+        TargetSolve { solved, target }
     }
 
     fn is_pressed(&self, hot_id: u64) -> bool {
@@ -2429,11 +2547,8 @@ impl View {
         self.input.focus_anchor_id = anchor;
     }
 
-    // Every scroll container around the element moves on each axis it scrolls, from the innermost out, as far as the element
-    // needs to come inside its box on that axis, and the element moves with each of them. The box leaves out what the sticky
-    // elements that can cover the element take of it once stuck, so the element lands clear of a stuck header, and the range
-    // stays inside the box with its start at most its end when they fill the box whole. A container it moves drops its
-    // glide, so the glide never carries the element out of sight again
+    // A container it moves drops its glide, so the glide does not carry the element out of sight again. The walk reads the
+    // offsets on screen, so a scroll made since the last solve counts
     fn scroll_focus_into_view(&mut self) {
         let Some(index) = self
             .focus_ring_index
@@ -2441,36 +2556,17 @@ impl View {
         else {
             return;
         };
-        let rect = self.solver.get_node_rect(index);
-        let spans = [[rect.x, rect.w], [rect.y, rect.h]];
-        let ids = self.collect_scroll_ids(index);
-        for axis in [HORIZONTAL, VERTICAL] {
-            let [mut start, length] = spans[axis];
-            for &id in &ids {
-                let bar = Scrollbar { id, axis };
-                let Some(container) = self.find_solved_scroll_index(id) else {
-                    continue;
-                };
-                let frame = self.solver.get_node_rect(container);
-                let [box_start, box_length] = [[frame.x, frame.w], [frame.y, frame.h]][axis];
-                let [start_cover, end_cover] =
-                    self.solver.calculate_sticky_cover(index, container, axis);
-                let start_cover = start_cover.min(box_length.max(0));
-                let range_start = box_start + start_cover;
-                let range_length = (box_length - start_cover - end_cover).max(0);
-                let past_end = start + length - (range_start + range_length);
-                let before = self.input.scrolls.find_offset(id)[axis];
-                let delta_px = if start < range_start {
-                    range_start - start
-                } else if past_end > 0 {
-                    -past_end.min(start - range_start)
-                } else {
-                    0
-                };
-                if delta_px != 0 {
-                    (self.input.scrolls).scroll_to(bar, before.saturating_sub(delta_px));
+        let scrolls = &self.input.scrolls;
+        let read_offset = |record: &ScrollContainer| scrolls.find_offset(record.id);
+        let pairs = self
+            .solver
+            .calculate_into_view_offsets(index, false, read_offset);
+        for pair in pairs {
+            for axis in [HORIZONTAL, VERTICAL] {
+                if pair.offset[axis] != self.input.scrolls.find_offset(pair.id)[axis] {
+                    let bar = Scrollbar { id: pair.id, axis };
+                    self.input.scrolls.scroll_to(bar, pair.offset[axis]);
                 }
-                start -= self.input.scrolls.find_offset(id)[axis] - before;
             }
         }
     }
@@ -2478,9 +2574,8 @@ impl View {
     // The index of the scroll container `id` in the last solve
     fn find_solved_scroll_index(&self, id: u64) -> Option<usize> {
         let solver = &self.solver;
-        (solver.scroll_containers().iter())
-            .find(|record| record.id == id)
-            .map(|record| record.index as usize)
+        (solver.find_scroll_record_by_id(id))
+            .map(|at| solver.scroll_containers()[at].index as usize)
             .filter(|&index| index < solver.count_solved_nodes())
     }
 
@@ -2530,7 +2625,7 @@ impl View {
     // The thumb of `bar` with its container scrolled to `offset`, in the band of the last solve
     fn calculate_scroll_thumb_at(&self, bar: Scrollbar, offset: i32) -> Option<ScrollThumb> {
         let solver = &self.solver;
-        let record = (solver.scroll_containers().iter()).find(|record| record.id == bar.id)?;
+        let record = &solver.scroll_containers()[solver.find_scroll_record_by_id(bar.id)?];
         let chrome_scale = self.input.scrolls.chrome_scale_permille;
         solver.calculate_record_thumb(record, bar.axis, offset, chrome_scale)
     }
@@ -2923,6 +3018,13 @@ struct PendingLoad {
     request: LoadRequest,
 }
 
+// It waits until the guest was told of every route change
+struct PendingScroll {
+    resets: bool,
+    allows_glide: bool,
+    target: Option<ScrollTarget>,
+}
+
 enum ViewSource {
     Guest(Guest),
     /// An address whose guest is loading or did not open.
@@ -2940,7 +3042,11 @@ impl ViewSource {
                 (guest.remote_load.as_ref()).map(|load| load.slug.clone()),
             ),
         };
-        HistoryEntry { address, slug }
+        HistoryEntry {
+            address,
+            slug,
+            scroll: None,
+        }
     }
 }
 

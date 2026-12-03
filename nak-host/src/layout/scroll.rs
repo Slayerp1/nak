@@ -49,6 +49,10 @@ impl LayoutSolver {
             .copied()
     }
 
+    pub fn find_scroll_record_by_id(&self, id: u64) -> Option<usize> {
+        (self.frame.scroll_containers.iter()).position(|record| record.id == id)
+    }
+
     /// The content height of the root in the last solve, as tall as its box when the root does not scroll vertically.
     pub fn calculate_root_content_h(&self) -> i32 {
         match self.find_root_scroll() {

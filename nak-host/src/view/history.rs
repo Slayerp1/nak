@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
+use std::mem;
+
 use crate::pages::{ABOUT_SCHEME, HostPage};
+use crate::scroll::SavedScroll;
 use crate::view::GuestAddress;
 
 pub const MAX_HISTORY: usize = 50;
@@ -26,11 +29,12 @@ impl ViewAddress {
 
 /// One address of the history. `slug` is the app the server answered with, kept for a loaded remote guest and copied by a
 /// navigation inside its document, and `None` for a Host page, a local file, a failure page and a load that has not
-/// answered.
+/// answered. `scroll` holds the offsets the View had when it left the entry, and `None` until it left.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub address: ViewAddress,
     pub slug: Option<String>,
+    pub scroll: Option<SavedScroll>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,7 +85,17 @@ impl History {
         self.peek(self.stepped.map_or(-1, |delta| -delta))
     }
 
-    pub fn write(&mut self, write: HistoryWrite, entry: HistoryEntry) {
+    /// Writes `entry` by `write`. A push and a step first save `left`, the offsets of the View that leaves the current
+    /// entry, into that entry. A step and a `Leave` that returns to an earlier entry give back the offsets that entry saved.
+    pub fn write(
+        &mut self,
+        write: HistoryWrite,
+        entry: HistoryEntry,
+        left: Option<SavedScroll>,
+    ) -> Option<SavedScroll> {
+        if matches!(write, HistoryWrite::Push | HistoryWrite::Step(_)) {
+            self.entries[self.index].scroll = left;
+        }
         let stepped = match write {
             HistoryWrite::Replace => self.stepped,
             _ => self.stepped.take(),
@@ -94,7 +108,7 @@ impl History {
                     self.entries.remove(0);
                 }
                 self.index = self.entries.len() - 1;
-                return;
+                return None;
             }
             HistoryWrite::Replace => {}
             HistoryWrite::Step(delta) => {
@@ -113,11 +127,17 @@ impl History {
                     self.entries.truncate(self.index);
                     self.index -= 1;
                 }
-                _ => return *self = Self::new(entry),
+                _ => {
+                    *self = Self::new(entry);
+                    return None;
+                }
             },
-            HistoryWrite::Clear => return *self = Self::new(entry),
+            HistoryWrite::Clear => {
+                *self = Self::new(entry);
+                return None;
+            }
         }
-        self.entries[self.index] = entry;
+        mem::replace(&mut self.entries[self.index], entry).scroll
     }
 }
 

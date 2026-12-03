@@ -246,6 +246,7 @@ const SHOWCASE_VIEW_W: u16 = 800;
 const SHOWCASE_VIEW_H: u16 = 300;
 const SHOWCASE_SCROLL_Y: i32 = 10_000;
 const SHOWCASE_BAR: u64 = nak_ui::id("bar");
+const SHOWCASE_GALLERY: u64 = nak_ui::id("gallery");
 const SHOWCASE_MAP: u64 = nak_ui::id("map");
 const SHOWCASE_MAP_HEADER: u64 = nak_ui::id("map_header");
 const SHOWCASE_MAP_CORNER: u64 = nak_ui::id("map_corner");
@@ -2276,6 +2277,45 @@ fn showcase_served_by_nakd_opens_the_tab_of_its_route_and_its_link_keeps_the_ins
     });
     let chosen_section = chosen_section.expect("the section bar marks one section chosen");
     assert_eq!(solver.get_element_text(chosen_section), "Gallery");
+    drop(server);
+}
+
+// Catches a served app whose fragment does not scroll its first frame, a section that lands under the sticky bar or below
+// it, and a first frame that needs a second solve to reach it
+#[test]
+fn showcase_served_by_nakd_at_a_fragment_draws_that_section_under_its_bar_in_its_first_frame() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).expect("pack showcase");
+    let dir = TempDir::create("pipeline-showcase-fragment");
+    fs::write(dir.path.join("showcase.nak"), &packed.image).expect("write showcase.nak");
+    let server = LocalServer::start(&dir.path, &TEST_KEY);
+    let (net, loads) = connect_client(Transports::TCP_ONLY);
+    let mut pins = build_memory_pins();
+    let link = server.format_link("/showcase#gallery", None);
+    let mut view = View::open_remote(RemoteAddress::parse(&link).unwrap(), &net, &mut pins);
+    let (ticket, payload) = wait_for_result(&loads);
+    assert!(view.holds_load_ticket(ticket));
+    let LoadPayload::Image(outcome) = payload else {
+        panic!("the network thread reports an image");
+    };
+    assert!(view.finish_load(outcome, &mut pins));
+    let viewport = FrameContext {
+        viewport_w: 1280,
+        viewport_h: 800,
+        ..FrameContext::default()
+    };
+    view.render(viewport, &mut FrameTimings::default());
+    let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let view_rect = ClipRect::from_viewport(0, 0, 1280, 800);
+    view.solve(view_rect, -1, -1, &mut HostFonts::new(), &mut primitives);
+    let solver = view.get_solver();
+    let find_rect = |id: u64| {
+        let index = (solver.elements().iter()).position(|element| element.id == id);
+        solver.get_node_rect(index.expect("the frame holds the element"))
+    };
+    let bar = find_rect(SHOWCASE_BAR);
+    assert!(view.read_root_scroll() > 0);
+    assert_eq!(find_rect(SHOWCASE_GALLERY).y, bar.y + bar.h);
     drop(server);
 }
 

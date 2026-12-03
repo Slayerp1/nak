@@ -12,6 +12,7 @@
 //! - [`delegation`] encodes and parses canonical DER X.509v3 delegations binding a server TLS key to a publisher key.
 //! - [`key`] holds USB HID keyboard scancodes, modifier masks, and logical key flags.
 //! - [`icon`] holds built-in Private Use Area icon characters and `COUNT`.
+//! - [`id`] holds the ids of elements, which the Host also reads out of a `#name` fragment.
 //!
 //! The crate root holds `ABI_VERSION`, `MIN_ABI_VERSION`, `RELEASE_DATE`, and the Ed25519 hex key helpers.
 #![no_std]
@@ -22,6 +23,7 @@ pub mod element;
 pub mod event;
 pub mod frame;
 pub mod icon;
+pub mod id;
 pub mod key;
 pub mod nak_file;
 pub mod route;

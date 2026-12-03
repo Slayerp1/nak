@@ -1,9 +1,9 @@
 //! Host operating system boundary for the window compositor, the window icons, the cursor, the scroll settings of the user
 //! and the notices of the OS that the settings or the clock changed.
 //! Reads the wheel and animation settings once at startup, wraps the window transitions and the cursor position, and
-//! records a change of the settings, a set clock and a resume from sleep for the event loop.
+//! records a change of the settings, a set clock, a resume from sleep and the size loop of the window for the event loop.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use winit::dpi::PhysicalPosition;
 use winit::raw_window_handle::RawWindowHandle;
@@ -16,6 +16,7 @@ pub use os::{
 const CHANGE_ENVIRONMENT: u8 = 1 << 0;
 const CHANGE_CLOCK: u8 = 1 << 1;
 static OS_CHANGES: AtomicU8 = AtomicU8::new(0);
+static IS_IN_SIZE_MOVE: AtomicBool = AtomicBool::new(false);
 
 /// What the OS reported since the last `take_os_changes`.
 #[derive(Clone, Copy)]
@@ -32,9 +33,9 @@ pub fn start_os_watchers(wake: WakeProxy) {
     os::start_os_watchers(wake);
 }
 
-/// Starts recording window-bound OS changes of `take_os_changes`, on Windows from the messages sent to `window`.
-pub fn watch_os_changes(window: RawWindowHandle) {
-    os::watch_os_changes(window);
+/// Starts recording the OS changes of `take_os_changes` and the size loop of `is_in_size_move` from the messages of `window`.
+pub fn watch_window_messages(window: RawWindowHandle) {
+    os::watch_window_messages(window);
 }
 
 pub fn take_os_changes() -> OsChanges {
@@ -43,6 +44,10 @@ pub fn take_os_changes() -> OsChanges {
         has_environment: changes & CHANGE_ENVIRONMENT != 0,
         has_clock: changes & CHANGE_CLOCK != 0,
     }
+}
+
+pub fn is_in_size_move() -> bool {
+    IS_IN_SIZE_MOVE.load(Ordering::Relaxed)
 }
 
 pub fn set_transitions_disabled(window: RawWindowHandle, disabled: bool) {
@@ -68,8 +73,9 @@ mod os {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetSystemMetrics, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXSMICON,
-        SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW, WM_NCDESTROY,
-        WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMECHANGE,
+        SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
+        WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_POWERBROADCAST, WM_SETTINGCHANGE,
+        WM_TIMECHANGE,
     };
     use windows_sys::core::BOOL;
     use winit::dpi::PhysicalSize;
@@ -77,7 +83,7 @@ mod os {
     use winit::raw_window_handle::RawWindowHandle;
     use winit::window::{Icon, WindowAttributes};
 
-    use super::{CHANGE_CLOCK, CHANGE_ENVIRONMENT, OS_CHANGES};
+    use super::{CHANGE_CLOCK, CHANGE_ENVIRONMENT, IS_IN_SIZE_MOVE, OS_CHANGES};
     use crate::net::WakeProxy;
     use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences, WheelStep};
 
@@ -87,7 +93,7 @@ mod os {
     pub const DRAWS_IN_RESIZE: bool = true;
     const WHEEL_PAGESCROLL: u32 = u32::MAX;
     const APP_ICON_GROUP: u16 = 1;
-    const CHANGES_SUBCLASS_ID: usize = 1;
+    const MESSAGES_SUBCLASS_ID: usize = 1;
 
     // Animation effects turned off in the settings of Windows turn the glide off, and a setting of 0 lines scrolls one, because a wheel that moves nothing looks broken
     pub fn read_scroll_preferences() -> ScrollPreferences {
@@ -134,10 +140,10 @@ mod os {
 
     pub(super) fn start_os_watchers(_wake: WakeProxy) {}
 
-    // Windows sends a change of the settings, a set clock and a resume to the window procedure with SendMessage, so the
-    // messages never reach the msg hook of winit, which sees posted messages only. A sent message wakes the wait of the
-    // loop of winit, and the AboutToWait after it takes the change
-    pub(super) fn watch_os_changes(window: RawWindowHandle) {
+    // Windows sends a change of the settings, a set clock, a resume and the start and end of the size loop to the window
+    // procedure with SendMessage, so the messages do not reach the msg hook of winit, which sees posted messages only. A
+    // sent message wakes the wait of the loop of winit, and the AboutToWait after it takes the change
+    pub(super) fn watch_window_messages(window: RawWindowHandle) {
         let RawWindowHandle::Win32(handle) = window else {
             return;
         };
@@ -145,8 +151,8 @@ mod os {
         unsafe {
             SetWindowSubclass(
                 handle.hwnd.get() as HWND,
-                Some(record_os_change),
-                CHANGES_SUBCLASS_ID,
+                Some(record_window_message),
+                MESSAGES_SUBCLASS_ID,
                 0,
             );
         }
@@ -177,7 +183,7 @@ mod os {
         read.then_some([point.x, point.y])
     }
 
-    unsafe extern "system" fn record_os_change(
+    unsafe extern "system" fn record_window_message(
         hwnd: HWND,
         message: u32,
         wparam: WPARAM,
@@ -195,10 +201,13 @@ mod os {
         if change != 0 {
             OS_CHANGES.fetch_or(change, Ordering::Relaxed);
         }
+        if matches!(message, WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE) {
+            IS_IN_SIZE_MOVE.store(message == WM_ENTERSIZEMOVE, Ordering::Relaxed);
+        }
         // @SAFETY Windows calls the subclass with a live HWND and the message it passes on unchanged
         unsafe {
             if message == WM_NCDESTROY {
-                RemoveWindowSubclass(hwnd, Some(record_os_change), subclass_id);
+                RemoveWindowSubclass(hwnd, Some(record_window_message), subclass_id);
             }
             DefSubclassProc(hwnd, message, wparam, lparam)
         }
@@ -274,7 +283,7 @@ mod os {
         }
     }
 
-    pub(super) fn watch_os_changes(_window: RawWindowHandle) {}
+    pub(super) fn watch_window_messages(_window: RawWindowHandle) {}
 
     pub(super) fn set_transitions_disabled(_hwnd: isize, _disabled: bool) {}
 

@@ -86,6 +86,7 @@ pub struct App {
     is_stalled                : bool,
     is_gpu_stalled            : bool,
     pacer                     : Pacer,
+    resize_frame_size         : Option<PhysicalSize<u32>>,
 }
 
 impl App {
@@ -131,6 +132,7 @@ impl App {
             is_stalled: false,
             is_gpu_stalled: false,
             pacer,
+            resize_frame_size: None,
         }
     }
 
@@ -178,8 +180,9 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 self.pending_redraw_since = None;
-                if !self.sync_minimized_property(Instant::now(), false) {
-                    self.draw(event_loop, true);
+                let size = self.get_window_size();
+                if !self.sync_minimized_property(Instant::now(), false) && self.take_paint(size) {
+                    self.draw(event_loop, FrameKind::Redraw);
                 }
             }
             WindowEvent::ThemeChanged(theme) => self.apply_environment(theme == Theme::Dark),
@@ -338,7 +341,7 @@ impl App {
             if let Ok(handle) = window.window_handle() {
                 let raw = handle.as_raw();
                 self.is_x11 = matches!(raw, RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_));
-                desktop::watch_os_changes(raw);
+                desktop::watch_window_messages(raw);
             }
             self.shell.render_opening_frame(size.width, size.height);
             self.timer.mark("guest_first_frame");
@@ -374,7 +377,7 @@ impl App {
         self.window = Some(window);
         self.renderer = Some(renderer);
 
-        self.draw(event_loop, false);
+        self.draw(event_loop, FrameKind::Opening);
         if event_loop.exiting() {
             return Ok(());
         }
@@ -409,11 +412,11 @@ impl App {
     }
 
     // @INVARIANT No frame is drawn once the loop exits, because winit still delivers the redraw and resize events queued before the exit
-    fn draw(&mut self, event_loop: &ActiveEventLoop, is_redraw: bool) {
+    fn draw(&mut self, event_loop: &ActiveEventLoop, kind: FrameKind) {
         if event_loop.exiting() {
             return;
         }
-        if let Err(message) = self.render_frame(event_loop, is_redraw) {
+        if let Err(message) = self.render_frame(event_loop, kind) {
             self.fail(event_loop, message);
         }
     }
@@ -424,7 +427,11 @@ impl App {
             renderer.mark_swapchain_stale();
         }
         if desktop::DRAWS_IN_RESIZE {
-            self.draw(event_loop, false);
+            self.draw(event_loop, FrameKind::Resize);
+            // The size loop moves the border once this handler returns, so a wait after the present moves it once per refresh
+            if desktop::is_in_size_move() && self.is_pacing() {
+                self.pacer.wait_for_tick(Instant::now());
+            }
         } else {
             self.request_redraw();
         }
@@ -433,10 +440,11 @@ impl App {
     fn render_frame(
         &mut self,
         event_loop: &ActiveEventLoop,
-        is_redraw: bool,
+        kind: FrameKind,
     ) -> Result<(), String> {
         let frame_started = Instant::now();
         let is_on_tick = self.pacer.take_frame_on_tick();
+        self.resize_frame_size = None;
         self.shell.step_auto_scroll(frame_started);
         self.shell.step_scroll_glides(frame_started);
         // @PERF A window that stalled on the GPU only looks whether the GPU is free again, so a GPU that never frees an image
@@ -476,7 +484,7 @@ impl App {
             window.set_cursor(frame.cursor);
             self.cursor = frame.cursor;
         }
-        let hold_us = if is_on_tick && is_redraw {
+        let hold_us = if is_on_tick && kind == FrameKind::Redraw {
             let hold_started = Instant::now();
             self.pacer.hold_present();
             calculate_elapsed_us(hold_started)
@@ -524,10 +532,7 @@ impl App {
                 let refresh_period = read_refresh_period(monitor.as_ref());
                 self.shell
                     .update_render_deadlines(frame_us, gpu_us, refresh_period);
-                if is_redraw {
-                    self.pacer
-                        .mark_presented(monitor.as_ref(), refresh_period, Instant::now());
-                }
+                self.record_present(kind, frame_size, monitor.as_ref(), refresh_period);
                 self.finish_presented_frame(event_loop, frame_size);
             }
             FrameOutcome::SwapchainOutOfDate => {
@@ -553,6 +558,21 @@ impl App {
             self.request_redraw();
         }
         Ok(())
+    }
+
+    // The opening frame does not count as a present of the pacer, so the second frame of startup draws at once
+    fn record_present(
+        &mut self,
+        kind: FrameKind,
+        frame_size: PhysicalSize<u32>,
+        monitor: Option<&MonitorHandle>,
+        refresh_period: Duration,
+    ) {
+        if kind != FrameKind::Opening {
+            self.pacer
+                .mark_presented(monitor, refresh_period, Instant::now());
+        }
+        self.resize_frame_size = (kind == FrameKind::Resize).then_some(frame_size);
     }
 
     fn finish_presented_frame(
@@ -783,12 +803,18 @@ impl App {
     // @INVARIANT A redraw asked for and not drawn within STALL_TIME stalls the window, and only a request while the window
     // shows and runs starts that wait, so a run of requests never pushes it back and a hidden window never stalls
     fn enqueue_window_redraw(&mut self) {
+        self.resize_frame_size = None;
         if let Some(window) = &self.window {
             window.request_redraw();
             if !self.is_minimized && !self.is_stalled {
                 self.pending_redraw_since.get_or_insert_with(Instant::now);
             }
         }
+    }
+
+    // The window class of winit redraws on a new size, so Windows sends a paint after the frame of a resize presented it
+    fn take_paint(&mut self, size: Option<PhysicalSize<u32>>) -> bool {
+        (self.resize_frame_size.take()).is_none_or(|drawn| Some(drawn) != size)
     }
 
     // Returns the moment a redraw asked for and still not drawn stalls the window
@@ -921,6 +947,13 @@ impl App {
 struct WaitingInput {
     kind: &'static str,
     arrived: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    Opening,
+    Resize,
+    Redraw,
 }
 
 #[rustfmt::skip]
@@ -1120,6 +1153,30 @@ mod tests {
         assert!(app.waiting_input.take().is_none());
         app.record_waiting_input("wheel", arrived + Duration::from_millis(5));
         assert_eq!(app.waiting_input.map(|input| input.kind), Some("wheel"));
+    }
+
+    // Catches the paint that Windows sends after the frame of a resize presenting that size a second time, and a redraw asked
+    // for after that frame, a paint at another size, a later paint or a paint after a frame of a redraw left without a frame.
+    #[test]
+    fn the_paint_after_a_resize_frame_draws_only_after_a_redraw_asked_for_after_it() {
+        let mut app = build_app();
+        let size = PhysicalSize::new(1280, 836);
+        let period = Duration::from_nanos(6_944_444);
+
+        app.record_present(FrameKind::Resize, size, None, period);
+        assert!(!app.take_paint(Some(size)));
+        assert!(app.take_paint(Some(size)));
+
+        app.record_present(FrameKind::Resize, size, None, period);
+        app.request_redraw();
+        assert!(app.take_paint(Some(size)));
+
+        app.record_present(FrameKind::Resize, size, None, period);
+        assert!(app.take_paint(Some(PhysicalSize::new(1281, 836))));
+
+        app.record_present(FrameKind::Resize, size, None, period);
+        app.record_present(FrameKind::Redraw, size, None, period);
+        assert!(app.take_paint(Some(size)));
     }
 
     // Catches a path that starts, turns or comes back at another size than the sweep of the resize benchmark, a turn that

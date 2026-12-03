@@ -156,6 +156,23 @@ mod os {
                 thread::sleep(rest);
             }
         }
+
+        // Only the size loop of Windows waits here, since that loop holds the pointer and the keys
+        pub fn wait_for_tick(&mut self, now: Instant) {
+            let Some(last) = (self.last_presented).filter(|last| now < last.calculate_period_end())
+            else {
+                return;
+            };
+            let clock = (self.clock)
+                .get_or_insert_with(|| spawn_clock(&self.wake, last.period, &self.device));
+            let mut state = clock.lock_state();
+            clock.renew_lease(&mut state);
+            while let Some(rest) = calculate_tick_wait(last, state.seq, Instant::now()) {
+                state = (clock.ticked.wait_timeout(state, rest))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
     }
 
     impl Drop for Pacer {
@@ -190,6 +207,7 @@ mod os {
     struct Clock {
         state: Mutex<ClockState>,
         leased: Condvar,
+        ticked: Condvar,
         wake: WakeProxy,
     }
 
@@ -207,6 +225,7 @@ mod os {
                     device_serial: 0,
                 }),
                 leased: Condvar::new(),
+                ticked: Condvar::new(),
                 wake,
             }
         }
@@ -230,6 +249,7 @@ mod os {
             state.vblank_at = vblank_at;
             let wakes = mem::take(&mut state.wake_requested);
             drop(state);
+            self.ticked.notify_one();
             if wakes && let Some(proxy) = &*self.wake.lock().unwrap_or_else(PoisonError::into_inner)
             {
                 let _ = proxy.send_event(());
@@ -309,6 +329,12 @@ mod os {
             .name("vblank".to_owned())
             .spawn(move || thread_clock.run());
         clock
+    }
+
+    fn calculate_tick_wait(last: PresentedFrame, seq: u64, now: Instant) -> Option<Duration> {
+        (seq == last.seq)
+            .then(|| last.calculate_period_end().saturating_duration_since(now))
+            .filter(|rest| !rest.is_zero())
     }
 
     fn calculate_present_hold(phase: Duration, period: Duration) -> Option<Duration> {
@@ -489,6 +515,40 @@ mod os {
             assert!(!pacer.take_frame_on_tick());
         }
 
+        // Catches a frame of the size loop that waits on after the clock ticked or past the period of its present, a wait
+        // after an old present that starts the clock thread, and a wait that leaves the clock parked so its tick does not come.
+        #[test]
+        fn a_frame_of_the_size_loop_waits_until_the_tick_after_its_present_or_the_end_of_its_period()
+         {
+            let start = Instant::now();
+            let period_end = start + AT_144_HZ + PERIOD_MARGIN;
+            let last = PresentedFrame {
+                seq: 4,
+                at: start,
+                period: AT_144_HZ,
+            };
+            let ms = Duration::from_millis;
+
+            assert_eq!(
+                calculate_tick_wait(last, 4, period_end - ms(1)),
+                Some(ms(1))
+            );
+            assert_eq!(calculate_tick_wait(last, 4, period_end), None);
+            assert_eq!(calculate_tick_wait(last, 5, start), None);
+
+            let mut idle = Pacer::new(Arc::new(Mutex::new(None)));
+            idle.mark_presented(None, AT_144_HZ, start);
+            idle.wait_for_tick(period_end);
+            assert!(idle.clock.is_none());
+
+            let (mut pacer, clock) = build_pacer_on_clock(AT_144_HZ);
+            pacer.mark_presented(None, AT_144_HZ, start);
+            clock.publish_tick(Some(start));
+            clock.lock_state().lease = 0;
+            pacer.wait_for_tick(start);
+            assert_eq!(clock.lock_state().lease, LEASE_TICKS);
+        }
+
         // Catches a pointer move after a click in the same batch of messages that turns the frame of the click into a
         // frame on a tick, a frame that leaves the gate closed so the next redraw never goes, and a frame drawn in a
         // resize handler that leaves a redraw waiting so a second frame follows it on the tick.
@@ -560,5 +620,7 @@ mod os {
         }
 
         pub fn hold_present(&self) {}
+
+        pub fn wait_for_tick(&mut self, _now: Instant) {}
     }
 }

@@ -11,6 +11,8 @@ use super::tcp_peer::{
     ClientRig, POLL_WAIT, SECS_PER_DAY, SERVER_KEY, WAIT_TURNS, build_test_delegation,
 };
 use super::*;
+use crate::net::KeySource;
+use crate::net::test_support::build_pin;
 
 const QUIC_SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
 const QUIC_CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
@@ -298,6 +300,102 @@ fn a_cancelled_quic_job_clears_its_probe_while_a_job_drains_on_tcp() {
     assert!(rig.take_results().is_empty());
 }
 
+// Catches a pinned load that opens a stream to a server of another key, and a ticket of that server that a reload uses
+#[test]
+fn a_quic_server_of_another_key_than_the_pin_fails_before_a_stream_and_takes_its_ticket_with_it() {
+    let mut rig = Rig::start(None, build_quic_server(&OTHER_PUBLISHER_KEY));
+    let pin = build_pin(derive_pubkey(&TEST_KEY));
+    rig.race_on_cached_config(vec![rig.create_job(1)], Some(pin));
+    rig.exchange_quic();
+    rig.turn();
+    let refused = LoadError::PinMismatch {
+        saved: pin,
+        shown: derive_pubkey(&OTHER_PUBLISHER_KEY),
+        source: KeySource::Server,
+    };
+    assert_eq!(rig.take_results(), [(1, Err(refused))]);
+    rig.exchange_quic();
+    assert_eq!(rig.quic.opened, 0);
+    assert!(!rig.net_loop.configs.entries.contains_key(&rig.key));
+    let config = rig.find_cached_quic_config();
+    let conn = rig.quic.connect(config, rig.now);
+    assert!(!conn.can_send_early());
+}
+
+// Catches a server that connects and closes in one batch of datagrams, which would leave the ticket of an unjudged key
+#[test]
+fn a_quic_server_that_connects_and_closes_in_one_batch_is_judged_before_its_close() {
+    let mut rig = Rig::start(None, build_quic_server(&OTHER_PUBLISHER_KEY));
+    rig.race_on_cached_config(
+        vec![rig.create_job(1)],
+        Some(build_pin(derive_pubkey(&TEST_KEY))),
+    );
+    rig.exchange_quic();
+    rig.quic.close_all(rig.now);
+    rig.exchange_quic();
+    rig.turn();
+    let results = rig.take_results();
+    assert!(
+        matches!(results[..], [(1, Err(LoadError::PinMismatch { .. }))]),
+        "{results:?}"
+    );
+    assert!(!rig.net_loop.configs.entries.contains_key(&rig.key));
+
+    let mut rig = Rig::start(None, build_quic_server(&TEST_KEY));
+    rig.race_on_cached_config(vec![rig.create_job(1)], None);
+    rig.client
+        .set_cached_identity(&rig.key, Some(derive_pubkey(&OTHER_PUBLISHER_KEY)));
+    rig.exchange_quic();
+    rig.quic.close_all(rig.now);
+    rig.exchange_quic();
+    rig.turn();
+    assert!(!rig.net_loop.configs.entries.contains_key(&rig.key));
+}
+
+// Catches a connection lost on its handshake timeout after its handshake ended, whose ticket was not judged
+#[test]
+fn a_quic_connection_retired_after_its_handshake_without_a_judged_key_takes_its_config_with_it() {
+    let mut rig = Rig::start(None, build_quic_server(&TEST_KEY));
+    rig.race_on_cached_config(vec![rig.create_job(1)], None);
+    rig.exchange_quic();
+    rig.now += HANDSHAKE_TIMEOUT;
+    rig.turn();
+    assert!(!rig.net_loop.configs.entries.contains_key(&rig.key));
+
+    let mut rig = Rig::start(None, build_quic_server(&TEST_KEY));
+    rig.race_on_cached_config(vec![rig.create_job(1)], None);
+    rig.now += HANDSHAKE_TIMEOUT;
+    rig.turn();
+    assert!(rig.net_loop.configs.entries.contains_key(&rig.key));
+}
+
+// Catches a pinned load that sends its request in 0-RTT on a ticket whose key the config did not record
+#[test]
+fn a_pinned_origin_does_not_send_an_early_request_on_a_ticket_of_an_unrecorded_key() {
+    let mut rig = Rig::start(None, build_quic_server(&TEST_KEY));
+    let config = rig.find_cached_quic_config();
+    let mut first = rig.quic.connect(config.clone(), rig.now);
+    rig.quic.exchange(vec![first.quic_mut().unwrap()], rig.now);
+    rig.race(vec![rig.create_job(1)], config);
+    rig.find_origin().pin = Some(build_pin(derive_pubkey(&TEST_KEY)));
+    rig.turn();
+    assert!(rig.find_job(1).sent.is_none());
+}
+
+// Catches a QUIC side whose key differs from its TCP main and leaves its ticket in the config of the main
+#[test]
+fn a_quic_side_of_another_key_than_its_tcp_main_takes_the_config_of_the_origin_with_it() {
+    let mut rig = Rig::start(None, build_quic_server(&OTHER_PUBLISHER_KEY));
+    rig.race_on_cached_config(vec![rig.create_job(1)], None);
+    rig.win_on_tcp();
+    rig.run_until(|rig| rig.tcp.held_len() == 1);
+    assert!(rig.net_loop.configs.entries.contains_key(&rig.key));
+    rig.exchange_quic();
+    rig.turn();
+    assert_eq!(rig.live_transports(), Some((Transport::Tcp, None)));
+    assert!(!rig.net_loop.configs.entries.contains_key(&rig.key));
+}
+
 struct Rig {
     client: ClientRig,
     key: OriginKey,
@@ -344,8 +442,25 @@ impl Rig {
             Origin {
                 jobs,
                 phase: Phase::Racing(race),
+                pin: None,
             },
         );
+    }
+
+    fn race_on_cached_config(&mut self, jobs: Vec<Job>, pin: Option<HostPin>) {
+        let config = self.find_cached_quic_config();
+        self.race(jobs, config);
+        self.find_origin().pin = pin;
+    }
+
+    fn find_cached_quic_config(&mut self) -> ClientConfig {
+        let now_secs = SystemClock.unix_secs().unwrap();
+        let configs = self
+            .client
+            .net_loop
+            .configs
+            .find_or_build(&self.key, now_secs);
+        configs.unwrap().quic
     }
 
     fn win_on_tcp(&mut self) {
@@ -464,11 +579,13 @@ impl DerefMut for Rig {
 
 /// A QUIC server in memory whose datagrams move only when the row calls `exchange`, so a handshake completes in the
 /// turn the row picks.
+#[rustfmt::skip]
 struct QuicPeer {
-    client: Endpoint,
-    server: Endpoint,
-    conns: Vec<(ConnectionHandle, Connection)>,
-    stopped: HashSet<StreamId>,
+    client  : Endpoint,
+    server  : Endpoint,
+    conns   : Vec<(ConnectionHandle, Connection)>,
+    stopped : HashSet<StreamId>,
+    opened  : usize,
 }
 
 impl QuicPeer {
@@ -479,6 +596,7 @@ impl QuicPeer {
             server: Endpoint::new(config, Some(server_config), true, None),
             conns: Vec::new(),
             stopped: HashSet::new(),
+            opened: 0,
         }
     }
 
@@ -496,6 +614,7 @@ impl QuicPeer {
             server: server_endpoint,
             conns,
             stopped,
+            opened,
         } = self;
         let mut buffer = Vec::new();
         loop {
@@ -543,7 +662,9 @@ impl QuicPeer {
                 while let Some(event) = server.poll() {
                     match event {
                         Event::Stream(StreamEvent::Opened { dir: Dir::Bi }) => {
-                            while server.streams().accept(Dir::Bi).is_some() {}
+                            while server.streams().accept(Dir::Bi).is_some() {
+                                *opened += 1;
+                            }
                         }
                         Event::Stream(StreamEvent::Stopped { id, .. }) => {
                             stopped.insert(id);

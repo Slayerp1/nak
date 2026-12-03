@@ -10,6 +10,7 @@ pub mod layout;
 pub mod net;
 pub mod os;
 pub mod pages;
+pub mod pins;
 pub mod renderer;
 pub mod sandbox;
 pub mod scale;
@@ -43,11 +44,12 @@ use nak_abi::RELEASE_DATE;
 use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 use winit::event_loop::EventLoop;
 
-use crate::data_dir::{CRASHES_DIR_NAME, DATA_DIR_VARIABLE, find_data_dir};
+use crate::data_dir::{CRASHES_DIR_NAME, DATA_DIR_VARIABLE, DataDir, find_data_dir};
 use crate::frame_log::format_frame_log;
 use crate::net::{NetClient, WakeProxy};
 use crate::os::startup::StartupTimer;
 use crate::pages::HostPage;
+use crate::pins::PinStore;
 use crate::renderer::{RendererError, VulkanBase};
 use crate::scale::{MAX_SCALE_PERMILLE, MIN_SCALE_PERMILLE};
 use crate::screenshot::{DEFAULT_PAGE_SIZE, PageSize, wait_for_load, write_screenshot};
@@ -154,10 +156,16 @@ fn run(
     if let Some(png_path) = &options.screenshot {
         return run_screenshot(&options, address, png_path, has_display_filter, timer);
     }
-    let mut shell = match address {
-        None => Shell::new(View::from_page(HostPage::Home)),
-        Some(GuestAddress::File(path)) => Shell::new(open_guest(&path, &mut timer)?),
-        Some(GuestAddress::Remote(remote)) => Shell::open_remote(remote),
+    let (mut shell, resolved_dir) = match address {
+        None => (Shell::new(View::from_page(HostPage::Home)), None),
+        Some(GuestAddress::File(path)) => (Shell::new(open_guest(&path, &mut timer)?), None),
+        Some(GuestAddress::Remote(remote)) => {
+            let data_dir = resolve_data_dir(options.data_dir.as_deref());
+            (
+                Shell::open_remote(remote, data_dir.as_ref()),
+                Some(data_dir),
+            )
+        }
     };
 
     let validation = cfg!(debug_assertions) && !options.measure_startup;
@@ -184,7 +192,8 @@ fn run(
             return Err(format!("cannot open the event loop: {error}"));
         }
     };
-    let mut settings = read_settings(options.data_dir.as_deref());
+    let data_dir = resolved_dir.unwrap_or_else(|| resolve_data_dir(options.data_dir.as_deref()));
+    let mut settings = read_settings(data_dir);
     settings.reads_os_registration = true;
     shell.set_settings(settings);
     shell.install_wake(event_loop.create_proxy());
@@ -218,17 +227,20 @@ fn run_screenshot(
 ) -> Result<(), String> {
     let (load_sender, loads) = mpsc::channel();
     let net = NetClient::new(load_sender, WakeProxy::default());
+    let data_dir = resolve_data_dir(options.data_dir.as_deref());
+    let dir = data_dir.as_ref().map(|dir| dir.path.clone());
+    let mut pins = PinStore::new(dir, WakeProxy::default());
     let mut view = match address {
         None => View::from_page(HostPage::Home),
         Some(GuestAddress::File(path)) => open_guest(&path, &mut timer)?,
-        Some(GuestAddress::Remote(remote)) => View::open_remote(remote, &net),
+        Some(GuestAddress::Remote(remote)) => View::open_remote(remote, &net, &mut pins),
     };
     let validation = cfg!(debug_assertions);
     let name_of_gpu = options.name_of_gpu.as_deref();
     let mut base = create_vulkan_base(validation, name_of_gpu, has_display_filter, &mut timer)
         .map_err(|error| error.to_string())?;
-    let settings = read_settings(options.data_dir.as_deref());
-    wait_for_load(&mut view, &loads);
+    let settings = read_settings(data_dir);
+    wait_for_load(&mut view, &loads, &mut pins);
     let size = options.page_size.unwrap_or(DEFAULT_PAGE_SIZE);
     let scale_permille = options.scale_permille.unwrap_or(DEFAULT_SCALE_PERMILLE);
     write_screenshot(
@@ -256,11 +268,11 @@ fn create_vulkan_base(
     base
 }
 
-fn read_settings(data_dir_flag: Option<&Path>) -> SettingsState {
+fn resolve_data_dir(flag: Option<&Path>) -> Option<DataDir> {
     let exe = env::current_exe().ok();
     let data_home = os::files::find_data_home().ok();
     let data_dir = find_data_dir(
-        data_dir_flag,
+        flag,
         env::var_os(DATA_DIR_VARIABLE).as_deref(),
         exe.as_deref().and_then(Path::parent),
         data_home.as_deref(),
@@ -268,6 +280,10 @@ fn read_settings(data_dir_flag: Option<&Path>) -> SettingsState {
     if let Some(data_dir) = &data_dir {
         sandbox::set_crash_dir(data_dir.path.join(CRASHES_DIR_NAME));
     }
+    data_dir
+}
+
+fn read_settings(data_dir: Option<DataDir>) -> SettingsState {
     let os_defaults = Settings {
         scroll: os::desktop::read_scroll_preferences(),
         ..Settings::default()

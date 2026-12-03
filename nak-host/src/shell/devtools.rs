@@ -812,6 +812,8 @@ mod tests {
     use crate::layout::NodeRect;
     use crate::net::test_support::build_idle_client;
     use crate::net::{LoadError, LoadTimings, RemoteAddress, RemoteLoad};
+    use crate::pins::KeyStatus;
+    use crate::pins::tests::build_memory_pins;
     use crate::sandbox::test_support::{
         build_ranged_frame_image, build_static_frame_image, counted_loop_image,
     };
@@ -855,18 +857,38 @@ mod tests {
         ];
         let link = format!("nak://127.0.0.1:65535/hello?nak-key={key}");
         let net = build_idle_client();
-        let loading = View::open_remote(RemoteAddress::parse(&link).unwrap(), &net);
+        let loading = View::open_remote(
+            RemoteAddress::parse(&link).unwrap(),
+            &net,
+            &mut build_memory_pins(),
+        );
         assert_tabs_fit(loading);
-        let mut failed = View::open_remote(RemoteAddress::parse(&link).unwrap(), &net);
+        let mut failed = View::open_remote(
+            RemoteAddress::parse(&link).unwrap(),
+            &net,
+            &mut build_memory_pins(),
+        );
         failed.finish_load(Err(LoadError::Connect(
             "No connection could be made because the target machine actively refused it. (os error 10061)"
                 .to_owned(),
-        )));
+        )), &mut build_memory_pins());
         assert_tabs_fit(failed);
         for (address, remote_load) in guests {
             let image = counted_loop_image(1);
             let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-            let guest = View::new(address, image, instance, None, 12.3, remote_load);
+            let key_status = match &address {
+                GuestAddress::File(_) => KeyStatus::File,
+                GuestAddress::Remote(_) => KeyStatus::Unsaved,
+            };
+            let guest = View::new(
+                address,
+                image,
+                instance,
+                None,
+                12.3,
+                remote_load,
+                key_status,
+            );
             assert_tabs_fit(guest);
         }
         let root = UiElement {
@@ -877,7 +899,7 @@ mod tests {
         let image = build_ranged_frame_image(&[root], longest_ranges);
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
         let address = GuestAddress::File(PathBuf::from("ranged.nak"));
-        let mut ranged = View::new(address, image, instance, None, 12.3, None);
+        let mut ranged = View::new(address, image, instance, None, 12.3, None, KeyStatus::File);
         let at_the_ranges = FrameContext {
             viewport_w: u16::MAX - 1,
             viewport_h: u16::MAX - 1,
@@ -1004,7 +1026,10 @@ mod tests {
         let image = counted_loop_image(1);
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
         let address = GuestAddress::File(PathBuf::from("guests/hello.nak"));
-        let tab = Tab::new(0, View::new(address, image, instance, None, 12.3, None));
+        let tab = Tab::new(
+            0,
+            View::new(address, image, instance, None, 12.3, None, KeyStatus::File),
+        );
         let mut devtools = DevTools::new();
         devtools.tab = DevToolsTab::Memory;
         let body = i32::from(BODY_PADDING);
@@ -1097,7 +1122,10 @@ mod tests {
         let image = build_static_frame_image(&[root, card], "");
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
         let address = GuestAddress::File(PathBuf::from("card.nak"));
-        let mut tab = Tab::new(0, View::new(address, image, instance, None, 0.0, None));
+        let mut tab = Tab::new(
+            0,
+            View::new(address, image, instance, None, 0.0, None, KeyStatus::File),
+        );
         let pane = ClipRect::from_viewport(801, 38, 500, 400);
         let mut fonts = HostFonts::new();
         let scaled = FrameContext {

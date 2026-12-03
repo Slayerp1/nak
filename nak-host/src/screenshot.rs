@@ -12,6 +12,7 @@ use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::HostEnvironment;
 use crate::layout::{ClipRect, LayoutSolveResult};
 use crate::net::{LoadPayload, LoadResult};
+use crate::pins::PinStore;
 use crate::renderer::{FrameSlot, ImageTable, VulkanBase};
 use crate::scale::to_logical_size;
 use crate::settings::SettingsState;
@@ -58,7 +59,7 @@ impl PageSize {
     }
 }
 
-pub fn wait_for_load(view: &mut View, loads: &Receiver<LoadResult>) {
+pub fn wait_for_load(view: &mut View, loads: &Receiver<LoadResult>, pins: &mut PinStore) {
     while view.is_loading() {
         let Ok(result) = loads.recv() else {
             return;
@@ -66,7 +67,7 @@ pub fn wait_for_load(view: &mut View, loads: &Receiver<LoadResult>) {
         if let LoadPayload::Image(outcome) = result.payload
             && view.holds_load_ticket(result.ticket)
         {
-            view.finish_load(outcome);
+            view.finish_load(outcome, pins);
         }
     }
 }

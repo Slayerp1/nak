@@ -27,7 +27,8 @@ use crate::net::{
     FetchedBody, LoadError, LoadTimings, NetClient, RemoteAddress, RemoteLoad, is_nak_address,
 };
 use crate::os::thread_time::read_thread_cpu_us;
-use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
+use crate::pages::{ABOUT_SCHEME, HostPage, build_pin_failure_page, build_status_page};
+use crate::pins::{KeyStatus, PinStore};
 use crate::renderer::{ImageKey, ImageSource, ImageTable};
 use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
 use crate::scale::resolve_scale_permille;
@@ -60,6 +61,7 @@ const AVERAGED_JOBS: f64 = 8.0;
 const LOADING_STATUS: &str = "Loading";
 const NOT_LOADED_STATUS: &str = "Not loaded";
 const VERIFIED_STATUS: &str = "Verified";
+const PINNED_STATUS: &str = "Pinned";
 pub(crate) const NO_POINTER: i16 = -1;
 const US_PER_SECOND: u64 = 1_000_000;
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
@@ -235,6 +237,7 @@ impl View {
         static_title: Option<String>,
         verify_us: f64,
         remote_load: Option<RemoteLoad>,
+        key_status: KeyStatus,
     ) -> Self {
         Self::from_source(ViewSource::Guest(Guest {
             uses_jit: instance.uses_jit(),
@@ -252,6 +255,7 @@ impl View {
             verify_us,
             remote_load,
             broken_images: 0,
+            key_status,
         }))
     }
 
@@ -259,7 +263,7 @@ impl View {
         Self::from_source(ViewSource::Page(page))
     }
 
-    pub fn open(text: &str, net: &NetClient) -> Result<Self, String> {
+    pub fn open(text: &str, net: &NetClient, pins: &mut PinStore) -> Result<Self, String> {
         let text = text.trim();
         let is_page = text
             .get(..ABOUT_SCHEME.len())
@@ -269,7 +273,7 @@ impl View {
         }
         match GuestAddress::parse(text)? {
             GuestAddress::File(path) => Self::open_file(&path),
-            GuestAddress::Remote(remote) => Ok(Self::open_remote(remote, net)),
+            GuestAddress::Remote(remote) => Ok(Self::open_remote(remote, net, pins)),
         }
     }
 
@@ -277,25 +281,31 @@ impl View {
         Self::load_file(path).map_err(|error| format!("{}: {error}", path.display()))
     }
 
-    pub fn open_remote(remote: RemoteAddress, net: &NetClient) -> Self {
-        let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
-        net.load(&remote, ticket);
-        let mut view = Self::from_source(ViewSource::Remote(remote));
-        view.state = ViewState::Loading {
-            ticket,
-            previous_pubkey: None,
+    pub fn open_remote(remote: RemoteAddress, net: &NetClient, pins: &mut PinStore) -> Self {
+        let state = match pins.check_load(&remote) {
+            Ok(pin) => {
+                let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+                net.load(&remote, pin, ticket);
+                ViewState::Loading {
+                    ticket,
+                    previous_pubkey: None,
+                }
+            }
+            Err(error) => ViewState::Failed(ViewError::Load(error)),
         };
+        let mut view = Self::from_source(ViewSource::Remote(remote));
+        view.state = state;
         view
     }
 
-    pub fn clone_fresh(&self, net: &NetClient) -> Result<Self, String> {
+    pub fn clone_fresh(&self, net: &NetClient, pins: &mut PinStore) -> Result<Self, String> {
         match &self.source {
             ViewSource::Page(page) => Ok(Self::from_page(*page)),
             ViewSource::Remote(remote)
             | ViewSource::Guest(Guest {
                 address: GuestAddress::Remote(remote),
                 ..
-            }) => Ok(Self::open_remote(remote.clone(), net)),
+            }) => Ok(Self::open_remote(remote.clone(), net, pins)),
             ViewSource::Guest(Guest {
                 address: GuestAddress::File(path),
                 ..
@@ -343,6 +353,17 @@ impl View {
 
     pub fn is_running(&self) -> bool {
         matches!(self.state, ViewState::Running { .. })
+    }
+
+    pub fn find_pin_failure(&self) -> Option<(&RemoteAddress, &LoadError)> {
+        match (&self.source, &self.state) {
+            (ViewSource::Remote(remote), ViewState::Failed(ViewError::Load(error)))
+                if error.is_pin_failure() =>
+            {
+                Some((remote, error))
+            }
+            _ => None,
+        }
     }
 
     pub fn has_unsolved_frame(&self) -> bool {
@@ -956,16 +977,23 @@ impl View {
                 return None;
             }
             ViewSource::Remote(remote) => {
-                let address = remote.format_without_key();
-                let status = if matches!(self.state, ViewState::Loading { .. }) {
-                    LOADING_STATUS
-                } else {
-                    NOT_LOADED_STATUS
-                };
                 self.has_unsolved_frame = true;
                 self.solve_cache.forget();
                 let mut ui = self.solver.begin_host_frame(context.hover_ids[0]);
-                build_status_page(&mut ui, &address, status);
+                match &self.state {
+                    ViewState::Failed(ViewError::Load(error)) if error.is_pin_failure() => {
+                        let now_secs = context.wall_clock_ms / 1000;
+                        build_pin_failure_page(&mut ui, remote, error, now_secs);
+                    }
+                    state => {
+                        let status = if matches!(state, ViewState::Loading { .. }) {
+                            LOADING_STATUS
+                        } else {
+                            NOT_LOADED_STATUS
+                        };
+                        build_status_page(&mut ui, &remote.format_without_key(), status);
+                    }
+                }
                 record_host_frame(timings, started);
                 return None;
             }
@@ -1654,7 +1682,7 @@ impl View {
         self.calculate_box_length(bar) * PAGE_STEP_EIGHTHS / 8
     }
 
-    pub fn reload(&mut self, net: &NetClient) -> bool {
+    pub fn reload(&mut self, net: &NetClient, pins: &mut PinStore) -> bool {
         let previous_pubkey = self.get_guest().map(|guest| guest.read_header().pubkey);
         let remote = match &self.source {
             ViewSource::Page(_) => return false,
@@ -1668,7 +1696,7 @@ impl View {
             },
         };
         self.cancel_loads(net);
-        self.replace(Self::open_remote(remote, net));
+        self.replace(Self::open_remote(remote, net, pins));
         if let ViewState::Loading {
             previous_pubkey: kept,
             ..
@@ -1690,7 +1718,7 @@ impl View {
         }
     }
 
-    pub fn finish_load(&mut self, outcome: Result<FetchedBody, LoadError>) {
+    pub fn finish_load(&mut self, outcome: Result<FetchedBody, LoadError>, pins: &mut PinStore) {
         let ViewSource::Remote(remote) = &self.source else {
             return;
         };
@@ -1703,6 +1731,7 @@ impl View {
         };
         let loaded = outcome.and_then(|fetched| {
             let created = create_instance(&fetched.body, Some(&fetched.publisher))?;
+            let key_status = pins.record_load(&remote, &fetched.body)?;
             let pubkey = read_header(&fetched.body).pubkey;
             let FetchedBody { body, load, .. } = fetched;
             let mut view = Self::new(
@@ -1712,6 +1741,7 @@ impl View {
                 created.static_title,
                 created.verify_us,
                 Some(load),
+                key_status,
             );
             if previous_pubkey != Some(pubkey) {
                 view.bar_reveal = BarReveal::Pending;
@@ -1729,16 +1759,16 @@ impl View {
         }
     }
 
-    pub fn request_symbol_table(&mut self, net: &NetClient) {
+    pub fn request_symbol_table(&mut self, net: &NetClient, pins: &mut PinStore) {
         if let ViewSource::Guest(guest) = &mut self.source
             && guest.fault_symbol == FaultSymbol::Unresolved
             && let GuestAddress::Remote(remote) = &guest.address
         {
-            guest.fault_symbol = start_symbol_fetch(remote, guest.slug(), net);
+            guest.fault_symbol = start_symbol_fetch(remote, guest.slug(), net, pins);
         }
     }
 
-    pub fn request_fault_symbol(&mut self, net: &NetClient) {
+    pub fn request_fault_symbol(&mut self, net: &NetClient, pins: &mut PinStore) {
         let Some(lookup) = self.find_fault_lookup() else {
             return;
         };
@@ -1753,7 +1783,7 @@ impl View {
                 FaultSymbol::from(read_fault_symbol(path, &lookup))
             }
             (FaultSymbol::Unresolved, GuestAddress::Remote(remote)) => {
-                start_symbol_fetch(remote, guest.slug(), net)
+                start_symbol_fetch(remote, guest.slug(), net, pins)
             }
             _ => return,
         };
@@ -1802,6 +1832,9 @@ impl View {
     }
 
     pub fn get_banner(&self) -> Option<Banner> {
+        if self.find_pin_failure().is_some() {
+            return None;
+        }
         let text = match &self.state {
             ViewState::Running { .. } | ViewState::Loading { .. } => return None,
             ViewState::Throttled => format!(
@@ -1875,6 +1908,7 @@ impl View {
             created.static_title,
             created.verify_us,
             None,
+            KeyStatus::File,
         ))
     }
 
@@ -2187,6 +2221,7 @@ pub struct Guest {
     uses_jit        : bool,
     has_native_code : bool,
     broken_images   : usize,
+    key_status      : KeyStatus,
 }
 
 impl Guest {
@@ -2218,7 +2253,7 @@ impl Guest {
     }
 
     pub fn pick_key_tone(&self) -> Tone {
-        if self.is_verified_by_link() {
+        if self.key_status.is_checked() {
             Tone::Success
         } else {
             Tone::Neutral
@@ -2226,19 +2261,24 @@ impl Guest {
     }
 
     pub fn format_key_status(&self) -> Option<Cow<'static, str>> {
-        if !self.is_remote() {
-            return None;
+        match self.key_status {
+            KeyStatus::File => None,
+            KeyStatus::Verified => Some(Cow::Borrowed(VERIFIED_STATUS)),
+            KeyStatus::Pinned => Some(Cow::Borrowed(PINNED_STATUS)),
+            KeyStatus::Unsaved | KeyStatus::FirstVisit => {
+                let pubkey = self.read_header().pubkey;
+                Some(Cow::Owned(format!(
+                    "Key {:02x}{:02x}..{:02x}",
+                    pubkey[0],
+                    pubkey[1],
+                    pubkey[pubkey.len() - 1]
+                )))
+            }
         }
-        if self.is_verified_by_link() {
-            return Some(Cow::Borrowed(VERIFIED_STATUS));
-        }
-        let pubkey = self.read_header().pubkey;
-        Some(Cow::Owned(format!(
-            "Key {:02x}{:02x}..{:02x}",
-            pubkey[0],
-            pubkey[1],
-            pubkey[pubkey.len() - 1]
-        )))
+    }
+
+    pub fn key_status(&self) -> KeyStatus {
+        self.key_status
     }
 
     pub fn tx_bytes(&self) -> Option<usize> {
@@ -2271,10 +2311,6 @@ impl Guest {
 
     pub fn is_remote(&self) -> bool {
         matches!(self.address, GuestAddress::Remote(_))
-    }
-
-    pub fn is_verified_by_link(&self) -> bool {
-        matches!(&self.address, GuestAddress::Remote(remote) if remote.key().is_some())
     }
 
     pub fn uses_jit(&self) -> bool {
@@ -2551,9 +2587,17 @@ fn read_header(image: &[u8]) -> NakHeader {
     bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()])
 }
 
-fn start_symbol_fetch(remote: &RemoteAddress, slug: &str, net: &NetClient) -> FaultSymbol {
+fn start_symbol_fetch(
+    remote: &RemoteAddress,
+    slug: &str,
+    net: &NetClient,
+    pins: &mut PinStore,
+) -> FaultSymbol {
+    let Ok(pin) = pins.check_load(remote) else {
+        return FaultSymbol::Missing;
+    };
     let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
-    net.fetch_symbols(remote, slug, ticket);
+    net.fetch_symbols(remote, pin, slug, ticket);
     FaultSymbol::LookingUp { ticket }
 }
 

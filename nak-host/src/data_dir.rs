@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::ffi::OsStr;
-use std::fs::{self, DirBuilder, Metadata, OpenOptions};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{self, Path, PathBuf};
 use std::thread;
@@ -76,13 +76,7 @@ pub fn update_atomically(
     needs_sync: bool,
     update: impl FnOnce(Option<&[u8]>) -> Result<Vec<u8>, String>,
 ) -> Result<FileStamp, String> {
-    create_data_dir(dir)?;
-    let lock_path = dir.join(format!("{file_name}.{LOCK_EXTENSION}"));
-    let lock = restrict_file_to_owner(OpenOptions::new().create(true).write(true).truncate(false))
-        .open(&lock_path)
-        .map_err(|error| format_file_error("open", &lock_path, &error))?;
-    lock.lock()
-        .map_err(|error| format_file_error("lock", &lock_path, &error))?;
+    let _lock = lock_file(dir, file_name)?;
     let path = dir.join(file_name);
     let current = match fs::read(&path) {
         Ok(bytes) => Some(bytes),
@@ -99,6 +93,21 @@ pub fn update_atomically(
     Ok(FileStamp::from_metadata(&metadata))
 }
 
+/// Renames `file_name` to the name `pick_name` returns for its path, under the lock of the file. `None` leaves the file.
+pub fn rename_under_lock(
+    dir: &Path,
+    file_name: &str,
+    pick_name: impl FnOnce(&Path) -> Option<String>,
+) -> Result<(), String> {
+    let _lock = lock_file(dir, file_name)?;
+    let path = dir.join(file_name);
+    let Some(name) = pick_name(&path) else {
+        return Ok(());
+    };
+    rename_with_retries(&path, &dir.join(name))
+        .map_err(|error| format_file_error("rename", &path, &error))
+}
+
 pub fn create_data_dir(dir: &Path) -> Result<(), String> {
     restrict_dir_to_owner(DirBuilder::new().recursive(true))
         .create(dir)
@@ -107,6 +116,17 @@ pub fn create_data_dir(dir: &Path) -> Result<(), String> {
 
 pub fn format_file_error(action: &str, path: &Path, error: &io::Error) -> String {
     format!("cannot {action} {}: {error}", path.display())
+}
+
+pub(crate) fn lock_file(dir: &Path, file_name: &str) -> Result<File, String> {
+    create_data_dir(dir)?;
+    let lock_path = dir.join(format!("{file_name}.{LOCK_EXTENSION}"));
+    let lock = restrict_file_to_owner(OpenOptions::new().create(true).write(true).truncate(false))
+        .open(&lock_path)
+        .map_err(|error| format_file_error("open", &lock_path, &error))?;
+    lock.lock()
+        .map_err(|error| format_file_error("lock", &lock_path, &error))?;
+    Ok(lock)
 }
 
 fn build_named_dir(path: &Path, source: &'static str) -> Option<DataDir> {
@@ -144,7 +164,7 @@ fn rename_with_retries(from: &Path, to: &Path) -> io::Result<()> {
 pub(crate) mod tests {
     use std::cell::Cell;
     use std::env;
-    use std::fs::{File, TryLockError};
+    use std::fs::TryLockError;
     use std::process;
 
     use super::*;

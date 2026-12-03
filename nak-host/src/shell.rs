@@ -16,6 +16,7 @@ use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::CursorIcon;
 
+use crate::data_dir::DataDir;
 use crate::frame_log::{FrameRecord, RESERVED_FRAMES};
 use crate::glyphs::HostFonts;
 use crate::gpu_primitive::GpuPrimitive;
@@ -24,10 +25,13 @@ use crate::layout::{
     ClipRect, FocusedField, FontMetrics, GroupStep, LayoutSolveResult, LayoutSolver, OpenLayer,
     PressDismissals, SizeMetrics, TextPos, TextSelection, TipTrigger,
 };
-use crate::net::{LoadPayload, LoadResult, NetClient, RemoteAddress, WakeProxy};
+use crate::net::{
+    KeySource, LoadError, LoadPayload, LoadResult, NetClient, RemoteAddress, WakeProxy,
+};
 use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
-use crate::pages::{HostPage, find_settings_action};
+use crate::pages::{HostPage, PinFailureAction, find_pin_failure_action, find_settings_action};
+use crate::pins::{PinStore, PinStoreError};
 use crate::renderer::{FrameSlot, ImageTable, RING_SLOT_PRIMITIVES};
 use crate::scale::{
     compose_scale, find_zoom_step, resolve_scale_permille, to_device_font_size, to_device_px,
@@ -175,6 +179,7 @@ pub struct Shell {
     wheel_latch            : Option<WheelLatch>,
     zoom_wheel_remainder   : f64,
     net                    : NetClient,
+    pins                   : PinStore,
     loads                  : Receiver<LoadResult>,
     wake                   : WakeProxy,
     workers                : RenderWorkers,
@@ -241,6 +246,7 @@ impl Shell {
             wheel_latch: None,
             zoom_wheel_remainder: 0.0,
             net: NetClient::new(load_sender, Arc::clone(&wake)),
+            pins: PinStore::new(None, Arc::clone(&wake)),
             loads,
             workers: RenderWorkers::new(Arc::clone(&wake)),
             decoders: DecodeThreads::new(Arc::clone(&wake)),
@@ -261,9 +267,13 @@ impl Shell {
         }
     }
 
-    pub fn open_remote(remote: RemoteAddress) -> Self {
+    pub fn open_remote(remote: RemoteAddress, data_dir: Option<&DataDir>) -> Self {
         let mut shell = Self::new(View::from_page(HostPage::Home));
-        let view = View::open_remote(remote, &shell.net);
+        shell.pins = PinStore::new(
+            data_dir.map(|dir| dir.path.clone()),
+            Arc::clone(&shell.wake),
+        );
+        let view = View::open_remote(remote, &shell.net, &mut shell.pins);
         shell.tabs[0].views[0] = view;
         shell
     }
@@ -339,7 +349,12 @@ impl Shell {
         has_shown_timer
     }
 
+    /// A new data folder gets a new store of saved keys, so the keys of the old folder do not reach it.
     pub fn set_settings(&mut self, settings: SettingsState) {
+        let dir = settings.data_dir.as_ref().map(|dir| dir.path.as_path());
+        if dir != self.pins.dir() {
+            self.pins = PinStore::new(dir.map(Path::to_path_buf), Arc::clone(&self.wake));
+        }
         self.settings = settings;
     }
 
@@ -404,9 +419,9 @@ impl Shell {
                 match result.payload {
                     LoadPayload::Image(outcome) => {
                         let view = &mut views[view_index];
-                        view.finish_load(outcome);
+                        view.finish_load(outcome, &mut self.pins);
                         if self.settings.values.fetches_symbols_on_load {
-                            view.request_symbol_table(&self.net);
+                            view.request_symbol_table(&self.net, &mut self.pins);
                         }
                         if tab_index == self.active {
                             self.send_view_opening_frame(view_index, window_w, window_h);
@@ -417,6 +432,12 @@ impl Shell {
                 applied = true;
                 break;
             }
+        }
+        self.pins.take_writer_answers();
+        if self.pins.write_error() != self.settings.pin_store_error.as_deref() {
+            self.settings.pin_store_error = self.pins.write_error().map(str::to_owned);
+            self.rebuild_from_settings();
+            applied = true;
         }
         self.sync_visibility();
         applied
@@ -1215,7 +1236,7 @@ impl Shell {
                 // @INVARIANT Enter and Space on a focused control press it ahead of the scroll keys and never reach the
                 // guest as keys
                 Key::Named(NamedKey::Enter | NamedKey::Space) if has_keyboard_focus => {
-                    return !event.repeat && self.press_keyboard_focus();
+                    return !event.repeat && self.press_keyboard_focus(window_w, window_h);
                 }
                 Key::Named(NamedKey::Enter) if !event.repeat && self.can_capture_by_enter() => {
                     self.clear_text_selections();
@@ -1230,6 +1251,7 @@ impl Shell {
             &event.logical_key,
             text,
             event.repeat,
+            [window_w, window_h],
         ) {
             return handled;
         }
@@ -1689,7 +1711,7 @@ impl Shell {
         let view = &mut self.tabs[tab_index].views[index];
         let title = view.get_title().into_owned();
         view.adopt_render(job, deadlines, &mut FrameTimings::default());
-        view.request_fault_symbol(&self.net);
+        view.request_fault_symbol(&self.net, &mut self.pins);
         view.get_title() != title
     }
 
@@ -1700,7 +1722,7 @@ impl Shell {
         let spent = job.calculate_fuel().instructions;
         let view = &mut self.tabs[tab_index].views[index];
         let has_new_title = view.adopt_hidden_render(job, now_us);
-        view.request_fault_symbol(&self.net);
+        view.request_fault_symbol(&self.net, &mut self.pins);
         if let Some(pubkey) = view.get_pubkey() {
             (self.hidden_budgets.entry(pubkey))
                 .or_insert_with(|| HiddenBudget::new(now_us))
@@ -1805,7 +1827,7 @@ impl Shell {
         let mut timings = FrameTimings::default();
         view.adopt_render(job, deadlines, &mut timings);
         self.has_adopted_job = true;
-        view.request_fault_symbol(&self.net);
+        view.request_fault_symbol(&self.net, &mut self.pins);
         let requested_focus = self.get_view(index).get_solver().get_requested_focus();
         let is_active = index == self.get_tab().active_view;
         // @INVARIANT A focus request loses to text typed or a field picked after its job left, read before the adoption because a field the job dropped looks like unsent input after it
@@ -2479,7 +2501,7 @@ impl Shell {
     fn reload_view(&mut self, index: usize, window_w: u32, window_h: u32) {
         self.cancel_pointer_buttons();
         self.get_view_mut(index).input.tips.clear();
-        if self.tabs[self.active].views[index].reload(&self.net) {
+        if self.tabs[self.active].views[index].reload(&self.net, &mut self.pins) {
             self.end_drag();
             self.wheel_latch = None;
             self.send_view_opening_frame(index, window_w, window_h);
@@ -2537,9 +2559,14 @@ impl Shell {
         if in_new_view && tab.views.len() == MAX_VIEWS {
             return;
         }
-        let opened = match self.get_address_edit() {
-            Some(edit) => View::open(edit.get_text(), &self.net),
-            None => tab.get_active_view().clone_fresh(&self.net),
+        let text = self
+            .get_address_edit()
+            .map(|edit| edit.get_text().to_owned());
+        let opened = match text {
+            Some(text) => View::open(&text, &self.net, &mut self.pins),
+            None => self.tabs[self.active]
+                .get_active_view()
+                .clone_fresh(&self.net, &mut self.pins),
         };
         match opened {
             Ok(view) if in_new_view => {
@@ -2603,7 +2630,7 @@ impl Shell {
                 self.start_scrollbar_drag(view_index, bar, now);
                 return;
             }
-            self.press_view(unit);
+            self.press_view(unit, window_w, window_h);
             return;
         }
         self.input.pressed_shell_id = shell_hot_id;
@@ -2622,7 +2649,7 @@ impl Shell {
         }
     }
 
-    fn press_view(&mut self, unit: TextUnit) {
+    fn press_view(&mut self, unit: TextUnit, window_w: u32, window_h: u32) {
         let view_index = self.find_pointer_view(0);
         if let Some(index) = view_index {
             self.get_view_mut(index).bar_reveal = BarReveal::None;
@@ -2650,6 +2677,15 @@ impl Shell {
                 self.get_view_mut(index).set_keyboard_focus(focus_id);
                 self.settings.apply_action(action);
                 self.rebuild_from_settings();
+                return;
+            }
+            if self.get_view(index).find_pin_failure().is_some()
+                && let Some(action) = find_pin_failure_action(clicked_id)
+            {
+                self.get_view_mut(index).input.pressed_id = clicked_id;
+                let focus_id = self.find_press_focus(index, clicked_id);
+                self.get_view_mut(index).set_keyboard_focus(focus_id);
+                self.apply_pin_failure_action(index, action, window_w, window_h);
                 return;
             }
             let drag_cursor = self
@@ -2702,7 +2738,7 @@ impl Shell {
     fn find_press_focus(&self, index: usize, clicked_id: u64) -> u64 {
         let view = self.get_view(index);
         let takes_focus = clicked_id != 0
-            && view.is_running()
+            && (view.is_running() || view.find_pin_failure().is_some())
             && view.input.field_edit.is_none()
             && view.get_solver().find_focusable_index(clicked_id).is_some();
         if takes_focus { clicked_id } else { 0 }
@@ -2956,10 +2992,13 @@ impl Shell {
     }
 
     fn open_address(&mut self, window_w: u32, window_h: u32) {
-        let Some(edit) = self.get_address_edit() else {
+        let Some(text) = self
+            .get_address_edit()
+            .map(|edit| edit.get_text().to_owned())
+        else {
             return;
         };
-        let opened = View::open(edit.get_text(), &self.net);
+        let opened = View::open(&text, &self.net, &mut self.pins);
         let index = self.get_tab().active_view;
         self.load_into_view(index, opened, window_w, window_h);
     }
@@ -2987,6 +3026,57 @@ impl Shell {
                 self.send_view_opening_frame(index, window_w, window_h);
             }
             Err(message) => tab.open_error = Some(message),
+        }
+    }
+
+    fn apply_pin_failure_action(
+        &mut self,
+        index: usize,
+        action: PinFailureAction,
+        window_w: u32,
+        window_h: u32,
+    ) {
+        self.input.pending_shell_change = true;
+        let Some((remote, error)) = self.get_view(index).find_pin_failure() else {
+            return;
+        };
+        let (remote, error) = (remote.clone(), error.clone());
+        match action {
+            PinFailureAction::Leave => {
+                let home = View::from_page(HostPage::Home);
+                self.load_into_view(index, Ok(home), window_w, window_h);
+            }
+            PinFailureAction::Reload => self.reload_view(index, window_w, window_h),
+            PinFailureAction::TrustNewKey => {
+                if let LoadError::PinMismatch {
+                    shown,
+                    source: KeySource::Server,
+                    ..
+                } = error
+                {
+                    self.pins.trust_key(&remote, shown);
+                    self.reload_view(index, window_w, window_h);
+                }
+            }
+            PinFailureAction::OpenWithoutLinkKey => {
+                if let LoadError::PinMismatch {
+                    source: KeySource::Link,
+                    ..
+                } = error
+                {
+                    let view =
+                        View::open_remote(remote.clone_without_key(), &self.net, &mut self.pins);
+                    self.load_into_view(index, Ok(view), window_w, window_h);
+                }
+            }
+            PinFailureAction::StartNewStore => {
+                if let LoadError::PinStore(PinStoreError::Damaged(_)) = error {
+                    match self.pins.set_damaged_file_aside() {
+                        Ok(()) => self.reload_view(index, window_w, window_h),
+                        Err(message) => self.get_tab_mut().open_error = Some(message),
+                    }
+                }
+            }
         }
     }
 
@@ -3321,7 +3411,8 @@ impl Shell {
     // is and keeps the key
     fn move_keyboard_focus(&mut self, is_backward: bool) -> bool {
         let index = self.get_tab().active_view;
-        if !self.get_view(index).is_running() {
+        let view = self.get_view(index);
+        if !view.is_running() && view.find_pin_failure().is_none() {
             return true;
         }
         self.wait_for_job_out(index);
@@ -3489,7 +3580,7 @@ impl Shell {
     }
 
     // The page of the settings runs the action of the control as a click does, and a guest gets the control as `clicked_id`
-    fn press_keyboard_focus(&mut self) -> bool {
+    fn press_keyboard_focus(&mut self, window_w: u32, window_h: u32) -> bool {
         let index = self.get_tab().active_view;
         self.solve_view_hit_test(index);
         let view = self.get_view(index);
@@ -3502,6 +3593,12 @@ impl Shell {
             if let Some(action) = find_settings_action(id, &self.settings.values) {
                 self.settings.apply_action(action);
                 self.rebuild_from_settings();
+            }
+            return true;
+        }
+        if view.find_pin_failure().is_some() {
+            if let Some(action) = find_pin_failure_action(id) {
+                self.apply_pin_failure_action(index, action, window_w, window_h);
             }
             return true;
         }
@@ -3520,6 +3617,7 @@ impl Shell {
         logical_key: &Key,
         text: Option<&str>,
         repeat: bool,
+        [window_w, window_h]: [u32; 2],
     ) -> Option<bool> {
         let is_control_key = matches!(
             logical_key,
@@ -3566,7 +3664,7 @@ impl Shell {
         {
             self.get_view_mut(index).input.keyboard_focus = next_id;
             if next_id != focused_id || !is_toggled {
-                self.press_keyboard_focus();
+                self.press_keyboard_focus(window_w, window_h);
             }
             if self.get_view(index).input.keyboard_focus == next_id {
                 self.solve_view_hit_test(index);

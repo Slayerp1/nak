@@ -126,7 +126,7 @@ fn load(
     ticket: u64,
     len: usize,
 ) -> bool {
-    net.load(remote, ticket);
+    net.load(remote, None, ticket);
     let (received, payload) = wait_for_result(loads);
     assert_eq!(received, ticket);
     let fetched = match payload {

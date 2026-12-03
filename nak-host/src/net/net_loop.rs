@@ -25,6 +25,7 @@ use super::{
     FetchedBody, LoadError, LoadResult, LoadTimings, RemoteLoad, Transports, WakeProxy,
     build_failure, notify,
 };
+use crate::pins::HostPin;
 use nak_transport::{
     Clock, ConnectRacer, RacerAction, SystemClock, TLS_MUX_SCRATCH_SIZE, TlsMux, Transport,
     UDP_RECV_BATCH_SIZE, UDP_RECV_BUFFER_SIZE, UdpPort, UdpRecvOutcome, build_client_quic_config,
@@ -50,6 +51,7 @@ pub(super) enum Command {
     Load {
         ticket: u64,
         remote: RemoteAddress,
+        pin: Option<HostPin>,
         kind: JobKind,
     },
     Cancel {
@@ -188,8 +190,9 @@ impl NetLoop {
                 Ok(Command::Load {
                     ticket,
                     remote,
+                    pin,
                     kind,
-                }) => self.start_job(ticket, &remote, kind, now),
+                }) => self.start_job(ticket, &remote, pin, kind, now),
                 Ok(Command::Cancel { ticket }) => self.cancel_job(ticket),
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return false,
                 Err(TryRecvError::Empty) => return true,
@@ -199,33 +202,73 @@ impl NetLoop {
         }
     }
 
-    fn start_job(&mut self, ticket: u64, remote: &RemoteAddress, kind: JobKind, now: Instant) {
+    /// A job whose pin refuses the key the origin connected with retires that origin, so its jobs race again on a fresh
+    /// handshake and a failure page shows the key of that handshake.
+    fn start_job(
+        &mut self,
+        ticket: u64,
+        remote: &RemoteAddress,
+        pin: Option<HostPin>,
+        kind: JobKind,
+        now: Instant,
+    ) {
         let key = OriginKey {
             host: remote.host().clone(),
             port: remote.port(),
             expected: remote.key().copied(),
         };
         let job = Job::new(ticket, kind, remote.route(), now);
-        if let Some(origin) = self.origins.get_mut(&key) {
-            origin.jobs.push(job);
-            return;
+        let is_other = pin.is_some_and(|pin| self.has_other_identity(&key, &pin.genesis));
+        if is_other {
+            self.configs.forget(&key);
         }
+        let is_retired = is_other
+            && (self.origins.get(&key))
+                .is_some_and(|origin| !matches!(origin.phase, Phase::Resolving));
+        let mut origin = if is_retired {
+            let mut origin = self.origins.remove(&key).expect("checked above");
+            let phase = mem::replace(&mut origin.phase, Phase::Resolving);
+            self.retire_phase(&key, phase, now);
+            origin.forget_sent(Transport::Quic);
+            origin.forget_sent(Transport::Tcp);
+            origin
+        } else if let Some(origin) = self.origins.get_mut(&key) {
+            origin.jobs.push(job);
+            origin.pin = pin;
+            return;
+        } else {
+            Origin {
+                jobs: Vec::new(),
+                phase: Phase::Resolving,
+                pin,
+            }
+        };
+        origin.jobs.push(job);
+        origin.pin = pin;
         match self.start_lookup(&key, now) {
             Ok(phase) => {
-                self.origins.insert(
-                    key,
-                    Origin {
-                        jobs: vec![job],
-                        phase,
-                    },
-                );
+                origin.phase = phase;
+                self.origins.insert(key, origin);
             }
-            Err(error) => notify(
-                &self.results,
-                &self.wake,
-                build_failure(job.ticket, &job.kind, &error),
-            ),
+            Err(error) => origin.fail_jobs(&error, &self.results, &self.wake),
         }
+    }
+
+    fn has_other_identity(&mut self, key: &OriginKey, genesis: &[u8; 32]) -> bool {
+        let is_other = |identity: [u8; 32]| identity != *genesis;
+        let has_cached = self
+            .configs
+            .entries
+            .get(key)
+            .and_then(|entry| entry.last_identity)
+            .is_some_and(is_other);
+        has_cached
+            || self.origins.get_mut(key).is_some_and(|origin| {
+                origin
+                    .phase
+                    .conns_mut()
+                    .any(|conn| conn.publisher.is_some_and(is_other))
+            })
     }
 
     /// Starts racing immediately for IP literals, or spawns a DNS lookup thread that wakes the loop on completion.
@@ -331,7 +374,7 @@ impl NetLoop {
         let mut race = Box::new(Race {
             address,
             remaining,
-            server_name: format_server_name(&key.host),
+            server_name: key.host.format_server_name(),
             racer: ConnectRacer::new(now),
             quic: None,
             tcp: None,
@@ -342,7 +385,7 @@ impl NetLoop {
         });
         if !self.transports.quic {
             let action = race.racer.on_quic_terminal_error();
-            self.act_on(&mut race, action, now);
+            self.act_on(key, &mut race, action, now);
             return Ok(race);
         }
         match self.connect_quic(address, configs.quic, &race.server_name, now) {
@@ -350,7 +393,7 @@ impl NetLoop {
             Err(error) => {
                 race.quic_error = Some(AttemptError::Connect(error));
                 let action = race.racer.on_quic_terminal_error();
-                self.act_on(&mut race, action, now);
+                self.act_on(key, &mut race, action, now);
             }
         }
         Ok(race)
@@ -392,12 +435,18 @@ impl NetLoop {
         Ok(self.udp[family].as_mut().expect("bound above"))
     }
 
-    fn act_on(&mut self, race: &mut Race, action: Option<RacerAction>, now: Instant) {
+    fn act_on(
+        &mut self,
+        key: &OriginKey,
+        race: &mut Race,
+        action: Option<RacerAction>,
+        now: Instant,
+    ) {
         match action {
             Some(RacerAction::StartTcp) => self.start_tcp(race, now),
             Some(RacerAction::AbortTcp) => {
                 if let Some(conn) = race.tcp.take() {
-                    self.retire_conn(conn, now);
+                    self.retire_conn(key, conn, now);
                 }
             }
             None => {}
@@ -591,10 +640,10 @@ impl NetLoop {
         };
         origin.phase = phase;
         origin.clear_idle_probe();
-        self.retire_idle_tcp_side(origin, now);
+        self.retire_idle_tcp_side(key, origin, now);
         if origin.jobs.is_empty() && !matches!(origin.phase, Phase::Live { .. }) {
             let phase = mem::replace(&mut origin.phase, Phase::Resolving);
-            self.retire_phase(phase, now);
+            self.retire_phase(key, phase, now);
             return false;
         }
         true
@@ -610,7 +659,7 @@ impl NetLoop {
     ) -> RaceStep {
         if race.racer.poll_timeout().is_some_and(|at| at <= now) {
             let action = race.racer.handle_timeout(now);
-            self.act_on(&mut race, action, now);
+            self.act_on(key, &mut race, action, now);
         }
         for transport in [Transport::Quic, Transport::Tcp] {
             let Some(mut conn) = race.slot_mut(transport).take() else {
@@ -618,17 +667,34 @@ impl NetLoop {
             };
             if conn.started + HANDSHAKE_TIMEOUT <= now && conn.publisher.is_none() {
                 let error = AttemptError::Connect("connection handshake timed out".to_owned());
-                self.lose(&mut race, transport, error, origin, conn, now);
+                self.lose(key, &mut race, transport, error, origin, conn, now);
                 continue;
             }
-            if conn.can_send_early() {
+            if conn.can_send_early() && self.configs.allows_early(key, origin.pin.as_ref()) {
                 origin.send_jobs(&mut conn, true, now, false);
             }
-            let mut connected = None;
+            let mut is_connected = false;
             let mut failure = None;
+            // @SECURITY The key is judged and recorded where its signal stands in the batch, so a server that connects and
+            // closes in one batch of datagrams cannot leave the ticket of an unjudged key in the config of the origin
             for signal in conn.take_signals(now, now_secs) {
                 match signal {
-                    Signal::Connected { not_after } => connected = Some(not_after),
+                    Signal::Connected { not_after } => {
+                        let shown = conn
+                            .publisher
+                            .expect("a connection reads its key before it signals");
+                        if let Some(saved) = origin.pin
+                            && saved.genesis != shown
+                        {
+                            failure = Some(AttemptError::PinMismatch { saved, shown });
+                            break;
+                        }
+                        self.configs.record_identity(key, shown, transport);
+                        if transport == Transport::Quic {
+                            self.configs.record_not_after(key, not_after);
+                        }
+                        is_connected = true;
+                    }
                     Signal::Failed(error) => {
                         failure = Some(error);
                         break;
@@ -636,21 +702,21 @@ impl NetLoop {
                     signal => origin.deliver(&mut conn, signal, now, &self.results, &self.wake),
                 }
             }
+            if let Some(error @ AttemptError::PinMismatch { .. }) = failure {
+                return self.refuse_pin_mismatch(key, race, transport, error, conn, now);
+            }
             if let Some(error) = failure {
-                self.lose(&mut race, transport, error, origin, conn, now);
+                self.lose(key, &mut race, transport, error, origin, conn, now);
                 continue;
             }
-            if let Some(not_after) = connected {
-                if transport == Transport::Quic {
-                    self.configs.record_not_after(key, not_after);
-                }
+            if is_connected {
                 if !conn.keeps_early_streams() {
                     origin.forget_sent(transport);
                 }
                 match transport {
                     Transport::Quic => {
                         let action = race.racer.on_quic_connected();
-                        self.act_on(&mut race, action, now);
+                        self.act_on(key, &mut race, action, now);
                     }
                     Transport::Tcp => race.racer.on_tcp_connected(),
                 }
@@ -665,7 +731,7 @@ impl NetLoop {
                     .expect("a transport wins with its connection");
                 let mut side = race.quic.take();
                 if let Some(conn) = race.tcp.take() {
-                    self.retire_conn(conn, now);
+                    self.retire_conn(key, conn, now);
                 }
                 if let Some(quic) = &mut side {
                     origin.take_back_sent(quic);
@@ -676,6 +742,30 @@ impl NetLoop {
             ConnectRacer::Lost => RaceStep::Lost(race),
             _ => RaceStep::Racing(race),
         }
+    }
+
+    /// A key the pin refuses ends the origin, so the other transport and the next address are not tried.
+    fn refuse_pin_mismatch(
+        &mut self,
+        key: &OriginKey,
+        mut race: Box<Race>,
+        transport: Transport,
+        error: AttemptError,
+        conn: Conn,
+        now: Instant,
+    ) -> RaceStep {
+        for conn in [Some(conn), race.quic.take(), race.tcp.take()]
+            .into_iter()
+            .flatten()
+        {
+            self.retire_conn(key, conn, now);
+        }
+        self.configs.forget(key);
+        match transport {
+            Transport::Quic => race.quic_error = Some(error),
+            Transport::Tcp => race.tcp_error = Some(error),
+        }
+        RaceStep::Lost(race)
     }
 
     fn race_next_address(
@@ -727,7 +817,7 @@ impl NetLoop {
             side = self.step_quic_side(key, origin, &mut main, quic, now, now_secs);
         }
         if let Some(tcp) = side.take_if(|conn| conn.transport() == Transport::Tcp) {
-            side = self.step_tcp_side(origin, tcp, now, now_secs);
+            side = self.step_tcp_side(key, origin, tcp, now, now_secs);
         }
         let mut failure = None;
         for signal in main.take_signals(now, now_secs) {
@@ -752,13 +842,13 @@ impl NetLoop {
         let Some(error) = lost else {
             return self.keep_live(key, origin, main, side, now, now_secs);
         };
-        self.retire_conn(main, now);
+        self.retire_conn(key, main, now);
         if let Some(tcp) = side.take_if(|conn| conn.transport() == Transport::Tcp) {
             origin.keep_jobs_sent_on(Transport::Quic, &error, &self.results, &self.wake);
             return self.keep_live(key, origin, tcp, None, now, now_secs);
         }
         if let Some(quic) = side {
-            self.retire_conn(quic, now);
+            self.retire_conn(key, quic, now);
         }
         origin.keep_jobs_to_race_again(&error, &self.results, &self.wake);
         self.race_again(key, origin, now)
@@ -777,28 +867,33 @@ impl NetLoop {
         now_secs: u64,
     ) -> Option<Conn> {
         if side.started + HANDSHAKE_TIMEOUT <= now {
-            self.retire_conn(side, now);
+            self.retire_conn(key, side, now);
             return None;
         }
-        let mut connected = None;
+        let mut is_connected = false;
         for signal in side.take_signals(now, now_secs) {
             match signal {
-                Signal::Connected { not_after } => connected = Some(not_after),
+                Signal::Connected { not_after } => {
+                    let Some(shown) = side.publisher.filter(|_| side.publisher == main.publisher)
+                    else {
+                        self.configs.forget(key);
+                        self.retire_conn(key, side, now);
+                        return None;
+                    };
+                    self.configs.record_identity(key, shown, Transport::Quic);
+                    self.configs.record_not_after(key, not_after);
+                    is_connected = true;
+                }
                 Signal::Failed(_) => {
-                    self.retire_conn(side, now);
+                    self.retire_conn(key, side, now);
                     return None;
                 }
                 Signal::Bytes { .. } | Signal::End { .. } | Signal::Reset { .. } => {}
             }
         }
-        let Some(not_after) = connected else {
+        if !is_connected {
             return Some(side);
-        };
-        if side.publisher != main.publisher {
-            self.retire_conn(side, now);
-            return None;
         }
-        self.configs.record_not_after(key, not_after);
         mem::swap(main, &mut side);
         origin.send_jobs(main, false, now, false);
         Some(side)
@@ -806,6 +901,7 @@ impl NetLoop {
 
     fn step_tcp_side(
         &mut self,
+        key: &OriginKey,
         origin: &mut Origin,
         mut side: Conn,
         now: Instant,
@@ -814,7 +910,7 @@ impl NetLoop {
         for signal in side.take_signals(now, now_secs) {
             match signal {
                 Signal::Failed(error) => {
-                    self.retire_conn(side, now);
+                    self.retire_conn(key, side, now);
                     let error = error.into_lost_error();
                     origin.keep_jobs_sent_on(Transport::Tcp, &error, &self.results, &self.wake);
                     return None;
@@ -839,7 +935,7 @@ impl NetLoop {
                 return Some(Phase::Live { main, side });
             }
             for conn in [Some(main), side].into_iter().flatten() {
-                self.retire_conn(conn, now);
+                self.retire_conn(key, conn, now);
             }
             return self.race_again(key, origin, now);
         }
@@ -860,7 +956,7 @@ impl NetLoop {
         }
     }
 
-    fn retire_idle_tcp_side(&mut self, origin: &mut Origin, now: Instant) {
+    fn retire_idle_tcp_side(&mut self, key: &OriginKey, origin: &mut Origin, now: Instant) {
         let has_tcp_side = matches!(
             &origin.phase,
             Phase::Live { side: Some(side), .. } if side.transport() == Transport::Tcp
@@ -871,12 +967,13 @@ impl NetLoop {
         if let Phase::Live { side, .. } = &mut origin.phase
             && let Some(tcp) = side.take()
         {
-            self.retire_conn(tcp, now);
+            self.retire_conn(key, tcp, now);
         }
     }
 
     fn lose(
         &mut self,
+        key: &OriginKey,
         race: &mut Race,
         transport: Transport,
         error: AttemptError,
@@ -885,12 +982,12 @@ impl NetLoop {
         now: Instant,
     ) {
         origin.forget_sent(transport);
-        self.retire_conn(conn, now);
+        self.retire_conn(key, conn, now);
         match transport {
             Transport::Quic => {
                 race.quic_error = Some(error);
                 let action = race.racer.on_quic_terminal_error();
-                self.act_on(race, action, now);
+                self.act_on(key, race, action, now);
             }
             Transport::Tcp => {
                 let is_refused = matches!(error, AttemptError::Refused(_));
@@ -902,9 +999,9 @@ impl NetLoop {
                     && let Some(quic) = race.quic.take()
                 {
                     origin.forget_sent(Transport::Quic);
-                    self.retire_conn(quic, now);
+                    self.retire_conn(key, quic, now);
                     let action = race.racer.on_quic_terminal_error();
-                    self.act_on(race, action, now);
+                    self.act_on(key, race, action, now);
                 }
             }
         }
@@ -913,29 +1010,35 @@ impl NetLoop {
     fn end_origin(&mut self, key: &OriginKey, error: LoadError, now: Instant) {
         if let Some(mut origin) = self.origins.remove(key) {
             origin.fail_jobs(&error, &self.results, &self.wake);
-            self.retire_phase(origin.phase, now);
+            self.retire_phase(key, origin.phase, now);
         }
     }
 
-    fn retire_phase(&mut self, phase: Phase, now: Instant) {
+    fn retire_phase(&mut self, key: &OriginKey, phase: Phase, now: Instant) {
         match phase {
             Phase::Resolving => {}
             Phase::Racing(race) => {
                 for conn in [race.quic, race.tcp].into_iter().flatten() {
-                    self.retire_conn(conn, now);
+                    self.retire_conn(key, conn, now);
                 }
             }
             Phase::Live { main, side } => {
                 for conn in [Some(main), side].into_iter().flatten() {
-                    self.retire_conn(conn, now);
+                    self.retire_conn(key, conn, now);
                 }
             }
         }
     }
 
-    fn retire_conn(&mut self, conn: Conn, now: Instant) {
+    fn retire_conn(&mut self, key: &OriginKey, conn: Conn, now: Instant) {
+        let is_unjudged = conn.publisher.is_none();
         match conn.link {
             Link::Quic(mut quic) => {
+                // @SECURITY rustls stores the ticket of a server as soon as its handshake ends, so a connection retired
+                // before its key was judged takes the config of the origin with it
+                if is_unjudged && !quic.connection.crypto_session().is_handshaking() {
+                    self.configs.forget(key);
+                }
                 quic.connection
                     .close(now, VarInt::from_u32(0), bytes::Bytes::new());
                 self.closing.push(quic);
@@ -1048,7 +1151,7 @@ impl NetLoop {
             .collect();
         for key in idle {
             if let Some(origin) = self.origins.remove(&key) {
-                self.retire_phase(origin.phase, now);
+                self.retire_phase(&key, origin.phase, now);
             }
         }
     }
@@ -1062,6 +1165,13 @@ fn decide_after_lost(
     last_error: Option<LoadError>,
 ) -> LostStep {
     let errors = [tcp, quic];
+    if let Some(error) = errors
+        .iter()
+        .flatten()
+        .find(|error| matches!(error, AttemptError::PinMismatch { .. }))
+    {
+        return LostStep::Fail(error.clone().into_load_error());
+    }
     if errors
         .iter()
         .flatten()
@@ -1095,13 +1205,6 @@ fn find_tcp(origins: &mut HashMap<OriginKey, Origin>, token: Token) -> Option<&m
         .flat_map(|origin| origin.phase.conns_mut())
         .filter_map(Conn::tcp_mut)
         .find(|conn| conn.token == token)
-}
-
-fn format_server_name(host: &Host) -> String {
-    match host {
-        Host::Name(name) => name.clone(),
-        Host::Ip(ip) => ip.to_string(),
-    }
 }
 
 fn calculate_us(from: Instant, to: Instant) -> f64 {
@@ -1149,6 +1252,8 @@ enum RaceStep {
 struct Origin {
     jobs: Vec<Job>,
     phase: Phase,
+    /// The pin the newest job of the origin brought, which every connection of the origin is judged by.
+    pin: Option<HostPin>,
 }
 
 impl Origin {
@@ -1447,6 +1552,7 @@ impl ConfigCache {
                     configs: Configs { quic, tcp },
                     not_after: None,
                     last_use: 0,
+                    last_identity: None,
                 },
             );
         }
@@ -1460,6 +1566,32 @@ impl ConfigCache {
             entry.not_after = Some(not_after);
         }
     }
+
+    /// Keeps the config of an origin to the tickets of one key. Only QUIC records the key, since the TCP config does not
+    /// hold a ticket.
+    fn record_identity(&mut self, key: &OriginKey, identity: [u8; 32], transport: Transport) {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        if entry.last_identity.is_some_and(|last| last != identity) {
+            self.entries.remove(key);
+        } else if transport == Transport::Quic {
+            entry.last_identity = Some(identity);
+        }
+    }
+
+    fn forget(&mut self, key: &OriginKey) {
+        self.entries.remove(key);
+    }
+
+    /// A request leaves in 0-RTT for a pinned origin only on a ticket of the pinned key.
+    fn allows_early(&self, key: &OriginKey, pin: Option<&HostPin>) -> bool {
+        pin.is_none_or(|pin| {
+            self.entries
+                .get(key)
+                .is_some_and(|entry| entry.last_identity == Some(pin.genesis))
+        })
+    }
 }
 
 /// Per-origin client configs cached across connections so subsequent QUIC handshakes can resume in 0-RTT.
@@ -1467,6 +1599,7 @@ struct CachedConfig {
     configs: Configs,
     not_after: Option<u64>,
     last_use: u64,
+    last_identity: Option<[u8; 32]>,
 }
 
 #[derive(Clone)]

@@ -10,6 +10,7 @@ use std::thread::{self, JoinHandle};
 use mio::Waker;
 use winit::event_loop::EventLoopProxy;
 
+use crate::pins::{HostPin, PinStoreError};
 use crate::sandbox::NakVerifyError;
 use job::JobKind;
 use nak_abi::nak_file::MAX_IMAGE_SIZE;
@@ -71,6 +72,25 @@ pub enum LoadError {
     PublisherMismatch,
     Verify(NakVerifyError),
     Sandbox(String),
+    PinStore(PinStoreError),
+    PinMismatch {
+        saved: HostPin,
+        shown: [u8; 32],
+        source: KeySource,
+    },
+    Rollback {
+        floor: u32,
+        version: u32,
+    },
+}
+
+impl LoadError {
+    pub fn is_pin_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::PinStore(_) | Self::PinMismatch { .. } | Self::Rollback { .. }
+        )
+    }
 }
 
 impl fmt::Display for LoadError {
@@ -102,8 +122,32 @@ impl fmt::Display for LoadError {
             }
             Self::Verify(error) => write!(f, "app verification failed: {error:?}"),
             Self::Sandbox(error) => write!(f, "failed to initialize guest sandbox: {error}"),
+            Self::PinStore(PinStoreError::Damaged(reason)) => {
+                write!(f, "the saved keys cannot be read: {reason}")
+            }
+            Self::PinStore(PinStoreError::Newer) => {
+                f.write_str("the saved keys were written by a newer nak")
+            }
+            Self::PinMismatch {
+                source: KeySource::Server,
+                ..
+            } => f.write_str("the server showed another key than the one saved for this host"),
+            Self::PinMismatch {
+                source: KeySource::Link,
+                ..
+            } => f.write_str("the link names another key than the one saved for this host"),
+            Self::Rollback { floor, version } => write!(
+                f,
+                "app version {version} is older than version {floor}, which this computer already ran"
+            ),
         }
     }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KeySource {
+    Link,
+    Server,
 }
 
 pub struct LoadResult {
@@ -156,18 +200,26 @@ impl NetClient {
         }
     }
 
-    pub fn load(&self, remote: &RemoteAddress, ticket: u64) {
+    pub fn load(&self, remote: &RemoteAddress, pin: Option<HostPin>, ticket: u64) {
         self.send(Command::Load {
             ticket,
             remote: remote.clone(),
+            pin,
             kind: JobKind::Image,
         });
     }
 
-    pub fn fetch_symbols(&self, remote: &RemoteAddress, slug: &str, ticket: u64) {
+    pub fn fetch_symbols(
+        &self,
+        remote: &RemoteAddress,
+        pin: Option<HostPin>,
+        slug: &str,
+        ticket: u64,
+    ) {
         self.send(Command::Load {
             ticket,
             remote: remote.clone(),
+            pin,
             kind: JobKind::Symbols {
                 slug: slug.to_owned(),
             },

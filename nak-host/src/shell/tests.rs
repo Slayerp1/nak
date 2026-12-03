@@ -24,6 +24,10 @@ use crate::layout::{
 use crate::measure::measure;
 use crate::net::test_support::{LocalServer, build_idle_client};
 use crate::net::{FetchedBody, LoadError, LoadTimings, RemoteLoad};
+use crate::pins::tests::{
+    KEY_A, PINNED_SECS, build_memory_pins, build_test_image, open_store, record,
+};
+use crate::pins::{KeyStatus, PINS_FILE_NAME};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::{ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
 use crate::sandbox::test_support::{
@@ -43,7 +47,8 @@ use crate::settings::tests::read_temp_settings;
 use crate::settings::{Settings, SettingsAction};
 use crate::tooltip::TOOLTIP_DELAY;
 use crate::view::tests::{
-    SentEvent, build_image_table, open_picture_view, open_rodata_picture_view,
+    PUBLIC_ADDRESS, SentEvent, build_fetched_body, build_image_table, find_pin_failure_button,
+    open_picture_view, open_rodata_picture_view, parse_public_remote, parse_public_remote_with_key,
 };
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
 use decode_threads::DecodeReply;
@@ -500,9 +505,12 @@ fn a_reload_forgets_the_inspected_element_and_the_selection() {
 #[test]
 fn a_long_load_error_wraps_inside_its_pane_and_keeps_the_reload_button_inside() {
     let remote = RemoteAddress::parse("nak://127.0.0.1:1/hello").unwrap();
-    let mut view = View::open_remote(remote, &build_idle_client());
+    let mut view = View::open_remote(remote, &build_idle_client(), &mut build_memory_pins());
     let message = "word ".repeat(40);
-    view.finish_load(Err(LoadError::Connect(message.trim_end().to_owned())));
+    view.finish_load(
+        Err(LoadError::Connect(message.trim_end().to_owned())),
+        &mut build_memory_pins(),
+    );
     let mut shell = Shell::new(view);
     shell.render_opening_frame(400, 300);
     shell.body_rect = calculate_body_rect(400, 300, DEFAULT_SCALE_PERMILLE);
@@ -547,6 +555,189 @@ fn a_failed_guest_does_not_run_again_when_its_tab_comes_back() {
     assert!(shell.get_view(0).get_banner().is_some());
 }
 
+// Catches a link page that cannot leave its link key behind, and a load without the key that the saved key does not check
+#[test]
+fn a_press_on_open_without_the_link_key_sends_one_load_that_reads_pinned() {
+    let (mut shell, loads) = open_idle_shell(None);
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    record(&mut shell.pins, &parse_public_remote(), publisher, 1);
+    let link = parse_public_remote_with_key(&KEY_A);
+    let view = View::open_remote(link, &shell.net, &mut shell.pins);
+    assert!(loads.try_recv().is_err());
+    shell.tabs[0].views[0] = view;
+    shell.render_opening_frame(1280, 800);
+    FrameBuffers::new().draw(&mut shell);
+    assert!(find_pin_failure_button(shell.get_view(0), PinFailureAction::TrustNewKey).is_none());
+    press_pin_failure_button(&mut shell, PinFailureAction::OpenWithoutLinkKey);
+    assert_eq!(loads.try_iter().count(), 1);
+    assert_eq!(shell.get_view(0).get_address(), PUBLIC_ADDRESS);
+    let Shell { tabs, pins, .. } = &mut shell;
+    tabs[0].views[0].finish_load(Ok(build_fetched_body(publisher, "app")), pins);
+    let guest = shell.get_view(0).get_guest().expect("the address loads");
+    assert_eq!(guest.key_status(), KeyStatus::Pinned);
+}
+
+// Catches a trusted key that loses the floors of the old key, or a reload after it that meets the same page
+#[test]
+fn trust_new_key_replaces_the_pin_of_the_host_and_keeps_the_floor_of_the_old_key() {
+    let dir = TempDir::create("shell-trust-new-key");
+    let (mut shell, loads) = open_idle_shell(Some(&dir));
+    record(&mut shell.pins, &parse_public_remote(), KEY_A, 4);
+    open_failed_load(&mut shell, &loads);
+    assert!(matches!(
+        shell.get_view(0).find_pin_failure(),
+        Some((
+            _,
+            LoadError::PinMismatch {
+                source: KeySource::Server,
+                ..
+            }
+        ))
+    ));
+    FrameBuffers::new().draw(&mut shell);
+    press_pin_failure_button(&mut shell, PinFailureAction::TrustNewKey);
+    assert_eq!(loads.try_iter().count(), 1);
+    assert!(shell.get_view(0).is_loading());
+    shell.pins.wait_for_writes();
+    let mut store = open_store(&dir);
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    let saved = store.check_load(&parse_public_remote()).unwrap().unwrap();
+    assert_eq!(saved.genesis, publisher);
+    store.trust_key(&parse_public_remote(), KEY_A);
+    assert_eq!(
+        store.record_load(&parse_public_remote(), &build_test_image(KEY_A, 3)),
+        Err(LoadError::Rollback {
+            floor: 4,
+            version: 3
+        })
+    );
+}
+
+// Catches a press that leaves the damaged file in place, a name without the seconds of the press, and a store that
+// stays closed after it
+#[test]
+fn start_a_new_pin_store_sets_the_damaged_file_aside_and_the_next_load_leaves() {
+    let dir = TempDir::create("shell-new-pin-store");
+    fs::write(dir.path.join(PINS_FILE_NAME), b"damaged").unwrap();
+    let (mut shell, loads) = open_idle_shell(Some(&dir));
+    let view = View::open_remote(parse_public_remote(), &shell.net, &mut shell.pins);
+    assert!(loads.try_recv().is_err());
+    shell.tabs[0].views[0] = view;
+    shell.render_opening_frame(1280, 800);
+    FrameBuffers::new().draw(&mut shell);
+    press_pin_failure_button(&mut shell, PinFailureAction::StartNewStore);
+    let aside = dir
+        .path
+        .join(format!("known_origins.damaged-{PINNED_SECS}.bin"));
+    assert_eq!(fs::read(aside).unwrap(), b"damaged");
+    assert!(shell.get_view(0).is_loading());
+    assert_eq!(loads.try_iter().count(), 1);
+}
+
+// Catches a first load that leaves before the store of its data folder is read, and a start on the home page or a file
+// that reads the file
+#[test]
+fn a_remote_start_checks_the_store_before_its_load_and_other_starts_leave_it_unread() {
+    let dir = TempDir::create("shell-start-pins");
+    fs::write(dir.path.join(PINS_FILE_NAME), b"damaged").unwrap();
+    let data_dir = DataDir {
+        path: dir.path.clone(),
+        source: "test",
+    };
+    let shell = Shell::open_remote(parse_public_remote(), Some(&data_dir));
+    let view = shell.get_view(0);
+    assert!(!view.is_loading());
+    assert!(matches!(
+        view.find_pin_failure(),
+        Some((_, LoadError::PinStore(PinStoreError::Damaged(_))))
+    ));
+    let path = dir.path.join("local.nak");
+    fs::write(&path, counted_loop_image(1)).unwrap();
+    for view in [
+        View::from_page(HostPage::Home),
+        View::open_file(&path).unwrap(),
+    ] {
+        let mut shell = Shell::new(view);
+        shell.set_settings(read_temp_settings(&dir, Settings::default()));
+        assert_eq!(shell.pins.dir(), Some(dir.path.as_path()));
+        assert!(shell.pins.is_unread());
+    }
+}
+
+// Catches a write of the saved keys that fails without a word, whichever call took the answer of the writer
+#[test]
+fn a_write_of_the_saved_keys_that_the_folder_refuses_reaches_the_banner_of_the_settings() {
+    let dir = TempDir::create("shell-pins-write-error");
+    fs::create_dir(dir.path.join(format!("{PINS_FILE_NAME}.tmp"))).unwrap();
+    let (mut shell, _loads) = open_idle_shell(Some(&dir));
+    shell.set_settings(read_temp_settings(&dir, Settings::default()));
+    record(&mut shell.pins, &parse_public_remote(), KEY_A, 1);
+    shell.pins.wait_for_writes();
+    assert!(
+        shell
+            .pins
+            .check_load(&parse_public_remote())
+            .unwrap()
+            .is_some()
+    );
+    let error = shell
+        .pins
+        .write_error()
+        .expect("the folder refuses the write")
+        .to_owned();
+    assert!(shell.apply_loads(1280, 800));
+    assert_eq!(shell.settings.get_banner(), Some(error.as_str()));
+}
+
+// Catches a failure page whose buttons the keyboard cannot reach, since a failed View does not take the focus
+#[test]
+fn tab_reaches_leave_on_a_failure_page_and_enter_on_it_loads_the_home_page() {
+    let (mut shell, loads) = open_idle_shell(None);
+    record(&mut shell.pins, &parse_public_remote(), KEY_A, 1);
+    open_failed_load(&mut shell, &loads);
+    FrameBuffers::new().draw(&mut shell);
+    let leave = find_pin_failure_button(shell.get_view(0), PinFailureAction::Leave);
+    assert!(shell.move_keyboard_focus(false));
+    assert_eq!(Some(shell.get_view(0).input.keyboard_focus), leave);
+    assert!(shell.press_keyboard_focus(1280, 800));
+    assert!(shell.get_view(0).is_home_page());
+}
+
+// Catches a failure page whose buttons a short View hides below its edge without a way to scroll to them
+#[test]
+fn the_wheel_scrolls_a_failure_page_in_a_short_view_and_a_press_on_leave_loads_the_home_page() {
+    let (mut shell, loads) = open_idle_shell(None);
+    shell.settings.values.scroll.is_smooth = false;
+    record(&mut shell.pins, &parse_public_remote(), KEY_A, 1);
+    open_failed_load(&mut shell, &loads);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let view = shell.get_view(0);
+    let leave = find_pin_failure_button(view, PinFailureAction::Leave).unwrap();
+    let solver = view.get_solver();
+    let index = find_view_element(view, leave);
+    let column = solver.elements()[solver.elements()[index].parent_idx as usize].parent_idx;
+    let column = solver.get_node_rect(column as usize);
+    let button = solver.get_node_rect(index);
+    let page_y = solver.get_node_rect(0).y;
+    let short_h = (page_y + button.y + button.h - column.y) as u32;
+    buffers.draw_at(&mut shell, 1280, short_h);
+    let page = shell.get_view(0).get_solver().get_node_rect(0);
+    let button = shell.get_view(0).get_solver().get_node_rect(index);
+    assert!(
+        button.y + button.h > page.y + page.h,
+        "Leave sits under the edge of the View"
+    );
+    let [x, y] = [page.x + page.w / 2, page.y + page.h / 2];
+    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    buffers.draw_at(&mut shell, 1280, short_h);
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -3.0), Instant::now()));
+    buffers.draw_at(&mut shell, 1280, short_h);
+    assert!(shell.get_view(0).read_root_scroll() > 0);
+    click_view_element_at(&mut shell, &mut buffers, leave, [1280, short_h]);
+    assert!(shell.get_view(0).is_home_page());
+}
+
 // Catches a symbol reply that apply_loads drops or hands to no View, so a served crash never names its function.
 #[test]
 fn the_symbol_table_of_a_served_crash_reaches_the_banner_through_the_load_channel() {
@@ -560,7 +751,7 @@ fn the_symbol_table_of_a_served_crash_reaches_the_banner_through_the_load_channe
     let server = LocalServer::start(&dir, &TEST_KEY);
 
     let remote = RemoteAddress::parse(&server.format_link("/hang", None)).unwrap();
-    let mut shell = Shell::open_remote(remote);
+    let mut shell = Shell::open_remote(remote, None);
     let mut buffers = FrameBuffers::new();
     let read_banner = |shell: &Shell| shell.get_view(0).get_banner().map(|banner| banner.text);
     let give_up = Instant::now() + LOAD_WAIT;
@@ -586,7 +777,7 @@ fn the_symbol_table_comes_with_the_load_under_on_load_and_with_the_fault_under_o
 
     let open = |fetches_symbols_on_load: bool| {
         let remote = RemoteAddress::parse(&server.format_link("/hang", None)).unwrap();
-        let mut shell = Shell::open_remote(remote);
+        let mut shell = Shell::open_remote(remote, None);
         shell.settings.values.fetches_symbols_on_load = fetches_symbols_on_load;
         shell
     };
@@ -4897,7 +5088,7 @@ fn tab_walks_the_controls_of_a_guest_and_enter_or_space_presses_the_one_with_foc
     shell.get_view_mut(0).set_keyboard_focus(0);
     assert_eq!(buffers.draw(&mut shell).primitive_count + 1, with_ring);
     shell.get_view_mut(0).show_keyboard_focus(OPEN_MODAL);
-    assert!(shell.press_keyboard_focus());
+    assert!(shell.press_keyboard_focus(1280, 800));
     assert!(!shell.get_view(0).input.queue.has_waking_events());
     buffers.draw(&mut shell);
     assert_eq!(read_frame_clicked_id(&shell), OPEN_MODAL);
@@ -4909,7 +5100,7 @@ fn tab_walks_the_controls_of_a_guest_and_enter_or_space_presses_the_one_with_foc
         stops.push(shell.get_view(0).focused_id());
     }
     assert_eq!(stops, [CLOSE_MODAL, CLOSE_MODAL, CLOSE_MODAL]);
-    assert!(shell.press_keyboard_focus());
+    assert!(shell.press_keyboard_focus(1280, 800));
     buffers.draw(&mut shell);
     assert_eq!(read_frame_clicked_id(&shell), CLOSE_MODAL);
 
@@ -4940,7 +5131,7 @@ fn enter_on_a_focused_control_of_the_settings_page_runs_its_action() {
         SettingsAction::AlwaysShowAddressBar,
     );
     shell.get_view_mut(0).show_keyboard_focus(always.unwrap());
-    assert!(shell.press_keyboard_focus());
+    assert!(shell.press_keyboard_focus(1280, 800));
     let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
     assert_eq!(written, "address_bar=always\n");
 }
@@ -4960,7 +5151,7 @@ fn about_settings_radio_arrows_keep_focus_and_update_settings() {
     let always = id("settings_always_show_address_bar");
     shell.get_view_mut(0).show_keyboard_focus(auto_hide);
     // Activating the already-selected choice writes nothing to settings.cfg.
-    assert!(shell.press_keyboard_focus());
+    assert!(shell.press_keyboard_focus(1280, 800));
     assert!(!dir.path.join("settings.cfg").exists());
 
     // Alt+ArrowRight and Ctrl+ArrowRight do not move the radio or write settings.cfg.
@@ -4972,6 +5163,7 @@ fn about_settings_radio_arrows_keep_focus_and_update_settings() {
                 &Key::Named(NamedKey::ArrowRight),
                 None,
                 false,
+                [1280, 800],
             ),
             None
         );
@@ -4987,6 +5179,7 @@ fn about_settings_radio_arrows_keep_focus_and_update_settings() {
             &Key::Named(NamedKey::ArrowRight),
             None,
             false,
+            [1280, 800],
         ),
         Some(true)
     );
@@ -5012,6 +5205,7 @@ fn about_settings_radio_arrows_keep_focus_and_update_settings() {
             &Key::Named(NamedKey::ArrowLeft),
             None,
             true,
+            [1280, 800],
         ),
         Some(true)
     );
@@ -5090,9 +5284,13 @@ fn radio_group_arrows_move_focus_and_click_without_scrolling_the_page() {
         if key == NamedKey::Tab {
             return shell.move_keyboard_focus(shell.modifiers.shift_key());
         }
-        if let Some(handled) =
-            shell.apply_focused_control_key(PhysicalKey::Code(code), &logical, None, repeat)
-        {
+        if let Some(handled) = shell.apply_focused_control_key(
+            PhysicalKey::Code(code),
+            &logical,
+            None,
+            repeat,
+            [1280, 800],
+        ) {
             return handled;
         }
         if shell.apply_scroll_key(&logical, Instant::now()) {
@@ -5212,7 +5410,13 @@ fn a_press_gives_its_control_the_keyboard_focus_without_a_ring() {
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     let press_arrow = |shell: &mut Shell, key: NamedKey, code: KeyCode| {
-        shell.apply_focused_control_key(PhysicalKey::Code(code), &Key::Named(key), None, false)
+        shell.apply_focused_control_key(
+            PhysicalKey::Code(code),
+            &Key::Named(key),
+            None,
+            false,
+            [1280, 800],
+        )
     };
     let [small, medium] = [0, 1].map(|index| item_id(SHOWCASE_SIZE_ID_NAME, index));
     click_view_element(&mut shell, &mut buffers, small);
@@ -5412,7 +5616,13 @@ fn slider_keys_reach_the_guest_ahead_of_page_scroll() {
     for (code, named, repeat, _) in keys {
         let logical = Key::Named(named);
         assert_eq!(
-            shell.apply_focused_control_key(PhysicalKey::Code(code), &logical, None, repeat),
+            shell.apply_focused_control_key(
+                PhysicalKey::Code(code),
+                &logical,
+                None,
+                repeat,
+                [1280, 800]
+            ),
             Some(true)
         );
     }
@@ -5426,6 +5636,7 @@ fn slider_keys_reach_the_guest_ahead_of_page_scroll() {
                 &Key::Named(NamedKey::ArrowRight),
                 None,
                 false,
+                [1280, 800],
             ),
             None
         );
@@ -5787,7 +5998,7 @@ fn an_opening_frame_out_past_the_deadline_holds_up_one_frame_after_its_handler()
 fn a_remote_guest_counts_as_loading_until_its_opening_frame_is_adopted_even_with_no_elements() {
     let files = GuestFiles::write("remote_opening", 1);
     let server = LocalServer::start(&files.directory, &TEST_KEY);
-    let mut shell = Shell::open_remote(server.parse_link("/0"));
+    let mut shell = Shell::open_remote(server.parse_link("/0"), None);
     let give_up = Instant::now() + LOAD_WAIT;
     while !shell.apply_loads(1280, 800) {
         assert!(Instant::now() < give_up);
@@ -5899,8 +6110,14 @@ fn a_split_tab_lists_every_view_inside_its_label_with_the_dot_of_the_least_trust
     let open_remote_guest = |link: &str| {
         let image = counted_loop_image(1);
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-        let address = GuestAddress::Remote(RemoteAddress::parse(link).unwrap());
-        View::new(address, image, instance, None, 0.0, None)
+        let remote = RemoteAddress::parse(link).unwrap();
+        let key_status = if remote.key().is_some() {
+            KeyStatus::Verified
+        } else {
+            KeyStatus::Unsaved
+        };
+        let address = GuestAddress::Remote(remote);
+        View::new(address, image, instance, None, 0.0, None, key_status)
     };
     let find_tab_element = |shell: &Shell| {
         let tab_id = item_id(TAB_ID_NAME, shell.tabs[0].serial);
@@ -5978,8 +6195,8 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
     };
     let open_loaded_remote = || {
         let remote = RemoteAddress::parse("nak://127.0.0.1:1/bar").unwrap();
-        let mut view = View::open_remote(remote, &build_idle_client());
-        view.finish_load(Ok(fetch_body()));
+        let mut view = View::open_remote(remote, &build_idle_client(), &mut build_memory_pins());
+        view.finish_load(Ok(fetch_body()), &mut build_memory_pins());
         view
     };
     let wait_for_opening_frame = |shell: &mut Shell| {
@@ -6016,7 +6233,9 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
 
     shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
     shell.reload_view(0, 1280, 800);
-    shell.get_view_mut(0).finish_load(Ok(fetch_body()));
+    shell
+        .get_view_mut(0)
+        .finish_load(Ok(fetch_body()), &mut build_memory_pins());
     shell.advance_deadlines(t1);
     assert_eq!(shell.get_next_deadline(), None);
 }
@@ -7849,6 +8068,7 @@ fn a_dropdown_of_the_showcase_closes_on_a_press_outside_and_on_esc_and_its_trigg
         &Key::Named(ArrowDown),
         None,
         false,
+        [1280, 800],
     );
     assert_eq!(arrow, Some(true));
     assert_eq!(shell.get_view(0).input.keyboard_focus, item(1));
@@ -7872,7 +8092,7 @@ fn a_pick_in_a_dropdown_gives_the_focus_back_to_its_trigger_and_esc_keeps_a_focu
     buffers.draw(&mut shell);
     assert!(is_open(&shell));
     (shell.get_view_mut(0)).show_keyboard_focus(item_id(SHOWCASE_ACTION_ID_NAME, 1));
-    assert!(shell.press_keyboard_focus());
+    assert!(shell.press_keyboard_focus(1280, 800));
     buffers.draw(&mut shell);
     buffers.draw(&mut shell);
     assert!(!is_open(&shell));
@@ -7915,7 +8135,7 @@ fn enter_presses_no_item_of_a_dropdown_that_a_scroll_hid() {
         }
     }
     assert!(is_trigger_hidden(&shell));
-    assert!(!shell.press_keyboard_focus());
+    assert!(!shell.press_keyboard_focus(1280, 800));
     assert_eq!(shell.get_view(0).input.pending_click, None);
 }
 
@@ -9229,4 +9449,28 @@ fn a_decode_reaches_only_the_view_of_its_serial() {
     assert_eq!(Arc::strong_count(&counted), 1);
     assert!(shell.deliver_decode(reply(serial, generation)));
     assert_eq!(Arc::strong_count(&counted), 2);
+}
+
+/// A shell whose loads go to an idle client, so a command that leaves comes back on the returned channel as an error.
+fn open_idle_shell(dir: Option<&TempDir>) -> (Shell, Receiver<LoadResult>) {
+    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    let (results, loads) = mpsc::channel();
+    shell.net = NetClient::idle(results, shell.clone_wake());
+    shell.pins = dir.map_or_else(build_memory_pins, open_store);
+    (shell, loads)
+}
+
+fn open_failed_load(shell: &mut Shell, loads: &Receiver<LoadResult>) {
+    let mut view = View::open_remote(parse_public_remote(), &shell.net, &mut shell.pins);
+    loads.try_recv().expect("the load leaves");
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    view.finish_load(Ok(build_fetched_body(publisher, "app")), &mut shell.pins);
+    shell.tabs[0].views[0] = view;
+    shell.render_opening_frame(1280, 800);
+}
+
+fn press_pin_failure_button(shell: &mut Shell, action: PinFailureAction) {
+    let id = find_pin_failure_button(shell.get_view(0), action).expect("the page shows the button");
+    shell.get_view_mut(0).show_keyboard_focus(id);
+    assert!(shell.press_keyboard_focus(1280, 800));
 }

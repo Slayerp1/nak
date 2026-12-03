@@ -13,6 +13,7 @@ use crate::input_region::{InputQueue, calculate_max_inserted, write_input_region
 use crate::layout::tests::{HostFrame, TestArena, build_host_frame, scroll_root};
 use crate::layout::{CapturedFrame, ClipRect, LayoutSolver};
 use crate::os::startup::StartupTimer;
+use crate::pins::KeyStatus;
 use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
 use crate::renderer::{
     ImageKey, ImageSource, ImageTable, MAX_KEPT_BYTES, NEW_IMAGES_PER_FRAME, RING_SLOT_BYTES,
@@ -424,6 +425,7 @@ fn open_dashboard_view() -> View {
         None,
         0.0,
         None,
+        KeyStatus::File,
     );
     view.render(build_view_context(), &mut FrameTimings::default());
     view
@@ -1544,6 +1546,7 @@ fn measure_doom_place_images() {
         None,
         0.0,
         None,
+        KeyStatus::File,
     );
     view.render(build_view_context(), &mut FrameTimings::default());
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
@@ -1571,6 +1574,7 @@ fn measure_showcase_canvas_place_images() {
         None,
         0.0,
         None,
+        KeyStatus::File,
     );
     view.set_scale(CANVAS_SCALE_PERMILLE);
     let context = FrameContext {

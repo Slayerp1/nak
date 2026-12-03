@@ -129,6 +129,8 @@ pub struct SettingsState {
     pub crashes               : Option<CrashReports>,
     pub registration          : Registration,
     pub reads_os_registration : bool,
+    /// The error of the last write of the saved keys, which a later write that passes clears.
+    pub pin_store_error       : Option<String>,
     os_defaults               : Settings,
     seen_file                 : SeenFile,
     text                      : String,
@@ -257,7 +259,9 @@ impl SettingsState {
     }
 
     pub fn get_banner(&self) -> Option<&str> {
-        self.error.as_deref().or(self.invalid_values.as_deref())
+        (self.error.as_deref())
+            .or(self.invalid_values.as_deref())
+            .or(self.pin_store_error.as_deref())
     }
 
     fn read_file(&mut self) -> Result<(), String> {

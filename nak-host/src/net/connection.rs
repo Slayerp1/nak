@@ -17,7 +17,8 @@ use quinn_proto::{
 use rustls::{AlertDescription, CertificateError};
 use rustls_pki_types::CertificateDer;
 
-use super::LoadError;
+use super::{KeySource, LoadError};
+use crate::pins::HostPin;
 use nak_abi::wire::{ERR_CANCELLED, MUX_FILE_INITIAL_CREDIT};
 use nak_transport::{
     FALLBACK_DELAY, MuxEvent, PeerDelegationError, TcpMux, TlsMux, TlsMuxError, Transport, UdpPort,
@@ -32,6 +33,7 @@ const CRYPTO_ERROR_CODES: RangeInclusive<u64> = 0x100..=0x1FF;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum AttemptError {
     KeyMismatch,
+    PinMismatch { saved: HostPin, shown: [u8; 32] },
     Tls(String),
     Connect(String),
     Refused(String),
@@ -41,6 +43,11 @@ impl AttemptError {
     pub(super) fn into_load_error(self) -> LoadError {
         match self {
             Self::KeyMismatch => LoadError::KeyMismatch,
+            Self::PinMismatch { saved, shown } => LoadError::PinMismatch {
+                saved,
+                shown,
+                source: KeySource::Server,
+            },
             Self::Tls(alert) => LoadError::Tls(alert),
             Self::Connect(reason) | Self::Refused(reason) => LoadError::Connect(reason),
         }

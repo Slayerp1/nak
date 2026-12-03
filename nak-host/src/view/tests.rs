@@ -1,10 +1,11 @@
 use std::env;
 use std::fs;
+use std::mem::offset_of;
 use std::ops::Range;
 use std::path::Path;
 use std::process;
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -18,9 +19,15 @@ use crate::layout::tests::{
     capture_host_frame, find_anchor, find_element, find_last_row_gap,
 };
 use crate::layout::{GlyphBitmaps, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos};
-use crate::net::test_support::{LocalServer, build_idle_client, connect_client, wait_for_result};
-use crate::net::{FetchedBody, LoadPayload, LoadResult, LoadTimings, RemoteLoad, Transports};
-use crate::pages::HostPage;
+use crate::net::test_support::{
+    LocalServer, build_idle_client, build_recording_client, connect_client, wait_for_result,
+};
+use crate::net::{
+    FetchedBody, KeySource, LoadPayload, LoadResult, LoadTimings, RemoteLoad, Transports, WakeProxy,
+};
+use crate::pages::{HostPage, PinFailureAction, find_pin_failure_action};
+use crate::pins::tests::{KEY_A, PINNED_SECS, build_memory_pins, open_store, record};
+use crate::pins::{PINS_FILE_NAME, PinStoreError};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::MAX_KEPT_BYTES;
 use crate::sandbox::test_support::{
@@ -28,7 +35,7 @@ use crate::sandbox::test_support::{
     build_false_viewport_frame_image, build_overlapping_frame_image, build_panic_image,
     build_picture_frame_image, build_rescaling_frame_image, build_static_frame_image,
     build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
-    counted_output_loop_image,
+    counted_output_loop_image, resign,
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use crate::scroll::{Scrollbar, VERTICAL};
@@ -41,6 +48,7 @@ use nak_abi::nak_file::ARENA_CODE_OFFSET;
 use nak_ui::{Style, Variant, item_id, item_index};
 use winit::event::Ime;
 
+pub(crate) const PUBLIC_ADDRESS: &str = "nak://example.org/app";
 const CACHE_VIEW_W: u16 = 800;
 const CACHE_VIEW_H: u16 = 300;
 const CACHE_NARROW_VIEW_W: u16 = 560;
@@ -123,6 +131,50 @@ pub(crate) struct SentEvent {
 pub(crate) struct SentSplice {
     pub(crate) splice: TextSplice,
     pub(crate) inserted: String,
+}
+
+pub(crate) fn build_fetched_body(publisher: [u8; 32], slug: &str) -> FetchedBody {
+    FetchedBody {
+        body: counted_loop_image(1),
+        publisher,
+        sent_early: false,
+        load: RemoteLoad {
+            slug: slug.to_owned(),
+            tx_bytes: 0,
+            rx_bytes: 0,
+            timings: LoadTimings {
+                connect_us: 0.0,
+                first_byte_us: 0.0,
+                total_us: 0.0,
+            },
+        },
+    }
+}
+
+pub(crate) fn parse_public_remote() -> RemoteAddress {
+    RemoteAddress::parse(PUBLIC_ADDRESS).unwrap()
+}
+
+pub(crate) fn parse_public_remote_with_key(key: &[u8; 32]) -> RemoteAddress {
+    let hex = nak_pack::format_pubkey_hex(key);
+    RemoteAddress::parse(&format!("{PUBLIC_ADDRESS}?nak-key={hex}")).unwrap()
+}
+
+/// An idle client whose results the row reads, so an empty channel proves that a command did not leave.
+pub(crate) fn build_counting_client() -> (NetClient, Receiver<LoadResult>) {
+    let (results, loads) = mpsc::channel();
+    (NetClient::idle(results, WakeProxy::default()), loads)
+}
+
+pub(crate) fn find_pin_failure_button(view: &View, action: PinFailureAction) -> Option<u64> {
+    (view.solver.elements().iter())
+        .map(|element| element.id)
+        .find(|&id| find_pin_failure_action(id) == Some(action))
+}
+
+pub(crate) fn has_page_text(view: &View, text: &str) -> bool {
+    (0..view.solver.elements().len())
+        .any(|index| view.solver.get_element_text(index).contains(text))
 }
 
 pub(crate) fn build_image_table() -> ImageTable {
@@ -486,7 +538,7 @@ fn the_first_render_of_an_instance_runs_under_the_first_frame_limit_and_every_la
     );
     view.render(FrameContext::default(), &mut timings);
     assert_out_of_fuel(&view, &timings, MAX_FRAME_INSTRUCTIONS);
-    assert!(view.reload(&net));
+    assert!(view.reload(&net, &mut build_memory_pins()));
     view.render(FrameContext::default(), &mut timings);
     fs::remove_file(&path).unwrap();
     assert!(view.is_running(), "{:?}", view.state);
@@ -608,7 +660,15 @@ fn a_guest_titles_its_view_over_its_manifest_and_an_empty_title_shows_the_name_o
         let instance = NakInstance::new(&verify_nak(&untitled).unwrap()).unwrap();
         let address = GuestAddress::File(PathBuf::from("guests/level.nak"));
         let static_title = static_title.map(str::to_owned);
-        View::new(address, untitled.clone(), instance, static_title, 0.0, None)
+        View::new(
+            address,
+            untitled.clone(),
+            instance,
+            static_title,
+            0.0,
+            None,
+            KeyStatus::File,
+        )
     };
     let render = |view: &mut View, image: &[u8]| {
         view.replace_guest_instance(image);
@@ -630,17 +690,17 @@ fn a_guest_titles_its_view_over_its_manifest_and_an_empty_title_shows_the_name_o
 #[test]
 fn about_addresses_open_pages_paths_open_guests_and_the_scroll_stops_at_the_content() {
     let net = build_idle_client();
-    let licenses = View::open("about:licenses", &net).unwrap();
+    let licenses = View::open("about:licenses", &net, &mut build_memory_pins()).unwrap();
     assert!(matches!(
         licenses.source,
         ViewSource::Page(HostPage::Licenses)
     ));
     assert_eq!(licenses.get_title(), "Licenses");
-    assert!(View::open("about:unknown", &net).is_err());
+    assert!(View::open("about:unknown", &net, &mut build_memory_pins()).is_err());
 
     let path = env::temp_dir().join(format!("nak-view-test-{}.nak", process::id()));
     fs::write(&path, counted_loop_image(1)).unwrap();
-    let opened = View::open(path.to_str().unwrap(), &net);
+    let opened = View::open(path.to_str().unwrap(), &net, &mut build_memory_pins());
     fs::remove_file(&path).unwrap();
     assert!(matches!(opened.unwrap().source, ViewSource::Guest(_)));
 
@@ -724,19 +784,19 @@ fn a_nak_link_opens_only_under_the_key_it_names_and_a_reload_checks_the_key_agai
     let other = RemoteAddress::parse(&server.format_link("/", Some(&OTHER_KEY))).unwrap();
     for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
         let (net, loads) = connect_client(transports);
-        let mut view = View::open_remote(other.clone(), &net);
+        let mut view = View::open_remote(other.clone(), &net, &mut build_memory_pins());
         finish_remote_load(&mut view, &loads);
         assert_eq!(view.state, mismatch, "{transports:?}");
         assert!(!view.is_running());
 
-        let mut named = View::open_remote(server.parse_link("/"), &net);
+        let mut named = View::open_remote(server.parse_link("/"), &net, &mut build_memory_pins());
         finish_remote_load(&mut named, &loads);
         assert!(named.is_running(), "{transports:?} {:?}", named.state);
     }
     let (net, loads) = connect_client(Transports::BOTH);
-    let mut view = View::open_remote(other, &net);
+    let mut view = View::open_remote(other, &net, &mut build_memory_pins());
     finish_remote_load(&mut view, &loads);
-    assert!(view.reload(&net));
+    assert!(view.reload(&net, &mut build_memory_pins()));
     assert!(view.is_loading());
     finish_remote_load(&mut view, &loads);
     assert_eq!(view.state, mismatch);
@@ -745,8 +805,11 @@ fn a_nak_link_opens_only_under_the_key_it_names_and_a_reload_checks_the_key_agai
 #[test]
 fn a_remote_image_of_another_publisher_than_the_delegation_fails_its_view() {
     let remote = RemoteAddress::parse("nak://127.0.0.1:1/").unwrap();
-    let mut view = View::open_remote(remote, &build_idle_client());
-    view.finish_load(Ok(build_fetched_body(OTHER_KEY, "")));
+    let mut view = View::open_remote(remote, &build_idle_client(), &mut build_memory_pins());
+    view.finish_load(
+        Ok(build_fetched_body(OTHER_KEY, "")),
+        &mut build_memory_pins(),
+    );
     assert_eq!(
         view.state,
         ViewState::Failed(ViewError::Load(LoadError::PublisherMismatch))
@@ -758,11 +821,202 @@ fn a_remote_guest_without_a_manifest_title_takes_its_slug_and_the_root_app_its_h
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
     for (slug, title) in [("docs", "docs"), ("", "127.0.0.1")] {
         let remote = RemoteAddress::parse("nak://127.0.0.1:1/docs/page").unwrap();
-        let mut view = View::open_remote(remote, &build_idle_client());
-        view.finish_load(Ok(build_fetched_body(publisher, slug)));
+        let mut view = View::open_remote(remote, &build_idle_client(), &mut build_memory_pins());
+        view.finish_load(
+            Ok(build_fetched_body(publisher, slug)),
+            &mut build_memory_pins(),
+        );
         assert!(view.get_guest().is_some(), "{slug:?} {:?}", view.state);
         assert_eq!(view.get_title(), title, "{slug:?}");
     }
+}
+
+// Catches a badge that calls a key saved before it was, and a host pinned by a first load that its second load does not find
+#[test]
+fn a_first_load_of_a_public_host_reads_its_key_and_the_next_load_reads_pinned() {
+    let mut pins = build_memory_pins();
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    let mut first = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
+    first.finish_load(Ok(build_fetched_body(publisher, "app")), &mut pins);
+    let guest = first.get_guest().expect("the first load opens");
+    assert_eq!(guest.key_status(), KeyStatus::FirstVisit);
+    assert!(guest.pick_key_tone() == Tone::Neutral);
+    let badge = format!(
+        "Key {:02x}{:02x}..{:02x}",
+        publisher[0], publisher[1], publisher[31]
+    );
+    assert_eq!(guest.format_key_status().as_deref(), Some(badge.as_str()));
+    let mut second = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
+    second.finish_load(Ok(build_fetched_body(publisher, "app")), &mut pins);
+    let guest = second.get_guest().expect("the second load opens");
+    assert_eq!(guest.format_key_status().as_deref(), Some(PINNED_STATUS));
+    assert!(guest.pick_key_tone() == Tone::Success);
+}
+
+// Catches a load whose command leaves without the saved key of its host, which the network thread then does not compare
+#[test]
+fn a_load_of_a_pinned_host_carries_the_saved_key_with_its_command() {
+    let mut pins = build_memory_pins();
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    record(&mut pins, &parse_public_remote(), publisher, 1);
+    let saved = pins.check_load(&parse_public_remote()).unwrap();
+    let (net, sent) = build_recording_client();
+    let view = View::open_remote(parse_public_remote(), &net, &mut pins);
+    assert!(view.is_loading());
+    assert_eq!(sent.take_pin(false), saved);
+    assert!(saved.is_some());
+}
+
+// Catches a fetch of the symbols that leaves without the saved key of its host and reaches a server of another key
+#[test]
+fn a_symbol_fetch_of_a_pinned_host_carries_the_saved_key_and_leaves_the_store_as_it_was() {
+    let dir = TempDir::create("view-symbols-pins");
+    let mut pins = open_store(&dir);
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    let (net, sent) = build_recording_client();
+    let mut view = View::open_remote(parse_public_remote(), &net, &mut pins);
+    sent.take_pin(false);
+    view.finish_load(Ok(build_fetched_body(publisher, "app")), &mut pins);
+    pins.wait_for_writes();
+    let before = fs::read(dir.path.join(PINS_FILE_NAME)).unwrap();
+    view.request_symbol_table(&net, &mut pins);
+    let saved = pins.check_load(&parse_public_remote()).unwrap();
+    assert!(saved.is_some());
+    assert_eq!(sent.take_pin(true), saved);
+    view.finish_symbol_table(None);
+    assert_eq!(fs::read(dir.path.join(PINS_FILE_NAME)).unwrap(), before);
+}
+
+// Catches a link that replaces a saved key without a handshake, and a link mismatch that offers to trust its key
+#[test]
+fn a_link_key_other_than_the_pin_fails_before_its_command_leaves_and_does_not_offer_trust() {
+    let mut pins = build_memory_pins();
+    record(&mut pins, &parse_public_remote(), KEY_A, 1);
+    let (net, loads) = build_counting_client();
+    let link_key = nak_pack::derive_pubkey(&TEST_KEY);
+    let mut view = View::open_remote(parse_public_remote_with_key(&link_key), &net, &mut pins);
+    assert!(loads.try_recv().is_err());
+    let Some((
+        _,
+        LoadError::PinMismatch {
+            saved,
+            shown,
+            source,
+        },
+    )) = view.find_pin_failure()
+    else {
+        panic!("the link fails on the saved key: {:?}", view.state);
+    };
+    assert_eq!(
+        (saved.genesis, *shown, *source),
+        (KEY_A, link_key, KeySource::Link)
+    );
+    render_page(&mut view, PINNED_SECS * 1000);
+    assert!(find_pin_failure_button(&view, PinFailureAction::OpenWithoutLinkKey).is_some());
+    assert!(find_pin_failure_button(&view, PinFailureAction::TrustNewKey).is_none());
+    assert!(view.get_banner().is_none());
+}
+
+// Catches a load proven by its link that leaves its host without a pin, so the next visit without the key is unchecked
+#[test]
+fn a_load_proven_by_a_link_key_pins_its_host_and_the_next_load_without_it_reads_pinned() {
+    let dir = TempDir::create("view-link-pins");
+    let mut pins = open_store(&dir);
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    let link = parse_public_remote_with_key(&publisher);
+    let mut linked = View::open_remote(link, &build_idle_client(), &mut pins);
+    linked.finish_load(Ok(build_fetched_body(publisher, "app")), &mut pins);
+    let guest = linked.get_guest().expect("the link loads");
+    assert_eq!(guest.format_key_status().as_deref(), Some(VERIFIED_STATUS));
+    pins.wait_for_writes();
+    let mut store = open_store(&dir);
+    let saved = store.check_load(&parse_public_remote()).unwrap();
+    assert_eq!(saved.map(|pin| pin.genesis), Some(publisher));
+    let mut plain = View::open_remote(parse_public_remote(), &build_idle_client(), &mut store);
+    plain.finish_load(Ok(build_fetched_body(publisher, "app")), &mut store);
+    let guest = plain.get_guest().expect("the plain address loads");
+    assert_eq!(guest.key_status(), KeyStatus::Pinned);
+}
+
+// Catches a mismatch page that shows a date for a pin without a clock, or none for a pin it could date
+#[test]
+fn the_mismatch_page_of_a_server_dates_the_saved_key_and_offers_to_trust_the_new_one() {
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    let open_page = |clock: fn() -> u64| {
+        let mut pins = build_memory_pins();
+        pins.replace_clock(clock);
+        record(&mut pins, &parse_public_remote(), KEY_A, 1);
+        let mut view = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
+        view.finish_load(Ok(build_fetched_body(publisher, "app")), &mut pins);
+        let Some((_, LoadError::PinMismatch { source, .. })) = view.find_pin_failure() else {
+            panic!("the server key fails on the saved key: {:?}", view.state);
+        };
+        assert_eq!(*source, KeySource::Server);
+        render_page(&mut view, (PINNED_SECS + 3 * 86_400) * 1000);
+        assert!(find_pin_failure_button(&view, PinFailureAction::TrustNewKey).is_some());
+        assert!(view.get_banner().is_none());
+        view
+    };
+    assert!(has_page_text(&open_page(|| PINNED_SECS), "2026-12-03"));
+    assert!(!has_page_text(&open_page(|| 0), "1970-01-01"));
+}
+
+// Catches a page of a rollback that does not tell the person which two versions met
+#[test]
+fn a_version_under_the_floor_fails_with_a_page_of_both_numbers() {
+    let mut pins = build_memory_pins();
+    let mut newer = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
+    newer.finish_load(Ok(build_versioned_body(50_005)), &mut pins);
+    assert!(newer.get_guest().is_some());
+    let mut older = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
+    older.finish_load(Ok(build_versioned_body(30_003)), &mut pins);
+    let rollback = LoadError::Rollback {
+        floor: 50_005,
+        version: 30_003,
+    };
+    assert!(matches!(older.find_pin_failure(), Some((_, error)) if *error == rollback));
+    render_page(&mut older, PINNED_SECS * 1000);
+    assert!(has_page_text(&older, "30003") && has_page_text(&older, "50005"));
+}
+
+// Catches a damaged store that lets a load leave, and one that blocks a local file
+#[test]
+fn a_damaged_store_fails_a_nak_address_before_its_command_leaves_and_a_local_file_opens() {
+    let dir = TempDir::create("view-damaged-pins");
+    fs::write(dir.path.join(PINS_FILE_NAME), b"damaged").unwrap();
+    let mut pins = open_store(&dir);
+    let (net, loads) = build_counting_client();
+    let mut view = View::open_remote(parse_public_remote(), &net, &mut pins);
+    assert!(loads.try_recv().is_err());
+    assert!(matches!(
+        view.find_pin_failure(),
+        Some((_, LoadError::PinStore(PinStoreError::Damaged(_))))
+    ));
+    render_page(&mut view, PINNED_SECS * 1000);
+    assert!(find_pin_failure_button(&view, PinFailureAction::StartNewStore).is_some());
+    let path = dir.path.join("local.nak");
+    fs::write(&path, counted_loop_image(1)).unwrap();
+    let local = View::open_file(&path).unwrap();
+    assert_eq!(local.get_guest().unwrap().key_status(), KeyStatus::File);
+}
+
+// Catches a link that reaches Trust new key because another window saved a pin of its host while it loaded
+#[test]
+fn a_link_whose_host_got_another_pin_during_its_load_fails_as_a_link() {
+    let mut pins = build_memory_pins();
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    let link = parse_public_remote_with_key(&publisher);
+    let mut view = View::open_remote(link, &build_idle_client(), &mut pins);
+    assert!(view.is_loading());
+    record(&mut pins, &parse_public_remote(), KEY_A, 1);
+    view.finish_load(Ok(build_fetched_body(publisher, "app")), &mut pins);
+    let Some((_, LoadError::PinMismatch { source, .. })) = view.find_pin_failure() else {
+        panic!(
+            "the link fails on the pin of the other window: {:?}",
+            view.state
+        );
+    };
+    assert_eq!(*source, KeySource::Link);
 }
 
 // Catches a solve cache that hands back primitives, a result or a solver state that a full solve of the same state would not give, after an event that changes the content or an input of the solve.
@@ -821,7 +1075,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     view.input.selection = Some(find_text_selection(&view));
     solve_idle_frames(&mut view, &mut fonts, narrow, NO_POINTER);
 
-    assert!(view.reload(&build_idle_client()));
+    assert!(view.reload(&build_idle_client(), &mut build_memory_pins()));
     fs::remove_file(&path).unwrap();
     view.render(viewport, &mut timings);
     solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
@@ -836,7 +1090,10 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     let mut failed = View::from_source(ViewSource::Remote(remote));
     failed.render(viewport, &mut timings);
     solve_idle_frames(&mut failed, &mut fonts, wide, NO_POINTER);
-    failed.finish_load(Err(LoadError::Connect(String::new())));
+    failed.finish_load(
+        Err(LoadError::Connect(String::new())),
+        &mut build_memory_pins(),
+    );
     solve_idle_frames(&mut failed, &mut fonts, wide, NO_POINTER);
 }
 
@@ -1382,7 +1639,7 @@ fn a_reloaded_view_keeps_its_scale() {
     fs::write(&path, build_static_frame_image(&build_scaled_card(), "")).unwrap();
     let mut view = View::open_file(&path).unwrap();
     view.set_scale(1250);
-    assert!(view.reload(&build_idle_client()));
+    assert!(view.reload(&build_idle_client(), &mut build_memory_pins()));
     fs::remove_file(&path).unwrap();
     assert_eq!(view.scale_permille(), 1250);
     let scaled = FrameContext {
@@ -2334,6 +2591,7 @@ fn open_image(image: Vec<u8>) -> View {
         None,
         0.0,
         None,
+        KeyStatus::File,
     )
 }
 
@@ -2690,23 +2948,23 @@ fn finish_remote_load(view: &mut View, loads: &Receiver<LoadResult>) {
     let LoadPayload::Image(outcome) = payload else {
         panic!("the network thread reports an image");
     };
-    view.finish_load(outcome);
+    view.finish_load(outcome, &mut build_memory_pins());
 }
 
-fn build_fetched_body(publisher: [u8; 32], slug: &str) -> FetchedBody {
-    FetchedBody {
-        body: counted_loop_image(1),
-        publisher,
-        sent_early: false,
-        load: RemoteLoad {
-            slug: slug.to_owned(),
-            tx_bytes: 0,
-            rx_bytes: 0,
-            timings: LoadTimings {
-                connect_us: 0.0,
-                first_byte_us: 0.0,
-                total_us: 0.0,
-            },
-        },
-    }
+fn render_page(view: &mut View, wall_clock_ms: u64) {
+    let context = FrameContext {
+        viewport_w: CACHE_VIEW_W,
+        viewport_h: CACHE_VIEW_H,
+        wall_clock_ms,
+        ..FrameContext::default()
+    };
+    view.render(context, &mut FrameTimings::default());
+}
+
+fn build_versioned_body(app_version: u32) -> FetchedBody {
+    let mut fetched = build_fetched_body(nak_pack::derive_pubkey(&TEST_KEY), "app");
+    let at = offset_of!(NakHeader, app_version);
+    fetched.body[at..at + 4].copy_from_slice(&app_version.to_le_bytes());
+    resign(&mut fetched.body);
+    fetched
 }

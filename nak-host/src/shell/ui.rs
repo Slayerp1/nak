@@ -448,14 +448,14 @@ fn format_action_tip(action: &str, shortcut: ShellAction) -> String {
 }
 
 fn pick_trust_color(tab: &Tab, theme: &Theme) -> Option<u32> {
-    let all_verified = tab
+    let all_checked = tab
         .views
         .iter()
         .filter_map(View::get_guest)
         .filter(|guest| guest.is_remote())
-        .map(Guest::is_verified_by_link)
-        .reduce(|all, verified| all && verified)?;
-    Some(if all_verified {
+        .map(|guest| guest.key_status().is_checked())
+        .reduce(|all, checked| all && checked)?;
+    Some(if all_checked {
         theme.success
     } else {
         theme.text_muted

@@ -1,0 +1,700 @@
+use std::fs::{self, File};
+
+use super::*;
+use crate::data_dir::lock_file;
+use crate::data_dir::tests::TempDir;
+
+pub(crate) const PINNED_SECS: u64 = 1_796_259_600;
+const LATER_SECS: u64 = PINNED_SECS + 5 * SECS_PER_DAY;
+pub(crate) const KEY_A: [u8; 32] = [0xa1; 32];
+const KEY_B: [u8; 32] = [0xb2; 32];
+const APP_ID: [u8; 16] = [0x07; 16];
+const EXTRA: [u8; 5] = [1, 2, 3, 4, 5];
+const UNKNOWN_KIND: u16 = 9;
+const UNKNOWN_PAYLOAD_LEN: usize = u16::MAX as usize;
+const CAP_MARGIN: usize = 64;
+const KEY_POSITION_KIND: u16 = 3;
+const PUBLIC_ADDRESS: &str = "nak://example.org/app";
+const APP_A: AppKey = AppKey {
+    genesis: KEY_A,
+    app_id: APP_ID,
+};
+
+pub(crate) fn build_memory_pins() -> PinStore {
+    PinStore::new(None, WakeProxy::default())
+}
+
+pub(crate) fn open_store(dir: &TempDir) -> PinStore {
+    let mut store = PinStore::new(Some(dir.path.clone()), WakeProxy::default());
+    store.replace_clock(|| PINNED_SECS);
+    store
+}
+
+pub(crate) fn record(
+    store: &mut PinStore,
+    remote: &RemoteAddress,
+    genesis: [u8; 32],
+    version: u32,
+) -> KeyStatus {
+    store
+        .record_load(remote, &build_test_image(genesis, version))
+        .unwrap()
+}
+
+pub(crate) fn build_test_image(genesis: [u8; 32], app_version: u32) -> Vec<u8> {
+    let header = NakHeader {
+        pubkey: genesis,
+        app_id: APP_ID,
+        app_version,
+        ..bytemuck::Zeroable::zeroed()
+    };
+    bytemuck::bytes_of(&header).to_vec()
+}
+
+// Catches a store whose bytes on disk read back as other pins than the ones it holds, and a repeat visit that writes the file
+#[test]
+fn a_first_load_pins_its_host_and_floor_on_disk_and_a_second_load_reads_pinned_without_a_write() {
+    let dir = TempDir::create("pins-first-visit");
+    let mut store = open_store(&dir);
+    let remote = parse_remote(PUBLIC_ADDRESS);
+    let status = store.record_load(&remote, &build_test_image(KEY_A, 3));
+    assert_eq!(status, Ok(KeyStatus::FirstVisit));
+    store.wait_for_writes();
+    let written = read_file(&dir);
+    assert_eq!(Pins::parse(&written).unwrap(), store.pins);
+    assert_eq!(store.pins.hosts.len(), 1);
+    assert_eq!(store.pins.floors.len(), 1);
+    let status = store.record_load(&remote, &build_test_image(KEY_A, 3));
+    assert_eq!(status, Ok(KeyStatus::Pinned));
+    assert!(store.in_flight.is_none());
+    assert!(store.pending.is_empty());
+    assert_eq!(read_file(&dir), written);
+}
+
+// Catches a damaged file read as an empty store, which would let any server take a host the file pinned
+#[test]
+fn every_damaged_form_of_the_file_fails_every_nak_address() {
+    let pin = build_host_pin("example.org", 443, KEY_A);
+    let floor = build_app_floor(KEY_A, APP_ID, 5);
+    let mut wrong_magic = encode_file(&[]);
+    wrong_magic[1] = b'X';
+    let mut wrong_checksum = encode_file(&[(KIND_HOST_PIN, pin.clone())]);
+    *wrong_checksum.last_mut().unwrap() ^= 1;
+    let past_trailer = encode_file_with(1, 1, &[[1, 0, 200, 0].as_slice(), &[0; 10]].concat());
+    let rows: [(&str, Vec<u8>); 19] = [
+        ("0 bytes", Vec::new()),
+        ("under 16 bytes", MAGIC.to_vec()),
+        ("a wrong magic", wrong_magic),
+        ("min_reader_version 0", encode_file_with(0, 1, &[])),
+        ("under 48 bytes", encode_file_with(1, 1, &[])[..36].to_vec()),
+        (
+            "a writer_version under min_reader_version",
+            encode_file_with(1, 0, &[]),
+        ),
+        ("a wrong checksum", wrong_checksum),
+        ("a record past the trailer", past_trailer),
+        ("a record of kind 0", encode_file(&[(0, vec![0; 4])])),
+        (
+            "a short kind 1",
+            encode_file(&[(KIND_HOST_PIN, pin[..20].to_vec())]),
+        ),
+        (
+            "a short kind 2",
+            encode_file(&[(KIND_APP_FLOOR, floor[..30].to_vec())]),
+        ),
+        (
+            "a host with an uppercase letter",
+            encode_file(&[(KIND_HOST_PIN, build_host_pin("Example.org", 443, KEY_A))]),
+        ),
+        (
+            "a host pin with port 0",
+            encode_file(&[(KIND_HOST_PIN, build_host_pin("example.org", 0, KEY_A))]),
+        ),
+        (
+            "a floor of u32::MAX",
+            encode_file(&[(KIND_APP_FLOOR, build_app_floor(KEY_A, APP_ID, u32::MAX))]),
+        ),
+        (
+            "a host pin twice",
+            encode_file(&[(KIND_HOST_PIN, pin.clone()), (KIND_HOST_PIN, pin.clone())]),
+        ),
+        (
+            "a floor twice",
+            encode_file(&[
+                (KIND_APP_FLOOR, floor.clone()),
+                (KIND_APP_FLOOR, floor.clone()),
+            ]),
+        ),
+        (
+            "an IPv6 host with a leading zero",
+            encode_file(&[(KIND_HOST_PIN, build_host_pin("2001:0db8::1", 443, KEY_A))]),
+        ),
+        (
+            "an IPv4 host in its mapped IPv6 spelling",
+            encode_file(&[(KIND_HOST_PIN, build_host_pin("::ffff:1.1.1.1", 443, KEY_A))]),
+        ),
+        ("a file past 16 MiB", vec![0; MAX_FILE_LEN + 1]),
+    ];
+    let remote = parse_remote(PUBLIC_ADDRESS);
+    for (name, bytes) in rows {
+        let dir = TempDir::create("pins-damaged-form");
+        fs::write(dir.path.join(PINS_FILE_NAME), &bytes).unwrap();
+        let mut store = open_store(&dir);
+        let checked = store.check_load(&remote);
+        assert!(
+            matches!(checked, Err(LoadError::PinStore(PinStoreError::Damaged(_)))),
+            "{name}: {checked:?}"
+        );
+        let recorded = store.record_load(&remote, &build_test_image(KEY_A, 1));
+        assert!(
+            matches!(
+                recorded,
+                Err(LoadError::PinStore(PinStoreError::Damaged(_)))
+            ),
+            "{name}"
+        );
+        assert_eq!(read_file(&dir), bytes, "{name}");
+    }
+    let dir = TempDir::create("pins-damaged-folder");
+    fs::create_dir(dir.path.join(PINS_FILE_NAME)).unwrap();
+    let checked = open_store(&dir).check_load(&remote);
+    assert!(matches!(
+        checked,
+        Err(LoadError::PinStore(PinStoreError::Damaged(_)))
+    ));
+}
+
+// Catches a press that loses a file another window repaired, a name that overwrites an earlier damaged file, and a
+// store that keeps its damaged state after the file was set aside
+#[test]
+fn a_damaged_file_is_set_aside_under_the_seconds_of_the_press_and_the_next_load_passes() {
+    let dir = TempDir::create("pins-set-aside");
+    let damaged = b"a damaged pin store".to_vec();
+    let path = dir.path.join(PINS_FILE_NAME);
+    fs::write(&path, &damaged).unwrap();
+    let first_name = format!("{DAMAGED_PREFIX}{LATER_SECS}{DAMAGED_SUFFIX}");
+    fs::write(dir.path.join(&first_name), b"an earlier damaged file").unwrap();
+    let mut store = open_store(&dir);
+    store.read_unix_secs = || LATER_SECS;
+    let remote = parse_remote(PUBLIC_ADDRESS);
+    assert!(store.check_load(&remote).is_err());
+    store.set_damaged_file_aside().unwrap();
+    let second_name = format!("{DAMAGED_PREFIX}{LATER_SECS}-2{DAMAGED_SUFFIX}");
+    assert_eq!(fs::read(dir.path.join(&second_name)).unwrap(), damaged);
+    assert!(!path.exists());
+    assert!(store.is_unread());
+    assert_eq!(store.check_load(&remote), Ok(None));
+    assert_eq!(
+        store.record_load(&remote, &build_test_image(KEY_A, 1)),
+        Ok(KeyStatus::FirstVisit)
+    );
+    store.wait_for_writes();
+
+    fs::write(&path, &damaged).unwrap();
+    let mut stale = open_store(&dir);
+    assert!(stale.check_load(&remote).is_err());
+    let repaired = encode_file(&[(KIND_HOST_PIN, build_host_pin("example.org", 443, KEY_B))]);
+    fs::write(&path, &repaired).unwrap();
+    let before = read_file_names(&dir);
+    stale.set_damaged_file_aside().unwrap();
+    assert_eq!(read_file_names(&dir), before);
+    assert_eq!(read_file(&dir), repaired);
+    assert!(stale.check_load(&remote).unwrap().is_some());
+}
+
+// Catches an older nak that writes over a file of a newer reader version, or reads it as damaged and offers to set it aside
+#[test]
+fn a_file_of_a_newer_reader_version_closes_nak_addresses_and_keeps_its_bytes() {
+    let dir = TempDir::create("pins-newer");
+    let mut newer = encode_file(&[(KIND_HOST_PIN, build_host_pin("example.org", 443, KEY_A))]);
+    newer[8] = 2;
+    fs::write(dir.path.join(PINS_FILE_NAME), &newer).unwrap();
+    let mut store = open_store(&dir);
+    let remote = parse_remote(PUBLIC_ADDRESS);
+    let refused = store.check_load(&remote);
+    assert_eq!(refused, Err(LoadError::PinStore(PinStoreError::Newer)));
+    assert!(refused.unwrap_err().to_string().contains("newer nak"));
+    let recorded = store.record_load(&remote, &build_test_image(KEY_A, 1));
+    assert_eq!(recorded, Err(LoadError::PinStore(PinStoreError::Newer)));
+    assert_eq!(store.set_damaged_file_aside(), Ok(()));
+    assert_eq!(read_file(&dir), newer);
+
+    let dir = TempDir::create("pins-newer-under-the-writer");
+    let mut store = open_store(&dir);
+    let lock = take_file_lock(&dir);
+    record(&mut store, &remote, KEY_A, 1);
+    fs::write(dir.path.join(PINS_FILE_NAME), &newer).unwrap();
+    drop(lock);
+    store.wait_for_writes();
+    assert_eq!(store.error, Some(PinStoreError::Newer));
+    assert_eq!(read_file(&dir), newer);
+}
+
+// Catches a write of this build that drops what a newer writer put in the file
+#[test]
+fn unknown_records_and_the_bytes_after_known_fields_survive_a_write_of_this_build() {
+    let dir = TempDir::create("pins-unknown-records");
+    let unknown = vec![0xee; 12];
+    let mut key_position = KEY_A.to_vec();
+    key_position.extend_from_slice(&KEY_B);
+    key_position.extend_from_slice(&40u16.to_le_bytes());
+    let longer_pin = [build_host_pin("example.org", 443, KEY_A), EXTRA.to_vec()].concat();
+    let private_pin = build_host_pin("192.168.1.5", 443, KEY_B);
+    let mut file = encode_file(&[
+        (UNKNOWN_KIND, unknown.clone()),
+        (KIND_HOST_PIN, longer_pin.clone()),
+        (KEY_POSITION_KIND, key_position.clone()),
+        (KIND_HOST_PIN, private_pin),
+    ]);
+    file[12..16].copy_from_slice(&[9, 8, 7, 6]);
+    let end = file.len() - TRAILER_LEN;
+    let checksum: [u8; 32] = Sha256::digest(&file[..end]).into();
+    file[end..].copy_from_slice(&checksum);
+    fs::write(dir.path.join(PINS_FILE_NAME), &file).unwrap();
+    let mut store = open_store(&dir);
+    let private = parse_remote("nak://192.168.1.5/app");
+    assert_eq!(store.check_load(&private), Ok(None));
+    assert!(store.is_unread());
+    let other = parse_remote("nak://other.example.org/app");
+    assert_eq!(
+        store.record_load(&other, &build_test_image(KEY_B, 1)),
+        Ok(KeyStatus::FirstVisit)
+    );
+    store.wait_for_writes();
+    let written = read_file(&dir);
+    assert_eq!(written[12..16], [9, 8, 7, 6]);
+    let unknown_run = [
+        encode_record(UNKNOWN_KIND, &unknown),
+        encode_record(KEY_POSITION_KIND, &key_position),
+    ]
+    .concat();
+    let records_end = written.len() - TRAILER_LEN;
+    assert!(written[..records_end].ends_with(&unknown_run));
+    let longer_run = encode_record(KIND_HOST_PIN, &longer_pin);
+    assert!(
+        written
+            .windows(longer_run.len())
+            .any(|run| run == longer_run)
+    );
+}
+
+// Catches a new key that takes over the fields a newer writer recorded for the old one, and a raised floor that drops them
+#[test]
+fn a_trusted_key_drops_the_extra_bytes_of_the_old_pin_and_a_raised_floor_keeps_its_own() {
+    let dir = TempDir::create("pins-trust-extra");
+    let longer_pin = [build_host_pin("example.org", 443, KEY_A), EXTRA.to_vec()].concat();
+    let longer_floor = [build_app_floor(KEY_A, APP_ID, 2), EXTRA.to_vec()].concat();
+    let file = encode_file(&[(KIND_HOST_PIN, longer_pin), (KIND_APP_FLOOR, longer_floor)]);
+    fs::write(dir.path.join(PINS_FILE_NAME), &file).unwrap();
+    let mut store = open_store(&dir);
+    let remote = parse_remote(PUBLIC_ADDRESS);
+    assert_eq!(
+        store.record_load(&remote, &build_test_image(KEY_A, 4)),
+        Ok(KeyStatus::Pinned)
+    );
+    store.wait_for_writes();
+    store.trust_key(&remote, KEY_B);
+    store.wait_for_writes();
+    let pins = Pins::parse(&read_file(&dir)).unwrap();
+    let host = HostKey::from_remote(&remote);
+    assert_eq!(pins.hosts[&host].value.genesis, KEY_B);
+    assert!(pins.hosts[&host].extra.is_empty());
+    let floor = &pins.floors[&APP_A];
+    assert_eq!((floor.value, floor.extra.as_slice()), (4, &EXTRA[..]));
+}
+
+// Catches two windows that lose a pin of the other, and a second key of one host that replaces the first one written
+#[test]
+fn two_stores_on_one_folder_keep_both_hosts_and_the_first_written_key_of_one_host() {
+    let dir = TempDir::create("pins-two-stores");
+    let mut first = open_store(&dir);
+    let mut second = open_store(&dir);
+    let one = parse_remote("nak://one.example.org/app");
+    let two = parse_remote("nak://two.example.org/app");
+    record(&mut first, &one, KEY_A, 1);
+    first.wait_for_writes();
+    record(&mut second, &two, KEY_A, 1);
+    second.wait_for_writes();
+    let pins = Pins::parse(&read_file(&dir)).unwrap();
+    assert_eq!(pins.hosts.len(), 2);
+
+    let shared = parse_remote("nak://shared.example.org/app");
+    record(&mut first, &shared, KEY_A, 1);
+    first.wait_for_writes();
+    second.in_flight = Some(Vec::new());
+    record(&mut second, &shared, KEY_B, 1);
+    second.in_flight = None;
+    second.send_pending();
+    second.wait_for_writes();
+    let host = HostKey::from_remote(&shared);
+    let pins = Pins::parse(&read_file(&dir)).unwrap();
+    assert_eq!(pins.hosts[&host].value.genesis, KEY_A);
+    assert_eq!(second.pins.hosts[&host].value.genesis, KEY_A);
+}
+
+// Catches a read of the file that drops a pin whose write is in flight, a failed write that is lost, and two changes of
+// one host that reach the disk out of order
+#[test]
+fn a_write_in_flight_keeps_its_pin_and_a_failed_write_goes_out_again_ahead_of_the_next_change() {
+    let dir = TempDir::create("pins-in-flight");
+    let mut first = open_store(&dir);
+    let mut second = open_store(&dir);
+    let one = parse_remote("nak://one.example.org/app");
+    let two = parse_remote("nak://two.example.org/app");
+    let three = parse_remote("nak://three.example.org/app");
+    record(&mut second, &one, KEY_A, 1);
+    second.wait_for_writes();
+    let lock = take_file_lock(&dir);
+    record(&mut first, &two, KEY_A, 1);
+    let mut elsewhere = Pins::parse(&read_file(&dir)).unwrap();
+    elsewhere.apply(&PinChange::PinHost {
+        key: HostKey::from_remote(&three),
+        pin: HostPin {
+            genesis: KEY_B,
+            pinned_at: PINNED_SECS,
+        },
+    });
+    fs::write(dir.path.join(PINS_FILE_NAME), elsewhere.encode()).unwrap();
+    assert!(first.in_flight.is_some());
+    assert!(first.check_load(&two).unwrap().is_some());
+    drop(lock);
+    first.wait_for_writes();
+    for remote in [&one, &two, &three] {
+        assert!(first.check_load(remote).unwrap().is_some());
+    }
+
+    let temporary = dir.path.join(format!("{PINS_FILE_NAME}.tmp"));
+    fs::create_dir(&temporary).unwrap();
+    let four = parse_remote("nak://four.example.org/app");
+    record(&mut first, &four, KEY_A, 1);
+    first.wait_for_writes();
+    assert!(first.write_error().is_some());
+    assert!(first.check_load(&four).unwrap().is_some());
+    assert!(first.check_load(&one).unwrap().is_some());
+    first.trust_key(&four, KEY_B);
+    first.wait_for_writes();
+    assert!(matches!(
+        first.pending[..],
+        [PinChange::PinHost { .. }, PinChange::ReplaceHostPin { .. }]
+    ));
+    fs::remove_dir(&temporary).unwrap();
+    first.trust_key(&four, [0xc3; 32]);
+    first.wait_for_writes();
+    assert_eq!(first.write_error(), None);
+    let pins = Pins::parse(&read_file(&dir)).unwrap();
+    assert_eq!(
+        pins.hosts[&HostKey::from_remote(&four)].value.genesis,
+        [0xc3; 32]
+    );
+    assert_eq!(pins.hosts.len(), 4);
+}
+
+// Catches a change whose write failed once and that a closing nak drops, so the host reads as a first visit next time
+#[test]
+fn a_change_whose_write_failed_reaches_the_file_when_the_store_drops() {
+    let dir = TempDir::create("pins-drop-pending");
+    let temporary = dir.path.join(format!("{PINS_FILE_NAME}.tmp"));
+    fs::create_dir(&temporary).unwrap();
+    let mut store = open_store(&dir);
+    let remote = parse_remote(PUBLIC_ADDRESS);
+    record(&mut store, &remote, KEY_A, 1);
+    store.wait_for_writes();
+    assert!(store.write_error().is_some());
+    fs::remove_dir(&temporary).unwrap();
+    drop(store);
+    let saved = open_store(&dir).check_load(&remote).unwrap();
+    assert_eq!(saved.map(|pin| pin.genesis), Some(KEY_A));
+}
+
+// Catches a store past 16 MiB that replaces a valid file with one the next run reads as damaged
+#[test]
+fn a_store_past_16_mib_keeps_the_file_it_has_and_reports_the_write() {
+    let dir = TempDir::create("pins-past-cap");
+    let record_len = RECORD_HEAD_LEN + UNKNOWN_PAYLOAD_LEN;
+    let room = MAX_FILE_LEN - HEADER_LEN - TRAILER_LEN - CAP_MARGIN;
+    let last_len = room % record_len - RECORD_HEAD_LEN;
+    let unknown = [
+        encode_record(UNKNOWN_KIND, &[0xee; UNKNOWN_PAYLOAD_LEN]).repeat(room / record_len),
+        encode_record(UNKNOWN_KIND, &vec![0xee; last_len]),
+    ]
+    .concat();
+    let file = encode_file_with(READER_VERSION, WRITER_VERSION, &unknown);
+    assert_eq!(file.len(), MAX_FILE_LEN - CAP_MARGIN);
+    fs::write(dir.path.join(PINS_FILE_NAME), &file).unwrap();
+    let mut store = open_store(&dir);
+    let remote = parse_remote(PUBLIC_ADDRESS);
+    record(&mut store, &remote, KEY_A, 1);
+    store.wait_for_writes();
+    assert!(store.write_error().is_some());
+    assert!(store.check_load(&remote).unwrap().is_some());
+    assert!(read_file(&dir) == file);
+}
+
+// Catches a damaged file put back in its valid form that the window keeps reading as damaged
+#[test]
+fn a_valid_file_put_back_over_a_damaged_one_reads_again() {
+    let dir = TempDir::create("pins-put-back");
+    let valid = encode_file(&[(KIND_HOST_PIN, build_host_pin("example.org", 443, KEY_A))]);
+    let mut damaged_record = valid.clone();
+    damaged_record[HEADER_LEN + RECORD_HEAD_LEN] ^= 1;
+    let mut damaged_trailer = valid.clone();
+    *damaged_trailer.last_mut().unwrap() ^= 1;
+    let path = dir.path.join(PINS_FILE_NAME);
+    let mut store = open_store(&dir);
+    let remote = parse_remote(PUBLIC_ADDRESS);
+    for damaged in [damaged_record, damaged_trailer] {
+        fs::write(&path, &damaged).unwrap();
+        assert!(store.check_load(&remote).is_err());
+        fs::write(&path, &valid).unwrap();
+        let saved = store.check_load(&remote).unwrap();
+        assert_eq!(saved.map(|pin| pin.genesis), Some(KEY_A));
+    }
+}
+
+// Catches a machine without a data folder that starts a thread or loses the pins of the run
+#[test]
+fn a_store_without_a_folder_keeps_its_pins_for_the_run_and_does_not_start_a_writer() {
+    let mut store = build_memory_pins();
+    let remote = parse_remote(PUBLIC_ADDRESS);
+    let image = build_test_image(KEY_A, 1);
+    assert_eq!(
+        store.record_load(&remote, &image),
+        Ok(KeyStatus::FirstVisit)
+    );
+    assert_eq!(store.record_load(&remote, &image), Ok(KeyStatus::Pinned));
+    assert!(store.pending.is_empty());
+    assert!(store.writer.is_none());
+    assert_eq!(store.write_error(), None);
+}
+
+// Catches an app that goes back to a version this computer already ran, which a server of the same key could serve
+#[test]
+fn a_floor_refuses_an_older_version_passes_the_same_one_and_rises_with_a_newer_one() {
+    let dir = TempDir::create("pins-floor");
+    let mut store = open_store(&dir);
+    let remote = parse_remote(PUBLIC_ADDRESS);
+    record(&mut store, &remote, KEY_A, 5);
+    store.wait_for_writes();
+    assert_eq!(
+        store.record_load(&remote, &build_test_image(KEY_A, 3)),
+        Err(LoadError::Rollback {
+            floor: 5,
+            version: 3
+        })
+    );
+    assert_eq!(
+        store.record_load(&remote, &build_test_image(KEY_A, 5)),
+        Ok(KeyStatus::Pinned)
+    );
+    assert!(store.in_flight.is_none());
+    record(&mut store, &remote, KEY_A, 6);
+    store.wait_for_writes();
+    let pins = Pins::parse(&read_file(&dir)).unwrap();
+    let app = APP_A;
+    assert_eq!(pins.floors[&app].value, 6);
+}
+
+// Catches a developer address that reads or writes the store, which would put a mismatch page between two local projects
+#[test]
+fn addresses_outside_the_store_leave_it_unread_and_its_folder_empty() {
+    let dir = TempDir::create("pins-local");
+    let mut store = open_store(&dir);
+    let image = build_test_image(KEY_A, 1);
+    for address in [
+        "nak://localhost:9000/app",
+        "nak://127.0.0.1:9000/app",
+        "nak://[::1]:9000/app",
+        "nak://192.168.1.5/app",
+        "nak://10.0.0.1/app",
+        "nak://100.64.0.1/app",
+    ] {
+        let remote = parse_remote(address);
+        assert_eq!(store.check_load(&remote), Ok(None), "{address}");
+        assert_eq!(
+            store.record_load(&remote, &image),
+            Ok(KeyStatus::Unsaved),
+            "{address}"
+        );
+        let linked = parse_remote(&format!("{address}?nak-key={}", "a1".repeat(32)));
+        assert_eq!(
+            store.record_load(&linked, &image),
+            Ok(KeyStatus::Verified),
+            "{address}"
+        );
+    }
+    assert!(store.is_unread());
+    assert!(read_file_names(&dir).is_empty());
+}
+
+// Catches a date that reads a day or a year wrong, a date shown for a pin without a clock, and a replaced pin that keeps
+// the time of the old one
+#[test]
+fn the_date_of_a_pin_is_its_utc_day_and_a_replaced_pin_carries_the_time_of_the_replacement() {
+    assert_eq!(
+        format_pinned_date(PINNED_SECS, LATER_SECS).as_deref(),
+        Some("2026-12-03")
+    );
+    assert_eq!(
+        format_pinned_date(951_782_400, LATER_SECS).as_deref(),
+        Some("2000-02-29")
+    );
+    assert_eq!(format_pinned_date(0, LATER_SECS), None);
+    assert_eq!(
+        format_pinned_date(LATER_SECS + SECS_PER_DAY + 1, LATER_SECS),
+        None
+    );
+    let dir = TempDir::create("pins-dates");
+    let mut store = open_store(&dir);
+    let remote = parse_remote(PUBLIC_ADDRESS);
+    record(&mut store, &remote, KEY_A, 1);
+    store.wait_for_writes();
+    store.read_unix_secs = || LATER_SECS;
+    store.trust_key(&remote, KEY_B);
+    store.wait_for_writes();
+    let pin = store.check_load(&remote).unwrap().unwrap();
+    assert_eq!(pin.pinned_at, LATER_SECS);
+}
+
+// Catches a window that misses a change of another window that kept the length of the file
+#[test]
+fn a_change_of_the_same_length_by_another_window_is_seen_through_the_trailer() {
+    let dir = TempDir::create("pins-same-length");
+    let mut first = open_store(&dir);
+    let mut second = open_store(&dir);
+    let remote = parse_remote(PUBLIC_ADDRESS);
+    record(&mut first, &remote, KEY_A, 1);
+    first.wait_for_writes();
+    let length = read_file(&dir).len();
+    record(&mut second, &remote, KEY_A, 2);
+    second.wait_for_writes();
+    second.trust_key(&remote, KEY_B);
+    second.wait_for_writes();
+    assert_eq!(read_file(&dir).len(), length);
+    assert_eq!(first.check_load(&remote).unwrap().unwrap().genesis, KEY_B);
+    let app = APP_A;
+    assert_eq!(first.pins.floors[&app].value, 2);
+}
+
+// Catches a press on a stale page that changes a store whose file turned damaged, and a press that renames a file
+// whose only fault was a write the folder refused
+#[test]
+fn a_press_on_a_stale_page_leaves_the_store_and_setting_aside_drops_only_a_damaged_store() {
+    let dir = TempDir::create("pins-stale-press");
+    let mut store = open_store(&dir);
+    let remote = parse_remote(PUBLIC_ADDRESS);
+    record(&mut store, &remote, KEY_A, 1);
+    store.wait_for_writes();
+    let damaged = b"damaged by another window".to_vec();
+    fs::write(dir.path.join(PINS_FILE_NAME), &damaged).unwrap();
+    store.trust_key(&remote, KEY_B);
+    assert!(store.in_flight.is_none());
+    assert!(store.pending.is_empty());
+    assert!(matches!(
+        store.check_load(&remote),
+        Err(LoadError::PinStore(PinStoreError::Damaged(_)))
+    ));
+    assert_eq!(read_file(&dir), damaged);
+
+    let dir = TempDir::create("pins-aside-ready");
+    let mut store = open_store(&dir);
+    let temporary = dir.path.join(format!("{PINS_FILE_NAME}.tmp"));
+    fs::create_dir(&temporary).unwrap();
+    record(&mut store, &remote, KEY_A, 1);
+    store.wait_for_writes();
+    let names = read_file_names(&dir);
+    assert_eq!(store.set_damaged_file_aside(), Ok(()));
+    assert_eq!(read_file_names(&dir), names);
+    assert_eq!(store.pending.len(), 2);
+
+    fs::write(dir.path.join(PINS_FILE_NAME), &damaged).unwrap();
+    store.trust_key(&remote, KEY_B);
+    assert!(store.check_load(&remote).is_err());
+    store.set_damaged_file_aside().unwrap();
+    assert!(store.pending.is_empty());
+    assert_eq!(store.write_error(), None);
+}
+
+// Catches a writer that writes over a file it cannot parse, and a batch that a damaged file drops for good
+#[test]
+fn a_file_damaged_under_the_writer_damages_the_store_and_its_batch_lands_once_the_file_goes() {
+    let dir = TempDir::create("pins-damaged-under-writer");
+    let mut store = open_store(&dir);
+    let one = parse_remote("nak://one.example.org/app");
+    let two = parse_remote("nak://two.example.org/app");
+    let lock = take_file_lock(&dir);
+    record(&mut store, &one, KEY_A, 1);
+    let damaged = b"damaged while the window ran".to_vec();
+    fs::write(dir.path.join(PINS_FILE_NAME), &damaged).unwrap();
+    drop(lock);
+    store.wait_for_writes();
+    assert!(matches!(store.error, Some(PinStoreError::Damaged(_))));
+    assert_eq!(read_file(&dir), damaged);
+    fs::remove_file(dir.path.join(PINS_FILE_NAME)).unwrap();
+    assert!(store.check_load(&one).unwrap().is_some());
+    record(&mut store, &two, KEY_A, 1);
+    store.wait_for_writes();
+    let pins = Pins::parse(&read_file(&dir)).unwrap();
+    assert_eq!(pins.hosts.len(), 2);
+}
+
+/// Holds the lock of the file as another window would, so a write of the store waits until the lock drops.
+fn take_file_lock(dir: &TempDir) -> File {
+    lock_file(&dir.path, PINS_FILE_NAME).unwrap()
+}
+
+fn parse_remote(text: &str) -> RemoteAddress {
+    RemoteAddress::parse(text).unwrap()
+}
+
+fn read_file(dir: &TempDir) -> Vec<u8> {
+    fs::read(dir.path.join(PINS_FILE_NAME)).unwrap()
+}
+
+fn read_file_names(dir: &TempDir) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(&dir.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn build_host_pin(host: &str, port: u16, genesis: [u8; 32]) -> Vec<u8> {
+    let mut payload = genesis.to_vec();
+    payload.extend_from_slice(&port.to_le_bytes());
+    payload.extend_from_slice(&PINNED_SECS.to_le_bytes());
+    payload.push(host.len() as u8);
+    payload.extend_from_slice(host.as_bytes());
+    payload
+}
+
+fn build_app_floor(genesis: [u8; 32], app_id: [u8; 16], version: u32) -> Vec<u8> {
+    [&genesis[..], &app_id[..], &version.to_le_bytes()[..]].concat()
+}
+
+fn encode_record(kind: u16, payload: &[u8]) -> Vec<u8> {
+    let mut record = Vec::new();
+    write_record(&mut record, kind, payload);
+    record
+}
+
+fn encode_file(records: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let records: Vec<u8> = (records.iter())
+        .flat_map(|(kind, payload)| encode_record(*kind, payload))
+        .collect();
+    encode_file_with(READER_VERSION, WRITER_VERSION, &records)
+}
+
+fn encode_file_with(min_reader_version: u16, writer_version: u16, records: &[u8]) -> Vec<u8> {
+    let mut bytes = [
+        &MAGIC[..],
+        &min_reader_version.to_le_bytes(),
+        &writer_version.to_le_bytes(),
+        &[0; 4],
+        records,
+    ]
+    .concat();
+    let checksum: [u8; 32] = Sha256::digest(&bytes).into();
+    bytes.extend_from_slice(&checksum);
+    bytes
+}

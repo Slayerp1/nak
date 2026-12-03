@@ -9,8 +9,11 @@ use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{FALLBACK_DELAY, build_server_tls_config};
 
 use super::*;
-use crate::net::LoadPayload;
+use crate::net::test_support::build_pin;
+use crate::net::{KeySource, LoadPayload};
 use crate::sandbox::test_support::TEST_KEY;
+
+use tcp_peer::{ClientRig, TcpPeer};
 
 mod hostile;
 mod promotion;
@@ -24,13 +27,29 @@ const TEST_BUDGET: TurnBudget = TurnBudget {
 const FLOOD_BUDGETS: usize = 8;
 const FLOOD_LEN: usize = FLOOD_BUDGETS * TEST_BUDGET.tcp_bytes;
 const JUNK_DATAGRAMS: usize = 100;
+const OTHER_KEY: [u8; 32] = [0x5c; 32];
 
 #[test]
 fn a_lost_address_reports_a_tls_failure_and_moves_on_with_the_tcp_error_after_a_connect_failure() {
     let tls = |alert: &str| Some(AttemptError::Tls(alert.to_owned()));
     let connect = |reason: &str| Some(AttemptError::Connect(reason.to_owned()));
     let earlier = Some(LoadError::Connect("earlier".to_owned()));
+    let saved = build_pin(OTHER_KEY);
     let rows = [
+        (
+            "a pin mismatch before a key mismatch",
+            Some(AttemptError::PinMismatch {
+                saved,
+                shown: [3; 32],
+            }),
+            Some(AttemptError::KeyMismatch),
+            None,
+            LostStep::Fail(LoadError::PinMismatch {
+                saved,
+                shown: [3; 32],
+                source: KeySource::Server,
+            }),
+        ),
         (
             "a key mismatch before another TLS error",
             tls("DecryptError"),
@@ -89,14 +108,23 @@ fn a_refused_tcp_connect_ends_a_quic_attempt_that_has_not_received_a_datagram() 
         .start_race(&key, address, VecDeque::new(), None, now)
         .unwrap();
     let action = race.racer.handle_timeout(now + FALLBACK_DELAY);
-    net_loop.act_on(&mut race, action, now);
+    net_loop.act_on(&key, &mut race, action, now);
     let tcp = race.tcp.take().expect("the fallback starts TCP");
     let mut origin = Origin {
         jobs: Vec::new(),
         phase: Phase::Resolving,
+        pin: None,
     };
     let refused = AttemptError::Refused("refused".to_owned());
-    net_loop.lose(&mut race, Transport::Tcp, refused, &mut origin, tcp, now);
+    net_loop.lose(
+        &key,
+        &mut race,
+        Transport::Tcp,
+        refused,
+        &mut origin,
+        tcp,
+        now,
+    );
     assert!(race.quic.is_none());
     assert_eq!(race.racer, ConnectRacer::Lost);
 }
@@ -151,6 +179,7 @@ fn an_expired_job_abandons_its_stream_before_its_headers_leave() {
             main: conn,
             side: None,
         },
+        pin: None,
     };
     let (results, loads) = mpsc::channel();
     origin.expire_jobs(now + LOAD_TIMEOUT, &results, &WakeProxy::default());
@@ -182,11 +211,12 @@ fn a_loop_that_stops_on_a_poll_error_fails_the_loads_it_holds_and_the_ones_it_ha
     )
     .unwrap();
     let remote = RemoteAddress::parse("nak://127.0.0.1:9/").unwrap();
-    net_loop.start_job(1, &remote, JobKind::Image, Instant::now());
+    net_loop.start_job(1, &remote, None, JobKind::Image, Instant::now());
     commands
         .send(Command::Load {
             ticket: 2,
             remote,
+            pin: None,
             kind: JobKind::Symbols {
                 slug: "hello".to_owned(),
             },
@@ -275,6 +305,189 @@ fn a_flooded_udp_socket_reads_one_batch_a_turn() {
         assert!(turns <= JUNK_DATAGRAMS + 1, "the datagrams do not drain");
     }
     assert!(turns >= 2, "{turns} turns");
+}
+
+// Catches a pinned load that writes its request to a server of another key, and a config of that server that outlives it
+#[test]
+fn a_tcp_server_of_another_key_than_the_pin_fails_the_load_before_its_request_and_drops_its_config()
+{
+    let mut rig = ClientRig::start(Instant::now());
+    let remote = format_peer_remote(rig.tcp.address);
+    let pin = build_pin(OTHER_KEY);
+    rig.net_loop
+        .start_job(1, &remote, Some(pin), JobKind::Image, rig.now);
+    rig.run_until(|rig| rig.loads_len() == 1);
+    let refused = LoadError::PinMismatch {
+        saved: pin,
+        shown: derive_pubkey(&TEST_KEY),
+        source: KeySource::Server,
+    };
+    assert_eq!(rig.take_results(), [(1, Err(refused))]);
+    rig.turn();
+    assert_eq!(rig.tcp.held_len(), 0);
+    assert!(rig.net_loop.configs.entries.is_empty());
+    assert!(rig.net_loop.origins.is_empty());
+}
+
+// Catches a pin changed by another window that the live connection of an old key keeps serving
+#[test]
+fn a_job_whose_pin_refuses_a_live_connection_races_a_fresh_handshake_and_shows_its_key() {
+    let mut rig = ClientRig::start(Instant::now());
+    let remote = format_peer_remote(rig.tcp.address);
+    rig.net_loop
+        .start_job(1, &remote, None, JobKind::Image, rig.now);
+    rig.tcp.answer_all();
+    rig.run_until(|rig| rig.loads_len() == 1);
+    assert_eq!(rig.take_results(), [(1, Ok(()))]);
+    assert_eq!(rig.tcp.session_count(), 1);
+    let pin = build_pin(OTHER_KEY);
+    rig.net_loop
+        .start_job(2, &remote, Some(pin), JobKind::Image, rig.now);
+    rig.run_until(|rig| rig.loads_len() == 1);
+    let refused = LoadError::PinMismatch {
+        saved: pin,
+        shown: derive_pubkey(&TEST_KEY),
+        source: KeySource::Server,
+    };
+    assert_eq!(rig.take_results(), [(2, Err(refused))]);
+    assert_eq!(rig.tcp.session_count(), 2);
+}
+
+// Catches a retire that drops a job with half its reply, or answers it twice, when a pinned job meets its live connection
+#[test]
+fn a_job_with_half_its_reply_gets_one_result_when_a_pinned_job_retires_its_connection() {
+    let mut rig = ClientRig::start(Instant::now());
+    let remote = format_peer_remote(rig.tcp.address);
+    rig.net_loop
+        .start_job(1, &remote, None, JobKind::Image, rig.now);
+    rig.run_until(|rig| rig.tcp.held_len() == 1);
+    rig.tcp.answer_heads();
+    rig.run_until(|rig| rig.find_job(1).first_byte_at.is_some());
+    let pin = build_pin(OTHER_KEY);
+    rig.net_loop
+        .start_job(2, &remote, Some(pin), JobKind::Image, rig.now);
+    rig.run_until(|rig| rig.loads_len() == 2);
+    for _ in 0..3 {
+        rig.turn();
+    }
+    let mut results = rig.take_results();
+    results.sort_by_key(|(ticket, _)| *ticket);
+    let refused = LoadError::PinMismatch {
+        saved: pin,
+        shown: derive_pubkey(&TEST_KEY),
+        source: KeySource::Server,
+    };
+    assert_eq!(results, [(1, Err(refused.clone())), (2, Err(refused))]);
+    assert_eq!(rig.tcp.session_count(), 2);
+}
+
+// Catches a refused key that moves the load on to the next address of the host, where the same server answers again
+#[test]
+fn a_pin_mismatch_on_the_first_address_fails_at_once_and_leaves_the_next_address_untried() {
+    let mut rig = ClientRig::start(Instant::now());
+    let mut second = TcpPeer::start();
+    let key = build_peer_key(rig.tcp.address);
+    let remaining = VecDeque::from([second.address]);
+    let race = (rig.net_loop)
+        .start_race(&key, rig.tcp.address, remaining, None, rig.now)
+        .unwrap();
+    let origin = Origin {
+        jobs: vec![rig.create_job(1)],
+        phase: Phase::Racing(race),
+        pin: Some(build_pin(OTHER_KEY)),
+    };
+    rig.net_loop.origins.insert(key, origin);
+    rig.run_until(|rig| rig.loads_len() == 1);
+    let results = rig.take_results();
+    assert!(
+        matches!(results[..], [(1, Err(LoadError::PinMismatch { .. }))]),
+        "{results:?}"
+    );
+    for _ in 0..3 {
+        rig.turn();
+        second.serve();
+    }
+    assert_eq!(second.session_count(), 0);
+}
+
+// Catches a pin that reaches a racing origin on a config of another key and races on, and a resolving origin that a
+// pinned job sends to a second lookup
+#[test]
+fn a_pinned_job_retires_a_race_on_a_config_of_another_key_and_joins_a_resolving_origin() {
+    let mut rig = ClientRig::start(Instant::now());
+    let remote = format_peer_remote(rig.tcp.address);
+    let key = build_peer_key(rig.tcp.address);
+    let pin = build_pin(derive_pubkey(&TEST_KEY));
+    rig.net_loop
+        .start_job(1, &remote, None, JobKind::Image, rig.now);
+    assert!(matches!(rig.find_origin().phase, Phase::Racing(_)));
+    rig.set_cached_identity(&key, Some(OTHER_KEY));
+    let first_token = rig.net_loop.next_token;
+    rig.net_loop
+        .start_job(2, &remote, Some(pin), JobKind::Image, rig.now);
+    assert_eq!(rig.net_loop.next_token, first_token + 1);
+    assert_eq!(rig.net_loop.configs.entries[&key].last_identity, None);
+    assert_eq!(rig.find_origin().pin, Some(pin));
+    rig.tcp.answer_all();
+    rig.run_until(|rig| rig.loads_len() == 2);
+    assert!(rig.take_results().iter().all(|(_, result)| result.is_ok()));
+
+    let mut rig = ClientRig::start(Instant::now());
+    let remote = format_peer_remote(rig.tcp.address);
+    let key = build_peer_key(rig.tcp.address);
+    let now_secs = SystemClock.unix_secs().unwrap();
+    rig.net_loop.configs.find_or_build(&key, now_secs).unwrap();
+    rig.set_cached_identity(&key, Some(OTHER_KEY));
+    let origin = Origin {
+        jobs: vec![rig.create_job(1)],
+        phase: Phase::Resolving,
+        pin: None,
+    };
+    rig.net_loop.origins.insert(key.clone(), origin);
+    rig.net_loop
+        .start_job(2, &remote, Some(pin), JobKind::Image, rig.now);
+    let origin = rig.find_origin();
+    assert!(matches!(origin.phase, Phase::Resolving));
+    assert_eq!((origin.jobs.len(), origin.pin), (2, Some(pin)));
+    assert!(!rig.net_loop.configs.entries.contains_key(&key));
+}
+
+// Catches a TCP connection that records a key in a config whose tickets it cannot hold, and one that keeps a config of
+// another key
+#[test]
+fn a_tcp_connection_does_not_record_its_key_and_drops_a_config_that_holds_another_one() {
+    let mut rig = ClientRig::start(Instant::now());
+    let remote = format_peer_remote(rig.tcp.address);
+    let key = build_peer_key(rig.tcp.address);
+    rig.net_loop
+        .start_job(1, &remote, None, JobKind::Image, rig.now);
+    rig.tcp.answer_all();
+    rig.run_until(|rig| rig.loads_len() == 1);
+    assert_eq!(rig.net_loop.configs.entries[&key].last_identity, None);
+    rig.net_loop.close_idle_connections(rig.now);
+    rig.set_cached_identity(&key, Some(OTHER_KEY));
+    rig.net_loop
+        .start_job(2, &remote, None, JobKind::Image, rig.now);
+    rig.run_until(|rig| rig.loads_len() == 2);
+    assert!(!rig.net_loop.configs.entries.contains_key(&key));
+}
+
+// Catches a config that keeps a second key, so a ticket of one key could serve a load pinned to the other
+#[test]
+fn a_config_that_meets_a_second_key_on_quic_is_dropped() {
+    let key = OriginKey {
+        host: Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        port: 1,
+        expected: None,
+    };
+    let mut cache = ConfigCache::default();
+    cache.find_or_build(&key, NOW_SECS).unwrap();
+    cache.record_identity(&key, [1; 32], Transport::Quic);
+    assert_eq!(cache.entries[&key].last_identity, Some([1; 32]));
+    cache.record_identity(&key, [1; 32], Transport::Quic);
+    assert!(cache.entries.contains_key(&key));
+    cache.record_identity(&key, [2; 32], Transport::Quic);
+    assert!(!cache.entries.contains_key(&key));
 }
 
 /// A `nak/1` TLS server of `TEST_KEY` on loopback that writes its `PING` frames once `flood` is called, and holds its
@@ -379,6 +592,7 @@ fn connect_live(net_loop: &mut NetLoop, address: SocketAddr, jobs: Vec<Job>) -> 
                 main: conn,
                 side: None,
             },
+            pin: None,
         },
     );
     token
@@ -438,4 +652,16 @@ fn wait_udp_readable(net_loop: &mut NetLoop) {
         }
     }
     panic!("the datagrams arrive");
+}
+
+fn format_peer_remote(address: SocketAddr) -> RemoteAddress {
+    RemoteAddress::parse(&format!("nak://127.0.0.1:{}/", address.port())).unwrap()
+}
+
+fn build_peer_key(address: SocketAddr) -> OriginKey {
+    OriginKey {
+        host: Host::Ip(address.ip()),
+        port: address.port(),
+        expected: None,
+    }
 }

@@ -15,7 +15,7 @@ use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{Clock, SystemClock, build_server_tls_config};
 
 use super::test_support::{
-    LocalServer, connect_client, create_folder, format_link_at, wait_for_result,
+    LocalServer, build_pin, connect_client, create_folder, format_link_at, wait_for_result,
 };
 use super::*;
 use crate::sandbox::test_support::{NOP, TEST_KEY, counted_loop_image, sign_code};
@@ -105,7 +105,7 @@ fn a_second_load_resumes_in_0rtt_and_a_server_that_lost_the_connection_takes_the
     let remote = RemoteAddress::parse(&link).unwrap();
     let (net, loads) = connect_client(Transports::QUIC_ONLY);
     let load = |ticket: u64| {
-        net.load(&remote, ticket);
+        net.load(&remote, None, ticket);
         let (received, payload) = wait_for_result(&loads);
         assert_eq!(received, ticket);
         let LoadPayload::Image(Ok(fetched)) = payload else {
@@ -137,7 +137,7 @@ fn the_fallback_to_tcp_runs_after_the_300_ms_of_a_silent_udp_port() {
     forward_tcp(listener, server.port(), Arc::clone(&has_forwarded));
     let link = format_link_at(port, "/", Some(&derive_pubkey(&TEST_KEY)));
     let (net, loads) = connect_client(Transports::BOTH);
-    net.load(&RemoteAddress::parse(&link).unwrap(), 1);
+    net.load(&RemoteAddress::parse(&link).unwrap(), None, 1);
     let (_, payload) = wait_for_result(&loads);
     let LoadPayload::Image(Ok(fetched)) = payload else {
         panic!("the load fails over TCP");
@@ -160,7 +160,7 @@ fn an_image_past_512_kb_loads_over_each_transport_through_the_credit_the_client_
     let server = LocalServer::start(&folder.path, &TEST_KEY);
     for transports in [Transports::TCP_ONLY, Transports::QUIC_ONLY] {
         let (net, loads) = connect_client(transports);
-        net.load(&server.parse_link("/"), 1);
+        net.load(&server.parse_link("/"), None, 1);
         let (_, payload) = wait_for_result(&loads);
         let LoadPayload::Image(Ok(fetched)) = payload else {
             panic!("{transports:?} fails the large image");
@@ -176,7 +176,7 @@ fn the_catalog_of_a_folder_without_index_and_a_missing_app_fail_the_load() {
     let server = LocalServer::start(&folder.path, &TEST_KEY);
     let (net, loads) = connect_client(Transports::BOTH);
     for (route, error) in [("/", LoadError::Catalog), ("/absent", LoadError::NotFound)] {
-        net.load(&server.parse_link(route), 1);
+        net.load(&server.parse_link(route), None, 1);
         let (_, payload) = wait_for_result(&loads);
         assert!(
             matches!(payload, LoadPayload::Image(Err(ref found)) if *found == error),
@@ -194,7 +194,7 @@ fn localhost_resolves_on_a_lookup_thread_to_its_loopback_addresses_and_loads() {
         .format_link("/", Some(&derive_pubkey(&TEST_KEY)))
         .replace("127.0.0.1", "localhost");
     let (net, loads) = connect_client(Transports::BOTH);
-    net.load(&RemoteAddress::parse(&link).unwrap(), 1);
+    net.load(&RemoteAddress::parse(&link).unwrap(), None, 1);
     let (_, payload) = wait_for_result(&loads);
     assert!(
         matches!(payload, LoadPayload::Image(Ok(ref fetched)) if fetched.body == image),
@@ -215,13 +215,18 @@ fn the_root_app_answers_the_symbol_table_beside_index_nak() {
     let server = LocalServer::start(&folder.path, &TEST_KEY);
     let (net, loads) = connect_client(Transports::BOTH);
     let remote = server.parse_link("/docs/page");
-    net.load(&remote, 1);
+    net.load(&remote, None, 1);
     let (_, payload) = wait_for_result(&loads);
     let LoadPayload::Image(Ok(fetched)) = payload else {
         panic!("the root app loads");
     };
     assert_eq!(fetched.load.slug, "");
-    net.fetch_symbols(&remote, &fetched.load.slug, 2);
+    let other = build_pin([0x5c; 32]);
+    net.fetch_symbols(&remote, Some(other), &fetched.load.slug, 3);
+    let (ticket, payload) = wait_for_result(&loads);
+    assert_eq!(ticket, 3);
+    assert!(matches!(payload, LoadPayload::Symbol(None)));
+    net.fetch_symbols(&remote, None, &fetched.load.slug, 2);
     let (ticket, payload) = wait_for_result(&loads);
     assert_eq!(ticket, 2);
     assert!(matches!(payload, LoadPayload::Symbol(Some(ref found)) if *found == table));
@@ -239,7 +244,7 @@ fn an_expired_delegation_fails_each_transport_with_the_tls_alert() {
         Transports::TCP_ONLY,
     ] {
         let (net, loads) = connect_client(transports);
-        net.load(&server.parse_link("/"), 1);
+        net.load(&server.parse_link("/"), None, 1);
         let (_, payload) = wait_for_result(&loads);
         assert!(
             matches!(payload, LoadPayload::Image(Err(ref error)) if *error == expired),
@@ -278,6 +283,7 @@ fn a_tcp_server_that_does_not_select_nak_1_is_refused() {
     let (net, loads) = connect_client(Transports::TCP_ONLY);
     net.load(
         &RemoteAddress::parse(&format_link_at(port, "/", None)).unwrap(),
+        None,
         1,
     );
     let (_, payload) = wait_for_result(&loads);
@@ -293,6 +299,7 @@ fn a_port_without_a_server_fails_the_load_with_the_refusal_of_its_tcp_connect() 
     let (net, loads) = connect_client(Transports::BOTH);
     net.load(
         &RemoteAddress::parse(&format_link_at(port, "/", None)).unwrap(),
+        None,
         1,
     );
     let (_, payload) = wait_for_result(&loads);
@@ -308,9 +315,9 @@ fn a_cancelled_load_leaves_without_a_result() {
     let link = format_link_at(listener.local_addr().unwrap().port(), "/", None);
     let remote = RemoteAddress::parse(&link).unwrap();
     let (net, loads) = connect_client(Transports::QUIC_ONLY);
-    net.load(&remote, 1);
+    net.load(&remote, None, 1);
     net.cancel(1);
-    net.load(&remote, 2);
+    net.load(&remote, None, 2);
     let (ticket, payload) = wait_for_result(&loads);
     assert_eq!(ticket, 2);
     assert!(
@@ -328,15 +335,37 @@ fn a_load_after_the_network_thread_ended_fails_at_once_and_a_cancel_does_not_sta
     let (mut net, loads) = connect_client(Transports::QUIC_ONLY);
     net.cancel(1);
     assert!(net.worker.get().is_none());
-    net.load(&remote, 1);
+    net.load(&remote, None, 1);
     if let Some(Some(worker)) = net.worker.get_mut() {
         worker.stop();
     }
-    net.load(&remote, 2);
+    net.load(&remote, None, 2);
     let (ticket, payload) = wait_for_result(&loads);
     assert_eq!(ticket, 2);
     assert!(matches!(payload, LoadPayload::Image(Err(LoadError::Io(_)))));
     drop((silent_udp, listener));
+}
+
+// Catches a pin that keeps the next visit of a run off 0-RTT, since the pin of a host is the key the ticket was issued for
+#[test]
+fn a_second_load_pinned_to_the_key_of_the_server_resumes_in_0rtt() {
+    let image = counted_loop_image(1);
+    let folder = create_folder("pinned-early", &[("index.nak", &image)]);
+    let server = LocalServer::start(&folder.path, &TEST_KEY);
+    let remote = RemoteAddress::parse(&server.format_link("/", None)).unwrap();
+    let (net, loads) = connect_client(Transports::QUIC_ONLY);
+    let pin = build_pin(derive_pubkey(&TEST_KEY));
+    let load = |pin: Option<HostPin>, ticket: u64| {
+        net.load(&remote, pin, ticket);
+        let (_, payload) = wait_for_result(&loads);
+        let LoadPayload::Image(Ok(fetched)) = payload else {
+            panic!("load {ticket} fails");
+        };
+        fetched.sent_early
+    };
+    assert!(!load(None, 1));
+    net.close_connections();
+    assert!(load(Some(pin), 2));
 }
 
 #[test]

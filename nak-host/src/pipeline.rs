@@ -30,6 +30,8 @@ use crate::layout::{
 use crate::net::test_support::{LOAD_WAIT, LocalServer, connect_client, wait_for_result};
 use crate::net::{LoadError, LoadPayload, RemoteAddress, Transports};
 use crate::os::startup::StartupTimer;
+use crate::pins::KeyStatus;
+use crate::pins::tests::build_memory_pins;
 use crate::renderer::{
     CLEAR_RGBA, ImageKey, ImageSource, RendererError, VulkanBase, read_validation_message_count,
 };
@@ -2111,14 +2113,14 @@ fn hello_served_by_nakd_loads_verified_over_quic_and_tcp_and_lays_out_its_frame(
         let link = remote.to_string();
         let route_len = remote.route().len();
         let (net, loads) = connect_client(transports);
-        let mut view = View::open_remote(remote, &net);
+        let mut view = View::open_remote(remote, &net, &mut build_memory_pins());
         assert_eq!(view.get_title(), "hello");
         let (ticket, payload) = wait_for_result(&loads);
         assert!(view.holds_load_ticket(ticket));
         let LoadPayload::Image(outcome) = payload else {
             panic!("the network thread reports an image");
         };
-        view.finish_load(outcome);
+        view.finish_load(outcome, &mut build_memory_pins());
 
         let guest = view.get_guest().expect("the image loads");
         assert_eq!(view.get_address(), link);
@@ -2188,7 +2190,7 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     let (net, loads) = connect_client(Transports::BOTH);
     let crash = |view: &mut View| {
         view.render(FrameContext::default(), &mut FrameTimings::default());
-        view.request_fault_symbol(&net);
+        view.request_fault_symbol(&net, &mut build_memory_pins());
     };
     let deliver = |view: &mut View| {
         let result = loads
@@ -2197,7 +2199,7 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
         let is_held = view.holds_load_ticket(result.ticket);
         if is_held {
             match result.payload {
-                LoadPayload::Image(outcome) => view.finish_load(outcome),
+                LoadPayload::Image(outcome) => view.finish_load(outcome, &mut build_memory_pins()),
                 LoadPayload::Symbol(table) => view.finish_symbol_table(table),
             }
         }
@@ -2206,7 +2208,7 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     let open = |stem: &str| {
         let remote = RemoteAddress::parse(&server.format_link(&format!("/{stem}"), None))
             .expect("a test link");
-        let mut view = View::open_remote(remote, &net);
+        let mut view = View::open_remote(remote, &net, &mut build_memory_pins());
         assert!(deliver(&mut view));
         crash(&mut view);
         view
@@ -2241,7 +2243,7 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     }
 
     let mut reloaded = open("named");
-    assert!(reloaded.reload(&net));
+    assert!(reloaded.reload(&net, &mut build_memory_pins()));
     // The Reload cancels the table the replaced View asked for, which still arrives when its answer came first
     let deliver_held = |view: &mut View| {
         while !deliver(view) {}
@@ -3822,7 +3824,7 @@ fn pipeline_c_a_screenshot_draws_a_rodata_picture_and_a_data_picture_in_its_firs
     let image = build_picture_frame_image(&elements, FILES[1], PNG);
     let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
     let address = GuestAddress::File(PathBuf::new());
-    let mut view = View::new(address, image, instance, None, 0.0, None);
+    let mut view = View::new(address, image, instance, None, 0.0, None, KeyStatus::File);
     let dir = env::temp_dir().join(format!("nak-pipeline-encoded-screenshot-{}", process::id()));
     fs::create_dir_all(&dir).unwrap();
     let png_path = dir.join("pictures.png");

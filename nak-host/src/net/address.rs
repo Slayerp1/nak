@@ -20,6 +20,15 @@ pub enum Host {
     Ip(IpAddr),
 }
 
+impl Host {
+    pub fn format_server_name(&self) -> String {
+        match self {
+            Self::Name(name) => name.clone(),
+            Self::Ip(ip) => ip.to_string(),
+        }
+    }
+}
+
 impl fmt::Display for Host {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -104,6 +113,20 @@ impl RemoteAddress {
 
     pub fn key(&self) -> Option<&[u8; KEY_SIZE]> {
         self.key.as_ref()
+    }
+
+    pub fn has_public_host(&self) -> bool {
+        match &self.host {
+            Host::Name(name) => name != LOCALHOST,
+            Host::Ip(ip) => is_globally_reachable(*ip),
+        }
+    }
+
+    pub fn clone_without_key(&self) -> Self {
+        Self {
+            key: None,
+            ..self.clone()
+        }
     }
 
     pub fn format_without_key(&self) -> String {

@@ -176,6 +176,11 @@ impl ClientRig {
         panic!("the loop reaches the state the row waits for");
     }
 
+    pub(super) fn set_cached_identity(&mut self, key: &OriginKey, identity: Option<[u8; 32]>) {
+        let entry = self.net_loop.configs.entries.get_mut(key);
+        entry.unwrap().last_identity = identity;
+    }
+
     pub(super) fn find_origin(&mut self) -> &mut Origin {
         self.net_loop.origins.values_mut().next().unwrap()
     }

@@ -3,18 +3,41 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use mio::{Poll, Token, Waker};
 
 use nak_pack::{derive_pubkey, format_pubkey_hex};
 use nak_transport::{Clock, SystemClock};
 use nakd::{KeyFiles, ServeOptions, Server, ServerLimits, Site};
 
-use super::{LoadPayload, LoadResult, NetClient, RemoteAddress, Transports, WakeProxy};
+use super::job::JobKind;
+use super::net_loop::Command;
+use super::{LoadPayload, LoadResult, NetClient, RemoteAddress, Transports, WakeProxy, Worker};
 use crate::data_dir::tests::TempDir;
+use crate::pins::HostPin;
 
 pub(crate) const LOAD_WAIT: Duration = Duration::from_secs(20);
 
 static NEXT_KEY_DIR: AtomicU32 = AtomicU32::new(0);
+
+/// The commands a client sent, read by the row in the place of a network thread.
+pub(crate) struct SentCommands {
+    commands: Receiver<Command>,
+    _poll: Poll,
+}
+
+impl SentCommands {
+    /// The pin of the next command, which loads an image or a table of symbols as `is_symbols` asks.
+    pub(crate) fn take_pin(&self, is_symbols: bool) -> Option<HostPin> {
+        let Ok(Command::Load { pin, kind, .. }) = self.commands.try_recv() else {
+            panic!("the client sent a load");
+        };
+        assert_eq!(matches!(kind, JobKind::Symbols { .. }), is_symbols);
+        pin
+    }
+}
 
 pub(crate) struct LocalServer {
     server: Option<Server>,
@@ -109,4 +132,33 @@ pub(crate) fn wait_for_result(loads: &Receiver<LoadResult>) -> (u64, LoadPayload
         .recv_timeout(LOAD_WAIT)
         .expect("the network thread reports");
     (result.ticket, result.payload)
+}
+
+pub(crate) fn build_recording_client() -> (NetClient, SentCommands) {
+    let (results, _) = mpsc::channel();
+    let (commands, received) = mpsc::channel();
+    let poll = Poll::new().unwrap();
+    let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
+    let client = NetClient {
+        results,
+        wake: WakeProxy::default(),
+        transports: Transports::BOTH,
+        worker: OnceLock::from(Some(Worker {
+            commands,
+            waker,
+            thread: None,
+        })),
+    };
+    let sent = SentCommands {
+        commands: received,
+        _poll: poll,
+    };
+    (client, sent)
+}
+
+pub(crate) fn build_pin(genesis: [u8; 32]) -> HostPin {
+    HostPin {
+        genesis,
+        pinned_at: 0,
+    }
 }

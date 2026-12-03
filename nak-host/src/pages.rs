@@ -3,13 +3,15 @@
 use std::env;
 
 use crate::layout::LayoutSolver;
+use crate::net::{KeySource, LoadError, RemoteAddress};
 use crate::os::associations::Registration;
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
+use crate::pins::{HostPin, PinStoreError, format_pinned_date};
 use crate::scale::ZOOM_STEPS;
 use crate::scroll::WheelStep;
 use crate::settings::{CloseLastView, Settings, SettingsAction, SettingsState};
 use nak_abi::element::DISABLED_ID;
-use nak_abi::{RELEASE_DATE, icon};
+use nak_abi::{RELEASE_DATE, encode_pubkey_hex, icon};
 use nak_ui::{Ext, Style, Tone, Ui, Variant, icon_text, id, item_id, item_index};
 
 pub const ABOUT_SCHEME: &str = "about:";
@@ -52,6 +54,10 @@ const HEADING_FONT_PX: u16 = 20;
 const LABEL_FONT_PX: u16 = 18;
 const STEP_FONT_PX: u16 = 20;
 const DETAIL_FONT_PX: u16 = 14;
+const PIN_PAGE_MAX_WIDTH: u16 = 720;
+const PIN_PAGE_GAP: u16 = 16;
+const KEY_LINE_GAP: u16 = 4;
+const KEY_GROUP_DIGITS: usize = 8;
 const TRACK_SHORTCUT: &str = "Shift+click scrollbar";
 const SCROLL_BY_PAGE_TOWARD_POINTER: &str = "Scroll one page toward click";
 const JUMP_TO_CLICKED_SPOT_LABEL: &str = "Jump to clicked spot";
@@ -76,6 +82,11 @@ const OPEN_LATEST_CRASH_REPORT: u64 = id("settings_open_latest_crash_report");
 const OPEN_CRASH_REPORTS: u64 = id("settings_open_crash_reports");
 const OPEN_DATA_DIR: u64 = id("settings_open_data_dir");
 const RESET_TO_DEFAULTS: u64 = id("settings_reset_to_defaults");
+const PIN_LEAVE: u64 = id("pin_failure_leave");
+const PIN_RELOAD: u64 = id("pin_failure_reload");
+const PIN_TRUST_NEW_KEY: u64 = id("pin_failure_trust_new_key");
+const PIN_OPEN_WITHOUT_LINK_KEY: u64 = id("pin_failure_open_without_link_key");
+const PIN_START_NEW_STORE: u64 = id("pin_failure_start_new_store");
 const SETTING_ROW: Style<Ext> = Style::new()
     .row()
     .center_cross()
@@ -133,6 +144,15 @@ const SHORTCUT_GROUPS: [ShortcutGroup; 4] = [
         ],
     },
 ];
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PinFailureAction {
+    Leave,
+    Reload,
+    TrustNewKey,
+    OpenWithoutLinkKey,
+    StartNewStore,
+}
 
 #[derive(Copy, Clone)]
 pub enum HostPage {
@@ -195,6 +215,92 @@ pub fn build_status_page(ui: &mut Ui<&mut LayoutSolver>, address: &str, status: 
         let status_style = ui.style_text_muted();
         ui.text(status_style, status);
     });
+}
+
+pub fn build_pin_failure_page(
+    ui: &mut Ui<&mut LayoutSolver>,
+    remote: &RemoteAddress,
+    error: &LoadError,
+    now_secs: u64,
+) {
+    let theme = ui.theme;
+    let page = Style::new()
+        .scroll_y()
+        .center_main()
+        .center_cross()
+        .pad(PAGE_PADDING)
+        .bg(theme.surface);
+    let column = Style::new()
+        .expand_w()
+        .gap(PIN_PAGE_GAP)
+        .max_w(PIN_PAGE_MAX_WIDTH);
+    let host = remote.format_host();
+    ui.container(page, |ui| {
+        ui.container(column, |ui| match error {
+            LoadError::PinMismatch {
+                saved,
+                shown,
+                source: KeySource::Server,
+            } => {
+                write_line(ui, &format!("{host} showed another key than the one saved for it"));
+                write_saved_key(ui, saved, now_secs);
+                write_key(ui, "New key", shown);
+                write_buttons(
+                    ui,
+                    &[
+                        (PIN_LEAVE, "Leave"),
+                        (PIN_RELOAD, "Reload"),
+                        (PIN_TRUST_NEW_KEY, "Trust new key"),
+                    ],
+                );
+                write_line(ui, "Trust it only when the publisher told you about the new key through another channel");
+            }
+            LoadError::PinMismatch {
+                saved,
+                shown,
+                source: KeySource::Link,
+            } => {
+                write_line(ui, &format!("This link names another key than the one saved for {host}"));
+                write_saved_key(ui, saved, now_secs);
+                write_key(ui, "Key of the link", shown);
+                write_buttons(
+                    ui,
+                    &[
+                        (PIN_OPEN_WITHOUT_LINK_KEY, "Open without the link key"),
+                        (PIN_LEAVE, "Leave"),
+                    ],
+                );
+            }
+            LoadError::Rollback { floor, version } => {
+                write_line(ui, &format!(
+                    "{host} sent version {version} of this app, and this computer already ran version {floor}"
+                ));
+                write_buttons(ui, &[(PIN_RELOAD, "Reload")]);
+            }
+            LoadError::PinStore(PinStoreError::Damaged(reason)) => {
+                write_line(ui, "nak cannot read its saved keys, and it opens nak:// addresses again once it can");
+                write_line(ui, reason);
+                write_buttons(ui, &[(PIN_START_NEW_STORE, "Start a new pin store")]);
+                write_line(ui, "The old file stays in the data folder under another name");
+            }
+            LoadError::PinStore(PinStoreError::Newer) => write_line(
+                ui,
+                "A newer nak wrote the saved keys of this data folder. Update nak to open nak:// addresses",
+            ),
+            _ => {}
+        });
+    });
+}
+
+pub fn find_pin_failure_action(id: u64) -> Option<PinFailureAction> {
+    match id {
+        PIN_LEAVE => Some(PinFailureAction::Leave),
+        PIN_RELOAD => Some(PinFailureAction::Reload),
+        PIN_TRUST_NEW_KEY => Some(PinFailureAction::TrustNewKey),
+        PIN_OPEN_WITHOUT_LINK_KEY => Some(PinFailureAction::OpenWithoutLinkKey),
+        PIN_START_NEW_STORE => Some(PinFailureAction::StartNewStore),
+        _ => None,
+    }
 }
 
 pub fn find_settings_action(id: u64, values: &Settings) -> Option<SettingsAction> {
@@ -260,6 +366,46 @@ struct Choice {
 struct SettingStyles {
     row: Style,
     text: Style,
+}
+
+fn write_saved_key(ui: &mut Ui<&mut LayoutSolver>, saved: &HostPin, now_secs: u64) {
+    let label = format_pinned_date(saved.pinned_at, now_secs).map_or_else(
+        || "Saved key".to_owned(),
+        |date| format!("Saved key, saved since {date}"),
+    );
+    write_key(ui, &label, &saved.genesis);
+}
+
+fn write_line(ui: &mut Ui<&mut LayoutSolver>, text: &str) {
+    ui.text(Style::new(), text);
+}
+
+/// The first button is the main action of the row, the others are secondary.
+fn write_buttons(ui: &mut Ui<&mut LayoutSolver>, buttons: &[(u64, &str)]) {
+    ui.container(Style::new().row().wrap().gap(CONTROL_GAP), |ui| {
+        for (index, &(id, label)) in buttons.iter().enumerate() {
+            let variant = if index == 0 {
+                Variant::Primary
+            } else {
+                Variant::Secondary
+            };
+            ui.button(id, label, variant);
+        }
+    });
+}
+
+/// A key on a line under its label, in 8 groups of 8 hex digits, so a narrow pane wraps the line between two groups.
+fn write_key(ui: &mut Ui<&mut LayoutSolver>, label: &str, key: &[u8; 32]) {
+    let hex = encode_pubkey_hex(key);
+    let groups: Vec<&str> = hex
+        .chunks(KEY_GROUP_DIGITS)
+        .map(|group| std::str::from_utf8(group).expect("ASCII hex digits"))
+        .collect();
+    let line = groups.join(" ");
+    ui.container(Style::new().gap(KEY_LINE_GAP), |ui| {
+        ui.text(Style::new(), label);
+        ui.text(Style::new().mono(), line.as_str());
+    });
 }
 
 fn build_home(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {

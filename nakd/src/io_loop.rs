@@ -54,6 +54,10 @@ const TCP_ACCEPT_BUDGET: usize = 64;
 const UPSTREAM_BUFFER_SIZE: usize = 64 * 1024;
 const IDLE_UPSTREAM_TTL: Duration = Duration::from_secs(25);
 const UDP_RECV_BATCH_BUDGET: usize = 64;
+// @PERF On Linux `mio` registers a socket edge-triggered with `EPOLLRDHUP`, so a TCP read shorter than its room emptied
+// the receive queue and a later byte or FIN raises a new event. The Windows backend arms a socket again on `WouldBlock`
+// alone. One read per small request on Linux in place of a second one that returns `EAGAIN`
+const STOPS_AT_SHORT_READ: bool = cfg!(target_os = "linux");
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 // @PERF A spin open at every gap tripled the CPU per request at one connection, open under this gap it left that row as it was
 const DENSE_SUBMIT_GAP: Duration = Duration::from_micros(25);
@@ -434,11 +438,13 @@ enum BindOrder {
     UdpFirst,
 }
 
+#[rustfmt::skip]
 struct TcpLink {
-    socket: TcpStream,
-    id: TcpId,
-    is_write_armed: bool,
-    is_read_queued: bool,
+    socket         : TcpStream,
+    id             : TcpId,
+    is_write_armed : bool,
+    is_read_queued : bool,
+    is_read_closed : bool,
 }
 
 enum UpstreamSocket {
@@ -569,6 +575,7 @@ struct UpstreamLink {
     wants_read     : bool,
     wants_write    : bool,
     is_queued      : bool,
+    is_read_closed : bool,
 }
 
 /// `Fin` is for the passive side, after the upstream closed first, and for an idle socket that reached its TTL, so an
@@ -721,6 +728,8 @@ struct IoLoop {
     udp_paused_until    : Option<Instant>,
     is_primary          : bool,
     stop                : Arc<AtomicBool>,
+    #[cfg(test)]
+    socket_reads        : usize,
 }
 
 impl IoLoop {
@@ -782,6 +791,8 @@ impl IoLoop {
             udp_paused_until: None,
             is_primary,
             stop,
+            #[cfg(test)]
+            socket_reads: 0,
         })
     }
 
@@ -827,7 +838,7 @@ impl IoLoop {
                 Token(index) if index & UPSTREAM_TOKEN_BIT != 0 => {
                     let token = event.token();
                     if self.upstream_links.contains_key(&token) {
-                        self.queue_upstream(token, runs_read, runs_write);
+                        self.queue_upstream(token, runs_read, runs_write, event.is_read_closed());
                     } else {
                         let registry = self.poll.registry();
                         let shared = self.core.shared();
@@ -835,7 +846,7 @@ impl IoLoop {
                             .handle_event(registry, token, shared, now);
                     }
                 }
-                token => self.queue_link(token, runs_read, runs_write),
+                token => self.queue_link(token, runs_read, runs_write, event.is_read_closed()),
             }
         }
         self.drain_accepts(now);
@@ -1116,15 +1127,25 @@ impl IoLoop {
                     id,
                     is_write_armed: false,
                     is_read_queued: false,
+                    is_read_closed: false,
                 },
             );
         }
         true
     }
 
-    fn queue_link(&mut self, token: Token, runs_read: bool, runs_write: bool) {
-        if runs_write && let Some(link) = self.links.get(&token) {
-            self.core.schedule_tcp_flush(link.id);
+    fn queue_link(
+        &mut self,
+        token: Token,
+        runs_read: bool,
+        runs_write: bool,
+        is_read_closed: bool,
+    ) {
+        if let Some(link) = self.links.get_mut(&token) {
+            link.is_read_closed |= is_read_closed;
+            if runs_write {
+                self.core.schedule_tcp_flush(link.id);
+            }
         }
         if runs_read {
             self.enqueue_read(token);
@@ -1163,6 +1184,10 @@ impl IoLoop {
         let mut total_read = 0;
         while total_read < budget {
             let room = (budget - total_read).min(self.tcp_buffer.len());
+            #[cfg(test)]
+            {
+                self.socket_reads += 1;
+            }
             match link.socket.read(&mut self.tcp_buffer[..room]) {
                 Ok(0) => break,
                 Ok(len) => {
@@ -1171,6 +1196,9 @@ impl IoLoop {
                         .core
                         .handle_tcp_bytes(link.id, &self.tcp_buffer[..len], now)
                     {
+                        return false;
+                    }
+                    if STOPS_AT_SHORT_READ && len < room && !link.is_read_closed {
                         return false;
                     }
                 }
@@ -1189,8 +1217,15 @@ impl IoLoop {
         false
     }
 
-    fn queue_upstream(&mut self, token: Token, runs_read: bool, runs_write: bool) {
+    fn queue_upstream(
+        &mut self,
+        token: Token,
+        runs_read: bool,
+        runs_write: bool,
+        is_read_closed: bool,
+    ) {
         if let Some(link) = self.upstream_links.get_mut(&token) {
+            link.is_read_closed |= is_read_closed;
             link.wants_read |= runs_read;
             link.wants_write |= runs_write;
             if !link.is_queued {
@@ -1309,6 +1344,7 @@ impl IoLoop {
                 wants_read: false,
                 wants_write: false,
                 is_queued: false,
+                is_read_closed: false,
             },
         );
         self.core.handle_upstream_connected(id, true, now);
@@ -1339,6 +1375,7 @@ impl IoLoop {
                         wants_read: false,
                         wants_write: false,
                         is_queued: false,
+                        is_read_closed: false,
                     },
                 );
             }
@@ -1407,6 +1444,14 @@ impl IoLoop {
                     total_read += len;
                     self.core
                         .handle_upstream_bytes(id, &self.tcp_buffer[..len], now);
+                    let stops = STOPS_AT_SHORT_READ
+                        && len < room
+                        && !is_after_write_error
+                        && !link.is_read_closed
+                        && matches!(link.socket, UpstreamSocket::Tcp(_));
+                    if stops {
+                        return;
+                    }
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     if is_after_write_error {
@@ -1422,7 +1467,7 @@ impl IoLoop {
                 }
             }
         }
-        self.queue_upstream(token, true, false);
+        self.queue_upstream(token, true, false, false);
     }
 
     fn close_upstream(&mut self, token: Token, kind: CloseKind) {

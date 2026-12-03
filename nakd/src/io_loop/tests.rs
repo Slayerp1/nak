@@ -893,6 +893,58 @@ fn a_pool_with_every_worker_parked_runs_a_submitted_job_and_joins_its_workers_at
     assert!(pool.threads.lock().unwrap().is_empty());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_small_request_over_tcp_takes_one_socket_read_on_linux() {
+    let (_dir, _keys, mut io_loop, addr) = start_test_loop("tcp-one-read", Vec::new());
+    let mut events = Events::with_capacity(16);
+    let (mut client_socket, mut client) =
+        connect_handshaked_tcp(&mut io_loop, &mut events, addr, Instant::now());
+    let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+    client
+        .mux_mut()
+        .open_stream(
+            build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0),
+            MUX_FILE_INITIAL_CREDIT,
+            true,
+        )
+        .unwrap();
+    io_loop.socket_reads = 0;
+    client.write_tls(&mut scratch, &mut client_socket).unwrap();
+
+    let token = *io_loop.links.keys().next().unwrap();
+    wait_for_link_event(&mut io_loop, &mut events, token, |_| true);
+    io_loop.run_turn(&events, Instant::now(), TCP_READ_BUDGET);
+    assert_eq!(io_loop.socket_reads, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fin_that_comes_with_the_last_bytes_closes_the_tcp_link_in_the_same_turn() {
+    let (_dir, _keys, mut io_loop, addr) = start_test_loop("tcp-fin-with-bytes", Vec::new());
+    let mut events = Events::with_capacity(16);
+    let (mut client_socket, mut client) =
+        connect_handshaked_tcp(&mut io_loop, &mut events, addr, Instant::now());
+    let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+    client
+        .mux_mut()
+        .open_stream(
+            build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0),
+            MUX_FILE_INITIAL_CREDIT,
+            true,
+        )
+        .unwrap();
+    client.write_tls(&mut scratch, &mut client_socket).unwrap();
+    client_socket.shutdown(std::net::Shutdown::Write).unwrap();
+
+    let token = *io_loop.links.keys().next().unwrap();
+    wait_for_link_event(&mut io_loop, &mut events, token, |event| {
+        event.is_read_closed()
+    });
+    io_loop.run_turn(&events, Instant::now(), TCP_READ_BUDGET);
+    assert!(io_loop.links.is_empty());
+}
+
 fn start_server(dir: &TempDir, keys: &TempDir, router: Router) -> Server {
     start_server_with_upstreams(dir, keys, router, Vec::new())
 }
@@ -1173,4 +1225,25 @@ fn connect_handshaked_tcp(
         }
     }
     (socket, client)
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_link_event(
+    io_loop: &mut IoLoop,
+    events: &mut Events,
+    token: Token,
+    is_wanted: impl Fn(&mio::event::Event) -> bool,
+) {
+    loop {
+        io_loop
+            .poll
+            .poll(events, Some(Duration::from_secs(2)))
+            .unwrap();
+        if events
+            .iter()
+            .any(|event| event.token() == token && is_wanted(event))
+        {
+            return;
+        }
+    }
 }

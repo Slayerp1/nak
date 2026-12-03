@@ -99,6 +99,8 @@ nak_main!(
 
 `title` (1 to 128 UTF-8 bytes) appears in the tab and window title bar (defaulting to the filename without `.nak`). Both `title` and `description` (1 to 512 bytes) reject control, BiDi, line separator, and private-use characters at compile time.
 
+`nak_main!` hashes the binary name (`CARGO_BIN_NAME`) into `app_id`, so each binary in a crate gets its own identity. Clients track `app_version` per publisher and `app_id`. `nakd` refuses a folder where two apps share an `app_id`. Give each app under one publisher key a distinct package or binary name.
+
 ### 3. Build, pack, and run
 
 Build the RISC-V ELF, sign it into a `.nak` file in the repository root, and open it in `nak`:

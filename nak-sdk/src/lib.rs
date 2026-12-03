@@ -931,6 +931,12 @@ pub const fn calculate_app_id(name: &str) -> [u8; 16] {
 /// `title` (1 to 128 bytes) and `description` (1 to 512 bytes) name the app, and an empty literal
 /// or one with a control, BiDi, line or paragraph separator or private use character fails the
 /// build. `Ui::title` names the View frame by frame over the `title` of the manifest.
+/// `app_id` is derived as the 128-bit FNV-1a hash of `CARGO_BIN_NAME` (falling back to
+/// `CARGO_PKG_NAME` outside binary targets), so each binary in a crate gets its own id. The macro
+/// does not take an `app_id` override. Clients track the `app_version` floor per publisher and
+/// `app_id`, so two apps with the same id would block each other after an update. `nakd` refuses a
+/// folder where two apps share an `app_id`, so give separate apps under one publisher distinct
+/// package or binary names.
 /// Panicking traps the guest with `GuestPanic` and keeps the last rendered frame under the error
 /// banner.
 #[macro_export]

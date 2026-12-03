@@ -12,7 +12,9 @@ pub const MAX_DELEGATION_CERT_LEN: usize = MAX_DELEGATION_TBS_LEN + 128;
 /// UTF-8 issuer Common Name embedded in every delegation certificate.
 // @SECURITY Distinct issuer CN separates delegations from `.nak` signatures (`SIG_DOMAIN`) under the same publisher key
 pub const DELEGATION_ISSUER_CN: &[u8] = b"nak-delegation-v1";
-/// `not_after` of a delegation that does not expire, the last second of the year 9999 in UTC (`99991231235959Z` in RFC 5280).
+/// Exclusive end (`not_after`) of a delegation that does not expire, the last second of the year 9999 in UTC
+/// (`99991231235959Z` in RFC 5280). `nak-pack delegate` writes it without `--days`, and `nakd --key` signs it.
+/// It is also the highest timestamp a delegation accepts. Higher values fail with `DelegationError::TimeOutOfRange`.
 pub const NO_EXPIRATION_SECS: u64 = 253_402_300_799;
 
 const MAX_DNS_LABEL_LEN: usize = 63;

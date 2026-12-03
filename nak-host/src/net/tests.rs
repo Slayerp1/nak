@@ -15,14 +15,12 @@ use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{Clock, SystemClock, build_server_tls_config};
 
 use super::test_support::{
-    LocalServer, build_pin, connect_client, create_folder, format_link_at, wait_for_result,
+    LocalServer, SECS_PER_DAY, build_pin, connect_client, create_folder, format_link_at,
+    wait_for_result,
 };
 use super::*;
 use crate::sandbox::test_support::{NOP, TEST_KEY, counted_loop_image, sign_code};
 
-const SECS_PER_DAY: u64 = 86_400;
-/// Past the 90 days of a dev delegation, so a server started that many days ago presents an expired leaf.
-const EXPIRED_START_DAYS: u64 = 91;
 const DYNAMIC_PORT_START: u16 = 49_152;
 const SILENT_PORT_CANDIDATES: u16 = 64;
 const RELAY_DATAGRAM_SIZE: usize = 65_536;
@@ -235,8 +233,7 @@ fn the_root_app_answers_the_symbol_table_beside_index_nak() {
 #[test]
 fn an_expired_delegation_fails_each_transport_with_the_tls_alert() {
     let folder = create_folder("expired", &[("index.nak", &counted_loop_image(1))]);
-    let started = SystemClock.unix_secs().unwrap() - EXPIRED_START_DAYS * SECS_PER_DAY;
-    let server = LocalServer::start_at(&folder.path, &TEST_KEY, started);
+    let server = LocalServer::start_expired(&folder.path, &TEST_KEY);
     let expired = LoadError::Tls("CertificateExpired".to_owned());
     for transports in [
         Transports::BOTH,

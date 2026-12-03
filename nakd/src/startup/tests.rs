@@ -1,5 +1,6 @@
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use nak_abi::delegation::{DelegationSan, parse_delegation_cert};
 use nak_abi::nak_file::NakHeader;
@@ -7,7 +8,9 @@ use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex};
 
 use super::*;
 use crate::limits::{SharedLimits, SocketAcquire};
-use crate::test_support::{NOW, OTHER_KEY, PUBLISHER_KEY, SERVER_KEY, TempDir, build_image};
+use crate::test_support::{
+    NOW, OTHER_KEY, PUBLISHER_KEY, SERVER_KEY, TempDir, build_image, build_test_sizing,
+};
 
 const NOT_AFTER: u64 = NOW + 30 * SECS_PER_DAY;
 
@@ -23,7 +26,10 @@ fn a_loopback_bind_signs_a_dev_delegation_for_the_loopback_names() {
     assert_eq!(delegation.sans(), LOOPBACK_SANS);
     assert_eq!(delegation.publisher_pubkey, derive_pubkey(&PUBLISHER_KEY));
     assert_eq!(delegation.server_pubkey, derive_pubkey(&site.server_seed));
-    assert!(delegation.not_before <= NOW && NOW < delegation.not_after);
+    assert_eq!(
+        (delegation.not_before, delegation.not_after),
+        (0, NO_EXPIRATION_SECS)
+    );
     let key = format_pubkey_hex(&derive_pubkey(&PUBLISHER_KEY));
     assert_eq!(
         site.format_links(9001),
@@ -242,6 +248,32 @@ fn a_delegation_that_fails_a_startup_check_stops_the_startup() {
         "{:?}",
         site.notices()
     );
+}
+
+#[test]
+fn a_delegation_without_expiry_starts_without_a_notice_and_checks_its_expiry_within_a_year() {
+    let fixture = Fixture::new("no-expiry");
+    let cert = build_cert(
+        &PUBLISHER_KEY,
+        derive_pubkey(&SERVER_KEY),
+        0,
+        NO_EXPIRATION_SECS,
+        &[DelegationSan::Dns("nak.example")],
+    );
+    for (binds, keys) in [
+        (["0.0.0.0"], fixture.write_delegation(&cert)),
+        (["127.0.0.1"], fixture.publisher_key()),
+    ] {
+        let site = fixture.prepare(&binds, keys, NOW).unwrap();
+        assert_eq!(site.not_after, NO_EXPIRATION_SECS, "{binds:?}");
+        assert!(site.notices().is_empty(), "{:?}", site.notices());
+    }
+    let limits = ServerLimits::default();
+    let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NO_EXPIRATION_SECS, NOW);
+    let now = Instant::now();
+    let next_check = shared.find_next_housekeeping_at(now, NOW).unwrap();
+    assert!(next_check <= now + Duration::from_secs(365 * SECS_PER_DAY));
+    assert!(shared.run_housekeeping(now, NOW).is_empty());
 }
 
 #[test]

@@ -12,9 +12,10 @@ pub const MAX_DELEGATION_CERT_LEN: usize = MAX_DELEGATION_TBS_LEN + 128;
 /// UTF-8 issuer Common Name embedded in every delegation certificate.
 // @SECURITY Distinct issuer CN separates delegations from `.nak` signatures (`SIG_DOMAIN`) under the same publisher key
 pub const DELEGATION_ISSUER_CN: &[u8] = b"nak-delegation-v1";
+/// `not_after` of a delegation that does not expire, the last second of the year 9999 in UTC (`99991231235959Z` in RFC 5280).
+pub const NO_EXPIRATION_SECS: u64 = 253_402_300_799;
 
 const MAX_DNS_LABEL_LEN: usize = 63;
-const MAX_GENERALIZED_TIME_SECS: u64 = 253_402_300_799;
 const FIRST_GENERALIZED_TIME_YEAR: u64 = 2050;
 const SECS_PER_DAY: u64 = 86_400;
 const TAG_INTEGER: u8 = 0x02;
@@ -526,7 +527,7 @@ struct DerTime {
 
 impl DerTime {
     fn new(unix_secs: u64) -> Result<Self, DelegationError> {
-        if unix_secs > MAX_GENERALIZED_TIME_SECS {
+        if unix_secs > NO_EXPIRATION_SECS {
             return Err(DelegationError::TimeOutOfRange(unix_secs));
         }
         let time = CivilTime::from_unix_secs(unix_secs);

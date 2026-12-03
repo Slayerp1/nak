@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use mio::{Poll, Token, Waker};
 
-use nak_pack::{derive_pubkey, format_pubkey_hex};
+use nak_abi::delegation::DelegationSan;
+use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex};
 use nak_transport::{Clock, SystemClock};
 use nakd::{KeyFiles, ServeOptions, Server, ServerLimits, Site};
 
@@ -19,6 +20,8 @@ use crate::data_dir::tests::TempDir;
 use crate::pins::HostPin;
 
 pub(crate) const LOAD_WAIT: Duration = Duration::from_secs(20);
+pub(crate) const SECS_PER_DAY: u64 = 86_400;
+const EXPIRED_SERVER_KEY: [u8; 32] = [0x5A; 32];
 
 static NEXT_KEY_DIR: AtomicU32 = AtomicU32::new(0);
 
@@ -62,11 +65,41 @@ impl LocalServer {
     }
 
     pub(crate) fn start_with_limits(target: &Path, key: &[u8; 32], limits: ServerLimits) -> Self {
-        Self::launch(target, key, SystemClock.unix_secs().unwrap(), limits)
+        let keys = Self::create_key_dir();
+        let key_path = keys.path.join("publisher.key");
+        fs::write(&key_path, key).expect("write the publisher key");
+        let now_secs = SystemClock.unix_secs().unwrap();
+        Self::launch(
+            target,
+            key,
+            keys,
+            KeyFiles::Publisher(key_path),
+            now_secs,
+            limits,
+        )
     }
 
-    pub(crate) fn start_at(target: &Path, key: &[u8; 32], now_secs: u64) -> Self {
-        Self::launch(target, key, now_secs, ServerLimits::default())
+    pub(crate) fn start_expired(target: &Path, key: &[u8; 32]) -> Self {
+        let started = SystemClock.unix_secs().unwrap() - 2 * SECS_PER_DAY;
+        let cert = build_delegation(
+            key,
+            1,
+            started,
+            started + SECS_PER_DAY,
+            derive_pubkey(&EXPIRED_SERVER_KEY),
+            &[DelegationSan::Ipv4([127, 0, 0, 1])],
+        )
+        .expect("a test delegation");
+        let keys = Self::create_key_dir();
+        let cert_path = keys.path.join("cert.der");
+        let server_key = keys.path.join("server.key");
+        fs::write(&cert_path, cert).expect("write the delegation");
+        fs::write(&server_key, EXPIRED_SERVER_KEY).expect("write the server key");
+        let files = KeyFiles::Delegation {
+            cert: cert_path,
+            server_key,
+        };
+        Self::launch(target, key, keys, files, started, ServerLimits::default())
     }
 
     pub(crate) fn port(&self) -> u16 {
@@ -85,16 +118,24 @@ impl LocalServer {
         self.server = None;
     }
 
-    fn launch(target: &Path, key: &[u8; 32], now_secs: u64, limits: ServerLimits) -> Self {
+    fn create_key_dir() -> TempDir {
         let serial = NEXT_KEY_DIR.fetch_add(1, Ordering::Relaxed);
-        let keys = TempDir::create(&format!("net-key-{serial}"));
-        let key_path = keys.path.join("publisher.key");
-        fs::write(&key_path, key).expect("write the publisher key");
+        TempDir::create(&format!("net-key-{serial}"))
+    }
+
+    fn launch(
+        target: &Path,
+        key: &[u8; 32],
+        keys: TempDir,
+        files: KeyFiles,
+        now_secs: u64,
+        limits: ServerLimits,
+    ) -> Self {
         let options = ServeOptions {
             target: target.to_owned(),
             binds: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             port: Some(0),
-            keys: KeyFiles::Publisher(key_path),
+            keys: files,
             limits,
             upstreams: Vec::new(),
         };

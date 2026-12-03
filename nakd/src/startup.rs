@@ -9,7 +9,9 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nak_abi::delegation::{DelegationSan, MAX_DELEGATION_CERT_LEN, MAX_DELEGATION_SANS};
+use nak_abi::delegation::{
+    DelegationSan, MAX_DELEGATION_CERT_LEN, MAX_DELEGATION_SANS, NO_EXPIRATION_SECS,
+};
 use nak_abi::wire::{DEFAULT_DEV_PORT, DEFAULT_PORT};
 use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex, generate_key};
 use nak_transport::{DelegationCheckError, verify_delegation};
@@ -24,8 +26,6 @@ pub(crate) const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 64;
 pub(crate) const DEFAULT_MAX_HANDSHAKES_PER_IP: u32 = 128;
 pub(crate) const SECS_PER_DAY: u64 = 86_400;
 pub(crate) const BASE_UPSTREAM_SOCKETS: usize = 1024;
-const CLOCK_SKEW_SECS: u64 = 5 * 60;
-const DEV_DELEGATION_DAYS: u64 = 90;
 const EXPIRY_WARNING_DAYS: u64 = 14;
 const KEY_SIZE: usize = 32;
 const LOOPBACK_SANS: [DelegationSan<'static>; 3] = [
@@ -216,8 +216,8 @@ impl Site {
                 let cert = build_delegation(
                     &publisher_seed,
                     serial,
-                    now_secs.saturating_sub(CLOCK_SKEW_SECS),
-                    now_secs + DEV_DELEGATION_DAYS * SECS_PER_DAY,
+                    0,
+                    NO_EXPIRATION_SECS,
                     derive_pubkey(&server_seed),
                     &sans,
                 )

@@ -15,7 +15,9 @@ use std::vec;
 use ed25519_dalek::VerifyingKey;
 
 use nak_abi::RELEASE_DATE;
-use nak_abi::delegation::{DelegationError, DelegationSan, MAX_DELEGATION_SANS, validate_dns_name};
+use nak_abi::delegation::{
+    DelegationSan, MAX_DELEGATION_SANS, NO_EXPIRATION_SECS, validate_dns_name,
+};
 use nak_pack::{
     PackOptions, build_delegation, derive_pubkey, format_pubkey_hex, generate_key,
     pack_with_options, parse_pubkey_hex,
@@ -43,8 +45,6 @@ const DELEGATE_FLAGS: [&str; 6] = [
     "--san",
     "--days",
 ];
-const DEFAULT_DELEGATION_DAYS: u32 = 90;
-const CLOCK_SKEW_SECS: u64 = 5 * 60;
 const SECS_PER_DAY: u64 = 86_400;
 
 fn main() -> ExitCode {
@@ -141,22 +141,34 @@ fn write_pack(
 }
 
 fn write_delegate(delegate: &Delegate) -> Result<String, String> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "system clock is set before 1970".to_owned())?
-        .as_secs();
-    let cert = build_delegate(delegate, now)?;
+    let (not_after, lifetime) = match delegate.days {
+        Some(days) => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "system clock is set before 1970".to_owned())?
+                .as_secs();
+            let not_after = now + u64::from(days) * SECS_PER_DAY;
+            if not_after > NO_EXPIRATION_SECS {
+                return Err(format!(
+                    "--days {days} exceeds the maximum validity year (9999)"
+                ));
+            }
+            let unit = if days == 1 { "day" } else { "days" };
+            (not_after, format!("valid for {days} {unit}"))
+        }
+        None => (NO_EXPIRATION_SECS, "does not expire".to_owned()),
+    };
+    let cert = build_delegate(delegate, not_after)?;
     fs::write(&delegate.out, &cert)
         .map_err(|e| format!("cannot write {}: {e}", delegate.out.display()))?;
     Ok(format!(
-        "wrote {}-byte delegation to {} (valid for {} days)",
+        "wrote {}-byte delegation to {} ({lifetime})",
         cert.len(),
-        delegate.out.display(),
-        delegate.days
+        delegate.out.display()
     ))
 }
 
-fn build_delegate(delegate: &Delegate, now: u64) -> Result<Vec<u8>, String> {
+fn build_delegate(delegate: &Delegate, not_after: u64) -> Result<Vec<u8>, String> {
     let publisher_key = read_key(&delegate.key)?;
     let server_pubkey = match &delegate.server_key {
         ServerKey::File(path) => derive_pubkey(&read_key(path)?),
@@ -179,20 +191,12 @@ fn build_delegate(delegate: &Delegate, now: u64) -> Result<Vec<u8>, String> {
     build_delegation(
         &publisher_key,
         generate_serial(),
-        now.saturating_sub(CLOCK_SKEW_SECS),
-        now + u64::from(delegate.days) * SECS_PER_DAY,
+        0,
+        not_after,
         server_pubkey,
         &sans,
     )
-    .map_err(|e| match e {
-        DelegationError::TimeOutOfRange(_) => {
-            format!(
-                "--days {} exceeds the maximum validity year (9999)",
-                delegate.days
-            )
-        }
-        e => format!("failed to build delegation: {e:?}"),
-    })
+    .map_err(|e| format!("failed to build delegation: {e:?}"))
 }
 
 fn read_key(path: &Path) -> Result<[u8; 32], String> {
@@ -255,7 +259,7 @@ struct Delegate {
     key        : PathBuf,
     server_key : ServerKey,
     sans       : Vec<String>,
-    days       : u32,
+    days       : Option<u32>,
     out        : PathBuf,
 }
 
@@ -401,14 +405,15 @@ fn parse_delegate(options: Options) -> Result<Delegate, String> {
             options.sans.len()
         ));
     }
-    let days = match options.days {
-        Some(text) => text
-            .parse::<u32>()
-            .ok()
-            .filter(|&days| days > 0)
-            .ok_or_else(|| format!("--days expects an integer from 1 to {}", u32::MAX))?,
-        None => DEFAULT_DELEGATION_DAYS,
-    };
+    let days = options
+        .days
+        .map(|text| {
+            text.parse::<u32>()
+                .ok()
+                .filter(|&days| days > 0)
+                .ok_or_else(|| format!("--days expects an integer from 1 to {}", u32::MAX))
+        })
+        .transpose()?;
     Ok(Delegate {
         key,
         server_key,
@@ -524,7 +529,7 @@ fn format_help(has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
-        "  {} <n>             Delegation validity in days (default: 90)",
+        "  {} <n>             Delegation validity in days (without it the delegation does not expire)",
         name("--days")
     );
     let _ = writeln!(
@@ -590,18 +595,20 @@ fn paint(text: &str, style: &str, has_colors: bool) -> String {
 mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use std::{env, fs, process};
 
     use ed25519_dalek::{Signature, VerifyingKey};
 
-    use nak_abi::delegation::{DelegationSan, parse_delegation_cert};
+    use nak_abi::delegation::{DelegationSan, NO_EXPIRATION_SECS, parse_delegation_cert};
     use nak_pack::{derive_pubkey, format_pubkey_hex};
 
     use super::{
-        Action, Delegate, ServerKey, build_delegate, parse_command, read_pubkey_line, write_key,
+        Action, Delegate, ServerKey, build_delegate, parse_command, read_pubkey_line,
+        write_delegate, write_key,
     };
 
-    const NOW: u64 = 1_795_737_600;
+    const NOT_AFTER: u64 = 1_795_737_600;
     const RFC_8032_TEST_1_SECRET: [u8; 32] = [
         0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
         0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
@@ -719,14 +726,14 @@ mod tests {
         let with = |extra: &[&str]| parse(&[base.as_slice(), extra].concat());
         assert!(matches!(
             with(&["--server-pubkey", &pubkey]),
-            Ok(Action::WriteDelegate(Delegate { server_key: ServerKey::Pubkey(key), days: 90, sans, .. }))
+            Ok(Action::WriteDelegate(Delegate { server_key: ServerKey::Pubkey(key), days: None, sans, .. }))
                 if key == [0xAB; 32] && sans == ["localhost"]
         ));
         assert!(matches!(
             with(&["--server-key", "s.key", "--days", "7"]),
             Ok(Action::WriteDelegate(Delegate {
                 server_key: ServerKey::File(_),
-                days: 7,
+                days: Some(7),
                 ..
             }))
         ));
@@ -779,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn a_delegation_is_signed_by_the_publisher_for_the_server_key_and_starts_five_minutes_early() {
+    fn a_delegation_is_signed_by_the_publisher_for_the_server_key_and_starts_at_the_epoch() {
         let publisher = TempFile::new("publisher.key");
         let server = TempFile::new("server.key");
         fs::write(&publisher.0, [0x11; 32]).unwrap();
@@ -788,14 +795,14 @@ mod tests {
             key: publisher.0.clone(),
             server_key: ServerKey::File(server.0.clone()),
             sans: vec!["[::1]".into(), "127.0.0.1".into(), "nak-labs.org".into()],
-            days: 30,
+            days: None,
             out: PathBuf::from("unused.der"),
         };
         let from_pubkey = Delegate {
             key: publisher.0.clone(),
             server_key: ServerKey::Pubkey(derive_pubkey(&[0x22; 32])),
             sans: vec!["::1".into(), "nak-labs.org".into()],
-            days: 30,
+            days: None,
             out: PathBuf::from("unused.der"),
         };
         let loopback = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -816,10 +823,9 @@ mod tests {
                 ],
             ),
         ] {
-            let der = build_delegate(delegate, NOW).unwrap();
+            let der = build_delegate(delegate, NOT_AFTER).unwrap();
             let parsed = parse_delegation_cert(&der).unwrap();
-            assert_eq!(parsed.not_before, NOW - 5 * 60);
-            assert_eq!(parsed.not_after, NOW + 30 * 86_400);
+            assert_eq!((parsed.not_before, parsed.not_after), (0, NOT_AFTER));
             assert_eq!(parsed.sans(), sans.as_slice());
             assert_eq!(parsed.server_pubkey, derive_pubkey(&[0x22; 32]));
             assert_eq!(parsed.publisher_pubkey, derive_pubkey(&[0x11; 32]));
@@ -832,7 +838,7 @@ mod tests {
             ..from_file
         };
         assert_eq!(
-            build_delegate(&own, NOW).err().as_deref(),
+            build_delegate(&own, NOT_AFTER).err().as_deref(),
             Some(
                 "server key must differ from the publisher key so the publisher key stays offline"
             )
@@ -844,11 +850,11 @@ mod tests {
                 key: publisher.0.clone(),
                 server_key: ServerKey::Pubkey(pubkey),
                 sans: vec!["nak-labs.org".into()],
-                days: 30,
+                days: None,
                 out: PathBuf::from("unused.der"),
             };
             assert_eq!(
-                build_delegate(&weak, NOW).err().as_deref(),
+                build_delegate(&weak, NOT_AFTER).err().as_deref(),
                 Some("--server-pubkey is not a valid non-weak Ed25519 public key")
             );
         }
@@ -857,8 +863,68 @@ mod tests {
             ..from_pubkey
         };
         assert_eq!(
-            build_delegate(&upper, NOW).err().as_deref(),
+            build_delegate(&upper, NOT_AFTER).err().as_deref(),
             Some("invalid --san 'Nak-labs.org': expected an IP address or a lowercase DNS name")
+        );
+    }
+
+    #[test]
+    fn a_delegation_without_days_does_not_expire_and_with_days_ends_that_many_days_after_the_run() {
+        let publisher = TempFile::new("lifetime-publisher.key");
+        let out = TempFile::new("lifetime.der");
+        fs::write(&publisher.0, [0x11; 32]).unwrap();
+        let delegate = |days| Delegate {
+            key: publisher.0.clone(),
+            server_key: ServerKey::Pubkey(derive_pubkey(&[0x22; 32])),
+            sans: vec!["nak-labs.org".into()],
+            days,
+            out: out.0.clone(),
+        };
+        let read_clock = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+
+        let printed = write_delegate(&delegate(None)).unwrap();
+        assert!(printed.ends_with("(does not expire)"), "{printed}");
+        let der = fs::read(&out.0).unwrap();
+        let parsed = parse_delegation_cert(&der).unwrap();
+        assert_eq!(
+            (parsed.not_before, parsed.not_after),
+            (0, NO_EXPIRATION_SECS)
+        );
+
+        let before = read_clock();
+        let printed = write_delegate(&delegate(Some(7))).unwrap();
+        let after = read_clock();
+        assert!(printed.ends_with("(valid for 7 days)"), "{printed}");
+        let der = fs::read(&out.0).unwrap();
+        let parsed = parse_delegation_cert(&der).unwrap();
+        assert_eq!(parsed.not_before, 0);
+        assert!(
+            (before + 7 * 86_400..=after + 7 * 86_400).contains(&parsed.not_after),
+            "{}",
+            parsed.not_after
+        );
+
+        let printed = write_delegate(&delegate(Some(1))).unwrap();
+        assert!(printed.ends_with("(valid for 1 day)"), "{printed}");
+    }
+
+    #[test]
+    fn a_day_count_that_ends_past_the_year_9999_is_refused() {
+        let delegate = Delegate {
+            key: PathBuf::from("unused.key"),
+            server_key: ServerKey::Pubkey(derive_pubkey(&[0x22; 32])),
+            sans: vec!["nak-labs.org".into()],
+            days: Some(u32::MAX),
+            out: PathBuf::from("unused.der"),
+        };
+        assert_eq!(
+            write_delegate(&delegate).err().as_deref(),
+            Some("--days 4294967295 exceeds the maximum validity year (9999)")
         );
     }
 }

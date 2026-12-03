@@ -37,7 +37,7 @@ fn a_delegation_reads_back_every_field_and_matches_an_independent_encoding() {
         ),
         (
             0,
-            MAX_GENERALIZED_TIME_SECS,
+            NO_EXPIRATION_SECS,
             [b"700101000000Z", b"99991231235959Z"],
         ),
     ];
@@ -234,7 +234,7 @@ fn a_delegation_with_any_other_encoding_is_refused() {
                 not_after: build_der(TAG_GENERALIZED_TIME, b"99991231235960Z"),
                 ..parts()
             },
-            DelegationError::TimeOutOfRange(MAX_GENERALIZED_TIME_SECS + 1),
+            DelegationError::TimeOutOfRange(NO_EXPIRATION_SECS + 1),
         ),
         (
             "not_before equal to not_after",

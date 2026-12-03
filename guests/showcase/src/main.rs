@@ -153,6 +153,8 @@ const LINKS_CARD_WIDTH: u16 = 320;
 const OPEN_GALLERY: u64 = id("open_gallery");
 const BACK_TO_ALL: u64 = id("back_to_all");
 const LOAD_FROM_ROOT: u64 = id("load_from_root");
+const OPEN_RUST_LANG: u64 = id("open_rust_lang");
+const WRITE_EMAIL: u64 = id("write_email");
 const CARD_WIDTH: u16 = 220;
 const GRID_CARDS: usize = 5;
 #[rustfmt::skip]
@@ -795,6 +797,16 @@ fn write_links(ui: &mut Ui, route: &str) {
         LOAD_FROM_ROOT,
         "Load this app from the server root",
         "nak:/showcase",
+    );
+    ui.link_to(
+        OPEN_RUST_LANG,
+        "Open rust-lang.org in your browser",
+        "https://www.rust-lang.org",
+    );
+    ui.link_to(
+        WRITE_EMAIL,
+        "Write an email to someone@example.org",
+        "mailto:someone@example.org?subject=Hello%20from%20NAK",
     );
 }
 

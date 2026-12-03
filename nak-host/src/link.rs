@@ -1,3 +1,6 @@
+//! Resolver of the target of a guest link against the address of its View.
+//! A target becomes a checked nak address, a local file at a checked route, or a rebuilt address of the web or of mail,
+//! and every other target is refused with a line for the Console.
 #![forbid(unsafe_code)]
 
 use nak_abi::nak_file::is_forbidden_metadata_char;
@@ -5,10 +8,15 @@ use nak_abi::route::{LinkKind, RouteParts, parse_link_target, split_route};
 
 use crate::net::RemoteAddress;
 use crate::view::GuestAddress;
+use external::parse_external_target;
+
+pub mod address_preview;
+pub mod external;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolvedTarget {
     Nak(GuestAddress),
+    External(String),
 }
 
 pub fn resolve_target(
@@ -56,7 +64,9 @@ pub fn resolve_target(
                 RemoteAddress::parse(text).map_err(|error| refused(&escape_target(&error)))?;
             Ok(ResolvedTarget::Nak(GuestAddress::Remote(address)))
         }
-        LinkKind::Other => Err(refused("has a scheme this Host does not open")),
+        LinkKind::Other => parse_external_target(target)
+            .map(ResolvedTarget::External)
+            .map_err(|reason| refused(&escape_target(&reason))),
     }
 }
 

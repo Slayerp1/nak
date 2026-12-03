@@ -247,8 +247,14 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::DroppedFile(path) => self.open_dropped_file(&path),
+            WindowEvent::ActivationTokenDone { token, .. } => {
+                if self.shell.open_pending_external(Some(&token.into_raw())) {
+                    self.request_redraw();
+                }
+            }
             _ => {}
         }
+        self.request_external_open();
     }
 
     fn device_event(
@@ -711,6 +717,19 @@ impl App {
             window.set_ime_cursor_area(position, size);
         }
         self.ime_caret = caret;
+    }
+
+    // A handler raises its window on Wayland only with a token of xdg-activation. A Wayland window asks for one, and the
+    // address opens in the ActivationTokenDone arm of window_event. Any other window opens the address here at once
+    fn request_external_open(&mut self) {
+        if !self.shell.mark_pending_external_asked() {
+            return;
+        }
+        let is_asked =
+            (self.window.as_ref()).is_some_and(|window| desktop::request_activation_token(window));
+        if !is_asked && self.shell.open_pending_external(None) {
+            self.request_redraw();
+        }
     }
 
     fn open_dropped_file(&mut self, path: &Path) {

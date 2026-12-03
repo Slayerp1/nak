@@ -698,6 +698,11 @@ impl View {
         self.solved_hot_index
     }
 
+    /// The element the focus ring is around, which the View keeps in step with each frame it adopts.
+    pub fn focus_ring_index(&self) -> Option<usize> {
+        self.focus_ring_index
+    }
+
     pub fn get_solver(&self) -> &LayoutSolver {
         &self.solver
     }

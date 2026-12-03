@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use winit::dpi::PhysicalPosition;
 use winit::raw_window_handle::RawWindowHandle;
+use winit::window::Window;
 
 use crate::net::WakeProxy;
 pub use os::{
@@ -61,6 +62,10 @@ pub fn read_cursor_position(window: RawWindowHandle) -> Option<PhysicalPosition<
     Some(PhysicalPosition::new(x.into(), y.into()))
 }
 
+pub fn request_activation_token(window: &Window) -> bool {
+    os::request_activation_token(window)
+}
+
 #[cfg(windows)]
 mod os {
     use std::sync::atomic::Ordering;
@@ -81,7 +86,7 @@ mod os {
     use winit::dpi::PhysicalSize;
     use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
     use winit::raw_window_handle::RawWindowHandle;
-    use winit::window::{Icon, WindowAttributes};
+    use winit::window::{Icon, Window, WindowAttributes};
 
     use super::{CHANGE_CLOCK, CHANGE_ENVIRONMENT, IS_IN_SIZE_MOVE, OS_CHANGES};
     use crate::net::WakeProxy;
@@ -183,6 +188,11 @@ mod os {
         read.then_some([point.x, point.y])
     }
 
+    // A handler on Windows raises its window by itself
+    pub(super) fn request_activation_token(_window: &Window) -> bool {
+        false
+    }
+
     unsafe extern "system" fn record_window_message(
         hwnd: HWND,
         message: u32,
@@ -222,9 +232,10 @@ mod os {
     use std::sync::{Arc, PoisonError};
     use std::thread;
 
+    use winit::platform::startup_notify::WindowExtStartupNotify;
     use winit::platform::wayland::WindowAttributesExtWayland;
-    use winit::raw_window_handle::RawWindowHandle;
-    use winit::window::{Icon, WindowAttributes};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::{Icon, Window, WindowAttributes};
     use x11rb::protocol::xproto::ConnectionExt;
 
     use super::{CHANGE_CLOCK, CHANGE_ENVIRONMENT, OS_CHANGES};
@@ -296,6 +307,14 @@ mod os {
         let (connection, _) = x11rb::connect(None).ok()?;
         let pointer = connection.query_pointer(window).ok()?.reply().ok()?;
         Some([pointer.win_x.into(), pointer.win_y.into()])
+    }
+
+    // On X11 winit 0.30.13 grants the request and announces a startup on the root window, which a browser that already runs
+    // does not end, so the launch cursor of the desktop would spin for about 15 seconds. Only a Wayland window asks
+    pub(super) fn request_activation_token(window: &Window) -> bool {
+        let is_wayland = (window.window_handle())
+            .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)));
+        is_wayland && window.request_activation_token().is_ok()
     }
 
     fn watch_clock(wake: &WakeProxy) {

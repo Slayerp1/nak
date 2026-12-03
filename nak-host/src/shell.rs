@@ -6,7 +6,7 @@ use std::array;
 use std::collections::HashMap;
 use std::mem;
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -24,13 +24,16 @@ use crate::input_region::HostEnvironment;
 use crate::layout::{
     ClipRect, FocusedField, FontMetrics, GroupStep, InvalidLink, LayoutSolveResult, LayoutSolver,
     OpenLayer, PressDismissals, SizeMetrics, TextPos, TextSelection, TipTrigger,
+    measure_text_width,
 };
+use crate::link::address_preview::AddressParts;
 use crate::link::{ResolvedTarget, escape_target, resolve_target};
 use crate::net::{
     KeySource, LoadError, LoadPayload, LoadResult, NetClient, RemoteAddress, WakeProxy,
 };
 use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
+use crate::os::files::open_external_url;
 use crate::pages::{HostPage, PinFailureAction, find_pin_failure_action, find_settings_action};
 use crate::pins::{PinStore, PinStoreError, SameKey};
 use crate::renderer::{FrameSlot, ImageTable, RING_SLOT_PRIMITIVES};
@@ -73,13 +76,14 @@ use shortcuts::{ShellAction, find_shortcut_action, is_letter_key};
 pub(crate) use tab::MAX_VIEWS;
 use tab::Tab;
 use ui::{
-    ADDRESS_ID_NAME, BAR_BACK_ID_NAME, BAR_FORWARD_ID_NAME, BAR_RELOAD_ID_NAME, BarTip, BarTips,
-    COPY_KEY, CutTip, DEVTOOLS, DISMISS_LOAD_ID_NAME, DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X,
-    DIVIDER_X2, DIVIDER_Y, DIVIDERS, KEY_ID_NAME, KEY_PANEL, MENU, MENU_DEVTOOLS, NEW_TAB,
-    NEW_VIEW, OPEN_LICENSES, OPEN_SETTINGS, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME,
-    RETRY_LOAD_ID_NAME, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME,
-    ZOOM_RESET_ID_NAME, write_active_border, write_autoscroll_ring, write_cells, write_cut_tip,
-    write_dividers, write_window_bar,
+    ADDRESS_ID_NAME, ADDRESS_PREVIEW_FONT_PX, ADDRESS_PREVIEW_PADDING_X, ADDRESS_PREVIEW_PADDING_Y,
+    BAR_BACK_ID_NAME, BAR_FORWARD_ID_NAME, BAR_RELOAD_ID_NAME, BarTip, BarTips, COPY_KEY, CutTip,
+    DEVTOOLS, DISMISS_LOAD_ID_NAME, DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2,
+    DIVIDER_Y, DIVIDERS, KEY_ID_NAME, KEY_PANEL, MENU, MENU_DEVTOOLS, NEW_TAB, NEW_VIEW,
+    OPEN_LICENSES, OPEN_SETTINGS, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, RETRY_LOAD_ID_NAME, SPLIT,
+    TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME, write_active_border,
+    write_address_preview, write_autoscroll_ring, write_cells, write_cut_tip, write_dividers,
+    write_window_bar,
 };
 use workers::RenderWorkers;
 
@@ -185,6 +189,10 @@ pub struct Shell {
     net                    : NetClient,
     pins                   : PinStore,
     loads                  : Receiver<LoadResult>,
+    pending_external       : Option<PendingExternal>,
+    external_sender        : Sender<ExternalFailure>,
+    external_failures      : Receiver<ExternalFailure>,
+    shown_address_preview  : Option<AddressPreview>,
     wake                   : WakeProxy,
     workers                : RenderWorkers,
     decoders               : DecodeThreads,
@@ -206,6 +214,7 @@ pub struct Shell {
 impl Shell {
     pub fn new(view: View) -> Self {
         let (load_sender, loads) = mpsc::channel();
+        let (external_sender, external_failures) = mpsc::channel();
         let wake: WakeProxy = Arc::new(Mutex::new(None));
         Self {
             tabs: vec![Tab::new(0, view)],
@@ -253,6 +262,10 @@ impl Shell {
             net: NetClient::new(load_sender, Arc::clone(&wake)),
             pins: PinStore::new(None, Arc::clone(&wake)),
             loads,
+            pending_external: None,
+            external_sender,
+            external_failures,
+            shown_address_preview: None,
             workers: RenderWorkers::new(Arc::clone(&wake)),
             decoders: DecodeThreads::new(Arc::clone(&wake)),
             wake,
@@ -441,6 +454,9 @@ impl Shell {
                 applied = true;
                 break;
             }
+        }
+        while let Ok(failure) = self.external_failures.try_recv() {
+            applied |= self.push_console_line(failure.view_serial, &failure.line);
         }
         self.pins.take_writer_answers();
         if self.pins.write_error() != self.settings.pin_store_error.as_deref() {
@@ -1210,9 +1226,55 @@ impl Shell {
         let opened = View::open_file(path, ROOT_ROUTE);
         self.load_into_view(index, opened, HistoryWrite::Push, window_w, window_h);
     }
+
+    /// Marks the address a link asked to open as asked and returns whether it waited, so the window asks once for its token
+    /// of xdg-activation.
+    pub fn mark_pending_external_asked(&mut self) -> bool {
+        match &mut self.pending_external {
+            Some(pending) if !pending.is_asked => {
+                pending.is_asked = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Opens the address a link asked to open in the handler of the system, with the token of xdg-activation on Wayland.
+    /// A failure becomes a line of the Console of the View of the link, here for a refused address or a thread that did
+    /// not start, and through `apply_loads` for a failure of the handler. Returns whether it wrote a line here.
+    pub fn open_pending_external(&mut self, activation_token: Option<&str>) -> bool {
+        let Some(pending) = self.pending_external.take() else {
+            return false;
+        };
+        let sender = self.external_sender.clone();
+        let wake = Arc::clone(&self.wake);
+        let view_serial = pending.view_serial;
+        let opened = open_external_url(&pending.url, activation_token, move |result| {
+            let Err(line) = result else {
+                return;
+            };
+            if sender.send(ExternalFailure { view_serial, line }).is_ok()
+                && let Some(proxy) = &*wake.lock().unwrap_or_else(PoisonError::into_inner)
+            {
+                let _ = proxy.send_event(());
+            }
+        });
+        match opened {
+            Ok(()) => false,
+            Err(line) => self.push_console_line(view_serial, &line),
+        }
+    }
 }
 
 impl Shell {
+    fn push_console_line(&mut self, view_serial: u64, line: &str) -> bool {
+        let view = (self.tabs.iter_mut())
+            .flat_map(|tab| &mut tab.views)
+            .find(|view| view.serial() == view_serial);
+        view.map(|view| view.console_mut().push_host(line))
+            .is_some()
+    }
+
     fn route_key_press(&mut self, event: &KeyEvent, window_w: u32, window_h: u32) -> bool {
         let text = event.text.as_deref();
         let is_shortcut = self.modifiers.control_key() && !self.modifiers.alt_key();
@@ -2462,6 +2524,9 @@ impl Shell {
         let scale_permille = self.scale_permille();
         let view_rects = self.calculate_view_rects();
         let cut_tip = self.find_cut_tip(&view_rects);
+        let pointer_view = self.find_pointer_view(self.shell_hot_id);
+        self.shown_address_preview = self.find_address_preview(&view_rects, pointer_view);
+        let address_preview = self.shown_address_preview.as_ref();
         let revealed_view = self.revealed_view;
         let has_settings_warning = self.settings.get_banner().is_some();
         let always_shows_address_bar = self.settings.values.always_shows_address_bar;
@@ -2496,7 +2561,6 @@ impl Shell {
         let inspected = self
             .find_inspected_element()
             .filter(|_| devtools.is_showing(DevToolsTab::Elements));
-        let pointer_view = self.find_pointer_view(self.shell_hot_id);
         let autoscroll_origin = match self.mode {
             Mode::Dragging(Drag::Autoscroll { origin, .. }) => Some(origin),
             _ => None,
@@ -2534,6 +2598,9 @@ impl Shell {
             write_dividers(ui, dividers, highlighted_divider, scale_permille);
             if tab.views.len() > 1 {
                 write_active_border(ui, pane_rects[tab.active_view]);
+            }
+            if let Some(preview) = address_preview {
+                write_address_preview(ui, preview, scale_permille);
             }
             if let Some(inspected) = inspected
                 && pointer_view == Some(inspected.view_index)
@@ -2583,6 +2650,91 @@ impl Shell {
             font_size: cut.font_size,
             wraps: cut.wraps,
             text: cut.text.to_owned(),
+        })
+    }
+
+    // A link behind a modal layer does not show an address preview, since a click does not follow it
+    fn find_address_preview(
+        &mut self,
+        view_rects: &[ClipRect; 4],
+        pointer_view: Option<usize>,
+    ) -> Option<AddressPreview> {
+        // A drag returns from record_pointer before the hover check, so a preview would freeze or flash during it
+        let is_dragging = self.is_dragging()
+            || matches!(
+                self.mode,
+                Mode::EditingAddress {
+                    is_dragging: true,
+                    ..
+                }
+            );
+        if self.has_capture() || is_dragging {
+            return None;
+        }
+        let pointer_link = pointer_view.and_then(|index| {
+            let view = self.get_view(index);
+            let solver = view.get_solver();
+            // A View keeps the hot index of its last solve while a new frame waits for its solve, as after a switch of
+            // tabs, so an index past the solved nodes is not read
+            let hot = (view.get_solved_hot_index())
+                .map(|hot| hot as usize)
+                .filter(|&hot| hot < solver.count_solved_nodes())?;
+            let target = solver.find_link(hot)?;
+            (solver.find_press_dismissals(Some(hot)).delivers).then_some((index, target))
+        });
+        let active = self.get_tab().active_view;
+        let (index, target) = pointer_link.or_else(|| {
+            let view = self.get_view(active);
+            Some((
+                active,
+                view.get_solver().find_link(view.focus_ring_index()?)?,
+            ))
+        })?;
+        let guest = self.get_view(index).get_guest();
+        let resolved = match (target, guest) {
+            (Err(reason), _) => Err(reason.to_string()),
+            (Ok(text), Some(guest)) => resolve_target(guest.address(), Some(guest.slug()), text)
+                .map(|target| AddressParts::from_target(&target))
+                .map_err(|_| escape_target(text)),
+            (Ok(text), None) => Err(escape_target(text)),
+        };
+        let scale_permille = self.scale_permille();
+        let font_size = to_device_font_size(ADDRESS_PREVIEW_FONT_PX, scale_permille);
+        let [pad_x, pad_y] =
+            [ADDRESS_PREVIEW_PADDING_X, ADDRESS_PREVIEW_PADDING_Y].map(|px| self.to_device(px));
+        let view_rect = view_rects[index];
+        let max_w = i32::from(view_rect.get_width()) / 2;
+        let metrics = &mut self.fonts.metrics;
+        let h = metrics.find_size(font_size).line_height() + 2 * pad_y;
+        // The box is not clipped, so a View too small for it would see it painted over its bar or the pane above
+        if i32::from(view_rect.get_height()) < h || max_w <= 2 * pad_x {
+            return None;
+        }
+        let (text, is_refused) = match resolved {
+            Ok(parts) => {
+                let measure = |text: &str| measure_text_width(metrics, text, font_size);
+                (
+                    parts.format_address_preview(max_w - 2 * pad_x, measure),
+                    false,
+                )
+            }
+            Err(text) => (text, true),
+        };
+        let w = (measure_text_width(metrics, &text, font_size) + 2 * pad_x).min(max_w);
+        let left_rect = ClipRect::from_viewport(view_rect.min_x, view_rect.max_y - h, w, h);
+        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let is_right = left_rect.contains(mouse_x, mouse_y);
+        let rect = if is_right {
+            ClipRect::from_viewport(view_rect.max_x - w, left_rect.min_y, w, h)
+        } else {
+            left_rect
+        };
+        Some(AddressPreview {
+            text,
+            is_refused,
+            left_rect,
+            is_right,
+            rect,
         })
     }
 
@@ -3293,6 +3445,14 @@ impl Shell {
             Ok(ResolvedTarget::Nak(address)) if in_background => self.open_background_tab(address),
             Ok(ResolvedTarget::Nak(address)) => {
                 self.navigate(index, Navigation::Follow(address), window_w, window_h);
+            }
+            // A middle click and Ctrl open an address of the web or of mail in its handler as a plain click does
+            Ok(ResolvedTarget::External(url)) => {
+                self.pending_external = Some(PendingExternal {
+                    url,
+                    view_serial: self.get_view(index).serial(),
+                    is_asked: false,
+                });
             }
             Err(line) => self.get_view_mut(index).console_mut().push_host(&line),
         }
@@ -4384,7 +4544,15 @@ impl Shell {
 
     fn has_hover_changed(&self, shell_hot_id: u64) -> bool {
         let pointer_view = self.find_pointer_view(shell_hot_id);
-        shell_hot_id != self.shell_hot_id
+        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        // The address preview moves to the right while the pointer is inside its box at the left, and the pointer
+        // can enter that box over the same element, so the frame is asked on that crossing too
+        let has_preview_side_changed =
+            (self.shown_address_preview.as_ref()).is_some_and(|preview| {
+                preview.left_rect.contains(mouse_x, mouse_y) != preview.is_right
+            });
+        has_preview_side_changed
+            || shell_hot_id != self.shell_hot_id
             || pointer_view != self.pointer_view
             || self.find_hot_cursor(shell_hot_id, pointer_view) != self.solved_hot_cursor
             || (0..self.get_tab().views.len()).any(|index| {
@@ -5039,6 +5207,29 @@ struct LinkPress {
     id: u64,
     target: Result<String, InvalidLink>,
     button: MouseButton,
+}
+
+/// An address of the web or of mail that a link asked to open, which waits for the token of xdg-activation on Wayland.
+struct PendingExternal {
+    url: String,
+    view_serial: u64,
+    /// Whether the window asked for its token, so a pointer move while the token is on its way does not ask again.
+    is_asked: bool,
+}
+
+struct ExternalFailure {
+    view_serial: u64,
+    line: String,
+}
+
+#[rustfmt::skip]
+struct AddressPreview {
+    text       : String,
+    is_refused : bool,
+    /// The box at the bottom left of the View, which moves the address preview to the right while the pointer is inside it.
+    left_rect  : ClipRect,
+    is_right   : bool,
+    rect       : ClipRect,
 }
 
 struct HeldJob {

@@ -27,6 +27,7 @@ use crate::measure::measure;
 use crate::net::test_support::{LocalServer, build_idle_client};
 use crate::net::{FetchedBody, LoadError, LoadTimings, RemoteLoad};
 use crate::os::clipboard::take_copied_text;
+use crate::os::files::take_opened_urls;
 use crate::pages::pick_key_colors;
 use crate::pins::tests::{
     KEY_A, PINNED_SECS, build_memory_pins, build_test_image, open_store, record,
@@ -186,6 +187,8 @@ const GUEST_LINK: u64 = id("guest_link");
 const CARD_LINK: u64 = id("card_link");
 const CARD_BUTTON: u64 = id("card_button");
 const LINK_TARGET: &str = "/gallery";
+const WEB_TARGET: &str = "HTTPS://www.Rust-Lang.org";
+const WEB_ADDRESS: &str = "https://www.rust-lang.org/";
 
 // Catches a tab id built from the index, which sends a click or Ctrl+Shift+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
 #[test]
@@ -1163,6 +1166,199 @@ fn a_focus_request_on_a_link_is_refused_and_tab_and_enter_reach_each_link() {
     assert_eq!(shell.get_view(0).input.keyboard_focus, SECOND_LINK);
     assert!(shell.press_focused_link(1280, 800));
     assert_eq!(read_file_route(&shell), "/gallery");
+}
+
+// Catches a link to the web that opens a tab or loads the View, a middle click or Ctrl+Enter that drops the address, and
+// a click that opens the address twice or unescaped.
+#[test]
+fn a_click_a_middle_click_and_ctrl_enter_on_a_web_link_each_open_its_address_once() {
+    let files = GuestFiles::write("web_links", 1);
+    let mut shell = open_link_guest_to(&files, WEB_TARGET, WEB_TARGET.len(), 0, &[]);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    for button in [MouseButton::Left, MouseButton::Middle] {
+        press_link_element(&mut shell, &mut buffers, HOST_LINK, button);
+        shell.apply_mouse_button(button, false, Instant::now(), 1280, 800);
+        open_asked_external(&mut shell);
+        assert_eq!(take_opened_urls(), [WEB_ADDRESS]);
+    }
+    shell.get_view_mut(0).set_keyboard_focus(0);
+    assert!(shell.move_keyboard_focus(false));
+    shell.record_modifiers(ModifiersState::CONTROL);
+    assert!(shell.press_focused_link(1280, 800));
+    open_asked_external(&mut shell);
+    assert_eq!(take_opened_urls(), [WEB_ADDRESS]);
+    assert_eq!(shell.tabs.len(), 1);
+    assert_eq!(read_file_route(&shell), "/");
+}
+
+// Catches a second open before the token arrives that keeps the first address or opens both, a token that comes late and
+// opens an address again, a refused address or a failure of the handler off the window thread that misses the Console of
+// its View, and a line written at once that does not ask the window for a redraw.
+#[test]
+fn a_pending_web_open_takes_the_last_address_and_its_failure_reaches_the_console() {
+    let files = GuestFiles::write("pending_web", 1);
+    let mut shell = open_link_guest(&files, 0, &[]);
+    shell.follow_link_target(0, Ok("https://a.org".to_owned()), false, 1280, 800);
+    assert!(shell.mark_pending_external_asked());
+    assert!(!shell.mark_pending_external_asked());
+    shell.follow_link_target(0, Ok("mailto:b@c.org".to_owned()), true, 1280, 800);
+    assert!(shell.mark_pending_external_asked());
+    assert!(!shell.open_pending_external(Some("token")));
+    assert!(!shell.open_pending_external(None));
+    assert_eq!(take_opened_urls(), ["mailto:b@c.org"]);
+
+    let view_serial = shell.get_view(0).serial();
+    shell.pending_external = Some(PendingExternal {
+        url: "C:\\x.bat".to_owned(),
+        view_serial,
+        is_asked: true,
+    });
+    assert!(shell.open_pending_external(None));
+    assert!(take_opened_urls().is_empty());
+    let read_last_line = |shell: &Shell| {
+        shell
+            .get_view(0)
+            .console()
+            .lines()
+            .back()
+            .unwrap()
+            .text
+            .clone()
+    };
+    assert!(read_last_line(&shell).contains("x.bat"));
+    let line = "cannot open https://a.org/, the handler failed".to_owned();
+    shell
+        .external_sender
+        .send(ExternalFailure { view_serial, line })
+        .unwrap();
+    assert!(shell.apply_loads(1280, 800));
+    assert!(read_last_line(&shell).ends_with("the handler failed"));
+}
+
+// Catches an address preview that shows during a drag or in a View shorter than its box, that misses a link under the
+// pointer or under the focus ring or while a popover of the Shell is open, that takes the link of the focus ring while the
+// pointer rests on another link, that covers half of the View or more, that stays over the corner the pointer moves into
+// or asks for a frame on every move there, that outlives the link, that shows the target of a link a click would not
+// follow, and an invalid or refused target shown as a valid one or with its BiDi override.
+#[test]
+fn the_address_preview_shows_the_target_of_the_link_under_the_pointer_or_the_focus_ring() {
+    let files = GuestFiles::write("preview_links", 1);
+    let mut shell = open_link_guest_to(&files, LINK_TARGET, 2, 0, &[]);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let view_rect = shell.calculate_view_rects()[0];
+    let read_preview = |shell: &Shell| {
+        let preview = shell
+            .shown_address_preview
+            .as_ref()
+            .expect("an address preview");
+        (
+            preview.text.clone(),
+            preview.is_right,
+            preview.rect,
+            preview.left_rect,
+        )
+    };
+    move_to_view_element(&mut shell, &mut buffers, HOST_LINK);
+    let (text, is_right, rect, _) = read_preview(&shell);
+    assert!(text.ends_with("/gallery") && !is_right, "{text}");
+    assert_eq!([rect.min_x, rect.max_y], [view_rect.min_x, view_rect.max_y]);
+    assert!(rect.get_width() <= view_rect.get_width() / 2);
+    assert!(!shell.shown_address_preview.as_ref().unwrap().is_refused);
+    shell.open_popover = Some(ShellPopover::Menu);
+    buffers.draw(&mut shell);
+    assert!(read_preview(&shell).0.ends_with("/gallery"));
+    shell.close_popover();
+    shell.mode = Mode::Dragging(Drag::Divider(DIVIDER_X));
+    shell.build_shell_ui(1280);
+    assert!(shell.shown_address_preview.is_none());
+    shell.mode = Mode::Idle;
+    let body_rect = shell.body_rect;
+    let mouse_y = i32::from(shell.input.mouse_y);
+    shell.body_rect = ClipRect {
+        min_y: mouse_y - 5,
+        max_y: mouse_y + 5,
+        ..body_rect
+    };
+    shell.build_shell_ui(1280);
+    assert!(shell.shown_address_preview.is_none());
+    shell.body_rect = body_rect;
+    shell.build_shell_ui(1280);
+    assert!(shell.shown_address_preview.is_some());
+
+    let background = [view_rect.max_x - 100, view_rect.max_y - 100];
+    assert!(record_pointer_at(&mut shell, background));
+    buffers.draw(&mut shell);
+    assert!(shell.shown_address_preview.is_none());
+
+    assert!(shell.move_keyboard_focus(false) && shell.move_keyboard_focus(false));
+    assert_eq!(shell.get_view(0).input.keyboard_focus, SECOND_LINK);
+    buffers.draw(&mut shell);
+    let (text, _, _, left_rect) = read_preview(&shell);
+    assert!(text.ends_with("/g"), "{text}");
+    move_to_view_element(&mut shell, &mut buffers, HOST_LINK);
+    assert!(read_preview(&shell).0.ends_with("/gallery"));
+    assert!(record_pointer_at(
+        &mut shell,
+        [left_rect.min_x + 2, left_rect.min_y + 2]
+    ));
+    buffers.draw(&mut shell);
+    let (text, is_right, rect, _) = read_preview(&shell);
+    assert!(text.ends_with("/g") && is_right, "{text}");
+    assert_eq!(rect.max_x, view_rect.max_x);
+    assert!(!record_pointer_at(
+        &mut shell,
+        [left_rect.min_x + 3, left_rect.min_y + 2]
+    ));
+    move_to_view_element(&mut shell, &mut buffers, CARD_BUTTON);
+    let (text, is_right, _, _) = read_preview(&shell);
+    assert!(text.ends_with("/g") && !is_right, "{text}");
+
+    let modal = UiElement {
+        id: id("modal"),
+        parent_idx: 0,
+        layout_flags: PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT | LAYER_ALIGN_INSIDE,
+        width: 40,
+        height: 40,
+        role: ROLE_DIALOG,
+        a11y_flags: A11Y_MODAL,
+        ..UiElement::default()
+    };
+    // An empty target leaves the texts of the links without width, so that row points at a card link of a fixed size
+    let sized_card = UiElement {
+        id: id("sized_card"),
+        parent_idx: 0,
+        role: ROLE_LINK,
+        ext_idx: 1,
+        width: 120,
+        height: 40,
+        ..UiElement::default()
+    };
+    let refusals = [
+        (LINK_TARGET, &[modal][..], HOST_LINK, None),
+        (
+            "",
+            &[sized_card][..],
+            id("sized_card"),
+            Some(InvalidLink::Empty.to_string()),
+        ),
+        (
+            "/a\u{202E}b",
+            &[],
+            HOST_LINK,
+            Some("/a\u{FFFD}b".to_owned()),
+        ),
+    ];
+    for (target, layers, link_id, expected) in refusals {
+        let mut shell = open_link_guest_to(&files, target, target.len(), 0, layers);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        move_to_view_element(&mut shell, &mut buffers, link_id);
+        let preview = shell.shown_address_preview.as_ref();
+        assert_eq!(preview.map(|preview| &preview.text), expected.as_ref());
+        assert!(preview.is_none_or(|preview| preview.is_refused));
+    }
 }
 
 // Catches a symbol reply that apply_loads drops or hands to no View, so a served crash never names its function.
@@ -10518,11 +10714,21 @@ fn follow(shell: &mut Shell, text: &str) {
 /// A local guest with two links of the Host to `/gallery`, a link of the guest, a card link with a button inside it and
 /// `layers` after them, which asks for the focus of `focus_id` in every frame.
 fn open_link_guest(files: &GuestFiles, focus_id: u64, layers: &[UiElement]) -> Shell {
+    open_link_guest_to(files, LINK_TARGET, LINK_TARGET.len(), focus_id, layers)
+}
+
+fn open_link_guest_to(
+    files: &GuestFiles,
+    target: &str,
+    second_target_len: usize,
+    focus_id: u64,
+    layers: &[UiElement],
+) -> Shell {
     let text = |id, role, parent_idx, ext_idx| UiElement {
         id,
         parent_idx,
         role,
-        text_len: LINK_TARGET.len() as u32,
+        text_len: target.len() as u32,
         ext_idx,
         ..UiElement::default()
     };
@@ -10535,7 +10741,7 @@ fn open_link_guest(files: &GuestFiles, focus_id: u64, layers: &[UiElement]) -> S
             ..UiElement::default()
         },
         text(HOST_LINK, ROLE_LINK, 0, 1),
-        text(SECOND_LINK, ROLE_LINK, 0, 1),
+        text(SECOND_LINK, ROLE_LINK, 0, 5),
         text(GUEST_LINK, ROLE_LINK, 0, 0),
         UiElement {
             id: CARD_LINK,
@@ -10548,12 +10754,26 @@ fn open_link_guest(files: &GuestFiles, focus_id: u64, layers: &[UiElement]) -> S
         text(CARD_BUTTON, ROLE_BUTTON, 4, 0),
     ];
     let frame = [&frame[..], layers].concat();
-    let record = [EXT_MORE, EXT_LINK, TITLE_ADDRESS, LINK_TARGET.len() as u32];
-    let image = build_focusing_frame_image(&frame, LINK_TARGET, &record, focus_id);
+    let records = [
+        [EXT_MORE, EXT_LINK, TITLE_ADDRESS, target.len() as u32],
+        [EXT_MORE, EXT_LINK, TITLE_ADDRESS, second_target_len as u32],
+    ];
+    let image = build_focusing_frame_image(&frame, target, records.as_flattened(), focus_id);
     fs::write(&files.paths[0], image).unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     shell
+}
+
+// The step of the window loop that opens the address a link asked for, without a token of xdg-activation
+fn open_asked_external(shell: &mut Shell) {
+    if shell.mark_pending_external_asked() {
+        shell.open_pending_external(None);
+    }
+}
+
+fn record_pointer_at(shell: &mut Shell, [x, y]: [i32; 2]) -> bool {
+    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)))
 }
 
 fn move_to_view_element(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64) {

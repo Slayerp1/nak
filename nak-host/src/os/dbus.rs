@@ -36,6 +36,7 @@ pub struct Header {
     pub reply_serial : Option<u32>,
     pub error_name   : Option<String>,
     pub member       : Option<String>,
+    pub path         : Option<String>,
     /// Where the body starts in the message, after the header fields and their padding.
     pub body_at      : usize,
 }
@@ -140,6 +141,7 @@ pub fn parse_header(message: &[u8]) -> io::Result<Header> {
         reply_serial: None,
         error_name: None,
         member: None,
+        path: None,
         body_at: align(end, 8)?,
     };
     let mut cursor = FIXED_HEADER_BYTES;
@@ -162,6 +164,7 @@ pub fn parse_header(message: &[u8]) -> io::Result<Header> {
                 match code {
                     FIELD_ERROR_NAME => header.error_name = text(),
                     FIELD_MEMBER => header.member = text(),
+                    FIELD_PATH => header.path = text(),
                     _ => {}
                 }
                 next
@@ -192,6 +195,24 @@ pub fn read_variant_number(message: &[u8], offset: usize) -> io::Result<Option<u
         b"u" | b"b" | b"i" => read_u32(message, align(value_at, 4)?).map(Some),
         _ => Ok(None),
     }
+}
+
+pub fn read_u32(message: &[u8], offset: usize) -> io::Result<u32> {
+    let bytes: [u8; 4] = message
+        .get(offset..offset.saturating_add(4))
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| create_data_error("a message cut short"))?;
+    match message.first() {
+        Some(&LITTLE_ENDIAN) => Ok(u32::from_le_bytes(bytes)),
+        Some(&BIG_ENDIAN) => Ok(u32::from_be_bytes(bytes)),
+        _ => Err(create_data_error("a message of an unknown byte order")),
+    }
+}
+
+/// Pads `bytes` with zeros to a multiple of `alignment`, which is the alignment in the message for a body that starts at
+/// offset 0 of `bytes`.
+pub fn pad_to(bytes: &mut Vec<u8>, alignment: usize) {
+    bytes.resize(bytes.len().next_multiple_of(alignment), 0);
 }
 
 fn authenticate(bus: &mut UnixStream, uid: u32) -> io::Result<()> {
@@ -229,27 +250,11 @@ fn write_text_field(fields: &mut Vec<u8>, code: u8, kind: u8, text: &str) {
     fields.push(0);
 }
 
-fn pad_to(bytes: &mut Vec<u8>, alignment: usize) {
-    bytes.resize(bytes.len().next_multiple_of(alignment), 0);
-}
-
 fn read_byte(message: &[u8], offset: usize) -> io::Result<u8> {
     message
         .get(offset)
         .copied()
         .ok_or_else(|| create_data_error("a message cut short"))
-}
-
-fn read_u32(message: &[u8], offset: usize) -> io::Result<u32> {
-    let bytes: [u8; 4] = message
-        .get(offset..offset.saturating_add(4))
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| create_data_error("a message cut short"))?;
-    match message.first() {
-        Some(&LITTLE_ENDIAN) => Ok(u32::from_le_bytes(bytes)),
-        Some(&BIG_ENDIAN) => Ok(u32::from_be_bytes(bytes)),
-        _ => Err(create_data_error("a message of an unknown byte order")),
-    }
 }
 
 fn read_signature(message: &[u8], offset: usize) -> io::Result<(&[u8], usize)> {

@@ -60,16 +60,8 @@ impl RemoteAddress {
         let location = split_route(rest);
         let authority_end = location.path.find('/').unwrap_or(location.path.len());
         let (authority, path) = location.path.split_at(authority_end);
-        let (host, port) = split_authority(authority, text)?;
-        let host = parse_host(host, text)?;
-        let port = match port {
-            None => DEFAULT_PORT,
-            Some(port) => port
-                .parse()
-                .ok()
-                .filter(|&port| port != 0)
-                .ok_or_else(|| format!("invalid port '{port}' in {text}"))?,
-        };
+        let (host, port) = parse_authority(authority, text)?;
+        let port = port.unwrap_or(DEFAULT_PORT);
         let path = if path.is_empty() { "/" } else { path };
         let (query, key) = match location.query {
             Some(query) => cut_key(query, text)?,
@@ -233,6 +225,22 @@ impl fmt::Display for RemoteAddress {
 
 pub fn is_nak_address(text: &str) -> bool {
     strip_scheme(text).is_some()
+}
+
+/// The host and the port of an authority taken from `text`, checked by the rules of the host of a nak address, so a link
+/// to the web refuses the hosts that a link to a server refuses.
+pub fn parse_authority(authority: &str, text: &str) -> Result<(Host, Option<u16>), String> {
+    let (host, port) = split_authority(authority, text)?;
+    let host = parse_host(host, text)?;
+    let port = port
+        .map(|port| {
+            port.parse()
+                .ok()
+                .filter(|&port| port != 0)
+                .ok_or_else(|| format!("invalid port '{port}' in {text}"))
+        })
+        .transpose()?;
+    Ok((host, port))
 }
 
 pub fn format_host_with_port(server_name: &str, port: u16) -> String {

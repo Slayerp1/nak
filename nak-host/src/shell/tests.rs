@@ -44,7 +44,7 @@ use crate::sandbox::test_support::{
     test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
-use crate::scale::{DEFAULT_ZOOM_PCT, rescale_device_px, to_logical_size};
+use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, rescale_device_px, to_logical_size};
 use crate::scroll::{
     DEFAULT_WHEEL_LINES, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX,
     SavedScroll, ScrollPreferences, ScrollTarget, ScrollThumb, THUMB_HOT_FILL, THUMB_REST_FILL,
@@ -6084,6 +6084,114 @@ fn about_settings_radio_arrows_keep_focus_and_update_settings() {
             .find_next_focus(0, false)
             .unwrap()
     );
+}
+
+// Catches a zoom slider of the settings page that zooms the page under the pointer during a drag, a thumb that stays at
+// the press, a drag that lets another pane or a control take the pointer, a release that keeps the old zoom, a drag that
+// a lost focus, the address bar or a new tab leaves on the page or applies, an arrow or End that leaves the zoom or
+// writes settings.cfg at the end of the track, and a page key that the slider keeps from the page
+#[test]
+fn a_zoom_slider_of_the_settings_page_shows_its_drag_and_applies_it_on_release_and_on_each_key() {
+    let dir = TempDir::create("shell-settings-zoom-slider");
+    let mut shell = Shell::new(View::from_page(HostPage::Settings));
+    shell.set_settings(read_temp_settings(&dir, Settings::default()));
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    let page_zoom = id("settings_default_zoom");
+    let last = ZOOM_STEPS.len() - 1;
+    let show_slider = |shell: &mut Shell, buffers: &mut FrameBuffers| {
+        buffers.draw(shell);
+        shell.get_view_mut(0).show_keyboard_focus(page_zoom);
+        buffers.draw(shell);
+        let view = shell.get_view(0);
+        (view.get_solver()).calculate_content_rect(find_view_element(view, page_zoom))
+    };
+    let track = show_slider(&mut shell, &mut buffers);
+    let middle_y = (track.min_y + track.max_y) / 2;
+    let span = i32::from(ZOOM_STEPS[last] - ZOOM_STEPS[0]);
+    let find_step_x = |step: usize| {
+        let offset = i32::from(ZOOM_STEPS[step] - ZOOM_STEPS[0]);
+        track.min_x + (track.max_x - track.min_x) * offset / span
+    };
+    let move_to = |shell: &mut Shell, x: i32| {
+        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(middle_y)))
+    };
+    let find_thumb_x = |shell: &Shell| {
+        let view = shell.get_view(0);
+        let slider = find_view_element(view, page_zoom);
+        let elements = view.get_solver().elements();
+        let thumb = (elements.iter())
+            .rposition(|element| element.parent_idx as usize == slider)
+            .unwrap();
+        let rect = view.get_solver().get_node_rect(thumb);
+        rect.x + rect.w / 2
+    };
+    let read_written = || fs::read_to_string(dir.path.join("settings.cfg")).ok();
+    let set_default_zoom = |step: usize| Some(SettingsAction::SetDefaultZoom(ZOOM_STEPS[step]));
+
+    move_to(&mut shell, find_step_x(7));
+    press_left(&mut shell);
+    assert_eq!(shell.settings.dragged_zoom, set_default_zoom(7));
+    assert!(move_to(&mut shell, find_step_x(last) + 40));
+    buffers.draw(&mut shell);
+    assert!(find_thumb_x(&shell).abs_diff(track.max_x) <= 1);
+    assert_eq!(shell.get_view(0).scale_permille(), 1000);
+    let view = shell.get_view(0);
+    let shown_track =
+        (view.get_solver()).calculate_content_rect(find_view_element(view, page_zoom));
+    assert_eq!(shown_track, track);
+    shell.record_pointer(PhysicalPosition::new(f64::from(track.max_x + 40), 0.0));
+    assert_eq!(shell.find_pointer_view(shell.find_shell_hot_id()), Some(0));
+    assert_eq!(shell.pick_cursor_icon(false), CursorIcon::Default);
+    assert_eq!(read_written(), None);
+    assert!(release_left(&mut shell));
+    assert_eq!(shell.settings.dragged_zoom, None);
+    assert_eq!(shell.settings.values.default_zoom_pct, ZOOM_STEPS[last]);
+    let full_zoom = compose_scale(DEFAULT_SCALE_PERMILLE, ZOOM_STEPS[last]);
+    assert_eq!(shell.get_view(0).scale_permille(), full_zoom);
+    let written = format!("default_zoom={}\n", ZOOM_STEPS[last]);
+    assert_eq!(read_written(), Some(written));
+
+    buffers.draw(&mut shell);
+    assert_eq!(shell.get_view(0).focused_id(), page_zoom);
+    let press_key = |shell: &mut Shell, key: NamedKey| {
+        shell.apply_focused_control_key(
+            PhysicalKey::Code(KeyCode::Fn),
+            &Key::Named(key),
+            None,
+            false,
+            [1280, 800],
+        )
+    };
+    assert_eq!(press_key(&mut shell, NamedKey::End), Some(false));
+    assert_eq!(press_key(&mut shell, NamedKey::ArrowLeft), Some(true));
+    assert_eq!(shell.settings.values.default_zoom_pct, ZOOM_STEPS[last - 1]);
+    assert_eq!(press_key(&mut shell, NamedKey::Home), Some(true));
+    let written = format!("default_zoom={}\n", ZOOM_STEPS[0]);
+    assert_eq!(read_written(), Some(written));
+    assert_eq!(press_key(&mut shell, NamedKey::PageDown), None);
+
+    let track = show_slider(&mut shell, &mut buffers);
+    let at_end = PhysicalPosition::new(f64::from(track.max_x - 1), f64::from(track.min_y + 4));
+    let ends: [fn(&mut Shell); 3] = [
+        |shell| assert!(shell.apply_focus_loss()),
+        |shell| shell.focus_address(),
+        |shell| {
+            shell.apply_shell_action(NEW_TAB, 1280, 800);
+        },
+    ];
+    for end in ends {
+        shell.record_pointer(at_end);
+        press_left(&mut shell);
+        assert_eq!(shell.settings.dragged_zoom, set_default_zoom(last));
+        end(&mut shell);
+        assert_eq!(shell.settings.dragged_zoom, None);
+        release_left(&mut shell);
+        assert_eq!(shell.settings.values.default_zoom_pct, ZOOM_STEPS[0]);
+        shell.close_address_edit();
+        shell.select_tab(0);
+        show_slider(&mut shell, &mut buffers);
+    }
 }
 
 // Catches radio group arrow keys that scroll a scrollable page, leak to the guest as key events, fail to deliver

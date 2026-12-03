@@ -34,7 +34,10 @@ use crate::net::{
 use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
 use crate::os::files::open_external_url;
-use crate::pages::{HostPage, PinFailureAction, find_pin_failure_action, find_settings_action};
+use crate::pages::{
+    HostPage, PinFailureAction, find_pin_failure_action, find_settings_action,
+    find_zoom_at_pointer, find_zoom_slider_key, is_selected_setting,
+};
 use crate::pins::{PinStore, PinStoreError, SameKey};
 use crate::renderer::{FrameSlot, ImageTable, RING_SLOT_PRIMITIVES};
 use crate::scale::{
@@ -42,7 +45,7 @@ use crate::scale::{
     to_logical_size, to_logical_subpx,
 };
 use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL, WheelStep};
-use crate::settings::{CloseLastView, SettingsState};
+use crate::settings::{CloseLastView, SettingsAction, SettingsState};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
 use crate::tooltip::TipState;
 use crate::view::history::{HistoryWrite, Navigation, ViewAddress};
@@ -754,10 +757,11 @@ impl Shell {
             .retire_ended_views(|view_serial| views().any(|view| view.serial() == view_serial));
         self.release_lost_capture();
         self.end_lost_autoscroll();
-        if let Mode::Dragging(Drag::Guest { view_index, .. }) = self.mode
+        if let Mode::Dragging(Drag::Guest { view_index, .. } | Drag::ZoomSlider { view_index, .. }) =
+            self.mode
             && view_index >= self.get_tab().views.len()
         {
-            self.mode = Mode::Idle;
+            self.end_drag();
         }
         self.update_inspected_element();
 
@@ -887,6 +891,9 @@ impl Shell {
                 return view.place_field_caret(mouse_x, mouse_y, None, &mut fonts.metrics);
             }
             Mode::Dragging(Drag::Guest { .. }) => return true,
+            Mode::Dragging(Drag::ZoomSlider { view_index, id }) => {
+                return self.move_zoom_slider(view_index, id);
+            }
             Mode::EditingAddress {
                 is_dragging: true, ..
             } => return self.place_address_caret(None),
@@ -983,7 +990,8 @@ impl Shell {
             }
             (MouseButton::Left, false) => {
                 let followed = self.release_link(button, window_w, window_h);
-                self.end_drag() || was_pressed || followed
+                let zoomed = self.apply_dragged_zoom();
+                self.end_drag() || was_pressed || followed || zoomed
             }
             (MouseButton::Middle, true) => {
                 let dismissed = self.dismiss_on_press(self.find_shell_hot_id());
@@ -2953,6 +2961,20 @@ impl Shell {
                 return;
             }
             if self.get_view(index).is_settings_page()
+                && let Some(dragged) = self.find_dragged_zoom(index, clicked_id)
+            {
+                self.get_view_mut(index).input.pressed_id = clicked_id;
+                let focus_id = self.find_press_focus(index, clicked_id);
+                self.get_view_mut(index).set_keyboard_focus(focus_id);
+                self.settings.dragged_zoom = Some(dragged);
+                self.mode = Mode::Dragging(Drag::ZoomSlider {
+                    view_index: index,
+                    id: clicked_id,
+                });
+                self.build_pages();
+                return;
+            }
+            if self.get_view(index).is_settings_page()
                 && let Some(action) = find_settings_action(clicked_id, &self.settings.values)
             {
                 self.get_view_mut(index).input.pressed_id = clicked_id;
@@ -3109,13 +3131,63 @@ impl Shell {
 
     fn end_drag(&mut self) -> bool {
         match &mut self.mode {
-            Mode::Dragging(_) => {
+            Mode::Dragging(drag) => {
+                let drag = *drag;
                 self.mode = Mode::Idle;
+                // A drag on a zoom slider that ends without a release leaves the zoom as it was
+                if let Drag::ZoomSlider { .. } = drag {
+                    self.settings.dragged_zoom = None;
+                    self.build_pages();
+                }
                 true
             }
             Mode::EditingAddress { is_dragging, .. } => mem::take(is_dragging),
             _ => false,
         }
+    }
+
+    fn find_dragged_zoom(&self, index: usize, id: u64) -> Option<SettingsAction> {
+        let solver = self.get_view(index).get_solver();
+        let track = solver.calculate_content_rect(solver.find_focusable_index(id)?);
+        find_zoom_at_pointer(id, self.input.mouse_x.into(), track)
+    }
+
+    fn move_zoom_slider(&mut self, view_index: usize, id: u64) -> bool {
+        self.solve_view_hit_test(view_index);
+        let dragged = self.find_dragged_zoom(view_index, id);
+        if dragged.is_none() || dragged == self.settings.dragged_zoom {
+            return false;
+        }
+        self.settings.dragged_zoom = dragged;
+        self.build_pages();
+        true
+    }
+
+    fn apply_dragged_zoom(&mut self) -> bool {
+        let Mode::Dragging(Drag::ZoomSlider { .. }) = self.mode else {
+            return false;
+        };
+        self.mode = Mode::Idle;
+        match self.settings.dragged_zoom.take() {
+            Some(action) if !is_selected_setting(action, &self.settings.values) => {
+                self.settings.apply_action(action);
+                self.rebuild_from_settings();
+            }
+            _ => self.build_pages(),
+        }
+        true
+    }
+
+    // A key the slider does not take returns `None`, so the page scrolls
+    fn apply_zoom_slider_key(&mut self, id: u64, logical_key: &Key) -> Option<bool> {
+        let logical_key = calculate_logical_key(logical_key);
+        let action = find_zoom_slider_key(id, logical_key, &self.settings.values)?;
+        if is_selected_setting(action, &self.settings.values) {
+            return Some(false);
+        }
+        self.settings.apply_action(action);
+        self.rebuild_from_settings();
+        Some(true)
     }
 
     fn release_pressed_ids(&mut self) -> bool {
@@ -3647,13 +3719,17 @@ impl Shell {
     // @INVARIANT A change of the address bar setting moves the views and their bars, so the reveal of an old bar is dropped and the shell solves again before the next frame looks for the view under the pointer
     fn rebuild_from_settings(&mut self) {
         self.apply_scales();
+        self.build_pages();
+        self.revealed_view = self.find_reveal_zone_view();
+        self.input.pending_shell_change = true;
+    }
+
+    fn build_pages(&mut self) {
         let settings = &self.settings;
         let metrics = &mut self.fonts.metrics;
         for view in self.tabs.iter_mut().flat_map(|tab| tab.views.iter_mut()) {
             view.build_page(settings, metrics);
         }
-        self.revealed_view = self.find_reveal_zone_view();
-        self.input.pending_shell_change = true;
     }
 
     fn apply_scales(&mut self) -> bool {
@@ -3775,6 +3851,7 @@ impl Shell {
 
     // @INVARIANT A tab that hides takes its glides to their destinations, so a page never moves by itself when its tab comes back
     fn leave_active_tab(&mut self) {
+        self.end_drag();
         self.apply_ime(&Ime::Disabled);
         self.release_guest_input();
         self.wheel_latch = None;
@@ -3854,6 +3931,7 @@ impl Shell {
     }
 
     fn focus_address(&mut self) {
+        self.end_drag();
         self.blur_view(self.get_tab().active_view);
         self.release_held_keys();
         if let Some(edit) = self.get_address_edit_mut() {
@@ -4269,6 +4347,9 @@ impl Shell {
             return Some(true);
         }
         if view.get_solver().find_focusable_role(focused_id) == Some(ROLE_SLIDER) {
+            if view.is_settings_page() {
+                return self.apply_zoom_slider_key(focused_id, logical_key);
+            }
             return Some(self.send_key_press(index, physical_key, logical_key, text, repeat));
         }
         None
@@ -4643,7 +4724,10 @@ impl Shell {
     }
 
     fn find_pointer_view(&self, shell_hot_id: u64) -> Option<usize> {
-        if let Mode::Dragging(Drag::Guest { view_index, .. }) = self.mode {
+        if let Mode::Dragging(
+            Drag::Guest { view_index, .. } | Drag::ZoomSlider { view_index, .. },
+        ) = self.mode
+        {
             return (view_index < self.get_tab().views.len()).then_some(view_index);
         }
         if shell_hot_id != 0
@@ -4790,7 +4874,9 @@ impl Shell {
             | Mode::EditingAddress {
                 is_dragging: true, ..
             } => return CursorIcon::Text,
-            Mode::Dragging(Drag::Scrollbar { .. } | Drag::ScrollbarTrack { .. }) => {
+            Mode::Dragging(
+                Drag::Scrollbar { .. } | Drag::ScrollbarTrack { .. } | Drag::ZoomSlider { .. },
+            ) => {
                 return CursorIcon::Default;
             }
             Mode::Dragging(Drag::Autoscroll { bars, origin, .. }) => {
@@ -5125,6 +5211,10 @@ enum Drag {
     Guest {
         view_index: usize,
         cursor: CursorIcon,
+    },
+    ZoomSlider {
+        view_index: usize,
+        id: u64,
     },
     Autoscroll {
         view_index: usize,

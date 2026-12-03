@@ -2,17 +2,21 @@
 
 use std::env;
 
-use crate::layout::{FontMetrics, LayoutSolver, measure_text_width};
+use crate::layout::{ClipRect, FontMetrics, LayoutSolver, measure_text_width};
 use crate::net::{KeySource, LoadError, RemoteAddress};
 use crate::os::associations::Registration;
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::pins::{HostPin, PinStoreError, format_pinned_date};
-use crate::scale::ZOOM_STEPS;
+use crate::scale::{ZOOM_STEPS, find_nearest_zoom_step};
 use crate::scroll::WheelStep;
 use crate::settings::{CloseLastView, Settings, SettingsAction, SettingsState};
 use nak_abi::element::DISABLED_ID;
+use nak_abi::event::KeyEvent;
+use nak_abi::frame::WatchEntry;
 use nak_abi::{RELEASE_DATE, encode_pubkey_hex, icon};
-use nak_ui::{Ext, Style, Tone, Ui, Variant, icon_text, id, item_id, item_index};
+use nak_ui::{
+    Ext, Style, Tone, Ui, Variant, icon_text, id, slider_step_from_key, slider_step_from_pointer,
+};
 
 pub const ABOUT_SCHEME: &str = "about:";
 const HOME_ADDRESS: &str = "about:home";
@@ -47,6 +51,7 @@ const STEP_BUTTON_RADIUS: u16 = 7;
 const STEP_BUTTON_WIDTH: u16 = 40;
 const STEP_BUTTON_HEIGHT: u16 = 38;
 const STEP_VALUE_WIDTH: u16 = 64;
+const ZOOM_SLIDER_GAP: u16 = 12;
 const NAME_FONT_PX: u16 = 24;
 const TITLE_FONT_PX: u16 = 28;
 const HEADING_FONT_PX: u16 = 20;
@@ -93,8 +98,8 @@ const AUTO_HIDE_ADDRESS_BAR: u64 = id("settings_auto_hide_address_bar");
 const ALWAYS_SHOW_ADDRESS_BAR: u64 = id("settings_always_show_address_bar");
 const FETCH_SYMBOLS_ON_FAULT: u64 = id("settings_fetch_symbols_on_fault");
 const FETCH_SYMBOLS_ON_LOAD: u64 = id("settings_fetch_symbols_on_load");
-const DEFAULT_ZOOM_ID_NAME: &str = "settings_default_zoom";
-const UI_ZOOM_ID_NAME: &str = "settings_ui_zoom";
+const DEFAULT_ZOOM_SLIDER: u64 = id("settings_default_zoom");
+const UI_ZOOM_SLIDER: u64 = id("settings_ui_zoom");
 const WHEEL_ZOOM_TOGGLE: u64 = id("settings_wheel_zoom");
 const TAB_DOTS_TOGGLE: u64 = id("settings_tab_dots");
 const TAB_DOTS_INFO: u64 = id("settings_tab_dots_info");
@@ -109,6 +114,7 @@ const PIN_RELOAD: u64 = id("pin_failure_reload");
 const PIN_TRUST_NEW_KEY: u64 = id("pin_failure_trust_new_key");
 const PIN_OPEN_WITHOUT_LINK_KEY: u64 = id("pin_failure_open_without_link_key");
 const PIN_START_NEW_STORE: u64 = id("pin_failure_start_new_store");
+const ZOOM_LABELS: [u16; 4] = [50, 100, 150, 200];
 const SETTING_ROW: Style<Ext> = Style::new()
     .row()
     .center_cross()
@@ -355,15 +361,13 @@ pub fn find_settings_action(id: u64, values: &Settings) -> Option<SettingsAction
         OPEN_CRASH_REPORTS => SettingsAction::OpenCrashReports,
         OPEN_DATA_DIR => SettingsAction::OpenDataDir,
         RESET_TO_DEFAULTS => SettingsAction::ResetToDefaults,
-        _ => {
-            if let Some(zoom_pct) = find_zoom_step_item(id, DEFAULT_ZOOM_ID_NAME) {
-                SettingsAction::SetDefaultZoom(zoom_pct)
-            } else {
-                SettingsAction::SetUiZoom(find_zoom_step_item(id, UI_ZOOM_ID_NAME)?)
-            }
-        }
+        _ => return None,
     };
-    let is_already_selected = match action {
+    (!is_selected_setting(action, values)).then_some(action)
+}
+
+pub fn is_selected_setting(action: SettingsAction, values: &Settings) -> bool {
+    match action {
         SettingsAction::JumpToClickedSpot => !values.scroll.track_pages,
         SettingsAction::ScrollByPage => values.scroll.track_pages,
         SettingsAction::ShowHomeOnLastTab => values.close_last_view == CloseLastView::HomeOnLastTab,
@@ -378,8 +382,36 @@ pub fn find_settings_action(id: u64, values: &Settings) -> Option<SettingsAction
         SettingsAction::SetDefaultZoom(zoom_pct) => zoom_pct == values.default_zoom_pct,
         SettingsAction::SetUiZoom(zoom_pct) => zoom_pct == values.ui_zoom_pct,
         _ => false,
+    }
+}
+
+/// `mouse_x` and `track`, the box of the slider inside its padding, are in device pixels.
+pub fn find_zoom_at_pointer(id: u64, mouse_x: i32, track: ClipRect) -> Option<SettingsAction> {
+    let watch = WatchEntry {
+        x: track.min_x,
+        w: u32::try_from(track.max_x - track.min_x).unwrap_or(0),
+        ..WatchEntry::default()
     };
-    (!is_already_selected).then_some(action)
+    let index = slider_step_from_pointer(mouse_x, &watch, &ZOOM_STEPS, false);
+    build_zoom_action(id, ZOOM_STEPS[index])
+}
+
+pub fn find_zoom_slider_key(
+    id: u64,
+    logical_key: u32,
+    values: &Settings,
+) -> Option<SettingsAction> {
+    let zoom_pct = match id {
+        DEFAULT_ZOOM_SLIDER => values.default_zoom_pct,
+        UI_ZOOM_SLIDER => values.ui_zoom_pct,
+        _ => return None,
+    };
+    let event = KeyEvent {
+        logical_key,
+        ..KeyEvent::default()
+    };
+    let index = slider_step_from_key(find_zoom_step_index(zoom_pct), ZOOM_STEPS.len(), &event)?;
+    build_zoom_action(id, ZOOM_STEPS[index])
 }
 
 pub fn pick_key_colors(key: &[u8; 32]) -> [u32; 3] {
@@ -648,19 +680,34 @@ fn write_zoom_settings(
     settings: &SettingsState,
 ) {
     let values = settings.values;
+    let [page_zoom_pct, ui_zoom_pct] = match settings.dragged_zoom {
+        Some(SettingsAction::SetDefaultZoom(zoom_pct)) => [zoom_pct, values.ui_zoom_pct],
+        Some(SettingsAction::SetUiZoom(zoom_pct)) => [values.default_zoom_pct, zoom_pct],
+        _ => [values.default_zoom_pct, values.ui_zoom_pct],
+    };
     write_section(ui, "Zoom", |ui| {
         let page_notes = [
             "Pages open at this zoom",
             "A page zoomed with Ctrl keeps its zoom",
         ];
-        write_setting(ui, styles, "Page zoom", &page_notes, |ui| {
-            write_zoom_steps(ui, DEFAULT_ZOOM_ID_NAME, values.default_zoom_pct);
-        });
+        write_zoom_setting(
+            ui,
+            styles,
+            "Page zoom",
+            &page_notes,
+            DEFAULT_ZOOM_SLIDER,
+            page_zoom_pct,
+        );
         write_separator(ui);
         let interface_note = "Scales the bar, the tabs, the menus and DevTools";
-        write_setting(ui, styles, "Interface zoom", &[interface_note], |ui| {
-            write_zoom_steps(ui, UI_ZOOM_ID_NAME, values.ui_zoom_pct);
-        });
+        write_zoom_setting(
+            ui,
+            styles,
+            "Interface zoom",
+            &[interface_note],
+            UI_ZOOM_SLIDER,
+            ui_zoom_pct,
+        );
         write_separator(ui);
         let wheel_label = "Zoom with Ctrl and the mouse wheel";
         let wheel_note = "Ctrl with + and - always zooms the page";
@@ -900,6 +947,40 @@ fn write_setting<'a>(
     });
 }
 
+// The slider takes a line under the text as wide as the card, so its labels fit in a narrow pane, and the zoom it shows
+// sits at the end of the title
+fn write_zoom_setting(
+    ui: &mut Ui<&mut LayoutSolver>,
+    styles: SettingStyles,
+    label: &str,
+    notes: &[&str],
+    id: u64,
+    zoom_pct: u16,
+) {
+    let lines = Style::new().expand_w().gap(ZOOM_SLIDER_GAP);
+    ui.container(styles.row, |ui| {
+        ui.container(lines, |ui| {
+            ui.container(styles.text, |ui| {
+                let title = Style::new().row().expand_w().gap(SETTING_COLUMN_GAP);
+                ui.container(title, |ui| {
+                    let label_style = Style::new().wrap().expand_w().font_size(LABEL_FONT_PX);
+                    ui.text(label_style, label);
+                    ui.text(Style::new().font_size(LABEL_FONT_PX), (zoom_pct, "%"));
+                });
+                let note_style = Style::new().wrap().expand_w();
+                for note in notes {
+                    ui.text(note_style, *note);
+                }
+            });
+            let index = find_zoom_step_index(zoom_pct);
+            (ui.slider_steps(id, index, &ZOOM_STEPS))
+                .suffix("%")
+                .labels(&ZOOM_LABELS)
+                .no_label();
+        });
+    });
+}
+
 fn write_setting_text(
     ui: &mut Ui<&mut LayoutSolver>,
     styles: SettingStyles,
@@ -967,20 +1048,19 @@ fn write_choices(ui: &mut Ui<&mut LayoutSolver>, choices: &[Choice]) {
     });
 }
 
-fn write_zoom_steps(ui: &mut Ui<&mut LayoutSolver>, id_name: &str, current: u16) {
-    let group = ui.style_choice_group();
-    ui.container(group, |ui| {
-        for zoom_pct in ZOOM_STEPS {
-            let is_selected = zoom_pct == current;
-            let id = item_id(id_name, zoom_pct.into());
-            ui.choice(id, format_args!("{zoom_pct}%"), is_selected);
-        }
-    });
+fn find_zoom_step_index(zoom_pct: u16) -> usize {
+    let zoom_pct = find_nearest_zoom_step(zoom_pct);
+    (ZOOM_STEPS.iter())
+        .position(|&step| step == zoom_pct)
+        .unwrap_or_default()
 }
 
-fn find_zoom_step_item(id: u64, id_name: &str) -> Option<u16> {
-    let zoom_pct = u16::try_from(item_index(id, id_name)?).ok()?;
-    ZOOM_STEPS.contains(&zoom_pct).then_some(zoom_pct)
+fn build_zoom_action(id: u64, zoom_pct: u16) -> Option<SettingsAction> {
+    match id {
+        DEFAULT_ZOOM_SLIDER => Some(SettingsAction::SetDefaultZoom(zoom_pct)),
+        UI_ZOOM_SLIDER => Some(SettingsAction::SetUiZoom(zoom_pct)),
+        _ => None,
+    }
 }
 
 fn write_wheel_step(ui: &mut Ui<&mut LayoutSolver>, wheel_step: WheelStep) {
@@ -1052,6 +1132,7 @@ mod tests {
         CURSOR_NOT_ALLOWED, DISABLED_ID, LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED, ROLE_TOOLTIP,
         UiElement,
     };
+    use nak_abi::key;
 
     const PANE_WIDTHS: [i32; 5] = [320, 480, 640, 900, 1400];
     const NARROW_PANE: i32 = 320;
@@ -1199,15 +1280,6 @@ mod tests {
                 .collect()
         };
         let smooth = IS_SMOOTH_SCROLL_SETTABLE.then_some(SettingsAction::ToggleSmoothScroll);
-        let collect_zoom_actions = |default_zoom_pct: u16, ui_zoom_pct: u16| {
-            let unselected =
-                |current: u16| ZOOM_STEPS.into_iter().filter(move |&zoom| zoom != current);
-            let page = unselected(default_zoom_pct).map(SettingsAction::SetDefaultZoom);
-            let interface = unselected(ui_zoom_pct).map(SettingsAction::SetUiZoom);
-            page.chain(interface)
-                .chain([SettingsAction::ToggleWheelZoom])
-                .collect::<Vec<_>>()
-        };
         let mut settings = SettingsState::default();
         let scroll_at_start = [
             SettingsAction::DecreaseWheelLines,
@@ -1223,7 +1295,7 @@ mod tests {
             SettingsAction::Register,
         ];
         let expected: Vec<SettingsAction> = (smooth.into_iter().chain(scroll_at_start))
-            .chain(collect_zoom_actions(100, 100))
+            .chain([SettingsAction::ToggleWheelZoom])
             .chain(at_start)
             .collect();
         assert_eq!(collect_actions(&settings), expected);
@@ -1263,7 +1335,7 @@ mod tests {
             SettingsAction::OpenDataDir,
         ];
         let expected: Vec<SettingsAction> = (smooth.into_iter().chain(scroll_at_page))
-            .chain(collect_zoom_actions(150, 50))
+            .chain([SettingsAction::ToggleWheelZoom])
             .chain(at_page)
             .collect();
         assert_eq!(collect_actions(&settings), expected);
@@ -1279,6 +1351,120 @@ mod tests {
         let with_keys = read_temp_settings(&dir, Settings::default());
         assert!(collect_actions(&with_keys).contains(&SettingsAction::ResetToDefaults));
         assert_disabled_buttons(&with_keys, &[]);
+    }
+
+    // Catches a zoom slider whose track, labels or zoom in the title move with the zoom it shows, a title that writes
+    // another zoom, a mark or a label away from the place of its value, a label cut at an end of the track, a slider or
+    // a label that leaves its card or meets the next label in a narrow pane, a drag that shows the zoom of the settings,
+    // a pointer that picks a step other than the nearest, and a key that steps from a zoom other than its own
+    #[test]
+    fn a_zoom_slider_puts_its_steps_and_labels_at_their_values_and_keeps_them_in_place_at_every_zoom()
+     {
+        let last = ZOOM_STEPS.len() - 1;
+        let mut settings = SettingsState::default();
+        let rects = ZOOM_STEPS.map(|zoom_pct| {
+            settings.values.default_zoom_pct = zoom_pct;
+            solve_zoom_slider(&settings, WIDE_PANE)
+        });
+        let first = &rects[0];
+        assert!(first.chosen.w < rects[last].chosen.w);
+        for step_rects in &rects {
+            assert_eq!(step_rects.track, first.track);
+            assert_eq!(step_rects.labels, first.labels);
+            let chosen_end = step_rects.chosen.x + step_rects.chosen.w;
+            assert_eq!(chosen_end, first.chosen.x + first.chosen.w);
+        }
+        settings.values.default_zoom_pct = ZOOM_STEPS[0];
+        settings.dragged_zoom = Some(SettingsAction::SetDefaultZoom(ZOOM_STEPS[last]));
+        assert_eq!(solve_zoom_slider(&settings, WIDE_PANE), rects[last]);
+
+        for pane_w in PANE_WIDTHS {
+            let solved = solve_zoom_slider(&SettingsState::default(), pane_w);
+            let track = solved.track;
+            let find_value_x = |zoom_pct: u16| {
+                let span = ZOOM_STEPS[last] - ZOOM_STEPS[0];
+                let offset = i32::from(zoom_pct - ZOOM_STEPS[0]);
+                track.min_x + (track.max_x - track.min_x) * offset / i32::from(span)
+            };
+            let at = format!("pane {pane_w}");
+            let find_middle = |rect: &NodeRect| rect.x + rect.w / 2;
+            // A share of the inner box is rounded to thousandths and then to a pixel, so a mark lies within 2 pixels
+            for (mark, zoom_pct) in solved.marks.iter().zip(ZOOM_STEPS) {
+                let distance = find_middle(mark).abs_diff(find_value_x(zoom_pct));
+                assert!(distance <= 2, "{at}, {zoom_pct}");
+            }
+            assert_eq!(solved.labels.len(), ZOOM_LABELS.len(), "{at}");
+            let [first_label, .., last_label] = solved.labels[..] else {
+                panic!("{at}");
+            };
+            assert_eq!(first_label.x, track.min_x, "{at}");
+            assert_eq!(last_label.x + last_label.w, track.max_x, "{at}");
+            let inner = 1..ZOOM_LABELS.len() - 1;
+            for (label, zoom_pct) in solved.labels[inner.clone()].iter().zip(&ZOOM_LABELS[inner]) {
+                let step = ZOOM_STEPS.iter().position(|step| step == zoom_pct).unwrap();
+                let distance = find_middle(label).abs_diff(find_middle(&solved.marks[step]));
+                assert!(distance <= 1, "{at}, {zoom_pct}");
+            }
+            for pair in solved.labels.windows(2) {
+                assert!(pair[0].x + pair[0].w < pair[1].x, "{at}, {pair:?}");
+            }
+            let row_end = solved.row.x + solved.row.w;
+            assert!(
+                solved.row.x >= solved.card.min_x && row_end <= solved.card.max_x,
+                "{at}"
+            );
+            for part in solved.labels.iter().chain([&solved.chosen]) {
+                assert!(
+                    part.x >= solved.row.x && part.x + part.w <= row_end,
+                    "{at}, {part:?}"
+                );
+            }
+        }
+
+        let track = ClipRect {
+            min_x: 100,
+            max_x: 1600,
+            ..ClipRect::default()
+        };
+        let span = i32::from(ZOOM_STEPS[last] - ZOOM_STEPS[0]);
+        let find_step_x =
+            |step: usize| 100 + 1500 * i32::from(ZOOM_STEPS[step] - ZOOM_STEPS[0]) / span;
+        let drag = |id: u64, mouse_x: i32| find_zoom_at_pointer(id, mouse_x, track);
+        assert_eq!(
+            drag(DEFAULT_ZOOM_SLIDER, find_step_x(7) + 2),
+            Some(SettingsAction::SetDefaultZoom(ZOOM_STEPS[7]))
+        );
+        assert_eq!(
+            drag(UI_ZOOM_SLIDER, find_step_x(last) + 40),
+            Some(SettingsAction::SetUiZoom(ZOOM_STEPS[last]))
+        );
+        assert_eq!(
+            drag(UI_ZOOM_SLIDER, 0),
+            Some(SettingsAction::SetUiZoom(ZOOM_STEPS[0]))
+        );
+        assert_eq!(drag(WHEEL_ZOOM_TOGGLE, find_step_x(7)), None);
+        let values = Settings {
+            ui_zoom_pct: ZOOM_STEPS[0],
+            ..Settings::default()
+        };
+        let step = |id: u64, usage: u8| {
+            find_zoom_slider_key(id, key::NAMED_BIT | u32::from(usage), &values)
+        };
+        let default_step = find_zoom_step_index(values.default_zoom_pct);
+        assert_eq!(
+            step(DEFAULT_ZOOM_SLIDER, key::ARROW_RIGHT),
+            Some(SettingsAction::SetDefaultZoom(ZOOM_STEPS[default_step + 1]))
+        );
+        assert_eq!(
+            step(UI_ZOOM_SLIDER, key::ARROW_LEFT),
+            Some(SettingsAction::SetUiZoom(ZOOM_STEPS[0]))
+        );
+        assert_eq!(
+            step(UI_ZOOM_SLIDER, key::END),
+            Some(SettingsAction::SetUiZoom(ZOOM_STEPS[last]))
+        );
+        assert_eq!(step(UI_ZOOM_SLIDER, key::PAGE_UP), None);
+        assert_eq!(step(WHEEL_ZOOM_TOGGLE, key::ARROW_RIGHT), None);
     }
 
     // Catches a settings column with no cap, a capped column the page does not center, and a column that keeps its cap in a narrower pane and runs past it
@@ -1425,6 +1611,52 @@ mod tests {
                 assert_eq!(line[0].x, group.x + pad, "pane {pane_w}");
                 assert_eq!(last.x + last.w, group.x + group.w - pad, "pane {pane_w}");
             }
+        }
+    }
+
+    #[rustfmt::skip]
+    #[derive(Debug, PartialEq)]
+    struct SolvedZoomSlider {
+        track  : ClipRect,
+        card   : ClipRect,
+        row    : NodeRect,
+        chosen : NodeRect,
+        marks  : Vec<NodeRect>,
+        labels : Vec<NodeRect>,
+    }
+
+    // The Page zoom slider sits in a row under the text of its setting, whose title ends with the zoom it shows
+    fn solve_zoom_slider(settings: &SettingsState, pane_w: i32) -> SolvedZoomSlider {
+        let solver = solve_settings_page(settings, pane_w);
+        let elements = solver.elements();
+        let find_parent = |index: usize| elements[index].parent_idx as usize;
+        let collect_children = |parent: usize| -> Vec<usize> {
+            (parent + 1..elements.len())
+                .filter(|&index| find_parent(index) == parent)
+                .collect()
+        };
+        let slider = find_element(&solver, DEFAULT_ZOOM_SLIDER);
+        let column = find_parent(slider);
+        let row = find_parent(column);
+        let lines = find_parent(row);
+        let card = find_parent(lines);
+        let title = collect_children(collect_children(lines)[0])[0];
+        let scale = *collect_children(column).last().unwrap();
+        let chosen = *collect_children(title).last().unwrap();
+        let slider_parts = collect_children(slider);
+        let collect_rects = |indices: &[usize]| -> Vec<NodeRect> {
+            indices
+                .iter()
+                .map(|&index| solver.get_node_rect(index))
+                .collect()
+        };
+        SolvedZoomSlider {
+            track: solver.calculate_content_rect(slider),
+            card: solver.calculate_content_rect(card),
+            row: solver.get_node_rect(row),
+            chosen: solver.get_node_rect(chosen),
+            marks: collect_rects(&slider_parts[1..slider_parts.len() - 1]),
+            labels: collect_rects(&collect_children(scale)[1..]),
         }
     }
 

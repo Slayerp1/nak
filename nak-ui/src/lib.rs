@@ -77,6 +77,7 @@
 mod color;
 
 use core::fmt;
+use core::iter;
 use core::mem;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -214,6 +215,9 @@ const BUSY_DOT_ALPHAS: [u8; 3] = [0x59, 0xA6, 0xFF];
 const RADIO_SIZE: u16 = 16;
 const RADIO_DOT_SIZE: u16 = 6;
 const SLIDER_TRACK_HEIGHT: u16 = 6;
+const SLIDER_MARK_WIDTH: u16 = 2;
+const SLIDER_MARK_HEIGHT: u16 = 12;
+const SLIDER_LABEL_GAP: u16 = 12;
 const SLIDER_STEP: u16 = 10;
 const SLIDER_PAGE_STEP: u16 = 100;
 const PERMILLE_MAX: u16 = 1000;
@@ -919,53 +923,36 @@ impl<S: ElementSink> Ui<S> {
     /// With the focus its keys reach the guest, and `slider_permille_from_key` and `slider_permille_from_pointer` turn the keys
     /// and a drag into the new `permille`.
     pub fn slider(&mut self, id: u64, permille: u16) {
-        let theme = self.theme;
         let permille = if permille > PERMILLE_MAX {
             PERMILLE_MAX
         } else {
             permille
         };
-        let base = Style::new()
-            .row()
-            .center_cross()
-            .expand_w()
-            .h(SLIDER_HEIGHT)
-            .pad_xy(SLIDER_THUMB_SIZE / 2, 0)
-            .no_select()
-            .id(id)
-            .role(ROLE_SLIDER);
-        let [track_bg, fill_bg, thumb_bg] = [theme.surface_hover, theme.primary, theme.text];
-        let (slider, [track_bg, fill_bg, thumb_bg]) = if id == DISABLED_ID {
-            let [track_bg, fill_bg] =
-                [track_bg, fill_bg].map(|rgba| with_alpha(rgba, DISABLED_ALPHA));
-            // An opaque thumb, since the bar under it would show through a faded one
-            let thumb_bg = blend_opaque(theme.surface, thumb_bg, DISABLED_ALPHA);
-            let colors = [track_bg, fill_bg, thumb_bg];
-            (base.ext(self.declare_disabled_cursor()), colors)
-        } else if id == 0 {
-            (base, [track_bg, fill_bg, thumb_bg])
-        } else {
-            let slider = self.bake(base.watch_size_and_visibility().draggable());
-            (slider, [track_bg, fill_bg, thumb_bg])
-        };
-        self.container(slider, |ui| {
-            let bar = Style::new()
-                .h(SLIDER_TRACK_HEIGHT)
-                .radius(SLIDER_TRACK_HEIGHT / 2);
-            ui.container(bar.expand_w().bg(track_bg), |ui| {
-                ui.element(bar.w_permille(permille).bg(fill_bg));
-            });
-            // The inner box starts half a thumb in, so the thumb centered on it and moved by a share lands where the fill ends
-            let thumb = Style::new()
-                .overlay()
-                .anchor_center()
-                .w(SLIDER_THUMB_SIZE)
-                .h(SLIDER_THUMB_SIZE)
-                .radius(SLIDER_THUMB_SIZE / 2)
-                .bg(thumb_bg)
-                .offset_permille(i32::from(permille) - i32::from(PERMILLE_MAX / 2), 0);
-            ui.element(thumb);
-        });
+        self.write_slider(id, permille, iter::empty());
+    }
+
+    /// Writes a slider through the numbers of `values`, its thumb on the one at `index`, and returns a `SliderSteps` that
+    /// writes it once it is dropped, so `.evenly()`, `.suffix("%")`, `.labels(&[..])` and `.no_label()` follow on the same
+    /// line. Each step sits at the place of its value between the smallest and the largest, with a mark across the track,
+    /// and the chosen value is written right of the track in a box as wide as the widest label of the list. With the
+    /// focus its keys reach the guest. `frame.update_slider_steps` of `nak-sdk` turns the keys and a drag into the new
+    /// `index`, over `slider_step_from_key` and `slider_step_from_pointer`. An empty `values` writes an empty slider.
+    pub fn slider_steps<'a, T: Copy + Into<i32>>(
+        &'a mut self,
+        id: u64,
+        index: usize,
+        values: &'a [T],
+    ) -> SliderSteps<'a, S, T> {
+        SliderSteps {
+            ui: self,
+            id,
+            index,
+            values,
+            labels: &[],
+            suffix: "",
+            evenly: false,
+            shows_value: true,
+        }
     }
 
     /// Writes a ghost header with a chevron and `label` that clicks `id`, and under it what `body` writes when `expanded`, in
@@ -1722,6 +1709,68 @@ impl<S: ElementSink> Ui<S> {
                 let check = mark.font_size(ICON_FONT_SIZE).text_color(mark_color);
                 ui.text(check, icon_text(icon::CHECK));
             }
+        });
+    }
+
+    // Each of `marks` is the place of a step in thousandths of the track, drawn over the track and under the fill and the
+    // thumb, so the fill is an overlay written after them
+    fn write_slider(&mut self, id: u64, permille: u16, marks: impl Iterator<Item = u16>) {
+        let theme = self.theme;
+        let base = Style::new()
+            .row()
+            .center_cross()
+            .expand_w()
+            .h(SLIDER_HEIGHT)
+            .pad_xy(SLIDER_THUMB_SIZE / 2, 0)
+            .no_select()
+            .id(id)
+            .role(ROLE_SLIDER);
+        let colors = [
+            theme.surface_hover,
+            theme.primary,
+            theme.text,
+            theme.text_muted,
+        ];
+        let (slider, [track_bg, fill_bg, thumb_bg, mark_bg]) = if id == DISABLED_ID {
+            let [track_bg, fill_bg, _, mark_bg] =
+                colors.map(|rgba| with_alpha(rgba, DISABLED_ALPHA));
+            // An opaque thumb, since the bar under it would show through a faded one
+            let thumb_bg = blend_opaque(theme.surface, theme.text, DISABLED_ALPHA);
+            let colors = [track_bg, fill_bg, thumb_bg, mark_bg];
+            (base.ext(self.declare_disabled_cursor()), colors)
+        } else if id == 0 {
+            (base, colors)
+        } else {
+            let slider = self.bake(base.watch_size_and_visibility().draggable());
+            (slider, colors)
+        };
+        self.container(slider, |ui| {
+            let bar = Style::new()
+                .h(SLIDER_TRACK_HEIGHT)
+                .radius(SLIDER_TRACK_HEIGHT / 2);
+            ui.element(bar.expand_w().bg(track_bg));
+            for mark in marks {
+                let mark = Style::new()
+                    .overlay()
+                    .anchor_center()
+                    .w(SLIDER_MARK_WIDTH)
+                    .h(SLIDER_MARK_HEIGHT)
+                    .radius(SLIDER_MARK_WIDTH / 2)
+                    .bg(mark_bg)
+                    .offset_permille(to_share_offset(mark), 0);
+                ui.element(mark);
+            }
+            let fill = bar.overlay().anchor_center_y().w_permille(permille);
+            ui.element(fill.bg(fill_bg));
+            let thumb = Style::new()
+                .overlay()
+                .anchor_center()
+                .w(SLIDER_THUMB_SIZE)
+                .h(SLIDER_THUMB_SIZE)
+                .radius(SLIDER_THUMB_SIZE / 2)
+                .bg(thumb_bg)
+                .offset_permille(to_share_offset(permille), 0);
+            ui.element(thumb);
         });
     }
 
@@ -3497,6 +3546,132 @@ impl ViewportSize<'_> {
     }
 }
 
+/// A slider of `slider_steps`, written into the frame once it is dropped.
+#[rustfmt::skip]
+pub struct SliderSteps<'a, S: ElementSink, T: Copy + Into<i32>> {
+    ui          : &'a mut Ui<S>,
+    id          : u64,
+    index       : usize,
+    values      : &'a [T],
+    labels      : &'a [T],
+    suffix      : &'a str,
+    evenly      : bool,
+    shows_value : bool,
+}
+
+impl<'a, S: ElementSink, T: Copy + Into<i32>> SliderSteps<'a, S, T> {
+    /// Puts the steps at equal distances, for a list whose values would crowd one end of the track.
+    pub fn evenly(mut self) -> Self {
+        self.evenly = true;
+        self
+    }
+
+    /// Writes `suffix` after each number of the slider, such as `%`.
+    pub fn suffix(mut self, suffix: &'a str) -> Self {
+        self.suffix = suffix;
+        self
+    }
+
+    /// Writes each of `labels` that is a value of the list under the mark of its step. A label at either end of the track
+    /// ends where the track ends, and every other label is centered on its mark.
+    pub fn labels(mut self, labels: &'a [T]) -> Self {
+        self.labels = labels;
+        self
+    }
+
+    /// Leaves out the chosen value right of the track, for a guest that writes its own.
+    pub fn no_label(mut self) -> Self {
+        self.shows_value = false;
+        self
+    }
+
+    // The labels of every value lie in one box under the chosen one, in a clear color, so the box keeps the width of the
+    // widest label at every value. A label centered on the mark at either end would be cut at the edge of its box.
+    fn write(&mut self) {
+        let (id, values, labels, suffix, evenly) =
+            (self.id, self.values, self.labels, self.suffix, self.evenly);
+        let shows_value = self.shows_value;
+        let ui = &mut *self.ui;
+        let Some(last) = values.len().checked_sub(1) else {
+            ui.write_slider(id, 0, iter::empty());
+            return;
+        };
+        let index = self.index.min(last);
+        let permille = calculate_step_places(values, evenly)
+            .nth(index)
+            .unwrap_or(0);
+        let marks = calculate_step_places(values, evenly);
+        if labels.is_empty() && !shows_value {
+            ui.write_slider(id, permille, marks);
+            return;
+        }
+        let text_color = if id == DISABLED_ID {
+            with_alpha(ui.theme.text, DISABLED_ALPHA)
+        } else {
+            ui.theme.text
+        };
+        let row = Style::new().row().expand_w().gap(SLIDER_LABEL_GAP);
+        let row = row.when(labels.is_empty(), Style::center_cross);
+        ui.container(row, |ui| {
+            ui.container(Style::new().expand_w(), |ui| {
+                ui.write_slider(id, permille, marks);
+                if labels.is_empty() {
+                    return;
+                }
+                let scale = Style::new()
+                    .expand_w()
+                    .pad_xy(SLIDER_THUMB_SIZE / 2, 0)
+                    .no_select();
+                ui.container(scale, |ui| {
+                    let first: i32 = values[0].into();
+                    ui.text(Style::new().text_color(TRANSPARENT), (first, suffix));
+                    for (place, &value) in calculate_step_places(values, evenly).zip(values) {
+                        let value: i32 = value.into();
+                        if !labels
+                            .iter()
+                            .any(|&label| Into::<i32>::into(label) == value)
+                        {
+                            continue;
+                        }
+                        let label = Style::new().overlay().text_color(text_color);
+                        let label = match place {
+                            0 => label.to_ext(),
+                            PERMILLE_MAX => label.anchor_right().to_ext(),
+                            _ => label
+                                .anchor_center_x()
+                                .offset_permille(to_share_offset(place), 0),
+                        };
+                        ui.text(label, (value, suffix));
+                    }
+                });
+            });
+            if !shows_value {
+                return;
+            }
+            ui.container(Style::new().h(SLIDER_HEIGHT).no_select(), |ui| {
+                let width_label = Style::new().text_color(TRANSPARENT);
+                for &value in values {
+                    let value: i32 = value.into();
+                    ui.text(width_label, (value, suffix));
+                }
+                let chosen = Style::new()
+                    .overlay()
+                    .anchor_right()
+                    .anchor_center_y()
+                    .text_color(text_color);
+                let value: i32 = values[index].into();
+                ui.text(chosen, (value, suffix));
+            });
+        });
+    }
+}
+
+impl<S: ElementSink, T: Copy + Into<i32>> Drop for SliderSteps<'_, S, T> {
+    fn drop(&mut self) {
+        self.write();
+    }
+}
+
 /// Static configuration for a virtualized list rendered with `Style::virtual_list` and `VirtualRows::update`.
 #[derive(Copy, Clone)]
 pub struct VirtualList {
@@ -3811,13 +3986,43 @@ pub const fn slider_permille_from_pointer(mouse_x: i32, watch: &WatchEntry) -> u
     if offset >= watch.w as i64 {
         return PERMILLE_MAX;
     }
-    let [mut offset, mut width] = [offset as u32, watch.w];
-    // @PERF A division of 64 bits is a call into compiler-builtins on rv32im, so the math stays in 32 bits
-    if width > u32::MAX / (PERMILLE_MAX as u32 + 1) {
-        offset >>= 10;
-        width >>= 10;
+    calculate_permille(offset as u32, watch.w)
+}
+
+/// The index in `values` of the step of a `slider_steps` nearest the pointer at `mouse_x` logical pixels, from the
+/// `WatchEntry` of the slider, the first of two steps at the same distance. `evenly` is `true` for a slider written with
+/// `.evenly()`.
+pub fn slider_step_from_pointer<T: Copy + Into<i32>>(
+    mouse_x: i32,
+    watch: &WatchEntry,
+    values: &[T],
+    evenly: bool,
+) -> usize {
+    let permille = slider_permille_from_pointer(mouse_x, watch);
+    (calculate_step_places(values, evenly).enumerate())
+        .min_by_key(|&(_, place)| place.abs_diff(permille))
+        .map_or(0, |(index, _)| index)
+}
+
+/// The index in a list of `count` steps that a `slider_steps` at `index` moves to on the `EVENT_KEY_DOWN` of `event`, the
+/// step before or after for an arrow and the first or the last for `Home` and `End`, or `None` for a key it does not
+/// take. It reads `logical_key`, as `slider_permille_from_key` does.
+pub const fn slider_step_from_key(index: usize, count: usize, event: &KeyEvent) -> Option<usize> {
+    if count == 0
+        || (event.logical_key & key::NAMED_BIT) == 0
+        || (event.logical_key & !key::NAMED_BIT) > 0xFF
+    {
+        return None;
     }
-    ((offset * PERMILLE_MAX as u32 + width / 2) / width) as u16
+    let last = count - 1;
+    let index = if index > last { last } else { index };
+    match (event.logical_key & !key::NAMED_BIT) as u8 {
+        key::ARROW_LEFT | key::ARROW_DOWN => Some(index.saturating_sub(1)),
+        key::ARROW_RIGHT | key::ARROW_UP if index < last => Some(index + 1),
+        key::ARROW_RIGHT | key::ARROW_UP | key::END => Some(last),
+        key::HOME => Some(0),
+        _ => None,
+    }
 }
 
 /// The thousandths a `Ui::slider` at `current` moves to on the `EVENT_KEY_DOWN` of `event`, by 10 for an arrow and 100 for a page
@@ -4221,6 +4426,48 @@ const fn style_disabled_button(theme: &Theme, variant: Variant) -> Style {
 
 const fn to_icon_button(style: Style) -> Style {
     style.w(BUTTON_HEIGHT).pad(0).font_size(ICON_FONT_SIZE)
+}
+
+// The inner box of a slider starts half a thumb in, so an overlay centered on it and moved by this share lands at `place`
+const fn to_share_offset(place: u16) -> i32 {
+    place as i32 - (PERMILLE_MAX / 2) as i32
+}
+
+const fn calculate_permille(offset: u32, span: u32) -> u16 {
+    if span == 0 {
+        return 0;
+    }
+    if offset >= span {
+        return PERMILLE_MAX;
+    }
+    let [mut offset, mut span] = [offset, span];
+    // @PERF A division of 64 bits is a call into compiler-builtins on rv32im, so the math stays in 32 bits
+    if span > u32::MAX / (PERMILLE_MAX as u32 + 1) {
+        offset >>= 10;
+        span >>= 10;
+    }
+    ((offset * PERMILLE_MAX as u32 + span / 2) / span) as u16
+}
+
+fn calculate_step_places<T: Copy + Into<i32>>(
+    values: &[T],
+    evenly: bool,
+) -> impl Iterator<Item = u16> + '_ {
+    let last = values.len().saturating_sub(1) as u32;
+    let [min, max] = values
+        .iter()
+        .fold([i32::MAX, i32::MIN], |[min, max], &value| {
+            let value: i32 = value.into();
+            [min.min(value), max.max(value)]
+        });
+    let span = max.wrapping_sub(min) as u32;
+    (0..).zip(values).map(move |(index, &value)| {
+        if evenly {
+            return calculate_permille(index, last);
+        }
+        let value: i32 = value.into();
+        calculate_permille(value.wrapping_sub(min) as u32, span)
+    })
 }
 
 const fn add_permille(current: u16, step: u16) -> u16 {
@@ -4738,6 +4985,80 @@ mod tests {
             ..WatchEntry::default()
         };
         assert_eq!(slider_permille_from_pointer(2_500_000, &wide), 500);
+    }
+
+    // Catches steps placed by their index where their values set the place, or by their values under `evenly`, a pointer
+    // that picks a step other than the nearest or a far one on a tie, a key step past either end or out of a list shorter
+    // than its index, and a page key or a letter taken as a step
+    #[test]
+    fn a_slider_with_steps_places_them_by_value_or_evenly_and_moves_to_the_nearest_or_the_next() {
+        const ZOOM: [u16; 6] = [50, 75, 100, 150, 200, 300];
+        fn collect_places<T: Copy + Into<i32>, const N: usize>(
+            values: &[T; N],
+            evenly: bool,
+        ) -> [u16; N] {
+            let mut places = [u16::MAX; N];
+            for (slot, place) in places.iter_mut().zip(calculate_step_places(values, evenly)) {
+                *slot = place;
+            }
+            places
+        }
+        assert_eq!(collect_places(&ZOOM, false), [0, 100, 200, 400, 600, 1000]);
+        assert_eq!(collect_places(&ZOOM, true), [0, 200, 400, 600, 800, 1000]);
+        assert_eq!(collect_places(&[-10, 0, 30], false), [0, 250, 1000]);
+        assert_eq!(
+            collect_places(&[i32::MIN, 0, i32::MAX], false),
+            [0, 500, 1000]
+        );
+        assert_eq!(collect_places(&[7], false), [0]);
+
+        let watch = WatchEntry {
+            x: 100,
+            w: 1000,
+            ..WatchEntry::default()
+        };
+        let pick = |x: i32, evenly: bool| slider_step_from_pointer(x, &watch, &ZOOM, evenly);
+        assert_eq!(
+            [pick(0, false), pick(149, false), pick(150, false)],
+            [0, 0, 0]
+        );
+        assert_eq!(
+            [pick(151, false), pick(399, false), pick(401, false)],
+            [1, 2, 3]
+        );
+        assert_eq!(pick(2000, false), 5);
+        assert_eq!([pick(399, true), pick(1099, true)], [1, 5]);
+        assert_eq!(slider_step_from_pointer::<u16>(500, &watch, &[], true), 0);
+
+        let event = |usage: u8| KeyEvent {
+            logical_key: key::NAMED_BIT | u32::from(usage),
+            ..KeyEvent::default()
+        };
+        let step = |index: usize, usage: u8| slider_step_from_key(index, 6, &event(usage));
+        assert_eq!(
+            [step(2, key::ARROW_RIGHT), step(2, key::ARROW_UP)],
+            [Some(3), Some(3)]
+        );
+        assert_eq!(
+            [step(2, key::ARROW_LEFT), step(2, key::ARROW_DOWN)],
+            [Some(1), Some(1)]
+        );
+        assert_eq!([step(2, key::HOME), step(2, key::END)], [Some(0), Some(5)]);
+        assert_eq!(
+            [step(0, key::ARROW_LEFT), step(5, key::ARROW_RIGHT)],
+            [Some(0), Some(5)]
+        );
+        assert_eq!(step(9, key::ARROW_LEFT), Some(4));
+        assert_eq!(
+            [step(2, key::PAGE_UP), step(2, key::PAGE_DOWN)],
+            [None, None]
+        );
+        assert_eq!(slider_step_from_key(0, 0, &event(key::END)), None);
+        let letter = KeyEvent {
+            logical_key: u32::from('R'),
+            ..KeyEvent::default()
+        };
+        assert_eq!(slider_step_from_key(2, 6, &letter), None);
     }
 
     // Catches an index that loses a record written after hundreds of others, finds a record of an earlier frame, takes

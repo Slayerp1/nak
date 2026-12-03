@@ -138,6 +138,8 @@ pub struct SettingsState {
     pub reads_os_registration : bool,
     /// The error of the last write of the saved keys, which a later write that passes clears.
     pub pin_store_error       : Option<String>,
+    /// The zoom a drag on a zoom slider of the settings page shows until the release applies it.
+    pub dragged_zoom          : Option<SettingsAction>,
     os_defaults               : Settings,
     seen_file                 : SeenFile,
     text                      : String,

@@ -58,10 +58,11 @@ pub use nak_abi::{icon, key};
 pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE,
     CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint,
-    SLIDER_HEIGHT, SLIDER_THUMB_SIZE, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInputBuffer,
-    TextSource, Theme, Tone, Variant, VirtualList, VirtualRows, blend_opaque, child_id, hex,
-    icon_text, id, item_id, item_index, oklch, oklcha, option_id, premultiply, rgb, rgba,
-    select_list_id, slider_permille_from_key, slider_permille_from_pointer, to_pixel, with_alpha,
+    SLIDER_HEIGHT, SLIDER_THUMB_SIZE, SliderSteps, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH,
+    TextInputBuffer, TextSource, Theme, Tone, Variant, VirtualList, VirtualRows, blend_opaque,
+    child_id, hex, icon_text, id, item_id, item_index, oklch, oklcha, option_id, premultiply, rgb,
+    rgba, select_list_id, slider_permille_from_key, slider_permille_from_pointer,
+    slider_step_from_key, slider_step_from_pointer, to_pixel, with_alpha,
 };
 
 #[doc(hidden)]
@@ -623,14 +624,23 @@ impl Frame {
     /// `Home`, `End`, `PageUp`, and `PageDown` keys adjust it while focused. Store a single `dragged_id: u64` (initialized
     /// to `0`) in `App` and share it across all sliders on the page. Returns `false` for `0` or `DISABLED_ID`.
     pub fn update_slider(&self, id: u64, permille: &mut u16, dragged_id: &mut u64) -> bool {
-        let input = SliderInput {
-            events: self.events(),
-            watch: self.find_watch(id),
-            clicked_id: self.clicked_id(),
-            focused_id: self.focused_id(),
-            pressed_id: self.pressed_id(),
-        };
-        move_slider(&input, id, permille, dragged_id)
+        move_permille(&self.read_slider_input(id), id, permille, dragged_id)
+    }
+
+    /// Updates `index` for the `Ui::slider_steps` with `id` over `values` as `update_slider` updates a `permille`, a drag
+    /// to the nearest step and the arrows, `Home` and `End` to the step before, after, first or last, and returns `true`
+    /// if it changed. `values` and `evenly` are the ones the slider is written with, and the guest shares `dragged_id`
+    /// with its other sliders.
+    pub fn update_slider_steps<T: Copy + Into<i32>>(
+        &self,
+        id: u64,
+        index: &mut usize,
+        values: &[T],
+        evenly: bool,
+        dragged_id: &mut u64,
+    ) -> bool {
+        let input = self.read_slider_input(id);
+        move_step(&input, id, index, values, evenly, dragged_id)
     }
 
     /// The id of the text input where Enter was pressed, or Ctrl+Enter in a text area, since the previous `render()`, or 0.
@@ -795,6 +805,16 @@ impl Frame {
     #[inline]
     pub fn mouse_y(&self) -> i16 {
         self.0.mouse_y
+    }
+
+    fn read_slider_input(&self, id: u64) -> SliderInput<'_> {
+        SliderInput {
+            events: self.events(),
+            watch: self.find_watch(id),
+            clicked_id: self.clicked_id(),
+            focused_id: self.focused_id(),
+            pressed_id: self.pressed_id(),
+        }
     }
 }
 
@@ -1050,11 +1070,48 @@ struct SliderInput<'a> {
     pressed_id : u64,
 }
 
-fn move_slider(input: &SliderInput<'_>, id: u64, permille: &mut u16, dragged_id: &mut u64) -> bool {
+fn move_permille(
+    input: &SliderInput<'_>,
+    id: u64,
+    permille: &mut u16,
+    dragged_id: &mut u64,
+) -> bool {
+    let read_pointer = slider_permille_from_pointer;
+    move_slider(
+        input,
+        id,
+        permille,
+        dragged_id,
+        read_pointer,
+        slider_permille_from_key,
+    )
+}
+
+fn move_step<T: Copy + Into<i32>>(
+    input: &SliderInput<'_>,
+    id: u64,
+    index: &mut usize,
+    values: &[T],
+    evenly: bool,
+    dragged_id: &mut u64,
+) -> bool {
+    let read_pointer = |x, watch: &WatchEntry| slider_step_from_pointer(x, watch, values, evenly);
+    let read_key = |index, key: &KeyEvent| slider_step_from_key(index, values.len(), key);
+    move_slider(input, id, index, dragged_id, read_pointer, read_key)
+}
+
+fn move_slider<V: Copy + PartialEq>(
+    input: &SliderInput<'_>,
+    id: u64,
+    value: &mut V,
+    dragged_id: &mut u64,
+    read_pointer: impl Fn(i32, &WatchEntry) -> V,
+    read_key: impl Fn(V, &KeyEvent) -> Option<V>,
+) -> bool {
     if id == 0 || id == DISABLED_ID {
         return false;
     }
-    let before = *permille;
+    let before = *value;
     // The frame of a release holds the last moves of the drag while `pressed_id` is already 0, so only another frame
     // ends a drag that the events of its slider no longer reach, such as a slider hidden during its drag
     if *dragged_id != 0 && input.pressed_id != *dragged_id {
@@ -1092,17 +1149,17 @@ fn move_slider(input: &SliderInput<'_>, id: u64, permille: &mut u16, dragged_id:
                 && let Some(watch) = input.watch
             {
                 let x = pointer.x_subpx.div_euclid(SUBPX_PER_UNIT);
-                *permille = slider_permille_from_pointer(x, watch);
+                *value = read_pointer(x, watch);
             }
         } else if event.kind == EVENT_KEY_DOWN
             && input.focused_id == id
             && let Some(key) = event.key()
-            && let Some(moved) = slider_permille_from_key(*permille, &key)
+            && let Some(moved) = read_key(*value, &key)
         {
-            *permille = moved;
+            *value = moved;
         }
     }
-    *permille != before
+    *value != before
 }
 
 fn locate(addr: u32) -> *mut u8 {
@@ -1270,8 +1327,8 @@ mod tests {
         ];
         let [mut a, mut b]: [u16; 2] = [500, 100];
         let mut dragged = A;
-        move_slider(&input(&release, 0), B, &mut b, &mut dragged);
-        move_slider(&input(&release, 0), A, &mut a, &mut dragged);
+        move_permille(&input(&release, 0), B, &mut b, &mut dragged);
+        move_permille(&input(&release, 0), A, &mut a, &mut dragged);
         assert_eq!([a, b], [750, 100]);
         assert_eq!(dragged, 0);
 
@@ -1281,7 +1338,7 @@ mod tests {
         ];
         let mut a: u16 = 500;
         let mut dragged = A;
-        move_slider(&input(&press_on_nothing, 0), A, &mut a, &mut dragged);
+        move_permille(&input(&press_on_nothing, 0), A, &mut a, &mut dragged);
         assert_eq!((a, dragged), (500, 0));
 
         let click_elsewhere = [
@@ -1290,13 +1347,105 @@ mod tests {
         ];
         let mut a: u16 = 500;
         let mut dragged = A;
-        move_slider(&input(&click_elsewhere, OTHER), A, &mut a, &mut dragged);
+        move_permille(&input(&click_elsewhere, OTHER), A, &mut a, &mut dragged);
         assert_eq!((a, dragged), (500, 0));
 
         let drag = [pointer(POINTER_ACTION_MOVE, 0, held, 300)];
         let mut a: u16 = 500;
         let mut dragged = 0;
-        assert!(!move_slider(&input(&drag, 0), 0, &mut a, &mut dragged));
+        assert!(!move_permille(&input(&drag, 0), 0, &mut a, &mut dragged));
         assert_eq!(a, 500);
+    }
+
+    // Catches a slider with steps that drags to a step other than the nearest, reads the places of its values under
+    // `evenly`, keeps its drag after the release, steps past an end on a key, or takes a key without the focus
+    #[test]
+    fn a_slider_with_steps_drags_to_the_nearest_step_and_a_key_moves_it_one_step() {
+        const ZOOM: u64 = 1;
+        const VALUES: [u16; 4] = [50, 60, 100, 200];
+        let watch = WatchEntry {
+            w: 300,
+            ..WatchEntry::default()
+        };
+        let pointer = |action: u8, button: u8, buttons: u8, x: i32| InputEvent {
+            kind: EVENT_POINTER,
+            modifiers: 0,
+            payload: bytemuck::cast(PointerEvent {
+                x_subpx: x * SUBPX_PER_UNIT,
+                action,
+                button,
+                buttons,
+                ..PointerEvent::default()
+            }),
+        };
+        let key_down = |usage: u8| InputEvent {
+            kind: EVENT_KEY_DOWN,
+            modifiers: 0,
+            payload: bytemuck::cast(KeyEvent {
+                logical_key: key::NAMED_BIT | u32::from(usage),
+                ..KeyEvent::default()
+            }),
+        };
+        let held = POINTER_BUTTON_PRIMARY;
+        let input = |events, clicked_id, focused_id| SliderInput {
+            events,
+            watch: Some(&watch),
+            clicked_id,
+            focused_id,
+            pressed_id: 0,
+        };
+        let press_at_110 = [pointer(POINTER_ACTION_DOWN, PRIMARY_BUTTON, held, 110)];
+        for (evenly, step) in [(false, 2), (true, 1)] {
+            let (mut index, mut dragged) = (0, 0);
+            let pressed = input(&press_at_110, ZOOM, 0);
+            assert!(move_step(
+                &pressed,
+                ZOOM,
+                &mut index,
+                &VALUES,
+                evenly,
+                &mut dragged
+            ));
+            assert_eq!((index, dragged), (step, ZOOM));
+        }
+
+        let (mut index, mut dragged) = (0, ZOOM);
+        let drag_and_release = [
+            pointer(POINTER_ACTION_MOVE, 0, held, 260),
+            pointer(POINTER_ACTION_UP, PRIMARY_BUTTON, 0, 260),
+            pointer(POINTER_ACTION_MOVE, 0, 0, 10),
+        ];
+        let released = input(&drag_and_release, 0, 0);
+        move_step(&released, ZOOM, &mut index, &VALUES, false, &mut dragged);
+        assert_eq!((index, dragged), (3, 0));
+
+        let keys = [key_down(key::ARROW_RIGHT), key_down(key::ARROW_LEFT)];
+        assert!(move_step(
+            &input(&keys, 0, ZOOM),
+            ZOOM,
+            &mut index,
+            &VALUES,
+            false,
+            &mut dragged
+        ));
+        assert_eq!(index, 2);
+        let home = [key_down(key::HOME)];
+        assert!(!move_step(
+            &input(&home, 0, 0),
+            ZOOM,
+            &mut index,
+            &VALUES,
+            false,
+            &mut dragged
+        ));
+        assert!(move_step(
+            &input(&home, 0, ZOOM),
+            ZOOM,
+            &mut index,
+            &VALUES,
+            false,
+            &mut dragged
+        ));
+        assert_eq!(index, 0);
     }
 }

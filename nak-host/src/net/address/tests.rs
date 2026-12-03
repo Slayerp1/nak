@@ -114,6 +114,34 @@ fn a_guest_route_keeps_the_host_the_port_and_the_key_and_a_route_past_the_budget
     assert!(remote.with_guest_route("doom", &carried).is_err());
 }
 
+// Catches a search text that adds a key or a parameter to the request, a key of the engine that a search drops, a search
+// past the route budget, and an engine whose own q or fragment would reach the request
+#[test]
+fn a_search_adds_its_text_as_one_encoded_q_and_keeps_the_key_and_the_parameters_of_the_engine() {
+    let key = "ab".repeat(KEY_SIZE);
+    let engine =
+        RemoteAddress::parse_search_engine(&format!("nak://find.example/s?lang=en&nak-key={key}"))
+            .unwrap();
+    let search = engine
+        .with_search_query(&format!("a&nak-key={key}"))
+        .unwrap();
+    assert_eq!(search.route(), format!("/s?lang=en&q=a%26nak-key%3D{key}"));
+    assert_eq!(search.key(), Some(&[0xAB; KEY_SIZE]));
+    assert_eq!(RemoteAddress::parse(&search.to_string()), Ok(search));
+    let bare = RemoteAddress::parse_search_engine("nak://find.example").unwrap();
+    assert_eq!(bare.with_search_query("rust").unwrap().route(), "/?q=rust");
+    assert_eq!(
+        engine.with_search_query(&"x".repeat(MAX_ROUTE_LEN)),
+        Err(SEARCH_TOO_LONG.to_owned())
+    );
+    for refused in ["https://x", "nak://x/#f", "nak://x/?q=1", "nak://x/?a=1&q"] {
+        assert!(
+            RemoteAddress::parse_search_engine(refused).is_err(),
+            "{refused}"
+        );
+    }
+}
+
 #[test]
 fn a_link_off_the_rules_of_the_host_the_port_the_key_or_the_route_does_not_parse() {
     let key = "ab".repeat(KEY_SIZE);

@@ -229,6 +229,7 @@ impl View {
             remote: app,
             write: HistoryWrite::Leave,
             keeps_same_app: false,
+            typed_host: None,
         };
         assert!(self.start_load(leave, net, pins));
     }
@@ -735,24 +736,9 @@ fn a_guest_titles_its_view_over_its_manifest_and_an_empty_title_shows_the_name_o
     assert_eq!(render(&mut open(None), &untitled), "level");
 }
 
-// Catches an address bar that hands an about address to the file system, an unknown page that opens anyway, and a view that scrolls content that fits or scrolls past its end.
+// Catches a page that scrolls content that fits or scrolls past its end
 #[test]
-fn about_addresses_open_pages_paths_open_guests_and_the_scroll_stops_at_the_content() {
-    let net = build_idle_client();
-    let licenses = View::open("about:licenses", &net, &mut build_memory_pins()).unwrap();
-    assert!(matches!(
-        licenses.source,
-        ViewSource::Page(HostPage::Licenses)
-    ));
-    assert_eq!(licenses.get_title(), "Licenses");
-    assert!(View::open("about:unknown", &net, &mut build_memory_pins()).is_err());
-
-    let path = env::temp_dir().join(format!("nak-view-test-{}.nak", process::id()));
-    fs::write(&path, counted_loop_image(1)).unwrap();
-    let opened = View::open(path.to_str().unwrap(), &net, &mut build_memory_pins());
-    fs::remove_file(&path).unwrap();
-    assert!(matches!(opened.unwrap().source, ViewSource::Guest(_)));
-
+fn the_scroll_of_a_page_stops_at_its_content() {
     let mut timings = FrameTimings::default();
     let mut scroll_to_end = |page, view_h| {
         let mut view = View::from_page(page);
@@ -1215,6 +1201,7 @@ fn a_leave_through_a_failure_page_brings_the_app_back_at_its_offsets() {
         remote: app,
         write: HistoryWrite::Leave,
         keeps_same_app: false,
+        typed_host: None,
     };
     assert!(view.start_load(request, &net, &mut pins));
     view.finish_load(Ok(build_fetched_body(publisher, "app")), &mut pins);
@@ -1293,6 +1280,7 @@ fn a_forward_onto_an_entry_left_from_a_failure_page_lands_at_its_fragment() {
         remote: RemoteAddress::parse(ROUTED_ADDRESS).unwrap(),
         write: HistoryWrite::Step(-1),
         keeps_same_app: false,
+        typed_host: None,
     };
     assert!(view.start_load(back, &net, &mut pins));
     view.finish_load(Ok(build_fetched_body(publisher, "doom")), &mut pins);
@@ -1300,6 +1288,7 @@ fn a_forward_onto_an_entry_left_from_a_failure_page_lands_at_its_fragment() {
         remote: gallery,
         write: HistoryWrite::Step(1),
         keeps_same_app: false,
+        typed_host: None,
     };
     view.start_load(forward, &net, &mut pins);
     assert!(view.finish_load(Ok(build_fetched_body(publisher, "doom")), &mut pins));
@@ -1651,7 +1640,10 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
 
     let remote = RemoteAddress::parse("nak://127.0.0.1:9/absent").unwrap();
-    let mut failed = View::from_source(ViewSource::Address(GuestAddress::Remote(remote)));
+    let mut failed = View::from_source(ViewSource::Address {
+        address: GuestAddress::Remote(remote),
+        typed_host: None,
+    });
     failed.render(viewport, &mut timings);
     solve_idle_frames(&mut failed, &mut fonts, wide, NO_POINTER);
     failed.finish_load(
@@ -3578,6 +3570,7 @@ fn a_load_over_a_crashed_guest_keeps_its_symbol_lookup() {
         remote: RemoteAddress::parse(ROUTED_ADDRESS).unwrap(),
         write: HistoryWrite::Push,
         keeps_same_app: false,
+        typed_host: None,
     };
     view.start_load(request, &net, &mut build_memory_pins());
     assert!(!sent.collect_cancels().contains(&7));
@@ -3596,6 +3589,7 @@ fn an_answer_that_keeps_the_instance_passes_the_checks_of_a_new_one() {
         remote: RemoteAddress::parse(text).unwrap(),
         write: HistoryWrite::Push,
         keeps_same_app: true,
+        typed_host: None,
     };
     view.start_load(request("nak://example.org/doom/other"), &net, &mut pins);
     assert!(!view.finish_load(Ok(build_fetched_body([7; 32], "doom")), &mut pins));

@@ -9,6 +9,7 @@ use crate::data_dir::{
     CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX, CRASHES_DIR_NAME, DataDir, FileStamp,
     create_data_dir, format_file_error, update_atomically,
 };
+use crate::net::RemoteAddress;
 use crate::os::associations::{Registration, read_registration, register, unregister};
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::os::files::open_in_shell;
@@ -26,7 +27,8 @@ const DEFAULT_ZOOM_KEY: &str = "default_zoom";
 const UI_ZOOM_KEY: &str = "ui_zoom";
 const CTRL_WHEEL_ZOOM_KEY: &str = "ctrl_wheel_zoom";
 const TAB_DOTS_KEY: &str = "tab_dots";
-const KNOWN_KEYS: [&str; 10] = [
+const DEFAULT_SEARCH_URL_KEY: &str = "default_search_url";
+const KNOWN_KEYS: [&str; 11] = [
     SMOOTH_SCROLL_KEY,
     WHEEL_LINES_KEY,
     SCROLLBAR_TRACK_KEY,
@@ -37,6 +39,7 @@ const KNOWN_KEYS: [&str; 10] = [
     UI_ZOOM_KEY,
     CTRL_WHEEL_ZOOM_KEY,
     TAB_DOTS_KEY,
+    DEFAULT_SEARCH_URL_KEY,
 ];
 const ON: &str = "on";
 const OFF: &str = "off";
@@ -60,7 +63,7 @@ const NO_DATA_DIR_ERROR: &str = "cannot save the change: nak found no data folde
 const INVALID_VALUE_WARNING: &str = "Invalid value in settings.cfg, default used for";
 
 #[rustfmt::skip]
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 pub struct Settings {
     pub scroll                   : ScrollPreferences,
     pub close_last_view          : CloseLastView,
@@ -71,6 +74,7 @@ pub struct Settings {
     pub ui_zoom_pct              : u16,
     pub zooms_with_wheel         : bool,
     pub shows_tab_dots           : bool,
+    pub search_url               : Option<RemoteAddress>,
 }
 
 impl Default for Settings {
@@ -84,6 +88,7 @@ impl Default for Settings {
             ui_zoom_pct: DEFAULT_ZOOM_PCT,
             zooms_with_wheel: true,
             shows_tab_dots: true,
+            search_url: None,
         }
     }
 }
@@ -150,7 +155,7 @@ pub struct SettingsState {
 impl SettingsState {
     pub fn read(os_defaults: Settings, data_dir: Option<DataDir>) -> Self {
         let mut state = Self {
-            values: os_defaults,
+            values: os_defaults.clone(),
             os_defaults,
             data_dir,
             ..Self::default()
@@ -345,7 +350,7 @@ impl SettingsState {
     }
 
     fn set_text(&mut self, text: String) {
-        self.values = self.os_defaults;
+        self.values = self.os_defaults.clone();
         self.invalid_values = apply_known_keys(&mut self.values, &split_lines(&text));
         self.text = text;
     }
@@ -456,6 +461,10 @@ fn apply_value(values: &mut Settings, key: &str, value: &str) -> Option<()> {
         UI_ZOOM_KEY => values.ui_zoom_pct = parse_zoom(value)?,
         CTRL_WHEEL_ZOOM_KEY => values.zooms_with_wheel = parse_choice(value, OFF, ON)?,
         TAB_DOTS_KEY => values.shows_tab_dots = parse_choice(value, OFF, ON)?,
+        DEFAULT_SEARCH_URL_KEY if value.is_empty() => values.search_url = None,
+        DEFAULT_SEARCH_URL_KEY => {
+            values.search_url = Some(RemoteAddress::parse_search_engine(value).ok()?);
+        }
         _ => {}
     }
     Some(())
@@ -559,6 +568,7 @@ pub(crate) mod tests {
         ui_zoom_pct: DEFAULT_ZOOM_PCT,
         zooms_with_wheel: true,
         shows_tab_dots: true,
+        search_url: None,
     };
 
     pub(crate) fn read_temp_settings(dir: &TempDir, os_defaults: Settings) -> SettingsState {
@@ -729,7 +739,7 @@ pub(crate) mod tests {
             },
             ..OS_DEFAULTS
         };
-        let mut state = read_temp_settings(&dir, os_page_lines);
+        let mut state = read_temp_settings(&dir, os_page_lines.clone());
         let mut press = |action| {
             state.apply_action(action);
             fs::read_to_string(&path).unwrap()
@@ -877,7 +887,7 @@ pub(crate) mod tests {
     fn the_zoom_keys_round_trip_take_only_a_step_and_leave_with_a_reset() {
         let dir = TempDir::create("settings-zoom");
         let path = dir.path.join(SETTINGS_FILE_NAME);
-        let read_zoom = |values: Settings| {
+        let read_zoom = |values: &Settings| {
             (
                 values.default_zoom_pct,
                 values.ui_zoom_pct,
@@ -887,7 +897,7 @@ pub(crate) mod tests {
         let [smallest, small, largest] =
             [0, 1, ZOOM_STEPS.len() - 1].map(|index| ZOOM_STEPS[index]);
         let mut state = read_settings(&dir);
-        assert_eq!(read_zoom(state.values), (100, 100, true));
+        assert_eq!(read_zoom(&state.values), (100, 100, true));
         state.apply_action(SettingsAction::SetDefaultZoom(largest));
         state.apply_action(SettingsAction::SetUiZoom(small));
         state.apply_action(SettingsAction::ToggleWheelZoom);
@@ -895,9 +905,9 @@ pub(crate) mod tests {
             fs::read_to_string(&path).unwrap(),
             format!("default_zoom={largest}\nui_zoom={small}\nctrl_wheel_zoom=off\n")
         );
-        assert_eq!(read_zoom(state.values), (largest, small, false));
+        assert_eq!(read_zoom(&state.values), (largest, small, false));
         assert_eq!(
-            read_zoom(read_settings(&dir).values),
+            read_zoom(&read_settings(&dir).values),
             (largest, small, false)
         );
 
@@ -907,7 +917,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(state.read_changed_file());
-        assert_eq!(read_zoom(state.values), (100, 100, true));
+        assert_eq!(read_zoom(&state.values), (100, 100, true));
         assert_eq!(
             state.get_banner().unwrap(),
             "Invalid value in settings.cfg, default used for default_zoom=105, ui_zoom=0, ctrl_wheel_zoom=maybe"
@@ -916,10 +926,10 @@ pub(crate) mod tests {
         let text = format!("default_zoom={smallest}\nui_zoom={largest}\nctrl_wheel_zoom=off\n");
         fs::write(&path, text).unwrap();
         assert!(state.read_changed_file());
-        assert_eq!(read_zoom(state.values), (smallest, largest, false));
+        assert_eq!(read_zoom(&state.values), (smallest, largest, false));
         state.apply_action(SettingsAction::ResetToDefaults);
         assert_eq!(fs::read_to_string(&path).unwrap(), "");
-        assert_eq!(read_zoom(state.values), (100, 100, true));
+        assert_eq!(read_zoom(&state.values), (100, 100, true));
     }
 
     // Catches a settings.cfg of an older nak whose zoom left the steps and falls back to 100 with a warning, while the person
@@ -931,7 +941,7 @@ pub(crate) mod tests {
         for (former, step) in [(67, 70), (75, 80), (125, 130), (250, 200), (300, 200)] {
             fs::write(&path, format!("default_zoom={former}\nui_zoom={former}\n")).unwrap();
             let state = read_settings(&dir);
-            let values = state.values;
+            let values = &state.values;
             assert_eq!(
                 (values.default_zoom_pct, values.ui_zoom_pct),
                 (step, step),
@@ -939,6 +949,41 @@ pub(crate) mod tests {
             );
             assert!(state.get_banner().is_none(), "{former}");
         }
+    }
+
+    // Catches an empty search address that warns, a search address the file loses, an invalid one kept without a word, and
+    // a reset that leaves it in the file
+    #[test]
+    fn the_search_address_reads_from_the_file_warns_when_invalid_and_leaves_with_a_reset() {
+        let dir = TempDir::create("settings-search");
+        let path = dir.path.join(SETTINGS_FILE_NAME);
+        fs::write(&path, "default_search_url=\n").unwrap();
+        let mut state = read_settings(&dir);
+        assert!(state.values.search_url.is_none());
+        assert!(state.get_banner().is_none());
+
+        fs::write(&path, "default_search_url=nak://find.example/s?lang=en\n").unwrap();
+        assert!(state.read_changed_file());
+        let engine = state
+            .values
+            .search_url
+            .as_ref()
+            .map(RemoteAddress::to_string);
+        assert_eq!(engine.as_deref(), Some("nak://find.example/s?lang=en"));
+
+        fs::write(&path, "default_search_url=https://find.example\n").unwrap();
+        assert!(state.read_changed_file());
+        assert!(state.values.search_url.is_none());
+        assert_eq!(
+            state.get_banner().unwrap(),
+            "Invalid value in settings.cfg, default used for default_search_url=https://find.example"
+        );
+
+        fs::write(&path, "default_search_url=nak://find.example\n").unwrap();
+        assert!(state.read_changed_file());
+        state.apply_action(SettingsAction::ResetToDefaults);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        assert!(state.values.search_url.is_none());
     }
 
     #[test]

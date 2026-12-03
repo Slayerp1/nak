@@ -14,6 +14,7 @@ const DIVIDER_CENTER: u16 = 5_000;
 const THREE_COLUMN_DIVIDERS: [u16; 2] = [3_333, 6_667];
 const DIVIDER_STEP: u16 = 500;
 const MIN_PANE_PX: i32 = 160;
+const SEARCH_ENGINE_UNSET: &str = "Search engine is not set";
 // @INVARIANT The order follows the declaration of ThreeSplit, so the discriminant of a layout is its index here
 const THREE_SPLITS: [ThreeSplit; 5] = [
     ThreeSplit::LeftMain,
@@ -28,7 +29,7 @@ pub(super) struct Tab {
     pub(super) serial        : u32,
     pub(super) views         : Vec<View>,
     pub(super) active_view   : usize,
-    pub(super) open_error    : Option<String>,
+    pub(super) open_error    : Option<OpenError>,
     pub(super) address_draft : Option<TextEdit>,
     two_split                : TwoSplit,
     three_split              : ThreeSplit,
@@ -247,6 +248,27 @@ impl Tab {
 
     fn is_three_columns(&self) -> bool {
         self.views.len() == 3 && matches!(self.three_split, ThreeSplit::ThreeColumns)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum OpenError {
+    Refused(String),
+    SearchEngineUnset,
+}
+
+impl OpenError {
+    pub(super) fn text(&self) -> &str {
+        match self {
+            Self::Refused(message) => message,
+            Self::SearchEngineUnset => SEARCH_ENGINE_UNSET,
+        }
+    }
+}
+
+impl From<String> for OpenError {
+    fn from(message: String) -> Self {
+        Self::Refused(message)
     }
 }
 

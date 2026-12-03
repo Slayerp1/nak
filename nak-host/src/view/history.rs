@@ -2,8 +2,9 @@
 
 use std::mem;
 
-use crate::pages::{ABOUT_SCHEME, HostPage};
+use crate::pages::HostPage;
 use crate::scroll::SavedScroll;
+use crate::typed_address::TypedAddress;
 use crate::view::GuestAddress;
 
 pub const MAX_HISTORY: usize = 50;
@@ -12,19 +13,6 @@ pub const MAX_HISTORY: usize = 50;
 pub enum ViewAddress {
     Page(HostPage),
     Guest(GuestAddress),
-}
-
-impl ViewAddress {
-    pub fn parse(text: &str) -> Result<Self, String> {
-        let text = text.trim();
-        let is_page = text
-            .get(..ABOUT_SCHEME.len())
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case(ABOUT_SCHEME));
-        if is_page {
-            return HostPage::find(text).map(Self::Page);
-        }
-        GuestAddress::parse(text).map(Self::Guest)
-    }
 }
 
 /// One address of the history. `slug` is the app the server answered with, kept for a loaded remote guest and copied by a
@@ -39,7 +27,7 @@ pub struct HistoryEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Navigation {
-    Open(ViewAddress),
+    Open(TypedAddress),
     Follow(GuestAddress),
     Back,
     Forward,

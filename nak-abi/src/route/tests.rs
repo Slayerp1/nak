@@ -1,6 +1,7 @@
 extern crate std;
 
 use std::string::{String, ToString};
+use std::vec;
 use std::vec::Vec;
 
 use super::*;
@@ -140,4 +141,27 @@ fn a_query_splits_on_ampersands_and_its_escapes_decode_with_a_stray_percent_kept
         Some("\u{2713}%zz".as_bytes())
     );
     assert_eq!(decode_percent("longer-than-four", &mut [0; 4]), None);
+}
+
+// Catches a search text whose space reads back as a plus, or whose & = # ? + adds a parameter or cuts the query
+#[test]
+fn a_percent_encoded_text_keeps_the_unreserved_bytes_and_decodes_back_to_its_bytes() {
+    let unreserved = "ABCXYZabcxyz0189-._~";
+    let rows = [
+        ("rust lifetimes", "rust%20lifetimes"),
+        ("a&b=c#d?e+f", "a%26b%3Dc%23d%3Fe%2Bf"),
+        ("\u{3b5}\u{3bb}", "%CE%B5%CE%BB"),
+        (unreserved, unreserved),
+    ];
+    for (text, expected) in rows {
+        let mut encoded = String::new();
+        write_percent_encoded(&mut encoded, text.as_bytes()).unwrap();
+        assert_eq!(encoded, expected, "{text}");
+        let mut out = vec![0; encoded.len()];
+        assert_eq!(
+            decode_percent(&encoded, &mut out),
+            Some(text.as_bytes()),
+            "{text}"
+        );
+    }
 }

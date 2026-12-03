@@ -48,6 +48,7 @@ use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL, WheelStep};
 use crate::settings::{CloseLastView, SettingsAction, SettingsState};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
 use crate::tooltip::TipState;
+use crate::typed_address::{BarTarget, TypedAddress, make_absolute, parse_bar_text};
 use crate::view::history::{HistoryWrite, Navigation, ViewAddress};
 use crate::view::{
     BarReveal, FrameTimings, Guest, GuestAddress, LoadRequest, NO_POINTER, ROOT_ROUTE,
@@ -77,16 +78,16 @@ use nak_abi::frame::{
 use nak_ui::{Style, id, item_id, item_index};
 use shortcuts::{ShellAction, find_shortcut_action, is_letter_key};
 pub(crate) use tab::MAX_VIEWS;
-use tab::Tab;
+use tab::{OpenError, Tab};
 use ui::{
     ADDRESS_ID_NAME, ADDRESS_PREVIEW_FONT_PX, ADDRESS_PREVIEW_PADDING_X, ADDRESS_PREVIEW_PADDING_Y,
     BAR_BACK_ID_NAME, BAR_FORWARD_ID_NAME, BAR_RELOAD_ID_NAME, BarTip, BarTips, COPY_KEY, CutTip,
     DEVTOOLS, DISMISS_LOAD_ID_NAME, DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2,
     DIVIDER_Y, DIVIDERS, KEY_ID_NAME, KEY_PANEL, MENU, MENU_DEVTOOLS, NEW_TAB, NEW_VIEW,
-    OPEN_LICENSES, OPEN_SETTINGS, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, RETRY_LOAD_ID_NAME, SPLIT,
-    TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME, write_active_border,
-    write_address_preview, write_autoscroll_ring, write_cells, write_cut_tip, write_dividers,
-    write_window_bar,
+    OPEN_LICENSES, OPEN_SEARCH_SETTINGS, OPEN_SETTINGS, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME,
+    RETRY_LOAD_ID_NAME, SEARCH_ID_NAME, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME,
+    ZOOM_RESET_ID_NAME, write_active_border, write_address_preview, write_autoscroll_ring,
+    write_cells, write_cut_tip, write_dividers, write_window_bar,
 };
 use workers::RenderWorkers;
 
@@ -2394,7 +2395,10 @@ impl Shell {
                 let licenses = View::from_page(HostPage::Licenses);
                 self.open_tab(Ok(licenses), window_w, window_h);
             }
-            OPEN_SETTINGS => {
+            OPEN_SETTINGS | OPEN_SEARCH_SETTINGS => {
+                if self.get_tab().open_error == Some(OpenError::SearchEngineUnset) {
+                    self.get_tab_mut().open_error = None;
+                }
                 let settings = View::from_page(HostPage::Settings);
                 self.open_tab(Ok(settings), window_w, window_h);
             }
@@ -2443,6 +2447,12 @@ impl Shell {
                 } else if let Some(index) = self.find_view_index(RETRY_LOAD_ID_NAME, id) {
                     if let Some(request) = self.get_view_mut(index).take_load_request() {
                         self.start_view_load(index, request, window_w, window_h);
+                    }
+                } else if let Some(index) = self.find_view_index(SEARCH_ID_NAME, id) {
+                    let offer = self.get_view(index).find_search_offer().map(str::to_owned);
+                    if let Some(text) = offer {
+                        self.activate_view(index);
+                        self.open_search(index, &text, window_w, window_h);
                     }
                 } else if let Some(index) = self.find_view_index(DISMISS_LOAD_ID_NAME, id) {
                     self.get_view_mut(index).dismiss_load_banner();
@@ -2853,11 +2863,15 @@ impl Shell {
         let text = self
             .get_address_edit()
             .map(|edit| edit.get_text().to_owned());
-        let opened = match text {
-            Some(text) => View::open(&text, &self.net, &mut self.pins),
-            None => self.tabs[self.active]
-                .get_active_view()
-                .clone_fresh(&self.net, &mut self.pins),
+        let opened = match text.map(|text| self.resolve_bar_text(&text)) {
+            Some(Ok(None)) => return,
+            Some(Ok(Some(typed))) => {
+                View::open_address(&typed, &self.net, &mut self.pins).map_err(OpenError::from)
+            }
+            Some(Err(error)) => Err(error),
+            None => (self.tabs[self.active].get_active_view())
+                .clone_fresh(&self.net, &mut self.pins)
+                .map_err(OpenError::from),
         };
         match opened {
             Ok(view) if in_new_view => {
@@ -2869,9 +2883,10 @@ impl Shell {
             }
             Ok(view) => {
                 self.close_address_edit();
+                self.get_tab_mut().open_error = None;
                 self.open_tab(Ok(view), window_w, window_h);
             }
-            Err(message) => self.get_tab_mut().open_error = Some(message),
+            Err(error) => self.get_tab_mut().open_error = Some(error),
         }
     }
 
@@ -3200,9 +3215,10 @@ impl Shell {
 
     fn dismiss_on_press(&mut self, shell_clicked_id: u64) -> bool {
         let closed_popover = !self.is_press_on_popover(shell_clicked_id) && self.close_popover();
-        // @INVARIANT A press on a tab or on the new tab button leaves the typed address open, so the tab switch can keep it in
-        // its tab
-        let closed_edit = ![DISMISS_OPEN_ERROR, NEW_TAB].contains(&shell_clicked_id)
+        // @INVARIANT A press on a tab, on the new tab button or on Settings of the refusal leaves the typed address open, so
+        // the tab switch can keep it in its tab
+        let closed_edit = ![DISMISS_OPEN_ERROR, NEW_TAB, OPEN_SEARCH_SETTINGS]
+            .contains(&shell_clicked_id)
             && !self.is_active_address(shell_clicked_id)
             && self.find_tab_by_id(shell_clicked_id).is_none()
             && self.close_address_edit();
@@ -3350,7 +3366,7 @@ impl Shell {
         let view = match opened {
             Ok(view) => view,
             Err(message) => {
-                self.get_tab_mut().open_error = Some(message);
+                self.get_tab_mut().open_error = Some(message.into());
                 return;
             }
         };
@@ -3369,9 +3385,43 @@ impl Shell {
             return;
         };
         let index = self.get_tab().active_view;
-        match ViewAddress::parse(&text) {
-            Ok(address) => self.navigate(index, Navigation::Open(address), window_w, window_h),
-            Err(message) => self.get_tab_mut().open_error = Some(message),
+        match self.resolve_bar_text(&text) {
+            Ok(Some(typed)) => self.navigate(index, Navigation::Open(typed), window_w, window_h),
+            Ok(None) => {}
+            Err(error) => self.get_tab_mut().open_error = Some(error),
+        }
+    }
+
+    /// The text the bar opened with on a View of a local file opens that file at its root, so a path the command line
+    /// took and the rules of the bar refuse, a share or a name outside UTF-8, restarts its app.
+    fn resolve_bar_text(&self, text: &str) -> Result<Option<TypedAddress>, OpenError> {
+        let view = self.get_active_view();
+        if let ViewAddress::Guest(GuestAddress::File { path, .. }) = view.to_entry().address
+            && text.trim() == view.get_address().trim()
+        {
+            return Ok(Some(ViewAddress::Guest(GuestAddress::file(path)).into()));
+        }
+        Ok(match parse_bar_text(text)? {
+            None => None,
+            Some(BarTarget::Open(typed)) => Some(TypedAddress {
+                address: make_absolute(typed.address)?,
+                ..typed
+            }),
+            Some(BarTarget::Search(text)) => Some(self.build_search_address(&text)?),
+        })
+    }
+
+    fn build_search_address(&self, text: &str) -> Result<TypedAddress, OpenError> {
+        let engine =
+            (self.settings.values.search_url.as_ref()).ok_or(OpenError::SearchEngineUnset)?;
+        let remote = engine.with_search_query(text)?;
+        Ok(ViewAddress::Guest(GuestAddress::Remote(remote)).into())
+    }
+
+    fn open_search(&mut self, index: usize, text: &str, window_w: u32, window_h: u32) {
+        match self.build_search_address(text) {
+            Ok(typed) => self.navigate(index, Navigation::Open(typed), window_w, window_h),
+            Err(error) => self.get_tab_mut().open_error = Some(error),
         }
     }
 
@@ -3379,18 +3429,23 @@ impl Shell {
         self.input.pending_shell_change = true;
         let view = self.get_view(index);
         let (address, write, keeps_same_app) = match navigation {
-            Navigation::Open(address) if address == view.to_entry().address => {
-                return self.reload_view(index, window_w, window_h);
+            Navigation::Open(typed) if typed.address == view.to_entry().address => {
+                if !matches!(typed.address, ViewAddress::Guest(GuestAddress::Remote(_))) {
+                    return self.reload_view(index, window_w, window_h);
+                }
+                (typed, HistoryWrite::Replace, false)
             }
-            Navigation::Open(ViewAddress::Guest(GuestAddress::Remote(remote)))
-                if (view.find_running_guest().and_then(Guest::remote))
-                    .is_some_and(|running| running.is_same_document(&remote)) =>
+            Navigation::Open(TypedAddress {
+                address: ViewAddress::Guest(GuestAddress::Remote(remote)),
+                ..
+            }) if (view.find_running_guest().and_then(Guest::remote))
+                .is_some_and(|running| running.is_same_document(&remote)) =>
             {
                 self.get_tab_mut().open_error = None;
                 let address = GuestAddress::Remote(remote);
                 return self.change_view_route(index, address, HistoryWrite::Push);
             }
-            Navigation::Open(address) => (address, HistoryWrite::Push, false),
+            Navigation::Open(typed) => (typed, HistoryWrite::Push, false),
             Navigation::Follow(address) => {
                 return self.follow_link(index, address, window_w, window_h);
             }
@@ -3410,14 +3465,14 @@ impl Shell {
                     self.change_view_route(index, address, HistoryWrite::Step(step));
                     return;
                 }
-                (entry.address, HistoryWrite::Step(step), false)
+                (entry.address.into(), HistoryWrite::Step(step), false)
             }
             Navigation::Leave => {
                 let address = (view.history().peek_leave())
                     .map_or(ViewAddress::Page(HostPage::Home), |entry| {
                         entry.address.clone()
                     });
-                (address, HistoryWrite::Leave, false)
+                (address.into(), HistoryWrite::Leave, false)
             }
             Navigation::ReplaceKeyless => {
                 let Some((remote, _)) = view.find_pin_failure() else {
@@ -3425,7 +3480,7 @@ impl Shell {
                 };
                 let remote = remote.clone_without_key();
                 (
-                    ViewAddress::Guest(GuestAddress::Remote(remote)),
+                    ViewAddress::Guest(GuestAddress::Remote(remote)).into(),
                     HistoryWrite::Replace,
                     false,
                 )
@@ -3436,7 +3491,7 @@ impl Shell {
 
     fn follow_link(&mut self, index: usize, address: GuestAddress, window_w: u32, window_h: u32) {
         let Some(guest) = self.get_view(index).find_running_guest() else {
-            let address = ViewAddress::Guest(address);
+            let address = ViewAddress::Guest(address).into();
             return self.load_address(index, address, HistoryWrite::Push, true, window_w, window_h);
         };
         let write = match (guest.address(), &address) {
@@ -3454,7 +3509,7 @@ impl Shell {
             _ => None,
         };
         let Some(write) = write else {
-            let address = ViewAddress::Guest(address);
+            let address = ViewAddress::Guest(address).into();
             return self.load_address(index, address, HistoryWrite::Push, true, window_w, window_h);
         };
         self.change_view_route(index, address, write);
@@ -3576,7 +3631,7 @@ impl Shell {
     }
 
     fn open_background_tab(&mut self, address: GuestAddress) {
-        let address = ViewAddress::Guest(address);
+        let address = ViewAddress::Guest(address).into();
         match View::open_address(&address, &self.net, &mut self.pins) {
             Ok(view) => {
                 self.tabs
@@ -3584,7 +3639,7 @@ impl Shell {
                 self.next_serial += 1;
                 self.sync_visibility();
             }
-            Err(message) => self.get_tab_mut().open_error = Some(message),
+            Err(message) => self.get_tab_mut().open_error = Some(message.into()),
         }
     }
 
@@ -3610,25 +3665,30 @@ impl Shell {
     fn load_address(
         &mut self,
         index: usize,
-        address: ViewAddress,
+        address: TypedAddress,
         write: HistoryWrite,
         keeps_same_app: bool,
         window_w: u32,
         window_h: u32,
     ) {
+        let TypedAddress {
+            address,
+            typed_host,
+        } = address;
         let opened = match (address, write) {
             (ViewAddress::Guest(GuestAddress::Remote(remote)), _) => {
                 let request = LoadRequest {
                     remote,
                     write,
                     keeps_same_app,
+                    typed_host,
                 };
                 return self.start_view_load(index, request, window_w, window_h);
             }
             (ViewAddress::Guest(GuestAddress::File { path, route }), HistoryWrite::Step(_)) => {
                 Ok(View::open_file_or_failure(&path, &route))
             }
-            (address, _) => View::open_address(&address, &self.net, &mut self.pins),
+            (address, _) => View::open_address(&address.into(), &self.net, &mut self.pins),
         };
         self.load_into_view(index, opened, write, window_w, window_h);
     }
@@ -3659,7 +3719,7 @@ impl Shell {
     ) {
         let view = match opened {
             Ok(view) => view,
-            Err(message) => return self.get_tab_mut().open_error = Some(message),
+            Err(message) => return self.get_tab_mut().open_error = Some(message.into()),
         };
         self.release_replaced_view(index);
         self.close_address_edit();
@@ -3709,7 +3769,7 @@ impl Shell {
                 if let LoadError::PinStore(PinStoreError::Damaged(_)) = error {
                     match self.pins.set_damaged_file_aside() {
                         Ok(()) => self.reload_view(index, window_w, window_h),
-                        Err(message) => self.get_tab_mut().open_error = Some(message),
+                        Err(message) => self.get_tab_mut().open_error = Some(message.into()),
                     }
                 }
             }
@@ -3734,7 +3794,7 @@ impl Shell {
 
     fn apply_scales(&mut self) -> bool {
         let display = self.display_scale_permille;
-        let values = self.settings.values;
+        let values = &self.settings.values;
         let mut has_changed = false;
         for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
             let to = calculate_view_scale(view, display, values.default_zoom_pct);

@@ -25,9 +25,7 @@ use crate::layout::{
     LayoutSolveResult, LayoutSolver, ScrollContainer, TargetSolve, TextSelection, TipTrigger,
     capture_hidden_output,
 };
-use crate::net::{
-    FetchedBody, LoadError, LoadTimings, NetClient, RemoteAddress, RemoteLoad, is_nak_address,
-};
+use crate::net::{FetchedBody, LoadError, LoadTimings, NetClient, RemoteAddress, RemoteLoad};
 use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{HostPage, build_pin_failure_page, build_status_page};
 use crate::pins::{KeyStatus, PinStore, read_genesis_key};
@@ -42,6 +40,7 @@ use crate::settings::SettingsState;
 use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};
 use crate::text_edit::{TextEdit, TextUnit};
 use crate::tooltip::TipState;
+use crate::typed_address::TypedAddress;
 use history::{History, HistoryEntry, HistoryWrite, ViewAddress};
 use image_decodes::{DecodeRequest, ImageDecodes};
 use nak_abi::frame::{
@@ -213,6 +212,7 @@ pub struct LoadRequest {
     pub remote: RemoteAddress,
     pub write: HistoryWrite,
     pub keeps_same_app: bool,
+    pub typed_host: Option<String>,
 }
 
 pub struct LoadBanner {
@@ -303,20 +303,22 @@ impl View {
         Self::from_source(ViewSource::Page(page))
     }
 
-    pub fn open(text: &str, net: &NetClient, pins: &mut PinStore) -> Result<Self, String> {
-        Self::open_address(&ViewAddress::parse(text)?, net, pins)
-    }
-
     pub fn open_address(
-        address: &ViewAddress,
+        typed: &TypedAddress,
         net: &NetClient,
         pins: &mut PinStore,
     ) -> Result<Self, String> {
-        match address {
+        match &typed.address {
             ViewAddress::Page(page) => Ok(Self::from_page(*page)),
             ViewAddress::Guest(GuestAddress::File { path, route }) => Self::open_file(path, route),
             ViewAddress::Guest(GuestAddress::Remote(remote)) => {
-                Ok(Self::open_remote(remote.clone(), net, pins))
+                let typed_host = typed.typed_host.clone();
+                Ok(Self::open_typed_remote(
+                    remote.clone(),
+                    typed_host,
+                    net,
+                    pins,
+                ))
             }
         }
     }
@@ -337,26 +339,25 @@ impl View {
     }
 
     pub fn open_remote(remote: RemoteAddress, net: &NetClient, pins: &mut PinStore) -> Self {
-        match send_load(&remote, net, pins) {
-            Ok(ticket) => {
-                let mut view = Self::from_source(ViewSource::Address(GuestAddress::Remote(remote)));
-                view.state = ViewState::Loading {
-                    ticket,
-                    previous_pubkey: None,
-                };
-                view
-            }
-            Err(error) => Self::from_failed_load(GuestAddress::Remote(remote), error),
-        }
+        Self::open_typed_remote(remote, None, net, pins)
     }
 
     pub fn clone_fresh(&self, net: &NetClient, pins: &mut PinStore) -> Result<Self, String> {
-        let address = match &self.source {
+        let (address, typed_host) = match &self.source {
             ViewSource::Page(page) => return Ok(Self::from_page(*page)),
-            ViewSource::Address(address) | ViewSource::Guest(Guest { address, .. }) => address,
+            ViewSource::Address {
+                address,
+                typed_host,
+            } => (address, typed_host.clone()),
+            ViewSource::Guest(Guest { address, .. }) => (address, None),
         };
         match address {
-            GuestAddress::Remote(remote) => Ok(Self::open_remote(remote.clone(), net, pins)),
+            GuestAddress::Remote(remote) => Ok(Self::open_typed_remote(
+                remote.clone(),
+                typed_host,
+                net,
+                pins,
+            )),
             GuestAddress::File { path, .. } => Self::open_file(path, ROOT_ROUTE),
         }
     }
@@ -371,8 +372,14 @@ impl View {
                 ..
             }) => Cow::Borrowed(title),
             ViewSource::Guest(guest) => guest.format_fallback_title(),
-            ViewSource::Address(GuestAddress::Remote(remote)) => remote.format_title(),
-            ViewSource::Address(GuestAddress::File { path, .. }) => strip_image_extension(
+            ViewSource::Address {
+                address: GuestAddress::Remote(remote),
+                ..
+            } => remote.format_title(),
+            ViewSource::Address {
+                address: GuestAddress::File { path, .. },
+                ..
+            } => strip_image_extension(
                 path.file_name()
                     .map_or(Cow::Borrowed(""), |name| name.to_string_lossy()),
             ),
@@ -383,7 +390,7 @@ impl View {
     pub fn get_address(&self) -> Cow<'_, str> {
         match &self.source {
             ViewSource::Guest(guest) => guest.address.format(),
-            ViewSource::Address(address) => address.format(),
+            ViewSource::Address { address, .. } => address.format(),
             ViewSource::Page(page) => Cow::Borrowed(page.get_address()),
         }
     }
@@ -391,7 +398,7 @@ impl View {
     pub fn get_guest(&self) -> Option<&Guest> {
         match &self.source {
             ViewSource::Guest(guest) => Some(guest),
-            ViewSource::Address(_) | ViewSource::Page(_) => None,
+            ViewSource::Address { .. } | ViewSource::Page(_) => None,
         }
     }
 
@@ -410,7 +417,10 @@ impl View {
     pub fn find_pin_failure(&self) -> Option<(&RemoteAddress, &LoadError)> {
         match (&self.source, &self.state) {
             (
-                ViewSource::Address(GuestAddress::Remote(remote)),
+                ViewSource::Address {
+                    address: GuestAddress::Remote(remote),
+                    ..
+                },
                 ViewState::Failed(ViewError::Load(error)),
             ) if error.is_pin_failure() => Some((remote, error)),
             _ => None,
@@ -519,6 +529,25 @@ impl View {
 
     pub fn load_banner(&self) -> Option<&LoadBanner> {
         self.load_banner.as_ref()
+    }
+
+    /// The banner of a load comes first, and a failure page of that address second.
+    pub fn find_search_offer(&self) -> Option<&str> {
+        if let Some(banner) = &self.load_banner {
+            let has_failed_lookup = matches!(banner.error, LoadError::Resolve(_));
+            return banner
+                .request
+                .typed_host
+                .as_deref()
+                .filter(|_| has_failed_lookup);
+        }
+        match (&self.source, &self.state) {
+            (
+                ViewSource::Address { typed_host, .. },
+                ViewState::Failed(ViewError::Load(LoadError::Resolve(_))),
+            ) => typed_host.as_deref(),
+            _ => None,
+        }
     }
 
     pub fn dismiss_load_banner(&mut self) {
@@ -667,7 +696,7 @@ impl View {
                 ..
             }) => self.is_running() && !instance.has_rendered(),
             ViewSource::Guest(_) => false,
-            ViewSource::Page(_) | ViewSource::Address(_) => self.solver.elements().is_empty(),
+            ViewSource::Page(_) | ViewSource::Address { .. } => self.solver.elements().is_empty(),
         }
     }
 
@@ -1130,7 +1159,7 @@ impl View {
                 record_host_frame(timings, started);
                 return None;
             }
-            ViewSource::Address(address) => {
+            ViewSource::Address { address, .. } => {
                 self.has_unsolved_frame = true;
                 self.solve_cache.forget();
                 let mut ui = self.solver.begin_host_frame(context.hover_ids[0]);
@@ -1864,10 +1893,13 @@ impl View {
     }
 
     pub fn reload(&mut self, net: &NetClient, pins: &mut PinStore) -> bool {
-        let address = match &self.source {
+        let (address, typed_host) = match &self.source {
             ViewSource::Page(_) => return false,
-            ViewSource::Address(address) => address.clone(),
-            ViewSource::Guest(guest) => guest.address.clone(),
+            ViewSource::Address {
+                address,
+                typed_host,
+            } => (address.clone(), typed_host.clone()),
+            ViewSource::Guest(guest) => (guest.address.clone(), None),
         };
         match address {
             GuestAddress::Remote(remote) => {
@@ -1875,6 +1907,7 @@ impl View {
                     remote,
                     write: HistoryWrite::Replace,
                     keeps_same_app: false,
+                    typed_host,
                 };
                 self.start_load(request, net, pins)
             }
@@ -1895,8 +1928,9 @@ impl View {
         self.cancel_load_tickets(net);
         self.pending_load = None;
         self.load_banner = None;
-        if matches!(self.source, ViewSource::Address(_)) {
-            self.replace(Self::open_remote(request.remote, net, pins), request.write);
+        if matches!(self.source, ViewSource::Address { .. }) {
+            let opened = Self::open_typed_remote(request.remote, request.typed_host, net, pins);
+            self.replace(opened, request.write);
             return true;
         }
         match send_load(&request.remote, net, pins) {
@@ -1938,7 +1972,11 @@ impl View {
         if let Some(pending) = self.pending_load.take() {
             return self.finish_pending_load(pending, outcome, pins);
         }
-        let ViewSource::Address(GuestAddress::Remote(remote)) = &self.source else {
+        let ViewSource::Address {
+            address: GuestAddress::Remote(remote),
+            ..
+        } = &self.source
+        else {
             return false;
         };
         let remote = remote.clone();
@@ -2009,7 +2047,7 @@ impl View {
     /// Keeps the reset of a new path that waits for its frame. A failure or loading page keeps its offsets for the View its
     /// load answers with.
     pub fn clear_scroll_target(&mut self) {
-        if matches!(self.source, ViewSource::Address(_)) {
+        if matches!(self.source, ViewSource::Address { .. }) {
             return;
         }
         self.input.scrolls.clear_target();
@@ -2036,7 +2074,7 @@ impl View {
         let carried = match (write, &old.source, old.pending_scroll) {
             (
                 HistoryWrite::Replace,
-                ViewSource::Address(_),
+                ViewSource::Address { .. },
                 Some(PendingScroll {
                     target: Some(ScrollTarget::Offsets(saved)),
                     ..
@@ -2120,10 +2158,10 @@ impl View {
 
     pub fn format_load_status(&self) -> Option<Cow<'static, str>> {
         match (&self.source, &self.state) {
-            (ViewSource::Address(_), ViewState::Loading { .. }) => {
+            (ViewSource::Address { .. }, ViewState::Loading { .. }) => {
                 Some(Cow::Borrowed(LOADING_STATUS))
             }
-            (ViewSource::Address(_), ViewState::Failed(ViewError::Load(error))) => {
+            (ViewSource::Address { .. }, ViewState::Failed(ViewError::Load(error))) => {
                 Some(Cow::Owned(error.to_string()))
             }
             _ => None,
@@ -2224,8 +2262,33 @@ impl View {
         Ok(view)
     }
 
+    fn open_typed_remote(
+        remote: RemoteAddress,
+        typed_host: Option<String>,
+        net: &NetClient,
+        pins: &mut PinStore,
+    ) -> Self {
+        match send_load(&remote, net, pins) {
+            Ok(ticket) => {
+                let mut view = Self::from_source(ViewSource::Address {
+                    address: GuestAddress::Remote(remote),
+                    typed_host,
+                });
+                view.state = ViewState::Loading {
+                    ticket,
+                    previous_pubkey: None,
+                };
+                view
+            }
+            Err(error) => Self::from_failed_load(GuestAddress::Remote(remote), error),
+        }
+    }
+
     fn from_failed_load(address: GuestAddress, error: LoadError) -> Self {
-        let mut view = Self::from_source(ViewSource::Address(address));
+        let mut view = Self::from_source(ViewSource::Address {
+            address,
+            typed_host: None,
+        });
         view.state = ViewState::Failed(ViewError::Load(error));
         view
     }
@@ -2393,7 +2456,7 @@ impl View {
     // fast Back and Forward keeps the offsets of the entry. While a reset waits, the offsets on screen belong to the page
     // before, and a failure or loading page shows none, so only the waiting offsets count
     fn collect_saved_scroll(&self) -> Option<SavedScroll> {
-        let is_address = matches!(self.source, ViewSource::Address(_));
+        let is_address = matches!(self.source, ViewSource::Address { .. });
         let pending = self.pending_scroll.as_ref();
         if is_address || pending.is_some_and(|pending| pending.resets) {
             return match pending.and_then(|pending| pending.target.as_ref()) {
@@ -2662,17 +2725,6 @@ pub enum GuestAddress {
 }
 
 impl GuestAddress {
-    pub fn parse(text: &str) -> Result<Self, String> {
-        if is_nak_address(text) {
-            return RemoteAddress::parse(text).map(Self::Remote);
-        }
-        let mut path = text.to_owned();
-        if !path.ends_with(NAK_FILE_SUFFIX) {
-            path.push_str(NAK_FILE_SUFFIX);
-        }
-        Ok(Self::file(PathBuf::from(path)))
-    }
-
     pub fn file(path: PathBuf) -> Self {
         Self::File {
             path,
@@ -3030,7 +3082,10 @@ struct PendingScroll {
 enum ViewSource {
     Guest(Guest),
     /// An address whose guest is loading or did not open.
-    Address(GuestAddress),
+    Address {
+        address: GuestAddress,
+        typed_host: Option<String>,
+    },
     Page(HostPage),
 }
 
@@ -3038,7 +3093,7 @@ impl ViewSource {
     fn to_entry(&self) -> HistoryEntry {
         let (address, slug) = match self {
             Self::Page(page) => (ViewAddress::Page(*page), None),
-            Self::Address(address) => (ViewAddress::Guest(address.clone()), None),
+            Self::Address { address, .. } => (ViewAddress::Guest(address.clone()), None),
             Self::Guest(guest) => (
                 ViewAddress::Guest(guest.address.clone()),
                 (guest.remote_load.as_ref()).map(|load| load.slug.clone()),

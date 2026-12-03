@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::mem;
 
 use nak_abi::delegation::validate_dns_name;
-use nak_abi::route::decode_percent;
+use nak_abi::route::{decode_percent, write_percent_encoded};
 use nak_abi::wire::MAX_ROUTE_LEN;
 
 use crate::net::parse_authority;
@@ -23,7 +23,6 @@ const RECIPIENT_FIELDS: [&str; 2] = ["cc", "bcc"];
 const ESCAPED_WEB_BYTES: &[u8] = b"\"'\\<>`{}|^";
 const FORBIDDEN_LOCAL_BYTES: &[u8] = b"\"\\<>,@";
 const KEPT_LOCAL_BYTES: &[u8] = b"._+-";
-const KEPT_MAIL_TEXT_BYTES: &[u8] = b"-._~";
 
 /// The address that a target of the web or of mail opens in the handler of the system, rebuilt from its parts with every
 /// byte outside the printable ASCII written as `%XX`, or the reason the target is refused.
@@ -159,10 +158,7 @@ fn write_mail_text(out: &mut String, value: &str) -> Result<(), String> {
     if decoded.contains('\0') {
         return Err("holds a subject or a body with a NUL character".to_owned());
     }
-    for &byte in decoded.as_bytes() {
-        let is_kept = byte.is_ascii_alphanumeric() || KEPT_MAIL_TEXT_BYTES.contains(&byte);
-        write_byte(out, byte, is_kept);
-    }
+    write_percent_encoded(out, decoded.as_bytes()).expect("writing to a String");
     Ok(())
 }
 

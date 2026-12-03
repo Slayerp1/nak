@@ -7,6 +7,7 @@ use crate::nak_file::is_forbidden_metadata_char;
 use crate::wire::MAX_ROUTE_LEN;
 
 const NAK_SCHEME: &str = "nak:";
+const UNRESERVED_MARKS: &[u8] = b"-._~";
 
 /// The path, the query and the fragment of a route, as `split_route` finds them.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -189,6 +190,19 @@ pub fn decode_percent<'a>(raw: &str, out: &'a mut [u8]) -> Option<&'a [u8]> {
         written += 1;
     }
     Some(&out[..written])
+}
+
+/// Writes `bytes` with `A-Za-z0-9` and `-._~` kept and every other byte as `%XX` in uppercase, the unreserved set of
+/// RFC 3986. A space becomes `%20`, since `decode_percent` keeps a `+` as it is.
+pub fn write_percent_encoded(out: &mut impl fmt::Write, bytes: &[u8]) -> fmt::Result {
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() || UNRESERVED_MARKS.contains(&byte) {
+            out.write_char(char::from(byte))?;
+        } else {
+            write!(out, "%{byte:02X}")?;
+        }
+    }
+    Ok(())
 }
 
 fn is_dot_segment(segment: &str) -> bool {

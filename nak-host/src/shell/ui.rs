@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use super::shortcuts::{ShellAction, find_shortcut_label};
-use super::tab::{MAX_VIEWS, Tab};
+use super::tab::{MAX_VIEWS, OpenError, Tab};
 use super::{AddressPreview, BAR_HEIGHT, BODY_PADDING, ShellPopover, is_bar_always_shown};
 use crate::glyphs::TextMetrics;
 use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
@@ -29,6 +29,7 @@ pub(super) const BAR_BACK_ID_NAME: &str = "bar_back";
 pub(super) const BAR_FORWARD_ID_NAME: &str = "bar_forward";
 pub(super) const BAR_RELOAD_ID_NAME: &str = "bar_reload";
 pub(super) const RETRY_LOAD_ID_NAME: &str = "retry_load";
+pub(super) const SEARCH_ID_NAME: &str = "search";
 pub(super) const DISMISS_LOAD_ID_NAME: &str = "dismiss_load";
 pub(super) const VIEW_CLOSE_ID_NAME: &str = "view_close";
 pub(super) const RESUME_ID_NAME: &str = "resume";
@@ -39,6 +40,7 @@ pub(super) const KEY_PANEL: u64 = id("key_panel");
 pub(super) const MENU: u64 = id("menu");
 pub(super) const OPEN_LICENSES: u64 = id("open_licenses");
 pub(super) const OPEN_SETTINGS: u64 = id("open_settings");
+pub(super) const OPEN_SEARCH_SETTINGS: u64 = id("open_search_settings");
 pub(super) const MENU_DEVTOOLS: u64 = id("menu_devtools");
 pub(super) const NEW_TAB: u64 = id("new_tab");
 pub(super) const NEW_VIEW: u64 = id("new_view");
@@ -80,6 +82,8 @@ const AUTOSCROLL_DOT_PX: u16 = 4;
 const CUT_TIP_PADDING_X: u16 = 6;
 const CUT_TIP_PADDING_Y: u16 = 4;
 const CUT_TIP_RADIUS: u16 = 6;
+// A host of 253 bytes would push the other buttons of a banner out of a narrow pane
+const SEARCH_BUTTON_MAX_WIDTH: u16 = 320;
 const CAPTURE_HINT: &str = "Hold Esc to release the mouse";
 const LOADING_MARK: &str = "Loading";
 const TAB_TITLE_SEPARATOR: &str = " | ";
@@ -581,11 +585,9 @@ fn write_cell(
 ) {
     let view = &tab.views[index];
     let banner = view.get_banner();
-    let open_error = tab
-        .open_error
-        .as_deref()
-        .filter(|_| index == tab.active_view);
+    let open_error = tab.open_error.as_ref().filter(|_| index == tab.active_view);
     let load_banner = view.load_banner();
+    let search_offer = view.find_search_offer();
     let has_banners = open_error.is_some() || banner.is_some() || load_banner.is_some();
     let shows_bar = is_bar_always_shown(view, always_shows_address_bar)
         || edited.is_some()
@@ -609,8 +611,11 @@ fn write_cell(
         }
         let banners = Style::new().expand_w().pad(BODY_PADDING).gap(BANNER_GAP);
         ui.container(banners, |ui| {
-            if let Some(text) = open_error {
-                ui.banner(Tone::Danger, text, |ui| {
+            if let Some(error) = open_error {
+                ui.banner(Tone::Danger, error.text(), |ui| {
+                    if *error == OpenError::SearchEngineUnset {
+                        ui.button(OPEN_SEARCH_SETTINGS, "Settings", Variant::Secondary);
+                    }
                     ui.icon_button(DISMISS_OPEN_ERROR, icon::CLOSE, Variant::Ghost);
                 });
             }
@@ -623,6 +628,9 @@ fn write_cell(
                 ui.banner(Tone::Danger, text.as_str(), |ui| {
                     let retry = item_id(RETRY_LOAD_ID_NAME, index as u32);
                     ui.button(retry, "Retry", Variant::Secondary);
+                    if let Some(text) = search_offer {
+                        write_search_button(ui, index, text);
+                    }
                     let dismiss = item_id(DISMISS_LOAD_ID_NAME, index as u32);
                     ui.button(dismiss, "Dismiss", Variant::Secondary);
                 });
@@ -631,6 +639,9 @@ fn write_cell(
                 ui.banner(banner.tone, &banner.text, |ui| {
                     let reload = item_id(RELOAD_VIEW_ID_NAME, index as u32);
                     ui.button(reload, "Reload", Variant::Secondary);
+                    if let Some(text) = search_offer.filter(|_| load_banner.is_none()) {
+                        write_search_button(ui, index, text);
+                    }
                     if banner.tone == Tone::Warning {
                         let resume = item_id(RESUME_ID_NAME, index as u32);
                         ui.button(resume, "Resume", Variant::Secondary);
@@ -639,6 +650,14 @@ fn write_cell(
             }
         });
     });
+}
+
+fn write_search_button(ui: &mut Ui<&mut LayoutSolver>, index: usize, text: &str) {
+    let search = item_id(SEARCH_ID_NAME, index as u32);
+    let style = (ui.style_button(search, Variant::Secondary))
+        .max_w(SEARCH_BUTTON_MAX_WIDTH)
+        .ellipsis();
+    ui.text(style, format_args!("Search \"{text}\""));
 }
 
 fn write_view_bar(

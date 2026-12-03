@@ -23,6 +23,7 @@ pub mod shell;
 pub mod symbols;
 pub mod text_edit;
 pub mod tooltip;
+pub mod typed_address;
 pub mod view;
 pub mod window;
 
@@ -57,6 +58,8 @@ use crate::scale::{MAX_SCALE_PERMILLE, MIN_SCALE_PERMILLE};
 use crate::screenshot::{DEFAULT_PAGE_SIZE, PageSize, wait_for_load, write_screenshot};
 use crate::settings::{Settings, SettingsState};
 use crate::shell::Shell;
+use crate::typed_address::{make_absolute, parse_command_line_address};
+use crate::view::history::ViewAddress;
 use crate::view::{GuestAddress, ROOT_ROUTE, View};
 use crate::window::{App, VulkanStartup};
 
@@ -147,21 +150,19 @@ fn run(
     if options.uses_interpreter {
         sandbox::request_interpreter();
     }
-    let address = options
-        .address
-        .take()
-        .map(|arg| match arg.to_str() {
-            Some(text) => GuestAddress::parse(text),
-            None => Ok(GuestAddress::file(PathBuf::from(arg))),
-        })
+    let address = (options.address.take())
+        .map(|arg| parse_command_line_address(&arg).and_then(make_absolute))
         .transpose()?;
     if let Some(png_path) = &options.screenshot {
         return run_screenshot(&options, address, png_path, has_display_filter, timer);
     }
     let (mut shell, resolved_dir) = match address {
         None => (Shell::new(View::from_page(HostPage::Home)), None),
-        Some(GuestAddress::File { path, .. }) => (Shell::new(open_guest(&path, &mut timer)?), None),
-        Some(GuestAddress::Remote(remote)) => {
+        Some(ViewAddress::Page(page)) => (Shell::new(View::from_page(page)), None),
+        Some(ViewAddress::Guest(GuestAddress::File { path, .. })) => {
+            (Shell::new(open_guest(&path, &mut timer)?), None)
+        }
+        Some(ViewAddress::Guest(GuestAddress::Remote(remote))) => {
             let data_dir = resolve_data_dir(options.data_dir.as_deref());
             (
                 Shell::open_remote(remote, data_dir.as_ref()),
@@ -222,7 +223,7 @@ fn run(
 
 fn run_screenshot(
     options: &Options,
-    address: Option<GuestAddress>,
+    address: Option<ViewAddress>,
     png_path: &Path,
     has_display_filter: bool,
     mut timer: StartupTimer,
@@ -234,14 +235,20 @@ fn run_screenshot(
     let mut pins = PinStore::new(dir, WakeProxy::default());
     let mut view = match address {
         None => View::from_page(HostPage::Home),
-        Some(GuestAddress::File { path, .. }) => open_guest(&path, &mut timer)?,
-        Some(GuestAddress::Remote(remote)) => View::open_remote(remote, &net, &mut pins),
+        Some(ViewAddress::Page(page)) => View::from_page(page),
+        Some(ViewAddress::Guest(GuestAddress::File { path, .. })) => open_guest(&path, &mut timer)?,
+        Some(ViewAddress::Guest(GuestAddress::Remote(remote))) => {
+            View::open_remote(remote, &net, &mut pins)
+        }
     };
     let validation = cfg!(debug_assertions);
     let name_of_gpu = options.name_of_gpu.as_deref();
     let mut base = create_vulkan_base(validation, name_of_gpu, has_display_filter, &mut timer)
         .map_err(|error| error.to_string())?;
-    let settings = read_settings(data_dir);
+    let mut settings = read_settings(data_dir);
+    if view.is_settings_page() {
+        settings.scan_crash_reports();
+    }
     wait_for_load(&mut view, &loads, &mut pins);
     let size = options.page_size.unwrap_or(DEFAULT_PAGE_SIZE);
     let scale_permille = options.scale_permille.unwrap_or(DEFAULT_SCALE_PERMILLE);

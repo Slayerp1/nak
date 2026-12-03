@@ -1,13 +1,15 @@
 extern crate std;
 
-use std::string::ToString;
+use std::string::{String, ToString};
 use std::vec;
 
 use crate::nak_file::{
     MAX_DESCRIPTION_SIZE, MAX_IMAGE_SIZE, MAX_TITLE_SIZE, NakHeader, SectionLayout,
     is_forbidden_metadata_char, parse_nak_envelope, parse_trailing_tlv, strip_sym_tag,
 };
-use crate::route::{decode_percent, split_query_params, split_route};
+use crate::route::{
+    RouteError, RouteParts, decode_percent, split_query_params, split_route, write_percent_encoded,
+};
 use crate::wire::{
     Flight1RequestHeader, Flight1ResponseHeader, MAX_CATALOG_PEER_URL_LEN,
     MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MAX_ROUTE_LEN, MAX_SLUG_LEN,
@@ -110,6 +112,16 @@ pub fn check_meta_and_query(data: &[u8]) {
         }
         return;
     }
+    let mut encoded = String::new();
+    write_percent_encoded(&mut encoded, rest).expect("writing to a String");
+    let mut out = vec![0; encoded.len()];
+    assert_eq!(decode_percent(&encoded, &mut out), Some(rest));
+    let search = RouteParts {
+        path: "/",
+        query: Some(&encoded),
+        fragment: None,
+    };
+    assert!(matches!(search.check(), Ok(()) | Err(RouteError::TooLong)));
     let Ok(text) = core::str::from_utf8(rest) else {
         return;
     };

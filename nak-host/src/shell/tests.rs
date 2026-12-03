@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
@@ -836,8 +836,8 @@ fn a_second_back_while_a_back_loads_steps_past_its_target() {
     let view = shell.get_view(0);
     assert!(view.is_home_page() && !view.has_pending_load());
     assert_eq!(view.history().peek(2).map(|entry| entry.address.clone()), {
-        let other = GuestAddress::parse("nak://example.org/other").unwrap();
-        Some(ViewAddress::Guest(other))
+        let other = RemoteAddress::parse("nak://example.org/other").unwrap();
+        Some(ViewAddress::Guest(GuestAddress::Remote(other)))
     });
 }
 
@@ -1064,7 +1064,9 @@ fn a_plain_failure_keeps_the_page_with_a_banner_and_a_pin_failure_replaces_it_un
     let (mut shell, loads) = open_answered_shell();
     shell.render_opening_frame(1280, 800);
     let second = shell.add_view(1280, 800).expect("a second pane");
-    let address = ViewAddress::parse(PUBLIC_ADDRESS).unwrap();
+    let address = TypedAddress::from(ViewAddress::Guest(GuestAddress::Remote(
+        parse_public_remote(),
+    )));
     shell.navigate(second, Navigation::Open(address.clone()), 1280, 800);
     let refused = Err(LoadError::Connect("refused".to_owned()));
     assert!(loads.answer(&mut shell, refused));
@@ -1091,6 +1093,199 @@ fn a_plain_failure_keeps_the_page_with_a_banner_and_a_pin_failure_replaces_it_un
     assert!(!view.can_step(1) && !view.can_step(-1));
 }
 
+// Catches a refusal without a way to set a search app, a Settings button or menu item that does not open the settings, keeps
+// the refusal or drops the text of the bar, and Alt+Enter that opens a tab for a search it cannot run
+#[test]
+fn a_search_without_a_search_app_offers_the_settings_without_opening_a_tab() {
+    let (mut shell, loads) = open_answered_shell();
+    shell.render_opening_frame(1280, 800);
+    type_into_bar(&mut shell, "?rust");
+    shell.open_address(1280, 800);
+    assert_eq!(
+        shell.get_tab().open_error,
+        Some(OpenError::SearchEngineUnset)
+    );
+    assert!(loads.left.try_recv().is_err());
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let settings = find_shell_rect(&shell, OPEN_SEARCH_SETTINGS).unwrap();
+    let [x, y] = [settings.x + settings.w / 2, settings.y + settings.h / 2];
+    click_at(&mut shell, &mut buffers, x, y);
+    assert_eq!(shell.tabs.len(), 2);
+    assert!(shell.get_active_view().is_settings_page());
+    assert!(shell.tabs[0].open_error.is_none());
+    shell.select_tab(0);
+    assert_eq!(
+        shell.get_address_edit().map(TextEdit::get_text),
+        Some("?rust")
+    );
+
+    shell.apply_shell_action(OPEN_IN_NEW_TAB, 1280, 800);
+    assert_eq!(shell.tabs.len(), 2);
+    assert_eq!(
+        shell.get_tab().open_error,
+        Some(OpenError::SearchEngineUnset)
+    );
+    assert!(loads.left.try_recv().is_err());
+    shell.apply_shell_action(OPEN_SETTINGS, 1280, 800);
+    assert!(shell.tabs[0].open_error.is_none());
+}
+
+// Catches a search that drops the key of the search app or sends its text unescaped, an empty text that loads a file named
+// .nak, and a local file that Enter on its own address loads at another place or refuses
+#[test]
+fn a_search_loads_the_search_app_once_and_the_shown_address_of_a_file_reloads_it() {
+    let dir = TempDir::create("shell-search");
+    let key = "ab".repeat(32);
+    let engine = format!("nak://find.example/s?nak-key={key}");
+    fs::write(
+        dir.path.join("settings.cfg"),
+        format!("default_search_url={engine}\n"),
+    )
+    .unwrap();
+    let (mut shell, loads) = open_answered_shell();
+    shell.set_settings(read_temp_settings(&dir, Settings::default()));
+    shell.render_opening_frame(1280, 800);
+    for text in ["", "  ", "?"] {
+        type_into_bar(&mut shell, text);
+        shell.open_address(1280, 800);
+        assert!(shell.get_address_edit().is_some(), "{text:?}");
+        assert!(shell.get_tab().open_error.is_none(), "{text:?}");
+    }
+    type_into_bar(&mut shell, "?rust lifetimes");
+    shell.open_address(1280, 800);
+    loads.answer(&mut shell, Err(LoadError::Connect(String::new())));
+    assert!(loads.left.try_recv().is_err());
+    let banner = shell.get_view(0).load_banner().expect("the search failed");
+    assert_eq!(
+        banner.request.remote.to_string(),
+        format!("nak://find.example/s?q=rust%20lifetimes&nak-key={key}")
+    );
+
+    let files = GuestFiles::write("shown_file_address", 1);
+    let shown_paths = [files.paths[0].clone(), build_refused_path(&files.paths[0])];
+    for path in shown_paths {
+        let mut shell = Shell::new(View::open_file(&path, ROOT_ROUTE).unwrap());
+        shell.render_opening_frame(1280, 800);
+        let serial = shell.get_view(0).serial();
+        shell.focus_address();
+        shell.open_address(1280, 800);
+        assert!(shell.get_tab().open_error.is_none(), "{}", path.display());
+        assert_ne!(shell.get_view(0).serial(), serial, "{}", path.display());
+        assert_eq!(shell.get_view(0).to_entry().address, {
+            ViewAddress::Guest(GuestAddress::file(path))
+        });
+    }
+}
+
+// Catches a failed lookup of a typed host that does not offer a search, an offer for a text that names a path, a port, a
+// fragment or a scheme, or for another failure, an offer that Retry drops, and an offer left on the guest under it
+#[test]
+fn a_failed_lookup_of_a_typed_host_offers_to_search_its_text_in_the_load_banner() {
+    let dir = TempDir::create("shell-search-offer");
+    let engine = "nak://find.example/s";
+    fs::write(
+        dir.path.join("settings.cfg"),
+        format!("default_search_url={engine}\n"),
+    )
+    .unwrap();
+    let (mut shell, loads) = open_answered_shell();
+    shell.set_settings(read_temp_settings(&dir, Settings::default()));
+    shell.render_opening_frame(1280, 800);
+    let lookup_failed = || Err(LoadError::Resolve("unknown host".to_owned()));
+    let search = item_id(SEARCH_ID_NAME, 0);
+    open_through_bar(&mut shell, "main.rs");
+    loads.answer(&mut shell, lookup_failed());
+    assert_eq!(shell.get_view(0).find_search_offer(), Some("main.rs"));
+    FrameBuffers::new().draw(&mut shell);
+    assert!(find_shell_rect(&shell, search).is_some());
+    shell.apply_shell_action(item_id(RETRY_LOAD_ID_NAME, 0), 1280, 800);
+    loads.answer(&mut shell, lookup_failed());
+    assert_eq!(shell.get_view(0).find_search_offer(), Some("main.rs"));
+    shell.apply_shell_action(search, 1280, 800);
+    loads.answer(&mut shell, Err(LoadError::Connect(String::new())));
+    let banner = shell.get_view(0).load_banner().expect("the search failed");
+    assert_eq!(
+        banner.request.remote.to_string(),
+        format!("{engine}?q=main.rs")
+    );
+    assert_eq!(shell.get_view(0).find_search_offer(), None);
+
+    for text in ["main.rs/", "main.rs:9000", "main.rs#x", "nak://main.rs"] {
+        open_through_bar(&mut shell, text);
+        loads.answer(&mut shell, lookup_failed());
+        assert_eq!(shell.get_view(0).find_search_offer(), None, "{text}");
+    }
+    open_through_bar(&mut shell, "main.rs");
+    loads.answer(&mut shell, Err(LoadError::Connect(String::new())));
+    assert_eq!(shell.get_view(0).find_search_offer(), None);
+
+    open_through_bar(&mut shell, PUBLIC_ADDRESS);
+    loads.answer(&mut shell, Ok("app"));
+    open_through_bar(&mut shell, "main.rs");
+    loads.answer(&mut shell, lookup_failed());
+    assert_eq!(shell.get_view(0).find_search_offer(), Some("main.rs"));
+    shell.apply_shell_action(item_id(DISMISS_LOAD_ID_NAME, 0), 1280, 800);
+    shell.apply_shell_action(item_id(RELOAD_VIEW_ID_NAME, 0), 1280, 800);
+    loads.answer(&mut shell, lookup_failed());
+    assert!(shell.get_view(0).load_banner().is_some());
+    assert_eq!(shell.get_view(0).find_search_offer(), None);
+}
+
+// Catches a new tab of a typed host that loses its text, which leaves its failure page without the offer, a Reload of
+// that page that drops it, and a new tab that leaves the refusal of an earlier Enter on the tab it left
+#[test]
+fn a_failure_page_of_a_typed_host_offers_to_search_its_text_beside_reload() {
+    let (mut shell, loads) = open_answered_shell();
+    shell.render_opening_frame(1280, 800);
+    type_into_bar(&mut shell, "?rust");
+    shell.open_address(1280, 800);
+    assert_eq!(
+        shell.get_tab().open_error,
+        Some(OpenError::SearchEngineUnset)
+    );
+    type_into_bar(&mut shell, "main.rs");
+    shell.apply_shell_action(OPEN_IN_NEW_TAB, 1280, 800);
+    assert_eq!(shell.tabs.len(), 2);
+    assert!(shell.tabs[0].open_error.is_none());
+    let lookup_failed = || Err(LoadError::Resolve("unknown host".to_owned()));
+    loads.answer(&mut shell, lookup_failed());
+    let view = shell.get_active_view();
+    assert!(view.load_banner().is_none() && view.get_banner().is_some());
+    assert_eq!(view.find_search_offer(), Some("main.rs"));
+    FrameBuffers::new().draw(&mut shell);
+    assert!(find_shell_rect(&shell, item_id(SEARCH_ID_NAME, 0)).is_some());
+    assert!(find_shell_rect(&shell, item_id(RELOAD_VIEW_ID_NAME, 0)).is_some());
+    shell.apply_shell_action(item_id(RELOAD_VIEW_ID_NAME, 0), 1280, 800);
+    loads.answer(&mut shell, lookup_failed());
+    assert_eq!(shell.get_active_view().find_search_offer(), Some("main.rs"));
+    shell.apply_shell_action(item_id(SEARCH_ID_NAME, 0), 1280, 800);
+    assert_eq!(
+        shell.get_tab().open_error,
+        Some(OpenError::SearchEngineUnset)
+    );
+}
+
+// Catches an address typed again on its failure page that keeps the typed host of the Enter before it, and a typed address
+// that adds an entry to the history over its own failure page
+#[test]
+fn an_address_typed_again_on_its_failure_page_carries_the_typed_host_of_that_enter() {
+    let (mut shell, loads) = open_answered_shell();
+    shell.render_opening_frame(1280, 800);
+    type_into_bar(&mut shell, "nak://main.rs");
+    shell.apply_shell_action(OPEN_IN_NEW_TAB, 1280, 800);
+    let lookup_failed = || Err(LoadError::Resolve("unknown host".to_owned()));
+    loads.answer(&mut shell, lookup_failed());
+    assert_eq!(shell.get_active_view().find_search_offer(), None);
+    for (text, offer) in [("main.rs", Some("main.rs")), ("nak://main.rs", None)] {
+        open_through_bar(&mut shell, text);
+        loads.answer(&mut shell, lookup_failed());
+        assert_eq!(shell.get_active_view().find_search_offer(), offer, "{text}");
+    }
+    let view = shell.get_active_view();
+    assert!(!view.can_step(-1) && !view.can_step(1));
+}
+
 // Catches Enter on the address on screen that keeps the instance or leaves the caret in the bar, a link to the address
 // on screen that loads it again or leaves the guest untold or without a frame, a change of only the fragment that sends a
 // request, and a View that does not run that changes the route of its frozen guest.
@@ -1115,7 +1310,7 @@ fn enter_on_the_address_on_screen_restarts_the_app_and_a_link_to_it_tells_the_ru
 
     assert!(shell.has_unsent_input(0));
 
-    shell.get_tab_mut().open_error = Some("an earlier address did not parse".to_owned());
+    shell.get_tab_mut().open_error = Some("an earlier address did not parse".to_owned().into());
     shell.focus_address();
     shell.open_address(1280, 800);
     assert!(shell.get_address_edit().is_none() && shell.get_tab().open_error.is_none());
@@ -4191,7 +4386,7 @@ fn the_text_of_a_banner_and_a_point_of_a_view_bar_between_its_controls_keep_the_
         .expect("the drop shows an open error");
     let solver = &shell.shell_solver;
     let message = (0..solver.elements().len())
-        .find(|&index| solver.get_element_text(index) == error)
+        .find(|&index| solver.get_element_text(index) == error.text())
         .map(|index| solver.get_node_rect(index))
         .expect("the banner shows the open error");
     let bar_index = (solver.elements().iter())
@@ -11256,13 +11451,29 @@ fn open_answered_shell() -> (Shell, AnsweredLoads) {
 }
 
 fn open_through_bar(shell: &mut Shell, text: &str) {
-    let address = ViewAddress::parse(text).unwrap();
+    let address = shell.resolve_bar_text(text).unwrap().unwrap();
     shell.navigate(0, Navigation::Open(address), 1280, 800);
 }
 
+fn type_into_bar(shell: &mut Shell, text: &str) {
+    shell.mode = Mode::EditingAddress {
+        edit: TextEdit::new(text, usize::MAX, false, false),
+        is_dragging: false,
+    };
+}
+
 fn follow(shell: &mut Shell, text: &str) {
-    let address = GuestAddress::parse(text).unwrap();
+    let address = GuestAddress::Remote(RemoteAddress::parse(text).unwrap());
     shell.navigate(0, Navigation::Follow(address), 1280, 800);
+}
+
+/// The path of the same file in a form the rules of the bar refuse, as a share is, without a test that reaches a share.
+fn build_refused_path(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        fs::canonicalize(path).unwrap()
+    } else {
+        PathBuf::from(format!("/{}", path.display()))
+    }
 }
 
 /// A local guest with two links of the Host to `/gallery`, a link of the guest, a card link with a button inside it and

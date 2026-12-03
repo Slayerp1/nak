@@ -679,7 +679,7 @@ fn write_zoom_settings(
     styles: SettingStyles,
     settings: &SettingsState,
 ) {
-    let values = settings.values;
+    let values = &settings.values;
     let [page_zoom_pct, ui_zoom_pct] = match settings.dragged_zoom {
         Some(SettingsAction::SetDefaultZoom(zoom_pct)) => [zoom_pct, values.ui_zoom_pct],
         Some(SettingsAction::SetUiZoom(zoom_pct)) => [values.default_zoom_pct, zoom_pct],
@@ -722,7 +722,7 @@ fn write_tab_settings(
     styles: SettingStyles,
     settings: &SettingsState,
 ) {
-    let values = settings.values;
+    let values = &settings.values;
     write_section(ui, "Tabs and views", |ui| {
         let close = values.close_last_view;
         let close_note = match close {

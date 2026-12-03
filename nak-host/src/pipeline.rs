@@ -2269,6 +2269,7 @@ fn showcase_served_by_nakd_opens_the_tab_of_its_route_and_its_link_keeps_the_ins
         remote: gallery,
         write: HistoryWrite::Push,
         keeps_same_app: true,
+        typed_host: None,
     };
     view.start_load(request, &net, &mut pins);
     assert!(!finish(&mut view, &mut pins));

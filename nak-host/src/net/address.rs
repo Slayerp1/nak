@@ -1,18 +1,22 @@
-//! Parser and formatter for `nak/1` URLs, pinned `nak-key` query parameters, the `#fragment` kept in the client, and
-//! target IP reachability rules. Literal IPs allow local dev ranges, while DNS names other than `localhost` must resolve
-//! to globally reachable IPs.
+//! Parser and formatter for `nak/1` URLs, pinned `nak-key` query parameters, the `q` parameter of a search, the
+//! `#fragment` kept in the client, and target IP reachability rules. Literal IPs allow local dev ranges, while DNS names
+//! other than `localhost` must resolve to globally reachable IPs.
 
 use std::borrow::Cow;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use nak_abi::delegation::validate_dns_name;
-use nak_abi::route::{RouteError, RouteParts, split_route, strip_slug, write_app_route};
+use nak_abi::route::{
+    RouteError, RouteParts, split_route, strip_slug, write_app_route, write_percent_encoded,
+};
 use nak_abi::wire::{DEFAULT_PORT, MAX_ROUTE_LEN};
 use nak_abi::{PUBKEY_HEX_LEN, PubkeyHexError, decode_pubkey_hex, encode_pubkey_hex};
 
 const NAK_SCHEME: &str = "nak://";
 const KEY_PARAMETER: &str = "nak-key";
+const SEARCH_QUERY_PARAMETER: &str = "q";
+const SEARCH_TOO_LONG: &str = "the search text is too long";
 const KEY_SIZE: usize = 32;
 const LOCALHOST: &str = "localhost";
 
@@ -73,6 +77,20 @@ impl RemoteAddress {
             fragment: location.fragment,
         };
         Self::from_route_parts(host, port, parts, key, text)
+    }
+
+    /// The address of a search app, refused with a fragment or a `q` parameter, so the request of a search holds one `q`.
+    pub fn parse_search_engine(text: &str) -> Result<Self, String> {
+        let engine = Self::parse(text)?;
+        if engine.fragment.is_some() {
+            return Err(format!("the search address {text} holds a fragment"));
+        }
+        if holds_parameter(split_route(&engine.route).query, SEARCH_QUERY_PARAMETER) {
+            return Err(format!(
+                "the search address {text} holds a '{SEARCH_QUERY_PARAMETER}' parameter"
+            ));
+        }
+        Ok(engine)
     }
 
     pub fn host(&self) -> &Host {
@@ -139,19 +157,31 @@ impl RemoteAddress {
         let mut path = String::new();
         write_app_route(&mut path, slug, route).expect("writing to a String");
         let parts = split_route(&path);
-        let has_key =
-            (parts.query.into_iter().flat_map(|query| query.split('&'))).any(|parameter| {
-                parameter
-                    .split_once('=')
-                    .map_or(parameter, |(name, _)| name)
-                    == KEY_PARAMETER
-            });
-        if has_key {
+        if holds_parameter(parts.query, KEY_PARAMETER) {
             return Err(format!(
                 "the route {path} holds a '{KEY_PARAMETER}' parameter"
             ));
         }
         Self::from_route_parts(self.host.clone(), self.port, parts, self.key, &path)
+    }
+
+    /// The encoder escapes `&` and `=`, so a search text cannot add a parameter or a key.
+    pub fn with_search_query(&self, text: &str) -> Result<Self, String> {
+        let parts = split_route(&self.route);
+        let mut query = parts.query.unwrap_or_default().to_owned();
+        if !query.is_empty() {
+            query.push('&');
+        }
+        query.push_str(SEARCH_QUERY_PARAMETER);
+        query.push('=');
+        write_percent_encoded(&mut query, text.as_bytes()).expect("writing to a String");
+        let search = RouteParts {
+            path: parts.path,
+            query: Some(&query),
+            fragment: None,
+        };
+        Self::from_route_parts(self.host.clone(), self.port, search, self.key, text)
+            .map_err(|_| SEARCH_TOO_LONG.to_owned())
     }
 
     pub fn is_same_document(&self, other: &Self) -> bool {
@@ -375,6 +405,11 @@ fn strip_scheme(text: &str) -> Option<&str> {
     text.get(..NAK_SCHEME.len())
         .filter(|scheme| scheme.eq_ignore_ascii_case(NAK_SCHEME))
         .map(|_| &text[NAK_SCHEME.len()..])
+}
+
+fn holds_parameter(query: Option<&str>, name: &str) -> bool {
+    (query.into_iter().flat_map(|query| query.split('&')))
+        .any(|parameter| parameter.split_once('=').map_or(parameter, |(key, _)| key) == name)
 }
 
 fn format_route_error(error: RouteError, text: &str) -> String {

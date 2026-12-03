@@ -12,7 +12,7 @@ use crate::data_dir::{
 use crate::os::associations::{Registration, read_registration, register, unregister};
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::os::files::open_in_shell;
-use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS};
+use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, find_nearest_zoom_step};
 use crate::scroll::{ScrollPreferences, WheelStep};
 
 const SETTINGS_FILE_NAME: &str = "settings.cfg";
@@ -50,6 +50,8 @@ const ALWAYS: &str = "always";
 const ON_FAULT: &str = "on_fault";
 const ON_LOAD: &str = "on_load";
 const MAX_WHEEL_LINES: u32 = 10;
+/// The zooms an older nak wrote to settings.cfg that left `ZOOM_STEPS` on 2026-12-02, read as the nearest step.
+const FORMER_ZOOM_STEPS: [u16; 5] = [67, 75, 125, 250, 300];
 const BYTE_ORDER_MARK: char = '\u{feff}';
 const COMMENT_START: char = '#';
 const KEY_END: char = '=';
@@ -473,6 +475,9 @@ fn parse_wheel_step(value: &str) -> Option<WheelStep> {
 
 fn parse_zoom(value: &str) -> Option<u16> {
     let zoom_pct = value.parse().ok()?;
+    if FORMER_ZOOM_STEPS.contains(&zoom_pct) {
+        return Some(find_nearest_zoom_step(zoom_pct));
+    }
     ZOOM_STEPS.contains(&zoom_pct).then_some(zoom_pct)
 }
 
@@ -877,17 +882,22 @@ pub(crate) mod tests {
                 values.zooms_with_wheel,
             )
         };
+        let [smallest, small, largest] =
+            [0, 1, ZOOM_STEPS.len() - 1].map(|index| ZOOM_STEPS[index]);
         let mut state = read_settings(&dir);
         assert_eq!(read_zoom(state.values), (100, 100, true));
-        state.apply_action(SettingsAction::SetDefaultZoom(150));
-        state.apply_action(SettingsAction::SetUiZoom(75));
+        state.apply_action(SettingsAction::SetDefaultZoom(largest));
+        state.apply_action(SettingsAction::SetUiZoom(small));
         state.apply_action(SettingsAction::ToggleWheelZoom);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "default_zoom=150\nui_zoom=75\nctrl_wheel_zoom=off\n"
+            format!("default_zoom={largest}\nui_zoom={small}\nctrl_wheel_zoom=off\n")
         );
-        assert_eq!(read_zoom(state.values), (150, 75, false));
-        assert_eq!(read_zoom(read_settings(&dir).values), (150, 75, false));
+        assert_eq!(read_zoom(state.values), (largest, small, false));
+        assert_eq!(
+            read_zoom(read_settings(&dir).values),
+            (largest, small, false)
+        );
 
         fs::write(
             &path,
@@ -901,12 +911,32 @@ pub(crate) mod tests {
             "Invalid value in settings.cfg, default used for default_zoom=105, ui_zoom=0, ctrl_wheel_zoom=maybe"
         );
 
-        fs::write(&path, "default_zoom=50\nui_zoom=300\nctrl_wheel_zoom=off\n").unwrap();
+        let text = format!("default_zoom={smallest}\nui_zoom={largest}\nctrl_wheel_zoom=off\n");
+        fs::write(&path, text).unwrap();
         assert!(state.read_changed_file());
-        assert_eq!(read_zoom(state.values), (50, 300, false));
+        assert_eq!(read_zoom(state.values), (smallest, largest, false));
         state.apply_action(SettingsAction::ResetToDefaults);
         assert_eq!(fs::read_to_string(&path).unwrap(), "");
         assert_eq!(read_zoom(state.values), (100, 100, true));
+    }
+
+    // Catches a settings.cfg of an older nak whose zoom left the steps and falls back to 100 with a warning, while the person
+    // chose a zoom near it.
+    #[test]
+    fn a_zoom_of_the_former_steps_reads_as_the_nearest_step() {
+        let dir = TempDir::create("settings-former-zoom");
+        let path = dir.path.join(SETTINGS_FILE_NAME);
+        for (former, step) in [(67, 70), (75, 80), (125, 130), (250, 200), (300, 200)] {
+            fs::write(&path, format!("default_zoom={former}\nui_zoom={former}\n")).unwrap();
+            let state = read_settings(&dir);
+            let values = state.values;
+            assert_eq!(
+                (values.default_zoom_pct, values.ui_zoom_pct),
+                (step, step),
+                "{former}"
+            );
+            assert!(state.get_banner().is_none(), "{former}");
+        }
     }
 
     #[test]

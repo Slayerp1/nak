@@ -98,14 +98,15 @@ impl Tab {
                 ..span
             })
         };
+        let cross = line_y(area).and_then(line_x);
         match (self.views.len(), self.two_split, self.three_split) {
             (1, ..) => [None; 4],
             (2, TwoSplit::Columns, _) => [line_x(area), None, None, None],
             (2, TwoSplit::Rows, _) => [None, line_y(area), None, None],
-            (3, _, ThreeSplit::LeftMain) => [line_x(area), line_y(right), None, None],
-            (3, _, ThreeSplit::RightMain) => [line_x(area), line_y(left), None, None],
-            (3, _, ThreeSplit::TopMain) => [line_x(bottom), line_y(area), None, None],
-            (3, _, ThreeSplit::BottomMain) => [line_x(top), line_y(area), None, None],
+            (3, _, ThreeSplit::LeftMain) => [line_x(area), line_y(right), None, cross],
+            (3, _, ThreeSplit::RightMain) => [line_x(area), line_y(left), None, cross],
+            (3, _, ThreeSplit::TopMain) => [line_x(bottom), line_y(area), None, cross],
+            (3, _, ThreeSplit::BottomMain) => [line_x(top), line_y(area), None, cross],
             (3, _, ThreeSplit::ThreeColumns) => {
                 let [line_0, line_1] = self.calculate_column_cuts(area).map(|cut| {
                     Some(ClipRect {
@@ -116,12 +117,7 @@ impl Tab {
                 });
                 [line_0, None, line_1, None]
             }
-            _ => [
-                line_x(area),
-                line_y(area),
-                None,
-                line_y(area).and_then(line_x),
-            ],
+            _ => [line_x(area), line_y(area), None, cross],
         }
     }
 
@@ -357,7 +353,9 @@ mod tests {
                     let dividers = tab.calculate_dividers(body);
                     let lines: Vec<ClipRect> = dividers[..3].iter().flatten().copied().collect();
                     assert_eq!(lines.len(), (count - 1).min(2));
-                    assert_eq!(dividers[3].is_some(), count == MAX_VIEWS);
+                    let has_meeting_point = count == MAX_VIEWS
+                        || (count == 3 && !matches!(three_split, ThreeSplit::ThreeColumns));
+                    assert_eq!(dividers[3].is_some(), has_meeting_point);
                     for &line in &lines {
                         assert!(panes.iter().all(|&pane| !overlaps(line, pane)), "{line:?}");
                     }

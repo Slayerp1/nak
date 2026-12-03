@@ -21,8 +21,9 @@ use crate::input_region::{
     HostEnvironment, InputQueue, calculate_max_inserted, write_input_region,
 };
 use crate::layout::{
-    CapturedFrame, CaretTarget, ClipRect, FocusedField, LayoutError, LayoutSolveResult,
-    LayoutSolver, ScrollContainer, TargetSolve, TextSelection, TipTrigger, capture_hidden_output,
+    CapturedFrame, CaretTarget, ClipRect, FocusedField, FontMetrics, LayoutError,
+    LayoutSolveResult, LayoutSolver, ScrollContainer, TargetSolve, TextSelection, TipTrigger,
+    capture_hidden_output,
 };
 use crate::net::{
     FetchedBody, LoadError, LoadTimings, NetClient, RemoteAddress, RemoteLoad, is_nak_address,
@@ -1116,6 +1117,7 @@ impl View {
         mut context: FrameContext,
         is_opening: bool,
         settings: &SettingsState,
+        metrics: &mut impl FontMetrics,
         timings: &mut FrameTimings,
     ) -> Option<RenderJob> {
         let started = Instant::now();
@@ -1124,7 +1126,7 @@ impl View {
         let guest = match &mut self.source {
             ViewSource::Guest(guest) => guest,
             ViewSource::Page(_) => {
-                self.build_page(settings);
+                self.build_page(settings, metrics);
                 record_host_frame(timings, started);
                 return None;
             }
@@ -1279,14 +1281,14 @@ impl View {
         Some(job)
     }
 
-    pub fn build_page(&mut self, settings: &SettingsState) {
+    pub fn build_page(&mut self, settings: &SettingsState, metrics: &mut impl FontMetrics) {
         let ViewSource::Page(page) = self.source else {
             return;
         };
         self.has_unsolved_frame = true;
         self.solve_cache.forget();
         let mut ui = self.solver.begin_host_frame(0);
-        page.build(&mut ui, settings);
+        page.build(&mut ui, settings, metrics);
         self.arm_pending_scroll();
         self.sync_keyboard_focus(false);
     }

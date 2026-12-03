@@ -17,8 +17,8 @@ use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
 use crate::gpu_primitive::{IMAGE_SLOT_NONE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
 use crate::input_region::HostEnvironment;
 use crate::layout::tests::{
-    SCROLLED_LIST, build_image_record, build_list_frame, collect_dot_colors, collect_subtree,
-    collect_thumbs, find_anchor, has_cut_line,
+    DeterministicAtlas, SCROLLED_LIST, build_image_record, build_list_frame, collect_dot_colors,
+    collect_subtree, collect_thumbs, find_anchor, has_cut_line,
 };
 use crate::layout::{
     LayoutSolver, MASK_CHAR, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width,
@@ -2020,8 +2020,9 @@ fn a_whole_line_delta_inside_the_swipe_window_scrolls_at_once_and_one_past_it_gl
         shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar(VERTICAL).unwrap(), 1.0) as i32;
     let read_scroll_y = |shell: &Shell| shell.get_view(0).read_root_scroll();
     let at = Instant::now();
+    let packet_lines = 0.55 / notch_px as f32;
     for _ in 0..10 {
-        shell.scroll(MouseScrollDelta::LineDelta(0.0, -0.01), at);
+        shell.scroll(MouseScrollDelta::LineDelta(0.0, -packet_lines), at);
     }
     assert_eq!(read_scroll_y(&shell), 5);
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -0.5), at));
@@ -2887,6 +2888,31 @@ fn the_showcase_bar_takes_one_row_two_rows_or_a_menu_and_its_menu_closes_on_a_wi
     click_view_element_at(&mut shell, &mut buffers, canvas, [500, 800]);
     buffers.draw_at(&mut shell, 500, 800);
     assert!(!has_view_element(shell.get_view(0), SHOWCASE_MENU_LIST));
+}
+
+// Catches a section in the menu of the showcase that is as wide as its label, so the chosen one lights part of its row.
+#[test]
+fn every_section_in_the_showcase_menu_is_as_wide_as_the_menu() {
+    let files = GuestFiles::write("menu-rows", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw_at(&mut shell, 500, 800);
+    buffers.draw_at(&mut shell, 500, 800);
+    assert!(has_view_element(shell.get_view(0), SHOWCASE_MENU));
+    click_view_element_at(&mut shell, &mut buffers, SHOWCASE_MENU, [500, 800]);
+    buffers.draw_at(&mut shell, 500, 800);
+    let solver = shell.get_view(0).get_solver();
+    let rows: Vec<NodeRect> = (solver.elements().iter().enumerate())
+        .filter(|(_, element)| item_index(element.id, SHOWCASE_SECTION_ID_NAME).is_some())
+        .map(|(index, _)| solver.get_node_rect(index))
+        .collect();
+    assert!(rows.len() > 1);
+    let parent = |id: u64| solver.elements()[find_view_element(shell.get_view(0), id)].parent_idx;
+    let first = find_showcase_section(shell.get_view(0), "Canvas");
+    let column = solver.get_node_rect(parent(first) as usize);
+    for row in rows {
+        assert_eq!([row.x, row.w], [column.x, column.w]);
+    }
 }
 
 // Catches the responsive page running its guest for a resize inside a band of its bar and sidebar, a column of notes whose
@@ -4978,6 +5004,7 @@ fn a_job_out_since_an_earlier_frame_holds_up_no_frame_and_a_fast_pane_lands_besi
         context,
         false,
         &SettingsState::default(),
+        &mut DeterministicAtlas::default(),
         &mut timings,
     );
     for index in 0..2 {
@@ -5090,6 +5117,7 @@ fn a_job_that_comes_back_inside_the_wait_of_another_pane_sends_its_waiting_click
         context,
         false,
         &SettingsState::default(),
+        &mut DeterministicAtlas::default(),
         &mut timings,
     );
     let mut held_job = held_job.expect("a guest View hands out a job");
@@ -5226,7 +5254,13 @@ fn a_view_that_hides_with_its_job_out_or_stored_takes_the_job_and_sends_its_hidd
         let mut timings = FrameTimings::default();
         let settings = SettingsState::default();
         let view = shell.get_view_mut(0);
-        let job = view.dispatch_render(context, false, &settings, &mut timings);
+        let job = view.dispatch_render(
+            context,
+            false,
+            &settings,
+            &mut DeterministicAtlas::default(),
+            &mut timings,
+        );
         shell
             .workers
             .send_job(job.expect("a guest View hands out a job"));
@@ -6801,6 +6835,7 @@ fn an_opening_frame_out_past_the_deadline_holds_up_one_frame_after_its_handler()
         context,
         true,
         &SettingsState::default(),
+        &mut DeterministicAtlas::default(),
         &mut timings,
     );
     shell.awaits_opening_frames = true;
@@ -6890,6 +6925,7 @@ fn a_frame_that_waits_to_its_deadline_leaves_the_wait_out_of_the_next_deadline()
         context,
         true,
         &SettingsState::default(),
+        &mut DeterministicAtlas::default(),
         &mut timings,
     );
     shell.awaits_opening_frames = true;
@@ -7642,6 +7678,40 @@ fn a_running_drag_leaves_the_divider_and_the_scroll_thumbs_it_crosses_at_rest() 
     assert_eq!(read_thumb_width(&shell, &buffers, 1), SCROLLBAR_THUMB_PX);
 }
 
+// Catches the point of three views where the shorter divider ends on the longer one, which a drag would move by one cut.
+#[test]
+fn the_point_where_two_dividers_of_three_views_meet_moves_both_cuts() {
+    let read_cut = |shell: &Shell| {
+        let lines = shell.get_tab().calculate_dividers(shell.body_rect);
+        [lines[0].unwrap().min_x, lines[1].unwrap().min_y]
+    };
+    let move_pointer = |shell: &mut Shell, buffers: &mut FrameBuffers, [x, y]: [i32; 2]| {
+        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        buffers.draw(shell);
+        buffers.draw(shell);
+    };
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_licenses_panes(2);
+    for _ in 0..4 {
+        buffers.draw(&mut shell);
+        let [cut_x, cut_y] = read_cut(&shell);
+        assert_eq!(shell.shell_solver.hit_test(cut_x, cut_y), DIVIDER_CROSS);
+        move_pointer(&mut shell, &mut buffers, [cut_x, cut_y]);
+        assert_eq!(shell.pick_cursor_icon(false), CursorIcon::Move);
+        press_left(&mut shell);
+        let pointer = [cut_x + 60, cut_y + 40];
+        shell.record_pointer(PhysicalPosition::new(
+            f64::from(pointer[0]),
+            f64::from(pointer[1]),
+        ));
+        assert_eq!(read_cut(&shell), pointer);
+        assert!(release_left(&mut shell));
+        shell.clicks = None;
+        shell.get_tab_mut().reset_dividers();
+        shell.get_tab_mut().cycle_split(false);
+    }
+}
+
 // Catches a cross that loses the hit test to a band, a cross that highlights one line, a drag that moves one cut, and a clamped axis that stops the other.
 #[test]
 fn the_cross_where_the_dividers_meet_moves_both_cuts() {
@@ -7893,15 +7963,16 @@ fn ctrl_with_the_zoom_keys_steps_the_active_pane_and_ctrl_with_the_wheel_the_pan
         shell.apply_shell_action(id, 1280, 800);
         shell.get_view(1).zoom_pct()
     };
-    assert_eq!(press(&mut shell, "=", KeyCode::Equal), Some(110));
-    assert_eq!(press(&mut shell, "+", KeyCode::NumpadAdd), Some(125));
-    assert_eq!(press(&mut shell, "-", KeyCode::Minus), Some(110));
+    let [one_up, two_up] = [1, 2].map(|steps| Some(find_zoom_step(DEFAULT_ZOOM_PCT, steps)));
+    assert_eq!(press(&mut shell, "=", KeyCode::Equal), one_up);
+    assert_eq!(press(&mut shell, "+", KeyCode::NumpadAdd), two_up);
+    assert_eq!(press(&mut shell, "-", KeyCode::Minus), one_up);
     assert_eq!(press(&mut shell, "0", KeyCode::Digit0), None);
-    assert_eq!(press(&mut shell, "+", KeyCode::BracketRight), Some(110));
+    assert_eq!(press(&mut shell, "+", KeyCode::BracketRight), one_up);
     assert_eq!(press(&mut shell, "à", KeyCode::Digit0), None);
-    assert_eq!(press(&mut shell, "´", KeyCode::Equal), Some(110));
-    assert_eq!(press(&mut shell, "=", KeyCode::Minus), Some(125));
-    assert_eq!(press(&mut shell, "-", KeyCode::Slash), Some(110));
+    assert_eq!(press(&mut shell, "´", KeyCode::Equal), one_up);
+    assert_eq!(press(&mut shell, "=", KeyCode::Minus), two_up);
+    assert_eq!(press(&mut shell, "-", KeyCode::Slash), one_up);
     assert_eq!(press(&mut shell, "0", KeyCode::Digit0), None);
     let insert = Key::Named(NamedKey::Insert);
     let numpad_0 = PhysicalKey::Code(KeyCode::Numpad0);
@@ -7917,18 +7988,18 @@ fn ctrl_with_the_zoom_keys_steps_the_active_pane_and_ctrl_with_the_wheel_the_pan
     let now = Instant::now();
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0), now));
     let zooms = [0, 1].map(|index| shell.get_view(index).zoom_pct());
-    assert_eq!(zooms, [Some(110), None]);
+    assert_eq!(zooms, [one_up, None]);
     assert_eq!(shell.get_view(0).read_root_scroll(), 0);
     let fraction = MouseScrollDelta::LineDelta(0.0, 0.4);
     assert!(!shell.scroll(fraction, now));
     assert!(!shell.scroll(fraction, now));
     assert!(shell.scroll(fraction, now));
-    assert_eq!(shell.get_view(0).zoom_pct(), Some(125));
+    assert_eq!(shell.get_view(0).zoom_pct(), two_up);
     assert!(!shell.scroll(fraction, now));
     shell.record_modifiers(ModifiersState::empty());
     shell.record_modifiers(ModifiersState::CONTROL);
     assert!(!shell.scroll(fraction, now));
-    assert_eq!(shell.get_view(0).zoom_pct(), Some(125));
+    assert_eq!(shell.get_view(0).zoom_pct(), two_up);
     assert_eq!(shell.get_view(0).read_root_scroll(), 0);
 }
 
@@ -7945,7 +8016,8 @@ fn with_the_wheel_zoom_off_ctrl_with_the_wheel_scrolls_and_the_keys_still_zoom()
     assert!(shell.get_view(0).read_root_scroll() > 0);
     assert_eq!(shell.get_view(0).zoom_pct(), None);
     assert!(shell.apply_shell_action(ZOOM_IN, 1280, 800));
-    assert_eq!(shell.get_view(0).zoom_pct(), Some(110));
+    let one_up = find_zoom_step(DEFAULT_ZOOM_PCT, 1);
+    assert_eq!(shell.get_view(0).zoom_pct(), Some(one_up));
 }
 
 // Catches a captured guest that loses the Ctrl wheel to a zoom of its pane.
@@ -8040,7 +8112,7 @@ fn a_zoom_step_shows_a_hidden_bar_until_its_deadline_and_the_wheel_over_that_bar
     buffers.draw(&mut shell);
     assert!(find_shell_rect(&shell, VIEW_BAR).is_some());
     assert!(shell.scroll(notch, now));
-    assert_eq!(shell.get_view(0).zoom_pct(), Some(150));
+    assert_eq!(shell.get_view(0).zoom_pct(), Some(find_zoom_step(110, 2)));
 }
 
 // Catches a default zoom that moves a pane zoomed with Ctrl or leaves the other panes behind, an interface zoom that reaches the
@@ -8054,7 +8126,7 @@ fn the_default_zoom_moves_every_pane_but_a_zoomed_one_and_the_interface_zoom_mov
     assert!(shell.zoom_view(1, 125));
     let mut buffers = FrameBuffers::new();
     let read_scales = |shell: &Shell| [0, 1, 2].map(|index| shell.get_view(index).scale_permille());
-    for default_zoom_pct in [100, 125, 150] {
+    for default_zoom_pct in [100, 200, 150] {
         let action = SettingsAction::SetDefaultZoom(default_zoom_pct);
         shell.settings.apply_action(action);
         shell.rebuild_from_settings();
@@ -8071,12 +8143,12 @@ fn the_default_zoom_moves_every_pane_but_a_zoomed_one_and_the_interface_zoom_mov
         assert!(badge.is_some(), "{at}");
     }
 
-    shell.settings.apply_action(SettingsAction::SetUiZoom(125));
+    shell.settings.apply_action(SettingsAction::SetUiZoom(120));
     shell.rebuild_from_settings();
     buffers.draw(&mut shell);
-    assert_eq!(shell.scale_permille(), 1250);
+    assert_eq!(shell.scale_permille(), 1200);
     let bar = find_shell_rect(&shell, id("bar")).unwrap();
-    let bar_h = to_device_px(BAR_HEIGHT.into(), 1250) as i32;
+    let bar_h = to_device_px(BAR_HEIGHT.into(), 1200) as i32;
     assert_eq!([bar.h, shell.body_rect.min_y], [bar_h, bar_h]);
     assert_eq!(read_scales(&shell), [1500, 1250, 1500]);
 }

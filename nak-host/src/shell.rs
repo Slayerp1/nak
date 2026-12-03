@@ -113,6 +113,8 @@ const AUTOSCROLL_DEADZONE_PX: u16 = 15;
 const AUTOSCROLL_EXPONENT: f64 = 2.2;
 const AUTOSCROLL_SPEED_FACTOR: f64 = 0.02;
 const SCROLL_FONT_PX: u16 = 14;
+/// A line of the wheel in logical pixels, the 100/3 of Chromium and WebKit on Windows, so the 3 lines of Windows move 100 px.
+const WHEEL_LINE_PX: f64 = 100.0 / 3.0;
 const ZOOM_WHEEL_STEP_PX: u16 = 50;
 const SWIPE_WINDOW: Duration = Duration::from_millis(80);
 const WHEEL_LATCH: Duration = Duration::from_millis(150);
@@ -1693,7 +1695,8 @@ impl Shell {
     ) -> Option<RenderJob> {
         let mut timings = FrameTimings::default();
         let view = &mut self.tabs[self.active].views[index];
-        let job = view.dispatch_render(context, is_opening, &self.settings, &mut timings);
+        let metrics = &mut self.fonts.metrics;
+        let job = view.dispatch_render(context, is_opening, &self.settings, metrics, &mut timings);
         if job.is_none() && index == self.get_tab().active_view {
             self.devtools.record_guest_timings(&timings);
         }
@@ -2256,7 +2259,11 @@ impl Shell {
 
     fn calculate_wheel_px(&mut self, index: usize, bar: Scrollbar, lines: f64) -> f64 {
         let notch_px = match self.settings.values.scroll.wheel_step {
-            WheelStep::Lines(count) => f64::from(count) * f64::from(self.measure_scroll_line_px()),
+            WheelStep::Lines(count) => {
+                let scale =
+                    f64::from(self.display_scale_permille) / f64::from(DEFAULT_SCALE_PERMILLE);
+                f64::from(count) * WHEEL_LINE_PX * scale
+            }
             WheelStep::Page => f64::from(self.get_view(index).calculate_page_step_px(bar)),
         };
         lines * notch_px
@@ -3641,8 +3648,9 @@ impl Shell {
     fn rebuild_from_settings(&mut self) {
         self.apply_scales();
         let settings = &self.settings;
+        let metrics = &mut self.fonts.metrics;
         for view in self.tabs.iter_mut().flat_map(|tab| tab.views.iter_mut()) {
-            view.build_page(settings);
+            view.build_page(settings, metrics);
         }
         self.revealed_view = self.find_reveal_zone_view();
         self.input.pending_shell_change = true;

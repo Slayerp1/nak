@@ -690,7 +690,18 @@ fn write_sections(ui: &mut Ui, section: u32, group: Style) {
 
 fn write_menu(ui: &mut Ui, section: u32) {
     ui.dropdown(MENU_LIST, |ui| {
-        write_sections(ui, section, Style::new().gap(4));
+        ui.container(Style::new().expand_w().gap(4), |ui| {
+            for (index, label) in SECTION_LABELS.iter().enumerate() {
+                let index = index as u32;
+                let id = item_id(SECTION_ID_NAME, index);
+                let row = ui
+                    .style_choice(id, index == section)
+                    .expand_w()
+                    .row()
+                    .start_main();
+                ui.text(row, label);
+            }
+        });
         ui.button(OPEN_MODAL, "Open Modal", Variant::Primary);
     });
 }

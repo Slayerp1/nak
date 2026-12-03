@@ -39,8 +39,6 @@ pub(super) const DEVTOOLS_TABS: [DevToolsTab; 5] = [
 pub(super) const PRESENT_MODE: u64 = id("present_mode");
 pub(super) const ENGINE: u64 = id("engine");
 const DEVTOOLS_ALPHA: u8 = 0xE0;
-const DEVTOOLS_MIN_WIDTH: u16 = 500;
-const DEVTOOLS_MAX_WIDTH: u16 = 536;
 const DEVTOOLS_HEIGHT: u16 = 523;
 const DEVTOOLS_PADDING: u16 = 8;
 const DEVTOOLS_GAP: u16 = 6;
@@ -308,14 +306,11 @@ pub(super) fn write_devtools(
         .overlay()
         .anchor_right()
         .anchor_bottom()
-        .expand_w()
         .h(DEVTOOLS_HEIGHT)
         .pad(DEVTOOLS_PADDING)
         .gap(DEVTOOLS_GAP)
         .bg(with_alpha(ui.theme.surface, DEVTOOLS_ALPHA))
-        .id(DEVTOOLS_PANEL)
-        .min_w(DEVTOOLS_MIN_WIDTH)
-        .max_w(DEVTOOLS_MAX_WIDTH);
+        .id(DEVTOOLS_PANEL);
     ui.container(panel, |ui| {
         ui.container(ui.style_choice_group(), |ui| {
             for devtools_tab in DEVTOOLS_TABS {
@@ -1056,9 +1051,10 @@ mod tests {
         }
     }
 
-    // Catches a panel with one width on every window, a panel under its least or over its most width, a panel off the right edge of a window with room for it, a gauge that keeps a fixed width in a wider panel, and gauge parts measured on another width than the bar
+    // Catches a panel wider than its row of tabs or one that follows the window, a panel off the right edge of the window,
+    // a gauge that keeps a fixed width in a wider panel, and gauge parts measured on another width than the bar
     #[test]
-    fn the_panel_takes_the_window_room_between_its_least_and_most_width_and_the_gauge_follows() {
+    fn the_panel_is_as_wide_as_its_tabs_on_every_window_and_the_gauge_follows() {
         let rest = ScrollStates::default();
         let image = counted_loop_image(1);
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
@@ -1071,9 +1067,7 @@ mod tests {
         devtools.tab = DevToolsTab::Memory;
         let body = i32::from(BODY_PADDING);
         let padding = i32::from(DEVTOOLS_PADDING);
-        let [least, most] = [DEVTOOLS_MIN_WIDTH, DEVTOOLS_MAX_WIDTH].map(i32::from);
-        for window_w in [least, (least + most) / 2 + 2 * body, most + 400] {
-            let room = window_w - 2 * body;
+        for window_w in [700, 1280, 2000] {
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0);
             let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
@@ -1092,11 +1086,9 @@ mod tests {
                 &mut HostFonts::new(),
                 &mut [],
             );
-            let panel = solver.get_node_rect(1);
-            assert_eq!(panel.w, room.clamp(least, most), "window {window_w}");
-            if room >= least {
-                assert_eq!(panel.x + panel.w, window_w - body, "window {window_w}");
-            }
+            let [panel, tabs] = [1, 2].map(|index| solver.get_node_rect(index));
+            assert_eq!(panel.w, tabs.w + 2 * padding, "window {window_w}");
+            assert_eq!(panel.x + panel.w, window_w - body, "window {window_w}");
             let first_part = (solver.elements().iter())
                 .position(|element| element.layout_flags & LAYOUT_WIDTH_PERMILLE != 0)
                 .expect("the Memory tab of a guest has a frame gauge");
@@ -1286,8 +1278,7 @@ mod tests {
         devtools.add_frame(started);
         devtools.add_frame(started + Duration::from_millis(1));
         devtools.timings = timings;
-        let windows = [DEVTOOLS_MIN_WIDTH, DEVTOOLS_MAX_WIDTH]
-            .map(|width| ClipRect::from_viewport(0, 0, i32::from(width), 600));
+        let windows = [700, 1280].map(|width| ClipRect::from_viewport(0, 0, width, 600));
 
         for (devtools_tab, window) in DEVTOOLS_TABS
             .into_iter()
@@ -1296,7 +1287,10 @@ mod tests {
             devtools.tab = devtools_tab;
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0);
-            write_devtools(&mut ui, &devtools, &tab, inspected, DEFAULT_ZOOM_PCT);
+            let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
+            ui.container(layer, |ui| {
+                write_devtools(ui, &devtools, &tab, inspected, DEFAULT_ZOOM_PCT);
+            });
             solver.solve(
                 window,
                 &rest,
@@ -1308,9 +1302,17 @@ mod tests {
                 &mut HostFonts::new(),
                 &mut [],
             );
-            let panel = solver.get_node_rect(0);
+            let [panel, tabs] = [1, 2].map(|index| solver.get_node_rect(index));
             let padding = i32::from(DEVTOOLS_PADDING);
-            for index in 1..solver.count_solved_nodes() {
+            assert_eq!(
+                panel.w,
+                tabs.w + 2 * padding,
+                "{} for {} widened past its tabs at window {}",
+                devtools_tab.get_label(),
+                tab.get_active_view().get_address(),
+                window.get_width()
+            );
+            for index in 2..solver.count_solved_nodes() {
                 let rect = solver.get_node_rect(index);
                 assert!(
                     rect.x >= panel.x + padding

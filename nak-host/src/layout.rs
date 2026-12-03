@@ -2807,9 +2807,8 @@ impl LayoutSolver {
         if i > 0 && (flags & LAYOUT_EXPAND_H) != 0 {
             self.expand_h_indices.push(i as u32);
         }
-        // @INVARIANT A wrapping text or a text input that expands takes its width from the parent, so a long text never widens the row it sits in
-        let fills_width = (flags & LAYOUT_EXPAND_W) != 0
-            && ((flags & LAYOUT_TEXT_WRAP) != 0 || is_text_input(flags));
+        // @INVARIANT A wrapping or cut text or a text input that expands takes its width from the parent, so a long text never widens the row it sits in
+        let fills_width = fills_width_from_parent(&elem);
         let has_text = elem.text_len > 0 || is_text_input(flags);
         // @INVARIANT Pass 0 and the host sink set `LAYOUT_HOST_SIZED` on every picture, so the instance of the elements with
         // no bounds holds no test of the picture
@@ -3386,8 +3385,7 @@ impl LayoutSolver {
                 }
                 continue;
             }
-            let fills_width = (flags & LAYOUT_EXPAND_W) != 0
-                && ((flags & LAYOUT_TEXT_WRAP) != 0 || is_text_input(flags));
+            let fills_width = fills_width_from_parent(&elem);
             let has_text = elem.text_len > 0 || is_text_input(flags);
             let text_w = if is_pixels(flags) {
                 self.frame.measure_image_content_w(index)
@@ -4158,12 +4156,10 @@ impl LayoutSolver {
             return self.calculate_bounded_child_width(child, inner_w);
         }
         let bounds = read_size_bounds(&self.frame.ext_words, &elem);
-        // @INVARIANT Only a field and a text that wraps start at the whole line, the two that Pass 1 measures with no width of their text. A row that wraps starts at the width of its content like any other container
+        // @INVARIANT Only a field and a text that wraps or cuts start at the whole line, the ones that Pass 1 measures with no width of their text. A row that wraps starts at the width of its content like any other container
         // In a stack they start at their preferred width and take the free width of the one line, so a button beside a field
         // stays on its line until the `min_w` of the field passes the room
-        let is_wrapping_text =
-            elem.text_len > 0 && (flags & LAYOUT_TEXT_WRAP) != 0 && !is_pixels(flags);
-        let fills_width = is_text_input(flags) || is_wrapping_text;
+        let fills_width = fills_width_from_parent(&elem);
         let pref_w = i64::from(self.intrinsic[child].pref_w);
         let basis = if elem.width > 0 || bounds.min_w > 0 {
             bounds.calculate_basis(&elem)
@@ -7763,6 +7759,15 @@ fn find_nearest_ancestor_role(
 #[inline(always)]
 const fn is_text_input(flags: u32) -> bool {
     (flags & TEXT_INPUT_LEAF) != 0
+}
+
+#[inline(always)]
+const fn fills_width_from_parent(elem: &UiElement) -> bool {
+    let flags = elem.layout_flags;
+    let is_flexible_text = elem.text_len > 0
+        && !is_pixels(flags)
+        && ((flags & LAYOUT_TEXT_WRAP) != 0 || (elem.font_size & FONT_ELLIPSIS) != 0);
+    (flags & LAYOUT_EXPAND_W) != 0 && (is_flexible_text || is_text_input(flags))
 }
 
 #[inline(always)]

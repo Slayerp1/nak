@@ -2,7 +2,7 @@
 
 use std::env;
 
-use crate::layout::LayoutSolver;
+use crate::layout::{FontMetrics, LayoutSolver, measure_text_width};
 use crate::net::{KeySource, LoadError, RemoteAddress};
 use crate::os::associations::Registration;
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
@@ -25,7 +25,6 @@ const PAGE_PADDING: u16 = 24;
 const PAGE_GAP: u16 = 36;
 const HEADER_GAP: u16 = 8;
 const ROW_GAP: u16 = 8;
-const KEY_WIDTH: u16 = 200;
 const COLUMN_GAP: u16 = 16;
 const GROUP_WIDTH: u16 = 448;
 const GROUP_GAP: u16 = 16;
@@ -215,9 +214,14 @@ impl HostPage {
         }
     }
 
-    pub fn build(self, ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
+    pub fn build(
+        self,
+        ui: &mut Ui<&mut LayoutSolver>,
+        settings: &SettingsState,
+        metrics: &mut impl FontMetrics,
+    ) {
         match self {
-            Self::Home => build_home(ui, settings.values.scroll.track_pages),
+            Self::Home => build_home(ui, settings.values.scroll.track_pages, metrics),
             Self::Licenses => build_licenses(ui),
             Self::Settings => build_settings(ui, settings),
         }
@@ -464,7 +468,7 @@ fn write_buttons(ui: &mut Ui<&mut LayoutSolver>, buttons: &[(u64, &str)]) {
     });
 }
 
-fn build_home(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
+fn build_home(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool, metrics: &mut impl FontMetrics) {
     let theme = ui.theme;
     let page = Style::new()
         .scroll_y()
@@ -490,16 +494,22 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
                 "Drop a .nak file on this window or type its path in the address bar",
             );
         });
-        write_shortcuts(ui, track_pages);
+        write_shortcuts(ui, track_pages, metrics);
     });
 }
 
-fn write_shortcuts(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
+fn write_shortcuts(
+    ui: &mut Ui<&mut LayoutSolver>,
+    track_pages: bool,
+    metrics: &mut impl FontMetrics,
+) {
     let theme = ui.theme;
     let title_style = Style::new()
         .font_size(HEADING_FONT_PX)
         .text_color(theme.primary);
-    let key_style = Style::new().w(KEY_WIDTH).font_size(HEADING_FONT_PX);
+    let key_style = Style::new()
+        .w(measure_widest_key(metrics))
+        .font_size(HEADING_FONT_PX);
     let value_style = ui.style_text_muted();
     let pairs = Style::new().row().wrap().center_main().gap(GROUP_GAP);
     ui.container(pairs, |ui| {
@@ -525,6 +535,15 @@ fn write_shortcuts(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
             });
         }
     });
+}
+
+fn measure_widest_key(metrics: &mut impl FontMetrics) -> u16 {
+    let widest = (SHORTCUT_GROUPS.iter())
+        .flat_map(|group| group.shortcuts)
+        .map(|&(key, _)| measure_text_width(metrics, key, HEADING_FONT_PX))
+        .max()
+        .unwrap_or(0);
+    widest.clamp(0, i32::from(u16::MAX)) as u16
 }
 
 fn build_licenses(ui: &mut Ui<&mut LayoutSolver>) {
@@ -1022,7 +1041,9 @@ mod tests {
     use crate::data_dir::DataDir;
     use crate::data_dir::tests::TempDir;
     use crate::glyphs::HostFonts;
-    use crate::layout::tests::{DeterministicFonts, collect_dot_colors, find_element};
+    use crate::layout::tests::{
+        DeterministicAtlas, DeterministicFonts, collect_dot_colors, find_element,
+    };
     use crate::layout::{ClipRect, NodeRect};
     use crate::settings::tests::read_temp_settings;
     use crate::settings::{CrashReports, Settings};
@@ -1042,7 +1063,11 @@ mod tests {
     fn the_licenses_page_shows_the_license_of_inter_and_of_cascadia_mono() {
         let mut solver = LayoutSolver::new();
         let mut ui = solver.begin_host_frame(0);
-        HostPage::Licenses.build(&mut ui, &SettingsState::default());
+        HostPage::Licenses.build(
+            &mut ui,
+            &SettingsState::default(),
+            &mut DeterministicAtlas::default(),
+        );
         let texts: Vec<&str> = (0..solver.elements().len())
             .map(|index| solver.get_element_text(index))
             .collect();
@@ -1064,7 +1089,11 @@ mod tests {
         let mut solver = LayoutSolver::new();
         for (inner_w, shape) in cases {
             let mut ui = solver.begin_host_frame(0);
-            HostPage::Home.build(&mut ui, &SettingsState::default());
+            HostPage::Home.build(
+                &mut ui,
+                &SettingsState::default(),
+                &mut DeterministicAtlas::default(),
+            );
             let viewport = ClipRect::from_viewport(0, 0, inner_w + 2 * padding, 2000);
             solver.solve(
                 viewport,
@@ -1103,13 +1132,68 @@ mod tests {
         }
     }
 
+    // Catches a column of keys wider than the widest key, which leaves a gap past COLUMN_GAP, and a label that starts at
+    // another place in one section than in another.
+    #[test]
+    fn every_shortcut_label_starts_one_gap_after_the_widest_key_in_every_section() {
+        let mut fonts = DeterministicFonts::default();
+        let widest_key = (SHORTCUT_GROUPS.iter())
+            .flat_map(|group| group.shortcuts)
+            .map(|&(key, _)| measure_text_width(&mut fonts.metrics, key, HEADING_FONT_PX))
+            .max()
+            .unwrap();
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0);
+        HostPage::Home.build(&mut ui, &SettingsState::default(), &mut fonts.metrics);
+        let viewport = ClipRect::from_viewport(0, 0, 4000, 2000);
+        let scrolls = crate::scroll::ScrollStates::default();
+        solver.solve(
+            viewport,
+            &scrolls,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut fonts,
+            &mut [],
+        );
+        let elements = solver.elements();
+        let find_children = |parent: usize| -> Vec<usize> {
+            (parent + 1..elements.len())
+                .filter(|&index| elements[index].parent_idx as usize == parent)
+                .collect()
+        };
+        let group_w = i32::from(GROUP_WIDTH);
+        let rows: Vec<[i32; 2]> = (1..elements.len())
+            .filter(|&index| solver.get_node_rect(elements[index].parent_idx as usize).w == group_w)
+            .filter_map(|index| match find_children(index)[..] {
+                [key, label] => {
+                    let group = solver.get_node_rect(elements[index].parent_idx as usize);
+                    let [key, label] = [key, label].map(|child| solver.get_node_rect(child));
+                    Some([label.x - group.x, label.x - (key.x + widest_key)])
+                }
+                _ => None,
+            })
+            .collect();
+        let count: usize = SHORTCUT_GROUPS
+            .iter()
+            .map(|group| group.shortcuts.len())
+            .sum();
+        assert_eq!(rows.len(), count);
+        let label_start = rows[0][0];
+        for [start, gap] in rows {
+            assert_eq!([start, gap], [label_start, i32::from(COLUMN_GAP)]);
+        }
+    }
+
     // Catches a settings button that keeps its action while the action can change nothing, a disabled button the page repaints over the disabled look of style_button or gives a record, and a press on a disabled button that lands on an id with an action
     #[test]
     fn a_settings_button_carries_its_action_only_while_the_action_can_change_something() {
         let collect_actions = |settings: &SettingsState| -> Vec<SettingsAction> {
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0);
-            HostPage::Settings.build(&mut ui, settings);
+            HostPage::Settings.build(&mut ui, settings, &mut DeterministicAtlas::default());
             (solver.elements().iter())
                 .filter_map(|element| find_settings_action(element.id, &settings.values))
                 .collect()
@@ -1362,7 +1446,7 @@ mod tests {
     fn solve_settings_page(settings: &SettingsState, pane_w: i32) -> LayoutSolver {
         let mut solver = LayoutSolver::new();
         let mut ui = solver.begin_host_frame(0);
-        HostPage::Settings.build(&mut ui, settings);
+        HostPage::Settings.build(&mut ui, settings, &mut DeterministicAtlas::default());
         let viewport = ClipRect::from_viewport(0, 0, pane_w, PANE_HEIGHT);
         solver.solve(
             viewport,

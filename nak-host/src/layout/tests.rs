@@ -11454,7 +11454,7 @@ fn every_page_of_the_host_passes_the_check_of_the_scroll_ids() {
     let settings = SettingsState::default();
     for page in [HostPage::Home, HostPage::Licenses, HostPage::Settings] {
         let mut ui = solver.begin_host_frame(0);
-        page.build(&mut ui, &settings);
+        page.build(&mut ui, &settings, &mut DeterministicAtlas::default());
         assert!(solver.find_root_scroll().is_some());
         assert_eq!(solver.frame.check_scroll_ids(), Ok(()));
     }

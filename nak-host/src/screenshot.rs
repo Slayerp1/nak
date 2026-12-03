@@ -98,9 +98,11 @@ pub fn write_screenshot(
         ..FrameContext::default()
     };
     let mut timings = FrameTimings::default();
+    let mut fonts = HostFonts::new();
     // @INVARIANT A screenshot gets the environment of no user, so the same page gives the same picture on every machine
     view.start_guest_input(&HostEnvironment::default());
-    if let Some(job) = view.dispatch_render(context, true, settings, &mut timings) {
+    let metrics = &mut fonts.metrics;
+    if let Some(job) = view.dispatch_render(context, true, settings, metrics, &mut timings) {
         let job = view.run_held_job(job);
         view.adopt_render(job, None, &mut timings);
     }
@@ -112,7 +114,6 @@ pub fn write_screenshot(
         height: size.height.into(),
     };
     let page_rect = ClipRect::from_viewport(0, 0, size.width.into(), size.height.into());
-    let mut fonts = HostFonts::new();
     let mut pixels = Vec::new();
     let mut has_deferred_pictures = true;
     while has_deferred_pictures {

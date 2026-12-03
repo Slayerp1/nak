@@ -187,6 +187,13 @@ const TEXT_FIELD_PADDING: u16 = 10;
 const TEXT_FIELD_FONT_SIZE: u16 = 14;
 const TEXT_AREA_PADDING_Y: u16 = 6;
 const TONE_FILL_ALPHA: u8 = 0x33;
+// One text for each icon, in the order of the codepoints from `icon::CLOSE`, so an icon added to `nak_abi::icon` without its
+// text here does not compile
+const ICON_TEXTS: [&str; icon::COUNT as usize] = [
+    "\u{E000}", "\u{E001}", "\u{E002}", "\u{E003}", "\u{E004}", "\u{E005}", "\u{E006}", "\u{E007}",
+    "\u{E008}", "\u{E009}", "\u{E00A}", "\u{E00B}", "\u{E00C}", "\u{E00D}", "\u{E00E}", "\u{E00F}",
+    "\u{E010}", "\u{E011}", "\u{E012}", "\u{E013}",
+];
 const BANNER_PANEL: u64 = id("nak_ui::banner");
 const MODAL_BACKDROP_ALPHA: u8 = 0xB0;
 const MODAL_PANEL: u64 = 1;
@@ -3796,23 +3803,11 @@ pub const fn calculate_tab_label_width(width: u16, active: bool, has_dots: bool)
 
 /// The single-character string that `Ui::text` draws as `ch`, or `""` if `ch` is not an `icon::*` constant.
 pub const fn icon_text(ch: char) -> &'static str {
-    match ch {
-        icon::CLOSE => "\u{E000}",
-        icon::MENU => "\u{E001}",
-        icon::RELOAD => "\u{E002}",
-        icon::SPLIT => "\u{E003}",
-        icon::DEVTOOLS => "\u{E004}",
-        icon::WARNING => "\u{E005}",
-        icon::NEW_VIEW => "\u{E006}",
-        icon::SETTINGS => "\u{E007}",
-        icon::LICENSES => "\u{E008}",
-        icon::MINUS => "\u{E009}",
-        icon::PLUS => "\u{E00A}",
-        icon::CHECK => "\u{E00B}",
-        icon::CHEVRON_RIGHT => "\u{E00F}",
-        icon::CHEVRON_DOWN => "\u{E010}",
-        icon::INFO => "\u{E011}",
-        _ => "",
+    let index = (ch as u32).wrapping_sub(icon::CLOSE as u32);
+    if index < icon::COUNT {
+        ICON_TEXTS[index as usize]
+    } else {
+        ""
     }
 }
 
@@ -4878,6 +4873,16 @@ mod tests {
         assert!(!ui.has_overflowed());
         ui.element(link.hover(Paint::new().bg(2)));
         assert!(ui.has_overflowed());
+    }
+
+    #[test]
+    fn every_icon_text_is_the_codepoint_of_its_icon() {
+        for index in 0..icon::COUNT {
+            let ch = char::from_u32(icon::CLOSE as u32 + index).unwrap();
+            let mut chars = icon_text(ch).chars();
+            assert_eq!([chars.next(), chars.next()], [Some(ch), None]);
+        }
+        assert_eq!(icon_text('a'), "");
     }
 
     // Catches an index that a guest keeps in `.data`, which happens once a field of the `new` of `ExtIndex` is other than 0

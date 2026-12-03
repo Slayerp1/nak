@@ -29,6 +29,8 @@ use nak_abi::nak_file::{
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
 pub(crate) const DATA_PICTURE: u32 = 1;
 pub(crate) const RODATA_PICTURE: u32 = 2;
+/// An ext word that the frame builders replace with the guest address of the title, the target of a link.
+pub(crate) const TITLE_ADDRESS: u32 = 0xFFFF_FFF0;
 pub(crate) const DOOM_IMAGE_VARIABLE: &str = "NAK_DOOM_IMAGE";
 const HEADER_BYTES: usize = size_of::<NakHeader>();
 const FIELD_STEPS_FLAG: i32 = 28;
@@ -319,6 +321,21 @@ pub(crate) fn build_extended_frame_image(
     ext_words: &[u32],
 ) -> Vec<u8> {
     build_storing_frame_image(elements, title, "", &[], &[], ext_words)
+}
+
+/// The guest of `build_extended_frame_image` that asks for the focus of `focus_id` in every frame.
+pub(crate) fn build_focusing_frame_image(
+    elements: &[UiElement],
+    title: &str,
+    ext_words: &[u32],
+    focus_id: u64,
+) -> Vec<u8> {
+    let focus_at = offset_of!(FrameContext, requested_focus_id) as i32;
+    let stores = [
+        (focus_id as u32, focus_at),
+        ((focus_id >> 32) as u32, focus_at + 4),
+    ];
+    build_storing_frame_image(elements, title, "", &stores, &[], ext_words)
 }
 
 /// The guest of `build_static_frame_image` that asks for a frame each time the ids under the pointer change.
@@ -736,13 +753,22 @@ fn build_storing_frame_image(
         .iter()
         .flat_map(|word| word.to_le_bytes())
         .collect();
+    let ext_words: Vec<u32> = (ext_words.iter())
+        .map(|&word| {
+            if word == TITLE_ADDRESS {
+                title_at
+            } else {
+                word
+            }
+        })
+        .collect();
     let data = [
         &field[..],
         &vec![0u8; STATIC_FIELD_BYTES - field.len()],
         bytemuck::cast_slice(&frame),
         title.as_bytes(),
         &vec![0u8; ext_start - title_end],
-        bytemuck::cast_slice(ext_words),
+        bytemuck::cast_slice(&ext_words),
     ]
     .concat();
     signed_image(header, &[code, data].concat())

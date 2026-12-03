@@ -22,17 +22,17 @@ use crate::view::image_decodes::ImageDecodes;
 use nak_abi::element::{
     A11Y_BUSY, A11Y_DISABLED, A11Y_EXPANDED, A11Y_MODAL, A11Y_TOGGLED, BORDER_BOTTOM, BORDER_LEFT,
     BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER,
-    EXT_IMAGE_BLOCK_WORDS, EXT_SIZING_BLOCK_WORDS, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK,
-    IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_CHECKBOX,
-    ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH,
-    ROLE_TAB, TEXT_INPUT_HEADER_SIZE, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
+    EXT_IMAGE_BLOCK_WORDS, EXT_LINK, EXT_LINK_BLOCK_WORDS, EXT_VIRTUAL_LIST_BLOCK_WORDS,
+    FONT_PX_MASK, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, PLACEMENT_TOP_LAYER, ROLE_BUTTON,
+    ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER,
+    ROLE_SWITCH, ROLE_TAB, TEXT_INPUT_HEADER_SIZE, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOLD, max_watch_entries};
 use nak_abi::icon;
 use nak_abi::nak_file::{NakHeader, SectionLayout};
 use nak_ui::{
     BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE,
-    IntoStyle, MAX_EXT_DEDUP_WORDS, Paint, Style, Theme, Tone, Variant, id, item_id, item_index,
+    IntoStyle, MAX_EXT_INDEX_RECORDS, Paint, Style, Theme, Tone, Variant, id, item_id, item_index,
     slider_permille_from_pointer, with_alpha,
 };
 
@@ -1117,7 +1117,7 @@ fn read_record(solver: &LayoutSolver, index: usize) -> &[u32] {
         0 => &[],
         ext_idx => {
             let record = &solver.frame.ext_words[ext_idx - 1..];
-            &record[..count_ext_record_words(record[0])]
+            &record[..count_ext_record_words(record).unwrap()]
         }
     }
 }
@@ -1654,11 +1654,13 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     );
     let rect = solver.get_node_rect(2);
     assert_eq!([rect.x, rect.y, rect.w, rect.h], [-8000, MAX_PX, 120, 68]);
+    let link = [EXT_LINK, 0, 0];
     let mut longest = full.to_vec();
-    longest[0] |= EXT_VIRTUAL_LIST;
+    longest[0] |= EXT_VIRTUAL_LIST | EXT_MORE;
     let height_word = 10;
     longest[height_word] = 0;
     longest.extend([MAX_VIRTUAL_PX; 2]);
+    longest.extend(link);
     assert_eq!(longest.len() + EXT_IMAGE_BLOCK_WORDS, MAX_EXT_RECORD_WORDS);
     arena.write_words(table, &longest);
     arena.ext = [table, longest.len() as u32];
@@ -1668,9 +1670,10 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         "a record with every block a column takes, the block of a virtual list among them, at its longest"
     );
     let mut pictured = full.to_vec();
-    pictured[0] |= EXT_IMAGE;
+    pictured[0] |= EXT_IMAGE | EXT_MORE;
     let mode = (IMAGE_MODE_BITS & !IMAGE_FIT_MASK) | IMAGE_FIT_NONE;
     pictured.extend([1 | 1 << 16, mode, 0, 0]);
+    pictured.extend(link);
     assert_eq!(
         pictured.len() + EXT_VIRTUAL_LIST_BLOCK_WORDS,
         MAX_EXT_RECORD_WORDS
@@ -6831,11 +6834,11 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
     assert_eq!(solver.frame.ext_words.len(), 110);
 }
 
-// Catches a bake that writes a copy of the record of a component for every element of a loop once that record sits past
-// the words the search reads, and a bake that drops a track name or a `cq_of` laid over a baked record
+// Catches a bake that writes a copy of the record of a component for every element of a loop once the index of the records
+// is full, and a bake that drops a track name or a `cq_of` laid over a baked record
 #[test]
 fn a_style_that_adds_nothing_keeps_its_record_and_a_name_merges_over_a_baked_record() {
-    let bounds = (MAX_EXT_DEDUP_WORDS / (1 + EXT_SIZING_BLOCK_WORDS) + 1) as u16;
+    let bounds = (MAX_EXT_INDEX_RECORDS + 1) as u16;
     let buttons = 50;
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
@@ -6854,7 +6857,6 @@ fn a_style_that_adds_nothing_keeps_its_record_and_a_name_merges_over_a_baked_rec
     });
     let first_button = 1 + usize::from(bounds);
     let button_ext_idx = solver.elements()[first_button].ext_idx;
-    assert!(button_ext_idx as usize > MAX_EXT_DEDUP_WORDS);
     let button_records = (first_button..first_button + buttons as usize)
         .filter(|&index| solver.elements()[index].ext_idx != button_ext_idx)
         .count();
@@ -6866,6 +6868,205 @@ fn a_style_that_adds_nothing_keeps_its_record_and_a_name_merges_over_a_baked_rec
     );
     let of_track = read_record(&solver, named + 1);
     assert_eq!([of_track[0], of_track[6]], [EXT_CQ_LERP, 2]);
+}
+
+// Catches a search of the ext table that steps over a record with a `mask2` by its first mask and lands inside its link
+// block, two links that share one record, and a style laid over a link that drops its target.
+#[test]
+fn a_bound_after_a_link_finds_its_record_and_a_style_over_a_link_keeps_its_target() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new(), |ui| {
+        ui.link_to(id("first"), "First", "/a");
+        ui.link_to(id("second"), "Second", "/a");
+        ui.element(Style::new().min_w(7).id(id("bound")));
+        ui.element(Style::new().min_w(7).id(id("same_bound")));
+        let card = ui.style_link_to(id("card"), Style::new().pad(4), "/b");
+        ui.element(card.min_w(10));
+    });
+    let [first, second, bound, same_bound, card] =
+        ["first", "second", "bound", "same_bound", "card"]
+            .map(|name| find_element(&solver, id(name)));
+    let ext_idx = |index: usize| solver.elements()[index].ext_idx;
+    assert_ne!(ext_idx(first), ext_idx(second));
+    assert_eq!(ext_idx(bound), ext_idx(same_bound));
+    let targets = [first, second, card].map(|index| solver.find_link(index));
+    assert_eq!(targets, [Some(Ok("/a")), Some(Ok("/a")), Some(Ok("/b"))]);
+    let card_record = read_record(&solver, card);
+    assert_eq!(card_record[1] & 0xFFFF, 10);
+}
+
+// Catches a link of either kind whose text a selection that crosses it leaves out of the copy
+#[test]
+fn a_selection_across_links_copies_their_text() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().row(), |ui| {
+        ui.text(Style::new(), "Read ");
+        ui.link_to(id("host"), "the guide", "/guide");
+        ui.text(Style::new(), " or ");
+        ui.link(id("guest"), "the notes");
+    });
+    solve_at(&mut solver, 800, 0);
+    let count = solver.elements().len();
+    let selection = TextSelection {
+        anchor: TextPos {
+            element_index: 0,
+            byte_offset: 0,
+        },
+        focus: TextPos {
+            element_index: count - 1,
+            byte_offset: usize::MAX,
+        },
+        element_count: count,
+    };
+    let copied = solver.collect_selected_text(selection).unwrap();
+    assert!(
+        copied.contains("the guide") && copied.contains("the notes"),
+        "{copied}"
+    );
+}
+
+// Catches a link of the Host that loses its target, an invalid target that fails the frame where it keeps the View, a
+// target past `MAX_ROUTE_LEN` from `nak-ui` taken as valid, and a link block on an element other than a link of the Host
+// kept as a link.
+#[test]
+fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_failing_the_frame() {
+    let mut arena = TestArena::new();
+    let rodata = arena.layout.rodata_offset;
+    arena.write_bytes(rodata, b"/gallery\xFF\xFE");
+    let block = |offset: u32, len: u32| [EXT_MORE, EXT_LINK, offset, len];
+    let past = MAX_ROUTE_LEN as u32 + 1;
+    let table = [
+        block(rodata, 8),
+        block(0, 0),
+        block(0, past),
+        block(rodata + 8, 2),
+    ]
+    .concat();
+    let table_bytes = arena.write_ext_table(&table);
+    let element = |id: u64, role: u8, record: u32| UiElement {
+        id,
+        parent_idx: 0,
+        role,
+        ext_idx: 1 + 4 * record,
+        ..UiElement::default()
+    };
+    let elements = [
+        UiElement {
+            parent_idx: u32::MAX,
+            ..UiElement::default()
+        },
+        element(1, ROLE_LINK, 0),
+        element(2, ROLE_LINK, 1),
+        element(3, ROLE_LINK, 2),
+        element(4, ROLE_LINK, 3),
+        element(5, ROLE_BUTTON, 0),
+        element(DISABLED_ID, ROLE_LINK, 0),
+        element(0, ROLE_LINK, 0),
+    ];
+    let mut solver = LayoutSolver::new();
+    arena.capture(&mut solver, &elements, table_bytes).unwrap();
+    let links: Vec<_> = (0..elements.len())
+        .map(|index| solver.find_link(index))
+        .collect();
+    let invalid = |reason| Some(Err(reason));
+    assert_eq!(
+        links,
+        [
+            None,
+            Some(Ok("/gallery")),
+            invalid(InvalidLink::Empty),
+            invalid(InvalidLink::TooLong),
+            invalid(InvalidLink::NotUtf8),
+            None,
+            None,
+            None
+        ]
+    );
+
+    let mut ui = solver.begin_host_frame(0);
+    ui.link_to(id("long"), "Long", &"a".repeat(MAX_ROUTE_LEN + 1));
+    let long = find_element(&solver, id("long"));
+    assert_eq!(solver.find_link(long), invalid(InvalidLink::TooLong));
+}
+
+// Catches Pass 0 that copies the target of an element other than a link of the Host, and a target that fails UTF-8 whose
+// dropped bytes stay outside the text budget of the frame
+#[test]
+fn pass0_reads_only_the_range_of_another_element_and_counts_a_dropped_target_against_the_text_budget()
+ {
+    let mut arena = TestArena::new();
+    let rodata = arena.layout.rodata_offset;
+    let len = MAX_ROUTE_LEN as u32;
+    arena.write_bytes(rodata, &[0xFF; MAX_ROUTE_LEN]);
+    let table_bytes = arena.write_ext_table(&[EXT_MORE, EXT_LINK, rodata, len]);
+    let links = MAX_FRAME_ARENA_SIZE / len + 1;
+    let elements = |role: u8, count: u32| {
+        let root = UiElement {
+            parent_idx: u32::MAX,
+            ..UiElement::default()
+        };
+        let element = |index: u32| UiElement {
+            id: u64::from(index) + 1,
+            parent_idx: 0,
+            role,
+            ext_idx: 1,
+            ..UiElement::default()
+        };
+        [root]
+            .into_iter()
+            .chain((0..count).map(element))
+            .collect::<Vec<_>>()
+    };
+    let mut solver = LayoutSolver::new();
+    arena
+        .capture(&mut solver, &elements(ROLE_BUTTON, links), table_bytes)
+        .unwrap();
+    let overflow = arena.capture(&mut solver, &elements(ROLE_LINK, links), table_bytes);
+    assert!(matches!(overflow, Err(LayoutError::TextScratchOverflow)));
+}
+
+// Catches a `mask2` that the scaled sizing block of an overlapping record leaves changed, and a box in device pixels whose
+// copy of its record loses its `mask2` and its link block.
+#[test]
+fn a_scale_keeps_the_mask2_pass0_checked_and_a_device_box_copies_its_whole_record() {
+    let mut arena = TestArena::new();
+    // The bounds of the sizing block of the first record hold the mask word and the `mask2` of the second
+    let table = [EXT_SIZING, EXT_MORE, EXT_LINK, 0, 0];
+    let table_bytes = arena.write_ext_table(&table);
+    let elements = [
+        UiElement {
+            parent_idx: u32::MAX,
+            ..UiElement::default()
+        },
+        UiElement {
+            parent_idx: 0,
+            ext_idx: 1,
+            ..UiElement::default()
+        },
+        UiElement {
+            parent_idx: 0,
+            ext_idx: 2,
+            ..UiElement::default()
+        },
+    ];
+    let mut solver = LayoutSolver::new();
+    arena.capture(&mut solver, &elements, table_bytes).unwrap();
+    solver.set_scale(2000);
+    solve_at(&mut solver, 400, 0);
+    assert_eq!(solver.frame.ext_words[1..3], [EXT_MORE, EXT_LINK]);
+
+    let mut ui = solver.begin_host_frame(0);
+    let bounded = ui.bake(Style::new().max_w(32));
+    let linked = ui.style_link_to(id("link"), bounded, "/a");
+    ui.device_px_container(linked, |_| {});
+    solver.set_scale(1250);
+    solve_at(&mut solver, 400, 0);
+    let record = read_record(&solver, find_element(&solver, id("link")));
+    let first = count_first_mask_words(record[0]);
+    assert_eq!(record.len(), first + 1 + EXT_LINK_BLOCK_WORDS);
+    assert_eq!(record[first], EXT_LINK);
 }
 
 // Catches a paint pass that builds the owners table for a frame whose records hold only bounds, which walks every element of the frame.
@@ -11194,7 +11395,15 @@ fn each_refusal_prints_its_sentence_and_a_valid_frame_keeps_its_scroll_records_i
         ),
         (
             LayoutError::InvalidElementExt { index: 2 },
-            "the ext record of element 2 is malformed, moves an element in the flow by an offset, or holds the fit, the sampling or the opacity of a picture on an element that is no picture",
+            "the ext record of element 2 is malformed, moves an element in the flow by an offset, holds the fit, the sampling or the opacity of a picture on an element other than a picture, or sets a reserved bit of a link block",
+        ),
+        (
+            LayoutError::LinkSliceOutOfBounds {
+                index: 4,
+                offset: 0x3000,
+                len: 7,
+            },
+            "the 7 bytes of the link target of element 4 at 0x00003000 lie outside the readable memory of the guest",
         ),
     ];
     for (error, sentence) in sentences {

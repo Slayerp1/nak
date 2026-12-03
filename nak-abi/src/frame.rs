@@ -47,9 +47,10 @@ pub const FRAME_INPUT_TEXT_SUBMITTED: u32 = 1 << 2;
 /// frame after the View was hidden. The Host draws none of its elements, the pointer is at -1, and the edits of a field
 /// wait for the View to show again.
 pub const FRAME_INPUT_HIDDEN: u32 = 1 << 3;
-/// Set by the Host in `FrameContext::input_flags` in the first frame after a View that was hidden shows again.
+/// Set by the Host in the `input_flags` of `FrameContext` in the first frame after a View that was hidden shows again.
 pub const FRAME_INPUT_SHOWN: u32 = 1 << 4;
-/// Reserved for the frame after the route of the View changed.
+/// Set by the Host in the `input_flags` of `FrameContext` in the first frame after the route of the View changed, a change of
+/// only the fragment included, and after a link to the address on screen, which keeps the route. Frame 0 holds 0.
 pub const FRAME_INPUT_ROUTE_CHANGED: u32 = 1 << 5;
 /// Reserved for the last frame before the View closes.
 pub const FRAME_INPUT_CLOSING: u32 = 1 << 7;

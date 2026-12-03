@@ -36,7 +36,7 @@ use nak_abi::element::{
     CURSOR_AUTO, DEFAULT_FONT_PX, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID,
     EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT,
     EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE,
-    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_MASK_BITS, EXT_OFFSET,
+    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_MORE, EXT_MORE_BITS, EXT_OFFSET,
     EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
     EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
     EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT,
@@ -54,6 +54,7 @@ use nak_abi::element::{
     PLACEMENT_TOP_LAYER_HOVER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION,
     ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement,
     WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, count_ext_record_words, count_ext_words_before,
+    count_first_mask_words, read_link_block,
 };
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext,
@@ -61,7 +62,8 @@ use nak_abi::frame::{
 };
 use nak_abi::icon;
 use nak_abi::nak_file::{MAX_FRAME_ARENA_SIZE, MAX_TITLE_SIZE, is_forbidden_metadata_char};
-use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
+use nak_abi::wire::MAX_ROUTE_LEN;
+use nak_ui::{ElementSink, ExtIndex, HostSink, SELECTION_COLOR, TextPart, Theme, Ui};
 use scroll::{CLOSES_ALL, OpenScroll};
 use sticky::StickyNode;
 pub use top_layer::{CutText, GroupStep, OpenLayer, PressDismissals, TipTrigger};
@@ -177,7 +179,8 @@ const EXT_COMPONENTS: u32 = EXT_HOVER_PAINT
     | EXT_IMAGE
     | EXT_DRAG_CAPTURE
     | EXT_CURSOR_MASK
-    | EXT_BORDER_SIDES_MASK;
+    | EXT_BORDER_SIDES_MASK
+    | EXT_MORE;
 const OFFSET_PERMILLE_BITS: u32 = EXT_OFFSET_X_PERMILLE | EXT_OFFSET_Y_PERMILLE;
 // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of text, so a `.nak` that aliases
 // 10,000 elements onto one multi-MB string cannot turn Passes 1, 3 and 4 into gigabytes of glyph work.
@@ -422,6 +425,11 @@ pub enum LayoutError {
         offset: u32,
         len: u32,
     },
+    LinkSliceOutOfBounds {
+        index: usize,
+        offset: u32,
+        len: u32,
+    },
     InvalidUtf8 {
         index: usize,
     },
@@ -521,6 +529,10 @@ impl fmt::Display for LayoutError {
                 f,
                 "the {len} bytes of text of element {index} at {offset:#010x} lie outside the readable memory of the guest"
             ),
+            Self::LinkSliceOutOfBounds { index, offset, len } => write!(
+                f,
+                "the {len} bytes of the link target of element {index} at {offset:#010x} lie outside the readable memory of the guest"
+            ),
             Self::InvalidUtf8 { index } => {
                 write!(f, "the text of element {index} is no valid UTF-8")
             }
@@ -556,7 +568,7 @@ impl fmt::Display for LayoutError {
             ),
             Self::InvalidElementExt { index } => write!(
                 f,
-                "the ext record of element {index} is malformed, moves an element in the flow by an offset, or holds the fit, the sampling or the opacity of a picture on an element that is no picture"
+                "the ext record of element {index} is malformed, moves an element in the flow by an offset, holds the fit, the sampling or the opacity of a picture on an element other than a picture, or sets a reserved bit of a link block"
             ),
             Self::InvalidExtTable {
                 ext_offset,
@@ -821,6 +833,23 @@ pub struct TextInput {
     pub text_len     : u32,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum InvalidLink {
+    Empty,
+    TooLong,
+    NotUtf8,
+}
+
+impl fmt::Display for InvalidLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("the target of the link is empty"),
+            Self::TooLong => write!(f, "the target of the link passes {MAX_ROUTE_LEN} bytes"),
+            Self::NotUtf8 => f.write_str("the target of the link is not valid UTF-8"),
+        }
+    }
+}
+
 // @PERF The snapshot puts every element on one cache line, and with the 64 byte element the fresh solve of the
 // dashboard measured 2.8 % and the drag solve 1.3 % faster than with 56 bytes at an 8-byte alignment. The alignment
 // sits on this wrapper so `UiElement`, `Style` and the stack frames that hold them keep the alignment of 8
@@ -851,6 +880,7 @@ pub struct CapturedFrame {
     encoded_leaves     : Vec<EncodedLeaf>,
     text_inputs        : Vec<TextInput>,
     ext_words          : Vec<u32>,
+    ext_index          : Box<ExtIndex>,
     logical_ext_words  : Vec<u32>,
     device_px_elements : Vec<u32>,
     watched            : Vec<u32>,
@@ -876,6 +906,7 @@ pub struct CapturedFrame {
     has_cursor_hints   : bool,
     has_fit_content    : bool,
     has_cut_tips       : bool,
+    links              : Vec<FrameLink>,
     optionals          : Vec<u32>,
 }
 
@@ -943,14 +974,19 @@ impl CapturedFrame {
                 CacheAlignedElement(scale_element(&elem.0, scale_permille))
             }));
             // @SECURITY The record of one element can start inside the sizing block of another, so a block written here can
-            // land on the mask of another record. Every mask goes back to the word Pass 0 checked, so every index a reader
-            // takes from a mask is the checked one, and an overlap leaves garbage in data words only, which every reader
-            // takes as `u16` halves or clamps. A weight byte it changes reads as 1 to 255 and counts only on the axis its
-            // element expands on, a weight the guest could write itself
+            // land on the mask or the `mask2` of another record. Every mask and `mask2` goes back to the word Pass 0
+            // checked, so every index a reader takes from a mask is the checked one, and an overlap leaves garbage in data
+            // words only, which every reader takes as `u16` halves or clamps. A weight byte it changes reads as 1 to 255
+            // and counts only on the axis its element expands on, a weight the guest could write itself
             if has_sizing {
                 for elem in logical_elements.iter().filter(|elem| elem.0.ext_idx != 0) {
                     let mask_at = elem.0.ext_idx as usize - 1;
-                    ext_words[mask_at] = logical_ext_words[mask_at];
+                    let mask = logical_ext_words[mask_at];
+                    ext_words[mask_at] = mask;
+                    if (mask & EXT_MORE) != 0 {
+                        let mask2_at = mask_at + count_first_mask_words(mask);
+                        ext_words[mask2_at] = logical_ext_words[mask2_at];
+                    }
                 }
             }
             // A box in device pixels reads its bounds from a copy of its record, because the host sink can share a
@@ -960,9 +996,10 @@ impl CapturedFrame {
                 let mut elem = logical_elements[index as usize];
                 if (elem.0.layout_flags & LAYOUT_HOST_SIZED) != 0 && elem.0.ext_idx != 0 {
                     let start = elem.0.ext_idx as usize - 1;
-                    let end = start + count_ext_record_words(logical_ext_words[start]);
+                    let record = &logical_ext_words[start..];
+                    let words = count_ext_record_words(record).unwrap_or(record.len());
                     elem.0.ext_idx = ext_words.len() as u32 + 1;
-                    ext_words.extend_from_slice(&logical_ext_words[start..end]);
+                    ext_words.extend_from_slice(&record[..words]);
                 }
                 elements[index as usize] = elem;
             }
@@ -1005,6 +1042,7 @@ impl CapturedFrame {
         self.encoded_leaves.clear();
         self.text_inputs.clear();
         self.ext_words.clear();
+        self.ext_index.clear();
         self.watched.clear();
         self.scroll_containers.clear();
         self.scroll_anchors.clear();
@@ -1028,6 +1066,27 @@ impl CapturedFrame {
         self.has_fit_content = false;
         self.has_cut_tips = false;
         self.optionals.clear();
+        self.links.clear();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_link(&mut self, index: usize, element: &UiElement) {
+        let record = &self.ext_words[element.ext_idx as usize - 1..];
+        let Some([start, len]) = read_link_block(record) else {
+            return;
+        };
+        if !is_host_link(element) {
+            return;
+        }
+        let target = match find_invalid_link_len(len) {
+            Some(invalid) => LinkTarget::Invalid(invalid),
+            None => LinkTarget::Valid { start, len },
+        };
+        self.links.push(FrameLink {
+            index: index as u32,
+            target,
+        });
     }
 
     fn validate_pass0(
@@ -1052,6 +1111,7 @@ impl CapturedFrame {
         self.hover_anchors.clear();
         self.view_sized.clear();
         self.optionals.clear();
+        self.links.clear();
         self.holds_cq_lengths = false;
         self.awaits_cq_nodes = false;
         let ctx = arena.read_frame_context();
@@ -1108,7 +1168,9 @@ impl CapturedFrame {
             virtual_lists: &mut self.virtual_lists,
             view_sized: &mut self.view_sized,
             optionals: &mut self.optionals,
+            links: &mut self.links,
             readable_tail,
+            dropped_link_bytes: 0,
             has_invalid_text: false,
             awaits_cq_nodes: false,
             has_cursor_hints: false,
@@ -2155,6 +2217,28 @@ impl LayoutSolver {
         self.find_topmost_visible(|index, node| {
             node.clip_rect.contains(mouse_x, mouse_y) && self.frame.elements()[index].id != 0
         })
+    }
+
+    pub fn find_link(&self, index: usize) -> Option<Result<&str, InvalidLink>> {
+        let links = &self.frame.links;
+        let at = links
+            .binary_search_by_key(&(index as u32), |link| link.index)
+            .ok()?;
+        Some(match links[at].target {
+            LinkTarget::Valid { start, len } => {
+                Ok(&self.frame.text_scratch[start as usize..(start + len) as usize])
+            }
+            LinkTarget::Invalid(reason) => Err(reason),
+        })
+    }
+
+    pub fn find_link_at(
+        &self,
+        mouse_x: i32,
+        mouse_y: i32,
+    ) -> Option<(usize, Result<&str, InvalidLink>)> {
+        let index = self.find_hot_index(mouse_x, mouse_y)?;
+        Some((index, self.find_link(index)?))
     }
 
     pub fn hit_test(&self, mouse_x: i32, mouse_y: i32) -> u64 {
@@ -5953,6 +6037,10 @@ impl ElementSink for &mut LayoutSolver {
             element.layout_flags |= LAYOUT_HOST_VIRTUAL;
             self.frame.record_virtual_list(element.parent_idx, ext_idx);
         }
+        if (mask & EXT_MORE) != 0 {
+            let index = self.frame.elements.len();
+            self.frame.record_link(index, &element);
+        }
         if (element.layout_flags & (SCROLL_BITS | STICKY_BITS | LAYOUT_OPTIONAL)) != 0 {
             self.frame.record_marked_element(&mut element);
         }
@@ -6011,7 +6099,7 @@ impl ElementSink for &mut LayoutSolver {
     }
 
     fn find_ext_idx(&self, record: &[u32]) -> u32 {
-        find_ext_idx(&self.frame.ext_words, record)
+        self.frame.ext_index.find(&self.frame.ext_words, record)
     }
 
     fn write_ext(&mut self, record: &[u32]) -> u32 {
@@ -6030,7 +6118,9 @@ impl ElementSink for &mut LayoutSolver {
         let mask = record.first().copied().unwrap_or(0);
         self.frame.awaits_cq_nodes |= (mask & EXT_CQ_LERP) != 0;
         self.frame.has_cursor_hints |= (mask & EXT_CURSOR_MASK) != 0;
-        (self.frame.ext_words.len() - record.len()) as u32 + 1
+        let ext_idx = (self.frame.ext_words.len() - record.len()) as u32 + 1;
+        self.frame.ext_index.insert(record, ext_idx);
+        ext_idx
     }
 
     fn mark_root(&mut self, _element_count: u32) {}
@@ -6653,6 +6743,18 @@ struct CapturedLeaf {
     host_flags: u32,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct FrameLink {
+    index: u32,
+    target: LinkTarget,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum LinkTarget {
+    Valid { start: u32, len: u32 },
+    Invalid(InvalidLink),
+}
+
 /// The mask of a record Pass 0 checked, with word 3 of its sizing block, the lengths of the View, or 0 when it lacks the block.
 #[derive(Copy, Clone)]
 struct CheckedRecord {
@@ -6663,25 +6765,27 @@ struct CheckedRecord {
 /// The body of Pass 0 that `GuestArena::read_elements` runs on each element, with the parts of `CapturedFrame` it fills.
 #[rustfmt::skip]
 struct Pass0Visitor<'a> {
-    ext_words         : &'a [u32],
-    snap_text_offsets : &'a mut Vec<u32>,
-    text_bytes        : &'a mut Vec<u8>,
-    rgba_scratch      : &'a mut Vec<u8>,
-    encoded_pictures  : &'a mut Vec<EncodedPicture>,
-    encoded_leaves    : &'a mut Vec<EncodedLeaf>,
-    images            : &'a mut EncodedImages,
-    text_inputs       : &'a mut Vec<TextInput>,
-    scroll_containers : &'a mut Vec<ScrollContainer>,
-    stickies          : &'a mut Vec<StickyNode>,
-    top_layers        : &'a mut Vec<TopLayer>,
-    virtual_lists     : &'a mut Vec<VirtualList>,
-    view_sized        : &'a mut Vec<ViewSized>,
-    optionals         : &'a mut Vec<u32>,
-    readable_tail     : u32,
-    has_invalid_text  : bool,
-    awaits_cq_nodes   : bool,
-    has_cursor_hints  : bool,
-    has_fit_content   : bool,
+    ext_words          : &'a [u32],
+    snap_text_offsets  : &'a mut Vec<u32>,
+    text_bytes         : &'a mut Vec<u8>,
+    rgba_scratch       : &'a mut Vec<u8>,
+    encoded_pictures   : &'a mut Vec<EncodedPicture>,
+    encoded_leaves     : &'a mut Vec<EncodedLeaf>,
+    images             : &'a mut EncodedImages,
+    text_inputs        : &'a mut Vec<TextInput>,
+    scroll_containers  : &'a mut Vec<ScrollContainer>,
+    stickies           : &'a mut Vec<StickyNode>,
+    top_layers         : &'a mut Vec<TopLayer>,
+    virtual_lists      : &'a mut Vec<VirtualList>,
+    view_sized         : &'a mut Vec<ViewSized>,
+    optionals          : &'a mut Vec<u32>,
+    links              : &'a mut Vec<FrameLink>,
+    readable_tail      : u32,
+    dropped_link_bytes : usize,
+    has_invalid_text   : bool,
+    awaits_cq_nodes    : bool,
+    has_cursor_hints   : bool,
+    has_fit_content    : bool,
 }
 
 impl ElementVisitor for Pass0Visitor<'_> {
@@ -6731,9 +6835,18 @@ impl ElementVisitor for Pass0Visitor<'_> {
             }
             // @PERF A record with a lengths block, a cursor hint, a virtual block or an image block is checked inside the
             // branch of the sizing block, so a record with paints only passes one test here, as it did before the lengths
-            if (mask & (EXT_SIZING | EXT_CQ_LERP | EXT_CURSOR_MASK | EXT_VIRTUAL_LIST | EXT_IMAGE))
+            if (mask
+                & (EXT_SIZING
+                    | EXT_CQ_LERP
+                    | EXT_CURSOR_MASK
+                    | EXT_VIRTUAL_LIST
+                    | EXT_IMAGE
+                    | EXT_MORE))
                 != 0
             {
+                if (mask & EXT_MORE) != 0 {
+                    self.capture_link(arena, index, elem)?;
+                }
                 if (mask & (EXT_SIZING | EXT_IMAGE)) != 0 {
                     // @SECURITY The bit the Host sets here would hide the same bit of the guest from the walk that finds
                     // the first unsupported element, so the guest bit fails the element now
@@ -6802,6 +6915,68 @@ impl Pass0Visitor<'_> {
         // @INVARIANT `append_slice` copies exactly `text_len` bytes, so the element keeps its `text_len`
         self.snap_text_offsets[index] = start as u32;
         self.has_invalid_text |= is_continuation_byte_at(self.text_bytes, start);
+        Ok(())
+    }
+
+    // @SECURITY The block is checked on every element, and only a link of the Host keeps its target. A target outside the
+    // memory of the guest fails the frame as a text does, while a target that is empty, too long or not UTF-8 marks the
+    // link invalid, since the targets of a chat come from what people post
+    #[cold]
+    #[inline(never)]
+    fn capture_link(
+        &mut self,
+        arena: &GuestArena,
+        index: usize,
+        elem: &UiElement,
+    ) -> Result<(), LayoutError> {
+        let record = &self.ext_words[elem.ext_idx as usize - 1..];
+        let Some([offset, len]) = read_link_block(record) else {
+            return Ok(());
+        };
+        if (len >> 16) != 0 {
+            return Err(LayoutError::InvalidElementExt { index });
+        }
+        let invalid = find_invalid_link_len(len);
+        let out_of_bounds = LayoutError::LinkSliceOutOfBounds { index, offset, len };
+        if !is_host_link(elem) {
+            let is_readable = invalid.is_some()
+                || arena
+                    .read_prefix(offset, len, self.readable_tail, &mut [])
+                    .is_some();
+            return if is_readable {
+                Ok(())
+            } else {
+                Err(out_of_bounds)
+            };
+        }
+        let start = self.text_bytes.len();
+        let target = if let Some(invalid) = invalid {
+            LinkTarget::Invalid(invalid)
+        } else {
+            let budget = MAX_TEXT_BYTES.saturating_sub(self.dropped_link_bytes);
+            let copied =
+                arena.append_slice(offset, len, self.readable_tail, budget, self.text_bytes);
+            if let Err(error) = copied {
+                return Err(match error {
+                    AppendError::InvalidRange => out_of_bounds,
+                    AppendError::OutputFull => LayoutError::TextScratchOverflow,
+                });
+            }
+            if str::from_utf8(&self.text_bytes[start..]).is_ok() {
+                LinkTarget::Valid {
+                    start: start as u32,
+                    len,
+                }
+            } else {
+                self.text_bytes.truncate(start);
+                self.dropped_link_bytes += len as usize;
+                LinkTarget::Invalid(InvalidLink::NotUtf8)
+            }
+        };
+        self.links.push(FrameLink {
+            index: index as u32,
+            target,
+        });
         Ok(())
     }
 
@@ -7210,9 +7385,10 @@ fn capture_title(
     Ok(())
 }
 
-// @SECURITY A record lies whole inside the table, its mask names a component and no unknown bit, the reserved bits of its
-// sizing, lengths and track blocks are 0, its lengths of the View are at most `MAX_VIEW_PERMILLE`, a lengths block moves
-// at least one length and a font in `1..=FONT_PX_MASK`, a track has a floor below its ceil, its offsets lie inside their
+// @SECURITY A record lies whole inside the table, its mask names a component, a `mask2` names a block and holds only known
+// bits, the reserved bits of its sizing, lengths and track blocks are 0, its lengths of the View are at most
+// `MAX_VIEW_PERMILLE`, a lengths block moves at least one length and a font in `1..=FONT_PX_MASK`, a track has a floor
+// below its ceil, its offsets lie inside their
 // bounds and its cursor hint is at most `MAX_CURSOR`, so every block it names is read inside the copy, a length of the
 // View stays inside the View, a progress never divides by 0, an offset moves an overlay or a sticky element by at most
 // `MAX_OFFSET_PX` or ten times its base, the inner size of the parent of an overlay and the content box of the scroll
@@ -7244,11 +7420,17 @@ fn read_valid_layout_record(
     mask: u32,
     layout_flags: u32,
 ) -> Option<CheckedRecord> {
-    let end = start + count_ext_record_words(mask);
-    if (mask & !EXT_MASK_BITS) != 0 || (mask & EXT_COMPONENTS) == 0 || end > ext_words.len() {
+    let end = start + count_ext_record_words(&ext_words[start..])?;
+    if (mask & EXT_COMPONENTS) == 0 || end > ext_words.len() {
         return None;
     }
     let record = &ext_words[start..end];
+    if (mask & EXT_MORE) != 0 {
+        let mask2 = record[count_first_mask_words(mask)];
+        if mask2 == 0 || (mask2 & !EXT_MORE_BITS) != 0 {
+            return None;
+        }
+    }
     let view = if (mask & EXT_SIZING) != 0 {
         record[count_ext_words_before(mask, EXT_SIZING) + 3]
     } else {
@@ -7330,6 +7512,18 @@ fn has_valid_layout_blocks(record: &[u32], layout_flags: u32) -> bool {
     };
     is_inside(record[block], EXT_OFFSET_X_PERMILLE)
         && is_inside(record[block + 1], EXT_OFFSET_Y_PERMILLE)
+}
+
+fn is_host_link(elem: &UiElement) -> bool {
+    elem.role == ROLE_LINK && elem.id != 0 && elem.id != DISABLED_ID
+}
+
+fn find_invalid_link_len(len: u32) -> Option<InvalidLink> {
+    match len {
+        0 => Some(InvalidLink::Empty),
+        len if len as usize > MAX_ROUTE_LEN => Some(InvalidLink::TooLong),
+        _ => None,
+    }
 }
 
 // @SECURITY Pass 0 refuses a `LAYOUT_HOST_SIZED` the guest wrote and sets it on a picture and on a record with a sizing

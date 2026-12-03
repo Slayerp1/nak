@@ -28,13 +28,17 @@ const ALT: Chord = Chord {
     alt: Some(true),
     shift: None,
 };
+const ALT_ALONE: Chord = Chord {
+    shift: Some(false),
+    ..ALT
+};
 const ALT_SHIFT: Chord = Chord {
     shift: Some(true),
     ..ALT
 };
 // @INVARIANT The first row that matches a key wins, so a row with Shift comes before the same key with either
 #[rustfmt::skip]
-const SHORTCUTS: [Shortcut; 19] = [
+const SHORTCUTS: [Shortcut; 21] = [
     shortcut(ANY,            ShortcutKey::Named(NamedKey::F5),         ShellAction::Reload,                           "F5"),
     shortcut(ANY,            ShortcutKey::Named(NamedKey::F12),        ShellAction::DevTools,                         "F12"),
     shortcut(CONTROL_SHIFT,  ShortcutKey::Named(NamedKey::Tab),        ShellAction::CycleTab { is_backward: true },   "Ctrl+Shift+Tab"),
@@ -43,6 +47,8 @@ const SHORTCUTS: [Shortcut; 19] = [
     shortcut(ALT,            ShortcutKey::Named(NamedKey::Enter),      ShellAction::OpenInNewTab,                     "Alt+Enter"),
     shortcut(ALT_SHIFT,      ShortcutKey::Code(KeyCode::Backslash),    ShellAction::PreviousSplit,                    "Alt+Shift+\\"),
     shortcut(ALT,            ShortcutKey::Code(KeyCode::Backslash),    ShellAction::Split,                            "Alt+\\"),
+    shortcut(ALT_ALONE,      ShortcutKey::Named(NamedKey::ArrowLeft),  ShellAction::Back,                             "Alt+Left"),
+    shortcut(ALT_ALONE,      ShortcutKey::Named(NamedKey::ArrowRight), ShellAction::Forward,                          "Alt+Right"),
     shortcut(ALT,            ShortcutKey::Code(KeyCode::Digit1),       ShellAction::SelectView(0),                    "Alt+1"),
     shortcut(ALT,            ShortcutKey::Code(KeyCode::Digit2),       ShellAction::SelectView(1),                    "Alt+2"),
     shortcut(ALT,            ShortcutKey::Code(KeyCode::Digit3),       ShellAction::SelectView(2),                    "Alt+3"),
@@ -66,6 +72,8 @@ const SECOND_RELOAD: Shortcut = shortcut(
 /// The actions a shortcut runs. A tab, a View and a split take their ids from the state of the shell.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum ShellAction {
+    Back,
+    Forward,
     Reload,
     DevTools,
     CycleTab { is_backward: bool },

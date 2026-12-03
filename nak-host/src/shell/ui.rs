@@ -25,7 +25,11 @@ pub(super) const TAB_ID_NAME: &str = "tab";
 pub(super) const TAB_CLOSE_ID_NAME: &str = "tab_close";
 pub(super) const RELOAD_VIEW_ID_NAME: &str = "reload_view";
 pub(super) const ADDRESS_ID_NAME: &str = "address";
+pub(super) const BAR_BACK_ID_NAME: &str = "bar_back";
+pub(super) const BAR_FORWARD_ID_NAME: &str = "bar_forward";
 pub(super) const BAR_RELOAD_ID_NAME: &str = "bar_reload";
+pub(super) const RETRY_LOAD_ID_NAME: &str = "retry_load";
+pub(super) const DISMISS_LOAD_ID_NAME: &str = "dismiss_load";
 pub(super) const VIEW_CLOSE_ID_NAME: &str = "view_close";
 pub(super) const RESUME_ID_NAME: &str = "resume";
 pub(super) const ZOOM_RESET_ID_NAME: &str = "zoom_reset";
@@ -72,6 +76,7 @@ const CUT_TIP_PADDING_X: u16 = 6;
 const CUT_TIP_PADDING_Y: u16 = 4;
 const CUT_TIP_RADIUS: u16 = 6;
 const CAPTURE_HINT: &str = "Hold Esc to release the mouse";
+const LOADING_MARK: &str = "Loading";
 const TAB_TITLE_SEPARATOR: &str = " | ";
 const BAR_STYLE: Style = Style::new()
     .row()
@@ -534,11 +539,13 @@ fn write_cell(
         .open_error
         .as_deref()
         .filter(|_| index == tab.active_view);
-    let has_banners = open_error.is_some() || banner.is_some();
+    let load_banner = view.load_banner();
+    let has_banners = open_error.is_some() || banner.is_some() || load_banner.is_some();
     let shows_bar = is_bar_always_shown(view, always_shows_address_bar)
         || edited.is_some()
         || is_revealed
         || has_banners
+        || view.has_pending_load()
         || popover.is_some()
         || view.bar_reveal != BarReveal::None;
     let cell = Style::new()
@@ -559,6 +566,19 @@ fn write_cell(
             if let Some(text) = open_error {
                 ui.banner(Tone::Danger, text, |ui| {
                     ui.icon_button(DISMISS_OPEN_ERROR, icon::CLOSE, Variant::Ghost);
+                });
+            }
+            if let Some(failed) = load_banner {
+                let text = format!(
+                    "{} did not load, {}",
+                    failed.request.remote.format_without_key(),
+                    failed.error
+                );
+                ui.banner(Tone::Danger, text.as_str(), |ui| {
+                    let retry = item_id(RETRY_LOAD_ID_NAME, index as u32);
+                    ui.button(retry, "Retry", Variant::Secondary);
+                    let dismiss = item_id(DISMISS_LOAD_ID_NAME, index as u32);
+                    ui.button(dismiss, "Dismiss", Variant::Secondary);
                 });
             }
             if let Some(banner) = &banner {
@@ -588,6 +608,33 @@ fn write_view_bar(
     let bar = BAR_STYLE.bg(theme.bg).id(VIEW_BAR);
     let address = view.get_address();
     ui.container(bar, |ui| {
+        let steps = [
+            (
+                BAR_BACK_ID_NAME,
+                -1,
+                icon::ARROW_LEFT,
+                "Back",
+                ShellAction::Back,
+            ),
+            (
+                BAR_FORWARD_ID_NAME,
+                1,
+                icon::ARROW_RIGHT,
+                "Forward",
+                ShellAction::Forward,
+            ),
+        ];
+        for (name, delta, glyph, label, action) in steps {
+            let tip = item_id(name, index as u32);
+            let step = if view.can_step(delta) {
+                tip
+            } else {
+                DISABLED_ID
+            };
+            let anchor = ui.element_count();
+            ui.icon_button(step, glyph, Variant::Ghost);
+            write_tip(ui, tips, anchor, tip, || format_action_tip(label, action));
+        }
         let reload = item_id(BAR_RELOAD_ID_NAME, index as u32);
         let anchor = ui.element_count();
         ui.icon_button(reload, icon::RELOAD, Variant::Ghost);
@@ -601,6 +648,9 @@ fn write_view_bar(
             field
         };
         ui.text_field_copy(field, edited.unwrap_or(&address));
+        if view.has_pending_load() {
+            ui.badge(LOADING_MARK, Tone::Neutral);
+        }
         if let Some(guest) = view.get_guest() {
             let target = (ui.style_button(item_id(KEY_ID_NAME, index as u32), Variant::Ghost))
                 .row()

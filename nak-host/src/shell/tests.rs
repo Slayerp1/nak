@@ -35,11 +35,12 @@ use crate::pins::{KeyStatus, PINS_FILE_NAME, SameKey};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::{ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
 use crate::sandbox::test_support::{
-    DATA_PICTURE, TEST_KEY, build_banded_frame_image, build_extended_frame_image,
-    build_field_steps_image, build_filled_field_image, build_hovering_frame_image,
-    build_panic_image, build_redrawing_picture_frame_image, build_slow_timed_redraw_image,
-    build_static_frame_image, build_timed_redraw_image, build_waking_frame_image,
-    counted_loop_image, counted_output_loop_image, signed_image, test_header,
+    DATA_PICTURE, TEST_KEY, TITLE_ADDRESS, build_banded_frame_image, build_extended_frame_image,
+    build_field_steps_image, build_filled_field_image, build_focusing_frame_image,
+    build_hovering_frame_image, build_panic_image, build_redrawing_picture_frame_image,
+    build_slow_timed_redraw_image, build_static_frame_image, build_timed_redraw_image,
+    build_waking_frame_image, counted_loop_image, counted_output_loop_image, signed_image,
+    test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scale::{DEFAULT_ZOOM_PCT, rescale_device_px, to_logical_size};
@@ -57,10 +58,11 @@ use crate::view::tests::{
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
 use decode_threads::DecodeReply;
 use nak_abi::element::{
-    A11Y_DISABLED, A11Y_TOGGLED, CONTAINER_COL, CONTAINER_ROW, FONT_ELLIPSIS, LAYOUT_EXPAND_H,
-    LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE,
-    LEAF_KIND_MASK, ROLE_BUTTON, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_TOOLTIP,
-    UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
+    A11Y_DISABLED, A11Y_MODAL, A11Y_TOGGLED, CONTAINER_COL, CONTAINER_ROW, EXT_LINK, EXT_MORE,
+    FONT_ELLIPSIS, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT,
+    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, PLACEMENT_SHIFT,
+    PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_DIALOG, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER,
+    ROLE_TOOLTIP, UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::event::{
     ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED, POINTER_ACTION_DOWN,
@@ -178,6 +180,12 @@ const DASHBOARD_NOTCHES_PER_WAY: u64 = 10;
 const DASHBOARD_NOTCH_PX: i32 = 120;
 const BANDED_CUTS: [u16; 2] = [900, 600];
 const BANDED_WINDOW: [u32; 2] = [1000, 800];
+const HOST_LINK: u64 = id("host_link");
+const SECOND_LINK: u64 = id("second_link");
+const GUEST_LINK: u64 = id("guest_link");
+const CARD_LINK: u64 = id("card_link");
+const CARD_BUTTON: u64 = id("card_button");
+const LINK_TARGET: &str = "/gallery";
 
 // Catches a tab id built from the index, which sends a click or Ctrl+Shift+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
 #[test]
@@ -329,10 +337,16 @@ fn four_panes_and_the_shell_share_the_ring_slot_and_every_pane_draws_inside_its_
 fn a_picture_past_a_full_staging_slot_asks_for_the_next_frame_and_is_drawn_there() {
     let files = GuestFiles::write("full_staging", 1);
     fs::write(&files.paths[0], build_picture_page_image()).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    shell.load_into_view(1, View::open_file(&files.paths[0]), 1280, 800);
+    shell.load_into_view(
+        1,
+        View::open_file(&files.paths[0], ROOT_ROUTE),
+        HistoryWrite::Push,
+        1280,
+        800,
+    );
     let mut buffers = FrameBuffers::new();
     let unplaced = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, IMAGE_SLOT_NONE);
     let mut draw_pictures = |shell: &mut Shell| {
@@ -372,7 +386,13 @@ fn two_panes_that_run_in_one_frame_take_one_worker_and_draw_what_they_draw_one_a
         let mut shell = open_workspace_guest(files, "hello");
         fs::write(&files.paths[1], &showcase.image).unwrap();
         shell.apply_shell_action(NEW_VIEW, 1280, 800);
-        shell.load_into_view(1, View::open_file(&files.paths[1]), 1280, 800);
+        shell.load_into_view(
+            1,
+            View::open_file(&files.paths[1], ROOT_ROUTE),
+            HistoryWrite::Push,
+            1280,
+            800,
+        );
         shell
     };
     let mut buffers = FrameBuffers::new();
@@ -432,7 +452,7 @@ fn a_lone_pane_runs_its_startup_frame_and_jit_jobs_on_the_main_thread_and_interp
  {
     let files = GuestFiles::write("held_by_engine", 1);
     for uses_interpreter in [false, true] {
-        let mut view = View::open_file(&files.paths[0]).unwrap();
+        let mut view = View::open_file(&files.paths[0], ROOT_ROUTE).unwrap();
         if uses_interpreter {
             view.switch_engine();
         }
@@ -484,7 +504,7 @@ fn leaving_the_window_from_an_inspected_pane_draws_a_frame() {
 #[test]
 fn a_reload_forgets_the_inspected_element_and_the_selection() {
     let files = GuestFiles::write("reload", 1);
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     shell.devtools.inspected_element = Some(InspectedElement {
         serial: 0,
@@ -539,7 +559,7 @@ fn a_long_load_error_wraps_inside_its_pane_and_keeps_the_reload_button_inside() 
 fn a_failed_guest_does_not_run_again_when_its_tab_comes_back() {
     let files = GuestFiles::write("failed_guest", 1);
     fs::write(&files.paths[0], signed_image(test_header(4, 0, 0), &[0; 4])).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     assert!(shell.get_view(0).get_banner().is_some());
     shell.apply_shell_action(NEW_TAB, 1280, 800);
@@ -550,7 +570,7 @@ fn a_failed_guest_does_not_run_again_when_its_tab_comes_back() {
     assert_eq!(shell.devtools.timings.guest_fuel.instructions, u32::MAX);
 
     let files = GuestFiles::write("failed_reload", 1);
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     fs::remove_file(&files.paths[0]).unwrap();
     shell.reload_view(0, 1280, 800);
     assert!(shell.get_view(0).get_banner().is_some());
@@ -662,7 +682,7 @@ fn a_remote_start_checks_the_store_before_its_load_and_other_starts_leave_it_unr
     fs::write(&path, counted_loop_image(1)).unwrap();
     for view in [
         View::from_page(HostPage::Home),
-        View::open_file(&path).unwrap(),
+        View::open_file(&path, ROOT_ROUTE).unwrap(),
     ] {
         let mut shell = Shell::new(view);
         shell.set_settings(read_temp_settings(&dir, Settings::default()));
@@ -743,6 +763,406 @@ fn the_wheel_scrolls_a_failure_page_in_a_short_view_and_a_press_on_leave_loads_t
     assert!(shell.get_view(0).read_root_scroll() > 0);
     click_view_element_at(&mut shell, &mut buffers, leave, [1280, short_h]);
     assert!(shell.get_view(0).is_home_page());
+}
+
+// Catches a load from a page that drops the page before its answer, a load that does not keep an entry, a Back to an entry of
+// the running app that loads it again or starts a new instance, a Back to a page that keeps the guest, and a Forward that
+// skips the load of the app, a bar that auto-hide keeps hidden while a load is pending, and two disabled buttons that
+// share one tip.
+#[test]
+fn back_to_an_entry_of_the_running_app_changes_its_route_and_back_to_a_page_loads_it() {
+    let (mut shell, loads) = open_answered_shell();
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let tips: Vec<u64> = shell.bar_tips.iter().map(|tip| tip.id).collect();
+    assert!(tips.contains(&item_id(BAR_BACK_ID_NAME, 0)));
+    assert!(tips.contains(&item_id(BAR_FORWARD_ID_NAME, 0)));
+    open_through_bar(&mut shell, "nak://example.org/app");
+    assert!(shell.get_view(0).is_home_page() && shell.get_view(0).has_pending_load());
+    assert!(loads.answer(&mut shell, Ok("app")));
+    let serial = shell.get_view(0).serial();
+
+    follow(&mut shell, "nak://example.org/app/level?x=1");
+    assert!(shell.get_view(0).get_guest().is_some());
+    assert!(loads.answer(&mut shell, Ok("app")));
+    assert_eq!(shell.get_view(0).serial(), serial);
+    assert_eq!(
+        shell.get_view(0).get_address(),
+        "nak://example.org/app/level?x=1"
+    );
+    assert!(shell.get_view(0).has_unsent_route_change());
+
+    shell.navigate(0, Navigation::Back, 1280, 800);
+    assert!(loads.left.try_recv().is_err());
+    assert_eq!(shell.get_view(0).serial(), serial);
+    assert_eq!(shell.get_view(0).get_address(), "nak://example.org/app");
+
+    shell.navigate(0, Navigation::Back, 1280, 800);
+    assert!(shell.get_view(0).is_home_page());
+    assert!(!shell.get_view(0).can_step(-1));
+    shell.navigate(0, Navigation::Forward, 1280, 800);
+    assert!(shell.get_view(0).has_pending_load());
+    assert!(loads.answer(&mut shell, Ok("app")));
+    assert_eq!(shell.get_view(0).get_address(), "nak://example.org/app");
+    assert!(shell.get_view(0).can_step(1));
+
+    let has_bar = |shell: &Shell| find_shell_rect(shell, item_id(ADDRESS_ID_NAME, 0)).is_some();
+    shell.get_view_mut(0).bar_reveal = BarReveal::None;
+    buffers.draw(&mut shell);
+    assert!(!has_bar(&shell));
+    follow(&mut shell, "nak://example.org/other");
+    buffers.draw(&mut shell);
+    assert!(shell.get_view(0).has_pending_load() && has_bar(&shell));
+}
+
+// Catches a second Back while a Back loads that starts the same load again, and Back and Forward buttons that count from
+// the entry on screen.
+#[test]
+fn a_second_back_while_a_back_loads_steps_past_its_target() {
+    let (mut shell, loads) = open_answered_shell();
+    shell.render_opening_frame(1280, 800);
+    open_through_bar(&mut shell, "nak://example.org/app");
+    assert!(loads.answer(&mut shell, Ok("app")));
+    open_through_bar(&mut shell, "nak://example.org/other");
+    assert!(loads.answer(&mut shell, Ok("other")));
+    shell.navigate(0, Navigation::Back, 1280, 800);
+    assert!(shell.get_view(0).has_pending_load());
+    assert!(shell.get_view(0).can_step(-1) && shell.get_view(0).can_step(1));
+    shell.navigate(0, Navigation::Back, 1280, 800);
+    let view = shell.get_view(0);
+    assert!(view.is_home_page() && !view.has_pending_load());
+    assert_eq!(view.history().peek(2).map(|entry| entry.address.clone()), {
+        let other = GuestAddress::parse("nak://example.org/other").unwrap();
+        Some(ViewAddress::Guest(other))
+    });
+}
+
+// Catches an answer that replaces a View while its button is held or its link is pressed, which leaves the new guest with
+// a press it did not see.
+#[test]
+fn an_answer_that_replaces_a_view_ends_its_press() {
+    let (mut shell, loads) = open_answered_shell();
+    shell.render_opening_frame(1280, 800);
+    open_through_bar(&mut shell, "nak://example.org/app");
+    assert!(loads.answer(&mut shell, Ok("app")));
+    open_through_bar(&mut shell, "nak://example.org/other");
+    shell.input.pointer_guest_view = Some(0);
+    shell.input.pointer_buttons = 1;
+    shell.input.pending_link = Some(LinkPress {
+        view_index: 0,
+        id: HOST_LINK,
+        target: Ok(LINK_TARGET.to_owned()),
+        button: MouseButton::Left,
+    });
+    assert!(loads.answer(&mut shell, Ok("other")));
+    assert_eq!(shell.input.pointer_guest_view, None);
+    assert_eq!(shell.input.pointer_buttons, 0);
+    assert!(shell.input.pending_link.is_none());
+}
+
+// Catches a Back to a local file that no longer opens that stays on the entry it left, and a Reload of that failure page
+// that does not open the file once it is back.
+#[test]
+fn back_to_a_missing_local_file_shows_its_failure_page_and_reload_opens_it_again() {
+    let files = GuestFiles::write("missing_back", 1);
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
+    shell.render_opening_frame(1280, 800);
+    open_through_bar(&mut shell, "about:licenses");
+    let image = fs::read(&files.paths[0]).unwrap();
+    fs::remove_file(&files.paths[0]).unwrap();
+    shell.navigate(0, Navigation::Back, 1280, 800);
+    let view = shell.get_view(0);
+    assert!(view.get_guest().is_none() && view.can_step(1));
+    assert_eq!(view.get_address(), files.paths[0].to_string_lossy());
+    fs::write(&files.paths[0], image).unwrap();
+    shell.reload_view(0, 1280, 800);
+    assert!(shell.get_view(0).get_guest().is_some());
+}
+
+// Catches a plain failure that drops the guest or draws its banner over another pane of a split, a pin failure that keeps
+// the page, and a Leave that keeps the refused entry for Forward.
+#[test]
+fn a_plain_failure_keeps_the_page_with_a_banner_and_a_pin_failure_replaces_it_until_leave() {
+    let (mut shell, loads) = open_answered_shell();
+    shell.render_opening_frame(1280, 800);
+    let second = shell.add_view(1280, 800).expect("a second pane");
+    let address = ViewAddress::parse(PUBLIC_ADDRESS).unwrap();
+    shell.navigate(second, Navigation::Open(address.clone()), 1280, 800);
+    let refused = Err(LoadError::Connect("refused".to_owned()));
+    assert!(loads.answer(&mut shell, refused));
+    let view = shell.get_view(second);
+    assert!(view.is_home_page() && view.load_banner().is_some());
+    shell.body_rect = calculate_body_rect(1280, 800, DEFAULT_SCALE_PERMILLE);
+    shell.build_shell_ui(1280);
+    shell.solve_shell(1280, 800, &mut []);
+    let pane = shell.get_tab().calculate_pane_rects(shell.body_rect)[second];
+    let retry = find_shell_rect(&shell, item_id(RETRY_LOAD_ID_NAME, second as u32)).unwrap();
+    assert!(retry.x >= pane.min_x && retry.x + retry.w <= pane.max_x);
+    assert!(find_shell_rect(&shell, item_id(RETRY_LOAD_ID_NAME, 0)).is_none());
+
+    shell.navigate(second, Navigation::Open(address), 1280, 800);
+    let rollback = Err(LoadError::Rollback {
+        floor: 2,
+        version: 1,
+    });
+    assert!(loads.answer(&mut shell, rollback));
+    assert!(shell.get_view(second).find_pin_failure().is_some());
+    shell.navigate(second, Navigation::Leave, 1280, 800);
+    let view = shell.get_view(second);
+    assert!(view.is_home_page());
+    assert!(!view.can_step(1) && !view.can_step(-1));
+}
+
+// Catches Enter on the address on screen that keeps the instance or leaves the caret in the bar, a link to the address
+// on screen that loads it again or leaves the guest untold or without a frame, a change of only the fragment that sends a
+// request, and a View that does not run that changes the route of its frozen guest.
+#[test]
+fn enter_on_the_address_on_screen_restarts_the_app_and_a_link_to_it_tells_the_running_app() {
+    let (mut shell, loads) = open_answered_shell();
+    shell.render_opening_frame(1280, 800);
+    open_through_bar(&mut shell, PUBLIC_ADDRESS);
+    assert!(loads.answer(&mut shell, Ok("app")));
+    let serial = shell.get_view(0).serial();
+
+    follow(&mut shell, PUBLIC_ADDRESS);
+    assert!(loads.left.try_recv().is_err());
+    assert_eq!(shell.get_view(0).serial(), serial);
+    assert!(shell.get_view(0).has_unsent_route_change());
+    let history = shell.get_view(0).history();
+    assert!(history.peek(1).is_none());
+    assert_eq!(
+        history.peek(-1).map(|entry| &entry.address),
+        Some(&ViewAddress::Page(HostPage::Home))
+    );
+
+    assert!(shell.has_unsent_input(0));
+
+    shell.get_tab_mut().open_error = Some("an earlier address did not parse".to_owned());
+    shell.focus_address();
+    shell.open_address(1280, 800);
+    assert!(shell.get_address_edit().is_none() && shell.get_tab().open_error.is_none());
+    assert!(loads.answer(&mut shell, Ok("app")));
+    assert_ne!(shell.get_view(0).serial(), serial);
+    let serial = shell.get_view(0).serial();
+    follow(&mut shell, &format!("{PUBLIC_ADDRESS}#top"));
+    assert!(loads.left.try_recv().is_err());
+    assert_eq!(shell.get_view(0).serial(), serial);
+    assert_eq!(
+        shell.get_view(0).get_address(),
+        format!("{PUBLIC_ADDRESS}#top")
+    );
+
+    shell.get_view_mut(0).throttle();
+    follow(&mut shell, &format!("{PUBLIC_ADDRESS}#top"));
+    assert!(shell.get_view(0).has_pending_load());
+    assert!(loads.left.try_recv().is_ok());
+}
+
+// Catches a reload of a local file that starts it at `/`, a mouse button that steps the history on its release too, and a
+// close to the home page that keeps the entries of the closed address.
+#[test]
+fn a_local_file_reloads_at_its_route_and_back_steps_once_per_click() {
+    let files = GuestFiles::write("file_routes", 1);
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
+    shell.render_opening_frame(1280, 800);
+    let at = |route: &str| GuestAddress::File {
+        path: files.paths[0].clone(),
+        route: route.to_owned(),
+    };
+    shell.navigate(0, Navigation::Follow(at("/b")), 1280, 800);
+    shell.reload_view(0, 1280, 800);
+    let read_address = |shell: &Shell| shell.get_view(0).get_guest().unwrap().address().clone();
+    assert_eq!(read_address(&shell), at("/b"));
+
+    let now = Instant::now();
+    assert!(shell.apply_mouse_button(MouseButton::Back, true, now, 1280, 800));
+    shell.apply_mouse_button(MouseButton::Back, false, now, 1280, 800);
+    assert_eq!(read_address(&shell), at("/"));
+    assert!(!shell.get_view(0).can_step(-1));
+
+    shell.navigate(0, Navigation::Forward, 1280, 800);
+    shell.close_view(0, 1280, 800);
+    let view = shell.get_view(0);
+    assert!(view.is_home_page());
+    assert!(!view.can_step(-1) && !view.can_step(1));
+}
+
+// Catches a route change of the same instance whose answer forgets the inspected element, and a load banner that takes the
+// place of the banner of a throttled guest.
+#[test]
+fn a_route_change_keeps_the_inspected_element_and_a_throttled_view_keeps_its_banner_beside_a_load_banner()
+ {
+    let (mut shell, loads) = open_answered_shell();
+    shell.render_opening_frame(1280, 800);
+    open_through_bar(&mut shell, PUBLIC_ADDRESS);
+    assert!(loads.answer(&mut shell, Ok("app")));
+    let inspected = InspectedElement {
+        serial: 0,
+        view_index: 0,
+        element_index: 0,
+    };
+    shell.devtools.inspected_element = Some(inspected);
+    follow(&mut shell, &format!("{PUBLIC_ADDRESS}/level"));
+    assert!(loads.answer(&mut shell, Ok("app")));
+    assert!(shell.devtools.inspected_element == Some(inspected));
+
+    shell.get_view_mut(0).throttle();
+    open_through_bar(&mut shell, "nak://example.org/other");
+    let refused = Err(LoadError::Connect("refused".to_owned()));
+    assert!(loads.answer(&mut shell, refused));
+    shell.body_rect = calculate_body_rect(1280, 800, DEFAULT_SCALE_PERMILLE);
+    shell.build_shell_ui(1280);
+    shell.solve_shell(1280, 800, &mut []);
+    assert!(find_shell_rect(&shell, item_id(RESUME_ID_NAME, 0)).is_some());
+    assert!(find_shell_rect(&shell, item_id(RETRY_LOAD_ID_NAME, 0)).is_some());
+}
+
+// Catches a link of the Host that follows on the press, that gives the guest a `clicked_id`, that follows a release away
+// from it, whose press starts a selection or leaves its active paint off, and a link of the guest that loses its `clicked_id` or
+// starts a selection.
+#[test]
+fn a_host_link_follows_on_a_release_over_it_and_a_guest_link_keeps_its_press() {
+    let files = GuestFiles::write("links", 1);
+    let mut shell = open_link_guest(&files, 0, &[]);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+
+    press_link_element(&mut shell, &mut buffers, HOST_LINK, MouseButton::Left);
+    assert_eq!(shell.get_view(0).input.pending_click, None);
+    assert_eq!(shell.get_view(0).input.pressed_id, HOST_LINK);
+    move_to_view_element(&mut shell, &mut buffers, GUEST_LINK);
+    shell.apply_mouse_button(MouseButton::Left, false, Instant::now(), 1280, 800);
+    assert_eq!(read_file_route(&shell), "/");
+    assert!(shell.get_view(0).input.selection.is_none());
+
+    press_link_element(&mut shell, &mut buffers, HOST_LINK, MouseButton::Left);
+    shell.apply_mouse_button(MouseButton::Left, false, Instant::now(), 1280, 800);
+    assert_eq!(read_file_route(&shell), "/gallery");
+    assert!(shell.is_link_focused());
+    buffers.draw(&mut shell);
+    assert_eq!(read_frame_clicked_id(&shell), 0);
+
+    press_link_element(&mut shell, &mut buffers, GUEST_LINK, MouseButton::Left);
+    assert_eq!(shell.get_view(0).input.pending_click, Some(GUEST_LINK));
+    move_to_view_element(&mut shell, &mut buffers, HOST_LINK);
+    shell.apply_mouse_button(MouseButton::Left, false, Instant::now(), 1280, 800);
+    assert!(shell.get_view(0).input.selection.is_none());
+}
+
+// Catches a middle press over a link that starts the autoscroll, a middle release that opens the target in front of the
+// tab or in its place, a left release after a middle press that follows the link, and a button inside a card link that
+// loses its press to the card.
+#[test]
+fn a_middle_click_on_a_link_opens_it_in_a_background_tab_and_a_button_inside_a_card_keeps_its_press()
+ {
+    let files = GuestFiles::write("middle_links", 1);
+    let mut shell = open_link_guest(&files, 0, &[]);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+
+    press_link_element(&mut shell, &mut buffers, HOST_LINK, MouseButton::Middle);
+    assert!(!matches!(
+        shell.mode,
+        Mode::Dragging(Drag::Autoscroll { .. })
+    ));
+    shell.apply_mouse_button(MouseButton::Left, false, Instant::now(), 1280, 800);
+    assert_eq!(read_file_route(&shell), "/");
+    shell.apply_mouse_button(MouseButton::Middle, false, Instant::now(), 1280, 800);
+    assert_eq!((shell.tabs.len(), shell.active), (2, 0));
+    let opened = shell.tabs[1].views[0].get_guest().unwrap().address();
+    assert!(matches!(opened, GuestAddress::File { route, .. } if route == "/gallery"));
+    assert_eq!(read_file_route(&shell), "/");
+
+    press_link_element(&mut shell, &mut buffers, CARD_BUTTON, MouseButton::Left);
+    assert_eq!(shell.get_view(0).input.pending_click, Some(CARD_BUTTON));
+    shell.apply_mouse_button(MouseButton::Left, false, Instant::now(), 1280, 800);
+    assert_eq!(read_file_route(&shell), "/");
+}
+
+// Catches Esc that gives the focus back to a link anchor the guest focused itself, and an Enter there that follows the
+// link or falls through to a press of the guest.
+#[test]
+fn esc_back_to_a_link_the_guest_focused_keeps_enter_from_following_it() {
+    let files = GuestFiles::write("layer_link", 1);
+    let layer = UiElement {
+        id: id("layer"),
+        parent_idx: 4,
+        layout_flags: PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT | LAYER_ALIGN_INSIDE,
+        width: 40,
+        height: 40,
+        ..UiElement::default()
+    };
+    let inside = UiElement {
+        id: id("inside"),
+        parent_idx: 6,
+        role: ROLE_BUTTON,
+        width: 20,
+        height: 20,
+        ..UiElement::default()
+    };
+    let mut shell = open_link_guest(&files, id("inside"), &[layer, inside]);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.get_view(0).input.keyboard_focus, id("inside"));
+    assert!(shell.apply_escape());
+    assert_eq!(shell.get_view(0).input.keyboard_focus, CARD_LINK);
+    assert!(shell.press_focused_link(1280, 800));
+    assert_eq!(read_file_route(&shell), "/");
+}
+
+// Catches a middle click that opens a link behind the modal the guest shows.
+#[test]
+fn a_middle_click_on_a_link_behind_a_modal_opens_nothing() {
+    let files = GuestFiles::write("modal_link", 1);
+    let modal = UiElement {
+        id: id("modal"),
+        parent_idx: 0,
+        layout_flags: PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT | LAYER_ALIGN_INSIDE,
+        width: 40,
+        height: 40,
+        role: ROLE_DIALOG,
+        a11y_flags: A11Y_MODAL,
+        ..UiElement::default()
+    };
+    let mut shell = open_link_guest(&files, 0, &[modal]);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    press_link_element(&mut shell, &mut buffers, HOST_LINK, MouseButton::Middle);
+    shell.apply_mouse_button(MouseButton::Middle, false, Instant::now(), 1280, 800);
+    assert_eq!(shell.tabs.len(), 1);
+}
+
+// Catches a guest that moves the focus to a link and waits for an Enter, a refusal that fills the Console with one line
+// for each frame, Enter on a link the person did not focus that follows it, two links to one target that share one Tab
+// stop, and Enter on a link focused with Tab that does not follow it.
+#[test]
+fn a_focus_request_on_a_link_is_refused_and_tab_and_enter_reach_each_link() {
+    let files = GuestFiles::write("focused_links", 1);
+    let mut shell = open_link_guest(&files, HOST_LINK, &[]);
+    let mut buffers = FrameBuffers::new();
+    for _ in 0..3 {
+        buffers.draw(&mut shell);
+        shell.get_view_mut(0).input.queue.push_text("x", 0);
+    }
+    buffers.draw(&mut shell);
+    assert_eq!(shell.get_view(0).input.keyboard_focus, 0);
+    let lines = shell.get_view(0).console().lines();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].count > 1 && lines[0].text.starts_with("[Host] "));
+    shell.get_view_mut(0).set_keyboard_focus(HOST_LINK);
+    assert!(shell.press_focused_link(1280, 800));
+    assert_eq!(read_file_route(&shell), "/");
+    assert_eq!(shell.get_view(0).console().lines().len(), 2);
+    shell.get_view_mut(0).set_keyboard_focus(0);
+
+    assert!(shell.move_keyboard_focus(false));
+    assert_eq!(shell.get_view(0).input.keyboard_focus, HOST_LINK);
+    assert!(shell.move_keyboard_focus(false));
+    assert_eq!(shell.get_view(0).input.keyboard_focus, SECOND_LINK);
+    assert!(shell.press_focused_link(1280, 800));
+    assert_eq!(read_file_route(&shell), "/gallery");
 }
 
 // Catches a symbol reply that apply_loads drops or hands to no View, so a served crash never names its function.
@@ -1639,7 +2059,7 @@ fn a_file_dropped_on_a_home_pane_loads_into_it() {
 #[test]
 fn a_file_dropped_on_a_guest_replaces_it() {
     let files = GuestFiles::write("guest_pane", 2);
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     drop_files(&mut shell, 640.0, 400.0, &files.paths[1..]);
     assert_eq!(shell.tabs.len(), 1);
     assert_eq!(collect_addresses(&shell), [files.get_address(1)]);
@@ -1649,7 +2069,7 @@ fn a_file_dropped_on_a_guest_replaces_it() {
 #[test]
 fn three_files_dropped_on_a_single_guest_open_one_view_each() {
     let files = GuestFiles::write("single_guest", 4);
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     drop_files(&mut shell, 640.0, 400.0, &files.paths[1..3]);
     assert_eq!(
         collect_addresses(&shell),
@@ -1766,7 +2186,7 @@ fn files_dropped_on_the_tab_row_open_one_tab_each() {
 #[test]
 fn a_new_view_opens_with_its_address_in_edit_and_enter_loads_into_it() {
     let files = GuestFiles::write("split_address", 2);
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     let mut frame = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
@@ -2022,7 +2442,7 @@ fn a_guest_that_watches_its_root_renders_once_in_the_frame_after_a_resize() {
         ..UiElement::default()
     };
     fs::write(&files.paths[0], build_static_frame_image(&[root], "Root")).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.fonts = HostFonts::with_empty_system();
     shell.render_opening_frame(1280, 800);
     let mut buffers = FrameBuffers::new();
@@ -2497,7 +2917,7 @@ fn a_guest_at_a_scale_reads_its_viewport_its_pointer_and_its_wheel_in_logical_pi
         ..UiElement::default()
     };
     fs::write(&files.paths[0], build_static_frame_image(&[root], "")).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     shell.get_view_mut(0).set_scale(1250);
     let mut buffers = FrameBuffers::new();
@@ -2596,7 +3016,13 @@ fn the_pane_the_divider_and_the_thumb_at_1250_lie_on_their_device_rects_and_a_pr
     let mut shell = Shell::new(View::from_page(HostPage::Home));
     shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    shell.load_into_view(1, Ok(View::from_page(HostPage::Licenses)), 1280, 800);
+    shell.load_into_view(
+        1,
+        Ok(View::from_page(HostPage::Licenses)),
+        HistoryWrite::Push,
+        1280,
+        800,
+    );
     shell.close_address_edit();
     assert!(shell.set_scale(1250));
     let mut buffers = FrameBuffers::new();
@@ -2651,7 +3077,13 @@ fn a_scale_change_keeps_every_scroll_in_place_ends_the_glides_and_reaches_the_vi
     shell.focus_address();
     shell.get_address_edit_mut().unwrap().set_scroll([300, 0]);
     shell.apply_shell_action(NEW_TAB, 1280, 800);
-    shell.load_into_view(0, Ok(View::from_page(HostPage::Licenses)), 1280, 800);
+    shell.load_into_view(
+        0,
+        Ok(View::from_page(HostPage::Licenses)),
+        HistoryWrite::Push,
+        1280,
+        800,
+    );
     shell.focus_address();
     shell.settings.values.scroll = SMOOTH_SCROLL;
     let mut buffers = FrameBuffers::new();
@@ -3337,7 +3769,7 @@ fn the_view_keys_leave_the_guest_running_and_ctrl_w_closes_views_then_tabs_then_
     };
     let read_rects = |shell: &Shell| shell.get_tab().calculate_pane_rects(shell.body_rect);
     let read_guest_frame = |shell: &Shell| shell.get_view(0).read_guest_frame_context();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     let guest_frame = read_guest_frame(&shell);
 
@@ -3460,7 +3892,7 @@ fn a_guest_that_asks_for_redraw_from_its_first_frame_runs_once_before_its_openin
         counted_output_loop_image(HOT_LOOP_ITERATIONS, FRAME_OUTPUT_REQUEST_REDRAW),
     )
     .unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     for reload in [false, true] {
@@ -3555,14 +3987,20 @@ fn a_redraw_time_wakes_the_loop_once_at_its_first_millisecond_and_never_while_th
 fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_key_and_button_reaches_it() {
     let files = GuestFiles::write("capture_entry", 1);
     let mut buffers = FrameBuffers::new();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     click_at(&mut shell, &mut buffers, 640, 400);
     assert!(shell.get_capture().is_none());
 
     let mut shell = open_workspace_guest(&files, "keys");
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    shell.load_into_view(1, View::open_file(&files.paths[0]), 1280, 800);
+    shell.load_into_view(
+        1,
+        View::open_file(&files.paths[0], ROOT_ROUTE),
+        HistoryWrite::Push,
+        1280,
+        800,
+    );
     buffers.draw(&mut shell);
     click_view_element(&mut shell, &mut buffers, INPUT_LINE);
     assert!(shell.get_capture().is_some());
@@ -3906,7 +4344,7 @@ fn the_capture_ends_once_its_guest_is_throttled() {
         counted_output_loop_image(HOT_LOOP_ITERATIONS, output_flags),
     )
     .unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     click_at(&mut shell, &mut buffers, 640, 400);
@@ -3923,7 +4361,7 @@ fn the_capture_ends_once_its_guest_is_throttled() {
 fn a_click_on_a_throttled_view_does_not_reach_its_guest_after_resume() {
     let files = GuestFiles::write("throttled_click", 1);
     fs::write(&files.paths[0], counted_loop_image(HOT_LOOP_ITERATIONS)).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     for _ in 0..3 {
@@ -4126,7 +4564,7 @@ fn a_hover_renders_only_a_guest_whose_last_frame_read_one() {
 fn a_pane_whose_job_misses_the_deadline_draws_its_last_frame_at_the_new_scroll() {
     let files = GuestFiles::write("missed_deadline", 1);
     let mut late = open_workspace_guest(&files, "showcase");
-    let mut reference = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut reference = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     reference.fonts = HostFonts::with_empty_system();
     reference.render_opening_frame(1280, 800);
     let [mut late_buffers, mut reference_buffers] = [FrameBuffers::new(), FrameBuffers::new()];
@@ -4186,7 +4624,7 @@ fn a_job_out_since_an_earlier_frame_holds_up_no_frame_and_a_fast_pane_lands_besi
 #[test]
 fn a_frame_that_sends_a_job_arms_its_deadline() {
     let files = GuestFiles::write("armed_deadline", 1);
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     shell.get_view_mut(0).switch_engine();
@@ -4238,7 +4676,7 @@ fn a_click_and_a_hover_on_a_view_whose_job_is_out_reach_its_next_job_once() {
 #[test]
 fn the_job_out_at_an_input_and_the_job_after_it_come_back_at_once_and_a_mark_no_job_took_expires() {
     let files = GuestFiles::write("immediate_arrival", 1);
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.fonts = HostFonts::with_empty_system();
     shell.render_opening_frame(1280, 800);
     let mut buffers = FrameBuffers::new();
@@ -4459,13 +4897,13 @@ fn a_hidden_window_or_tab_leaves_the_keys_of_the_active_guest_and_runs_no_hover(
     };
     fs::write(&files.paths[1], build_waking_frame_image(&[root], "", 0)).unwrap();
     let mut shell = open_waking_guest(&files, 0);
-    shell.open_tab(View::open_file(&files.paths[1]), 1280, 800);
+    shell.open_tab(View::open_file(&files.paths[1], ROOT_ROUTE), 1280, 800);
     wait_for_arrivals(&mut shell);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     let key = Key::Character("w".into());
     shell.send_key_press(0, PhysicalKey::Code(KeyCode::KeyW), &key, None, false);
-    shell.tabs[0].views[0] = View::open_file(&files.paths[0]).unwrap();
+    shell.tabs[0].views[0] = View::open_file(&files.paths[0], ROOT_ROUTE).unwrap();
     shell.sync_visibility();
     assert!(shell.get_view_mut(0).input.queue.release_all_keys(0));
 
@@ -4479,7 +4917,13 @@ fn a_hidden_window_or_tab_leaves_the_keys_of_the_active_guest_and_runs_no_hover(
     buffers.draw(&mut shell);
     wait_for_arrivals(&mut shell);
     assert_eq!(shell.get_view(0).read_guest_frame_context().hover_ids[0], 0);
-    shell.load_into_view(0, View::open_file(&files.paths[1]), 1280, 800);
+    shell.load_into_view(
+        0,
+        View::open_file(&files.paths[1], ROOT_ROUTE),
+        HistoryWrite::Push,
+        1280,
+        800,
+    );
     assert!(shell.get_view(0).is_hidden());
     wait_for_arrivals(&mut shell);
     let context = shell.get_view(0).read_guest_frame_context();
@@ -4571,7 +5015,7 @@ fn the_input_of_a_captured_pane_while_its_job_is_out_reaches_its_next_job() {
     let files = GuestFiles::write("capture_in_flight", 1);
     let wants_capture = counted_output_loop_image(1, FRAME_OUTPUT_WANTS_CAPTURE);
     fs::write(&files.paths[0], wants_capture).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     click_at(&mut shell, &mut buffers, 640, 400);
@@ -4692,7 +5136,7 @@ fn text_typed_while_a_job_shrinks_its_field_is_cut_to_the_new_capacity() {
     let files = GuestFiles::write("shrinking_field", 1);
     let image = build_field_steps_image([[STEP_FIELD, 8, 0], [STEP_FIELD, 4, 0]]);
     fs::write(&files.paths[0], image).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     buffers.draw(&mut shell);
@@ -4797,7 +5241,7 @@ fn the_opening_frame_of_a_guest_receives_the_environment_once() {
     build_guests();
     let packed = nak_pack::pack(&read_guest_elf("keys"), &TEST_KEY).unwrap();
     fs::write(&files.paths[0], packed.image).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.update_environment(HostEnvironment {
         locale: "el-GR".to_owned(),
         utc_offset_minutes: 120,
@@ -5751,7 +6195,7 @@ fn a_guest_that_drops_the_field_with_focus_hands_the_focus_to_the_field_it_reque
         shell.apply_field_key(&Key::Named(NamedKey::Escape), false);
     };
     for meanwhile in [None, Some(type_text), Some(leave_field)] {
-        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
         let mut buffers = FrameBuffers::new();
         shell.render_opening_frame(1280, 800);
         buffers.draw(&mut shell);
@@ -5797,7 +6241,7 @@ fn a_redraw_guest_past_the_deadline_sends_a_job_each_frame_with_no_wait_until_it
     let files = GuestFiles::write("pipelining", 1);
     let redraw = counted_output_loop_image(1, FRAME_OUTPUT_REQUEST_REDRAW);
     fs::write(&files.paths[0], redraw).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     buffers.draw(&mut shell);
@@ -5845,7 +6289,7 @@ fn an_animating_view_past_the_deadline_hands_the_decodes_of_its_pictures() {
         build_redrawing_picture_frame_image(&[root, picture], PNG),
     )
     .unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     shell.set_render_deadlines(Some(Duration::ZERO));
@@ -5929,7 +6373,7 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
 #[test]
 fn an_opening_frame_never_marks_a_view_slow_and_an_engine_switch_clears_the_mark() {
     let files = GuestFiles::write("opening_mark", 1);
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     let mut buffers = FrameBuffers::new();
     shell.set_render_deadlines(Some(Duration::ZERO));
     shell.render_opening_frame(1280, 800);
@@ -5948,7 +6392,7 @@ fn an_opening_frame_never_marks_a_view_slow_and_an_engine_switch_clears_the_mark
 fn an_engine_switch_never_counts_its_opening_frame_toward_the_throttle() {
     let files = GuestFiles::write("engine_throttle", 1);
     fs::write(&files.paths[0], counted_loop_image(HOT_LOOP_ITERATIONS)).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     shell.get_view_mut(0).switch_engine();
@@ -5977,7 +6421,7 @@ fn a_reload_leaves_its_handler_at_once_and_the_next_frame_draws_the_new_content(
 #[test]
 fn an_opening_frame_out_past_the_deadline_holds_up_one_frame_after_its_handler() {
     let files = GuestFiles::write("opening_once", 1);
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     let mut buffers = FrameBuffers::new();
     let rect = shell.calculate_view_rects()[0];
     let context = shell.build_frame_context(0, rect, false, 0);
@@ -6019,7 +6463,7 @@ fn a_remote_guest_counts_as_loading_until_its_opening_frame_is_adopted_even_with
 fn the_deadlines_come_from_the_last_frame_that_adopted_a_job_and_end_at_the_first_refresh_past_the_floor_and_at_the_next_refresh()
  {
     let files = GuestFiles::write("deadline_rule", 1);
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     shell.set_render_deadlines(Some(MIN_RENDER_DEADLINE));
@@ -6128,7 +6572,13 @@ fn a_split_tab_lists_every_view_inside_its_label() {
     let mut shell = Shell::new(open_remote_guest(&verified));
     shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    shell.load_into_view(1, Ok(open_remote_guest(unverified)), 1280, 800);
+    shell.load_into_view(
+        1,
+        Ok(open_remote_guest(unverified)),
+        HistoryWrite::Push,
+        1280,
+        800,
+    );
     let mut buffers = FrameBuffers::new();
     let frame = buffers.draw(&mut shell);
     let serial = shell.tabs[0].serial;
@@ -6179,7 +6629,7 @@ fn the_tab_and_the_bar_of_a_file_and_of_a_remote_app_show_the_dots_of_their_key_
     assert!(find_shell_rect(&shell, item_id(KEY_ID_NAME, 0)).is_none());
 
     fs::write(&files.paths[0], pack_guest("hello", &OTHER_SIGNING_KEY)).unwrap();
-    shell.open_tab(View::open_file(&files.paths[0]), 1280, 800);
+    shell.open_tab(View::open_file(&files.paths[0], ROOT_ROUTE), 1280, 800);
     let first_app = open_remote_app(&mut shell, pack_guest("counter", &TEST_KEY), &TEST_KEY);
     shell.open_tab(Ok(first_app), 1280, 800);
     let second_app = open_remote_app(&mut shell, pack_guest("hello", &TEST_KEY), &TEST_KEY);
@@ -6296,10 +6746,16 @@ fn a_tab_of_two_keys_shows_the_dots_of_the_view_in_focus() {
     let files = GuestFiles::write("key_dots_focus", 2);
     fs::write(&files.paths[0], pack_guest("hello", &TEST_KEY)).unwrap();
     fs::write(&files.paths[1], pack_guest("hello", &OTHER_SIGNING_KEY)).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    shell.load_into_view(1, View::open_file(&files.paths[1]), 1280, 800);
+    shell.load_into_view(
+        1,
+        View::open_file(&files.paths[1], ROOT_ROUTE),
+        HistoryWrite::Push,
+        1280,
+        800,
+    );
     let mut buffers = FrameBuffers::new();
     for (index, key) in [(0, TEST_KEY), (1, OTHER_SIGNING_KEY)] {
         shell.get_tab_mut().active_view = index;
@@ -6321,7 +6777,7 @@ fn a_press_on_the_dots_of_a_file_opens_its_popover_with_the_same_key_and_leaves_
     shell.pins.wait_for_writes();
     let before = fs::read(dir.path.join(PINS_FILE_NAME)).unwrap();
     fs::write(&files.paths[0], counted_loop_image(1)).unwrap();
-    shell.tabs[0].views[0] = View::open_file(&files.paths[0]).unwrap();
+    shell.tabs[0].views[0] = View::open_file(&files.paths[0], ROOT_ROUTE).unwrap();
     shell.settings.values.always_shows_address_bar = true;
     shell.render_opening_frame(1280, 800);
     let mut buffers = FrameBuffers::new();
@@ -6468,7 +6924,13 @@ fn the_menu_and_the_key_popover_share_one_state_and_every_way_out_closes_it() {
     }
 
     press_key_dots(&mut shell, &mut buffers, 0);
-    shell.load_into_view(0, View::open_file(&files.paths[0]), 1280, 800);
+    shell.load_into_view(
+        0,
+        View::open_file(&files.paths[0], ROOT_ROUTE),
+        HistoryWrite::Push,
+        1280,
+        800,
+    );
     buffers.draw(&mut shell);
     assert!(shell.open_popover.is_none());
     press_key_dots(&mut shell, &mut buffers, 0);
@@ -6483,7 +6945,13 @@ fn the_menu_and_the_key_popover_share_one_state_and_every_way_out_closes_it() {
     assert!(shell.open_popover.is_none());
 
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    shell.load_into_view(1, View::open_file(&files.paths[1]), 1280, 800);
+    shell.load_into_view(
+        1,
+        View::open_file(&files.paths[1], ROOT_ROUTE),
+        HistoryWrite::Push,
+        1280,
+        800,
+    );
     buffers.draw(&mut shell);
     buffers.draw(&mut shell);
     assert!(shell.get_view(1).get_guest().is_some());
@@ -6585,7 +7053,13 @@ fn the_key_popover_stays_inside_a_narrow_window_and_inside_the_window_from_the_l
     for _ in 0..3 {
         shell.apply_shell_action(NEW_VIEW, 1280, 800);
         let index = shell.get_tab().views.len() - 1;
-        shell.load_into_view(index, View::open_file(&files.paths[0]), 1280, 800);
+        shell.load_into_view(
+            index,
+            View::open_file(&files.paths[0], ROOT_ROUTE),
+            HistoryWrite::Push,
+            1280,
+            800,
+        );
     }
     buffers.draw(&mut shell);
     let lower_right = (0..4)
@@ -6642,7 +7116,7 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
     buffers.draw(&mut shell);
     assert!(find_shell_rect(&shell, VIEW_BAR).is_none());
 
-    shell.load_into_view(0, Ok(open_loaded_remote()), 1280, 800);
+    shell.load_into_view(0, Ok(open_loaded_remote()), HistoryWrite::Push, 1280, 800);
     wait_for_opening_frame(&mut shell);
     shell.advance_deadlines(t1);
     click_at(&mut shell, &mut buffers, 640, 400);
@@ -6650,7 +7124,7 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
     buffers.draw(&mut shell);
     assert!(find_shell_rect(&shell, VIEW_BAR).is_none());
 
-    shell.load_into_view(0, Ok(open_loaded_remote()), 1280, 800);
+    shell.load_into_view(0, Ok(open_loaded_remote()), HistoryWrite::Push, 1280, 800);
     wait_for_opening_frame(&mut shell);
     shell.advance_deadlines(t1);
     shell.record_pointer(PhysicalPosition::new(640.0, 60.0));
@@ -6972,7 +7446,7 @@ fn a_new_display_scale_reaches_the_chrome_and_every_view_at_its_zoom() {
 fn a_pane_keeps_its_zoom_through_a_reload_an_address_and_a_dropped_file_and_new_panes_open_at_the_default()
  {
     let files = GuestFiles::write("zoom_kept", 2);
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
@@ -7294,7 +7768,7 @@ fn the_thumb_keeps_its_least_length_at_every_zoom_of_its_view() {
         ..UiElement::default()
     };
     fs::write(&files.paths[0], build_static_frame_image(&[root, tall], "")).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     let mut buffers = FrameBuffers::new();
     let mut read_thumb_h = |shell: &mut Shell| {
@@ -7572,7 +8046,7 @@ fn the_band_of_a_guest_that_sends_a_frame_every_refresh_widens_under_the_pointer
     let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
     let image = build_waking_frame_image(&elements, LIST_TEXT, 1);
     fs::write(&files.paths[0], image).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     buffers.draw(&mut shell);
     let list = find_list_rect(&shell);
@@ -7647,7 +8121,7 @@ fn a_band_that_a_key_brings_under_the_pointer_hovers_no_row_under_it() {
         build_hovering_frame_image(&elements, LIST_TEXT),
     )
     .unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     buffers.draw(&mut shell);
     let list = find_list_rect(&shell);
@@ -7734,7 +8208,13 @@ fn the_middle_autoscroll_moves_the_list_under_the_pointer_and_ends_once_the_list
         build_static_frame_image(&without_list, LIST_TEXT),
     )
     .unwrap();
-    shell.load_into_view(0, View::open_file(&files.paths[1]), 1280, 800);
+    shell.load_into_view(
+        0,
+        View::open_file(&files.paths[1], ROOT_ROUTE),
+        HistoryWrite::Push,
+        1280,
+        800,
+    );
     buffers.draw(&mut shell);
     let view = shell.get_view(0);
     assert!(view.calculate_max_scroll(view.find_root_bar(VERTICAL).unwrap()) > 0);
@@ -7900,7 +8380,13 @@ fn the_close_button_over_a_scrolled_pane_closes_it_and_a_band_clears_the_hover()
     let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
     let mut shell = open_list_page(&files, &elements, &mut buffers);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    shell.load_into_view(1, View::open_file(&files.paths[0]), 1280, 800);
+    shell.load_into_view(
+        1,
+        View::open_file(&files.paths[0], ROOT_ROUTE),
+        HistoryWrite::Push,
+        1280,
+        800,
+    );
     shell.settings.values.always_shows_address_bar = true;
     shell.rebuild_from_settings();
     buffers.draw(&mut shell);
@@ -7981,7 +8467,13 @@ fn a_wheel_on_x_moves_a_list_that_scrolls_on_x_and_shift_turns_a_vertical_wheel_
 
     let still = build_list_page(0, 0);
     fs::write(&files.paths[1], build_static_frame_image(&still, LIST_TEXT)).unwrap();
-    shell.load_into_view(0, View::open_file(&files.paths[1]), 1280, 800);
+    shell.load_into_view(
+        0,
+        View::open_file(&files.paths[1], ROOT_ROUTE),
+        HistoryWrite::Push,
+        1280,
+        800,
+    );
     buffers.draw(&mut shell);
     shell.record_modifiers(ModifiersState::empty());
     move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
@@ -8152,7 +8644,13 @@ fn the_divider_wins_over_the_bottom_band_of_the_pane_above_it() {
         build_static_frame_image(&elements, LIST_TEXT),
     )
     .unwrap();
-    shell.load_into_view(0, View::open_file(&files.paths[0]), 1280, 800);
+    shell.load_into_view(
+        0,
+        View::open_file(&files.paths[0], ROOT_ROUTE),
+        HistoryWrite::Push,
+        1280,
+        800,
+    );
     buffers.draw(&mut shell);
     let pane = shell.calculate_view_rects()[0];
     let root_bar = shell.get_view(0).find_root_bar(HORIZONTAL);
@@ -8392,7 +8890,13 @@ fn a_reload_or_a_load_ends_the_drag_in_the_page_it_replaces() {
     move_pointer(&mut shell, &mut buffers, band_x, list.y + 10);
     press_left(&mut shell);
     assert!(matches!(shell.mode, Mode::Dragging(Drag::Scrollbar { .. })));
-    shell.load_into_view(0, Ok(View::from_page(HostPage::Home)), 1280, 800);
+    shell.load_into_view(
+        0,
+        Ok(View::from_page(HostPage::Home)),
+        HistoryWrite::Push,
+        1280,
+        800,
+    );
     assert!(matches!(shell.mode, Mode::Idle));
 }
 
@@ -8881,7 +9385,7 @@ fn the_opening_bake_of_about_home_and_of_the_dashboard_asks_the_system_nothing()
     fs::write(&files.paths[0], packed.image).unwrap();
     for view in [
         View::from_page(HostPage::Home),
-        View::open_file(&files.paths[0]).unwrap(),
+        View::open_file(&files.paths[0], ROOT_ROUTE).unwrap(),
     ] {
         let queries = Rc::new(Cell::new(0));
         let counted = Rc::clone(&queries);
@@ -9067,17 +9571,23 @@ impl HeldLoads {
 }
 
 fn open_guest_beside_home(files: &GuestFiles) -> Shell {
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
     shell
 }
 
 fn open_two_guests(files: &GuestFiles) -> Shell {
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.fonts = HostFonts::with_empty_system();
     shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    shell.load_into_view(1, View::open_file(&files.paths[1]), 1280, 800);
+    shell.load_into_view(
+        1,
+        View::open_file(&files.paths[1], ROOT_ROUTE),
+        HistoryWrite::Push,
+        1280,
+        800,
+    );
     shell
 }
 
@@ -9089,7 +9599,7 @@ fn open_licenses_panes(added_views: usize) -> Shell {
     }
     for index in 0..shell.get_tab().views.len() {
         let licenses = View::from_page(HostPage::Licenses);
-        shell.load_into_view(index, Ok(licenses), 1280, 800);
+        shell.load_into_view(index, Ok(licenses), HistoryWrite::Push, 1280, 800);
     }
     shell.close_address_edit();
     shell
@@ -9141,7 +9651,7 @@ fn collect_addresses(shell: &Shell) -> Vec<String> {
 
 fn open_workspace_guest(files: &GuestFiles, name: &str) -> Shell {
     fs::write(&files.paths[0], pack_guest(name, &TEST_KEY)).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.fonts = HostFonts::with_empty_system();
     shell.render_opening_frame(1280, 800);
     shell
@@ -9153,7 +9663,7 @@ fn open_banded_guest(files: &GuestFiles, cuts: [u16; 2]) -> Shell {
         build_banded_frame_image(&[build_root()], cuts),
     )
     .unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.fonts = HostFonts::with_empty_system();
     let [window_w, window_h] = BANDED_WINDOW;
     shell.render_opening_frame(window_w, window_h);
@@ -9198,7 +9708,7 @@ fn open_waking_guest(files: &GuestFiles, wake_at_us: u64) -> Shell {
     };
     let image = build_waking_frame_image(&[root], "Clock", wake_at_us);
     fs::write(&files.paths[0], image).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.started = Instant::now() + CLOCK_MARGIN;
     shell.render_opening_frame(1280, 800);
     shell
@@ -9211,7 +9721,7 @@ fn open_timed_redraw_guest(
 ) -> Shell {
     let image = build_timed_redraw_image(output_flags, REDRAW_AT_US);
     fs::write(&files.paths[0], image).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.started = Instant::now() + CLOCK_MARGIN;
     shell.render_opening_frame(1280, 800);
     buffers.draw(&mut shell);
@@ -9255,7 +9765,7 @@ fn open_disabled_card(files: &GuestFiles) -> Shell {
         },
     ];
     fs::write(&files.paths[0], build_static_frame_image(&frame, "")).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.fonts = HostFonts::with_empty_system();
     shell.render_opening_frame(1280, 800);
     shell
@@ -9671,7 +10181,7 @@ fn open_remote_app(shell: &mut Shell, image: Vec<u8>, signing_key: &[u8; 32]) ->
 
 fn open_file_shell(files: &GuestFiles, always_shows_bar: bool) -> (Shell, FrameBuffers) {
     fs::write(&files.paths[0], counted_loop_image(1)).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.settings.values.always_shows_address_bar = always_shows_bar;
     shell.render_opening_frame(1280, 800);
     let mut buffers = FrameBuffers::new();
@@ -9754,7 +10264,7 @@ fn measure_shell_frame(name: &str, scale_permille: u16, [window_w, window_h]: [u
     }
     for index in 0..4 {
         let licenses = View::from_page(HostPage::Licenses);
-        shell.load_into_view(index, Ok(licenses), window_w, window_h);
+        shell.load_into_view(index, Ok(licenses), HistoryWrite::Push, window_w, window_h);
     }
     shell.close_address_edit();
     let mut buffers = FrameBuffers::new();
@@ -9806,7 +10316,7 @@ fn open_focused_text_area(
         build_filled_field_image(&elements, LIST_TEXT, FIELD_LINES),
     )
     .unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     buffers.draw(&mut shell);
     click_view_element(&mut shell, buffers, LIST_FIELD);
@@ -9821,7 +10331,7 @@ fn open_list_page(files: &GuestFiles, elements: &[UiElement], buffers: &mut Fram
         build_static_frame_image(elements, LIST_TEXT),
     )
     .unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     buffers.draw(&mut shell);
     shell
@@ -9968,4 +10478,98 @@ fn press_pin_failure_button(shell: &mut Shell, action: PinFailureAction) {
     let id = find_pin_failure_button(shell.get_view(0), action).expect("the page shows the button");
     shell.get_view_mut(0).show_keyboard_focus(id);
     assert!(shell.press_keyboard_focus(1280, 800));
+}
+
+/// The loads that left an idle client, and the channel `apply_loads` reads the answers from.
+struct AnsweredLoads {
+    left: Receiver<LoadResult>,
+    answers: Sender<LoadResult>,
+}
+
+impl AnsweredLoads {
+    /// Answers the oldest load that left with the app `slug` or with an error, and returns what `apply_loads` returns.
+    fn answer(&self, shell: &mut Shell, outcome: Result<&str, LoadError>) -> bool {
+        let ticket = self.left.try_recv().expect("a load left").ticket;
+        let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+        let outcome = outcome.map(|slug| build_fetched_body(publisher, slug));
+        let payload = LoadPayload::Image(outcome);
+        self.answers.send(LoadResult { ticket, payload }).unwrap();
+        shell.apply_loads(1280, 800)
+    }
+}
+
+fn open_answered_shell() -> (Shell, AnsweredLoads) {
+    let (mut shell, left) = open_idle_shell(None);
+    let (answers, held) = mpsc::channel();
+    shell.loads = held;
+    (shell, AnsweredLoads { left, answers })
+}
+
+fn open_through_bar(shell: &mut Shell, text: &str) {
+    let address = ViewAddress::parse(text).unwrap();
+    shell.navigate(0, Navigation::Open(address), 1280, 800);
+}
+
+fn follow(shell: &mut Shell, text: &str) {
+    let address = GuestAddress::parse(text).unwrap();
+    shell.navigate(0, Navigation::Follow(address), 1280, 800);
+}
+
+/// A local guest with two links of the Host to `/gallery`, a link of the guest, a card link with a button inside it and
+/// `layers` after them, which asks for the focus of `focus_id` in every frame.
+fn open_link_guest(files: &GuestFiles, focus_id: u64, layers: &[UiElement]) -> Shell {
+    let text = |id, role, parent_idx, ext_idx| UiElement {
+        id,
+        parent_idx,
+        role,
+        text_len: LINK_TARGET.len() as u32,
+        ext_idx,
+        ..UiElement::default()
+    };
+    // The padding keeps the links below the zone at the top of the View that reveals its bar
+    let frame = [
+        UiElement {
+            parent_idx: u32::MAX,
+            layout_flags: CONTAINER_COL,
+            padding: [200, 0, 0, 200],
+            ..UiElement::default()
+        },
+        text(HOST_LINK, ROLE_LINK, 0, 1),
+        text(SECOND_LINK, ROLE_LINK, 0, 1),
+        text(GUEST_LINK, ROLE_LINK, 0, 0),
+        UiElement {
+            id: CARD_LINK,
+            parent_idx: 0,
+            layout_flags: CONTAINER_COL,
+            role: ROLE_LINK,
+            ext_idx: 1,
+            ..UiElement::default()
+        },
+        text(CARD_BUTTON, ROLE_BUTTON, 4, 0),
+    ];
+    let frame = [&frame[..], layers].concat();
+    let record = [EXT_MORE, EXT_LINK, TITLE_ADDRESS, LINK_TARGET.len() as u32];
+    let image = build_focusing_frame_image(&frame, LINK_TARGET, &record, focus_id);
+    fs::write(&files.paths[0], image).unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
+    shell.render_opening_frame(1280, 800);
+    shell
+}
+
+fn move_to_view_element(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64) {
+    let [x, y] = bring_view_element_into_view(shell, buffers, id, [1280, 800]);
+    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    buffers.draw(shell);
+}
+
+fn press_link_element(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64, button: MouseButton) {
+    move_to_view_element(shell, buffers, id);
+    shell.apply_mouse_button(button, true, Instant::now(), 1280, 800);
+}
+
+fn read_file_route(shell: &Shell) -> &str {
+    match shell.get_view(0).get_guest().unwrap().address() {
+        GuestAddress::File { route, .. } => route,
+        GuestAddress::Remote(_) => panic!("the guest is a local file"),
+    }
 }

@@ -7,7 +7,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use nak_abi::delegation::validate_dns_name;
-use nak_abi::route::{RouteError, RouteParts, split_route, strip_slug};
+use nak_abi::route::{RouteError, RouteParts, split_route, strip_slug, write_app_route};
 use nak_abi::wire::{DEFAULT_PORT, MAX_ROUTE_LEN};
 use nak_abi::{PUBKEY_HEX_LEN, PubkeyHexError, decode_pubkey_hex, encode_pubkey_hex};
 
@@ -80,30 +80,7 @@ impl RemoteAddress {
             query: query.as_deref(),
             fragment: location.fragment,
         };
-        parts.check().map_err(|error| match error {
-            RouteError::TooLong => format!(
-                "the path, query and fragment of {text} pass the {MAX_ROUTE_LEN}-byte limit"
-            ),
-            RouteError::Character(ch) => {
-                format!("{text} contains the character U+{:04X}", u32::from(ch))
-            }
-            RouteError::DotSegment => format!("the path of {text} holds a . or .. segment"),
-            RouteError::EmptySegment => {
-                format!("the path of {text} holds an empty segment (//)")
-            }
-        })?;
-        let route = RouteParts {
-            fragment: None,
-            ..parts
-        }
-        .to_string();
-        Ok(Self {
-            host,
-            port,
-            route,
-            key,
-            fragment: location.fragment.map(str::to_owned),
-        })
+        Self::from_route_parts(host, port, parts, key, text)
     }
 
     pub fn host(&self) -> &Host {
@@ -166,6 +143,32 @@ impl RemoteAddress {
         format_host_with_port(&self.host.format_server_name(), self.port)
     }
 
+    pub fn with_guest_route(&self, slug: &str, route: &str) -> Result<Self, String> {
+        let mut path = String::new();
+        write_app_route(&mut path, slug, route).expect("writing to a String");
+        let parts = split_route(&path);
+        let has_key =
+            (parts.query.into_iter().flat_map(|query| query.split('&'))).any(|parameter| {
+                parameter
+                    .split_once('=')
+                    .map_or(parameter, |(name, _)| name)
+                    == KEY_PARAMETER
+            });
+        if has_key {
+            return Err(format!(
+                "the route {path} holds a '{KEY_PARAMETER}' parameter"
+            ));
+        }
+        Self::from_route_parts(self.host.clone(), self.port, parts, self.key, &path)
+    }
+
+    pub fn is_same_document(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.port == other.port
+            && self.route == other.route
+            && self.key == other.key
+    }
+
     /// `None` when `slug` does not head the path.
     pub fn format_guest_route(&self, slug: &str) -> Option<String> {
         let parts = split_route(&self.route);
@@ -175,6 +178,29 @@ impl RemoteAddress {
             fragment: self.fragment.as_deref(),
         };
         Some(route.to_string())
+    }
+
+    fn from_route_parts(
+        host: Host,
+        port: u16,
+        parts: RouteParts<'_>,
+        key: Option<[u8; KEY_SIZE]>,
+        text: &str,
+    ) -> Result<Self, String> {
+        parts
+            .check()
+            .map_err(|error| format_route_error(error, text))?;
+        Ok(Self {
+            host,
+            port,
+            route: RouteParts {
+                fragment: None,
+                ..parts
+            }
+            .to_string(),
+            key,
+            fragment: parts.fragment.map(str::to_owned),
+        })
     }
 
     fn write_location(&self, out: &mut impl fmt::Write) -> fmt::Result {
@@ -341,6 +367,19 @@ fn strip_scheme(text: &str) -> Option<&str> {
     text.get(..NAK_SCHEME.len())
         .filter(|scheme| scheme.eq_ignore_ascii_case(NAK_SCHEME))
         .map(|_| &text[NAK_SCHEME.len()..])
+}
+
+fn format_route_error(error: RouteError, text: &str) -> String {
+    match error {
+        RouteError::TooLong => {
+            format!("the path, query and fragment of {text} pass the {MAX_ROUTE_LEN}-byte limit")
+        }
+        RouteError::Character(ch) => {
+            format!("{text} contains the character U+{:04X}", u32::from(ch))
+        }
+        RouteError::DotSegment => format!("the path of {text} holds a . or .. segment"),
+        RouteError::EmptySegment => format!("the path of {text} holds an empty segment (//)"),
+    }
 }
 
 fn split_authority<'a>(

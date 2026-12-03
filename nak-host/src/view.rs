@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::console::ConsoleLog;
 use crate::encoded_images::{
     BrokenImage, DecodedLevels, EncodedId, EncodedImages, EncodedSource, decode_levels,
 };
@@ -27,7 +28,7 @@ use crate::net::{
     FetchedBody, LoadError, LoadTimings, NetClient, RemoteAddress, RemoteLoad, is_nak_address,
 };
 use crate::os::thread_time::read_thread_cpu_us;
-use crate::pages::{ABOUT_SCHEME, HostPage, build_pin_failure_page, build_status_page};
+use crate::pages::{HostPage, build_pin_failure_page, build_status_page};
 use crate::pins::{KeyStatus, PinStore, read_genesis_key};
 use crate::renderer::{ImageKey, ImageSource, ImageTable};
 use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
@@ -39,15 +40,17 @@ use crate::settings::SettingsState;
 use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};
 use crate::text_edit::{TextEdit, TextUnit};
 use crate::tooltip::TipState;
+use history::{History, HistoryEntry, HistoryWrite, ViewAddress};
 use image_decodes::{DecodeRequest, ImageDecodes};
 use nak_abi::frame::{
-    DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN,
-    FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
-    FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, TextSplice, WatchEntry,
+    DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_HIDDEN, FRAME_INPUT_ROUTE_CHANGED,
+    FRAME_INPUT_SHOWN, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_HOVER_WAKE,
+    FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, TextSplice, WatchEntry,
 };
 use nak_abi::nak_file::{MAX_IMAGE_SIZE, NAK_FILE_SUFFIX, NakHeader};
 use nak_ui::{TextSpliceInput, Tone};
 
+pub mod history;
 pub(crate) mod image_decodes;
 
 pub const SLOW_REDRAW_JOBS: u8 = 32;
@@ -58,6 +61,7 @@ const KEPT_SOLVE_IDLE_FRAMES: u32 = 2;
 const COPY_IDLE_FRAMES: u32 = 3;
 const BACK_UNDER_DEADLINE_RATIO: f64 = 0.75;
 const AVERAGED_JOBS: f64 = 8.0;
+pub const ROOT_ROUTE: &str = "/";
 const LOADING_STATUS: &str = "Loading";
 const NOT_LOADED_STATUS: &str = "Not loaded";
 const VERIFIED_STATUS: &str = "Verified";
@@ -140,6 +144,12 @@ pub struct InputState {
     /// The anchor of the top layer of the placement 5 that holds the focus, which takes the focus when the guest closes
     /// that layer, or 0.
     pub focus_anchor_id : u64,
+    /// The link of the Host the person gave the focus to with Tab, a press on it or Esc back to it, which Enter follows,
+    /// or 0. Every other change of the focus clears it.
+    pub link_focus      : u64,
+    /// The anchor of the top layer with the focus when that anchor held `link_focus` as the layer took the focus, which
+    /// Esc gives the link focus back to, or 0.
+    pub link_anchor_id  : u64,
 }
 
 pub struct FieldEdit {
@@ -194,6 +204,20 @@ pub enum BarReveal {
     Until(Instant),
 }
 
+/// A load of `remote` the person asked for, with the entry it writes and whether an answer with the app and the image on
+/// screen keeps the instance.
+#[derive(Clone)]
+pub struct LoadRequest {
+    pub remote: RemoteAddress,
+    pub write: HistoryWrite,
+    pub keeps_same_app: bool,
+}
+
+pub struct LoadBanner {
+    pub request: LoadRequest,
+    pub error: LoadError,
+}
+
 #[rustfmt::skip]
 pub struct View {
     pub input           : InputState,
@@ -227,6 +251,12 @@ pub struct View {
     serial              : u64,
     frame_serial        : u64,
     image_decodes       : ImageDecodes,
+    history             : History,
+    pending_load        : Option<PendingLoad>,
+    load_banner         : Option<LoadBanner>,
+    route_changes       : u32,
+    told_route_changes  : u32,
+    console             : ConsoleLog,
 }
 
 impl View {
@@ -240,6 +270,10 @@ impl View {
         key_status: KeyStatus,
     ) -> Self {
         let genesis = read_genesis_key(&read_header(&image));
+        let route = match &address {
+            GuestAddress::File { route, .. } => route.clone(),
+            GuestAddress::Remote(_) => ROOT_ROUTE.to_owned(),
+        };
         Self::from_source(ViewSource::Guest(Guest {
             uses_jit: instance.uses_jit(),
             has_native_code: instance.has_native_code(),
@@ -258,7 +292,7 @@ impl View {
             broken_images: 0,
             key_status,
             genesis,
-            route: "/".to_owned(),
+            route,
         }))
     }
 
@@ -267,52 +301,60 @@ impl View {
     }
 
     pub fn open(text: &str, net: &NetClient, pins: &mut PinStore) -> Result<Self, String> {
-        let text = text.trim();
-        let is_page = text
-            .get(..ABOUT_SCHEME.len())
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case(ABOUT_SCHEME));
-        if is_page {
-            return HostPage::find(text).map(Self::from_page);
-        }
-        match GuestAddress::parse(text)? {
-            GuestAddress::File(path) => Self::open_file(&path),
-            GuestAddress::Remote(remote) => Ok(Self::open_remote(remote, net, pins)),
+        Self::open_address(&ViewAddress::parse(text)?, net, pins)
+    }
+
+    pub fn open_address(
+        address: &ViewAddress,
+        net: &NetClient,
+        pins: &mut PinStore,
+    ) -> Result<Self, String> {
+        match address {
+            ViewAddress::Page(page) => Ok(Self::from_page(*page)),
+            ViewAddress::Guest(GuestAddress::File { path, route }) => Self::open_file(path, route),
+            ViewAddress::Guest(GuestAddress::Remote(remote)) => {
+                Ok(Self::open_remote(remote.clone(), net, pins))
+            }
         }
     }
 
-    pub fn open_file(path: &Path) -> Result<Self, String> {
-        Self::load_file(path).map_err(|error| format!("{}: {error}", path.display()))
+    pub fn open_file(path: &Path, route: &str) -> Result<Self, String> {
+        Self::load_file(path, route).map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    /// The guest of the file at `path` started at `route`, or a failure page of that address that Reload opens again.
+    pub fn open_file_or_failure(path: &Path, route: &str) -> Self {
+        Self::load_file(path, route).unwrap_or_else(|error| {
+            let address = GuestAddress::File {
+                path: path.to_path_buf(),
+                route: route.to_owned(),
+            };
+            Self::from_failed_load(address, error)
+        })
     }
 
     pub fn open_remote(remote: RemoteAddress, net: &NetClient, pins: &mut PinStore) -> Self {
-        let state = match pins.check_load(&remote) {
-            Ok(pin) => {
-                let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
-                net.load(&remote, pin, ticket);
-                ViewState::Loading {
+        match send_load(&remote, net, pins) {
+            Ok(ticket) => {
+                let mut view = Self::from_source(ViewSource::Address(GuestAddress::Remote(remote)));
+                view.state = ViewState::Loading {
                     ticket,
                     previous_pubkey: None,
-                }
+                };
+                view
             }
-            Err(error) => ViewState::Failed(ViewError::Load(error)),
-        };
-        let mut view = Self::from_source(ViewSource::Remote(remote));
-        view.state = state;
-        view
+            Err(error) => Self::from_failed_load(GuestAddress::Remote(remote), error),
+        }
     }
 
     pub fn clone_fresh(&self, net: &NetClient, pins: &mut PinStore) -> Result<Self, String> {
-        match &self.source {
-            ViewSource::Page(page) => Ok(Self::from_page(*page)),
-            ViewSource::Remote(remote)
-            | ViewSource::Guest(Guest {
-                address: GuestAddress::Remote(remote),
-                ..
-            }) => Ok(Self::open_remote(remote.clone(), net, pins)),
-            ViewSource::Guest(Guest {
-                address: GuestAddress::File(path),
-                ..
-            }) => Self::open_file(path),
+        let address = match &self.source {
+            ViewSource::Page(page) => return Ok(Self::from_page(*page)),
+            ViewSource::Address(address) | ViewSource::Guest(Guest { address, .. }) => address,
+        };
+        match address {
+            GuestAddress::Remote(remote) => Ok(Self::open_remote(remote.clone(), net, pins)),
+            GuestAddress::File { path, .. } => Self::open_file(path, ROOT_ROUTE),
         }
     }
 
@@ -326,7 +368,11 @@ impl View {
                 ..
             }) => Cow::Borrowed(title),
             ViewSource::Guest(guest) => guest.format_fallback_title(),
-            ViewSource::Remote(remote) => remote.format_title(),
+            ViewSource::Address(GuestAddress::Remote(remote)) => remote.format_title(),
+            ViewSource::Address(GuestAddress::File { path, .. }) => strip_image_extension(
+                path.file_name()
+                    .map_or(Cow::Borrowed(""), |name| name.to_string_lossy()),
+            ),
             ViewSource::Page(page) => Cow::Borrowed(page.get_title()),
         }
     }
@@ -334,7 +380,7 @@ impl View {
     pub fn get_address(&self) -> Cow<'_, str> {
         match &self.source {
             ViewSource::Guest(guest) => guest.address.format(),
-            ViewSource::Remote(remote) => Cow::Owned(remote.to_string()),
+            ViewSource::Address(address) => address.format(),
             ViewSource::Page(page) => Cow::Borrowed(page.get_address()),
         }
     }
@@ -342,7 +388,7 @@ impl View {
     pub fn get_guest(&self) -> Option<&Guest> {
         match &self.source {
             ViewSource::Guest(guest) => Some(guest),
-            ViewSource::Remote(_) | ViewSource::Page(_) => None,
+            ViewSource::Address(_) | ViewSource::Page(_) => None,
         }
     }
 
@@ -360,11 +406,10 @@ impl View {
 
     pub fn find_pin_failure(&self) -> Option<(&RemoteAddress, &LoadError)> {
         match (&self.source, &self.state) {
-            (ViewSource::Remote(remote), ViewState::Failed(ViewError::Load(error)))
-                if error.is_pin_failure() =>
-            {
-                Some((remote, error))
-            }
+            (
+                ViewSource::Address(GuestAddress::Remote(remote)),
+                ViewState::Failed(ViewError::Load(error)),
+            ) if error.is_pin_failure() => Some((remote, error)),
             _ => None,
         }
     }
@@ -462,7 +507,89 @@ impl View {
     }
 
     pub fn is_loading(&self) -> bool {
-        matches!(self.state, ViewState::Loading { .. })
+        matches!(self.state, ViewState::Loading { .. }) || self.pending_load.is_some()
+    }
+
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    pub fn load_banner(&self) -> Option<&LoadBanner> {
+        self.load_banner.as_ref()
+    }
+
+    pub fn dismiss_load_banner(&mut self) {
+        self.load_banner = None;
+    }
+
+    /// Takes the banner of a failed load and returns its request, which Retry starts again.
+    pub fn take_load_request(&mut self) -> Option<LoadRequest> {
+        self.load_banner.take().map(|banner| banner.request)
+    }
+
+    pub fn has_pending_load(&self) -> bool {
+        self.pending_load.is_some()
+    }
+
+    /// The step from the entry on screen to the entry `delta` away from the target of a pending Back or Forward, or from
+    /// the entry on screen without one, with that entry.
+    pub fn find_step(&self, delta: isize) -> Option<(isize, &HistoryEntry)> {
+        let pending = match self
+            .pending_load
+            .as_ref()
+            .map(|pending| pending.request.write)
+        {
+            Some(HistoryWrite::Step(pending)) => pending,
+            _ => 0,
+        };
+        let step = pending.checked_add(delta)?;
+        Some((step, self.history.peek(step)?))
+    }
+
+    pub fn can_step(&self, delta: isize) -> bool {
+        self.find_step(delta).is_some()
+    }
+
+    /// Gives the guest the status of its link key, after a change of the route without a load that adds or drops it.
+    pub fn set_key_status(&mut self, key_status: KeyStatus) {
+        if let ViewSource::Guest(guest) = &mut self.source {
+            guest.key_status = key_status;
+        }
+    }
+
+    pub fn find_running_guest(&self) -> Option<&Guest> {
+        self.get_guest().filter(|_| self.is_running())
+    }
+
+    /// Whether the guest on screen takes `entry` as a change of its route without a load, an entry of its app with the
+    /// host, the port and the link key it runs, or its local file.
+    pub fn can_change_route(&self, entry: &HistoryEntry) -> bool {
+        let Some(guest) = self.find_running_guest() else {
+            return false;
+        };
+        match (&entry.address, &entry.slug, guest.address()) {
+            (ViewAddress::Guest(GuestAddress::Remote(remote)), Some(slug), _) => {
+                self.runs_app(remote, slug)
+            }
+            (
+                ViewAddress::Guest(GuestAddress::File { path, .. }),
+                _,
+                GuestAddress::File { path: running, .. },
+            ) => path == running,
+            _ => false,
+        }
+    }
+
+    pub fn console(&self) -> &ConsoleLog {
+        &self.console
+    }
+
+    pub fn console_mut(&mut self) -> &mut ConsoleLog {
+        &mut self.console
+    }
+
+    pub fn to_entry(&self) -> HistoryEntry {
+        self.source.to_entry()
     }
 
     pub fn holds_job(&self, ticket: u64) -> bool {
@@ -522,6 +649,7 @@ impl View {
 
     pub fn holds_load_ticket(&self, ticket: u64) -> bool {
         matches!(self.state, ViewState::Loading { ticket: loading, .. } if loading == ticket)
+            || (self.pending_load.as_ref()).is_some_and(|pending| pending.ticket == ticket)
             || matches!(
                 &self.source,
                 ViewSource::Guest(guest) if guest.fault_symbol == FaultSymbol::LookingUp { ticket }
@@ -536,7 +664,7 @@ impl View {
                 ..
             }) => self.is_running() && !instance.has_rendered(),
             ViewSource::Guest(_) => false,
-            ViewSource::Page(_) | ViewSource::Remote(_) => self.solver.elements().is_empty(),
+            ViewSource::Page(_) | ViewSource::Address(_) => self.solver.elements().is_empty(),
         }
     }
 
@@ -623,6 +751,7 @@ impl View {
     /// keyboard focus, and scrolls every scroll container around the element until the element is in sight. The caller hands
     /// over a text input already focused.
     pub fn show_keyboard_focus(&mut self, id: u64) {
+        let link_focus = mem::take(&mut self.input.link_focus);
         if self
             .input
             .field_edit
@@ -633,7 +762,7 @@ impl View {
         }
         self.input.focus_ring_id = id;
         self.focus_ring_index = self.solver.find_focusable_index(id);
-        self.keep_focus_anchor(self.focus_ring_index);
+        self.keep_focus_anchor(self.focus_ring_index, link_focus);
         if let Some(index) = self.focus_ring_index {
             self.input.key_scroll_id = self.collect_scroll_ids(index).first().copied();
         }
@@ -643,13 +772,24 @@ impl View {
     /// Gives the focus to `id`, an element other than a text input, without a focus ring, as a `request_focus` of the guest
     /// and a press on a control do, and takes the keyboard focus and the ring away for 0, as a press on the page does.
     pub fn set_keyboard_focus(&mut self, id: u64) {
+        let link_focus = mem::take(&mut self.input.link_focus);
         self.input.keyboard_focus = id;
         self.input.focus_ring_id = 0;
         self.focus_ring_index = None;
         let index = (id != 0)
             .then(|| self.solver.find_focusable_index(id))
             .flatten();
-        self.keep_focus_anchor(index);
+        self.keep_focus_anchor(index, link_focus);
+    }
+
+    /// Keeps the keyboard focus as the link Enter follows when the person moved it onto a link of the Host.
+    pub fn mark_link_focus(&mut self) {
+        let focus = self.input.keyboard_focus;
+        let is_host_link = (self.solver.find_focusable_index(focus))
+            .is_some_and(|index| self.solver.find_link(index).is_some());
+        if focus != 0 && is_host_link {
+            self.input.link_focus = focus;
+        }
     }
 
     /// Whether a running guest has an event in its queue that runs it by itself.
@@ -795,6 +935,7 @@ impl View {
     /// when the frame has no such field or the View is not running. An edit or an Enter of the field the focus leaves waits
     /// for a `render()` that carries it ahead of the field with focus.
     pub fn focus_field(&mut self, id: u64) {
+        let link_focus = mem::take(&mut self.input.link_focus);
         let is_running = self.is_running();
         let solver = &self.solver;
         let departed = &mut self.input.departed_edits;
@@ -826,7 +967,7 @@ impl View {
         }
         self.input.focus_ring_id = 0;
         self.focus_ring_index = None;
-        self.keep_focus_anchor(input.map(|input| input.index));
+        self.keep_focus_anchor(input.map(|input| input.index), link_focus);
         let old_field = mem::replace(&mut self.input.field_edit, new_field);
         if let Some(field) =
             old_field.filter(|field| field.pending_flags != 0 && field.id != id && is_running)
@@ -972,6 +1113,7 @@ impl View {
     ) -> Option<RenderJob> {
         let started = Instant::now();
         let focused_id = self.focused_id();
+        let untold_route_change = self.find_untold_route_change();
         let guest = match &mut self.source {
             ViewSource::Guest(guest) => guest,
             ViewSource::Page(_) => {
@@ -979,22 +1121,28 @@ impl View {
                 record_host_frame(timings, started);
                 return None;
             }
-            ViewSource::Remote(remote) => {
+            ViewSource::Address(address) => {
                 self.has_unsolved_frame = true;
                 self.solve_cache.forget();
                 let mut ui = self.solver.begin_host_frame(context.hover_ids[0]);
-                match &self.state {
-                    ViewState::Failed(ViewError::Load(error)) if error.is_pin_failure() => {
+                match (&self.state, address) {
+                    (ViewState::Failed(ViewError::Load(error)), GuestAddress::Remote(remote))
+                        if error.is_pin_failure() =>
+                    {
                         let now_secs = context.wall_clock_ms / 1000;
                         build_pin_failure_page(&mut ui, remote, error, now_secs);
                     }
-                    state => {
+                    (state, address) => {
                         let status = if matches!(state, ViewState::Loading { .. }) {
                             LOADING_STATUS
                         } else {
                             NOT_LOADED_STATUS
                         };
-                        build_status_page(&mut ui, &remote.format_without_key(), status);
+                        let shown = match address {
+                            GuestAddress::Remote(remote) => Cow::Owned(remote.format_without_key()),
+                            file => file.format(),
+                        };
+                        build_status_page(&mut ui, &shown, status);
                     }
                 }
                 record_host_frame(timings, started);
@@ -1012,7 +1160,12 @@ impl View {
         }
         self.sent_viewport = [context.viewport_w, context.viewport_h];
         self.sent_scale = context.scale_permille;
+        let route_count = untold_route_change.filter(|_| !is_opening);
+        if route_count.is_some() {
+            context.input_flags |= FRAME_INPUT_ROUTE_CHANGED;
+        }
         let mut job = guest.lend_job(context, is_opening, false);
+        job.route_count = route_count;
         job.is_immediate = mem::take(&mut self.has_immediate_input) || is_opening;
         let budget = job.instance.calculate_input_budget();
         let arena_end = job.instance.calculate_arena_end();
@@ -1076,12 +1229,18 @@ impl View {
         wall_clock_ms: u64,
     ) -> Option<RenderJob> {
         let is_running = self.is_running();
+        let route_count = self.find_untold_route_change();
         let ViewSource::Guest(guest) = &mut self.source else {
             return None;
         };
         if !is_running || !matches!(guest.instance, InstanceState::Ready { .. }) {
             return None;
         }
+        let route_flag = if route_count.is_some() {
+            FRAME_INPUT_ROUTE_CHANGED
+        } else {
+            0
+        };
         let context = FrameContext {
             viewport_w: self.sent_viewport[0],
             viewport_h: self.sent_viewport[1],
@@ -1090,11 +1249,12 @@ impl View {
             mouse_y: NO_POINTER,
             focused_id: self.input.sent_focused_id,
             timestamp_us,
-            input_flags: FRAME_INPUT_HIDDEN,
+            input_flags: FRAME_INPUT_HIDDEN | route_flag,
             wall_clock_ms,
             ..FrameContext::default()
         };
         let mut job = guest.lend_job(context, false, true);
+        job.route_count = route_count;
         let budget = job.instance.calculate_input_budget();
         let arena_end = job.instance.calculate_arena_end();
         job.input = mem::take(&mut self.input_bytes);
@@ -1169,6 +1329,7 @@ impl View {
         let is_opening = self.is_opening();
         self.has_unsolved_frame = true;
         self.solve_cache.forget();
+        self.mark_route_change_told(job.route_count);
         timings.guest_us = job.guest_us;
         timings.pass0_us = job.pass0_us;
         timings.guest_fuel = job.calculate_fuel();
@@ -1255,6 +1416,7 @@ impl View {
     /// Takes back a hidden frame that ran at `now_us`, and returns whether the title of the View changed. It applies the
     /// title and the timer of the guest, and the pane keeps the frame it last solved and the cost of its frames on screen.
     pub fn adopt_hidden_render(&mut self, mut job: RenderJob, now_us: u64) -> bool {
+        self.mark_route_change_told(job.route_count);
         self.state = update_after_render(&self.state, job.result);
         self.apply_broken_bodies(&mut job.images);
         let ViewSource::Guest(guest) = &mut self.source else {
@@ -1688,34 +1850,62 @@ impl View {
     }
 
     pub fn reload(&mut self, net: &NetClient, pins: &mut PinStore) -> bool {
-        let previous_pubkey = self.get_guest().map(|guest| guest.read_header().pubkey);
-        let remote = match &self.source {
+        let address = match &self.source {
             ViewSource::Page(_) => return false,
-            ViewSource::Remote(remote) => remote.clone(),
-            ViewSource::Guest(guest) => match &guest.address {
-                GuestAddress::Remote(remote) => remote.clone(),
-                GuestAddress::File(path) => {
-                    let path = path.clone();
-                    return self.reload_file(&path);
-                }
-            },
+            ViewSource::Address(address) => address.clone(),
+            ViewSource::Guest(guest) => guest.address.clone(),
         };
-        self.cancel_loads(net);
-        self.replace(Self::open_remote(remote, net, pins));
-        if let ViewState::Loading {
-            previous_pubkey: kept,
-            ..
-        } = &mut self.state
-        {
-            *kept = previous_pubkey;
+        match address {
+            GuestAddress::Remote(remote) => {
+                let request = LoadRequest {
+                    remote,
+                    write: HistoryWrite::Replace,
+                    keeps_same_app: false,
+                };
+                self.start_load(request, net, pins)
+            }
+            GuestAddress::File { path, route } => self.reload_file(&path, &route),
         }
-        true
+    }
+
+    /// Starts the load of `remote`, and returns whether the View was replaced. A View with a guest or a page keeps it on
+    /// screen and running until the server answers, and one without content shows the load at once. A pin that refuses
+    /// the address at once replaces the View with its failure page and writes the refused entry, so `Leave` returns to
+    /// the page before it.
+    pub fn start_load(
+        &mut self,
+        request: LoadRequest,
+        net: &NetClient,
+        pins: &mut PinStore,
+    ) -> bool {
+        self.cancel_load_tickets(net);
+        self.pending_load = None;
+        self.load_banner = None;
+        if matches!(self.source, ViewSource::Address(_)) {
+            self.replace(Self::open_remote(request.remote, net, pins), request.write);
+            return true;
+        }
+        match send_load(&request.remote, net, pins) {
+            Ok(ticket) => {
+                self.pending_load = Some(PendingLoad { ticket, request });
+                false
+            }
+            Err(error) => {
+                let failed = Self::from_failed_load(GuestAddress::Remote(request.remote), error);
+                self.replace(failed, request.write);
+                true
+            }
+        }
+    }
+
+    pub fn cancel_pending_load(&mut self, net: &NetClient) {
+        if let Some(pending) = self.pending_load.take() {
+            net.cancel(pending.ticket);
+        }
     }
 
     pub fn cancel_loads(&self, net: &NetClient) {
-        if let ViewState::Loading { ticket, .. } = self.state {
-            net.cancel(ticket);
-        }
+        self.cancel_load_tickets(net);
         if let ViewSource::Guest(guest) = &self.source
             && let FaultSymbol::LookingUp { ticket } = guest.fault_symbol
         {
@@ -1723,9 +1913,19 @@ impl View {
         }
     }
 
-    pub fn finish_load(&mut self, outcome: Result<FetchedBody, LoadError>, pins: &mut PinStore) {
-        let ViewSource::Remote(remote) = &self.source else {
-            return;
+    /// Takes the answer of a load, and returns whether the View was replaced, so the Shell sends it an opening frame. Over
+    /// a guest or a page, a plain failure keeps the View with a banner, an answer with the app and the image on screen
+    /// changes the route of its instance, and a success or a failure of a pin, a rollback or the store replaces it.
+    pub fn finish_load(
+        &mut self,
+        outcome: Result<FetchedBody, LoadError>,
+        pins: &mut PinStore,
+    ) -> bool {
+        if let Some(pending) = self.pending_load.take() {
+            return self.finish_pending_load(pending, outcome, pins);
+        }
+        let ViewSource::Address(GuestAddress::Remote(remote)) = &self.source else {
+            return false;
         };
         let remote = remote.clone();
         let previous_pubkey = match self.state {
@@ -1734,37 +1934,10 @@ impl View {
             } => previous_pubkey,
             _ => None,
         };
-        let loaded = outcome.and_then(|fetched| {
-            let route = remote
-                .format_guest_route(&fetched.load.slug)
-                .ok_or_else(|| {
-                    LoadError::Protocol(
-                        "the app slug of the response does not head the requested path".to_owned(),
-                    )
-                })?;
-            let created = create_instance(&fetched.body, Some(&fetched.publisher))?;
-            let key_status = pins.record_load(&remote, &fetched.body)?;
-            let pubkey = read_header(&fetched.body).pubkey;
-            let FetchedBody { body, load, .. } = fetched;
-            let mut view = Self::new(
-                GuestAddress::Remote(remote),
-                body,
-                created.instance,
-                created.static_title,
-                created.verify_us,
-                Some(load),
-                key_status,
-            );
-            if let ViewSource::Guest(guest) = &mut view.source {
-                guest.route = route;
-            }
-            if previous_pubkey != Some(pubkey) {
-                view.bar_reveal = BarReveal::Pending;
-            }
-            Ok(view)
-        });
-        match loaded {
-            Ok(view) => self.replace(view),
+        match outcome
+            .and_then(|fetched| Self::create_loaded(remote, fetched, pins, previous_pubkey))
+        {
+            Ok(view) => self.replace(view, HistoryWrite::Replace),
             Err(error) => {
                 self.input = InputState::default();
                 self.solver.clear();
@@ -1772,6 +1945,52 @@ impl View {
                 self.state = ViewState::Failed(ViewError::Load(error));
             }
         }
+        true
+    }
+
+    /// Moves the guest on screen to `address` without a load, a route of its app or of its local file, and writes the
+    /// entry. The guest reads `FRAME_INPUT_ROUTE_CHANGED` in its next frame, and an address equal to the one on screen
+    /// sets it too, so the app can go back to its first state.
+    pub fn change_route(&mut self, address: GuestAddress, write: HistoryWrite) {
+        let ViewSource::Guest(guest) = &mut self.source else {
+            return;
+        };
+        guest.route = match &address {
+            GuestAddress::File { route, .. } => route.clone(),
+            GuestAddress::Remote(remote) => {
+                (remote.format_guest_route(guest.slug())).unwrap_or_else(|| ROOT_ROUTE.to_owned())
+            }
+        };
+        guest.address = address;
+        self.route_changes = self.route_changes.wrapping_add(1);
+        self.has_immediate_input = true;
+        let entry = self.to_entry();
+        self.history.write(write, entry);
+    }
+
+    pub fn scroll_root_to_start(&mut self) {
+        for axis in [HORIZONTAL, VERTICAL] {
+            if let Some(bar) = self.find_root_bar(axis) {
+                self.input.scrolls.scroll_to(bar, 0);
+            }
+        }
+    }
+
+    /// Puts `view` in the place of this View with the zoom, the history and the Console of this View, and writes the
+    /// entry of `view` by `write`. The serial is the one of `view`, so the jobs and the images of this View retire.
+    pub fn replace(&mut self, view: Self, write: HistoryWrite) {
+        let scale_permille = self.scale_permille();
+        let old = mem::replace(self, view);
+        self.zoom_pct = old.zoom_pct;
+        self.history = old.history;
+        self.console = old.console;
+        let entry = self.to_entry();
+        self.history.write(write, entry);
+        self.set_scale(scale_permille);
+    }
+
+    pub fn has_unsent_route_change(&self) -> bool {
+        self.accepts_guest_input() && self.find_untold_route_change().is_some()
     }
 
     pub fn request_symbol_table(&mut self, net: &NetClient, pins: &mut PinStore) {
@@ -1794,7 +2013,7 @@ impl View {
             (FaultSymbol::Fetched(table), _) => {
                 FaultSymbol::from(find_fault_symbol(table, &lookup))
             }
-            (FaultSymbol::Unresolved, GuestAddress::File(path)) => {
+            (FaultSymbol::Unresolved, GuestAddress::File { path, .. }) => {
                 FaultSymbol::from(read_fault_symbol(path, &lookup))
             }
             (FaultSymbol::Unresolved, GuestAddress::Remote(remote)) => {
@@ -1836,10 +2055,10 @@ impl View {
 
     pub fn format_load_status(&self) -> Option<Cow<'static, str>> {
         match (&self.source, &self.state) {
-            (ViewSource::Remote(_), ViewState::Loading { .. }) => {
+            (ViewSource::Address(_), ViewState::Loading { .. }) => {
                 Some(Cow::Borrowed(LOADING_STATUS))
             }
-            (ViewSource::Remote(_), ViewState::Failed(ViewError::Load(error))) => {
+            (ViewSource::Address(_), ViewState::Failed(ViewError::Load(error))) => {
                 Some(Cow::Owned(error.to_string()))
             }
             _ => None,
@@ -1885,7 +2104,6 @@ impl View {
         Self {
             input: InputState::default(),
             bar_reveal: BarReveal::None,
-            source,
             solver: LayoutSolver::new(),
             state: ViewState::Running { hot_frames: 0 },
             has_unsolved_frame: false,
@@ -1910,14 +2128,25 @@ impl View {
             serial: NEXT_VIEW_SERIAL.fetch_add(1, Ordering::Relaxed),
             frame_serial: 0,
             image_decodes: ImageDecodes::default(),
+            history: History::new(source.to_entry()),
+            pending_load: None,
+            load_banner: None,
+            route_changes: 0,
+            told_route_changes: 0,
+            console: ConsoleLog::default(),
+            source,
         }
     }
 
-    fn load_file(path: &Path) -> Result<Self, LoadError> {
+    fn load_file(path: &Path, route: &str) -> Result<Self, LoadError> {
         let image = read_image_file(path)?;
         let created = create_instance(&image, None)?;
+        let address = GuestAddress::File {
+            path: path.to_path_buf(),
+            route: route.to_owned(),
+        };
         Ok(Self::new(
-            GuestAddress::File(path.to_path_buf()),
+            address,
             image,
             created.instance,
             created.static_title,
@@ -1927,20 +2156,145 @@ impl View {
         ))
     }
 
-    fn replace(&mut self, view: Self) {
-        let scale_permille = self.scale_permille();
-        let zoom_pct = self.zoom_pct;
-        *self = view;
-        self.zoom_pct = zoom_pct;
-        self.set_scale(scale_permille);
+    fn from_failed_load(address: GuestAddress, error: LoadError) -> Self {
+        let mut view = Self::from_source(ViewSource::Address(address));
+        view.state = ViewState::Failed(ViewError::Load(error));
+        view
     }
 
-    fn reload_file(&mut self, path: &Path) -> bool {
+    fn create_loaded(
+        remote: RemoteAddress,
+        fetched: FetchedBody,
+        pins: &mut PinStore,
+        previous_pubkey: Option<[u8; 32]>,
+    ) -> Result<Self, LoadError> {
+        let route = remote
+            .format_guest_route(&fetched.load.slug)
+            .ok_or_else(|| {
+                LoadError::Protocol(
+                    "the app slug of the response does not head the requested path".to_owned(),
+                )
+            })?;
+        let created = create_instance(&fetched.body, Some(&fetched.publisher))?;
+        let key_status = pins.record_load(&remote, &fetched.body)?;
+        let pubkey = read_header(&fetched.body).pubkey;
+        let FetchedBody { body, load, .. } = fetched;
+        let mut view = Self::new(
+            GuestAddress::Remote(remote),
+            body,
+            created.instance,
+            created.static_title,
+            created.verify_us,
+            Some(load),
+            key_status,
+        );
+        if let ViewSource::Guest(guest) = &mut view.source {
+            guest.route = route;
+        }
+        if previous_pubkey != Some(pubkey) {
+            view.bar_reveal = BarReveal::Pending;
+        }
+        Ok(view)
+    }
+
+    fn finish_pending_load(
+        &mut self,
+        pending: PendingLoad,
+        outcome: Result<FetchedBody, LoadError>,
+        pins: &mut PinStore,
+    ) -> bool {
+        let request = pending.request;
+        let fetched = match outcome {
+            Ok(fetched) => fetched,
+            Err(error) => return self.fail_pending_load(request, error),
+        };
+        let remote = &request.remote;
+        // @SECURITY The instance stays only for the bytes of the image it runs, so an answer of another build of the app
+        // starts that build
+        let is_same_app = request.keeps_same_app
+            && self.runs_app(remote, &fetched.load.slug)
+            && self
+                .get_guest()
+                .is_some_and(|guest| guest.image == fetched.body);
+        if is_same_app && remote.format_guest_route(&fetched.load.slug).is_some() {
+            // @SECURITY The answer that keeps the instance passes the check of its publisher and of the pins that a new
+            // instance passes, so a pin changed by another window or a raised floor refuses it the same way
+            let checked = if fetched.publisher == read_header(&fetched.body).pubkey {
+                pins.record_load(remote, &fetched.body)
+            } else {
+                Err(LoadError::PublisherMismatch)
+            };
+            let key_status = match checked {
+                Ok(key_status) => key_status,
+                Err(error) => return self.fail_pending_load(request, error),
+            };
+            if let ViewSource::Guest(guest) = &mut self.source {
+                guest.key_status = key_status;
+                guest.remote_load = Some(fetched.load);
+            }
+            self.change_route(GuestAddress::Remote(request.remote), request.write);
+            return false;
+        }
+        match Self::create_loaded(remote.clone(), fetched, pins, self.get_pubkey()) {
+            Ok(view) => {
+                self.replace(view, request.write);
+                true
+            }
+            Err(error) => self.fail_pending_load(request, error),
+        }
+    }
+
+    fn fail_pending_load(&mut self, request: LoadRequest, error: LoadError) -> bool {
+        if error.is_pin_failure() {
+            let failed = Self::from_failed_load(GuestAddress::Remote(request.remote), error);
+            self.replace(failed, request.write);
+            return true;
+        }
+        self.load_banner = Some(LoadBanner { request, error });
+        false
+    }
+
+    // Whether the guest of this View runs the app `slug` of the host and the port of `remote`, and a link key of `remote`
+    // equals the genesis key of the guest
+    fn runs_app(&self, remote: &RemoteAddress, slug: &str) -> bool {
+        let Some(guest) = self.find_running_guest() else {
+            return false;
+        };
+        let Some(running) = guest.remote() else {
+            return false;
+        };
+        let has_key = remote.key().is_none_or(|key| key == guest.genesis_key());
+        running.host() == remote.host()
+            && running.port() == remote.port()
+            && guest.slug() == slug
+            && has_key
+    }
+
+    fn cancel_load_tickets(&self, net: &NetClient) {
+        if let ViewState::Loading { ticket, .. } = self.state {
+            net.cancel(ticket);
+        }
+        if let Some(pending) = &self.pending_load {
+            net.cancel(pending.ticket);
+        }
+    }
+
+    fn find_untold_route_change(&self) -> Option<u32> {
+        (self.route_changes != self.told_route_changes).then_some(self.route_changes)
+    }
+
+    fn mark_route_change_told(&mut self, count: Option<u32>) {
+        if let Some(count) = count {
+            self.told_route_changes = count;
+        }
+    }
+
+    fn reload_file(&mut self, path: &Path, route: &str) -> bool {
         self.input = InputState::default();
         self.focus_ring_index = None;
-        match Self::load_file(path) {
+        match Self::load_file(path, route) {
             Ok(view) => {
-                self.replace(view);
+                self.replace(view, HistoryWrite::Replace);
                 true
             }
             Err(error) => {
@@ -2040,7 +2394,7 @@ impl View {
             .filter(|_| self.is_running());
         if let Some(index) = index {
             self.focus_ring_index = (self.input.focus_ring_id != 0).then_some(index);
-            self.keep_focus_anchor(Some(index));
+            self.keep_focus_anchor(Some(index), self.input.link_focus);
             return;
         }
         let has_ring = self.input.focus_ring_id != 0;
@@ -2062,10 +2416,12 @@ impl View {
     }
 
     // Keeps the anchor of the top layer that holds the focus at `index`, which takes the focus when the guest closes that
-    // layer
-    fn keep_focus_anchor(&mut self, index: Option<usize>) {
-        self.input.focus_anchor_id =
-            index.map_or(0, |index| self.solver.find_layer_anchor_id(index));
+    // layer, and whether that anchor held the link focus `link_focus` the focus came from
+    fn keep_focus_anchor(&mut self, index: Option<usize>, link_focus: u64) {
+        let anchor = index.map_or(0, |index| self.solver.find_layer_anchor_id(index));
+        let held_link = anchor == link_focus || anchor == self.input.link_anchor_id;
+        self.input.link_anchor_id = if anchor != 0 && held_link { anchor } else { 0 };
+        self.input.focus_anchor_id = anchor;
     }
 
     // Every scroll container around the element moves on each axis it scrolls, from the innermost out, as far as the element
@@ -2199,7 +2555,7 @@ impl View {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GuestAddress {
-    File(PathBuf),
+    File { path: PathBuf, route: String },
     Remote(RemoteAddress),
 }
 
@@ -2212,12 +2568,19 @@ impl GuestAddress {
         if !path.ends_with(NAK_FILE_SUFFIX) {
             path.push_str(NAK_FILE_SUFFIX);
         }
-        Ok(Self::File(PathBuf::from(path)))
+        Ok(Self::file(PathBuf::from(path)))
+    }
+
+    pub fn file(path: PathBuf) -> Self {
+        Self::File {
+            path,
+            route: ROOT_ROUTE.to_owned(),
+        }
     }
 
     fn format(&self) -> Cow<'_, str> {
         match self {
-            Self::File(path) => path.to_string_lossy(),
+            Self::File { path, .. } => path.to_string_lossy(),
             Self::Remote(remote) => Cow::Owned(remote.to_string()),
         }
     }
@@ -2264,7 +2627,7 @@ impl Guest {
 
     pub fn format_address_without_key(&self) -> Cow<'_, str> {
         match &self.address {
-            GuestAddress::File(path) => path.to_string_lossy(),
+            GuestAddress::File { path, .. } => path.to_string_lossy(),
             GuestAddress::Remote(remote) => Cow::Owned(remote.format_without_key()),
         }
     }
@@ -2302,9 +2665,13 @@ impl Guest {
         &self.genesis
     }
 
+    pub fn address(&self) -> &GuestAddress {
+        &self.address
+    }
+
     pub fn remote(&self) -> Option<&RemoteAddress> {
         match &self.address {
-            GuestAddress::File(_) => None,
+            GuestAddress::File { .. } => None,
             GuestAddress::Remote(remote) => Some(remote),
         }
     }
@@ -2325,7 +2692,7 @@ impl Guest {
 
     pub fn format_fallback_title(&self) -> Cow<'_, str> {
         match (&self.address, &self.remote_load) {
-            (GuestAddress::File(path), _) => strip_image_extension(
+            (GuestAddress::File { path, .. }, _) => strip_image_extension(
                 path.file_name()
                     .map_or(Cow::Borrowed(""), |name| name.to_string_lossy()),
             ),
@@ -2376,6 +2743,7 @@ impl Guest {
             is_immediate: false,
             hidden_title: String::new(),
             wake_at_us: 0,
+            route_count: None,
         }
     }
 }
@@ -2397,6 +2765,7 @@ pub struct RenderJob {
     is_immediate : bool,
     hidden_title : String,
     wake_at_us   : u64,
+    route_count  : Option<u32>,
 }
 
 impl RenderJob {
@@ -2544,10 +2913,30 @@ impl SolveCache {
     }
 }
 
+struct PendingLoad {
+    ticket: u64,
+    request: LoadRequest,
+}
+
 enum ViewSource {
     Guest(Guest),
-    Remote(RemoteAddress),
+    /// An address whose guest is loading or did not open.
+    Address(GuestAddress),
     Page(HostPage),
+}
+
+impl ViewSource {
+    fn to_entry(&self) -> HistoryEntry {
+        let (address, slug) = match self {
+            Self::Page(page) => (ViewAddress::Page(*page), None),
+            Self::Address(address) => (ViewAddress::Guest(address.clone()), None),
+            Self::Guest(guest) => (
+                ViewAddress::Guest(guest.address.clone()),
+                (guest.remote_load.as_ref()).map(|load| load.slug.clone()),
+            ),
+        };
+        HistoryEntry { address, slug }
+    }
 }
 
 enum InstanceState {
@@ -2609,6 +2998,17 @@ fn read_image_file(path: &Path) -> Result<Vec<u8>, LoadError> {
 
 fn read_header(image: &[u8]) -> NakHeader {
     bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()])
+}
+
+fn send_load(
+    remote: &RemoteAddress,
+    net: &NetClient,
+    pins: &mut PinStore,
+) -> Result<u64, LoadError> {
+    let pin = pins.check_load(remote)?;
+    let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+    net.load(remote, pin, ticket);
+    Ok(ticket)
 }
 
 fn start_symbol_fetch(

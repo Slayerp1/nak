@@ -182,6 +182,13 @@ Window resizes, wheel scrolling, and regular mouse movement do **not** run your 
 - **Built-in controls:** `ui.button`, `ui.button_state` (`Busy`/`Success`), `ui.checkbox`, `ui.toggle`, `ui.radio`, `ui.choice`, `ui.disclosure`, `ui.link`, `ui.slider` (with `frame.update_slider`), and `ui.text_field` / `ui.text_area` (with `.password()` masking and built-in `Ctrl+Z` / `Ctrl+Y` undo/redo). See [`showcase`](showcase/src/main.rs).
 - **Cursors and drag handles:** `cursor(Cursor::...)` sets the hover cursor, and `draggable()` captures pointer moves, releases, and cancels without triggering text selection. `ui.resize_edge_x`, `resize_edge_y`, and `resize_corner` provide ready-made resize grips (see [`fluid`](fluid/src/main.rs)).
 
+### Links and routes
+
+- **Host links:** `ui.link_to(ID, "Open the Gallery tab", "/gallery")` writes a link that the Host follows. A click or `Enter` follows it, and a middle click or `Ctrl+click` opens it in a background tab. The guest does not get `clicked_id` for it. `ui.style_link_to(ID, style, target)` turns a card or a row into a link, and a button inside the card keeps its clicks. `ui.link(ID, label)` without a target stays a guest link with `clicked_id`.
+- **Targets:** `/path`, `?query`, and `#fragment` change the route of the app on screen. `nak:/path` opens a path from the root of the same server, and `nak://host/path` opens another server. The target is copied into the Frame Arena, so a target formatted into a buffer on the stack works.
+- **Reading the route:** `frame.route()` holds the path after `/<slug>` with its query and fragment, and a local file starts at `/`. `frame.route_path()`, `frame.route_fragment()`, and `frame.query_params()` split it, and `decode_percent(raw, &mut out)` decodes a value into `out`. `frame.is_route_changed()` is true in the frame after a link, `Back`, or `Forward` changes the route. A link to the address on screen sets it too. Check `frame.is_first_frame() || frame.is_route_changed()` to set the state of the app from its route.
+- **History:** `Back`, `Forward`, `Alt+Left`, `Alt+Right`, and mouse buttons 4 and 5 step the history of the pane. See the `Links` card and the tabs of [`showcase`](showcase/src/main.rs).
+
 ### IDs, focus, and interaction
 
 - **IDs:** Assign IDs with `id("save")`, `item_id("row", i)`, or `child_id(parent, part)` to receive clicks, focus, and hover. Use `0` to delegate pointer events to the parent, or `DISABLED_ID` to disable a control.

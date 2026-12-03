@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+pub mod console;
 pub mod data_dir;
 pub mod encoded_images;
 pub mod frame_log;
@@ -7,6 +8,7 @@ pub mod glyphs;
 pub mod gpu_primitive;
 pub mod input_region;
 pub mod layout;
+pub mod link;
 pub mod net;
 pub mod os;
 pub mod pages;
@@ -55,7 +57,7 @@ use crate::scale::{MAX_SCALE_PERMILLE, MIN_SCALE_PERMILLE};
 use crate::screenshot::{DEFAULT_PAGE_SIZE, PageSize, wait_for_load, write_screenshot};
 use crate::settings::{Settings, SettingsState};
 use crate::shell::Shell;
-use crate::view::{GuestAddress, View};
+use crate::view::{GuestAddress, ROOT_ROUTE, View};
 use crate::window::{App, VulkanStartup};
 
 const USAGE_EXIT_CODE: u8 = 2;
@@ -150,7 +152,7 @@ fn run(
         .take()
         .map(|arg| match arg.to_str() {
             Some(text) => GuestAddress::parse(text),
-            None => Ok(GuestAddress::File(PathBuf::from(arg))),
+            None => Ok(GuestAddress::file(PathBuf::from(arg))),
         })
         .transpose()?;
     if let Some(png_path) = &options.screenshot {
@@ -158,7 +160,7 @@ fn run(
     }
     let (mut shell, resolved_dir) = match address {
         None => (Shell::new(View::from_page(HostPage::Home)), None),
-        Some(GuestAddress::File(path)) => (Shell::new(open_guest(&path, &mut timer)?), None),
+        Some(GuestAddress::File { path, .. }) => (Shell::new(open_guest(&path, &mut timer)?), None),
         Some(GuestAddress::Remote(remote)) => {
             let data_dir = resolve_data_dir(options.data_dir.as_deref());
             (
@@ -232,7 +234,7 @@ fn run_screenshot(
     let mut pins = PinStore::new(dir, WakeProxy::default());
     let mut view = match address {
         None => View::from_page(HostPage::Home),
-        Some(GuestAddress::File(path)) => open_guest(&path, &mut timer)?,
+        Some(GuestAddress::File { path, .. }) => open_guest(&path, &mut timer)?,
         Some(GuestAddress::Remote(remote)) => View::open_remote(remote, &net, &mut pins),
     };
     let validation = cfg!(debug_assertions);
@@ -293,7 +295,7 @@ fn read_settings(data_dir: Option<DataDir>) -> SettingsState {
 
 fn open_guest(path: &Path, timer: &mut StartupTimer) -> Result<View, String> {
     // @PERF The 4 GB reservation runs before the Vulkan worker exists, so on Linux the loader's page faults never wait on mmap_lock behind it
-    let view = View::open_file(path)?;
+    let view = View::open_file(path, ROOT_ROUTE)?;
     timer.mark("verified");
     Ok(view)
 }

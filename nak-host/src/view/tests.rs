@@ -236,6 +236,10 @@ impl View {
         self.solve_cache.idle_frames == COPY_IDLE_FRAMES
     }
 
+    pub(crate) fn throttle(&mut self) {
+        self.state = ViewState::Throttled;
+    }
+
     pub(crate) fn raise_hover_wake(&mut self) {
         self.solver.raise_output_flags(FRAME_OUTPUT_HOVER_WAKE);
     }
@@ -531,7 +535,7 @@ fn the_first_render_of_an_instance_runs_under_the_first_frame_limit_and_every_la
  {
     let path = env::temp_dir().join(format!("nak-first-frame-{}.nak", process::id()));
     fs::write(&path, counted_loop_image(INIT_LOOP_ITERATIONS)).unwrap();
-    let mut view = View::open_file(&path).unwrap();
+    let mut view = View::open_file(&path, ROOT_ROUTE).unwrap();
     let net = build_idle_client();
     let mut timings = FrameTimings::default();
     view.render(FrameContext::default(), &mut timings);
@@ -662,7 +666,7 @@ fn a_guest_titles_its_view_over_its_manifest_and_an_empty_title_shows_the_name_o
     let untitled = build_static_frame_image(&[root], "");
     let open = |static_title: Option<&str>| {
         let instance = NakInstance::new(&verify_nak(&untitled).unwrap()).unwrap();
-        let address = GuestAddress::File(PathBuf::from("guests/level.nak"));
+        let address = GuestAddress::file(PathBuf::from("guests/level.nak"));
         let static_title = static_title.map(str::to_owned);
         View::new(
             address,
@@ -886,6 +890,52 @@ fn every_frame_of_a_remote_guest_carries_its_route_between_the_watches_and_the_e
         job.run();
         view.adopt_render(job, None, &mut timings);
     }
+}
+
+// Catches a change of only the fragment that the guest is not told, a frame in flight whose return clears a later change,
+// a change told twice, and a hidden frame that does not tell it
+#[test]
+fn a_route_change_reaches_the_guest_in_the_next_frame_and_an_older_job_leaves_it_set() {
+    let mut view = open_routed_guest();
+    let mut timings = FrameTimings::default();
+    let settings = SettingsState::default();
+    let mut dispatch = |view: &mut View| {
+        view.dispatch_render(FrameContext::default(), false, &settings, &mut timings)
+            .expect("a guest View that holds its instance hands out a job")
+    };
+    let move_to = |view: &mut View, address: &str| {
+        let remote = RemoteAddress::parse(address).unwrap();
+        view.change_route(GuestAddress::Remote(remote), HistoryWrite::Push);
+    };
+    let has_flag = |job: &RenderJob| job.context.input_flags & FRAME_INPUT_ROUTE_CHANGED != 0;
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+
+    move_to(&mut view, "nak://example.org/doom/level?x=1#z");
+    let mut told = dispatch(&mut view);
+    assert!(has_flag(&told));
+    assert_eq!(read_job_route(&told), b"/level?x=1#z");
+    move_to(&mut view, "nak://example.org/doom/level?x=2");
+    told.run();
+    view.adopt_render(told, None, &mut FrameTimings::default());
+    assert!(view.has_unsent_route_change());
+
+    let mut told = dispatch(&mut view);
+    assert!(has_flag(&told));
+    assert_eq!(read_job_route(&told), b"/level?x=2");
+    told.run();
+    view.adopt_render(told, None, &mut FrameTimings::default());
+    assert!(!view.has_unsent_route_change());
+    let mut quiet = dispatch(&mut view);
+    assert!(!has_flag(&quiet));
+    quiet.run();
+    view.adopt_render(quiet, None, &mut FrameTimings::default());
+
+    move_to(&mut view, "nak://example.org/doom/level?x=2#again");
+    view.set_hidden(true);
+    let hidden = view
+        .dispatch_hidden_render(HIDDEN_RUN_US, 0)
+        .expect("a hidden guest View hands out a hidden frame");
+    assert!(has_flag(&hidden));
 }
 
 // Catches a hidden frame, built apart from the frames on screen, that leaves the route out of its input region
@@ -1119,7 +1169,7 @@ fn a_damaged_store_fails_a_nak_address_before_its_command_leaves_and_a_local_fil
     assert!(find_pin_failure_button(&view, PinFailureAction::StartNewStore).is_some());
     let path = dir.path.join("local.nak");
     fs::write(&path, counted_loop_image(1)).unwrap();
-    let local = View::open_file(&path).unwrap();
+    let local = View::open_file(&path, ROOT_ROUTE).unwrap();
     assert_eq!(local.get_guest().unwrap().key_status(), KeyStatus::File);
 }
 
@@ -1149,7 +1199,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
     let path = env::temp_dir().join(format!("nak-solve-cache-{}.nak", process::id()));
     fs::write(&path, &packed.image).unwrap();
-    let mut view = View::open_file(&path).unwrap();
+    let mut view = View::open_file(&path, ROOT_ROUTE).unwrap();
     let mut fonts = HostFonts::with_empty_system();
     let viewport = FrameContext {
         viewport_w: CACHE_VIEW_W,
@@ -1210,7 +1260,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
 
     let remote = RemoteAddress::parse("nak://127.0.0.1:9/absent").unwrap();
-    let mut failed = View::from_source(ViewSource::Remote(remote));
+    let mut failed = View::from_source(ViewSource::Address(GuestAddress::Remote(remote)));
     failed.render(viewport, &mut timings);
     solve_idle_frames(&mut failed, &mut fonts, wide, NO_POINTER);
     failed.finish_load(
@@ -1487,7 +1537,7 @@ fn a_view_that_stops_running_or_fails_its_reload_loses_the_ring() {
     assert!(view.focus_ring_index.is_some());
     let path = env::temp_dir().join(format!("failed-reload-ring-{}.nak", process::id()));
     fs::write(&path, b"not a nak").unwrap();
-    assert!(!view.reload_file(&path));
+    assert!(!view.reload_file(&path, "/"));
     fs::remove_file(&path).unwrap();
     assert_eq!(view.focus_ring_index, None);
 }
@@ -1760,7 +1810,7 @@ fn the_scale_of_every_frame_comes_from_the_host() {
 fn a_reloaded_view_keeps_its_scale() {
     let path = env::temp_dir().join(format!("scaled-reload-{}.nak", process::id()));
     fs::write(&path, build_static_frame_image(&build_scaled_card(), "")).unwrap();
-    let mut view = View::open_file(&path).unwrap();
+    let mut view = View::open_file(&path, ROOT_ROUTE).unwrap();
     view.set_scale(1250);
     assert!(view.reload(&build_idle_client(), &mut build_memory_pins()));
     fs::remove_file(&path).unwrap();
@@ -2700,7 +2750,7 @@ fn open_showcase(name: &str) -> View {
     let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
     let path = env::temp_dir().join(format!("{name}-{}.nak", process::id()));
     fs::write(&path, &packed.image).unwrap();
-    let view = View::open_file(&path).unwrap();
+    let view = View::open_file(&path, ROOT_ROUTE).unwrap();
     fs::remove_file(&path).unwrap();
     view
 }
@@ -2708,7 +2758,7 @@ fn open_showcase(name: &str) -> View {
 fn open_image(image: Vec<u8>) -> View {
     let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
     View::new(
-        GuestAddress::File(PathBuf::new()),
+        GuestAddress::file(PathBuf::new()),
         image,
         instance,
         None,
@@ -3110,6 +3160,56 @@ fn build_versioned_body(app_version: u32) -> FetchedBody {
     fetched.body[at..at + 4].copy_from_slice(&app_version.to_le_bytes());
     resign(&mut fetched.body);
     fetched
+}
+
+// Catches a load over a crashed guest that cancels the lookup of the symbol table the guest still waits for.
+#[test]
+fn a_load_over_a_crashed_guest_keeps_its_symbol_lookup() {
+    let mut view = open_routed_guest();
+    let ViewSource::Guest(guest) = &mut view.source else {
+        panic!("the routed View runs a guest");
+    };
+    guest.fault_symbol = FaultSymbol::LookingUp { ticket: 7 };
+    let (net, sent) = build_recording_client();
+    let request = LoadRequest {
+        remote: RemoteAddress::parse(ROUTED_ADDRESS).unwrap(),
+        write: HistoryWrite::Push,
+        keeps_same_app: false,
+    };
+    view.start_load(request, &net, &mut build_memory_pins());
+    assert!(!sent.collect_cancels().contains(&7));
+    assert!(view.is_fetching_symbol_table());
+}
+
+// Catches an answer with the app on screen that keeps the instance without the check of its publisher, and a kept
+// instance whose key status stays the one of the first answer.
+#[test]
+fn an_answer_that_keeps_the_instance_passes_the_checks_of_a_new_one() {
+    let mut view = open_routed_guest();
+    let serial = view.serial();
+    let net = build_idle_client();
+    let mut pins = build_memory_pins();
+    let request = |text: &str| LoadRequest {
+        remote: RemoteAddress::parse(text).unwrap(),
+        write: HistoryWrite::Push,
+        keeps_same_app: true,
+    };
+    view.start_load(request("nak://example.org/doom/other"), &net, &mut pins);
+    assert!(!view.finish_load(Ok(build_fetched_body([7; 32], "doom")), &mut pins));
+    let error = view.load_banner().map(|banner| &banner.error);
+    assert!(matches!(error, Some(LoadError::PublisherMismatch)));
+    assert_eq!(view.serial(), serial);
+
+    let genesis = nak_pack::format_pubkey_hex(view.get_guest().unwrap().genesis_key());
+    let keyed = format!("nak://example.org/doom/other?nak-key={genesis}");
+    view.start_load(request(&keyed), &net, &mut pins);
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    assert!(!view.finish_load(Ok(build_fetched_body(publisher, "doom")), &mut pins));
+    assert_eq!(view.serial(), serial);
+    assert!(matches!(
+        view.get_guest().unwrap().key_status(),
+        KeyStatus::Verified
+    ));
 }
 
 fn open_routed_guest() -> View {

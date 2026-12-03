@@ -10,6 +10,7 @@ use std::sync::Once;
 
 use ash::vk;
 
+use crate::data_dir::tests::TempDir;
 use crate::encoded_images::tests::{FILES, PNG, encode_png};
 use crate::encoded_images::{
     EncodedImages, MAX_ENCODED_BYTES, calculate_level_bytes, decode_levels, parse_header,
@@ -27,11 +28,12 @@ use crate::layout::{
     ClipRect, FontMetrics, GlyphBitmaps, IdRefusal, LayoutError, LayoutSolveResult, LayoutSolver,
     NodeRect, OVERLAY, PIXELS_LEAF, SizeMetrics, TEXT_INPUT_LEAF,
 };
+use crate::link::{ResolvedTarget, resolve_target};
 use crate::net::test_support::{LOAD_WAIT, LocalServer, connect_client, wait_for_result};
 use crate::net::{LoadError, LoadPayload, RemoteAddress, Transports};
 use crate::os::startup::StartupTimer;
-use crate::pins::KeyStatus;
 use crate::pins::tests::build_memory_pins;
+use crate::pins::{KeyStatus, PinStore};
 use crate::renderer::{
     CLEAR_RGBA, ImageKey, ImageSource, RendererError, VulkanBase, read_validation_message_count,
 };
@@ -47,27 +49,29 @@ use crate::sandbox::{
 use crate::screenshot::{PageSize, write_screenshot};
 use crate::scroll::{HORIZONTAL, ScrollStates, VERTICAL};
 use crate::settings::SettingsState;
+use crate::view::history::HistoryWrite;
 use crate::view::image_decodes::ImageDecodes;
 use crate::view::{
-    FrameTimings, GuestAddress, View, ViewError, calculate_hot_frame_instructions, create_instance,
+    FrameTimings, GuestAddress, LoadRequest, ROOT_ROUTE, View, ViewError,
+    calculate_hot_frame_instructions, create_instance,
 };
 use nak_abi::element::{
-    A11Y_KNOWN_BITS, A11Y_PASSWORD, ALIGN_CENTER, ANCHOR_CENTER_BLOCK, BORDER_BOTTOM, BORDER_LEFT,
-    CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY,
+    A11Y_KNOWN_BITS, A11Y_PASSWORD, A11Y_TOGGLED, ALIGN_CENTER, ANCHOR_CENTER_BLOCK, BORDER_BOTTOM,
+    BORDER_LEFT, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY,
     CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_HEIGHT, CQ_LERP_LINEAR,
     CQ_LERP_PADDING, CQ_LERP_WIDTH, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID,
     EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_SHIFT, EXT_HOVER_FIELDS_SHIFT,
-    EXT_HOVER_PAINT, EXT_IMAGE, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE,
-    EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST,
-    FONT_PX_MASK, HEADING_LEVEL_MASK, IMAGE_FIT_FILL, IMAGE_FIT_NONE, IMAGE_PIXELATED,
-    IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_INSIDE, LAYER_SIDE_BLOCK_START, LAYOUT_EXPAND_H,
-    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_OPTIONAL,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK,
-    LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS,
-    MAX_OFFSET_PX, MAX_ROLE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, PLACEMENT_MASK, PLACEMENT_OVERLAY,
-    PLACEMENT_SHIFT, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER,
-    TEXT_INPUT_HEADER_SIZE, UiElement, WATCH_MASK, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
-    count_ext_record_words,
+    EXT_HOVER_PAINT, EXT_IMAGE, EXT_LINK, EXT_MORE, EXT_MORE_BITS, EXT_OFFSET,
+    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING,
+    EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST, FONT_PX_MASK, HEADING_LEVEL_MASK, IMAGE_FIT_FILL,
+    IMAGE_FIT_NONE, IMAGE_PIXELATED, IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_INSIDE,
+    LAYER_SIDE_BLOCK_START, LAYOUT_EXPAND_H, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
+    LAYOUT_HOST_VIRTUAL, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM,
+    LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT, MAX_CURSOR,
+    MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_OFFSET_PX, MAX_ROLE, MAX_VIEW_PERMILLE,
+    MAX_VIRTUAL_PX, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_XY,
+    PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, TEXT_INPUT_HEADER_SIZE, UiElement, WATCH_MASK,
+    WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_first_mask_words,
 };
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED,
@@ -1548,7 +1552,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     };
     let bg = EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT;
     let hover = EXT_HOVER_PAINT | bg;
-    let unknown = hover | ((EXT_MASK_BITS + 1) & !EXT_MASK_BITS);
+    let unknown_more = (EXT_MORE_BITS + 1) & !EXT_MORE_BITS;
     let active = hover | EXT_ACTIVE_PAINT;
     let sized = [EXT_SIZING, 120 | 720 << 16, 68, 0, 0];
     let view_past = u32::from(MAX_VIEW_PERMILLE) + 1;
@@ -1699,7 +1703,42 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             1,
         ),
         ext("ext_idx past the table", table, 5, &[hover], 6),
-        ext("unknown bit in an ext mask", table, 5, &[unknown], 1),
+        ext(
+            "unknown bit in an ext mask2",
+            table,
+            2,
+            &[EXT_MORE, unknown_more],
+            1,
+        ),
+        ext("ext mask2 of 0", table, 2, &[EXT_MORE, 0], 1),
+        ext(
+            "link block with a flag bit",
+            table,
+            4,
+            &[EXT_MORE, EXT_LINK, l.data_offset, 1 | 1 << 16],
+            1,
+        ),
+        HostileImage::new(
+            "link target outside the readable sections",
+            ext_image(
+                table,
+                4,
+                &[EXT_MORE, EXT_LINK, l.stack_offset, 4],
+                &[
+                    root,
+                    child,
+                    UiElement {
+                        ext_idx: 1,
+                        ..child
+                    },
+                ],
+            ),
+            ViewError::Layout(LayoutError::LinkSliceOutOfBounds {
+                index: 2,
+                offset: l.stack_offset,
+                len: 4,
+            }),
+        ),
         ext("ext mask with no component", table, 5, &[bg], 1),
         ext("ext record past the table", table, 5, &[active], 1),
         ext_table("unaligned ext table", table + 1, 5),
@@ -2171,6 +2210,75 @@ fn hello_served_by_nakd_loads_verified_over_quic_and_tcp_and_lays_out_its_frame(
     fs::remove_dir_all(&dir).expect("remove the served directory");
 }
 
+// Catches a served app whose route loses its query or its fragment, a tab that does not follow the path of the route, and
+// a link to another route of the app on screen that starts it again
+#[test]
+fn showcase_served_by_nakd_opens_the_tab_of_its_route_and_its_link_keeps_the_instance() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).expect("pack showcase");
+    let dir = TempDir::create("pipeline-showcase-routes");
+    fs::write(dir.path.join("showcase.nak"), &packed.image).expect("write showcase.nak");
+    let server = LocalServer::start(&dir.path, &TEST_KEY);
+    let (net, loads) = connect_client(Transports::TCP_ONLY);
+    let mut pins = build_memory_pins();
+    let viewport = FrameContext {
+        viewport_w: 1280,
+        viewport_h: 800,
+        ..FrameContext::default()
+    };
+    let finish = |view: &mut View, pins: &mut PinStore| {
+        let (ticket, payload) = wait_for_result(&loads);
+        assert!(view.holds_load_ticket(ticket));
+        let LoadPayload::Image(outcome) = payload else {
+            panic!("the network thread reports an image");
+        };
+        view.finish_load(outcome, pins)
+    };
+    let has_text = |view: &View, text: &str| {
+        let solver = view.get_solver();
+        (0..solver.elements().len()).any(|index| solver.get_element_text(index) == text)
+    };
+
+    let link = server.format_link("/showcase?x=a%20b#y", None);
+    let remote = RemoteAddress::parse(&link).unwrap();
+    let mut view = View::open_remote(remote, &net, &mut pins);
+    assert!(finish(&mut view, &mut pins));
+    view.render(viewport, &mut FrameTimings::default());
+    assert!(has_text(&view, "/?x=a%20b#y"));
+
+    let solver = view.get_solver();
+    let link = (0..solver.elements().len())
+        .find(|&index| solver.get_element_text(index) == "Open the Gallery tab")
+        .expect("the Links card holds the link");
+    let target = solver.find_link(link).expect("a link of the Host").unwrap();
+    let guest = view.get_guest().unwrap();
+    let ResolvedTarget::Nak(GuestAddress::Remote(gallery)) =
+        resolve_target(guest.address(), Some(guest.slug()), target).unwrap()
+    else {
+        panic!("the target is a route of the app");
+    };
+    let serial = view.serial();
+    let request = LoadRequest {
+        remote: gallery,
+        write: HistoryWrite::Push,
+        keeps_same_app: true,
+    };
+    view.start_load(request, &net, &mut pins);
+    assert!(!finish(&mut view, &mut pins));
+    assert_eq!(view.serial(), serial);
+    view.render(viewport, &mut FrameTimings::default());
+    assert!(view.get_address().ends_with("/showcase/gallery"));
+    let solver = view.get_solver();
+    let chosen_section = (0..solver.elements().len()).find(|&index| {
+        let element = &solver.elements()[index];
+        let is_section = nak_ui::item_index(element.id, "section").is_some();
+        is_section && (element.a11y_flags & A11Y_TOGGLED) != 0
+    });
+    let chosen_section = chosen_section.expect("the section bar marks one section chosen");
+    assert_eq!(solver.get_element_text(chosen_section), "Gallery");
+    drop(server);
+}
+
 // Catches a crash banner that does not name the faulting function, a table of another build or with a control character in a name that reaches the banner, and a result of the View a Reload replaced that the new View takes.
 #[test]
 fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
@@ -2207,7 +2315,9 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
         let is_held = view.holds_load_ticket(result.ticket);
         if is_held {
             match result.payload {
-                LoadPayload::Image(outcome) => view.finish_load(outcome, &mut build_memory_pins()),
+                LoadPayload::Image(outcome) => {
+                    view.finish_load(outcome, &mut build_memory_pins());
+                }
                 LoadPayload::Symbol(table) => view.finish_symbol_table(table),
             }
         }
@@ -2224,7 +2334,8 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     let read_banner = |view: &View| view.get_banner().expect("the guest stopped").text;
     let names_render = |view: &View| read_banner(view).contains("(nak_render+0x");
 
-    let mut local = View::open_file(&dir.join("named.nak")).expect("open the local guest");
+    let mut local =
+        View::open_file(&dir.join("named.nak"), ROOT_ROUTE).expect("open the local guest");
     crash(&mut local);
     assert!(names_render(&local), "{}", read_banner(&local));
 
@@ -2234,7 +2345,7 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     assert!(names_render(&served), "{}", read_banner(&served));
 
     let mut local_foreign =
-        View::open_file(&dir.join("foreign.nak")).expect("open the local guest");
+        View::open_file(&dir.join("foreign.nak"), ROOT_ROUTE).expect("open the local guest");
     crash(&mut local_foreign);
     let mut bare_views = vec![("local foreign", local_foreign)];
     for stem in ["flipped", "foreign"] {
@@ -2251,12 +2362,14 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     }
 
     let mut reloaded = open("named");
-    assert!(reloaded.reload(&net, &mut build_memory_pins()));
-    // The Reload cancels the table the replaced View asked for, which still arrives when its answer came first
+    assert!(!reloaded.reload(&net, &mut build_memory_pins()));
+    // The table the crashed View asked for keeps coming while the Reload loads, so the image may come second
+    while reloaded.has_pending_load() {
+        deliver(&mut reloaded);
+    }
     let deliver_held = |view: &mut View| {
         while !deliver(view) {}
     };
-    deliver_held(&mut reloaded);
     crash(&mut reloaded);
     deliver_held(&mut reloaded);
     assert!(names_render(&reloaded), "{}", read_banner(&reloaded));
@@ -2344,8 +2457,8 @@ fn stress_guest_overflows_cleanly_keeps_its_heap_counter_and_its_elements_when_p
         frame.element_count as usize,
         1 + STRESS_PAINT_FILLER_NODES + STRESS_PAINTS
     );
-    let bound_words = count_ext_record_words(EXT_SIZING);
-    let record_words = count_ext_record_words(EXT_HOVER_PAINT | EXT_ACTIVE_PAINT | EXT_SIZING);
+    let bound_words = count_first_mask_words(EXT_SIZING);
+    let record_words = count_first_mask_words(EXT_HOVER_PAINT | EXT_ACTIVE_PAINT | EXT_SIZING);
     let painted = (STRESS_LARGEST_EXT_WORDS - bound_words) / record_words;
     assert_eq!(
         frame.ext_count as usize,
@@ -3835,7 +3948,7 @@ fn pipeline_c_a_screenshot_draws_a_rodata_picture_and_a_data_picture_in_its_firs
     ];
     let image = build_picture_frame_image(&elements, FILES[1], PNG);
     let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-    let address = GuestAddress::File(PathBuf::new());
+    let address = GuestAddress::file(PathBuf::new());
     let mut view = View::new(address, image, instance, None, 0.0, None, KeyStatus::File);
     let dir = env::temp_dir().join(format!("nak-pipeline-encoded-screenshot-{}", process::id()));
     fs::create_dir_all(&dir).unwrap();
@@ -3912,7 +4025,7 @@ fn pipeline_c_a_screenshot_at_a_scale_holds_the_device_pixels_of_its_page() {
         height: 800,
     };
     let png_path = dir.join("hello.png");
-    let mut view = View::open_file(&hello).expect("hello opens");
+    let mut view = View::open_file(&hello, ROOT_ROUTE).expect("hello opens");
     write_screenshot(&mut view, &mut base, &settings, page, 1250, &png_path)
         .expect("the scaled screenshot of hello is written");
     let context = view.read_guest_frame_context();
@@ -3921,7 +4034,7 @@ fn pipeline_c_a_screenshot_at_a_scale_holds_the_device_pixels_of_its_page() {
         height: 10,
     };
     let wide_path = dir.join("wide.png");
-    let mut view = View::open_file(&hello).expect("hello opens");
+    let mut view = View::open_file(&hello, ROOT_ROUTE).expect("hello opens");
     let refused = write_screenshot(&mut view, &mut base, &settings, wide, 1250, &wide_path);
     drop(base);
     let decoder = png::Decoder::new(Cursor::new(fs::read(&png_path).unwrap()));
@@ -3964,7 +4077,7 @@ fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_th
     let settings = SettingsState::default();
 
     let hello_png = dir.join("hello.png");
-    let mut view = View::open_file(&hello).expect("hello opens");
+    let mut view = View::open_file(&hello, ROOT_ROUTE).expect("hello opens");
     let scale_permille = DEFAULT_SCALE_PERMILLE;
     write_screenshot(
         &mut view,
@@ -3976,7 +4089,7 @@ fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_th
     )
     .expect("the screenshot of hello is written");
     let stopping_png = dir.join("stopping.png");
-    let mut view = View::open_file(&stopping).expect("the stopping guest opens");
+    let mut view = View::open_file(&stopping, ROOT_ROUTE).expect("the stopping guest opens");
     let stopped = write_screenshot(
         &mut view,
         &mut base,

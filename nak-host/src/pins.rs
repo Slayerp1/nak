@@ -192,6 +192,22 @@ impl PinStore {
         })
     }
 
+    /// The status of the key of a guest at `remote` that `record_load` already checked, read without a change to the
+    /// store.
+    pub fn read_key_status(&mut self, remote: &RemoteAddress) -> KeyStatus {
+        if remote.key().is_some() {
+            return KeyStatus::Verified;
+        }
+        if !remote.has_public_host() {
+            return KeyStatus::Unsaved;
+        }
+        self.refresh();
+        match self.find_host_pin(remote) {
+            Some(_) => KeyStatus::Pinned,
+            None => KeyStatus::FirstVisit,
+        }
+    }
+
     /// Replaces the pin of the host of `remote` with `shown`. The floors of the old key stay with that key.
     pub fn trust_key(&mut self, remote: &RemoteAddress, shown: [u8; 32]) {
         self.refresh();

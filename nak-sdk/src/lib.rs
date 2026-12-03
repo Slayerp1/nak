@@ -30,7 +30,8 @@ use nak_abi::frame::{
     FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_HOVER_WAKE,
     FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE,
 };
-use nak_ui::{ElementSink, TextPart, TextSpliceInput, U32_DIGITS, find_ext_idx};
+use nak_abi::route::{split_query_params, split_route};
+use nak_ui::{ElementSink, ExtIndex, TextPart, TextSpliceInput, U32_DIGITS};
 
 pub use nak_abi::element::DISABLED_ID;
 pub use nak_abi::event::{
@@ -44,14 +45,15 @@ pub use nak_abi::event::{
     WHEEL_UNIT_PAGE, WHEEL_UNIT_PIXEL, WheelEvent,
 };
 pub use nak_abi::frame::{
-    FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN,
-    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, TextSplice,
-    WATCH_FLAG_VISIBLE, WatchEntry,
+    FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_HIDDEN, FRAME_INPUT_ROUTE_CHANGED,
+    FRAME_INPUT_SHOWN, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext,
+    TextSplice, WATCH_FLAG_VISIBLE, WatchEntry,
 };
 pub use nak_abi::nak_file::{
     DEFAULT_FRAME_ARENA_SIZE, DEFAULT_HEAP_SIZE, DEFAULT_STACK_SIZE, MAX_FRAME_ARENA_SIZE,
     MAX_HEAP_SIZE, MAX_STACK_SIZE,
 };
+pub use nak_abi::route::decode_percent;
 pub use nak_abi::{icon, key};
 pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE,
@@ -88,6 +90,7 @@ static HEAP_SIZE: AtomicU32 = AtomicU32::new(0);
 static HEAP_USED: AtomicU32 = AtomicU32::new(0);
 static FRAME_GEN: AtomicU32 = AtomicU32::new(0);
 static TEXT_SPLICE_OFFSET: AtomicU32 = AtomicU32::new(0);
+static EXT_INDEX: ExtIndex = ExtIndex::new();
 
 /// The UI builder passed to `render()` on each frame (`nak_ui::Ui<ArenaSink>`).
 /// Because the Host reads `text` slices after `render()` returns, pass temporary or stack strings
@@ -280,7 +283,7 @@ impl ElementSink for ArenaSink {
         if self.ext_len == 0 {
             return 0;
         }
-        find_ext_idx(self.ext_table(), record)
+        EXT_INDEX.find(self.ext_table(), record)
     }
 
     // @PERF Operates on a local copy of ArenaSink so guest loops do not spill Ui fields to the
@@ -310,13 +313,10 @@ impl ElementSink for ArenaSink {
 impl ArenaSink {
     #[inline(never)]
     fn write_ext_record(&mut self, record: &[u32]) -> u32 {
-        if record
-            .first()
-            .is_none_or(|&mask| count_ext_record_words(mask) != record.len())
-        {
+        if count_ext_record_words(record) != Some(record.len()) {
             return 0;
         }
-        let ext_idx = self.find_ext_idx(record);
+        let ext_idx = EXT_INDEX.find(self.ext_table(), record);
         if ext_idx != 0 {
             return ext_idx;
         }
@@ -333,6 +333,7 @@ impl ArenaSink {
             ptr::copy_nonoverlapping(record.as_ptr(), end, record.len());
         }
         let ext_idx = self.ext_len + 1;
+        EXT_INDEX.insert(record, ext_idx);
         self.ext_len = len;
         ext_idx
     }
@@ -661,6 +662,39 @@ impl Frame {
         }
     }
 
+    /// The route of the app, the path after its `/<slug>` with the query and the fragment, such as `/level?x=1#top`. It
+    /// starts with `/` and stays valid until `render` returns.
+    #[inline]
+    pub fn route(&self) -> &str {
+        self.read_input_text(self.0.route_offset, self.0.route_len)
+    }
+
+    /// The path of `route`, the text before its first `?` or `#`.
+    #[inline]
+    pub fn route_path(&self) -> &str {
+        split_route(self.route()).path
+    }
+
+    /// The fragment of `route` after its first `#`, still percent-encoded, or `None` when the route does not hold a `#`.
+    #[inline]
+    pub fn route_fragment(&self) -> Option<&str> {
+        split_route(self.route()).fragment
+    }
+
+    /// The `key=value` pairs of the query of `route`, split on `&`, with both halves still percent-encoded for
+    /// `decode_percent`. A pair without `=` has an empty value.
+    #[inline]
+    pub fn query_params(&self) -> impl Iterator<Item = (&str, &str)> {
+        split_query_params(split_route(self.route()).query.unwrap_or_default())
+    }
+
+    /// Whether the route changed since the previous `render()`, a change of only the fragment included, or a link to the
+    /// address on screen asks the app to go back to its first state, `FRAME_INPUT_ROUTE_CHANGED`.
+    #[inline]
+    pub fn is_route_changed(&self) -> bool {
+        self.0.input_flags & FRAME_INPUT_ROUTE_CHANGED != 0
+    }
+
     /// The events of the input region of this frame, oldest first.
     #[inline]
     pub fn events(&self) -> &[InputEvent] {
@@ -767,6 +801,7 @@ impl Frame {
 /// `ctx` points at the `FrameContext` at `frame_arena_offset`, called once per frame by the Host.
 #[doc(hidden)]
 pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&Frame, &mut Ui)) {
+    EXT_INDEX.clear();
     // @SAFETY the caller guarantees ctx points at the FrameContext inside the committed Frame
     // Arena, render's borrow ends before the outputs below are written, ArenaSink only writes
     // from FRAME_ELEMENTS_OFFSET upward, and `Frame` is a transparent wrapper of it

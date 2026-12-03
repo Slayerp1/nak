@@ -149,6 +149,10 @@ const PROGRESS_WIDTH: u16 = 240;
 const PERMILLE_TEXT_WIDTH: u16 = 96;
 const CLICKS_TEXT_WIDTH: u16 = 120;
 const LINK_PRESSES_TEXT_WIDTH: u16 = 160;
+const LINKS_CARD_WIDTH: u16 = 320;
+const OPEN_GALLERY: u64 = id("open_gallery");
+const BACK_TO_ALL: u64 = id("back_to_all");
+const LOAD_FROM_ROOT: u64 = id("load_from_root");
 const CARD_WIDTH: u16 = 220;
 const GRID_CARDS: usize = 5;
 #[rustfmt::skip]
@@ -403,6 +407,9 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     if frame.is_first_frame() {
         init(app);
     }
+    if frame.is_first_frame() || frame.is_route_changed() {
+        app.section = find_route_section(frame.route_path());
+    }
 
     // === Step 1. Read frame input and update app state ===
     let tick = (frame.timestamp_us() / ANIMATION_STEP_US) as u32;
@@ -438,7 +445,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
             write_bar(ui, section, is_one_row, is_two_rows, app.menu_open);
             if is_shown(section, CONTROLS) {
                 write_section(ui, CONTROLS, |ui| {
-                    write_controls(ui, app);
+                    write_controls(ui, app, frame.route());
                 });
             }
             if is_shown(section, TELEMETRY) {
@@ -609,6 +616,14 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
     }
 }
 
+// The tab whose label in lowercase is the path, so `/gallery` opens Gallery, and `/` or an unknown path opens All
+fn find_route_section(path: &str) -> u32 {
+    let name = path.strip_prefix('/').unwrap_or(path);
+    (SECTION_LABELS.iter())
+        .position(|label| label.eq_ignore_ascii_case(name))
+        .map_or(ALL, |index| index as u32)
+}
+
 fn is_shown(section: u32, wanted: u32) -> bool {
     section == ALL || section == wanted
 }
@@ -665,7 +680,7 @@ fn write_menu(ui: &mut Ui, section: u32) {
     });
 }
 
-fn write_controls(ui: &mut Ui, app: &mut App) {
+fn write_controls(ui: &mut Ui, app: &mut App, route: &str) {
     ui.row(Style::new().center_cross().gap(8), |ui| {
         ui.button(PRIMARY, "Primary", Variant::Primary);
         ui.button(SECONDARY, "Secondary", Variant::Secondary);
@@ -710,10 +725,10 @@ fn write_controls(ui: &mut Ui, app: &mut App) {
         ui.text(line, "The Host paints this card under the pointer.");
         ui.button(CARD_BUTTON, "Press", Variant::Primary);
     });
-    write_widget_cards(ui, app);
+    write_widget_cards(ui, app, route);
 }
 
-fn write_widget_cards(ui: &mut Ui, app: &App) {
+fn write_widget_cards(ui: &mut Ui, app: &App, route: &str) {
     let card = ui.style_panel().pad(12).gap(8);
     ui.row(Style::new().wrap().gap(12), |ui| {
         ui.container(card, |ui| write_button_states(ui, app));
@@ -731,6 +746,7 @@ fn write_widget_cards(ui: &mut Ui, app: &App) {
         ui.container(card, write_swatches);
         ui.container(card.w(TEXT_CARD_WIDTH), write_cut_texts);
         ui.container(card.w(POPUPS_CARD_WIDTH), |ui| write_popups(ui, app));
+        ui.container(card.w(LINKS_CARD_WIDTH), |ui| write_links(ui, route));
     });
 }
 
@@ -761,6 +777,25 @@ fn write_popups(ui: &mut Ui, app: &App) {
         .last_action
         .map_or("No action yet", |action| ACTION_LABELS[action as usize]);
     ui.text(ui.style_text_muted().w(LAST_ACTION_TEXT_WIDTH), last);
+}
+
+fn write_links(ui: &mut Ui, route: &str) {
+    let note = ui.style_text_muted().wrap();
+    ui.text(
+        note,
+        "A link here changes the route of this app. The Back button of the bar or the mouse, or Alt+Left, goes back.",
+    );
+    ui.row(Style::new().expand_w().gap(4), |ui| {
+        ui.text(Style::new(), "Route: ");
+        ui.text(Style::new().expand_w().tooltip_when_cut(), route);
+    });
+    ui.link_to(OPEN_GALLERY, "Open the Gallery tab", "/gallery");
+    ui.link_to(BACK_TO_ALL, "Back to All", "/");
+    ui.link_to(
+        LOAD_FROM_ROOT,
+        "Load this app from the server root",
+        "nak:/showcase",
+    );
 }
 
 fn write_action_items(ui: &mut Ui) {

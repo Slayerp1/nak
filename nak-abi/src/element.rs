@@ -443,9 +443,9 @@ pub const IMAGE_MODE_BITS: u32 =
 /// Set in the mask word of an ext record for a draggable element. A left press on the element starts a guest pointer drag in
 /// the Host, keeps page text selection off, locks the element cursor icon until release, and wakes the guest on pointer move,
 /// release and cancel.
-pub const EXT_DRAG_CAPTURE: u32 = 1 << 21;
+pub const EXT_DRAG_CAPTURE: u32 = 1 << 20;
 /// Shift of the four-bit `CURSOR_*` hint in the mask word of an ext record.
-pub const EXT_CURSOR_SHIFT: u32 = 22;
+pub const EXT_CURSOR_SHIFT: u32 = 21;
 /// Four-bit `CURSOR_*` hint field in the mask word of an ext record.
 pub const EXT_CURSOR_MASK: u32 = 0xF << EXT_CURSOR_SHIFT;
 /// Defers the cursor shape to an ancestor or to the Host default for the element.
@@ -478,15 +478,27 @@ pub const CURSOR_NOT_ALLOWED: u8 = 12;
 pub const MAX_CURSOR: u8 = CURSOR_NOT_ALLOWED;
 /// Shift of the `BORDER_*` sides that draw the border of an element in the mask word of an ext record. With no side set the
 /// border draws all four.
-pub const EXT_BORDER_SIDES_SHIFT: u32 = 26;
+pub const EXT_BORDER_SIDES_SHIFT: u32 = 25;
 /// Four-bit mask selecting drawn `BORDER_*` sides in an ext record mask word.
 pub const EXT_BORDER_SIDES_MASK: u32 = 0xF << EXT_BORDER_SIDES_SHIFT;
 /// Interprets the `x` offset in thousandths of the parent's inner width (overlays and top layers) or the sticky
 /// scroll ancestor's content-box width (sticky elements).
-pub const EXT_OFFSET_X_PERMILLE: u32 = 1 << 30;
+pub const EXT_OFFSET_X_PERMILLE: u32 = 1 << 29;
 /// Interprets the `y` offset in thousandths of the parent's inner height (overlays and top layers) or the sticky
 /// scroll ancestor's content-box height (sticky elements).
-pub const EXT_OFFSET_Y_PERMILLE: u32 = 1 << 31;
+pub const EXT_OFFSET_Y_PERMILLE: u32 = 1 << 30;
+/// Set in the mask word of an ext record when a second mask word, `mask2`, follows the blocks the mask word names, and
+/// the blocks `mask2` names follow it in the order of their bits. A `mask2` of 0 or with a bit outside `EXT_MORE_BITS`
+/// fails Pass 0.
+pub const EXT_MORE: u32 = 1 << 31;
+/// Set in `mask2` of an ext record when a link block of 2 words follows `mask2`. Word 0 is the guest address of the
+/// UTF-8 target, and word 1 holds its length in bytes in bits 0 to 15, with bits 16 to 31 reserved for link flags at 0.
+/// An element with the block, `ROLE_LINK` and an id other than 0 and `DISABLED_ID` is a link the Host follows. A target
+/// outside guest memory or a reserved bit fails Pass 0, and a target that is empty, past `MAX_ROUTE_LEN` or not UTF-8
+/// keeps the View and marks the link invalid.
+pub const EXT_LINK: u32 = 1 << 0;
+/// The bits of `mask2` the Host knows.
+pub const EXT_MORE_BITS: u32 = EXT_LINK;
 /// Draws the top border edge (block start, `1 << 0`), matching `padding` order in `UiElement`.
 pub const BORDER_TOP: u8 = 1;
 /// Draws the right border edge (inline end in LTR, `1 << 1`).
@@ -515,7 +527,8 @@ pub const EXT_MASK_BITS: u32 = ((1 << 15) - 1)
     | EXT_CURSOR_MASK
     | EXT_BORDER_SIDES_MASK
     | EXT_OFFSET_X_PERMILLE
-    | EXT_OFFSET_Y_PERMILLE;
+    | EXT_OFFSET_Y_PERMILLE
+    | EXT_MORE;
 /// The words of one paint block of an ext record.
 pub const EXT_PAINT_BLOCK_WORDS: usize = 4;
 /// Word count (`u32`) of an `EXT_SIZING` block in an ext record.
@@ -534,8 +547,11 @@ pub const EXT_CQ_TRACK_BLOCK_WORDS: usize = 2;
 pub const EXT_VIRTUAL_LIST_BLOCK_WORDS: usize = 2;
 /// Word count (`u32`) of an `EXT_IMAGE` block in an ext record.
 pub const EXT_IMAGE_BLOCK_WORDS: usize = 4;
+/// Word count (`u32`) of an `EXT_LINK` block in an ext record.
+pub const EXT_LINK_BLOCK_WORDS: usize = 2;
 /// Maximum word count (`u32`) of a single ext record when every ext block is present.
-pub const MAX_EXT_RECORD_WORDS: usize = count_ext_record_words(EXT_MASK_BITS);
+pub const MAX_EXT_RECORD_WORDS: usize =
+    count_first_mask_words(EXT_MASK_BITS) + 1 + EXT_LINK_BLOCK_WORDS;
 /// Byte length of the leading `u32` current-length header preceding a `LEAF_TEXT_INPUT` buffer.
 pub const TEXT_INPUT_HEADER_SIZE: usize = size_of::<u32>();
 
@@ -630,20 +646,60 @@ pub struct UiElement {
     pub a11y_flags    : u16,
 }
 
-/// The words of the ext record that starts with `mask`, the mask word and one block for each component the mask names.
-// @PERF A record with paints only, the most common one, adds its two paint bits and reads no table, because rv32im has
-// no instruction for count_ones and a guest runs this for every record its search steps over. A record with a layout
-// block takes the words of its layout blocks with one load, so a new layout component adds no work to any record. As
-// a sum with one term for each component, the two `cq` blocks made the render of the dashboard guest 3 % slower, and
-// with the short path it measured 7 % faster than before them
+/// The words of the ext record at the start of `record`, the mask word, the blocks it names and with `EXT_MORE` the
+/// `mask2` word and its blocks, or `None` when `record` ends before a word the count reads.
+// @PERF A record with paints only, the most common one, adds its two paint bits after one test of its mask word and
+// does not read a table, because rv32im does not have an instruction for count_ones and a guest runs this for every
+// record its search steps over. A record with a layout block takes the words of its layout blocks with one load, so a
+// new layout component does not add work to any record. As a sum with one term for each component, the two `cq` blocks
+// made the render of the dashboard guest 3 % slower, and with the short path it measured 7 % faster than before them
+#[cfg_attr(not(target_arch = "riscv32"), inline(always))]
+pub const fn count_ext_record_words(record: &[u32]) -> Option<usize> {
+    let Some(&mask) = record.first() else {
+        return None;
+    };
+    if mask & (EXT_LAYOUT_COMPONENTS | EXT_MORE) == 0 {
+        return Some(count_paint_words(mask));
+    }
+    cold_path();
+    let first = count_first_mask_words(mask);
+    if mask & EXT_MORE == 0 {
+        return Some(first);
+    }
+    if first >= record.len() {
+        return None;
+    }
+    Some(first + count_more_words(record[first]))
+}
+
+/// The two words of the `EXT_LINK` block of the ext record at the start of `record`, the offset and the length of its
+/// target, or `None` when the record does not hold a link block or ends before it.
+pub const fn read_link_block(record: &[u32]) -> Option<[u32; 2]> {
+    let Some(&mask) = record.first() else {
+        return None;
+    };
+    if mask & EXT_MORE == 0 {
+        return None;
+    }
+    let mask2_at = count_first_mask_words(mask);
+    if mask2_at >= record.len() || record[mask2_at] & EXT_LINK == 0 {
+        return None;
+    }
+    let block = mask2_at + count_more_words_before(record[mask2_at], EXT_LINK);
+    if block + EXT_LINK_BLOCK_WORDS > record.len() {
+        return None;
+    }
+    Some([record[block], record[block + 1]])
+}
+
+/// The words of the ext record that starts with `mask` up to its `mask2`, the mask word and one block for each
+/// component the mask names.
 // @PERF Inline on the Host, where a block lookup clears the bits from its component up and the test of the layout
 // components folds away for the sizing block. Out of line, the solve of 10,000 cards with a baked `max_w` measured 3 %
 // slower
 #[cfg_attr(not(target_arch = "riscv32"), inline(always))]
-pub const fn count_ext_record_words(mask: u32) -> usize {
-    let has_hover = mask & EXT_HOVER_PAINT != 0;
-    let has_active = mask & EXT_ACTIVE_PAINT != 0;
-    let words = 1 + EXT_PAINT_BLOCK_WORDS * (has_hover as usize + has_active as usize);
+pub const fn count_first_mask_words(mask: u32) -> usize {
+    let words = count_paint_words(mask);
     if mask & EXT_LAYOUT_COMPONENTS == 0 {
         return words;
     }
@@ -655,7 +711,24 @@ pub const fn count_ext_record_words(mask: u32) -> usize {
 /// blocks follow the order of their bits.
 #[cfg_attr(not(target_arch = "riscv32"), inline(always))]
 pub const fn count_ext_words_before(mask: u32, component: u32) -> usize {
-    count_ext_record_words(mask & (component - 1))
+    count_first_mask_words(mask & (component - 1))
+}
+
+/// The words from `mask2` up to the block of `component`, a bit of `EXT_MORE_BITS`, with `mask2` included, since the
+/// blocks of `mask2` follow the order of their bits.
+#[cfg_attr(not(target_arch = "riscv32"), inline(always))]
+pub const fn count_more_words_before(mask2: u32, component: u32) -> usize {
+    count_more_words(mask2 & (component - 1))
+}
+
+const fn count_paint_words(mask: u32) -> usize {
+    let has_hover = mask & EXT_HOVER_PAINT != 0;
+    let has_active = mask & EXT_ACTIVE_PAINT != 0;
+    1 + EXT_PAINT_BLOCK_WORDS * (has_hover as usize + has_active as usize)
+}
+
+const fn count_more_words(mask2: u32) -> usize {
+    1 + EXT_LINK_BLOCK_WORDS * (mask2 & EXT_LINK != 0) as usize
 }
 
 const _: () = {
@@ -663,6 +736,32 @@ const _: () = {
 
     // The layout components of an ext mask lie side by side, so every set of them has one entry of `EXT_LAYOUT_WORDS`
     assert!(EXT_LAYOUT_COMPONENTS >> EXT_LAYOUT_SHIFT == EXT_LAYOUT_SETS as u32 - 1);
+    // The fields of the mask word do not share a bit and cover the word, and a record with every block counts its words
+    let mask_fields = [
+        (1 << 14) - 1,
+        EXT_LAYOUT_COMPONENTS,
+        EXT_DRAG_CAPTURE,
+        EXT_CURSOR_MASK,
+        EXT_BORDER_SIDES_MASK,
+        EXT_OFFSET_X_PERMILLE,
+        EXT_OFFSET_Y_PERMILLE,
+        EXT_MORE,
+    ];
+    let mut covered = 0u32;
+    let mut i = 0;
+    while i < mask_fields.len() {
+        assert!(covered & mask_fields[i] == 0);
+        covered |= mask_fields[i];
+        i += 1;
+    }
+    assert!(covered == EXT_MASK_BITS && covered == u32::MAX);
+    let mut full = [0; MAX_EXT_RECORD_WORDS];
+    full[0] = EXT_MASK_BITS;
+    full[count_first_mask_words(EXT_MASK_BITS)] = EXT_MORE_BITS;
+    assert!(matches!(
+        count_ext_record_words(&full),
+        Some(MAX_EXT_RECORD_WORDS)
+    ));
     // The side and the alignment of a top layer take the four bits of the anchors of an overlay
     assert!(
         LAYER_SIDE_MASK | LAYER_ALIGN_MASK

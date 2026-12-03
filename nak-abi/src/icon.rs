@@ -4,7 +4,7 @@
 //! `text_color` of its element.
 
 /// Number of built-in `icon::*` PUA characters the Host rasterizes.
-pub const COUNT: u32 = 18;
+pub const COUNT: u32 = 20;
 /// A cross.
 pub const CLOSE: char = '\u{E000}';
 /// Three horizontal bars.
@@ -41,3 +41,7 @@ pub const CHEVRON_RIGHT: char = '\u{E00F}';
 pub const CHEVRON_DOWN: char = '\u{E010}';
 /// A circle around a lowercase i, the mark of more information.
 pub const INFO: char = '\u{E011}';
+/// An arrow that points left, the mark of Back.
+pub const ARROW_LEFT: char = '\u{E012}';
+/// An arrow that points right, the mark of Forward.
+pub const ARROW_RIGHT: char = '\u{E013}';

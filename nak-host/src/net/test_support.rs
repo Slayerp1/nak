@@ -37,6 +37,17 @@ impl SentCommands {
         assert_eq!(matches!(kind, JobKind::Symbols { .. }), is_symbols);
         pin
     }
+
+    /// The tickets of the cancels the client sent since the last read.
+    pub(crate) fn collect_cancels(&self) -> Vec<u64> {
+        let commands = self.commands.try_iter();
+        commands
+            .filter_map(|command| match command {
+                Command::Cancel { ticket } => Some(ticket),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 pub(crate) struct LocalServer {

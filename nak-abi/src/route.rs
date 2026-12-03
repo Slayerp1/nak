@@ -6,6 +6,8 @@ use core::fmt;
 use crate::nak_file::is_forbidden_metadata_char;
 use crate::wire::MAX_ROUTE_LEN;
 
+const NAK_SCHEME: &str = "nak:";
+
 /// The path, the query and the fragment of a route, as `split_route` finds them.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct RouteParts<'a> {
@@ -71,6 +73,51 @@ pub enum RouteError {
     DotSegment,
     /// The path holds an empty segment between two slashes.
     EmptySegment,
+}
+
+/// What a link target names, by the start of its text.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LinkKind<'a> {
+    /// A target that starts with `/`, `?` or `#`, a route of the app on screen.
+    Route(RouteParts<'a>),
+    /// A target of the `nak` scheme with one slash, a path from the root of the same server. Its parts start at that
+    /// slash.
+    App(RouteParts<'a>),
+    /// A target of the `nak` scheme with two slashes, an address of any server. It holds the whole text.
+    Remote(&'a str),
+    /// Any other target.
+    Other,
+}
+
+/// Writes the path a server receives for the app `slug` at the guest route `route`. A route whose path is `/` gives
+/// `/<slug>` and the rest of the route after its `/`, any other gives `/<slug>` and the route, and slug `""` gives the
+/// route.
+pub fn write_app_route(out: &mut impl fmt::Write, slug: &str, route: &str) -> fmt::Result {
+    if slug.is_empty() {
+        return out.write_str(route);
+    }
+    write!(out, "/{slug}")?;
+    if split_route(route).path == "/" {
+        out.write_str(&route[1..])
+    } else {
+        out.write_str(route)
+    }
+}
+
+/// Sorts `target` by its start. The `nak` scheme is read in any ASCII case, two slashes after it before one.
+pub fn parse_link_target(target: &str) -> LinkKind<'_> {
+    if target.starts_with(['/', '?', '#']) {
+        return LinkKind::Route(split_route(target));
+    }
+    let after_scheme = target
+        .get(..NAK_SCHEME.len())
+        .filter(|scheme| scheme.eq_ignore_ascii_case(NAK_SCHEME))
+        .map(|_| &target[NAK_SCHEME.len()..]);
+    match after_scheme {
+        Some(rest) if rest.starts_with("//") => LinkKind::Remote(target),
+        Some(rest) if rest.starts_with('/') => LinkKind::App(split_route(rest)),
+        _ => LinkKind::Other,
+    }
 }
 
 /// Splits `route` at its first `#` for the fragment, then at the first `?` before it for the query. The parts joined

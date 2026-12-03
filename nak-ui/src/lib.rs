@@ -79,6 +79,7 @@ mod color;
 use core::fmt;
 use core::mem;
 use core::ops::Range;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use nak_abi::element::{
     A11Y_BUSY, A11Y_EXPANDED, A11Y_MODAL, A11Y_PASSWORD, A11Y_SELECTED, A11Y_TIP_WHEN_CUT,
@@ -94,11 +95,11 @@ use nak_abi::element::{
     DEFAULT_FONT_PX, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK,
     EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK,
     EXT_CQ_TRACK_BLOCK_WORDS, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE,
-    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_IMAGE_BLOCK_WORDS, EXT_OFFSET,
-    EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
-    EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
-    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS,
-    EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST,
+    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_IMAGE_BLOCK_WORDS, EXT_LINK,
+    EXT_LINK_BLOCK_WORDS, EXT_MORE, EXT_OFFSET, EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE,
+    EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
+    EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
+    EXT_SIZING_BLOCK_WORDS, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST,
     EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
     FONT_STRIKETHROUGH, FONT_UNDERLINE, IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL,
     IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED,
@@ -108,18 +109,19 @@ use nak_abi::element::{
     LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X,
     LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
     LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
-    MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, MAX_VIEW_PERMILLE, PLACEMENT_MASK, PLACEMENT_OVERLAY,
-    PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y,
-    PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX,
-    ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_LISTBOX, ROLE_MENU, ROLE_MENU_ITEM, ROLE_OPTION,
-    ROLE_PROGRESS, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB,
+    MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_VIEW_PERMILLE, PLACEMENT_MASK,
+    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY,
+    PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_BANNER, ROLE_BUTTON,
+    ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_LISTBOX, ROLE_MENU, ROLE_MENU_ITEM,
+    ROLE_OPTION, ROLE_PROGRESS, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB,
     ROLE_TEXT_INPUT, ROLE_TOOLTIP, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT,
-    WATCH_SIZE_AND_VISIBILITY, count_ext_record_words, count_ext_words_before,
+    WATCH_SIZE_AND_VISIBILITY, count_ext_words_before, count_first_mask_words, read_link_block,
 };
 use nak_abi::event::KeyEvent;
 use nak_abi::frame::{
     FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext, TextSplice, WatchEntry,
 };
+use nak_abi::wire::MAX_ROUTE_LEN;
 use nak_abi::{icon, key};
 
 pub use color::{__oklch_to_rgba, hex, rgb, rgba};
@@ -141,9 +143,9 @@ pub const DISABLED_ALPHA: u8 = 0x60;
 pub const ICON_FONT_SIZE: u16 = 18;
 /// The bits an `id` or a `child_id` can hold. Bit 63 is 1 in every `item_id` and in no other id, so the two kinds never meet.
 pub const ID_PLAIN_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
-/// The words at the start of the ext table that `find_ext_idx` looks at for an equal record, so a frame with
-/// thousands of records keeps every search short. A record past them is written again.
-pub const MAX_EXT_DEDUP_WORDS: usize = 512;
+/// The records an `ExtIndex` holds in one frame, half of its slots, so a search reaches an empty slot within a few
+/// steps. A record written after them is written again for each element that uses it.
+pub const MAX_EXT_INDEX_RECORDS: usize = 512;
 /// The font size of the label of `Ui::tab`, in pixels.
 pub const TAB_FONT_SIZE: u16 = 14;
 /// The padding of `Ui::style_choice_group` and the room between two of its choices, in pixels.
@@ -167,6 +169,15 @@ pub const TOGGLE_WIDTH: u16 = 40;
 pub const U32_DIGITS: usize = 10;
 const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
+const FNV32_OFFSET_BASIS: u32 = 0x811c_9dc5;
+const FNV32_PRIME: u32 = 0x0100_0193;
+const EXT_INDEX_SLOTS: usize = 2 * MAX_EXT_INDEX_RECORDS;
+const EXT_INDEX_SHIFT: u32 = u32::BITS - EXT_INDEX_SLOTS.trailing_zeros();
+const EXT_INDEX_IDX_BITS: u32 = 23;
+const EXT_INDEX_IDX_MASK: u32 = (1 << EXT_INDEX_IDX_BITS) - 1;
+const EXT_INDEX_LAST_FRAME: u32 = u32::MAX >> EXT_INDEX_IDX_BITS;
+const EXT_UNIQUE_RECORD: u32 = EXT_OFFSET | EXT_VIRTUAL_LIST | EXT_MORE;
+const _: () = assert!(EXT_INDEX_SLOTS.is_power_of_two() && MAX_EXT_WORDS <= EXT_INDEX_IDX_MASK);
 const ITEM_TAG_BIT: u32 = 1 << 31;
 const UNBOUNDED_END: u32 = 1 << 16;
 const BADGE_HEIGHT: u16 = 24;
@@ -491,7 +502,14 @@ impl<S: ElementSink> Ui<S> {
         } else {
             let merged = merge_ext_record(self.sink.ext_table(), base_ext_idx, ext);
             match merged.words.get(..merged.len) {
-                Some(record) if !record.is_empty() && !self.overflow => self.sink.write_ext(record),
+                Some(record) if !record.is_empty() && !self.overflow => {
+                    let ext_idx = self.sink.write_ext(record);
+                    if ext_idx == 0 {
+                        core::hint::cold_path();
+                        self.overflow |= (record[0] & EXT_MORE) != 0;
+                    }
+                    ext_idx
+                }
                 _ => 0,
             }
         };
@@ -997,6 +1015,14 @@ impl<S: ElementSink> Ui<S> {
         self.text(style, label);
     }
 
+    /// Writes `label` as `link` does, as a link that opens `target` the way `style_link_to` describes. Two links to one
+    /// target take two ids, so each is a Tab stop with its own hover.
+    pub fn link_to(&mut self, id: u64, label: impl TextSource, target: &str) {
+        let style = self.style_link(id);
+        let style = self.style_link_to(id, style, target);
+        self.text(style, label);
+    }
+
     /// Writes a bar 8 pixels tall filled in the color of `tone`.
     /// The track fills the width its parent gives it, and the fill takes `permille` thousandths of the track. A `permille` above 1000 fills the whole track.
     // @PERF Flat track and fill emissions avoid a container closure in tight guest loops
@@ -1209,10 +1235,10 @@ impl<S: ElementSink> Ui<S> {
             .a11y(a11y_flags)
     }
 
-    /// The `Style` of `link`.
+    /// The `Style` of `link`. A selection that crosses the link takes its text.
     pub fn style_link(&mut self, id: u64) -> Style {
         let theme = self.theme;
-        let style = Style::new().underline().no_select().id(id).role(ROLE_LINK);
+        let style = Style::new().underline().id(id).role(ROLE_LINK);
         if id == DISABLED_ID {
             let color = with_alpha(theme.primary, DISABLED_ALPHA);
             return style.text_color(color).ext(self.declare_disabled_cursor());
@@ -1221,6 +1247,52 @@ impl<S: ElementSink> Ui<S> {
         let active = Paint::new().text_color(theme.primary_active);
         let ext_idx = self.declare_component_paint(LINK_PAINT, hover, active);
         style.text_color(theme.primary).ext(ext_idx)
+    }
+
+    /// Gives `style` the id, the role and the pointer of a link that opens `target`, for a card or a row. A target that
+    /// starts with `/`, `?` or `#` names a route of this app. The `nak` scheme with one slash names a path from the root
+    /// of the same server, and with two slashes any server. A press and a release over the element open the target,
+    /// and the app does not get a `clicked_id` for it. On `DISABLED_ID` the style keeps neither a target nor a pointer.
+    pub fn style_link_to(&mut self, id: u64, style: impl IntoStyle, target: &str) -> Style {
+        let style = style.into_style(self).id(id).role(ROLE_LINK);
+        if id == DISABLED_ID {
+            return style;
+        }
+        let link = if target.is_empty() {
+            [0, 0]
+        } else if target.len() > MAX_ROUTE_LEN {
+            [0, MAX_ROUTE_LEN as u32 + 1]
+        } else {
+            let mut copy = UiElement::default();
+            if !self.sink.write_text_copy(&mut copy, target) {
+                self.overflow = true;
+                return style;
+            }
+            [copy.text_offset, copy.text_len]
+        };
+        // @PERF The record of the style is copied whole up to its `mask2` and the link goes after it, since a merge of
+        // every component cost about 500 instructions more for each link of the showcase
+        let mut words = [0; MAX_EXT_RECORD_WORDS];
+        let mut len = 1;
+        if let Some(base) = (style.element.ext_idx as usize)
+            .checked_sub(1)
+            .and_then(|start| self.sink.ext_table().get(start..))
+            && let Some(first) = base.first().map(|&mask| count_first_mask_words(mask))
+            && let Some(blocks) = base.get(..first)
+        {
+            words[..first].copy_from_slice(blocks);
+            len = first;
+        }
+        let pointer = u32::from(CURSOR_POINTER) << EXT_CURSOR_SHIFT;
+        words[0] = (words[0] & !EXT_CURSOR_MASK) | pointer;
+        let len = append_link_block(&mut words, len, link);
+        let ext_idx = if self.overflow {
+            0
+        } else {
+            self.sink.write_ext(&words[..len])
+        };
+        self.overflow |= ext_idx == 0;
+        style.ext(ext_idx)
     }
 
     /// A field fills the width of its row and takes no width from its text, and its text sits on one line centered in its height.
@@ -3785,32 +3857,134 @@ pub const fn slider_permille_from_key(current: u16, event: &KeyEvent) -> Option<
     }
 }
 
-/// The `ext_idx` of the record of `table` equal to `record` among the records in its first `MAX_EXT_DEDUP_WORDS`
-/// words, or 0 when they hold none. The table holds whole records, so the scan steps from one mask word to the next.
-/// A record with `EXT_OFFSET` moves one overlay or holds one sticky element, and a record with `EXT_VIRTUAL_LIST` holds a
-/// window that changes in every frame that moves it, so each gets 0 with no scan and is written again for every element.
+/// The records of the ext table of one frame by a hash of their words, so the search for an equal record compares only
+/// the records whose hash lands on the same slots, at any size of the table. A sink keeps one and calls `clear` when a
+/// frame starts. A record with `EXT_OFFSET` moves one overlay or holds one sticky element, a record with
+/// `EXT_VIRTUAL_LIST` holds a window that changes in every frame that moves it, and a record with `EXT_MORE` holds the
+/// copied target of one link, so the index skips each of them and a sink writes them again for every element.
+pub struct ExtIndex {
+    slots: [AtomicU32; EXT_INDEX_SLOTS],
+    previous_frame: AtomicU32,
+    records: AtomicU32,
+    free_slot: AtomicU32,
+}
+
+impl ExtIndex {
+    /// An empty index.
+    pub const fn new() -> Self {
+        Self {
+            slots: [const { AtomicU32::new(0) }; EXT_INDEX_SLOTS],
+            previous_frame: AtomicU32::new(0),
+            records: AtomicU32::new(0),
+            free_slot: AtomicU32::new(0),
+        }
+    }
+
+    /// Forgets every record, for a new frame.
+    #[inline(always)]
+    pub fn clear(&self) {
+        self.records.store(0, Ordering::Relaxed);
+        let frame = self.previous_frame.load(Ordering::Relaxed) + 1;
+        if frame == EXT_INDEX_LAST_FRAME {
+            self.clear_slots();
+        } else {
+            self.previous_frame.store(frame, Ordering::Relaxed);
+        }
+    }
+
+    /// The `ext_idx` of the record of `table` equal to `record`, or 0 when the index holds none. A search that finds
+    /// none keeps the slot where it stopped for the `insert` that follows it.
+    #[inline(always)]
+    pub fn find(&self, table: &[u32], record: &[u32]) -> u32 {
+        if is_unique_ext_record(record) {
+            return 0;
+        }
+        let frame = self.previous_frame.load(Ordering::Relaxed) + 1;
+        let mut slot = calculate_ext_hash(record) >> EXT_INDEX_SHIFT;
+        loop {
+            let entry = self.slots[slot as usize].load(Ordering::Relaxed);
+            if entry >> EXT_INDEX_IDX_BITS != frame {
+                self.free_slot.store(slot, Ordering::Relaxed);
+                return 0;
+            }
+            let ext_idx = entry & EXT_INDEX_IDX_MASK;
+            if is_ext_record_at(table, ext_idx, record) {
+                return ext_idx;
+            }
+            slot = (slot + 1) & (EXT_INDEX_SLOTS as u32 - 1);
+        }
+    }
+
+    /// Adds `record`, written at `ext_idx` right after `find` did not find an equal one, into the slot where that search
+    /// stopped, while the frame holds fewer than `MAX_EXT_INDEX_RECORDS`.
+    // @PERF Takes the slot of the search, because a hash of the record here as well cost a frame of the dashboard with a
+    // few records about 200 instructions
+    #[inline]
+    pub fn insert(&self, record: &[u32], ext_idx: u32) {
+        let records = self.records.load(Ordering::Relaxed);
+        if is_unique_ext_record(record)
+            || records as usize == MAX_EXT_INDEX_RECORDS
+            || ext_idx > EXT_INDEX_IDX_MASK
+        {
+            return;
+        }
+        let frame = self.previous_frame.load(Ordering::Relaxed) + 1;
+        let slot = self.free_slot.load(Ordering::Relaxed) as usize & (EXT_INDEX_SLOTS - 1);
+        self.slots[slot].store(frame << EXT_INDEX_IDX_BITS | ext_idx, Ordering::Relaxed);
+        self.records.store(records + 1, Ordering::Relaxed);
+    }
+
+    // @PERF Out of line and cold, because a loop or a call inside `clear` changed the registers of the whole frame of
+    // the guest and the dashboard ran 1.5 % more instructions
+    #[cold]
+    #[inline(never)]
+    fn clear_slots(&self) {
+        for slot in &self.slots {
+            slot.store(0, Ordering::Relaxed);
+        }
+        self.previous_frame.store(0, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn is_full(&self) -> bool {
+        self.records.load(Ordering::Relaxed) as usize == MAX_EXT_INDEX_RECORDS
+    }
+}
+
+impl Default for ExtIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline(always)]
+fn is_unique_ext_record(record: &[u32]) -> bool {
+    record
+        .first()
+        .is_none_or(|&mask| (mask & EXT_UNIQUE_RECORD) != 0)
+}
+
 // @PERF Compares word by word, because the equality of two slices of u32 can become a memcmp call on rv32im
 #[inline(always)]
-pub fn find_ext_idx(table: &[u32], record: &[u32]) -> u32 {
-    if record
-        .first()
-        .is_some_and(|&mask| (mask & (EXT_OFFSET | EXT_VIRTUAL_LIST)) != 0)
-    {
-        return 0;
-    }
-    let table = table.get(..MAX_EXT_DEDUP_WORDS).unwrap_or(table);
-    let mut start = 0;
-    while let Some(candidate) = table.get(start..start + record.len()) {
-        if candidate
-            .iter()
-            .zip(record)
-            .all(|(word, wanted)| word == wanted)
-        {
-            return start as u32 + 1;
-        }
-        start += count_ext_record_words(candidate[0]);
-    }
-    0
+fn is_ext_record_at(table: &[u32], ext_idx: u32, record: &[u32]) -> bool {
+    let Some(start) = (ext_idx as usize).checked_sub(1) else {
+        return false;
+    };
+    table
+        .get(start..start + record.len())
+        .is_some_and(|candidate| {
+            candidate
+                .iter()
+                .zip(record)
+                .all(|(word, wanted)| word == wanted)
+        })
+}
+
+#[inline(always)]
+fn calculate_ext_hash(record: &[u32]) -> u32 {
+    record.iter().fold(FNV32_OFFSET_BASIS, |hash, &word| {
+        (hash ^ word).wrapping_mul(FNV32_PRIME)
+    })
 }
 
 #[derive(Copy, Clone)]
@@ -3989,11 +4163,21 @@ fn merge_ext_record(table: &[u32], base_ext_idx: u32, ext: Ext) -> MergedRecord 
     } else {
         base_mask & EXT_BORDER_SIDES_MASK
     };
+    if let Some(link) = read_link_block(base) {
+        len = append_link_block(&mut words, len, link);
+    }
 
     if words[0] == 0 {
         len = 0;
     }
     MergedRecord { words, len }
+}
+
+fn append_link_block(words: &mut [u32; MAX_EXT_RECORD_WORDS], len: usize, link: [u32; 2]) -> usize {
+    words[0] |= EXT_MORE;
+    words[len] = EXT_LINK;
+    words[len + 1..len + 1 + EXT_LINK_BLOCK_WORDS].copy_from_slice(&link);
+    len + 1 + EXT_LINK_BLOCK_WORDS
 }
 
 const fn cut_view_permille(permille: u16) -> u16 {
@@ -4189,6 +4373,56 @@ mod tests {
 
         fn write_ext(&mut self, _: &[u32]) -> u32 {
             0
+        }
+
+        fn mark_root(&mut self, _: u32) {}
+    }
+
+    struct TableSink {
+        table: [u32; 21],
+        len: usize,
+    }
+
+    impl ElementSink for TableSink {
+        fn write_element(&mut self, _: UiElement) -> bool {
+            true
+        }
+
+        fn read_element_link(&self, _: u32, _: u32) -> (u32, u32) {
+            (u32::MAX, 0)
+        }
+
+        fn write_text(&mut self, _: &mut UiElement, _: &str) -> bool {
+            true
+        }
+
+        fn write_text_fmt(&mut self, _: &mut UiElement, _: fmt::Arguments<'_>) -> bool {
+            true
+        }
+
+        fn write_text_parts(&mut self, _: &mut UiElement, _: &[TextPart<'_>]) -> bool {
+            true
+        }
+
+        fn write_picture(&mut self, _: &mut UiElement, _: &[u8]) -> bool {
+            true
+        }
+
+        fn ext_table(&self) -> &[u32] {
+            &self.table[..self.len]
+        }
+
+        fn find_ext_idx(&self, _: &[u32]) -> u32 {
+            0
+        }
+
+        fn write_ext(&mut self, record: &[u32]) -> u32 {
+            let Some(room) = self.table.get_mut(self.len..self.len + record.len()) else {
+                return 0;
+            };
+            room.copy_from_slice(record);
+            self.len += record.len();
+            (self.len - record.len()) as u32 + 1
         }
 
         fn mark_root(&mut self, _: u32) {}
@@ -4567,5 +4801,96 @@ mod tests {
             ..WatchEntry::default()
         };
         assert_eq!(slider_permille_from_pointer(2_500_000, &wide), 500);
+    }
+
+    // Catches an index that loses a record written after hundreds of others, finds a record of an earlier frame, takes
+    // a link record that must stay unique, or goes past its limit of records
+    #[test]
+    fn the_ext_index_finds_each_record_of_its_frame_until_it_is_full() {
+        const COLORS: usize = MAX_EXT_INDEX_RECORDS + 2;
+        let write = |index: &ExtIndex, table: &mut [u32; 4096], len: &mut usize, record: &[u32]| {
+            let found = index.find(&table[..*len], record);
+            if found != 0 {
+                return found;
+            }
+            table[*len..*len + record.len()].copy_from_slice(record);
+            let ext_idx = *len as u32 + 1;
+            *len += record.len();
+            index.insert(record, ext_idx);
+            ext_idx
+        };
+        let paint = |color: usize| {
+            [
+                EXT_HOVER_PAINT | EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT,
+                color as u32,
+                0,
+                0,
+                0,
+            ]
+        };
+        let index = ExtIndex::new();
+        let mut table = [0; 4096];
+        let mut len = 0;
+        let mut written = [0; COLORS];
+        for (color, ext_idx) in written.iter_mut().enumerate() {
+            *ext_idx = write(&index, &mut table, &mut len, &paint(color));
+        }
+        assert!(index.is_full());
+        for (color, &ext_idx) in written.iter().enumerate() {
+            let expected = if color < MAX_EXT_INDEX_RECORDS {
+                ext_idx
+            } else {
+                0
+            };
+            assert_eq!(index.find(&table[..len], &paint(color)), expected);
+        }
+        let link = [EXT_MORE, EXT_LINK, 8, 4];
+        let first_link = write(&index, &mut table, &mut len, &link);
+        assert_ne!(first_link, write(&index, &mut table, &mut len, &link));
+        for _ in 0..=EXT_INDEX_LAST_FRAME {
+            index.clear();
+            assert_eq!(index.find(&table[..len], &paint(0)), 0);
+        }
+        len = 0;
+        let first = write(&index, &mut table, &mut len, &paint(7));
+        let again = write(&index, &mut table, &mut len, &paint(7));
+        assert_eq!([index.find(&table[..len], &paint(7)), again], [first; 2]);
+    }
+
+    // Catches a link whose target or record does not find room that the frame keeps as a link of the guest without an
+    // overflow, and a style laid over a link that loses its record the same way
+    #[test]
+    fn a_link_without_room_for_its_record_ends_the_frame() {
+        let frame = FrameContext::default();
+        let mut ui = Ui::new(NullSink, &frame);
+        ui.link_to(id("null"), "Null", "/null");
+        assert!(ui.has_overflowed());
+        let mut ui = Ui::new(
+            TableSink {
+                table: [0; 21],
+                len: 0,
+            },
+            &frame,
+        );
+        let link = ui.style_link(id("table"));
+        let link = ui.style_link_to(id("table"), link, "/table");
+        ui.element(link);
+        assert!(!ui.has_overflowed());
+        ui.element(link.hover(Paint::new().bg(2)));
+        assert!(ui.has_overflowed());
+    }
+
+    // Catches an index that a guest keeps in `.data`, which happens once a field of the `new` of `ExtIndex` is other than 0
+    #[test]
+    fn a_new_ext_index_is_all_zero() {
+        let index = ExtIndex::new();
+        let fields = [&index.previous_frame, &index.records, &index.free_slot];
+        assert!(
+            index
+                .slots
+                .iter()
+                .chain(fields)
+                .all(|word| word.load(Ordering::Relaxed) == 0)
+        );
     }
 }

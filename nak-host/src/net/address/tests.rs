@@ -96,6 +96,25 @@ fn the_guest_route_is_the_path_after_the_slug_with_the_query_and_the_fragment() 
 }
 
 #[test]
+fn a_guest_route_keeps_the_host_the_port_and_the_key_and_a_route_past_the_budget_or_with_a_key_fails()
+ {
+    let key = "ab".repeat(KEY_SIZE);
+    let link = format!("nak://example.org:9000/doom?nak-key={key}#top");
+    let remote = RemoteAddress::parse(&link).unwrap();
+    let level = remote.with_guest_route("doom", "/level?x=1#y").unwrap();
+    assert_eq!(
+        level.to_string(),
+        format!("nak://example.org:9000/doom/level?x=1&nak-key={key}#y")
+    );
+    assert!(!level.is_same_document(&remote));
+    assert!(level.is_same_document(&remote.with_guest_route("doom", "/level?x=1").unwrap()));
+    let long = format!("/{}", "p".repeat(MAX_ROUTE_LEN));
+    assert!(remote.with_guest_route("doom", &long).is_err());
+    let carried = format!("/level?x=1&nak-key={key}");
+    assert!(remote.with_guest_route("doom", &carried).is_err());
+}
+
+#[test]
 fn a_link_off_the_rules_of_the_host_the_port_the_key_or_the_route_does_not_parse() {
     let key = "ab".repeat(KEY_SIZE);
     let rejected = [

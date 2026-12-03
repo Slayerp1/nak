@@ -421,7 +421,7 @@ fn open_dashboard_view() -> View {
         .image;
     let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
     let mut view = View::new(
-        GuestAddress::File(PathBuf::new()),
+        GuestAddress::file(PathBuf::new()),
         image,
         instance,
         None,
@@ -1542,7 +1542,7 @@ fn measure_doom_place_images() {
     };
     let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
     let mut view = View::new(
-        GuestAddress::File(PathBuf::new()),
+        GuestAddress::file(PathBuf::new()),
         image,
         instance,
         None,
@@ -1570,7 +1570,7 @@ fn measure_showcase_canvas_place_images() {
         .image;
     let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
     let mut view = View::new(
-        GuestAddress::File(PathBuf::new()),
+        GuestAddress::file(PathBuf::new()),
         image,
         instance,
         None,

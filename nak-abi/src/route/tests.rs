@@ -1,6 +1,6 @@
 extern crate std;
 
-use std::string::ToString;
+use std::string::{String, ToString};
 use std::vec::Vec;
 
 use super::*;
@@ -49,6 +49,44 @@ fn a_slug_strips_only_when_it_heads_the_path_and_the_root_app_takes_every_path()
             expected,
             "{path} with the slug {slug:?}"
         );
+    }
+}
+
+#[test]
+fn the_path_of_an_app_route_joins_the_slug_and_the_route_and_the_root_app_takes_the_route() {
+    let rows = [
+        ("doom", "/", "/doom"),
+        ("doom", "/?x=1", "/doom?x=1"),
+        ("doom", "/#top", "/doom#top"),
+        ("doom", "/level?x=1", "/doom/level?x=1"),
+        ("", "/a/b", "/a/b"),
+    ];
+    for (slug, route, expected) in rows {
+        let mut path = String::new();
+        write_app_route(&mut path, slug, route).unwrap();
+        assert_eq!(path, expected, "{slug:?} at {route}");
+        let stripped = strip_slug(split_route(&path).path, slug).unwrap();
+        assert_eq!(split_route(route).path, stripped, "{slug:?} at {route}");
+    }
+}
+
+#[test]
+fn a_link_target_sorts_by_its_start_with_two_slashes_before_one() {
+    let rows = [
+        ("/a", LinkKind::Route(split_route("/a"))),
+        ("?q", LinkKind::Route(split_route("?q"))),
+        ("#f", LinkKind::Route(split_route("#f"))),
+        ("nak:/chat?x", LinkKind::App(split_route("/chat?x"))),
+        ("NAK:/chat", LinkKind::App(split_route("/chat"))),
+        ("nak://h/x", LinkKind::Remote("nak://h/x")),
+        ("Nak://h", LinkKind::Remote("Nak://h")),
+        ("nak:chat", LinkKind::Other),
+        ("https://x", LinkKind::Other),
+        ("mailto:a@b", LinkKind::Other),
+        ("about:x", LinkKind::Other),
+    ];
+    for (target, expected) in rows {
+        assert_eq!(parse_link_target(target), expected, "{target}");
     }
 }
 

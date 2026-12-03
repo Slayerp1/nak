@@ -22,9 +22,10 @@ use crate::glyphs::HostFonts;
 use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::HostEnvironment;
 use crate::layout::{
-    ClipRect, FocusedField, FontMetrics, GroupStep, LayoutSolveResult, LayoutSolver, OpenLayer,
-    PressDismissals, SizeMetrics, TextPos, TextSelection, TipTrigger,
+    ClipRect, FocusedField, FontMetrics, GroupStep, InvalidLink, LayoutSolveResult, LayoutSolver,
+    OpenLayer, PressDismissals, SizeMetrics, TextPos, TextSelection, TipTrigger,
 };
+use crate::link::{ResolvedTarget, escape_target, resolve_target};
 use crate::net::{
     KeySource, LoadError, LoadPayload, LoadResult, NetClient, RemoteAddress, WakeProxy,
 };
@@ -41,9 +42,10 @@ use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL, WheelStep};
 use crate::settings::{CloseLastView, SettingsState};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
 use crate::tooltip::TipState;
+use crate::view::history::{HistoryWrite, Navigation, ViewAddress};
 use crate::view::{
-    BarReveal, FrameTimings, Guest, NO_POINTER, RenderDeadlines, RenderJob, View,
-    calculate_elapsed_us,
+    BarReveal, FrameTimings, Guest, GuestAddress, LoadRequest, NO_POINTER, ROOT_ROUTE,
+    RenderDeadlines, RenderJob, View, calculate_elapsed_us,
 };
 use decode_threads::{DecodeReply, DecodeThreads, order_decode_requests};
 use devtools::{
@@ -56,7 +58,7 @@ use guest_input::{
 use nak_abi::element::{
     CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING,
     CURSOR_MOVE, CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED, CURSOR_NWSE_RESIZE, CURSOR_POINTER,
-    CURSOR_ROW_RESIZE, CURSOR_TEXT, DISABLED_ID, ROLE_SLIDER,
+    CURSOR_ROW_RESIZE, CURSOR_TEXT, DISABLED_ID, ROLE_LINK, ROLE_SLIDER,
 };
 use nak_abi::event::{
     POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP,
@@ -71,10 +73,11 @@ use shortcuts::{ShellAction, find_shortcut_action, is_letter_key};
 pub(crate) use tab::MAX_VIEWS;
 use tab::Tab;
 use ui::{
-    ADDRESS_ID_NAME, BAR_RELOAD_ID_NAME, BarTip, BarTips, COPY_KEY, CutTip, DEVTOOLS,
-    DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS, KEY_ID_NAME,
-    KEY_PANEL, MENU, MENU_DEVTOOLS, NEW_TAB, NEW_VIEW, OPEN_LICENSES, OPEN_SETTINGS,
-    RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME,
+    ADDRESS_ID_NAME, BAR_BACK_ID_NAME, BAR_FORWARD_ID_NAME, BAR_RELOAD_ID_NAME, BarTip, BarTips,
+    COPY_KEY, CutTip, DEVTOOLS, DISMISS_LOAD_ID_NAME, DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X,
+    DIVIDER_X2, DIVIDER_Y, DIVIDERS, KEY_ID_NAME, KEY_PANEL, MENU, MENU_DEVTOOLS, NEW_TAB,
+    NEW_VIEW, OPEN_LICENSES, OPEN_SETTINGS, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME,
+    RETRY_LOAD_ID_NAME, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME,
     ZOOM_RESET_ID_NAME, write_active_border, write_autoscroll_ring, write_cells, write_cut_tip,
     write_dividers, write_window_bar,
 };
@@ -220,6 +223,7 @@ impl Shell {
                 has_left_window: false,
                 pointer_buttons: 0,
                 pointer_guest_view: None,
+                pending_link: None,
             },
             modifiers: ModifiersState::default(),
             mode: Mode::Idle,
@@ -418,13 +422,17 @@ impl Shell {
                     continue;
                 };
                 match result.payload {
+                    // @INVARIANT Only a View the load replaced gets an opening frame, so a plain failure and a route change
+                    // of the same instance keep the inspected element and do not send a second environment event
                     LoadPayload::Image(outcome) => {
+                        let is_active = tab_index == self.active;
                         let view = &mut views[view_index];
-                        view.finish_load(outcome, &mut self.pins);
-                        if self.settings.values.fetches_symbols_on_load {
+                        let is_replaced = view.finish_load(outcome, &mut self.pins);
+                        if is_replaced && self.settings.values.fetches_symbols_on_load {
                             view.request_symbol_table(&self.net, &mut self.pins);
                         }
-                        if tab_index == self.active {
+                        if is_replaced && is_active {
+                            self.release_replaced_view(view_index);
                             self.send_view_opening_frame(view_index, window_w, window_h);
                         }
                     }
@@ -930,19 +938,27 @@ impl Shell {
         if is_pressed && button != MouseButton::Left {
             self.clicks = None;
         }
+        if is_pressed {
+            self.input.pending_link = None;
+        }
         let changed = match (button, is_pressed) {
             (MouseButton::Left, true) => {
                 let unit = self.record_click(now);
                 self.press_left_button(unit, now, window_w, window_h);
                 true
             }
-            (MouseButton::Left, false) => self.end_drag() || was_pressed,
+            (MouseButton::Left, false) => {
+                let followed = self.release_link(button, window_w, window_h);
+                self.end_drag() || was_pressed || followed
+            }
             (MouseButton::Middle, true) => {
                 let dismissed = self.dismiss_on_press(self.find_shell_hot_id());
-                let acted =
-                    self.close_tab_under_pointer(window_w, window_h) || self.start_autoscroll();
+                let acted = self.close_tab_under_pointer(window_w, window_h)
+                    || self.press_link(button)
+                    || self.start_autoscroll();
                 acted || dismissed
             }
+            (MouseButton::Middle, false) => self.release_link(button, window_w, window_h),
             (MouseButton::Right, true) => {
                 let dismissed = self.dismiss_on_press(self.find_shell_hot_id());
                 let index = self.find_pointer_view(self.find_shell_hot_id());
@@ -961,6 +977,16 @@ impl Shell {
                     sent || has_dismissed || is_activated
                 });
                 acted || dismissed
+            }
+            (MouseButton::Back | MouseButton::Forward, true) => {
+                let index = self.get_tab().active_view;
+                let navigation = if button == MouseButton::Back {
+                    Navigation::Back
+                } else {
+                    Navigation::Forward
+                };
+                self.navigate(index, navigation, window_w, window_h);
+                true
             }
             _ => false,
         };
@@ -1159,7 +1185,7 @@ impl Shell {
         let mouse_x = i32::from(self.input.mouse_x);
         let mouse_y = i32::from(self.input.mouse_y);
         if (0..body_rect.min_y).contains(&mouse_y) {
-            self.open_tab(View::open_file(path), window_w, window_h);
+            self.open_tab(View::open_file(path, ROOT_ROUTE), window_w, window_h);
             return;
         }
         if is_first_file {
@@ -1181,7 +1207,8 @@ impl Shell {
             };
             index
         };
-        self.load_into_view(index, View::open_file(path), window_w, window_h);
+        let opened = View::open_file(path, ROOT_ROUTE);
+        self.load_into_view(index, opened, HistoryWrite::Push, window_w, window_h);
     }
 }
 
@@ -1204,6 +1231,17 @@ impl Shell {
         {
             self.input.pending_shell_change |= moved;
             return moved;
+        }
+        // @INVARIANT Enter and Ctrl+Enter on a focused link of the Host follow it ahead of the shortcuts, since Ctrl+Enter
+        // reads as one
+        let is_enter = event.logical_key == Key::Named(NamedKey::Enter);
+        if is_enter
+            && !event.repeat
+            && !self.modifiers.alt_key()
+            && self.get_address_edit().is_none()
+            && self.press_focused_link(window_w, window_h)
+        {
+            return true;
         }
         let shortcut_id = self.find_shortcut_id(event, is_shortcut);
         let changes_shell = if event.repeat {
@@ -1232,6 +1270,10 @@ impl Shell {
             match &event.logical_key {
                 Key::Named(NamedKey::Tab) => {
                     return self.move_keyboard_focus(self.modifiers.shift_key());
+                }
+                // A link takes Enter only, so Space scrolls the page and does not reach the guest
+                Key::Named(NamedKey::Space) if self.is_link_focused() => {
+                    return self.apply_scroll_key(&event.logical_key, Instant::now());
                 }
                 // @INVARIANT Enter and Space on a focused control press it ahead of the scroll keys and never reach the
                 // guest as keys
@@ -1836,10 +1878,17 @@ impl Shell {
             && matches!(self.mode, Mode::Idle | Mode::Dragging(_))
             && self.shell_selection.is_none();
         let solver = self.get_view(index).get_solver();
-        if requested_focus != 0
-            && takes_focus
-            && solver.find_focusable_index(requested_focus).is_some()
-        {
+        let requested_index = (requested_focus != 0)
+            .then(|| solver.find_focusable_index(requested_focus))
+            .flatten();
+        // @SECURITY A guest cannot move the focus to a link of the Host and wait for an Enter, so only Tab and a press reach
+        // a link
+        if requested_index.is_some_and(|element| solver.find_link(element).is_some()) {
+            let line = format!(
+                "a focus request names the link {requested_focus:#x}, which only Tab and a press can focus"
+            );
+            self.get_view_mut(index).console_mut().push_host(&line);
+        } else if takes_focus && requested_index.is_some() {
             if solver.find_text_input(requested_focus).is_none() {
                 self.focus_field(index, 0);
                 self.get_view_mut(index).set_keyboard_focus(requested_focus);
@@ -1963,6 +2012,7 @@ impl Shell {
             && self.find_view_capture(index).is_none();
         view.has_unsent_focus_input()
             || needs_capture_exit
+            || view.has_unsent_route_change()
             || view.has_unsent_events()
             || view.has_unsent_watch()
             || view.needs_shown_frame()
@@ -2276,6 +2326,18 @@ impl Shell {
                 } else if let Some(index) = self.find_view_index(ADDRESS_ID_NAME, id) {
                     self.activate_view(index);
                     self.focus_address();
+                } else if let Some(index) = self.find_view_index(BAR_BACK_ID_NAME, id) {
+                    self.activate_view(index);
+                    self.navigate(index, Navigation::Back, window_w, window_h);
+                } else if let Some(index) = self.find_view_index(BAR_FORWARD_ID_NAME, id) {
+                    self.activate_view(index);
+                    self.navigate(index, Navigation::Forward, window_w, window_h);
+                } else if let Some(index) = self.find_view_index(RETRY_LOAD_ID_NAME, id) {
+                    if let Some(request) = self.get_view_mut(index).take_load_request() {
+                        self.start_view_load(index, request, window_w, window_h);
+                    }
+                } else if let Some(index) = self.find_view_index(DISMISS_LOAD_ID_NAME, id) {
+                    self.get_view_mut(index).dismiss_load_banner();
                 } else if let Some(index) = self.find_view_index(BAR_RELOAD_ID_NAME, id) {
                     self.activate_view(index);
                     self.reload_view(index, window_w, window_h);
@@ -2527,9 +2589,12 @@ impl Shell {
     fn reload_view(&mut self, index: usize, window_w: u32, window_h: u32) {
         self.cancel_pointer_buttons();
         self.get_view_mut(index).input.tips.clear();
+        if index == self.get_tab().active_view {
+            self.close_address_edit();
+        }
+        self.get_tab_mut().open_error = None;
         if self.tabs[self.active].views[index].reload(&self.net, &mut self.pins) {
-            self.end_drag();
-            self.wheel_latch = None;
+            self.release_replaced_view(index);
             self.send_view_opening_frame(index, window_w, window_h);
         }
     }
@@ -2573,7 +2638,7 @@ impl Shell {
         };
         if shows_home_first && !self.get_view(index).is_home_page() {
             let home = View::from_page(HostPage::Home);
-            self.load_into_view(index, Ok(home), window_w, window_h);
+            self.load_into_view(index, Ok(home), HistoryWrite::Clear, window_w, window_h);
         } else {
             self.close_tab_at(self.active);
             self.send_pending_opening_frames(window_w, window_h);
@@ -2597,7 +2662,7 @@ impl Shell {
         match opened {
             Ok(view) if in_new_view => {
                 if let Some(index) = self.get_tab_mut().add_view() {
-                    self.load_into_view(index, Ok(view), window_w, window_h);
+                    self.load_into_view(index, Ok(view), HistoryWrite::Clear, window_w, window_h);
                     self.activate_view(index);
                     self.revealed_view = self.find_reveal_zone_view();
                 }
@@ -2714,6 +2779,21 @@ impl Shell {
                 self.apply_pin_failure_action(index, action, window_w, window_h);
                 return;
             }
+            // @INVARIANT A link of the Host takes the press ahead of a drag and a selection and does not give the guest a
+            // `clicked_id`, and a link of the guest keeps its press without a selection beside it
+            if let Some(press) = self.find_link_press(index, MouseButton::Left) {
+                self.focus_field(index, 0);
+                let focus_id = self.find_press_focus(index, press.id);
+                let view = self.get_view_mut(index);
+                view.set_keyboard_focus(focus_id);
+                view.mark_link_focus();
+                view.input.pressed_id = press.id;
+                self.input.pending_link = Some(press);
+                return;
+            }
+            let view = self.get_view(index);
+            let presses_link = (view.find_hot_index(mouse_x, mouse_y))
+                .is_some_and(|hot| view.get_solver().elements()[hot as usize].role == ROLE_LINK);
             let drag_cursor = self
                 .get_view(index)
                 .is_drag_capture_at(mouse_x, mouse_y)
@@ -2741,6 +2821,9 @@ impl Shell {
                     view_index: index,
                     cursor,
                 });
+                return;
+            }
+            if presses_link {
                 return;
             }
             let pressed_unit = (!self.modifiers.shift_key()).then_some(unit);
@@ -3021,35 +3104,293 @@ impl Shell {
         else {
             return;
         };
-        let opened = View::open(&text, &self.net, &mut self.pins);
         let index = self.get_tab().active_view;
-        self.load_into_view(index, opened, window_w, window_h);
+        match ViewAddress::parse(&text) {
+            Ok(address) => self.navigate(index, Navigation::Open(address), window_w, window_h),
+            Err(message) => self.get_tab_mut().open_error = Some(message),
+        }
+    }
+
+    fn navigate(&mut self, index: usize, navigation: Navigation, window_w: u32, window_h: u32) {
+        self.input.pending_shell_change = true;
+        let view = self.get_view(index);
+        let (address, write, keeps_same_app) = match navigation {
+            Navigation::Open(address) if address == view.to_entry().address => {
+                return self.reload_view(index, window_w, window_h);
+            }
+            Navigation::Open(address) => (address, HistoryWrite::Push, false),
+            Navigation::Follow(address) => {
+                return self.follow_link(index, address, window_w, window_h);
+            }
+            Navigation::Back | Navigation::Forward => {
+                let delta = if navigation == Navigation::Back {
+                    -1
+                } else {
+                    1
+                };
+                let Some((step, entry)) = view.find_step(delta) else {
+                    return;
+                };
+                let entry = entry.clone();
+                if view.can_change_route(&entry)
+                    && let ViewAddress::Guest(address) = entry.address
+                {
+                    self.change_view_route(index, address, HistoryWrite::Step(step));
+                    return;
+                }
+                (entry.address, HistoryWrite::Step(step), false)
+            }
+            Navigation::Leave => {
+                let address = (view.history().peek_leave())
+                    .map_or(ViewAddress::Page(HostPage::Home), |entry| {
+                        entry.address.clone()
+                    });
+                (address, HistoryWrite::Leave, false)
+            }
+            Navigation::ReplaceKeyless => {
+                let Some((remote, _)) = view.find_pin_failure() else {
+                    return;
+                };
+                let remote = remote.clone_without_key();
+                (
+                    ViewAddress::Guest(GuestAddress::Remote(remote)),
+                    HistoryWrite::Replace,
+                    false,
+                )
+            }
+        };
+        self.load_address(index, address, write, keeps_same_app, window_w, window_h);
+    }
+
+    fn follow_link(&mut self, index: usize, address: GuestAddress, window_w: u32, window_h: u32) {
+        let Some(guest) = self.get_view(index).find_running_guest() else {
+            let address = ViewAddress::Guest(address);
+            return self.load_address(index, address, HistoryWrite::Push, true, window_w, window_h);
+        };
+        let write = match (guest.address(), &address) {
+            (current, target) if current == target => Some(HistoryWrite::Replace),
+            (GuestAddress::Remote(current), GuestAddress::Remote(target))
+                if current.is_same_document(target) =>
+            {
+                Some(HistoryWrite::Push)
+            }
+            (GuestAddress::File { path, .. }, GuestAddress::File { path: target, .. })
+                if path == target =>
+            {
+                Some(HistoryWrite::Push)
+            }
+            _ => None,
+        };
+        let Some(write) = write else {
+            let address = ViewAddress::Guest(address);
+            return self.load_address(index, address, HistoryWrite::Push, true, window_w, window_h);
+        };
+        self.change_view_route(index, address, write);
+        if write == HistoryWrite::Replace {
+            self.get_view_mut(index).scroll_root_to_start();
+        }
+    }
+
+    fn find_link_press(&self, index: usize, button: MouseButton) -> Option<LinkPress> {
+        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let solver = self.get_view(index).get_solver();
+        let (hot, target) = solver.find_link_at(mouse_x, mouse_y)?;
+        Some(LinkPress {
+            view_index: index,
+            id: solver.elements()[hot].id,
+            target: target.map(str::to_owned),
+            button,
+        })
+    }
+
+    fn press_link(&mut self, button: MouseButton) -> bool {
+        let Some(index) = self.find_pointer_view(self.find_shell_hot_id()) else {
+            return false;
+        };
+        self.solve_view_hit_test(index);
+        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let solver = self.get_view(index).get_solver();
+        let hot_index = solver.find_hot_index(mouse_x, mouse_y);
+        if !solver.find_press_dismissals(hot_index).delivers {
+            return false;
+        }
+        self.input.pending_link = self.find_link_press(index, button);
+        self.input.pending_link.is_some()
+    }
+
+    // @INVARIANT Only the release of the button of the press follows, over the same link with the same target, so a button
+    // held from elsewhere and let go over a link does not open it
+    fn release_link(&mut self, button: MouseButton, window_w: u32, window_h: u32) -> bool {
+        let Some(press) = self
+            .input
+            .pending_link
+            .take_if(|press| press.button == button)
+        else {
+            return false;
+        };
+        let index = press.view_index;
+        if index >= self.get_tab().views.len() {
+            return true;
+        }
+        self.solve_view_hit_test(index);
+        let is_over_press = self.find_link_press(index, button).as_ref() == Some(&press);
+        if is_over_press {
+            let in_background = button == MouseButton::Middle || self.modifiers.control_key();
+            self.follow_link_target(index, press.target, in_background, window_w, window_h);
+        }
+        true
+    }
+
+    // Ctrl+Enter opens the target in a background tab, as Ctrl+click does
+    fn press_focused_link(&mut self, window_w: u32, window_h: u32) -> bool {
+        let index = self.get_tab().active_view;
+        self.solve_view_hit_test(index);
+        let view = self.get_view(index);
+        let solver = view.get_solver();
+        let focus = view.input.keyboard_focus;
+        let Some(target) = (solver.find_focusable_index(focus))
+            .filter(|_| focus != 0)
+            .and_then(|index| solver.find_link(index))
+            .map(|target| target.map(str::to_owned))
+        else {
+            return false;
+        };
+        if focus != view.input.link_focus {
+            let line = "Enter on a link that the page gave the focus to was not followed";
+            self.get_view_mut(index).console_mut().push_host(line);
+            return true;
+        }
+        let in_background = self.modifiers.control_key();
+        self.follow_link_target(index, target, in_background, window_w, window_h);
+        true
+    }
+
+    fn is_link_focused(&self) -> bool {
+        let view = self.get_active_view();
+        let solver = view.get_solver();
+        solver.find_focusable_role(view.input.keyboard_focus) == Some(ROLE_LINK)
+    }
+
+    fn follow_link_target(
+        &mut self,
+        index: usize,
+        target: Result<String, InvalidLink>,
+        in_background: bool,
+        window_w: u32,
+        window_h: u32,
+    ) {
+        self.input.pending_shell_change = true;
+        let guest = self.get_view(index).get_guest();
+        let resolved = match (&target, guest) {
+            (Err(reason), _) => Err(format!("the link was not followed, {reason}")),
+            (Ok(text), Some(guest)) => resolve_target(guest.address(), Some(guest.slug()), text),
+            (Ok(text), None) => Err(format!(
+                "the link target \"{}\" was not followed, since this page does not hold a guest",
+                escape_target(text)
+            )),
+        };
+        match resolved {
+            Ok(ResolvedTarget::Nak(address)) if in_background => self.open_background_tab(address),
+            Ok(ResolvedTarget::Nak(address)) => {
+                self.navigate(index, Navigation::Follow(address), window_w, window_h);
+            }
+            Err(line) => self.get_view_mut(index).console_mut().push_host(&line),
+        }
+    }
+
+    fn open_background_tab(&mut self, address: GuestAddress) {
+        let address = ViewAddress::Guest(address);
+        match View::open_address(&address, &self.net, &mut self.pins) {
+            Ok(view) => {
+                self.tabs
+                    .insert(self.active + 1, Tab::new(self.next_serial, view));
+                self.next_serial += 1;
+                self.sync_visibility();
+            }
+            Err(message) => self.get_tab_mut().open_error = Some(message),
+        }
+    }
+
+    fn change_view_route(&mut self, index: usize, address: GuestAddress, write: HistoryWrite) {
+        self.flush_field_input(index);
+        let net = &self.net;
+        let view = &mut self.tabs[self.active].views[index];
+        view.cancel_pending_load(net);
+        view.dismiss_load_banner();
+        let had_key = match view.get_guest().map(Guest::address) {
+            Some(GuestAddress::Remote(remote)) => remote.key().is_some(),
+            _ => false,
+        };
+        if let GuestAddress::Remote(remote) = &address
+            && remote.key().is_some() != had_key
+        {
+            view.set_key_status(self.pins.read_key_status(remote));
+        }
+        view.change_route(address, write);
+        self.close_address_edit();
+    }
+
+    fn load_address(
+        &mut self,
+        index: usize,
+        address: ViewAddress,
+        write: HistoryWrite,
+        keeps_same_app: bool,
+        window_w: u32,
+        window_h: u32,
+    ) {
+        let opened = match (address, write) {
+            (ViewAddress::Guest(GuestAddress::Remote(remote)), _) => {
+                let request = LoadRequest {
+                    remote,
+                    write,
+                    keeps_same_app,
+                };
+                return self.start_view_load(index, request, window_w, window_h);
+            }
+            (ViewAddress::Guest(GuestAddress::File { path, route }), HistoryWrite::Step(_)) => {
+                Ok(View::open_file_or_failure(&path, &route))
+            }
+            (address, _) => View::open_address(&address, &self.net, &mut self.pins),
+        };
+        self.load_into_view(index, opened, write, window_w, window_h);
+    }
+
+    fn start_view_load(
+        &mut self,
+        index: usize,
+        request: LoadRequest,
+        window_w: u32,
+        window_h: u32,
+    ) {
+        self.close_address_edit();
+        self.get_tab_mut().open_error = None;
+        let view = &mut self.tabs[self.active].views[index];
+        if view.start_load(request, &self.net, &mut self.pins) {
+            self.release_replaced_view(index);
+            self.send_view_opening_frame(index, window_w, window_h);
+        }
     }
 
     fn load_into_view(
         &mut self,
         index: usize,
         opened: Result<View, String>,
+        write: HistoryWrite,
         window_w: u32,
         window_h: u32,
     ) {
-        self.cancel_pointer_buttons();
-        if opened.is_ok() {
-            self.get_tab().views[index].cancel_loads(&self.net);
-        }
-        let tab = self.get_tab_mut();
-        match opened {
-            Ok(mut view) => {
-                view.set_zoom_pct(tab.views[index].zoom_pct());
-                tab.views[index] = view;
-                tab.open_error = None;
-                self.end_drag();
-                self.wheel_latch = None;
-                self.close_address_edit();
-                self.send_view_opening_frame(index, window_w, window_h);
-            }
-            Err(message) => tab.open_error = Some(message),
-        }
+        let view = match opened {
+            Ok(view) => view,
+            Err(message) => return self.get_tab_mut().open_error = Some(message),
+        };
+        self.release_replaced_view(index);
+        self.close_address_edit();
+        let tab = &mut self.tabs[self.active];
+        tab.views[index].cancel_loads(&self.net);
+        tab.views[index].replace(view, write);
+        tab.open_error = None;
+        self.send_view_opening_frame(index, window_w, window_h);
     }
 
     fn apply_pin_failure_action(
@@ -3065,10 +3406,7 @@ impl Shell {
         };
         let (remote, error) = (remote.clone(), error.clone());
         match action {
-            PinFailureAction::Leave => {
-                let home = View::from_page(HostPage::Home);
-                self.load_into_view(index, Ok(home), window_w, window_h);
-            }
+            PinFailureAction::Leave => self.navigate(index, Navigation::Leave, window_w, window_h),
             PinFailureAction::Reload => self.reload_view(index, window_w, window_h),
             PinFailureAction::TrustNewKey => {
                 if let LoadError::PinMismatch {
@@ -3087,9 +3425,7 @@ impl Shell {
                     ..
                 } = error
                 {
-                    let view =
-                        View::open_remote(remote.clone_without_key(), &self.net, &mut self.pins);
-                    self.load_into_view(index, Ok(view), window_w, window_h);
+                    self.navigate(index, Navigation::ReplaceKeyless, window_w, window_h);
                 }
             }
             PinFailureAction::StartNewStore => {
@@ -3281,6 +3617,8 @@ impl Shell {
                 .flatten();
         };
         Some(match action {
+            ShellAction::Back => item_id(BAR_BACK_ID_NAME, active_view),
+            ShellAction::Forward => item_id(BAR_FORWARD_ID_NAME, active_view),
             ShellAction::Reload => item_id(BAR_RELOAD_ID_NAME, active_view),
             ShellAction::DevTools => DEVTOOLS,
             ShellAction::CycleTab { is_backward } => self.pick_cycled_tab_id(is_backward),
@@ -3457,6 +3795,7 @@ impl Shell {
             self.focus_field(index, if is_text_input { id } else { 0 });
             self.solve_view_hit_test(index);
             self.get_view_mut(index).show_keyboard_focus(id);
+            self.get_view_mut(index).mark_link_focus();
             self.track_focus_tooltip(index, id);
         }
         true
@@ -3499,6 +3838,7 @@ impl Shell {
         let Some(layer) = self.get_view(index).get_solver().find_innermost_layer() else {
             return false;
         };
+        let gives_link_focus = self.get_view(index).input.link_anchor_id == layer.anchor_id;
         let had_focus = self.leave_closed_layers(index, &[layer]);
         self.get_view_mut(index)
             .input
@@ -3510,8 +3850,11 @@ impl Shell {
         if had_focus && is_focusable {
             self.focus_field(index, if is_field { layer.anchor_id } else { 0 });
             self.solve_view_hit_test(index);
-            self.get_view_mut(index)
-                .show_keyboard_focus(layer.anchor_id);
+            let view = self.get_view_mut(index);
+            view.show_keyboard_focus(layer.anchor_id);
+            if gives_link_focus {
+                view.mark_link_focus();
+            }
         }
         true
     }
@@ -3691,7 +4034,9 @@ impl Shell {
                 matches!(key, NamedKey::ArrowLeft | NamedKey::ArrowUp),
             )
         {
-            self.get_view_mut(index).input.keyboard_focus = next_id;
+            let view = self.get_view_mut(index);
+            view.input.keyboard_focus = next_id;
+            view.input.link_focus = 0;
             if next_id != focused_id || !is_toggled {
                 self.press_keyboard_focus(window_w, window_h);
             }
@@ -4392,7 +4737,28 @@ impl Shell {
         }
     }
 
+    // Ends the held button, the link press, the drag, the capture and the wheel latch of the View `index` of the active
+    // tab and the address edit of the active View once a load replaced that View, without an event to the new guest
+    fn release_replaced_view(&mut self, index: usize) {
+        if self.input.pointer_guest_view == Some(index) {
+            self.input.pointer_guest_view = None;
+            self.input.pointer_buttons = 0;
+        }
+        if (self.input.pending_link.as_ref()).is_some_and(|press| press.view_index == index) {
+            self.input.pending_link = None;
+        }
+        if self.find_view_capture(index).is_some() {
+            self.release_capture();
+        }
+        self.end_drag();
+        self.wheel_latch = None;
+        if index == self.get_tab().active_view {
+            self.close_address_edit();
+        }
+    }
+
     fn cancel_pointer_buttons(&mut self) {
+        self.input.pending_link = None;
         if let Some(index) = self.input.pointer_guest_view.take() {
             self.input.pointer_buttons = 0;
             self.send_pointer_event(index, POINTER_ACTION_CANCEL, 0, [0, 0]);
@@ -4663,6 +5029,16 @@ struct WindowInput {
     pointer_buttons      : u8,
     /// The guest View that saw the buttons of `pointer_buttons` go down.
     pointer_guest_view   : Option<usize>,
+    /// The press of a link of the Host, which its release over the same link with the same button follows.
+    pending_link         : Option<LinkPress>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LinkPress {
+    view_index: usize,
+    id: u64,
+    target: Result<String, InvalidLink>,
+    button: MouseButton,
 }
 
 struct HeldJob {

@@ -29,23 +29,25 @@ use nak_abi::element::{
 use nak_abi::frame::FRAME_OUTPUT_ARENA_OVERFLOW;
 use nak_ui::{Style, TextSource, Tone, Ui, Variant, id, with_alpha};
 
-pub(super) const DEVTOOLS_TABS: [DevToolsTab; 4] = [
+pub(super) const DEVTOOLS_TABS: [DevToolsTab; 5] = [
     DevToolsTab::Performance,
     DevToolsTab::Elements,
     DevToolsTab::Memory,
     DevToolsTab::Network,
+    DevToolsTab::Console,
 ];
 pub(super) const PRESENT_MODE: u64 = id("present_mode");
 pub(super) const ENGINE: u64 = id("engine");
 const DEVTOOLS_ALPHA: u8 = 0xE0;
-const DEVTOOLS_MIN_WIDTH: u16 = 404;
-const DEVTOOLS_MAX_WIDTH: u16 = 440;
+const DEVTOOLS_MIN_WIDTH: u16 = 500;
+const DEVTOOLS_MAX_WIDTH: u16 = 536;
 const DEVTOOLS_HEIGHT: u16 = 523;
 const DEVTOOLS_PADDING: u16 = 8;
 const DEVTOOLS_GAP: u16 = 6;
 const DEVTOOLS_ROW_GAP: u16 = 2;
 const DEVTOOLS_FONT_SIZE: u16 = 14;
 const DEVTOOLS_KEY_WIDTH: u16 = 104;
+const CONSOLE_SHOWN_LINES: usize = 18;
 const PRESENT_BUTTON_HEIGHT: u16 = 24;
 const PRESENT_BUTTON_PADDING: u16 = 8;
 const GAUGE_HEIGHT: u16 = 8;
@@ -118,6 +120,7 @@ const PERFORMANCE_TAB: u64 = id("performance_tab");
 const ELEMENTS_TAB: u64 = id("elements_tab");
 const MEMORY_TAB: u64 = id("memory_tab");
 const NETWORK_TAB: u64 = id("network_tab");
+const CONSOLE_TAB: u64 = id("console_tab");
 // The panel id gives the shell hit test a nonzero id over the DevTools box, which keeps hover and clicks away from the View underneath, and no code compares it
 const DEVTOOLS_PANEL: u64 = id("devtools_panel");
 
@@ -172,6 +175,7 @@ pub(super) enum DevToolsTab {
     Elements,
     Memory,
     Network,
+    Console,
 }
 
 impl DevToolsTab {
@@ -181,6 +185,7 @@ impl DevToolsTab {
             Self::Elements => ELEMENTS_TAB,
             Self::Memory => MEMORY_TAB,
             Self::Network => NETWORK_TAB,
+            Self::Console => CONSOLE_TAB,
         }
     }
 
@@ -190,6 +195,7 @@ impl DevToolsTab {
             Self::Elements => "Elements",
             Self::Memory => "Memory",
             Self::Network => "Network",
+            Self::Console => "Console",
         }
     }
 }
@@ -331,6 +337,7 @@ pub(super) fn write_devtools(
                 }
                 DevToolsTab::Memory => write_memory_rows(ui, tab.get_active_view()),
                 DevToolsTab::Network => write_network_rows(ui, tab.get_active_view()),
+                DevToolsTab::Console => write_console_rows(ui, tab.get_active_view()),
             },
         );
     });
@@ -680,6 +687,35 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     write_us_row(ui, "verify", guest.get_verify_us());
 }
 
+// The panel does not scroll, so it shows the newest lines that fit, each cut to one line, under the count of the older
+// ones. The count of a repeated line sits in the key column, so a line that comes in every frame keeps its place
+fn write_console_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
+    let lines = view.console().lines();
+    if lines.is_empty() {
+        write_row(ui, "", "The Host has not written a line for this View");
+        return;
+    }
+    let older = lines.len().saturating_sub(CONSOLE_SHOWN_LINES);
+    if older > 0 {
+        write_row(ui, "", format_args!("{older} older lines"));
+    }
+    for line in lines.iter().skip(older) {
+        let count = if line.count > 1 {
+            format!("{}x", line.count)
+        } else {
+            String::new()
+        };
+        write_row_with(ui, Style::new(), &count, |ui| {
+            let text = Style::new()
+                .expand_w()
+                .tooltip_when_cut()
+                .font_size(DEVTOOLS_FONT_SIZE)
+                .text_color(ui.theme.text);
+            ui.text(text, line.text.as_str());
+        });
+    }
+}
+
 fn write_unloaded_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, page_source: &str) {
     let Some(status) = view.format_load_status() else {
         write_row(ui, "source", page_source);
@@ -808,6 +844,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::console::CONSOLE_LINES;
     use crate::glyphs::HostFonts;
     use crate::layout::NodeRect;
     use crate::net::test_support::build_idle_client;
@@ -848,7 +885,7 @@ mod tests {
             timings: slowest,
         };
         let guests = [
-            (GuestAddress::File(PathBuf::from("guests/hello.nak")), None),
+            (GuestAddress::file(PathBuf::from("guests/hello.nak")), None),
             (
                 remote(&format!("nak://127.0.0.1:65535/hello?nak-key={key}")),
                 Some(slowest.clone()),
@@ -877,7 +914,7 @@ mod tests {
             let image = counted_loop_image(1);
             let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
             let key_status = match &address {
-                GuestAddress::File(_) => KeyStatus::File,
+                GuestAddress::File { .. } => KeyStatus::File,
                 GuestAddress::Remote(_) => KeyStatus::Unsaved,
             };
             let guest = View::new(
@@ -898,7 +935,7 @@ mod tests {
         let longest_ranges = [[u16::MAX - 1, u16::MAX]; 2];
         let image = build_ranged_frame_image(&[root], longest_ranges);
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-        let address = GuestAddress::File(PathBuf::from("ranged.nak"));
+        let address = GuestAddress::file(PathBuf::from("ranged.nak"));
         let mut ranged = View::new(address, image, instance, None, 12.3, None, KeyStatus::File);
         let at_the_ranges = FrameContext {
             viewport_w: u16::MAX - 1,
@@ -1025,7 +1062,7 @@ mod tests {
         let rest = ScrollStates::default();
         let image = counted_loop_image(1);
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-        let address = GuestAddress::File(PathBuf::from("guests/hello.nak"));
+        let address = GuestAddress::file(PathBuf::from("guests/hello.nak"));
         let tab = Tab::new(
             0,
             View::new(address, image, instance, None, 12.3, None, KeyStatus::File),
@@ -1121,7 +1158,7 @@ mod tests {
         };
         let image = build_static_frame_image(&[root, card], "");
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-        let address = GuestAddress::File(PathBuf::from("card.nak"));
+        let address = GuestAddress::file(PathBuf::from("card.nak"));
         let mut tab = Tab::new(
             0,
             View::new(address, image, instance, None, 0.0, None, KeyStatus::File),
@@ -1209,7 +1246,12 @@ mod tests {
         );
     }
 
-    fn assert_tabs_fit(guest: View) {
+    fn assert_tabs_fit(mut guest: View) {
+        let long_line = |index: usize| format!("line {index} {}", "of the Console ".repeat(20));
+        for index in 0..=CONSOLE_LINES {
+            guest.console_mut().push_host(&long_line(index));
+        }
+        guest.console_mut().push_host(&long_line(CONSOLE_LINES));
         let rest = ScrollStates::default();
         let mut tab = Tab::new(0, guest);
         tab.add_view();

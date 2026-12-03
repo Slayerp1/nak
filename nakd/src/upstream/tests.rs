@@ -131,7 +131,7 @@ fn a_prefix_matches_its_path_and_the_paths_under_it_byte_for_byte() {
 #[test]
 fn an_upstream_needs_an_app_of_the_catalog_and_is_the_one_dynamic_backend_of_its_app() {
     let dir = TempDir::create("upstream-apps");
-    dir.write("hello.nak", &build_image(&PUBLISHER_KEY, None));
+    dir.write("hello.nak", &build_image(&PUBLISHER_KEY, Some("hello")));
     let publisher = derive_pubkey(&PUBLISHER_KEY);
     let bare = Catalog::load_folder(dir.path(), &publisher, &mut Vec::new()).unwrap();
     let parse = |catalog: &Catalog, texts: &[&str]| {

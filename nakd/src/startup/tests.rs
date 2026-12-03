@@ -619,7 +619,7 @@ impl Fixture {
     fn new(label: &str) -> Self {
         let site = TempDir::create(&format!("{label}-site"));
         site.write("index.nak", &build_image(&PUBLISHER_KEY, None));
-        site.write("hello.nak", &build_image(&PUBLISHER_KEY, None));
+        site.write("hello.nak", &build_image(&PUBLISHER_KEY, Some("hello")));
         let keys = TempDir::create(&format!("{label}-keys"));
         keys.write("publisher.key", &PUBLISHER_KEY);
         keys.write("server.key", &SERVER_KEY);

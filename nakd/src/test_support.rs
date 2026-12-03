@@ -73,11 +73,13 @@ pub(crate) fn build_test_sizing_for(limits: &ServerLimits, io_workers: usize) ->
 }
 
 pub(crate) fn build_image(key: &[u8; 32], title: Option<&str>) -> Vec<u8> {
-    build_image_of_code(key, title, &NOP)
+    let app_id = create_app_id(title.unwrap_or_default());
+    build_image_of_code(key, app_id, title, &NOP)
 }
 
 pub(crate) fn build_large_image(key: &[u8; 32], code_len: usize) -> Vec<u8> {
-    build_image_of_code(key, None, &NOP.repeat(code_len / NOP.len()))
+    let code = NOP.repeat(code_len / NOP.len());
+    build_image_of_code(key, create_app_id("large"), None, &code)
 }
 
 pub(crate) fn build_symbols(image: &[u8]) -> Vec<u8> {
@@ -127,11 +129,24 @@ pub(crate) fn mark_early(mut request: Vec<u8>) -> Vec<u8> {
     request
 }
 
-fn build_image_of_code(key: &[u8; 32], title: Option<&str>, code: &[u8]) -> Vec<u8> {
+fn create_app_id(name: &str) -> [u8; 16] {
+    let mut app_id = [0; 16];
+    let len = name.len().min(app_id.len());
+    app_id[..len].copy_from_slice(&name.as_bytes()[..len]);
+    app_id
+}
+
+fn build_image_of_code(
+    key: &[u8; 32],
+    app_id: [u8; 16],
+    title: Option<&str>,
+    code: &[u8],
+) -> Vec<u8> {
     let signing_key = SigningKey::from_bytes(key);
     let mut header = NakHeader {
         magic: NAK_MAGIC,
         abi_version: ABI_VERSION,
+        app_id,
         code_size: code.len() as u32,
         stack_size: OS_PAGE_SIZE,
         frame_arena_size: MIN_FRAME_ARENA_SIZE,

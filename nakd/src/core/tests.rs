@@ -1095,7 +1095,7 @@ impl Harness {
         let index = build_image(&PUBLISHER_KEY, None);
         dir.write("index.nak", &index);
         dir.write("index.sym", &build_symbols(&index));
-        dir.write("hello.nak", &build_image(&PUBLISHER_KEY, None));
+        dir.write("hello.nak", &build_image(&PUBLISHER_KEY, Some("hello")));
         dir.write(
             "large.nak",
             &build_large_image(&PUBLISHER_KEY, LARGE_IMAGE_CODE_LEN),

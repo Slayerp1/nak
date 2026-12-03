@@ -491,7 +491,7 @@ fn the_startup_refuses_a_router_that_the_folder_or_its_shape_cannot_serve() {
     bare.write("hello.nak", &build_image(&PUBLISHER_KEY, None));
     let full = TempDir::create("router-full");
     full.write("index.nak", &build_image(&PUBLISHER_KEY, None));
-    full.write("hello.nak", &build_image(&PUBLISHER_KEY, None));
+    full.write("hello.nak", &build_image(&PUBLISHER_KEY, Some("hello")));
     let single = TempDir::create("router-single");
     let file = single.write("site.nak", &build_image(&PUBLISHER_KEY, None));
     let prepare = |target: &Path| {

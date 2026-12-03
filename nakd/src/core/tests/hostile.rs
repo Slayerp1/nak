@@ -997,9 +997,15 @@ fn static_dir_four_layer_path_and_key_hardening_rejects_traversal_devices_symlin
     let index = build_image(&PUBLISHER_KEY, None);
     dir.write("index.nak", &index);
     dir.write("index.sym", &build_symbols(&index));
-    dir.write("hello.nak", &build_image(&PUBLISHER_KEY, None));
-    dir.write("escaped_slug.nak", &build_image(&PUBLISHER_KEY, None));
-    dir.write("dot_slug.nak", &build_image(&PUBLISHER_KEY, None));
+    dir.write("hello.nak", &build_image(&PUBLISHER_KEY, Some("hello")));
+    dir.write(
+        "escaped_slug.nak",
+        &build_image(&PUBLISHER_KEY, Some("escaped_slug")),
+    );
+    dir.write(
+        "dot_slug.nak",
+        &build_image(&PUBLISHER_KEY, Some("dot_slug")),
+    );
 
     dir.write("public.txt", b"public-ok");
     std::fs::create_dir_all(dir.path().join("dir")).unwrap();

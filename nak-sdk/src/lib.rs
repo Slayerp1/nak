@@ -946,7 +946,12 @@ macro_rules! nak_main {
             #[used]
             #[unsafe(link_section = ".nak_manifest")]
             static NAK_MANIFEST: $crate::NakManifestSection =
-                $crate::NakManifestSection::new($crate::calculate_app_id(env!("CARGO_PKG_NAME")))
+                $crate::NakManifestSection::new($crate::calculate_app_id(
+                    match option_env!("CARGO_BIN_NAME") {
+                        Some(name) => name,
+                        None => env!("CARGO_PKG_NAME"),
+                    },
+                ))
                     $(.$field($value))*;
         };
     };

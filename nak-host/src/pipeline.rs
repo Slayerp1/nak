@@ -2285,20 +2285,32 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     build_guests();
     let hang = nak_pack::pack(&read_guest_elf("hang"), &TEST_KEY).expect("pack the hang ELF");
     let hello = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack the hello ELF");
-    let named = hang.format_symbols();
-    let tables = [
-        ("named", named.clone()),
+    let build_hang = |app_id: u8| {
+        let mut image = hang.image.clone();
+        image[offset_of!(NakHeader, app_id)] = app_id;
+        resign(&mut image);
+        nak_pack::Packed {
+            image,
+            symbols: hang.symbols.clone(),
+        }
+    };
+    let (named, flipped, foreign) = (build_hang(1), build_hang(2), build_hang(3));
+    let images = [
+        ("named", &named, named.format_symbols()),
         (
             "flipped",
-            named.replacen("nak_render", "nak_\u{7}render", 1),
+            &flipped,
+            flipped
+                .format_symbols()
+                .replacen("nak_render", "nak_\u{7}render", 1),
         ),
-        ("foreign", hello.format_symbols()),
+        ("foreign", &foreign, hello.format_symbols()),
     ];
     let dir = env::temp_dir().join(format!("nak-pipeline-symbols-{}", process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create the served directory");
-    for (stem, table) in &tables {
-        fs::write(dir.join(format!("{stem}.nak")), &hang.image).expect("write the image");
+    for (stem, packed, table) in &images {
+        fs::write(dir.join(format!("{stem}.nak")), &packed.image).expect("write the image");
         fs::write(dir.join(format!("{stem}.sym")), table).expect("write the symbol table");
     }
     let server = LocalServer::start(&dir, &TEST_KEY);
@@ -4229,6 +4241,18 @@ fn plain_rust_helpers_cost_at_most_five_percent_over_the_same_cards_written_inli
         helpers.0,
         inline.0
     );
+}
+
+// Catches a `nak_main!` that hashes the name of the package, which gives every binary of one crate one app_id and so
+// one version floor in the pin store of a client
+#[test]
+fn the_two_binaries_of_one_guest_crate_carry_two_app_ids() {
+    build_guests();
+    let [inline, helpers] = ["plain_rust_inline", "plain_rust_helpers"].map(|name| {
+        let packed = nak_pack::pack(&read_guest_elf(name), &TEST_KEY).expect("pack the guest ELF");
+        bytemuck::pod_read_unaligned::<NakHeader>(&packed.image[..HEADER_BYTES]).app_id
+    });
+    assert_ne!(inline, helpers);
 }
 
 // Catches a packed word of `write_element` that moves the radius, the border width or the shadow of an element

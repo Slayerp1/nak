@@ -1,7 +1,9 @@
 //! Preloaded `.nak` app catalog and serialized `LIST_APPS` payload for a served folder or single `.nak` file.
-//! Folder scans skip invalid `.nak` files with a notice, whereas serving a single invalid `.nak` file fails startup.
+//! Folder scans skip invalid `.nak` files with a notice, and two apps of one `app_id` or a single invalid `.nak` file
+//! fail startup.
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
@@ -134,6 +136,22 @@ impl Catalog {
                 "{} is signed by a different publisher key than the server delegation",
                 other.file_name
             ));
+        }
+        let mut apps_by_id = HashMap::with_capacity(loaded.len());
+        for app in &loaded {
+            if let Some(first) = apps_by_id.insert(app.header.app_id, app) {
+                return Err(if first.payload_hash == app.payload_hash {
+                    format!(
+                        "{} is a copy of {}, so serve the app under one name",
+                        app.file_name, first.file_name
+                    )
+                } else {
+                    format!(
+                        "{} and {} carry the same app_id, so give one of them another package or binary name",
+                        first.file_name, app.file_name
+                    )
+                });
+            }
         }
         loaded.sort_by(|a, b| a.app.slug.cmp(&b.app.slug));
         let mut body = Vec::new();

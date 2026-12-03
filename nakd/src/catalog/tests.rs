@@ -7,7 +7,7 @@ use nak_abi::wire::parse_catalog;
 use nak_pack::derive_pubkey;
 
 use super::*;
-use crate::test_support::{PUBLISHER_KEY, TempDir, build_image, build_symbols};
+use crate::test_support::{PUBLISHER_KEY, TempDir, build_image, build_large_image, build_symbols};
 
 #[test]
 fn the_catalog_of_a_folder_lists_the_root_app_first_and_the_slugs_in_order() {
@@ -72,7 +72,7 @@ fn a_path_opens_the_app_of_its_first_segment_then_the_root_app() {
     let with_root = TempDir::create("route-root");
     let without_root = TempDir::create("route-bare");
     for dir in [&with_root, &without_root] {
-        dir.write("hello.nak", &build_image(&PUBLISHER_KEY, None));
+        dir.write("hello.nak", &build_image(&PUBLISHER_KEY, Some("hello")));
     }
     with_root.write("index.nak", &build_image(&PUBLISHER_KEY, None));
     let publisher = derive_pubkey(&PUBLISHER_KEY);
@@ -105,7 +105,7 @@ fn a_symbol_table_of_another_build_stays_out_of_the_catalog() {
     let image = build_image(&PUBLISHER_KEY, None);
     dir.write("index.nak", &image);
     dir.write("index.sym", &build_symbols(&image));
-    dir.write("stale.nak", &image);
+    dir.write("stale.nak", &build_image(&PUBLISHER_KEY, Some("stale")));
     dir.write(
         "stale.sym",
         &build_symbols(&build_image(&PUBLISHER_KEY, Some("Other"))),
@@ -124,6 +124,31 @@ fn a_symbol_table_of_another_build_stays_out_of_the_catalog() {
             .any(|notice| notice.starts_with("Skipped stale.sym")),
         "{notices:?}"
     );
+}
+
+#[test]
+fn two_apps_of_one_app_id_stop_the_load_of_their_folder_and_the_error_names_both_files() {
+    let app = build_image(&PUBLISHER_KEY, Some("large"));
+    let other_app_of_its_id = build_large_image(&PUBLISHER_KEY, 64);
+    for (second, expected) in [
+        (
+            &app,
+            "second.nak is a copy of first.nak, so serve the app under one name",
+        ),
+        (
+            &other_app_of_its_id,
+            "first.nak and second.nak carry the same app_id, so give one of them another package or binary name",
+        ),
+    ] {
+        let dir = TempDir::create("same-app-id");
+        dir.write("first.nak", &app);
+        dir.write("second.nak", second);
+        let error =
+            Catalog::load_folder(dir.path(), &derive_pubkey(&PUBLISHER_KEY), &mut Vec::new())
+                .err()
+                .unwrap();
+        assert_eq!(error, expected);
+    }
 }
 
 #[test]

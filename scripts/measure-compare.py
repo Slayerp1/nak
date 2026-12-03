@@ -7,9 +7,10 @@ or `rustc` of another session runs. While the file of `NAK_BUILD_FILE`, which a 
 file of another measurement exists, looks again every 30 seconds before it creates its own. Checks out `<base>` in a temporary git worktree with its own target folder and
 builds both trees with identical code alignment. Runs matching rows five times per build in alternating order,
 flipping which build runs first on each round, and prints each row's five medians and range. A working tree row
-counts as slower or faster when the median of its five runs falls outside the base range. Removes the temporary
-worktree and target folder before exiting, including after a failed build (a forced kill can leave them under the
-system temp directory), and removes the hold file when it created it.
+counts as slower or faster when the median of its five runs falls outside the base range, and the last lines name
+each row above the range. Stops at the first run when a row prints that it is skipped because a variable such as
+`NAK_DOOM_IMAGE` is not set. Removes the temporary worktree and target folder before exiting, including after a failed
+build (a forced kill can leave them under the system temp directory), and removes the hold file when it created it.
 """
 
 import csv
@@ -26,6 +27,7 @@ from pathlib import Path
 
 RUNS = 5
 ROW_LINE = re.compile(r"^(?:test \S+ \.\.\. )?(?P<name>.+): (?P<best>[0-9.]+) ms best, (?P<median>[0-9.]+) ms median, ")
+SKIPPED_LINE = re.compile(r"^(?P<variable>[A-Z][A-Z0-9_]*) is not set, so .+ is skipped$")
 ROOT = Path(__file__).resolve().parent.parent
 ALIGNED_RUSTFLAGS = "-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=5"
 HOLD_VARIABLE = "NAK_HOLD_FILE"
@@ -180,6 +182,9 @@ def run_rows(binaries, row_filter, env):
             sys.stderr.write(done.stdout + done.stderr)
             sys.exit(f"the rows of {binary} failed")
         for line in done.stdout.splitlines():
+            skipped = SKIPPED_LINE.match(line)
+            if skipped:
+                sys.exit(f"{line}, set {skipped['variable']} and compare again")
             match = ROW_LINE.match(line)
             if match:
                 rows[match["name"]] = float(match["median"])
@@ -188,6 +193,7 @@ def run_rows(binaries, row_filter, env):
 
 def print_table(commit, medians):
     print(f"\nmedians in ms, base {commit} and the working tree, {RUNS} runs each")
+    above = []
     for name, base in medians["base"].items():
         work = medians["work"].get(name, [])
         low, high = min(base), max(base)
@@ -196,6 +202,7 @@ def print_table(commit, medians):
             verdict = "absent in the working tree"
         elif middle > high:
             verdict = f"median {middle:.3f}, above the range of the base by {format_percent(middle - high, high)}"
+            above.append(f"{name}, {format_percent(middle - high, high)}")
         elif middle < low:
             verdict = f"median {middle:.3f}, below the range of the base by {format_percent(low - middle, low)}"
         else:
@@ -208,6 +215,9 @@ def print_table(commit, medians):
     for name, work in medians["work"].items():
         if name not in medians["base"]:
             print(f"\n{name}\n  work  {format_values(work)}\n  absent in the base")
+    print(f"\n{len(above)} of {len(medians['base'])} rows above the range of the base")
+    for row in above:
+        print(f"  {row}")
 
 
 def format_values(values):

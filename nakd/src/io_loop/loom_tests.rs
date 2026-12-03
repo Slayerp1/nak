@@ -11,6 +11,7 @@ const SENDERS: u32 = 2;
 
 #[derive(Copy, Clone)]
 enum ModelJob {
+    Quick,
     WaitsForNext,
     ReleasesPrevious,
 }
@@ -61,6 +62,9 @@ fn a_loop_with_a_wait_flag_takes_every_completion_of_two_senders_and_does_not_sl
 
 /// Job A blocks until job B has run, so a submit of B that leaves B without a free worker ends the model in a
 /// deadlock. The drop of the pool at the end joins its workers whether they spin, park or leave a job.
+///
+/// A dense pool turns dense once both workers park, so two workers swap `has_spinner` together only after the last
+/// submit. loom 0.7 lets a later load read the older of such a pair (tokio-rs/loom#254), which Rust rules out.
 fn run_job_that_waits_for_the_next(is_dense: bool) -> usize {
     check_model(move || {
         let gate = Notify::new();
@@ -68,6 +72,7 @@ fn run_job_that_waits_for_the_next(is_dense: bool) -> usize {
             "model",
             POOL_WORKERS,
             move |job: ModelJob, _: &CompletionSender| match job {
+                ModelJob::Quick => None,
                 ModelJob::WaitsForNext => {
                     gate.wait();
                     Some(build_ready_completion(0))
@@ -79,20 +84,24 @@ fn run_job_that_waits_for_the_next(is_dense: bool) -> usize {
             },
         )
         .unwrap();
-        if is_dense {
-            pool.state.queue.lock().unwrap().submit_gap = Duration::ZERO;
-            pool.state.is_dense.store(true, Ordering::Relaxed);
-        }
         let (tx, rx) = channel();
         let reply = CompletionSender::new(tx, Arc::new(Waker::default()));
-        pool.submit(PoolJob {
-            job: ModelJob::WaitsForNext,
-            reply: reply.clone(),
-        });
-        pool.submit(PoolJob {
-            job: ModelJob::ReleasesPrevious,
-            reply,
-        });
+        let submit = |job| {
+            pool.submit(PoolJob {
+                job,
+                reply: reply.clone(),
+            });
+        };
+        if is_dense {
+            while pool.state.queue.lock().unwrap().parked < POOL_WORKERS {
+                loom::thread::yield_now();
+            }
+            pool.state.queue.lock().unwrap().submit_gap = Duration::ZERO;
+            pool.state.is_dense.store(true, Ordering::Relaxed);
+            submit(ModelJob::Quick);
+        }
+        submit(ModelJob::WaitsForNext);
+        submit(ModelJob::ReleasesPrevious);
         rx.recv().unwrap();
         pool.shut_down();
     })

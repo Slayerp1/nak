@@ -43,6 +43,9 @@ mio = { version = "1.2.5", default-features = false, features = ["os-poll", "net
 quinn-udp = { version = "0.6.3", default-features = false }
 socket2 = { version = "0.6.5", features = ["all"] }
 
+# Model checking of thread handoffs
+loom = "0.7.3"
+
 # Rendering and windowing
 ash = "0.38"
 winit = "0.30"
@@ -62,7 +65,7 @@ libc = { version = "0.2", default-features = false }
 x11rb = { version = "0.13", default-features = false }
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(loom)"] }
 
 [workspace.lints.clippy]
 large_enum_variant = "allow"

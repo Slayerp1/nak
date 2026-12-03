@@ -12,12 +12,10 @@ use std::io::{self, ErrorKind, Write};
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use mio::Waker;
 use quinn_proto::{
     Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, EcnCodepoint, Endpoint,
     EndpointConfig, Event, FinishError, ReadError, StreamEvent, StreamId, Transmit, VarInt,
@@ -45,6 +43,7 @@ use crate::router::{Router, RouterJob};
 use crate::startup::{ServerSizing, Site};
 use crate::static_files::{DiskRequest, StaticDir, StaticReader};
 use crate::stream::StreamFeed;
+use crate::sync::{AtomicBool, Receiver, Sender, TryRecvError, Waker};
 use crate::upstream::{BodyStep, PAST_BODY_TEXT, UpstreamAddress, Upstreams};
 
 use exchange::{
@@ -219,6 +218,43 @@ impl CompletionSender {
             waker,
             is_waiting: None,
         }
+    }
+}
+
+pub(crate) struct CompletionReceiver {
+    rx: Receiver<Completion>,
+    is_waiting: Arc<AtomicBool>,
+}
+
+impl CompletionReceiver {
+    pub(crate) fn new(rx: Receiver<Completion>, is_waiting: Arc<AtomicBool>) -> Self {
+        Self { rx, is_waiting }
+    }
+
+    /// Raises the wait flag and then hands `handle` what came before it went up, since those sends found the flag down
+    /// and did not write a wake. Returns `true` when a completion came, with the flag down, so the next poll does not
+    /// wait.
+    pub(crate) fn take_before_wait(&self, mut handle: impl FnMut(Completion)) -> bool {
+        self.is_waiting.swap(true, Ordering::SeqCst);
+        let mut has_completed = false;
+        while let Ok(completion) = self.rx.try_recv() {
+            handle(completion);
+            has_completed = true;
+        }
+        if has_completed {
+            self.is_waiting.swap(false, Ordering::SeqCst);
+        }
+        has_completed
+    }
+
+    pub(crate) fn end_wait(&self) {
+        // @INVARIANT Every write of the wait flag is a swap, so each one reads the write before it and a send that
+        // found the flag down is ordered before the next `try_recv` whatever orderings the channel uses inside
+        self.is_waiting.swap(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn try_recv(&self) -> Result<Completion, TryRecvError> {
+        self.rx.try_recv()
     }
 }
 
@@ -3342,5 +3378,5 @@ fn update_timer<K: Copy + Ord>(
     *armed = next;
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;

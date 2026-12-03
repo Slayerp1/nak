@@ -9,17 +9,15 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use mio::event::Source;
 #[cfg(unix)]
 use mio::net::UnixStream;
 use mio::net::{TcpListener, TcpStream, UdpSocket};
-use mio::{Events, Interest, Poll, Registry, Token, Waker};
+use mio::{Events, Interest, Poll, Registry, Token};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use nak_transport::{
@@ -28,14 +26,16 @@ use nak_transport::{
 };
 
 use crate::core::{
-    Completion, CompletionSender, Job, ServerConfigs, ServerCore, TcpId, TcpState, UpstreamId,
-    UpstreamReady, UpstreamState,
+    Completion, CompletionReceiver, CompletionSender, Job, ServerConfigs, ServerCore, TcpId,
+    TcpState, UpstreamId, UpstreamReady, UpstreamState,
 };
 use crate::limits::SharedLimits;
 use crate::os::{raise_open_file_limit, set_allocator_thresholds};
 use crate::router::{Router, RouterJob, install_panic_hook};
 use crate::startup::{ServerSizing, Site};
 use crate::static_files::{DiskRequest, StaticDir};
+use crate::sync::thread::{self, JoinHandle};
+use crate::sync::{AtomicBool, AtomicUsize, Condvar, Mutex, PoolInstant, Waker, channel};
 use crate::upstream::{PAST_BODY_TEXT, UpstreamAddress};
 
 const WAKER: Token = Token(0);
@@ -248,7 +248,7 @@ struct PoolQueue<J> {
     jobs        : VecDeque<PoolJob<J>>,
     stop        : bool,
     parked      : usize,
-    last_submit : Option<Instant>,
+    last_submit : Option<PoolInstant>,
     submit_gap  : Duration,
 }
 
@@ -325,7 +325,7 @@ impl<J> WorkerPool<J> {
             if guard.stop {
                 return;
             }
-            let now = Instant::now();
+            let now = PoolInstant::now();
             if let Some(last) = guard.last_submit {
                 guard.submit_gap = calculate_average(guard.submit_gap, now - last);
                 state.is_dense.store(
@@ -383,7 +383,7 @@ impl<J> PoolState<J> {
         if !self.is_dense.load(Ordering::Relaxed) || self.has_spinner.swap(true, Ordering::SeqCst) {
             return None;
         }
-        let deadline = Instant::now() + POOL_SPIN;
+        let deadline = PoolInstant::now() + POOL_SPIN;
         loop {
             if self.queued.load(Ordering::SeqCst) > 0
                 && let Ok(mut guard) = self.queue.try_lock()
@@ -393,7 +393,7 @@ impl<J> PoolState<J> {
                 self.has_spinner.store(false, Ordering::SeqCst);
                 return Some(job);
             }
-            if Instant::now() >= deadline {
+            if PoolInstant::now() >= deadline {
                 break;
             }
             std::hint::spin_loop();
@@ -710,8 +710,7 @@ struct IoLoop {
     disk_pool           : Arc<WorkerPool<DiskRequest>>,
     router_pool         : Arc<WorkerPool<RouterJob>>,
     completions         : CompletionSender,
-    is_waiting          : Arc<AtomicBool>,
-    completion_rx       : Receiver<Completion>,
+    completion_rx       : CompletionReceiver,
     udp                 : Vec<UdpPort>,
     udp_queued          : Vec<bool>,
     ready_udp           : VecDeque<usize>,
@@ -745,7 +744,7 @@ impl IoLoop {
         is_primary: bool,
         idle_upstream_sockets: usize,
     ) -> io::Result<Self> {
-        let (completion_tx, completion_rx) = mpsc::channel();
+        let (completion_tx, completion_rx) = channel();
         let is_waiting = Arc::new(AtomicBool::new(false));
         let mut udp = Vec::new();
         for (index, socket) in sockets.udp.into_iter().enumerate() {
@@ -771,8 +770,7 @@ impl IoLoop {
             disk_pool,
             router_pool,
             completions: CompletionSender::with_wait_flag(completion_tx, waker, is_waiting.clone()),
-            is_waiting,
-            completion_rx,
+            completion_rx: CompletionReceiver::new(completion_rx, is_waiting),
             udp,
             udp_queued: vec![false; udp_count],
             ready_udp: VecDeque::new(),
@@ -806,9 +804,7 @@ impl IoLoop {
                     .map(|at| at.saturating_duration_since(now))
             };
             let polled = self.poll.poll(&mut events, timeout);
-            // @INVARIANT Every write of the wait flag is a swap, so each one reads the write before it and a send that
-            // found the flag down is ordered before the next `try_recv` whatever orderings the channel uses inside
-            self.is_waiting.swap(false, Ordering::SeqCst);
+            self.completion_rx.end_wait();
             match polled {
                 Ok(()) => {}
                 // An interrupted poll runs an empty turn, which sends what the completions taken before it produced
@@ -876,19 +872,9 @@ impl IoLoop {
         }
     }
 
-    /// Raises the wait flag and then takes what came before it went up, since those sends found the flag down and
-    /// did not write a wake. Returns `true` when a completion came, with the flag down, so the next poll does not wait.
     fn take_completions_before_wait(&mut self, now: Instant) -> bool {
-        self.is_waiting.swap(true, Ordering::SeqCst);
-        let mut has_completed = false;
-        while let Ok(completion) = self.completion_rx.try_recv() {
-            self.core.handle_completion(completion, now);
-            has_completed = true;
-        }
-        if has_completed {
-            self.is_waiting.swap(false, Ordering::SeqCst);
-        }
-        has_completed
+        self.completion_rx
+            .take_before_wait(|completion| self.core.handle_completion(completion, now))
     }
 
     /// Polls the channel for `COMPLETION_SPIN` after a turn that handed a dense router pool a job, and sends what a
@@ -1483,7 +1469,7 @@ fn run_pool_worker<J>(
 ) {
     let mut job_time = Duration::ZERO;
     while let Some(job) = state.spin_for_job().or_else(|| state.wait_for_job()) {
-        let started = Instant::now();
+        let started = PoolInstant::now();
         if let Some(completion) = run_job(job.job, &job.reply) {
             job.reply.send(completion);
         }
@@ -1821,11 +1807,14 @@ fn bind_tcp(address: SocketAddr, reuse_port: bool) -> io::Result<TcpListener> {
     Ok(TcpListener::from_std(socket.into()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 fn bind_sockets(binds: &[IpAddr], port: u16) -> io::Result<Sockets> {
     let (mut workers, _) = bind_worker_sockets(binds, port, 1)?;
     Ok(workers.pop().expect("one worker socket set"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;
+
+#[cfg(all(test, loom))]
+mod loom_tests;

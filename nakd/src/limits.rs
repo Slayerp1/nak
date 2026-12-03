@@ -17,8 +17,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use mio::Waker;
-
 use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, MUX_MAX_STREAMS};
 
 use crate::core::{Ask, GATE_COUNT, Gate};
@@ -27,6 +25,7 @@ use crate::startup::{
     format_expiry_warning,
 };
 use crate::static_files::STATIC_CHUNK_SIZE;
+use crate::sync::Waker;
 
 use clock::Clock;
 use line::GateLine;

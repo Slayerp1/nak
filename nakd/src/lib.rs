@@ -11,6 +11,7 @@
 //! `AppError`, `StreamWriter`, and `SendError`, alongside the re-exported `Bytes` and `CONTENT_*` constants.
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
+#![cfg_attr(all(test, loom), allow(dead_code, unused_imports))]
 
 mod catalog;
 mod cli;
@@ -22,11 +23,12 @@ mod router;
 mod startup;
 mod static_files;
 mod stream;
+mod sync;
 mod upstream;
 
 #[cfg(test)]
 mod counting_allocator;
-#[cfg(any(test, fuzzing))]
+#[cfg(all(any(test, fuzzing), not(loom)))]
 #[doc(hidden)]
 pub mod fuzz;
 #[cfg(any(test, fuzzing))]

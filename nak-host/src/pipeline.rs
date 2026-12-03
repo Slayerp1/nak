@@ -75,9 +75,9 @@ use nak_abi::frame::{
 };
 use nak_abi::nak_file::{
     ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, EnvelopeError, HeaderError, MAX_DESCRIPTION_SIZE,
-    MAX_FRAME_ARENA_SIZE, MAX_TITLE_SIZE, MAX_TRAILING_TLV_SIZE, MetadataTextError, NakHeader,
-    NakManifestSection, OS_PAGE_SIZE, SectionLayout, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION,
-    TLV_TAG_TITLE, parse_nak_envelope,
+    MAX_FRAME_ARENA_SIZE, MAX_TITLE_SIZE, MAX_TRAILING_TLV_SIZE, MIN_FRAME_ARENA_SIZE,
+    MetadataTextError, NakHeader, NakManifestSection, OS_PAGE_SIZE, SectionLayout, TLV_HEADER_SIZE,
+    TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, parse_nak_envelope,
 };
 use nak_abi::wire::{Flight1RequestHeader, Flight1ResponseHeader};
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
@@ -256,6 +256,7 @@ const SHOWCASE_ANIMATION_STEP_US: u64 = 2_000;
 const SHOWCASE_START_US: u64 = 1_000_000;
 const SHOWCASE_FRAME_STEPS: u64 = 20;
 const SHOWCASE_GAP_US: u64 = 10_000_000;
+const STRESS_PAINT_FILLER_NODES: usize = 300;
 const STRESS_PAINTS: usize = 200;
 const STRESS_PAINT_MIN_W: u32 = 8;
 const STRESS_LARGEST_EXT_WORDS: usize = 2048;
@@ -746,6 +747,13 @@ fn build_verify_rows() -> Vec<HostileImage> {
             "empty Frame Arena",
             resigned(|h| h.frame_arena_size = 0),
             capped(HeaderError::InvalidFrameArenaSize(0)),
+        ),
+        HostileImage::new(
+            "Frame Arena under 64 KB",
+            resigned(|h| h.frame_arena_size = MIN_FRAME_ARENA_SIZE - OS_PAGE_SIZE),
+            capped(HeaderError::InvalidFrameArenaSize(
+                MIN_FRAME_ARENA_SIZE - OS_PAGE_SIZE,
+            )),
         ),
         HostileImage::new(
             "heap off a page multiple",
@@ -2332,7 +2340,10 @@ fn stress_guest_overflows_cleanly_keeps_its_heap_counter_and_its_elements_when_p
 
     let frame = render_frame(&mut instance, &mut solver, viewport);
     assert_eq!(frame.output_flags & FRAME_OUTPUT_ARENA_OVERFLOW, 0);
-    assert_eq!(frame.element_count as usize, 1 + STRESS_PAINTS);
+    assert_eq!(
+        frame.element_count as usize,
+        1 + STRESS_PAINT_FILLER_NODES + STRESS_PAINTS
+    );
     let bound_words = count_ext_record_words(EXT_SIZING);
     let record_words = count_ext_record_words(EXT_HOVER_PAINT | EXT_ACTIVE_PAINT | EXT_SIZING);
     let painted = (STRESS_LARGEST_EXT_WORDS - bound_words) / record_words;
@@ -2354,7 +2365,7 @@ fn stress_guest_overflows_cleanly_keeps_its_heap_counter_and_its_elements_when_p
         .iter()
         .map(|word| u32::from_le_bytes(*word))
         .collect();
-    let colors: Vec<[u32; 3]> = solver.elements()[1..]
+    let colors: Vec<[u32; 3]> = solver.elements()[1 + STRESS_PAINT_FILLER_NODES..]
         .iter()
         .map(|element| match element.ext_idx as usize {
             0 => [0; 3],
@@ -2565,6 +2576,7 @@ fn dashboard_at_its_card_limit_writes_every_card_inside_the_frame_arena() {
     write_input_region(
         Some(&splice),
         &[],
+        "/",
         &mut InputQueue::default(),
         instance.calculate_input_budget(),
         instance.calculate_arena_end(),

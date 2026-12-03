@@ -6,7 +6,8 @@ use std::vec::Vec;
 use super::*;
 use crate::ABI_VERSION;
 use crate::nak_file::{
-    NAK_MAGIC, OS_PAGE_SIZE, TLV_CRITICAL_BIT, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE,
+    MIN_FRAME_ARENA_SIZE, NAK_MAGIC, OS_PAGE_SIZE, TLV_CRITICAL_BIT, TLV_TAG_DESCRIPTION,
+    TLV_TAG_TITLE,
 };
 
 const PEERS: [&str; 2] = ["nak://peer.example", "nak://192.0.2.7:9000"];
@@ -652,19 +653,6 @@ fn a_forwarded_head_holds_34_pairs_in_4352_bytes_of_metadata_past_the_limits_of_
     }
 }
 
-#[test]
-fn a_query_splits_on_ampersands_and_its_escapes_decode_with_a_stray_percent_kept() {
-    let pairs: Vec<(&str, &str)> = split_query_params("q=a%20b&&flag&x=1=2").collect();
-    assert_eq!(pairs, [("q", "a%20b"), ("flag", ""), ("x", "1=2")]);
-    let mut out = [0u8; 16];
-    assert_eq!(decode_percent("a%20b%2", &mut out), Some(&b"a b%2"[..]));
-    assert_eq!(
-        decode_percent("%e2%9C%93%zz", &mut out),
-        Some("\u{2713}%zz".as_bytes())
-    );
-    assert_eq!(decode_percent("longer-than-four", &mut [0; 4]), None);
-}
-
 fn build_header() -> NakHeader {
     NakHeader {
         magic: NAK_MAGIC,
@@ -679,7 +667,7 @@ fn build_header() -> NakHeader {
         data_size: 0,
         bss_size: 0,
         stack_size: OS_PAGE_SIZE,
-        frame_arena_size: OS_PAGE_SIZE,
+        frame_arena_size: MIN_FRAME_ARENA_SIZE,
         heap_size: OS_PAGE_SIZE,
         pubkey: [9; 32],
         signature: [0; 64],

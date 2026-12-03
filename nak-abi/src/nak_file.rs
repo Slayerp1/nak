@@ -85,6 +85,9 @@ pub const MAX_CODE_RODATA_SIZE: u32 = 16 * 1024 * 1024;
 pub const MAX_DATA_BSS_SIZE: u32 = 4 * 1024 * 1024;
 /// Protocol hard upper limit for the Guest Call Stack (4 MB).
 pub const MAX_STACK_SIZE: u32 = 4 * 1024 * 1024;
+/// Protocol lower limit for the Ephemeral Frame Arena (64 KB). The input region takes a quarter of it, which at this
+/// size holds the watches of `max_watch_entries`, a route of `MAX_ROUTE_LEN` bytes and the room of the events.
+pub const MIN_FRAME_ARENA_SIZE: u32 = 64 * 1024;
 /// Protocol hard upper limit for the Ephemeral Frame Arena (16 MB).
 pub const MAX_FRAME_ARENA_SIZE: u32 = 16 * 1024 * 1024;
 /// Protocol hard upper limit for the Persistent App Heap (64 MB).
@@ -111,7 +114,7 @@ pub struct NakManifestSection {
     pub permissions      : u32,
     /// Guest call stack size in bytes (16 KB multiple up to `MAX_STACK_SIZE`).
     pub stack_size       : u32,
-    /// Guest Ephemeral Frame Arena size in bytes (16 KB multiple up to `MAX_FRAME_ARENA_SIZE`).
+    /// Guest Ephemeral Frame Arena size in bytes (16 KB multiple up to `MAX_FRAME_ARENA_SIZE`, at least `MIN_FRAME_ARENA_SIZE`).
     pub frame_arena_size : u32,
     /// Guest Persistent App Heap size in bytes (0 or 16 KB multiple up to `MAX_HEAP_SIZE`).
     pub heap_size        : u32,
@@ -227,7 +230,7 @@ pub struct NakHeader {
     pub bss_size         : u32,
     /// Guest call stack size in bytes (`OS_PAGE_SIZE..=MAX_STACK_SIZE`, page multiple).
     pub stack_size       : u32,
-    /// Ephemeral Frame Arena size in bytes (`OS_PAGE_SIZE..=MAX_FRAME_ARENA_SIZE`, page multiple).
+    /// Ephemeral Frame Arena size in bytes (`MIN_FRAME_ARENA_SIZE..=MAX_FRAME_ARENA_SIZE`, page multiple).
     pub frame_arena_size : u32,
     /// Persistent App Heap size in bytes (`0..=MAX_HEAP_SIZE`, page multiple).
     pub heap_size        : u32,
@@ -260,7 +263,7 @@ pub enum HeaderError {
     InvalidEntryOffset(u32),
     /// `stack_size` fell outside `OS_PAGE_SIZE..=MAX_STACK_SIZE` or was misaligned to `OS_PAGE_SIZE`.
     InvalidStackSize(u32),
-    /// `frame_arena_size` fell outside `OS_PAGE_SIZE..=MAX_FRAME_ARENA_SIZE` or was misaligned to `OS_PAGE_SIZE`.
+    /// `frame_arena_size` fell outside `MIN_FRAME_ARENA_SIZE..=MAX_FRAME_ARENA_SIZE` or was misaligned to `OS_PAGE_SIZE`.
     InvalidFrameArenaSize(u32),
     /// `heap_size` exceeded `MAX_HEAP_SIZE` or was misaligned to `OS_PAGE_SIZE`.
     InvalidHeapSize(u32),
@@ -369,7 +372,7 @@ pub struct SectionLayout {
     pub stack_top          : u32,
     /// Guest virtual start address of the Ephemeral Frame Arena (64 KB aligned).
     pub frame_arena_offset : u32,
-    /// Ephemeral Frame Arena byte size (16 KB multiple).
+    /// Ephemeral Frame Arena byte size (16 KB multiple of at least `MIN_FRAME_ARENA_SIZE`).
     pub frame_arena_size   : u32,
     /// Guest virtual start address of the Persistent App Heap (64 KB aligned).
     pub heap_offset        : u32,
@@ -412,7 +415,11 @@ impl SectionLayout {
         if !is_page_multiple_in(h.stack_size, OS_PAGE_SIZE, MAX_STACK_SIZE) {
             return Err(HeaderError::InvalidStackSize(h.stack_size));
         }
-        if !is_page_multiple_in(h.frame_arena_size, OS_PAGE_SIZE, MAX_FRAME_ARENA_SIZE) {
+        if !is_page_multiple_in(
+            h.frame_arena_size,
+            MIN_FRAME_ARENA_SIZE,
+            MAX_FRAME_ARENA_SIZE,
+        ) {
             return Err(HeaderError::InvalidFrameArenaSize(h.frame_arena_size));
         }
         if !is_page_multiple_in(h.heap_size, 0, MAX_HEAP_SIZE) {
@@ -729,7 +736,7 @@ const _: () = {
         data_size: 0,
         bss_size: 0,
         stack_size: OS_PAGE_SIZE,
-        frame_arena_size: OS_PAGE_SIZE,
+        frame_arena_size: MIN_FRAME_ARENA_SIZE,
         heap_size: OS_PAGE_SIZE,
         pubkey: [0; 32],
         signature: [0; 64],

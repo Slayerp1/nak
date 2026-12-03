@@ -67,6 +67,14 @@ impl TcpPeer {
         self.sessions.iter().map(|session| session.held.len()).sum()
     }
 
+    pub(super) fn collect_held_payloads(&self) -> Vec<&[u8]> {
+        self.sessions
+            .iter()
+            .flat_map(|session| &session.held)
+            .map(|request| request.payload.as_slice())
+            .collect()
+    }
+
     pub(super) fn session_count(&self) -> usize {
         self.sessions.len()
     }
@@ -256,10 +264,11 @@ impl TcpSession {
             }
         }
         for event in events {
-            if let MuxEvent::Headers { stream_id, .. } = event {
+            if let MuxEvent::Headers { stream_id, payload } = event {
                 self.held.push(HeldRequest {
                     stream: stream_id,
                     has_head: false,
+                    payload,
                 });
             }
         }
@@ -295,6 +304,7 @@ impl TcpSession {
 struct HeldRequest {
     stream: u32,
     has_head: bool,
+    payload: Vec<u8>,
 }
 
 fn build_response_head(nak_len: u32) -> Vec<u8> {

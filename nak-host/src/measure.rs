@@ -33,6 +33,7 @@ use nak_ui::{Style, TextSpliceInput, Ui, id, item_id};
 
 const SAMPLES_VARIABLE: &str = "NAK_MEASURE_SAMPLES";
 const PASTED_LINE: &str = "the quick brown fox jumps over the lazy dog 0123456789\n";
+const ROOT_ROUTE: &str = "/";
 const DEFAULT_SAMPLES: usize = 10;
 const MEASURED_HELLO_VERIFICATIONS: u64 = 100;
 const MEASURED_LARGE_VERIFICATIONS: u64 = 10;
@@ -211,7 +212,7 @@ fn send_text_in_splices(
     text: &str,
 ) {
     let budget = instance.calculate_input_budget();
-    let max_inserted = calculate_max_inserted(budget, 0);
+    let max_inserted = calculate_max_inserted(budget, 0, ROOT_ROUTE.len());
     let mut input = Vec::new();
     let mut sent = 0;
     loop {
@@ -238,6 +239,7 @@ fn send_text_in_splices(
         write_input_region(
             Some(&splice),
             &[],
+            ROOT_ROUTE,
             &mut queue,
             budget,
             arena_end,

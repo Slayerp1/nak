@@ -4,7 +4,7 @@ use std::net::{TcpListener, UdpSocket as StdUdpSocket};
 use rustls::{ServerConnection, StreamOwned};
 
 use nak_abi::delegation::DelegationSan;
-use nak_abi::wire::{MUX_FILE_INITIAL_CREDIT, MUX_KIND_PING, MuxFrameHeader};
+use nak_abi::wire::{Flight1RequestHeader, MUX_FILE_INITIAL_CREDIT, MUX_KIND_PING, MuxFrameHeader};
 use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{FALLBACK_DELAY, build_server_tls_config};
 
@@ -305,6 +305,19 @@ fn a_flooded_udp_socket_reads_one_batch_a_turn() {
         assert!(turns <= JUNK_DATAGRAMS + 1, "the datagrams do not drain");
     }
     assert!(turns >= 2, "{turns} turns");
+}
+
+// Catches a request that carries the fragment of its address to the server
+#[test]
+fn the_request_of_an_address_with_a_fragment_leaves_the_fragment_in_the_client() {
+    let mut rig = ClientRig::start(Instant::now());
+    let link = format!("nak://127.0.0.1:{}/app#secret", rig.tcp.address.port());
+    let remote = RemoteAddress::parse(&link).unwrap();
+    rig.net_loop
+        .start_job(1, &remote, None, JobKind::Image, rig.now);
+    rig.run_until(|rig| rig.tcp.held_len() == 1);
+    let payloads = rig.tcp.collect_held_payloads();
+    assert_eq!(&payloads[0][size_of::<Flight1RequestHeader>()..], b"/app");
 }
 
 // Catches a pinned load that writes its request to a server of another key, and a config of that server that outlives it

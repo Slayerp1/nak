@@ -258,6 +258,7 @@ impl View {
             broken_images: 0,
             key_status,
             genesis,
+            route: "/".to_owned(),
         }))
     }
 
@@ -1015,7 +1016,7 @@ impl View {
         job.is_immediate = mem::take(&mut self.has_immediate_input) || is_opening;
         let budget = job.instance.calculate_input_budget();
         let arena_end = job.instance.calculate_arena_end();
-        let max_inserted = calculate_max_inserted(budget, self.watches.len());
+        let max_inserted = calculate_max_inserted(budget, self.watches.len(), guest.route.len());
         let input = &mut self.input;
         let sent_field = input
             .departed_edits
@@ -1048,6 +1049,7 @@ impl View {
         write_input_region(
             splice_input.as_ref(),
             &self.watches,
+            &guest.route,
             &mut input.queue,
             budget,
             arena_end,
@@ -1099,6 +1101,7 @@ impl View {
         write_input_region(
             None,
             &self.sent_watches,
+            &guest.route,
             &mut self.input.queue,
             budget,
             arena_end,
@@ -1732,6 +1735,13 @@ impl View {
             _ => None,
         };
         let loaded = outcome.and_then(|fetched| {
+            let route = remote
+                .format_guest_route(&fetched.load.slug)
+                .ok_or_else(|| {
+                    LoadError::Protocol(
+                        "the app slug of the response does not head the requested path".to_owned(),
+                    )
+                })?;
             let created = create_instance(&fetched.body, Some(&fetched.publisher))?;
             let key_status = pins.record_load(&remote, &fetched.body)?;
             let pubkey = read_header(&fetched.body).pubkey;
@@ -1745,6 +1755,9 @@ impl View {
                 Some(load),
                 key_status,
             );
+            if let ViewSource::Guest(guest) = &mut view.source {
+                guest.route = route;
+            }
             if previous_pubkey != Some(pubkey) {
                 view.bar_reveal = BarReveal::Pending;
             }
@@ -2225,6 +2238,7 @@ pub struct Guest {
     broken_images   : usize,
     key_status      : KeyStatus,
     genesis         : [u8; 32],
+    route           : String,
 }
 
 impl Guest {

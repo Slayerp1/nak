@@ -1,0 +1,105 @@
+extern crate std;
+
+use std::string::ToString;
+use std::vec::Vec;
+
+use super::*;
+
+#[test]
+fn a_route_splits_at_its_first_hash_then_at_the_first_question_mark_before_it_and_joins_back() {
+    let rows = [
+        ("/", "/", None, None),
+        ("/a?b", "/a", Some("b"), None),
+        ("/a#b", "/a", None, Some("b")),
+        ("/a?b#c", "/a", Some("b"), Some("c")),
+        ("/a#b?c", "/a", None, Some("b?c")),
+        ("?q", "", Some("q"), None),
+        ("#f", "", None, Some("f")),
+        ("/a?#", "/a", Some(""), Some("")),
+    ];
+    for (route, path, query, fragment) in rows {
+        let parts = split_route(route);
+        assert_eq!(
+            parts,
+            RouteParts {
+                path,
+                query,
+                fragment
+            },
+            "{route}"
+        );
+        assert_eq!(parts.to_string(), route);
+    }
+}
+
+#[test]
+fn a_slug_strips_only_when_it_heads_the_path_and_the_root_app_takes_every_path() {
+    let rows = [
+        ("/doom", "doom", Some("/")),
+        ("/doom/level", "doom", Some("/level")),
+        ("/doom/", "doom", Some("/")),
+        ("/doomed", "doom", None),
+        ("/", "doom", None),
+        ("/x/y", "", Some("/x/y")),
+        ("", "", Some("/")),
+    ];
+    for (path, slug, expected) in rows {
+        assert_eq!(
+            strip_slug(path, slug),
+            expected,
+            "{path} with the slug {slug:?}"
+        );
+    }
+}
+
+#[test]
+fn a_route_check_refuses_length_characters_and_dot_or_empty_segments_of_the_path_only() {
+    let path = ["/", &"p".repeat(MAX_ROUTE_LEN - 7)].concat();
+    let at_limit = RouteParts {
+        path: &path,
+        query: Some("qq"),
+        fragment: Some("ff"),
+    };
+    assert_eq!(at_limit.check(), Ok(()));
+    let over_limit = RouteParts {
+        fragment: Some("fff"),
+        ..at_limit
+    };
+    assert_eq!(over_limit.check(), Err(RouteError::TooLong));
+
+    let rows = [
+        ("/a#b\u{7}", Err(RouteError::Character('\u{7}'))),
+        ("/a?b\u{202E}c", Err(RouteError::Character('\u{202E}'))),
+        ("/a\u{A0}b", Err(RouteError::Character('\u{A0}'))),
+        ("/a/../b", Err(RouteError::DotSegment)),
+        ("/./a", Err(RouteError::DotSegment)),
+        ("/a/.", Err(RouteError::DotSegment)),
+        ("/%2e/doom", Err(RouteError::DotSegment)),
+        ("/%2E%2E/admin", Err(RouteError::DotSegment)),
+        ("/a/.%2e/b", Err(RouteError::DotSegment)),
+        ("/a/%2e./b", Err(RouteError::DotSegment)),
+        ("/a//b", Err(RouteError::EmptySegment)),
+        ("/v0.1", Ok(())),
+        ("/v%2e1", Ok(())),
+        ("/%2e%2ex", Ok(())),
+        ("/.well-known", Ok(())),
+        ("/doom/", Ok(())),
+        ("/a?x=./..//y#./..//z", Ok(())),
+    ];
+    for (route, expected) in rows {
+        assert_eq!(split_route(route).check(), expected, "{route:?}");
+    }
+}
+
+#[test]
+fn a_query_splits_on_ampersands_and_its_escapes_decode_with_a_stray_percent_kept() {
+    let pairs: Vec<(&str, &str)> = split_query_params("q=a%20b&&flag&x=1=2").collect();
+    assert_eq!(pairs, [("q", "a%20b"), ("flag", ""), ("x", "1=2")]);
+    let mut out = [0u8; 16];
+    assert_eq!(decode_percent("a%20b%2", &mut out), Some(&b"a b%2"[..]));
+    assert_eq!(
+        decode_percent("%e2%9C%93%zz", &mut out),
+        Some("\u{2713}%zz".as_bytes())
+    );
+    assert_eq!(decode_percent("longer-than-four", &mut [0; 4]), None);
+}

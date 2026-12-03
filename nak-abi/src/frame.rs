@@ -7,7 +7,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::CPU_CACHE_LINE_SIZE;
 use crate::event::InputEvent;
-use crate::nak_file::OS_PAGE_SIZE;
+use crate::nak_file::MIN_FRAME_ARENA_SIZE;
 
 /// Size in bytes of the `FrameContext` header placed at the start of the Ephemeral Frame Arena
 /// (`[frame_arena_offset .. frame_arena_offset + 256]`, passed in `a0` to `render()`).
@@ -93,8 +93,8 @@ pub const FRAME_OUTPUT_ACTIVE_BITS: u32 = FRAME_OUTPUT_ARENA_OVERFLOW
 /// The input region is the last `host_input_bytes` bytes of the Frame Arena, `input_base = frame_arena_offset +
 /// frame_arena_size - host_input_bytes`. It holds, each block 8-byte aligned, the `TextSplice` and its inserted bytes
 /// when `FRAME_INPUT_TEXT_EDITED` or `FRAME_INPUT_TEXT_SUBMITTED` is set (always at `input_base`), the `WatchEntry`
-/// array at `watch_offset`, the `InputEvent` array at `events_offset`, and the texts the events point at. Every
-/// `*_offset` of the input region is a guest address, 0 when its length or count is 0.
+/// array at `watch_offset`, the route of the View at `route_offset`, the `InputEvent` array at `events_offset`, and the
+/// texts the events point at. Every `*_offset` of the input region is a guest address, 0 when its length or count is 0.
 // @PERF align(64) puts each line on one L1 cache line, so every line has one writer (the Host writes lines 0, 1 and 3,
 // the guest line 2), and align(256) would also realign the Host stack where run_render takes the struct by value
 // @INVARIANT Integer-only fields so rv32im guests never require hardware FPU instructions or soft-float routines
@@ -135,7 +135,8 @@ pub struct FrameContext {
     pub timestamp_us       : u64,
     /// The guest address of this `FrameContext` and the start of the Frame Arena.
     pub frame_arena_offset : u32,
-    /// The bytes of the Frame Arena, the `frame_arena_size` of `nak_main!` rounded up to a 16 KB page.
+    /// The bytes of the Frame Arena, the `frame_arena_size` of `nak_main!` rounded up to a 16 KB page, at least
+    /// `MIN_FRAME_ARENA_SIZE`.
     pub frame_arena_size   : u32,
     /// The guest address of the Persistent App Heap.
     pub heap_offset        : u32,
@@ -145,9 +146,10 @@ pub struct FrameContext {
     /// `DISABLED_ID`, so hovering a disabled element leaves this array zeroed, and a disabled ancestor stops propagation
     /// past itself. Deeper trees truncate the outermost ancestors.
     pub hover_ids          : [u64; FRAME_HOVER_IDS],
-    /// Reserved for the route of the View in the input region, 0.
+    /// The guest address of the route of the View in the input region, after the `WatchEntry` array. The route is the
+    /// UTF-8 path of the app after its slug, with its `?query` and `#fragment`, and starts with `/`.
     pub route_offset       : u32,
-    /// Reserved, 0.
+    /// The bytes of the route at `route_offset`, 1 to `MAX_ROUTE_LEN`.
     pub route_len          : u32,
     /// The guest address of the `InputEvent` array in the input region, oldest first.
     pub events_offset      : u32,
@@ -328,7 +330,7 @@ pub struct WatchEntry {
 }
 
 /// The most elements a frame watches in a Frame Arena of `frame_arena_size` bytes, so their entries take at most half of the
-/// input region. An arena of one OS page watches 32 elements, and the 16 MB of the largest arena 32,768.
+/// input region. The smallest arena of 64 KB watches 128 elements, and the 16 MB of the largest arena 32,768.
 pub const fn max_watch_entries(frame_arena_size: u32) -> u32 {
     frame_arena_size / (MAX_HOST_INPUT_DIVISOR * 2 * size_of::<WatchEntry>() as u32)
 }
@@ -409,7 +411,7 @@ const _: () = {
     assert!(offset_of!(WatchEntry, rendered_h) == 52);
     assert!(offset_of!(WatchEntry, dev_inner_w) == 56 && offset_of!(WatchEntry, dev_inner_h) == 58);
     assert!(offset_of!(WatchEntry, flags) == 60);
-    assert!(max_watch_entries(OS_PAGE_SIZE) == 32);
+    assert!(max_watch_entries(MIN_FRAME_ARENA_SIZE) == 128);
 
     assert!(
         (size_of::<TextSplice>() as u32).is_multiple_of(HOST_INPUT_ALIGN)

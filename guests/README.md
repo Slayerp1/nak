@@ -368,14 +368,14 @@ ui.container(Style::new().overlay().offset(0, y - H), |ui| {
 ### IDs and watches
 
 - **Keep IDs unique:** Two elements with the same ID share clicks and hover, so use `item_id("row", i)` in loops. Every `text_field` / `text_area` and every watched element must have a unique ID that is neither `0` nor `DISABLED_ID` (violating this rejects the frame).
-- **Watch limits:** Up to `max_watch_entries(frame_arena_size)` watched elements per frame, which is `frame_arena_size / 512`. That is 32 on the smallest arena of 16 KB and 32,768 on an arena of 16 MB. Watch boxes are reported starting on the frame after an element is first watched.
+- **Watch limits:** Up to `max_watch_entries(frame_arena_size)` watched elements per frame, which is `frame_arena_size / 512`. That is 128 on the smallest arena of 64 KB and 32,768 on an arena of 16 MB. Watch boxes are reported starting on the frame after an element is first watched.
 
 ### Binary size, memory, and CPU budgets
 
 During development, press `F12` to open DevTools and inspect your app's live Frame Arena usage (including overflow warnings), heap usage, and per-frame instruction count against the budget.
 
 - **Zero-initialize large `App` structs:** Even one non-zero field in `App`'s initializer embeds the entire `App` struct into your `.nak` binary on disk. If `App` holds large arrays or `TextBuffer`s, initialize it to all zeros and set default values inside `if frame.is_first_frame()` (see [`form`](form/src/main.rs)).
-- **Region defaults:** Frame Arena defaults to **1 MB** (max 16 MB), heap to **1 MB** (max 64 MB), and stack to **256 KB** (max 4 MB). Elements written past the end of the Frame Arena are dropped silently (check `ui.has_overflowed()` to break early out of large loops).
+- **Region defaults:** Frame Arena defaults to **1 MB** (min 64 KB, max 16 MB), heap to **1 MB** (max 64 MB), and stack to **256 KB** (max 4 MB). Elements written past the end of the Frame Arena are dropped silently (check `ui.has_overflowed()` to break early out of large loops).
 - **Instruction budget:** First frame gets **160,000,000** instructions, subsequent frames get **35,000,000**. Exceeding the budget, panicking, or breaking a frame rule stops the app cleanly and displays an error banner in its pane.
 
 ### Images, pixel buffers, and math

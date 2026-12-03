@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 
 use nak_abi::ABI_VERSION;
 use nak_abi::nak_file::{
-    NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SYM_TAG_PREFIX,
-    SYM_TAG_SIZE, TLV_TAG_TITLE,
+    MIN_FRAME_ARENA_SIZE, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
+    SYM_TAG_PREFIX, SYM_TAG_SIZE, TLV_TAG_TITLE,
 };
 use nak_abi::wire::{
     Flight1RequestHeader, NAK1_WIRE_VERSION, REQ_FLAG_0RTT, RequestHeader, WIRE_OP_OPEN_APP,
@@ -134,7 +134,7 @@ fn build_image_of_code(key: &[u8; 32], title: Option<&str>, code: &[u8]) -> Vec<
         abi_version: ABI_VERSION,
         code_size: code.len() as u32,
         stack_size: OS_PAGE_SIZE,
-        frame_arena_size: OS_PAGE_SIZE,
+        frame_arena_size: MIN_FRAME_ARENA_SIZE,
         pubkey: signing_key.verifying_key().to_bytes(),
         ..bytemuck::Zeroable::zeroed()
     };

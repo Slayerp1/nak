@@ -45,12 +45,14 @@ use nak_abi::element::{
     LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, UiElement,
 };
 use nak_abi::encode_pubkey_hex;
-use nak_abi::frame::{FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD};
+use nak_abi::frame::{FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD};
 use nak_abi::nak_file::ARENA_CODE_OFFSET;
 use nak_ui::{Style, Variant, item_id, item_index};
 use winit::event::Ime;
 
 pub(crate) const PUBLIC_ADDRESS: &str = "nak://example.org/app";
+const ROUTED_ADDRESS: &str = "nak://example.org/doom/level?x=1#y";
+const ROUTED_GUEST_ROUTE: &str = "/level?x=1#y";
 const CACHE_VIEW_W: u16 = 800;
 const CACHE_VIEW_H: u16 = 300;
 const CACHE_NARROW_VIEW_W: u16 = 560;
@@ -831,6 +833,71 @@ fn a_remote_guest_without_a_manifest_title_takes_its_slug_and_the_root_app_its_h
         assert!(view.get_guest().is_some(), "{slug:?} {:?}", view.state);
         assert_eq!(view.get_title(), title, "{slug:?}");
     }
+}
+
+// Catches an answer whose slug does not head the requested path that runs as that app or pins its host
+#[test]
+fn a_response_whose_slug_does_not_head_the_path_fails_before_its_pin() {
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    let mut pins = build_memory_pins();
+    let remote = RemoteAddress::parse("nak://example.org/doom").unwrap();
+    let mut view = View::open_remote(remote.clone(), &build_idle_client(), &mut pins);
+    view.finish_load(Ok(build_fetched_body(publisher, "chat")), &mut pins);
+    assert!(
+        matches!(
+            view.state,
+            ViewState::Failed(ViewError::Load(LoadError::Protocol(_)))
+        ),
+        "{:?}",
+        view.state
+    );
+    assert_eq!(pins.check_load(&remote), Ok(None));
+}
+
+// Catches a frame of a remote guest without its route, with the slug left in it, outside its place between the watches
+// and the events, or with the flag of a route change
+#[test]
+fn every_frame_of_a_remote_guest_carries_its_route_between_the_watches_and_the_events() {
+    let mut view = open_routed_guest();
+    view.watches.push(WatchEntry {
+        id: 11,
+        ..WatchEntry::default()
+    });
+    let mut timings = FrameTimings::default();
+    for is_opening in [true, false] {
+        view.input.queue.push_text("x", 0);
+        let mut job = view
+            .dispatch_render(
+                FrameContext::default(),
+                is_opening,
+                &SettingsState::default(),
+                &mut timings,
+            )
+            .expect("a guest View that holds its instance hands out a job");
+        let context = job.context;
+        assert_eq!(read_job_route(&job), ROUTED_GUEST_ROUTE.as_bytes());
+        assert_eq!(
+            context.route_offset,
+            context.watch_offset + size_of::<WatchEntry>() as u32
+        );
+        assert!(context.route_offset + context.route_len <= context.events_offset);
+        assert_eq!(context.events_count, 1);
+        assert_eq!(context.input_flags & FRAME_INPUT_ROUTE_CHANGED, 0);
+        job.run();
+        view.adopt_render(job, None, &mut timings);
+    }
+}
+
+// Catches a hidden frame, built apart from the frames on screen, that leaves the route out of its input region
+#[test]
+fn a_hidden_frame_of_a_remote_guest_carries_its_route() {
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.set_hidden(true);
+    let job = view
+        .dispatch_hidden_render(HIDDEN_RUN_US, 0)
+        .expect("a hidden guest View that holds its instance hands out a hidden frame");
+    assert_eq!(read_job_route(&job), ROUTED_GUEST_ROUTE.as_bytes());
 }
 
 // Catches a badge that calls a key saved before it was, and a host pinned by a first load that its second load does not find
@@ -3043,4 +3110,19 @@ fn build_versioned_body(app_version: u32) -> FetchedBody {
     fetched.body[at..at + 4].copy_from_slice(&app_version.to_le_bytes());
     resign(&mut fetched.body);
     fetched
+}
+
+fn open_routed_guest() -> View {
+    let remote = RemoteAddress::parse(ROUTED_ADDRESS).unwrap();
+    let mut pins = build_memory_pins();
+    let mut view = View::open_remote(remote, &build_idle_client(), &mut pins);
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    view.finish_load(Ok(build_fetched_body(publisher, "doom")), &mut pins);
+    view
+}
+
+fn read_job_route(job: &RenderJob) -> &[u8] {
+    let input_base = job.instance.calculate_arena_end() - job.input.len() as u32;
+    let start = (job.context.route_offset - input_base) as usize;
+    &job.input[start..start + job.context.route_len as usize]
 }

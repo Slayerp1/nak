@@ -7,6 +7,7 @@
 //! - [`frame`] defines `FrameContext` at the start of the Frame Arena, `WatchEntry`, `TextSplice`, and the input region.
 //! - [`event`] defines `InputEvent` and the decoded payload structs for keys, pointers, wheels, environment, and dismissals.
 //! - [`nak_file`] defines the `.nak` image (`NakHeader`, `NakEnvelope`, TLV records, `NakManifestSection`, `SectionLayout`).
+//! - [`route`] splits the route of an app into path, query and fragment, cuts its slug, and checks its text.
 //! - [`wire`] defines the `nak/1` wire headers, status codes, catalog and metadata parsers, and TCP mux frame kinds.
 //! - [`delegation`] encodes and parses canonical DER X.509v3 delegations binding a server TLS key to a publisher key.
 //! - [`key`] holds USB HID keyboard scancodes, modifier masks, and logical key flags.
@@ -23,6 +24,7 @@ pub mod frame;
 pub mod icon;
 pub mod key;
 pub mod nak_file;
+pub mod route;
 pub mod wire;
 
 #[cfg(any(test, fuzzing))]

@@ -22,7 +22,8 @@ use nak_abi::frame::{
     FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext,
 };
 use nak_abi::nak_file::{
-    NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SectionLayout,
+    MIN_FRAME_ARENA_SIZE, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
+    SectionLayout,
 };
 
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
@@ -119,7 +120,7 @@ pub(crate) fn test_header(code_size: u32, rodata_size: u32, data_size: u32) -> N
         rodata_size,
         data_size,
         stack_size: OS_PAGE_SIZE,
-        frame_arena_size: OS_PAGE_SIZE,
+        frame_arena_size: MIN_FRAME_ARENA_SIZE,
         pubkey: SigningKey::from_bytes(&TEST_KEY).verifying_key().to_bytes(),
         ..bytemuck::Zeroable::zeroed()
     }

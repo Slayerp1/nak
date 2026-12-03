@@ -6,11 +6,12 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use nak_sdk::{Frame, Paint, Style, Ui, heap_alloc, nak_main};
 
-const NODES: u32 = 400;
-const NUMBERS: u32 = 400;
+const NODES: u32 = 800;
+const NUMBERS: u32 = 800;
+const PAINT_FILLER_NODES: u32 = 300;
 const PAINTS: u32 = 200;
 const PAINT_MIN_W: u16 = 8;
-const FRAME_ARENA_SIZE: u32 = 32 * 1024;
+const FRAME_ARENA_SIZE: u32 = 64 * 1024;
 const OVERSIZED_PART_LEN: usize = FRAME_ARENA_SIZE as usize + 1;
 const OVERSIZED_PARTS_PERIOD: u32 = 3;
 const PAINTS_PERIOD: u32 = 4;
@@ -32,20 +33,21 @@ fn render(_frame: &Frame, ui: &mut Ui) {
     };
     ui.label(format_args!("frames: {frames} at {addr:#x}"));
     if frames.is_multiple_of(PAINTS_PERIOD) {
+        write_nodes(ui, PAINT_FILLER_NODES);
         write_paints(ui);
     } else if frames.is_multiple_of(OVERSIZED_PARTS_PERIOD) {
         write_oversized_parts(ui, frames);
     } else if frames.is_multiple_of(2) {
         write_numbers(ui);
-        write_nodes(ui);
+        write_nodes(ui, NODES);
     } else {
-        write_nodes(ui);
+        write_nodes(ui, NODES);
         write_numbers(ui);
     }
 }
 
-fn write_nodes(ui: &mut Ui) {
-    for _ in 0..NODES {
+fn write_nodes(ui: &mut Ui, count: u32) {
+    for _ in 0..count {
         ui.element(Style::new().w(8).h(8));
     }
 }

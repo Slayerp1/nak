@@ -1,6 +1,6 @@
 //! The input a guest View receives between two calls of `render()`. Holds the queue of its events and the keys it holds,
-//! and writes the input region at the top of its Frame Arena that carries them to the guest with the edit of a text input
-//! and the boxes it watches.
+//! and writes the input region at the top of its Frame Arena that carries them to the guest with the edit of a text input,
+//! the boxes it watches and its route.
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
@@ -13,11 +13,13 @@ use nak_abi::event::{
     POINTER_ACTION_MOVE, PointerEvent, TextCommittedEvent, WheelEvent,
 };
 use nak_abi::frame::{FrameContext, HOST_INPUT_ALIGN, TextSplice, WatchEntry};
+use nak_abi::wire::MAX_ROUTE_LEN;
 use nak_ui::TextSpliceInput;
 
 const EVENT_BYTES: u32 = size_of::<InputEvent>() as u32;
 const SPLICE_BYTES: u32 = size_of::<TextSplice>() as u32;
 const WATCH_ENTRY_BYTES: u32 = size_of::<WatchEntry>() as u32;
+const MIN_EVENT_ROOM: u32 = 1024;
 
 /// The locale, the time zone and the display preferences of the user, which the first frame of every guest receives.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -210,20 +212,26 @@ impl InputQueue {
     }
 }
 
-/// The most bytes a splice inserts in one frame with an input region of `budget` bytes and `watch_count` watch entries.
-pub fn calculate_max_inserted(budget: u32, watch_count: usize) -> usize {
-    let room = budget.saturating_sub(SPLICE_BYTES + WATCH_ENTRY_BYTES * watch_count as u32);
+/// The most bytes a splice inserts in one frame with an input region of `budget` bytes, `watch_count` watch entries and a
+/// route of `route_len` bytes, so `MIN_EVENT_ROOM` bytes stay for the events.
+pub fn calculate_max_inserted(budget: u32, watch_count: usize, route_len: usize) -> usize {
+    let route_bytes = (route_len as u32).next_multiple_of(HOST_INPUT_ALIGN);
+    let taken =
+        SPLICE_BYTES + WATCH_ENTRY_BYTES * watch_count as u32 + route_bytes + MIN_EVENT_ROOM;
+    let room = budget.saturating_sub(taken);
     (room & !(HOST_INPUT_ALIGN - 1)) as usize
 }
 
 /// Writes the input region of one frame into `out` and points `context` at it. `splice` comes first, then `watches`, then
-/// as many queued events as fit `budget` with their texts, and `context` gets the scancodes the View holds. The events left
-/// wait in `queue` for the next frame, and a text too long for the room left goes in part, cut on a character boundary.
-// @INVARIANT `splice` and `watches` fit `budget`, and every block starts 8-byte aligned, so the region ends at the end of the
-// Frame Arena
+/// `route`, then as many queued events as fit `budget` with their texts, and `context` gets the scancodes the View holds.
+/// The events left wait in `queue` for the next frame, and a text too long for the room left goes in part, cut on a
+/// character boundary.
+// @INVARIANT `splice`, `watches` and `route` fit `budget`, and every block starts 8-byte aligned, so the region ends at the
+// end of the Frame Arena
 pub fn write_input_region(
     splice: Option<&TextSpliceInput<'_>>,
     watches: &[WatchEntry],
+    route: &str,
     queue: &mut InputQueue,
     budget: u32,
     arena_end: u32,
@@ -231,12 +239,14 @@ pub fn write_input_region(
     out: &mut Vec<u8>,
 ) {
     out.clear();
+    debug_assert!(route.len() <= MAX_ROUTE_LEN, "the route fits its budget");
     let splice_bytes = splice.map_or(0, |input| calculate_splice_bytes(input.inserted.len()));
     let watch_bytes = WATCH_ENTRY_BYTES * watches.len() as u32;
-    let head_bytes = splice_bytes + watch_bytes;
+    let route_bytes = (route.len() as u32).next_multiple_of(HOST_INPUT_ALIGN);
+    let head_bytes = splice_bytes + watch_bytes + route_bytes;
     debug_assert!(
         head_bytes <= budget,
-        "the splice and the watches fit the input region"
+        "the splice, the watches and the route fit the input region"
     );
     let mut events = Vec::new();
     let mut text_bytes = 0;
@@ -273,6 +283,8 @@ pub fn write_input_region(
         out.resize(splice_bytes as usize, 0);
     }
     out.extend_from_slice(bytemuck::cast_slice(watches));
+    out.extend_from_slice(route.as_bytes());
+    out.resize(head_bytes as usize, 0);
     let events_offset = input_base + head_bytes;
     let mut text_offset = events_offset + event_bytes;
     for queued in &events {
@@ -303,6 +315,12 @@ pub fn write_input_region(
         input_base + splice_bytes
     };
     context.watch_count = watches.len() as u32;
+    context.route_offset = if route.is_empty() {
+        0
+    } else {
+        input_base + splice_bytes + watch_bytes
+    };
+    context.route_len = route.len() as u32;
     context.events_offset = if events.is_empty() { 0 } else { events_offset };
     context.events_count = events.len() as u32;
     context.scancodes_down = queue.scancodes_down;
@@ -340,7 +358,9 @@ fn build_environment_event(environment: &HostEnvironment) -> QueuedEvent {
 mod tests {
     use super::*;
     use nak_abi::event::{POINTER_ACTION_DOWN, POINTER_BUTTON_PRIMARY};
+    use nak_abi::frame::{MAX_HOST_INPUT_DIVISOR, max_watch_entries};
     use nak_abi::key;
+    use nak_abi::nak_file::MIN_FRAME_ARENA_SIZE;
 
     const ARENA_END: u32 = 0x0010_0000;
     const BUDGET: u32 = 256;
@@ -422,10 +442,12 @@ mod tests {
     }
 
     // Catches a region that ends anywhere but the end of the Frame Arena, a block off its 8-byte start, watches anywhere but
-    // right after the splice, offsets relative to the region where the guest reads addresses, an event that fits with no room
-    // for its text, and a long text cut inside a character or dropped where its rest should wait for the next frame.
+    // right after the splice, a route anywhere but right after the watches or without its padding, offsets relative to the
+    // region where the guest reads addresses, an event that fits without room for its text, and a long text cut inside a
+    // character or dropped where its rest should wait for the next frame.
     #[test]
-    fn the_region_holds_the_splice_then_the_watches_then_the_events_that_fit_then_their_texts() {
+    fn the_region_holds_the_splice_the_watches_the_route_then_the_events_that_fit_then_their_texts()
+    {
         let mut queue = InputQueue::default();
         queue.push_text("ab", 0);
         let long_text = "αβγδεζηθικλμνξοπρστυφχψω".repeat(4);
@@ -450,23 +472,28 @@ mod tests {
                 ..WatchEntry::default()
             },
         ];
+        let budget = BUDGET + 2 * WATCH_ENTRY_BYTES + HOST_INPUT_ALIGN;
         write_input_region(
             Some(&splice),
             &watches,
+            "/a?bc",
             &mut queue,
-            BUDGET + 2 * WATCH_ENTRY_BYTES,
+            budget,
             ARENA_END,
             &mut context,
             &mut out,
         );
         let input_base = ARENA_END - out.len() as u32;
-        assert!(out.len() as u32 <= BUDGET + 2 * WATCH_ENTRY_BYTES && out.len() % 8 == 0);
+        assert!(out.len() as u32 <= budget && out.len() % 8 == 0);
         assert_eq!(&out[..8], 7u64.to_le_bytes());
         assert_eq!(&out[24..27], b"xyz");
         assert_eq!(context.watch_offset, input_base + 32);
         assert_eq!(context.watch_count, 2);
         assert_eq!(&out[96..104], 12u64.to_le_bytes());
-        assert_eq!(context.events_offset, input_base + 160);
+        assert_eq!(context.route_offset, input_base + 160);
+        assert_eq!(context.route_len, 5);
+        assert_eq!(&out[160..168], b"/a?bc\0\0\0");
+        assert_eq!(context.events_offset, input_base + 168);
         assert_eq!(context.events_count, 2);
         let read_text = |index: usize| {
             let start = (context.events_offset - input_base) as usize + index * 32;
@@ -481,6 +508,7 @@ mod tests {
         write_input_region(
             None,
             &[],
+            "",
             &mut queue,
             BUDGET,
             ARENA_END,
@@ -489,6 +517,7 @@ mod tests {
         );
         assert_eq!(context.events_count, 1);
         assert_eq!([context.watch_offset, context.watch_count], [0, 0]);
+        assert_eq!([context.route_offset, context.route_len], [0, 0]);
         let input_base = ARENA_END - out.len() as u32;
         let start = (context.events_offset - input_base) as usize;
         let event: InputEvent = bytemuck::pod_read_unaligned(&out[start..start + 32]);
@@ -510,6 +539,7 @@ mod tests {
         write_input_region(
             None,
             &[],
+            "",
             &mut queue,
             BUDGET,
             ARENA_END,
@@ -522,6 +552,7 @@ mod tests {
         write_input_region(
             None,
             &[],
+            "",
             &mut queue,
             BUDGET,
             ARENA_END,
@@ -530,5 +561,42 @@ mod tests {
         );
         assert_eq!(context.events_count, 1);
         assert!(!queue.has_waking_events());
+    }
+
+    // Catches a splice that takes the room of the events on the smallest arena with every watch and the longest route, which
+    // would hold back every event of a frame that pastes.
+    #[test]
+    fn the_largest_splice_on_the_smallest_arena_leaves_room_for_an_event_and_its_text() {
+        let budget = MIN_FRAME_ARENA_SIZE / MAX_HOST_INPUT_DIVISOR;
+        let watch_count = max_watch_entries(MIN_FRAME_ARENA_SIZE) as usize;
+        let watches = vec![WatchEntry::default(); watch_count];
+        let route = ["/", &"r".repeat(MAX_ROUTE_LEN - 1)].concat();
+        let max_inserted = calculate_max_inserted(budget, watch_count, route.len());
+        let inserted = "p".repeat(max_inserted);
+        let splice = TextSpliceInput {
+            splice: TextSplice {
+                field_id: 7,
+                inserted_len: max_inserted as u32,
+                ..TextSplice::default()
+            },
+            inserted: &inserted,
+        };
+        let mut queue = InputQueue::default();
+        queue.push_text(&"t".repeat((MIN_EVENT_ROOM - EVENT_BYTES) as usize), 0);
+        let mut context = FrameContext::default();
+        let mut out = Vec::new();
+        write_input_region(
+            Some(&splice),
+            &watches,
+            &route,
+            &mut queue,
+            budget,
+            ARENA_END,
+            &mut context,
+            &mut out,
+        );
+        assert!(out.len() as u32 <= budget);
+        assert_eq!(context.events_count, 1);
+        assert!(queue.events.is_empty());
     }
 }

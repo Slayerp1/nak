@@ -47,6 +47,55 @@ fn a_link_carries_its_key_in_one_nak_key_parameter_cut_out_of_the_route() {
 }
 
 #[test]
+fn a_fragment_stays_out_of_the_wire_route_and_shares_its_budget_and_its_check() {
+    let key = "ab".repeat(KEY_SIZE);
+    let link = format!("nak://example.org/doom/level?x=1&nak-key={key}#y");
+    let remote = RemoteAddress::parse(&link).unwrap();
+    assert_eq!(remote.route(), "/doom/level?x=1");
+    assert_eq!(remote.key(), Some(&[0xAB; KEY_SIZE]));
+    assert_eq!(remote.fragment.as_deref(), Some("y"));
+    assert_eq!(
+        RemoteAddress::parse(&remote.to_string()),
+        Ok(remote.clone())
+    );
+    assert_eq!(
+        remote.format_without_key(),
+        "nak://example.org/doom/level?x=1#y"
+    );
+
+    let empty_fragment = RemoteAddress::parse("nak://h/p#").unwrap();
+    assert_eq!(empty_fragment.fragment.as_deref(), Some(""));
+    assert_ne!(empty_fragment, RemoteAddress::parse("nak://h/p").unwrap());
+
+    let long_path = format!("nak://h/{}#{}", "p".repeat(4000), "f".repeat(100));
+    assert!(RemoteAddress::parse(&long_path).is_err());
+    assert!(RemoteAddress::parse("nak://h/p#a\u{7}b").is_err());
+}
+
+#[test]
+fn the_guest_route_is_the_path_after_the_slug_with_the_query_and_the_fragment() {
+    let rows = [
+        (
+            "nak://example.org/doom/level?x=1#y",
+            "doom",
+            Some("/level?x=1#y"),
+        ),
+        ("nak://example.org/doom?x=1#top", "doom", Some("/?x=1#top")),
+        ("nak://example.org/doom", "doom", Some("/")),
+        ("nak://example.org/a/b?q#f", "", Some("/a/b?q#f")),
+        ("nak://example.org/doomed", "doom", None),
+    ];
+    for (link, slug, expected) in rows {
+        let remote = RemoteAddress::parse(link).unwrap();
+        assert_eq!(
+            remote.format_guest_route(slug).as_deref(),
+            expected,
+            "{link} with the slug {slug:?}"
+        );
+    }
+}
+
+#[test]
 fn a_link_off_the_rules_of_the_host_the_port_the_key_or_the_route_does_not_parse() {
     let key = "ab".repeat(KEY_SIZE);
     let rejected = [
@@ -79,6 +128,10 @@ fn a_link_off_the_rules_of_the_host_the_port_the_key_or_the_route_does_not_parse
         "nak://[64:ff9b::224.0.0.1]/hello".to_owned(),
         "nak://host/a b".to_owned(),
         "nak://host/a\u{7}b".to_owned(),
+        "nak://nak.example//hello".to_owned(),
+        "nak://host/a/../b".to_owned(),
+        "nak://host/./doom".to_owned(),
+        "nak://h/%2e/doom".to_owned(),
         format!("nak://host/{}", "p".repeat(MAX_ROUTE_LEN)),
         "http://host/hello".to_owned(),
     ];
@@ -177,7 +230,6 @@ fn the_title_of_a_loading_link_is_its_first_segment_or_its_host() {
     for (link, title) in [
         ("nak://nak.example/docs/page?x=1", "docs"),
         ("nak://nak.example/?x=1", "nak.example"),
-        ("nak://nak.example//hello", "nak.example"),
         ("nak://[::1]:9000", "[::1]"),
     ] {
         assert_eq!(

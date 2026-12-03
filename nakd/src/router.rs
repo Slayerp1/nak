@@ -16,10 +16,11 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
+use nak_abi::route::{decode_percent, split_query_params};
 use nak_abi::wire::{
     CONTENT_BYTES, CONTENT_UTF8, MAX_SQE_RECV_LEN, OUTCOME_APP_ERROR, OUTCOME_OK,
     OUTCOME_RETRY_1RTT, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR,
-    TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, decode_percent, split_query_params,
+    TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
 };
 
 use crate::catalog::Catalog;

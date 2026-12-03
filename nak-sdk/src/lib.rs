@@ -891,7 +891,7 @@ pub const fn calculate_app_id(name: &str) -> [u8; 16] {
 /// Non-zero initializers place the entire `App` symbol into `.data` in the `.nak` image, so zero-initialize any `App`
 /// holding a large `TextBuffer` or array and set non-zero defaults when `frame.is_first_frame()` is `true`.
 /// Optional trailing region overrides accept `stack_size` (default 256 KB, max 4 MB),
-/// `frame_arena_size` (default 1 MB, max 16 MB), `heap_size` (default 1 MB, max 64 MB), and
+/// `frame_arena_size` (default 1 MB, at least 64 KB, max 16 MB), `heap_size` (default 1 MB, max 64 MB), and
 /// `app_version` (default 1), with memory sizes rounded up to 16 KB pages by `nak-pack`.
 /// `title` (1 to 128 bytes) and `description` (1 to 512 bytes) name the app, and an empty literal
 /// or one with a control, BiDi, line or paragraph separator or private use character fails the

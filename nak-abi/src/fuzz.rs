@@ -1,20 +1,22 @@
 extern crate std;
 
+use std::string::ToString;
 use std::vec;
 
 use crate::nak_file::{
     MAX_DESCRIPTION_SIZE, MAX_IMAGE_SIZE, MAX_TITLE_SIZE, NakHeader, SectionLayout,
     is_forbidden_metadata_char, parse_nak_envelope, parse_trailing_tlv, strip_sym_tag,
 };
+use crate::route::{decode_percent, split_query_params, split_route};
 use crate::wire::{
     Flight1RequestHeader, Flight1ResponseHeader, MAX_CATALOG_PEER_URL_LEN,
     MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MAX_ROUTE_LEN, MAX_SLUG_LEN,
     MAX_SQE_META_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, MAX_UPSTREAM_META_LEN,
     MUX_MAX_FIELD, MuxFrameHeader, REQ_FLAG_0RTT, RequestHeader, ResponseHeader, WIRE_OP_ACTION,
-    WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_QUERY, WIRE_OP_STREAM, decode_percent,
-    is_valid_slug, parse_catalog, split_query_params, validate_flight1_request_header,
-    validate_flight1_response_header, validate_meta_bytes, validate_request_header,
-    validate_response_header, validate_upstream_request_header,
+    WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_QUERY, WIRE_OP_STREAM, is_valid_slug,
+    parse_catalog, validate_flight1_request_header, validate_flight1_response_header,
+    validate_meta_bytes, validate_request_header, validate_response_header,
+    validate_upstream_request_header,
 };
 use crate::{decode_pubkey_hex, encode_pubkey_hex};
 
@@ -126,6 +128,9 @@ pub fn check_meta_and_query(data: &[u8]) {
         assert!(decode_percent(key, &mut vec![0; key.len()]).is_some());
         assert!(decode_percent(value, &mut vec![0; value.len()]).is_some());
     }
+    let parts = split_route(text);
+    assert_eq!(parts.to_string(), text);
+    let _ = parts.check();
 }
 
 pub fn check_catalog(data: &[u8]) {

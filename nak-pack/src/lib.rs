@@ -15,10 +15,11 @@ use nak_abi::delegation::{
     MAX_DELEGATION_TBS_LEN, encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert,
 };
 use nak_abi::nak_file::{
-    ARENA_CODE_OFFSET, HeaderError, MAX_DESCRIPTION_SIZE, MAX_TITLE_SIZE, MetadataTextError,
-    NAK_MAGIC, NakHeader, NakManifestSection, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
-    SYM_NAME_BYTE_RANGE, SYM_TAG_PREFIX, SYM_TAG_SIZE, SectionLayout, TLV_TAG_DESCRIPTION,
-    TLV_TAG_TITLE, parse_nak_envelope, read_padded_metadata, validate_metadata_str,
+    ARENA_CODE_OFFSET, HeaderError, MAX_DESCRIPTION_SIZE, MAX_TITLE_SIZE, MIN_FRAME_ARENA_SIZE,
+    MetadataTextError, NAK_MAGIC, NakHeader, NakManifestSection, OS_PAGE_SIZE, SIG_DOMAIN,
+    SIGNED_HEADER_SIZE, SYM_NAME_BYTE_RANGE, SYM_TAG_PREFIX, SYM_TAG_SIZE, SectionLayout,
+    TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, parse_nak_envelope, read_padded_metadata,
+    validate_metadata_str,
 };
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
@@ -374,7 +375,7 @@ fn build_header(guest: &GuestElf<'_>, pubkey: [u8; 32]) -> Result<NakHeader, Pac
         data_size,
         bss_size: guest.bss.map_or(0, |s| s.size),
         stack_size: round_up_to_page(m.stack_size),
-        frame_arena_size: round_up_to_page(m.frame_arena_size),
+        frame_arena_size: round_up_to_page(m.frame_arena_size).max(MIN_FRAME_ARENA_SIZE),
         heap_size: round_up_to_page(m.heap_size),
         pubkey,
         signature: [0; 64],
@@ -621,6 +622,21 @@ mod tests {
             Some(PackError::MalformedElf("section table")),
             "ELF cut to half its length"
         );
+    }
+
+    #[test]
+    fn a_manifest_that_asks_for_a_frame_arena_below_the_minimum_packs_the_minimum() {
+        build_guests();
+        let mut elf = read_guest_elf("hello");
+        let manifest = read_u32(
+            &elf,
+            find_section_header(&elf, ".nak_manifest") + offset_of!(Elf32Shdr, sh_offset),
+        );
+        let arena_at = manifest as usize + offset_of!(NakManifestSection, frame_arena_size);
+        elf[arena_at..arena_at + 4].copy_from_slice(&OS_PAGE_SIZE.to_le_bytes());
+        let image = pack(&elf, &TEST_KEY).unwrap().image;
+        let header = parse_nak_envelope(&image).unwrap().header;
+        assert_eq!(header.frame_arena_size, MIN_FRAME_ARENA_SIZE);
     }
 
     // Verifies signed TLV emission for manifest and CLI title/description fields, plus NUL-padding and BiDi checks.

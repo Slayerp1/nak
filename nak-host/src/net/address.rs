@@ -1,11 +1,13 @@
-//! Parser and formatter for `nak/1` URLs, pinned `nak-key` query parameters, and target IP reachability rules.
-//! Literal IPs allow local dev ranges, while DNS names other than `localhost` must resolve to globally reachable IPs.
+//! Parser and formatter for `nak/1` URLs, pinned `nak-key` query parameters, the `#fragment` kept in the client, and
+//! target IP reachability rules. Literal IPs allow local dev ranges, while DNS names other than `localhost` must resolve
+//! to globally reachable IPs.
 
 use std::borrow::Cow;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use nak_abi::delegation::validate_dns_name;
+use nak_abi::route::{RouteError, RouteParts, split_route, strip_slug};
 use nak_abi::wire::{DEFAULT_PORT, MAX_ROUTE_LEN};
 use nak_abi::{PUBKEY_HEX_LEN, PubkeyHexError, decode_pubkey_hex, encode_pubkey_hex};
 
@@ -39,22 +41,25 @@ impl fmt::Display for Host {
     }
 }
 
+#[rustfmt::skip]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteAddress {
-    host: Host,
-    port: u16,
+    host     : Host,
+    port     : u16,
     /// Normalized `/path?query` sent on the wire, stripped of `nak-key` and any `#fragment`.
-    route: String,
-    key: Option<[u8; KEY_SIZE]>,
+    route    : String,
+    key      : Option<[u8; KEY_SIZE]>,
+    /// `Some("")` keeps an address that ends in `#` apart from one without it.
+    fragment : Option<String>,
 }
 
 impl RemoteAddress {
     pub fn parse(text: &str) -> Result<Self, String> {
         let rest = strip_scheme(text)
             .ok_or_else(|| format!("URL '{text}' must start with {NAK_SCHEME}"))?;
-        let rest = rest.split_once('#').map_or(rest, |(before, _)| before);
-        let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
-        let (authority, tail) = rest.split_at(authority_end);
+        let location = split_route(rest);
+        let authority_end = location.path.find('/').unwrap_or(location.path.len());
+        let (authority, path) = location.path.split_at(authority_end);
         let (host, port) = split_authority(authority, text)?;
         let host = parse_host(host, text)?;
         let port = match port {
@@ -65,37 +70,39 @@ impl RemoteAddress {
                 .filter(|&port| port != 0)
                 .ok_or_else(|| format!("invalid port '{port}' in {text}"))?,
         };
-        let (path, query) = match tail.split_once('?') {
-            Some((path, query)) => (path, Some(query)),
-            None => (tail, None),
-        };
         let path = if path.is_empty() { "/" } else { path };
-        let (query, key) = match query {
+        let (query, key) = match location.query {
             Some(query) => cut_key(query, text)?,
             None => (None, None),
         };
-        let route = match query {
-            Some(query) => format!("{path}?{query}"),
-            None => path.to_owned(),
+        let parts = RouteParts {
+            path,
+            query: query.as_deref(),
+            fragment: location.fragment,
         };
-        if route.len() > MAX_ROUTE_LEN {
-            return Err(format!(
-                "path in {text} exceeds the {MAX_ROUTE_LEN}-byte limit"
-            ));
+        parts.check().map_err(|error| match error {
+            RouteError::TooLong => format!(
+                "the path, query and fragment of {text} pass the {MAX_ROUTE_LEN}-byte limit"
+            ),
+            RouteError::Character(ch) => {
+                format!("{text} contains the character U+{:04X}", u32::from(ch))
+            }
+            RouteError::DotSegment => format!("the path of {text} holds a . or .. segment"),
+            RouteError::EmptySegment => {
+                format!("the path of {text} holds an empty segment (//)")
+            }
+        })?;
+        let route = RouteParts {
+            fragment: None,
+            ..parts
         }
-        if route
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
-        {
-            return Err(format!(
-                "path in {text} contains a control or whitespace character"
-            ));
-        }
+        .to_string();
         Ok(Self {
             host,
             port,
             route,
             key,
+            fragment: location.fragment.map(str::to_owned),
         })
     }
 
@@ -132,6 +139,10 @@ impl RemoteAddress {
     pub fn format_without_key(&self) -> String {
         let mut text = String::new();
         self.write_location(&mut text).expect("writing to a String");
+        if let Some(fragment) = &self.fragment {
+            text.push('#');
+            text.push_str(fragment);
+        }
         text
     }
 
@@ -155,6 +166,17 @@ impl RemoteAddress {
         format_host_with_port(&self.host.format_server_name(), self.port)
     }
 
+    /// `None` when `slug` does not head the path.
+    pub fn format_guest_route(&self, slug: &str) -> Option<String> {
+        let parts = split_route(&self.route);
+        let route = RouteParts {
+            path: strip_slug(parts.path, slug)?,
+            query: parts.query,
+            fragment: self.fragment.as_deref(),
+        };
+        Some(route.to_string())
+    }
+
     fn write_location(&self, out: &mut impl fmt::Write) -> fmt::Result {
         write!(out, "{NAK_SCHEME}{}", self.host)?;
         if self.port != DEFAULT_PORT {
@@ -175,6 +197,9 @@ impl fmt::Display for RemoteAddress {
                 "{separator}{KEY_PARAMETER}={}",
                 core::str::from_utf8(&hex).expect("ASCII hex digits")
             )?;
+        }
+        if let Some(fragment) = &self.fragment {
+            write!(f, "#{fragment}")?;
         }
         Ok(())
     }

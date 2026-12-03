@@ -375,9 +375,10 @@ impl<J> Drop for WorkerPool<J> {
 }
 
 impl<J> PoolState<J> {
-    /// Polls for a job for `POOL_SPIN` while submits are dense, jobs are quick and no other worker spins. A spinner
-    /// that takes a job lowers `has_spinner` under the lock, so a submit sees only a spinner still free. One that
-    /// finds no job lowers it before `wait_for_job` takes the lock, which reads the queue again.
+    /// Polls for a job for `POOL_SPIN` while submits are dense, jobs are quick and another worker is not spinning. A
+    /// spinner that takes a job lowers `has_spinner` under the lock, so a submit sees only a spinner still free. One
+    /// that does not find a job lowers it before `wait_for_job` takes the lock, which reads the queue and the stop
+    /// flag again.
     fn spin_for_job(&self) -> Option<PoolJob<J>> {
         if !self.is_dense.load(Ordering::Relaxed) || self.has_spinner.swap(true, Ordering::SeqCst) {
             return None;
@@ -386,15 +387,11 @@ impl<J> PoolState<J> {
         loop {
             if self.queued.load(Ordering::SeqCst) > 0
                 && let Ok(mut guard) = self.queue.try_lock()
+                && let Some(job) = guard.jobs.pop_front()
             {
-                if guard.stop {
-                    break;
-                }
-                if let Some(job) = guard.jobs.pop_front() {
-                    self.queued.fetch_sub(1, Ordering::SeqCst);
-                    self.has_spinner.store(false, Ordering::SeqCst);
-                    return Some(job);
-                }
+                self.queued.fetch_sub(1, Ordering::SeqCst);
+                self.has_spinner.store(false, Ordering::SeqCst);
+                return Some(job);
             }
             if Instant::now() >= deadline {
                 break;
@@ -809,10 +806,13 @@ impl IoLoop {
                     .map(|at| at.saturating_duration_since(now))
             };
             let polled = self.poll.poll(&mut events, timeout);
-            self.is_waiting.store(false, Ordering::SeqCst);
+            // @INVARIANT Every write of the wait flag is a swap, so each one reads the write before it and a send that
+            // found the flag down is ordered before the next `try_recv` whatever orderings the channel uses inside
+            self.is_waiting.swap(false, Ordering::SeqCst);
             match polled {
                 Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                // An interrupted poll runs an empty turn, which sends what the completions taken before it produced
+                Err(error) if error.kind() == ErrorKind::Interrupted => events.clear(),
                 Err(error) => return Err(error),
             }
             if self.stop.load(Ordering::Relaxed) {
@@ -877,7 +877,7 @@ impl IoLoop {
     }
 
     /// Raises the wait flag and then takes what came before it went up, since those sends found the flag down and
-    /// wrote no wake. Returns `true` when a completion came, with the flag down, so the next poll does not wait.
+    /// did not write a wake. Returns `true` when a completion came, with the flag down, so the next poll does not wait.
     fn take_completions_before_wait(&mut self, now: Instant) -> bool {
         self.is_waiting.swap(true, Ordering::SeqCst);
         let mut has_completed = false;
@@ -886,7 +886,7 @@ impl IoLoop {
             has_completed = true;
         }
         if has_completed {
-            self.is_waiting.store(false, Ordering::SeqCst);
+            self.is_waiting.swap(false, Ordering::SeqCst);
         }
         has_completed
     }

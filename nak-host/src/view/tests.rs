@@ -977,6 +977,7 @@ fn a_version_under_the_floor_fails_with_a_page_of_both_numbers() {
     assert!(matches!(older.find_pin_failure(), Some((_, error)) if *error == rollback));
     render_page(&mut older, PINNED_SECS * 1000);
     assert!(has_page_text(&older, "30003") && has_page_text(&older, "50005"));
+    assert!(find_pin_failure_button(&older, PinFailureAction::Leave).is_some());
 }
 
 // Catches a damaged store that lets a load leave, and one that blocks a local file
@@ -1000,7 +1001,7 @@ fn a_damaged_store_fails_a_nak_address_before_its_command_leaves_and_a_local_fil
     assert_eq!(local.get_guest().unwrap().key_status(), KeyStatus::File);
 }
 
-// Catches a link that reaches Trust new key because another window saved a pin of its host while it loaded
+// Catches a link that reaches Trust this key because another window saved a pin of its host while it loaded
 #[test]
 fn a_link_whose_host_got_another_pin_during_its_load_fails_as_a_link() {
     let mut pins = build_memory_pins();

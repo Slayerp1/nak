@@ -242,46 +242,49 @@ pub fn build_pin_failure_page(
                 shown,
                 source: KeySource::Server,
             } => {
-                write_line(ui, &format!("{host} showed another key than the one saved for it"));
+                write_line(ui, &format!("{host} answered with a different key from the one saved for it"));
                 write_saved_key(ui, saved, now_secs);
-                write_key(ui, "New key", shown);
+                write_key(ui, "New key from the server", shown);
                 write_buttons(
                     ui,
                     &[
                         (PIN_LEAVE, "Leave"),
                         (PIN_RELOAD, "Reload"),
-                        (PIN_TRUST_NEW_KEY, "Trust new key"),
+                        (PIN_TRUST_NEW_KEY, "Trust this key"),
                     ],
                 );
-                write_line(ui, "Trust it only when the publisher told you about the new key through another channel");
+                write_line(ui, &format!(
+                    "Someone else may be impersonating {host}. Trust this key only if the publisher confirmed the change through another channel"
+                ));
             }
             LoadError::PinMismatch {
                 saved,
                 shown,
                 source: KeySource::Link,
             } => {
-                write_line(ui, &format!("This link names another key than the one saved for {host}"));
+                write_line(ui, &format!("This link asks for a different key from the one saved for {host}"));
                 write_saved_key(ui, saved, now_secs);
-                write_key(ui, "Key of the link", shown);
+                write_key(ui, "Key in this link", shown);
                 write_buttons(
                     ui,
                     &[
-                        (PIN_OPEN_WITHOUT_LINK_KEY, "Open without the link key"),
+                        (PIN_OPEN_WITHOUT_LINK_KEY, "Open with saved key"),
                         (PIN_LEAVE, "Leave"),
                     ],
                 );
             }
             LoadError::Rollback { floor, version } => {
                 write_line(ui, &format!(
-                    "{host} sent version {version} of this app, and this computer already ran version {floor}"
+                    "{host} sent an older version of this app ({version}) after this computer already ran version {floor}"
                 ));
-                write_buttons(ui, &[(PIN_RELOAD, "Reload")]);
+                write_line(ui, "nak blocks older app versions so a server cannot roll an app back");
+                write_buttons(ui, &[(PIN_LEAVE, "Leave"), (PIN_RELOAD, "Reload")]);
             }
             LoadError::PinStore(PinStoreError::Damaged(reason)) => {
-                write_line(ui, "nak cannot read its saved keys, and it opens nak:// addresses again once it can");
+                write_line(ui, "nak cannot read its saved host keys, so nak:// addresses are blocked until the file is fixed or reset");
                 write_line(ui, reason);
-                write_buttons(ui, &[(PIN_START_NEW_STORE, "Start a new pin store")]);
-                write_line(ui, "The old file stays in the data folder under another name");
+                write_buttons(ui, &[(PIN_START_NEW_STORE, "Reset saved keys")]);
+                write_line(ui, "The unreadable file is kept in your data folder under a backup name, and hosts will save their keys again on next visit");
             }
             LoadError::PinStore(PinStoreError::Newer) => write_line(
                 ui,
@@ -371,7 +374,7 @@ struct SettingStyles {
 fn write_saved_key(ui: &mut Ui<&mut LayoutSolver>, saved: &HostPin, now_secs: u64) {
     let label = format_pinned_date(saved.pinned_at, now_secs).map_or_else(
         || "Saved key".to_owned(),
-        |date| format!("Saved key, saved since {date}"),
+        |date| format!("Saved key (since {date})"),
     );
     write_key(ui, &label, &saved.genesis);
 }

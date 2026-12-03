@@ -58,7 +58,7 @@ This builds `nak` and opens its built-in home page (`about:home`).
 cargo run --release -p nak-pack -- keygen dev.key
 ```
 
-You only need to generate `dev.key` once (keep it secret and out of version control). Its public key is your publisher identity across all apps you sign. Clients verify publisher-signed delegation certificates for domain-bound servers and app signatures on load and reload, and URLs can pin it directly with `?nak-key=<pubkey>` (64 lowercase hex digits).
+You only need to generate `dev.key` once (keep it secret and out of version control). Its public key is your publisher identity across all apps you sign. Clients verify publisher-signed delegation certificates for domain-bound servers and app signatures on load and reload, and URLs can pin it directly with `?nak-key=<pubkey>` (64 lowercase hex digits). For public hosts, the client also saves the publisher key on first visit and refuses later loads if the key changes or an app version goes backward, while leaving `localhost` and private addresses unpinned for local development.
 
 ### 3. Build, pack, and open an example app
 

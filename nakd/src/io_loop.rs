@@ -65,6 +65,10 @@ const MAX_SUBMIT_GAP_SAMPLE: Duration = Duration::from_millis(1);
 // @PERF With one spinner of 50 µs a small query at 64 connections costs the 5600 29.8 µs of CPU over TCP and 33.4 µs over
 // QUIC, against 32.2 µs and 34.7 µs with two spinners, at 160,975 and 215,350 requests/s
 const POOL_SPIN: Duration = Duration::from_micros(50);
+// @PERF On 2 CPUs of the 5600 a spinner took half the machine from the network threads: a small request at 8 connections
+// went from 23.2 to 32.5 µs of CPU over TCP and from 27.6 to 37.4 µs over QUIC, and the p99 of QUIC at 64 connections from
+// 1.24 to 6.43 ms. On 4 CPUs at 64 connections it went from 23.2 to 20.9 µs over TCP and from 26.1 to 22.4 µs over QUIC
+const MIN_SPIN_CPUS: usize = 4;
 // @PERF The same run of the 5600, where a router job of a small query returns inside 30 µs
 const COMPLETION_SPIN: Duration = Duration::from_micros(30);
 const LOG_PREFIX: &str = "[nakd]";
@@ -257,6 +261,7 @@ struct PoolState<J> {
     queued      : AtomicUsize,
     has_spinner : AtomicBool,
     is_dense    : AtomicBool,
+    can_spin    : bool,
 }
 
 struct WorkerPool<J> {
@@ -282,6 +287,7 @@ impl<J: Send + 'static> WorkerPool<J> {
             queued: AtomicUsize::new(0),
             has_spinner: AtomicBool::new(false),
             is_dense: AtomicBool::new(false),
+            can_spin: thread::available_parallelism().is_ok_and(|cpus| can_spin_on(cpus.get())),
         });
         let run_job = Arc::new(run_job);
         let mut threads = Vec::with_capacity(count);
@@ -322,9 +328,10 @@ impl<J> WorkerPool<J> {
             let now = Instant::now();
             if let Some(last) = guard.last_submit {
                 guard.submit_gap = calculate_submit_gap(guard.submit_gap, now - last);
-                state
-                    .is_dense
-                    .store(guard.submit_gap <= DENSE_SUBMIT_GAP, Ordering::Relaxed);
+                state.is_dense.store(
+                    state.can_spin && guard.submit_gap <= DENSE_SUBMIT_GAP,
+                    Ordering::Relaxed,
+                );
             }
             guard.last_submit = Some(now);
             guard.jobs.push_back(job);
@@ -1518,6 +1525,11 @@ fn run_pool_worker<J>(
             job.reply.send(completion);
         }
     }
+}
+
+/// A pool spins, and its network thread spins for completions, only on a machine of `MIN_SPIN_CPUS` or more.
+fn can_spin_on(cpus: usize) -> bool {
+    cpus >= MIN_SPIN_CPUS
 }
 
 /// A parked worker is woken when the queue holds more jobs than the spinner can take.

@@ -832,6 +832,16 @@ fn the_gap_of_submits_turns_dense_under_short_gaps_and_sparse_under_long_ones_wi
 }
 
 #[test]
+fn a_pool_spins_only_on_a_machine_of_4_or_more_cpus() {
+    for cpus in [1, 2, 3] {
+        assert!(!can_spin_on(cpus), "{cpus}");
+    }
+    for cpus in [4, 12, 64] {
+        assert!(can_spin_on(cpus), "{cpus}");
+    }
+}
+
+#[test]
 fn a_submit_wakes_a_parked_worker_when_the_queue_holds_more_jobs_than_the_spinner() {
     assert!(wakes_parked_worker(1, 2, true));
     assert!(!wakes_parked_worker(1, 1, true));

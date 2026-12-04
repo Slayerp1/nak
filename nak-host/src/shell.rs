@@ -22,7 +22,7 @@ use crate::glyphs::HostFonts;
 use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::HostEnvironment;
 use crate::layout::{
-    ClipRect, FocusedField, FontMetrics, GroupStep, InvalidLink, LayoutSolveResult, LayoutSolver,
+    ClipRect, FocusedField, FontMetrics, GroupStep, InvalidTarget, LayoutSolveResult, LayoutSolver,
     OpenLayer, PressDismissals, SizeMetrics, TextPos, TextSelection, TipTrigger,
     measure_text_width,
 };
@@ -3757,7 +3757,7 @@ impl Shell {
     fn follow_link_target(
         &mut self,
         index: usize,
-        target: Result<String, InvalidLink>,
+        target: Result<String, InvalidTarget>,
         in_background: bool,
         window_w: u32,
         window_h: u32,
@@ -5632,7 +5632,7 @@ struct WindowInput {
 struct LinkPress {
     view_index: usize,
     id: u64,
-    target: Result<String, InvalidLink>,
+    target: Result<String, InvalidTarget>,
     button: MouseButton,
 }
 

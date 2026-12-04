@@ -124,6 +124,7 @@ impl EncodedImages {
         if len == 0 {
             pictures.push(EncodedPicture {
                 size_word: 0,
+                is_path: false,
                 id: EncodedId {
                     entry: [0; 2],
                     generation: 0,
@@ -395,10 +396,13 @@ pub struct EncodedId {
     pub generation: u64,
 }
 
-/// A picture of a frame Pass 0 read from encoded bytes, with the size its header gives and the bytes it shows.
+/// A picture of a frame Pass 0 read from encoded bytes, with the size its header gives and the bytes it shows. `is_path`
+/// marks the slot of a picture by path, which takes the size 0 and the id 0 of a broken picture until its file arrives and
+/// fits in the padding after `size_word`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EncodedPicture {
     pub(crate) size_word: u32,
+    pub(crate) is_path: bool,
     pub(crate) id: EncodedId,
 }
 
@@ -658,6 +662,7 @@ struct EncodedImage {
 fn push_picture(pictures: &mut Vec<EncodedPicture>, entry: [u32; 2], image: &EncodedImage) -> u32 {
     pictures.push(EncodedPicture {
         size_word: image.header.map_or(0, ImageHeader::to_size_word),
+        is_path: false,
         id: EncodedId {
             entry,
             generation: image.generation,

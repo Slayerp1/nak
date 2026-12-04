@@ -890,6 +890,17 @@ fn measure_showcase_render() {
 
 #[test]
 #[ignore]
+fn measure_pictures_render_by_bytes_and_by_path() {
+    for name in ["pictures_by_bytes", "pictures_by_path"] {
+        let mut instance = load_guest(name);
+        measure(&format!("{name} render()"), "instruction", || {
+            u64::from(render_guest(&mut instance))
+        });
+    }
+}
+
+#[test]
+#[ignore]
 fn measure_showcase_solve_at_the_top() {
     let mut instance = load_guest("showcase");
     render_guest(&mut instance);

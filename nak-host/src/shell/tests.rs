@@ -1901,7 +1901,7 @@ fn the_address_preview_shows_the_target_of_the_link_under_the_pointer_or_the_foc
             "",
             &[sized_card][..],
             id("sized_card"),
-            Some(InvalidLink::Empty.to_string()),
+            Some(InvalidTarget::Empty.to_string()),
         ),
         (
             "/a\u{202E}b",

@@ -107,14 +107,14 @@ use nak_abi::element::{
     EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
     FONT_STRIKETHROUGH, FONT_UNDERLINE, IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL,
     IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED,
-    IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_CENTER, LAYER_ALIGN_END, LAYER_ALIGN_INSIDE,
-    LAYER_ALIGN_MASK, LAYER_ALIGN_START, LAYER_SIDE_BLOCK_END, LAYER_SIDE_BLOCK_START,
-    LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START, LAYER_SIDE_MASK, LAYOUT_EXPAND_H,
-    LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X,
-    LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
-    LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
-    MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_VIEW_PERMILLE, PLACEMENT_MASK,
-    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY,
+    IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT, IMAGE_TRANSPARENCY_SHIFT,
+    LAYER_ALIGN_CENTER, LAYER_ALIGN_END, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_ALIGN_START,
+    LAYER_SIDE_BLOCK_END, LAYER_SIDE_BLOCK_START, LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START,
+    LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT,
+    LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
+    LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
+    MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_VIEW_PERMILLE,
+    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY,
     PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_BANNER, ROLE_BUTTON,
     ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_LISTBOX, ROLE_MENU, ROLE_MENU_ITEM,
     ROLE_OPTION, ROLE_PROGRESS, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB,
@@ -313,6 +313,7 @@ pub struct Ui<S> {
     painted_theme        : &'static Theme,
     disabled_cursor_ext  : u32,
     tooltip_ext          : u32,
+    path_record          : PathRecord,
     viewport             : [u16; 2],
     valid_ranges         : [ValidRange; 2],
 }
@@ -343,6 +344,10 @@ impl<S: ElementSink> Ui<S> {
             painted_theme: theme,
             disabled_cursor_ext: 0,
             tooltip_ext: 0,
+            path_record: PathRecord {
+                style_ext_idx: u32::MAX,
+                ext_idx: 0,
+            },
             viewport: [frame.viewport_w, frame.viewport_h],
             valid_ranges: [ValidRange {
                 min: 0,
@@ -476,6 +481,42 @@ impl<S: ElementSink> Ui<S> {
         element.layout_flags = with_leaf_kind(element.layout_flags, LEAF_PIXELS);
         element.role = ROLE_IMAGE;
         if !self.overflow && !self.sink.write_picture(&mut element, bytes) {
+            self.overflow = true;
+        }
+        self.emit(element);
+    }
+
+    /// Emits a picture fetched from the View's origin at `path` (a PNG, JPEG, or WebP file). The same fit modes,
+    /// `Style::pixelated`, and `Style::opacity` as `pixels` apply.
+    ///
+    /// `path` accepts any `TextSource`, as in `text` (such as a literal, `format_args!`, or a tuple like
+    /// `("/photos/", id, ".webp")`), and must start with `/`. A `?query` stays part of the path, while a `#fragment`
+    /// is stripped.
+    ///
+    /// Until the file header arrives, the picture has a natural size of 0 by 0 and shows the style's `bg`, then takes
+    /// the size reported by the header. Setting `Style::w` and `Style::h` prevents layout shift while pictures load.
+    /// Fetches do not carry credentials, so private pictures should use a signed path issued by the server in an
+    /// authenticated `Query`.
+    ///
+    /// In a guest, borrowed strings are stored by address and read by Pass 0 after `render()` returns. String literals
+    /// and `static`s work directly, while a `&str` pointing to the call stack or outside guest memory fails the frame
+    /// with `EncodedImageOutOfBounds`. Characters, integers, `format_args!`, and tuple parts (including stack `&str`s
+    /// inside tuples) are copied into the Frame Arena automatically. Reusing a mutable buffer in `.data`, `.bss`, or
+    /// the heap across multiple `image_path` calls in one frame gives every leaf that buffer's final bytes. Paths in a
+    /// frame count against its text budget.
+    ///
+    /// A path that is empty, exceeds `MAX_ROUTE_LEN` (4096 bytes), is not valid UTF-8, or fails path syntax checks
+    /// draws the broken image (the style's `bg` in the box, natural size 0 by 0) with a row in the Network tab of
+    /// DevTools, without failing the frame. The same applies when the View has no origin or the file cannot be fetched
+    /// or decoded.
+    pub fn image_path(&mut self, style: impl IntoStyle, path: impl TextSource) {
+        let style = style.into_path_style(self);
+        let mut element = self.build_element(style);
+        element.layout_flags = with_leaf_kind(element.layout_flags, LEAF_PIXELS);
+        element.role = ROLE_IMAGE;
+        // A leaf whose record did not find room reads as an encoded file made of the bytes of its path, so it ends the frame
+        self.overflow |= element.ext_idx == 0;
+        if !self.overflow && !path.write_into(&mut self.sink, &mut element) {
             self.overflow = true;
         }
         self.emit(element);
@@ -1988,6 +2029,22 @@ impl<S: ElementSink> Ui<S> {
         } else {
             self.sink.write_ext(record)
         }
+    }
+
+    // @PERF The source merges into the record of a `Style` once per frame and style. Merged on every call, a list of 500
+    // pictures by path ran 361,883 instructions a render against 13,227 through `image_bytes`. It joins its caller as
+    // `bake` does, since out of line it took the Ui and kept the fields of the Ui in memory for every picture of the loop
+    #[inline(always)]
+    fn write_path_record(&mut self, style: Style) -> u32 {
+        core::hint::cold_path();
+        let source = IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT;
+        let merged = style.to_ext().with_image_mode(source, IMAGE_SOURCE_MASK);
+        let ext_idx = self.bake(merged).element.ext_idx;
+        self.path_record = PathRecord {
+            style_ext_idx: style.element.ext_idx,
+            ext_idx,
+        };
+        ext_idx
     }
 
     #[inline]
@@ -4356,6 +4413,14 @@ struct SwitchPaint {
     label   : u32,
 }
 
+/// The record of the last style a picture by path took in a frame, as the `ext_idx` of the style and of its record with the
+/// source. A `style_ext_idx` of `u32::MAX` matches no style, and an `ext_idx` of 0 is a record that found no room.
+#[derive(Copy, Clone)]
+struct PathRecord {
+    style_ext_idx: u32,
+    ext_idx: u32,
+}
+
 /// The record a `Style<Ext>` names once merged with the record of its base, with a `len` of 0 when no component is left.
 struct MergedRecord {
     words: [u32; MAX_EXT_RECORD_WORDS],
@@ -4700,7 +4765,10 @@ const fn is_top_layer(flags: u32) -> bool {
 mod sealed {
     use core::fmt;
 
-    use super::{Ext, Style, TextPart};
+    use super::{
+        ElementSink, Ext, IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT, PathRecord,
+        Style, TextPart, Ui,
+    };
 
     pub trait TextSource {}
 
@@ -4730,15 +4798,40 @@ mod sealed {
     {
     }
 
-    pub trait IntoStyle {}
+    pub trait IntoStyle {
+        fn into_path_style<S: ElementSink>(self, ui: &mut Ui<S>) -> Style;
+    }
 
-    impl IntoStyle for Style {}
-    impl IntoStyle for Style<Ext> {}
+    impl IntoStyle for Style {
+        #[inline(always)]
+        fn into_path_style<S: ElementSink>(self, ui: &mut Ui<S>) -> Style {
+            let PathRecord {
+                style_ext_idx,
+                ext_idx,
+            } = ui.path_record;
+            let ext_idx = if style_ext_idx == self.element.ext_idx {
+                ext_idx
+            } else {
+                ui.write_path_record(self)
+            };
+            self.ext(ext_idx)
+        }
+    }
+
+    impl IntoStyle for Style<Ext> {
+        #[inline(always)]
+        fn into_path_style<S: ElementSink>(self, ui: &mut Ui<S>) -> Style {
+            let source = IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT;
+            ui.bake(self.with_image_mode(source, IMAGE_SOURCE_MASK))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PATH_RECORD_WORDS: usize = 1 + EXT_IMAGE_BLOCK_WORDS;
 
     struct NullSink;
 
@@ -5397,6 +5490,37 @@ mod tests {
         assert!(!ui.has_overflowed());
         ui.element(link.hover(Paint::new().bg(2)));
         assert!(ui.has_overflowed());
+    }
+
+    // Catches a picture by path whose record does not find room, which Pass 0 would read as an encoded file made of the
+    // bytes of its path, and a covered picture without room that takes the record of a plain picture before it
+    #[test]
+    fn a_picture_by_path_without_room_for_its_record_ends_the_frame() {
+        let frame = FrameContext::default();
+        let mut sink = TableSink::new();
+        sink.len = sink.table.len() - PATH_RECORD_WORDS;
+        let mut ui = Ui::new(sink, &frame);
+        ui.image_path(Style::new(), "/a.png");
+        assert!(!ui.has_overflowed());
+        ui.image_path(Style::new().fit_cover().opacity(128), "/b.png");
+        assert!(ui.has_overflowed());
+        let mut ui = Ui::new(NullSink, &frame);
+        ui.image_path(Style::new(), "/a.png");
+        assert!(ui.has_overflowed());
+    }
+
+    // Catches pictures of one plain style that write a record each, and an unbaked style that writes its own record and
+    // then the record with the source
+    #[test]
+    fn pictures_by_path_write_one_record_per_style() {
+        let frame = FrameContext::default();
+        let mut ui = Ui::new(TableSink::new(), &frame);
+        ui.image_path(Style::new(), "/a.png");
+        ui.image_path(Style::new(), "/b.png");
+        assert_eq!(ui.sink.len, PATH_RECORD_WORDS);
+        ui.image_path(Style::new().fit_cover(), "/c.png");
+        assert_eq!(ui.sink.len, 2 * PATH_RECORD_WORDS);
+        assert!(!ui.has_overflowed());
     }
 
     #[test]

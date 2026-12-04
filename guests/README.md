@@ -30,7 +30,7 @@ Each learning example is a single short Rust file designed to be read from top t
 - [`fluid`](fluid/src/main.rs): fluid lengths on panes you resize with drag handles, a sidebar, and nested tracks.
 - [`responsive`](responsive/src/main.rs): one page that adapts with layout modes, fluid lengths and viewport ranges.
 
-The workspace also includes [`dashboard`](dashboard/src/main.rs) (large scrollable layout benchmark), [`doom`](doom) (a C port of DOOM running in the same sandbox), and fault/stress tests ([`stress`](stress/src/main.rs), [`hang`](hang/src/main.rs)). [`plain_rust`](plain_rust/src/bin) writes the same cards inline and through plain helpers, as two binaries for a gate test. [`requests`](requests/src/main.rs) reads two queries and a stream of messages and sends one action for a test against a `nakd` router.
+The workspace also includes [`dashboard`](dashboard/src/main.rs) (large scrollable layout benchmark), [`doom`](doom) (a C port of DOOM running in the same sandbox), and fault/stress tests ([`stress`](stress/src/main.rs), [`hang`](hang/src/main.rs)). [`plain_rust`](plain_rust/src/bin) writes the same cards inline and through plain helpers, as two binaries for a gate test. [`pictures`](pictures/src/bin) draws 500 pictures by path and by bytes, as two binaries for a measure row. [`requests`](requests/src/main.rs) reads two queries and a stream of messages and sends one action for a test against a `nakd` router.
 
 ## Creating an App
 
@@ -357,6 +357,17 @@ fn render(_frame: &Frame, ui: &mut Ui, _app: &mut App) {
 
 Unreadable or broken files fall back to the element's `bg` without failing the frame (their count shows in DevTools under Network). Animated WebP renders its first frame.
 
+### Images by path
+
+`ui.image_path` draws a PNG, JPEG, or WebP file that the client fetches from the server of your app. The path starts with `/` and takes any text source, such as a tuple.
+
+```rust
+let thumbnail = Style::new().w(200).h(150).bg(ui.theme.bg).fit_cover();
+ui.image_path(thumbnail, ("/photos/", photo_id, ".webp"));
+```
+
+Give the box a size, since a picture lays out at 0 by 0 until its header arrives. For a private picture, pass a signed path that your server hands out in an authenticated `Query`. An empty, overlong, or invalid path draws the element's `bg` and adds a line in DevTools under Network.
+
 ### Responsive label-and-control row
 
 Keep a label beside its control on wide viewports and stack it on narrow panes with no viewport query:
@@ -405,6 +416,6 @@ During development, press `F12` to open DevTools and inspect your app's live Fra
 ### Images, pixel buffers, and math
 
 - **Image lifetimes and limits:** Buffers passed to `ui.pixels` and `ui.image_bytes` must outlive `render` (`static` / `const`, `App`, or heap, never stack slices). Per pane, raw `ui.pixels` data and non-`const` `ui.image_bytes` buffers are each capped at **16 MB** per frame (exceeding this fails the frame), with up to **4,096** distinct images on screen at once.
-- **Image style modifiers:** `fit_contain()` (default), `fit_cover()`, `fit_fill()`, `fit_scale_down()`, `fit_none()`, `pixelated()`, and `opacity(u8)` apply only to `ui.pixels` and `ui.image_bytes` (using them on any other element fails the frame). Setting only `w` or `h` preserves the image's aspect ratio.
+- **Image style modifiers:** `fit_contain()` (default), `fit_cover()`, `fit_fill()`, `fit_scale_down()`, `fit_none()`, `pixelated()`, and `opacity(u8)` apply only to `ui.pixels`, `ui.image_bytes`, and `ui.image_path` (using them on any other element fails the frame). Setting only `w` or `h` preserves the image's aspect ratio.
 - **Premultiplied pixels:** Unlike `Style` colors (straight alpha), `ui.pixels` expects premultiplied `[R, G, B, A]` pixels (`[u8; 4]`). Convert straight colors with `to_pixel()`.
 - **No hardware FPU:** `rv32im` runs `f32` and `f64` in software (roughly 45 to 95 instructions per `f32` op, and ~1,350 instructions for `libm::sinf`), so prefer integer arithmetic in hot loops.

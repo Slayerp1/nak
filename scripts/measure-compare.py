@@ -21,15 +21,8 @@ folder, with `NAK_GUEST_ELF_DIR` and `NAK_DOOM_IMAGE` naming the guests and the 
 `NAK_DATA_DIR`. The script prints the five medians and the range of each row. A work row counts as slower or faster
 when the median of its five runs falls outside the base range, and the last lines name each row above the range. It
 stops at the first run when a row prints that it is skipped because a variable is not set.
-
-Both modes take turns with other sessions through two files. `keep` creates the file of `NAK_BUILD_FILE` for its
-build once the file of `NAK_HOLD_FILE` is gone. The compare mode creates the file of `NAK_HOLD_FILE` once neither
-that file nor the file of `NAK_BUILD_FILE` exists, and then waits until no `cargo` or `rustc` runs. Each mode looks
-again every 30 seconds and removes the file it created at its end, after a failure too.
 """
 
-import csv
-import io
 import json
 import os
 import re
@@ -48,14 +41,9 @@ SKIPPED_LINE = re.compile(r"^(?P<variable>[A-Z][A-Z0-9_]*) is not set, so .+ is 
 TEST_LINE = re.compile(r"^(?P<path>\S+): test$")
 ROOT = Path(__file__).resolve().parent.parent
 ALIGNED_RUSTFLAGS = "-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=5"
-HOLD_VARIABLE = "NAK_HOLD_FILE"
-BUILD_VARIABLE = "NAK_BUILD_FILE"
 GUEST_ELF_DIR_VARIABLE = "NAK_GUEST_ELF_DIR"
 DOOM_IMAGE_VARIABLE = "NAK_DOOM_IMAGE"
 DATA_DIR_VARIABLE = "NAK_DATA_DIR"
-HOLD_POLL_SECONDS = 30
-BUILD_PROCESSES = {"cargo", "rustc"}
-BUILD_POLL_SECONDS = 5
 USAGE = (
     "usage: python scripts/measure-compare.py keep <folder>\n"
     "       python scripts/measure-compare.py <base folder> <work folder> <name> [<name> ...]"
@@ -99,17 +87,9 @@ def keep_build(folder):
     started = time.monotonic()
     if folder.exists() and any(folder.iterdir()):
         sys.exit(f"{folder} holds files already, remove it first or name another folder")
-    build_file = read_turn_file(BUILD_VARIABLE)
-    is_turn_taken = build_file is not None and take_turn(
-        build_file, read_turn_file(HOLD_VARIABLE), "measure-compare keep", waits_for_own_kind=False
-    )
-    try:
-        env = dict(os.environ, CARGO_INCREMENTAL="0")
-        binaries = build(ROOT, env)
-        doom_image = find_doom_image(env)
-    finally:
-        if is_turn_taken:
-            build_file.unlink(missing_ok=True)
+    env = dict(os.environ, CARGO_INCREMENTAL="0")
+    binaries = build(ROOT, env)
+    doom_image = find_doom_image(env)
     kept = [binary for binary in binaries if any(MEASURE_PREFIX in path for path in list_tests(binary.executable))]
     folder.mkdir(parents=True, exist_ok=True)
     try:
@@ -131,14 +111,8 @@ def compare_builds(base_folder, work_folder, names):
     chosen = choose_tests(names, tests["base"])
     row_minutes = read_row_minutes()
     print_plan(chosen, tests["work"], row_minutes)
-    hold_file = read_turn_file(HOLD_VARIABLE)
-    is_holding = hold_file is not None
-    if is_holding:
-        take_turn(hold_file, read_turn_file(BUILD_VARIABLE), "measure-compare", waits_for_own_kind=True)
     work_dir = Path(tempfile.mkdtemp(prefix="nak-measure-compare-"))
     try:
-        if is_holding:
-            wait_for_other_builds()
         medians, seconds = run_comparison(builds, chosen, tests["work"], work_dir)
         if not medians["base"] and not medians["work"]:
             sys.exit("the chosen tests printed no row in either build")
@@ -146,64 +120,8 @@ def compare_builds(base_folder, work_folder, names):
         write_row_minutes(row_minutes, seconds)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
-        if is_holding:
-            hold_file.unlink(missing_ok=True)
     minutes, seconds = divmod(round(time.monotonic() - started), 60)
     print(f"\nThe comparison took {minutes} min {seconds} s.")
-
-def read_turn_file(variable):
-    return Path(os.environ[variable]) if os.environ.get(variable) else None
-
-def take_turn(own_file, other_file, holder, waits_for_own_kind):
-    """Creates `own_file` once `other_file` is gone, and gives way to an `other_file` written meanwhile.
-
-    Returns whether it created `own_file`. An `own_file` of another session makes it wait when `waits_for_own_kind` is
-    set, and otherwise lets it go on without the file, since builds run side by side.
-    """
-    is_reported = False
-    own_file.parent.mkdir(parents=True, exist_ok=True)
-    while True:
-        if other_file is None or not other_file.exists():
-            try:
-                with open(own_file, "x", encoding="utf-8") as file:
-                    print(f"{holder} pid {os.getpid()} since {time.strftime('%H:%M:%S')}", file=file)
-            except FileExistsError:
-                if not waits_for_own_kind:
-                    return False
-            else:
-                if other_file is None or not other_file.exists():
-                    return True
-                own_file.unlink(missing_ok=True)
-        if not is_reported:
-            print(f"{holder} waits for its turn", file=sys.stderr, flush=True)
-            is_reported = True
-        time.sleep(HOLD_POLL_SECONDS)
-
-def wait_for_other_builds():
-    """Waits until no `cargo` or `rustc` runs, since a build started before the hold file existed does not read it."""
-    is_reported = False
-    while True:
-        running = sorted(find_build_processes())
-        if not running:
-            return
-        if not is_reported:
-            print(f"waiting for {', '.join(running)} to finish", file=sys.stderr, flush=True)
-            is_reported = True
-        time.sleep(BUILD_POLL_SECONDS)
-
-def find_build_processes():
-    """Returns `name pid` of each `cargo` or `rustc` process, all of another session before the runs start."""
-    if os.name == "nt":
-        command = [
-            "powershell", "-NoProfile", "-Command",
-            "Get-CimInstance Win32_Process | Select-Object ProcessId,Name | ConvertTo-Csv -NoTypeInformation",
-        ]
-        listing = subprocess.run(command, capture_output=True, text=True, check=True).stdout
-        rows = [(row["ProcessId"], row["Name"].removesuffix(".exe")) for row in csv.DictReader(io.StringIO(listing))]
-    else:
-        listing = subprocess.run(["ps", "-eo", "pid=,comm="], capture_output=True, text=True, check=True).stdout
-        rows = [tuple(line.split(None, 1)) for line in listing.splitlines()]
-    return {f"{name} {pid}" for pid, name in rows if name in BUILD_PROCESSES}
 
 def build(tree, env):
     """Builds the guest ELFs and the workspace test binaries in `tree` under the `measure` profile.

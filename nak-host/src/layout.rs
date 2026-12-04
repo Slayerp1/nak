@@ -9,7 +9,9 @@ use core::hint::cold_path;
 use core::iter;
 use core::mem;
 use core::ops::{ControlFlow, Range};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hasher};
 
 use crate::encoded_images::{EncodedId, EncodedImages, EncodedPicture, MAX_ENCODED_BYTES};
 use crate::gpu_primitive::{
@@ -43,18 +45,18 @@ use nak_abi::element::{
     EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
     FONT_STRIKETHROUGH, FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT, IMAGE_FIT_COVER,
     IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS,
-    IMAGE_PIXELATED, IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK,
-    LAYER_SIDE_BLOCK_END, LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
-    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_NO_SELECT,
-    LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
-    LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
-    MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_WORDS, MAX_HEADING_LEVEL,
-    MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX,
-    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y,
-    PLACEMENT_TOP_LAYER_HOVER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION,
-    ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement,
-    WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, count_ext_record_words, count_ext_words_before,
-    count_first_mask_words, read_link_block,
+    IMAGE_PIXELATED, IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT,
+    IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_SIDE_BLOCK_END,
+    LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
+    LAYOUT_HOST_VIRTUAL, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
+    LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
+    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_CURSOR,
+    MAX_EXT_WORDS, MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE,
+    MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
+    PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER_HOVER, ROLE_BUTTON, ROLE_CHECKBOX,
+    ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH,
+    ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT,
+    count_ext_record_words, count_ext_words_before, count_first_mask_words, read_link_block,
 };
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext,
@@ -874,18 +876,18 @@ pub struct TextInput {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum InvalidLink {
+pub enum InvalidTarget {
     Empty,
     TooLong,
     NotUtf8,
 }
 
-impl fmt::Display for InvalidLink {
+impl fmt::Display for InvalidTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Empty => f.write_str("the target of the link is empty"),
-            Self::TooLong => write!(f, "the target of the link passes {MAX_ROUTE_LEN} bytes"),
-            Self::NotUtf8 => f.write_str("the target of the link is not valid UTF-8"),
+            Self::Empty => f.write_str("the target is empty"),
+            Self::TooLong => write!(f, "the target exceeds {MAX_ROUTE_LEN} bytes"),
+            Self::NotUtf8 => f.write_str("the target is not valid UTF-8"),
         }
     }
 }
@@ -918,6 +920,7 @@ pub struct CapturedFrame {
     rgba_scratch       : Vec<u8>,
     encoded_pictures   : Vec<EncodedPicture>,
     encoded_leaves     : Vec<EncodedLeaf>,
+    path_pictures      : Vec<PathPicture>,
     text_inputs        : Vec<TextInput>,
     ext_words          : Vec<u32>,
     ext_index          : Box<ExtIndex>,
@@ -1081,6 +1084,7 @@ impl CapturedFrame {
         self.rgba_scratch.clear();
         self.encoded_pictures.clear();
         self.encoded_leaves.clear();
+        self.path_pictures.clear();
         self.text_inputs.clear();
         self.ext_words.clear();
         self.ext_index.clear();
@@ -1120,7 +1124,7 @@ impl CapturedFrame {
         if !is_host_link(element) {
             return;
         }
-        let target = match find_invalid_link_len(len) {
+        let target = match find_invalid_target_len(len) {
             Some(invalid) => LinkTarget::Invalid(invalid),
             None => LinkTarget::Valid { start, len },
         };
@@ -1170,6 +1174,7 @@ impl CapturedFrame {
         self.rgba_scratch.clear();
         self.encoded_pictures.clear();
         self.encoded_leaves.clear();
+        self.path_pictures.clear();
         // @SECURITY The ext table is copied once, so a guest sharing the Frame Arena cannot change a record between this check
         // and the paint. A table that is unaligned, too long or outside the readable sections fails the frame
         let has_ext_table = if ctx.ext_count == 0 {
@@ -1203,6 +1208,10 @@ impl CapturedFrame {
             rgba_scratch: &mut self.rgba_scratch,
             encoded_pictures: &mut self.encoded_pictures,
             encoded_leaves: &mut self.encoded_leaves,
+            path_pictures: &mut self.path_pictures,
+            refused_path_slots: [None; 3],
+            path_slots_by_key: HashMap::new(),
+            paths_by_hash: HashMap::new(),
             images: &mut *images,
             text_inputs: &mut self.text_inputs,
             scroll_containers: &mut self.scroll_containers,
@@ -1213,7 +1222,7 @@ impl CapturedFrame {
             optionals: &mut self.optionals,
             links: &mut self.links,
             readable_tail,
-            dropped_link_bytes: 0,
+            dropped_text_bytes: 0,
             has_invalid_text: false,
             awaits_cq_nodes: false,
             has_cursor_hints: false,
@@ -2294,6 +2303,15 @@ impl LayoutSolver {
         &self.frame.encoded_pictures
     }
 
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn path_pictures(&self) -> impl Iterator<Item = (u32, Result<&str, InvalidTarget>)> {
+        let text = &self.frame.text_scratch;
+        (self.frame.path_pictures.iter()).map(move |path| {
+            let read = |[start, len]: [u32; 2]| &text[start as usize..(start + len) as usize];
+            (path.slot, path.target.map(read))
+        })
+    }
+
     /// The largest size in device pixels each encoded picture drew at in the last solve, each side at least 1, and 0 by
     /// 0 for a picture the solve left out.
     pub(crate) fn encoded_draws(&self) -> &[[u32; 2]] {
@@ -2343,7 +2361,7 @@ impl LayoutSolver {
         })
     }
 
-    pub fn find_link(&self, index: usize) -> Option<Result<&str, InvalidLink>> {
+    pub fn find_link(&self, index: usize) -> Option<Result<&str, InvalidTarget>> {
         let links = &self.frame.links;
         let at = links
             .binary_search_by_key(&(index as u32), |link| link.index)
@@ -2360,7 +2378,7 @@ impl LayoutSolver {
         &self,
         mouse_x: i32,
         mouse_y: i32,
-    ) -> Option<(usize, Result<&str, InvalidLink>)> {
+    ) -> Option<(usize, Result<&str, InvalidTarget>)> {
         let index = self.find_hot_index(mouse_x, mouse_y)?;
         Some((index, self.find_link(index)?))
     }
@@ -6904,7 +6922,15 @@ struct FrameLink {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum LinkTarget {
     Valid { start: u32, len: u32 },
-    Invalid(InvalidLink),
+    Invalid(InvalidTarget),
+}
+
+/// A distinct path of the pictures of a frame, with the slot its leaves share in `encoded_pictures`. A path Pass 0 kept is
+/// the start and the length of its bytes in the text of the frame, and the refused paths of one kind share one entry.
+#[derive(Copy, Clone)]
+struct PathPicture {
+    slot: u32,
+    target: Result<[u32; 2], InvalidTarget>,
 }
 
 /// The mask of a record Pass 0 checked, with word 3 of its sizing block, the lengths of the View, or 0 when it lacks the block.
@@ -6915,6 +6941,7 @@ struct CheckedRecord {
 }
 
 /// The body of Pass 0 that `GuestArena::read_elements` runs on each element, with the parts of `CapturedFrame` it fills.
+/// The maps and the refused slots of the paths are scratch of one Pass 0, empty until a frame names a path.
 #[rustfmt::skip]
 struct Pass0Visitor<'a> {
     ext_words          : &'a [u32],
@@ -6923,6 +6950,10 @@ struct Pass0Visitor<'a> {
     rgba_scratch       : &'a mut Vec<u8>,
     encoded_pictures   : &'a mut Vec<EncodedPicture>,
     encoded_leaves     : &'a mut Vec<EncodedLeaf>,
+    path_pictures      : &'a mut Vec<PathPicture>,
+    refused_path_slots : [Option<u32>; 3],
+    path_slots_by_key  : HashMap<[u32; 2], u32>,
+    paths_by_hash      : HashMap<u64, u32>,
     images             : &'a mut EncodedImages,
     text_inputs        : &'a mut Vec<TextInput>,
     scroll_containers  : &'a mut Vec<ScrollContainer>,
@@ -6933,7 +6964,7 @@ struct Pass0Visitor<'a> {
     optionals          : &'a mut Vec<u32>,
     links              : &'a mut Vec<FrameLink>,
     readable_tail      : u32,
-    dropped_link_bytes : usize,
+    dropped_text_bytes : usize,
     has_invalid_text   : bool,
     awaits_cq_nodes    : bool,
     has_cursor_hints   : bool,
@@ -7088,7 +7119,7 @@ impl Pass0Visitor<'_> {
         if (len >> 16) != 0 {
             return Err(LayoutError::InvalidElementExt { index });
         }
-        let invalid = find_invalid_link_len(len);
+        let invalid = find_invalid_target_len(len);
         let out_of_bounds = LayoutError::LinkSliceOutOfBounds { index, offset, len };
         if !is_host_link(elem) {
             let is_readable = invalid.is_some()
@@ -7101,30 +7132,21 @@ impl Pass0Visitor<'_> {
                 Err(out_of_bounds)
             };
         }
-        let start = self.text_bytes.len();
-        let target = if let Some(invalid) = invalid {
-            LinkTarget::Invalid(invalid)
-        } else {
-            let budget = MAX_TEXT_BYTES.saturating_sub(self.dropped_link_bytes);
-            let copied =
-                arena.append_slice(offset, len, self.readable_tail, budget, self.text_bytes);
-            if let Err(error) = copied {
-                return Err(match error {
-                    AppendError::InvalidRange => out_of_bounds,
-                    AppendError::OutputFull => LayoutError::TextScratchOverflow,
-                });
-            }
-            if str::from_utf8(&self.text_bytes[start..]).is_ok() {
-                LinkTarget::Valid {
-                    start: start as u32,
-                    len,
-                }
-            } else {
-                self.text_bytes.truncate(start);
-                self.dropped_link_bytes += len as usize;
-                LinkTarget::Invalid(InvalidLink::NotUtf8)
-            }
+        let copied = match invalid {
+            Some(invalid) => Err(invalid),
+            None => copy_target(
+                arena,
+                [offset, len],
+                self.readable_tail,
+                self.text_bytes,
+                &mut self.dropped_text_bytes,
+                out_of_bounds,
+            )?,
         };
+        let target = copied.map_or_else(LinkTarget::Invalid, |[start, len]| LinkTarget::Valid {
+            start,
+            len,
+        });
         self.links.push(FrameLink {
             index: index as u32,
             target,
@@ -7277,9 +7299,23 @@ impl Pass0Visitor<'_> {
         }
         if leaf_kind == PIXELS_LEAF {
             let block = find_layout_block(self.ext_words, ext_idx as usize, EXT_IMAGE);
-            match block.map_or(0, |block| self.ext_words[block]) {
-                0 => self.capture_encoded_image(arena, index, offset, len)?,
-                size_word => self.copy_rgba_pixels(arena, index, size_word, offset, len)?,
+            let [size_word, mode] = block.map_or([0; 2], |block| {
+                [self.ext_words[block], self.ext_words[block + 1]]
+            });
+            if size_word != 0 {
+                self.copy_rgba_pixels(arena, index, size_word, offset, len)?;
+            } else {
+                let picture = if (mode & IMAGE_SOURCE_MASK) != 0 {
+                    self.capture_path_image(arena, index, offset, len)?
+                } else {
+                    self.capture_encoded_image(arena, index, offset, len)?
+                };
+                // The index of the picture in `encoded_pictures` takes the place of the offset of a copy in the scratch
+                self.snap_text_offsets[index] = picture;
+                self.encoded_leaves.push(EncodedLeaf {
+                    element: index as u32,
+                    picture,
+                });
             }
             return Ok(Some(CapturedLeaf {
                 text_len: len,
@@ -7327,29 +7363,88 @@ impl Pass0Visitor<'_> {
         Ok(())
     }
 
-    // The index of the picture in `encoded_pictures` takes the place of the offset of a copy in the scratch
     fn capture_encoded_image(
         &mut self,
         arena: &GuestArena,
         index: usize,
         offset: u32,
         len: u32,
-    ) -> Result<(), LayoutError> {
+    ) -> Result<u32, LayoutError> {
         let readable_tail = self.readable_tail;
         let pictures = &mut *self.encoded_pictures;
         let captured = (self.images).capture(arena, offset, len, readable_tail, pictures);
-        let picture = captured.map_err(|error| match error {
+        captured.map_err(|error| match error {
             AppendError::InvalidRange => {
                 LayoutError::EncodedImageOutOfBounds { index, offset, len }
             }
             AppendError::OutputFull => LayoutError::EncodedImageOverflow,
-        })?;
-        self.snap_text_offsets[index] = picture;
-        self.encoded_leaves.push(EncodedLeaf {
-            element: index as u32,
-            picture,
-        });
-        Ok(())
+        })
+    }
+
+    // @SECURITY A slice outside the memory of the guest fails the frame as the slice of a file does, while a path that is
+    // empty, past `MAX_ROUTE_LEN` or not UTF-8 takes the broken slot its kind shares, since a path is often built from what
+    // a server hands out. A path past `MAX_ROUTE_LEN` is checked without a copy, and a copy of a path the frame holds counts
+    // as dropped, so a path or a link copies only while the kept text and the dropped copies stay under `MAX_TEXT_BYTES`
+    #[cold]
+    #[inline(never)]
+    fn capture_path_image(
+        &mut self,
+        arena: &GuestArena,
+        index: usize,
+        offset: u32,
+        len: u32,
+    ) -> Result<u32, LayoutError> {
+        let out_of_bounds = LayoutError::EncodedImageOutOfBounds { index, offset, len };
+        let start = self.text_bytes.len();
+        let (key_slot, target) = match find_invalid_target_len(len) {
+            Some(InvalidTarget::TooLong) if !arena.is_readable(offset, len, self.readable_tail) => {
+                return Err(out_of_bounds);
+            }
+            Some(refusal) => (None, Err(refusal)),
+            None => match self.path_slots_by_key.entry([offset, len]) {
+                Entry::Occupied(key_slot) => return Ok(*key_slot.get()),
+                Entry::Vacant(key_slot) => {
+                    let copied = copy_target(
+                        arena,
+                        [offset, len],
+                        self.readable_tail,
+                        self.text_bytes,
+                        &mut self.dropped_text_bytes,
+                        out_of_bounds,
+                    )?;
+                    (Some(key_slot), copied)
+                }
+            },
+        };
+        let pictures = &mut *self.encoded_pictures;
+        let paths = &mut *self.path_pictures;
+        let paths_by_hash = &mut self.paths_by_hash;
+        let slot = match target {
+            Err(refusal) => *self.refused_path_slots[refusal as usize]
+                .get_or_insert_with(|| push_path_slot(pictures, paths, Err(refusal))),
+            Ok(target) => match paths_by_hash.entry(hash_path(&self.text_bytes[start..])) {
+                Entry::Vacant(held) => {
+                    held.insert(paths.len() as u32);
+                    push_path_slot(pictures, paths, Ok(target))
+                }
+                Entry::Occupied(held) => {
+                    let held = paths[*held.get() as usize];
+                    if let Ok([held_start, held_len]) = held.target
+                        && self.text_bytes[held_start as usize..(held_start + held_len) as usize]
+                            == self.text_bytes[start..]
+                    {
+                        drop_text_copy(self.text_bytes, &mut self.dropped_text_bytes, start);
+                        held.slot
+                    } else {
+                        push_path_slot(pictures, paths, Ok(target))
+                    }
+                }
+            },
+        };
+        if let Some(key_slot) = key_slot {
+            key_slot.insert(slot);
+        }
+        Ok(slot)
     }
 
     // @PERF Stays out of line so the Pass 0 loop keeps its size for the elements that hold no pixels. Inlined, Pass 0 of
@@ -7641,8 +7736,12 @@ fn has_valid_layout_blocks(record: &[u32], layout_flags: u32) -> bool {
     if (mask & EXT_IMAGE) != 0 {
         let block = count_ext_words_before(mask, EXT_IMAGE);
         let mode = record[block + 1];
-        if (mode & !IMAGE_MODE_BITS) != 0
+        // A path takes its size from the file the Host fetches, so a path with a size word fails, as do the reserved sources
+        let source = (mode & IMAGE_SOURCE_MASK) >> IMAGE_SOURCE_SHIFT;
+        if (mode & !(IMAGE_MODE_BITS | IMAGE_SOURCE_MASK)) != 0
             || (mode & IMAGE_FIT_MASK) > IMAGE_FIT_NONE
+            || source > IMAGE_SOURCE_PATH
+            || (source == IMAGE_SOURCE_PATH && record[block] != 0)
             || (record[block + 2] | record[block + 3]) != 0
         {
             return false;
@@ -7686,12 +7785,65 @@ const fn takes_pointer(elem: &UiElement) -> bool {
     elem.id == DISABLED_ID || is_text_input(flags) || (flags & PLACEMENT_MASK) == TOP_LAYER
 }
 
-fn find_invalid_link_len(len: u32) -> Option<InvalidLink> {
+fn find_invalid_target_len(len: u32) -> Option<InvalidTarget> {
     match len {
-        0 => Some(InvalidLink::Empty),
-        len if len as usize > MAX_ROUTE_LEN => Some(InvalidLink::TooLong),
+        0 => Some(InvalidTarget::Empty),
+        len if len as usize > MAX_ROUTE_LEN => Some(InvalidTarget::TooLong),
         _ => None,
     }
+}
+
+// A link target and a path count against `MAX_TEXT_BYTES` with the copies that left the text again
+fn copy_target(
+    arena: &GuestArena,
+    [offset, len]: [u32; 2],
+    readable_tail: u32,
+    text_bytes: &mut Vec<u8>,
+    dropped_text_bytes: &mut usize,
+    out_of_bounds: LayoutError,
+) -> Result<Result<[u32; 2], InvalidTarget>, LayoutError> {
+    let start = text_bytes.len();
+    let budget = MAX_TEXT_BYTES.saturating_sub(*dropped_text_bytes);
+    let copied = arena.append_slice(offset, len, readable_tail, budget, text_bytes);
+    copied.map_err(|error| match error {
+        AppendError::InvalidRange => out_of_bounds,
+        AppendError::OutputFull => LayoutError::TextScratchOverflow,
+    })?;
+    if str::from_utf8(&text_bytes[start..]).is_err() {
+        drop_text_copy(text_bytes, dropped_text_bytes, start);
+        return Ok(Err(InvalidTarget::NotUtf8));
+    }
+    Ok(Ok([start as u32, len]))
+}
+
+fn drop_text_copy(text_bytes: &mut Vec<u8>, dropped_text_bytes: &mut usize, start: usize) {
+    *dropped_text_bytes += text_bytes.len() - start;
+    text_bytes.truncate(start);
+}
+
+fn push_path_slot(
+    pictures: &mut Vec<EncodedPicture>,
+    paths: &mut Vec<PathPicture>,
+    target: Result<[u32; 2], InvalidTarget>,
+) -> u32 {
+    let slot = pictures.len() as u32;
+    pictures.push(EncodedPicture {
+        size_word: 0,
+        is_path: true,
+        id: EncodedId {
+            entry: [0; 2],
+            generation: 0,
+        },
+    });
+    paths.push(PathPicture { slot, target });
+    slot
+}
+
+// A crafted collision costs a second slot for a path, so the hash does not take a key
+fn hash_path(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
 }
 
 // @SECURITY Pass 0 refuses a `LAYOUT_HOST_SIZED` the guest wrote and sets it on a picture and on a record with a sizing

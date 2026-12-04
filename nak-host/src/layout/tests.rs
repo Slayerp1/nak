@@ -212,6 +212,11 @@ const MODAL_BUTTON: u64 = id("modal_button");
 const VISIBLE_BUTTON: u64 = id("visible_button");
 const STATUS_LABEL: u64 = id("status_label");
 const STATUS_ACTIONS: u64 = id("status_actions");
+const PATH_RECORD: [u32; 5] = build_image_record(
+    0,
+    0,
+    (IMAGE_MODE_BITS & !IMAGE_FIT_MASK) | IMAGE_FIT_NONE | IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT,
+);
 pub(crate) const PRIMITIVE_CAPACITY: usize = 1024;
 
 pub(crate) type DeterministicFonts = Fonts<DeterministicAtlas, DeterministicAtlas>;
@@ -5910,6 +5915,145 @@ fn a_failed_pass_0_drops_the_pictures_it_read() {
     );
 }
 
+// Catches leaves of one path that take a slot each, and a second copy of a path left in the text of the frame.
+#[test]
+fn the_leaves_of_one_path_share_one_slot() {
+    let mut arena = TestArena::new();
+    let rodata = arena.layout.rodata_offset;
+    let heap = arena.layout.heap_offset;
+    arena.write_bytes(rodata, b"/a.png/b.png");
+    arena.write_bytes(heap, b"/a.png");
+    let table_bytes = arena.write_ext_table(&PATH_RECORD);
+    let elements = [
+        build_column_root(),
+        build_encoded_picture(1, &[]),
+        build_path_picture(rodata, b"/a.png"),
+        build_path_picture(heap, b"/a.png"),
+        build_path_picture(rodata, b"/a.png"),
+        build_path_picture(rodata + 6, b"/b.png"),
+    ];
+    let mut solver = LayoutSolver::new();
+    arena.capture(&mut solver, &elements, table_bytes).unwrap();
+    let paths: Vec<_> = solver.path_pictures().collect();
+    assert_eq!(paths, [(1, Ok("/a.png")), (2, Ok("/b.png"))]);
+    assert_eq!(solver.frame.text_scratch, "/a.png/b.png");
+    let slots = (2..6).map(|index| solver.frame.snap_text_offsets[index]);
+    assert_eq!(slots.collect::<Vec<_>>(), [1, 1, 1, 2]);
+}
+
+// Catches refused paths that fail the frame, which stops the View for everyone who sees a name a server hands out,
+// refused paths of one kind that take a slot each, the bytes of a path that is not UTF-8 left in the text, and a path
+// past `MAX_ROUTE_LEN` outside the memory of the guest that takes a slot.
+#[test]
+fn refused_paths_share_one_broken_slot_per_kind_without_failing_the_frame() {
+    let mut arena = TestArena::new();
+    let rodata = arena.layout.rodata_offset;
+    let heap = arena.layout.heap_offset;
+    let too_long = vec![b'/'; MAX_ROUTE_LEN + 2];
+    arena.write_bytes(heap, &too_long);
+    arena.write_bytes(rodata, b"/\xFF.png");
+    let table_bytes = arena.write_ext_table(&PATH_RECORD);
+    let empties = (1..=64).map(|offset| build_path_picture(offset, b""));
+    let elements: Vec<_> = iter::once(build_column_root())
+        .chain(empties)
+        .chain([
+            build_path_picture(heap, &too_long[1..]),
+            build_path_picture(heap + 1, &too_long[1..]),
+            build_path_picture(rodata, b"/\xFF.png"),
+            build_path_picture(rodata + 1, b"\xFF.png"),
+        ])
+        .collect();
+    let mut solver = LayoutSolver::new();
+    arena.capture(&mut solver, &elements, table_bytes).unwrap();
+    let paths: Vec<_> = solver.path_pictures().collect();
+    let refused = [
+        (0, Err(InvalidTarget::Empty)),
+        (1, Err(InvalidTarget::TooLong)),
+        (2, Err(InvalidTarget::NotUtf8)),
+    ];
+    assert_eq!(paths, refused);
+    let slots = (1..elements.len()).map(|index| solver.frame.snap_text_offsets[index]);
+    let shared: Vec<_> = iter::repeat_n(0, 64).chain([1, 1, 2, 2]).collect();
+    assert_eq!(slots.collect::<Vec<_>>(), shared);
+    assert!(solver.frame.text_scratch.is_empty());
+    let offset = u32::MAX - 64;
+    let outside = [build_column_root(), build_path_picture(offset, &too_long)];
+    assert_eq!(
+        arena.capture(&mut solver, &outside, table_bytes),
+        Err(LayoutError::EncodedImageOutOfBounds {
+            index: 1,
+            offset,
+            len: too_long.len() as u32
+        })
+    );
+}
+
+// Catches copies of paths that leave the text again without a count, which let a frame copy a path of 4 KiB for each
+// leaf past `MAX_TEXT_BYTES`, and leaves of one path at one offset that copy its bytes each.
+#[test]
+fn copies_of_paths_that_leave_the_text_count_against_the_text_of_a_frame() {
+    let len = MAX_ROUTE_LEN as u32;
+    let leaves = (MAX_TEXT_BYTES / MAX_ROUTE_LEN) as u32 + 1;
+    let path_bytes = leaves + len;
+    let mut arena = TestArena::new();
+    let table_bytes = arena.write_ext_table(&PATH_RECORD);
+    let frame_end = arena.layout.frame_arena_offset + arena.layout.frame_arena_size;
+    let start = frame_end - table_bytes - path_bytes;
+    let build_frame = |step: u32| -> Vec<_> {
+        let pictures = (0..leaves).map(|leaf| UiElement {
+            text_len: len,
+            ..build_path_picture(start + leaf * step, &[])
+        });
+        iter::once(build_column_root()).chain(pictures).collect()
+    };
+    let frame_bytes = table_bytes + path_bytes;
+    let mut solver = LayoutSolver::new();
+    for byte in [0xFF, b'/'] {
+        arena.write_bytes(start, &vec![byte; path_bytes as usize]);
+        assert_eq!(
+            arena.capture(&mut solver, &build_frame(1), frame_bytes),
+            Err(LayoutError::TextScratchOverflow)
+        );
+    }
+    arena
+        .capture(&mut solver, &build_frame(0), frame_bytes)
+        .unwrap();
+    assert_eq!(solver.path_pictures().count(), 1);
+    assert_eq!(solver.frame.text_scratch.len(), MAX_ROUTE_LEN);
+}
+
+// Catches the paths of a failed frame kept for the Host to fetch, and a frame that reads the path of the frame before in
+// place of the bytes at its offset now.
+#[test]
+fn a_failed_frame_keeps_no_path_and_the_next_frame_reads_its_paths_again() {
+    let mut arena = TestArena::new();
+    let heap = arena.layout.heap_offset;
+    arena.write_bytes(heap, b"/a.png");
+    let table_bytes = arena.write_ext_table(&PATH_RECORD);
+    let offset = u32::MAX - 64;
+    let failed = [
+        build_column_root(),
+        build_path_picture(heap, b"/a.png"),
+        build_path_picture(offset, b"/b.png"),
+    ];
+    let mut solver = LayoutSolver::new();
+    assert_eq!(
+        arena.capture(&mut solver, &failed, table_bytes),
+        Err(LayoutError::EncodedImageOutOfBounds {
+            index: 2,
+            offset,
+            len: 6
+        })
+    );
+    assert_eq!(solver.path_pictures().count(), 0);
+    let frame = [build_column_root(), build_path_picture(heap, b"/a.png")];
+    arena.capture(&mut solver, &frame, table_bytes).unwrap();
+    arena.write_bytes(heap, b"/b.png");
+    arena.capture(&mut solver, &frame, table_bytes).unwrap();
+    let paths: Vec<_> = solver.path_pictures().collect();
+    assert_eq!(paths, [(0, Ok("/b.png"))]);
+}
+
 // Catches `image_bytes` that writes a record for a style without an image field, a baked fit that writes one record per
 // picture, and a picture that keeps the leaf kind or the role of its style.
 #[test]
@@ -5930,6 +6074,39 @@ fn image_bytes_does_not_write_a_record_for_a_plain_style_and_writes_one_for_a_ba
         read_record(&solver, 3),
         [EXT_IMAGE, 0, IMAGE_FIT_COVER, 0, 0]
     );
+    let is_picture = |elem: &UiElement| {
+        (elem.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF && elem.role == ROLE_IMAGE
+    };
+    assert!(elements[1..].iter().all(is_picture));
+}
+
+// Catches `image_path` that writes a picture of bytes, a source a baked fit drops, a second picture of one style that
+// takes another record, the record of the style before kept for another style, and a leaf that misses its path.
+#[test]
+fn image_path_writes_its_source_into_the_image_block_and_points_the_leaf_at_the_path() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let covered = ui.bake(Style::new().fit_cover());
+    ui.container(Style::new(), |ui| {
+        ui.image_path(Style::new(), "/a.png");
+        ui.image_path(covered, ("/photos/", 7, ".webp"));
+        ui.image_path(covered, "/c.png");
+        ui.image_path(Style::new().w(40), "/a.png");
+        ui.image_path(Style::new().fit_cover(), "/b.png");
+    });
+    let source = IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT;
+    let plain = [EXT_IMAGE, 0, source, 0, 0];
+    let cover = [EXT_IMAGE, 0, IMAGE_FIT_COVER | source, 0, 0];
+    let records = [1, 2, 3, 4, 5].map(|index| read_record(&solver, index));
+    let expected = [&plain[..], &cover[..], &cover[..], &plain[..], &cover[..]];
+    assert_eq!(records, expected);
+    let elements = solver.elements();
+    let paths = [1, 2, 3, 4, 5].map(|index| {
+        let start = elements[index].text_offset as usize;
+        &solver.frame.text_scratch[start..start + elements[index].text_len as usize]
+    });
+    let expected = ["/a.png", "/photos/7.webp", "/c.png", "/a.png", "/b.png"];
+    assert_eq!(paths, expected);
     let is_picture = |elem: &UiElement| {
         (elem.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF && elem.role == ROLE_IMAGE
     };
@@ -6063,6 +6240,14 @@ pub(crate) fn build_encoded_picture(text_offset: u32, bytes: &[u8]) -> UiElement
         text_offset,
         text_len: bytes.len() as u32,
         ..UiElement::default()
+    }
+}
+
+// A picture whose record is `PATH_RECORD` at the start of the ext table
+fn build_path_picture(text_offset: u32, path: &[u8]) -> UiElement {
+    UiElement {
+        ext_idx: 1,
+        ..build_encoded_picture(text_offset, path)
     }
 }
 
@@ -7529,9 +7714,9 @@ fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_faili
         [
             None,
             Some(Ok("/gallery")),
-            invalid(InvalidLink::Empty),
-            invalid(InvalidLink::TooLong),
-            invalid(InvalidLink::NotUtf8),
+            invalid(InvalidTarget::Empty),
+            invalid(InvalidTarget::TooLong),
+            invalid(InvalidTarget::NotUtf8),
             None,
             None,
             None,
@@ -7542,7 +7727,7 @@ fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_faili
     let mut ui = solver.begin_host_frame(0);
     ui.link_to(id("long"), "Long", &"a".repeat(MAX_ROUTE_LEN + 1));
     let long = find_element(&solver, id("long"));
-    assert_eq!(solver.find_link(long), invalid(InvalidLink::TooLong));
+    assert_eq!(solver.find_link(long), invalid(InvalidTarget::TooLong));
 }
 
 // Catches Pass 0 that copies the target of an element other than a link of the Host, and a target that fails UTF-8 whose

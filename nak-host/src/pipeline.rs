@@ -66,14 +66,15 @@ use nak_abi::element::{
     EXT_HOVER_PAINT, EXT_IMAGE, EXT_LINK, EXT_MORE, EXT_MORE_BITS, EXT_OFFSET,
     EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING,
     EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST, FONT_PX_MASK, HEADING_LEVEL_MASK, IMAGE_FIT_FILL,
-    IMAGE_FIT_NONE, IMAGE_PIXELATED, IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_INSIDE,
-    LAYER_SIDE_BLOCK_START, LAYOUT_EXPAND_H, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
-    LAYOUT_HOST_VIRTUAL, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM,
-    LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT, MAX_CURSOR,
-    MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_OFFSET_PX, MAX_ROLE, MAX_VIEW_PERMILLE,
-    MAX_VIRTUAL_PX, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_XY,
-    PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, TEXT_INPUT_HEADER_SIZE, UiElement, WATCH_MASK,
-    WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_first_mask_words,
+    IMAGE_FIT_NONE, IMAGE_PIXELATED, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT,
+    IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_INSIDE, LAYER_SIDE_BLOCK_START, LAYOUT_EXPAND_H,
+    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_OPTIONAL,
+    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK,
+    LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS,
+    MAX_OFFSET_PX, MAX_ROLE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, PLACEMENT_MASK, PLACEMENT_OVERLAY,
+    PLACEMENT_SHIFT, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER,
+    TEXT_INPUT_HEADER_SIZE, UiElement, WATCH_MASK, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
+    count_first_mask_words,
 };
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED,
@@ -1705,7 +1706,36 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         ),
         picture_ext(
             "picture with a free bit in its mode",
-            &build_image_record(1, 1, IMAGE_PIXELATED << 1),
+            &build_image_record(1, 1, IMAGE_PIXELATED << 3),
+        ),
+        picture_ext(
+            "picture with the source 2",
+            &build_image_record(0, 0, 2 << IMAGE_SOURCE_SHIFT),
+        ),
+        picture_ext(
+            "picture with the source 3",
+            &build_image_record(0, 0, 3 << IMAGE_SOURCE_SHIFT),
+        ),
+        picture_ext(
+            "picture by path with a size word",
+            &build_image_record(1, 1, IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT),
+        ),
+        HostileImage::new(
+            "picture path outside the readable sections",
+            ext_image(
+                table,
+                5,
+                &build_image_record(0, 0, IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT),
+                &[UiElement {
+                    ext_idx: 1,
+                    ..rgba(l.stack_offset, 4)
+                }],
+            ),
+            ViewError::Layout(LayoutError::EncodedImageOutOfBounds {
+                index: 0,
+                offset: l.stack_offset,
+                len: 4,
+            }),
         ),
         picture_ext(
             "picture with a first alt word other than 0",

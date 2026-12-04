@@ -33,6 +33,8 @@ zeno.workspace = true
 png.workspace = true
 zune-jpeg.workspace = true
 image-webp.workspace = true
+crc32fast.workspace = true
+memchr.workspace = true
 
 [features]
 panic-probe = []

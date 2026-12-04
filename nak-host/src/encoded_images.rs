@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::Cursor;
 use std::mem;
+use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::process;
 use std::sync::Arc;
@@ -47,8 +48,40 @@ const VP8_START_CODE: &[u8] = &[0x9D, 0x01, 0x2A];
 const VP8L_SIGNATURE: u8 = 0x2F;
 const WEBP_SIDE_BITS: u32 = 0x3FFF;
 const JPEG_SOS: u8 = 0xDA;
+const JPEG_EOI: u8 = 0xD9;
+const JPEG_DHT: u8 = 0xC4;
+const JPEG_DQT: u8 = 0xDB;
+const JPEG_APP1: u8 = 0xE1;
 const JPEG_MAX_MCU_SIDE: u32 = 32;
 const JPEG_FACTOR_3_MCU_SIDE: u32 = 24;
+const JPEG_TABLE_HEAD_BITS: u8 = 0x13;
+const JPEG_HUFFMAN_COUNTS: usize = 16;
+const JPEG_MAX_HUFFMAN_SYMBOLS: usize = 256;
+const JPEG_QUANT_VALUES: usize = 64;
+const EXIF_HEAD: &[u8] = b"Exif\0\0";
+const MAX_JPEG_SEGMENTS: usize = 4096;
+const MAX_JPEG_HUFFMAN_TABLES: usize = 64;
+const MAX_JPEG_QUANT_TABLES: usize = 64;
+const MAX_JPEG_FILE_HUFFMAN_TABLES: usize = 4096;
+const MAX_JPEG_STRAY_BYTES: usize = 64 << 10;
+const PNG_CHUNK_FRAME_BYTES: usize = 12;
+const PNG_IHDR_LEN: usize = 13;
+const MAX_PNG_CHUNKS: usize = 4096;
+const MAX_PNG_EXIF_BYTES: usize = 1 << 20;
+const MAX_CHECKED_IHDR_PLTE_BYTES: usize = 768;
+const MAX_PNG_IMAGE_DATA_SLACK: u64 = 64 << 10;
+#[rustfmt::skip]
+const ADAM7_PASSES: [Adam7Pass; 7] = [
+    Adam7Pass { x_offset: 0, x_step: 8, y_offset: 0, y_step: 8 },
+    Adam7Pass { x_offset: 4, x_step: 8, y_offset: 0, y_step: 8 },
+    Adam7Pass { x_offset: 0, x_step: 4, y_offset: 4, y_step: 8 },
+    Adam7Pass { x_offset: 2, x_step: 4, y_offset: 0, y_step: 4 },
+    Adam7Pass { x_offset: 0, x_step: 2, y_offset: 2, y_step: 4 },
+    Adam7Pass { x_offset: 1, x_step: 2, y_offset: 0, y_step: 2 },
+    Adam7Pass { x_offset: 0, x_step: 1, y_offset: 1, y_step: 2 },
+];
+const MAX_WEBP_CHUNKS: usize = 4096;
+const MAX_WEBP_FRAMES: usize = 65_536;
 #[cfg(feature = "panic-probe")]
 const PANIC_PROBE_INSIDE: &[u8] = b"nak panic probe inside decoder code";
 #[cfg(feature = "panic-probe")]
@@ -466,17 +499,11 @@ pub(crate) struct ImageHeader {
 impl ImageHeader {
     /// The width and the height the picture shows at, swapped for an orientation that turns it by a quarter.
     pub(crate) fn oriented_size(&self) -> [u16; 2] {
-        let [width, height] = self.size;
-        if self.orientation >= 5 {
-            [height, width]
-        } else {
-            [width, height]
-        }
+        orient_size(self.size, self.orientation)
     }
 
     pub(crate) fn to_size_word(self) -> u32 {
-        let [width, height] = self.oriented_size();
-        u32::from(width) | u32::from(height) << 16
+        build_size_word(self.oriented_size())
     }
 
     /// The bytes a decode of the whole picture takes with its mip chain and the memory of its decoder, whatever level it
@@ -530,6 +557,14 @@ impl fmt::Display for BrokenImage {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PrefixSize {
+    Size(u32),
+    MoreBytes,
+    /// A header-walk cap or size limit that the whole file will also reject.
+    Refused(BrokenImage),
+}
+
 /// Runs `run` over bytes a guest controls. A panic inside it gives `BrokenImage::Panic`, and the panic hook leaves the
 /// process running for it.
 fn guard_decoder_code<T>(run: impl FnOnce() -> Result<T, BrokenImage>) -> Result<T, BrokenImage> {
@@ -557,12 +592,29 @@ pub(crate) fn parse_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
             parse_png_header(bytes)
         } else if bytes.starts_with(JPEG_SIGNATURE) {
             parse_jpeg_header(bytes)
-        } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
+        } else if is_webp(bytes) {
             parse_webp_header(bytes)
         } else {
             Err(BrokenImage::UnknownFormat)
         }
     })
+}
+
+/// Reads the size of a picture from its leading bytes using the walks of `parse_header` without invoking a decoder.
+/// The picture keeps this size until `parse_header` inspects the whole file, which may still reject it.
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) fn read_prefix_size(bytes: &[u8]) -> PrefixSize {
+    if bytes.starts_with(PNG_SIGNATURE) {
+        read_png_prefix_size(bytes)
+    } else if bytes.starts_with(JPEG_SIGNATURE) {
+        read_jpeg_prefix_size(bytes)
+    } else if is_webp(bytes) {
+        read_webp_prefix_size(bytes)
+    } else if bytes.len() < RIFF_HEADER_BYTES {
+        PrefixSize::MoreBytes
+    } else {
+        PrefixSize::Refused(BrokenImage::UnknownFormat)
+    }
 }
 
 /// Decodes the file in `bytes`, whose header `parse_header` gave, into its levels from `level` down, turned by its
@@ -676,46 +728,87 @@ fn print_broken([offset, len]: [u32; 2], broken: &BrokenImage) {
     eprintln!("nak: the picture of {len} B at {offset:#010x} is broken, {broken}");
 }
 
+#[rustfmt::skip]
+struct JpegMarkers {
+    scan_start       : Option<usize>,
+    is_multi_scan    : bool,
+    frame_size       : [u32; 2],
+    frame_components : u8,
+    huffman_tables   : usize,
+    exif             : Option<Range<usize>>,
+}
+
+impl JpegMarkers {
+    // zune-jpeg 0.5.16-rc3 keeps one `Vec<i16>` of coefficients per component for the whole picture of a multi-scan
+    // file, grown by `resize`, which ends the process when memory runs out. An `i16` per coefficient makes the count
+    // 2 * Nf bytes per pixel for Nf components, over whole MCUs of 32 pixels in width and of 32 or 24 in height, for
+    // factors of 4 and 3. etemesi254/zune-image#506 turns the coefficients into `i32`, so the factor is read again at the
+    // version that carries it. The count leaves once the crate holds those bytes under a limit the Host sets
+    fn calculate_decoder_bytes(&self, [width, height]: [u32; 2]) -> u64 {
+        if !self.is_multi_scan {
+            return 0;
+        }
+        let mcu_w = width.next_multiple_of(JPEG_MAX_MCU_SIDE);
+        let mcu_h = (height.next_multiple_of(JPEG_MAX_MCU_SIDE))
+            .max(height.next_multiple_of(JPEG_FACTOR_3_MCU_SIDE));
+        2 * u64::from(self.frame_components) * u64::from(mcu_w) * u64::from(mcu_h)
+    }
+}
+
+struct PngChunks {
+    reaches_image_data: bool,
+    ihdr_size: Option<[u32; 2]>,
+    exif: Option<Range<usize>>,
+}
+
+struct PngChunk {
+    kind: [u8; 4],
+    len: usize,
+    end: usize,
+}
+
+struct Adam7Pass {
+    x_offset: u32,
+    x_step: u32,
+    y_offset: u32,
+    y_step: u32,
+}
+
+struct RiffChunk<'a> {
+    kind: [u8; 4],
+    payload: &'a [u8],
+    end: usize,
+}
+
 fn parse_png_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
+    let chunks = walk_png_chunks(bytes)?;
     let mut decoder = create_png_decoder(bytes);
+    // `walk_png_chunks` checks the CRC of `IHDR`, `PLTE` and `eXIf`, so the header parse leaves the checksums off
+    decoder.ignore_checksums(true);
     let info = decoder.read_header_info().map_err(to_bad_header)?;
     let size = check_size(info.width, info.height, 0)?;
     let reader = decoder.read_info().map_err(to_bad_header)?;
     let info = reader.info();
-    let exif = info.exif_metadata.as_deref();
     Ok(ImageHeader {
         size,
-        orientation: exif.map_or(1, read_exif_orientation),
+        orientation: read_orientation(bytes, chunks.exif),
         format: ImageFormat::Png,
         has_alpha: info.color_type.samples() % 2 == 0 || info.trns.is_some(),
         decoder_bytes: 0,
     })
 }
 
-// zune-jpeg 0.5.16-rc3 keeps one `Vec<i16>` of coefficients per component for the whole picture of a multi-scan file,
-// grown by `resize`, which ends the process when memory runs out. An `i16` per coefficient makes the count 2 * Nf bytes
-// per pixel for Nf components, over whole MCUs of 32 pixels in width and of 32 or 24 in height, for factors of 4 and 3.
-// etemesi254/zune-image#506 turns the coefficients into `i32`, so the factor is read again at the version that carries
-// it. The count leaves once the crate holds those bytes under a limit the Host sets
 fn parse_jpeg_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
+    let markers = walk_jpeg_markers(bytes)?;
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), build_jpeg_options());
     decoder.decode_headers().map_err(to_bad_header)?;
     let (width, height) = decoder.dimensions().unwrap_or_default();
     let [width, height] = [width, height].map(|side| side as u32);
-    let is_multi_scan = is_multi_scan_jpeg(bytes);
-    let decoder_bytes = if is_multi_scan {
-        let components = decoder.info().map_or(0, |info| info.components);
-        let mcu_w = width.next_multiple_of(JPEG_MAX_MCU_SIDE);
-        let mcu_h = (height.next_multiple_of(JPEG_MAX_MCU_SIDE))
-            .max(height.next_multiple_of(JPEG_FACTOR_3_MCU_SIDE));
-        2 * u64::from(components) * u64::from(mcu_w) * u64::from(mcu_h)
-    } else {
-        0
-    };
+    let decoder_bytes = markers.calculate_decoder_bytes([width, height]);
     Ok(ImageHeader {
         size: check_size(width, height, decoder_bytes)?,
-        orientation: decoder.exif().map_or(1, |exif| read_exif_orientation(exif)),
-        format: if is_multi_scan {
+        orientation: read_orientation(bytes, markers.exif),
+        format: if markers.is_multi_scan {
             ImageFormat::MultiScanJpeg
         } else {
             ImageFormat::Jpeg
@@ -727,16 +820,9 @@ fn parse_jpeg_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
 
 // A browser ignores the EXIF of a WebP file, so its orientation is 1
 fn parse_webp_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
+    walk_webp_chunks(bytes)?;
     let mut decoder = WebPDecoder::new(Cursor::new(bytes)).map_err(to_bad_header)?;
     let (width, height) = decoder.dimensions();
-    if bytes.get(RIFF_HEADER_BYTES..RIFF_HEADER_BYTES + 4) == Some(b"VP8X".as_slice()) {
-        let chunks = &bytes[RIFF_HEADER_BYTES..];
-        if let Some([frame_w, frame_h]) = find_frame_past_canvas(chunks, [width, height], true) {
-            return Err(BrokenImage::BadHeader(format!(
-                "a frame of {frame_w} x {frame_h} lies past the canvas of {width} x {height}"
-            )));
-        }
-    }
     let has_alpha = decoder.has_alpha();
     let pixels = u64::from(width) * u64::from(height);
     // image-webp 0.2.4 holds these bytes per pixel beside the buffer it writes, measured with a peak allocator at 2,048
@@ -774,81 +860,424 @@ fn create_png_decoder(bytes: &[u8]) -> png::Decoder<Cursor<&[u8]>> {
     decoder
 }
 
+// @SECURITY The header parse of png 0.18.1 reads every chunk ahead of `IDAT` and buffers and clones an `eXIf`, so a file
+// of 16 MiB of empty chunks took 25 ms and an `eXIf` of 16 MiB 5.4 ms. png keeps the first `eXIf` and skips the others
+// after buffering them, so the cap counts the bytes of all of them, and it resets its inflater on each `fcTL`, so a
+// second one fails the header. A wrong CRC of `IHDR` or `PLTE` fails the header as png fails it, and a wrong CRC of
+// `eXIf` leaves the orientation at 1 as png skips the chunk
+fn walk_png_chunks(bytes: &[u8]) -> Result<PngChunks, BrokenImage> {
+    let mut found = PngChunks {
+        reaches_image_data: false,
+        ihdr_size: None,
+        exif: None,
+    };
+    let mut at = PNG_SIGNATURE.len();
+    let mut chunks = 0;
+    let mut exif_bytes = 0_usize;
+    let mut has_frame_control = false;
+    while let Some(PngChunk { kind, len, end }) = read_png_chunk(bytes, at) {
+        if matches!(&kind, b"IDAT" | b"fdAT") {
+            found.reaches_image_data = true;
+            break;
+        }
+        chunks += 1;
+        if chunks > MAX_PNG_CHUNKS {
+            return Err(BrokenImage::BadHeader(format!(
+                "more than {MAX_PNG_CHUNKS} chunks ahead of the image data"
+            )));
+        }
+        match &kind {
+            b"IHDR" | b"PLTE" if len <= MAX_CHECKED_IHDR_PLTE_BYTES => {
+                let has_crc = has_png_crc(bytes, at, len);
+                if has_crc == Some(false) {
+                    let kind = String::from_utf8_lossy(&kind);
+                    return Err(BrokenImage::BadHeader(format!(
+                        "invalid CRC in {kind} chunk"
+                    )));
+                }
+                let is_first_ihdr =
+                    at == PNG_SIGNATURE.len() && &kind == b"IHDR" && len == PNG_IHDR_LEN;
+                let data = at + CHUNK_HEADER_BYTES;
+                if let (true, Some(true), Some(&[w0, w1, w2, w3, h0, h1, h2, h3])) =
+                    (is_first_ihdr, has_crc, bytes.get(data..data + 8))
+                {
+                    found.ihdr_size =
+                        Some([[w0, w1, w2, w3], [h0, h1, h2, h3]].map(u32::from_be_bytes));
+                }
+            }
+            b"eXIf" => {
+                exif_bytes = exif_bytes.saturating_add(len);
+                if exif_bytes > MAX_PNG_EXIF_BYTES {
+                    return Err(BrokenImage::BadHeader(format!(
+                        "eXIf chunks exceed {MAX_PNG_EXIF_BYTES} B"
+                    )));
+                }
+                if found.exif.is_none() && has_png_crc(bytes, at, len) == Some(true) {
+                    let data = at + CHUNK_HEADER_BYTES;
+                    found.exif = Some(data..data + len);
+                }
+            }
+            b"fcTL" if has_frame_control => {
+                return Err(BrokenImage::BadHeader(
+                    "a second fcTL chunk ahead of the image data".to_owned(),
+                ));
+            }
+            b"fcTL" => has_frame_control = true,
+            _ => {}
+        }
+        at = end;
+    }
+    Ok(found)
+}
+
+fn read_png_chunk(bytes: &[u8], at: usize) -> Option<PngChunk> {
+    let &[l0, l1, l2, l3, k0, k1, k2, k3] = bytes.get(at..)?.get(..CHUNK_HEADER_BYTES)? else {
+        return None;
+    };
+    let len = u32::from_be_bytes([l0, l1, l2, l3]) as usize;
+    Some(PngChunk {
+        kind: [k0, k1, k2, k3],
+        len,
+        end: (at + PNG_CHUNK_FRAME_BYTES).saturating_add(len),
+    })
+}
+
+// Whether the CRC of the chunk at `at` holds, or `None` when `bytes` ends inside the chunk
+fn has_png_crc(bytes: &[u8], at: usize, len: usize) -> Option<bool> {
+    let crc_at = at + CHUNK_HEADER_BYTES + len;
+    let crc = bytes.get(crc_at..crc_at + 4)?;
+    let summed = bytes.get(at + 4..crc_at)?;
+    Some(crc32fast::hash(summed).to_be_bytes() == crc)
+}
+
 // zune-jpeg 0.5.16-rc3 keeps the components of a scan private and does not tell which path a file takes, so a walk of
 // the markers up to the first scan finds a multi-scan file, and a walk that does not reach a scan counts the file as
-// multi-scan. The crate skips every 00 and FF after an FF, so a walk that read a length after FF 00 would land where
-// the crate does not look. The walk leaves once the crate tells which path a file takes, as etemesi254/zune-image#549
-// asks and the `buffers_all_coefficients` of the pull request #550 adds, both open since 2026-11-26
-fn is_multi_scan_jpeg(bytes: &[u8]) -> bool {
-    let mut at = 2;
+// multi-scan. The walk finds the markers as `decode_headers` does, which skips every FF and 00 after an FF, takes a
+// marker only when the byte before it is FF, and reads a length after every marker ahead of the scan. The multi-scan
+// mark leaves once the crate tells which path a file takes, as etemesi254/zune-image#549 asks and the
+// `buffers_all_coefficients` of the pull request #550 adds, both open since 2026-11-26
+//
+// @SECURITY `decode_headers` took 1.42 s on 931,840 DHT tables, 79 ms on 4.2 M minimal APPn and 69 ms on 16 MiB of fill
+// bytes it reads one at a time. An honest file defines up to 8 Huffman tables and 4 quantization tables and carries
+// metadata of several MB in a few hundred segments, so the caps count segments, tables and the bytes between
+// segments. The bytes inside a segment stay outside every cap
+fn walk_jpeg_markers(bytes: &[u8]) -> Result<JpegMarkers, BrokenImage> {
+    let mut markers = JpegMarkers {
+        scan_start: None,
+        is_multi_scan: true,
+        frame_size: [0; 2],
+        frame_components: 0,
+        huffman_tables: 0,
+        exif: None,
+    };
     let mut frame_marker = 0;
-    let mut frame_components = 0;
+    let mut segments = 0;
+    let mut quant_tables = 0;
+    let mut stray_bytes = 0;
+    let mut at = 2;
     loop {
-        let (Some(&0xFF), Some(&marker)) = (bytes.get(at), bytes.get(at + 1)) else {
-            return true;
+        // A marker starts at most the bytes left under the cap past `at`, so the gap stops at its second byte there
+        let rest = bytes.get(at..).unwrap_or_default();
+        let gap = &rest[..rest.len().min(MAX_JPEG_STRAY_BYTES - stray_bytes + 2)];
+        let found =
+            (gap.windows(2)).position(|pair| pair[0] == 0xFF && pair[1] != 0xFF && pair[1] != 0);
+        let Some(fill) = found else {
+            if gap.len() < rest.len() {
+                return Err(BrokenImage::BadHeader(format!(
+                    "more than {MAX_JPEG_STRAY_BYTES} B outside segments ahead of the first scan"
+                )));
+            }
+            return Ok(markers);
         };
-        if marker == 0xFF {
-            at += 1;
-            continue;
+        stray_bytes += fill;
+        let code = at + fill + 1;
+        let marker = bytes[code];
+        if marker == JPEG_EOI {
+            return Ok(markers);
         }
-        if marker == 0 {
-            return true;
-        }
-        let Some(&[high, low]) = bytes.get(at + 2..at + 4) else {
-            return true;
+        let Some(&[high, low]) = bytes.get(code + 1..code + 3) else {
+            return Ok(markers);
         };
         let len = usize::from(u16::from_be_bytes([high, low]));
-        let Some(payload) = bytes.get(at + 4..at + 2 + len) else {
-            return true;
+        let Some(payload) = bytes.get(code + 3..code + 1 + len) else {
+            return Ok(markers);
         };
+        if marker == JPEG_SOS {
+            let Some(&scan_components) = payload.first() else {
+                return Ok(markers);
+            };
+            markers.scan_start = Some(code + 1 + len);
+            markers.is_multi_scan = frame_marker == 0
+                || matches!(frame_marker, 0xC2 | 0xCA)
+                || scan_components < markers.frame_components;
+            return Ok(markers);
+        }
+        segments += 1;
+        if segments > MAX_JPEG_SEGMENTS {
+            return Err(BrokenImage::BadHeader(format!(
+                "more than {MAX_JPEG_SEGMENTS} segments ahead of the first scan"
+            )));
+        }
         match marker {
-            JPEG_SOS => {
-                let Some(&scan_components) = payload.first() else {
-                    return true;
-                };
-                return frame_marker == 0
-                    || matches!(frame_marker, 0xC2 | 0xCA)
-                    || scan_components < frame_components;
+            JPEG_DHT => {
+                let most = MAX_JPEG_HUFFMAN_TABLES - markers.huffman_tables;
+                markers.huffman_tables += count_tables(payload, most, read_huffman_table_len);
+                if markers.huffman_tables > MAX_JPEG_HUFFMAN_TABLES {
+                    return Err(BrokenImage::BadHeader(format!(
+                        "more than {MAX_JPEG_HUFFMAN_TABLES} Huffman tables ahead of the first scan"
+                    )));
+                }
+            }
+            JPEG_DQT => {
+                let most = MAX_JPEG_QUANT_TABLES - quant_tables;
+                quant_tables += count_tables(payload, most, read_quant_table_len);
+                if quant_tables > MAX_JPEG_QUANT_TABLES {
+                    return Err(BrokenImage::BadHeader(format!(
+                        "more than {MAX_JPEG_QUANT_TABLES} quantization tables ahead of the first scan"
+                    )));
+                }
+            }
+            JPEG_APP1 if payload.len() > EXIF_HEAD.len() && payload.starts_with(EXIF_HEAD) => {
+                markers.exif = Some(code + 3 + EXIF_HEAD.len()..code + 1 + len);
             }
             0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
                 frame_marker = marker;
-                frame_components = payload.get(5).copied().unwrap_or_default();
+                markers.frame_components = payload.get(5).copied().unwrap_or_default();
+                if let Some(&[h0, h1, w0, w1]) = payload.get(1..5) {
+                    markers.frame_size =
+                        [[w0, w1], [h0, h1]].map(|side| u16::from_be_bytes(side).into());
+                }
             }
             _ => {}
         }
-        at += 2 + len;
+        at = code + 1 + len;
     }
 }
 
-// image-webp 0.2.4 allocates the planes of a lossy frame from the size in its bitstream before it compares that size
-// with the canvas, so a canvas of 1 by 1 around a frame of 16,383 by 16,383 passes every limit of the header. The walk
-// leaves once the crate compares first or bounds the planes by a limit of memory (image-rs/image-webp#211). The
-// sub-chunks of a frame of an animation are walked at the top level only, so the walk does not recurse
-fn find_frame_past_canvas(chunks: &[u8], canvas: [u32; 2], is_top: bool) -> Option<[u32; 2]> {
-    let mut at = 0;
-    while let Some(&[a, b, c, d, e, f, g, h]) = chunks.get(at..at + CHUNK_HEADER_BYTES) {
-        let len = u32::from_le_bytes([e, f, g, h]) as usize;
-        let rest = &chunks[at + CHUNK_HEADER_BYTES..];
-        let payload = &rest[..len.min(rest.len())];
-        let frame = match &[a, b, c, d] {
-            b"VP8 " => read_vp8_size(payload),
-            b"VP8L" => read_vp8l_size(payload),
-            b"ANMF" if is_top => {
-                let frames = payload.get(ANMF_HEADER_BYTES..).unwrap_or_default();
-                find_frame_past_canvas(frames, canvas, false)
-            }
-            _ => None,
-        };
-        if let Some(frame) = frame
-            && (frame[0] > canvas[0] || frame[1] > canvas[1])
-        {
-            return Some(frame);
-        }
-        at = (at + CHUNK_HEADER_BYTES)
-            .saturating_add(len)
-            .saturating_add(len & 1);
+// zune-jpeg 0.5.16-rc3 builds every table of a DHT or DQT ahead of the first one it refuses, then fails the file
+fn count_tables(mut body: &[u8], most: usize, read_len: fn(&[u8]) -> Option<usize>) -> usize {
+    let mut tables = 0;
+    while tables <= most
+        && let Some(len) = read_len(body)
+    {
+        tables += 1;
+        body = &body[len..];
     }
-    None
+    tables
+}
+
+fn read_huffman_table_len(body: &[u8]) -> Option<usize> {
+    let (&head, rest) = body.split_first()?;
+    let counts = rest.get(..JPEG_HUFFMAN_COUNTS)?;
+    let symbols: usize = counts.iter().map(|&count| usize::from(count)).sum();
+    let len = 1 + JPEG_HUFFMAN_COUNTS + symbols;
+    let is_table = head & !JPEG_TABLE_HEAD_BITS == 0 && symbols <= JPEG_MAX_HUFFMAN_SYMBOLS;
+    (is_table && len <= body.len()).then_some(len)
+}
+
+fn read_quant_table_len(body: &[u8]) -> Option<usize> {
+    let &head = body.first()?;
+    let len = 1 + JPEG_QUANT_VALUES * (usize::from(head >> 4) + 1);
+    (head & !JPEG_TABLE_HEAD_BITS == 0 && len <= body.len()).then_some(len)
+}
+
+// image-webp 0.2.4 allocates the planes of a lossy frame from the size in its bitstream before it compares that size
+// with the canvas, so a canvas of 1 by 1 around a frame of 16,383 by 16,383 passes every limit of the header. The check
+// of the frames leaves once the crate compares first or bounds the planes by a limit of memory (image-rs/image-webp#211)
+//
+// @SECURITY `WebPDecoder::new` enters every chunk in a map, which took 42.6 ms on 2.1 M empty EXIF chunks and 12 ms on
+// 524 K frames. An honest animation holds frames by the thousand and few other chunks, so the two count apart. The
+// crate reads the headers that start before the end of the RIFF plus the length of `VP8X`, so the walk stops there
+fn walk_webp_chunks(bytes: &[u8]) -> Result<(), BrokenImage> {
+    let Some(vp8x) = read_riff_chunk(bytes, RIFF_HEADER_BYTES) else {
+        return Ok(());
+    };
+    let (b"VP8X", Some(canvas), Some(&[r0, r1, r2, r3])) =
+        (&vp8x.kind, read_vp8x_canvas(vp8x.payload), bytes.get(4..8))
+    else {
+        return Ok(());
+    };
+    let riff_len = u32::from_le_bytes([r0, r1, r2, r3]) as usize;
+    let end = vp8x
+        .end
+        .saturating_add(riff_len.saturating_sub(RIFF_HEADER_BYTES));
+    let mut others = 1;
+    let mut frames = 0;
+    let mut at = vp8x.end;
+    while at < end
+        && let Some(chunk) = read_riff_chunk(bytes, at)
+    {
+        let frame = if &chunk.kind == b"ANMF" {
+            frames += 1;
+            if frames > MAX_WEBP_FRAMES {
+                return Err(BrokenImage::BadHeader(format!(
+                    "more than {MAX_WEBP_FRAMES} frames"
+                )));
+            }
+            read_anmf_frame_size(bytes, at)
+        } else {
+            others += 1;
+            if others > MAX_WEBP_CHUNKS {
+                return Err(BrokenImage::BadHeader(format!(
+                    "more than {MAX_WEBP_CHUNKS} non-frame chunks"
+                )));
+            }
+            read_frame_size(chunk.kind, chunk.payload)
+        };
+        if let Some([frame_w, frame_h]) = frame
+            && (frame_w > canvas[0] || frame_h > canvas[1])
+        {
+            let [width, height] = canvas;
+            return Err(BrokenImage::BadHeader(format!(
+                "a frame of {frame_w} x {frame_h} lies past the canvas of {width} x {height}"
+            )));
+        }
+        at = chunk.end;
+    }
+    Ok(())
+}
+
+fn read_riff_chunk(bytes: &[u8], at: usize) -> Option<RiffChunk<'_>> {
+    let &[k0, k1, k2, k3, l0, l1, l2, l3] = bytes.get(at..)?.get(..CHUNK_HEADER_BYTES)? else {
+        return None;
+    };
+    let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
+    let rest = &bytes[at + CHUNK_HEADER_BYTES..];
+    Some(RiffChunk {
+        kind: [k0, k1, k2, k3],
+        payload: &rest[..len.min(rest.len())],
+        end: (at + CHUNK_HEADER_BYTES)
+            .saturating_add(len)
+            .saturating_add(len & 1),
+    })
+}
+
+// `read_frame` of image-webp 0.2.4 reads the sub-chunks of a frame from the file past the header of its `ANMF`, each
+// cut by its own length, decodes the first one, and after an `ALPH` the next one as VP8 whatever its name
+fn read_anmf_frame_size(bytes: &[u8], anmf: usize) -> Option<[u32; 2]> {
+    let first = read_riff_chunk(
+        bytes,
+        anmf.checked_add(CHUNK_HEADER_BYTES + ANMF_HEADER_BYTES)?,
+    )?;
+    if &first.kind != b"ALPH" {
+        return read_frame_size(first.kind, first.payload);
+    }
+    read_vp8_size(read_riff_chunk(bytes, first.end)?.payload)
+}
+
+fn read_frame_size(kind: [u8; 4], payload: &[u8]) -> Option<[u32; 2]> {
+    match &kind {
+        b"VP8 " => read_vp8_size(payload),
+        b"VP8L" => read_vp8l_size(payload),
+        _ => None,
+    }
+}
+
+// The canvas of an extended WebP, the sides in its `VP8X` chunk, which image-webp 0.2.4 gives as its dimensions
+fn read_vp8x_canvas(payload: &[u8]) -> Option<[u32; 2]> {
+    let &[w0, w1, w2, h0, h1, h2] = payload.get(4..10)? else {
+        return None;
+    };
+    Some(
+        [[w0, w1, w2], [h0, h1, h2]]
+            .map(|[low, mid, high]| u32::from_le_bytes([low, mid, high, 0]) + 1),
+    )
+}
+
+// png 0.18.1 fails a file whose first chunk is not an `IHDR` of 13 B
+fn read_png_prefix_size(bytes: &[u8]) -> PrefixSize {
+    let Some(first) = read_png_chunk(bytes, PNG_SIGNATURE.len()) else {
+        return PrefixSize::MoreBytes;
+    };
+    if &first.kind != b"IHDR" || first.len != PNG_IHDR_LEN {
+        return PrefixSize::Refused(BrokenImage::BadHeader(
+            "first chunk is not a 13 B IHDR".to_owned(),
+        ));
+    }
+    let chunks = match walk_png_chunks(bytes) {
+        Ok(chunks) => chunks,
+        Err(broken) => return PrefixSize::Refused(broken),
+    };
+    let Some(size) = chunks.ihdr_size else {
+        return PrefixSize::MoreBytes;
+    };
+    if !chunks.reaches_image_data {
+        return check_size_ahead_of_data(size);
+    }
+    check_prefix_size(size, read_orientation(bytes, chunks.exif), 0)
+}
+
+// A side of 0 waits for the whole file, since zune-jpeg 0.5.16-rc3 takes the height from a DNL ahead of the scan. A
+// frame that fails without decoder bytes is refused ahead of its scan, since the crate fails a second frame
+fn read_jpeg_prefix_size(bytes: &[u8]) -> PrefixSize {
+    let markers = match walk_jpeg_markers(bytes) {
+        Ok(markers) => markers,
+        Err(broken) => return PrefixSize::Refused(broken),
+    };
+    if markers.frame_size.contains(&0) {
+        return PrefixSize::MoreBytes;
+    }
+    if markers.scan_start.is_none() {
+        return check_size_ahead_of_data(markers.frame_size);
+    }
+    let decoder_bytes = markers.calculate_decoder_bytes(markers.frame_size);
+    let orientation = read_orientation(bytes, markers.exif);
+    check_prefix_size(markers.frame_size, orientation, decoder_bytes)
+}
+
+fn read_webp_prefix_size(bytes: &[u8]) -> PrefixSize {
+    if let Err(broken) = walk_webp_chunks(bytes) {
+        return PrefixSize::Refused(broken);
+    }
+    let first = read_riff_chunk(bytes, RIFF_HEADER_BYTES);
+    let size = first.and_then(|chunk| match &chunk.kind {
+        b"VP8X" => read_vp8x_canvas(chunk.payload),
+        // image-webp 0.2.4 reads the sides of a simple VP8L as `(1 + field) & 0x3FFF`, so a field of 0x3FFF gives a side
+        // of 0, which its header refuses
+        b"VP8L" => {
+            read_vp8l_size(chunk.payload).map(|sides| sides.map(|side| side & WEBP_SIDE_BITS))
+        }
+        _ => read_frame_size(chunk.kind, chunk.payload),
+    });
+    match size {
+        Some(size) => check_prefix_size(size, 1, 0),
+        None => PrefixSize::MoreBytes,
+    }
+}
+
+fn check_size_ahead_of_data([width, height]: [u32; 2]) -> PrefixSize {
+    match check_size(width, height, 0) {
+        Ok(_) => PrefixSize::MoreBytes,
+        Err(broken) => PrefixSize::Refused(broken),
+    }
+}
+
+fn check_prefix_size(size: [u32; 2], orientation: u16, decoder_bytes: u64) -> PrefixSize {
+    match check_size(size[0], size[1], decoder_bytes) {
+        Ok(size) => PrefixSize::Size(build_size_word(orient_size(size, orientation))),
+        Err(broken) => PrefixSize::Refused(broken),
+    }
+}
+
+fn read_orientation(bytes: &[u8], exif: Option<Range<usize>>) -> u16 {
+    exif.and_then(|exif| bytes.get(exif))
+        .map_or(1, read_exif_orientation)
+}
+
+fn is_webp(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice())
+}
+
+fn orient_size([width, height]: [u16; 2], orientation: u16) -> [u16; 2] {
+    if orientation >= 5 {
+        [height, width]
+    } else {
+        [width, height]
+    }
+}
+
+fn build_size_word([width, height]: [u16; 2]) -> u32 {
+    u32::from(width) | u32::from(height) << 16
 }
 
 fn read_vp8_size(payload: &[u8]) -> Option<[u32; 2]> {
@@ -920,7 +1349,8 @@ fn read_exif_orientation(tiff: &[u8]) -> u16 {
     let Some(count) = read_u16(ifd) else {
         return 1;
     };
-    (0..usize::from(count))
+    let fitting = tiff.len().saturating_sub(ifd.saturating_add(2)) / IFD_ENTRY_BYTES;
+    (0..usize::from(count).min(fitting))
         .map(|entry| ifd + 2 + entry * IFD_ENTRY_BYTES)
         .find(|&entry| read_u16(entry) == Some(ORIENTATION_TAG))
         .filter(|&entry| read_u16(entry + 2) == Some(SHORT_TYPE))
@@ -933,6 +1363,7 @@ fn decode_png(bytes: &[u8], pixels: &mut [u8]) -> Result<(), BrokenImage> {
     let mut decoder = create_png_decoder(bytes);
     decoder.set_transformations(Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().map_err(to_bad_body)?;
+    check_png_image_data(bytes, reader.info())?;
     let (color_type, bit_depth) = reader.output_color_type();
     let channels = color_type.samples();
     let len = pixels.len() / RGBA_BYTES * channels;
@@ -946,7 +1377,59 @@ fn decode_png(bytes: &[u8], pixels: &mut [u8]) -> Result<(), BrokenImage> {
     Ok(())
 }
 
+// @SECURITY fdeflate 0.3.7 builds its table of 4096 entries for every dynamic block (`build_tables`), so 16 MiB of empty
+// dynamic blocks in the `IDAT` of a picture of 1 by 1 took 765 ms, 46 ns a byte against 3.5 ns for a real picture. zlib
+// stays under its raw rows plus 0.03 % and a fixed Huffman encoder under 12.5 %, so the `IDAT` chunks may hold a quarter
+// more than the rows and 64 KiB. The `fdAT` chunks of the other frames stay out, so an animation of many frames passes
+fn check_png_image_data(bytes: &[u8], info: &png::Info) -> Result<(), BrokenImage> {
+    let raw_bytes = calculate_png_raw_bytes(info);
+    let most = raw_bytes * 5 / 4 + MAX_PNG_IMAGE_DATA_SLACK;
+    let mut image_data = 0;
+    let mut at = PNG_SIGNATURE.len();
+    while let Some(chunk) = read_png_chunk(bytes, at) {
+        match &chunk.kind {
+            b"IEND" => break,
+            b"IDAT" => image_data += chunk.len as u64,
+            _ => {}
+        }
+        if image_data > most {
+            return Err(BrokenImage::BadBody(format!(
+                "image data exceeds {most} B for {raw_bytes} B of raw rows"
+            )));
+        }
+        at = chunk.end;
+    }
+    Ok(())
+}
+
+fn calculate_png_raw_bytes(info: &png::Info) -> u64 {
+    let count_rows = |width: u32, lines: u32| {
+        if width == 0 {
+            0
+        } else {
+            u64::from(lines) * info.raw_row_length_from_width(width) as u64
+        }
+    };
+    if !info.interlaced {
+        return count_rows(info.width, info.height);
+    }
+    (ADAM7_PASSES.iter())
+        .map(|pass| {
+            let width = info
+                .width
+                .saturating_sub(pass.x_offset)
+                .div_ceil(pass.x_step);
+            let lines = info
+                .height
+                .saturating_sub(pass.y_offset)
+                .div_ceil(pass.y_step);
+            count_rows(width, lines)
+        })
+        .sum()
+}
+
 fn decode_jpeg(bytes: &[u8], pixels: &mut [u8]) -> Result<(), BrokenImage> {
+    check_jpeg_tables(bytes)?;
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), build_jpeg_options());
     decoder.decode_headers().map_err(to_bad_body)?;
     if decoder.output_buffer_size() != Some(pixels.len()) {
@@ -955,6 +1438,40 @@ fn decode_jpeg(bytes: &[u8], pixels: &mut [u8]) -> Result<(), BrokenImage> {
         ));
     }
     decoder.decode_into(pixels).map_err(to_bad_body)
+}
+
+// @SECURITY zune-jpeg 0.5.16-rc3 parses the DHT segments between the scans of a progressive file and behind the last scan
+// of every file without a count (`decode_mcu_ycbcr_progressive_inner` and `advance_to_next_sos` with `final_scan`). Every
+// DHT the crate reads past the first scan starts at an FF C4 there, so the tables it would parse behind every such FF C4
+// bound what it parses, on top of the tables ahead of the scan. A segment that runs past the file is one the crate fails
+// to read
+fn check_jpeg_tables(bytes: &[u8]) -> Result<(), BrokenImage> {
+    let markers = walk_jpeg_markers(bytes)?;
+    let Some(scan_start) = markers.scan_start else {
+        return Ok(());
+    };
+    let mut tables = markers.huffman_tables;
+    for found in memchr::memmem::find_iter(&bytes[scan_start..], &[0xFF, JPEG_DHT]) {
+        let len_at = scan_start + found + 2;
+        let Some(&[high, low]) = bytes.get(len_at..len_at + 2) else {
+            break;
+        };
+        let end = len_at + usize::from(u16::from_be_bytes([high, low]));
+        let Some(body) = bytes.get(len_at + 2..end) else {
+            continue;
+        };
+        tables += count_tables(
+            body,
+            MAX_JPEG_FILE_HUFFMAN_TABLES - tables,
+            read_huffman_table_len,
+        );
+        if tables > MAX_JPEG_FILE_HUFFMAN_TABLES {
+            return Err(BrokenImage::BadBody(format!(
+                "more than {MAX_JPEG_FILE_HUFFMAN_TABLES} Huffman tables"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn decode_webp(bytes: &[u8], pixels: &mut [u8]) -> Result<(), BrokenImage> {

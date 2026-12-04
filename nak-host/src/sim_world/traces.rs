@@ -8,7 +8,7 @@ use nak_abi::queue::{
     CQE_DEGRADED, CQE_MORE, CQE_UTF8, MAX_OPEN_STREAMS, OP_CANCEL, OP_STREAM_OPEN, OP_STREAM_READ,
     Sqe,
 };
-use nak_abi::wire::TRANSPORT_ERR_TIMEOUT;
+use nak_abi::wire::{TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT};
 use nak_sdk::net::{Action, NetError, Query, Stream, TransportError};
 
 use super::boundary::{BoundaryNet, answer_text, stream_chunk, stream_head};
@@ -37,12 +37,16 @@ struct SeenCompletion {
     body      : Vec<u8>,
 }
 
-// L2. A read cancelled by its `user_data` drops a result that waits in the completion queue, while a result that arrives
-// after the cancel waits for the next read. Both orders run for a chunk and for the end of a stream
+// L2. Catches a read cancelled by its `user_data` that drops a result waiting in the completion queue, while a result
+// that arrives after the cancel waits for the next read. Both orders run for a chunk, a clean end and an end with an error
 #[test]
-#[should_panic(expected = "a cancelled read kept or dropped its result by timing")]
 fn a_cancelled_read_hands_the_guest_the_same_results_in_both_orders_of_arrival() {
-    for last in [stream_chunk(b"ab", true), stream_chunk(b"", false)] {
+    let ends = [
+        stream_chunk(b"ab", true),
+        stream_chunk(b"", false),
+        CallResult::fail(TRANSPORT_ERR_RESET_OR_TRUNCATED),
+    ];
+    for last in ends {
         let chunk_first = run_cancelled_read(true, last.clone());
         let cancel_first = run_cancelled_read(false, last);
         assert_eq!(chunk_first, cancel_first, "{CANCEL_BY_TIMING}");

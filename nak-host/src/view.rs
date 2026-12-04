@@ -1406,12 +1406,11 @@ impl View {
             && guest.hold != FrameHold::Expired;
         job.input = mem::take(&mut self.input_bytes);
         job.sqes = mem::take(&mut self.sqes);
-        let completions = guest.net.as_mut().map(GuestNet::completions_mut);
         write_input_region(
             splice_input.as_ref(),
             &self.watches,
             &guest.route,
-            completions,
+            guest.net.as_mut(),
             writeback,
             &mut job.completion_writes,
             &mut input.queue,
@@ -1471,12 +1470,11 @@ impl View {
         let arena_end = job.instance.calculate_arena_end();
         job.input = mem::take(&mut self.input_bytes);
         job.sqes = mem::take(&mut self.sqes);
-        let completions = guest.net.as_mut().map(GuestNet::completions_mut);
         write_input_region(
             None,
             &self.sent_watches,
             &guest.route,
-            completions,
+            guest.net.as_mut(),
             WORKER_WRITEBACK,
             &mut job.completion_writes,
             &mut self.input.queue,
@@ -1684,7 +1682,7 @@ impl View {
             images: job.images,
         };
         self.input_bytes = job.input;
-        self.return_written_bytes(job.written_recv_bytes);
+        self.return_written_bytes();
         if is_held {
             if !job.sqes.is_empty()
                 && let Some(target) = self.apply_job_sqes(
@@ -1782,7 +1780,7 @@ impl View {
             images: job.images,
         };
         self.input_bytes = job.input;
-        self.return_written_bytes(job.written_recv_bytes);
+        self.return_written_bytes();
         // A scroll of a hidden frame names an element outside the frame of the solver, so it is dropped
         if applies_sqes {
             self.apply_job_sqes(&mut job.sqes, job.has_push_activation, is_route_stale, true);
@@ -2921,11 +2919,11 @@ impl View {
         }
     }
 
-    // Release completed writeback bytes from `held_recv` regardless of frame outcome before adoption ends and starts
+    // Release the writeback of the returned job from `held_recv` regardless of frame outcome before adoption ends and starts
     // unblocked FIFO calls
-    fn return_written_bytes(&mut self, written: u64) {
+    fn return_written_bytes(&mut self) {
         if let ViewSource::Guest(Guest { net: Some(net), .. }) = &mut self.source {
-            net.return_written(written);
+            net.return_written();
         }
     }
 
@@ -3527,7 +3525,6 @@ impl Guest {
             route_count: None,
             has_push_activation: false,
             completion_writes: Vec::new(),
-            written_recv_bytes: 0,
         }
     }
 }
@@ -3556,7 +3553,6 @@ pub struct RenderJob {
     has_push_activation : bool,
     /// Drained completions with non-empty bodies to copy into the guest heap before `render()`.
     completion_writes   : Vec<Completion>,
-    written_recv_bytes  : u64,
 }
 
 impl RenderJob {
@@ -3627,13 +3623,9 @@ impl RenderJob {
 
     // Drain each `Completion` buffer immediately after copying to avoid holding duplicate copies across `render()`
     fn store_completion_bodies(&mut self) -> Result<(), GuestFault> {
-        self.written_recv_bytes = 0;
         for write in self.completion_writes.drain(..) {
             self.instance
                 .store_heap_bytes(write.recv_ptr, &write.body)?;
-            if !write.from_stream {
-                self.written_recv_bytes += write.body.len() as u64;
-            }
         }
         Ok(())
     }

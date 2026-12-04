@@ -6,7 +6,13 @@ use nak_abi::frame::FRAME_OUTPUT_REQUEST_REDRAW;
 use nak_sdk::net::{Action, Payload, Query};
 
 use super::guest::FrameOutput;
+use crate::view::GuestNet;
 
+const MAX_HELD_BYTES: u64 = 48 * 1024 * 1024;
+const MAX_VIEW_BYTES: u64 = 80 * 1024 * 1024;
+
+pub(super) const HELD_PAST_BUDGET: &str = "GuestNet holds more bytes than its budget";
+pub(super) const VIEW_PAST_CEILING: &str = "GuestNet holds more than the 80 MiB of a View";
 pub(super) const TEXT_OF_OTHER_BYTES: &str = "a Payload gave text that its bytes do not hold";
 pub(super) const ANSWER_CHANGED_ALONE: &str =
     "a handle changed its answer without a completion that carries one";
@@ -52,6 +58,19 @@ pub(super) fn check_held_answer(before: &HeldAnswer, after: &HeldAnswer, has_lan
     assert!(
         has_landed_answer || before == after,
         "{ANSWER_CHANGED_ALONE}, {before:?} then {after:?}"
+    );
+}
+
+pub(super) fn check_held_bytes(net: &GuestNet) {
+    let [held_send, held_recv] = net.held_bytes();
+    assert!(
+        held_send + held_recv <= MAX_HELD_BYTES,
+        "{HELD_PAST_BUDGET}, {held_send} + {held_recv}"
+    );
+    let stream_bytes = net.count_stream_bytes();
+    assert!(
+        held_send + held_recv + stream_bytes <= MAX_VIEW_BYTES,
+        "{VIEW_PAST_CEILING}, {held_send} + {held_recv} + {stream_bytes}"
     );
 }
 

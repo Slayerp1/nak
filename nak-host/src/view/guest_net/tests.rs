@@ -244,8 +244,8 @@ fn the_fifo_starts_its_head_at_an_admission_a_completion_and_a_return_and_holds_
         &mut ConsoleLog::default()
     ));
     assert!(sent.collect().calls.is_empty());
-    let written = net.completions_mut().pop_front().unwrap();
-    net.return_written(written.body.len() as u64);
+    net.drain_completions(1, drop);
+    net.return_written();
     assert!(sent.collect().calls.is_empty());
     net.start_waiting();
     assert_eq!(sent.collect().calls.len(), 1);

@@ -40,22 +40,22 @@ pub struct CallOrigin {
 
 /// Main-thread request table, open streams, byte-budget FIFO, and unread `Cqe` queue for one `Guest` instance. Created
 /// alongside its `Guest`, it cancels any dispatched requests via `DropInstance` when dropped.
-// @INVARIANT `held_send` tracks `path + meta + body` across open calls and open streams, while `held_recv` reserves
-// `recv_len` once a unary call starts and shrinks to `body.len()` until heap writeback returns. The bytes of a stream stay
-// out of `held_recv`, so `held_send + held_recv` bounds the unary Host memory of this instance
+// @INVARIANT `calculate_held_send` sums `path + meta + body` over open calls and open streams, and `calculate_held_recv`
+// sums the `recv_len` of started unary calls, the bodies of unary completions and `in_flight_writeback`. The bytes of a
+// stream stay out of `held_recv`, so `held_send + held_recv` bounds the unary Host memory of this instance
 #[rustfmt::skip]
 pub struct GuestNet {
-    instance           : u64,
-    origin             : Option<CallOrigin>,
-    ops                : Vec<OpenOp>,
+    instance            : u64,
+    origin              : Option<CallOrigin>,
+    ops                 : Vec<OpenOp>,
     /// Streams past an `OK` head, at most `MAX_OPEN_STREAMS` together with the opens in `ops`.
-    streams            : Vec<OpenStream>,
-    completions        : VecDeque<Completion>,
-    held_send          : u64,
-    held_recv          : u64,
-    last_handle        : u32,
-    has_sent_request   : bool,
-    has_told_oversized : bool,
+    streams             : Vec<OpenStream>,
+    completions         : VecDeque<Completion>,
+    /// Unary body bytes that `drain_completions` handed to the render job out, held until `return_written`.
+    in_flight_writeback : u64,
+    last_handle         : u32,
+    has_sent_request    : bool,
+    has_told_oversized  : bool,
 }
 
 impl GuestNet {
@@ -66,16 +66,26 @@ impl GuestNet {
             ops: Vec::new(),
             streams: Vec::new(),
             completions: VecDeque::new(),
-            held_send: 0,
-            held_recv: 0,
+            in_flight_writeback: 0,
             last_handle: 0,
             has_sent_request: false,
             has_told_oversized: false,
         }
     }
 
-    pub fn completions_mut(&mut self) -> &mut VecDeque<Completion> {
-        &mut self.completions
+    pub fn completions(&self) -> &VecDeque<Completion> {
+        &self.completions
+    }
+
+    /// Hands the first `count` completions to `take` for the frame of a render job, and holds the unary bytes among them
+    /// in `held_recv` until the job returns them through `return_written`.
+    pub fn drain_completions(&mut self, count: usize, mut take: impl FnMut(Completion)) {
+        for completion in self.completions.drain(..count) {
+            if !completion.from_stream {
+                self.in_flight_writeback += completion.body.len() as u64;
+            }
+            take(completion);
+        }
     }
 
     pub fn has_completions(&self) -> bool {
@@ -141,6 +151,7 @@ impl GuestNet {
                 recv_ptr: sqe.recv_ptr,
                 request_id,
                 handle: 0,
+                stream_handle: 0,
             };
             self.push_completion(answer, CallResult::fail(code), log);
             return Ok(());
@@ -181,7 +192,6 @@ impl GuestNet {
             Some(Box::new(request))
         };
         let request_id = log.push(sqe.op, &path);
-        self.held_send += held_send;
         self.ops.push(OpenOp {
             user_data: sqe.user_data,
             ticket,
@@ -201,16 +211,20 @@ impl GuestNet {
         let Some(origin) = &self.origin else {
             return;
         };
-        for op in &mut self.ops {
+        let Some(first) = self.ops.iter().position(|op| op.waiting.is_some()) else {
+            return;
+        };
+        let mut held = self.calculate_held_send() + self.calculate_held_recv();
+        for op in &mut self.ops[first..] {
             if op.waiting.is_none() {
                 continue;
             }
             let recv_len = u64::from(op.recv_len);
-            if self.held_send + self.held_recv + recv_len > MAX_HELD_BYTES {
+            if held + recv_len > MAX_HELD_BYTES {
                 return;
             }
             let request = op.waiting.take().expect("checked above");
-            self.held_recv += recv_len;
+            held += recv_len;
             self.has_sent_request = true;
             (origin.net).call(&origin.remote, origin.pin, *request, op.ticket);
         }
@@ -228,7 +242,6 @@ impl GuestNet {
                 continue;
             }
             let op = self.ops.remove(at);
-            self.held_send -= op.held_send;
             self.push_completion(op.answer(), CallResult::fail(TRANSPORT_ERR_TIMEOUT), log);
             has_expired = true;
         }
@@ -261,19 +274,36 @@ impl GuestNet {
             .position(|stream| stream.ticket == ticket)
         {
             self.streams[at].waiting.push_back(result);
-            if self.streams[at].read.is_some() && self.complete_read(at, log) {
-                self.start_waiting();
+            if self.streams[at].read.is_some() {
+                self.complete_read(at, log);
             }
-            return true;
-        }
-        let Some(at) = self.ops.iter().position(|op| op.ticket == ticket) else {
+        } else if let Some(at) = self.ops.iter().position(|op| op.ticket == ticket) {
+            let op = self.ops.remove(at);
+            if op.op == OP_STREAM_OPEN {
+                self.complete_open(op, result, log);
+            } else {
+                self.complete_call(op, result, log, console);
+            }
+        } else {
             return false;
-        };
-        let op = self.ops.remove(at);
-        if op.op == OP_STREAM_OPEN {
-            self.complete_open(op, result, log);
-            return true;
         }
+        self.start_waiting();
+        true
+    }
+
+    /// Ends the heap writeback of the render job that returned, whose bytes leave `held_recv`. Unblocked FIFO calls start
+    /// once frame adoption ends.
+    pub fn return_written(&mut self) {
+        self.in_flight_writeback = 0;
+    }
+
+    fn complete_call(
+        &mut self,
+        op: OpenOp,
+        result: CallResult,
+        log: &mut RequestLog,
+        console: &mut ConsoleLog,
+    ) {
         let mut result = result;
         if result.body.len() > op.recv_len as usize {
             result = CallResult::fail(TRANSPORT_ERR_PROTOCOL_ERROR);
@@ -290,17 +320,7 @@ impl GuestNet {
                 op.recv_len
             ));
         }
-        let body_len = result.body.len() as u64;
-        self.held_send -= op.held_send;
-        self.held_recv -= u64::from(op.recv_len) - body_len;
         self.push_completion(op.answer(), result, log);
-        self.start_waiting();
-        true
-    }
-
-    /// Releases `bytes` of completed heap writeback from `held_recv`. Unblocked FIFO calls start once frame adoption ends.
-    pub fn return_written(&mut self, bytes: u64) {
-        self.held_recv -= bytes;
     }
 
     fn complete_open(&mut self, op: OpenOp, result: CallResult, log: &mut RequestLog) {
@@ -325,17 +345,11 @@ impl GuestNet {
                 read: None,
                 waiting: VecDeque::new(),
             });
-            self.push_completion(answer, result, log);
-        } else {
-            self.held_send -= op.held_send;
-            self.push_completion(answer, result, log);
-            self.start_waiting();
         }
+        self.push_completion(answer, result, log);
     }
 
-    // Returns whether the stream ended. The caller starts the FIFO, since a read that `apply_sqes` completes leaves that
-    // to the end of the adoption
-    fn complete_read(&mut self, at: usize, log: &mut RequestLog) -> bool {
+    fn complete_read(&mut self, at: usize, log: &mut RequestLog) {
         let stream = &mut self.streams[at];
         let read = stream.read.take().expect("a read is out");
         let result = take_waiting(&mut stream.waiting, read.recv_len);
@@ -346,13 +360,12 @@ impl GuestNet {
             recv_ptr: read.recv_ptr,
             request_id: stream.request_id,
             handle: if is_more { stream.handle } else { 0 },
+            stream_handle: stream.handle,
         };
         self.push_completion(answer, result, log);
         if !is_more {
-            let stream = self.streams.remove(at);
-            self.held_send -= stream.held_send;
+            self.streams.remove(at);
         }
-        !is_more
     }
 
     fn read_stream(&mut self, sqe: &Sqe, log: &mut RequestLog) -> Result<(), RequestError> {
@@ -362,6 +375,7 @@ impl GuestNet {
             recv_ptr: sqe.recv_ptr,
             request_id: 0,
             handle: 0,
+            stream_handle: 0,
         };
         let Some(at) = self
             .streams
@@ -409,11 +423,7 @@ impl GuestNet {
     fn cancel(&mut self, user_data: u64, log: &mut RequestLog) {
         if let Some(at) = self.ops.iter().position(|op| op.user_data == user_data) {
             let op = self.ops.remove(at);
-            self.held_send -= op.held_send;
             if op.waiting.is_none() {
-                if op.op != OP_STREAM_OPEN {
-                    self.held_recv -= u64::from(op.recv_len);
-                }
                 self.cancel_ticket(op.ticket);
             }
             self.push_completion(op.answer(), build_cancelled(0), log);
@@ -433,6 +443,7 @@ impl GuestNet {
                 recv_ptr: read.recv_ptr,
                 request_id: 0,
                 handle: stream.handle,
+                stream_handle: 0,
             };
             let ticket = stream.ticket;
             if let Some(origin) = &self.origin {
@@ -447,10 +458,44 @@ impl GuestNet {
         let Some(completion) = waiting else {
             return;
         };
-        if !completion.from_stream {
-            self.held_recv -= completion.body.len() as u64;
-        }
         let cqe = completion.cqe;
+        // @INVARIANT A result of a stream that waits for the guest goes back to the front of its stream for the next read,
+        // as a result that arrives after the cancel waits there, so the guest sees one order whatever the timing
+        if completion.stream_handle != 0 {
+            let handle = completion.stream_handle;
+            let restored = CallResult {
+                outcome: cqe.outcome,
+                code: cqe.code,
+                content_type: cqe.content_type,
+                body_len_hint: cqe.body_len_hint,
+                flags: cqe.flags,
+                body: std::mem::take(&mut completion.body),
+                ..CallResult::default()
+            };
+            completion.cqe = Cqe {
+                handle,
+                ..build_cqe(user_data, OP_STREAM_READ, &build_cancelled(CQE_MORE))
+            };
+            completion.stream_handle = 0;
+            let request_id = completion.request_id;
+            log.drop_bytes(request_id, cqe.bytes_written);
+            match self
+                .streams
+                .iter_mut()
+                .find(|stream| stream.handle == handle)
+            {
+                Some(stream) => stream.waiting.push_front(restored),
+                None => self.streams.push(OpenStream {
+                    handle,
+                    ticket: 0,
+                    held_send: 0,
+                    request_id,
+                    read: None,
+                    waiting: VecDeque::from([restored]),
+                }),
+            }
+            return;
+        }
         let opens_stream = cqe.op == OP_STREAM_OPEN && cqe.handle != 0;
         let keeps_stream = cqe.op == OP_STREAM_READ && cqe.handle != 0;
         let flags = if keeps_stream { CQE_MORE } else { 0 };
@@ -479,7 +524,6 @@ impl GuestNet {
             return;
         };
         let stream = self.streams.remove(at);
-        self.held_send -= stream.held_send;
         self.cancel_ticket(stream.ticket);
         let cancelled = build_cancelled(0);
         for completion in &mut self.completions {
@@ -497,6 +541,7 @@ impl GuestNet {
                     recv_ptr: read.recv_ptr,
                     request_id: stream.request_id,
                     handle: 0,
+                    stream_handle: 0,
                 };
                 self.push_completion(answer, cancelled, log);
             }
@@ -516,11 +561,15 @@ impl GuestNet {
             request_id: answer.request_id,
             body: result.body,
             from_stream: matches!(answer.op, OP_STREAM_OPEN | OP_STREAM_READ),
+            stream_handle: answer.stream_handle,
         });
     }
 
+    // A stream put back by a cancelled read after its last result carries ticket 0, which the network thread does not hold
     fn cancel_ticket(&self, ticket: u64) {
-        if let Some(origin) = &self.origin {
+        if ticket != 0
+            && let Some(origin) = &self.origin
+        {
             origin.net.cancel(ticket);
         }
     }
@@ -552,12 +601,31 @@ impl GuestNet {
             return Some(TRANSPORT_ERR_TOO_MANY_OPS);
         }
         let send_bytes = calculate_send_bytes(entry);
+        let held_send = self.calculate_held_send();
         let opens_past_held = entry.sqe.op == OP_STREAM_OPEN
-            && self.held_send + self.held_recv + send_bytes > MAX_HELD_BYTES;
-        if self.held_send + send_bytes > u64::from(MAX_HELD_SEND_BYTES) || opens_past_held {
+            && held_send + self.calculate_held_recv() + send_bytes > MAX_HELD_BYTES;
+        if held_send + send_bytes > u64::from(MAX_HELD_SEND_BYTES) || opens_past_held {
             return Some(TRANSPORT_ERR_BUSY);
         }
         None
+    }
+
+    fn calculate_held_send(&self) -> u64 {
+        let calls: u64 = self.ops.iter().map(|op| op.held_send).sum();
+        let streams: u64 = self.streams.iter().map(|stream| stream.held_send).sum();
+        calls + streams
+    }
+
+    fn calculate_held_recv(&self) -> u64 {
+        let started: u64 = (self.ops.iter())
+            .filter(|op| op.op != OP_STREAM_OPEN && op.waiting.is_none())
+            .map(|op| u64::from(op.recv_len))
+            .sum();
+        let waiting: u64 = (self.completions.iter())
+            .filter(|completion| !completion.from_stream)
+            .map(|completion| completion.body.len() as u64)
+            .sum();
+        started + waiting + self.in_flight_writeback
     }
 
     fn count_in_flight(&self) -> usize {
@@ -766,6 +834,7 @@ impl OpenOp {
             recv_ptr: self.recv_ptr,
             request_id: self.request_id,
             handle: 0,
+            stream_handle: 0,
         }
     }
 }
@@ -792,11 +861,13 @@ struct StreamRead {
 /// Destination metadata (`user_data`, opcode, `recv_ptr`, `RequestLog` row id and stream handle) for a queued completion.
 #[rustfmt::skip]
 struct Answer {
-    user_data  : u64,
-    op         : u16,
-    recv_ptr   : u32,
-    request_id : u64,
-    handle     : u32,
+    user_data     : u64,
+    op            : u16,
+    recv_ptr      : u32,
+    request_id    : u64,
+    handle        : u32,
+    /// The stream of a result that a read hands out, also on the last result whose `handle` is `0`.
+    stream_handle : u32,
 }
 
 fn build_cqe(user_data: u64, op: u16, result: &CallResult) -> Cqe {
@@ -844,6 +915,7 @@ fn take_waiting(waiting: &mut VecDeque<CallResult>, recv_len: u32) -> CallResult
         ..result.clone()
     };
     result.body = body;
+    result.flags |= CQE_MORE;
     for part in [&mut result, &mut rest] {
         part.flags &= !CQE_UTF8;
         if str::from_utf8(&part.body).is_ok() {
@@ -885,12 +957,28 @@ impl RequestLog {
 
 #[cfg(test)]
 impl GuestNet {
-    pub fn completions(&self) -> &VecDeque<Completion> {
-        &self.completions
+    pub fn completions_mut(&mut self) -> &mut VecDeque<Completion> {
+        &mut self.completions
     }
 
     pub fn held_bytes(&self) -> [u64; 2] {
-        [self.held_send, self.held_recv]
+        [self.calculate_held_send(), self.calculate_held_recv()]
+    }
+
+    pub fn count_stream_bytes(&self) -> u64 {
+        let completions: u64 = (self.completions.iter())
+            .filter(|completion| completion.from_stream)
+            .map(|completion| completion.body.len() as u64)
+            .sum();
+        let streams: u64 = (self.streams.iter())
+            .flat_map(|stream| stream.waiting.iter())
+            .map(|result| result.body.len() as u64)
+            .sum();
+        completions + streams
+    }
+
+    pub fn in_flight_writeback(&self) -> u64 {
+        self.in_flight_writeback
     }
 
     pub fn instance(&self) -> u64 {

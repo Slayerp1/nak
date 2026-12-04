@@ -23,7 +23,9 @@ use super::boundary::{BoundaryNet, answer_text, stream_chunk, stream_head};
 use super::guest::SdkGuest;
 use super::lock_sdk_statics;
 use super::network::SplitMix64;
-use super::oracles::{HeldAnswer, WORK_WITHOUT_WAKE, check_held_answer, check_text};
+use super::oracles::{
+    HeldAnswer, WORK_WITHOUT_WAKE, check_held_answer, check_held_bytes, check_text,
+};
 use crate::net::CallResult;
 
 pub(super) const STRESS_SEEDS: u64 = 5000;
@@ -34,7 +36,6 @@ const ACTIONS: usize = 3;
 const STREAMS: usize = 3;
 const FRAME_US: u64 = 16_000;
 const MAX_MESSAGE: usize = 3000;
-const MAX_HELD_BYTES: u64 = 48 * 1024 * 1024;
 const TEXTS: [&str; 6] = ["", "a", "héllo", "日本語", "🦀 crab", "plain ascii text"];
 
 pub(super) fn run_seed(seed: u64) -> Vec<String> {
@@ -205,11 +206,7 @@ impl GuestWorld {
                 "a Stream gave its messages out of the order the server wrote them"
             );
         }
-        let [held_send, held_recv] = self.guest.net.held_bytes();
-        assert!(
-            held_send + held_recv <= MAX_HELD_BYTES,
-            "GuestNet holds more bytes than its budget"
-        );
+        check_held_bytes(&self.guest.net);
         self.seen
             .push(format!("frame {} {}", output.sqes, output.cqes));
         self.take_requests();

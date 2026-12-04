@@ -17,7 +17,7 @@ use nak_transport::Transport;
 use super::guest::{RawGuest, SdkGuest};
 use super::lock_sdk_statics;
 use super::network::{Answer, SimNet, SplitMix64};
-use super::oracles::{WORK_WITHOUT_WAKE, check_text};
+use super::oracles::{WORK_WITHOUT_WAKE, check_held_bytes, check_text};
 use crate::net::LoadPayload;
 use crate::view::CallOrigin;
 
@@ -25,7 +25,6 @@ const FRAMES: usize = 60;
 const QUERIES: usize = 4;
 const ACTIONS: usize = 2;
 const FRAME: Duration = Duration::from_millis(16);
-const MAX_HELD_BYTES: u64 = 48 * 1024 * 1024;
 const RAW_RECV_LEN: u32 = 4096;
 const SPLITS: [usize; 4] = [1, 3, 1000, 64 * 1024];
 const TEXTS: [&str; 4] = ["", "a", "héllo 日本語", "🦀 crab and plain text"];
@@ -118,11 +117,7 @@ impl World {
         self.sim.advance(FRAME);
         self.timestamp_us += FRAME.as_micros() as u64;
         self.hand_out_results();
-        let [held_send, held_recv] = self.guest.net.held_bytes();
-        assert!(
-            held_send + held_recv <= MAX_HELD_BYTES,
-            "GuestNet holds more bytes than its budget"
-        );
+        check_held_bytes(&self.guest.net);
         let server = self.sim.server();
         for path in &self.sent_actions {
             assert!(

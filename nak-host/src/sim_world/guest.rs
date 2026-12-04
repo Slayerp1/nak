@@ -17,6 +17,8 @@ use nak_abi::queue::{MAX_SQES, Sqe};
 
 pub(super) const SDK_SQE_REFUSED: &str = "an Sqe of the SDK failed Pass 0";
 pub(super) const SDK_REQUEST_ERROR: &str = "honest SDK use raised a RequestError";
+pub(super) const WRITEBACK_OUT_OF_STEP: &str =
+    "GuestNet held other unary writeback bytes than the bodies a frame carries";
 
 const FRAME_ARENA_BYTES: u32 = 4 * 1024 * 1024;
 const HEAP_BYTES: u32 = 24 * 1024 * 1024;
@@ -93,7 +95,7 @@ impl SdkGuest {
             None,
             &[],
             "",
-            Some(self.net.completions_mut()),
+            Some(&mut self.net),
             WORKER_WRITEBACK,
             &mut self.writes,
             &mut self.queue,
@@ -102,7 +104,7 @@ impl SdkGuest {
             &mut context,
             &mut self.input,
         );
-        let mut written_recv = 0;
+        check_writeback(&self.net, &self.writes);
         for write in self.writes.drain(..) {
             let at = write.recv_ptr as usize;
             assert!(
@@ -112,9 +114,6 @@ impl SdkGuest {
                 "a completion writes inside the heap"
             );
             bytes_mut(&mut self.memory)[at..at + write.body.len()].copy_from_slice(&write.body);
-            if !write.from_stream {
-                written_recv += write.body.len() as u64;
-            }
         }
         let host_input_bytes = self.input.len() as u32;
         let context = FrameContext {
@@ -154,7 +153,7 @@ impl SdkGuest {
         if capture_sqes(&arena, &context, readable_tail, &mut self.sqes).is_err() {
             panic!("{SDK_SQE_REFUSED}");
         }
-        self.net.return_written(written_recv);
+        self.net.return_written();
         for entry in self.sqes.iter_mut() {
             if let Err(error) = self.net.submit(entry, &mut self.log, now) {
                 panic!("{SDK_REQUEST_ERROR}: {error}");
@@ -209,15 +208,15 @@ impl RawGuest {
         self.net.start_waiting();
     }
 
-    /// Takes every completion that waits, as the input region of a frame would, and returns the written bytes of their
-    /// unary bodies to `GuestNet`.
+    /// Takes every completion that waits, as the input region of a frame would, and ends their writeback as a returned
+    /// render job does.
     pub(super) fn take_completions(&mut self) -> Vec<Completion> {
-        let taken: Vec<Completion> = self.net.completions_mut().drain(..).collect();
-        let written = (taken.iter())
-            .filter(|completion| !completion.from_stream)
-            .map(|completion| completion.body.len() as u64)
-            .sum();
-        self.net.return_written(written);
+        let mut taken = Vec::new();
+        let count = self.net.completions().len();
+        self.net
+            .drain_completions(count, |completion| taken.push(completion));
+        check_writeback(&self.net, &taken);
+        self.net.return_written();
         self.net.start_waiting();
         taken
     }
@@ -226,6 +225,14 @@ impl RawGuest {
         self.net
             .complete(ticket, result, &mut self.log, &mut self.console)
     }
+}
+
+fn check_writeback(net: &GuestNet, writes: &[Completion]) {
+    let unary: u64 = (writes.iter())
+        .filter(|write| !write.from_stream)
+        .map(|write| write.body.len() as u64)
+        .sum();
+    assert_eq!(net.in_flight_writeback(), unary, "{WRITEBACK_OUT_OF_STEP}");
 }
 
 fn bytes(memory: &[CacheAlignedElement]) -> &[u8] {

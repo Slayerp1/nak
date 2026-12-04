@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::mem;
 
+use crate::view::GuestNet;
 use nak_abi::ABI_VERSION;
 use nak_abi::event::{
     DismissedEvent, EVENT_DISMISSED, EVENT_ENVIRONMENT, EVENT_KEY_DOWN, EVENT_KEY_UP,
@@ -32,13 +33,15 @@ pub const WORKER_WRITEBACK: WritebackCap = WritebackCap {
 /// A queued `Cqe` paired with any response body to copy to `recv_ptr` when delivered to the guest.
 #[rustfmt::skip]
 pub struct Completion {
-    pub cqe         : Cqe,
-    pub recv_ptr    : u32,
+    pub cqe           : Cqe,
+    pub recv_ptr      : u32,
     /// Monotonic `RequestLog` row id for this call, or `0` when unlogged.
-    pub request_id  : u64,
-    pub body        : Vec<u8>,
+    pub request_id    : u64,
+    pub body          : Vec<u8>,
     /// Whether the body belongs to a stream, whose bytes stay out of the unary budget of `GuestNet`.
-    pub from_stream : bool,
+    pub from_stream   : bool,
+    /// The stream of a result that a read hands out, also on its last result whose `cqe.handle` is `0`, else `0`.
+    pub stream_handle : u32,
 }
 
 /// Per-frame limit on completion response bytes copied into the guest heap.
@@ -261,7 +264,7 @@ pub fn write_input_region(
     splice: Option<&TextSpliceInput<'_>>,
     watches: &[WatchEntry],
     route: &str,
-    completions: Option<&mut VecDeque<Completion>>,
+    net: Option<&mut GuestNet>,
     writeback: WritebackCap,
     writes: &mut Vec<Completion>,
     queue: &mut InputQueue,
@@ -281,8 +284,12 @@ pub fn write_input_region(
         "the splice, the watches and the route fit the input region"
     );
     let cqe_room = budget.saturating_sub(fixed_bytes) / 2;
-    let cqe_count = completions.as_deref().map_or(0, |completions| {
-        count_drained_completions(completions, (cqe_room / CQE_BYTES) as usize, writeback)
+    let cqe_count = net.as_deref().map_or(0, |net| {
+        count_drained_completions(
+            net.completions(),
+            (cqe_room / CQE_BYTES) as usize,
+            writeback,
+        )
     });
     let head_bytes = fixed_bytes + CQE_BYTES * cqe_count;
     let mut events = Vec::new();
@@ -322,13 +329,13 @@ pub fn write_input_region(
     out.extend_from_slice(bytemuck::cast_slice(watches));
     out.extend_from_slice(route.as_bytes());
     out.resize(fixed_bytes as usize, 0);
-    if let Some(completions) = completions {
-        for completion in completions.drain(..cqe_count as usize) {
+    if let Some(net) = net {
+        net.drain_completions(cqe_count as usize, |completion| {
             out.extend_from_slice(bytemuck::bytes_of(&completion.cqe));
             if !completion.body.is_empty() {
                 writes.push(completion);
             }
-        }
+        });
     }
     let events_offset = input_base + head_bytes;
     let mut text_offset = events_offset + event_bytes;
@@ -526,9 +533,11 @@ mod tests {
             recv_ptr: 0,
             request_id: 0,
             from_stream: false,
+            stream_handle: 0,
             body: vec![1; len],
         };
-        let mut completions = VecDeque::from([
+        let mut net = GuestNet::new(None);
+        net.completions_mut().extend([
             build(16 * MB, 1),
             build(MB, 2),
             build(3 * MB, 3),
@@ -538,13 +547,13 @@ mod tests {
         ]);
         let mut context = FrameContext::default();
         let mut out = Vec::new();
-        let mut write = |completions: &mut VecDeque<Completion>| {
+        let mut write = |net: &mut GuestNet| {
             let mut writes = Vec::new();
             write_input_region(
                 None,
                 &[],
                 "",
-                Some(completions),
+                Some(net),
                 WORKER_WRITEBACK,
                 &mut writes,
                 &mut InputQueue::default(),
@@ -556,10 +565,10 @@ mod tests {
             let lens: Vec<_> = writes.iter().map(|write| write.body.len() / MB).collect();
             (context.cqe_count, lens)
         };
-        assert_eq!(write(&mut completions), (1, vec![16]));
-        assert_eq!(write(&mut completions), (2, vec![1, 3]));
-        assert_eq!(write(&mut completions), (3, vec![1, 1]));
-        assert!(completions.is_empty());
+        assert_eq!(write(&mut net), (1, vec![16]));
+        assert_eq!(write(&mut net), (2, vec![1, 3]));
+        assert_eq!(write(&mut net), (3, vec![1, 1]));
+        assert!(net.completions().is_empty());
     }
 
     // Catches an inline main-thread frame draining a body past its cap and stalling the window during heap writeback
@@ -570,21 +579,23 @@ mod tests {
             max_bytes: MB,
             hands_first: false,
         };
-        let mut completions = VecDeque::from([Completion {
+        let mut net = GuestNet::new(None);
+        net.completions_mut().push_back(Completion {
             cqe: Cqe::default(),
             recv_ptr: 0,
             request_id: 0,
             from_stream: false,
+            stream_handle: 0,
             body: vec![1; 2 * MB],
-        }]);
+        });
         let mut context = FrameContext::default();
-        let mut write = |writeback: WritebackCap, completions: &mut VecDeque<Completion>| {
+        let mut write = |writeback: WritebackCap, net: &mut GuestNet| {
             let mut writes = Vec::new();
             write_input_region(
                 None,
                 &[],
                 "",
-                Some(completions),
+                Some(net),
                 writeback,
                 &mut writes,
                 &mut InputQueue::default(),
@@ -595,9 +606,9 @@ mod tests {
             );
             (context.cqe_count, writes.len())
         };
-        assert_eq!(write(inline, &mut completions), (0, 0));
-        assert_eq!(completions.len(), 1);
-        assert_eq!(write(WORKER_WRITEBACK, &mut completions), (1, 1));
+        assert_eq!(write(inline, &mut net), (0, 0));
+        assert_eq!(net.completions().len(), 1);
+        assert_eq!(write(WORKER_WRITEBACK, &mut net), (1, 1));
     }
 
     // Catches completions that take the room of the events, a block that leaves out completions with room to spare, a block
@@ -607,8 +618,9 @@ mod tests {
     fn completions_take_at_most_half_of_the_room_and_the_rest_wait_in_their_order() {
         const COMPLETIONS: u64 = 300;
         const ROOM_BUDGET: u32 = 16 * 1024;
-        let mut completions: VecDeque<Completion> = (1..=COMPLETIONS)
-            .map(|user_data| Completion {
+        let mut net = GuestNet::new(None);
+        net.completions_mut()
+            .extend((1..=COMPLETIONS).map(|user_data| Completion {
                 cqe: Cqe {
                     user_data,
                     ..Cqe::default()
@@ -616,15 +628,15 @@ mod tests {
                 recv_ptr: 0,
                 request_id: 0,
                 from_stream: false,
+                stream_handle: 0,
                 body: Vec::new(),
-            })
-            .collect();
+            }));
         let mut queue = InputQueue::default();
         queue.push_text("ab", 0);
         let mut context = FrameContext::default();
         let mut out = Vec::new();
         let route = "/r";
-        let write = |completions: &mut VecDeque<Completion>,
+        let write = |net: &mut GuestNet,
                      queue: &mut InputQueue,
                      context: &mut FrameContext,
                      out: &mut Vec<u8>| {
@@ -632,7 +644,7 @@ mod tests {
                 None,
                 &[],
                 route,
-                Some(completions),
+                Some(net),
                 WORKER_WRITEBACK,
                 &mut Vec::new(),
                 queue,
@@ -642,7 +654,7 @@ mod tests {
                 out,
             );
         };
-        write(&mut completions, &mut queue, &mut context, &mut out);
+        write(&mut net, &mut queue, &mut context, &mut out);
         let input_base = ARENA_END - out.len() as u32;
         let route_bytes = (route.len() as u32).next_multiple_of(HOST_INPUT_ALIGN);
         let room = (ROOM_BUDGET - route_bytes) / 2;
@@ -661,12 +673,12 @@ mod tests {
             first,
             (1..=u64::from(context.cqe_count)).collect::<Vec<_>>()
         );
-        write(&mut completions, &mut queue, &mut context, &mut out);
+        write(&mut net, &mut queue, &mut context, &mut out);
         let second = written(&context, &out);
         assert_eq!(second[0], first.len() as u64 + 1);
         assert_eq!(*second.last().unwrap(), COMPLETIONS);
-        assert!(completions.is_empty());
-        write(&mut completions, &mut queue, &mut context, &mut out);
+        assert!(net.completions().is_empty());
+        write(&mut net, &mut queue, &mut context, &mut out);
         assert_eq!([context.cqe_offset, context.cqe_count], [0, 0]);
     }
 

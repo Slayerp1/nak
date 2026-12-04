@@ -78,7 +78,7 @@ pub const TRANSPORT_ERR_NO_NETWORK_ORIGIN: u32 = 4;
 pub const TRANSPORT_ERR_CONNECT_FAILED: u32 = 5;
 /// Transport error (`6`) when a dial, queue wait, or progress deadline expires.
 pub const TRANSPORT_ERR_TIMEOUT: u32 = 6;
-/// Transport error (`7`) when a request or response exceeds protocol byte limits.
+/// Transport error (`7`) when a response exceeds the receive buffer of the request or a protocol byte limit.
 pub const TRANSPORT_ERR_OVERSIZED: u32 = 7;
 /// Transport error (`8`) when a stream resets or closes before delivering the full body.
 pub const TRANSPORT_ERR_RESET_OR_TRUNCATED: u32 = 8;
@@ -90,10 +90,12 @@ pub const TRANSPORT_ERR_UPSTREAM_UNAVAILABLE: u32 = 10;
 pub const TRANSPORT_ERR_RATE_LIMITED: u32 = 11;
 /// Transport error (`12`) when a peer or upstream violates the `nak/1` wire contract.
 pub const TRANSPORT_ERR_PROTOCOL_ERROR: u32 = 12;
-/// Local or gateway error (`13`) when allocating buffers for the call fails.
+/// Client-local error (`13`) when allocating buffers for the call fails. Servers do not send this code.
 pub const TRANSPORT_ERR_OUT_OF_MEMORY: u32 = 13;
 /// Client-local error (`14`) when a request with `SQE_QUIC_ONLY` runs on the TCP fallback. Servers do not send this code.
 pub const TRANSPORT_ERR_QUIC_UNAVAILABLE: u32 = 14;
+/// Gateway error (`15`) when the body of a request is larger than the memory the server can give one request.
+pub const TRANSPORT_ERR_REQUEST_TOO_LARGE: u32 = 15;
 
 /// Stream reset or stop code (`1`) when the client cancels an in-flight request.
 pub const ERR_CANCELLED: u32 = 1;
@@ -386,7 +388,7 @@ pub enum WireError {
     BodyLengthHint(u32),
     /// Flight 1 `nak_len` fell outside the allowed range for its `status`.
     NakLength(u32),
-    /// `OUTCOME_GATEWAY_ERROR` carried a `code` outside `TRANSPORT_ERR_INVALID_ARG..=TRANSPORT_ERR_OUT_OF_MEMORY`.
+    /// `OUTCOME_GATEWAY_ERROR` carried a `code` that a server does not send, a client-local or unknown one.
     TransportCode(u32),
     /// `REQ_FLAG_0RTT` was set on a non-idempotent op, with metadata, or past `MAX_0RTT_REPLAY_BYTES`.
     EarlyDataNotAllowed,
@@ -531,7 +533,8 @@ pub fn validate_request_header(header: &RequestHeader) -> Result<(), WireError> 
 /// (`reserved == 0`, checked by `nakd` with `validate_response_header`), followed by the response body bytes.
 ///
 /// - `OUTCOME_OK` and `OUTCOME_APP_ERROR` carry application `content_type`, `code`, and body bytes.
-/// - `OUTCOME_GATEWAY_ERROR` requires `code` in `TRANSPORT_ERR_INVALID_ARG..=TRANSPORT_ERR_OUT_OF_MEMORY` and is
+/// - `OUTCOME_GATEWAY_ERROR` requires a `code` of a server, any `TRANSPORT_ERR_*` apart from the client-local
+///   `TRANSPORT_ERR_NO_NETWORK_ORIGIN`, `TRANSPORT_ERR_OUT_OF_MEMORY` and `TRANSPORT_ERR_QUIC_UNAVAILABLE`, and is
 ///   relayed to the client as received, except that `TRANSPORT_ERR_BUSY` on `WIRE_OP_ACTION` is rewritten to
 ///   `TRANSPORT_ERR_UPSTREAM_UNAVAILABLE` so clients do not retry an action the upstream may have started.
 /// - `OUTCOME_RETRY_1RTT` requires `body_len_hint == 0` and is valid only when the request carried `nak-early-data`
@@ -584,7 +587,13 @@ pub fn validate_response_header(header: &ResponseHeader) -> Result<(), WireError
     match header.outcome {
         OUTCOME_OK | OUTCOME_APP_ERROR => {}
         OUTCOME_GATEWAY_ERROR => {
-            if !(TRANSPORT_ERR_INVALID_ARG..=TRANSPORT_ERR_OUT_OF_MEMORY).contains(&header.code) {
+            let is_server_code = matches!(
+                header.code,
+                TRANSPORT_ERR_INVALID_ARG..=TRANSPORT_ERR_BUSY
+                    | TRANSPORT_ERR_CONNECT_FAILED..=TRANSPORT_ERR_PROTOCOL_ERROR
+                    | TRANSPORT_ERR_REQUEST_TOO_LARGE
+            );
+            if !is_server_code {
                 return Err(WireError::TransportCode(header.code));
             }
         }

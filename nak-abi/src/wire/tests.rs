@@ -175,6 +175,41 @@ fn a_mux_frame_header_holds_its_kind_above_a_28_bit_field() {
     assert_eq!((read.kind(), read.field()), (MUX_KIND_PONG, 0x0060_5040));
 }
 
+// Catches a client-local code that a server could send, which the guest would read as a failure on its own side, and a
+// code of a server that the client would refuse as a broken header
+#[test]
+fn a_gateway_error_carries_only_the_codes_a_server_sends() {
+    let server_codes = [
+        TRANSPORT_ERR_INVALID_ARG,
+        TRANSPORT_ERR_TOO_MANY_OPS,
+        TRANSPORT_ERR_BUSY,
+        TRANSPORT_ERR_CONNECT_FAILED,
+        TRANSPORT_ERR_TIMEOUT,
+        TRANSPORT_ERR_OVERSIZED,
+        TRANSPORT_ERR_RESET_OR_TRUNCATED,
+        TRANSPORT_ERR_NOT_FOUND,
+        TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
+        TRANSPORT_ERR_RATE_LIMITED,
+        TRANSPORT_ERR_PROTOCOL_ERROR,
+        TRANSPORT_ERR_REQUEST_TOO_LARGE,
+    ];
+    for code in 0..=20 {
+        let header = ResponseHeader {
+            outcome: OUTCOME_GATEWAY_ERROR,
+            reserved: 0,
+            content_type: 0,
+            code,
+            body_len_hint: 0,
+        };
+        let expected = if server_codes.contains(&code) {
+            Ok(())
+        } else {
+            Err(WireError::TransportCode(code))
+        };
+        assert_eq!(validate_response_header(&header), expected, "code {code}");
+    }
+}
+
 #[test]
 fn the_header_validators_refuse_what_the_wire_does_not_allow() {
     let query = RequestHeader {
@@ -336,17 +371,9 @@ fn the_header_validators_refuse_what_the_wire_does_not_allow() {
         code: TRANSPORT_ERR_NOT_FOUND,
         ..ok
     };
-    let responses: [(&str, ResponseHeader, Result<(), WireError>); 7] = [
+    let responses: [(&str, ResponseHeader, Result<(), WireError>); 6] = [
         ("a body of unknown length", ok, Ok(())),
         ("a gateway error", gateway, Ok(())),
-        (
-            "a gateway code past 13",
-            ResponseHeader {
-                code: 14,
-                ..gateway
-            },
-            Err(WireError::TransportCode(14)),
-        ),
         (
             "a retry with a body",
             ResponseHeader {

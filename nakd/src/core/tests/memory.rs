@@ -68,9 +68,9 @@ fn a_walk_of_every_state_finds_a_passing_request_a_bounded_peak_and_no_refused_h
                     let report = walk.run();
                     assert_eq!(report.stuck_states, 0, "{row}");
                     assert_eq!(report.honest_refusals, 0, "{row}");
-                    let can_park = UNIT_BODIES
-                        .iter()
-                        .any(|&body| body > 0 && !walk.rules.is_oversized(UNIT_HEAD + body));
+                    let can_park = UNIT_BODIES.iter().any(|&body| {
+                        body > 0 && !walk.rules.is_request_too_large(UNIT_HEAD + body)
+                    });
                     if can_park {
                         assert!(report.parked_states > 0, "{row}");
                     }
@@ -1660,7 +1660,7 @@ impl RequestWalk {
                         let body_index = body_index as u8;
                         if body == 0 {
                             moved(index, Phase::Waiting(body_index), state.bucket);
-                        } else if self.rules.is_oversized(UNIT_HEAD + body) {
+                        } else if self.rules.is_request_too_large(UNIT_HEAD + body) {
                             if UNIT_HEAD + body <= self.rules.cap {
                                 report.honest_refusals += 1;
                             }

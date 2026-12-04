@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use nak_abi::wire::{
     MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, OUTCOME_APP_ERROR, TRANSPORT_ERR_OVERSIZED,
-    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_STREAM,
+    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_REQUEST_TOO_LARGE,
+    TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_STREAM,
 };
 
 use super::*;
@@ -162,7 +163,7 @@ fn a_short_fin_closes_before_the_handler_runs_and_a_byte_past_the_body_closes_af
 }
 
 #[test]
-fn a_body_past_the_cap_gets_oversized_with_a_stop_and_its_handler_does_not_run() {
+fn a_body_past_the_cap_gets_request_too_large_with_a_stop_and_its_handler_does_not_run() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut harness = Harness::with_router(
         ServerLimits {
@@ -178,7 +179,7 @@ fn a_body_past_the_cap_gets_oversized_with_a_stop_and_its_handler_does_not_run()
         b"",
         MAX_SQE_SEND_BYTES_PER_FRAME,
     );
-    let oversized = Reply::Bytes(build_gateway_error(TRANSPORT_ERR_OVERSIZED));
+    let too_large = Reply::Bytes(build_gateway_error(TRANSPORT_ERR_REQUEST_TOO_LARGE));
 
     let mut quic =
         harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
@@ -191,7 +192,7 @@ fn a_body_past_the_cap_gets_oversized_with_a_stop_and_its_handler_does_not_run()
         }
     }
     assert_eq!(stopped, Some(VarInt::from_u32(ERR_BODY_IGNORED)));
-    assert_eq!(quic.read(stream), oversized);
+    assert_eq!(quic.read(stream), too_large);
 
     let mut tcp = harness.connect_tcp();
     let stream = tcp
@@ -209,7 +210,7 @@ fn a_body_past_the_cap_gets_oversized_with_a_stop_and_its_handler_does_not_run()
     }));
     assert!(events.contains(&MuxEvent::Headers {
         stream_id: stream,
-        payload: build_gateway_error(TRANSPORT_ERR_OVERSIZED)
+        payload: build_gateway_error(TRANSPORT_ERR_REQUEST_TOO_LARGE)
     }));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

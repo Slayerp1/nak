@@ -4,8 +4,8 @@ use nak_abi::wire::{
     TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_INVALID_ARG,
     TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OUT_OF_MEMORY,
     TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_QUIC_UNAVAILABLE,
-    TRANSPORT_ERR_RATE_LIMITED, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
-    TRANSPORT_ERR_TOO_MANY_OPS, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
+    TRANSPORT_ERR_RATE_LIMITED, TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_RESET_OR_TRUNCATED,
+    TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
 };
 
 /// Borrowed response or application-error body carrying raw bytes, format tag, and server status or error code.
@@ -85,6 +85,8 @@ pub enum TransportError {
     OutOfMemory,
     /// Request set `quic_only` while the origin was connected over the TCP fallback.
     QuicUnavailable,
+    /// The server refused a request body larger than the memory it gives one request.
+    RequestTooLarge,
     /// Unrecognized transport error code introduced by a newer Host or server.
     Other(u32),
 }
@@ -106,6 +108,7 @@ impl TransportError {
             TRANSPORT_ERR_PROTOCOL_ERROR => Self::ProtocolError,
             TRANSPORT_ERR_OUT_OF_MEMORY => Self::OutOfMemory,
             TRANSPORT_ERR_QUIC_UNAVAILABLE => Self::QuicUnavailable,
+            TRANSPORT_ERR_REQUEST_TOO_LARGE => Self::RequestTooLarge,
             code => Self::Other(code),
         }
     }

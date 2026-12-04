@@ -17,9 +17,9 @@ use nak_abi::wire::{
     FLIGHT1_NOT_FOUND, Flight1RequestHeader, Flight1ResponseHeader, MAX_REQUEST_HEADERS_BYTES,
     MAX_SQE_META_PAIRS, MUX_INITIAL_REQ_STREAM_CREDIT, OUTCOME_GATEWAY_ERROR, OUTCOME_OK,
     REQ_FLAG_0RTT, RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG,
-    TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_TIMEOUT, WIRE_OP_ACTION,
-    WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY, is_valid_slug,
-    validate_flight1_request_header, validate_meta_bytes, validate_request_header,
+    TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_TIMEOUT,
+    WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY,
+    is_valid_slug, validate_flight1_request_header, validate_meta_bytes, validate_request_header,
 };
 
 use crate::catalog::Route;
@@ -691,8 +691,8 @@ impl Exchange {
         taken: &mut Taken,
     ) {
         let need = destination.head_len() + body_len;
-        if guard.is_oversized(need) {
-            self.response = Some(Response::gateway_error(TRANSPORT_ERR_OVERSIZED));
+        if guard.is_request_too_large(need) {
+            self.response = Some(Response::gateway_error(TRANSPORT_ERR_REQUEST_TOO_LARGE));
             return;
         }
         if !can_park_body {

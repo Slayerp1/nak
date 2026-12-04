@@ -5,8 +5,8 @@ use quinn_proto::{ClientConfig, ReadError};
 
 use nak_abi::wire::{
     ERR_VIEW_CLOSED, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, OUTCOME_APP_ERROR,
-    OUTCOME_GATEWAY_ERROR, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_OVERSIZED,
-    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
+    OUTCOME_GATEWAY_ERROR, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_PROTOCOL_ERROR,
+    TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
     WIRE_OP_STREAM, validate_upstream_request_header,
 };
 
@@ -1139,13 +1139,13 @@ fn a_parked_body_answers_timeout_at_its_deadline_with_its_body_stopped_and_a_req
 }
 
 #[test]
-fn a_body_past_the_bounds_by_the_charged_length_of_its_head_gets_oversized_and_one_that_fits_an_idle_server_by_it_is_served()
+fn a_body_past_the_bounds_by_the_charged_length_of_its_head_gets_request_too_large_and_one_that_fits_an_idle_server_by_it_is_served()
  {
     let limits = ServerLimits {
         max_memory_bytes: 1 << 20,
         ..ServerLimits::default()
     };
-    let oversized = Seen::Done(build_gateway_error(TRANSPORT_ERR_OVERSIZED));
+    let too_large = Seen::Done(build_gateway_error(TRANSPORT_ERR_REQUEST_TOO_LARGE));
     for transport in [Transport::Quic, Transport::Tcp] {
         let router = Router::new().action("/r", |request| {
             Ok(RouteReply::text(request.body().len().to_string()))
@@ -1166,7 +1166,7 @@ fn a_body_past_the_bounds_by_the_charged_length_of_its_head_gets_oversized_and_o
         let key = client.send_open(&mut harness, &past);
         assert_eq!(
             client.read(&mut harness, key),
-            oversized,
+            too_large,
             "{transport:?} router"
         );
         let body = vec![1u8; cap - router_charged];
@@ -1208,7 +1208,7 @@ fn a_body_past_the_bounds_by_the_charged_length_of_its_head_gets_oversized_and_o
         let key = client.send_open(&mut harness, &past);
         assert_eq!(
             client.read(&mut harness, key),
-            oversized,
+            too_large,
             "{transport:?} upstream"
         );
         let body = vec![1u8; cap - upstream_charged];

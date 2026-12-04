@@ -197,7 +197,7 @@ impl MemoryRules {
     }
 
     /// A request of `len` bytes, its charged head with its body, that the server does not admit in any state.
-    pub(crate) fn is_oversized(&self, len: usize) -> bool {
+    pub(crate) fn is_request_too_large(&self, len: usize) -> bool {
         len > self.waiting_bound || len > self.cap || len > self.ip_cap
     }
 
@@ -1841,8 +1841,8 @@ impl PeerGuard {
         self.shared.charge_waiting(self.ip_counters.as_ref(), len)
     }
 
-    pub(crate) fn is_oversized(&self, len: usize) -> bool {
-        self.shared.rules.is_oversized(len)
+    pub(crate) fn is_request_too_large(&self, len: usize) -> bool {
+        self.shared.rules.is_request_too_large(len)
     }
 
     pub(crate) fn is_stream_share_full(&self) -> bool {

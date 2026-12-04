@@ -92,6 +92,8 @@ pub const TRANSPORT_ERR_RATE_LIMITED: u32 = 11;
 pub const TRANSPORT_ERR_PROTOCOL_ERROR: u32 = 12;
 /// Local or gateway error (`13`) when allocating buffers for the call fails.
 pub const TRANSPORT_ERR_OUT_OF_MEMORY: u32 = 13;
+/// Client-local error (`14`) when a request with `SQE_QUIC_ONLY` runs on the TCP fallback. Servers do not send this code.
+pub const TRANSPORT_ERR_QUIC_UNAVAILABLE: u32 = 14;
 
 /// Stream reset or stop code (`1`) when the client cancels an in-flight request.
 pub const ERR_CANCELLED: u32 = 1;

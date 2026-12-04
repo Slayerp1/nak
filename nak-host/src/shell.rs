@@ -2005,6 +2005,7 @@ impl Shell {
         let is_active = index == self.get_tab().active_view;
         // @INVARIANT A focus request loses to text typed or a field picked after its job left, read before the adoption because a field the job dropped looks like unsent input after it
         let takes_focus = is_active
+            && self.get_view(index).is_running()
             && !had_unsent_input
             && matches!(self.mode, Mode::Idle | Mode::Dragging(_))
             && self.shell_selection.is_none();
@@ -2149,6 +2150,7 @@ impl Shell {
             || needs_capture_exit
             || view.has_unsent_route_change()
             || view.has_unsent_events()
+            || view.has_unsent_completions()
             || view.has_unsent_watch()
             || view.needs_shown_frame()
             || view.is_outside_valid_range(|| {
@@ -3080,7 +3082,10 @@ impl Shell {
                 }
             }
             let focus_id = self.find_press_focus(index, clicked_id);
-            self.get_view_mut(index).set_keyboard_focus(focus_id);
+            let view = self.get_view_mut(index);
+            view.set_keyboard_focus(focus_id);
+            // Arm push activation after flushing the departed field so the flush frame cannot spend the press's activation
+            view.input.has_push_activation |= view.accepts_guest_input();
             // @INVARIANT The pointer press enters the queue after any field flush so POINTER_ACTION_DOWN stays paired with
             // clicked_id on drag handles
             self.send_pointer_button(index, MouseButton::Left, true);
@@ -3680,6 +3685,8 @@ impl Shell {
     }
 
     fn change_view_route(&mut self, index: usize, address: GuestAddress, write: HistoryWrite) {
+        // Clear push activation before flushing field edits so a synchronous adopt cannot push ahead of a Back/Forward step
+        self.get_view_mut(index).input.has_push_activation = false;
         self.flush_field_input(index);
         let net = &self.net;
         let view = &mut self.tabs[self.active].views[index];
@@ -4200,9 +4207,13 @@ impl Shell {
                 self.commit_search_draft();
             }
             Key::Named(NamedKey::Enter) => {
-                field.pending_flags |= FRAME_INPUT_TEXT_SUBMITTED;
-                // First flush sends any pending TEXT_EDITED, second sends TEXT_SUBMITTED before a later key arrives
+                // Flush any pending TEXT_EDITED before arming push activation so only the TEXT_SUBMITTED frame can push
                 self.flush_field_input(index);
+                let input = &mut self.get_view_mut(index).input;
+                if let Some(field) = &mut input.field_edit {
+                    field.pending_flags |= FRAME_INPUT_TEXT_SUBMITTED;
+                    input.has_push_activation = true;
+                }
                 self.flush_field_input(index);
             }
             Key::Named(NamedKey::Escape) => {
@@ -4414,7 +4425,9 @@ impl Shell {
             return true;
         }
         if view.accepts_guest_input() {
-            self.get_view_mut(index).input.pending_click = Some(id);
+            let input = &mut self.get_view_mut(index).input;
+            input.pending_click = Some(id);
+            input.has_push_activation = true;
         }
         true
     }
@@ -5130,7 +5143,9 @@ impl Shell {
             }
         }
         let is_typed = queue.push_text(text.unwrap_or_default(), modifiers);
-        scancode.is_some() || is_typed
+        let is_sent = scancode.is_some() || is_typed;
+        view.input.has_push_activation |= is_sent;
+        is_sent
     }
 
     fn send_key_release(&mut self, index: usize, key: PhysicalKey) -> bool {
@@ -5167,6 +5182,7 @@ impl Shell {
             self.input.pointer_guest_view = Some(index);
             self.input.pointer_buttons |= bit;
             self.send_pointer_event(index, POINTER_ACTION_DOWN, number, [0, 0]);
+            self.get_view_mut(index).input.has_push_activation = true;
             return true;
         }
         self.release_guest_button(button)

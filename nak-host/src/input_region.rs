@@ -1,6 +1,5 @@
-//! The input a guest View receives between two calls of `render()`. Holds the queue of its events and the keys it holds,
-//! and writes the input region at the top of its Frame Arena that carries them to the guest with the edit of a text input,
-//! the boxes it watches and its route.
+//! Per-View guest input queue and Frame Arena input-region writer. Packs pending text edits, watched boxes, the current
+//! route, request completions, queued input events, and held scancodes at the top of the Frame Arena before `render()`.
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
@@ -13,9 +12,11 @@ use nak_abi::event::{
     POINTER_ACTION_MOVE, PointerEvent, TextCommittedEvent, WheelEvent,
 };
 use nak_abi::frame::{FrameContext, HOST_INPUT_ALIGN, TextSplice, WatchEntry};
+use nak_abi::queue::Cqe;
 use nak_abi::wire::MAX_ROUTE_LEN;
 use nak_ui::TextSpliceInput;
 
+const CQE_BYTES: u32 = size_of::<Cqe>() as u32;
 const EVENT_BYTES: u32 = size_of::<InputEvent>() as u32;
 const SPLICE_BYTES: u32 = size_of::<TextSplice>() as u32;
 const WATCH_ENTRY_BYTES: u32 = size_of::<WatchEntry>() as u32;
@@ -222,16 +223,17 @@ pub fn calculate_max_inserted(budget: u32, watch_count: usize, route_len: usize)
     (room & !(HOST_INPUT_ALIGN - 1)) as usize
 }
 
-/// Writes the input region of one frame into `out` and points `context` at it. `splice` comes first, then `watches`, then
-/// `route`, then as many queued events as fit `budget` with their texts, and `context` gets the scancodes the View holds.
-/// The events left wait in `queue` for the next frame, and a text too long for the room left goes in part, cut on a
-/// character boundary.
+/// Writes one frame's input region into `out` and populates `context`. Packs `splice`, `watches`, and `route`, then
+/// drains the oldest `completions` into at most half of the remaining budget, followed by as many queued events (with
+/// their text payloads) as fit `budget`, plus the View's held scancodes. Unsent completions and events stay queued in
+/// order for the next frame, and oversized committed text splits on a UTF-8 character boundary.
 // @INVARIANT `splice`, `watches` and `route` fit `budget`, and every block starts 8-byte aligned, so the region ends at the
-// end of the Frame Arena
+// end of the Frame Arena. `calculate_max_inserted` leaves `MIN_EVENT_ROOM` after them, so 16 completions fit every frame
 pub fn write_input_region(
     splice: Option<&TextSpliceInput<'_>>,
     watches: &[WatchEntry],
     route: &str,
+    completions: Option<&mut VecDeque<Cqe>>,
     queue: &mut InputQueue,
     budget: u32,
     arena_end: u32,
@@ -243,11 +245,15 @@ pub fn write_input_region(
     let splice_bytes = splice.map_or(0, |input| calculate_splice_bytes(input.inserted.len()));
     let watch_bytes = WATCH_ENTRY_BYTES * watches.len() as u32;
     let route_bytes = (route.len() as u32).next_multiple_of(HOST_INPUT_ALIGN);
-    let head_bytes = splice_bytes + watch_bytes + route_bytes;
+    let fixed_bytes = splice_bytes + watch_bytes + route_bytes;
     debug_assert!(
-        head_bytes <= budget,
+        fixed_bytes <= budget,
         "the splice, the watches and the route fit the input region"
     );
+    let cqe_room = budget.saturating_sub(fixed_bytes) / 2;
+    let waiting = completions.as_deref().map_or(0, VecDeque::len);
+    let cqe_count = (cqe_room / CQE_BYTES).min(waiting as u32);
+    let head_bytes = fixed_bytes + CQE_BYTES * cqe_count;
     let mut events = Vec::new();
     let mut text_bytes = 0;
     while let Some(queued) = queue.events.front_mut() {
@@ -284,7 +290,12 @@ pub fn write_input_region(
     }
     out.extend_from_slice(bytemuck::cast_slice(watches));
     out.extend_from_slice(route.as_bytes());
-    out.resize(head_bytes as usize, 0);
+    out.resize(fixed_bytes as usize, 0);
+    if let Some(completions) = completions {
+        for completion in completions.drain(..cqe_count as usize) {
+            out.extend_from_slice(bytemuck::bytes_of(&completion));
+        }
+    }
     let events_offset = input_base + head_bytes;
     let mut text_offset = events_offset + event_bytes;
     for queued in &events {
@@ -321,6 +332,12 @@ pub fn write_input_region(
         input_base + splice_bytes + watch_bytes
     };
     context.route_len = route.len() as u32;
+    context.cqe_offset = if cqe_count == 0 {
+        0
+    } else {
+        input_base + fixed_bytes
+    };
+    context.cqe_count = cqe_count;
     context.events_offset = if events.is_empty() { 0 } else { events_offset };
     context.events_count = events.len() as u32;
     context.scancodes_down = queue.scancodes_down;
@@ -357,6 +374,7 @@ fn build_environment_event(environment: &HostEnvironment) -> QueuedEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view::tests::read_pod_array;
     use nak_abi::event::{POINTER_ACTION_DOWN, POINTER_BUTTON_PRIMARY};
     use nak_abi::frame::{MAX_HOST_INPUT_DIVISOR, max_watch_entries};
     use nak_abi::key;
@@ -441,6 +459,68 @@ mod tests {
         assert!(!queue.has_waking_events());
     }
 
+    // Catches completions that take the room of the events, a block that leaves out completions with room to spare, a block
+    // off its place after the route, completions written or kept out of their order, and a block named after the queue
+    // emptied
+    #[test]
+    fn completions_take_at_most_half_of_the_room_and_the_rest_wait_in_their_order() {
+        const COMPLETIONS: u64 = 300;
+        const ROOM_BUDGET: u32 = 16 * 1024;
+        let mut completions: VecDeque<Cqe> = (1..=COMPLETIONS)
+            .map(|user_data| Cqe {
+                user_data,
+                ..Cqe::default()
+            })
+            .collect();
+        let mut queue = InputQueue::default();
+        queue.push_text("ab", 0);
+        let mut context = FrameContext::default();
+        let mut out = Vec::new();
+        let route = "/r";
+        let write = |completions: &mut VecDeque<Cqe>,
+                     queue: &mut InputQueue,
+                     context: &mut FrameContext,
+                     out: &mut Vec<u8>| {
+            write_input_region(
+                None,
+                &[],
+                route,
+                Some(completions),
+                queue,
+                ROOM_BUDGET,
+                ARENA_END,
+                context,
+                out,
+            );
+        };
+        write(&mut completions, &mut queue, &mut context, &mut out);
+        let input_base = ARENA_END - out.len() as u32;
+        let route_bytes = (route.len() as u32).next_multiple_of(HOST_INPUT_ALIGN);
+        let room = (ROOM_BUDGET - route_bytes) / 2;
+        assert_eq!(context.cqe_count, room / CQE_BYTES);
+        assert_eq!(context.cqe_offset, input_base + route_bytes);
+        assert_eq!(context.events_count, 1);
+        let written = |context: &FrameContext, out: &[u8]| {
+            let start = (context.cqe_offset - (ARENA_END - out.len() as u32)) as usize;
+            let bytes = &out[start..start + (context.cqe_count * CQE_BYTES) as usize];
+            (read_pod_array::<Cqe>(bytes).iter())
+                .map(|cqe| cqe.user_data)
+                .collect::<Vec<_>>()
+        };
+        let first = written(&context, &out);
+        assert_eq!(
+            first,
+            (1..=u64::from(context.cqe_count)).collect::<Vec<_>>()
+        );
+        write(&mut completions, &mut queue, &mut context, &mut out);
+        let second = written(&context, &out);
+        assert_eq!(second[0], first.len() as u64 + 1);
+        assert_eq!(*second.last().unwrap(), COMPLETIONS);
+        assert!(completions.is_empty());
+        write(&mut completions, &mut queue, &mut context, &mut out);
+        assert_eq!([context.cqe_offset, context.cqe_count], [0, 0]);
+    }
+
     // Catches a region that ends anywhere but the end of the Frame Arena, a block off its 8-byte start, watches anywhere but
     // right after the splice, a route anywhere but right after the watches or without its padding, offsets relative to the
     // region where the guest reads addresses, an event that fits without room for its text, and a long text cut inside a
@@ -477,6 +557,7 @@ mod tests {
             Some(&splice),
             &watches,
             "/a?bc",
+            None,
             &mut queue,
             budget,
             ARENA_END,
@@ -509,6 +590,7 @@ mod tests {
             None,
             &[],
             "",
+            None,
             &mut queue,
             BUDGET,
             ARENA_END,
@@ -540,6 +622,7 @@ mod tests {
             None,
             &[],
             "",
+            None,
             &mut queue,
             BUDGET,
             ARENA_END,
@@ -553,6 +636,7 @@ mod tests {
             None,
             &[],
             "",
+            None,
             &mut queue,
             BUDGET,
             ARENA_END,
@@ -589,6 +673,7 @@ mod tests {
             Some(&splice),
             &watches,
             &route,
+            None,
             &mut queue,
             budget,
             ARENA_END,

@@ -6,6 +6,7 @@
 //! - [`element`] defines the 64-byte `UiElement` node, container and layout flags, font bits, and ext records.
 //! - [`frame`] defines `FrameContext` at the start of the Frame Arena, `WatchEntry`, `TextSplice`, and the input region.
 //! - [`event`] defines `InputEvent` and the decoded payload structs for keys, pointers, wheels, environment, and dismissals.
+//! - [`queue`] defines the `Sqe` requests a guest writes for the Host and the `Cqe` completions it receives back.
 //! - [`nak_file`] defines the `.nak` image (`NakHeader`, `NakEnvelope`, TLV records, `NakManifestSection`, `SectionLayout`).
 //! - [`route`] splits the route of an app into path, query and fragment, cuts its slug, and checks its text.
 //! - [`wire`] defines the `nak/1` wire headers, status codes, catalog and metadata parsers, and TCP mux frame kinds.
@@ -26,6 +27,7 @@ pub mod icon;
 pub mod id;
 pub mod key;
 pub mod nak_file;
+pub mod queue;
 pub mod route;
 pub mod wire;
 

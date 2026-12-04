@@ -1,7 +1,7 @@
 //! The [`FrameContext`] at the start of the Frame Arena and the host input region written for each `render()`.
 //!
-//! Start at [`FrameContext`] for the 256-byte frame header, [`WatchEntry`] for watched box reports, and
-//! [`TextSplice`] for text edit and submit payloads in the input region.
+//! Start at [`FrameContext`] for the 256-byte frame header, [`WatchEntry`] for watched box reports, [`TextSplice`] for
+//! text edit and submit payloads, and [`crate::queue`] for `Sqe` requests and `Cqe` completions.
 
 use bytemuck::{Pod, Zeroable};
 
@@ -42,10 +42,10 @@ pub const FRAME_INPUT_TEXT_EDITED: u32 = 1 << 1;
 /// in a field with `LAYOUT_TEXT_WRAP`, since the previous `render()`. A `TextSplice` starts the input region, and any edit
 /// before the Enter already went out in an earlier frame with `FRAME_INPUT_TEXT_EDITED`.
 pub const FRAME_INPUT_TEXT_SUBMITTED: u32 = 1 << 2;
-/// Set by the Host in `FrameContext::input_flags` in every frame of a View the window does not show, a View of a tab
-/// in the background, of a minimized window or of a window that draws no frame. Such a frame runs only for `FrameContext::wake_at_us` and for the first
-/// frame after the View was hidden. The Host draws none of its elements, the pointer is at -1, and the edits of a field
-/// wait for the View to show again.
+/// Set by the Host in `FrameContext::input_flags` on every frame of a hidden View (a background tab, a minimized
+/// window, or a window without a surface). Hidden frames run only on the first transition to hidden, on scheduled
+/// `FrameContext::wake_at_us` timers, and when request completions wait. The Host skips layout and drawing for the
+/// frame, sets the pointer to `-1`, and holds pending text edits until the View becomes visible again.
 pub const FRAME_INPUT_HIDDEN: u32 = 1 << 3;
 /// Set by the Host in the `input_flags` of `FrameContext` in the first frame after a View that was hidden shows again.
 pub const FRAME_INPUT_SHOWN: u32 = 1 << 4;
@@ -76,26 +76,27 @@ pub const FRAME_OUTPUT_ACTIVE_BITS: u32 = FRAME_OUTPUT_ARENA_OVERFLOW
 
 /// Shared 256-byte header at the start of the Ephemeral Frame Arena (`frame_arena_offset`, passed in `a0`), in four
 /// cache lines. The Host writes lines 0, 1 and 3 before `render()` and the guest writes line 2. Pass 0 refuses a frame
-/// that sets a reserved output bit or a reserved output field, and the reserved input fields reach the guest as 0.
+/// that sets a reserved output bit, and the reserved input fields reach the guest as 0.
 /// A guest on `nak-sdk` reads the input through the methods of the `nak_sdk::Frame` its `render` gets, and the viewport
 /// and the hover through `Ui`, and `Ui` writes the output fields when `render` returns.
 ///
 /// The Host calls `render()` on the first frame, clicks, redraw requests, focus changes, text edits or Enter presses,
 /// keys or text sent to the active View, hover changes when the last frame set `FRAME_OUTPUT_HOVER_WAKE`, watched box
-/// changes, scheduled `wake_at_us` deadlines, visibility changes, and `Environment` updates. When a View captures input,
-/// `render()` also runs on capture start/end, pointer moves, and wheel events (and outside capture, on wheel events over
-/// an element with no scroll container around it that overflows on the axis of the wheel). A change of the viewport (a
-/// window resize, a zoom, a pane divider) runs `render()` in its frame when the viewport leaves the ranges `valid_w_*`
-/// and `valid_h_*` of the last frame. A watched element, the root included, runs `render()` after the solve that changed
-/// its box. Scrolling, other resizes and pointer moves outside capture skip guest execution. Guests emit their full UI
-/// each frame and leave layout sizing to the Host. The crate doc of `nak-ui` names the three levels of a responsive
-/// page.
+/// changes, scheduled `wake_at_us` deadlines, visibility changes, completions of its requests, and `Environment`
+/// updates. When a View captures input, `render()` also runs on capture start/end, pointer moves, and wheel events (and
+/// outside capture, on wheel events over an element without a scroll container around it that overflows on the axis of
+/// the wheel). A change of the viewport (a window resize, a zoom, a pane divider) runs `render()` in its frame when the
+/// viewport leaves the ranges `valid_w_*` and `valid_h_*` of the last frame. A watched element, the root included, runs
+/// `render()` after the solve that changed its box. Scrolling, other resizes and pointer moves outside capture skip
+/// guest execution. Guests emit their full UI each frame and leave layout sizing to the Host. The crate doc of `nak-ui`
+/// names the three levels of a responsive page.
 ///
 /// The input region is the last `host_input_bytes` bytes of the Frame Arena, `input_base = frame_arena_offset +
 /// frame_arena_size - host_input_bytes`. It holds, each block 8-byte aligned, the `TextSplice` and its inserted bytes
 /// when `FRAME_INPUT_TEXT_EDITED` or `FRAME_INPUT_TEXT_SUBMITTED` is set (always at `input_base`), the `WatchEntry`
-/// array at `watch_offset`, the route of the View at `route_offset`, the `InputEvent` array at `events_offset`, and the
-/// texts the events point at. Every `*_offset` of the input region is a guest address, 0 when its length or count is 0.
+/// array at `watch_offset`, the route of the View at `route_offset`, the `queue::Cqe` array at `cqe_offset`, the
+/// `InputEvent` array at `events_offset`, and the texts the events point at. Every `*_offset` of the input region is a
+/// guest address, 0 when its length or count is 0.
 // @PERF align(64) puts each line on one L1 cache line, so every line has one writer (the Host writes lines 0, 1 and 3,
 // the guest line 2), and align(256) would also realign the Host stack where run_render takes the struct by value
 // @INVARIANT Integer-only fields so rv32im guests never require hardware FPU instructions or soft-float routines
@@ -174,7 +175,8 @@ pub struct FrameContext {
     pub ext_offset         : u32,
     /// The words of the ext table, at most `MAX_EXT_WORDS`.
     pub ext_count          : u32,
-    /// Reserved for submissions to the Host, 0.
+    /// Guest address of the `queue::Sqe` submission array, 8-byte aligned in `.rodata`, `.data + .bss`, the heap, or the
+    /// readable tail of the Frame Arena, or `0` when `sqe_count` is `0`.
     pub sqe_offset         : u32,
     /// The smallest viewport width in logical px at which this frame stays valid. The frame is valid for the widths from
     /// `valid_w_min` up to `valid_w_end`, the end left out, and both 0 mean a frame that read no width. The Host runs
@@ -208,14 +210,14 @@ pub struct FrameContext {
     pub title_offset       : u32,
     /// The bytes of the title. 0 drops the title of the frame, and the View shows the title of its manifest.
     pub title_len          : u16,
-    /// Reserved, 0, the count of the submissions at `sqe_offset`.
+    /// Number of requests at `sqe_offset`, at most `queue::MAX_SQES`.
     pub sqe_count          : u16,
     /// One bit for each `key::*` scancode held while this View receives the keys, scancode `n` at bit `n % 64` of
     /// word `n / 64`.
     pub scancodes_down     : [u64; 4],
-    /// Reserved for completions of the Host, 0.
+    /// Guest address of the `queue::Cqe` completion array in the input region (oldest first), or `0` when `cqe_count` is `0`.
     pub cqe_offset         : u32,
-    /// Reserved, 0.
+    /// Number of completions at `cqe_offset`. Remaining queued completions wait in order for the next `render()`.
     pub cqe_count          : u32,
     /// The guest address of the `WatchEntry` array in the input region, in the order of the elements.
     pub watch_offset       : u32,

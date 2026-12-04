@@ -19,12 +19,14 @@ use crate::layout::TEXT_INPUT_LEAF;
 use nak_abi::ABI_VERSION;
 use nak_abi::element::{LEAF_KIND_MASK, UiElement};
 use nak_abi::frame::{
-    FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext,
+    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_HOVER_WAKE,
+    FRAME_OUTPUT_REQUEST_REDRAW, FrameContext,
 };
 use nak_abi::nak_file::{
     MIN_FRAME_ARENA_SIZE, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
     SectionLayout, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE,
 };
+use nak_abi::queue::{OP_CANCEL, OP_NAVIGATE_ROUTE, Sqe};
 
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
 pub(crate) const DATA_PICTURE: u32 = 1;
@@ -450,6 +452,176 @@ pub(crate) fn build_banded_frame_image(elements: &[UiElement], cuts: [u16; 2]) -
         })
         .collect();
     build_storing_frame_image(elements, "", "", &[], &compares, &[])
+}
+
+/// A guest whose `render()` writes a root and the requests `sqes` builds from the guest address of `paths` in `.data` and
+/// the address of its heap of 16 KB, in every frame.
+pub(crate) fn build_requesting_frame_image(
+    paths: &[u8],
+    sqes: impl Fn(u32, u32) -> Vec<Sqe>,
+) -> Vec<u8> {
+    let table_start = paths.len().next_multiple_of(align_of::<Sqe>());
+    let count = sqes(0, 0).len();
+    let parent = (FRAME_ELEMENTS_OFFSET as usize + offset_of!(UiElement, parent_idx)) as i32;
+    let assemble = |table_at: u32| {
+        let [upper, lower] = li(T2, table_at);
+        [
+            i(ADDI, T2, ZERO, -1),
+            s(SW, A0, T2, parent),
+            i(ADDI, T2, ZERO, 1),
+            s(SW, A0, T2, offset_of!(FrameContext, element_count) as i32),
+            upper,
+            lower,
+            s(SW, A0, T2, offset_of!(FrameContext, sqe_offset) as i32),
+            i(ADDI, T2, ZERO, count as i32),
+            s(SH, A0, T2, offset_of!(FrameContext, sqe_count) as i32),
+            ret(),
+        ]
+    };
+    let data_size = (table_start + count * size_of::<Sqe>()) as u32;
+    let mut header = test_header((assemble(0).len() * 4) as u32, 0, data_size);
+    header.heap_size = 16 * 1024;
+    let layout = SectionLayout::from_header(&header).unwrap();
+    let table = sqes(layout.data_offset, layout.heap_offset);
+    let code: Vec<u8> = assemble(layout.data_offset + table_start as u32)
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let mut data = paths.to_vec();
+    data.resize(table_start, 0);
+    data.extend_from_slice(bytemuck::cast_slice(&table));
+    signed_image(header, &[code, data].concat())
+}
+
+/// A guest whose `render()` writes `elements`, and navigates to `edited` in a frame with `FRAME_INPUT_TEXT_EDITED` and to
+/// `clicked` in a frame with a click, a push when the View holds an activation. Its text inputs are empty.
+pub(crate) fn build_navigating_input_image(
+    elements: &[UiElement],
+    edited: &[u8],
+    clicked: &[u8],
+) -> Vec<u8> {
+    let routes = [edited, clicked].concat();
+    let table_start = (STATIC_FIELD_BYTES + routes.len()).next_multiple_of(align_of::<Sqe>());
+    let data_size = (table_start + 2 * size_of::<Sqe>()) as u32;
+    let context_field = |offset: usize| offset as i32;
+    let assemble = |data_offset: u32| {
+        let frame: Vec<UiElement> = (elements.iter())
+            .map(|&element| match element.layout_flags & LEAF_KIND_MASK {
+                TEXT_INPUT_LEAF => UiElement {
+                    text_offset: data_offset,
+                    text_len: (STATIC_FIELD_BYTES - 4) as u32,
+                    ..element
+                },
+                _ => element,
+            })
+            .collect();
+        let words: &[u32] = bytemuck::cast_slice(&frame);
+        let mut code: Vec<u32> = (words.iter().enumerate())
+            .flat_map(|(word, &value)| {
+                let [upper, lower] = li(T2, value);
+                [
+                    upper,
+                    lower,
+                    s(SW, A0, T2, FRAME_ELEMENTS_OFFSET as i32 + 4 * word as i32),
+                ]
+            })
+            .collect();
+        code.extend([
+            i(ADDI, T2, ZERO, elements.len() as i32),
+            s(
+                SW,
+                A0,
+                T2,
+                context_field(offset_of!(FrameContext, element_count)),
+            ),
+        ]);
+        let request = |table_at: u32| {
+            let [upper, lower] = li(T2, table_at);
+            [
+                upper,
+                lower,
+                s(
+                    SW,
+                    A0,
+                    T2,
+                    context_field(offset_of!(FrameContext, sqe_offset)),
+                ),
+                i(ADDI, T2, ZERO, 1),
+                s(
+                    SH,
+                    A0,
+                    T2,
+                    context_field(offset_of!(FrameContext, sqe_count)),
+                ),
+                ret(),
+            ]
+        };
+        let skip = 4 * (request(0).len() as i32 + 1);
+        let tables = [0, 1].map(|at| data_offset + (table_start + at * size_of::<Sqe>()) as u32);
+        code.extend([
+            i(
+                LW,
+                T3,
+                A0,
+                context_field(offset_of!(FrameContext, input_flags)),
+            ),
+            i(ANDI, T3, T3, FRAME_INPUT_TEXT_EDITED as i32),
+            b(BEQ, T3, ZERO, skip),
+        ]);
+        code.extend(request(tables[0]));
+        code.extend([
+            i(
+                LW,
+                T3,
+                A0,
+                context_field(offset_of!(FrameContext, clicked_id)),
+            ),
+            b(BEQ, T3, ZERO, skip),
+        ]);
+        code.extend(request(tables[1]));
+        code.push(ret());
+        code
+    };
+    let header = test_header((assemble(0).len() * 4) as u32, 0, data_size);
+    let layout = SectionLayout::from_header(&header).unwrap();
+    let navigation = |at: usize, len: usize| Sqe {
+        op: OP_NAVIGATE_ROUTE,
+        path_ptr: layout.data_offset + (STATIC_FIELD_BYTES + at) as u32,
+        path_len: len as u32,
+        ..Sqe::default()
+    };
+    let table = [
+        navigation(0, edited.len()),
+        navigation(edited.len(), clicked.len()),
+    ];
+    let code: Vec<u8> = (assemble(layout.data_offset).iter())
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let mut data = vec![0u8; STATIC_FIELD_BYTES];
+    data.extend_from_slice(&routes);
+    data.resize(table_start, 0);
+    data.extend_from_slice(bytemuck::cast_slice(&table));
+    signed_image(header, &[code, data].concat())
+}
+
+/// A request of `op` with a path and a buffer, the fields the Host reads past Pass 0, which the View does not check again.
+pub(crate) fn build_request(op: u16, user_data: u64) -> Sqe {
+    match op {
+        OP_CANCEL => Sqe {
+            user_data,
+            op,
+            ..Sqe::default()
+        },
+        _ => Sqe {
+            user_data,
+            op,
+            path_ptr: 1,
+            path_len: 2,
+            recv_ptr: 1,
+            recv_len: 64,
+            ..Sqe::default()
+        },
+    }
 }
 
 /// The guest of `build_static_frame_image` whose text inputs hold `field_text`, at most 12 bytes.

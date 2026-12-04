@@ -25,6 +25,7 @@ use nak_abi::frame::{
 use nak_abi::nak_file::{
     EnvelopeError, NakEnvelope, OS_PAGE_SIZE, SectionLayout, parse_nak_envelope,
 };
+use nak_abi::queue::{MAX_SQES, Sqe};
 use nak_transport::{ManifestCheckError, verify_signed_manifest};
 
 mod interpreter;
@@ -275,6 +276,8 @@ impl NakInstance {
             events_count: ctx.events_count,
             watch_offset: ctx.watch_offset,
             watch_count: ctx.watch_count,
+            cqe_offset: ctx.cqe_offset,
+            cqe_count: ctx.cqe_count,
             scancodes_down: ctx.scancodes_down,
             wall_clock_ms: ctx.wall_clock_ms,
             host_input_bytes,
@@ -655,6 +658,42 @@ impl<'a> GuestArena<'a> {
             out.set_len(count as usize);
         }
         true
+    }
+
+    /// Copies `count` `Sqe` entries from `offset` into `out`, clearing `out` and returning `false` when `offset` is not
+    /// 8-byte aligned, `count` exceeds `MAX_SQES`, or the slice lies outside a single readable section.
+    pub fn read_sqes(
+        &self,
+        offset: u32,
+        count: u32,
+        readable_tail: u32,
+        out: &mut Vec<Sqe>,
+    ) -> bool {
+        out.clear();
+        let len = count.saturating_mul(size_of::<Sqe>() as u32);
+        let src = ((offset & 7) == 0 && count <= MAX_SQES)
+            .then(|| self.find_readable(offset, len, readable_tail))
+            .flatten();
+        let Some(src) = src else {
+            cold_path();
+            return false;
+        };
+        out.reserve(count as usize);
+        // @SAFETY `find_readable` proved the `len` bytes lie inside one committed section, `out` has room for `count`
+        // requests, and any bytes make a valid `Sqe`.
+        unsafe {
+            copy_from_guest(out.as_mut_ptr().cast(), src, len as usize);
+            out.set_len(count as usize);
+        }
+        true
+    }
+
+    pub fn is_readable(&self, offset: u32, len: u32, readable_tail: u32) -> bool {
+        self.find_readable(offset, len, readable_tail).is_some()
+    }
+
+    pub fn is_heap(&self, offset: u32, len: u32) -> bool {
+        is_inside(offset, len, self.layout.heap_offset, self.layout.heap_size)
     }
 
     /// Appends the `len` bytes at `offset` to `out`. The readable sections are `.rodata`, `.data + .bss`, the last
@@ -2410,6 +2449,8 @@ mod tests {
                 events_count: u32::MAX,
                 watch_offset: u32::MAX,
                 watch_count: u32::MAX,
+                cqe_offset: u32::MAX,
+                cqe_count: u32::MAX,
                 scancodes_down: [u64::MAX; 4],
                 wall_clock_ms: u64::MAX,
                 frame_arena_offset: l.frame_arena_offset,

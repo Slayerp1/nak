@@ -30,6 +30,7 @@ use nak_abi::frame::{
     FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_HOVER_WAKE,
     FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE,
 };
+use nak_abi::queue::Sqe;
 use nak_abi::route::{split_query_params, split_route};
 use nak_ui::{ElementSink, ExtIndex, TextPart, TextSpliceInput, U32_DIGITS};
 
@@ -58,15 +59,18 @@ pub use nak_abi::{icon, key};
 pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE,
     CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint,
-    SLIDER_HEIGHT, SLIDER_THUMB_SIZE, SliderSteps, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH,
+    SLIDER_HEIGHT, SLIDER_THUMB_SIZE, ScrollAlign, SliderSteps, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH,
     TextInputBuffer, TextSource, Theme, Tone, Variant, VirtualList, VirtualRows, blend_opaque,
     child_id, hex, icon_text, id, item_id, item_index, oklch, oklcha, option_id, premultiply, rgb,
     rgba, select_list_id, slider_permille_from_key, slider_permille_from_pointer,
     slider_step_from_key, slider_step_from_pointer, to_pixel, with_alpha,
 };
+pub use net::{navigate, replace_route};
 
 #[doc(hidden)]
 pub use nak_abi::nak_file::NakManifestSection;
+
+mod net;
 
 /// One mebibyte in bytes (`1024 * 1024`), for sizing regions in `nak_main!` such as `frame_arena_size = 4 * MB`.
 pub const MB: u32 = 1024 * 1024;
@@ -300,6 +304,10 @@ impl ElementSink for ArenaSink {
     fn read_text_splice(&self) -> Option<TextSpliceInput<'_>> {
         // @SAFETY ArenaSink lives only during run_frame while the input region written by the Host stays immutable
         unsafe { read_frame_splice() }
+    }
+
+    fn write_sqe(&mut self, sqe: Sqe) -> bool {
+        net::submit(sqe)
     }
 
     #[inline]
@@ -889,6 +897,11 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&Frame, &mut
         (*ctx).valid_w_end = valid_w_end;
         (*ctx).valid_h_min = valid_h_min;
         (*ctx).valid_h_end = valid_h_end;
+    }
+    // @SAFETY A guest runs on one thread, and only `net::submit` writes the hooks
+    if let Some(hooks) = unsafe { (&raw const net::NET_HOOKS).read() } {
+        // @SAFETY ctx is the FrameContext of this frame, whose borrow by `render` ended
+        unsafe { (hooks.finish_frame)(ctx) };
     }
 }
 

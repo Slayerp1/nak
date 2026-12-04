@@ -11,7 +11,7 @@ use crate::glyphs::HostFonts;
 use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_IMAGE};
 use crate::input_region::{InputQueue, calculate_max_inserted, write_input_region};
 use crate::layout::tests::{HostFrame, TestArena, build_host_frame, scroll_root};
-use crate::layout::{CapturedFrame, ClipRect, LayoutSolver};
+use crate::layout::{CapturedFrame, ClipRect, LayoutSolver, SqeList};
 use crate::os::startup::StartupTimer;
 use crate::pins::KeyStatus;
 use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
@@ -240,6 +240,7 @@ fn send_text_in_splices(
             Some(&splice),
             &[],
             ROOT_ROUTE,
+            None,
             &mut queue,
             budget,
             arena_end,
@@ -980,13 +981,23 @@ fn measure_dashboard_pass0_and_conversion_to_1250() {
     let arena = instance.view();
     let mut frame = CapturedFrame::default();
     frame
-        .capture_and_validate_pass0(&arena, VIEWPORT, &mut EncodedImages::default())
+        .capture_and_validate_pass0(
+            &arena,
+            VIEWPORT,
+            &mut EncodedImages::default(),
+            &mut SqeList::default(),
+        )
         .unwrap();
     let elements = frame.elements().len() as u64;
     measure("dashboard Pass 0 and conversion to 1250", "element", || {
         for _ in 0..MEASURED_DASHBOARD_FRAMES {
             frame
-                .capture_and_validate_pass0(&arena, VIEWPORT, &mut EncodedImages::default())
+                .capture_and_validate_pass0(
+                    &arena,
+                    VIEWPORT,
+                    &mut EncodedImages::default(),
+                    &mut SqeList::default(),
+                )
                 .unwrap();
             frame.convert_to_scale(1250);
         }

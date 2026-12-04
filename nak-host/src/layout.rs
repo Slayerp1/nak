@@ -62,9 +62,12 @@ use nak_abi::frame::{
 };
 use nak_abi::icon;
 use nak_abi::nak_file::{MAX_FRAME_ARENA_SIZE, MAX_TITLE_SIZE, is_forbidden_metadata_char};
-use nak_abi::wire::MAX_ROUTE_LEN;
+use nak_abi::queue::MAX_SQES;
+use nak_abi::wire::{MAX_ROUTE_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
 use nak_ui::{ElementSink, ExtIndex, HostSink, SELECTION_COLOR, TextPart, Theme, Ui};
 use scroll::{CLOSES_ALL, OpenScroll};
+pub use sqe::SqeList;
+use sqe::capture_sqes;
 use sticky::StickyNode;
 pub use top_layer::{CutText, GroupStep, OpenLayer, PressDismissals, TipTrigger};
 use top_layer::{TopLayer, lies_in};
@@ -72,6 +75,7 @@ use top_layer::{TopLayer, lies_in};
 mod anchor;
 mod scroll;
 mod scroll_target;
+mod sqe;
 mod sticky;
 mod top_layer;
 
@@ -483,6 +487,14 @@ pub enum LayoutError {
         index: usize,
         reason: IdRefusal,
     },
+    InvalidSqeList {
+        sqe_offset: u32,
+        sqe_count: u32,
+    },
+    InvalidSqe {
+        index: usize,
+    },
+    SqeBytesOverflow,
 }
 
 /// Why Pass 0 refuses the id of a watched element, of a scroll container other than the root or of a top layer.
@@ -578,7 +590,7 @@ impl fmt::Display for LayoutError {
                 f,
                 "the ext table of {ext_count} words at {ext_offset:#010x} is unaligned, too long or outside the readable memory of the guest"
             ),
-            Self::InvalidFrameOutput => write!(f, "the frame sets a reserved output bit or field"),
+            Self::InvalidFrameOutput => write!(f, "the frame sets a reserved output bit"),
             Self::ViewportOutsideValidRange {
                 axis,
                 min,
@@ -628,6 +640,21 @@ impl fmt::Display for LayoutError {
                     write!(f, "element {index} is a top layer with DISABLED_ID")
                 }
             },
+            Self::InvalidSqeList {
+                sqe_offset,
+                sqe_count,
+            } => write!(
+                f,
+                "the request list of {sqe_count} entries at {sqe_offset:#010x} has a zero count at a non-zero offset, is unaligned, exceeds {MAX_SQES} entries, or lies outside readable guest memory"
+            ),
+            Self::InvalidSqe { index } => write!(
+                f,
+                "request {index} has an unknown op or flag, an invalid user_data or handle, a non-zero unused or reserved field, a non-zero pointer with zero length, a content type without a body, an out-of-range length, readable data outside guest memory, or a recv buffer outside the guest heap"
+            ),
+            Self::SqeBytesOverflow => write!(
+                f,
+                "the request paths, metadata, and bodies in this frame exceed {MAX_SQE_SEND_BYTES_PER_FRAME} bytes"
+            ),
         }
     }
 }
@@ -1025,9 +1052,10 @@ impl CapturedFrame {
         arena: &GuestArena,
         viewport: [u16; 2],
         images: &mut EncodedImages,
+        sqes: &mut SqeList,
     ) -> Result<(), LayoutError> {
         let mut text_bytes = mem::take(&mut self.text_scratch).into_bytes();
-        let result = self.validate_pass0(arena, viewport, images, &mut text_bytes);
+        let result = self.validate_pass0(arena, viewport, images, sqes, &mut text_bytes);
         if result.is_err() {
             cold_path();
             // @INVARIANT A text input names its element by index, so a failed frame keeps no record and a swap moves the records together with their elements
@@ -1105,6 +1133,7 @@ impl CapturedFrame {
         arena: &GuestArena,
         viewport: [u16; 2],
         images: &mut EncodedImages,
+        sqes: &mut SqeList,
         text_bytes: &mut Vec<u8>,
     ) -> Result<(), LayoutError> {
         // @INVARIANT Pass 0 writes the elements as the guest wrote them, so the frame is at the default scale until a conversion
@@ -1163,6 +1192,7 @@ impl CapturedFrame {
         if ctx.title_len != 0 {
             capture_title(arena, &ctx, readable_tail, &mut self.title)?;
         }
+        capture_sqes(arena, &ctx, readable_tail, sqes)?;
 
         let mut visitor = Pass0Visitor {
             ext_words: &self.ext_words,
@@ -1532,21 +1562,23 @@ impl CapturedFrame {
     }
 }
 
-/// Reads the output of a hidden frame with no Pass 0, the reserved fields, the ranges against `viewport`, the title into
-/// `title` and the `wake_at_us` it returns. The elements of the frame stay in the guest and the `CapturedFrame` of the
-/// solver keeps the last frame the window showed.
+/// Validates a hidden frame's header without running element Pass 0, checking `output_flags` and `viewport` ranges,
+/// capturing its title into `title` and its submissions into `sqes`, and returning `wake_at_us`. Leaves the solver's
+/// `CapturedFrame` holding the last visible frame.
 pub fn capture_hidden_output(
     arena: &GuestArena,
     viewport: [u16; 2],
     title: &mut String,
+    sqes: &mut SqeList,
 ) -> Result<u64, LayoutError> {
     let ctx = arena.read_frame_context();
     check_frame_output(&ctx, viewport)?;
     title.clear();
+    let readable_tail = arena.calculate_readable_tail(ctx.frame_bytes_used);
     if ctx.title_len != 0 {
-        let readable_tail = arena.calculate_readable_tail(ctx.frame_bytes_used);
         capture_title(arena, &ctx, readable_tail, title)?;
     }
+    capture_sqes(arena, &ctx, readable_tail, sqes)?;
     Ok(ctx.wake_at_us)
 }
 
@@ -7420,13 +7452,11 @@ impl Pass0Visitor<'_> {
     }
 }
 
-// @SECURITY A reserved output bit or field fails the frame, so a guest built for a later Host never runs here with a part
+// @SECURITY A reserved output bit fails the frame, so a guest built for a later Host does not run here with a part
 // of its output dropped. The viewport comes from the context the Host kept, since a guest can write a false one into the
 // arena, and a range that leaves out the viewport would run `render()` on every frame
 fn check_frame_output(ctx: &FrameContext, viewport: [u16; 2]) -> Result<(), LayoutError> {
-    let has_reserved_output = (ctx.output_flags & !FRAME_OUTPUT_ACTIVE_BITS) != 0
-        || (ctx.sqe_offset | u32::from(ctx.sqe_count)) != 0;
-    if has_reserved_output {
+    if (ctx.output_flags & !FRAME_OUTPUT_ACTIVE_BITS) != 0 {
         cold_path();
         return Err(LayoutError::InvalidFrameOutput);
     }

@@ -18,11 +18,12 @@
 //! Containers scroll vertically only with `Style::scroll_y` and horizontally only with
 //! `Style::scroll_x` (including the root), clipping overflow on non-scrolling axes (text inputs
 //! scroll internally). `Style::stick_to_bottom` keeps a vertical scroll container pinned to the
-//! bottom as content grows until the user scrolls up. `Style::virtual_list` sizes a column to
-//! `above_h + rows + below_h` inside a scroll container so long lists emit only the rows near the
-//! viewport. `Style::sticky_y` and `Style::sticky_x` keep an element in flow while pinning it to
-//! the nearest scrolling ancestor's edge within its parent. Top-layer popovers, menus, selects,
-//! modals, and zero-wake tooltips (`Ui::popover`, `Ui::dropdown`, `Ui::select`, `Ui::modal`,
+//! bottom as content grows until the user scrolls up, and `Ui::scroll_into_view` scrolls any emitted
+//! element into sight. `Style::virtual_list` sizes a column to `above_h + rows + below_h` inside a
+//! scroll container so long lists emit only the rows near the viewport (with `VirtualRows::scroll_to_row`
+//! jumping to off-screen rows). `Style::sticky_y` and `Style::sticky_x` keep an element in flow while
+//! pinning it to the nearest scrolling ancestor's edge within its parent. Top-layer popovers, menus,
+//! selects, modals, and zero-wake tooltips (`Ui::popover`, `Ui::dropdown`, `Ui::select`, `Ui::modal`,
 //! `Ui::tooltip`, `Style::tooltip_when_cut`) render above the page and handle flipping, clamping,
 //! and dismissal on the Host.
 //!
@@ -124,6 +125,7 @@ use nak_abi::event::KeyEvent;
 use nak_abi::frame::{
     FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext, TextSplice, WatchEntry,
 };
+use nak_abi::queue::{OP_SCROLL_INTO_VIEW, SQE_SCROLL_START, Sqe};
 use nak_abi::wire::MAX_ROUTE_LEN;
 use nak_abi::{icon, key};
 
@@ -304,7 +306,7 @@ pub struct Ui<S> {
     hover_ids            : [u64; FRAME_HOVER_IDS],
     pressed_id           : u64,
     focused_id           : u64,
-    splice_field_id      : u64,
+    has_text_edit        : bool,
     requested_focus      : u64,
     title                : WrittenText,
     component_paints     : [u32; COMPONENT_PAINTS],
@@ -320,12 +322,6 @@ impl<S: ElementSink> Ui<S> {
     pub fn new(sink: S, frame: &FrameContext) -> Self {
         let clear_disabled = |id| if id == DISABLED_ID { 0 } else { id };
         let theme = &Theme::MOCHA;
-        let splice_field_id = if frame.input_flags & FRAME_INPUT_TEXT_EDITED != 0 {
-            sink.read_text_splice()
-                .map_or(0, |input| input.splice.field_id)
-        } else {
-            0
-        };
         Self {
             theme,
             sink,
@@ -340,7 +336,7 @@ impl<S: ElementSink> Ui<S> {
             hover_ids: frame.hover_ids.map(clear_disabled),
             pressed_id: frame.pressed_id,
             focused_id: frame.focused_id,
-            splice_field_id,
+            has_text_edit: frame.input_flags & FRAME_INPUT_TEXT_EDITED != 0,
             requested_focus: 0,
             title: WrittenText { offset: 0, len: 0 },
             component_paints: [0; COMPONENT_PAINTS],
@@ -1438,6 +1434,30 @@ impl<S: ElementSink> Ui<S> {
         self.requested_focus = id;
     }
 
+    /// Scrolls the element `id` emitted in this frame into view across its ancestor scroll containers (stopping at an
+    /// enclosing top layer), aligned to the start edge with [`ScrollAlign::Start`] or the nearest edge with
+    /// [`ScrollAlign::Nearest`].
+    ///
+    /// Takes effect during this frame's layout solve (gliding when smooth scrolling is enabled, while preserving any
+    /// active glide or `stick_to_bottom` state that already lands the element in view). Passing `0`, `DISABLED_ID`, or an
+    /// id absent from this frame is ignored. The last call in a frame wins, and a `#fragment` navigation in the same frame
+    /// takes precedence. To jump to an unrendered row in a [`VirtualList`], call [`VirtualRows::scroll_to_row`].
+    pub fn scroll_into_view(&mut self, id: u64, align: ScrollAlign) {
+        if id == 0 || id == DISABLED_ID {
+            return;
+        }
+        let flags = match align {
+            ScrollAlign::Nearest => 0,
+            ScrollAlign::Start => SQE_SCROLL_START,
+        };
+        self.sink.write_sqe(Sqe {
+            user_data: id,
+            op: OP_SCROLL_INTO_VIEW,
+            flags,
+            ..Sqe::default()
+        });
+    }
+
     /// The id this frame passed to `request_focus`, or 0.
     pub fn requested_focus(&self) -> u64 {
         self.requested_focus
@@ -1841,11 +1861,15 @@ impl<S: ElementSink> Ui<S> {
             .text_color(theme.text)
     }
 
+    // @PERF Read the splice lazily when a text input renders on an edit frame so guests without text inputs omit
+    // `TEXT_SPLICE_OFFSET` at link time even after `run_frame` checks `NET_HOOKS`
     fn apply_text_splice(&self, id: u64, buffer: &mut impl TextInputBuffer) {
-        if id != self.splice_field_id || id == 0 {
+        if !self.has_text_edit || id == 0 {
             return;
         }
-        if let Some(input) = self.sink.read_text_splice() {
+        if let Some(input) = self.sink.read_text_splice()
+            && input.splice.field_id == id
+        {
             buffer.apply_splice(&input.splice, input.inserted);
         }
     }
@@ -2017,6 +2041,12 @@ pub trait ElementSink {
     /// The `TextSplice` of the input region of this frame with its inserted text, or `None` when the frame has none.
     fn read_text_splice(&self) -> Option<TextSpliceInput<'_>> {
         None
+    }
+
+    /// Appends `sqe` to the frame's submission queue and returns `true` if queued. Sinks without a guest request queue
+    /// (such as built-in Host pages) ignore the request and return `false`.
+    fn write_sqe(&mut self, _sqe: Sqe) -> bool {
+        false
     }
 
     /// Marks the first element of a non-empty frame as the root.
@@ -3770,16 +3800,18 @@ impl VirtualList {
 
 /// Active row window (`first..end`) and estimated spacer heights (`above_h`, `below_h`) for a `VirtualList`, passed to
 /// `Style::virtual_list`. Store in `App`, initialized with `VirtualRows::new()`.
+#[rustfmt::skip]
 #[derive(Copy, Clone, Default)]
 pub struct VirtualRows {
     /// First row index emitted on this frame.
-    pub first: u32,
+    pub first   : u32,
     /// Exclusive end row index emitted on this frame.
-    pub end: u32,
+    pub end     : u32,
     /// Estimated logical height of unrendered rows above `first`.
-    pub above_h: u32,
+    pub above_h : u32,
     /// Estimated logical height of unrendered rows from `end` onward.
-    pub below_h: u32,
+    pub below_h : u32,
+    view_h : u32,
 }
 
 impl VirtualRows {
@@ -3790,6 +3822,7 @@ impl VirtualRows {
             end: 0,
             above_h: 0,
             below_h: 0,
+            view_h: 0,
         }
     }
 
@@ -3801,6 +3834,7 @@ impl VirtualRows {
     pub fn update(&mut self, watch: Option<&WatchEntry>, list: &VirtualList) {
         let row_h = list.row_h.max(1);
         let total = list.total;
+        let view_h = watch.map_or(list.view_h, |entry| entry.h);
         let [first, end] = match watch {
             None => [0, list.view_h.div_ceil(row_h).min(total)],
             Some(entry) => {
@@ -3827,18 +3861,51 @@ impl VirtualRows {
                 [first, end.min(total)]
             }
         };
-        *self = Self {
-            first,
-            end,
-            above_h: first.saturating_mul(row_h),
-            below_h: (total - end).saturating_mul(row_h),
+        self.write_window(list, first, end, view_h);
+    }
+
+    /// Positions the emitted row window around `row` and calls [`Ui::scroll_into_view`] on its row id with `align`.
+    /// Because off-screen rows in a [`VirtualList`] are omitted from the frame, `Ui::scroll_into_view` cannot reach them
+    /// unless the window moves first. Emits four viewport heights above and below `row` so smooth-scroll glides stay over
+    /// rendered rows. Call after [`Self::update`] during `render()`. Indices `>= list.total` are ignored.
+    pub fn scroll_to_row<S: ElementSink>(
+        &mut self,
+        ui: &mut Ui<S>,
+        list: &VirtualList,
+        row: u32,
+        align: ScrollAlign,
+    ) {
+        if row >= list.total {
+            return;
+        }
+        let row_h = list.row_h.max(1);
+        let view_h = if self.view_h == 0 {
+            list.view_h
+        } else {
+            self.view_h
         };
+        let above = (view_h.saturating_mul(4)).div_ceil(row_h);
+        let below = (view_h.saturating_mul(4)).div_ceil(row_h).max(1);
+        let end = row.saturating_add(below).min(list.total);
+        self.write_window(list, row.saturating_sub(above), end, view_h);
+        ui.scroll_into_view(list.row_id(row), align);
     }
 
     /// The rows this frame writes, `first..end`.
     #[inline]
     pub fn range(&self) -> Range<u32> {
         self.first..self.end
+    }
+
+    fn write_window(&mut self, list: &VirtualList, first: u32, end: u32, view_h: u32) {
+        let row_h = list.row_h.max(1);
+        *self = Self {
+            first,
+            end,
+            above_h: first.saturating_mul(row_h),
+            below_h: (list.total - end).saturating_mul(row_h),
+            view_h,
+        };
     }
 }
 
@@ -3907,6 +3974,16 @@ impl Theme {
             Tone::Danger => self.danger,
         }
     }
+}
+
+/// Alignment within each ancestor scroll container for [`Ui::scroll_into_view`] and [`VirtualRows::scroll_to_row`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ScrollAlign {
+    /// Scrolls the minimum distance needed to bring the element inside the visible box (matching keyboard focus).
+    /// Elements already fully visible do not move the container.
+    Nearest,
+    /// Aligns the element to the container's start edge, clear of any stuck sticky headers.
+    Start,
 }
 
 /// The look of a button.
@@ -4654,6 +4731,19 @@ mod tests {
     struct TableSink {
         table: [u32; 21],
         len: usize,
+        requests: u32,
+        last_request: Sqe,
+    }
+
+    impl TableSink {
+        fn new() -> Self {
+            Self {
+                table: [0; 21],
+                len: 0,
+                requests: 0,
+                last_request: Sqe::default(),
+            }
+        }
     }
 
     impl ElementSink for TableSink {
@@ -4696,6 +4786,12 @@ mod tests {
             room.copy_from_slice(record);
             self.len += record.len();
             (self.len - record.len()) as u32 + 1
+        }
+
+        fn write_sqe(&mut self, sqe: Sqe) -> bool {
+            self.requests += 1;
+            self.last_request = sqe;
+            true
         }
 
         fn mark_root(&mut self, _: u32) {}
@@ -4959,6 +5055,54 @@ mod tests {
         assert_eq!([rows.first, rows.end, rows.above_h, rows.below_h], [0; 4]);
     }
 
+    // Catches a scroll request sent for an id the Host refuses, a request that loses its id or its alignment, a row past the
+    // end that moves the window, a window that leaves out the row or holds fewer rows above it than the glide of a `Nearest`
+    // jump down to it crosses, and a window that loses the height of the list
+    #[test]
+    fn scroll_to_row_writes_the_rows_around_a_far_row_and_asks_to_scroll_to_it() {
+        const LIST: VirtualList = VirtualList {
+            total: 100_000,
+            row_h: 40,
+            view_h: 600,
+            row_id_name: "row",
+        };
+        let mut ui = Ui::new(TableSink::new(), &FrameContext::default());
+        ui.scroll_into_view(0, ScrollAlign::Start);
+        ui.scroll_into_view(DISABLED_ID, ScrollAlign::Start);
+        assert_eq!(ui.sink.requests, 0);
+        let mut rows = VirtualRows::new();
+        let watch = WatchEntry {
+            h: 300,
+            ..WatchEntry::default()
+        };
+        rows.update(Some(&watch), &LIST);
+        let before = rows.range();
+        rows.scroll_to_row(&mut ui, &LIST, LIST.total, ScrollAlign::Start);
+        assert_eq!((rows.range(), ui.sink.requests), (before, 0));
+        for (row, align, flags) in [
+            (80_000, ScrollAlign::Start, SQE_SCROLL_START),
+            (5, ScrollAlign::Nearest, 0),
+        ] {
+            rows.scroll_to_row(&mut ui, &LIST, row, align);
+            assert!(rows.range().contains(&row));
+            let h = 300;
+            assert!(
+                rows.first == 0 || (row - rows.first) * LIST.row_h >= 3 * h - LIST.row_h + h / 2
+            );
+            let written_h = (rows.end - rows.first) * LIST.row_h;
+            assert_eq!(
+                rows.above_h + written_h + rows.below_h,
+                LIST.total * LIST.row_h
+            );
+            let request = ui.sink.last_request;
+            assert_eq!(
+                (request.op, request.user_data, request.flags),
+                (OP_SCROLL_INTO_VIEW, LIST.row_id(row), flags)
+            );
+        }
+        assert_eq!(ui.sink.requests, 2);
+    }
+
     // Catches a sticky axis that drops the other one, and an overlay that keeps a sticky bit, which Pass 0 refuses
     #[test]
     fn sticky_axes_combine_and_an_overlay_replaces_them() {
@@ -5188,13 +5332,7 @@ mod tests {
         let mut ui = Ui::new(NullSink, &frame);
         ui.link_to(id("null"), "Null", "/null");
         assert!(ui.has_overflowed());
-        let mut ui = Ui::new(
-            TableSink {
-                table: [0; 21],
-                len: 0,
-            },
-            &frame,
-        );
+        let mut ui = Ui::new(TableSink::new(), &frame);
         let link = ui.style_link(id("table"));
         let link = ui.style_link_to(id("table"), link, "/table");
         ui.element(link);

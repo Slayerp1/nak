@@ -30,23 +30,9 @@ pub fn resolve_target(
         (LinkKind::Route(_) | LinkKind::App(_), None) => Err(refused(
             "names a place inside an app, and this page does not hold an app",
         )),
-        (LinkKind::Route(parts), Some((GuestAddress::Remote(remote), slug))) => {
-            let route = remote.format_guest_route(slug).unwrap_or_default();
-            let address = remote
-                .with_guest_route(slug, &join_route(&route, parts))
-                .map_err(|_| refused("is not a valid route"))?;
-            Ok(ResolvedTarget::Nak(GuestAddress::Remote(address)))
-        }
-        (LinkKind::Route(parts), Some((GuestAddress::File { path, route }, _))) => {
-            let joined = join_route(route, parts);
-            split_route(&joined)
-                .check()
-                .map_err(|_| refused("is not a valid route"))?;
-            Ok(ResolvedTarget::Nak(GuestAddress::File {
-                path: path.clone(),
-                route: joined,
-            }))
-        }
+        (LinkKind::Route(parts), Some(base)) => resolve_route(base, parts)
+            .map(ResolvedTarget::Nak)
+            .ok_or_else(|| refused("is not a valid route")),
         (LinkKind::App(_), Some((GuestAddress::File { .. }, _))) => Err(refused(
             "names a path of a server, and a local file does not have one",
         )),
@@ -64,6 +50,31 @@ pub fn resolve_target(
         (LinkKind::Other, _) => parse_external_target(target)
             .map(ResolvedTarget::External)
             .map_err(|reason| refused(&escape_target(&reason))),
+    }
+}
+
+/// Resolves relative route `parts` against `base` (`(address, slug)`), returning `None` if the joined route is invalid.
+pub fn resolve_route(
+    (address, slug): (&GuestAddress, &str),
+    parts: RouteParts<'_>,
+) -> Option<GuestAddress> {
+    match address {
+        GuestAddress::Remote(remote) => {
+            let route = remote.format_guest_route(slug).unwrap_or_default();
+            let joined = join_route(&route, parts);
+            remote
+                .with_guest_route(slug, &joined)
+                .ok()
+                .map(GuestAddress::Remote)
+        }
+        GuestAddress::File { path, route } => {
+            let joined = join_route(route, parts);
+            split_route(&joined).check().ok()?;
+            Some(GuestAddress::File {
+                path: path.clone(),
+                route: joined,
+            })
+        }
     }
 }
 

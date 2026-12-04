@@ -3,9 +3,9 @@
 
 use nak_sdk::{
     ButtonState, Cursor, DISABLED_ID, Frame, ICON_FONT_SIZE, POINTER_ACTION_DOWN,
-    POINTER_BUTTON_SECONDARY, Paint, SUBPX_PER_UNIT, Style, TextBuffer, Tone, Ui, Variant,
-    VirtualList, VirtualRows, hex, icon, icon_text, id, item_id, item_index, nak_main, oklch,
-    option_id, rgb, select_list_id, to_pixel,
+    POINTER_BUTTON_SECONDARY, Paint, SUBPX_PER_UNIT, ScrollAlign, Style, TextBuffer, Tone, Ui,
+    Variant, VirtualList, VirtualRows, hex, icon, icon_text, id, item_id, item_index, nak_main,
+    oklch, option_id, rgb, select_list_id, to_pixel,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -32,6 +32,17 @@ const SECTION_IDS: [u64; 9] = [
     id("fluid"),
     id("scroll"),
 ];
+const SECTION_ROUTE_BYTES: usize = {
+    let mut longest = 0;
+    let mut at = 0;
+    while at < SECTION_LABELS.len() {
+        if SECTION_LABELS[at].len() > longest {
+            longest = SECTION_LABELS[at].len();
+        }
+        at += 1;
+    }
+    1 + longest
+};
 const SECTION_RULE_PX: u16 = 14;
 const SECTION_GAP: u16 = 12;
 const SECTION_PAD: u16 = 16;
@@ -354,6 +365,8 @@ const CHAT_ID_NAME: &str = "chat";
 const OLDER_CHAT_ID_NAME: &str = "chat_older";
 const OLDER_MESSAGES_STEP: u32 = 10;
 const VIRTUAL_BOX: u64 = id("virtual_box");
+const JUMP_TO_ROW: u64 = id("jump_to_row");
+const JUMPED_ROW: u32 = 49_999;
 const VIRTUAL_LIST: u64 = id("virtual_list");
 const VIRTUAL_CARD_W: u16 = 260;
 const VIRTUAL_LIST_H: u16 = 300;
@@ -437,6 +450,9 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     }
     app.virtual_rows
         .update(frame.find_watch(VIRTUAL_LIST), &LONG_LIST);
+    if frame.clicked_id() == JUMP_TO_ROW {
+        (app.virtual_rows).scroll_to_row(ui, &LONG_LIST, JUMPED_ROW, ScrollAlign::Start);
+    }
 
     // === Step 2. Query viewport, request focus, and emit the UI tree ===
     if frame.clicked_id() == FOCUS_FIELD {
@@ -590,6 +606,7 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
             {
                 app.section = section;
                 app.menu_open = false;
+                navigate_to_section(section);
             }
             if let Some(index) = item_index(clicked_id, SAMPLE_STYLE_ID_NAME)
                 && let Some(on) = app.sample_styles.get_mut(index as usize)
@@ -626,6 +643,17 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
             }
         }
     }
+}
+
+// The route of a section is its label in lowercase after a slash, written on the stack, and `/` for All
+fn navigate_to_section(section: u32) {
+    let label = SECTION_LABELS[section as usize];
+    let len = if section == ALL { 1 } else { 1 + label.len() };
+    let mut route = [b'/'; SECTION_ROUTE_BYTES];
+    for (byte, letter) in route[1..len].iter_mut().zip(label.bytes()) {
+        *byte = letter.to_ascii_lowercase();
+    }
+    nak_sdk::navigate(core::str::from_utf8(&route[..len]).unwrap_or("/"));
 }
 
 // The tab whose label in lowercase is the path, so `/gallery` opens Gallery, and `/` or an unknown path opens All
@@ -1388,6 +1416,7 @@ fn write_scroll(ui: &mut Ui, app: &App) {
         });
         ui.container(card.w(VIRTUAL_CARD_W), |ui| {
             ui.text(title, "100,000 rows");
+            ui.button(JUMP_TO_ROW, "Go to row 50,000", Variant::Secondary);
             let rows = app.virtual_rows;
             let scroll_box = Style::new().expand_w().h(VIRTUAL_LIST_H).scroll_y();
             let scroll_box = scroll_box.bg(theme.bg).border(theme.border, 1);

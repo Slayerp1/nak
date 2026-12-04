@@ -34,10 +34,15 @@ use nak_abi::element::{
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOLD, max_watch_entries};
 use nak_abi::icon;
 use nak_abi::nak_file::{NakHeader, SectionLayout};
+use nak_abi::queue::{
+    OP_ACTION, OP_CANCEL, OP_NAVIGATE_ROUTE, OP_QUERY, OP_SCROLL_INTO_VIEW, OP_STREAM_OPEN,
+    OP_STREAM_READ, SQE_NO_0RTT, SQE_QUIC_ONLY, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe,
+};
+use nak_abi::wire::{MAX_SQE_META_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
 use nak_ui::{
     BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE,
-    IntoStyle, MAX_EXT_INDEX_RECORDS, Paint, Style, Theme, Tone, Variant, id, item_id, item_index,
-    slider_permille_from_pointer, with_alpha,
+    IntoStyle, MAX_EXT_INDEX_RECORDS, Paint, ScrollAlign, Style, Theme, Tone, Variant, id, item_id,
+    item_index, slider_permille_from_pointer, with_alpha,
 };
 
 const CENTER_MAIN: u32 = ALIGN_CENTER << MAIN_ALIGN_SHIFT;
@@ -123,7 +128,7 @@ const SIDEWAYS_CELL_ID_NAME: &str = "sideways_cell";
 const KEPT_PAGE: u64 = id("kept_page");
 const KEPT_ROW_ID_NAME: &str = "kept_row";
 const VIRTUAL_LIST: u64 = id("virtual_list");
-const VIRTUAL_ROW_ID_NAME: &str = "virtual_row";
+pub(crate) const VIRTUAL_ROW_ID_NAME: &str = "virtual_row";
 const VIRTUAL_HEAD: u64 = id("virtual_head");
 const TARGET_PAGE: u64 = id("target_page");
 const TARGET_BAR: u64 = id("target_bar");
@@ -155,8 +160,8 @@ const PEEK_LIST: u64 = id("peek_list");
 const PEEK_HEAD: u64 = id("peek_head");
 const PEEK_CARD: u64 = id("peek_card");
 const COLLAPSED_CARD: u64 = id("collapsed_card");
-const VIRTUAL_LIST_H: u16 = 300;
-const VIRTUAL_ROW_ESTIMATE: u32 = 40;
+pub(crate) const VIRTUAL_LIST_H: u16 = 300;
+pub(crate) const VIRTUAL_ROW_ESTIMATE: u32 = 40;
 const VIRTUAL_SETTLE_FRAMES: usize = 8;
 const FOCUS_AT_START: FocusedField = FocusedField {
     id: FIELD,
@@ -210,6 +215,8 @@ const STATUS_ACTIONS: u64 = id("status_actions");
 pub(crate) const PRIMITIVE_CAPACITY: usize = 1024;
 
 pub(crate) type DeterministicFonts = Fonts<DeterministicAtlas, DeterministicAtlas>;
+type ReadRequests = Result<Vec<(Sqe, Vec<u8>)>, LayoutError>;
+type SqeEdit = fn(&mut Sqe);
 
 /// Metrics and glyphs that follow the font size and are the same for every character, so a test computes its numbers
 /// by hand. As `FontMetrics` it is its own size, set by the last `find_size` or `find_fractional_size`.
@@ -453,7 +460,8 @@ impl LayoutSolver {
         images: &mut EncodedImages,
     ) -> Result<(), LayoutError> {
         let mut frame = mem::take(&mut self.frame);
-        let result = frame.capture_and_validate_pass0(arena, viewport, images);
+        let result =
+            frame.capture_and_validate_pass0(arena, viewport, images, &mut SqeList::default());
         self.swap_frame(&mut frame);
         result
     }
@@ -1277,9 +1285,9 @@ fn write_cq_tour(ui: &mut Ui<&mut LayoutSolver>) {
     });
 }
 
-// Catches a reserved output bit or field that Pass 0 or the read of a hidden frame lets through, a wake time either one
-// refuses or drops, a text in the input region that Pass 0 cannot read, and elements that Pass 0 lets reach into the input
-// region the Host wrote.
+// Catches a reserved output bit that Pass 0 or the read of a hidden frame lets through, a wake time either one refuses or
+// drops, a text in the input region that Pass 0 cannot read, and elements that Pass 0 lets reach into the input region the
+// Host wrote.
 #[test]
 fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_region() {
     let mut arena = TestArena::new();
@@ -1290,36 +1298,26 @@ fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_re
         ..Default::default()
     };
     let context = layout.frame_arena_offset as usize;
-    let reserved: [(usize, &[u8]); 3] = [
-        (
-            offset_of!(FrameContext, output_flags),
-            &FRAME_OUTPUT_HOLD.to_le_bytes(),
-        ),
-        (offset_of!(FrameContext, sqe_offset), &1u32.to_le_bytes()),
-        (offset_of!(FrameContext, sqe_count), &1u16.to_le_bytes()),
-    ];
+    let output_flags = context + offset_of!(FrameContext, output_flags);
     let mut title = String::new();
-    for (offset, value) in reserved {
-        arena.capture(&mut solver, &[root], 0).unwrap();
-        arena.as_bytes_mut()[context + offset..context + offset + value.len()]
-            .copy_from_slice(value);
-        let hidden = capture_hidden_output(&arena.view(), [0, 0], &mut title);
-        let refused =
-            solver.capture_and_validate_pass0(&arena.view(), [0, 0], &mut EncodedImages::default());
-        assert_eq!(
-            [refused, hidden.map(|_| ())],
-            [
-                Err(LayoutError::InvalidFrameOutput),
-                Err(LayoutError::InvalidFrameOutput)
-            ],
-            "field at {offset}"
-        );
-    }
+    arena.capture(&mut solver, &[root], 0).unwrap();
+    arena.as_bytes_mut()[output_flags..output_flags + 4]
+        .copy_from_slice(&FRAME_OUTPUT_HOLD.to_le_bytes());
+    let hidden = capture_hidden_output(&arena.view(), [0, 0], &mut title, &mut SqeList::default());
+    let refused =
+        solver.capture_and_validate_pass0(&arena.view(), [0, 0], &mut EncodedImages::default());
+    assert_eq!(
+        [refused, hidden.map(|_| ())],
+        [
+            Err(LayoutError::InvalidFrameOutput),
+            Err(LayoutError::InvalidFrameOutput)
+        ]
+    );
     let wake_at = context + offset_of!(FrameContext, wake_at_us);
     arena.capture(&mut solver, &[root], 0).unwrap();
     arena.as_bytes_mut()[wake_at..wake_at + 8].copy_from_slice(&7u64.to_le_bytes());
     assert_eq!(
-        capture_hidden_output(&arena.view(), [0, 0], &mut title),
+        capture_hidden_output(&arena.view(), [0, 0], &mut title, &mut SqeList::default()),
         Ok(7)
     );
     assert_eq!(
@@ -1361,6 +1359,158 @@ fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_re
     ));
 }
 
+// Catches per-opcode `Sqe` violations accepted by visible Pass 0 or hidden-frame validation, oversized, unaligned, or
+// empty-at-nonzero-offset tables accepted by either path, valid seven-opcode lists rejected or reordered, failed reads
+// leaving stale `SqeList` entries behind, truncated navigation paths, rejected-route sentinels failing the frame, and
+// per-frame outgoing bytes exceeding `MAX_SQE_SEND_BYTES_PER_FRAME`
+#[test]
+fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op() {
+    // 16 requests whose body fills the section with a path of 2 bytes beside it reach the limit of a frame
+    let body_section = MAX_SQE_SEND_BYTES_PER_FRAME / 16;
+    let mut arena = TestArena::with_rodata_size(body_section);
+    let layout = arena.layout;
+    let path_at = layout.heap_offset;
+    let recv_at = layout.heap_offset + 4096;
+    let table_at = layout.heap_offset + 8192;
+    arena.as_bytes_mut()[path_at as usize..path_at as usize + 2].copy_from_slice(b"/a");
+    let network = |op, user_data| Sqe {
+        user_data,
+        op,
+        path_ptr: path_at,
+        path_len: 2,
+        recv_ptr: recv_at,
+        recv_len: 64,
+        ..Sqe::default()
+    };
+    let valid = [
+        network(OP_QUERY, 1),
+        Sqe {
+            recv_ptr: 0,
+            recv_len: 0,
+            ..network(OP_ACTION, 2)
+        },
+        network(OP_STREAM_OPEN, 3),
+        Sqe {
+            user_data: 4,
+            op: OP_STREAM_READ,
+            handle: 9,
+            timeout_ms: 500,
+            recv_ptr: recv_at,
+            recv_len: 64,
+            ..Sqe::default()
+        },
+        Sqe {
+            user_data: 1,
+            op: OP_CANCEL,
+            ..Sqe::default()
+        },
+        Sqe {
+            op: OP_NAVIGATE_ROUTE,
+            flags: SQE_REPLACE_ROUTE,
+            path_ptr: path_at,
+            path_len: 2,
+            ..Sqe::default()
+        },
+        Sqe {
+            user_data: id("target"),
+            op: OP_SCROLL_INTO_VIEW,
+            flags: SQE_SCROLL_START,
+            ..Sqe::default()
+        },
+        Sqe {
+            op: OP_CANCEL,
+            handle: 9,
+            ..Sqe::default()
+        },
+    ];
+    let expected: Vec<_> = (valid.iter())
+        .map(|sqe| match sqe.op {
+            OP_NAVIGATE_ROUTE => (*sqe, b"/a".to_vec()),
+            _ => (*sqe, Vec::new()),
+        })
+        .collect();
+    let read = read_sqe_table(&mut arena, table_at, &valid, valid.len() as u16);
+    assert_eq!(read, [Ok(expected.clone()), Ok(expected)]);
+
+    let refused: [(usize, SqeEdit); 24] = [
+        (0, |sqe| sqe.user_data = 0),
+        (0, |sqe| sqe.flags = SQE_REPLACE_ROUTE),
+        (0, |sqe| sqe.recv_ptr = 8),
+        (0, |sqe| sqe.path_ptr = 8),
+        (0, |sqe| sqe.meta_ptr = 8),
+        (0, |sqe| sqe.reserved0 = 1),
+        (0, |sqe| sqe.reserved1 = 1),
+        (0, |sqe| [sqe.recv_ptr, sqe.recv_len] = [0, 0]),
+        (0, |sqe| {
+            sqe.meta_ptr = sqe.path_ptr;
+            sqe.meta_len = MAX_SQE_META_LEN as u32 + 1;
+        }),
+        (1, |sqe| sqe.flags = SQE_NO_0RTT),
+        (1, |sqe| sqe.content_type = 1),
+        (2, |sqe| sqe.recv_len = MAX_SQE_RECV_LEN + 1),
+        (2, |sqe| sqe.handle = 1),
+        (3, |sqe| sqe.handle = 0),
+        (3, |sqe| sqe.flags = SQE_QUIC_ONLY),
+        (4, |sqe| sqe.handle = 3),
+        (4, |sqe| sqe.timeout_ms = 1),
+        (4, |sqe| sqe.user_data = 0),
+        (5, |sqe| sqe.user_data = 1),
+        (5, |sqe| sqe.path_ptr = 0),
+        (5, |sqe| sqe.path_ptr = 8),
+        (5, |sqe| sqe.flags = SQE_SCROLL_START),
+        (6, |sqe| sqe.user_data = DISABLED_ID),
+        (6, |sqe| sqe.op = OP_SCROLL_INTO_VIEW + 1),
+    ];
+    for (index, refuse) in refused {
+        let mut sqes = valid;
+        refuse(&mut sqes[index]);
+        let error = Err(LayoutError::InvalidSqe { index });
+        let read = read_sqe_table(&mut arena, table_at, &sqes, sqes.len() as u16);
+        assert_eq!(read, [error.clone(), error], "{:?}", sqes[index]);
+    }
+
+    let list_error = |sqe_offset, sqe_count| {
+        Err(LayoutError::InvalidSqeList {
+            sqe_offset,
+            sqe_count,
+        })
+    };
+    let past_limit = read_sqe_table(&mut arena, table_at, &valid[..1], 257);
+    assert_eq!(
+        past_limit,
+        [list_error(table_at, 257), list_error(table_at, 257)]
+    );
+    let unaligned = read_sqe_table(&mut arena, table_at + 4, &valid[..1], 1);
+    assert_eq!(
+        unaligned,
+        [list_error(table_at + 4, 1), list_error(table_at + 4, 1)]
+    );
+    let empty = read_sqe_table(&mut arena, table_at, &[], 0);
+    assert_eq!(empty, [list_error(table_at, 0), list_error(table_at, 0)]);
+
+    for path_len in [0, MAX_ROUTE_LEN as u32 + 1] {
+        let refused_route = Sqe {
+            op: OP_NAVIGATE_ROUTE,
+            path_len,
+            ..Sqe::default()
+        };
+        let read = read_sqe_table(&mut arena, table_at, &[refused_route], 1);
+        let expected = vec![(refused_route, Vec::new())];
+        assert_eq!(read, [Ok(expected.clone()), Ok(expected)]);
+    }
+    let large_body = Sqe {
+        send_ptr: layout.rodata_offset,
+        send_len: body_section - 2,
+        ..network(OP_QUERY, 1)
+    };
+    let bodies = [large_body; 17];
+    let at_limit = read_sqe_table(&mut arena, table_at, &bodies[..16], 16);
+    assert!(at_limit.iter().all(Result::is_ok));
+    let past_limit = read_sqe_table(&mut arena, table_at, &bodies, 17);
+    let error = Err(LayoutError::SqeBytesOverflow);
+    assert_eq!(past_limit, [error.clone(), error]);
+}
+
 // Catches a range checked against a viewport the guest wrote into the arena, an end compared as included, an empty or
 // inverted range that either path lets through, a check that skips one axis, and an encoding of an end of 0 that refuses the
 // whole range or the last size.
@@ -1388,7 +1538,9 @@ fn pass0_and_a_hidden_frame_refuse_a_range_that_leaves_out_the_viewport_they_wer
             let at = context + offset;
             arena.as_bytes_mut()[at..at + 2].copy_from_slice(&value.to_le_bytes());
         }
-        let hidden = capture_hidden_output(&arena.view(), viewport, &mut title).map(|_| ());
+        let hidden =
+            capture_hidden_output(&arena.view(), viewport, &mut title, &mut SqeList::default())
+                .map(|_| ());
         let shown = solver.capture_and_validate_pass0(
             &arena.view(),
             viewport,
@@ -12840,6 +12992,65 @@ fn a_target_moves_the_containers_around_its_element_once_the_element_is_in_the_f
     }
 }
 
+// Catches a scroll the guest asks for that aligns by the wrong edge or on one axis only, a missing element that stays armed
+// or moves a container, and a scroll to the last row of a container that keeps to its bottom which lets go of it
+#[test]
+fn an_element_the_guest_asks_for_lands_at_its_alignment_on_both_axes_and_a_missing_one_clears() {
+    let grid = id("grid");
+    let cell = item_id("grid_cell", 7);
+    let write_grid = |solver: &mut LayoutSolver| {
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new().col(), |ui| {
+            let scroller = Style::new().col().w(200).h(200).scroll_x().scroll_y();
+            ui.container(scroller.id(grid), |ui| {
+                for row in 0..3 {
+                    ui.row(Style::new(), |ui| {
+                        for column in 0..5 {
+                            let id = item_id("grid_cell", row * 5 + column);
+                            ui.element(Style::new().w(100).h(100).id(id));
+                        }
+                    });
+                }
+            });
+        });
+    };
+    let mut solver = LayoutSolver::new();
+    for (align, offset) in [
+        (ScrollAlign::Nearest, [100, 0]),
+        (ScrollAlign::Start, [200, 100]),
+    ] {
+        let mut scrolls = ScrollStates::default();
+        write_grid(&mut solver);
+        solve_and_keep(&mut solver, &mut scrolls, None);
+        scrolls.arm_target(ScrollTarget::Element { id: cell, align }, false);
+        solve_and_keep(&mut solver, &mut scrolls, None);
+        assert_eq!(scrolls.target(), None);
+        assert_eq!(scrolls.find_offset(grid), offset, "{align:?}");
+        let missing = ScrollTarget::Element {
+            id: id("missing"),
+            align,
+        };
+        scrolls.arm_target(missing, false);
+        solve_and_keep(&mut solver, &mut scrolls, None);
+        assert_eq!(scrolls.target(), None);
+        assert_eq!(scrolls.find_offset(grid), offset, "{align:?}");
+    }
+
+    let mut scrolls = ScrollStates::default();
+    write_kept_anchor_page(&mut solver, Style::new().stick_to_bottom(), 20);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert!(scrolls.scroll_to(Scrollbar::vertical(SCROLLED_LIST), 0));
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert!(!scrolls.is_stuck(SCROLLED_LIST));
+    let last_row = ScrollTarget::Element {
+        id: item_id(KEPT_ROW_ID_NAME, 19),
+        align: ScrollAlign::Nearest,
+    };
+    scrolls.arm_target(last_row, false);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert!(scrolls.is_stuck(SCROLLED_LIST));
+}
+
 // Catches saved offsets that a short frame clamps and drops, a pair whose container the frame lacks that is dropped or
 // applied elsewhere, and a moved container that keeps the anchor it had before the target
 #[test]
@@ -13054,11 +13265,11 @@ fn the_walk_of_the_focus_brings_a_row_to_the_nearest_edge_of_each_container_belo
         },
     ];
     assert_eq!(
-        solver.calculate_into_view_offsets(row, false, |record| record.offset),
+        solver.calculate_into_view_offsets(row, [false; 2], |record| record.offset),
         expected
     );
     let strip = find_element(&solver, TARGET_STRIP);
-    let walked = solver.calculate_into_view_offsets(strip, false, |record| record.offset);
+    let walked = solver.calculate_into_view_offsets(strip, [false; 2], |record| record.offset);
     let ids: Vec<u64> = walked.iter().map(|pair| pair.id).collect();
     assert_eq!(ids, [TARGET_PAGE]);
 }
@@ -13694,6 +13905,59 @@ fn write_kept_anchor_page(solver: &mut LayoutSolver, list: Style, rows: u32) {
         });
         ui.element(Style::new().w(100).h(2000));
     });
+}
+
+// The requests a frame on screen and a hidden frame read from `sqes` written at `table_at` and named with `count`
+fn read_sqe_table(
+    arena: &mut TestArena,
+    table_at: u32,
+    sqes: &[Sqe],
+    count: u16,
+) -> [ReadRequests; 2] {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..Default::default()
+    };
+    arena.capture(&mut LayoutSolver::new(), &[root], 0).unwrap();
+    let table = table_at as usize;
+    let written = bytemuck::cast_slice::<Sqe, u8>(sqes);
+    arena.as_bytes_mut()[table..table + written.len()].copy_from_slice(written);
+    let context = arena.layout.frame_arena_offset as usize;
+    let fields: [(usize, &[u8]); 2] = [
+        (
+            offset_of!(FrameContext, sqe_offset),
+            &table_at.to_le_bytes(),
+        ),
+        (offset_of!(FrameContext, sqe_count), &count.to_le_bytes()),
+    ];
+    for (offset, value) in fields {
+        arena.as_bytes_mut()[context + offset..context + offset + value.len()]
+            .copy_from_slice(value);
+    }
+    let collect = |list: &SqeList| {
+        (list.iter())
+            .map(|(sqe, bytes)| (sqe, bytes.to_vec()))
+            .collect::<Vec<_>>()
+    };
+    let mut shown = SqeList::default();
+    let shown_read = CapturedFrame::default()
+        .capture_and_validate_pass0(
+            &arena.view(),
+            [0, 0],
+            &mut EncodedImages::default(),
+            &mut shown,
+        )
+        .map(|()| collect(&shown));
+    let mut hidden = SqeList::default();
+    let hidden_read = capture_hidden_output(&arena.view(), [0, 0], &mut String::new(), &mut hidden)
+        .map(|_| collect(&hidden));
+    for (read, list) in [(&shown_read, &shown), (&hidden_read, &hidden)] {
+        assert!(
+            read.is_ok() || list.is_empty(),
+            "a refused list must be cleared"
+        );
+    }
+    [shown_read, hidden_read]
 }
 
 fn write_target_page(solver: &mut LayoutSolver, rows: u32, has_late: bool) {

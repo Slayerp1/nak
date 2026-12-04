@@ -38,10 +38,11 @@ use crate::renderer::{ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
 use crate::sandbox::test_support::{
     DATA_PICTURE, TEST_KEY, TITLE_ADDRESS, build_banded_frame_image, build_extended_frame_image,
     build_field_steps_image, build_filled_field_image, build_focusing_frame_image,
-    build_hovering_frame_image, build_listed_image, build_panic_image,
-    build_redrawing_picture_frame_image, build_slow_timed_redraw_image, build_static_frame_image,
-    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
-    counted_output_loop_image, signed_image, test_header,
+    build_hovering_frame_image, build_listed_image, build_navigating_input_image,
+    build_panic_image, build_redrawing_picture_frame_image, build_request,
+    build_slow_timed_redraw_image, build_static_frame_image, build_timed_redraw_image,
+    build_waking_frame_image, counted_loop_image, counted_output_loop_image, signed_image,
+    test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, rescale_device_px, to_logical_size};
@@ -77,6 +78,7 @@ use nak_abi::frame::{
     FRAME_OUTPUT_WANTS_CAPTURE,
 };
 use nak_abi::key;
+use nak_abi::queue::OP_QUERY;
 use nak_ui::{
     CLOSABLE_TAB_MIN_WIDTH, INACTIVE_TAB_MIN_WIDTH, TAB_FONT_SIZE, Theme, calculate_tab_label_width,
 };
@@ -137,6 +139,8 @@ const CACHE_IDLE_FRAMES: usize = 5;
 const STATIC_PICTURE_SIZE: [u16; 2] = [32, 20];
 const STAGING_BYTES: usize = 4096;
 const STEP_FIELD: u64 = id("step_field");
+const NAVIGATING_FIELD: u64 = id("navigating_field");
+const NAVIGATING_BUTTON: u64 = id("navigating_button");
 const NEXT_STEP_FIELD: u64 = id("next_step_field");
 const CARD: u64 = id("card");
 const STATIC_FIELD: u64 = id("static_field");
@@ -2989,7 +2993,7 @@ fn a_showcase_resize_reaches_the_guest_in_its_frame_and_the_canvas_takes_its_dev
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let section = find_showcase_section(shell.get_view(0), "Canvas");
+    let section = shell.get_view(0).find_showcase_section("Canvas");
     click_view_element(&mut shell, &mut buffers, section);
     let has_text = |shell: &Shell, text: String| {
         let solver = shell.get_view(0).get_solver();
@@ -3085,10 +3089,10 @@ fn the_showcase_bar_takes_one_row_two_rows_or_a_menu_and_its_menu_closes_on_a_wi
         solver.get_node_rect(find_sticky_bar(solver.elements())).h
     };
     let one_row_h = bar_h_at(&mut shell, &mut buffers, 1200);
-    find_showcase_section(shell.get_view(0), "Canvas");
+    shell.get_view(0).find_showcase_section("Canvas");
     assert!(!has_view_element(shell.get_view(0), SHOWCASE_MENU));
     let two_rows_h = bar_h_at(&mut shell, &mut buffers, 800);
-    find_showcase_section(shell.get_view(0), "Canvas");
+    shell.get_view(0).find_showcase_section("Canvas");
     assert!(two_rows_h > one_row_h);
     assert_eq!(
         bar_h_at(&mut shell, &mut buffers, SHOWCASE_BAR_ONE_ROW_W - 1),
@@ -3119,7 +3123,7 @@ fn the_showcase_bar_takes_one_row_two_rows_or_a_menu_and_its_menu_closes_on_a_wi
     assert!(!has_view_element(shell.get_view(0), SHOWCASE_MENU_LIST));
 
     open_menu(&mut shell, &mut buffers);
-    let canvas = find_showcase_section(shell.get_view(0), "Canvas");
+    let canvas = shell.get_view(0).find_showcase_section("Canvas");
     click_view_element_at(&mut shell, &mut buffers, canvas, [500, 800]);
     buffers.draw_at(&mut shell, 500, 800);
     assert!(!has_view_element(shell.get_view(0), SHOWCASE_MENU_LIST));
@@ -3143,7 +3147,7 @@ fn every_section_in_the_showcase_menu_is_as_wide_as_the_menu() {
         .collect();
     assert!(rows.len() > 1);
     let parent = |id: u64| solver.elements()[find_view_element(shell.get_view(0), id)].parent_idx;
-    let first = find_showcase_section(shell.get_view(0), "Canvas");
+    let first = shell.get_view(0).find_showcase_section("Canvas");
     let column = solver.get_node_rect(parent(first) as usize);
     for row in rows {
         assert_eq!([row.x, row.w], [column.x, column.w]);
@@ -3211,7 +3215,7 @@ fn a_showcase_resize_moves_the_fluid_card_with_no_guest_code() {
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let section = find_showcase_section(shell.get_view(0), "Fluid");
+    let section = shell.get_view(0).find_showcase_section("Fluid");
     click_view_element(&mut shell, &mut buffers, section);
     buffers.draw(&mut shell);
     let find_progress = |shell: &Shell| {
@@ -3323,7 +3327,7 @@ fn the_showcase_scroll_section_holds_eight_containers_that_each_scroll() {
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let section = find_showcase_section(shell.get_view(0), "Scroll");
+    let section = shell.get_view(0).find_showcase_section("Scroll");
     click_view_element(&mut shell, &mut buffers, section);
     buffers.draw(&mut shell);
     for _ in 0..SHOWCASE_CHAT_MESSAGES {
@@ -3369,7 +3373,7 @@ fn the_showcase_list_of_100000_rows_keeps_its_view_full_under_the_wheel_and_afte
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let section = find_showcase_section(shell.get_view(0), "Scroll");
+    let section = shell.get_view(0).find_showcase_section("Scroll");
     click_view_element(&mut shell, &mut buffers, section);
     buffers.draw(&mut shell);
     let bar = Scrollbar::vertical(SHOWCASE_VIRTUAL_BOX);
@@ -3488,7 +3492,7 @@ fn the_showcase_chat_keeps_its_message_on_screen_in_place_when_older_messages_lo
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let section = find_showcase_section(shell.get_view(0), "Scroll");
+    let section = shell.get_view(0).find_showcase_section("Scroll");
     click_view_element(&mut shell, &mut buffers, section);
     buffers.draw(&mut shell);
     for _ in 0..SHOWCASE_CHAT_MESSAGES {
@@ -3604,7 +3608,7 @@ fn a_showcase_canvas_at_a_scale_paints_the_device_pixels_of_its_box() {
     shell.get_view_mut(0).set_scale(1250);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let section = find_showcase_section(shell.get_view(0), "Canvas");
+    let section = shell.get_view(0).find_showcase_section("Canvas");
     click_view_element(&mut shell, &mut buffers, section);
     for _ in 0..3 {
         buffers.draw(&mut shell);
@@ -3890,7 +3894,7 @@ fn a_scale_change_at_the_same_window_size_wakes_a_guest_that_watches_its_box() {
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let section = find_showcase_section(shell.get_view(0), "Canvas");
+    let section = shell.get_view(0).find_showcase_section("Canvas");
     click_view_element(&mut shell, &mut buffers, section);
     for _ in 0..3 {
         buffers.draw(&mut shell);
@@ -5760,6 +5764,166 @@ fn a_spent_budget_holds_a_hidden_timer_back_and_never_the_first_hidden_frame() {
     assert_eq!(shell.get_next_deadline(), Some(wake));
 }
 
+// Catches a waiting completion that a shown View does not count as input
+#[test]
+fn a_waiting_completion_is_input_of_a_shown_view() {
+    let files = GuestFiles::write("waiting_completion", 1);
+    let mut shell = open_waking_guest(&files, 600 * US_PER_SECOND);
+    assert!(!shell.has_unsent_input(0));
+    shell.tabs[0].views[0].apply_test_requests(&[build_request(OP_QUERY, 1)]);
+    assert!(shell.has_unsent_input(0));
+}
+
+// Catches a press, a key or an Enter the guest receives that leaves the activation unset, a shortcut, a key of the address
+// bar or a scroll key that sets it, and a link, a Back or a reload that leaves it to the page they open
+#[test]
+fn input_the_guest_receives_sets_the_push_activation_and_a_navigation_of_the_host_clears_it() {
+    let files = GuestFiles::write("push_activation", 1);
+    let field = UiElement {
+        id: STATIC_FIELD,
+        parent_idx: 0,
+        layout_flags: TEXT_INPUT_LEAF,
+        width: 200,
+        height: 32,
+        ..UiElement::default()
+    };
+    let mut shell = open_link_guest(&files, 0, &[field]);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let has_activation = |shell: &Shell| shell.get_view(0).input.has_push_activation;
+    let set_activation =
+        |shell: &mut Shell, is_set: bool| shell.get_view_mut(0).input.has_push_activation = is_set;
+
+    press_view_element(&mut shell, CARD_BUTTON);
+    assert!(has_activation(&shell), "a left press");
+    set_activation(&mut shell, false);
+    shell.apply_mouse_button(MouseButton::Right, true, Instant::now(), 1280, 800);
+    shell.apply_mouse_button(MouseButton::Right, false, Instant::now(), 1280, 800);
+    assert!(has_activation(&shell), "a right press");
+    set_activation(&mut shell, false);
+    shell.capture_view(0);
+    press_left(&mut shell);
+    release_left(&mut shell);
+    shell.release_capture();
+    assert!(has_activation(&shell), "a press under capture");
+    set_activation(&mut shell, false);
+    let key = Key::Character("w".into());
+    shell.send_key_press(0, PhysicalKey::Code(KeyCode::KeyW), &key, None, false);
+    assert!(has_activation(&shell), "a key");
+    buffers.draw(&mut shell);
+    press_view_element(&mut shell, STATIC_FIELD);
+    set_activation(&mut shell, false);
+    shell.apply_field_key(&Key::Named(NamedKey::Enter), false);
+    assert!(has_activation(&shell), "Enter in a field");
+    shell.apply_field_key(&Key::Named(NamedKey::Escape), false);
+    set_activation(&mut shell, false);
+    shell.get_view_mut(0).set_keyboard_focus(CARD_BUTTON);
+    shell.press_keyboard_focus(1280, 800);
+    assert!(has_activation(&shell), "Enter on a focused control");
+
+    set_activation(&mut shell, false);
+    type_into_bar(&mut shell, "a");
+    shell.apply_ime(&Ime::Commit("b".to_owned()));
+    shell.close_address_edit();
+    shell.apply_scroll_key(&Key::Named(PageDown), Instant::now());
+    shell.apply_shell_action(ZOOM_IN, 1280, 800);
+    assert!(
+        !has_activation(&shell),
+        "a key of the bar, a scroll key or a shortcut"
+    );
+
+    buffers.draw(&mut shell);
+    set_activation(&mut shell, true);
+    press_link_element(&mut shell, &mut buffers, HOST_LINK, MouseButton::Left);
+    shell.apply_mouse_button(MouseButton::Left, false, Instant::now(), 1280, 800);
+    assert_eq!(read_file_route(&shell), LINK_TARGET);
+    assert!(!has_activation(&shell), "a link");
+    set_activation(&mut shell, true);
+    shell.navigate(0, Navigation::Back, 1280, 800);
+    assert_eq!(read_file_route(&shell), "/");
+    assert!(!has_activation(&shell), "Back");
+    set_activation(&mut shell, true);
+    shell.apply_shell_action(item_id(BAR_RELOAD_ID_NAME, 0), 1280, 800);
+    assert!(!has_activation(&shell), "a reload");
+}
+
+// Catches a Back whose flush of a pending edit renders a frame that pushes, so the Back steps from the pushed entry and
+// writes over the entry before it
+#[test]
+fn a_back_from_a_field_with_a_pending_edit_lands_on_the_entry_before() {
+    let files = GuestFiles::write("back_from_edit", 1);
+    let mut shell = open_navigating_input_guest(&files);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    follow_file_route(&mut shell, "/b");
+    draw_guest_frame(&mut shell, &mut buffers);
+    shell.focus_field(0, NAVIGATING_FIELD);
+    shell.apply_ime(&Ime::Commit("x".to_owned()));
+    shell.get_view_mut(0).input.has_push_activation = true;
+    shell.navigate(0, Navigation::Back, 1280, 800);
+    assert_eq!(read_file_route(&shell), ROOT_ROUTE);
+    assert_eq!(read_entry_route(&shell, -1), None);
+    assert_eq!(read_entry_route(&shell, 1), Some("/edited"));
+}
+
+// Catches a press on a button that spends its activation on the frame that flushes the edit of the field it leaves, so the
+// edit and the click push two entries
+#[test]
+fn a_click_that_leaves_a_field_with_a_pending_edit_pushes_once() {
+    let files = GuestFiles::write("click_after_edit", 1);
+    let mut shell = open_navigating_input_guest(&files);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    assert!(shell.move_keyboard_focus(false));
+    let field = shell.get_view(0).input.field_edit.as_ref();
+    assert_eq!(field.map(|field| field.id), Some(NAVIGATING_FIELD));
+    shell.apply_ime(&Ime::Commit("x".to_owned()));
+    assert!(!shell.get_view(0).input.has_push_activation);
+    press_view_element(&mut shell, NAVIGATING_BUTTON);
+    draw_guest_frame(&mut shell, &mut buffers);
+    assert_eq!(read_file_route(&shell), "/clicked");
+    assert_eq!(read_entry_route(&shell, -1), Some("/edited"));
+    assert_eq!(read_entry_route(&shell, -2), None);
+}
+
+// Catches a View that a request of its frame stopped and that still takes the focus the frame asked for
+#[test]
+fn a_frame_whose_requests_stop_the_view_does_not_move_the_focus() {
+    let files = GuestFiles::write("stopped_focus", 1);
+    let frame = [
+        UiElement {
+            parent_idx: u32::MAX,
+            layout_flags: CONTAINER_COL,
+            ..UiElement::default()
+        },
+        UiElement {
+            id: NAVIGATING_BUTTON,
+            parent_idx: 0,
+            role: ROLE_BUTTON,
+            width: 100,
+            height: 32,
+            a11y_flags: A11Y_TAKES_POINTER,
+            ..UiElement::default()
+        },
+    ];
+    let image = build_focusing_frame_image(&frame, "", &[], NAVIGATING_BUTTON);
+    fs::write(&files.paths[0], image).unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
+    let mut buffers = FrameBuffers::new();
+    shell.render_opening_frame(1280, 800);
+    buffers.draw(&mut shell);
+    shell.get_view_mut(0).set_keyboard_focus(0);
+    shell.get_view_mut(0).input.pending_click = Some(0);
+    buffers.draw_past_deadline(&mut shell);
+    let mut job = shell.workers.receive_job(false).unwrap();
+    job.replace_test_requests(&[build_request(OP_QUERY, 1), build_request(OP_QUERY, 1)]);
+    assert!(shell.deliver_job(job));
+    buffers.draw(&mut shell);
+    let view = shell.get_view(0);
+    assert!(!view.is_running());
+    assert_eq!(view.input.keyboard_focus, 0);
+}
+
 // Catches a change of the environment that misses a hidden View, reaches it twice or as an older value, or runs a hidden
 // guest by itself, and a shown frame that leaves it behind.
 #[test]
@@ -7080,7 +7244,7 @@ fn a_tab_on_a_view_whose_job_is_out_looks_for_the_next_field_in_the_frame_of_tha
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let telemetry = find_showcase_section(shell.get_view(0), "Telemetry");
+    let telemetry = shell.get_view(0).find_showcase_section("Telemetry");
     press_view_element(&mut shell, telemetry);
     buffers.draw_past_deadline(&mut shell);
     press_view_element(&mut shell, item_id(FIELD_ID_NAME, 0));
@@ -11160,17 +11324,6 @@ fn find_thumbnail_rect(view: &View) -> NodeRect {
         .get_node_rect(find_view_element(view, SHOWCASE_THUMBNAIL))
 }
 
-fn find_showcase_section(view: &View, label: &str) -> u64 {
-    let solver = view.get_solver();
-    (solver.elements().iter().enumerate())
-        .find(|&(index, element)| {
-            item_index(element.id, SHOWCASE_SECTION_ID_NAME).is_some()
-                && solver.get_element_text(index) == label
-        })
-        .map(|(_, element)| element.id)
-        .unwrap_or_else(|| panic!("the showcase has the section {label}"))
-}
-
 fn press_view_element(shell: &mut Shell, id: u64) {
     let view = shell.get_view(0);
     let rect = view.get_solver().get_node_rect(find_view_element(view, id));
@@ -11924,6 +12077,46 @@ fn move_to_view_element(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64) 
 fn press_link_element(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64, button: MouseButton) {
     move_to_view_element(shell, buffers, id);
     shell.apply_mouse_button(button, true, Instant::now(), 1280, 800);
+}
+
+fn open_navigating_input_guest(files: &GuestFiles) -> Shell {
+    let frame = [
+        UiElement {
+            parent_idx: u32::MAX,
+            layout_flags: CONTAINER_COL,
+            padding: [200, 0, 0, 200],
+            ..UiElement::default()
+        },
+        UiElement {
+            id: NAVIGATING_FIELD,
+            parent_idx: 0,
+            layout_flags: TEXT_INPUT_LEAF,
+            width: 200,
+            height: 32,
+            ..UiElement::default()
+        },
+        UiElement {
+            id: NAVIGATING_BUTTON,
+            parent_idx: 0,
+            role: ROLE_BUTTON,
+            width: 100,
+            height: 32,
+            a11y_flags: A11Y_TAKES_POINTER,
+            ..UiElement::default()
+        },
+    ];
+    let image = build_navigating_input_image(&frame, b"/edited", b"/clicked");
+    fs::write(&files.paths[0], image).unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
+    shell.render_opening_frame(1280, 800);
+    shell
+}
+
+fn read_entry_route(shell: &Shell, delta: isize) -> Option<&str> {
+    match &shell.get_view(0).history().peek(delta)?.address {
+        ViewAddress::Guest(GuestAddress::File { route, .. }) => Some(route),
+        _ => None,
+    }
 }
 
 fn read_file_route(shell: &Shell) -> &str {

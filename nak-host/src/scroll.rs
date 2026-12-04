@@ -10,9 +10,11 @@ use nak_abi::element::{LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y};
 use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 use nak_abi::id::{id, item_id};
 use nak_abi::route::decode_percent;
+use nak_ui::ScrollAlign;
 
 pub const DEFAULT_WHEEL_LINES: u32 = 3;
-/// The value of an axis of a saved pair that landed already, which the scroll target leaves as the solve placed it.
+/// Sentinel offset marking an axis whose saved restoration already landed (kept at the solved offset) or whose active
+/// glide already brings a requested element into view (preserving that glide).
 pub const LANDED_AXIS: i32 = -1;
 pub const TOP_FRAGMENT_ID: u64 = id(b"top");
 /// The axis of a horizontal scroll in the two offsets of a container.
@@ -155,6 +157,11 @@ pub enum ScrollTarget {
         item: Option<u64>,
     },
     Offsets(SavedScroll),
+    /// First visible element matching `id`, scrolled into view with `align` and cleared after one solve even if absent.
+    Element {
+        id: u64,
+        align: ScrollAlign,
+    },
 }
 
 impl ScrollTarget {
@@ -395,6 +402,13 @@ impl ScrollStates {
             let offset = state.offset[bar.axis];
             let destination = state.glides[bar.axis].calculate_destination(offset);
             destination.clamp(0, state.max[bar.axis])
+        })
+    }
+
+    /// Remaining glide distance in device pixels per axis for container `id` (positive when gliding toward `0`).
+    pub fn calculate_pending_glide_px(&self, id: u64) -> [i32; 2] {
+        (self.by_id.get(&id)).map_or([0; 2], |state| {
+            state.glides.each_ref().map(Glide::calculate_pending_px)
         })
     }
 
@@ -672,18 +686,25 @@ impl Default for ScrollState {
 
 impl ScrollState {
     // @INVARIANT A container the scroll of a navigation moved lets go of its end unless its destination lies at its end, as a
-    // user move does, so `take_scroll_offsets` does not put it back at the bottom in the next solve
+    // user move does, so `take_scroll_offsets` does not put it back at the bottom in the next solve. An axis at
+    // `LANDED_AXIS`, which only an element the guest asked for gives, keeps its glide, and a landed y keeps `is_stuck`
+    // and `seeks_end`
     fn take_target_glides(&mut self, destination: [i32; 2], sticks: bool) -> bool {
         let mut has_glide = false;
         for axis in [HORIZONTAL, VERTICAL] {
+            if destination[axis] == LANDED_AXIS {
+                continue;
+            }
             self.glides[axis] = Glide::default();
             let glide_px = self.offset[axis] - destination[axis];
             if glide_px != 0 {
                 has_glide |= self.glides[axis].add(glide_px, self.offset[axis], self.max[axis]);
             }
         }
-        self.is_stuck = sticks;
-        self.seeks_end = false;
+        if destination[VERTICAL] != LANDED_AXIS {
+            self.is_stuck = sticks;
+            self.seeks_end = false;
+        }
         has_glide
     }
 }

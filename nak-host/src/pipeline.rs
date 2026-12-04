@@ -2796,6 +2796,7 @@ fn dashboard_at_its_card_limit_writes_every_card_inside_the_frame_arena() {
         Some(&splice),
         &[],
         "/",
+        None,
         &mut InputQueue::default(),
         instance.calculate_input_budget(),
         instance.calculate_arena_end(),

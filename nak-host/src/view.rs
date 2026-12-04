@@ -22,9 +22,10 @@ use crate::input_region::{
 };
 use crate::layout::{
     CapturedFrame, CaretTarget, ClipRect, FocusedField, FontMetrics, LayoutError,
-    LayoutSolveResult, LayoutSolver, ScrollContainer, TargetSolve, TextSelection, TipTrigger,
-    capture_hidden_output,
+    LayoutSolveResult, LayoutSolver, ScrollContainer, SqeList, TargetSolve, TextSelection,
+    TipTrigger, capture_hidden_output,
 };
+use crate::link::{escape_target, resolve_route};
 use crate::net::{
     Fetched, FetchedBody, FetchedCatalog, LoadError, LoadTimings, NetClient, RemoteAddress,
     RemoteLoad,
@@ -44,6 +45,7 @@ use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};
 use crate::text_edit::{TextEdit, TextUnit};
 use crate::tooltip::TipState;
 use crate::typed_address::TypedAddress;
+use guest_net::{GuestNet, RequestError};
 use history::{History, HistoryEntry, HistoryWrite, ViewAddress};
 use image_decodes::{DecodeRequest, ImageDecodes};
 use nak_abi::frame::{
@@ -52,9 +54,14 @@ use nak_abi::frame::{
     FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, TextSplice, WatchEntry,
 };
 use nak_abi::nak_file::{MAX_IMAGE_SIZE, NAK_FILE_SUFFIX, NakHeader};
+use nak_abi::queue::{
+    OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe,
+};
 use nak_abi::route::split_route;
-use nak_ui::{TextSpliceInput, Tone, Ui};
+use nak_abi::wire::MAX_ROUTE_LEN;
+use nak_ui::{ScrollAlign, TextSpliceInput, Tone, Ui};
 
+mod guest_net;
 pub mod history;
 pub(crate) mod image_decodes;
 
@@ -120,38 +127,41 @@ pub struct RenderDeadlines {
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct InputState {
-    pub scrolls         : ScrollStates,
+    pub scrolls             : ScrollStates,
     /// The innermost scroll container of the element the last press in the page or the last Tab reached, which the
     /// scroll keys move first.
-    pub key_scroll_id   : Option<u64>,
+    pub key_scroll_id       : Option<u64>,
     /// The hover the guest was last rendered with, `FrameContext::hover_ids` of that frame.
-    pub hover_ids       : [u64; FRAME_HOVER_IDS],
-    pub input_flags     : u32,
+    pub hover_ids           : [u64; FRAME_HOVER_IDS],
+    pub input_flags         : u32,
     /// The `focused_id` of the last frame sent to the guest.
-    pub sent_focused_id : u64,
-    pub selection       : Option<TextSelection>,
-    pub field_edit      : Option<FieldEdit>,
+    pub sent_focused_id     : u64,
+    pub selection           : Option<TextSelection>,
+    pub field_edit          : Option<FieldEdit>,
     /// The edits and the Enters of the fields the focus left before a `render()` carried them, oldest first, each sent
     /// ahead of the field with focus.
-    pub departed_edits  : VecDeque<FieldEdit>,
-    pub queue           : InputQueue,
+    pub departed_edits      : VecDeque<FieldEdit>,
+    pub queue               : InputQueue,
     /// The element other than a text input that has the keyboard focus, or 0.
-    pub keyboard_focus  : u64,
+    pub keyboard_focus      : u64,
     /// The element the keyboard moved the focus to, drawn with the focus ring, or 0.
-    pub focus_ring_id   : u64,
-    pub pending_click   : Option<u64>,
-    pub pressed_id      : u64,
+    pub focus_ring_id       : u64,
+    pub pending_click       : Option<u64>,
+    /// True when discrete user input (click, key press, or field submit) reached the guest since its last route push,
+    /// allowing the next `OP_NAVIGATE_ROUTE` to push a history entry. Cleared by Host navigations and loads.
+    pub has_push_activation : bool,
+    pub pressed_id          : u64,
     /// When the tooltips of the frame show, with no `render()`.
-    pub tips            : TipState,
+    pub tips                : TipState,
     /// The anchor of the top layer of the placement 5 that holds the focus, which takes the focus when the guest closes
     /// that layer, or 0.
-    pub focus_anchor_id : u64,
+    pub focus_anchor_id     : u64,
     /// The link of the Host the person gave the focus to with Tab, a press on it or Esc back to it, which Enter follows,
     /// or 0. Every other change of the focus clears it.
-    pub link_focus      : u64,
+    pub link_focus          : u64,
     /// The anchor of the top layer with the focus when that anchor held `link_focus` as the layer took the focus, which
     /// Esc gives the link focus back to, or 0.
-    pub link_anchor_id  : u64,
+    pub link_anchor_id      : u64,
 }
 
 pub struct FieldEdit {
@@ -234,6 +244,7 @@ pub struct View {
     solved_hot_index    : Option<u32>,
     solve_cache         : SolveCache,
     input_bytes         : Vec<u8>,
+    sqes                : SqeList,
     focus_ring_index    : Option<usize>,
     watches             : Vec<WatchEntry>,
     sent_watches        : Vec<WatchEntry>,
@@ -299,6 +310,7 @@ impl View {
             broken_images: 0,
             key,
             route,
+            net: None,
         }))
     }
 
@@ -489,12 +501,17 @@ impl View {
         self.can_render_hidden() && !self.guest_sees_hidden
     }
 
-    /// The whole second of the Host clock a hidden View wakes at for the timer of its guest, after the second of its last
-    /// hidden frame, or `None` with no timer.
+    /// Next whole-second Host timestamp at which a hidden View wakes for `wake_at_us` or queued completions (strictly
+    /// after `last_hidden_run_us`), or `None` when neither is pending.
+    // Queued completions wake at the next whole-second boundary even if `wake_at_us` is scheduled further in the future
     pub fn calculate_hidden_wake_us(&self) -> Option<u64> {
-        let has_timer = self.can_render_hidden() && self.guest_sees_hidden && self.wake_at_us != 0;
+        let has_completions = self.has_unsent_completions();
+        let has_timer = self.can_render_hidden()
+            && self.guest_sees_hidden
+            && (self.wake_at_us != 0 || has_completions);
         has_timer.then(|| {
-            let earliest_us = (self.wake_at_us).max(self.last_hidden_run_us.saturating_add(1));
+            let wake_at_us = if has_completions { 0 } else { self.wake_at_us };
+            let earliest_us = wake_at_us.max(self.last_hidden_run_us.saturating_add(1));
             earliest_us
                 .div_ceil(US_PER_SECOND)
                 .saturating_mul(US_PER_SECOND)
@@ -882,6 +899,12 @@ impl View {
         self.accepts_guest_input() && self.input.queue.has_waking_events()
     }
 
+    pub fn has_unsent_completions(&self) -> bool {
+        self.accepts_guest_input()
+            && (self.get_guest())
+                .is_some_and(|guest| guest.net.as_ref().is_some_and(GuestNet::has_completions))
+    }
+
     pub fn has_unsent_watch(&self) -> bool {
         self.accepts_guest_input() && self.has_unsent_watch
     }
@@ -1236,22 +1259,25 @@ impl View {
             }
         };
         context.focused_id = focused_id;
+        let has_rendered = matches!(&guest.instance, InstanceState::Ready { instance, .. } if instance.has_rendered());
         // @INVARIANT A frame of a hidden View carries FRAME_INPUT_HIDDEN on either path, and the first frame on screen
         // after it FRAME_INPUT_SHOWN, so a guest never reads SHOWN while it is hidden
         if self.is_hidden {
             context.input_flags |= FRAME_INPUT_HIDDEN;
             self.guest_sees_hidden = true;
-        } else if !is_opening && mem::take(&mut self.guest_sees_hidden) {
+        } else if has_rendered && mem::take(&mut self.guest_sees_hidden) {
             context.input_flags |= FRAME_INPUT_SHOWN;
         }
         self.sent_viewport = [context.viewport_w, context.viewport_h];
         self.sent_scale = context.scale_permille;
-        let route_count = untold_route_change.filter(|_| !is_opening);
-        if route_count.is_some() {
+        // Frame 0 reads the initial route directly without `FRAME_INPUT_ROUTE_CHANGED`, while a post-render `is_opening`
+        // dispatch (such as a DevTools engine toggle) still reports any pending route change
+        if untold_route_change.is_some() && has_rendered {
             context.input_flags |= FRAME_INPUT_ROUTE_CHANGED;
         }
         let mut job = guest.lend_job(context, is_opening, false);
-        job.route_count = route_count;
+        job.route_count = untold_route_change;
+        job.has_push_activation = self.input.has_push_activation;
         job.is_immediate = mem::take(&mut self.has_immediate_input) || is_opening;
         let budget = job.instance.calculate_input_budget();
         let arena_end = job.instance.calculate_arena_end();
@@ -1285,10 +1311,13 @@ impl View {
             })
         });
         job.input = mem::take(&mut self.input_bytes);
+        job.sqes = mem::take(&mut self.sqes);
+        let completions = guest.net.as_mut().map(GuestNet::completions_mut);
         write_input_region(
             splice_input.as_ref(),
             &self.watches,
             &guest.route,
+            completions,
             &mut input.queue,
             budget,
             arena_end,
@@ -1341,13 +1370,17 @@ impl View {
         };
         let mut job = guest.lend_job(context, false, true);
         job.route_count = route_count;
+        job.has_push_activation = self.input.has_push_activation;
         let budget = job.instance.calculate_input_budget();
         let arena_end = job.instance.calculate_arena_end();
         job.input = mem::take(&mut self.input_bytes);
+        job.sqes = mem::take(&mut self.sqes);
+        let completions = guest.net.as_mut().map(GuestNet::completions_mut);
         write_input_region(
             None,
             &self.sent_watches,
             &guest.route,
+            completions,
             &mut self.input.queue,
             budget,
             arena_end,
@@ -1444,6 +1477,7 @@ impl View {
         self.has_unsolved_frame = true;
         self.solve_cache.forget();
         self.mark_route_change_told(job.route_count);
+        let is_route_stale = self.find_untold_route_change().is_some();
         let arms_scroll = job.result.is_ok() && job.pass0.is_ok();
         timings.guest_us = job.guest_us;
         timings.pass0_us = job.pass0_us;
@@ -1526,7 +1560,21 @@ impl View {
         self.input_bytes = job.input;
         if arms_scroll {
             self.arm_pending_scroll();
+            let scroll_request = if job.sqes.is_empty() {
+                None
+            } else {
+                self.apply_job_sqes(&job.sqes, job.has_push_activation, is_route_stale, false)
+            };
+            // A scroll the guest asks for arms only when the navigations of the frame did not leave a scroll waiting or a
+            // target armed
+            if let Some(target) = scroll_request
+                && self.pending_scroll.is_none()
+                && self.input.scrolls.target().is_none()
+            {
+                self.input.scrolls.arm_target(target, true);
+            }
         }
+        self.sqes = job.sqes;
         let dropped_field = self.sync_field_edit();
         self.sync_keyboard_focus(dropped_field);
     }
@@ -1534,7 +1582,9 @@ impl View {
     /// Takes back a hidden frame that ran at `now_us`, and returns whether the title of the View changed. It applies the
     /// title and the timer of the guest, and the pane keeps the frame it last solved and the cost of its frames on screen.
     pub fn adopt_hidden_render(&mut self, mut job: RenderJob, now_us: u64) -> bool {
+        let applies_sqes = job.result.is_ok() && job.pass0.is_ok() && !job.sqes.is_empty();
         self.mark_route_change_told(job.route_count);
+        let is_route_stale = self.find_untold_route_change().is_some();
         self.state = update_after_render(&self.state, job.result);
         self.apply_broken_bodies(&mut job.images);
         let ViewSource::Guest(guest) = &mut self.source else {
@@ -1560,6 +1610,11 @@ impl View {
             images: job.images,
         };
         self.input_bytes = job.input;
+        // A scroll of a hidden frame names an element outside the frame of the solver, so it is dropped
+        if applies_sqes {
+            self.apply_job_sqes(&job.sqes, job.has_push_activation, is_route_stale, true);
+        }
+        self.sqes = job.sqes;
         if !self.is_running() {
             let dropped_field = self.sync_field_edit();
             self.sync_keyboard_focus(dropped_field);
@@ -2004,6 +2059,7 @@ impl View {
         self.cancel_load_tickets(net);
         self.pending_load = None;
         self.load_banner = None;
+        self.input.has_push_activation = false;
         if matches!(self.source, ViewSource::Address { .. }) {
             let opened = Self::open_typed_remote(request.remote, request.typed_host, net, pins);
             self.replace(opened, request.write);
@@ -2080,45 +2136,9 @@ impl View {
     /// Moves the guest on screen to `address` without a load, a route of its app or of its local file, and writes the
     /// entry. The guest reads `FRAME_INPUT_ROUTE_CHANGED` in its next frame, and an address equal to the one on screen
     /// sets it too, so the app can go back to its first state. A replace without a fragment, a link to the address on screen,
-    /// scrolls to the top.
+    /// scrolls to the top. Clears any pending guest push activation.
     pub fn change_route(&mut self, address: GuestAddress, write: HistoryWrite) {
-        let ViewSource::Guest(guest) = &mut self.source else {
-            return;
-        };
-        let old_route = mem::take(&mut guest.route);
-        guest.route = match &address {
-            GuestAddress::File { route, .. } => route.clone(),
-            GuestAddress::Remote(remote) => {
-                (remote.format_guest_route(guest.slug())).unwrap_or_else(|| ROOT_ROUTE.to_owned())
-            }
-        };
-        guest.address = address;
-        let parts = split_route(&guest.route);
-        let has_new_path = split_route(&old_route).path != parts.path;
-        let fragment_target = parts.fragment.map(ScrollTarget::from_fragment);
-        self.route_changes = self.route_changes.wrapping_add(1);
-        self.has_immediate_input = true;
-        let left = self.collect_saved_scroll();
-        let entry = self.to_entry();
-        let entered = self.history.write(write, entry, left);
-        let target = match (entered, fragment_target) {
-            (Some(saved), _) => Some(ScrollTarget::Offsets(saved)),
-            (None, Some(target)) => Some(target),
-            (None, None) if write == HistoryWrite::Replace => Some(ScrollTarget::Top),
-            (None, None) => None,
-        };
-        let resets = has_new_path
-            || self
-                .pending_scroll
-                .as_ref()
-                .is_some_and(|pending| pending.resets);
-        self.input.scrolls.clear_target();
-        let allows_glide = !resets && matches!(write, HistoryWrite::Push | HistoryWrite::Replace);
-        self.pending_scroll = (resets || target.is_some()).then_some(PendingScroll {
-            resets,
-            allows_glide,
-            target,
-        });
+        self.move_route(address, write, RouteOrigin::Host);
     }
 
     /// Keeps the reset of a new path that waits for its frame. A failure or loading page keeps its offsets for the View its
@@ -2271,6 +2291,7 @@ impl View {
                 format!("the guest frame fails layout: {error}")
             }
             ViewState::Failed(ViewError::Load(error)) => error.to_string(),
+            ViewState::Failed(ViewError::Request(error)) => error.to_string(),
         };
         let tone = if self.state == ViewState::Throttled {
             Tone::Warning
@@ -2292,6 +2313,7 @@ impl View {
             solved_hot_index: None,
             solve_cache: SolveCache::default(),
             input_bytes: Vec::new(),
+            sqes: SqeList::default(),
             focus_ring_index: None,
             watches: Vec::new(),
             sent_watches: Vec::new(),
@@ -2548,14 +2570,193 @@ impl View {
         if self.find_untold_route_change().is_some() {
             return;
         }
-        let Some(pending) = self.pending_scroll.take() else {
-            return;
-        };
+        if let Some(pending) = self.pending_scroll.take() {
+            self.apply_navigation_scroll(pending);
+        }
+    }
+
+    fn apply_navigation_scroll(&mut self, pending: PendingScroll) {
         if pending.resets {
             self.input.scrolls.forget_offsets();
         }
         if let Some(target) = pending.target {
             self.input.scrolls.arm_target(target, pending.allows_glide);
+        }
+    }
+
+    // A frame dispatched ahead of a press does not spend the activation of that press, which belongs to the frame the
+    // press reaches
+    fn apply_job_sqes(
+        &mut self,
+        sqes: &SqeList,
+        had_activation: bool,
+        is_route_stale: bool,
+        parks_scroll: bool,
+    ) -> Option<ScrollTarget> {
+        let has_activation = self.input.has_push_activation;
+        self.input.has_push_activation &= had_activation;
+        let scroll = self.apply_sqes(sqes, is_route_stale, parks_scroll);
+        if !had_activation {
+            self.input.has_push_activation = has_activation;
+        }
+        scroll
+    }
+
+    // Stop applying submissions as soon as one fails the View. When the Host changed the route while this job was in
+    // flight (`is_route_stale`), keep network ops and drop route and scroll ops tied to the old page
+    fn apply_sqes(
+        &mut self,
+        sqes: &SqeList,
+        is_route_stale: bool,
+        parks_scroll: bool,
+    ) -> Option<ScrollTarget> {
+        let mut scroll = None;
+        for (sqe, path) in sqes.iter() {
+            match sqe.op {
+                OP_NAVIGATE_ROUTE | OP_SCROLL_INTO_VIEW if is_route_stale => {}
+                OP_NAVIGATE_ROUTE => self.apply_route_request(&sqe, path, parks_scroll),
+                OP_SCROLL_INTO_VIEW => {
+                    let align = if sqe.flags & SQE_SCROLL_START != 0 {
+                        ScrollAlign::Start
+                    } else {
+                        ScrollAlign::Nearest
+                    };
+                    scroll = Some(ScrollTarget::Element {
+                        id: sqe.user_data,
+                        align,
+                    });
+                }
+                _ => {
+                    let ViewSource::Guest(guest) = &mut self.source else {
+                        return None;
+                    };
+                    let net = guest.net.get_or_insert_default();
+                    if let Err(error) = net.submit(&sqe) {
+                        self.state = ViewState::Failed(ViewError::Request(error));
+                        return None;
+                    }
+                }
+            }
+        }
+        scroll
+    }
+
+    // Handled inside `View` without `Shell` so a guest cannot cancel a user-initiated load or close an active address
+    // bar edit. Invalid routes log to the Console, and navigating to the current route leaves state and push activation
+    // untouched so a guest calling `navigate` unconditionally on every frame does not loop
+    fn apply_route_request(&mut self, sqe: &Sqe, path: &[u8], parks_scroll: bool) {
+        let ViewSource::Guest(guest) = &self.source else {
+            return;
+        };
+        let resolved = if sqe.path_ptr == 0 && sqe.path_len == 0 {
+            Err("an empty route".to_owned())
+        } else if sqe.path_ptr == 0 {
+            Err(format!("a route longer than {MAX_ROUTE_LEN} bytes"))
+        } else {
+            match str::from_utf8(path) {
+                Err(_) => Err("a route that is not valid UTF-8".to_owned()),
+                Ok(text) if !text.starts_with(['/', '?', '#']) => Err(format!(
+                    "route \"{}\", which does not start with /, ?, or #",
+                    escape_target(text)
+                )),
+                Ok(text) => resolve_route((guest.address(), guest.slug()), split_route(text))
+                    .ok_or_else(|| {
+                        format!(
+                            "route \"{}\", which is not a valid route",
+                            escape_target(text)
+                        )
+                    }),
+            }
+        };
+        let address = match resolved {
+            Ok(address) if address.format_guest_route(guest.slug()) == guest.route => return,
+            Ok(address) => address,
+            Err(asked) => {
+                let line = format!("the guest requested {asked}");
+                return self.console.push_host(&line);
+            }
+        };
+        let origin = if sqe.flags & SQE_REPLACE_ROUTE != 0 {
+            RouteOrigin::GuestReplace
+        } else {
+            RouteOrigin::GuestNavigate { parks_scroll }
+        };
+        // Force a replace while a cross-app load is in flight because that load may hold a `HistoryWrite::Step`
+        let write = if origin != RouteOrigin::GuestReplace
+            && self.input.has_push_activation
+            && self.pending_load.is_none()
+        {
+            self.input.has_push_activation = false;
+            HistoryWrite::Push
+        } else {
+            HistoryWrite::Replace
+        };
+        self.move_route(address, write, origin);
+    }
+
+    // Host route changes dispatch immediately and park their scroll target until the notifying frame adopts. Guest
+    // navigations run at display cadence without forcing non-path replaces to scroll to top, applying resets and
+    // fragments immediately on visible frames (which already drew the new route) and parking them on hidden frames.
+    // `GuestReplace` and unactivated same-path fragmentless `GuestNavigate` leave scroll state untouched
+    fn move_route(&mut self, address: GuestAddress, write: HistoryWrite, origin: RouteOrigin) {
+        let ViewSource::Guest(guest) = &mut self.source else {
+            return;
+        };
+        let route = address.format_guest_route(guest.slug());
+        let old_route = mem::replace(&mut guest.route, route);
+        guest.address = address;
+        let parts = split_route(&guest.route);
+        let has_new_path = split_route(&old_route).path != parts.path;
+        let fragment_target = parts.fragment.map(ScrollTarget::from_fragment);
+        self.route_changes = self.route_changes.wrapping_add(1);
+        let left = (matches!(write, HistoryWrite::Push | HistoryWrite::Step(_)))
+            .then(|| self.collect_saved_scroll())
+            .flatten();
+        let entry = self.to_entry();
+        let entered = self.history.write(write, entry, left);
+        let is_host = origin == RouteOrigin::Host;
+        let keeps_scroll = match origin {
+            RouteOrigin::Host => {
+                self.has_immediate_input = true;
+                self.input.has_push_activation = false;
+                false
+            }
+            RouteOrigin::GuestNavigate { .. } => {
+                write == HistoryWrite::Replace && !has_new_path && fragment_target.is_none()
+            }
+            RouteOrigin::GuestReplace => true,
+        };
+        if keeps_scroll {
+            return;
+        }
+        let target = match (entered, fragment_target) {
+            (Some(saved), _) => Some(ScrollTarget::Offsets(saved)),
+            (None, Some(target)) => Some(target),
+            (None, None) if write == HistoryWrite::Replace && is_host => Some(ScrollTarget::Top),
+            (None, None) => None,
+        };
+        let resets = has_new_path
+            || self
+                .pending_scroll
+                .as_ref()
+                .is_some_and(|pending| pending.resets);
+        self.input.scrolls.clear_target();
+        let allows_glide = !resets && matches!(write, HistoryWrite::Push | HistoryWrite::Replace);
+        let pending = (resets || target.is_some()).then_some(PendingScroll {
+            resets,
+            allows_glide,
+            target,
+        });
+        match origin {
+            RouteOrigin::GuestNavigate {
+                parks_scroll: false,
+            } => {
+                self.pending_scroll = None;
+                if let Some(pending) = pending {
+                    self.apply_navigation_scroll(pending);
+                }
+            }
+            _ => self.pending_scroll = pending,
         }
     }
 
@@ -2753,7 +2954,7 @@ impl View {
         let read_offset = |record: &ScrollContainer| scrolls.find_offset(record.id);
         let pairs = self
             .solver
-            .calculate_into_view_offsets(index, false, read_offset);
+            .calculate_into_view_offsets(index, [false; 2], read_offset);
         for pair in pairs {
             for axis in [HORIZONTAL, VERTICAL] {
                 if pair.offset[axis] != self.input.scrolls.find_offset(pair.id)[axis] {
@@ -2866,6 +3067,15 @@ impl GuestAddress {
             Self::Remote(remote) => Cow::Owned(remote.to_string()),
         }
     }
+
+    fn format_guest_route(&self, slug: &str) -> String {
+        match self {
+            Self::File { route, .. } => route.clone(),
+            Self::Remote(remote) => {
+                (remote.format_guest_route(slug)).unwrap_or_else(|| ROOT_ROUTE.to_owned())
+            }
+        }
+    }
 }
 
 #[rustfmt::skip]
@@ -2883,6 +3093,7 @@ pub struct Guest {
     broken_images   : usize,
     key             : PublisherKey,
     route           : String,
+    net             : Option<GuestNet>,
 }
 
 impl Guest {
@@ -2989,31 +3200,35 @@ impl Guest {
             cost_us: 0.0,
             is_hidden,
             is_immediate: false,
+            sqes: SqeList::default(),
             hidden_title: String::new(),
             wake_at_us: 0,
             route_count: None,
+            has_push_activation: false,
         }
     }
 }
 
 #[rustfmt::skip]
 pub struct RenderJob {
-    ticket       : u64,
-    instance     : Box<NakInstance>,
-    context      : FrameContext,
-    input        : Vec<u8>,
-    frame        : CapturedFrame,
-    images       : EncodedImages,
-    result       : Result<RenderFuel, GuestFault>,
-    pass0        : Result<(), LayoutError>,
-    guest_us     : f64,
-    pass0_us     : f64,
-    cost_us      : f64,
-    is_hidden    : bool,
-    is_immediate : bool,
-    hidden_title : String,
-    wake_at_us   : u64,
-    route_count  : Option<u32>,
+    ticket              : u64,
+    instance            : Box<NakInstance>,
+    context             : FrameContext,
+    input               : Vec<u8>,
+    frame               : CapturedFrame,
+    images              : EncodedImages,
+    result              : Result<RenderFuel, GuestFault>,
+    pass0               : Result<(), LayoutError>,
+    guest_us            : f64,
+    pass0_us            : f64,
+    cost_us             : f64,
+    is_hidden           : bool,
+    is_immediate        : bool,
+    sqes                : SqeList,
+    hidden_title        : String,
+    wake_at_us          : u64,
+    route_count         : Option<u32>,
+    has_push_activation : bool,
 }
 
 impl RenderJob {
@@ -3053,7 +3268,7 @@ impl RenderJob {
             // the conversion of every frame to the main thread
             let viewport = [self.context.viewport_w, self.context.viewport_h];
             self.pass0 = if self.is_hidden {
-                capture_hidden_output(&arena, viewport, &mut self.hidden_title)
+                capture_hidden_output(&arena, viewport, &mut self.hidden_title, &mut self.sqes)
                     .map(|wake_at_us| self.wake_at_us = wake_at_us)
             } else {
                 // @PERF The conversion to device pixels runs here on the worker, as one pass after Pass 0 and out of its
@@ -3061,10 +3276,9 @@ impl RenderJob {
                 // and on the main thread the pass would add 17 % to each solve of a new frame
                 let scale_permille = self.context.scale_permille;
                 self.images.start_frame(self.context.timestamp_us);
-                (self
-                    .frame
-                    .capture_and_validate_pass0(&arena, viewport, &mut self.images))
-                .map(|()| self.frame.convert_to_scale(scale_permille))
+                (self.frame)
+                    .capture_and_validate_pass0(&arena, viewport, &mut self.images, &mut self.sqes)
+                    .map(|()| self.frame.convert_to_scale(scale_permille))
             };
             self.pass0_us = calculate_elapsed_us(pass0_started);
         }
@@ -3083,6 +3297,7 @@ pub(crate) enum ViewError {
     Guest(GuestFault),
     Layout(LayoutError),
     Load(LoadError),
+    Request(RequestError),
 }
 
 /// `publisher` is the key of the delegation of a remote load, which signs every app its server serves.
@@ -3171,6 +3386,14 @@ struct PendingScroll {
     resets: bool,
     allows_glide: bool,
     target: Option<ScrollTarget>,
+}
+
+// `parks_scroll` holds the scroll of a navigation of a hidden frame until a frame on screen
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum RouteOrigin {
+    Host,
+    GuestNavigate { parks_scroll: bool },
+    GuestReplace,
 }
 
 enum ViewSource {

@@ -15,9 +15,9 @@ use crate::encoded_images::{BrokenImage, EncodedId, EncodedPicture, IMAGE_CLOCK,
 use crate::glyphs::HostFonts;
 use crate::gpu_primitive::{PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
 use crate::layout::tests::{
-    DeterministicAtlas, SCROLLED_LIST, TestArena, VIRTUAL_BOX, VIRTUAL_PAGE, VirtualGuest,
-    build_list_frame, capture_host_frame, collect_dot_colors, find_anchor, find_element,
-    find_last_row_gap, has_cut_line,
+    DeterministicAtlas, SCROLLED_LIST, TestArena, VIRTUAL_BOX, VIRTUAL_LIST_H, VIRTUAL_PAGE,
+    VIRTUAL_ROW_ESTIMATE, VIRTUAL_ROW_ID_NAME, VirtualGuest, build_list_frame, capture_host_frame,
+    collect_dot_colors, find_anchor, find_element, find_last_row_gap, has_cut_line,
 };
 use crate::layout::{GlyphBitmaps, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos};
 use crate::net::test_support::{
@@ -35,12 +35,13 @@ use crate::renderer::MAX_KEPT_BYTES;
 use crate::sandbox::test_support::{
     DATA_PICTURE, RODATA_PICTURE, TEST_KEY, build_blinking_picture_frame_image,
     build_false_viewport_frame_image, build_overlapping_frame_image, build_panic_image,
-    build_picture_frame_image, build_rescaling_frame_image, build_static_frame_image,
-    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
-    counted_output_loop_image, resign,
+    build_picture_frame_image, build_request, build_requesting_frame_image,
+    build_rescaling_frame_image, build_static_frame_image, build_timed_redraw_image,
+    build_waking_frame_image, counted_loop_image, counted_output_loop_image, resign,
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use crate::scroll::{ScrollOffset, Scrollbar, TOP_FRAGMENT_ID, VERTICAL, calculate_glide_start};
+use bytemuck::Pod;
 use nak_abi::element::{
     CONTAINER_COL, CONTAINER_ROW, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
     LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, ROLE_LINK, UiElement,
@@ -48,7 +49,12 @@ use nak_abi::element::{
 use nak_abi::encode_pubkey_hex;
 use nak_abi::frame::{FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD};
 use nak_abi::nak_file::ARENA_CODE_OFFSET;
-use nak_ui::{Style, Variant, item_id, item_index};
+use nak_abi::queue::{
+    CQE_OUTCOME_CANCELLED, CQE_OUTCOME_TRANSPORT_ERROR, Cqe, MAX_WAITING_CQES, OP_ACTION,
+    OP_CANCEL, OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ,
+};
+use nak_abi::wire::{TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN};
+use nak_ui::{Style, Variant, item_id, item_index, option_id};
 use winit::event::Ime;
 
 pub(crate) const PUBLIC_ADDRESS: &str = "nak://example.org/app";
@@ -73,6 +79,9 @@ const VIRTUAL_SETTLE_STEPS: usize = 256;
 const STUCK_LIST_FLAGS: u32 = LAYOUT_SCROLL_Y | LAYOUT_STICK_TO_BOTTOM;
 const ANCHORED_PAGE: u64 = nak_ui::id("anchored_page");
 const PAGE_SCROLL_BAR: Scrollbar = Scrollbar::vertical(ANCHORED_PAGE);
+const GLIDE_BOX_ID_NAME: &str = "glide_box";
+const GLIDE_BOX_H: i32 = 100;
+const GLIDE_BOXES: u32 = 100;
 const ANCHORED_ROW_ID_NAME: &str = "anchored_row";
 const ANCHORED_ROW: u32 = 14;
 const SCROLLED_ROWS: usize = 20;
@@ -227,6 +236,12 @@ pub(crate) fn build_image_table() -> ImageTable {
     ImageTable::new(TEST_IMAGE_SLOTS, TEST_MAX_IMAGE_SIDE, MAX_KEPT_BYTES)
 }
 
+pub(crate) fn read_pod_array<T: Pod>(bytes: &[u8]) -> Vec<T> {
+    (bytes.chunks_exact(size_of::<T>()))
+        .map(bytemuck::pod_read_unaligned)
+        .collect()
+}
+
 impl View {
     /// Scrolls the root to `offset` inside the range of its last solve, as a drag of its thumb would.
     pub(crate) fn scroll_root_to(&mut self, offset: i32) {
@@ -373,15 +388,8 @@ impl View {
     pub(crate) fn read_guest_events(&self) -> Vec<SentEvent> {
         let arena = self.get_guest_instance().view();
         let context = arena.read_frame_context();
-        let len = context.events_count * size_of::<nak_abi::event::InputEvent>() as u32;
-        let bytes = arena
-            .slice(context.events_offset, len, 0)
-            .unwrap_or_default();
-        let (chunks, _) = bytes.as_chunks::<{ size_of::<nak_abi::event::InputEvent>() }>();
-        let events: Vec<nak_abi::event::InputEvent> = chunks
-            .iter()
-            .map(|chunk| bytemuck::pod_read_unaligned(chunk))
-            .collect();
+        let events: Vec<nak_abi::event::InputEvent> =
+            self.read_guest_array(context.events_offset, context.events_count);
         let read_text = |offset, len| {
             let bytes = arena.slice(offset, len, 0).unwrap_or_default();
             String::from_utf8(bytes.to_vec()).unwrap()
@@ -412,6 +420,35 @@ impl View {
         **instance = NakInstance::new(&verify_nak(image).unwrap()).unwrap();
     }
 
+    pub(crate) fn apply_test_requests(&mut self, sqes: &[Sqe]) {
+        self.apply_sqes(&build_sqe_list(sqes), false, false);
+    }
+
+    pub(crate) fn find_showcase_section(&self, label: &str) -> u64 {
+        let solver = &self.solver;
+        (solver.elements().iter().enumerate())
+            .find(|&(index, element)| {
+                item_index(element.id, SHOWCASE_SECTION_ID_NAME).is_some()
+                    && solver.get_element_text(index) == label
+            })
+            .map(|(_, element)| element.id)
+            .unwrap_or_else(|| panic!("the showcase has the section {label}"))
+    }
+
+    fn collect_waiting_cqes(&self) -> Vec<Cqe> {
+        let Some(guest) = self.get_guest() else {
+            return Vec::new();
+        };
+        (guest.net.as_ref())
+            .map_or_else(Vec::new, |net| net.completions().iter().copied().collect())
+    }
+
+    fn read_guest_array<T: Pod>(&self, offset: u32, count: u32) -> Vec<T> {
+        let arena = self.get_guest_instance().view();
+        let len = count * size_of::<T>() as u32;
+        read_pod_array(arena.slice(offset, len, 0).unwrap_or_default())
+    }
+
     fn get_guest_instance(&self) -> &NakInstance {
         match self.get_guest().map(|guest| &guest.instance) {
             Some(InstanceState::Ready { instance, .. })
@@ -421,6 +458,13 @@ impl View {
             }) => instance,
             _ => panic!("the View holds the instance of its guest or the job that came back"),
         }
+    }
+}
+
+impl RenderJob {
+    /// Puts `sqes` in the place of the requests the run of this job read.
+    pub(crate) fn replace_test_requests(&mut self, sqes: &[Sqe]) {
+        self.sqes = build_sqe_list(sqes);
     }
 }
 
@@ -1009,6 +1053,794 @@ fn a_route_change_reaches_the_guest_in_the_next_frame_and_an_older_job_leaves_it
         .dispatch_hidden_render(HIDDEN_RUN_US, 0)
         .expect("a hidden guest View hands out a hidden frame");
     assert!(has_flag(&hidden));
+}
+
+// Catches a request that uses the network and does not get exactly one completion, a completion that loses its user_data or
+// its op, a cancel that leaves the completion it names, and a completion that waits past the next frame
+#[test]
+fn every_network_request_completes_once_without_an_origin_in_the_next_frame() {
+    let image = build_requesting_frame_image(b"/q", |path, heap| {
+        let network = |op, user_data| Sqe {
+            path_ptr: path,
+            path_len: 2,
+            recv_ptr: heap,
+            ..build_request(op, user_data)
+        };
+        vec![
+            network(OP_QUERY, 1),
+            network(OP_ACTION, 2),
+            network(OP_STREAM_OPEN, 3),
+            build_request(OP_CANCEL, 2),
+        ]
+    });
+    let mut view = open_image(image);
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    assert!(view.is_running() && view.has_unsent_completions());
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let context = view.read_guest_frame_context();
+    let cqes: Vec<Cqe> = view.read_guest_array(context.cqe_offset, context.cqe_count);
+    assert!(cqes.iter().all(|cqe| cqe.body_len_hint == u32::MAX));
+    let completions: Vec<_> = (cqes.iter())
+        .map(|cqe| (cqe.user_data, cqe.op, cqe.outcome, cqe.code))
+        .collect();
+    let no_origin = (CQE_OUTCOME_TRANSPORT_ERROR, TRANSPORT_ERR_NO_NETWORK_ORIGIN);
+    assert_eq!(
+        completions,
+        [
+            (1, OP_QUERY, no_origin.0, no_origin.1),
+            (2, OP_ACTION, CQE_OUTCOME_CANCELLED, 0),
+            (3, OP_STREAM_OPEN, no_origin.0, no_origin.1),
+        ]
+    );
+    assert!(view.is_running());
+}
+
+// Catches a cancel that turns two completions or none, a user_data that a cancel freed and the same frame cannot take again,
+// a read of a stream the instance does not hold that does not get a completion, and a user_data of an open request taken
+// twice
+#[test]
+fn a_cancel_turns_one_waiting_completion_and_an_open_user_data_sent_again_stops_the_view() {
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let read = Sqe {
+        handle: 4,
+        path_ptr: 0,
+        path_len: 0,
+        ..build_request(OP_STREAM_READ, 7)
+    };
+    let requests = [
+        build_request(OP_QUERY, 5),
+        build_request(OP_CANCEL, 5),
+        build_request(OP_QUERY, 5),
+        build_request(OP_CANCEL, 5),
+        build_request(OP_QUERY, 6),
+        read,
+    ];
+    assert_eq!(
+        view.apply_sqes(&build_sqe_list(&requests), false, false),
+        None
+    );
+    let waiting = view.collect_waiting_cqes();
+    assert!(waiting.iter().all(|cqe| cqe.body_len_hint == u32::MAX));
+    let outcomes: Vec<_> = (waiting.iter())
+        .map(|cqe| (cqe.user_data, cqe.outcome, cqe.code))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            (5, CQE_OUTCOME_CANCELLED, 0),
+            (5, CQE_OUTCOME_CANCELLED, 0),
+            (
+                6,
+                CQE_OUTCOME_TRANSPORT_ERROR,
+                TRANSPORT_ERR_NO_NETWORK_ORIGIN
+            ),
+            (7, CQE_OUTCOME_TRANSPORT_ERROR, TRANSPORT_ERR_INVALID_ARG),
+        ]
+    );
+    view.apply_sqes(&build_sqe_list(&[build_request(OP_QUERY, 6)]), false, false);
+    let duplicate = ViewError::Request(RequestError::DuplicateUserData(6));
+    assert_eq!(view.state, ViewState::Failed(duplicate));
+    assert!(!view.has_unsent_completions());
+}
+
+// Catches a waiting completion that leaves a shown View asleep, and a hidden View that holds it back to a timer of its guest
+// set a minute ahead or wakes for it before the whole second after its last hidden frame
+#[test]
+fn a_waiting_completion_wakes_a_shown_view_and_a_hidden_view_at_the_next_whole_second() {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let far_wake_us = 60 * US_PER_SECOND + FIRST_WAKE_US;
+    let mut view = open_image(build_waking_frame_image(&[root], "", far_wake_us));
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    assert!(!view.has_unsent_completions());
+    view.apply_sqes(&build_sqe_list(&[build_request(OP_QUERY, 1)]), false, false);
+    assert!(view.has_unsent_completions());
+
+    view.set_hidden(true);
+    let mut job = view.dispatch_hidden_render(HIDDEN_RUN_US, 0).unwrap();
+    job.run();
+    view.adopt_hidden_render(job, HIDDEN_RUN_US);
+    assert!(!view.has_unsent_completions());
+    assert_eq!(view.calculate_hidden_wake_us(), Some(far_wake_us));
+    view.apply_sqes(&build_sqe_list(&[build_request(OP_QUERY, 2)]), false, false);
+    let next_second_us = HIDDEN_RUN_US.next_multiple_of(US_PER_SECOND);
+    assert_eq!(view.calculate_hidden_wake_us(), Some(next_second_us));
+}
+
+// Catches a push without an activation that fills the history, an activation a push does not spend, a replace that scrolls
+// the page to its top, a push to a new path whose reset waits for a later frame, a refused route that moves the View or leaves
+// the Console without its line, a route equal to the one on screen that counts as a change or spends the activation, and a
+// route change of the guest whose frame goes out ahead of the screen
+#[test]
+fn a_route_request_pushes_once_for_each_activation_and_writes_a_refused_route_into_the_console() {
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let start = view.to_entry().address;
+    let previous_address = |view: &View| view.history().peek(-1).map(|entry| entry.address.clone());
+    view.has_immediate_input = false;
+    view.input.has_push_activation = true;
+    view.apply_sqes(&build_route_list(b"/a", 0), false, false);
+    assert_eq!(view.get_guest().unwrap().route, "/a");
+    assert_eq!(previous_address(&view), Some(start.clone()));
+    assert!(!view.input.has_push_activation && !view.has_immediate_input);
+    assert!(view.pending_scroll.is_none());
+
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.apply_sqes(&build_route_list(b"?page=2", 0), false, false);
+    assert_eq!(view.get_guest().unwrap().route, "/a?page=2");
+    assert_eq!(previous_address(&view), Some(start.clone()));
+    assert!(view.pending_scroll.is_none() && view.input.scrolls.target().is_none());
+
+    view.input.has_push_activation = true;
+    let changes = view.route_changes;
+    view.apply_sqes(
+        &build_route_list(b"?page=2", SQE_REPLACE_ROUTE),
+        false,
+        false,
+    );
+    assert_eq!(view.route_changes, changes);
+    assert!(view.input.has_push_activation);
+
+    let lines = view.console().lines().len();
+    let refused = [
+        build_route_list(b"nak://example.org/other", 0),
+        build_route_list(b"/a/../b", 0),
+        build_route_list(b"/\xFF", 0),
+        build_refused_route_list(0),
+        build_refused_route_list(MAX_ROUTE_LEN as u32 + 1),
+    ];
+    for list in &refused {
+        view.apply_sqes(list, false, false);
+    }
+    assert_eq!(view.console().lines().len(), lines + refused.len());
+    assert_eq!(view.get_guest().unwrap().route, "/a?page=2");
+    assert_eq!(view.route_changes, changes);
+    assert!(view.input.has_push_activation);
+}
+
+// Catches a frame dispatched before a press that spends the activation of the press, so its navigation pushes and the
+// frame the press reaches replaces
+#[test]
+fn a_frame_dispatched_before_a_press_replaces_and_the_frame_of_the_press_pushes() {
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let mut early = dispatch_routed_job(&mut view);
+    view.input.has_push_activation = true;
+    early.run();
+    early.sqes = build_route_list(b"/early", 0);
+    view.adopt_render(early, None, &mut FrameTimings::default());
+    assert_eq!(view.get_guest().unwrap().route, "/early");
+    assert!(view.history().peek(-1).is_none());
+    assert!(view.input.has_push_activation);
+    let early_address = view.to_entry().address;
+
+    let mut pressed = dispatch_routed_job(&mut view);
+    pressed.run();
+    pressed.sqes = build_route_list(b"/pressed", 0);
+    view.adopt_render(pressed, None, &mut FrameTimings::default());
+    assert_eq!(view.get_guest().unwrap().route, "/pressed");
+    let previous = view.history().peek(-1).map(|entry| entry.address.clone());
+    assert_eq!(previous, Some(early_address));
+    assert!(!view.input.has_push_activation);
+}
+
+// Catches a navigation of the guest during a load that steps from the current entry, which pushes and moves the entry the
+// answer steps from
+#[test]
+fn a_navigation_of_the_guest_during_a_load_that_steps_replaces_its_entry() {
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let first = view.to_entry().address;
+    move_routed_guest(&mut view, "/second", HistoryWrite::Push);
+    let net = build_idle_client();
+    let mut pins = build_memory_pins();
+    let back = LoadRequest {
+        remote: RemoteAddress::parse(ROUTED_ADDRESS).unwrap(),
+        write: HistoryWrite::Step(-1),
+        keeps_same_app: true,
+        typed_host: None,
+    };
+    view.start_load(back, &net, &mut pins);
+    view.input.has_push_activation = true;
+    view.apply_sqes(&build_route_list(b"/guest", 0), false, false);
+    assert_eq!(view.get_guest().unwrap().route, "/guest");
+    let guest_entry = view.to_entry().address;
+    let previous = view.history().peek(-1).map(|entry| entry.address.clone());
+    assert_eq!(previous, Some(first.clone()));
+
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    assert!(!view.finish_load(Ok(build_fetched_app(publisher, "doom")), &mut pins));
+    assert_eq!(view.get_guest().unwrap().route, ROUTED_GUEST_ROUTE);
+    assert!(view.history().peek(-1).is_none());
+    let next = view.history().peek(1).map(|entry| entry.address.clone());
+    assert_eq!(next, Some(guest_entry));
+}
+
+// Catches a route request of a hidden View that the View drops, and one that cancels a load the person started
+#[test]
+fn a_route_request_of_a_hidden_view_changes_its_route_and_leaves_a_waiting_load() {
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.set_hidden(true);
+    let mut pins = build_memory_pins();
+    let request = LoadRequest {
+        remote: RemoteAddress::parse("nak://example.org/elsewhere").unwrap(),
+        write: HistoryWrite::Push,
+        keeps_same_app: false,
+        typed_host: None,
+    };
+    view.start_load(request, &build_idle_client(), &mut pins);
+    assert!(view.pending_load.is_some());
+    let mut hidden = view.dispatch_hidden_render(HIDDEN_RUN_US, 0).unwrap();
+    hidden.run();
+    hidden.sqes = build_route_list(b"/hidden", 0);
+    view.adopt_hidden_render(hidden, HIDDEN_RUN_US);
+    assert_eq!(view.get_guest().unwrap().route, "/hidden");
+    assert!(view.pending_load.is_some());
+}
+
+// Catches a scroll the guest asks for that arms over the scroll of a navigation, one that a hidden frame arms, and one that
+// arms without its glide
+#[test]
+fn a_scroll_request_arms_only_on_screen_where_the_navigations_of_its_frame_did_not_arm_a_target() {
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.input.scrolls.clear_target();
+    let element = ScrollTarget::Element {
+        id: nak_ui::id("target"),
+        align: ScrollAlign::Start,
+    };
+    let scroll = Sqe {
+        user_data: nak_ui::id("target"),
+        op: OP_SCROLL_INTO_VIEW,
+        flags: SQE_SCROLL_START,
+        ..Sqe::default()
+    };
+    let adopt_with_scroll = |view: &mut View| {
+        let mut job = dispatch_routed_job(view);
+        job.run();
+        job.sqes = build_sqe_list(&[scroll]);
+        view.adopt_render(job, None, &mut FrameTimings::default());
+    };
+    move_routed_guest(&mut view, "/level?x=1#z", HistoryWrite::Push);
+    adopt_with_scroll(&mut view);
+    let fragment = ScrollTarget::from_fragment("z");
+    assert_eq!(view.input.scrolls.target(), Some(&fragment));
+    view.input.scrolls.clear_target();
+    adopt_with_scroll(&mut view);
+    assert_eq!(view.input.scrolls.target(), Some(&element));
+    assert!(view.input.scrolls.allows_target_glide());
+
+    view.input.scrolls.clear_target();
+    view.set_hidden(true);
+    let mut hidden = view.dispatch_hidden_render(HIDDEN_RUN_US, 0).unwrap();
+    hidden.run();
+    hidden.sqes = build_sqe_list(&[scroll]);
+    view.adopt_hidden_render(hidden, HIDDEN_RUN_US);
+    assert_eq!(view.input.scrolls.target(), None);
+}
+
+// Catches a navigation or a scroll of a frame drawn on a route the Host left since that moves the View, writes the history or
+// spends the activation, and a network request of that frame that the View drops
+#[test]
+fn a_frame_drawn_before_a_route_change_of_the_host_keeps_its_requests_and_drops_its_navigations() {
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.input.scrolls.clear_target();
+    let mut stale = dispatch_routed_job(&mut view);
+    let entry_before = view.history().peek(0).map(|entry| entry.address.clone());
+    move_routed_guest(&mut view, "/host", HistoryWrite::Push);
+    let host_address = view.to_entry().address;
+    view.input.has_push_activation = true;
+    stale.run();
+    let mut list = build_route_list(b"/guest", 0);
+    let scroll = Sqe {
+        user_data: nak_ui::id("target"),
+        op: OP_SCROLL_INTO_VIEW,
+        ..Sqe::default()
+    };
+    list.push(scroll, &[]);
+    list.push(build_request(OP_QUERY, 1), &[]);
+    stale.sqes = list;
+    view.adopt_render(stale, None, &mut FrameTimings::default());
+    assert_eq!(view.get_guest().unwrap().route, "/host");
+    let previous = view.history().peek(-1).map(|entry| entry.address.clone());
+    assert_eq!(previous, entry_before);
+    assert_eq!(
+        view.history().peek(0).map(|entry| &entry.address),
+        Some(&host_address)
+    );
+    assert!(view.input.has_push_activation);
+    assert_eq!(view.input.scrolls.target(), None);
+    assert_eq!(view.collect_waiting_cqes().len(), 1);
+}
+
+// Catches a first frame of an instance that leaves a route change made before it untold, so the next frame tells it again,
+// a navigation of that frame that the View drops as drawn on a route it left, and an opening frame of an instance that
+// rendered, after a switch of its engine, that does not carry the flag of a change
+#[test]
+fn the_first_frame_of_an_instance_tells_a_route_change_made_before_it() {
+    for navigates in [false, true] {
+        let mut view = open_routed_guest();
+        move_routed_guest(&mut view, "/host", HistoryWrite::Replace);
+        let mut opening = view
+            .dispatch_render(
+                FrameContext::default(),
+                true,
+                &SettingsState::default(),
+                &mut DeterministicAtlas::default(),
+                &mut FrameTimings::default(),
+            )
+            .expect("a guest View that holds its instance hands out a job");
+        assert_eq!(opening.context.input_flags & FRAME_INPUT_ROUTE_CHANGED, 0);
+        assert_eq!(read_job_route(&opening), b"/host");
+        opening.run();
+        if navigates {
+            opening.sqes = build_route_list(b"/guest", 0);
+        }
+        view.adopt_render(opening, None, &mut FrameTimings::default());
+        let route = if navigates { "/guest" } else { "/host" };
+        assert_eq!(view.get_guest().unwrap().route, route);
+        if !navigates {
+            let next = dispatch_routed_job(&mut view);
+            assert_eq!(next.context.input_flags & FRAME_INPUT_ROUTE_CHANGED, 0);
+        }
+    }
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    move_routed_guest(&mut view, "/host", HistoryWrite::Replace);
+    let switched = view
+        .dispatch_render(
+            FrameContext::default(),
+            true,
+            &SettingsState::default(),
+            &mut DeterministicAtlas::default(),
+            &mut FrameTimings::default(),
+        )
+        .expect("a guest View that holds its instance hands out a job");
+    assert_ne!(switched.context.input_flags & FRAME_INPUT_ROUTE_CHANGED, 0);
+}
+
+// Catches a navigation of a click frame whose reset waits for a later frame, a scroll request of the same frame that waits
+// behind it, and an element that a second solve brings into view
+#[test]
+fn a_click_frame_that_navigates_to_a_new_path_resets_and_lands_at_the_element_it_asks_for_in_one_solve()
+ {
+    let view_rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.clear_scroll_target();
+    view.input.scrolls.is_smooth = false;
+    let write_page = |view: &mut View| {
+        let rows = [40; SCROLLED_ROWS];
+        write_anchored_page(view, FAR_PAGE_BOXES, &rows, Style::new().scroll_y());
+    };
+    write_page(&mut view);
+    solve_list_view(&mut view, view_rect);
+    view.input.scrolls.scroll_to(PAGE_SCROLL_BAR, 300);
+    let entry_before = view.history().peek(0).map(|entry| entry.address.clone());
+    let row = item_id(ANCHORED_ROW_ID_NAME, 0);
+    let scroll = Sqe {
+        user_data: row,
+        op: OP_SCROLL_INTO_VIEW,
+        flags: SQE_SCROLL_START,
+        ..Sqe::default()
+    };
+    view.input.has_push_activation = true;
+    let mut click = dispatch_routed_job(&mut view);
+    click.run();
+    let mut list = build_route_list(b"/other", 0);
+    list.push(scroll, &[]);
+    click.sqes = list;
+    view.adopt_render(click, None, &mut FrameTimings::default());
+    assert_eq!(view.get_guest().unwrap().route, "/other");
+    let previous = view.history().peek(-1).map(|entry| entry.address.clone());
+    assert_eq!(previous, entry_before);
+    assert_eq!(view.input.scrolls.find_offset(ANCHORED_PAGE), [0; 2]);
+    assert!(view.pending_scroll.is_none());
+
+    write_page(&mut view);
+    solve_list_view(&mut view, view_rect);
+    assert_eq!(view.input.scrolls.target(), None);
+    let row_rect = view.solver.get_node_rect(find_element(&view.solver, row));
+    assert!(row_rect.y >= view_rect.min_y && row_rect.y + row_rect.h <= view_rect.max_y);
+}
+
+// Catches a replace of the guest that drops the offsets of a new path, scrolls to the element of its fragment, or arms a
+// target
+#[test]
+fn a_replace_of_the_guest_keeps_the_offsets_for_a_fragment_and_for_a_new_path() {
+    let view_rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.clear_scroll_target();
+    let rows = [40; SCROLLED_ROWS];
+    write_anchored_page(&mut view, FAR_PAGE_BOXES, &rows, Style::new().scroll_y());
+    solve_list_view(&mut view, view_rect);
+    view.input.scrolls.scroll_to(PAGE_SCROLL_BAR, 300);
+    for route in [&b"#anchored_row-3"[..], b"/new"] {
+        let mut job = dispatch_routed_job(&mut view);
+        job.run();
+        job.sqes = build_route_list(route, SQE_REPLACE_ROUTE);
+        view.adopt_render(job, None, &mut FrameTimings::default());
+        assert_eq!(view.input.scrolls.find_offset(ANCHORED_PAGE), [0, 300]);
+        assert!(view.pending_scroll.is_none() && view.input.scrolls.target().is_none());
+    }
+    assert_eq!(view.get_guest().unwrap().route, "/new");
+}
+
+// Catches a replace of the guest, or a navigation without an activation, in the frame that tells a link of the Host that
+// drops the fragment of the link
+#[test]
+fn a_replace_of_the_same_path_in_the_frame_that_tells_a_link_keeps_the_fragment_of_the_link() {
+    for flags in [SQE_REPLACE_ROUTE, 0] {
+        let mut view = open_routed_guest();
+        view.render(FrameContext::default(), &mut FrameTimings::default());
+        view.input.scrolls.clear_target();
+        move_routed_guest(&mut view, "/docs#install", HistoryWrite::Push);
+        let mut told = dispatch_routed_job(&mut view);
+        told.run();
+        told.sqes = build_route_list(b"/docs", flags);
+        view.adopt_render(told, None, &mut FrameTimings::default());
+        assert_eq!(view.get_guest().unwrap().route, "/docs");
+        assert_eq!(
+            view.input.scrolls.target(),
+            Some(&ScrollTarget::from_fragment("install")),
+            "flags {flags}"
+        );
+    }
+}
+
+// Catches a navigation of a hidden frame written as a replace of the same path that drops the offsets a Back left waiting
+#[test]
+fn a_hidden_replace_of_the_same_path_keeps_the_offsets_a_back_left_waiting() {
+    let view_rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.clear_scroll_target();
+    let rows = [40; SCROLLED_ROWS];
+    write_anchored_page(&mut view, FAR_PAGE_BOXES, &rows, Style::new().scroll_y());
+    solve_list_view(&mut view, view_rect);
+    view.input.scrolls.scroll_to(PAGE_SCROLL_BAR, 300);
+    move_routed_guest(&mut view, "/second", HistoryWrite::Push);
+    view.set_hidden(true);
+    move_routed_guest(&mut view, "/level?x=1#y", HistoryWrite::Step(-1));
+    let mut hidden = view.dispatch_hidden_render(HIDDEN_RUN_US, 0).unwrap();
+    hidden.run();
+    hidden.sqes = build_route_list(b"?x=2", 0);
+    view.adopt_hidden_render(hidden, HIDDEN_RUN_US);
+    assert_eq!(view.get_guest().unwrap().route, "/level?x=2");
+    let waiting = view
+        .pending_scroll
+        .as_ref()
+        .and_then(|pending| pending.target.as_ref());
+    let keeps_offset = matches!(
+        waiting,
+        Some(ScrollTarget::Offsets(saved)) if saved.offsets.iter().any(|pair| pair.offset == [0, 300])
+    );
+    assert!(keeps_offset, "{waiting:?}");
+}
+
+// Catches a navigation of a hidden frame whose scroll the View drops or arms while the View is hidden
+#[test]
+fn the_navigation_of_a_hidden_frame_arms_its_scroll_with_the_first_frame_on_screen() {
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.input.scrolls.clear_target();
+    view.set_hidden(true);
+    let mut hidden = view.dispatch_hidden_render(HIDDEN_RUN_US, 0).unwrap();
+    hidden.run();
+    hidden.sqes = build_route_list(b"#w", 0);
+    view.adopt_hidden_render(hidden, HIDDEN_RUN_US);
+    assert_eq!(view.get_guest().unwrap().route, "/level?x=1#w");
+    assert_eq!(view.input.scrolls.target(), None);
+    view.set_hidden(false);
+    let shown = dispatch_routed_job(&mut view);
+    adopt_routed_job(&mut view, shown);
+    assert_eq!(
+        view.input.scrolls.target(),
+        Some(&ScrollTarget::from_fragment("w"))
+    );
+}
+
+// Catches a route that names the route the guest sees in another form of its address and counts as a change
+#[test]
+fn a_route_that_resolves_to_the_route_the_guest_sees_does_not_change_it() {
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    move_routed_guest(&mut view, "/", HistoryWrite::Push);
+    assert_eq!(view.get_guest().unwrap().route, "/");
+    let changes = view.route_changes;
+    view.apply_sqes(&build_route_list(b"/", 0), false, false);
+    assert_eq!(view.route_changes, changes);
+}
+
+// Catches a request for an element in sight that ends a running glide, and one that unsticks a list that fits, so the list
+// stays at its top once its rows overflow
+#[test]
+fn a_request_for_an_element_in_sight_keeps_a_glide_and_the_stick_to_the_bottom() {
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let request = |view: &mut View, number| {
+        let id = item_id(ANCHORED_ROW_ID_NAME, number);
+        let target = ScrollTarget::Element {
+            id,
+            align: ScrollAlign::Nearest,
+        };
+        view.input.scrolls.arm_target(target, true);
+        solve_list_view(view, rect);
+    };
+    let mut view = View::from_page(HostPage::Home);
+    view.input.scrolls.is_smooth = true;
+    write_anchored_page(&mut view, 0, &[40; SCROLLED_ROWS], Style::new().scroll_y());
+    solve_list_view(&mut view, rect);
+    assert!(view.scroll_target_by_wheel(PAGE_SCROLL_BAR, -200, true));
+    view.step_glides(Duration::from_millis(8));
+    solve_list_view(&mut view, rect);
+    let destination = view
+        .input
+        .scrolls
+        .calculate_glide_destination(PAGE_SCROLL_BAR);
+    request(&mut view, 15);
+    assert!(view.input.scrolls.is_gliding(PAGE_SCROLL_BAR));
+    assert_eq!(
+        view.input
+            .scrolls
+            .calculate_glide_destination(PAGE_SCROLL_BAR),
+        destination
+    );
+
+    let mut view = View::from_page(HostPage::Home);
+    let stuck = Style::new().stick_to_bottom();
+    write_anchored_page(&mut view, 0, &[40; 5], stuck);
+    solve_list_view(&mut view, rect);
+    request(&mut view, 4);
+    write_anchored_page(&mut view, 0, &[40; SCROLLED_ROWS], stuck);
+    solve_list_view(&mut view, rect);
+    assert_eq!(read_list_scroll(&view), SCROLLED_ROWS as i32 * 40 - 300);
+}
+
+// Catches a request repeated in the next frame that starts the glide again from rest, and one that leaves a wheel glide
+// that carries its element out of sight
+#[test]
+fn a_request_for_an_element_is_judged_where_the_glide_lands() {
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let open = || {
+        let mut view = View::from_page(HostPage::Home);
+        view.input.scrolls.is_smooth = true;
+        write_box_page(&mut view);
+        solve_list_view(&mut view, rect);
+        view
+    };
+    let request = |view: &mut View, number, align| {
+        let id = item_id(GLIDE_BOX_ID_NAME, number);
+        view.input
+            .scrolls
+            .arm_target(ScrollTarget::Element { id, align }, true);
+        solve_list_view(view, rect);
+    };
+    let step = |view: &mut View| {
+        view.step_glides(Duration::from_millis(8));
+        solve_list_view(view, rect);
+    };
+    let [mut repeated, mut once] = [open(), open()];
+    for view in [&mut repeated, &mut once] {
+        request(view, 50, ScrollAlign::Start);
+        step(view);
+    }
+    request(&mut repeated, 50, ScrollAlign::Start);
+    step(&mut repeated);
+    step(&mut once);
+    let read_offset = |view: &View| view.input.scrolls.find_offset(ANCHORED_PAGE)[VERTICAL];
+    assert_eq!(read_offset(&repeated), read_offset(&once));
+    let destination = |view: &View| {
+        view.input
+            .scrolls
+            .calculate_glide_destination(PAGE_SCROLL_BAR)
+    };
+    assert_eq!(destination(&repeated), 50 * GLIDE_BOX_H);
+
+    let mut view = open();
+    assert!(view.scroll_target_by_wheel(PAGE_SCROLL_BAR, -2000, true));
+    step(&mut view);
+    request(&mut view, 2, ScrollAlign::Nearest);
+    assert_eq!(destination(&view), 2 * GLIDE_BOX_H);
+}
+
+// Catches a request that moves a list that fits only on x and unsticks it from its bottom on y
+#[test]
+fn a_request_that_moves_only_x_keeps_a_list_that_fits_stuck_to_its_bottom() {
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let far_cell = nak_ui::id("far_cell");
+    let write_list = |view: &mut View, rows: usize| {
+        capture_host_frame(&mut view.solver, |ui| {
+            let list = Style::new()
+                .col()
+                .w(400)
+                .h(300)
+                .scroll_x()
+                .scroll_y()
+                .stick_to_bottom();
+            ui.container(list.id(SCROLLED_LIST), |ui| {
+                ui.container(Style::new().row().w(1200).h(40), |ui| {
+                    ui.element(Style::new().w(1000).h(40));
+                    ui.element(Style::new().w(100).h(40).id(far_cell));
+                });
+                for _ in 0..rows {
+                    ui.element(Style::new().w(400).h(40));
+                }
+            });
+        });
+        view.has_unsolved_frame = true;
+    };
+    let mut view = View::from_page(HostPage::Home);
+    write_list(&mut view, 2);
+    solve_list_view(&mut view, rect);
+    let target = ScrollTarget::Element {
+        id: far_cell,
+        align: ScrollAlign::Nearest,
+    };
+    view.input.scrolls.arm_target(target, true);
+    solve_list_view(&mut view, rect);
+    assert!(view.input.scrolls.find_offset(SCROLLED_LIST)[0] > 0);
+    write_list(&mut view, SCROLLED_ROWS);
+    solve_list_view(&mut view, rect);
+    let max = view.calculate_max_scroll(LIST_SCROLL_BAR);
+    assert!(max > 0);
+    assert_eq!(read_list_scroll(&view), max);
+}
+
+// Catches a walk that scrolls the page under an open listbox or a modal to bring an item of that layer to the start
+#[test]
+fn a_request_for_an_item_of_a_top_layer_leaves_the_page_under_it() {
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let select = nak_ui::id("select");
+    for is_modal in [false, true] {
+        let item = if is_modal {
+            item_id("modal_item", 3)
+        } else {
+            option_id(select, 4)
+        };
+        let mut view = View::from_page(HostPage::Home);
+        capture_host_frame(&mut view.solver, |ui| {
+            ui.container(Style::new().col().scroll_y().id(ANCHORED_PAGE), |ui| {
+                ui.element(Style::new().w(800).h(1000));
+                if is_modal {
+                    ui.modal(nak_ui::id("backdrop"), 400, |ui| {
+                        for number in 0..4 {
+                            let id = item_id("modal_item", number);
+                            ui.element(Style::new().w(100).h(40).id(id));
+                        }
+                    });
+                } else {
+                    ui.select(select, &["One", "Two", "Three", "Four", "Five"], 0, true);
+                }
+                ui.element(Style::new().w(800).h(3000));
+            });
+        });
+        view.has_unsolved_frame = true;
+        solve_list_view(&mut view, rect);
+        view.input.scrolls.scroll_to(PAGE_SCROLL_BAR, 800);
+        solve_list_view(&mut view, rect);
+        let target = ScrollTarget::Element {
+            id: item,
+            align: ScrollAlign::Start,
+        };
+        view.input.scrolls.arm_target(target, true);
+        solve_list_view(&mut view, rect);
+        assert_eq!(view.input.scrolls.find_offset(ANCHORED_PAGE), [0, 800]);
+        let item_rect = view.solver.get_node_rect(find_element(&view.solver, item));
+        assert!(item_rect.y >= rect.min_y && item_rect.y + item_rect.h <= rect.max_y);
+    }
+}
+
+// Catches a jump to a far row whose glide starts over rows the window did not write, so the guest is woken at once
+#[test]
+fn a_jump_to_a_far_row_glides_over_written_rows() {
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let row_h = VIRTUAL_ROW_ESTIMATE;
+    let (mut view, mut guest) = open_virtual_list(VirtualGuest::new(1000, row_h as u16), rect);
+    view.input.scrolls.is_smooth = true;
+    let row = 800;
+    let reach = (4 * u32::from(VIRTUAL_LIST_H)).div_ceil(row_h);
+    guest.range = [row - reach, row + reach];
+    guest.write(&mut view.solver);
+    view.has_unsolved_frame = true;
+    let target = ScrollTarget::Element {
+        id: item_id(VIRTUAL_ROW_ID_NAME, row),
+        align: ScrollAlign::Nearest,
+    };
+    view.input.scrolls.arm_target(target, true);
+    solve_list_view(&mut view, rect);
+    assert!(view.has_glide());
+    assert!(view.solver.find_list_entry().is_none());
+}
+
+// Catches a duplicate past the limit reported as the limit, and a request past `MAX_WAITING_CQES` waiting completions that
+// the View takes
+#[test]
+fn a_request_past_the_waiting_completions_limit_stops_the_view() {
+    let mut view = open_routed_guest();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let full: Vec<_> = (1..=MAX_WAITING_CQES as u64)
+        .map(|user_data| build_request(OP_QUERY, user_data))
+        .collect();
+    view.apply_test_requests(&full);
+    assert!(view.is_running());
+    view.apply_test_requests(&[build_request(OP_QUERY, 1)]);
+    let duplicate = ViewError::Request(RequestError::DuplicateUserData(1));
+    assert_eq!(view.state, ViewState::Failed(duplicate));
+
+    view.state = ViewState::Running { hot_frames: 0 };
+    view.apply_test_requests(&[build_request(OP_QUERY, MAX_WAITING_CQES as u64 + 1)]);
+    let full = ViewError::Request(RequestError::TooManyCompletions);
+    assert_eq!(view.state, ViewState::Failed(full));
+}
+
+// Catches a click on a section of the showcase that leaves the route as it was, a route the guest builds on its stack that
+// reaches the Host cut or empty, a push that the activation of the click does not turn into an entry, and a jump to a row of
+// the long list that does not write the row or does not bring it into the box
+#[test]
+fn the_showcase_pushes_the_route_of_a_section_and_jumps_to_a_far_row_of_its_long_list() {
+    let mut view = open_showcase("showcase-route-request");
+    view.render(build_gallery_context(), &mut FrameTimings::default());
+    let telemetry = view.find_showcase_section("Telemetry");
+    view.input.has_push_activation = true;
+    press_showcase(&mut view, telemetry);
+    assert_eq!(view.get_guest().unwrap().route, "/telemetry");
+    assert!(view.history().peek(-1).is_some());
+
+    let scroll = view.find_showcase_section("Scroll");
+    press_showcase(&mut view, scroll);
+    assert_eq!(view.get_guest().unwrap().route, "/scroll");
+    view.render(build_gallery_context(), &mut FrameTimings::default());
+    let [view_w, view_h] = GALLERY_VIEW.map(i32::from);
+    let view_rect = ClipRect::from_viewport(0, 0, view_w, view_h);
+    solve_list_view(&mut view, view_rect);
+    press_showcase(&mut view, nak_ui::id("jump_to_row"));
+    let row = item_id("row", 49_999);
+    assert!(
+        view.solver
+            .elements()
+            .iter()
+            .any(|element| element.id == row)
+    );
+    assert_eq!(
+        view.input.scrolls.target(),
+        Some(&ScrollTarget::Element {
+            id: row,
+            align: ScrollAlign::Start
+        })
+    );
+    solve_list_view(&mut view, view_rect);
+    assert_eq!(view.input.scrolls.target(), None);
+    let row_rect = view.solver.get_node_rect(find_element(&view.solver, row));
+    let box_rect = view
+        .solver
+        .get_node_rect(find_element(&view.solver, nak_ui::id("virtual_box")));
+    assert!(row_rect.y >= box_rect.y && row_rect.y < box_rect.y + box_rect.h);
 }
 
 // Catches a fragment with a name that differs from its id, an item id read from a number that is not canonical or past
@@ -3189,6 +4021,36 @@ fn open_showcase(name: &str) -> View {
     view
 }
 
+fn build_sqe_list(sqes: &[Sqe]) -> SqeList {
+    let mut list = SqeList::default();
+    for &sqe in sqes {
+        list.push(sqe, &[]);
+    }
+    list
+}
+
+fn build_route_list(route: &[u8], flags: u16) -> SqeList {
+    let navigation = Sqe {
+        op: OP_NAVIGATE_ROUTE,
+        flags,
+        path_ptr: 1,
+        path_len: route.len() as u32,
+        ..Sqe::default()
+    };
+    let mut list = SqeList::default();
+    list.push(navigation, route);
+    list
+}
+
+fn build_refused_route_list(path_len: u32) -> SqeList {
+    let refused = Sqe {
+        op: OP_NAVIGATE_ROUTE,
+        path_len,
+        ..Sqe::default()
+    };
+    build_sqe_list(&[refused])
+}
+
 fn open_image(image: Vec<u8>) -> View {
     let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
     View::new(
@@ -3401,6 +4263,18 @@ fn settle_virtual_view(view: &mut View, guest: &mut VirtualGuest, view_rect: Cli
     panic!("the virtual list settles");
 }
 
+fn write_box_page(view: &mut View) {
+    capture_host_frame(&mut view.solver, |ui| {
+        ui.container(Style::new().col().scroll_y().id(ANCHORED_PAGE), |ui| {
+            for number in 0..GLIDE_BOXES {
+                let id = item_id(GLIDE_BOX_ID_NAME, number);
+                ui.element(Style::new().w(800).h(GLIDE_BOX_H as u16).id(id));
+            }
+        });
+    });
+    view.has_unsolved_frame = true;
+}
+
 fn read_list_scroll(view: &View) -> i32 {
     view.input.scrolls.find_offset(SCROLLED_LIST)[VERTICAL]
 }
@@ -3436,15 +4310,12 @@ fn read_anchored_row_y(view: &View) -> i32 {
 fn open_showcase_gallery(name: &str) -> View {
     let mut view = open_showcase(name);
     view.render(build_gallery_context(), &mut FrameTimings::default());
-    let solver = &view.solver;
-    let gallery = (solver.elements().iter().enumerate())
-        .find(|&(index, element)| {
-            item_index(element.id, SHOWCASE_SECTION_ID_NAME).is_some()
-                && solver.get_element_text(index) == "Gallery"
-        })
-        .map(|(_, element)| element.id)
-        .expect("the showcase has the section Gallery");
+    let gallery = view.find_showcase_section("Gallery");
     press_showcase(&mut view, gallery);
+    // The section pushes its route, and the Shell sends the frame that tells it right after the click
+    if view.has_unsent_route_change() {
+        view.render(build_gallery_context(), &mut FrameTimings::default());
+    }
     view
 }
 
@@ -3616,8 +4487,9 @@ fn a_load_over_a_crashed_guest_keeps_its_symbol_lookup() {
     assert!(view.is_fetching_symbol_table());
 }
 
-// Catches an answer with the app on screen that keeps the instance without the check of its publisher, and a kept
-// instance whose key status stays the one of the first answer.
+// Catches an answer with the app on screen that keeps the instance without the check of its publisher, a kept instance
+// whose key status stays the one of the first answer, and a kept instance whose guest keeps the activation of the page it
+// left.
 #[test]
 fn an_answer_that_keeps_the_instance_passes_the_checks_of_a_new_one() {
     let mut view = open_routed_guest();
@@ -3639,9 +4511,11 @@ fn an_answer_that_keeps_the_instance_passes_the_checks_of_a_new_one() {
     let genesis = nak_pack::format_pubkey_hex(&view.get_guest().unwrap().key.genesis);
     let keyed = format!("nak://example.org/doom/other?nak-key={genesis}");
     view.start_load(request(&keyed), &net, &mut pins);
+    view.input.has_push_activation = true;
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
     assert!(!view.finish_load(Ok(build_fetched_app(publisher, "doom")), &mut pins));
     assert_eq!(view.serial(), serial);
+    assert!(!view.input.has_push_activation);
     assert!(matches!(
         view.get_guest().unwrap().key.status,
         KeyStatus::Verified

@@ -18,8 +18,7 @@ use crate::encoded_images::{
 use crate::glyphs::{HostFonts, TextMetrics};
 use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::{
-    Completion, HostEnvironment, InputQueue, WORKER_WRITEBACK, WritebackCap,
-    calculate_max_inserted, write_input_region,
+    Completion, HostEnvironment, InputQueue, calculate_max_inserted, write_input_region,
 };
 use crate::layout::{
     CapturedFrame, CaretTarget, ClipRect, FocusedField, FontMetrics, HeaderOutput, LayoutError,
@@ -285,6 +284,9 @@ pub struct View {
     pending_scroll      : Option<PendingScroll>,
     held_scroll         : Option<ScrollTarget>,
     held_focus          : Option<HeldFocus>,
+    /// The frames on screen that may start a hold, two from a frame with an input of the person and one after a navigation
+    /// of the guest.
+    hold_trigger_frames : u8,
 }
 
 impl View {
@@ -507,8 +509,10 @@ impl View {
         self.redraw_at_us
     }
 
+    /// The end of the hold of a View on screen. A hidden View keeps its hold until a hidden frame runs, so a hide and a show
+    /// before that frame end the same hold.
     pub fn find_hold_until_us(&self) -> Option<u64> {
-        if !self.is_running() {
+        if !self.is_running() || self.is_hidden {
             return None;
         }
         match self.get_guest()?.hold {
@@ -537,11 +541,6 @@ impl View {
     pub fn set_hidden(&mut self, is_hidden: bool) -> bool {
         if is_hidden {
             self.image_decodes.drop_levels();
-            if let ViewSource::Guest(guest) = &mut self.source
-                && matches!(guest.hold, FrameHold::Holding { .. })
-            {
-                guest.hold = FrameHold::Armed;
-            }
         }
         mem::replace(&mut self.is_hidden, is_hidden) != is_hidden
     }
@@ -1269,28 +1268,8 @@ impl View {
 
     pub fn dispatch_render(
         &mut self,
-        context: FrameContext,
-        is_opening: bool,
-        settings: &SettingsState,
-        metrics: &mut impl FontMetrics,
-        timings: &mut FrameTimings,
-    ) -> Option<RenderJob> {
-        self.dispatch_capped_render(
-            context,
-            is_opening,
-            WORKER_WRITEBACK,
-            settings,
-            metrics,
-            timings,
-        )
-    }
-
-    /// Dispatches a render frame whose completion bodies copy at most `writeback` into the guest heap.
-    pub fn dispatch_capped_render(
-        &mut self,
         mut context: FrameContext,
         is_opening: bool,
-        writeback: WritebackCap,
         settings: &SettingsState,
         metrics: &mut impl FontMetrics,
         timings: &mut FrameTimings,
@@ -1396,22 +1375,13 @@ impl View {
         {
             guest.hold = FrameHold::Expired;
         }
-        // @INVARIANT Frames carrying a text edit, field submit, or `FRAME_INPUT_SHOWN` bypass holding so typed text appears
-        // immediately and field submits present on the page where Enter was pressed
-        let shows_now = FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED | FRAME_INPUT_SHOWN;
-        job.may_hold = !is_opening
-            && !self.is_hidden
-            && !leaves_valid_range
-            && job.context.input_flags & shows_now == 0
-            && guest.hold != FrameHold::Expired;
         job.input = mem::take(&mut self.input_bytes);
         job.sqes = mem::take(&mut self.sqes);
-        write_input_region(
+        let has_key_or_button = write_input_region(
             splice_input.as_ref(),
             &self.watches,
             &guest.route,
             guest.net.as_mut(),
-            writeback,
             &mut job.completion_writes,
             &mut input.queue,
             budget,
@@ -1419,6 +1389,30 @@ impl View {
             &mut job.context,
             &mut job.input,
         );
+        // @INVARIANT A hold starts only on a frame with a click, a key, a pointer button or a route change of the Host, on
+        // the frame after it and on the frame after a navigation of the guest. The events of the frame are known only once
+        // the input region took them
+        if has_key_or_button
+            || job.context.clicked_id != 0
+            || job.context.input_flags & FRAME_INPUT_ROUTE_CHANGED != 0
+        {
+            self.hold_trigger_frames = 2;
+        }
+        let may_start_hold = self.hold_trigger_frames > 0;
+        self.hold_trigger_frames = self.hold_trigger_frames.saturating_sub(1);
+        // @INVARIANT Frames carrying a text edit, field submit, or `FRAME_INPUT_SHOWN` bypass holding so typed text appears
+        // immediately and field submits present on the page where Enter was pressed
+        let shows_now = FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED | FRAME_INPUT_SHOWN;
+        let may_hold_now = match guest.hold {
+            FrameHold::Armed => may_start_hold,
+            FrameHold::Holding { .. } => true,
+            FrameHold::Expired => false,
+        };
+        job.may_hold = !is_opening
+            && !self.is_hidden
+            && !leaves_valid_range
+            && job.context.input_flags & shows_now == 0
+            && may_hold_now;
         self.sent_watches.clone_from(&self.watches);
         self.has_unsent_watch = false;
         if (input.departed_edits.front())
@@ -1475,7 +1469,6 @@ impl View {
             &self.sent_watches,
             &guest.route,
             guest.net.as_mut(),
-            WORKER_WRITEBACK,
             &mut job.completion_writes,
             &mut self.input.queue,
             budget,
@@ -1584,13 +1577,11 @@ impl View {
             self.has_unsolved_frame = true;
             self.solve_cache.forget();
         }
-        self.mark_route_change_told(job.route_count);
-        let is_route_stale = self.find_untold_route_change().is_some();
         let arms_scroll = job.result.is_ok() && job.pass0.is_ok();
         timings.guest_us = job.guest_us;
         timings.pass0_us = job.pass0_us;
         timings.guest_fuel = job.calculate_fuel();
-        self.state = update_after_render(&self.state, job.result);
+        let is_route_stale = self.begin_adopted_job(&job);
         // @INVARIANT A failed Pass 0 leaves an empty pane behind the banner and a guest fault keeps the last frame, the same on the main thread and on a worker
         if is_held {
             self.keep_held_output(job.header, job.context.timestamp_us, is_route_stale);
@@ -1602,7 +1593,7 @@ impl View {
             }
             self.frame_serial += 1;
             // @INVARIANT A frame that fails Pass 0 reaches the solver cleared, so the View keeps the title of the last valid one
-            match job.pass0 {
+            match &job.pass0 {
                 Ok(()) => {
                     if let ViewSource::Guest(guest) = &mut self.source {
                         guest
@@ -1618,7 +1609,7 @@ impl View {
                         };
                     }
                 }
-                Err(error) => self.state = ViewState::Failed(ViewError::Layout(error)),
+                Err(error) => self.state = ViewState::Failed(ViewError::Layout(error.clone())),
             }
             self.wake_at_us = self.solver.get_wake_at_us();
             self.redraw_at_us = self.solver.get_redraw_at_us();
@@ -1671,46 +1662,29 @@ impl View {
             }
         }
         (self.image_decodes).add_dead_generations(job.images.take_dead_generations());
-        self.apply_broken_bodies(&mut job.images);
-        let ViewSource::Guest(guest) = &mut self.source else {
-            unreachable!("only a guest View hands out a job");
-        };
-        guest.broken_images = job.images.broken_count();
-        guest.instance = InstanceState::Ready {
-            instance: job.instance,
-            spare_frame: job.frame,
-            images: job.images,
-        };
-        self.input_bytes = job.input;
-        self.return_written_bytes();
+        let has_push_activation = job.has_push_activation;
+        let requested_focus_id = job.header.requested_focus_id;
+        let focused_id = job.context.focused_id;
+        let mut sqes = self.return_adopted_job(job);
         if is_held {
-            if !job.sqes.is_empty()
-                && let Some(target) = self.apply_job_sqes(
-                    &mut job.sqes,
-                    job.has_push_activation,
-                    is_route_stale,
-                    true,
-                )
+            if !sqes.is_empty()
+                && let Some(target) =
+                    self.apply_job_sqes(&mut sqes, has_push_activation, is_route_stale, true)
             {
                 self.held_scroll = Some(target);
             }
-            if job.header.requested_focus_id != 0 && !is_route_stale {
+            if requested_focus_id != 0 && !is_route_stale {
                 self.held_focus = Some(HeldFocus {
-                    id: job.header.requested_focus_id,
-                    focused_id: job.context.focused_id,
+                    id: requested_focus_id,
+                    focused_id,
                 });
             }
         } else if arms_scroll {
             self.arm_pending_scroll();
-            let scroll_request = if job.sqes.is_empty() {
+            let scroll_request = if sqes.is_empty() {
                 None
             } else {
-                self.apply_job_sqes(
-                    &mut job.sqes,
-                    job.has_push_activation,
-                    is_route_stale,
-                    false,
-                )
+                self.apply_job_sqes(&mut sqes, has_push_activation, is_route_stale, false)
             };
             // A scroll the guest asks for arms only when the navigations of the frame did not leave a scroll waiting or a
             // target armed
@@ -1723,17 +1697,7 @@ impl View {
         } else {
             self.held_scroll = None;
         }
-        job.sqes.clear();
-        self.sqes = job.sqes;
-        self.end_failed_requests();
-        self.start_waiting_calls();
-        if !self.is_running() {
-            self.reset_hold();
-            let dropped_field = self.sync_field_edit();
-            self.sync_keyboard_focus(dropped_field);
-            return 0;
-        }
-        if is_held {
+        if !self.finish_adopted_job(sqes) || is_held {
             return 0;
         }
         // Discard a deferred focus request if focus changed on the on-screen frame during the hold
@@ -1753,47 +1717,31 @@ impl View {
     /// title and the timer of the guest, and the pane keeps the frame it last solved and the cost of its frames on screen.
     pub fn adopt_hidden_render(&mut self, mut job: RenderJob, now_us: u64) -> bool {
         let applies_sqes = job.result.is_ok() && job.pass0.is_ok() && !job.sqes.is_empty();
-        self.mark_route_change_told(job.route_count);
-        let is_route_stale = self.find_untold_route_change().is_some();
-        self.state = update_after_render(&self.state, job.result);
-        self.apply_broken_bodies(&mut job.images);
+        let is_route_stale = self.begin_adopted_job(&job);
         let ViewSource::Guest(guest) = &mut self.source else {
             unreachable!("only a guest View hands out a job");
         };
+        guest.hold = FrameHold::Armed;
         let mut has_new_title = false;
         if job.result.is_ok() {
-            match job.pass0 {
+            match &job.pass0 {
                 Ok(()) => {
                     self.wake_at_us = job.header.wake_at_us;
                     self.has_due_wake = false;
                     mem::swap(&mut guest.dynamic_title, &mut job.hidden_title);
                     has_new_title = guest.dynamic_title != job.hidden_title;
                 }
-                Err(error) => self.state = ViewState::Failed(ViewError::Layout(error)),
+                Err(error) => self.state = ViewState::Failed(ViewError::Layout(error.clone())),
             }
         }
         self.last_hidden_run_us = now_us;
-        guest.broken_images = job.images.broken_count();
-        guest.instance = InstanceState::Ready {
-            instance: job.instance,
-            spare_frame: job.frame,
-            images: job.images,
-        };
-        self.input_bytes = job.input;
-        self.return_written_bytes();
+        let has_push_activation = job.has_push_activation;
+        let mut sqes = self.return_adopted_job(job);
         // A scroll of a hidden frame names an element outside the frame of the solver, so it is dropped
         if applies_sqes {
-            self.apply_job_sqes(&mut job.sqes, job.has_push_activation, is_route_stale, true);
+            self.apply_job_sqes(&mut sqes, has_push_activation, is_route_stale, true);
         }
-        job.sqes.clear();
-        self.sqes = job.sqes;
-        self.end_failed_requests();
-        self.start_waiting_calls();
-        if !self.is_running() {
-            self.reset_hold();
-            let dropped_field = self.sync_field_edit();
-            self.sync_keyboard_focus(dropped_field);
-        }
+        self.finish_adopted_job(sqes);
         has_new_title
     }
 
@@ -2555,6 +2503,7 @@ impl View {
             pending_scroll: None,
             held_scroll: None,
             held_focus: None,
+            hold_trigger_frames: 0,
             source,
         }
     }
@@ -2848,6 +2797,47 @@ impl View {
         }
     }
 
+    // Returns whether the Host changed the route again while the job was out
+    fn begin_adopted_job(&mut self, job: &RenderJob) -> bool {
+        self.mark_route_change_told(job.route_count);
+        let is_route_stale = self.find_untold_route_change().is_some();
+        self.state = update_after_render(&self.state, job.result);
+        is_route_stale
+    }
+
+    // @INVARIANT The broken pictures change the frame of the solver, so they apply after an adoption on screen swapped it in,
+    // and the written bytes go back before the requests of the frame apply, so a stream it opens sees the room they leave
+    fn return_adopted_job(&mut self, mut job: RenderJob) -> SqeList {
+        self.apply_broken_bodies(&mut job.images);
+        let ViewSource::Guest(guest) = &mut self.source else {
+            unreachable!("only a guest View hands out a job");
+        };
+        guest.broken_images = job.images.broken_count();
+        guest.instance = InstanceState::Ready {
+            instance: job.instance,
+            spare_frame: job.frame,
+            images: job.images,
+        };
+        self.input_bytes = job.input;
+        self.return_written_bytes();
+        job.sqes
+    }
+
+    // Returns whether the guest still runs. A guest that stopped drops what its held frames asked for and arms the hold
+    fn finish_adopted_job(&mut self, mut sqes: SqeList) -> bool {
+        sqes.clear();
+        self.sqes = sqes;
+        self.end_failed_requests();
+        self.start_waiting_calls();
+        if self.is_running() {
+            return true;
+        }
+        self.reset_hold();
+        let dropped_field = self.sync_field_edit();
+        self.sync_keyboard_focus(dropped_field);
+        false
+    }
+
     // A frame dispatched ahead of a press does not spend the activation of that press, which belongs to the frame the
     // press reaches
     fn apply_job_sqes(
@@ -2976,6 +2966,7 @@ impl View {
         let origin = if sqe.flags & SQE_REPLACE_ROUTE != 0 {
             RouteOrigin::GuestReplace
         } else {
+            self.hold_trigger_frames = self.hold_trigger_frames.max(1);
             RouteOrigin::GuestNavigate { parks_scroll }
         };
         // Force a replace while a cross-app load is in flight because that load may hold a `HistoryWrite::Step`
@@ -3525,6 +3516,7 @@ impl Guest {
             route_count: None,
             has_push_activation: false,
             completion_writes: Vec::new(),
+            written_bytes: 0,
         }
     }
 }
@@ -3553,6 +3545,7 @@ pub struct RenderJob {
     has_push_activation : bool,
     /// Drained completions with non-empty bodies to copy into the guest heap before `render()`.
     completion_writes   : Vec<Completion>,
+    written_bytes       : u64,
 }
 
 impl RenderJob {
@@ -3603,22 +3596,36 @@ impl RenderJob {
             let viewport = [self.context.viewport_w, self.context.viewport_h];
             self.is_held =
                 self.may_hold && arena.read_frame_context().output_flags & FRAME_OUTPUT_HOLD != 0;
-            self.pass0 = if self.is_hidden || self.is_held {
-                capture_header_output(&arena, viewport, &mut self.hidden_title, &mut self.sqes)
-                    .map(|header| self.header = header)
-            } else {
+            if self.is_hidden || self.is_held {
+                self.pass0 =
+                    capture_header_output(&arena, viewport, &mut self.hidden_title, &mut self.sqes)
+                        .map(|header| self.header = header);
+            }
+            // @INVARIANT A frame that scrolls an element into sight runs its whole Pass 0 and reaches the screen, since the
+            // walk to the element reads the watches and the boxes of that frame
+            if self.is_held && self.pass0.is_ok() && self.sqes.has_scroll_into_view() {
+                self.sqes.clear();
+                self.is_held = false;
+            }
+            if !self.is_hidden && !self.is_held {
                 // @PERF The conversion to device pixels runs here on the worker, as one pass after Pass 0 and out of its
                 // visitor. Inside the visitor Pass 0 of the 10,000 card dashboard went from 2.25 to 7.95 ns per element,
                 // and on the main thread the pass would add 17 % to each solve of a new frame
                 let scale_permille = self.context.scale_permille;
                 self.images.start_frame(self.context.timestamp_us);
-                (self.frame)
+                self.pass0 = (self.frame)
                     .capture_and_validate_pass0(&arena, viewport, &mut self.images, &mut self.sqes)
-                    .map(|()| self.frame.convert_to_scale(scale_permille))
-            };
+                    .map(|()| self.frame.convert_to_scale(scale_permille));
+            }
             self.pass0_us = calculate_elapsed_us(pass0_started);
         }
         self.cost_us = self.guest_us + self.pass0_us;
+    }
+
+    /// The bytes the frame copied between the guest and the Host, the bodies written into its heap, its requests and its
+    /// title, which a hidden frame pays for beside its instructions.
+    pub fn count_copied_bytes(&self) -> u64 {
+        self.written_bytes + self.sqes.count_bytes() + self.hidden_title.len() as u64
     }
 
     // Drain each `Completion` buffer immediately after copying to avoid holding duplicate copies across `render()`
@@ -3626,6 +3633,7 @@ impl RenderJob {
         for write in self.completion_writes.drain(..) {
             self.instance
                 .store_heap_bytes(write.recv_ptr, &write.body)?;
+            self.written_bytes += write.body.len() as u64;
         }
         Ok(())
     }

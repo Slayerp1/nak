@@ -20,7 +20,7 @@ use crate::data_dir::DataDir;
 use crate::frame_log::{FrameRecord, RESERVED_FRAMES};
 use crate::glyphs::HostFonts;
 use crate::gpu_primitive::GpuPrimitive;
-use crate::input_region::{HostEnvironment, WORKER_WRITEBACK, WritebackCap};
+use crate::input_region::HostEnvironment;
 use crate::layout::{
     ClipRect, FocusedField, FontMetrics, GroupStep, InvalidLink, LayoutSolveResult, LayoutSolver,
     OpenLayer, PressDismissals, SizeMetrics, TextPos, TextSelection, TipTrigger,
@@ -127,13 +127,8 @@ const TRACK_REPEAT_INTERVAL: Duration = Duration::from_millis(80);
 const SHELL_PRIMITIVES: usize = 16384;
 const RENDER_DEADLINE_MARGIN: Duration = Duration::from_millis(1);
 const INLINE_REPLACE_RATIO: f64 = 1.5;
-/// Maximum completion writeback bytes copied inline on the main thread before offloading the render job to a worker.
+/// Maximum completion writeback bytes an awaited job copies on the main thread before it goes to a worker.
 const MAX_INLINE_WRITEBACK_BYTES: usize = 1024 * 1024;
-/// Writeback cap for synchronous main-thread renders, deferring bodies above `MAX_INLINE_WRITEBACK_BYTES` to the next frame.
-const INLINE_WRITEBACK: WritebackCap = WritebackCap {
-    max_bytes: MAX_INLINE_WRITEBACK_BYTES,
-    hands_first: false,
-};
 const HIDDEN_BUDGET_INSTRUCTIONS: i64 = 50_000_000;
 const HIDDEN_BUDGET_REFILL_US: u64 = 60_000_000;
 const US_PER_SECOND: u64 = 1_000_000;
@@ -1782,7 +1777,7 @@ impl Shell {
             let environment = self.environment.clone();
             self.get_view_mut(index).start_guest_input(&environment);
         }
-        self.dispatch_view_job(index, context, true, WORKER_WRITEBACK)
+        self.dispatch_view_job(index, context, true)
     }
 
     fn send_pending_opening_frames(&mut self, window_w: u32, window_h: u32) {
@@ -1807,7 +1802,7 @@ impl Shell {
     // Keeps input.hover_ids as they are because wait_for_job_out ahead of a flush can clear the solve, and update_view sends the new hover before the frame draws
     fn render_view(&mut self, index: usize, view_rect: ClipRect, has_pointer: bool) {
         let context = self.build_frame_context(index, view_rect, has_pointer, 0);
-        if let Some(job) = self.dispatch_view_job(index, context, false, INLINE_WRITEBACK) {
+        if let Some(job) = self.dispatch_view_job(index, context, false) {
             let job = self.get_view_mut(index).run_inline_job(job);
             self.adopt_view_job(index, job);
         }
@@ -1818,20 +1813,12 @@ impl Shell {
         index: usize,
         context: FrameContext,
         is_opening: bool,
-        writeback: WritebackCap,
     ) -> Option<RenderJob> {
         let mut timings = FrameTimings::default();
         let view = &mut self.tabs[self.active].views[index];
         let metrics = &mut self.fonts.metrics;
         let settings = &self.settings;
-        let job = (view).dispatch_capped_render(
-            context,
-            is_opening,
-            writeback,
-            settings,
-            metrics,
-            &mut timings,
-        );
+        let job = view.dispatch_render(context, is_opening, settings, metrics, &mut timings);
         if job.is_none() && index == self.get_tab().active_view {
             self.devtools.record_guest_timings(&timings);
         }
@@ -1840,7 +1827,7 @@ impl Shell {
 
     // @PERF One awaited JIT job of a frame runs on the main thread while the deadline of the frame has not passed, so a lone pane pays no handoff to a worker, and an interpreter job stays on a worker where the deadline can cut its wait
     fn send_awaited_view_render(&mut self, index: usize, context: FrameContext) -> bool {
-        let Some(job) = self.dispatch_view_job(index, context, false, WORKER_WRITEBACK) else {
+        let Some(job) = self.dispatch_view_job(index, context, false) else {
             return false;
         };
         let view = self.get_view(index);
@@ -2005,10 +1992,15 @@ impl Shell {
     }
 
     // @INVARIANT A hidden frame charges the budget of the key of its guest, the first one after a hide too, so a guest that
-    // ignores `FRAME_INPUT_HIDDEN` slows its own wakes and never the frames of the window
+    // ignores `FRAME_INPUT_HIDDEN` slows its own wakes and does not slow the frames of the window. Four bytes it copied in
+    // or out cost one instruction, so a hidden upload of 16 MiB in one frame pays for its copy
     fn adopt_hidden_job(&mut self, tab_index: usize, index: usize, job: RenderJob) -> bool {
         let now_us = self.calculate_clock_us(Instant::now());
-        let spent = job.calculate_fuel().instructions;
+        let copied_cost = u32::try_from(job.count_copied_bytes() / 4).unwrap_or(u32::MAX);
+        let spent = job
+            .calculate_fuel()
+            .instructions
+            .saturating_add(copied_cost);
         let view = &mut self.tabs[tab_index].views[index];
         let has_new_title = view.adopt_hidden_render(job, now_us);
         view.request_fault_symbol(&self.net, &mut self.pins);

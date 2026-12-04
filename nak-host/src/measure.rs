@@ -9,9 +9,7 @@ use ash::vk;
 use crate::encoded_images::EncodedImages;
 use crate::glyphs::HostFonts;
 use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_IMAGE};
-use crate::input_region::{
-    InputQueue, WORKER_WRITEBACK, calculate_max_inserted, write_input_region,
-};
+use crate::input_region::{InputQueue, calculate_max_inserted, write_input_region};
 use crate::layout::tests::{HostFrame, TestArena, build_host_frame, scroll_root};
 use crate::layout::{CapturedFrame, ClipRect, LayoutSolver, SqeList};
 use crate::os::startup::StartupTimer;
@@ -246,7 +244,6 @@ fn send_text_in_splices(
             &[],
             ROOT_ROUTE,
             None,
-            WORKER_WRITEBACK,
             &mut Vec::new(),
             &mut queue,
             budget,

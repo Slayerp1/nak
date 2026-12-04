@@ -37,12 +37,13 @@ use crate::pipeline::{build_guests, filter_primitives, find_sticky_bar, read_gue
 use crate::renderer::{ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
 use crate::sandbox::test_support::{
     DATA_PICTURE, TEST_KEY, TITLE_ADDRESS, build_banded_frame_image, build_extended_frame_image,
-    build_field_steps_image, build_filled_field_image, build_focusing_frame_image,
-    build_holding_frame_image, build_hovering_frame_image, build_listed_image,
-    build_navigating_input_image, build_panic_image, build_redrawing_picture_frame_image,
-    build_request, build_requesting_frame_image, build_slow_timed_redraw_image,
-    build_static_frame_image, build_timed_redraw_image, build_waking_frame_image,
-    counted_loop_image, counted_output_loop_image, signed_image, test_header,
+    build_field_steps_image, build_filled_field_image, build_flagged_requesting_frame_image,
+    build_focusing_frame_image, build_holding_frame_image, build_hovering_frame_image,
+    build_listed_image, build_navigating_input_image, build_panic_image,
+    build_redrawing_picture_frame_image, build_request, build_requesting_frame_image,
+    build_slow_timed_redraw_image, build_static_frame_image, build_timed_redraw_image,
+    build_waking_frame_image, counted_loop_image, counted_output_loop_image, signed_image,
+    test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, rescale_device_px, to_logical_size};
@@ -74,12 +75,12 @@ use nak_abi::event::{
     WHEEL_UNIT_PIXEL,
 };
 use nak_abi::frame::{
-    FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
-    FRAME_OUTPUT_WANTS_CAPTURE,
+    FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE,
+    FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE,
 };
 use nak_abi::key;
-use nak_abi::queue::{OP_QUERY, Sqe};
-use nak_abi::wire::TRANSPORT_ERR_TIMEOUT;
+use nak_abi::queue::{OP_ACTION, OP_QUERY, OP_SCROLL_INTO_VIEW, Sqe};
+use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, TRANSPORT_ERR_TIMEOUT};
 use nak_ui::{
     CLOSABLE_TAB_MIN_WIDTH, INACTIVE_TAB_MIN_WIDTH, TAB_FONT_SIZE, Theme, calculate_tab_label_width,
 };
@@ -582,10 +583,10 @@ fn a_call_that_waits_in_the_fifo_of_a_view_ends_at_its_deadline_and_wakes_only_a
     fs::remove_dir_all(&directory).unwrap();
 }
 
-// Catches synchronous main-thread renders copying bodies past `INLINE_WRITEBACK` or failing to offload them next frame
+// Catches a frame run at once that leaves an answer past 1 MiB for a later frame, which keeps the answer from the page that
+// the release of a hold puts on screen
 #[test]
-#[cfg(target_arch = "x86_64")]
-fn a_frame_run_at_once_hands_no_body_past_its_cap_and_the_next_frame_takes_it_on_a_worker() {
+fn the_frame_that_releases_a_hold_hands_the_guest_an_answer_past_a_mib() {
     use crate::sandbox::test_support::set_heap_size;
     use nak_abi::nak_file::SectionLayout;
     use nak_abi::queue::OP_CANCEL;
@@ -593,9 +594,9 @@ fn a_frame_run_at_once_hands_no_body_past_its_cap_and_the_next_frame_takes_it_on
     let body_len = 2 * MAX_INLINE_WRITEBACK_BYTES;
     let mut image = build_requesting_frame_image(b"", |_, _| vec![build_request(OP_CANCEL, 99)]);
     set_heap_size(&mut image, 4 * body_len as u32);
-    let directory = env::temp_dir().join(format!("nak-inline-cap-{}", process::id()));
+    let directory = env::temp_dir().join(format!("nak-release-answer-{}", process::id()));
     fs::create_dir_all(&directory).unwrap();
-    let path = directory.join("inline.nak");
+    let path = directory.join("release.nak");
     fs::write(&path, &image).unwrap();
     let mut view = View::open_file(&path, ROOT_ROUTE).unwrap();
     let (client, sent) = build_recording_client();
@@ -616,15 +617,10 @@ fn a_frame_run_at_once_hands_no_body_past_its_cap_and_the_next_frame_takes_it_on
         ..CallResult::default()
     };
     assert!(shell.get_view_mut(0).finish_call(ticket, answer));
-    let view_rect = shell.calculate_view_rects()[0];
-    shell.render_view(0, view_rect, false);
-    assert_eq!(shell.get_view(0).read_guest_frame_context().cqe_count, 0);
-    assert!(shell.get_view(0).has_unsent_completions());
-    assert_eq!(shell.workers.count_workers(), 0);
-    shell.get_view_mut(0).input.pending_click = Some(0);
-    FrameBuffers::new().draw(&mut shell);
+    shell.get_view_mut(0).hold_until_released();
+    assert!(shell.release_view_hold(0));
+    assert_eq!(shell.get_view(0).read_guest_frame_context().cqe_count, 1);
     assert!(!shell.get_view(0).has_unsent_completions());
-    assert_eq!(shell.workers.count_workers(), 1);
     fs::remove_dir_all(&directory).unwrap();
 }
 
@@ -12183,7 +12179,7 @@ fn a_key_that_waits_for_the_answer_of_a_hold_acts_on_the_solved_new_frame() {
     shell.get_view_mut(0).replace_guest_instance(&answered);
     let view_rect = shell.calculate_view_rects()[0];
     let context = shell.build_frame_context(0, view_rect, false, 0);
-    let job = shell.dispatch_view_job(0, context, false, WORKER_WRITEBACK);
+    let job = shell.dispatch_view_job(0, context, false);
     shell
         .workers
         .send_job(job.expect("a guest View hands out a job"));
@@ -12206,6 +12202,149 @@ fn a_held_adoption_leaves_the_render_deadline_as_it_was() {
     shell.render_view(0, view_rect, false);
     assert!(shell.get_view(0).find_hold_until_us().is_some());
     assert!(!shell.has_adopted_job);
+}
+
+// Catches a hide and a show before a hidden frame that arm the hold again, so the next press starts a second hold and the
+// frame from before the first one stays on screen past its end
+#[test]
+fn a_hide_and_a_show_before_a_hidden_frame_keep_the_hold_that_runs() {
+    let files = GuestFiles::write("held_hide", 1);
+    let mut shell = open_holding_shell(&files);
+    let until_us = shell.get_view(0).find_hold_until_us().unwrap();
+    shell.is_window_hidden = true;
+    shell.sync_visibility();
+    assert_eq!(shell.get_view(0).find_hold_until_us(), None);
+    shell.is_window_hidden = false;
+    shell.sync_visibility();
+    shell.get_view_mut(0).input.pending_click = Some(HELD_FIELD);
+    FrameBuffers::new().draw(&mut shell);
+    wait_for_arrivals(&mut shell);
+    assert_eq!(shell.get_view(0).find_hold_until_us(), Some(until_us));
+    assert_eq!(shell.get_view(0).get_title(), "Shown");
+}
+
+// Catches a held frame that asks to scroll an element into sight and skips Pass 0, so the walk reads the watches and boxes
+// of an older frame, and a frame whose requests reach the network twice
+#[test]
+fn a_frame_that_scrolls_an_element_into_sight_reaches_the_screen_with_its_requests_once() {
+    const ROW: u64 = 77;
+    let sqes = |path, heap| {
+        vec![
+            Sqe {
+                path_ptr: path,
+                path_len: 2,
+                recv_ptr: heap,
+                ..build_request(OP_QUERY, 1)
+            },
+            Sqe {
+                user_data: ROW,
+                op: OP_SCROLL_INTO_VIEW,
+                ..Sqe::default()
+            },
+        ]
+    };
+    let shown = build_flagged_requesting_frame_image(b"/q", 0, sqes);
+    let held = build_flagged_requesting_frame_image(b"/q", FRAME_OUTPUT_HOLD, sqes);
+    let directory = env::temp_dir().join(format!("nak-held-scroll-{}", process::id()));
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("scroll.nak");
+    fs::write(&path, &shown).unwrap();
+    let mut view = View::open_file(&path, ROOT_ROUTE).unwrap();
+    let (client, sent) = build_recording_client();
+    view.attach_test_origin(client);
+    let mut shell = Shell::new(view);
+    shell.render_opening_frame(1280, 800);
+    let ticket = sent.collect().calls[0].0;
+    assert!(
+        shell
+            .get_view_mut(0)
+            .finish_call(ticket, CallResult::default())
+    );
+    shell.get_view_mut(0).replace_guest_instance(&held);
+    shell.get_view_mut(0).input.scrolls.clear_target();
+    let view_rect = shell.calculate_view_rects()[0];
+    let context = shell.build_frame_context(0, view_rect, false, ROW);
+    let job = shell.dispatch_view_job(0, context, false).unwrap();
+    let job = shell.get_view_mut(0).run_inline_job(job);
+    shell.adopt_view_job(0, job);
+    let view = shell.get_view(0);
+    assert!(view.is_running());
+    assert_eq!(view.find_hold_until_us(), None);
+    let scroll = view.scroll_target();
+    assert!(
+        matches!(scroll, Some(ScrollTarget::Element { id: ROW, .. })),
+        "{scroll:?}"
+    );
+    assert_eq!(sent.collect().calls.len(), 1);
+    assert_eq!(view.get_guest().unwrap().requests().rows().len(), 2);
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+// Catches a hidden frame that copies 16 MiB out of the guest and pays only for its instructions, so a background tab moves
+// a gigabyte a minute on the budget of a few frames
+#[test]
+fn a_hidden_frame_pays_for_the_bytes_it_copies() {
+    use crate::sandbox::test_support::set_heap_size;
+
+    const SEND_LEN: u32 = MAX_SQE_SEND_BYTES_PER_FRAME - 2;
+    let mut image = build_requesting_frame_image(b"/a", |path, heap| {
+        vec![Sqe {
+            path_ptr: path,
+            path_len: 2,
+            send_ptr: heap,
+            send_len: SEND_LEN,
+            recv_ptr: 0,
+            recv_len: 0,
+            ..build_request(OP_ACTION, 1)
+        }]
+    });
+    set_heap_size(&mut image, 2 * SEND_LEN);
+    let files = GuestFiles::write("hidden_copy", 1);
+    fs::write(&files.paths[0], &image).unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
+    shell.render_opening_frame(1280, 800);
+    assert!(shell.get_view(0).is_running());
+    let pubkey = shell.get_view(0).get_pubkey().unwrap();
+    shell.apply_shell_action(NEW_TAB, 1280, 800);
+    shell.advance_deadlines(Instant::now());
+    wait_for_arrivals(&mut shell);
+    let left = shell.hidden_budgets[&pubkey].instructions;
+    assert!(
+        left <= HIDDEN_BUDGET_INSTRUCTIONS - i64::from(SEND_LEN / 4),
+        "{left}"
+    );
+}
+
+// Catches a frame of a timer or an answer that starts a hold while the person did nothing, a key the input region took
+// that does not let its frame and the next one hold, and a window of frames that outlives the frame after the input
+#[test]
+fn only_a_frame_with_an_input_of_the_person_and_the_frame_after_it_start_a_hold() {
+    let files = GuestFiles::write("hold_trigger", 1);
+    let frame = build_held_field_frame();
+    fs::write(&files.paths[0], build_static_frame_image(&frame, "Shown")).unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
+    shell.render_opening_frame(1280, 800);
+    let shown = build_static_frame_image(&frame, "Shown");
+    let held = build_holding_frame_image(&frame, "Held", 0, 0);
+    let render = |shell: &mut Shell, image: &[u8]| {
+        shell.get_view_mut(0).replace_guest_instance(image);
+        let view_rect = shell.calculate_view_rects()[0];
+        shell.render_view(0, view_rect, false);
+        shell.get_view(0).find_hold_until_us().is_some()
+    };
+    assert!(!render(&mut shell, &held));
+    assert_eq!(shell.get_view(0).get_title(), "Held");
+    for frames_after_key in [1, 2] {
+        assert!(!render(&mut shell, &shown));
+        let queue = &mut shell.get_view_mut(0).input.queue;
+        assert!(queue.press_key(0x04, 'a'.into(), false, 0));
+        assert!(!render(&mut shell, &shown));
+        for _ in 1..frames_after_key {
+            assert!(!render(&mut shell, &shown));
+        }
+        assert_eq!(render(&mut shell, &held), frames_after_key == 1);
+        shell.get_view_mut(0).expire_hold();
+    }
 }
 
 /// A shell whose loads go to an idle client, so a command that leaves comes back on the returned channel as an error.
@@ -12476,6 +12615,7 @@ fn open_holding_shell(files: &GuestFiles) -> Shell {
     shell.render_opening_frame(1280, 800);
     let held = build_holding_frame_image(&frame, "Held", 0, HELD_FIELD);
     shell.get_view_mut(0).replace_guest_instance(&held);
+    shell.get_view_mut(0).input.pending_click = Some(HELD_FIELD);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     buffers.draw(&mut shell);

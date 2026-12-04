@@ -67,10 +67,12 @@ pub const FRAME_OUTPUT_HOVER_WAKE: u32 = 1 << 3;
 /// Set in `FrameContext::output_flags` while a frame awaits an origin response (set automatically by `Query::fetch` in
 /// `nak-sdk`). The Host keeps the previous frame on screen and runs `render()` again when a response arrives, when key
 /// or IME text input reaches the View, or once `clamp(rtt + 40 ms, 100 ms, MAX_HOLD_US)` elapses from the first held
-/// frame. Holding is bypassed on the opening frame, while the View is hidden, when `FRAME_INPUT_TEXT_EDITED`,
-/// `FRAME_INPUT_TEXT_SUBMITTED`, or `FRAME_INPUT_SHOWN` is set, or when the viewport leaves the on-screen frame's valid
-/// ranges. After a hold expires (or is bypassed on a frame that sets this flag), subsequent frames reach the screen
-/// immediately until an on-screen frame omits it.
+/// frame. A hold starts on a frame with a click, a key, a pointer button or `FRAME_INPUT_ROUTE_CHANGED`, on the frame
+/// right after it, and on the frame after a `navigate` of the guest that is not a replace. Holding is bypassed on the
+/// opening frame, while the View is hidden, when `FRAME_INPUT_TEXT_EDITED`, `FRAME_INPUT_TEXT_SUBMITTED`, or
+/// `FRAME_INPUT_SHOWN` is set, when the frame scrolls an element into view, or when the viewport leaves the on-screen
+/// frame's valid ranges. After a hold expires (or is bypassed on a frame that sets this flag), subsequent frames reach
+/// the screen immediately until an on-screen frame omits it.
 pub const FRAME_OUTPUT_HOLD: u32 = 1 << 4;
 /// Maximum duration a View holds its previous frame on screen for `FRAME_OUTPUT_HOLD`, in microseconds (250 ms).
 pub const MAX_HOLD_US: u64 = 250_000;

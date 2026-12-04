@@ -10,7 +10,8 @@ use nak_abi::ABI_VERSION;
 use nak_abi::event::{
     DismissedEvent, EVENT_DISMISSED, EVENT_ENVIRONMENT, EVENT_KEY_DOWN, EVENT_KEY_UP,
     EVENT_POINTER, EVENT_TEXT_COMMITTED, EVENT_WHEEL, EnvironmentEvent, InputEvent, KeyEvent,
-    POINTER_ACTION_MOVE, PointerEvent, TextCommittedEvent, WheelEvent,
+    POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP, PointerEvent, TextCommittedEvent,
+    WheelEvent,
 };
 use nak_abi::frame::{FrameContext, HOST_INPUT_ALIGN, TextSplice, WatchEntry};
 use nak_abi::queue::Cqe;
@@ -22,13 +23,7 @@ const EVENT_BYTES: u32 = size_of::<InputEvent>() as u32;
 const SPLICE_BYTES: u32 = size_of::<TextSplice>() as u32;
 const WATCH_ENTRY_BYTES: u32 = size_of::<WatchEntry>() as u32;
 const MIN_EVENT_ROOM: u32 = 1024;
-/// Maximum response body bytes written to the guest heap per frame on a worker after the first completion.
-pub const MAX_WRITEBACK_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
-/// Worker-thread writeback cap, which always delivers at least one completion regardless of body size.
-pub const WORKER_WRITEBACK: WritebackCap = WritebackCap {
-    max_bytes: MAX_WRITEBACK_BYTES_PER_FRAME,
-    hands_first: true,
-};
+const MAX_WRITEBACK_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
 
 /// A queued `Cqe` paired with any response body to copy to `recv_ptr` when delivered to the guest.
 #[rustfmt::skip]
@@ -42,14 +37,6 @@ pub struct Completion {
     pub from_stream   : bool,
     /// The stream of a result that a read hands out, also on its last result whose `cqe.handle` is `0`, else `0`.
     pub stream_handle : u32,
-}
-
-/// Per-frame limit on completion response bytes copied into the guest heap.
-#[derive(Copy, Clone, Debug)]
-pub struct WritebackCap {
-    pub max_bytes: usize,
-    /// Delivers the first completion even when its body exceeds `max_bytes` (enabled on workers, disabled inline).
-    pub hands_first: bool,
 }
 
 /// The locale, the time zone and the display preferences of the user, which the first frame of every guest receives.
@@ -256,8 +243,9 @@ pub fn calculate_max_inserted(budget: u32, watch_count: usize, route_len: usize)
 /// Writes one frame's input region into `out` and populates `context`. Packs `splice`, `watches`, and `route`, then
 /// drains the oldest `completions` into at most half of the remaining budget, followed by as many queued events (with
 /// their text payloads) as fit `budget`, plus the View's held scancodes. Drained completions with non-empty bodies move
-/// into `writes` up to `writeback`. Unsent completions and events stay queued in order for the next frame, and oversized
-/// committed text splits on a UTF-8 character boundary.
+/// into `writes`, the first one whatever its size and the rest up to `MAX_WRITEBACK_BYTES_PER_FRAME`. Unsent completions
+/// and events stay queued in order for the next frame, and oversized committed text splits on a UTF-8 character boundary.
+/// Returns whether the region carries a key or a press or release of a pointer button.
 // @INVARIANT `splice`, `watches` and `route` fit `budget`, and every block starts 8-byte aligned, so the region ends at the
 // end of the Frame Arena. `calculate_max_inserted` leaves `MIN_EVENT_ROOM` after them, so 16 completions fit every frame
 pub fn write_input_region(
@@ -265,14 +253,13 @@ pub fn write_input_region(
     watches: &[WatchEntry],
     route: &str,
     net: Option<&mut GuestNet>,
-    writeback: WritebackCap,
     writes: &mut Vec<Completion>,
     queue: &mut InputQueue,
     budget: u32,
     arena_end: u32,
     context: &mut FrameContext,
     out: &mut Vec<u8>,
-) {
+) -> bool {
     out.clear();
     debug_assert!(route.len() <= MAX_ROUTE_LEN, "the route fits its budget");
     let splice_bytes = splice.map_or(0, |input| calculate_splice_bytes(input.inserted.len()));
@@ -285,11 +272,7 @@ pub fn write_input_region(
     );
     let cqe_room = budget.saturating_sub(fixed_bytes) / 2;
     let cqe_count = net.as_deref().map_or(0, |net| {
-        count_drained_completions(
-            net.completions(),
-            (cqe_room / CQE_BYTES) as usize,
-            writeback,
-        )
+        count_drained_completions(net.completions(), (cqe_room / CQE_BYTES) as usize)
     });
     let head_bytes = fixed_bytes + CQE_BYTES * cqe_count;
     let mut events = Vec::new();
@@ -382,26 +365,31 @@ pub fn write_input_region(
     context.events_offset = if events.is_empty() { 0 } else { events_offset };
     context.events_count = events.len() as u32;
     context.scancodes_down = queue.scancodes_down;
+    events.iter().any(|queued| is_key_or_button(&queued.event))
 }
 
-// Deliver the first completion unconditionally when `hands_first` is set so a single 16 MB response is not stranded on
-// a worker, then cap total writeback bytes for the frame at `writeback.max_bytes`
-fn count_drained_completions(
-    completions: &VecDeque<Completion>,
-    max_count: usize,
-    writeback: WritebackCap,
-) -> u32 {
+// The first completion goes whatever its size, so a single 16 MiB answer reaches the guest in one frame
+fn count_drained_completions(completions: &VecDeque<Completion>, max_count: usize) -> u32 {
     let mut written = 0;
     let mut count = 0;
     for completion in completions.iter().take(max_count) {
         written += completion.body.len();
-        let may_pass = count == 0 && writeback.hands_first;
-        if !may_pass && written > writeback.max_bytes {
+        if count > 0 && written > MAX_WRITEBACK_BYTES_PER_FRAME {
             break;
         }
         count += 1;
     }
     count as u32
+}
+
+fn is_key_or_button(event: &InputEvent) -> bool {
+    match event.kind {
+        EVENT_KEY_DOWN | EVENT_KEY_UP => true,
+        EVENT_POINTER => event.pointer().is_some_and(|pointer| {
+            matches!(pointer.action, POINTER_ACTION_DOWN | POINTER_ACTION_UP)
+        }),
+        _ => false,
+    }
 }
 
 struct QueuedEvent {
@@ -554,7 +542,6 @@ mod tests {
                 &[],
                 "",
                 Some(net),
-                WORKER_WRITEBACK,
                 &mut writes,
                 &mut InputQueue::default(),
                 BUDGET,
@@ -569,46 +556,6 @@ mod tests {
         assert_eq!(write(&mut net), (2, vec![1, 3]));
         assert_eq!(write(&mut net), (3, vec![1, 1]));
         assert!(net.completions().is_empty());
-    }
-
-    // Catches an inline main-thread frame draining a body past its cap and stalling the window during heap writeback
-    #[test]
-    fn a_frame_on_the_main_thread_hands_no_body_past_its_cap_and_leaves_it_for_a_worker() {
-        const MB: usize = 1024 * 1024;
-        let inline = WritebackCap {
-            max_bytes: MB,
-            hands_first: false,
-        };
-        let mut net = GuestNet::new(None);
-        net.completions_mut().push_back(Completion {
-            cqe: Cqe::default(),
-            recv_ptr: 0,
-            request_id: 0,
-            from_stream: false,
-            stream_handle: 0,
-            body: vec![1; 2 * MB],
-        });
-        let mut context = FrameContext::default();
-        let mut write = |writeback: WritebackCap, net: &mut GuestNet| {
-            let mut writes = Vec::new();
-            write_input_region(
-                None,
-                &[],
-                "",
-                Some(net),
-                writeback,
-                &mut writes,
-                &mut InputQueue::default(),
-                BUDGET,
-                ARENA_END,
-                &mut context,
-                &mut Vec::new(),
-            );
-            (context.cqe_count, writes.len())
-        };
-        assert_eq!(write(inline, &mut net), (0, 0));
-        assert_eq!(net.completions().len(), 1);
-        assert_eq!(write(WORKER_WRITEBACK, &mut net), (1, 1));
     }
 
     // Catches completions that take the room of the events, a block that leaves out completions with room to spare, a block
@@ -645,7 +592,6 @@ mod tests {
                 &[],
                 route,
                 Some(net),
-                WORKER_WRITEBACK,
                 &mut Vec::new(),
                 queue,
                 ROOM_BUDGET,
@@ -719,7 +665,6 @@ mod tests {
             &watches,
             "/a?bc",
             None,
-            WORKER_WRITEBACK,
             &mut Vec::new(),
             &mut queue,
             budget,
@@ -754,7 +699,6 @@ mod tests {
             &[],
             "",
             None,
-            WORKER_WRITEBACK,
             &mut Vec::new(),
             &mut queue,
             BUDGET,
@@ -788,7 +732,6 @@ mod tests {
             &[],
             "",
             None,
-            WORKER_WRITEBACK,
             &mut Vec::new(),
             &mut queue,
             BUDGET,
@@ -804,7 +747,6 @@ mod tests {
             &[],
             "",
             None,
-            WORKER_WRITEBACK,
             &mut Vec::new(),
             &mut queue,
             BUDGET,
@@ -843,7 +785,6 @@ mod tests {
             &watches,
             &route,
             None,
-            WORKER_WRITEBACK,
             &mut Vec::new(),
             &mut queue,
             budget,

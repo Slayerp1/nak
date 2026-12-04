@@ -4424,6 +4424,11 @@ fn run_holding_context(
     is_opening: bool,
     sqes: Option<SqeList>,
 ) -> u64 {
+    // A press on the page lets the frame start a hold
+    let context = FrameContext {
+        clicked_id: nak_ui::id("press"),
+        ..context
+    };
     let job = view
         .dispatch_render(
             context,
@@ -5173,7 +5178,7 @@ fn a_frame_with_a_text_edit_a_submit_an_opening_frame_or_a_hidden_view_reaches_t
                 run_holding_frame(&mut view, HOLD_AT_US, false, None);
                 assert!(view.find_hold_until_us().is_some());
                 view.set_hidden(true);
-                assert_eq!(view.get_guest().unwrap().hold, FrameHold::Armed);
+                assert_eq!(view.find_hold_until_us(), None);
             }
             "shown" => {
                 view.set_hidden(true);

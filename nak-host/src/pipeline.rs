@@ -21,7 +21,7 @@ use crate::glyphs::{GLYPH_PAGES_BYTES, HostFonts};
 use crate::gpu_primitive::{
     GpuPrimitive, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, PRIM_KIND_SHADOW,
 };
-use crate::input_region::{InputQueue, WORKER_WRITEBACK, write_input_region};
+use crate::input_region::{InputQueue, write_input_region};
 use crate::layout::tests::{
     DeterministicAtlas, PRIMITIVE_CAPACITY, TestArena, build_column_root, build_encoded_picture,
     build_image_record, find_element, scroll_root,
@@ -3018,7 +3018,6 @@ fn dashboard_at_its_card_limit_writes_every_card_inside_the_frame_arena() {
         &[],
         "/",
         None,
-        WORKER_WRITEBACK,
         &mut Vec::new(),
         &mut InputQueue::default(),
         instance.calculate_input_budget(),

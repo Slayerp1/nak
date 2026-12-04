@@ -489,11 +489,21 @@ pub(crate) fn build_requesting_frame_image(
     paths: &[u8],
     sqes: impl Fn(u32, u32) -> Vec<Sqe>,
 ) -> Vec<u8> {
+    build_flagged_requesting_frame_image(paths, 0, sqes)
+}
+
+/// The guest of `build_requesting_frame_image` that also writes `output_flags` in every frame.
+pub(crate) fn build_flagged_requesting_frame_image(
+    paths: &[u8],
+    output_flags: u32,
+    sqes: impl Fn(u32, u32) -> Vec<Sqe>,
+) -> Vec<u8> {
     let table_start = paths.len().next_multiple_of(align_of::<Sqe>());
     let count = sqes(0, 0).len();
     let parent = (FRAME_ELEMENTS_OFFSET as usize + offset_of!(UiElement, parent_idx)) as i32;
     let assemble = |table_at: u32| {
         let [upper, lower] = li(T2, table_at);
+        let [flags_upper, flags_lower] = li(T2, output_flags);
         [
             i(ADDI, T2, ZERO, -1),
             s(SW, A0, T2, parent),
@@ -504,6 +514,9 @@ pub(crate) fn build_requesting_frame_image(
             s(SW, A0, T2, offset_of!(FrameContext, sqe_offset) as i32),
             i(ADDI, T2, ZERO, count as i32),
             s(SH, A0, T2, offset_of!(FrameContext, sqe_count) as i32),
+            flags_upper,
+            flags_lower,
+            s(SW, A0, T2, offset_of!(FrameContext, output_flags) as i32),
             ret(),
         ]
     };

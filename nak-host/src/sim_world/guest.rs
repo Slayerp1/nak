@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use crate::console::ConsoleLog;
-use crate::input_region::{Completion, InputQueue, WORKER_WRITEBACK, write_input_region};
+use crate::input_region::{Completion, InputQueue, write_input_region};
 use crate::layout::{CacheAlignedElement, SqeList, capture_sqes};
 use crate::net::CallResult;
 use crate::sandbox::GuestArena;
@@ -96,7 +96,6 @@ impl SdkGuest {
             &[],
             "",
             Some(&mut self.net),
-            WORKER_WRITEBACK,
             &mut self.writes,
             &mut self.queue,
             budget,

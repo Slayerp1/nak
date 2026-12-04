@@ -1,23 +1,49 @@
+use bytes::Bytes;
+
 use nak_abi::nak_file::MAX_IMAGE_SIZE;
+use nak_abi::queue::SQE_DROP_ERROR_BODY;
 use nak_abi::wire::MAX_CATALOG_SIZE;
 
 use super::*;
 
 const MAX_PIECE_LEN: u8 = 97;
+const MAX_FUZZ_RECV_LEN: u32 = 4096;
 
 pub(crate) fn play_job(data: &[u8]) {
     let [mode, chunk_seed, reply @ ..] = data else {
         return;
     };
     let is_early = mode & 2 != 0;
-    let kind = if mode & 1 == 0 {
-        JobKind::Load
-    } else {
-        JobKind::Symbols {
+    let recv_len = u32::from(*chunk_seed) * MAX_FUZZ_RECV_LEN / u32::from(u8::MAX);
+    let kind = match mode & 0b1001 {
+        0 => JobKind::Load,
+        1 => JobKind::Symbols {
             slug: "hello".to_owned(),
-        }
+        },
+        _ => JobKind::Call(Box::new(CallRequest {
+            wire_op: if mode & 1 == 0 {
+                WIRE_OP_QUERY
+            } else {
+                WIRE_OP_ACTION
+            },
+            flags: if mode & 16 == 0 {
+                0
+            } else {
+                SQE_DROP_ERROR_BODY
+            },
+            instance: 1,
+            slug: "hello".to_owned(),
+            path: "/items".to_owned(),
+            meta: Vec::new(),
+            body: Bytes::new(),
+            content_type: 0,
+            recv_len,
+            timeout: LOAD_TIMEOUT,
+            deadline: Instant::now() + LOAD_TIMEOUT,
+        })),
     };
     let is_load = matches!(kind, JobKind::Load);
+    let is_call = matches!(kind, JobKind::Call(_));
     let route = if mode & 4 == 0 { "/hello" } else { ROOT_PATH };
     let now = Instant::now();
     let mut job = Job::new(1, kind, route, now);
@@ -31,6 +57,10 @@ pub(crate) fn play_job(data: &[u8]) {
             JobProgress::Waiting => {}
             JobProgress::Resend => {
                 assert!(is_early);
+                return;
+            }
+            JobProgress::Busy => {
+                assert!(is_call);
                 return;
             }
             JobProgress::Done(Reply::Image { body, slug }) => {
@@ -52,12 +82,26 @@ pub(crate) fn play_job(data: &[u8]) {
                 }
                 return;
             }
+            JobProgress::Done(Reply::Call { result, .. }) => {
+                check_call_result(&result, recv_len, fed);
+                return;
+            }
             JobProgress::Failed(_) => return,
         }
     }
     match job.end() {
-        JobProgress::Failed(LoadError::Truncated) => assert!(is_load),
+        JobProgress::Failed(LoadError::Truncated) => assert!(is_load || is_call),
         JobProgress::Done(Reply::Symbols(None)) => assert!(!is_load),
+        JobProgress::Done(Reply::Call { result, .. }) => check_call_result(&result, recv_len, fed),
         _ => panic!("a reply cut short ends as truncated"),
+    }
+}
+
+// Response bodies stay within `recv_len`, and transport errors do not carry body bytes
+fn check_call_result(result: &CallResult, recv_len: u32, fed: usize) {
+    assert!(result.body.len() <= recv_len as usize);
+    assert!(RESPONSE_SIZE + result.body.len() <= fed);
+    if result.outcome == CQE_OUTCOME_TRANSPORT_ERROR {
+        assert!(result.body.is_empty());
     }
 }

@@ -6,7 +6,9 @@ use std::fmt;
 use std::sync::mpsc::{self, SendError, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use mio::Waker;
 use winit::event_loop::EventLoopProxy;
 
@@ -14,6 +16,11 @@ use crate::pins::{HostPin, PinStoreError};
 use crate::sandbox::NakVerifyError;
 use job::JobKind;
 use nak_abi::nak_file::MAX_IMAGE_SIZE;
+use nak_abi::queue::CQE_OUTCOME_TRANSPORT_ERROR;
+use nak_abi::wire::{
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_NOT_FOUND,
+    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
+};
 use net_loop::{Command, NetLoop};
 
 pub use address::{
@@ -42,12 +49,64 @@ pub struct LoadTimings {
     pub total_us: f64,
 }
 
+#[rustfmt::skip]
 #[derive(Clone, Debug)]
 pub struct RemoteLoad {
-    pub slug: String,
-    pub tx_bytes: usize,
-    pub rx_bytes: usize,
-    pub timings: LoadTimings,
+    pub slug     : String,
+    pub tx_bytes : usize,
+    pub rx_bytes : usize,
+    pub timings  : LoadTimings,
+    /// Connection round-trip time in microseconds, or `0` when unknown.
+    pub rtt_us   : u64,
+}
+
+/// Validated unary `QUERY` or `ACTION` request with Host-owned payload slices and `Sqe` limits.
+#[rustfmt::skip]
+#[derive(Clone, Debug)]
+pub struct CallRequest {
+    pub wire_op      : u8,
+    /// Validated `SQE_*` bitmask.
+    pub flags        : u16,
+    /// Monotonic guest instance id matched by `NetClient::drop_instance`.
+    pub instance     : u64,
+    pub slug         : String,
+    /// Request path and query with any `#fragment` stripped.
+    pub path         : String,
+    pub meta         : Vec<u8>,
+    pub body         : Bytes,
+    pub content_type : u16,
+    pub recv_len     : u32,
+    /// Request timeout from `Sqe::timeout_ms`, which enables connection keep-alive pings above 30 s.
+    pub timeout      : Duration,
+    /// Submission deadline, including time spent waiting in the per-View byte-budget FIFO.
+    pub deadline     : Instant,
+}
+
+/// Network outcome, `Cqe` metadata, and response payload for a completed `CallRequest`.
+#[rustfmt::skip]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallResult {
+    /// Completion outcome (`CQE_OUTCOME_*`).
+    pub outcome       : u8,
+    pub code          : u32,
+    pub content_type  : u16,
+    pub body_len_hint : u32,
+    /// Bitmask of `CQE_*` flags computed on the network thread.
+    pub flags         : u16,
+    pub body          : Vec<u8>,
+    /// Connection round-trip time in microseconds, or `0` without a connection.
+    pub rtt_us        : u64,
+}
+
+impl CallResult {
+    pub fn fail(code: u32) -> Self {
+        Self {
+            outcome: CQE_OUTCOME_TRANSPORT_ERROR,
+            code,
+            body_len_hint: u32::MAX,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -107,6 +166,8 @@ pub enum LoadError {
     Io(String),
     TimedOut,
     Truncated,
+    /// The server remained busy after exhausting retry attempts or the origin retry budget.
+    Busy,
     NotFound,
     Protocol(String),
     Tls(String),
@@ -133,6 +194,29 @@ impl LoadError {
             Self::PinStore(_) | Self::PinMismatch { .. } | Self::Rollback { .. }
         )
     }
+
+    /// Maps this failure to the `TRANSPORT_ERR_*` code reported in `Cqe::code`.
+    pub fn to_transport_code(&self) -> u32 {
+        match self {
+            Self::TimedOut => TRANSPORT_ERR_TIMEOUT,
+            Self::Io(_) | Self::Truncated => TRANSPORT_ERR_RESET_OR_TRUNCATED,
+            Self::Busy => TRANSPORT_ERR_BUSY,
+            Self::NotFound => TRANSPORT_ERR_NOT_FOUND,
+            Self::Protocol(_) => TRANSPORT_ERR_PROTOCOL_ERROR,
+            Self::File(_)
+            | Self::TooLarge(_)
+            | Self::Resolve(_)
+            | Self::Connect(_)
+            | Self::Tls(_)
+            | Self::KeyMismatch
+            | Self::PublisherMismatch
+            | Self::Verify(_)
+            | Self::Sandbox(_)
+            | Self::PinStore(_)
+            | Self::PinMismatch { .. }
+            | Self::Rollback { .. } => TRANSPORT_ERR_CONNECT_FAILED,
+        }
+    }
 }
 
 impl fmt::Display for LoadError {
@@ -150,6 +234,7 @@ impl fmt::Display for LoadError {
             Self::Truncated => {
                 f.write_str("server closed the stream before sending the full app image")
             }
+            Self::Busy => f.write_str("server is too busy to handle the request"),
             Self::NotFound => f.write_str("app was not found at this path"),
             Self::Protocol(error) => write!(f, "nak/1 protocol error: {error}"),
             Self::Tls(alert) => write!(f, "TLS handshake failed ({alert})"),
@@ -197,6 +282,7 @@ pub struct LoadResult {
 pub enum LoadPayload {
     Load(Result<Fetched, LoadError>),
     Symbol(Option<Vec<u8>>),
+    Call(CallResult),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -222,11 +308,13 @@ impl Transports {
     };
 }
 
+/// Shared handle to the background network thread, which stops when the last clone drops.
+#[derive(Clone)]
 pub struct NetClient {
     results: Sender<LoadResult>,
     wake: WakeProxy,
     transports: Transports,
-    worker: OnceLock<Option<Worker>>,
+    worker: Arc<OnceLock<Option<Worker>>>,
 }
 
 impl NetClient {
@@ -235,7 +323,7 @@ impl NetClient {
             results,
             wake,
             transports: Transports::BOTH,
-            worker: OnceLock::new(),
+            worker: Arc::new(OnceLock::new()),
         }
     }
 
@@ -265,10 +353,35 @@ impl NetClient {
         });
     }
 
-    /// Cancels an in-flight load silently without spawning the network thread if it has not started yet.
+    pub fn call(
+        &self,
+        remote: &RemoteAddress,
+        pin: Option<HostPin>,
+        request: CallRequest,
+        ticket: u64,
+    ) {
+        self.send(Command::Call {
+            ticket,
+            remote: remote.clone(),
+            pin,
+            request: Box::new(request),
+        });
+    }
+
+    /// Cancels an in-flight load or call without spawning the network thread if it has not started.
     pub fn cancel(&self, ticket: u64) {
+        self.send_if_running(Command::Cancel { ticket });
+    }
+
+    /// Cancels in-flight calls for `instance` without emitting results. Any `ACTION` whose full request already left stays
+    /// open briefly until its response header arrives so the server handler is not aborted.
+    pub fn drop_instance(&self, instance: u64) {
+        self.send_if_running(Command::DropInstance { instance });
+    }
+
+    fn send_if_running(&self, command: Command) {
         if let Some(Some(worker)) = self.worker.get()
-            && worker.commands.send(Command::Cancel { ticket }).is_ok()
+            && worker.commands.send(command).is_ok()
         {
             let _ = worker.waker.wake();
         }
@@ -292,14 +405,20 @@ impl NetClient {
             },
             None => command,
         };
-        if let Command::Load { ticket, kind, .. } = refused {
-            let error = LoadError::Io("network thread is unavailable".to_owned());
-            notify(
-                &self.results,
-                &self.wake,
-                build_failure(ticket, &kind, &error),
-            );
-        }
+        let failure = match refused {
+            Command::Load { ticket, kind, .. } => {
+                let error = LoadError::Io("network thread is unavailable".to_owned());
+                build_failure(ticket, &kind, &error)
+            }
+            Command::Call {
+                ticket, request, ..
+            } => {
+                let error = LoadError::Connect("network thread is unavailable".to_owned());
+                build_failure(ticket, &JobKind::Call(request), &error)
+            }
+            _ => return,
+        };
+        notify(&self.results, &self.wake, failure);
     }
 
     #[cfg(test)]
@@ -312,7 +431,7 @@ impl NetClient {
             results,
             wake,
             transports,
-            worker: OnceLock::new(),
+            worker: Arc::new(OnceLock::new()),
         }
     }
 
@@ -326,14 +445,6 @@ impl NetClient {
     #[cfg(test)]
     pub fn close_connections(&self) {
         self.send(Command::CloseConnections);
-    }
-}
-
-impl Drop for NetClient {
-    fn drop(&mut self) {
-        if let Some(Some(mut worker)) = self.worker.take() {
-            worker.stop();
-        }
     }
 }
 
@@ -374,6 +485,12 @@ impl Worker {
     }
 }
 
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 fn notify(results: &Sender<LoadResult>, wake: &WakeProxy, result: LoadResult) {
     let _ = results.send(result);
     if let Some(proxy) = &*wake.lock().unwrap_or_else(PoisonError::into_inner) {
@@ -385,6 +502,7 @@ fn build_failure(ticket: u64, kind: &JobKind, error: &LoadError) -> LoadResult {
     let payload = match kind {
         JobKind::Load => LoadPayload::Load(Err(error.clone())),
         JobKind::Symbols { .. } => LoadPayload::Symbol(None),
+        JobKind::Call(_) => LoadPayload::Call(CallResult::fail(error.to_transport_code())),
     };
     LoadResult { ticket, payload }
 }

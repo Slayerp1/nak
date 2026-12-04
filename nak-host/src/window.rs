@@ -26,7 +26,9 @@ use crate::renderer::{
     FrameOutcome, FrameStart, GPU_WAIT_TIMEOUT, Renderer, RendererError, VulkanBase,
 };
 use crate::scale::{MAX_SCALE_PERMILLE, MIN_SCALE_PERMILLE, to_device_px};
-use crate::shell::{BAR_HEIGHT, ImeFocus, MIN_RENDER_DEADLINE, Shell, VIEW_BAKE_BUDGET};
+use crate::shell::{
+    AppliedLoads, BAR_HEIGHT, ImeFocus, MIN_RENDER_DEADLINE, Shell, VIEW_BAKE_BUDGET,
+};
 use crate::view::calculate_elapsed_us;
 use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 
@@ -285,10 +287,11 @@ impl ApplicationHandler for App {
             return;
         };
         let has_shown_change = self.shell.exchange_worker_jobs();
-        if self.shell.apply_loads(size.width, size.height) {
-            self.request_immediate_redraw();
-        } else if has_shown_change {
-            self.request_arrival_redraw();
+        match self.shell.apply_loads(size.width, size.height) {
+            AppliedLoads::Change => self.request_immediate_redraw(),
+            _ if has_shown_change => self.request_arrival_redraw(),
+            AppliedLoads::CallAnswers => self.request_redraw(),
+            AppliedLoads::Unchanged => {}
         }
         self.release_paced_redraw(Instant::now());
     }

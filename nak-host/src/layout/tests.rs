@@ -1425,7 +1425,7 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
     ];
     let expected: Vec<_> = (valid.iter())
         .map(|sqe| match sqe.op {
-            OP_NAVIGATE_ROUTE => (*sqe, b"/a".to_vec()),
+            OP_NAVIGATE_ROUTE | OP_QUERY | OP_ACTION => (*sqe, b"/a".to_vec()),
             _ => (*sqe, Vec::new()),
         })
         .collect();
@@ -1509,6 +1509,41 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
     let past_limit = read_sqe_table(&mut arena, table_at, &bodies, 17);
     let error = Err(LayoutError::SqeBytesOverflow);
     assert_eq!(past_limit, [error.clone(), error]);
+}
+
+// Catches call metadata or body slices read from the wrong offset, leaked into the next entry, or shifted across calls
+// without a body
+#[test]
+fn pass0_copies_the_path_the_meta_and_the_body_of_each_call_into_its_entry() {
+    let mut arena = TestArena::new();
+    let at = arena.layout.heap_offset;
+    let bytes = b"/a/meta/body/b";
+    arena.as_bytes_mut()[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
+    let call = |op, user_data, [path, meta, body]: [[u32; 2]; 3]| Sqe {
+        user_data,
+        op,
+        path_ptr: at + path[0],
+        path_len: path[1],
+        meta_ptr: if meta[1] == 0 { 0 } else { at + meta[0] },
+        meta_len: meta[1],
+        send_ptr: if body[1] == 0 { 0 } else { at + body[0] },
+        send_len: body[1],
+        recv_ptr: at + 4096,
+        recv_len: 64,
+        ..Sqe::default()
+    };
+    let sqes = [
+        call(OP_QUERY, 1, [[0, 2], [2, 5], [7, 5]]),
+        call(OP_ACTION, 2, [[12, 2], [0, 0], [0, 0]]),
+        call(OP_ACTION, 3, [[0, 2], [0, 0], [7, 5]]),
+    ];
+    let read = read_sqe_table(&mut arena, at + 8192, &sqes, sqes.len() as u16);
+    let expected = vec![
+        (sqes[0], b"/a/meta/body".to_vec()),
+        (sqes[1], b"/b".to_vec()),
+        (sqes[2], b"/a/body".to_vec()),
+    ];
+    assert_eq!(read, [Ok(expected.clone()), Ok(expected)]);
 }
 
 // Catches a range checked against a viewport the guest wrote into the arena, an end compared as included, an empty or
@@ -13934,9 +13969,9 @@ fn read_sqe_table(
         arena.as_bytes_mut()[context + offset..context + offset + value.len()]
             .copy_from_slice(value);
     }
-    let collect = |list: &SqeList| {
-        (list.iter())
-            .map(|(sqe, bytes)| (sqe, bytes.to_vec()))
+    let collect = |list: &mut SqeList| {
+        (list.iter_mut())
+            .map(|entry| (entry.sqe, [entry.path, entry.meta, entry.body].concat()))
             .collect::<Vec<_>>()
     };
     let mut shown = SqeList::default();
@@ -13947,10 +13982,10 @@ fn read_sqe_table(
             &mut EncodedImages::default(),
             &mut shown,
         )
-        .map(|()| collect(&shown));
+        .map(|()| collect(&mut shown));
     let mut hidden = SqeList::default();
     let hidden_read = capture_hidden_output(&arena.view(), [0, 0], &mut String::new(), &mut hidden)
-        .map(|_| collect(&hidden));
+        .map(|_| collect(&mut hidden));
     for (read, list) in [(&shown_read, &shown), (&hidden_read, &hidden)] {
         assert!(
             read.is_ok() || list.is_empty(),

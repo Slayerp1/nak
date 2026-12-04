@@ -10,7 +10,7 @@ use crate::layout::{ClipRect, LayoutSolver};
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::RenderFuel;
 use crate::scale::{CQ_PROGRESS_ONE, to_logical_offset, to_logical_size};
-use crate::view::{FrameTimings, View};
+use crate::view::{FrameTimings, RequestLog, RequestRow, View};
 use nak_abi::element::{
     ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END,
     ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_MODE_MASK,
@@ -27,6 +27,14 @@ use nak_abi::element::{
     PLACEMENT_TOP_LAYER_HOVER, UiElement,
 };
 use nak_abi::frame::FRAME_OUTPUT_ARENA_OVERFLOW;
+use nak_abi::queue::{CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, OP_ACTION};
+use nak_abi::wire::{
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_INVALID_ARG,
+    TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OUT_OF_MEMORY,
+    TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_QUIC_UNAVAILABLE,
+    TRANSPORT_ERR_RATE_LIMITED, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
+    TRANSPORT_ERR_TOO_MANY_OPS, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
+};
 use nak_ui::{Style, TextSource, Tone, Ui, Variant, id, with_alpha};
 
 pub(super) const DEVTOOLS_TABS: [DevToolsTab; 5] = [
@@ -46,6 +54,7 @@ const DEVTOOLS_ROW_GAP: u16 = 2;
 const DEVTOOLS_FONT_SIZE: u16 = 14;
 const DEVTOOLS_KEY_WIDTH: u16 = 104;
 const CONSOLE_SHOWN_LINES: usize = 18;
+const SHOWN_REQUESTS: usize = 10;
 const PRESENT_BUTTON_HEIGHT: u16 = 24;
 const PRESENT_BUTTON_PADDING: u16 = 8;
 const GAUGE_HEIGHT: u16 = 8;
@@ -658,7 +667,7 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
         return;
     };
     let header = guest.read_header();
-    write_row(ui, "address", &guest.format_address_without_key());
+    write_cut_row(ui, "address", &guest.format_address_without_key());
     write_key_row(ui, view);
     if let Some(timings) = guest.get_timings() {
         write_ms_row(ui, "connect", timings.connect_us);
@@ -670,24 +679,111 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     {
         write_row(ui, "TX / RX", format_args!("{tx} B / {rx} B"));
     }
-    write_kb_row(ui, "image", guest.get_image_len() as u64);
-    let broken_images = guest.broken_images();
-    if broken_images > 0 {
-        write_colored_row(
-            ui,
-            "broken images",
-            format_args!("{broken_images}"),
-            ui.theme.danger,
-        );
+    let image_kb = (guest.get_image_len() as u64).div_ceil(1024);
+    match guest.broken_images() {
+        0 => write_row(ui, "image", format_args!("{image_kb} KB")),
+        broken => {
+            let label = if broken == 1 {
+                "broken image"
+            } else {
+                "broken images"
+            };
+            write_colored_row(
+                ui,
+                "image",
+                format_args!("{image_kb} KB, {broken} {label}"),
+                ui.theme.danger,
+            );
+        }
     }
-    write_kb_row(ui, "code", u64::from(header.code_size));
-    write_kb_row(ui, "rodata", u64::from(header.rodata_size));
-    write_kb_row(ui, "data", u64::from(header.data_size));
-    write_kb_row(ui, "bss", u64::from(header.bss_size));
+    let sections = [
+        ("code", header.code_size),
+        ("rodata", header.rodata_size),
+        ("data", header.data_size),
+        ("bss", header.bss_size),
+    ]
+    .map(|(name, bytes)| format!("{name} {} KB", u64::from(bytes).div_ceil(1024)))
+    .join(", ");
+    write_cut_row(ui, "sections", &sections);
     write_row(ui, "app id", &format_hex(&header.app_id));
     write_row(ui, "app version", header.app_version);
     write_row(ui, "pubkey", &format_hex(&header.pubkey[..8]));
     write_ms_row(ui, "verify", guest.get_verify_us());
+    write_request_rows(ui, guest.requests());
+}
+
+fn write_request_rows(ui: &mut Ui<&mut LayoutSolver>, requests: &RequestLog) {
+    let rows = requests.rows();
+    if rows.is_empty() {
+        return;
+    }
+    let older = requests.older_count() + rows.len().saturating_sub(SHOWN_REQUESTS);
+    if older > 0 {
+        let noun = if older == 1 { "request" } else { "requests" };
+        write_row(ui, "", format_args!("{older} older {noun}"));
+    }
+    for row in rows.iter().skip(rows.len().saturating_sub(SHOWN_REQUESTS)) {
+        let key = if row.op == OP_ACTION {
+            "ACTION"
+        } else {
+            "QUERY"
+        };
+        let status = format_request_status(row);
+        let is_failed =
+            row.elapsed.is_some() && !matches!(row.outcome, CQE_OUTCOME_OK | CQE_OUTCOME_CANCELLED);
+        let color = if is_failed {
+            ui.theme.danger
+        } else {
+            ui.theme.text
+        };
+        write_row_with(ui, Style::new(), key, |ui| {
+            let text = Style::new()
+                .expand_w()
+                .tooltip_when_cut()
+                .font_size(DEVTOOLS_FONT_SIZE)
+                .text_color(color);
+            ui.text(text, format_args!("{} {status}", row.path));
+        });
+    }
+}
+
+fn format_request_status(row: &RequestRow) -> String {
+    let Some(elapsed) = row.elapsed else {
+        return "waiting".to_owned();
+    };
+    let ms = elapsed.as_secs_f64() * 1000.0;
+    match row.outcome {
+        CQE_OUTCOME_OK | CQE_OUTCOME_APP_ERROR => {
+            let kind = if row.outcome == CQE_OUTCOME_OK {
+                "ok"
+            } else {
+                "error"
+            };
+            format!("{kind} {} {} B {ms:.0} ms", row.code, row.bytes)
+        }
+        CQE_OUTCOME_CANCELLED => format!("cancelled {ms:.0} ms"),
+        _ => format!("{} {ms:.0} ms", format_transport_error(row.code)),
+    }
+}
+
+fn format_transport_error(code: u32) -> &'static str {
+    match code {
+        TRANSPORT_ERR_INVALID_ARG => "InvalidArg",
+        TRANSPORT_ERR_TOO_MANY_OPS => "TooManyOps",
+        TRANSPORT_ERR_BUSY => "Busy",
+        TRANSPORT_ERR_NO_NETWORK_ORIGIN => "NoNetworkOrigin",
+        TRANSPORT_ERR_CONNECT_FAILED => "ConnectFailed",
+        TRANSPORT_ERR_TIMEOUT => "Timeout",
+        TRANSPORT_ERR_OVERSIZED => "Oversized",
+        TRANSPORT_ERR_RESET_OR_TRUNCATED => "ResetOrTruncated",
+        TRANSPORT_ERR_NOT_FOUND => "NotFound",
+        TRANSPORT_ERR_UPSTREAM_UNAVAILABLE => "UpstreamUnavailable",
+        TRANSPORT_ERR_RATE_LIMITED => "RateLimited",
+        TRANSPORT_ERR_PROTOCOL_ERROR => "ProtocolError",
+        TRANSPORT_ERR_OUT_OF_MEMORY => "OutOfMemory",
+        TRANSPORT_ERR_QUIC_UNAVAILABLE => "QuicUnavailable",
+        _ => "TransportError",
+    }
 }
 
 // The panel does not scroll, so it shows the newest lines that fit, each cut to one line, under the count of the older
@@ -752,6 +848,18 @@ fn write_kb_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, bytes: u64) {
 
 fn write_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: impl TextSource) {
     write_colored_row(ui, key, value, ui.theme.text);
+}
+
+// Truncates long values to a single line with a full-text hover tooltip so fixed-height panel rows cannot wrap
+fn write_cut_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: &str) {
+    write_row_with(ui, Style::new(), key, |ui| {
+        let text = Style::new()
+            .expand_w()
+            .tooltip_when_cut()
+            .font_size(DEVTOOLS_FONT_SIZE)
+            .text_color(ui.theme.text);
+        ui.text(text, value);
+    });
 }
 
 fn write_colored_row(
@@ -900,6 +1008,7 @@ mod tests {
             tx_bytes: 4096 + 40,
             rx_bytes: 16 << 20,
             timings: slowest,
+            rtt_us: 250_000,
         };
         let guests = [
             (GuestAddress::file(PathBuf::from("guests/hello.nak")), None),
@@ -934,7 +1043,7 @@ mod tests {
                 GuestAddress::File { .. } => KeyStatus::File,
                 GuestAddress::Remote(_) => KeyStatus::Unsaved,
             };
-            let guest = View::new(
+            let mut guest = View::new(
                 address,
                 image,
                 instance,
@@ -943,6 +1052,7 @@ mod tests {
                 remote_load,
                 key_status,
             );
+            guest.fill_test_request_log();
             assert_tabs_fit(guest);
         }
         let root = UiElement {

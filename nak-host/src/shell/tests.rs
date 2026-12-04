@@ -24,8 +24,8 @@ use crate::layout::{
     LayoutSolver, MASK_CHAR, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width,
 };
 use crate::measure::measure;
-use crate::net::test_support::{LocalServer, build_idle_client};
-use crate::net::{Fetched, FetchedBody, LoadError, LoadTimings, RemoteLoad};
+use crate::net::test_support::{LocalServer, build_idle_client, build_recording_client};
+use crate::net::{CallResult, Fetched, FetchedBody, LoadError, LoadTimings, RemoteLoad};
 use crate::os::clipboard::take_copied_text;
 use crate::os::files::take_opened_urls;
 use crate::pages::pick_key_colors;
@@ -40,9 +40,9 @@ use crate::sandbox::test_support::{
     build_field_steps_image, build_filled_field_image, build_focusing_frame_image,
     build_hovering_frame_image, build_listed_image, build_navigating_input_image,
     build_panic_image, build_redrawing_picture_frame_image, build_request,
-    build_slow_timed_redraw_image, build_static_frame_image, build_timed_redraw_image,
-    build_waking_frame_image, counted_loop_image, counted_output_loop_image, signed_image,
-    test_header,
+    build_requesting_frame_image, build_slow_timed_redraw_image, build_static_frame_image,
+    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
+    counted_output_loop_image, signed_image, test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, rescale_device_px, to_logical_size};
@@ -78,7 +78,8 @@ use nak_abi::frame::{
     FRAME_OUTPUT_WANTS_CAPTURE,
 };
 use nak_abi::key;
-use nak_abi::queue::OP_QUERY;
+use nak_abi::queue::{OP_QUERY, Sqe};
+use nak_abi::wire::TRANSPORT_ERR_TIMEOUT;
 use nak_ui::{
     CLOSABLE_TAB_MIN_WIDTH, INACTIVE_TAB_MIN_WIDTH, TAB_FONT_SIZE, Theme, calculate_tab_label_width,
 };
@@ -485,6 +486,179 @@ fn a_lone_pane_runs_its_startup_frame_and_jit_jobs_on_the_main_thread_and_interp
     }
 }
 
+// Catches a job that copies a large answer into the heap on the main thread, which holds the frame of the window for that copy,
+// and a small answer that leaves the main thread for a worker
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_job_whose_writeback_passes_the_inline_threshold_runs_on_a_worker() {
+    use crate::sandbox::test_support::set_heap_size;
+
+    let recv_len = 2 * MAX_INLINE_WRITEBACK_BYTES as u32;
+    let mut image = build_requesting_frame_image(b"/q", |path, heap| {
+        vec![Sqe {
+            path_ptr: path,
+            path_len: 2,
+            recv_ptr: heap,
+            recv_len,
+            ..build_request(OP_QUERY, 1)
+        }]
+    });
+    set_heap_size(&mut image, 4 * recv_len);
+    let directory = env::temp_dir().join(format!("nak-writeback-{}", process::id()));
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("writeback.nak");
+    fs::write(&path, &image).unwrap();
+    for (body_len, workers) in [(1024, 0), (MAX_INLINE_WRITEBACK_BYTES + 1, 1)] {
+        let mut view = View::open_file(&path, ROOT_ROUTE).unwrap();
+        let (client, sent) = build_recording_client();
+        view.attach_test_origin(client);
+        let mut shell = Shell::new(view);
+        shell.render_opening_frame(1280, 800);
+        assert_eq!(shell.workers.count_workers(), 0);
+        let ticket = sent.collect().calls[0].0;
+        let answer = CallResult {
+            body: vec![7; body_len],
+            body_len_hint: body_len as u32,
+            ..CallResult::default()
+        };
+        assert!(shell.get_view_mut(0).finish_call(ticket, answer));
+        shell.get_view_mut(0).input.pending_click = Some(0);
+        FrameBuffers::new().draw(&mut shell);
+        assert!(!shell.get_view(0).has_unsent_completions());
+        assert_eq!(shell.workers.count_workers(), workers, "{body_len}");
+        assert!(shell.get_view(0).is_running());
+    }
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+// Catches FIFO calls missing a window wake at their deadline, expiring early, or triggering a redraw while hidden
+#[test]
+fn a_call_that_waits_in_the_fifo_of_a_view_ends_at_its_deadline_and_wakes_only_a_shown_window() {
+    const RECV_LEN: u32 = 16 * 1024 * 1024;
+    let image = build_requesting_frame_image(b"/q", |path, heap| {
+        vec![Sqe {
+            path_ptr: path,
+            path_len: 2,
+            recv_ptr: heap,
+            ..build_request(OP_QUERY, 1)
+        }]
+    });
+    let directory = env::temp_dir().join(format!("nak-fifo-deadline-{}", process::id()));
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("fifo.nak");
+    fs::write(&path, &image).unwrap();
+    for is_window_hidden in [false, true] {
+        let mut view = View::open_file(&path, ROOT_ROUTE).unwrap();
+        let (client, _sent) = build_recording_client();
+        view.attach_test_origin(client);
+        let calls: Vec<Sqe> = (11..=13)
+            .map(|user_data| Sqe {
+                recv_ptr: (user_data as u32 - 11) * RECV_LEN,
+                recv_len: RECV_LEN,
+                ..build_request(OP_QUERY, user_data)
+            })
+            .collect();
+        view.apply_test_requests(&calls);
+        let mut shell = Shell::new(view);
+        shell.is_window_hidden = is_window_hidden;
+        shell.sync_visibility();
+        let deadline = shell.get_view(0).find_waiting_call_deadline().unwrap();
+        assert_eq!(shell.get_next_deadline(), Some(deadline));
+        let read_last_code = |shell: &Shell| {
+            let rows = shell.get_view(0).get_guest().unwrap().requests().rows();
+            rows.back().unwrap().code
+        };
+        shell.advance_deadlines(deadline - Duration::from_millis(1));
+        assert_eq!(read_last_code(&shell), 0);
+        let has_shown = shell.advance_deadlines(deadline);
+        assert_eq!(read_last_code(&shell), TRANSPORT_ERR_TIMEOUT);
+        assert_eq!(has_shown, !is_window_hidden);
+    }
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+// Catches synchronous main-thread renders copying bodies past `INLINE_WRITEBACK` or failing to offload them next frame
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_frame_run_at_once_hands_no_body_past_its_cap_and_the_next_frame_takes_it_on_a_worker() {
+    use crate::sandbox::test_support::set_heap_size;
+    use nak_abi::nak_file::SectionLayout;
+    use nak_abi::queue::OP_CANCEL;
+
+    let body_len = 2 * MAX_INLINE_WRITEBACK_BYTES;
+    let mut image = build_requesting_frame_image(b"", |_, _| vec![build_request(OP_CANCEL, 99)]);
+    set_heap_size(&mut image, 4 * body_len as u32);
+    let directory = env::temp_dir().join(format!("nak-inline-cap-{}", process::id()));
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("inline.nak");
+    fs::write(&path, &image).unwrap();
+    let mut view = View::open_file(&path, ROOT_ROUTE).unwrap();
+    let (client, sent) = build_recording_client();
+    view.attach_test_origin(client);
+    let header = view.get_guest().unwrap().read_header();
+    let call = Sqe {
+        recv_ptr: SectionLayout::from_header(&header).unwrap().heap_offset,
+        recv_len: body_len as u32,
+        ..build_request(OP_QUERY, 1)
+    };
+    view.apply_test_requests(&[call]);
+    let mut shell = Shell::new(view);
+    shell.render_opening_frame(1280, 800);
+    let ticket = sent.collect().calls[0].0;
+    let answer = CallResult {
+        body: vec![7; body_len],
+        body_len_hint: body_len as u32,
+        ..CallResult::default()
+    };
+    assert!(shell.get_view_mut(0).finish_call(ticket, answer));
+    let view_rect = shell.calculate_view_rects()[0];
+    shell.render_view(0, view_rect, false);
+    assert_eq!(shell.get_view(0).read_guest_frame_context().cqe_count, 0);
+    assert!(shell.get_view(0).has_unsent_completions());
+    assert_eq!(shell.workers.count_workers(), 0);
+    shell.get_view_mut(0).input.pending_click = Some(0);
+    FrameBuffers::new().draw(&mut shell);
+    assert!(!shell.get_view(0).has_unsent_completions());
+    assert_eq!(shell.workers.count_workers(), 1);
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+// Catches call completions forcing an immediate redraw like a load, or hidden completions requesting a redraw
+#[test]
+fn the_answer_of_a_call_asks_for_a_paced_draw_and_a_hidden_view_asks_for_none() {
+    let image = build_requesting_frame_image(b"/q", |path, heap| {
+        vec![Sqe {
+            path_ptr: path,
+            path_len: 2,
+            recv_ptr: heap,
+            ..build_request(OP_QUERY, 1)
+        }]
+    });
+    let directory = env::temp_dir().join(format!("nak-call-answer-{}", process::id()));
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("answer.nak");
+    fs::write(&path, &image).unwrap();
+    for (is_window_hidden, applied) in [
+        (false, AppliedLoads::CallAnswers),
+        (true, AppliedLoads::Unchanged),
+    ] {
+        let mut view = View::open_file(&path, ROOT_ROUTE).unwrap();
+        let (client, sent) = build_recording_client();
+        view.attach_test_origin(client);
+        view.apply_test_requests(&[build_request(OP_QUERY, 5)]);
+        let mut shell = Shell::new(view);
+        let (answers, held) = mpsc::channel();
+        shell.loads = held;
+        shell.is_window_hidden = is_window_hidden;
+        shell.sync_visibility();
+        let ticket = sent.collect().calls[0].0;
+        let payload = LoadPayload::Call(CallResult::default());
+        answers.send(LoadResult { ticket, payload }).unwrap();
+        assert_eq!(shell.apply_loads(1280, 800), applied);
+    }
+    fs::remove_dir_all(&directory).unwrap();
+}
+
 // Catches a pointer that leaves the window from an element without id while the Elements tab shows its pane, which left the inspector boxes painted with no frame to clear them.
 #[test]
 fn leaving_the_window_from_an_inspected_pane_draws_a_frame() {
@@ -729,7 +903,7 @@ fn a_write_of_the_saved_keys_that_the_folder_refuses_reaches_the_banner_of_the_s
         .write_error()
         .expect("the folder refuses the write")
         .to_owned();
-    assert!(shell.apply_loads(1280, 800));
+    assert_ne!(shell.apply_loads(1280, 800), AppliedLoads::Unchanged);
     assert_eq!(shell.settings.get_banner(), Some(error.as_str()));
 }
 
@@ -1616,7 +1790,7 @@ fn a_pending_web_open_takes_the_last_address_and_its_failure_reaches_the_console
         .external_sender
         .send(ExternalFailure { view_serial, line })
         .unwrap();
-    assert!(shell.apply_loads(1280, 800));
+    assert_ne!(shell.apply_loads(1280, 800), AppliedLoads::Unchanged);
     assert!(read_last_line(&shell).ends_with("the handler failed"));
 }
 
@@ -7522,7 +7696,7 @@ fn a_remote_guest_counts_as_loading_until_its_opening_frame_is_adopted_even_with
     let server = LocalServer::start(&files.directory, &TEST_KEY);
     let mut shell = Shell::open_remote(server.parse_link("/0"), None);
     let give_up = Instant::now() + LOAD_WAIT;
-    while !shell.apply_loads(1280, 800) {
+    while shell.apply_loads(1280, 800) == AppliedLoads::Unchanged {
         assert!(Instant::now() < give_up);
         thread::sleep(ANIMATION_WAIT);
     }
@@ -8167,6 +8341,7 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
                 first_byte_us: 0.0,
                 total_us: 0.0,
             },
+            rtt_us: 0,
         },
     };
     let open_loaded_remote = || {
@@ -11045,7 +11220,7 @@ impl HeldLoads {
         let result = self.fetched.recv_timeout(LOAD_WAIT).unwrap();
         let is_table = matches!(result.payload, LoadPayload::Symbol(_));
         self.handed.send(result).unwrap();
-        assert!(shell.apply_loads(1280, 800));
+        assert_ne!(shell.apply_loads(1280, 800), AppliedLoads::Unchanged);
         is_table
     }
 }
@@ -11964,7 +12139,7 @@ impl AnsweredLoads {
         let outcome = outcome.map(|slug| build_fetched_app(publisher, slug));
         let payload = LoadPayload::Load(outcome);
         self.answers.send(LoadResult { ticket, payload }).unwrap();
-        shell.apply_loads(1280, 800)
+        shell.apply_loads(1280, 800) != AppliedLoads::Unchanged
     }
 }
 

@@ -9,7 +9,9 @@ use ash::vk;
 use crate::encoded_images::EncodedImages;
 use crate::glyphs::HostFonts;
 use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_IMAGE};
-use crate::input_region::{InputQueue, calculate_max_inserted, write_input_region};
+use crate::input_region::{
+    InputQueue, WORKER_WRITEBACK, calculate_max_inserted, write_input_region,
+};
 use crate::layout::tests::{HostFrame, TestArena, build_host_frame, scroll_root};
 use crate::layout::{CapturedFrame, ClipRect, LayoutSolver, SqeList};
 use crate::os::startup::StartupTimer;
@@ -19,7 +21,9 @@ use crate::renderer::{
     ImageKey, ImageSource, ImageTable, MAX_KEPT_BYTES, NEW_IMAGES_PER_FRAME, RING_SLOT_BYTES,
     VulkanBase,
 };
-use crate::sandbox::test_support::{TEST_KEY, read_doom_image, signed_image, test_header};
+use crate::sandbox::test_support::{
+    TEST_KEY, counted_loop_image, read_doom_image, set_heap_size, signed_image, test_header,
+};
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL};
 use crate::text_edit::TextEdit;
@@ -29,6 +33,7 @@ use nak_abi::element::{
     PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, UiElement,
 };
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FrameContext, TextSplice};
+use nak_abi::nak_file::{NakHeader, SectionLayout};
 use nak_ui::{Style, TextSpliceInput, Ui, id, item_id};
 
 const SAMPLES_VARIABLE: &str = "NAK_MEASURE_SAMPLES";
@@ -241,6 +246,8 @@ fn send_text_in_splices(
             &[],
             ROOT_ROUTE,
             None,
+            WORKER_WRITEBACK,
+            &mut Vec::new(),
             &mut queue,
             budget,
             arena_end,
@@ -1641,4 +1648,38 @@ fn measure_offscreen_frame_that_creates_its_images() {
         draw_one_pixel_pictures(&mut base, view_serial, content);
         pictures
     });
+}
+
+// Copy into a fresh instance on each run so `store_heap_bytes` faults in untouched heap pages like a guest's first response
+#[test]
+#[ignore]
+fn measure_store_heap_bytes_into_fresh_pages() {
+    const KIB: u32 = 1024;
+    let mut image = counted_loop_image(1);
+    set_heap_size(&mut image, 16 * KIB * KIB);
+    let header: NakHeader = bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()]);
+    let heap_offset = SectionLayout::from_header(&header).unwrap().heap_offset;
+    let verified = verify_nak(&image).unwrap();
+    for size in [
+        64 * KIB,
+        256 * KIB,
+        KIB * KIB,
+        4 * KIB * KIB,
+        16 * KIB * KIB,
+    ] {
+        let bytes = vec![0x5A; size as usize];
+        let name = format!("store_heap_bytes of {} KiB into fresh pages", size / KIB);
+        measure_timed_batch(&name, "byte", u64::from(size), |runs| {
+            (0..runs)
+                .map(|_| {
+                    let mut instance = NakInstance::new(&verified).unwrap();
+                    let started = Instant::now();
+                    instance
+                        .store_heap_bytes(heap_offset, black_box(&bytes))
+                        .unwrap();
+                    started.elapsed()
+                })
+                .collect()
+        });
+    }
 }

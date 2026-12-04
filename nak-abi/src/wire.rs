@@ -156,7 +156,7 @@ pub const MUX_KIND_CREDIT: u8 = 4;
 /// TCP mux frame kind (`5`) carrying request or response header bytes before stream data.
 pub const MUX_KIND_HEADERS: u8 = 5;
 /// TCP mux frame kind (`6`) probing TCP connection liveness (`stream_id == 0`). Clients waiting on a slow response or
-/// open stream send `MUX_KIND_PING` before the 60 s idle timeout (every 25 s in `nak`) to keep the connection alive.
+/// open stream send `MUX_KIND_PING` before the 60 s idle timeout (every 15 s in `nak`) to keep the connection alive.
 pub const MUX_KIND_PING: u8 = 6;
 /// TCP mux frame kind (`7`) acknowledging a `MUX_KIND_PING` (`stream_id == 0`).
 pub const MUX_KIND_PONG: u8 = 7;
@@ -530,7 +530,8 @@ pub fn validate_request_header(header: &RequestHeader) -> Result<(), WireError> 
 ///
 /// - `OUTCOME_OK` and `OUTCOME_APP_ERROR` carry application `content_type`, `code`, and body bytes.
 /// - `OUTCOME_GATEWAY_ERROR` requires `code` in `TRANSPORT_ERR_INVALID_ARG..=TRANSPORT_ERR_OUT_OF_MEMORY` and is
-///   relayed to the client as received.
+///   relayed to the client as received, except that `TRANSPORT_ERR_BUSY` on `WIRE_OP_ACTION` is rewritten to
+///   `TRANSPORT_ERR_UPSTREAM_UNAVAILABLE` so clients do not retry an action the upstream may have started.
 /// - `OUTCOME_RETRY_1RTT` requires `body_len_hint == 0` and is valid only when the request carried `nak-early-data`
 ///   set to `"1"`. Answering `OUTCOME_RETRY_1RTT` to any other request closes the connection and answers the client
 ///   with `TRANSPORT_ERR_PROTOCOL_ERROR`.

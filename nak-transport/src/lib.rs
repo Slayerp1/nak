@@ -28,4 +28,4 @@ pub use udp_io::*;
 
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Keep-alive `PING` interval for connections with open streams or long-running operations.
-pub const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(25);
+pub const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);

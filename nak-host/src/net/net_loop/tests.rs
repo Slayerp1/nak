@@ -4,17 +4,22 @@ use std::net::{TcpListener, UdpSocket as StdUdpSocket};
 use rustls::{ServerConnection, StreamOwned};
 
 use nak_abi::delegation::DelegationSan;
-use nak_abi::wire::{Flight1RequestHeader, MUX_FILE_INITIAL_CREDIT, MUX_KIND_PING, MuxFrameHeader};
+use nak_abi::wire::{
+    Flight1RequestHeader, MUX_FILE_INITIAL_CREDIT, MUX_KIND_PING, MuxFrameHeader,
+    TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_RESET_OR_TRUNCATED, WIRE_OP_QUERY,
+};
 use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{FALLBACK_DELAY, build_server_tls_config};
 
 use super::*;
+use crate::net::job::LOAD_TIMEOUT;
 use crate::net::test_support::build_pin;
 use crate::net::{KeySource, LoadPayload};
 use crate::sandbox::test_support::TEST_KEY;
 
 use tcp_peer::{ClientRig, TcpPeer};
 
+mod calls;
 mod hostile;
 mod promotion;
 mod tcp_peer;
@@ -114,6 +119,7 @@ fn a_refused_tcp_connect_ends_a_quic_attempt_that_has_not_received_a_datagram() 
         jobs: Vec::new(),
         phase: Phase::Resolving,
         pin: None,
+        busy_tokens: BUSY_BUCKET_HALVES,
     };
     let refused = AttemptError::Refused("refused".to_owned());
     net_loop.lose(
@@ -180,6 +186,7 @@ fn an_expired_job_abandons_its_stream_before_its_headers_leave() {
             side: None,
         },
         pin: None,
+        busy_tokens: BUSY_BUCKET_HALVES,
     };
     let (results, loads) = mpsc::channel();
     origin.expire_jobs(now + LOAD_TIMEOUT, &results, &WakeProxy::default());
@@ -222,10 +229,64 @@ fn a_loop_that_stops_on_a_poll_error_fails_the_loads_it_holds_and_the_ones_it_ha
             },
         })
         .unwrap();
-    net_loop.shut_down(&LoadError::Io("the poll failed".to_owned()));
+    net_loop.shut_down("the poll failed");
     let mut failed: Vec<u64> = loads.try_iter().map(|result| result.ticket).collect();
     failed.sort();
     assert_eq!(failed, [1, 2]);
+}
+
+// Catches unsent calls reported as stream resets, sent calls reported as connect failures, or unsent loads carrying a
+// nested lost-connection prefix
+#[test]
+fn a_loop_that_stops_on_a_poll_error_fails_what_did_not_leave_as_a_connect_failure_and_what_left_as_a_lost_connection()
+ {
+    let (mut net_loop, commands, loads) = build_loop();
+    let remote = RemoteAddress::parse("nak://127.0.0.1:9/").unwrap();
+    let now = Instant::now();
+    net_loop.start_job(1, &remote, None, JobKind::Load, now);
+    let call = |ticket| calls::build_call_job(ticket, WIRE_OP_QUERY, 1, now).kind;
+    net_loop.start_job(2, &remote, None, call(2), now);
+    net_loop.start_job(3, &remote, None, call(3), now);
+    let origin = net_loop.origins.values_mut().next().unwrap();
+    let sent = Sent {
+        stream: StreamKey::Tcp(1),
+        is_early: false,
+    };
+    origin.jobs[2].mark_sent(sent, 10);
+    let JobKind::Call(request) = call(4) else {
+        unreachable!("the helper builds a call");
+    };
+    let command = Command::Call {
+        ticket: 4,
+        remote,
+        pin: None,
+        request,
+    };
+    commands.send(command).unwrap();
+    net_loop.shut_down("the poll failed");
+    let mut ended: Vec<(u64, String)> = loads
+        .try_iter()
+        .map(|result| {
+            let ended = match result.payload {
+                LoadPayload::Load(Err(error)) => error.to_string(),
+                LoadPayload::Call(call) => call.code.to_string(),
+                _ => panic!("a load or a call fails"),
+            };
+            (result.ticket, ended)
+        })
+        .collect();
+    ended.sort();
+    let connect_failed = TRANSPORT_ERR_CONNECT_FAILED.to_string();
+    let expected = [
+        (
+            1,
+            LoadError::Connect("the poll failed".to_owned()).to_string(),
+        ),
+        (2, connect_failed.clone()),
+        (3, TRANSPORT_ERR_RESET_OR_TRUNCATED.to_string()),
+        (4, connect_failed),
+    ];
+    assert_eq!(ended, expected);
 }
 
 #[test]
@@ -245,7 +306,7 @@ fn a_flooded_socket_reads_one_budget_a_turn_and_the_other_connection_reads_in_be
     }
     for &token in &tokens {
         wait_unread(&mut net_loop, token, FLOOD_LEN);
-        net_loop.serve_tcp(token, true, false);
+        net_loop.serve_tcp(token, true, false, Instant::now());
     }
     let events = Events::with_capacity(1);
     let now = Instant::now();
@@ -270,7 +331,7 @@ fn a_load_times_out_at_its_bound_while_its_socket_stays_readable() {
     complete_handshakes(&mut net_loop);
     peer.flood();
     wait_unread(&mut net_loop, token, FLOOD_LEN);
-    net_loop.serve_tcp(token, true, false);
+    net_loop.serve_tcp(token, true, false, Instant::now());
     let events = Events::with_capacity(1);
     assert!(net_loop.run_turn(&events, started + LOAD_TIMEOUT, TEST_BUDGET));
     let expired = loads.try_recv().unwrap();
@@ -390,7 +451,13 @@ fn a_job_with_half_its_reply_gets_one_result_when_a_pinned_job_retires_its_conne
         shown: derive_pubkey(&TEST_KEY),
         source: KeySource::Server,
     };
-    assert_eq!(results, [(1, Err(refused.clone())), (2, Err(refused))]);
+    assert_eq!(
+        results,
+        [
+            (1, Err(LoadError::Io(RETIRED_CONNECTION.to_owned()))),
+            (2, Err(refused))
+        ]
+    );
     assert_eq!(rig.tcp.session_count(), 2);
 }
 
@@ -408,6 +475,7 @@ fn a_pin_mismatch_on_the_first_address_fails_at_once_and_leaves_the_next_address
         jobs: vec![rig.create_job(1)],
         phase: Phase::Racing(race),
         pin: Some(build_pin(OTHER_KEY)),
+        busy_tokens: BUSY_BUCKET_HALVES,
     };
     rig.net_loop.origins.insert(key, origin);
     rig.run_until(|rig| rig.loads_len() == 1);
@@ -455,6 +523,7 @@ fn a_pinned_job_retires_a_race_on_a_config_of_another_key_and_joins_a_resolving_
         jobs: vec![rig.create_job(1)],
         phase: Phase::Resolving,
         pin: None,
+        busy_tokens: BUSY_BUCKET_HALVES,
     };
     rig.net_loop.origins.insert(key.clone(), origin);
     rig.net_loop
@@ -524,7 +593,7 @@ fn build_tcp_conn(now: Instant) -> (Conn, TcpListener) {
     let config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
     let name = ServerName::try_from("127.0.0.1").unwrap();
     let tls = ClientConnection::new(config, name).unwrap();
-    let tcp = TcpConn::new(Token(FIRST_TCP), socket, TlsMux::new(tls, now));
+    let tcp = TcpConn::new(Token(FIRST_TCP), socket, TlsMux::new(tls, now), now);
     (Conn::new(Link::Tcp(Box::new(tcp)), now), listener)
 }
 
@@ -606,6 +675,7 @@ fn connect_live(net_loop: &mut NetLoop, address: SocketAddr, jobs: Vec<Job>) -> 
                 side: None,
             },
             pin: None,
+            busy_tokens: BUSY_BUCKET_HALVES,
         },
     );
     token

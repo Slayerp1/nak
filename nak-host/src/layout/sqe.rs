@@ -1,5 +1,5 @@
 //! Pass 0 snapshot and validation of a guest frame's `Sqe` submission list for both visible and hidden renders.
-//! Copies the table and any navigation paths once before checking per-opcode invariants so the View reads trusted memory.
+//! Copies the table, navigation paths, and call payloads once so `View` and the network thread read Host memory.
 
 use core::hint::cold_path;
 
@@ -18,12 +18,14 @@ use nak_abi::wire::{
 
 const REFUSED_ROUTE_LENS: [u32; 2] = [0, MAX_ROUTE_LEN as u32 + 1];
 
-/// Validated `Sqe` submissions for one frame in submission order, with `OP_NAVIGATE_ROUTE` paths packed contiguously in
-/// `bytes`.
+/// Validated `Sqe` submissions for one frame in submission order. `bytes` packs `OP_NAVIGATE_ROUTE` paths along with
+/// `OP_QUERY` and `OP_ACTION` paths and metadata, while `bodies` stores each request body in a dedicated `Vec<u8>`
+/// moved to the network thread without copying.
 #[derive(Default)]
 pub struct SqeList {
     sqes: Vec<Sqe>,
     bytes: Vec<u8>,
+    bodies: Vec<Vec<u8>>,
 }
 
 impl SqeList {
@@ -31,24 +33,42 @@ impl SqeList {
         self.sqes.is_empty()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (Sqe, &[u8])> {
-        let mut start = 0;
-        self.sqes.iter().map(move |sqe| {
-            let len = if is_path_copied(sqe) {
-                sqe.path_len as usize
-            } else {
-                0
-            };
-            let bytes = &self.bytes[start..start + len];
-            start += len;
-            (*sqe, bytes)
-        })
-    }
-
-    fn clear(&mut self) {
+    /// Clears all submissions and payload slices while retaining allocated capacity.
+    pub fn clear(&mut self) {
         self.sqes.clear();
         self.bytes.clear();
+        self.bodies.clear();
     }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = SqeEntry<'_>> {
+        let Self {
+            sqes,
+            bytes,
+            bodies,
+        } = self;
+        let mut start = 0;
+        let bytes = &bytes[..];
+        (sqes.iter().zip(bodies.iter_mut())).map(move |(sqe, body)| {
+            let [path_len, meta_len] = calculate_copied_lens(sqe);
+            let path = &bytes[start..start + path_len];
+            let meta = &bytes[start + path_len..start + path_len + meta_len];
+            start += path_len + meta_len;
+            SqeEntry {
+                sqe: *sqe,
+                path,
+                meta,
+                body,
+            }
+        })
+    }
+}
+
+/// One validated submission paired with the slices Pass 0 copied from guest memory.
+pub struct SqeEntry<'a> {
+    pub sqe: Sqe,
+    pub path: &'a [u8],
+    pub meta: &'a [u8],
+    pub body: &'a mut Vec<u8>,
 }
 
 /// Captures and validates the frame's `Sqe` submissions from `ctx` into `list`. Requires `sqe_offset == 0` when empty.
@@ -67,8 +87,9 @@ pub(super) fn capture_sqes(
     read_sqe_list(arena, ctx, readable_tail, list).inspect_err(|_| list.clear())
 }
 
-// @SECURITY Copy the `Sqe` array and navigation paths into Host memory once and validate against that snapshot so a
-// shared-memory guest cannot mutate fields between Pass 0 validation and `View::apply_sqes`
+// @SECURITY Copy the `Sqe` array and outgoing slices into Host memory once and validate against that snapshot so a
+// shared-memory guest cannot mutate them before `View::apply_sqes`. Validate every entry and the per-frame byte total
+// before copying so repeated references to one large buffer cannot allocate past `MAX_SQE_SEND_BYTES_PER_FRAME`
 #[cold]
 #[inline(never)]
 fn read_sqe_list(
@@ -91,33 +112,49 @@ fn read_sqe_list(
             return Err(LayoutError::InvalidSqe { index });
         };
         sent_bytes += len;
-        if is_path_copied(sqe) {
-            arena
-                .append_slice(
-                    sqe.path_ptr,
-                    sqe.path_len,
-                    readable_tail,
-                    usize::MAX,
-                    &mut list.bytes,
-                )
-                .map_err(|_| LayoutError::InvalidSqe { index })?;
-        }
     }
     if sent_bytes > u64::from(MAX_SQE_SEND_BYTES_PER_FRAME) {
         return Err(LayoutError::SqeBytesOverflow);
     }
+    for (index, sqe) in list.sqes.iter().enumerate() {
+        let [path_len, meta_len] = calculate_copied_lens(sqe);
+        let send_len = if is_call(sqe) { sqe.send_len } else { 0 };
+        let mut body = Vec::new();
+        let copies = [
+            (sqe.path_ptr, path_len as u32, false),
+            (sqe.meta_ptr, meta_len as u32, false),
+            (sqe.send_ptr, send_len, true),
+        ];
+        for (ptr, len, is_body) in copies {
+            let out = if is_body { &mut body } else { &mut list.bytes };
+            if len > 0 {
+                (arena.append_slice(ptr, len, readable_tail, usize::MAX, out))
+                    .map_err(|_| LayoutError::InvalidSqe { index })?;
+            }
+        }
+        list.bodies.push(body);
+    }
     Ok(())
 }
 
-fn is_path_copied(sqe: &Sqe) -> bool {
-    sqe.op == OP_NAVIGATE_ROUTE && sqe.path_ptr != 0
+fn is_call(sqe: &Sqe) -> bool {
+    matches!(sqe.op, OP_QUERY | OP_ACTION)
+}
+
+fn calculate_copied_lens(sqe: &Sqe) -> [usize; 2] {
+    if is_call(sqe) {
+        [sqe.path_len as usize, sqe.meta_len as usize]
+    } else if sqe.op == OP_NAVIGATE_ROUTE && sqe.path_ptr != 0 {
+        [sqe.path_len as usize, 0]
+    } else {
+        [0, 0]
+    }
 }
 
 // Validates per-opcode fields and returns the request's outgoing byte count (`path + meta + send`). Unused and reserved
 // fields must be `0`, non-zero pointers require a non-zero length, `content_type` requires a body, `path`/`meta`/`send`
-// slices must lie in readable sections (`append_slice` validates non-sentinel navigation paths during copy), and `recv`
-// must lie in the heap. Navigation sentinels (`path_ptr == 0` with `path_len` in `REFUSED_ROUTE_LENS`) pass through so
-// the View can log SDK-rejected empty or overlong routes in the Console
+// slices must lie in readable sections, and `recv` must lie in the heap. Navigation sentinels (`path_ptr == 0` with
+// `path_len` in `REFUSED_ROUTE_LENS`) pass through so the View can log SDK-rejected empty or overlong routes in the Console
 fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
     let ranges = [
         (sqe.path_ptr, sqe.path_len),
@@ -133,7 +170,7 @@ fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
     let is_navigation = sqe.op == OP_NAVIGATE_ROUTE;
     let is_refused_route =
         is_navigation && sqe.path_ptr == 0 && REFUSED_ROUTE_LENS.contains(&sqe.path_len);
-    let first_read = usize::from(is_navigation);
+    let first_read = usize::from(is_refused_route);
     let are_readable = (ranges[first_read..3].iter())
         .all(|&(ptr, len)| len == 0 || arena.is_readable(ptr, len, readable_tail));
     let (recv_ptr, recv_len) = ranges[3];
@@ -191,10 +228,19 @@ fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
 #[cfg(test)]
 impl SqeList {
     pub fn push(&mut self, sqe: Sqe, path: &[u8]) {
-        if is_path_copied(&sqe) {
-            assert_eq!(sqe.path_len as usize, path.len(), "the path has its length");
-            self.bytes.extend_from_slice(path);
-        }
+        self.push_call(sqe, path, &[], Vec::new());
+    }
+
+    pub fn push_call(&mut self, sqe: Sqe, path: &[u8], meta: &[u8], body: Vec<u8>) {
+        let [path_len, meta_len] = calculate_copied_lens(&sqe);
+        assert_eq!(
+            [path_len, meta_len],
+            [path.len(), meta.len()],
+            "the bytes have their lengths"
+        );
+        self.bytes.extend_from_slice(path);
+        self.bytes.extend_from_slice(meta);
         self.sqes.push(sqe);
+        self.bodies.push(body);
     }
 }

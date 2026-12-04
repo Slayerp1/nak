@@ -37,7 +37,7 @@ use crate::sandbox::test_support::{
     build_false_viewport_frame_image, build_overlapping_frame_image, build_panic_image,
     build_picture_frame_image, build_request, build_requesting_frame_image,
     build_rescaling_frame_image, build_static_frame_image, build_timed_redraw_image,
-    build_waking_frame_image, counted_loop_image, counted_output_loop_image, resign,
+    build_waking_frame_image, counted_loop_image, counted_output_loop_image, resign, set_heap_size,
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use crate::scroll::{ScrollOffset, Scrollbar, TOP_FRAGMENT_ID, VERTICAL, calculate_glide_start};
@@ -48,7 +48,7 @@ use nak_abi::element::{
 };
 use nak_abi::encode_pubkey_hex;
 use nak_abi::frame::{FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD};
-use nak_abi::nak_file::ARENA_CODE_OFFSET;
+use nak_abi::nak_file::{ARENA_CODE_OFFSET, SectionLayout};
 use nak_abi::queue::{
     CQE_OUTCOME_CANCELLED, CQE_OUTCOME_TRANSPORT_ERROR, Cqe, MAX_WAITING_CQES, OP_ACTION,
     OP_CANCEL, OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ,
@@ -167,6 +167,7 @@ pub(crate) fn build_fetched_body(publisher: [u8; 32], slug: &str) -> FetchedBody
                 first_byte_us: 0.0,
                 total_us: 0.0,
             },
+            rtt_us: 0,
         },
     }
 }
@@ -420,8 +421,29 @@ impl View {
         **instance = NakInstance::new(&verify_nak(image).unwrap()).unwrap();
     }
 
+    /// Applies `sqes` and dispatches any unblocked FIFO calls as frame adoption does.
     pub(crate) fn apply_test_requests(&mut self, sqes: &[Sqe]) {
-        self.apply_sqes(&build_sqe_list(sqes), false, false);
+        self.apply_sqes(&mut build_sqe_list(sqes), false, false);
+        self.start_waiting_calls();
+    }
+
+    pub(crate) fn fill_test_request_log(&mut self) {
+        if let ViewSource::Guest(guest) = &mut self.source {
+            guest.requests.fill_longest();
+        }
+    }
+
+    /// Sends the calls of the guest through `net`, as a guest that a load made does.
+    pub(crate) fn attach_test_origin(&mut self, net: NetClient) {
+        let ViewSource::Guest(guest) = &mut self.source else {
+            panic!("the View holds a guest");
+        };
+        guest.net = Some(GuestNet::new(Some(CallOrigin {
+            net,
+            remote: RemoteAddress::parse("nak://127.0.0.1:9/").unwrap(),
+            pin: None,
+            slug: String::new(),
+        })));
     }
 
     pub(crate) fn find_showcase_section(&self, label: &str) -> u64 {
@@ -439,14 +461,23 @@ impl View {
         let Some(guest) = self.get_guest() else {
             return Vec::new();
         };
-        (guest.net.as_ref())
-            .map_or_else(Vec::new, |net| net.completions().iter().copied().collect())
+        (guest.net.as_ref()).map_or_else(Vec::new, |net| {
+            net.completions()
+                .iter()
+                .map(|completion| completion.cqe)
+                .collect()
+        })
     }
 
     fn read_guest_array<T: Pod>(&self, offset: u32, count: u32) -> Vec<T> {
         let arena = self.get_guest_instance().view();
         let len = count * size_of::<T>() as u32;
         read_pod_array(arena.slice(offset, len, 0).unwrap_or_default())
+    }
+
+    fn read_heap_offset(&self) -> u32 {
+        let header = self.get_guest().unwrap().read_header();
+        SectionLayout::from_header(&header).unwrap().heap_offset
     }
 
     fn get_guest_instance(&self) -> &NakInstance {
@@ -672,7 +703,7 @@ fn the_first_render_of_an_instance_runs_under_the_first_frame_limit_and_every_la
     assert!(view.reload(&net, &mut build_memory_pins()));
     view.render(FrameContext::default(), &mut timings);
     fs::remove_file(&path).unwrap();
-    assert!(view.is_running(), "{:?}", view.state);
+    assert!(view.is_running());
     assert_eq!(
         timings.guest_fuel.instruction_limit,
         MAX_FIRST_FRAME_INSTRUCTIONS
@@ -1095,12 +1126,222 @@ fn every_network_request_completes_once_without_an_origin_in_the_next_frame() {
     assert!(view.is_running());
 }
 
+// Catches a body written into the heap a frame after or before the frame its completion reaches the guest, a body written
+// outside its `recv` buffer, and written bytes that the budget of the instance keeps counted after the job came back
+#[test]
+fn a_completion_body_lands_in_the_heap_in_the_frame_its_cqe_reaches_the_guest() {
+    let image = build_requesting_frame_image(b"/q", |path, heap| {
+        vec![Sqe {
+            path_ptr: path,
+            path_len: 2,
+            recv_ptr: heap + 8,
+            ..build_request(OP_QUERY, 1)
+        }]
+    });
+    let mut view = open_image(image);
+    let (client, sent) = build_recording_client();
+    view.attach_test_origin(client);
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let calls = sent.collect().calls;
+    let ticket = calls[0].0;
+    let body: Vec<u8> = (1..=64).collect();
+    let answer = CallResult {
+        body: body.clone(),
+        body_len_hint: 64,
+        ..CallResult::default()
+    };
+    assert!(view.finish_call(ticket, answer));
+    let heap = view.read_heap_offset();
+    assert_eq!(view.read_guest_array::<u8>(heap + 8, 64), vec![0; 64]);
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let context = view.read_guest_frame_context();
+    let cqes: Vec<Cqe> = view.read_guest_array(context.cqe_offset, context.cqe_count);
+    assert_eq!((cqes[0].user_data, cqes[0].bytes_written), (1, 64));
+    assert_eq!(view.read_guest_array::<u8>(heap, 8), vec![0; 8]);
+    assert_eq!(view.read_guest_array::<u8>(heap + 8, 64), body);
+    let net = view.get_guest().unwrap().net.as_ref().unwrap();
+    assert_eq!(net.held_bytes(), [2, 64]);
+}
+
+// Catches an instance that ends without `DropInstance`, which leaves its calls on the network thread, and an end that sends it
+// twice
+#[test]
+fn each_end_of_an_instance_sends_one_drop_instance() {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let orphan = UiElement {
+        parent_idx: 7,
+        ..UiElement::default()
+    };
+    let start = |image: Vec<u8>| {
+        let mut view = open_image(image);
+        let (client, sent) = build_recording_client();
+        view.attach_test_origin(client);
+        view.apply_test_requests(&[build_request(OP_QUERY, 1)]);
+        assert_eq!(sent.collect().calls.len(), 1);
+        (view, sent)
+    };
+    let duplicate = build_requesting_frame_image(b"/q", |path, heap| {
+        let request = Sqe {
+            path_ptr: path,
+            path_len: 2,
+            recv_ptr: heap,
+            ..build_request(OP_QUERY, 9)
+        };
+        vec![request, request]
+    });
+    let ends: [(&str, Vec<u8>); 3] = [
+        ("a fault of the guest", build_panic_image()),
+        (
+            "a failed Pass 0",
+            build_static_frame_image(&[root, orphan], ""),
+        ),
+        ("a stopped request", duplicate),
+    ];
+    for (name, image) in ends {
+        let (mut view, sent) = start(image);
+        view.render(FrameContext::default(), &mut FrameTimings::default());
+        assert!(matches!(view.state, ViewState::Failed(_)), "{name}");
+        assert_eq!(sent.collect().drops.len(), 1, "{name}");
+    }
+    let (view, sent) = start(build_static_frame_image(&[root], ""));
+    drop(view);
+    assert_eq!(sent.collect().drops.len(), 1, "a closed View");
+    let path = env::temp_dir().join(format!("nak-drop-instance-{}.nak", process::id()));
+    fs::write(&path, build_static_frame_image(&[root], "")).unwrap();
+    let mut view = View::open_file(&path, ROOT_ROUTE).unwrap();
+    let (client, sent) = build_recording_client();
+    view.attach_test_origin(client.clone());
+    view.apply_test_requests(&[build_request(OP_QUERY, 1)]);
+    assert!(view.reload(&client, &mut build_memory_pins()));
+    assert_eq!(sent.collect().drops.len(), 1, "a reload");
+    view.attach_test_origin(client.clone());
+    view.apply_test_requests(&[build_request(OP_QUERY, 1)]);
+    fs::remove_file(&path).unwrap();
+    assert!(!view.reload(&client, &mut build_memory_pins()));
+    assert_eq!(sent.collect().drops.len(), 1, "a failed reload");
+}
+
+// Catches `return_written` dispatching a queued FIFO call before `apply_sqes` cancels it or fails the instance
+#[test]
+fn a_call_the_returned_bytes_of_a_frame_let_through_stays_when_that_frame_cancels_it_or_fails() {
+    const RECV_LEN: u32 = 16 * 1024 * 1024;
+    let cancel = build_requesting_frame_image(b"", |_, _| vec![build_request(OP_CANCEL, 3)]);
+    let duplicate = build_requesting_frame_image(b"/q", |path, heap| {
+        let request = Sqe {
+            path_ptr: path,
+            path_len: 2,
+            recv_ptr: heap + 3 * RECV_LEN,
+            recv_len: 1,
+            ..build_request(OP_QUERY, 9)
+        };
+        vec![request, request]
+    });
+    for (name, mut image) in [("a cancel", cancel), ("a failed frame", duplicate)] {
+        set_heap_size(&mut image, 4 * RECV_LEN);
+        let mut view = open_image(image);
+        let (client, sent) = build_recording_client();
+        view.attach_test_origin(client);
+        let heap = view.read_heap_offset();
+        let calls: Vec<Sqe> = (1..=3)
+            .map(|user_data| Sqe {
+                recv_ptr: heap + (user_data as u32 - 1) * RECV_LEN,
+                recv_len: RECV_LEN,
+                ..build_request(OP_QUERY, user_data)
+            })
+            .collect();
+        view.apply_test_requests(&calls);
+        let started: Vec<u64> = sent.collect().calls.iter().map(|call| call.0).collect();
+        assert_eq!(started.len(), 2, "{name}");
+        let answer = CallResult {
+            body: vec![7; RECV_LEN as usize],
+            body_len_hint: RECV_LEN,
+            ..CallResult::default()
+        };
+        assert!(view.finish_call(started[0], answer), "{name}");
+        view.render(FrameContext::default(), &mut FrameTimings::default());
+        assert!(sent.collect().calls.is_empty(), "{name}");
+    }
+}
+
+// Catches an instance fault leaving open call rows unfinished in `RequestLog`
+#[test]
+fn the_end_of_an_instance_marks_its_open_calls_as_cancelled_in_the_log() {
+    let mut view = open_image(build_panic_image());
+    let (client, _sent) = build_recording_client();
+    view.attach_test_origin(client);
+    view.apply_test_requests(&[build_request(OP_QUERY, 1)]);
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    assert!(matches!(view.state, ViewState::Failed(_)));
+    let rows = view.get_guest().unwrap().requests().rows();
+    let outcomes: Vec<_> = rows.iter().map(|row| row.outcome).collect();
+    assert_eq!(outcomes, [CQE_OUTCOME_CANCELLED]);
+}
+
+// Catches a refused upload body retained in `view.sqes` across visible frame adoption
+#[test]
+fn an_upload_the_view_refused_leaves_no_body_on_the_view_after_its_frame() {
+    const SEND_LEN: u32 = 16 * 1024 * 1024 - 2;
+    let mut image = build_requesting_frame_image(b"/q", |path, heap| {
+        vec![Sqe {
+            path_ptr: path,
+            path_len: 2,
+            send_ptr: heap,
+            send_len: SEND_LEN,
+            recv_ptr: 0,
+            recv_len: 0,
+            ..build_request(OP_ACTION, 1)
+        }]
+    });
+    set_heap_size(&mut image, 2 * SEND_LEN);
+    let mut view = open_image(image);
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    assert!(view.is_running());
+    assert!(view.sqes.is_empty());
+}
+
+// Catches a refused upload body retained in `view.sqes` across hidden frame adoption
+#[test]
+fn an_upload_a_hidden_frame_submitted_leaves_no_body_on_the_view_after_its_adoption() {
+    const SEND_LEN: u32 = 16 * 1024 * 1024 - 2;
+    let mut image = build_requesting_frame_image(b"/q", |path, heap| {
+        vec![Sqe {
+            path_ptr: path,
+            path_len: 2,
+            send_ptr: heap,
+            send_len: SEND_LEN,
+            recv_ptr: 0,
+            recv_len: 0,
+            ..build_request(OP_ACTION, 1)
+        }]
+    });
+    set_heap_size(&mut image, 2 * SEND_LEN);
+    let mut view = open_image(image);
+    let mut job = view.dispatch_hidden_render(HIDDEN_RUN_US, 0).unwrap();
+    job.run();
+    view.adopt_hidden_render(job, HIDDEN_RUN_US);
+    assert!(view.is_running());
+    assert!(view.sqes.is_empty());
+}
+
+// Catches dropping a remote guest that has not dispatched any calls sending `DropInstance` and spawning the network thread
+#[test]
+fn a_remote_guest_that_sent_no_call_sends_no_drop_instance_at_its_end() {
+    let mut view = open_image(build_panic_image());
+    let (client, sent) = build_recording_client();
+    view.attach_test_origin(client);
+    drop(view);
+    assert!(sent.collect().drops.is_empty());
+}
+
 // Catches a cancel that turns two completions or none, a user_data that a cancel freed and the same frame cannot take again,
 // a read of a stream the instance does not hold that does not get a completion, and a user_data of an open request taken
 // twice
 #[test]
 fn a_cancel_turns_one_waiting_completion_and_an_open_user_data_sent_again_stops_the_view() {
-    let mut view = open_routed_guest();
+    let mut view = open_file_guest();
     view.render(FrameContext::default(), &mut FrameTimings::default());
     let read = Sqe {
         handle: 4,
@@ -1117,7 +1358,7 @@ fn a_cancel_turns_one_waiting_completion_and_an_open_user_data_sent_again_stops_
         read,
     ];
     assert_eq!(
-        view.apply_sqes(&build_sqe_list(&requests), false, false),
+        view.apply_sqes(&mut build_sqe_list(&requests), false, false),
         None
     );
     let waiting = view.collect_waiting_cqes();
@@ -1138,7 +1379,11 @@ fn a_cancel_turns_one_waiting_completion_and_an_open_user_data_sent_again_stops_
             (7, CQE_OUTCOME_TRANSPORT_ERROR, TRANSPORT_ERR_INVALID_ARG),
         ]
     );
-    view.apply_sqes(&build_sqe_list(&[build_request(OP_QUERY, 6)]), false, false);
+    view.apply_sqes(
+        &mut build_sqe_list(&[build_request(OP_QUERY, 6)]),
+        false,
+        false,
+    );
     let duplicate = ViewError::Request(RequestError::DuplicateUserData(6));
     assert_eq!(view.state, ViewState::Failed(duplicate));
     assert!(!view.has_unsent_completions());
@@ -1156,7 +1401,11 @@ fn a_waiting_completion_wakes_a_shown_view_and_a_hidden_view_at_the_next_whole_s
     let mut view = open_image(build_waking_frame_image(&[root], "", far_wake_us));
     view.render(FrameContext::default(), &mut FrameTimings::default());
     assert!(!view.has_unsent_completions());
-    view.apply_sqes(&build_sqe_list(&[build_request(OP_QUERY, 1)]), false, false);
+    view.apply_sqes(
+        &mut build_sqe_list(&[build_request(OP_QUERY, 1)]),
+        false,
+        false,
+    );
     assert!(view.has_unsent_completions());
 
     view.set_hidden(true);
@@ -1165,7 +1414,11 @@ fn a_waiting_completion_wakes_a_shown_view_and_a_hidden_view_at_the_next_whole_s
     view.adopt_hidden_render(job, HIDDEN_RUN_US);
     assert!(!view.has_unsent_completions());
     assert_eq!(view.calculate_hidden_wake_us(), Some(far_wake_us));
-    view.apply_sqes(&build_sqe_list(&[build_request(OP_QUERY, 2)]), false, false);
+    view.apply_sqes(
+        &mut build_sqe_list(&[build_request(OP_QUERY, 2)]),
+        false,
+        false,
+    );
     let next_second_us = HIDDEN_RUN_US.next_multiple_of(US_PER_SECOND);
     assert_eq!(view.calculate_hidden_wake_us(), Some(next_second_us));
 }
@@ -1182,14 +1435,14 @@ fn a_route_request_pushes_once_for_each_activation_and_writes_a_refused_route_in
     let previous_address = |view: &View| view.history().peek(-1).map(|entry| entry.address.clone());
     view.has_immediate_input = false;
     view.input.has_push_activation = true;
-    view.apply_sqes(&build_route_list(b"/a", 0), false, false);
+    view.apply_sqes(&mut build_route_list(b"/a", 0), false, false);
     assert_eq!(view.get_guest().unwrap().route, "/a");
     assert_eq!(previous_address(&view), Some(start.clone()));
     assert!(!view.input.has_push_activation && !view.has_immediate_input);
     assert!(view.pending_scroll.is_none());
 
     view.render(FrameContext::default(), &mut FrameTimings::default());
-    view.apply_sqes(&build_route_list(b"?page=2", 0), false, false);
+    view.apply_sqes(&mut build_route_list(b"?page=2", 0), false, false);
     assert_eq!(view.get_guest().unwrap().route, "/a?page=2");
     assert_eq!(previous_address(&view), Some(start.clone()));
     assert!(view.pending_scroll.is_none() && view.input.scrolls.target().is_none());
@@ -1197,7 +1450,7 @@ fn a_route_request_pushes_once_for_each_activation_and_writes_a_refused_route_in
     view.input.has_push_activation = true;
     let changes = view.route_changes;
     view.apply_sqes(
-        &build_route_list(b"?page=2", SQE_REPLACE_ROUTE),
+        &mut build_route_list(b"?page=2", SQE_REPLACE_ROUTE),
         false,
         false,
     );
@@ -1205,14 +1458,14 @@ fn a_route_request_pushes_once_for_each_activation_and_writes_a_refused_route_in
     assert!(view.input.has_push_activation);
 
     let lines = view.console().lines().len();
-    let refused = [
+    let mut refused = [
         build_route_list(b"nak://example.org/other", 0),
         build_route_list(b"/a/../b", 0),
         build_route_list(b"/\xFF", 0),
         build_refused_route_list(0),
         build_refused_route_list(MAX_ROUTE_LEN as u32 + 1),
     ];
-    for list in &refused {
+    for list in &mut refused {
         view.apply_sqes(list, false, false);
     }
     assert_eq!(view.console().lines().len(), lines + refused.len());
@@ -1265,7 +1518,7 @@ fn a_navigation_of_the_guest_during_a_load_that_steps_replaces_its_entry() {
     };
     view.start_load(back, &net, &mut pins);
     view.input.has_push_activation = true;
-    view.apply_sqes(&build_route_list(b"/guest", 0), false, false);
+    view.apply_sqes(&mut build_route_list(b"/guest", 0), false, false);
     assert_eq!(view.get_guest().unwrap().route, "/guest");
     let guest_entry = view.to_entry().address;
     let previous = view.history().peek(-1).map(|entry| entry.address.clone());
@@ -1363,7 +1616,7 @@ fn a_frame_drawn_before_a_route_change_of_the_host_keeps_its_requests_and_drops_
         ..Sqe::default()
     };
     list.push(scroll, &[]);
-    list.push(build_request(OP_QUERY, 1), &[]);
+    list.push(build_request(OP_QUERY, 1), b"/a");
     stale.sqes = list;
     view.adopt_render(stale, None, &mut FrameTimings::default());
     assert_eq!(view.get_guest().unwrap().route, "/host");
@@ -1375,7 +1628,7 @@ fn a_frame_drawn_before_a_route_change_of_the_host_keeps_its_requests_and_drops_
     );
     assert!(view.input.has_push_activation);
     assert_eq!(view.input.scrolls.target(), None);
-    assert_eq!(view.collect_waiting_cqes().len(), 1);
+    assert_eq!(view.get_guest().unwrap().requests().rows().len(), 1);
 }
 
 // Catches a first frame of an instance that leaves a route change made before it untold, so the next frame tells it again,
@@ -1574,7 +1827,7 @@ fn a_route_that_resolves_to_the_route_the_guest_sees_does_not_change_it() {
     move_routed_guest(&mut view, "/", HistoryWrite::Push);
     assert_eq!(view.get_guest().unwrap().route, "/");
     let changes = view.route_changes;
-    view.apply_sqes(&build_route_list(b"/", 0), false, false);
+    view.apply_sqes(&mut build_route_list(b"/", 0), false, false);
     assert_eq!(view.route_changes, changes);
 }
 
@@ -1782,7 +2035,7 @@ fn a_jump_to_a_far_row_glides_over_written_rows() {
 // the View takes
 #[test]
 fn a_request_past_the_waiting_completions_limit_stops_the_view() {
-    let mut view = open_routed_guest();
+    let mut view = open_file_guest();
     view.render(FrameContext::default(), &mut FrameTimings::default());
     let full: Vec<_> = (1..=MAX_WAITING_CQES as u64)
         .map(|user_data| build_request(OP_QUERY, user_data))
@@ -2514,6 +2767,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     let mut failed = View::from_source(ViewSource::Address {
         address: GuestAddress::Remote(remote),
         typed_host: None,
+        link: None,
     });
     failed.render(viewport, &mut timings);
     solve_idle_frames(&mut failed, &mut fonts, wide, NO_POINTER);
@@ -4021,10 +4275,16 @@ fn open_showcase(name: &str) -> View {
     view
 }
 
+// A call of `build_request` names the path `/a`, which Pass 0 copies beside it
 fn build_sqe_list(sqes: &[Sqe]) -> SqeList {
     let mut list = SqeList::default();
     for &sqe in sqes {
-        list.push(sqe, &[]);
+        let path: &[u8] = if matches!(sqe.op, OP_QUERY | OP_ACTION) {
+            b"/a"
+        } else {
+            &[]
+        };
+        list.push(sqe, path);
     }
     list
 }
@@ -4049,6 +4309,15 @@ fn build_refused_route_list(path_len: u32) -> SqeList {
         ..Sqe::default()
     };
     build_sqe_list(&[refused])
+}
+
+// A guest of a local file, whose calls complete at once without an origin
+fn open_file_guest() -> View {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    open_image(build_waking_frame_image(&[root], "", 0))
 }
 
 fn open_image(image: Vec<u8>) -> View {

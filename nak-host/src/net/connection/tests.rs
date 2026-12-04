@@ -8,7 +8,9 @@ use quinn_proto::{
 };
 
 use nak_abi::delegation::DelegationSan;
-use nak_abi::wire::{Flight1RequestHeader, MAX_ROUTE_LEN, MUX_MAX_STREAMS};
+use nak_abi::wire::{
+    ERR_CANCELLED, Flight1RequestHeader, MAX_ROUTE_LEN, MUX_FILE_INITIAL_CREDIT, MUX_MAX_STREAMS,
+};
 use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{
     Clock, ServerSessionStore, SystemClock, build_client_quic_config, build_server_quic_config,
@@ -103,13 +105,13 @@ fn a_request_past_the_connection_window_waits_for_credit_and_an_abandoned_tail_r
     let streams: Vec<StreamKey> = (0..MUX_MAX_STREAMS)
         .map(|_| {
             pair.client
-                .open(request.clone())
+                .open(request.clone(), Bytes::new(), MUX_FILE_INITIAL_CREDIT)
                 .expect("a stream under the stream limit opens")
         })
         .collect();
     let held = pair.client.quic_mut().unwrap().unsent.keys().max().copied();
     let abandoned = StreamKey::Quic(held.expect("the connection window holds back a tail"));
-    pair.client.abandon(abandoned);
+    pair.client.abandon(abandoned, ERR_CANCELLED);
     pair.pump();
     for stream in streams {
         let StreamKey::Quic(id) = stream else {

@@ -20,7 +20,7 @@ use crate::data_dir::DataDir;
 use crate::frame_log::{FrameRecord, RESERVED_FRAMES};
 use crate::glyphs::HostFonts;
 use crate::gpu_primitive::GpuPrimitive;
-use crate::input_region::HostEnvironment;
+use crate::input_region::{HostEnvironment, WORKER_WRITEBACK, WritebackCap};
 use crate::layout::{
     ClipRect, FocusedField, FontMetrics, GroupStep, InvalidLink, LayoutSolveResult, LayoutSolver,
     OpenLayer, PressDismissals, SizeMetrics, TextPos, TextSelection, TipTrigger,
@@ -127,6 +127,13 @@ const TRACK_REPEAT_INTERVAL: Duration = Duration::from_millis(80);
 const SHELL_PRIMITIVES: usize = 16384;
 const RENDER_DEADLINE_MARGIN: Duration = Duration::from_millis(1);
 const HELD_REPLACE_RATIO: f64 = 1.5;
+/// Maximum completion writeback bytes copied inline on the main thread before offloading the render job to a worker.
+const MAX_INLINE_WRITEBACK_BYTES: usize = 1024 * 1024;
+/// Writeback cap for synchronous main-thread renders, deferring bodies above `MAX_INLINE_WRITEBACK_BYTES` to the next frame.
+const INLINE_WRITEBACK: WritebackCap = WritebackCap {
+    max_bytes: MAX_INLINE_WRITEBACK_BYTES,
+    hands_first: false,
+};
 const HIDDEN_BUDGET_INSTRUCTIONS: i64 = 50_000_000;
 const HIDDEN_BUDGET_REFILL_US: u64 = 60_000_000;
 const US_PER_SECOND: u64 = 1_000_000;
@@ -156,6 +163,14 @@ pub struct ImeFocus {
     pub tab_serial: u32,
     pub view_index: usize,
     pub field_id: u64,
+}
+
+/// Outcome of `Shell::apply_loads`. Call completions request a paced redraw, while page loads draw immediately.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AppliedLoads {
+    Unchanged,
+    CallAnswers,
+    Change,
 }
 
 #[rustfmt::skip]
@@ -429,8 +444,9 @@ impl Shell {
         });
     }
 
-    pub fn apply_loads(&mut self, window_w: u32, window_h: u32) -> bool {
+    pub fn apply_loads(&mut self, window_w: u32, window_h: u32) -> AppliedLoads {
         let mut applied = false;
+        let mut has_call_answer = false;
         while let Ok(result) = self.loads.try_recv() {
             for tab_index in 0..self.tabs.len() {
                 let views = &mut self.tabs[tab_index].views;
@@ -456,6 +472,12 @@ impl Shell {
                         }
                     }
                     LoadPayload::Symbol(table) => views[view_index].finish_symbol_table(table),
+                    LoadPayload::Call(call) => {
+                        let view = &mut views[view_index];
+                        view.finish_call(result.ticket, call);
+                        has_call_answer |= !view.is_hidden();
+                        break;
+                    }
                 }
                 applied = true;
                 break;
@@ -471,7 +493,13 @@ impl Shell {
             applied = true;
         }
         self.sync_visibility();
-        applied
+        if applied {
+            AppliedLoads::Change
+        } else if has_call_answer {
+            AppliedLoads::CallAnswers
+        } else {
+            AppliedLoads::Unchanged
+        }
     }
 
     /// Takes the jobs the workers finished and the pictures the decode threads finished, and sends the hidden frames that
@@ -1182,6 +1210,7 @@ impl Shell {
         let released =
             escape_deadline.is_some_and(|deadline| now >= deadline) && self.release_capture();
         let track_stepped = self.advance_scrollbar_track(now);
+        let has_expired_call = self.expire_waiting_calls(now);
         let has_shown_arrival = self.exchange_worker_jobs();
         let tips_shown = self.advance_tooltips(now);
         let mut bar_closed = false;
@@ -1201,7 +1230,13 @@ impl Shell {
                 BarReveal::None | BarReveal::Until(_) => {}
             }
         }
-        released || track_stepped || bar_closed || redraw_passed || has_shown_arrival || tips_shown
+        released
+            || track_stepped
+            || bar_closed
+            || redraw_passed
+            || has_shown_arrival
+            || tips_shown
+            || has_expired_call
     }
 
     pub fn get_next_deadline(&self) -> Option<Instant> {
@@ -1235,6 +1270,9 @@ impl Shell {
         let tip_deadlines = (self.get_tab().views.iter())
             .filter_map(|view| view.input.tips.get_deadline())
             .chain(self.shell_tips.get_deadline());
+        let call_deadlines = (self.tabs.iter())
+            .flat_map(|tab| &tab.views)
+            .filter_map(View::find_waiting_call_deadline);
         escape_deadline
             .into_iter()
             .chain(track_step)
@@ -1242,6 +1280,7 @@ impl Shell {
             .chain(redraw_wakes)
             .chain(hidden_wakes)
             .chain(tip_deadlines)
+            .chain(call_deadlines)
             .min()
     }
 
@@ -1700,7 +1739,7 @@ impl Shell {
             let environment = self.environment.clone();
             self.get_view_mut(index).start_guest_input(&environment);
         }
-        self.dispatch_view_job(index, context, true)
+        self.dispatch_view_job(index, context, true, WORKER_WRITEBACK)
     }
 
     fn send_pending_opening_frames(&mut self, window_w: u32, window_h: u32) {
@@ -1712,10 +1751,20 @@ impl Shell {
         }
     }
 
+    // Expire timed-out FIFO calls ahead of `exchange_worker_jobs` so the View's next frame delivers `Timeout`, and return
+    // `true` when a visible View received one
+    fn expire_waiting_calls(&mut self, now: Instant) -> bool {
+        let mut has_shown = false;
+        for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
+            has_shown |= view.expire_waiting_calls(now) && !view.is_hidden();
+        }
+        has_shown
+    }
+
     // Keeps input.hover_ids as they are because wait_for_job_out ahead of a flush can clear the solve, and update_view sends the new hover before the frame draws
     fn render_view(&mut self, index: usize, view_rect: ClipRect, has_pointer: bool) {
         let context = self.build_frame_context(index, view_rect, has_pointer, 0);
-        if let Some(job) = self.dispatch_view_job(index, context, false) {
+        if let Some(job) = self.dispatch_view_job(index, context, false, INLINE_WRITEBACK) {
             let job = self.get_view_mut(index).run_held_job(job);
             self.adopt_view_job(index, job);
         }
@@ -1726,11 +1775,20 @@ impl Shell {
         index: usize,
         context: FrameContext,
         is_opening: bool,
+        writeback: WritebackCap,
     ) -> Option<RenderJob> {
         let mut timings = FrameTimings::default();
         let view = &mut self.tabs[self.active].views[index];
         let metrics = &mut self.fonts.metrics;
-        let job = view.dispatch_render(context, is_opening, &self.settings, metrics, &mut timings);
+        let settings = &self.settings;
+        let job = (view).dispatch_capped_render(
+            context,
+            is_opening,
+            writeback,
+            settings,
+            metrics,
+            &mut timings,
+        );
         if job.is_none() && index == self.get_tab().active_view {
             self.devtools.record_guest_timings(&timings);
         }
@@ -1739,14 +1797,15 @@ impl Shell {
 
     // @PERF One awaited JIT job of a frame runs on the main thread while the deadline of the frame has not passed, so a lone pane pays no handoff to a worker, and an interpreter job stays on a worker where the deadline can cut its wait
     fn send_awaited_view_render(&mut self, index: usize, context: FrameContext) -> bool {
-        let Some(job) = self.dispatch_view_job(index, context, false) else {
+        let Some(job) = self.dispatch_view_job(index, context, false, WORKER_WRITEBACK) else {
             return false;
         };
         let view = self.get_view(index);
         let is_awaited = !view.renders_past_deadline();
         let can_hold = is_awaited
             && view.get_guest().is_some_and(Guest::uses_jit)
-            && !self.workers.has_deadline_passed();
+            && !self.workers.has_deadline_passed()
+            && job.calculate_writeback_len() <= MAX_INLINE_WRITEBACK_BYTES;
         let sent = if can_hold {
             self.hold_heavier_job(HeldJob { index, job })
         } else {

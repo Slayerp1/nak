@@ -22,6 +22,8 @@ use super::test_support::{
 use super::*;
 use crate::sandbox::test_support::{NOP, TEST_KEY, counted_loop_image, sign_code};
 
+mod calls;
+
 const DYNAMIC_PORT_START: u16 = 49_152;
 const SILENT_PORT_CANDIDATES: u16 = 64;
 const RELAY_DATAGRAM_SIZE: usize = 65_536;
@@ -344,7 +346,7 @@ fn a_load_after_the_network_thread_ended_fails_at_once_and_a_cancel_does_not_sta
     net.cancel(1);
     assert!(net.worker.get().is_none());
     net.load(&remote, None, 1);
-    if let Some(Some(worker)) = net.worker.get_mut() {
+    if let Some(Some(worker)) = Arc::get_mut(&mut net.worker).and_then(OnceLock::get_mut) {
         worker.stop();
     }
     net.load(&remote, None, 2);

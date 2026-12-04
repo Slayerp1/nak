@@ -18,7 +18,8 @@ use crate::encoded_images::{
 use crate::glyphs::{HostFonts, TextMetrics};
 use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::{
-    HostEnvironment, InputQueue, calculate_max_inserted, write_input_region,
+    Completion, HostEnvironment, InputQueue, WORKER_WRITEBACK, WritebackCap,
+    calculate_max_inserted, write_input_region,
 };
 use crate::layout::{
     CapturedFrame, CaretTarget, ClipRect, FocusedField, FontMetrics, LayoutError,
@@ -27,12 +28,14 @@ use crate::layout::{
 };
 use crate::link::{escape_target, resolve_route};
 use crate::net::{
-    Fetched, FetchedBody, FetchedCatalog, LoadError, LoadTimings, NetClient, RemoteAddress,
-    RemoteLoad,
+    CallResult, Fetched, FetchedBody, FetchedCatalog, LoadError, LoadTimings, NetClient,
+    RemoteAddress, RemoteLoad,
 };
 use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{CatalogPage, HostPage, build_pin_failure_page, build_status_page};
-use crate::pins::{KeyStatus, PinStore, PublisherKey, has_connection_identity, read_genesis_key};
+use crate::pins::{
+    HostPin, KeyStatus, PinStore, PublisherKey, has_connection_identity, read_genesis_key,
+};
 use crate::renderer::{ImageKey, ImageSource, ImageTable};
 use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
 use crate::scale::resolve_scale_permille;
@@ -45,7 +48,7 @@ use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};
 use crate::text_edit::{TextEdit, TextUnit};
 use crate::tooltip::TipState;
 use crate::typed_address::TypedAddress;
-use guest_net::{GuestNet, RequestError};
+use guest_net::{CallOrigin, GuestNet, RequestError};
 use history::{History, HistoryEntry, HistoryWrite, ViewAddress};
 use image_decodes::{DecodeRequest, ImageDecodes};
 use nak_abi::frame::{
@@ -63,6 +66,8 @@ use nak_ui::{ScrollAlign, TextSpliceInput, Tone, Ui};
 
 mod guest_net;
 pub mod history;
+
+pub use guest_net::{RequestLog, RequestRow};
 pub(crate) mod image_decodes;
 
 pub const SLOW_REDRAW_JOBS: u8 = 32;
@@ -310,7 +315,9 @@ impl View {
             broken_images: 0,
             key,
             route,
-            net: None,
+            net: Some(GuestNet::new(None)),
+            requests: RequestLog::default(),
+            rtt_us: 0,
         }))
     }
 
@@ -366,6 +373,7 @@ impl View {
             ViewSource::Address {
                 address,
                 typed_host,
+                ..
             } => (address, typed_host.clone()),
             ViewSource::Guest(Guest { address, .. }) => (address, None),
         };
@@ -744,10 +752,11 @@ impl View {
 
     pub fn holds_load_ticket(&self, ticket: u64) -> bool {
         matches!(self.state, ViewState::Loading { ticket: loading, .. } if loading == ticket)
-            || (self.pending_load.as_ref()).is_some_and(|pending| pending.ticket == ticket)
+            || (self.pending_load.as_ref()).is_some_and(|pending| pending.link.ticket == ticket)
             || matches!(
                 &self.source,
                 ViewSource::Guest(guest) if guest.fault_symbol == FaultSymbol::LookingUp { ticket }
+                    || guest.net.as_ref().is_some_and(|net| net.holds_ticket(ticket))
             )
     }
 
@@ -1214,8 +1223,28 @@ impl View {
 
     pub fn dispatch_render(
         &mut self,
+        context: FrameContext,
+        is_opening: bool,
+        settings: &SettingsState,
+        metrics: &mut impl FontMetrics,
+        timings: &mut FrameTimings,
+    ) -> Option<RenderJob> {
+        self.dispatch_capped_render(
+            context,
+            is_opening,
+            WORKER_WRITEBACK,
+            settings,
+            metrics,
+            timings,
+        )
+    }
+
+    /// Dispatches a render frame whose completion bodies copy at most `writeback` into the guest heap.
+    pub fn dispatch_capped_render(
+        &mut self,
         mut context: FrameContext,
         is_opening: bool,
+        writeback: WritebackCap,
         settings: &SettingsState,
         metrics: &mut impl FontMetrics,
         timings: &mut FrameTimings,
@@ -1318,6 +1347,8 @@ impl View {
             &self.watches,
             &guest.route,
             completions,
+            writeback,
+            &mut job.completion_writes,
             &mut input.queue,
             budget,
             arena_end,
@@ -1381,6 +1412,8 @@ impl View {
             &self.sent_watches,
             &guest.route,
             completions,
+            WORKER_WRITEBACK,
+            &mut job.completion_writes,
             &mut self.input.queue,
             budget,
             arena_end,
@@ -1558,12 +1591,18 @@ impl View {
             images: job.images,
         };
         self.input_bytes = job.input;
+        self.return_written_bytes(job.written_recv_bytes);
         if arms_scroll {
             self.arm_pending_scroll();
             let scroll_request = if job.sqes.is_empty() {
                 None
             } else {
-                self.apply_job_sqes(&job.sqes, job.has_push_activation, is_route_stale, false)
+                self.apply_job_sqes(
+                    &mut job.sqes,
+                    job.has_push_activation,
+                    is_route_stale,
+                    false,
+                )
             };
             // A scroll the guest asks for arms only when the navigations of the frame did not leave a scroll waiting or a
             // target armed
@@ -1574,7 +1613,10 @@ impl View {
                 self.input.scrolls.arm_target(target, true);
             }
         }
+        job.sqes.clear();
         self.sqes = job.sqes;
+        self.end_failed_requests();
+        self.start_waiting_calls();
         let dropped_field = self.sync_field_edit();
         self.sync_keyboard_focus(dropped_field);
     }
@@ -1610,11 +1652,15 @@ impl View {
             images: job.images,
         };
         self.input_bytes = job.input;
+        self.return_written_bytes(job.written_recv_bytes);
         // A scroll of a hidden frame names an element outside the frame of the solver, so it is dropped
         if applies_sqes {
-            self.apply_job_sqes(&job.sqes, job.has_push_activation, is_route_stale, true);
+            self.apply_job_sqes(&mut job.sqes, job.has_push_activation, is_route_stale, true);
         }
+        job.sqes.clear();
         self.sqes = job.sqes;
+        self.end_failed_requests();
+        self.start_waiting_calls();
         if !self.is_running() {
             let dropped_field = self.sync_field_edit();
             self.sync_keyboard_focus(dropped_field);
@@ -2029,6 +2075,7 @@ impl View {
             ViewSource::Address {
                 address,
                 typed_host,
+                ..
             } => (address.clone(), typed_host.clone()),
             ViewSource::Guest(guest) => (guest.address.clone(), None),
         };
@@ -2066,8 +2113,8 @@ impl View {
             return true;
         }
         match send_load(&request.remote, net, pins) {
-            Ok(ticket) => {
-                self.pending_load = Some(PendingLoad { ticket, request });
+            Ok(link) => {
+                self.pending_load = Some(PendingLoad { link, request });
                 false
             }
             Err(error) => {
@@ -2080,7 +2127,7 @@ impl View {
 
     pub fn cancel_pending_load(&mut self, net: &NetClient) {
         if let Some(pending) = self.pending_load.take() {
-            net.cancel(pending.ticket);
+            net.cancel(pending.link.ticket);
         }
     }
 
@@ -2107,21 +2154,24 @@ impl View {
         }
         let ViewSource::Address {
             address: GuestAddress::Remote(remote),
+            link,
             ..
         } = &self.source
         else {
             return false;
         };
         let remote = remote.clone();
+        let link = link.clone();
         let previous_pubkey = match self.state {
             ViewState::Loading {
                 previous_pubkey, ..
             } => previous_pubkey,
             _ => None,
         };
-        match outcome
-            .and_then(|fetched| Self::create_fetched(remote, fetched, pins, previous_pubkey))
-        {
+        let created = outcome.and_then(|fetched| {
+            Self::create_fetched(remote, fetched, pins, previous_pubkey, link.as_ref())
+        });
+        match created {
             Ok(view) => self.replace(view, HistoryWrite::Replace),
             Err(error) => {
                 self.input = InputState::default();
@@ -2221,6 +2271,40 @@ impl View {
             }
             _ => return,
         };
+    }
+
+    /// Queues the completed call for `ticket` on this View's guest and returns `true` if the ticket belonged to it.
+    pub fn finish_call(&mut self, ticket: u64, result: CallResult) -> bool {
+        let ViewSource::Guest(guest) = &mut self.source else {
+            return false;
+        };
+        let Some(net) = &mut guest.net else {
+            return false;
+        };
+        if result.rtt_us > 0 {
+            guest.rtt_us = result.rtt_us;
+        }
+        net.complete(ticket, result, &mut guest.requests)
+    }
+
+    /// Completes expired FIFO calls on this View's guest with `Timeout` and returns `true` when at least one expired.
+    pub fn expire_waiting_calls(&mut self, now: Instant) -> bool {
+        match &mut self.source {
+            ViewSource::Guest(Guest {
+                net: Some(net),
+                requests,
+                ..
+            }) => net.expire_waiting(now, requests),
+            _ => false,
+        }
+    }
+
+    /// Earliest submission deadline among calls waiting in this View's byte-budget FIFO.
+    pub fn find_waiting_call_deadline(&self) -> Option<Instant> {
+        match &self.source {
+            ViewSource::Guest(Guest { net: Some(net), .. }) => net.find_waiting_deadline(),
+            _ => None,
+        }
     }
 
     pub fn finish_symbol_table(&mut self, table: Option<Vec<u8>>) {
@@ -2368,10 +2452,12 @@ impl View {
         pins: &mut PinStore,
     ) -> Self {
         match send_load(&remote, net, pins) {
-            Ok(ticket) => {
+            Ok(link) => {
+                let ticket = link.ticket;
                 let mut view = Self::from_source(ViewSource::Address {
                     address: GuestAddress::Remote(remote),
                     typed_host,
+                    link: Some(link),
                 });
                 view.state = ViewState::Loading {
                     ticket,
@@ -2387,6 +2473,7 @@ impl View {
         let mut view = Self::from_source(ViewSource::Address {
             address,
             typed_host: None,
+            link: None,
         });
         view.state = ViewState::Failed(ViewError::Load(error));
         view
@@ -2396,6 +2483,7 @@ impl View {
         remote: RemoteAddress,
         fetched: FetchedBody,
         pins: &mut PinStore,
+        link: Option<&LoadLink>,
     ) -> Result<Self, LoadError> {
         let route = remote
             .format_guest_route(&fetched.load.slug)
@@ -2418,6 +2506,19 @@ impl View {
         );
         if let ViewSource::Guest(guest) = &mut view.source {
             guest.route = route;
+            guest.rtt_us = guest.remote_load.as_ref().map_or(0, |load| load.rtt_us);
+            // @SECURITY Bind guest calls to the guest's verified genesis key so reconnects after a first visit cannot send
+            // calls to a server presenting a different publisher key
+            let origin = link.zip(guest.remote()).map(|(link, remote)| CallOrigin {
+                net: link.net.clone(),
+                remote: remote.clone(),
+                pin: Some(HostPin {
+                    genesis: guest.key.genesis,
+                    pinned_at: 0,
+                }),
+                slug: guest.slug().to_owned(),
+            });
+            guest.net = Some(GuestNet::new(origin));
         }
         Ok(view)
     }
@@ -2427,9 +2528,10 @@ impl View {
         fetched: Fetched,
         pins: &mut PinStore,
         previous_pubkey: Option<[u8; 32]>,
+        link: Option<&LoadLink>,
     ) -> Result<Self, LoadError> {
         let mut view = match fetched {
-            Fetched::App(body) => Self::create_loaded(remote, body, pins)?,
+            Fetched::App(body) => Self::create_loaded(remote, body, pins, link)?,
             Fetched::Catalog(catalog) => Self::create_catalog(remote, catalog, pins)?,
         };
         view.set_fragment_scroll();
@@ -2490,13 +2592,15 @@ impl View {
                 };
                 if let ViewSource::Guest(guest) = &mut self.source {
                     guest.key.status = key_status;
+                    guest.rtt_us = body.load.rtt_us;
                     guest.remote_load = Some(body.load.clone());
                 }
                 self.change_route(GuestAddress::Remote(request.remote), request.write);
                 return false;
             }
         }
-        match Self::create_fetched(remote.clone(), fetched, pins, previous_pubkey) {
+        let link = Some(&pending.link);
+        match Self::create_fetched(remote.clone(), fetched, pins, previous_pubkey, link) {
             Ok(view) => {
                 self.replace(view, request.write);
                 true
@@ -2536,7 +2640,7 @@ impl View {
             net.cancel(ticket);
         }
         if let Some(pending) = &self.pending_load {
-            net.cancel(pending.ticket);
+            net.cancel(pending.link.ticket);
         }
     }
 
@@ -2588,7 +2692,7 @@ impl View {
     // press reaches
     fn apply_job_sqes(
         &mut self,
-        sqes: &SqeList,
+        sqes: &mut SqeList,
         had_activation: bool,
         is_route_stale: bool,
         parks_scroll: bool,
@@ -2603,18 +2707,20 @@ impl View {
     }
 
     // Stop applying submissions as soon as one fails the View. When the Host changed the route while this job was in
-    // flight (`is_route_stale`), keep network ops and drop route and scroll ops tied to the old page
+    // flight (`is_route_stale`), keep network ops and drop route and scroll ops tied to the old page. Queued FIFO calls
+    // start at the end of adoption so same-frame cancellations or faults do not reach the network thread
     fn apply_sqes(
         &mut self,
-        sqes: &SqeList,
+        sqes: &mut SqeList,
         is_route_stale: bool,
         parks_scroll: bool,
     ) -> Option<ScrollTarget> {
         let mut scroll = None;
-        for (sqe, path) in sqes.iter() {
+        for entry in sqes.iter_mut() {
+            let sqe = entry.sqe;
             match sqe.op {
                 OP_NAVIGATE_ROUTE | OP_SCROLL_INTO_VIEW if is_route_stale => {}
-                OP_NAVIGATE_ROUTE => self.apply_route_request(&sqe, path, parks_scroll),
+                OP_NAVIGATE_ROUTE => self.apply_route_request(&sqe, entry.path, parks_scroll),
                 OP_SCROLL_INTO_VIEW => {
                     let align = if sqe.flags & SQE_SCROLL_START != 0 {
                         ScrollAlign::Start
@@ -2627,11 +2733,15 @@ impl View {
                     });
                 }
                 _ => {
-                    let ViewSource::Guest(guest) = &mut self.source else {
+                    let ViewSource::Guest(Guest {
+                        net: Some(net),
+                        requests,
+                        ..
+                    }) = &mut self.source
+                    else {
                         return None;
                     };
-                    let net = guest.net.get_or_insert_default();
-                    if let Err(error) = net.submit(&sqe) {
+                    if let Err(error) = net.submit(entry, requests, Instant::now()) {
                         self.state = ViewState::Failed(ViewError::Request(error));
                         return None;
                     }
@@ -2639,6 +2749,33 @@ impl View {
             }
         }
         scroll
+    }
+
+    fn start_waiting_calls(&mut self) {
+        if !matches!(self.state, ViewState::Failed(_))
+            && let ViewSource::Guest(Guest { net: Some(net), .. }) = &mut self.source
+        {
+            net.start_waiting();
+        }
+    }
+
+    // Release completed writeback bytes from `held_recv` regardless of frame outcome before adoption ends and starts
+    // unblocked FIFO calls
+    fn return_written_bytes(&mut self, written: u64) {
+        if let ViewSource::Guest(Guest { net: Some(net), .. }) = &mut self.source {
+            net.return_written(written);
+        }
+    }
+
+    // @INVARIANT Dropping `guest.net` on View failure cancels in-flight requests on the network thread while marking open
+    // `guest.requests` rows cancelled for DevTools
+    fn end_failed_requests(&mut self) {
+        if matches!(self.state, ViewState::Failed(_))
+            && let ViewSource::Guest(guest) = &mut self.source
+            && guest.net.take().is_some()
+        {
+            guest.requests.cancel_open_rows();
+        }
     }
 
     // Handled inside `View` without `Shell` so a guest cannot cancel a user-initiated load or close an active address
@@ -2799,6 +2936,7 @@ impl View {
                     guest.instance = InstanceState::Dropped;
                 }
                 self.state = ViewState::Failed(ViewError::Load(error));
+                self.end_failed_requests();
                 false
             }
         }
@@ -3093,7 +3231,12 @@ pub struct Guest {
     broken_images   : usize,
     key             : PublisherKey,
     route           : String,
+    /// Main-thread request state for this instance, cleared when a View failure cancels active requests.
     net             : Option<GuestNet>,
+    /// Rolling DevTools call log for this instance, preserved across guest faults.
+    requests        : RequestLog,
+    /// Latest observed connection round-trip time in microseconds.
+    rtt_us          : u64,
 }
 
 impl Guest {
@@ -3171,6 +3314,14 @@ impl Guest {
         self.has_native_code
     }
 
+    pub fn requests(&self) -> &RequestLog {
+        &self.requests
+    }
+
+    pub fn rtt_us(&self) -> u64 {
+        self.rtt_us
+    }
+
     fn lend_job(&mut self, context: FrameContext, is_opening: bool, is_hidden: bool) -> RenderJob {
         let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
         let in_flight = InstanceState::InFlight {
@@ -3205,6 +3356,8 @@ impl Guest {
             wake_at_us: 0,
             route_count: None,
             has_push_activation: false,
+            completion_writes: Vec::new(),
+            written_recv_bytes: 0,
         }
     }
 }
@@ -3229,6 +3382,9 @@ pub struct RenderJob {
     wake_at_us          : u64,
     route_count         : Option<u32>,
     has_push_activation : bool,
+    /// Drained completions with non-empty bodies to copy into the guest heap before `render()`.
+    completion_writes   : Vec<Completion>,
+    written_recv_bytes  : u64,
 }
 
 impl RenderJob {
@@ -3256,9 +3412,19 @@ impl RenderJob {
         }
     }
 
+    /// Total response body bytes queued for heap writeback before `render()`.
+    pub fn calculate_writeback_len(&self) -> usize {
+        (self.completion_writes.iter())
+            .map(|write| write.body.len())
+            .sum()
+    }
+
     pub fn run(&mut self) {
         let started = Instant::now();
-        self.result = self.instance.run_render(self.context, &self.input);
+        self.result = match self.store_completion_bodies() {
+            Ok(()) => self.instance.run_render(self.context, &self.input),
+            Err(fault) => Err(fault),
+        };
         self.guest_us = calculate_elapsed_us(started);
         if self.result.is_ok() {
             let pass0_started = Instant::now();
@@ -3283,6 +3449,17 @@ impl RenderJob {
             self.pass0_us = calculate_elapsed_us(pass0_started);
         }
         self.cost_us = self.guest_us + self.pass0_us;
+    }
+
+    // Drain each `Completion` buffer immediately after copying to avoid holding duplicate copies across `render()`
+    fn store_completion_bodies(&mut self) -> Result<(), GuestFault> {
+        self.written_recv_bytes = 0;
+        for write in self.completion_writes.drain(..) {
+            self.instance
+                .store_heap_bytes(write.recv_ptr, &write.body)?;
+            self.written_recv_bytes += write.body.len() as u64;
+        }
+        Ok(())
     }
 }
 
@@ -3377,8 +3554,15 @@ impl SolveCache {
 }
 
 struct PendingLoad {
-    ticket: u64,
+    link: LoadLink,
     request: LoadRequest,
+}
+
+/// In-flight app load ticket paired with the `NetClient` handle inherited by the loaded `Guest`.
+#[derive(Clone)]
+struct LoadLink {
+    ticket: u64,
+    net: NetClient,
 }
 
 // It waits until the guest was told of every route change
@@ -3402,6 +3586,7 @@ enum ViewSource {
     Address {
         address: GuestAddress,
         typed_host: Option<String>,
+        link: Option<LoadLink>,
     },
     Page(HostPage),
     Catalog(CatalogPage),
@@ -3496,11 +3681,14 @@ fn send_load(
     remote: &RemoteAddress,
     net: &NetClient,
     pins: &mut PinStore,
-) -> Result<u64, LoadError> {
+) -> Result<LoadLink, LoadError> {
     let pin = pins.check_load(remote)?;
     let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
     net.load(remote, pin, ticket);
-    Ok(ticket)
+    Ok(LoadLink {
+        ticket,
+        net: net.clone(),
+    })
 }
 
 fn start_symbol_fetch(

@@ -21,6 +21,30 @@ const EVENT_BYTES: u32 = size_of::<InputEvent>() as u32;
 const SPLICE_BYTES: u32 = size_of::<TextSplice>() as u32;
 const WATCH_ENTRY_BYTES: u32 = size_of::<WatchEntry>() as u32;
 const MIN_EVENT_ROOM: u32 = 1024;
+/// Maximum response body bytes written to the guest heap per frame on a worker after the first completion.
+pub const MAX_WRITEBACK_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
+/// Worker-thread writeback cap, which always delivers at least one completion regardless of body size.
+pub const WORKER_WRITEBACK: WritebackCap = WritebackCap {
+    max_bytes: MAX_WRITEBACK_BYTES_PER_FRAME,
+    hands_first: true,
+};
+
+/// A queued `Cqe` paired with any response body to copy to `recv_ptr` when delivered to the guest.
+pub struct Completion {
+    pub cqe: Cqe,
+    pub recv_ptr: u32,
+    /// Monotonic `RequestLog` row id for this call, or `0` when unlogged.
+    pub request_id: u64,
+    pub body: Vec<u8>,
+}
+
+/// Per-frame limit on completion response bytes copied into the guest heap.
+#[derive(Copy, Clone, Debug)]
+pub struct WritebackCap {
+    pub max_bytes: usize,
+    /// Delivers the first completion even when its body exceeds `max_bytes` (enabled on workers, disabled inline).
+    pub hands_first: bool,
+}
 
 /// The locale, the time zone and the display preferences of the user, which the first frame of every guest receives.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -225,15 +249,18 @@ pub fn calculate_max_inserted(budget: u32, watch_count: usize, route_len: usize)
 
 /// Writes one frame's input region into `out` and populates `context`. Packs `splice`, `watches`, and `route`, then
 /// drains the oldest `completions` into at most half of the remaining budget, followed by as many queued events (with
-/// their text payloads) as fit `budget`, plus the View's held scancodes. Unsent completions and events stay queued in
-/// order for the next frame, and oversized committed text splits on a UTF-8 character boundary.
+/// their text payloads) as fit `budget`, plus the View's held scancodes. Drained completions with non-empty bodies move
+/// into `writes` up to `writeback`. Unsent completions and events stay queued in order for the next frame, and oversized
+/// committed text splits on a UTF-8 character boundary.
 // @INVARIANT `splice`, `watches` and `route` fit `budget`, and every block starts 8-byte aligned, so the region ends at the
 // end of the Frame Arena. `calculate_max_inserted` leaves `MIN_EVENT_ROOM` after them, so 16 completions fit every frame
 pub fn write_input_region(
     splice: Option<&TextSpliceInput<'_>>,
     watches: &[WatchEntry],
     route: &str,
-    completions: Option<&mut VecDeque<Cqe>>,
+    completions: Option<&mut VecDeque<Completion>>,
+    writeback: WritebackCap,
+    writes: &mut Vec<Completion>,
     queue: &mut InputQueue,
     budget: u32,
     arena_end: u32,
@@ -251,8 +278,9 @@ pub fn write_input_region(
         "the splice, the watches and the route fit the input region"
     );
     let cqe_room = budget.saturating_sub(fixed_bytes) / 2;
-    let waiting = completions.as_deref().map_or(0, VecDeque::len);
-    let cqe_count = (cqe_room / CQE_BYTES).min(waiting as u32);
+    let cqe_count = completions.as_deref().map_or(0, |completions| {
+        count_drained_completions(completions, (cqe_room / CQE_BYTES) as usize, writeback)
+    });
     let head_bytes = fixed_bytes + CQE_BYTES * cqe_count;
     let mut events = Vec::new();
     let mut text_bytes = 0;
@@ -293,7 +321,10 @@ pub fn write_input_region(
     out.resize(fixed_bytes as usize, 0);
     if let Some(completions) = completions {
         for completion in completions.drain(..cqe_count as usize) {
-            out.extend_from_slice(bytemuck::bytes_of(&completion));
+            out.extend_from_slice(bytemuck::bytes_of(&completion.cqe));
+            if !completion.body.is_empty() {
+                writes.push(completion);
+            }
         }
     }
     let events_offset = input_base + head_bytes;
@@ -341,6 +372,26 @@ pub fn write_input_region(
     context.events_offset = if events.is_empty() { 0 } else { events_offset };
     context.events_count = events.len() as u32;
     context.scancodes_down = queue.scancodes_down;
+}
+
+// Deliver the first completion unconditionally when `hands_first` is set so a single 16 MB response is not stranded on
+// a worker, then cap total writeback bytes for the frame at `writeback.max_bytes`
+fn count_drained_completions(
+    completions: &VecDeque<Completion>,
+    max_count: usize,
+    writeback: WritebackCap,
+) -> u32 {
+    let mut written = 0;
+    let mut count = 0;
+    for completion in completions.iter().take(max_count) {
+        written += completion.body.len();
+        let may_pass = count == 0 && writeback.hands_first;
+        if !may_pass && written > writeback.max_bytes {
+            break;
+        }
+        count += 1;
+    }
+    count as u32
 }
 
 struct QueuedEvent {
@@ -459,6 +510,91 @@ mod tests {
         assert!(!queue.has_waking_events());
     }
 
+    // Catches an oversized first body stranded behind the worker cap, subsequent bodies exceeding the cap, or drained
+    // bodies omitted from `writes`
+    #[test]
+    fn the_bodies_of_a_frame_stop_at_the_cap_after_the_first_and_the_rest_waits() {
+        const MB: usize = 1024 * 1024;
+        let build = |len: usize, user_data: u64| Completion {
+            cqe: Cqe {
+                user_data,
+                ..Cqe::default()
+            },
+            recv_ptr: 0,
+            request_id: 0,
+            body: vec![1; len],
+        };
+        let mut completions = VecDeque::from([
+            build(16 * MB, 1),
+            build(MB, 2),
+            build(3 * MB, 3),
+            build(MB, 4),
+            build(MB, 5),
+            build(0, 6),
+        ]);
+        let mut context = FrameContext::default();
+        let mut out = Vec::new();
+        let mut write = |completions: &mut VecDeque<Completion>| {
+            let mut writes = Vec::new();
+            write_input_region(
+                None,
+                &[],
+                "",
+                Some(completions),
+                WORKER_WRITEBACK,
+                &mut writes,
+                &mut InputQueue::default(),
+                BUDGET,
+                ARENA_END,
+                &mut context,
+                &mut out,
+            );
+            let lens: Vec<_> = writes.iter().map(|write| write.body.len() / MB).collect();
+            (context.cqe_count, lens)
+        };
+        assert_eq!(write(&mut completions), (1, vec![16]));
+        assert_eq!(write(&mut completions), (2, vec![1, 3]));
+        assert_eq!(write(&mut completions), (3, vec![1, 1]));
+        assert!(completions.is_empty());
+    }
+
+    // Catches an inline main-thread frame draining a body past its cap and stalling the window during heap writeback
+    #[test]
+    fn a_frame_on_the_main_thread_hands_no_body_past_its_cap_and_leaves_it_for_a_worker() {
+        const MB: usize = 1024 * 1024;
+        let inline = WritebackCap {
+            max_bytes: MB,
+            hands_first: false,
+        };
+        let mut completions = VecDeque::from([Completion {
+            cqe: Cqe::default(),
+            recv_ptr: 0,
+            request_id: 0,
+            body: vec![1; 2 * MB],
+        }]);
+        let mut context = FrameContext::default();
+        let mut write = |writeback: WritebackCap, completions: &mut VecDeque<Completion>| {
+            let mut writes = Vec::new();
+            write_input_region(
+                None,
+                &[],
+                "",
+                Some(completions),
+                writeback,
+                &mut writes,
+                &mut InputQueue::default(),
+                BUDGET,
+                ARENA_END,
+                &mut context,
+                &mut Vec::new(),
+            );
+            (context.cqe_count, writes.len())
+        };
+        assert_eq!(write(inline, &mut completions), (0, 0));
+        assert_eq!(completions.len(), 1);
+        assert_eq!(write(WORKER_WRITEBACK, &mut completions), (1, 1));
+    }
+
     // Catches completions that take the room of the events, a block that leaves out completions with room to spare, a block
     // off its place after the route, completions written or kept out of their order, and a block named after the queue
     // emptied
@@ -466,10 +602,15 @@ mod tests {
     fn completions_take_at_most_half_of_the_room_and_the_rest_wait_in_their_order() {
         const COMPLETIONS: u64 = 300;
         const ROOM_BUDGET: u32 = 16 * 1024;
-        let mut completions: VecDeque<Cqe> = (1..=COMPLETIONS)
-            .map(|user_data| Cqe {
-                user_data,
-                ..Cqe::default()
+        let mut completions: VecDeque<Completion> = (1..=COMPLETIONS)
+            .map(|user_data| Completion {
+                cqe: Cqe {
+                    user_data,
+                    ..Cqe::default()
+                },
+                recv_ptr: 0,
+                request_id: 0,
+                body: Vec::new(),
             })
             .collect();
         let mut queue = InputQueue::default();
@@ -477,7 +618,7 @@ mod tests {
         let mut context = FrameContext::default();
         let mut out = Vec::new();
         let route = "/r";
-        let write = |completions: &mut VecDeque<Cqe>,
+        let write = |completions: &mut VecDeque<Completion>,
                      queue: &mut InputQueue,
                      context: &mut FrameContext,
                      out: &mut Vec<u8>| {
@@ -486,6 +627,8 @@ mod tests {
                 &[],
                 route,
                 Some(completions),
+                WORKER_WRITEBACK,
+                &mut Vec::new(),
                 queue,
                 ROOM_BUDGET,
                 ARENA_END,
@@ -558,6 +701,8 @@ mod tests {
             &watches,
             "/a?bc",
             None,
+            WORKER_WRITEBACK,
+            &mut Vec::new(),
             &mut queue,
             budget,
             ARENA_END,
@@ -591,6 +736,8 @@ mod tests {
             &[],
             "",
             None,
+            WORKER_WRITEBACK,
+            &mut Vec::new(),
             &mut queue,
             BUDGET,
             ARENA_END,
@@ -623,6 +770,8 @@ mod tests {
             &[],
             "",
             None,
+            WORKER_WRITEBACK,
+            &mut Vec::new(),
             &mut queue,
             BUDGET,
             ARENA_END,
@@ -637,6 +786,8 @@ mod tests {
             &[],
             "",
             None,
+            WORKER_WRITEBACK,
+            &mut Vec::new(),
             &mut queue,
             BUDGET,
             ARENA_END,
@@ -674,6 +825,8 @@ mod tests {
             &watches,
             &route,
             None,
+            WORKER_WRITEBACK,
+            &mut Vec::new(),
             &mut queue,
             budget,
             ARENA_END,

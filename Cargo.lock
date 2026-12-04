@@ -881,6 +881,7 @@ dependencies = [
  "bytemuck",
  "bytes",
  "ed25519-dalek",
+ "getrandom 0.3.4",
  "image-webp",
  "libc",
  "miniz_oxide 0.8.9",

@@ -19,6 +19,7 @@ nak-ui.workspace = true
 nak-transport.workspace = true
 bytemuck.workspace = true
 bytes.workspace = true
+getrandom.workspace = true
 miniz_oxide.workspace = true
 sha2.workspace = true
 quinn-proto.workspace = true

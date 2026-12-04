@@ -17,7 +17,9 @@ use nakd::{KeyFiles, ServeOptions, Server, ServerLimits, Site};
 
 use super::job::JobKind;
 use super::net_loop::Command;
-use super::{LoadPayload, LoadResult, NetClient, RemoteAddress, Transports, WakeProxy, Worker};
+use super::{
+    CallRequest, LoadPayload, LoadResult, NetClient, RemoteAddress, Transports, WakeProxy, Worker,
+};
 use crate::data_dir::tests::TempDir;
 use crate::pins::HostPin;
 
@@ -45,14 +47,31 @@ impl SentCommands {
 
     /// The tickets of the cancels the client sent since the last read.
     pub(crate) fn collect_cancels(&self) -> Vec<u64> {
-        let commands = self.commands.try_iter();
-        commands
-            .filter_map(|command| match command {
-                Command::Cancel { ticket } => Some(ticket),
-                _ => None,
-            })
-            .collect()
+        self.collect().cancels
     }
+
+    /// The calls, the cancels and the dropped instances the client sent since the last read.
+    pub(crate) fn collect(&self) -> SentRequests {
+        let mut sent = SentRequests::default();
+        for command in self.commands.try_iter() {
+            match command {
+                Command::Call {
+                    ticket, request, ..
+                } => sent.calls.push((ticket, *request)),
+                Command::Cancel { ticket } => sent.cancels.push(ticket),
+                Command::DropInstance { instance } => sent.drops.push(instance),
+                _ => {}
+            }
+        }
+        sent
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SentRequests {
+    pub(crate) calls: Vec<(u64, CallRequest)>,
+    pub(crate) cancels: Vec<u64>,
+    pub(crate) drops: Vec<u64>,
 }
 
 pub(crate) struct LocalServer {
@@ -67,18 +86,21 @@ impl LocalServer {
     }
 
     pub(crate) fn start_with_limits(target: &Path, key: &[u8; 32], limits: ServerLimits) -> Self {
+        Self::start_with_router(target, key, limits, nakd::Router::new())
+    }
+
+    pub(crate) fn start_with_router(
+        target: &Path,
+        key: &[u8; 32],
+        limits: ServerLimits,
+        router: nakd::Router,
+    ) -> Self {
         let keys = Self::create_key_dir();
         let key_path = keys.path.join("publisher.key");
         fs::write(&key_path, key).expect("write the publisher key");
         let now_secs = SystemClock.unix_secs().unwrap();
-        Self::launch(
-            target,
-            key,
-            keys,
-            KeyFiles::Publisher(key_path),
-            now_secs,
-            limits,
-        )
+        let files = KeyFiles::Publisher(key_path);
+        Self::launch(target, key, keys, files, now_secs, limits, router)
     }
 
     pub(crate) fn start_expired(target: &Path, key: &[u8; 32]) -> Self {
@@ -101,7 +123,16 @@ impl LocalServer {
             cert: cert_path,
             server_key,
         };
-        Self::launch(target, key, keys, files, started, ServerLimits::default())
+        let limits = ServerLimits::default();
+        Self::launch(
+            target,
+            key,
+            keys,
+            files,
+            started,
+            limits,
+            nakd::Router::new(),
+        )
     }
 
     pub(crate) fn port(&self) -> u16 {
@@ -132,6 +163,7 @@ impl LocalServer {
         files: KeyFiles,
         now_secs: u64,
         limits: ServerLimits,
+        router: nakd::Router,
     ) -> Self {
         let options = ServeOptions {
             target: target.to_owned(),
@@ -142,7 +174,7 @@ impl LocalServer {
             upstreams: Vec::new(),
         };
         let site = Site::prepare(&options, now_secs).expect("nakd accepts the test folder");
-        let server = Server::start(&site, nakd::Router::new()).expect("nakd binds a loopback port");
+        let server = Server::start(&site, router).expect("nakd binds a loopback port");
         Self {
             server: Some(server),
             _keys: keys,
@@ -197,11 +229,11 @@ pub(crate) fn build_recording_client() -> (NetClient, SentCommands) {
         results,
         wake: WakeProxy::default(),
         transports: Transports::BOTH,
-        worker: OnceLock::from(Some(Worker {
+        worker: Arc::new(OnceLock::from(Some(Worker {
             commands,
             waker,
             thread: None,
-        })),
+        }))),
     };
     let sent = SentCommands {
         commands: received,

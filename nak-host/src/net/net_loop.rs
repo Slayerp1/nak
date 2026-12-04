@@ -23,10 +23,14 @@ use super::connection::{
 };
 use super::job::{Job, JobKind, JobProgress, Reply, Sent};
 use super::{
-    Fetched, FetchedBody, LoadError, LoadPayload, LoadResult, LoadTimings, RemoteLoad, Transports,
-    WakeProxy, build_failure, notify,
+    CallRequest, CallResult, Fetched, FetchedBody, LoadError, LoadPayload, LoadResult, LoadTimings,
+    RemoteLoad, Transports, WakeProxy, build_failure, notify,
 };
 use crate::pins::HostPin;
+use nak_abi::queue::{CQE_0RTT_USED, CQE_DEGRADED};
+use nak_abi::wire::{
+    ERR_BODY_IGNORED, ERR_BUSY, ERR_CANCELLED, ERR_VIEW_CLOSED, TRANSPORT_ERR_QUIC_UNAVAILABLE,
+};
 use nak_transport::{
     Clock, ConnectRacer, RacerAction, SystemClock, TLS_MUX_SCRATCH_SIZE, TlsMux, Transport,
     UDP_RECV_BATCH_SIZE, UDP_RECV_BUFFER_SIZE, UdpPort, UdpRecvOutcome, build_client_quic_config,
@@ -37,7 +41,6 @@ const WAKER: Token = Token(0);
 const UDP_TOKENS: [Token; 2] = [Token(1), Token(2)];
 const FIRST_TCP: usize = 16;
 const EVENT_CAPACITY: usize = 64;
-const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const UDP_RETRY_PAUSE: Duration = Duration::from_millis(100);
 const MAX_CACHED_ORIGINS: usize = 64;
 const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
@@ -47,6 +50,16 @@ const TURN_BUDGET: TurnBudget = TurnBudget {
     udp_datagrams: UDP_DATAGRAMS_PER_TURN,
 };
 const MICROS_PER_SEC: f64 = 1e6;
+const BUSY_BUCKET_HALVES: u32 = 64;
+const BUSY_RETRY_FLOOR_HALVES: u32 = 32;
+const BUSY_TOKEN_HALVES: u32 = 2;
+const BUSY_ANSWER_HALVES: u32 = 1;
+const MAX_BUSY_RETRIES: u32 = 3;
+const BUSY_RETRY_BASE: Duration = Duration::from_millis(100);
+const MAX_BUSY_RETRY_WAIT: Duration = Duration::from_secs(2);
+const ORPHAN_ACTION_WAIT: Duration = Duration::from_secs(5);
+const RETIRED_CONNECTION: &str =
+    "connection closed because a pinned request expected a different publisher key";
 
 pub(super) enum Command {
     Load {
@@ -55,8 +68,17 @@ pub(super) enum Command {
         pin: Option<HostPin>,
         kind: JobKind,
     },
+    Call {
+        ticket: u64,
+        remote: RemoteAddress,
+        pin: Option<HostPin>,
+        request: Box<CallRequest>,
+    },
     Cancel {
         ticket: u64,
+    },
+    DropInstance {
+        instance: u64,
     },
     Stop,
     #[cfg(test)]
@@ -82,6 +104,10 @@ pub(super) struct NetLoop {
     buffers          : Buffers,
     ready_reads      : VecDeque<Token>,
     ready_udp        : VecDeque<usize>,
+    /// Samples a `Busy` retry delay up to the given cap (overridden in deterministic tests).
+    draw_wait        : fn(Duration) -> Duration,
+    /// Set once `Stop` arrives so the loop drains remaining orphaned `ACTION` streams and exits.
+    is_stopping      : bool,
 }
 
 impl NetLoop {
@@ -117,6 +143,8 @@ impl NetLoop {
             },
             ready_reads: VecDeque::new(),
             ready_udp: VecDeque::new(),
+            draw_wait: draw_random_wait,
+            is_stopping: false,
         })
     }
 
@@ -138,7 +166,7 @@ impl NetLoop {
                 && error.kind() != ErrorKind::Interrupted
             {
                 eprintln!("[nak] network poll failed: {error}");
-                self.shut_down(&LoadError::Io(format!("network poll failed: {error}")));
+                self.shut_down(&format!("network poll failed: {error}"));
                 return;
             }
             if !self.run_turn(&events, Instant::now(), TURN_BUDGET) {
@@ -147,9 +175,9 @@ impl NetLoop {
         }
     }
 
-    /// One turn reads at most `budget` from each socket that holds bytes. A socket still readable after its budget waits
-    /// in a ready list for the next turn, since `mio` reports it once, so the commands, the timeouts and the expiry of
-    /// loads run between turns whatever a peer sends. Returns `false` on `Stop`.
+    /// Reads up to `budget` per ready socket and re-queues sockets with unread bytes so `mio` edge events cannot starve
+    /// commands, timeouts, or job expiry. Returns `false` after `Stop` once all orphaned `ACTION` streams have finished
+    /// and the final stop frames have flushed.
     fn run_turn(&mut self, events: &Events, now: Instant, budget: TurnBudget) -> bool {
         if self.udp_paused_until.is_some_and(|at| now >= at) {
             self.udp_paused_until = None;
@@ -167,25 +195,23 @@ impl NetLoop {
                 token if UDP_TOKENS.contains(&token) => {
                     self.serve_udp(token.0 - UDP_TOKENS[0].0, runs_read, runs_write);
                 }
-                token => self.serve_tcp(token, runs_read, runs_write),
+                token => self.serve_tcp(token, runs_read, runs_write, now),
             }
         }
         // A kernel batch holds one datagram on Windows and 32 on Linux, so both read the same count a turn
         self.drain_udp(now, budget.udp_datagrams.div_ceil(UDP_RECV_BATCH_SIZE));
         self.drain_reads(now, budget.tcp_bytes);
-        if !self.take_commands(now) {
-            return false;
-        }
+        self.take_commands(now);
         self.take_lookups(now);
         self.handle_timeouts(now);
         let mut origins = mem::take(&mut self.origins);
         origins.retain(|key, origin| self.step_origin(key, origin, now));
         self.origins = origins;
         self.flush(now);
-        true
+        !self.is_stopping || self.origins.values().any(|origin| !origin.jobs.is_empty())
     }
 
-    fn take_commands(&mut self, now: Instant) -> bool {
+    fn take_commands(&mut self, now: Instant) {
         loop {
             match self.commands.try_recv() {
                 Ok(Command::Load {
@@ -194,17 +220,29 @@ impl NetLoop {
                     pin,
                     kind,
                 }) => self.start_job(ticket, &remote, pin, kind, now),
+                Ok(Command::Call {
+                    ticket,
+                    remote,
+                    pin,
+                    request,
+                }) => self.start_job(ticket, &remote, pin, JobKind::Call(request), now),
                 Ok(Command::Cancel { ticket }) => self.cancel_job(ticket),
-                Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return false,
-                Err(TryRecvError::Empty) => return true,
+                Ok(Command::DropInstance { instance }) => self.drop_instance(instance, now),
+                Ok(Command::Stop) | Err(TryRecvError::Disconnected) => {
+                    if !self.is_stopping {
+                        self.stop(now);
+                    }
+                    return;
+                }
+                Err(TryRecvError::Empty) => return,
                 #[cfg(test)]
                 Ok(Command::CloseConnections) => self.close_idle_connections(now),
             }
         }
     }
 
-    /// A job whose pin refuses the key the origin connected with retires that origin, so its jobs race again on a fresh
-    /// handshake and a failure page shows the key of that handshake.
+    /// Retires the active origin when a load's pin rejects its key so remaining jobs re-race on a fresh handshake.
+    /// Calls keep their pin on the `Job` without updating `Origin::pin` or retiring the origin.
     fn start_job(
         &mut self,
         ticket: u64,
@@ -218,8 +256,11 @@ impl NetLoop {
             port: remote.port(),
             expected: remote.key().copied(),
         };
-        let job = Job::new(ticket, kind, remote.route(), now);
-        let is_other = pin.is_some_and(|pin| self.has_other_identity(&key, &pin.genesis));
+        let mut job = Job::new(ticket, kind, remote.route(), now);
+        job.pin = pin;
+        let is_call = matches!(job.kind, JobKind::Call(_));
+        let origin_pin = if is_call { None } else { pin };
+        let is_other = origin_pin.is_some_and(|pin| self.has_other_identity(&key, &pin.genesis));
         if is_other {
             self.configs.forget(&key);
         }
@@ -230,22 +271,27 @@ impl NetLoop {
             let mut origin = self.origins.remove(&key).expect("checked above");
             let phase = mem::replace(&mut origin.phase, Phase::Resolving);
             self.retire_phase(&key, phase, now);
-            origin.forget_sent(Transport::Quic);
-            origin.forget_sent(Transport::Tcp);
+            let lost = LoadError::Io(RETIRED_CONNECTION.to_owned());
+            origin.keep_jobs_to_race_again(&lost, &self.results, &self.wake);
             origin
         } else if let Some(origin) = self.origins.get_mut(&key) {
             origin.jobs.push(job);
-            origin.pin = pin;
+            if !is_call {
+                origin.pin = pin;
+            }
             return;
         } else {
             Origin {
                 jobs: Vec::new(),
                 phase: Phase::Resolving,
-                pin,
+                pin: None,
+                busy_tokens: BUSY_BUCKET_HALVES,
             }
         };
         origin.jobs.push(job);
-        origin.pin = pin;
+        if !is_call {
+            origin.pin = pin;
+        }
         match self.start_lookup(&key, now) {
             Ok(phase) => {
                 origin.phase = phase;
@@ -309,11 +355,55 @@ impl NetLoop {
             if let Some(at) = origin.jobs.iter().position(|job| job.ticket == ticket) {
                 let job = origin.jobs.remove(at);
                 if let Some(sent) = job.sent {
-                    origin.phase.abandon(sent.stream);
+                    origin.phase.abandon(sent.stream, ERR_CANCELLED);
                 }
                 origin.clear_idle_probe();
                 return;
             }
+        }
+    }
+
+    /// Cancels in-flight calls for a dropped guest instance without reporting completions. A fully sent `ACTION` that has
+    /// not received response bytes stays open up to `ORPHAN_ACTION_WAIT` (bounded by its deadline) so a save submitted
+    /// right before closing still executes, then stops with `ERR_BODY_IGNORED` once the response header arrives.
+    fn drop_instance(&mut self, instance: u64, now: Instant) {
+        self.drop_jobs(now, |job| job.instance() == Some(instance));
+    }
+
+    /// Cancels all loads and non-orphan calls on window close, retaining fully sent unanswered `ACTION` streams until
+    /// their response starts or `ORPHAN_ACTION_WAIT` elapses.
+    fn stop(&mut self, now: Instant) {
+        self.is_stopping = true;
+        self.drop_jobs(now, |_| true);
+    }
+
+    /// Drops every matching load or call with `ERR_VIEW_CLOSED`, except fully sent unanswered `ACTION` calls, which stay
+    /// open as bounded orphans.
+    fn drop_jobs(&mut self, now: Instant, is_dropped: impl Fn(&Job) -> bool) {
+        for origin in self.origins.values_mut() {
+            let Origin { jobs, phase, .. } = origin;
+            let mut index = 0;
+            while index < jobs.len() {
+                let job = &mut jobs[index];
+                if job.is_orphaned || !is_dropped(job) {
+                    index += 1;
+                    continue;
+                }
+                let is_whole = job
+                    .sent
+                    .is_some_and(|sent| phase.has_sent_whole(sent.stream));
+                if job.is_action() && is_whole && job.first_byte_at.is_none() {
+                    job.is_orphaned = true;
+                    job.deadline = job.deadline.min(now + ORPHAN_ACTION_WAIT);
+                    index += 1;
+                    continue;
+                }
+                let job = jobs.remove(index);
+                if let Some(sent) = job.sent {
+                    phase.abandon(sent.stream, ERR_VIEW_CLOSED);
+                }
+            }
+            origin.clear_idle_probe();
         }
     }
 
@@ -490,7 +580,7 @@ impl NetLoop {
             .registry()
             .register(&mut socket, token, Interest::READABLE | Interest::WRITABLE)
             .map_err(|error| error.to_string())?;
-        let tcp = TcpConn::new(token, socket, TlsMux::new(tls, now));
+        let tcp = TcpConn::new(token, socket, TlsMux::new(tls, now), now);
         Ok(Conn::new(Link::Tcp(Box::new(tcp)), now))
     }
 
@@ -559,13 +649,13 @@ impl NetLoop {
             })
     }
 
-    fn serve_tcp(&mut self, token: Token, runs_read: bool, runs_write: bool) {
+    fn serve_tcp(&mut self, token: Token, runs_read: bool, runs_write: bool, now: Instant) {
         if runs_write {
             let Self {
                 origins, buffers, ..
             } = self;
             if let Some(conn) = find_tcp(origins, token) {
-                conn.serve_write(&mut buffers.scratch);
+                conn.serve_write(&mut buffers.scratch, now);
             }
         }
         if runs_read && !self.ready_reads.contains(&token) {
@@ -606,6 +696,7 @@ impl NetLoop {
             .values_mut()
             .flat_map(|origin| origin.phase.conns_mut())
         {
+            conn.send_due_ping(now);
             match &mut conn.link {
                 Link::Quic(quic) => {
                     if is_due(quic.connection.poll_timeout()) {
@@ -640,6 +731,9 @@ impl NetLoop {
             return false;
         };
         origin.phase = phase;
+        origin.fail_quic_only_jobs(self.transports.quic, &self.results, &self.wake);
+        origin.fail_other_key_calls(&self.results, &self.wake);
+        origin.update_keep_alive(now);
         origin.clear_idle_probe();
         self.retire_idle_tcp_side(key, origin, now);
         if origin.jobs.is_empty() && !matches!(origin.phase, Phase::Live { .. }) {
@@ -671,8 +765,9 @@ impl NetLoop {
                 self.lose(key, &mut race, transport, error, origin, conn, now);
                 continue;
             }
-            if conn.can_send_early() && self.configs.allows_early(key, origin.pin.as_ref()) {
-                origin.send_jobs(&mut conn, true, now, false);
+            if conn.can_send_early() {
+                let identity = self.configs.find_last_identity(key);
+                origin.send_jobs(&mut conn, Some(identity), now, false);
             }
             let mut is_connected = false;
             let mut failure = None;
@@ -700,7 +795,14 @@ impl NetLoop {
                         failure = Some(error);
                         break;
                     }
-                    signal => origin.deliver(&mut conn, signal, now, &self.results, &self.wake),
+                    signal => origin.deliver(
+                        &mut conn,
+                        signal,
+                        now,
+                        &self.results,
+                        &self.wake,
+                        self.draw_wait,
+                    ),
                 }
             }
             if let Some(error @ AttemptError::PinMismatch { .. }) = failure {
@@ -737,7 +839,7 @@ impl NetLoop {
                 if let Some(quic) = &mut side {
                     origin.take_back_sent(quic);
                 }
-                origin.send_jobs(&mut main, false, now, false);
+                origin.send_jobs(&mut main, None, now, false);
                 RaceStep::Won { main, side }
             }
             ConnectRacer::Lost => RaceStep::Lost(race),
@@ -827,7 +929,14 @@ impl NetLoop {
                     failure = Some(error);
                     break;
                 }
-                signal => origin.deliver(&mut main, signal, now, &self.results, &self.wake),
+                signal => origin.deliver(
+                    &mut main,
+                    signal,
+                    now,
+                    &self.results,
+                    &self.wake,
+                    self.draw_wait,
+                ),
             }
         }
         if !origin.has_jobs_on(main.transport()) {
@@ -896,7 +1005,7 @@ impl NetLoop {
             return Some(side);
         }
         mem::swap(main, &mut side);
-        origin.send_jobs(main, false, now, false);
+        origin.send_jobs(main, None, now, false);
         Some(side)
     }
 
@@ -916,7 +1025,14 @@ impl NetLoop {
                     origin.keep_jobs_sent_on(Transport::Tcp, &error, &self.results, &self.wake);
                     return None;
                 }
-                signal => origin.deliver(&mut side, signal, now, &self.results, &self.wake),
+                signal => origin.deliver(
+                    &mut side,
+                    signal,
+                    now,
+                    &self.results,
+                    &self.wake,
+                    self.draw_wait,
+                ),
             }
         }
         Some(side)
@@ -940,7 +1056,7 @@ impl NetLoop {
             }
             return self.race_again(key, origin, now);
         }
-        origin.send_jobs(&mut main, false, now, true);
+        origin.send_jobs(&mut main, None, now, true);
         Some(Phase::Live { main, side })
     }
 
@@ -1100,7 +1216,8 @@ impl NetLoop {
         }
         for origin in self.origins.values_mut() {
             for job in &origin.jobs {
-                take(Some(job.started + LOAD_TIMEOUT));
+                take(Some(job.deadline));
+                take(job.retry_at);
             }
             if let Phase::Racing(race) = &origin.phase {
                 take(race.racer.poll_timeout());
@@ -1110,6 +1227,7 @@ impl NetLoop {
                     take(Some(conn.started + HANDSHAKE_TIMEOUT));
                 }
                 take(conn.find_probe_deadline());
+                take(conn.find_ping_deadline());
                 match &mut conn.link {
                     Link::Quic(quic) => take(quic.connection.poll_timeout()),
                     Link::Tcp(tcp) => {
@@ -1125,18 +1243,26 @@ impl NetLoop {
         next
     }
 
-    fn shut_down(&mut self, error: &LoadError) {
+    /// Fails all queued and active jobs with `reason`, reporting unsent jobs as connect failures and sent jobs as lost
+    /// connections.
+    fn shut_down(&mut self, reason: &str) {
+        let unsent = LoadError::Connect(reason.to_owned());
+        let error = &LoadError::Io(reason.to_owned());
         while let Ok(command) = self.commands.try_recv() {
-            if let Command::Load { ticket, kind, .. } = command {
-                notify(
-                    &self.results,
-                    &self.wake,
-                    build_failure(ticket, &kind, error),
-                );
-            }
+            let failure = match command {
+                Command::Load { ticket, kind, .. } => build_failure(ticket, &kind, error),
+                Command::Call {
+                    ticket, request, ..
+                } => build_failure(ticket, &JobKind::Call(request), &unsent),
+                _ => continue,
+            };
+            notify(&self.results, &self.wake, failure);
         }
-        for (_, mut origin) in self.origins.drain() {
-            origin.fail_jobs(error, &self.results, &self.wake);
+        for (_, origin) in self.origins.drain() {
+            for job in origin.jobs {
+                let error = if job.sent.is_none() { &unsent } else { error };
+                report_failure(&self.results, &self.wake, &job, error);
+            }
         }
     }
 
@@ -1212,6 +1338,40 @@ fn calculate_us(from: Instant, to: Instant) -> f64 {
     to.saturating_duration_since(from).as_secs_f64() * MICROS_PER_SEC
 }
 
+fn draw_random_wait(cap: Duration) -> Duration {
+    let cap_ns = cap.as_nanos() as u64;
+    let random = getrandom::u64().unwrap_or(cap_ns / 2);
+    Duration::from_nanos(random % (cap_ns + 1))
+}
+
+/// Upper bound (`min(2 s, 100 ms * 2^retry)`) on the jittered backoff before `Busy` retry attempt `retry`.
+fn calculate_busy_wait_cap(retry: u32) -> Duration {
+    (BUSY_RETRY_BASE * 2u32.pow(retry)).min(MAX_BUSY_RETRY_WAIT)
+}
+
+/// Sends a terminal job failure unless `job` is an orphaned `ACTION` whose instance already dropped.
+fn report_failure(results: &Sender<LoadResult>, wake: &WakeProxy, job: &Job, error: &LoadError) {
+    if job.is_orphaned {
+        return;
+    }
+    let mut failure = build_failure(job.ticket, &job.kind, error);
+    if let LoadPayload::Call(result) = &mut failure.payload {
+        mark_call_result(job, result);
+    }
+    notify(results, wake, failure);
+}
+
+/// Populates `CQE_DEGRADED` (when sent over TCP), `CQE_0RTT_USED` (when sent in early data), and `rtt_us` on `result`.
+fn mark_call_result(job: &Job, result: &mut CallResult) {
+    if job.last_transport == Some(Transport::Tcp) {
+        result.flags |= CQE_DEGRADED;
+    }
+    if job.sent.is_some_and(|sent| sent.is_early) {
+        result.flags |= CQE_0RTT_USED;
+    }
+    result.rtt_us = job.rtt_us;
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct OriginKey {
     host: Host,
@@ -1253,21 +1413,53 @@ enum RaceStep {
 struct Origin {
     jobs: Vec<Job>,
     phase: Phase,
-    /// The pin the newest job of the origin brought, which every connection of the origin is judged by.
+    /// Expected publisher key from the latest load on this origin, checked against every handshake.
     pin: Option<HostPin>,
+    /// Per-origin `Busy` retry budget in half-tokens. Each `Busy` spends one token, each answer refunds half a token
+    /// (plus the token from the last `Busy` when a retried job succeeds), and retries require a balance above
+    /// `BUSY_RETRY_FLOOR_HALVES`.
+    busy_tokens: u32,
 }
 
 impl Origin {
-    /// Starts a liveness probe whenever new requests are sent over an existing idle QUIC connection.
-    fn send_jobs(&mut self, conn: &mut Conn, is_early: bool, now: Instant, is_reused: bool) {
+    /// Opens streams for ready unsent jobs on `conn` and starts a liveness probe when reusing an idle QUIC connection.
+    /// Pinned jobs enter `0-RTT` only when `early` matches `pin.genesis`, and calls require `conn.publisher` to match
+    /// `pin.genesis`. Jobs in `Busy` backoff, `1-RTT`-only jobs during `0-RTT`, and `quic_only` jobs on TCP wait.
+    fn send_jobs(
+        &mut self,
+        conn: &mut Conn,
+        early: Option<Option<[u8; 32]>>,
+        now: Instant,
+        is_reused: bool,
+    ) {
         let mut has_sent = false;
+        let is_early = early.is_some();
+        let is_tcp = conn.transport() == Transport::Tcp;
+        let rtt_us = conn.find_rtt().map(|rtt| rtt.as_micros() as u64);
         for job in self.jobs.iter_mut().filter(|job| job.sent.is_none()) {
-            let request = job.build_request(is_early);
-            let len = request.len();
-            let Some(stream) = conn.open(request) else {
+            let is_waiting = job.retry_at.is_some();
+            let is_key_shown = match (job.pin, early) {
+                (None, _) => true,
+                (Some(pin), Some(identity)) => identity == Some(pin.genesis),
+                (Some(pin), None) => {
+                    !matches!(job.kind, JobKind::Call(_)) || conn.publisher == Some(pin.genesis)
+                }
+            };
+            if is_waiting
+                || !is_key_shown
+                || (is_early && !job.can_go_early())
+                || (is_tcp && job.is_quic_only())
+            {
+                continue;
+            }
+            let head = job.build_request_head(is_early);
+            let body = job.request_body();
+            let len = head.len() + body.len();
+            let Some(stream) = conn.open(head, body, job.calculate_response_credit()) else {
                 break;
             };
             job.mark_sent(Sent { stream, is_early }, len);
+            job.rtt_us = rtt_us.unwrap_or(job.rtt_us);
             has_sent = true;
         }
         if has_sent && is_reused {
@@ -1301,10 +1493,117 @@ impl Origin {
             if let Some(sent) = job.sent
                 && sent.stream.transport() == conn.transport()
             {
-                conn.abandon(sent.stream);
+                conn.abandon(sent.stream, ERR_CANCELLED);
                 job.sent = None;
             }
         }
+    }
+
+    /// Immediately fails unsent `quic_only` jobs when QUIC is disabled or the origin has neither a live QUIC connection
+    /// nor a QUIC handshake in progress.
+    fn fail_quic_only_jobs(
+        &mut self,
+        has_quic: bool,
+        results: &Sender<LoadResult>,
+        wake: &WakeProxy,
+    ) {
+        let has_quic_conn = |conn: &Conn| conn.transport() == Transport::Quic;
+        let can_reach_quic = has_quic
+            && match &self.phase {
+                Phase::Resolving => true,
+                Phase::Racing(race) => race.quic.is_some(),
+                Phase::Live { main, side } => {
+                    has_quic_conn(main) || side.as_ref().is_some_and(has_quic_conn)
+                }
+            };
+        if can_reach_quic {
+            return;
+        }
+        self.jobs.retain(|job| {
+            if job.sent.is_some() || !job.is_quic_only() {
+                return true;
+            }
+            let mut result = CallResult::fail(TRANSPORT_ERR_QUIC_UNAVAILABLE);
+            mark_call_result(job, &mut result);
+            let payload = LoadPayload::Call(result);
+            let ticket = job.ticket;
+            notify(results, wake, LoadResult { ticket, payload });
+            false
+        });
+    }
+
+    /// Fails unsent calls whose pinned guest key differs from the live `main` connection's publisher key (`step_quic_side`
+    /// retires any `side` connection that presents a different key).
+    fn fail_other_key_calls(&mut self, results: &Sender<LoadResult>, wake: &WakeProxy) {
+        let Origin { jobs, phase, .. } = self;
+        let Phase::Live { main, .. } = phase else {
+            return;
+        };
+        let Some(shown) = main.publisher else {
+            return;
+        };
+        let shows = |genesis: [u8; 32]| shown == genesis;
+        jobs.retain(|job| {
+            let is_waiting_call = job.sent.is_none() && matches!(job.kind, JobKind::Call(_));
+            let Some(pin) = job.pin.filter(|_| is_waiting_call) else {
+                return true;
+            };
+            if shows(pin.genesis) {
+                return true;
+            }
+            report_failure(results, wake, job, &LoadError::KeyMismatch);
+            false
+        });
+    }
+
+    /// Enables keep-alive pings on each transport that currently carries a call past `LONG_CALL_TIMEOUT`.
+    fn update_keep_alive(&mut self, now: Instant) {
+        let carries_long_call = |transport: Transport| {
+            self.jobs.iter().any(|job| {
+                job.needs_keep_alive()
+                    && job
+                        .sent
+                        .is_some_and(|sent| sent.stream.transport() == transport)
+            })
+        };
+        let wants = [Transport::Quic, Transport::Tcp].map(carries_long_call);
+        for conn in self.phase.conns_mut() {
+            let is_active = match conn.transport() {
+                Transport::Quic => wants[0],
+                Transport::Tcp => wants[1],
+            };
+            conn.set_keep_alive(is_active, now);
+        }
+    }
+
+    /// Schedules a jittered retry for `jobs[index]` after `Busy`, or fails it with `LoadError::Busy` when the origin
+    /// retry budget is depleted, `MAX_BUSY_RETRIES` is reached, or the backoff exceeds `job.deadline`.
+    fn retry_busy(
+        &mut self,
+        index: usize,
+        now: Instant,
+        results: &Sender<LoadResult>,
+        wake: &WakeProxy,
+        draw_wait: fn(Duration) -> Duration,
+    ) {
+        let may_retry = self.busy_tokens > BUSY_RETRY_FLOOR_HALVES;
+        self.busy_tokens = self.busy_tokens.saturating_sub(BUSY_TOKEN_HALVES);
+        #[cfg(test)]
+        LOWEST_BUSY_TOKEN_HALVES.fetch_min(self.busy_tokens, std::sync::atomic::Ordering::Relaxed);
+        let job = &mut self.jobs[index];
+        if may_retry && job.busy_retries < MAX_BUSY_RETRIES {
+            let retry_at = now + draw_wait(calculate_busy_wait_cap(job.busy_retries));
+            if retry_at <= job.deadline {
+                #[cfg(test)]
+                BUSY_RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                job.busy_retries += 1;
+                job.sent = None;
+                job.retry_at = Some(retry_at);
+                return;
+            }
+        }
+        let job = self.jobs.remove(index);
+        report_failure(results, wake, &job, &LoadError::Busy);
     }
 
     fn forget_sent(&mut self, transport: Transport) {
@@ -1318,6 +1617,7 @@ impl Origin {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn deliver(
         &mut self,
         conn: &mut Conn,
@@ -1325,10 +1625,11 @@ impl Origin {
         now: Instant,
         results: &Sender<LoadResult>,
         wake: &WakeProxy,
+        draw_wait: fn(Duration) -> Duration,
     ) {
         let (stream, bytes_len) = match &signal {
             Signal::Bytes { stream, bytes } => (*stream, bytes.len()),
-            Signal::End { stream } | Signal::Reset { stream } => (*stream, 0),
+            Signal::End { stream } | Signal::Reset { stream, .. } => (*stream, 0),
             Signal::Connected { .. } | Signal::Failed(_) => return,
         };
         let Some(index) = self
@@ -1339,32 +1640,60 @@ impl Origin {
             return;
         };
         let job = &mut self.jobs[index];
+        if job.is_orphaned {
+            conn.abandon(stream, ERR_BODY_IGNORED);
+            self.jobs.remove(index);
+            return;
+        }
         let progress = match signal {
             Signal::Bytes { bytes, .. } => job.take(&bytes, now),
             Signal::End { .. } => job.end(),
+            Signal::Reset { code, .. }
+                if code == u64::from(ERR_BUSY) && job.retries_busy_reset() =>
+            {
+                JobProgress::Busy
+            }
             _ => JobProgress::Failed(LoadError::Truncated),
         };
+        if let Some(rtt) = conn.find_rtt() {
+            job.rtt_us = rtt.as_micros() as u64;
+        }
+        let rtt_us = job.rtt_us;
         match progress {
             JobProgress::Waiting => {
                 if bytes_len > 0 {
-                    conn.consume(stream, bytes_len, now);
+                    conn.consume(stream, bytes_len, job.read_window(), now);
                 }
             }
             JobProgress::Resend => {
-                conn.abandon(stream);
+                conn.abandon(stream, ERR_CANCELLED);
                 job.has_retried = true;
                 job.sent = None;
-                self.send_jobs(conn, false, now, false);
+                self.send_jobs(conn, None, now, false);
+            }
+            JobProgress::Busy => {
+                conn.abandon(stream, ERR_CANCELLED);
+                self.retry_busy(index, now, results, wake, draw_wait);
             }
             JobProgress::Done(reply) => {
-                conn.abandon(stream);
+                conn.abandon(stream, reply.stop_code());
                 let job = self.jobs.remove(index);
+                if reply.is_answer() {
+                    let returned = if job.busy_retries > 0 {
+                        BUSY_TOKEN_HALVES
+                    } else {
+                        0
+                    };
+                    self.busy_tokens =
+                        (self.busy_tokens + BUSY_ANSWER_HALVES + returned).min(BUSY_BUCKET_HALVES);
+                }
+                let sent_early = job.sent.is_some_and(|sent| sent.is_early);
                 let payload = match reply {
                     Reply::Image { body, slug } => {
                         LoadPayload::Load(Ok(Fetched::App(FetchedBody {
                             body,
                             publisher: conn.publisher.unwrap_or_default(),
-                            sent_early: job.sent.is_some_and(|sent| sent.is_early),
+                            sent_early,
                             load: RemoteLoad {
                                 slug,
                                 tx_bytes: job.tx_bytes,
@@ -1380,6 +1709,7 @@ impl Origin {
                                     ),
                                     total_us: calculate_us(job.started, now),
                                 },
+                                rtt_us,
                             },
                         })))
                     }
@@ -1391,6 +1721,10 @@ impl Origin {
                         }
                     }
                     Reply::Symbols(table) => LoadPayload::Symbol(table),
+                    Reply::Call { mut result, .. } => {
+                        mark_call_result(&job, &mut result);
+                        LoadPayload::Call(result)
+                    }
                 };
                 notify(
                     results,
@@ -1402,27 +1736,34 @@ impl Origin {
                 );
             }
             JobProgress::Failed(error) => {
-                conn.abandon(stream);
+                conn.abandon(stream, ERR_CANCELLED);
                 let job = self.jobs.remove(index);
-                notify(results, wake, build_failure(job.ticket, &job.kind, &error));
+                report_failure(results, wake, &job, &error);
             }
         }
     }
 
+    /// Fails expired jobs and clears due `Busy` backoff timestamps so jobs waiting for a connection do not leave stale
+    /// retry deadlines in `find_next_deadline`.
     fn expire_jobs(&mut self, now: Instant, results: &Sender<LoadResult>, wake: &WakeProxy) {
         let mut index = 0;
         while index < self.jobs.len() {
-            if self.jobs[index].started + LOAD_TIMEOUT <= now {
+            let job = &mut self.jobs[index];
+            if job.deadline <= now {
                 let job = self.jobs.remove(index);
                 if let Some(sent) = job.sent {
-                    self.phase.abandon(sent.stream);
+                    let code = if job.is_orphaned {
+                        ERR_VIEW_CLOSED
+                    } else {
+                        ERR_CANCELLED
+                    };
+                    self.phase.abandon(sent.stream, code);
                 }
-                notify(
-                    results,
-                    wake,
-                    build_failure(job.ticket, &job.kind, &LoadError::TimedOut),
-                );
+                report_failure(results, wake, &job, &LoadError::TimedOut);
             } else {
+                if job.retry_at.is_some_and(|at| at <= now) {
+                    job.retry_at = None;
+                }
                 index += 1;
             }
         }
@@ -1438,7 +1779,7 @@ impl Origin {
             if job.spend_retry() {
                 self.jobs.push(job);
             } else {
-                notify(results, wake, build_failure(job.ticket, &job.kind, error));
+                report_failure(results, wake, &job, error);
             }
         }
     }
@@ -1457,14 +1798,14 @@ impl Origin {
             if !is_sent_on || job.spend_retry() {
                 self.jobs.push(job);
             } else {
-                notify(results, wake, build_failure(job.ticket, &job.kind, error));
+                report_failure(results, wake, &job, error);
             }
         }
     }
 
     fn fail_jobs(&mut self, error: &LoadError, results: &Sender<LoadResult>, wake: &WakeProxy) {
         for job in self.jobs.drain(..) {
-            notify(results, wake, build_failure(job.ticket, &job.kind, error));
+            report_failure(results, wake, &job, error);
         }
     }
 }
@@ -1490,18 +1831,26 @@ impl Phase {
         first.into_iter().chain(second)
     }
 
-    fn abandon(&mut self, stream: StreamKey) {
+    fn abandon(&mut self, stream: StreamKey, code: u32) {
+        if let Some(conn) = self.find_conn_mut(stream) {
+            conn.abandon(stream, code);
+        }
+    }
+
+    fn has_sent_whole(&mut self, stream: StreamKey) -> bool {
+        self.find_conn_mut(stream)
+            .is_some_and(|conn| conn.has_sent_whole(stream))
+    }
+
+    fn find_conn_mut(&mut self, stream: StreamKey) -> Option<&mut Conn> {
         let transport = stream.transport();
-        let conn = match self {
+        match self {
             Self::Resolving => None,
             Self::Racing(race) => race.slot_mut(transport).as_mut(),
             Self::Live { main, side } => [Some(main), side.as_mut()]
                 .into_iter()
                 .flatten()
                 .find(|conn| conn.transport() == transport),
-        };
-        if let Some(conn) = conn {
-            conn.abandon(stream);
         }
     }
 }
@@ -1594,13 +1943,9 @@ impl ConfigCache {
         self.entries.remove(key);
     }
 
-    /// A request leaves in 0-RTT for a pinned origin only on a ticket of the pinned key.
-    fn allows_early(&self, key: &OriginKey, pin: Option<&HostPin>) -> bool {
-        pin.is_none_or(|pin| {
-            self.entries
-                .get(key)
-                .is_some_and(|entry| entry.last_identity == Some(pin.genesis))
-        })
+    /// Publisher key presented on the latest QUIC connection, used to gate `0-RTT` early sends.
+    fn find_last_identity(&self, key: &OriginKey) -> Option<[u8; 32]> {
+        self.entries.get(key).and_then(|entry| entry.last_identity)
     }
 }
 
@@ -1617,6 +1962,16 @@ struct Configs {
     quic: ClientConfig,
     tcp: Arc<rustls::ClientConfig>,
 }
+
+/// Total `Busy` retries scheduled across network threads in test builds.
+#[cfg(test)]
+pub(super) static BUSY_RETRIES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Minimum `Busy` retry bucket balance (in half-tokens) observed across origins in test builds.
+#[cfg(test)]
+pub(super) static LOWEST_BUSY_TOKEN_HALVES: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
 
 #[cfg(test)]
 mod tests;

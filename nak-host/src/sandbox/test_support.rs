@@ -130,6 +130,14 @@ pub(crate) fn test_header(code_size: u32, rodata_size: u32, data_size: u32) -> N
     }
 }
 
+/// Sets `header.heap_size` on `image` and re-signs it.
+pub(crate) fn set_heap_size(image: &mut [u8], heap_size: u32) {
+    let mut header: NakHeader = bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()]);
+    header.heap_size = heap_size.next_multiple_of(OS_PAGE_SIZE);
+    image[..size_of::<NakHeader>()].copy_from_slice(bytemuck::bytes_of(&header));
+    resign(image);
+}
+
 /// Writes the signature over the signed message of `image` as `nak-pack` does, also for a header the Host rejects,
 /// as the owner of a hostile key would. The payload is the code, `.rodata` and `.data` the header names, cut at the end
 /// of a shorter image, and the bytes after it are the trailing TLV.

@@ -5,7 +5,7 @@ use bytes::Bytes;
 use rustls::ServerConnection;
 
 use nak_abi::nak_file::NakHeader;
-use nak_abi::wire::{FLIGHT1_NAK_FOLLOWS, Flight1ResponseHeader};
+use nak_abi::wire::{FLIGHT1_NAK_FOLLOWS, Flight1ResponseHeader, ResponseHeader};
 use nak_transport::MuxEvent;
 
 use super::*;
@@ -51,6 +51,7 @@ impl TcpPeer {
                 socket,
                 link: TlsMux::new(tls, Instant::now()),
                 held: Vec::new(),
+                stop_codes: Vec::new(),
             });
         }
         let is_answering = self.is_answering;
@@ -61,6 +62,15 @@ impl TcpPeer {
             }
             session.write();
         }
+    }
+
+    /// Sorted `STOP` error codes received from the client across sessions.
+    pub(super) fn collect_stop_codes(&self) -> Vec<u32> {
+        let mut codes: Vec<u32> = (self.sessions.iter())
+            .flat_map(|session| session.stop_codes.iter().copied())
+            .collect();
+        codes.sort_unstable();
+        codes
     }
 
     pub(super) fn held_len(&self) -> usize {
@@ -97,6 +107,40 @@ impl TcpPeer {
         });
     }
 
+    /// Answers every held call with `header` as its `HEADERS` and `body`, and lets go of the calls when `is_fin`.
+    pub(super) fn answer_calls(&mut self, header: ResponseHeader, body: &[u8], is_fin: bool) {
+        for session in &mut self.sessions {
+            let mux = session.link.mux_mut();
+            for request in &mut session.held {
+                if !request.has_head {
+                    mux.send_headers(request.stream, header.to_le_bytes().to_vec());
+                    request.has_head = true;
+                }
+                mux.send_data(request.stream, Bytes::copy_from_slice(body), is_fin);
+            }
+            if is_fin {
+                session.held.clear();
+            }
+            session.write();
+        }
+    }
+
+    /// Resets the answer of every held request with `code` and lets go of the requests.
+    pub(super) fn reset_held(&mut self, code: u32) {
+        for session in &mut self.sessions {
+            let mux = session.link.mux_mut();
+            for request in session.held.drain(..) {
+                mux.reset_send(request.stream, code);
+            }
+            session.write();
+        }
+    }
+
+    /// Closes every connection the peer accepted.
+    pub(super) fn close_sessions(&mut self) {
+        self.sessions.clear();
+    }
+
     /// A request without its head gets the head of an image of `IMAGE_LEN` before a body.
     pub(super) fn answer(&mut self, part: ResponsePart) {
         for session in &mut self.sessions {
@@ -126,10 +170,11 @@ impl ResponsePart {
 #[rustfmt::skip]
 pub(super) struct ClientRig {
     pub(super) net_loop : NetLoop,
-    /// Held open so `take_commands` does not read a closed channel as `Stop`.
-    _commands           : Sender<Command>,
+    /// Open command sender preventing premature channel-disconnect `Stop`, also used to inject `Command::Stop`.
+    pub(super) commands : Sender<Command>,
     loads               : Receiver<LoadResult>,
     pub(super) results  : Vec<(u64, Result<(), LoadError>)>,
+    pub(super) calls    : Vec<(u64, CallResult)>,
     pub(super) tcp      : TcpPeer,
     pub(super) now      : Instant,
 }
@@ -139,9 +184,10 @@ impl ClientRig {
         let (net_loop, commands, loads) = build_loop();
         Self {
             net_loop,
-            _commands: commands,
+            commands,
             loads,
             results: Vec::new(),
+            calls: Vec::new(),
             tcp: TcpPeer::start(),
             now,
         }
@@ -157,14 +203,38 @@ impl ClientRig {
     }
 
     pub(super) fn turn(&mut self) {
+        assert!(self.try_turn());
+    }
+
+    /// Runs one `NetLoop` turn and returns `false` once the loop exits.
+    pub(super) fn try_turn(&mut self) -> bool {
         self.tcp.serve();
         let mut events = Events::with_capacity(EVENT_CAPACITY);
         self.net_loop
             .poll
             .poll(&mut events, Some(Duration::ZERO))
             .unwrap();
-        assert!(self.net_loop.run_turn(&events, self.now, TURN_BUDGET));
+        let is_running = self.net_loop.run_turn(&events, self.now, TURN_BUDGET);
         self.collect_results();
+        is_running
+    }
+
+    /// Drives `NetLoop` turns until `run_turn` exits after `Stop`.
+    pub(super) fn run_until_stopped(&mut self) {
+        let mut events = Events::with_capacity(EVENT_CAPACITY);
+        for _ in 0..WAIT_TURNS {
+            self.tcp.serve();
+            self.net_loop
+                .poll
+                .poll(&mut events, Some(POLL_WAIT))
+                .unwrap();
+            let is_running = self.net_loop.run_turn(&events, self.now, TURN_BUDGET);
+            self.collect_results();
+            if !is_running {
+                return;
+            }
+        }
+        panic!("the loop ends after its Stop");
     }
 
     pub(super) fn run_until(&mut self, is_done: impl Fn(&Self) -> bool) {
@@ -223,6 +293,10 @@ impl ClientRig {
         for result in self.loads.try_iter() {
             let outcome = match result.payload {
                 LoadPayload::Load(outcome) => outcome.map(|_| ()),
+                LoadPayload::Call(call) => {
+                    self.calls.push((result.ticket, call));
+                    continue;
+                }
                 LoadPayload::Symbol(_) => unreachable!("the rows load images"),
             };
             self.results.push((result.ticket, outcome));
@@ -247,6 +321,7 @@ struct TcpSession {
     socket: StdTcpStream,
     link: TlsMux,
     held: Vec<HeldRequest>,
+    stop_codes: Vec<u32>,
 }
 
 impl TcpSession {
@@ -264,12 +339,14 @@ impl TcpSession {
             }
         }
         for event in events {
-            if let MuxEvent::Headers { stream_id, payload } = event {
-                self.held.push(HeldRequest {
+            match event {
+                MuxEvent::Headers { stream_id, payload } => self.held.push(HeldRequest {
                     stream: stream_id,
                     has_head: false,
                     payload,
-                });
+                }),
+                MuxEvent::Stopped { code, .. } => self.stop_codes.push(code),
+                _ => {}
             }
         }
     }

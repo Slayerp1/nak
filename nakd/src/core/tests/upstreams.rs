@@ -5,8 +5,9 @@ use quinn_proto::{ClientConfig, ReadError};
 
 use nak_abi::wire::{
     ERR_VIEW_CLOSED, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, OUTCOME_APP_ERROR,
-    TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT,
-    TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_STREAM, validate_upstream_request_header,
+    OUTCOME_GATEWAY_ERROR, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_OVERSIZED,
+    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
+    WIRE_OP_STREAM, validate_upstream_request_header,
 };
 
 use super::memory::{count_parked_bodies, fill_memory_of_another_ip, fill_share_of_address};
@@ -2621,6 +2622,39 @@ fn a_static_read_a_file_open_a_router_job_and_an_upstream_socket_that_wait_count
         ["queued 4 operations (reply_read=1, file_open=1, router_job=1, upstream_socket=1)"]
     );
     drop((held, other));
+}
+
+// Catches an upstream `Busy` forwarded unchanged on an `ACTION` (causing the client to retry after the upstream may have
+// started it) or rewritten on a `QUERY`
+#[test]
+fn an_upstream_busy_reaches_an_action_as_upstream_unavailable_and_a_query_as_busy() {
+    let busy = build_reply(OUTCOME_GATEWAY_ERROR, 0, TRANSPORT_ERR_BUSY, b"");
+    let unavailable = build_reply(
+        OUTCOME_GATEWAY_ERROR,
+        0,
+        TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
+        b"",
+    );
+    let query = build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0);
+    let action = [
+        build_request(WIRE_OP_ACTION, b"", b"/pay", b"", 3),
+        b"abc".to_vec(),
+    ]
+    .concat();
+    for transport in [Transport::Quic, Transport::Tcp] {
+        for (request, relayed) in [(&query, &busy), (&action, &unavailable)] {
+            let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
+            let mut client = Client::connect(&mut harness, transport);
+            let key = client.send(&mut harness, request);
+            let id = harness.dial_upstream();
+            harness.write_upstream(id);
+            assert_eq!(
+                client.relay(&mut harness, key, id, &busy),
+                Seen::Done(relayed.clone()),
+                "{transport:?}"
+            );
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

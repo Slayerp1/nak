@@ -4,7 +4,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read};
 use std::ops::RangeInclusive;
-use std::slice;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -19,10 +18,9 @@ use rustls_pki_types::CertificateDer;
 
 use super::{KeySource, LoadError};
 use crate::pins::HostPin;
-use nak_abi::wire::{ERR_CANCELLED, MUX_FILE_INITIAL_CREDIT};
 use nak_transport::{
-    FALLBACK_DELAY, MuxEvent, PeerDelegationError, TcpMux, TlsMux, TlsMuxError, Transport, UdpPort,
-    read_peer_delegation, rearm_writable,
+    FALLBACK_DELAY, KEEP_ALIVE_INTERVAL, MuxEvent, PeerDelegationError, TcpMux, TlsMux,
+    TlsMuxError, Transport, UdpPort, read_peer_delegation, rearm_writable,
 };
 
 pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -81,7 +79,7 @@ pub(super) enum Signal {
     Failed(AttemptError),
     Bytes { stream: StreamKey, bytes: Bytes },
     End { stream: StreamKey },
-    Reset { stream: StreamKey },
+    Reset { stream: StreamKey, code: u64 },
 }
 
 #[rustfmt::skip]
@@ -152,11 +150,22 @@ impl Conn {
         }
     }
 
-    pub(super) fn open(&mut self, request: Vec<u8>) -> Option<StreamKey> {
+    /// Opens a request stream sending `head` followed by `body`. On TCP, `head` leaves as one `HEADERS` frame with
+    /// `response_credit` bytes of initial response body credit.
+    pub(super) fn open(
+        &mut self,
+        head: Vec<u8>,
+        body: Bytes,
+        response_credit: u32,
+    ) -> Option<StreamKey> {
         match &mut self.link {
             Link::Quic(quic) => {
                 let stream = quic.connection.streams().open(Dir::Bi)?;
-                quic.unsent.insert(stream, Bytes::from(request));
+                let mut chunks = vec![Bytes::from(head)];
+                if !body.is_empty() {
+                    chunks.push(body);
+                }
+                quic.unsent.insert(stream, chunks);
                 quic.write_unsent(stream);
                 Some(StreamKey::Quic(stream))
             }
@@ -164,44 +173,102 @@ impl Conn {
                 if !tcp.link.is_ready() || tcp.failure.is_some() {
                     return None;
                 }
-                let stream =
-                    tcp.link
-                        .mux_mut()
-                        .open_stream(request, MUX_FILE_INITIAL_CREDIT, true)?;
+                let mux = tcp.link.mux_mut();
+                let has_body = !body.is_empty();
+                let stream = mux.open_stream(head, response_credit, !has_body)?;
+                if has_body {
+                    mux.send_data(stream, body, true);
+                }
                 Some(StreamKey::Tcp(stream))
             }
         }
     }
 
-    pub(super) fn consume(&mut self, stream: StreamKey, len: usize, now: Instant) {
+    /// Marks `len` received bytes as consumed on TCP and replenishes stream credit toward `window`.
+    pub(super) fn consume(&mut self, stream: StreamKey, len: usize, window: u32, now: Instant) {
         if let (Link::Tcp(tcp), StreamKey::Tcp(stream)) = (&mut self.link, stream) {
-            tcp.link.mux_mut().on_bytes_consumed(
-                stream,
-                len as u32,
-                MUX_FILE_INITIAL_CREDIT,
-                false,
-                now,
-            );
+            (tcp.link.mux_mut()).on_bytes_consumed(stream, len as u32, window, false, now);
         }
     }
 
-    pub(super) fn abandon(&mut self, stream: StreamKey) {
-        let code = VarInt::from_u32(ERR_CANCELLED);
+    /// Stops the receive half of `stream` with `code` and resets the send half if the request has not finished sending.
+    pub(super) fn abandon(&mut self, stream: StreamKey, code: u32) {
         match (&mut self.link, stream) {
             (Link::Quic(quic), StreamKey::Quic(stream)) => {
+                let code = VarInt::from_u32(code);
                 if quic.unsent.remove(&stream).is_some() {
                     let _ = quic.connection.send_stream(stream).reset(code);
                 }
                 let _ = quic.connection.recv_stream(stream).stop(code);
             }
             (Link::Tcp(tcp), StreamKey::Tcp(stream)) => {
-                // @INVARIANT Calling `reset_send` first drops an unsent stream silently before `stop_recv` can emit
-                // HEADERS and STOP
+                // @INVARIANT Call `reset_send` before `stop_recv` so an unopened stream drops silently without emitting
+                // HEADERS and STOP, while a stream past `FinSent` keeps its completed send half
                 let mux = tcp.link.mux_mut();
-                mux.reset_send(stream, ERR_CANCELLED);
-                mux.stop_recv(stream, ERR_CANCELLED);
+                mux.reset_send(stream, code);
+                mux.stop_recv(stream, code);
             }
             _ => {}
+        }
+    }
+
+    /// Returns `true` once the entire request on `stream` has been queued with `finish` on QUIC or `FIN` on TCP.
+    pub(super) fn has_sent_whole(&self, stream: StreamKey) -> bool {
+        match (&self.link, stream) {
+            (Link::Quic(quic), StreamKey::Quic(stream)) => !quic.unsent.contains_key(&stream),
+            (Link::Tcp(tcp), StreamKey::Tcp(stream)) => tcp.link.mux().has_sent_fin(stream),
+            _ => false,
+        }
+    }
+
+    /// Returns the connection round-trip estimate once connected (from QUIC's estimator or the TCP handshake).
+    pub(super) fn find_rtt(&self) -> Option<Duration> {
+        match &self.link {
+            Link::Quic(quic) => self.connected_at.map(|_| quic.connection.rtt()),
+            Link::Tcp(tcp) => tcp.connect_rtt,
+        }
+    }
+
+    /// Enables or disables periodic `KEEP_ALIVE_INTERVAL` pings (via QUIC `PING` when peer frames stop arriving, or
+    /// `TcpMux` `MUX_KIND_PING` on TCP).
+    pub(super) fn set_keep_alive(&mut self, is_active: bool, now: Instant) {
+        match &mut self.link {
+            Link::Quic(quic) => match (is_active, quic.ping) {
+                (true, Some(_)) => {}
+                (true, None) => {
+                    quic.ping = Some(Probe {
+                        frames: count_authenticated_frames(&quic.connection),
+                        deadline: now + KEEP_ALIVE_INTERVAL,
+                    });
+                }
+                (false, _) => quic.ping = None,
+            },
+            Link::Tcp(tcp) => tcp.link.mux_mut().set_keep_alive(is_active, now),
+        }
+    }
+
+    /// Defers the next QUIC keep-alive deadline when peer frames arrived since the last check, or queues a `PING` once due.
+    pub(super) fn send_due_ping(&mut self, now: Instant) {
+        let Link::Quic(quic) = &mut self.link else {
+            return;
+        };
+        let Some(ping) = &mut quic.ping else {
+            return;
+        };
+        let frames = count_authenticated_frames(&quic.connection);
+        if frames != ping.frames {
+            ping.frames = frames;
+            ping.deadline = now + KEEP_ALIVE_INTERVAL;
+        } else if now >= ping.deadline {
+            quic.connection.ping();
+            ping.deadline = now + KEEP_ALIVE_INTERVAL;
+        }
+    }
+
+    pub(super) fn find_ping_deadline(&self) -> Option<Instant> {
+        match &self.link {
+            Link::Quic(quic) => quic.ping.map(|ping| ping.deadline),
+            Link::Tcp(_) => None,
         }
     }
 
@@ -314,8 +381,10 @@ pub(super) struct QuicConn {
     pub(super) handle     : ConnectionHandle,
     pub(super) connection : Connection,
     pub(super) is_drained : bool,
-    unsent : HashMap<StreamId, Bytes>,
+    unsent : HashMap<StreamId, Vec<Bytes>>,
     probe  : Option<Probe>,
+    /// Next keep-alive deadline and last observed peer frame count while a long-timeout call is active.
+    ping   : Option<Probe>,
 }
 
 impl QuicConn {
@@ -327,6 +396,7 @@ impl QuicConn {
             is_drained: false,
             unsent: HashMap::new(),
             probe: None,
+            ping: None,
         }
     }
 
@@ -337,8 +407,8 @@ impl QuicConn {
         let mut send = self.connection.send_stream(stream);
         // @INVARIANT `quinn-proto` emits `Writable` only after returning `Blocked`, so partial writes loop until `Blocked`
         loop {
-            match send.write_chunks(slice::from_mut(tail)) {
-                Ok(_) if tail.is_empty() => {
+            match send.write_chunks(tail) {
+                Ok(_) if tail.iter().all(Bytes::is_empty) => {
                     let _ = send.finish();
                     break;
                 }
@@ -364,11 +434,14 @@ pub(super) struct TcpConn {
     is_write_armed   : bool,
     inbox            : VecDeque<TcpInput>,
     failure          : Option<AttemptError>,
+    opened_at        : Instant,
+    /// Elapsed TCP connect handshake duration (SYN to SYN-ACK).
+    connect_rtt      : Option<Duration>,
 }
 
 impl TcpConn {
     /// `socket` is registered for `READABLE` and `WRITABLE` while it connects.
-    pub(super) fn new(token: Token, socket: TcpStream, link: TlsMux) -> Self {
+    pub(super) fn new(token: Token, socket: TcpStream, link: TlsMux, now: Instant) -> Self {
         Self {
             token,
             socket,
@@ -377,11 +450,13 @@ impl TcpConn {
             is_write_armed: true,
             inbox: VecDeque::new(),
             failure: None,
+            opened_at: now,
+            connect_rtt: None,
         }
     }
 
-    pub(super) fn serve_write(&mut self, scratch: &mut [u8]) {
-        self.check_connect();
+    pub(super) fn serve_write(&mut self, scratch: &mut [u8], now: Instant) {
+        self.check_connect(now);
         self.flush(scratch);
     }
 
@@ -474,7 +549,7 @@ impl TcpConn {
         self.link.is_ready()
     }
 
-    fn check_connect(&mut self) {
+    fn check_connect(&mut self, now: Instant) {
         if self.is_connected || self.failure.is_some() {
             return;
         }
@@ -487,6 +562,7 @@ impl TcpConn {
             (Ok(None), Err(error)) => self.fail(classify_connect_error(&error)),
             (Ok(None), Ok(_)) => {
                 self.is_connected = true;
+                self.connect_rtt = Some(now.saturating_duration_since(self.opened_at));
                 let _ = self.socket.set_nodelay(true);
             }
         }
@@ -608,8 +684,9 @@ fn read_mux_event(tcp: &mut TcpConn, event: MuxEvent, signals: &mut Vec<Signal>)
         MuxEvent::Fin { stream_id } => signals.push(Signal::End {
             stream: StreamKey::Tcp(stream_id),
         }),
-        MuxEvent::Reset { stream_id, .. } => signals.push(Signal::Reset {
+        MuxEvent::Reset { stream_id, code } => signals.push(Signal::Reset {
             stream: StreamKey::Tcp(stream_id),
+            code: u64::from(code),
         }),
         MuxEvent::Stopped { stream_id, code } => tcp.link.mux_mut().reset_send(stream_id, code),
     }
@@ -632,8 +709,11 @@ fn read_quic_stream(connection: &mut Connection, id: StreamId, signals: &mut Vec
                 break;
             }
             Err(ReadError::Blocked) => break,
-            Err(ReadError::Reset(_)) => {
-                signals.push(Signal::Reset { stream });
+            Err(ReadError::Reset(code)) => {
+                signals.push(Signal::Reset {
+                    stream,
+                    code: code.into_inner(),
+                });
                 break;
             }
         }

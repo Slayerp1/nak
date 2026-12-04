@@ -189,6 +189,13 @@ impl TcpMux {
         self.schedule(stream_id);
     }
 
+    /// Returns `true` once `stream_id` has emitted its `FIN` frame.
+    pub fn has_sent_fin(&self, stream_id: u32) -> bool {
+        self.streams
+            .get(&stream_id)
+            .is_some_and(|stream| stream.send == SendHalf::FinSent)
+    }
+
     pub fn queued_send_len(&self, stream_id: u32) -> usize {
         self.streams
             .get(&stream_id)

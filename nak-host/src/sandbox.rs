@@ -221,6 +221,26 @@ impl NakInstance {
         self.mem.view(self.host_input_bytes)
     }
 
+    /// Copies a completion payload to `offset` in the guest heap. Out-of-bounds ranges record a sticky `GuestFault` like
+    /// `run_render` so worker threads cannot panic and abort the process.
+    pub fn store_heap_bytes(&mut self, offset: u32, bytes: &[u8]) -> Result<(), GuestFault> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let l = self.mem.layout;
+        let size = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        let stored = if is_inside(offset, size, l.heap_offset, l.heap_size) {
+            self.mem.store_bytes(offset, bytes)
+        } else {
+            Err(SandboxTrap::MemoryAccessViolation {
+                addr: offset,
+                size,
+                is_write: true,
+            })
+        };
+        stored.map_err(|trap| *self.fault.insert(GuestFault { pc: 0, trap }))
+    }
+
     /// The most bytes `run_render` takes as the input region of a frame.
     pub fn calculate_input_budget(&self) -> u32 {
         let budget = self.mem.layout.frame_arena_size / MAX_HOST_INPUT_DIVISOR;

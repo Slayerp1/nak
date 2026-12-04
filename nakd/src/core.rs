@@ -25,7 +25,7 @@ use rustls::ServerConnection;
 
 use nak_abi::wire::{
     ERR_BODY_IGNORED, ERR_BUSY, ERR_CANCELLED, ERR_PROTOCOL, MUX_INITIAL_REQ_STREAM_CREDIT,
-    OUTCOME_OK, OUTCOME_RETRY_1RTT, ResponseHeader, TRANSPORT_ERR_BUSY,
+    OUTCOME_GATEWAY_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT, ResponseHeader, TRANSPORT_ERR_BUSY,
     TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
 };
 use nak_transport::{
@@ -2027,7 +2027,20 @@ impl ServerCore {
         }
         conn.restart_clock(now);
         let target = conn.target;
-        let head = Bytes::copy_from_slice(conn.response.head_bytes());
+        // Rewrite upstream `Busy` on an `ACTION` to `UpstreamUnavailable` so clients do not retry an action the upstream
+        // may already have started
+        let head = if conn.op == CallOp::Action
+            && header.outcome == OUTCOME_GATEWAY_ERROR
+            && header.code == TRANSPORT_ERR_BUSY
+        {
+            let relayed = ResponseHeader {
+                code: TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
+                ..*header
+            };
+            Bytes::copy_from_slice(&relayed.to_le_bytes())
+        } else {
+            Bytes::copy_from_slice(conn.response.head_bytes())
+        };
         let is_end = conn.response.is_body_done();
         self.jobs.upstreams.sync_deadline(id);
         if let Some(exchange) = self.find_exchange(target) {

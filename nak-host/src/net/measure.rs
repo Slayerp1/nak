@@ -1,12 +1,18 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use nakd::ServerLimits;
+use bytes::Bytes;
+use nakd::{Reply, Router, ServerLimits};
 
+use super::net_loop::{BUSY_RETRIES, LOWEST_BUSY_TOKEN_HALVES};
 use super::test_support::{LocalServer, connect_client, create_folder, wait_for_result};
-use super::{Fetched, LoadPayload, LoadResult, NetClient, RemoteAddress, Transports};
+use super::{CallRequest, Fetched, LoadPayload, LoadResult, NetClient, RemoteAddress, Transports};
 use crate::measure::{measure, measure_timed_batch};
 use crate::sandbox::test_support::{NOP, TEST_KEY, sign_code};
+use nak_abi::queue::CQE_OUTCOME_OK;
+use nak_abi::wire::{CONTENT_BYTES, WIRE_OP_ACTION};
 
 const TRANSPORTS: [(&str, Transports); 2] = [
     ("QUIC", Transports::QUIC_ONLY),
@@ -21,6 +27,10 @@ const OPEN_CONNECTION_IMAGES: [ImageRow; 3] = [
 const SMALL_CODE_WORDS: usize = 256;
 const NEW_CONNECTION_LOADS: usize = 20;
 const RESUMED_LOADS: usize = 50;
+const PAGE_ACTIONS: usize = 16;
+const BUSY_PAGES: usize = 20;
+const BUSY_BODY_BYTES: usize = 256 * 1024;
+const BUSY_SERVER_MEMORIES: [usize; 3] = [1024 * 1024, 2 * 1024 * 1024, 4 * 1024 * 1024];
 
 #[test]
 #[ignore]
@@ -118,6 +128,84 @@ fn measure_net_first_load_resumed_with_0rtt() {
     });
 }
 
+// Sends bursts of 16 concurrent actions with bodies exceeding the server memory limit so excess uploads park or receive
+// gateway `Busy` and exercise client `Busy` retries
+#[test]
+#[ignore]
+fn measure_net_busy_retries_of_a_page_of_16_actions() {
+    let image = sign_code(&vec![NOP; SMALL_CODE_WORDS]);
+    let folder = create_folder("measure-busy", &[("index.nak", &image)]);
+    let body = Bytes::from(vec![7; BUSY_BODY_BYTES]);
+    for memory in BUSY_SERVER_MEMORIES {
+        let router = Router::new().action("/save", |_| Ok(Reply::bytes(Bytes::new())));
+        let limits = ServerLimits {
+            max_memory_bytes: memory,
+            ..build_loopback_limits()
+        };
+        let server = LocalServer::start_with_router(&folder.path, &TEST_KEY, limits, router);
+        let remote = server.parse_link("/");
+        for (transport, transports) in TRANSPORTS {
+            let (net, loads) = connect_client(transports);
+            LOWEST_BUSY_TOKEN_HALVES.store(u32::MAX, Ordering::Relaxed);
+            let mut codes = BTreeMap::new();
+            let mut pages = Vec::with_capacity(BUSY_PAGES);
+            let mut ticket = 0;
+            for _ in 0..BUSY_PAGES {
+                BUSY_RETRIES.store(0, Ordering::Relaxed);
+                let started = Instant::now();
+                for _ in 0..PAGE_ACTIONS {
+                    ticket += 1;
+                    let request = CallRequest {
+                        wire_op: WIRE_OP_ACTION,
+                        flags: 0,
+                        instance: 1,
+                        slug: String::new(),
+                        path: "/save".to_owned(),
+                        meta: Vec::new(),
+                        body: body.clone(),
+                        content_type: CONTENT_BYTES,
+                        recv_len: 64,
+                        timeout: Duration::from_secs(15),
+                        deadline: Instant::now() + Duration::from_secs(15),
+                    };
+                    net.call(&remote, None, request, ticket);
+                }
+                let mut failed = 0;
+                for _ in 0..PAGE_ACTIONS {
+                    let LoadPayload::Call(result) = wait_for_result(&loads).1 else {
+                        panic!("a call ends with the result of a call");
+                    };
+                    if result.outcome != CQE_OUTCOME_OK {
+                        failed += 1;
+                        *codes.entry((result.outcome, result.code)).or_insert(0) += 1;
+                    }
+                }
+                pages.push(format!(
+                    "{:.0} ms {}r {failed}f",
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    BUSY_RETRIES.load(Ordering::Relaxed)
+                ));
+            }
+            let lowest = LOWEST_BUSY_TOKEN_HALVES.load(Ordering::Relaxed);
+            println!(
+                "{PAGE_ACTIONS} actions of {} KiB at once to a server with {} KiB of memory, {transport}, {BUSY_PAGES} pages",
+                BUSY_BODY_BYTES / 1024,
+                memory / 1024
+            );
+            println!("  failed calls by (outcome, code) {codes:?}");
+            println!(
+                "  lowest bucket {}",
+                if lowest == u32::MAX {
+                    "untouched".to_owned()
+                } else {
+                    format!("{:.1} tokens", f64::from(lowest) / 2.0)
+                }
+            );
+            println!("  pages in order, time, retries and failed calls {pages:?}");
+        }
+    }
+}
+
 /// Loads `remote` once, checks that the image of `len` bytes arrived, and returns whether its request left in 0-RTT.
 fn load(
     net: &NetClient,
@@ -133,7 +221,9 @@ fn load(
         LoadPayload::Load(Ok(Fetched::App(fetched))) => fetched,
         LoadPayload::Load(Ok(Fetched::Catalog(_))) => panic!("load {ticket} returns a catalog"),
         LoadPayload::Load(Err(error)) => panic!("load {ticket} fails with {error}"),
-        LoadPayload::Symbol(_) => panic!("load {ticket} returns a symbol file"),
+        LoadPayload::Symbol(_) | LoadPayload::Call(_) => {
+            panic!("load {ticket} returns another kind of result")
+        }
     };
     assert_eq!(fetched.body.len(), len);
     fetched.sent_early

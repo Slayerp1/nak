@@ -8,6 +8,9 @@ use bytemuck::{Pod, Zeroable};
 pub const MAX_SQES: u32 = 256;
 /// Maximum unread completions queued for a View. Submitting another request at this limit stops the View.
 pub const MAX_WAITING_CQES: usize = 1024;
+/// Maximum concurrent in-flight `OP_QUERY` and `OP_ACTION` requests per guest instance. Submitting past this limit
+/// completes with `wire::TRANSPORT_ERR_TOO_MANY_OPS`.
+pub const MAX_IN_FLIGHT_OPS: usize = 128;
 /// Maximum request timeout in milliseconds. Larger `Sqe::timeout_ms` values clamp to this limit.
 pub const MAX_TIMEOUT_MS: u32 = 120_000;
 

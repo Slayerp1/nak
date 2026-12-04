@@ -5,8 +5,11 @@ use bytes::{Bytes, BytesMut};
 use quinn_proto::crypto::rustls::QuicServerConfig;
 use quinn_proto::{Connection, ConnectionHandle, Dir, Event, ServerConfig, StreamEvent, StreamId};
 
-use nak_transport::{ServerSessionStore, build_server_quic_config};
+use nak_abi::queue::SQE_QUIC_ONLY;
+use nak_abi::wire::{TRANSPORT_ERR_CONNECT_FAILED, WIRE_OP_QUERY};
+use nak_transport::{KEEP_ALIVE_INTERVAL, ServerSessionStore, build_server_quic_config};
 
+use super::calls::build_call_job;
 use super::tcp_peer::{
     ClientRig, POLL_WAIT, SECS_PER_DAY, SERVER_KEY, WAIT_TURNS, build_test_delegation,
 };
@@ -376,8 +379,9 @@ fn a_pinned_origin_does_not_send_an_early_request_on_a_ticket_of_an_unrecorded_k
     let config = rig.find_cached_quic_config();
     let mut first = rig.quic.connect(config.clone(), rig.now);
     rig.quic.exchange(vec![first.quic_mut().unwrap()], rig.now);
-    rig.race(vec![rig.create_job(1)], config);
-    rig.find_origin().pin = Some(build_pin(derive_pubkey(&TEST_KEY)));
+    let mut job = rig.create_job(1);
+    job.pin = Some(build_pin(derive_pubkey(&TEST_KEY)));
+    rig.race(vec![job], config);
     rig.turn();
     assert!(rig.find_job(1).sent.is_none());
 }
@@ -394,6 +398,81 @@ fn a_quic_side_of_another_key_than_its_tcp_main_takes_the_config_of_the_origin_w
     rig.turn();
     assert_eq!(rig.live_transports(), Some((Transport::Tcp, None)));
     assert!(!rig.net_loop.configs.entries.contains_key(&rig.key));
+}
+
+// Catches a `quic_only` call that goes out on TCP while a QUIC attempt is in its handshake, and one that fails while that
+// attempt may still connect
+#[test]
+fn a_quic_only_call_waits_for_the_quic_handshake_under_way_and_goes_out_on_quic() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    rig.race(vec![rig.create_job(1)], rig.build_quic_client());
+    rig.win_on_tcp();
+    let mut quic_only = build_call_job(2, WIRE_OP_QUERY, 1, rig.now);
+    if let JobKind::Call(call) = &mut quic_only.kind {
+        call.flags = SQE_QUIC_ONLY;
+    }
+    rig.net_loop.transports = Transports::BOTH;
+    rig.find_origin().jobs.push(quic_only);
+    rig.turn();
+    assert_eq!(rig.find_sent_transport(2), None);
+    assert!(rig.calls.is_empty());
+    rig.exchange_quic();
+    rig.turn();
+    assert_eq!(rig.find_sent_transport(2), Some(Transport::Quic));
+}
+
+// Catches a mismatched-key call stalling behind a handshaking QUIC `side` connection that `step_quic_side` cannot promote
+#[test]
+fn a_call_of_another_key_fails_at_once_beside_a_quic_side_in_its_handshake() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    rig.race(vec![rig.create_job(1)], rig.build_quic_client());
+    rig.win_on_tcp();
+    let mut other = build_call_job(2, WIRE_OP_QUERY, 1, rig.now);
+    other.pin = Some(build_pin(OTHER_KEY));
+    rig.net_loop.transports = Transports::BOTH;
+    rig.find_origin().jobs.push(other);
+    rig.turn();
+    let ended: Vec<_> = rig
+        .calls
+        .iter()
+        .map(|(ticket, call)| (*ticket, call.code))
+        .collect();
+    assert_eq!(ended, [(2, TRANSPORT_ERR_CONNECT_FAILED)]);
+}
+
+// Catches a QUIC connection that stays silent past the idle time of a NAT while a long call is out
+#[test]
+fn a_quic_connection_pings_at_its_keep_alive_time_while_a_long_call_is_out() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    rig.race(vec![rig.create_job(1)], rig.build_quic_client());
+    rig.win_on_tcp();
+    rig.take_over_on_quic(2);
+    assert_eq!(
+        rig.find_live_conn(Transport::Quic).find_ping_deadline(),
+        None
+    );
+    let mut long = build_call_job(3, WIRE_OP_QUERY, 1, rig.now);
+    long.deadline = rig.now + Duration::from_secs(60);
+    if let JobKind::Call(call) = &mut long.kind {
+        call.timeout = Duration::from_secs(60);
+    }
+    rig.find_origin().jobs.push(long);
+    rig.turn();
+    assert_eq!(rig.find_sent_transport(3), Some(Transport::Quic));
+    // The peer in memory runs no timer of its delayed ACKs, so the probe of the reused connection gets no answer here
+    rig.find_live_conn(Transport::Quic).clear_probe();
+    let count_pings = |rig: &mut Rig| {
+        let conn = rig.find_live_conn(Transport::Quic).quic_mut().unwrap();
+        conn.connection.stats().frame_tx.ping
+    };
+    let deadline = (rig.find_live_conn(Transport::Quic).find_ping_deadline()).unwrap();
+    let pings = count_pings(&mut rig);
+    rig.now = deadline;
+    rig.turn();
+    let next = rig.find_live_conn(Transport::Quic).find_ping_deadline();
+    assert_eq!(next, Some(deadline + KEEP_ALIVE_INTERVAL));
+    rig.exchange_quic();
+    assert!(count_pings(&mut rig) > pings);
 }
 
 struct Rig {
@@ -443,6 +522,7 @@ impl Rig {
                 jobs,
                 phase: Phase::Racing(race),
                 pin: None,
+                busy_tokens: BUSY_BUCKET_HALVES,
             },
         );
     }

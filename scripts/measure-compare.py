@@ -7,10 +7,11 @@
 binaries that list a `measure_` test, the guest ELFs of `guests/` into `<folder>/guests`, and the `doom.nak` at the
 root of the tree. It packs `doom.nak` first when the root lacks it. The test binaries build under the `measure`
 profile and align functions to 64 bytes and non-fallthrough jump targets to 32 bytes, so unrelated layout shifts do
-not skew timings. The kept build of a commit goes to `scratch/measure_builds/<commit>`. After such a build the script
-removes older kept builds of that folder. The six newest commits stay. Of the older ones, the newest of each 7-day
-span of the last 28 days stays, then the newest of each 30-day span of the 90 days before them. A folder whose name
-is not a commit stays.
+not skew timings. The kept build of a commit goes to `scratch/measure_builds/<tree>`, where `<tree>` is the first 8
+characters of `git rev-parse <commit>^{tree}`. The tree stays the same when a commit gets new dates and a new hash.
+After such a build the script removes older kept builds of that folder, each dated by the newest commit of its tree.
+The six newest stay. Of the older ones, the newest of each 7-day span of the last 28 days stays, then the newest of
+each 30-day span of the 90 days before them. A folder whose name is not the tree of a commit stays.
 
 The compare mode runs the named tests on two kept builds and builds no code. A name is the full path of a test or its
 last `::` part, and it has to match exactly one test of the base build. Before the runs it prints the minutes each
@@ -69,6 +70,7 @@ KEPT_GUESTS = "guests"
 KEPT_BUILDS = ("scratch", "measure_builds")
 ROW_MINUTES = ROOT.joinpath(*KEPT_BUILDS, "row_minutes.json")
 NEWEST_KEPT = 6
+TREE_NAME_LENGTH = 8
 DAY_SECONDS = 24 * 60 * 60
 WEEK_DAYS = 7
 WEEKS_KEPT_DAYS = 28
@@ -274,13 +276,10 @@ def copy_kept_files(folder, kept, doom_image):
 
 def remove_old_kept_builds(folder):
     parent = folder.parent
-    if (parent.parent.name, parent.name) != KEPT_BUILDS or find_commit_time(folder.name) is None:
+    tree_times = collect_tree_times()
+    if (parent.parent.name, parent.name) != KEPT_BUILDS or folder.name not in tree_times:
         return
-    dated = []
-    for child in parent.iterdir():
-        committed = find_commit_time(child.name) if child.is_dir() else None
-        if committed is not None:
-            dated.append((committed, child.name))
+    dated = [(tree_times[child.name], child.name) for child in parent.iterdir() if child.name in tree_times]
     dated.sort(reverse=True)
     now = time.time()
     spans = set()
@@ -292,15 +291,15 @@ def remove_old_kept_builds(folder):
         else:
             spans.add(span)
 
-def find_commit_time(name):
-    if name.startswith("-"):
-        return None
-    command = ["git", "rev-parse", "--verify", "--quiet", f"{name}^{{commit}}"]
-    found = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
-    if found.returncode != 0:
-        return None
-    command = ["git", "show", "-s", "--format=%ct", found.stdout.strip()]
-    return int(subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip())
+def collect_tree_times():
+    command = ["git", "log", "--all", "--format=%T %ct"]
+    listed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    tree_times = {}
+    for line in listed.splitlines():
+        tree, committed = line.split()
+        name = tree[:TREE_NAME_LENGTH]
+        tree_times[name] = max(int(committed), tree_times.get(name, 0))
+    return tree_times
 
 def find_kept_span(age_seconds):
     days = max(age_seconds, 0) / DAY_SECONDS

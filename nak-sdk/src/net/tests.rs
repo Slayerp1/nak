@@ -518,7 +518,10 @@ fn sends_past_32_mib_of_open_requests_wait_for_a_completion() {
     });
     assert!(waiting.sqes.is_empty());
     assert!(!waiting.asks_redraw);
-    assert_eq!(slots::read_held_send(), 30 * MIB + 4);
+    assert_eq!(
+        slots::count_active_usage(None).send_kib,
+        2 * (15 * MIB + 2).div_ceil(1024)
+    );
     let sent = run(3, &[answer(&first, b"")], |ui| {
         assert!(c.send_borrowed(ui, "/c", find_borrowed(3 * MIB)))
     });
@@ -538,7 +541,8 @@ fn sends_past_32_mib_of_open_requests_wait_for_a_completion() {
     );
 }
 
-// Catches `Action::reset` omitting redraw on a deferred cancel, `send` bypassing a pending cancel, or idle blocks leaking
+// Catches `Action::reset` omitting redraw on a deferred cancel, `send` bypassing a pending cancel, `is_pending` reading
+// false while that cancel refuses a send, or idle blocks leaking
 #[test]
 fn a_reset_cancels_the_op_and_its_block_goes_back_once_the_cancel_is_written() {
     let _guest = start_guest();
@@ -551,11 +555,12 @@ fn a_reset_cancels_the_op_and_its_block_goes_back_once_the_cancel_is_written() {
         assert!(!save.send(ui, "/save", b"2"));
     });
     assert!(find_own(&reset.sqes).is_empty());
-    assert!(reset.asks_redraw);
-    assert!(!save.is_pending() && save.error().is_none());
+    assert_eq!((reset.asks_redraw, reset.wake_at_us), (true, 2));
+    assert!(save.is_pending() && save.error().is_none());
     let next = run(2, &[], |ui| assert!(other.send(ui, "/other", b"3"))).sqes;
     assert_eq!(next[0], cancel_of(&sent));
     assert_eq!(next[1].recv_ptr, sent.recv_ptr);
+    assert!(!save.is_pending());
 }
 
 // Catches an error, an error body or a degraded mark that outlives its request, a block kept by a send that failed before
@@ -1255,7 +1260,8 @@ fn a_cancel_that_waits_for_room_closes_the_stream_its_open_started() {
     ];
     let next = run(2, &heads, |ui| assert!(closed.next_chunk(ui).is_none()));
     assert_eq!(next.sqes, [close_of(3), close_of(4)]);
-    assert_eq!((slots::read_held_send(), slots::read_in_flight()), (0, 0));
+    let usage = slots::count_active_usage(None);
+    assert_eq!((usage.send_kib, usage.ops, usage.streams), (0, 0, 0));
 }
 
 // Catches the send bytes of an open freed at its head or at a read, and an op kept in flight after its head or read landed
@@ -1263,16 +1269,19 @@ fn a_cancel_that_waits_for_room_closes_the_stream_its_open_started() {
 fn the_send_bytes_of_an_open_stay_held_until_its_stream_ends() {
     let _guest = start_guest();
     let mut stream = Stream::new();
-    let counts = || (slots::read_held_send(), slots::read_in_flight());
+    let counts = || {
+        let usage = slots::count_active_usage(None);
+        (usage.send_kib, usage.ops)
+    };
     let open = run(0, &[], |ui| stream.open(ui, "/abc")).sqes[0];
-    assert_eq!(counts(), (4, 1));
+    assert_eq!(counts(), (1, 1));
     let read = run(1, &[stream_bytes(&open, 1, b"")], |ui| {
         assert!(stream.next_chunk(ui).is_none())
     })
     .sqes[0];
-    assert_eq!(counts(), (4, 1));
+    assert_eq!(counts(), (1, 1));
     run(2, &[stream_bytes(&read, 1, b"a")], |_| {});
-    assert_eq!(counts(), (4, 0));
+    assert_eq!(counts(), (1, 0));
     let last = run(3, &[], |ui| assert!(stream.next_chunk(ui).is_some())).sqes[0];
     run(4, &[stream_end(&last)], |_| {});
     assert_eq!(counts(), (0, 0));
@@ -1588,7 +1597,7 @@ fn a_read_that_ends_with_more_keeps_its_stream_open() {
     for stream in [&refused, &cancelled] {
         assert!(!stream.is_ended() && stream.error().is_none());
     }
-    assert_eq!(slots::read_in_flight(), 2);
+    assert_eq!(slots::count_active_usage(None).ops, 2);
 }
 
 // Catches a stream that keeps its draining mark counted when a message is followed in the same frame by an error, a close,
@@ -1841,6 +1850,20 @@ fn an_ended_stream_reads_as_ended_once_the_app_took_its_bytes() {
     let truncated = Some(NetError::Transport(TransportError::ResetOrTruncated));
     assert_eq!(states(&cut), (true, truncated));
 }
+
+// Catches a handle that loses `error`, `error_body` or `is_degraded`, or reads one of them in another shape than the
+// other two handles, so an app reads how any request ended the same way
+const _: () = {
+    const fn check_surface<H>(
+        _error: fn(&H) -> Option<NetError>,
+        _error_body: for<'a> fn(&'a H) -> Option<Payload<'a>>,
+        _is_degraded: fn(&H) -> bool,
+    ) {
+    }
+    check_surface::<Query>(Query::error, Query::error_body, Query::is_degraded);
+    check_surface::<Action>(Action::error, Action::error_body, Action::is_degraded);
+    check_surface::<Stream>(Stream::error, Stream::error_body, Stream::is_degraded);
+};
 
 struct Guest {
     _statics: MutexGuard<'static, ()>,

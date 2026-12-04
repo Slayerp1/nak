@@ -5,7 +5,8 @@
 use std::time::{Duration, Instant};
 
 use nak_abi::queue::{
-    CQE_DEGRADED, CQE_MORE, CQE_UTF8, OP_CANCEL, OP_STREAM_OPEN, OP_STREAM_READ, Sqe,
+    CQE_DEGRADED, CQE_MORE, CQE_UTF8, MAX_OPEN_STREAMS, OP_CANCEL, OP_STREAM_OPEN, OP_STREAM_READ,
+    Sqe,
 };
 use nak_abi::wire::TRANSPORT_ERR_TIMEOUT;
 use nak_sdk::net::{Action, NetError, Query, Stream, TransportError};
@@ -14,8 +15,8 @@ use super::boundary::{BoundaryNet, answer_text, stream_chunk, stream_head};
 use super::guest::{RawGuest, SdkGuest};
 use super::lock_sdk_statics;
 use super::oracles::{
-    CANCEL_BY_TIMING, HeldAnswer, RAISED_STREAM_STAYED_SHUT, UNREAD_RESULT_RECLAIMED,
-    check_held_answer, check_send_refusal, check_wake,
+    CANCEL_BY_TIMING, HeldAnswer, RAISED_STREAM_STAYED_SHUT, STREAM_OPEN_REFUSED,
+    UNREAD_RESULT_RECLAIMED, check_held_answer, check_send_refusal, check_wake,
 };
 use crate::net::CallResult;
 
@@ -48,10 +49,9 @@ fn a_cancelled_read_hands_the_guest_the_same_results_in_both_orders_of_arrival()
     }
 }
 
-// C8. `end_flight` sets `is_degraded` before it checks whether the slot keeps its data, so a refresh of `fetch_swr`
-// that fails over QUIC clears the mark of data that came over TCP
+// C8. Catches a refresh of `fetch_swr` that fails over QUIC and clears the degraded mark of the data that came over TCP
+// and stays on screen
 #[test]
-#[should_panic(expected = "a handle changed its answer without a completion that carries one")]
 fn a_failed_refresh_of_fetch_swr_keeps_the_answer_and_its_degraded_mark() {
     let _statics = lock_sdk_statics();
     let net = BoundaryNet::new();
@@ -72,10 +72,9 @@ fn a_failed_refresh_of_fetch_swr_keeps_the_answer_and_its_degraded_mark() {
     check_held_answer(&shown, &HeldAnswer::read(&query), false);
 }
 
-// C6. With the list of `Sqe`s full, `Action::reset` leaves its cancel pending and the slot idle, so `is_pending` reads
-// false while `send` refuses, and the wait of `send` for the next frame asks a redraw without a wake
+// C6. Catches `is_pending` reading false while the cancel of `Action::reset` waits for a full list of `Sqe`s and
+// `send` refuses
 #[test]
-#[should_panic(expected = "an Action refused a send while is_pending was false")]
 fn an_action_that_refuses_a_send_reads_as_pending() {
     let _statics = lock_sdk_statics();
     let net = BoundaryNet::new();
@@ -102,9 +101,9 @@ fn an_action_that_refuses_a_send_reads_as_pending() {
     check_send_refusal(&action, was_pending, has_sent);
 }
 
-// C6. A send that waits for room in the next frame asks a redraw, which a hidden View does not get without a wake
+// C6. Catches a send that waits for room in the next frame and asks a redraw without a wake, which a hidden View does not
+// get
 #[test]
-#[should_panic(expected = "a guest with work for the next frame asked no wake")]
 fn an_action_that_waits_for_the_next_frame_asks_a_wake() {
     let _statics = lock_sdk_statics();
     let net = BoundaryNet::new();
@@ -128,10 +127,9 @@ fn an_action_that_waits_for_the_next_frame_asks_a_wake() {
     check_wake(&output);
 }
 
-// C7. With every slot taken, `find_reclaimable_action` takes the oldest of the idle and the spent Actions, so an Ok
-// Action that the app has not taken loses its result ahead of an idle Action
+// C7. Catches a new handle that takes the slot of an Ok Action whose result the app has not taken while an idle Action
+// holds a slot too
 #[test]
-#[should_panic(expected = "an unread Action result was reclaimed")]
 fn a_new_handle_takes_an_idle_action_ahead_of_an_untaken_result() {
     let _statics = lock_sdk_statics();
     let net = BoundaryNet::new();
@@ -174,10 +172,9 @@ fn a_new_handle_takes_an_idle_action_ahead_of_an_untaken_result() {
     );
 }
 
-// C10. `reserve` on a stream that ended with `Oversized` keeps it ended, while the rustdoc of `next_msg` promises that a
-// larger buffer opens it again
+// C10. Catches a stream that ended with `Oversized` and stays ended after `reserve` raised its buffer, which the rustdoc
+// of `next_msg` promises opens it again
 #[test]
-#[should_panic(expected = "a Stream raised by reserve after Oversized did not open again")]
 fn a_stream_raised_by_reserve_after_oversized_opens_again() {
     let _statics = lock_sdk_statics();
     let net = BoundaryNet::new();
@@ -208,6 +205,34 @@ fn a_stream_raised_by_reserve_after_oversized_opens_again() {
     guest.run_frame(now, 4 * FRAME_US, |ui| stream.open(ui, "/feed"));
     let opens = net.take_call_tickets();
     assert!(!opens.is_empty(), "{RAISED_STREAM_STAYED_SHUT}");
+}
+
+// Catches a `Stream::open` past 32 open streams that the Host answers with `TooManyOps`, where it waits for a stream to
+// close and opens then
+#[test]
+fn a_stream_past_32_open_streams_waits_and_opens_once_one_closes() {
+    let _statics = lock_sdk_statics();
+    let net = BoundaryNet::new();
+    let mut guest = SdkGuest::new(Some(net.origin()));
+    let mut streams: Vec<Stream> = (0..=MAX_OPEN_STREAMS).map(|_| Stream::new()).collect();
+    let now = Instant::now();
+    let open_all = |ui: &mut nak_sdk::Ui, streams: &mut [Stream], first: usize| {
+        for (at, stream) in streams.iter_mut().enumerate().skip(first) {
+            stream.open(ui, format_args!("/s/{at}"));
+        }
+    };
+    guest.run_frame(now, FRAME_US, |ui| open_all(ui, &mut streams, 0));
+    assert_eq!(net.take_call_tickets().len(), MAX_OPEN_STREAMS);
+    guest.run_frame(now, 2 * FRAME_US, |ui| open_all(ui, &mut streams, 0));
+    let last = &streams[MAX_OPEN_STREAMS];
+    assert!(
+        last.error().is_none() && last.is_connecting(),
+        "{STREAM_OPEN_REFUSED}, {:?}",
+        last.error()
+    );
+    streams[0].close();
+    guest.run_frame(now, 3 * FRAME_US, |ui| open_all(ui, &mut streams, 1));
+    assert_eq!(net.take_call_tickets().len(), 1);
 }
 
 fn run_cancelled_read(chunk_first: bool, last: CallResult) -> Vec<SeenCompletion> {

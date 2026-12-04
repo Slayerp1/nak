@@ -16,6 +16,7 @@ pub(super) const UNREAD_RESULT_RECLAIMED: &str = "an unread Action result was re
 pub(super) const RAISED_STREAM_STAYED_SHUT: &str =
     "a Stream raised by reserve after Oversized did not open again";
 pub(super) const CANCEL_BY_TIMING: &str = "a cancelled read kept or dropped its result by timing";
+pub(super) const STREAM_OPEN_REFUSED: &str = "an honest Stream::open was refused with TooManyOps";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct HeldAnswer {

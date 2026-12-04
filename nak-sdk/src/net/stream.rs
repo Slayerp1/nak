@@ -10,16 +10,16 @@ use nak_abi::wire::{
 
 use super::blocks::{calculate_class_size, find_class, fits_class};
 use super::payload::{NetError, Payload, TransportError};
+use super::payload_state::HOLDS_ERROR_BODY;
 use super::request::{FULL_ARENA_HASH, INVALID_REQUEST_HASH, IntoRequest, Request, WriteError};
 use super::slots::{
-    HOLDS_EMPTY, HOLDS_ERROR_BODY, KIND_STREAM, MARK_CANCEL_PENDING, MARK_STALE, MARK_TAKEN,
-    MARK_UTF8, OPTION_CLASS, OPTION_NO_SLOT, OPTION_NO_SLOT_TAKEN, OPTION_RESIZE, Room,
-    STATE_ENDED, STATE_IDLE, STATE_IN_FLIGHT, STATE_WAITING, Slot, cancel_op, check_room,
-    claim_slot, find_slot, has_deferred_blocks, mark_draining, move_block, read_error,
-    read_frame_us, read_payload, read_slot, release_slot, request_leftover_move,
-    request_next_frame, submit_op, write_slot,
+    KIND_STREAM, MARK_CANCEL_PENDING, MARK_DRAINING, MARK_NEEDS_COMPACT, MARK_STALE, MARK_TAKEN,
+    OPTION_CLASS, OPTION_NO_SLOT, OPTION_NO_SLOT_TAKEN, OPTION_RESIZE, Room, STATE_ENDED,
+    STATE_IDLE, STATE_IN_FLIGHT, STATE_WAITING, Slot, cancel_op, check_room, claim_slot, find_slot,
+    has_deferred_blocks, mark_for_slot_pass, move_block, read_error, read_frame_us, read_payload,
+    read_slot, release_slot, request_next_frame, submit_op, write_slot,
 };
-use crate::{SinkKey, Ui, locate};
+use crate::{SinkKey, Ui};
 
 const DEFAULT_STREAM_BYTES: u32 = 64 * 1024;
 const MIN_STREAM_BYTES: u32 = 1024;
@@ -33,7 +33,8 @@ const MSG_PREFIX_LEN: u32 = size_of::<u32>() as u32;
 ///
 /// Once a stream ends or fails, it opens again only when the request changes or after [`Stream::reconnect`] or
 /// [`Stream::close`] is called ahead of `open`. Each `Stream` allocates a 64 KiB heap buffer on first open (or the size
-/// configured with [`Stream::reserve`]).
+/// configured with [`Stream::reserve`]). When all 256 handle slots are taken or the heap has no room for that buffer,
+/// [`Stream::error`] gives [`TransportError::OutOfMemory`] until [`Stream::reconnect`] or [`Stream::close`].
 pub struct Stream {
     slot: u16,
     options: u16,
@@ -86,10 +87,22 @@ impl Stream {
 
     /// Sets the target buffer size between 1 KiB and 16 MiB (default 64 KiB), applied when the next stream opens. Each
     /// [`Stream::next_chunk`] call yields up to the buffer size (capped at 512 KiB), and [`Stream::next_msg`] accepts
-    /// messages up to the buffer size minus their 4-byte length prefix.
+    /// messages up to the buffer size minus their 4-byte length prefix. A stream that ended with
+    /// [`TransportError::Oversized`] opens again on the next [`Stream::open`] when the new size is larger.
     pub fn reserve(&mut self, bytes: u32) {
         let class = find_class(bytes.clamp(MIN_STREAM_BYTES, MAX_SQE_RECV_LEN)).unwrap_or(0);
         self.options = self.options & !OPTION_CLASS | OPTION_RESIZE | (class as u16 + 1);
+        let Some(index) = self.find() else {
+            return;
+        };
+        let mut slot = read_slot(index);
+        let is_oversized = slot.state == STATE_ENDED
+            && slot.outcome == CQE_OUTCOME_TRANSPORT_ERROR
+            && slot.error_code == TRANSPORT_ERR_OVERSIZED;
+        if is_oversized && class > usize::from(slot.class) {
+            slot.marks |= MARK_STALE;
+            write_slot(index, slot);
+        }
     }
 
     /// Yields the latest arrived byte chunk once and queues the next chunk read in the same frame, pausing the stream
@@ -98,20 +111,23 @@ impl Stream {
     pub fn next_chunk(&mut self, ui: &mut Ui) -> Option<Payload<'_>> {
         let index = self.find()?;
         let mut slot = read_slot(index);
-        if slot.holds == HOLDS_ERROR_BODY {
+        let payload = slot.payload;
+        if payload.holds() == HOLDS_ERROR_BODY {
             return None;
         }
-        let at = slot.time_us as u32;
-        let is_utf8 = at == 0 && slot.marks & MARK_UTF8 != 0;
-        let chunk = (slot.len > at).then(|| read_stream_bytes(&slot, at, slot.len - at, is_utf8));
+        let at = slot.read_pos;
+        let is_utf8 = at == 0 && payload.is_utf8();
+        let chunk = (payload.len() > at)
+            .then(|| payload.read_bytes(slot.block, at, payload.len() - at, is_utf8));
         if slot.user_data == 0 {
-            slot.len = 0;
-            slot.time_us = 0;
+            slot.payload.clear_stream_bytes();
+            slot.read_pos = 0;
         } else {
-            // An active read writes at `slot.len` and shifts bytes past `time_us` to offset `0` on completion
-            slot.time_us = u64::from(slot.len);
+            // An active read writes at the end of the held bytes and shifts the bytes past `read_pos` to offset `0` on
+            // completion
+            slot.read_pos = payload.len();
         }
-        mark_draining(&mut slot, false);
+        slot.marks &= !MARK_DRAINING;
         read_more(ui, index, &mut slot);
         write_slot(index, slot);
         chunk
@@ -152,7 +168,7 @@ impl Stream {
                 let slot = read_slot(index);
                 let holds_unread = slot.outcome == CQE_OUTCOME_OK
                     && slot.marks & MARK_TAKEN == 0
-                    && slot.len > slot.time_us as u32;
+                    && slot.payload.len() > slot.read_pos;
                 slot.state == STATE_ENDED && !holds_unread
             })
     }
@@ -178,7 +194,7 @@ impl Stream {
     /// Returns `true` when the stream runs over the TCP fallback because QUIC could not reach the server.
     pub fn is_degraded(&self) -> bool {
         self.find()
-            .is_some_and(|index| read_slot(index).is_degraded)
+            .is_some_and(|index| read_slot(index).payload.is_degraded())
     }
 
     fn find(&self) -> Option<usize> {
@@ -225,7 +241,7 @@ impl Stream {
         };
         let is_open = slot.user_data != 0 || slot.handle != 0;
         let bytes = written.path_len + written.meta_len;
-        let room = check_room(&slot, if is_open { 2 } else { 1 }, bytes);
+        let room = check_room(index, if is_open { 2 } else { 1 }, bytes);
         if room != Room::Ready {
             sink.rewind(high);
             if room == Room::NextFrame {
@@ -312,14 +328,17 @@ fn take_msg<'a>(
     index: usize,
     slot: &mut Slot,
 ) -> Option<Result<Payload<'a>, NetError>> {
-    let at = slot.time_us as u32;
-    let ready = if slot.holds == HOLDS_ERROR_BODY {
+    let at = slot.read_pos;
+    let ready = if slot.payload.holds() == HOLDS_ERROR_BODY {
         0
     } else {
-        slot.len - at
+        slot.payload.len() - at
     };
     if ready >= MSG_PREFIX_LEN {
-        let prefix = read_stream_bytes(slot, at, MSG_PREFIX_LEN, false).bytes;
+        let prefix = slot
+            .payload
+            .read_bytes(slot.block, at, MSG_PREFIX_LEN, false)
+            .bytes;
         let len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
         if len > calculate_class_size(usize::from(slot.class)) - MSG_PREFIX_LEN {
             cancel_op(slot);
@@ -329,17 +348,19 @@ fn take_msg<'a>(
             return Some(Err(NetError::Transport(TransportError::Oversized)));
         }
         if len <= ready - MSG_PREFIX_LEN {
-            slot.time_us = u64::from(at + MSG_PREFIX_LEN + len);
-            mark_draining(slot, true);
+            slot.read_pos = at + MSG_PREFIX_LEN + len;
+            mark_for_slot_pass(slot, MARK_DRAINING);
             write_slot(index, *slot);
-            let msg = read_stream_bytes(slot, at + MSG_PREFIX_LEN, len, false);
+            let msg = slot
+                .payload
+                .read_bytes(slot.block, at + MSG_PREFIX_LEN, len, false);
             let is_utf8 = core::str::from_utf8(msg.bytes).is_ok();
             return Some(Ok(Payload { is_utf8, ..msg }));
         }
     }
+    slot.marks &= !MARK_DRAINING;
     if slot.state == STATE_ENDED {
         if slot.marks & MARK_TAKEN != 0 {
-            mark_draining(slot, false);
             write_slot(index, *slot);
             return None;
         }
@@ -348,28 +369,27 @@ fn take_msg<'a>(
             slot.outcome = CQE_OUTCOME_TRANSPORT_ERROR;
             slot.error_code = TRANSPORT_ERR_RESET_OR_TRUNCATED;
         }
-        mark_draining(slot, false);
         write_slot(index, *slot);
         return read_error(slot).map(Err);
     }
     read_more(ui, index, slot);
-    mark_draining(slot, false);
     write_slot(index, *slot);
     None
 }
 
-// Queues the next `OP_STREAM_READ` into the tail of `slot.block`, or schedules a `start_frame` leftover shift when full
+// Queues the next `OP_STREAM_READ` into the tail of `slot.block`, or asks the slot pass to shift the rest of a full block
 fn read_more(ui: &mut Ui, index: usize, slot: &mut Slot) {
     if slot.handle == 0 || slot.user_data != 0 || slot.marks & MARK_CANCEL_PENDING != 0 {
         return;
     }
-    let room = calculate_class_size(usize::from(slot.class)) - slot.len;
+    let held = slot.payload.len();
+    let room = calculate_class_size(usize::from(slot.class)) - held;
     if room == 0 {
-        request_leftover_move();
+        mark_for_slot_pass(slot, MARK_NEEDS_COMPACT);
         request_next_frame(ui);
         return;
     }
-    match check_room(slot, 1, 0) {
+    match check_room(index, 1, 0) {
         Room::Ready => {}
         Room::NextFrame => {
             request_next_frame(ui);
@@ -380,26 +400,11 @@ fn read_more(ui: &mut Ui, index: usize, slot: &mut Slot) {
     let sqe = Sqe {
         op: OP_STREAM_READ,
         handle: slot.handle,
-        recv_ptr: slot.block + slot.len,
+        recv_ptr: slot.block + held,
         recv_len: room.min(MAX_STREAM_CHUNK_LEN),
         ..Sqe::default()
     };
     submit_op(index, slot, sqe, 0, read_frame_us());
-}
-
-fn read_stream_bytes<'a>(slot: &Slot, at: u32, len: u32, is_utf8: bool) -> Payload<'a> {
-    let bytes = if len == 0 {
-        &[]
-    } else {
-        // @SAFETY the Host wrote the stream bytes into `slot.block`, which keeps them through the end of the frame
-        unsafe { core::slice::from_raw_parts(locate(slot.block + at), len as usize) }
-    };
-    Payload {
-        bytes,
-        content_type: slot.content_type,
-        code: slot.code,
-        is_utf8,
-    }
 }
 
 fn wait_for_room(index: usize, slot: &mut Slot, hash: u64) {
@@ -417,11 +422,8 @@ fn end_locally(slot: &mut Slot, code: u32) {
 }
 
 fn clear_stream(slot: &mut Slot) {
-    mark_draining(slot, false);
-    slot.len = 0;
-    slot.time_us = 0;
-    slot.holds = HOLDS_EMPTY;
+    slot.payload.clear_payload();
+    slot.read_pos = 0;
     slot.outcome = CQE_OUTCOME_OK;
-    slot.is_degraded = false;
     slot.marks &= MARK_CANCEL_PENDING;
 }

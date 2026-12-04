@@ -5,14 +5,14 @@ use nak_abi::wire::{MAX_SQE_RECV_LEN, TRANSPORT_ERR_OUT_OF_MEMORY};
 
 use super::blocks::{calculate_class_size, find_class, fits_class};
 use super::payload::{NetError, Payload, TransportError};
+use super::payload_state::{HOLDS_DATA, HOLDS_EMPTY, HOLDS_ERROR_BODY};
 use super::request::{FULL_ARENA_HASH, INVALID_REQUEST_HASH, IntoRequest, Request, WriteError};
 use super::slots::{
-    HOLDS_DATA, HOLDS_EMPTY, HOLDS_ERROR_BODY, KIND_QUERY, MARK_CANCEL_PENDING, MARK_KEEPS_DATA,
-    MARK_RESEND, MARK_SECOND_SEND, MARK_STALE, OPTION_CLASS, OPTION_NO_SLOT, OPTION_RESIZE, Room,
-    STATE_ENDED, STATE_IN_FLIGHT, STATE_WAITING, Slot, cancel_op, check_room, claim_slot,
-    clear_payload, fail_with_transport, find_slot, has_deferred_blocks, move_block, read_error,
-    read_frame_us, read_payload, read_slot, release_slot, request_hold, request_next_frame,
-    submit_op, write_slot,
+    KIND_QUERY, MARK_CANCEL_PENDING, MARK_KEEPS_DATA, MARK_RESEND, MARK_SECOND_SEND, MARK_STALE,
+    OPTION_CLASS, OPTION_NO_SLOT, OPTION_RESIZE, Room, STATE_ENDED, STATE_IN_FLIGHT, STATE_WAITING,
+    Slot, cancel_op, check_room, claim_slot, fail_with_transport, find_slot, has_deferred_blocks,
+    move_block, read_error, read_frame_us, read_payload, read_slot, release_slot, request_hold,
+    request_next_frame, submit_op, write_slot,
 };
 use crate::{SinkKey, Ui};
 
@@ -26,7 +26,8 @@ const MIN_QUERY_BYTES: u32 = 1024;
 /// in-flight request before dispatching the new one.
 ///
 /// Once a `Query` holds data or an error, it dispatches again only when the request changes or after
-/// [`Query::invalidate`] is called ahead of `fetch`.
+/// [`Query::invalidate`] is called ahead of `fetch`. When all 256 handle slots are taken or the heap has no room for its
+/// buffer, [`Query::error`] gives [`TransportError::OutOfMemory`] until [`Query::invalidate`].
 pub struct Query {
     slot: u16,
     options: u16,
@@ -108,11 +109,11 @@ impl Query {
         (slot.state == STATE_ENDED).then(|| read_payload(&slot, HOLDS_ERROR_BODY))?
     }
 
-    /// Returns `true` when the held answer (or last completed attempt when empty) arrived over the TCP fallback because
-    /// QUIC could not reach the server.
+    /// Returns `true` when the held answer arrived over the TCP fallback because QUIC could not reach the server. A
+    /// refresh that fails keeps the mark of the answer that stays on screen.
     pub fn is_degraded(&self) -> bool {
         self.find()
-            .is_some_and(|index| read_slot(index).is_degraded)
+            .is_some_and(|index| read_slot(index).payload.is_degraded())
     }
 
     fn find(&self) -> Option<usize> {
@@ -143,7 +144,8 @@ impl Query {
         if !sends || slot.marks & MARK_CANCEL_PENDING != 0 {
             sink.rewind(high);
             if sends {
-                ui.request_redraw();
+                request_next_frame(ui);
+                wait_for_room(index, &mut slot, hash, is_change, is_stale, keeps_data, now);
             }
             return;
         }
@@ -160,7 +162,7 @@ impl Query {
         };
         let has_op = slot.user_data != 0;
         let bytes = written.path_len + written.meta_len;
-        let room = check_room(&slot, if has_op { 2 } else { 1 }, bytes);
+        let room = check_room(index, if has_op { 2 } else { 1 }, bytes);
         if room != Room::Ready {
             sink.rewind(high);
             if room == Room::NextFrame {
@@ -181,7 +183,8 @@ impl Query {
         } else {
             wanted
         };
-        let fits_data = slot.holds == HOLDS_EMPTY || slot.len <= calculate_class_size(class);
+        let fits_data = slot.payload.holds() == HOLDS_EMPTY
+            || slot.payload.len() <= calculate_class_size(class);
         let moves = !has_op && !fits_class(usize::from(slot.class), class) && fits_data;
         if (slot.block == 0 || moves) && !move_block(&mut slot, class) {
             sink.rewind(high);
@@ -263,11 +266,11 @@ fn start_request(slot: &mut Slot, is_change: bool, keeps_data: bool) {
     if is_change {
         slot.marks &= !(MARK_RESEND | MARK_SECOND_SEND | MARK_STALE);
         if !keeps_data {
-            clear_payload(slot);
+            slot.payload.clear_payload();
         }
     }
-    if slot.holds == HOLDS_ERROR_BODY {
-        clear_payload(slot);
+    if slot.payload.holds() == HOLDS_ERROR_BODY {
+        slot.payload.clear_payload();
     }
 }
 

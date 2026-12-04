@@ -1,6 +1,7 @@
 //! The random runs of the guest half. A seed picks the requests of an app of `nak_sdk` and the answers of a server at
-//! the edge of the network thread, and the properties of `oracles` hold after every frame. The open bugs of the whole
-//! review stay out of the choices until the commit that fixes each one.
+//! the edge of the network thread, and the properties of `oracles` hold after every frame. C6, C7, C10 and L2 lie past
+//! what a run reaches, a full list of `Sqe`s, 256 handles, a `reserve` after `Oversized` and a cancel of a read by its
+//! `user_data`, and their traces cover them.
 
 use std::array;
 use std::collections::{HashMap, VecDeque};
@@ -25,10 +26,6 @@ use super::network::SplitMix64;
 use super::oracles::{HeldAnswer, WORK_WITHOUT_WAKE, check_held_answer, check_text};
 use crate::net::CallResult;
 
-/// The bugs of the whole review that a random run still steps around, by their names in the plan. C6, C7, C10 and L2
-/// lie past what a run reaches, a full list of `Sqe`s, 256 handles, a `reserve` after `Oversized` and a cancel of a
-/// read by its `user_data`, and their traces cover them.
-pub(super) const OPEN_BUGS: &[&str] = &["C8"];
 pub(super) const STRESS_SEEDS: u64 = 5000;
 
 const STEPS: usize = 120;
@@ -322,13 +319,8 @@ impl GuestWorld {
         }
     }
 
-    // An answer over the TCP fallback, once C8 no longer clears its mark on a failed refresh
     fn draw_degraded(&mut self) -> u16 {
-        if !OPEN_BUGS.contains(&"C8") && self.rng.chance(30) {
-            CQE_DEGRADED
-        } else {
-            0
-        }
+        if self.rng.chance(30) { CQE_DEGRADED } else { 0 }
     }
 
     fn draw_unary(&mut self, recv_len: u32, wire_op: u8) -> CallResult {

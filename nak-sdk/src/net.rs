@@ -44,6 +44,7 @@ pub use stream::Stream;
 mod action;
 mod blocks;
 mod payload;
+mod payload_state;
 mod query;
 mod request;
 mod slots;
@@ -139,7 +140,7 @@ unsafe fn write_sqe_list(ctx: *mut FrameContext) {
         if slots::take_hold_request() {
             (*ctx).output_flags |= FRAME_OUTPUT_HOLD;
         }
-        if slots::has_pending_cancels() || slots::has_draining_streams() {
+        if slots::check_followup_frame() {
             (*ctx).output_flags |= FRAME_OUTPUT_REQUEST_REDRAW;
             let wake_at_us = (*ctx).timestamp_us + 1;
             if (*ctx).wake_at_us == 0 || wake_at_us < (*ctx).wake_at_us {

@@ -6,14 +6,14 @@ use nak_ui::ButtonState;
 
 use super::blocks::{calculate_class_size, find_class, fits_class};
 use super::payload::{NetError, Payload, TransportError};
+use super::payload_state::{HOLDS_DATA, HOLDS_ERROR_BODY};
 use super::request::{IntoRequest, Request};
 use super::slots::{
-    HOLDS_DATA, HOLDS_EMPTY, HOLDS_ERROR_BODY, KIND_ACTION, MARK_CANCEL_PENDING, MARK_TAKEN,
-    MAX_FRAME_SEND_BYTES, OPTION_CLASS, OPTION_NO_BLOCK, OPTION_NO_SLOT, OPTION_NO_SLOT_TAKEN,
-    Room, STATE_ENDED, STATE_IDLE, STATE_IN_FLIGHT, SUCCESS_US, Slot, cancel_op, check_room,
-    claim_slot, clear_payload, defer_block, fail_with_transport, find_slot, has_deferred_blocks,
-    move_block, read_error, read_frame_us, read_payload, read_slot, release_slot, submit_op,
-    write_slot,
+    KIND_ACTION, MARK_CANCEL_PENDING, MARK_TAKEN, MAX_FRAME_SEND_BYTES, OPTION_CLASS,
+    OPTION_NO_BLOCK, OPTION_NO_SLOT, OPTION_NO_SLOT_TAKEN, Room, STATE_ENDED, STATE_IDLE,
+    STATE_IN_FLIGHT, SUCCESS_US, Slot, cancel_op, check_room, claim_slot, defer_block,
+    fail_with_transport, find_slot, has_deferred_blocks, move_block, read_error, read_frame_us,
+    read_payload, read_slot, release_slot, request_next_frame, submit_op, write_slot,
 };
 use crate::{SinkKey, Ui, find_address};
 
@@ -76,16 +76,21 @@ impl Action {
         };
     }
 
-    /// Returns `true` while a request is in flight.
+    /// Returns `true` while a request is in flight or its cancel after [`Action::reset`] waits for the next frame, which
+    /// is when [`Action::send`] returns `false` for an earlier request on this handle.
     pub fn is_pending(&self) -> bool {
-        self.find()
-            .is_some_and(|index| read_slot(index).state == STATE_IN_FLIGHT)
+        self.find().is_some_and(|index| {
+            let slot = read_slot(index);
+            slot.state == STATE_IN_FLIGHT || slot.marks & MARK_CANCEL_PENDING != 0
+        })
     }
 
     /// Returns `Some(Ok(payload))` or `Some(Err(error))` once after a request finishes, then `None` until another
     /// request finishes. An `Ok` payload slice stays valid through the end of the current `render` frame and its heap
     /// buffer returns to the pool at the start of the next frame, so calling `take_completed` and `send` in one frame
-    /// holds a second buffer for that frame.
+    /// holds a second buffer for that frame. When all 256 handle slots are taken, a new handle takes the slot of an idle
+    /// `Action` or of one whose result was taken first, and the slot of an `Action` whose `Ok` result waits untaken only
+    /// once 1.5 s passed since it arrived.
     pub fn take_completed(&mut self) -> Option<Result<Payload<'_>, NetError>> {
         if self.options & (OPTION_NO_SLOT | OPTION_NO_SLOT_TAKEN) == OPTION_NO_SLOT {
             self.options |= OPTION_NO_SLOT_TAKEN;
@@ -98,8 +103,7 @@ impl Action {
         }
         let taken = slot;
         slot.marks |= MARK_TAKEN;
-        if slot.holds == HOLDS_DATA {
-            slot.holds = HOLDS_EMPTY;
+        if slot.payload.holds() == HOLDS_DATA {
             defer_block(&mut slot);
         }
         write_slot(index, slot);
@@ -161,8 +165,7 @@ impl Action {
             defer_block(&mut slot);
         }
         slot.state = STATE_IDLE;
-        slot.holds = HOLDS_EMPTY;
-        slot.is_degraded = false;
+        slot.payload.clear_payload();
         slot.marks &= MARK_CANCEL_PENDING;
         write_slot(index, slot);
     }
@@ -171,7 +174,7 @@ impl Action {
     /// server.
     pub fn is_degraded(&self) -> bool {
         self.find()
-            .is_some_and(|index| read_slot(index).is_degraded)
+            .is_some_and(|index| read_slot(index).payload.is_degraded())
     }
 
     fn find(&self) -> Option<usize> {
@@ -183,7 +186,7 @@ impl Action {
         let now = read_frame_us();
         let Some(index) = self.find().or_else(|| self.claim(now)) else {
             self.options |= OPTION_NO_SLOT;
-            ui.request_redraw();
+            request_next_frame(ui);
             return true;
         };
         let mut slot = read_slot(index);
@@ -205,11 +208,11 @@ impl Action {
             fail_send(ui, index, &mut slot, TRANSPORT_ERR_INVALID_ARG, now);
             return true;
         }
-        let room = check_room(&slot, 1, bytes as u32);
+        let room = check_room(index, 1, bytes as u32);
         if room != Room::Ready {
             sink.rewind(high);
             if room == Room::NextFrame {
-                ui.request_redraw();
+                request_next_frame(ui);
             }
             return false;
         }
@@ -224,7 +227,7 @@ impl Action {
             fail_send(ui, index, &mut slot, TRANSPORT_ERR_OUT_OF_MEMORY, now);
             return true;
         };
-        clear_payload(&mut slot);
+        slot.payload.clear_payload();
         if self.options & OPTION_NO_BLOCK != 0 {
             defer_block(&mut slot);
         } else {
@@ -233,7 +236,7 @@ impl Action {
             if !keeps_block && !move_block(&mut slot, class) {
                 sink.rewind(high);
                 if has_deferred_blocks() {
-                    ui.request_redraw();
+                    request_next_frame(ui);
                     return false;
                 }
                 fail_send(ui, index, &mut slot, TRANSPORT_ERR_OUT_OF_MEMORY, now);
@@ -301,8 +304,8 @@ impl Drop for Action {
 
 fn fail_send(ui: &mut Ui, index: usize, slot: &mut Slot, code: u32, now: u64) {
     fail_with_transport(slot, code, now);
-    clear_payload(slot);
+    slot.payload.clear_payload();
     defer_block(slot);
     write_slot(index, *slot);
-    ui.request_redraw();
+    request_next_frame(ui);
 }

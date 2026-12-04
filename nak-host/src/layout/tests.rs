@@ -51,6 +51,7 @@ const HOST_TEXT_COLOR: u32 = 0xCDD6_F4FF;
 const HOST_U32_VALUES: [u32; 4] = [0, 9, 10, u32::MAX];
 const FIELD: u64 = id("field");
 const OTHER_FIELD: u64 = id("other_field");
+const FILTER: u64 = id("page.filter");
 const CARD: u64 = id("card");
 const CARD_BUTTON: u64 = id("card_button");
 const MENU_BUTTON: u64 = id("menu_button");
@@ -14838,6 +14839,35 @@ fn a_row_of_columns_holds_more_columns_than_a_masonry() {
         let expected = [(tile as i32 % 21) * 57, (tile as i32 / 21) * 18, 49];
         assert_eq!([rect.x, rect.y, rect.w], expected, "tile {tile}");
     }
+}
+
+// Catches a field of a page of the Host that the focus, the keys and the clipboard cannot find, a field that records
+// another capacity, text or element, and any other element of the page recorded as a field
+#[test]
+fn a_host_field_records_a_text_input_with_its_capacity_text_and_index() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_page_frame(0);
+    ui.container(Style::new().col(), |ui| {
+        ui.text(Style::new(), "Header");
+        let copy = ui.style_text_field(id("page.copy"));
+        ui.text_field_copy(copy, "copied");
+        let field = ui.style_text_field(FILTER);
+        ui.host_text_field(field, "chat", 64, "Filter");
+        let unnamed = ui.style_text_field(0);
+        ui.host_text_field(unnamed, "", 64, "Unnamed");
+    });
+    let input = solver.find_text_input(FILTER).unwrap();
+    assert_eq!(solver.elements()[input.index].id, FILTER);
+    assert_eq!(
+        (input.capacity, solver.get_field_text(&input)),
+        (64, "chat")
+    );
+    assert_eq!(solver.frame.text_inputs.len(), 1);
+    let next = solver.elements()[input.index + 1];
+    assert_ne!(
+        next.parent_idx, input.index as u32,
+        "a field with a text does not hold a placeholder"
+    );
 }
 
 // Catches a capped row whose status label stays shown at its minimum widths because the second walk of an outer row

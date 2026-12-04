@@ -10,7 +10,7 @@ const TRICKLE_BYTES: usize = 3;
 #[test]
 fn a_lying_length_with_a_trickling_body_ends_at_the_load_timeout_and_the_origin_loads_again() {
     let started = Instant::now();
-    let mut rig = start_live_rig(vec![Job::new(1, JobKind::Image, "/", started)], started);
+    let mut rig = start_live_rig(vec![Job::new(1, JobKind::Load, "/", started)], started);
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     rig.tcp.answer(ResponsePart::Head {
         nak_len: MAX_IMAGE_SIZE as u32,
@@ -41,7 +41,7 @@ fn a_lying_length_with_a_trickling_body_ends_at_the_load_timeout_and_the_origin_
 fn withheld_fins_hold_the_stream_slots_of_an_origin_and_its_next_load_ends_at_the_load_timeout() {
     let started = Instant::now();
     let jobs = (1..=MUX_MAX_STREAMS as u64)
-        .map(|ticket| Job::new(ticket, JobKind::Image, "/", started))
+        .map(|ticket| Job::new(ticket, JobKind::Load, "/", started))
         .collect();
     let mut rig = start_live_rig(jobs, started);
     rig.run_until(|rig| rig.tcp.held_len() == MUX_MAX_STREAMS);
@@ -65,7 +65,7 @@ fn withheld_fins_hold_the_stream_slots_of_an_origin_and_its_next_load_ends_at_th
 #[test]
 fn a_load_queued_behind_an_expired_load_on_a_connection_past_its_delegation_races_again() {
     let started = Instant::now();
-    let mut rig = start_live_rig(vec![Job::new(1, JobKind::Image, "/", started)], started);
+    let mut rig = start_live_rig(vec![Job::new(1, JobKind::Load, "/", started)], started);
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     let Phase::Live { main, .. } = &mut rig.find_origin().phase else {
         panic!("the origin is live");

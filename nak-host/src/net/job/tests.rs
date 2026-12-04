@@ -7,12 +7,12 @@ fn a_retry_answers_a_0rtt_request_once_and_fails_a_1rtt_request() {
     let stream = StreamKey::Quic(StreamId::new(Side::Client, Dir::Bi, 0));
     let retry = build_head(FLIGHT1_RETRY_1RTT, 0, b"", 0);
     let take = |is_early: bool, has_retried: bool| {
-        let mut job = Job::new(1, JobKind::Image, "/", Instant::now());
+        let mut job = Job::new(1, JobKind::Load, "/", Instant::now());
         job.mark_sent(Sent { stream, is_early }, retry.len());
         job.has_retried = has_retried;
         job.take(&retry, Instant::now())
     };
-    let mut early = Job::new(1, JobKind::Image, "/", Instant::now());
+    let mut early = Job::new(1, JobKind::Load, "/", Instant::now());
     early.mark_sent(
         Sent {
             stream,
@@ -134,8 +134,39 @@ fn an_image_reply_fails_on_a_status_a_slug_or_a_length_off_its_header() {
     }
 }
 
+#[test]
+fn a_catalog_reply_reads_its_body_for_the_root_and_fails_before_it_elsewhere() {
+    let body = vec![0; 8];
+    let head = build_head(FLIGHT1_CATALOG_FOLLOWS, 0, b"", body.len() as u32);
+    let reply = [head.clone(), body.clone()].concat();
+    for route in ["/", "/?lang=el"] {
+        assert!(
+            matches!(
+                start_job_at(route).take(&reply, Instant::now()),
+                JobProgress::Done(Reply::Catalog { body: ref found }) if *found == body
+            ),
+            "{route}"
+        );
+    }
+    let slugged = build_head(FLIGHT1_CATALOG_FOLLOWS, 0, b"hello", body.len() as u32);
+    let heads = [("/", slugged), ("/doom", head.clone()), ("/doom/", head)];
+    for (route, head) in heads {
+        assert!(
+            matches!(
+                start_job_at(route).take(&head, Instant::now()),
+                JobProgress::Failed(LoadError::Protocol(_))
+            ),
+            "{route}"
+        );
+    }
+}
+
 fn start_job() -> Job {
-    let mut job = Job::new(1, JobKind::Image, "/", Instant::now());
+    start_job_at("/")
+}
+
+fn start_job_at(route: &str) -> Job {
+    let mut job = Job::new(1, JobKind::Load, route, Instant::now());
     let stream = StreamKey::Quic(StreamId::new(Side::Client, Dir::Bi, 0));
     job.mark_sent(
         Sent {

@@ -25,10 +25,13 @@ use crate::layout::{
     LayoutSolveResult, LayoutSolver, ScrollContainer, TargetSolve, TextSelection, TipTrigger,
     capture_hidden_output,
 };
-use crate::net::{FetchedBody, LoadError, LoadTimings, NetClient, RemoteAddress, RemoteLoad};
+use crate::net::{
+    Fetched, FetchedBody, FetchedCatalog, LoadError, LoadTimings, NetClient, RemoteAddress,
+    RemoteLoad,
+};
 use crate::os::thread_time::read_thread_cpu_us;
-use crate::pages::{HostPage, build_pin_failure_page, build_status_page};
-use crate::pins::{KeyStatus, PinStore, read_genesis_key};
+use crate::pages::{CatalogPage, HostPage, build_pin_failure_page, build_status_page};
+use crate::pins::{KeyStatus, PinStore, PublisherKey, has_connection_identity, read_genesis_key};
 use crate::renderer::{ImageKey, ImageSource, ImageTable};
 use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
 use crate::scale::resolve_scale_permille;
@@ -50,7 +53,7 @@ use nak_abi::frame::{
 };
 use nak_abi::nak_file::{MAX_IMAGE_SIZE, NAK_FILE_SUFFIX, NakHeader};
 use nak_abi::route::split_route;
-use nak_ui::{TextSpliceInput, Tone};
+use nak_ui::{TextSpliceInput, Tone, Ui};
 
 pub mod history;
 pub(crate) mod image_decodes;
@@ -65,8 +68,6 @@ const AVERAGED_JOBS: f64 = 8.0;
 pub const ROOT_ROUTE: &str = "/";
 const LOADING_STATUS: &str = "Loading";
 const NOT_LOADED_STATUS: &str = "Not loaded";
-const VERIFIED_STATUS: &str = "Verified";
-const PINNED_STATUS: &str = "Pinned";
 pub(crate) const NO_POINTER: i16 = -1;
 const US_PER_SECOND: u64 = 1_000_000;
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
@@ -272,7 +273,10 @@ impl View {
         remote_load: Option<RemoteLoad>,
         key_status: KeyStatus,
     ) -> Self {
-        let genesis = read_genesis_key(&read_header(&image));
+        let key = PublisherKey {
+            genesis: read_genesis_key(&read_header(&image)),
+            status: key_status,
+        };
         let route = match &address {
             GuestAddress::File { route, .. } => route.clone(),
             GuestAddress::Remote(_) => ROOT_ROUTE.to_owned(),
@@ -293,8 +297,7 @@ impl View {
             verify_us,
             remote_load,
             broken_images: 0,
-            key_status,
-            genesis,
+            key,
             route,
         }))
     }
@@ -345,6 +348,9 @@ impl View {
     pub fn clone_fresh(&self, net: &NetClient, pins: &mut PinStore) -> Result<Self, String> {
         let (address, typed_host) = match &self.source {
             ViewSource::Page(page) => return Ok(Self::from_page(*page)),
+            ViewSource::Catalog(catalog) => {
+                return Ok(Self::open_remote(catalog.remote.clone(), net, pins));
+            }
             ViewSource::Address {
                 address,
                 typed_host,
@@ -384,6 +390,7 @@ impl View {
                     .map_or(Cow::Borrowed(""), |name| name.to_string_lossy()),
             ),
             ViewSource::Page(page) => Cow::Borrowed(page.get_title()),
+            ViewSource::Catalog(catalog) => catalog.remote.format_host(),
         }
     }
 
@@ -392,13 +399,14 @@ impl View {
             ViewSource::Guest(guest) => guest.address.format(),
             ViewSource::Address { address, .. } => address.format(),
             ViewSource::Page(page) => Cow::Borrowed(page.get_address()),
+            ViewSource::Catalog(catalog) => Cow::Owned(catalog.remote.to_string()),
         }
     }
 
     pub fn get_guest(&self) -> Option<&Guest> {
         match &self.source {
             ViewSource::Guest(guest) => Some(guest),
-            ViewSource::Address { .. } | ViewSource::Page(_) => None,
+            ViewSource::Address { .. } | ViewSource::Page(_) | ViewSource::Catalog(_) => None,
         }
     }
 
@@ -585,7 +593,45 @@ impl View {
     /// Gives the guest the status of its link key, after a change of the route without a load that adds or drops it.
     pub fn set_key_status(&mut self, key_status: KeyStatus) {
         if let ViewSource::Guest(guest) = &mut self.source {
-            guest.key_status = key_status;
+            guest.key.status = key_status;
+        }
+    }
+
+    pub fn publisher_key(&self) -> Option<&PublisherKey> {
+        match &self.source {
+            ViewSource::Guest(guest) => Some(&guest.key),
+            ViewSource::Catalog(catalog) => Some(&catalog.key),
+            ViewSource::Address { .. } | ViewSource::Page(_) => None,
+        }
+    }
+
+    pub fn get_remote(&self) -> Option<&RemoteAddress> {
+        match &self.source {
+            ViewSource::Guest(guest) => guest.remote(),
+            ViewSource::Catalog(catalog) => Some(&catalog.remote),
+            ViewSource::Address { .. } | ViewSource::Page(_) => None,
+        }
+    }
+
+    /// The address and the slug that a relative link of the page and a link to another app of its server resolve against.
+    /// Only a guest has them.
+    pub fn find_link_base(&self) -> Option<(&GuestAddress, &str)> {
+        self.get_guest()
+            .map(|guest| (guest.address(), guest.slug()))
+    }
+
+    pub fn holds_host_page(&self) -> bool {
+        matches!(self.source, ViewSource::Page(_) | ViewSource::Catalog(_))
+    }
+
+    pub fn reads_settings(&self) -> bool {
+        matches!(self.source, ViewSource::Page(_))
+    }
+
+    pub fn get_catalog(&self) -> Option<&CatalogPage> {
+        match &self.source {
+            ViewSource::Catalog(catalog) => Some(catalog),
+            _ => None,
         }
     }
 
@@ -696,7 +742,9 @@ impl View {
                 ..
             }) => self.is_running() && !instance.has_rendered(),
             ViewSource::Guest(_) => false,
-            ViewSource::Page(_) | ViewSource::Address { .. } => self.solver.elements().is_empty(),
+            ViewSource::Page(_) | ViewSource::Catalog(_) | ViewSource::Address { .. } => {
+                self.solver.elements().is_empty()
+            }
         }
     }
 
@@ -1154,7 +1202,7 @@ impl View {
         let untold_route_change = self.find_untold_route_change();
         let guest = match &mut self.source {
             ViewSource::Guest(guest) => guest,
-            ViewSource::Page(_) => {
+            ViewSource::Page(_) | ViewSource::Catalog(_) => {
                 self.build_page(settings, metrics);
                 record_host_frame(timings, started);
                 return None;
@@ -1311,15 +1359,42 @@ impl View {
     }
 
     pub fn build_page(&mut self, settings: &SettingsState, metrics: &mut impl FontMetrics) {
-        let ViewSource::Page(page) = self.source else {
+        match self.source {
+            ViewSource::Page(_) => self.write_host_frame(|source, ui| {
+                if let ViewSource::Page(page) = source {
+                    page.build(ui, settings, metrics);
+                }
+            }),
+            ViewSource::Catalog(_) => self.write_catalog_frame(),
+            _ => {}
+        }
+    }
+
+    /// A page built again leaves the frame to solve once more.
+    // @PERF Stays out of `solve`, since a bool read there made the shell rows 6.5 % and 4.2 % slower at 125 %
+    #[cold]
+    #[inline(never)]
+    pub fn move_catalog_rows(&mut self) -> bool {
+        let ViewSource::Catalog(catalog) = &mut self.source else {
+            return false;
+        };
+        let Some(entry) = self.solver.find_list_entry() else {
+            return false;
+        };
+        if !catalog.move_rows(&entry) {
+            return false;
+        }
+        self.write_catalog_frame();
+        true
+    }
+
+    pub fn write_catalog_filter(&mut self, text: &str) {
+        let ViewSource::Catalog(catalog) = &mut self.source else {
             return;
         };
-        self.has_unsolved_frame = true;
-        self.solve_cache.forget();
-        let mut ui = self.solver.begin_host_frame(0);
-        page.build(&mut ui, settings, metrics);
-        self.arm_pending_scroll();
-        self.sync_keyboard_focus(false);
+        catalog.write_filter(text);
+        self.input.scrolls.forget_offsets();
+        self.write_catalog_frame();
     }
 
     // @PERF A job run on the main thread takes the frame the solver read last, so Pass 0 writes a buffer still in cache, and a guest fault hands the frame back so the pane keeps it
@@ -1895,6 +1970,7 @@ impl View {
     pub fn reload(&mut self, net: &NetClient, pins: &mut PinStore) -> bool {
         let (address, typed_host) = match &self.source {
             ViewSource::Page(_) => return false,
+            ViewSource::Catalog(catalog) => (GuestAddress::Remote(catalog.remote.clone()), None),
             ViewSource::Address {
                 address,
                 typed_host,
@@ -1963,10 +2039,11 @@ impl View {
 
     /// Takes the answer of a load, and returns whether the View was replaced, so the Shell sends it an opening frame. Over
     /// a guest or a page, a plain failure keeps the View with a banner, an answer with the app and the image on screen
-    /// changes the route of its instance, and a success or a failure of a pin, a rollback or the store replaces it.
+    /// changes the route of its instance, and a success or a failure of a pin, a rollback or the store replaces it. A
+    /// catalog is a success.
     pub fn finish_load(
         &mut self,
-        outcome: Result<FetchedBody, LoadError>,
+        outcome: Result<Fetched, LoadError>,
         pins: &mut PinStore,
     ) -> bool {
         if let Some(pending) = self.pending_load.take() {
@@ -1987,7 +2064,7 @@ impl View {
             _ => None,
         };
         match outcome
-            .and_then(|fetched| Self::create_loaded(remote, fetched, pins, previous_pubkey))
+            .and_then(|fetched| Self::create_fetched(remote, fetched, pins, previous_pubkey))
         {
             Ok(view) => self.replace(view, HistoryWrite::Replace),
             Err(error) => {
@@ -2297,7 +2374,6 @@ impl View {
         remote: RemoteAddress,
         fetched: FetchedBody,
         pins: &mut PinStore,
-        previous_pubkey: Option<[u8; 32]>,
     ) -> Result<Self, LoadError> {
         let route = remote
             .format_guest_route(&fetched.load.slug)
@@ -2308,7 +2384,6 @@ impl View {
             })?;
         let created = create_instance(&fetched.body, Some(&fetched.publisher))?;
         let key_status = pins.record_load(&remote, &fetched.body)?;
-        let pubkey = read_header(&fetched.body).pubkey;
         let FetchedBody { body, load, .. } = fetched;
         let mut view = Self::new(
             GuestAddress::Remote(remote),
@@ -2322,52 +2397,84 @@ impl View {
         if let ViewSource::Guest(guest) = &mut view.source {
             guest.route = route;
         }
+        Ok(view)
+    }
+
+    fn create_fetched(
+        remote: RemoteAddress,
+        fetched: Fetched,
+        pins: &mut PinStore,
+        previous_pubkey: Option<[u8; 32]>,
+    ) -> Result<Self, LoadError> {
+        let mut view = match fetched {
+            Fetched::App(body) => Self::create_loaded(remote, body, pins)?,
+            Fetched::Catalog(catalog) => Self::create_catalog(remote, catalog, pins)?,
+        };
         view.set_fragment_scroll();
-        if previous_pubkey != Some(pubkey) {
+        if view.publisher_key().map(|key| key.genesis) != previous_pubkey {
             view.bar_reveal = BarReveal::Pending;
         }
         Ok(view)
     }
 
+    fn create_catalog(
+        remote: RemoteAddress,
+        fetched: FetchedCatalog,
+        pins: &mut PinStore,
+    ) -> Result<Self, LoadError> {
+        let FetchedCatalog { apps, publisher } = fetched;
+        let key = PublisherKey {
+            genesis: publisher,
+            status: pins.record_host(&remote, publisher)?,
+        };
+        Ok(Self::from_source(ViewSource::Catalog(CatalogPage::new(
+            remote, apps, key,
+        ))))
+    }
+
     fn finish_pending_load(
         &mut self,
         pending: PendingLoad,
-        outcome: Result<FetchedBody, LoadError>,
+        outcome: Result<Fetched, LoadError>,
         pins: &mut PinStore,
     ) -> bool {
         let request = pending.request;
+        let previous_pubkey = self.publisher_key().map(|key| key.genesis);
         let fetched = match outcome {
             Ok(fetched) => fetched,
             Err(error) => return self.fail_pending_load(request, error),
         };
         let remote = &request.remote;
-        // @SECURITY The instance stays only for the bytes of the image it runs, so an answer of another build of the app
-        // starts that build
-        let is_same_app = request.keeps_same_app
-            && self.runs_app(remote, &fetched.load.slug)
-            && self
-                .get_guest()
-                .is_some_and(|guest| guest.image == fetched.body);
-        if is_same_app && remote.format_guest_route(&fetched.load.slug).is_some() {
-            // @SECURITY The answer that keeps the instance passes the check of its publisher and of the pins that a new
-            // instance passes, so a pin changed by another window or a raised floor refuses it the same way
-            let checked = if fetched.publisher == read_header(&fetched.body).pubkey {
-                pins.record_load(remote, &fetched.body)
-            } else {
-                Err(LoadError::PublisherMismatch)
-            };
-            let key_status = match checked {
-                Ok(key_status) => key_status,
-                Err(error) => return self.fail_pending_load(request, error),
-            };
-            if let ViewSource::Guest(guest) = &mut self.source {
-                guest.key_status = key_status;
-                guest.remote_load = Some(fetched.load);
+        if let Fetched::App(body) = &fetched {
+            // @SECURITY The instance stays only for the bytes of the image it runs, so an answer of another build of the app
+            // starts that build
+            let is_same_app = request.keeps_same_app
+                && self.runs_app(remote, &body.load.slug)
+                && self
+                    .get_guest()
+                    .is_some_and(|guest| guest.image == body.body);
+            if is_same_app && remote.format_guest_route(&body.load.slug).is_some() {
+                // @SECURITY The answer that keeps the instance passes the check of its publisher and of the pins that a new
+                // instance passes, so a pin changed by another window or a raised floor refuses it the same way
+                let checked = if has_connection_identity(&read_header(&body.body), &body.publisher)
+                {
+                    pins.record_load(remote, &body.body)
+                } else {
+                    Err(LoadError::PublisherMismatch)
+                };
+                let key_status = match checked {
+                    Ok(key_status) => key_status,
+                    Err(error) => return self.fail_pending_load(request, error),
+                };
+                if let ViewSource::Guest(guest) = &mut self.source {
+                    guest.key.status = key_status;
+                    guest.remote_load = Some(body.load.clone());
+                }
+                self.change_route(GuestAddress::Remote(request.remote), request.write);
+                return false;
             }
-            self.change_route(GuestAddress::Remote(request.remote), request.write);
-            return false;
         }
-        match Self::create_loaded(remote.clone(), fetched, pins, self.get_pubkey()) {
+        match Self::create_fetched(remote.clone(), fetched, pins, previous_pubkey) {
             Ok(view) => {
                 self.replace(view, request.write);
                 true
@@ -2395,7 +2502,7 @@ impl View {
         let Some(running) = guest.remote() else {
             return false;
         };
-        let has_key = remote.key().is_none_or(|key| key == guest.genesis_key());
+        let has_key = remote.key().is_none_or(|key| *key == guest.key.genesis);
         running.host() == remote.host()
             && running.port() == remote.port()
             && guest.slug() == slug
@@ -2422,12 +2529,12 @@ impl View {
     }
 
     fn set_fragment_scroll(&mut self) {
-        let Some(guest) = self.get_guest() else {
-            return;
+        let fragment = match &self.source {
+            ViewSource::Guest(guest) => split_route(&guest.route).fragment,
+            ViewSource::Catalog(catalog) => catalog.remote.fragment(),
+            ViewSource::Address { .. } | ViewSource::Page(_) => return,
         };
-        let target = split_route(&guest.route)
-            .fragment
-            .map(ScrollTarget::from_fragment);
+        let target = fragment.map(ScrollTarget::from_fragment);
         self.pending_scroll = target.map(|target| PendingScroll {
             resets: true,
             allows_glide: false,
@@ -2494,6 +2601,27 @@ impl View {
                 false
             }
         }
+    }
+
+    // A page of the Host is built whole, with the field that has the focus, so its placeholder hides as the field of a
+    // guest does, and the edit of that field takes the text the page holds now
+    fn write_host_frame(&mut self, build: impl FnOnce(&ViewSource, &mut Ui<&mut LayoutSolver>)) {
+        self.has_unsolved_frame = true;
+        self.solve_cache.forget();
+        let focused_id = self.input.field_edit.as_ref().map_or(0, |field| field.id);
+        let mut ui = self.solver.begin_host_page_frame(focused_id);
+        build(&self.source, &mut ui);
+        self.arm_pending_scroll();
+        let dropped_field = self.sync_field_edit();
+        self.sync_keyboard_focus(dropped_field);
+    }
+
+    fn write_catalog_frame(&mut self) {
+        self.write_host_frame(|source, ui| {
+            if let ViewSource::Catalog(catalog) = source {
+                catalog.build(ui);
+            }
+        });
     }
 
     fn run_solver(
@@ -2753,8 +2881,7 @@ pub struct Guest {
     uses_jit        : bool,
     has_native_code : bool,
     broken_images   : usize,
-    key_status      : KeyStatus,
-    genesis         : [u8; 32],
+    key             : PublisherKey,
     route           : String,
 }
 
@@ -2784,39 +2911,6 @@ impl Guest {
             GuestAddress::File { path, .. } => path.to_string_lossy(),
             GuestAddress::Remote(remote) => Cow::Owned(remote.format_without_key()),
         }
-    }
-
-    pub fn pick_key_tone(&self) -> Tone {
-        if self.key_status.is_checked() {
-            Tone::Success
-        } else {
-            Tone::Neutral
-        }
-    }
-
-    pub fn format_key_status(&self) -> Option<Cow<'static, str>> {
-        match self.key_status {
-            KeyStatus::File => None,
-            KeyStatus::Verified => Some(Cow::Borrowed(VERIFIED_STATUS)),
-            KeyStatus::Pinned => Some(Cow::Borrowed(PINNED_STATUS)),
-            KeyStatus::Unsaved | KeyStatus::FirstVisit => {
-                let genesis = &self.genesis;
-                Some(Cow::Owned(format!(
-                    "Key {:02x}{:02x}..{:02x}",
-                    genesis[0],
-                    genesis[1],
-                    genesis[genesis.len() - 1]
-                )))
-            }
-        }
-    }
-
-    pub fn key_status(&self) -> KeyStatus {
-        self.key_status
-    }
-
-    pub fn genesis_key(&self) -> &[u8; 32] {
-        &self.genesis
     }
 
     pub fn address(&self) -> &GuestAddress {
@@ -2999,7 +3093,7 @@ pub(crate) fn create_instance(
     let verify_started = Instant::now();
     let verified = verify_nak(image).map_err(LoadError::Verify)?;
     let verify_us = calculate_elapsed_us(verify_started);
-    if publisher.is_some_and(|publisher| *publisher != read_header(image).pubkey) {
+    if publisher.is_some_and(|publisher| !has_connection_identity(&read_header(image), publisher)) {
         return Err(LoadError::PublisherMismatch);
     }
     let instance =
@@ -3087,12 +3181,19 @@ enum ViewSource {
         typed_host: Option<String>,
     },
     Page(HostPage),
+    Catalog(CatalogPage),
 }
 
 impl ViewSource {
+    // An entry of a catalog holds only its address, so Back loads and checks the catalog again and the history does not
+    // keep its rows
     fn to_entry(&self) -> HistoryEntry {
         let (address, slug) = match self {
             Self::Page(page) => (ViewAddress::Page(*page), None),
+            Self::Catalog(catalog) => {
+                let address = GuestAddress::Remote(catalog.remote.clone());
+                (ViewAddress::Guest(address), None)
+            }
             Self::Address { address, .. } => (ViewAddress::Guest(address.clone()), None),
             Self::Guest(guest) => (
                 ViewAddress::Guest(guest.address.clone()),

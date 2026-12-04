@@ -148,7 +148,7 @@ impl ClientRig {
     }
 
     pub(super) fn create_job(&self, ticket: u64) -> Job {
-        Job::new(ticket, JobKind::Image, "/", self.now)
+        Job::new(ticket, JobKind::Load, "/", self.now)
     }
 
     pub(super) fn add_job(&mut self, ticket: u64) {
@@ -222,7 +222,7 @@ impl ClientRig {
     fn collect_results(&mut self) {
         for result in self.loads.try_iter() {
             let outcome = match result.payload {
-                LoadPayload::Image(outcome) => outcome.map(|_| ()),
+                LoadPayload::Load(outcome) => outcome.map(|_| ()),
                 LoadPayload::Symbol(_) => unreachable!("the rows load images"),
             };
             self.results.push((result.ticket, outcome));

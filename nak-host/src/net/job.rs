@@ -1,10 +1,10 @@
-//! Per-ticket in-flight image or symbol-table request and incremental response parser.
+//! Per-ticket in-flight request of an app image, a catalog or a symbol table, and incremental response parser.
 //! Validates the response header and slug once before reading the exact announced body length.
 
-use std::mem;
 use std::time::Instant;
 
 use nak_abi::nak_file::MAX_SYM_SIZE;
+use nak_abi::route::split_route;
 use nak_abi::wire::{
     FLIGHT1_CATALOG_FOLLOWS, FLIGHT1_HAS_ROUTE_PAYLOAD, FLIGHT1_NAK_FOLLOWS,
     FLIGHT1_NAK_UP_TO_DATE, FLIGHT1_NOT_FOUND, FLIGHT1_RETRY_1RTT, Flight1RequestHeader,
@@ -19,10 +19,11 @@ use super::connection::StreamKey;
 const FLIGHT1_RESPONSE_SIZE: usize = size_of::<Flight1ResponseHeader>();
 const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
 const HEAD_CAPACITY: usize = FLIGHT1_RESPONSE_SIZE + MAX_SLUG_LEN;
+const ROOT_PATH: &str = "/";
 
 #[derive(Clone, Debug)]
 pub(super) enum JobKind {
-    Image,
+    Load,
     Symbols { slug: String },
 }
 
@@ -69,7 +70,7 @@ impl Job {
     pub(super) fn build_request(&self, is_early: bool) -> Vec<u8> {
         let flags = if is_early { REQ_FLAG_0RTT } else { 0 };
         match &self.kind {
-            JobKind::Image => {
+            JobKind::Load => {
                 let header = Flight1RequestHeader {
                     wire_version: NAK1_WIRE_VERSION,
                     wire_op: WIRE_OP_OPEN_APP,
@@ -116,7 +117,10 @@ impl Job {
             rest = after_head;
             let may_retry = self.sent.is_some_and(|sent| sent.is_early) && !self.has_retried;
             let step = match self.kind {
-                JobKind::Image => read_image_head(&self.head, may_retry),
+                JobKind::Load => {
+                    let is_root = split_route(&self.route).path == ROOT_PATH;
+                    read_load_head(&self.head, may_retry, is_root)
+                }
                 JobKind::Symbols { .. } => read_symbols_head(&self.head, may_retry),
             };
             let body = match step {
@@ -138,13 +142,11 @@ impl Job {
         if body.bytes.len() < body.len {
             return JobProgress::Waiting;
         }
-        let bytes = mem::take(&mut body.bytes);
-        JobProgress::Done(match &self.kind {
-            JobKind::Image => Reply::Image {
-                body: bytes,
-                slug: mem::take(&mut body.slug),
-            },
-            JobKind::Symbols { .. } => Reply::Symbols(Some(bytes)),
+        let Body { bytes, kind, .. } = self.body.take().expect("body initialized above");
+        JobProgress::Done(match kind {
+            BodyKind::Image { slug } => Reply::Image { body: bytes, slug },
+            BodyKind::Catalog => Reply::Catalog { body: bytes },
+            BodyKind::Symbols => Reply::Symbols(Some(bytes)),
         })
     }
 
@@ -168,7 +170,7 @@ impl Job {
 
     fn fail(&self, error: LoadError) -> JobProgress {
         match self.kind {
-            JobKind::Image => JobProgress::Failed(error),
+            JobKind::Load => JobProgress::Failed(error),
             JobKind::Symbols { .. } => JobProgress::Done(Reply::Symbols(None)),
         }
     }
@@ -183,6 +185,7 @@ pub(super) enum JobProgress {
 
 pub(super) enum Reply {
     Image { body: Vec<u8>, slug: String },
+    Catalog { body: Vec<u8> },
     Symbols(Option<Vec<u8>>),
 }
 
@@ -196,22 +199,29 @@ enum HeadStep {
 struct Body {
     head_len: usize,
     len: usize,
-    slug: String,
+    kind: BodyKind,
     bytes: Vec<u8>,
 }
 
 impl Body {
-    fn reserve(head_len: usize, len: usize, slug: String) -> HeadStep {
+    fn reserve(head_len: usize, len: usize, kind: BodyKind) -> HeadStep {
         HeadStep::Body(Self {
             head_len,
             len,
-            slug,
+            kind,
             bytes: Vec::with_capacity(len),
         })
     }
 }
 
-fn read_image_head(head: &[u8], may_retry: bool) -> HeadStep {
+enum BodyKind {
+    Image { slug: String },
+    Catalog,
+    Symbols,
+}
+
+// `nakd` answers a catalog only for the path `/`, so a catalog for any other path fails before its body is read
+fn read_load_head(head: &[u8], may_retry: bool, is_root: bool) -> HeadStep {
     let Some(header) = head.first_chunk::<FLIGHT1_RESPONSE_SIZE>() else {
         return HeadStep::Waiting;
     };
@@ -221,7 +231,15 @@ fn read_image_head(head: &[u8], may_retry: bool) -> HeadStep {
     }
     match header.status {
         FLIGHT1_NAK_FOLLOWS => {}
-        FLIGHT1_CATALOG_FOLLOWS => return HeadStep::Failed(LoadError::Catalog),
+        FLIGHT1_CATALOG_FOLLOWS if is_root => {
+            let len = header.nak_len as usize;
+            return Body::reserve(FLIGHT1_RESPONSE_SIZE, len, BodyKind::Catalog);
+        }
+        FLIGHT1_CATALOG_FOLLOWS => {
+            return HeadStep::Failed(LoadError::Protocol(
+                "server returned an app catalog for a path other than /".to_owned(),
+            ));
+        }
         FLIGHT1_NOT_FOUND => return HeadStep::Failed(LoadError::NotFound),
         FLIGHT1_RETRY_1RTT if may_retry => return HeadStep::Resend,
         FLIGHT1_RETRY_1RTT => {
@@ -261,7 +279,7 @@ fn read_image_head(head: &[u8], may_retry: bool) -> HeadStep {
         ));
     }
     let slug = String::from_utf8_lossy(slug).into_owned();
-    Body::reserve(head_len, header.nak_len as usize, slug)
+    Body::reserve(head_len, header.nak_len as usize, BodyKind::Image { slug })
 }
 
 fn read_symbols_head(head: &[u8], may_retry: bool) -> HeadStep {
@@ -275,9 +293,11 @@ fn read_symbols_head(head: &[u8], may_retry: bool) -> HeadStep {
     }
     match header.outcome {
         OUTCOME_RETRY_1RTT if may_retry => HeadStep::Resend,
-        OUTCOME_OK if u64::from(header.body_len_hint) <= MAX_SYM_SIZE => {
-            Body::reserve(RESPONSE_SIZE, header.body_len_hint as usize, String::new())
-        }
+        OUTCOME_OK if u64::from(header.body_len_hint) <= MAX_SYM_SIZE => Body::reserve(
+            RESPONSE_SIZE,
+            header.body_len_hint as usize,
+            BodyKind::Symbols,
+        ),
         _ => refused("symbol table unavailable"),
     }
 }

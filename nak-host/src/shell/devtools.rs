@@ -648,17 +648,18 @@ fn write_frame_gauge(
 }
 
 fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
+    if let Some(catalog) = view.get_catalog() {
+        write_row(ui, "address", &catalog.remote.format_without_key());
+        write_key_row(ui, view);
+        return;
+    }
     let Some(guest) = view.get_guest() else {
         write_unloaded_rows(ui, view, "host page");
         return;
     };
     let header = guest.read_header();
     write_row(ui, "address", &guest.format_address_without_key());
-    if let Some(status) = guest.format_key_status() {
-        write_row_with(ui, Style::new().center_cross(), "key", |ui| {
-            ui.badge(&status, guest.pick_key_tone());
-        });
-    }
+    write_key_row(ui, view);
     if let Some(timings) = guest.get_timings() {
         write_us_row(ui, "connect", timings.connect_us);
         write_us_row(ui, "first byte", timings.first_byte_us);
@@ -714,6 +715,16 @@ fn write_console_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
                 .font_size(DEVTOOLS_FONT_SIZE)
                 .text_color(ui.theme.text);
             ui.text(text, line.text.as_str());
+        });
+    }
+}
+
+fn write_key_row(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
+    if let Some(key) = view.publisher_key()
+        && let Some(status) = key.format_status()
+    {
+        write_row_with(ui, Style::new().center_cross(), "key", |ui| {
+            ui.badge(&status, key.pick_tone());
         });
     }
 }

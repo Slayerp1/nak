@@ -19,52 +19,49 @@ pub enum ResolvedTarget {
     External(String),
 }
 
+/// `base` is the address and the slug of the guest of the link, which a route of the app and a path of its server need.
+/// A page of the Host does not have one, so its links name whole addresses.
 pub fn resolve_target(
-    current: &GuestAddress,
-    slug: Option<&str>,
+    base: Option<(&GuestAddress, &str)>,
     target: &str,
 ) -> Result<ResolvedTarget, String> {
     let refused = |reason: &str| format!("the link target \"{}\" {reason}", escape_target(target));
-    match parse_link_target(target) {
-        LinkKind::Route(parts) => match current {
-            GuestAddress::Remote(remote) => {
-                let Some(slug) = slug else {
-                    return Err(refused("needs the app to answer first"));
-                };
-                let route = remote.format_guest_route(slug).unwrap_or_default();
-                let address = remote
-                    .with_guest_route(slug, &join_route(&route, parts))
-                    .map_err(|_| refused("is not a valid route"))?;
-                Ok(ResolvedTarget::Nak(GuestAddress::Remote(address)))
-            }
-            GuestAddress::File { path, route } => {
-                let joined = join_route(route, parts);
-                split_route(&joined)
-                    .check()
-                    .map_err(|_| refused("is not a valid route"))?;
-                Ok(ResolvedTarget::Nak(GuestAddress::File {
-                    path: path.clone(),
-                    route: joined,
-                }))
-            }
-        },
-        LinkKind::App(parts) => {
-            let GuestAddress::Remote(remote) = current else {
-                return Err(refused(
-                    "names a path of a server, and a local file does not have one",
-                ));
-            };
+    match (parse_link_target(target), base) {
+        (LinkKind::Route(_) | LinkKind::App(_), None) => Err(refused(
+            "names a place inside an app, and this page does not hold an app",
+        )),
+        (LinkKind::Route(parts), Some((GuestAddress::Remote(remote), slug))) => {
+            let route = remote.format_guest_route(slug).unwrap_or_default();
+            let address = remote
+                .with_guest_route(slug, &join_route(&route, parts))
+                .map_err(|_| refused("is not a valid route"))?;
+            Ok(ResolvedTarget::Nak(GuestAddress::Remote(address)))
+        }
+        (LinkKind::Route(parts), Some((GuestAddress::File { path, route }, _))) => {
+            let joined = join_route(route, parts);
+            split_route(&joined)
+                .check()
+                .map_err(|_| refused("is not a valid route"))?;
+            Ok(ResolvedTarget::Nak(GuestAddress::File {
+                path: path.clone(),
+                route: joined,
+            }))
+        }
+        (LinkKind::App(_), Some((GuestAddress::File { .. }, _))) => Err(refused(
+            "names a path of a server, and a local file does not have one",
+        )),
+        (LinkKind::App(parts), Some((GuestAddress::Remote(remote), _))) => {
             let address = remote
                 .with_guest_route("", &parts.to_string())
                 .map_err(|_| refused("is not a valid route"))?;
             Ok(ResolvedTarget::Nak(GuestAddress::Remote(address)))
         }
-        LinkKind::Remote(text) => {
+        (LinkKind::Remote(text), _) => {
             let address =
                 RemoteAddress::parse(text).map_err(|error| refused(&escape_target(&error)))?;
             Ok(ResolvedTarget::Nak(GuestAddress::Remote(address)))
         }
-        LinkKind::Other => parse_external_target(target)
+        (LinkKind::Other, _) => parse_external_target(target)
             .map(ResolvedTarget::External)
             .map_err(|reason| refused(&escape_target(&reason))),
     }

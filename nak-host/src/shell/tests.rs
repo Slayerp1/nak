@@ -25,7 +25,7 @@ use crate::layout::{
 };
 use crate::measure::measure;
 use crate::net::test_support::{LocalServer, build_idle_client};
-use crate::net::{FetchedBody, LoadError, LoadTimings, RemoteLoad};
+use crate::net::{Fetched, FetchedBody, LoadError, LoadTimings, RemoteLoad};
 use crate::os::clipboard::take_copied_text;
 use crate::os::files::take_opened_urls;
 use crate::pages::pick_key_colors;
@@ -38,13 +38,14 @@ use crate::renderer::{ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
 use crate::sandbox::test_support::{
     DATA_PICTURE, TEST_KEY, TITLE_ADDRESS, build_banded_frame_image, build_extended_frame_image,
     build_field_steps_image, build_filled_field_image, build_focusing_frame_image,
-    build_hovering_frame_image, build_panic_image, build_redrawing_picture_frame_image,
-    build_slow_timed_redraw_image, build_static_frame_image, build_timed_redraw_image,
-    build_waking_frame_image, counted_loop_image, counted_output_loop_image, signed_image,
-    test_header,
+    build_hovering_frame_image, build_listed_image, build_panic_image,
+    build_redrawing_picture_frame_image, build_slow_timed_redraw_image, build_static_frame_image,
+    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
+    counted_output_loop_image, signed_image, test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, rescale_device_px, to_logical_size};
+use crate::screenshot::solve_and_decode_pictures;
 use crate::scroll::{
     DEFAULT_WHEEL_LINES, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX,
     SavedScroll, ScrollPreferences, ScrollTarget, ScrollThumb, THUMB_HOT_FILL, THUMB_REST_FILL,
@@ -53,7 +54,8 @@ use crate::settings::tests::read_temp_settings;
 use crate::settings::{Settings, SettingsAction};
 use crate::tooltip::TOOLTIP_DELAY;
 use crate::view::tests::{
-    PUBLIC_ADDRESS, SentEvent, build_fetched_body, build_image_table, find_pin_failure_button,
+    PUBLIC_ADDRESS, SentEvent, build_catalog_apps, build_fetched_app, build_fetched_body,
+    build_image_table, count_catalog_links, find_pin_failure_button, open_catalog_view,
     open_picture_view, open_rodata_picture_view, parse_public_remote, parse_public_remote_with_key,
 };
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
@@ -189,6 +191,11 @@ const CARD_LABEL: u64 = id("card_label");
 const LINK_TARGET: &str = "/gallery";
 const WEB_TARGET: &str = "HTTPS://www.Rust-Lang.org";
 const WEB_ADDRESS: &str = "https://www.rust-lang.org/";
+const CATALOG_ROOT: &str = "nak://example.org/";
+const CATALOG_FILTER: u64 = id("catalog.filter");
+const SEARCH_URL_FIELD: u64 = id("settings_default_search_url");
+const SEARCH_ENGINE: &str = "nak://find.example/s";
+const SEARCH_URL_KEY: &str = "default_search_url";
 
 // Catches a tab id built from the index, which sends a click or Ctrl+Shift+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
 #[test]
@@ -602,9 +609,12 @@ fn a_press_on_open_without_the_link_key_sends_one_load_that_reads_pinned() {
     assert_eq!(loads.try_iter().count(), 1);
     assert_eq!(shell.get_view(0).get_address(), PUBLIC_ADDRESS);
     let Shell { tabs, pins, .. } = &mut shell;
-    tabs[0].views[0].finish_load(Ok(build_fetched_body(publisher, "app")), pins);
-    let guest = shell.get_view(0).get_guest().expect("the address loads");
-    assert_eq!(guest.key_status(), KeyStatus::Pinned);
+    tabs[0].views[0].finish_load(Ok(build_fetched_app(publisher, "app")), pins);
+    assert!(shell.get_view(0).get_guest().is_some(), "the address loads");
+    assert_eq!(
+        shell.get_view(0).publisher_key().unwrap().status,
+        KeyStatus::Pinned
+    );
 }
 
 // Catches a trusted key that loses the floors of the old key, or a reload after it that meets the same page
@@ -913,7 +923,7 @@ fn a_press_on_a_loading_page_keeps_the_offsets_it_carries() {
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
     let app = RemoteAddress::parse("nak://example.org/app").unwrap();
     let mut view = View::open_remote(app.clone(), &net, &mut pins);
-    view.finish_load(Ok(build_fetched_body(publisher, "app")), &mut pins);
+    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins);
     view.render(FrameContext::default(), &mut FrameTimings::default());
     view.scroll_page_frame_to(300);
     let other = RemoteAddress::parse("nak://example.org/other").unwrap();
@@ -925,7 +935,7 @@ fn a_press_on_a_loading_page_keeps_the_offsets_it_carries() {
     press_left(&mut shell);
     release_left(&mut shell);
     let view = shell.get_view_mut(0);
-    view.finish_load(Ok(build_fetched_body(publisher, "app")), &mut pins);
+    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins);
     view.render(FrameContext::default(), &mut FrameTimings::default());
     let target = view.scroll_target();
     let keeps_page = |saved: &SavedScroll| saved.offsets.iter().any(|pair| pair.offset == [0, 300]);
@@ -7632,7 +7642,7 @@ fn the_active_tab_keeps_its_close_button_width_and_the_others_their_minimum() {
 fn a_tab_without_dots_by_the_setting_keeps_the_dots_on_the_bar_of_its_view() {
     let files = GuestFiles::write("tab_dots_off", 1);
     let (mut shell, mut buffers) = open_file_shell(&files, true);
-    let colors = pick_key_colors(shell.get_view(0).get_guest().unwrap().genesis_key());
+    let colors = pick_key_colors(&shell.get_view(0).publisher_key().unwrap().genesis);
     assert_eq!(collect_tab_dots(&shell, 0), colors);
     shell.settings.values.shows_tab_dots = false;
     shell.input.pending_shell_change = true;
@@ -7998,7 +8008,7 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
     let open_loaded_remote = || {
         let remote = RemoteAddress::parse("nak://127.0.0.1:1/bar").unwrap();
         let mut view = View::open_remote(remote, &build_idle_client(), &mut build_memory_pins());
-        view.finish_load(Ok(fetch_body()), &mut build_memory_pins());
+        view.finish_load(Ok(Fetched::App(fetch_body())), &mut build_memory_pins());
         view
     };
     let wait_for_opening_frame = |shell: &mut Shell| {
@@ -8037,7 +8047,7 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
     shell.reload_view(0, 1280, 800);
     shell
         .get_view_mut(0)
-        .finish_load(Ok(fetch_body()), &mut build_memory_pins());
+        .finish_load(Ok(Fetched::App(fetch_body())), &mut build_memory_pins());
     shell.advance_deadlines(t1);
     assert_eq!(shell.get_next_deadline(), None);
 }
@@ -10416,6 +10426,368 @@ fn measure_dashboard_live_frames_in_virtual_masonry() {
     measure_dashboard_frames(true, true, true);
 }
 
+// Catches a catalog without apps that leaves its host unpinned on a first visit, or that raises a floor
+#[test]
+fn a_catalog_of_0_apps_pins_its_host_on_a_first_visit_without_a_floor() {
+    let dir = TempDir::create("shell-empty-catalog");
+    let (mut shell, _) = open_idle_shell(Some(&dir));
+    let view = open_catalog_view(CATALOG_ROOT, Vec::new(), &mut shell.pins);
+    let key = *view.publisher_key().unwrap();
+    assert_eq!(key.status, KeyStatus::FirstVisit);
+    let (mut shell, _) = open_catalog_shell(shell, view);
+    let remote = RemoteAddress::parse(CATALOG_ROOT).unwrap();
+    shell.pins.wait_for_writes();
+    let mut reread = open_store(&dir);
+    let pin = reread.check_load(&remote).unwrap();
+    assert_eq!(pin.map(|pin| pin.genesis), Some(key.genesis));
+    assert_eq!(
+        reread.find_same_key(&key.genesis, Some(&remote), None),
+        None
+    );
+    assert_eq!(count_catalog_links(shell.get_view(0)), 0);
+}
+
+// Catches a catalog whose bar, tab or popover reads the key of a guest it does not have, or whose popover leaves out the
+// apps of its key
+#[test]
+fn a_catalog_shows_the_key_of_its_connection_and_its_popover_counts_every_app_of_the_key() {
+    let (mut shell, _) = open_idle_shell(None);
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    let hosts = ["nak://other.example/chat", "nak://other.example/notes"];
+    for (app_id, host) in (0u8..).zip(hosts) {
+        let image = build_listed_image(&TEST_KEY, app_id, "App", "");
+        let remote = RemoteAddress::parse(host).unwrap();
+        shell.pins.record_load(&remote, &image).unwrap();
+    }
+    let view = open_catalog_view(CATALOG_ROOT, build_catalog_apps(3), &mut shell.pins);
+    let (mut shell, mut buffers) = open_catalog_shell(shell, view);
+    let colors = pick_key_colors(&publisher);
+    assert_eq!(collect_tab_dots(&shell, 0), colors);
+    assert_eq!(collect_shell_dots(&shell, item_id(KEY_ID_NAME, 0)), colors);
+    press_key_dots(&mut shell, &mut buffers, 0);
+    let Some(ShellPopover::Key { same_key, .. }) = &shell.open_popover else {
+        panic!("the dots of a catalog open the key popover");
+    };
+    assert_eq!(same_key.as_ref().map(|same| same.other_apps), Some(2));
+}
+
+// Catches a row that opens another address than its app with the link key, or whose address preview shows another
+#[test]
+fn a_press_and_release_on_a_row_loads_its_app_with_the_link_key_and_its_preview_shows_that_address()
+{
+    let (shell, answered) = open_answered_shell();
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    let hex = nak_pack::format_pubkey_hex(&publisher);
+    let mut pins = build_memory_pins();
+    let root = format!("{CATALOG_ROOT}?nak-key={hex}");
+    let view = open_catalog_view(&root, build_catalog_apps(3), &mut pins);
+    let (mut shell, mut buffers) = open_catalog_shell(shell, view);
+    let row = id("app00001");
+    move_to_view_element(&mut shell, &mut buffers, row);
+    let expected = format!("nak://example.org/app00001?nak-key={hex}");
+    let preview = (shell.shown_address_preview.as_ref()).map(|preview| preview.text.as_str());
+    assert!(
+        preview.is_some_and(|text| text.starts_with("nak://example.org/app00001?")),
+        "{preview:?}"
+    );
+    press_left(&mut shell);
+    release_left(&mut shell);
+    assert!(answered.answer(&mut shell, Ok("app00001")));
+    assert_eq!(shell.get_view(0).get_address(), expected);
+}
+
+// Catches a field of a page of the Host that Tab misses, that keeps its placeholder with the focus, whose clipboard and undo
+// keys miss the page, that loses its text on Tab, whose Enter or blur reaches a guest frame
+#[test]
+fn the_filter_of_a_catalog_takes_the_keys_of_a_field_and_filters_its_rows() {
+    let (mut shell, _) = open_idle_shell(None);
+    let view = open_catalog_view(CATALOG_ROOT, build_catalog_apps(50), &mut shell.pins);
+    let (mut shell, mut buffers) = open_catalog_shell(shell, view);
+    assert!(shows_placeholder(shell.get_view(0), CATALOG_FILTER));
+    shell.move_keyboard_focus(false);
+    assert_eq!(read_field_edit_id(&shell), Some(CATALOG_FILTER));
+    assert!(!shows_placeholder(shell.get_view(0), CATALOG_FILTER));
+    shell.apply_ime(&Ime::Commit("app0001".to_owned()));
+    buffers.draw(&mut shell);
+    assert_eq!(read_view_text(&shell, CATALOG_FILTER), "app0001");
+    assert_eq!(count_catalog_links(shell.get_view(0)), 10);
+
+    shell.select_all_text();
+    assert_eq!(shell.collect_text_to_copy().as_deref(), Some("app0001"));
+    assert!(shell.edit_focused_text(|edit| {
+        edit.delete_selection();
+        true
+    }));
+    assert_eq!(read_view_text(&shell, CATALOG_FILTER), "");
+    assert!(shell.edit_focused_text(|edit| {
+        edit.paste("app0004");
+        true
+    }));
+    assert_eq!(read_view_text(&shell, CATALOG_FILTER), "app0004");
+    assert!(shell.edit_focused_text(TextEdit::undo));
+    assert_eq!(read_view_text(&shell, CATALOG_FILTER), "");
+    assert!(!shows_placeholder(shell.get_view(0), CATALOG_FILTER));
+
+    shell.apply_ime(&Ime::Commit("app0002".to_owned()));
+    assert!(shell.apply_field_key(&Key::Named(NamedKey::Enter), false));
+    let field = shell.get_view(0).input.field_edit.as_ref().unwrap();
+    assert_eq!(
+        field.pending_flags, 0,
+        "Enter in the filter does not submit"
+    );
+    shell.move_keyboard_focus(false);
+    let view = shell.get_view(0);
+    assert!(view.input.field_edit.is_none() && view.input.departed_edits.is_empty());
+    assert_eq!(read_view_text(&shell, CATALOG_FILTER), "app0002");
+    assert!(!shows_placeholder(shell.get_view(0), CATALOG_FILTER));
+    shell.focus_field(0, 0);
+    buffers.draw(&mut shell);
+    assert_eq!(read_view_text(&shell, CATALOG_FILTER), "app0002");
+}
+
+// Catches a scroll to the end of a long catalog whose rows arrive a frame late, which shows the spacer of the list
+#[test]
+fn end_in_a_long_catalog_draws_its_last_rows_in_the_frame_of_the_key() {
+    let (mut shell, _) = open_idle_shell(None);
+    let view = open_catalog_view(CATALOG_ROOT, build_catalog_apps(20_000), &mut shell.pins);
+    let (mut shell, mut buffers) = open_catalog_shell(shell, view);
+    shell.settings.values.scroll.is_smooth = false;
+    assert!(shell.apply_scroll_key(&Key::Named(End), Instant::now()));
+    buffers.draw(&mut shell);
+    let view = shell.get_view(0);
+    assert_eq!(
+        view.get_solver().count_solved_nodes(),
+        view.count_elements()
+    );
+    let last = find_view_element(view, id("app19999"));
+    let rect = view.get_solver().get_node_rect(last);
+    let view_rect = shell.calculate_view_rects()[0];
+    assert!(rect.y >= view_rect.min_y && rect.y + rect.h <= view_rect.max_y);
+}
+
+// Catches a page drawn without a window that leaves out the row its fragment names, past the rows of the first build
+#[test]
+fn a_catalog_drawn_without_a_window_draws_the_row_of_its_fragment() {
+    let address = format!("{CATALOG_ROOT}#app00900");
+    let mut view = open_catalog_view(&address, build_catalog_apps(1000), &mut build_memory_pins());
+    let mut buffers = FrameBuffers::new();
+    let mut fonts = HostFonts::new();
+    let page = ClipRect::from_viewport(0, 0, 1280, 800);
+    let solved = solve_and_decode_pictures(
+        &mut view,
+        page,
+        &mut fonts,
+        &mut buffers.images,
+        &mut buffers.staging,
+        &mut buffers.primitives,
+    );
+    assert!(solved.emitted_primitives > 0);
+    let row = find_view_element(&view, id("app00900"));
+    assert_eq!(view.get_solver().get_node_rect(row).y, page.min_y);
+}
+
+// Catches a field of the search app whose draft is lost on a press, a key or a switch, a toggle that keeps the focus in the
+// field, and a refused address that is saved or that leaves the field without its reason
+#[test]
+fn the_search_app_field_saves_its_text_when_it_loses_the_focus_and_keeps_a_refused_one() {
+    let dir = TempDir::create("shell-search-url-press");
+    let (mut shell, mut buffers) = open_settings_shell(&dir);
+    type_search_url(&mut shell, &mut buffers, SEARCH_ENGINE);
+    buffers.draw(&mut shell);
+    let scroll_by_page = find_settings_button(
+        shell.get_view(0),
+        &shell.settings.values,
+        SettingsAction::ScrollByPage,
+    );
+    press_view_element(&mut shell, scroll_by_page.unwrap());
+    assert!(shell.get_view(0).input.field_edit.is_none());
+    let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
+    assert!(written.contains("scrollbar_track=page"), "{written}");
+    assert!(
+        written.contains(&format!("{SEARCH_URL_KEY}={SEARCH_ENGINE}")),
+        "{written}"
+    );
+
+    type Leave = fn(&mut Shell, &mut FrameBuffers);
+    let leaves: [(&str, Leave); 5] = [
+        ("Enter", |shell, _| {
+            shell.apply_field_key(&Key::Named(NamedKey::Enter), false);
+        }),
+        ("Tab", |shell, _| {
+            shell.move_keyboard_focus(false);
+        }),
+        ("a switch of pane", |shell, buffers| {
+            shell.apply_shell_action(NEW_VIEW, 1280, 800);
+            buffers.draw(shell);
+        }),
+        ("a switch of tab", |shell, buffers| {
+            shell.apply_shell_action(NEW_TAB, 1280, 800);
+            buffers.draw(shell);
+        }),
+        ("Ctrl+L", |shell, _| shell.focus_address()),
+    ];
+    for (name, leave) in leaves {
+        let dir = TempDir::create("shell-search-url-leave");
+        let (mut shell, mut buffers) = open_settings_shell(&dir);
+        type_search_url(&mut shell, &mut buffers, SEARCH_ENGINE);
+        leave(&mut shell, &mut buffers);
+        assert!(shell.settings.search_draft.is_none(), "{name}");
+        let saved = shell
+            .settings
+            .values
+            .search_url
+            .as_ref()
+            .map(ToString::to_string);
+        assert_eq!(saved.as_deref(), Some(SEARCH_ENGINE), "{name}");
+    }
+
+    let dir = TempDir::create("shell-search-url-refused");
+    let (mut shell, mut buffers) = open_settings_shell(&dir);
+    type_search_url(&mut shell, &mut buffers, "https://find.example/s");
+    shell.move_keyboard_focus(false);
+    buffers.draw(&mut shell);
+    let refusal = shell
+        .settings
+        .search_draft
+        .as_ref()
+        .and_then(|draft| draft.refusal.clone());
+    let refusal = refusal.expect("an address of the web is refused");
+    assert!(has_view_text(shell.get_view(0), &refusal));
+    assert_eq!(
+        read_view_text(&shell, SEARCH_URL_FIELD),
+        "https://find.example/s"
+    );
+    assert!(!dir.path.join("settings.cfg").exists());
+}
+
+// Catches a draft lost when the window or its last tab closes with the focus in the field, a search that misses the engine
+// typed beside it, a refused draft that outlives its page, and a reset that leaves the draft in the field
+#[test]
+fn a_draft_of_the_search_app_survives_a_close_and_a_search_and_goes_with_its_page_or_a_reset() {
+    let closes: [fn(&mut Shell, &mut FrameBuffers); 2] = [
+        |shell, _| shell.commit_search_draft(),
+        |shell, buffers| {
+            shell.close_tab_at(0);
+            buffers.draw(shell);
+            assert!(shell.exit_requested);
+        },
+    ];
+    for close in closes {
+        let dir = TempDir::create("shell-search-url-close");
+        let (mut shell, mut buffers) = open_settings_shell(&dir);
+        type_search_url(&mut shell, &mut buffers, SEARCH_ENGINE);
+        close(&mut shell, &mut buffers);
+        let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
+        assert_eq!(written, format!("{SEARCH_URL_KEY}={SEARCH_ENGINE}\n"));
+    }
+
+    let dir = TempDir::create("shell-search-url-search");
+    let (mut shell, mut buffers) = open_settings_shell(&dir);
+    type_search_url(&mut shell, &mut buffers, SEARCH_ENGINE);
+    shell.open_search(0, "cats", 1280, 800);
+    assert!(shell.get_tab().open_error.is_none());
+    assert!(shell.get_view(0).has_pending_load());
+
+    let dir = TempDir::create("shell-search-url-gone");
+    let (mut shell, mut buffers) = open_settings_shell(&dir);
+    type_search_url(&mut shell, &mut buffers, "chat");
+    shell.move_keyboard_focus(false);
+    assert!(shell.settings.search_draft.is_some());
+    open_through_bar(&mut shell, "about:home");
+    buffers.draw(&mut shell);
+    assert!(shell.settings.search_draft.is_none());
+    open_through_bar(&mut shell, "about:settings");
+    buffers.draw(&mut shell);
+    assert_eq!(read_view_text(&shell, SEARCH_URL_FIELD), "");
+
+    let dir = TempDir::create("shell-search-url-reset");
+    fs::write(dir.path.join("settings.cfg"), "").unwrap();
+    let (mut shell, mut buffers) = open_settings_shell(&dir);
+    type_search_url(&mut shell, &mut buffers, SEARCH_ENGINE);
+    let reset = find_settings_button(
+        shell.get_view(0),
+        &shell.settings.values,
+        SettingsAction::ResetToDefaults,
+    );
+    click_view_element(&mut shell, &mut buffers, reset.unwrap());
+    assert!(shell.settings.search_draft.is_none());
+    assert!(shell.settings.values.search_url.is_none());
+    assert_eq!(read_view_text(&shell, SEARCH_URL_FIELD), "");
+}
+
+// Catches a search from the bar that reads the saved engine while a valid draft waits in the field of another tab
+#[test]
+fn a_search_from_the_bar_in_the_frame_of_a_draft_uses_the_engine_of_the_draft() {
+    let dir = TempDir::create("shell-search-url-bar");
+    let (mut shell, mut buffers) = open_settings_shell(&dir);
+    type_search_url(&mut shell, &mut buffers, SEARCH_ENGINE);
+    shell.apply_shell_action(NEW_TAB, 1280, 800);
+    assert!(shell.settings.search_draft.is_some());
+    type_into_bar(&mut shell, "cats");
+    shell.open_address(1280, 800);
+    assert!(shell.get_tab().open_error.is_none());
+    assert!(shell.get_active_view().has_pending_load());
+}
+
+// Catches a Network panel that reads a catalog as a page of the Host, or that shows the key of its address
+#[test]
+fn the_network_panel_of_a_catalog_shows_its_address_without_the_key_and_the_status_of_its_key() {
+    let (mut shell, _) = open_idle_shell(None);
+    let hex = nak_pack::format_pubkey_hex(&nak_pack::derive_pubkey(&TEST_KEY));
+    let root = format!("{CATALOG_ROOT}?nak-key={hex}");
+    let view = open_catalog_view(&root, build_catalog_apps(3), &mut shell.pins);
+    let status = view.publisher_key().unwrap().format_status().unwrap();
+    let (mut shell, mut buffers) = open_catalog_shell(shell, view);
+    shell.apply_shell_action(DEVTOOLS, 1280, 800);
+    shell.apply_shell_action(DevToolsTab::Network.get_id(), 1280, 800);
+    buffers.draw(&mut shell);
+    let solver = &shell.shell_solver;
+    let texts: Vec<&str> = (0..solver.elements().len())
+        .map(|index| solver.get_element_text(index))
+        .filter(|text| !text.is_empty())
+        .collect();
+    let network = texts.iter().position(|&text| text == "Network").unwrap();
+    let rows = &texts[network..];
+    let address = rows.iter().position(|&text| text == "address");
+    let without_key = RemoteAddress::parse(&root).unwrap().format_without_key();
+    assert_eq!(
+        address.map(|at| rows[at + 1]),
+        Some(&*without_key),
+        "{rows:?}"
+    );
+    assert!(!rows.iter().any(|text| text.contains(&hex)), "{rows:?}");
+    let key = rows.iter().position(|&text| text == "key");
+    assert_eq!(key.map(|at| rows[at + 1]), Some(&*status), "{rows:?}");
+}
+
+// Catches a draft settled after the Views solved, which leaves a page of the Host unsolved until the next event
+#[test]
+fn a_draft_settled_in_a_frame_leaves_the_pages_of_the_host_solved_in_that_frame() {
+    let dir = TempDir::create("shell-search-url-settle");
+    let (mut shell, mut buffers) = open_settings_shell(&dir);
+    type_search_url(&mut shell, &mut buffers, SEARCH_ENGINE);
+    shell.apply_shell_action(NEW_TAB, 1280, 800);
+    buffers.draw(&mut shell);
+    assert!(shell.settings.search_draft.is_none());
+    let view = shell.get_active_view();
+    assert_eq!(
+        view.get_solver().count_solved_nodes(),
+        view.count_elements()
+    );
+}
+
+// Catches a change of a setting that builds an open catalog again, which does not read a setting and loses its solve
+#[test]
+fn a_change_of_a_setting_leaves_an_open_catalog_solved() {
+    let (mut shell, _) = open_idle_shell(None);
+    let view = open_catalog_view(CATALOG_ROOT, build_catalog_apps(3), &mut shell.pins);
+    let (mut shell, _) = open_catalog_shell(shell, view);
+    let solved = shell.get_view(0).get_solver().count_solved_nodes();
+    assert!(solved > 0);
+    shell.rebuild_from_settings();
+    assert_eq!(shell.get_view(0).get_solver().count_solved_nodes(), solved);
+}
+
 #[rustfmt::skip]
 struct FrameBuffers {
     primitives  : Vec<GpuPrimitive>,
@@ -11120,7 +11492,7 @@ fn open_remote_app(shell: &mut Shell, image: Vec<u8>, signing_key: &[u8; 32]) ->
         body: image,
         ..build_fetched_body(publisher, "app")
     };
-    view.finish_load(Ok(fetched), &mut shell.pins);
+    view.finish_load(Ok(Fetched::App(fetched)), &mut shell.pins);
     view
 }
 
@@ -11414,7 +11786,7 @@ fn open_failed_load(shell: &mut Shell, loads: &Receiver<LoadResult>) {
     let mut view = View::open_remote(parse_public_remote(), &shell.net, &mut shell.pins);
     loads.try_recv().expect("the load leaves");
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
-    view.finish_load(Ok(build_fetched_body(publisher, "app")), &mut shell.pins);
+    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut shell.pins);
     shell.tabs[0].views[0] = view;
     shell.render_opening_frame(1280, 800);
 }
@@ -11436,8 +11808,8 @@ impl AnsweredLoads {
     fn answer(&self, shell: &mut Shell, outcome: Result<&str, LoadError>) -> bool {
         let ticket = self.left.try_recv().expect("a load left").ticket;
         let publisher = nak_pack::derive_pubkey(&TEST_KEY);
-        let outcome = outcome.map(|slug| build_fetched_body(publisher, slug));
-        let payload = LoadPayload::Image(outcome);
+        let outcome = outcome.map(|slug| build_fetched_app(publisher, slug));
+        let payload = LoadPayload::Load(outcome);
         self.answers.send(LoadResult { ticket, payload }).unwrap();
         shell.apply_loads(1280, 800)
     }
@@ -11573,4 +11945,46 @@ fn follow_file_route(shell: &mut Shell, route: &str) {
         1280,
         800,
     );
+}
+
+fn open_catalog_shell(mut shell: Shell, view: View) -> (Shell, FrameBuffers) {
+    shell.tabs[0].views[0] = view;
+    shell.settings.values.always_shows_address_bar = true;
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    (shell, buffers)
+}
+
+/// A settings page over the data folder `dir`, whose loads go to an idle client, so a search does not leave the machine.
+fn open_settings_shell(dir: &TempDir) -> (Shell, FrameBuffers) {
+    let mut shell = Shell::new(View::from_page(HostPage::Settings));
+    let (results, _) = mpsc::channel();
+    shell.net = NetClient::idle(results, shell.clone_wake());
+    shell.set_settings(read_temp_settings(dir, Settings::default()));
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    (shell, buffers)
+}
+
+fn type_search_url(shell: &mut Shell, buffers: &mut FrameBuffers, text: &str) {
+    shell.focus_field(0, SEARCH_URL_FIELD);
+    assert_eq!(read_field_edit_id(shell), Some(SEARCH_URL_FIELD));
+    shell.apply_ime(&Ime::Commit(text.to_owned()));
+    buffers.draw(shell);
+    assert_eq!(read_field_edit_id(shell), Some(SEARCH_URL_FIELD));
+    assert!(shell.settings.search_draft.is_some());
+}
+
+fn read_field_edit_id(shell: &Shell) -> Option<u64> {
+    let field = shell.get_view(0).input.field_edit.as_ref();
+    field.map(|field| field.id)
+}
+
+// The placeholder of a field is the one child it has
+fn shows_placeholder(view: &View, id: u64) -> bool {
+    let index = find_view_element(view, id);
+    let elements = view.get_solver().elements();
+    (elements.get(index + 1)).is_some_and(|next| next.parent_idx == index as u32)
 }

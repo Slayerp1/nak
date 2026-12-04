@@ -21,8 +21,8 @@ use crate::gpu_primitive::{
 };
 use crate::input_region::{InputQueue, write_input_region};
 use crate::layout::tests::{
-    PRIMITIVE_CAPACITY, TestArena, build_column_root, build_encoded_picture, build_image_record,
-    find_element, scroll_root,
+    DeterministicAtlas, PRIMITIVE_CAPACITY, TestArena, build_column_root, build_encoded_picture,
+    build_image_record, find_element, scroll_root,
 };
 use crate::layout::{
     ClipRect, FontMetrics, GlyphBitmaps, IdRefusal, LayoutError, LayoutSolveResult, LayoutSolver,
@@ -46,7 +46,7 @@ use crate::sandbox::{
     GuestFault, MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS, NakInstance, NakVerifyError,
     SandboxTrap, verify_nak,
 };
-use crate::screenshot::{PageSize, write_screenshot};
+use crate::screenshot::{PageSize, wait_for_load, write_screenshot};
 use crate::scroll::{HORIZONTAL, ScrollStates, VERTICAL};
 use crate::settings::SettingsState;
 use crate::view::history::HistoryWrite;
@@ -2171,14 +2171,17 @@ fn hello_served_by_nakd_loads_verified_over_quic_and_tcp_and_lays_out_its_frame(
         assert_eq!(view.get_title(), "hello");
         let (ticket, payload) = wait_for_result(&loads);
         assert!(view.holds_load_ticket(ticket));
-        let LoadPayload::Image(outcome) = payload else {
+        let LoadPayload::Load(outcome) = payload else {
             panic!("the network thread reports an image");
         };
         view.finish_load(outcome, &mut build_memory_pins());
 
         let guest = view.get_guest().expect("the image loads");
         assert_eq!(view.get_address(), link);
-        assert_eq!(guest.format_key_status().as_deref(), Some("Verified"));
+        assert_eq!(
+            view.publisher_key().unwrap().format_status().as_deref(),
+            Some("Verified")
+        );
         assert_eq!(guest.get_image_len(), packed.image.len());
         assert_eq!(
             guest.tx_bytes(),
@@ -2236,7 +2239,7 @@ fn showcase_served_by_nakd_opens_the_tab_of_its_route_and_its_link_keeps_the_ins
     let finish = |view: &mut View, pins: &mut PinStore| {
         let (ticket, payload) = wait_for_result(&loads);
         assert!(view.holds_load_ticket(ticket));
-        let LoadPayload::Image(outcome) = payload else {
+        let LoadPayload::Load(outcome) = payload else {
             panic!("the network thread reports an image");
         };
         view.finish_load(outcome, pins)
@@ -2260,7 +2263,7 @@ fn showcase_served_by_nakd_opens_the_tab_of_its_route_and_its_link_keeps_the_ins
     let target = solver.find_link(link).expect("a link of the Host").unwrap();
     let guest = view.get_guest().unwrap();
     let ResolvedTarget::Nak(GuestAddress::Remote(gallery)) =
-        resolve_target(guest.address(), Some(guest.slug()), target).unwrap()
+        resolve_target(Some((guest.address(), guest.slug())), target).unwrap()
     else {
         panic!("the target is a route of the app");
     };
@@ -2302,7 +2305,7 @@ fn showcase_served_by_nakd_at_a_fragment_draws_that_section_under_its_bar_in_its
     let mut view = View::open_remote(RemoteAddress::parse(&link).unwrap(), &net, &mut pins);
     let (ticket, payload) = wait_for_result(&loads);
     assert!(view.holds_load_ticket(ticket));
-    let LoadPayload::Image(outcome) = payload else {
+    let LoadPayload::Load(outcome) = payload else {
         panic!("the network thread reports an image");
     };
     assert!(view.finish_load(outcome, &mut pins));
@@ -2323,6 +2326,54 @@ fn showcase_served_by_nakd_at_a_fragment_draws_that_section_under_its_bar_in_its
     let bar = solver.get_node_rect(find_sticky_bar(solver.elements()));
     assert!(view.read_root_scroll() > 0);
     assert_eq!(find_rect(SHOWCASE_GALLERY).y, bar.y + bar.h);
+    drop(server);
+}
+
+// Catches a server without a root app whose root fails the load, a catalog that leaves out an app of its folder, and a row
+// whose address does not load its app
+#[test]
+fn a_folder_without_index_served_by_nakd_lists_its_apps_and_a_row_loads_its_app() {
+    build_guests();
+    let dir = TempDir::create("pipeline-catalog");
+    for name in ["hello", "showcase"] {
+        let packed = nak_pack::pack(&read_guest_elf(name), &TEST_KEY).expect("pack the guest");
+        fs::write(dir.path.join(format!("{name}.nak")), &packed.image).expect("write the app");
+    }
+    let server = LocalServer::start(&dir.path, &TEST_KEY);
+    let (net, loads) = connect_client(Transports::TCP_ONLY);
+    let mut pins = build_memory_pins();
+    let mut view = View::open_remote(server.parse_link("/"), &net, &mut pins);
+    wait_for_load(&mut view, &loads, &mut pins);
+    assert!(view.get_catalog().is_some(), "the root gives the catalog");
+    view.build_page(
+        &SettingsState::default(),
+        &mut DeterministicAtlas::default(),
+    );
+    let solver = view.get_solver();
+    let targets: Vec<String> = (0..solver.elements().len())
+        .filter_map(|index| solver.find_link(index)?.ok().map(str::to_owned))
+        .collect();
+    assert_eq!(targets.len(), 2, "{targets:?}");
+    let paths = targets
+        .iter()
+        .map(|target| target.split('?').next().unwrap_or_default());
+    let paths: Vec<_> = paths
+        .map(|path| path.rsplit('/').next().unwrap_or_default())
+        .collect();
+    assert_eq!(paths, ["hello", "showcase"], "{targets:?}");
+    let Ok(ResolvedTarget::Nak(GuestAddress::Remote(remote))) = resolve_target(None, &targets[0])
+    else {
+        panic!("a row names a whole nak address");
+    };
+    let request = LoadRequest {
+        remote,
+        write: HistoryWrite::Push,
+        keeps_same_app: true,
+        typed_host: None,
+    };
+    view.start_load(request, &net, &mut pins);
+    wait_for_load(&mut view, &loads, &mut pins);
+    assert_eq!(view.get_guest().map(|guest| guest.slug()), Some("hello"));
     drop(server);
 }
 
@@ -2374,7 +2425,7 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
         let is_held = view.holds_load_ticket(result.ticket);
         if is_held {
             match result.payload {
-                LoadPayload::Image(outcome) => {
+                LoadPayload::Load(outcome) => {
                     view.finish_load(outcome, &mut build_memory_pins());
                 }
                 LoadPayload::Symbol(table) => view.finish_symbol_table(table),

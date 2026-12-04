@@ -22,6 +22,7 @@ pub use address::{
 };
 
 mod address;
+mod catalog;
 mod connection;
 mod job;
 #[cfg(test)]
@@ -58,6 +59,45 @@ pub struct FetchedBody {
     pub load: RemoteLoad,
 }
 
+#[derive(Debug)]
+pub struct FetchedCatalog {
+    pub apps: Vec<CatalogApp>,
+    pub publisher: [u8; 32],
+}
+
+#[rustfmt::skip]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogApp {
+    pub slug        : String,
+    /// The title of the app, or its slug when the app does not declare one.
+    pub title       : String,
+    pub description : String,
+    pub size        : u32,
+    /// The title, the slug and the description in lowercase, joined by a line break, which the filter of the page searches.
+    pub search_key  : String,
+}
+
+impl CatalogApp {
+    pub fn new(slug: String, title: String, description: String, size: u32) -> Self {
+        let search_key = [&title, &slug, &description]
+            .map(|text| text.to_lowercase())
+            .join("\n");
+        Self {
+            slug,
+            title,
+            description,
+            size,
+            search_key,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Fetched {
+    App(FetchedBody),
+    Catalog(FetchedCatalog),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
     File(String),
@@ -68,7 +108,6 @@ pub enum LoadError {
     TimedOut,
     Truncated,
     NotFound,
-    Catalog,
     Protocol(String),
     Tls(String),
     KeyMismatch,
@@ -112,9 +151,6 @@ impl fmt::Display for LoadError {
                 f.write_str("server closed the stream before sending the full app image")
             }
             Self::NotFound => f.write_str("app was not found at this path"),
-            Self::Catalog => f.write_str(
-                "server returned an app catalog, which this client version cannot display yet",
-            ),
             Self::Protocol(error) => write!(f, "nak/1 protocol error: {error}"),
             Self::Tls(alert) => write!(f, "TLS handshake failed ({alert})"),
             Self::KeyMismatch => {
@@ -159,7 +195,7 @@ pub struct LoadResult {
 }
 
 pub enum LoadPayload {
-    Image(Result<FetchedBody, LoadError>),
+    Load(Result<Fetched, LoadError>),
     Symbol(Option<Vec<u8>>),
 }
 
@@ -208,7 +244,7 @@ impl NetClient {
             ticket,
             remote: remote.clone(),
             pin,
-            kind: JobKind::Image,
+            kind: JobKind::Load,
         });
     }
 
@@ -347,7 +383,7 @@ fn notify(results: &Sender<LoadResult>, wake: &WakeProxy, result: LoadResult) {
 
 fn build_failure(ticket: u64, kind: &JobKind, error: &LoadError) -> LoadResult {
     let payload = match kind {
-        JobKind::Image => LoadPayload::Image(Err(error.clone())),
+        JobKind::Load => LoadPayload::Load(Err(error.clone())),
         JobKind::Symbols { .. } => LoadPayload::Symbol(None),
     };
     LoadResult { ticket, payload }

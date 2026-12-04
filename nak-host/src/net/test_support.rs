@@ -7,8 +7,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use mio::{Poll, Token, Waker};
+use sha2::{Digest, Sha256};
 
 use nak_abi::delegation::DelegationSan;
+use nak_abi::nak_file::NakHeader;
 use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex};
 use nak_transport::{Clock, SystemClock};
 use nakd::{KeyFiles, ServeOptions, Server, ServerLimits, Site};
@@ -206,6 +208,26 @@ pub(crate) fn build_recording_client() -> (NetClient, SentCommands) {
         _poll: poll,
     };
     (client, sent)
+}
+
+pub(crate) fn build_catalog_body(apps: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&(apps.len() as u32).to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    for (slug, image) in apps {
+        let (header_bytes, rest) = image.split_at(size_of::<NakHeader>());
+        let header: NakHeader = bytemuck::pod_read_unaligned(header_bytes);
+        let sections = (header.code_size + header.rodata_size + header.data_size) as usize;
+        let (payload, tlv) = rest.split_at(sections);
+        body.extend_from_slice(&(slug.len() as u16).to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&(tlv.len() as u32).to_le_bytes());
+        body.extend_from_slice(header_bytes);
+        body.extend_from_slice(&Sha256::digest(payload));
+        body.extend_from_slice(slug.as_bytes());
+        body.extend_from_slice(tlv);
+    }
+    body
 }
 
 pub(crate) fn build_pin(genesis: [u8; 32]) -> HostPin {

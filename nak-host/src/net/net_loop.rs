@@ -17,13 +17,14 @@ use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
 
 use super::address::{Host, RemoteAddress, filter_resolved};
+use super::catalog::spawn_catalog_check;
 use super::connection::{
     AttemptError, Conn, HANDSHAKE_TIMEOUT, Link, QuicConn, Signal, StreamKey, TcpConn, UdpEndpoint,
 };
 use super::job::{Job, JobKind, JobProgress, Reply, Sent};
 use super::{
-    FetchedBody, LoadError, LoadResult, LoadTimings, RemoteLoad, Transports, WakeProxy,
-    build_failure, notify,
+    Fetched, FetchedBody, LoadError, LoadPayload, LoadResult, LoadTimings, RemoteLoad, Transports,
+    WakeProxy, build_failure, notify,
 };
 use crate::pins::HostPin;
 use nak_transport::{
@@ -1359,28 +1360,37 @@ impl Origin {
                 conn.abandon(stream);
                 let job = self.jobs.remove(index);
                 let payload = match reply {
-                    Reply::Image { body, slug } => super::LoadPayload::Image(Ok(FetchedBody {
-                        body,
-                        publisher: conn.publisher.unwrap_or_default(),
-                        sent_early: job.sent.is_some_and(|sent| sent.is_early),
-                        load: RemoteLoad {
-                            slug,
-                            tx_bytes: job.tx_bytes,
-                            rx_bytes: job.rx_bytes,
-                            timings: LoadTimings {
-                                connect_us: calculate_us(
-                                    job.started,
-                                    conn.connected_at.unwrap_or(now),
-                                ),
-                                first_byte_us: calculate_us(
-                                    job.started,
-                                    job.first_byte_at.unwrap_or(now),
-                                ),
-                                total_us: calculate_us(job.started, now),
+                    Reply::Image { body, slug } => {
+                        LoadPayload::Load(Ok(Fetched::App(FetchedBody {
+                            body,
+                            publisher: conn.publisher.unwrap_or_default(),
+                            sent_early: job.sent.is_some_and(|sent| sent.is_early),
+                            load: RemoteLoad {
+                                slug,
+                                tx_bytes: job.tx_bytes,
+                                rx_bytes: job.rx_bytes,
+                                timings: LoadTimings {
+                                    connect_us: calculate_us(
+                                        job.started,
+                                        conn.connected_at.unwrap_or(now),
+                                    ),
+                                    first_byte_us: calculate_us(
+                                        job.started,
+                                        job.first_byte_at.unwrap_or(now),
+                                    ),
+                                    total_us: calculate_us(job.started, now),
+                                },
                             },
-                        },
-                    })),
-                    Reply::Symbols(table) => super::LoadPayload::Symbol(table),
+                        })))
+                    }
+                    Reply::Catalog { body } => {
+                        let publisher = conn.publisher.unwrap_or_default();
+                        match spawn_catalog_check(job.ticket, body, publisher, results, wake) {
+                            Ok(()) => return,
+                            Err(error) => LoadPayload::Load(Err(error)),
+                        }
+                    }
+                    Reply::Symbols(table) => LoadPayload::Symbol(table),
                 };
                 notify(
                     results,

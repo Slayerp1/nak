@@ -162,7 +162,10 @@ impl ApplicationHandler for App {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.shell.commit_search_draft();
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(run) = &mut self.resize_run {
                     run.record_resized(size);

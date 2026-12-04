@@ -165,7 +165,7 @@ fn an_expired_job_abandons_its_stream_before_its_headers_leave() {
         .mux_mut()
         .open_stream(vec![1; 40], MUX_FILE_INITIAL_CREDIT, true)
         .unwrap();
-    let mut job = Job::new(7, JobKind::Image, "/", now);
+    let mut job = Job::new(7, JobKind::Load, "/", now);
     job.mark_sent(
         Sent {
             stream: StreamKey::Tcp(stream),
@@ -187,7 +187,7 @@ fn an_expired_job_abandons_its_stream_before_its_headers_leave() {
     assert_eq!(expired.ticket, 7);
     assert!(matches!(
         expired.payload,
-        LoadPayload::Image(Err(LoadError::TimedOut))
+        LoadPayload::Load(Err(LoadError::TimedOut))
     ));
     let Phase::Live { main: conn, .. } = &mut origin.phase else {
         unreachable!("the phase stays live");
@@ -211,7 +211,7 @@ fn a_loop_that_stops_on_a_poll_error_fails_the_loads_it_holds_and_the_ones_it_ha
     )
     .unwrap();
     let remote = RemoteAddress::parse("nak://127.0.0.1:9/").unwrap();
-    net_loop.start_job(1, &remote, None, JobKind::Image, Instant::now());
+    net_loop.start_job(1, &remote, None, JobKind::Load, Instant::now());
     commands
         .send(Command::Load {
             ticket: 2,
@@ -265,7 +265,7 @@ fn a_load_times_out_at_its_bound_while_its_socket_stays_readable() {
     let (mut net_loop, _commands, loads) = build_loop();
     let peer = spawn_flooding_peer(FLOOD_LEN);
     let started = Instant::now();
-    let job = Job::new(1, JobKind::Image, "/", started);
+    let job = Job::new(1, JobKind::Load, "/", started);
     let token = connect_live(&mut net_loop, peer.address, vec![job]);
     complete_handshakes(&mut net_loop);
     peer.flood();
@@ -277,7 +277,7 @@ fn a_load_times_out_at_its_bound_while_its_socket_stays_readable() {
     assert_eq!(expired.ticket, 1);
     assert!(matches!(
         expired.payload,
-        LoadPayload::Image(Err(LoadError::TimedOut))
+        LoadPayload::Load(Err(LoadError::TimedOut))
     ));
     assert_eq!(Vec::from(net_loop.ready_reads.clone()), [token]);
 }
@@ -314,7 +314,7 @@ fn the_request_of_an_address_with_a_fragment_leaves_the_fragment_in_the_client()
     let link = format!("nak://127.0.0.1:{}/app#secret", rig.tcp.address.port());
     let remote = RemoteAddress::parse(&link).unwrap();
     rig.net_loop
-        .start_job(1, &remote, None, JobKind::Image, rig.now);
+        .start_job(1, &remote, None, JobKind::Load, rig.now);
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     let payloads = rig.tcp.collect_held_payloads();
     assert_eq!(&payloads[0][size_of::<Flight1RequestHeader>()..], b"/app");
@@ -328,7 +328,7 @@ fn a_tcp_server_of_another_key_than_the_pin_fails_the_load_before_its_request_an
     let remote = format_peer_remote(rig.tcp.address);
     let pin = build_pin(OTHER_KEY);
     rig.net_loop
-        .start_job(1, &remote, Some(pin), JobKind::Image, rig.now);
+        .start_job(1, &remote, Some(pin), JobKind::Load, rig.now);
     rig.run_until(|rig| rig.loads_len() == 1);
     let refused = LoadError::PinMismatch {
         saved: pin,
@@ -348,14 +348,14 @@ fn a_job_whose_pin_refuses_a_live_connection_races_a_fresh_handshake_and_shows_i
     let mut rig = ClientRig::start(Instant::now());
     let remote = format_peer_remote(rig.tcp.address);
     rig.net_loop
-        .start_job(1, &remote, None, JobKind::Image, rig.now);
+        .start_job(1, &remote, None, JobKind::Load, rig.now);
     rig.tcp.answer_all();
     rig.run_until(|rig| rig.loads_len() == 1);
     assert_eq!(rig.take_results(), [(1, Ok(()))]);
     assert_eq!(rig.tcp.session_count(), 1);
     let pin = build_pin(OTHER_KEY);
     rig.net_loop
-        .start_job(2, &remote, Some(pin), JobKind::Image, rig.now);
+        .start_job(2, &remote, Some(pin), JobKind::Load, rig.now);
     rig.run_until(|rig| rig.loads_len() == 1);
     let refused = LoadError::PinMismatch {
         saved: pin,
@@ -372,13 +372,13 @@ fn a_job_with_half_its_reply_gets_one_result_when_a_pinned_job_retires_its_conne
     let mut rig = ClientRig::start(Instant::now());
     let remote = format_peer_remote(rig.tcp.address);
     rig.net_loop
-        .start_job(1, &remote, None, JobKind::Image, rig.now);
+        .start_job(1, &remote, None, JobKind::Load, rig.now);
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     rig.tcp.answer_heads();
     rig.run_until(|rig| rig.find_job(1).first_byte_at.is_some());
     let pin = build_pin(OTHER_KEY);
     rig.net_loop
-        .start_job(2, &remote, Some(pin), JobKind::Image, rig.now);
+        .start_job(2, &remote, Some(pin), JobKind::Load, rig.now);
     rig.run_until(|rig| rig.loads_len() == 2);
     for _ in 0..3 {
         rig.turn();
@@ -432,12 +432,12 @@ fn a_pinned_job_retires_a_race_on_a_config_of_another_key_and_joins_a_resolving_
     let key = build_peer_key(rig.tcp.address);
     let pin = build_pin(derive_pubkey(&TEST_KEY));
     rig.net_loop
-        .start_job(1, &remote, None, JobKind::Image, rig.now);
+        .start_job(1, &remote, None, JobKind::Load, rig.now);
     assert!(matches!(rig.find_origin().phase, Phase::Racing(_)));
     rig.set_cached_identity(&key, Some(OTHER_KEY));
     let first_token = rig.net_loop.next_token;
     rig.net_loop
-        .start_job(2, &remote, Some(pin), JobKind::Image, rig.now);
+        .start_job(2, &remote, Some(pin), JobKind::Load, rig.now);
     assert_eq!(rig.net_loop.next_token, first_token + 1);
     assert_eq!(rig.net_loop.configs.entries[&key].last_identity, None);
     assert_eq!(rig.find_origin().pin, Some(pin));
@@ -458,7 +458,7 @@ fn a_pinned_job_retires_a_race_on_a_config_of_another_key_and_joins_a_resolving_
     };
     rig.net_loop.origins.insert(key.clone(), origin);
     rig.net_loop
-        .start_job(2, &remote, Some(pin), JobKind::Image, rig.now);
+        .start_job(2, &remote, Some(pin), JobKind::Load, rig.now);
     let origin = rig.find_origin();
     assert!(matches!(origin.phase, Phase::Resolving));
     assert_eq!((origin.jobs.len(), origin.pin), (2, Some(pin)));
@@ -473,14 +473,14 @@ fn a_tcp_connection_does_not_record_its_key_and_drops_a_config_that_holds_anothe
     let remote = format_peer_remote(rig.tcp.address);
     let key = build_peer_key(rig.tcp.address);
     rig.net_loop
-        .start_job(1, &remote, None, JobKind::Image, rig.now);
+        .start_job(1, &remote, None, JobKind::Load, rig.now);
     rig.tcp.answer_all();
     rig.run_until(|rig| rig.loads_len() == 1);
     assert_eq!(rig.net_loop.configs.entries[&key].last_identity, None);
     rig.net_loop.close_idle_connections(rig.now);
     rig.set_cached_identity(&key, Some(OTHER_KEY));
     rig.net_loop
-        .start_job(2, &remote, None, JobKind::Image, rig.now);
+        .start_job(2, &remote, None, JobKind::Load, rig.now);
     rig.run_until(|rig| rig.loads_len() == 2);
     assert!(!rig.net_loop.configs.entries.contains_key(&key));
 }

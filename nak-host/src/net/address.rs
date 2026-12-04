@@ -57,6 +57,11 @@ pub struct RemoteAddress {
     fragment : Option<String>,
 }
 
+pub struct AppAddressEnds {
+    pub origin: String,
+    pub key_query: String,
+}
+
 impl RemoteAddress {
     pub fn parse(text: &str) -> Result<Self, String> {
         let rest = strip_scheme(text)
@@ -109,6 +114,10 @@ impl RemoteAddress {
         self.key.as_ref()
     }
 
+    pub fn fragment(&self) -> Option<&str> {
+        self.fragment.as_deref()
+    }
+
     pub fn has_public_host(&self) -> bool {
         match &self.host {
             Host::Name(name) => is_public_server_name(name),
@@ -151,6 +160,15 @@ impl RemoteAddress {
 
     pub fn format_host_with_port(&self) -> String {
         format_host_with_port(&self.host.format_server_name(), self.port)
+    }
+
+    pub fn format_app_address_ends(&self) -> AppAddressEnds {
+        let mut origin = String::new();
+        self.write_origin(&mut origin).expect("writing to a String");
+        origin.push('/');
+        let mut key_query = String::new();
+        (self.write_key_parameter(&mut key_query, '?')).expect("writing to a String");
+        AppAddressEnds { origin, key_query }
     }
 
     pub fn with_guest_route(&self, slug: &str, route: &str) -> Result<Self, String> {
@@ -226,26 +244,33 @@ impl RemoteAddress {
     }
 
     fn write_location(&self, out: &mut impl fmt::Write) -> fmt::Result {
+        self.write_origin(out)?;
+        out.write_str(&self.route)
+    }
+
+    fn write_origin(&self, out: &mut impl fmt::Write) -> fmt::Result {
         write!(out, "{NAK_SCHEME}{}", self.host)?;
         if self.port != DEFAULT_PORT {
             write!(out, ":{}", self.port)?;
         }
-        out.write_str(&self.route)
+        Ok(())
+    }
+
+    fn write_key_parameter(&self, out: &mut impl fmt::Write, separator: char) -> fmt::Result {
+        let Some(key) = &self.key else {
+            return Ok(());
+        };
+        let hex = encode_pubkey_hex(key);
+        let hex = core::str::from_utf8(&hex).expect("ASCII hex digits");
+        write!(out, "{separator}{KEY_PARAMETER}={hex}")
     }
 }
 
 impl fmt::Display for RemoteAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.write_location(f)?;
-        if let Some(key) = &self.key {
-            let separator = if self.route.contains('?') { '&' } else { '?' };
-            let hex = encode_pubkey_hex(key);
-            write!(
-                f,
-                "{separator}{KEY_PARAMETER}={}",
-                core::str::from_utf8(&hex).expect("ASCII hex digits")
-            )?;
-        }
+        let separator = if self.route.contains('?') { '&' } else { '?' };
+        self.write_key_parameter(f, separator)?;
         if let Some(fragment) = &self.fragment {
             write!(f, "#{fragment}")?;
         }

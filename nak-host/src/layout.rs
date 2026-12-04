@@ -1875,6 +1875,18 @@ impl LayoutSolver {
         wakes
     }
 
+    /// The entry of the first virtual list of the last placement while its view nears the rows the frame did not write,
+    /// which moves the rows of a page of the Host. The sink of the Host does not record watched elements.
+    #[cold]
+    #[inline(never)]
+    pub fn find_list_entry(&self) -> Option<WatchEntry> {
+        let placed = self.place_key?;
+        let index = self.frame.virtual_lists.first()?.index as usize;
+        let is_solved = index < self.solved_node_count;
+        (is_solved && self.nears_unwritten_rows(index))
+            .then(|| self.build_list_watch_entry(index, &self.frame.elements()[index], placed))
+    }
+
     /// The composition of the IME for the text input with focus, drawn by the next `solve` and gone after it.
     pub fn set_preedit(&mut self, preedit: &str) {
         self.preedit.replace_range(.., preedit);
@@ -1960,6 +1972,15 @@ impl LayoutSolver {
         hover_ids[0] = hot_id;
         let frame = FrameContext {
             hover_ids,
+            ..FrameContext::default()
+        };
+        Ui::new(self, &frame)
+    }
+
+    pub fn begin_host_page_frame(&mut self, focused_id: u64) -> Ui<&mut LayoutSolver> {
+        self.clear();
+        let frame = FrameContext {
+            focused_id,
             ..FrameContext::default()
         };
         Ui::new(self, &frame)
@@ -6188,6 +6209,23 @@ impl ElementSink for &mut LayoutSolver {
 impl HostSink for &mut LayoutSolver {
     fn mark_device_px_element(&mut self, index: u32) {
         self.frame.device_px_elements.push(index);
+    }
+
+    fn record_text_input(&mut self, index: u32, capacity: u32) {
+        let element = self.frame.elements()[index as usize];
+        if !is_text_input_id(element.id) {
+            return;
+        }
+        self.frame.text_inputs.push(TextInput {
+            id: element.id,
+            index: index as usize,
+            guest_len: element.text_len,
+            capacity,
+            is_multiline: (element.layout_flags & LAYOUT_TEXT_WRAP) != 0,
+            is_masked: false,
+            text_start: element.text_offset,
+            text_len: element.text_len,
+        });
     }
 }
 

@@ -36,7 +36,7 @@ use crate::os::environment::read_utc_offset_minutes;
 use crate::os::files::open_external_url;
 use crate::pages::{
     HostPage, PinFailureAction, find_pin_failure_action, find_settings_action,
-    find_zoom_at_pointer, find_zoom_slider_key, is_selected_setting,
+    find_zoom_at_pointer, find_zoom_slider_key, is_search_url_field, is_selected_setting,
 };
 use crate::pins::{PinStore, PinStoreError, SameKey};
 use crate::renderer::{FrameSlot, ImageTable, RING_SLOT_PRIMITIVES};
@@ -45,7 +45,7 @@ use crate::scale::{
     to_logical_size, to_logical_subpx,
 };
 use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL, WheelStep};
-use crate::settings::{CloseLastView, SettingsAction, SettingsState};
+use crate::settings::{CloseLastView, SearchDraft, SettingsAction, SettingsState};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
 use crate::tooltip::TipState;
 use crate::typed_address::{BarTarget, TypedAddress, make_absolute, parse_bar_text};
@@ -443,7 +443,7 @@ impl Shell {
                 match result.payload {
                     // @INVARIANT Only a View the load replaced gets an opening frame, so a plain failure and a route change
                     // of the same instance keep the inspected element and do not send a second environment event
-                    LoadPayload::Image(outcome) => {
+                    LoadPayload::Load(outcome) => {
                         let is_active = tab_index == self.active;
                         let view = &mut views[view_index];
                         let is_replaced = view.finish_load(outcome, &mut self.pins);
@@ -643,9 +643,34 @@ impl Shell {
         self.glided_at = Some(now);
     }
 
+    /// Judges the draft of the search app wherever the focus is. A valid text is saved and the draft goes, and a refused one
+    /// stays in the field with its refusal under it. The window calls it before it closes.
+    pub fn commit_search_draft(&mut self) {
+        let Some(draft) = &mut self.settings.search_draft else {
+            return;
+        };
+        if draft.refusal.is_some() {
+            return;
+        }
+        let text = draft.text.trim();
+        match RemoteAddress::parse_search_engine(text) {
+            Err(refusal) if !text.is_empty() => draft.refusal = Some(refusal),
+            _ => {
+                let text = text.to_owned();
+                self.settings.search_draft = None;
+                self.settings.write_search_url(&text);
+            }
+        }
+        self.build_pages();
+    }
+
     pub fn render_frame(&mut self, slot: &mut FrameSlot<'_>) -> ShellFrame {
         if self.exit_requested {
+            self.commit_search_draft();
             return EXIT_FRAME;
+        }
+        if self.settings.search_draft.is_some() {
+            self.settle_search_draft();
         }
         self.refresh_utc_offset();
         let clock_us = self.calculate_clock_us(Instant::now());
@@ -2080,6 +2105,10 @@ impl Shell {
     ) -> LayoutSolveResult {
         let solve_started = Instant::now();
         let mut solved = self.solve_view(index, view_rect, has_pointer, primitives);
+        // The rows of a catalog that a scroll brought near its view are written and drawn in the frame of that scroll
+        if self.get_view_mut(index).move_catalog_rows() {
+            solved = self.solve_view(index, view_rect, has_pointer, primitives);
+        }
         let mut solve_us = calculate_elapsed_us(solve_started);
         let is_on_bar = self.get_view(index).input.scrolls.active_bar.is_some();
         let hovers_page = (has_pointer || self.can_hover_bar(index)) && !is_on_bar;
@@ -2748,13 +2777,12 @@ impl Shell {
                 view.get_solver().find_link(view.focus_ring_index()?)?,
             ))
         })?;
-        let guest = self.get_view(index).get_guest();
-        let resolved = match (target, guest) {
-            (Err(reason), _) => Err(reason.to_string()),
-            (Ok(text), Some(guest)) => resolve_target(guest.address(), Some(guest.slug()), text)
+        let base = self.get_view(index).find_link_base();
+        let resolved = match target {
+            Err(reason) => Err(reason.to_string()),
+            Ok(text) => resolve_target(base, text)
                 .map(|target| AddressParts::from_target(&target))
                 .map_err(|_| escape_target(text)),
-            (Ok(text), None) => Err(escape_target(text)),
         };
         let scale_permille = self.scale_permille();
         let font_size = to_device_font_size(ADDRESS_PREVIEW_FONT_PX, scale_permille);
@@ -2978,6 +3006,7 @@ impl Shell {
             if self.get_view(index).is_settings_page()
                 && let Some(dragged) = self.find_dragged_zoom(index, clicked_id)
             {
+                self.focus_field(index, 0);
                 self.get_view_mut(index).input.pressed_id = clicked_id;
                 let focus_id = self.find_press_focus(index, clicked_id);
                 self.get_view_mut(index).set_keyboard_focus(focus_id);
@@ -2992,6 +3021,12 @@ impl Shell {
             if self.get_view(index).is_settings_page()
                 && let Some(action) = find_settings_action(clicked_id, &self.settings.values)
             {
+                // A press on another control takes the focus from the field of the search app, which saves its draft
+                // first, so settings.cfg holds both. Reset to defaults drops the draft before that.
+                if action == SettingsAction::ResetToDefaults {
+                    self.settings.search_draft = None;
+                }
+                self.focus_field(index, 0);
                 self.get_view_mut(index).input.pressed_id = clicked_id;
                 let focus_id = self.find_press_focus(index, clicked_id);
                 self.get_view_mut(index).set_keyboard_focus(focus_id);
@@ -3036,6 +3071,10 @@ impl Shell {
                 self.focus_field(index, 0);
                 self.solve_view_hit_test(index);
                 self.get_view_mut(index).focus_field(clicked_id);
+                // The page that hides the placeholder of the pressed field solves before the caret is placed in it
+                if self.rebuild_host_page(index) {
+                    self.solve_view_hit_test(index);
+                }
                 if self.get_view(index).input.field_edit.is_some() {
                     self.release_held_keys();
                 }
@@ -3394,7 +3433,7 @@ impl Shell {
 
     /// The text the bar opened with on a View of a local file opens that file at its root, so a path the command line
     /// took and the rules of the bar refuse, a share or a name outside UTF-8, restarts its app.
-    fn resolve_bar_text(&self, text: &str) -> Result<Option<TypedAddress>, OpenError> {
+    fn resolve_bar_text(&mut self, text: &str) -> Result<Option<TypedAddress>, OpenError> {
         let view = self.get_active_view();
         if let ViewAddress::Guest(GuestAddress::File { path, .. }) = view.to_entry().address
             && text.trim() == view.get_address().trim()
@@ -3411,7 +3450,8 @@ impl Shell {
         })
     }
 
-    fn build_search_address(&self, text: &str) -> Result<TypedAddress, OpenError> {
+    fn build_search_address(&mut self, text: &str) -> Result<TypedAddress, OpenError> {
+        self.commit_search_draft();
         let engine =
             (self.settings.values.search_url.as_ref()).ok_or(OpenError::SearchEngineUnset)?;
         let remote = engine.with_search_query(text)?;
@@ -3604,14 +3644,10 @@ impl Shell {
         window_h: u32,
     ) {
         self.input.pending_shell_change = true;
-        let guest = self.get_view(index).get_guest();
-        let resolved = match (&target, guest) {
-            (Err(reason), _) => Err(format!("the link was not followed, {reason}")),
-            (Ok(text), Some(guest)) => resolve_target(guest.address(), Some(guest.slug()), text),
-            (Ok(text), None) => Err(format!(
-                "the link target \"{}\" was not followed, since this page does not hold a guest",
-                escape_target(text)
-            )),
+        let base = self.get_view(index).find_link_base();
+        let resolved = match &target {
+            Err(reason) => Err(format!("the link was not followed, {reason}")),
+            Ok(text) => resolve_target(base, text),
         };
         match resolved {
             Ok(ResolvedTarget::Nak(address)) if in_background => self.open_background_tab(address),
@@ -3787,7 +3823,8 @@ impl Shell {
     fn build_pages(&mut self) {
         let settings = &self.settings;
         let metrics = &mut self.fonts.metrics;
-        for view in self.tabs.iter_mut().flat_map(|tab| tab.views.iter_mut()) {
+        let views = self.tabs.iter_mut().flat_map(|tab| tab.views.iter_mut());
+        for view in views.filter(|view| view.reads_settings()) {
             view.build_page(settings, metrics);
         }
     }
@@ -4039,10 +4076,23 @@ impl Shell {
         }
         self.flush_field_input(index);
         self.get_view_mut(index).focus_field(id);
+        self.rebuild_host_page(index);
         if id != 0 {
             self.release_held_keys();
         }
+        self.settle_search_draft();
         true
+    }
+
+    // A page of the Host is built again with the field that has the focus now, so the placeholder of an empty field shows
+    // only while the field does not have the focus. Returns whether the View holds such a page.
+    fn rebuild_host_page(&mut self, index: usize) -> bool {
+        let view = &mut self.tabs[self.active].views[index];
+        let holds_host_page = view.holds_host_page();
+        if holds_host_page {
+            view.build_page(&self.settings, &mut self.fonts.metrics);
+        }
+        holds_host_page
     }
 
     // @INVARIANT A blur or an Enter never lets a later key mix into input the guest has not seen, so any pending edit or
@@ -4068,19 +4118,60 @@ impl Shell {
             return apply(edit);
         }
         let index = self.get_tab().active_view;
-        let Some(field) = &mut self.get_view_mut(index).input.field_edit else {
+        let view = self.get_view_mut(index);
+        let holds_host_page = view.holds_host_page();
+        let Some(field) = &mut view.input.field_edit else {
             return false;
         };
         field.edit.note_input_time(now);
         let is_handled = apply(&mut field.edit);
-        if field.edit.take_change() {
+        if !field.edit.take_change() {
+            return is_handled;
+        }
+        // A page of the Host holds its field text, so an edit reaches the page and a guest frame does not carry it
+        if holds_host_page {
+            let text = field.edit.get_text().to_owned();
+            self.write_host_field(index, text);
+        } else {
             field.pending_flags |= FRAME_INPUT_TEXT_EDITED;
         }
         is_handled
     }
 
+    // The filter of a catalog takes every edit, and the field of the search app keeps its text as a draft until the field
+    // loses the focus or takes Enter
+    fn write_host_field(&mut self, index: usize, text: String) {
+        if self.get_view(index).is_settings_page() {
+            self.settings.search_draft = Some(SearchDraft {
+                text,
+                refusal: None,
+            });
+            self.build_pages();
+        } else {
+            self.get_view_mut(index).write_catalog_filter(&text);
+        }
+    }
+
+    // The draft is judged once its field lost the focus, and a refused draft goes once every settings page has closed
+    fn settle_search_draft(&mut self) {
+        if self.settings.search_draft.is_none() {
+            return;
+        }
+        let view = self.get_active_view();
+        let has_focus = view.is_settings_page()
+            && (view.input.field_edit.as_ref()).is_some_and(|field| is_search_url_field(field.id));
+        if has_focus {
+            return;
+        }
+        self.commit_search_draft();
+        if !(self.tabs.iter().flat_map(|tab| &tab.views)).any(View::is_settings_page) {
+            self.settings.search_draft = None;
+        }
+    }
+
     fn apply_field_key(&mut self, key: &Key, is_shortcut: bool) -> bool {
         let index = self.get_tab().active_view;
+        let holds_host_page = self.get_view(index).holds_host_page();
         let Some(field) = &mut self.get_view_mut(index).input.field_edit else {
             return false;
         };
@@ -4103,6 +4194,10 @@ impl Shell {
             }
             Key::Named(NamedKey::End) if is_multiline && !is_shortcut => {
                 return self.move_field_caret(index, 0, Some(i32::MAX));
+            }
+            // Enter in the filter of a catalog does not act, and in the field of the search app it saves the text
+            Key::Named(NamedKey::Enter) if holds_host_page => {
+                self.commit_search_draft();
             }
             Key::Named(NamedKey::Enter) => {
                 field.pending_flags |= FRAME_INPUT_TEXT_SUBMITTED;
@@ -4670,19 +4765,19 @@ impl Shell {
             return None;
         };
         (self.get_tab().views.iter())
-            .position(|view| view.serial() == *serial && view.get_guest().is_some())
+            .position(|view| view.serial() == *serial && view.publisher_key().is_some())
     }
 
     fn open_key_popover(&mut self, index: usize) {
         let view = self.get_view(index);
-        let Some(guest) = view.get_guest() else {
+        let Some(key) = view.publisher_key() else {
             return;
         };
         let serial = view.serial();
-        let genesis = *guest.genesis_key();
-        let remote = guest.remote().cloned();
-        let app_id = guest.read_header().app_id;
-        let same_key = self.pins.find_same_key(&genesis, remote.as_ref(), &app_id);
+        let genesis = key.genesis;
+        let remote = view.get_remote().cloned();
+        let app_id = view.get_guest().map(|guest| guest.read_header().app_id);
+        let same_key = (self.pins).find_same_key(&genesis, remote.as_ref(), app_id.as_ref());
         self.open_popover = Some(ShellPopover::Key {
             serial,
             same_key,
@@ -4693,7 +4788,7 @@ impl Shell {
 
     fn copy_open_key(&mut self) -> Option<String> {
         let index = self.find_key_popover_view()?;
-        let hex = format_hex(self.get_view(index).get_guest()?.genesis_key());
+        let hex = format_hex(&self.get_view(index).publisher_key()?.genesis);
         if let Some(ShellPopover::Key { is_copied, .. }) = &mut self.open_popover {
             *is_copied = true;
         }

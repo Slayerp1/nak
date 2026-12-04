@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use nakd::ServerLimits;
 
 use super::test_support::{LocalServer, connect_client, create_folder, wait_for_result};
-use super::{LoadPayload, LoadResult, NetClient, RemoteAddress, Transports};
+use super::{Fetched, LoadPayload, LoadResult, NetClient, RemoteAddress, Transports};
 use crate::measure::{measure, measure_timed_batch};
 use crate::sandbox::test_support::{NOP, TEST_KEY, sign_code};
 
@@ -130,8 +130,9 @@ fn load(
     let (received, payload) = wait_for_result(loads);
     assert_eq!(received, ticket);
     let fetched = match payload {
-        LoadPayload::Image(Ok(fetched)) => fetched,
-        LoadPayload::Image(Err(error)) => panic!("load {ticket} fails with {error}"),
+        LoadPayload::Load(Ok(Fetched::App(fetched))) => fetched,
+        LoadPayload::Load(Ok(Fetched::Catalog(_))) => panic!("load {ticket} returns a catalog"),
+        LoadPayload::Load(Err(error)) => panic!("load {ticket} fails with {error}"),
         LoadPayload::Symbol(_) => panic!("load {ticket} returns a symbol file"),
     };
     assert_eq!(fetched.body.len(), len);

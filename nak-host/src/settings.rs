@@ -133,6 +133,12 @@ pub enum SettingsAction {
     ResetToDefaults,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchDraft {
+    pub text: String,
+    pub refusal: Option<String>,
+}
+
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct SettingsState {
@@ -145,6 +151,7 @@ pub struct SettingsState {
     pub pin_store_error       : Option<String>,
     /// The zoom a drag on a zoom slider of the settings page shows until the release applies it.
     pub dragged_zoom          : Option<SettingsAction>,
+    pub search_draft          : Option<SearchDraft>,
     os_defaults               : Settings,
     seen_file                 : SeenFile,
     text                      : String,
@@ -230,9 +237,19 @@ impl SettingsState {
                 }
             }
             SettingsAction::ResetToDefaults => {
+                self.search_draft = None;
                 self.write_keys(&KNOWN_KEYS.map(|key| KeyChange { key, value: None }));
             }
         }
+    }
+
+    /// An empty text removes the key.
+    pub fn write_search_url(&mut self, text: &str) {
+        let value = (!text.is_empty()).then_some(text);
+        self.write_keys(&[KeyChange {
+            key: DEFAULT_SEARCH_URL_KEY,
+            value,
+        }]);
     }
 
     pub fn read_changed_file(&mut self) -> bool {
@@ -248,6 +265,8 @@ impl SettingsState {
             return false;
         }
         self.error = self.read_file().err();
+        // A draft that was refused gives way to the value the file holds now, and a draft that waits for its verdict stays
+        self.search_draft.take_if(|draft| draft.refusal.is_some());
         true
     }
 

@@ -64,7 +64,7 @@ pub fn wait_for_load(view: &mut View, loads: &Receiver<LoadResult>, pins: &mut P
         let Ok(result) = loads.recv() else {
             return;
         };
-        if let LoadPayload::Image(outcome) = result.payload
+        if let LoadPayload::Load(outcome) = result.payload
             && view.holds_load_ticket(result.ticket)
         {
             view.finish_load(outcome, pins);
@@ -157,7 +157,10 @@ pub(crate) fn solve_and_decode_pictures(
 ) -> LayoutSolveResult {
     let pointer = NO_POINTER.into();
     loop {
-        let solved = view.solve(page_rect, pointer, pointer, fonts, primitives);
+        let mut solved = view.solve(page_rect, pointer, pointer, fonts, primitives);
+        if view.move_catalog_rows() {
+            solved = view.solve(page_rect, pointer, pointer, fonts, primitives);
+        }
         view.place_images(images, staging, primitives);
         if !view.decode_requested_pictures() {
             return solved;

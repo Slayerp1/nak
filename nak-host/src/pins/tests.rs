@@ -460,7 +460,10 @@ fn the_same_key_names_the_other_hosts_with_their_ports_and_counts_the_other_apps
     let first = parse_remote(PUBLIC_ADDRESS);
     let second = parse_remote("nak://nak-labs.org/app");
     record(&mut store, &first, KEY_A, 1);
-    assert_eq!(store.find_same_key(&KEY_A, Some(&first), &APP_ID), None);
+    assert_eq!(
+        store.find_same_key(&KEY_A, Some(&first), Some(&APP_ID)),
+        None
+    );
     record(&mut store, &second, KEY_A, 1);
     let other_app = NakHeader {
         pubkey: KEY_A,
@@ -477,15 +480,22 @@ fn the_same_key_names_the_other_hosts_with_their_ports_and_counts_the_other_apps
         other_apps: 1,
     };
     assert_eq!(
-        store.find_same_key(&KEY_A, Some(&first), &APP_ID),
+        store.find_same_key(&KEY_A, Some(&first), Some(&APP_ID)),
         Some(expected)
+    );
+    let every_app = store.find_same_key(&KEY_A, Some(&first), None).unwrap();
+    assert_eq!(
+        every_app.other_apps, 2,
+        "a catalog counts every app of its key"
     );
     let named = parse_remote("nak://example.org:9000/app");
     let literal = parse_remote("nak://[2606:4700::1]:9000/app");
     record(&mut store, &named, KEY_B, 1);
     record(&mut store, &literal, KEY_B, 1);
     let find_first_host = |store: &mut PinStore, own: &RemoteAddress| {
-        let same_key = store.find_same_key(&KEY_B, Some(own), &APP_ID).unwrap();
+        let same_key = store
+            .find_same_key(&KEY_B, Some(own), Some(&APP_ID))
+            .unwrap();
         same_key.first_host.unwrap()
     };
     assert_eq!(find_first_host(&mut store, &named), "[2606:4700::1]:9000");
@@ -505,7 +515,7 @@ fn the_same_key_names_the_other_hosts_with_their_ports_and_counts_the_other_apps
         other_apps: 0,
     };
     assert_eq!(
-        local.find_same_key(&KEY_A, Some(&first), &APP_ID),
+        local.find_same_key(&KEY_A, Some(&first), Some(&APP_ID)),
         Some(expected)
     );
     let dir = TempDir::create("pins-same-key-damaged");
@@ -513,9 +523,47 @@ fn the_same_key_names_the_other_hosts_with_their_ports_and_counts_the_other_apps
     record(&mut saved, &first, KEY_A, 1);
     record(&mut saved, &second, KEY_A, 1);
     saved.wait_for_writes();
-    assert!(saved.find_same_key(&KEY_A, Some(&first), &APP_ID).is_some());
+    assert!(
+        saved
+            .find_same_key(&KEY_A, Some(&first), Some(&APP_ID))
+            .is_some()
+    );
     fs::write(dir.path.join(PINS_FILE_NAME), b"damaged").unwrap();
-    assert_eq!(saved.find_same_key(&KEY_A, Some(&first), &APP_ID), None);
+    assert_eq!(
+        saved.find_same_key(&KEY_A, Some(&first), Some(&APP_ID)),
+        None
+    );
+}
+
+// Catches a catalog that raises a floor, skips the check of the saved key, or saves the key of a local server
+#[test]
+fn a_catalog_pins_its_host_without_a_floor_and_checks_the_saved_key() {
+    let dir = TempDir::create("pins-record-host");
+    let mut store = open_store(&dir);
+    let remote = parse_remote("nak://example.org/");
+    assert_eq!(store.record_host(&remote, KEY_A), Ok(KeyStatus::FirstVisit));
+    store.wait_for_writes();
+    let mut reread = open_store(&dir);
+    assert_eq!(
+        reread.check_load(&remote).unwrap().map(|pin| pin.genesis),
+        Some(KEY_A)
+    );
+    assert!(reread.pins.floors.is_empty());
+    let app = parse_remote(PUBLIC_ADDRESS);
+    assert_eq!(record(&mut reread, &app, KEY_A, 1), KeyStatus::Pinned);
+    assert!(matches!(
+        reread.record_host(&remote, KEY_B),
+        Err(LoadError::PinMismatch {
+            source: KeySource::Server,
+            ..
+        })
+    ));
+    let local_dir = TempDir::create("pins-record-host-local");
+    let mut local = open_store(&local_dir);
+    let loopback = parse_remote("nak://127.0.0.1:9000/");
+    assert_eq!(local.record_host(&loopback, KEY_A), Ok(KeyStatus::Unsaved));
+    local.wait_for_writes();
+    assert!(!local_dir.path.join(PINS_FILE_NAME).exists());
 }
 
 // Catches a machine without a data folder that starts a thread or loses the pins of the run

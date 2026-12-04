@@ -3,19 +3,21 @@
 use std::env;
 
 use crate::layout::{ClipRect, FontMetrics, LayoutSolver, measure_text_width};
-use crate::net::{KeySource, LoadError, RemoteAddress};
+use crate::net::{CatalogApp, KeySource, LoadError, RemoteAddress};
 use crate::os::associations::Registration;
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
-use crate::pins::{HostPin, PinStoreError, format_pinned_date};
+use crate::pins::{HostPin, PinStoreError, PublisherKey, format_pinned_date};
 use crate::scale::{ZOOM_STEPS, find_nearest_zoom_step};
 use crate::scroll::WheelStep;
 use crate::settings::{CloseLastView, Settings, SettingsAction, SettingsState};
 use nak_abi::element::DISABLED_ID;
 use nak_abi::event::KeyEvent;
 use nak_abi::frame::WatchEntry;
+use nak_abi::route::decode_percent;
 use nak_abi::{RELEASE_DATE, encode_pubkey_hex, icon};
 use nak_ui::{
-    Ext, Style, Tone, Ui, Variant, icon_text, id, slider_step_from_key, slider_step_from_pointer,
+    Ext, Paint, Style, Tone, Ui, Variant, VirtualList, VirtualRows, icon_text, id,
+    slider_step_from_key, slider_step_from_pointer,
 };
 
 pub const ABOUT_SCHEME: &str = "about:";
@@ -103,6 +105,7 @@ const UI_ZOOM_SLIDER: u64 = id("settings_ui_zoom");
 const WHEEL_ZOOM_TOGGLE: u64 = id("settings_wheel_zoom");
 const TAB_DOTS_TOGGLE: u64 = id("settings_tab_dots");
 const TAB_DOTS_INFO: u64 = id("settings_tab_dots_info");
+const SEARCH_URL_INFO: u64 = id("settings_default_search_url_info");
 const REGISTER: u64 = id("settings_register");
 const UNREGISTER: u64 = id("settings_unregister");
 const OPEN_LATEST_CRASH_REPORT: u64 = id("settings_open_latest_crash_report");
@@ -115,6 +118,25 @@ const PIN_TRUST_NEW_KEY: u64 = id("pin_failure_trust_new_key");
 const PIN_OPEN_WITHOUT_LINK_KEY: u64 = id("pin_failure_open_without_link_key");
 const PIN_START_NEW_STORE: u64 = id("pin_failure_start_new_store");
 const ZOOM_LABELS: [u16; 4] = [50, 100, 150, 200];
+const SEARCH_URL_FIELD: u64 = id("settings_default_search_url");
+const SEARCH_URL_CAPACITY: u32 = 4608;
+const SEARCH_URL_NOTE: &str = "Opens what you type in the address bar when it is not an address";
+const SEARCH_URL_INFO_TEXT: &str = "An app on a nak:// server that finds other apps and pages. Its author gives the address to paste here.";
+const SEARCH_URL_PLACEHOLDER: &str = "nak://search.example/find";
+const CATALOG_FILTER: u64 = id("catalog.filter");
+const CATALOG_ROW_ID_NAME: &str = "catalog.row";
+const CATALOG_FILTER_CAPACITY: u32 = 256;
+const CATALOG_MAX_WIDTH: u16 = 880;
+const CATALOG_GAP: u16 = 20;
+const CATALOG_ROW_HEIGHT: u16 = 72;
+const CATALOG_ROW_PADDING_X: u16 = 16;
+const CATALOG_ROW_RADIUS: u16 = 8;
+const CATALOG_TEXT_GAP: u16 = 4;
+const CATALOG_FIRST_VIEW_H: u32 = 1440;
+const FILTER_PLACEHOLDER: &str = "Filter by title or description";
+const BYTES_PER_KB: u32 = 1024;
+const TENTHS_PER_KB: u32 = 10;
+const SIZE_DECIMAL_BELOW_KB: u32 = 10;
 const SETTING_ROW: Style<Ext> = Style::new()
     .row()
     .center_cross()
@@ -231,6 +253,175 @@ impl HostPage {
             Self::Licenses => build_licenses(ui),
             Self::Settings => build_settings(ui, settings),
         }
+    }
+}
+
+/// A build writes only the rows near the view.
+#[rustfmt::skip]
+pub struct CatalogPage {
+    pub remote : RemoteAddress,
+    pub key    : PublisherKey,
+    apps       : Vec<CatalogApp>,
+    filter     : String,
+    /// The indices of the apps the filter matches, found once per change of the filter.
+    matches    : Vec<u32>,
+    rows       : VirtualRows,
+}
+
+impl CatalogPage {
+    pub fn new(remote: RemoteAddress, apps: Vec<CatalogApp>, key: PublisherKey) -> Self {
+        let mut page = Self {
+            remote,
+            key,
+            matches: (0..apps.len() as u32).collect(),
+            apps,
+            filter: String::new(),
+            rows: VirtualRows::new(),
+        };
+        page.restart_rows();
+        page.seed_rows_at_fragment();
+        page
+    }
+
+    pub fn write_filter(&mut self, text: &str) {
+        self.filter.replace_range(.., text);
+        let needle = text.to_lowercase();
+        let found = (self.apps.iter().enumerate())
+            .filter(|(_, app)| app.search_key.contains(&needle))
+            .map(|(at, _)| at as u32);
+        self.matches = found.collect();
+        self.restart_rows();
+    }
+
+    pub fn move_rows(&mut self, entry: &WatchEntry) -> bool {
+        let written = self.rows.range();
+        self.rows.update(Some(entry), &self.list());
+        self.rows.range() != written
+    }
+
+    pub fn build(&self, ui: &mut Ui<&mut LayoutSolver>) {
+        let theme = ui.theme;
+        let page = Style::new()
+            .scroll_y()
+            .center_cross()
+            .pad_xy(PAGE_PADDING, SETTINGS_PADDING_Y)
+            .bg(theme.surface);
+        let column = Style::new()
+            .expand_w()
+            .gap(CATALOG_GAP)
+            .max_w(CATALOG_MAX_WIDTH);
+        ui.container(page, |ui| {
+            ui.container(column, |ui| {
+                ui.container(Style::new().gap(HEADER_GAP), |ui| {
+                    let title = Style::new().wrap().font_size(TITLE_FONT_PX);
+                    ui.text(title, self.remote.format_host_with_port().as_str());
+                    let count = self.apps.len();
+                    let noun = if count == 1 { "app" } else { "apps" };
+                    ui.text(Style::new(), format_args!("{count} {noun} on this server"));
+                });
+                let field = ui.style_text_field(CATALOG_FILTER);
+                ui.host_text_field(
+                    field,
+                    &self.filter,
+                    CATALOG_FILTER_CAPACITY,
+                    FILTER_PLACEHOLDER,
+                );
+                if self.apps.is_empty() {
+                    ui.text(Style::new().wrap(), "This server does not list any apps");
+                } else if self.matches.is_empty() {
+                    ui.text(
+                        Style::new().wrap(),
+                        format_args!("\"{}\" does not match any app", self.filter),
+                    );
+                } else {
+                    self.write_rows(ui);
+                }
+            });
+        });
+    }
+
+    fn write_rows(&self, ui: &mut Ui<&mut LayoutSolver>) {
+        let theme = ui.theme;
+        let row = ui.bake(
+            Style::new()
+                .row()
+                .center_cross()
+                .expand_w()
+                .expand_h()
+                .pad_xy(CATALOG_ROW_PADDING_X, 0)
+                .gap(SETTING_COLUMN_GAP)
+                .radius(CATALOG_ROW_RADIUS)
+                .bg(theme.card)
+                .border(theme.surface_hover, 1)
+                .hover(Paint::new().bg(theme.surface_hover))
+                .active(Paint::new().bg(theme.surface_active)),
+        );
+        // The gap under a card lies inside the row height, so every row of the list takes `CATALOG_ROW_HEIGHT`
+        let slot = Style::new()
+            .expand_w()
+            .h(CATALOG_ROW_HEIGHT)
+            .pad_bottom(ROW_GAP);
+        let texts = Style::new().expand_w().gap(CATALOG_TEXT_GAP);
+        let title = (Style::new().font_size(LABEL_FONT_PX).ellipsis()).text_color(theme.primary);
+        let chevron = Style::new()
+            .font_size(LABEL_FONT_PX)
+            .text_color(theme.text_muted);
+        let description = Style::new().expand_w().tooltip_when_cut();
+        let ends = self.remote.format_app_address_ends();
+        let mut target = String::new();
+        let list = Style::new()
+            .expand_w()
+            .virtual_list(self.rows.above_h, self.rows.below_h);
+        ui.container(list, |ui| {
+            for &at in &self.matches[self.rows.first as usize..self.rows.end as usize] {
+                let app = &self.apps[at as usize];
+                target.clear();
+                target.extend([ends.origin.as_str(), &app.slug, ends.key_query.as_str()]);
+                let linked = ui.style_link_to(id(&app.slug), row, &target);
+                ui.container(slot, |ui| {
+                    ui.container(linked, |ui| {
+                        ui.container(texts, |ui| {
+                            ui.text(title, app.title.as_str());
+                            ui.text(description, app.description.as_str());
+                        });
+                        ui.text(Style::new(), format_size(app.size).as_str());
+                        ui.text(chevron, icon_text(icon::CHEVRON_RIGHT));
+                    });
+                });
+            }
+        });
+    }
+
+    fn list(&self) -> VirtualList {
+        VirtualList {
+            total: self.matches.len() as u32,
+            row_h: u32::from(CATALOG_ROW_HEIGHT),
+            view_h: CATALOG_FIRST_VIEW_H,
+            row_id_name: CATALOG_ROW_ID_NAME,
+        }
+    }
+
+    fn restart_rows(&mut self) {
+        self.rows = VirtualRows::new();
+        self.rows.update(None, &self.list());
+    }
+
+    // The filter is empty at open, so the row of an app is its index
+    fn seed_rows_at_fragment(&mut self) {
+        let Some(fragment) = self.remote.fragment() else {
+            return;
+        };
+        let mut decoded = vec![0; fragment.len()];
+        let slug = decode_percent(fragment, &mut decoded).unwrap_or_default();
+        let Ok(row) = (self.apps).binary_search_by(|app| app.slug.as_bytes().cmp(slug)) else {
+            return;
+        };
+        let entry = WatchEntry {
+            scroll_y: (row as u32).saturating_mul(u32::from(CATALOG_ROW_HEIGHT)) as i32,
+            h: CATALOG_FIRST_VIEW_H,
+            ..WatchEntry::default()
+        };
+        self.rows.update(Some(&entry), &self.list());
     }
 }
 
@@ -412,6 +603,10 @@ pub fn find_zoom_slider_key(
     };
     let index = slider_step_from_key(find_zoom_step_index(zoom_pct), ZOOM_STEPS.len(), &event)?;
     build_zoom_action(id, ZOOM_STEPS[index])
+}
+
+pub fn is_search_url_field(id: u64) -> bool {
+    id == SEARCH_URL_FIELD
 }
 
 pub fn pick_key_colors(key: &[u8; 32]) -> [u32; 3] {
@@ -828,6 +1023,37 @@ fn write_guest_settings(
                 ],
             );
         });
+        write_separator(ui);
+        write_search_url_setting(ui, styles, settings);
+    });
+}
+
+fn write_search_url_setting(
+    ui: &mut Ui<&mut LayoutSolver>,
+    styles: SettingStyles,
+    settings: &SettingsState,
+) {
+    let saved = (settings.values.search_url.as_ref()).map(ToString::to_string);
+    let draft = settings.search_draft.as_ref();
+    let text = draft.map_or(saved.as_deref().unwrap_or_default(), |draft| {
+        draft.text.as_str()
+    });
+    let lines = Style::new().expand_w().gap(ZOOM_SLIDER_GAP);
+    ui.container(styles.row, |ui| {
+        ui.container(lines, |ui| {
+            let label = SettingLabel {
+                text: "Search engine",
+                info: Some((SEARCH_URL_INFO, SEARCH_URL_INFO_TEXT)),
+                dot_colors: None,
+            };
+            write_setting_text(ui, styles, label, &[SEARCH_URL_NOTE]);
+            let field = ui.style_text_field(SEARCH_URL_FIELD);
+            ui.host_text_field(field, text, SEARCH_URL_CAPACITY, SEARCH_URL_PLACEHOLDER);
+            if let Some(refusal) = draft.and_then(|draft| draft.refusal.as_deref()) {
+                let refusal_style = Style::new().wrap().text_color(ui.theme.danger);
+                ui.text(refusal_style, refusal);
+            }
+        });
     });
 }
 
@@ -888,7 +1114,9 @@ fn write_system_settings(
             }
         }
         write_separator(ui);
-        let has_keys = settings.has_known_keys();
+        let has_draft =
+            (settings.search_draft.as_ref()).is_some_and(|draft| !draft.text.trim().is_empty());
+        let has_keys = settings.has_known_keys() || has_draft;
         let reset_note = if has_keys {
             "Scroll, zoom, tabs and guest settings go back to the defaults"
         } else {
@@ -1112,6 +1340,16 @@ fn write_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, label: &str, is_enabled
     ui.text(style, label);
 }
 
+// The size rounds up, with one decimal under 10 KB, so a small app does not read as 0 KB
+fn format_size(size: u32) -> String {
+    let tenths = (size.saturating_mul(TENTHS_PER_KB)).div_ceil(BYTES_PER_KB);
+    if tenths < SIZE_DECIMAL_BELOW_KB * TENTHS_PER_KB {
+        format!("{}.{} KB", tenths / TENTHS_PER_KB, tenths % TENTHS_PER_KB)
+    } else {
+        format!("{} KB", tenths.div_ceil(TENTHS_PER_KB))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1138,6 +1376,16 @@ mod tests {
     const NARROW_PANE: i32 = 320;
     const WIDE_PANE: i32 = 1400;
     const PANE_HEIGHT: i32 = 4000;
+
+    impl CatalogPage {
+        pub(crate) fn matches(&self) -> &[u32] {
+            &self.matches
+        }
+
+        pub(crate) fn rows(&self) -> &VirtualRows {
+            &self.rows
+        }
+    }
 
     // Catches a licenses page that drops the license of a font the binary embeds, which the OFL asks for with every copy
     #[test]

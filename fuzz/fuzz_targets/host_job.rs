@@ -17,7 +17,6 @@ mod net {
     pub(crate) enum LoadError {
         Truncated,
         NotFound,
-        Catalog,
         Protocol(String),
     }
 }

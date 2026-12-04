@@ -7,12 +7,13 @@ use super::tab::{MAX_VIEWS, OpenError, Tab};
 use super::{AddressPreview, BAR_HEIGHT, BODY_PADDING, ShellPopover, is_bar_always_shown};
 use crate::glyphs::TextMetrics;
 use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
+use crate::net::RemoteAddress;
 use crate::pages::{pick_key_colors, write_key, write_key_dots};
-use crate::pins::{KeyStatus, SameKey};
+use crate::pins::{KeyStatus, PublisherKey, SameKey};
 use crate::scale::{
     to_device_font_size, to_device_px, to_device_size, to_logical_offset, to_logical_size,
 };
-use crate::view::{BarReveal, Guest, View};
+use crate::view::{BarReveal, View};
 use nak_abi::element::{DISABLED_ID, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK};
 use nak_abi::icon;
 use nak_ui::{
@@ -162,9 +163,9 @@ pub(super) fn write_window_bar(
             for (index, tab) in tabs.iter().enumerate() {
                 let width = strip.tab_width(index);
                 let is_active = index == active;
-                let dot_colors = (tab.get_active_view().get_guest())
+                let dot_colors = (tab.get_active_view().publisher_key())
                     .filter(|_| shows_tab_dots)
-                    .map(|guest| pick_key_colors(guest.genesis_key()));
+                    .map(|key| pick_key_colors(&key.genesis));
                 let title = format_tab_title(tab);
                 let tab_id = item_id(TAB_ID_NAME, tab.serial);
                 let anchor = ui.element_count();
@@ -541,7 +542,7 @@ fn format_tab_tip(tab: &Tab) -> String {
     let lines: Vec<String> = (tab.views.iter())
         .map(|view| {
             let title = view.get_title();
-            match view.get_guest().and_then(Guest::format_key_status) {
+            match view.publisher_key().and_then(PublisherKey::format_status) {
                 Some(status) => format!("{title} ({status})"),
                 None => title.into_owned(),
             }
@@ -716,15 +717,15 @@ fn write_view_bar(
         if view.has_pending_load() {
             ui.badge(LOADING_MARK, Tone::Neutral);
         }
-        if let Some(guest) = view.get_guest() {
+        if let Some(key) = view.publisher_key() {
             let target = (ui.style_button(item_id(KEY_ID_NAME, index as u32), Variant::Ghost))
                 .row()
                 .center_cross()
                 .gap(KEY_TARGET_GAP);
             ui.container(target, |ui| {
-                write_key_dots(ui, guest.genesis_key());
-                if let Some(status) = guest.format_key_status() {
-                    ui.badge(&status, guest.pick_key_tone());
+                write_key_dots(ui, &key.genesis);
+                if let Some(status) = key.format_status() {
+                    ui.badge(&status, key.pick_tone());
                 }
             });
             if let Some(ShellPopover::Key {
@@ -733,7 +734,8 @@ fn write_view_bar(
                 ..
             }) = popover
             {
-                write_key_popover(ui, guest, same_key.as_ref(), *is_copied);
+                let remote = view.get_remote();
+                write_key_popover(ui, key, remote, same_key.as_ref(), *is_copied);
             }
         }
         if let Some(zoom_pct) = view.zoom_pct() {
@@ -755,7 +757,8 @@ fn write_view_bar(
 
 fn write_key_popover(
     ui: &mut Ui<&mut LayoutSolver>,
-    guest: &Guest,
+    key: &PublisherKey,
+    remote: Option<&RemoteAddress>,
     same_key: Option<&SameKey>,
     is_copied: bool,
 ) {
@@ -763,8 +766,8 @@ fn write_key_popover(
     ui.popover(KEY_PANEL, |ui| {
         let column = Style::new().max_w(KEY_PANEL_MAX_WIDTH).gap(KEY_PANEL_GAP);
         ui.container(column, |ui| {
-            write_key(ui, "Publisher key", guest.genesis_key());
-            ui.text(text, format_key_sentence(guest).as_str());
+            write_key(ui, "Publisher key", &key.genesis);
+            ui.text(text, format_key_sentence(key, remote).as_str());
             for line in same_key
                 .map(format_same_key)
                 .into_iter()
@@ -783,11 +786,11 @@ fn write_key_popover(
     });
 }
 
-fn format_key_sentence(guest: &Guest) -> String {
-    let host = (guest.remote())
+fn format_key_sentence(key: &PublisherKey, remote: Option<&RemoteAddress>) -> String {
+    let host = remote
         .map(|remote| remote.format_host_with_port())
         .unwrap_or_default();
-    match guest.key_status() {
+    match key.status {
         KeyStatus::Pinned => format!("{host} matched the key saved on an earlier visit."),
         KeyStatus::FirstVisit => format!(
             "This is the first visit to {host}. The key is saved and later visits must match it."

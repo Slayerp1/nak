@@ -23,7 +23,7 @@ use nak_abi::frame::{
 };
 use nak_abi::nak_file::{
     MIN_FRAME_ARENA_SIZE, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
-    SectionLayout,
+    SectionLayout, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE,
 };
 
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
@@ -132,6 +132,10 @@ pub(crate) fn test_header(code_size: u32, rodata_size: u32, data_size: u32) -> N
 /// as the owner of a hostile key would. The payload is the code, `.rodata` and `.data` the header names, cut at the end
 /// of a shorter image, and the bytes after it are the trailing TLV.
 pub(crate) fn resign(image: &mut [u8]) {
+    resign_with(image, &TEST_KEY);
+}
+
+pub(crate) fn resign_with(image: &mut [u8], key: &[u8; 32]) {
     let header: NakHeader = bytemuck::pod_read_unaligned(&image[..HEADER_BYTES]);
     let sections = header.code_size as u64 + header.rodata_size as u64 + header.data_size as u64;
     let rest = &image[HEADER_BYTES..];
@@ -143,8 +147,30 @@ pub(crate) fn resign(image: &mut [u8]) {
         trailing_tlv,
     ]
     .concat();
-    let signature = SigningKey::from_bytes(&TEST_KEY).sign(&message);
+    let signature = SigningKey::from_bytes(key).sign(&message);
     image[SIGNED_HEADER_SIZE..HEADER_BYTES].copy_from_slice(&signature.to_bytes());
+}
+
+/// An empty description leaves its record out.
+pub(crate) fn build_listed_image(
+    key: &[u8; 32],
+    app_id: u8,
+    title: &str,
+    description: &str,
+) -> Vec<u8> {
+    let payload = ret().to_le_bytes();
+    let mut header = test_header(payload.len() as u32, 0, 0);
+    header.pubkey = SigningKey::from_bytes(key).verifying_key().to_bytes();
+    header.app_id = [app_id; 16];
+    let mut image = [bytemuck::bytes_of(&header), &payload[..]].concat();
+    let records = [(TLV_TAG_TITLE, title), (TLV_TAG_DESCRIPTION, description)];
+    for (tag, value) in records.into_iter().filter(|(_, value)| !value.is_empty()) {
+        image.extend_from_slice(&tag.to_le_bytes());
+        image.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        image.extend_from_slice(value.as_bytes());
+    }
+    resign_with(&mut image, key);
+    image
 }
 
 /// The image `NAK_DOOM_IMAGE` names, or `None` with a line on stdout when the variable is not set. A path that cannot be

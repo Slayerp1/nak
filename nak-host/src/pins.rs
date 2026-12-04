@@ -2,6 +2,7 @@
 //! The file is read by length, magic, reader version, checksum and records in turn, and only a missing file reads as empty.
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fs::File;
@@ -22,6 +23,7 @@ use crate::net::{
 };
 use nak_abi::delegation::validate_dns_name;
 use nak_abi::nak_file::NakHeader;
+use nak_ui::Tone;
 
 pub(crate) const PINS_FILE_NAME: &str = "known_origins.bin";
 const DAMAGED_PREFIX: &str = "known_origins.damaged-";
@@ -39,6 +41,8 @@ const HOST_PIN_FIELDS_LEN: usize = 32 + 2 + 8 + 1;
 const APP_FLOOR_FIELDS_LEN: usize = 32 + 16 + 4;
 const SECS_PER_DAY: u64 = 86_400;
 const WRITER_THREAD_NAME: &str = "nak-pins";
+const VERIFIED_STATUS: &str = "Verified";
+const PINNED_STATUS: &str = "Pinned";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct HostPin {
@@ -58,6 +62,39 @@ pub enum KeyStatus {
 impl KeyStatus {
     pub fn is_checked(self) -> bool {
         matches!(self, Self::Pinned | Self::Verified)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PublisherKey {
+    pub genesis: [u8; 32],
+    pub status: KeyStatus,
+}
+
+impl PublisherKey {
+    pub fn pick_tone(&self) -> Tone {
+        if self.status.is_checked() {
+            Tone::Success
+        } else {
+            Tone::Neutral
+        }
+    }
+
+    pub fn format_status(&self) -> Option<Cow<'static, str>> {
+        match self.status {
+            KeyStatus::File => None,
+            KeyStatus::Verified => Some(Cow::Borrowed(VERIFIED_STATUS)),
+            KeyStatus::Pinned => Some(Cow::Borrowed(PINNED_STATUS)),
+            KeyStatus::Unsaved | KeyStatus::FirstVisit => {
+                let genesis = &self.genesis;
+                Some(Cow::Owned(format!(
+                    "Key {:02x}{:02x}..{:02x}",
+                    genesis[0],
+                    genesis[1],
+                    genesis[genesis.len() - 1]
+                )))
+            }
+        }
     }
 }
 
@@ -132,64 +169,18 @@ impl PinStore {
         remote: &RemoteAddress,
         image: &[u8],
     ) -> Result<KeyStatus, LoadError> {
-        let has_link_key = remote.key().is_some();
-        if !remote.has_public_host() {
-            return Ok(if has_link_key {
-                KeyStatus::Verified
-            } else {
-                KeyStatus::Unsaved
-            });
-        }
-        self.refresh();
-        self.check_ready()?;
         let header: NakHeader = bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()]);
-        let genesis = read_genesis_key(&header);
-        let saved = self.find_host_pin(remote);
-        if let Some(saved) = saved
-            && saved.genesis != genesis
-        {
-            let source = if has_link_key {
-                KeySource::Link
-            } else {
-                KeySource::Server
-            };
-            return Err(LoadError::PinMismatch {
-                saved,
-                shown: genesis,
-                source,
-            });
-        }
-        let app = AppKey {
-            genesis,
-            app_id: header.app_id,
-        };
-        if let Some(floor) = self.pins.floors.get(&app)
-            && header.app_version < floor.value
-        {
-            return Err(LoadError::Rollback {
-                floor: floor.value,
-                version: header.app_version,
-            });
-        }
-        let pin = HostPin {
-            genesis,
-            pinned_at: (self.read_unix_secs)(),
-        };
-        self.make_changes(vec![
-            PinChange::PinHost {
-                key: HostKey::from_remote(remote),
-                pin,
-            },
-            PinChange::RaiseFloor {
-                key: app,
-                version: header.app_version,
-            },
-        ]);
-        Ok(match (has_link_key, saved) {
-            (true, _) => KeyStatus::Verified,
-            (false, Some(_)) => KeyStatus::Pinned,
-            (false, None) => KeyStatus::FirstVisit,
-        })
+        self.record_pins(remote, read_genesis_key(&header), Some(&header))
+    }
+
+    /// Pins the host of `remote` to `genesis`, the key of its connection, as `record_load` does for a page without an app,
+    /// and leaves every floor as it is.
+    pub fn record_host(
+        &mut self,
+        remote: &RemoteAddress,
+        genesis: [u8; 32],
+    ) -> Result<KeyStatus, LoadError> {
+        self.record_pins(remote, genesis, None)
     }
 
     /// The status of the key of a guest at `remote` that `record_load` already checked, read without a change to the
@@ -267,7 +258,7 @@ impl PinStore {
         &mut self,
         genesis: &[u8; 32],
         own_host: Option<&RemoteAddress>,
-        own_app: &[u8; 16],
+        own_app: Option<&[u8; 16]>,
     ) -> Option<SameKey> {
         self.refresh();
         self.check_ready().ok()?;
@@ -284,7 +275,7 @@ impl PinStore {
             .map(|key| format_host_with_port(&key.host, key.port));
         let more_hosts = hosts.count();
         let other_apps = (self.pins.floors.keys())
-            .filter(|key| key.genesis == *genesis && key.app_id != *own_app)
+            .filter(|key| key.genesis == *genesis && Some(&key.app_id) != own_app)
             .count();
         let same_key = SameKey {
             first_host,
@@ -347,6 +338,72 @@ impl PinStore {
     fn find_host_pin(&self, remote: &RemoteAddress) -> Option<HostPin> {
         let key = HostKey::from_remote(remote);
         self.pins.hosts.get(&key).map(|saved| saved.value)
+    }
+
+    // A rollback is found before any change, so it does not pin the host
+    fn record_pins(
+        &mut self,
+        remote: &RemoteAddress,
+        genesis: [u8; 32],
+        app: Option<&NakHeader>,
+    ) -> Result<KeyStatus, LoadError> {
+        let has_link_key = remote.key().is_some();
+        if !remote.has_public_host() {
+            return Ok(if has_link_key {
+                KeyStatus::Verified
+            } else {
+                KeyStatus::Unsaved
+            });
+        }
+        self.refresh();
+        self.check_ready()?;
+        let saved = self.find_host_pin(remote);
+        if let Some(saved) = saved
+            && saved.genesis != genesis
+        {
+            let source = if has_link_key {
+                KeySource::Link
+            } else {
+                KeySource::Server
+            };
+            return Err(LoadError::PinMismatch {
+                saved,
+                shown: genesis,
+                source,
+            });
+        }
+        let pin = HostPin {
+            genesis,
+            pinned_at: (self.read_unix_secs)(),
+        };
+        let mut changes = vec![PinChange::PinHost {
+            key: HostKey::from_remote(remote),
+            pin,
+        }];
+        if let Some(header) = app {
+            let key = AppKey {
+                genesis,
+                app_id: header.app_id,
+            };
+            if let Some(floor) = self.pins.floors.get(&key)
+                && header.app_version < floor.value
+            {
+                return Err(LoadError::Rollback {
+                    floor: floor.value,
+                    version: header.app_version,
+                });
+            }
+            changes.push(PinChange::RaiseFloor {
+                key,
+                version: header.app_version,
+            });
+        }
+        self.make_changes(changes);
+        Ok(match (has_link_key, saved) {
+            (true, _) => KeyStatus::Verified,
+            (false, Some(_)) => KeyStatus::Pinned,
+            (false, None) => KeyStatus::FirstVisit,
+        })
     }
 
     fn make_changes(&mut self, changes: Vec<PinChange>) {
@@ -440,6 +497,11 @@ pub fn format_pinned_date(pinned_at: u64, now_secs: u64) -> Option<String> {
 /// The key that the identity of a publisher starts from. It is the key of the header until a publisher rotates its key.
 pub(crate) fn read_genesis_key(header: &NakHeader) -> [u8; 32] {
     header.pubkey
+}
+
+/// Whether the app of `header` has the identity of `connection`, the publisher key the connection to its server proved.
+pub(crate) fn has_connection_identity(header: &NakHeader, connection: &[u8; 32]) -> bool {
+    read_genesis_key(header) == *connection
 }
 
 #[rustfmt::skip]

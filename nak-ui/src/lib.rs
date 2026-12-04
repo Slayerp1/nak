@@ -673,6 +673,33 @@ impl<S: ElementSink> Ui<S> {
         self.text(style, text);
     }
 
+    /// Host-only text input of a page that owns its text, which shows `placeholder` while `text` is empty and the field
+    /// does not have the focus. The Host records it as a field of the frame that holds at most `capacity` bytes, so the
+    /// focus, the keys, the selection, the clipboard and undo act on it as on a field of a guest. A field with the id 0 or
+    /// `DISABLED_ID` is not recorded.
+    pub fn host_text_field(
+        &mut self,
+        style: impl IntoStyle,
+        text: &str,
+        capacity: u32,
+        placeholder: &str,
+    ) where
+        S: HostSink,
+    {
+        let mut style = style.into_style(self).text_input_leaf();
+        style.element.text_color =
+            self.pick_text_color(style.has_text_color(), style.element.text_color);
+        if !self.sink.write_text(&mut style.element, text) {
+            self.overflow = true;
+            return;
+        }
+        let index = self.count;
+        self.write_field_box(style, text.is_empty(), placeholder);
+        if self.count > index {
+            self.sink.record_text_input(index, capacity);
+        }
+    }
+
     /// Writes a container like `container` whose lengths, offset and paint are device pixels the Host took from a box it
     /// solved, which the Host draws as written at every scale. The elements `children` writes are logical pixels.
     pub fn device_px_container(&mut self, style: impl IntoStyle, children: impl FnOnce(&mut Self))
@@ -1835,7 +1862,11 @@ impl<S: ElementSink> Ui<S> {
         self.apply_text_splice(style.element.id, buffer);
         style.element.text_offset = buffer.address();
         style.element.text_len = buffer.capacity();
-        let shows_placeholder = buffer.is_empty() && style.element.id != self.focused_id;
+        self.write_field_box(style, buffer.is_empty(), placeholder);
+    }
+
+    fn write_field_box(&mut self, style: Style, is_empty: bool, placeholder: &str) {
+        let shows_placeholder = is_empty && style.element.id != self.focused_id;
         let mut hint = Style::new()
             .overlay()
             .font_size(TEXT_FIELD_FONT_SIZE)
@@ -2021,6 +2052,10 @@ pub trait TextInputBuffer {
 pub trait HostSink: ElementSink {
     /// Takes the element `index`, written last, as a box whose lengths, offset and paint are device pixels.
     fn mark_device_px_element(&mut self, index: u32);
+
+    /// Takes the element `index`, written with its children, as a text input of the frame that holds at most `capacity`
+    /// bytes.
+    fn record_text_input(&mut self, index: u32, capacity: u32);
 }
 
 /// Text input accepted by `Ui::text`: any `&T` where `T: AsRef<str>` (such as `&str` or `&TextBuffer`), `char`,

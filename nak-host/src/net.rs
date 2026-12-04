@@ -21,12 +21,20 @@ use nak_abi::wire::{
     TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_NOT_FOUND,
     TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
 };
-use net_loop::{Command, NetLoop};
+#[cfg(test)]
+use nak_transport::Clock;
+use net_loop::Command;
+#[cfg(not(test))]
+use net_loop::NetLoop;
 
 pub use address::{
     Host, RemoteAddress, format_host_with_port, is_nak_address, is_public_server_name,
     parse_authority,
 };
+#[cfg(test)]
+pub(crate) use connection::MemorySocket;
+#[cfg(test)]
+pub(crate) use net_loop::NetLoop;
 pub(crate) use utf8::{MAX_UTF8_LEN, find_whole_len};
 
 mod address;
@@ -440,6 +448,33 @@ impl NetClient {
             transports,
             worker: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// A client whose commands wait in the channel of the returned loop until a test runs its turns, without a thread
+    /// or a socket.
+    #[cfg(test)]
+    pub(crate) fn with_simulated_loop(
+        results: Sender<LoadResult>,
+        clock: Arc<dyn Clock>,
+        draw_wait: fn(Duration) -> Duration,
+        transports: Transports,
+    ) -> (Self, NetLoop) {
+        let (commands, received) = mpsc::channel();
+        let net_loop =
+            NetLoop::new_simulated(received, results.clone(), clock, draw_wait, transports)
+                .expect("a poll opens for the waker");
+        let worker = Worker {
+            commands,
+            waker: net_loop.clone_waker(),
+            thread: None,
+        };
+        let client = Self {
+            results,
+            wake: WakeProxy::default(),
+            transports,
+            worker: Arc::new(OnceLock::from(Some(worker))),
+        };
+        (client, net_loop)
     }
 
     #[cfg(test)]

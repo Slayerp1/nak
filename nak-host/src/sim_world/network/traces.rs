@@ -1,0 +1,240 @@
+use std::time::Duration;
+
+use bytes::Bytes;
+
+use super::{Answer, SimNet};
+use crate::net::{CallRequest, LoadPayload, LoadResult};
+use nak_abi::queue::CQE_MORE;
+use nak_abi::wire::{TRANSPORT_ERR_BUSY, WIRE_OP_QUERY, WIRE_OP_STREAM};
+use nak_transport::{FALLBACK_DELAY, Transport};
+
+const ANTI_STARVATION: &str = "anti-starvation: a Load waits behind guest calls";
+pub(super) const AT_MOST_ONCE: &str = "at-most-once: a handler ran twice";
+const BUSY_CONNECTION_PROBE: &str =
+    "busy-connection probe: a busy connection was retired by the idle probe";
+const EXPIRY_DRAIN: &str = "expiry drain: an expired connection was held by a slow call";
+pub(super) const EARLY_DATA_CLEANUP: &str =
+    "0-RTT reject cleanup: a rejected 0-RTT left bytes or demands behind";
+pub(super) const SLUG: &str = "app";
+const LOAD_WAIT: Duration = Duration::from_secs(30);
+const SLOW_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const STREAM_RECV_LEN: u32 = 64 * 1024;
+const CALL_RECV_LEN: u32 = 4096;
+const MUX_SLOTS: u64 = 128;
+const BUSY_STORM_CALLS: u64 = 16;
+const BUSY_STORM_WAIT: Duration = Duration::from_secs(10);
+const STREAM_RETRY_WAIT: Duration = Duration::from_secs(5);
+/// The gap of the ACKs of a lost server, as long as the shortest wait of the probe of a reused connection.
+const ACK_GAP: Duration = FALLBACK_DELAY;
+const EXPIRY_DRAIN_WAIT: Duration = Duration::from_secs(5);
+const EARLY_HANDSHAKE_HOLD: Duration = Duration::from_millis(10);
+/// One query more than the 512 KiB window of a QUIC connection of `nakd` takes, each within the 16 KiB of 0-RTT.
+const EARLY_QUERIES: u64 = 33;
+const EARLY_BODY_LEN: usize = 16_000;
+/// The size of the first datagram of a QUIC client. A client with early data sends more before its handshake ends.
+const MIN_DATAGRAM_LEN: u64 = 1200;
+const IMAGE: &[u8] = b"image";
+const TABLE: &[u8] = b"table";
+
+// Catches a Load that waits behind 128 unanswered guest calls of one origin and ends at its own timeout (W1)
+#[test]
+#[should_panic(expected = "anti-starvation: a Load waits behind guest calls")]
+fn a_load_finishes_within_its_deadline_while_128_guest_calls_wait_on_the_connection() {
+    let mut sim = SimNet::new(1, Transport::Quic);
+    sim.server().answer_unscripted(Answer::Hold);
+    for ticket in 1..=MUX_SLOTS {
+        let path = format!("/held/{ticket}");
+        let request = build_call(&sim, WIRE_OP_QUERY, &path, SLOW_CALL_TIMEOUT);
+        sim.client().call(sim.remote(), None, request, ticket);
+    }
+    sim.settle();
+    assert!(sim.take_results().is_empty());
+    sim.server().script("/", [Answer::ok(IMAGE)]);
+    let ticket = MUX_SLOTS + 1;
+    sim.client().load(sim.remote(), None, ticket);
+    sim.advance(LOAD_WAIT);
+    let results = sim.take_results();
+    let has_loaded = has_loaded(&results, ticket);
+    check_oracle(&mut sim, has_loaded, ANTI_STARVATION);
+}
+
+// Catches the `Busy` bucket of an origin, spent by the calls of a second View, which refuses the retry of a Load and of a
+// symbol fetch (C5)
+#[test]
+#[should_panic(expected = "anti-starvation: a Load waits behind guest calls")]
+fn a_load_and_a_symbol_fetch_retry_a_busy_reset_after_another_view_spent_the_busy_bucket() {
+    let mut sim = SimNet::new(5, Transport::Tcp);
+    let busy = Answer::Gateway {
+        code: TRANSPORT_ERR_BUSY,
+        body_len_hint: 0,
+    };
+    sim.server().answer_unscripted(busy);
+    for ticket in 1..=BUSY_STORM_CALLS {
+        let mut request = build_call(
+            &sim,
+            WIRE_OP_QUERY,
+            &format!("/storm/{ticket}"),
+            CALL_TIMEOUT,
+        );
+        request.instance = 2;
+        sim.client().call(sim.remote(), None, request, ticket);
+    }
+    sim.advance(BUSY_STORM_WAIT);
+    let storm = sim.take_results();
+    assert_eq!(storm.len(), BUSY_STORM_CALLS as usize);
+    let reset_then_ok =
+        |answer: &[u8]| [Answer::BusyReset { after_head: false }, Answer::ok(answer)];
+    sim.server().script("/", reset_then_ok(IMAGE));
+    sim.server()
+        .script(&format!("symbols/{SLUG}"), reset_then_ok(TABLE));
+    let (load, symbols) = (BUSY_STORM_CALLS + 1, BUSY_STORM_CALLS + 2);
+    sim.client().load(sim.remote(), None, load);
+    sim.client()
+        .fetch_symbols(sim.remote(), None, SLUG, symbols);
+    sim.advance(LOAD_WAIT);
+    let results = sim.take_results();
+    let has_table = (results.iter()).any(|result| {
+        result.ticket == symbols && matches!(result.payload, LoadPayload::Symbol(Some(_)))
+    });
+    let has_loaded = has_loaded(&results, load);
+    check_oracle(&mut sim, has_loaded && has_table, ANTI_STARVATION);
+}
+
+// Catches a stream open that the client sends again after a `Busy` reset ahead of its head, which runs its handler twice
+// (W3)
+#[test]
+#[should_panic(expected = "at-most-once: a handler ran twice")]
+fn a_busy_reset_ahead_of_the_head_of_a_stream_runs_its_handler_once() {
+    let mut sim = SimNet::new(3, Transport::Tcp);
+    let open = Answer::Open {
+        body: b"tick".to_vec(),
+        split: 1,
+    };
+    sim.server()
+        .script("/feed", [Answer::BusyReset { after_head: false }, open]);
+    let request = build_call(&sim, WIRE_OP_STREAM, "/feed", CALL_TIMEOUT);
+    sim.client().call(sim.remote(), None, request, 1);
+    sim.advance(STREAM_RETRY_WAIT);
+    check_handler_ran_at_most_once(&mut sim, "/feed");
+}
+
+// Catches the probe of a lost server that a call arms on a QUIC connection busy with a stream, so a gap of 300 ms in the
+// ACKs retires the connection and ends the stream (W2)
+#[test]
+#[should_panic(expected = "busy-connection probe: a busy connection was retired by the idle probe")]
+fn an_ack_gap_of_300_ms_leaves_the_quic_connection_of_an_open_stream_and_a_call_live() {
+    let mut sim = SimNet::new(2, Transport::Quic);
+    let open = Answer::Open {
+        body: Vec::new(),
+        split: 1,
+    };
+    sim.server().script("/feed", [open]);
+    let stream = build_call(&sim, WIRE_OP_STREAM, "/feed", CALL_TIMEOUT);
+    sim.client().call(sim.remote(), None, stream, 1);
+    sim.settle();
+    let head = sim.take_results();
+    assert!(head.iter().any(|result| is_stream_chunk(result, 1)));
+    sim.server().hold_datagrams(ACK_GAP);
+    let query = build_call(&sim, WIRE_OP_QUERY, "/query", CALL_TIMEOUT);
+    sim.client().call(sim.remote(), None, query, 2);
+    sim.advance(ACK_GAP);
+    let is_live = sim.server().count_closed_connections() == 0;
+    check_oracle(&mut sim, is_live, BUSY_CONNECTION_PROBE);
+}
+
+// Catches an expired delegation whose connection a slow query keeps, so every new Load waits for that query (C1)
+#[test]
+#[should_panic(expected = "expiry drain: an expired connection was held by a slow call")]
+fn a_load_after_the_delegation_ends_waits_at_most_5_s_behind_a_slow_query() {
+    let mut sim = SimNet::new(4, Transport::Tcp);
+    sim.server().script("/slow", [Answer::Hold]);
+    let slow = build_call(&sim, WIRE_OP_QUERY, "/slow", SLOW_CALL_TIMEOUT);
+    sim.client().call(sim.remote(), None, slow, 1);
+    sim.settle();
+    assert_eq!(sim.server().count_held("/slow"), 1);
+    sim.expire_delegation();
+    sim.server().script("/", [Answer::ok(IMAGE)]);
+    sim.client().load(sim.remote(), None, 2);
+    sim.advance(EXPIRY_DRAIN_WAIT + Duration::from_millis(1));
+    let results = sim.take_results();
+    let has_loaded = has_loaded(&results, 2);
+    check_oracle(&mut sim, has_loaded, EXPIRY_DRAIN);
+}
+
+// Catches a 0-RTT reject that forgets the early jobs and keeps the request bytes their blocked stream had left, under a
+// stream id that a later stream of the connection opens again (C9)
+#[test]
+#[should_panic(expected = "0-RTT reject cleanup: a rejected 0-RTT left bytes or demands behind")]
+fn a_rejected_0rtt_leaves_no_request_bytes_or_read_allowance_of_its_early_streams() {
+    let mut sim = SimNet::new(9, Transport::Quic);
+    sim.client().load(sim.remote(), None, 1);
+    sim.settle();
+    assert!(has_loaded(&sim.take_results(), 1));
+    sim.server().kill_connections();
+    sim.settle();
+    sim.server().reject_next_early_data();
+    sim.server().hold_datagrams(EARLY_HANDSHAKE_HOLD);
+    let body = Bytes::from(vec![b'q'; EARLY_BODY_LEN]);
+    let tickets = 10..10 + EARLY_QUERIES;
+    let received = sim.server().count_received_bytes();
+    for ticket in tickets.clone() {
+        let path = format!("/early/{ticket}");
+        let mut request = build_call(&sim, WIRE_OP_QUERY, &path, CALL_TIMEOUT);
+        request.body = body.clone();
+        sim.client().call(sim.remote(), None, request, ticket);
+    }
+    sim.settle();
+    let early = sim.server().count_received_bytes() - received;
+    assert!(early > 2 * MIN_DATAGRAM_LEN, "the queries leave in 0-RTT");
+    sim.client().cancel(tickets.start);
+    sim.settle();
+    sim.advance(EARLY_HANDSHAKE_HOLD);
+    let is_clean = sim.count_stray_stream_entries() == 0;
+    check_oracle(&mut sim, is_clean, EARLY_DATA_CLEANUP);
+}
+
+/// A guest request of `wire_op` to `path` of the instance 1, with a deadline `timeout` from now.
+pub(super) fn build_call(sim: &SimNet, wire_op: u8, path: &str, timeout: Duration) -> CallRequest {
+    let recv_len = if wire_op == WIRE_OP_STREAM {
+        STREAM_RECV_LEN
+    } else {
+        CALL_RECV_LEN
+    };
+    CallRequest {
+        wire_op,
+        flags: 0,
+        instance: 1,
+        slug: SLUG.to_owned(),
+        path: Bytes::copy_from_slice(path.as_bytes()),
+        meta: Vec::new(),
+        body: Bytes::new(),
+        content_type: 0,
+        recv_len,
+        timeout,
+        deadline: sim.now() + timeout,
+    }
+}
+
+pub(super) fn check_handler_ran_at_most_once(sim: &mut SimNet, name: &str) {
+    let runs = sim.server().count_handler_runs(name);
+    check_oracle(sim, runs <= 1, AT_MOST_ONCE);
+}
+
+/// Panics with `message` when `holds` is false, after the trace of `sim` goes to the error output of the test.
+pub(super) fn check_oracle(sim: &mut SimNet, holds: bool, message: &str) {
+    if !holds {
+        eprintln!("{}", sim.take_trace().join("\n"));
+        panic!("{message}");
+    }
+}
+
+fn has_loaded(results: &[LoadResult], ticket: u64) -> bool {
+    (results.iter())
+        .any(|result| result.ticket == ticket && matches!(result.payload, LoadPayload::Load(Ok(_))))
+}
+
+fn is_stream_chunk(result: &LoadResult, ticket: u64) -> bool {
+    result.ticket == ticket
+        && matches!(&result.payload, LoadPayload::Call(call) if call.flags & CQE_MORE != 0)
+}

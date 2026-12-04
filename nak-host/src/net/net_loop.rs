@@ -13,11 +13,15 @@ use std::time::{Duration, Instant};
 use mio::net::{TcpStream, UdpSocket};
 use mio::{Events, Interest, Poll, Token, Waker};
 use quinn_proto::{ClientConfig, DatagramEvent, Endpoint, EndpointConfig, VarInt};
+#[cfg(test)]
+use quinn_proto::{Connection, ConnectionHandle, StreamId};
 use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
 
 use super::address::{Host, RemoteAddress, filter_resolved};
 use super::catalog::spawn_catalog_check;
+#[cfg(test)]
+use super::connection::MemorySocket;
 use super::connection::{
     AttemptError, Conn, HANDSHAKE_TIMEOUT, Link, QuicConn, Signal, StreamKey, TcpConn, UdpEndpoint,
 };
@@ -95,7 +99,7 @@ pub(super) enum Command {
 }
 
 #[rustfmt::skip]
-pub(super) struct NetLoop {
+pub(crate) struct NetLoop {
     poll             : Poll,
     waker            : Arc<Waker>,
     commands         : Receiver<Command>,
@@ -106,6 +110,8 @@ pub(super) struct NetLoop {
     transports       : Transports,
     udp              : [Option<UdpEndpoint>; 2],
     udp_paused_until : Option<Instant>,
+    /// Wall-clock time of the delegation checks, which a simulated network moves by hand.
+    clock            : Arc<dyn Clock>,
     configs          : ConfigCache,
     origins          : HashMap<OriginKey, Origin>,
     closing          : Vec<QuicConn>,
@@ -117,6 +123,9 @@ pub(super) struct NetLoop {
     draw_wait        : fn(Duration) -> Duration,
     /// Set once `Stop` arrives so the loop drains remaining orphaned `ACTION` streams and exits.
     is_stopping      : bool,
+    /// Set on a simulated network, whose races wait for the attempt a test hands in between turns.
+    #[cfg(test)]
+    is_simulated     : bool,
 }
 
 impl NetLoop {
@@ -129,6 +138,7 @@ impl NetLoop {
         let poll = Poll::new()?;
         let waker = Arc::new(Waker::new(poll.registry(), WAKER)?);
         let (lookup_sender, lookups) = mpsc::channel();
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         Ok(Self {
             poll,
             waker,
@@ -140,7 +150,8 @@ impl NetLoop {
             transports,
             udp: [None, None],
             udp_paused_until: None,
-            configs: ConfigCache::default(),
+            configs: ConfigCache::new(Arc::clone(&clock)),
+            clock,
             origins: HashMap::new(),
             closing: Vec::new(),
             next_token: FIRST_TCP,
@@ -154,6 +165,8 @@ impl NetLoop {
             ready_udp: VecDeque::new(),
             draw_wait: draw_random_wait,
             is_stopping: false,
+            #[cfg(test)]
+            is_simulated: false,
         })
     }
 
@@ -168,7 +181,7 @@ impl NetLoop {
             let timeout = if self.has_ready_reads() {
                 Some(Duration::ZERO)
             } else {
-                let now_secs = SystemClock.unix_secs().unwrap_or(u64::MAX);
+                let now_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
                 self.find_next_deadline(now, now_secs)
                     .map(|at| at.saturating_duration_since(now))
             };
@@ -388,7 +401,7 @@ impl NetLoop {
             let Some(sent) = job.sent else {
                 return;
             };
-            let now_secs = SystemClock.unix_secs().unwrap_or(u64::MAX);
+            let now_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
             let mut phase = mem::replace(&mut origin.phase, Phase::Resolving);
             if let Some(conn) =
                 (phase.find_conn_mut(sent.stream)).filter(|conn| !conn.is_expired(now_secs))
@@ -502,7 +515,7 @@ impl NetLoop {
         last_error: Option<LoadError>,
         now: Instant,
     ) -> Result<Box<Race>, LoadError> {
-        let now_secs = SystemClock.unix_secs().unwrap_or(u64::MAX);
+        let now_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
         let configs = self.configs.find_or_build(key, now_secs)?;
         let mut race = Box::new(Race {
             address,
@@ -516,6 +529,10 @@ impl NetLoop {
             last_error,
             tcp_config: configs.tcp,
         });
+        #[cfg(test)]
+        if self.is_simulated {
+            return Ok(race);
+        }
         if !self.transports.quic {
             let action = race.racer.on_quic_terminal_error();
             self.act_on(key, &mut race, action, now);
@@ -758,7 +775,7 @@ impl NetLoop {
     }
 
     fn step_origin(&mut self, key: &OriginKey, origin: &mut Origin, now: Instant) -> bool {
-        let now_secs = SystemClock.unix_secs().unwrap_or(u64::MAX);
+        let now_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
         origin.expire_jobs(now, &self.results, &self.wake);
         let phase = match mem::replace(&mut origin.phase, Phase::Resolving) {
             Phase::Resolving => Some(Phase::Resolving),
@@ -2109,13 +2126,21 @@ impl Race {
     }
 }
 
-#[derive(Default)]
 struct ConfigCache {
     entries: HashMap<OriginKey, CachedConfig>,
     uses: u64,
+    clock: Arc<dyn Clock>,
 }
 
 impl ConfigCache {
+    fn new(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            entries: HashMap::new(),
+            uses: 0,
+            clock,
+        }
+    }
+
     fn find_or_build(&mut self, key: &OriginKey, now_secs: u64) -> Result<Configs, LoadError> {
         // @SECURITY Evict configs once their last seen delegation expires so expired tickets cannot send 0-RTT data
         self.entries
@@ -2131,10 +2156,9 @@ impl ConfigCache {
             {
                 self.entries.remove(&oldest);
             }
-            let clock = Arc::new(SystemClock);
-            let quic = build_client_quic_config(key.expected, clock.clone())
+            let quic = build_client_quic_config(key.expected, Arc::clone(&self.clock))
                 .map_err(|error| LoadError::Tls(error.to_string()))?;
-            let tcp = build_client_tls_config(key.expected, clock)
+            let tcp = build_client_tls_config(key.expected, Arc::clone(&self.clock))
                 .map_err(|error| LoadError::Tls(error.to_string()))?;
             self.entries.insert(
                 key.clone(),
@@ -2192,6 +2216,154 @@ struct CachedConfig {
 struct Configs {
     quic: ClientConfig,
     tcp: Arc<rustls::ClientConfig>,
+}
+
+/// The seam of a simulated network, whose test hands in each connection attempt and moves time by hand.
+#[cfg(test)]
+impl NetLoop {
+    /// A loop that reads wall-clock time from `clock` and draws its `Busy` waits from `draw_wait`. Its races open
+    /// without a socket and wait for the attempt the test hands in.
+    pub(super) fn new_simulated(
+        commands: Receiver<Command>,
+        results: Sender<LoadResult>,
+        clock: Arc<dyn Clock>,
+        draw_wait: fn(Duration) -> Duration,
+        transports: Transports,
+    ) -> io::Result<Self> {
+        let mut net_loop = Self::new(commands, results, WakeProxy::default(), transports)?;
+        net_loop.configs = ConfigCache::new(Arc::clone(&clock));
+        net_loop.clock = clock;
+        net_loop.draw_wait = draw_wait;
+        net_loop.is_simulated = true;
+        Ok(net_loop)
+    }
+
+    /// Whether the origin of `remote` holds a race that waits for its first attempt.
+    pub(crate) fn needs_attempt(&self, remote: &RemoteAddress) -> bool {
+        let phase = self
+            .origins
+            .get(&build_origin_key(remote))
+            .map(|origin| &origin.phase);
+        matches!(
+            phase,
+            Some(Phase::Racing(race))
+                if race.quic.is_none()
+                    && race.tcp.is_none()
+                    && matches!(race.racer, ConnectRacer::QuicOnly { .. })
+        )
+    }
+
+    /// The QUIC client config the origin of `remote` keeps, whose tickets a later connection resumes with.
+    pub(crate) fn find_quic_config(&mut self, remote: &RemoteAddress) -> ClientConfig {
+        let now_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
+        let configs = self
+            .configs
+            .find_or_build(&build_origin_key(remote), now_secs);
+        configs.expect("a simulated origin builds its configs").quic
+    }
+
+    /// Hands the waiting race of the origin of `remote` its QUIC attempt.
+    pub(crate) fn attach_quic_attempt(
+        &mut self,
+        remote: &RemoteAddress,
+        handle: ConnectionHandle,
+        connection: Connection,
+        now: Instant,
+    ) {
+        let quic = QuicConn::new(0, handle, connection);
+        self.find_waiting_race(remote).quic = Some(Conn::new(Link::Quic(quic), now));
+    }
+
+    /// Hands the waiting race of the origin of `remote` a TCP attempt over `socket`, as after a QUIC attempt that failed.
+    pub(crate) fn attach_tcp_attempt(
+        &mut self,
+        remote: &RemoteAddress,
+        socket: MemorySocket,
+        now: Instant,
+    ) {
+        let token = Token(self.next_token);
+        self.next_token += 1;
+        let race = self.find_waiting_race(remote);
+        let name = ServerName::try_from(race.server_name.clone()).expect("an IP literal names it");
+        let tls = ClientConnection::new(Arc::clone(&race.tcp_config), name);
+        let link = TlsMux::new(tls.expect("the cached TLS config builds"), now);
+        let tcp = TcpConn::new_in_memory(token, socket, link, now);
+        race.tcp = Some(Conn::new(Link::Tcp(Box::new(tcp)), now));
+        race.racer = ConnectRacer::WaitingOn(Transport::Tcp);
+    }
+
+    /// Runs one turn that reads every TCP connection in memory, since a simulated network does not raise readiness events.
+    pub(crate) fn run_simulated_turn(&mut self, now: Instant) -> bool {
+        let tokens: Vec<Token> = (self.origins.values_mut())
+            .flat_map(|origin| origin.phase.conns_mut())
+            .filter_map(Conn::tcp_mut)
+            .map(|tcp| tcp.token)
+            .collect();
+        for token in tokens {
+            if !self.ready_reads.contains(&token) {
+                self.ready_reads.push_back(token);
+            }
+        }
+        self.run_turn(&Events::with_capacity(1), now, TURN_BUDGET)
+    }
+
+    /// The next time the loop has work, with its wall-clock time read on the clock of the simulation.
+    pub(crate) fn find_simulated_deadline(&mut self, now: Instant) -> Option<Instant> {
+        let now_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
+        self.find_next_deadline(now, now_secs)
+    }
+
+    /// The QUIC connections of the loop, racing, live and closing, which a server in memory trades datagrams with.
+    pub(crate) fn collect_quic_connections(&mut self) -> Vec<(ConnectionHandle, &mut Connection)> {
+        let Self {
+            origins, closing, ..
+        } = self;
+        (origins.values_mut())
+            .flat_map(|origin| origin.phase.conns_mut())
+            .filter_map(Conn::quic_mut)
+            .chain(closing.iter_mut())
+            .map(|quic| (quic.handle, &mut quic.connection))
+            .collect()
+    }
+
+    /// The unsent request bytes and read allowances that the QUIC connections of the origins keep for streams outside
+    /// every job of their origin.
+    pub(crate) fn count_stray_stream_entries(&mut self) -> usize {
+        let mut count = 0;
+        for origin in self.origins.values_mut() {
+            let Origin { jobs, phase, .. } = origin;
+            let is_held = |id: &StreamId| {
+                (jobs.iter()).any(|job| {
+                    job.sent
+                        .is_some_and(|sent| sent.stream == StreamKey::Quic(*id))
+                })
+            };
+            for quic in phase.conns_mut().filter_map(Conn::quic_mut) {
+                let kept = quic.collect_kept_streams();
+                count += kept.iter().filter(|id| !is_held(id)).count();
+            }
+        }
+        count
+    }
+
+    fn find_waiting_race(&mut self, remote: &RemoteAddress) -> &mut Race {
+        match self.origins.get_mut(&build_origin_key(remote)) {
+            Some(Origin {
+                phase: Phase::Racing(race),
+                ..
+            }) => race,
+            _ => panic!("the origin races and waits for an attempt"),
+        }
+    }
+}
+
+#[cfg(test)]
+fn build_origin_key(remote: &RemoteAddress) -> OriginKey {
+    OriginKey {
+        host: remote.host().clone(),
+        port: remote.port(),
+        expected: remote.key().copied(),
+    }
 }
 
 /// Total `Busy` retries scheduled across network threads in test builds.

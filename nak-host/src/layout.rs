@@ -66,7 +66,9 @@ use nak_abi::queue::MAX_SQES;
 use nak_abi::wire::{MAX_ROUTE_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
 use nak_ui::{ElementSink, ExtIndex, HostSink, SELECTION_COLOR, TextPart, Theme, Ui};
 use scroll::{CLOSES_ALL, OpenScroll};
-use sqe::capture_sqes;
+pub(crate) use sqe::capture_sqes;
+#[cfg(test)]
+pub(crate) use sqe::fuzz as sqe_fuzz;
 pub use sqe::{SqeEntry, SqeList};
 use sticky::StickyNode;
 pub use top_layer::{CutText, GroupStep, OpenLayer, PressDismissals, TipTrigger};

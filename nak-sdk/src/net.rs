@@ -157,5 +157,27 @@ unsafe fn write_sqe_list(ctx: *mut FrameContext) {
     }
 }
 
+#[cfg(any(test, feature = "host-sim"))]
+pub(crate) fn reset_statics() {
+    slots::reset_statics();
+    // @SAFETY A guest runs on one thread, and a test of the Host holds its own lock over the statics of the SDK
+    unsafe {
+        (&raw mut SQE_LEN).write(0);
+        (&raw mut START_FRAME).write(None);
+        (&raw mut FINISH_FRAME).write(None);
+        (&raw mut FRAME_US).write(0);
+    }
+}
+
+#[cfg(any(test, feature = "host-sim"))]
+pub(crate) fn copy_sqe_list(count: u16, out: &mut [Sqe]) -> usize {
+    let count = usize::from(count).min(MAX_SQES as usize).min(out.len());
+    // @SAFETY `count` stays inside `SQE_BUF` and `out`, and `write_sqe_list` left the list of the frame there
+    unsafe {
+        ptr::copy_nonoverlapping((&raw const SQE_BUF).cast::<Sqe>(), out.as_mut_ptr(), count)
+    };
+    count
+}
+
 #[cfg(test)]
 mod tests;

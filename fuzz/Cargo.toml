@@ -10,6 +10,7 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+bytemuck = "1"
 bytes = "1"
 libfuzzer-sys = "0.4"
 nak-abi = { path = "../nak-abi" }
@@ -111,6 +112,13 @@ bench = false
 [[bin]]
 name = "host_job"
 path = "fuzz_targets/host_job.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "host_sqe"
+path = "fuzz_targets/host_sqe.rs"
 test = false
 doc = false
 bench = false

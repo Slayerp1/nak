@@ -74,7 +74,7 @@ pub struct SqeEntry<'a> {
 /// Captures and validates the frame's `Sqe` submissions from `ctx` into `list`. Requires `sqe_offset == 0` when empty.
 // @PERF Keep the zero-SQE fast path to a single inline check while outlining table copy and validation
 #[inline]
-pub(super) fn capture_sqes(
+pub(crate) fn capture_sqes(
     arena: &GuestArena,
     ctx: &FrameContext,
     readable_tail: u32,
@@ -245,3 +245,6 @@ impl SqeList {
         self.bodies.push(body);
     }
 }
+
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzz;

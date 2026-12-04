@@ -709,7 +709,7 @@ impl Links for HeapLinks {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "host-sim"))]
 pub(super) fn reset_statics() {
     // @SAFETY the test holds the lock of the statics of the crate
     unsafe {

@@ -888,6 +888,7 @@ dependencies = [
  "mio",
  "nak-abi",
  "nak-pack",
+ "nak-sdk",
  "nak-transport",
  "nak-ui",
  "nakd",

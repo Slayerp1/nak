@@ -15,14 +15,15 @@ use nak_abi::queue::{
     OP_STREAM_OPEN, OP_STREAM_READ, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY,
 };
 use nak_abi::wire::{
-    CONTENT_JSON, CONTENT_UTF8, MAX_ROUTE_LEN, MAX_SQE_META_LEN, MAX_SQE_RECV_LEN,
-    MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_LEN, TRANSPORT_ERR_NOT_FOUND,
-    TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TOO_MANY_OPS,
+    CONTENT_JSON, CONTENT_UTF8, MAX_ROUTE_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME,
+    MAX_STREAM_CHUNK_LEN, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED,
+    TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TOO_MANY_OPS,
 };
 use nak_ui::ButtonState;
 
 use super::*;
-use crate::tests::{GUEST_MEMORY, lock_statics};
+use crate::host_sim::GUEST_MEMORY;
+use crate::tests::lock_statics;
 use crate::{HEAP_USED, Ui, find_address, locate, run_frame};
 
 const MEMORY_BYTES: u32 = 48 * MIB;
@@ -1931,7 +1932,6 @@ fn run(now_us: u64, cqes: &[Cqe], render: impl FnOnce(&mut Ui)) -> FrameOut {
     let sqes: Vec<Sqe> = (0..usize::from(ctx.sqe_count))
         .map(|at| unsafe { SQE_BUF[at] })
         .collect();
-    let readable_from = INPUT_AT - ctx.frame_bytes_used;
     let mut open = OPEN_RECVS.lock().unwrap_or_else(PoisonError::into_inner);
     for cqe in cqes {
         open.retain(|recv| recv.user_data != cqe.user_data);
@@ -1961,7 +1961,6 @@ fn run(now_us: u64, cqes: &[Cqe], render: impl FnOnce(&mut Ui)) -> FrameOut {
             OP_QUERY | OP_ACTION | OP_STREAM_OPEN | OP_STREAM_READ
         );
         if is_request || sqe.op == OP_CANCEL {
-            assert!(passes_pass_0(sqe, readable_from), "{sqe:?}");
             sent += u64::from(sqe.path_len) + u64::from(sqe.meta_len) + u64::from(sqe.send_len);
         }
     }
@@ -1973,58 +1972,6 @@ fn run(now_us: u64, cqes: &[Cqe], render: impl FnOnce(&mut Ui)) -> FrameOut {
         asks_hold: ctx.output_flags & FRAME_OUTPUT_HOLD != 0,
         redraw_at_us: ctx.redraw_at_us,
         wake_at_us: ctx.wake_at_us,
-    }
-}
-
-// A copy of the rules of `check_sqe` in `nak-host/src/layout/sqe.rs` for the ops a handle writes
-fn passes_pass_0(sqe: &Sqe, readable_from: u32) -> bool {
-    let ranges = [
-        (sqe.path_ptr, sqe.path_len),
-        (sqe.meta_ptr, sqe.meta_len),
-        (sqe.send_ptr, sqe.send_len),
-    ];
-    let is_readable = |(ptr, len): (u32, u32)| {
-        let in_arena = ptr >= readable_from && ptr + len <= INPUT_AT;
-        let is_borrowed = ptr >= BORROWED_AT && ptr + len <= MEMORY_BYTES;
-        len == 0 || in_arena || is_borrowed
-    };
-    let has_dangling_ptr = (ranges.iter().chain([&(sqe.recv_ptr, sqe.recv_len)]))
-        .any(|&(ptr, len)| len == 0 && ptr != 0);
-    let is_reserved_set = sqe.reserved0 != 0 || sqe.reserved1 != 0;
-    if has_dangling_ptr || is_reserved_set || (sqe.content_type != 0 && sqe.send_len == 0) {
-        return false;
-    }
-    let in_heap = sqe.recv_len == 0
-        || (sqe.recv_ptr >= HEAP_AT && sqe.recv_ptr + sqe.recv_len <= HEAP_AT + HEAP_BYTES);
-    if !ranges.into_iter().all(is_readable) || !in_heap {
-        return false;
-    }
-    let has_path = (1..=MAX_ROUTE_LEN as u32).contains(&sqe.path_len);
-    let has_recv = (1..=MAX_SQE_RECV_LEN).contains(&sqe.recv_len);
-    let fits_meta = sqe.meta_len as usize <= MAX_SQE_META_LEN;
-    let is_open = sqe.user_data != 0 && sqe.handle == 0;
-    let moves_no_bytes = [sqe.path_len, sqe.meta_len, sqe.send_len, sqe.recv_len] == [0; 4];
-    match sqe.op {
-        OP_QUERY => {
-            let flags = SQE_NO_0RTT | SQE_DROP_ERROR_BODY | SQE_QUIC_ONLY;
-            is_open && has_path && fits_meta && has_recv && sqe.flags & !flags == 0
-        }
-        OP_ACTION => {
-            let fits_recv = sqe.recv_len <= MAX_SQE_RECV_LEN;
-            is_open && has_path && fits_meta && fits_recv && sqe.flags & !SQE_QUIC_ONLY == 0
-        }
-        OP_STREAM_OPEN => {
-            is_open && has_path && fits_meta && has_recv && sqe.flags & !SQE_QUIC_ONLY == 0
-        }
-        OP_STREAM_READ => {
-            let reads_only = [sqe.path_len, sqe.meta_len, sqe.send_len] == [0; 3];
-            let names_stream = sqe.user_data != 0 && sqe.handle != 0;
-            names_stream && sqe.flags == 0 && sqe.timeout_ms == 0 && reads_only && has_recv
-        }
-        _ => {
-            let names_one = (sqe.handle != 0) != (sqe.user_data != 0);
-            names_one && sqe.flags == 0 && sqe.timeout_ms == 0 && moves_no_bytes
-        }
     }
 }
 

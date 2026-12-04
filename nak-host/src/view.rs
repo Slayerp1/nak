@@ -48,7 +48,7 @@ use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};
 use crate::text_edit::{TextEdit, TextUnit};
 use crate::tooltip::TipState;
 use crate::typed_address::TypedAddress;
-use guest_net::{CallOrigin, GuestNet, RequestError};
+use guest_net::RequestError;
 use history::{History, HistoryEntry, HistoryWrite, ViewAddress};
 use image_decodes::{DecodeRequest, ImageDecodes};
 use nak_abi::frame::{
@@ -68,6 +68,7 @@ use nak_ui::{ScrollAlign, TextSpliceInput, Tone, Ui};
 mod guest_net;
 pub mod history;
 
+pub(crate) use guest_net::{CallOrigin, GuestNet};
 pub use guest_net::{RequestLog, RequestRow};
 pub(crate) mod image_decodes;
 

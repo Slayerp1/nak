@@ -13,6 +13,9 @@ categories = ["gui", "no-std", "rendering"]
 nak-abi.workspace = true
 nak-ui.workspace = true
 
+[features]
+host-sim = []
+
 [dev-dependencies]
 bytemuck.workspace = true
 

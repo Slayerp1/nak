@@ -143,7 +143,7 @@ fn a_cached_config_lasts_until_the_end_of_its_delegation_and_the_least_used_of_6
         port,
         expected: None,
     };
-    let mut cache = ConfigCache::default();
+    let mut cache = ConfigCache::new(Arc::new(SystemClock));
     let first = cache.find_or_build(&key(1), NOW_SECS).unwrap();
     cache.record_not_after(&key(1), NOW_SECS + 10);
     let kept = cache.find_or_build(&key(1), NOW_SECS + 9).unwrap();
@@ -151,7 +151,7 @@ fn a_cached_config_lasts_until_the_end_of_its_delegation_and_the_least_used_of_6
     let fresh = cache.find_or_build(&key(1), NOW_SECS + 10).unwrap();
     assert!(!Arc::ptr_eq(&first.tcp, &fresh.tcp));
 
-    let mut cache = ConfigCache::default();
+    let mut cache = ConfigCache::new(Arc::new(SystemClock));
     let full = MAX_CACHED_ORIGINS as u16;
     for port in 0..full {
         cache.find_or_build(&key(port), NOW_SECS).unwrap();
@@ -563,7 +563,7 @@ fn a_config_that_meets_a_second_key_on_quic_is_dropped() {
         port: 1,
         expected: None,
     };
-    let mut cache = ConfigCache::default();
+    let mut cache = ConfigCache::new(Arc::new(SystemClock));
     cache.find_or_build(&key, NOW_SECS).unwrap();
     cache.record_identity(&key, [1; 32], Transport::Quic);
     assert_eq!(cache.entries[&key].last_identity, Some([1; 32]));

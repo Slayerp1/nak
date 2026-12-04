@@ -31,6 +31,8 @@ pub mod window;
 mod measure;
 #[cfg(test)]
 mod pipeline;
+#[cfg(test)]
+mod sim_world;
 
 use std::env;
 use std::ffi::{OsStr, OsString};

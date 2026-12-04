@@ -72,6 +72,10 @@ pub use nak_abi::nak_file::NakManifestSection;
 
 pub mod net;
 
+#[cfg(any(test, feature = "host-sim"))]
+#[doc(hidden)]
+pub mod host_sim;
+
 /// One mebibyte in bytes (`1024 * 1024`), for sizing regions in `nak_main!` such as `frame_arena_size = 4 * MB`.
 pub const MB: u32 = 1024 * 1024;
 const ELEMENT_BYTES: u32 = size_of::<UiElement>() as u32;
@@ -1222,18 +1226,18 @@ fn move_slider<V: Copy + PartialEq>(
 }
 
 fn locate(addr: u32) -> *mut u8 {
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "host-sim")))]
     let base = 0;
-    #[cfg(test)]
-    let base = tests::GUEST_MEMORY.load(Ordering::Relaxed);
+    #[cfg(any(test, feature = "host-sim"))]
+    let base = host_sim::GUEST_MEMORY.load(Ordering::Relaxed);
     ptr::with_exposed_provenance_mut(base + addr as usize)
 }
 
 fn find_address(pointer: *const u8) -> u32 {
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "host-sim")))]
     let base = 0;
-    #[cfg(test)]
-    let base = tests::GUEST_MEMORY.load(Ordering::Relaxed);
+    #[cfg(any(test, feature = "host-sim"))]
+    let base = host_sim::GUEST_MEMORY.load(Ordering::Relaxed);
     (pointer.expose_provenance() - base) as u32
 }
 
@@ -1248,7 +1252,6 @@ const fn next_frame_gen(prev: u32) -> u32 {
 mod tests {
     extern crate std;
 
-    use core::sync::atomic::AtomicUsize;
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use super::*;
@@ -1258,8 +1261,6 @@ mod tests {
     const WRITTEN_FRAME: u32 = 5;
     const NEXT_FRAME: u32 = 6;
 
-    /// Host base address corresponding to guest address `0` during `net` unit tests.
-    pub(crate) static GUEST_MEMORY: AtomicUsize = AtomicUsize::new(0);
     static STATICS: Mutex<()> = Mutex::new(());
 
     /// Serializes host unit tests that mutate shared guest memory, heap state, or `net` statics.

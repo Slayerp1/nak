@@ -2,8 +2,10 @@
 //! Both transports verify the server's delegation certificate on completion and report uniform stream and error signals.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, IoSlice, Read, Write};
 use std::ops::RangeInclusive;
+#[cfg(test)]
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -422,6 +424,16 @@ impl QuicConn {
         }
     }
 
+    /// The streams whose unsent request bytes or read allowance the connection keeps.
+    #[cfg(test)]
+    pub(super) fn collect_kept_streams(&self) -> Vec<StreamId> {
+        self.unsent
+            .keys()
+            .chain(self.demands.keys())
+            .copied()
+            .collect()
+    }
+
     fn write_unsent(&mut self, stream: StreamId) {
         let Some(tail) = self.unsent.get_mut(&stream) else {
             return;
@@ -450,7 +462,7 @@ impl QuicConn {
 #[rustfmt::skip]
 pub(super) struct TcpConn {
     pub(super) token : Token,
-    socket           : TcpStream,
+    socket           : TcpSocket,
     link             : TlsMux,
     is_connected     : bool,
     is_write_armed   : bool,
@@ -466,7 +478,7 @@ impl TcpConn {
     pub(super) fn new(token: Token, socket: TcpStream, link: TlsMux, now: Instant) -> Self {
         Self {
             token,
-            socket,
+            socket: TcpSocket::Os(socket),
             link,
             is_connected: false,
             is_write_armed: true,
@@ -474,6 +486,27 @@ impl TcpConn {
             failure: None,
             opened_at: now,
             connect_rtt: None,
+        }
+    }
+
+    /// A connection over `socket` in memory, which counts as connected at once and stays outside the poll.
+    #[cfg(test)]
+    pub(super) fn new_in_memory(
+        token: Token,
+        socket: MemorySocket,
+        link: TlsMux,
+        now: Instant,
+    ) -> Self {
+        Self {
+            token,
+            socket: TcpSocket::Memory(socket),
+            link,
+            is_connected: true,
+            is_write_armed: false,
+            inbox: VecDeque::new(),
+            failure: None,
+            opened_at: now,
+            connect_rtt: Some(Duration::ZERO),
         }
     }
 
@@ -536,13 +569,15 @@ impl TcpConn {
     pub(super) fn rearm(&mut self, registry: &Registry) {
         let wants_writable =
             self.failure.is_none() && (!self.is_connected || self.link.has_unsent());
-        rearm_writable(
-            registry,
-            &mut self.socket,
-            self.token,
-            &mut self.is_write_armed,
-            wants_writable,
-        );
+        if let Some(socket) = self.socket.os_mut() {
+            rearm_writable(
+                registry,
+                socket,
+                self.token,
+                &mut self.is_write_armed,
+                wants_writable,
+            );
+        }
     }
 
     pub(super) fn has_failure(&self) -> bool {
@@ -554,7 +589,9 @@ impl TcpConn {
     }
 
     pub(super) fn deregister(&mut self, registry: &Registry) {
-        let _ = registry.deregister(&mut self.socket);
+        if let Some(socket) = self.socket.os_mut() {
+            let _ = registry.deregister(socket);
+        }
     }
 
     pub(super) fn fail(&mut self, error: AttemptError) {
@@ -563,7 +600,10 @@ impl TcpConn {
 
     #[cfg(test)]
     pub(super) fn peek_unread_len(&self, buffer: &mut [u8]) -> usize {
-        self.socket.peek(buffer).unwrap_or(0)
+        match &self.socket {
+            TcpSocket::Os(socket) => socket.peek(buffer).unwrap_or(0),
+            TcpSocket::Memory(_) => 0,
+        }
     }
 
     #[cfg(test)]
@@ -575,7 +615,10 @@ impl TcpConn {
         if self.is_connected || self.failure.is_some() {
             return;
         }
-        match (self.socket.take_error(), self.socket.peer_addr()) {
+        let Some(socket) = self.socket.os_mut() else {
+            return;
+        };
+        match (socket.take_error(), socket.peer_addr()) {
             (Ok(Some(error)) | Err(error), _) => self.fail(classify_connect_error(&error)),
             // Windows AFD clears WRITABLE when delivering an event without WouldBlock, so rearm restores it
             (Ok(None), Err(error)) if error.kind() == ErrorKind::NotConnected => {
@@ -585,7 +628,7 @@ impl TcpConn {
             (Ok(None), Ok(_)) => {
                 self.is_connected = true;
                 self.connect_rtt = Some(now.saturating_duration_since(self.opened_at));
-                let _ = self.socket.set_nodelay(true);
+                let _ = socket.set_nodelay(true);
             }
         }
     }
@@ -662,6 +705,59 @@ pub(super) fn classify_tls_error(error: &rustls::Error) -> AttemptError {
 enum TcpInput {
     HandshakeDone,
     Mux(MuxEvent),
+}
+
+/// The socket of a TCP connection, which a test replaces with a pair of byte queues in memory.
+enum TcpSocket {
+    Os(TcpStream),
+    #[cfg(test)]
+    Memory(MemorySocket),
+}
+
+impl TcpSocket {
+    fn os_mut(&mut self) -> Option<&mut TcpStream> {
+        match self {
+            Self::Os(socket) => Some(socket),
+            #[cfg(test)]
+            Self::Memory(_) => None,
+        }
+    }
+}
+
+impl Read for TcpSocket {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Os(socket) => socket.read(buffer),
+            #[cfg(test)]
+            Self::Memory(socket) => socket.read(buffer),
+        }
+    }
+}
+
+impl Write for TcpSocket {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Os(socket) => socket.write(bytes),
+            #[cfg(test)]
+            Self::Memory(socket) => socket.write(bytes),
+        }
+    }
+
+    fn write_vectored(&mut self, slices: &[IoSlice<'_>]) -> io::Result<usize> {
+        match self {
+            Self::Os(socket) => socket.write_vectored(slices),
+            #[cfg(test)]
+            Self::Memory(socket) => socket.write_vectored(slices),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Os(socket) => socket.flush(),
+            #[cfg(test)]
+            Self::Memory(socket) => socket.flush(),
+        }
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -799,6 +895,94 @@ fn read_delegation_keys(
         _ => AttemptError::Tls("BadCertificate".to_owned()),
     })?;
     Ok((delegation.publisher_pubkey, delegation.not_after))
+}
+
+/// One end of a TCP connection in memory, which reads what the other end wrote and reads its end once that end drops.
+#[cfg(test)]
+pub(crate) struct MemorySocket {
+    inbound: Arc<Mutex<MemoryQueue>>,
+    outbound: Arc<Mutex<MemoryQueue>>,
+}
+
+#[cfg(test)]
+impl MemorySocket {
+    /// The two ends of one connection.
+    pub(crate) fn pair() -> (Self, Self) {
+        let ahead = Arc::new(Mutex::new(MemoryQueue::default()));
+        let back = Arc::new(Mutex::new(MemoryQueue::default()));
+        let near = Self {
+            inbound: Arc::clone(&back),
+            outbound: Arc::clone(&ahead),
+        };
+        let far = Self {
+            inbound: ahead,
+            outbound: back,
+        };
+        (near, far)
+    }
+
+    /// The bytes both ends have read so far, a count that grows while bytes move between them.
+    pub(crate) fn count_moved(&self) -> u64 {
+        lock_queue(&self.inbound).moved + lock_queue(&self.outbound).moved
+    }
+}
+
+#[cfg(test)]
+impl Read for MemorySocket {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut inbound = lock_queue(&self.inbound);
+        if inbound.bytes.is_empty() {
+            if inbound.is_writer_gone {
+                return Ok(0);
+            }
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let len = buffer.len().min(inbound.bytes.len());
+        for (slot, byte) in buffer.iter_mut().zip(inbound.bytes.drain(..len)) {
+            *slot = byte;
+        }
+        inbound.moved += len as u64;
+        Ok(len)
+    }
+}
+
+#[cfg(test)]
+impl Write for MemorySocket {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut outbound = lock_queue(&self.outbound);
+        if outbound.is_reader_gone {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        outbound.bytes.extend(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for MemorySocket {
+    fn drop(&mut self) {
+        lock_queue(&self.outbound).is_writer_gone = true;
+        lock_queue(&self.inbound).is_reader_gone = true;
+    }
+}
+
+/// The bytes one end of a connection in memory wrote and the other end has not read yet.
+#[cfg(test)]
+#[derive(Default)]
+struct MemoryQueue {
+    bytes: VecDeque<u8>,
+    moved: u64,
+    is_writer_gone: bool,
+    is_reader_gone: bool,
+}
+
+#[cfg(test)]
+fn lock_queue(queue: &Mutex<MemoryQueue>) -> MutexGuard<'_, MemoryQueue> {
+    queue.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]

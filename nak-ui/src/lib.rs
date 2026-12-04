@@ -1492,9 +1492,10 @@ impl<S: ElementSink> Ui<S> {
         self.valid_ranges.map(|range| [range.min, range.end as u16])
     }
 
-    /// Mutable access to the frame sink so `nak_sdk::net` can write request slices into the Frame Arena.
+    /// Mutable access to the frame sink so `nak_sdk::net` can write request slices into the Frame Arena. Only the crate
+    /// that defines the sink can build its `S::Key`.
     #[doc(hidden)]
-    pub fn sink_mut(&mut self) -> &mut S {
+    pub fn sink_mut(&mut self, _key: S::Key) -> &mut S {
         &mut self.sink
     }
 
@@ -2002,6 +2003,10 @@ impl<S: ElementSink> Ui<S> {
 /// Where `Ui` writes the elements, the text, the pixels and the ext records of a frame. `nak_sdk::ArenaSink` writes into the Frame Arena of a guest and the Host shell has a sink of the Host, so a guest never implements it.
 /// Every write returns false when the sink has no room, and `Ui` then drops the rest of the frame.
 pub trait ElementSink {
+    /// The token `Ui::sink_mut` takes. The sink of a guest names a type that only its own crate can build, so app code
+    /// cannot reach the sink through a `Ui`.
+    type Key;
+
     /// Writes `element` after the elements written before it.
     fn write_element(&mut self, element: UiElement) -> bool;
 
@@ -2096,8 +2101,8 @@ pub trait HostSink: ElementSink {
 
 /// Text input accepted by `Ui::text`: any `&T` where `T: AsRef<str>` (such as `&str` or `&TextBuffer`), `char`,
 /// integers (`u8`..`u32`, `i8`..`i32`), `fmt::Arguments` (from `format_args!`), or 2-to-4 element tuples of those
-/// types (excluding `fmt::Arguments`).
-pub trait TextSource {
+/// types (excluding `fmt::Arguments`). The trait is sealed, so only `nak_ui` implements it.
+pub trait TextSource: sealed::TextSource {
     /// Writes the text into `sink` for `element`, and returns false when the sink has no room.
     fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool;
 }
@@ -3592,7 +3597,8 @@ impl Paint {
 }
 
 /// What the builders of `Ui` build an element from, a `Style` as it is or a `Style<Ext>` whose record is written first.
-pub trait IntoStyle {
+/// The trait is sealed, so only `nak_ui` implements it.
+pub trait IntoStyle: sealed::IntoStyle {
     /// Turns `self` into a `Style`, after writing its ext record into the frame of `ui`.
     fn into_style<S: ElementSink>(self, ui: &mut Ui<S>) -> Style;
 }
@@ -4688,6 +4694,48 @@ const fn is_top_layer(flags: u32) -> bool {
     (flags & bits) == bits
 }
 
+// The supertraits of `TextSource` and `IntoStyle`, so app code cannot implement either and reach the sink of a frame.
+// Each one keeps the bounds of the public impls. `&T` is fundamental, so an app crate may implement a trait of this crate
+// for `&Local`, and a seal for every `&T` would let `impl TextSource for &Local` and `impl IntoStyle for &Local` compile.
+mod sealed {
+    use core::fmt;
+
+    use super::{Ext, Style, TextPart};
+
+    pub trait TextSource {}
+
+    impl<T: AsRef<str> + ?Sized> TextSource for &T {}
+    impl TextSource for char {}
+    impl TextSource for u32 {}
+    impl TextSource for i32 {}
+    impl TextSource for u8 {}
+    impl TextSource for u16 {}
+    impl TextSource for i8 {}
+    impl TextSource for i16 {}
+    impl TextSource for fmt::Arguments<'_> {}
+    impl<'a, A: Into<TextPart<'a>>, B: Into<TextPart<'a>>> TextSource for (A, B) {}
+    impl<'a, A, B, C> TextSource for (A, B, C)
+    where
+        A: Into<TextPart<'a>>,
+        B: Into<TextPart<'a>>,
+        C: Into<TextPart<'a>>,
+    {
+    }
+    impl<'a, A, B, C, D> TextSource for (A, B, C, D)
+    where
+        A: Into<TextPart<'a>>,
+        B: Into<TextPart<'a>>,
+        C: Into<TextPart<'a>>,
+        D: Into<TextPart<'a>>,
+    {
+    }
+
+    pub trait IntoStyle {}
+
+    impl IntoStyle for Style {}
+    impl IntoStyle for Style<Ext> {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4695,6 +4743,8 @@ mod tests {
     struct NullSink;
 
     impl ElementSink for NullSink {
+        type Key = ();
+
         fn write_element(&mut self, _: UiElement) -> bool {
             true
         }
@@ -4753,6 +4803,8 @@ mod tests {
     }
 
     impl ElementSink for TableSink {
+        type Key = ();
+
         fn write_element(&mut self, _: UiElement) -> bool {
             true
         }

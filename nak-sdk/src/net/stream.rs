@@ -19,7 +19,7 @@ use super::slots::{
     read_frame_us, read_payload, read_slot, release_slot, request_leftover_move,
     request_next_frame, submit_op, write_slot,
 };
-use crate::{Ui, locate};
+use crate::{SinkKey, Ui, locate};
 
 const DEFAULT_STREAM_BYTES: u32 = 64 * 1024;
 const MIN_STREAM_BYTES: u32 = 1024;
@@ -195,7 +195,7 @@ impl Stream {
             return;
         };
         let mut slot = read_slot(index);
-        let sink = ui.sink_mut();
+        let sink = ui.sink_mut(SinkKey(()));
         let high = sink.high;
         let written = request.write(sink);
         let hash = match &written {

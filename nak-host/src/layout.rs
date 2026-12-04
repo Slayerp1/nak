@@ -6139,6 +6139,8 @@ impl LayoutSolver {
 }
 
 impl ElementSink for &mut LayoutSolver {
+    type Key = ();
+
     fn write_element(&mut self, mut element: UiElement) -> bool {
         if self.frame.elements.is_empty() {
             element.parent_idx = u32::MAX;

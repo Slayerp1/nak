@@ -15,7 +15,7 @@ use super::slots::{
     move_block, read_error, read_frame_us, read_payload, read_slot, release_slot, submit_op,
     write_slot,
 };
-use crate::{Ui, find_address};
+use crate::{SinkKey, Ui, find_address};
 
 const DEFAULT_ACTION_BYTES: u32 = 32 * 1024;
 const BUSY_AFTER_US: u64 = 150_000;
@@ -190,7 +190,7 @@ impl Action {
         if slot.user_data != 0 {
             return false;
         }
-        let sink = ui.sink_mut();
+        let sink = ui.sink_mut(SinkKey(()));
         let high = sink.high;
         let written = match request.write(sink) {
             Ok(written) => written,

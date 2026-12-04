@@ -14,7 +14,7 @@ use super::slots::{
     read_frame_us, read_payload, read_slot, release_slot, request_hold, request_next_frame,
     submit_op, write_slot,
 };
-use crate::Ui;
+use crate::{SinkKey, Ui};
 
 const DEFAULT_QUERY_BYTES: u32 = 32 * 1024;
 const MIN_QUERY_BYTES: u32 = 1024;
@@ -129,7 +129,7 @@ impl Query {
             return;
         };
         let mut slot = read_slot(index);
-        let sink = ui.sink_mut();
+        let sink = ui.sink_mut(SinkKey(()));
         let high = sink.high;
         let written = request.write(sink);
         let hash = match &written {

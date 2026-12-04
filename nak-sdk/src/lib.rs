@@ -104,12 +104,24 @@ static EXT_INDEX: ExtIndex = ExtIndex::new();
 /// final contents in both elements.
 pub type Ui = nak_ui::Ui<ArenaSink>;
 
+/// The key `Ui::sink_mut` takes for an `ArenaSink`. Only `nak_sdk` can build one.
+#[doc(hidden)]
+pub struct SinkKey(());
+
 /// Internal sink that writes a guest's frame output into the Host's shared Frame Arena.
-/// Guest apps use `Ui` directly and never construct or touch `ArenaSink`.
+/// Guest apps use `Ui` directly and cannot construct, copy or reach an `ArenaSink`. Each of the eight examples below
+/// fails to compile.
+#[doc = concat!("```compile_fail,E0507\n", include_str!("../compile_fail/copy_sink.rs"), "```")]
+#[doc = concat!("```compile_fail,E0061\n", include_str!("../compile_fail/sink_without_key.rs"), "```")]
+#[doc = concat!("```compile_fail,E0423\n", include_str!("../compile_fail/build_sink_key.rs"), "```")]
+#[doc = concat!("```compile_fail,E0277\n", include_str!("../compile_fail/own_text_source.rs"), "```")]
+#[doc = concat!("```compile_fail,E0277\n", include_str!("../compile_fail/own_text_source_by_ref.rs"), "```")]
+#[doc = concat!("```compile_fail,E0119\n", include_str!("../compile_fail/own_text_source_by_ref_as_str.rs"), "```")]
+#[doc = concat!("```compile_fail,E0277\n", include_str!("../compile_fail/own_into_style.rs"), "```")]
+#[doc = concat!("```compile_fail,E0277\n", include_str!("../compile_fail/own_into_style_by_ref.rs"), "```")]
 // Elements grow upward from the base and text plus ext records grow downward from the top until
 // the two cursors meet.
 #[rustfmt::skip]
-#[derive(Clone, Copy)]
 pub struct ArenaSink {
     low          : u32,
     high         : u32,
@@ -119,6 +131,8 @@ pub struct ArenaSink {
 }
 
 impl ElementSink for ArenaSink {
+    type Key = SinkKey;
+
     #[inline]
     fn write_element(&mut self, element: UiElement) -> bool {
         if self.high - self.low < ELEMENT_BYTES {
@@ -221,13 +235,13 @@ impl ElementSink for ArenaSink {
                 TextPart::Str(text) => self.push_bytes_down(text),
                 TextPart::U32(value) => self.push_digits_down(value),
                 TextPart::Char(character) => {
-                    let mut sink = *self;
+                    let mut sink = self.duplicate();
                     let pushed = sink.push_char_part_down(character);
                     *self = sink;
                     pushed
                 }
                 TextPart::I32(value) => {
-                    let mut sink = *self;
+                    let mut sink = self.duplicate();
                     let pushed = sink.push_i32_down(value);
                     *self = sink;
                     pushed
@@ -295,7 +309,7 @@ impl ElementSink for ArenaSink {
     // stack across an out-of-line call
     #[inline(always)]
     fn write_ext(&mut self, record: &[u32]) -> u32 {
-        let mut sink = *self;
+        let mut sink = self.duplicate();
         let ext_idx = sink.write_ext_record(record);
         *self = sink;
         ext_idx
@@ -320,6 +334,14 @@ impl ElementSink for ArenaSink {
 }
 
 impl ArenaSink {
+    // @PERF A bitwise copy, as a Copy type gets. Field by field the copy kept `write_virtual_grid` of dashboard
+    // out of `nak_render` and grew its code by 1380 bytes.
+    #[inline(always)]
+    fn duplicate(&self) -> ArenaSink {
+        // @SAFETY ArenaSink holds five u32 cursors and does not implement Drop, so a second copy does not free memory
+        unsafe { ptr::read(self) }
+    }
+
     #[inline(never)]
     fn write_ext_record(&mut self, record: &[u32]) -> u32 {
         if count_ext_record_words(record) != Some(record.len()) {

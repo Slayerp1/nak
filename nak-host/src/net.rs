@@ -71,7 +71,7 @@ pub struct CallRequest {
     pub instance     : u64,
     pub slug         : String,
     /// Request path and query with any `#fragment` stripped.
-    pub path         : String,
+    pub path         : Bytes,
     pub meta         : Vec<u8>,
     pub body         : Bytes,
     pub content_type : u16,

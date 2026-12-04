@@ -2284,7 +2284,7 @@ impl View {
         if result.rtt_us > 0 {
             guest.rtt_us = result.rtt_us;
         }
-        net.complete(ticket, result, &mut guest.requests)
+        net.complete(ticket, result, &mut guest.requests, &mut self.console)
     }
 
     /// Completes expired FIFO calls on this View's guest with `Timeout` and returns `true` when at least one expired.

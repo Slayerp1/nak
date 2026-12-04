@@ -125,6 +125,8 @@ pub const MAX_SQE_META_PAIRS: usize = 32;
 pub const MAX_UPSTREAM_META_PAIRS: usize = MAX_SQE_META_PAIRS + 2;
 /// Maximum request bytes submitted in one frame, which also caps any single request body.
 pub const MAX_SQE_SEND_BYTES_PER_FRAME: u32 = 16 * 1024 * 1024;
+/// Maximum total outgoing request bytes held across open calls of one guest instance before new calls fail with `Busy`.
+pub const MAX_HELD_SEND_BYTES: u32 = 32 * 1024 * 1024;
 /// Maximum unary response body length in bytes (16 MiB).
 pub const MAX_SQE_RECV_LEN: u32 = 16 * 1024 * 1024;
 /// Maximum byte size of a single streamed chunk delivered to a guest or file reader (512 KiB).

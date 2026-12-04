@@ -133,6 +133,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "requests"
+version = "0.1.0"
+dependencies = [
+ "nak-sdk",
+]
+
+[[package]]
 name = "responsive"
 version = "0.1.0"
 dependencies = [

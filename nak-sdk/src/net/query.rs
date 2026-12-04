@@ -1,0 +1,270 @@
+//! Declarative [`Query`] handle that fetches and caches origin server responses across frames.
+
+use nak_abi::queue::{OP_QUERY, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY, Sqe};
+use nak_abi::wire::{MAX_SQE_RECV_LEN, TRANSPORT_ERR_OUT_OF_MEMORY};
+
+use super::blocks::{calculate_class_size, find_class, fits_class};
+use super::payload::{NetError, Payload, TransportError};
+use super::request::{IntoRequest, Request, WriteError};
+use super::slots::{
+    HOLDS_DATA, HOLDS_EMPTY, HOLDS_ERROR_BODY, KIND_QUERY, MARK_CANCEL_PENDING, MARK_KEEPS_DATA,
+    MARK_RESEND, MARK_SECOND_SEND, MARK_STALE, OPTION_CLASS, OPTION_NO_SLOT, OPTION_RESIZE, Room,
+    STATE_ENDED, STATE_IN_FLIGHT, STATE_WAITING, Slot, cancel_op, check_room, claim_slot,
+    clear_payload, fail_with_transport, find_slot, has_deferred_blocks, move_block, read_error,
+    read_frame_us, read_payload, read_slot, release_slot, submit_op, write_slot,
+};
+use crate::Ui;
+
+const DEFAULT_QUERY_BYTES: u32 = 32 * 1024;
+const MIN_QUERY_BYTES: u32 = 1024;
+const INVALID_REQUEST_HASH: u64 = 1;
+const FULL_ARENA_HASH: u64 = 2;
+
+/// Declarative read handle stored in the `App` state of `nak_main!`. Call [`Query::fetch`] or [`Query::fetch_swr`] in
+/// every `render` that displays the data (deferred sends waiting on room and automatic `Oversized` resends both go out
+/// from the next `fetch` or `fetch_swr`). The first call dispatches the request and keeps the response in a persistent
+/// heap buffer across frames, repeating an identical request leaves it untouched, and changing the request cancels any
+/// in-flight request before dispatching the new one.
+///
+/// Once a `Query` holds data or an error, it dispatches again only when the request changes or after
+/// [`Query::invalidate`] is called ahead of `fetch`.
+pub struct Query {
+    slot: u16,
+    options: u16,
+    generation: u32,
+}
+
+impl Query {
+    /// Creates an idle `Query` that claims its slot and buffer on the first [`Query::fetch`] or [`Query::fetch_swr`].
+    pub const fn new() -> Self {
+        Self {
+            slot: 0,
+            options: 0,
+            generation: 0,
+        }
+    }
+
+    /// Declares `request` for this frame, cancelling any different in-flight request and clearing previous [`Query::data`]
+    /// when the request changes.
+    pub fn fetch<'a>(&mut self, ui: &mut Ui, request: impl IntoRequest<'a>) {
+        self.fetch_with(ui, request.into_request(), false);
+    }
+
+    /// Declares `request` while keeping the previous `Ok` [`Query::data`] visible until a new `Ok` response arrives
+    /// (including across request changes and errors), suited to live search and filter inputs.
+    pub fn fetch_swr<'a>(&mut self, ui: &mut Ui, request: impl IntoRequest<'a>) {
+        self.fetch_with(ui, request.into_request(), true);
+    }
+
+    /// Marks the current request stale so the next [`Query::fetch`] or [`Query::fetch_swr`] dispatches it again while
+    /// keeping existing [`Query::data`] visible until the new response lands, and clears slot-cap `OutOfMemory`.
+    pub fn invalidate(&mut self) {
+        self.options &= !OPTION_NO_SLOT;
+        if let Some(index) = self.find() {
+            let mut slot = read_slot(index);
+            slot.marks |= MARK_STALE;
+            write_slot(index, slot);
+        }
+    }
+
+    /// Sets the target receive buffer size between 1 KiB and 16 MiB (default 32 KiB). Answers exceeding the current
+    /// buffer automatically resend once at the server's reported size (up to 16 MiB), and the grown buffer stays across
+    /// request changes until another `reserve` call resizes it on an idle fetch whose held data fits.
+    pub fn reserve(&mut self, bytes: u32) {
+        let class = find_class(bytes.clamp(MIN_QUERY_BYTES, MAX_SQE_RECV_LEN)).unwrap_or(0);
+        self.options = self.options & !OPTION_CLASS | OPTION_RESIZE | (class as u16 + 1);
+    }
+
+    /// Returns `true` while waiting for submission room or awaiting a server response.
+    pub fn is_loading(&self) -> bool {
+        self.find()
+            .is_some_and(|index| matches!(read_slot(index).state, STATE_WAITING | STATE_IN_FLIGHT))
+    }
+
+    /// Returns the [`Payload`] of the most recent `Ok` response, when held.
+    pub fn data(&self) -> Option<Payload<'_>> {
+        read_payload(&read_slot(self.find()?), HOLDS_DATA)
+    }
+
+    /// Returns the [`NetError`] of the last completed attempt, or `None` while loading. When all 256 handle slots are
+    /// occupied, returns [`TransportError::OutOfMemory`] until [`Query::invalidate`] is called.
+    pub fn error(&self) -> Option<NetError> {
+        if self.options & OPTION_NO_SLOT != 0 {
+            return Some(NetError::Transport(TransportError::OutOfMemory));
+        }
+        read_error(&read_slot(self.find()?))
+    }
+
+    /// Returns the [`Payload`] sent with the last [`NetError::App`] under [`Query::fetch`] (`None` while loading or
+    /// under [`Query::fetch_swr`], where the Host drops error bodies so [`Query::data`] stays intact).
+    pub fn error_body(&self) -> Option<Payload<'_>> {
+        let slot = read_slot(self.find()?);
+        (slot.state == STATE_ENDED).then(|| read_payload(&slot, HOLDS_ERROR_BODY))?
+    }
+
+    /// Returns `true` when the held answer (or last completed attempt when empty) arrived over the TCP fallback because
+    /// QUIC could not reach the server.
+    pub fn is_degraded(&self) -> bool {
+        self.find()
+            .is_some_and(|index| read_slot(index).is_degraded)
+    }
+
+    fn find(&self) -> Option<usize> {
+        find_slot(self.slot, self.generation)
+    }
+
+    fn fetch_with(&mut self, ui: &mut Ui, request: Request<'_>, keeps_data: bool) {
+        if self.options & OPTION_NO_SLOT != 0 {
+            return;
+        }
+        let now = read_frame_us();
+        let Some(index) = self.find().or_else(|| self.claim(now)) else {
+            self.options |= OPTION_NO_SLOT;
+            return;
+        };
+        let mut slot = read_slot(index);
+        let sink = ui.sink_mut();
+        let high = sink.high;
+        let written = request.write(sink);
+        let hash = match &written {
+            Ok(written) => written.hash,
+            Err(WriteError::Invalid) => INVALID_REQUEST_HASH,
+            Err(WriteError::Full) => FULL_ARENA_HASH,
+        };
+        let is_change = hash != slot.hash;
+        let is_stale = slot.marks & MARK_STALE != 0;
+        let sends = is_change || is_stale || slot.state == STATE_WAITING;
+        if !sends || slot.marks & MARK_CANCEL_PENDING != 0 {
+            sink.rewind(high);
+            if sends {
+                ui.request_redraw();
+            }
+            return;
+        }
+        let written = match written {
+            Ok(written) => written,
+            Err(error) => {
+                cancel_op(&mut slot);
+                start_request(&mut slot, is_change, keeps_data);
+                slot.hash = hash;
+                fail_with_transport(&mut slot, error.code(), now);
+                write_slot(index, slot);
+                return;
+            }
+        };
+        let has_op = slot.user_data != 0;
+        let bytes = written.path_len + written.meta_len;
+        let room = check_room(&slot, if has_op { 2 } else { 1 }, bytes);
+        if room != Room::Ready {
+            sink.rewind(high);
+            if room == Room::NextFrame {
+                ui.request_redraw();
+            }
+            if !has_op {
+                wait_for_room(index, &mut slot, hash, is_change, keeps_data);
+            }
+            return;
+        }
+        start_request(&mut slot, is_change, keeps_data);
+        let resends = slot.marks & MARK_RESEND != 0;
+        let wanted = self.find_class();
+        let class = if resends {
+            usize::from(slot.resend_class)
+        } else if slot.block != 0 && (has_op || self.options & OPTION_RESIZE == 0) {
+            usize::from(slot.class)
+        } else {
+            wanted
+        };
+        let fits_data = slot.holds == HOLDS_EMPTY || slot.len <= calculate_class_size(class);
+        let moves = !has_op && !fits_class(usize::from(slot.class), class) && fits_data;
+        if (slot.block == 0 || moves) && !move_block(&mut slot, class) {
+            sink.rewind(high);
+            if has_deferred_blocks() {
+                ui.request_redraw();
+                wait_for_room(index, &mut slot, hash, is_change, keeps_data);
+            } else {
+                slot.hash = hash;
+                fail_with_transport(&mut slot, TRANSPORT_ERR_OUT_OF_MEMORY, now);
+                write_slot(index, slot);
+            }
+            return;
+        }
+        if fits_class(usize::from(slot.class), wanted) {
+            self.options &= !OPTION_RESIZE;
+        }
+        cancel_op(&mut slot);
+        let mut flags = request.flags & (SQE_NO_0RTT | SQE_QUIC_ONLY);
+        if keeps_data {
+            flags |= SQE_DROP_ERROR_BODY;
+        }
+        let sqe = Sqe {
+            op: OP_QUERY,
+            flags,
+            timeout_ms: request.timeout_ms,
+            path_ptr: written.path_ptr,
+            path_len: written.path_len,
+            meta_ptr: written.meta_ptr,
+            meta_len: written.meta_len,
+            recv_ptr: slot.block,
+            recv_len: calculate_class_size(usize::from(slot.class)),
+            ..Sqe::default()
+        };
+        submit_op(index, &mut slot, sqe, bytes, now);
+        slot.hash = hash;
+        slot.marks &= !(MARK_KEEPS_DATA | MARK_RESEND | MARK_SECOND_SEND | MARK_STALE);
+        if keeps_data {
+            slot.marks |= MARK_KEEPS_DATA;
+        }
+        if resends {
+            slot.marks |= MARK_SECOND_SEND;
+        }
+        write_slot(index, slot);
+    }
+
+    fn claim(&mut self, now: u64) -> Option<usize> {
+        let (slot, generation) = claim_slot(KIND_QUERY, now)?;
+        self.slot = slot;
+        self.generation = generation;
+        Some(usize::from(slot) - 1)
+    }
+
+    fn find_class(&self) -> usize {
+        match self.options & OPTION_CLASS {
+            0 => find_class(DEFAULT_QUERY_BYTES).unwrap_or(0),
+            class => usize::from(class) - 1,
+        }
+    }
+}
+
+impl Default for Query {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Query {
+    fn drop(&mut self) {
+        if let Some(index) = self.find() {
+            release_slot(index);
+        }
+    }
+}
+
+fn start_request(slot: &mut Slot, is_change: bool, keeps_data: bool) {
+    if is_change {
+        slot.marks &= !(MARK_RESEND | MARK_SECOND_SEND | MARK_STALE);
+        if !keeps_data {
+            clear_payload(slot);
+        }
+    }
+    if slot.holds == HOLDS_ERROR_BODY {
+        clear_payload(slot);
+    }
+}
+
+fn wait_for_room(index: usize, slot: &mut Slot, hash: u64, is_change: bool, keeps_data: bool) {
+    start_request(slot, is_change, keeps_data);
+    slot.state = STATE_WAITING;
+    slot.hash = hash;
+    write_slot(index, *slot);
+}

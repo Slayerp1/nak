@@ -205,7 +205,7 @@ fn build_call(wire_op: u8, path: &str, recv_len: u32) -> CallRequest {
         flags: 0,
         instance: 1,
         slug: String::new(),
-        path: path.to_owned(),
+        path: Bytes::copy_from_slice(path.as_bytes()),
         meta: Vec::new(),
         body: Bytes::new(),
         content_type: 0,

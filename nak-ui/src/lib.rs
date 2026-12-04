@@ -1492,6 +1492,12 @@ impl<S: ElementSink> Ui<S> {
         self.valid_ranges.map(|range| [range.min, range.end as u16])
     }
 
+    /// Mutable access to the frame sink so `nak_sdk::net` can write request slices into the Frame Arena.
+    #[doc(hidden)]
+    pub fn sink_mut(&mut self) -> &mut S {
+        &mut self.sink
+    }
+
     /// Ends the frame, marks element 0 as root when non-empty, and hands the sink back.
     pub fn into_sink(mut self) -> S {
         if self.count > 0 {
@@ -1862,7 +1868,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     // @PERF Read the splice lazily when a text input renders on an edit frame so guests without text inputs omit
-    // `TEXT_SPLICE_OFFSET` at link time even after `run_frame` checks `NET_HOOKS`
+    // `TEXT_SPLICE_OFFSET` at link time even after `run_frame` checks `FINISH_FRAME`
     fn apply_text_splice(&self, id: u64, buffer: &mut impl TextInputBuffer) {
         if !self.has_text_edit || id == 0 {
             return;

@@ -186,7 +186,12 @@ fn completions_handed_in_by_ticket_in_each_order_against_a_cancel_give_one_cance
     let ticket = sent.collect().calls[0].0;
     submit(&mut net, cancel, b"", b"", Vec::new()).unwrap();
     assert_eq!(sent.collect().cancels, [ticket]);
-    assert!(!net.complete(ticket, build_answer(8), &mut RequestLog::default()));
+    assert!(!net.complete(
+        ticket,
+        build_answer(8),
+        &mut RequestLog::default(),
+        &mut ConsoleLog::default()
+    ));
     assert_eq!(collect_outcomes(&net), [CQE_OUTCOME_CANCELLED]);
     assert_eq!(net.held_bytes(), [0, 0]);
 
@@ -194,7 +199,12 @@ fn completions_handed_in_by_ticket_in_each_order_against_a_cancel_give_one_cance
     submit(&mut net, build_call(OP_QUERY, 1, 64), PATH, b"", Vec::new()).unwrap();
     net.start_waiting();
     let ticket = sent.collect().calls[0].0;
-    assert!(net.complete(ticket, build_answer(8), &mut RequestLog::default()));
+    assert!(net.complete(
+        ticket,
+        build_answer(8),
+        &mut RequestLog::default(),
+        &mut ConsoleLog::default()
+    ));
     submit(&mut net, cancel, b"", b"", Vec::new()).unwrap();
     assert_eq!(collect_outcomes(&net), [CQE_OUTCOME_CANCELLED]);
     assert!(net.completions()[0].body.is_empty());
@@ -229,7 +239,8 @@ fn the_fifo_starts_its_head_at_an_admission_a_completion_and_a_return_and_holds_
     assert!(net.complete(
         started[0],
         build_answer(16 * MB as usize),
-        &mut RequestLog::default()
+        &mut RequestLog::default(),
+        &mut ConsoleLog::default()
     ));
     assert!(sent.collect().calls.is_empty());
     let written = net.completions_mut().pop_front().unwrap();
@@ -240,7 +251,8 @@ fn the_fifo_starts_its_head_at_an_admission_a_completion_and_a_return_and_holds_
     assert!(net.complete(
         started[1],
         build_answer(MB as usize),
-        &mut RequestLog::default()
+        &mut RequestLog::default(),
+        &mut ConsoleLog::default()
     ));
     assert_eq!(net.held_bytes()[1], 16 * u64::from(MB) + u64::from(MB));
 }
@@ -260,7 +272,12 @@ fn a_cancel_frees_the_interval_and_the_user_data_and_a_waiting_body_holds_its_in
     submit(&mut net, build_call(OP_QUERY, 1, 64), PATH, b"", Vec::new()).unwrap();
     net.start_waiting();
     let ticket = sent.collect().calls[0].0;
-    assert!(net.complete(ticket, build_answer(8), &mut RequestLog::default()));
+    assert!(net.complete(
+        ticket,
+        build_answer(8),
+        &mut RequestLog::default(),
+        &mut ConsoleLog::default()
+    ));
     let overlap = Sqe {
         recv_ptr: 1000 + 4,
         ..build_call(OP_QUERY, 2, 64)
@@ -284,7 +301,12 @@ fn a_cancel_of_a_waiting_completion_marks_the_row_of_its_call_as_cancelled() {
     .unwrap();
     net.start_waiting();
     let ticket = sent.collect().calls[0].0;
-    assert!(net.complete(ticket, build_answer(4), &mut log));
+    assert!(net.complete(
+        ticket,
+        build_answer(4),
+        &mut log,
+        &mut ConsoleLog::default()
+    ));
     assert_eq!(log.rows()[0].outcome, CQE_OUTCOME_OK);
     submit_to(
         &mut net,
@@ -336,6 +358,43 @@ fn the_call_behind_an_expired_head_of_the_fifo_starts_in_the_same_expiry() {
     let deadline = submitted + Duration::from_millis(u64::from(DEFAULT_CALL_TIMEOUT_MS));
     assert!(net.expire_waiting(deadline, &mut log));
     assert_eq!(sent.collect().calls.len(), 1);
+}
+
+// Catches logging a Console hint on unknown-length or `ACTION` `Oversized` errors, or logging more than once per instance
+#[test]
+fn the_first_oversized_query_of_known_length_writes_one_console_line() {
+    let (mut net, sent) = build_net();
+    let mut log = RequestLog::default();
+    let mut console = ConsoleLog::default();
+    let calls = [
+        (OP_QUERY, u32::MAX),
+        (OP_ACTION, 9000),
+        (OP_QUERY, 9000),
+        (OP_QUERY, 12_000),
+    ];
+    for (user_data, (op, hint)) in (1..).zip(calls) {
+        let sqe = Sqe {
+            recv_ptr: user_data as u32 * 8192,
+            ..build_call(op, user_data, 4096)
+        };
+        submit_to(&mut net, sqe, &mut log, Instant::now()).unwrap();
+        net.start_waiting();
+        let ticket = sent.collect().calls[0].0;
+        let oversized = CallResult {
+            body_len_hint: hint,
+            ..CallResult::fail(TRANSPORT_ERR_OVERSIZED)
+        };
+        assert!(net.complete(ticket, oversized, &mut log, &mut console));
+    }
+    let lines: Vec<&str> = (console.lines().iter())
+        .map(|line| line.text.as_str())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    let names = ["/a", "9000", "Query::reserve(9000)"];
+    assert!(
+        names.iter().all(|name| lines[0].contains(name)),
+        "{lines:?}"
+    );
 }
 
 fn build_net() -> (GuestNet, SentCommands) {

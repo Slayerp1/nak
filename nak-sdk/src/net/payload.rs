@@ -1,0 +1,111 @@
+//! Response payloads and error types for [`super::Query`] and [`super::Action`].
+
+use nak_abi::wire::{
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_INVALID_ARG,
+    TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OUT_OF_MEMORY,
+    TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_QUIC_UNAVAILABLE,
+    TRANSPORT_ERR_RATE_LIMITED, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
+    TRANSPORT_ERR_TOO_MANY_OPS, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
+};
+
+/// Borrowed response or application-error body carrying raw bytes, format tag, and server status or error code.
+#[derive(Clone, Copy)]
+pub struct Payload<'a> {
+    pub(super) bytes: &'a [u8],
+    pub(super) content_type: u16,
+    pub(super) code: u32,
+    pub(super) is_utf8: bool,
+}
+
+impl<'a> Payload<'a> {
+    /// Raw body bytes.
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Body as `&str` without re-validating UTF-8 when the Host verified valid UTF-8 on arrival, or `None` otherwise.
+    pub fn text(&self) -> Option<&'a str> {
+        // @SAFETY the Host sets `CQE_UTF8` only after validating the body bytes, which stay immutable through the
+        // end of the frame
+        self.is_utf8
+            .then(|| unsafe { core::str::from_utf8_unchecked(self.bytes) })
+    }
+
+    /// Wire format tag (`CONTENT_*`) reported by the server, or `0` (`CONTENT_BYTES`) when unspecified.
+    pub fn content_type(&self) -> u16 {
+        self.content_type
+    }
+
+    /// Application status code on an `Ok` response or error code on a [`NetError::App`] response.
+    pub fn code(&self) -> u32 {
+        self.code
+    }
+}
+
+/// Failure outcome of a [`super::Query`] or [`super::Action`] request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetError {
+    /// Server handler rejected the request with this application error code (inspect `error_body` for any payload).
+    App(u32),
+    /// Local validation, resource limit, transport, or gateway failure before a complete handler response arrived.
+    Transport(TransportError),
+    /// Request was cancelled. Cancelling an in-flight `Action` leaves whether it executed on the server unknown.
+    Cancelled,
+}
+
+/// Transport, gateway, and local resource errors corresponding to `nak_abi::wire::TRANSPORT_ERR_*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportError {
+    /// Malformed route, parameter count, metadata key (`a-z`, `0-9`, `-`) or size, or single-request byte overflow.
+    InvalidArg,
+    /// Server or gateway rejected the request because concurrent in-flight calls exceeded its limit.
+    TooManyOps,
+    /// Server queue, memory gate, or worker pool was saturated.
+    Busy,
+    /// Guest was opened from a local `.nak` file without a remote server origin.
+    NoNetworkOrigin,
+    /// Dialing or handshaking with the server failed.
+    ConnectFailed,
+    /// Request exceeded its timeout before completing.
+    Timeout,
+    /// Response exceeded the handle's receive buffer (`Query` retries once up to 16 MiB when length is known).
+    Oversized,
+    /// Connection or stream reset before the full response body arrived.
+    ResetOrTruncated,
+    /// Server had zero matching routes or resources for the requested path.
+    NotFound,
+    /// Server gateway could not reach its backing upstream service.
+    UpstreamUnavailable,
+    /// Client exceeded a server rate limit.
+    RateLimited,
+    /// Peer or upstream violated the `nak/1` wire protocol.
+    ProtocolError,
+    /// Guest heap, 256-slot handle table, Frame Arena, or server buffer allocation ran out of room.
+    OutOfMemory,
+    /// Request set `quic_only` while the origin was connected over the TCP fallback.
+    QuicUnavailable,
+    /// Unrecognized transport error code introduced by a newer Host or server.
+    Other(u32),
+}
+
+impl TransportError {
+    pub(super) fn from_code(code: u32) -> Self {
+        match code {
+            TRANSPORT_ERR_INVALID_ARG => Self::InvalidArg,
+            TRANSPORT_ERR_TOO_MANY_OPS => Self::TooManyOps,
+            TRANSPORT_ERR_BUSY => Self::Busy,
+            TRANSPORT_ERR_NO_NETWORK_ORIGIN => Self::NoNetworkOrigin,
+            TRANSPORT_ERR_CONNECT_FAILED => Self::ConnectFailed,
+            TRANSPORT_ERR_TIMEOUT => Self::Timeout,
+            TRANSPORT_ERR_OVERSIZED => Self::Oversized,
+            TRANSPORT_ERR_RESET_OR_TRUNCATED => Self::ResetOrTruncated,
+            TRANSPORT_ERR_NOT_FOUND => Self::NotFound,
+            TRANSPORT_ERR_UPSTREAM_UNAVAILABLE => Self::UpstreamUnavailable,
+            TRANSPORT_ERR_RATE_LIMITED => Self::RateLimited,
+            TRANSPORT_ERR_PROTOCOL_ERROR => Self::ProtocolError,
+            TRANSPORT_ERR_OUT_OF_MEMORY => Self::OutOfMemory,
+            TRANSPORT_ERR_QUIC_UNAVAILABLE => Self::QuicUnavailable,
+            code => Self::Other(code),
+        }
+    }
+}

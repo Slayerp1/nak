@@ -160,7 +160,7 @@ fn measure_net_busy_retries_of_a_page_of_16_actions() {
                         flags: 0,
                         instance: 1,
                         slug: String::new(),
-                        path: "/save".to_owned(),
+                        path: Bytes::from_static(b"/save"),
                         meta: Vec::new(),
                         body: body.clone(),
                         content_type: CONTENT_BYTES,

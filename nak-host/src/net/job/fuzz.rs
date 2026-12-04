@@ -33,7 +33,7 @@ pub(crate) fn play_job(data: &[u8]) {
             },
             instance: 1,
             slug: "hello".to_owned(),
-            path: "/items".to_owned(),
+            path: Bytes::from_static(b"/items"),
             meta: Vec::new(),
             body: Bytes::new(),
             content_type: 0,

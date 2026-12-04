@@ -83,6 +83,7 @@ use nak_abi::nak_file::{
     MetadataTextError, NakHeader, NakManifestSection, OS_PAGE_SIZE, SectionLayout, TLV_HEADER_SIZE,
     TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, parse_nak_envelope,
 };
+use nak_abi::queue::CQE_OUTCOME_CANCELLED;
 use nak_abi::wire::{Flight1RequestHeader, Flight1ResponseHeader};
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
 use nak_ui::{TextSpliceInput, U32_DIGITS};
@@ -92,6 +93,7 @@ const REQUIRE_GPU_VARIABLE: &str = "NAK_REQUIRE_GPU";
 const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
 const GUEST_BIN_DIR: &str = "target/riscv32im-unknown-none-elf/release";
 const GUEST_ELF_DIR_VARIABLE: &str = "NAK_GUEST_ELF_DIR";
+const BIG_ANSWER_BYTES: usize = 40_000;
 const HEADER_BYTES: usize = size_of::<NakHeader>();
 const E_SHOFF: usize = 32;
 const E_SHNUM: usize = 48;
@@ -2223,6 +2225,83 @@ fn hello_served_by_nakd_loads_verified_over_quic_and_tcp_and_lays_out_its_frame(
     assert_eq!(view.count_elements(), 5);
     drop(server);
     fs::remove_dir_all(&dir).expect("remove the served directory");
+}
+
+// Catches end-to-end Query fetch, request cancellation, Oversized retry with its Console hint, and one-shot Action delivery
+#[test]
+fn a_served_guest_reads_its_queries_and_sends_its_action_through_nakd() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("requests"), &TEST_KEY).expect("pack requests");
+    let dir = TempDir::create("pipeline-requests");
+    fs::write(dir.path.join("index.nak"), &packed.image).expect("write index.nak");
+    let saved = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let router = nakd::Router::new()
+        .query("/items/1", |_| Ok(nakd::Reply::text("page 1")))
+        .query("/items/2", |_| Ok(nakd::Reply::text("page 2")))
+        .query("/big", |_| {
+            Ok(nakd::Reply::bytes(vec![b'x'; BIG_ANSWER_BYTES]))
+        })
+        .action("/save", {
+            let saved = std::sync::Arc::clone(&saved);
+            move |request| {
+                saved.lock().unwrap().push(request.body().clone());
+                Ok(nakd::Reply::bytes(request.body().clone()))
+            }
+        });
+    let limits = nakd::ServerLimits::default();
+    let server = LocalServer::start_with_router(&dir.path, &TEST_KEY, limits, router);
+    let (net, loads) = connect_client(Transports::TCP_ONLY);
+    let mut pins = build_memory_pins();
+    let mut view = View::open_remote(server.parse_link("/"), &net, &mut pins);
+    let (ticket, payload) = wait_for_result(&loads);
+    assert!(view.holds_load_ticket(ticket));
+    let LoadPayload::Load(outcome) = payload else {
+        panic!("the network thread reports an image");
+    };
+    assert!(view.finish_load(outcome, &mut pins));
+    let viewport = FrameContext {
+        viewport_w: 640,
+        viewport_h: 480,
+        ..FrameContext::default()
+    };
+    let has_text = |view: &View, text: &str| {
+        let solver = view.get_solver();
+        (0..solver.elements().len()).any(|index| solver.get_element_text(index) == text)
+    };
+    view.render(viewport, &mut FrameTimings::default());
+    view.render(viewport, &mut FrameTimings::default());
+    let big = format!("big {BIG_ANSWER_BYTES}");
+    let wanted = ["page 2", big.as_str(), "hello", "taken 1"];
+    while !wanted.iter().all(|text| has_text(&view, text)) {
+        let result = (loads.recv_timeout(LOAD_WAIT)).expect("the network thread answers a call");
+        let LoadPayload::Call(call) = result.payload else {
+            panic!("a call ends with the result of a call");
+        };
+        view.finish_call(result.ticket, call);
+        view.render(viewport, &mut FrameTimings::default());
+    }
+    view.render(viewport, &mut FrameTimings::default());
+    assert!(has_text(&view, "taken 1"));
+    let rows = view.get_guest().expect("a guest runs").requests().rows();
+    let paths: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
+    assert_eq!(
+        rows.iter().filter(|row| row.path == "/big").count(),
+        2,
+        "{paths:?}"
+    );
+    let first = rows
+        .iter()
+        .find(|row| row.path == "/items/1")
+        .expect("the first query is logged");
+    assert_eq!(first.outcome, CQE_OUTCOME_CANCELLED);
+    let told =
+        (view.console().lines().iter()).any(|line| line.text.contains("Query::reserve(40000)"));
+    assert!(told);
+    assert_eq!(
+        *saved.lock().unwrap(),
+        [bytes::Bytes::from_static(b"hello")]
+    );
+    drop(server);
 }
 
 // Catches a served app whose route loses its query or its fragment, a tab that does not follow the path of the route, and

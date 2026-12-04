@@ -140,13 +140,7 @@ impl Job {
                     body_len: call.body.len() as u32,
                 };
                 let header = header.to_le_bytes();
-                [
-                    &header[..],
-                    call.slug.as_bytes(),
-                    call.path.as_bytes(),
-                    &call.meta,
-                ]
-                .concat()
+                [&header[..], call.slug.as_bytes(), &call.path, &call.meta].concat()
             }
         }
     }

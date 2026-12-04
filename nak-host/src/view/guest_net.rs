@@ -6,22 +6,23 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use super::NEXT_TICKET;
+use crate::console::ConsoleLog;
 use crate::input_region::Completion;
 use crate::layout::SqeEntry;
 use crate::net::{CallRequest, CallResult, NetClient, RemoteAddress};
 use crate::pins::HostPin;
 use nak_abi::queue::{
-    CQE_OUTCOME_CANCELLED, Cqe, MAX_IN_FLIGHT_OPS, MAX_TIMEOUT_MS, MAX_WAITING_CQES, OP_ACTION,
-    OP_CANCEL, OP_QUERY, OP_STREAM_READ,
+    CQE_OUTCOME_CANCELLED, CQE_OUTCOME_TRANSPORT_ERROR, Cqe, MAX_IN_FLIGHT_OPS, MAX_TIMEOUT_MS,
+    MAX_WAITING_CQES, OP_ACTION, OP_CANCEL, OP_QUERY, OP_STREAM_READ,
 };
 use nak_abi::route::split_route;
 use nak_abi::wire::{
-    MAX_SQE_META_PAIRS, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG,
-    TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT,
-    TRANSPORT_ERR_TOO_MANY_OPS, WIRE_OP_ACTION, WIRE_OP_QUERY, validate_meta_bytes,
+    MAX_HELD_SEND_BYTES, MAX_SQE_META_PAIRS, MAX_SQE_RECV_LEN, TRANSPORT_ERR_BUSY,
+    TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_OVERSIZED,
+    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS,
+    WIRE_OP_ACTION, WIRE_OP_QUERY, validate_meta_bytes,
 };
 
-const MAX_HELD_SEND_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_HELD_BYTES: u64 = 48 * 1024 * 1024;
 const DEFAULT_CALL_TIMEOUT_MS: u32 = 15_000;
 const LOGGED_REQUESTS: usize = 64;
@@ -50,6 +51,7 @@ pub struct GuestNet {
     held_send           : u64,
     held_recv           : u64,
     has_dispatched_call : bool,
+    has_told_oversized  : bool,
 }
 
 impl GuestNet {
@@ -62,6 +64,7 @@ impl GuestNet {
             held_send: 0,
             held_recv: 0,
             has_dispatched_call: false,
+            has_told_oversized: false,
         }
     }
 
@@ -133,6 +136,7 @@ impl GuestNet {
         let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
         let held_send = calculate_send_bytes(&entry);
         let wire_path = path.split_once('#').map_or(&*path, |(path, _)| path);
+        let wire_path = Bytes::copy_from_slice(wire_path.as_bytes());
         let timeout_ms = match sqe.timeout_ms {
             0 => DEFAULT_CALL_TIMEOUT_MS,
             timeout_ms => timeout_ms.min(MAX_TIMEOUT_MS),
@@ -146,7 +150,7 @@ impl GuestNet {
             flags: sqe.flags,
             instance: self.instance,
             slug: origin.slug.clone(),
-            path: wire_path.to_owned(),
+            path: wire_path.clone(),
             meta: entry.meta.to_vec(),
             body: Bytes::from(std::mem::take(entry.body)),
             content_type: sqe.content_type,
@@ -164,6 +168,7 @@ impl GuestNet {
             recv_len: sqe.recv_len,
             held_send,
             request_id,
+            path: wire_path,
             waiting: Some(Box::new(request)),
         });
         Ok(())
@@ -220,7 +225,13 @@ impl GuestNet {
 
     /// Queues the completion for `ticket` and returns `true` if the call was still open (dropping late results for
     /// cancelled calls).
-    pub fn complete(&mut self, ticket: u64, result: CallResult, log: &mut RequestLog) -> bool {
+    pub fn complete(
+        &mut self,
+        ticket: u64,
+        result: CallResult,
+        log: &mut RequestLog,
+        console: &mut ConsoleLog,
+    ) -> bool {
         let Some(at) = self.ops.iter().position(|op| op.ticket == ticket) else {
             return false;
         };
@@ -228,6 +239,18 @@ impl GuestNet {
         let mut result = result;
         if result.body.len() > op.recv_len as usize {
             result = CallResult::fail(TRANSPORT_ERR_PROTOCOL_ERROR);
+        }
+        let hint = result.body_len_hint;
+        let is_oversized =
+            result.outcome == CQE_OUTCOME_TRANSPORT_ERROR && result.code == TRANSPORT_ERR_OVERSIZED;
+        let fits_hint = hint > op.recv_len && hint <= MAX_SQE_RECV_LEN;
+        if op.op == OP_QUERY && is_oversized && fits_hint && !self.has_told_oversized {
+            self.has_told_oversized = true;
+            let path = String::from_utf8_lossy(&op.path);
+            console.push_host(&format!(
+                "response from {path} was {hint} bytes (buffer held {} bytes), call Query::reserve({hint}) to avoid the extra round trip",
+                op.recv_len
+            ));
         }
         let body_len = result.body.len() as u64;
         self.held_send -= op.held_send;
@@ -298,7 +321,7 @@ impl GuestNet {
         if self.ops.len() >= MAX_IN_FLIGHT_OPS {
             return Some(TRANSPORT_ERR_TOO_MANY_OPS);
         }
-        if self.held_send + calculate_send_bytes(entry) > MAX_HELD_SEND_BYTES {
+        if self.held_send + calculate_send_bytes(entry) > u64::from(MAX_HELD_SEND_BYTES) {
             return Some(TRANSPORT_ERR_BUSY);
         }
         None
@@ -446,6 +469,8 @@ struct OpenOp {
     recv_len   : u32,
     held_send  : u64,
     request_id : u64,
+    /// Path of the request, which names it in the Console after its row left the `RequestLog`.
+    path       : Bytes,
     /// Queued request payload while waiting in the byte-budget FIFO (`None` once dispatched to the network thread).
     waiting    : Option<Box<CallRequest>>,
 }

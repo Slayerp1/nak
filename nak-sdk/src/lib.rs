@@ -70,7 +70,7 @@ pub use net::{navigate, replace_route};
 #[doc(hidden)]
 pub use nak_abi::nak_file::NakManifestSection;
 
-mod net;
+pub mod net;
 
 /// One mebibyte in bytes (`1024 * 1024`), for sizing regions in `nak_main!` such as `frame_arena_size = 4 * MB`.
 pub const MB: u32 = 1024 * 1024;
@@ -357,6 +357,21 @@ impl ArenaSink {
         // Arena and copy tolerates any overlap
         unsafe { ptr::copy(text.as_ptr(), locate(self.high), text.len()) };
         true
+    }
+
+    fn push_raw_down(&mut self, bytes: &[u8]) -> Option<u32> {
+        if bytes.len() > self.calculate_free_text_bytes() as usize {
+            return None;
+        }
+        self.high -= bytes.len() as u32;
+        // @SAFETY the len bytes below the old high lie inside the free part of the committed Frame Arena, and a body
+        // borrowed from the arena is copied with an overlap that copy tolerates
+        unsafe { ptr::copy(bytes.as_ptr(), locate(self.high), bytes.len()) };
+        Some(self.high)
+    }
+
+    fn rewind(&mut self, high: u32) {
+        self.high = high;
     }
 
     // @PERF Out-of-line like push_i32_down so mixed number and string tuples in write_text_parts
@@ -851,6 +866,14 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&Frame, &mut
         ext_len: 0,
         ext_capacity: 0,
     };
+    // @SAFETY A guest runs on one thread, and only the handles of `net` read the time and write the hook
+    unsafe {
+        (&raw mut net::FRAME_US).write(frame.0.timestamp_us);
+        if let Some(start_frame) = (&raw const net::START_FRAME).read() {
+            // @SAFETY ctx is the FrameContext of this frame, and `render` has not borrowed it yet
+            start_frame(ctx);
+        }
+    }
     let mut ui = Ui::new(sink, &frame.0);
     render(frame, &mut ui);
     let element_count = ui.element_count();
@@ -898,10 +921,10 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&Frame, &mut
         (*ctx).valid_h_min = valid_h_min;
         (*ctx).valid_h_end = valid_h_end;
     }
-    // @SAFETY A guest runs on one thread, and only `net::submit` writes the hooks
-    if let Some(hooks) = unsafe { (&raw const net::NET_HOOKS).read() } {
+    // @SAFETY A guest runs on one thread, and only `net::submit` writes the hook
+    if let Some(finish_frame) = unsafe { (&raw const net::FINISH_FRAME).read() } {
         // @SAFETY ctx is the FrameContext of this frame, whose borrow by `render` ended
-        unsafe { (hooks.finish_frame)(ctx) };
+        unsafe { finish_frame(ctx) };
     }
 }
 
@@ -1177,7 +1200,19 @@ fn move_slider<V: Copy + PartialEq>(
 }
 
 fn locate(addr: u32) -> *mut u8 {
-    ptr::with_exposed_provenance_mut(addr as usize)
+    #[cfg(not(test))]
+    let base = 0;
+    #[cfg(test)]
+    let base = tests::GUEST_MEMORY.load(Ordering::Relaxed);
+    ptr::with_exposed_provenance_mut(base + addr as usize)
+}
+
+fn find_address(pointer: *const u8) -> u32 {
+    #[cfg(not(test))]
+    let base = 0;
+    #[cfg(test)]
+    let base = tests::GUEST_MEMORY.load(Ordering::Relaxed);
+    (pointer.expose_provenance() - base) as u32
 }
 
 const fn next_frame_gen(prev: u32) -> u32 {
@@ -1189,6 +1224,11 @@ const fn next_frame_gen(prev: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
+    use core::sync::atomic::AtomicUsize;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
     use super::*;
 
     const EARLIEST_REDRAW_US: u64 = 5_000;
@@ -1196,11 +1236,21 @@ mod tests {
     const WRITTEN_FRAME: u32 = 5;
     const NEXT_FRAME: u32 = 6;
 
+    /// Host base address corresponding to guest address `0` during `net` unit tests.
+    pub(crate) static GUEST_MEMORY: AtomicUsize = AtomicUsize::new(0);
+    static STATICS: Mutex<()> = Mutex::new(());
+
+    /// Serializes host unit tests that mutate shared guest memory, heap state, or `net` statics.
+    pub(crate) fn lock_statics() -> MutexGuard<'static, ()> {
+        STATICS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     // Catches a redraw time that loses to a later one or to a 0 asked in the same frame, or that
     // never reaches the FrameContext the Host reads.
     #[test]
     fn a_frame_hands_the_host_the_earliest_nonzero_redraw_time_it_asked_for() {
         let mut ctx = FrameContext::default();
+        let _statics = lock_statics();
         // @SAFETY ctx is a live FrameContext and the frame writes no element and no text, so the
         // sink never touches an address of the Frame Arena
         unsafe {
@@ -1222,6 +1272,7 @@ mod tests {
             viewport_h: 500,
             ..FrameContext::default()
         };
+        let _statics = lock_statics();
         // @SAFETY ctx is a live FrameContext and the frame writes no element and no text, so the
         // sink never touches an address of the Frame Arena
         unsafe {
@@ -1244,6 +1295,7 @@ mod tests {
     #[test]
     fn a_frame_hands_the_host_the_earliest_nonzero_wake_time_apart_from_its_redraw_time() {
         let mut ctx = FrameContext::default();
+        let _statics = lock_statics();
         // @SAFETY ctx is a live FrameContext and the frame writes no element and no text, so the
         // sink never touches an address of the Frame Arena
         unsafe {

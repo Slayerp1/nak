@@ -655,7 +655,7 @@ pub(super) fn build_call_job(ticket: u64, wire_op: u8, instance: u64, now: Insta
         flags: 0,
         instance,
         slug: String::new(),
-        path: "/items".to_owned(),
+        path: bytes::Bytes::from_static(b"/items"),
         meta: Vec::new(),
         body: bytes::Bytes::new(),
         content_type: 0,

@@ -1,16 +1,51 @@
-//! Per-frame guest request buffer and the `FrameContext` submission hook.
-//! Guests that do not submit requests drop both the static buffers and the hook at link time.
+//! Origin server requests (`Query` and `Action`) and in-app View navigation (`navigate` and `replace_route`).
+//!
+//! [`Query`] reads data from the server the app was loaded from and [`Action`] sends state-changing requests. Both are
+//! 8-byte handles stored in the `App` state of `nak_main!` so responses persist across frames. Call [`Query::fetch`] in
+//! every `render` that displays the data, inspect [`Query::data`], [`Query::is_loading`], [`Query::error`], and
+//! [`Query::error_body`] in the same frame, and the Host runs `render` again once the response arrives.
+//!
+//! For search boxes and filters whose request changes on every keystroke, call [`Query::fetch_swr`] to keep the
+//! previous answer visible while the updated request loads. For fields that save while the user types, keep one
+//! [`Action`] per field alongside a dirty flag in `App`, poll [`Action::take_completed`] ahead of [`Action::send`],
+//! and clear the dirty flag once `send` returns `true`.
+//!
+//! Each active handle allocates a 32 KiB receive buffer from the persistent heap on its first request (or the size set
+//! by `reserve`), and up to 256 handles can hold slots at once. Because `nak_main!` defaults `heap_size` to 1 MB
+//! (enough for roughly 30 default 32 KiB buffers), apps keeping more handles raise `heap_size` in `nak_main!`. Answers
+//! exceeding a `Query`'s buffer succeed automatically on a second round trip at the server's reported size, which
+//! [`Query::reserve`] avoids.
+//!
+//! Guests that omit `Query`, `Action`, and `navigate` drop all request tables and frame hooks at link time.
 
 use core::mem;
 use core::ptr;
 
-use nak_abi::frame::FrameContext;
+use nak_abi::frame::{FRAME_OUTPUT_REQUEST_REDRAW, FrameContext};
 use nak_abi::queue::{MAX_SQES, OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, Sqe};
 use nak_abi::wire::MAX_ROUTE_LEN;
 
-// @PERF Plain `static mut` written only by `submit`, so LLVM folds `NET_HOOKS` to `None` in guests that do not submit
-// requests. An atomic load would survive dead-code elimination in `run_frame`
-pub(crate) static mut NET_HOOKS: Option<NetHooks> = None;
+pub use nak_abi::wire::{CONTENT_BYTES, CONTENT_JSON, CONTENT_POD, CONTENT_POSTCARD, CONTENT_UTF8};
+
+pub use action::Action;
+pub use payload::{NetError, Payload, TransportError};
+pub use query::Query;
+pub use request::{IntoRequest, PathSource, Request, encode, req};
+
+mod action;
+mod blocks;
+mod payload;
+mod query;
+mod request;
+mod slots;
+
+// @PERF Plain `static mut`s let LLVM fold an unwritten hook to `None`. `submit` writes `FINISH_FRAME`, while only
+// `Query` and `Action` write `START_FRAME`, so a guest that only calls `navigate` omits the CQE drain at link time. An
+// atomic load would survive dead-code elimination in `run_frame`
+pub(crate) static mut START_FRAME: Option<unsafe fn(*mut FrameContext)> = None;
+pub(crate) static mut FINISH_FRAME: Option<unsafe fn(*mut FrameContext)> = None;
+/// Current frame timestamp in microseconds, written by `run_frame` and read by `Query` and `Action`.
+pub(crate) static mut FRAME_US: u64 = 0;
 // @SAFETY Any bytes make a valid `Sqe`, zeros included. A guest runs on one thread, and every access goes through a raw
 // pointer without a reference to the static
 static mut SQE_BUF: [Sqe; MAX_SQES as usize] = unsafe { mem::zeroed() };
@@ -38,11 +73,6 @@ pub fn replace_route(route: &str) {
     write_route(route, SQE_REPLACE_ROUTE);
 }
 
-#[derive(Copy, Clone)]
-pub(crate) struct NetHooks {
-    pub(crate) finish_frame: unsafe fn(*mut FrameContext),
-}
-
 /// Appends `sqe` to this frame's submission list and returns `true` if queued. A route or scroll submission overwrites
 /// any earlier submission with the same opcode in this frame.
 pub(crate) fn submit(sqe: Sqe) -> bool {
@@ -50,9 +80,7 @@ pub(crate) fn submit(sqe: Sqe) -> bool {
     // @SAFETY A guest runs on one thread, `len` stays at most `MAX_SQES`, and every slot read or written lies below it
     // inside `SQE_BUF`
     unsafe {
-        (&raw mut NET_HOOKS).write(Some(NetHooks {
-            finish_frame: write_sqe_list,
-        }));
+        (&raw mut FINISH_FRAME).write(Some(write_sqe_list));
         let buf = (&raw mut SQE_BUF).cast::<Sqe>();
         let len = (&raw const SQE_LEN).read();
         let same_op = if replaces {
@@ -93,11 +121,15 @@ fn write_route(route: &str, flags: u16) {
     });
 }
 
-// Names the requests of the frame in `FrameContext`, which the Host reads once `render()` returns, and starts the list
-// of the next frame. The requests stay in `SQE_BUF` until the next frame writes over them
+// Publishes this frame's `Sqe` slice in `FrameContext` for Host Pass 0 and resets `SQE_LEN` for the next frame while
+// leaving `SQE_BUF` intact through Pass 0. Pending cancels that lacked room schedule the next frame so `start_frame`
+// flushes them
 unsafe fn write_sqe_list(ctx: *mut FrameContext) {
     // @SAFETY `run_frame` passes the FrameContext of the frame after `render` returned, and a guest runs on one thread
     unsafe {
+        if slots::has_pending_cancels() {
+            (*ctx).output_flags |= FRAME_OUTPUT_REQUEST_REDRAW;
+        }
         let len = (&raw const SQE_LEN).read();
         (*ctx).sqe_offset = if len == 0 {
             0
@@ -108,3 +140,6 @@ unsafe fn write_sqe_list(ctx: *mut FrameContext) {
         (&raw mut SQE_LEN).write(0);
     }
 }
+
+#[cfg(test)]
+mod tests;

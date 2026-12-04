@@ -128,7 +128,7 @@ fn write_bar(ui: &mut Ui, app: &App, has_sidebar: bool, has_inline_nav: bool) {
         .border_bottom(theme.border, 1)
         .takes_pointer();
     ui.row(bar, |ui| {
-        ui.text(Style::new().bold().font_size(20), "Field Notes");
+        ui.text(Style::new().bold().font_size(20), "Responsive");
         if has_inline_nav {
             let group = ui.style_choice_group().row();
             write_sections(ui, app, group);
@@ -304,5 +304,5 @@ nak_main!(
         renders: 0,
         filter: TextBuffer::new(),
     },
-    title = "Field Notes"
+    title = "Responsive"
 );

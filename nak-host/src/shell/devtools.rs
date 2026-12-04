@@ -661,9 +661,9 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     write_row(ui, "address", &guest.format_address_without_key());
     write_key_row(ui, view);
     if let Some(timings) = guest.get_timings() {
-        write_us_row(ui, "connect", timings.connect_us);
-        write_us_row(ui, "first byte", timings.first_byte_us);
-        write_us_row(ui, "total", timings.total_us);
+        write_ms_row(ui, "connect", timings.connect_us);
+        write_ms_row(ui, "first byte", timings.first_byte_us);
+        write_ms_row(ui, "total", timings.total_us);
     }
     if let Some(tx) = guest.tx_bytes()
         && let Some(rx) = guest.rx_bytes()
@@ -687,7 +687,7 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     write_row(ui, "app id", &format_hex(&header.app_id));
     write_row(ui, "app version", header.app_version);
     write_row(ui, "pubkey", &format_hex(&header.pubkey[..8]));
-    write_us_row(ui, "verify", guest.get_verify_us());
+    write_ms_row(ui, "verify", guest.get_verify_us());
 }
 
 // The panel does not scroll, so it shows the newest lines that fit, each cut to one line, under the count of the older
@@ -740,6 +740,10 @@ fn write_unloaded_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, page_source:
 
 fn write_us_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, us: f64) {
     write_row(ui, key, format_args!("{us:.1} {MICROSECONDS}"));
+}
+
+fn write_ms_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, us: f64) {
+    write_row(ui, key, format_args!("{:.2} ms", us / 1000.0));
 }
 
 fn write_kb_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, bytes: u64) {

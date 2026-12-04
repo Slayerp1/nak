@@ -64,7 +64,7 @@ const PIN_PAGE_MAX_WIDTH: u16 = 720;
 const PIN_PAGE_GAP: u16 = 16;
 const KEY_LINE_GAP: u16 = 4;
 const KEY_GROUP_DIGITS: usize = 8;
-const KEY_DOT_SIZE: u16 = 5;
+const KEY_DOT_SIZE: u16 = 6;
 const KEY_DOT_GAP: u16 = 2;
 const KEY_DOT_COLORS: [u32; 16] = [
     0xE619_4BFF,

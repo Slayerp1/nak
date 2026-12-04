@@ -4523,11 +4523,12 @@ fn a_pressed_paint_on_a_target_without_an_id_does_not_make_it_pressable_and_with
 // unused, and a tab that draws its dots where they do not fit beside a title
 #[test]
 fn a_tab_draws_its_three_dots_only_where_they_fit_and_keeps_every_child_inside_its_box() {
+    let [inactive_from, active_from] = find_narrowest_tabs_with_dots();
     let cases = [
-        (32, true, false),
-        (32, false, true),
-        (52, true, false),
-        (53, true, true),
+        (inactive_from - 1, false, false),
+        (inactive_from, false, true),
+        (active_from - 1, true, false),
+        (active_from, true, true),
         (80, false, true),
     ];
     for (width, active, has_dots) in cases {
@@ -4571,6 +4572,24 @@ fn a_tab_draws_its_three_dots_only_where_they_fit_and_keeps_every_child_inside_i
             "{width} {active}"
         );
     }
+}
+
+// The narrowest inactive and active tab whose padding, dots, close button and gaps leave a title one pixel wide, read
+// off an 80 pixel active tab
+fn find_narrowest_tabs_with_dots() -> [u16; 2] {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().row(), |ui| {
+        ui.tab(TAB, TAB_CLOSE, "a tab", 80, true, Some(TAB_DOT_COLORS));
+    });
+    solve_at(&mut solver, 400, 0);
+    let tab = find_element(&solver, TAB);
+    let element = solver.elements()[tab];
+    let dots = collect_subtree(&solver, tab)[0];
+    let dots_w = solver.get_node_rect(dots).w as u16;
+    let close_w = solver.get_node_rect(find_element(&solver, TAB_CLOSE)).w as u16;
+    let inactive_from = element.padding[1] + element.padding[3] + dots_w + element.gap + 1;
+    [inactive_from, inactive_from + element.gap + close_w]
 }
 
 // Catches an owner taken as the element itself, which leaves a track that does not take the pointer dark under the label of

@@ -154,7 +154,7 @@ pub const TAB_FONT_SIZE: u16 = 14;
 pub const CHOICE_GROUP_SPACING: u16 = 3;
 /// The minimum width in pixels the Host window bar gives an inactive `Ui::tab`. Beside the dots, its label holds
 /// any capital letter at `TAB_FONT_SIZE` in the Host font.
-pub const INACTIVE_TAB_MIN_WIDTH: u16 = 42;
+pub const INACTIVE_TAB_MIN_WIDTH: u16 = 44;
 /// The width in pixels from which `Ui::tab` gives a tab a close button whether it is `active` or not.
 pub const CLOSABLE_TAB_MIN_WIDTH: u16 = 80;
 /// The color the Host paints behind selected text, `0xRRGGBBAA`.
@@ -200,7 +200,7 @@ const PROGRESS_BAR_HEIGHT: u16 = 8;
 const PROGRESS_BAR_RADIUS: u16 = 4;
 const TAB_PADDING: u16 = 6;
 const TAB_GAP: u16 = 4;
-const TAB_DOT_SIZE: u16 = 5;
+const TAB_DOT_SIZE: u16 = 6;
 const TAB_DOT_GAP: u16 = 2;
 const TAB_DOTS_WIDTH: u16 = 2 * TAB_DOT_SIZE + TAB_DOT_GAP;
 const TAB_CLOSE_SIZE: u16 = 20;
@@ -565,8 +565,8 @@ impl<S: ElementSink> Ui<S> {
         self.write_state_button(to_icon_button(BUTTON_STYLE), label, variant, state);
     }
 
-    /// Writes a tab of the Host window bar `width` pixels wide with `id`. With `dot_colors`, draws three 5 pixel dots in a
-    /// triangle before `label` from 29 pixels wide, or from 53 when `active`. Draws `label` in the width
+    /// Writes a tab of the Host window bar `width` pixels wide with `id`. With `dot_colors`, draws three 6 pixel dots in a
+    /// triangle before `label` from 31 pixels wide, or from 55 when `active`. Draws `label` in the width
     /// `calculate_tab_label_width` leaves when above 0, cut with `…` when wider. Adds a close button with `close_id` when
     /// `active` is `true` or `width` is 80 pixels or more.
     pub fn tab(

@@ -91,6 +91,8 @@ pub(super) struct Conn {
     pub(super) publisher    : Option<[u8; 32]>,
     pub(super) not_after    : Option<u64>,
     pub(super) connected_at : Option<Instant>,
+    /// The first turn that found the delegation of the connection expired, from which it drains its sent jobs.
+    pub(super) expired_at   : Option<Instant>,
 }
 
 impl Conn {
@@ -101,6 +103,7 @@ impl Conn {
             publisher: None,
             not_after: None,
             connected_at: None,
+            expired_at: None,
         }
     }
 
@@ -142,6 +145,15 @@ impl Conn {
         match &self.link {
             Link::Quic(quic) => quic.connection.accepted_0rtt(),
             Link::Tcp(_) => true,
+        }
+    }
+
+    /// Drops the request bytes and the read allowances of the early streams of a QUIC connection whose server rejected
+    /// 0-RTT, since the server did not open those streams and their jobs go out again on 1-RTT.
+    pub(super) fn forget_early(&mut self) {
+        if let Link::Quic(quic) = &mut self.link {
+            quic.unsent.clear();
+            quic.demands.clear();
         }
     }
 

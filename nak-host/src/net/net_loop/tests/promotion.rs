@@ -406,7 +406,7 @@ fn a_quic_only_call_waits_for_the_quic_handshake_under_way_and_goes_out_on_quic(
     rig.race(vec![rig.create_job(1)], rig.build_quic_client());
     rig.win_on_tcp();
     let mut quic_only = build_call_job(2, WIRE_OP_QUERY, 1, rig.now);
-    if let JobKind::Call(call) = &mut quic_only.kind {
+    if let JobKind::Query(call) = &mut quic_only.kind {
         call.flags = SQE_QUIC_ONLY;
     }
     rig.net_loop.transports = Transports::BOTH;
@@ -451,7 +451,7 @@ fn a_quic_connection_pings_at_its_keep_alive_time_while_a_long_call_is_out() {
     );
     let mut long = build_call_job(3, WIRE_OP_QUERY, 1, rig.now);
     long.deadline = Some(rig.now + Duration::from_secs(60));
-    if let JobKind::Call(call) = &mut long.kind {
+    if let JobKind::Query(call) = &mut long.kind {
         call.timeout = Duration::from_secs(60);
     }
     rig.find_origin().jobs.push(long);

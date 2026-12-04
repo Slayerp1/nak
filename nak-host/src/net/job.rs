@@ -18,8 +18,8 @@ use nak_abi::wire::{
     MAX_SLUG_LEN, MAX_STREAM_CHUNK_LEN, MUX_FILE_INITIAL_CREDIT, NAK1_WIRE_VERSION,
     OUTCOME_GATEWAY_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT, REQ_FLAG_0RTT, RequestHeader,
     ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_OVERSIZED, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM,
-    WIRE_OP_OPEN_APP, WIRE_OP_QUERY, WIRE_OP_STREAM, is_valid_slug,
-    validate_flight1_response_header, validate_response_header,
+    WIRE_OP_OPEN_APP, WIRE_OP_STREAM, is_valid_slug, validate_flight1_response_header,
+    validate_response_header,
 };
 
 use super::connection::StreamKey;
@@ -34,22 +34,23 @@ const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
 const HEAD_CAPACITY: usize = FLIGHT1_RESPONSE_SIZE + MAX_SLUG_LEN;
 const ROOT_PATH: &str = "/";
 const LONG_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const SEND_TIERS: u8 = 3;
 
 #[derive(Clone, Debug)]
 pub(super) enum JobKind {
     Load,
     Symbols { slug: String },
-    Call(Box<CallRequest>),
+    Query(Box<CallRequest>),
+    Action(Box<CallRequest>),
     Stream(Box<CallRequest>),
 }
 
 impl JobKind {
-    /// Selects `JobKind::Stream` for `WIRE_OP_STREAM` and `JobKind::Call` for unary guest requests.
     pub(super) fn from_request(request: Box<CallRequest>) -> Self {
-        if request.wire_op == WIRE_OP_STREAM {
-            Self::Stream(request)
-        } else {
-            Self::Call(request)
+        match request.wire_op {
+            WIRE_OP_STREAM => Self::Stream(request),
+            WIRE_OP_ACTION => Self::Action(request),
+            _ => Self::Query(request),
         }
     }
 }
@@ -92,7 +93,7 @@ pub(super) struct Job {
 impl Job {
     pub(super) fn new(ticket: u64, kind: JobKind, route: &str, now: Instant) -> Self {
         let deadline = match &kind {
-            JobKind::Call(call) | JobKind::Stream(call) => call.deadline,
+            JobKind::Query(call) | JobKind::Action(call) | JobKind::Stream(call) => call.deadline,
             JobKind::Load | JobKind::Symbols { .. } => now + LOAD_TIMEOUT,
         };
         Self {
@@ -143,7 +144,7 @@ impl Job {
                 };
                 [&header.to_le_bytes()[..], slug.as_bytes()].concat()
             }
-            JobKind::Call(call) | JobKind::Stream(call) => {
+            JobKind::Query(call) | JobKind::Action(call) | JobKind::Stream(call) => {
                 let header = RequestHeader {
                     wire_version: NAK1_WIRE_VERSION,
                     wire_op: call.wire_op,
@@ -162,7 +163,9 @@ impl Job {
 
     pub(super) fn request_body(&self) -> Bytes {
         match &self.kind {
-            JobKind::Call(call) | JobKind::Stream(call) => call.body.clone(),
+            JobKind::Query(call) | JobKind::Action(call) | JobKind::Stream(call) => {
+                call.body.clone()
+            }
             JobKind::Load | JobKind::Symbols { .. } => Bytes::new(),
         }
     }
@@ -171,7 +174,7 @@ impl Job {
     /// without buffering more, and a stream grants the window that its chunks return at the hand-off.
     pub(super) fn calculate_response_credit(&self) -> u32 {
         match &self.kind {
-            JobKind::Call(call) => call.recv_len + 1,
+            JobKind::Query(call) | JobKind::Action(call) => call.recv_len + 1,
             JobKind::Stream(_) => MAX_STREAM_CHUNK_LEN,
             JobKind::Load | JobKind::Symbols { .. } => MUX_FILE_INITIAL_CREDIT,
         }
@@ -181,7 +184,7 @@ impl Job {
     /// A stream whose head is not `OK` reads its answer within `recv_len` as a call does.
     pub(super) fn read_window(&self) -> u32 {
         match &self.kind {
-            JobKind::Call(_) => 0,
+            JobKind::Query(_) | JobKind::Action(_) => 0,
             JobKind::Stream(call) => call.recv_len.min(MAX_STREAM_CHUNK_LEN) + 1,
             JobKind::Load | JobKind::Symbols { .. } => MUX_FILE_INITIAL_CREDIT,
         }
@@ -194,11 +197,10 @@ impl Job {
         }
         match &self.kind {
             JobKind::Load | JobKind::Symbols { .. } => true,
-            JobKind::Stream(_) => false,
-            JobKind::Call(call) => {
+            JobKind::Action(_) | JobKind::Stream(_) => false,
+            JobKind::Query(call) => {
                 let len = REQUEST_SIZE + call.slug.len() + call.path.len() + call.body.len();
-                call.wire_op == WIRE_OP_QUERY
-                    && call.meta.is_empty()
+                call.meta.is_empty()
                     && call.flags & SQE_NO_0RTT == 0
                     && len <= MAX_0RTT_REPLAY_BYTES
             }
@@ -207,7 +209,9 @@ impl Job {
 
     pub(super) fn is_quic_only(&self) -> bool {
         match &self.kind {
-            JobKind::Call(call) | JobKind::Stream(call) => call.flags & SQE_QUIC_ONLY != 0,
+            JobKind::Query(call) | JobKind::Action(call) | JobKind::Stream(call) => {
+                call.flags & SQE_QUIC_ONLY != 0
+            }
             JobKind::Load | JobKind::Symbols { .. } => false,
         }
     }
@@ -216,7 +220,7 @@ impl Job {
     /// keep-alive pings.
     pub(super) fn needs_keep_alive(&self) -> bool {
         match &self.kind {
-            JobKind::Call(call) => call.timeout > LONG_CALL_TIMEOUT,
+            JobKind::Query(call) | JobKind::Action(call) => call.timeout > LONG_CALL_TIMEOUT,
             JobKind::Stream(_) => true,
             JobKind::Load | JobKind::Symbols { .. } => false,
         }
@@ -224,24 +228,68 @@ impl Job {
 
     /// Returns `true` for a call or a stream of a guest, whose pin binds the job and leaves the origin alone.
     pub(super) fn is_guest_request(&self) -> bool {
-        matches!(&self.kind, JobKind::Call(_) | JobKind::Stream(_))
+        match &self.kind {
+            JobKind::Query(_) | JobKind::Action(_) | JobKind::Stream(_) => true,
+            JobKind::Load | JobKind::Symbols { .. } => false,
+        }
     }
 
-    pub(super) fn is_action(&self) -> bool {
-        matches!(&self.kind, JobKind::Call(call) if call.wire_op == WIRE_OP_ACTION)
+    /// Returns `true` for the open of a guest stream, which counts toward `MAX_STREAM_JOBS` of a connection.
+    pub(super) fn opens_stream(&self) -> bool {
+        match &self.kind {
+            JobKind::Stream(_) => true,
+            JobKind::Load | JobKind::Symbols { .. } | JobKind::Query(_) | JobKind::Action(_) => {
+                false
+            }
+        }
+    }
+
+    /// The order in which `send_jobs` opens the waiting jobs of a connection. A load and a symbol table go first, then
+    /// the calls of the guests, then their streams.
+    pub(super) fn send_tier(&self) -> u8 {
+        match &self.kind {
+            JobKind::Load | JobKind::Symbols { .. } => 0,
+            JobKind::Query(_) | JobKind::Action(_) => 1,
+            JobKind::Stream(_) => 2,
+        }
+    }
+
+    /// Returns `true` for a request of a guest, whose `Busy` retries spend the bucket of its origin. A load and a symbol
+    /// table retry while the guests of the origin spent it.
+    pub(super) fn uses_busy_bucket(&self) -> bool {
+        match &self.kind {
+            JobKind::Query(_) | JobKind::Action(_) | JobKind::Stream(_) => true,
+            JobKind::Load | JobKind::Symbols { .. } => false,
+        }
+    }
+
+    /// Returns `true` for an `ACTION`, which the server may run once its request arrived whole, so a dropped instance
+    /// leaves it open as an orphan for up to `ORPHAN_ACTION_WAIT`.
+    pub(super) fn outlives_its_instance(&self) -> bool {
+        match &self.kind {
+            JobKind::Action(_) => true,
+            JobKind::Load | JobKind::Symbols { .. } | JobKind::Query(_) | JobKind::Stream(_) => {
+                false
+            }
+        }
     }
 
     pub(super) fn instance(&self) -> Option<u64> {
         match &self.kind {
-            JobKind::Call(call) | JobKind::Stream(call) => Some(call.instance),
+            JobKind::Query(call) | JobKind::Action(call) | JobKind::Stream(call) => {
+                Some(call.instance)
+            }
             JobKind::Load | JobKind::Symbols { .. } => None,
         }
     }
 
     /// Returns `true` when a stream reset with `ERR_BUSY` is safe to retry. `nakd` emits `ERR_BUSY` resets after running
-    /// the handler, so `ACTION` requests do not retry, and a stream past its head ends with the reset.
+    /// the handler, so an `ACTION` does not retry, and a stream ends with the reset before its head and after it.
     pub(super) fn retries_busy_reset(&self) -> bool {
-        !self.is_action() && !self.is_streaming()
+        match &self.kind {
+            JobKind::Load | JobKind::Symbols { .. } | JobKind::Query(_) => true,
+            JobKind::Action(_) | JobKind::Stream(_) => false,
+        }
     }
 
     /// Returns `true` for a stream past its `OK` head, whose bytes wait in the job until the guest reads them.
@@ -354,7 +402,7 @@ impl Job {
                     read_load_head(&self.head, may_retry, is_root)
                 }
                 JobKind::Symbols { .. } => read_symbols_head(&self.head, may_retry),
-                JobKind::Call(call) | JobKind::Stream(call) => {
+                JobKind::Query(call) | JobKind::Action(call) | JobKind::Stream(call) => {
                     read_call_head(&self.head, call, may_retry)
                 }
             };
@@ -416,12 +464,19 @@ impl Job {
     }
 
     /// Allows one resend when a connection drops before any response byte arrives. Unsent jobs keep their retry, while a
-    /// sent `ACTION` does not resend because the server may already have executed it.
+    /// sent `ACTION` does not resend because the server may already have executed it. The open of a stream resends, so a
+    /// pooled connection that the server closed does not end it.
     pub(super) fn spend_retry(&mut self) -> bool {
         if self.sent.is_none() {
             return true;
         }
-        if self.first_byte_at.is_some() || self.is_reraced || self.is_action() {
+        let may_resend = match &self.kind {
+            JobKind::Load | JobKind::Symbols { .. } | JobKind::Query(_) | JobKind::Stream(_) => {
+                true
+            }
+            JobKind::Action(_) => false,
+        };
+        if self.first_byte_at.is_some() || self.is_reraced || !may_resend {
             return false;
         }
         self.is_reraced = true;
@@ -445,7 +500,9 @@ impl Job {
 
     fn fail(&self, error: LoadError) -> JobProgress {
         match self.kind {
-            JobKind::Load | JobKind::Call(_) | JobKind::Stream(_) => JobProgress::Failed(error),
+            JobKind::Load | JobKind::Query(_) | JobKind::Action(_) | JobKind::Stream(_) => {
+                JobProgress::Failed(error)
+            }
             JobKind::Symbols { .. } => JobProgress::Done(Reply::Symbols(None)),
         }
     }

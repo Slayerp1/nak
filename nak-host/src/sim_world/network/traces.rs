@@ -5,7 +5,7 @@ use bytes::Bytes;
 use super::{Answer, SimNet};
 use crate::net::{CallRequest, LoadPayload, LoadResult};
 use nak_abi::queue::CQE_MORE;
-use nak_abi::wire::{TRANSPORT_ERR_BUSY, WIRE_OP_QUERY, WIRE_OP_STREAM};
+use nak_abi::wire::{TRANSPORT_ERR_BUSY, WIRE_OP_ACTION, WIRE_OP_QUERY, WIRE_OP_STREAM};
 use nak_transport::{FALLBACK_DELAY, Transport};
 
 const ANTI_STARVATION: &str = "anti-starvation: a Load waits behind guest calls";
@@ -13,6 +13,7 @@ pub(super) const AT_MOST_ONCE: &str = "at-most-once: a handler ran twice";
 const BUSY_CONNECTION_PROBE: &str =
     "busy-connection probe: a busy connection was retired by the idle probe";
 const EXPIRY_DRAIN: &str = "expiry drain: an expired connection was held by a slow call";
+const ORPHAN_SHARE: &str = "orphan cap: orphan actions held the guest share of a connection";
 pub(super) const EARLY_DATA_CLEANUP: &str =
     "0-RTT reject cleanup: a rejected 0-RTT left bytes or demands behind";
 pub(super) const SLUG: &str = "app";
@@ -34,12 +35,14 @@ const EARLY_QUERIES: u64 = 33;
 const EARLY_BODY_LEN: usize = 16_000;
 /// The size of the first datagram of a QUIC client. A client with early data sends more before its handshake ends.
 const MIN_DATAGRAM_LEN: u64 = 1200;
+/// More orphans than `MAX_ORPHAN_ACTIONS` keeps, past the guest share of a connection.
+const ORPHAN_ACTIONS: u64 = 128;
+const ANSWER_WAIT: Duration = Duration::from_secs(1);
 const IMAGE: &[u8] = b"image";
 const TABLE: &[u8] = b"table";
 
 // Catches a Load that waits behind 128 unanswered guest calls of one origin and ends at its own timeout (W1)
 #[test]
-#[should_panic(expected = "anti-starvation: a Load waits behind guest calls")]
 fn a_load_finishes_within_its_deadline_while_128_guest_calls_wait_on_the_connection() {
     let mut sim = SimNet::new(1, Transport::Quic);
     sim.server().answer_unscripted(Answer::Hold);
@@ -62,7 +65,6 @@ fn a_load_finishes_within_its_deadline_while_128_guest_calls_wait_on_the_connect
 // Catches the `Busy` bucket of an origin, spent by the calls of a second View, which refuses the retry of a Load and of a
 // symbol fetch (C5)
 #[test]
-#[should_panic(expected = "anti-starvation: a Load waits behind guest calls")]
 fn a_load_and_a_symbol_fetch_retry_a_busy_reset_after_another_view_spent_the_busy_bucket() {
     let mut sim = SimNet::new(5, Transport::Tcp);
     let busy = Answer::Gateway {
@@ -104,7 +106,6 @@ fn a_load_and_a_symbol_fetch_retry_a_busy_reset_after_another_view_spent_the_bus
 // Catches a stream open that the client sends again after a `Busy` reset ahead of its head, which runs its handler twice
 // (W3)
 #[test]
-#[should_panic(expected = "at-most-once: a handler ran twice")]
 fn a_busy_reset_ahead_of_the_head_of_a_stream_runs_its_handler_once() {
     let mut sim = SimNet::new(3, Transport::Tcp);
     let open = Answer::Open {
@@ -122,7 +123,6 @@ fn a_busy_reset_ahead_of_the_head_of_a_stream_runs_its_handler_once() {
 // Catches the probe of a lost server that a call arms on a QUIC connection busy with a stream, so a gap of 300 ms in the
 // ACKs retires the connection and ends the stream (W2)
 #[test]
-#[should_panic(expected = "busy-connection probe: a busy connection was retired by the idle probe")]
 fn an_ack_gap_of_300_ms_leaves_the_quic_connection_of_an_open_stream_and_a_call_live() {
     let mut sim = SimNet::new(2, Transport::Quic);
     let open = Answer::Open {
@@ -145,7 +145,6 @@ fn an_ack_gap_of_300_ms_leaves_the_quic_connection_of_an_open_stream_and_a_call_
 
 // Catches an expired delegation whose connection a slow query keeps, so every new Load waits for that query (C1)
 #[test]
-#[should_panic(expected = "expiry drain: an expired connection was held by a slow call")]
 fn a_load_after_the_delegation_ends_waits_at_most_5_s_behind_a_slow_query() {
     let mut sim = SimNet::new(4, Transport::Tcp);
     sim.server().script("/slow", [Answer::Hold]);
@@ -162,10 +161,37 @@ fn a_load_after_the_delegation_ends_waits_at_most_5_s_behind_a_slow_query() {
     check_oracle(&mut sim, has_loaded, EXPIRY_DRAIN);
 }
 
+// Catches the orphan actions of a dropped View that keep the whole guest share of a connection, so a call of another
+// View waits for them up to 5 s (C2)
+#[test]
+fn a_call_of_another_view_goes_out_beside_the_orphan_actions_of_a_dropped_view() {
+    let mut sim = SimNet::new(6, Transport::Tcp);
+    sim.server().answer_unscripted(Answer::Hold);
+    for ticket in 1..=ORPHAN_ACTIONS {
+        let path = format!("/save/{ticket}");
+        let request = build_call(&sim, WIRE_OP_ACTION, &path, SLOW_CALL_TIMEOUT);
+        sim.client().call(sim.remote(), None, request, ticket);
+    }
+    sim.settle();
+    sim.client().drop_instance(1);
+    sim.settle();
+    sim.server().script("/items", [Answer::ok(b"items")]);
+    let ticket = ORPHAN_ACTIONS + 1;
+    let mut query = build_call(&sim, WIRE_OP_QUERY, "/items", CALL_TIMEOUT);
+    query.instance = 2;
+    sim.client().call(sim.remote(), None, query, ticket);
+    sim.advance(ANSWER_WAIT);
+    let results = sim.take_results();
+    let has_answer = (results.iter()).any(|result| {
+        result.ticket == ticket
+            && matches!(&result.payload, LoadPayload::Call(call) if call.body == b"items")
+    });
+    check_oracle(&mut sim, has_answer, ORPHAN_SHARE);
+}
+
 // Catches a 0-RTT reject that forgets the early jobs and keeps the request bytes their blocked stream had left, under a
 // stream id that a later stream of the connection opens again (C9)
 #[test]
-#[should_panic(expected = "0-RTT reject cleanup: a rejected 0-RTT left bytes or demands behind")]
 fn a_rejected_0rtt_leaves_no_request_bytes_or_read_allowance_of_its_early_streams() {
     let mut sim = SimNet::new(9, Transport::Quic);
     sim.client().load(sim.remote(), None, 1);

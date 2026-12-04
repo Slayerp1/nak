@@ -544,7 +544,7 @@ fn build_failure(ticket: u64, kind: &JobKind, error: &LoadError) -> LoadResult {
     let payload = match kind {
         JobKind::Load => LoadPayload::Load(Err(error.clone())),
         JobKind::Symbols { .. } => LoadPayload::Symbol(None),
-        JobKind::Call(_) | JobKind::Stream(_) => {
+        JobKind::Query(_) | JobKind::Action(_) | JobKind::Stream(_) => {
             LoadPayload::Call(CallResult::fail(error.to_transport_code()))
         }
     };

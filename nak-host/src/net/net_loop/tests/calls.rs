@@ -238,7 +238,7 @@ fn a_tcp_connection_pings_while_a_long_call_is_out_and_stops_after_it_ends() {
     let started = Instant::now();
     let mut long = build_call_job(1, WIRE_OP_QUERY, 1, started);
     long.deadline = Some(started + LONG_TIMEOUT);
-    if let JobKind::Call(call) = &mut long.kind {
+    if let JobKind::Query(call) = &mut long.kind {
         call.timeout = LONG_TIMEOUT;
     }
     let mut rig = start_rig(vec![long], started);
@@ -270,13 +270,13 @@ fn a_tcp_connection_pings_while_a_long_call_is_out_and_stops_after_it_ends() {
 fn a_call_of_40_s_that_waited_12_s_in_the_fifo_keeps_the_deadline_of_its_submit_and_its_keep_alive()
 {
     let submitted = Instant::now();
-    let JobKind::Call(mut call) = build_call_job(1, WIRE_OP_QUERY, 1, submitted).kind else {
+    let JobKind::Query(mut call) = build_call_job(1, WIRE_OP_QUERY, 1, submitted).kind else {
         unreachable!("the helper builds a call");
     };
     call.timeout = Duration::from_secs(40);
     call.deadline = submitted + call.timeout;
     let started = submitted + Duration::from_secs(12);
-    let job = Job::new(1, JobKind::Call(call), "/", started);
+    let job = Job::new(1, JobKind::Query(call), "/", started);
     assert_eq!(job.deadline, Some(submitted + Duration::from_secs(40)));
     assert!(job.needs_keep_alive());
 }
@@ -286,7 +286,7 @@ fn a_call_of_40_s_that_waited_12_s_in_the_fifo_keeps_the_deadline_of_its_submit_
 fn a_quic_only_call_fails_at_once_on_an_origin_live_on_tcp() {
     let started = Instant::now();
     let mut quic_only = build_call_job(1, WIRE_OP_QUERY, 1, started);
-    if let JobKind::Call(call) = &mut quic_only.kind {
+    if let JobKind::Query(call) = &mut quic_only.kind {
         call.flags = SQE_QUIC_ONLY;
     }
     let mut rig = start_rig(vec![quic_only], started);
@@ -663,7 +663,7 @@ pub(super) fn build_call_job(ticket: u64, wire_op: u8, instance: u64, now: Insta
         timeout: CALL_TIMEOUT,
         deadline: now + CALL_TIMEOUT,
     };
-    Job::new(ticket, JobKind::Call(Box::new(request)), "/", now)
+    Job::new(ticket, JobKind::from_request(Box::new(request)), "/", now)
 }
 
 pub(super) fn start_rig(jobs: Vec<Job>, now: Instant) -> ClientRig {

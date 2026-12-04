@@ -23,6 +23,7 @@ use super::*;
 use crate::sandbox::test_support::{NOP, TEST_KEY, counted_loop_image, sign_code};
 
 mod calls;
+mod soak;
 mod streams;
 
 const DYNAMIC_PORT_START: u16 = 49_152;

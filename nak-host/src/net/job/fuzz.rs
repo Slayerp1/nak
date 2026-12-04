@@ -2,7 +2,7 @@ use bytes::Bytes;
 
 use nak_abi::nak_file::MAX_IMAGE_SIZE;
 use nak_abi::queue::SQE_DROP_ERROR_BODY;
-use nak_abi::wire::MAX_CATALOG_SIZE;
+use nak_abi::wire::{MAX_CATALOG_SIZE, WIRE_OP_QUERY};
 
 use crate::net::{MAX_UTF8_LEN, find_whole_len};
 
@@ -39,11 +39,11 @@ pub(crate) fn play_job(data: &[u8]) {
             } else {
                 SQE_DROP_ERROR_BODY
             };
-            JobKind::Call(Box::new(build_fuzz_request(wire_op, flags, recv_len)))
+            JobKind::from_request(Box::new(build_fuzz_request(wire_op, flags, recv_len)))
         }
     };
     let is_load = matches!(kind, JobKind::Load);
-    let is_call = matches!(kind, JobKind::Call(_) | JobKind::Stream(_));
+    let is_call = !matches!(kind, JobKind::Load | JobKind::Symbols { .. });
     let route = if mode & 4 == 0 { "/hello" } else { ROOT_PATH };
     let now = Instant::now();
     let mut job = Job::new(1, kind, route, now);

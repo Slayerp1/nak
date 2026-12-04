@@ -17,15 +17,13 @@ use nak_abi::wire::{
 };
 use nak_transport::{FALLBACK_DELAY, Transport};
 
-/// The bugs the random scenario steers around, each removed from the list by the commit that fixes it.
-const OPEN_BUGS: &[Bug] = &[Bug::W1, Bug::W2, Bug::W3, Bug::C1, Bug::C5, Bug::C9];
 const SEEDS: Range<u64> = 0..20;
 const STEPS: usize = 24;
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY_LEN: u64 = 3000;
 const MAX_RECV_LEN: u64 = 4096;
 const MAX_WAIT_MS: u64 = 2000;
-/// The longest delay of the datagrams of the server while W2 is open, well inside the wait of the probe of a lost server.
+/// The longest delay of the datagrams of the server, inside the wait of the probe of a lost server.
 const MAX_DELAY_MS: u64 = 150;
 const SPLITS: [usize; 4] = [1, 3, 1000, 64 * 1024];
 const READ_LENS: [u32; 5] = [0, 1, 7, 4096, 64 * 1024];
@@ -79,29 +77,6 @@ fn run_random_scenario(seed: u64) -> Vec<String> {
     scenario.finish();
     scenario.check_endings(seed);
     scenario.sim.take_trace()
-}
-
-/// The open bugs of the network thread, named as in the whole review of slices a to e.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Bug {
-    /// A Load waits behind 120 or more guest calls of one connection.
-    W1,
-    /// The probe of a lost server retires a busy QUIC connection after a gap in its ACKs.
-    W2,
-    /// A `Busy` reset ahead of the head of a stream sends its open again.
-    W3,
-    /// A slow call holds a connection past the end of its delegation.
-    C1,
-    /// The `Busy` bucket of an origin refuses the retries of loads.
-    C5,
-    /// A rejected 0-RTT leaves request bytes in its connection.
-    C9,
-}
-
-impl Bug {
-    fn is_open(self) -> bool {
-        OPEN_BUGS.contains(&self)
-    }
 }
 
 struct Scenario {
@@ -161,7 +136,7 @@ impl Scenario {
                 body_len_hint: 0,
             },
             5 => Answer::BusyReset {
-                after_head: Bug::W3.is_open() || self.draws.below(2) == 0,
+                after_head: self.draws.below(2) == 0,
             },
             _ => Answer::Hold,
         };
@@ -214,7 +189,7 @@ impl Scenario {
             1 if !is_symbols => Answer::Kill {
                 after_head: self.draws.below(2) == 0,
             },
-            2 if !Bug::C5.is_open() => busy_reset,
+            2 => busy_reset,
             _ => Answer::Ok {
                 body: self.draw_body(),
                 split: self.draw_split(),
@@ -247,13 +222,13 @@ impl Scenario {
                 self.sim.server().delay_datagrams(delay);
             }
             2 if self.is_quic => self.sim.server().drop_datagrams(1),
-            3 if self.is_quic && !Bug::W2.is_open() => {
+            3 if self.is_quic => {
                 let gap = FALLBACK_DELAY + Duration::from_millis(self.draws.below(MAX_DELAY_MS));
                 self.sim.server().hold_datagrams(gap);
             }
-            4 if !Bug::C1.is_open() => self.sim.expire_delegation(),
-            5 if self.is_quic && !Bug::C9.is_open() => self.sim.server().reject_next_early_data(),
-            6 if !Bug::W1.is_open() => self.send_burst(),
+            4 => self.sim.expire_delegation(),
+            5 if self.is_quic => self.sim.server().reject_next_early_data(),
+            6 => self.send_burst(),
             _ => self.answer_one_held(),
         }
     }

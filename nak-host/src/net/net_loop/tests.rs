@@ -254,7 +254,7 @@ fn a_loop_that_stops_on_a_poll_error_fails_what_did_not_leave_as_a_connect_failu
         is_early: false,
     };
     origin.jobs[2].mark_sent(sent, 10);
-    let JobKind::Call(request) = call(4) else {
+    let JobKind::Query(request) = call(4) else {
         unreachable!("the helper builds a call");
     };
     let command = Command::Call {

@@ -91,6 +91,7 @@ pub(crate) const GPU_VARIABLE: &str = "NAK_GPU";
 const REQUIRE_GPU_VARIABLE: &str = "NAK_REQUIRE_GPU";
 const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
 const GUEST_BIN_DIR: &str = "target/riscv32im-unknown-none-elf/release";
+const GUEST_ELF_DIR_VARIABLE: &str = "NAK_GUEST_ELF_DIR";
 const HEADER_BYTES: usize = size_of::<NakHeader>();
 const E_SHOFF: usize = 32;
 const E_SHNUM: usize = 48;
@@ -301,6 +302,9 @@ const SHOWCASE_BANNER_ID: u64 = nak_ui::id("nak_ui::banner");
 
 pub(crate) fn build_guests() {
     static BUILD_GUESTS: Once = Once::new();
+    if env::var_os(GUEST_ELF_DIR_VARIABLE).is_some() {
+        return;
+    }
     BUILD_GUESTS.call_once(|| {
         let output = Command::new(env!("CARGO"))
             .current_dir(GUESTS_DIR)
@@ -321,8 +325,9 @@ pub(crate) fn build_guests() {
 }
 
 pub(crate) fn read_guest_elf(name: &str) -> Vec<u8> {
-    fs::read(Path::new(GUESTS_DIR).join(GUEST_BIN_DIR).join(name))
-        .expect("read the guest ELF, build guests/ first")
+    let dir = env::var_os(GUEST_ELF_DIR_VARIABLE)
+        .map_or_else(|| Path::new(GUESTS_DIR).join(GUEST_BIN_DIR), PathBuf::from);
+    fs::read(dir.join(name)).expect("read the guest ELF, build guests/ first")
 }
 
 fn build_column(pictures: &[UiElement]) -> Vec<UiElement> {

@@ -1539,7 +1539,7 @@ fn measure_doom_timedemo() {
     }
     times.sort_by(f64::total_cmp);
     println!(
-        "doom timedemo: best {:.1} ms, median {:.1} ms",
+        "doom timedemo: {:.3} ms best, {:.3} ms median, {runs} runs",
         times[0],
         times[times.len() / 2]
     );

@@ -52,6 +52,7 @@ const JPEG_EOI: u8 = 0xD9;
 const JPEG_DHT: u8 = 0xC4;
 const JPEG_DQT: u8 = 0xDB;
 const JPEG_APP1: u8 = 0xE1;
+const JPEG_APP2: u8 = 0xE2;
 const JPEG_MAX_MCU_SIDE: u32 = 32;
 const JPEG_FACTOR_3_MCU_SIDE: u32 = 24;
 const JPEG_TABLE_HEAD_BITS: u8 = 0x13;
@@ -59,11 +60,22 @@ const JPEG_HUFFMAN_COUNTS: usize = 16;
 const JPEG_MAX_HUFFMAN_SYMBOLS: usize = 256;
 const JPEG_QUANT_VALUES: usize = 64;
 const EXIF_HEAD: &[u8] = b"Exif\0\0";
+const ICC_HEAD: &[u8] = b"ICC_PROFILE\0";
+const ICC_CHUNK_FIELDS_BYTES: usize = 2;
+const XMP_EXTENSION_HEAD: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
+const XMP_EXTENSION_FIELDS_BYTES: usize = 40;
+const GAIN_MAP_HEAD: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
+const GAIN_MAP_VERSION_BYTES: usize = 4;
 const MAX_JPEG_SEGMENTS: usize = 4096;
 const MAX_JPEG_HUFFMAN_TABLES: usize = 64;
 const MAX_JPEG_QUANT_TABLES: usize = 64;
 const MAX_JPEG_FILE_HUFFMAN_TABLES: usize = 4096;
 const MAX_JPEG_STRAY_BYTES: usize = 64 << 10;
+const MAX_JPEG_ICC_CHUNKS: usize = 255;
+const MAX_JPEG_ICC_BYTES: usize = 4 << 20;
+const MAX_JPEG_EXTENDED_XMP_SEGMENTS: usize = 1024;
+const MAX_JPEG_EXTENDED_XMP_BYTES: usize = 32 << 20;
+const MAX_JPEG_GAIN_MAPS: usize = 8;
 const PNG_CHUNK_FRAME_BYTES: usize = 12;
 const PNG_IHDR_LEN: usize = 13;
 const MAX_PNG_CHUNKS: usize = 4096;
@@ -602,7 +614,6 @@ pub(crate) fn parse_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
 
 /// Reads the size of a picture from its leading bytes using the walks of `parse_header` without invoking a decoder.
 /// The picture keeps this size until `parse_header` inspects the whole file, which may still reject it.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn read_prefix_size(bytes: &[u8]) -> PrefixSize {
     if bytes.starts_with(PNG_SIGNATURE) {
         read_png_prefix_size(bytes)
@@ -736,6 +747,7 @@ struct JpegMarkers {
     frame_components : u8,
     huffman_tables   : usize,
     exif             : Option<Range<usize>>,
+    metadata         : JpegMetadata,
 }
 
 impl JpegMarkers {
@@ -752,6 +764,73 @@ impl JpegMarkers {
         let mcu_h = (height.next_multiple_of(JPEG_MAX_MCU_SIDE))
             .max(height.next_multiple_of(JPEG_FACTOR_3_MCU_SIDE));
         2 * u64::from(self.frame_components) * u64::from(mcu_w) * u64::from(mcu_h)
+    }
+}
+
+// @SECURITY zune-jpeg 0.5.16-rc3 keeps every ICC chunk (`headers.rs:831`), every Extended XMP segment (`headers.rs:750`)
+// and every gain map record of an APP2 it reads, ahead of the first scan and behind it, and joins the Extended XMP once
+// more (`reassemble_extended_xmp`). A `Vec::push` that finds no memory ends the process, and tiny chunks cost an
+// allocation each, so the caps bound the count and the bytes. The count of an ICC chunk is one byte, so 255 chunks hold
+// a whole profile, and the largest profile of the Windows color folder, PSOuncoated_v3_FOGRA52.icc, has 2,195,580 B.
+// Extended XMP carries the depth map and the original of a phone portrait in a few MB and tens of MB at most, in
+// segments of up to 65,458 B, of which 32 MiB take 513. An Ultra HDR file writes one gain map record in its primary
+// image and one in its gain map image
+#[rustfmt::skip]
+#[derive(Clone, Copy, Default)]
+struct JpegMetadata {
+    icc_chunks   : usize,
+    icc_bytes    : usize,
+    xmp_segments : usize,
+    xmp_bytes    : usize,
+    gain_maps    : usize,
+}
+
+impl JpegMetadata {
+    // Sorts the segment as `parse_app1` and `parse_app2` of the crate do
+    fn count(&mut self, marker: u8, payload: &[u8]) -> Result<(), String> {
+        match marker {
+            JPEG_APP2
+                if payload.len() > ICC_HEAD.len() + ICC_CHUNK_FIELDS_BYTES
+                    && payload.starts_with(ICC_HEAD) =>
+            {
+                self.icc_chunks += 1;
+                self.icc_bytes += payload.len() - ICC_HEAD.len() - ICC_CHUNK_FIELDS_BYTES;
+            }
+            JPEG_APP2
+                if payload.len() >= GAIN_MAP_HEAD.len() + GAIN_MAP_VERSION_BYTES
+                    && payload.starts_with(GAIN_MAP_HEAD) =>
+            {
+                self.gain_maps += 1;
+            }
+            JPEG_APP1
+                if payload.len() >= XMP_EXTENSION_HEAD.len() + XMP_EXTENSION_FIELDS_BYTES
+                    && payload.starts_with(XMP_EXTENSION_HEAD) =>
+            {
+                self.xmp_segments += 1;
+                self.xmp_bytes +=
+                    payload.len() - XMP_EXTENSION_HEAD.len() - XMP_EXTENSION_FIELDS_BYTES;
+            }
+            _ => return Ok(()),
+        }
+        let caps = [
+            (self.icc_chunks, MAX_JPEG_ICC_CHUNKS, "ICC chunks"),
+            (self.icc_bytes, MAX_JPEG_ICC_BYTES, "B of ICC profile"),
+            (
+                self.xmp_segments,
+                MAX_JPEG_EXTENDED_XMP_SEGMENTS,
+                "Extended XMP segments",
+            ),
+            (
+                self.xmp_bytes,
+                MAX_JPEG_EXTENDED_XMP_BYTES,
+                "B of Extended XMP",
+            ),
+            (self.gain_maps, MAX_JPEG_GAIN_MAPS, "gain map records"),
+        ];
+        match caps.into_iter().find(|&(count, cap, _)| count > cap) {
+            Some((_, cap, what)) => Err(format!("more than {cap} {what}")),
+            None => Ok(()),
+        }
     }
 }
 
@@ -969,6 +1048,7 @@ fn walk_jpeg_markers(bytes: &[u8]) -> Result<JpegMarkers, BrokenImage> {
         frame_components: 0,
         huffman_tables: 0,
         exif: None,
+        metadata: JpegMetadata::default(),
     };
     let mut frame_marker = 0;
     let mut segments = 0;
@@ -1018,6 +1098,9 @@ fn walk_jpeg_markers(bytes: &[u8]) -> Result<JpegMarkers, BrokenImage> {
                 "more than {MAX_JPEG_SEGMENTS} segments ahead of the first scan"
             )));
         }
+        (markers.metadata)
+            .count(marker, payload)
+            .map_err(BrokenImage::BadHeader)?;
         match marker {
             JPEG_DHT => {
                 let most = MAX_JPEG_HUFFMAN_TABLES - markers.huffman_tables;
@@ -1429,7 +1512,9 @@ fn calculate_png_raw_bytes(info: &png::Info) -> u64 {
 }
 
 fn decode_jpeg(bytes: &[u8], pixels: &mut [u8]) -> Result<(), BrokenImage> {
-    check_jpeg_tables(bytes)?;
+    let markers = walk_jpeg_markers(bytes)?;
+    check_jpeg_tables(bytes, &markers)?;
+    check_jpeg_metadata(bytes, &markers)?;
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), build_jpeg_options());
     decoder.decode_headers().map_err(to_bad_body)?;
     if decoder.output_buffer_size() != Some(pixels.len()) {
@@ -1445,8 +1530,7 @@ fn decode_jpeg(bytes: &[u8], pixels: &mut [u8]) -> Result<(), BrokenImage> {
 // DHT the crate reads past the first scan starts at an FF C4 there, so the tables it would parse behind every such FF C4
 // bound what it parses, on top of the tables ahead of the scan. A segment that runs past the file is one the crate fails
 // to read
-fn check_jpeg_tables(bytes: &[u8]) -> Result<(), BrokenImage> {
-    let markers = walk_jpeg_markers(bytes)?;
+fn check_jpeg_tables(bytes: &[u8], markers: &JpegMarkers) -> Result<(), BrokenImage> {
     let Some(scan_start) = markers.scan_start else {
         return Ok(());
     };
@@ -1469,6 +1553,31 @@ fn check_jpeg_tables(bytes: &[u8]) -> Result<(), BrokenImage> {
             return Err(BrokenImage::BadBody(format!(
                 "more than {MAX_JPEG_FILE_HUFFMAN_TABLES} Huffman tables"
             )));
+        }
+    }
+    Ok(())
+}
+
+// The crate reads an APP1 or an APP2 behind the first scan at every FF E1 and FF E2 it meets there, so the segments
+// behind every such pair bound what it keeps, on top of the metadata ahead of the scan
+fn check_jpeg_metadata(bytes: &[u8], markers: &JpegMarkers) -> Result<(), BrokenImage> {
+    let Some(scan_start) = markers.scan_start else {
+        return Ok(());
+    };
+    let mut metadata = markers.metadata;
+    for marker in [JPEG_APP1, JPEG_APP2] {
+        for found in memchr::memmem::find_iter(&bytes[scan_start..], &[0xFF, marker]) {
+            let len_at = scan_start + found + 2;
+            let Some(&[high, low]) = bytes.get(len_at..len_at + 2) else {
+                break;
+            };
+            let end = len_at + usize::from(u16::from_be_bytes([high, low]));
+            let Some(payload) = bytes.get(len_at + 2..end) else {
+                continue;
+            };
+            metadata
+                .count(marker, payload)
+                .map_err(BrokenImage::BadBody)?;
         }
     }
     Ok(())

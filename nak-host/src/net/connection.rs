@@ -222,6 +222,17 @@ impl Conn {
         signals
     }
 
+    /// Clears the read demand cap on a QUIC `stream` and drains any buffered bytes so an admitted picture reads to
+    /// completion.
+    pub(super) fn clear_read_demand(&mut self, stream: StreamKey) -> Vec<Signal> {
+        let mut signals = Vec::new();
+        if let (Link::Quic(quic), StreamKey::Quic(id)) = (&mut self.link, stream) {
+            quic.demands.remove(&id);
+            read_quic_stream(&mut quic.connection, id, None, &mut signals);
+        }
+        signals
+    }
+
     /// Stops the receive half of `stream` with `code` and resets the send half if the request has not finished sending.
     pub(super) fn abandon(&mut self, stream: StreamKey, code: u32) {
         match (&mut self.link, stream) {

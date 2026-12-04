@@ -10,18 +10,20 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::data_dir::tests::TempDir;
-use crate::encoded_images::tests::{PNG, encode_png};
+use crate::encoded_images::tests::{PNG, build_dnl_jpeg, encode_png};
 use crate::encoded_images::{BrokenImage, EncodedId, EncodedPicture, IMAGE_CLOCK, parse_header};
 use crate::glyphs::HostFonts;
 use crate::gpu_primitive::{PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
 use crate::layout::tests::{
-    DeterministicAtlas, SCROLLED_LIST, TestArena, VIRTUAL_BOX, VIRTUAL_LIST_H, VIRTUAL_PAGE,
-    VIRTUAL_ROW_ESTIMATE, VIRTUAL_ROW_ID_NAME, VirtualGuest, build_list_frame, capture_host_frame,
-    collect_dot_colors, find_anchor, find_element, find_last_row_gap, has_cut_line,
+    DeterministicAtlas, PATH_RECORD, SCROLLED_LIST, TestArena, VIRTUAL_BOX, VIRTUAL_LIST_H,
+    VIRTUAL_PAGE, VIRTUAL_ROW_ESTIMATE, VIRTUAL_ROW_ID_NAME, VirtualGuest, build_list_frame,
+    build_path_picture, capture_host_frame, collect_dot_colors, find_anchor, find_element,
+    find_last_row_gap, has_cut_line,
 };
 use crate::layout::{GlyphBitmaps, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos};
 use crate::net::test_support::{
-    LocalServer, build_idle_client, build_recording_client, connect_client, wait_for_result,
+    LocalServer, SentCommands, build_idle_client, build_recording_client, connect_client,
+    wait_for_result,
 };
 use crate::net::{
     CatalogApp, Fetched, FetchedBody, FetchedCatalog, KeySource, LoadPayload, LoadResult,
@@ -34,11 +36,11 @@ use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::MAX_KEPT_BYTES;
 use crate::sandbox::test_support::{
     DATA_PICTURE, RODATA_PICTURE, TEST_KEY, build_blinking_picture_frame_image,
-    build_false_viewport_frame_image, build_holding_frame_image, build_overlapping_frame_image,
-    build_panic_image, build_picture_frame_image, build_ranged_frame_image, build_request,
-    build_requesting_frame_image, build_rescaling_frame_image, build_static_frame_image,
-    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
-    counted_output_loop_image, resign, set_heap_size,
+    build_ext_frame_image, build_false_viewport_frame_image, build_holding_frame_image,
+    build_overlapping_frame_image, build_panic_image, build_picture_frame_image,
+    build_ranged_frame_image, build_request, build_requesting_frame_image,
+    build_rescaling_frame_image, build_static_frame_image, build_timed_redraw_image,
+    build_waking_frame_image, counted_loop_image, counted_output_loop_image, resign, set_heap_size,
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use crate::scroll::{ScrollOffset, Scrollbar, TOP_FRAGMENT_ID, VERTICAL, calculate_glide_start};
@@ -353,17 +355,13 @@ impl View {
 
     pub(crate) fn render(&mut self, context: FrameContext, timings: &mut FrameTimings) {
         let settings = SettingsState::default();
-        if let Some(mut job) = self.dispatch_render(
-            context,
-            false,
-            &settings,
-            &mut DeterministicAtlas::default(),
-            timings,
-        ) {
-            job.may_hold = false;
-            let job = self.run_inline_job(job);
-            self.adopt_render(job, None, timings);
-        }
+        let atlas = &mut DeterministicAtlas::default();
+        self.render_without_hold(context, false, &settings, atlas, timings);
+    }
+
+    pub(crate) fn collect_picture_sizes(&self) -> Vec<u32> {
+        let pictures = self.solver.encoded_pictures();
+        pictures.iter().map(|picture| picture.size_word).collect()
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -4296,6 +4294,49 @@ pub(crate) fn open_picture_view(bytes: &[u8]) -> View {
     view
 }
 
+/// A View of a guest that shows the picture of each of `paths` in a box of 40 by 20 px, whose fetches went out on the
+/// recording client.
+pub(crate) fn open_path_picture_view(paths: &[&str]) -> (View, SentCommands) {
+    let [root, _] = build_picture_frame(&[]);
+    let mut elements = vec![root];
+    let mut offset = 0;
+    for path in paths {
+        elements.push(UiElement {
+            parent_idx: 0,
+            width: 40,
+            height: 20,
+            ..build_path_picture(offset, path.as_bytes())
+        });
+        offset += path.len() as u32;
+    }
+    let mut view = open_image(build_ext_frame_image(
+        &elements,
+        &PATH_RECORD,
+        paths.concat().as_bytes(),
+    ));
+    let (client, sent) = build_recording_client();
+    view.attach_test_origin(client);
+    view.render(build_picture_context(), &mut FrameTimings::default());
+    let view_rect = ClipRect::from_viewport(0, 0, 400, 300);
+    view.solve(
+        view_rect,
+        -1,
+        -1,
+        &mut HostFonts::new(),
+        &mut [GpuPrimitive::default(); 16],
+    );
+    view.start_picture_fetches(Instant::now());
+    (view, sent)
+}
+
+pub(crate) fn build_picture_file(body: Vec<u8>) -> CallResult {
+    CallResult {
+        outcome: CQE_OUTCOME_OK,
+        body,
+        ..CallResult::default()
+    }
+}
+
 /// A View of a guest that shows the picture in `bytes` from its `.rodata`, which its first frame decoded in its job.
 pub(crate) fn open_rodata_picture_view(bytes: &[u8]) -> View {
     let [root, picture] = build_picture_frame(bytes);
@@ -5431,6 +5472,53 @@ fn a_navigation_to_a_new_path_on_screen_drops_the_scroll_a_held_frame_asked_for(
     let navigation = build_route_list(b"/other", 0);
     run_holding_frame(&mut view, HOLD_AT_US + 1, false, Some(navigation));
     assert_eq!(view.scroll_target(), None);
+}
+
+// Catches a header of a picture by path that misses the frame on screen while a render job is out, and a frame of the
+// job that comes back without the size the header gave
+#[test]
+fn a_header_that_arrives_while_a_job_is_out_sizes_the_frame_on_screen_and_the_frame_of_the_job() {
+    let file = build_dnl_jpeg();
+    let size_word = parse_header(&file).unwrap().to_size_word();
+    let (mut view, sent) = open_path_picture_view(&["/a.jpg"]);
+    let ticket = sent.collect().pictures[0].0;
+    view.finish_call(ticket, build_picture_file(file));
+    assert_eq!(view.collect_picture_sizes(), [0]);
+    let mut job = dispatch_routed_job(&mut view);
+    job.may_hold = false;
+    let headers = view.take_path_headers(usize::MAX);
+    assert_eq!(headers.len(), 1);
+    assert!(view.accept_path_header(headers[0].id, parse_header(&headers[0].bytes)));
+    assert_eq!(view.collect_picture_sizes(), [size_word]);
+    job.run();
+    view.adopt_render(job, None, &mut FrameTimings::default());
+    assert_eq!(view.collect_picture_sizes(), [size_word]);
+}
+
+// Catches a picture by path whose pixels fail to decode and that the count of broken pictures of the View leaves out
+#[test]
+fn a_picture_by_path_that_fails_to_decode_counts_as_broken() {
+    let (mut view, sent) = open_path_picture_view(&["/a.png"]);
+    let ticket = sent.collect().pictures[0].0;
+    view.finish_call(ticket, build_picture_file(PNG.to_vec()));
+    let id = view.solver.encoded_pictures()[0].id;
+    assert_eq!(view.get_guest().unwrap().broken_images(), 0);
+    assert!(view.accept_decode(id, Err(BrokenImage::UnknownFormat)));
+    assert_eq!(view.get_guest().unwrap().broken_images(), 1);
+}
+
+// Catches a held frame whose check fails that keeps the broken pictures by path of the frame before it counted
+#[test]
+fn a_held_frame_that_fails_its_check_counts_no_broken_picture_by_path() {
+    let (mut view, _sent) = open_path_picture_view(&["/bad path.png"]);
+    assert_eq!(view.get_guest().unwrap().broken_images(), 1);
+    view.replace_guest_instance(&counted_output_loop_image(
+        1,
+        FRAME_OUTPUT_HOLD | 1 << (!FRAME_OUTPUT_ACTIVE_BITS).trailing_zeros(),
+    ));
+    run_holding_frame(&mut view, HOLD_AT_US, false, None);
+    assert!(matches!(view.state, ViewState::Failed(_)));
+    assert_eq!(view.get_guest().unwrap().broken_images(), 0);
 }
 
 // Catches a held frame that fails header validation leaving the previous frame visible behind the error banner

@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use bytes::{BufMut, Bytes, BytesMut};
 
 use nak_abi::wire::{
-    MAX_ROUTE_LEN, MAX_SQE_RECV_LEN, NAK1_WIRE_VERSION, RequestHeader, ResponseHeader, WireError,
-    is_valid_slug, validate_response_header,
+    MAX_ROUTE_LEN, NAK1_WIRE_VERSION, RequestHeader, ResponseHeader, WireError, is_valid_slug,
+    validate_response_header,
 };
 
 use crate::catalog::Catalog;
@@ -206,16 +206,18 @@ pub(crate) struct ResponseReader {
     body_len_hint : u32,
     received      : usize,
     is_capped     : bool,
+    max_body_len  : u32,
 }
 
 impl ResponseReader {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(max_body_len: u32) -> Self {
         Self {
             head: [0; RESPONSE_SIZE],
             head_len: 0,
             body_len_hint: 0,
             received: 0,
             is_capped: true,
+            max_body_len,
         }
     }
 
@@ -296,7 +298,7 @@ impl ResponseReader {
         if self.body_len_hint != u32::MAX {
             Some(self.body_len_hint as usize - self.received)
         } else if self.is_capped {
-            Some(MAX_SQE_RECV_LEN as usize - self.received)
+            Some(self.max_body_len as usize - self.received)
         } else {
             None
         }

@@ -315,7 +315,9 @@ impl ClientRig {
                     self.calls.push((result.ticket, call));
                     continue;
                 }
-                LoadPayload::Symbol(_) => unreachable!("the rows load images"),
+                LoadPayload::Symbol(_) | LoadPayload::PicturePrefix(_) => {
+                    unreachable!("the rows load images")
+                }
             };
             self.results.push((result.ticket, outcome));
         }

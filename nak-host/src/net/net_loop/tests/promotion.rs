@@ -6,7 +6,9 @@ use quinn_proto::crypto::rustls::QuicServerConfig;
 use quinn_proto::{Connection, ConnectionHandle, Dir, Event, ServerConfig, StreamEvent, StreamId};
 
 use nak_abi::queue::SQE_QUIC_ONLY;
-use nak_abi::wire::{TRANSPORT_ERR_CONNECT_FAILED, WIRE_OP_QUERY};
+use nak_abi::wire::{
+    MAX_RESPONSE_LEN, OUTCOME_OK, ResponseHeader, TRANSPORT_ERR_CONNECT_FAILED, WIRE_OP_QUERY,
+};
 use nak_transport::{KEEP_ALIVE_INTERVAL, ServerSessionStore, build_server_quic_config};
 
 use super::calls::build_call_job;
@@ -16,12 +18,14 @@ use super::tcp_peer::{
 };
 use super::*;
 use crate::net::KeySource;
+use crate::net::job::PictureFetch;
 use crate::net::test_support::build_pin;
 
 const QUIC_SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
 const QUIC_CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
 const OTHER_PUBLISHER_KEY: [u8; 32] = [0x2a; 32];
 const DEADLINE_TURNS: usize = 100;
+const SMALL_PICTURE_LEN: usize = 4;
 
 #[test]
 fn a_tcp_win_keeps_an_unanswered_quic_attempt_until_its_handshake_timeout_and_loads_on_tcp() {
@@ -720,12 +724,76 @@ fn a_quic_read_of_0_bytes_hands_on_nothing_and_a_closed_stream_stops_the_pings()
     );
 }
 
+// Catches a held picture on the TCP side that waits for the next event of that connection once the admitted picture on
+// QUIC ends or its connection dies, which leaves the instance without an admitted picture until the hold runs out
+#[test]
+fn a_held_picture_on_the_tcp_side_is_admitted_in_the_turn_the_admitted_picture_on_quic_ends() {
+    for is_lost in [false, true] {
+        let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+        rig.race(vec![build_picture_job(1, rig.now)], rig.build_quic_client());
+        rig.win_on_tcp();
+        rig.run_until(|rig| rig.tcp.held_len() == 1);
+        rig.exchange_quic();
+        rig.turn();
+        let job = build_picture_job(2, rig.now);
+        rig.find_origin().jobs.push(job);
+        rig.turn();
+        assert_eq!(rig.find_sent_transport(2), Some(Transport::Quic));
+        rig.exchange_quic();
+        let head = build_picture_head(SMALL_PICTURE_LEN as u32);
+        rig.quic.write_streams(&head.to_le_bytes());
+        rig.exchange_quic();
+        rig.turn();
+        assert!(rig.find_job(2).is_admitted_picture(), "{is_lost}");
+        let head = build_picture_head(PICTURE_BYTES_BUDGET as u32);
+        rig.tcp.answer_calls(head, b"", false);
+        rig.run_until(|rig| rig.find_job(1).is_held_picture());
+        if is_lost {
+            let now = rig.now;
+            rig.quic.close_all(now);
+        } else {
+            rig.quic.write_streams(&[7; SMALL_PICTURE_LEN]);
+        }
+        rig.exchange_quic();
+        rig.turn();
+        assert!(rig.find_job(1).is_admitted_picture(), "{is_lost}");
+        let ended: Vec<_> = rig.calls.iter().map(|(ticket, _)| *ticket).collect();
+        assert_eq!(ended, [2], "{is_lost}");
+    }
+}
+
 fn open_quic_stream(rig: &mut Rig, ticket: u64) {
     let job = build_stream_job(ticket, 64 * 1024, rig.now);
     rig.find_origin().jobs.push(job);
     rig.turn();
     assert_eq!(rig.find_sent_transport(ticket), Some(Transport::Quic));
     rig.exchange_quic();
+}
+
+fn build_picture_job(ticket: u64, now: Instant) -> Job {
+    let request = CallRequest {
+        wire_op: WIRE_OP_QUERY,
+        flags: 0,
+        instance: 1,
+        slug: String::new(),
+        path: Bytes::from_static(b"/photo.jpg"),
+        meta: Vec::new(),
+        body: Bytes::new(),
+        content_type: 0,
+        recv_len: MAX_RESPONSE_LEN,
+        timeout: LOAD_TIMEOUT,
+        deadline: now + LOAD_TIMEOUT,
+    };
+    let kind = JobKind::Picture(Box::new(PictureFetch::new(request)));
+    Job::new(ticket, kind, "/", now)
+}
+
+fn build_picture_head(body_len_hint: u32) -> ResponseHeader {
+    ResponseHeader {
+        outcome: OUTCOME_OK,
+        body_len_hint,
+        ..ResponseHeader::default()
+    }
 }
 
 struct Rig {

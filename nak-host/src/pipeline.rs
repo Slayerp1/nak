@@ -6,14 +6,14 @@ use std::iter;
 use std::mem::offset_of;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
-use std::sync::Once;
+use std::sync::{Once, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ash::vk;
 
 use crate::data_dir::tests::TempDir;
-use crate::encoded_images::tests::{FILES, PNG, encode_png};
+use crate::encoded_images::tests::{FILES, PNG, build_dnl_jpeg, encode_png};
 use crate::encoded_images::{
     EncodedImages, MAX_ENCODED_BYTES, calculate_level_bytes, decode_levels, parse_header,
 };
@@ -32,7 +32,7 @@ use crate::layout::{
 };
 use crate::link::{ResolvedTarget, resolve_target};
 use crate::net::test_support::{LOAD_WAIT, LocalServer, connect_client, wait_for_result};
-use crate::net::{LoadError, LoadPayload, RemoteAddress, Transports};
+use crate::net::{LoadError, LoadPayload, LoadResult, RemoteAddress, Transports};
 use crate::os::startup::StartupTimer;
 use crate::pins::tests::build_memory_pins;
 use crate::pins::{KeyStatus, PinStore};
@@ -53,6 +53,7 @@ use crate::scroll::{HORIZONTAL, ScrollStates, VERTICAL};
 use crate::settings::SettingsState;
 use crate::view::history::HistoryWrite;
 use crate::view::image_decodes::ImageDecodes;
+use crate::view::tests::{build_picture_file, open_path_picture_view};
 use crate::view::{
     FrameTimings, GuestAddress, LoadRequest, ROOT_ROUTE, View, ViewError,
     calculate_hot_frame_instructions, create_instance,
@@ -2680,6 +2681,9 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
                 LoadPayload::Call(call) => {
                     view.finish_call(result.ticket, call);
                 }
+                LoadPayload::PicturePrefix(prefix) => {
+                    view.finish_picture_prefix(result.ticket, &prefix);
+                }
             }
         }
         is_held
@@ -4367,6 +4371,7 @@ fn pipeline_c_a_screenshot_draws_a_rodata_picture_and_a_data_picture_in_its_firs
         &mut view,
         &mut base,
         &settings,
+        &mpsc::channel().1,
         ENCODED_PAGE,
         DEFAULT_SCALE_PERMILLE,
         &png_path,
@@ -4415,6 +4420,47 @@ fn pipeline_c_a_screenshot_draws_a_rodata_picture_and_a_data_picture_in_its_firs
     }
 }
 
+// Catches a screenshot that draws its page before the picture by path it fetches arrives, and one that leaves out the
+// size the header of the whole file gives
+#[test]
+fn pipeline_c_a_screenshot_waits_for_the_pictures_by_path_of_its_page() {
+    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    let file = build_dnl_jpeg();
+    let size_word = parse_header(&file).unwrap().to_size_word();
+    let (mut view, sent) = open_path_picture_view(&["/a.jpg"]);
+    let (results, loads) = mpsc::channel();
+    let ticket = sent.collect().pictures[0].0;
+    let payload = LoadPayload::Call(build_picture_file(file));
+    results.send(LoadResult { ticket, payload }).unwrap();
+    let dir = env::temp_dir().join(format!("nak-pipeline-path-screenshot-{}", process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let settings = SettingsState::default();
+    write_screenshot(
+        &mut view,
+        &mut base,
+        &settings,
+        &loads,
+        ENCODED_PAGE,
+        DEFAULT_SCALE_PERMILLE,
+        &dir.join("path.png"),
+    )
+    .expect("the screenshot of the picture by path is written");
+    let validated = base.has_validation();
+    drop(base);
+    fs::remove_dir_all(&dir).unwrap();
+    if validated {
+        assert_eq!(read_validation_message_count(), 0);
+    } else {
+        assert!(!requires_gpu, "the validation layer is missing");
+        eprintln!("validation skipped");
+    }
+    assert_eq!(view.collect_picture_sizes(), [size_word]);
+    assert!(!view.waits_for_network());
+}
+
 // Catches a scaled screenshot drawn at the logical size of its page, a guest that reads the device size as its viewport, and a
 // page past 65535 device pixels on a side that reaches the GPU
 #[test]
@@ -4435,8 +4481,11 @@ fn pipeline_c_a_screenshot_at_a_scale_holds_the_device_pixels_of_its_page() {
     };
     let png_path = dir.join("hello.png");
     let mut view = View::open_file(&hello, ROOT_ROUTE).expect("hello opens");
-    write_screenshot(&mut view, &mut base, &settings, page, 1250, &png_path)
-        .expect("the scaled screenshot of hello is written");
+    let loads = mpsc::channel().1;
+    write_screenshot(
+        &mut view, &mut base, &settings, &loads, page, 1250, &png_path,
+    )
+    .expect("the scaled screenshot of hello is written");
     let context = view.read_guest_frame_context();
     let wide = PageSize {
         width: 60_000,
@@ -4444,7 +4493,9 @@ fn pipeline_c_a_screenshot_at_a_scale_holds_the_device_pixels_of_its_page() {
     };
     let wide_path = dir.join("wide.png");
     let mut view = View::open_file(&hello, ROOT_ROUTE).expect("hello opens");
-    let refused = write_screenshot(&mut view, &mut base, &settings, wide, 1250, &wide_path);
+    let refused = write_screenshot(
+        &mut view, &mut base, &settings, &loads, wide, 1250, &wide_path,
+    );
     drop(base);
     let decoder = png::Decoder::new(Cursor::new(fs::read(&png_path).unwrap()));
     let info = decoder
@@ -4488,10 +4539,12 @@ fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_th
     let hello_png = dir.join("hello.png");
     let mut view = View::open_file(&hello, ROOT_ROUTE).expect("hello opens");
     let scale_permille = DEFAULT_SCALE_PERMILLE;
+    let loads = mpsc::channel().1;
     write_screenshot(
         &mut view,
         &mut base,
         &settings,
+        &loads,
         SCREENSHOT_SIZE,
         scale_permille,
         &hello_png,
@@ -4503,6 +4556,7 @@ fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_th
         &mut view,
         &mut base,
         &settings,
+        &loads,
         SCREENSHOT_SIZE,
         scale_permille,
         &stopping_png,

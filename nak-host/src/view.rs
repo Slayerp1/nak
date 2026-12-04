@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::console::ConsoleLog;
 use crate::encoded_images::{
-    BrokenImage, DecodedLevels, EncodedId, EncodedImages, EncodedSource, decode_levels,
+    BrokenImage, DecodedLevels, EncodedId, EncodedImages, EncodedSource, ImageHeader, decode_levels,
 };
 use crate::glyphs::{HostFonts, TextMetrics};
 use crate::gpu_primitive::GpuPrimitive;
@@ -63,13 +63,15 @@ use nak_abi::queue::{
 use nak_abi::route::split_route;
 use nak_abi::wire::MAX_ROUTE_LEN;
 use nak_ui::{ScrollAlign, TextSpliceInput, Tone, Ui};
+use path_images::{HeaderJob, PathImages, is_path_id};
 
 mod guest_net;
 pub mod history;
 
 pub(crate) use guest_net::{CallOrigin, GuestNet};
-pub use guest_net::{RequestLog, RequestRow};
+pub use guest_net::{PICTURE_ROW_OP, RequestLog, RequestRow};
 pub(crate) mod image_decodes;
+pub(crate) mod path_images;
 
 pub const SLOW_REDRAW_JOBS: u8 = 32;
 const HOT_FRAMES_BEFORE_THROTTLE: u32 = 3;
@@ -326,6 +328,7 @@ impl View {
             key,
             route,
             net: Some(GuestNet::new(None)),
+            paths: PathImages::default(),
             requests: RequestLog::default(),
             rtt_us: 0,
             hold: FrameHold::Armed,
@@ -802,6 +805,7 @@ impl View {
                 &self.source,
                 ViewSource::Guest(guest) if guest.fault_symbol == FaultSymbol::LookingUp { ticket }
                     || guest.net.as_ref().is_some_and(|net| net.holds_ticket(ticket))
+                    || guest.paths.holds_ticket(ticket)
             )
     }
 
@@ -1591,6 +1595,7 @@ impl View {
             } else {
                 self.solver.swap_frame(&mut job.frame);
             }
+            self.bind_path_pictures(Instant::now());
             self.frame_serial += 1;
             // @INVARIANT A frame that fails Pass 0 reaches the solver cleared, so the View keeps the title of the last valid one
             match &job.pass0 {
@@ -1961,8 +1966,14 @@ impl View {
         !self.decode_requests().is_empty() || !self.margin_decode_requests().is_empty()
     }
 
-    /// The bytes a decode of `request` owns, while the instance of the guest is with the View.
+    /// The bytes a decode of `request` owns, while the instance of the guest is with the View. A picture by path finds
+    /// them while a job is out too.
     pub(crate) fn find_decode_source(&self, request: &DecodeRequest) -> Option<EncodedSource> {
+        if let ViewSource::Guest(guest) = &self.source
+            && let Some(source) = guest.paths.find_source(request.id)
+        {
+            return Some(source);
+        }
         let Some(InstanceState::Ready {
             instance, images, ..
         }) = self.get_instance_state()
@@ -1996,6 +2007,12 @@ impl View {
                 } = self;
                 match source {
                     ViewSource::Guest(Guest {
+                        paths,
+                        requests,
+                        net,
+                        ..
+                    }) if is_path_id(id) => paths.break_entry(id, &broken, requests, net.as_ref()),
+                    ViewSource::Guest(Guest {
                         instance: InstanceState::Ready { images, .. },
                         broken_images,
                         ..
@@ -2004,6 +2021,9 @@ impl View {
                         *broken_images = images.broken_count();
                     }
                     _ => image_decodes.keep_broken(id, broken),
+                }
+                if is_path_id(id) {
+                    self.bind_path_pictures(Instant::now());
                 }
             }
         }
@@ -2351,18 +2371,132 @@ impl View {
         };
     }
 
-    /// Queues the completed call for `ticket` on this View's guest and returns `true` if the ticket belonged to it.
+    /// Queues the completed call for `ticket` on this View's guest and returns `true` if the ticket belonged to it. The
+    /// fetch of a picture by path binds the frame of the solver again, so the next frame solves without a render.
     pub fn finish_call(&mut self, ticket: u64, result: CallResult) -> bool {
         let ViewSource::Guest(guest) = &mut self.source else {
-            return false;
-        };
-        let Some(net) = &mut guest.net else {
             return false;
         };
         if result.rtt_us > 0 {
             guest.rtt_us = result.rtt_us;
         }
+        if guest.paths.holds_ticket(ticket) {
+            if guest
+                .paths
+                .finish(ticket, result, &mut guest.requests, Instant::now())
+            {
+                self.bind_path_pictures(Instant::now());
+            } else {
+                self.drop_path_copies();
+            }
+            return true;
+        }
+        let Some(net) = &mut guest.net else {
+            return false;
+        };
         net.complete(ticket, result, &mut guest.requests, &mut self.console)
+    }
+
+    /// Applies an early prefix for a path picture and rebinds the solver if its size changed, returning whether the
+    /// frame changed.
+    pub fn finish_picture_prefix(&mut self, ticket: u64, prefix: &[u8]) -> bool {
+        let ViewSource::Guest(Guest {
+            net: Some(net),
+            paths,
+            requests,
+            ..
+        }) = &mut self.source
+        else {
+            return false;
+        };
+        paths.take_prefix(ticket, prefix, net, requests) && self.bind_path_pictures(Instant::now())
+    }
+
+    pub(crate) fn accept_path_header(
+        &mut self,
+        id: EncodedId,
+        header: Result<ImageHeader, BrokenImage>,
+    ) -> bool {
+        let ViewSource::Guest(Guest {
+            paths,
+            requests,
+            net,
+            ..
+        }) = &mut self.source
+        else {
+            return false;
+        };
+        let needs_frame = paths.accept_header(id, header, requests, net.as_ref());
+        if needs_frame {
+            self.bind_path_pictures(Instant::now());
+        }
+        needs_frame
+    }
+
+    pub(crate) fn take_path_headers(&mut self, max: usize) -> Vec<HeaderJob> {
+        match &mut self.source {
+            ViewSource::Guest(guest) => guest.paths.take_header_jobs(max),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Starts due fetches for wanted path pictures and cancels fetches scrolled past the stop margin (no-op when
+    /// hidden).
+    pub fn start_picture_fetches(&mut self, now: Instant) {
+        let ViewSource::Guest(Guest {
+            net: Some(net),
+            paths,
+            ..
+        }) = &mut self.source
+        else {
+            return;
+        };
+        if self.is_hidden || !paths.has_fetch_work() {
+            return;
+        }
+        let decode_ids = (self.image_decodes.requests().iter())
+            .chain(self.image_decodes.margin_requests())
+            .map(|request| request.id);
+        paths.start_fetches(&self.solver, decode_ids, net, now);
+    }
+
+    pub(crate) fn waits_for_network(&self) -> bool {
+        let Some(guest) = self.get_guest() else {
+            return false;
+        };
+        let has_open_calls = guest.net.as_ref().is_some_and(GuestNet::has_open_calls);
+        has_open_calls || guest.paths.has_fetches() || self.has_unsent_completions()
+    }
+
+    pub(crate) fn render_without_hold(
+        &mut self,
+        context: FrameContext,
+        is_opening: bool,
+        settings: &SettingsState,
+        metrics: &mut impl FontMetrics,
+        timings: &mut FrameTimings,
+    ) {
+        if let Some(mut job) = self.dispatch_render(context, is_opening, settings, metrics, timings)
+        {
+            job.may_hold = false;
+            let job = self.run_inline_job(job);
+            self.adopt_render(job, None, timings);
+        }
+    }
+
+    /// Returns whether a shown View has a retry whose wait ended, which its next frame starts after its solve.
+    pub fn wake_picture_retries(&mut self, now: Instant) -> bool {
+        match &mut self.source {
+            ViewSource::Guest(guest) => guest.paths.wake_due_retries(now) && !self.is_hidden,
+            _ => false,
+        }
+    }
+
+    pub fn find_picture_retry(&self) -> Option<Instant> {
+        match &self.source {
+            ViewSource::Guest(guest) => guest.paths.find_next_retry(),
+            _ => None,
+        }
     }
 
     /// Completes expired FIFO calls on this View's guest with `Timeout` and returns `true` when at least one expired.
@@ -2925,7 +3059,37 @@ impl View {
             && guest.net.take().is_some()
         {
             guest.requests.cancel_open_rows();
+            guest.paths.clear_tickets();
         }
+    }
+
+    // Runs after a frame enters the solver and after a fetch or a header changed a picture, also while a job is out
+    fn bind_path_pictures(&mut self, now: Instant) -> bool {
+        let ViewSource::Guest(guest) = &mut self.source else {
+            return false;
+        };
+        let has_changed = (guest.paths).bind(
+            &mut self.solver,
+            guest.net.as_ref(),
+            &mut guest.requests,
+            now,
+        );
+        (self.image_decodes).add_dead_generations(guest.paths.take_dead_generations());
+        if has_changed {
+            self.solve_cache.forget();
+        }
+        self.drop_path_copies();
+        has_changed
+    }
+
+    fn drop_path_copies(&mut self) {
+        let ViewSource::Guest(guest) = &mut self.source else {
+            return;
+        };
+        let decode_ids = (self.image_decodes.requests().iter())
+            .chain(self.image_decodes.margin_requests())
+            .map(|request| request.id);
+        guest.paths.drop_copies(&self.solver, decode_ids);
     }
 
     // Handled inside `View` without `Shell` so a guest cannot cancel a user-initiated load or close an active address
@@ -3389,6 +3553,7 @@ pub struct Guest {
     route           : String,
     /// Main-thread request state for this instance, cleared when a View failure cancels active requests.
     net             : Option<GuestNet>,
+    paths           : PathImages,
     /// Rolling DevTools call log for this instance, preserved across guest faults.
     requests        : RequestLog,
     /// Latest observed connection round-trip time in microseconds.
@@ -3410,7 +3575,7 @@ impl Guest {
     }
 
     pub fn broken_images(&self) -> usize {
-        self.broken_images
+        self.broken_images + self.paths.broken_slots()
     }
 
     pub fn get_timings(&self) -> Option<LoadTimings> {

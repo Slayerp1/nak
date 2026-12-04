@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use quinn_proto::VarInt;
 
+use nak_abi::wire::MAX_RESPONSE_LEN;
+
 use crate::limits::{HANDSHAKE_TIMEOUT, LineTicket, MemoryGuard, UPSTREAM_TIMEOUT, UpstreamSlot};
 use crate::upstream::ResponseReader;
 
@@ -17,15 +19,30 @@ use super::{CallOp, ExchangeTarget, UpstreamId, update_timer};
 
 const FIRST_DIAL_RETRY_DELAY: Duration = Duration::from_millis(10);
 
-#[derive(Default)]
 #[rustfmt::skip]
 pub(super) struct UpstreamTable {
-    pub(super) conns     : HashMap<UpstreamId, UpstreamConn>,
-    pub(super) next_id   : usize,
-    pub(super) ready     : VecDeque<UpstreamId>,
-    pub(super) idle      : VecDeque<IdleReturn>,
-    pub(super) deadlines : BTreeSet<(Instant, UpstreamId)>,
-    dropped : Arc<Mutex<Vec<UpstreamId>>>,
+    pub(super) conns            : HashMap<UpstreamId, UpstreamConn>,
+    pub(super) next_id          : usize,
+    pub(super) ready            : VecDeque<UpstreamId>,
+    pub(super) idle             : VecDeque<IdleReturn>,
+    pub(super) deadlines        : BTreeSet<(Instant, UpstreamId)>,
+    /// The longest unary body of unknown length that an upstream relays, `MAX_RESPONSE_LEN` outside the tests.
+    pub(super) max_response_len : u32,
+    dropped                     : Arc<Mutex<Vec<UpstreamId>>>,
+}
+
+impl Default for UpstreamTable {
+    fn default() -> Self {
+        Self {
+            conns: HashMap::new(),
+            next_id: 0,
+            ready: VecDeque::new(),
+            idle: VecDeque::new(),
+            deadlines: BTreeSet::new(),
+            max_response_len: MAX_RESPONSE_LEN,
+            dropped: Arc::default(),
+        }
+    }
 }
 
 impl UpstreamTable {
@@ -52,7 +69,7 @@ impl UpstreamTable {
                 sent: 0,
                 _guard: guard,
             }),
-            response: ResponseReader::new(),
+            response: ResponseReader::new(self.max_response_len),
             phase: ConnPhase::Unsent,
             park: None,
             has_read_pass: false,

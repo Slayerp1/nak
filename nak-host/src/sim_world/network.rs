@@ -9,13 +9,15 @@ use rustls::time_provider::TimeProvider;
 use rustls_pki_types::UnixTime;
 
 use crate::net::{
-    Fetched, LoadPayload, LoadResult, MemorySocket, NetClient, NetLoop, RemoteAddress, Transports,
+    Fetched, LoadPayload, LoadResult, MemorySocket, NetClient, NetLoop, PictureProbe,
+    RemoteAddress, Transports,
 };
 use nak_transport::Transport;
 
 pub(crate) use request::Answer;
 pub(crate) use server::SimServer;
 
+mod pictures;
 mod request;
 mod scenario;
 mod server;
@@ -160,6 +162,10 @@ impl SimNet {
     /// The request bytes and read allowances the QUIC connections keep for streams outside every job.
     pub(crate) fn count_stray_stream_entries(&mut self) -> usize {
         self.net_loop.count_stray_stream_entries()
+    }
+
+    pub(crate) fn collect_pictures(&self) -> Vec<PictureProbe> {
+        self.net_loop.collect_pictures()
     }
 
     /// The observable events so far, each with its time in microseconds since the start of the network.
@@ -343,6 +349,9 @@ fn format_result(result: &LoadResult) -> String {
         LoadPayload::Symbol(table) => {
             let table = table.as_deref().map(hash_bytes);
             format!("symbols {ticket} {table:?}")
+        }
+        LoadPayload::PicturePrefix(prefix) => {
+            format!("prefix {ticket} {}", hash_bytes(prefix))
         }
         LoadPayload::Call(call) => format!(
             "call {ticket} outcome {} code {} flags {:#x} hint {} body {}",

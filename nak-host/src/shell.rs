@@ -54,7 +54,7 @@ use crate::view::{
     BarReveal, FrameTimings, Guest, GuestAddress, LoadRequest, NO_POINTER, ROOT_ROUTE,
     RenderDeadlines, RenderJob, View, calculate_elapsed_us,
 };
-use decode_threads::{DecodeReply, DecodeThreads, order_decode_requests};
+use decode_threads::{DecodeReply, DecodeResult, DecodeThreads, order_decode_requests};
 use devtools::{
     DEVTOOLS_TABS, DevTools, DevToolsTab, ENGINE, InspectedElement, PRESENT_MODE, format_hex,
     write_devtools, write_inspector_boxes,
@@ -473,11 +473,19 @@ impl Shell {
                         has_call_answer |= !view.is_hidden();
                         break;
                     }
+                    // A prefix asks for a frame only when it changed the size of a picture
+                    LoadPayload::PicturePrefix(prefix) => {
+                        let view = &mut views[view_index];
+                        let has_new_size = view.finish_picture_prefix(result.ticket, &prefix);
+                        has_call_answer |= has_new_size && !view.is_hidden();
+                        break;
+                    }
                 }
                 applied = true;
                 break;
             }
         }
+        self.hand_path_headers();
         while let Ok(failure) = self.external_failures.try_recv() {
             applied |= self.push_console_line(failure.view_serial, &failure.line);
         }
@@ -794,6 +802,11 @@ impl Shell {
         }
         if has_image_work || self.decoders.has_waiting() {
             self.hand_decode_requests();
+        }
+        // The fetches run outside the test of the image work, so a route without pictures stops those of the one before it
+        let now = Instant::now();
+        for index in 0..view_count {
+            self.get_view_mut(index).start_picture_fetches(now);
         }
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
             if defers_render[index] {
@@ -1225,6 +1238,7 @@ impl Shell {
             escape_deadline.is_some_and(|deadline| now >= deadline) && self.release_capture();
         let track_stepped = self.advance_scrollbar_track(now);
         let has_expired_call = self.expire_waiting_calls(now);
+        let has_woken_picture = self.wake_picture_retries(now);
         let has_shown_arrival = self.exchange_worker_jobs();
         let tips_shown = self.advance_tooltips(now);
         let mut bar_closed = false;
@@ -1251,6 +1265,7 @@ impl Shell {
             || has_shown_arrival
             || tips_shown
             || has_expired_call
+            || has_woken_picture
     }
 
     pub fn get_next_deadline(&self) -> Option<Instant> {
@@ -1287,6 +1302,7 @@ impl Shell {
         let call_deadlines = (self.tabs.iter())
             .flat_map(|tab| &tab.views)
             .filter_map(View::find_waiting_call_deadline);
+        let picture_retries = (self.get_tab().views.iter()).filter_map(View::find_picture_retry);
         escape_deadline
             .into_iter()
             .chain(track_step)
@@ -1295,6 +1311,7 @@ impl Shell {
             .chain(hidden_wakes)
             .chain(tip_deadlines)
             .chain(call_deadlines)
+            .chain(picture_retries)
             .min()
     }
 
@@ -1789,6 +1806,18 @@ impl Shell {
         }
     }
 
+    // A picture whose fetch failed for a moment fetches again at its time, also on a page that does not draw for another
+    // reason. A hidden tab does not start a fetch, so only the Views of the active tab run
+    // A retry starts in the frame after its wait, since `start_fetches` reads the wanted and the kept slots of a solve,
+    // which a bind clears until the next solve
+    fn wake_picture_retries(&mut self, now: Instant) -> bool {
+        let mut has_shown = false;
+        for view in &mut self.get_tab_mut().views {
+            has_shown |= view.wake_picture_retries(now);
+        }
+        has_shown
+    }
+
     // Expire timed-out FIFO calls ahead of `exchange_worker_jobs` so the View's next frame delivers `Timeout`, and return
     // `true` when a visible View received one
     fn expire_waiting_calls(&mut self, now: Instant) -> bool {
@@ -1920,7 +1949,7 @@ impl Shell {
         let DecodeReply {
             view_serial,
             id,
-            decoded,
+            result,
         } = reply;
         let active = self.active;
         let found = (self.tabs.iter_mut().enumerate())
@@ -1929,7 +1958,26 @@ impl Shell {
         let Some((tab_index, view)) = found else {
             return false;
         };
-        view.accept_decode(id, decoded) && tab_index == active && !view.is_hidden()
+        let has_shown_change = match result {
+            DecodeResult::Levels(decoded) => view.accept_decode(id, decoded),
+            DecodeResult::Header(header) => view.accept_path_header(id, header),
+        };
+        has_shown_change && tab_index == active && !view.is_hidden()
+    }
+
+    // A header past the room of the queue stays with its View, and the reply of a header or a decode wakes the next call
+    fn hand_path_headers(&mut self) {
+        let Self { tabs, decoders, .. } = self;
+        let mut room = decoders.drop_closed_headers(|serial| {
+            (tabs.iter()).any(|tab| tab.views.iter().any(|view| view.serial() == serial))
+        });
+        for view in tabs.iter_mut().flat_map(|tab| tab.views.iter_mut()) {
+            let serial = view.serial();
+            for job in view.take_path_headers(room) {
+                decoders.hand_header(serial, job.id, job.bytes);
+                room -= 1;
+            }
+        }
     }
 
     fn hand_decode_requests(&mut self) {

@@ -212,7 +212,7 @@ const MODAL_BUTTON: u64 = id("modal_button");
 const VISIBLE_BUTTON: u64 = id("visible_button");
 const STATUS_LABEL: u64 = id("status_label");
 const STATUS_ACTIONS: u64 = id("status_actions");
-const PATH_RECORD: [u32; 5] = build_image_record(
+pub(crate) const PATH_RECORD: [u32; 5] = build_image_record(
     0,
     0,
     (IMAGE_MODE_BITS & !IMAGE_FIT_MASK) | IMAGE_FIT_NONE | IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT,
@@ -5915,6 +5915,195 @@ fn a_failed_pass_0_drops_the_pictures_it_read() {
     );
 }
 
+// Catches a path slot whose file is not here that a fetch leaves out, a box without area that misses the view, a far slot
+// fetched ahead of a near one, a fetch that stops inside the half view past the margin, and a drawn slot whose fetch stops.
+#[test]
+fn pending_path_slots_are_wanted_nearest_first_and_kept_up_to_half_a_view_past_the_margin() {
+    let mut arena = TestArena::new();
+    let rodata = arena.layout.rodata_offset;
+    let paths: Vec<String> = (0..30).map(|index| format!("/p{index:02}")).collect();
+    arena.write_bytes(rodata, b"/u");
+    arena.write_bytes(rodata + 2, paths.concat().as_bytes());
+    let table_bytes = arena.write_ext_table(&PATH_RECORD);
+    let root = UiElement {
+        id: 1,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
+        ..build_column_root()
+    };
+    let rows = (0..30).map(|index| UiElement {
+        width: 40,
+        height: 20,
+        ..build_path_picture(rodata + 2 + index * 4, paths[index as usize].as_bytes())
+    });
+    let elements: Vec<_> = [root, build_path_picture(rodata, b"/u")]
+        .into_iter()
+        .chain(rows)
+        .collect();
+    let mut solver = LayoutSolver::new();
+    arena.capture(&mut solver, &elements, table_bytes).unwrap();
+    let mut generation = 1 << 63;
+    let drawn_size = 40 | 20 << 16;
+    solver.bind_path_pictures(|path| {
+        generation += 1;
+        let size_word = if path == Ok("/p01") { drawn_size } else { 0 };
+        let id = EncodedId {
+            entry: [0; 2],
+            generation,
+        };
+        (id, size_word)
+    });
+    let solve_at_scroll = |solver: &mut LayoutSolver, scroll_y: i32| {
+        solver.solve(
+            ClipRect::from_viewport(0, 0, 40, 100),
+            &scroll_root(solver, scroll_y),
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut vec![GpuPrimitive::default(); 128],
+        );
+        let wanted: Vec<_> = (solver.wanted_path_slots().iter())
+            .map(|wanted| wanted.picture)
+            .collect();
+        (wanted, solver.kept_path_slots().to_vec())
+    };
+    let (wanted, kept) = solve_at_scroll(&mut solver, 0);
+    assert_eq!(wanted, [0, 1, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(kept, (0..=13).collect::<Vec<u32>>());
+    let (wanted, kept) = solve_at_scroll(&mut solver, 300);
+    let nearest_first = [15, 16, 17, 18, 19, 20, 21, 14, 22, 13, 23, 12, 24, 11, 25];
+    assert_eq!(wanted, nearest_first);
+    assert_eq!(kept, (8..=28).collect::<Vec<u32>>());
+}
+
+// Catches a pending path slot in an open top layer below its anchor that takes the clip of the anchor, so it does not fetch.
+#[test]
+fn a_pending_path_slot_in_an_open_top_layer_below_its_anchor_is_wanted() {
+    let mut arena = TestArena::new();
+    let rodata = arena.layout.rodata_offset;
+    arena.write_bytes(rodata, b"/a");
+    let anchor = UiElement {
+        parent_idx: 0,
+        width: 100,
+        height: 20,
+        ..UiElement::default()
+    };
+    let layer = UiElement {
+        id: MENU_PANEL,
+        parent_idx: 1,
+        layout_flags: CONTAINER_COL | PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT,
+        width: 100,
+        height: 60,
+        ..UiElement::default()
+    };
+    let picture = UiElement {
+        parent_idx: 2,
+        width: 40,
+        height: 20,
+        ..build_path_picture(rodata, b"/a")
+    };
+    let elements = [build_column_root(), anchor, layer, picture];
+    let mut solver = capture_pending_paths(&mut arena, &elements);
+    assert_eq!(read_wanted_paths(&mut solver), [0]);
+    assert!(solver.get_node_rect(3).y >= 20);
+}
+
+// Catches a pending path slot in a hover layer whose tooltip is not shown that takes the clip of the anchor it sits on, so
+// it fetches a picture the user does not see.
+#[test]
+fn a_pending_path_slot_in_a_hover_layer_is_wanted_only_while_its_tooltip_shows() {
+    let mut arena = TestArena::new();
+    let rodata = arena.layout.rodata_offset;
+    arena.write_bytes(rodata, b"/a");
+    let anchor = UiElement {
+        id: CARD,
+        parent_idx: 0,
+        width: 100,
+        height: 20,
+        a11y_flags: A11Y_TAKES_POINTER,
+        ..UiElement::default()
+    };
+    let layer = UiElement {
+        parent_idx: 1,
+        layout_flags: CONTAINER_COL | PLACEMENT_TOP_LAYER_HOVER << PLACEMENT_SHIFT,
+        width: 100,
+        height: 60,
+        ..UiElement::default()
+    };
+    let picture = UiElement {
+        parent_idx: 2,
+        width: 40,
+        height: 20,
+        ..build_path_picture(rodata, b"/a")
+    };
+    let elements = [build_column_root(), anchor, layer, picture];
+    let mut solver = capture_pending_paths(&mut arena, &elements);
+    assert!(read_wanted_paths(&mut solver).is_empty());
+    solver.set_shown_tip(Some(TipTrigger {
+        index: 1,
+        id: CARD,
+        is_cut_text: false,
+    }));
+    assert_eq!(read_wanted_paths(&mut solver), [0]);
+}
+
+// Catches a pending path slot that a compaction hid, which sits at 0 by 0 on the origin of its parent and fetches by that
+// point a picture the user does not see.
+#[test]
+fn a_pending_path_slot_a_compaction_hid_is_not_wanted() {
+    let mut arena = TestArena::new();
+    let rodata = arena.layout.rodata_offset;
+    arena.write_bytes(rodata, b"/a");
+    let row = UiElement {
+        layout_flags: CONTAINER_ROW,
+        ..build_column_root()
+    };
+    let wide = UiElement {
+        parent_idx: 0,
+        width: 380,
+        height: 20,
+        ..UiElement::default()
+    };
+    let picture = build_path_picture(rodata, b"/a");
+    let optional = UiElement {
+        layout_flags: picture.layout_flags | LAYOUT_OPTIONAL,
+        width: 50,
+        height: 20,
+        ..picture
+    };
+    let mut solver = capture_pending_paths(&mut arena, &[row, wide, optional]);
+    assert!(read_wanted_paths(&mut solver).is_empty());
+    assert!(solver.get_node_clip(2).is_empty());
+}
+
+// Catches a pending path slot of 0 by 0 inside a wrapper that fits it, whose box without area leaves an empty clip, so the
+// picture does not fetch and the wrapper keeps its size of 0.
+#[test]
+fn a_pending_path_slot_in_a_wrapper_that_fits_it_is_wanted() {
+    let mut arena = TestArena::new();
+    let rodata = arena.layout.rodata_offset;
+    arena.write_bytes(rodata, b"/a");
+    let row = UiElement {
+        layout_flags: CONTAINER_ROW,
+        ..build_column_root()
+    };
+    let wrapper = UiElement {
+        parent_idx: 0,
+        layout_flags: CONTAINER_ROW,
+        ..UiElement::default()
+    };
+    let picture = UiElement {
+        parent_idx: 1,
+        ..build_path_picture(rodata, b"/a")
+    };
+    let mut solver = capture_pending_paths(&mut arena, &[row, wrapper, picture]);
+    assert_eq!(read_wanted_paths(&mut solver), [0]);
+    let NodeRect { w, h, .. } = solver.get_node_rect(1);
+    assert_eq!([w, h], [0, 0]);
+}
+
 // Catches leaves of one path that take a slot each, and a second copy of a path left in the text of the frame.
 #[test]
 fn the_leaves_of_one_path_share_one_slot() {
@@ -6217,6 +6406,31 @@ fn solve_in_view_at(solver: &mut LayoutSolver, scrolls: &ScrollStates) {
     );
 }
 
+// The solver of a frame whose pictures all read `PATH_RECORD`, with every path bound to a slot whose file is not here
+fn capture_pending_paths(arena: &mut TestArena, elements: &[UiElement]) -> LayoutSolver {
+    let table_bytes = arena.write_ext_table(&PATH_RECORD);
+    let mut solver = LayoutSolver::new();
+    arena.capture(&mut solver, elements, table_bytes).unwrap();
+    let mut generation = 0;
+    solver.bind_path_pictures(|_| {
+        generation += 1;
+        let id = EncodedId {
+            entry: [0; 2],
+            generation,
+        };
+        (id, 0)
+    });
+    solver
+}
+
+// Solves the last frame of `solver` in a View of 400 by 300 and returns the path slots it wants fetched
+fn read_wanted_paths(solver: &mut LayoutSolver) -> Vec<u32> {
+    solve_in_view_at(solver, &ScrollStates::default());
+    (solver.wanted_path_slots().iter())
+        .map(|wanted| wanted.picture)
+        .collect()
+}
+
 // Each margin picture of the last solve of `solver` as its index and its distance
 fn read_margin(solver: &LayoutSolver) -> Vec<[u32; 2]> {
     let margin = solver.margin_pictures().iter();
@@ -6244,7 +6458,7 @@ pub(crate) fn build_encoded_picture(text_offset: u32, bytes: &[u8]) -> UiElement
 }
 
 // A picture whose record is `PATH_RECORD` at the start of the ext table
-fn build_path_picture(text_offset: u32, path: &[u8]) -> UiElement {
+pub(crate) fn build_path_picture(text_offset: u32, path: &[u8]) -> UiElement {
     UiElement {
         ext_idx: 1,
         ..build_encoded_picture(text_offset, path)

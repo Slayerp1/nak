@@ -1,8 +1,9 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use nak_abi::wire::{
-    MAX_SQE_META_PAIRS, MAX_UPSTREAM_META_LEN, MAX_UPSTREAM_META_PAIRS, OUTCOME_OK, WIRE_OP_QUERY,
-    WIRE_OP_STREAM, validate_meta_bytes, validate_upstream_request_header,
+    MAX_RESPONSE_LEN, MAX_SQE_META_PAIRS, MAX_UPSTREAM_META_LEN, MAX_UPSTREAM_META_PAIRS,
+    OUTCOME_OK, WIRE_OP_QUERY, WIRE_OP_STREAM, validate_meta_bytes,
+    validate_upstream_request_header,
 };
 use nak_pack::derive_pubkey;
 
@@ -296,7 +297,7 @@ fn a_response_reads_its_head_then_its_body_to_the_hint_or_the_cap() {
         }
         .to_le_bytes()
     };
-    let mut finite = ResponseReader::new();
+    let mut finite = ResponseReader::new(MAX_RESPONSE_LEN);
     assert_eq!(finite.read_len(), RESPONSE_SIZE);
     assert!(finite.take_head(&head(5)[..4]).is_none());
     assert_eq!(finite.read_len(), RESPONSE_SIZE - 4);
@@ -312,10 +313,10 @@ fn a_response_reads_its_head_then_its_body_to_the_hint_or_the_cap() {
     assert!(matches!(finite.take_body(3), BodyStep::PastEnd { len: 2 }));
     assert!(finite.is_body_done() && !finite.ends_on_eof());
 
-    let mut capped = ResponseReader::new();
+    let mut capped = ResponseReader::new(MAX_RESPONSE_LEN);
     assert!(matches!(capped.take_head(&head(u32::MAX)), Some(Ok(_))));
     assert_eq!(capped.read_len(), MAX_READ_LEN);
-    let cap = MAX_SQE_RECV_LEN as usize;
+    let cap = MAX_RESPONSE_LEN as usize;
     assert!(matches!(
         capped.take_body(cap - 1),
         BodyStep::Chunk { is_end: false, .. }
@@ -325,7 +326,7 @@ fn a_response_reads_its_head_then_its_body_to_the_hint_or_the_cap() {
     assert_eq!(capped.read_len(), 1);
     assert!(matches!(capped.take_body(1), BodyStep::PastCap));
 
-    let mut live = ResponseReader::new();
+    let mut live = ResponseReader::new(MAX_RESPONSE_LEN);
     assert!(matches!(live.take_head(&head(u32::MAX)), Some(Ok(_))));
     live.lift_cap();
     assert!(matches!(live.take_body(cap + 1), BodyStep::Chunk { .. }));
@@ -335,7 +336,7 @@ fn a_response_reads_its_head_then_its_body_to_the_hint_or_the_cap() {
     let mut reserved = head(0);
     reserved[1] = 1;
     assert!(matches!(
-        ResponseReader::new().take_head(&reserved),
+        ResponseReader::new(MAX_RESPONSE_LEN).take_head(&reserved),
         Some(Err(WireError::ReservedNotZero))
     ));
 }

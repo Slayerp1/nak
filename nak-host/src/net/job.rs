@@ -15,11 +15,11 @@ use nak_abi::wire::{
     CONTENT_UTF8, ERR_BODY_IGNORED, ERR_CANCELLED, ERR_OVERSIZED, FLIGHT1_CATALOG_FOLLOWS,
     FLIGHT1_HAS_ROUTE_PAYLOAD, FLIGHT1_NAK_FOLLOWS, FLIGHT1_NAK_UP_TO_DATE, FLIGHT1_NOT_FOUND,
     FLIGHT1_RETRY_1RTT, Flight1RequestHeader, Flight1ResponseHeader, MAX_0RTT_REPLAY_BYTES,
-    MAX_SLUG_LEN, MAX_STREAM_CHUNK_LEN, MUX_FILE_INITIAL_CREDIT, NAK1_WIRE_VERSION,
-    OUTCOME_GATEWAY_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT, REQ_FLAG_0RTT, RequestHeader,
-    ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_OVERSIZED, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM,
-    WIRE_OP_OPEN_APP, WIRE_OP_STREAM, is_valid_slug, validate_flight1_response_header,
-    validate_response_header,
+    MAX_SLUG_LEN, MAX_STREAM_CHUNK_LEN, MUX_FILE_INITIAL_CREDIT, MUX_MAX_RESP_STREAM_CREDIT,
+    NAK1_WIRE_VERSION, OUTCOME_GATEWAY_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT, REQ_FLAG_0RTT,
+    RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_OUT_OF_MEMORY,
+    TRANSPORT_ERR_OVERSIZED, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_OPEN_APP, WIRE_OP_STREAM,
+    is_valid_slug, validate_flight1_response_header, validate_response_header,
 };
 
 use super::connection::StreamKey;
@@ -30,11 +30,17 @@ use nak_transport::Transport;
 pub(super) const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const FLIGHT1_RESPONSE_SIZE: usize = size_of::<Flight1ResponseHeader>();
 const REQUEST_SIZE: usize = size_of::<RequestHeader>();
-const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
+pub(super) const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
 const HEAD_CAPACITY: usize = FLIGHT1_RESPONSE_SIZE + MAX_SLUG_LEN;
 const ROOT_PATH: &str = "/";
 const LONG_CALL_TIMEOUT: Duration = Duration::from_secs(30);
-pub(super) const SEND_TIERS: u8 = 3;
+pub(super) const SEND_TIERS: u8 = 4;
+/// Initial body byte threshold after which the main thread reads a picture's size (followed by one full window).
+pub(super) const PICTURE_PREFIX_BYTES: usize = 64 * 1024;
+const PICTURE_PREFIX_STEPS: [usize; 2] = [PICTURE_PREFIX_BYTES, MAX_STREAM_CHUNK_LEN as usize];
+/// Maximum combined announced body bytes for concurrent admitted pictures of one instance (a single larger picture is
+/// admitted alone).
+pub(crate) const PICTURE_BYTES_BUDGET: u64 = 16 << 20;
 
 #[derive(Clone, Debug)]
 pub(super) enum JobKind {
@@ -43,6 +49,26 @@ pub(super) enum JobKind {
     Query(Box<CallRequest>),
     Action(Box<CallRequest>),
     Stream(Box<CallRequest>),
+    Picture(Box<PictureFetch>),
+}
+
+/// A picture the Host fetches by its path for a guest, with the length its last head announced and the prefixes the main
+/// thread already took, which a picture sent again after a hold keeps.
+#[derive(Clone, Debug)]
+pub(super) struct PictureFetch {
+    pub(super) call: CallRequest,
+    hint: Option<u32>,
+    prefixes_sent: usize,
+}
+
+impl PictureFetch {
+    pub(super) fn new(call: CallRequest) -> Self {
+        Self {
+            call,
+            hint: None,
+            prefixes_sent: 0,
+        }
+    }
 }
 
 impl JobKind {
@@ -94,6 +120,7 @@ impl Job {
     pub(super) fn new(ticket: u64, kind: JobKind, route: &str, now: Instant) -> Self {
         let deadline = match &kind {
             JobKind::Query(call) | JobKind::Action(call) | JobKind::Stream(call) => call.deadline,
+            JobKind::Picture(picture) => picture.call.deadline,
             JobKind::Load | JobKind::Symbols { .. } => now + LOAD_TIMEOUT,
         };
         Self {
@@ -145,19 +172,9 @@ impl Job {
                 [&header.to_le_bytes()[..], slug.as_bytes()].concat()
             }
             JobKind::Query(call) | JobKind::Action(call) | JobKind::Stream(call) => {
-                let header = RequestHeader {
-                    wire_version: NAK1_WIRE_VERSION,
-                    wire_op: call.wire_op,
-                    flags,
-                    content_type: call.content_type,
-                    slug_len: call.slug.len() as u16,
-                    path_len: call.path.len() as u16,
-                    meta_len: call.meta.len() as u16,
-                    body_len: call.body.len() as u32,
-                };
-                let header = header.to_le_bytes();
-                [&header[..], call.slug.as_bytes(), &call.path, &call.meta].concat()
+                build_call_head(call, flags)
             }
+            JobKind::Picture(picture) => build_call_head(&picture.call, flags),
         }
     }
 
@@ -166,26 +183,36 @@ impl Job {
             JobKind::Query(call) | JobKind::Action(call) | JobKind::Stream(call) => {
                 call.body.clone()
             }
-            JobKind::Load | JobKind::Symbols { .. } => Bytes::new(),
+            JobKind::Load | JobKind::Symbols { .. } | JobKind::Picture(_) => Bytes::new(),
         }
     }
 
     /// Initial TCP response stream credit. Calls grant `recv_len + 1` bytes so responses exceeding `recv_len` are detected
-    /// without buffering more, and a stream grants the window that its chunks return at the hand-off.
+    /// without buffering more, and a stream grants the window that its chunks return at the hand-off. A picture opens with
+    /// the credit of a load, which its admission refills.
     pub(super) fn calculate_response_credit(&self) -> u32 {
         match &self.kind {
             JobKind::Query(call) | JobKind::Action(call) => call.recv_len + 1,
             JobKind::Stream(_) => MAX_STREAM_CHUNK_LEN,
-            JobKind::Load | JobKind::Symbols { .. } => MUX_FILE_INITIAL_CREDIT,
+            JobKind::Load | JobKind::Symbols { .. } | JobKind::Picture(_) => {
+                MUX_FILE_INITIAL_CREDIT
+            }
         }
     }
 
     /// Target TCP stream credit window replenished after consuming bytes (`0` for calls, which grant credit once on open).
-    /// A stream whose head is not `OK` reads its answer within `recv_len` as a call does.
+    /// A stream whose head is not `OK` reads its answer within `recv_len` as a call does, and an admitted picture reads
+    /// up to the byte past its announced length.
     pub(super) fn read_window(&self) -> u32 {
         match &self.kind {
             JobKind::Query(_) | JobKind::Action(_) => 0,
             JobKind::Stream(call) => call.recv_len.min(MAX_STREAM_CHUNK_LEN) + 1,
+            JobKind::Picture(_) => match self.find_picture_len() {
+                Some(len) if self.is_admitted_picture() => {
+                    (len + 1).min(u64::from(MUX_MAX_RESP_STREAM_CREDIT)) as u32
+                }
+                _ => MUX_FILE_INITIAL_CREDIT,
+            },
             JobKind::Load | JobKind::Symbols { .. } => MUX_FILE_INITIAL_CREDIT,
         }
     }
@@ -198,12 +225,8 @@ impl Job {
         match &self.kind {
             JobKind::Load | JobKind::Symbols { .. } => true,
             JobKind::Action(_) | JobKind::Stream(_) => false,
-            JobKind::Query(call) => {
-                let len = REQUEST_SIZE + call.slug.len() + call.path.len() + call.body.len();
-                call.meta.is_empty()
-                    && call.flags & SQE_NO_0RTT == 0
-                    && len <= MAX_0RTT_REPLAY_BYTES
-            }
+            JobKind::Query(call) => can_query_go_early(call),
+            JobKind::Picture(picture) => can_query_go_early(&picture.call),
         }
     }
 
@@ -212,7 +235,7 @@ impl Job {
             JobKind::Query(call) | JobKind::Action(call) | JobKind::Stream(call) => {
                 call.flags & SQE_QUIC_ONLY != 0
             }
-            JobKind::Load | JobKind::Symbols { .. } => false,
+            JobKind::Load | JobKind::Symbols { .. } | JobKind::Picture(_) => false,
         }
     }
 
@@ -222,14 +245,16 @@ impl Job {
         match &self.kind {
             JobKind::Query(call) | JobKind::Action(call) => call.timeout > LONG_CALL_TIMEOUT,
             JobKind::Stream(_) => true,
-            JobKind::Load | JobKind::Symbols { .. } => false,
+            JobKind::Load | JobKind::Symbols { .. } | JobKind::Picture(_) => false,
         }
     }
 
-    /// Returns `true` for a call or a stream of a guest, whose pin binds the job and leaves the origin alone.
+    /// Returns `true` for a call, a stream or a picture of a guest, whose pin binds the job and leaves the origin alone.
     pub(super) fn is_guest_request(&self) -> bool {
         match &self.kind {
-            JobKind::Query(_) | JobKind::Action(_) | JobKind::Stream(_) => true,
+            JobKind::Query(_) | JobKind::Action(_) | JobKind::Stream(_) | JobKind::Picture(_) => {
+                true
+            }
             JobKind::Load | JobKind::Symbols { .. } => false,
         }
     }
@@ -238,28 +263,54 @@ impl Job {
     pub(super) fn opens_stream(&self) -> bool {
         match &self.kind {
             JobKind::Stream(_) => true,
-            JobKind::Load | JobKind::Symbols { .. } | JobKind::Query(_) | JobKind::Action(_) => {
-                false
-            }
+            JobKind::Load
+            | JobKind::Symbols { .. }
+            | JobKind::Query(_)
+            | JobKind::Action(_)
+            | JobKind::Picture(_) => false,
+        }
+    }
+
+    pub(super) fn is_picture(&self) -> bool {
+        match &self.kind {
+            JobKind::Picture(_) => true,
+            JobKind::Load
+            | JobKind::Symbols { .. }
+            | JobKind::Query(_)
+            | JobKind::Action(_)
+            | JobKind::Stream(_) => false,
         }
     }
 
     /// The order in which `send_jobs` opens the waiting jobs of a connection. A load and a symbol table go first, then
-    /// the calls of the guests, then their streams.
+    /// the calls of the guests, then their streams, then the pictures the Host fetches for them.
     pub(super) fn send_tier(&self) -> u8 {
         match &self.kind {
             JobKind::Load | JobKind::Symbols { .. } => 0,
             JobKind::Query(_) | JobKind::Action(_) => 1,
             JobKind::Stream(_) => 2,
+            JobKind::Picture(_) => 3,
         }
     }
 
     /// Returns `true` for a request of a guest, whose `Busy` retries spend the bucket of its origin. A load and a symbol
-    /// table retry while the guests of the origin spent it.
+    /// table retry while the guests of the origin spent it, and a picture does not retry.
     pub(super) fn uses_busy_bucket(&self) -> bool {
         match &self.kind {
             JobKind::Query(_) | JobKind::Action(_) | JobKind::Stream(_) => true,
-            JobKind::Load | JobKind::Symbols { .. } => false,
+            JobKind::Load | JobKind::Symbols { .. } | JobKind::Picture(_) => false,
+        }
+    }
+
+    /// Returns `false` for a picture, which ends at a gateway `Busy` and lets the main thread fetch it again later.
+    pub(super) fn retries_busy(&self) -> bool {
+        match &self.kind {
+            JobKind::Picture(_) => false,
+            JobKind::Load
+            | JobKind::Symbols { .. }
+            | JobKind::Query(_)
+            | JobKind::Action(_)
+            | JobKind::Stream(_) => true,
         }
     }
 
@@ -268,9 +319,11 @@ impl Job {
     pub(super) fn outlives_its_instance(&self) -> bool {
         match &self.kind {
             JobKind::Action(_) => true,
-            JobKind::Load | JobKind::Symbols { .. } | JobKind::Query(_) | JobKind::Stream(_) => {
-                false
-            }
+            JobKind::Load
+            | JobKind::Symbols { .. }
+            | JobKind::Query(_)
+            | JobKind::Stream(_)
+            | JobKind::Picture(_) => false,
         }
     }
 
@@ -279,6 +332,7 @@ impl Job {
             JobKind::Query(call) | JobKind::Action(call) | JobKind::Stream(call) => {
                 Some(call.instance)
             }
+            JobKind::Picture(picture) => Some(picture.call.instance),
             JobKind::Load | JobKind::Symbols { .. } => None,
         }
     }
@@ -288,8 +342,96 @@ impl Job {
     pub(super) fn retries_busy_reset(&self) -> bool {
         match &self.kind {
             JobKind::Load | JobKind::Symbols { .. } | JobKind::Query(_) => true,
-            JobKind::Action(_) | JobKind::Stream(_) => false,
+            JobKind::Action(_) | JobKind::Stream(_) | JobKind::Picture(_) => false,
         }
+    }
+
+    /// Returns the picture's length in bytes, treating an unannounced length (`u32::MAX`) as `recv_len`.
+    pub(super) fn find_picture_len(&self) -> Option<u64> {
+        let JobKind::Picture(picture) = &self.kind else {
+            return None;
+        };
+        picture.hint.map(|hint| match hint {
+            u32::MAX => u64::from(picture.call.recv_len),
+            hint => u64::from(hint),
+        })
+    }
+
+    pub(super) fn is_admitted_picture(&self) -> bool {
+        self.sent.is_some()
+            && matches!(
+                &self.body,
+                Some(Body {
+                    kind: BodyKind::Picture {
+                        is_admitted: true,
+                        ..
+                    },
+                    ..
+                })
+            )
+    }
+
+    pub(super) fn is_held_picture(&self) -> bool {
+        self.sent.is_some()
+            && matches!(
+                &self.body,
+                Some(Body {
+                    kind: BodyKind::Picture {
+                        is_admitted: false,
+                        ..
+                    },
+                    ..
+                })
+            )
+    }
+
+    /// Returns `true` for a picture waiting for budget admission, whose TCP credit stays at its initial window.
+    pub(super) fn waits_for_admission(&self) -> bool {
+        self.is_picture() && !self.is_admitted_picture()
+    }
+
+    /// Admits a held picture and reserves its initial buffer, returning `false` if allocation fails.
+    pub(super) fn admit_picture(&mut self, now: Instant) -> bool {
+        let len = self.find_picture_len().unwrap_or_default();
+        let is_announced =
+            matches!(&self.kind, JobKind::Picture(picture) if picture.hint != Some(u32::MAX));
+        let Some(Body {
+            kind: BodyKind::Picture { is_admitted, .. },
+            bytes,
+            ..
+        }) = &mut self.body
+        else {
+            return true;
+        };
+        *is_admitted = true;
+        self.deadline = Some(now + LOAD_TIMEOUT);
+        let reserved = len.min(PICTURE_BYTES_BUDGET) as usize;
+        !is_announced
+            || bytes
+                .try_reserve_exact(reserved.saturating_sub(bytes.len()))
+                .is_ok()
+    }
+
+    /// Returns a held picture to the unsent queue, preserving its announced length and sent prefix count for reopen.
+    pub(super) fn return_held_picture(&mut self, now: Instant) {
+        self.sent = None;
+        self.head.clear();
+        self.body = None;
+        self.deadline = Some(now + LOAD_TIMEOUT);
+    }
+
+    pub(super) fn take_picture_prefix(&mut self) -> Option<Vec<u8>> {
+        let (JobKind::Picture(picture), Some(body)) = (&mut self.kind, &self.body) else {
+            return None;
+        };
+        let passed = (PICTURE_PREFIX_STEPS.iter())
+            .filter(|&&step| body.bytes.len() >= step)
+            .count();
+        if passed <= picture.prefixes_sent {
+            return None;
+        }
+        picture.prefixes_sent = passed;
+        Some(body.bytes.clone())
     }
 
     /// Returns `true` for a stream past its `OK` head, whose bytes wait in the job until the guest reads them.
@@ -403,7 +545,10 @@ impl Job {
                 }
                 JobKind::Symbols { .. } => read_symbols_head(&self.head, may_retry),
                 JobKind::Query(call) | JobKind::Action(call) | JobKind::Stream(call) => {
-                    read_call_head(&self.head, call, may_retry)
+                    read_call_head(&self.head, call, may_retry, false)
+                }
+                JobKind::Picture(picture) => {
+                    read_call_head(&self.head, &picture.call, may_retry, true)
                 }
             };
             let body = match step {
@@ -414,8 +559,15 @@ impl Job {
                 HeadStep::Done(reply) => return JobProgress::Done(reply),
                 HeadStep::Body(body) => body,
             };
-            if matches!(body.kind, BodyKind::Stream { .. }) {
-                self.deadline = None;
+            match (&body.kind, &mut self.kind) {
+                (BodyKind::Stream { .. }, _) => self.deadline = None,
+                // @INVARIANT A held picture has 30 s from its head, half the `IDLE_TIMEOUT` after which `nakd` resets a
+                // send that waits on credit, and goes back unsent past it
+                (BodyKind::Picture { header, .. }, JobKind::Picture(picture)) => {
+                    picture.hint = Some(header.body_len_hint);
+                    self.deadline = Some(now + LOAD_TIMEOUT);
+                }
+                _ => {}
             }
             let early_body = self.head.split_off(body.head_len);
             self.body.insert(body).bytes.extend_from_slice(&early_body);
@@ -440,6 +592,26 @@ impl Job {
             return self.fail(LoadError::Protocol(
                 "response exceeded announced body length".to_owned(),
             ));
+        }
+        // @SECURITY The body of a picture grows from its reserved part as its bytes come, so a large announced length
+        // does not commit its memory ahead of them, and a picture whose memory is not free ends broken. An admitted body
+        // of an announced length grows to that length at once, since a doubling would commit up to twice its bytes
+        if let BodyKind::Picture { is_admitted, .. } = body.kind {
+            let spare = body.bytes.capacity() - body.bytes.len();
+            let reserved = if is_admitted && !body.ends_at_fin && spare < rest.len() {
+                body.bytes.try_reserve_exact(body.len - body.bytes.len())
+            } else {
+                body.bytes.try_reserve(rest.len())
+            };
+            if reserved.is_err() {
+                return JobProgress::Done(Reply::Call {
+                    result: CallResult::fail(TRANSPORT_ERR_OUT_OF_MEMORY),
+                    stop_code: ERR_CANCELLED,
+                });
+            }
+            if is_admitted {
+                self.deadline = Some(now + LOAD_TIMEOUT);
+            }
         }
         body.bytes.extend_from_slice(rest);
         if body.ends_at_fin || body.bytes.len() < body.len {
@@ -471,9 +643,11 @@ impl Job {
             return true;
         }
         let may_resend = match &self.kind {
-            JobKind::Load | JobKind::Symbols { .. } | JobKind::Query(_) | JobKind::Stream(_) => {
-                true
-            }
+            JobKind::Load
+            | JobKind::Symbols { .. }
+            | JobKind::Query(_)
+            | JobKind::Stream(_)
+            | JobKind::Picture(_) => true,
             JobKind::Action(_) => false,
         };
         if self.first_byte_at.is_some() || self.is_reraced || !may_resend {
@@ -485,7 +659,16 @@ impl Job {
     }
 
     fn finish_body(&mut self) -> JobProgress {
-        let Body { bytes, kind, .. } = self.body.take().expect("a body is read");
+        let Body {
+            mut bytes,
+            kind,
+            ends_at_fin,
+            ..
+        } = self.body.take().expect("a body is read");
+        // A picture body of an unknown length grew by doubling, and its copy on the main thread would keep the rest
+        if ends_at_fin && matches!(kind, BodyKind::Picture { .. }) {
+            bytes.shrink_to_fit();
+        }
         JobProgress::Done(match kind {
             BodyKind::Image { slug } => Reply::Image { body: bytes, slug },
             BodyKind::Catalog => Reply::Catalog { body: bytes },
@@ -494,15 +677,30 @@ impl Job {
                 result: build_answer(&header, bytes),
                 stop_code: ERR_CANCELLED,
             },
+            // The main thread reads a picture as a file, so its body skips the UTF-8 check of an answer
+            BodyKind::Picture { header, .. } => Reply::Call {
+                result: CallResult {
+                    outcome: header.outcome,
+                    code: header.code,
+                    content_type: header.content_type,
+                    body_len_hint: header.body_len_hint,
+                    flags: 0,
+                    body: bytes,
+                    rtt_us: 0,
+                },
+                stop_code: ERR_CANCELLED,
+            },
             BodyKind::Stream { .. } => unreachable!("a stream hands its bytes on as chunks"),
         })
     }
 
     fn fail(&self, error: LoadError) -> JobProgress {
         match self.kind {
-            JobKind::Load | JobKind::Query(_) | JobKind::Action(_) | JobKind::Stream(_) => {
-                JobProgress::Failed(error)
-            }
+            JobKind::Load
+            | JobKind::Query(_)
+            | JobKind::Action(_)
+            | JobKind::Stream(_)
+            | JobKind::Picture(_) => JobProgress::Failed(error),
             JobKind::Symbols { .. } => JobProgress::Done(Reply::Symbols(None)),
         }
     }
@@ -590,6 +788,10 @@ enum BodyKind {
     Symbols,
     Call {
         header: ResponseHeader,
+    },
+    Picture {
+        header: ResponseHeader,
+        is_admitted: bool,
     },
     /// Active stream past its `OK` head, tracking the current read demand (`0` while paused), whether the initial head
     /// has been handed off, and whether the peer sent `FIN`.
@@ -685,8 +887,9 @@ fn read_symbols_head(head: &[u8], may_retry: bool) -> HeadStep {
 
 // Check `RETRY_1RTT` and gateway `Busy` first, then complete immediately with `ERR_BODY_IGNORED` on dropped error
 // bodies or zero-capacity `ACTION` calls before rejecting an oversized `body_len_hint`. The answer of a stream open is
-// capped at one chunk whatever its outcome, since its bytes stay out of the unary budget of the View
-fn read_call_head(head: &[u8], call: &CallRequest, may_retry: bool) -> HeadStep {
+// capped at one chunk whatever its outcome, since its bytes stay out of the unary budget of the View. A picture does
+// not reserve its body here, since the budget of its instance admits it after its head
+fn read_call_head(head: &[u8], call: &CallRequest, may_retry: bool, is_picture: bool) -> HeadStep {
     let Some(header) = head.first_chunk::<RESPONSE_SIZE>() else {
         return HeadStep::Waiting;
     };
@@ -748,6 +951,19 @@ fn read_call_head(head: &[u8], call: &CallRequest, may_retry: bool) -> HeadStep 
         };
         return done(result, ERR_OVERSIZED);
     }
+    if is_picture {
+        let len = if hint == u32::MAX { recv_len } else { hint };
+        return HeadStep::Body(Body {
+            head_len: RESPONSE_SIZE,
+            len: len as usize,
+            ends_at_fin: hint == u32::MAX,
+            kind: BodyKind::Picture {
+                header,
+                is_admitted: false,
+            },
+            bytes: Vec::new(),
+        });
+    }
     let kind = BodyKind::Call { header };
     if hint != u32::MAX {
         return Body::reserve(RESPONSE_SIZE, hint as usize, kind);
@@ -759,6 +975,26 @@ fn read_call_head(head: &[u8], call: &CallRequest, may_retry: bool) -> HeadStep 
         kind,
         bytes: Vec::new(),
     })
+}
+
+fn build_call_head(call: &CallRequest, flags: u16) -> Vec<u8> {
+    let header = RequestHeader {
+        wire_version: NAK1_WIRE_VERSION,
+        wire_op: call.wire_op,
+        flags,
+        content_type: call.content_type,
+        slug_len: call.slug.len() as u16,
+        path_len: call.path.len() as u16,
+        meta_len: call.meta.len() as u16,
+        body_len: call.body.len() as u32,
+    };
+    let header = header.to_le_bytes();
+    [&header[..], call.slug.as_bytes(), &call.path, &call.meta].concat()
+}
+
+fn can_query_go_early(call: &CallRequest) -> bool {
+    let len = REQUEST_SIZE + call.slug.len() + call.path.len() + call.body.len();
+    call.meta.is_empty() && call.flags & SQE_NO_0RTT == 0 && len <= MAX_0RTT_REPLAY_BYTES
 }
 
 fn build_answer(header: &ResponseHeader, body: Vec<u8>) -> CallResult {

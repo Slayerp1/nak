@@ -4,7 +4,7 @@ use std::time::Duration;
 use quinn_proto::{ClientConfig, ReadError};
 
 use nak_abi::wire::{
-    ERR_VIEW_CLOSED, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, OUTCOME_APP_ERROR,
+    ERR_VIEW_CLOSED, MAX_RESPONSE_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, OUTCOME_APP_ERROR,
     OUTCOME_GATEWAY_ERROR, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_PROTOCOL_ERROR,
     TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
     WIRE_OP_STREAM, validate_upstream_request_header,
@@ -21,6 +21,7 @@ pub(super) const UPSTREAM: &str = "127.0.0.1:9001";
 pub(super) const PREFIXED: &str = "hello:/up=127.0.0.1:9001";
 const BODY_16_MIB: usize = MAX_SQE_SEND_BYTES_PER_FRAME as usize;
 const GATE_BODY: usize = 1 << 20;
+const TEST_RESPONSE_CAP: u32 = 256 * 1024;
 
 #[test]
 fn a_prefix_sends_its_requests_upstream_and_the_rest_of_its_app_reads_files_or_answers_not_found() {
@@ -283,7 +284,7 @@ fn the_forwarded_request_carries_the_path_verbatim_the_client_ip_and_the_early_m
 fn an_upstream_that_fails_before_or_after_its_head_answers_a_gateway_error_or_resets_the_stream() {
     let query = build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0);
     let stream = build_request(WIRE_OP_STREAM, b"", b"/feed", b"", 0);
-    let unary_cap = MAX_SQE_RECV_LEN as usize;
+    let unary_cap = TEST_RESPONSE_CAP as usize;
     let mut bad_head = build_reply(OUTCOME_OK, 0, 0, b"");
     bad_head[1] = 1;
     let unknown_length = |outcome: u8| {
@@ -346,7 +347,7 @@ fn an_upstream_that_fails_before_or_after_its_head_answers_a_gateway_error_or_re
             Seen::Reset(Vec::new(), ERR_CANCELLED),
         ),
         row(
-            "a unary body of u32::MAX of exactly 16 MiB",
+            "a unary body of u32::MAX of exactly the cap",
             &query,
             exact.clone(),
             true,
@@ -363,6 +364,11 @@ fn an_upstream_that_fails_before_or_after_its_head_answers_a_gateway_error_or_re
         } in &rows
         {
             let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
+            assert_eq!(
+                harness.core.jobs.upstreams.max_response_len,
+                MAX_RESPONSE_LEN
+            );
+            harness.core.jobs.upstreams.max_response_len = TEST_RESPONSE_CAP;
             let mut client = Client::connect(&mut harness, transport);
             let key = client.send(&mut harness, request);
             let id = harness.dial_upstream();
@@ -424,7 +430,7 @@ fn an_upstream_that_fails_before_or_after_its_head_answers_a_gateway_error_or_re
 fn an_eof_ends_a_live_stream_and_a_unary_body_of_unknown_length_with_a_fin_and_without_a_failure() {
     let mut unknown = build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"");
     unknown[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-    let past_cap = vec![3u8; MAX_SQE_RECV_LEN as usize + 1];
+    let past_cap = vec![3u8; TEST_RESPONSE_CAP as usize + 1];
     let rows: [(u8, &[u8]); 2] = [
         (WIRE_OP_QUERY, b"partial body"),
         (WIRE_OP_STREAM, &past_cap),
@@ -432,6 +438,7 @@ fn an_eof_ends_a_live_stream_and_a_unary_body_of_unknown_length_with_a_fin_and_w
     for transport in [Transport::Quic, Transport::Tcp] {
         for (op, body) in rows {
             let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
+            harness.core.jobs.upstreams.max_response_len = TEST_RESPONSE_CAP;
             let mut client = Client::connect(&mut harness, transport);
             let key = client.send(&mut harness, &build_request(op, b"", b"/feed", b"", 0));
             let id = harness.dial_upstream();

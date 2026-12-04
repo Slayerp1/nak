@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use nak_abi::delegation::DelegationSan;
 use nak_abi::wire::{
-    ERR_CANCELLED, MAX_SLUG_LEN, MAX_SQE_RECV_LEN, MAX_STREAM_CHUNK_LEN, MUX_KIND_CREDIT,
+    ERR_CANCELLED, MAX_RESPONSE_LEN, MAX_SLUG_LEN, MAX_STREAM_CHUNK_LEN, MUX_KIND_CREDIT,
     MUX_KIND_DATA, MUX_KIND_HEADERS, MUX_MAX_STREAMS, MuxFrameHeader, TRANSPORT_ERR_OVERSIZED,
     WIRE_OP_STREAM,
 };
@@ -24,6 +24,7 @@ use crate::stream::StreamWriter;
 use crate::test_support::{NOW, SERVER_KEY, build_test_sizing, mark_early};
 
 const RAW_TLS_PART: usize = 16 << 10;
+const TEST_STATIC_CAP: u32 = 64 << 10;
 
 #[test]
 fn cross_endpoint_zero_rtt_ticket_replay_is_rejected_on_the_second_core() {
@@ -1049,16 +1050,8 @@ fn static_dir_four_layer_path_and_key_hardening_rejects_traversal_devices_symlin
     // Configure publisher seed inside <dir> under a plain .bin name to verify canonical key-path exclusion
     let seed_in_dir = dir.write("seed.bin", &PUBLISHER_KEY);
 
-    let boundary_path = dir.path().join("boundary_16m.bin");
-    std::fs::File::create(&boundary_path)
-        .unwrap()
-        .set_len(u64::from(MAX_SQE_RECV_LEN))
-        .unwrap();
-    let oversized_path = dir.path().join("oversized.bin");
-    std::fs::File::create(&oversized_path)
-        .unwrap()
-        .set_len(u64::from(MAX_SQE_RECV_LEN) + 1)
-        .unwrap();
+    dir.write("boundary.bin", &vec![7; TEST_STATIC_CAP as usize]);
+    dir.write("oversized.bin", &vec![7; TEST_STATIC_CAP as usize + 1]);
 
     let options = ServeOptions {
         target: dir.path().to_owned(),
@@ -1070,15 +1063,21 @@ fn static_dir_four_layer_path_and_key_hardening_rejects_traversal_devices_symlin
     };
     let keys_unused = TempDir::create("static-hardening-unused");
     let mut harness = Harness::from_options(dir, keys_unused, &options, index, Router::new());
+    assert_eq!(harness.configs.static_dir.max_file_len, MAX_RESPONSE_LEN);
+    harness.configs.static_dir = Arc::new(
+        harness
+            .configs
+            .static_dir
+            .with_max_file_len(TEST_STATIC_CAP),
+    );
 
-    // Direct 16 MiB exact boundary succeeds
     let guard_ok = harness.core.shared().try_acquire_file(None).unwrap();
     let exact = harness
         .configs
         .static_dir
-        .open_and_read_first("", "/boundary_16m.bin", guard_ok)
+        .open_and_read_first("", "/boundary.bin", guard_ok)
         .unwrap();
-    assert_eq!(exact.total_len, MAX_SQE_RECV_LEN);
+    assert_eq!(exact.total_len, TEST_STATIC_CAP);
     drop(exact);
 
     let rejected_routes = [

@@ -258,6 +258,7 @@ fn run_screenshot(
         &mut view,
         &mut base,
         &settings,
+        &loads,
         size,
         scale_permille,
         png_path,

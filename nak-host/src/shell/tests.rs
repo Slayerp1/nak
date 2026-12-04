@@ -57,11 +57,12 @@ use crate::settings::{Settings, SettingsAction};
 use crate::tooltip::TOOLTIP_DELAY;
 use crate::view::tests::{
     PUBLIC_ADDRESS, SentEvent, build_catalog_apps, build_fetched_app, build_fetched_body,
-    build_image_table, count_catalog_links, find_pin_failure_button, open_catalog_view,
-    open_picture_view, open_rodata_picture_view, parse_public_remote, parse_public_remote_with_key,
+    build_image_table, build_picture_file, count_catalog_links, find_pin_failure_button,
+    open_catalog_view, open_path_picture_view, open_picture_view, open_rodata_picture_view,
+    parse_public_remote, parse_public_remote_with_key,
 };
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
-use decode_threads::DecodeReply;
+use decode_threads::{DecodeReply, DecodeResult};
 use nak_abi::element::{
     A11Y_DISABLED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, CONTAINER_COL, CONTAINER_ROW,
     EXT_LINK, EXT_MORE, FONT_ELLIPSIS, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
@@ -80,7 +81,7 @@ use nak_abi::frame::{
 };
 use nak_abi::key;
 use nak_abi::queue::{OP_ACTION, OP_QUERY, OP_SCROLL_INTO_VIEW, Sqe};
-use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, TRANSPORT_ERR_TIMEOUT};
+use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_TIMEOUT};
 use nak_ui::{
     CLOSABLE_TAB_MIN_WIDTH, INACTIVE_TAB_MIN_WIDTH, TAB_FONT_SIZE, Theme, calculate_tab_label_width,
 };
@@ -12073,6 +12074,61 @@ fn the_images_of_a_view_that_ends_leave_the_table_at_the_next_frame() {
     assert_eq!(buffers.images.count_view_images(serial), 1);
 }
 
+// Catches a due retry of a picture by path that the frame does not start, whose deadline stays in the past and spins
+// the main thread, on a shown View and on a hidden one, and a retry that runs the fetches of a View between a bind and
+// its solve, which stops every fetch in flight.
+#[test]
+fn a_due_picture_retry_leaves_no_past_deadline_and_stops_no_fetch() {
+    let (view, sent) = open_path_picture_view(&["/a.png", "/b.png"]);
+    let tickets: Vec<u64> = (sent.collect().pictures.iter())
+        .map(|&(ticket, _)| ticket)
+        .collect();
+    let mut shell = Shell::new(view);
+    let view = shell.get_view_mut(0);
+    assert!(view.finish_picture_prefix(tickets[1], PNG));
+    view.finish_call(tickets[1], CallResult::fail(TRANSPORT_ERR_BUSY));
+    assert!(shell.advance_deadlines(Instant::now() + Duration::from_secs(2)));
+    assert!(sent.collect().cancels.is_empty());
+    assert_eq!(shell.get_view(0).find_picture_retry(), None);
+    shell.set_window_hidden(true);
+    let view = shell.get_view_mut(0);
+    view.finish_call(tickets[0], CallResult::fail(TRANSPORT_ERR_BUSY));
+    shell.advance_deadlines(Instant::now() + Duration::from_secs(2));
+    assert_eq!(shell.get_view(0).find_picture_retry(), None);
+}
+
+// Catches a queue of headers without a bound, which keeps the body of every fetched file while the threads run decodes,
+// and a header past the bound that its View loses, whose picture then waits for its header for good. The headers that
+// fill the queue ahead of the View are handed by hand.
+#[test]
+fn a_view_keeps_the_headers_past_the_bound_of_the_queue_and_hands_them_once_it_has_room() {
+    let (view, sent) = open_path_picture_view(&["/a.png", "/b.png", "/c.png"]);
+    let tickets: Vec<u64> = (sent.collect().pictures.iter())
+        .map(|&(ticket, _)| ticket)
+        .collect();
+    assert_eq!(tickets.len(), 3);
+    let serial = view.serial();
+    let mut shell = Shell::new(view);
+    shell.decoders.hold_headers();
+    let filler = EncodedId {
+        entry: [0; 2],
+        generation: 0,
+    };
+    while shell.decoders.drop_closed_headers(|_| true) >= tickets.len() {
+        shell.decoders.hand_header(serial, filler, Arc::default());
+    }
+    for &ticket in &tickets {
+        shell
+            .get_view_mut(0)
+            .finish_call(ticket, build_picture_file(PNG.to_vec()));
+    }
+    shell.hand_path_headers();
+    assert_eq!(shell.decoders.drop_closed_headers(|_| true), 0);
+    shell.decoders.drop_closed_headers(|_| false);
+    shell.hand_path_headers();
+    assert_eq!(shell.decoders.count_waiting_headers(), 1);
+}
+
 // Catches a decode delivered by its entry without a check of its View, which lands on another View that shows the same
 // bytes, a decode of a View that ended that asks for a frame, and a reply that a View does not take whose levels stay
 // counted.
@@ -12089,10 +12145,12 @@ fn a_decode_reaches_only_the_view_of_its_serial() {
             generation,
             ..picture.id
         },
-        decoded: (decode_levels(PNG, parse_header(PNG).unwrap(), 0)).map(|levels| DecodedLevels {
-            budget_guard: Some(Box::new(Arc::clone(&counted))),
-            ..levels
-        }),
+        result: DecodeResult::Levels((decode_levels(PNG, parse_header(PNG).unwrap(), 0)).map(
+            |levels| DecodedLevels {
+                budget_guard: Some(Box::new(Arc::clone(&counted))),
+                ..levels
+            },
+        )),
     };
     let generation = picture.id.generation;
     assert!(!shell.deliver_decode(reply(serial + 1, generation)));

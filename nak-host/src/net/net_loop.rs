@@ -25,7 +25,10 @@ use super::connection::MemorySocket;
 use super::connection::{
     AttemptError, Conn, HANDSHAKE_TIMEOUT, Link, QuicConn, Signal, StreamKey, TcpConn, UdpEndpoint,
 };
-use super::job::{Job, JobKind, JobProgress, Reply, SEND_TIERS, Sent};
+use super::job::{
+    Job, JobKind, JobProgress, LOAD_TIMEOUT, PICTURE_BYTES_BUDGET, PICTURE_PREFIX_BYTES,
+    RESPONSE_SIZE, Reply, SEND_TIERS, Sent,
+};
 use super::{
     CallRequest, CallResult, Fetched, FetchedBody, LoadError, LoadPayload, LoadResult, LoadTimings,
     RemoteLoad, Transports, WakeProxy, build_failure, notify,
@@ -34,7 +37,8 @@ use crate::pins::HostPin;
 use nak_abi::queue::{CQE_0RTT_USED, CQE_DEGRADED, CQE_MORE};
 use nak_abi::wire::{
     ERR_BODY_IGNORED, ERR_BUSY, ERR_CANCELLED, ERR_VIEW_CLOSED, MAX_STREAM_CHUNK_LEN,
-    MUX_MAX_STREAMS, TRANSPORT_ERR_QUIC_UNAVAILABLE, TRANSPORT_ERR_TOO_MANY_OPS,
+    MUX_MAX_STREAMS, TRANSPORT_ERR_OUT_OF_MEMORY, TRANSPORT_ERR_QUIC_UNAVAILABLE,
+    TRANSPORT_ERR_TOO_MANY_OPS,
 };
 use nak_transport::{
     Clock, ConnectRacer, RacerAction, SystemClock, TLS_MUX_SCRATCH_SIZE, TlsMux, Transport,
@@ -70,6 +74,9 @@ const MAX_GUEST_CONN_JOBS: usize = MUX_MAX_STREAMS - 8;
 /// Maximum concurrent guest streams per origin connection (`7/8` of `MUX_MAX_STREAMS`, matching `nakd`'s stream share so
 /// `16` slots remain reserved for unary calls and loads).
 const MAX_STREAM_JOBS: usize = MUX_MAX_STREAMS * 7 / 8;
+/// Maximum total in-flight jobs on a connection before opening a picture, reserving 16 of `MUX_MAX_STREAMS` for calls
+/// and loads behind a gallery.
+const MAX_PICTURE_CONN_JOBS: usize = MUX_MAX_STREAMS - 16;
 /// The orphan `ACTION` jobs an origin keeps, so the calls of the other Views keep most of the guest share.
 const MAX_ORPHAN_ACTIONS: usize = 32;
 const RETIRED_CONNECTION: &str =
@@ -1010,6 +1017,11 @@ impl NetLoop {
             }
         }
         self.hand_off_streams(origin, &mut main, now, now_secs);
+        // A picture that ended on `main` in this turn frees the budget for a held picture of the side, whose admission
+        // ran before it
+        if let Some(side) = side.as_mut() {
+            origin.admit_pictures(side, now, &self.results, &self.wake, self.draw_wait);
+        }
         if !origin.has_jobs_on(main.transport()) {
             main.clear_probe();
         }
@@ -1024,8 +1036,9 @@ impl NetLoop {
             return self.keep_live(key, origin, main, side, now, now_secs);
         };
         self.retire_conn(key, main, now);
-        if let Some(tcp) = side.take_if(|conn| conn.transport() == Transport::Tcp) {
+        if let Some(mut tcp) = side.take_if(|conn| conn.transport() == Transport::Tcp) {
             origin.keep_jobs_sent_on(Transport::Quic, &error, &self.results, &self.wake);
+            origin.admit_pictures(&mut tcp, now, &self.results, &self.wake, self.draw_wait);
             return self.keep_live(key, origin, tcp, None, now, now_secs);
         }
         if let Some(quic) = side {
@@ -1481,6 +1494,59 @@ fn count_sent_on(jobs: &[Job], transport: Transport, is_counted: fn(&Job) -> boo
         .count()
 }
 
+fn collect_picture_bytes(jobs: &[Job]) -> HashMap<u64, InstancePictures> {
+    let mut instances: HashMap<u64, InstancePictures> = HashMap::new();
+    for job in jobs.iter().filter(|job| job.sent.is_some()) {
+        let (Some(len), Some(instance)) = (job.find_picture_len(), job.instance()) else {
+            continue;
+        };
+        let pictures = instances.entry(instance).or_default();
+        pictures.bytes += len;
+        pictures.count += 1;
+    }
+    instances
+}
+
+/// The first held picture on `transport` that the budget of its instance fits, where a picture fits when its instance
+/// does not have an admitted picture or when the admitted ones and it stay under `PICTURE_BYTES_BUDGET`. The first held
+/// picture of an instance that does not fit holds back the pictures of that instance after it, and a held picture of the
+/// other transport that fits counts as admitted there.
+fn find_admitted_picture(jobs: &[Job], transport: Transport) -> Option<usize> {
+    let mut admitted: HashMap<u64, u64> = HashMap::new();
+    for job in jobs.iter().filter(|job| job.is_admitted_picture()) {
+        let (Some(len), Some(instance)) = (job.find_picture_len(), job.instance()) else {
+            continue;
+        };
+        *admitted.entry(instance).or_default() += len;
+    }
+    let mut held_back: Vec<u64> = Vec::new();
+    for (index, job) in jobs.iter().enumerate() {
+        if !job.is_held_picture() {
+            continue;
+        }
+        let (Some(len), Some(instance)) = (job.find_picture_len(), job.instance()) else {
+            continue;
+        };
+        if held_back.contains(&instance) {
+            continue;
+        }
+        let fits =
+            (admitted.get(&instance)).is_none_or(|&bytes| bytes + len <= PICTURE_BYTES_BUDGET);
+        if !fits {
+            held_back.push(instance);
+            continue;
+        }
+        if job
+            .sent
+            .is_some_and(|sent| sent.stream.transport() == transport)
+        {
+            return Some(index);
+        }
+        *admitted.entry(instance).or_default() += len;
+    }
+    None
+}
+
 /// Sends a terminal job failure unless `job` is an orphaned `ACTION` whose instance already dropped.
 fn report_failure(results: &Sender<LoadResult>, wake: &WakeProxy, job: &Job, error: &LoadError) {
     if job.is_orphaned {
@@ -1514,6 +1580,18 @@ struct OriginKey {
 struct Lookup {
     key: OriginKey,
     result: Result<Vec<IpAddr>, String>,
+}
+
+#[derive(Default)]
+struct InstancePictures {
+    bytes: u64,
+    count: usize,
+}
+
+impl InstancePictures {
+    fn has_room(&self, len: u64) -> bool {
+        self.count == 0 || self.bytes + len <= PICTURE_BYTES_BUDGET
+    }
 }
 
 struct Buffers {
@@ -1555,10 +1633,11 @@ struct Origin {
 
 impl Origin {
     /// Opens streams for ready unsent jobs on `conn`, loads and symbol tables first, then the calls of the guests up to
-    /// `MAX_GUEST_CONN_JOBS`, then their streams up to `MAX_STREAM_JOBS`, and starts a liveness probe when it reuses a
-    /// QUIC connection that carried no job. Pinned jobs enter `0-RTT` only when `early` matches `pin.genesis`, and calls
-    /// require `conn.publisher` to match `pin.genesis`. Jobs in `Busy` backoff, `1-RTT`-only jobs during `0-RTT`, and
-    /// `quic_only` jobs on TCP wait.
+    /// `MAX_GUEST_CONN_JOBS`, then their streams up to `MAX_STREAM_JOBS`, then the pictures while the connection carries
+    /// fewer than `MAX_PICTURE_CONN_JOBS` jobs, and starts a liveness probe when it reuses a QUIC connection that did not
+    /// carry a job. Pinned jobs enter `0-RTT` only when `early` matches `pin.genesis`, and calls require `conn.publisher` to
+    /// match `pin.genesis`. Jobs in `Busy` backoff, `1-RTT`-only jobs during `0-RTT`, `quic_only` jobs on TCP, and a
+    /// picture of a known length that the budget of its instance does not fit wait.
     fn send_jobs(
         &mut self,
         conn: &mut Conn,
@@ -1574,14 +1653,26 @@ impl Origin {
         let rtt_us = conn.find_rtt().map(|rtt| rtt.as_micros() as u64);
         let mut guest_jobs = count_guest_jobs_on(&self.jobs, transport);
         let mut streams = count_streams_on(&self.jobs, transport);
+        let mut sent_jobs = count_sent_on(&self.jobs, transport, |_| true);
+        let mut picture_bytes = (self.jobs.iter())
+            .any(|job| job.sent.is_none() && job.find_picture_len().is_some())
+            .then(|| collect_picture_bytes(&self.jobs));
         'tiers: for tier in 0..SEND_TIERS {
             let waiting =
                 (self.jobs.iter_mut()).filter(|job| job.sent.is_none() && job.send_tier() == tier);
             for job in waiting {
                 let is_guest = job.is_guest_request();
                 let is_stream = job.opens_stream();
+                let is_picture = job.is_picture();
                 if (is_guest && guest_jobs >= MAX_GUEST_CONN_JOBS)
                     || (is_stream && streams >= MAX_STREAM_JOBS)
+                    || (is_picture && sent_jobs >= MAX_PICTURE_CONN_JOBS)
+                {
+                    continue;
+                }
+                let known = (job.find_picture_len()).zip(job.instance());
+                if let (Some((len, instance)), Some(bytes)) = (known, &picture_bytes)
+                    && !(bytes.get(&instance)).is_none_or(|held| held.has_room(len))
                 {
                     continue;
                 }
@@ -1606,9 +1697,21 @@ impl Origin {
                 };
                 job.mark_sent(Sent { stream, is_early }, len);
                 job.rtt_us = rtt_us.unwrap_or(job.rtt_us);
+                if is_picture {
+                    job.deadline = Some(now + LOAD_TIMEOUT);
+                    // A stream opened in this call has not received a byte, so the demand does not read a byte yet. It lets a
+                    // held picture read its head and its first prefix while QUIC keeps the rest of its window unread
+                    let _ = conn.set_read_demand(stream, RESPONSE_SIZE + PICTURE_PREFIX_BYTES);
+                }
+                if let (Some((len, instance)), Some(bytes)) = (known, &mut picture_bytes) {
+                    let pictures = bytes.entry(instance).or_default();
+                    pictures.bytes += len;
+                    pictures.count += 1;
+                }
                 has_sent = true;
                 guest_jobs += usize::from(is_guest);
                 streams += usize::from(is_stream);
+                sent_jobs += 1;
             }
         }
         // @INVARIANT The probe of a lost server starts only on a connection that carried no job, since a busy connection
@@ -1773,6 +1876,11 @@ impl Origin {
         draw_wait: fn(Duration) -> Duration,
     ) {
         let job = &mut self.jobs[index];
+        if !job.retries_busy() {
+            let job = self.jobs.remove(index);
+            report_failure(results, wake, &job, &LoadError::Busy);
+            return;
+        }
         let uses_bucket = job.uses_busy_bucket();
         let may_retry = !uses_bucket || self.busy_tokens > BUSY_RETRY_FLOOR_HALVES;
         if uses_bucket {
@@ -1852,8 +1960,15 @@ impl Origin {
         match progress {
             JobProgress::Waiting if job.is_streaming() => {}
             JobProgress::Waiting => {
-                if bytes_len > 0 {
+                // @INVARIANT A picture the budget did not admit leaves its TCP credit where its open put it, so the server
+                // waits with at most one window, and its admission consumes what it took
+                if bytes_len > 0 && !job.waits_for_admission() {
                     conn.consume(stream, bytes_len, job.read_window(), now);
+                }
+                if let Some(prefix) = job.take_picture_prefix() {
+                    let payload = LoadPayload::PicturePrefix(prefix);
+                    let ticket = job.ticket;
+                    notify(results, wake, LoadResult { ticket, payload });
                 }
             }
             JobProgress::Resend => {
@@ -1955,6 +2070,46 @@ impl Origin {
                 index += 1;
             }
         }
+        self.admit_pictures(conn, now, results, wake, draw_wait);
+    }
+
+    /// Admits in the order of the jobs. The signals of the read of an admitted picture may end it, so the walk runs again
+    /// after each one.
+    fn admit_pictures(
+        &mut self,
+        conn: &mut Conn,
+        now: Instant,
+        results: &Sender<LoadResult>,
+        wake: &WakeProxy,
+        draw_wait: fn(Duration) -> Duration,
+    ) {
+        if !self.jobs.iter().any(Job::is_held_picture) {
+            return;
+        }
+        while let Some(index) = find_admitted_picture(&self.jobs, conn.transport()) {
+            let job = &mut self.jobs[index];
+            let sent = job.sent.expect("a held picture is sent");
+            if !job.admit_picture(now) {
+                conn.abandon(sent.stream, ERR_CANCELLED);
+                let job = self.jobs.remove(index);
+                let mut result = CallResult::fail(TRANSPORT_ERR_OUT_OF_MEMORY);
+                mark_call_result(&job, &mut result);
+                let payload = LoadPayload::Call(result);
+                notify(
+                    results,
+                    wake,
+                    LoadResult {
+                        ticket: job.ticket,
+                        payload,
+                    },
+                );
+                continue;
+            }
+            conn.consume(sent.stream, job.rx_bytes, job.read_window(), now);
+            for signal in conn.clear_read_demand(sent.stream) {
+                self.deliver(conn, signal, now, results, wake, draw_wait);
+            }
+        }
     }
 
     // Delivers due results for a stream past its head (each requested chunk and the final empty completion), replenishing
@@ -2047,7 +2202,13 @@ impl Origin {
         let mut index = 0;
         while index < self.jobs.len() {
             let job = &mut self.jobs[index];
-            if job.deadline.is_some_and(|deadline| deadline <= now) {
+            let is_due = job.deadline.is_some_and(|deadline| deadline <= now);
+            if is_due && job.is_held_picture() {
+                let sent = job.sent.expect("a held picture is sent");
+                self.phase.abandon(sent.stream, ERR_CANCELLED);
+                job.return_held_picture(now);
+                index += 1;
+            } else if is_due {
                 let job = self.jobs.remove(index);
                 if let Some(sent) = job.sent {
                     let code = if job.is_orphaned {
@@ -2151,6 +2312,17 @@ impl Phase {
                 .find(|conn| conn.transport() == transport),
         }
     }
+}
+
+#[cfg(test)]
+#[rustfmt::skip]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PictureProbe {
+    pub(crate) ticket      : u64,
+    pub(crate) is_sent     : bool,
+    pub(crate) is_held     : bool,
+    pub(crate) is_admitted : bool,
+    pub(crate) rx_bytes    : usize,
 }
 
 #[rustfmt::skip]
@@ -2394,6 +2566,20 @@ impl NetLoop {
             }
         }
         count
+    }
+
+    pub(crate) fn collect_pictures(&self) -> Vec<PictureProbe> {
+        (self.origins.values())
+            .flat_map(|origin| &origin.jobs)
+            .filter(|job| job.is_picture())
+            .map(|job| PictureProbe {
+                ticket: job.ticket,
+                is_sent: job.sent.is_some(),
+                is_held: job.is_held_picture(),
+                is_admitted: job.is_admitted_picture(),
+                rx_bytes: job.rx_bytes,
+            })
+            .collect()
     }
 
     fn find_waiting_race(&mut self, remote: &RemoteAddress) -> &mut Race {

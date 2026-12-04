@@ -371,7 +371,7 @@ fn the_header_validators_refuse_what_the_wire_does_not_allow() {
         code: TRANSPORT_ERR_NOT_FOUND,
         ..ok
     };
-    let responses: [(&str, ResponseHeader, Result<(), WireError>); 6] = [
+    let responses: [(&str, ResponseHeader, Result<(), WireError>); 7] = [
         ("a body of unknown length", ok, Ok(())),
         ("a gateway error", gateway, Ok(())),
         (
@@ -384,12 +384,20 @@ fn the_header_validators_refuse_what_the_wire_does_not_allow() {
             Err(WireError::BodyLengthHint(5)),
         ),
         (
-            "a body past the largest completion",
+            "a body of the largest response",
             ResponseHeader {
-                body_len_hint: MAX_SQE_RECV_LEN + 1,
+                body_len_hint: MAX_RESPONSE_LEN,
                 ..ok
             },
-            Err(WireError::BodyLengthHint(MAX_SQE_RECV_LEN + 1)),
+            Ok(()),
+        ),
+        (
+            "a body past the largest response",
+            ResponseHeader {
+                body_len_hint: MAX_RESPONSE_LEN + 1,
+                ..ok
+            },
+            Err(WireError::BodyLengthHint(MAX_RESPONSE_LEN + 1)),
         ),
         (
             "a reserved byte",

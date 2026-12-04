@@ -129,8 +129,10 @@ pub const MAX_UPSTREAM_META_PAIRS: usize = MAX_SQE_META_PAIRS + 2;
 pub const MAX_SQE_SEND_BYTES_PER_FRAME: u32 = 16 * 1024 * 1024;
 /// Maximum total outgoing request bytes held across open calls of one guest instance before new calls fail with `Busy`.
 pub const MAX_HELD_SEND_BYTES: u32 = 32 * 1024 * 1024;
-/// Maximum unary response body length in bytes (16 MiB).
+/// Maximum unary response body length a guest receives into its memory, in bytes (16 MiB).
 pub const MAX_SQE_RECV_LEN: u32 = 16 * 1024 * 1024;
+/// Maximum response body length on the wire in bytes (512 MiB), matching the ceiling for host-fetched pictures by path.
+pub const MAX_RESPONSE_LEN: u32 = 512 * 1024 * 1024;
 /// Maximum byte size of a single streamed chunk delivered to a guest or file reader (512 KiB).
 pub const MAX_STREAM_CHUNK_LEN: u32 = 512 * 1024;
 /// Maximum size of a 0-RTT early-data request (replayable by an on-path attacker).
@@ -384,7 +386,7 @@ pub enum WireError {
     MetaLength(u16),
     /// `body_len` exceeded `MAX_SQE_SEND_BYTES_PER_FRAME` or was nonzero on a control op.
     BodyLength(u32),
-    /// `body_len_hint` exceeded `MAX_SQE_RECV_LEN` (and was not `0xFFFF_FFFF`), or was nonzero on retry.
+    /// `body_len_hint` exceeded `MAX_RESPONSE_LEN` (and was not `0xFFFF_FFFF`), or was nonzero on retry.
     BodyLengthHint(u32),
     /// Flight 1 `nak_len` fell outside the allowed range for its `status`.
     NakLength(u32),
@@ -541,8 +543,8 @@ pub fn validate_request_header(header: &RequestHeader) -> Result<(), WireError> 
 ///   set to `"1"`. Answering `OUTCOME_RETRY_1RTT` to any other request closes the connection and answers the client
 ///   with `TRANSPORT_ERR_PROTOCOL_ERROR`.
 /// - Unary replies (`WIRE_OP_QUERY`, `WIRE_OP_ACTION`) and refused `WIRE_OP_STREAM` replies (any outcome other than
-///   `OUTCOME_OK`) cap the response body at `MAX_SQE_RECV_LEN` (16 MiB).
-/// - A `WIRE_OP_STREAM` answered with `OUTCOME_OK` and `body_len_hint == 0xFFFF_FFFF` lifts the 16 MiB body cap and
+///   `OUTCOME_OK`) cap the response body at `MAX_RESPONSE_LEN` (512 MiB).
+/// - A `WIRE_OP_STREAM` answered with `OUTCOME_OK` and `body_len_hint == 0xFFFF_FFFF` lifts the 512 MiB body cap and
 ///   runs without the 60 s progress timeout once the request body finishes writing.
 /// - A response with a finite `body_len_hint` (other than `0xFFFF_FFFF`) ends after `body_len_hint` bytes, leaving the
 ///   socket in step for the next request. Any byte sent past `body_len_hint` closes the socket and counts as an
@@ -604,7 +606,7 @@ pub fn validate_response_header(header: &ResponseHeader) -> Result<(), WireError
         }
         outcome => return Err(WireError::UnknownOutcome(outcome)),
     }
-    if header.body_len_hint != u32::MAX && header.body_len_hint > MAX_SQE_RECV_LEN {
+    if header.body_len_hint != u32::MAX && header.body_len_hint > MAX_RESPONSE_LEN {
         return Err(WireError::BodyLengthHint(header.body_len_hint));
     }
     Ok(())

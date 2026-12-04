@@ -41,7 +41,14 @@ impl SentCommands {
         let Ok(Command::Load { pin, kind, .. }) = self.commands.try_recv() else {
             panic!("the client sent a load");
         };
-        assert_eq!(matches!(kind, JobKind::Symbols { .. }), is_symbols);
+        let is_symbols_load = match kind {
+            JobKind::Symbols { .. } => true,
+            JobKind::Load => false,
+            JobKind::Query(_) | JobKind::Action(_) | JobKind::Stream(_) | JobKind::Picture(_) => {
+                panic!("the client sent a request of a guest where a load was due")
+            }
+        };
+        assert_eq!(is_symbols_load, is_symbols);
         pin
     }
 
@@ -63,6 +70,11 @@ impl SentCommands {
                     sent.reads.push(SentRead { ticket, max_len });
                 }
                 Command::DropInstance { instance } => sent.drops.push(instance),
+                Command::Load {
+                    ticket,
+                    kind: JobKind::Picture(picture),
+                    ..
+                } => sent.pictures.push((ticket, picture.call)),
                 _ => {}
             }
         }
@@ -70,12 +82,14 @@ impl SentCommands {
     }
 }
 
+#[rustfmt::skip]
 #[derive(Default)]
 pub(crate) struct SentRequests {
-    pub(crate) calls: Vec<(u64, CallRequest)>,
-    pub(crate) cancels: Vec<u64>,
-    pub(crate) reads: Vec<SentRead>,
-    pub(crate) drops: Vec<u64>,
+    pub(crate) calls    : Vec<(u64, CallRequest)>,
+    pub(crate) pictures : Vec<(u64, CallRequest)>,
+    pub(crate) cancels  : Vec<u64>,
+    pub(crate) reads    : Vec<SentRead>,
+    pub(crate) drops    : Vec<u64>,
 }
 
 /// A read a client asked of the stream of `ticket`.

@@ -453,8 +453,7 @@ impl LayoutSolver {
             return ClipRect::default();
         }
         let anchor = self.scratch[parent];
-        let is_shown = (!layer.is_hover || self.shown_anchor == Some(parent as u32))
-            && self.is_anchor_in_sight(parent, view_rect);
+        let is_shown = self.is_layer_shown(index, view_rect);
         let size = layer.measured.map(i64::from);
         let mut position = [anchor.x, anchor.y].map(i64::from);
         let mut cut = size;
@@ -568,6 +567,14 @@ impl LayoutSolver {
             return true;
         }
         index < self.solved_node_count && self.scratch[index].clip_rect.is_empty()
+    }
+
+    /// Whether the top layer `index` takes its place outside its anchor, a hover layer while its anchor shows its tooltip
+    /// and any layer while its anchor is in sight.
+    pub(super) fn is_layer_shown(&self, index: usize, view_rect: ClipRect) -> bool {
+        let elem = &self.frame.elements()[index];
+        (!is_hover_layer(elem.layout_flags) || self.shown_anchor == Some(elem.parent_idx))
+            && self.is_anchor_in_sight(elem.parent_idx as usize, view_rect)
     }
 
     /// The subtrees of the top layers the last solve hid, in the order of the frame and apart from each other.

@@ -12,8 +12,8 @@ use crate::route::{
 };
 use crate::wire::{
     Flight1RequestHeader, Flight1ResponseHeader, MAX_CATALOG_PEER_URL_LEN,
-    MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MAX_ROUTE_LEN, MAX_SLUG_LEN,
-    MAX_SQE_META_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, MAX_UPSTREAM_META_LEN,
+    MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MAX_RESPONSE_LEN, MAX_ROUTE_LEN,
+    MAX_SLUG_LEN, MAX_SQE_META_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, MAX_UPSTREAM_META_LEN,
     MUX_MAX_FIELD, MuxFrameHeader, REQ_FLAG_0RTT, RequestHeader, ResponseHeader, WIRE_OP_ACTION,
     WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_QUERY, WIRE_OP_STREAM, is_valid_slug,
     parse_catalog, validate_flight1_request_header, validate_flight1_response_header,
@@ -53,7 +53,7 @@ pub fn check_wire_headers(data: &[u8]) {
     if let Some(bytes) = data.first_chunk() {
         let header = ResponseHeader::from_le_bytes(bytes);
         if validate_response_header(&header).is_ok() {
-            assert!(header.body_len_hint == u32::MAX || header.body_len_hint <= MAX_SQE_RECV_LEN);
+            assert!(header.body_len_hint == u32::MAX || header.body_len_hint <= MAX_RESPONSE_LEN);
             assert_eq!(header.reserved, 0);
         }
     }

@@ -960,7 +960,7 @@ impl ServerCore {
                     self.end_upstream(id, UpstreamEnd::Done, now);
                 }
                 BodyStep::PastCap => {
-                    self.record_upstream_failure(id, "a response body past 16 MiB", now);
+                    self.record_upstream_failure(id, "a response body past 512 MiB", now);
                     self.end_upstream(id, UpstreamEnd::Cancelled, now);
                 }
             }

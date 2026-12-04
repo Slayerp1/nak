@@ -536,16 +536,7 @@ fn the_size_of_a_prefix_matches_the_header_of_the_whole_file() {
             height: 11_585
         })
     );
-    let mut without_height = JPEG.to_vec();
-    without_height[sof.start + 5..sof.start + 7].fill(0);
-    let scan_at = find_jpeg_marker(JPEG, JPEG_SOS);
-    let line_count = build_jpeg_segment(JPEG_DNL, &PATTERN_SIZE[1].to_be_bytes());
-    let dnl = [
-        &without_height[..scan_at],
-        &line_count,
-        &without_height[scan_at..],
-    ]
-    .concat();
+    let dnl = build_dnl_jpeg();
     assert_eq!(
         parse_header(&dnl).map(|header| header.size),
         Ok(PATTERN_SIZE)
@@ -1402,6 +1393,85 @@ fn find_png_chunk(png: &[u8], kind: [u8; 4]) -> Option<Range<usize>> {
         at = end;
     }
     None
+}
+
+// Catches ICC chunks, Extended XMP segments and gain map records past their caps that reach zune-jpeg, which keeps each
+// of them ahead of the first scan and behind it, and a cap that refuses a file at it.
+#[test]
+fn the_metadata_of_a_jpeg_stops_at_its_caps_ahead_of_and_behind_the_scan() {
+    let icc = |payload: usize| {
+        build_jpeg_segment(JPEG_APP2, &[ICC_HEAD, &[1, 1], &vec![7; payload]].concat())
+    };
+    let xmp = |payload: usize| {
+        let fields = [0; XMP_EXTENSION_FIELDS_BYTES];
+        build_jpeg_segment(
+            JPEG_APP1,
+            &[XMP_EXTENSION_HEAD, &fields, &vec![7; payload]].concat(),
+        )
+    };
+    let gain_map = |_| {
+        build_jpeg_segment(
+            JPEG_APP2,
+            &[GAIN_MAP_HEAD, &[0; GAIN_MAP_VERSION_BYTES]].concat(),
+        )
+    };
+    let largest_icc = u16::MAX as usize - 2 - ICC_HEAD.len() - ICC_CHUNK_FIELDS_BYTES;
+    let largest_xmp = u16::MAX as usize - 2 - XMP_EXTENSION_HEAD.len() - XMP_EXTENSION_FIELDS_BYTES;
+    let build_bytes = |build: &dyn Fn(usize) -> Vec<u8>, total: usize, largest: usize| {
+        let full = total / largest;
+        let mut segments: Vec<u8> = (0..full).flat_map(|_| build(largest)).collect();
+        segments.extend(build(total - full * largest));
+        segments
+    };
+    let build_count = |build: &dyn Fn(usize) -> Vec<u8>, count: usize, payload: usize| {
+        (0..count).flat_map(|_| build(payload)).collect::<Vec<u8>>()
+    };
+    let build = |name: &str, count: usize| match name {
+        "ICC chunks" => build_count(&icc, count, 1),
+        "ICC bytes" => build_bytes(&icc, count, largest_icc),
+        "XMP segments" => build_count(&xmp, count, 0),
+        "XMP bytes" => build_bytes(&xmp, count, largest_xmp),
+        _ => build_count(&gain_map, count, 0),
+    };
+    let caps = [
+        ("ICC chunks", MAX_JPEG_ICC_CHUNKS),
+        ("ICC bytes", MAX_JPEG_ICC_BYTES),
+        ("XMP segments", MAX_JPEG_EXTENDED_XMP_SEGMENTS),
+        ("XMP bytes", MAX_JPEG_EXTENDED_XMP_BYTES),
+        ("gain maps", MAX_JPEG_GAIN_MAPS),
+    ];
+    let eoi = JPEG.len() - 2;
+    for (name, cap) in caps {
+        for (count, is_kept) in [(cap, true), (cap + 1, false)] {
+            let segments = build(name, count);
+            let ahead = with_jpeg_segments(&segments);
+            assert_eq!(
+                parse_header(&ahead).is_ok(),
+                is_kept,
+                "{name} {count} ahead"
+            );
+            let behind = [&JPEG[..eoi], &segments, &JPEG[eoi..]].concat();
+            let header = parse_header(&behind).unwrap();
+            let decoded = decode_levels(&behind, header, 0);
+            assert_eq!(decoded.is_ok(), is_kept, "{name} {count} behind");
+        }
+    }
+}
+
+/// The JPEG of the pattern with a height of 0 in its frame and the height in a DNL ahead of its scan, so only the whole
+/// file gives its size.
+pub(crate) fn build_dnl_jpeg() -> Vec<u8> {
+    let sof = find_jpeg_segment(JPEG, JPEG_SOF0);
+    let mut without_height = JPEG.to_vec();
+    without_height[sof.start + 5..sof.start + 7].fill(0);
+    let scan_at = find_jpeg_marker(JPEG, JPEG_SOS);
+    let line_count = build_jpeg_segment(JPEG_DNL, &PATTERN_SIZE[1].to_be_bytes());
+    [
+        &without_height[..scan_at],
+        &line_count,
+        &without_height[scan_at..],
+    ]
+    .concat()
 }
 
 pub(crate) fn encode_png(size: [u16; 2], rgba: &[u8]) -> Vec<u8> {

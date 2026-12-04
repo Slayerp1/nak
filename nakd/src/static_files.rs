@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use bytes::Bytes;
 
 use nak_abi::wire::{
-    CONTENT_BYTES, MAX_SQE_RECV_LEN, OUTCOME_OK, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED,
+    CONTENT_BYTES, MAX_RESPONSE_LEN, OUTCOME_OK, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED,
 };
 
 use crate::catalog::is_windows_device_name;
@@ -105,12 +105,13 @@ impl DiskRequest {
 
 #[rustfmt::skip]
 pub(crate) struct StaticDir {
-    files_dir         : PathBuf,
-    excluded_key      : PathBuf,
-    hidden_folders    : Vec<PathBuf>,
-    startup_canon_key : Option<PathBuf>,
+    pub(crate) max_file_len : u32,
+    files_dir               : PathBuf,
+    excluded_key            : PathBuf,
+    hidden_folders          : Vec<PathBuf>,
+    startup_canon_key       : Option<PathBuf>,
     #[cfg(unix)]
-    startup_key_inode : Option<(u64, u64)>,
+    startup_key_inode       : Option<(u64, u64)>,
 }
 
 impl StaticDir {
@@ -125,6 +126,7 @@ impl StaticDir {
             .ok()
             .map(|meta| (meta.dev(), meta.ino()));
         Self {
+            max_file_len: MAX_RESPONSE_LEN,
             files_dir,
             excluded_key,
             hidden_folders,
@@ -198,7 +200,7 @@ impl StaticDir {
         }
 
         let total_len = post_meta.len();
-        if total_len > u64::from(MAX_SQE_RECV_LEN) {
+        if total_len > u64::from(self.max_file_len) {
             return Err(StaticOpenError::Oversized);
         }
 
@@ -370,6 +372,21 @@ fn read_full_chunk(file: &mut File, target: usize) -> io::Result<Bytes> {
     }
     buf.truncate(filled);
     Ok(Bytes::from(buf))
+}
+
+#[cfg(test)]
+impl StaticDir {
+    pub(crate) fn with_max_file_len(&self, max_file_len: u32) -> Self {
+        Self {
+            max_file_len,
+            files_dir: self.files_dir.clone(),
+            excluded_key: self.excluded_key.clone(),
+            hidden_folders: self.hidden_folders.clone(),
+            startup_canon_key: self.startup_canon_key.clone(),
+            #[cfg(unix)]
+            startup_key_inode: self.startup_key_inode,
+        }
+    }
 }
 
 #[cfg(any(test, fuzzing))]

@@ -1,0 +1,629 @@
+use std::collections::{HashMap, HashSet};
+use std::mem;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::guest_net::{GuestNet, RequestLog, is_valid_request_path};
+use crate::encoded_images::{
+    BrokenImage, EncodedId, EncodedSource, IMAGE_CLOCK, ImageHeader, MAX_UNSEEN_ENTRIES,
+    PrefixSize, read_prefix_size,
+};
+use crate::layout::{InvalidTarget, LayoutSolver};
+use crate::net::CallResult;
+use nak_abi::queue::{CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR};
+use nak_abi::wire::{
+    MAX_RESPONSE_LEN, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_INVALID_ARG,
+    TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
+};
+
+pub(crate) const MAX_PICTURE_FETCHES: usize = 16;
+const MAX_PATH_COPY_BYTES: usize = MAX_RESPONSE_LEN as usize;
+const PATH_GENERATION: u64 = 1 << 63;
+const RETRY_WAITS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+const REFUSALS: usize = 3;
+const BROKEN_SLOT: (EncodedId, u32) = (
+    EncodedId {
+        entry: [0; 2],
+        generation: 0,
+    },
+    0,
+);
+
+/// Keyed by the path without its `#fragment`. It lives on the `Guest` beside its `GuestNet`, so a reload, another app
+/// and a closed tab drop it and a route change keeps it.
+#[rustfmt::skip]
+pub(crate) struct PathImages {
+    entries          : HashMap<u64, PathEntry>,
+    generations      : HashMap<String, u64>,
+    tickets          : HashMap<u64, u64>,
+    copied_bytes     : usize,
+    copy_budget      : usize,
+    last_generation  : u64,
+    bind             : u64,
+    broken_slots     : usize,
+    logged_refusals  : [bool; REFUSALS],
+    dead_generations : Vec<EncodedId>,
+    header_jobs      : Vec<HeaderJob>,
+}
+
+pub(crate) struct HeaderJob {
+    pub(crate) id: EncodedId,
+    pub(crate) bytes: Arc<Vec<u8>>,
+}
+
+impl Default for PathImages {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            generations: HashMap::new(),
+            tickets: HashMap::new(),
+            copied_bytes: 0,
+            copy_budget: MAX_PATH_COPY_BYTES,
+            last_generation: 0,
+            bind: 0,
+            broken_slots: 0,
+            logged_refusals: [false; REFUSALS],
+            dead_generations: Vec::new(),
+            header_jobs: Vec::new(),
+        }
+    }
+}
+
+impl PathImages {
+    /// Binds every path slot of the current frame, logging a DevTools row for invalid syntax or missing origin and
+    /// pruning entries unseen for `IMAGE_CLOCK` or past `MAX_UNSEEN_ENTRIES`.
+    pub(crate) fn bind(
+        &mut self,
+        solver: &mut LayoutSolver,
+        net: Option<&GuestNet>,
+        log: &mut RequestLog,
+        now: Instant,
+    ) -> bool {
+        self.bind += 1;
+        let has_origin = net.is_some_and(GuestNet::has_origin);
+        let mut seen = 0;
+        let mut broken_slots = 0;
+        let has_changed = solver.bind_path_pictures(|target| {
+            let slot = match target {
+                Err(refusal) => {
+                    self.log_refusal(refusal, log);
+                    BROKEN_SLOT
+                }
+                Ok(path) => {
+                    let (slot, is_new) = self.find_slot(path, has_origin, log);
+                    seen += usize::from(is_new);
+                    slot
+                }
+            };
+            broken_slots += usize::from(slot.0.generation == 0);
+            slot
+        });
+        self.broken_slots = broken_slots;
+        if seen < self.entries.len() {
+            self.drop_unseen(net, now);
+        }
+        has_changed
+    }
+
+    /// Starts fetches for wanted path slots (nearest first, up to `MAX_PICTURE_FETCHES` in flight) and for decode
+    /// requests whose file bytes are missing, cancelling any in-flight fetch outside `kept_path_slots`.
+    pub(crate) fn start_fetches(
+        &mut self,
+        solver: &LayoutSolver,
+        decode_ids: impl Iterator<Item = EncodedId>,
+        net: &mut GuestNet,
+        now: Instant,
+    ) {
+        let pictures = solver.encoded_pictures();
+        if !self.tickets.is_empty() {
+            let kept: HashSet<u64> = (solver.kept_path_slots().iter())
+                .map(|&slot| pictures[slot as usize].id.generation)
+                .collect();
+            let stopped: Vec<u64> = (self.tickets.iter())
+                .filter(|(_, generation)| !kept.contains(generation))
+                .map(|(&ticket, _)| ticket)
+                .collect();
+            for ticket in stopped {
+                net.cancel_picture_fetch(ticket);
+                self.end_fetch(ticket);
+            }
+        }
+        for wanted in solver.wanted_path_slots() {
+            if self.tickets.len() >= MAX_PICTURE_FETCHES {
+                return;
+            }
+            let generation = pictures[wanted.picture as usize].id.generation;
+            self.start_fetch(generation, net, now);
+        }
+        for id in decode_ids.filter(|&id| is_path_id(id)) {
+            if self.tickets.len() >= MAX_PICTURE_FETCHES {
+                return;
+            }
+            let is_file_gone =
+                (self.entries.get(&id.generation)).is_some_and(|entry| entry.bytes.is_none());
+            if is_file_gone {
+                self.start_fetch(id.generation, net, now);
+            }
+        }
+    }
+
+    /// Completes an in-flight picture fetch, scheduling retries after 1 s, 2 s, and 4 s for transient transport errors
+    /// (`Busy`, timeout, reset, or connect failure) and marking permanent failures broken with a DevTools row.
+    pub(crate) fn finish(
+        &mut self,
+        ticket: u64,
+        result: CallResult,
+        log: &mut RequestLog,
+        now: Instant,
+    ) -> bool {
+        let Some(generation) = self.end_fetch(ticket) else {
+            return false;
+        };
+        let entry = self
+            .entries
+            .get_mut(&generation)
+            .expect("a ticket names its entry");
+        if result.outcome == CQE_OUTCOME_OK {
+            entry.failures = 0;
+            let bytes = Arc::new(result.body);
+            let old_len = entry
+                .bytes
+                .replace(Arc::clone(&bytes))
+                .map_or(0, |old| old.len());
+            self.copied_bytes = self.copied_bytes - old_len + bytes.len();
+            entry.is_header_current = false;
+            let mut rebinds = false;
+            if entry.size_word == 0 {
+                match read_prefix_size(&bytes) {
+                    PrefixSize::Size(size_word) => {
+                        entry.size_word = size_word;
+                        rebinds = true;
+                    }
+                    PrefixSize::Refused(broken) => {
+                        self.break_generation(generation, &broken.to_string(), log, None, 0);
+                        return true;
+                    }
+                    PrefixSize::MoreBytes => {}
+                }
+            }
+            self.header_jobs.push(HeaderJob {
+                id: build_id(generation),
+                bytes,
+            });
+            return rebinds;
+        }
+        let is_transient = result.outcome == CQE_OUTCOME_TRANSPORT_ERROR
+            && matches!(
+                result.code,
+                TRANSPORT_ERR_BUSY
+                    | TRANSPORT_ERR_TIMEOUT
+                    | TRANSPORT_ERR_RESET_OR_TRUNCATED
+                    | TRANSPORT_ERR_CONNECT_FAILED
+            );
+        if let Some(&wait) = RETRY_WAITS.get(entry.failures).filter(|_| is_transient) {
+            entry.failures += 1;
+            entry.fetch = Fetch::Retry { at: now + wait };
+            return false;
+        }
+        log.push_picture_failure(&entry.path, result.outcome, result.code, 0);
+        entry.size_word = 0;
+        entry.fetch = Fetch::Broken;
+        true
+    }
+
+    /// Reads the size of a picture from the leading bytes its fetch received so far, and returns whether its size changed.
+    /// A prefix the header walk refuses stops the fetch and makes the picture broken.
+    pub(crate) fn take_prefix(
+        &mut self,
+        ticket: u64,
+        prefix: &[u8],
+        net: &GuestNet,
+        log: &mut RequestLog,
+    ) -> bool {
+        let Some(&generation) = self.tickets.get(&ticket) else {
+            return false;
+        };
+        match read_prefix_size(prefix) {
+            PrefixSize::Size(size_word) => {
+                let entry = self
+                    .entries
+                    .get_mut(&generation)
+                    .expect("a ticket names its entry");
+                mem::replace(&mut entry.size_word, size_word) != size_word
+            }
+            PrefixSize::Refused(broken) => {
+                net.cancel_picture_fetch(ticket);
+                self.end_fetch(ticket);
+                let reason = broken.to_string();
+                self.break_generation(generation, &reason, log, None, prefix.len());
+                true
+            }
+            PrefixSize::MoreBytes => false,
+        }
+    }
+
+    /// Applies the full-file header parsed on a decode thread (the authority for dimensions and validity), renewing the
+    /// generation if a re-fetched file changed header. Returns `true` when the View needs a frame for a new size or for
+    /// the first validated header of a held file.
+    pub(crate) fn accept_header(
+        &mut self,
+        id: EncodedId,
+        header: Result<ImageHeader, BrokenImage>,
+        log: &mut RequestLog,
+        net: Option<&GuestNet>,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(&id.generation) else {
+            return false;
+        };
+        if entry.fetch == Fetch::Broken {
+            return false;
+        }
+        let header = match header {
+            Ok(header) => header,
+            Err(broken) => {
+                self.break_generation(id.generation, &broken.to_string(), log, net, 0);
+                return true;
+            }
+        };
+        let is_first_of_file = !entry.is_header_current && entry.bytes.is_some();
+        let is_other_file = entry.header.is_some_and(|kept| kept != header);
+        entry.header = Some(header);
+        entry.is_header_current = true;
+        let size_word = header.to_size_word();
+        let has_changed = mem::replace(&mut entry.size_word, size_word) != size_word;
+        if is_other_file {
+            self.renew_generation(id.generation);
+            return true;
+        }
+        has_changed || is_first_of_file
+    }
+
+    pub(crate) fn break_entry(
+        &mut self,
+        id: EncodedId,
+        broken: &BrokenImage,
+        log: &mut RequestLog,
+        net: Option<&GuestNet>,
+    ) {
+        if self.entries.contains_key(&id.generation) {
+            self.break_generation(id.generation, &broken.to_string(), log, net, 0);
+        }
+    }
+
+    /// A copy waits for the header of its own bytes, since the header of an earlier copy skips the walk and the memory
+    /// sizing of these bytes.
+    pub(crate) fn find_source(&self, id: EncodedId) -> Option<EncodedSource> {
+        let entry = (self.entries.get(&id.generation)).filter(|entry| entry.is_header_current)?;
+        Some(EncodedSource {
+            header: entry.header?,
+            bytes: Arc::clone(entry.bytes.as_ref()?),
+        })
+    }
+
+    pub(crate) fn holds_ticket(&self, ticket: u64) -> bool {
+        self.tickets.contains_key(&ticket)
+    }
+
+    /// Forgets the fetches in flight after the `GuestNet` that sent them dropped, which ends them without a result.
+    pub(crate) fn clear_tickets(&mut self) {
+        for ticket in self.tickets.keys().copied().collect::<Vec<_>>() {
+            self.end_fetch(ticket);
+        }
+    }
+
+    pub(crate) fn broken_slots(&self) -> usize {
+        self.broken_slots
+    }
+
+    pub(crate) fn has_fetch_work(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
+    pub(crate) fn has_fetches(&self) -> bool {
+        !self.tickets.is_empty() || self.find_next_retry().is_some()
+    }
+
+    /// A retry whose wait ended goes back to waiting for `start_fetches`, so a retry that the next frame does not start
+    /// leaves no deadline in the past. Returns whether one did.
+    pub(crate) fn wake_due_retries(&mut self, now: Instant) -> bool {
+        let mut has_woken = false;
+        for entry in self.entries.values_mut() {
+            if matches!(entry.fetch, Fetch::Retry { at } if at <= now) {
+                entry.fetch = Fetch::Idle;
+                has_woken = true;
+            }
+        }
+        has_woken
+    }
+
+    pub(crate) fn find_next_retry(&self) -> Option<Instant> {
+        (self.entries.values())
+            .filter_map(|entry| match entry.fetch {
+                Fetch::Retry { at } => Some(at),
+                Fetch::Idle | Fetch::InFlight { .. } | Fetch::Broken => None,
+            })
+            .min()
+    }
+
+    /// Evicts cached file copies past `copy_budget`, dropping unseen entries (oldest first) before seen entries outside
+    /// `kept_path_slots`, while keeping any copy with a pending decode.
+    pub(crate) fn drop_copies(
+        &mut self,
+        solver: &LayoutSolver,
+        decode_ids: impl Iterator<Item = EncodedId>,
+    ) {
+        if self.copied_bytes <= self.copy_budget {
+            return;
+        }
+        let pictures = solver.encoded_pictures();
+        let kept: HashSet<u64> = (solver.kept_path_slots().iter())
+            .map(|&slot| pictures[slot as usize].id.generation)
+            .chain(decode_ids.map(|id| id.generation))
+            .collect();
+        let bind = self.bind;
+        let mut droppable: Vec<(bool, u64, u64)> = (self.entries.iter())
+            .filter(|(generation, entry)| entry.bytes.is_some() && !kept.contains(generation))
+            .map(|(&generation, entry)| (entry.last_bind == bind, entry.last_bind, generation))
+            .collect();
+        droppable.sort_unstable();
+        for (_, _, generation) in droppable {
+            if self.copied_bytes <= self.copy_budget {
+                return;
+            }
+            let entry = self.entries.get_mut(&generation).expect("collected above");
+            self.copied_bytes -= entry.bytes.take().map_or(0, |bytes| bytes.len());
+        }
+    }
+
+    /// The jobs past the first `max` stay, in their order.
+    pub(crate) fn take_header_jobs(&mut self, max: usize) -> Vec<HeaderJob> {
+        let count = max.min(self.header_jobs.len());
+        self.header_jobs.drain(..count).collect()
+    }
+
+    pub(crate) fn take_dead_generations(&mut self) -> Vec<EncodedId> {
+        mem::take(&mut self.dead_generations)
+    }
+
+    fn find_slot(
+        &mut self,
+        path: &str,
+        has_origin: bool,
+        log: &mut RequestLog,
+    ) -> ((EncodedId, u32), bool) {
+        let bind = self.bind;
+        // A path whose fragment fails the check takes a separate entry under its whole text, so it breaks neither the
+        // file of its path nor lets its fragment through
+        let key = match path.split_once('#') {
+            Some((file, _)) if is_valid_request_path(path) => file,
+            _ => path,
+        };
+        let generation = match self.generations.get(key) {
+            Some(&generation) => generation,
+            None => self.insert_entry(key, has_origin, log),
+        };
+        let entry = self
+            .entries
+            .get_mut(&generation)
+            .expect("a path names its entry");
+        let is_new = entry.last_bind != bind;
+        entry.last_bind = bind;
+        entry.unseen_since = None;
+        let slot = match entry.fetch {
+            Fetch::Broken => BROKEN_SLOT,
+            Fetch::Idle | Fetch::InFlight { .. } | Fetch::Retry { .. } => {
+                (build_id(generation), entry.size_word)
+            }
+        };
+        (slot, is_new)
+    }
+
+    fn insert_entry(&mut self, key: &str, has_origin: bool, log: &mut RequestLog) -> u64 {
+        self.last_generation += 1;
+        let generation = PATH_GENERATION | self.last_generation;
+        let refusal = if !is_valid_request_path(key) {
+            Some(TRANSPORT_ERR_INVALID_ARG)
+        } else if !has_origin {
+            Some(TRANSPORT_ERR_NO_NETWORK_ORIGIN)
+        } else {
+            None
+        };
+        if let Some(code) = refusal {
+            log.push_picture_failure(key, CQE_OUTCOME_TRANSPORT_ERROR, code, 0);
+        }
+        self.generations.insert(key.to_owned(), generation);
+        self.entries.insert(
+            generation,
+            PathEntry {
+                path: key.to_owned(),
+                size_word: 0,
+                header: None,
+                is_header_current: false,
+                bytes: None,
+                fetch: if refusal.is_some() {
+                    Fetch::Broken
+                } else {
+                    Fetch::Idle
+                },
+                failures: 0,
+                last_bind: 0,
+                unseen_since: None,
+            },
+        );
+        generation
+    }
+
+    // A refusal of Pass 0 does not have a path to show, so each kind logs one row for the instance
+    fn log_refusal(&mut self, refusal: InvalidTarget, log: &mut RequestLog) {
+        let logged = &mut self.logged_refusals[refusal as usize];
+        if !mem::replace(logged, true) {
+            let text = refusal.to_string();
+            log.push_picture_failure(
+                &text,
+                CQE_OUTCOME_TRANSPORT_ERROR,
+                TRANSPORT_ERR_INVALID_ARG,
+                0,
+            );
+        }
+    }
+
+    fn start_fetch(&mut self, generation: u64, net: &mut GuestNet, now: Instant) {
+        let Some(entry) = self
+            .entries
+            .get_mut(&generation)
+            .filter(|entry| entry.bytes.is_none())
+        else {
+            return;
+        };
+        let is_due = match entry.fetch {
+            Fetch::Idle => true,
+            Fetch::Retry { at } => at <= now,
+            Fetch::InFlight { .. } | Fetch::Broken => false,
+        };
+        if !is_due {
+            return;
+        }
+        if let Some(ticket) = net.send_picture_fetch(&entry.path, now) {
+            entry.fetch = Fetch::InFlight { ticket };
+            self.tickets.insert(ticket, generation);
+        }
+    }
+
+    fn end_fetch(&mut self, ticket: u64) -> Option<u64> {
+        let generation = self.tickets.remove(&ticket)?;
+        if let Some(entry) = self.entries.get_mut(&generation)
+            && entry.fetch == (Fetch::InFlight { ticket })
+        {
+            entry.fetch = Fetch::Idle;
+        }
+        Some(generation)
+    }
+
+    fn break_generation(
+        &mut self,
+        generation: u64,
+        reason: &str,
+        log: &mut RequestLog,
+        net: Option<&GuestNet>,
+        read_len: usize,
+    ) {
+        let entry = self
+            .entries
+            .get_mut(&generation)
+            .expect("a broken picture has an entry");
+        eprintln!("nak: the picture of {} is broken, {reason}", entry.path);
+        let bytes = entry.bytes.take().map_or(0, |bytes| bytes.len());
+        self.copied_bytes -= bytes;
+        log.push_picture_failure(&entry.path, CQE_OUTCOME_OK, 0, bytes.max(read_len) as u64);
+        if let Fetch::InFlight { ticket } = entry.fetch {
+            self.tickets.remove(&ticket);
+            if let Some(net) = net {
+                net.cancel_picture_fetch(ticket);
+            }
+        }
+        entry.header = None;
+        entry.is_header_current = false;
+        entry.size_word = 0;
+        entry.fetch = Fetch::Broken;
+    }
+
+    // A file fetched again whose header changed keeps its path under a new generation, so the decoded levels and the GPU
+    // image of the old file do not serve it
+    fn renew_generation(&mut self, generation: u64) {
+        let entry = self
+            .entries
+            .remove(&generation)
+            .expect("a renewed picture has an entry");
+        self.dead_generations.push(build_id(generation));
+        self.last_generation += 1;
+        let renewed = PATH_GENERATION | self.last_generation;
+        self.generations.insert(entry.path.clone(), renewed);
+        if let Fetch::InFlight { ticket } = entry.fetch {
+            self.tickets.insert(ticket, renewed);
+        }
+        self.entries.insert(renewed, entry);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drop_unseen(&mut self, net: Option<&GuestNet>, now: Instant) {
+        let bind = self.bind;
+        let mut unseen: Vec<(u64, u64)> = Vec::new();
+        for (&generation, entry) in &mut self.entries {
+            if entry.last_bind == bind {
+                continue;
+            }
+            let since = *entry.unseen_since.get_or_insert(now);
+            if now.duration_since(since) >= IMAGE_CLOCK {
+                unseen.push((0, generation));
+            } else {
+                unseen.push((entry.last_bind, generation));
+            }
+        }
+        unseen.sort_unstable();
+        let expired = unseen
+            .iter()
+            .take_while(|(last_bind, _)| *last_bind == 0)
+            .count();
+        let dropped = expired.max(unseen.len().saturating_sub(MAX_UNSEEN_ENTRIES));
+        for &(_, generation) in &unseen[..dropped] {
+            self.remove_entry(generation, net);
+        }
+    }
+
+    fn remove_entry(&mut self, generation: u64, net: Option<&GuestNet>) {
+        let entry = self
+            .entries
+            .remove(&generation)
+            .expect("a dropped entry is held");
+        self.generations.remove(&entry.path);
+        self.copied_bytes -= entry.bytes.map_or(0, |bytes| bytes.len());
+        if let Fetch::InFlight { ticket } = entry.fetch {
+            self.tickets.remove(&ticket);
+            if let Some(net) = net {
+                net.cancel_picture_fetch(ticket);
+            }
+        }
+        self.dead_generations.push(build_id(generation));
+    }
+}
+
+#[rustfmt::skip]
+struct PathEntry {
+    path              : String,
+    size_word         : u32,
+    header            : Option<ImageHeader>,
+    is_header_current : bool,
+    bytes             : Option<Arc<Vec<u8>>>,
+    fetch             : Fetch,
+    failures          : usize,
+    last_bind         : u64,
+    unseen_since      : Option<Instant>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Fetch {
+    Idle,
+    InFlight { ticket: u64 },
+    Retry { at: Instant },
+    Broken,
+}
+
+/// Whether `id` names a picture by path, whose generation sets the bit that `EncodedImages` does not reach.
+pub(crate) fn is_path_id(id: EncodedId) -> bool {
+    id.generation & PATH_GENERATION != 0
+}
+
+fn build_id(generation: u64) -> EncodedId {
+    EncodedId {
+        entry: [0; 2],
+        generation,
+    }
+}
+
+#[cfg(test)]
+mod tests;

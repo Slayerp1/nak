@@ -313,6 +313,56 @@ pub(crate) fn build_picture_frame_image(
     assemble_picture_frame_image(elements, data_picture, rodata_picture, false, 0)
 }
 
+/// A guest that writes `elements` and the ext table `ext` in every frame, with the table at the start of `.rodata` and
+/// `paths` after it, where each element with an ext record points `text_offset` bytes in.
+pub(crate) fn build_ext_frame_image(elements: &[UiElement], ext: &[u32], paths: &[u8]) -> Vec<u8> {
+    let words = size_of_val(elements) / 4;
+    assert!(
+        FRAME_ELEMENTS_OFFSET as usize + 4 * words <= 2048,
+        "one SW holds a 12-bit signed offset"
+    );
+    let element_count = offset_of!(FrameContext, element_count) as i32;
+    let ext_offset = offset_of!(FrameContext, ext_offset) as i32;
+    let ext_count = offset_of!(FrameContext, ext_count) as i32;
+    let assemble = |data_offset: u32, rodata_offset: u32| {
+        let copy = (0..words as i32).flat_map(|word| {
+            let target = FRAME_ELEMENTS_OFFSET as i32 + 4 * word;
+            [i(LW, T2, T0, 4 * word), s(SW, A0, T2, target)]
+        });
+        let [load_table, add_table] = li(T1, rodata_offset);
+        let [load_words, add_words] = li(T1, ext.len() as u32);
+        li(T0, data_offset)
+            .into_iter()
+            .chain(copy)
+            .chain([load_table, add_table, s(SW, A0, T1, ext_offset)])
+            .chain([load_words, add_words, s(SW, A0, T1, ext_count)])
+            .chain([i(ADDI, T2, ZERO, elements.len() as i32)])
+            .chain([s(SW, A0, T2, element_count), ret()])
+            .collect::<Vec<u32>>()
+    };
+    let rodata = [bytemuck::cast_slice(ext), paths].concat();
+    let code_size = (assemble(0, 0).len() * 4) as u32;
+    let header = test_header(code_size, rodata.len() as u32, size_of_val(elements) as u32);
+    let layout = SectionLayout::from_header(&header).unwrap();
+    let paths_at = layout.rodata_offset + size_of_val(ext) as u32;
+    let frame: Vec<UiElement> = (elements.iter())
+        .map(|&element| match element.ext_idx {
+            0 => element,
+            _ => UiElement {
+                text_offset: paths_at + element.text_offset,
+                ..element
+            },
+        })
+        .collect();
+    let code: Vec<u8> = (assemble(layout.data_offset, layout.rodata_offset).iter())
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    signed_image(
+        header,
+        &[&code[..], &rodata, bytemuck::cast_slice(&frame)].concat(),
+    )
+}
+
 /// The guest of `build_picture_frame_image` that leaves its last element out of every second frame, from its second frame
 /// on.
 pub(crate) fn build_blinking_picture_frame_image(

@@ -2,11 +2,13 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use png::{BitDepth, ColorType, Encoder, EncodingError};
 
+use crate::encoded_images::parse_header;
 use crate::glyphs::HostFonts;
 use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::HostEnvironment;
@@ -26,6 +28,7 @@ pub const DEFAULT_PAGE_SIZE: PageSize = PageSize {
 const SIZE_SEPARATOR: char = 'x';
 const RING_SLOT: usize = 0;
 const BGRA_BYTES: usize = 4;
+const SETTLE_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageSize {
@@ -72,12 +75,13 @@ pub fn wait_for_load(view: &mut View, loads: &Receiver<LoadResult>, pins: &mut P
     }
 }
 
-/// Renders the opening frame of the View at `scale_permille`, draws it into an offscreen image of the device pixels of the
-/// page size and writes that image to `path` as an RGB PNG.
+/// Renders the opening frame of `view` at `scale_permille`, settles guest calls and visible path pictures for up to
+/// `SETTLE_WAIT`, draws the page into an offscreen device-pixel image, and writes it to `path` as an RGB PNG.
 pub fn write_screenshot(
     view: &mut View,
     base: &mut VulkanBase,
     settings: &SettingsState,
+    loads: &Receiver<LoadResult>,
     page_size: PageSize,
     scale_permille: u16,
     path: &Path,
@@ -102,21 +106,20 @@ pub fn write_screenshot(
     // @INVARIANT A screenshot gets the environment of no user, so the same page gives the same picture on every machine
     view.start_guest_input(&HostEnvironment::default());
     let metrics = &mut fonts.metrics;
-    if let Some(job) = view.dispatch_render(context, true, settings, metrics, &mut timings) {
-        let job = view.run_inline_job(job);
-        view.adopt_render(job, None, &mut timings);
-    }
-    if let Some(banner) = view.get_banner() {
-        return Err(format!("{}: {}", view.get_address(), banner.text));
-    }
+    view.render_without_hold(context, true, settings, metrics, &mut timings);
     let extent = vk::Extent2D {
         width: size.width.into(),
         height: size.height.into(),
     };
     let page_rect = ClipRect::from_viewport(0, 0, size.width.into(), size.height.into());
-    let mut pixels = Vec::new();
+    let mut pixels;
     let mut has_deferred_pictures = true;
-    while has_deferred_pictures {
+    let settle_until = Instant::now() + SETTLE_WAIT;
+    let mut is_connected = true;
+    loop {
+        if let Some(banner) = view.get_banner() {
+            return Err(format!("{}: {}", view.get_address(), banner.text));
+        }
         pixels = base
             .render_offscreen(RING_SLOT, extent, |slot| {
                 let FrameSlot {
@@ -134,15 +137,90 @@ pub fn write_screenshot(
                 );
                 view.place_images(images, staging, primitives);
                 view.stage_decoded_images(images, staging, primitives);
+                view.start_picture_fetches(Instant::now());
                 has_deferred_pictures = images.has_deferred_pictures();
                 fonts.glyphs.write_staged(glyph_pages);
                 solved.emitted_primitives
             })
             .map_err(|error| format!("cannot draw the page, {error}"))?;
+        let now = Instant::now();
+        match find_settle(view, has_deferred_pictures, is_connected, now, settle_until) {
+            Settle::Render => {
+                let metrics = &mut fonts.metrics;
+                view.render_without_hold(context, false, settings, metrics, &mut timings);
+            }
+            Settle::Wait => is_connected = take_network_results(view, loads, now, settle_until),
+            Settle::Draw => {}
+            Settle::Done => break,
+        }
     }
     let png = encode_png(size, &convert_bgra_to_rgb(&pixels))
         .map_err(|error| format!("cannot encode the PNG, {error}"))?;
     fs::write(path, png).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Settle {
+    Render,
+    Wait,
+    Draw,
+    Done,
+}
+
+// A completion the guest did not read goes to it ahead of a wait, which the completion would hold for the whole settle
+fn find_settle(
+    view: &View,
+    has_deferred_pictures: bool,
+    is_connected: bool,
+    now: Instant,
+    until: Instant,
+) -> Settle {
+    let is_settling = now < until;
+    if is_settling && view.has_unsent_completions() {
+        Settle::Render
+    } else if is_settling && is_connected && view.waits_for_network() {
+        Settle::Wait
+    } else if has_deferred_pictures {
+        Settle::Draw
+    } else {
+        Settle::Done
+    }
+}
+
+// Returns whether the network thread still holds the sender, since a dropped one answers every wait at once
+fn take_network_results(
+    view: &mut View,
+    loads: &Receiver<LoadResult>,
+    now: Instant,
+    until: Instant,
+) -> bool {
+    let wait_until = view
+        .find_picture_retry()
+        .map_or(until, |retry| retry.min(until));
+    let (first, waited_to) = match loads.recv_timeout(wait_until.saturating_duration_since(now)) {
+        Ok(result) => (Some(result), now),
+        Err(RecvTimeoutError::Timeout) => (None, wait_until.max(now)),
+        Err(RecvTimeoutError::Disconnected) => return false,
+    };
+    for result in first.into_iter().chain(loads.try_iter()) {
+        if !view.holds_load_ticket(result.ticket) {
+            continue;
+        }
+        match result.payload {
+            LoadPayload::Call(call) => {
+                view.finish_call(result.ticket, call);
+            }
+            LoadPayload::PicturePrefix(prefix) => {
+                view.finish_picture_prefix(result.ticket, &prefix);
+            }
+            LoadPayload::Load(_) | LoadPayload::Symbol(_) => {}
+        }
+    }
+    for job in view.take_path_headers(usize::MAX) {
+        view.accept_path_header(job.id, parse_header(&job.bytes));
+    }
+    view.wake_picture_retries(waited_to);
+    true
 }
 
 /// Solves the page and decodes on this thread the pictures its placement asks for. A body that fails breaks its picture
@@ -188,3 +266,6 @@ fn encode_png(size: PageSize, rgb: &[u8]) -> Result<Vec<u8>, EncodingError> {
     writer.finish()?;
     Ok(bytes)
 }
+
+#[cfg(test)]
+mod tests;

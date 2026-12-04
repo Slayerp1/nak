@@ -22,7 +22,12 @@ pub(crate) fn play_job(data: &[u8]) {
     } else {
         recv_len.max(1)
     };
-    let kind = match mode & 0b10_1001 {
+    let kind = match mode & 0b110_1001 {
+        0b100_0000.. => JobKind::Picture(Box::new(PictureFetch::new(build_fuzz_request(
+            WIRE_OP_QUERY,
+            SQE_DROP_ERROR_BODY,
+            recv_len,
+        )))),
         0b10_0000.. => JobKind::Stream(Box::new(build_fuzz_request(WIRE_OP_STREAM, 0, recv_len))),
         0 => JobKind::Load,
         1 => JobKind::Symbols {
@@ -61,7 +66,12 @@ pub(crate) fn play_job(data: &[u8]) {
                     return;
                 }
             }
-            JobProgress::Waiting => {}
+            JobProgress::Waiting => {
+                if job.is_held_picture() && mode & 0b1000_0000 != 0 {
+                    assert!(job.admit_picture(now));
+                }
+                assert!(job.take_picture_prefix().is_none());
+            }
             JobProgress::Resend => {
                 assert!(is_early);
                 return;

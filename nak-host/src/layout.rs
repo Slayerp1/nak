@@ -1641,6 +1641,8 @@ pub struct LayoutSolver {
     image_placements    : Vec<ImagePlacement>,
     encoded_draws       : Vec<[u32; 2]>,
     margin_pictures     : Vec<MarginPicture>,
+    wanted_path_slots   : Vec<MarginPicture>,
+    kept_path_slots     : Vec<u32>,
     margin_clips        : Vec<MarginClip>,
     margin_walk         : Vec<u32>,
     margin_solve        : u64,
@@ -2069,6 +2071,8 @@ impl LayoutSolver {
         self.image_placements.clear();
         self.encoded_draws.clear();
         self.margin_pictures.clear();
+        self.wanted_path_slots.clear();
+        self.kept_path_slots.clear();
         // @INVARIANT The lines of a field cut the text of the frame they were solved in, so a frame left unsolved drops the solved field and its caret
         self.solved_field = None;
         self.solved_caret = None;
@@ -2127,6 +2131,8 @@ impl LayoutSolver {
         self.image_placements.clear();
         self.encoded_draws.clear();
         self.margin_pictures.clear();
+        self.wanted_path_slots.clear();
+        self.kept_path_slots.clear();
         (self.encoded_draws).resize(self.frame.encoded_pictures.len(), [0; 2]);
         let preedit = mem::take(&mut self.preedit);
         if n == 0 {
@@ -2321,6 +2327,45 @@ impl LayoutSolver {
     /// The encoded pictures of the last solve in its decode margin, nearest to what the View shows first.
     pub(crate) fn margin_pictures(&self) -> &[MarginPicture] {
         &self.margin_pictures
+    }
+
+    /// Nearest to what the View shows first, the order of the fetches.
+    pub(crate) fn wanted_path_slots(&self) -> &[MarginPicture] {
+        &self.wanted_path_slots
+    }
+
+    /// A fetch of a path outside these slots stops.
+    pub(crate) fn kept_path_slots(&self) -> &[u32] {
+        &self.kept_path_slots
+    }
+
+    /// A slot of id 0 draws the broken image, and a changed slot forgets the solve.
+    pub(crate) fn bind_path_pictures(
+        &mut self,
+        mut find: impl FnMut(Result<&str, InvalidTarget>) -> (EncodedId, u32),
+    ) -> bool {
+        let CapturedFrame {
+            path_pictures,
+            text_scratch,
+            encoded_pictures,
+            ..
+        } = &mut self.frame;
+        let mut has_changed = false;
+        for path in path_pictures.iter() {
+            let target = (path.target)
+                .map(|[start, len]| &text_scratch[start as usize..(start + len) as usize]);
+            let (id, size_word) = find(target);
+            let picture = &mut encoded_pictures[path.slot as usize];
+            if (picture.id, picture.size_word) != (id, size_word) {
+                picture.id = id;
+                picture.size_word = size_word;
+                has_changed = true;
+            }
+        }
+        if has_changed {
+            self.forget_solve();
+        }
+        has_changed
     }
 
     /// Points the primitives of each encoded picture at the GPU image in `slots`, and leaves those of a picture whose slot
@@ -5783,12 +5828,19 @@ impl LayoutSolver {
     }
 
     // The clip of an ancestor of a picture the solve left out is the clip of its parent cut by its box and grown by one size
-    // on each axis it scrolls, with the rectangle of the View above the root. An ancestor takes its clip once per solve, top
-    // down from the nearest one this solve already wrote, so a solve pays its left out pictures and their ancestors
+    // on each axis it scrolls, with the rectangle of the View above the root, and its stop clip the same grown by one size
+    // and a half. An ancestor takes its clips once per solve, top down from the nearest one this solve already wrote, so a
+    // solve pays its left out pictures and their ancestors. A path slot whose file is not here has a size of 0, and its
+    // box without area meets a clip by its point, so a gallery whose pictures all start at 0 by 0 fetches what the View shows.
+    // An ancestor box without area counts one pixel on that axis, so a wrapper that fits a picture of 0 by 0 lets it fetch.
+    // A top layer takes the View above it while it shows and an empty clip while it hides, as its draw does, and a picture
+    // a compaction hid takes no slot
     #[cold]
     #[inline(never)]
     fn find_margin_pictures(&mut self, view_rect: ClipRect) {
         let mut margin_pictures = mem::take(&mut self.margin_pictures);
+        let mut wanted = mem::take(&mut self.wanted_path_slots);
+        let mut kept = mem::take(&mut self.kept_path_slots);
         let mut clips = mem::take(&mut self.margin_clips);
         let mut walk = mem::take(&mut self.margin_walk);
         self.margin_solve += 1;
@@ -5804,20 +5856,47 @@ impl LayoutSolver {
             let LayoutNodeScratch { x, y, w, h, .. } = nodes[index];
             ClipRect::from_rect(x, y, w, h)
         };
-        let read_clip_above = |clips: &[MarginClip], index: usize| match index {
-            0 => view_rect,
-            _ => clips[elements[index].parent_idx as usize].clip,
+        let read_clips_above = |clips: &[MarginClip], index: usize| match index {
+            0 => [view_rect; 2],
+            _ if is_top_layer(elements[index].layout_flags) => {
+                if self.is_layer_shown(index, view_rect) {
+                    [view_rect; 2]
+                } else {
+                    [ClipRect::default(); 2]
+                }
+            }
+            _ => {
+                let above = clips[elements[index].parent_idx as usize];
+                [above.clip, above.stop]
+            }
+        };
+        let meets = |clip: ClipRect, picture_box: ClipRect| {
+            if picture_box.is_empty() {
+                clip.contains(picture_box.min_x, picture_box.min_y)
+            } else {
+                !clip.intersect(picture_box).is_empty()
+            }
         };
         for &EncodedLeaf { element, picture } in &self.frame.encoded_leaves {
-            let is_left_out = self.frame.encoded_pictures[picture as usize].size_word != 0
-                && self.encoded_draws[picture as usize] == [0; 2];
-            if !is_left_out {
+            let slot = self.frame.encoded_pictures[picture as usize];
+            let is_drawn = self.encoded_draws[picture as usize] != [0; 2];
+            if is_drawn {
+                if slot.is_path {
+                    kept.push(picture);
+                }
+                continue;
+            }
+            let is_pending_path = slot.is_path && slot.size_word == 0 && slot.id.generation != 0;
+            if slot.size_word == 0 && !is_pending_path {
                 continue;
             }
             let index = element as usize;
+            if (elements[index].layout_flags & HOST_HIDDEN) != 0 {
+                continue;
+            }
             walk.clear();
             let mut child = index;
-            while child != 0 {
+            while child != 0 && !is_top_layer(elements[child].layout_flags) {
                 let parent = elements[child].parent_idx as usize;
                 if clips[parent].solve == solve {
                     break;
@@ -5827,9 +5906,13 @@ impl LayoutSolver {
             }
             for &ancestor in walk.iter().rev() {
                 let ancestor = ancestor as usize;
-                let clip = read_clip_above(&clips, ancestor).intersect(read_box(ancestor));
+                let [clip_above, stop_above] = read_clips_above(&clips, ancestor);
+                let LayoutNodeScratch { x, y, w, h, .. } = nodes[ancestor];
+                let ancestor_box = ClipRect::from_rect(x, y, w.max(1), h.max(1));
+                let flags = elements[ancestor].layout_flags;
                 clips[ancestor] = MarginClip {
-                    clip: grow_scrolled(clip, elements[ancestor].layout_flags),
+                    clip: grow_scrolled(clip_above.intersect(ancestor_box), flags, 2),
+                    stop: grow_scrolled(stop_above.intersect(ancestor_box), flags, 3),
                     solve,
                 };
             }
@@ -5838,29 +5921,51 @@ impl LayoutSolver {
                 clip_count += walk.len();
             }
             let picture_box = read_box(index);
-            if read_clip_above(&clips, index)
-                .intersect(picture_box)
-                .is_empty()
-            {
+            let [clip, stop] = read_clips_above(&clips, index);
+            if slot.is_path && meets(stop, picture_box) {
+                kept.push(picture);
+            }
+            let is_in_margin = if is_pending_path {
+                meets(clip, picture_box)
+            } else {
+                !clip.intersect(picture_box).is_empty()
+            };
+            if !is_in_margin {
                 continue;
             }
             let shown = match index {
                 0 => view_rect,
                 _ => nodes[elements[index].parent_idx as usize].clip_rect,
             };
+            let distance = calculate_distance(shown, picture_box);
+            if is_pending_path {
+                wanted.push(MarginPicture {
+                    picture,
+                    drawn: [0; 2],
+                    distance,
+                });
+                continue;
+            }
             let [size_word, mode] = self.frame.read_image_block(index);
             let dest = self.calculate_image_dest(index, &elements[index], size_word, mode);
             margin_pictures.push(MarginPicture {
                 picture,
                 drawn: dest.map(|side| side.max(1)),
-                distance: calculate_distance(shown, picture_box),
+                distance,
             });
         }
         // A picture that several elements show keeps the nearest of them
         margin_pictures.sort_unstable_by_key(|margin| (margin.picture, margin.distance));
         margin_pictures.dedup_by_key(|margin| margin.picture);
         margin_pictures.sort_unstable_by_key(|margin| (margin.distance, margin.picture));
+        wanted.sort_unstable_by_key(|margin| (margin.picture, margin.distance));
+        wanted.dedup_by_key(|margin| margin.picture);
+        wanted.sort_unstable_by_key(|margin| (margin.distance, margin.picture));
+        kept.sort_unstable();
+        kept.dedup();
         self.margin_pictures = margin_pictures;
+        self.wanted_path_slots = wanted;
+        self.kept_path_slots = kept;
         self.margin_clips = clips;
         self.margin_walk = walk;
         #[cfg(test)]
@@ -6479,10 +6584,12 @@ struct ImagePlacement {
     source: PlacedPicture,
 }
 
-// The grown clip of an element for the decode margin, with the call of `find_margin_pictures` that wrote it
+// The grown clip of an element for the decode margin and its stop clip for the fetches of paths, with the call of
+// `find_margin_pictures` that wrote them
 #[derive(Copy, Clone, Default)]
 struct MarginClip {
     clip: ClipRect,
+    stop: ClipRect,
     solve: u64,
 }
 
@@ -8588,14 +8695,15 @@ fn calculate_column_width(parent: &UiElement, inner_w: i64, narrowest_w: i64) ->
     ((inner_w - (columns - 1) * gap) / columns).max(narrowest_w)
 }
 
-fn grow_scrolled(rect: ClipRect, flags: u32) -> ClipRect {
+fn grow_scrolled(rect: ClipRect, flags: u32, halves: i32) -> ClipRect {
+    let grow = |min: i32, max: i32| (i64::from(max) - i64::from(min)) * i64::from(halves) / 2;
     let w = if (flags & LAYOUT_SCROLL_X) != 0 {
-        rect.max_x.saturating_sub(rect.min_x)
+        grow(rect.min_x, rect.max_x).clamp(0, i64::from(i32::MAX)) as i32
     } else {
         0
     };
     let h = if (flags & LAYOUT_SCROLL_Y) != 0 {
-        rect.max_y.saturating_sub(rect.min_y)
+        grow(rect.min_y, rect.max_y).clamp(0, i64::from(i32::MAX)) as i32
     } else {
         0
     };

@@ -7,7 +7,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use crate::encoded_images::{BrokenImage, DecodedLevels, EncodedId, EncodedSource, decode_levels};
+use crate::encoded_images::{
+    BrokenImage, DecodedLevels, EncodedId, EncodedSource, ImageHeader, decode_levels, parse_header,
+};
 use crate::net::WakeProxy;
 use crate::os::startup::lower_thread_priority;
 use crate::view::image_decodes::DecodeRequest;
@@ -16,6 +18,7 @@ const MAX_DECODE_THREADS: usize = 8;
 const DECODE_BUDGET_BYTES: u64 = 384 << 20;
 const MAX_WAITING_ENCODED_BYTES: usize = 64 << 20;
 const MIN_WAITING_JOBS: usize = 2;
+const MAX_WAITING_HEADERS: usize = 2 * MAX_DECODE_THREADS;
 
 #[rustfmt::skip]
 pub struct DecodeThreads {
@@ -139,6 +142,34 @@ impl DecodeThreads {
         self.has_waiting
     }
 
+    /// Drops queued header jobs for Views where `is_open` returns `false` and returns how many more headers fit in the
+    /// queue.
+    pub fn drop_closed_headers(&mut self, is_open: impl Fn(u64) -> bool) -> usize {
+        let mut queue = lock_queue(&self.shared.queue);
+        queue.headers.retain(|header| is_open(header.view_serial));
+        MAX_WAITING_HEADERS.saturating_sub(queue.headers.len())
+    }
+
+    /// Queues a header parse ahead of pixel decodes (outside the decode memory budget) and spawns workers up to the cap
+    /// when all existing workers are busy.
+    pub fn hand_header(&mut self, view_serial: u64, id: EncodedId, bytes: Arc<Vec<u8>>) {
+        let mut queue = lock_queue(&self.shared.queue);
+        queue.headers.push_back(HeaderJob {
+            view_serial,
+            id,
+            bytes,
+        });
+        let busy_threads = queue.running.len() + queue.parsing;
+        let wanted_threads = queue.cap.min(busy_threads + queue.headers.len());
+        notify_if_admits(&self.shared, &queue);
+        drop(queue);
+        while self.spawned < wanted_threads {
+            if !self.spawn_thread() {
+                break;
+            }
+        }
+    }
+
     pub fn try_receive_reply(&mut self) -> Option<DecodeReply> {
         self.replies.try_recv().ok()
     }
@@ -147,6 +178,17 @@ impl DecodeThreads {
     #[cfg(test)]
     pub fn count_handed_jobs(&self) -> u64 {
         self.next_ticket
+    }
+
+    #[cfg(test)]
+    pub fn count_waiting_headers(&self) -> usize {
+        lock_queue(&self.shared.queue).headers.len()
+    }
+
+    /// Counts the cap of threads as started without starting them, so the headers handed after stay waiting.
+    #[cfg(test)]
+    pub fn hold_headers(&mut self) {
+        self.spawned = lock_queue(&self.shared.queue).cap;
     }
 
     fn spawn_thread(&mut self) -> bool {
@@ -175,7 +217,12 @@ impl Drop for DecodeThreads {
 pub struct DecodeReply {
     pub view_serial: u64,
     pub id: EncodedId,
-    pub decoded: Result<DecodedLevels, BrokenImage>,
+    pub result: DecodeResult,
+}
+
+pub enum DecodeResult {
+    Levels(Result<DecodedLevels, BrokenImage>),
+    Header(Result<ImageHeader, BrokenImage>),
 }
 
 /// The requests of the pictures every View draws, one of each View in turn from `first`, and after them, in the same
@@ -196,8 +243,10 @@ struct SharedQueue {
 #[rustfmt::skip]
 #[derive(Default)]
 struct DecodeQueue {
+    headers       : VecDeque<HeaderJob>,
     waiting       : VecDeque<DecodeJob>,
     running       : Vec<RunningJob>,
+    parsing       : usize,
     counted_bytes : HashMap<u64, u64>,
     view_budget   : u64,
     cap           : usize,
@@ -206,7 +255,7 @@ struct DecodeQueue {
 
 impl DecodeQueue {
     fn can_admit(&self) -> bool {
-        self.find_admitted().is_some()
+        !self.headers.is_empty() || self.find_admitted().is_some()
     }
 
     fn admit(&mut self) -> Option<DecodeJob> {
@@ -264,6 +313,17 @@ struct DecodeJob {
     ticket: u64,
     id: JobId,
     source: EncodedSource,
+}
+
+struct HeaderJob {
+    view_serial: u64,
+    id: EncodedId,
+    bytes: Arc<Vec<u8>>,
+}
+
+enum DecoderWork {
+    Header(HeaderJob),
+    Decode(DecodeJob),
 }
 
 struct RunningJob {
@@ -372,16 +432,30 @@ fn run_decoder(shared: &Arc<SharedQueue>, replies: &Sender<DecodeReply>, wake: &
             if queue.is_closed {
                 return;
             }
-            queue.admit()
+            match queue.headers.pop_front() {
+                Some(header) => {
+                    queue.parsing += 1;
+                    Some(DecoderWork::Header(header))
+                }
+                None => queue.admit().map(DecoderWork::Decode),
+            }
         };
-        let Some(job) = job else {
-            continue;
-        };
-        let decoded = decode_counted(shared, &job);
-        let reply = DecodeReply {
-            view_serial: job.id.view_serial,
-            id: job.id.id,
-            decoded,
+        let reply = match job {
+            None => continue,
+            Some(DecoderWork::Header(header)) => {
+                let result = DecodeResult::Header(parse_header(&header.bytes));
+                lock_queue(&shared.queue).parsing -= 1;
+                DecodeReply {
+                    view_serial: header.view_serial,
+                    id: header.id,
+                    result,
+                }
+            }
+            Some(DecoderWork::Decode(job)) => DecodeReply {
+                view_serial: job.id.view_serial,
+                id: job.id.id,
+                result: DecodeResult::Levels(decode_counted(shared, &job)),
+            },
         };
         if replies.send(reply).is_err() {
             return;
@@ -551,7 +625,10 @@ mod tests {
         let reply = threads.replies.recv_timeout(REPLY_WAIT).unwrap();
         assert_eq!(reply.view_serial, 5);
         assert_eq!(reply.id, request.id);
-        let levels = reply.decoded.unwrap();
+        let DecodeResult::Levels(levels) = reply.result else {
+            panic!("a decode answers with levels");
+        };
+        let levels = levels.unwrap();
         assert_eq!(levels.size, [3, 2]);
         let read_counted = || {
             let queue = lock_queue(&threads.shared.queue);
@@ -663,6 +740,51 @@ mod tests {
         expected.extend((10..18).chain(30..33).chain(40..48).chain(50..52));
         assert_eq!(copies, expected);
         assert_eq!(threads.spawned, 4);
+    }
+
+    // Catches a header that waits behind the decode of the only started thread while the cap has room for another, and a
+    // header that starts a thread past the cap. The decodes are held back by hand, the first one with a thread counted
+    // for it.
+    #[test]
+    fn a_header_starts_a_thread_while_the_started_ones_run_decodes_up_to_the_cap() {
+        let mut threads = open_threads(2);
+        let running = |ticket| RunningJob {
+            ticket,
+            id: JobId::from_request(1, &REQUEST),
+            bytes: 0,
+        };
+        lock_queue(&threads.shared.queue).running.push(running(1));
+        threads.spawned = 1;
+        threads.hand_header(5, REQUEST.id, Arc::new(PNG.to_vec()));
+        assert_eq!(threads.spawned, 2);
+        let reply = threads.replies.recv_timeout(REPLY_WAIT).unwrap();
+        assert_eq!(reply.view_serial, 5);
+        let DecodeResult::Header(header) = reply.result else {
+            panic!("a header job answers with a header");
+        };
+        assert_eq!(header.unwrap(), parse_header(PNG).unwrap());
+        lock_queue(&threads.shared.queue).running.push(running(2));
+        threads.hand_header(5, REQUEST.id, Arc::new(PNG.to_vec()));
+        assert_eq!(threads.spawned, 2);
+    }
+
+    // Catches a waiting header of a closed View that keeps the body of its file until a thread parses it for nobody.
+    #[test]
+    fn the_waiting_headers_of_closed_views_leave_the_queue() {
+        let mut threads = open_threads(2);
+        threads.hold_headers();
+        for view_serial in [1, 2, 1] {
+            threads.hand_header(view_serial, REQUEST.id, Arc::default());
+        }
+        let room = threads.drop_closed_headers(|view_serial| view_serial == 2);
+        assert_eq!(room, MAX_WAITING_HEADERS - 1);
+        let queue = lock_queue(&threads.shared.queue);
+        let serials: Vec<u64> = queue
+            .headers
+            .iter()
+            .map(|header| header.view_serial)
+            .collect();
+        assert_eq!(serials, [2]);
     }
 
     fn open_threads(cap: usize) -> DecodeThreads {

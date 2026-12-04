@@ -14,19 +14,23 @@ use crate::pins::HostPin;
 use nak_abi::queue::{
     CQE_MORE, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, Cqe, MAX_IN_FLIGHT_OPS,
     MAX_OPEN_STREAMS, MAX_TIMEOUT_MS, MAX_WAITING_CQES, OP_ACTION, OP_CANCEL, OP_QUERY,
-    OP_STREAM_OPEN, OP_STREAM_READ, Sqe,
+    OP_STREAM_OPEN, OP_STREAM_READ, SQE_DROP_ERROR_BODY, Sqe,
 };
 use nak_abi::route::split_route;
 use nak_abi::wire::{
-    CONTENT_UTF8, MAX_HELD_SEND_BYTES, MAX_SQE_META_PAIRS, MAX_SQE_RECV_LEN, MAX_STREAM_CHUNK_LEN,
-    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN,
-    TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT,
-    TRANSPORT_ERR_TOO_MANY_OPS, WIRE_OP_ACTION, WIRE_OP_QUERY, WIRE_OP_STREAM, validate_meta_bytes,
+    CONTENT_UTF8, MAX_HELD_SEND_BYTES, MAX_RESPONSE_LEN, MAX_SQE_META_PAIRS, MAX_SQE_RECV_LEN,
+    MAX_STREAM_CHUNK_LEN, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG,
+    TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR,
+    TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS, WIRE_OP_ACTION, WIRE_OP_QUERY,
+    WIRE_OP_STREAM, validate_meta_bytes,
 };
 
 const MAX_HELD_BYTES: u64 = 48 * 1024 * 1024;
 const DEFAULT_CALL_TIMEOUT_MS: u32 = 15_000;
 const LOGGED_REQUESTS: usize = 64;
+const PICTURE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The op of a DevTools row of a picture the Host fetched by its path, outside the `OP_*` values of the ABI.
+pub const PICTURE_ROW_OP: u16 = u16::MAX;
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 /// Origin endpoint, verified guest genesis key, app slug, and `NetClient` handle for a remote guest's calls.
@@ -90,6 +94,40 @@ impl GuestNet {
 
     pub fn has_completions(&self) -> bool {
         !self.completions.is_empty()
+    }
+
+    pub(crate) fn has_open_calls(&self) -> bool {
+        !self.ops.is_empty()
+    }
+
+    pub(crate) fn has_origin(&self) -> bool {
+        self.origin.is_some()
+    }
+
+    /// The fetch stays outside the requests of the guest and their budgets.
+    pub(crate) fn send_picture_fetch(&mut self, path: &str, now: Instant) -> Option<u64> {
+        let origin = self.origin.as_ref()?;
+        let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+        let request = CallRequest {
+            wire_op: WIRE_OP_QUERY,
+            flags: SQE_DROP_ERROR_BODY,
+            instance: self.instance,
+            slug: origin.slug.clone(),
+            path: Bytes::copy_from_slice(cut_fragment(path).as_bytes()),
+            meta: Vec::new(),
+            body: Bytes::new(),
+            content_type: 0,
+            recv_len: MAX_RESPONSE_LEN,
+            timeout: PICTURE_TIMEOUT,
+            deadline: now + PICTURE_TIMEOUT,
+        };
+        (origin.net).fetch_picture(&origin.remote, origin.pin, request, ticket);
+        self.has_sent_request = true;
+        Some(ticket)
+    }
+
+    pub(crate) fn cancel_picture_fetch(&self, ticket: u64) {
+        self.cancel_ticket(ticket);
     }
 
     pub fn holds_ticket(&self, ticket: u64) -> bool {
@@ -161,8 +199,7 @@ impl GuestNet {
         };
         let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
         let held_send = calculate_send_bytes(&entry);
-        let wire_path = path.split_once('#').map_or(&*path, |(path, _)| path);
-        let wire_path = Bytes::copy_from_slice(wire_path.as_bytes());
+        let wire_path = Bytes::copy_from_slice(cut_fragment(&path).as_bytes());
         let timeout_ms = match sqe.timeout_ms {
             0 => DEFAULT_CALL_TIMEOUT_MS,
             timeout_ms => timeout_ms.min(MAX_TIMEOUT_MS),
@@ -587,8 +624,7 @@ impl GuestNet {
     // Stage-table checks that complete immediately with a transport error (`InvalidArg` before `NoNetworkOrigin`).
     // Validates the full path including `#fragment` before stripping the fragment for the wire
     fn check_request(&self, entry: &SqeEntry<'_>) -> Option<u32> {
-        let is_valid_path = str::from_utf8(entry.path)
-            .is_ok_and(|path| path.starts_with('/') && split_route(path).check().is_ok());
+        let is_valid_path = str::from_utf8(entry.path).is_ok_and(is_valid_request_path);
         if !is_valid_path || validate_meta_bytes(entry.meta, MAX_SQE_META_PAIRS, true).is_err() {
             return Some(TRANSPORT_ERR_INVALID_ARG);
         }
@@ -680,6 +716,16 @@ impl GuestNet {
     }
 }
 
+/// Whether `path` is the path of a request, which starts with `/` and passes the checks of a route with its `#fragment`.
+/// A scheme, `//host` and the segments `.`, `..` and `%2e` fail.
+pub(crate) fn is_valid_request_path(path: &str) -> bool {
+    path.starts_with('/') && split_route(path).check().is_ok()
+}
+
+pub(crate) fn cut_fragment(path: &str) -> &str {
+    path.split_once('#').map_or(path, |(path, _)| path)
+}
+
 impl Drop for GuestNet {
     fn drop(&mut self) {
         if self.has_sent_request
@@ -713,6 +759,18 @@ impl RequestLog {
         for row in self.rows.iter_mut().filter(|row| row.elapsed.is_none()) {
             row.outcome = CQE_OUTCOME_CANCELLED;
             row.is_streaming = false;
+            row.elapsed = Some(row.started.elapsed());
+        }
+    }
+
+    /// Logs a picture fetched by path that ends broken, with the outcome and the code of its fetch, or with
+    /// `CQE_OUTCOME_OK` and the bytes of a file the Host cannot read.
+    pub(crate) fn push_picture_failure(&mut self, path: &str, outcome: u8, code: u32, bytes: u64) {
+        let id = self.push(PICTURE_ROW_OP, path);
+        if let Some(row) = self.rows.back_mut().filter(|row| row.id == id) {
+            row.outcome = outcome;
+            row.code = code;
+            row.bytes = bytes;
             row.elapsed = Some(row.started.elapsed());
         }
     }
@@ -942,6 +1000,13 @@ impl RequestLog {
             };
             self.update(id, &completion);
         }
+        self.push_picture_failure(&path, CQE_OUTCOME_TRANSPORT_ERROR, u32::MAX, 0);
+        self.push_picture_failure(
+            &path,
+            nak_abi::queue::CQE_OUTCOME_OK,
+            0,
+            u64::from(u32::MAX),
+        );
         let id = self.push(OP_STREAM_OPEN, &path);
         let chunk = Cqe {
             flags: CQE_MORE,

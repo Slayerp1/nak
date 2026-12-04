@@ -10,7 +10,7 @@ use crate::layout::{ClipRect, LayoutSolver};
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::RenderFuel;
 use crate::scale::{CQ_PROGRESS_ONE, to_logical_offset, to_logical_size};
-use crate::view::{FrameTimings, RequestLog, RequestRow, View};
+use crate::view::{FrameTimings, PICTURE_ROW_OP, RequestLog, RequestRow, View};
 use nak_abi::element::{
     ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END,
     ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_MODE_MASK,
@@ -728,11 +728,13 @@ fn write_request_rows(ui: &mut Ui<&mut LayoutSolver>, requests: &RequestLog) {
         let key = match row.op {
             OP_ACTION => "ACTION",
             OP_STREAM_OPEN => "STREAM",
+            PICTURE_ROW_OP => "PICTURE",
             _ => "QUERY",
         };
         let status = format_request_status(row);
-        let is_failed =
-            row.elapsed.is_some() && !matches!(row.outcome, CQE_OUTCOME_OK | CQE_OUTCOME_CANCELLED);
+        let is_failed = row.op == PICTURE_ROW_OP
+            || (row.elapsed.is_some()
+                && !matches!(row.outcome, CQE_OUTCOME_OK | CQE_OUTCOME_CANCELLED));
         let color = if is_failed {
             ui.theme.danger
         } else {
@@ -750,6 +752,13 @@ fn write_request_rows(ui: &mut Ui<&mut LayoutSolver>, requests: &RequestLog) {
 }
 
 fn format_request_status(row: &RequestRow) -> String {
+    if row.op == PICTURE_ROW_OP {
+        return match row.outcome {
+            CQE_OUTCOME_OK => format!("broken image {} B", row.bytes),
+            CQE_OUTCOME_APP_ERROR => format!("error {}", row.code),
+            _ => format_transport_error(row.code).to_owned(),
+        };
+    }
     if row.is_streaming {
         return format!("open {} {} B", row.code, row.bytes);
     }

@@ -14,7 +14,7 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::pins::{HostPin, PinStoreError};
 use crate::sandbox::NakVerifyError;
-use job::JobKind;
+use job::{JobKind, PictureFetch};
 use nak_abi::nak_file::MAX_IMAGE_SIZE;
 use nak_abi::queue::CQE_OUTCOME_TRANSPORT_ERROR;
 use nak_abi::wire::{
@@ -34,7 +34,9 @@ pub use address::{
 #[cfg(test)]
 pub(crate) use connection::MemorySocket;
 #[cfg(test)]
-pub(crate) use net_loop::NetLoop;
+pub(crate) use job::PICTURE_BYTES_BUDGET;
+#[cfg(test)]
+pub(crate) use net_loop::{NetLoop, PictureProbe};
 pub(crate) use utf8::{MAX_UTF8_LEN, find_whole_len};
 
 mod address;
@@ -293,6 +295,9 @@ pub enum LoadPayload {
     Load(Result<Fetched, LoadError>),
     Symbol(Option<Vec<u8>>),
     Call(CallResult),
+    /// Leading bytes of an in-flight path picture, emitted once past 64 KiB and again past 512 KiB so the main thread
+    /// can read its dimensions early.
+    PicturePrefix(Vec<u8>),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -360,6 +365,23 @@ impl NetClient {
             kind: JobKind::Symbols {
                 slug: slug.to_owned(),
             },
+        });
+    }
+
+    /// Fetches a picture by path for a guest, delivering any early `LoadPayload::PicturePrefix` before the final
+    /// `LoadPayload::Call`.
+    pub fn fetch_picture(
+        &self,
+        remote: &RemoteAddress,
+        pin: Option<HostPin>,
+        request: CallRequest,
+        ticket: u64,
+    ) {
+        self.send(Command::Load {
+            ticket,
+            remote: remote.clone(),
+            pin,
+            kind: JobKind::Picture(Box::new(PictureFetch::new(request))),
         });
     }
 
@@ -544,7 +566,7 @@ fn build_failure(ticket: u64, kind: &JobKind, error: &LoadError) -> LoadResult {
     let payload = match kind {
         JobKind::Load => LoadPayload::Load(Err(error.clone())),
         JobKind::Symbols { .. } => LoadPayload::Symbol(None),
-        JobKind::Query(_) | JobKind::Action(_) | JobKind::Stream(_) => {
+        JobKind::Query(_) | JobKind::Action(_) | JobKind::Stream(_) | JobKind::Picture(_) => {
             LoadPayload::Call(CallResult::fail(error.to_transport_code()))
         }
     };

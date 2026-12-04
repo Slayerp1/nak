@@ -221,7 +221,7 @@ fn load(
         LoadPayload::Load(Ok(Fetched::App(fetched))) => fetched,
         LoadPayload::Load(Ok(Fetched::Catalog(_))) => panic!("load {ticket} returns a catalog"),
         LoadPayload::Load(Err(error)) => panic!("load {ticket} fails with {error}"),
-        LoadPayload::Symbol(_) | LoadPayload::Call(_) => {
+        LoadPayload::Symbol(_) | LoadPayload::Call(_) | LoadPayload::PicturePrefix(_) => {
             panic!("load {ticket} returns another kind of result")
         }
     };

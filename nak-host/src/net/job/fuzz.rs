@@ -4,6 +4,8 @@ use nak_abi::nak_file::MAX_IMAGE_SIZE;
 use nak_abi::queue::SQE_DROP_ERROR_BODY;
 use nak_abi::wire::MAX_CATALOG_SIZE;
 
+use crate::net::{MAX_UTF8_LEN, find_whole_len};
+
 use super::*;
 
 const MAX_PIECE_LEN: u8 = 97;
@@ -15,45 +17,50 @@ pub(crate) fn play_job(data: &[u8]) {
     };
     let is_early = mode & 2 != 0;
     let recv_len = u32::from(*chunk_seed) * MAX_FUZZ_RECV_LEN / u32::from(u8::MAX);
-    let kind = match mode & 0b1001 {
+    let recv_len = if mode & 0b10_0000 == 0 {
+        recv_len
+    } else {
+        recv_len.max(1)
+    };
+    let kind = match mode & 0b10_1001 {
+        0b10_0000.. => JobKind::Stream(Box::new(build_fuzz_request(WIRE_OP_STREAM, 0, recv_len))),
         0 => JobKind::Load,
         1 => JobKind::Symbols {
             slug: "hello".to_owned(),
         },
-        _ => JobKind::Call(Box::new(CallRequest {
-            wire_op: if mode & 1 == 0 {
+        _ => {
+            let wire_op = if mode & 1 == 0 {
                 WIRE_OP_QUERY
             } else {
                 WIRE_OP_ACTION
-            },
-            flags: if mode & 16 == 0 {
+            };
+            let flags = if mode & 16 == 0 {
                 0
             } else {
                 SQE_DROP_ERROR_BODY
-            },
-            instance: 1,
-            slug: "hello".to_owned(),
-            path: Bytes::from_static(b"/items"),
-            meta: Vec::new(),
-            body: Bytes::new(),
-            content_type: 0,
-            recv_len,
-            timeout: LOAD_TIMEOUT,
-            deadline: Instant::now() + LOAD_TIMEOUT,
-        })),
+            };
+            JobKind::Call(Box::new(build_fuzz_request(wire_op, flags, recv_len)))
+        }
     };
     let is_load = matches!(kind, JobKind::Load);
-    let is_call = matches!(kind, JobKind::Call(_));
+    let is_call = matches!(kind, JobKind::Call(_) | JobKind::Stream(_));
     let route = if mode & 4 == 0 { "/hello" } else { ROOT_PATH };
     let now = Instant::now();
     let mut job = Job::new(1, kind, route, now);
     let stream = StreamKey::Tcp(1);
     job.mark_sent(Sent { stream, is_early }, 10);
     let step = usize::from(chunk_seed % MAX_PIECE_LEN) + 1;
+    let is_valid_text =
+        (reply.get(RESPONSE_SIZE..)).is_some_and(|body| str::from_utf8(body).is_ok());
     let mut fed = 0;
     for chunk in reply.chunks(step) {
         fed += chunk.len();
         match job.take(chunk, now) {
+            JobProgress::Waiting if job.is_streaming() => {
+                if take_stream_results(&mut job, recv_len, is_valid_text) {
+                    return;
+                }
+            }
             JobProgress::Waiting => {}
             JobProgress::Resend => {
                 assert!(is_early);
@@ -90,11 +97,47 @@ pub(crate) fn play_job(data: &[u8]) {
         }
     }
     match job.end() {
+        JobProgress::Waiting if job.is_streaming() => {
+            assert!(take_stream_results(&mut job, recv_len, false));
+        }
         JobProgress::Failed(LoadError::Truncated) => assert!(is_load || is_call),
         JobProgress::Done(Reply::Symbols(None)) => assert!(!is_load),
         JobProgress::Done(Reply::Call { result, .. }) => check_call_result(&result, recv_len, fed),
         _ => panic!("a reply cut short ends as truncated"),
     }
+}
+
+fn build_fuzz_request(wire_op: u8, flags: u16, recv_len: u32) -> CallRequest {
+    CallRequest {
+        wire_op,
+        flags,
+        instance: 1,
+        slug: "hello".to_owned(),
+        path: Bytes::from_static(b"/items"),
+        meta: Vec::new(),
+        body: Bytes::new(),
+        content_type: 0,
+        recv_len,
+        timeout: LOAD_TIMEOUT,
+        deadline: Instant::now() + LOAD_TIMEOUT,
+    }
+}
+
+// Drains due results from a stream past its head and requests the next chunk after each one, asserting that chunks stay
+// within `recv_len` and that unfinished valid UTF-8 streams split on whole code points. Returns `true` once ended
+fn take_stream_results(job: &mut Job, recv_len: u32, checks_code_points: bool) -> bool {
+    while let Some(result) = job.take_stream_result() {
+        assert!(result.body.len() <= recv_len as usize);
+        let is_text = result.content_type == CONTENT_UTF8 && recv_len >= MAX_UTF8_LEN;
+        if is_text && checks_code_points {
+            assert_eq!(find_whole_len(&result.body), result.body.len());
+        }
+        if result.flags & CQE_MORE == 0 {
+            return true;
+        }
+        job.set_stream_demand(recv_len);
+    }
+    false
 }
 
 // Response bodies stay within `recv_len`, and transport errors do not carry body bytes

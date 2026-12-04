@@ -191,10 +191,28 @@ impl Conn {
         }
     }
 
+    /// Sets the remaining read allowance of a QUIC `stream` to `demand` bytes and drains up to that limit immediately,
+    /// because `quinn-proto` fires `Readable` only when a peer frame arrives. TCP streams buffer within their mux credit
+    /// without emitting signals here.
+    pub(super) fn set_read_demand(&mut self, stream: StreamKey, demand: usize) -> Vec<Signal> {
+        let mut signals = Vec::new();
+        if let (Link::Quic(quic), StreamKey::Quic(id)) = (&mut self.link, stream) {
+            quic.demands.insert(id, demand);
+            read_quic_stream(
+                &mut quic.connection,
+                id,
+                quic.demands.get_mut(&id),
+                &mut signals,
+            );
+        }
+        signals
+    }
+
     /// Stops the receive half of `stream` with `code` and resets the send half if the request has not finished sending.
     pub(super) fn abandon(&mut self, stream: StreamKey, code: u32) {
         match (&mut self.link, stream) {
             (Link::Quic(quic), StreamKey::Quic(stream)) => {
+                quic.demands.remove(&stream);
                 let code = VarInt::from_u32(code);
                 if quic.unsent.remove(&stream).is_some() {
                     let _ = quic.connection.send_stream(stream).reset(code);
@@ -336,7 +354,8 @@ impl Conn {
                             signals.push(Signal::Failed(classify_quic_error(&reason)));
                         }
                         Event::Stream(StreamEvent::Readable { id }) => {
-                            read_quic_stream(&mut quic.connection, id, &mut signals);
+                            let demand = quic.demands.get_mut(&id);
+                            read_quic_stream(&mut quic.connection, id, demand, &mut signals);
                         }
                         Event::Stream(StreamEvent::Writable { id }) => quic.write_unsent(id),
                         _ => {}
@@ -381,10 +400,12 @@ pub(super) struct QuicConn {
     pub(super) handle     : ConnectionHandle,
     pub(super) connection : Connection,
     pub(super) is_drained : bool,
-    unsent : HashMap<StreamId, Vec<Bytes>>,
-    probe  : Option<Probe>,
+    unsent  : HashMap<StreamId, Vec<Bytes>>,
+    /// Bytes each stream of a guest may still read, which a stream without an entry does not limit.
+    demands : HashMap<StreamId, usize>,
+    probe   : Option<Probe>,
     /// Next keep-alive deadline and last observed peer frame count while a long-timeout call is active.
-    ping   : Option<Probe>,
+    ping    : Option<Probe>,
 }
 
 impl QuicConn {
@@ -395,6 +416,7 @@ impl QuicConn {
             connection,
             is_drained: false,
             unsent: HashMap::new(),
+            demands: HashMap::new(),
             probe: None,
             ping: None,
         }
@@ -692,18 +714,42 @@ fn read_mux_event(tcp: &mut TcpConn, event: MuxEvent, signals: &mut Vec<Signal>)
     }
 }
 
-fn read_quic_stream(connection: &mut Connection, id: StreamId, signals: &mut Vec<Signal>) {
+// Reads up to `demand` bytes and stops once `demand` reaches `0` because `chunks.next(0)` yields an empty chunk while
+// data remains buffered. At a demand of `0`, leaves incoming data unread inside the window and checks only for peer resets
+fn read_quic_stream(
+    connection: &mut Connection,
+    id: StreamId,
+    mut demand: Option<&mut usize>,
+    signals: &mut Vec<Signal>,
+) {
     let stream = StreamKey::Quic(id);
+    if demand.as_deref() == Some(&0) {
+        if let Ok(Some(code)) = connection.recv_stream(id).received_reset() {
+            let code = code.into_inner();
+            signals.push(Signal::Reset { stream, code });
+        }
+        return;
+    }
     let mut recv = connection.recv_stream(id);
     let Ok(mut chunks) = recv.read(true) else {
         return;
     };
     loop {
-        match chunks.next(usize::MAX) {
-            Ok(Some(chunk)) => signals.push(Signal::Bytes {
-                stream,
-                bytes: chunk.bytes,
-            }),
+        let max_len = demand.as_deref().copied().unwrap_or(usize::MAX);
+        match chunks.next(max_len) {
+            Ok(Some(chunk)) => {
+                let len = chunk.bytes.len();
+                signals.push(Signal::Bytes {
+                    stream,
+                    bytes: chunk.bytes,
+                });
+                if let Some(demand) = demand.as_deref_mut() {
+                    *demand -= len;
+                    if *demand == 0 {
+                        break;
+                    }
+                }
+            }
             Ok(None) => {
                 signals.push(Signal::End { stream });
                 break;

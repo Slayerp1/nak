@@ -9,7 +9,8 @@ use quinn_proto::{
 
 use nak_abi::delegation::DelegationSan;
 use nak_abi::wire::{
-    ERR_CANCELLED, Flight1RequestHeader, MAX_ROUTE_LEN, MUX_FILE_INITIAL_CREDIT, MUX_MAX_STREAMS,
+    ERR_BUSY, ERR_CANCELLED, Flight1RequestHeader, MAX_ROUTE_LEN, MAX_STREAM_CHUNK_LEN,
+    MUX_FILE_INITIAL_CREDIT, MUX_MAX_STREAMS,
 };
 use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{
@@ -127,6 +128,69 @@ fn a_request_past_the_connection_window_waits_for_credit_and_an_abandoned_tail_r
     }
 }
 
+// Catches a QUIC stream that reads past the demand of the guest, which returns window to a server the guest does not
+// read so the server sends on past the window of the stream, and a demand that rises without reading at once
+#[test]
+fn a_quic_stream_at_a_demand_of_0_keeps_the_server_within_its_window_and_a_demand_reads_at_once() {
+    let mut pair = QuicPair::connect();
+    let stream = pair.client.open(b"head".to_vec(), Bytes::new(), 0).unwrap();
+    assert!(pair.client.set_read_demand(stream, 0).is_empty());
+    pair.pump();
+    let StreamKey::Quic(id) = stream else {
+        unreachable!("a QUIC connection opens QUIC streams");
+    };
+    let piece = vec![b'd'; 64 * 1024];
+    let mut sent = 0;
+    for _ in 0..8 {
+        let (_, server) = pair.server.as_mut().unwrap();
+        while let Ok(len) = server.send_stream(id).write(&piece) {
+            sent += len;
+        }
+        pair.pump();
+    }
+    assert_eq!(sent, MAX_STREAM_CHUNK_LEN as usize);
+    let read: usize = (pair.client.set_read_demand(stream, 1000).iter())
+        .map(|signal| match signal {
+            Signal::Bytes { bytes, .. } => bytes.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(read, 1000);
+}
+
+// Catches a QUIC stream at a demand of 0 whose reset by the server goes unseen, so its job and the keep-alive of its
+// connection live on, and a read of 0 bytes that takes bytes the guest did not ask for
+#[test]
+fn a_quic_stream_at_a_demand_of_0_reads_a_reset_and_no_bytes() {
+    let mut pair = QuicPair::connect();
+    let stream = pair.client.open(b"head".to_vec(), Bytes::new(), 0).unwrap();
+    assert!(pair.client.set_read_demand(stream, 0).is_empty());
+    pair.pump();
+    let StreamKey::Quic(id) = stream else {
+        unreachable!("a QUIC connection opens QUIC streams");
+    };
+    let (_, server) = pair.server.as_mut().unwrap();
+    server.send_stream(id).write(&[b'd'; 4096]).unwrap();
+    pair.signals.clear();
+    pair.pump();
+    assert!(pair.signals.is_empty());
+    assert!(pair.client.set_read_demand(stream, 0).is_empty());
+    let (_, server) = pair.server.as_mut().unwrap();
+    server
+        .send_stream(id)
+        .reset(VarInt::from_u32(ERR_BUSY))
+        .unwrap();
+    pair.signals.clear();
+    pair.pump();
+    let codes: Vec<u64> = (pair.signals.iter())
+        .map(|signal| match signal {
+            Signal::Reset { code, .. } => *code,
+            _ => u64::MAX,
+        })
+        .collect();
+    assert_eq!(codes, [u64::from(ERR_BUSY)]);
+}
+
 #[rustfmt::skip]
 struct QuicPair {
     client          : Conn,
@@ -134,6 +198,8 @@ struct QuicPair {
     server_endpoint : Endpoint,
     server          : Option<(ConnectionHandle, Connection)>,
     received        : HashMap<StreamId, Received>,
+    /// The signals of the client that `pump` read, oldest first.
+    signals         : Vec<Signal>,
     now             : Instant,
 }
 
@@ -168,6 +234,7 @@ impl QuicPair {
             server_endpoint,
             server: None,
             received: HashMap::new(),
+            signals: Vec::new(),
             now,
         };
         pair.pump();
@@ -236,6 +303,7 @@ impl QuicPair {
             }
             for signal in self.client.take_signals(now, now_secs) {
                 assert!(!matches!(signal, Signal::Failed(_)), "the connection fails");
+                self.signals.push(signal);
             }
             if !has_moved {
                 return;

@@ -109,7 +109,7 @@ cargo doc --no-deps -p nak-sdk -p nak-ui -p nak-abi -p nakd --open
 | [`nakd`](./nakd) | `nak/1` server daemon and Rust library (`Router`) serving signed `.nak` apps, static assets, and `--upstream` gateways over QUIC and TLS 1.3 over TCP. |
 | [`nak-transport`](./nak-transport) | `#![forbid(unsafe_code)]` `nak/1` QUIC, TLS 1.3 delegation verifier, TCP credit mux, and connect racer. |
 | [`nak-pack`](./nak-pack) | CLI tool that generates signing keys, signs server delegations, and packages compiled apps into signed `.nak` files. |
-| [`nak-sdk`](./nak-sdk) | Rust SDK for building `.nak` apps (entrypoint macro, app state, and memory helpers). |
+| [`nak-sdk`](./nak-sdk) | Rust SDK for building `.nak` apps (entrypoint macro, app state, memory helpers, origin requests, and route navigation). |
 | [`nak-ui`](./nak-ui) | Immediate-mode UI builder and widgets shared by apps and the client shell. |
 | [`nak-abi`](./nak-abi) | Shared binary format, `nak/1` wire contract, and delegation types between host, daemon, and apps. |
 | [`guests`](./guests) | Separate Cargo workspace of example apps (`hello`, `counter`, `form`, `animation`, `clock`, `keys`, `showcase`, `fluid`, `responsive`, `dashboard`, `doom`, and stress tests). |

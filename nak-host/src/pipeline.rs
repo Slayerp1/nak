@@ -7,6 +7,8 @@ use std::mem::offset_of;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::Once;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 
@@ -83,8 +85,8 @@ use nak_abi::nak_file::{
     MetadataTextError, NakHeader, NakManifestSection, OS_PAGE_SIZE, SectionLayout, TLV_HEADER_SIZE,
     TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, parse_nak_envelope,
 };
-use nak_abi::queue::CQE_OUTCOME_CANCELLED;
-use nak_abi::wire::{Flight1RequestHeader, Flight1ResponseHeader};
+use nak_abi::queue::{CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, OP_STREAM_OPEN};
+use nak_abi::wire::{CONTENT_UTF8, Flight1RequestHeader, Flight1ResponseHeader};
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
 use nak_ui::{TextSpliceInput, U32_DIGITS};
 
@@ -94,6 +96,10 @@ const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
 const GUEST_BIN_DIR: &str = "target/riscv32im-unknown-none-elf/release";
 const GUEST_ELF_DIR_VARIABLE: &str = "NAK_GUEST_ELF_DIR";
 const BIG_ANSWER_BYTES: usize = 40_000;
+const HIDDEN_STREAM_VIEWS: usize = 3;
+const HIDDEN_STREAM_SECONDS: u32 = 8;
+const HIDDEN_STREAM_MSGS: u32 = 500;
+const HIDDEN_STREAM_PERIOD: Duration = Duration::from_millis(20);
 const HEADER_BYTES: usize = size_of::<NakHeader>();
 const E_SHOFF: usize = 32;
 const E_SHNUM: usize = 48;
@@ -2227,9 +2233,11 @@ fn hello_served_by_nakd_loads_verified_over_quic_and_tcp_and_lays_out_its_frame(
     fs::remove_dir_all(&dir).expect("remove the served directory");
 }
 
-// Catches end-to-end Query fetch, request cancellation, Oversized retry with its Console hint, and one-shot Action delivery
+// Catches end-to-end Query fetch, request cancellation, Oversized retry with its Console hint, one-shot Action delivery,
+// the messages of a stream lost or out of order, a stream without its one `STREAM` row, and the bytes of a chunk counted
+// in the unary budget of the View
 #[test]
-fn a_served_guest_reads_its_queries_and_sends_its_action_through_nakd() {
+fn a_served_guest_reads_its_queries_its_stream_and_sends_its_action_through_nakd() {
     build_guests();
     let packed = nak_pack::pack(&read_guest_elf("requests"), &TEST_KEY).expect("pack requests");
     let dir = TempDir::create("pipeline-requests");
@@ -2247,6 +2255,12 @@ fn a_served_guest_reads_its_queries_and_sends_its_action_through_nakd() {
                 saved.lock().unwrap().push(request.body().clone());
                 Ok(nakd::Reply::bytes(request.body().clone()))
             }
+        })
+        .stream("/feed", CONTENT_UTF8, |_, writer| {
+            for at in 1..=5 {
+                writer.try_send_msg(format!("m{at}")).unwrap();
+            }
+            Ok(())
         });
     let limits = nakd::ServerLimits::default();
     let server = LocalServer::start_with_router(&dir.path, &TEST_KEY, limits, router);
@@ -2271,7 +2285,14 @@ fn a_served_guest_reads_its_queries_and_sends_its_action_through_nakd() {
     view.render(viewport, &mut FrameTimings::default());
     view.render(viewport, &mut FrameTimings::default());
     let big = format!("big {BIG_ANSWER_BYTES}");
-    let wanted = ["page 2", big.as_str(), "hello", "taken 1"];
+    let wanted = [
+        "page 2",
+        big.as_str(),
+        "hello",
+        "taken 1",
+        "m1m2m3m4m5",
+        "msgs 5",
+    ];
     while !wanted.iter().all(|text| has_text(&view, text)) {
         let result = (loads.recv_timeout(LOAD_WAIT)).expect("the network thread answers a call");
         let LoadPayload::Call(call) = result.payload else {
@@ -2284,6 +2305,11 @@ fn a_served_guest_reads_its_queries_and_sends_its_action_through_nakd() {
     assert!(has_text(&view, "taken 1"));
     let rows = view.get_guest().expect("a guest runs").requests().rows();
     let paths: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
+    let streams: Vec<_> = (rows.iter())
+        .filter(|row| row.op == OP_STREAM_OPEN)
+        .map(|row| (row.path.as_str(), row.outcome))
+        .collect();
+    assert_eq!(streams, [("/feed", CQE_OUTCOME_OK)]);
     assert_eq!(
         rows.iter().filter(|row| row.path == "/big").count(),
         2,
@@ -2301,6 +2327,114 @@ fn a_served_guest_reads_its_queries_and_sends_its_action_through_nakd() {
         *saved.lock().unwrap(),
         [bytes::Bytes::from_static(b"hello")]
     );
+    drop(server);
+}
+
+// Runs the requests guest in three hidden Views against a router that sends a message every 20 ms, renders a View only when
+// its wake rule is due, and prints the renders and the instructions of one hidden render against the 833,000 that the budget
+// of a key gives one View and the 277,000 it gives each of three
+#[test]
+#[ignore]
+fn measure_hidden_views_with_a_stream() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("requests"), &TEST_KEY).expect("pack requests");
+    let dir = TempDir::create("measure-hidden-streams");
+    fs::write(dir.path.join("index.nak"), &packed.image).expect("write index.nak");
+    let router = nakd::Router::new()
+        .query("/items/1", |_| Ok(nakd::Reply::text("page 1")))
+        .query("/items/2", |_| Ok(nakd::Reply::text("page 2")))
+        .query("/big", |_| Ok(nakd::Reply::text("big")))
+        .action("/save", |request| {
+            Ok(nakd::Reply::bytes(request.body().clone()))
+        })
+        .stream("/feed", CONTENT_UTF8, |_, writer| {
+            thread::spawn(move || {
+                for at in 0..HIDDEN_STREAM_MSGS {
+                    if writer.is_closed() {
+                        return;
+                    }
+                    let _ = writer.try_send_msg(format!("tick {at:05}"));
+                    thread::sleep(HIDDEN_STREAM_PERIOD);
+                }
+            });
+            Ok(())
+        });
+    let limits = nakd::ServerLimits::default();
+    let server = LocalServer::start_with_router(&dir.path, &TEST_KEY, limits, router);
+    let (net, loads) = connect_client(Transports::QUIC_ONLY);
+    let mut pins = build_memory_pins();
+    let viewport = FrameContext {
+        viewport_w: 640,
+        viewport_h: 480,
+        ..FrameContext::default()
+    };
+    let mut views: Vec<View> = (0..HIDDEN_STREAM_VIEWS)
+        .map(|_| View::open_remote(server.parse_link("/"), &net, &mut pins))
+        .collect();
+    let mut loaded = 0;
+    while loaded < views.len() {
+        let (ticket, payload) = wait_for_result(&loads);
+        let view = (views.iter_mut())
+            .find(|view| view.holds_load_ticket(ticket))
+            .expect("a View holds the ticket");
+        let LoadPayload::Load(outcome) = payload else {
+            panic!("the network thread reports an image");
+        };
+        assert!(view.finish_load(outcome, &mut pins));
+        loaded += 1;
+    }
+    for view in &mut views {
+        view.render(viewport, &mut FrameTimings::default());
+        view.set_hidden(true);
+    }
+    let started = Instant::now();
+    let mut counts = vec![Vec::new(); views.len()];
+    for _ in 0..HIDDEN_STREAM_SECONDS {
+        thread::sleep(Duration::from_secs(1));
+        for result in loads.try_iter() {
+            let LoadPayload::Call(call) = result.payload else {
+                continue;
+            };
+            if let Some(view) = views
+                .iter_mut()
+                .find(|view| view.holds_load_ticket(result.ticket))
+            {
+                view.finish_call(result.ticket, call);
+            }
+        }
+        let now_us = started.elapsed().as_micros() as u64;
+        for (view, counts) in views.iter_mut().zip(&mut counts) {
+            let is_due = view.needs_first_hidden_frame()
+                || (view.calculate_hidden_wake_us()).is_some_and(|wake_us| wake_us <= now_us);
+            if !is_due {
+                continue;
+            }
+            let Some(mut job) = view.dispatch_hidden_render(now_us, 0) else {
+                continue;
+            };
+            job.run();
+            counts.push(job.calculate_fuel().instructions);
+            view.adopt_hidden_render(job, now_us);
+        }
+    }
+    let mut all: Vec<u32> = counts.iter().flatten().copied().collect();
+    all.sort_unstable();
+    let renders: Vec<usize> = counts.iter().map(Vec::len).collect();
+    println!(
+        "{HIDDEN_STREAM_VIEWS} hidden Views of the requests guest, a message every {} ms, a render when the wake rule is due over {HIDDEN_STREAM_SECONDS} s",
+        HIDDEN_STREAM_PERIOD.as_millis()
+    );
+    println!("  hidden renders of each View {renders:?}");
+    println!(
+        "  instructions of one hidden render: min {}, median {}, max {} (budget 833,000 for one View, 277,000 for each of three)",
+        all[0],
+        all[all.len() / 2],
+        all[all.len() - 1]
+    );
+    println!("  instructions of each View, render by render {counts:?}");
+    assert!(renders.iter().all(|&count| count > 1), "{renders:?}");
+    assert!(all[all.len() - 1] < 277_000, "{all:?}");
+    drop(views);
     drop(server);
 }
 

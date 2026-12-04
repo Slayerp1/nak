@@ -1,4 +1,4 @@
-//! Response payloads and error types for [`super::Query`] and [`super::Action`].
+//! Response payloads and error types for [`super::Query`], [`super::Action`], and [`super::Stream`].
 
 use nak_abi::wire::{
     TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_INVALID_ARG,
@@ -23,10 +23,11 @@ impl<'a> Payload<'a> {
         self.bytes
     }
 
-    /// Body as `&str` without re-validating UTF-8 when the Host verified valid UTF-8 on arrival, or `None` otherwise.
+    /// Body as `&str` when the Host verified valid UTF-8 on arrival or [`super::Stream::next_msg`] verified the message,
+    /// or `None` otherwise.
     pub fn text(&self) -> Option<&'a str> {
-        // @SAFETY the Host sets `CQE_UTF8` only after validating the body bytes, which stay immutable through the
-        // end of the frame
+        // @SAFETY the Host sets `CQE_UTF8` and `Stream::next_msg` sets `is_utf8` only after validating the body bytes,
+        // which stay immutable through the end of the frame
         self.is_utf8
             .then(|| unsafe { core::str::from_utf8_unchecked(self.bytes) })
     }
@@ -42,7 +43,7 @@ impl<'a> Payload<'a> {
     }
 }
 
-/// Failure outcome of a [`super::Query`] or [`super::Action`] request.
+/// Failure outcome of a [`super::Query`], [`super::Action`], or [`super::Stream`] request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetError {
     /// Server handler rejected the request with this application error code (inspect `error_body` for any payload).

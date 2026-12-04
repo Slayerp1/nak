@@ -11,8 +11,12 @@ use nak_abi::wire::{
 
 use crate::{ArenaSink, ArenaWriter, locate};
 
+/// Slot hash of a request that broke a rule of length or count, below every hash of a written request.
+pub(super) const INVALID_REQUEST_HASH: u64 = 1;
+/// Slot hash of a request that did not fit the Frame Arena, below every hash of a written request.
+pub(super) const FULL_ARENA_HASH: u64 = 2;
 const MAX_PARAMS: usize = 32;
-const LAST_RESERVED_HASH: u64 = 2;
+const LAST_RESERVED_HASH: u64 = FULL_ARENA_HASH;
 const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -207,7 +211,7 @@ impl<'a> Request<'a> {
     }
 }
 
-/// Converts a `&str`, `format_args!`, or [`Request`] into a [`Request`] for `fetch`, `fetch_swr`, and `send`.
+/// Converts a `&str`, `format_args!`, or [`Request`] into a [`Request`] for `fetch`, `fetch_swr`, `send`, and `open`.
 pub trait IntoRequest<'a> {
     /// Builds the [`Request`].
     fn into_request(self) -> Request<'a>;

@@ -96,6 +96,8 @@ enum Act {
     Pump,
     Advance(u64),
     AdvanceQuiet(u64),
+    /// Moves the clock this many milliseconds through every timer, without a read or a ping.
+    Wait(u64),
     HoldJobs,
     RunJobs,
     Dial,
@@ -334,6 +336,7 @@ impl Run {
             Act::Pump => self.pump(),
             Act::Advance(secs) => return self.advance(secs, true),
             Act::AdvanceQuiet(secs) => return self.advance(secs, false),
+            Act::Wait(millis) => self.tick(Duration::from_millis(millis)),
             Act::HoldJobs => self.harness.hold_jobs = true,
             Act::RunJobs => {
                 self.harness.hold_jobs = false;
@@ -983,13 +986,13 @@ fn build_scenarios() -> Vec<Scenario> {
     ];
     #[rustfmt::skip]
     let large_acts: [ActRow; 7] = [
-        ("stop mid-response",                               &[SendAll, Pump, Stop, Read, Read],                                  &[]),
-        ("leave mid-response",                              &[SendAll, Pump, Leave],                                             &[]),
-        ("reader that stops reading 75s",                   &[SendAll, Pump, Quiet(true), Advance(75), Quiet(false), Read],      &[Received]),
-        ("reader that stops reading without keepalive 75s", &[SendAll, Pump, Quiet(true), AdvanceQuiet(75), Quiet(false), Read], &[Received]),
-        ("ip share short by 0",                             &[FillIpShare(0), SendAll, Read, OpenMemoryGate, Read],              &[]),
-        ("ip share short by 64",                            &[FillIpShare(64), SendAll, Read, OpenMemoryGate, Read],             &[]),
-        ("ip share short by 64k",                           &[FillIpShare(KIB64), SendAll, Read, OpenMemoryGate, Read],          &[]),
+        ("stop mid-response",                               &[SendAll, Pump, Stop, Read, Read],                                             &[]),
+        ("leave mid-response",                              &[SendAll, Pump, Leave],                                                        &[]),
+        ("reader that stops reading 75s",                   &[SendAll, Pump, Quiet(true), Advance(75), Quiet(false), Read],                 &[Received]),
+        ("reader that stops reading without keepalive 75s", &[SendAll, Pump, Quiet(true), Wait(500), AdvanceQuiet(75), Quiet(false), Read], &[Received]),
+        ("ip share short by 0",                             &[FillIpShare(0), SendAll, Read, OpenMemoryGate, Read],                         &[]),
+        ("ip share short by 64",                            &[FillIpShare(64), SendAll, Read, OpenMemoryGate, Read],                        &[]),
+        ("ip share short by 64k",                           &[FillIpShare(KIB64), SendAll, Read, OpenMemoryGate, Read],                     &[]),
     ];
     #[rustfmt::skip]
     let body_acts: [ActRow; 7] = [
@@ -1066,7 +1069,7 @@ fn build_scenarios() -> Vec<Scenario> {
         ("sockets held 70s",                                &[HoldSockets, SendAll, Advance(70), Read],                                                      &[]),
         ("sockets held stop",                               &[HoldSockets, SendAll, Stop, Read, ReleaseHeld, Read],                                          &[]),
         ("jobs held",                                       &[HoldJobs, SendAll, Dial, WriteUp, FeedUp(Small), Read],                                        &[]),
-        ("reader that stops reading 75s",                   &[SendAll, Pump, Dial, WriteUp, FeedUp(Big), Quiet(true), Advance(75), Quiet(false), Read],      &[Received, Closed, Timeline]),
+        ("reader that stops reading 75s",                   &[SendAll, Pump, Dial, WriteUp, FeedUp(Big), Quiet(true), Advance(75), Quiet(false), Read],      &[Received]),
         ("reader that stops reading without keepalive 75s", &[SendAll, Pump, Dial, WriteUp, FeedUp(Big), Quiet(true), AdvanceQuiet(75), Quiet(false), Read], &[Received, Timeline]),
     ];
     #[rustfmt::skip]

@@ -131,7 +131,7 @@ fn the_bucket_stops_the_retries_at_16_tokens_and_a_retry_past_the_deadline_fails
         pin: None,
         busy_tokens: BUSY_BUCKET_HALVES,
     };
-    origin.jobs[0].deadline = now + Duration::from_millis(99);
+    origin.jobs[0].deadline = Some(now + Duration::from_millis(99));
     origin.retry_busy(0, now, &results, &wake, |cap| cap);
     assert!(origin.jobs.is_empty());
     assert_eq!(loads.try_recv().unwrap().ticket, 1);
@@ -143,7 +143,7 @@ fn a_call_ends_with_timeout_at_its_own_deadline() {
     let now = Instant::now();
     let (results, loads) = mpsc::channel();
     let mut short = build_call_job(1, WIRE_OP_QUERY, 1, now);
-    short.deadline = now;
+    short.deadline = Some(now);
     let mut origin = Origin {
         jobs: vec![short, Job::new(2, JobKind::Load, "/", now)],
         phase: Phase::Resolving,
@@ -214,7 +214,7 @@ fn a_dropped_instance_ends_its_calls_and_keeps_an_action_sent_whole_until_its_an
         .collect();
     assert_eq!(tickets, [2, 3]);
     assert!(rig.find_job(2).is_orphaned);
-    assert_eq!(rig.find_job(2).deadline, rig.now + ORPHAN_ACTION_WAIT);
+    assert_eq!(rig.find_job(2).deadline, Some(rig.now + ORPHAN_ACTION_WAIT));
     let answer = ResponseHeader {
         outcome: OUTCOME_OK,
         body_len_hint: 1,
@@ -237,7 +237,7 @@ fn a_dropped_instance_ends_its_calls_and_keeps_an_action_sent_whole_until_its_an
 fn a_tcp_connection_pings_while_a_long_call_is_out_and_stops_after_it_ends() {
     let started = Instant::now();
     let mut long = build_call_job(1, WIRE_OP_QUERY, 1, started);
-    long.deadline = started + LONG_TIMEOUT;
+    long.deadline = Some(started + LONG_TIMEOUT);
     if let JobKind::Call(call) = &mut long.kind {
         call.timeout = LONG_TIMEOUT;
     }
@@ -277,7 +277,7 @@ fn a_call_of_40_s_that_waited_12_s_in_the_fifo_keeps_the_deadline_of_its_submit_
     call.deadline = submitted + call.timeout;
     let started = submitted + Duration::from_secs(12);
     let job = Job::new(1, JobKind::Call(call), "/", started);
-    assert_eq!(job.deadline, submitted + Duration::from_secs(40));
+    assert_eq!(job.deadline, Some(submitted + Duration::from_secs(40)));
     assert!(job.needs_keep_alive());
 }
 
@@ -439,7 +439,7 @@ fn a_passed_retry_time_of_a_job_that_waits_for_its_origin_leaves_the_next_deadli
     for origin in origins.values_mut() {
         origin.expire_jobs(now, results, wake);
     }
-    assert_eq!(rig.net_loop.find_next_deadline(), Some(deadline));
+    assert_eq!(rig.find_next_deadline(), deadline);
 }
 
 // Catches TCP calls that time out or exhaust `Busy` retries omitting `CQE_DEGRADED`
@@ -666,7 +666,7 @@ pub(super) fn build_call_job(ticket: u64, wire_op: u8, instance: u64, now: Insta
     Job::new(ticket, JobKind::Call(Box::new(request)), "/", now)
 }
 
-fn start_rig(jobs: Vec<Job>, now: Instant) -> ClientRig {
+pub(super) fn start_rig(jobs: Vec<Job>, now: Instant) -> ClientRig {
     let mut rig = ClientRig::start(now);
     connect_live(&mut rig.net_loop, rig.tcp.address, jobs);
     rig.net_loop.draw_wait = |cap| cap;

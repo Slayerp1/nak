@@ -1,5 +1,5 @@
 //! Pass 0 snapshot and validation of a guest frame's `Sqe` submission list for both visible and hidden renders.
-//! Copies the table, navigation paths, and call payloads once so `View` and the network thread read Host memory.
+//! Copies the table, navigation paths, and request payloads once so `View` and the network thread read Host memory.
 
 use core::hint::cold_path;
 
@@ -19,8 +19,8 @@ use nak_abi::wire::{
 const REFUSED_ROUTE_LENS: [u32; 2] = [0, MAX_ROUTE_LEN as u32 + 1];
 
 /// Validated `Sqe` submissions for one frame in submission order. `bytes` packs `OP_NAVIGATE_ROUTE` paths along with
-/// `OP_QUERY` and `OP_ACTION` paths and metadata, while `bodies` stores each request body in a dedicated `Vec<u8>`
-/// moved to the network thread without copying.
+/// `OP_QUERY`, `OP_ACTION`, and `OP_STREAM_OPEN` paths and metadata, while `bodies` stores each request body in a
+/// dedicated `Vec<u8>` moved to the network thread without copying.
 #[derive(Default)]
 pub struct SqeList {
     sqes: Vec<Sqe>,
@@ -118,7 +118,7 @@ fn read_sqe_list(
     }
     for (index, sqe) in list.sqes.iter().enumerate() {
         let [path_len, meta_len] = calculate_copied_lens(sqe);
-        let send_len = if is_call(sqe) { sqe.send_len } else { 0 };
+        let send_len = if sends_request(sqe) { sqe.send_len } else { 0 };
         let mut body = Vec::new();
         let copies = [
             (sqe.path_ptr, path_len as u32, false),
@@ -137,12 +137,12 @@ fn read_sqe_list(
     Ok(())
 }
 
-fn is_call(sqe: &Sqe) -> bool {
-    matches!(sqe.op, OP_QUERY | OP_ACTION)
+fn sends_request(sqe: &Sqe) -> bool {
+    matches!(sqe.op, OP_QUERY | OP_ACTION | OP_STREAM_OPEN)
 }
 
 fn calculate_copied_lens(sqe: &Sqe) -> [usize; 2] {
-    if is_call(sqe) {
+    if sends_request(sqe) {
         [sqe.path_len as usize, sqe.meta_len as usize]
     } else if sqe.op == OP_NAVIGATE_ROUTE && sqe.path_ptr != 0 {
         [sqe.path_len as usize, 0]
@@ -197,7 +197,8 @@ fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
         }
         OP_STREAM_READ => {
             let reads_only = [sqe.path_len, sqe.meta_len, sqe.send_len] == [0; 3];
-            sqe.user_data != 0 && sqe.handle != 0 && sqe.flags == 0 && reads_only && has_recv
+            let is_plain = sqe.flags == 0 && sqe.timeout_ms == 0;
+            sqe.user_data != 0 && sqe.handle != 0 && is_plain && reads_only && has_recv
         }
         OP_CANCEL => {
             let names_one = (sqe.handle != 0) != (sqe.user_data != 0);

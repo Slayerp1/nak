@@ -8,9 +8,13 @@ use bytemuck::{Pod, Zeroable};
 pub const MAX_SQES: u32 = 256;
 /// Maximum unread completions queued for a View. Submitting another request at this limit stops the View.
 pub const MAX_WAITING_CQES: usize = 1024;
-/// Maximum concurrent in-flight `OP_QUERY` and `OP_ACTION` requests per guest instance. Submitting past this limit
-/// completes with `wire::TRANSPORT_ERR_TOO_MANY_OPS`.
+/// Maximum concurrent in-flight ops per guest instance, counting every op that holds a `user_data` from submission until
+/// its `Cqe` or `OP_CANCEL` (`OP_QUERY`, `OP_ACTION`, `OP_STREAM_OPEN` until its response header arrives, and each active
+/// `OP_STREAM_READ`). Submitting past this limit completes with `wire::TRANSPORT_ERR_TOO_MANY_OPS`.
 pub const MAX_IN_FLIGHT_OPS: usize = 128;
+/// Maximum concurrent streams per guest instance, counted from `OP_STREAM_OPEN` until the stream ends or closes. Submitting
+/// an `OP_STREAM_OPEN` at this limit completes with `wire::TRANSPORT_ERR_TOO_MANY_OPS`.
+pub const MAX_OPEN_STREAMS: usize = 32;
 /// Maximum request timeout in milliseconds. Larger `Sqe::timeout_ms` values clamp to this limit.
 pub const MAX_TIMEOUT_MS: u32 = 120_000;
 
@@ -18,9 +22,10 @@ pub const MAX_TIMEOUT_MS: u32 = 120_000;
 pub const OP_QUERY: u16 = 1;
 /// State-changing request to the app's origin server, sent at most once without automatic retry.
 pub const OP_ACTION: u16 = 2;
-/// Opens a server-to-guest stream and completes with its handle once the server responds.
+/// Opens a server-to-guest stream and completes once at its response header (returning at most `wire::MAX_STREAM_CHUNK_LEN`
+/// initial or error payload bytes).
 pub const OP_STREAM_OPEN: u16 = 3;
-/// Reads the next chunk or message from the open stream in `Sqe::handle`.
+/// Reads the next chunk (up to `wire::MAX_STREAM_CHUNK_LEN` bytes) from the open stream in `Sqe::handle`.
 pub const OP_STREAM_READ: u16 = 4;
 /// Cancels the in-flight request matching `Sqe::user_data`, or closes the stream in `Sqe::handle`.
 pub const OP_CANCEL: u16 = 5;
@@ -41,7 +46,9 @@ pub const SQE_QUIC_ONLY: u16 = 1 << 3;
 /// container scrolls to the nearest edge.
 pub const SQE_SCROLL_START: u16 = 1 << 4;
 
-/// Indicates that the stream in `Cqe::handle` remains open and can produce further completions.
+/// Set on an `OP_STREAM_OPEN` or `OP_STREAM_READ` completion whose stream stays open (including a read rejected with
+/// `wire::TRANSPORT_ERR_TOO_MANY_OPS` or cancelled by `user_data`), carrying the live handle in `Cqe::handle`. Clear once
+/// the stream has ended (clean `FIN` at open or read, terminal error, or non-`OK` open response) and on all other ops.
 pub const CQE_MORE: u16 = 1 << 0;
 /// Indicates that the request was sent in `0-RTT` early data.
 pub const CQE_0RTT_USED: u16 = 1 << 1;
@@ -67,12 +74,12 @@ pub const CQE_OUTCOME_CANCELLED: u8 = 3;
 ///
 /// `OP_QUERY`, `OP_ACTION`, and `OP_STREAM_OPEN` take a non-zero `user_data` and a non-empty `path`. `OP_QUERY` and
 /// `OP_STREAM_OPEN` also require a non-empty `recv` buffer, while `OP_ACTION` allows `recv_ptr == 0` with `recv_len == 0`.
-/// `OP_STREAM_READ` takes a non-zero `user_data`, an open stream `handle`, and a non-empty `recv` buffer. Each of those
-/// four ops completes once with a `Cqe` carrying its `user_data`. `OP_CANCEL` takes either `user_data` or `handle` (not
-/// both). `OP_NAVIGATE_ROUTE` takes a `path` and optional `SQE_REPLACE_ROUTE`, plus the sentinel `path_ptr == 0` with
-/// `path_len` of `0` or `MAX_ROUTE_LEN + 1` for routes rejected by the SDK as empty or overlong. `OP_SCROLL_INTO_VIEW`
-/// takes an element id (other than `0` and `DISABLED_ID`) in `user_data` and optional `SQE_SCROLL_START`. `OP_CANCEL`,
-/// `OP_NAVIGATE_ROUTE`, and `OP_SCROLL_INTO_VIEW` do not emit their own `Cqe`.
+/// `OP_STREAM_READ` takes a non-zero `user_data`, an open stream `handle`, a non-empty `recv` buffer, and a `timeout_ms` of
+/// `0`. Each of those four ops completes once with a `Cqe` carrying its `user_data`. `OP_CANCEL` takes either `user_data`
+/// or `handle` (not both). `OP_NAVIGATE_ROUTE` takes a `path` and optional `SQE_REPLACE_ROUTE`, plus the sentinel
+/// `path_ptr == 0` with `path_len` of `0` or `MAX_ROUTE_LEN + 1` for routes rejected by the SDK as empty or overlong.
+/// `OP_SCROLL_INTO_VIEW` takes an element id (other than `0` and `DISABLED_ID`) in `user_data` and optional
+/// `SQE_SCROLL_START`. `OP_CANCEL`, `OP_NAVIGATE_ROUTE`, and `OP_SCROLL_INTO_VIEW` do not emit their own `Cqe`.
 // @INVARIANT Integer-only fields without padding, so a guest writes the array with plain stores and the Host copies it whole
 #[rustfmt::skip]
 #[repr(C, align(8))]
@@ -131,7 +138,8 @@ pub struct Cqe {
     pub flags         : u16,
     /// Response `wire::CONTENT_*` tag reported by the server, or `0`.
     pub content_type  : u16,
-    /// Non-zero stream handle while `CQE_MORE` is set, or `0`.
+    /// Stream handle for subsequent `OP_STREAM_READ` or stream `OP_CANCEL` ops, non-zero whenever `CQE_MORE` is set and
+    /// `0` otherwise.
     pub handle        : u32,
     /// Number of payload bytes written to `recv_ptr`, or `0` on transport failure, cancellation, or dropped error body.
     pub bytes_written : u32,

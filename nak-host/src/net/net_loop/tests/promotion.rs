@@ -10,6 +10,7 @@ use nak_abi::wire::{TRANSPORT_ERR_CONNECT_FAILED, WIRE_OP_QUERY};
 use nak_transport::{KEEP_ALIVE_INTERVAL, ServerSessionStore, build_server_quic_config};
 
 use super::calls::build_call_job;
+use super::streams::{build_head, build_stream_job};
 use super::tcp_peer::{
     ClientRig, POLL_WAIT, SECS_PER_DAY, SERVER_KEY, WAIT_TURNS, build_test_delegation,
 };
@@ -39,10 +40,7 @@ fn a_tcp_win_keeps_an_unanswered_quic_attempt_until_its_handshake_timeout_and_lo
         if rig.live_transports() == Some((Transport::Tcp, None)) {
             break;
         }
-        let next = rig
-            .net_loop
-            .find_next_deadline()
-            .expect("the loop holds a deadline");
+        let next = rig.find_next_deadline().expect("the loop holds a deadline");
         rig.now = rig.now.max(next);
         rig.turn();
     }
@@ -452,7 +450,7 @@ fn a_quic_connection_pings_at_its_keep_alive_time_while_a_long_call_is_out() {
         None
     );
     let mut long = build_call_job(3, WIRE_OP_QUERY, 1, rig.now);
-    long.deadline = rig.now + Duration::from_secs(60);
+    long.deadline = Some(rig.now + Duration::from_secs(60));
     if let JobKind::Call(call) = &mut long.kind {
         call.timeout = Duration::from_secs(60);
     }
@@ -473,6 +471,261 @@ fn a_quic_connection_pings_at_its_keep_alive_time_while_a_long_call_is_out() {
     assert_eq!(next, Some(deadline + KEEP_ALIVE_INTERVAL));
     rig.exchange_quic();
     assert!(count_pings(&mut rig) > pings);
+}
+
+// Catches a QUIC read that hands on the first packet of a batch, which halves the speed of a bulk stream
+#[test]
+fn a_quic_read_hands_on_the_bytes_of_its_whole_batch() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    rig.race(vec![rig.create_job(1)], rig.build_quic_client());
+    rig.win_on_tcp();
+    rig.take_over_on_quic(2);
+    open_quic_stream(&mut rig, 3);
+    rig.quic.write_streams(&build_head(0).to_le_bytes());
+    rig.exchange_quic();
+    rig.turn();
+    assert_eq!(rig.calls.last().unwrap().1.body.len(), 0);
+    rig.quic.write_streams(&[b'q'; 256 * 1024]);
+    rig.exchange_quic();
+    for _ in 0..2 {
+        rig.commands
+            .send(Command::ReadStream {
+                ticket: 3,
+                max_len: 64 * 1024,
+            })
+            .unwrap();
+        rig.turn();
+        assert_eq!(rig.calls.last().unwrap().1.body.len(), 64 * 1024);
+    }
+    assert_eq!(rig.calls.len(), 3);
+}
+
+// Catches a stream open on TCP that the promotion to QUIC ends, while a new call goes out on QUIC
+#[test]
+fn a_stream_open_on_tcp_keeps_its_connection_past_the_promotion_to_quic_and_ends_there() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    rig.race(
+        vec![build_stream_job(1, 64, rig.now)],
+        rig.build_quic_client(),
+    );
+    rig.win_on_tcp();
+    rig.run_until(|rig| rig.tcp.held_len() == 1);
+    rig.tcp.answer_calls(build_head(0), b"", false);
+    rig.run_until(|rig| rig.calls.len() == 1);
+    rig.take_over_on_quic(2);
+    rig.turn();
+    assert_eq!(rig.find_sent_transport(1), Some(Transport::Tcp));
+    assert_eq!(rig.calls.len(), 1);
+    rig.tcp.answer_calls(build_head(0), b"tail", true);
+    rig.commands
+        .send(Command::ReadStream {
+            ticket: 1,
+            max_len: 64,
+        })
+        .unwrap();
+    rig.run_until(|rig| rig.calls.len() == 3);
+    let ends: Vec<_> = (rig.calls.iter())
+        .map(|(_, result)| (result.body.len(), result.flags & CQE_MORE))
+        .collect();
+    assert_eq!(ends, [(0, CQE_MORE), (4, CQE_MORE), (0, 0)]);
+    rig.run_until(|rig| rig.live_transports() == Some((Transport::Quic, None)));
+}
+
+// Catches a TCP side past its delegation that keeps its streams, and an expiry that waits on a later turn, such as the
+// ping of a quiet stream
+#[test]
+fn a_tcp_side_past_its_delegation_ends_its_streams_and_the_expiry_wakes_the_loop() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    rig.race(
+        vec![build_stream_job(1, 64, rig.now)],
+        rig.build_quic_client(),
+    );
+    rig.win_on_tcp();
+    rig.run_until(|rig| rig.tcp.held_len() == 1);
+    rig.tcp.answer_calls(build_head(0), b"", false);
+    rig.run_until(|rig| rig.calls.len() == 1);
+    let now_secs = SystemClock.unix_secs().unwrap();
+    let not_after = rig
+        .find_live_conn(Transport::Tcp)
+        .not_after
+        .replace(now_secs);
+    assert_eq!(rig.find_next_deadline(), Some(rig.now));
+    rig.find_live_conn(Transport::Tcp).not_after = not_after;
+    rig.take_over_on_quic(2);
+    rig.find_live_conn(Transport::Tcp).not_after = Some(0);
+    rig.turn();
+    let ended: Vec<_> = (rig.calls.iter())
+        .map(|(ticket, result)| (*ticket, result.code))
+        .collect();
+    assert_eq!(ended, [(1, 0), (1, TRANSPORT_ERR_RESET_OR_TRUNCATED)]);
+}
+
+// Catches a connection past its delegation that hands on the bytes of the turn of its expiry before it ends its streams
+#[test]
+fn a_quic_connection_past_its_delegation_ends_its_stream_before_the_bytes_of_that_turn() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    rig.race(vec![rig.create_job(1)], rig.build_quic_client());
+    rig.win_on_tcp();
+    rig.take_over_on_quic(2);
+    open_quic_stream(&mut rig, 3);
+    rig.quic.write_streams(&build_head(0).to_le_bytes());
+    rig.exchange_quic();
+    rig.turn();
+    rig.commands
+        .send(Command::ReadStream {
+            ticket: 3,
+            max_len: 64,
+        })
+        .unwrap();
+    rig.turn();
+    rig.quic.write_streams(b"abc");
+    rig.exchange_quic();
+    rig.find_live_conn(Transport::Quic).not_after = Some(0);
+    rig.turn();
+    let results: Vec<_> = (rig.calls.iter())
+        .filter(|(ticket, _)| *ticket == 3)
+        .map(|(_, result)| (result.code, result.body.len()))
+        .collect();
+    assert_eq!(results, [(0, 0), (TRANSPORT_ERR_RESET_OR_TRUNCATED, 0)]);
+}
+
+// Catches an end that arrives in the turn its connection closes and stays in the job, so the guest gets
+// `ResetOrTruncated` for a stream that ended
+#[test]
+fn a_stream_that_ends_as_its_quic_connection_closes_hands_on_its_last_chunk_and_its_end() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    rig.race(vec![rig.create_job(1)], rig.build_quic_client());
+    rig.win_on_tcp();
+    rig.take_over_on_quic(2);
+    open_quic_stream(&mut rig, 3);
+    rig.quic.write_streams(&build_head(0).to_le_bytes());
+    rig.exchange_quic();
+    rig.turn();
+    rig.commands
+        .send(Command::ReadStream {
+            ticket: 3,
+            max_len: 64,
+        })
+        .unwrap();
+    rig.turn();
+    let calls = rig.calls.len();
+    rig.quic.write_streams(b"tail");
+    rig.quic.finish_streams();
+    rig.exchange_quic();
+    let now = rig.now;
+    rig.quic.close_all(now);
+    rig.exchange_quic();
+    rig.turn();
+    let results: Vec<_> = (rig.calls[calls..].iter())
+        .filter(|(ticket, _)| *ticket == 3)
+        .map(|(_, result)| (result.body.len(), result.flags & CQE_MORE))
+        .collect();
+    assert_eq!(results, [(4, CQE_MORE), (0, 0)]);
+}
+
+// Catches a head that arrives in the turn its connection expires and reaches the guest as an open stream, and a read
+// that reads fresh bytes from a connection past its delegation
+#[test]
+fn a_quic_connection_past_its_delegation_hands_on_no_head_and_no_read_of_that_turn() {
+    for has_head in [false, true] {
+        let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+        rig.race(vec![rig.create_job(1)], rig.build_quic_client());
+        rig.win_on_tcp();
+        rig.take_over_on_quic(2);
+        open_quic_stream(&mut rig, 3);
+        rig.quic.write_streams(&build_head(0).to_le_bytes());
+        rig.exchange_quic();
+        if has_head {
+            rig.turn();
+            rig.quic.write_streams(b"fresh");
+            rig.exchange_quic();
+            rig.commands
+                .send(Command::ReadStream {
+                    ticket: 3,
+                    max_len: 64,
+                })
+                .unwrap();
+        }
+        rig.find_live_conn(Transport::Quic).not_after = Some(0);
+        rig.turn();
+        let results: Vec<_> = (rig.calls.iter())
+            .filter(|(ticket, _)| *ticket == 3)
+            .map(|(_, result)| (result.code, result.body.len()))
+            .collect();
+        let expected = if has_head {
+            vec![(0, 0), (TRANSPORT_ERR_RESET_OR_TRUNCATED, 0)]
+        } else {
+            vec![(TRANSPORT_ERR_RESET_OR_TRUNCATED, 0)]
+        };
+        assert_eq!(results, expected, "{has_head}");
+    }
+}
+
+// Catches a TCP connection that carries 112 streams and fails a stream that may go only on QUIC while a QUIC handshake
+// runs
+#[test]
+fn a_stream_for_quic_only_waits_for_the_quic_side_of_a_crowded_tcp_connection() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    rig.race(vec![rig.create_job(1)], rig.build_quic_client());
+    rig.win_on_tcp();
+    let now = rig.now;
+    let streams = (10..122).map(|ticket| build_stream_job(ticket, 64, now));
+    rig.find_origin().jobs.extend(streams);
+    rig.run_until(|rig| rig.tcp.held_len() == 113);
+    let mut quic_only = build_stream_job(200, 64, now);
+    if let JobKind::Stream(request) = &mut quic_only.kind {
+        request.flags = SQE_QUIC_ONLY;
+    }
+    rig.net_loop.transports = Transports::BOTH;
+    rig.find_origin().jobs.push(quic_only);
+    rig.turn();
+    assert!(rig.calls.iter().all(|(ticket, _)| *ticket != 200));
+    rig.take_over_on_quic(2);
+    assert_eq!(rig.find_sent_transport(200), Some(Transport::Quic));
+}
+
+// Catches a read of 0 bytes that hands on a chunk of a QUIC stream, and a QUIC keep-alive that stays on after the stream
+// that needed it closes
+#[test]
+fn a_quic_read_of_0_bytes_hands_on_nothing_and_a_closed_stream_stops_the_pings() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    rig.race(vec![rig.create_job(1)], rig.build_quic_client());
+    rig.win_on_tcp();
+    rig.take_over_on_quic(2);
+    open_quic_stream(&mut rig, 3);
+    let head = build_head(0).to_le_bytes();
+    rig.quic
+        .write_streams(&[&head[..], &[b'q'; 128 * 1024]].concat());
+    rig.exchange_quic();
+    rig.turn();
+    assert_eq!(rig.calls.len(), 1);
+    assert!(
+        rig.find_live_conn(Transport::Quic)
+            .find_ping_deadline()
+            .is_some()
+    );
+    rig.commands
+        .send(Command::ReadStream {
+            ticket: 3,
+            max_len: 0,
+        })
+        .unwrap();
+    rig.turn();
+    assert_eq!(rig.calls.len(), 1);
+    rig.commands.send(Command::Cancel { ticket: 3 }).unwrap();
+    rig.turn();
+    assert_eq!(
+        rig.find_live_conn(Transport::Quic).find_ping_deadline(),
+        None
+    );
+}
+
+fn open_quic_stream(rig: &mut Rig, ticket: u64) {
+    let job = build_stream_job(ticket, 64 * 1024, rig.now);
+    rig.find_origin().jobs.push(job);
+    rig.turn();
+    assert_eq!(rig.find_sent_transport(ticket), Some(Transport::Quic));
+    rig.exchange_quic();
 }
 
 struct Rig {
@@ -661,11 +914,12 @@ impl DerefMut for Rig {
 /// turn the row picks.
 #[rustfmt::skip]
 struct QuicPeer {
-    client  : Endpoint,
-    server  : Endpoint,
-    conns   : Vec<(ConnectionHandle, Connection)>,
-    stopped : HashSet<StreamId>,
-    opened  : usize,
+    client   : Endpoint,
+    server   : Endpoint,
+    conns    : Vec<(ConnectionHandle, Connection)>,
+    stopped  : HashSet<StreamId>,
+    opened   : usize,
+    accepted : Vec<StreamId>,
 }
 
 impl QuicPeer {
@@ -677,6 +931,7 @@ impl QuicPeer {
             conns: Vec::new(),
             stopped: HashSet::new(),
             opened: 0,
+            accepted: Vec::new(),
         }
     }
 
@@ -695,6 +950,7 @@ impl QuicPeer {
             conns,
             stopped,
             opened,
+            accepted,
         } = self;
         let mut buffer = Vec::new();
         loop {
@@ -742,8 +998,9 @@ impl QuicPeer {
                 while let Some(event) = server.poll() {
                     match event {
                         Event::Stream(StreamEvent::Opened { dir: Dir::Bi }) => {
-                            while server.streams().accept(Dir::Bi).is_some() {
+                            while let Some(id) = server.streams().accept(Dir::Bi) {
                                 *opened += 1;
+                                accepted.push(id);
                             }
                         }
                         Event::Stream(StreamEvent::Stopped { id, .. }) => {
@@ -775,6 +1032,23 @@ impl QuicPeer {
             }
             if !has_moved {
                 return;
+            }
+        }
+    }
+
+    /// Writes `bytes` on every stream the peer accepted, as far as the window of the client lets it.
+    fn write_streams(&mut self, bytes: &[u8]) {
+        for (_, server) in &mut self.conns {
+            for &id in &self.accepted {
+                let _ = server.send_stream(id).write(bytes);
+            }
+        }
+    }
+
+    fn finish_streams(&mut self) {
+        for (_, server) in &mut self.conns {
+            for &id in &self.accepted {
+                let _ = server.send_stream(id).finish();
             }
         }
     }

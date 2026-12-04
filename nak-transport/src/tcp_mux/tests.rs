@@ -1090,6 +1090,42 @@ fn the_keep_alive_and_the_idle_timers_follow_activity() {
     );
 }
 
+// Catches a stream stalled on its credit for `IDLE_TIMEOUT` that fails the whole connection, or that stays open past it
+#[test]
+fn a_stream_stalled_for_the_idle_timeout_is_reset_busy_and_the_other_streams_go_on() {
+    let start = Instant::now();
+    let (mut client, mut server) = open_pair(start);
+    let stalled = client.open_stream(REQUEST.to_vec(), 0, true).unwrap();
+    send_all(&mut client, &mut server, start);
+    server.send_headers(stalled, RESPONSE.to_vec());
+    server.send_data(stalled, vec![6; 1000].into(), true);
+    send_all(&mut server, &mut client, start);
+    assert_eq!(server.poll_timeout(), Some(start + IDLE_TIMEOUT));
+
+    let later = start + IDLE_TIMEOUT / 2;
+    let next = client
+        .open_stream(REQUEST.to_vec(), MUX_FILE_INITIAL_CREDIT, true)
+        .unwrap();
+    send_all(&mut client, &mut server, later);
+    let before = start + IDLE_TIMEOUT - Duration::from_millis(1);
+    assert_eq!(server.handle_timeout(before), Ok(false));
+    assert!(server.streams.contains_key(&stalled));
+
+    assert_eq!(server.handle_timeout(start + IDLE_TIMEOUT), Ok(true));
+    assert_eq!(server.reset_sends(), [stalled]);
+    assert!(!server.streams.contains_key(&stalled));
+    server.send_headers(next, RESPONSE.to_vec());
+    server.send_data(next, vec![7; 1000].into(), true);
+    let events = send_all(&mut server, &mut client, start + IDLE_TIMEOUT);
+    assert!(events.contains(&MuxEvent::Reset {
+        stream_id: stalled,
+        code: ERR_BUSY
+    }));
+    assert_eq!(count_body(&events, next), 1000);
+    assert!(events.contains(&MuxEvent::Fin { stream_id: next }));
+    assert_eq!(server.active_streams(), 0);
+}
+
 struct WaitingOpening {
     client: TcpMux,
     server: TcpMux,

@@ -10,13 +10,14 @@ use std::vec::Vec;
 
 use nak_abi::frame::{FRAME_OUTPUT_HOLD, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, MAX_HOLD_US};
 use nak_abi::queue::{
-    CQE_DEGRADED, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK,
+    CQE_DEGRADED, CQE_MORE, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK,
     CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, Cqe, OP_ACTION, OP_CANCEL, OP_NAVIGATE_ROUTE, OP_QUERY,
-    SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY,
+    OP_STREAM_OPEN, OP_STREAM_READ, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY,
 };
 use nak_abi::wire::{
     CONTENT_JSON, CONTENT_UTF8, MAX_ROUTE_LEN, MAX_SQE_META_LEN, MAX_SQE_RECV_LEN,
-    MAX_SQE_SEND_BYTES_PER_FRAME, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_TOO_MANY_OPS,
+    MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_LEN, TRANSPORT_ERR_NOT_FOUND,
+    TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TOO_MANY_OPS,
 };
 use nak_ui::ButtonState;
 
@@ -36,6 +37,7 @@ const BORROWED_AT: u32 = 0x60_0000;
 const RESERVED_VIEW_SQES: u32 = 2;
 const FILLER_USER_DATA: u64 = u64::MAX;
 const DEFAULT_BYTES: u32 = 32 * 1024;
+const STREAM_BYTES: u32 = 64 * 1024;
 const SEND_AT_US: u64 = 1_000_000;
 const BUSY_AT_US: u64 = SEND_AT_US + 150_000;
 const ANSWER_AT_US: u64 = 1_200_000;
@@ -969,6 +971,876 @@ fn a_second_send_keeps_the_window_of_the_first_and_a_change_opens_a_new_one() {
     assert!(sent.asks_hold);
 }
 
+// Catches an open sent again for the request it holds, a change that leaves the old stream open or opens over a second
+// block, a close and an open sent together with one place left, request flags or body type leaking onto the open, and an
+// ended stream that opens again before `reconnect`
+#[test]
+fn an_open_of_the_same_request_writes_one_open_and_a_change_closes_and_opens() {
+    let _guest = start_guest();
+    let mut stream = Stream::new();
+    let a = run(0, &[], |ui| stream.open(ui, "/a")).sqes;
+    assert_eq!(a.len(), 1);
+    let fields = (a[0].op, a[0].flags, a[0].recv_len, a[0].timeout_ms);
+    assert_eq!(fields, (OP_STREAM_OPEN, 0, STREAM_BYTES, 0));
+    assert!(run(1, &[], |ui| stream.open(ui, "/a")).sqes.is_empty());
+    let b = run(2, &[], |ui| stream.open(ui, "/b")).sqes;
+    assert_eq!(b[0], cancel_of(&a[0]));
+    assert_eq!((b[1].op, b[1].recv_ptr), (OP_STREAM_OPEN, a[0].recv_ptr));
+    let opened = run(3, &[stream_bytes(&b[1], 7, b"")], |ui| {
+        stream.open(ui, "/b")
+    });
+    assert!(opened.sqes.is_empty());
+    let request = req("/c")
+        .quic_only()
+        .no_0rtt()
+        .content_type(CONTENT_JSON)
+        .timeout_ms(500);
+    let c = run(4, &[], |ui| stream.open(ui, request)).sqes;
+    assert_eq!(c[0], close_of(7));
+    let fields = (
+        c[1].flags,
+        c[1].content_type,
+        c[1].timeout_ms,
+        c[1].recv_ptr,
+    );
+    assert_eq!(fields, (SQE_QUIC_ONLY, 0, 500, a[0].recv_ptr));
+    let waiting = run(5, &[stream_bytes(&c[1], 8, b"")], |ui| {
+        fill_sqe_list(1);
+        stream.open(ui, "/d");
+    });
+    assert_eq!(find_own(&waiting.sqes), [close_of(8)]);
+    assert!(waiting.asks_redraw);
+    let d = run(6, &[], |ui| stream.open(ui, "/d")).sqes;
+    assert_eq!((d.len(), d[0].op), (1, OP_STREAM_OPEN));
+    run(7, &[stream_end(&d[0])], |ui| stream.open(ui, "/d"));
+    assert!(run(8, &[], |ui| stream.open(ui, "/d")).sqes.is_empty());
+    stream.reconnect();
+    let again = run(9, &[], |ui| stream.open(ui, "/d")).sqes;
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].op, OP_STREAM_OPEN);
+}
+
+// Catches a read written while a chunk waits for the app, a second read while one is out, a chunk given twice, and a read
+// whose fields Pass 0 refuses or whose range passes the chunk cap
+#[test]
+fn next_chunk_writes_one_read_at_a_time_and_pauses_while_a_chunk_waits() {
+    let _guest = start_guest();
+    let mut stream = Stream::new();
+    let open = run(0, &[], |ui| stream.open(ui, "/s")).sqes[0];
+    let read = run(1, &[stream_bytes(&open, 5, b"ab")], |ui| {
+        stream.open(ui, "/s");
+        assert_eq!(read_text(stream.next_chunk(ui)), Some("ab"));
+        assert!(stream.next_chunk(ui).is_none());
+    })
+    .sqes;
+    assert_eq!(read.len(), 1);
+    let fields = (
+        read[0].op,
+        read[0].handle,
+        read[0].recv_ptr,
+        read[0].recv_len,
+    );
+    assert_eq!(fields, (OP_STREAM_READ, 5, open.recv_ptr, STREAM_BYTES));
+    let idle = run(2, &[], |ui| assert!(stream.next_chunk(ui).is_none()));
+    assert!(idle.sqes.is_empty());
+    let paused = run(3, &[stream_bytes(&read[0], 5, b"cd")], |ui| {
+        stream.open(ui, "/s")
+    });
+    assert!(paused.sqes.is_empty());
+    let next = run(4, &[], |ui| {
+        assert_eq!(read_text(stream.next_chunk(ui)), Some("cd"));
+    })
+    .sqes;
+    assert_eq!(next.len(), 1);
+    run(5, &[stream_end(&next[0])], |ui| {
+        assert!(stream.next_chunk(ui).is_none())
+    });
+    assert!(stream.error().is_none());
+    let mut wide = Stream::new();
+    wide.reserve(MIB);
+    let open = run(6, &[], |ui| wide.open(ui, "/wide")).sqes[0];
+    assert_eq!(open.recv_len, MAX_STREAM_CHUNK_LEN);
+    let read = run(7, &[stream_bytes(&open, 6, b"w")], |ui| {
+        assert_eq!(read_text(wide.next_chunk(ui)), Some("w"));
+    })
+    .sqes[0];
+    assert_eq!(read.recv_len, MAX_STREAM_CHUNK_LEN);
+}
+
+// Catches a message lost at a chunk border, a message read past its length, a read written over bytes the block holds, a
+// leftover that stays in place after its read lands, and a text check that trusts the UTF-8 mark of the chunk
+#[test]
+fn next_msg_joins_messages_split_over_chunks_and_packed_in_one_chunk() {
+    let _guest = start_guest();
+    let mut stream = Stream::new();
+    let open = run(0, &[], |ui| stream.open(ui, "/m")).sqes[0];
+    let long = vec![b'x'; 200];
+    let packed = [
+        &frame_msgs(&[b"abc", &long])[..],
+        &frame_msgs(&[b"fghi"])[..6],
+    ]
+    .concat();
+    let mut msgs = Vec::new();
+    let read = run(1, &[stream_bytes(&open, 3, &packed)], |ui| {
+        msgs = read_msgs(&mut stream, ui);
+    })
+    .sqes[0];
+    let long_text = String::from_utf8(long).unwrap();
+    assert_eq!(msgs, [Ok(Some(String::from("abc"))), Ok(Some(long_text))]);
+    let held = packed.len() as u32;
+    let range = (read.recv_ptr, read.recv_len);
+    assert_eq!(range, (open.recv_ptr + held, STREAM_BYTES - held));
+    let rest = [&b"hi"[..], &frame_msgs(&[&[0xFF]])].concat();
+    let next = run(2, &[stream_bytes(&read, 3, &rest)], |ui| {
+        msgs = read_msgs(&mut stream, ui);
+    })
+    .sqes[0];
+    assert_eq!(msgs, [Ok(Some(String::from("fghi"))), Ok(None)]);
+    assert_eq!(next.recv_ptr, open.recv_ptr + 13);
+}
+
+// Catches a full block whose leftover stays in place, a move in the frame whose messages still point into the block, a
+// full block that does not ask the frame of its move, and a moved leftover that keeps the UTF-8 mark of its chunk
+#[test]
+fn a_full_block_moves_the_rest_of_its_message_to_the_start_in_the_next_frame() {
+    let _guest = start_guest();
+    let [mut stream, mut chunked] = [(); 2].map(|()| Stream::new());
+    stream.reserve(1024);
+    chunked.reserve(1024);
+    let opens = run(0, &[], |ui| {
+        stream.open(ui, "/m");
+        chunked.open(ui, "/c");
+    })
+    .sqes;
+    assert_eq!(opens[0].recv_len, 1024);
+    let first = vec![b'a'; 880];
+    let second = vec![b'b'; 257];
+    let mut bytes = frame_msgs(&[&first, &second]);
+    bytes.truncate(1024);
+    let heads = [
+        stream_bytes(&opens[0], 2, &bytes),
+        stream_bytes(&opens[1], 3, &bytes),
+    ];
+    assert_ne!(heads[1].flags & CQE_UTF8, 0);
+    let full = run(1, &heads, |ui| {
+        let taken = find_raw(stream.next_msg(ui).unwrap().unwrap().bytes());
+        assert!(stream.next_msg(ui).is_none());
+        assert_eq!(read_raw(taken), first.as_slice());
+        assert!(chunked.next_msg(ui).is_some_and(|msg| msg.is_ok()));
+        assert!(chunked.next_msg(ui).is_none());
+    });
+    assert!(full.sqes.is_empty());
+    assert!(full.asks_redraw);
+    let moved = run(2, &[], |ui| {
+        assert!(stream.next_msg(ui).is_none());
+        let rest = chunked.next_chunk(ui).unwrap();
+        assert_eq!(rest.bytes(), &bytes[884..]);
+        assert!(rest.text().is_none());
+    })
+    .sqes;
+    assert_eq!(
+        (moved[0].recv_ptr, moved[0].recv_len),
+        (opens[0].recv_ptr + 140, 884)
+    );
+    run(3, &[stream_bytes(&moved[0], 2, &second[136..])], |ui| {
+        let msg = stream.next_msg(ui).unwrap().unwrap();
+        assert_eq!(msg.bytes(), second.as_slice());
+    });
+}
+
+// Catches a length past the block that waits for bytes it cannot hold or wraps past `u32::MAX` into a short message, an
+// oversized stream left open, and the longest length the block holds refused
+#[test]
+fn a_message_longer_than_the_block_ends_the_stream_with_oversized_and_a_cancel() {
+    let _guest = start_guest();
+    let [mut fits, mut wraps] = [(); 2].map(|()| Stream::new());
+    let opens = run(0, &[], |ui| {
+        fits.open(ui, "/f");
+        wraps.open(ui, "/w");
+    })
+    .sqes;
+    let longest = (STREAM_BYTES - 4).to_le_bytes();
+    let wrapping = [&(u32::MAX - 2).to_le_bytes()[..], b"x"].concat();
+    let heads = [
+        stream_bytes(&opens[0], 1, &longest),
+        stream_bytes(&opens[1], 2, &wrapping),
+    ];
+    let frame = run(1, &heads, |ui| {
+        assert!(fits.next_msg(ui).is_none());
+        let oversized = Some(Some(NetError::Transport(TransportError::Oversized)));
+        assert_eq!(wraps.next_msg(ui).map(|msg| msg.err()), oversized);
+        assert!(wraps.next_msg(ui).is_none());
+    });
+    let ops: Vec<(u16, u32)> = frame.sqes.iter().map(|sqe| (sqe.op, sqe.handle)).collect();
+    assert_eq!(ops, [(OP_STREAM_READ, 1), (OP_CANCEL, 2)]);
+}
+
+// Catches an error that `next_msg` gives again, a stream that ends inside a message read as a clean end by `next_msg` or
+// by `error`, and a failed open that `next_msg` and `error` do not report
+#[test]
+fn an_error_comes_out_of_next_msg_once() {
+    let _guest = start_guest();
+    let [mut reset, mut cut, mut missing] = [(); 3].map(|()| Stream::new());
+    let opens = run(0, &[], |ui| {
+        reset.open(ui, "/r");
+        cut.open(ui, "/c");
+        missing.open(ui, "/m");
+    })
+    .sqes;
+    let heads = [
+        stream_bytes(&opens[0], 1, b""),
+        stream_bytes(&opens[1], 2, &frame_msgs(&[b"abcde"])[..6]),
+        complete(
+            &opens[2],
+            CQE_OUTCOME_TRANSPORT_ERROR,
+            TRANSPORT_ERR_NOT_FOUND,
+        ),
+    ];
+    let reads = run(1, &heads, |ui| {
+        assert!(reset.next_msg(ui).is_none());
+        assert!(cut.next_msg(ui).is_none());
+    })
+    .sqes;
+    let ends = [
+        complete(
+            &reads[0],
+            CQE_OUTCOME_TRANSPORT_ERROR,
+            TRANSPORT_ERR_RESET_OR_TRUNCATED,
+        ),
+        stream_end(&reads[1]),
+    ];
+    let read_errors = |stream: &mut Stream, ui: &mut Ui| {
+        [(); 2].map(|()| stream.next_msg(ui).map(|msg| msg.err()))
+    };
+    run(2, &ends, |ui| {
+        let truncated = Some(Some(NetError::Transport(TransportError::ResetOrTruncated)));
+        let not_found = Some(Some(NetError::Transport(TransportError::NotFound)));
+        assert_eq!(read_errors(&mut reset, ui), [truncated, None]);
+        assert_eq!(read_errors(&mut cut, ui), [truncated, None]);
+        assert_eq!(read_errors(&mut missing, ui), [not_found, None]);
+    });
+    assert_eq!(
+        missing.error(),
+        Some(NetError::Transport(TransportError::NotFound))
+    );
+    assert_eq!(
+        cut.error(),
+        Some(NetError::Transport(TransportError::ResetOrTruncated))
+    );
+}
+
+// Catches a waiting cancel that the head of its stream clears, which leaves the stream open on the Host, a close sent by the
+// `user_data` of an open that already answered, and send bytes or ops in flight still counted after the close
+#[test]
+fn a_cancel_that_waits_for_room_closes_the_stream_its_open_started() {
+    let _guest = start_guest();
+    let mut closed = Stream::new();
+    let mut dropped = Stream::new();
+    let opens = run(0, &[], |ui| {
+        closed.open(ui, "/c");
+        dropped.open(ui, "/d");
+    })
+    .sqes;
+    let full = run(1, &[], |_| {
+        fill_sqe_list(0);
+        closed.close();
+        drop(core::mem::take(&mut dropped));
+    });
+    assert!(find_own(&full.sqes).is_empty());
+    assert!(full.asks_redraw);
+    let heads = [
+        stream_bytes(&opens[0], 3, b"x"),
+        stream_bytes(&opens[1], 4, b""),
+    ];
+    let next = run(2, &heads, |ui| assert!(closed.next_chunk(ui).is_none()));
+    assert_eq!(next.sqes, [close_of(3), close_of(4)]);
+    assert_eq!((slots::read_held_send(), slots::read_in_flight()), (0, 0));
+}
+
+// Catches the send bytes of an open freed at its head or at a read, and an op kept in flight after its head or read landed
+#[test]
+fn the_send_bytes_of_an_open_stay_held_until_its_stream_ends() {
+    let _guest = start_guest();
+    let mut stream = Stream::new();
+    let counts = || (slots::read_held_send(), slots::read_in_flight());
+    let open = run(0, &[], |ui| stream.open(ui, "/abc")).sqes[0];
+    assert_eq!(counts(), (4, 1));
+    let read = run(1, &[stream_bytes(&open, 1, b"")], |ui| {
+        assert!(stream.next_chunk(ui).is_none())
+    })
+    .sqes[0];
+    assert_eq!(counts(), (4, 1));
+    run(2, &[stream_bytes(&read, 1, b"a")], |_| {});
+    assert_eq!(counts(), (4, 0));
+    let last = run(3, &[], |ui| assert!(stream.next_chunk(ui).is_some())).sqes[0];
+    run(4, &[stream_end(&last)], |_| {});
+    assert_eq!(counts(), (0, 0));
+}
+
+// Catches a read that waits for the next frame and asks only a redraw, which a hidden View does not run, so its stream
+// stops reading until the server resets it
+#[test]
+fn a_read_that_waits_for_the_next_frame_asks_a_wake_for_a_hidden_view() {
+    let _guest = start_guest();
+    let [mut full, mut crowded] = [(); 2].map(|()| Stream::new());
+    full.reserve(1024);
+    let opens = run(0, &[], |ui| {
+        full.open(ui, "/f");
+        crowded.open(ui, "/c");
+    })
+    .sqes;
+    let mut bytes = frame_msgs(&[&[b'a'; 1000], &[b'b'; 100]]);
+    bytes.truncate(1024);
+    let heads = [
+        stream_bytes(&opens[0], 1, &bytes),
+        stream_bytes(&opens[1], 2, b"x"),
+    ];
+    let moving = run(10, &heads, |ui| {
+        assert!(full.next_msg(ui).is_some_and(|msg| msg.is_ok()));
+        assert!(full.next_msg(ui).is_none());
+    });
+    assert_eq!((moving.asks_redraw, moving.wake_at_us), (true, 11));
+    let waiting = run(20, &[], |ui| {
+        fill_sqe_list(0);
+        assert_eq!(read_text(crowded.next_chunk(ui)), Some("x"));
+    });
+    assert!(find_own(&waiting.sqes).is_empty());
+    assert_eq!((waiting.asks_redraw, waiting.wake_at_us), (true, 21));
+}
+
+// Catches an app that takes one message a frame and stalls with messages left in the block or with its last message taken
+// and the next read unwritten, a drain in a loop that asks for frames it does not need, and a request for frames that
+// goes on after the app stops calling `next_msg`
+#[test]
+fn next_msg_taken_once_a_frame_asks_frames_until_it_gives_none() {
+    let _guest = start_guest();
+    let mut stream = Stream::new();
+    let take_one = |stream: &mut Stream, now: u64, cqes: &[Cqe]| {
+        let mut text = None;
+        let frame = run(now, cqes, |ui| {
+            let msg = stream.next_msg(ui);
+            text = msg.map(|msg| String::from(msg.unwrap().text().unwrap()));
+        });
+        (text, frame)
+    };
+    let open = run(0, &[], |ui| stream.open(ui, "/m")).sqes[0];
+    let packed = stream_bytes(&open, 3, &frame_msgs(&[b"a", b"b"]));
+    let (a, first) = take_one(&mut stream, 1, &[packed]);
+    assert_eq!(a.as_deref(), Some("a"));
+    assert_eq!((first.asks_redraw, first.wake_at_us), (true, 2));
+    assert!(first.sqes.is_empty());
+    let (b, second) = take_one(&mut stream, 2, &[]);
+    assert_eq!(b.as_deref(), Some("b"));
+    assert!(second.asks_redraw);
+    let (none, third) = take_one(&mut stream, 3, &[]);
+    assert!(none.is_none());
+    assert!(!third.asks_redraw);
+    assert_eq!(third.sqes[0].op, OP_STREAM_READ);
+    let pair = stream_bytes(&third.sqes[0], 3, &frame_msgs(&[b"c", b"d"]));
+    let drained = run(4, &[pair], |ui| {
+        assert_eq!(read_msgs(&mut stream, ui).len(), 2);
+    });
+    assert_eq!((drained.asks_redraw, drained.wake_at_us), (false, 0));
+    let single = stream_bytes(&drained.sqes[0], 3, &frame_msgs(&[b"e"]));
+    let (e, last) = take_one(&mut stream, 5, &[single]);
+    assert_eq!(e.as_deref(), Some("e"));
+    assert!(last.asks_redraw);
+    assert!(!run(6, &[], |_| {}).asks_redraw);
+    let (none, next) = take_one(&mut stream, 7, &[]);
+    assert!(none.is_none());
+    assert_eq!(next.sqes[0].op, OP_STREAM_READ);
+}
+
+// Catches a `next_chunk` after `next_msg` that gives the bytes already taken or leaves the read position that wraps the move
+// of the next chunk into a copy past the block, and a UTF-8 mark trusted for bytes that do not start at its chunk
+#[test]
+fn next_chunk_after_next_msg_gives_only_the_bytes_left() {
+    let _guest = start_guest();
+    let mut stream = Stream::new();
+    let open = run(0, &[], |ui| stream.open(ui, "/m")).sqes[0];
+    let split = [&frame_msgs(&[&[b'a', 0xC3]])[..], &[0xA9, 0, 0, 0]].concat();
+    let read = run(1, &[stream_bytes(&open, 4, &split)], |ui| {
+        assert!(stream.next_msg(ui).is_some_and(|msg| msg.is_ok()));
+        assert!(stream.next_msg(ui).is_none());
+    })
+    .sqes[0];
+    let joined = run(2, &[stream_bytes(&read, 4, b"zz")], |ui| {
+        let chunk = stream.next_chunk(ui).unwrap();
+        assert_eq!(chunk.bytes(), [0xA9, 0, 0, 0, b'z', b'z']);
+        assert!(chunk.text().is_none());
+    })
+    .sqes[0];
+    let taken = [&frame_msgs(&[&[b'q', 0xC3]])[..], &[0xA9, b'r']].concat();
+    let rest = run(3, &[stream_bytes(&joined, 4, &taken)], |ui| {
+        assert!(stream.next_msg(ui).is_some_and(|msg| msg.is_ok()));
+        let chunk = stream.next_chunk(ui).unwrap();
+        assert_eq!(chunk.bytes(), [0xA9, b'r']);
+        assert!(chunk.text().is_none());
+    })
+    .sqes[0];
+    run(4, &[stream_bytes(&rest, 4, b"ok")], |ui| {
+        assert_eq!(read_text(stream.next_chunk(ui)), Some("ok"));
+    });
+}
+
+// Catches a `reserve` that a reconnect or a change of an open stream leaves on the old block, and a move that fails for
+// memory and leaves the old stream open on the Host
+#[test]
+fn a_reserve_moves_the_block_of_an_open_stream_at_reconnect_or_a_change() {
+    let _guest = start_guest();
+    let mut stream = Stream::new();
+    let open = run(0, &[], |ui| stream.open(ui, "/s")).sqes[0];
+    run(1, &[stream_bytes(&open, 4, b"")], |ui| {
+        stream.open(ui, "/s")
+    });
+    stream.reserve(1024);
+    stream.reconnect();
+    let small = run(2, &[], |ui| stream.open(ui, "/s")).sqes;
+    assert_eq!(small[0], close_of(4));
+    assert_eq!((small[1].op, small[1].recv_len), (OP_STREAM_OPEN, 1024));
+    assert_ne!(small[1].recv_ptr, open.recv_ptr);
+    run(3, &[stream_bytes(&small[1], 5, b"")], |ui| {
+        stream.open(ui, "/s")
+    });
+    stream.reserve(128 * 1024);
+    let large = run(4, &[], |ui| stream.open(ui, "/t")).sqes;
+    assert_eq!(large[0], close_of(5));
+    assert_eq!(
+        (large[1].op, large[1].recv_len),
+        (OP_STREAM_OPEN, 128 * 1024)
+    );
+    run(5, &[stream_bytes(&large[1], 6, b"")], |ui| {
+        stream.open(ui, "/t")
+    });
+    stream.reserve(MAX_SQE_RECV_LEN);
+    stream.reconnect();
+    let failed = run(6, &[], |ui| stream.open(ui, "/t")).sqes;
+    assert_eq!(failed, [close_of(6)]);
+    assert_eq!(
+        stream.error(),
+        Some(NetError::Transport(TransportError::OutOfMemory))
+    );
+}
+
+// Catches a Stream that finds every slot taken and stays stuck after `close`, the error of the missing slot given twice by
+// `next_msg`, and a degraded mark that a Stream without a slot reports or that a read of the stream drops
+#[test]
+fn a_stream_without_a_slot_gives_out_of_memory_until_close() {
+    let _guest = start_guest();
+    let too_long = String::from("/") + &"a".repeat(MAX_ROUTE_LEN);
+    let mut taken: Vec<Stream> = (0..slots::SLOT_COUNT).map(|_| Stream::new()).collect();
+    let mut late = Stream::new();
+    let out_of_memory = NetError::Transport(TransportError::OutOfMemory);
+    let full = run(0, &[], |ui| {
+        for stream in &mut taken {
+            stream.open(ui, too_long.as_str());
+        }
+        late.open(ui, "/late");
+        let errors = [(); 2].map(|()| late.next_msg(ui).map(|msg| msg.err()));
+        assert_eq!(errors, [Some(Some(out_of_memory)), None]);
+    });
+    assert!(full.sqes.is_empty());
+    assert_eq!(late.error(), Some(out_of_memory));
+    assert!(late.is_ended());
+    assert!(!late.is_connecting() && !late.is_degraded());
+    drop(taken.pop());
+    late.close();
+    let opened = run(1, &[], |ui| late.open(ui, "/late")).sqes;
+    assert_eq!(opened.len(), 1);
+    assert!(late.error().is_none());
+    let head = Cqe {
+        flags: CQE_MORE | CQE_DEGRADED,
+        ..stream_bytes(&opened[0], 9, b"")
+    };
+    let read = run(2, &[head], |ui| assert!(late.next_chunk(ui).is_none())).sqes[0];
+    assert!(late.is_degraded());
+    run(3, &[stream_bytes(&read, 9, b"x")], |_| {});
+    assert!(late.is_degraded());
+}
+
+// Catches a stream that reads as connecting past its head or as ended while it runs, a clean end that reads as a failure,
+// the error body of an open lost or given as a chunk or a message, and an error body that a reconnect keeps in place of
+// the chunks of the next stream
+#[test]
+fn a_stream_connects_runs_and_ends_and_keeps_the_error_body_of_its_open() {
+    let _guest = start_guest();
+    let [mut clean, mut refused] = [(); 2].map(|()| Stream::new());
+    let states = |stream: &Stream| (stream.is_connecting(), stream.is_ended(), stream.error());
+    assert_eq!(states(&clean), (false, false, None));
+    let opens = run(0, &[], |ui| {
+        clean.open(ui, "/c");
+        refused.open(ui, "/r");
+    })
+    .sqes;
+    assert_eq!(states(&clean), (true, false, None));
+    let body = frame_msgs(&[b"denied"]);
+    let heads = [
+        stream_bytes(&opens[0], 1, b""),
+        app_error(&opens[1], &body, 403),
+    ];
+    let reads = run(1, &heads, |ui| {
+        assert!(clean.next_chunk(ui).is_none());
+        assert!(refused.next_chunk(ui).is_none());
+        let errors = [(); 2].map(|()| refused.next_msg(ui).map(|msg| msg.err()));
+        assert_eq!(errors, [Some(Some(NetError::App(403))), None]);
+    })
+    .sqes;
+    assert_eq!(reads.len(), 1);
+    assert_eq!(states(&clean), (false, false, None));
+    assert_eq!(states(&refused), (false, true, Some(NetError::App(403))));
+    let error_body = refused.error_body().unwrap();
+    assert_eq!(error_body.bytes(), body.as_slice());
+    assert_eq!(error_body.code(), 403);
+    run(2, &[stream_end(&reads[0])], |_| {});
+    assert_eq!(states(&clean), (false, true, None));
+    assert!(clean.error_body().is_none());
+    refused.reconnect();
+    let reopened = run(3, &[], |ui| refused.open(ui, "/r")).sqes;
+    assert_eq!((reopened.len(), reopened[0].op), (1, OP_STREAM_OPEN));
+    run(4, &[stream_bytes(&reopened[0], 2, b"ok")], |ui| {
+        assert_eq!(read_text(refused.next_chunk(ui)), Some("ok"));
+    });
+    assert!(refused.error_body().is_none());
+    assert_eq!(states(&refused), (false, false, None));
+}
+
+// Catches an empty head given as an empty chunk or left without its first read, and a head that ends the stream with its
+// bytes that loses them, cuts its message or writes a read after the end
+#[test]
+fn the_head_of_an_open_gives_its_bytes_once_and_may_end_the_stream() {
+    let _guest = start_guest();
+    let [mut empty, mut whole, mut msgs] = [(); 3].map(|()| Stream::new());
+    let opens = run(0, &[], |ui| {
+        empty.open(ui, "/e");
+        whole.open(ui, "/w");
+        msgs.open(ui, "/m");
+    })
+    .sqes;
+    let ended = |sqe: &Sqe, body: &[u8]| Cqe {
+        flags: CQE_UTF8,
+        ..stream_bytes(sqe, 0, body)
+    };
+    let heads = [
+        stream_bytes(&opens[0], 1, b""),
+        ended(&opens[1], b"all"),
+        ended(&opens[2], &frame_msgs(&[b"m"])),
+    ];
+    let frame = run(1, &heads, |ui| {
+        assert!(empty.next_chunk(ui).is_none());
+        assert_eq!(read_text(whole.next_chunk(ui)), Some("all"));
+        assert!(whole.next_chunk(ui).is_none());
+        assert_eq!(read_msgs(&mut msgs, ui), [Ok(Some(String::from("m")))]);
+    });
+    let ops: Vec<(u16, u32, u32)> = (frame.sqes.iter())
+        .map(|sqe| (sqe.op, sqe.handle, sqe.recv_ptr))
+        .collect();
+    assert_eq!(ops, [(OP_STREAM_READ, 1, opens[0].recv_ptr)]);
+    assert!(!empty.is_ended());
+    for stream in [&whole, &msgs] {
+        assert!(stream.is_ended() && stream.error().is_none());
+    }
+}
+
+// Catches a read refused with `TooManyOps` or cancelled by its `user_data` that ends the stream it leaves open, or that
+// leaves the stream without its next read
+#[test]
+fn a_read_that_ends_with_more_keeps_its_stream_open() {
+    let _guest = start_guest();
+    let [mut refused, mut cancelled] = [(); 2].map(|()| Stream::new());
+    let opens = run(0, &[], |ui| {
+        refused.open(ui, "/r");
+        cancelled.open(ui, "/c");
+    })
+    .sqes;
+    let heads = [
+        stream_bytes(&opens[0], 1, b""),
+        stream_bytes(&opens[1], 2, b""),
+    ];
+    let read_both = |ui: &mut Ui, refused: &mut Stream, cancelled: &mut Stream| {
+        assert!(refused.next_chunk(ui).is_none());
+        assert!(cancelled.next_chunk(ui).is_none());
+    };
+    let reads = run(1, &heads, |ui| read_both(ui, &mut refused, &mut cancelled)).sqes;
+    let kept = |sqe: &Sqe, handle: u32, outcome: u8, code: u32| Cqe {
+        flags: CQE_MORE,
+        handle,
+        ..complete(sqe, outcome, code)
+    };
+    let ends = [
+        kept(
+            &reads[0],
+            1,
+            CQE_OUTCOME_TRANSPORT_ERROR,
+            TRANSPORT_ERR_TOO_MANY_OPS,
+        ),
+        kept(&reads[1], 2, CQE_OUTCOME_CANCELLED, 0),
+    ];
+    let again = run(2, &ends, |ui| read_both(ui, &mut refused, &mut cancelled)).sqes;
+    let ops: Vec<(u16, u32, u32)> = (again.iter())
+        .map(|sqe| (sqe.op, sqe.handle, sqe.recv_ptr))
+        .collect();
+    let expected = [
+        (OP_STREAM_READ, 1, opens[0].recv_ptr),
+        (OP_STREAM_READ, 2, opens[1].recv_ptr),
+    ];
+    assert_eq!(ops, expected);
+    for stream in [&refused, &cancelled] {
+        assert!(!stream.is_ended() && stream.error().is_none());
+    }
+    assert_eq!(slots::read_in_flight(), 2);
+}
+
+// Catches a stream that keeps its draining mark counted when a message is followed in the same frame by an error, a close,
+// a changed request, a drop, or `next_chunk`, scheduling a spurious redraw and wake
+#[test]
+fn a_draining_mark_dropped_in_its_frame_asks_no_frame() {
+    let _guest = start_guest();
+    let mut streams: Vec<Stream> = (0..5).map(|_| Stream::new()).collect();
+    let opens = run(0, &[], |ui| {
+        for (at, stream) in streams.iter_mut().enumerate() {
+            stream.open(ui, ["/0", "/1", "/2", "/3", "/4"][at]);
+        }
+    })
+    .sqes;
+    let two = frame_msgs(&[b"a", b"b"]);
+    let cut = [&frame_msgs(&[b"a"])[..], &frame_msgs(&[b"bc"])[..5]].concat();
+    let mut heads = vec![Cqe {
+        flags: CQE_UTF8,
+        ..stream_bytes(&opens[0], 0, &cut)
+    }];
+    heads.extend((1..5).map(|at| stream_bytes(&opens[at], at as u32, &two)));
+    run(1, &heads, |_| {});
+    let take_then = |now: u64, stream: &mut Stream, then: &mut dyn FnMut(&mut Ui, &mut Stream)| {
+        let frame = run(now, &[], |ui| {
+            assert!(stream.next_msg(ui).is_some_and(|msg| msg.is_ok()));
+            then(ui, stream);
+        });
+        (frame.asks_redraw, frame.wake_at_us)
+    };
+    let mut errs = |ui: &mut Ui, stream: &mut Stream| {
+        assert!(stream.next_msg(ui).is_some_and(|msg| msg.is_err()));
+    };
+    assert_eq!(take_then(2, &mut streams[0], &mut errs), (false, 0));
+    let mut closes = |_: &mut Ui, stream: &mut Stream| stream.close();
+    assert_eq!(take_then(3, &mut streams[1], &mut closes), (false, 0));
+    let mut changes = |ui: &mut Ui, stream: &mut Stream| stream.open(ui, "/changed");
+    assert_eq!(take_then(4, &mut streams[2], &mut changes), (false, 0));
+    let mut drops = |_: &mut Ui, stream: &mut Stream| drop(core::mem::take(stream));
+    assert_eq!(take_then(5, &mut streams[3], &mut drops), (false, 0));
+    let mut chunks = |ui: &mut Ui, stream: &mut Stream| assert!(stream.next_chunk(ui).is_some());
+    assert_eq!(take_then(6, &mut streams[4], &mut chunks), (false, 0));
+}
+
+// Catches a `next_chunk` with a read out that empties the block under that read, so the read lands past the start and the
+// next chunk gives the stale bytes at the start under the UTF-8 mark of the new ones
+#[test]
+fn next_chunk_with_a_read_out_gives_exactly_the_bytes_that_read_lands() {
+    let _guest = start_guest();
+    let mut stream = Stream::new();
+    let open = run(0, &[], |ui| stream.open(ui, "/m")).sqes[0];
+    let head = [&frame_msgs(&[b"a"])[..], &[9, 0, 0]].concat();
+    let read = run(1, &[stream_bytes(&open, 4, &head)], |ui| {
+        assert!(stream.next_msg(ui).is_some_and(|msg| msg.is_ok()));
+        assert!(stream.next_msg(ui).is_none());
+        assert_eq!(stream.next_chunk(ui).unwrap().bytes(), [9, 0, 0]);
+    })
+    .sqes;
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].recv_ptr, open.recv_ptr + 8);
+    run(2, &[stream_bytes(&read[0], 4, b"zz")], |ui| {
+        let chunk = stream.next_chunk(ui).unwrap();
+        assert_eq!(chunk.bytes(), b"zz");
+        assert_eq!(chunk.text(), Some("zz"));
+    });
+}
+
+// Catches a read refused with `CQE_MORE` that keeps the UTF-8 mark of an earlier chunk over a leftover that starts inside
+// a code point, which `next_chunk` then gives as text
+#[test]
+fn a_read_refused_with_more_drops_the_utf8_mark_of_the_leftover() {
+    let _guest = start_guest();
+    let mut stream = Stream::new();
+    let open = run(0, &[], |ui| stream.open(ui, "/m")).sqes[0];
+    let split = [&frame_msgs(&[&[b'a', 0xC3]])[..], &[0xA9, 0, 0, 0]].concat();
+    let head = stream_bytes(&open, 4, &split);
+    assert_ne!(head.flags & CQE_UTF8, 0);
+    let read = run(1, &[head], |ui| {
+        assert!(stream.next_msg(ui).is_some_and(|msg| msg.is_ok()));
+        assert!(stream.next_msg(ui).is_none());
+    })
+    .sqes[0];
+    let refused = Cqe {
+        flags: CQE_MORE,
+        handle: 4,
+        ..complete(
+            &read,
+            CQE_OUTCOME_TRANSPORT_ERROR,
+            TRANSPORT_ERR_TOO_MANY_OPS,
+        )
+    };
+    run(2, &[refused], |ui| {
+        let chunk = stream.next_chunk(ui).unwrap();
+        assert_eq!(chunk.bytes(), [0xA9, 0, 0, 0]);
+        assert!(chunk.text().is_none());
+    });
+}
+
+// Catches a chunk taken past the read position of `next_msg` that validates UTF-8 for `text`, whereas the same bytes
+// shifted to the start of the block in a later frame return `None` for `text`
+#[test]
+fn a_chunk_past_the_messages_of_next_msg_has_no_text() {
+    let _guest = start_guest();
+    let mut stream = Stream::new();
+    let open = run(0, &[], |ui| stream.open(ui, "/m")).sqes[0];
+    let head = [&frame_msgs(&[b"a"])[..], b"rest"].concat();
+    run(1, &[stream_bytes(&open, 4, &head)], |ui| {
+        assert!(stream.next_msg(ui).is_some_and(|msg| msg.is_ok()));
+        let chunk = stream.next_chunk(ui).unwrap();
+        assert_eq!(chunk.bytes(), b"rest");
+        assert!(chunk.text().is_none());
+    });
+}
+
+// Catches a change or a reconnect of an open stream whose new open waits for room and leaves the old stream open, so the
+// app reads bytes of the old request after it changed it, and a stream that does not read as connecting while it waits
+#[test]
+fn a_change_that_waits_for_room_closes_the_old_stream_in_its_frame() {
+    let _guest = start_guest();
+    let [mut changed, mut reconnected] = [(); 2].map(|()| Stream::new());
+    let opens = run(0, &[], |ui| {
+        changed.open(ui, "/a");
+        reconnected.open(ui, "/r");
+    })
+    .sqes;
+    let heads = [
+        stream_bytes(&opens[0], 5, b"old"),
+        stream_bytes(&opens[1], 6, b"old"),
+    ];
+    run(1, &heads, |_| {});
+    let full = run(2, &[], |ui| {
+        fill_sqe_list(0);
+        changed.open(ui, "/b");
+        assert!(changed.next_chunk(ui).is_none());
+        assert!(changed.is_connecting());
+    });
+    assert!(find_own(&full.sqes).is_empty());
+    let next = run(3, &[], |ui| changed.open(ui, "/b")).sqes;
+    assert_eq!(next[0], close_of(5));
+    assert_eq!((next.len(), next[1].op), (2, OP_STREAM_OPEN));
+    reconnected.reconnect();
+    let one_place = run(4, &[], |ui| {
+        fill_sqe_list(1);
+        reconnected.open(ui, "/r");
+        assert!(reconnected.next_chunk(ui).is_none());
+        assert!(reconnected.is_connecting());
+    });
+    assert_eq!(find_own(&one_place.sqes), [close_of(6)]);
+    let reopened = run(5, &[], |ui| reconnected.open(ui, "/r")).sqes;
+    assert_eq!((reopened.len(), reopened[0].op), (1, OP_STREAM_OPEN));
+}
+
+// Catches a pending cancel, a stream open or a query that waits for the next frame and asks only a redraw, which a hidden
+// View does not run, so the call stalls until the View shows again
+#[test]
+fn calls_that_wait_for_the_next_frame_ask_a_wake_for_a_hidden_view() {
+    let _guest = start_guest();
+    let [mut old_query, mut fresh_query, mut crowded_query] = [(); 3].map(|()| Query::new());
+    let [
+        mut old_stream,
+        mut fresh_stream,
+        mut crowded_stream,
+        mut closed,
+    ] = [(); 4].map(|()| Stream::new());
+    run(0, &[], |ui| {
+        old_query.fetch_swr(ui, "/q");
+        old_stream.open(ui, "/s");
+        closed.open(ui, "/c");
+    });
+    HEAP_USED.store(HEAP_BYTES, Ordering::Relaxed);
+    let wake_of = |frame: FrameOut| (frame.asks_redraw, frame.wake_at_us);
+    let query_waits = run(10, &[], |ui| {
+        drop(core::mem::take(&mut old_query));
+        fresh_query.fetch_swr(ui, "/fresh");
+    });
+    assert!(
+        find_own(&query_waits.sqes)
+            .iter()
+            .all(|sqe| sqe.op == OP_CANCEL)
+    );
+    assert_eq!(wake_of(query_waits), (true, 11));
+    let stream_waits = run(20, &[], |ui| {
+        drop(core::mem::take(&mut old_stream));
+        fresh_stream.open(ui, "/fresh");
+    });
+    assert!(
+        find_own(&stream_waits.sqes)
+            .iter()
+            .all(|sqe| sqe.op == OP_CANCEL)
+    );
+    assert_eq!(wake_of(stream_waits), (true, 21));
+    let query_crowded = run(30, &[], |ui| {
+        fill_sqe_list(0);
+        crowded_query.fetch_swr(ui, "/crowded");
+    });
+    assert_eq!(wake_of(query_crowded), (true, 31));
+    let stream_crowded = run(40, &[], |ui| {
+        fill_sqe_list(0);
+        crowded_stream.open(ui, "/crowded");
+    });
+    assert_eq!(wake_of(stream_crowded), (true, 41));
+    let cancel_waits = run(50, &[], |_| {
+        fill_sqe_list(0);
+        closed.close();
+    });
+    assert_eq!(wake_of(cancel_waits), (true, 51));
+}
+
+// Catches an ended stream that reads as ended while it holds bytes the app did not take, so an app that reconnects on
+// `is_ended` drops them, and an end inside a message that reads as a clean end before `next_msg` reaches the cut
+#[test]
+fn an_ended_stream_reads_as_ended_once_the_app_took_its_bytes() {
+    let _guest = start_guest();
+    let [mut cut, mut clean, mut chunked] = [(); 3].map(|()| Stream::new());
+    let opens = run(0, &[], |ui| {
+        cut.open(ui, "/cut");
+        clean.open(ui, "/clean");
+        chunked.open(ui, "/chunked");
+    })
+    .sqes;
+    let ended = |sqe: &Sqe, body: &[u8]| Cqe {
+        flags: CQE_UTF8,
+        ..stream_bytes(sqe, 0, body)
+    };
+    let cut_bytes = [&frame_msgs(&[b"a", b"b"])[..], &frame_msgs(&[b"cd"])[..5]].concat();
+    let heads = [
+        ended(&opens[0], &cut_bytes),
+        ended(&opens[1], &frame_msgs(&[b"c"])),
+        ended(&opens[2], b"xy"),
+    ];
+    let states = |stream: &Stream| (stream.is_ended(), stream.error());
+    run(1, &heads, |_| {});
+    for stream in [&cut, &clean, &chunked] {
+        assert_eq!(states(stream), (false, None));
+    }
+    run(2, &[], |ui| {
+        assert!(cut.next_msg(ui).is_some_and(|msg| msg.is_ok()));
+        assert!(clean.next_msg(ui).is_some_and(|msg| msg.is_ok()));
+        assert_eq!(read_text(chunked.next_chunk(ui)), Some("xy"));
+    });
+    assert_eq!(states(&cut), (false, None));
+    assert_eq!(states(&clean), (true, None));
+    assert_eq!(states(&chunked), (true, None));
+    run(3, &[], |ui| {
+        assert!(cut.next_msg(ui).is_some_and(|msg| msg.is_ok()))
+    });
+    assert_eq!(states(&cut), (false, None));
+    run(4, &[], |ui| {
+        assert!(cut.next_msg(ui).is_some_and(|msg| msg.is_err()))
+    });
+    let truncated = Some(NetError::Transport(TransportError::ResetOrTruncated));
+    assert_eq!(states(&cut), (true, truncated));
+}
+
 struct Guest {
     _statics: MutexGuard<'static, ()>,
 }
@@ -986,6 +1858,7 @@ impl Drop for Guest {
 
 struct OpenRecv {
     user_data: u64,
+    handle: u32,
     start: u32,
     end: u32,
 }
@@ -997,6 +1870,7 @@ struct FrameOut {
     asks_redraw  : bool,
     asks_hold    : bool,
     redraw_at_us : u64,
+    wake_at_us   : u64,
 }
 
 // The bytes past `BORROWED_AT` keep what an earlier test wrote, since a body read in place does not need zeros
@@ -1066,21 +1940,27 @@ fn run(now_us: u64, cqes: &[Cqe], render: impl FnOnce(&mut Ui)) -> FrameOut {
     for sqe in &sqes {
         match sqe.op {
             OP_NAVIGATE_ROUTE if sqe.path_ptr != 0 => sent += u64::from(sqe.path_len),
+            OP_CANCEL if sqe.handle != 0 => open.retain(|recv| recv.handle != sqe.handle),
             OP_CANCEL => open.retain(|recv| recv.user_data != sqe.user_data),
-            OP_QUERY | OP_ACTION if sqe.recv_len > 0 => {
+            OP_QUERY | OP_ACTION | OP_STREAM_OPEN | OP_STREAM_READ if sqe.recv_len > 0 => {
                 let end = sqe.recv_ptr + sqe.recv_len;
                 let overlaps =
                     (open.iter()).any(|recv| sqe.recv_ptr < recv.end && recv.start < end);
                 assert!(!overlaps, "{sqe:?}");
                 open.push(OpenRecv {
                     user_data: sqe.user_data,
+                    handle: sqe.handle,
                     start: sqe.recv_ptr,
                     end,
                 });
             }
             _ => {}
         }
-        if matches!(sqe.op, OP_QUERY | OP_ACTION | OP_CANCEL) {
+        let is_request = matches!(
+            sqe.op,
+            OP_QUERY | OP_ACTION | OP_STREAM_OPEN | OP_STREAM_READ
+        );
+        if is_request || sqe.op == OP_CANCEL {
             assert!(passes_pass_0(sqe, readable_from), "{sqe:?}");
             sent += u64::from(sqe.path_len) + u64::from(sqe.meta_len) + u64::from(sqe.send_len);
         }
@@ -1092,6 +1972,7 @@ fn run(now_us: u64, cqes: &[Cqe], render: impl FnOnce(&mut Ui)) -> FrameOut {
         asks_redraw: ctx.output_flags & FRAME_OUTPUT_REQUEST_REDRAW != 0,
         asks_hold: ctx.output_flags & FRAME_OUTPUT_HOLD != 0,
         redraw_at_us: ctx.redraw_at_us,
+        wake_at_us: ctx.wake_at_us,
     }
 }
 
@@ -1132,6 +2013,14 @@ fn passes_pass_0(sqe: &Sqe, readable_from: u32) -> bool {
             let fits_recv = sqe.recv_len <= MAX_SQE_RECV_LEN;
             is_open && has_path && fits_meta && fits_recv && sqe.flags & !SQE_QUIC_ONLY == 0
         }
+        OP_STREAM_OPEN => {
+            is_open && has_path && fits_meta && has_recv && sqe.flags & !SQE_QUIC_ONLY == 0
+        }
+        OP_STREAM_READ => {
+            let reads_only = [sqe.path_len, sqe.meta_len, sqe.send_len] == [0; 3];
+            let names_stream = sqe.user_data != 0 && sqe.handle != 0;
+            names_stream && sqe.flags == 0 && sqe.timeout_ms == 0 && reads_only && has_recv
+        }
         _ => {
             let names_one = (sqe.handle != 0) != (sqe.user_data != 0);
             names_one && sqe.flags == 0 && sqe.timeout_ms == 0 && moves_no_bytes
@@ -1169,6 +2058,51 @@ fn cancel_of(sqe: &Sqe) -> Sqe {
         op: OP_CANCEL,
         ..Sqe::default()
     }
+}
+
+fn close_of(handle: u32) -> Sqe {
+    Sqe {
+        op: OP_CANCEL,
+        handle,
+        ..Sqe::default()
+    }
+}
+
+// The head of an open or a read of a stream that stays open, marked UTF-8 only when the bytes of the chunk are valid
+fn stream_bytes(sqe: &Sqe, handle: u32, body: &[u8]) -> Cqe {
+    write_guest(sqe.recv_ptr, body);
+    let utf8 = if core::str::from_utf8(body).is_ok() {
+        CQE_UTF8
+    } else {
+        0
+    };
+    Cqe {
+        flags: CQE_MORE | utf8,
+        handle,
+        bytes_written: body.len() as u32,
+        ..complete(sqe, CQE_OUTCOME_OK, 200)
+    }
+}
+
+fn stream_end(sqe: &Sqe) -> Cqe {
+    complete(sqe, CQE_OUTCOME_OK, 0)
+}
+
+fn frame_msgs(msgs: &[&[u8]]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for msg in msgs {
+        bytes.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(msg);
+    }
+    bytes
+}
+
+fn read_msgs(stream: &mut Stream, ui: &mut Ui) -> Vec<Result<Option<String>, NetError>> {
+    let mut msgs = Vec::new();
+    while let Some(msg) = stream.next_msg(ui) {
+        msgs.push(msg.map(|payload| payload.text().map(String::from)));
+    }
+    msgs
 }
 
 fn answer(sqe: &Sqe, body: &[u8]) -> Cqe {

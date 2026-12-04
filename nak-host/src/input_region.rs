@@ -30,12 +30,15 @@ pub const WORKER_WRITEBACK: WritebackCap = WritebackCap {
 };
 
 /// A queued `Cqe` paired with any response body to copy to `recv_ptr` when delivered to the guest.
+#[rustfmt::skip]
 pub struct Completion {
-    pub cqe: Cqe,
-    pub recv_ptr: u32,
+    pub cqe         : Cqe,
+    pub recv_ptr    : u32,
     /// Monotonic `RequestLog` row id for this call, or `0` when unlogged.
-    pub request_id: u64,
-    pub body: Vec<u8>,
+    pub request_id  : u64,
+    pub body        : Vec<u8>,
+    /// Whether the body belongs to a stream, whose bytes stay out of the unary budget of `GuestNet`.
+    pub from_stream : bool,
 }
 
 /// Per-frame limit on completion response bytes copied into the guest heap.
@@ -522,6 +525,7 @@ mod tests {
             },
             recv_ptr: 0,
             request_id: 0,
+            from_stream: false,
             body: vec![1; len],
         };
         let mut completions = VecDeque::from([
@@ -570,6 +574,7 @@ mod tests {
             cqe: Cqe::default(),
             recv_ptr: 0,
             request_id: 0,
+            from_stream: false,
             body: vec![1; 2 * MB],
         }]);
         let mut context = FrameContext::default();
@@ -610,6 +615,7 @@ mod tests {
                 },
                 recv_ptr: 0,
                 request_id: 0,
+                from_stream: false,
                 body: Vec::new(),
             })
             .collect();

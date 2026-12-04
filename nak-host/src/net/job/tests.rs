@@ -1,5 +1,7 @@
 use quinn_proto::{Dir, Side, StreamId};
 
+use nak_abi::wire::OUTCOME_APP_ERROR;
+
 use super::*;
 
 #[test]
@@ -159,6 +161,101 @@ fn a_catalog_reply_reads_its_body_for_the_root_and_fails_before_it_elsewhere() {
             "{route}"
         );
     }
+}
+
+// Catches a cut of text that reads the first error only, which splits a code point at the end when an invalid byte comes
+// ahead of it, and a cut that leaves out a whole code point or a byte that is not UTF-8
+#[test]
+fn a_cut_of_text_leaves_out_only_an_incomplete_code_point_at_the_end() {
+    let rows: [(&[u8], usize); 7] = [
+        (b"ab", 2),
+        (b"a\xC3", 1),
+        (b"\xFFa\xC3", 2),
+        (b"\xFF\xE2\x82", 1),
+        (b"a\xF0\x9F\x98", 1),
+        (b"a\xF0\x9F\x98\x80", 5),
+        (b"a\x80\x80\x80", 4),
+    ];
+    for (bytes, len) in rows {
+        assert_eq!(find_whole_len(bytes), len, "{bytes:?}");
+    }
+}
+
+// Catches the stream mode of the fuzz target that panics on a stream of text cut into small pieces
+#[test]
+fn the_fuzz_target_plays_a_stream_of_text_cut_into_pieces() {
+    let header = ResponseHeader {
+        outcome: OUTCOME_OK,
+        content_type: CONTENT_UTF8,
+        body_len_hint: u32::MAX,
+        ..ResponseHeader::default()
+    };
+    let text = "\u{e9}\u{20ac}\u{1f600}a".repeat(40);
+    for chunk_seed in [3, 7, 64, 200] {
+        let input = [
+            &[0b10_1000, chunk_seed][..],
+            &header.to_le_bytes(),
+            text.as_bytes(),
+        ]
+        .concat();
+        fuzz::play_job(&input);
+    }
+}
+
+// Catches the stream mode of the fuzz target that checks the code points of a cut of text that is not valid UTF-8
+#[test]
+fn the_fuzz_target_plays_a_stream_of_invalid_text() {
+    let header = ResponseHeader {
+        outcome: OUTCOME_OK,
+        content_type: CONTENT_UTF8,
+        body_len_hint: u32::MAX,
+        ..ResponseHeader::default()
+    };
+    let input = [
+        &[0b10_1000, 64][..],
+        &header.to_le_bytes(),
+        &[0xE2, 0x82, 0xE2],
+    ]
+    .concat();
+    fuzz::play_job(&input);
+}
+
+// Catches an answer of an open that is not `OK` and reads past one chunk, up to the 16 MiB of its `recv_len`
+#[test]
+fn an_answer_of_an_open_past_one_chunk_ends_oversized() {
+    let request = CallRequest {
+        wire_op: WIRE_OP_STREAM,
+        flags: 0,
+        instance: 1,
+        slug: String::new(),
+        path: Bytes::from_static(b"/feed"),
+        meta: Vec::new(),
+        body: Bytes::new(),
+        content_type: 0,
+        recv_len: 16 * 1024 * 1024,
+        timeout: LOAD_TIMEOUT,
+        deadline: Instant::now() + LOAD_TIMEOUT,
+    };
+    let mut job = Job::new(1, JobKind::Stream(Box::new(request)), "/", Instant::now());
+    let stream = StreamKey::Quic(StreamId::new(Side::Client, Dir::Bi, 0));
+    job.mark_sent(
+        Sent {
+            stream,
+            is_early: false,
+        },
+        10,
+    );
+    let header = ResponseHeader {
+        outcome: OUTCOME_APP_ERROR,
+        body_len_hint: MAX_STREAM_CHUNK_LEN + 1,
+        ..ResponseHeader::default()
+    };
+    let JobProgress::Done(Reply::Call { result, .. }) =
+        job.take(&header.to_le_bytes(), Instant::now())
+    else {
+        panic!("a hint past one chunk ends the open");
+    };
+    assert_eq!(result.code, TRANSPORT_ERR_OVERSIZED);
 }
 
 fn start_job() -> Job {

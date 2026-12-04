@@ -10,6 +10,7 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+bytes = "1"
 libfuzzer-sys = "0.4"
 nak-abi = { path = "../nak-abi" }
 nak-transport = { path = "../nak-transport" }

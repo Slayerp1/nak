@@ -79,10 +79,7 @@ fn a_load_queued_behind_an_expired_load_on_a_connection_past_its_delegation_race
     rig.turn();
     assert_eq!(rig.take_results(), [(1, Err(LoadError::TimedOut))]);
     let is_racing = matches!(rig.find_origin().phase, Phase::Racing(_));
-    let next = rig
-        .net_loop
-        .find_next_deadline()
-        .expect("the loop holds a deadline");
+    let next = rig.find_next_deadline().expect("the loop holds a deadline");
     assert!(
         is_racing || next <= rig.now,
         "the loop sleeps until {:?}",

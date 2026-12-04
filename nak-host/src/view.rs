@@ -3630,7 +3630,9 @@ impl RenderJob {
         for write in self.completion_writes.drain(..) {
             self.instance
                 .store_heap_bytes(write.recv_ptr, &write.body)?;
-            self.written_recv_bytes += write.body.len() as u64;
+            if !write.from_stream {
+                self.written_recv_bytes += write.body.len() as u64;
+            }
         }
         Ok(())
     }

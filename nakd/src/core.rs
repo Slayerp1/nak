@@ -1106,7 +1106,7 @@ impl ServerCore {
                             } else if find_send_deadline(&peer.exchanges)
                                 .is_some_and(|due| now >= due)
                             {
-                                peer.close_connection(now, ERR_CANCELLED);
+                                peer.reset_stalled_sends(now);
                             }
                         }
                         peer.connection.handle_timeout(now);
@@ -1133,6 +1133,7 @@ impl ServerCore {
                         }
                     }
                     let has_answers = !answered.is_empty();
+                    let mut has_stalled = false;
                     let timeout_reason = if peer.handshake_deadline.is_some_and(|due| now >= due) {
                         Some(Some(RejectionReason::HandshakeTimeout))
                     } else if peer.find_header_deadline().is_some_and(|due| now >= due) {
@@ -1142,11 +1143,16 @@ impl ServerCore {
                             .link
                             .write_stall_deadline()
                             .is_some_and(|due| now >= due)
-                        || peer.link.mux_mut().handle_timeout(now).is_err()
                     {
                         Some(None)
                     } else {
-                        None
+                        match peer.link.mux_mut().handle_timeout(now) {
+                            Ok(is_stalled) => {
+                                has_stalled = is_stalled;
+                                None
+                            }
+                            Err(_) => Some(None),
+                        }
                     };
                     if let Some(reason) = timeout_reason {
                         self.remove_tcp(id);
@@ -1155,7 +1161,10 @@ impl ServerCore {
                             self.jobs.record_rejection(reason, now);
                         }
                     } else {
-                        if has_answers {
+                        if has_stalled {
+                            peer.end_stalled_sends();
+                        }
+                        if has_answers || has_stalled {
                             self.enqueue_tcp(id);
                         }
                         self.sync_tcp_timer(id);
@@ -2846,6 +2855,37 @@ impl QuicPeer {
         has_reset
     }
 
+    /// Resets with `ERR_BUSY` each exchange whose send half stalled for `IDLE_TIMEOUT` while keeping the connection open
+    /// for remaining exchanges.
+    #[cold]
+    fn reset_stalled_sends(&mut self, now: Instant) {
+        let stalled: Vec<StreamId> = self
+            .exchanges
+            .iter()
+            .filter(|(_, exchange)| exchange.send_deadline.is_some_and(|due| now >= due))
+            .map(|(&id, _)| id)
+            .collect();
+        let code = VarInt::from_u32(ERR_BUSY);
+        for id in stalled {
+            let Some(exchange) = self.exchanges.get_mut(&id) else {
+                continue;
+            };
+            let _ = self.connection.send_stream(id).reset(code);
+            if !exchange.defer_reset_in_flight(code) {
+                exchange.end_send();
+            }
+            if !exchange.is_recv_done {
+                let _ = self
+                    .connection
+                    .recv_stream(id)
+                    .stop(VarInt::from_u32(ERR_BODY_IGNORED));
+                exchange.is_recv_done = true;
+            }
+            forget_if_done(&mut self.exchanges, id);
+        }
+        self.sync_memory();
+    }
+
     fn refresh_send_deadlines(&mut self, now: Instant) {
         if self.connection.is_closed() {
             return;
@@ -3268,6 +3308,24 @@ impl TcpPeer {
             self.sync_memory();
         }
         has_reset
+    }
+
+    /// Finalizes the exchanges whose send half `TcpMux` reset with `ERR_BUSY` after stalling for `IDLE_TIMEOUT`.
+    #[cold]
+    fn end_stalled_sends(&mut self) {
+        let stream_ids = self.link.mux_mut().reset_sends().to_vec();
+        for stream_id in stream_ids {
+            let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
+                continue;
+            };
+            exchange.end_send();
+            if !exchange.is_recv_done {
+                self.link.mux_mut().stop_recv(stream_id, ERR_BODY_IGNORED);
+                exchange.is_recv_done = true;
+            }
+            forget_if_done(&mut self.exchanges, stream_id);
+        }
+        self.sync_memory();
     }
 
     fn refill_responses(

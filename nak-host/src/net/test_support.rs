@@ -59,6 +59,9 @@ impl SentCommands {
                     ticket, request, ..
                 } => sent.calls.push((ticket, *request)),
                 Command::Cancel { ticket } => sent.cancels.push(ticket),
+                Command::ReadStream { ticket, max_len } => {
+                    sent.reads.push(SentRead { ticket, max_len });
+                }
                 Command::DropInstance { instance } => sent.drops.push(instance),
                 _ => {}
             }
@@ -71,7 +74,15 @@ impl SentCommands {
 pub(crate) struct SentRequests {
     pub(crate) calls: Vec<(u64, CallRequest)>,
     pub(crate) cancels: Vec<u64>,
+    pub(crate) reads: Vec<SentRead>,
     pub(crate) drops: Vec<u64>,
+}
+
+/// A read a client asked of the stream of `ticket`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SentRead {
+    pub(crate) ticket: u64,
+    pub(crate) max_len: u32,
 }
 
 pub(crate) struct LocalServer {

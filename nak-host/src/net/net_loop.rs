@@ -27,9 +27,10 @@ use super::{
     RemoteLoad, Transports, WakeProxy, build_failure, notify,
 };
 use crate::pins::HostPin;
-use nak_abi::queue::{CQE_0RTT_USED, CQE_DEGRADED};
+use nak_abi::queue::{CQE_0RTT_USED, CQE_DEGRADED, CQE_MORE};
 use nak_abi::wire::{
-    ERR_BODY_IGNORED, ERR_BUSY, ERR_CANCELLED, ERR_VIEW_CLOSED, TRANSPORT_ERR_QUIC_UNAVAILABLE,
+    ERR_BODY_IGNORED, ERR_BUSY, ERR_CANCELLED, ERR_VIEW_CLOSED, MAX_STREAM_CHUNK_LEN,
+    MUX_MAX_STREAMS, TRANSPORT_ERR_QUIC_UNAVAILABLE, TRANSPORT_ERR_TOO_MANY_OPS,
 };
 use nak_transport::{
     Clock, ConnectRacer, RacerAction, SystemClock, TLS_MUX_SCRATCH_SIZE, TlsMux, Transport,
@@ -58,6 +59,10 @@ const MAX_BUSY_RETRIES: u32 = 3;
 const BUSY_RETRY_BASE: Duration = Duration::from_millis(100);
 const MAX_BUSY_RETRY_WAIT: Duration = Duration::from_secs(2);
 const ORPHAN_ACTION_WAIT: Duration = Duration::from_secs(5);
+const MAX_EXPIRY_POLL_SECS: u64 = 365 * 24 * 60 * 60;
+/// Maximum concurrent guest streams per origin connection (`7/8` of `MUX_MAX_STREAMS`, matching `nakd`'s stream share so
+/// `16` slots remain reserved for unary calls and loads).
+const MAX_STREAM_JOBS: usize = MUX_MAX_STREAMS * 7 / 8;
 const RETIRED_CONNECTION: &str =
     "connection closed because a pinned request expected a different publisher key";
 
@@ -76,6 +81,10 @@ pub(super) enum Command {
     },
     Cancel {
         ticket: u64,
+    },
+    ReadStream {
+        ticket: u64,
+        max_len: u32,
     },
     DropInstance {
         instance: u64,
@@ -159,7 +168,8 @@ impl NetLoop {
             let timeout = if self.has_ready_reads() {
                 Some(Duration::ZERO)
             } else {
-                self.find_next_deadline()
+                let now_secs = SystemClock.unix_secs().unwrap_or(u64::MAX);
+                self.find_next_deadline(now, now_secs)
                     .map(|at| at.saturating_duration_since(now))
             };
             if let Err(error) = self.poll.poll(&mut events, timeout)
@@ -225,8 +235,11 @@ impl NetLoop {
                     remote,
                     pin,
                     request,
-                }) => self.start_job(ticket, &remote, pin, JobKind::Call(request), now),
+                }) => self.start_job(ticket, &remote, pin, JobKind::from_request(request), now),
                 Ok(Command::Cancel { ticket }) => self.cancel_job(ticket),
+                Ok(Command::ReadStream { ticket, max_len }) => {
+                    self.read_stream(ticket, max_len, now);
+                }
                 Ok(Command::DropInstance { instance }) => self.drop_instance(instance, now),
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => {
                     if !self.is_stopping {
@@ -258,7 +271,7 @@ impl NetLoop {
         };
         let mut job = Job::new(ticket, kind, remote.route(), now);
         job.pin = pin;
-        let is_call = matches!(job.kind, JobKind::Call(_));
+        let is_call = job.is_guest_request();
         let origin_pin = if is_call { None } else { pin };
         let is_other = origin_pin.is_some_and(|pin| self.has_other_identity(&key, &pin.genesis));
         if is_other {
@@ -363,6 +376,35 @@ impl NetLoop {
         }
     }
 
+    // Forwards the new read demand to the stream's connection immediately so QUIC drains buffered bytes and TCP hands off
+    // data already buffered in `job`
+    fn read_stream(&mut self, ticket: u64, max_len: u32, now: Instant) {
+        for origin in self.origins.values_mut() {
+            let Some(at) = origin.jobs.iter().position(|job| job.ticket == ticket) else {
+                continue;
+            };
+            let job = &mut origin.jobs[at];
+            let room = job.set_stream_demand(max_len);
+            let Some(sent) = job.sent else {
+                return;
+            };
+            let now_secs = SystemClock.unix_secs().unwrap_or(u64::MAX);
+            let mut phase = mem::replace(&mut origin.phase, Phase::Resolving);
+            if let Some(conn) =
+                (phase.find_conn_mut(sent.stream)).filter(|conn| !conn.is_expired(now_secs))
+            {
+                for signal in conn.set_read_demand(sent.stream, room) {
+                    origin.deliver(conn, signal, now, &self.results, &self.wake, self.draw_wait);
+                }
+                if let Some(at) = origin.jobs.iter().position(|job| job.ticket == ticket) {
+                    origin.hand_off(at, conn, now, &self.results, &self.wake, self.draw_wait);
+                }
+            }
+            origin.phase = phase;
+            return;
+        }
+    }
+
     /// Cancels in-flight calls for a dropped guest instance without reporting completions. A fully sent `ACTION` that has
     /// not received response bytes stays open up to `ORPHAN_ACTION_WAIT` (bounded by its deadline) so a save submitted
     /// right before closing still executes, then stops with `ERR_BODY_IGNORED` once the response header arrives.
@@ -394,7 +436,7 @@ impl NetLoop {
                     .is_some_and(|sent| phase.has_sent_whole(sent.stream));
                 if job.is_action() && is_whole && job.first_byte_at.is_none() {
                     job.is_orphaned = true;
-                    job.deadline = job.deadline.min(now + ORPHAN_ACTION_WAIT);
+                    job.deadline = job.deadline.map(|at| at.min(now + ORPHAN_ACTION_WAIT));
                     index += 1;
                     continue;
                 }
@@ -733,6 +775,7 @@ impl NetLoop {
         origin.phase = phase;
         origin.fail_quic_only_jobs(self.transports.quic, &self.results, &self.wake);
         origin.fail_other_key_calls(&self.results, &self.wake);
+        origin.fail_crowded_streams(now_secs, &self.results, &self.wake);
         origin.update_keep_alive(now);
         origin.clear_idle_probe();
         self.retire_idle_tcp_side(key, origin, now);
@@ -812,6 +855,7 @@ impl NetLoop {
                 self.lose(key, &mut race, transport, error, origin, conn, now);
                 continue;
             }
+            origin.hand_off_streams(&mut conn, now, &self.results, &self.wake, self.draw_wait);
             if is_connected {
                 if !conn.keeps_early_streams() {
                     origin.forget_sent(transport);
@@ -939,6 +983,7 @@ impl NetLoop {
                 ),
             }
         }
+        self.hand_off_streams(origin, &mut main, now, now_secs);
         if !origin.has_jobs_on(main.transport()) {
             main.clear_probe();
         }
@@ -1017,13 +1062,12 @@ impl NetLoop {
         now: Instant,
         now_secs: u64,
     ) -> Option<Conn> {
+        let mut failure = None;
         for signal in side.take_signals(now, now_secs) {
             match signal {
                 Signal::Failed(error) => {
-                    self.retire_conn(key, side, now);
-                    let error = error.into_lost_error();
-                    origin.keep_jobs_sent_on(Transport::Tcp, &error, &self.results, &self.wake);
-                    return None;
+                    failure = Some(error);
+                    break;
                 }
                 signal => origin.deliver(
                     &mut side,
@@ -1035,7 +1079,23 @@ impl NetLoop {
                 ),
             }
         }
-        Some(side)
+        self.hand_off_streams(origin, &mut side, now, now_secs);
+        let Some(error) = failure else {
+            return Some(side);
+        };
+        self.retire_conn(key, side, now);
+        let error = error.into_lost_error();
+        origin.keep_jobs_sent_on(Transport::Tcp, &error, &self.results, &self.wake);
+        None
+    }
+
+    // The expiry ends the streams after the signals of a turn and ahead of their hand-off, so a head or bytes that came in
+    // the turn of the expiry reach the guest only as the end of the stream
+    fn hand_off_streams(&self, origin: &mut Origin, conn: &mut Conn, now: Instant, now_secs: u64) {
+        if conn.is_expired(now_secs) {
+            origin.end_streams(conn, &self.results, &self.wake);
+        }
+        origin.hand_off_streams(conn, now, &self.results, &self.wake, self.draw_wait);
     }
 
     fn keep_live(
@@ -1043,11 +1103,14 @@ impl NetLoop {
         key: &OriginKey,
         origin: &mut Origin,
         mut main: Conn,
-        side: Option<Conn>,
+        mut side: Option<Conn>,
         now: Instant,
         now_secs: u64,
     ) -> Option<Phase> {
         if main.is_expired(now_secs) {
+            for conn in [Some(&mut main), side.as_mut()].into_iter().flatten() {
+                origin.end_streams(conn, &self.results, &self.wake);
+            }
             if origin.jobs.iter().any(|job| job.sent.is_some()) {
                 return Some(Phase::Live { main, side });
             }
@@ -1203,7 +1266,7 @@ impl NetLoop {
         }
     }
 
-    fn find_next_deadline(&mut self) -> Option<Instant> {
+    fn find_next_deadline(&mut self, now: Instant, now_secs: u64) -> Option<Instant> {
         let mut next: Option<Instant> = None;
         let mut take = |at: Option<Instant>| {
             if let Some(at) = at {
@@ -1216,7 +1279,7 @@ impl NetLoop {
         }
         for origin in self.origins.values_mut() {
             for job in &origin.jobs {
-                take(Some(job.deadline));
+                take(job.deadline);
                 take(job.retry_at);
             }
             if let Phase::Racing(race) = &origin.phase {
@@ -1225,6 +1288,17 @@ impl NetLoop {
             for conn in origin.phase.conns_mut() {
                 if conn.publisher.is_none() {
                     take(Some(conn.started + HANDSHAKE_TIMEOUT));
+                }
+                let transport = conn.transport();
+                let carries_stream = origin.jobs.iter().any(|job| {
+                    job.is_streaming()
+                        && job
+                            .sent
+                            .is_some_and(|sent| sent.stream.transport() == transport)
+                });
+                if carries_stream && let Some(not_after) = conn.not_after {
+                    let wait_secs = not_after.saturating_sub(now_secs).min(MAX_EXPIRY_POLL_SECS);
+                    take(now.checked_add(Duration::from_secs(wait_secs)));
                 }
                 take(conn.find_probe_deadline());
                 take(conn.find_ping_deadline());
@@ -1253,7 +1327,7 @@ impl NetLoop {
                 Command::Load { ticket, kind, .. } => build_failure(ticket, &kind, error),
                 Command::Call {
                     ticket, request, ..
-                } => build_failure(ticket, &JobKind::Call(request), &unsent),
+                } => build_failure(ticket, &JobKind::from_request(request), &unsent),
                 _ => continue,
             };
             notify(&self.results, &self.wake, failure);
@@ -1349,6 +1423,16 @@ fn calculate_busy_wait_cap(retry: u32) -> Duration {
     (BUSY_RETRY_BASE * 2u32.pow(retry)).min(MAX_BUSY_RETRY_WAIT)
 }
 
+fn count_streams_on(jobs: &[Job], transport: Transport) -> usize {
+    (jobs.iter())
+        .filter(|job| matches!(job.kind, JobKind::Stream(_)))
+        .filter(|job| {
+            job.sent
+                .is_some_and(|sent| sent.stream.transport() == transport)
+        })
+        .count()
+}
+
 /// Sends a terminal job failure unless `job` is an orphaned `ACTION` whose instance already dropped.
 fn report_failure(results: &Sender<LoadResult>, wake: &WakeProxy, job: &Job, error: &LoadError) {
     if job.is_orphaned {
@@ -1436,14 +1520,17 @@ impl Origin {
         let is_early = early.is_some();
         let is_tcp = conn.transport() == Transport::Tcp;
         let rtt_us = conn.find_rtt().map(|rtt| rtt.as_micros() as u64);
+        let mut carried_streams = count_streams_on(&self.jobs, conn.transport());
         for job in self.jobs.iter_mut().filter(|job| job.sent.is_none()) {
+            let is_stream = matches!(job.kind, JobKind::Stream(_));
+            if is_stream && carried_streams >= MAX_STREAM_JOBS {
+                continue;
+            }
             let is_waiting = job.retry_at.is_some();
             let is_key_shown = match (job.pin, early) {
                 (None, _) => true,
                 (Some(pin), Some(identity)) => identity == Some(pin.genesis),
-                (Some(pin), None) => {
-                    !matches!(job.kind, JobKind::Call(_)) || conn.publisher == Some(pin.genesis)
-                }
+                (Some(pin), None) => !job.is_guest_request() || conn.publisher == Some(pin.genesis),
             };
             if is_waiting
                 || !is_key_shown
@@ -1461,6 +1548,7 @@ impl Origin {
             job.mark_sent(Sent { stream, is_early }, len);
             job.rtt_us = rtt_us.unwrap_or(job.rtt_us);
             has_sent = true;
+            carried_streams += usize::from(is_stream);
         }
         if has_sent && is_reused {
             conn.start_probe(now);
@@ -1497,6 +1585,41 @@ impl Origin {
                 job.sent = None;
             }
         }
+    }
+
+    /// Fails the streams that wait while the live connection carries `MAX_STREAM_JOBS` streams, so the calls and loads of
+    /// every View on the origin keep the other slots of the connection.
+    fn fail_crowded_streams(
+        &mut self,
+        now_secs: u64,
+        results: &Sender<LoadResult>,
+        wake: &WakeProxy,
+    ) {
+        let Phase::Live { main, .. } = &self.phase else {
+            return;
+        };
+        let transport = main.transport();
+        if main.is_expired(now_secs) || count_streams_on(&self.jobs, transport) < MAX_STREAM_JOBS {
+            return;
+        }
+        self.jobs.retain(|job| {
+            let waits_for_quic = transport == Transport::Tcp && job.is_quic_only();
+            if job.sent.is_some() || !matches!(job.kind, JobKind::Stream(_)) || waits_for_quic {
+                return true;
+            }
+            let mut result = CallResult::fail(TRANSPORT_ERR_TOO_MANY_OPS);
+            mark_call_result(job, &mut result);
+            let payload = LoadPayload::Call(result);
+            notify(
+                results,
+                wake,
+                LoadResult {
+                    ticket: job.ticket,
+                    payload,
+                },
+            );
+            false
+        });
     }
 
     /// Immediately fails unsent `quic_only` jobs when QUIC is disabled or the origin has neither a live QUIC connection
@@ -1544,7 +1667,7 @@ impl Origin {
         };
         let shows = |genesis: [u8; 32]| shown == genesis;
         jobs.retain(|job| {
-            let is_waiting_call = job.sent.is_none() && matches!(job.kind, JobKind::Call(_));
+            let is_waiting_call = job.sent.is_none() && job.is_guest_request();
             let Some(pin) = job.pin.filter(|_| is_waiting_call) else {
                 return true;
             };
@@ -1593,7 +1716,7 @@ impl Origin {
         let job = &mut self.jobs[index];
         if may_retry && job.busy_retries < MAX_BUSY_RETRIES {
             let retry_at = now + draw_wait(calculate_busy_wait_cap(job.busy_retries));
-            if retry_at <= job.deadline {
+            if job.deadline.is_none_or(|deadline| retry_at <= deadline) {
                 #[cfg(test)]
                 BUSY_RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 job.busy_retries += 1;
@@ -1660,6 +1783,7 @@ impl Origin {
         }
         let rtt_us = job.rtt_us;
         match progress {
+            JobProgress::Waiting if job.is_streaming() => {}
             JobProgress::Waiting => {
                 if bytes_len > 0 {
                     conn.consume(stream, bytes_len, job.read_window(), now);
@@ -1743,13 +1867,120 @@ impl Origin {
         }
     }
 
+    // Delivers due stream chunks once per signal batch so a single read collects all packets received in the turn
+    fn hand_off_streams(
+        &mut self,
+        conn: &mut Conn,
+        now: Instant,
+        results: &Sender<LoadResult>,
+        wake: &WakeProxy,
+        draw_wait: fn(Duration) -> Duration,
+    ) {
+        let transport = conn.transport();
+        let mut index = 0;
+        while let Some(job) = self.jobs.get(index) {
+            let ticket = job.ticket;
+            let is_on_conn = (job.sent).is_some_and(|sent| sent.stream.transport() == transport);
+            if job.is_streaming() && is_on_conn {
+                self.hand_off(index, conn, now, results, wake, draw_wait);
+            }
+            if self.jobs.get(index).is_some_and(|job| job.ticket == ticket) {
+                index += 1;
+            }
+        }
+    }
+
+    // Delivers due results for a stream past its head (each requested chunk and the final empty completion), replenishing
+    // TCP stream credit on delivery, pausing QUIC reads until the next demand, and crediting the `Busy` bucket on `OK` head
+    fn hand_off(
+        &mut self,
+        index: usize,
+        conn: &mut Conn,
+        now: Instant,
+        results: &Sender<LoadResult>,
+        wake: &WakeProxy,
+        draw_wait: fn(Duration) -> Duration,
+    ) {
+        let job = &mut self.jobs[index];
+        let Some(sent) = job.sent else {
+            return;
+        };
+        let mut is_head = !job.has_handed_stream_head();
+        let mut has_handed = false;
+        while let Some(mut result) = job.take_stream_result() {
+            if is_head {
+                is_head = false;
+                let returned = if job.busy_retries > 0 {
+                    BUSY_TOKEN_HALVES
+                } else {
+                    0
+                };
+                self.busy_tokens =
+                    (self.busy_tokens + BUSY_ANSWER_HALVES + returned).min(BUSY_BUCKET_HALVES);
+            }
+            conn.consume(sent.stream, result.body.len(), MAX_STREAM_CHUNK_LEN, now);
+            mark_call_result(job, &mut result);
+            let has_more = result.flags & CQE_MORE != 0;
+            let payload = LoadPayload::Call(result);
+            notify(
+                results,
+                wake,
+                LoadResult {
+                    ticket: job.ticket,
+                    payload,
+                },
+            );
+            if !has_more {
+                conn.abandon(sent.stream, ERR_CANCELLED);
+                self.jobs.remove(index);
+                return;
+            }
+            has_handed = true;
+        }
+        if has_handed {
+            self.pause_read(sent.stream, conn, now, results, wake, draw_wait);
+        }
+    }
+
+    // A pause reads the reset that a server sent to the stream, which QUIC keeps unread at a demand of 0
+    fn pause_read(
+        &mut self,
+        stream: StreamKey,
+        conn: &mut Conn,
+        now: Instant,
+        results: &Sender<LoadResult>,
+        wake: &WakeProxy,
+        draw_wait: fn(Duration) -> Duration,
+    ) {
+        for signal in conn.set_read_demand(stream, 0) {
+            self.deliver(conn, signal, now, results, wake, draw_wait);
+        }
+    }
+
+    // A connection that retires or expires ends the streams past their head on it with `ResetOrTruncated`, so it waits
+    // on none of them, and the guest opens them again on the next connection
+    fn end_streams(&mut self, conn: &mut Conn, results: &Sender<LoadResult>, wake: &WakeProxy) {
+        let transport = conn.transport();
+        self.jobs.retain(|job| {
+            let Some(sent) = job.sent.filter(|sent| sent.stream.transport() == transport) else {
+                return true;
+            };
+            if !job.is_streaming() {
+                return true;
+            }
+            conn.abandon(sent.stream, ERR_CANCELLED);
+            report_failure(results, wake, job, &LoadError::Truncated);
+            false
+        });
+    }
+
     /// Fails expired jobs and clears due `Busy` backoff timestamps so jobs waiting for a connection do not leave stale
     /// retry deadlines in `find_next_deadline`.
     fn expire_jobs(&mut self, now: Instant, results: &Sender<LoadResult>, wake: &WakeProxy) {
         let mut index = 0;
         while index < self.jobs.len() {
             let job = &mut self.jobs[index];
-            if job.deadline <= now {
+            if job.deadline.is_some_and(|deadline| deadline <= now) {
                 let job = self.jobs.remove(index);
                 if let Some(sent) = job.sent {
                     let code = if job.is_orphaned {

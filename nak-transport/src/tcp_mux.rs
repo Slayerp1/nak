@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use nak_abi::wire::{
-    MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MUX_INITIAL_REQ_CONN_CREDIT,
+    ERR_BUSY, MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MUX_INITIAL_REQ_CONN_CREDIT,
     MUX_INITIAL_REQ_STREAM_CREDIT, MUX_KIND_CREDIT, MUX_KIND_DATA, MUX_KIND_FIN, MUX_KIND_HEADERS,
     MUX_KIND_PING, MUX_KIND_PONG, MUX_KIND_RESET, MUX_KIND_STOP, MUX_MAX_DATA_PAYLOAD,
     MUX_MAX_FIELD, MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS, MUX_WRITE_SLICE_BYTES,
@@ -87,6 +87,8 @@ pub struct TcpMux {
     partial_since  : Option<Instant>,
     last_activity  : Instant,
     next_ping_at   : Option<Instant>,
+    /// Sorted stream ids whose send half was reset by the latest `handle_timeout` returning `Ok(true)`.
+    reset_sends    : Vec<u32>,
 }
 
 impl TcpMux {
@@ -114,6 +116,7 @@ impl TcpMux {
             partial_since: None,
             last_activity: now,
             next_ping_at: None,
+            reset_sends: Vec::new(),
         }
     }
 
@@ -422,10 +425,11 @@ impl TcpMux {
             .min()
     }
 
-    pub fn handle_timeout(&mut self, now: Instant) -> Result<(), MuxError> {
-        if now >= self.last_activity + IDLE_TIMEOUT
-            || self.find_data_stall_deadline().is_some_and(|at| now >= at)
-        {
+    /// Fails the connection when the peer stays silent for `IDLE_TIMEOUT`, or resets with `ERR_BUSY` each stream whose
+    /// send half waited on flow-control credit for `IDLE_TIMEOUT` (recording their sorted ids in [`TcpMux::reset_sends`]
+    /// and returning `Ok(true)`).
+    pub fn handle_timeout(&mut self, now: Instant) -> Result<bool, MuxError> {
+        if now >= self.last_activity + IDLE_TIMEOUT {
             return Err(MuxError::IdleTimeout);
         }
         if let Some(ping_at) = self.next_ping_at
@@ -434,7 +438,17 @@ impl TcpMux {
             self.pending_ping = true;
             self.next_ping_at = Some(now + KEEP_ALIVE_INTERVAL);
         }
-        Ok(())
+        if self.find_data_stall_deadline().is_some_and(|at| now >= at) {
+            self.reset_stalled_sends(now);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Stream ids sorted in ascending order whose send half was reset with `ERR_BUSY` by the latest `handle_timeout`
+    /// returning `Ok(true)`.
+    pub fn reset_sends(&self) -> &[u32] {
+        &self.reset_sends
     }
 
     pub(crate) fn touch_activity(&mut self, now: Instant) {
@@ -497,6 +511,21 @@ impl TcpMux {
             }
         }
         written
+    }
+
+    #[cold]
+    fn reset_stalled_sends(&mut self, now: Instant) {
+        self.reset_sends.clear();
+        let stalled = (self.streams.iter())
+            .filter(|(_, stream)| {
+                (stream.data_blocked_since).is_some_and(|since| now >= since + IDLE_TIMEOUT)
+            })
+            .map(|(&stream_id, _)| stream_id);
+        self.reset_sends.extend(stalled);
+        self.reset_sends.sort_unstable();
+        for at in 0..self.reset_sends.len() {
+            self.reset_send(self.reset_sends[at], ERR_BUSY);
+        }
     }
 
     fn find_data_stall_deadline(&self) -> Option<Instant> {

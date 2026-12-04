@@ -27,6 +27,7 @@ pub use address::{
     Host, RemoteAddress, format_host_with_port, is_nak_address, is_public_server_name,
     parse_authority,
 };
+pub(crate) use utf8::{MAX_UTF8_LEN, find_whole_len};
 
 mod address;
 mod catalog;
@@ -39,6 +40,7 @@ mod net_loop;
 pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
+mod utf8;
 
 pub type WakeProxy = Arc<Mutex<Option<EventLoopProxy<()>>>>;
 
@@ -60,7 +62,7 @@ pub struct RemoteLoad {
     pub rtt_us   : u64,
 }
 
-/// Validated unary `QUERY` or `ACTION` request with Host-owned payload slices and `Sqe` limits.
+/// Validated `QUERY`, `ACTION`, or `STREAM` request with Host-owned payload slices and `Sqe` limits.
 #[rustfmt::skip]
 #[derive(Clone, Debug)]
 pub struct CallRequest {
@@ -373,6 +375,11 @@ impl NetClient {
         self.send_if_running(Command::Cancel { ticket });
     }
 
+    /// Requests up to `max_len` bytes for the next chunk of `ticket`, or pauses reading when `max_len` is `0`.
+    pub fn read_stream(&self, ticket: u64, max_len: u32) {
+        self.send_if_running(Command::ReadStream { ticket, max_len });
+    }
+
     /// Cancels in-flight calls for `instance` without emitting results. Any `ACTION` whose full request already left stays
     /// open briefly until its response header arrives so the server handler is not aborted.
     pub fn drop_instance(&self, instance: u64) {
@@ -414,7 +421,7 @@ impl NetClient {
                 ticket, request, ..
             } => {
                 let error = LoadError::Connect("network thread is unavailable".to_owned());
-                build_failure(ticket, &JobKind::Call(request), &error)
+                build_failure(ticket, &JobKind::from_request(request), &error)
             }
             _ => return,
         };
@@ -502,7 +509,9 @@ fn build_failure(ticket: u64, kind: &JobKind, error: &LoadError) -> LoadResult {
     let payload = match kind {
         JobKind::Load => LoadPayload::Load(Err(error.clone())),
         JobKind::Symbols { .. } => LoadPayload::Symbol(None),
-        JobKind::Call(_) => LoadPayload::Call(CallResult::fail(error.to_transport_code())),
+        JobKind::Call(_) | JobKind::Stream(_) => {
+            LoadPayload::Call(CallResult::fail(error.to_transport_code()))
+        }
     };
     LoadResult { ticket, payload }
 }

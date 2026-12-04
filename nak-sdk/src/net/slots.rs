@@ -2,8 +2,8 @@
 
 use nak_abi::frame::{FrameContext, MAX_HOLD_US};
 use nak_abi::queue::{
-    CQE_DEGRADED, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8,
-    Cqe, MAX_IN_FLIGHT_OPS, MAX_SQES, OP_CANCEL, Sqe,
+    CQE_DEGRADED, CQE_MORE, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR,
+    CQE_UTF8, Cqe, MAX_IN_FLIGHT_OPS, MAX_SQES, OP_CANCEL, Sqe,
 };
 use nak_abi::wire::{
     MAX_HELD_SEND_BYTES, MAX_ROUTE_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME,
@@ -13,10 +13,11 @@ use nak_abi::wire::{
 use super::blocks::{Bins, Links, calculate_class_size, find_class};
 use super::payload::{NetError, Payload, TransportError};
 use super::{FINISH_FRAME, FRAME_US, SQE_LEN, START_FRAME, submit, write_sqe_list};
-use crate::{find_address, heap_alloc, locate, read_input_slice};
+use crate::{Ui, find_address, heap_alloc, locate, read_input_slice};
 
 pub(super) const KIND_QUERY: u8 = 1;
 pub(super) const KIND_ACTION: u8 = 2;
+pub(super) const KIND_STREAM: u8 = 4;
 pub(super) const STATE_IDLE: u8 = 0;
 pub(super) const STATE_WAITING: u8 = 1;
 pub(super) const STATE_IN_FLIGHT: u8 = 2;
@@ -30,6 +31,8 @@ pub(super) const MARK_SECOND_SEND: u8 = 1 << 2;
 pub(super) const MARK_TAKEN: u8 = 1 << 3;
 pub(super) const MARK_STALE: u8 = 1 << 4;
 pub(super) const MARK_CANCEL_PENDING: u8 = 1 << 5;
+pub(super) const MARK_UTF8: u8 = 1 << 6;
+pub(super) const MARK_DRAINING: u8 = 1 << 7;
 pub(super) const OPTION_CLASS: u16 = 0xFF;
 pub(super) const OPTION_RESIZE: u16 = 1 << 12;
 pub(super) const OPTION_NO_BLOCK: u16 = 1 << 13;
@@ -39,7 +42,6 @@ pub(super) const SUCCESS_US: u64 = 1_500_000;
 /// Per-frame outgoing byte cap for calls, reserving `MAX_ROUTE_LEN` so a `navigate` in the same frame always fits.
 pub(super) const MAX_FRAME_SEND_BYTES: u32 = MAX_SQE_SEND_BYTES_PER_FRAME - MAX_ROUTE_LEN as u32;
 pub(super) const SLOT_COUNT: usize = 256;
-const MARK_UTF8: u8 = 1 << 6;
 const KIND_FREE: u8 = 0;
 const KIND_DROPPED: u8 = 3;
 const SLOT_INDEX_BITS: u32 = 16;
@@ -62,9 +64,11 @@ static mut CANCELS_PENDING: u32 = 0;
 static mut NEXT_OP: u64 = 1;
 static mut FRAME_SEND_BYTES: u32 = 0;
 static mut HOLD_REQUESTED: bool = false;
+static mut LEFTOVER_MOVE_REQUESTED: bool = false;
+static mut DRAINING_STREAMS: u32 = 0;
 
 /// Per-handle state, active `user_data`, heap receive block, and held payload metadata (`time_us` stores send time
-/// while in flight and completion time once ended).
+/// while in flight and completion time once ended, and for a stream the read position of `Stream::next_msg` in `block`).
 #[rustfmt::skip]
 #[derive(Clone, Copy)]
 pub(super) struct Slot {
@@ -77,6 +81,7 @@ pub(super) struct Slot {
     pub(super) code         : u32,
     pub(super) error_code   : u32,
     pub(super) sent_bytes   : u32,
+    pub(super) handle       : u32,
     pub(super) content_type : u16,
     pub(super) kind         : u8,
     pub(super) state        : u8,
@@ -99,6 +104,7 @@ impl Slot {
         code: 0,
         error_code: 0,
         sent_bytes: 0,
+        handle: 0,
         content_type: 0,
         kind: KIND_FREE,
         state: STATE_IDLE,
@@ -183,6 +189,26 @@ pub(super) fn take_hold_request() -> bool {
     unsafe { (&raw mut HOLD_REQUESTED).replace(false) }
 }
 
+/// Marks `slot` as draining when its latest [`super::Stream::next_msg`] call in this frame yielded a message, requesting
+/// a follow-up frame so one-message-per-frame readers advance through the buffer and issue the next read.
+pub(super) fn mark_draining(slot: &mut Slot, is_draining: bool) {
+    if (slot.marks & MARK_DRAINING != 0) == is_draining {
+        return;
+    }
+    slot.marks ^= MARK_DRAINING;
+    if is_draining {
+        add_count(&raw mut DRAINING_STREAMS, 1);
+        // @SAFETY A guest runs on one thread, and `run_frame` reads `FINISH_FRAME` only after `render` returns
+        unsafe { (&raw mut FINISH_FRAME).write(Some(write_sqe_list)) };
+    } else {
+        sub_count(&raw mut DRAINING_STREAMS, 1);
+    }
+}
+
+pub(super) fn has_draining_streams() -> bool {
+    read_count(&raw const DRAINING_STREAMS) != 0
+}
+
 pub(super) fn has_pending_cancels() -> bool {
     read_count(&raw const CANCELS_PENDING) != 0
 }
@@ -191,9 +217,22 @@ pub(super) fn has_deferred_blocks() -> bool {
     read_count(&raw const DEFERRED_LEN) != 0
 }
 
+/// Schedules a leftover shift on the next `start_frame` for full stream buffers, waiting until `render` finishes so
+/// frame text slices pointing into `slot.block` stay valid through Pass 0.
+pub(super) fn request_leftover_move() {
+    // @SAFETY A guest runs on one thread, and only this module and `start_frame` touch `LEFTOVER_MOVE_REQUESTED`
+    unsafe { (&raw mut LEFTOVER_MOVE_REQUESTED).write(true) };
+}
+
 pub(super) fn read_frame_us() -> u64 {
     // @SAFETY A guest runs on one thread, and `run_frame` writes `FRAME_US` before `render` runs
     unsafe { (&raw const FRAME_US).read() }
+}
+
+/// Requests both an immediate redraw and a hidden-tab wake for the next frame.
+pub(super) fn request_next_frame(ui: &mut Ui) {
+    ui.request_redraw();
+    ui.request_wake_at(read_frame_us() + 1);
 }
 
 /// Checks whether a call carrying `bytes` of `path + meta + body` and needing `places` `SQE_BUF` entries can submit
@@ -214,7 +253,8 @@ pub(super) fn check_room(slot: &Slot, places: u32, bytes: u32) -> Room {
     }
 }
 
-/// Assigns a fresh `user_data` token, appends `sqe`, and updates in-flight and per-frame byte counters.
+/// Assigns a fresh `user_data` token, appends `sqe`, and updates in-flight and per-frame byte counters. A stream read adds
+/// `0` bytes to the send bytes its open holds until the stream ends, and leaves `time_us` to the read position.
 pub(super) fn submit_op(index: usize, slot: &mut Slot, sqe: Sqe, bytes: u32, now: u64) {
     // @SAFETY A guest runs on one thread, and only this module mutates `NEXT_OP`
     let op = unsafe {
@@ -228,17 +268,18 @@ pub(super) fn submit_op(index: usize, slot: &mut Slot, sqe: Sqe, bytes: u32, now
     add_count(&raw mut HELD_SEND, bytes);
     add_count(&raw mut FRAME_SEND_BYTES, bytes);
     slot.user_data = user_data;
-    slot.sent_bytes = bytes;
-    if slot.kind == KIND_ACTION || slot.state != STATE_WAITING {
+    slot.sent_bytes += bytes;
+    if slot.kind == KIND_ACTION || slot.kind == KIND_QUERY && slot.state != STATE_WAITING {
         slot.time_us = now;
     }
     slot.state = STATE_IN_FLIGHT;
 }
 
-/// Emits `OP_CANCEL` for `slot` immediately when `SQE_BUF` has call room, or queues `MARK_CANCEL_PENDING` for the
-/// next `start_frame`.
+/// Emits `OP_CANCEL` for the op of `slot`, or for its open stream by handle, immediately when `SQE_BUF` has call room,
+/// or queues `MARK_CANCEL_PENDING` for the next `start_frame`.
 pub(super) fn cancel_op(slot: &mut Slot) {
-    if slot.user_data == 0 || slot.marks & MARK_CANCEL_PENDING != 0 {
+    let is_idle = slot.user_data == 0 && slot.handle == 0;
+    if is_idle || slot.marks & MARK_CANCEL_PENDING != 0 {
         return;
     }
     if read_count(&raw const SQE_LEN) < MAX_SQES - RESERVED_VIEW_SQES {
@@ -340,6 +381,7 @@ pub(super) fn read_error(slot: &Slot) -> Option<NetError> {
 /// Releases `SLOTS[index]` when its handle drops, cancelling any in-flight request first.
 pub(super) fn release_slot(index: usize) {
     let mut slot = read_slot(index);
+    mark_draining(&mut slot, false);
     cancel_op(&mut slot);
     if slot.marks & MARK_CANCEL_PENDING != 0 {
         slot.kind = KIND_DROPPED;
@@ -360,7 +402,8 @@ pub(super) fn drain(cqes: &[Cqe], now: u64) {
             continue;
         }
         let mut slot = read_slot(index);
-        end_op(&mut slot);
+        let has_more = cqe.flags & CQE_MORE != 0;
+        end_op(&mut slot, !has_more);
         if slot.marks & MARK_CANCEL_PENDING == 0 {
             end_flight(&mut slot, cqe, now);
             write_slot(index, slot);
@@ -369,12 +412,19 @@ pub(super) fn drain(cqes: &[Cqe], now: u64) {
         if cqe.bytes_written > 0 {
             clear_payload(&mut slot);
         }
+        // A stream that stays open keeps its waiting cancel, which `write_pending_cancels` sends by handle
+        slot.handle = if has_more { cqe.handle } else { 0 };
+        if has_more {
+            write_slot(index, slot);
+            continue;
+        }
         settle_cancel(index, slot);
     }
 }
 
-// Runs ahead of `render`, returning deferred blocks to `BINS`, draining `Cqe`s first so completed ops skip dead
-// cancels, and flushing any remaining pending cancels into the fresh `SQE_BUF`
+// Runs ahead of `render`, returning deferred blocks to `BINS`, clearing draining marks from the previous frame,
+// draining `Cqe`s first so completed ops skip dead cancels, flushing remaining pending cancels into the fresh `SQE_BUF`,
+// and shifting leftover message bytes to the start of full stream blocks requested by `Stream::next_msg`
 unsafe fn start_frame(ctx: *mut FrameContext) {
     // @SAFETY `run_frame` passes this frame's `FrameContext`, whose `Cqe` slice lies in the Host input region
     let (cqes, now) = unsafe {
@@ -385,9 +435,16 @@ unsafe fn start_frame(ctx: *mut FrameContext) {
     };
     free_deferred_blocks();
     write_count(&raw mut FRAME_SEND_BYTES, 0);
+    if has_draining_streams() {
+        clear_draining_marks();
+    }
     drain(cqes, now);
     if read_count(&raw const CANCELS_PENDING) != 0 {
         write_pending_cancels();
+    }
+    // @SAFETY A guest runs on one thread, and only this module touches `LEFTOVER_MOVE_REQUESTED`
+    if unsafe { (&raw mut LEFTOVER_MOVE_REQUESTED).replace(false) } {
+        move_stream_leftovers();
     }
 }
 
@@ -398,6 +455,10 @@ struct DeferredBlock {
 }
 
 fn end_flight(slot: &mut Slot, cqe: &Cqe, now: u64) {
+    if slot.kind == KIND_STREAM {
+        end_stream_flight(slot, cqe);
+        return;
+    }
     let sent_us = slot.time_us;
     slot.state = STATE_ENDED;
     slot.outcome = cqe.outcome;
@@ -437,24 +498,67 @@ fn end_flight(slot: &mut Slot, cqe: &Cqe, now: u64) {
     }
 }
 
+// Appends incoming open or read bytes after any unread prefix in `slot.block`, records the open header metadata, and
+// transitions to `STATE_ENDED` when `CQE_MORE` is clear
+fn end_stream_flight(slot: &mut Slot, cqe: &Cqe) {
+    let has_more = cqe.flags & CQE_MORE != 0;
+    let is_head = slot.handle == 0;
+    if is_head {
+        slot.content_type = cqe.content_type;
+        slot.code = cqe.code;
+        slot.is_degraded = cqe.flags & CQE_DEGRADED != 0;
+    }
+    slot.handle = if has_more { cqe.handle } else { 0 };
+    let is_error_body = is_head && cqe.outcome == CQE_OUTCOME_APP_ERROR;
+    // Clear `MARK_UTF8` unconditionally so a zero-byte completion cannot leave an earlier chunk's mark on shifted bytes
+    slot.marks &= !MARK_UTF8;
+    if cqe.outcome == CQE_OUTCOME_OK || is_error_body {
+        // `MARK_UTF8` applies to the whole block only when unread leftover bytes are absent ahead of the incoming chunk
+        let is_alone = slot.len == slot.time_us as u32;
+        slot.len += cqe.bytes_written;
+        if cqe.flags & CQE_UTF8 != 0 && is_alone {
+            slot.marks |= MARK_UTF8;
+        }
+    }
+    if is_error_body {
+        slot.holds = HOLDS_ERROR_BODY;
+    }
+    move_stream_leftover(slot);
+    if !has_more {
+        slot.state = STATE_ENDED;
+        slot.outcome = cqe.outcome;
+        slot.error_code = cqe.code;
+        slot.marks &= !MARK_TAKEN;
+    }
+}
+
 fn write_cancel(slot: &mut Slot) {
+    let user_data = if slot.handle == 0 { slot.user_data } else { 0 };
     submit(Sqe {
-        user_data: slot.user_data,
+        user_data,
         op: OP_CANCEL,
+        handle: slot.handle,
         ..Sqe::default()
     });
-    end_op(slot);
+    end_op(slot, true);
+    slot.handle = 0;
 }
 
-// Decrements `IN_FLIGHT` and `HELD_SEND` when a `Cqe` arrives or `OP_CANCEL` is queued, matching `GuestNet` accounting
-fn end_op(slot: &mut Slot) {
-    sub_count(&raw mut IN_FLIGHT, 1);
-    sub_count(&raw mut HELD_SEND, slot.sent_bytes);
-    slot.sent_bytes = 0;
+// Decrements `IN_FLIGHT` when a `Cqe` arrives or `OP_CANCEL` is queued for an op in flight, and `HELD_SEND` when its
+// request ends (a stream at its end or close), matching `GuestNet` accounting
+fn end_op(slot: &mut Slot, ends_request: bool) {
+    if slot.user_data != 0 {
+        sub_count(&raw mut IN_FLIGHT, 1);
+    }
     slot.user_data = 0;
+    if ends_request {
+        sub_count(&raw mut HELD_SEND, slot.sent_bytes);
+        slot.sent_bytes = 0;
+    }
 }
 
-// `SQE_BUF` is empty at the start of the frame and holds up to 254 call cancels (`CANCELS_PENDING <= 128`)
+// `SQE_BUF` is empty at the start of the frame and holds up to 254 cancels, one for each op in flight and each open
+// stream (`CANCELS_PENDING <= MAX_IN_FLIGHT_OPS + MAX_OPEN_STREAMS`)
 fn write_pending_cancels() {
     for index in 0..SLOT_COUNT {
         let mut slot = read_slot(index);
@@ -526,6 +630,49 @@ fn free_deferred_blocks() {
     write_count(&raw mut DEFERRED_LEN, 0);
 }
 
+fn move_stream_leftovers() {
+    for index in 0..SLOT_COUNT {
+        let mut slot = read_slot(index);
+        if slot.kind == KIND_STREAM && slot.user_data == 0 && slot.time_us != 0 {
+            move_stream_leftover(&mut slot);
+            // The rest of a message may start inside a code point of the chunk it came from
+            slot.marks &= !MARK_UTF8;
+            write_slot(index, slot);
+        }
+    }
+}
+
+// A mark asks for one frame, so a stream whose app stops calling `Stream::next_msg` stops asking
+fn clear_draining_marks() {
+    for index in 0..SLOT_COUNT {
+        let mut slot = read_slot(index);
+        if slot.marks & MARK_DRAINING != 0 {
+            slot.marks &= !MARK_DRAINING;
+            write_slot(index, slot);
+        }
+    }
+    write_count(&raw mut DRAINING_STREAMS, 0);
+}
+
+// Moves the bytes past the read position of `Stream::next_msg` to the start of the block, so the next read writes after
+// them. Runs only inside `start_frame`, before `render` can point a text into the block
+fn move_stream_leftover(slot: &mut Slot) {
+    let at = slot.time_us as u32;
+    if at == 0 {
+        return;
+    }
+    // @SAFETY both ranges lie inside `slot.block`, whose `len` bytes the Host wrote, and copy tolerates the overlap
+    unsafe {
+        core::ptr::copy(
+            locate(slot.block + at),
+            locate(slot.block),
+            (slot.len - at) as usize,
+        )
+    };
+    slot.len -= at;
+    slot.time_us = 0;
+}
+
 fn read_count(count: *const u32) -> u32 {
     // @SAFETY every counter is a module static, and a guest runs on one thread
     unsafe { count.read() }
@@ -575,10 +722,17 @@ pub(super) fn reset_statics() {
         NEXT_OP = 1;
         FRAME_SEND_BYTES = 0;
         HOLD_REQUESTED = false;
+        LEFTOVER_MOVE_REQUESTED = false;
+        DRAINING_STREAMS = 0;
     }
 }
 
 #[cfg(test)]
 pub(super) fn read_held_send() -> u32 {
     read_count(&raw const HELD_SEND)
+}
+
+#[cfg(test)]
+pub(super) fn read_in_flight() -> u32 {
+    read_count(&raw const IN_FLIGHT)
 }

@@ -22,6 +22,7 @@ use tcp_peer::{ClientRig, TcpPeer};
 mod calls;
 mod hostile;
 mod promotion;
+mod streams;
 mod tcp_peer;
 
 const NOW_SECS: u64 = 1_795_737_600;

@@ -54,8 +54,8 @@ use nak_abi::frame::{
 };
 use nak_abi::nak_file::{ARENA_CODE_OFFSET, SectionLayout};
 use nak_abi::queue::{
-    CQE_OUTCOME_CANCELLED, CQE_OUTCOME_TRANSPORT_ERROR, Cqe, MAX_WAITING_CQES, OP_ACTION,
-    OP_CANCEL, OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ,
+    CQE_MORE, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, Cqe,
+    MAX_WAITING_CQES, OP_ACTION, OP_CANCEL, OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ,
 };
 use nak_abi::wire::{TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN};
 use nak_ui::{Style, Variant, item_id, item_index, option_id};
@@ -1436,6 +1436,63 @@ fn a_waiting_completion_wakes_a_shown_view_and_a_hidden_view_at_the_next_whole_s
     );
     let next_second_us = HIDDEN_RUN_US.next_multiple_of(US_PER_SECOND);
     assert_eq!(view.calculate_hidden_wake_us(), Some(next_second_us));
+}
+
+// Catches a chunk of a stream that leaves a hidden View asleep while a read of its guest waits for it, and a chunk with no
+// read out that wakes the View before its guest asks for one
+#[test]
+fn a_chunk_with_a_read_out_wakes_a_hidden_view_at_the_next_whole_second_and_one_without_leaves_it_asleep()
+ {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let far_wake_us = 60 * US_PER_SECOND + FIRST_WAKE_US;
+    let next_second_us = HIDDEN_RUN_US.next_multiple_of(US_PER_SECOND);
+    let build_chunk = |len| CallResult {
+        outcome: CQE_OUTCOME_OK,
+        flags: CQE_MORE,
+        body: vec![7; len],
+        body_len_hint: u32::MAX,
+        ..CallResult::default()
+    };
+    for has_read in [true, false] {
+        let mut view = open_image(build_waking_frame_image(&[root], "", far_wake_us));
+        let (client, sent) = build_recording_client();
+        view.attach_test_origin(client);
+        view.render(FrameContext::default(), &mut FrameTimings::default());
+        view.apply_test_requests(&[build_request(OP_STREAM_OPEN, 1)]);
+        let ticket = sent.collect().calls[0].0;
+        assert!(view.finish_call(ticket, build_chunk(0)));
+        view.set_hidden(true);
+        let mut job = view.dispatch_hidden_render(HIDDEN_RUN_US, 0).unwrap();
+        job.run();
+        view.adopt_hidden_render(job, HIDDEN_RUN_US);
+        if has_read {
+            let read = Sqe {
+                handle: 1,
+                recv_ptr: 200,
+                ..build_request(OP_STREAM_READ, 2)
+            };
+            view.apply_test_requests(&[read]);
+        }
+        assert_eq!(
+            view.calculate_hidden_wake_us(),
+            Some(far_wake_us),
+            "{has_read}"
+        );
+        assert!(view.finish_call(ticket, build_chunk(8)), "{has_read}");
+        let expected = if has_read {
+            next_second_us
+        } else {
+            far_wake_us
+        };
+        assert_eq!(
+            view.calculate_hidden_wake_us(),
+            Some(expected),
+            "{has_read}"
+        );
+    }
 }
 
 // Catches a push without an activation that fills the history, an activation a push does not spend, a replace that scrolls
@@ -4294,7 +4351,7 @@ fn open_showcase(name: &str) -> View {
 fn build_sqe_list(sqes: &[Sqe]) -> SqeList {
     let mut list = SqeList::default();
     for &sqe in sqes {
-        let path: &[u8] = if matches!(sqe.op, OP_QUERY | OP_ACTION) {
+        let path: &[u8] = if matches!(sqe.op, OP_QUERY | OP_ACTION | OP_STREAM_OPEN) {
             b"/a"
         } else {
             &[]

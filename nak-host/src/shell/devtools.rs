@@ -27,7 +27,9 @@ use nak_abi::element::{
     PLACEMENT_TOP_LAYER_HOVER, UiElement,
 };
 use nak_abi::frame::FRAME_OUTPUT_ARENA_OVERFLOW;
-use nak_abi::queue::{CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, OP_ACTION};
+use nak_abi::queue::{
+    CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, OP_ACTION, OP_STREAM_OPEN,
+};
 use nak_abi::wire::{
     TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_INVALID_ARG,
     TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OUT_OF_MEMORY,
@@ -723,10 +725,10 @@ fn write_request_rows(ui: &mut Ui<&mut LayoutSolver>, requests: &RequestLog) {
         write_row(ui, "", format_args!("{older} older {noun}"));
     }
     for row in rows.iter().skip(rows.len().saturating_sub(SHOWN_REQUESTS)) {
-        let key = if row.op == OP_ACTION {
-            "ACTION"
-        } else {
-            "QUERY"
+        let key = match row.op {
+            OP_ACTION => "ACTION",
+            OP_STREAM_OPEN => "STREAM",
+            _ => "QUERY",
         };
         let status = format_request_status(row);
         let is_failed =
@@ -748,6 +750,9 @@ fn write_request_rows(ui: &mut Ui<&mut LayoutSolver>, requests: &RequestLog) {
 }
 
 fn format_request_status(row: &RequestRow) -> String {
+    if row.is_streaming {
+        return format!("open {} {} B", row.code, row.bytes);
+    }
     let Some(elapsed) = row.elapsed else {
         return "waiting".to_owned();
     };

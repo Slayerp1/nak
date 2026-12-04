@@ -173,7 +173,7 @@ pub fn play_mux(data: &[u8]) {
                 let secs = u64::from(input.take_byte().unwrap_or(0));
                 now += Duration::from_secs(secs);
                 mux.set_keep_alive(secs & 1 == 1, now);
-                mux.handle_timeout(now).map(|()| Vec::new())
+                mux.handle_timeout(now).map(|_| Vec::new())
             }
         };
         let Ok(events) = fed else {

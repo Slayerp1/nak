@@ -1,4 +1,4 @@
-//! Origin server requests (`Query` and `Action`) and in-app View navigation (`navigate` and `replace_route`).
+//! Origin server requests (`Query`, `Action`, and `Stream`) and in-app View navigation (`navigate` and `replace_route`).
 //!
 //! [`Query`] reads data from the server the app was loaded from and [`Action`] sends state-changing requests. Both are
 //! 8-byte handles stored in the `App` state of `nak_main!` so responses persist across frames. Call [`Query::fetch`] in
@@ -19,7 +19,12 @@
 //! exceeding a `Query`'s buffer succeed automatically on a second round trip at the server's reported size, which
 //! [`Query::reserve`] avoids.
 //!
-//! Guests that omit `Query`, `Action`, and `navigate` drop all request tables and frame hooks at link time.
+//! [`Stream`] subscribes to a server-pushed stream from a `nakd` handler. Call [`Stream::open`] in every `render` that
+//! displays the stream and read incoming data with [`Stream::next_msg`] (or [`Stream::next_chunk`] for raw byte chunks),
+//! and the Host runs `render` again as new data arrives. Each `Stream` allocates a 64 KiB buffer, which [`Stream::reserve`]
+//! raises for larger messages.
+//!
+//! Guests that omit `Query`, `Action`, `Stream`, and `navigate` drop all request tables and frame hooks at link time.
 
 use core::mem;
 use core::ptr;
@@ -34,6 +39,7 @@ pub use action::Action;
 pub use payload::{NetError, Payload, TransportError};
 pub use query::Query;
 pub use request::{IntoRequest, PathSource, Request, encode, req};
+pub use stream::Stream;
 
 mod action;
 mod blocks;
@@ -41,13 +47,14 @@ mod payload;
 mod query;
 mod request;
 mod slots;
+mod stream;
 
 // @PERF Plain `static mut`s let LLVM fold an unwritten hook to `None`. `submit` writes `FINISH_FRAME`, while only
-// `Query` and `Action` write `START_FRAME`, so a guest that only calls `navigate` omits the CQE drain at link time. An
-// atomic load would survive dead-code elimination in `run_frame`
+// `Query`, `Action`, and `Stream` write `START_FRAME`, so a guest that only calls `navigate` omits the CQE drain at link
+// time. An atomic load would survive dead-code elimination in `run_frame`
 pub(crate) static mut START_FRAME: Option<unsafe fn(*mut FrameContext)> = None;
 pub(crate) static mut FINISH_FRAME: Option<unsafe fn(*mut FrameContext)> = None;
-/// Current frame timestamp in microseconds, written by `run_frame` and read by `Query` and `Action`.
+/// Current frame timestamp in microseconds, written by `run_frame` and read by `Query`, `Action`, and `Stream`.
 pub(crate) static mut FRAME_US: u64 = 0;
 // @SAFETY Any bytes make a valid `Sqe`, zeros included. A guest runs on one thread, and every access goes through a raw
 // pointer without a reference to the static
@@ -124,16 +131,20 @@ fn write_route(route: &str, flags: u16) {
     });
 }
 
-// Publishes this frame's `Sqe` slice and hold/redraw flags in `FrameContext` for Host Pass 0 and resets `SQE_LEN` for
-// the next frame while leaving `SQE_BUF` intact through Pass 0
+// Publishes this frame's `Sqe` slice and its hold, redraw and wake requests in `FrameContext` for Host Pass 0 and resets
+// `SQE_LEN` for the next frame while leaving `SQE_BUF` intact through Pass 0
 unsafe fn write_sqe_list(ctx: *mut FrameContext) {
     // @SAFETY `run_frame` passes the FrameContext of the frame after `render` returned, and a guest runs on one thread
     unsafe {
         if slots::take_hold_request() {
             (*ctx).output_flags |= FRAME_OUTPUT_HOLD;
         }
-        if slots::has_pending_cancels() {
+        if slots::has_pending_cancels() || slots::has_draining_streams() {
             (*ctx).output_flags |= FRAME_OUTPUT_REQUEST_REDRAW;
+            let wake_at_us = (*ctx).timestamp_us + 1;
+            if (*ctx).wake_at_us == 0 || wake_at_us < (*ctx).wake_at_us {
+                (*ctx).wake_at_us = wake_at_us;
+            }
         }
         let len = (&raw const SQE_LEN).read();
         (*ctx).sqe_offset = if len == 0 {

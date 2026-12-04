@@ -9,18 +9,19 @@ use super::NEXT_TICKET;
 use crate::console::ConsoleLog;
 use crate::input_region::Completion;
 use crate::layout::SqeEntry;
-use crate::net::{CallRequest, CallResult, NetClient, RemoteAddress};
+use crate::net::{CallRequest, CallResult, MAX_UTF8_LEN, NetClient, RemoteAddress, find_whole_len};
 use crate::pins::HostPin;
 use nak_abi::queue::{
-    CQE_OUTCOME_CANCELLED, CQE_OUTCOME_TRANSPORT_ERROR, Cqe, MAX_IN_FLIGHT_OPS, MAX_TIMEOUT_MS,
-    MAX_WAITING_CQES, OP_ACTION, OP_CANCEL, OP_QUERY, OP_STREAM_READ,
+    CQE_MORE, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, Cqe, MAX_IN_FLIGHT_OPS,
+    MAX_OPEN_STREAMS, MAX_TIMEOUT_MS, MAX_WAITING_CQES, OP_ACTION, OP_CANCEL, OP_QUERY,
+    OP_STREAM_OPEN, OP_STREAM_READ, Sqe,
 };
 use nak_abi::route::split_route;
 use nak_abi::wire::{
-    MAX_HELD_SEND_BYTES, MAX_SQE_META_PAIRS, MAX_SQE_RECV_LEN, TRANSPORT_ERR_BUSY,
-    TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_OVERSIZED,
-    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS,
-    WIRE_OP_ACTION, WIRE_OP_QUERY, validate_meta_bytes,
+    CONTENT_UTF8, MAX_HELD_SEND_BYTES, MAX_SQE_META_PAIRS, MAX_SQE_RECV_LEN, MAX_STREAM_CHUNK_LEN,
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN,
+    TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT,
+    TRANSPORT_ERR_TOO_MANY_OPS, WIRE_OP_ACTION, WIRE_OP_QUERY, WIRE_OP_STREAM, validate_meta_bytes,
 };
 
 const MAX_HELD_BYTES: u64 = 48 * 1024 * 1024;
@@ -37,21 +38,24 @@ pub struct CallOrigin {
     pub slug: String,
 }
 
-/// Main-thread request table, byte-budget FIFO, and unread `Cqe` queue for one `Guest` instance. Created alongside
-/// its `Guest`, it cancels any dispatched network calls via `DropInstance` when dropped.
-// @INVARIANT `held_send` tracks `path + meta + body` across open calls, while `held_recv` reserves `recv_len` once started
-// and shrinks to `body.len()` until heap writeback returns, keeping `held_send + held_recv` an upper bound on Host
-// memory held for this instance
+/// Main-thread request table, open streams, byte-budget FIFO, and unread `Cqe` queue for one `Guest` instance. Created
+/// alongside its `Guest`, it cancels any dispatched requests via `DropInstance` when dropped.
+// @INVARIANT `held_send` tracks `path + meta + body` across open calls and open streams, while `held_recv` reserves
+// `recv_len` once a unary call starts and shrinks to `body.len()` until heap writeback returns. The bytes of a stream stay
+// out of `held_recv`, so `held_send + held_recv` bounds the unary Host memory of this instance
 #[rustfmt::skip]
 pub struct GuestNet {
-    instance            : u64,
-    origin              : Option<CallOrigin>,
-    ops                 : Vec<OpenOp>,
-    completions         : VecDeque<Completion>,
-    held_send           : u64,
-    held_recv           : u64,
-    has_dispatched_call : bool,
-    has_told_oversized  : bool,
+    instance           : u64,
+    origin             : Option<CallOrigin>,
+    ops                : Vec<OpenOp>,
+    /// Streams past an `OK` head, at most `MAX_OPEN_STREAMS` together with the opens in `ops`.
+    streams            : Vec<OpenStream>,
+    completions        : VecDeque<Completion>,
+    held_send          : u64,
+    held_recv          : u64,
+    last_handle        : u32,
+    has_sent_request   : bool,
+    has_told_oversized : bool,
 }
 
 impl GuestNet {
@@ -60,10 +64,12 @@ impl GuestNet {
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             origin,
             ops: Vec::new(),
+            streams: Vec::new(),
             completions: VecDeque::new(),
             held_send: 0,
             held_recv: 0,
-            has_dispatched_call: false,
+            last_handle: 0,
+            has_sent_request: false,
             has_told_oversized: false,
         }
     }
@@ -78,10 +84,12 @@ impl GuestNet {
 
     pub fn holds_ticket(&self, ticket: u64) -> bool {
         self.ops.iter().any(|op| op.ticket == ticket)
+            || self.streams.iter().any(|stream| stream.ticket == ticket)
     }
 
     /// Validates and queues a network submission or executes `OP_CANCEL` for this instance. Accepted unary calls enter
-    /// the waiting FIFO for `start_waiting`, while stream ops return immediate transport errors until stream support lands.
+    /// the waiting FIFO for `start_waiting`, an open goes to the network thread at once, and a read asks its stream for
+    /// one chunk.
     // @INVARIANT Reject duplicate open `user_data` tokens before checking `MAX_WAITING_CQES` so every accepted request maps
     // to a unique completion and a guest that stops draining completions cannot grow Host memory past `MAX_WAITING_CQES`
     pub fn submit(
@@ -94,6 +102,8 @@ impl GuestNet {
         if sqe.op == OP_CANCEL {
             if sqe.user_data != 0 {
                 self.cancel(sqe.user_data, log);
+            } else {
+                self.close_stream(sqe.handle, log);
             }
             return Ok(());
         }
@@ -109,14 +119,18 @@ impl GuestNet {
                 recv_len: sqe.recv_len,
             });
         }
-        let refusal = match sqe.op {
-            OP_QUERY | OP_ACTION => self.check_call(&entry),
-            OP_STREAM_READ => Some(TRANSPORT_ERR_INVALID_ARG),
-            _ => Some(TRANSPORT_ERR_NO_NETWORK_ORIGIN),
+        if sqe.op == OP_STREAM_READ {
+            return self.read_stream(&sqe, log);
+        }
+        let is_request = matches!(sqe.op, OP_QUERY | OP_ACTION | OP_STREAM_OPEN);
+        let refusal = if is_request {
+            self.check_request(&entry)
+        } else {
+            Some(TRANSPORT_ERR_NO_NETWORK_ORIGIN)
         };
         let path = String::from_utf8_lossy(entry.path);
         if let Some(code) = refusal {
-            let request_id = if matches!(sqe.op, OP_QUERY | OP_ACTION) {
+            let request_id = if is_request {
                 log.push(sqe.op, &path)
             } else {
                 0
@@ -126,6 +140,7 @@ impl GuestNet {
                 op: sqe.op,
                 recv_ptr: sqe.recv_ptr,
                 request_id,
+                handle: 0,
             };
             self.push_completion(answer, CallResult::fail(code), log);
             return Ok(());
@@ -142,10 +157,10 @@ impl GuestNet {
             timeout_ms => timeout_ms.min(MAX_TIMEOUT_MS),
         };
         let request = CallRequest {
-            wire_op: if sqe.op == OP_QUERY {
-                WIRE_OP_QUERY
-            } else {
-                WIRE_OP_ACTION
+            wire_op: match sqe.op {
+                OP_QUERY => WIRE_OP_QUERY,
+                OP_ACTION => WIRE_OP_ACTION,
+                _ => WIRE_OP_STREAM,
             },
             flags: sqe.flags,
             instance: self.instance,
@@ -158,6 +173,13 @@ impl GuestNet {
             timeout: Duration::from_millis(u64::from(timeout_ms)),
             deadline: now + Duration::from_millis(u64::from(timeout_ms)),
         };
+        let waiting = if sqe.op == OP_STREAM_OPEN {
+            (origin.net).call(&origin.remote, origin.pin, request, ticket);
+            self.has_sent_request = true;
+            None
+        } else {
+            Some(Box::new(request))
+        };
         let request_id = log.push(sqe.op, &path);
         self.held_send += held_send;
         self.ops.push(OpenOp {
@@ -169,7 +191,7 @@ impl GuestNet {
             held_send,
             request_id,
             path: wire_path,
-            waiting: Some(Box::new(request)),
+            waiting,
         });
         Ok(())
     }
@@ -189,7 +211,7 @@ impl GuestNet {
             }
             let request = op.waiting.take().expect("checked above");
             self.held_recv += recv_len;
-            self.has_dispatched_call = true;
+            self.has_sent_request = true;
             (origin.net).call(&origin.remote, origin.pin, *request, op.ticket);
         }
     }
@@ -223,8 +245,9 @@ impl GuestNet {
             .min()
     }
 
-    /// Queues the completion for `ticket` and returns `true` if the call was still open (dropping late results for
-    /// cancelled calls).
+    /// Queues the completion for `ticket` and returns `true` if its call or stream was still open (dropping late results
+    /// for cancelled ones). A stream receives one result for its head and one per chunk, buffering results that arrive
+    /// while paused until the next `OP_STREAM_READ`.
     pub fn complete(
         &mut self,
         ticket: u64,
@@ -232,10 +255,25 @@ impl GuestNet {
         log: &mut RequestLog,
         console: &mut ConsoleLog,
     ) -> bool {
+        if let Some(at) = self
+            .streams
+            .iter()
+            .position(|stream| stream.ticket == ticket)
+        {
+            self.streams[at].waiting.push_back(result);
+            if self.streams[at].read.is_some() && self.complete_read(at, log) {
+                self.start_waiting();
+            }
+            return true;
+        }
         let Some(at) = self.ops.iter().position(|op| op.ticket == ticket) else {
             return false;
         };
         let op = self.ops.remove(at);
+        if op.op == OP_STREAM_OPEN {
+            self.complete_open(op, result, log);
+            return true;
+        }
         let mut result = result;
         if result.body.len() > op.recv_len as usize {
             result = CallResult::fail(TRANSPORT_ERR_PROTOCOL_ERROR);
@@ -265,51 +303,241 @@ impl GuestNet {
         self.held_recv -= bytes;
     }
 
+    fn complete_open(&mut self, op: OpenOp, result: CallResult, log: &mut RequestLog) {
+        let mut result = result;
+        let mut is_more = result.flags & CQE_MORE != 0;
+        let max_len = op.recv_len.min(MAX_STREAM_CHUNK_LEN);
+        if result.body.len() > max_len as usize {
+            if is_more {
+                self.cancel_ticket(op.ticket);
+            }
+            result = CallResult::fail(TRANSPORT_ERR_PROTOCOL_ERROR);
+            is_more = false;
+        }
+        let mut answer = op.answer();
+        if is_more {
+            answer.handle = self.create_handle();
+            self.streams.push(OpenStream {
+                handle: answer.handle,
+                ticket: op.ticket,
+                held_send: op.held_send,
+                request_id: op.request_id,
+                read: None,
+                waiting: VecDeque::new(),
+            });
+            self.push_completion(answer, result, log);
+        } else {
+            self.held_send -= op.held_send;
+            self.push_completion(answer, result, log);
+            self.start_waiting();
+        }
+    }
+
+    // Returns whether the stream ended. The caller starts the FIFO, since a read that `apply_sqes` completes leaves that
+    // to the end of the adoption
+    fn complete_read(&mut self, at: usize, log: &mut RequestLog) -> bool {
+        let stream = &mut self.streams[at];
+        let read = stream.read.take().expect("a read is out");
+        let result = take_waiting(&mut stream.waiting, read.recv_len);
+        let is_more = result.flags & CQE_MORE != 0;
+        let answer = Answer {
+            user_data: read.user_data,
+            op: OP_STREAM_READ,
+            recv_ptr: read.recv_ptr,
+            request_id: stream.request_id,
+            handle: if is_more { stream.handle } else { 0 },
+        };
+        self.push_completion(answer, result, log);
+        if !is_more {
+            let stream = self.streams.remove(at);
+            self.held_send -= stream.held_send;
+        }
+        !is_more
+    }
+
+    fn read_stream(&mut self, sqe: &Sqe, log: &mut RequestLog) -> Result<(), RequestError> {
+        let mut answer = Answer {
+            user_data: sqe.user_data,
+            op: OP_STREAM_READ,
+            recv_ptr: sqe.recv_ptr,
+            request_id: 0,
+            handle: 0,
+        };
+        let Some(at) = self
+            .streams
+            .iter()
+            .position(|stream| stream.handle == sqe.handle)
+        else {
+            self.push_completion(answer, CallResult::fail(TRANSPORT_ERR_INVALID_ARG), log);
+            return Ok(());
+        };
+        let has_waiting_chunk = (self.completions.iter()).any(|completion| {
+            let cqe = &completion.cqe;
+            completion.from_stream
+                && cqe.handle == sqe.handle
+                && cqe.outcome != CQE_OUTCOME_CANCELLED
+        });
+        if self.streams[at].read.is_some() || has_waiting_chunk {
+            return Err(RequestError::SecondRead(sqe.handle));
+        }
+        if self.count_in_flight() >= MAX_IN_FLIGHT_OPS {
+            answer.handle = sqe.handle;
+            let refused = CallResult {
+                flags: CQE_MORE,
+                ..CallResult::fail(TRANSPORT_ERR_TOO_MANY_OPS)
+            };
+            self.push_completion(answer, refused, log);
+            return Ok(());
+        }
+        let stream = &mut self.streams[at];
+        stream.read = Some(StreamRead {
+            user_data: sqe.user_data,
+            recv_ptr: sqe.recv_ptr,
+            recv_len: sqe.recv_len,
+        });
+        if !stream.waiting.is_empty() {
+            self.complete_read(at, log);
+        } else if let Some(origin) = &self.origin {
+            let max_len = sqe.recv_len.min(MAX_STREAM_CHUNK_LEN);
+            origin.net.read_stream(stream.ticket, max_len);
+        }
+        Ok(())
+    }
+
     // Cancelling any undelivered request produces a single `Cancelled` completion regardless of network timing and frees
     // both `user_data` and the `recv` interval immediately for later submissions in the same frame
     fn cancel(&mut self, user_data: u64, log: &mut RequestLog) {
-        let cancelled = CallResult {
-            outcome: CQE_OUTCOME_CANCELLED,
-            body_len_hint: u32::MAX,
-            ..CallResult::default()
-        };
         if let Some(at) = self.ops.iter().position(|op| op.user_data == user_data) {
             let op = self.ops.remove(at);
             self.held_send -= op.held_send;
             if op.waiting.is_none() {
-                self.held_recv -= u64::from(op.recv_len);
-                if let Some(origin) = &self.origin {
-                    origin.net.cancel(op.ticket);
+                if op.op != OP_STREAM_OPEN {
+                    self.held_recv -= u64::from(op.recv_len);
                 }
+                self.cancel_ticket(op.ticket);
             }
-            self.push_completion(op.answer(), cancelled, log);
+            self.push_completion(op.answer(), build_cancelled(0), log);
+            return;
+        }
+        let reading = (self.streams.iter_mut()).find(|stream| {
+            stream
+                .read
+                .as_ref()
+                .is_some_and(|read| read.user_data == user_data)
+        });
+        if let Some(stream) = reading {
+            let read = stream.read.take().expect("found by its read");
+            let answer = Answer {
+                user_data,
+                op: OP_STREAM_READ,
+                recv_ptr: read.recv_ptr,
+                request_id: 0,
+                handle: stream.handle,
+            };
+            let ticket = stream.ticket;
+            if let Some(origin) = &self.origin {
+                origin.net.read_stream(ticket, 0);
+            }
+            self.push_completion(answer, build_cancelled(CQE_MORE), log);
             return;
         }
         let waiting = (self.completions.iter_mut()).find(|completion| {
             completion.cqe.user_data == user_data && completion.cqe.outcome != CQE_OUTCOME_CANCELLED
         });
-        if let Some(completion) = waiting {
+        let Some(completion) = waiting else {
+            return;
+        };
+        if !completion.from_stream {
             self.held_recv -= completion.body.len() as u64;
-            completion.cqe = build_cqe(completion.cqe.user_data, completion.cqe.op, &cancelled);
-            completion.body = Vec::new();
-            log.finish(completion.request_id, &completion.cqe);
+        }
+        let cqe = completion.cqe;
+        let opens_stream = cqe.op == OP_STREAM_OPEN && cqe.handle != 0;
+        let keeps_stream = cqe.op == OP_STREAM_READ && cqe.handle != 0;
+        let flags = if keeps_stream { CQE_MORE } else { 0 };
+        completion.cqe = Cqe {
+            handle: if keeps_stream { cqe.handle } else { 0 },
+            ..build_cqe(cqe.user_data, cqe.op, &build_cancelled(flags))
+        };
+        completion.body = Vec::new();
+        if cqe.op != OP_QUERY && cqe.op != OP_ACTION {
+            log.drop_bytes(completion.request_id, cqe.bytes_written);
+        }
+        if !keeps_stream && cqe.op != OP_STREAM_READ {
+            log.update(completion.request_id, &completion.cqe);
+        }
+        if opens_stream {
+            self.close_stream(cqe.handle, log);
+        }
+    }
+
+    fn close_stream(&mut self, handle: u32, log: &mut RequestLog) {
+        let Some(at) = self
+            .streams
+            .iter()
+            .position(|stream| stream.handle == handle)
+        else {
+            return;
+        };
+        let stream = self.streams.remove(at);
+        self.held_send -= stream.held_send;
+        self.cancel_ticket(stream.ticket);
+        let cancelled = build_cancelled(0);
+        for completion in &mut self.completions {
+            if completion.from_stream && completion.cqe.handle == handle {
+                log.drop_bytes(stream.request_id, completion.cqe.bytes_written);
+                completion.cqe = build_cqe(completion.cqe.user_data, completion.cqe.op, &cancelled);
+                completion.body = Vec::new();
+            }
+        }
+        match stream.read {
+            Some(read) => {
+                let answer = Answer {
+                    user_data: read.user_data,
+                    op: OP_STREAM_READ,
+                    recv_ptr: read.recv_ptr,
+                    request_id: stream.request_id,
+                    handle: 0,
+                };
+                self.push_completion(answer, cancelled, log);
+            }
+            None => log.update(stream.request_id, &build_cqe(0, OP_STREAM_OPEN, &cancelled)),
         }
     }
 
     fn push_completion(&mut self, answer: Answer, result: CallResult, log: &mut RequestLog) {
-        let cqe = build_cqe(answer.user_data, answer.op, &result);
-        log.finish(answer.request_id, &cqe);
+        let cqe = Cqe {
+            handle: answer.handle,
+            ..build_cqe(answer.user_data, answer.op, &result)
+        };
+        log.update(answer.request_id, &cqe);
         self.completions.push_back(Completion {
             cqe,
             recv_ptr: answer.recv_ptr,
             request_id: answer.request_id,
             body: result.body,
+            from_stream: matches!(answer.op, OP_STREAM_OPEN | OP_STREAM_READ),
         });
+    }
+
+    fn cancel_ticket(&self, ticket: u64) {
+        if let Some(origin) = &self.origin {
+            origin.net.cancel(ticket);
+        }
+    }
+
+    fn create_handle(&mut self) -> u32 {
+        loop {
+            self.last_handle = self.last_handle.wrapping_add(1).max(1);
+            let handle = self.last_handle;
+            if self.streams.iter().all(|stream| stream.handle != handle) {
+                return handle;
+            }
+        }
     }
 
     // Stage-table checks that complete immediately with a transport error (`InvalidArg` before `NoNetworkOrigin`).
     // Validates the full path including `#fragment` before stripping the fragment for the wire
-    fn check_call(&self, entry: &SqeEntry<'_>) -> Option<u32> {
+    fn check_request(&self, entry: &SqeEntry<'_>) -> Option<u32> {
         let is_valid_path = str::from_utf8(entry.path)
             .is_ok_and(|path| path.starts_with('/') && split_route(path).check().is_ok());
         if !is_valid_path || validate_meta_bytes(entry.meta, MAX_SQE_META_PAIRS, true).is_err() {
@@ -318,24 +546,49 @@ impl GuestNet {
         if self.origin.is_none() {
             return Some(TRANSPORT_ERR_NO_NETWORK_ORIGIN);
         }
-        if self.ops.len() >= MAX_IN_FLIGHT_OPS {
+        let opens_past_limit =
+            entry.sqe.op == OP_STREAM_OPEN && self.count_open_streams() >= MAX_OPEN_STREAMS;
+        if self.count_in_flight() >= MAX_IN_FLIGHT_OPS || opens_past_limit {
             return Some(TRANSPORT_ERR_TOO_MANY_OPS);
         }
-        if self.held_send + calculate_send_bytes(entry) > u64::from(MAX_HELD_SEND_BYTES) {
+        let send_bytes = calculate_send_bytes(entry);
+        let opens_past_held = entry.sqe.op == OP_STREAM_OPEN
+            && self.held_send + self.held_recv + send_bytes > MAX_HELD_BYTES;
+        if self.held_send + send_bytes > u64::from(MAX_HELD_SEND_BYTES) || opens_past_held {
             return Some(TRANSPORT_ERR_BUSY);
         }
         None
     }
 
+    fn count_in_flight(&self) -> usize {
+        self.ops.len()
+            + self
+                .streams
+                .iter()
+                .filter(|stream| stream.read.is_some())
+                .count()
+    }
+
+    fn count_open_streams(&self) -> usize {
+        self.streams.len() + self.ops.iter().filter(|op| op.op == OP_STREAM_OPEN).count()
+    }
+
     fn is_open(&self, user_data: u64) -> bool {
         self.ops.iter().any(|op| op.user_data == user_data)
+            || (self.streams.iter()).any(|stream| {
+                stream
+                    .read
+                    .as_ref()
+                    .is_some_and(|read| read.user_data == user_data)
+            })
             || (self.completions.iter()).any(|completion| {
                 completion.cqe.user_data == user_data
                     && completion.cqe.outcome != CQE_OUTCOME_CANCELLED
             })
     }
 
-    // Check half-open `u64` intervals across open calls and queued completions still holding unwritten body bytes
+    // Check half-open `u64` intervals across open calls, active stream reads, and queued completions still holding
+    // unwritten body bytes
     fn overlaps_recv(&self, recv_ptr: u32, recv_len: u32) -> bool {
         if recv_len == 0 {
             return false;
@@ -349,6 +602,11 @@ impl GuestNet {
         self.ops
             .iter()
             .any(|op| overlaps(op.recv_ptr, u64::from(op.recv_len)))
+            || (self
+                .streams
+                .iter()
+                .filter_map(|stream| stream.read.as_ref()))
+            .any(|read| overlaps(read.recv_ptr, u64::from(read.recv_len)))
             || (self.completions.iter())
                 .any(|completion| overlaps(completion.recv_ptr, completion.body.len() as u64))
     }
@@ -356,7 +614,7 @@ impl GuestNet {
 
 impl Drop for GuestNet {
     fn drop(&mut self) {
-        if self.has_dispatched_call
+        if self.has_sent_request
             && let Some(origin) = &self.origin
         {
             origin.net.drop_instance(self.instance);
@@ -364,7 +622,7 @@ impl Drop for GuestNet {
     }
 }
 
-/// Bounded ring of recent unary calls displayed in the DevTools Network tab.
+/// Bounded ring of recent calls and streams displayed in the DevTools Network tab.
 #[derive(Default)]
 pub struct RequestLog {
     rows: VecDeque<RequestRow>,
@@ -386,6 +644,7 @@ impl RequestLog {
     pub fn cancel_open_rows(&mut self) {
         for row in self.rows.iter_mut().filter(|row| row.elapsed.is_none()) {
             row.outcome = CQE_OUTCOME_CANCELLED;
+            row.is_streaming = false;
             row.elapsed = Some(row.started.elapsed());
         }
     }
@@ -404,16 +663,32 @@ impl RequestLog {
             outcome: 0,
             code: 0,
             bytes: 0,
+            is_streaming: false,
             elapsed: None,
         });
         self.last_id
     }
 
-    fn finish(&mut self, id: u64, completion: &Cqe) {
+    fn drop_bytes(&mut self, id: u64, bytes: u32) {
         if let Some(row) = self.rows.iter_mut().rev().find(|row| row.id == id) {
-            row.outcome = completion.outcome;
-            row.code = completion.code;
-            row.bytes = completion.bytes_written;
+            row.bytes = row.bytes.saturating_sub(u64::from(bytes));
+        }
+    }
+
+    fn update(&mut self, id: u64, completion: &Cqe) {
+        let Some(row) = self.rows.iter_mut().rev().find(|row| row.id == id) else {
+            return;
+        };
+        let bytes = u64::from(completion.bytes_written);
+        row.outcome = completion.outcome;
+        row.code = completion.code;
+        if row.op == OP_STREAM_OPEN {
+            row.bytes += bytes;
+        } else {
+            row.bytes = bytes;
+        }
+        row.is_streaming = completion.flags & CQE_MORE != 0;
+        if !row.is_streaming {
             row.elapsed = Some(row.started.elapsed());
         }
     }
@@ -422,15 +697,18 @@ impl RequestLog {
 #[rustfmt::skip]
 pub struct RequestRow {
     /// Monotonic log sequence number within this guest instance, starting at `1`.
-    pub id      : u64,
-    pub op      : u16,
-    pub path    : String,
-    pub started : Instant,
-    pub outcome : u8,
-    pub code    : u32,
-    pub bytes   : u32,
+    pub id           : u64,
+    pub op           : u16,
+    pub path         : String,
+    pub started      : Instant,
+    pub outcome      : u8,
+    pub code         : u32,
+    /// Bytes of the answer, or of all chunks of a stream.
+    pub bytes        : u64,
+    /// Whether the row is a stream between its `OK` head and its end.
+    pub is_streaming : bool,
     /// Elapsed time from submission to completion, or `None` while in flight.
-    pub elapsed : Option<Duration>,
+    pub elapsed      : Option<Duration>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -438,6 +716,7 @@ pub enum RequestError {
     DuplicateUserData(u64),
     TooManyCompletions,
     OverlappingRecv { recv_ptr: u32, recv_len: u32 },
+    SecondRead(u32),
 }
 
 impl fmt::Display for RequestError {
@@ -455,6 +734,10 @@ impl fmt::Display for RequestError {
             Self::OverlappingRecv { recv_ptr, recv_len } => write!(
                 f,
                 "the guest submitted a recv buffer of {recv_len} bytes at {recv_ptr:#x} that overlaps the buffer of an open request"
+            ),
+            Self::SecondRead(handle) => write!(
+                f,
+                "the guest submitted a second read on stream {handle} while an earlier read is still open"
             ),
         }
     }
@@ -482,16 +765,38 @@ impl OpenOp {
             op: self.op,
             recv_ptr: self.recv_ptr,
             request_id: self.request_id,
+            handle: 0,
         }
     }
 }
 
-/// Destination metadata (`user_data`, opcode, `recv_ptr`, and `RequestLog` row id) for a queued completion.
-struct Answer {
+/// Active stream past its `OK` head, retained until the stream ends or closes.
+#[rustfmt::skip]
+struct OpenStream {
+    handle     : u32,
+    ticket     : u64,
+    /// Send bytes of the open, held until the stream ends.
+    held_send  : u64,
+    request_id : u64,
+    read       : Option<StreamRead>,
+    /// Results buffered while a read is absent, ordered oldest first for subsequent reads.
+    waiting    : VecDeque<CallResult>,
+}
+
+struct StreamRead {
     user_data: u64,
-    op: u16,
     recv_ptr: u32,
-    request_id: u64,
+    recv_len: u32,
+}
+
+/// Destination metadata (`user_data`, opcode, `recv_ptr`, `RequestLog` row id and stream handle) for a queued completion.
+#[rustfmt::skip]
+struct Answer {
+    user_data  : u64,
+    op         : u16,
+    recv_ptr   : u32,
+    request_id : u64,
+    handle     : u32,
 }
 
 fn build_cqe(user_data: u64, op: u16, result: &CallResult) -> Cqe {
@@ -508,13 +813,51 @@ fn build_cqe(user_data: u64, op: u16, result: &CallResult) -> Cqe {
     }
 }
 
+fn build_cancelled(flags: u16) -> CallResult {
+    CallResult {
+        outcome: CQE_OUTCOME_CANCELLED,
+        flags,
+        body_len_hint: u32::MAX,
+        ..CallResult::default()
+    }
+}
+
 fn calculate_send_bytes(entry: &SqeEntry<'_>) -> u64 {
     (entry.path.len() + entry.meta.len() + entry.body.len()) as u64
 }
 
+fn take_waiting(waiting: &mut VecDeque<CallResult>, recv_len: u32) -> CallResult {
+    let mut result = waiting.pop_front().expect("a result waits");
+    let len = recv_len as usize;
+    if result.body.len() <= len {
+        return result;
+    }
+    let is_text = result.content_type == CONTENT_UTF8 && recv_len >= MAX_UTF8_LEN;
+    let cut = if is_text {
+        find_whole_len(&result.body[..len])
+    } else {
+        len
+    };
+    let mut body = std::mem::take(&mut result.body);
+    let mut rest = CallResult {
+        body: body.split_off(if cut == 0 { len } else { cut }),
+        ..result.clone()
+    };
+    result.body = body;
+    for part in [&mut result, &mut rest] {
+        part.flags &= !CQE_UTF8;
+        if str::from_utf8(&part.body).is_ok() {
+            part.flags |= CQE_UTF8;
+        }
+    }
+    waiting.push_front(rest);
+    result
+}
+
 #[cfg(test)]
 impl RequestLog {
-    /// Fills the log past capacity with worst-case path and status lengths for panel layout tests.
+    /// Fills the log past capacity with worst-case path and status lengths for panel layout tests, the last row an open
+    /// stream.
     pub fn fill_longest(&mut self) {
         let path = format!("/{}", "w".repeat(nak_abi::wire::MAX_ROUTE_LEN - 1));
         for _ in 0..=LOGGED_REQUESTS {
@@ -525,7 +868,17 @@ impl RequestLog {
                 bytes_written: u32::MAX,
                 ..Cqe::default()
             };
-            self.finish(id, &completion);
+            self.update(id, &completion);
+        }
+        let id = self.push(OP_STREAM_OPEN, &path);
+        let chunk = Cqe {
+            flags: CQE_MORE,
+            code: u32::MAX,
+            bytes_written: u32::MAX,
+            ..Cqe::default()
+        };
+        for _ in 0..3 {
+            self.update(id, &chunk);
         }
     }
 }

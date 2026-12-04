@@ -1412,12 +1412,17 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
             recv_len: 0,
             ..network(OP_ACTION, 2)
         },
-        network(OP_STREAM_OPEN, 3),
+        Sqe {
+            meta_ptr: path_at,
+            meta_len: 2,
+            send_ptr: path_at,
+            send_len: 2,
+            ..network(OP_STREAM_OPEN, 3)
+        },
         Sqe {
             user_data: 4,
             op: OP_STREAM_READ,
             handle: 9,
-            timeout_ms: 500,
             recv_ptr: recv_at,
             recv_len: 64,
             ..Sqe::default()
@@ -1449,13 +1454,14 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
     let expected: Vec<_> = (valid.iter())
         .map(|sqe| match sqe.op {
             OP_NAVIGATE_ROUTE | OP_QUERY | OP_ACTION => (*sqe, b"/a".to_vec()),
+            OP_STREAM_OPEN => (*sqe, b"/a/a/a".to_vec()),
             _ => (*sqe, Vec::new()),
         })
         .collect();
     let read = read_sqe_table(&mut arena, table_at, &valid, valid.len() as u16);
     assert_eq!(read, [Ok(expected.clone()), Ok(expected)]);
 
-    let refused: [(usize, SqeEdit); 24] = [
+    let refused: [(usize, SqeEdit); 25] = [
         (0, |sqe| sqe.user_data = 0),
         (0, |sqe| sqe.flags = SQE_REPLACE_ROUTE),
         (0, |sqe| sqe.recv_ptr = 8),
@@ -1474,6 +1480,7 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
         (2, |sqe| sqe.handle = 1),
         (3, |sqe| sqe.handle = 0),
         (3, |sqe| sqe.flags = SQE_QUIC_ONLY),
+        (3, |sqe| sqe.timeout_ms = 1),
         (4, |sqe| sqe.handle = 3),
         (4, |sqe| sqe.timeout_ms = 1),
         (4, |sqe| sqe.user_data = 0),

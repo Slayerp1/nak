@@ -7,21 +7,23 @@ use bytes::Bytes;
 
 use nak_abi::nak_file::MAX_SYM_SIZE;
 use nak_abi::queue::{
-    CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY,
+    CQE_MORE, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, SQE_DROP_ERROR_BODY, SQE_NO_0RTT,
+    SQE_QUIC_ONLY,
 };
 use nak_abi::route::split_route;
 use nak_abi::wire::{
-    ERR_BODY_IGNORED, ERR_CANCELLED, ERR_OVERSIZED, FLIGHT1_CATALOG_FOLLOWS,
+    CONTENT_UTF8, ERR_BODY_IGNORED, ERR_CANCELLED, ERR_OVERSIZED, FLIGHT1_CATALOG_FOLLOWS,
     FLIGHT1_HAS_ROUTE_PAYLOAD, FLIGHT1_NAK_FOLLOWS, FLIGHT1_NAK_UP_TO_DATE, FLIGHT1_NOT_FOUND,
     FLIGHT1_RETRY_1RTT, Flight1RequestHeader, Flight1ResponseHeader, MAX_0RTT_REPLAY_BYTES,
-    MAX_SLUG_LEN, MUX_FILE_INITIAL_CREDIT, NAK1_WIRE_VERSION, OUTCOME_GATEWAY_ERROR, OUTCOME_OK,
-    OUTCOME_RETRY_1RTT, REQ_FLAG_0RTT, RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY,
-    TRANSPORT_ERR_OVERSIZED, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_OPEN_APP, WIRE_OP_QUERY,
-    is_valid_slug, validate_flight1_response_header, validate_response_header,
+    MAX_SLUG_LEN, MAX_STREAM_CHUNK_LEN, MUX_FILE_INITIAL_CREDIT, NAK1_WIRE_VERSION,
+    OUTCOME_GATEWAY_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT, REQ_FLAG_0RTT, RequestHeader,
+    ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_OVERSIZED, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM,
+    WIRE_OP_OPEN_APP, WIRE_OP_QUERY, WIRE_OP_STREAM, is_valid_slug,
+    validate_flight1_response_header, validate_response_header,
 };
 
 use super::connection::StreamKey;
-use super::{CallRequest, CallResult, LoadError};
+use super::{CallRequest, CallResult, LoadError, MAX_UTF8_LEN, find_whole_len};
 use crate::pins::HostPin;
 use nak_transport::Transport;
 
@@ -38,6 +40,18 @@ pub(super) enum JobKind {
     Load,
     Symbols { slug: String },
     Call(Box<CallRequest>),
+    Stream(Box<CallRequest>),
+}
+
+impl JobKind {
+    /// Selects `JobKind::Stream` for `WIRE_OP_STREAM` and `JobKind::Call` for unary guest requests.
+    pub(super) fn from_request(request: Box<CallRequest>) -> Self {
+        if request.wire_op == WIRE_OP_STREAM {
+            Self::Stream(request)
+        } else {
+            Self::Call(request)
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -50,7 +64,8 @@ pub(super) struct Sent {
 pub(super) struct Job {
     pub(super) ticket         : u64,
     pub(super) started        : Instant,
-    pub(super) deadline       : Instant,
+    /// The deadline of the answer, which an `OK` head of a stream clears.
+    pub(super) deadline       : Option<Instant>,
     pub(super) sent           : Option<Sent>,
     pub(super) tx_bytes       : usize,
     pub(super) rx_bytes       : usize,
@@ -77,13 +92,13 @@ pub(super) struct Job {
 impl Job {
     pub(super) fn new(ticket: u64, kind: JobKind, route: &str, now: Instant) -> Self {
         let deadline = match &kind {
-            JobKind::Call(call) => call.deadline,
+            JobKind::Call(call) | JobKind::Stream(call) => call.deadline,
             JobKind::Load | JobKind::Symbols { .. } => now + LOAD_TIMEOUT,
         };
         Self {
             ticket,
             started: now,
-            deadline,
+            deadline: Some(deadline),
             sent: None,
             tx_bytes: 0,
             rx_bytes: 0,
@@ -128,7 +143,7 @@ impl Job {
                 };
                 [&header.to_le_bytes()[..], slug.as_bytes()].concat()
             }
-            JobKind::Call(call) => {
+            JobKind::Call(call) | JobKind::Stream(call) => {
                 let header = RequestHeader {
                     wire_version: NAK1_WIRE_VERSION,
                     wire_op: call.wire_op,
@@ -147,24 +162,27 @@ impl Job {
 
     pub(super) fn request_body(&self) -> Bytes {
         match &self.kind {
-            JobKind::Call(call) => call.body.clone(),
+            JobKind::Call(call) | JobKind::Stream(call) => call.body.clone(),
             JobKind::Load | JobKind::Symbols { .. } => Bytes::new(),
         }
     }
 
     /// Initial TCP response stream credit. Calls grant `recv_len + 1` bytes so responses exceeding `recv_len` are detected
-    /// without buffering more.
+    /// without buffering more, and a stream grants the window that its chunks return at the hand-off.
     pub(super) fn calculate_response_credit(&self) -> u32 {
         match &self.kind {
             JobKind::Call(call) => call.recv_len + 1,
+            JobKind::Stream(_) => MAX_STREAM_CHUNK_LEN,
             JobKind::Load | JobKind::Symbols { .. } => MUX_FILE_INITIAL_CREDIT,
         }
     }
 
     /// Target TCP stream credit window replenished after consuming bytes (`0` for calls, which grant credit once on open).
+    /// A stream whose head is not `OK` reads its answer within `recv_len` as a call does.
     pub(super) fn read_window(&self) -> u32 {
         match &self.kind {
             JobKind::Call(_) => 0,
+            JobKind::Stream(call) => call.recv_len.min(MAX_STREAM_CHUNK_LEN) + 1,
             JobKind::Load | JobKind::Symbols { .. } => MUX_FILE_INITIAL_CREDIT,
         }
     }
@@ -176,6 +194,7 @@ impl Job {
         }
         match &self.kind {
             JobKind::Load | JobKind::Symbols { .. } => true,
+            JobKind::Stream(_) => false,
             JobKind::Call(call) => {
                 let len = REQUEST_SIZE + call.slug.len() + call.path.len() + call.body.len();
                 call.wire_op == WIRE_OP_QUERY
@@ -187,12 +206,25 @@ impl Job {
     }
 
     pub(super) fn is_quic_only(&self) -> bool {
-        matches!(&self.kind, JobKind::Call(call) if call.flags & SQE_QUIC_ONLY != 0)
+        match &self.kind {
+            JobKind::Call(call) | JobKind::Stream(call) => call.flags & SQE_QUIC_ONLY != 0,
+            JobKind::Load | JobKind::Symbols { .. } => false,
+        }
     }
 
-    /// Returns `true` when the request timeout exceeds `LONG_CALL_TIMEOUT` and requires connection keep-alive pings.
+    /// Returns `true` for a stream and for a request whose timeout exceeds `LONG_CALL_TIMEOUT`, which need connection
+    /// keep-alive pings.
     pub(super) fn needs_keep_alive(&self) -> bool {
-        matches!(&self.kind, JobKind::Call(call) if call.timeout > LONG_CALL_TIMEOUT)
+        match &self.kind {
+            JobKind::Call(call) => call.timeout > LONG_CALL_TIMEOUT,
+            JobKind::Stream(_) => true,
+            JobKind::Load | JobKind::Symbols { .. } => false,
+        }
+    }
+
+    /// Returns `true` for a call or a stream of a guest, whose pin binds the job and leaves the origin alone.
+    pub(super) fn is_guest_request(&self) -> bool {
+        matches!(&self.kind, JobKind::Call(_) | JobKind::Stream(_))
     }
 
     pub(super) fn is_action(&self) -> bool {
@@ -201,15 +233,96 @@ impl Job {
 
     pub(super) fn instance(&self) -> Option<u64> {
         match &self.kind {
-            JobKind::Call(call) => Some(call.instance),
+            JobKind::Call(call) | JobKind::Stream(call) => Some(call.instance),
             JobKind::Load | JobKind::Symbols { .. } => None,
         }
     }
 
     /// Returns `true` when a stream reset with `ERR_BUSY` is safe to retry. `nakd` emits `ERR_BUSY` resets after running
-    /// the handler, so `ACTION` requests do not retry.
+    /// the handler, so `ACTION` requests do not retry, and a stream past its head ends with the reset.
     pub(super) fn retries_busy_reset(&self) -> bool {
-        !self.is_action()
+        !self.is_action() && !self.is_streaming()
+    }
+
+    /// Returns `true` for a stream past its `OK` head, whose bytes wait in the job until the guest reads them.
+    pub(super) fn is_streaming(&self) -> bool {
+        matches!(
+            &self.body,
+            Some(Body {
+                kind: BodyKind::Stream { .. },
+                ..
+            })
+        )
+    }
+
+    /// Returns `true` once the initial `OK` head of a stream has been handed off to its View.
+    pub(super) fn has_handed_stream_head(&self) -> bool {
+        matches!(
+            &self.body,
+            Some(Body {
+                kind: BodyKind::Stream {
+                    has_handed_head: true,
+                    ..
+                },
+                ..
+            })
+        )
+    }
+
+    /// Updates the requested chunk size on a stream past its head (`0` when paused) and returns the remaining bytes the
+    /// transport may read into `self.body`.
+    pub(super) fn set_stream_demand(&mut self, max_len: u32) -> usize {
+        let Some(Body {
+            kind: BodyKind::Stream { demand, .. },
+            bytes,
+            ..
+        }) = &mut self.body
+        else {
+            return 0;
+        };
+        *demand = max_len;
+        (max_len as usize).saturating_sub(bytes.len())
+    }
+
+    /// Pops the next due result for a stream past its head (the initial head with any accompanying bytes, each requested
+    /// chunk, and the final empty completion once all bytes have been delivered). Trims `CONTENT_UTF8` chunks to a whole
+    /// code point and retains any trailing incomplete bytes for the next read.
+    pub(super) fn take_stream_result(&mut self) -> Option<CallResult> {
+        let Some(Body {
+            kind:
+                BodyKind::Stream {
+                    header,
+                    demand,
+                    has_handed_head,
+                    has_fin,
+                },
+            bytes,
+            ..
+        }) = &mut self.body
+        else {
+            return None;
+        };
+        if bytes.is_empty() && *has_fin {
+            return Some(build_answer(header, Vec::new()));
+        }
+        let mut len = bytes.len().min(*demand as usize);
+        let is_text = header.content_type == CONTENT_UTF8;
+        let takes_last_bytes = *has_fin && len == bytes.len();
+        if is_text && *demand >= MAX_UTF8_LEN && !takes_last_bytes {
+            len = find_whole_len(&bytes[..len]);
+        }
+        if *has_handed_head && (len == 0 || *demand == 0) {
+            return None;
+        }
+        let chunk = bytes.drain(..len).collect();
+        let ends_at_head = !*has_handed_head && *has_fin && bytes.is_empty();
+        *demand = 0;
+        *has_handed_head = true;
+        let mut result = build_answer(header, chunk);
+        if !ends_at_head {
+            result.flags |= CQE_MORE;
+        }
+        Some(result)
     }
 
     pub(super) fn mark_sent(&mut self, sent: Sent, tx_bytes: usize) {
@@ -241,7 +354,9 @@ impl Job {
                     read_load_head(&self.head, may_retry, is_root)
                 }
                 JobKind::Symbols { .. } => read_symbols_head(&self.head, may_retry),
-                JobKind::Call(call) => read_call_head(&self.head, call, may_retry),
+                JobKind::Call(call) | JobKind::Stream(call) => {
+                    read_call_head(&self.head, call, may_retry)
+                }
             };
             let body = match step {
                 HeadStep::Waiting => return JobProgress::Waiting,
@@ -251,10 +366,22 @@ impl Job {
                 HeadStep::Done(reply) => return JobProgress::Done(reply),
                 HeadStep::Body(body) => body,
             };
+            if matches!(body.kind, BodyKind::Stream { .. }) {
+                self.deadline = None;
+            }
             let early_body = self.head.split_off(body.head_len);
             self.body.insert(body).bytes.extend_from_slice(&early_body);
         }
         let body = self.body.as_mut().expect("body initialized above");
+        if matches!(body.kind, BodyKind::Stream { .. }) {
+            if body.bytes.len() + rest.len() > body.len {
+                return self.fail(LoadError::Protocol(
+                    "stream sent past its window".to_owned(),
+                ));
+            }
+            body.bytes.extend_from_slice(rest);
+            return JobProgress::Waiting;
+        }
         if body.bytes.len() + rest.len() > body.len {
             if body.ends_at_fin {
                 return JobProgress::Done(Reply::Call {
@@ -274,6 +401,14 @@ impl Job {
     }
 
     pub(super) fn end(&mut self) -> JobProgress {
+        if let Some(Body {
+            kind: BodyKind::Stream { has_fin, .. },
+            ..
+        }) = &mut self.body
+        {
+            *has_fin = true;
+            return JobProgress::Waiting;
+        }
         if self.body.as_ref().is_some_and(|body| body.ends_at_fin) {
             return self.finish_body();
         }
@@ -304,12 +439,13 @@ impl Job {
                 result: build_answer(&header, bytes),
                 stop_code: ERR_CANCELLED,
             },
+            BodyKind::Stream { .. } => unreachable!("a stream hands its bytes on as chunks"),
         })
     }
 
     fn fail(&self, error: LoadError) -> JobProgress {
         match self.kind {
-            JobKind::Load | JobKind::Call(_) => JobProgress::Failed(error),
+            JobKind::Load | JobKind::Call(_) | JobKind::Stream(_) => JobProgress::Failed(error),
             JobKind::Symbols { .. } => JobProgress::Done(Reply::Symbols(None)),
         }
     }
@@ -390,10 +526,22 @@ impl Body {
 }
 
 enum BodyKind {
-    Image { slug: String },
+    Image {
+        slug: String,
+    },
     Catalog,
     Symbols,
-    Call { header: ResponseHeader },
+    Call {
+        header: ResponseHeader,
+    },
+    /// Active stream past its `OK` head, tracking the current read demand (`0` while paused), whether the initial head
+    /// has been handed off, and whether the peer sent `FIN`.
+    Stream {
+        header: ResponseHeader,
+        demand: u32,
+        has_handed_head: bool,
+        has_fin: bool,
+    },
 }
 
 // `nakd` answers a catalog only for the path `/`, so a catalog for any other path fails before its body is read
@@ -479,7 +627,8 @@ fn read_symbols_head(head: &[u8], may_retry: bool) -> HeadStep {
 }
 
 // Check `RETRY_1RTT` and gateway `Busy` first, then complete immediately with `ERR_BODY_IGNORED` on dropped error
-// bodies or zero-capacity `ACTION` calls before rejecting an oversized `body_len_hint`
+// bodies or zero-capacity `ACTION` calls before rejecting an oversized `body_len_hint`. The answer of a stream open is
+// capped at one chunk whatever its outcome, since its bytes stay out of the unary budget of the View
 fn read_call_head(head: &[u8], call: &CallRequest, may_retry: bool) -> HeadStep {
     let Some(header) = head.first_chunk::<RESPONSE_SIZE>() else {
         return HeadStep::Waiting;
@@ -510,11 +659,32 @@ fn read_call_head(head: &[u8], call: &CallRequest, may_retry: bool) -> HeadStep 
         }
         _ => {}
     }
+    let is_stream = call.wire_op == WIRE_OP_STREAM;
+    let recv_len = if is_stream {
+        call.recv_len.min(MAX_STREAM_CHUNK_LEN)
+    } else {
+        call.recv_len
+    };
+    if is_stream && header.outcome == OUTCOME_OK {
+        let kind = BodyKind::Stream {
+            header,
+            demand: recv_len,
+            has_handed_head: false,
+            has_fin: false,
+        };
+        return HeadStep::Body(Body {
+            head_len: RESPONSE_SIZE,
+            len: MAX_STREAM_CHUNK_LEN as usize,
+            ends_at_fin: false,
+            kind,
+            bytes: Vec::new(),
+        });
+    }
     let drops_error = header.outcome != OUTCOME_OK && call.flags & SQE_DROP_ERROR_BODY != 0;
-    if drops_error || (call.wire_op == WIRE_OP_ACTION && call.recv_len == 0) {
+    if drops_error || (call.wire_op == WIRE_OP_ACTION && recv_len == 0) {
         return done(build_answer(&header, Vec::new()), ERR_BODY_IGNORED);
     }
-    if hint != u32::MAX && hint > call.recv_len {
+    if hint != u32::MAX && hint > recv_len {
         let result = CallResult {
             body_len_hint: hint,
             ..CallResult::fail(TRANSPORT_ERR_OVERSIZED)
@@ -527,7 +697,7 @@ fn read_call_head(head: &[u8], call: &CallRequest, may_retry: bool) -> HeadStep 
     }
     HeadStep::Body(Body {
         head_len: RESPONSE_SIZE,
-        len: call.recv_len as usize,
+        len: recv_len as usize,
         ends_at_fin: true,
         kind,
         bytes: Vec::new(),

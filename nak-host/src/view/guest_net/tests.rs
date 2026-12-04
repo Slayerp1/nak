@@ -1,14 +1,15 @@
 use nak_abi::queue::{
-    CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, OP_ACTION, OP_CANCEL, OP_QUERY, Sqe,
+    CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, OP_ACTION, OP_CANCEL,
+    OP_QUERY, Sqe,
 };
 use nak_abi::wire::{
     TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN,
-    TRANSPORT_ERR_TOO_MANY_OPS,
+    TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_TOO_MANY_OPS,
 };
 
 use super::*;
 use crate::net::RemoteAddress;
-use crate::net::test_support::{SentCommands, build_recording_client};
+use crate::net::test_support::{SentCommands, SentRead, build_recording_client};
 
 const MB: u32 = 1024 * 1024;
 const PATH: &[u8] = b"/a";
@@ -397,6 +398,731 @@ fn the_first_oversized_query_of_known_length_writes_one_console_line() {
     );
 }
 
+// Catches an open that waits in the FIFO, a head with `CQE_MORE` that omits its handle or initial bytes, a head that
+// counts its bytes in `held_recv`, and an `AppError`, a `NotFound`, a transport error, or an end at the head that keeps a
+// stream or its send bytes
+#[test]
+fn an_open_gives_a_handle_at_its_head_and_any_other_head_a_unary_answer() {
+    let (mut net, sent) = build_net();
+    submit(&mut net, build_open(1, 100, 64), PATH, b"", vec![5; 3]).unwrap();
+    let calls = sent.collect().calls;
+    assert_eq!(calls.len(), 1);
+    let (ticket, request) = &calls[0];
+    assert_eq!((request.wire_op, request.body.len()), (WIRE_OP_STREAM, 3));
+    assert_eq!(net.held_bytes(), [5, 0]);
+    assert!(net.complete(
+        *ticket,
+        build_chunk(3, true),
+        &mut RequestLog::default(),
+        &mut ConsoleLog::default()
+    ));
+    let head = &net.completions()[0];
+    assert_eq!(
+        (
+            head.cqe.flags & CQE_MORE,
+            head.cqe.handle,
+            head.cqe.bytes_written
+        ),
+        (CQE_MORE, 1, 3)
+    );
+    assert!(head.from_stream && net.holds_ticket(*ticket));
+    assert_eq!(net.held_bytes(), [5, 0]);
+
+    let app_error = CallResult {
+        outcome: CQE_OUTCOME_APP_ERROR,
+        code: 409,
+        body: vec![1; 4],
+        ..CallResult::default()
+    };
+    let not_found = CallResult::fail(TRANSPORT_ERR_NOT_FOUND);
+    let ended = build_chunk(2, false);
+    for (user_data, result) in [(2, app_error), (3, not_found), (4, ended)] {
+        let (mut net, sent) = build_net();
+        submit(
+            &mut net,
+            build_open(user_data, 100, 64),
+            PATH,
+            b"",
+            Vec::new(),
+        )
+        .unwrap();
+        let ticket = sent.collect().calls[0].0;
+        let body_len = result.body.len() as u32;
+        assert!(net.complete(
+            ticket,
+            result,
+            &mut RequestLog::default(),
+            &mut ConsoleLog::default()
+        ));
+        let head = net.completions()[0].cqe;
+        assert_eq!(
+            (head.flags & CQE_MORE, head.handle, head.bytes_written),
+            (0, 0, body_len)
+        );
+        assert!(!net.holds_ticket(ticket));
+        assert_eq!(net.held_bytes(), [0, 0]);
+    }
+}
+
+// Catches a stream limit that counts the records only or the opens only, a read that skips `MAX_IN_FLIGHT_OPS`, and a
+// refused read that ends its stream
+#[test]
+fn opens_answer_too_many_ops_at_32_streams_and_reads_at_128_ops() {
+    let (mut net, sent) = build_net();
+    for user_data in 1..=16 {
+        let recv_ptr = user_data as u32 * 100;
+        submit(
+            &mut net,
+            build_open(user_data, recv_ptr, 64),
+            PATH,
+            b"",
+            Vec::new(),
+        )
+        .unwrap();
+    }
+    for (ticket, _) in sent.collect().calls {
+        assert!(net.complete(
+            ticket,
+            build_chunk(0, true),
+            &mut RequestLog::default(),
+            &mut ConsoleLog::default()
+        ));
+    }
+    for user_data in 17..=33 {
+        let recv_ptr = user_data as u32 * 100;
+        submit(
+            &mut net,
+            build_open(user_data, recv_ptr, 64),
+            PATH,
+            b"",
+            Vec::new(),
+        )
+        .unwrap();
+    }
+    let last = net.completions().back().unwrap().cqe;
+    assert_eq!(
+        (last.user_data, last.code),
+        (33, TRANSPORT_ERR_TOO_MANY_OPS)
+    );
+    assert_eq!(net.completions().len(), 17);
+
+    let (mut net, sent) = build_net();
+    let ticket = open_stream(&mut net, &sent, 1);
+    for user_data in 2..=129 {
+        let query = Sqe {
+            recv_ptr: 10_000 + user_data as u32 * 100,
+            ..build_call(OP_QUERY, user_data, 64)
+        };
+        submit(&mut net, query, PATH, b"", Vec::new()).unwrap();
+    }
+    submit(&mut net, build_read(500, 1, 200, 64), b"", b"", Vec::new()).unwrap();
+    let refused = net.completions().back().unwrap().cqe;
+    assert_eq!(
+        (refused.user_data, refused.code),
+        (500, TRANSPORT_ERR_TOO_MANY_OPS)
+    );
+    assert_eq!((refused.flags & CQE_MORE, refused.handle), (CQE_MORE, 1));
+    assert!(net.holds_ticket(ticket));
+}
+
+// Catches a read of an unknown handle that stops the View or omits its completion, and a second read that completes or
+// replaces the first
+#[test]
+fn a_second_read_stops_the_view_and_a_read_of_an_unknown_handle_answers_invalid_arg() {
+    let (mut net, sent) = build_net();
+    submit(&mut net, build_read(7, 9, 200, 64), b"", b"", Vec::new()).unwrap();
+    let unknown = net.completions()[0].cqe;
+    assert_eq!(
+        (unknown.code, unknown.handle),
+        (TRANSPORT_ERR_INVALID_ARG, 0)
+    );
+    open_stream(&mut net, &sent, 1);
+    submit(&mut net, build_read(2, 1, 200, 64), b"", b"", Vec::new()).unwrap();
+    let ticket = sent.collect().reads[0].ticket;
+    assert_eq!(
+        submit(&mut net, build_read(3, 1, 400, 64), b"", b"", Vec::new()),
+        Err(RequestError::SecondRead(1))
+    );
+    assert_eq!(sent.collect().reads, []);
+    assert!(net.complete(
+        ticket,
+        build_chunk(5, true),
+        &mut RequestLog::default(),
+        &mut ConsoleLog::default()
+    ));
+    let chunk = net.completions().back().unwrap().cqe;
+    assert_eq!(
+        (chunk.user_data, chunk.bytes_written, chunk.handle),
+        (2, 5, 1)
+    );
+}
+
+// Catches a close that leaves the read out open or completes a paused stream, a close that keeps a waiting chunk with
+// its bytes, and a cancel of a read that ends its stream or keeps its demand
+#[test]
+fn a_close_ends_the_read_out_and_a_cancel_of_a_read_keeps_its_stream() {
+    let (mut net, sent) = build_net();
+    let ticket = open_stream(&mut net, &sent, 1);
+    submit(&mut net, build_read(2, 1, 200, 64), b"", b"", Vec::new()).unwrap();
+    submit(&mut net, build_cancel(2, 0), b"", b"", Vec::new()).unwrap();
+    let cancelled = net.completions().back().unwrap().cqe;
+    assert_eq!(
+        (
+            cancelled.outcome,
+            cancelled.flags & CQE_MORE,
+            cancelled.handle
+        ),
+        (CQE_OUTCOME_CANCELLED, CQE_MORE, 1)
+    );
+    let sent_now = sent.collect();
+    assert_eq!(
+        sent_now.reads,
+        [
+            SentRead {
+                ticket,
+                max_len: 64
+            },
+            SentRead { ticket, max_len: 0 }
+        ]
+    );
+    assert!(sent_now.cancels.is_empty() && net.holds_ticket(ticket));
+
+    submit(&mut net, build_read(3, 1, 200, 64), b"", b"", Vec::new()).unwrap();
+    let count = net.completions().len();
+    submit(&mut net, build_cancel(0, 1), b"", b"", Vec::new()).unwrap();
+    let closed = net.completions().back().unwrap().cqe;
+    assert_eq!(
+        (closed.user_data, closed.outcome, closed.handle),
+        (3, CQE_OUTCOME_CANCELLED, 0)
+    );
+    assert_eq!(net.completions().len(), count + 1);
+    assert_eq!(sent.collect().cancels, [ticket]);
+    assert!(!net.holds_ticket(ticket));
+    assert_eq!(net.held_bytes(), [0, 0]);
+
+    let (mut net, sent) = build_net();
+    let ticket = open_stream(&mut net, &sent, 1);
+    let count = net.completions().len();
+    submit(&mut net, build_cancel(0, 1), b"", b"", Vec::new()).unwrap();
+    assert_eq!(net.completions().len(), count);
+    assert_eq!(sent.collect().cancels, [ticket]);
+
+    let (mut net, sent) = build_net();
+    let ticket = open_stream(&mut net, &sent, 1);
+    submit(&mut net, build_read(2, 1, 200, 64), b"", b"", Vec::new()).unwrap();
+    assert!(net.complete(
+        ticket,
+        build_chunk(6, true),
+        &mut RequestLog::default(),
+        &mut ConsoleLog::default()
+    ));
+    submit(&mut net, build_cancel(0, 1), b"", b"", Vec::new()).unwrap();
+    let dropped = net.completions().back().unwrap();
+    assert_eq!(
+        (dropped.cqe.outcome, dropped.cqe.handle, dropped.body.len()),
+        (CQE_OUTCOME_CANCELLED, 0, 0)
+    );
+}
+
+// Catches an end or an error that reaches a paused stream and is lost, a read that waits on the network thread while a
+// result waits, and a waiting chunk longer than the next read that overflows its buffer or loses its rest
+#[test]
+fn a_result_that_reaches_a_paused_stream_waits_for_the_next_read() {
+    let (mut net, sent) = build_net();
+    let ticket = open_stream(&mut net, &sent, 1);
+    let mut text = build_chunk(0, true);
+    text.body = "aé".repeat(5).into_bytes();
+    text.flags |= CQE_UTF8;
+    assert!(net.complete(
+        ticket,
+        text,
+        &mut RequestLog::default(),
+        &mut ConsoleLog::default()
+    ));
+    assert!(net.complete(
+        ticket,
+        build_chunk(0, false),
+        &mut RequestLog::default(),
+        &mut ConsoleLog::default()
+    ));
+    net.completions_mut().clear();
+    let mut taken = Vec::new();
+    for (at, recv_len) in [2, 2, 64, 64].into_iter().enumerate() {
+        let user_data = at as u64 + 10;
+        submit(
+            &mut net,
+            build_read(user_data, 1, 200, recv_len),
+            b"",
+            b"",
+            Vec::new(),
+        )
+        .unwrap();
+        let completion = net.completions_mut().pop_front().unwrap();
+        taken.push((
+            completion.body,
+            completion.cqe.flags & (CQE_MORE | CQE_UTF8),
+        ));
+    }
+    let expected: [(&[u8], u16); 3] = [
+        (b"a\xC3", CQE_MORE),
+        (b"\xA9a", CQE_MORE),
+        ("éaéaéaé".as_bytes(), CQE_MORE | CQE_UTF8),
+    ];
+    for (taken, (body, flags)) in taken.iter().zip(expected) {
+        assert_eq!((taken.0.as_slice(), taken.1), (body, flags));
+    }
+    assert_eq!((taken[3].0.len(), taken[3].1), (0, 0));
+    assert!(sent.collect().reads.is_empty());
+    assert!(!net.holds_ticket(ticket));
+    assert_eq!(net.held_bytes(), [0, 0]);
+}
+
+// Catches a cancel by the `user_data` of an open whose head waits that leaves its stream open on the network thread
+#[test]
+fn a_cancel_of_an_open_whose_head_waits_closes_its_stream() {
+    let (mut net, sent) = build_net();
+    submit(&mut net, build_open(1, 100, 64), PATH, b"", Vec::new()).unwrap();
+    let ticket = sent.collect().calls[0].0;
+    let head = build_chunk(0, true);
+    assert!(net.complete(
+        ticket,
+        head,
+        &mut RequestLog::default(),
+        &mut ConsoleLog::default()
+    ));
+    submit(&mut net, build_cancel(1, 0), b"", b"", Vec::new()).unwrap();
+    let head = net.completions()[0].cqe;
+    assert_eq!(
+        (head.outcome, head.handle, head.flags & CQE_MORE),
+        (CQE_OUTCOME_CANCELLED, 0, 0)
+    );
+    assert_eq!(sent.collect().cancels, [ticket]);
+    assert!(!net.holds_ticket(ticket));
+    assert_eq!(net.held_bytes(), [0, 0]);
+}
+
+// Catches a chunk counted in `held_recv`, which `return_written` could not return, and a row of a stream that ends at its
+// head, keeps the bytes of its last chunk only, or stays open past its end
+#[test]
+fn chunks_stay_out_of_held_recv_and_the_row_of_a_stream_sums_its_chunks() {
+    let (mut net, sent) = build_net();
+    let mut log = RequestLog::default();
+    submit_to(&mut net, build_open(1, 100, 64), &mut log, Instant::now()).unwrap();
+    let ticket = sent.collect().calls[0].0;
+    assert!(net.complete(
+        ticket,
+        build_chunk(4, true),
+        &mut log,
+        &mut ConsoleLog::default()
+    ));
+    let row = log.rows().back().unwrap();
+    assert_eq!(
+        (row.op, row.is_streaming, row.bytes, row.elapsed),
+        (OP_STREAM_OPEN, true, 4, None)
+    );
+    net.completions_mut().clear();
+    for (user_data, len) in [(2, 10), (3, 20)] {
+        submit_to(
+            &mut net,
+            build_read(user_data, 1, 200, 64),
+            &mut log,
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(net.complete(
+            ticket,
+            build_chunk(len, true),
+            &mut log,
+            &mut ConsoleLog::default()
+        ));
+        net.completions_mut().clear();
+    }
+    assert_eq!(net.held_bytes(), [2, 0]);
+    let row = log.rows().back().unwrap();
+    assert_eq!((row.is_streaming, row.bytes), (true, 34));
+    submit_to(
+        &mut net,
+        build_read(4, 1, 200, 64),
+        &mut log,
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(net.complete(
+        ticket,
+        build_chunk(0, false),
+        &mut log,
+        &mut ConsoleLog::default()
+    ));
+    let row = log.rows().back().unwrap();
+    assert_eq!(
+        (row.is_streaming, row.bytes, row.outcome),
+        (false, 34, CQE_OUTCOME_OK)
+    );
+    assert!(row.elapsed.is_some());
+    assert_eq!(log.rows().len(), 1);
+    assert_eq!(net.held_bytes(), [0, 0]);
+}
+
+// Catches an answer of an open past one chunk, which 32 opens of a View could hold as 512 MiB outside `held_recv`
+#[test]
+fn the_answer_of_an_open_is_capped_at_one_chunk_whatever_its_outcome() {
+    let (mut net, sent) = build_net();
+    submit(&mut net, build_open(1, 100, 2 * MB), PATH, b"", Vec::new()).unwrap();
+    let ticket = sent.collect().calls[0].0;
+    let app_error = CallResult {
+        outcome: CQE_OUTCOME_APP_ERROR,
+        code: 409,
+        body: vec![1; MAX_STREAM_CHUNK_LEN as usize + 1],
+        ..CallResult::default()
+    };
+    assert!(net.complete(
+        ticket,
+        app_error,
+        &mut RequestLog::default(),
+        &mut ConsoleLog::default()
+    ));
+    let answer = net.completions()[0].cqe;
+    assert_eq!(
+        (answer.code, answer.bytes_written),
+        (TRANSPORT_ERR_PROTOCOL_ERROR, 0)
+    );
+}
+
+// Catches a read that passes while a chunk of its stream waits for the guest, which lets a guest with disjoint buffers
+// pile up chunks
+#[test]
+fn a_read_while_a_chunk_of_its_stream_waits_stops_the_view() {
+    let (mut net, sent) = build_net();
+    let ticket = open_stream(&mut net, &sent, 1);
+    submit(&mut net, build_read(2, 1, 200, 64), b"", b"", Vec::new()).unwrap();
+    assert!(net.complete(
+        ticket,
+        build_chunk(8, true),
+        &mut RequestLog::default(),
+        &mut ConsoleLog::default()
+    ));
+    assert_eq!(
+        submit(&mut net, build_read(3, 1, 400, 64), b"", b"", Vec::new()),
+        Err(RequestError::SecondRead(1))
+    );
+    net.completions_mut().clear();
+    submit(&mut net, build_read(3, 1, 400, 64), b"", b"", Vec::new()).unwrap();
+}
+
+// Catches the end of a stream, at its head or at a read, that frees its send bytes and leaves a query waiting in the FIFO
+// that now fits
+#[test]
+fn the_end_of_a_stream_starts_a_query_that_waits_behind_its_send_bytes() {
+    for ends_at_head in [true, false] {
+        let (mut net, sent) = build_net();
+        let first = Sqe {
+            recv_ptr: 16 * MB,
+            ..build_call(OP_QUERY, 1, 16 * MB)
+        };
+        submit(&mut net, first, PATH, b"", Vec::new()).unwrap();
+        net.start_waiting();
+        let first_ticket = sent.collect().calls[0].0;
+        let answer = build_answer(16 * MB as usize);
+        assert!(net.complete(
+            first_ticket,
+            answer,
+            &mut RequestLog::default(),
+            &mut ConsoleLog::default()
+        ));
+        submit(
+            &mut net,
+            build_open(2, 100, 64),
+            PATH,
+            b"",
+            vec![0; 16 * MB as usize],
+        )
+        .unwrap();
+        let open_ticket = sent.collect().calls[0].0;
+        let waiting = Sqe {
+            recv_ptr: 32 * MB,
+            ..build_call(OP_QUERY, 3, 16 * MB)
+        };
+        submit(&mut net, waiting, PATH, b"", Vec::new()).unwrap();
+        net.start_waiting();
+        assert!(sent.collect().calls.is_empty());
+        let mut log = RequestLog::default();
+        let mut console = ConsoleLog::default();
+        if ends_at_head {
+            assert!(net.complete(open_ticket, build_chunk(0, false), &mut log, &mut console));
+        } else {
+            assert!(net.complete(open_ticket, build_chunk(0, true), &mut log, &mut console));
+            net.completions_mut().clear();
+            submit(&mut net, build_read(4, 1, 200, 64), b"", b"", Vec::new()).unwrap();
+            assert!(net.complete(open_ticket, build_chunk(0, false), &mut log, &mut console));
+        }
+        assert_eq!(sent.collect().calls.len(), 1, "{ends_at_head}");
+    }
+}
+
+// Catches a read that takes the waiting end of its stream and starts the FIFO in the middle of the requests of a frame,
+// ahead of a cancel or a fault later in the same list
+#[test]
+fn a_read_that_takes_the_end_of_its_stream_leaves_the_fifo_to_the_end_of_the_frame() {
+    let (mut net, sent) = build_net();
+    let first = Sqe {
+        recv_ptr: 16 * MB,
+        ..build_call(OP_QUERY, 1, 16 * MB)
+    };
+    submit(&mut net, first, PATH, b"", Vec::new()).unwrap();
+    net.start_waiting();
+    let first_ticket = sent.collect().calls[0].0;
+    let mut log = RequestLog::default();
+    let mut console = ConsoleLog::default();
+    assert!(net.complete(
+        first_ticket,
+        build_answer(16 * MB as usize),
+        &mut log,
+        &mut console
+    ));
+    submit(
+        &mut net,
+        build_open(2, 100, 64),
+        PATH,
+        b"",
+        vec![0; 16 * MB as usize],
+    )
+    .unwrap();
+    let open_ticket = sent.collect().calls[0].0;
+    assert!(net.complete(open_ticket, build_chunk(0, true), &mut log, &mut console));
+    net.completions_mut().clear();
+    assert!(net.complete(open_ticket, build_chunk(0, false), &mut log, &mut console));
+    let waiting = Sqe {
+        recv_ptr: 32 * MB,
+        ..build_call(OP_QUERY, 3, 16 * MB)
+    };
+    submit(&mut net, waiting, PATH, b"", Vec::new()).unwrap();
+    submit(&mut net, build_read(4, 1, 200, 64), b"", b"", Vec::new()).unwrap();
+    assert!(sent.collect().calls.is_empty());
+    net.start_waiting();
+    assert_eq!(sent.collect().calls.len(), 1);
+}
+
+// Catches a read on a handle the guest guessed while the completion of its open waits, which holds an open chunk and a
+// read chunk for one stream
+#[test]
+fn a_read_while_the_head_of_its_stream_waits_stops_the_view() {
+    let (mut net, sent) = build_net();
+    submit(&mut net, build_open(1, 100, 64), PATH, b"", Vec::new()).unwrap();
+    let ticket = sent.collect().calls[0].0;
+    let head = build_chunk(8, true);
+    assert!(net.complete(
+        ticket,
+        head,
+        &mut RequestLog::default(),
+        &mut ConsoleLog::default()
+    ));
+    assert_eq!(
+        submit(&mut net, build_read(2, 1, 200, 64), b"", b"", Vec::new()),
+        Err(RequestError::SecondRead(1))
+    );
+}
+
+// Catches an open whose send bytes go out past the 48 MiB that the unary answers already hold
+#[test]
+fn an_open_past_the_bytes_the_view_holds_answers_busy() {
+    let (mut net, sent) = build_net();
+    for user_data in 1..=3 {
+        let query = Sqe {
+            recv_ptr: user_data as u32 * 16 * MB,
+            ..build_call(OP_QUERY, user_data, 16 * MB - 4096)
+        };
+        submit(&mut net, query, PATH, b"", Vec::new()).unwrap();
+    }
+    net.start_waiting();
+    assert_eq!(sent.collect().calls.len(), 3);
+    submit(
+        &mut net,
+        build_open(4, 100, 64),
+        PATH,
+        b"",
+        vec![0; 16 * 1024],
+    )
+    .unwrap();
+    let answer = net.completions().back().unwrap().cqe;
+    assert_eq!((answer.user_data, answer.code), (4, TRANSPORT_ERR_BUSY));
+    assert!(sent.collect().calls.is_empty());
+}
+
+// Catches a cancel of the last completion of a stream that ended, which writes `Cancelled` over the row of the stream
+#[test]
+fn a_cancel_of_the_last_read_of_an_ended_stream_keeps_the_row_of_the_stream() {
+    let (mut net, sent) = build_net();
+    let mut log = RequestLog::default();
+    let mut console = ConsoleLog::default();
+    submit_to(&mut net, build_open(1, 100, 64), &mut log, Instant::now()).unwrap();
+    let ticket = sent.collect().calls[0].0;
+    let mut head = build_chunk(0, true);
+    head.code = 200;
+    assert!(net.complete(ticket, head, &mut log, &mut console));
+    net.completions_mut().clear();
+    submit_to(
+        &mut net,
+        build_read(2, 1, 200, 64),
+        &mut log,
+        Instant::now(),
+    )
+    .unwrap();
+    let mut end = build_chunk(0, false);
+    end.code = 200;
+    assert!(net.complete(ticket, end, &mut log, &mut console));
+    submit_to(&mut net, build_cancel(2, 0), &mut log, Instant::now()).unwrap();
+    let row = log.rows().back().unwrap();
+    assert_eq!(
+        (row.outcome, row.code, row.is_streaming),
+        (CQE_OUTCOME_OK, 200, false)
+    );
+}
+
+// Catches a waiting chunk of text that a short read cuts inside a code point
+#[test]
+fn a_read_of_a_waiting_chunk_of_text_ends_at_a_whole_code_point() {
+    let (mut net, sent) = build_net();
+    let ticket = open_stream(&mut net, &sent, 1);
+    let text = CallResult {
+        content_type: CONTENT_UTF8,
+        body: "abc\u{e9}".as_bytes().to_vec(),
+        ..build_chunk(0, true)
+    };
+    assert!(net.complete(
+        ticket,
+        text,
+        &mut RequestLog::default(),
+        &mut ConsoleLog::default()
+    ));
+    let mut lens = Vec::new();
+    for (user_data, recv_ptr) in [(2, 200), (3, 300)] {
+        net.completions_mut().clear();
+        submit(
+            &mut net,
+            build_read(user_data, 1, recv_ptr, 4),
+            b"",
+            b"",
+            Vec::new(),
+        )
+        .unwrap();
+        let read = net.completions()[0].cqe;
+        lens.push((read.bytes_written, read.flags & CQE_UTF8 != 0));
+    }
+    assert_eq!(lens, [(3, true), (2, true)]);
+}
+
+// Catches a read out whose buffer, `user_data` or place in the count of ops the table does not see
+#[test]
+fn a_read_out_holds_its_buffer_its_user_data_and_a_place_among_the_ops() {
+    let (mut net, sent) = build_net();
+    open_stream(&mut net, &sent, 1);
+    submit(&mut net, build_read(2, 1, 200, 64), b"", b"", Vec::new()).unwrap();
+    let overlapping = Sqe {
+        recv_ptr: 230,
+        ..build_call(OP_QUERY, 3, 64)
+    };
+    assert_eq!(
+        submit(&mut net, overlapping, PATH, b"", Vec::new()),
+        Err(RequestError::OverlappingRecv {
+            recv_ptr: 230,
+            recv_len: 64
+        })
+    );
+    let duplicate = Sqe {
+        recv_ptr: 10_000,
+        ..build_call(OP_QUERY, 2, 64)
+    };
+    assert_eq!(
+        submit(&mut net, duplicate, PATH, b"", Vec::new()),
+        Err(RequestError::DuplicateUserData(2))
+    );
+    for user_data in 10..=137 {
+        let query = Sqe {
+            recv_ptr: 10_000 + user_data as u32 * 100,
+            ..build_call(OP_QUERY, user_data, 64)
+        };
+        submit(&mut net, query, PATH, b"", Vec::new()).unwrap();
+    }
+    let codes: Vec<u32> = (net.completions().iter())
+        .map(|completion| completion.cqe.code)
+        .collect();
+    assert_eq!(codes, [TRANSPORT_ERR_TOO_MANY_OPS]);
+}
+
+// Catches a cancel of a read that writes `Cancelled` over the open row of its stream, a dropped chunk whose bytes the row
+// keeps, and a stop of the guest that leaves the row of a stream open
+#[test]
+fn the_row_of_a_stream_keeps_its_status_across_a_cancel_of_a_read_and_drops_the_bytes_of_a_dropped_chunk()
+ {
+    let (mut net, sent) = build_net();
+    let mut log = RequestLog::default();
+    let mut console = ConsoleLog::default();
+    submit_to(&mut net, build_open(1, 100, 64), &mut log, Instant::now()).unwrap();
+    let ticket = sent.collect().calls[0].0;
+    let mut head = build_chunk(4, true);
+    head.code = 200;
+    assert!(net.complete(ticket, head, &mut log, &mut console));
+    net.completions_mut().clear();
+    submit_to(
+        &mut net,
+        build_read(2, 1, 200, 64),
+        &mut log,
+        Instant::now(),
+    )
+    .unwrap();
+    submit_to(&mut net, build_cancel(2, 0), &mut log, Instant::now()).unwrap();
+    let row = log.rows().back().unwrap();
+    assert_eq!(
+        (row.outcome, row.code, row.is_streaming, row.bytes),
+        (CQE_OUTCOME_OK, 200, true, 4)
+    );
+    submit_to(
+        &mut net,
+        build_read(3, 1, 300, 64),
+        &mut log,
+        Instant::now(),
+    )
+    .unwrap();
+    let mut chunk = build_chunk(10, true);
+    chunk.code = 200;
+    assert!(net.complete(ticket, chunk.clone(), &mut log, &mut console));
+    assert_eq!(log.rows().back().unwrap().bytes, 14);
+    submit_to(&mut net, build_cancel(3, 0), &mut log, Instant::now()).unwrap();
+    let row = log.rows().back().unwrap();
+    assert_eq!(
+        (row.outcome, row.code, row.is_streaming, row.bytes),
+        (CQE_OUTCOME_OK, 200, true, 4)
+    );
+    submit_to(
+        &mut net,
+        build_read(4, 1, 400, 64),
+        &mut log,
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(net.complete(ticket, chunk, &mut log, &mut console));
+    assert_eq!(log.rows().back().unwrap().bytes, 14);
+    submit_to(&mut net, build_cancel(0, 1), &mut log, Instant::now()).unwrap();
+    let row = log.rows().back().unwrap();
+    assert_eq!(
+        (row.outcome, row.is_streaming, row.bytes),
+        (CQE_OUTCOME_CANCELLED, false, 4)
+    );
+
+    let (mut net, sent) = build_net();
+    let mut log = RequestLog::default();
+    submit_to(&mut net, build_open(1, 100, 64), &mut log, Instant::now()).unwrap();
+    let ticket = sent.collect().calls[0].0;
+    assert!(net.complete(ticket, build_chunk(4, true), &mut log, &mut console));
+    log.cancel_open_rows();
+    let row = log.rows().back().unwrap();
+    assert_eq!(
+        (row.outcome, row.is_streaming),
+        (CQE_OUTCOME_CANCELLED, false)
+    );
+    assert!(row.elapsed.is_some());
+}
+
 fn build_net() -> (GuestNet, SentCommands) {
     let (client, sent) = build_recording_client();
     let origin = CallOrigin {
@@ -465,4 +1191,55 @@ fn collect_outcomes(net: &GuestNet) -> Vec<u8> {
     (net.completions().iter())
         .map(|completion| completion.cqe.outcome)
         .collect()
+}
+
+fn build_open(user_data: u64, recv_ptr: u32, recv_len: u32) -> Sqe {
+    Sqe {
+        recv_ptr,
+        ..build_call(OP_STREAM_OPEN, user_data, recv_len)
+    }
+}
+
+fn build_read(user_data: u64, handle: u32, recv_ptr: u32, recv_len: u32) -> Sqe {
+    Sqe {
+        user_data,
+        op: OP_STREAM_READ,
+        handle,
+        recv_ptr,
+        recv_len,
+        ..Sqe::default()
+    }
+}
+
+fn build_cancel(user_data: u64, handle: u32) -> Sqe {
+    Sqe {
+        user_data,
+        op: OP_CANCEL,
+        handle,
+        ..Sqe::default()
+    }
+}
+
+fn build_chunk(len: usize, has_more: bool) -> CallResult {
+    CallResult {
+        outcome: CQE_OUTCOME_OK,
+        flags: if has_more { CQE_MORE } else { 0 },
+        body: vec![7; len],
+        body_len_hint: u32::MAX,
+        ..CallResult::default()
+    }
+}
+
+// Opens a stream for `user_data` and hands in an `OK` head without bytes, which the guest takes, as a read needs
+fn open_stream(net: &mut GuestNet, sent: &SentCommands, user_data: u64) -> u64 {
+    submit(net, build_open(user_data, 100, 64), PATH, b"", Vec::new()).unwrap();
+    let ticket = sent.collect().calls[0].0;
+    assert!(net.complete(
+        ticket,
+        build_chunk(0, true),
+        &mut RequestLog::default(),
+        &mut ConsoleLog::default()
+    ));
+    net.completions_mut().clear();
+    ticket
 }

@@ -1,14 +1,17 @@
 use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use nak_abi::delegation::DelegationSan;
 use nak_abi::wire::{
-    ERR_CANCELLED, MAX_SLUG_LEN, MAX_SQE_RECV_LEN, MUX_KIND_CREDIT, MUX_KIND_DATA,
-    MUX_KIND_HEADERS, MUX_MAX_STREAMS, MuxFrameHeader, TRANSPORT_ERR_OVERSIZED,
+    ERR_CANCELLED, MAX_SLUG_LEN, MAX_SQE_RECV_LEN, MAX_STREAM_CHUNK_LEN, MUX_KIND_CREDIT,
+    MUX_KIND_DATA, MUX_KIND_HEADERS, MUX_MAX_STREAMS, MuxFrameHeader, TRANSPORT_ERR_OVERSIZED,
+    WIRE_OP_STREAM,
 };
 use nak_pack::{build_delegation, derive_pubkey};
 
 use super::memory::read_wakes;
+use super::upstreams::{Client, Link, Seen};
 use super::*;
 use crate::limits::{
     HANDSHAKE_TIMEOUT, HANDSHAKE_WINDOW, HEADER_TIMEOUT, REJECTION_SUMMARY_INTERVAL,
@@ -17,6 +20,7 @@ use crate::limits::{
 use crate::router::Reply as RouteReply;
 use crate::startup::{SECS_PER_DAY, first_expiry_warning_secs};
 use crate::static_files::{STATIC_CHUNK_SIZE, StaticOpenError};
+use crate::stream::StreamWriter;
 use crate::test_support::{NOW, SERVER_KEY, build_test_sizing, mark_early};
 
 const RAW_TLS_PART: usize = 16 << 10;
@@ -272,17 +276,16 @@ fn a_closed_quic_peer_counts_its_unacked_chunks_until_drained_and_a_request_they
         ));
 
         if is_closed_by_server {
-            // Both clients ping, and the server closes on the send deadline of the ACKs that do not come
-            for step in [25u64, 50] {
-                harness.now = start + Duration::from_secs(step);
-                stalled.connection.ping();
-                send_client_flight(&mut harness.core, &mut stalled, harness.now);
-                drain_server_flight(&mut harness.core, harness.now);
-                waiting.link.mux_mut().handle_timeout(harness.now).unwrap();
-                harness.push_tcp(&mut waiting);
-                harness.core.handle_timeout(harness.now);
-            }
-            harness.now = start + IDLE_TIMEOUT;
+            // The server closes on the header deadline of a second request that stays short of its head
+            let partial = stalled.connection.streams().open(Dir::Bi).unwrap();
+            stalled
+                .connection
+                .send_stream(partial)
+                .write(&build_open(b"/", 0)[..1])
+                .unwrap();
+            send_client_flight(&mut harness.core, &mut stalled, harness.now);
+            drain_server_flight(&mut harness.core, harness.now);
+            harness.now = start + HEADER_TIMEOUT;
             harness.core.handle_timeout(harness.now);
         } else {
             stalled
@@ -1410,9 +1413,87 @@ fn concurrent_static_file_truncation_resets_stream_and_releases_file_slot() {
     );
 }
 
+// Catches a TCP stream stalled on its credit for `IDLE_TIMEOUT` that ends every exchange of its connection, or that keeps
+// its file open past it
 #[test]
-fn outbound_stall_deadlines_close_credit_and_socket_stalled_connections_while_slow_progress_survives()
- {
+fn a_tcp_send_stalled_for_the_idle_timeout_is_reset_busy_and_its_connection_serves_on() {
+    let mut harness = Harness::new();
+    harness
+        .dir
+        .write("big.bin", &vec![0xA5u8; 4 * STATIC_CHUNK_SIZE]);
+    let query_big = build_request(WIRE_OP_QUERY, b"", b"/big.bin", b"", 0);
+
+    // 0-credit streams stall beside an active cycling stream and keep-alive PINGs
+    let t0 = harness.now;
+    let mut client = harness.connect_tcp_at(ipv4_client(70, 58_100)).unwrap();
+    client.link.mux_mut().set_keep_alive(true, t0);
+    let stalled: Vec<u32> = (0..MUX_MAX_STREAMS - 1)
+        .map(|_| {
+            client
+                .link
+                .mux_mut()
+                .open_stream(query_big.clone(), 0, true)
+                .unwrap()
+        })
+        .collect();
+    let active_sid = client
+        .link
+        .mux_mut()
+        .open_stream(build_open(b"/", 0), MUX_FILE_INITIAL_CREDIT, true)
+        .unwrap();
+    assert!(matches!(
+        harness.read_tcp_reply(&mut client, active_sid),
+        Reply::Bytes(_)
+    ));
+    assert_eq!(harness.core.shared().open_files(), MUX_MAX_STREAMS - 1);
+
+    for step in [25u64, 50] {
+        harness.now = t0 + Duration::from_secs(step);
+        client.link.mux_mut().handle_timeout(harness.now).unwrap();
+        let next_sid = client
+            .link
+            .mux_mut()
+            .open_stream(build_open(b"/", 0), MUX_FILE_INITIAL_CREDIT, true)
+            .unwrap();
+        assert!(matches!(
+            harness.read_tcp_reply(&mut client, next_sid),
+            Reply::Bytes(_)
+        ));
+        harness.core.handle_timeout(harness.now);
+        assert!(harness.core.tcp.contains_key(&client.id));
+    }
+
+    // At IDLE_TIMEOUT each stalled stream is reset with ERR_BUSY and the connection answers the next request
+    harness.now = t0 + IDLE_TIMEOUT;
+    harness.core.handle_timeout(harness.now);
+    assert!(harness.core.tcp.contains_key(&client.id));
+    assert!(harness.core.tcp[&client.id].exchanges.is_empty());
+    assert_eq!(harness.core.shared().open_files(), 0);
+    let mut reset: Vec<u32> = harness
+        .pump_tcp(&mut client)
+        .into_iter()
+        .filter_map(|event| match event {
+            MuxEvent::Reset { stream_id, code } if code == ERR_BUSY => Some(stream_id),
+            _ => None,
+        })
+        .collect();
+    reset.sort_unstable();
+    assert_eq!(reset, stalled);
+    let next_sid = client
+        .link
+        .mux_mut()
+        .open_stream(build_open(b"/", 0), MUX_FILE_INITIAL_CREDIT, true)
+        .unwrap();
+    assert!(matches!(
+        harness.read_tcp_reply(&mut client, next_sid),
+        Reply::Bytes(_)
+    ));
+}
+
+// Catches a QUIC send stalled for `IDLE_TIMEOUT` that closes its whole connection, or that keeps its file or its unacked
+// bytes past it
+#[test]
+fn a_quic_send_stalled_for_the_idle_timeout_is_reset_busy_and_its_connection_serves_on() {
     let mut harness = Harness::new();
     harness
         .dir
@@ -1420,55 +1501,188 @@ fn outbound_stall_deadlines_close_credit_and_socket_stalled_connections_while_sl
     harness
         .dir
         .write("one_mb.bin", &vec![0x55u8; 16 * STATIC_CHUNK_SIZE]);
-    let ten_kb = vec![0x33u8; 10 * 1024];
-    harness.dir.write("ten_kb.bin", &ten_kb);
-    let query_big = build_request(WIRE_OP_QUERY, b"", b"/big.bin", b"", 0);
+    harness.dir.write("small.txt", b"small-ok");
+    let query_small = build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", 0);
 
-    // TCP 0-credit stream stall with an active cycling stream and keep-alive PINGs closes at IDLE_TIMEOUT
+    // A stream blocked on its 512 KiB receive window while the client sends 1-RTT PING frames
     let t0 = harness.now;
-    let mut credit_stalled = harness.connect_tcp_at(ipv4_client(70, 58_100)).unwrap();
-    credit_stalled.link.mux_mut().set_keep_alive(true, t0);
-    for _ in 0..MUX_MAX_STREAMS - 1 {
-        credit_stalled
-            .link
-            .mux_mut()
-            .open_stream(query_big.clone(), 0, true)
-            .unwrap();
-    }
-    let active_sid = credit_stalled
-        .link
-        .mux_mut()
-        .open_stream(build_open(b"/", 0), MUX_FILE_INITIAL_CREDIT, true)
-        .unwrap();
-    assert!(matches!(
-        harness.read_tcp_reply(&mut credit_stalled, active_sid),
-        Reply::Bytes(_)
-    ));
-    assert_eq!(harness.core.shared().open_files(), MUX_MAX_STREAMS - 1);
+    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let mut unread = harness.connect_quic_at(config, ipv4_client(72, 58_102));
+    let unread_handle = find_quic_handle(&harness, unread.addr);
+    let unread_sid = unread.write(
+        &build_request(WIRE_OP_QUERY, b"", b"/one_mb.bin", b"", 0),
+        true,
+    );
+    harness.pump_quic(&mut unread);
+    assert_eq!(harness.core.shared().open_files(), 1);
 
-    for step in [25u64, 50] {
+    for step in [20u64, 40] {
         harness.now = t0 + Duration::from_secs(step);
-        credit_stalled
-            .link
-            .mux_mut()
-            .handle_timeout(harness.now)
-            .unwrap();
-        let next_sid = credit_stalled
-            .link
-            .mux_mut()
-            .open_stream(build_open(b"/", 0), MUX_FILE_INITIAL_CREDIT, true)
-            .unwrap();
-        assert!(matches!(
-            harness.read_tcp_reply(&mut credit_stalled, next_sid),
-            Reply::Bytes(_)
-        ));
+        unread.connection.ping();
+        harness.pump_quic(&mut unread);
         harness.core.handle_timeout(harness.now);
-        assert!(harness.core.tcp.contains_key(&credit_stalled.id));
+        assert!(!harness.core.quic[&unread_handle].connection.is_closed());
     }
     harness.now = t0 + IDLE_TIMEOUT;
     harness.core.handle_timeout(harness.now);
-    assert!(!harness.core.tcp.contains_key(&credit_stalled.id));
+    assert!(!harness.core.quic[&unread_handle].connection.is_closed());
+    assert!(harness.core.quic[&unread_handle].exchanges.is_empty());
     assert_eq!(harness.core.shared().open_files(), 0);
+    assert_eq!(
+        harness.ask_quic(&mut unread, &query_small),
+        Reply::Bytes(build_unary_ok(b"small-ok"))
+    );
+    assert_eq!(
+        read_reset_code(&mut unread, unread_sid),
+        Some(VarInt::from_u32(ERR_BUSY))
+    );
+
+    // A peer withholding STREAM ACKs under the 2 MiB send window while sending PINGs
+    let t1 = harness.now;
+    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let mut unacked = harness.connect_quic_at(config, ipv4_client(74, 58_104));
+    let unacked_handle = find_quic_handle(&harness, unacked.addr);
+    let unacked_sid = unacked.write(
+        &build_request(WIRE_OP_QUERY, b"", b"/big.bin", b"", 0),
+        true,
+    );
+    send_client_flight(&mut harness.core, &mut unacked, t1);
+    while harness.drain_jobs() {}
+    let _ = drain_server_flight(&mut harness.core, t1);
+    assert!(harness.core.shared().memory_used() >= 4 * STATIC_CHUNK_SIZE);
+
+    for step in [20u64, 40] {
+        harness.now = t1 + Duration::from_secs(step);
+        unacked.connection.ping();
+        send_client_flight(&mut harness.core, &mut unacked, harness.now);
+        let _ = drain_server_flight(&mut harness.core, harness.now);
+        harness.core.handle_timeout(harness.now);
+        assert!(!harness.core.quic[&unacked_handle].connection.is_closed());
+    }
+    harness.now = t1 + IDLE_TIMEOUT;
+    harness.core.handle_timeout(harness.now);
+    assert!(!harness.core.quic[&unacked_handle].connection.is_closed());
+    assert!(harness.core.quic[&unacked_handle].exchanges.is_empty());
+    assert_eq!(harness.core.shared().memory_used(), 0);
+    assert_eq!(
+        harness.ask_quic(&mut unacked, &query_small),
+        Reply::Bytes(build_unary_ok(b"small-ok"))
+    );
+    assert_eq!(
+        read_reset_code(&mut unacked, unacked_sid),
+        Some(VarInt::from_u32(ERR_BUSY))
+    );
+}
+
+// Catches a router stream whose pushes wait in its queue while its client stops reading, so that the stream holds its
+// queue past `IDLE_TIMEOUT` on one transport or closes its whole connection
+#[test]
+fn a_router_stream_stalled_past_its_queue_is_reset_busy_at_the_idle_timeout_and_its_connection_serves_on_both_transports()
+ {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let hub: Arc<Mutex<Vec<StreamWriter>>> = Arc::default();
+        let handler_hub = hub.clone();
+        let router = Router::new().stream("/flood", CONTENT_BYTES, move |_, writer| {
+            handler_hub.lock().unwrap().push(writer);
+            Ok(())
+        });
+        let mut harness = Harness::with_router(ServerLimits::default(), router);
+        harness.dir.write("small.txt", b"small-ok");
+        let t0 = harness.now;
+        let mut client = Client::connect(&mut harness, transport);
+        let flood = client.send(
+            &mut harness,
+            &build_request(WIRE_OP_STREAM, b"", b"/flood", b"", 0),
+        );
+        let Seen::Open(head) = client.read(&mut harness, flood) else {
+            panic!("{transport:?} the stream opens");
+        };
+        assert_eq!(head.len(), RESPONSE_SIZE, "{transport:?}");
+        let writer = hub.lock().unwrap().pop().unwrap();
+
+        // The client does not read past the head, so its window and then the queue of the stream fill
+        let mut pushed = 0;
+        loop {
+            let before = pushed;
+            while writer
+                .try_send_chunk(vec![0x5Au8; RESPONSE_CHUNK_SIZE])
+                .is_ok()
+            {
+                pushed += RESPONSE_CHUNK_SIZE;
+            }
+            match &mut client.link {
+                Link::Quic(quic) => harness.pump_quic(quic),
+                Link::Tcp(tcp, events) => events.extend(harness.pump_tcp(tcp)),
+            }
+            if pushed == before {
+                break;
+            }
+            assert!(
+                pushed <= 4 * MAX_STREAM_CHUNK_LEN as usize,
+                "{transport:?} the client window does not fill"
+            );
+        }
+        assert!(
+            pushed >= 2 * MAX_STREAM_CHUNK_LEN as usize,
+            "{transport:?} the window and the queue hold {pushed} bytes"
+        );
+        let count_open_exchanges = |harness: &Harness, client: &Client| match &client.link {
+            Link::Quic(quic) => harness
+                .core
+                .quic
+                .values()
+                .find(|peer| peer.connection.remote_address() == quic.addr)
+                .filter(|peer| !peer.connection.is_closed())
+                .map(|peer| peer.exchanges.len()),
+            Link::Tcp(tcp, _) => harness
+                .core
+                .tcp
+                .get(&tcp.id)
+                .map(|peer| peer.exchanges.len()),
+        };
+
+        client.wait(&mut harness, Duration::from_secs(40));
+        assert_eq!(
+            count_open_exchanges(&harness, &client),
+            Some(1),
+            "{transport:?}"
+        );
+        assert!(!writer.is_closed(), "{transport:?}");
+
+        harness.now = t0 + IDLE_TIMEOUT;
+        harness.core.handle_timeout(harness.now);
+        assert_eq!(
+            count_open_exchanges(&harness, &client),
+            Some(0),
+            "{transport:?}"
+        );
+        assert!(writer.is_closed(), "{transport:?}");
+        let reset_code = match client.read(&mut harness, flood) {
+            Seen::Reset(_, code) => Some(code),
+            _ => None,
+        };
+        assert_eq!(reset_code, Some(ERR_BUSY), "{transport:?}");
+        let small = client.send(
+            &mut harness,
+            &build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", 0),
+        );
+        assert_eq!(
+            client.read(&mut harness, small),
+            Seen::Done(build_unary_ok(b"small-ok")),
+            "{transport:?}"
+        );
+    }
+}
+
+#[test]
+fn a_socket_stalled_for_the_idle_timeout_closes_its_connection_while_slow_progress_survives() {
+    let mut harness = Harness::new();
+    harness
+        .dir
+        .write("big.bin", &vec![0xA5u8; 4 * STATIC_CHUNK_SIZE]);
+    let ten_kb = vec![0x33u8; 10 * 1024];
+    harness.dir.write("ten_kb.bin", &ten_kb);
+    let query_big = build_request(WIRE_OP_QUERY, b"", b"/big.bin", b"", 0);
 
     // TCP socket blocked in WouldBlock (0 bytes written) closes at IDLE_TIMEOUT despite incoming PINGs
     let t1 = harness.now;
@@ -1512,70 +1726,6 @@ fn outbound_stall_deadlines_close_credit_and_socket_stalled_connections_while_sl
     harness.core.handle_timeout(harness.now);
     assert!(!harness.core.tcp.contains_key(&socket_stalled.id));
     assert_eq!(harness.core.shared().open_files(), 0);
-
-    // QUIC stream blocked on its 512 KiB receive window closes at IDLE_TIMEOUT despite 1-RTT PING frames
-    let t2 = harness.now;
-    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
-    let mut quic_stalled = harness.connect_quic_at(config, ipv4_client(72, 58_102));
-    quic_stalled.write(
-        &build_request(WIRE_OP_QUERY, b"", b"/one_mb.bin", b"", 0),
-        true,
-    );
-    harness.pump_quic(&mut quic_stalled);
-    assert_eq!(harness.core.shared().open_files(), 1);
-
-    for step in [20u64, 40] {
-        harness.now = t2 + Duration::from_secs(step);
-        quic_stalled.connection.ping();
-        harness.pump_quic(&mut quic_stalled);
-        harness.core.handle_timeout(harness.now);
-        assert!(
-            !harness.core.quic[&quic_stalled.handle]
-                .connection
-                .is_closed()
-        );
-    }
-    harness.now = t2 + IDLE_TIMEOUT;
-    harness.core.handle_timeout(harness.now);
-    assert!(
-        harness.core.quic[&quic_stalled.handle]
-            .connection
-            .is_closed()
-    );
-    assert_eq!(harness.core.shared().open_files(), 0);
-
-    // QUIC peer withholding STREAM ACKs under the 2 MiB send window while sending PINGs closes at IDLE_TIMEOUT
-    let t_unacked = harness.now;
-    let unacked_cfg = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
-    let mut quic_unacked = harness.connect_quic_at(unacked_cfg, ipv4_client(74, 58_104));
-    let unacked_handle = *harness
-        .core
-        .quic
-        .keys()
-        .find(|&&h| !harness.core.quic[&h].connection.is_closed())
-        .unwrap();
-    quic_unacked.write(
-        &build_request(WIRE_OP_QUERY, b"", b"/big.bin", b"", 0),
-        true,
-    );
-    send_client_flight(&mut harness.core, &mut quic_unacked, t_unacked);
-    while harness.drain_jobs() {}
-    let _ = drain_server_flight(&mut harness.core, t_unacked);
-    assert!(harness.core.shared().memory_used() >= 4 * STATIC_CHUNK_SIZE);
-
-    for step in [20u64, 40] {
-        harness.now = t_unacked + Duration::from_secs(step);
-        quic_unacked.connection.ping();
-        send_client_flight(&mut harness.core, &mut quic_unacked, harness.now);
-        let _ = drain_server_flight(&mut harness.core, harness.now);
-        harness.core.handle_timeout(harness.now);
-        assert!(!harness.core.quic[&unacked_handle].connection.is_closed());
-    }
-    harness.now = t_unacked + IDLE_TIMEOUT;
-    harness.core.handle_timeout(harness.now);
-    assert!(harness.core.quic[&unacked_handle].connection.is_closed());
-    drain_closed_quic(&mut harness, &[quic_unacked.addr]);
-    assert_eq!(harness.core.shared().memory_used(), 0);
 
     // Honest slow TCP download starting at 0 credit then granting CREDIT at +5s while draining 2 KiB every 20s survives past +60s
     let t3 = harness.now;
@@ -2881,6 +3031,31 @@ fn send_one_datagram(harness: &mut Harness, client: &mut QuicClient) {
     harness
         .core
         .handle_datagram(harness.now, client.addr, Some(SERVER.ip()), None, datagram);
+}
+
+fn find_quic_handle(harness: &Harness, addr: SocketAddr) -> ConnectionHandle {
+    *harness
+        .core
+        .quic
+        .iter()
+        .find(|(_, peer)| peer.connection.remote_address() == addr)
+        .unwrap()
+        .0
+}
+
+/// The code of the reset that ended `stream` on the client, read past any bytes that arrived before it.
+fn read_reset_code(client: &mut QuicClient, stream: StreamId) -> Option<VarInt> {
+    let mut recv = client.connection.recv_stream(stream);
+    let mut chunks = recv.read(true).ok()?;
+    let code = loop {
+        match chunks.next(usize::MAX) {
+            Ok(Some(_)) => {}
+            Err(ReadError::Reset(code)) => break Some(code),
+            Ok(None) | Err(ReadError::Blocked) => break None,
+        }
+    };
+    let _ = chunks.finalize();
+    code
 }
 
 fn try_symlink_file(target: &std::path::Path, link: &std::path::Path) -> bool {

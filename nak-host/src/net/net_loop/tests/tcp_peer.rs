@@ -73,6 +73,19 @@ impl TcpPeer {
         codes
     }
 
+    /// The bytes of the held calls that wait in the mux of the peer for credit of the client.
+    pub(super) fn count_queued_bytes(&self) -> usize {
+        (self.sessions.iter())
+            .flat_map(|session| {
+                let mux = session.link.mux();
+                session
+                    .held
+                    .iter()
+                    .map(|request| mux.queued_send_len(request.stream))
+            })
+            .sum()
+    }
+
     pub(super) fn held_len(&self) -> usize {
         self.sessions.iter().map(|session| session.held.len()).sum()
     }
@@ -235,6 +248,11 @@ impl ClientRig {
             }
         }
         panic!("the loop ends after its Stop");
+    }
+
+    pub(super) fn find_next_deadline(&mut self) -> Option<Instant> {
+        let now_secs = SystemClock.unix_secs().unwrap();
+        self.net_loop.find_next_deadline(self.now, now_secs)
     }
 
     pub(super) fn run_until(&mut self, is_done: impl Fn(&Self) -> bool) {

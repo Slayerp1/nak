@@ -64,15 +64,24 @@ pub const FRAME_OUTPUT_REQUEST_REDRAW: u32 = 1 << 1;
 pub const FRAME_OUTPUT_WANTS_CAPTURE: u32 = 1 << 2;
 /// Set in `FrameContext::output_flags` when the guest read the hover of an element in this frame, so the Host calls `render()` again when the element under the pointer changes. A guest that leaves it clear runs no code when the hover changes, and the Host paints its declared hover and pressed states by itself.
 pub const FRAME_OUTPUT_HOVER_WAKE: u32 = 1 << 3;
-/// Reserved for a frame the Host holds back until the data it waits for arrives.
+/// Set in `FrameContext::output_flags` while a frame awaits an origin response (set automatically by `Query::fetch` in
+/// `nak-sdk`). The Host keeps the previous frame on screen and runs `render()` again when a response arrives, when key
+/// or IME text input reaches the View, or once `clamp(rtt + 40 ms, 100 ms, MAX_HOLD_US)` elapses from the first held
+/// frame. Holding is bypassed on the opening frame, while the View is hidden, when `FRAME_INPUT_TEXT_EDITED`,
+/// `FRAME_INPUT_TEXT_SUBMITTED`, or `FRAME_INPUT_SHOWN` is set, or when the viewport leaves the on-screen frame's valid
+/// ranges. After a hold expires (or is bypassed on a frame that sets this flag), subsequent frames reach the screen
+/// immediately until an on-screen frame omits it.
 pub const FRAME_OUTPUT_HOLD: u32 = 1 << 4;
+/// Maximum duration a View holds its previous frame on screen for `FRAME_OUTPUT_HOLD`, in microseconds (250 ms).
+pub const MAX_HOLD_US: u64 = 250_000;
 /// Reserved for a View that asks before it closes with work the user has not saved.
 pub const FRAME_OUTPUT_UNSAVED_WORK: u32 = 1 << 5;
 /// The bits of `FrameContext::output_flags` this Host reads. Pass 0 refuses a frame that sets any other bit.
 pub const FRAME_OUTPUT_ACTIVE_BITS: u32 = FRAME_OUTPUT_ARENA_OVERFLOW
     | FRAME_OUTPUT_REQUEST_REDRAW
     | FRAME_OUTPUT_WANTS_CAPTURE
-    | FRAME_OUTPUT_HOVER_WAKE;
+    | FRAME_OUTPUT_HOVER_WAKE
+    | FRAME_OUTPUT_HOLD;
 
 /// Shared 256-byte header at the start of the Ephemeral Frame Arena (`frame_arena_offset`, passed in `a0`), in four
 /// cache lines. The Host writes lines 0, 1 and 3 before `render()` and the guest writes line 2. Pass 0 refuses a frame
@@ -85,11 +94,11 @@ pub const FRAME_OUTPUT_ACTIVE_BITS: u32 = FRAME_OUTPUT_ARENA_OVERFLOW
 /// changes, scheduled `wake_at_us` deadlines, visibility changes, completions of its requests, and `Environment`
 /// updates. When a View captures input, `render()` also runs on capture start/end, pointer moves, and wheel events (and
 /// outside capture, on wheel events over an element without a scroll container around it that overflows on the axis of
-/// the wheel). A change of the viewport (a window resize, a zoom, a pane divider) runs `render()` in its frame when the
-/// viewport leaves the ranges `valid_w_*` and `valid_h_*` of the last frame. A watched element, the root included, runs
-/// `render()` after the solve that changed its box. Scrolling, other resizes and pointer moves outside capture skip
-/// guest execution. Guests emit their full UI each frame and leave layout sizing to the Host. The crate doc of `nak-ui`
-/// names the three levels of a responsive page.
+/// the wheel). Viewport changes (window resize, zoom, or pane divider drag) run `render()` in the same frame when the
+/// viewport leaves the `valid_w_*` or `valid_h_*` range of the on-screen frame, presenting that frame immediately
+/// without holding. Watched elements (including the root) run `render()` after the solve that changed their box.
+/// Scrolling, in-range resizes, and pointer moves outside capture skip guest execution. Guests emit their full UI each
+/// frame and leave layout sizing to the Host. The crate doc of `nak-ui` names the three levels of a responsive page.
 ///
 /// The input region is the last `host_input_bytes` bytes of the Frame Arena, `input_base = frame_arena_offset +
 /// frame_arena_size - host_input_bytes`. It holds, each block 8-byte aligned, the `TextSplice` and its inserted bytes

@@ -11,7 +11,7 @@ use super::slots::{
     MARK_RESEND, MARK_SECOND_SEND, MARK_STALE, OPTION_CLASS, OPTION_NO_SLOT, OPTION_RESIZE, Room,
     STATE_ENDED, STATE_IN_FLIGHT, STATE_WAITING, Slot, cancel_op, check_room, claim_slot,
     clear_payload, fail_with_transport, find_slot, has_deferred_blocks, move_block, read_error,
-    read_frame_us, read_payload, read_slot, release_slot, submit_op, write_slot,
+    read_frame_us, read_payload, read_slot, release_slot, request_hold, submit_op, write_slot,
 };
 use crate::Ui;
 
@@ -45,19 +45,26 @@ impl Query {
     }
 
     /// Declares `request` for this frame, cancelling any different in-flight request and clearing previous [`Query::data`]
-    /// when the request changes.
+    /// when the request changes. While waiting for room or in flight without existing `Ok` data on screen, requests
+    /// `FRAME_OUTPUT_HOLD` for up to `MAX_HOLD_US` (250 ms) from when the request started so fast responses skip the
+    /// loading state. Refreshes after [`Query::invalidate`] keep existing `Ok` data visible without holding.
     pub fn fetch<'a>(&mut self, ui: &mut Ui, request: impl IntoRequest<'a>) {
         self.fetch_with(ui, request.into_request(), false);
+        if let Some(index) = self.find() {
+            request_hold(&read_slot(index), read_frame_us());
+        }
     }
 
-    /// Declares `request` while keeping the previous `Ok` [`Query::data`] visible until a new `Ok` response arrives
-    /// (including across request changes and errors), suited to live search and filter inputs.
+    /// Declares `request` without holding the frame, keeping the previous `Ok` [`Query::data`] visible across request
+    /// changes and errors until a new `Ok` response arrives. Suited to live search boxes, filters, and controls where
+    /// stale results stay interactive while updated data loads.
     pub fn fetch_swr<'a>(&mut self, ui: &mut Ui, request: impl IntoRequest<'a>) {
         self.fetch_with(ui, request.into_request(), true);
     }
 
     /// Marks the current request stale so the next [`Query::fetch`] or [`Query::fetch_swr`] dispatches it again while
-    /// keeping existing [`Query::data`] visible until the new response lands, and clears slot-cap `OutOfMemory`.
+    /// keeping existing `Ok` [`Query::data`] visible without holding until the new response lands, and clears slot-cap
+    /// `OutOfMemory`.
     pub fn invalidate(&mut self) {
         self.options &= !OPTION_NO_SLOT;
         if let Some(index) = self.find() {
@@ -161,7 +168,7 @@ impl Query {
                 ui.request_redraw();
             }
             if !has_op {
-                wait_for_room(index, &mut slot, hash, is_change, keeps_data);
+                wait_for_room(index, &mut slot, hash, is_change, is_stale, keeps_data, now);
             }
             return;
         }
@@ -181,7 +188,7 @@ impl Query {
             sink.rewind(high);
             if has_deferred_blocks() {
                 ui.request_redraw();
-                wait_for_room(index, &mut slot, hash, is_change, keeps_data);
+                wait_for_room(index, &mut slot, hash, is_change, is_stale, keeps_data, now);
             } else {
                 slot.hash = hash;
                 fail_with_transport(&mut slot, TRANSPORT_ERR_OUT_OF_MEMORY, now);
@@ -209,6 +216,9 @@ impl Query {
             recv_len: calculate_class_size(usize::from(slot.class)),
             ..Sqe::default()
         };
+        if is_change || is_stale {
+            slot.time_us = now;
+        }
         submit_op(index, &mut slot, sqe, bytes, now);
         slot.hash = hash;
         slot.marks &= !(MARK_KEEPS_DATA | MARK_RESEND | MARK_SECOND_SEND | MARK_STALE);
@@ -262,9 +272,24 @@ fn start_request(slot: &mut Slot, is_change: bool, keeps_data: bool) {
     }
 }
 
-fn wait_for_room(index: usize, slot: &mut Slot, hash: u64, is_change: bool, keeps_data: bool) {
+fn wait_for_room(
+    index: usize,
+    slot: &mut Slot,
+    hash: u64,
+    is_change: bool,
+    is_stale: bool,
+    keeps_data: bool,
+    now: u64,
+) {
     start_request(slot, is_change, keeps_data);
+    if slot.state != STATE_WAITING || is_change || is_stale {
+        slot.time_us = now;
+    }
     slot.state = STATE_WAITING;
     slot.hash = hash;
+    slot.marks &= !(MARK_STALE | MARK_KEEPS_DATA);
+    if keeps_data {
+        slot.marks |= MARK_KEEPS_DATA;
+    }
     write_slot(index, *slot);
 }

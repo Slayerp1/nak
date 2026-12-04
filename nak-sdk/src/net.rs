@@ -3,12 +3,15 @@
 //! [`Query`] reads data from the server the app was loaded from and [`Action`] sends state-changing requests. Both are
 //! 8-byte handles stored in the `App` state of `nak_main!` so responses persist across frames. Call [`Query::fetch`] in
 //! every `render` that displays the data, inspect [`Query::data`], [`Query::is_loading`], [`Query::error`], and
-//! [`Query::error_body`] in the same frame, and the Host runs `render` again once the response arrives.
+//! [`Query::error_body`] in the same frame, and the Host runs `render` again once the response arrives. When a fresh or
+//! changed [`Query::fetch`] has not yet produced `Ok` data, it sets `FRAME_OUTPUT_HOLD` for up to 250 ms from when the
+//! request started so fast responses swap in the new view without flashing a loading state, while refreshes triggered by
+//! [`Query::invalidate`] keep existing `Ok` data visible without holding.
 //!
-//! For search boxes and filters whose request changes on every keystroke, call [`Query::fetch_swr`] to keep the
-//! previous answer visible while the updated request loads. For fields that save while the user types, keep one
-//! [`Action`] per field alongside a dirty flag in `App`, poll [`Action::take_completed`] ahead of [`Action::send`],
-//! and clear the dirty flag once `send` returns `true`.
+//! Reach for [`Query::fetch_swr`] on search boxes, filters, and controls whose request changes frequently and should
+//! keep previous `Ok` data interactive on screen while the updated response loads (without holding the frame). For
+//! fields that save while the user types, keep one [`Action`] per field alongside a dirty flag in `App`, poll
+//! [`Action::take_completed`] ahead of [`Action::send`], and clear the dirty flag once `send` returns `true`.
 //!
 //! Each active handle allocates a 32 KiB receive buffer from the persistent heap on its first request (or the size set
 //! by `reserve`), and up to 256 handles can hold slots at once. Because `nak_main!` defaults `heap_size` to 1 MB
@@ -21,7 +24,7 @@
 use core::mem;
 use core::ptr;
 
-use nak_abi::frame::{FRAME_OUTPUT_REQUEST_REDRAW, FrameContext};
+use nak_abi::frame::{FRAME_OUTPUT_HOLD, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext};
 use nak_abi::queue::{MAX_SQES, OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, Sqe};
 use nak_abi::wire::MAX_ROUTE_LEN;
 
@@ -121,12 +124,14 @@ fn write_route(route: &str, flags: u16) {
     });
 }
 
-// Publishes this frame's `Sqe` slice in `FrameContext` for Host Pass 0 and resets `SQE_LEN` for the next frame while
-// leaving `SQE_BUF` intact through Pass 0. Pending cancels that lacked room schedule the next frame so `start_frame`
-// flushes them
+// Publishes this frame's `Sqe` slice and hold/redraw flags in `FrameContext` for Host Pass 0 and resets `SQE_LEN` for
+// the next frame while leaving `SQE_BUF` intact through Pass 0
 unsafe fn write_sqe_list(ctx: *mut FrameContext) {
     // @SAFETY `run_frame` passes the FrameContext of the frame after `render` returned, and a guest runs on one thread
     unsafe {
+        if slots::take_hold_request() {
+            (*ctx).output_flags |= FRAME_OUTPUT_HOLD;
+        }
         if slots::has_pending_cancels() {
             (*ctx).output_flags |= FRAME_OUTPUT_REQUEST_REDRAW;
         }

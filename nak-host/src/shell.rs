@@ -126,7 +126,7 @@ const TRACK_REPEAT_DELAY: Duration = Duration::from_millis(350);
 const TRACK_REPEAT_INTERVAL: Duration = Duration::from_millis(80);
 const SHELL_PRIMITIVES: usize = 16384;
 const RENDER_DEADLINE_MARGIN: Duration = Duration::from_millis(1);
-const HELD_REPLACE_RATIO: f64 = 1.5;
+const INLINE_REPLACE_RATIO: f64 = 1.5;
 /// Maximum completion writeback bytes copied inline on the main thread before offloading the render job to a worker.
 const MAX_INLINE_WRITEBACK_BYTES: usize = 1024 * 1024;
 /// Writeback cap for synchronous main-thread renders, deferring bodies above `MAX_INLINE_WRITEBACK_BYTES` to the next frame.
@@ -217,7 +217,7 @@ pub struct Shell {
     wake                   : WakeProxy,
     workers                : RenderWorkers,
     decoders               : DecodeThreads,
-    held                   : Option<HeldJob>,
+    inline_job             : Option<InlineJob>,
     render_deadlines       : Option<RenderDeadlines>,
     awaits_opening_frames  : bool,
     has_adopted_job        : bool,
@@ -290,7 +290,7 @@ impl Shell {
             workers: RenderWorkers::new(Arc::clone(&wake)),
             decoders: DecodeThreads::new(Arc::clone(&wake)),
             wake,
-            held: None,
+            inline_job: None,
             render_deadlines: None,
             awaits_opening_frames: false,
             has_adopted_job: false,
@@ -593,7 +593,7 @@ impl Shell {
     pub fn render_opening_frame(&mut self, window_w: u32, window_h: u32) {
         let index = self.get_tab().active_view;
         if let Some(job) = self.dispatch_view_opening_frame(index, window_w, window_h, true) {
-            let job = self.get_view_mut(index).run_held_job(job);
+            let job = self.get_view_mut(index).run_inline_job(job);
             self.adopt_view_job(index, job);
         }
     }
@@ -736,13 +736,13 @@ impl Shell {
         self.exchange_worker_jobs();
         let awaits_opening_frames = mem::take(&mut self.awaits_opening_frames);
         let mut awaited = [false; MAX_VIEWS];
-        let mut holds_render = [false; MAX_VIEWS];
+        let mut defers_render = [false; MAX_VIEWS];
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
             let has_pointer = pointer_view == Some(index);
             let dispatched =
                 self.dispatch_view_render(index, view_rect, has_pointer, clock_us, true);
             awaited[index] = dispatched.is_awaited;
-            holds_render[index] = dispatched.holds_render;
+            defers_render[index] = dispatched.defers_render;
             // @INVARIANT Only a frame after a handler that sent an opening frame waits for opening frames, so an init past the deadline holds up no frame that other panes or input cause
             if awaits_opening_frames && self.get_view(index).is_opening() {
                 awaited[index] = true;
@@ -762,7 +762,7 @@ impl Shell {
                 view_rect,
                 has_pointer,
                 index == active_view,
-                holds_render[index],
+                defers_render[index],
                 slot.images,
                 slot.staging,
                 &mut slot.primitives[view_primitives..view_capacity],
@@ -801,7 +801,7 @@ impl Shell {
             self.hand_decode_requests();
         }
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
-            if holds_render[index] {
+            if defers_render[index] {
                 let has_pointer = pointer_view == Some(index);
                 self.dispatch_view_render(index, view_rect, has_pointer, clock_us, false);
             }
@@ -1124,18 +1124,27 @@ impl Shell {
 
     pub fn apply_key_press(&mut self, event: &KeyEvent, window_w: u32, window_h: u32) -> bool {
         let text = event.text.as_deref();
+        let mut ends_capture = false;
         if let Mode::Captured(capture) = &self.mode
             && event.logical_key != Key::Named(NamedKey::F12)
         {
             let index = capture.view_index;
-            self.clear_target_on_key(index, &event.logical_key);
-            return self.apply_captured_key(
-                event.physical_key,
-                &event.logical_key,
-                text,
-                true,
-                event.repeat,
-            );
+            let released = self.ready_view_for_key(index, &event.logical_key);
+            if released {
+                self.release_lost_capture();
+                ends_capture = !matches!(self.mode, Mode::Captured(_));
+            }
+            // @INVARIANT When releasing a hold ends input capture, route the key as uncaptured while skipping window
+            // shortcuts so a `Ctrl+W` pressed during gameplay cannot close the tab
+            if !ends_capture {
+                return self.apply_captured_key(
+                    event.physical_key,
+                    &event.logical_key,
+                    text,
+                    true,
+                    event.repeat,
+                ) || released;
+            }
         }
         if event.logical_key == Key::Named(NamedKey::Escape) && self.end_autoscroll() {
             return true;
@@ -1149,7 +1158,7 @@ impl Shell {
                 return true;
             }
         }
-        self.route_key_press(event, window_w, window_h) || tips_hid
+        self.route_key_press(event, [window_w, window_h], ends_capture) || tips_hid || ends_capture
     }
 
     pub fn apply_key_release(&mut self, event: &KeyEvent) -> bool {
@@ -1165,8 +1174,18 @@ impl Shell {
         self.send_key_release(self.get_tab().active_view, event.physical_key)
     }
 
+    // @INVARIANT Non-empty IME commits and preedits release an active hold first so composed text lands in any field focused
+    // by the held frame, whereas `Ime::Disabled` on tab switch leaves the hold intact
     pub fn apply_ime(&mut self, ime: &Ime) -> bool {
-        self.edit_focused_text(|edit| edit.apply_ime(ime))
+        let writes_text = matches!(ime, Ime::Commit(_))
+            || matches!(ime, Ime::Preedit(text, _) if !text.is_empty());
+        let index = self.get_tab().active_view;
+        let released =
+            writes_text && self.get_address_edit().is_none() && self.release_view_hold(index);
+        if released {
+            self.solve_view_hit_test(index);
+        }
+        self.edit_focused_text(|edit| edit.apply_ime(ime)) || released
     }
 
     /// The field the IME writes into, which a password field never is, as Chrome and Firefox close the IME for a password.
@@ -1369,19 +1388,30 @@ impl Shell {
             .is_some()
     }
 
-    // @INVARIANT A key that View `index` takes drops the scroll a navigation asked for before the key acts, so an Enter that
-    // follows a link aims the new route. A bare modifier, a key of the address bar and an Escape that closes a popover of the
-    // window keep it, and `route_key_press` leaves the shortcuts of the window out
-    fn clear_target_on_key(&mut self, index: usize, logical_key: &Key) {
+    // @INVARIANT Keys routed to View `index` release any held frame and clear any pending navigation scroll before acting so
+    // typed letters land in a newly focused field and `Enter` targets the updated route. Bare modifiers, address-bar keys,
+    // and `Escape` closing a shell popover leave both untouched (`route_key_press` filters window shortcuts ahead of this).
+    // Returns whether a held frame was released
+    fn ready_view_for_key(&mut self, index: usize, logical_key: &Key) -> bool {
         let closes_popover =
             *logical_key == Key::Named(NamedKey::Escape) && self.open_popover.is_some();
-        if !is_modifier_key(logical_key) && self.get_address_edit().is_none() && !closes_popover {
-            self.get_view_mut(index).clear_scroll_target();
+        if is_modifier_key(logical_key) || self.get_address_edit().is_some() || closes_popover {
+            return false;
         }
+        let released = self.release_view_hold(index);
+        self.get_view_mut(index).clear_scroll_target();
+        if released {
+            self.solve_view_hit_test(index);
+        }
+        released
     }
 
-    fn route_key_press(&mut self, event: &KeyEvent, window_w: u32, window_h: u32) -> bool {
-        let text = event.text.as_deref();
+    fn route_key_press(
+        &mut self,
+        event: &KeyEvent,
+        [window_w, window_h]: [u32; 2],
+        skips_shortcuts: bool,
+    ) -> bool {
         let is_shortcut = self.modifiers.control_key() && !self.modifiers.alt_key();
         if !event.repeat && is_shortcut && is_letter_key(event, "c", KeyCode::KeyC) {
             if let Some(text) = self.collect_text_to_copy() {
@@ -1399,11 +1429,24 @@ impl Shell {
             self.input.pending_shell_change |= moved;
             return moved;
         }
-        let shortcut_id = self.find_shortcut_id(event, is_shortcut);
+        let shortcut_id = if skips_shortcuts {
+            None
+        } else {
+            self.find_shortcut_id(event, is_shortcut)
+        };
         let index = self.get_tab().active_view;
-        if shortcut_id.is_none() {
-            self.clear_target_on_key(index, &event.logical_key);
-        }
+        let released = shortcut_id.is_none() && self.ready_view_for_key(index, &event.logical_key);
+        self.apply_routed_key(event, shortcut_id, is_shortcut, [window_w, window_h]) || released
+    }
+
+    fn apply_routed_key(
+        &mut self,
+        event: &KeyEvent,
+        shortcut_id: Option<u64>,
+        is_shortcut: bool,
+        [window_w, window_h]: [u32; 2],
+    ) -> bool {
+        let text = event.text.as_deref();
         // @INVARIANT Enter and Ctrl+Enter on a focused link of the Host follow it ahead of the shortcuts, since Ctrl+Enter
         // reads as one
         let is_enter = event.logical_key == Key::Named(NamedKey::Enter);
@@ -1765,7 +1808,7 @@ impl Shell {
     fn render_view(&mut self, index: usize, view_rect: ClipRect, has_pointer: bool) {
         let context = self.build_frame_context(index, view_rect, has_pointer, 0);
         if let Some(job) = self.dispatch_view_job(index, context, false, INLINE_WRITEBACK) {
-            let job = self.get_view_mut(index).run_held_job(job);
+            let job = self.get_view_mut(index).run_inline_job(job);
             self.adopt_view_job(index, job);
         }
     }
@@ -1802,12 +1845,12 @@ impl Shell {
         };
         let view = self.get_view(index);
         let is_awaited = !view.renders_past_deadline();
-        let can_hold = is_awaited
+        let runs_inline = is_awaited
             && view.get_guest().is_some_and(Guest::uses_jit)
             && !self.workers.has_deadline_passed()
             && job.calculate_writeback_len() <= MAX_INLINE_WRITEBACK_BYTES;
-        let sent = if can_hold {
-            self.hold_heavier_job(HeldJob { index, job })
+        let sent = if runs_inline {
+            self.keep_heavier_inline_job(InlineJob { index, job })
         } else {
             Some(job)
         };
@@ -1821,26 +1864,27 @@ impl Shell {
         is_awaited
     }
 
-    fn hold_heavier_job(&mut self, candidate: HeldJob) -> Option<RenderJob> {
-        let Some(held) = self.held.take() else {
-            self.held = Some(candidate);
+    fn keep_heavier_inline_job(&mut self, candidate: InlineJob) -> Option<RenderJob> {
+        let Some(inline) = self.inline_job.take() else {
+            self.inline_job = Some(candidate);
             return None;
         };
-        let read_avg_job_us = |held: &HeldJob| self.get_view(held.index).get_avg_job_us();
-        let replaces = read_avg_job_us(&candidate) > HELD_REPLACE_RATIO * read_avg_job_us(&held);
+        let read_avg_job_us = |inline: &InlineJob| self.get_view(inline.index).get_avg_job_us();
+        let replaces =
+            read_avg_job_us(&candidate) > INLINE_REPLACE_RATIO * read_avg_job_us(&inline);
         let (kept, sent) = if replaces {
-            (candidate, held)
+            (candidate, inline)
         } else {
-            (held, candidate)
+            (inline, candidate)
         };
-        self.held = Some(kept);
+        self.inline_job = Some(kept);
         Some(sent.job)
     }
 
     fn wait_for_view_jobs(&mut self, mut awaited: [bool; MAX_VIEWS], stops_at_deadline: bool) {
         let started = Instant::now();
-        if let Some(HeldJob { index, job }) = self.held.take() {
-            let job = self.get_view_mut(index).run_held_job(job);
+        if let Some(InlineJob { index, job }) = self.inline_job.take() {
+            let job = self.get_view_mut(index).run_inline_job(job);
             awaited[index] = false;
             self.adopt_view_job(index, job);
         }
@@ -1870,6 +1914,19 @@ impl Shell {
         if self.get_view(index).is_in_flight() {
             self.wait_for_view_jobs(array::from_fn(|other| other == index), false);
         }
+    }
+
+    fn release_view_hold(&mut self, index: usize) -> bool {
+        if self.get_view(index).find_hold_until_us().is_none() {
+            return false;
+        }
+        self.wait_for_job_out(index);
+        if self.get_view_mut(index).expire_hold() {
+            let view_rect = self.calculate_view_rects()[index];
+            let has_pointer = self.pointer_view == Some(index);
+            self.render_view(index, view_rect, has_pointer);
+        }
+        true
     }
 
     fn deliver_decode(&mut self, reply: DecodeReply) -> bool {
@@ -2057,10 +2114,9 @@ impl Shell {
         let view = &mut self.tabs[self.active].views[index];
         let had_unsent_input = view.has_unsent_focus_input();
         let mut timings = FrameTimings::default();
-        view.adopt_render(job, deadlines, &mut timings);
-        self.has_adopted_job = true;
+        let requested_focus = view.adopt_render(job, deadlines, &mut timings);
+        self.has_adopted_job |= view.has_unsolved_frame();
         view.request_fault_symbol(&self.net, &mut self.pins);
-        let requested_focus = self.get_view(index).get_solver().get_requested_focus();
         let is_active = index == self.get_tab().active_view;
         // @INVARIANT A focus request loses to text typed or a field picked after its job left, read before the adoption because a field the job dropped looks like unsent input after it
         let takes_focus = is_active
@@ -2098,7 +2154,7 @@ impl Shell {
         view_rect: ClipRect,
         has_pointer: bool,
         clock_us: u64,
-        may_hold_render: bool,
+        may_defer_render: bool,
     ) -> ViewDispatch {
         let hover_ids = self.find_view_hover_ids(index, has_pointer);
         if let Some(job) = self.get_view_mut(index).take_returned_job() {
@@ -2127,14 +2183,14 @@ impl Shell {
             && view.is_running();
         // @INVARIANT A View past the deadline whose last placement asked for decodes sends every render, the redraw, the
         // click and the input, after the decodes of the frame are handed, while its instance is still with it
-        if may_hold_render
+        if may_defer_render
             && wants_render
             && view.renders_past_deadline()
             && view.has_decode_requests()
         {
             return ViewDispatch {
                 is_awaited: false,
-                holds_render: true,
+                defers_render: true,
             };
         }
         let clicked_id = self.get_view_mut(index).input.pending_click.take();
@@ -2146,7 +2202,7 @@ impl Shell {
             let context = self.build_frame_context(index, view_rect, has_pointer, clicked_id);
             return ViewDispatch {
                 is_awaited: self.send_awaited_view_render(index, context),
-                holds_render: false,
+                defers_render: false,
             };
         }
         ViewDispatch::default()
@@ -2158,7 +2214,7 @@ impl Shell {
         view_rect: ClipRect,
         has_pointer: bool,
         is_active: bool,
-        holds_render: bool,
+        defers_render: bool,
         images: &mut ImageTable,
         staging: &mut [u8],
         primitives: &mut [GpuPrimitive],
@@ -2172,7 +2228,7 @@ impl Shell {
         let mut solve_us = calculate_elapsed_us(solve_started);
         let is_on_bar = self.get_view(index).input.scrolls.active_bar.is_some();
         let hovers_page = (has_pointer || self.can_hover_bar(index)) && !is_on_bar;
-        if !holds_render && let Some(hover_ids) = self.find_unsent_view_hover(index, hovers_page) {
+        if !defers_render && let Some(hover_ids) = self.find_unsent_view_hover(index, hovers_page) {
             self.get_view_mut(index).input.hover_ids = hover_ids;
             let context = self.build_frame_context(index, view_rect, has_pointer, 0);
             if self.send_awaited_view_render(index, context) {
@@ -2225,7 +2281,14 @@ impl Shell {
             .views
             .iter()
             .filter(|view| view.is_running() && !view.is_in_flight() && !view.is_hidden())
-            .flat_map(|view| [view.get_solver().get_redraw_at_us(), view.get_wake_at_us()])
+            .flat_map(|view| {
+                let hold_until_us = view.find_hold_until_us().unwrap_or(0);
+                [
+                    view.get_redraw_at_us(),
+                    view.get_wake_at_us(),
+                    hold_until_us,
+                ]
+            })
     }
 
     fn has_auto_scroll_room(&self) -> bool {
@@ -5604,17 +5667,17 @@ struct AddressPreview {
     rect       : ClipRect,
 }
 
-struct HeldJob {
+struct InlineJob {
     index: usize,
     job: RenderJob,
 }
 
-// What the first look of a frame at a View did, whether the frame waits for the job it sent and whether it holds its
-// render until the decodes of the frame are handed
+// Outcome of dispatching a View during frame assembly, tracking whether the frame awaits the dispatched job and whether
+// rendering is deferred until image decodes are handed out
 #[derive(Clone, Copy, Default)]
 struct ViewDispatch {
     is_awaited: bool,
-    holds_render: bool,
+    defers_render: bool,
 }
 
 /// The instructions the hidden frames of the guests of one key may run, refilled at a whole budget a minute. A charge can

@@ -103,7 +103,7 @@ pub fn write_screenshot(
     view.start_guest_input(&HostEnvironment::default());
     let metrics = &mut fonts.metrics;
     if let Some(job) = view.dispatch_render(context, true, settings, metrics, &mut timings) {
-        let job = view.run_held_job(job);
+        let job = view.run_inline_job(job);
         view.adopt_render(job, None, &mut timings);
     }
     if let Some(banner) = view.get_banner() {

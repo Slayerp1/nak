@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::vec;
 use std::vec::Vec;
 
-use nak_abi::frame::{FRAME_OUTPUT_REQUEST_REDRAW, FrameContext};
+use nak_abi::frame::{FRAME_OUTPUT_HOLD, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, MAX_HOLD_US};
 use nak_abi::queue::{
     CQE_DEGRADED, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK,
     CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, Cqe, OP_ACTION, OP_CANCEL, OP_NAVIGATE_ROUTE, OP_QUERY,
@@ -816,6 +816,159 @@ fn an_action_shows_busy_after_150_ms_and_success_for_1_5_s() {
     assert_eq!(states, expected);
 }
 
+// Catches `fetch` dropping `FRAME_OUTPUT_HOLD` before `MAX_HOLD_US` elapses, holding past it, or holding after completion
+#[test]
+fn a_query_under_fetch_holds_its_frames_until_max_hold_us_of_its_send() {
+    let _guest = start_guest();
+    let mut query = Query::new();
+    let sent = run(SEND_AT_US, &[], |ui| query.fetch(ui, "/items"));
+    assert!(sent.asks_hold);
+    let last = run(SEND_AT_US + MAX_HOLD_US - 1, &[], |ui| {
+        query.fetch(ui, "/items")
+    });
+    assert!(last.asks_hold);
+    let late = run(SEND_AT_US + MAX_HOLD_US, &[], |ui| {
+        query.fetch(ui, "/items")
+    });
+    assert!(!late.asks_hold);
+    let mut other = Query::new();
+    let first = run(0, &[], |ui| other.fetch(ui, "/a"));
+    let answered = run(1, &[answer(&first.sqes[0], b"[1]")], |ui| {
+        other.fetch(ui, "/a")
+    });
+    assert!(!answered.asks_hold);
+}
+
+// Catches `fetch_swr` or an idle frame setting `FRAME_OUTPUT_HOLD`
+#[test]
+fn fetch_swr_and_a_frame_without_a_query_do_not_hold() {
+    let _guest = start_guest();
+    let mut query = Query::new();
+    let swr = run(SEND_AT_US, &[], |ui| query.fetch_swr(ui, "/items"));
+    assert_eq!(swr.sqes.len(), 1);
+    assert!(!swr.asks_hold);
+    let plain = run(SEND_AT_US + 1, &[], |_| {});
+    assert!(!plain.asks_hold);
+}
+
+// Catches a `Query` waiting for SQE room omitting `FRAME_OUTPUT_HOLD` or resetting its `MAX_HOLD_US` start time each frame
+#[test]
+fn a_query_waiting_for_room_holds_until_max_hold_us_of_its_first_wait() {
+    let _guest = start_guest();
+    let mut query = Query::new();
+    let waits = run(SEND_AT_US, &[], |ui| {
+        fill_sqe_list(0);
+        query.fetch(ui, "/a");
+    });
+    assert!(find_own(&waits.sqes).is_empty());
+    assert!(waits.asks_hold);
+    let late = run(SEND_AT_US + MAX_HOLD_US, &[], |ui| {
+        fill_sqe_list(0);
+        query.fetch(ui, "/a");
+    });
+    assert!(query.is_loading());
+    assert!(!late.asks_hold);
+}
+
+// Catches `invalidate` followed by `fetch` holding the frame while existing `Ok` data stays visible
+#[test]
+fn a_query_whose_data_stays_on_screen_does_not_hold() {
+    let _guest = start_guest();
+    let mut query = Query::new();
+    let first = run(SEND_AT_US, &[], |ui| query.fetch(ui, "/items"));
+    let answer = [answer(&first.sqes[0], b"[1]")];
+    run(SEND_AT_US + 1, &answer, |ui| query.fetch(ui, "/items"));
+    query.invalidate();
+    let refresh = run(SEND_AT_US + 2, &[], |ui| query.fetch(ui, "/items"));
+    assert_eq!(refresh.sqes.len(), 1);
+    assert!(!refresh.asks_hold);
+}
+
+// Catches `fetch` holding the frame when joining an identical request already sent by `fetch_swr`
+#[test]
+fn a_fetch_of_a_request_that_a_fetch_swr_already_sent_does_not_hold() {
+    let _guest = start_guest();
+    let mut search = Query::new();
+    run(SEND_AT_US, &[], |ui| search.fetch_swr(ui, "/search"));
+    let same = run(SEND_AT_US + 1, &[], |ui| search.fetch(ui, "/search"));
+    assert!(same.sqes.is_empty());
+    assert!(!same.asks_hold);
+}
+
+// Catches a stale retry resetting its hold window on every waiting frame, or a changed `fetch` after `fetch_swr` keeping
+// `MARK_KEEPS_DATA` while waiting for SQE room and skipping its hold
+#[test]
+fn a_request_that_waits_holds_from_its_first_wait_with_the_mark_of_its_own_fetch() {
+    let _guest = start_guest();
+    let mut retry = Query::new();
+    let sent = run(SEND_AT_US, &[], |ui| retry.fetch(ui, "/a"));
+    let failed = [complete(
+        &sent.sqes[0],
+        CQE_OUTCOME_TRANSPORT_ERROR,
+        TRANSPORT_ERR_TOO_MANY_OPS,
+    )];
+    run(SEND_AT_US + 1, &failed, |ui| retry.fetch(ui, "/a"));
+    retry.invalidate();
+    let wait = |now_us: u64, query: &mut Query, request: &str| {
+        run(now_us, &[], |ui| {
+            fill_sqe_list(0);
+            query.fetch(ui, request);
+        })
+    };
+    assert!(wait(SEND_AT_US + 2, &mut retry, "/a").asks_hold);
+    let late = wait(SEND_AT_US + 2 + MAX_HOLD_US, &mut retry, "/a");
+    assert!(retry.is_loading());
+    assert!(!late.asks_hold);
+
+    let mut search = Query::new();
+    let sent = run(SEND_AT_US, &[], |ui| search.fetch_swr(ui, "/b"));
+    let answer = [answer(&sent.sqes[0], b"[1]")];
+    run(SEND_AT_US + 1, &answer, |ui| search.fetch_swr(ui, "/b"));
+    assert!(wait(SEND_AT_US + 2, &mut search, "/c").asks_hold);
+}
+
+// Catches an automatic `Oversized` resend opening a fresh `MAX_HOLD_US` window, or a changed request waiting for SQE room
+// inheriting the replaced request's hold window
+#[test]
+fn a_second_send_keeps_the_window_of_the_first_and_a_change_opens_a_new_one() {
+    let _guest = start_guest();
+    let mut fast = Query::new();
+    let mut slow = Query::new();
+    let sent = run(SEND_AT_US, &[], |ui| {
+        fast.fetch(ui, "/fast");
+        slow.fetch(ui, "/slow");
+    });
+    let oversized = [oversize(&sent.sqes[0], 40_000)];
+    let resent = run(SEND_AT_US + 10, &oversized, |ui| fast.fetch(ui, "/fast"));
+    assert_eq!(resent.sqes.len(), 1);
+    assert!(resent.asks_hold);
+    let oversized = [oversize(&sent.sqes[1], 40_000)];
+    let late = run(SEND_AT_US + MAX_HOLD_US, &oversized, |ui| {
+        slow.fetch(ui, "/slow")
+    });
+    assert_eq!(late.sqes.len(), 1);
+    assert!(!late.asks_hold);
+    let mut query = Query::new();
+    run(SEND_AT_US, &[], |ui| {
+        fill_sqe_list(0);
+        query.fetch(ui, "/a");
+    });
+    let changed = run(SEND_AT_US + MAX_HOLD_US, &[], |ui| {
+        fill_sqe_list(0);
+        query.fetch(ui, "/b");
+    });
+    assert!(query.is_loading());
+    assert!(changed.asks_hold);
+    let mut moved = Query::new();
+    run(SEND_AT_US, &[], |ui| {
+        fill_sqe_list(0);
+        moved.fetch(ui, "/c");
+    });
+    let sent = run(SEND_AT_US + MAX_HOLD_US, &[], |ui| moved.fetch(ui, "/d"));
+    assert_eq!(sent.sqes.len(), 1);
+    assert!(sent.asks_hold);
+}
+
 struct Guest {
     _statics: MutexGuard<'static, ()>,
 }
@@ -837,11 +990,13 @@ struct OpenRecv {
     end: u32,
 }
 
+#[rustfmt::skip]
 struct FrameOut {
-    sqes: Vec<Sqe>,
-    arena_bytes: u32,
-    asks_redraw: bool,
-    redraw_at_us: u64,
+    sqes         : Vec<Sqe>,
+    arena_bytes  : u32,
+    asks_redraw  : bool,
+    asks_hold    : bool,
+    redraw_at_us : u64,
 }
 
 // The bytes past `BORROWED_AT` keep what an earlier test wrote, since a body read in place does not need zeros
@@ -935,6 +1090,7 @@ fn run(now_us: u64, cqes: &[Cqe], render: impl FnOnce(&mut Ui)) -> FrameOut {
         sqes,
         arena_bytes: ctx.frame_bytes_used,
         asks_redraw: ctx.output_flags & FRAME_OUTPUT_REQUEST_REDRAW != 0,
+        asks_hold: ctx.output_flags & FRAME_OUTPUT_HOLD != 0,
         redraw_at_us: ctx.redraw_at_us,
     }
 }

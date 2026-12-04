@@ -38,11 +38,11 @@ use crate::renderer::{ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
 use crate::sandbox::test_support::{
     DATA_PICTURE, TEST_KEY, TITLE_ADDRESS, build_banded_frame_image, build_extended_frame_image,
     build_field_steps_image, build_filled_field_image, build_focusing_frame_image,
-    build_hovering_frame_image, build_listed_image, build_navigating_input_image,
-    build_panic_image, build_redrawing_picture_frame_image, build_request,
-    build_requesting_frame_image, build_slow_timed_redraw_image, build_static_frame_image,
-    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
-    counted_output_loop_image, signed_image, test_header,
+    build_holding_frame_image, build_hovering_frame_image, build_listed_image,
+    build_navigating_input_image, build_panic_image, build_redrawing_picture_frame_image,
+    build_request, build_requesting_frame_image, build_slow_timed_redraw_image,
+    build_static_frame_image, build_timed_redraw_image, build_waking_frame_image,
+    counted_loop_image, counted_output_loop_image, signed_image, test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, rescale_device_px, to_logical_size};
@@ -144,6 +144,7 @@ const NAVIGATING_FIELD: u64 = id("navigating_field");
 const NAVIGATING_BUTTON: u64 = id("navigating_button");
 const NEXT_STEP_FIELD: u64 = id("next_step_field");
 const CARD: u64 = id("card");
+const HELD_FIELD: u64 = id("held_field");
 const STATIC_FIELD: u64 = id("static_field");
 const SMOOTH_SCROLL: ScrollPreferences = ScrollPreferences {
     is_smooth: true,
@@ -392,7 +393,8 @@ fn a_picture_past_a_full_staging_slot_asks_for_the_next_frame_and_is_drawn_there
     assert!(view.is_running() && view.is_copying_kept_solve());
 }
 
-// Catches a job adopted by a View other than the one that sent it, a frame that hands both panes to workers, a pane that the frame leaves out, and a held job and a worker job that draw different frames of the same guest.
+// Catches a job adopted by the wrong View, a frame sending both panes to workers, an omitted pane, or inline and worker
+// execution drawing different primitives for the same guest
 #[test]
 fn two_panes_that_run_in_one_frame_take_one_worker_and_draw_what_they_draw_one_at_a_time() {
     let files = GuestFiles::write("two_panes", 2);
@@ -435,15 +437,16 @@ fn two_panes_that_run_in_one_frame_take_one_worker_and_draw_what_they_draw_one_a
     );
 }
 
-// Catches a held job picked by the order of the panes, which leaves the heaviest job of the frame on a worker, and a held job that a pane of a close average takes over.
+// Catches inline-slot selection depending on pane dispatch order or switching away from the current inline pane before
+// another pane exceeds 1.5x its average cost
 #[test]
 #[cfg(target_arch = "x86_64")]
-fn the_heavier_pane_holds_its_job_whichever_pane_sends_first_and_only_past_half_again_the_held_one()
-{
-    let files = GuestFiles::write("heavier_held", 2);
+fn the_heavier_pane_keeps_its_job_inline_whichever_pane_sends_first_and_only_past_half_again_the_inline_one()
+ {
+    let files = GuestFiles::write("heavier_inline", 2);
     let mut shell = open_two_guests(&files);
     FrameBuffers::new().draw(&mut shell);
-    let mut find_held_index = |order: [usize; 2], avg_job_us: [f64; 2]| {
+    let mut find_inline_index = |order: [usize; 2], avg_job_us: [f64; 2]| {
         let mut awaited = [false; MAX_VIEWS];
         for index in order {
             shell.get_view_mut(index).set_avg_job_us(avg_job_us[index]);
@@ -451,21 +454,23 @@ fn the_heavier_pane_holds_its_job_whichever_pane_sends_first_and_only_past_half_
             let context = shell.build_frame_context(index, rect, false, 0);
             awaited[index] = shell.send_awaited_view_render(index, context);
         }
-        let held_index = shell.held.as_ref().map(|held| held.index);
+        let inline_index = shell.inline_job.as_ref().map(|inline| inline.index);
         shell.wait_for_view_jobs(awaited, false);
-        held_index
+        inline_index
     };
-    assert_eq!(find_held_index([0, 1], [100.0, 200.0]), Some(1));
-    assert_eq!(find_held_index([1, 0], [100.0, 200.0]), Some(1));
-    assert_eq!(find_held_index([0, 1], [100.0, 130.0]), Some(0));
+    assert_eq!(find_inline_index([0, 1], [100.0, 200.0]), Some(1));
+    assert_eq!(find_inline_index([1, 0], [100.0, 200.0]), Some(1));
+    assert_eq!(find_inline_index([0, 1], [100.0, 130.0]), Some(0));
 }
 
-// Catches a lone JIT pane whose awaited job goes to a worker, which pays the handoff in every frame, an interpreter job held on the main thread where the deadline cannot cut its wait, an opening frame at startup that goes to a worker or leaves the next frame waiting for opening frames, and a job of either engine that the frame leaves out.
+// Catches a lone JIT pane paying worker handoff on every awaited frame, an interpreter job running inline where frame
+// deadlines cannot bound the wait, a startup opening frame running on a worker or leaving `awaits_opening_frames` set,
+// or a job dropped by either engine
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn a_lone_pane_runs_its_startup_frame_and_jit_jobs_on_the_main_thread_and_interpreter_jobs_on_a_worker()
  {
-    let files = GuestFiles::write("held_by_engine", 1);
+    let files = GuestFiles::write("inline_by_engine", 1);
     for uses_interpreter in [false, true] {
         let mut view = View::open_file(&files.paths[0], ROOT_ROUTE).unwrap();
         if uses_interpreter {
@@ -1052,9 +1057,9 @@ fn an_answer_that_replaces_a_view_ends_its_press() {
     assert!(shell.input.pending_link.is_none());
 }
 
-// Catches a wheel move or a left, right or middle press that leaves the scroll of a navigation armed, and another button or
-// an Escape that closes a popover of the window that drops it. The keys check only the decision of `clear_target_on_key`,
-// since winit does not give a test a `KeyEvent`
+// Catches wheel input or a primary, secondary, or middle click leaving a navigation scroll target armed, or an auxiliary
+// mouse button or popover-closing `Escape` clearing it (`ready_view_for_key` is tested directly because winit cannot
+// construct `KeyEvent` in unit tests)
 #[test]
 fn a_wheel_move_a_press_and_a_key_drop_the_scroll_of_a_navigation() {
     let files = GuestFiles::write("target_clears", 1);
@@ -1083,13 +1088,13 @@ fn a_wheel_move_a_press_and_a_key_drop_the_scroll_of_a_navigation() {
     shell.apply_mouse_button(MouseButton::Other(9), true, Instant::now(), 1280, 800);
     assert!(has_target(&shell));
     shell.open_popover = Some(ShellPopover::Menu);
-    shell.clear_target_on_key(0, &Key::Named(NamedKey::Escape));
+    shell.ready_view_for_key(0, &Key::Named(NamedKey::Escape));
     assert!(has_target(&shell));
     shell.open_popover = None;
     aim(&mut shell, &mut buffers);
-    shell.clear_target_on_key(0, &Key::Named(NamedKey::Control));
+    shell.ready_view_for_key(0, &Key::Named(NamedKey::Control));
     assert!(has_target(&shell));
-    shell.clear_target_on_key(0, &Key::Character("x".into()));
+    shell.ready_view_for_key(0, &Key::Character("x".into()));
     assert!(!has_target(&shell));
 }
 
@@ -5571,7 +5576,7 @@ fn a_job_out_since_an_earlier_frame_holds_up_no_frame_and_a_fast_pane_lands_besi
     let rect = shell.calculate_view_rects()[0];
     let context = shell.build_frame_context(0, rect, false, 0);
     let mut timings = FrameTimings::default();
-    let _held_job = shell.get_view_mut(0).dispatch_render(
+    let _out_job = shell.get_view_mut(0).dispatch_render(
         context,
         false,
         &SettingsState::default(),
@@ -5684,17 +5689,17 @@ fn a_job_that_comes_back_inside_the_wait_of_another_pane_sends_its_waiting_click
     let rect = shell.calculate_view_rects()[0];
     let context = shell.build_frame_context(0, rect, false, 0);
     let mut timings = FrameTimings::default();
-    let held_job = shell.get_view_mut(0).dispatch_render(
+    let out_job = shell.get_view_mut(0).dispatch_render(
         context,
         false,
         &SettingsState::default(),
         &mut DeterministicAtlas::default(),
         &mut timings,
     );
-    let mut held_job = held_job.expect("a guest View hands out a job");
+    let mut out_job = out_job.expect("a guest View hands out a job");
     shell.get_view_mut(0).input.pending_click = Some(0);
-    held_job.run();
-    shell.workers.return_job(held_job);
+    out_job.run();
+    shell.workers.return_job(out_job);
     shell.reload_view(1, 1280, 800);
     shell.wait_for_job_out(1);
     let view = shell.get_view(0);
@@ -7673,7 +7678,7 @@ fn an_opening_frame_out_past_the_deadline_holds_up_one_frame_after_its_handler()
     let rect = shell.calculate_view_rects()[0];
     let context = shell.build_frame_context(0, rect, false, 0);
     let mut timings = FrameTimings::default();
-    let _held_job = shell.get_view_mut(0).dispatch_render(
+    let _out_job = shell.get_view_mut(0).dispatch_render(
         context,
         true,
         &SettingsState::default(),
@@ -7763,7 +7768,7 @@ fn a_frame_that_waits_to_its_deadline_leaves_the_wait_out_of_the_next_deadline()
     let rect = shell.calculate_view_rects()[1];
     let context = shell.build_frame_context(1, rect, false, 0);
     let mut timings = FrameTimings::default();
-    let _held_job = shell.get_view_mut(1).dispatch_render(
+    let _out_job = shell.get_view_mut(1).dispatch_render(
         context,
         true,
         &SettingsState::default(),
@@ -12101,6 +12106,108 @@ fn a_decode_reaches_only_the_view_of_its_serial() {
     assert_eq!(Arc::strong_count(&counted), 2);
 }
 
+// Catches a character key or IME commit acting on the old frame before releasing a hold that focuses a text field, or bare
+// `Shift`, address-bar input, popover-closing `Escape`, or `Ime::Disabled` releasing the hold prematurely
+#[test]
+fn a_letter_or_a_commit_of_the_ime_puts_a_held_frame_on_screen_and_lands_in_the_field_it_focuses() {
+    let files = GuestFiles::write("held_release", 1);
+    let mut shell = open_holding_shell(&files);
+    shell.open_popover = Some(ShellPopover::Menu);
+    assert!(!shell.ready_view_for_key(0, &Key::Named(NamedKey::Escape)));
+    shell.open_popover = None;
+    assert!(!shell.ready_view_for_key(0, &Key::Named(NamedKey::Shift)));
+    shell.apply_ime(&Ime::Disabled);
+    shell.focus_address();
+    assert!(!shell.ready_view_for_key(0, &Key::Character("x".into())));
+    shell.apply_ime(&Ime::Commit("x".to_owned()));
+    shell.close_address_edit();
+    assert!(shell.get_view(0).find_hold_until_us().is_some());
+    assert_eq!(shell.get_view(0).get_title(), "Shown");
+    let read_field = |shell: &Shell| {
+        let field = shell.get_view(0).input.field_edit.as_ref();
+        field.map(|field| (field.id, field.edit.get_text().to_owned()))
+    };
+    assert_eq!(read_field(&shell), None);
+    let asks_no_focus = build_holding_frame_image(&build_held_field_frame(), "Held", 0, 0);
+    shell.get_view_mut(0).replace_guest_instance(&asks_no_focus);
+
+    assert!(shell.ready_view_for_key(0, &Key::Character("x".into())));
+    assert_eq!(shell.get_view(0).find_hold_until_us(), None);
+    assert_eq!(shell.get_view(0).get_title(), "Held");
+    assert_eq!(read_field(&shell), Some((HELD_FIELD, String::new())));
+
+    let mut shell = open_holding_shell(&files);
+    shell.get_view_mut(0).replace_guest_instance(&asks_no_focus);
+    assert!(shell.apply_ime(&Ime::Commit("x".to_owned())));
+    assert_eq!(shell.get_view(0).find_hold_until_us(), None);
+    assert_eq!(read_field(&shell), Some((HELD_FIELD, "x".to_owned())));
+}
+
+// Catches `collect_redraw_times` omitting the expiration deadline of an active frame hold
+#[test]
+fn the_redraw_times_of_the_tab_hold_the_end_of_a_hold() {
+    let files = GuestFiles::write("held_wake", 1);
+    let shell = open_holding_shell(&files);
+    let until_us = shell.get_view(0).find_hold_until_us().unwrap();
+    assert!(shell.collect_redraw_times().any(|at_us| at_us == until_us));
+}
+
+// Catches a key press re-running a faulted held guest or dispatching against a dropped instance after a failed reload
+#[test]
+fn a_key_after_a_stop_or_a_failed_reload_leaves_the_held_guest_alone() {
+    let files = GuestFiles::write("held_stop", 1);
+    let mut shell = open_holding_shell(&files);
+    shell
+        .get_view_mut(0)
+        .replace_guest_instance(&build_panic_image());
+    let view_rect = shell.calculate_view_rects()[0];
+    shell.render_view(0, view_rect, false);
+    assert!(!shell.get_view(0).is_running());
+    assert!(!shell.ready_view_for_key(0, &Key::Character("x".into())));
+    assert_eq!(shell.get_view(0).count_elements(), 2);
+
+    let mut shell = open_holding_shell(&files);
+    fs::write(&files.paths[0], b"not a nak").unwrap();
+    let active = shell.active;
+    let view = &mut shell.tabs[active].views[0];
+    assert!(!view.reload(&shell.net, &mut shell.pins));
+    assert!(!shell.ready_view_for_key(0, &Key::Character("x".into())));
+}
+
+// Catches `ready_view_for_key` adopting an in-flight response that ends a hold without solving the new frame for hit tests
+#[test]
+fn a_key_that_waits_for_the_answer_of_a_hold_acts_on_the_solved_new_frame() {
+    let files = GuestFiles::write("held_answer", 1);
+    let mut shell = open_holding_shell(&files);
+    let answered = build_static_frame_image(&build_held_field_frame(), "Answered");
+    shell.get_view_mut(0).replace_guest_instance(&answered);
+    let view_rect = shell.calculate_view_rects()[0];
+    let context = shell.build_frame_context(0, view_rect, false, 0);
+    let job = shell.dispatch_view_job(0, context, false, WORKER_WRITEBACK);
+    shell
+        .workers
+        .send_job(job.expect("a guest View hands out a job"));
+    assert!(shell.ready_view_for_key(0, &Key::Named(NamedKey::ArrowRight)));
+    let view = shell.get_view(0);
+    assert_eq!(view.get_title(), "Answered");
+    assert_eq!(
+        view.get_solver().count_solved_nodes(),
+        view.count_elements()
+    );
+}
+
+// Catches adopting a held frame setting `has_adopted_job` when the on-screen frame stayed unchanged
+#[test]
+fn a_held_adoption_leaves_the_render_deadline_as_it_was() {
+    let files = GuestFiles::write("held_deadline", 1);
+    let mut shell = open_holding_shell(&files);
+    shell.has_adopted_job = false;
+    let view_rect = shell.calculate_view_rects()[0];
+    shell.render_view(0, view_rect, false);
+    assert!(shell.get_view(0).find_hold_until_us().is_some());
+    assert!(!shell.has_adopted_job);
+}
+
 /// A shell whose loads go to an idle client, so a command that leaves comes back on the returned channel as an error.
 fn open_idle_shell(dir: Option<&TempDir>) -> (Shell, Receiver<LoadResult>) {
     let mut shell = Shell::new(View::from_page(HostPage::Home));
@@ -12355,4 +12462,43 @@ fn shows_placeholder(view: &View, id: u64) -> bool {
     let index = find_view_element(view, id);
     let elements = view.get_solver().elements();
     (elements.get(index + 1)).is_some_and(|next| next.parent_idx == index as u32)
+}
+
+// Opens a Shell with a visible text-field frame and an active hold whose held frame requests focus on that field
+fn open_holding_shell(files: &GuestFiles) -> Shell {
+    let frame = build_held_field_frame();
+    fs::write(
+        &files.paths[0],
+        build_waking_frame_image(&frame, "Shown", 1),
+    )
+    .unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
+    shell.render_opening_frame(1280, 800);
+    let held = build_holding_frame_image(&frame, "Held", 0, HELD_FIELD);
+    shell.get_view_mut(0).replace_guest_instance(&held);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    buffers.draw(&mut shell);
+    wait_for_arrivals(&mut shell);
+    assert!(shell.get_view(0).find_hold_until_us().is_some());
+    shell.get_view_mut(0).hold_until_released();
+    shell
+}
+
+fn build_held_field_frame() -> [UiElement; 2] {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        width: 400,
+        height: 300,
+        ..UiElement::default()
+    };
+    let field = UiElement {
+        id: HELD_FIELD,
+        parent_idx: 0,
+        layout_flags: TEXT_INPUT_LEAF,
+        width: 200,
+        height: 30,
+        ..UiElement::default()
+    };
+    [root, field]
 }

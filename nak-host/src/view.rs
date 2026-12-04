@@ -22,9 +22,9 @@ use crate::input_region::{
     calculate_max_inserted, write_input_region,
 };
 use crate::layout::{
-    CapturedFrame, CaretTarget, ClipRect, FocusedField, FontMetrics, LayoutError,
+    CapturedFrame, CaretTarget, ClipRect, FocusedField, FontMetrics, HeaderOutput, LayoutError,
     LayoutSolveResult, LayoutSolver, ScrollContainer, SqeList, TargetSolve, TextSelection,
-    TipTrigger, capture_hidden_output,
+    TipTrigger, capture_header_output,
 };
 use crate::link::{escape_target, resolve_route};
 use crate::net::{
@@ -53,8 +53,9 @@ use history::{History, HistoryEntry, HistoryWrite, ViewAddress};
 use image_decodes::{DecodeRequest, ImageDecodes};
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_HIDDEN, FRAME_INPUT_ROUTE_CHANGED,
-    FRAME_INPUT_SHOWN, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_HOVER_WAKE,
-    FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, TextSplice, WatchEntry,
+    FRAME_INPUT_SHOWN, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD,
+    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, FrameContext,
+    MAX_HOLD_US, TextSplice, WatchEntry,
 };
 use nak_abi::nak_file::{MAX_IMAGE_SIZE, NAK_FILE_SUFFIX, NakHeader};
 use nak_abi::queue::{
@@ -82,6 +83,8 @@ const LOADING_STATUS: &str = "Loading";
 const NOT_LOADED_STATUS: &str = "Not loaded";
 pub(crate) const NO_POINTER: i16 = -1;
 const US_PER_SECOND: u64 = 1_000_000;
+const MIN_HOLD_US: u64 = 100_000;
+const HOLD_MARGIN_US: u64 = 40_000;
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 static NEXT_VIEW_SERIAL: AtomicU64 = AtomicU64::new(1);
 
@@ -258,6 +261,8 @@ pub struct View {
     sent_scale          : u16,
     wake_at_us          : u64,
     has_due_wake        : bool,
+    redraw_at_us        : u64,
+    output_flags        : u32,
     is_hidden           : bool,
     /// Whether the last frame the guest received carried `FRAME_INPUT_HIDDEN`.
     guest_sees_hidden   : bool,
@@ -277,6 +282,8 @@ pub struct View {
     told_route_changes  : u32,
     console             : ConsoleLog,
     pending_scroll      : Option<PendingScroll>,
+    held_scroll         : Option<ScrollTarget>,
+    held_focus          : Option<HeldFocus>,
 }
 
 impl View {
@@ -318,6 +325,7 @@ impl View {
             net: Some(GuestNet::new(None)),
             requests: RequestLog::default(),
             rtt_us: 0,
+            hold: FrameHold::Armed,
         }))
     }
 
@@ -472,24 +480,52 @@ impl View {
     // paced like a redraw
     pub fn is_animating(&self) -> bool {
         self.requests_every_frame()
-            || (self.is_running() && (self.solver.get_redraw_at_us() != 0 || self.has_due_wake))
+            || (self.is_running() && (self.redraw_at_us != 0 || self.has_due_wake))
     }
 
     pub fn requests_every_frame(&self) -> bool {
-        self.is_running() && self.solver.get_output_flags() & FRAME_OUTPUT_REQUEST_REDRAW != 0
+        self.is_running() && self.output_flags & FRAME_OUTPUT_REQUEST_REDRAW != 0
     }
 
     pub fn is_redraw_due(&self, clock_us: u64) -> bool {
         let due_times = 1..=clock_us;
+        let hold_until_us = self.find_hold_until_us().unwrap_or(0);
         self.is_running()
-            && (self.solver.get_output_flags() & FRAME_OUTPUT_REQUEST_REDRAW != 0
-                || due_times.contains(&self.solver.get_redraw_at_us())
-                || due_times.contains(&self.wake_at_us))
+            && (self.output_flags & FRAME_OUTPUT_REQUEST_REDRAW != 0
+                || due_times.contains(&self.redraw_at_us)
+                || due_times.contains(&self.wake_at_us)
+                || due_times.contains(&hold_until_us))
     }
 
     /// The time the last frame of the guest asked to wake at, or 0.
     pub fn get_wake_at_us(&self) -> u64 {
         self.wake_at_us
+    }
+
+    pub fn get_redraw_at_us(&self) -> u64 {
+        self.redraw_at_us
+    }
+
+    pub fn find_hold_until_us(&self) -> Option<u64> {
+        if !self.is_running() {
+            return None;
+        }
+        match self.get_guest()?.hold {
+            FrameHold::Holding { until_us } => Some(until_us),
+            FrameHold::Armed | FrameHold::Expired => None,
+        }
+    }
+
+    pub fn expire_hold(&mut self) -> bool {
+        let is_running = self.is_running();
+        let ViewSource::Guest(guest) = &mut self.source else {
+            return false;
+        };
+        let held = is_running && matches!(guest.hold, FrameHold::Holding { .. });
+        if held {
+            guest.hold = FrameHold::Expired;
+        }
+        held
     }
 
     pub fn is_hidden(&self) -> bool {
@@ -500,6 +536,11 @@ impl View {
     pub fn set_hidden(&mut self, is_hidden: bool) -> bool {
         if is_hidden {
             self.image_decodes.drop_levels();
+            if let ViewSource::Guest(guest) = &mut self.source
+                && matches!(guest.hold, FrameHold::Holding { .. })
+            {
+                guest.hold = FrameHold::Armed;
+            }
         }
         mem::replace(&mut self.is_hidden, is_hidden) != is_hidden
     }
@@ -543,13 +584,17 @@ impl View {
         self.get_guest().map(|guest| guest.read_header().pubkey)
     }
 
+    // @INVARIANT Input capture requires both the on-screen frame and the guest's latest frame to set
+    // `FRAME_OUTPUT_WANTS_CAPTURE`, so a held frame that drops capture releases immediately without entering a capture
+    // requested only by an unpresented held frame
     pub fn wants_capture(&self) -> bool {
-        self.is_running() && self.solver.get_output_flags() & FRAME_OUTPUT_WANTS_CAPTURE != 0
+        let flags = self.output_flags & self.solver.get_output_flags();
+        self.is_running() && flags & FRAME_OUTPUT_WANTS_CAPTURE != 0
     }
 
     /// Whether the last frame of the guest read a hover, so a change of the element under the pointer renders it again.
     pub fn wants_hover_wake(&self) -> bool {
-        self.is_running() && self.solver.get_output_flags() & FRAME_OUTPUT_HOVER_WAKE != 0
+        self.is_running() && self.output_flags & FRAME_OUTPUT_HOVER_WAKE != 0
     }
 
     pub fn is_loading(&self) -> bool {
@@ -1252,6 +1297,9 @@ impl View {
         let started = Instant::now();
         let focused_id = self.focused_id();
         let untold_route_change = self.find_untold_route_change();
+        let is_running = self.is_running();
+        let leaves_valid_range =
+            self.is_outside_valid_range(|| [context.viewport_w, context.viewport_h]);
         let guest = match &mut self.source {
             ViewSource::Guest(guest) => guest,
             ViewSource::Page(_) | ViewSource::Catalog(_) => {
@@ -1287,6 +1335,9 @@ impl View {
                 return None;
             }
         };
+        if !is_running || !matches!(guest.instance, InstanceState::Ready { .. }) {
+            return None;
+        }
         context.focused_id = focused_id;
         let has_rendered = matches!(&guest.instance, InstanceState::Ready { instance, .. } if instance.has_rendered());
         // @INVARIANT A frame of a hidden View carries FRAME_INPUT_HIDDEN on either path, and the first frame on screen
@@ -1339,6 +1390,19 @@ impl View {
                 }
             })
         });
+        if let FrameHold::Holding { until_us } = guest.hold
+            && job.context.timestamp_us >= until_us
+        {
+            guest.hold = FrameHold::Expired;
+        }
+        // @INVARIANT Frames carrying a text edit, field submit, or `FRAME_INPUT_SHOWN` bypass holding so typed text appears
+        // immediately and field submits present on the page where Enter was pressed
+        let shows_now = FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED | FRAME_INPUT_SHOWN;
+        job.may_hold = !is_opening
+            && !self.is_hidden
+            && !leaves_valid_range
+            && job.context.input_flags & shows_now == 0
+            && guest.hold != FrameHold::Expired;
         job.input = mem::take(&mut self.input_bytes);
         job.sqes = mem::take(&mut self.sqes);
         let completions = guest.net.as_mut().map(GuestNet::completions_mut);
@@ -1463,10 +1527,15 @@ impl View {
         self.write_catalog_frame();
     }
 
-    // @PERF A job run on the main thread takes the frame the solver read last, so Pass 0 writes a buffer still in cache, and a guest fault hands the frame back so the pane keeps it
-    pub fn run_held_job(&mut self, mut job: RenderJob) -> RenderJob {
-        self.solver.swap_frame(&mut job.frame);
-        // @PERF A held job costs the CPU time of the main thread where the OS has a fine clock, because one preemption
+    // @PERF Main-thread jobs normally swap in the solver's `CapturedFrame` so Pass 0 writes into a cache-warm buffer,
+    // swapping it back on a guest fault or new hold. While a hold is already active, jobs that may hold write into
+    // `spare_frame` like worker jobs so `solve_cache` and the solved on-screen nodes stay intact
+    pub fn run_inline_job(&mut self, mut job: RenderJob) -> RenderJob {
+        let lends_frame = !(job.may_hold && self.find_hold_until_us().is_some());
+        if lends_frame {
+            self.solver.swap_frame(&mut job.frame);
+        }
+        // @PERF An inline job costs the CPU time of the main thread where the OS has a fine clock, because one preemption
         // inside a fast job would mark an animating View slow for SLOW_REDRAW_JOBS jobs and send its next jobs to a worker.
         // A worker job keeps the wall time, since the frame waits for the moment it arrives.
         let thread_started_us = read_thread_cpu_us();
@@ -1474,8 +1543,9 @@ impl View {
         if let Some((started_us, ended_us)) = thread_started_us.zip(read_thread_cpu_us()) {
             job.cost_us = ended_us - started_us;
         }
-        if job.result.is_err() {
+        if lends_frame && (job.result.is_err() || job.is_held) {
             self.solver.swap_frame(&mut job.frame);
+            self.solve_cache.forget();
         }
         job
     }
@@ -1500,15 +1570,21 @@ impl View {
         }
     }
 
+    /// Adopts a finished visible `RenderJob` and returns any focus target ID for the Shell to apply (or `0`). Held frames
+    /// leave the solver's on-screen frame and title untouched, deferring any scroll-into-view target and focus request to
+    /// the next presented frame.
     pub fn adopt_render(
         &mut self,
         mut job: RenderJob,
         deadlines: Option<RenderDeadlines>,
         timings: &mut FrameTimings,
-    ) {
+    ) -> u64 {
         let is_opening = self.is_opening();
-        self.has_unsolved_frame = true;
-        self.solve_cache.forget();
+        let is_held = job.is_held && job.pass0.is_ok();
+        if !is_held {
+            self.has_unsolved_frame = true;
+            self.solve_cache.forget();
+        }
         self.mark_route_change_told(job.route_count);
         let is_route_stale = self.find_untold_route_change().is_some();
         let arms_scroll = job.result.is_ok() && job.pass0.is_ok();
@@ -1517,8 +1593,14 @@ impl View {
         timings.guest_fuel = job.calculate_fuel();
         self.state = update_after_render(&self.state, job.result);
         // @INVARIANT A failed Pass 0 leaves an empty pane behind the banner and a guest fault keeps the last frame, the same on the main thread and on a worker
-        if job.result.is_ok() {
-            self.solver.swap_frame(&mut job.frame);
+        if is_held {
+            self.keep_held_output(job.header, job.context.timestamp_us, is_route_stale);
+        } else if job.result.is_ok() {
+            if job.is_held {
+                self.solver.clear();
+            } else {
+                self.solver.swap_frame(&mut job.frame);
+            }
             self.frame_serial += 1;
             // @INVARIANT A frame that fails Pass 0 reaches the solver cleared, so the View keeps the title of the last valid one
             match job.pass0 {
@@ -1527,11 +1609,21 @@ impl View {
                         guest
                             .dynamic_title
                             .replace_range(.., self.solver.get_title());
+                        // Bypassed frames that set `FRAME_OUTPUT_HOLD` still mark the hold expired so
+                        // unconditional callers hold once
+                        let asks = self.solver.get_output_flags() & FRAME_OUTPUT_HOLD != 0;
+                        guest.hold = if asks {
+                            FrameHold::Expired
+                        } else {
+                            FrameHold::Armed
+                        };
                     }
                 }
                 Err(error) => self.state = ViewState::Failed(ViewError::Layout(error)),
             }
             self.wake_at_us = self.solver.get_wake_at_us();
+            self.redraw_at_us = self.solver.get_redraw_at_us();
+            self.output_flags = self.solver.get_output_flags();
             self.has_due_wake = (1..=job.context.timestamp_us).contains(&self.wake_at_us);
         }
         // @INVARIANT The throttle counts only frames driven by an event, so the opening frame and a Reload never count toward it
@@ -1574,7 +1666,7 @@ impl View {
             Some(_) => self.slow_jobs,
         };
         let inline_levels = job.images.take_inline_levels();
-        if !self.is_hidden {
+        if !self.is_hidden && !is_held {
             for decoded in inline_levels {
                 (self.image_decodes).keep_levels(decoded.id, decoded.levels);
             }
@@ -1592,7 +1684,24 @@ impl View {
         };
         self.input_bytes = job.input;
         self.return_written_bytes(job.written_recv_bytes);
-        if arms_scroll {
+        if is_held {
+            if !job.sqes.is_empty()
+                && let Some(target) = self.apply_job_sqes(
+                    &mut job.sqes,
+                    job.has_push_activation,
+                    is_route_stale,
+                    true,
+                )
+            {
+                self.held_scroll = Some(target);
+            }
+            if job.header.requested_focus_id != 0 && !is_route_stale {
+                self.held_focus = Some(HeldFocus {
+                    id: job.header.requested_focus_id,
+                    focused_id: job.context.focused_id,
+                });
+            }
+        } else if arms_scroll {
             self.arm_pending_scroll();
             let scroll_request = if job.sqes.is_empty() {
                 None
@@ -1606,19 +1715,39 @@ impl View {
             };
             // A scroll the guest asks for arms only when the navigations of the frame did not leave a scroll waiting or a
             // target armed
-            if let Some(target) = scroll_request
+            if let Some(target) = scroll_request.or(self.held_scroll.take())
                 && self.pending_scroll.is_none()
                 && self.input.scrolls.target().is_none()
             {
                 self.input.scrolls.arm_target(target, true);
             }
+        } else {
+            self.held_scroll = None;
         }
         job.sqes.clear();
         self.sqes = job.sqes;
         self.end_failed_requests();
         self.start_waiting_calls();
+        if !self.is_running() {
+            self.reset_hold();
+            let dropped_field = self.sync_field_edit();
+            self.sync_keyboard_focus(dropped_field);
+            return 0;
+        }
+        if is_held {
+            return 0;
+        }
+        // Discard a deferred focus request if focus changed on the on-screen frame during the hold
+        let focused_id = self.focused_id();
+        let held_focus = (self.held_focus.take())
+            .filter(|held| held.focused_id == focused_id)
+            .map_or(0, |held| held.id);
         let dropped_field = self.sync_field_edit();
         self.sync_keyboard_focus(dropped_field);
+        match self.solver.get_requested_focus() {
+            0 => held_focus,
+            requested => requested,
+        }
     }
 
     /// Takes back a hidden frame that ran at `now_us`, and returns whether the title of the View changed. It applies the
@@ -1636,7 +1765,7 @@ impl View {
         if job.result.is_ok() {
             match job.pass0 {
                 Ok(()) => {
-                    self.wake_at_us = job.wake_at_us;
+                    self.wake_at_us = job.header.wake_at_us;
                     self.has_due_wake = false;
                     mem::swap(&mut guest.dynamic_title, &mut job.hidden_title);
                     has_new_title = guest.dynamic_title != job.hidden_title;
@@ -1662,6 +1791,7 @@ impl View {
         self.end_failed_requests();
         self.start_waiting_calls();
         if !self.is_running() {
+            self.reset_hold();
             let dropped_field = self.sync_field_edit();
             self.sync_keyboard_focus(dropped_field);
         }
@@ -2198,6 +2328,7 @@ impl View {
             return;
         }
         self.input.scrolls.clear_target();
+        self.held_scroll = None;
         if let Some(pending) = &mut self.pending_scroll {
             pending.target = None;
             if !pending.resets {
@@ -2406,6 +2537,8 @@ impl View {
             sent_scale: DEFAULT_SCALE_PERMILLE,
             wake_at_us: 0,
             has_due_wake: false,
+            redraw_at_us: 0,
+            output_flags: 0,
             is_hidden: false,
             guest_sees_hidden: false,
             last_hidden_run_us: 0,
@@ -2421,6 +2554,8 @@ impl View {
             told_route_changes: 0,
             console: ConsoleLog::default(),
             pending_scroll: None,
+            held_scroll: None,
+            held_focus: None,
             source,
         }
     }
@@ -2688,6 +2823,32 @@ impl View {
         }
     }
 
+    fn keep_held_output(&mut self, header: HeaderOutput, timestamp_us: u64, is_route_stale: bool) {
+        self.wake_at_us = header.wake_at_us;
+        self.redraw_at_us = header.redraw_at_us;
+        self.output_flags = header.output_flags;
+        self.has_due_wake = (1..=timestamp_us).contains(&self.wake_at_us);
+        if !self.is_hidden
+            && !is_route_stale
+            && let ViewSource::Guest(guest) = &mut self.source
+            && guest.hold == FrameHold::Armed
+        {
+            let wait_us =
+                (guest.rtt_us.saturating_add(HOLD_MARGIN_US)).clamp(MIN_HOLD_US, MAX_HOLD_US);
+            guest.hold = FrameHold::Holding {
+                until_us: timestamp_us.saturating_add(wait_us),
+            };
+        }
+    }
+
+    fn reset_hold(&mut self) {
+        self.held_scroll = None;
+        self.held_focus = None;
+        if let ViewSource::Guest(guest) = &mut self.source {
+            guest.hold = FrameHold::Armed;
+        }
+    }
+
     // A frame dispatched ahead of a press does not spend the activation of that press, which belongs to the frame the
     // press reaches
     fn apply_job_sqes(
@@ -2852,10 +3013,14 @@ impl View {
         let entry = self.to_entry();
         let entered = self.history.write(write, entry, left);
         let is_host = origin == RouteOrigin::Host;
+        if has_new_path && origin != RouteOrigin::GuestReplace {
+            self.held_focus = None;
+        }
         let keeps_scroll = match origin {
             RouteOrigin::Host => {
                 self.has_immediate_input = true;
                 self.input.has_push_activation = false;
+                self.reset_hold();
                 false
             }
             RouteOrigin::GuestNavigate { .. } => {
@@ -2878,6 +3043,7 @@ impl View {
                 .as_ref()
                 .is_some_and(|pending| pending.resets);
         self.input.scrolls.clear_target();
+        self.held_scroll = None;
         let allows_glide = !resets && matches!(write, HistoryWrite::Push | HistoryWrite::Replace);
         let pending = (resets || target.is_some()).then_some(PendingScroll {
             resets,
@@ -3237,6 +3403,7 @@ pub struct Guest {
     requests        : RequestLog,
     /// Latest observed connection round-trip time in microseconds.
     rtt_us          : u64,
+    hold            : FrameHold,
 }
 
 impl Guest {
@@ -3351,9 +3518,11 @@ impl Guest {
             cost_us: 0.0,
             is_hidden,
             is_immediate: false,
+            may_hold: false,
+            is_held: false,
             sqes: SqeList::default(),
             hidden_title: String::new(),
-            wake_at_us: 0,
+            header: HeaderOutput::default(),
             route_count: None,
             has_push_activation: false,
             completion_writes: Vec::new(),
@@ -3377,9 +3546,11 @@ pub struct RenderJob {
     cost_us             : f64,
     is_hidden           : bool,
     is_immediate        : bool,
+    may_hold            : bool,
+    is_held             : bool,
     sqes                : SqeList,
     hidden_title        : String,
-    wake_at_us          : u64,
+    header              : HeaderOutput,
     route_count         : Option<u32>,
     has_push_activation : bool,
     /// Drained completions with non-empty bodies to copy into the guest heap before `render()`.
@@ -3433,9 +3604,11 @@ impl RenderJob {
             // so a viewport read there would pass a range that leaves out the real one, and a scale read there would send
             // the conversion of every frame to the main thread
             let viewport = [self.context.viewport_w, self.context.viewport_h];
-            self.pass0 = if self.is_hidden {
-                capture_hidden_output(&arena, viewport, &mut self.hidden_title, &mut self.sqes)
-                    .map(|wake_at_us| self.wake_at_us = wake_at_us)
+            self.is_held =
+                self.may_hold && arena.read_frame_context().output_flags & FRAME_OUTPUT_HOLD != 0;
+            self.pass0 = if self.is_hidden || self.is_held {
+                capture_header_output(&arena, viewport, &mut self.hidden_title, &mut self.sqes)
+                    .map(|header| self.header = header)
             } else {
                 // @PERF The conversion to device pixels runs here on the worker, as one pass after Pass 0 and out of its
                 // visitor. Inside the visitor Pass 0 of the 10,000 card dashboard went from 2.25 to 7.95 ns per element,
@@ -3563,6 +3736,20 @@ struct PendingLoad {
 struct LoadLink {
     ticket: u64,
     net: NetClient,
+}
+
+// `Holding` keeps the previous frame on screen until `until_us` on the Host clock, and `Expired` presents subsequent
+// frames immediately until an on-screen frame omits `FRAME_OUTPUT_HOLD`
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum FrameHold {
+    Armed,
+    Holding { until_us: u64 },
+    Expired,
+}
+
+struct HeldFocus {
+    id: u64,
+    focused_id: u64,
 }
 
 // It waits until the guest was told of every route change

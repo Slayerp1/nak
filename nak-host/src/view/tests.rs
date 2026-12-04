@@ -34,10 +34,11 @@ use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::MAX_KEPT_BYTES;
 use crate::sandbox::test_support::{
     DATA_PICTURE, RODATA_PICTURE, TEST_KEY, build_blinking_picture_frame_image,
-    build_false_viewport_frame_image, build_overlapping_frame_image, build_panic_image,
-    build_picture_frame_image, build_request, build_requesting_frame_image,
-    build_rescaling_frame_image, build_static_frame_image, build_timed_redraw_image,
-    build_waking_frame_image, counted_loop_image, counted_output_loop_image, resign, set_heap_size,
+    build_false_viewport_frame_image, build_holding_frame_image, build_overlapping_frame_image,
+    build_panic_image, build_picture_frame_image, build_ranged_frame_image, build_request,
+    build_requesting_frame_image, build_rescaling_frame_image, build_static_frame_image,
+    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
+    counted_output_loop_image, resign, set_heap_size,
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use crate::scroll::{ScrollOffset, Scrollbar, TOP_FRAGMENT_ID, VERTICAL, calculate_glide_start};
@@ -47,7 +48,10 @@ use nak_abi::element::{
     LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, ROLE_LINK, UiElement,
 };
 use nak_abi::encode_pubkey_hex;
-use nak_abi::frame::{FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD};
+use nak_abi::frame::{
+    FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_ACTIVE_BITS,
+    FRAME_OUTPUT_HOLD,
+};
 use nak_abi::nak_file::{ARENA_CODE_OFFSET, SectionLayout};
 use nak_abi::queue::{
     CQE_OUTCOME_CANCELLED, CQE_OUTCOME_TRANSPORT_ERROR, Cqe, MAX_WAITING_CQES, OP_ACTION,
@@ -109,6 +113,8 @@ const SPLICE_CAPACITY: usize = 32;
 const FIRST_WAKE_US: u64 = 2_000_000;
 const HIDDEN_WAKE_US: u64 = 7_500_000;
 const HIDDEN_RUN_US: u64 = 2_300_000;
+const HOLD_AT_US: u64 = 1_000_000;
+const HELD_WAKE_US: u64 = 5_000_000;
 const WALL_CLOCK_MS: u64 = 1_800_000_000_000;
 const CUT_PICTURE_SIDE: u16 = 16;
 const PICTURE_VIEW: ClipRect = ClipRect::from_viewport(0, 0, 400, 300);
@@ -327,8 +333,15 @@ impl View {
         self.state = ViewState::Throttled;
     }
 
+    pub(crate) fn hold_until_released(&mut self) {
+        let ViewSource::Guest(guest) = &mut self.source else {
+            panic!("the View runs a guest");
+        };
+        guest.hold = FrameHold::Holding { until_us: u64::MAX };
+    }
+
     pub(crate) fn raise_hover_wake(&mut self) {
-        self.solver.raise_output_flags(FRAME_OUTPUT_HOVER_WAKE);
+        self.output_flags |= FRAME_OUTPUT_HOVER_WAKE;
     }
 
     pub(crate) fn is_fetching_symbol_table(&self) -> bool {
@@ -340,14 +353,15 @@ impl View {
 
     pub(crate) fn render(&mut self, context: FrameContext, timings: &mut FrameTimings) {
         let settings = SettingsState::default();
-        if let Some(job) = self.dispatch_render(
+        if let Some(mut job) = self.dispatch_render(
             context,
             false,
             &settings,
             &mut DeterministicAtlas::default(),
             timings,
         ) {
-            let job = self.run_held_job(job);
+            job.may_hold = false;
+            let job = self.run_inline_job(job);
             self.adopt_render(job, None, timings);
         }
     }
@@ -724,7 +738,8 @@ fn the_first_render_of_an_instance_runs_under_the_first_frame_limit_and_every_la
     assert!(!text.contains("instructions"), "{text}");
 }
 
-// Catches a held job and a worker job that leave different panes behind a failure, a failed Pass 0 whose elements land in the solver or leave the last frame behind the banner, a guest fault that empties the pane, and a field that keeps the focus on a View that stopped.
+// Catches inline and worker jobs diverging on failure, a failed Pass 0 leaving stale or broken elements in the solver,
+// a guest fault clearing the last valid frame, or a stopped View retaining field focus
 #[test]
 fn a_failed_pass0_empties_the_pane_and_a_guest_fault_keeps_the_last_frame_on_either_thread() {
     build_guests();
@@ -733,7 +748,7 @@ fn a_failed_pass0_empties_the_pane_and_a_guest_fault_keeps_the_last_frame_on_eit
         (build_overlapping_frame_image(), false),
         (build_panic_image(), true),
     ];
-    for runs_held in [true, false] {
+    for runs_inline in [true, false] {
         for (image, keeps_frame) in &failures {
             let mut view = open_image(packed.image.clone());
             let mut timings = FrameTimings::default();
@@ -751,8 +766,8 @@ fn a_failed_pass0_empties_the_pane_and_a_guest_fault_keeps_the_last_frame_on_eit
                     &mut timings,
                 )
                 .expect("a guest View that holds its instance hands out a job");
-            if runs_held {
-                job = view.run_held_job(job);
+            if runs_inline {
+                job = view.run_inline_job(job);
             } else {
                 job.run();
             }
@@ -772,9 +787,9 @@ fn a_failed_pass0_empties_the_pane_and_a_guest_fault_keeps_the_last_frame_on_eit
     }
 }
 
-// Catches a held job that writes the spare frame the way a worker job does, which hands Pass 0 a buffer last touched two frames ago.
+// Catches an inline job writing `spare_frame` like a worker job and handing Pass 0 a buffer untouched for two frames
 #[test]
-fn a_held_job_leaves_the_spare_frame_unwritten_and_a_worker_job_leaves_the_last_frame_there() {
+fn an_inline_job_leaves_the_spare_frame_unwritten_and_a_worker_job_leaves_the_last_frame_there() {
     build_guests();
     let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).unwrap();
     let mut view = open_image(packed.image);
@@ -3153,7 +3168,7 @@ fn a_hidden_frame_applies_only_the_title_and_the_timer_of_the_guest() {
     assert_eq!(context.focused_id, SPLICE_FIELD);
     assert_eq!(context.wall_clock_ms, WALL_CLOCK_MS);
 
-    let reserved = counted_output_loop_image(1, FRAME_OUTPUT_HOLD);
+    let reserved = counted_output_loop_image(1, 1 << (!FRAME_OUTPUT_ACTIVE_BITS).trailing_zeros());
     for (image, is_guest_fault) in [(reserved, false), (build_panic_image(), true)] {
         let fielded = build_waking_frame_image(&[root, field], "", FIRST_WAKE_US);
         let mut view = open_image(fielded);
@@ -4160,7 +4175,7 @@ fn a_job_that_a_hidden_view_adopts_leaves_its_inline_levels_out() {
         &mut DeterministicAtlas::default(),
         &mut timings,
     );
-    let job = view.run_held_job(job.unwrap());
+    let job = view.run_inline_job(job.unwrap());
     view.set_hidden(true);
     view.adopt_render(job, None, &mut timings);
     view.set_hidden(false);
@@ -4331,6 +4346,48 @@ fn open_image(image: Vec<u8>) -> View {
         None,
         KeyStatus::File,
     )
+}
+
+fn run_holding_frame(
+    view: &mut View,
+    timestamp_us: u64,
+    is_opening: bool,
+    sqes: Option<SqeList>,
+) -> u64 {
+    let context = FrameContext {
+        timestamp_us,
+        ..FrameContext::default()
+    };
+    run_holding_context(view, context, is_opening, sqes)
+}
+
+fn run_holding_context(
+    view: &mut View,
+    context: FrameContext,
+    is_opening: bool,
+    sqes: Option<SqeList>,
+) -> u64 {
+    let job = view
+        .dispatch_render(
+            context,
+            is_opening,
+            &SettingsState::default(),
+            &mut DeterministicAtlas::default(),
+            &mut FrameTimings::default(),
+        )
+        .expect("a guest View that holds its instance hands out a job");
+    let mut job = view.run_inline_job(job);
+    if let Some(sqes) = sqes {
+        job.sqes = sqes;
+    }
+    view.adopt_render(job, None, &mut FrameTimings::default())
+}
+
+fn set_guest_rtt(view: &mut View, rtt_us: u64) {
+    let ViewSource::Guest(guest) = &mut view.source else {
+        panic!("the View runs a guest");
+    };
+    guest.rtt_us = rtt_us;
 }
 
 fn build_scaled_card() -> [UiElement; 2] {
@@ -4902,6 +4959,446 @@ fn a_change_of_the_filter_finds_its_matches_once_and_shows_them_from_the_top() {
     solve_catalog(&mut view, &mut fonts);
     assert_eq!(view.read_root_scroll(), 0);
     assert_eq!(view.get_catalog().unwrap().rows().first, 0);
+}
+
+// Catches hold duration deviating from `clamp(rtt + 40 ms, 100 ms, 250 ms)`, subsequent held frames extending `until_us`,
+// the expiration frame holding a second time, or an unconditionally holding guest holding again before omitting the flag
+#[test]
+fn a_held_frame_keeps_the_frame_on_screen_for_the_clamp_of_the_round_trip_once_per_ask() {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let shown = build_static_frame_image(&[root], "Shown");
+    let held = build_holding_frame_image(&[root], "Held", 0, 0);
+    for (rtt_us, wait_us) in [(0, 100_000), (80_000, 120_000), (300_000, 250_000)] {
+        let mut view = open_image(shown.clone());
+        view.render(FrameContext::default(), &mut FrameTimings::default());
+        view.replace_guest_instance(&held);
+        set_guest_rtt(&mut view, rtt_us);
+        run_holding_frame(&mut view, HOLD_AT_US, false, None);
+        let until_us = HOLD_AT_US + wait_us;
+        assert_eq!(view.find_hold_until_us(), Some(until_us), "{rtt_us}");
+        assert_eq!([view.solver.get_title(), &view.get_title()], ["Shown"; 2]);
+        run_holding_frame(&mut view, until_us - 1, false, None);
+        assert_eq!(view.find_hold_until_us(), Some(until_us));
+        assert_eq!(view.solver.get_title(), "Shown");
+        assert!(!view.is_redraw_due(until_us - 1) && view.is_redraw_due(until_us));
+
+        run_holding_frame(&mut view, until_us, false, None);
+        assert_eq!([view.solver.get_title(), &view.get_title()], ["Held"; 2]);
+        assert_eq!(view.get_guest().unwrap().hold, FrameHold::Expired);
+        view.replace_guest_instance(&shown);
+        run_holding_frame(&mut view, until_us + 1, false, None);
+        assert_eq!(view.get_guest().unwrap().hold, FrameHold::Armed);
+        view.replace_guest_instance(&held);
+        run_holding_frame(&mut view, until_us + 2, false, None);
+        assert_eq!(view.find_hold_until_us(), Some(until_us + 2 + wait_us));
+        assert_eq!(view.solver.get_title(), "Shown");
+    }
+}
+
+// Catches a held frame delaying its route change, network submissions, or wake timer, or applying navigation and
+// scroll-into-view targets before the next on-screen frame (or keeping an older held scroll over a newer one)
+#[test]
+fn a_held_frame_applies_its_route_calls_and_timer_at_once_and_its_scrolls_with_the_next_frame_on_screen()
+ {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let shown = build_static_frame_image(&[root], "Shown");
+    let held = build_holding_frame_image(&[root], "Held", HELD_WAKE_US, 0);
+    let mut view = open_image(shown.clone());
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.replace_guest_instance(&held);
+    let mut list = build_route_list(b"/next#z", 0);
+    list.push(build_request(OP_QUERY, 1), b"/a");
+    run_holding_frame(&mut view, HOLD_AT_US, false, Some(list));
+    assert!(view.find_hold_until_us().is_some());
+    assert_eq!(view.get_guest().unwrap().route, "/next#z");
+    assert_eq!(view.get_guest().unwrap().requests().rows().len(), 1);
+    assert_eq!(view.get_wake_at_us(), HELD_WAKE_US);
+    assert_eq!(view.scroll_target(), None);
+    view.replace_guest_instance(&shown);
+    run_holding_frame(&mut view, HOLD_AT_US + 1, false, None);
+    assert_eq!(
+        view.scroll_target(),
+        Some(&ScrollTarget::from_fragment("z"))
+    );
+
+    view.input.scrolls.clear_target();
+    view.replace_guest_instance(&held);
+    for (at_us, name) in [(HOLD_AT_US + 2, "first"), (HOLD_AT_US + 3, "second")] {
+        let scroll = Sqe {
+            user_data: nak_ui::id(name),
+            op: OP_SCROLL_INTO_VIEW,
+            ..Sqe::default()
+        };
+        run_holding_frame(&mut view, at_us, false, Some(build_sqe_list(&[scroll])));
+        assert_eq!(view.scroll_target(), None);
+    }
+    view.replace_guest_instance(&shown);
+    run_holding_frame(&mut view, HOLD_AT_US + 4, false, None);
+    let second = ScrollTarget::Element {
+        id: nak_ui::id("second"),
+        align: ScrollAlign::Nearest,
+    };
+    assert_eq!(view.scroll_target(), Some(&second));
+}
+
+// Catches a held frame's focus request applying before the next on-screen frame, getting dropped when unheld, or
+// overriding focus moved by the user during the hold
+#[test]
+fn the_focus_request_of_a_held_frame_lands_with_the_next_frame_on_screen_unless_the_focus_moved() {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let field = UiElement {
+        id: SPLICE_FIELD,
+        parent_idx: 0,
+        layout_flags: TEXT_INPUT_LEAF,
+        ..UiElement::default()
+    };
+    let shown = build_static_frame_image(&[root, field], "Shown");
+    let held = build_holding_frame_image(&[root, field], "Held", 0, SPLICE_FIELD);
+    for moves_focus in [false, true] {
+        let mut view = open_image(shown.clone());
+        view.render(FrameContext::default(), &mut FrameTimings::default());
+        view.replace_guest_instance(&held);
+        assert_eq!(run_holding_frame(&mut view, HOLD_AT_US, false, None), 0);
+        assert!(view.find_hold_until_us().is_some());
+        if moves_focus {
+            view.set_keyboard_focus(nak_ui::id("moved"));
+        }
+        view.replace_guest_instance(&shown);
+        let requested = run_holding_frame(&mut view, HOLD_AT_US + 1, false, None);
+        assert_eq!(requested, if moves_focus { 0 } else { SPLICE_FIELD });
+    }
+}
+
+// Catches text edits, field submits, opening frames, `FRAME_INPUT_SHOWN`, hidden Views, or out-of-range resizes holding
+// the frame, or hiding a View leaving its hold expired
+#[test]
+fn a_frame_with_a_text_edit_a_submit_an_opening_frame_or_a_hidden_view_reaches_the_solver() {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let field = UiElement {
+        id: SPLICE_FIELD,
+        parent_idx: 0,
+        layout_flags: TEXT_INPUT_LEAF,
+        ..UiElement::default()
+    };
+    let shown = build_static_frame_image(&[root, field], "Shown");
+    let ranged = build_ranged_frame_image(&[root, field], [[0, 800], [0, 0]]);
+    let held = build_holding_frame_image(&[root, field], "Held", 0, 0);
+    for case in ["edit", "submit", "opening", "hidden", "shown", "resize"] {
+        let first = if case == "resize" { &ranged } else { &shown };
+        let mut view = open_image(first.clone());
+        view.render(FrameContext::default(), &mut FrameTimings::default());
+        view.focus_field(SPLICE_FIELD);
+        view.render(FrameContext::default(), &mut FrameTimings::default());
+        view.replace_guest_instance(&held);
+        let field_edit = view.input.field_edit.as_mut().unwrap();
+        match case {
+            "edit" | "submit" => {
+                field_edit.edit = TextEdit::new("typed", SPLICE_CAPACITY, false, false);
+                field_edit.pending_flags = if case == "edit" {
+                    FRAME_INPUT_TEXT_EDITED
+                } else {
+                    FRAME_INPUT_TEXT_SUBMITTED
+                };
+            }
+            "hidden" => {
+                run_holding_frame(&mut view, HOLD_AT_US, false, None);
+                assert!(view.find_hold_until_us().is_some());
+                view.set_hidden(true);
+                assert_eq!(view.get_guest().unwrap().hold, FrameHold::Armed);
+            }
+            "shown" => {
+                view.set_hidden(true);
+                let mut hidden = view.dispatch_hidden_render(HOLD_AT_US, 0).unwrap();
+                hidden.run();
+                view.adopt_hidden_render(hidden, HOLD_AT_US);
+                view.set_hidden(false);
+            }
+            _ => {}
+        }
+        let context = FrameContext {
+            timestamp_us: HOLD_AT_US + 1,
+            viewport_w: if case == "resize" { 1000 } else { 0 },
+            ..FrameContext::default()
+        };
+        run_holding_context(&mut view, context, case == "opening", None);
+        assert_eq!(view.solver.get_title(), "Held", "{case}");
+        assert_eq!(view.find_hold_until_us(), None, "{case}");
+    }
+}
+
+// Catches an inline job during an active hold clobbering the solver's cached on-screen nodes when the frame holds again
+// or faults
+#[test]
+fn an_inline_held_frame_keeps_the_solve_of_the_frame_on_screen() {
+    let elements = build_picture_frame(PNG);
+    let mut view = open_image(build_picture_frame_image(&elements, PNG, &[]));
+    view.render(build_picture_context(), &mut FrameTimings::default());
+    let mut fonts = HostFonts::with_empty_system();
+    let mut primitives = vec![GpuPrimitive::default(); CACHE_PRIMITIVES];
+    let mut solve = |view: &mut View| view.solve(PICTURE_VIEW, -1, -1, &mut fonts, &mut primitives);
+    let mut solve_to_copy_state = |view: &mut View| {
+        for _ in 0..16 {
+            if view.is_copying_kept_solve() {
+                return;
+            }
+            solve(view);
+        }
+        panic!("the View copies its kept solve within 16 solves");
+    };
+    solve_to_copy_state(&mut view);
+    let held = build_holding_frame_image(&elements[..1], "Held", 0, 0);
+    view.replace_guest_instance(&held);
+    let context = |timestamp_us| FrameContext {
+        timestamp_us,
+        ..build_picture_context()
+    };
+    run_holding_context(&mut view, context(HOLD_AT_US), false, None);
+    solve_to_copy_state(&mut view);
+    assert_eq!(view.solver.count_solved_nodes(), 2);
+    for (at_us, image) in [
+        (HOLD_AT_US + 1, held),
+        (HOLD_AT_US + 2, build_panic_image()),
+    ] {
+        view.replace_guest_instance(&image);
+        run_holding_context(&mut view, context(at_us), false, None);
+        assert_eq!(view.solver.count_solved_nodes(), 2, "{at_us}");
+        solve_to_copy_state(&mut view);
+        assert_eq!(view.count_elements(), 2, "{at_us}");
+        assert_eq!(view.solver.count_solved_nodes(), 2, "{at_us}");
+        assert!(view.solver.get_node_rect(1).w > 0, "{at_us}");
+    }
+}
+
+// Catches `replace_route` discarding a held frame's deferred focus request or scroll target when staying on the page
+#[test]
+fn a_replace_of_the_route_keeps_what_a_held_frame_asked_for() {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let field = UiElement {
+        id: SPLICE_FIELD,
+        parent_idx: 0,
+        layout_flags: TEXT_INPUT_LEAF,
+        ..UiElement::default()
+    };
+    let shown = build_static_frame_image(&[root, field], "Shown");
+    let mut view = open_image(shown.clone());
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.input.scrolls.clear_target();
+    let focusing = build_holding_frame_image(&[root, field], "Held", 0, SPLICE_FIELD);
+    view.replace_guest_instance(&focusing);
+    let scroll = Sqe {
+        user_data: nak_ui::id("row"),
+        op: OP_SCROLL_INTO_VIEW,
+        ..Sqe::default()
+    };
+    run_holding_frame(
+        &mut view,
+        HOLD_AT_US,
+        false,
+        Some(build_sqe_list(&[scroll])),
+    );
+    view.replace_guest_instance(&shown);
+    let replace = build_route_list(b"/synced", SQE_REPLACE_ROUTE);
+    let requested = run_holding_frame(&mut view, HOLD_AT_US + 1, false, Some(replace));
+    assert_eq!(view.get_guest().unwrap().route, "/synced");
+    assert_eq!(requested, SPLICE_FIELD);
+    let target = ScrollTarget::Element {
+        id: nak_ui::id("row"),
+        align: ScrollAlign::Nearest,
+    };
+    assert_eq!(view.scroll_target(), Some(&target));
+}
+
+// Catches throttling a held View (visible or hidden) leaving a deferred focus request or expired hold state across resume
+#[test]
+fn a_throttle_during_a_hold_drops_what_the_held_frame_asked_for() {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let field = UiElement {
+        id: SPLICE_FIELD,
+        parent_idx: 0,
+        layout_flags: TEXT_INPUT_LEAF,
+        ..UiElement::default()
+    };
+    let shown = build_static_frame_image(&[root, field], "Shown");
+    let focusing = build_holding_frame_image(&[root, field], "Held", 0, SPLICE_FIELD);
+    for hides in [false, true] {
+        let mut view = open_image(shown.clone());
+        view.render(FrameContext::default(), &mut FrameTimings::default());
+        view.replace_guest_instance(&focusing);
+        run_holding_frame(&mut view, HOLD_AT_US, false, None);
+        assert!(view.find_hold_until_us().is_some());
+        view.replace_guest_instance(&shown);
+        if hides {
+            view.set_hidden(true);
+            let mut hidden = view.dispatch_hidden_render(HOLD_AT_US + 1, 0).unwrap();
+            hidden.run();
+            view.throttle();
+            view.adopt_hidden_render(hidden, HOLD_AT_US + 1);
+            view.set_hidden(false);
+        } else {
+            let context = FrameContext {
+                timestamp_us: HOLD_AT_US + 1,
+                ..FrameContext::default()
+            };
+            let job = view
+                .dispatch_render(
+                    context,
+                    false,
+                    &SettingsState::default(),
+                    &mut DeterministicAtlas::default(),
+                    &mut FrameTimings::default(),
+                )
+                .unwrap();
+            let job = view.run_inline_job(job);
+            view.throttle();
+            view.adopt_render(job, None, &mut FrameTimings::default());
+        }
+        assert!(!view.is_running());
+        view.resume();
+        assert_eq!(view.get_guest().unwrap().hold, FrameHold::Armed, "{hides}");
+        assert_eq!(
+            run_holding_frame(&mut view, HOLD_AT_US + 2, false, None),
+            0,
+            "{hides}"
+        );
+    }
+}
+
+// Catches a Host route change leaving an active or expired hold unreset, a stale pre-route-change frame starting a hold,
+// or a guest path navigation keeping a prior page's deferred focus request
+#[test]
+fn a_route_change_starts_the_hold_again_and_drops_what_the_old_page_asked_for() {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let field = UiElement {
+        id: SPLICE_FIELD,
+        parent_idx: 0,
+        layout_flags: TEXT_INPUT_LEAF,
+        ..UiElement::default()
+    };
+    let shown = build_static_frame_image(&[root, field], "Shown");
+    let focusing = build_holding_frame_image(&[root, field], "Held", 0, SPLICE_FIELD);
+    let held = build_holding_frame_image(&[root, field], "Held", 0, 0);
+    let host_route = |view: &mut View, route: &str| {
+        let address = GuestAddress::File {
+            path: PathBuf::new(),
+            route: route.to_owned(),
+        };
+        view.change_route(address, HistoryWrite::Push);
+    };
+    let mut view = open_image(shown.clone());
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.replace_guest_instance(&held);
+    run_holding_frame(&mut view, HOLD_AT_US, false, None);
+    assert!(view.find_hold_until_us().is_some());
+    host_route(&mut view, "/host");
+    assert_eq!(view.get_guest().unwrap().hold, FrameHold::Armed);
+
+    let settings = SettingsState::default();
+    let context = FrameContext {
+        timestamp_us: HOLD_AT_US + 1,
+        ..FrameContext::default()
+    };
+    let job = view
+        .dispatch_render(
+            context,
+            false,
+            &settings,
+            &mut DeterministicAtlas::default(),
+            &mut FrameTimings::default(),
+        )
+        .unwrap();
+    host_route(&mut view, "/later");
+    let job = view.run_inline_job(job);
+    view.adopt_render(job, None, &mut FrameTimings::default());
+    assert_eq!(view.get_guest().unwrap().hold, FrameHold::Armed);
+
+    view.replace_guest_instance(&shown);
+    run_holding_frame(&mut view, HOLD_AT_US + 2, false, None);
+    view.replace_guest_instance(&focusing);
+    run_holding_frame(&mut view, HOLD_AT_US + 3, false, None);
+    view.replace_guest_instance(&held);
+    let navigation = build_route_list(b"/other", 0);
+    run_holding_frame(&mut view, HOLD_AT_US + 4, false, Some(navigation));
+    view.replace_guest_instance(&shown);
+    assert_eq!(run_holding_frame(&mut view, HOLD_AT_US + 5, false, None), 0);
+}
+
+// Catches a held frame's scroll-into-view target surviving a path-changing navigation on the next on-screen frame
+#[test]
+fn a_navigation_to_a_new_path_on_screen_drops_the_scroll_a_held_frame_asked_for() {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let mut view = open_image(build_static_frame_image(&[root], "Shown"));
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.input.scrolls.clear_target();
+    view.replace_guest_instance(&build_holding_frame_image(&[root], "Held", 0, 0));
+    let scroll = Sqe {
+        user_data: nak_ui::id("row"),
+        op: OP_SCROLL_INTO_VIEW,
+        ..Sqe::default()
+    };
+    run_holding_frame(
+        &mut view,
+        HOLD_AT_US,
+        false,
+        Some(build_sqe_list(&[scroll])),
+    );
+    view.replace_guest_instance(&build_static_frame_image(&[root], "Shown"));
+    let navigation = build_route_list(b"/other", 0);
+    run_holding_frame(&mut view, HOLD_AT_US + 1, false, Some(navigation));
+    assert_eq!(view.scroll_target(), None);
+}
+
+// Catches a held frame that fails header validation leaving the previous frame visible behind the error banner
+#[test]
+fn a_held_frame_that_fails_its_check_leaves_an_empty_pane() {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let mut view = open_image(build_static_frame_image(&[root], "Shown"));
+    for _ in 0..2 {
+        let mut job = dispatch_routed_job(&mut view);
+        job.may_hold = false;
+        job.run();
+        view.adopt_render(job, None, &mut FrameTimings::default());
+    }
+    let mut primitives = [GpuPrimitive::default(); 8];
+    view.solve(CATALOG_VIEW, -1, -1, &mut HostFonts::new(), &mut primitives);
+    assert!(!view.has_unsolved_frame());
+    view.replace_guest_instance(&counted_output_loop_image(
+        1,
+        FRAME_OUTPUT_HOLD | 1 << (!FRAME_OUTPUT_ACTIVE_BITS).trailing_zeros(),
+    ));
+    run_holding_frame(&mut view, HOLD_AT_US, false, None);
+    assert_eq!(
+        view.state,
+        ViewState::Failed(ViewError::Layout(LayoutError::InvalidFrameOutput))
+    );
+    assert!(view.solver.elements().is_empty());
+    assert!(view.has_unsolved_frame());
 }
 
 fn open_routed_guest() -> View {

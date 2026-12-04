@@ -19,7 +19,7 @@ use crate::layout::TEXT_INPUT_LEAF;
 use nak_abi::ABI_VERSION;
 use nak_abi::element::{LEAF_KIND_MASK, UiElement};
 use nak_abi::frame::{
-    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_HOVER_WAKE,
+    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE,
     FRAME_OUTPUT_REQUEST_REDRAW, FrameContext,
 };
 use nak_abi::nak_file::{
@@ -372,6 +372,27 @@ pub(crate) fn build_focusing_frame_image(
         ((focus_id >> 32) as u32, focus_at + 4),
     ];
     build_storing_frame_image(elements, title, "", &stores, &[], ext_words)
+}
+
+/// Builds a static-element test image that sets `FRAME_OUTPUT_HOLD`, `wake_at_us`, and `requested_focus_id` on every
+/// frame.
+pub(crate) fn build_holding_frame_image(
+    elements: &[UiElement],
+    title: &str,
+    wake_at_us: u64,
+    focus_id: u64,
+) -> Vec<u8> {
+    let flags_at = offset_of!(FrameContext, output_flags) as i32;
+    let wake_at = offset_of!(FrameContext, wake_at_us) as i32;
+    let focus_at = offset_of!(FrameContext, requested_focus_id) as i32;
+    let stores = [
+        (FRAME_OUTPUT_HOLD, flags_at),
+        (wake_at_us as u32, wake_at),
+        ((wake_at_us >> 32) as u32, wake_at + 4),
+        (focus_id as u32, focus_at),
+        ((focus_id >> 32) as u32, focus_at + 4),
+    ];
+    build_storing_frame_image(elements, title, "", &stores, &[], &[])
 }
 
 /// The guest of `build_static_frame_image` that asks for a frame each time the ids under the pointer change.

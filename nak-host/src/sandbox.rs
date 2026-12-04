@@ -826,7 +826,7 @@ impl<'a> GuestArena<'a> {
         )
     }
 
-    fn frame_fits(&self, count: u32, frame_bytes_used: u32) -> bool {
+    pub(crate) fn frame_fits(&self, count: u32, frame_bytes_used: u32) -> bool {
         let used = (FRAME_ELEMENTS_OFFSET as u64)
             + (count as u64) * (size_of::<UiElement>() as u64)
             + (frame_bytes_used as u64)

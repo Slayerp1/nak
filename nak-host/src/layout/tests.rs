@@ -31,7 +31,7 @@ use nak_abi::element::{
     ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, TEXT_INPUT_HEADER_SIZE,
     WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
 };
-use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOLD, max_watch_entries};
+use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ACTIVE_BITS, max_watch_entries};
 use nak_abi::icon;
 use nak_abi::nak_file::{NakHeader, SectionLayout};
 use nak_abi::queue::{
@@ -464,10 +464,6 @@ impl LayoutSolver {
             frame.capture_and_validate_pass0(arena, viewport, images, &mut SqeList::default());
         self.swap_frame(&mut frame);
         result
-    }
-
-    pub(crate) fn raise_output_flags(&mut self, output_flags: u32) {
-        self.frame.output_flags |= output_flags;
     }
 
     /// The width and the height of the pixels of the picture `index`.
@@ -1285,6 +1281,32 @@ fn write_cq_tour(ui: &mut Ui<&mut LayoutSolver>) {
     });
 }
 
+// Catches `capture_header_output` reading the title or `Sqe` list of a hidden or held frame whose `frame_bytes_used`
+// overlaps the element array or input region
+#[test]
+fn a_hidden_or_held_frame_whose_bytes_reach_past_its_room_is_refused() {
+    let mut arena = TestArena::new();
+    let layout = arena.layout;
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..Default::default()
+    };
+    arena.capture(&mut LayoutSolver::new(), &[root], 0).unwrap();
+    let used_at = layout.frame_arena_offset as usize + offset_of!(FrameContext, frame_bytes_used);
+    let used = layout.frame_arena_size.to_le_bytes();
+    arena.as_bytes_mut()[used_at..used_at + 4].copy_from_slice(&used);
+    let captured = capture_header_output(
+        &arena.view(),
+        [0, 0],
+        &mut String::new(),
+        &mut SqeList::default(),
+    );
+    assert!(matches!(
+        captured,
+        Err(LayoutError::FrameArenaOverlap { .. })
+    ));
+}
+
 // Catches a reserved output bit that Pass 0 or the read of a hidden frame lets through, a wake time either one refuses or
 // drops, a text in the input region that Pass 0 cannot read, and elements that Pass 0 lets reach into the input region the
 // Host wrote.
@@ -1302,8 +1324,8 @@ fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_re
     let mut title = String::new();
     arena.capture(&mut solver, &[root], 0).unwrap();
     arena.as_bytes_mut()[output_flags..output_flags + 4]
-        .copy_from_slice(&FRAME_OUTPUT_HOLD.to_le_bytes());
-    let hidden = capture_hidden_output(&arena.view(), [0, 0], &mut title, &mut SqeList::default());
+        .copy_from_slice(&(1u32 << (!FRAME_OUTPUT_ACTIVE_BITS).trailing_zeros()).to_le_bytes());
+    let hidden = capture_header_output(&arena.view(), [0, 0], &mut title, &mut SqeList::default());
     let refused =
         solver.capture_and_validate_pass0(&arena.view(), [0, 0], &mut EncodedImages::default());
     assert_eq!(
@@ -1317,7 +1339,8 @@ fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_re
     arena.capture(&mut solver, &[root], 0).unwrap();
     arena.as_bytes_mut()[wake_at..wake_at + 8].copy_from_slice(&7u64.to_le_bytes());
     assert_eq!(
-        capture_hidden_output(&arena.view(), [0, 0], &mut title, &mut SqeList::default()),
+        capture_header_output(&arena.view(), [0, 0], &mut title, &mut SqeList::default())
+            .map(|output| output.wake_at_us),
         Ok(7)
     );
     assert_eq!(
@@ -1574,7 +1597,7 @@ fn pass0_and_a_hidden_frame_refuse_a_range_that_leaves_out_the_viewport_they_wer
             arena.as_bytes_mut()[at..at + 2].copy_from_slice(&value.to_le_bytes());
         }
         let hidden =
-            capture_hidden_output(&arena.view(), viewport, &mut title, &mut SqeList::default())
+            capture_header_output(&arena.view(), viewport, &mut title, &mut SqeList::default())
                 .map(|_| ());
         let shown = solver.capture_and_validate_pass0(
             &arena.view(),
@@ -13984,7 +14007,7 @@ fn read_sqe_table(
         )
         .map(|()| collect(&mut shown));
     let mut hidden = SqeList::default();
-    let hidden_read = capture_hidden_output(&arena.view(), [0, 0], &mut String::new(), &mut hidden)
+    let hidden_read = capture_header_output(&arena.view(), [0, 0], &mut String::new(), &mut hidden)
         .map(|_| collect(&mut hidden));
     for (read, list) in [(&shown_read, &shown), (&hidden_read, &hidden)] {
         assert!(

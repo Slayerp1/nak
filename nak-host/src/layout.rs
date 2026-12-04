@@ -1562,24 +1562,43 @@ impl CapturedFrame {
     }
 }
 
-/// Validates a hidden frame's header without running element Pass 0, checking `output_flags` and `viewport` ranges,
-/// capturing its title into `title` and its submissions into `sqes`, and returning `wake_at_us`. Leaves the solver's
-/// `CapturedFrame` holding the last visible frame.
-pub fn capture_hidden_output(
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeaderOutput {
+    pub wake_at_us: u64,
+    pub redraw_at_us: u64,
+    pub output_flags: u32,
+    /// Focus target requested by the guest in `FrameContext`, validated against elements on the next solved frame.
+    pub requested_focus_id: u64,
+}
+
+/// Validates a frame's `FrameContext`, arena bounds, title, and `Sqe` slice without running element Pass 0, returning the
+/// header outputs applied by a hidden or held frame while leaving `LayoutSolver` holding the last visible frame.
+pub fn capture_header_output(
     arena: &GuestArena,
     viewport: [u16; 2],
     title: &mut String,
     sqes: &mut SqeList,
-) -> Result<u64, LayoutError> {
+) -> Result<HeaderOutput, LayoutError> {
     let ctx = arena.read_frame_context();
     check_frame_output(&ctx, viewport)?;
+    if !arena.frame_fits(ctx.element_count, ctx.frame_bytes_used) {
+        return Err(LayoutError::FrameArenaOverlap {
+            element_count: ctx.element_count,
+            frame_bytes_used: ctx.frame_bytes_used,
+        });
+    }
     title.clear();
     let readable_tail = arena.calculate_readable_tail(ctx.frame_bytes_used);
     if ctx.title_len != 0 {
         capture_title(arena, &ctx, readable_tail, title)?;
     }
     capture_sqes(arena, &ctx, readable_tail, sqes)?;
-    Ok(ctx.wake_at_us)
+    Ok(HeaderOutput {
+        wake_at_us: ctx.wake_at_us,
+        redraw_at_us: ctx.redraw_at_us,
+        output_flags: ctx.output_flags,
+        requested_focus_id: ctx.requested_focus_id,
+    })
 }
 
 /// Host-side 5-Pass Clay-style Layout Solver.

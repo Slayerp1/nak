@@ -1,6 +1,6 @@
 //! Handle slot table, heap receive-buffer management, in-flight request counters, and top-of-frame completion drain.
 
-use nak_abi::frame::FrameContext;
+use nak_abi::frame::{FrameContext, MAX_HOLD_US};
 use nak_abi::queue::{
     CQE_DEGRADED, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8,
     Cqe, MAX_IN_FLIGHT_OPS, MAX_SQES, OP_CANCEL, Sqe,
@@ -12,7 +12,7 @@ use nak_abi::wire::{
 
 use super::blocks::{Bins, Links, calculate_class_size, find_class};
 use super::payload::{NetError, Payload, TransportError};
-use super::{FRAME_US, SQE_LEN, START_FRAME, submit};
+use super::{FINISH_FRAME, FRAME_US, SQE_LEN, START_FRAME, submit, write_sqe_list};
 use crate::{find_address, heap_alloc, locate, read_input_slice};
 
 pub(super) const KIND_QUERY: u8 = 1;
@@ -61,6 +61,7 @@ static mut HELD_SEND: u32 = 0;
 static mut CANCELS_PENDING: u32 = 0;
 static mut NEXT_OP: u64 = 1;
 static mut FRAME_SEND_BYTES: u32 = 0;
+static mut HOLD_REQUESTED: bool = false;
 
 /// Per-handle state, active `user_data`, heap receive block, and held payload metadata (`time_us` stores send time
 /// while in flight and completion time once ended).
@@ -163,6 +164,25 @@ pub(super) fn clear_payload(slot: &mut Slot) {
     slot.is_degraded = false;
 }
 
+/// Requests `FRAME_OUTPUT_HOLD` when `slot` is waiting or in flight without existing `Ok` data on screen and within
+/// `MAX_HOLD_US` of when the request started.
+pub(super) fn request_hold(slot: &Slot, now: u64) {
+    let is_open = matches!(slot.state, STATE_WAITING | STATE_IN_FLIGHT);
+    let shows_data = slot.holds == HOLDS_DATA || slot.marks & MARK_KEEPS_DATA != 0;
+    if is_open && !shows_data && now.saturating_sub(slot.time_us) < MAX_HOLD_US {
+        // @SAFETY A guest runs on one thread, and `run_frame` reads `FINISH_FRAME` only after `render` returns
+        unsafe {
+            (&raw mut HOLD_REQUESTED).write(true);
+            (&raw mut FINISH_FRAME).write(Some(write_sqe_list));
+        }
+    }
+}
+
+pub(super) fn take_hold_request() -> bool {
+    // @SAFETY A guest runs on one thread, and only this module touches `HOLD_REQUESTED`
+    unsafe { (&raw mut HOLD_REQUESTED).replace(false) }
+}
+
 pub(super) fn has_pending_cancels() -> bool {
     read_count(&raw const CANCELS_PENDING) != 0
 }
@@ -209,8 +229,10 @@ pub(super) fn submit_op(index: usize, slot: &mut Slot, sqe: Sqe, bytes: u32, now
     add_count(&raw mut FRAME_SEND_BYTES, bytes);
     slot.user_data = user_data;
     slot.sent_bytes = bytes;
+    if slot.kind == KIND_ACTION || slot.state != STATE_WAITING {
+        slot.time_us = now;
+    }
     slot.state = STATE_IN_FLIGHT;
-    slot.time_us = now;
 }
 
 /// Emits `OP_CANCEL` for `slot` immediately when `SQE_BUF` has call room, or queues `MARK_CANCEL_PENDING` for the
@@ -376,6 +398,7 @@ struct DeferredBlock {
 }
 
 fn end_flight(slot: &mut Slot, cqe: &Cqe, now: u64) {
+    let sent_us = slot.time_us;
     slot.state = STATE_ENDED;
     slot.outcome = cqe.outcome;
     slot.error_code = cqe.code;
@@ -410,6 +433,7 @@ fn end_flight(slot: &mut Slot, cqe: &Cqe, now: u64) {
         slot.resend_class = find_class(hint).unwrap_or(0) as u8;
         slot.marks |= MARK_RESEND;
         slot.state = STATE_WAITING;
+        slot.time_us = sent_us;
     }
 }
 
@@ -550,6 +574,7 @@ pub(super) fn reset_statics() {
         CANCELS_PENDING = 0;
         NEXT_OP = 1;
         FRAME_SEND_BYTES = 0;
+        HOLD_REQUESTED = false;
     }
 }
 

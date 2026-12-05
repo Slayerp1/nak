@@ -16,6 +16,7 @@ pub const UDP_RECV_BUFFER_SIZE: usize = UDP_RECV_SLICE_SIZE * BATCH_SIZE;
 const UDP_RECV_SLICE_SIZE: usize = 64 * 1024;
 pub const MAX_TRANSMIT_SEGMENTS: usize = 10;
 const UDP_SOCKET_BUFFER_SIZE: usize = 2 << 20;
+const DATAGRAM_SLOTS: usize = 256;
 const WSAENETRESET: i32 = 10052;
 #[cfg(windows)]
 const ERROR_INVALID_PARAMETER: i32 = 87;
@@ -43,12 +44,13 @@ pub struct UdpPort {
     gso_segments   : usize,
     blocked        : Option<(quinn_proto::Transmit, Vec<u8>)>,
     is_write_armed : bool,
+    datagram_slots : DatagramSlots,
 }
 
 impl UdpPort {
     pub fn new(mut socket: UdpSocket, registry: &Registry, token: Token) -> io::Result<Self> {
         let state = UdpSocketState::new(UdpSockRef::from(&socket))?;
-        // Raise OS UDP buffers from the 64 KiB Windows default to match the 2 MiB QUIC send window
+        // Raise OS UDP buffers from the 64 KiB Windows default to hold the datagrams between two reads of the thread
         let _ = state.set_send_buffer_size(UdpSockRef::from(&socket), UDP_SOCKET_BUFFER_SIZE);
         let _ = state.set_recv_buffer_size(UdpSockRef::from(&socket), UDP_SOCKET_BUFFER_SIZE);
         let local = socket.local_addr()?;
@@ -61,6 +63,7 @@ impl UdpPort {
             gso_segments,
             blocked: None,
             is_write_armed: false,
+            datagram_slots: DatagramSlots::new(),
         })
     }
 
@@ -112,11 +115,10 @@ impl UdpPort {
                 let ecn = meta
                     .ecn
                     .and_then(|ecn| quinn_proto::EcnCodepoint::from_bits(ecn as u8));
-                let mut batch = BytesMut::from(&slice[..meta.len]);
-                while !batch.is_empty() {
-                    let datagram = batch.split_to(meta.stride.clamp(1, batch.len()));
+                let slots = &mut self.datagram_slots;
+                split_datagrams(&slice[..meta.len], meta.stride, slots, |datagram| {
                     on_datagram(meta.addr, meta.dst_ip, ecn, datagram);
-                }
+                });
             }
         }
         UdpRecvOutcome::BudgetReached
@@ -270,6 +272,46 @@ pub fn rearm_writable(
     }
 }
 
+/// The buffers of received datagrams, a ring of `DATAGRAM_SLOTS` that each hold one datagram at a time.
+struct DatagramSlots {
+    slots: Vec<DatagramSlot>,
+    next: usize,
+}
+
+struct DatagramSlot {
+    buffer: BytesMut,
+    size: usize,
+}
+
+impl DatagramSlots {
+    fn new() -> Self {
+        let slots = (0..DATAGRAM_SLOTS)
+            .map(|_| DatagramSlot {
+                buffer: BytesMut::new(),
+                size: 0,
+            })
+            .collect();
+        Self { slots, next: 0 }
+    }
+
+    /// @SECURITY Copies `datagram` into a buffer that holds no other datagram and less than twice its length, since
+    /// `quinn-proto` keeps the `BytesMut` of a STREAM frame in its assembler and counts it at the length of its
+    /// datagram. A slot takes its buffer back once `quinn-proto` dropped the datagram in it, so a GRO batch of 64 KiB
+    /// costs one allocation per datagram only while the datagrams before it are held.
+    fn copy(&mut self, datagram: &[u8]) -> BytesMut {
+        let slot = &mut self.slots[self.next];
+        self.next = (self.next + 1) % DATAGRAM_SLOTS;
+        let len = datagram.len();
+        let is_reusable = (len..2 * len).contains(&slot.size) && slot.buffer.try_reclaim(slot.size);
+        if !is_reusable {
+            slot.buffer = BytesMut::with_capacity(len);
+            slot.size = slot.buffer.capacity();
+        }
+        slot.buffer.extend_from_slice(datagram);
+        slot.buffer.split()
+    }
+}
+
 fn build_interest(wants_writable: bool) -> Interest {
     if wants_writable {
         Interest::READABLE | Interest::WRITABLE
@@ -278,7 +320,21 @@ fn build_interest(wants_writable: bool) -> Interest {
     }
 }
 
+fn split_datagrams(
+    batch: &[u8],
+    stride: usize,
+    slots: &mut DatagramSlots,
+    mut on_datagram: impl FnMut(BytesMut),
+) {
+    for datagram in batch.chunks(stride.max(1)) {
+        on_datagram(slots.copy(datagram));
+    }
+}
+
 fn is_lost_datagram(error: &io::Error) -> bool {
     error.kind() == ErrorKind::ConnectionReset
         || (cfg!(windows) && error.raw_os_error() == Some(WSAENETRESET))
 }
+
+#[cfg(test)]
+mod tests;

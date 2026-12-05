@@ -22,33 +22,33 @@ use nak_abi::wire::{
     WIRE_OP_OPEN_APP, WIRE_OP_STREAM, is_valid_slug, validate_flight1_response_header,
     validate_response_header,
 };
-
-use super::connection::StreamKey;
-use super::{CallRequest, CallResult, LoadError, MAX_UTF8_LEN, find_whole_len};
-use crate::pins::HostPin;
 use nak_transport::Transport;
 
+use super::connection::{Conn, StreamKey};
+use super::{CallRequest, CallResult, LoadError, MAX_UTF8_LEN, find_whole_len};
+use crate::pins::HostPin;
+
+/// Maximum combined announced body bytes for concurrent admitted pictures of one instance (a single larger picture is
+/// admitted alone).
+pub(crate) const PICTURE_BYTES_BUDGET: u64 = 16 << 20;
 pub(super) const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
+pub(super) const SEND_TIERS: u8 = 4;
 const FLIGHT1_RESPONSE_SIZE: usize = size_of::<Flight1ResponseHeader>();
 const REQUEST_SIZE: usize = size_of::<RequestHeader>();
-pub(super) const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
 const HEAD_CAPACITY: usize = FLIGHT1_RESPONSE_SIZE + MAX_SLUG_LEN;
 const ROOT_PATH: &str = "/";
 const LONG_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// The floor of the round trip a response window is measured on, so a loopback or LAN path, where a scheduling slice
 /// outlasts two round trips, still doubles its window.
 const MIN_GROWTH_RTT: Duration = Duration::from_millis(10);
-pub(super) const SEND_TIERS: u8 = 4;
 /// Initial body byte threshold after which the main thread reads a picture's size (followed by one full window).
-pub(super) const PICTURE_PREFIX_BYTES: usize = 64 * 1024;
+const PICTURE_PREFIX_BYTES: usize = 64 * 1024;
 /// The QUIC window of a held picture past its head and its first prefix, so its stream holds the 512 KiB of the transport
 /// parameters from byte 0 while the reader keeps the rest unread.
-pub(super) const HELD_PICTURE_WINDOW: u32 =
+const HELD_PICTURE_WINDOW: u32 =
     MAX_STREAM_CHUNK_LEN - RESPONSE_SIZE as u32 - PICTURE_PREFIX_BYTES as u32;
 const PICTURE_PREFIX_STEPS: [usize; 2] = [PICTURE_PREFIX_BYTES, MAX_STREAM_CHUNK_LEN as usize];
-/// Maximum combined announced body bytes for concurrent admitted pictures of one instance (a single larger picture is
-/// admitted alone).
-pub(crate) const PICTURE_BYTES_BUDGET: u64 = 16 << 20;
 
 #[derive(Clone, Debug)]
 pub(super) enum JobKind {
@@ -226,17 +226,15 @@ impl Job {
         }
     }
 
-    /// The bytes a QUIC stream reads before the guest asks for more, a picture its head and its first prefix, and a stream
-    /// its head, its first chunk and the byte past it. The other jobs read their bytes as they come.
-    pub(super) fn calculate_open_demand(&self) -> Option<usize> {
-        match &self.kind {
-            JobKind::Picture(_) => Some(RESPONSE_SIZE + PICTURE_PREFIX_BYTES),
-            JobKind::Stream(call) => {
-                Some(RESPONSE_SIZE + call.recv_len.min(MAX_STREAM_CHUNK_LEN) as usize + 1)
-            }
-            JobKind::Load | JobKind::Symbols { .. } | JobKind::Query(_) | JobKind::Action(_) => {
-                None
-            }
+    /// Sets the reads of a stream that opened in this call. It has not received a byte, so a demand does not read a byte
+    /// yet. A held picture reads its head and its first prefix and a guest stream its first chunk, while QUIC keeps the
+    /// rest of the window unread, since `quinn-proto` rolls the window ahead of the bytes read.
+    pub(super) fn start_reads(&self, conn: &mut Conn, stream: StreamKey, now: Instant) {
+        if let Some(demand) = self.calculate_open_demand() {
+            let _ = conn.set_read_demand(stream, demand);
+        }
+        if self.is_picture() {
+            conn.consume(stream, 0, HELD_PICTURE_WINDOW, now);
         }
     }
 
@@ -711,6 +709,20 @@ impl Job {
         true
     }
 
+    /// The bytes a QUIC stream reads before the guest asks for more, a picture its head and its first prefix, and a stream
+    /// its head, its first chunk and the byte past it. The other jobs read their bytes as they come.
+    fn calculate_open_demand(&self) -> Option<usize> {
+        match &self.kind {
+            JobKind::Picture(_) => Some(RESPONSE_SIZE + PICTURE_PREFIX_BYTES),
+            JobKind::Stream(call) => {
+                Some(RESPONSE_SIZE + call.recv_len.min(MAX_STREAM_CHUNK_LEN) as usize + 1)
+            }
+            JobKind::Load | JobKind::Symbols { .. } | JobKind::Query(_) | JobKind::Action(_) => {
+                None
+            }
+        }
+    }
+
     fn finish_body(&mut self) -> JobProgress {
         let Body {
             mut bytes,
@@ -822,8 +834,6 @@ struct Body {
 }
 
 impl Body {
-    /// @SECURITY The bytes of an announced length are allocated as they come, so a head with a hole after it does not
-    /// commit the memory of its whole length ahead of the window.
     fn reserve(head_len: usize, len: usize, kind: BodyKind) -> HeadStep {
         HeadStep::Body(Self {
             head_len,

@@ -102,14 +102,14 @@ pub(super) struct Exchange {
     pub(super) is_recv_done       : bool,
     pub(super) is_send_done       : bool,
     /// The request bytes the transport granted the stream from byte 0, its initial window until an upload raises it.
-    pub(super) request_credit     : usize,
-    pub(super) request_window     : Option<RequestWindowSlot>,
-    request  : Vec<u8>,
-    is_early : bool,
+    request_credit : usize,
+    request_window : Option<RequestWindowSlot>,
+    request        : Vec<u8>,
+    is_early       : bool,
 }
 
 impl Exchange {
-    pub(super) fn new(is_early: bool) -> Self {
+    pub(super) fn new(is_early: bool, slot: RequestWindowSlot) -> Self {
         Self {
             request: Vec::new(),
             received: 0,
@@ -130,7 +130,7 @@ impl Exchange {
             is_recv_done: false,
             is_send_done: false,
             request_credit: MUX_INITIAL_REQ_STREAM_CREDIT as usize,
-            request_window: None,
+            request_window: Some(slot),
         }
     }
 
@@ -142,14 +142,17 @@ impl Exchange {
         matches!(self.body_flow, BodyFlow::PausedBody(_))
     }
 
-    /// The request credit of an upload from byte 0 while its body arrives, its wire head with its body and at least
-    /// `floor`, when that passes the initial window of the stream.
-    pub(super) fn calculate_upload_credit(&self, floor: usize) -> Option<usize> {
-        let expected = self.expected_len?;
-        let is_raised = self.is_uploading()
+    /// Raises the request credit of an upload past the initial window to its wire head with its body, at least `floor`,
+    /// and returns the window left ahead of `received`.
+    pub(super) fn raise_request_window(&mut self, floor: usize) -> u32 {
+        if let Some(expected) = self.expected_len
+            && self.is_uploading()
             && !self.is_recv_done
-            && expected > MUX_INITIAL_REQ_STREAM_CREDIT as usize;
-        is_raised.then(|| expected.max(floor))
+            && expected > MUX_INITIAL_REQ_STREAM_CREDIT as usize
+        {
+            self.request_credit = expected.max(floor);
+        }
+        self.request_credit.saturating_sub(self.received) as u32
     }
 
     /// An upload or a parked body, whose recv half carries body bytes.

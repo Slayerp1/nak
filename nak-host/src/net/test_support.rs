@@ -182,13 +182,13 @@ impl LocalServer {
         RemoteAddress::parse(&self.format_link(route, Some(&self.publisher))).expect("a test link")
     }
 
-    pub(crate) fn parse_link_at(&self, port: u16, route: &str) -> RemoteAddress {
-        RemoteAddress::parse(&format_link_at(port, route, Some(&self.publisher)))
-            .expect("a test link")
-    }
-
     pub(crate) fn stop(&mut self) {
         self.server = None;
+    }
+
+    pub(super) fn parse_link_at(&self, port: u16, route: &str) -> RemoteAddress {
+        RemoteAddress::parse(&format_link_at(port, route, Some(&self.publisher)))
+            .expect("a test link")
     }
 
     fn create_key_dir() -> TempDir {
@@ -219,63 +219,6 @@ impl LocalServer {
             server: Some(server),
             _keys: keys,
             publisher: derive_pubkey(key),
-        }
-    }
-}
-
-/// A path of 120 ms round trip between a client and a local server, on UDP and TCP at one port, without a cap of
-/// bandwidth and without loss. A TCP connection also waits the round trip of its handshake, which the loopback connect
-/// to the proxy skips.
-pub(crate) struct DelayProxy {
-    port: u16,
-    is_stopped: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<()>>,
-}
-
-impl DelayProxy {
-    pub(crate) fn start(server_port: u16) -> Self {
-        let server = SocketAddr::from((Ipv4Addr::LOCALHOST, server_port));
-        let (front, listener) = bind_proxy_port();
-        let port = listener.local_addr().unwrap().port();
-        let is_stopped = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::clone(&is_stopped);
-        let relay = thread::spawn(move || relay_datagrams(front, server, &stopped));
-        let stopped = Arc::clone(&is_stopped);
-        let accept = thread::spawn(move || {
-            for client in listener.incoming() {
-                let accepted_at = Instant::now();
-                if stopped.load(Ordering::Relaxed) {
-                    return;
-                }
-                let (Ok(client), Ok(upstream)) = (client, TcpStream::connect(server)) else {
-                    continue;
-                };
-                let toward_server = accepted_at + 3 * PROXY_ONE_WAY;
-                pump_bytes(&client, &upstream, toward_server, Arc::clone(&stopped));
-                pump_bytes(&upstream, &client, accepted_at, Arc::clone(&stopped));
-            }
-        });
-        Self {
-            port,
-            is_stopped,
-            threads: vec![relay, accept],
-        }
-    }
-
-    pub(crate) fn port(&self) -> u16 {
-        self.port
-    }
-}
-
-impl Drop for DelayProxy {
-    fn drop(&mut self) {
-        self.is_stopped.store(true, Ordering::Relaxed);
-        let front = (Ipv4Addr::LOCALHOST, self.port);
-        let _ =
-            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|waker| waker.send_to(&[], front));
-        let _ = TcpStream::connect(front);
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
         }
     }
 }
@@ -363,6 +306,63 @@ pub(crate) fn build_pin(genesis: [u8; 32]) -> HostPin {
     HostPin {
         genesis,
         pinned_at: 0,
+    }
+}
+
+/// A path of 120 ms round trip between a client and a local server, on UDP and TCP at one port, without a cap of
+/// bandwidth and without loss. A TCP connection also waits the round trip of its handshake, which the loopback connect
+/// to the proxy skips.
+pub(super) struct DelayProxy {
+    port: u16,
+    is_stopped: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl DelayProxy {
+    pub(super) fn start(server_port: u16) -> Self {
+        let server = SocketAddr::from((Ipv4Addr::LOCALHOST, server_port));
+        let (front, listener) = bind_proxy_port();
+        let port = listener.local_addr().unwrap().port();
+        let is_stopped = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&is_stopped);
+        let relay = thread::spawn(move || relay_datagrams(front, server, &stopped));
+        let stopped = Arc::clone(&is_stopped);
+        let accept = thread::spawn(move || {
+            for client in listener.incoming() {
+                let accepted_at = Instant::now();
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                let (Ok(client), Ok(upstream)) = (client, TcpStream::connect(server)) else {
+                    continue;
+                };
+                let toward_server = accepted_at + 3 * PROXY_ONE_WAY;
+                pump_bytes(&client, &upstream, toward_server, Arc::clone(&stopped));
+                pump_bytes(&upstream, &client, accepted_at, Arc::clone(&stopped));
+            }
+        });
+        Self {
+            port,
+            is_stopped,
+            threads: vec![relay, accept],
+        }
+    }
+
+    pub(super) fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for DelayProxy {
+    fn drop(&mut self) {
+        self.is_stopped.store(true, Ordering::Relaxed);
+        let front = (Ipv4Addr::LOCALHOST, self.port);
+        let _ =
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|waker| waker.send_to(&[], front));
+        let _ = TcpStream::connect(front);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
     }
 }
 

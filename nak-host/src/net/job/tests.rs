@@ -355,7 +355,7 @@ fn a_load_doubles_its_window_on_a_round_trip_of_10_ms_at_least_and_stops_at_the_
     assert_eq!(call.read_window(RESPONSE_SIZE, start), 0);
 }
 
-// Catches a TCP job that measures its window on the RTT of its connect alone, which a proxy that answers the connect
+// Catches a TCP job that measures its window only on the RTT of its connect, which a proxy that answers the connect
 // keeps at a few ms, so the window of a path of 200 ms does not grow
 #[test]
 fn a_tcp_load_whose_first_byte_comes_200_ms_after_its_send_doubles_a_window_read_within_400_ms() {

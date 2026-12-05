@@ -18,16 +18,16 @@ use quinn_proto::{
 use rustls::{AlertDescription, CertificateError};
 use rustls_pki_types::CertificateDer;
 
-use super::{KeySource, LoadError};
-use crate::pins::HostPin;
 use nak_abi::wire::MAX_STREAM_CHUNK_LEN;
 use nak_transport::{
     FALLBACK_DELAY, KEEP_ALIVE_INTERVAL, MuxEvent, PeerDelegationError, TcpMux, TlsMux,
     TlsMuxError, Transport, UdpPort, read_peer_delegation, rearm_writable,
 };
 
-pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+use super::{KeySource, LoadError};
+use crate::pins::HostPin;
 
+pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_RTTS: u32 = 8;
 /// The smallest stream window past `MAX_STREAM_CHUNK_LEN` whose `MAX_STREAM_DATA` `quinn-proto` sends at once, since it
 /// sends one only for a raise of an eighth of the new window.

@@ -96,13 +96,6 @@ impl TcpMux {
         Self::with_conn_window(role, now, MUX_INITIAL_REQ_CONN_CREDIT)
     }
 
-    /// A mux whose connection credit starts at `window`, so a test or a fuzz target reaches the end of the connection
-    /// credit with a few streams. Both sides of a pair take the same window.
-    #[cfg(any(test, fuzzing))]
-    pub fn with_small_conn_window(role: MuxRole, now: Instant, window: u32) -> Self {
-        Self::with_conn_window(role, now, window)
-    }
-
     /// Queues a new client stream (`headers` packs the request header, slug, route, and metadata).
     /// Returns `None` on servers, at `MUX_MAX_STREAMS`, or when `headers.len()` is outside `1..=MAX_REQUEST_HEADERS_BYTES`.
     pub fn open_stream(
@@ -428,6 +421,13 @@ impl TcpMux {
     /// returning `Ok(true)`.
     pub fn reset_sends(&self) -> &[u32] {
         &self.reset_sends
+    }
+
+    /// A mux whose connection credit starts at `window`, so a test or a fuzz target reaches the end of the connection
+    /// credit with a few streams. Both sides of a pair take the same window.
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn with_small_conn_window(role: MuxRole, now: Instant, window: u32) -> Self {
+        Self::with_conn_window(role, now, window)
     }
 
     /// Whether the stream is still in the table, since a stream with both halves closed leaves it and returns its

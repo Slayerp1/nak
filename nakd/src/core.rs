@@ -1590,7 +1590,7 @@ impl ServerCore {
                 && !exchange.is_recv_done
                 && !exchange.is_body_parked()
             {
-                let window = raise_tcp_request_credit(exchange);
+                let window = exchange.raise_request_window(0);
                 mux.on_bytes_consumed(stream_id, 0, window, false, now);
             }
         }
@@ -2625,7 +2625,7 @@ impl QuicPeer {
             }
             Ok(false) => {}
             Err(code) => {
-                let in_flight = self.exchanges.get(&id).map_or(0, Exchange::in_flight_len);
+                let in_flight = exchange.in_flight_len();
                 (self.reset_in_flight).reset(&mut self.connection, id, code, in_flight);
                 forget_if_done(&mut self.exchanges, id);
             }
@@ -2673,9 +2673,7 @@ impl QuicPeer {
                         self.guard.record_busy(BusyReason::RequestWindow, now);
                         continue;
                     };
-                    let mut exchange = Exchange::new(is_early);
-                    exchange.request_window = Some(slot);
-                    self.exchanges.insert(id, exchange);
+                    self.exchanges.insert(id, Exchange::new(is_early, slot));
                     self.read_stream(handle, id, backends, jobs, now)?;
                 }
             }
@@ -2692,6 +2690,7 @@ impl QuicPeer {
                 forget_if_done(&mut self.exchanges, id);
             }
             Event::Stream(StreamEvent::Stopped { id, error_code }) => {
+                let mut in_flight = 0;
                 if let Some(exchange) = self.exchanges.get_mut(&id) {
                     if exchange.defer_stop(error_code, &mut jobs.upstreams, now) {
                         return Ok(());
@@ -2703,9 +2702,9 @@ impl QuicPeer {
                             .stop(VarInt::from_u32(ERR_BODY_IGNORED));
                         exchange.end_recv();
                     }
+                    in_flight = exchange.in_flight_len();
                     exchange.end_send();
                 }
-                let in_flight = self.exchanges.get(&id).map_or(0, Exchange::in_flight_len);
                 (self.reset_in_flight).reset(&mut self.connection, id, error_code, in_flight);
                 // A `HEADERS` after the `STOP` in the same packet finds the socket slot of a stopped stream free
                 jobs.upstreams.drain_dropped(now);
@@ -2797,12 +2796,8 @@ impl QuicPeer {
         outcome?;
         // @SECURITY `quinn-proto` rolls the window ahead of each read, so every read sets it to the credit of the exchange
         // less its bytes read, and `MAX_STREAM_DATA` stays at that credit from byte 0
-        if let Some(credit) = exchange.calculate_upload_credit(MIN_RAISED_REQ_WINDOW) {
-            exchange.request_credit = credit;
-        }
         if !exchange.is_recv_done {
-            let rest = exchange.request_credit.saturating_sub(exchange.received);
-            let window = VarInt::from_u64(rest as u64).unwrap_or(VarInt::MAX);
+            let window = VarInt::from_u32(exchange.raise_request_window(MIN_RAISED_REQ_WINDOW));
             let _ = self.connection.recv_stream(id).set_window(window);
         }
         if let Some(code) = send_reset {
@@ -3002,78 +2997,88 @@ impl QuicPeer {
         // The drained parts of a stream that the peer could not take over drop after the peer counts their bytes
         let mut parts = Vec::new();
         if let Some(exchange) = self.exchanges.get_mut(&id) {
-            let mut send = self.connection.send_stream(id);
-            // @INVARIANT `quinn-proto 0.11.19` emits `Writable` only after returning `Blocked`, so partial writes
-            // loop until `Blocked`
-            loop {
-                if let Some(mut part) = exchange.take_stream_chunk() {
-                    self.guard.absorb(&mut part);
-                    parts.push(part);
-                }
-                if exchange.outgoing[0].is_empty()
-                    && exchange.outgoing[1].is_empty()
-                    && let Some(response) = &mut exchange.response
-                {
-                    if !response.head.is_empty() {
-                        exchange.outgoing[0] = track_bytes(
-                            mem::take(&mut response.head),
-                            Some(&self.tracked_send),
-                            None,
-                        );
+            let mut reset = None;
+            {
+                let mut send = self.connection.send_stream(id);
+                // @INVARIANT `quinn-proto 0.11.19` emits `Writable` only after returning `Blocked`, so partial writes
+                // loop until `Blocked`
+                loop {
+                    if let Some(mut part) = exchange.take_stream_chunk() {
+                        self.guard.absorb(&mut part);
+                        parts.push(part);
                     }
-                    response.track_whole_body(&self.tracked_send);
-                    let len = response.body.len().min(RESPONSE_CHUNK_SIZE);
-                    if len > 0 {
-                        let chunk = response.body.split_to(len);
-                        let mem_counter = response.needs_count.then_some(&self.tracked_send);
-                        let unacked = exchange
-                            .unacked_bytes
-                            .get_or_insert_with(|| Arc::new(AtomicUsize::new(0)));
-                        exchange.outgoing[1] = track_bytes(chunk, mem_counter, Some(&*unacked));
-                        exchange.last_unacked_bytes += len;
-                        exchange.handed_len += len;
+                    if exchange.outgoing[0].is_empty()
+                        && exchange.outgoing[1].is_empty()
+                        && let Some(response) = &mut exchange.response
+                    {
+                        if !response.head.is_empty() {
+                            exchange.outgoing[0] = track_bytes(
+                                mem::take(&mut response.head),
+                                Some(&self.tracked_send),
+                                None,
+                            );
+                        }
+                        response.track_whole_body(&self.tracked_send);
+                        let len = response.body.len().min(RESPONSE_CHUNK_SIZE);
+                        if len > 0 {
+                            let chunk = response.body.split_to(len);
+                            let mem_counter = response.needs_count.then_some(&self.tracked_send);
+                            let unacked = exchange
+                                .unacked_bytes
+                                .get_or_insert_with(|| Arc::new(AtomicUsize::new(0)));
+                            exchange.outgoing[1] = track_bytes(chunk, mem_counter, Some(&*unacked));
+                            exchange.last_unacked_bytes += len;
+                            exchange.handed_len += len;
+                        }
                     }
-                }
-                if exchange.outgoing[0].is_empty() && exchange.outgoing[1].is_empty() {
-                    let Some(response) = exchange.response.take() else {
-                        exchange.resume_upstream(&mut jobs.upstreams, now);
-                        break;
-                    };
-                    if response.is_fin {
-                        match send.finish() {
-                            Ok(()) => exchange.is_fin_queued = true,
-                            Err(FinishError::Stopped(code)) => {
-                                let _ = send.reset(code);
-                                exchange.end_send();
+                    if exchange.outgoing[0].is_empty() && exchange.outgoing[1].is_empty() {
+                        let Some(response) = exchange.response.take() else {
+                            exchange.resume_upstream(&mut jobs.upstreams, now);
+                            break;
+                        };
+                        if response.is_fin {
+                            match send.finish() {
+                                Ok(()) => exchange.is_fin_queued = true,
+                                Err(FinishError::Stopped(code)) => {
+                                    reset = Some((code, exchange.in_flight_len()));
+                                    exchange.end_send();
+                                    break;
+                                }
+                                Err(FinishError::ClosedStream) => {
+                                    exchange.end_send();
+                                    break;
+                                }
                             }
-                            Err(FinishError::ClosedStream) => exchange.end_send(),
+                        }
+                        continue;
+                    }
+                    // Track whether `outgoing[1]` (body `DATA`) shrinks on a peer `Writable` grant
+                    let body_before = exchange.outgoing[1].len();
+                    match send.write_chunks(&mut exchange.outgoing) {
+                        Ok(_) => {
+                            if is_from_writable && exchange.outgoing[1].len() < body_before {
+                                exchange.send_deadline = Some(now + IDLE_TIMEOUT);
+                            }
+                        }
+                        Err(WriteError::Blocked) => {
+                            exchange.send_deadline.get_or_insert(now + IDLE_TIMEOUT);
+                            self.sync_memory();
+                            return;
+                        }
+                        Err(WriteError::Stopped(code)) => {
+                            reset = Some((code, exchange.in_flight_len()));
+                            exchange.end_send();
+                            break;
+                        }
+                        Err(WriteError::ClosedStream) => {
+                            exchange.end_send();
+                            break;
                         }
                     }
-                    continue;
                 }
-                // Track whether `outgoing[1]` (body `DATA`) shrinks on a peer `Writable` grant
-                let body_before = exchange.outgoing[1].len();
-                match send.write_chunks(&mut exchange.outgoing) {
-                    Ok(_) => {
-                        if is_from_writable && exchange.outgoing[1].len() < body_before {
-                            exchange.send_deadline = Some(now + IDLE_TIMEOUT);
-                        }
-                    }
-                    Err(WriteError::Blocked) => {
-                        exchange.send_deadline.get_or_insert(now + IDLE_TIMEOUT);
-                        self.sync_memory();
-                        return;
-                    }
-                    Err(WriteError::Stopped(code)) => {
-                        let _ = send.reset(code);
-                        exchange.end_send();
-                        break;
-                    }
-                    Err(WriteError::ClosedStream) => {
-                        exchange.end_send();
-                        break;
-                    }
-                }
+            }
+            if let Some((code, in_flight)) = reset {
+                (self.reset_in_flight).reset(&mut self.connection, id, code, in_flight);
             }
         }
         let target = ExchangeTarget::Quic {
@@ -3200,8 +3205,7 @@ impl TcpPeer {
                     self.guard.record_busy(BusyReason::RequestWindow, now);
                     return Ok(());
                 };
-                let mut exchange = Exchange::new(false);
-                exchange.request_window = Some(slot);
+                let mut exchange = Exchange::new(false, slot);
                 exchange.is_send_done = stopped.is_some_and(|ids| ids.contains(&stream_id));
                 self.exchanges.insert(stream_id, exchange);
                 self.take(id, stream_id, &payload, backends, jobs, now)?;
@@ -3299,7 +3303,7 @@ impl TcpPeer {
             // mark comes before the consume, which a paused credit holds for a stream without it
             mux.skip_credit_pause(stream_id);
         }
-        let window = raise_tcp_request_credit(exchange);
+        let window = exchange.raise_request_window(0);
         if was_parsed || taken.is_some() {
             let consumed = if was_parsed {
                 bytes.len()
@@ -3349,7 +3353,7 @@ impl TcpPeer {
         };
         let mux = self.link.mux_mut();
         mux.skip_credit_pause(stream_id);
-        let window = raise_tcp_request_credit(exchange);
+        let window = exchange.raise_request_window(0);
         mux.on_bytes_consumed(stream_id, exchange.received as u32, window, true, now);
         let start = exchange.finish_upload();
         self.gates.dispatch_start(
@@ -3537,16 +3541,6 @@ fn classify_quic_error(error: &ConnectionError) -> RejectionReason {
         }
         _ => RejectionReason::TlsOrAlpn,
     }
-}
-
-/// Raises the credit of a TCP upload from byte 0 to its wire head with its body, and returns the desired window of the
-/// stream, the rest of the credit of its exchange. Later bytes shrink that rest with the window they use, so the total
-/// granted from byte 0 stays at the credit.
-fn raise_tcp_request_credit(exchange: &mut Exchange) -> u32 {
-    if let Some(credit) = exchange.calculate_upload_credit(0) {
-        exchange.request_credit = credit;
-    }
-    exchange.request_credit.saturating_sub(exchange.received) as u32
 }
 
 fn update_timer<K: Copy + Ord>(

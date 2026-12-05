@@ -14,5 +14,6 @@ pub mod pacer;
 mod portal;
 #[cfg(target_os = "linux")]
 mod rtkit;
+pub mod socket;
 pub mod startup;
 pub mod thread_time;

@@ -457,11 +457,6 @@ impl SharedLimits {
         self.max_send_window
     }
 
-    #[cfg(test)]
-    pub(crate) fn request_windows(&self) -> usize {
-        self.request_windows.load(Ordering::SeqCst)
-    }
-
     pub(crate) fn has_running_clock(&self) -> bool {
         self.has_running_clock.load(Ordering::SeqCst)
     }
@@ -2447,6 +2442,10 @@ impl IpCounters {
 
 #[cfg(test)]
 impl SharedLimits {
+    pub(crate) fn request_windows(&self) -> usize {
+        self.request_windows.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn server_clock(&self) -> &Clock {
         &self.server_clock
     }

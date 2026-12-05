@@ -13,8 +13,8 @@ use quinn_udp::{BATCH_SIZE, RecvMeta, UdpSockRef, UdpSocketState};
 pub use quinn_udp::BATCH_SIZE as UDP_RECV_BATCH_SIZE;
 
 pub const UDP_RECV_BUFFER_SIZE: usize = UDP_RECV_SLICE_SIZE * BATCH_SIZE;
-const UDP_RECV_SLICE_SIZE: usize = 64 * 1024;
 pub const MAX_TRANSMIT_SEGMENTS: usize = 10;
+const UDP_RECV_SLICE_SIZE: usize = 64 * 1024;
 const UDP_SOCKET_BUFFER_SIZE: usize = 2 << 20;
 const DATAGRAM_SLOTS: usize = 256;
 const WSAENETRESET: i32 = 10052;
@@ -294,8 +294,8 @@ impl DatagramSlots {
         Self { slots, next: 0 }
     }
 
-    /// @SECURITY Copies `datagram` into a buffer that holds no other datagram and less than twice its length, since
-    /// `quinn-proto` keeps the `BytesMut` of a STREAM frame in its assembler and counts it at the length of its
+    /// @SECURITY Copies `datagram` into a buffer that does not hold another datagram and less than twice its length,
+    /// since `quinn-proto` keeps the `BytesMut` of a STREAM frame in its assembler and counts it at the length of its
     /// datagram. A slot takes its buffer back once `quinn-proto` dropped the datagram in it, so a GRO batch of 64 KiB
     /// costs one allocation per datagram only while the datagrams before it are held.
     fn copy(&mut self, datagram: &[u8]) -> BytesMut {

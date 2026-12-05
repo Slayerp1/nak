@@ -3277,7 +3277,7 @@ fn a_query_whose_fin_is_held_after_its_reply_closes_its_connection_at_the_header
 // upload with less than half that window left credit past its `expected_len`, and a small upload whose FIN waits its
 // received bytes again
 #[test]
-fn a_resumed_tcp_credit_grants_a_raised_upload_and_a_small_one_nothing_past_their_requests() {
+fn a_resumed_tcp_credit_does_not_grant_a_raised_upload_or_a_small_one_past_their_requests() {
     let window = MUX_INITIAL_REQ_STREAM_CREDIT as usize;
     for (body_len, held_back) in [(80 << 10, 16 << 10), (40 << 10, 0)] {
         let router = Router::new().action("/up", |_| Ok(RouteReply::text("up")));
@@ -3404,45 +3404,79 @@ fn a_quic_peer_that_stops_acknowledging_holds_twice_its_congestion_window_up_to_
 
 // Catches the records `quinn-proto` keeps for the packets in flight of a zero-copy reply going uncharged, so a peer that
 // grew its congestion window and stops acknowledging holds about 6 MiB of them per connection, and a reset of its
-// streams that drops the charge before the peer acknowledges the reset
+// streams (at `Stopped` or on `Writable` ahead of `Stopped`) that drops the charge before the peer acknowledges it
 #[test]
 fn a_peer_that_stops_acknowledging_catalog_replies_past_2_mib_is_charged_their_packet_records_until_it_acknowledges_the_resets()
  {
-    let mut harness = Harness::new();
-    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
-    let mut client = harness.connect_quic(config);
-    let handle = find_quic_handle(&harness, client.addr);
-    grow_congestion_window(&mut harness, &mut client, 4 * MIN_SERVER_SEND_WINDOW);
-    assert_eq!(harness.core.shared().memory_used(), 0);
-    let cwnd = read_congestion_window(&harness, handle) as usize;
-    let records = (cwnd - MIN_SERVER_SEND_WINDOW as usize) / 1200 * 208;
+    for raises_with_stop in [false, true] {
+        let mut harness = Harness::new();
+        let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+        let mut client = harness.connect_quic(config);
+        let handle = find_quic_handle(&harness, client.addr);
+        grow_congestion_window(&mut harness, &mut client, 4 * MIN_SERVER_SEND_WINDOW);
+        assert_eq!(harness.core.shared().memory_used(), 0);
+        let cwnd = read_congestion_window(&harness, handle) as usize;
+        let records = (cwnd - MIN_SERVER_SEND_WINDOW as usize) / 1200 * 208;
 
-    let streams: Vec<StreamId> = (0..2 * cwnd / LARGE_IMAGE_CODE_LEN + 2)
-        .map(|_| write_large_load(&mut client))
-        .collect();
-    let now = harness.now;
-    send_client_flight(&mut harness.core, &mut client, now);
-    while harness.drain_jobs() {}
-    let mut packets = drain_server_flight(&mut harness.core, now);
-    assert_eq!(harness.core.shared().memory_used(), records);
+        let step = if raises_with_stop {
+            MAX_STREAM_CHUNK_LEN as usize
+        } else {
+            LARGE_IMAGE_CODE_LEN
+        };
+        let streams: Vec<StreamId> = (0..2 * cwnd / step + 2)
+            .map(|_| {
+                if raises_with_stop {
+                    client.write(&build_open(b"/large", 0), true)
+                } else {
+                    write_large_load(&mut client)
+                }
+            })
+            .collect();
+        let now = harness.now;
+        send_client_flight(&mut harness.core, &mut client, now);
+        while harness.drain_jobs() {}
+        let mut packets = drain_server_flight(&mut harness.core, now);
+        assert_eq!(harness.core.shared().memory_used(), records);
 
-    for &stream in &streams {
-        let _ = (client.connection.recv_stream(stream)).stop(VarInt::from_u32(ERR_CANCELLED));
-    }
-    send_client_flight(&mut harness.core, &mut client, now);
-    packets.extend(drain_server_flight(&mut harness.core, now));
-    assert!(harness.core.quic[&handle].exchanges.is_empty());
-    assert_eq!(harness.core.shared().memory_used(), records);
-
-    feed_client_packets(&mut client, &packets, now);
-    for _ in 0..64 {
-        if harness.core.shared().memory_used() == 0 {
-            break;
+        if raises_with_stop {
+            let raised = VarInt::from_u32(2 * LARGE_IMAGE_CODE_LEN as u32);
+            for &stream in &streams {
+                (client.connection.recv_stream(stream))
+                    .set_window(raised)
+                    .unwrap();
+            }
+            receive_client_flight(&mut harness.core, &mut client, now);
+            for &stream in &streams {
+                let _ =
+                    (client.connection.recv_stream(stream)).stop(VarInt::from_u32(ERR_CANCELLED));
+            }
+            receive_client_flight(&mut harness.core, &mut client, now);
+            harness.core.drive_received(now);
+        } else {
+            for &stream in &streams {
+                let _ =
+                    (client.connection.recv_stream(stream)).stop(VarInt::from_u32(ERR_CANCELLED));
+            }
+            send_client_flight(&mut harness.core, &mut client, now);
         }
-        harness.pump_quic(&mut client);
-        send_held_acks(&mut harness, &mut client);
+        packets.extend(drain_server_flight(&mut harness.core, now));
+        assert!(harness.core.quic[&handle].exchanges.is_empty());
+        assert_eq!(
+            harness.core.shared().memory_used(),
+            records,
+            "{raises_with_stop}"
+        );
+
+        feed_client_packets(&mut client, &packets, now);
+        for _ in 0..64 {
+            if harness.core.shared().memory_used() == 0 {
+                break;
+            }
+            harness.pump_quic(&mut client);
+            send_held_acks(&mut harness, &mut client);
+        }
+        assert_eq!(harness.core.shared().memory_used(), 0, "{raises_with_stop}");
     }
-    assert_eq!(harness.core.shared().memory_used(), 0);
 }
 
 // Catches a send window that follows the congestion window while the address of the peer is over its share, so the
@@ -3483,6 +3517,23 @@ pub(super) fn send_client_flight(
     while let Some(transmit) = client.connection.poll_transmit(now, 1, &mut buffer) {
         let datagram = BytesMut::from(&buffer[..transmit.size]);
         core.handle_datagram(now, client.addr, Some(SERVER.ip()), None, datagram);
+        buffer.clear();
+        sent += 1;
+    }
+    while let Some(event) = client.connection.poll_endpoint_events() {
+        if let Some(reply) = client.endpoint.handle_event(client.handle, event) {
+            client.connection.handle_event(reply);
+        }
+    }
+    sent
+}
+
+fn receive_client_flight(core: &mut ServerCore, client: &mut QuicClient, now: Instant) -> usize {
+    let mut sent = 0;
+    let mut buffer = Vec::new();
+    while let Some(transmit) = client.connection.poll_transmit(now, 1, &mut buffer) {
+        let datagram = BytesMut::from(&buffer[..transmit.size]);
+        core.receive_datagram(now, client.addr, Some(SERVER.ip()), None, datagram);
         buffer.clear();
         sent += 1;
     }

@@ -21,7 +21,6 @@ use nak_transport::{
 use super::*;
 use crate::net::CallRequest;
 use crate::net::job::{Job, JobKind, LOAD_TIMEOUT, PictureFetch, RESPONSE_SIZE};
-use crate::net::net_loop::start_reads;
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
 const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
@@ -314,7 +313,7 @@ fn a_quic_stream_and_a_held_picture_keep_their_window_while_their_reader_waits()
     assert_eq!(sent, [MAX_STREAM_CHUNK_LEN as usize; 2]);
 }
 
-// Probe 7. Catches a client QUIC window of one kind of response past the term of the bound of one View, which adds 3
+// Catches a client QUIC window of one kind of response past the term of the bound of one View, which adds 3
 // calls of 16 MiB, 117 smaller calls, 32 streams and 15 held pictures at the 512 KiB of the transport parameters, and
 // one picture at `CLIENT_MAX_STREAM_WINDOW`
 #[test]
@@ -563,6 +562,6 @@ fn open_job(pair: &mut QuicPair, job: &Job) -> StreamKey {
             job.calculate_quic_window(),
         )
         .unwrap();
-    start_reads(&mut pair.client, job, stream, pair.now);
+    job.start_reads(&mut pair.client, stream, pair.now);
     stream
 }

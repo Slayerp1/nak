@@ -7,7 +7,7 @@ mod gates;
 mod upstream_table;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::hash::Hash;
+use std::hash::{BuildHasherDefault, Hash};
 use std::io::{self, ErrorKind, Write};
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
@@ -49,7 +49,7 @@ use crate::sync::{AtomicBool, Receiver, Sender, TryRecvError, Waker};
 use crate::upstream::{BodyStep, PAST_BODY_TEXT, UpstreamAddress, Upstreams};
 
 use exchange::{
-    Backlog, BodyFlow, Exchange, Response, Violation, answer_gate_timeouts,
+    Backlog, BodyFlow, Exchange, ExchangeMap, IdHasher, Response, Violation, answer_gate_timeouts,
     calculate_counted_bytes, can_park_body, clear_pace_marks, collect_backlogs, find_body_deadline,
     find_header_deadline, find_next_deadline, find_send_deadline, forget_if_done,
 };
@@ -362,7 +362,7 @@ pub(crate) struct ServerCore {
     tcp_config         : Arc<rustls::ServerConfig>,
     jobs               : JobQueues,
     endpoint           : Endpoint,
-    quic               : HashMap<ConnectionHandle, QuicPeer>,
+    quic               : HashMap<ConnectionHandle, QuicPeer, BuildHasherDefault<IdHasher>>,
     next_quic_gen      : u64,
     /// Active QUIC connections with pending transmits, rotated one batch per `poll_transmit` call for fairness.
     ready_quic         : VecDeque<(ConnectionHandle, u64)>,
@@ -408,7 +408,7 @@ impl ServerCore {
                 true,
                 None,
             ),
-            quic: HashMap::new(),
+            quic: HashMap::default(),
             next_quic_gen: 0,
             ready_quic: VecDeque::new(),
             received_quic: Vec::new(),
@@ -474,7 +474,7 @@ impl ServerCore {
                                     handle,
                                     QuicPeer {
                                         connection,
-                                        exchanges: HashMap::new(),
+                                        exchanges: ExchangeMap::default(),
                                         gates: PeerGates::new(ip_key),
                                         tracked_send: Arc::new(AtomicUsize::new(0)),
                                         guard,
@@ -613,7 +613,7 @@ impl ServerCore {
             id,
             TcpPeer {
                 link,
-                exchanges: HashMap::new(),
+                exchanges: ExchangeMap::default(),
                 gates: PeerGates::new(ip_key),
                 tracked_send: Arc::new(AtomicUsize::new(0)),
                 guard,
@@ -2553,7 +2553,7 @@ fn track_bytes(
 #[rustfmt::skip]
 struct QuicPeer {
     connection         : Connection,
-    exchanges          : HashMap<StreamId, Exchange>,
+    exchanges          : ExchangeMap<StreamId>,
     gates              : PeerGates,
     tracked_send       : Arc<AtomicUsize>,
     guard              : PeerGuard,
@@ -3124,7 +3124,7 @@ impl ResetInFlight {
 #[rustfmt::skip]
 struct TcpPeer {
     link               : TlsMux,
-    exchanges          : HashMap<u32, Exchange>,
+    exchanges          : ExchangeMap<u32>,
     gates              : PeerGates,
     tracked_send       : Arc<AtomicUsize>,
     guard              : PeerGuard,

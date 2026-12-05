@@ -3730,7 +3730,7 @@ fn find_quic_handle(harness: &Harness, addr: SocketAddr) -> ConnectionHandle {
         .0
 }
 
-fn calculate_handed_bytes(exchanges: &HashMap<StreamId, Exchange>) -> usize {
+fn calculate_handed_bytes(exchanges: &ExchangeMap<StreamId>) -> usize {
     (exchanges.values())
         .map(|exchange| exchange.handed_len - exchange.outgoing[1].len())
         .sum()

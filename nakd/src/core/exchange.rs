@@ -2,7 +2,7 @@
 //! deadlines and the counted bytes of the exchanges of a peer.
 
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::mem;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -43,6 +43,38 @@ use super::{
 pub(super) const FLIGHT1_REQUEST_SIZE: usize = size_of::<Flight1RequestHeader>();
 pub(super) const REQUEST_SIZE: usize = size_of::<RequestHeader>();
 const PARKED_BODIES_PER_PEER: usize = 2;
+const ID_HASH_FACTOR: u64 = 0x517c_c1b7_2722_0a95;
+
+/// The exchanges of a peer by stream id, hashed by [`IdHasher`].
+pub(super) type ExchangeMap<K> = HashMap<K, Exchange, BuildHasherDefault<IdHasher>>;
+
+/// A multiply hash for ids that `quinn-proto` and the stream limit of a peer bound, a slab index or a stream id.
+#[derive(Default)]
+pub(super) struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(ID_HASH_FACTOR);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+}
 
 /// The flow of an exchange. Each flow that waits at a gate holds the ticket of its ask.
 pub(super) enum BodyFlow {
@@ -931,25 +963,25 @@ impl Response {
 #[derive(Debug)]
 pub(super) struct Violation;
 
-pub(super) fn find_header_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<Instant> {
+pub(super) fn find_header_deadline<K>(exchanges: &ExchangeMap<K>) -> Option<Instant> {
     exchanges
         .values()
         .filter_map(|exchange| exchange.header_deadline)
         .min()
 }
 
-pub(super) fn find_body_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<Instant> {
+pub(super) fn find_body_deadline<K>(exchanges: &ExchangeMap<K>) -> Option<Instant> {
     exchanges.values().filter_map(Exchange::body_deadline).min()
 }
 
-pub(super) fn find_next_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<Instant> {
+pub(super) fn find_next_deadline<K>(exchanges: &ExchangeMap<K>) -> Option<Instant> {
     exchanges.values().filter_map(Exchange::next_deadline).min()
 }
 
 /// Answers `Timeout` to every exchange past the deadline of its gate. A parked body was answered with its recv half
 /// open, so its caller stops its body.
 pub(super) fn answer_gate_timeouts<K: Copy>(
-    exchanges: &mut HashMap<K, Exchange>,
+    exchanges: &mut ExchangeMap<K>,
     shared: &SharedLimits,
     now: Instant,
 ) -> Vec<GateTimeout<K>> {
@@ -967,7 +999,7 @@ pub(super) fn answer_gate_timeouts<K: Copy>(
 }
 
 /// Clears the marks of a peer whose scopes run no clock, so a clock that starts later judges from its first look.
-pub(super) fn clear_pace_marks<K>(exchanges: &mut HashMap<K, Exchange>) {
+pub(super) fn clear_pace_marks<K>(exchanges: &mut ExchangeMap<K>) {
     for exchange in exchanges.values_mut() {
         exchange.pace_mark = None;
     }
@@ -980,7 +1012,7 @@ pub(super) struct GateTimeout<K> {
 
 /// Whether the exchange of `key`, whose head is not parsed yet, can park its body. Two parked bodies take a quarter of
 /// the window of a connection, so the streams in transit on it keep the rest.
-pub(super) fn can_park_body<K: Eq + Hash>(exchanges: &HashMap<K, Exchange>, key: &K) -> bool {
+pub(super) fn can_park_body<K: Eq + Hash>(exchanges: &ExchangeMap<K>, key: &K) -> bool {
     exchanges
         .get(key)
         .is_some_and(|exchange| exchange.expected_len.is_none())
@@ -991,7 +1023,7 @@ pub(super) fn can_park_body<K: Eq + Hash>(exchanges: &HashMap<K, Exchange>, key:
             < PARKED_BODIES_PER_PEER
 }
 
-pub(super) fn find_send_deadline<K>(exchanges: &HashMap<K, Exchange>) -> Option<Instant> {
+pub(super) fn find_send_deadline<K>(exchanges: &ExchangeMap<K>) -> Option<Instant> {
     exchanges
         .values()
         .filter_map(|exchange| exchange.send_deadline)
@@ -1003,7 +1035,7 @@ pub(super) struct CountedBytes {
     pub(super) waiting: usize,
 }
 
-pub(super) fn calculate_counted_bytes<K>(exchanges: &HashMap<K, Exchange>) -> CountedBytes {
+pub(super) fn calculate_counted_bytes<K>(exchanges: &ExchangeMap<K>) -> CountedBytes {
     let mut counted = CountedBytes {
         live: 0,
         waiting: 0,
@@ -1025,7 +1057,7 @@ pub(super) struct Backlog<K> {
 }
 
 pub(super) fn collect_backlogs<K: Copy>(
-    exchanges: &HashMap<K, Exchange>,
+    exchanges: &ExchangeMap<K>,
     read_in_transport: impl Fn(K, &Exchange) -> usize,
 ) -> Vec<Backlog<K>> {
     exchanges
@@ -1042,7 +1074,7 @@ pub(super) fn collect_backlogs<K: Copy>(
         .collect()
 }
 
-pub(super) fn forget_if_done<K: Eq + Hash>(exchanges: &mut HashMap<K, Exchange>, id: K) {
+pub(super) fn forget_if_done<K: Eq + Hash>(exchanges: &mut ExchangeMap<K>, id: K) {
     if exchanges.get(&id).is_some_and(Exchange::is_done) {
         exchanges.remove(&id);
     }

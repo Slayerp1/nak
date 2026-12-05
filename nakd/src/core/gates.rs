@@ -1,7 +1,6 @@
 //! The five gates of a peer, where a request waits for memory, an open file, a router job, an upstream socket or the
 //! room of its body, and the arrival of an ask at a gate.
 
-use std::collections::HashMap;
 use std::hash::Hash;
 use std::mem;
 use std::net::IpAddr;
@@ -18,7 +17,7 @@ use crate::limits::{
 use crate::router::{RouteBound, RouterStart};
 use crate::static_files::DiskRequest;
 
-use super::exchange::{BodyFlow, Exchange, Start, UpstreamStart};
+use super::exchange::{BodyFlow, ExchangeMap, Start, UpstreamStart};
 use super::{CallOp, ExchangeTarget, GATE_COUNT, Job, JobQueues, RequestHead};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -146,7 +145,7 @@ impl PeerGates {
     /// Returns `true` when the exchange holds its answer at once.
     pub(super) fn dispatch_start<S: Copy + Eq + Hash>(
         &self,
-        exchanges: &mut HashMap<S, Exchange>,
+        exchanges: &mut ExchangeMap<S>,
         guard: &PeerGuard,
         target: ExchangeTarget,
         stream_id: S,
@@ -175,7 +174,7 @@ impl PeerGates {
 
     pub(super) fn schedule_next_chunk<S: Copy + Eq + Hash>(
         &self,
-        exchanges: &mut HashMap<S, Exchange>,
+        exchanges: &mut ExchangeMap<S>,
         guard: &PeerGuard,
         target: ExchangeTarget,
         stream_id: S,
@@ -207,7 +206,7 @@ impl PeerGates {
 
     fn start_job<S: Copy + Eq + Hash>(
         &self,
-        exchanges: &mut HashMap<S, Exchange>,
+        exchanges: &mut ExchangeMap<S>,
         guard: &PeerGuard,
         target: ExchangeTarget,
         stream_id: S,
@@ -236,7 +235,7 @@ impl PeerGates {
 
     fn start_open<S: Copy + Eq + Hash>(
         &self,
-        exchanges: &mut HashMap<S, Exchange>,
+        exchanges: &mut ExchangeMap<S>,
         guard: &PeerGuard,
         target: ExchangeTarget,
         stream_id: S,
@@ -266,7 +265,7 @@ impl PeerGates {
     /// A `STREAM` reads its share first, so a full share answers `Busy` at once whatever its address holds.
     fn start_upstream<S: Copy + Eq + Hash>(
         &self,
-        exchanges: &mut HashMap<S, Exchange>,
+        exchanges: &mut ExchangeMap<S>,
         guard: &PeerGuard,
         target: ExchangeTarget,
         stream_id: S,

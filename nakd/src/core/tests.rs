@@ -1677,7 +1677,7 @@ fn build_reply(outcome: u8, content_type: u16, code: u32, body: &[u8]) -> Vec<u8
 }
 
 /// Whether an exchange of a peer waits at `gate` with the ticket of its ask.
-fn holds_parked_ask<K>(exchanges: &HashMap<K, Exchange>, gate: Gate) -> bool {
+fn holds_parked_ask<K>(exchanges: &ExchangeMap<K>, gate: Gate) -> bool {
     exchanges.values().any(|exchange| {
         !matches!(exchange.body_flow, BodyFlow::Upstream(_))
             && exchange

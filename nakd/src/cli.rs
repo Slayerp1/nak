@@ -159,6 +159,7 @@ struct ParsedFlags {
     max_handshakes_per_ip  : Option<u32>,
     max_upstream_sockets   : Option<usize>,
     upstreams              : Vec<String>,
+    statics                : Vec<String>,
     target                 : Option<PathBuf>,
 }
 
@@ -200,14 +201,21 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, String> {
             Some(flag @ "--server-key") => {
                 read_value(flag, &mut args, &mut flags.server_key, read_path)
             }
-            Some(flag @ "--upstream") => {
-                let mut upstream = None;
-                read_value(flag, &mut args, &mut upstream, |arg| {
+            Some(flag @ ("--upstream" | "--static")) => {
+                let mut spec = None;
+                read_value(flag, &mut args, &mut spec, |arg| {
                     arg.into_string().map_err(|arg| {
                         format!("{flag} expects UTF-8 text, got '{}'", arg.display())
                     })
                 })
-                .map(|()| flags.upstreams.extend(upstream))
+                .map(|()| {
+                    let specs = if flag == "--upstream" {
+                        &mut flags.upstreams
+                    } else {
+                        &mut flags.statics
+                    };
+                    specs.extend(spec);
+                })
             }
             Some(flag @ "--max-memory") => {
                 read_value(flag, &mut args, &mut flags.max_memory_bytes, |arg| {
@@ -295,6 +303,7 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, String> {
         keys,
         limits,
         upstreams: flags.upstreams,
+        statics: flags.statics,
     }))
 }
 
@@ -400,7 +409,13 @@ fn format_help(binary: &str, has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
-        "                                  files under it stay unserved. Plain nak/1 over TCP or a Unix socket (see nak-abi docs)"
+        "                                  files under it stay unserved. Plain nak/1 over TCP or a Unix socket (see nakd/README.md)"
+    );
+    let _ = writeln!(
+        help,
+        "      {} <[slug:]/prefix>   Prefix served from the folder of its app beside an unprefixed {} of that app, repeatable",
+        flag("--static"),
+        flag("--upstream")
     );
     let _ = writeln!(
         help,

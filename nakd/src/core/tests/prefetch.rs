@@ -219,6 +219,7 @@ fn build_shop_harness(router: Router, upstreams: &[&str], code_len: usize) -> (H
         keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
         limits: ServerLimits::default(),
         upstreams: upstreams.iter().map(|text| (*text).to_owned()).collect(),
+        statics: Vec::new(),
     };
     let harness = Harness::from_options(dir, keys, &options, index, router);
     (harness, shop)

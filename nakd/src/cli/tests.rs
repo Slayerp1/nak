@@ -90,6 +90,10 @@ fn the_upstream_flag_repeats_and_keeps_its_texts_for_the_startup_checks() {
         "127.0.0.1:9001",
         "--upstream",
         "chat:/api=unix:/run/chat.sock",
+        "--static",
+        "/assets",
+        "--static",
+        "gallery:/photos",
     ]) else {
         panic!("two upstreams parse");
     };
@@ -97,6 +101,7 @@ fn the_upstream_flag_repeats_and_keeps_its_texts_for_the_startup_checks() {
         options.upstreams,
         ["127.0.0.1:9001", "chat:/api=unix:/run/chat.sock"]
     );
+    assert_eq!(options.statics, ["/assets", "gallery:/photos"]);
     assert!(
         matches!(parse(&["dist", "--key", "k", "--upstream"]), Err(message) if message == "--upstream requires a value")
     );
@@ -106,6 +111,7 @@ fn the_upstream_flag_repeats_and_keeps_its_texts_for_the_startup_checks() {
         "addr, /prefix=addr, slug=addr, or slug:/prefix=addr",
         "Without a prefix, every request of the app goes to the upstream",
         "Plain nak/1 over TCP or a Unix socket",
+        "--static <[slug:]/prefix>",
     ] {
         assert!(help.contains(item), "missing {item} in help");
     }

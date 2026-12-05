@@ -89,7 +89,7 @@ cargo run --release -p nakd -- --key dev.key .
 cargo run --release -p nak-host -- nak://127.0.0.1:9000/showcase
 ```
 
-Pass `--help` to `nak-host`, `nakd`, or `nak-pack` for all options.
+Pass `--help` to `nak-host`, `nakd`, or `nak-pack` for all options. [`nakd/README.md`](./nakd/README.md) shows a server that embeds `nakd` and the wire of a backend behind `nakd --upstream`.
 
 ## Writing Your Own App
 

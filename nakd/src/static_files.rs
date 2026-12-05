@@ -17,6 +17,7 @@ use nak_abi::wire::{
 use crate::catalog::is_windows_device_name;
 use crate::core::{BodyOutcome, Completion, ExchangeTarget, RequestHead};
 use crate::limits::OpenFileGuard;
+use crate::upstream::is_under_prefix;
 
 pub(crate) const STATIC_CHUNK_SIZE: usize = 64 * 1024;
 
@@ -103,12 +104,21 @@ impl DiskRequest {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct StaticFolder {
+    pub(crate) slug: Box<str>,
+    pub(crate) prefix: Box<str>,
+    pub(crate) folder: PathBuf,
+    pub(crate) hidden_app_folder: Option<PathBuf>,
+}
+
 #[rustfmt::skip]
 pub(crate) struct StaticDir {
     pub(crate) max_file_len : u32,
     files_dir               : PathBuf,
     excluded_key            : PathBuf,
     hidden_folders          : Vec<PathBuf>,
+    static_folders          : Vec<StaticFolder>,
     startup_canon_key       : Option<PathBuf>,
     #[cfg(unix)]
     startup_key_inode       : Option<(u64, u64)>,
@@ -119,6 +129,7 @@ impl StaticDir {
         files_dir: PathBuf,
         excluded_key: PathBuf,
         hidden_folders: Vec<PathBuf>,
+        static_folders: Vec<StaticFolder>,
     ) -> Self {
         let startup_canon_key = fs::canonicalize(&excluded_key).ok();
         #[cfg(unix)]
@@ -130,6 +141,7 @@ impl StaticDir {
             files_dir,
             excluded_key,
             hidden_folders,
+            static_folders,
             startup_canon_key,
             #[cfg(unix)]
             startup_key_inode,
@@ -163,6 +175,15 @@ impl StaticDir {
             let canon_slug = fs::canonicalize(&app_root).map_err(|_| StaticOpenError::NotFound)?;
             validate_canonical_relative(&canon_file, &canon_slug)?;
         }
+        let static_folder = self
+            .static_folders
+            .iter()
+            .find(|folder| *folder.slug == *slug && is_under_prefix(&folder.prefix, raw_path));
+        if let Some(static_folder) = static_folder
+            && !is_inside(&canon_file, &static_folder.folder, &canon_base)
+        {
+            return Err(StaticOpenError::NotFound);
+        }
 
         let file_name = canon_file
             .file_name()
@@ -176,7 +197,8 @@ impl StaticDir {
         {
             return Err(StaticOpenError::NotFound);
         }
-        if self.is_hidden(&canon_file, &canon_base) {
+        let passed_folder = static_folder.and_then(|folder| folder.hidden_app_folder.as_deref());
+        if self.is_hidden(&canon_file, &canon_base, passed_folder) {
             return Err(StaticOpenError::NotFound);
         }
 
@@ -241,10 +263,11 @@ impl StaticDir {
     // mount (`ext4 +F`, APFS), so the folder and the ancestors of the file compare by inode. A folder that does not
     // exist hides zero files.
     #[cfg(unix)]
-    fn is_hidden(&self, canon_file: &Path, canon_base: &Path) -> bool {
+    fn is_hidden(&self, canon_file: &Path, canon_base: &Path, passed: Option<&Path>) -> bool {
         let hidden: Vec<(u64, u64)> = self
             .hidden_folders
             .iter()
+            .filter(|folder| Some(folder.as_path()) != passed)
             .filter_map(|folder| fs::metadata(folder).ok())
             .map(|meta| (meta.dev(), meta.ino()))
             .collect();
@@ -259,11 +282,36 @@ impl StaticDir {
     }
 
     #[cfg(not(unix))]
-    fn is_hidden(&self, canon_file: &Path, _canon_base: &Path) -> bool {
-        self.hidden_folders.iter().any(|folder| {
-            fs::canonicalize(folder).is_ok_and(|canon_hidden| canon_file.starts_with(canon_hidden))
-        })
+    fn is_hidden(&self, canon_file: &Path, _canon_base: &Path, passed: Option<&Path>) -> bool {
+        self.hidden_folders
+            .iter()
+            .filter(|folder| Some(folder.as_path()) != passed)
+            .any(|folder| {
+                fs::canonicalize(folder)
+                    .is_ok_and(|canon_hidden| canon_file.starts_with(canon_hidden))
+            })
     }
+}
+
+// @SECURITY A file under a `--static` prefix is served only from inside the folder of the prefix, which a link inside
+// it cannot leave. The ancestors compare by inode for the same reason as in `is_hidden`.
+#[cfg(unix)]
+fn is_inside(canon_file: &Path, folder: &Path, canon_base: &Path) -> bool {
+    let Ok(meta) = fs::metadata(folder) else {
+        return false;
+    };
+    let folder_id = (meta.dev(), meta.ino());
+    canon_file
+        .ancestors()
+        .take_while(|ancestor| *ancestor != canon_base)
+        .any(|ancestor| {
+            fs::symlink_metadata(ancestor).is_ok_and(|meta| (meta.dev(), meta.ino()) == folder_id)
+        })
+}
+
+#[cfg(not(unix))]
+fn is_inside(canon_file: &Path, folder: &Path, _canon_base: &Path) -> bool {
+    fs::canonicalize(folder).is_ok_and(|canon_folder| canon_file.starts_with(canon_folder))
 }
 
 /// Layer 1 raw segment check rejecting `..`, `\`, NUL, colon, `~`, empty segments, dotfiles, trailing `.`/`' '`, and devices.
@@ -312,7 +360,7 @@ fn validate_canonical_relative(
 
 // @SECURITY Reject `~` alongside `.` prefixes so Unix `realpath` over NTFS, DrvFS, FAT, or SMB mounts cannot
 // resolve DOS 8.3 or Samba short-name aliases (`GIT~1`, `HIDDEN~1`, `KEY~1`) to hidden dotfiles or backup files
-fn is_safe_segment(seg: &str) -> bool {
+pub(crate) fn is_safe_segment(seg: &str) -> bool {
     !seg.is_empty()
         && !seg.starts_with('.')
         && !seg.ends_with(['.', ' '])
@@ -382,6 +430,7 @@ impl StaticDir {
             files_dir: self.files_dir.clone(),
             excluded_key: self.excluded_key.clone(),
             hidden_folders: self.hidden_folders.clone(),
+            static_folders: self.static_folders.clone(),
             startup_canon_key: self.startup_canon_key.clone(),
             #[cfg(unix)]
             startup_key_inode: self.startup_key_inode,

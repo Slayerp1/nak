@@ -66,6 +66,7 @@ impl TcpCore {
             keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
             limits: ServerLimits::default(),
             upstreams: Vec::new(),
+            statics: Vec::new(),
         };
         let site = Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap();
         install_panic_hook();

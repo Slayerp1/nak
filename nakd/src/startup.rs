@@ -127,6 +127,9 @@ pub struct ServeOptions {
     pub limits    : ServerLimits,
     /// Raw `--upstream` specs (`addr`, `/prefix=addr`, `slug=addr`, or `slug:/prefix=addr`) parsed by `Site::prepare`.
     pub upstreams : Vec<String>,
+    /// Raw static specs parsed by `Site::prepare`. Each names a prefix of an app whose upstream has no prefix, and
+    /// `nakd` serves that prefix from the folder of the app.
+    pub statics   : Vec<String>,
 }
 
 /// Key material selecting dev mode or production delegation mode in `Site::prepare`.
@@ -292,15 +295,18 @@ impl Site {
             Catalog::load_file(target, &publisher, &mut notices)?
         };
         let single_file = (!metadata.is_dir()).then_some(target.as_path());
-        let upstreams = Upstreams::parse(&options.upstreams, &catalog, single_file)?;
+        let upstreams =
+            Upstreams::parse(&options.upstreams, &options.statics, &catalog, single_file)?;
         if options.limits.max_upstream_sockets.is_some() && upstreams.count_addresses() == 0 {
             return Err("--max-upstream-sockets needs at least one --upstream".to_owned());
         }
         let hidden_folders = upstreams.collect_hidden_folders(&abs_files_dir);
+        let static_folders = upstreams.collect_static_folders(&abs_files_dir);
         let static_dir = Arc::new(StaticDir::new(
             abs_files_dir,
             abs_secret_key,
             hidden_folders,
+            static_folders,
         ));
         Ok(Self {
             catalog: Arc::new(catalog),

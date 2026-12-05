@@ -503,6 +503,7 @@ fn the_startup_refuses_a_router_that_the_folder_or_its_shape_cannot_serve() {
             keys: KeyFiles::Publisher(key.clone()),
             limits: ServerLimits::default(),
             upstreams: Vec::new(),
+            statics: Vec::new(),
         };
         Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap()
     };

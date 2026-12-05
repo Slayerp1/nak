@@ -3153,7 +3153,7 @@ fn send_behind_closed_gate(
 }
 
 /// A symlink under Unix and a junction under Windows, which needs no privilege.
-fn link_folder(link: &std::path::Path, target: &std::path::Path) {
+pub(super) fn link_folder(link: &std::path::Path, target: &std::path::Path) {
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link).unwrap();
     #[cfg(windows)]
@@ -3187,7 +3187,7 @@ fn hold_ip_sockets(
         .collect()
 }
 
-fn read_forwarded_header(forwarded: &[u8]) -> RequestHeader {
+pub(super) fn read_forwarded_header(forwarded: &[u8]) -> RequestHeader {
     RequestHeader::from_le_bytes(forwarded[..REQUEST_SIZE].try_into().unwrap())
 }
 

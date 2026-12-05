@@ -675,6 +675,7 @@ fn the_upstream_socket_flag_needs_an_upstream_and_a_count_of_at_least_16() {
                 ..ServerLimits::default()
             },
             upstreams: upstreams.iter().map(|text| (*text).to_owned()).collect(),
+            statics: Vec::new(),
         };
         Site::prepare(&options, NOW).err()
     };
@@ -692,6 +693,71 @@ fn the_upstream_socket_flag_needs_an_upstream_and_a_count_of_at_least_16() {
     assert_eq!(
         prepare(0, &["127.0.0.1:9001"]),
         Some("--max-upstream-sockets must be greater than 0".to_owned())
+    );
+}
+
+// Catches two prefixes of one app that both claim a path, and a prefix whose app has no upstream that hides its folder
+#[test]
+fn a_static_prefix_needs_an_unprefixed_upstream_of_its_app_and_refuses_an_overlap() {
+    let fixture = Fixture::new("statics");
+    let prepare = |upstreams: &[&str], statics: &[&str]| {
+        let options = ServeOptions {
+            target: fixture.site.path().to_owned(),
+            binds: vec![IpAddr::from([127, 0, 0, 1])],
+            port: None,
+            keys: fixture.publisher_key(),
+            limits: ServerLimits::default(),
+            upstreams: upstreams.iter().map(|text| (*text).to_owned()).collect(),
+            statics: statics.iter().map(|text| (*text).to_owned()).collect(),
+        };
+        Site::prepare(&options, NOW).err()
+    };
+    let hello = ["hello=127.0.0.1:9001"];
+    let rows: [(&[&str], &[&str], &str); 7] = [
+        (
+            &hello,
+            &["hello:/photos", "hello:/photos/big"],
+            "--static 'hello:/photos/big' overlaps the prefix '/photos' of the app 'hello'",
+        ),
+        (
+            &hello,
+            &["hello:/photos/big", "hello:/photos"],
+            "--static 'hello:/photos' overlaps the prefix '/photos/big' of the app 'hello'",
+        ),
+        (
+            &hello,
+            &["hello:/photos", "hello:/photos"],
+            "overlaps the prefix '/photos'",
+        ),
+        (
+            &[],
+            &["hello:/photos"],
+            "--static 'hello:/photos' needs --upstream hello=<addr> without a prefix",
+        ),
+        (
+            &["hello:/api=127.0.0.1:9001"],
+            &["hello:/photos"],
+            "needs --upstream hello=<addr> without a prefix",
+        ),
+        (
+            &hello,
+            &["/photos"],
+            "--static '/photos' needs --upstream <addr> without a prefix",
+        ),
+        (
+            &hello,
+            &["hello:/.git"],
+            "a segment that the static reader refuses",
+        ),
+    ];
+    for (upstreams, statics, reason) in rows {
+        let error = prepare(upstreams, statics).unwrap_or_else(|| panic!("{statics:?}"));
+        assert!(error.contains(reason), "{statics:?} {error}");
+    }
+    let both = ["127.0.0.1:9001", "hello=127.0.0.1:9002"];
+    assert_eq!(
+        prepare(&both, &["/photos", "hello:/photos", "hello:/photosx"]),
+        None
     );
 }
 
@@ -816,6 +882,7 @@ fn prepare_target(
         keys,
         limits: ServerLimits::default(),
         upstreams: Vec::new(),
+        statics: Vec::new(),
     };
     Site::prepare(&options, now)
 }

@@ -16,6 +16,7 @@ use nak_abi::wire::{
 
 use crate::catalog::Catalog;
 use crate::router::Router;
+use crate::static_files::{StaticFolder, is_safe_segment};
 
 pub(crate) const PAST_BODY_TEXT: &str = "a byte past the end of the response body";
 const REQUEST_SIZE: usize = size_of::<RequestHeader>();
@@ -36,6 +37,7 @@ pub(crate) struct Upstreams {
 impl Upstreams {
     pub(crate) fn parse(
         texts: &[String],
+        static_texts: &[String],
         catalog: &Catalog,
         single_file: Option<&Path>,
     ) -> Result<Self, String> {
@@ -64,6 +66,34 @@ impl Upstreams {
                 ));
             }
             entries.push(upstream);
+        }
+        for text in static_texts {
+            let (slug, prefix) = parse_static(text)?;
+            let Some(upstream) = entries
+                .iter_mut()
+                .find(|upstream| *upstream.slug == *slug && upstream.prefix.is_none())
+            else {
+                let form = if slug.is_empty() {
+                    "<addr>".to_owned()
+                } else {
+                    format!("{slug}=<addr>")
+                };
+                return Err(format!(
+                    "--static '{text}' needs --upstream {form} without a prefix, and without one the files of {} are served already",
+                    format_app(slug)
+                ));
+            };
+            let overlap = upstream
+                .statics
+                .iter()
+                .find(|other| is_under_prefix(other, prefix) || is_under_prefix(prefix, other));
+            if let Some(other) = overlap {
+                return Err(format!(
+                    "--static '{text}' overlaps the prefix '{other}' of {}, and a path of an app is served by one --static",
+                    format_app(slug)
+                ));
+            }
+            upstream.statics.push(prefix.into());
         }
         Ok(Self { entries })
     }
@@ -109,6 +139,27 @@ impl Upstreams {
                 Some(path)
             })
             .collect()
+    }
+
+    pub(crate) fn collect_static_folders(&self, files_dir: &Path) -> Vec<StaticFolder> {
+        let mut folders = Vec::new();
+        for upstream in &self.entries {
+            let mut app_folder = files_dir.to_owned();
+            if !upstream.slug.is_empty() {
+                app_folder.push(upstream.slug.as_ref());
+            }
+            for prefix in &upstream.statics {
+                let mut folder = app_folder.clone();
+                folder.extend(prefix[1..].split('/'));
+                folders.push(StaticFolder {
+                    slug: upstream.slug.clone(),
+                    prefix: prefix.clone(),
+                    folder,
+                    hidden_app_folder: (!upstream.slug.is_empty()).then(|| app_folder.clone()),
+                });
+            }
+        }
+        folders
     }
 
     pub(crate) fn find(&self, slug: &str, route: &str) -> Option<usize> {
@@ -311,22 +362,29 @@ pub(crate) enum BodyStep {
     PastCap,
 }
 
+/// Matches the path of `route` without its `?query`, byte for byte, when it equals `prefix` or continues it with `/`.
+pub(crate) fn is_under_prefix(prefix: &str, route: &str) -> bool {
+    let path = route.split_once('?').map_or(route, |(path, _)| path);
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 struct Upstream {
     slug: Box<str>,
     prefix: Option<Box<str>>,
     address: UpstreamAddress,
+    statics: Vec<Box<str>>,
 }
 
 impl Upstream {
-    /// Matches the path of `route` without its `?query`, byte for byte, when it equals the prefix or continues it
-    /// with `/`.
     fn matches(&self, route: &str) -> bool {
-        let Some(prefix) = &self.prefix else {
-            return true;
-        };
-        let path = route.split_once('?').map_or(route, |(path, _)| path);
-        path.strip_prefix(prefix.as_ref())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        match &self.prefix {
+            Some(prefix) => is_under_prefix(prefix, route),
+            None => !self
+                .statics
+                .iter()
+                .any(|prefix| is_under_prefix(prefix, route)),
+        }
     }
 }
 
@@ -369,7 +427,39 @@ fn parse_upstream(text: &str) -> Result<Upstream, String> {
         slug: slug.into(),
         prefix: prefix.map(Into::into),
         address: parse_address(text, address)?,
+        statics: Vec::new(),
     })
+}
+
+fn parse_static(text: &str) -> Result<(&str, &str), String> {
+    let (slug, prefix) = match text.split_once(':') {
+        _ if text.starts_with('/') => ("", text),
+        Some((slug, prefix)) => (slug, prefix),
+        None => {
+            return Err(format!(
+                "--static '{text}' names no prefix, and the flag takes /prefix or slug:/prefix"
+            ));
+        }
+    };
+    if text.starts_with(':') {
+        return Err(format!("--static '{text}' names an empty app before ':'"));
+    }
+    if !slug.is_empty() && !is_valid_slug(slug.as_bytes()) {
+        return Err(format!(
+            "--static '{text}' names the app '{slug}', and a slug holds a-z, 0-9, '-' and '_' up to 64 bytes"
+        ));
+    }
+    if let Err(reason) = check_prefix(prefix) {
+        return Err(format!(
+            "--static '{text}' has the prefix '{prefix}', which {reason}"
+        ));
+    }
+    if !prefix[1..].split('/').all(is_safe_segment) {
+        return Err(format!(
+            "--static '{text}' has the prefix '{prefix}', which holds a segment that the static reader refuses (a leading '.', a trailing '.' or space, ':', '~' or a device name)"
+        ));
+    }
+    Ok((slug, prefix))
 }
 
 fn check_prefix(prefix: &str) -> Result<(), &'static str> {

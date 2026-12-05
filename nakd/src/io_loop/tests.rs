@@ -962,6 +962,7 @@ fn start_server_with_upstreams(
         keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
         limits: ServerLimits::default(),
         upstreams,
+        statics: Vec::new(),
     };
     let site = Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap();
     Server::start(&site, router).unwrap()
@@ -1069,6 +1070,7 @@ fn start_test_loop(name: &str, upstreams: Vec<String>) -> (TempDir, TempDir, IoL
         keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
         limits: ServerLimits::default(),
         upstreams,
+        statics: Vec::new(),
     };
     let site = Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap();
     let sizing = build_test_sizing(&site.limits);

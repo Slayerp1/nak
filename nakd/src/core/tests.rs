@@ -973,6 +973,7 @@ fn static_dir_serves_multi_chunk_empty_early_data_and_single_file_assets_while_i
         keys: KeyFiles::Publisher(bare_keys.write("publisher.key", &PUBLISHER_KEY)),
         limits: ServerLimits::default(),
         upstreams: Vec::new(),
+        statics: Vec::new(),
     };
     let mut bare = Harness::from_options(bare_dir, bare_keys, &bare_opts, vec![], Router::new());
     assert_eq!(
@@ -1003,6 +1004,7 @@ fn static_dir_serves_multi_chunk_empty_early_data_and_single_file_assets_while_i
         keys: KeyFiles::Publisher(key_file),
         limits: ServerLimits::default(),
         upstreams: Vec::new(),
+        statics: Vec::new(),
     };
     let mut single = Harness::from_options(
         single_parent,
@@ -1113,6 +1115,26 @@ impl Harness {
         upstreams: &[&str],
         io_workers: usize,
     ) -> Self {
+        Self::with_specs(limits, router, upstreams, &[], io_workers)
+    }
+
+    fn with_statics(upstreams: &[&str], statics: &[&str]) -> Self {
+        Self::with_specs(
+            ServerLimits::default(),
+            Router::new(),
+            upstreams,
+            statics,
+            TEST_IO_WORKERS,
+        )
+    }
+
+    fn with_specs(
+        limits: ServerLimits,
+        router: Router,
+        upstreams: &[&str],
+        statics: &[&str],
+        io_workers: usize,
+    ) -> Self {
         let dir = TempDir::create("core");
         let index = build_image(&PUBLISHER_KEY, None);
         dir.write("index.nak", &index);
@@ -1130,6 +1152,7 @@ impl Harness {
             keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
             limits,
             upstreams: upstreams.iter().map(|text| (*text).to_owned()).collect(),
+            statics: statics.iter().map(|text| (*text).to_owned()).collect(),
         };
         Self::from_sized_options(dir, keys, &options, index, router, io_workers)
     }
@@ -1780,5 +1803,6 @@ mod parity;
 mod prefetch;
 mod routes;
 mod starvation;
+mod statics;
 mod streams;
 mod upstreams;

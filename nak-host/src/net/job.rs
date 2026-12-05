@@ -26,7 +26,7 @@ use nak_transport::Transport;
 
 use super::connection::{Conn, StreamKey};
 use super::{CallRequest, CallResult, LoadError, MAX_UTF8_LEN, find_whole_len};
-use crate::pins::HostPin;
+use crate::pins::PinExpectation;
 
 /// Maximum combined announced body bytes for concurrent admitted pictures of one instance (a single larger picture is
 /// admitted alone).
@@ -113,7 +113,7 @@ pub(super) struct Job {
     /// True for a fully sent `ACTION` kept alive briefly after its instance dropped without reporting a completion.
     pub(super) is_orphaned    : bool,
     /// Expected publisher key (`guest.key` on calls) verified on the connection before sending.
-    pub(super) pin            : Option<HostPin>,
+    pub(super) pin            : Option<PinExpectation>,
     /// Transport used on the most recent send, setting `CQE_DEGRADED` when a call ran over TCP.
     pub(super) last_transport : Option<Transport>,
     /// Connection round-trip estimate from the latest send or response, in microseconds.

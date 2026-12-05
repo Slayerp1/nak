@@ -32,9 +32,7 @@ use crate::net::{
 };
 use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{CatalogPage, HostPage, build_pin_failure_page, build_status_page};
-use crate::pins::{
-    HostPin, KeyStatus, PinStore, PublisherKey, has_connection_identity, read_genesis_key,
-};
+use crate::pins::{HostPin, KeyStatus, PinExpectation, PinStore, PublisherKey, read_app_identity};
 use crate::renderer::{ImageKey, ImageSource, ImageTable};
 use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
 use crate::scale::resolve_scale_permille;
@@ -60,6 +58,7 @@ use nak_abi::nak_file::{MAX_IMAGE_SIZE, NAK_FILE_SUFFIX, NakHeader};
 use nak_abi::queue::{
     OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe,
 };
+use nak_abi::rotation::PublisherIdentity;
 use nak_abi::route::split_route;
 use nak_abi::wire::MAX_ROUTE_LEN;
 use nak_ui::{ScrollAlign, TextSpliceInput, Tone, Ui};
@@ -301,8 +300,13 @@ impl View {
         remote_load: Option<RemoteLoad>,
         key_status: KeyStatus,
     ) -> Self {
+        let identity = read_app_identity(&image).map_or_else(
+            || PublisherIdentity::unrotated(read_header(&image).pubkey),
+            |chain| chain.id,
+        );
         let key = PublisherKey {
-            genesis: read_genesis_key(&read_header(&image)),
+            genesis: identity.genesis,
+            rotations: identity.chain_len,
             status: key_status,
         };
         let route = match &address {
@@ -582,11 +586,6 @@ impl View {
         }
     }
 
-    /// The key the guest is signed with.
-    pub fn get_pubkey(&self) -> Option<[u8; 32]> {
-        self.get_guest().map(|guest| guest.read_header().pubkey)
-    }
-
     // @INVARIANT Input capture requires both the on-screen frame and the guest's latest frame to set
     // `FRAME_OUTPUT_WANTS_CAPTURE`, so a held frame that drops capture releases immediately without entering a capture
     // requested only by an unpresented held frame
@@ -667,6 +666,15 @@ impl View {
     pub fn set_key_status(&mut self, key_status: KeyStatus) {
         if let ViewSource::Guest(guest) = &mut self.source {
             guest.key.status = key_status;
+        }
+    }
+
+    /// Gives the calls of a guest of the publisher of `position` the position the store moved to or took.
+    pub fn move_call_position(&mut self, position: PublisherIdentity) {
+        if let ViewSource::Guest(guest) = &mut self.source
+            && let Some(net) = &mut guest.net
+        {
+            net.move_position(position);
         }
     }
 
@@ -2711,7 +2719,12 @@ impl View {
             })?;
         let created = create_instance(&fetched.body, Some(&fetched.publisher))?;
         let key_status = pins.record_load(&remote, &fetched.body)?;
-        let FetchedBody { body, load, .. } = fetched;
+        let FetchedBody {
+            body,
+            load,
+            publisher,
+            ..
+        } = fetched;
         let mut view = Self::new(
             GuestAddress::Remote(remote),
             body,
@@ -2724,15 +2737,17 @@ impl View {
         if let ViewSource::Guest(guest) = &mut view.source {
             guest.route = route;
             guest.rtt_us = guest.remote_load.as_ref().map_or(0, |load| load.rtt_us);
-            // @SECURITY Bind guest calls to the guest's verified genesis key so reconnects after a first visit cannot send
-            // calls to a server presenting a different publisher key
+            // @SECURITY Bind guest calls to the guest's verified genesis key and key position, so a reconnect cannot send
+            // calls to a server of another publisher, of a retired signing key or of a fork
+            let host = HostPin {
+                genesis: publisher.genesis,
+                pinned_at: 0,
+            };
+            let position = (publisher.chain_len > 0).then_some(publisher);
             let origin = link.zip(guest.remote()).map(|(link, remote)| CallOrigin {
                 net: link.net.clone(),
                 remote: remote.clone(),
-                pin: Some(HostPin {
-                    genesis: guest.key.genesis,
-                    pinned_at: 0,
-                }),
+                pin: PinExpectation::new(Some(host), position),
                 slug: guest.slug().to_owned(),
             });
             guest.net = Some(GuestNet::new(origin));
@@ -2765,8 +2780,9 @@ impl View {
     ) -> Result<Self, LoadError> {
         let FetchedCatalog { apps, publisher } = fetched;
         let key = PublisherKey {
-            genesis: publisher,
-            status: pins.record_host(&remote, publisher)?,
+            genesis: publisher.id.genesis,
+            rotations: publisher.id.chain_len,
+            status: pins.record_host(&remote, &publisher)?,
         };
         Ok(Self::from_source(ViewSource::Catalog(CatalogPage::new(
             remote, apps, key,
@@ -2797,7 +2813,8 @@ impl View {
             if is_same_app && remote.format_guest_route(&body.load.slug).is_some() {
                 // @SECURITY The answer that keeps the instance passes the check of its publisher and of the pins that a new
                 // instance passes, so a pin changed by another window or a raised floor refuses it the same way
-                let checked = if has_connection_identity(&read_header(&body.body), &body.publisher)
+                let checked = if read_app_identity(&body.body).map(|chain| chain.id)
+                    == Some(body.publisher)
                 {
                     pins.record_load(remote, &body.body)
                 } else {
@@ -3818,15 +3835,15 @@ pub(crate) enum ViewError {
     Request(RequestError),
 }
 
-/// `publisher` is the key of the delegation of a remote load, which signs every app its server serves.
+/// `publisher` is the publisher of the delegation of a remote load, which signs every app its server serves.
 pub(crate) fn create_instance(
     image: &[u8],
-    publisher: Option<&[u8; 32]>,
+    publisher: Option<&PublisherIdentity>,
 ) -> Result<CreatedInstance, LoadError> {
     let verify_started = Instant::now();
     let verified = verify_nak(image).map_err(LoadError::Verify)?;
     let verify_us = calculate_elapsed_us(verify_started);
-    if publisher.is_some_and(|publisher| !has_connection_identity(&read_header(image), publisher)) {
+    if publisher.is_some_and(|publisher| verified.identity() != *publisher) {
         return Err(LoadError::PublisherMismatch);
     }
     let instance =

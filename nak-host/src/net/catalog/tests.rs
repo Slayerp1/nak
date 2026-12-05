@@ -1,9 +1,10 @@
 use nak_abi::nak_file::SIGNED_HEADER_SIZE;
+use nak_abi::rotation::PublisherIdentity;
 use nak_pack::derive_pubkey;
 
 use super::*;
 use crate::net::test_support::build_catalog_body;
-use crate::sandbox::test_support::{TEST_KEY, build_listed_image};
+use crate::sandbox::test_support::{TEST_KEY, build_listed_image, build_rotated_key, rotate_image};
 
 const OTHER_KEY: [u8; 32] = [0x27; 32];
 
@@ -14,7 +15,11 @@ fn a_catalog_gives_a_row_per_app_in_slug_order_with_its_texts_and_size() {
     let doom = build_listed_image(&TEST_KEY, 2, "DOOM", "");
     let notes = build_listed_image(&TEST_KEY, 3, "Notes", "Plain notes");
     let body = build_catalog_body(&[("chat", &chat), ("doom", &doom), ("notes", &notes)]);
-    let apps = verify_catalog(&body, &derive_pubkey(&TEST_KEY)).unwrap();
+    let apps = verify_catalog(
+        &body,
+        &PublisherIdentity::unrotated(derive_pubkey(&TEST_KEY)),
+    )
+    .unwrap();
     let rows: Vec<_> = (apps.iter())
         .map(|app| {
             (
@@ -42,16 +47,25 @@ fn a_catalog_gives_a_row_per_app_in_slug_order_with_its_texts_and_size() {
     );
 }
 
-// Catches a catalog that lists an app another key signed, an app whose signature fails, or a root app
+// Catches a catalog that lists an app another key or another key chain signed, an app whose signature fails, or a root
+// app
 #[test]
 fn a_catalog_with_one_bad_entry_fails_the_whole_load() {
-    let publisher = derive_pubkey(&TEST_KEY);
+    let publisher = PublisherIdentity::unrotated(derive_pubkey(&TEST_KEY));
     let good = build_listed_image(&TEST_KEY, 1, "Chat", "");
     let foreign = build_listed_image(&OTHER_KEY, 2, "Other", "");
     let mut flipped = build_listed_image(&TEST_KEY, 3, "Flipped", "");
     flipped[SIGNED_HEADER_SIZE] ^= 1;
     let root = build_listed_image(&TEST_KEY, 4, "Root", "");
+    let rotated = rotate_image(
+        &build_listed_image(&TEST_KEY, 5, "Rotated", ""),
+        &build_rotated_key(1),
+    );
     let bodies = [
+        (
+            "a key chain the connection does not carry",
+            build_catalog_body(&[("chat", &good), ("rotated", &rotated)]),
+        ),
         (
             "another key",
             build_catalog_body(&[("chat", &good), ("other", &foreign)]),

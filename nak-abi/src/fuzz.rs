@@ -7,6 +7,7 @@ use crate::nak_file::{
     MAX_DESCRIPTION_SIZE, MAX_IMAGE_SIZE, MAX_TITLE_SIZE, NakHeader, SectionLayout,
     is_forbidden_metadata_char, parse_nak_envelope, parse_trailing_tlv, strip_sym_tag,
 };
+use crate::rotation::{MAX_KEY_CHAIN_SIZE, MIN_KEY_CHAIN_SIZE};
 use crate::route::{
     RouteError, RouteParts, decode_percent, split_query_params, split_route, write_percent_encoded,
 };
@@ -198,6 +199,9 @@ pub fn check_envelope(data: &[u8]) {
                 }
                 if let Some(description) = metadata.description {
                     assert!(description.len() <= MAX_DESCRIPTION_SIZE);
+                }
+                if let Some(chain) = metadata.key_chain {
+                    assert!((MIN_KEY_CHAIN_SIZE..=MAX_KEY_CHAIN_SIZE).contains(&chain.len()));
                 }
             }
             if let Some(bytes) = rest.get(..size_of::<NakHeader>()) {

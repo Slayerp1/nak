@@ -26,6 +26,7 @@ use nak_abi::nak_file::{
     EnvelopeError, NakEnvelope, OS_PAGE_SIZE, SectionLayout, parse_nak_envelope,
 };
 use nak_abi::queue::{MAX_SQES, Sqe};
+use nak_abi::rotation::{ChainError, PublisherIdentity};
 use nak_transport::{ManifestCheckError, verify_signed_manifest};
 
 mod interpreter;
@@ -76,17 +77,23 @@ pub enum NakVerifyError {
     Envelope(EnvelopeError),
     InvalidPubkey,
     BadSignature,
+    InvalidKeyChain(ChainError),
 }
 
 /// A `.nak` image whose envelope, header caps, TLV records and Ed25519 signature were verified.
-// @SECURITY The field is private, so `verify_nak` is the only constructor of this type.
+// @SECURITY The fields are private, so `verify_nak` is the only constructor of this type.
 pub struct VerifiedNak<'a> {
     envelope: NakEnvelope<'a>,
+    identity: PublisherIdentity,
 }
 
 impl VerifiedNak<'_> {
     pub fn get_title(&self) -> Option<&str> {
         self.envelope.title
+    }
+
+    pub fn identity(&self) -> PublisherIdentity {
+        self.identity
     }
 }
 
@@ -94,13 +101,18 @@ impl VerifiedNak<'_> {
 pub fn verify_nak(bytes: &[u8]) -> Result<VerifiedNak<'_>, NakVerifyError> {
     let envelope = parse_nak_envelope(bytes).map_err(NakVerifyError::Envelope)?;
     let payload_hash: [u8; 32] = Sha256::digest(envelope.payload).into();
-    verify_signed_manifest(&envelope.header, &payload_hash, envelope.trailing_tlv).map_err(
-        |error| match error {
-            ManifestCheckError::InvalidPublisherKey => NakVerifyError::InvalidPubkey,
-            ManifestCheckError::BadSignature => NakVerifyError::BadSignature,
-        },
-    )?;
-    Ok(VerifiedNak { envelope })
+    let identity = verify_signed_manifest(
+        &envelope.header,
+        &payload_hash,
+        envelope.trailing_tlv,
+        envelope.key_chain,
+    )
+    .map_err(|error| match error {
+        ManifestCheckError::InvalidPublisherKey => NakVerifyError::InvalidPubkey,
+        ManifestCheckError::BadSignature => NakVerifyError::BadSignature,
+        ManifestCheckError::InvalidKeyChain(error) => NakVerifyError::InvalidKeyChain(error),
+    })?;
+    Ok(VerifiedNak { envelope, identity })
 }
 
 pub fn request_interpreter() {

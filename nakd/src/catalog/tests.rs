@@ -3,6 +3,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use nak_abi::nak_file::NakHeader;
+use nak_abi::rotation::PublisherIdentity;
 use nak_abi::wire::parse_catalog;
 use nak_pack::derive_pubkey;
 
@@ -28,8 +29,12 @@ fn the_catalog_of_a_folder_lists_the_root_app_first_and_the_slugs_in_order() {
     #[cfg(unix)]
     dir.write("aux.nak", &images[1].1);
     let mut notices = Vec::new();
-    let catalog =
-        Catalog::load_folder(dir.path(), &derive_pubkey(&PUBLISHER_KEY), &mut notices).unwrap();
+    let catalog = Catalog::load_folder(
+        dir.path(),
+        &PublisherIdentity::unrotated(derive_pubkey(&PUBLISHER_KEY)),
+        &mut notices,
+    )
+    .unwrap();
 
     let view = parse_catalog(catalog.body()).unwrap();
     let entries: Vec<_> = view.entries().collect();
@@ -75,7 +80,7 @@ fn a_path_opens_the_app_of_its_first_segment_then_the_root_app() {
         dir.write("hello.nak", &build_image(&PUBLISHER_KEY, Some("hello")));
     }
     with_root.write("index.nak", &build_image(&PUBLISHER_KEY, None));
-    let publisher = derive_pubkey(&PUBLISHER_KEY);
+    let publisher = PublisherIdentity::unrotated(derive_pubkey(&PUBLISHER_KEY));
     let load =
         |dir: &TempDir| Catalog::load_folder(dir.path(), &publisher, &mut Vec::new()).unwrap();
     let (rooted, bare) = (load(&with_root), load(&without_root));
@@ -111,8 +116,12 @@ fn a_symbol_table_of_another_build_stays_out_of_the_catalog() {
         &build_symbols(&build_image(&PUBLISHER_KEY, Some("Other"))),
     );
     let mut notices = Vec::new();
-    let catalog =
-        Catalog::load_folder(dir.path(), &derive_pubkey(&PUBLISHER_KEY), &mut notices).unwrap();
+    let catalog = Catalog::load_folder(
+        dir.path(),
+        &PublisherIdentity::unrotated(derive_pubkey(&PUBLISHER_KEY)),
+        &mut notices,
+    )
+    .unwrap();
     assert_eq!(
         catalog.find_app(b"").unwrap().symbols.as_deref(),
         Some(&build_symbols(&image)[..])
@@ -143,10 +152,13 @@ fn two_apps_of_one_app_id_stop_the_load_of_their_folder_and_the_error_names_both
         let dir = TempDir::create("same-app-id");
         dir.write("first.nak", &app);
         dir.write("second.nak", second);
-        let error =
-            Catalog::load_folder(dir.path(), &derive_pubkey(&PUBLISHER_KEY), &mut Vec::new())
-                .err()
-                .unwrap();
+        let error = Catalog::load_folder(
+            dir.path(),
+            &PublisherIdentity::unrotated(derive_pubkey(&PUBLISHER_KEY)),
+            &mut Vec::new(),
+        )
+        .err()
+        .unwrap();
         assert_eq!(error, expected);
     }
 }

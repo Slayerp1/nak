@@ -478,8 +478,37 @@ pub fn build_pin_failure_page(
                     ],
                 );
                 write_line(ui, &format!(
-                    "Someone else may be impersonating {host}. Trust this key only if the publisher confirmed the change through another channel"
+                    "A publisher that changes its key proves it with the old one, and {host} did not. Trust this key only if the publisher confirmed the change through another channel"
                 ));
+            }
+            LoadError::KeyPositionConflict {
+                saved_signing_key,
+                shown,
+                is_downgrade: true,
+            } => {
+                write_line(ui, &format!("{host} answered with a retired signing key from this publisher"));
+                write_signing_key(ui, "Saved signing key", saved_signing_key);
+                write_signing_key(ui, "Older key from the server", &shown.active);
+                write_line(ui, "This publisher moved to a newer signing key, and nak blocks older keys so a server cannot go back to one");
+                write_buttons(ui, &[(PIN_LEAVE, "Leave"), (PIN_RELOAD, "Reload")]);
+            }
+            LoadError::KeyPositionConflict {
+                saved_signing_key,
+                shown,
+                is_downgrade: false,
+            } => {
+                write_line(ui, &format!("{host} answered with a conflicting signing key for this publisher"));
+                write_signing_key(ui, "Saved signing key", saved_signing_key);
+                write_signing_key(ui, "New signing key from the server", &shown.active);
+                write_buttons(
+                    ui,
+                    &[
+                        (PIN_LEAVE, "Leave"),
+                        (PIN_RELOAD, "Reload"),
+                        (PIN_TRUST_NEW_KEY, "Trust this key"),
+                    ],
+                );
+                write_line(ui, "Two different signing keys were issued for this publisher. Trust this key only if the publisher confirmed the change through another channel");
             }
             LoadError::PinMismatch {
                 saved,
@@ -620,19 +649,13 @@ pub fn write_key_dots(ui: &mut Ui<&mut LayoutSolver>, key: &[u8; 32]) {
 /// A key on a line under its dots and its label, in 8 groups of 8 hex digits, so a narrow pane wraps the line between
 /// two groups.
 pub fn write_key(ui: &mut Ui<&mut LayoutSolver>, label: &str, key: &[u8; 32]) {
-    let hex = encode_pubkey_hex(key);
-    let groups: Vec<&str> = hex
-        .chunks(KEY_GROUP_DIGITS)
-        .map(|group| std::str::from_utf8(group).expect("ASCII hex digits"))
-        .collect();
-    let line = groups.join(" ");
     ui.container(Style::new().gap(KEY_LINE_GAP), |ui| {
         let head = Style::new().row().center_cross().gap(CONTROL_GAP);
         ui.container(head, |ui| {
             write_key_dots(ui, key);
             ui.text(Style::new().wrap(), label);
         });
-        ui.text(Style::new().mono().wrap(), line.as_str());
+        ui.text(Style::new().mono().wrap(), format_key_groups(key).as_str());
     });
 }
 
@@ -667,6 +690,23 @@ impl<'a> From<&'a str> for SettingLabel<'a> {
             dot_colors: None,
         }
     }
+}
+
+/// The dots name a publisher by its genesis key, so a signing key of the same publisher is written without them.
+fn write_signing_key(ui: &mut Ui<&mut LayoutSolver>, label: &str, key: &[u8; 32]) {
+    ui.container(Style::new().gap(KEY_LINE_GAP), |ui| {
+        ui.text(Style::new().wrap(), label);
+        ui.text(Style::new().mono().wrap(), format_key_groups(key).as_str());
+    });
+}
+
+fn format_key_groups(key: &[u8; 32]) -> String {
+    let hex = encode_pubkey_hex(key);
+    let groups: Vec<&str> = hex
+        .chunks(KEY_GROUP_DIGITS)
+        .map(|group| std::str::from_utf8(group).expect("ASCII hex digits"))
+        .collect();
+    groups.join(" ")
 }
 
 fn write_saved_key(ui: &mut Ui<&mut LayoutSolver>, saved: &HostPin, now_secs: u64) {

@@ -24,8 +24,7 @@ use nak_transport::{
     TlsMuxError, Transport, UdpPort, read_peer_delegation, rearm_writable,
 };
 
-use super::{KeySource, LoadError};
-use crate::pins::HostPin;
+use super::{LoadError, PublisherChain};
 
 pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_RTTS: u32 = 8;
@@ -37,7 +36,7 @@ const CRYPTO_ERROR_CODES: RangeInclusive<u64> = 0x100..=0x1FF;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum AttemptError {
     KeyMismatch,
-    PinMismatch { saved: HostPin, shown: [u8; 32] },
+    PinRefused(LoadError),
     Tls(String),
     Connect(String),
     Refused(String),
@@ -47,11 +46,7 @@ impl AttemptError {
     pub(super) fn into_load_error(self) -> LoadError {
         match self {
             Self::KeyMismatch => LoadError::KeyMismatch,
-            Self::PinMismatch { saved, shown } => LoadError::PinMismatch {
-                saved,
-                shown,
-                source: KeySource::Server,
-            },
+            Self::PinRefused(error) => error,
             Self::Tls(alert) => LoadError::Tls(alert),
             Self::Connect(reason) | Self::Refused(reason) => LoadError::Connect(reason),
         }
@@ -92,7 +87,7 @@ pub(super) enum Signal {
 pub(super) struct Conn {
     pub(super) link         : Link,
     pub(super) started      : Instant,
-    pub(super) publisher    : Option<[u8; 32]>,
+    pub(super) publisher    : Option<PublisherChain>,
     pub(super) not_after    : Option<u64>,
     pub(super) connected_at : Option<Instant>,
     /// The first turn that found the delegation of the connection expired, from which it drains its sent jobs.
@@ -908,7 +903,7 @@ fn read_quic_stream(
 fn read_quic_delegation(
     connection: &Connection,
     now_secs: u64,
-) -> Result<([u8; 32], u64), AttemptError> {
+) -> Result<(PublisherChain, u64), AttemptError> {
     let certs = connection
         .crypto_session()
         .peer_identity()
@@ -920,7 +915,7 @@ fn read_quic_delegation(
 fn read_tcp_delegation(
     tls: &rustls::Connection,
     now_secs: u64,
-) -> Result<([u8; 32], u64), AttemptError> {
+) -> Result<(PublisherChain, u64), AttemptError> {
     let certs = tls
         .peer_certificates()
         .ok_or_else(|| AttemptError::Tls("BadCertificate".to_owned()))?;
@@ -930,12 +925,15 @@ fn read_tcp_delegation(
 fn read_delegation_keys(
     certs: &[CertificateDer<'_>],
     now_secs: u64,
-) -> Result<([u8; 32], u64), AttemptError> {
+) -> Result<(PublisherChain, u64), AttemptError> {
     let delegation = read_peer_delegation(certs, now_secs).map_err(|error| match error {
         PeerDelegationError::NotValidAt(_) => AttemptError::Tls("CertificateExpired".to_owned()),
         _ => AttemptError::Tls("BadCertificate".to_owned()),
     })?;
-    Ok((delegation.publisher_pubkey, delegation.not_after))
+    Ok((
+        PublisherChain::from_chain(delegation.publisher_pubkey, delegation.key_chain),
+        delegation.not_after,
+    ))
 }
 
 /// One end of a TCP connection in memory, which reads what the other end wrote and reads its end once that end drops.

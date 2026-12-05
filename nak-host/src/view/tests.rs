@@ -27,7 +27,7 @@ use crate::net::test_support::{
 };
 use crate::net::{
     CatalogApp, Fetched, FetchedBody, FetchedCatalog, KeySource, LoadPayload, LoadResult,
-    LoadTimings, RemoteLoad, Transports, WakeProxy,
+    LoadTimings, PublisherChain, RemoteLoad, Transports, WakeProxy,
 };
 use crate::pages::{HostPage, PinFailureAction, find_pin_failure_action, pick_key_colors};
 use crate::pins::tests::{KEY_A, PINNED_SECS, build_memory_pins, open_store, record};
@@ -39,8 +39,9 @@ use crate::sandbox::test_support::{
     build_ext_frame_image, build_false_viewport_frame_image, build_holding_frame_image,
     build_overlapping_frame_image, build_panic_image, build_picture_frame_image,
     build_ranged_frame_image, build_request, build_requesting_frame_image,
-    build_rescaling_frame_image, build_static_frame_image, build_timed_redraw_image,
-    build_waking_frame_image, counted_loop_image, counted_output_loop_image, resign, set_heap_size,
+    build_rescaling_frame_image, build_rotated_key, build_static_frame_image,
+    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
+    counted_output_loop_image, resign, resign_with, rotate_image, set_heap_size,
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use crate::scroll::{ScrollOffset, Scrollbar, TOP_FRAGMENT_ID, VERTICAL, calculate_glide_start};
@@ -60,6 +61,7 @@ use nak_abi::queue::{
     MAX_WAITING_CQES, OP_ACTION, OP_CANCEL, OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ,
 };
 use nak_abi::wire::{TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN};
+use nak_pack::PublisherKeyFile;
 use nak_ui::{Style, Variant, item_id, item_index, option_id};
 use winit::event::Ime;
 
@@ -162,8 +164,23 @@ pub(crate) struct SentSplice {
 }
 
 pub(crate) fn build_fetched_body(publisher: [u8; 32], slug: &str) -> FetchedBody {
+    let publisher = PublisherIdentity::unrotated(publisher);
+    build_fetched_image(counted_loop_image(1), publisher, slug)
+}
+
+/// The answer of a server of the rotated `key` with an app it signed.
+pub(crate) fn build_rotated_app(key: &PublisherKeyFile) -> Fetched {
+    let image = rotate_image(&counted_loop_image(1), key);
+    Fetched::App(build_fetched_image(image, key.identity, "app"))
+}
+
+pub(crate) fn build_fetched_image(
+    body: Vec<u8>,
+    publisher: PublisherIdentity,
+    slug: &str,
+) -> FetchedBody {
     FetchedBody {
-        body: counted_loop_image(1),
+        body,
         publisher,
         sent_early: false,
         load: RemoteLoad {
@@ -207,7 +224,10 @@ pub(crate) fn open_catalog_view(address: &str, apps: Vec<CatalogApp>, pins: &mut
     let remote = RemoteAddress::parse(address).unwrap();
     let mut view = View::open_remote(remote, &build_idle_client(), pins);
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
-    let catalog = FetchedCatalog { apps, publisher };
+    let catalog = FetchedCatalog {
+        apps,
+        publisher: PublisherChain::from_chain(publisher, None),
+    };
     assert!(view.finish_load(Ok(Fetched::Catalog(catalog)), pins));
     view.build_page(
         &SettingsState::default(),
@@ -2624,7 +2644,10 @@ fn a_load_proven_by_a_link_key_pins_its_host_and_the_next_load_without_it_reads_
     pins.wait_for_writes();
     let mut store = open_store(&dir);
     let saved = store.check_load(&parse_public_remote()).unwrap();
-    assert_eq!(saved.map(|pin| pin.genesis), Some(publisher));
+    assert_eq!(
+        saved.and_then(|pin| pin.host).map(|pin| pin.genesis),
+        Some(publisher)
+    );
     let mut plain = View::open_remote(parse_public_remote(), &build_idle_client(), &mut store);
     plain.finish_load(Ok(build_fetched_app(publisher, "app")), &mut store);
     let guest = plain.get_guest().expect("the plain address loads");
@@ -2745,6 +2768,38 @@ fn a_damaged_store_fails_a_nak_address_before_its_command_leaves_and_a_local_fil
     fs::write(&path, counted_loop_image(1)).unwrap();
     let local = View::open_file(&path, ROOT_ROUTE).unwrap();
     assert_eq!(local.get_guest().unwrap().key.status, KeyStatus::File);
+}
+
+// Catches an app that runs under a connection of another key chain, though both are signed by one signing key
+#[test]
+fn an_app_with_another_key_chain_than_its_connection_fails_with_publisher_mismatch() {
+    let key = build_rotated_key(1);
+    let rotated = rotate_image(&counted_loop_image(1), &key);
+    let mut without_chain = counted_loop_image(1);
+    let pubkey_at = std::mem::offset_of!(NakHeader, pubkey);
+    without_chain[pubkey_at..pubkey_at + 32].copy_from_slice(&key.identity.active);
+    resign_with(&mut without_chain, &key.seed);
+    let leaf_without_chain = PublisherIdentity::unrotated(key.identity.active);
+    let rows = [
+        (
+            "a chain behind a leaf without one",
+            &rotated,
+            leaf_without_chain,
+            true,
+        ),
+        (
+            "a leaf with a chain over an app without one",
+            &without_chain,
+            key.identity,
+            true,
+        ),
+        ("the same chain", &rotated, key.identity, false),
+    ];
+    for (name, image, publisher, is_refused) in rows {
+        let refusal = create_instance(image, Some(&publisher)).err();
+        let expected = is_refused.then_some(LoadError::PublisherMismatch);
+        assert_eq!(refusal, expected, "{name}");
+    }
 }
 
 // Catches a link that reaches Trust this key because another window saved a pin of its host while it loaded
@@ -4971,7 +5026,7 @@ fn a_catalog_replaces_a_guest_and_a_refused_one_keeps_a_banner_over_a_page() {
     assert!(!view.start_load(request(&root), &net, &mut pins));
     let catalog = FetchedCatalog {
         apps: build_catalog_apps(3),
-        publisher,
+        publisher: PublisherChain::from_chain(publisher, None),
     };
     assert!(view.finish_load(Ok(Fetched::Catalog(catalog)), &mut pins));
     assert!(view.get_guest().is_none());

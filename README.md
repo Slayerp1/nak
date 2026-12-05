@@ -60,6 +60,8 @@ cargo run --release -p nak-pack -- keygen dev.key
 
 You only need to generate `dev.key` once (keep it secret and out of version control). Its public key is your publisher identity across all apps you sign. Clients verify publisher-signed delegation certificates for domain-bound servers and app signatures on load and reload, and URLs can pin it directly with `?nak-key=<pubkey>` (64 lowercase hex digits). For public hosts, the client also saves the publisher key on first visit and refuses later loads if the key changes or an app version goes backward, while leaving `localhost` and private addresses unpinned for local development.
 
+To move to a new signing key, `nak-pack rotate --key dev.key --out dev2.key` writes a new key that `dev.key` signs over. Apps and servers signed with `dev2.key` carry that chain, so clients keep the public key of `dev.key` as your identity and accept the new key. A server that falls back to an older key of the chain is refused.
+
 ### 3. Build, pack, and open an example app
 
 Example apps live in [`guests/`](./guests). To build `showcase` (a gallery of every built-in widget), pack it into a signed `.nak` file, and open it:
@@ -108,7 +110,7 @@ cargo doc --no-deps -p nak-sdk -p nak-ui -p nak-abi -p nakd --open
 | [`nak-host`](./nak-host) | The native `nak` desktop client (sandbox, JIT/interpreter, layout engine, text rasterizer, Vulkan renderer, and shell UI). |
 | [`nakd`](./nakd) | `nak/1` server daemon and Rust library (`Router`) serving signed `.nak` apps, static assets, and `--upstream` gateways over QUIC and TLS 1.3 over TCP. |
 | [`nak-transport`](./nak-transport) | `#![forbid(unsafe_code)]` `nak/1` QUIC, TLS 1.3 delegation verifier, TCP credit mux, and connect racer. |
-| [`nak-pack`](./nak-pack) | CLI tool that generates signing keys, signs server delegations, and packages compiled apps into signed `.nak` files. |
+| [`nak-pack`](./nak-pack) | CLI tool that generates and rotates signing keys, signs server delegations, and packages compiled apps into signed `.nak` files. |
 | [`nak-sdk`](./nak-sdk) | Rust SDK for building `.nak` apps (entrypoint macro, app state, memory helpers, origin requests, and route navigation). |
 | [`nak-ui`](./nak-ui) | Immediate-mode UI builder and widgets shared by apps and the client shell. |
 | [`nak-abi`](./nak-abi) | Shared binary format, `nak/1` wire contract, and delegation types between host, daemon, and apps. |

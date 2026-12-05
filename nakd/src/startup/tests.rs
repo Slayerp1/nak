@@ -9,7 +9,8 @@ use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex};
 use super::*;
 use crate::limits::{SharedLimits, SocketAcquire};
 use crate::test_support::{
-    NOW, OTHER_KEY, PUBLISHER_KEY, SERVER_KEY, TempDir, build_image, build_test_sizing,
+    NOW, OTHER_KEY, PUBLISHER_KEY, SERVER_KEY, TempDir, build_image, build_rotated_image,
+    build_rotated_key, build_test_sizing,
 };
 
 const NOT_AFTER: u64 = NOW + 30 * SECS_PER_DAY;
@@ -318,6 +319,125 @@ fn the_images_of_a_folder_and_of_a_single_file_pass_their_signature_and_publishe
         .err()
         .unwrap();
     assert!(error.contains("other.nak"), "{error}");
+}
+
+#[test]
+fn a_rotated_key_file_signs_a_leaf_with_its_chain_and_a_file_cut_inside_its_chain_is_refused() {
+    let rotated = build_rotated_key();
+    let fixture = RotatedFixture::new("rotated-key");
+    let genesis = format_pubkey_hex(&derive_pubkey(&PUBLISHER_KEY));
+    let site = fixture
+        .prepare(&["127.0.0.1"], KeyFiles::Publisher(fixture.rotated_key()))
+        .unwrap();
+    let delegation = parse_delegation_cert(&site.cert_der).unwrap();
+    assert_eq!(delegation.key_chain, rotated.key_chain());
+    assert_eq!(delegation.publisher_pubkey, rotated.identity.active);
+    let links = site.format_links(9000);
+    assert!(
+        links.len() == 2 && links.iter().all(|link| link.ends_with(&genesis)),
+        "{links:?}"
+    );
+
+    let sans = [DelegationSan::Dns("nak.example")];
+    let build_rotated_cert = |server: [u8; 32]| {
+        build_delegation_with_chain(
+            &rotated.seed,
+            7,
+            NOW - 60,
+            NOT_AFTER,
+            server,
+            &sans,
+            rotated.key_chain(),
+        )
+        .unwrap()
+    };
+    let delegation = |name: &str, cert: &[u8], server_key: PathBuf| KeyFiles::Delegation {
+        cert: fixture.keys.write(name, cert),
+        server_key,
+    };
+    let server = fixture.keys.write("server.key", &SERVER_KEY);
+    let cert = build_rotated_cert(derive_pubkey(&SERVER_KEY));
+    assert!(
+        fixture
+            .prepare(&["0.0.0.0"], delegation("cert.der", &cert, server))
+            .is_ok()
+    );
+
+    let cut = fixture.keys.write(
+        "cut.key",
+        &fixture.rotated_bytes[..fixture.rotated_bytes.len() - 1],
+    );
+    let genesis_as_server = build_rotated_cert(derive_pubkey(&PUBLISHER_KEY));
+    let rows = [
+        (
+            "a key file cut inside its chain",
+            KeyFiles::Publisher(cut),
+            "invalid key",
+        ),
+        (
+            "a rotated key file as --server-key",
+            delegation("rotated-server.der", &cert, fixture.rotated_key()),
+            "expected 32 bytes, got",
+        ),
+        (
+            "the genesis key of the chain as the server key",
+            delegation(
+                "genesis-server.der",
+                &genesis_as_server,
+                fixture.keys.write("genesis.key", &PUBLISHER_KEY),
+            ),
+            "the publisher key as the server key",
+        ),
+    ];
+    for (name, keys, fragment) in rows {
+        let error = fixture
+            .prepare(&["127.0.0.1"], keys)
+            .err()
+            .unwrap_or_else(|| panic!("{name} starts"));
+        assert!(error.contains(fragment), "{name}: {error}");
+    }
+}
+
+#[test]
+fn a_folder_with_another_key_chain_than_the_delegation_stops_the_startup_with_the_name_of_the_file()
+{
+    let fixture = RotatedFixture::new("mixed-chains");
+    let genesis = fixture.keys.write("publisher.key", &PUBLISHER_KEY);
+    let error = fixture
+        .prepare(&["127.0.0.1"], KeyFiles::Publisher(genesis.clone()))
+        .err()
+        .unwrap();
+    assert!(
+        error.contains("hello.nak") && error.contains("different keys of one publisher"),
+        "an app with a chain behind a leaf without one: {error}"
+    );
+
+    let unrotated = TempDir::create("mixed-chains-unrotated");
+    unrotated.write("index.nak", &build_image(&PUBLISHER_KEY, None));
+    let error = prepare_target(
+        unrotated.path().to_owned(),
+        &["127.0.0.1"],
+        KeyFiles::Publisher(fixture.rotated_key()),
+        NOW,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        error.contains("index.nak"),
+        "an app without a chain behind a leaf with one: {error}"
+    );
+
+    fixture
+        .site
+        .write("old.nak", &build_image(&PUBLISHER_KEY, Some("old")));
+    let error = fixture
+        .prepare(&["127.0.0.1"], KeyFiles::Publisher(fixture.rotated_key()))
+        .err()
+        .unwrap();
+    assert!(
+        error.contains("old.nak"),
+        "a folder that mixes the old and the new signing key: {error}"
+    );
 }
 
 #[test]
@@ -646,6 +766,37 @@ impl Fixture {
 
     fn prepare(&self, binds: &[&str], keys: KeyFiles, now: u64) -> Result<Site, String> {
         prepare_target(self.site.path().to_owned(), binds, keys, now)
+    }
+}
+
+struct RotatedFixture {
+    site: TempDir,
+    keys: TempDir,
+    rotated_bytes: Vec<u8>,
+}
+
+impl RotatedFixture {
+    fn new(label: &str) -> Self {
+        let rotated = build_rotated_key();
+        let site = TempDir::create(&format!("{label}-site"));
+        site.write("index.nak", &build_rotated_image(&rotated, None));
+        site.write("hello.nak", &build_rotated_image(&rotated, Some("hello")));
+        let keys = TempDir::create(&format!("{label}-keys"));
+        let rotated_bytes = [rotated.seed.as_slice(), &rotated.chain].concat();
+        keys.write("rotated.key", &rotated_bytes);
+        Self {
+            site,
+            keys,
+            rotated_bytes,
+        }
+    }
+
+    fn rotated_key(&self) -> PathBuf {
+        self.keys.path().join("rotated.key")
+    }
+
+    fn prepare(&self, binds: &[&str], keys: KeyFiles) -> Result<Site, String> {
+        prepare_target(self.site.path().to_owned(), binds, keys, NOW)
     }
 }
 

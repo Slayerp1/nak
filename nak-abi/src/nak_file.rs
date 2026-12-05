@@ -7,6 +7,7 @@ use core::ops::RangeInclusive;
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::rotation::{ChainError, validate_chain_shape};
 use crate::{ABI_VERSION, CPU_CACHE_LINE_SIZE, MIN_ABI_VERSION, encode_hex_nibble};
 
 /// Magic bytes: 0x15 (ASCII 'NAK': Negative Acknowledge) followed by "NAK".
@@ -38,6 +39,9 @@ pub const TLV_CRITICAL_BIT: u16 = 0x8000;
 pub const TLV_TAG_TITLE: u16 = 0x0001;
 /// The tag of the TLV record that holds the description of the app in UTF-8.
 pub const TLV_TAG_DESCRIPTION: u16 = 0x0002;
+/// The tag of the TLV record that holds the key chain from the genesis key of the publisher to `NakHeader::pubkey`.
+// @SECURITY The tag is critical, since a reader that skips the chain takes the signing key for the identity
+pub const TLV_TAG_KEY_CHAIN: u16 = 0x8003;
 /// The bits of `NakHeader::permissions` the Host knows, and a header with any other bit fails to load.
 pub const KNOWN_PERMISSIONS_MASK: u32 = 0;
 
@@ -300,6 +304,8 @@ pub enum EnvelopeError {
     InvalidTitle(MetadataTextError),
     /// `TLV_TAG_DESCRIPTION` payload failed metadata string validation.
     InvalidDescription(MetadataTextError),
+    /// `TLV_TAG_KEY_CHAIN` payload failed the shape of a key chain.
+    InvalidKeyChain(ChainError),
 }
 
 /// The parts of a `.nak` image that `parse_nak_envelope` checked, borrowed from the image.
@@ -324,6 +330,8 @@ pub struct NakEnvelope<'a> {
     pub title        : Option<&'a str>,
     /// Optional validated app description from `TLV_TAG_DESCRIPTION`.
     pub description  : Option<&'a str>,
+    /// Optional key chain from `TLV_TAG_KEY_CHAIN`, whose shape was checked and whose signatures were not.
+    pub key_chain    : Option<&'a [u8]>,
 }
 
 /// Validated optional app metadata extracted from trailing TLV records by `parse_trailing_tlv`.
@@ -333,6 +341,8 @@ pub struct TlvMetadata<'a> {
     pub title: Option<&'a str>,
     /// App description from `TLV_TAG_DESCRIPTION`, if present.
     pub description: Option<&'a str>,
+    /// Key chain from `TLV_TAG_KEY_CHAIN`, if present, with its shape checked and its signatures unverified.
+    pub key_chain: Option<&'a [u8]>,
 }
 
 /// Byte offsets of every guest section inside the 4 GB Arena, derived only from `NakHeader` sizes.
@@ -557,6 +567,7 @@ pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError
         trailing_tlv,
         title: metadata.title,
         description: metadata.description,
+        key_chain: metadata.key_chain,
     })
 }
 
@@ -568,6 +579,7 @@ pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, Envelo
     let mut metadata = TlvMetadata {
         title: None,
         description: None,
+        key_chain: None,
     };
     let mut previous_tag = 0;
     let mut records = trailing_tlv;
@@ -596,6 +608,10 @@ pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, Envelo
             TLV_TAG_DESCRIPTION => {
                 let text = validate_metadata_str(value, MAX_DESCRIPTION_SIZE);
                 metadata.description = Some(text.map_err(EnvelopeError::InvalidDescription)?);
+            }
+            TLV_TAG_KEY_CHAIN => {
+                validate_chain_shape(value).map_err(EnvelopeError::InvalidKeyChain)?;
+                metadata.key_chain = Some(value);
             }
             _ if (tag & TLV_CRITICAL_BIT) != 0 => {
                 return Err(EnvelopeError::UnsupportedCriticalTag(tag));

@@ -15,7 +15,7 @@ use socket2::SockRef;
 
 use nak_abi::delegation::DelegationSan;
 use nak_abi::nak_file::NakHeader;
-use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex};
+use nak_pack::{PublisherKeyFile, build_delegation, derive_pubkey, format_pubkey_hex};
 use nak_transport::{Clock, IDLE_TIMEOUT, SystemClock};
 use nakd::{KeyFiles, ServeOptions, Server, ServerLimits, Site};
 
@@ -25,7 +25,7 @@ use super::{
     CallRequest, LoadPayload, LoadResult, NetClient, RemoteAddress, Transports, WakeProxy, Worker,
 };
 use crate::data_dir::tests::TempDir;
-use crate::pins::HostPin;
+use crate::pins::{HostPin, PinExpectation};
 
 pub(crate) const LOAD_WAIT: Duration = Duration::from_secs(20);
 pub(crate) const SECS_PER_DAY: u64 = 86_400;
@@ -47,7 +47,7 @@ pub(crate) struct SentCommands {
 
 impl SentCommands {
     /// The pin of the next command, which loads an image or a table of symbols as `is_symbols` asks.
-    pub(crate) fn take_pin(&self, is_symbols: bool) -> Option<HostPin> {
+    pub(crate) fn take_pin(&self, is_symbols: bool) -> Option<PinExpectation> {
         let Ok(Command::Load { pin, kind, .. }) = self.commands.try_recv() else {
             panic!("the client sent a load");
         };
@@ -73,8 +73,14 @@ impl SentCommands {
         for command in self.commands.try_iter() {
             match command {
                 Command::Call {
-                    ticket, request, ..
-                } => sent.calls.push((ticket, *request)),
+                    ticket,
+                    request,
+                    pin,
+                    ..
+                } => {
+                    sent.calls.push((ticket, *request));
+                    sent.call_pins.push(pin);
+                }
                 Command::Cancel { ticket } => sent.cancels.push(ticket),
                 Command::ReadStream { ticket, max_len } => {
                     sent.reads.push(SentRead { ticket, max_len });
@@ -95,11 +101,12 @@ impl SentCommands {
 #[rustfmt::skip]
 #[derive(Default)]
 pub(crate) struct SentRequests {
-    pub(crate) calls    : Vec<(u64, CallRequest)>,
-    pub(crate) pictures : Vec<(u64, CallRequest)>,
-    pub(crate) cancels  : Vec<u64>,
-    pub(crate) reads    : Vec<SentRead>,
-    pub(crate) drops    : Vec<u64>,
+    pub(crate) calls     : Vec<(u64, CallRequest)>,
+    pub(crate) call_pins : Vec<Option<PinExpectation>>,
+    pub(crate) pictures  : Vec<(u64, CallRequest)>,
+    pub(crate) cancels   : Vec<u64>,
+    pub(crate) reads     : Vec<SentRead>,
+    pub(crate) drops     : Vec<u64>,
 }
 
 /// A read a client asked of the stream of `ticket`.
@@ -136,6 +143,20 @@ impl LocalServer {
         let now_secs = SystemClock.unix_secs().unwrap();
         let files = KeyFiles::Publisher(key_path);
         Self::launch(target, key, keys, files, now_secs, limits, router)
+    }
+
+    /// A server of `nakd --key` with a rotated key file, whose links name the genesis key.
+    pub(crate) fn start_rotated(target: &Path, key: &PublisherKeyFile) -> Self {
+        let keys = Self::create_key_dir();
+        let key_path = keys.path.join("publisher.key");
+        fs::write(&key_path, [&key.seed[..], &key.chain].concat()).expect("write the key file");
+        let now_secs = SystemClock.unix_secs().unwrap();
+        let files = KeyFiles::Publisher(key_path);
+        let limits = ServerLimits::default();
+        let router = nakd::Router::new();
+        let mut server = Self::launch(target, &key.seed, keys, files, now_secs, limits, router);
+        server.publisher = key.identity.genesis;
+        server
     }
 
     pub(crate) fn start_expired(target: &Path, key: &[u8; 32]) -> Self {
@@ -302,7 +323,14 @@ pub(crate) fn build_catalog_body(apps: &[(&str, &[u8])]) -> Vec<u8> {
     body
 }
 
-pub(crate) fn build_pin(genesis: [u8; 32]) -> HostPin {
+pub(crate) fn build_pin(genesis: [u8; 32]) -> PinExpectation {
+    PinExpectation {
+        host: Some(build_host_pin(genesis)),
+        position: None,
+    }
+}
+
+pub(crate) fn build_host_pin(genesis: [u8; 32]) -> HostPin {
     HostPin {
         genesis,
         pinned_at: 0,

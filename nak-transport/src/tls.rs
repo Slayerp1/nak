@@ -25,6 +25,7 @@ use rustls_pki_types::{
 use nak_abi::delegation::{
     DelegationError, DelegationSan, ParsedDelegation, parse_delegation_cert,
 };
+use nak_abi::rotation::ChainError;
 use nak_abi::wire::ALPN_NAK_1;
 
 use crate::{DelegationCheckError, verify_delegation};
@@ -229,22 +230,27 @@ impl ServerCertVerifier for DelegationCertVerifier {
         if !intermediates.is_empty() {
             return Err(Error::InvalidCertificate(CertificateError::BadEncoding));
         }
-        let delegation = verify_delegation(end_entity, now.as_secs()).map_err(|error| {
+        let verified = verify_delegation(end_entity, now.as_secs()).map_err(|error| {
             Error::InvalidCertificate(match error {
-                DelegationCheckError::Malformed(_) | DelegationCheckError::InvalidPublisherKey => {
+                DelegationCheckError::Malformed(_)
+                | DelegationCheckError::InvalidPublisherKey
+                | DelegationCheckError::InvalidKeyChain(ChainError::InvalidKey) => {
                     CertificateError::BadEncoding
                 }
-                DelegationCheckError::BadSignature => CertificateError::BadSignature,
+                DelegationCheckError::BadSignature | DelegationCheckError::InvalidKeyChain(_) => {
+                    CertificateError::BadSignature
+                }
                 DelegationCheckError::NotYetValid { .. } => CertificateError::NotValidYet,
                 DelegationCheckError::Expired { .. } => CertificateError::Expired,
             })
         })?;
-        if !is_named_by(&delegation, server_name) {
+        if !is_named_by(&verified.delegation, server_name) {
             return Err(Error::InvalidCertificate(CertificateError::NotValidForName));
         }
+        // @SECURITY `?nak-key=` names the genesis key, so a link keeps proving a publisher across its rotations
         if self
             .expected_publisher_key
-            .is_some_and(|key| key != delegation.publisher_pubkey)
+            .is_some_and(|key| key != verified.identity.genesis)
         {
             return Err(Error::InvalidCertificate(CertificateError::UnknownIssuer));
         }

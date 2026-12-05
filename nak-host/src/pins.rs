@@ -1,4 +1,5 @@
-//! The publisher key of each remote host and the version floor of each app, kept in `known_origins.bin` of the data folder.
+//! The publisher key of each remote host, the version floor of each app and the key position of each rotated publisher,
+//! kept in `known_origins.bin` of the data folder.
 //! The file is read by length, magic, reader version, checksum and records in turn, and only a missing file reads as empty.
 #![forbid(unsafe_code)]
 
@@ -19,10 +20,12 @@ use sha2::{Digest, Sha256};
 
 use crate::data_dir::{format_file_error, rename_under_lock, update_atomically};
 use crate::net::{
-    KeySource, LoadError, RemoteAddress, WakeProxy, format_host_with_port, is_public_server_name,
+    KeySource, LoadError, PublisherChain, RemoteAddress, WakeProxy, format_host_with_port,
+    is_public_server_name,
 };
 use nak_abi::delegation::validate_dns_name;
-use nak_abi::nak_file::NakHeader;
+use nak_abi::nak_file::{NakHeader, parse_nak_envelope};
+use nak_abi::rotation::PublisherIdentity;
 use nak_ui::Tone;
 
 pub(crate) const PINS_FILE_NAME: &str = "known_origins.bin";
@@ -37,8 +40,10 @@ const RECORD_HEAD_LEN: usize = 4;
 const MAX_FILE_LEN: usize = 16 * 1024 * 1024;
 const KIND_HOST_PIN: u16 = 1;
 const KIND_APP_FLOOR: u16 = 2;
+const KIND_KEY_POSITION: u16 = 3;
 const HOST_PIN_FIELDS_LEN: usize = 32 + 2 + 8 + 1;
 const APP_FLOOR_FIELDS_LEN: usize = 32 + 16 + 4;
+const KEY_POSITION_FIELDS_LEN: usize = 32 + 32 + 2;
 const SECS_PER_DAY: u64 = 86_400;
 const WRITER_THREAD_NAME: &str = "nak-pins";
 const VERIFIED_STATUS: &str = "Verified";
@@ -48,6 +53,45 @@ const PINNED_STATUS: &str = "Pinned";
 pub struct HostPin {
     pub genesis: [u8; 32],
     pub pinned_at: u64,
+}
+
+/// What the network thread checks on a connection before a request of a load leaves, `None` in place of this value
+/// when the store holds neither.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PinExpectation {
+    pub host: Option<HostPin>,
+    pub position: Option<PublisherIdentity>,
+}
+
+impl PinExpectation {
+    pub fn new(host: Option<HostPin>, position: Option<PublisherIdentity>) -> Option<Self> {
+        (host.is_some() || position.is_some()).then_some(Self { host, position })
+    }
+
+    /// A resumed connection shows the leaf of its ticket without the keys between, so it passes only at the saved
+    /// position itself.
+    pub fn accepts_resumed(&self, last: &PublisherIdentity) -> bool {
+        self.host.is_none_or(|host| host.genesis == last.genesis)
+            && self.position.is_none_or(|position| position == *last)
+    }
+
+    pub fn find_conflict(&self, shown: &PublisherChain, source: KeySource) -> Option<LoadError> {
+        if let Some(saved) = self.host
+            && saved.genesis != shown.id.genesis
+        {
+            return Some(LoadError::PinMismatch {
+                saved,
+                shown: shown.id.genesis,
+                source,
+            });
+        }
+        let saved = self.position?;
+        (!holds_position(saved, shown)).then_some(LoadError::KeyPositionConflict {
+            saved_signing_key: saved.active,
+            shown: shown.id,
+            is_downgrade: shown.id.chain_len < saved.chain_len,
+        })
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -68,6 +112,7 @@ impl KeyStatus {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct PublisherKey {
     pub genesis: [u8; 32],
+    pub rotations: u16,
     pub status: KeyStatus,
 }
 
@@ -120,6 +165,7 @@ pub struct PinStore {
     seen           : Seen,
     in_flight      : Option<Vec<PinChange>>,
     pending        : Vec<PinChange>,
+    moved          : Vec<PublisherIdentity>,
     write_error    : Option<String>,
     writer         : Option<Writer>,
     read_unix_secs : fn() -> u64,
@@ -135,6 +181,7 @@ impl PinStore {
             seen: Seen::Unread,
             in_flight: None,
             pending: Vec::new(),
+            moved: Vec::new(),
             write_error: None,
             writer: None,
             read_unix_secs: read_system_secs,
@@ -145,7 +192,10 @@ impl PinStore {
         self.dir.as_deref()
     }
 
-    pub fn check_load(&mut self, remote: &RemoteAddress) -> Result<Option<HostPin>, LoadError> {
+    pub fn check_load(
+        &mut self,
+        remote: &RemoteAddress,
+    ) -> Result<Option<PinExpectation>, LoadError> {
         if !remote.has_public_host() {
             return Ok(None);
         }
@@ -161,26 +211,31 @@ impl PinStore {
                 source: KeySource::Link,
             });
         }
-        Ok(pin)
+        let genesis = pin.map(|pin| pin.genesis).or(remote.key().copied());
+        let position = genesis.and_then(|genesis| self.find_position(&genesis));
+        Ok(PinExpectation::new(pin, position))
     }
 
+    /// `image` passed `verify_nak`.
     pub fn record_load(
         &mut self,
         remote: &RemoteAddress,
         image: &[u8],
     ) -> Result<KeyStatus, LoadError> {
-        let header: NakHeader = bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()]);
-        self.record_pins(remote, read_genesis_key(&header), Some(&header))
+        let envelope = parse_nak_envelope(image)
+            .map_err(|error| LoadError::Protocol(format!("the app does not parse: {error:?}")))?;
+        let chain = PublisherChain::from_chain(envelope.header.pubkey, envelope.key_chain);
+        self.record_pins(remote, &chain, Some(&envelope.header))
     }
 
-    /// Pins the host of `remote` to `genesis`, the key of its connection, as `record_load` does for a page without an app,
-    /// and leaves every floor as it is.
+    /// Pins the host of `remote` to `identity`, the publisher of its connection, as `record_load` does for a page without
+    /// an app, and leaves every floor as it is.
     pub fn record_host(
         &mut self,
         remote: &RemoteAddress,
-        genesis: [u8; 32],
+        identity: &PublisherChain,
     ) -> Result<KeyStatus, LoadError> {
-        self.record_pins(remote, genesis, None)
+        self.record_pins(remote, identity, None)
     }
 
     /// The status of the key of a guest at `remote` that `record_load` already checked, read without a change to the
@@ -199,20 +254,54 @@ impl PinStore {
         }
     }
 
-    /// Replaces the pin of the host of `remote` with `shown`. The floors of the old key stay with that key.
-    pub fn trust_key(&mut self, remote: &RemoteAddress, shown: [u8; 32]) {
+    /// Takes the key that `refused` showed for the host of `remote`, a server of another key or a fork of the saved
+    /// position. The floors of the old key stay with that key.
+    // @SECURITY The page acts on the store it was built from, so a page left open while this window or another one moved
+    // the pin or the position does not change the store, and its reload shows the page of the store as it is
+    pub fn trust_key(&mut self, remote: &RemoteAddress, refused: &LoadError) {
         self.refresh();
         if self.error.is_some() {
             return;
         }
+        let shown = match *refused {
+            LoadError::PinMismatch {
+                saved,
+                shown,
+                source: KeySource::Server,
+            } if self.find_host_pin(remote).map(|pin| pin.genesis) == Some(saved.genesis) => {
+                PublisherIdentity::unrotated(shown)
+            }
+            LoadError::KeyPositionConflict {
+                saved_signing_key,
+                shown,
+                is_downgrade: false,
+            } if self
+                .find_position(&shown.genesis)
+                .map(|position| position.active)
+                == Some(saved_signing_key) =>
+            {
+                shown
+            }
+            _ => return,
+        };
         let pin = HostPin {
-            genesis: shown,
+            genesis: shown.genesis,
             pinned_at: (self.read_unix_secs)(),
         };
-        self.make_changes(vec![PinChange::ReplaceHostPin {
+        let mut changes = vec![PinChange::ReplaceHostPin {
             key: HostKey::from_remote(remote),
             pin,
-        }]);
+        }];
+        // @INVARIANT A key position holds at least one link, or the file that holds it reads as damaged
+        if shown.chain_len > 0 {
+            changes.push(PinChange::ReplacePosition(shown));
+        }
+        self.make_changes(changes);
+    }
+
+    /// The key positions that a load or a trusted key moved since the last call, for the calls of the open guests.
+    pub fn take_moved_positions(&mut self) -> Vec<PublisherIdentity> {
+        mem::take(&mut self.moved)
     }
 
     /// Renames a damaged file under its lock, so the next load starts an empty store. A file that parses by then stays.
@@ -340,11 +429,15 @@ impl PinStore {
         self.pins.hosts.get(&key).map(|saved| saved.value)
     }
 
+    fn find_position(&self, genesis: &[u8; 32]) -> Option<PublisherIdentity> {
+        self.pins.positions.get(genesis).map(|saved| saved.value)
+    }
+
     // A rollback is found before any change, so it does not pin the host
     fn record_pins(
         &mut self,
         remote: &RemoteAddress,
-        genesis: [u8; 32],
+        identity: &PublisherChain,
         app: Option<&NakHeader>,
     ) -> Result<KeyStatus, LoadError> {
         let has_link_key = remote.key().is_some();
@@ -357,20 +450,20 @@ impl PinStore {
         }
         self.refresh();
         self.check_ready()?;
+        let genesis = identity.id.genesis;
         let saved = self.find_host_pin(remote);
-        if let Some(saved) = saved
-            && saved.genesis != genesis
+        // @SECURITY The key position is checked on every host of the publisher, so a retired key fails on a host
+        // this computer did not know yet
+        let position = self.find_position(&genesis);
+        let source = if has_link_key {
+            KeySource::Link
+        } else {
+            KeySource::Server
+        };
+        if let Some(error) = PinExpectation::new(saved, position)
+            .and_then(|expected| expected.find_conflict(identity, source))
         {
-            let source = if has_link_key {
-                KeySource::Link
-            } else {
-                KeySource::Server
-            };
-            return Err(LoadError::PinMismatch {
-                saved,
-                shown: genesis,
-                source,
-            });
+            return Err(error);
         }
         let pin = HostPin {
             genesis,
@@ -380,6 +473,9 @@ impl PinStore {
             key: HostKey::from_remote(remote),
             pin,
         }];
+        if identity.id.chain_len > position.map_or(0, |position| position.chain_len) {
+            changes.push(PinChange::MovePosition(identity.clone()));
+        }
         if let Some(header) = app {
             let key = AppKey {
                 genesis,
@@ -408,7 +504,17 @@ impl PinStore {
 
     fn make_changes(&mut self, changes: Vec<PinChange>) {
         for change in changes {
-            if self.pins.apply(&change) && self.dir.is_some() {
+            if !self.pins.apply(&change) {
+                continue;
+            }
+            match &change {
+                PinChange::MovePosition(chain) => self.moved.push(chain.id),
+                PinChange::ReplacePosition(position) => self.moved.push(*position),
+                PinChange::PinHost { .. }
+                | PinChange::ReplaceHostPin { .. }
+                | PinChange::RaiseFloor { .. } => {}
+            }
+            if self.dir.is_some() {
                 self.pending.push(change);
             }
         }
@@ -494,14 +600,13 @@ pub fn format_pinned_date(pinned_at: u64, now_secs: u64) -> Option<String> {
     Some(format!("{year:04}-{month:02}-{day:02}"))
 }
 
-/// The key that the identity of a publisher starts from. It is the key of the header until a publisher rotates its key.
-pub(crate) fn read_genesis_key(header: &NakHeader) -> [u8; 32] {
-    header.pubkey
-}
-
-/// Whether the app of `header` has the identity of `connection`, the publisher key the connection to its server proved.
-pub(crate) fn has_connection_identity(header: &NakHeader, connection: &[u8; 32]) -> bool {
-    read_genesis_key(header) == *connection
+/// The publisher of an image with the keys of its chain, `None` for an image that does not parse.
+pub(crate) fn read_app_identity(image: &[u8]) -> Option<PublisherChain> {
+    let envelope = parse_nak_envelope(image).ok()?;
+    Some(PublisherChain::from_chain(
+        envelope.header.pubkey,
+        envelope.key_chain,
+    ))
 }
 
 #[rustfmt::skip]
@@ -509,6 +614,7 @@ pub(crate) fn has_connection_identity(header: &NakHeader, connection: &[u8; 32])
 struct Pins {
     hosts          : BTreeMap<HostKey, Saved<HostPin>>,
     floors         : BTreeMap<AppKey, Saved<u32>>,
+    positions      : BTreeMap<[u8; 32], Saved<PublisherIdentity>>,
     unknown        : Vec<u8>,
     writer_version : u16,
     reserved       : [u8; 4],
@@ -519,6 +625,7 @@ impl Pins {
         Self {
             hosts: BTreeMap::new(),
             floors: BTreeMap::new(),
+            positions: BTreeMap::new(),
             unknown: Vec::new(),
             writer_version: WRITER_VERSION,
             reserved: [0; 4],
@@ -579,6 +686,7 @@ impl Pins {
                 0 => return damaged("a record has kind 0"),
                 KIND_HOST_PIN => pins.parse_host_pin(payload)?,
                 KIND_APP_FLOOR => pins.parse_app_floor(payload)?,
+                KIND_KEY_POSITION => pins.parse_key_position(payload)?,
                 _ => pins.unknown.extend_from_slice(&bytes[at..payload_at + len]),
             }
             at = payload_at + len;
@@ -646,6 +754,33 @@ impl Pins {
         Ok(())
     }
 
+    // A count of links above the limit of this build parses, so a later nak that allows more keeps this store readable
+    fn parse_key_position(&mut self, payload: &[u8]) -> Result<(), PinStoreError> {
+        let damaged = |reason: &str| Err(PinStoreError::Damaged(reason.to_owned()));
+        if payload.len() < KEY_POSITION_FIELDS_LEN {
+            return damaged("a key position is shorter than its fields");
+        }
+        let position = PublisherIdentity {
+            genesis: payload[..32].try_into().expect("32 bytes"),
+            active: payload[32..64].try_into().expect("32 bytes"),
+            chain_len: read_u16(payload, 64),
+        };
+        if position.chain_len == 0 {
+            return damaged("a key position holds a chain without a link");
+        }
+        if position.active == position.genesis {
+            return damaged("a key position names its genesis key as its signing key");
+        }
+        let saved = Saved {
+            value: position,
+            extra: payload[KEY_POSITION_FIELDS_LEN..].to_vec(),
+        };
+        if self.positions.insert(position.genesis, saved).is_some() {
+            return damaged("two key positions name one genesis key");
+        }
+        Ok(())
+    }
+
     fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&MAGIC);
@@ -669,6 +804,11 @@ impl Pins {
             let version = saved.value.to_le_bytes();
             let payload = [&key.genesis[..], &key.app_id, &version, &saved.extra].concat();
             write_record(&mut bytes, KIND_APP_FLOOR, &payload);
+        }
+        for (genesis, saved) in &self.positions {
+            let chain_len = saved.value.chain_len.to_le_bytes();
+            let payload = [&genesis[..], &saved.value.active, &chain_len, &saved.extra].concat();
+            write_record(&mut bytes, KIND_KEY_POSITION, &payload);
         }
         bytes.extend_from_slice(&self.unknown);
         let checksum: [u8; 32] = Sha256::digest(&bytes).into();
@@ -713,6 +853,35 @@ impl Pins {
                 }
                 Entry::Occupied(_) => false,
             },
+            PinChange::MovePosition(chain) => match self.positions.entry(chain.id.genesis) {
+                Entry::Vacant(entry) => {
+                    entry.insert(Saved {
+                        value: chain.id,
+                        extra: Vec::new(),
+                    });
+                    true
+                }
+                // @SECURITY A position moves only forward along its own chain, so a window that checked a fork against
+                // an older position cannot write it over the position another window moved meanwhile
+                Entry::Occupied(mut entry)
+                    if entry.get().value.chain_len < chain.id.chain_len
+                        && holds_position(entry.get().value, chain) =>
+                {
+                    entry.get_mut().value = chain.id;
+                    true
+                }
+                Entry::Occupied(_) => false,
+            },
+            PinChange::ReplacePosition(position) => {
+                self.positions.insert(
+                    position.genesis,
+                    Saved {
+                        value: *position,
+                        extra: Vec::new(),
+                    },
+                );
+                true
+            }
         }
     }
 }
@@ -746,9 +915,22 @@ struct Saved<T> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PinChange {
-    PinHost { key: HostKey, pin: HostPin },
-    ReplaceHostPin { key: HostKey, pin: HostPin },
-    RaiseFloor { key: AppKey, version: u32 },
+    PinHost {
+        key: HostKey,
+        pin: HostPin,
+    },
+    ReplaceHostPin {
+        key: HostKey,
+        pin: HostPin,
+    },
+    RaiseFloor {
+        key: AppKey,
+        version: u32,
+    },
+    /// Moves the key position of a publisher forward along the chain that holds it.
+    MovePosition(PublisherChain),
+    /// Takes the key position of a fork that the person trusts, longer or shorter.
+    ReplacePosition(PublisherIdentity),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -885,6 +1067,12 @@ fn is_canonical_host(host: &str) -> bool {
             !host.bytes().any(|byte| byte.is_ascii_uppercase()) && validate_dns_name(host).is_ok()
         }
     }
+}
+
+/// Whether `shown` holds the saved key position at its place, so it is that chain or a later handover of it.
+fn holds_position(saved: PublisherIdentity, shown: &PublisherChain) -> bool {
+    shown.id.genesis == saved.genesis
+        && shown.key_at(usize::from(saved.chain_len)) == Some(saved.active)
 }
 
 fn write_record(bytes: &mut Vec<u8>, kind: u16, payload: &[u8]) {

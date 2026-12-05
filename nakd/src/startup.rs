@@ -12,9 +12,13 @@ use std::sync::Arc;
 use nak_abi::delegation::{
     DelegationSan, MAX_DELEGATION_CERT_LEN, MAX_DELEGATION_SANS, NO_EXPIRATION_SECS,
 };
+use nak_abi::rotation::{PublisherIdentity, has_chain_key};
 use nak_abi::wire::{DEFAULT_DEV_PORT, DEFAULT_PORT};
-use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex, generate_key};
-use nak_transport::{DelegationCheckError, verify_delegation};
+use nak_pack::{
+    PublisherKeyFile, build_delegation_with_chain, derive_pubkey, format_pubkey_hex, generate_key,
+    parse_publisher_key_file,
+};
+use nak_transport::{DelegationCheckError, VerifiedDelegation, verify_delegation};
 
 use crate::catalog::{Catalog, read_single_file_stem};
 use crate::static_files::StaticDir;
@@ -156,7 +160,7 @@ pub struct Site {
     pub(crate) upstreams    : Arc<Upstreams>,
     is_dev    : bool,
     link_host : String,
-    publisher : [u8; KEY_SIZE],
+    publisher : PublisherIdentity,
     notices   : Vec<String>,
 }
 
@@ -212,7 +216,7 @@ impl Site {
                          --delegation <cert.der> with --server-key <server.key> so the publisher key stays offline"
                     ));
                 }
-                let publisher_seed = read_key(key_path)?;
+                let publisher_key = read_publisher_key(key_path)?;
                 if is_inside(key_path, &files_dir) {
                     notices.push(format!(
                         "warning: --key {} is inside the served folder (excluded from the served files, move it outside to be safe)",
@@ -223,13 +227,14 @@ impl Site {
                 let sans = build_dev_sans(&options.binds)?;
                 let serial =
                     u64::from_le_bytes(generate_key()[..8].try_into().expect("8 bytes")) | 1;
-                let cert = build_delegation(
-                    &publisher_seed,
+                let cert = build_delegation_with_chain(
+                    &publisher_key.seed,
                     serial,
                     0,
                     NO_EXPIRATION_SECS,
                     derive_pubkey(&server_seed),
                     &sans,
+                    publisher_key.key_chain(),
                 )
                 .map_err(|error| format!("failed to sign dev delegation: {error:?}"))?;
                 (cert, server_seed)
@@ -246,9 +251,16 @@ impl Site {
                 (cert_der, server_seed)
             }
         };
-        let delegation = verify_delegation(&cert_der, now_secs)
+        let VerifiedDelegation {
+            delegation,
+            identity: publisher,
+        } = verify_delegation(&cert_der, now_secs)
             .map_err(|error| describe_delegation_error(error, &options.keys))?;
-        if delegation.server_pubkey == delegation.publisher_pubkey {
+        let is_publisher_key = match delegation.key_chain {
+            Some(chain) => has_chain_key(chain, &delegation.server_pubkey),
+            None => delegation.server_pubkey == delegation.publisher_pubkey,
+        };
+        if is_publisher_key {
             return Err(
                 "delegation uses the publisher key as the server key (generate a separate server key so the publisher key stays offline)"
                     .to_owned(),
@@ -273,7 +285,6 @@ impl Site {
                 None => format_host(first_bind),
             }
         };
-        let publisher = delegation.publisher_pubkey;
         let not_after = delegation.not_after;
         let catalog = if metadata.is_dir() {
             Catalog::load_folder(target, &publisher, &mut notices)?
@@ -323,7 +334,7 @@ impl Site {
 
     /// Formats a `nak://` link with `?nak-key=<64-hex>` for every preloaded app on `port`.
     pub fn format_links(&self, port: u16) -> Vec<String> {
-        let key = format_pubkey_hex(&self.publisher);
+        let key = format_pubkey_hex(&self.publisher.genesis);
         self.catalog
             .apps()
             .iter()
@@ -612,6 +623,9 @@ fn describe_delegation_error(error: DelegationCheckError, keys: &KeyFiles) -> St
             "{name} expired at {}, renew it with '{DELEGATE_COMMAND}'",
             format_utc(not_after)
         ),
+        DelegationCheckError::InvalidKeyChain(error) => {
+            format!("{name} has an invalid key chain ({error:?})")
+        }
     }
 }
 
@@ -625,6 +639,13 @@ fn read_key(path: &Path) -> Result<[u8; KEY_SIZE], String> {
             bytes.len()
         )
     })
+}
+
+fn read_publisher_key(path: &Path) -> Result<PublisherKeyFile, String> {
+    let bytes =
+        fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    parse_publisher_key_file(&bytes)
+        .map_err(|reason| format!("invalid key {}: {reason}", path.display()))
 }
 
 fn read_delegation(path: &Path) -> Result<Vec<u8>, String> {

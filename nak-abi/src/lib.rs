@@ -11,6 +11,7 @@
 //! - [`route`] splits the route of an app into path, query and fragment, cuts its slug, and checks its text.
 //! - [`wire`] defines the `nak/1` wire headers, status codes, catalog and metadata parsers, and TCP mux frame kinds.
 //! - [`delegation`] encodes and parses canonical DER X.509v3 delegations binding a server TLS key to a publisher key.
+//! - [`rotation`] defines the key chain of a publisher, its signed handovers from the genesis key, and `PublisherIdentity`.
 //! - [`key`] holds USB HID keyboard scancodes, modifier masks, and logical key flags.
 //! - [`icon`] holds built-in Private Use Area icon characters and `COUNT`.
 //! - [`id`] holds the ids of elements, which the Host also reads out of a `#name` fragment.
@@ -28,6 +29,7 @@ pub mod id;
 pub mod key;
 pub mod nak_file;
 pub mod queue;
+pub mod rotation;
 pub mod route;
 pub mod wire;
 

@@ -24,9 +24,10 @@ use nak_abi::frame::{
 };
 use nak_abi::nak_file::{
     MIN_FRAME_ARENA_SIZE, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
-    SectionLayout, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE,
+    SectionLayout, TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_TITLE,
 };
 use nak_abi::queue::{OP_CANCEL, OP_NAVIGATE_ROUTE, Sqe};
+use nak_pack::{PublisherKeyFile, parse_publisher_key_file, rotate_key};
 
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
 pub(crate) const DATA_PICTURE: u32 = 1;
@@ -180,6 +181,28 @@ pub(crate) fn build_listed_image(
         image.extend_from_slice(value.as_bytes());
     }
     resign_with(&mut image, key);
+    image
+}
+
+pub(crate) fn build_rotated_key(rotations: u8) -> PublisherKeyFile {
+    let mut key = parse_publisher_key_file(&TEST_KEY).unwrap();
+    for rotation in 0..rotations {
+        key = parse_publisher_key_file(&rotate_key(&key, &[0x40 + rotation; 32]).unwrap()).unwrap();
+    }
+    key
+}
+
+/// Signs `image` again with the key of `key` and its key chain as the last TLV record, when it has one.
+pub(crate) fn rotate_image(image: &[u8], key: &PublisherKeyFile) -> Vec<u8> {
+    let mut header: NakHeader = bytemuck::pod_read_unaligned(&image[..HEADER_BYTES]);
+    header.pubkey = key.identity.active;
+    let mut image = [bytemuck::bytes_of(&header), &image[HEADER_BYTES..]].concat();
+    if let Some(chain) = key.key_chain() {
+        image.extend_from_slice(&TLV_TAG_KEY_CHAIN.to_le_bytes());
+        image.extend_from_slice(&(chain.len() as u32).to_le_bytes());
+        image.extend_from_slice(chain);
+    }
+    resign_with(&mut image, &key.seed);
     image
 }
 

@@ -6,7 +6,10 @@ use rustls::time_provider::TimeProvider;
 use rustls_pki_types::UnixTime;
 
 use nak_abi::delegation::DelegationSan;
-use nak_pack::{build_delegation, derive_pubkey};
+use nak_pack::{
+    PublisherKeyFile, build_delegation, build_delegation_with_chain, derive_pubkey,
+    parse_publisher_key_file, rotate_key,
+};
 
 pub const PUBLISHER_KEY: [u8; 32] = [0x11; 32];
 pub const SERVER_KEY: [u8; 32] = [0x22; 32];
@@ -68,4 +71,26 @@ pub fn build_leaf() -> Vec<u8> {
         &SANS,
     )
     .expect("the test delegation builds")
+}
+
+pub fn build_rotated_key(rotations: u8) -> PublisherKeyFile {
+    let mut key = parse_publisher_key_file(&PUBLISHER_KEY).expect("a seed of 32 bytes reads");
+    for rotation in 0..rotations {
+        let file = rotate_key(&key, &[0x40 + rotation; 32]).expect("the test key rotates");
+        key = parse_publisher_key_file(&file).expect("a rotated key file reads back");
+    }
+    key
+}
+
+pub fn build_rotated_leaf(key: &PublisherKeyFile) -> Vec<u8> {
+    build_delegation_with_chain(
+        &key.seed,
+        0x1515,
+        NOT_BEFORE,
+        NOT_AFTER,
+        derive_pubkey(&SERVER_KEY),
+        &SANS,
+        key.key_chain(),
+    )
+    .expect("the rotated test delegation builds")
 }

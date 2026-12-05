@@ -41,11 +41,12 @@ use super::job::{
     Job, JobKind, JobProgress, LOAD_TIMEOUT, PICTURE_BYTES_BUDGET, Reply, SEND_TIERS, Sent,
 };
 use super::{
-    CallRequest, CallResult, Fetched, FetchedBody, LoadError, LoadPayload, LoadResult, LoadTimings,
-    RemoteLoad, Transports, WakeProxy, build_failure, notify,
+    CallRequest, CallResult, Fetched, FetchedBody, KeySource, LoadError, LoadPayload, LoadResult,
+    LoadTimings, PublisherChain, RemoteLoad, Transports, WakeProxy, build_failure, notify,
 };
 use crate::os::socket::connect_tcp_socket;
-use crate::pins::HostPin;
+use crate::pins::PinExpectation;
+use nak_abi::rotation::PublisherIdentity;
 
 const WAKER: Token = Token(0);
 const UDP_TOKENS: [Token; 2] = [Token(1), Token(2)];
@@ -87,13 +88,13 @@ pub(super) enum Command {
     Load {
         ticket: u64,
         remote: RemoteAddress,
-        pin: Option<HostPin>,
+        pin: Option<PinExpectation>,
         kind: JobKind,
     },
     Call {
         ticket: u64,
         remote: RemoteAddress,
-        pin: Option<HostPin>,
+        pin: Option<PinExpectation>,
         request: Box<CallRequest>,
     },
     Cancel {
@@ -286,7 +287,7 @@ impl NetLoop {
         &mut self,
         ticket: u64,
         remote: &RemoteAddress,
-        pin: Option<HostPin>,
+        pin: Option<PinExpectation>,
         kind: JobKind,
         now: Instant,
     ) {
@@ -299,7 +300,7 @@ impl NetLoop {
         job.pin = pin;
         let is_call = job.is_guest_request();
         let origin_pin = if is_call { None } else { pin };
-        let is_other = origin_pin.is_some_and(|pin| self.has_other_identity(&key, &pin.genesis));
+        let is_other = origin_pin.is_some_and(|pin| self.has_other_identity(&key, &pin));
         if is_other {
             self.configs.forget(&key);
         }
@@ -340,20 +341,21 @@ impl NetLoop {
         }
     }
 
-    fn has_other_identity(&mut self, key: &OriginKey, genesis: &[u8; 32]) -> bool {
-        let is_other = |identity: [u8; 32]| identity != *genesis;
+    /// The config of a later handover than the saved position counts as another identity, since the leaf of its
+    /// ticket lacks the keys between, so a fresh handshake checks them.
+    fn has_other_identity(&mut self, key: &OriginKey, pin: &PinExpectation) -> bool {
         let has_cached = self
             .configs
             .entries
             .get(key)
             .and_then(|entry| entry.last_identity)
-            .is_some_and(is_other);
+            .is_some_and(|last| !pin.accepts_resumed(&last));
         has_cached
             || self.origins.get_mut(key).is_some_and(|origin| {
-                origin
-                    .phase
-                    .conns_mut()
-                    .any(|conn| conn.publisher.is_some_and(is_other))
+                origin.phase.conns_mut().any(|conn| {
+                    (conn.publisher.as_ref())
+                        .is_some_and(|shown| pin.find_conflict(shown, KeySource::Server).is_some())
+                })
             })
     }
 
@@ -852,16 +854,15 @@ impl NetLoop {
             for signal in conn.take_signals(now, now_secs) {
                 match signal {
                     Signal::Connected { not_after } => {
-                        let shown = conn
-                            .publisher
+                        let shown = (conn.publisher.as_ref())
                             .expect("a connection reads its key before it signals");
-                        if let Some(saved) = origin.pin
-                            && saved.genesis != shown
+                        if let Some(error) = (origin.pin.as_ref())
+                            .and_then(|pin| pin.find_conflict(shown, KeySource::Server))
                         {
-                            failure = Some(AttemptError::PinMismatch { saved, shown });
+                            failure = Some(AttemptError::PinRefused(error));
                             break;
                         }
-                        self.configs.record_identity(key, shown, transport);
+                        self.configs.record_identity(key, shown.id, transport);
                         if transport == Transport::Quic {
                             self.configs.record_not_after(key, not_after);
                         }
@@ -881,7 +882,7 @@ impl NetLoop {
                     ),
                 }
             }
-            if let Some(error @ AttemptError::PinMismatch { .. }) = failure {
+            if let Some(error @ AttemptError::PinRefused(_)) = failure {
                 return self.refuse_pin_mismatch(key, race, transport, error, conn, now);
             }
             if let Some(error) = failure {
@@ -1069,7 +1070,9 @@ impl NetLoop {
         for signal in side.take_signals(now, now_secs) {
             match signal {
                 Signal::Connected { not_after } => {
-                    let Some(shown) = side.publisher.filter(|_| side.publisher == main.publisher)
+                    let Some(shown) = (side.publisher.as_ref())
+                        .filter(|_| side.publisher == main.publisher)
+                        .map(|shown| shown.id)
                     else {
                         self.configs.forget(key);
                         self.retire_conn(key, side, now);
@@ -1423,7 +1426,7 @@ fn decide_after_lost(
     if let Some(error) = errors
         .iter()
         .flatten()
-        .find(|error| matches!(error, AttemptError::PinMismatch { .. }))
+        .find(|error| matches!(error, AttemptError::PinRefused(_)))
     {
         return LostStep::Fail(error.clone().into_load_error());
     }
@@ -1460,6 +1463,16 @@ fn find_tcp(origins: &mut HashMap<OriginKey, Origin>, token: Token) -> Option<&m
         .flat_map(|origin| origin.phase.conns_mut())
         .filter_map(Conn::tcp_mut)
         .find(|conn| conn.token == token)
+}
+
+/// A connection reads its key before it delivers an answer, and the zero key of the fallback matches no app.
+fn read_shown_identity(conn: &Conn) -> PublisherIdentity {
+    (conn.publisher.as_ref()).map_or(PublisherIdentity::unrotated([0; 32]), |chain| chain.id)
+}
+
+/// The chain of `read_shown_identity`, for the check of each entry of a catalog.
+fn copy_shown_chain(conn: &Conn) -> PublisherChain {
+    (conn.publisher.clone()).unwrap_or_else(|| PublisherChain::from_chain([0; 32], None))
 }
 
 fn calculate_us(from: Instant, to: Instant) -> f64 {
@@ -1625,7 +1638,7 @@ struct Origin {
     jobs: Vec<Job>,
     phase: Phase,
     /// Expected publisher key from the latest load on this origin, checked against every handshake.
-    pin: Option<HostPin>,
+    pin: Option<PinExpectation>,
     /// Per-origin `Busy` retry budget in half-tokens. Each `Busy` spends one token, each answer refunds half a token
     /// (plus the token from the last `Busy` when a retried job succeeds), and retries require a balance above
     /// `BUSY_RETRY_FLOOR_HALVES`.
@@ -1636,13 +1649,13 @@ impl Origin {
     /// Opens streams for ready unsent jobs on `conn`, loads and symbol tables first, then the calls of the guests up to
     /// `MAX_GUEST_CONN_JOBS`, then their streams up to `MAX_STREAM_JOBS`, then the pictures while the connection carries
     /// fewer than `MAX_PICTURE_CONN_JOBS` jobs, and starts a liveness probe when it reuses a QUIC connection that did not
-    /// carry a job. Pinned jobs enter `0-RTT` only when `early` matches `pin.genesis`, and calls require `conn.publisher` to
-    /// match `pin.genesis`. Jobs in `Busy` backoff, `1-RTT`-only jobs during `0-RTT`, `quic_only` jobs on TCP, and a
+    /// carry a job. Pinned jobs enter `0-RTT` only when `pin` accepts `early` as resumed, and calls require `pin` to
+    /// accept `conn.publisher`. Jobs in `Busy` backoff, `1-RTT`-only jobs during `0-RTT`, `quic_only` jobs on TCP, and a
     /// picture of a known length that the budget of its instance does not fit wait.
     fn send_jobs(
         &mut self,
         conn: &mut Conn,
-        early: Option<Option<[u8; 32]>>,
+        early: Option<Option<PublisherIdentity>>,
         now: Instant,
         is_reused: bool,
     ) {
@@ -1680,8 +1693,15 @@ impl Origin {
                 let is_waiting = job.retry_at.is_some();
                 let is_key_shown = match (job.pin, early) {
                     (None, _) => true,
-                    (Some(pin), Some(identity)) => identity == Some(pin.genesis),
-                    (Some(pin), None) => !is_guest || conn.publisher == Some(pin.genesis),
+                    (Some(pin), Some(identity)) => {
+                        identity.is_some_and(|identity| pin.accepts_resumed(&identity))
+                    }
+                    (Some(pin), None) => {
+                        !is_guest
+                            || (conn.publisher.as_ref()).is_some_and(|shown| {
+                                pin.find_conflict(shown, KeySource::Server).is_none()
+                            })
+                    }
                 };
                 if is_waiting
                     || !is_key_shown
@@ -1829,16 +1849,15 @@ impl Origin {
         let Phase::Live { main, .. } = phase else {
             return;
         };
-        let Some(shown) = main.publisher else {
+        let Some(shown) = &main.publisher else {
             return;
         };
-        let shows = |genesis: [u8; 32]| shown == genesis;
         jobs.retain(|job| {
             let is_waiting_call = job.sent.is_none() && job.is_guest_request();
             let Some(pin) = job.pin.filter(|_| is_waiting_call) else {
                 return true;
             };
-            if shows(pin.genesis) {
+            if pin.find_conflict(shown, KeySource::Server).is_none() {
                 return true;
             }
             report_failure(results, wake, job, &LoadError::KeyMismatch);
@@ -1999,7 +2018,7 @@ impl Origin {
                     Reply::Image { body, slug } => {
                         LoadPayload::Load(Ok(Fetched::App(FetchedBody {
                             body,
-                            publisher: conn.publisher.unwrap_or_default(),
+                            publisher: read_shown_identity(conn),
                             sent_early,
                             load: RemoteLoad {
                                 slug,
@@ -2021,7 +2040,7 @@ impl Origin {
                         })))
                     }
                     Reply::Catalog { body } => {
-                        let publisher = conn.publisher.unwrap_or_default();
+                        let publisher = copy_shown_chain(conn);
                         match spawn_catalog_check(job.ticket, body, publisher, results, wake) {
                             Ok(()) => return,
                             Err(error) => LoadPayload::Load(Err(error)),
@@ -2411,7 +2430,12 @@ impl ConfigCache {
 
     /// Keeps the config of an origin to the tickets of one key. Only QUIC records the key, since the TCP config does not
     /// hold a ticket.
-    fn record_identity(&mut self, key: &OriginKey, identity: [u8; 32], transport: Transport) {
+    fn record_identity(
+        &mut self,
+        key: &OriginKey,
+        identity: PublisherIdentity,
+        transport: Transport,
+    ) {
         let Some(entry) = self.entries.get_mut(key) else {
             return;
         };
@@ -2427,7 +2451,7 @@ impl ConfigCache {
     }
 
     /// Publisher key presented on the latest QUIC connection, used to gate `0-RTT` early sends.
-    fn find_last_identity(&self, key: &OriginKey) -> Option<[u8; 32]> {
+    fn find_last_identity(&self, key: &OriginKey) -> Option<PublisherIdentity> {
         self.entries.get(key).and_then(|entry| entry.last_identity)
     }
 }
@@ -2437,7 +2461,7 @@ struct CachedConfig {
     configs: Configs,
     not_after: Option<u64>,
     last_use: u64,
-    last_identity: Option<[u8; 32]>,
+    last_identity: Option<PublisherIdentity>,
 }
 
 #[derive(Clone)]

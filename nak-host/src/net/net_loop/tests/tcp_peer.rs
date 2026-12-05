@@ -273,6 +273,7 @@ impl ClientRig {
     }
 
     pub(super) fn set_cached_identity(&mut self, key: &OriginKey, identity: Option<[u8; 32]>) {
+        let identity = identity.map(PublisherIdentity::unrotated);
         let entry = self.net_loop.configs.entries.get_mut(key);
         entry.unwrap().last_identity = identity;
     }

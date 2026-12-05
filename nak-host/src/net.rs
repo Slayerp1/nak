@@ -12,11 +12,12 @@ use bytes::Bytes;
 use mio::Waker;
 use winit::event_loop::EventLoopProxy;
 
-use crate::pins::{HostPin, PinStoreError};
+use crate::pins::{HostPin, PinExpectation, PinStoreError};
 use crate::sandbox::NakVerifyError;
 use job::{JobKind, PictureFetch};
 use nak_abi::nak_file::MAX_IMAGE_SIZE;
 use nak_abi::queue::CQE_OUTCOME_TRANSPORT_ERROR;
+use nak_abi::rotation::{PublisherIdentity, read_chain_key, validate_chain_signer};
 use nak_abi::wire::{
     TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_NOT_FOUND,
     TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
@@ -124,7 +125,7 @@ impl CallResult {
 #[derive(Debug)]
 pub struct FetchedBody {
     pub body: Vec<u8>,
-    pub publisher: [u8; 32],
+    pub publisher: PublisherIdentity,
     /// True when the request was sent in 0-RTT early data and accepted by the server.
     pub sent_early: bool,
     pub load: RemoteLoad,
@@ -133,7 +134,48 @@ pub struct FetchedBody {
 #[derive(Debug)]
 pub struct FetchedCatalog {
     pub apps: Vec<CatalogApp>,
-    pub publisher: [u8; 32],
+    pub publisher: PublisherChain,
+}
+
+/// The publisher of a leaf or an app with the keys between its genesis key and its signing key, which the check of a
+/// key position past the first handover reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublisherChain {
+    pub id: PublisherIdentity,
+    intermediate: Vec<[u8; 32]>,
+}
+
+impl PublisherChain {
+    /// `key_chain` was verified when its carrier was parsed, and a chain that does not end at `active` reads as none.
+    pub fn from_chain(active: [u8; 32], key_chain: Option<&[u8]>) -> Self {
+        let Some((chain, (genesis, chain_len))) =
+            key_chain.and_then(|chain| Some((chain, validate_chain_signer(chain, &active).ok()?)))
+        else {
+            return Self {
+                id: PublisherIdentity::unrotated(active),
+                intermediate: Vec::new(),
+            };
+        };
+        let intermediate = (1..usize::from(chain_len))
+            .filter_map(|index| read_chain_key(chain, index))
+            .collect();
+        Self {
+            id: PublisherIdentity {
+                genesis,
+                active,
+                chain_len,
+            },
+            intermediate,
+        }
+    }
+
+    pub fn key_at(&self, index: usize) -> Option<[u8; 32]> {
+        match index {
+            0 => Some(self.id.genesis),
+            _ if index == usize::from(self.id.chain_len) => Some(self.id.active),
+            _ => self.intermediate.get(index - 1).copied(),
+        }
+    }
 }
 
 #[rustfmt::skip]
@@ -197,13 +239,23 @@ pub enum LoadError {
         floor: u32,
         version: u32,
     },
+    /// The server showed a signing key of the saved publisher that does not follow the saved key position, an older
+    /// one (`is_downgrade`) or another key at the saved place.
+    KeyPositionConflict {
+        saved_signing_key: [u8; 32],
+        shown: PublisherIdentity,
+        is_downgrade: bool,
+    },
 }
 
 impl LoadError {
     pub fn is_pin_failure(&self) -> bool {
         matches!(
             self,
-            Self::PinStore(_) | Self::PinMismatch { .. } | Self::Rollback { .. }
+            Self::PinStore(_)
+                | Self::PinMismatch { .. }
+                | Self::Rollback { .. }
+                | Self::KeyPositionConflict { .. }
         )
     }
 
@@ -226,7 +278,8 @@ impl LoadError {
             | Self::Sandbox(_)
             | Self::PinStore(_)
             | Self::PinMismatch { .. }
-            | Self::Rollback { .. } => TRANSPORT_ERR_CONNECT_FAILED,
+            | Self::Rollback { .. }
+            | Self::KeyPositionConflict { .. } => TRANSPORT_ERR_CONNECT_FAILED,
         }
     }
 }
@@ -276,6 +329,13 @@ impl fmt::Display for LoadError {
                 f,
                 "app version {version} is older than version {floor}, which this computer already ran"
             ),
+            Self::KeyPositionConflict {
+                is_downgrade: true, ..
+            } => f.write_str("the server showed a signing key that this publisher retired"),
+            Self::KeyPositionConflict {
+                is_downgrade: false,
+                ..
+            } => f.write_str("the server showed a signing key that conflicts with the saved one"),
         }
     }
 }
@@ -342,7 +402,7 @@ impl NetClient {
         }
     }
 
-    pub fn load(&self, remote: &RemoteAddress, pin: Option<HostPin>, ticket: u64) {
+    pub fn load(&self, remote: &RemoteAddress, pin: Option<PinExpectation>, ticket: u64) {
         self.send(Command::Load {
             ticket,
             remote: remote.clone(),
@@ -354,7 +414,7 @@ impl NetClient {
     pub fn fetch_symbols(
         &self,
         remote: &RemoteAddress,
-        pin: Option<HostPin>,
+        pin: Option<PinExpectation>,
         slug: &str,
         ticket: u64,
     ) {
@@ -373,7 +433,7 @@ impl NetClient {
     pub fn fetch_picture(
         &self,
         remote: &RemoteAddress,
-        pin: Option<HostPin>,
+        pin: Option<PinExpectation>,
         request: CallRequest,
         ticket: u64,
     ) {
@@ -388,7 +448,7 @@ impl NetClient {
     pub fn call(
         &self,
         remote: &RemoteAddress,
-        pin: Option<HostPin>,
+        pin: Option<PinExpectation>,
         request: CallRequest,
         ticket: u64,
     ) {

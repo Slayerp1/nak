@@ -14,17 +14,19 @@ use sha2::{Digest, Sha256};
 use nak_abi::ABI_VERSION;
 use nak_abi::nak_file::{
     MIN_FRAME_ARENA_SIZE, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
-    SYM_TAG_PREFIX, SYM_TAG_SIZE, TLV_TAG_TITLE,
+    SYM_TAG_PREFIX, SYM_TAG_SIZE, TLV_TAG_KEY_CHAIN, TLV_TAG_TITLE,
 };
 use nak_abi::wire::{
     Flight1RequestHeader, NAK1_WIRE_VERSION, REQ_FLAG_0RTT, RequestHeader, WIRE_OP_OPEN_APP,
 };
+use nak_pack::{PublisherKeyFile, parse_publisher_key_file, rotate_key};
 
 use crate::startup::{ServerLimits, ServerSizing};
 
 pub(crate) const PUBLISHER_KEY: [u8; 32] = [0x15; 32];
 pub(crate) const OTHER_KEY: [u8; 32] = [0x51; 32];
 pub(crate) const SERVER_KEY: [u8; 32] = [0x22; 32];
+pub(crate) const ROTATED_KEY: [u8; 32] = [0x40; 32];
 pub(crate) const NOW: u64 = 1_795_737_600;
 pub(crate) const TEST_IO_WORKERS: usize = 2;
 const TEST_ROUTER_WORKERS: usize = 2;
@@ -74,12 +76,23 @@ pub(crate) fn build_test_sizing_for(limits: &ServerLimits, io_workers: usize) ->
 
 pub(crate) fn build_image(key: &[u8; 32], title: Option<&str>) -> Vec<u8> {
     let app_id = create_app_id(title.unwrap_or_default());
-    build_image_of_code(key, app_id, title, &NOP)
+    build_image_of_code(key, app_id, title, None, &NOP)
+}
+
+pub(crate) fn build_rotated_image(key: &PublisherKeyFile, title: Option<&str>) -> Vec<u8> {
+    let app_id = create_app_id(title.unwrap_or_default());
+    build_image_of_code(&key.seed, app_id, title, key.key_chain(), &NOP)
+}
+
+pub(crate) fn build_rotated_key() -> PublisherKeyFile {
+    let genesis = parse_publisher_key_file(&PUBLISHER_KEY).expect("a seed of 32 bytes reads");
+    let file = rotate_key(&genesis, &ROTATED_KEY).expect("the test key rotates");
+    parse_publisher_key_file(&file).expect("a rotated key file reads back")
 }
 
 pub(crate) fn build_large_image(key: &[u8; 32], code_len: usize) -> Vec<u8> {
     let code = NOP.repeat(code_len / NOP.len());
-    build_image_of_code(key, create_app_id("large"), None, &code)
+    build_image_of_code(key, create_app_id("large"), None, None, &code)
 }
 
 pub(crate) fn build_symbols(image: &[u8]) -> Vec<u8> {
@@ -140,6 +153,7 @@ fn build_image_of_code(
     key: &[u8; 32],
     app_id: [u8; 16],
     title: Option<&str>,
+    key_chain: Option<&[u8]>,
     code: &[u8],
 ) -> Vec<u8> {
     let signing_key = SigningKey::from_bytes(key);
@@ -158,6 +172,11 @@ fn build_image_of_code(
         tlv.extend_from_slice(&TLV_TAG_TITLE.to_le_bytes());
         tlv.extend_from_slice(&(title.len() as u32).to_le_bytes());
         tlv.extend_from_slice(title.as_bytes());
+    }
+    if let Some(chain) = key_chain {
+        tlv.extend_from_slice(&TLV_TAG_KEY_CHAIN.to_le_bytes());
+        tlv.extend_from_slice(&(chain.len() as u32).to_le_bytes());
+        tlv.extend_from_slice(chain);
     }
     let message = [
         &SIG_DOMAIN[..],

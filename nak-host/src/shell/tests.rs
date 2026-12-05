@@ -25,7 +25,9 @@ use crate::layout::{
 };
 use crate::measure::measure;
 use crate::net::test_support::{LocalServer, build_idle_client, build_recording_client};
-use crate::net::{CallResult, Fetched, FetchedBody, LoadError, LoadTimings, RemoteLoad};
+use crate::net::{
+    CallResult, Fetched, FetchedBody, LoadError, LoadTimings, PublisherChain, RemoteLoad,
+};
 use crate::os::clipboard::take_copied_text;
 use crate::os::files::take_opened_urls;
 use crate::pages::pick_key_colors;
@@ -41,9 +43,9 @@ use crate::sandbox::test_support::{
     build_focusing_frame_image, build_holding_frame_image, build_hovering_frame_image,
     build_listed_image, build_navigating_input_image, build_panic_image,
     build_redrawing_picture_frame_image, build_request, build_requesting_frame_image,
-    build_slow_timed_redraw_image, build_static_frame_image, build_timed_redraw_image,
-    build_waking_frame_image, counted_loop_image, counted_output_loop_image, signed_image,
-    test_header,
+    build_rotated_key, build_slow_timed_redraw_image, build_static_frame_image,
+    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
+    counted_output_loop_image, rotate_image, signed_image, test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, rescale_device_px, to_logical_size};
@@ -57,9 +59,9 @@ use crate::settings::{Settings, SettingsAction};
 use crate::tooltip::TOOLTIP_DELAY;
 use crate::view::tests::{
     PUBLIC_ADDRESS, SentEvent, build_catalog_apps, build_fetched_app, build_fetched_body,
-    build_image_table, build_picture_file, count_catalog_links, find_pin_failure_button,
-    open_catalog_view, open_path_picture_view, open_picture_view, open_rodata_picture_view,
-    parse_public_remote, parse_public_remote_with_key,
+    build_fetched_image, build_image_table, build_picture_file, build_rotated_app,
+    count_catalog_links, find_pin_failure_button, open_catalog_view, open_path_picture_view,
+    open_picture_view, open_rodata_picture_view, parse_public_remote, parse_public_remote_with_key,
 };
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
 use decode_threads::{DecodeReply, DecodeResult};
@@ -81,6 +83,7 @@ use nak_abi::frame::{
 };
 use nak_abi::key;
 use nak_abi::queue::{OP_ACTION, OP_QUERY, OP_SCROLL_INTO_VIEW, Sqe};
+use nak_abi::rotation::PublisherIdentity;
 use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_TIMEOUT};
 use nak_ui::{
     CLOSABLE_TAB_MIN_WIDTH, INACTIVE_TAB_MIN_WIDTH, TAB_FONT_SIZE, Theme, calculate_tab_label_width,
@@ -822,14 +825,160 @@ fn trust_new_key_replaces_the_pin_of_the_host_and_keeps_the_floor_of_the_old_key
     let mut store = open_store(&dir);
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
     let saved = store.check_load(&parse_public_remote()).unwrap().unwrap();
-    assert_eq!(saved.genesis, publisher);
-    store.trust_key(&parse_public_remote(), KEY_A);
+    assert_eq!(saved.host.unwrap().genesis, publisher);
+    let page = LoadError::PinMismatch {
+        saved: saved.host.unwrap(),
+        shown: KEY_A,
+        source: KeySource::Server,
+    };
+    store.trust_key(&parse_public_remote(), &page);
     assert_eq!(
         store.record_load(&parse_public_remote(), &build_test_image(KEY_A, 3)),
         Err(LoadError::Rollback {
             floor: 4,
             version: 3
         })
+    );
+}
+
+// Catches a downgrade whose page offers to trust the older key, a fork whose page does not, and a trusted fork whose
+// next load meets the same page
+#[test]
+fn a_fork_offers_to_trust_its_signing_key_and_an_older_signing_key_does_not() {
+    let saved = build_rotated_key(1);
+    let genesis = build_rotated_key(0);
+    let fork = nak_pack::rotate_key(&genesis, &[0x55; 32]).unwrap();
+    let fork = nak_pack::parse_publisher_key_file(&fork).unwrap();
+    let rows = [
+        ("an older signing key", genesis, true),
+        ("a fork", fork, false),
+    ];
+    for (name, shown, is_downgrade) in rows {
+        let dir = TempDir::create("shell-key-position");
+        let (mut shell, loads) = open_idle_shell(Some(&dir));
+        let remote = parse_public_remote();
+        let saved_image = rotate_image(&counted_loop_image(1), &saved);
+        shell.pins.record_load(&remote, &saved_image).unwrap();
+        let mut view = View::open_remote(remote.clone(), &shell.net, &mut shell.pins);
+        loads.try_recv().expect("the load leaves");
+        view.finish_load(Ok(build_rotated_app(&shown)), &mut shell.pins);
+        shell.tabs[0].views[0] = view;
+        shell.render_opening_frame(1280, 800);
+        let refused = LoadError::KeyPositionConflict {
+            saved_signing_key: saved.identity.active,
+            shown: shown.identity,
+            is_downgrade,
+        };
+        assert_eq!(
+            shell.get_view(0).find_pin_failure().map(|(_, error)| error),
+            Some(&refused),
+            "{name}"
+        );
+        let trust = find_pin_failure_button(shell.get_view(0), PinFailureAction::TrustNewKey);
+        assert_eq!(trust.is_some(), !is_downgrade, "{name}");
+        if is_downgrade {
+            continue;
+        }
+        FrameBuffers::new().draw(&mut shell);
+        press_pin_failure_button(&mut shell, PinFailureAction::TrustNewKey);
+        assert_eq!(loads.try_iter().count(), 1, "{name}");
+        shell.pins.wait_for_writes();
+        let mut store = open_store(&dir);
+        let position = store
+            .check_load(&remote)
+            .unwrap()
+            .and_then(|pin| pin.position);
+        assert_eq!(position, Some(shown.identity), "{name}");
+        let mut reloaded = View::open_remote(remote, &shell.net, &mut store);
+        reloaded.finish_load(Ok(build_rotated_app(&shown)), &mut store);
+        assert!(reloaded.find_running_guest().is_some(), "{name}");
+    }
+}
+
+// Catches an open guest whose calls keep the key position of its load after a later load moved it, so a server of the
+// retired signing key answers them
+#[test]
+fn a_position_moved_after_a_load_reaches_the_next_call_of_its_open_guest() {
+    let (client, sent) = build_recording_client();
+    let (mut shell, _loads) = open_idle_shell(None);
+    shell.net = client;
+    let once = build_rotated_key(1);
+    let twice = build_rotated_key(2);
+    let query = |path, heap| {
+        vec![Sqe {
+            path_ptr: path,
+            path_len: 2,
+            recv_ptr: heap,
+            ..build_request(OP_QUERY, 1)
+        }]
+    };
+    let image = rotate_image(&build_requesting_frame_image(b"/q", query), &once);
+    let mut view = View::open_remote(parse_public_remote(), &shell.net, &mut shell.pins);
+    let fetched = build_fetched_image(image, once.identity, "app");
+    view.finish_load(Ok(Fetched::App(fetched)), &mut shell.pins);
+    shell.tabs[0].views[0] = view;
+    shell.render_opening_frame(1280, 800);
+    let first = sent.collect();
+    let retired = PublisherChain::from_chain(once.identity.active, once.key_chain());
+    let first_pin = first.call_pins[0].unwrap();
+    assert_eq!(first_pin.find_conflict(&retired, KeySource::Server), None);
+
+    let other = RemoteAddress::parse("nak://other.example.org/app").unwrap();
+    let moved = PublisherChain::from_chain(twice.identity.active, twice.key_chain());
+    shell.pins.record_host(&other, &moved).unwrap();
+    shell.apply_loads(1280, 800);
+    assert!(
+        shell
+            .get_view_mut(0)
+            .finish_call(first.calls[0].0, CallResult::default())
+    );
+    let view_rect = shell.calculate_view_rects()[0];
+    let context = shell.build_frame_context(0, view_rect, false, 0);
+    let job = shell.dispatch_view_job(0, context, false).unwrap();
+    let job = shell.get_view_mut(0).run_inline_job(job);
+    shell.adopt_view_job(0, job);
+    let second = sent.collect();
+    assert_eq!(second.calls.len(), 1);
+    let refused = LoadError::KeyPositionConflict {
+        saved_signing_key: twice.identity.active,
+        shown: once.identity,
+        is_downgrade: true,
+    };
+    let second_pin = second.call_pins[0].unwrap();
+    assert_eq!(
+        second_pin.find_conflict(&retired, KeySource::Server),
+        Some(refused)
+    );
+}
+
+// Catches a file signed after a rotation that shows the dots of its signing key, or a popover without the rotations or
+// with the sentence of a file signed by its genesis key
+#[test]
+fn a_file_signed_after_two_rotations_shows_the_dots_of_its_genesis_key_and_counts_its_rotations() {
+    let files = GuestFiles::write("rotated_file", 1);
+    let (mut shell, _loads) = open_idle_shell(None);
+    let key = build_rotated_key(2);
+    fs::write(&files.paths[0], rotate_image(&counted_loop_image(1), &key)).unwrap();
+    shell.tabs[0].views[0] = View::open_file(&files.paths[0], ROOT_ROUTE).unwrap();
+    shell.settings.values.always_shows_address_bar = true;
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let genesis = nak_pack::derive_pubkey(&TEST_KEY);
+    assert_eq!(collect_tab_dots(&shell, 0), pick_key_colors(&genesis));
+    press_key_dots(&mut shell, &mut buffers, 0);
+    buffers.draw(&mut shell);
+    let solver = &shell.shell_solver;
+    let texts: Vec<&str> = (0..solver.elements().len())
+        .map(|index| solver.get_element_text(index))
+        .collect();
+    assert!(
+        texts.contains(&"This publisher rotated its signing key 2 times."),
+        "{texts:?}"
+    );
+    assert!(
+        texts.contains(&"This file is signed by a later key of this publisher."),
+        "{texts:?}"
     );
 }
 
@@ -5922,7 +6071,7 @@ fn a_spent_budget_holds_a_hidden_timer_back_and_never_the_first_hidden_frame() {
 
     let files = GuestFiles::write("hidden_budget", 1);
     let mut shell = open_waking_guest(&files, REDRAW_AT_US);
-    let pubkey = shell.get_view(0).get_pubkey().unwrap();
+    let pubkey = shell.get_view(0).publisher_key().unwrap().genesis;
     let spent = HiddenBudget {
         instructions: -HIDDEN_BUDGET_INSTRUCTIONS,
         updated_us: 0,
@@ -8332,7 +8481,7 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
     let t1 = t0 + BAR_REVEAL_DURATION;
     let fetch_body = || FetchedBody {
         body: counted_loop_image(1),
-        publisher: nak_pack::derive_pubkey(&TEST_KEY),
+        publisher: PublisherIdentity::unrotated(nak_pack::derive_pubkey(&TEST_KEY)),
         sent_early: false,
         load: RemoteLoad {
             slug: "bar".to_owned(),
@@ -10780,7 +10929,10 @@ fn a_catalog_of_0_apps_pins_its_host_on_a_first_visit_without_a_floor() {
     shell.pins.wait_for_writes();
     let mut reread = open_store(&dir);
     let pin = reread.check_load(&remote).unwrap();
-    assert_eq!(pin.map(|pin| pin.genesis), Some(key.genesis));
+    assert_eq!(
+        pin.and_then(|pin| pin.host).map(|pin| pin.genesis),
+        Some(key.genesis)
+    );
     assert_eq!(
         reread.find_same_key(&key.genesis, Some(&remote), None),
         None
@@ -12362,7 +12514,7 @@ fn a_hidden_frame_pays_for_the_bytes_it_copies() {
     let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     assert!(shell.get_view(0).is_running());
-    let pubkey = shell.get_view(0).get_pubkey().unwrap();
+    let pubkey = shell.get_view(0).publisher_key().unwrap().genesis;
     shell.apply_shell_action(NEW_TAB, 1280, 800);
     shell.advance_deadlines(Instant::now());
     wait_for_arrivals(&mut shell);

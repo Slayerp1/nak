@@ -12,15 +12,18 @@ use socket2::{Domain, Protocol, Socket, Type};
 
 use nak_abi::delegation::DelegationSan;
 use nak_abi::nak_file::{NakHeader, SYM_TAG_PREFIX, SYM_TAG_SIZE};
+use nak_abi::rotation::{MAX_KEY_ROTATIONS, PublisherIdentity};
 use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{Clock, SystemClock, build_server_tls_config};
 
 use super::test_support::{
-    LocalServer, SECS_PER_DAY, build_pin, connect_client, create_folder, format_link_at,
-    wait_for_result,
+    LocalServer, SECS_PER_DAY, build_host_pin, build_pin, connect_client, create_folder,
+    format_link_at, wait_for_result,
 };
 use super::*;
-use crate::sandbox::test_support::{NOP, TEST_KEY, counted_loop_image, sign_code};
+use crate::sandbox::test_support::{
+    NOP, TEST_KEY, build_rotated_key, counted_loop_image, rotate_image, sign_code,
+};
 
 mod calls;
 mod soak;
@@ -183,7 +186,7 @@ fn a_folder_without_index_answers_the_root_with_its_catalog_and_a_missing_app_wi
     let LoadPayload::Load(Ok(Fetched::Catalog(catalog))) = payload else {
         panic!("the root of a folder without index.nak gives its catalog");
     };
-    assert_eq!(catalog.publisher, derive_pubkey(&TEST_KEY));
+    assert_eq!(catalog.publisher.id.genesis, derive_pubkey(&TEST_KEY));
     let slugs: Vec<_> = catalog.apps.iter().map(|app| app.slug.as_str()).collect();
     assert_eq!(slugs, ["hello"]);
     assert_eq!(catalog.apps[0].size, image.len() as u32);
@@ -367,7 +370,7 @@ fn a_second_load_pinned_to_the_key_of_the_server_resumes_in_0rtt() {
     let remote = RemoteAddress::parse(&server.format_link("/", None)).unwrap();
     let (net, loads) = connect_client(Transports::QUIC_ONLY);
     let pin = build_pin(derive_pubkey(&TEST_KEY));
-    let load = |pin: Option<HostPin>, ticket: u64| {
+    let load = |pin: Option<PinExpectation>, ticket: u64| {
         net.load(&remote, pin, ticket);
         let (_, payload) = wait_for_result(&loads);
         let LoadPayload::Load(Ok(Fetched::App(fetched))) = payload else {
@@ -378,6 +381,78 @@ fn a_second_load_pinned_to_the_key_of_the_server_resumes_in_0rtt() {
     assert!(!load(None, 1));
     net.close_connections();
     assert!(load(Some(pin), 2));
+}
+
+// Catches a link of the genesis key that a rotated server fails, a link of its signing key that passes, a saved key
+// position that an older chain or a fork passes, and a resumed visit that skips the keys between the saved position and
+// the leaf of its ticket
+#[test]
+fn a_rotated_server_proves_its_genesis_key_and_the_saved_key_position_before_a_request_leaves() {
+    let key = build_rotated_key(MAX_KEY_ROTATIONS as u8);
+    let image = rotate_image(&counted_loop_image(1), &key);
+    let folder = create_folder("rotated", &[("index.nak", &image)]);
+    let server = LocalServer::start_rotated(&folder.path, &key);
+    let unlinked = RemoteAddress::parse(&server.format_link("/", None)).unwrap();
+    let signing_link = server.format_link("/", Some(&key.identity.active));
+    let signing_link = RemoteAddress::parse(&signing_link).unwrap();
+    let once = build_rotated_key(1).identity;
+    let fork = PublisherIdentity {
+        active: [0x77; 32],
+        ..once
+    };
+    let ahead = PublisherIdentity {
+        chain_len: key.identity.chain_len + 1,
+        ..key.identity
+    };
+    let expect =
+        |position| PinExpectation::new(Some(build_host_pin(key.identity.genesis)), position);
+    for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
+        let (net, loads) = connect_client(transports);
+        let load = |remote: &RemoteAddress, pin: Option<PinExpectation>, ticket: u64| {
+            net.load(remote, pin, ticket);
+            match wait_for_result(&loads).1 {
+                LoadPayload::Load(Ok(Fetched::App(fetched))) => Ok(fetched),
+                LoadPayload::Load(Err(error)) => Err(error),
+                _ => panic!("load {ticket} answers with an app or an error"),
+            }
+        };
+        let fetched = load(&server.parse_link("/"), None, 1).unwrap();
+        assert_eq!(fetched.publisher, key.identity, "{transports:?}");
+        assert_eq!(
+            load(&signing_link, None, 2).err(),
+            Some(LoadError::KeyMismatch),
+            "{transports:?}"
+        );
+        for (position, is_downgrade) in [(ahead, Some(true)), (fork, Some(false)), (once, None)] {
+            let loaded = load(&unlinked, expect(Some(position)), 3);
+            let refused = is_downgrade.map(|is_downgrade| LoadError::KeyPositionConflict {
+                saved_signing_key: position.active,
+                shown: key.identity,
+                is_downgrade,
+            });
+            assert_eq!(loaded.err(), refused, "{transports:?} at {position:?}");
+        }
+    }
+
+    let (net, loads) = connect_client(Transports::QUIC_ONLY);
+    let load = |pin: Option<PinExpectation>, ticket: u64| {
+        net.load(&unlinked, pin, ticket);
+        let LoadPayload::Load(Ok(Fetched::App(fetched))) = wait_for_result(&loads).1 else {
+            panic!("load {ticket} fails");
+        };
+        fetched.sent_early
+    };
+    assert!(!load(expect(Some(key.identity)), 1));
+    net.close_connections();
+    assert!(
+        load(expect(Some(key.identity)), 2),
+        "the saved position itself resumes"
+    );
+    net.close_connections();
+    assert!(
+        !load(expect(Some(once)), 3),
+        "an earlier position runs a full handshake"
+    );
 }
 
 #[test]

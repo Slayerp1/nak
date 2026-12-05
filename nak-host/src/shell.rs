@@ -490,6 +490,7 @@ impl Shell {
             applied |= self.push_console_line(failure.view_serial, &failure.line);
         }
         self.pins.take_writer_answers();
+        self.move_call_positions();
         if self.pins.write_error() != self.settings.pin_store_error.as_deref() {
             self.settings.pin_store_error = self.pins.write_error().map(str::to_owned);
             self.rebuild_from_settings();
@@ -2052,8 +2053,8 @@ impl Shell {
         let view = &mut self.tabs[tab_index].views[index];
         let has_new_title = view.adopt_hidden_render(job, now_us);
         view.request_fault_symbol(&self.net, &mut self.pins);
-        if let Some(pubkey) = view.get_pubkey() {
-            (self.hidden_budgets.entry(pubkey))
+        if let Some(key) = view.publisher_key() {
+            (self.hidden_budgets.entry(key.genesis))
                 .or_insert_with(|| HiddenBudget::new(now_us))
                 .charge(spent, now_us);
         }
@@ -2092,7 +2093,7 @@ impl Shell {
             return Some(0);
         }
         let wake_us = view.calculate_hidden_wake_us()?;
-        let budget = (view.get_pubkey()).and_then(|pubkey| self.hidden_budgets.get(&pubkey));
+        let budget = (view.publisher_key()).and_then(|key| self.hidden_budgets.get(&key.genesis));
         let refilled_us = budget.map_or(0, HiddenBudget::calculate_refilled_us);
         let due_us = wake_us.max(refilled_us).div_ceil(US_PER_SECOND);
         Some(due_us.saturating_mul(US_PER_SECOND))
@@ -3935,6 +3936,16 @@ impl Shell {
         self.send_view_opening_frame(index, window_w, window_h);
     }
 
+    // @SECURITY An open guest keeps the pin of its load for its calls, so a position moved by a later load or a trusted
+    // key reaches it before its next call, and a server of the retired key cannot answer it
+    fn move_call_positions(&mut self) {
+        for position in self.pins.take_moved_positions() {
+            for view in self.tabs.iter_mut().flat_map(|tab| tab.views.iter_mut()) {
+                view.move_call_position(position);
+            }
+        }
+    }
+
     fn apply_pin_failure_action(
         &mut self,
         index: usize,
@@ -3950,14 +3961,18 @@ impl Shell {
         match action {
             PinFailureAction::Leave => self.navigate(index, Navigation::Leave, window_w, window_h),
             PinFailureAction::Reload => self.reload_view(index, window_w, window_h),
+            // @SECURITY A shorter chain is a downgrade, which the page does not offer to trust
             PinFailureAction::TrustNewKey => {
                 if let LoadError::PinMismatch {
-                    shown,
                     source: KeySource::Server,
+                    ..
+                }
+                | LoadError::KeyPositionConflict {
+                    is_downgrade: false,
                     ..
                 } = error
                 {
-                    self.pins.trust_key(&remote, shown);
+                    self.pins.trust_key(&remote, &error);
                     self.reload_view(index, window_w, window_h);
                 }
             }

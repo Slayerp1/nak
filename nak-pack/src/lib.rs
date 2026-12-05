@@ -6,7 +6,7 @@
 use std::fmt::Write as _;
 
 use bytemuck::{Pod, Zeroable};
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use nak_abi::ABI_VERSION;
@@ -18,8 +18,12 @@ use nak_abi::nak_file::{
     ARENA_CODE_OFFSET, HeaderError, MAX_DESCRIPTION_SIZE, MAX_TITLE_SIZE, MIN_FRAME_ARENA_SIZE,
     MetadataTextError, NAK_MAGIC, NakHeader, NakManifestSection, OS_PAGE_SIZE, SIG_DOMAIN,
     SIGNED_HEADER_SIZE, SYM_NAME_BYTE_RANGE, SYM_TAG_PREFIX, SYM_TAG_SIZE, SectionLayout,
-    TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, parse_nak_envelope, read_padded_metadata,
-    validate_metadata_str,
+    TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_TITLE, parse_nak_envelope,
+    read_padded_metadata, validate_metadata_str,
+};
+use nak_abi::rotation::{
+    ChainError, MAX_KEY_CHAIN_SIZE, MAX_KEY_ROTATIONS, MIN_KEY_CHAIN_SIZE, PublisherIdentity,
+    format_rotation_message, validate_chain_signer, verify_key_chain,
 };
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
@@ -34,6 +38,7 @@ const SHF_ALLOC: u32 = 0x2;
 const STT_FUNC: u8 = 2;
 const STB_LOCAL: u8 = 0;
 const ALLOC_SECTIONS: [&[u8]; 4] = [b".text", b".rodata", b".data", b".bss"];
+const SEED_SIZE: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Symbol {
@@ -52,6 +57,7 @@ pub struct Packed {
 pub struct PackOptions<'a> {
     pub title: Option<&'a str>,
     pub description: Option<&'a str>,
+    pub key_chain: Option<&'a [u8]>,
 }
 
 impl Packed {
@@ -70,6 +76,19 @@ impl Packed {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublisherKeyFile {
+    pub seed: [u8; 32],
+    pub chain: Vec<u8>,
+    pub identity: PublisherIdentity,
+}
+
+impl PublisherKeyFile {
+    pub fn key_chain(&self) -> Option<&[u8]> {
+        (!self.chain.is_empty()).then_some(self.chain.as_slice())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PackError {
     NotElf32Le,
     NotRiscv,
@@ -84,6 +103,7 @@ pub enum PackError {
     InvalidEntry(u32),
     InvalidTitle(MetadataTextError),
     InvalidDescription(MetadataTextError),
+    InvalidKeyChain(ChainError),
     Header(HeaderError),
     LayoutMismatch {
         section: &'static str,
@@ -122,10 +142,19 @@ pub fn pack_with_options(
         None => description,
     };
     let signing_key = SigningKey::from_bytes(key);
-    let header = build_header(&guest, signing_key.verifying_key().to_bytes())?;
+    let pubkey = signing_key.verifying_key().to_bytes();
+    if let Some(chain) = options.key_chain {
+        validate_chain_signer(chain, &pubkey).map_err(PackError::InvalidKeyChain)?;
+    }
+    let header = build_header(&guest, pubkey)?;
     let mut image = build_image(&header, &guest);
-    write_tlv_record(&mut image, TLV_TAG_TITLE, title);
-    write_tlv_record(&mut image, TLV_TAG_DESCRIPTION, description);
+    write_tlv_record(&mut image, TLV_TAG_TITLE, title.map(str::as_bytes));
+    write_tlv_record(
+        &mut image,
+        TLV_TAG_DESCRIPTION,
+        description.map(str::as_bytes),
+    );
+    write_tlv_record(&mut image, TLV_TAG_KEY_CHAIN, options.key_chain);
     sign_image(&mut image, &signing_key);
     Ok(Packed {
         image,
@@ -159,6 +188,59 @@ pub fn parse_pubkey_hex(text: &str) -> Result<[u8; 32], String> {
     })
 }
 
+/// Reads a publisher key file, which holds a seed of 32 bytes and after a rotation the key chain that ends at the key
+/// of the seed. Every link of the chain is verified, so a file cut inside its chain is refused when it is read.
+pub fn parse_publisher_key_file(bytes: &[u8]) -> Result<PublisherKeyFile, String> {
+    let length_error = || {
+        format!(
+            "expected {SEED_SIZE} bytes, or {SEED_SIZE} bytes followed by a key chain of {MIN_KEY_CHAIN_SIZE} to \
+             {MAX_KEY_CHAIN_SIZE} bytes, got {}",
+            bytes.len()
+        )
+    };
+    let (seed, chain) = bytes
+        .split_first_chunk::<SEED_SIZE>()
+        .ok_or_else(length_error)?;
+    let active = derive_pubkey(seed);
+    let identity = if chain.is_empty() {
+        PublisherIdentity::unrotated(active)
+    } else {
+        verify_ed25519_chain(chain, &active).map_err(|error| match error {
+            ChainError::BadLength(_) | ChainError::TooManyLinks(_) => length_error(),
+            _ => format!("the key chain does not verify ({error:?})"),
+        })?
+    };
+    Ok(PublisherKeyFile {
+        seed: *seed,
+        chain: chain.to_vec(),
+        identity,
+    })
+}
+
+pub fn rotate_key(current: &PublisherKeyFile, new_seed: &[u8; 32]) -> Result<Vec<u8>, String> {
+    let links = usize::from(current.identity.chain_len);
+    if links >= MAX_KEY_ROTATIONS {
+        return Err(format!(
+            "its key chain holds {MAX_KEY_ROTATIONS} rotations, the limit of one chain"
+        ));
+    }
+    let new_pubkey = derive_pubkey(new_seed);
+    let message = format_rotation_message(&current.identity.genesis, links as u32 + 1, &new_pubkey);
+    let signature = SigningKey::from_bytes(&current.seed).sign(&message);
+    let chain = current
+        .key_chain()
+        .unwrap_or(current.identity.genesis.as_slice());
+    let file = [
+        new_seed.as_slice(),
+        chain,
+        &new_pubkey,
+        &signature.to_bytes(),
+    ]
+    .concat();
+    parse_publisher_key_file(&file)?;
+    Ok(file)
+}
+
 /// Encodes and signs a canonical X.509v3 delegation certificate (`not_before` and `not_after` are Unix seconds).
 pub fn build_delegation(
     publisher_key: &[u8; 32],
@@ -168,6 +250,26 @@ pub fn build_delegation(
     server_pubkey: [u8; 32],
     sans: &[DelegationSan<'_>],
 ) -> Result<Vec<u8>, DelegationError> {
+    build_delegation_with_chain(
+        publisher_key,
+        serial,
+        not_before,
+        not_after,
+        server_pubkey,
+        sans,
+        None,
+    )
+}
+
+pub fn build_delegation_with_chain(
+    publisher_key: &[u8; 32],
+    serial: u64,
+    not_before: u64,
+    not_after: u64,
+    server_pubkey: [u8; 32],
+    sans: &[DelegationSan<'_>],
+    key_chain: Option<&[u8]>,
+) -> Result<Vec<u8>, DelegationError> {
     let signing_key = SigningKey::from_bytes(publisher_key);
     let params = DelegationParams {
         serial,
@@ -176,6 +278,7 @@ pub fn build_delegation(
         publisher_pubkey: signing_key.verifying_key().to_bytes(),
         server_pubkey,
         sans,
+        key_chain,
     };
     let mut tbs = [0; MAX_DELEGATION_TBS_LEN];
     let tbs_len = encode_delegation_tbs(&params, &mut tbs)?;
@@ -409,11 +512,11 @@ fn build_image(header: &NakHeader, guest: &GuestElf<'_>) -> Vec<u8> {
     image
 }
 
-fn write_tlv_record(image: &mut Vec<u8>, tag: u16, value: Option<&str>) {
+fn write_tlv_record(image: &mut Vec<u8>, tag: u16, value: Option<&[u8]>) {
     if let Some(value) = value {
         image.extend_from_slice(&tag.to_le_bytes());
         image.extend_from_slice(&(value.len() as u32).to_le_bytes());
-        image.extend_from_slice(value.as_bytes());
+        image.extend_from_slice(value);
     }
 }
 
@@ -521,6 +624,15 @@ fn read_pod<T: Pod>(bytes: &[u8], offset: usize, what: &'static str) -> Result<T
 
 fn round_up_to_page(size: u32) -> u32 {
     size.checked_next_multiple_of(OS_PAGE_SIZE).unwrap_or(size)
+}
+
+fn verify_ed25519_chain(chain: &[u8], active: &[u8; 32]) -> Result<PublisherIdentity, ChainError> {
+    verify_key_chain(chain, active, |signer, message, signature| {
+        let signer = VerifyingKey::from_bytes(signer).map_err(|_| ChainError::InvalidKey)?;
+        signer
+            .verify_strict(message, &Signature::from_bytes(signature))
+            .map_err(|_| ChainError::BadSignature)
+    })
 }
 
 #[cfg(test)]
@@ -676,7 +788,7 @@ mod tests {
         );
         let options = PackOptions {
             title: Some("Γεια"),
-            description: None,
+            ..PackOptions::default()
         };
         let records = 2 * TLV_HEADER_SIZE + "Γεια".len() + "Demo".len();
         assert_eq!(
@@ -693,8 +805,8 @@ mod tests {
             "a byte after the zero that ends the title of the manifest"
         );
         let options = PackOptions {
-            title: None,
             description: Some("left\u{202E}right"),
+            ..PackOptions::default()
         };
         assert_eq!(
             pack_with_options(&titled, &TEST_KEY, options).err(),
@@ -705,7 +817,7 @@ mod tests {
         );
         let options = PackOptions {
             title: Some("Done \u{E00B}"),
-            description: None,
+            ..PackOptions::default()
         };
         assert_eq!(
             pack_with_options(&titled, &TEST_KEY, options).err(),
@@ -713,6 +825,29 @@ mod tests {
                 '\u{E00B}'
             ))),
             "an icon of the Host in the title of the options"
+        );
+    }
+
+    #[test]
+    fn an_image_packed_with_a_key_chain_carries_it_and_a_chain_of_another_signing_key_is_refused() {
+        build_guests();
+        let elf = read_guest_elf("hello");
+        let genesis = parse_publisher_key_file(&TEST_KEY).unwrap();
+        let rotated =
+            parse_publisher_key_file(&rotate_key(&genesis, &[0x40; 32]).unwrap()).unwrap();
+        let options = PackOptions {
+            key_chain: rotated.key_chain(),
+            ..PackOptions::default()
+        };
+        let image = pack_with_options(&elf, &rotated.seed, options)
+            .unwrap()
+            .image;
+        let envelope = parse_nak_envelope(&image).unwrap();
+        assert_eq!(envelope.key_chain, rotated.key_chain());
+        assert_eq!(envelope.header.pubkey, rotated.identity.active);
+        assert_eq!(
+            pack_with_options(&elf, &TEST_KEY, options).err(),
+            Some(PackError::InvalidKeyChain(ChainError::ActiveMismatch))
         );
     }
 

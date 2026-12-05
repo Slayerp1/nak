@@ -15,8 +15,9 @@ use nak_abi::nak_file::{
     MAX_IMAGE_SIZE, MAX_SYM_SIZE, NAK_FILE_SUFFIX, NakHeader, SYM_FILE_SUFFIX, parse_nak_envelope,
     strip_sym_tag,
 };
+use nak_abi::rotation::PublisherIdentity;
 use nak_abi::wire::{MAX_CATALOG_SIZE, is_valid_slug};
-use nak_transport::verify_signed_manifest;
+use nak_transport::{ManifestCheckError, verify_signed_manifest};
 
 const ROOT_STEM: &str = "index";
 const DEVICE_NAMES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
@@ -44,7 +45,7 @@ pub(crate) struct Catalog {
 impl Catalog {
     pub(crate) fn load_folder(
         dir: &Path,
-        publisher: &[u8; 32],
+        publisher: &PublisherIdentity,
         notices: &mut Vec<String>,
     ) -> Result<Self, String> {
         let entries =
@@ -91,7 +92,7 @@ impl Catalog {
 
     pub(crate) fn load_file(
         path: &Path,
-        publisher: &[u8; 32],
+        publisher: &PublisherIdentity,
         notices: &mut Vec<String>,
     ) -> Result<Self, String> {
         let stem = read_single_file_stem(path)?;
@@ -130,12 +131,20 @@ impl Catalog {
         }
     }
 
-    fn build(mut loaded: Vec<LoadedApp>, publisher: &[u8; 32]) -> Result<Self, String> {
-        if let Some(other) = loaded.iter().find(|app| app.header.pubkey != *publisher) {
-            return Err(format!(
-                "{} is signed by a different publisher key than the server delegation",
-                other.file_name
-            ));
+    fn build(mut loaded: Vec<LoadedApp>, publisher: &PublisherIdentity) -> Result<Self, String> {
+        if let Some(other) = loaded.iter().find(|app| app.identity != *publisher) {
+            return Err(if other.identity.genesis == publisher.genesis {
+                format!(
+                    "{} and the server delegation are signed by different keys of one publisher, \
+                     so pack {} again with the key file that signs the delegation",
+                    other.file_name, other.file_name
+                )
+            } else {
+                format!(
+                    "{} is signed by a different publisher key than the server delegation",
+                    other.file_name
+                )
+            });
         }
         let mut apps_by_id = HashMap::with_capacity(loaded.len());
         for app in &loaded {
@@ -230,6 +239,7 @@ struct LoadedApp {
     app          : App,
     file_name    : String,
     header       : NakHeader,
+    identity     : PublisherIdentity,
     payload_hash : [u8; 32],
     tlv_start    : usize,
 }
@@ -244,8 +254,16 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
     let image = fs::read(path).map_err(|error| error.to_string())?;
     let envelope = parse_nak_envelope(&image).map_err(|error| format!("{error:?}"))?;
     let payload_hash: [u8; 32] = Sha256::digest(envelope.payload).into();
-    verify_signed_manifest(&envelope.header, &payload_hash, envelope.trailing_tlv)
-        .map_err(|_| "invalid Ed25519 signature".to_owned())?;
+    let identity = verify_signed_manifest(
+        &envelope.header,
+        &payload_hash,
+        envelope.trailing_tlv,
+        envelope.key_chain,
+    )
+    .map_err(|error| match error {
+        ManifestCheckError::InvalidKeyChain(error) => format!("invalid key chain ({error:?})"),
+        _ => "invalid Ed25519 signature".to_owned(),
+    })?;
     let header = envelope.header;
     let tlv_start = image.len() - envelope.trailing_tlv.len();
     let file_name = path
@@ -274,6 +292,7 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
         },
         file_name,
         header,
+        identity,
         payload_hash,
         tlv_start,
     })

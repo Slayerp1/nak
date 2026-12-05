@@ -1,4 +1,5 @@
-//! Shared Ed25519 signature verification for `nak/1` delegation certificates and `.nak` image manifests.
+//! Shared Ed25519 signature verification for `nak/1` delegation certificates, `.nak` image manifests and the key chain
+//! that either one carries from the genesis key of its publisher.
 //! Uses `ed25519-dalek` `verify_strict` to reject small-order public keys and signature `R` points.
 
 use core::hint::cold_path;
@@ -10,6 +11,7 @@ use nak_abi::nak_file::{
     MAX_DESCRIPTION_SIZE, MAX_TITLE_SIZE, NakHeader, PAYLOAD_HASH_SIZE, SIG_DOMAIN,
     SIGNED_HEADER_SIZE, SIGNED_PREFIX_SIZE, TLV_HEADER_SIZE,
 };
+use nak_abi::rotation::{ChainError, PublisherIdentity, verify_key_chain};
 
 const SIGNED_MESSAGE_STACK_SIZE: usize = 1024;
 
@@ -26,18 +28,26 @@ pub enum DelegationCheckError {
     BadSignature,
     NotYetValid { not_before: u64 },
     Expired { not_after: u64 },
+    InvalidKeyChain(ChainError),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ManifestCheckError {
     InvalidPublisherKey,
     BadSignature,
+    InvalidKeyChain(ChainError),
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct VerifiedDelegation<'a> {
+    pub delegation: ParsedDelegation<'a>,
+    pub identity: PublisherIdentity,
 }
 
 pub fn verify_delegation(
     der: &[u8],
     now_secs: u64,
-) -> Result<ParsedDelegation<'_>, DelegationCheckError> {
+) -> Result<VerifiedDelegation<'_>, DelegationCheckError> {
     let delegation = parse_delegation_cert(der).map_err(DelegationCheckError::Malformed)?;
     let publisher = VerifyingKey::from_bytes(&delegation.publisher_pubkey)
         .map_err(|_| DelegationCheckError::InvalidPublisherKey)?;
@@ -55,14 +65,21 @@ pub fn verify_delegation(
             not_after: delegation.not_after,
         });
     }
-    Ok(delegation)
+    let identity = verify_publisher_identity(delegation.key_chain, &delegation.publisher_pubkey)
+        .map_err(DelegationCheckError::InvalidKeyChain)?;
+    Ok(VerifiedDelegation {
+        delegation,
+        identity,
+    })
 }
 
+/// `key_chain` is the `TLV_TAG_KEY_CHAIN` record inside `trailing_tlv`, which the caller parsed.
 pub fn verify_signed_manifest(
     header: &NakHeader,
     payload_hash: &[u8; PAYLOAD_HASH_SIZE],
     trailing_tlv: &[u8],
-) -> Result<(), ManifestCheckError> {
+    key_chain: Option<&[u8]>,
+) -> Result<PublisherIdentity, ManifestCheckError> {
     let key = VerifyingKey::from_bytes(&header.pubkey)
         .map_err(|_| ManifestCheckError::InvalidPublisherKey)?;
     let signature = Signature::from_bytes(&header.signature);
@@ -86,7 +103,24 @@ pub fn verify_signed_manifest(
     hash.copy_from_slice(payload_hash);
     tlv.copy_from_slice(trailing_tlv);
     key.verify_strict(message, &signature)
-        .map_err(|_| ManifestCheckError::BadSignature)
+        .map_err(|_| ManifestCheckError::BadSignature)?;
+    verify_publisher_identity(key_chain, &header.pubkey)
+        .map_err(ManifestCheckError::InvalidKeyChain)
+}
+
+fn verify_publisher_identity(
+    key_chain: Option<&[u8]>,
+    active: &[u8; 32],
+) -> Result<PublisherIdentity, ChainError> {
+    let Some(chain) = key_chain else {
+        return Ok(PublisherIdentity::unrotated(*active));
+    };
+    verify_key_chain(chain, active, |signer, message, signature| {
+        let signer = VerifyingKey::from_bytes(signer).map_err(|_| ChainError::InvalidKey)?;
+        signer
+            .verify_strict(message, &Signature::from_bytes(signature))
+            .map_err(|_| ChainError::BadSignature)
+    })
 }
 
 #[cfg(test)]

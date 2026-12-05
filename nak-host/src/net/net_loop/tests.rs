@@ -14,7 +14,7 @@ use nak_transport::{FALLBACK_DELAY, build_server_tls_config};
 
 use super::*;
 use crate::net::job::LOAD_TIMEOUT;
-use crate::net::test_support::build_pin;
+use crate::net::test_support::{build_host_pin, build_pin};
 use crate::net::{KeySource, LoadPayload};
 use crate::sandbox::test_support::TEST_KEY;
 
@@ -41,21 +41,18 @@ fn a_lost_address_reports_a_tls_failure_and_moves_on_with_the_tcp_error_after_a_
     let tls = |alert: &str| Some(AttemptError::Tls(alert.to_owned()));
     let connect = |reason: &str| Some(AttemptError::Connect(reason.to_owned()));
     let earlier = Some(LoadError::Connect("earlier".to_owned()));
-    let saved = build_pin(OTHER_KEY);
+    let refused = LoadError::PinMismatch {
+        saved: build_host_pin(OTHER_KEY),
+        shown: [3; 32],
+        source: KeySource::Server,
+    };
     let rows = [
         (
             "a pin mismatch before a key mismatch",
-            Some(AttemptError::PinMismatch {
-                saved,
-                shown: [3; 32],
-            }),
+            Some(AttemptError::PinRefused(refused.clone())),
             Some(AttemptError::KeyMismatch),
             None,
-            LostStep::Fail(LoadError::PinMismatch {
-                saved,
-                shown: [3; 32],
-                source: KeySource::Server,
-            }),
+            LostStep::Fail(refused),
         ),
         (
             "a key mismatch before another TLS error",
@@ -395,7 +392,7 @@ fn a_tcp_server_of_another_key_than_the_pin_fails_the_load_before_its_request_an
         .start_job(1, &remote, Some(pin), JobKind::Load, rig.now);
     rig.run_until(|rig| rig.loads_len() == 1);
     let refused = LoadError::PinMismatch {
-        saved: pin,
+        saved: pin.host.unwrap(),
         shown: derive_pubkey(&TEST_KEY),
         source: KeySource::Server,
     };
@@ -422,7 +419,7 @@ fn a_job_whose_pin_refuses_a_live_connection_races_a_fresh_handshake_and_shows_i
         .start_job(2, &remote, Some(pin), JobKind::Load, rig.now);
     rig.run_until(|rig| rig.loads_len() == 1);
     let refused = LoadError::PinMismatch {
-        saved: pin,
+        saved: pin.host.unwrap(),
         shown: derive_pubkey(&TEST_KEY),
         source: KeySource::Server,
     };
@@ -450,7 +447,7 @@ fn a_job_with_half_its_reply_gets_one_result_when_a_pinned_job_retires_its_conne
     let mut results = rig.take_results();
     results.sort_by_key(|(ticket, _)| *ticket);
     let refused = LoadError::PinMismatch {
-        saved: pin,
+        saved: pin.host.unwrap(),
         shown: derive_pubkey(&TEST_KEY),
         source: KeySource::Server,
     };
@@ -567,11 +564,14 @@ fn a_config_that_meets_a_second_key_on_quic_is_dropped() {
     };
     let mut cache = ConfigCache::new(Arc::new(SystemClock));
     cache.find_or_build(&key, NOW_SECS).unwrap();
-    cache.record_identity(&key, [1; 32], Transport::Quic);
-    assert_eq!(cache.entries[&key].last_identity, Some([1; 32]));
-    cache.record_identity(&key, [1; 32], Transport::Quic);
+    cache.record_identity(&key, PublisherIdentity::unrotated([1; 32]), Transport::Quic);
+    assert_eq!(
+        cache.entries[&key].last_identity,
+        Some(PublisherIdentity::unrotated([1; 32]))
+    );
+    cache.record_identity(&key, PublisherIdentity::unrotated([1; 32]), Transport::Quic);
     assert!(cache.entries.contains_key(&key));
-    cache.record_identity(&key, [2; 32], Transport::Quic);
+    cache.record_identity(&key, PublisherIdentity::unrotated([2; 32]), Transport::Quic);
     assert!(!cache.entries.contains_key(&key));
 }
 

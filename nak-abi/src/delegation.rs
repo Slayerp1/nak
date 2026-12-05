@@ -1,12 +1,15 @@
 //! Canonical DER encoder and parser for the X.509v3 leaf delegating a server TLS key under an offline publisher key.
 //! Parsing round-trips against the encoder so every valid delegation has one unique byte representation.
 
+use crate::rotation::{ChainError, MAX_KEY_CHAIN_SIZE, validate_chain_signer};
+
 /// Maximum Subject Alternative Name entries allowed in one delegation certificate.
 pub const MAX_DELEGATION_SANS: usize = 8;
 /// Maximum byte length of a DNS name in a delegation SAN (RFC 1035 limit).
 pub const MAX_DNS_NAME_LEN: usize = 253;
-/// Maximum `tbsCertificate` byte length, sized to hold eight max-length DNS SANs.
-pub const MAX_DELEGATION_TBS_LEN: usize = 2560;
+/// Maximum `tbsCertificate` byte length, sized to hold eight max-length DNS SANs and a key chain of
+/// `MAX_KEY_ROTATIONS` links in its extension.
+pub const MAX_DELEGATION_TBS_LEN: usize = 2656 + MAX_KEY_CHAIN_SIZE;
 /// Maximum DER byte length of a signed delegation certificate, covering `MAX_DELEGATION_TBS_LEN` and signature wrapper.
 pub const MAX_DELEGATION_CERT_LEN: usize = MAX_DELEGATION_TBS_LEN + 128;
 /// UTF-8 issuer Common Name embedded in every delegation certificate.
@@ -76,6 +79,12 @@ const AKI_PREFIX: [u8; 13] = [
     0x80,
     0x20,
 ];
+// The OID 2.25.99354029547267441069601160263402906978 of the key chain extension, under the UUID arc of ITU-T X.667.
+// The extension is non-critical, so rustls-webpki 0.103.17 accepts the leaf when nakd builds its TLS config.
+const KEY_CHAIN_OID: [u8; 22] = [
+    0x06, 0x14, 0x69, 0x81, 0x95, 0xBE, 0xF1, 0xF6, 0xDF, 0x9E, 0xC2, 0xAB, 0xE7, 0xB6, 0xB2, 0x9C,
+    0x9C, 0xB9, 0x9E, 0xA7, 0xCA, 0x62,
+];
 const SIGNATURE_PREFIX: [u8; 3] = [0x03, 0x41, 0x00];
 const UTC_TIME_DIGITS: usize = 12;
 const GENERALIZED_TIME_DIGITS: usize = 14;
@@ -118,6 +127,8 @@ pub struct DelegationParams<'a> {
     pub server_pubkey    : [u8; 32],
     /// Between 1 and `MAX_DELEGATION_SANS` Subject Alternative Names bound to the server key.
     pub sans             : &'a [DelegationSan<'a>],
+    /// The key chain from the genesis key to `publisher_pubkey`, written after `authorityKeyIdentifier` when present.
+    pub key_chain        : Option<&'a [u8]>,
 }
 
 /// Parsed delegation fields whose publisher signature has not been verified yet.
@@ -138,6 +149,9 @@ pub struct ParsedDelegation<'a> {
     pub publisher_sig    : [u8; 64],
     /// Exact canonical DER slice of `tbsCertificate` that callers verify with `publisher_pubkey` and `publisher_sig`.
     pub tbs_der          : &'a [u8],
+    /// The key chain from the genesis key to `publisher_pubkey`, whose shape and last key the parse checked.
+    /// Callers verify its signatures before they trust its genesis key.
+    pub key_chain        : Option<&'a [u8]>,
     sans                 : [DelegationSan<'a>; MAX_DELEGATION_SANS],
     san_count            : usize,
 }
@@ -175,6 +189,8 @@ pub enum DelegationError {
     Malformed,
     /// The DER parsed, but re-encoding its fields produces different bytes.
     NotCanonical,
+    /// The key chain fails its shape or ends at another key than `publisher_pubkey`.
+    InvalidKeyChain(ChainError),
 }
 
 /// Checks that `name` is a lowercase ASCII LDH DNS name within `MAX_DNS_NAME_LEN` bytes whose final label
@@ -232,7 +248,15 @@ pub fn encode_delegation_tbs(
     let san_octets_len = calculate_tlv_size(names_len);
     let san_len = SAN_OID_AND_CRITICAL.len() + calculate_tlv_size(san_octets_len);
     let aki_len = AKI_PREFIX.len() + 32;
-    let extensions_len = calculate_tlv_size(san_len) + aki_len;
+    let key_chain_len = match params.key_chain {
+        Some(chain) => {
+            validate_chain_signer(chain, &params.publisher_pubkey)
+                .map_err(DelegationError::InvalidKeyChain)?;
+            calculate_tlv_size(KEY_CHAIN_OID.len() + calculate_tlv_size(chain.len()))
+        }
+        None => 0,
+    };
+    let extensions_len = calculate_tlv_size(san_len) + aki_len + key_chain_len;
     let tbs_len = VERSION_V3.len()
         + calculate_tlv_size(serial.bytes().len())
         + ED25519_ALGORITHM.len()
@@ -279,6 +303,15 @@ pub fn encode_delegation_tbs(
     }
     writer.write_bytes(&AKI_PREFIX)?;
     writer.write_bytes(&params.publisher_pubkey)?;
+    if let Some(chain) = params.key_chain {
+        writer.write_header(
+            TAG_SEQUENCE,
+            KEY_CHAIN_OID.len() + calculate_tlv_size(chain.len()),
+        )?;
+        writer.write_bytes(&KEY_CHAIN_OID)?;
+        writer.write_header(TAG_OCTET_STRING, chain.len())?;
+        writer.write_bytes(chain)?;
+    }
     Ok(writer.at)
 }
 
@@ -359,6 +392,15 @@ pub fn parse_delegation_cert(der: &[u8]) -> Result<ParsedDelegation<'_>, Delegat
     }
     extensions.expect_bytes(&AKI_PREFIX)?;
     let publisher_pubkey = extensions.read_array::<32>()?;
+    let key_chain = if extensions.rest.is_empty() {
+        None
+    } else {
+        let mut key_chain_extension = extensions.read_nested(TAG_SEQUENCE)?;
+        key_chain_extension.expect_bytes(&KEY_CHAIN_OID)?;
+        let chain = key_chain_extension.read_value(TAG_OCTET_STRING)?;
+        key_chain_extension.finish()?;
+        Some(chain)
+    };
     extensions.finish()?;
 
     let parsed = ParsedDelegation {
@@ -369,6 +411,7 @@ pub fn parse_delegation_cert(der: &[u8]) -> Result<ParsedDelegation<'_>, Delegat
         server_pubkey,
         publisher_sig,
         tbs_der: tbs.encoded,
+        key_chain,
         sans,
         san_count,
     };
@@ -379,6 +422,7 @@ pub fn parse_delegation_cert(der: &[u8]) -> Result<ParsedDelegation<'_>, Delegat
         publisher_pubkey,
         server_pubkey,
         sans: parsed.sans(),
+        key_chain,
     };
     let mut canonical = [0; MAX_DELEGATION_TBS_LEN];
     let canonical_len = encode_delegation_tbs(&params, &mut canonical)?;

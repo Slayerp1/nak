@@ -4,6 +4,7 @@ use std::vec;
 use std::vec::Vec;
 
 use super::*;
+use crate::rotation::{MAX_KEY_CHAIN_SIZE, ROTATION_LINK_SIZE};
 
 const PUBLISHER: [u8; 32] = [0xA1; 32];
 const SERVER: [u8; 32] = [0xB2; 32];
@@ -50,6 +51,7 @@ fn a_delegation_reads_back_every_field_and_matches_an_independent_encoding() {
                 publisher_pubkey: PUBLISHER,
                 server_pubkey: SERVER,
                 sans: &SANS[..san_count],
+                key_chain: None,
             };
             let cert = build_cert(&params);
             let parsed = parse_delegation_cert(&cert).unwrap();
@@ -78,13 +80,22 @@ fn a_delegation_reads_back_every_field_and_matches_an_independent_encoding() {
         + "."
         + &"d".repeat(61);
     let longest = [DelegationSan::Dns(&longest); MAX_DELEGATION_SANS];
+    let mut longest_chain = vec![0; MAX_KEY_CHAIN_SIZE];
+    longest_chain[..32].fill(1);
+    for (link, key) in longest_chain[32..].chunks_mut(ROTATION_LINK_SIZE).zip(2..) {
+        link[..32].fill(key);
+    }
+    longest_chain[MAX_KEY_CHAIN_SIZE - ROTATION_LINK_SIZE..][..32].copy_from_slice(&PUBLISHER);
     let cert = build_cert(&DelegationParams {
         serial: u64::MAX,
         sans: &longest,
+        key_chain: Some(&longest_chain),
         ..build_params()
     });
     assert!(cert.len() <= MAX_DELEGATION_CERT_LEN);
-    assert_eq!(parse_delegation_cert(&cert).unwrap().sans(), &longest);
+    let parsed = parse_delegation_cert(&cert).unwrap();
+    assert_eq!(parsed.sans(), &longest);
+    assert_eq!(parsed.key_chain, Some(longest_chain.as_slice()));
 }
 
 #[test]
@@ -102,6 +113,7 @@ fn a_delegation_with_any_other_encoding_is_refused() {
                 publisher_pubkey: parsed.publisher_pubkey,
                 server_pubkey: parsed.server_pubkey,
                 sans: parsed.sans(),
+                key_chain: parsed.key_chain,
             };
             let mut tbs = [0; MAX_DELEGATION_TBS_LEN];
             let tbs_len = encode_delegation_tbs(&read, &mut tbs).unwrap();
@@ -394,6 +406,7 @@ fn build_params() -> DelegationParams<'static> {
         publisher_pubkey: PUBLISHER,
         server_pubkey: SERVER,
         sans: &SANS[..3],
+        key_chain: None,
     }
 }
 

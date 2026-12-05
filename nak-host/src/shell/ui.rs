@@ -768,6 +768,14 @@ fn write_key_popover(
         ui.container(column, |ui| {
             write_key(ui, "Publisher key", &key.genesis);
             ui.text(text, format_key_sentence(key, remote).as_str());
+            match key.rotations {
+                0 => {}
+                1 => ui.text(text, "This publisher rotated its signing key once."),
+                rotations => ui.text(
+                    text,
+                    format!("This publisher rotated its signing key {rotations} times.").as_str(),
+                ),
+            }
             for line in same_key
                 .map(format_same_key)
                 .into_iter()
@@ -797,6 +805,9 @@ fn format_key_sentence(key: &PublisherKey, remote: Option<&RemoteAddress>) -> St
         ),
         KeyStatus::Verified => format!("The link included this key, and {host} matched it."),
         KeyStatus::Unsaved => "Keys of local addresses are not saved.".to_owned(),
+        KeyStatus::File if key.rotations > 0 => {
+            "This file is signed by a later key of this publisher.".to_owned()
+        }
         KeyStatus::File => "This file is signed with this key.".to_owned(),
     }
 }

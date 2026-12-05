@@ -314,7 +314,7 @@ fn a_quic_server_of_another_key_than_the_pin_fails_before_a_stream_and_takes_its
     rig.exchange_quic();
     rig.turn();
     let refused = LoadError::PinMismatch {
-        saved: pin,
+        saved: pin.host.unwrap(),
         shown: derive_pubkey(&OTHER_PUBLISHER_KEY),
         source: KeySource::Server,
     };
@@ -848,7 +848,7 @@ impl Rig {
         );
     }
 
-    fn race_on_cached_config(&mut self, jobs: Vec<Job>, pin: Option<HostPin>) {
+    fn race_on_cached_config(&mut self, jobs: Vec<Job>, pin: Option<PinExpectation>) {
         let config = self.find_cached_quic_config();
         self.race(jobs, config);
         self.find_origin().pin = pin;

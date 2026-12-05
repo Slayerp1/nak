@@ -1,5 +1,6 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use nak_abi::rotation::PublisherIdentity;
 use nak_abi::wire::{
     MAX_RESPONSE_LEN, MAX_SQE_META_PAIRS, MAX_UPSTREAM_META_LEN, MAX_UPSTREAM_META_PAIRS,
     OUTCOME_OK, WIRE_OP_QUERY, WIRE_OP_STREAM, validate_meta_bytes,
@@ -133,7 +134,7 @@ fn a_prefix_matches_its_path_and_the_paths_under_it_byte_for_byte() {
 fn an_upstream_needs_an_app_of_the_catalog_and_is_the_one_dynamic_backend_of_its_app() {
     let dir = TempDir::create("upstream-apps");
     dir.write("hello.nak", &build_image(&PUBLISHER_KEY, Some("hello")));
-    let publisher = derive_pubkey(&PUBLISHER_KEY);
+    let publisher = PublisherIdentity::unrotated(derive_pubkey(&PUBLISHER_KEY));
     let bare = Catalog::load_folder(dir.path(), &publisher, &mut Vec::new()).unwrap();
     let parse = |catalog: &Catalog, texts: &[&str]| {
         let texts: Vec<String> = texts.iter().map(|text| (*text).to_owned()).collect();

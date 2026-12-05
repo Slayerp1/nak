@@ -10,12 +10,13 @@ use crate::console::ConsoleLog;
 use crate::input_region::Completion;
 use crate::layout::SqeEntry;
 use crate::net::{CallRequest, CallResult, MAX_UTF8_LEN, NetClient, RemoteAddress, find_whole_len};
-use crate::pins::HostPin;
+use crate::pins::PinExpectation;
 use nak_abi::queue::{
     CQE_MORE, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, Cqe, MAX_IN_FLIGHT_OPS,
     MAX_OPEN_STREAMS, MAX_TIMEOUT_MS, MAX_WAITING_CQES, OP_ACTION, OP_CANCEL, OP_QUERY,
     OP_STREAM_OPEN, OP_STREAM_READ, SQE_DROP_ERROR_BODY, Sqe,
 };
+use nak_abi::rotation::PublisherIdentity;
 use nak_abi::route::split_route;
 use nak_abi::wire::{
     CONTENT_UTF8, MAX_HELD_SEND_BYTES, MAX_RESPONSE_LEN, MAX_SQE_META_PAIRS, MAX_SQE_RECV_LEN,
@@ -38,7 +39,7 @@ static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 pub struct CallOrigin {
     pub net: NetClient,
     pub remote: RemoteAddress,
-    pub pin: Option<HostPin>,
+    pub pin: Option<PinExpectation>,
     pub slug: String,
 }
 
@@ -98,6 +99,20 @@ impl GuestNet {
 
     pub(crate) fn has_open_calls(&self) -> bool {
         !self.ops.is_empty()
+    }
+
+    /// Gives the calls of this guest the key position that the store moved to or took, when it is of the publisher of
+    /// the guest.
+    pub(crate) fn move_position(&mut self, position: PublisherIdentity) {
+        let Some(origin) = &mut self.origin else {
+            return;
+        };
+        let Some(PinExpectation { host, .. }) = origin.pin else {
+            return;
+        };
+        if host.is_some_and(|host| host.genesis == position.genesis) {
+            origin.pin = PinExpectation::new(host, Some(position));
+        }
     }
 
     pub(crate) fn has_origin(&self) -> bool {

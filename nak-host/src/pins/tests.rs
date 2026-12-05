@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use super::*;
 use crate::data_dir::lock_file;
 use crate::data_dir::tests::TempDir;
+use crate::sandbox::test_support::test_header;
 
 pub(crate) const PINNED_SECS: u64 = 1_796_259_600;
 const LATER_SECS: u64 = PINNED_SECS + 5 * SECS_PER_DAY;
@@ -14,7 +15,6 @@ const EXTRA: [u8; 5] = [1, 2, 3, 4, 5];
 const UNKNOWN_KIND: u16 = 9;
 const UNKNOWN_PAYLOAD_LEN: usize = u16::MAX as usize;
 const CAP_MARGIN: usize = 64;
-const KEY_POSITION_KIND: u16 = 3;
 const PUBLIC_ADDRESS: &str = "nak://example.org/app";
 const APP_A: AppKey = AppKey {
     genesis: KEY_A,
@@ -42,14 +42,9 @@ pub(crate) fn record(
         .unwrap()
 }
 
+/// An image whose envelope parses, with an unsigned payload of one word, since the store reads a verified image.
 pub(crate) fn build_test_image(genesis: [u8; 32], app_version: u32) -> Vec<u8> {
-    let header = NakHeader {
-        pubkey: genesis,
-        app_id: APP_ID,
-        app_version,
-        ..bytemuck::Zeroable::zeroed()
-    };
-    bytemuck::bytes_of(&header).to_vec()
+    build_app_image(genesis, APP_ID, app_version)
 }
 
 // Catches a store whose bytes on disk read back as other pins than the ones it holds, and a repeat visit that writes the file
@@ -82,7 +77,7 @@ fn every_damaged_form_of_the_file_fails_every_nak_address() {
     let mut wrong_checksum = encode_file(&[(KIND_HOST_PIN, pin.clone())]);
     *wrong_checksum.last_mut().unwrap() ^= 1;
     let past_trailer = encode_file_with(1, 1, &[[1, 0, 200, 0].as_slice(), &[0; 10]].concat());
-    let rows: [(&str, Vec<u8>); 19] = [
+    let rows: [(&str, Vec<u8>); 23] = [
         ("0 bytes", Vec::new()),
         ("under 16 bytes", MAGIC.to_vec()),
         ("a wrong magic", wrong_magic),
@@ -135,6 +130,28 @@ fn every_damaged_form_of_the_file_fails_every_nak_address() {
             encode_file(&[(KIND_HOST_PIN, build_host_pin("::ffff:1.1.1.1", 443, KEY_A))]),
         ),
         ("a file past 16 MiB", vec![0; MAX_FILE_LEN + 1]),
+        (
+            "a key position shorter than its fields",
+            encode_file(&[(
+                KIND_KEY_POSITION,
+                build_key_position(KEY_A, KEY_B, 1)[..65].to_vec(),
+            )]),
+        ),
+        (
+            "a key position without a link",
+            encode_file(&[(KIND_KEY_POSITION, build_key_position(KEY_A, KEY_B, 0))]),
+        ),
+        (
+            "a key position whose signing key is its genesis key",
+            encode_file(&[(KIND_KEY_POSITION, build_key_position(KEY_A, KEY_A, 1))]),
+        ),
+        (
+            "two key positions of one genesis key",
+            encode_file(&[
+                (KIND_KEY_POSITION, build_key_position(KEY_A, KEY_B, 1)),
+                (KIND_KEY_POSITION, build_key_position(KEY_A, KEY_B, 2)),
+            ]),
+        ),
     ];
     let remote = parse_remote(PUBLIC_ADDRESS);
     for (name, bytes) in rows {
@@ -236,15 +253,13 @@ fn a_file_of_a_newer_reader_version_closes_nak_addresses_and_keeps_its_bytes() {
 fn unknown_records_and_the_bytes_after_known_fields_survive_a_write_of_this_build() {
     let dir = TempDir::create("pins-unknown-records");
     let unknown = vec![0xee; 12];
-    let mut key_position = KEY_A.to_vec();
-    key_position.extend_from_slice(&KEY_B);
-    key_position.extend_from_slice(&40u16.to_le_bytes());
+    let longer_position = [&KEY_A[..], &KEY_B, &40u16.to_le_bytes(), &EXTRA].concat();
     let longer_pin = [build_host_pin("example.org", 443, KEY_A), EXTRA.to_vec()].concat();
     let private_pin = build_host_pin("192.168.1.5", 443, KEY_B);
     let mut file = encode_file(&[
         (UNKNOWN_KIND, unknown.clone()),
         (KIND_HOST_PIN, longer_pin.clone()),
-        (KEY_POSITION_KIND, key_position.clone()),
+        (KIND_KEY_POSITION, longer_position.clone()),
         (KIND_HOST_PIN, private_pin),
     ]);
     file[12..16].copy_from_slice(&[9, 8, 7, 6]);
@@ -264,19 +279,18 @@ fn unknown_records_and_the_bytes_after_known_fields_survive_a_write_of_this_buil
     store.wait_for_writes();
     let written = read_file(&dir);
     assert_eq!(written[12..16], [9, 8, 7, 6]);
-    let unknown_run = [
-        encode_record(UNKNOWN_KIND, &unknown),
-        encode_record(KEY_POSITION_KIND, &key_position),
-    ]
-    .concat();
     let records_end = written.len() - TRAILER_LEN;
-    assert!(written[..records_end].ends_with(&unknown_run));
-    let longer_run = encode_record(KIND_HOST_PIN, &longer_pin);
-    assert!(
-        written
-            .windows(longer_run.len())
-            .any(|run| run == longer_run)
-    );
+    assert!(written[..records_end].ends_with(&encode_record(UNKNOWN_KIND, &unknown)));
+    for longer_run in [
+        encode_record(KIND_HOST_PIN, &longer_pin),
+        encode_record(KIND_KEY_POSITION, &longer_position),
+    ] {
+        assert!(
+            written
+                .windows(longer_run.len())
+                .any(|run| run == longer_run)
+        );
+    }
 }
 
 // Catches a new key that takes over the fields a newer writer recorded for the old one, and a raised floor that drops them
@@ -294,7 +308,7 @@ fn a_trusted_key_drops_the_extra_bytes_of_the_old_pin_and_a_raised_floor_keeps_i
         Ok(KeyStatus::Pinned)
     );
     store.wait_for_writes();
-    store.trust_key(&remote, KEY_B);
+    trust_server_key(&mut store, &remote, KEY_B);
     store.wait_for_writes();
     let pins = Pins::parse(&read_file(&dir)).unwrap();
     let host = HostKey::from_remote(&remote);
@@ -372,14 +386,14 @@ fn a_write_in_flight_keeps_its_pin_and_a_failed_write_goes_out_again_ahead_of_th
     assert!(first.write_error().is_some());
     assert!(first.check_load(&four).unwrap().is_some());
     assert!(first.check_load(&one).unwrap().is_some());
-    first.trust_key(&four, KEY_B);
+    trust_server_key(&mut first, &four, KEY_B);
     first.wait_for_writes();
     assert!(matches!(
         first.pending[..],
         [PinChange::PinHost { .. }, PinChange::ReplaceHostPin { .. }]
     ));
     fs::remove_dir(&temporary).unwrap();
-    first.trust_key(&four, [0xc3; 32]);
+    trust_server_key(&mut first, &four, [0xc3; 32]);
     first.wait_for_writes();
     assert_eq!(first.write_error(), None);
     let pins = Pins::parse(&read_file(&dir)).unwrap();
@@ -404,7 +418,10 @@ fn a_change_whose_write_failed_reaches_the_file_when_the_store_drops() {
     fs::remove_dir(&temporary).unwrap();
     drop(store);
     let saved = open_store(&dir).check_load(&remote).unwrap();
-    assert_eq!(saved.map(|pin| pin.genesis), Some(KEY_A));
+    assert_eq!(
+        saved.and_then(|pin| pin.host).map(|pin| pin.genesis),
+        Some(KEY_A)
+    );
 }
 
 // Catches a store past 16 MiB that replaces a valid file with one the next run reads as damaged
@@ -448,7 +465,10 @@ fn a_valid_file_put_back_over_a_damaged_one_reads_again() {
         assert!(store.check_load(&remote).is_err());
         fs::write(&path, &valid).unwrap();
         let saved = store.check_load(&remote).unwrap();
-        assert_eq!(saved.map(|pin| pin.genesis), Some(KEY_A));
+        assert_eq!(
+            saved.and_then(|pin| pin.host).map(|pin| pin.genesis),
+            Some(KEY_A)
+        );
     }
 }
 
@@ -465,14 +485,8 @@ fn the_same_key_names_the_other_hosts_with_their_ports_and_counts_the_other_apps
         None
     );
     record(&mut store, &second, KEY_A, 1);
-    let other_app = NakHeader {
-        pubkey: KEY_A,
-        app_id: OTHER_APP_ID,
-        app_version: 1,
-        ..bytemuck::Zeroable::zeroed()
-    };
     store
-        .record_load(&second, bytemuck::bytes_of(&other_app))
+        .record_load(&second, &build_app_image(KEY_A, OTHER_APP_ID, 1))
         .unwrap();
     let expected = SameKey {
         first_host: Some("nak-labs.org".to_owned()),
@@ -541,18 +555,25 @@ fn a_catalog_pins_its_host_without_a_floor_and_checks_the_saved_key() {
     let dir = TempDir::create("pins-record-host");
     let mut store = open_store(&dir);
     let remote = parse_remote("nak://example.org/");
-    assert_eq!(store.record_host(&remote, KEY_A), Ok(KeyStatus::FirstVisit));
+    assert_eq!(
+        store.record_host(&remote, &PublisherChain::from_chain(KEY_A, None)),
+        Ok(KeyStatus::FirstVisit)
+    );
     store.wait_for_writes();
     let mut reread = open_store(&dir);
     assert_eq!(
-        reread.check_load(&remote).unwrap().map(|pin| pin.genesis),
+        reread
+            .check_load(&remote)
+            .unwrap()
+            .and_then(|pin| pin.host)
+            .map(|pin| pin.genesis),
         Some(KEY_A)
     );
     assert!(reread.pins.floors.is_empty());
     let app = parse_remote(PUBLIC_ADDRESS);
     assert_eq!(record(&mut reread, &app, KEY_A, 1), KeyStatus::Pinned);
     assert!(matches!(
-        reread.record_host(&remote, KEY_B),
+        reread.record_host(&remote, &PublisherChain::from_chain(KEY_B, None)),
         Err(LoadError::PinMismatch {
             source: KeySource::Server,
             ..
@@ -561,7 +582,10 @@ fn a_catalog_pins_its_host_without_a_floor_and_checks_the_saved_key() {
     let local_dir = TempDir::create("pins-record-host-local");
     let mut local = open_store(&local_dir);
     let loopback = parse_remote("nak://127.0.0.1:9000/");
-    assert_eq!(local.record_host(&loopback, KEY_A), Ok(KeyStatus::Unsaved));
+    assert_eq!(
+        local.record_host(&loopback, &PublisherChain::from_chain(KEY_A, None)),
+        Ok(KeyStatus::Unsaved)
+    );
     local.wait_for_writes();
     assert!(!local_dir.path.join(PINS_FILE_NAME).exists());
 }
@@ -664,10 +688,10 @@ fn the_date_of_a_pin_is_its_utc_day_and_a_replaced_pin_carries_the_time_of_the_r
     record(&mut store, &remote, KEY_A, 1);
     store.wait_for_writes();
     store.read_unix_secs = || LATER_SECS;
-    store.trust_key(&remote, KEY_B);
+    trust_server_key(&mut store, &remote, KEY_B);
     store.wait_for_writes();
     let pin = store.check_load(&remote).unwrap().unwrap();
-    assert_eq!(pin.pinned_at, LATER_SECS);
+    assert_eq!(pin.host.unwrap().pinned_at, LATER_SECS);
 }
 
 // Catches a window that misses a change of another window that kept the length of the file
@@ -682,10 +706,19 @@ fn a_change_of_the_same_length_by_another_window_is_seen_through_the_trailer() {
     let length = read_file(&dir).len();
     record(&mut second, &remote, KEY_A, 2);
     second.wait_for_writes();
-    second.trust_key(&remote, KEY_B);
+    trust_server_key(&mut second, &remote, KEY_B);
     second.wait_for_writes();
     assert_eq!(read_file(&dir).len(), length);
-    assert_eq!(first.check_load(&remote).unwrap().unwrap().genesis, KEY_B);
+    assert_eq!(
+        first
+            .check_load(&remote)
+            .unwrap()
+            .unwrap()
+            .host
+            .unwrap()
+            .genesis,
+        KEY_B
+    );
     let app = APP_A;
     assert_eq!(first.pins.floors[&app].value, 2);
 }
@@ -701,7 +734,7 @@ fn a_press_on_a_stale_page_leaves_the_store_and_setting_aside_drops_only_a_damag
     store.wait_for_writes();
     let damaged = b"damaged by another window".to_vec();
     fs::write(dir.path.join(PINS_FILE_NAME), &damaged).unwrap();
-    store.trust_key(&remote, KEY_B);
+    trust_server_key(&mut store, &remote, KEY_B);
     assert!(store.in_flight.is_none());
     assert!(store.pending.is_empty());
     assert!(matches!(
@@ -722,7 +755,7 @@ fn a_press_on_a_stale_page_leaves_the_store_and_setting_aside_drops_only_a_damag
     assert_eq!(store.pending.len(), 2);
 
     fs::write(dir.path.join(PINS_FILE_NAME), &damaged).unwrap();
-    store.trust_key(&remote, KEY_B);
+    trust_server_key(&mut store, &remote, KEY_B);
     assert!(store.check_load(&remote).is_err());
     store.set_damaged_file_aside().unwrap();
     assert!(store.pending.is_empty());
@@ -750,6 +783,181 @@ fn a_file_damaged_under_the_writer_damages_the_store_and_its_batch_lands_once_th
     store.wait_for_writes();
     let pins = Pins::parse(&read_file(&dir)).unwrap();
     assert_eq!(pins.hosts.len(), 2);
+}
+
+// Catches a store that does not follow a handover, or lets an older signing key or a second handover from the old key
+// through on a host it knows or on one it meets for the first time
+#[test]
+fn a_store_follows_a_handover_and_refuses_an_older_signing_key_and_a_fork_on_every_host() {
+    let dir = TempDir::create("pins-key-position");
+    let mut store = open_store(&dir);
+    let remote = parse_remote(PUBLIC_ADDRESS);
+    let other = parse_remote("nak://other.example.org/app");
+    let [k0, k1, k2, k3, fork] = [KEY_A, KEY_B, [0xc3; 32], [0xd4; 32], [0xe5; 32]];
+    let id = build_chain_identity;
+    assert_eq!(
+        store.record_host(&remote, &id(&[k0])),
+        Ok(KeyStatus::FirstVisit)
+    );
+    assert_eq!(
+        store.record_host(&remote, &id(&[k0, k1])),
+        Ok(KeyStatus::Pinned)
+    );
+    store.wait_for_writes();
+    let written = Pins::parse(&read_file(&dir)).unwrap();
+    assert_eq!(written.positions[&k0].value, id(&[k0, k1]).id);
+    assert_eq!(written, store.pins);
+
+    let refusals = [
+        ("the old signing key", &remote, id(&[k0]), true),
+        ("the old signing key on a new host", &other, id(&[k0]), true),
+        (
+            "a second handover from the old key",
+            &remote,
+            id(&[k0, fork]),
+            false,
+        ),
+        (
+            "a handover after a fork",
+            &remote,
+            id(&[k0, fork, k2]),
+            false,
+        ),
+    ];
+    for (name, remote, shown, is_downgrade) in refusals {
+        let refused = LoadError::KeyPositionConflict {
+            saved_signing_key: k1,
+            shown: shown.id,
+            is_downgrade,
+        };
+        assert_eq!(store.record_host(remote, &shown), Err(refused), "{name}");
+    }
+    assert_eq!(store.check_load(&other), Ok(None));
+
+    assert_eq!(
+        store.record_host(&remote, &id(&[k0, k1, k2, k3])),
+        Ok(KeyStatus::Pinned),
+        "a jump of two handovers through the key between"
+    );
+    let forked = id(&[k0, k1, k2, fork]);
+    let refused = store.record_host(&remote, &forked).unwrap_err();
+    assert!(matches!(
+        refused,
+        LoadError::KeyPositionConflict {
+            is_downgrade: false,
+            ..
+        }
+    ));
+    store.trust_key(&remote, &refused);
+    assert_eq!(store.record_host(&remote, &forked), Ok(KeyStatus::Pinned));
+    store.wait_for_writes();
+    let written = Pins::parse(&read_file(&dir)).unwrap();
+    assert_eq!(written.positions[&k0].value, forked.id);
+
+    let mut jump = build_memory_pins();
+    assert_eq!(
+        jump.record_host(&remote, &id(&[k0])),
+        Ok(KeyStatus::FirstVisit)
+    );
+    assert_eq!(
+        jump.record_host(&remote, &id(&[k0, k1, k2])),
+        Ok(KeyStatus::Pinned)
+    );
+    assert!(matches!(
+        jump.record_host(&remote, &id(&[k0, k1])),
+        Err(LoadError::KeyPositionConflict {
+            is_downgrade: true,
+            ..
+        })
+    ));
+}
+
+// Catches a window that checked a fork against the position it read before another window moved it, and that writes
+// the fork over the newer position under the lock of the file
+#[test]
+fn a_window_that_read_an_older_position_does_not_move_the_saved_position_to_a_fork() {
+    let dir = TempDir::create("pins-stale-position");
+    let mut first = open_store(&dir);
+    let mut second = open_store(&dir);
+    let remote = parse_remote(PUBLIC_ADDRESS);
+    let other = parse_remote("nak://other.example.org/app");
+    let [k0, k1, k2, f2, f3] = [KEY_A, KEY_B, [0xc3; 32], [0xd4; 32], [0xe5; 32]];
+    let id = build_chain_identity;
+    first.record_host(&remote, &id(&[k0, k1])).unwrap();
+    first.wait_for_writes();
+    assert!(second.check_load(&remote).unwrap().is_some());
+    let lock = take_file_lock(&dir);
+    second.record_host(&other, &id(&[k0, k1])).unwrap();
+    assert_eq!(
+        second.record_host(&remote, &id(&[k0, k1, f2, f3])),
+        Ok(KeyStatus::Pinned)
+    );
+    first.record_host(&remote, &id(&[k0, k1, k2])).unwrap();
+    drop(lock);
+    first.wait_for_writes();
+    second.wait_for_writes();
+    let written = Pins::parse(&read_file(&dir)).unwrap();
+    assert_eq!(written.positions[&k0].value, id(&[k0, k1, k2]).id);
+}
+
+// Catches a Trust this key pressed on a page built before the store moved, which writes the key of that page over the
+// newer pin or position
+#[test]
+fn a_trust_on_a_page_the_store_moved_past_changes_no_saved_key() {
+    let mut store = build_memory_pins();
+    let remote = parse_remote(PUBLIC_ADDRESS);
+    let [k0, k1, k2, fork] = [KEY_A, KEY_B, [0xc3; 32], [0xe5; 32]];
+    let id = build_chain_identity;
+    store.record_host(&remote, &id(&[k0, k1])).unwrap();
+    store.record_host(&remote, &id(&[k0, k1, k2])).unwrap();
+    let moved = Some(PinExpectation {
+        host: store.find_host_pin(&remote),
+        position: Some(id(&[k0, k1, k2]).id),
+    });
+    let stale_pages = [
+        LoadError::KeyPositionConflict {
+            saved_signing_key: k1,
+            shown: id(&[k0, fork]).id,
+            is_downgrade: false,
+        },
+        LoadError::PinMismatch {
+            saved: HostPin {
+                genesis: fork,
+                pinned_at: 0,
+            },
+            shown: [0xf6; 32],
+            source: KeySource::Server,
+        },
+    ];
+    for page in stale_pages {
+        store.trust_key(&remote, &page);
+        assert_eq!(store.check_load(&remote), Ok(moved), "{page:?}");
+    }
+    let current = id(&[k0, k1, fork]).id;
+    store.trust_key(
+        &remote,
+        &LoadError::KeyPositionConflict {
+            saved_signing_key: k2,
+            shown: current,
+            is_downgrade: false,
+        },
+    );
+    let position = store
+        .check_load(&remote)
+        .unwrap()
+        .and_then(|pin| pin.position);
+    assert_eq!(position, Some(current));
+}
+
+/// Presses Trust this key on the page of a server of `shown`, built from the pin this store holds for `remote`.
+fn trust_server_key(store: &mut PinStore, remote: &RemoteAddress, shown: [u8; 32]) {
+    let saved = store.find_host_pin(remote).expect("the host is pinned");
+    let page = LoadError::PinMismatch {
+        saved,
+        shown,
+        source: KeySource::Server,
+    };
+    store.trust_key(remote, &page);
 }
 
 /// Holds the lock of the file as another window would, so a write of the store waits until the lock drops.
@@ -785,6 +993,31 @@ fn build_host_pin(host: &str, port: u16, genesis: [u8; 32]) -> Vec<u8> {
 
 fn build_app_floor(genesis: [u8; 32], app_id: [u8; 16], version: u32) -> Vec<u8> {
     [&genesis[..], &app_id[..], &version.to_le_bytes()[..]].concat()
+}
+
+fn build_key_position(genesis: [u8; 32], active: [u8; 32], chain_len: u16) -> Vec<u8> {
+    [&genesis[..], &active[..], &chain_len.to_le_bytes()[..]].concat()
+}
+
+/// The checks of the store read the keys of a chain, which a connection or `verify_nak` verified before.
+fn build_chain_identity(keys: &[[u8; 32]]) -> PublisherChain {
+    let (genesis, links) = keys.split_first().unwrap();
+    let chain: Vec<u8> = (links.iter())
+        .flat_map(|key| [&key[..], &[0; 64]].concat())
+        .collect();
+    let chain = [&genesis[..], &chain].concat();
+    let active = *keys.last().unwrap();
+    PublisherChain::from_chain(active, (!links.is_empty()).then_some(&chain[..]))
+}
+
+fn build_app_image(genesis: [u8; 32], app_id: [u8; 16], app_version: u32) -> Vec<u8> {
+    let header = NakHeader {
+        pubkey: genesis,
+        app_id,
+        app_version,
+        ..test_header(4, 0, 0)
+    };
+    [bytemuck::bytes_of(&header), &[0; 4]].concat()
 }
 
 fn encode_record(kind: u16, payload: &[u8]) -> Vec<u8> {

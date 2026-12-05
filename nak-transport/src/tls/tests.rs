@@ -4,8 +4,13 @@ use rustls::server::StoresServerSessions;
 use rustls::{ClientConnection, Connection, HandshakeKind, InconsistentKeys, ServerConnection};
 use rustls_pki_types::ServerName;
 
+use nak_abi::rotation::MAX_KEY_ROTATIONS;
+
 use super::*;
-use crate::test_support::{NOT_AFTER, NOW, SERVER_KEY, TICKET_CAPACITY, TestClock, build_leaf};
+use crate::test_support::{
+    NOT_AFTER, NOW, SERVER_KEY, TICKET_CAPACITY, TestClock, build_leaf, build_rotated_key,
+    build_rotated_leaf,
+};
 
 #[test]
 fn a_server_refuses_the_leaf_of_another_key() {
@@ -13,6 +18,38 @@ fn a_server_refuses_the_leaf_of_another_key() {
         build_server_tls_config(build_leaf(), &[0x33; 32], TestClock::new(NOW)).err(),
         Some(Error::InconsistentKeys(InconsistentKeys::KeyMismatch))
     );
+}
+
+#[test]
+fn a_server_serves_a_leaf_with_a_key_chain_that_proves_the_genesis_key_and_not_the_signing_key() {
+    let refused = Some(Error::InvalidCertificate(CertificateError::UnknownIssuer));
+    for rotations in [1, MAX_KEY_ROTATIONS as u8] {
+        let key = build_rotated_key(rotations);
+        let clock: Arc<dyn Clock> = TestClock::new(NOW);
+        let leaf = build_rotated_leaf(&key);
+        let server = build_server_tls_config(leaf, &SERVER_KEY, clock.clone()).unwrap();
+        let rows = [
+            ("a client without a link key", None, None),
+            (
+                "a link with the genesis key",
+                Some(key.identity.genesis),
+                None,
+            ),
+            (
+                "a link with the signing key",
+                Some(key.identity.active),
+                refused.clone(),
+            ),
+        ];
+        for (name, link_key, expected) in rows {
+            let client = build_client_tls_config(link_key, clock.clone()).unwrap();
+            assert_eq!(
+                find_handshake_error(&client, &server),
+                expected,
+                "{name} after {rotations} rotations"
+            );
+        }
+    }
 }
 
 #[test]
@@ -143,15 +180,48 @@ fn run_handshake(
     client_config: &Arc<ClientConfig>,
     server_config: &Arc<ServerConfig>,
 ) -> Option<HandshakeKind> {
-    let name = ServerName::try_from("nak.example").unwrap();
-    let mut client = Connection::from(ClientConnection::new(client_config.clone(), name).unwrap());
-    let mut server = Connection::from(ServerConnection::new(server_config.clone()).unwrap());
-    while move_bytes(&mut client, &mut server) + move_bytes(&mut server, &mut client) > 0 {}
+    let (client, server) = start_connections(client_config, server_config);
+    let (mut client, mut server) = (Connection::from(client), Connection::from(server));
+    while move_bytes(&mut client, &mut server).unwrap()
+        + move_bytes(&mut server, &mut client).unwrap()
+        > 0
+    {}
     assert!(!client.is_handshaking() && !server.is_handshaking());
     client.handshake_kind()
 }
 
-fn move_bytes(from: &mut Connection, to: &mut Connection) -> usize {
+fn find_handshake_error(
+    client_config: &Arc<ClientConfig>,
+    server_config: &Arc<ServerConfig>,
+) -> Option<Error> {
+    let (client, server) = start_connections(client_config, server_config);
+    let (mut client, mut server) = (Connection::from(client), Connection::from(server));
+    loop {
+        let moved = move_bytes(&mut client, &mut server)
+            .and_then(|sent| Ok(sent + move_bytes(&mut server, &mut client)?));
+        match moved {
+            Ok(0) => {
+                assert!(!client.is_handshaking() && !server.is_handshaking());
+                return None;
+            }
+            Ok(_) => {}
+            Err(error) => return Some(error),
+        }
+    }
+}
+
+fn start_connections(
+    client_config: &Arc<ClientConfig>,
+    server_config: &Arc<ServerConfig>,
+) -> (ClientConnection, ServerConnection) {
+    let name = ServerName::try_from("nak.example").unwrap();
+    (
+        ClientConnection::new(client_config.clone(), name).unwrap(),
+        ServerConnection::new(server_config.clone()).unwrap(),
+    )
+}
+
+fn move_bytes(from: &mut Connection, to: &mut Connection) -> Result<usize, Error> {
     let mut bytes = Vec::new();
     while from.wants_write() {
         from.write_tls(&mut bytes).unwrap();
@@ -159,9 +229,9 @@ fn move_bytes(from: &mut Connection, to: &mut Connection) -> usize {
     let mut reader = bytes.as_slice();
     while !reader.is_empty() {
         to.read_tls(&mut reader).unwrap();
-        to.process_new_packets().unwrap();
+        to.process_new_packets()?;
     }
-    bytes.len()
+    Ok(bytes.len())
 }
 
 fn count_tickets(store: &ServerSessionStore) -> usize {

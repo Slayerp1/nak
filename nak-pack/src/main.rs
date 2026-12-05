@@ -18,9 +18,10 @@ use nak_abi::RELEASE_DATE;
 use nak_abi::delegation::{
     DelegationSan, MAX_DELEGATION_SANS, NO_EXPIRATION_SECS, validate_dns_name,
 };
+use nak_abi::rotation::has_chain_key;
 use nak_pack::{
-    PackOptions, build_delegation, derive_pubkey, format_pubkey_hex, generate_key,
-    pack_with_options, parse_pubkey_hex,
+    PackOptions, PublisherKeyFile, build_delegation_with_chain, derive_pubkey, format_pubkey_hex,
+    generate_key, pack_with_options, parse_pubkey_hex, parse_publisher_key_file, rotate_key,
 };
 
 const USAGE_EXIT_CODE: u8 = 2;
@@ -45,6 +46,7 @@ const DELEGATE_FLAGS: [&str; 6] = [
     "--san",
     "--days",
 ];
+const ROTATE_FLAGS: [&str; 2] = ["--key", "--out"];
 const SECS_PER_DAY: u64 = 86_400;
 
 fn main() -> ExitCode {
@@ -61,10 +63,12 @@ fn main() -> ExitCode {
             let options = PackOptions {
                 title: title.as_deref(),
                 description: description.as_deref(),
+                key_chain: None,
             };
             write_pack(&elf, &key, &out, options)
         }
         Ok(Action::WriteDelegate(delegate)) => write_delegate(&delegate),
+        Ok(Action::WriteRotate { key, out }) => write_rotate(&key, &out),
         Ok(Action::PrintHelp) => {
             let mut stdout = io::stdout();
             let _ = stdout.write_all(format_help(supports_colors(&stdout)).as_bytes());
@@ -95,16 +99,8 @@ fn main() -> ExitCode {
 }
 
 fn write_key(path: &Path) -> Result<String, String> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options
-        .open(path)
-        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     let key = generate_key();
-    file.write_all(&key)
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    write_key_file(path, &key)?;
     Ok(format!(
         "wrote 32-byte key to {}, public key {}",
         path.display(),
@@ -112,8 +108,25 @@ fn write_key(path: &Path) -> Result<String, String> {
     ))
 }
 
+fn write_rotate(key_path: &Path, out_path: &Path) -> Result<String, String> {
+    let current = read_publisher_key(key_path)?;
+    let new_seed = generate_key();
+    let file = rotate_key(&current, &new_seed)
+        .map_err(|e| format!("cannot rotate {}: {e}", key_path.display()))?;
+    write_key_file(out_path, &file)?;
+    Ok(format!(
+        "wrote rotated key to {}, public key {}, signing key {} (rotation {})",
+        out_path.display(),
+        format_pubkey_hex(&current.identity.genesis),
+        format_pubkey_hex(&derive_pubkey(&new_seed)),
+        current.identity.chain_len + 1
+    ))
+}
+
 fn read_pubkey_line(path: &Path) -> Result<String, String> {
-    Ok(format_pubkey_hex(&derive_pubkey(&read_key(path)?)))
+    Ok(format_pubkey_hex(
+        &read_publisher_key(path)?.identity.genesis,
+    ))
 }
 
 fn write_pack(
@@ -123,8 +136,12 @@ fn write_pack(
     options: PackOptions<'_>,
 ) -> Result<String, String> {
     let elf = fs::read(elf_path).map_err(|e| format!("cannot read {}: {e}", elf_path.display()))?;
-    let key = read_key(key_path)?;
-    let packed = pack_with_options(&elf, &key, options)
+    let key = read_publisher_key(key_path)?;
+    let options = PackOptions {
+        key_chain: key.key_chain(),
+        ..options
+    };
+    let packed = pack_with_options(&elf, &key.seed, options)
         .map_err(|e| format!("{}: {e:?}", elf_path.display()))?;
     fs::write(out_path, &packed.image)
         .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
@@ -169,7 +186,7 @@ fn write_delegate(delegate: &Delegate) -> Result<String, String> {
 }
 
 fn build_delegate(delegate: &Delegate, not_after: u64) -> Result<Vec<u8>, String> {
-    let publisher_key = read_key(&delegate.key)?;
+    let publisher = read_publisher_key(&delegate.key)?;
     let server_pubkey = match &delegate.server_key {
         ServerKey::File(path) => derive_pubkey(&read_key(path)?),
         ServerKey::Pubkey(pubkey) => *pubkey,
@@ -177,7 +194,11 @@ fn build_delegate(delegate: &Delegate, not_after: u64) -> Result<Vec<u8>, String
     if !VerifyingKey::from_bytes(&server_pubkey).is_ok_and(|key| !key.is_weak()) {
         return Err("--server-pubkey is not a valid non-weak Ed25519 public key".to_owned());
     }
-    if server_pubkey == derive_pubkey(&publisher_key) {
+    let is_publisher_key = match publisher.key_chain() {
+        Some(chain) => has_chain_key(chain, &server_pubkey),
+        None => server_pubkey == publisher.identity.active,
+    };
+    if is_publisher_key {
         return Err(
             "server key must differ from the publisher key so the publisher key stays offline"
                 .to_owned(),
@@ -188,15 +209,33 @@ fn build_delegate(delegate: &Delegate, not_after: u64) -> Result<Vec<u8>, String
         .iter()
         .map(|san| parse_san(san))
         .collect::<Result<Vec<_>, _>>()?;
-    build_delegation(
-        &publisher_key,
+    build_delegation_with_chain(
+        &publisher.seed,
         generate_serial(),
         0,
         not_after,
         server_pubkey,
         &sans,
+        publisher.key_chain(),
     )
     .map_err(|e| format!("failed to build delegation: {e:?}"))
+}
+
+fn write_key_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+fn read_publisher_key(path: &Path) -> Result<PublisherKeyFile, String> {
+    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    parse_publisher_key_file(&bytes).map_err(|e| format!("invalid key {}: {e}", path.display()))
 }
 
 fn read_key(path: &Path) -> Result<[u8; 32], String> {
@@ -250,6 +289,10 @@ enum Action {
         description: Option<String>,
     },
     WriteDelegate(Delegate),
+    WriteRotate {
+        key: PathBuf,
+        out: PathBuf,
+    },
     PrintHelp,
     PrintVersion,
 }
@@ -349,9 +392,10 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
     let mut words = words.into_iter();
     let command = words
         .next()
-        .ok_or("missing command (expected keygen, pubkey, pack, or delegate)")?;
+        .ok_or("missing command (expected keygen, pubkey, rotate, pack, or delegate)")?;
     let allowed: &[&str] = match command.to_str() {
         Some("keygen" | "pubkey") => &[],
+        Some("rotate") => &ROTATE_FLAGS,
         Some("pack") => &PACK_FLAGS,
         Some("delegate") => &DELEGATE_FLAGS,
         _ => return Err(format!("unknown command '{}'", command.display())),
@@ -368,6 +412,10 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
         Some("pubkey") => {
             Action::PrintPubkey(words.next().ok_or("pubkey requires a key file path")?)
         }
+        Some("rotate") => Action::WriteRotate {
+            key: options.key.ok_or("rotate requires --key <file>")?,
+            out: options.out.ok_or("rotate requires --out <file>")?,
+        },
         Some("pack") => Action::WritePack {
             elf: words.next().ok_or("pack requires an input ELF path")?,
             key: options.key.ok_or("pack requires --key <file>")?,
@@ -487,8 +535,13 @@ fn format_help(has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
-        "  {}                 Print the 64-digit hex public key for the signing key in <file>",
+        "  {}                 Print the 64-digit hex public key of the publisher in <file>, the same after every rotation",
         name("pubkey")
+    );
+    let _ = writeln!(
+        help,
+        "  {}                 Generate the next signing key of the publisher in --key and write it with its key chain to --out",
+        name("rotate")
     );
     let _ = writeln!(
         help,
@@ -550,10 +603,11 @@ fn format_help(has_colors: bool) -> String {
 fn format_usage(has_colors: bool) -> String {
     let name = |text: &str| paint(text, NAME_STYLE, has_colors);
     format!(
-        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n",
+        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n",
         heading = paint("USAGE", HEADING_STYLE, has_colors),
         keygen = name("keygen"),
         pubkey = name("pubkey"),
+        rotate = name("rotate"),
         pack = name("pack"),
         delegate = name("delegate"),
         key = name("--key"),
@@ -601,11 +655,11 @@ mod tests {
     use ed25519_dalek::{Signature, VerifyingKey};
 
     use nak_abi::delegation::{DelegationSan, NO_EXPIRATION_SECS, parse_delegation_cert};
-    use nak_pack::{derive_pubkey, format_pubkey_hex};
+    use nak_pack::{PackOptions, derive_pubkey, format_pubkey_hex, parse_publisher_key_file};
 
     use super::{
         Action, Delegate, ServerKey, build_delegate, parse_command, read_pubkey_line,
-        write_delegate, write_key,
+        write_delegate, write_key, write_pack, write_rotate,
     };
 
     const NOT_AFTER: u64 = 1_795_737_600;
@@ -911,6 +965,134 @@ mod tests {
 
         let printed = write_delegate(&delegate(Some(1))).unwrap();
         assert!(printed.ends_with("(valid for 1 day)"), "{printed}");
+    }
+
+    #[test]
+    fn rotate_takes_one_key_and_one_out_and_no_other_flag() {
+        assert!(matches!(
+            parse(&["rotate", "--out", "new.key", "--key", "old.key"]),
+            Ok(Action::WriteRotate { key, out })
+                if key.as_os_str() == "old.key" && out.as_os_str() == "new.key"
+        ));
+        let rows: [(&[&str], &str); 3] = [
+            (
+                &["rotate", "--key", "old.key"],
+                "rotate requires --out <file>",
+            ),
+            (
+                &["rotate", "--out", "new.key"],
+                "rotate requires --key <file>",
+            ),
+            (
+                &[
+                    "rotate",
+                    "--key",
+                    "old.key",
+                    "--out",
+                    "new.key",
+                    "--san",
+                    "nak-labs.org",
+                ],
+                "rotate does not take --san",
+            ),
+        ];
+        for (args, expected) in rows {
+            assert!(
+                matches!(parse(args), Err(message) if message == expected),
+                "{expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rotated_key_prints_its_genesis_key_delegates_with_its_chain_and_a_cut_one_is_refused() {
+        let genesis = TempFile::new("rotate-genesis.key");
+        let once = TempFile::new("rotate-once.key");
+        let twice = TempFile::new("rotate-twice.key");
+        fs::write(&genesis.0, [0x11; 32]).unwrap();
+        let genesis_hex = format_pubkey_hex(&derive_pubkey(&[0x11; 32]));
+        let line = write_rotate(&genesis.0, &once.0).unwrap();
+        assert!(
+            line.contains(&format!("public key {genesis_hex}")),
+            "{line}"
+        );
+        assert!(line.ends_with("(rotation 1)"), "{line}");
+        write_rotate(&once.0, &twice.0).unwrap();
+        assert!(
+            write_rotate(&once.0, &twice.0)
+                .unwrap_err()
+                .starts_with("cannot create")
+        );
+        let bytes = fs::read(&twice.0).unwrap();
+        let rotated = parse_publisher_key_file(&bytes).unwrap();
+        assert_eq!(rotated.identity.chain_len, 2);
+        for key in [&genesis, &once, &twice] {
+            assert_eq!(read_pubkey_line(&key.0).unwrap(), genesis_hex);
+        }
+
+        let delegate = |key: &TempFile, server_key| Delegate {
+            key: key.0.clone(),
+            server_key,
+            sans: vec!["nak-labs.org".into()],
+            days: None,
+            out: PathBuf::from("unused.der"),
+        };
+        let der = build_delegate(
+            &delegate(&twice, ServerKey::Pubkey(derive_pubkey(&[0x22; 32]))),
+            NOT_AFTER,
+        )
+        .unwrap();
+        let parsed = parse_delegation_cert(&der).unwrap();
+        assert_eq!(parsed.key_chain, rotated.key_chain());
+        assert_eq!(parsed.publisher_pubkey, rotated.identity.active);
+        assert_eq!(
+            build_delegate(
+                &delegate(&twice, ServerKey::Pubkey(derive_pubkey(&[0x11; 32]))),
+                NOT_AFTER
+            )
+            .err()
+            .as_deref(),
+            Some(
+                "server key must differ from the publisher key so the publisher key stays offline"
+            ),
+            "the genesis key of the chain as the server key"
+        );
+        let as_server_key = build_delegate(
+            &delegate(&genesis, ServerKey::File(twice.0.clone())),
+            NOT_AFTER,
+        )
+        .unwrap_err();
+        assert!(
+            as_server_key.ends_with(&format!("expected 32 bytes, got {}", bytes.len())),
+            "{as_server_key}"
+        );
+
+        let cut = TempFile::new("rotate-cut.key");
+        let elf = TempFile::new("rotate-cut.elf");
+        let out = TempFile::new("rotate-cut-out.key");
+        fs::write(&cut.0, &bytes[..bytes.len() - 1]).unwrap();
+        fs::write(&elf.0, b"an ELF is read before the key").unwrap();
+        let refusals = [
+            ("pubkey", read_pubkey_line(&cut.0).err()),
+            ("rotate", write_rotate(&cut.0, &out.0).err()),
+            (
+                "pack",
+                write_pack(&elf.0, &cut.0, &out.0, PackOptions::default()).err(),
+            ),
+            (
+                "delegate",
+                build_delegate(
+                    &delegate(&cut, ServerKey::Pubkey(derive_pubkey(&[0x22; 32]))),
+                    NOT_AFTER,
+                )
+                .err(),
+            ),
+        ];
+        for (command, error) in refusals {
+            let error = error.unwrap_or_else(|| panic!("{command} takes a cut key file"));
+            assert!(error.starts_with("invalid key"), "{command}: {error}");
+        }
+        assert!(!out.0.exists());
     }
 
     #[test]

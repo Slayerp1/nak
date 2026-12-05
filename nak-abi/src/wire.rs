@@ -482,6 +482,8 @@ pub struct CatalogEntry<'a> {
     pub title        : Option<&'a str>,
     /// Optional validated app description extracted from `trailing_tlv`.
     pub description  : Option<&'a str>,
+    /// Optional key chain extracted from `trailing_tlv`, whose shape was checked and whose signatures were not.
+    pub key_chain    : Option<&'a [u8]>,
 }
 
 impl CatalogEntry<'_> {
@@ -842,8 +844,11 @@ fn split_catalog_entry(bytes: &[u8]) -> Result<SplitEntry<'_>, CatalogError> {
     }
     let header: NakHeader = bytemuck::pod_read_unaligned(header_bytes);
     SectionLayout::from_header(&header).map_err(CatalogError::Header)?;
-    let TlvMetadata { title, description } =
-        parse_trailing_tlv(trailing_tlv).map_err(CatalogError::Tlv)?;
+    let TlvMetadata {
+        title,
+        description,
+        key_chain,
+    } = parse_trailing_tlv(trailing_tlv).map_err(CatalogError::Tlv)?;
     let slug = core::str::from_utf8(slug).map_err(|_| CatalogError::InvalidSlug)?;
     Ok(SplitEntry {
         entry: CatalogEntry {
@@ -853,6 +858,7 @@ fn split_catalog_entry(bytes: &[u8]) -> Result<SplitEntry<'_>, CatalogError> {
             trailing_tlv,
             title,
             description,
+            key_chain,
         },
         rest,
     })

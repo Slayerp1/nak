@@ -461,7 +461,8 @@ fn concurrent_large_quic_responses_drain_past_the_connection_send_window() {
     let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
     let mut client = harness.connect_quic(config);
     let request = build_open(b"/large", 0);
-    let streams: Vec<StreamId> = (0..6).map(|_| client.write(&request, true)).collect();
+    let count = harness.core.shared().max_send_window() as usize / LARGE_IMAGE_CODE_LEN + 2;
+    let streams: Vec<StreamId> = (0..count).map(|_| client.write(&request, true)).collect();
     harness.pump_quic(&mut client);
 
     let expected_len = FLIGHT1_RESPONSE_SIZE
@@ -469,7 +470,7 @@ fn concurrent_large_quic_responses_drain_past_the_connection_send_window() {
         + harness.catalog.find_app(b"large").unwrap().image.len();
     let mut replies = vec![Vec::new(); streams.len()];
     let mut done = vec![false; streams.len()];
-    for _ in 0..64 {
+    for _ in 0..1024 {
         for (index, &stream) in streams.iter().enumerate() {
             if !done[index] {
                 done[index] = client.drain_available(stream, &mut replies[index]);

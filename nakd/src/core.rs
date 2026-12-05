@@ -25,12 +25,13 @@ use rustls::ServerConnection;
 
 use nak_abi::wire::{
     ERR_BODY_IGNORED, ERR_BUSY, ERR_CANCELLED, ERR_PROTOCOL, MUX_INITIAL_REQ_STREAM_CREDIT,
-    OUTCOME_GATEWAY_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT, ResponseHeader, TRANSPORT_ERR_BUSY,
-    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
+    MUX_MAX_STREAMS, OUTCOME_GATEWAY_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT, ResponseHeader,
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT,
+    TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
 };
 use nak_transport::{
-    Clock, IDLE_TIMEOUT, MuxError, MuxEvent, ServerSessionStore, TLS_MUX_SCRATCH_SIZE, TlsMux,
-    TlsMuxError, build_server_quic_config, build_server_tls_config,
+    Clock, IDLE_TIMEOUT, MIN_SERVER_SEND_WINDOW, MuxError, MuxEvent, ServerSessionStore,
+    TLS_MUX_SCRATCH_SIZE, TlsMux, TlsMuxError, build_server_quic_config, build_server_tls_config,
 };
 
 use crate::catalog::Catalog;
@@ -74,6 +75,10 @@ const QUIC_CRYPTO_ERROR_END: u64 = 0x01FF;
 /// since it sends one only for a raise of an eighth of the new window.
 const MIN_RAISED_REQ_WINDOW: usize =
     (MUX_INITIAL_REQ_STREAM_CREDIT + MUX_INITIAL_REQ_STREAM_CREDIT / 7) as usize;
+/// The bytes `quinn-proto` keeps for one packet in flight, its `SentPacket` with its share of the B-tree.
+const SENT_PACKET_RECORD_BYTES: usize = 208;
+/// The payload of a packet in flight that the charge of the records counts by, the smallest QUIC datagram.
+const SENT_PACKET_PAYLOAD_BYTES: usize = 1200;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct TcpId(pub(crate) usize);
@@ -478,6 +483,7 @@ impl ServerCore {
                                         queued_tx: false,
                                         is_received: false,
                                         armed_deadline: None,
+                                        reset_in_flight: ResetInFlight::default(),
                                     },
                                 );
                                 self.mark_received(handle);
@@ -1876,11 +1882,13 @@ impl ServerCore {
         {
             self.quic_drives += 1;
         }
+        let max_send_window = self.jobs.shared.max_send_window();
         loop {
             {
                 let Some(peer) = self.quic.get_mut(&handle) else {
                     return;
                 };
+                peer.size_send_window(max_send_window);
                 peer.refresh_send_deadlines(now);
                 while !peer.connection.is_closed() {
                     let Some(event) = peer.connection.poll() else {
@@ -2219,7 +2227,14 @@ impl ServerCore {
             } => {
                 if let Some(peer) = self.quic.get_mut(&handle) {
                     if let Some(code) = reset {
-                        let _ = peer.connection.send_stream(stream_id).reset(code);
+                        let in_flight =
+                            (peer.exchanges.get(&stream_id)).map_or(0, Exchange::in_flight_len);
+                        (peer.reset_in_flight).reset(
+                            &mut peer.connection,
+                            stream_id,
+                            code,
+                            in_flight,
+                        );
                         forget_if_done(&mut peer.exchanges, stream_id);
                     } else {
                         peer.write_stream(handle, stream_id, &mut self.jobs, now, false);
@@ -2547,6 +2562,7 @@ struct QuicPeer {
     queued_tx          : bool,
     is_received        : bool,
     armed_deadline     : Option<Instant>,
+    reset_in_flight    : ResetInFlight,
 }
 
 impl QuicPeer {
@@ -2560,16 +2576,28 @@ impl QuicPeer {
         self.handshake_deadline = None;
         self.guard.finish_handshake();
         self.exchanges.clear();
+        self.reset_in_flight.streams.clear();
     }
 
     /// A closed connection keeps the unacked chunks of its send buffers until `Drained`, so they stay counted through
     /// `tracked_send` after `clear_state` emptied the exchanges.
     fn sync_memory(&mut self) {
         let counted = calculate_counted_bytes(&self.exchanges);
-        self.guard.sync_memory(
-            counted.live + self.tracked_send.load(Ordering::Relaxed),
-            counted.waiting,
-        );
+        let send = (self.tracked_send.load(Ordering::Relaxed)).max(self.calculate_record_bytes());
+        self.guard.sync_memory(counted.live + send, counted.waiting);
+    }
+
+    /// @SECURITY `quinn-proto` keeps a record of each packet in flight, which a zero-copy reply does not count, so a peer
+    /// that grew its congestion window and stops acknowledging holds them past its send window. The records of the
+    /// bytes past `MIN_SERVER_SEND_WINDOW` count, those of a stream the server reset included until the peer acknowledges
+    /// the reset. An idle or acknowledged connection counts 0, since Cubic keeps its congestion window after a transfer.
+    fn calculate_record_bytes(&mut self) -> usize {
+        let live: usize = (self.exchanges.values()).map(Exchange::in_flight_len).sum();
+        let reset = self.reset_in_flight.calculate_len(&mut self.connection);
+        let window = self.connection.congestion_state().window() as usize;
+        let in_flight = (live + reset).min(window);
+        in_flight.saturating_sub(MIN_SERVER_SEND_WINDOW as usize) / SENT_PACKET_PAYLOAD_BYTES
+            * SENT_PACKET_RECORD_BYTES
     }
 
     fn finish_body(
@@ -2597,7 +2625,8 @@ impl QuicPeer {
             }
             Ok(false) => {}
             Err(code) => {
-                let _ = self.connection.send_stream(id).reset(code);
+                let in_flight = self.exchanges.get(&id).map_or(0, Exchange::in_flight_len);
+                (self.reset_in_flight).reset(&mut self.connection, id, code, in_flight);
                 forget_if_done(&mut self.exchanges, id);
             }
         }
@@ -2639,7 +2668,8 @@ impl QuicPeer {
                     let Some(slot) = self.guard.try_take_request_window() else {
                         let _ = (self.connection.recv_stream(id))
                             .stop(VarInt::from_u32(ERR_BODY_IGNORED));
-                        let _ = (self.connection.send_stream(id)).reset(VarInt::from_u32(ERR_BUSY));
+                        let code = VarInt::from_u32(ERR_BUSY);
+                        (self.reset_in_flight).reset(&mut self.connection, id, code, 0);
                         self.guard.record_busy(BusyReason::RequestWindow, now);
                         continue;
                     };
@@ -2675,7 +2705,8 @@ impl QuicPeer {
                     }
                     exchange.end_send();
                 }
-                let _ = self.connection.send_stream(id).reset(error_code);
+                let in_flight = self.exchanges.get(&id).map_or(0, Exchange::in_flight_len);
+                (self.reset_in_flight).reset(&mut self.connection, id, error_code, in_flight);
                 // A `HEADERS` after the `STOP` in the same packet finds the socket slot of a stopped stream free
                 jobs.upstreams.drain_dropped(now);
                 forget_if_done(&mut self.exchanges, id);
@@ -2775,10 +2806,9 @@ impl QuicPeer {
             let _ = self.connection.recv_stream(id).set_window(window);
         }
         if let Some(code) = send_reset {
-            let _ = self
-                .connection
-                .send_stream(id)
-                .reset(VarInt::from_u32(code));
+            let code = VarInt::from_u32(code);
+            let in_flight = exchange.in_flight_len();
+            (self.reset_in_flight).reset(&mut self.connection, id, code, in_flight);
         } else {
             exchange.arm_header_deadline(now);
         }
@@ -2819,10 +2849,9 @@ impl QuicPeer {
         }
         if let Ok(Some(_)) = self.connection.recv_stream(id).received_reset() {
             if let Some(code) = exchange.on_recv_reset() {
-                let _ = self
-                    .connection
-                    .send_stream(id)
-                    .reset(VarInt::from_u32(code));
+                let code = VarInt::from_u32(code);
+                let in_flight = exchange.in_flight_len();
+                (self.reset_in_flight).reset(&mut self.connection, id, code, in_flight);
             }
             forget_if_done(&mut self.exchanges, id);
         }
@@ -2871,7 +2900,8 @@ impl QuicPeer {
                 exchange.answer_gate(TRANSPORT_ERR_BUSY);
             } else {
                 let code = VarInt::from_u32(ERR_BUSY);
-                let _ = self.connection.send_stream(id).reset(code);
+                let in_flight = exchange.in_flight_len();
+                (self.reset_in_flight).reset(&mut self.connection, id, code, in_flight);
                 if !exchange.defer_reset_in_flight(code) {
                     exchange.end_send();
                 }
@@ -2907,7 +2937,8 @@ impl QuicPeer {
             let Some(exchange) = self.exchanges.get_mut(&id) else {
                 continue;
             };
-            let _ = self.connection.send_stream(id).reset(code);
+            let in_flight = exchange.in_flight_len();
+            (self.reset_in_flight).reset(&mut self.connection, id, code, in_flight);
             if !exchange.defer_reset_in_flight(code) {
                 exchange.end_send();
             }
@@ -2921,6 +2952,20 @@ impl QuicPeer {
             forget_if_done(&mut self.exchanges, id);
         }
         self.sync_memory();
+    }
+
+    /// @SECURITY The send window is the one bound `quinn-proto` puts on the replies a connection buffers, so it follows
+    /// twice the congestion window of the path. A half-open connection stays at `MIN_SERVER_SEND_WINDOW` at the most.
+    /// Its congestion window grows by the ACKs of its handshake flight, a few KiB, since `quinn-proto` drops 1-RTT packets
+    /// until the handshake completes. A peer that does not pass its memory gates keeps the floor.
+    fn size_send_window(&mut self, max: u64) {
+        let window = if self.guard.passes_memory_gates() {
+            2 * self.connection.congestion_state().window()
+        } else {
+            0
+        };
+        let window = window.max(MIN_SERVER_SEND_WINDOW).min(max);
+        self.connection.set_send_window(window);
     }
 
     fn refresh_send_deadlines(&mut self, now: Instant) {
@@ -3040,6 +3085,34 @@ impl QuicPeer {
             .schedule_next_chunk(&mut self.exchanges, &self.guard, target, id, jobs, now);
         self.sync_memory();
         forget_if_done(&mut self.exchanges, id);
+    }
+}
+
+/// The streams the server reset with bytes in flight, with those bytes, until the peer acknowledges each reset.
+#[derive(Default)]
+struct ResetInFlight {
+    streams: Vec<ResetStream>,
+}
+
+struct ResetStream {
+    id: StreamId,
+    in_flight: usize,
+}
+
+impl ResetInFlight {
+    /// Resets the send half of `id` with `code` and keeps its `in_flight` bytes, up to `MUX_MAX_STREAMS` streams.
+    fn reset(&mut self, connection: &mut Connection, id: StreamId, code: VarInt, in_flight: usize) {
+        let is_reset = connection.send_stream(id).reset(code).is_ok();
+        if is_reset && in_flight > 0 && self.streams.len() < MUX_MAX_STREAMS {
+            self.streams.push(ResetStream { id, in_flight });
+        }
+    }
+
+    /// The bytes in flight of the resets the peer has not acknowledged, since `quinn-proto` keeps a reset stream until
+    /// then.
+    fn calculate_len(&mut self, connection: &mut Connection) -> usize {
+        (self.streams).retain(|stream| connection.send_stream(stream.id).priority().is_ok());
+        self.streams.iter().map(|stream| stream.in_flight).sum()
     }
 }
 

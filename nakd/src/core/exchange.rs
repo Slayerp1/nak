@@ -180,6 +180,11 @@ impl Exchange {
             .map_or(0, |unacked| unacked.load(Ordering::Relaxed))
     }
 
+    /// The bytes of the reply that `quinn-proto` holds unacknowledged, the slice the exchange still hands on excluded.
+    pub(super) fn in_flight_len(&self) -> usize {
+        self.unacked_len().saturating_sub(self.outgoing[1].len())
+    }
+
     pub(super) fn holds_response(&self) -> bool {
         self.response.is_some() || !self.outgoing[0].is_empty() || !self.outgoing[1].is_empty()
     }

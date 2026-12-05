@@ -9,8 +9,9 @@ use nak_abi::wire::{
     MUX_MAX_STREAMS, MuxFrameHeader, TRANSPORT_ERR_OVERSIZED, WIRE_OP_STREAM,
 };
 use nak_pack::{build_delegation, derive_pubkey};
+use nak_transport::MIN_SERVER_SEND_WINDOW;
 
-use super::memory::{fill_memory_of_another_ip, read_wakes};
+use super::memory::{fill_memory_of_another_ip, fill_share_of_address, read_wakes};
 use super::upstreams::{Client, Link, Seen};
 use super::*;
 use crate::limits::{
@@ -162,7 +163,8 @@ fn unread_128_stream_request_stall_stays_within_the_stream_windows_while_honest_
 }
 
 #[test]
-fn catalog_responses_stay_uncounted_while_static_chunks_count_in_flight_and_release_on_ack() {
+fn catalog_responses_count_only_their_packet_records_while_static_chunks_count_in_flight_and_release_on_ack()
+ {
     let mut harness = Harness::new();
     harness
         .dir
@@ -192,7 +194,8 @@ fn catalog_responses_stay_uncounted_while_static_chunks_count_in_flight_and_rele
     assert_eq!(harness.core.shared().memory_used(), 0);
 
     // One IP stalling 64 TCP connections * 128 zero-credit OPEN_APP /large streams plus 128 QUIC streams
-    // leaves zero-copy Catalog slices uncounted so the global counter stays under the cap
+    // leaves zero-copy Catalog slices uncounted so the global counter stays under the cap. The QUIC peer acknowledges
+    // every packet and holds back its credit, and it is charged the records of the bytes `quinn-proto` holds for it
     let attacker_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 180));
     let open_large = build_open(b"/large", 0);
     let mut stalled_tcp = Vec::with_capacity(64);
@@ -225,7 +228,10 @@ fn catalog_responses_stay_uncounted_while_static_chunks_count_in_flight_and_rele
     harness.pump_quic(&mut stalled_quic);
 
     assert!(!harness.core.shared().is_over_memory_cap());
-    assert!(harness.core.shared().memory_used() < 256 * 1024);
+    let stalled = find_quic_handle(&harness, stalled_quic.addr);
+    let records = (harness.core.quic.get_mut(&stalled).unwrap()).calculate_record_bytes();
+    assert!(records > 0);
+    assert!(harness.core.shared().memory_used() - records < 256 * 1024);
 
     let mut honest = harness.connect_quic_at(config, ipv4_client(182, 52_901));
     assert!(matches!(
@@ -235,7 +241,7 @@ fn catalog_responses_stay_uncounted_while_static_chunks_count_in_flight_and_rele
 }
 
 #[test]
-fn a_closed_quic_peer_counts_its_unacked_chunks_until_drained_and_a_request_they_held_at_a_gate_runs_after()
+fn closed_quic_peers_count_their_unacked_chunks_until_drained_and_a_request_they_held_at_a_gate_runs_after()
  {
     for is_closed_by_server in [true, false] {
         let router = Router::new().query("/feed", |_| Ok(RouteReply::text("feed")));
@@ -251,14 +257,19 @@ fn a_closed_quic_peer_counts_its_unacked_chunks_until_drained_and_a_request_they
         let mut waiting = harness.connect_tcp_at(ipv4_client(40, 53_200)).unwrap();
         waiting.link.mux_mut().set_keep_alive(true, start);
         let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
-        let mut stalled = harness.connect_quic_at(config, ipv4_client(41, 53_201));
+        let mut stalled: Vec<QuicClient> = (0..3)
+            .map(|index| harness.connect_quic_at(config.clone(), ipv4_client(41 + index, 53_201)))
+            .collect();
 
-        // The packets of the server do not reach the client, so both chunks stay unacked in its send buffer
-        stalled.write(
-            &build_request(WIRE_OP_QUERY, b"", b"/two_chunks.bin", b"", 0),
-            true,
-        );
-        send_client_flight(&mut harness.core, &mut stalled, harness.now);
+        // The packets of the server do not reach the clients, so the chunk bytes in each send window stay unacked,
+        // and three send windows of half the memory pass the cap
+        for client in &mut stalled {
+            client.write(
+                &build_request(WIRE_OP_QUERY, b"", b"/two_chunks.bin", b"", 0),
+                true,
+            );
+            send_client_flight(&mut harness.core, client, harness.now);
+        }
         harness.drain_jobs();
         drain_server_flight(&mut harness.core, harness.now);
         assert!(harness.core.shared().is_over_memory_cap());
@@ -277,32 +288,39 @@ fn a_closed_quic_peer_counts_its_unacked_chunks_until_drained_and_a_request_they
             Gate::Start
         ));
 
+        for client in &mut stalled {
+            if is_closed_by_server {
+                // The server closes on the header deadline of a second request that stays short of its head
+                let partial = client.connection.streams().open(Dir::Bi).unwrap();
+                client
+                    .connection
+                    .send_stream(partial)
+                    .write(&build_open(b"/", 0)[..1])
+                    .unwrap();
+            } else {
+                client
+                    .connection
+                    .close(harness.now, VarInt::from_u32(0), Bytes::new());
+            }
+            send_client_flight(&mut harness.core, client, harness.now);
+        }
         if is_closed_by_server {
-            // The server closes on the header deadline of a second request that stays short of its head
-            let partial = stalled.connection.streams().open(Dir::Bi).unwrap();
-            stalled
-                .connection
-                .send_stream(partial)
-                .write(&build_open(b"/", 0)[..1])
-                .unwrap();
-            send_client_flight(&mut harness.core, &mut stalled, harness.now);
             drain_server_flight(&mut harness.core, harness.now);
             harness.now = start + HEADER_TIMEOUT;
             harness.core.handle_timeout(harness.now);
-        } else {
-            stalled
-                .connection
-                .close(harness.now, VarInt::from_u32(0), Bytes::new());
-            send_client_flight(&mut harness.core, &mut stalled, harness.now);
         }
-        let server = *harness.core.quic.keys().next().unwrap();
-        assert!(harness.core.quic[&server].connection.is_closed());
-        while harness.core.quic.contains_key(&server) {
-            assert!(harness.core.shared().memory_used() >= 2 * STATIC_CHUNK_SIZE);
+        let servers: Vec<ConnectionHandle> = harness.core.quic.keys().copied().collect();
+        assert!((servers.iter()).all(|server| harness.core.quic[server].connection.is_closed()));
+        while (servers.iter()).all(|server| harness.core.quic.contains_key(server)) {
+            assert!(harness.core.shared().is_over_memory_cap());
             assert!(holds_parked_ask(
                 &harness.core.tcp[&waiting.id].exchanges,
                 Gate::Start
             ));
+            harness.now = harness.core.poll_timeout().unwrap();
+            harness.core.handle_timeout(harness.now);
+        }
+        while !harness.core.quic.is_empty() {
             harness.now = harness.core.poll_timeout().unwrap();
             harness.core.handle_timeout(harness.now);
         }
@@ -331,8 +349,12 @@ fn global_memory_cap_pauses_the_tcp_credit_and_recovers_without_deadlock() {
     let mut waiting_client = harness.connect_quic_at(config.clone(), ipv4_client(21, 53_001));
     assert_eq!(harness.core.shared().memory_used(), 0);
 
-    // Slow client requests /big.bin (256 KB) without acknowledging packets so unacked chunks pass 96 KB
-    let big_stream = slow_client.write(&query_big, true);
+    // Slow client requests /big.bin (256 KB) twice without acknowledging packets. Its send window holds half of the
+    // 96 KB, and the chunks read behind it pass the cap
+    let big_streams = [
+        slow_client.write(&query_big, true),
+        slow_client.write(&query_big, true),
+    ];
     send_client_flight(&mut harness.core, &mut slow_client, harness.now);
     while harness.drain_jobs() {}
     let mut initial_packets = drain_server_flight(&mut harness.core, harness.now);
@@ -350,20 +372,25 @@ fn global_memory_cap_pauses_the_tcp_credit_and_recovers_without_deadlock() {
     // Outbound writes and ACKs drain unhindered on slow_client, freeing memory and waking waiting_client
     feed_client_packets(&mut slow_client, &initial_packets, harness.now);
     initial_packets.clear();
-    let mut drained = Vec::new();
-    let mut is_eof = false;
+    let mut drained = [Vec::new(), Vec::new()];
+    let mut is_eof = [false; 2];
     for _ in 0..64 {
-        is_eof = slow_client.drain_available(big_stream, &mut drained);
+        for (index, &stream) in big_streams.iter().enumerate() {
+            is_eof[index] =
+                is_eof[index] || slow_client.drain_available(stream, &mut drained[index]);
+        }
         harness.pump_quic_clients(&mut [&mut slow_client, &mut waiting_client]);
-        if is_eof {
+        if is_eof == [true; 2] {
             break;
         }
         harness.now += Duration::from_millis(30);
         slow_client.connection.handle_timeout(harness.now);
     }
-    assert!(is_eof);
+    assert_eq!(is_eof, [true; 2]);
     assert!(!harness.core.shared().is_over_memory_cap());
-    assert_eq!(drained, build_unary_ok(&big_file));
+    for reply in &drained {
+        assert_eq!(reply, &build_unary_ok(&big_file));
+    }
 
     harness.now += Duration::from_millis(30);
     slow_client.connection.handle_timeout(harness.now);
@@ -3297,6 +3324,155 @@ fn a_resumed_tcp_credit_grants_a_raised_upload_and_a_small_one_nothing_past_thei
     }
 }
 
+// Catches a half-open connection whose send window passes `MIN_SERVER_SEND_WINDOW`, which lets each of the 128
+// half-opens of a spoofed address in 0-RTT buffer a larger window of replies until its handshake times out
+#[test]
+fn an_early_burst_without_a_client_finished_buffers_the_minimum_send_window() {
+    let mut harness = Harness::new();
+    harness.dir.write("big.bin", &vec![5u8; 1 << 20]);
+    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let mut warm = harness.connect_quic_at(config.clone(), ipv4_client(90, 58_800));
+    warm.connection
+        .close(harness.now, VarInt::from_u32(0), Bytes::new());
+    harness.pump_quic(&mut warm);
+    let mut early = harness.start_quic_at(config, ipv4_client(90, 58_801));
+    assert!(early.connection.has_0rtt());
+    let query = mark_early(build_request(WIRE_OP_QUERY, b"", b"/big.bin", b"", 0));
+    for _ in 0..8 {
+        early.write(&query, true);
+    }
+    let now = harness.now;
+    send_client_flight(&mut harness.core, &mut early, now);
+    while harness.drain_jobs() {}
+    let _ = drain_server_flight(&mut harness.core, now);
+    let handle = find_quic_handle(&harness, early.addr);
+    let peer = &harness.core.quic[&handle];
+    assert!(peer.connection.is_handshaking());
+    let window = MIN_SERVER_SEND_WINDOW as usize;
+    let handed = calculate_handed_bytes(&peer.exchanges);
+    assert!(
+        handed <= window && window - handed < RESPONSE_CHUNK_SIZE,
+        "{handed} of {window}"
+    );
+}
+
+// Catches a connection that buffers past twice its congestion window, so a peer that stops acknowledging holds the
+// whole send window whatever its path carried, and a window past `max_send_window` on a server of 6 MiB
+#[test]
+fn a_quic_peer_that_stops_acknowledging_holds_twice_its_congestion_window_up_to_the_send_window_of_the_server()
+ {
+    let mib = 1 << 20;
+    for (memory, is_capped) in [
+        (ServerLimits::default().max_memory_bytes, false),
+        (6 * mib, true),
+    ] {
+        let mut harness = Harness::with_limits(ServerLimits {
+            max_memory_bytes: memory,
+            ..ServerLimits::default()
+        });
+        let max = harness.core.shared().max_send_window();
+        let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+        let mut client = harness.connect_quic(config);
+        let handle = find_quic_handle(&harness, client.addr);
+        let target = if is_capped {
+            max
+        } else {
+            MIN_SERVER_SEND_WINDOW
+        };
+        grow_congestion_window(&mut harness, &mut client, target);
+        let doubled = 2 * read_congestion_window(&harness, handle);
+        assert_eq!(doubled > max, is_capped, "{doubled} of {max}");
+
+        let streams: Vec<StreamId> = (0..max as usize / LARGE_IMAGE_CODE_LEN + 2)
+            .map(|_| write_large_load(&mut client))
+            .collect();
+        let now = harness.now;
+        send_client_flight(&mut harness.core, &mut client, now);
+        while harness.drain_jobs() {}
+        let _ = drain_server_flight(&mut harness.core, now);
+        assert_eq!(2 * read_congestion_window(&harness, handle), doubled);
+        let exchanges = &harness.core.quic[&handle].exchanges;
+        assert!(streams.iter().all(|stream| exchanges.contains_key(stream)));
+        let window = doubled.min(max) as usize;
+        let handed = calculate_handed_bytes(exchanges);
+        assert!(
+            handed <= window && window - handed < RESPONSE_CHUNK_SIZE,
+            "{handed} of {window}"
+        );
+    }
+}
+
+// Catches the records `quinn-proto` keeps for the packets in flight of a zero-copy reply going uncharged, so a peer that
+// grew its congestion window and stops acknowledging holds about 6 MiB of them per connection, and a reset of its
+// streams that drops the charge before the peer acknowledges the reset
+#[test]
+fn a_peer_that_stops_acknowledging_catalog_replies_past_2_mib_is_charged_their_packet_records_until_it_acknowledges_the_resets()
+ {
+    let mut harness = Harness::new();
+    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let mut client = harness.connect_quic(config);
+    let handle = find_quic_handle(&harness, client.addr);
+    grow_congestion_window(&mut harness, &mut client, 4 * MIN_SERVER_SEND_WINDOW);
+    assert_eq!(harness.core.shared().memory_used(), 0);
+    let cwnd = read_congestion_window(&harness, handle) as usize;
+    let records = (cwnd - MIN_SERVER_SEND_WINDOW as usize) / 1200 * 208;
+
+    let streams: Vec<StreamId> = (0..2 * cwnd / LARGE_IMAGE_CODE_LEN + 2)
+        .map(|_| write_large_load(&mut client))
+        .collect();
+    let now = harness.now;
+    send_client_flight(&mut harness.core, &mut client, now);
+    while harness.drain_jobs() {}
+    let mut packets = drain_server_flight(&mut harness.core, now);
+    assert_eq!(harness.core.shared().memory_used(), records);
+
+    for &stream in &streams {
+        let _ = (client.connection.recv_stream(stream)).stop(VarInt::from_u32(ERR_CANCELLED));
+    }
+    send_client_flight(&mut harness.core, &mut client, now);
+    packets.extend(drain_server_flight(&mut harness.core, now));
+    assert!(harness.core.quic[&handle].exchanges.is_empty());
+    assert_eq!(harness.core.shared().memory_used(), records);
+
+    feed_client_packets(&mut client, &packets, now);
+    for _ in 0..64 {
+        if harness.core.shared().memory_used() == 0 {
+            break;
+        }
+        harness.pump_quic(&mut client);
+        send_held_acks(&mut harness, &mut client);
+    }
+    assert_eq!(harness.core.shared().memory_used(), 0);
+}
+
+// Catches a send window that follows the congestion window while the address of the peer is over its share, so the
+// replies of the peer grow past `MIN_SERVER_SEND_WINDOW` with the memory gates of its address closed
+#[test]
+fn a_connection_whose_address_is_over_its_share_keeps_its_send_window_at_the_floor() {
+    let mut harness = Harness::new();
+    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let mut client = harness.connect_quic(config);
+    let handle = find_quic_handle(&harness, client.addr);
+    grow_congestion_window(&mut harness, &mut client, MIN_SERVER_SEND_WINDOW);
+    let window = MIN_SERVER_SEND_WINDOW as usize;
+    assert!(2 * read_congestion_window(&harness, handle) as usize > window);
+
+    let now = harness.now;
+    let share = fill_share_of_address(harness.core.shared(), IpKey::from_ip(client.addr.ip()), now);
+    for _ in 0..window / LARGE_IMAGE_CODE_LEN + 2 {
+        write_large_load(&mut client);
+    }
+    send_client_flight(&mut harness.core, &mut client, now);
+    while harness.drain_jobs() {}
+    let _ = drain_server_flight(&mut harness.core, now);
+    let handed = calculate_handed_bytes(&harness.core.quic[&handle].exchanges);
+    assert!(
+        handed <= window && window - handed < RESPONSE_CHUNK_SIZE,
+        "{handed} of {window}"
+    );
+    drop(share);
+}
+
 pub(super) fn send_client_flight(
     core: &mut ServerCore,
     client: &mut QuicClient,
@@ -3503,6 +3679,12 @@ fn find_quic_handle(harness: &Harness, addr: SocketAddr) -> ConnectionHandle {
         .0
 }
 
+fn calculate_handed_bytes(exchanges: &HashMap<StreamId, Exchange>) -> usize {
+    (exchanges.values())
+        .map(|exchange| exchange.handed_len - exchange.outgoing[1].len())
+        .sum()
+}
+
 /// The code of the reset that ended `stream` on the client, read past any bytes that arrived before it.
 fn read_reset_code(client: &mut QuicClient, stream: StreamId) -> Option<VarInt> {
     let mut recv = client.connection.recv_stream(stream);
@@ -3587,4 +3769,51 @@ fn send_held_acks(harness: &mut Harness, client: &mut QuicClient) {
         client.connection.ping();
         harness.pump_quic(client);
     }
+}
+
+/// Rounds of three loads read to the end grow the congestion window until twice of it passes `target`. One load at a
+/// time leaves the window unfilled, and `quinn-proto` does not grow it then.
+fn grow_congestion_window(harness: &mut Harness, client: &mut QuicClient, target: u64) {
+    let handle = find_quic_handle(harness, client.addr);
+    for round in 0.. {
+        let cwnd = read_congestion_window(harness, handle);
+        if 2 * cwnd > target {
+            break;
+        }
+        assert!(round < 16, "{cwnd}");
+        let streams: Vec<StreamId> = (0..3).map(|_| write_large_load(client)).collect();
+        let mut replies = vec![Vec::new(); streams.len()];
+        let mut is_eof = vec![false; streams.len()];
+        for _ in 0..256 {
+            for (index, &stream) in streams.iter().enumerate() {
+                is_eof[index] =
+                    is_eof[index] || client.drain_available(stream, &mut replies[index]);
+            }
+            if is_eof.iter().all(|&is_done| is_done) {
+                break;
+            }
+            harness.pump_quic(client);
+            send_held_acks(harness, client);
+        }
+        assert!(is_eof.iter().all(|&is_done| is_done), "{is_eof:?}");
+    }
+}
+
+fn read_congestion_window(harness: &Harness, handle: ConnectionHandle) -> u64 {
+    harness.core.quic[&handle]
+        .connection
+        .congestion_state()
+        .window()
+}
+
+/// Opens `/large` with a stream window of twice its length, so the client reads the whole reply.
+fn write_large_load(client: &mut QuicClient) -> StreamId {
+    let stream = client.write(&build_open(b"/large", 0), true);
+    let window = VarInt::from_u32(2 * LARGE_IMAGE_CODE_LEN as u32);
+    client
+        .connection
+        .recv_stream(stream)
+        .set_window(window)
+        .unwrap();
+    stream
 }

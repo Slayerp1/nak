@@ -17,14 +17,16 @@ use crate::{
     build_server_quic_tls_config,
 };
 
+/// Unacknowledged send window of a server connection until its handshake completes, and its floor after that.
+pub const MIN_SERVER_SEND_WINDOW: u64 = 2 << 20;
+/// Ceiling of the send window of a server connection, the bytes in flight of 2.5 Gbit/s over 120 ms.
+pub const MAX_SERVER_SEND_WINDOW: u64 = 64 << 20;
 /// Address-validation token Bloom filter bits per expected token use, split by `quinn-proto` between two period filters.
 const TOKEN_LOG_BITS_PER_USE: u64 = 84;
 /// Hashes for the 42 bits per use of one period filter, false positives near 2e-9 at the expected load.
 const TOKEN_LOG_HASHES: u32 = 29;
 /// Expected uses of one token log shard, where the switch of `quinn-proto` from a set to a Bloom filter took 4 ms.
 const TOKEN_USES_PER_SHARD: u64 = 200_000;
-/// Per-connection unacknowledged server send window (four client stream windows).
-const SERVER_SEND_WINDOW: u64 = 2 << 20;
 /// Unacknowledged send window of a client connection, so an upload of 16 MiB leaves in one round trip with room for the
 /// other requests of its Views.
 const CLIENT_SEND_WINDOW: u64 = 64 << 20;
@@ -66,7 +68,7 @@ fn wrap_server_tls(
         // @SECURITY The window of each request stream bounds the unread bytes of a connection, which `nakd` charges to
         // its address while a request half stays open without a reservation
         .receive_window(VarInt::MAX)
-        .send_window(SERVER_SEND_WINDOW)
+        .send_window(MIN_SERVER_SEND_WINDOW)
         .max_idle_timeout(Some(build_idle_timeout()))
         .datagram_receive_buffer_size(None);
     let mut config = ServerConfig::with_crypto(Arc::new(crypto));

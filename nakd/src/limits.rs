@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, MUX_INITIAL_REQ_STREAM_CREDIT, MUX_MAX_STREAMS};
+use nak_transport::MAX_SERVER_SEND_WINDOW;
 
 use crate::core::{Ask, GATE_COUNT, Gate};
 use crate::startup::{
@@ -276,6 +277,7 @@ pub(crate) struct SharedLimits {
     ip_upstream_cap        : usize,
     ip_request_window_cap  : usize,
     max_request_windows    : usize,
+    max_send_window        : u64,
     max_ip_shard_entries   : usize,
     not_after              : u64,
     started                : Instant,
@@ -352,6 +354,8 @@ impl SharedLimits {
             .max_connections
             .saturating_mul(REQUEST_WINDOWS_PER_CONNECTION)
             .max(ip_request_window_cap);
+        // @SECURITY The replies a connection holds unacknowledged stay within half the share of its address
+        let max_send_window = ((rules.ip_cap / 2) as u64).min(MAX_SERVER_SEND_WINDOW);
         let tracked_ips = limits
             .max_connections
             .saturating_mul(TRACKED_IPS_PER_CONNECTION)
@@ -375,6 +379,7 @@ impl SharedLimits {
             ip_upstream_cap,
             ip_request_window_cap,
             max_request_windows,
+            max_send_window,
             max_ip_shard_entries: tracked_ips.div_ceil(IP_SHARDS),
             not_after,
             started: Instant::now(),
@@ -446,6 +451,10 @@ impl SharedLimits {
 
     pub(crate) fn rules(&self) -> MemoryRules {
         self.rules
+    }
+
+    pub(crate) fn max_send_window(&self) -> u64 {
+        self.max_send_window
     }
 
     #[cfg(test)]
@@ -1864,6 +1873,12 @@ impl PeerGuard {
     pub(crate) fn should_pause_for_memory(&self) -> bool {
         self.shared
             .should_pause_for_memory(self.ip_counters.as_ref())
+    }
+
+    pub(crate) fn passes_memory_gates(&self) -> bool {
+        (self.shared)
+            .passes_memory_gates(self.ip_counters.as_ref())
+            .is_ok()
     }
 
     pub(crate) fn charge_waiting(&self, len: usize) -> MemoryGuard {

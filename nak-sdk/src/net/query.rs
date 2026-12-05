@@ -35,7 +35,8 @@ pub struct Query {
 }
 
 impl Query {
-    /// Creates an idle `Query` that claims its slot and buffer on the first [`Query::fetch`] or [`Query::fetch_swr`].
+    /// Creates an idle `Query` (all zero bytes, so `App` stays in `.bss`) that claims its slot and buffer on the first
+    /// [`Query::fetch`] or [`Query::fetch_swr`].
     pub const fn new() -> Self {
         Self {
             slot: 0,

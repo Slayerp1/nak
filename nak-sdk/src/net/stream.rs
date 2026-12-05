@@ -42,7 +42,8 @@ pub struct Stream {
 }
 
 impl Stream {
-    /// Creates an idle `Stream` that claims its slot and buffer on the first [`Stream::open`].
+    /// Creates an idle `Stream` (all zero bytes, so `App` stays in `.bss`) that claims its slot and buffer on the first
+    /// [`Stream::open`].
     pub const fn new() -> Self {
         Self {
             slot: 0,

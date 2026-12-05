@@ -26,7 +26,7 @@ use crate::startup::{
 const DAEMON_NAME: &str = "nakd";
 const USAGE_EXIT_CODE: u8 = 2;
 const DESCRIPTION: &str = "Serves signed .nak apps over nak://.";
-const PUBLIC_NOTE: &str = "Every file inside the folder is public.";
+const PUBLIC_NOTE: &str = "Every file inside the folder is public. Apps (.nak) are preloaded at startup (restart after repacking).";
 const DEFAULT_IP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const LOG_PREFIX: &str = "[nakd]";
 const ERROR_LABEL: &str = "error:";

@@ -83,7 +83,7 @@ Start the local server `nakd` in the repository root to serve all packed `.nak` 
 cargo run --release -p nakd -- --key dev.key .
 ```
 
-`nakd` prints the `nak://127.0.0.1:9000/...?nak-key=<pubkey>` URL for each served app. Open an app from a second terminal (or paste a printed URL into the address bar):
+`nakd` preloads all `.nak` files at startup (restart `nakd` after repacking an app) and prints the `nak://127.0.0.1:9000/...?nak-key=<pubkey>` URL for each served app. Open an app from a second terminal (or paste a printed URL into the address bar):
 
 ```bash
 cargo run --release -p nak-host -- nak://127.0.0.1:9000/showcase

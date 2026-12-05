@@ -148,10 +148,15 @@ fn write_pack(
     let sym_path = out_path.with_extension("sym");
     fs::write(&sym_path, packed.format_symbols())
         .map_err(|e| format!("cannot write {}: {e}", sym_path.display()))?;
+    let header = packed.header();
     Ok(format!(
-        "wrote {} ({} bytes) and {} ({} symbols)",
+        "wrote {} ({} bytes: code {}, rodata {}, data {}, bss {}) and {} ({} symbols)",
         out_path.display(),
         packed.image.len(),
+        header.code_size,
+        header.rodata_size,
+        header.data_size,
+        header.bss_size,
         sym_path.display(),
         packed.symbols.len()
     ))

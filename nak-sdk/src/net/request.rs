@@ -21,7 +21,9 @@ const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Starts building a [`Request`] for `path` (an in-app route starting with `'/'`, up to 4096 bytes with query and
-/// fragment), accepting a `&str` or `format_args!`.
+/// fragment), accepting a `&str` or `format_args!`. When using `format_args!`, pass `req(...)` inline to `fetch`,
+/// `send`, or `open` rather than binding it to a `let` variable (the temporary `Arguments` borrows only for the
+/// statement).
 pub fn req<'a>(path: impl PathSource<'a>) -> Request<'a> {
     Request {
         path: path.into_path(),

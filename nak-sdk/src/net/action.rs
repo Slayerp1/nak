@@ -34,7 +34,8 @@ pub struct Action {
 }
 
 impl Action {
-    /// Creates an idle `Action` that claims its slot on the first [`Action::send`] or [`Action::send_borrowed`].
+    /// Creates an idle `Action` (all zero bytes, so `App` stays in `.bss`) that claims its slot on the first
+    /// [`Action::send`] or [`Action::send_borrowed`].
     pub const fn new() -> Self {
         Self {
             slot: 0,

@@ -61,8 +61,12 @@ pub struct PackOptions<'a> {
 }
 
 impl Packed {
+    pub fn header(&self) -> NakHeader {
+        bytemuck::pod_read_unaligned(&self.image[..size_of::<NakHeader>()])
+    }
+
     pub fn format_symbols(&self) -> String {
-        let header: NakHeader = bytemuck::pod_read_unaligned(&self.image[..size_of::<NakHeader>()]);
+        let header = self.header();
         let mut text = String::from(SYM_TAG_PREFIX);
         for byte in &header.signature[..SYM_TAG_SIZE] {
             write!(text, "{byte:02x}").expect("writing to a String");

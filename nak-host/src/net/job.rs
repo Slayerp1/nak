@@ -12,14 +12,15 @@ use nak_abi::queue::{
 };
 use nak_abi::route::split_route;
 use nak_abi::wire::{
-    CONTENT_UTF8, ERR_BODY_IGNORED, ERR_CANCELLED, ERR_OVERSIZED, FLIGHT1_CATALOG_FOLLOWS,
-    FLIGHT1_HAS_ROUTE_PAYLOAD, FLIGHT1_NAK_FOLLOWS, FLIGHT1_NAK_UP_TO_DATE, FLIGHT1_NOT_FOUND,
-    FLIGHT1_RETRY_1RTT, Flight1RequestHeader, Flight1ResponseHeader, MAX_0RTT_REPLAY_BYTES,
-    MAX_SLUG_LEN, MAX_STREAM_CHUNK_LEN, MUX_FILE_INITIAL_CREDIT, MUX_MAX_RESP_STREAM_CREDIT,
-    NAK1_WIRE_VERSION, OUTCOME_GATEWAY_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT, REQ_FLAG_0RTT,
-    RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_OUT_OF_MEMORY,
-    TRANSPORT_ERR_OVERSIZED, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_OPEN_APP, WIRE_OP_STREAM,
-    is_valid_slug, validate_flight1_response_header, validate_response_header,
+    CLIENT_MAX_STREAM_WINDOW, CONTENT_UTF8, ERR_BODY_IGNORED, ERR_CANCELLED, ERR_OVERSIZED,
+    FLIGHT1_CATALOG_FOLLOWS, FLIGHT1_HAS_ROUTE_PAYLOAD, FLIGHT1_NAK_FOLLOWS,
+    FLIGHT1_NAK_UP_TO_DATE, FLIGHT1_NOT_FOUND, FLIGHT1_RETRY_1RTT, Flight1RequestHeader,
+    Flight1ResponseHeader, MAX_0RTT_REPLAY_BYTES, MAX_SLUG_LEN, MAX_STREAM_CHUNK_LEN,
+    MUX_FILE_INITIAL_CREDIT, NAK1_WIRE_VERSION, OUTCOME_GATEWAY_ERROR, OUTCOME_OK,
+    OUTCOME_RETRY_1RTT, REQ_FLAG_0RTT, RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY,
+    TRANSPORT_ERR_OUT_OF_MEMORY, TRANSPORT_ERR_OVERSIZED, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM,
+    WIRE_OP_OPEN_APP, WIRE_OP_STREAM, is_valid_slug, validate_flight1_response_header,
+    validate_response_header,
 };
 
 use super::connection::StreamKey;
@@ -34,9 +35,16 @@ pub(super) const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
 const HEAD_CAPACITY: usize = FLIGHT1_RESPONSE_SIZE + MAX_SLUG_LEN;
 const ROOT_PATH: &str = "/";
 const LONG_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The floor of the round trip a response window is measured on, so a loopback or LAN path, where a scheduling slice
+/// outlasts two round trips, still doubles its window.
+const MIN_GROWTH_RTT: Duration = Duration::from_millis(10);
 pub(super) const SEND_TIERS: u8 = 4;
 /// Initial body byte threshold after which the main thread reads a picture's size (followed by one full window).
 pub(super) const PICTURE_PREFIX_BYTES: usize = 64 * 1024;
+/// The QUIC window of a held picture past its head and its first prefix, so its stream holds the 512 KiB of the transport
+/// parameters from byte 0 while the reader keeps the rest unread.
+pub(super) const HELD_PICTURE_WINDOW: u32 =
+    MAX_STREAM_CHUNK_LEN - RESPONSE_SIZE as u32 - PICTURE_PREFIX_BYTES as u32;
 const PICTURE_PREFIX_STEPS: [usize; 2] = [PICTURE_PREFIX_BYTES, MAX_STREAM_CHUNK_LEN as usize];
 /// Maximum combined announced body bytes for concurrent admitted pictures of one instance (a single larger picture is
 /// admitted alone).
@@ -111,9 +119,11 @@ pub(super) struct Job {
     /// Connection round-trip estimate from the latest send or response, in microseconds.
     pub(super) rtt_us         : u64,
     pub(super) kind           : JobKind,
-    route : String,
-    head  : Vec<u8>,
-    body  : Option<Body>,
+    route       : String,
+    head        : Vec<u8>,
+    body        : Option<Body>,
+    sent_at     : Option<Instant>,
+    read_growth : ReadGrowth,
 }
 
 impl Job {
@@ -143,6 +153,8 @@ impl Job {
             route: route.to_owned(),
             head: Vec::new(),
             body: None,
+            sent_at: None,
+            read_growth: ReadGrowth::new(),
         }
     }
 
@@ -214,21 +226,46 @@ impl Job {
         }
     }
 
-    /// Target TCP stream credit window replenished after consuming bytes (`0` for calls, which grant credit once on open).
-    /// A stream whose head is not `OK` reads its answer within `recv_len` as a call does, and an admitted picture reads
-    /// up to the byte past its announced length.
-    pub(super) fn read_window(&self) -> u32 {
+    /// The bytes a QUIC stream reads before the guest asks for more, a picture its head and its first prefix, and a stream
+    /// its head, its first chunk and the byte past it. The other jobs read their bytes as they come.
+    pub(super) fn calculate_open_demand(&self) -> Option<usize> {
         match &self.kind {
-            JobKind::Query(_) | JobKind::Action(_) => 0,
-            JobKind::Stream(call) => call.recv_len.min(MAX_STREAM_CHUNK_LEN) + 1,
-            JobKind::Picture(_) => match self.find_picture_len() {
-                Some(len) if self.is_admitted_picture() => {
-                    (len + 1).min(u64::from(MUX_MAX_RESP_STREAM_CREDIT)) as u32
-                }
-                _ => MUX_FILE_INITIAL_CREDIT,
-            },
-            JobKind::Load | JobKind::Symbols { .. } => MUX_FILE_INITIAL_CREDIT,
+            JobKind::Picture(_) => Some(RESPONSE_SIZE + PICTURE_PREFIX_BYTES),
+            JobKind::Stream(call) => {
+                Some(RESPONSE_SIZE + call.recv_len.min(MAX_STREAM_CHUNK_LEN) as usize + 1)
+            }
+            JobKind::Load | JobKind::Symbols { .. } | JobKind::Query(_) | JobKind::Action(_) => {
+                None
+            }
         }
+    }
+
+    /// The window ahead of the bytes read, on both transports. A call returns 0, since its window from byte 0 is granted
+    /// on open.
+    pub(super) fn read_window(&mut self, len: usize, now: Instant) -> u32 {
+        let window = match &self.kind {
+            JobKind::Query(_) | JobKind::Action(_) => return 0,
+            JobKind::Stream(call) => call.recv_len.min(MAX_STREAM_CHUNK_LEN) + 1,
+            JobKind::Picture(_) if !self.is_admitted_picture() => MUX_FILE_INITIAL_CREDIT,
+            JobKind::Load | JobKind::Symbols { .. } | JobKind::Picture(_) => {
+                let from = self.first_byte_at.unwrap_or(now);
+                let mut rtt = Duration::from_micros(self.rtt_us);
+                // A proxy that answers the TCP connect gives a connect RTT of a few ms on a path of 100 ms and more, so a
+                // TCP job also takes the time from its send to its first byte
+                if self.last_transport == Some(Transport::Tcp)
+                    && let Some(sent_at) = self.sent_at
+                {
+                    rtt = rtt.max(from.saturating_duration_since(sent_at));
+                }
+                self.read_growth
+                    .drain(len, from, now, 2 * rtt.max(MIN_GROWTH_RTT))
+            }
+        };
+        let Some(body) = &self.body else {
+            return window;
+        };
+        let left = (body.head_len + body.len).saturating_sub(self.rx_bytes) + 1;
+        window.min(left.min(u32::MAX as usize) as u32)
     }
 
     /// Returns `true` when the request has not retried and satisfies `validate_header_fields` for `0-RTT` early data.
@@ -529,14 +566,16 @@ impl Job {
         Some(result)
     }
 
-    pub(super) fn mark_sent(&mut self, sent: Sent, tx_bytes: usize) {
+    pub(super) fn mark_sent(&mut self, sent: Sent, tx_bytes: usize, now: Instant) {
         self.sent = Some(sent);
+        self.sent_at = Some(now);
         self.last_transport = Some(sent.stream.transport());
         self.tx_bytes = tx_bytes;
         self.rx_bytes = 0;
         self.first_byte_at = None;
         self.head.clear();
         self.body = None;
+        self.read_growth = ReadGrowth::new();
     }
 
     pub(super) fn take(&mut self, bytes: &[u8], now: Instant) -> JobProgress {
@@ -783,6 +822,8 @@ struct Body {
 }
 
 impl Body {
+    /// @SECURITY The bytes of an announced length are allocated as they come, so a head with a hole after it does not
+    /// commit the memory of its whole length ahead of the window.
     fn reserve(head_len: usize, len: usize, kind: BodyKind) -> HeadStep {
         HeadStep::Body(Self {
             head_len,
@@ -815,6 +856,35 @@ enum BodyKind {
         has_handed_head: bool,
         has_fin: bool,
     },
+}
+
+struct ReadGrowth {
+    window: u32,
+    drained: usize,
+    measure_from: Option<Instant>,
+}
+
+impl ReadGrowth {
+    fn new() -> Self {
+        Self {
+            window: MAX_STREAM_CHUNK_LEN,
+            drained: 0,
+            measure_from: None,
+        }
+    }
+
+    fn drain(&mut self, len: usize, first_byte_at: Instant, now: Instant, due: Duration) -> u32 {
+        let from = *self.measure_from.get_or_insert(first_byte_at);
+        self.drained += len;
+        if self.drained >= self.window as usize {
+            if now.saturating_duration_since(from) <= due {
+                self.window = (2 * self.window).min(CLIENT_MAX_STREAM_WINDOW);
+            }
+            self.drained = 0;
+            self.measure_from = Some(now);
+        }
+        self.window
+    }
 }
 
 // `nakd` answers a catalog only for the path `/`, so a catalog for any other path fails before its body is read

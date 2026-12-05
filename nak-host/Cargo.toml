@@ -51,6 +51,7 @@ miniz_oxide.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+socket2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -567,7 +567,7 @@ fn a_retry_in_1rtt_sends_an_early_call_again_without_0rtt_used_and_fails_a_call_
         stream: StreamKey::Tcp(1),
         is_early: true,
     };
-    job.mark_sent(early, 10);
+    job.mark_sent(early, 10, Instant::now());
     assert!(matches!(
         job.take(&retry.to_le_bytes(), started),
         JobProgress::Resend
@@ -577,7 +577,7 @@ fn a_retry_in_1rtt_sends_an_early_call_again_without_0rtt_used_and_fails_a_call_
         stream: StreamKey::Tcp(3),
         is_early: false,
     };
-    job.mark_sent(late, 10);
+    job.mark_sent(late, 10, Instant::now());
     let JobProgress::Done(Reply::Call { mut result, .. }) = job.take(&ok, started) else {
         panic!("the resent call is answered");
     };
@@ -585,7 +585,7 @@ fn a_retry_in_1rtt_sends_an_early_call_again_without_0rtt_used_and_fails_a_call_
     assert_eq!(result.flags & CQE_0RTT_USED, 0);
 
     let mut job = build_call_job(2, WIRE_OP_QUERY, 1, started);
-    job.mark_sent(late, 10);
+    job.mark_sent(late, 10, Instant::now());
     let JobProgress::Failed(error) = job.take(&retry.to_le_bytes(), started) else {
         panic!("a retry to a request that was not early fails");
     };

@@ -10,7 +10,7 @@ fn a_retry_answers_a_0rtt_request_once_and_fails_a_1rtt_request() {
     let retry = build_head(FLIGHT1_RETRY_1RTT, 0, b"", 0);
     let take = |is_early: bool, has_retried: bool| {
         let mut job = Job::new(1, JobKind::Load, "/", Instant::now());
-        job.mark_sent(Sent { stream, is_early }, retry.len());
+        job.mark_sent(Sent { stream, is_early }, retry.len(), Instant::now());
         job.has_retried = has_retried;
         job.take(&retry, Instant::now())
     };
@@ -21,6 +21,7 @@ fn a_retry_answers_a_0rtt_request_once_and_fails_a_1rtt_request() {
             is_early: true,
         },
         retry.len(),
+        Instant::now(),
     );
     assert!(matches!(
         early.take(&retry, Instant::now()),
@@ -33,6 +34,7 @@ fn a_retry_answers_a_0rtt_request_once_and_fails_a_1rtt_request() {
             is_early: false,
         },
         retry.len(),
+        Instant::now(),
     );
     assert_eq!(early.rx_bytes, 0);
     assert!(
@@ -244,6 +246,7 @@ fn an_answer_of_an_open_past_one_chunk_ends_oversized() {
             is_early: false,
         },
         10,
+        Instant::now(),
     );
     let header = ResponseHeader {
         outcome: OUTCOME_APP_ERROR,
@@ -263,33 +266,7 @@ fn an_answer_of_an_open_past_one_chunk_ends_oversized() {
 #[test]
 fn the_quic_window_of_a_call_holds_its_header_its_whole_answer_and_the_byte_past_recv_len() {
     for (wire_op, recv_len) in [(WIRE_OP_QUERY, 0), (WIRE_OP_ACTION, 1 << 20)] {
-        let request = CallRequest {
-            wire_op,
-            flags: 0,
-            instance: 1,
-            slug: String::new(),
-            path: Bytes::from_static(b"/items"),
-            meta: Vec::new(),
-            body: Bytes::new(),
-            content_type: 0,
-            recv_len,
-            timeout: LOAD_TIMEOUT,
-            deadline: Instant::now() + LOAD_TIMEOUT,
-        };
-        let mut job = Job::new(
-            1,
-            JobKind::from_request(Box::new(request)),
-            "/",
-            Instant::now(),
-        );
-        let stream = StreamKey::Quic(StreamId::new(Side::Client, Dir::Bi, 0));
-        job.mark_sent(
-            Sent {
-                stream,
-                is_early: false,
-            },
-            10,
-        );
+        let mut job = start_call_job(wire_op, recv_len);
         let header = ResponseHeader {
             body_len_hint: u32::MAX,
             ..ResponseHeader::default()
@@ -308,6 +285,100 @@ fn the_quic_window_of_a_call_holds_its_header_its_whole_answer_and_the_byte_past
     }
 }
 
+// Catches a window that doubles on a window read slower than two round trips, a slow read that keeps its measure so the
+// next fast window does not double, and a window past `CLIENT_MAX_STREAM_WINDOW`
+#[test]
+fn a_response_window_doubles_on_each_window_read_within_two_round_trips_up_to_64_mib() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let due = Duration::from_millis(20);
+    let chunk = MAX_STREAM_CHUNK_LEN as usize;
+    let mut growth = ReadGrowth::new();
+    assert_eq!(
+        growth.drain(chunk - 1, start, at(5), due),
+        MAX_STREAM_CHUNK_LEN
+    );
+    assert_eq!(
+        growth.drain(1, start, at(19), due),
+        2 * MAX_STREAM_CHUNK_LEN
+    );
+    // A window of 1 MiB read over 25 ms keeps its size and starts its next measure at 44 ms
+    assert_eq!(
+        growth.drain(2 * chunk, start, at(44), due),
+        2 * MAX_STREAM_CHUNK_LEN
+    );
+    assert_eq!(
+        growth.drain(2 * chunk, start, at(64), due),
+        4 * MAX_STREAM_CHUNK_LEN
+    );
+    let mut ms = 64;
+    let mut window = 4 * MAX_STREAM_CHUNK_LEN;
+    while window < CLIENT_MAX_STREAM_WINDOW {
+        ms += 1;
+        window = growth.drain(window as usize, start, at(ms), due);
+    }
+    assert_eq!(window, CLIENT_MAX_STREAM_WINDOW);
+    assert_eq!(
+        growth.drain(window as usize, start, at(ms + 1), due),
+        CLIENT_MAX_STREAM_WINDOW
+    );
+}
+
+// Catches a window measured on a round trip under 10 ms, which a loopback path then does not double, a window of a known
+// length past the byte after its end, and a call whose window rolls past the window of its open
+#[test]
+fn a_load_doubles_its_window_on_a_round_trip_of_10_ms_at_least_and_stops_at_the_byte_past_its_end()
+{
+    let start = Instant::now();
+    let mut job = start_job();
+    job.rtt_us = 1000;
+    let chunk = vec![0; MAX_STREAM_CHUNK_LEN as usize];
+    let head = build_head(FLIGHT1_NAK_FOLLOWS, 0, b"hello", 3 * chunk.len() as u32);
+    let mut read = |bytes: &[u8], ms| {
+        let now = start + Duration::from_millis(ms);
+        assert!(matches!(job.take(bytes, now), JobProgress::Waiting));
+        job.read_window(bytes.len(), now)
+    };
+    assert_eq!(read(&head, 0), MAX_STREAM_CHUNK_LEN);
+    // 512 KiB read in 15 ms, past two round trips of 1 ms
+    assert_eq!(read(&chunk, 15), 2 * MAX_STREAM_CHUNK_LEN);
+    assert_eq!(read(&chunk, 16), MAX_STREAM_CHUNK_LEN + 1);
+    let mut call = start_call_job(WIRE_OP_QUERY, 1 << 20);
+    let header = ResponseHeader {
+        body_len_hint: u32::MAX,
+        ..ResponseHeader::default()
+    };
+    assert!(matches!(
+        call.take(&header.to_le_bytes(), start),
+        JobProgress::Waiting
+    ));
+    assert_eq!(call.read_window(RESPONSE_SIZE, start), 0);
+}
+
+// Catches a TCP job that measures its window on the RTT of its connect alone, which a proxy that answers the connect
+// keeps at a few ms, so the window of a path of 200 ms does not grow
+#[test]
+fn a_tcp_load_whose_first_byte_comes_200_ms_after_its_send_doubles_a_window_read_within_400_ms() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut job = Job::new(1, JobKind::Load, "/", start);
+    let sent = Sent {
+        stream: StreamKey::Tcp(1),
+        is_early: false,
+    };
+    job.mark_sent(sent, 0, start);
+    job.rtt_us = 1000;
+    let chunk = vec![0; MAX_STREAM_CHUNK_LEN as usize];
+    let head = build_head(FLIGHT1_NAK_FOLLOWS, 0, b"hello", 4 * chunk.len() as u32);
+    assert!(matches!(job.take(&head, at(200)), JobProgress::Waiting));
+    assert_eq!(job.read_window(head.len(), at(200)), MAX_STREAM_CHUNK_LEN);
+    assert!(matches!(job.take(&chunk, at(500)), JobProgress::Waiting));
+    assert_eq!(
+        job.read_window(chunk.len(), at(500)),
+        2 * MAX_STREAM_CHUNK_LEN
+    );
+}
+
 fn start_job() -> Job {
     start_job_at("/")
 }
@@ -321,6 +392,39 @@ fn start_job_at(route: &str) -> Job {
             is_early: false,
         },
         0,
+        Instant::now(),
+    );
+    job
+}
+
+fn start_call_job(wire_op: u8, recv_len: u32) -> Job {
+    let request = CallRequest {
+        wire_op,
+        flags: 0,
+        instance: 1,
+        slug: String::new(),
+        path: Bytes::from_static(b"/items"),
+        meta: Vec::new(),
+        body: Bytes::new(),
+        content_type: 0,
+        recv_len,
+        timeout: LOAD_TIMEOUT,
+        deadline: Instant::now() + LOAD_TIMEOUT,
+    };
+    let mut job = Job::new(
+        1,
+        JobKind::from_request(Box::new(request)),
+        "/",
+        Instant::now(),
+    );
+    let stream = StreamKey::Quic(StreamId::new(Side::Client, Dir::Bi, 0));
+    job.mark_sent(
+        Sent {
+            stream,
+            is_early: false,
+        },
+        10,
+        Instant::now(),
     );
     job
 }

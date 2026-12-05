@@ -53,7 +53,7 @@ pub(crate) fn play_job(data: &[u8]) {
     let now = Instant::now();
     let mut job = Job::new(1, kind, route, now);
     let stream = StreamKey::Tcp(1);
-    job.mark_sent(Sent { stream, is_early }, 10);
+    job.mark_sent(Sent { stream, is_early }, 10, Instant::now());
     let step = usize::from(chunk_seed % MAX_PIECE_LEN) + 1;
     let is_valid_text =
         (reply.get(RESPONSE_SIZE..)).is_some_and(|body| str::from_utf8(body).is_ok());

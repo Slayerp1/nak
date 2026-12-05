@@ -9,8 +9,9 @@ use quinn_proto::{
 
 use nak_abi::delegation::DelegationSan;
 use nak_abi::wire::{
-    ERR_BUSY, ERR_CANCELLED, Flight1RequestHeader, MAX_ROUTE_LEN, MAX_SQE_RECV_LEN,
-    MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_LEN, MUX_INITIAL_REQ_STREAM_CREDIT,
+    CLIENT_MAX_STREAM_WINDOW, ERR_BUSY, ERR_CANCELLED, Flight1RequestHeader, MAX_ROUTE_LEN,
+    MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_LEN,
+    MUX_INITIAL_REQ_STREAM_CREDIT, WIRE_OP_ACTION, WIRE_OP_QUERY, WIRE_OP_STREAM,
 };
 use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{
@@ -18,7 +19,9 @@ use nak_transport::{
 };
 
 use super::*;
-use crate::net::job::RESPONSE_SIZE;
+use crate::net::CallRequest;
+use crate::net::job::{Job, JobKind, LOAD_TIMEOUT, PictureFetch, RESPONSE_SIZE};
+use crate::net::net_loop::start_reads;
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
 const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
@@ -255,6 +258,101 @@ fn a_quic_stream_at_a_demand_of_0_reads_a_reset_and_no_bytes() {
     assert_eq!(codes, [u64::from(ERR_BUSY)]);
 }
 
+// Catches a QUIC call whose window rolls ahead of the bytes it reads, so a server sends past the byte after `recv_len`
+// as fast as the client reads
+#[test]
+fn a_quic_call_read_as_its_answer_comes_keeps_the_window_of_its_open() {
+    let mut pair = QuicPair::connect();
+    let mut job = build_call_job(WIRE_OP_QUERY, 1 << 20);
+    let window = job.calculate_quic_window();
+    let stream = (pair.client)
+        .open(b"head".to_vec(), Bytes::new(), 0, window)
+        .unwrap();
+    let StreamKey::Quic(id) = stream else {
+        unreachable!("a QUIC connection opens QUIC streams");
+    };
+    pair.pump();
+    let now = pair.now;
+    let piece = vec![b'd'; 64 * 1024];
+    let mut sent = 0;
+    for _ in 0..8 {
+        let (_, server) = pair.server.as_mut().unwrap();
+        while let Ok(len) = server.send_stream(id).write(&piece) {
+            sent += len;
+        }
+        pair.pump_reading(|client, signal| {
+            if let Signal::Bytes { stream, bytes } = signal {
+                client.consume(*stream, bytes.len(), job.read_window(bytes.len(), now), now);
+            }
+        });
+    }
+    assert_eq!(sent, window as usize);
+}
+
+// Catches a QUIC stream that reads its first window ahead of its guest and a held picture that reads its head and its
+// prefix, whose windows `quinn-proto` then rolls by the bytes the job holds unread
+#[test]
+fn a_quic_stream_and_a_held_picture_keep_their_window_while_their_reader_waits() {
+    let mut pair = QuicPair::connect();
+    let jobs = [build_call_job(WIRE_OP_STREAM, 4096), build_picture_job()];
+    let streams = jobs.each_ref().map(|job| open_job(&mut pair, job));
+    pair.pump();
+    let piece = vec![b'd'; 64 * 1024];
+    let mut sent = [0; 2];
+    for _ in 0..16 {
+        let (_, server) = pair.server.as_mut().unwrap();
+        for (index, stream) in streams.iter().enumerate() {
+            let StreamKey::Quic(id) = *stream else {
+                unreachable!("a QUIC connection opens QUIC streams");
+            };
+            while let Ok(len) = server.send_stream(id).write(&piece) {
+                sent[index] += len;
+            }
+        }
+        pair.pump();
+    }
+    assert_eq!(sent, [MAX_STREAM_CHUNK_LEN as usize; 2]);
+}
+
+// Probe 7. Catches a client QUIC window of one kind of response past the term of the bound of one View, which adds 3
+// calls of 16 MiB, 117 smaller calls, 32 streams and 15 held pictures at the 512 KiB of the transport parameters, and
+// one picture at `CLIENT_MAX_STREAM_WINDOW`
+#[test]
+fn the_windows_a_quic_client_opens_for_one_view_behind_a_server_that_holds_back_every_answer_add_up_to_194_mib()
+ {
+    let mut pair = QuicPair::connect();
+    let jobs = [
+        build_call_job(WIRE_OP_QUERY, MAX_SQE_RECV_LEN),
+        build_call_job(WIRE_OP_ACTION, 1024),
+        build_call_job(WIRE_OP_STREAM, MAX_SQE_RECV_LEN),
+        build_picture_job(),
+        build_picture_job(),
+    ];
+    let streams = jobs.each_ref().map(|job| open_job(&mut pair, job));
+    pair.client
+        .consume(streams[4], 0, CLIENT_MAX_STREAM_WINDOW, pair.now);
+    pair.pump();
+    let (_, server) = pair.server.as_mut().unwrap();
+    server.set_send_window(u64::from(2 * CLIENT_MAX_STREAM_WINDOW));
+    let piece = vec![b'd'; 1 << 20];
+    let held = streams.map(|stream| {
+        let StreamKey::Quic(id) = stream else {
+            unreachable!("a QUIC connection opens QUIC streams");
+        };
+        let mut sent = 0;
+        while let Ok(len) = server.send_stream(id).write(&piece) {
+            sent += len as u64;
+        }
+        sent
+    });
+    let chunk = u64::from(MAX_STREAM_CHUNK_LEN);
+    let largest = u64::from(MAX_SQE_RECV_LEN) + 1 + RESPONSE_SIZE as u64;
+    let grown = u64::from(CLIENT_MAX_STREAM_WINDOW);
+    assert_eq!(held, [largest, chunk, chunk, chunk, grown]);
+    let view = 3 * held[0] + 117 * held[1] + 32 * held[2] + 15 * held[3] + held[4];
+    assert_eq!(view, (194 << 20) + 39);
+}
+
 #[rustfmt::skip]
 struct QuicPair {
     client          : Conn,
@@ -307,6 +405,12 @@ impl QuicPair {
     }
 
     fn pump(&mut self) {
+        self.pump_reading(|_, _| {});
+    }
+
+    /// Pumps as `pump` does, handing each signal of the client to `on_signal` before the client sends again, as the net
+    /// loop delivers a batch of signals before it flushes the connection.
+    fn pump_reading(&mut self, mut on_signal: impl FnMut(&mut Conn, &Signal)) {
         let now = self.now;
         let now_secs = SystemClock.unix_secs().unwrap();
         let mut buffer = Vec::new();
@@ -367,6 +471,7 @@ impl QuicPair {
             }
             for signal in self.client.take_signals(now, now_secs) {
                 assert!(!matches!(signal, Signal::Failed(_)), "the connection fails");
+                on_signal(&mut self.client, &signal);
                 self.signals.push(signal);
             }
             if !has_moved {
@@ -415,4 +520,49 @@ fn read_server_streams(server: &mut Connection, received: &mut HashMap<StreamId,
         }
         let _ = chunks.finalize();
     }
+}
+
+fn build_call_job(wire_op: u8, recv_len: u32) -> Job {
+    let request = build_call(wire_op, recv_len);
+    Job::new(
+        1,
+        JobKind::from_request(Box::new(request)),
+        "/",
+        Instant::now(),
+    )
+}
+
+fn build_picture_job() -> Job {
+    let picture = PictureFetch::new(build_call(WIRE_OP_QUERY, MAX_SQE_RECV_LEN));
+    Job::new(1, JobKind::Picture(Box::new(picture)), "/", Instant::now())
+}
+
+fn build_call(wire_op: u8, recv_len: u32) -> CallRequest {
+    CallRequest {
+        wire_op,
+        flags: 0,
+        instance: 1,
+        slug: String::new(),
+        path: Bytes::from_static(b"/items"),
+        meta: Vec::new(),
+        body: Bytes::new(),
+        content_type: 0,
+        recv_len,
+        timeout: LOAD_TIMEOUT,
+        deadline: Instant::now() + LOAD_TIMEOUT,
+    }
+}
+
+/// Opens the stream of `job` as the net loop does, with its window at open and its reads.
+fn open_job(pair: &mut QuicPair, job: &Job) -> StreamKey {
+    let stream = (pair.client)
+        .open(
+            b"head".to_vec(),
+            Bytes::new(),
+            0,
+            job.calculate_quic_window(),
+        )
+        .unwrap();
+    start_reads(&mut pair.client, job, stream, pair.now);
+    stream
 }

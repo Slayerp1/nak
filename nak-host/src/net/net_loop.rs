@@ -17,6 +17,8 @@ use quinn_proto::{ClientConfig, DatagramEvent, Endpoint, EndpointConfig, VarInt}
 use quinn_proto::{Connection, ConnectionHandle, StreamId};
 use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
+#[cfg(windows)]
+use socket2::{Domain, Protocol, Socket, Type};
 
 use super::address::{Host, RemoteAddress, filter_resolved};
 use super::catalog::spawn_catalog_check;
@@ -26,8 +28,8 @@ use super::connection::{
     AttemptError, Conn, HANDSHAKE_TIMEOUT, Link, QuicConn, Signal, StreamKey, TcpConn, UdpEndpoint,
 };
 use super::job::{
-    Job, JobKind, JobProgress, LOAD_TIMEOUT, PICTURE_BYTES_BUDGET, PICTURE_PREFIX_BYTES,
-    RESPONSE_SIZE, Reply, SEND_TIERS, Sent,
+    HELD_PICTURE_WINDOW, Job, JobKind, JobProgress, LOAD_TIMEOUT, PICTURE_BYTES_BUDGET, Reply,
+    SEND_TIERS, Sent,
 };
 use super::{
     CallRequest, CallResult, Fetched, FetchedBody, LoadError, LoadPayload, LoadResult, LoadTimings,
@@ -647,7 +649,7 @@ impl NetLoop {
         let name =
             ServerName::try_from(server_name.to_owned()).map_err(|error| error.to_string())?;
         let tls = ClientConnection::new(config, name).map_err(|error| error.to_string())?;
-        let mut socket = TcpStream::connect(address).map_err(|error| error.to_string())?;
+        let mut socket = connect_tcp_socket(address).map_err(|error| error.to_string())?;
         let token = Token(self.next_token);
         self.next_token += 1;
         self.poll
@@ -1411,6 +1413,18 @@ impl NetLoop {
     }
 }
 
+/// Sets the reads of a stream that opened in this call. It has not received a byte, so a demand does not read a byte
+/// yet. A held picture reads its head and its first prefix and a guest stream its first chunk, while QUIC keeps the rest
+/// of the window unread, since `quinn-proto` rolls the window ahead of the bytes read.
+pub(super) fn start_reads(conn: &mut Conn, job: &Job, stream: StreamKey, now: Instant) {
+    if let Some(demand) = job.calculate_open_demand() {
+        let _ = conn.set_read_demand(stream, demand);
+    }
+    if job.is_picture() {
+        conn.consume(stream, 0, HELD_PICTURE_WINDOW, now);
+    }
+}
+
 /// Chooses the terminal error or next-address fallback once both transports fail on an address.
 /// `KeyMismatch` takes priority over other TLS alerts, while connect errors advance to the next address.
 fn decide_after_lost(
@@ -1559,6 +1573,32 @@ fn report_failure(results: &Sender<LoadResult>, wake: &WakeProxy, job: &Job, err
     notify(results, wake, failure);
 }
 
+/// Opens a TCP connection whose receive buffer holds `CLIENT_MAX_STREAM_WINDOW`, set before the SYN so its window scale
+/// reaches it. A mux window past the receive buffer closes the TCP window, and Windows reopens it about 10 ms after the
+/// reader drains it. A Winsock that refuses the size keeps its default buffer.
+#[cfg(windows)]
+fn connect_tcp_socket(address: SocketAddr) -> io::Result<TcpStream> {
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    socket.set_nonblocking(true)?;
+    let _ = socket.set_recv_buffer_size(nak_abi::wire::CLIENT_MAX_STREAM_WINDOW as usize);
+    match socket.connect(&address.into()) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+        Err(error) => return Err(error),
+    }
+    Ok(TcpStream::from_std(socket.into()))
+}
+
+/// Opens a TCP connection. Linux grows its receive buffer with the window, which a set size would stop.
+#[cfg(not(windows))]
+fn connect_tcp_socket(address: SocketAddr) -> io::Result<TcpStream> {
+    TcpStream::connect(address)
+}
+
 /// Populates `CQE_DEGRADED` (when sent over TCP), `CQE_0RTT_USED` (when sent in early data), and `rtt_us` on `result`.
 fn mark_call_result(job: &Job, result: &mut CallResult) {
     if job.last_transport == Some(Transport::Tcp) {
@@ -1697,13 +1737,11 @@ impl Origin {
                 else {
                     break 'tiers;
                 };
-                job.mark_sent(Sent { stream, is_early }, len);
+                job.mark_sent(Sent { stream, is_early }, len, now);
                 job.rtt_us = rtt_us.unwrap_or(job.rtt_us);
+                start_reads(conn, job, stream, now);
                 if is_picture {
                     job.deadline = Some(now + LOAD_TIMEOUT);
-                    // A stream opened in this call has not received a byte, so the demand does not read a byte yet. It lets a
-                    // held picture read its head and its first prefix while QUIC keeps the rest of its window unread
-                    let _ = conn.set_read_demand(stream, RESPONSE_SIZE + PICTURE_PREFIX_BYTES);
                 }
                 if let (Some((len, instance)), Some(bytes)) = (known, &mut picture_bytes) {
                     let pictures = bytes.entry(instance).or_default();
@@ -1965,7 +2003,7 @@ impl Origin {
                 // @INVARIANT A picture the budget did not admit leaves its TCP credit where its open put it, so the server
                 // waits with at most one window, and its admission consumes what it took
                 if bytes_len > 0 && !job.waits_for_admission() {
-                    conn.consume(stream, bytes_len, job.read_window(), now);
+                    conn.consume(stream, bytes_len, job.read_window(bytes_len, now), now);
                 }
                 if let Some(prefix) = job.take_picture_prefix() {
                     let payload = LoadPayload::PicturePrefix(prefix);
@@ -2107,7 +2145,12 @@ impl Origin {
                 );
                 continue;
             }
-            conn.consume(sent.stream, job.rx_bytes, job.read_window(), now);
+            conn.consume(
+                sent.stream,
+                job.rx_bytes,
+                job.read_window(job.rx_bytes, now),
+                now,
+            );
             for signal in conn.clear_read_demand(sent.stream) {
                 self.deliver(conn, signal, now, results, wake, draw_wait);
             }

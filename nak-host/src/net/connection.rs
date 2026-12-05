@@ -209,10 +209,17 @@ impl Conn {
         }
     }
 
-    /// Marks `len` received bytes as consumed on TCP and replenishes stream credit toward `window`.
+    /// A window of 0 keeps the credit the stream already holds on both transports, since `quinn-proto` rolls its window
+    /// ahead of the bytes read.
     pub(super) fn consume(&mut self, stream: StreamKey, len: usize, window: u32, now: Instant) {
-        if let (Link::Tcp(tcp), StreamKey::Tcp(stream)) = (&mut self.link, stream) {
-            (tcp.link.mux_mut()).on_bytes_consumed(stream, len as u32, window, false, now);
+        match (&mut self.link, stream) {
+            (Link::Tcp(tcp), StreamKey::Tcp(stream)) => {
+                (tcp.link.mux_mut()).on_bytes_consumed(stream, len as u32, window, false, now);
+            }
+            (Link::Quic(quic), StreamKey::Quic(stream)) => {
+                let _ = (quic.connection.recv_stream(stream)).set_window(VarInt::from_u32(window));
+            }
+            _ => {}
         }
     }
 

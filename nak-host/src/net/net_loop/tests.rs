@@ -179,6 +179,7 @@ fn an_expired_job_abandons_its_stream_before_its_headers_leave() {
             is_early: false,
         },
         40,
+        Instant::now(),
     );
     let mut origin = Origin {
         jobs: vec![job],
@@ -253,7 +254,7 @@ fn a_loop_that_stops_on_a_poll_error_fails_what_did_not_leave_as_a_connect_failu
         stream: StreamKey::Tcp(1),
         is_early: false,
     };
-    origin.jobs[2].mark_sent(sent, 10);
+    origin.jobs[2].mark_sent(sent, 10, Instant::now());
     let JobKind::Query(request) = call(4) else {
         unreachable!("the helper builds a call");
     };
@@ -571,6 +572,18 @@ fn a_config_that_meets_a_second_key_on_quic_is_dropped() {
     assert!(cache.entries.contains_key(&key));
     cache.record_identity(&key, [2; 32], Transport::Quic);
     assert!(!cache.entries.contains_key(&key));
+}
+
+// Catches a client socket on Windows whose receive buffer stays at its default, so a load window past it closes the TCP
+// window and each reopening waits about 10 ms
+#[cfg(windows)]
+#[test]
+fn a_tcp_client_socket_on_windows_holds_the_largest_stream_window_in_its_receive_buffer() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let socket = connect_tcp_socket(listener.local_addr().unwrap()).unwrap();
+    let (_accepted, _) = listener.accept().unwrap();
+    let size = socket2::SockRef::from(&socket).recv_buffer_size().unwrap();
+    assert_eq!(size, nak_abi::wire::CLIENT_MAX_STREAM_WINDOW as usize);
 }
 
 /// A `nak/1` TLS server of `TEST_KEY` on loopback that writes its `PING` frames once `flood` is called, and holds its

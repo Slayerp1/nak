@@ -177,8 +177,10 @@ pub const MUX_INITIAL_REQ_STREAM_CREDIT: u32 = 65_536;
 pub const MUX_INITIAL_REQ_CONN_CREDIT: u32 = MUX_MAX_FIELD;
 /// Request credit of a stream whose body the server admitted, the largest head with the largest body.
 pub const MUX_MAX_REQ_STREAM_CREDIT: u32 = MAX_REQUEST_HEADERS_BYTES + MAX_SQE_SEND_BYTES_PER_FRAME;
-/// Maximum response credit a client grants one stream (one byte past `MAX_SQE_RECV_LEN` to detect oversize).
-pub const MUX_MAX_RESP_STREAM_CREDIT: u32 = MAX_SQE_RECV_LEN + 1;
+/// The largest window a client grants one response stream, the bytes in flight of 2.5 Gbit/s over 120 ms (64 MiB).
+pub const CLIENT_MAX_STREAM_WINDOW: u32 = 64 << 20;
+/// Maximum response credit a client grants one stream on TCP.
+pub const MUX_MAX_RESP_STREAM_CREDIT: u32 = CLIENT_MAX_STREAM_WINDOW;
 /// Initial response credit granted for static file transfers (one stream chunk plus one sentinel byte).
 pub const MUX_FILE_INITIAL_CREDIT: u32 = MAX_STREAM_CHUNK_LEN + 1;
 /// Per-stream write quantum in the mux round-robin scheduler (one TLS record).
@@ -918,6 +920,7 @@ const _: () = {
     assert!(MAX_ROUTE_LEN <= u16::MAX as usize);
     assert!(MAX_UPSTREAM_META_LEN <= u16::MAX as usize);
     assert!(MUX_MAX_RESP_STREAM_CREDIT <= MUX_MAX_FIELD);
+    assert!(MAX_SQE_RECV_LEN < MUX_MAX_RESP_STREAM_CREDIT);
     assert!(MUX_MAX_DATA_PAYLOAD <= MUX_MAX_FIELD);
     assert!(MUX_INITIAL_REQ_STREAM_CREDIT >= MAX_REQUEST_HEADERS_BYTES);
     assert!(MUX_INITIAL_REQ_STREAM_CREDIT <= MUX_MAX_REQ_STREAM_CREDIT);

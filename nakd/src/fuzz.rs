@@ -160,7 +160,7 @@ struct CoreRun {
 
 impl CoreRun {
     fn new(site: &Site, configs: ServerConfigs) -> Self {
-        let core = ServerCore::new(site.catalog.clone(), &configs, 0);
+        let core = ServerCore::new(site.catalog.clone(), &configs, 0, true);
         let poll = Poll::new().unwrap();
         let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
         let (ready_tx, ready_rx) = mpsc::channel();

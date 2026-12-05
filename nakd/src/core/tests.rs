@@ -43,6 +43,7 @@ const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_0
 const SERVER_NAME: &str = "127.0.0.1";
 const LARGE_IMAGE_CODE_LEN: usize = 1100 * 1024;
 const FLIGHT1_RESPONSE_SIZE: usize = size_of::<Flight1ResponseHeader>();
+const INITIAL_MTU: u16 = 1200;
 #[test]
 fn a_folder_answers_its_apps_its_catalog_and_its_symbol_tables_on_both_transports() {
     for transport in [Transport::Quic, Transport::Tcp] {
@@ -1035,6 +1036,28 @@ fn static_dir_serves_multi_chunk_empty_early_data_and_single_file_assets_while_i
     );
 }
 
+#[test]
+fn a_server_on_ports_that_may_fragment_keeps_its_packets_at_the_initial_mtu() {
+    let list = build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0);
+    for allow_mtud in [true, false] {
+        let mut harness = Harness::new();
+        harness.core = ServerCore::new(harness.catalog.clone(), &harness.configs, 0, allow_mtud);
+        let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+        let mut client = harness.connect_quic(config);
+        assert!(matches!(
+            harness.ask_quic(&mut client, &list),
+            Reply::Bytes(_)
+        ));
+        let peer = harness.core.quic.values().next().expect("one connection");
+        let mtu = peer.connection.current_mtu();
+        assert_eq!(
+            mtu > INITIAL_MTU,
+            allow_mtud,
+            "allow_mtud {allow_mtud}, mtu {mtu}"
+        );
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Transport {
     Quic,
@@ -1137,7 +1160,7 @@ impl Harness {
         }
         let configs =
             ServerConfigs::build(&site, &sizing, Arc::new(SystemClock), Arc::new(router)).unwrap();
-        let core = ServerCore::new(site.catalog.clone(), &configs, 0);
+        let core = ServerCore::new(site.catalog.clone(), &configs, 0, true);
         let poll = Poll::new().unwrap();
         let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
         let (ready_tx, ready_rx) = mpsc::channel();

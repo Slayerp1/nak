@@ -30,7 +30,7 @@ const TEST_STATIC_CAP: u32 = 64 << 10;
 #[test]
 fn cross_endpoint_zero_rtt_ticket_replay_is_rejected_on_the_second_core() {
     let mut harness = Harness::new();
-    let mut second_core = ServerCore::new(harness.catalog.clone(), &harness.configs, 1);
+    let mut second_core = ServerCore::new(harness.catalog.clone(), &harness.configs, 1, true);
     let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
 
     // Warm one single-use session ticket on the first ServerCore
@@ -919,7 +919,7 @@ fn the_first_summary_prints_at_once_a_rollup_after_60s_and_the_first_one_after_a
     let sizing = build_test_sizing(&site.limits);
     let configs =
         ServerConfigs::build(&site, &sizing, Arc::new(SystemClock), Arc::default()).unwrap();
-    let mut core = ServerCore::new(site.catalog.clone(), &configs, 0);
+    let mut core = ServerCore::new(site.catalog.clone(), &configs, 0, true);
     let t0 = Instant::now();
 
     // Quiet interval emits zero log lines

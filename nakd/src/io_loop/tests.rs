@@ -1080,16 +1080,16 @@ fn start_test_loop(name: &str, upstreams: Vec<String>) -> (TempDir, TempDir, IoL
     let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
     let disk_pool = start_disk_pool(site.static_dir.clone(), sizing.disk_workers).unwrap();
     let router_pool = start_router_pool(0).unwrap();
-    let core = ServerCore::new(site.catalog.clone(), &configs, 0);
     let io_loop = IoLoop::new(
         poll,
         waker,
         disk_pool,
         router_pool,
         sockets,
-        core,
+        site.catalog.clone(),
+        &configs,
+        0,
         Arc::new(AtomicBool::new(false)),
-        true,
         sizing.idle_upstream_sockets,
     )
     .unwrap();

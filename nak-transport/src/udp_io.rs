@@ -75,6 +75,12 @@ impl UdpPort {
         self.gso_segments.clamp(1, MAX_TRANSMIT_SEGMENTS)
     }
 
+    /// Whether the kernel refused the option that keeps the datagrams of this port from fragmenting, so an endpoint
+    /// on it does not run MTU discovery, as `quinn` passes `!may_fragment()` to `Endpoint::new`.
+    pub fn may_fragment(&self) -> bool {
+        self.state.may_fragment()
+    }
+
     pub fn has_blocked(&self) -> bool {
         self.blocked.is_some()
     }

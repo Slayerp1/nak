@@ -202,7 +202,7 @@ fn a_thread_that_serves_its_head_installs_the_head_of_another_thread_and_wakes_i
     let request = build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", 0);
     let shared = harness.core.shared().clone();
     let mut polls = register_polls(&shared, TEST_IO_WORKERS);
-    let mut other = ServerCore::new(harness.catalog.clone(), &harness.configs, 1);
+    let mut other = ServerCore::new(harness.catalog.clone(), &harness.configs, 1, true);
     let mut slots: Vec<_> = std::iter::from_fn(|| shared.try_acquire_file(None).ok()).collect();
     let mut first = Client::connect_at(&mut harness, Transport::Tcp, ipv4_client(1, 50_000));
     let first_key = first.send(&mut harness, &request);
@@ -292,7 +292,7 @@ fn with_12_mib_free_a_head_of_16_mib_whose_peer_leaves_hands_the_line_to_an_ask_
     let mut harness = Harness::with_router(ServerLimits::default(), router);
     let shared = harness.core.shared().clone();
     let mut polls = register_polls(&shared, TEST_IO_WORKERS);
-    let mut other = ServerCore::new(harness.catalog.clone(), &harness.configs, 1);
+    let mut other = ServerCore::new(harness.catalog.clone(), &harness.configs, 1, true);
     let filler = fill_memory_of_another_ip(&harness, 12 << 20);
     let large = build_request(
         WIRE_OP_ACTION,
@@ -346,7 +346,7 @@ fn a_release_of_an_address_wakes_the_threads_on_its_bit_where_each_finds_its_ask
     let shared = harness.core.shared().clone();
     let mut polls = register_polls(&shared, MASK_WORKERS);
     let mut cores: Vec<ServerCore> = [1, 64]
-        .map(|worker| ServerCore::new(harness.catalog.clone(), &harness.configs, worker))
+        .map(|worker| ServerCore::new(harness.catalog.clone(), &harness.configs, worker, true))
         .into();
     let woken = |polls: &mut [Poll]| -> Vec<usize> {
         read_wakes(polls)
@@ -425,7 +425,7 @@ fn a_release_that_fits_a_parked_ask_of_one_thread_serves_the_small_head_of_anoth
     let mut harness = Harness::with_router(ServerLimits::default(), router);
     let shared = harness.core.shared().clone();
     let mut polls = register_polls(&shared, TEST_IO_WORKERS);
-    let mut other = ServerCore::new(harness.catalog.clone(), &harness.configs, 1);
+    let mut other = ServerCore::new(harness.catalog.clone(), &harness.configs, 1, true);
     let mut filler = fill_memory_of_another_ip(&harness, 0);
     let large = build_request(
         WIRE_OP_ACTION,
@@ -522,7 +522,7 @@ fn a_thread_whose_pass_frees_16_mib_leaves_them_to_the_small_head_of_another_thr
         let shared = harness.core.shared().clone();
         let cap = shared.rules().cap;
         let mut polls = register_polls(&shared, TEST_IO_WORKERS);
-        let mut other = ServerCore::new(harness.catalog.clone(), &harness.configs, 1);
+        let mut other = ServerCore::new(harness.catalog.clone(), &harness.configs, 1, true);
         let mut stalled = Client::connect_at(&mut harness, transport, ipv4_client(70, 57_000));
         let stalled_key = stalled.send(
             &mut harness,

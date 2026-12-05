@@ -597,7 +597,9 @@ impl NetLoop {
             let socket = UdpSocket::bind(any).map_err(|error| error.to_string())?;
             let port = UdpPort::new(socket, self.poll.registry(), UDP_TOKENS[family])
                 .map_err(|error| error.to_string())?;
-            let endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+            let allow_mtud = !port.may_fragment();
+            let endpoint =
+                Endpoint::new(Arc::new(EndpointConfig::default()), None, allow_mtud, None);
             self.udp[family] = Some(UdpEndpoint::new(port, endpoint));
         }
         Ok(self.udp[family].as_mut().expect("bound above"))

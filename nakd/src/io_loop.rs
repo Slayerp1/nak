@@ -25,6 +25,7 @@ use nak_transport::{
     event_runs_write, rearm_writable,
 };
 
+use crate::catalog::Catalog;
 use crate::core::{
     Completion, CompletionReceiver, CompletionSender, Job, ServerConfigs, ServerCore, TcpId,
     TcpState, UpstreamId, UpstreamReady, UpstreamState,
@@ -133,16 +134,16 @@ impl Server {
             let poll = Poll::new().map_err(|error| error.to_string())?;
             let waker =
                 Arc::new(Waker::new(poll.registry(), WAKER).map_err(|error| error.to_string())?);
-            let core = ServerCore::new(site.catalog.clone(), &configs, index);
             let io_loop = IoLoop::new(
                 poll,
                 waker.clone(),
                 disk_pool.clone(),
                 router_pool.clone(),
                 sockets,
-                core,
+                site.catalog.clone(),
+                &configs,
+                index,
                 stop.clone(),
-                index == 0,
                 sizing.idle_upstream_sockets,
             )
             .map_err(|error| error.to_string())?;
@@ -739,9 +740,10 @@ impl IoLoop {
         disk_pool: Arc<WorkerPool<DiskRequest>>,
         router_pool: Arc<WorkerPool<RouterJob>>,
         sockets: Sockets,
-        core: ServerCore,
+        catalog: Arc<Catalog>,
+        configs: &ServerConfigs,
+        worker: usize,
         stop: Arc<AtomicBool>,
-        is_primary: bool,
         idle_upstream_sockets: usize,
     ) -> io::Result<Self> {
         let (completion_tx, completion_rx) = channel();
@@ -755,6 +757,8 @@ impl IoLoop {
             )?);
         }
         let udp_count = udp.len();
+        let allow_mtud = udp.iter().all(|port| !port.may_fragment());
+        let core = ServerCore::new(catalog, configs, worker, allow_mtud);
         let mut listeners = Vec::new();
         for (index, mut listener) in sockets.tcp.into_iter().enumerate() {
             poll.registry().register(
@@ -788,7 +792,7 @@ impl IoLoop {
             tcp_buffer: vec![0; TCP_READ_BUFFER_SIZE],
             accept_paused_until: None,
             udp_paused_until: None,
-            is_primary,
+            is_primary: worker == 0,
             stop,
         })
     }

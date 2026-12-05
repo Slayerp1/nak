@@ -380,7 +380,13 @@ pub(crate) struct ServerCore {
 }
 
 impl ServerCore {
-    pub(crate) fn new(catalog: Arc<Catalog>, configs: &ServerConfigs, worker: usize) -> Self {
+    /// `allow_mtud` turns on MTU discovery, which needs UDP ports whose datagrams the kernel does not fragment.
+    pub(crate) fn new(
+        catalog: Arc<Catalog>,
+        configs: &ServerConfigs,
+        worker: usize,
+        allow_mtud: bool,
+    ) -> Self {
         Self {
             backends: Backends {
                 catalog,
@@ -405,7 +411,7 @@ impl ServerCore {
             endpoint: Endpoint::new(
                 configs.endpoint.clone(),
                 Some(configs.quic.clone()),
-                true,
+                allow_mtud,
                 None,
             ),
             quic: HashMap::default(),

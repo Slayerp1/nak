@@ -1850,7 +1850,7 @@ impl TwoCores {
     fn new(max_memory_bytes: usize) -> Self {
         let harness = build_stall_harness(max_memory_bytes, build_stall_router());
         let polls = register_polls(harness.core.shared(), TEST_IO_WORKERS);
-        let other = ServerCore::new(harness.catalog.clone(), &harness.configs, 1);
+        let other = ServerCore::new(harness.catalog.clone(), &harness.configs, 1, true);
         Self {
             harness,
             other,

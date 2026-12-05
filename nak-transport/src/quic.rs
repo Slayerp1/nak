@@ -28,6 +28,9 @@ const TOKEN_LOG_HASHES: u32 = 29;
 const TOKEN_USES_PER_SHARD: u64 = 200_000;
 /// Per-connection unacknowledged server send window (four client stream windows).
 const SERVER_SEND_WINDOW: u64 = 2 << 20;
+/// Unacknowledged send window of a client connection, so an upload of 16 MiB leaves in one round trip with room for the
+/// other requests of its Views.
+const CLIENT_SEND_WINDOW: u64 = 64 << 20;
 const RING_HOLDS_INITIAL_SUITE: &str =
     "ring provider includes TLS13_AES_128_GCM_SHA256 for QUIC Initial packets";
 
@@ -89,6 +92,7 @@ fn wrap_client_tls(tls: Arc<rustls::ClientConfig>) -> ClientConfig {
         // Keep the connection window open so an unread stream in one View cannot stall other Views on the same origin
         .receive_window(VarInt::MAX)
         .stream_receive_window(VarInt::from_u32(MAX_STREAM_CHUNK_LEN))
+        .send_window(CLIENT_SEND_WINDOW)
         .max_concurrent_bidi_streams(VarInt::from_u32(0))
         .max_concurrent_uni_streams(VarInt::from_u32(0))
         .max_idle_timeout(Some(build_idle_timeout()))

@@ -1,18 +1,22 @@
+use std::collections::HashMap;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use mio::{Poll, Token, Waker};
 use sha2::{Digest, Sha256};
+use socket2::SockRef;
 
 use nak_abi::delegation::DelegationSan;
 use nak_abi::nak_file::NakHeader;
 use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex};
-use nak_transport::{Clock, SystemClock};
+use nak_transport::{Clock, IDLE_TIMEOUT, SystemClock};
 use nakd::{KeyFiles, ServeOptions, Server, ServerLimits, Site};
 
 use super::job::JobKind;
@@ -26,6 +30,12 @@ use crate::pins::HostPin;
 pub(crate) const LOAD_WAIT: Duration = Duration::from_secs(20);
 pub(crate) const SECS_PER_DAY: u64 = 86_400;
 const EXPIRED_SERVER_KEY: [u8; 32] = [0x5A; 32];
+const PROXY_ONE_WAY: Duration = Duration::from_millis(60);
+const PROXY_READ_SIZE: usize = 64 * 1024;
+const PROXY_SOCKET_BUFFER: usize = 8 << 20;
+const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(1);
+const PROXY_FIRST_PORT: u16 = 49_152;
+const PROXY_PORT_PICKS: u16 = 64;
 
 static NEXT_KEY_DIR: AtomicU32 = AtomicU32::new(0);
 
@@ -172,6 +182,11 @@ impl LocalServer {
         RemoteAddress::parse(&self.format_link(route, Some(&self.publisher))).expect("a test link")
     }
 
+    pub(crate) fn parse_link_at(&self, port: u16, route: &str) -> RemoteAddress {
+        RemoteAddress::parse(&format_link_at(port, route, Some(&self.publisher)))
+            .expect("a test link")
+    }
+
     pub(crate) fn stop(&mut self) {
         self.server = None;
     }
@@ -204,6 +219,63 @@ impl LocalServer {
             server: Some(server),
             _keys: keys,
             publisher: derive_pubkey(key),
+        }
+    }
+}
+
+/// A path of 120 ms round trip between a client and a local server, on UDP and TCP at one port, without a cap of
+/// bandwidth and without loss. A TCP connection also waits the round trip of its handshake, which the loopback connect
+/// to the proxy skips.
+pub(crate) struct DelayProxy {
+    port: u16,
+    is_stopped: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl DelayProxy {
+    pub(crate) fn start(server_port: u16) -> Self {
+        let server = SocketAddr::from((Ipv4Addr::LOCALHOST, server_port));
+        let (front, listener) = bind_proxy_port();
+        let port = listener.local_addr().unwrap().port();
+        let is_stopped = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&is_stopped);
+        let relay = thread::spawn(move || relay_datagrams(front, server, &stopped));
+        let stopped = Arc::clone(&is_stopped);
+        let accept = thread::spawn(move || {
+            for client in listener.incoming() {
+                let accepted_at = Instant::now();
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                let (Ok(client), Ok(upstream)) = (client, TcpStream::connect(server)) else {
+                    continue;
+                };
+                let toward_server = accepted_at + 3 * PROXY_ONE_WAY;
+                pump_bytes(&client, &upstream, toward_server, Arc::clone(&stopped));
+                pump_bytes(&upstream, &client, accepted_at, Arc::clone(&stopped));
+            }
+        });
+        Self {
+            port,
+            is_stopped,
+            threads: vec![relay, accept],
+        }
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for DelayProxy {
+    fn drop(&mut self) {
+        self.is_stopped.store(true, Ordering::Relaxed);
+        let front = (Ipv4Addr::LOCALHOST, self.port);
+        let _ =
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|waker| waker.send_to(&[], front));
+        let _ = TcpStream::connect(front);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
         }
     }
 }
@@ -292,4 +364,188 @@ pub(crate) fn build_pin(genesis: [u8; 32]) -> HostPin {
         genesis,
         pinned_at: 0,
     }
+}
+
+struct Delayed<T> {
+    release_at: Instant,
+    item: T,
+}
+
+struct Forward {
+    upstream: Arc<UdpSocket>,
+    bytes: Vec<u8>,
+}
+
+/// The socket toward the server of one client address, retired once the address stays silent for `IDLE_TIMEOUT`,
+/// after which a QUIC connection of that address is closed anyway.
+struct Upstream {
+    socket: Arc<UdpSocket>,
+    last_at: Instant,
+}
+
+struct Reply {
+    client: SocketAddr,
+    bytes: Vec<u8>,
+}
+
+// A bind to port 0 takes the next free port of one protocol, so a block that Windows reserves for the other one holds
+// every pick in a row. The picks spread over the dynamic range.
+fn bind_proxy_port() -> (UdpSocket, TcpListener) {
+    let stride = (u16::MAX - PROXY_FIRST_PORT) / PROXY_PORT_PICKS;
+    for pick in 0..PROXY_PORT_PICKS {
+        let port = PROXY_FIRST_PORT + pick * stride;
+        let Ok(front) = bind_proxy_udp(port) else {
+            continue;
+        };
+        if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            return (front, listener);
+        }
+    }
+    panic!("a free port on both UDP and TCP");
+}
+
+fn bind_proxy_udp(port: u16) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, port))?;
+    SockRef::from(&socket).set_recv_buffer_size(PROXY_SOCKET_BUFFER)?;
+    SockRef::from(&socket).set_send_buffer_size(PROXY_SOCKET_BUFFER)?;
+    Ok(socket)
+}
+
+fn relay_datagrams(front: UdpSocket, server: SocketAddr, is_stopped: &Arc<AtomicBool>) {
+    let front = Arc::new(front);
+    let replies = Arc::clone(&front);
+    let to_client = spawn_delay_line(move |reply: Reply| {
+        let _ = replies.send_to(&reply.bytes, reply.client);
+    });
+    let to_server = spawn_delay_line(|forward: Forward| {
+        let _ = forward.upstream.send(&forward.bytes);
+    });
+    let mut upstreams: HashMap<SocketAddr, Upstream> = HashMap::new();
+    let mut datagram = vec![0; PROXY_READ_SIZE];
+    loop {
+        let (len, client) = match front.recv_from(&mut datagram) {
+            Ok(received) => received,
+            Err(error) if is_proxy_read_retry(error.kind()) => continue,
+            Err(_) => return,
+        };
+        if is_stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        upstreams.retain(|_, upstream| now - upstream.last_at < IDLE_TIMEOUT);
+        let upstream = upstreams.entry(client).or_insert_with(|| Upstream {
+            socket: open_upstream(server, client, to_client.clone(), Arc::clone(is_stopped)),
+            last_at: now,
+        });
+        upstream.last_at = now;
+        let forward = Forward {
+            upstream: Arc::clone(&upstream.socket),
+            bytes: datagram[..len].to_vec(),
+        };
+        let release_at = Instant::now() + PROXY_ONE_WAY;
+        let _ = to_server.send(Delayed {
+            release_at,
+            item: forward,
+        });
+    }
+}
+
+fn open_upstream(
+    server: SocketAddr,
+    client: SocketAddr,
+    to_client: Sender<Delayed<Reply>>,
+    is_stopped: Arc<AtomicBool>,
+) -> Arc<UdpSocket> {
+    let upstream = Arc::new(bind_proxy_udp(0).expect("a UDP socket toward the server"));
+    upstream.connect(server).unwrap();
+    upstream.set_read_timeout(Some(PROXY_READ_TIMEOUT)).unwrap();
+    let received = Arc::clone(&upstream);
+    thread::spawn(move || {
+        let mut datagram = vec![0; PROXY_READ_SIZE];
+        while !is_stopped.load(Ordering::Relaxed) && Arc::strong_count(&received) > 1 {
+            let len = match received.recv(&mut datagram) {
+                Ok(len) => len,
+                Err(error) if is_proxy_read_retry(error.kind()) => continue,
+                Err(_) => return,
+            };
+            let reply = Reply {
+                client,
+                bytes: datagram[..len].to_vec(),
+            };
+            let release_at = Instant::now() + PROXY_ONE_WAY;
+            if to_client
+                .send(Delayed {
+                    release_at,
+                    item: reply,
+                })
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    upstream
+}
+
+fn is_proxy_read_retry(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::WouldBlock
+            | ErrorKind::TimedOut
+            | ErrorKind::ConnectionReset
+            | ErrorKind::Interrupted
+    )
+}
+
+fn is_pump_retry(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+    )
+}
+
+fn pump_bytes(from: &TcpStream, to: &TcpStream, earliest: Instant, is_stopped: Arc<AtomicBool>) {
+    let (Ok(mut from), Ok(mut to)) = (from.try_clone(), to.try_clone()) else {
+        return;
+    };
+    let _ = to.set_nodelay(true);
+    let _ = from.set_read_timeout(Some(PROXY_READ_TIMEOUT));
+    let line = spawn_delay_line(move |chunk: Vec<u8>| {
+        let _ = if chunk.is_empty() {
+            to.shutdown(Shutdown::Write)
+        } else {
+            to.write_all(&chunk)
+        };
+    });
+    thread::spawn(move || {
+        let mut buffer = vec![0; PROXY_READ_SIZE];
+        loop {
+            let len = match from.read(&mut buffer) {
+                _ if is_stopped.load(Ordering::Relaxed) => 0,
+                Ok(len) => len,
+                Err(error) if is_pump_retry(error.kind()) => continue,
+                Err(_) => 0,
+            };
+            let release_at = earliest.max(Instant::now() + PROXY_ONE_WAY);
+            let item = buffer[..len].to_vec();
+            if line.send(Delayed { release_at, item }).is_err() || len == 0 {
+                return;
+            }
+        }
+    });
+}
+
+fn spawn_delay_line<T: Send + 'static>(
+    mut deliver: impl FnMut(T) + Send + 'static,
+) -> Sender<Delayed<T>> {
+    let (sender, items) = mpsc::channel::<Delayed<T>>();
+    thread::spawn(move || {
+        for delayed in items {
+            if let Some(wait) = delayed.release_at.checked_duration_since(Instant::now()) {
+                thread::sleep(wait);
+            }
+            deliver(delayed.item);
+        }
+    });
+    sender
 }

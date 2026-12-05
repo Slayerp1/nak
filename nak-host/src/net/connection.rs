@@ -20,6 +20,7 @@ use rustls_pki_types::CertificateDer;
 
 use super::{KeySource, LoadError};
 use crate::pins::HostPin;
+use nak_abi::wire::MAX_STREAM_CHUNK_LEN;
 use nak_transport::{
     FALLBACK_DELAY, KEEP_ALIVE_INTERVAL, MuxEvent, PeerDelegationError, TcpMux, TlsMux,
     TlsMuxError, Transport, UdpPort, read_peer_delegation, rearm_writable,
@@ -28,6 +29,9 @@ use nak_transport::{
 pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const PROBE_RTTS: u32 = 8;
+/// The smallest stream window past `MAX_STREAM_CHUNK_LEN` whose `MAX_STREAM_DATA` `quinn-proto` sends at once, since it
+/// sends one only for a raise of an eighth of the new window.
+const MIN_RAISED_STREAM_WINDOW: u32 = MAX_STREAM_CHUNK_LEN + MAX_STREAM_CHUNK_LEN / 7;
 const CRYPTO_ERROR_CODES: RangeInclusive<u64> = 0x100..=0x1FF;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,16 +169,23 @@ impl Conn {
     }
 
     /// Opens a request stream sending `head` followed by `body`. On TCP, `head` leaves as one `HEADERS` frame with
-    /// `response_credit` bytes of initial response body credit.
+    /// `response_credit` bytes of initial response body credit. On QUIC a `quic_window` past `MAX_STREAM_CHUNK_LEN`
+    /// raises the stream window to at least `MIN_RAISED_STREAM_WINDOW` before the request leaves.
     pub(super) fn open(
         &mut self,
         head: Vec<u8>,
         body: Bytes,
         response_credit: u32,
+        quic_window: u32,
     ) -> Option<StreamKey> {
         match &mut self.link {
             Link::Quic(quic) => {
                 let stream = quic.connection.streams().open(Dir::Bi)?;
+                if quic_window > MAX_STREAM_CHUNK_LEN {
+                    let window = quic_window.max(MIN_RAISED_STREAM_WINDOW);
+                    let _ =
+                        (quic.connection.recv_stream(stream)).set_window(VarInt::from_u32(window));
+                }
                 let mut chunks = vec![Bytes::from(head)];
                 if !body.is_empty() {
                     chunks.push(body);

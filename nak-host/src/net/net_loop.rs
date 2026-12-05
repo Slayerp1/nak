@@ -1692,7 +1692,9 @@ impl Origin {
                 let head = job.build_request_head(is_early);
                 let body = job.request_body();
                 let len = head.len() + body.len();
-                let Some(stream) = conn.open(head, body, job.calculate_response_credit()) else {
+                let credit = job.calculate_response_credit();
+                let Some(stream) = conn.open(head, body, credit, job.calculate_quic_window())
+                else {
                     break 'tiers;
                 };
                 job.mark_sent(Sent { stream, is_early }, len);

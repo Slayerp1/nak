@@ -9,8 +9,8 @@ use quinn_proto::{
 
 use nak_abi::delegation::DelegationSan;
 use nak_abi::wire::{
-    ERR_BUSY, ERR_CANCELLED, Flight1RequestHeader, MAX_ROUTE_LEN, MAX_STREAM_CHUNK_LEN,
-    MUX_FILE_INITIAL_CREDIT, MUX_MAX_STREAMS,
+    ERR_BUSY, ERR_CANCELLED, Flight1RequestHeader, MAX_ROUTE_LEN, MAX_SQE_RECV_LEN,
+    MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_LEN, MUX_FILE_INITIAL_CREDIT, MUX_MAX_STREAMS,
 };
 use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{
@@ -18,6 +18,7 @@ use nak_transport::{
 };
 
 use super::*;
+use crate::net::job::RESPONSE_SIZE;
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
 const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
@@ -106,7 +107,7 @@ fn a_request_past_the_connection_window_waits_for_credit_and_an_abandoned_tail_r
     let streams: Vec<StreamKey> = (0..MUX_MAX_STREAMS)
         .map(|_| {
             pair.client
-                .open(request.clone(), Bytes::new(), MUX_FILE_INITIAL_CREDIT)
+                .open(request.clone(), Bytes::new(), MUX_FILE_INITIAL_CREDIT, 0)
                 .expect("a stream under the stream limit opens")
         })
         .collect();
@@ -133,7 +134,10 @@ fn a_request_past_the_connection_window_waits_for_credit_and_an_abandoned_tail_r
 #[test]
 fn a_quic_stream_at_a_demand_of_0_keeps_the_server_within_its_window_and_a_demand_reads_at_once() {
     let mut pair = QuicPair::connect();
-    let stream = pair.client.open(b"head".to_vec(), Bytes::new(), 0).unwrap();
+    let stream = pair
+        .client
+        .open(b"head".to_vec(), Bytes::new(), 0, 0)
+        .unwrap();
     assert!(pair.client.set_read_demand(stream, 0).is_empty());
     pair.pump();
     let StreamKey::Quic(id) = stream else {
@@ -158,12 +162,76 @@ fn a_quic_stream_at_a_demand_of_0_keeps_the_server_within_its_window_and_a_deman
     assert_eq!(read, 1000);
 }
 
+// Catches a raise of the QUIC window that does not leave with the request, so a call past the default window waits a
+// round trip per window, a raise under an eighth of the window that `quinn-proto` holds back, and a window under the
+// default that is lowered
+#[test]
+fn a_quic_call_opens_with_the_window_of_its_whole_answer_and_a_smaller_one_keeps_the_default() {
+    let mut pair = QuicPair::connect();
+    let largest_call = MAX_SQE_RECV_LEN + 1 + RESPONSE_SIZE as u32;
+    let rows = [
+        ((1 << 20) + 1, (1 << 20) + 1),
+        (largest_call, largest_call),
+        (MAX_STREAM_CHUNK_LEN + 1, MIN_RAISED_STREAM_WINDOW),
+        (MAX_STREAM_CHUNK_LEN, MAX_STREAM_CHUNK_LEN),
+        (MAX_STREAM_CHUNK_LEN - 1, MAX_STREAM_CHUNK_LEN),
+    ];
+    let streams = rows.map(|(window, _)| {
+        let stream = pair.client.open(b"head".to_vec(), Bytes::new(), 0, window);
+        let Some(StreamKey::Quic(id)) = stream else {
+            unreachable!("a QUIC connection opens QUIC streams");
+        };
+        id
+    });
+    pair.pump();
+    let (_, server) = pair.server.as_mut().unwrap();
+    server.set_send_window(64 << 20);
+    let piece = vec![b'd'; 64 * 1024];
+    let written = streams.map(|id| {
+        let mut sent = 0;
+        while let Ok(len) = server.send_stream(id).write(&piece) {
+            sent += len;
+        }
+        sent as u32
+    });
+    assert_eq!(written, rows.map(|(_, credit)| credit));
+}
+
+// Catches a client connection at the send window of `quinn-proto`, about 10 MB, which holds an upload of 16 MiB back by
+// a round trip and more, and keeps a View from sending the requests it holds in one flight
+#[test]
+fn a_quic_client_buffers_uploads_past_the_default_send_window_of_quinn_in_one_flight() {
+    let mut pair = QuicPair::connect();
+    let connection = &mut pair.client.quic_mut().unwrap().connection;
+    let id = connection.streams().open(Dir::Bi).unwrap();
+    connection.send_stream(id).write(b"head").unwrap();
+    pair.pump();
+    let credit = 3 * MAX_SQE_SEND_BYTES_PER_FRAME as usize;
+    let (_, server) = pair.server.as_mut().unwrap();
+    server.set_receive_window(VarInt::MAX);
+    server
+        .recv_stream(id)
+        .set_window(VarInt::from_u32(credit as u32))
+        .unwrap();
+    pair.pump();
+    let connection = &mut pair.client.quic_mut().unwrap().connection;
+    let piece = vec![b'u'; 1 << 20];
+    let mut written = 0;
+    while let Ok(len) = connection.send_stream(id).write(&piece) {
+        written += len;
+    }
+    assert_eq!(written, credit);
+}
+
 // Catches a QUIC stream at a demand of 0 whose reset by the server goes unseen, so its job and the keep-alive of its
 // connection live on, and a read of 0 bytes that takes bytes the guest did not ask for
 #[test]
 fn a_quic_stream_at_a_demand_of_0_reads_a_reset_and_no_bytes() {
     let mut pair = QuicPair::connect();
-    let stream = pair.client.open(b"head".to_vec(), Bytes::new(), 0).unwrap();
+    let stream = pair
+        .client
+        .open(b"head".to_vec(), Bytes::new(), 0, 0)
+        .unwrap();
     assert!(pair.client.set_read_demand(stream, 0).is_empty());
     pair.pump();
     let StreamKey::Quic(id) = stream else {

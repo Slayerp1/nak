@@ -1,6 +1,6 @@
 use quinn_proto::{Dir, Side, StreamId};
 
-use nak_abi::wire::OUTCOME_APP_ERROR;
+use nak_abi::wire::{OUTCOME_APP_ERROR, WIRE_OP_QUERY};
 
 use super::*;
 
@@ -256,6 +256,56 @@ fn an_answer_of_an_open_past_one_chunk_ends_oversized() {
         panic!("a hint past one chunk ends the open");
     };
     assert_eq!(result.code, TRANSPORT_ERR_OVERSIZED);
+}
+
+// Catches a QUIC window of a call without the response header or the byte past `recv_len`, so an answer that ends at
+// FIN waits one more round trip before its last bytes or its byte past `recv_len` arrive
+#[test]
+fn the_quic_window_of_a_call_holds_its_header_its_whole_answer_and_the_byte_past_recv_len() {
+    for (wire_op, recv_len) in [(WIRE_OP_QUERY, 0), (WIRE_OP_ACTION, 1 << 20)] {
+        let request = CallRequest {
+            wire_op,
+            flags: 0,
+            instance: 1,
+            slug: String::new(),
+            path: Bytes::from_static(b"/items"),
+            meta: Vec::new(),
+            body: Bytes::new(),
+            content_type: 0,
+            recv_len,
+            timeout: LOAD_TIMEOUT,
+            deadline: Instant::now() + LOAD_TIMEOUT,
+        };
+        let mut job = Job::new(
+            1,
+            JobKind::from_request(Box::new(request)),
+            "/",
+            Instant::now(),
+        );
+        let stream = StreamKey::Quic(StreamId::new(Side::Client, Dir::Bi, 0));
+        job.mark_sent(
+            Sent {
+                stream,
+                is_early: false,
+            },
+            10,
+        );
+        let header = ResponseHeader {
+            body_len_hint: u32::MAX,
+            ..ResponseHeader::default()
+        };
+        let mut window = vec![0; job.calculate_quic_window() as usize];
+        window[..RESPONSE_SIZE].copy_from_slice(&header.to_le_bytes());
+        let (answer, past) = window.split_at(window.len() - 1);
+        assert!(matches!(
+            job.take(answer, Instant::now()),
+            JobProgress::Waiting
+        ));
+        let JobProgress::Done(Reply::Call { result, .. }) = job.take(past, Instant::now()) else {
+            panic!("the byte past recv_len ends the call");
+        };
+        assert_eq!(result.code, TRANSPORT_ERR_OVERSIZED, "{recv_len}");
+    }
 }
 
 fn start_job() -> Job {

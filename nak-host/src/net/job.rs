@@ -200,6 +200,20 @@ impl Job {
         }
     }
 
+    /// QUIC window of the stream at open, where the response header takes stream offsets before the body. A call reads its
+    /// whole answer and the byte past `recv_len` in one window, and the others open at the window of the transport
+    /// parameters.
+    pub(super) fn calculate_quic_window(&self) -> u32 {
+        match &self.kind {
+            JobKind::Query(call) | JobKind::Action(call) => {
+                call.recv_len + 1 + RESPONSE_SIZE as u32
+            }
+            JobKind::Stream(_) | JobKind::Load | JobKind::Symbols { .. } | JobKind::Picture(_) => {
+                MAX_STREAM_CHUNK_LEN
+            }
+        }
+    }
+
     /// Target TCP stream credit window replenished after consuming bytes (`0` for calls, which grant credit once on open).
     /// A stream whose head is not `OK` reads its answer within `recv_len` as a call does, and an admitted picture reads
     /// up to the byte past its announced length.

@@ -44,7 +44,6 @@ const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_0
 const SERVER_NAME: &str = "127.0.0.1";
 const LARGE_IMAGE_CODE_LEN: usize = 1100 * 1024;
 const FLIGHT1_RESPONSE_SIZE: usize = size_of::<Flight1ResponseHeader>();
-
 #[test]
 fn a_folder_answers_its_apps_its_catalog_and_its_symbol_tables_on_both_transports() {
     for transport in [Transport::Quic, Transport::Tcp] {
@@ -1326,6 +1325,7 @@ impl Harness {
             link: TlsMux::new(ClientConnection::new(config, name).unwrap(), self.now),
             is_closed: false,
             scratch: vec![0; TLS_MUX_SCRATCH_SIZE],
+            to_server: Vec::new(),
         };
         self.pump_tcp(&mut client);
         assert!(client.link.is_ready());
@@ -1438,14 +1438,15 @@ impl Harness {
     }
 
     fn push_tcp(&mut self, client: &mut TcpClient) -> bool {
-        let mut to_server = Vec::new();
+        client.to_server.clear();
         client
             .link
-            .write_tls(&mut client.scratch, &mut to_server)
+            .write_tls(&mut client.scratch, &mut client.to_server)
             .unwrap();
-        self.core.handle_tcp_bytes(client.id, &to_server, self.now);
+        self.core
+            .handle_tcp_bytes(client.id, &client.to_server, self.now);
         let ran_jobs = self.drain_jobs();
-        !to_server.is_empty() || ran_jobs
+        !client.to_server.is_empty() || ran_jobs
     }
 
     fn pump_tcp(&mut self, client: &mut TcpClient) -> Vec<MuxEvent> {
@@ -1583,11 +1584,14 @@ impl QuicClient {
     }
 }
 
+#[rustfmt::skip]
 struct TcpClient {
-    id: TcpId,
-    link: TlsMux,
-    is_closed: bool,
-    scratch: Vec<u8>,
+    id        : TcpId,
+    link      : TlsMux,
+    is_closed : bool,
+    scratch   : Vec<u8>,
+    /// The TLS bytes of one push toward the server, kept so a large body does not grow a new buffer on every push.
+    to_server : Vec<u8>,
 }
 
 struct CappedWriter<'a> {

@@ -39,11 +39,16 @@ pub const TLV_CRITICAL_BIT: u16 = 0x8000;
 pub const TLV_TAG_TITLE: u16 = 0x0001;
 /// The tag of the TLV record that holds the description of the app in UTF-8.
 pub const TLV_TAG_DESCRIPTION: u16 = 0x0002;
+/// The tag of the empty TLV record of an app whose first frame asks for its route, so a server that holds a backend
+/// for that route sends its reply behind the image.
+pub const TLV_TAG_PREFETCH_ROUTE: u16 = 0x0005;
 /// The tag of the TLV record that holds the key chain from the genesis key of the publisher to `NakHeader::pubkey`.
 // @SECURITY The tag is critical, since a reader that skips the chain takes the signing key for the identity
 pub const TLV_TAG_KEY_CHAIN: u16 = 0x8003;
 /// The bits of `NakHeader::permissions` the Host knows, and a header with any other bit fails to load.
 pub const KNOWN_PERMISSIONS_MASK: u32 = 0;
+/// Set in `NakManifestSection::flags` by `prefetch_route`, and packed as the `TLV_TAG_PREFETCH_ROUTE` record.
+pub const MANIFEST_PREFETCH_ROUTE: u32 = 1 << 0;
 
 /// File extension (`.nak`) for signed NAK guest application images.
 pub const NAK_FILE_SUFFIX: &str = ".nak";
@@ -122,6 +127,8 @@ pub struct NakManifestSection {
     pub frame_arena_size : u32,
     /// Guest Persistent App Heap size in bytes (0 or 16 KB multiple up to `MAX_HEAP_SIZE`).
     pub heap_size        : u32,
+    /// The `MANIFEST_*` bits of the app (must stay within `MANIFEST_PREFETCH_ROUTE`).
+    pub flags            : u32,
     /// UTF-8 application title padded with trailing zero bytes (all zero when unset).
     pub title            : [u8; MAX_TITLE_SIZE],
     /// UTF-8 application description padded with trailing zero bytes (all zero when unset).
@@ -138,6 +145,7 @@ impl NakManifestSection {
             stack_size: DEFAULT_STACK_SIZE,
             frame_arena_size: DEFAULT_FRAME_ARENA_SIZE,
             heap_size: DEFAULT_HEAP_SIZE,
+            flags: 0,
             title: [0; MAX_TITLE_SIZE],
             description: [0; MAX_DESCRIPTION_SIZE],
         }
@@ -170,6 +178,16 @@ impl NakManifestSection {
     /// Sets the guest persistent `heap_size` in bytes.
     pub const fn heap_size(mut self, heap_size: u32) -> Self {
         self.heap_size = heap_size;
+        self
+    }
+
+    /// Sets or clears `MANIFEST_PREFETCH_ROUTE`.
+    pub const fn prefetch_route(mut self, is_on: bool) -> Self {
+        self.flags = if is_on {
+            self.flags | MANIFEST_PREFETCH_ROUTE
+        } else {
+            self.flags & !MANIFEST_PREFETCH_ROUTE
+        };
         self
     }
 
@@ -306,6 +324,8 @@ pub enum EnvelopeError {
     InvalidDescription(MetadataTextError),
     /// `TLV_TAG_KEY_CHAIN` payload failed the shape of a key chain.
     InvalidKeyChain(ChainError),
+    /// `TLV_TAG_PREFETCH_ROUTE` carried a value, where the record is empty.
+    PrefetchRouteValue,
 }
 
 /// The parts of a `.nak` image that `parse_nak_envelope` checked, borrowed from the image.
@@ -313,25 +333,27 @@ pub enum EnvelopeError {
 #[derive(Copy, Clone, Debug)]
 pub struct NakEnvelope<'a> {
     /// Validated 160-byte `NakHeader` copied from the image prefix.
-    pub header       : NakHeader,
+    pub header           : NakHeader,
     /// Derived 4 GB sandbox section offsets for this header.
-    pub layout       : SectionLayout,
+    pub layout           : SectionLayout,
     /// Guest rv32im `.text` instruction bytes.
-    pub code         : &'a [u8],
+    pub code             : &'a [u8],
     /// Guest read-only `.rodata` bytes.
-    pub rodata       : &'a [u8],
+    pub rodata           : &'a [u8],
     /// Guest initialized `.data` bytes.
-    pub data         : &'a [u8],
+    pub data             : &'a [u8],
     /// The code, the `.rodata` and the `.data` bytes, whose SHA-256 the signed message holds.
-    pub payload      : &'a [u8],
+    pub payload          : &'a [u8],
     /// The TLV records after the payload, signed as they are.
-    pub trailing_tlv : &'a [u8],
+    pub trailing_tlv     : &'a [u8],
     /// Optional validated app title from `TLV_TAG_TITLE`.
-    pub title        : Option<&'a str>,
+    pub title            : Option<&'a str>,
     /// Optional validated app description from `TLV_TAG_DESCRIPTION`.
-    pub description  : Option<&'a str>,
+    pub description      : Option<&'a str>,
     /// Optional key chain from `TLV_TAG_KEY_CHAIN`, whose shape was checked and whose signatures were not.
-    pub key_chain    : Option<&'a [u8]>,
+    pub key_chain        : Option<&'a [u8]>,
+    /// Whether the image carries `TLV_TAG_PREFETCH_ROUTE`.
+    pub prefetches_route : bool,
 }
 
 /// Validated optional app metadata extracted from trailing TLV records by `parse_trailing_tlv`.
@@ -343,6 +365,8 @@ pub struct TlvMetadata<'a> {
     pub description: Option<&'a str>,
     /// Key chain from `TLV_TAG_KEY_CHAIN`, if present, with its shape checked and its signatures unverified.
     pub key_chain: Option<&'a [u8]>,
+    /// Whether `TLV_TAG_PREFETCH_ROUTE` is present.
+    pub prefetches_route: bool,
 }
 
 /// Byte offsets of every guest section inside the 4 GB Arena, derived only from `NakHeader` sizes.
@@ -568,6 +592,7 @@ pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError
         title: metadata.title,
         description: metadata.description,
         key_chain: metadata.key_chain,
+        prefetches_route: metadata.prefetches_route,
     })
 }
 
@@ -580,6 +605,7 @@ pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, Envelo
         title: None,
         description: None,
         key_chain: None,
+        prefetches_route: false,
     };
     let mut previous_tag = 0;
     let mut records = trailing_tlv;
@@ -608,6 +634,12 @@ pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, Envelo
             TLV_TAG_DESCRIPTION => {
                 let text = validate_metadata_str(value, MAX_DESCRIPTION_SIZE);
                 metadata.description = Some(text.map_err(EnvelopeError::InvalidDescription)?);
+            }
+            TLV_TAG_PREFETCH_ROUTE => {
+                if !value.is_empty() {
+                    return Err(EnvelopeError::PrefetchRouteValue);
+                }
+                metadata.prefetches_route = true;
             }
             TLV_TAG_KEY_CHAIN => {
                 validate_chain_shape(value).map_err(EnvelopeError::InvalidKeyChain)?;
@@ -708,8 +740,8 @@ const _: () = {
     assert!(offset_of!(NakHeader, pubkey) == CPU_CACHE_LINE_SIZE);
     assert!(offset_of!(NakHeader, signature) == SIGNED_HEADER_SIZE);
 
-    // NakManifestSection is the 676 byte ELF metadata section that nak-pack reads unaligned
-    assert!(size_of::<NakManifestSection>() == 676);
+    // NakManifestSection is the 680 byte ELF metadata section that nak-pack reads unaligned
+    assert!(size_of::<NakManifestSection>() == 680);
     assert!(align_of::<NakManifestSection>() == 4);
     assert!(offset_of!(NakManifestSection, app_id) == 0);
     assert!(offset_of!(NakManifestSection, app_version) == 16);
@@ -717,8 +749,9 @@ const _: () = {
     assert!(offset_of!(NakManifestSection, stack_size) == 24);
     assert!(offset_of!(NakManifestSection, frame_arena_size) == 28);
     assert!(offset_of!(NakManifestSection, heap_size) == 32);
-    assert!(offset_of!(NakManifestSection, title) == 36);
-    assert!(offset_of!(NakManifestSection, description) == 164);
+    assert!(offset_of!(NakManifestSection, flags) == 36);
+    assert!(offset_of!(NakManifestSection, title) == 40);
+    assert!(offset_of!(NakManifestSection, description) == 168);
     assert!(SIGNED_PREFIX_SIZE == 135);
 
     assert!(ARENA_CODE_OFFSET == SHARED_SECTION_ALIGN);

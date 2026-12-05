@@ -281,11 +281,51 @@ fn a_quic_call_read_as_its_answer_comes_keeps_the_window_of_its_open() {
         }
         pair.pump_reading(|client, signal| {
             if let Signal::Bytes { stream, bytes } = signal {
+                job.rx_bytes += bytes.len();
                 client.consume(*stream, bytes.len(), job.read_window(bytes.len(), now), now);
             }
         });
     }
     assert_eq!(sent, window as usize);
+}
+
+// Catches a claim of a route reply that leaves the QUIC window at 0 once the unclaimed chunk arrived, so the rest of a
+// reply under 1 MiB waits for its deadline
+#[test]
+fn a_claim_after_the_unclaimed_chunk_arrived_opens_the_quic_window_for_the_rest() {
+    const CLAIMED: usize = 768 * 1024;
+    let mut pair = QuicPair::connect();
+    let stream = (pair.client)
+        .open(b"head".to_vec(), Bytes::new(), 0, MAX_STREAM_CHUNK_LEN)
+        .unwrap();
+    let StreamKey::Quic(id) = stream else {
+        unreachable!("a QUIC connection opens QUIC streams");
+    };
+    pair.pump();
+    let now = pair.now;
+    let piece = vec![b'd'; 64 * 1024];
+    let mut sent = 0;
+    let mut received = 0;
+    for end in [MAX_STREAM_CHUNK_LEN as usize, CLAIMED] {
+        if end == CLAIMED {
+            let window = (CLAIMED - received) as u32;
+            pair.client.grant_claimed_window(stream, window, now);
+        }
+        for _ in 0..16 {
+            let (_, server) = pair.server.as_mut().unwrap();
+            while let Ok(len) = server.send_stream(id).write(&piece) {
+                sent += len;
+            }
+            pair.pump_reading(|client, signal| {
+                if let Signal::Bytes { stream, bytes } = signal {
+                    received += bytes.len();
+                    let window = end.saturating_sub(received) as u32;
+                    client.consume(*stream, bytes.len(), window, now);
+                }
+            });
+        }
+        assert_eq!(sent, end);
+    }
 }
 
 // Catches a QUIC stream that reads its first window ahead of its guest and a held picture that reads its head and its

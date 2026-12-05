@@ -28,6 +28,7 @@ pub(crate) struct App {
     pub(crate) slug: String,
     pub(crate) image: Bytes,
     pub(crate) symbols: Option<Bytes>,
+    pub(crate) prefetches_route: bool,
 }
 
 pub(crate) enum Route<'a> {
@@ -265,6 +266,7 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
         _ => "invalid Ed25519 signature".to_owned(),
     })?;
     let header = envelope.header;
+    let prefetches_route = envelope.prefetches_route;
     let tlv_start = image.len() - envelope.trailing_tlv.len();
     let file_name = path
         .file_name()
@@ -289,6 +291,7 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
             slug: slug.to_owned(),
             image: image.into(),
             symbols,
+            prefetches_route,
         },
         file_name,
         header,

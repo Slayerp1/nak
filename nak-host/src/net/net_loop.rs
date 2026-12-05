@@ -20,9 +20,9 @@ use rustls_pki_types::ServerName;
 
 use nak_abi::queue::{CQE_0RTT_USED, CQE_DEGRADED, CQE_MORE};
 use nak_abi::wire::{
-    ERR_BODY_IGNORED, ERR_BUSY, ERR_CANCELLED, ERR_VIEW_CLOSED, MAX_STREAM_CHUNK_LEN,
-    MUX_MAX_STREAMS, TRANSPORT_ERR_OUT_OF_MEMORY, TRANSPORT_ERR_QUIC_UNAVAILABLE,
-    TRANSPORT_ERR_TOO_MANY_OPS,
+    ERR_BODY_IGNORED, ERR_BUSY, ERR_CANCELLED, ERR_PREFETCH_UNUSED, ERR_VIEW_CLOSED,
+    MAX_STREAM_CHUNK_LEN, MUX_MAX_STREAMS, TRANSPORT_ERR_OUT_OF_MEMORY,
+    TRANSPORT_ERR_QUIC_UNAVAILABLE, TRANSPORT_ERR_TOO_MANY_OPS,
 };
 use nak_transport::{
     Clock, ConnectRacer, RacerAction, SystemClock, TLS_MUX_SCRATCH_SIZE, TlsMux, Transport,
@@ -42,7 +42,8 @@ use super::job::{
 };
 use super::{
     CallRequest, CallResult, Fetched, FetchedBody, KeySource, LoadError, LoadPayload, LoadResult,
-    LoadTimings, PublisherChain, RemoteLoad, Transports, WakeProxy, build_failure, notify,
+    LoadTimings, PublisherChain, RemoteLoad, RouteClaim, Transports, WakeProxy, build_failure,
+    notify,
 };
 use crate::os::socket::connect_tcp_socket;
 use crate::pins::PinExpectation;
@@ -96,6 +97,10 @@ pub(super) enum Command {
         remote: RemoteAddress,
         pin: Option<PinExpectation>,
         request: Box<CallRequest>,
+    },
+    ClaimRoute {
+        ticket: u64,
+        claim: RouteClaim,
     },
     Cancel {
         ticket: u64,
@@ -263,6 +268,7 @@ impl NetLoop {
                     pin,
                     request,
                 }) => self.start_job(ticket, &remote, pin, JobKind::from_request(request), now),
+                Ok(Command::ClaimRoute { ticket, claim }) => self.claim_route(ticket, claim, now),
                 Ok(Command::Cancel { ticket }) => self.cancel_job(ticket),
                 Ok(Command::ReadStream { ticket, max_len }) => {
                     self.read_stream(ticket, max_len, now);
@@ -391,12 +397,47 @@ impl NetLoop {
             .map_err(|error| LoadError::Resolve(error.to_string()))
     }
 
+    // The window of a claimed reply opens past the bytes it read, which a reply that waited at the window of its prefetch
+    // needs to go on
+    fn claim_route(&mut self, ticket: u64, claim: RouteClaim, now: Instant) {
+        for origin in self.origins.values_mut() {
+            let Some(at) = origin.jobs.iter().position(|job| job.ticket == ticket) else {
+                continue;
+            };
+            let job = &mut origin.jobs[at];
+            let progress = job.claim_route(claim);
+            let Some(sent) = job.sent else {
+                return;
+            };
+            let window = job.read_window(0, now);
+            let mut phase = mem::replace(&mut origin.phase, Phase::Resolving);
+            if let Some(conn) = phase.find_conn_mut(sent.stream) {
+                match progress {
+                    JobProgress::Waiting => conn.grant_claimed_window(sent.stream, window, now),
+                    progress => origin.settle(
+                        at,
+                        conn,
+                        sent.stream,
+                        0,
+                        progress,
+                        now,
+                        &self.results,
+                        &self.wake,
+                        self.draw_wait,
+                    ),
+                }
+            }
+            origin.phase = phase;
+            return;
+        }
+    }
+
     fn cancel_job(&mut self, ticket: u64) {
         for origin in self.origins.values_mut() {
             if let Some(at) = origin.jobs.iter().position(|job| job.ticket == ticket) {
                 let job = origin.jobs.remove(at);
                 if let Some(sent) = job.sent {
-                    origin.phase.abandon(sent.stream, ERR_CANCELLED);
+                    origin.phase.abandon(sent.stream, find_stop_code(&job));
                 }
                 origin.clear_idle_probe();
                 return;
@@ -1563,6 +1604,42 @@ fn find_admitted_picture(jobs: &[Job], transport: Transport) -> Option<usize> {
     None
 }
 
+fn build_image_payload(
+    job: &Job,
+    conn: &Conn,
+    body: Vec<u8>,
+    slug: String,
+    has_route_payload: bool,
+    now: Instant,
+) -> LoadPayload {
+    LoadPayload::Load(Ok(Fetched::App(FetchedBody {
+        body,
+        publisher: read_shown_identity(conn),
+        sent_early: job.sent.is_some_and(|sent| sent.is_early),
+        has_route_payload,
+        was_tcp: conn.transport() == Transport::Tcp,
+        load: RemoteLoad {
+            slug,
+            tx_bytes: job.tx_bytes,
+            rx_bytes: job.rx_bytes,
+            timings: LoadTimings {
+                connect_us: calculate_us(job.started, conn.connected_at.unwrap_or(now)),
+                first_byte_us: calculate_us(job.started, job.first_byte_at.unwrap_or(now)),
+                total_us: calculate_us(job.started, now),
+            },
+            rtt_us: job.rtt_us,
+        },
+    })))
+}
+
+fn find_stop_code(job: &Job) -> u32 {
+    if job.is_prefetch {
+        ERR_PREFETCH_UNUSED
+    } else {
+        ERR_CANCELLED
+    }
+}
+
 /// Sends a terminal job failure unless `job` is an orphaned `ACTION` whose instance already dropped.
 fn report_failure(results: &Sender<LoadResult>, wake: &WakeProxy, job: &Job, error: &LoadError) {
     if job.is_orphaned {
@@ -1937,7 +2014,6 @@ impl Origin {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn deliver(
         &mut self,
         conn: &mut Conn,
@@ -1978,7 +2054,25 @@ impl Origin {
         if let Some(rtt) = conn.find_rtt() {
             job.rtt_us = rtt.as_micros() as u64;
         }
-        let rtt_us = job.rtt_us;
+        self.settle(
+            index, conn, stream, bytes_len, progress, now, results, wake, draw_wait,
+        );
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn settle(
+        &mut self,
+        index: usize,
+        conn: &mut Conn,
+        stream: StreamKey,
+        bytes_len: usize,
+        progress: JobProgress,
+        now: Instant,
+        results: &Sender<LoadResult>,
+        wake: &WakeProxy,
+        draw_wait: fn(Duration) -> Duration,
+    ) {
+        let job = &mut self.jobs[index];
         match progress {
             JobProgress::Waiting if job.is_streaming() => {}
             JobProgress::Waiting => {
@@ -2003,6 +2097,22 @@ impl Origin {
                 conn.abandon(stream, ERR_CANCELLED);
                 self.retry_busy(index, now, results, wake, draw_wait);
             }
+            JobProgress::Done(Reply::Image {
+                body,
+                slug,
+                route: Some(route),
+            }) => {
+                let payload = build_image_payload(job, conn, body, slug.clone(), true, now);
+                let ticket = job.ticket;
+                notify(results, wake, LoadResult { ticket, payload });
+                let pin = (conn.publisher.as_ref())
+                    .and_then(|chain| PinExpectation::new(None, Some(chain.id)));
+                job.start_route_query(slug, pin, now);
+                let progress = job.take(&route, now);
+                self.settle(
+                    index, conn, stream, bytes_len, progress, now, results, wake, draw_wait,
+                );
+            }
             JobProgress::Done(reply) => {
                 conn.abandon(stream, reply.stop_code());
                 let job = self.jobs.remove(index);
@@ -2015,31 +2125,9 @@ impl Origin {
                     self.busy_tokens =
                         (self.busy_tokens + BUSY_ANSWER_HALVES + returned).min(BUSY_BUCKET_HALVES);
                 }
-                let sent_early = job.sent.is_some_and(|sent| sent.is_early);
                 let payload = match reply {
-                    Reply::Image { body, slug } => {
-                        LoadPayload::Load(Ok(Fetched::App(FetchedBody {
-                            body,
-                            publisher: read_shown_identity(conn),
-                            sent_early,
-                            load: RemoteLoad {
-                                slug,
-                                tx_bytes: job.tx_bytes,
-                                rx_bytes: job.rx_bytes,
-                                timings: LoadTimings {
-                                    connect_us: calculate_us(
-                                        job.started,
-                                        conn.connected_at.unwrap_or(now),
-                                    ),
-                                    first_byte_us: calculate_us(
-                                        job.started,
-                                        job.first_byte_at.unwrap_or(now),
-                                    ),
-                                    total_us: calculate_us(job.started, now),
-                                },
-                                rtt_us,
-                            },
-                        })))
+                    Reply::Image { body, slug, .. } => {
+                        build_image_payload(&job, conn, body, slug, false, now)
                     }
                     Reply::Catalog { body } => {
                         let publisher = copy_shown_chain(conn);
@@ -2241,7 +2329,7 @@ impl Origin {
                     let code = if job.is_orphaned {
                         ERR_VIEW_CLOSED
                     } else {
-                        ERR_CANCELLED
+                        find_stop_code(&job)
                     };
                     self.phase.abandon(sent.stream, code);
                 }

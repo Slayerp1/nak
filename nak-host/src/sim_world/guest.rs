@@ -154,7 +154,10 @@ impl SdkGuest {
         }
         self.net.return_written();
         for entry in self.sqes.iter_mut() {
-            if let Err(error) = self.net.submit(entry, &mut self.log, now) {
+            if let Err(error) = self
+                .net
+                .submit(entry, &mut self.log, &mut self.console, true, now)
+            {
                 panic!("{SDK_REQUEST_ERROR}: {error}");
             }
         }
@@ -200,7 +203,10 @@ impl RawGuest {
         let mut list = SqeList::default();
         list.push_call(sqe, path, meta, body);
         for entry in list.iter_mut() {
-            if let Err(error) = self.net.submit(entry, &mut self.log, now) {
+            if let Err(error) = self
+                .net
+                .submit(entry, &mut self.log, &mut self.console, true, now)
+            {
                 panic!("a raw Sqe of SimWorld raised a RequestError: {error}");
             }
         }

@@ -15,11 +15,11 @@ use nak_abi::delegation::{
     MAX_DELEGATION_TBS_LEN, encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert,
 };
 use nak_abi::nak_file::{
-    ARENA_CODE_OFFSET, HeaderError, MAX_DESCRIPTION_SIZE, MAX_TITLE_SIZE, MIN_FRAME_ARENA_SIZE,
-    MetadataTextError, NAK_MAGIC, NakHeader, NakManifestSection, OS_PAGE_SIZE, SIG_DOMAIN,
-    SIGNED_HEADER_SIZE, SYM_NAME_BYTE_RANGE, SYM_TAG_PREFIX, SYM_TAG_SIZE, SectionLayout,
-    TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_TITLE, parse_nak_envelope,
-    read_padded_metadata, validate_metadata_str,
+    ARENA_CODE_OFFSET, HeaderError, MANIFEST_PREFETCH_ROUTE, MAX_DESCRIPTION_SIZE, MAX_TITLE_SIZE,
+    MIN_FRAME_ARENA_SIZE, MetadataTextError, NAK_MAGIC, NakHeader, NakManifestSection,
+    OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SYM_NAME_BYTE_RANGE, SYM_TAG_PREFIX,
+    SYM_TAG_SIZE, SectionLayout, TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE,
+    TLV_TAG_TITLE, parse_nak_envelope, read_padded_metadata, validate_metadata_str,
 };
 use nak_abi::rotation::{
     ChainError, MAX_KEY_CHAIN_SIZE, MAX_KEY_ROTATIONS, MIN_KEY_CHAIN_SIZE, PublisherIdentity,
@@ -99,6 +99,7 @@ pub enum PackError {
     MissingManifest,
     MalformedElf(&'static str),
     ManifestSize(usize),
+    ManifestFlags(u32),
     DuplicateSection(&'static str),
     InvalidEntry(u32),
     InvalidTitle(MetadataTextError),
@@ -124,6 +125,9 @@ pub fn pack_with_options(
     options: PackOptions<'_>,
 ) -> Result<Packed, PackError> {
     let guest = read_elf32(elf)?;
+    if guest.manifest.flags & !MANIFEST_PREFETCH_ROUTE != 0 {
+        return Err(PackError::ManifestFlags(guest.manifest.flags));
+    }
     let title = read_padded_metadata(&guest.manifest.title).map_err(PackError::InvalidTitle)?;
     let description =
         read_padded_metadata(&guest.manifest.description).map_err(PackError::InvalidDescription)?;
@@ -153,6 +157,12 @@ pub fn pack_with_options(
         &mut image,
         TLV_TAG_DESCRIPTION,
         description.map(str::as_bytes),
+    );
+    let prefetches_route = guest.manifest.flags & MANIFEST_PREFETCH_ROUTE != 0;
+    write_tlv_record(
+        &mut image,
+        TLV_TAG_PREFETCH_ROUTE,
+        prefetches_route.then_some(&[][..]),
     );
     write_tlv_record(&mut image, TLV_TAG_KEY_CHAIN, options.key_chain);
     sign_image(&mut image, &signing_key);
@@ -848,6 +858,66 @@ mod tests {
         assert_eq!(
             pack_with_options(&elf, &TEST_KEY, options).err(),
             Some(PackError::InvalidKeyChain(ChainError::ActiveMismatch))
+        );
+    }
+
+    // Catches a pack that drops the record of the prefetch, writes it out of the ascending order of the tags, or
+    // signs a manifest flag that a reader does not know
+    #[test]
+    fn the_prefetch_of_the_route_packs_an_empty_record_before_the_key_chain_and_an_unknown_flag_fails()
+     {
+        build_guests();
+        let mut elf = read_guest_elf("hello");
+        let manifest = read_u32(
+            &elf,
+            find_section_header(&elf, ".nak_manifest") + offset_of!(Elf32Shdr, sh_offset),
+        );
+        let flags_at = manifest as usize + offset_of!(NakManifestSection, flags);
+        let description_at = manifest as usize + offset_of!(NakManifestSection, description);
+        let genesis = parse_publisher_key_file(&TEST_KEY).unwrap();
+        let rotated =
+            parse_publisher_key_file(&rotate_key(&genesis, &[0x40; 32]).unwrap()).unwrap();
+        let options = PackOptions {
+            key_chain: rotated.key_chain(),
+            ..PackOptions::default()
+        };
+        let title_at = manifest as usize + offset_of!(NakManifestSection, title);
+        elf[title_at..title_at + MAX_TITLE_SIZE].fill(0);
+        elf[title_at..title_at + 5].copy_from_slice(b"Hello");
+        elf[description_at..description_at + MAX_DESCRIPTION_SIZE].fill(0);
+        elf[description_at..description_at + 4].copy_from_slice(b"Demo");
+        let plain = pack_with_options(&elf, &rotated.seed, options)
+            .unwrap()
+            .image;
+        assert!(!parse_nak_envelope(&plain).unwrap().prefetches_route);
+
+        elf[flags_at..flags_at + 4].copy_from_slice(&MANIFEST_PREFETCH_ROUTE.to_le_bytes());
+        let image = pack_with_options(&elf, &rotated.seed, options)
+            .unwrap()
+            .image;
+        let envelope = parse_nak_envelope(&image).unwrap();
+        assert!(envelope.prefetches_route);
+        assert_eq!(image.len(), plain.len() + TLV_HEADER_SIZE);
+        let mut tags = Vec::new();
+        let mut records = envelope.trailing_tlv;
+        while let Some((head, rest)) = records.split_first_chunk::<TLV_HEADER_SIZE>() {
+            tags.push(u16::from_le_bytes([head[0], head[1]]));
+            let len = u32::from_le_bytes([head[2], head[3], head[4], head[5]]) as usize;
+            records = &rest[len..];
+        }
+        let expected = [
+            TLV_TAG_TITLE,
+            TLV_TAG_DESCRIPTION,
+            TLV_TAG_PREFETCH_ROUTE,
+            TLV_TAG_KEY_CHAIN,
+        ];
+        assert_eq!(tags, expected);
+
+        let unknown = MANIFEST_PREFETCH_ROUTE | 1 << 1;
+        elf[flags_at..flags_at + 4].copy_from_slice(&unknown.to_le_bytes());
+        assert_eq!(
+            pack(&elf, &TEST_KEY).err(),
+            Some(PackError::ManifestFlags(unknown))
         );
     }
 

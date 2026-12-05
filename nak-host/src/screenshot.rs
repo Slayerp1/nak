@@ -70,7 +70,7 @@ pub fn wait_for_load(view: &mut View, loads: &Receiver<LoadResult>, pins: &mut P
         if let LoadPayload::Load(outcome) = result.payload
             && view.holds_load_ticket(result.ticket)
         {
-            view.finish_load(outcome, pins);
+            view.finish_load(outcome, pins, false);
         }
     }
 }

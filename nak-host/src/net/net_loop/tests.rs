@@ -22,6 +22,7 @@ use tcp_peer::{ClientRig, TcpPeer};
 
 mod calls;
 mod hostile;
+mod prefetch;
 mod promotion;
 mod streams;
 mod tcp_peer;

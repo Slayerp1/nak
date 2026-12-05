@@ -1,6 +1,6 @@
 use nak_abi::queue::{
-    CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, OP_ACTION, OP_CANCEL,
-    OP_QUERY, Sqe,
+    CQE_DEGRADED, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, OP_ACTION,
+    OP_CANCEL, OP_QUERY, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY, Sqe,
 };
 use nak_abi::wire::{
     TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN,
@@ -13,6 +13,7 @@ use crate::net::test_support::{SentCommands, SentRead, build_recording_client};
 
 const MB: u32 = 1024 * 1024;
 const PATH: &[u8] = b"/a";
+const LOAD_TICKET: u64 = 77;
 
 // Catches a path the network thread would send with whitespace, a dot segment, an empty segment or bytes that are not
 // UTF-8, a path checked only before its fragment, a meta pair the server would refuse or a `nak-` key that passes,
@@ -1123,6 +1124,289 @@ fn the_row_of_a_stream_keeps_its_status_across_a_cancel_of_a_read_and_drops_the_
     assert!(row.elapsed.is_some());
 }
 
+// Catches a first frame whose query of its route does not take the reply that came with the app, a claim that leaves
+// as a fresh call, and a reply left running on the network thread by a frame that asks for something else, with a meta,
+// with a body or for another route
+#[test]
+fn the_first_frame_told_of_the_route_claims_its_reply_and_a_frame_without_a_match_stops_it() {
+    let (mut net, sent) = build_route_net(false, false);
+    let mut console = ConsoleLog::default();
+    submit_route_query(&mut net, b"/items#top", b"", Vec::new(), &mut console, true).unwrap();
+    net.end_route_frame(&mut console);
+    let requests = sent.collect();
+    assert_eq!(requests.claims[0].0, LOAD_TICKET);
+    assert_eq!(requests.claims[0].1.recv_len, 64);
+    assert!(requests.calls.is_empty() && requests.cancels.is_empty());
+    assert!(console.lines().is_empty());
+    let page = CallResult {
+        outcome: CQE_OUTCOME_OK,
+        body: b"page".to_vec(),
+        ..CallResult::default()
+    };
+    assert!(net.complete(LOAD_TICKET, page, &mut RequestLog::default(), &mut console));
+    assert_eq!(net.completions()[0].body, b"page");
+
+    let meta = [&3u16.to_le_bytes()[..], &0u16.to_le_bytes(), b"nak"].concat();
+    let rows = [
+        ("a frame without a query", Frame0Query::default()),
+        (
+            "a query with a meta",
+            Frame0Query::new(b"/items", &meta, b""),
+        ),
+        (
+            "a query with a body",
+            Frame0Query::new(b"/items", b"", &[1]),
+        ),
+        (
+            "a query of another route",
+            Frame0Query::new(b"/other#items", b"", b""),
+        ),
+    ];
+    for (name, query) in rows {
+        let (mut net, sent) = build_route_net(false, false);
+        let mut console = ConsoleLog::default();
+        if !query.path.is_empty() {
+            let body = query.body.to_vec();
+            submit_route_query(&mut net, query.path, query.meta, body, &mut console, true).unwrap();
+        }
+        net.end_route_frame(&mut console);
+        let requests = sent.collect();
+        assert_eq!(requests.cancels, [LOAD_TICKET], "{name}");
+        assert!(requests.claims.is_empty(), "{name}");
+        assert_eq!(console.lines().len(), 1, "{name}");
+    }
+}
+
+// Catches the frame of an old route that takes the reply of the new one, a plain call of the same frame that turns the
+// claim into a second run of the handler, and a claim whose path and receive bytes go past the bytes the calls waiting
+// ahead of it leave
+#[test]
+fn a_stale_frame_keeps_the_reply_for_the_next_one_and_a_claim_behind_a_plain_call_takes_it() {
+    let (mut net, sent) = build_route_net(false, false);
+    let mut console = ConsoleLog::default();
+    submit_route_query(&mut net, b"/items", b"", Vec::new(), &mut console, false).unwrap();
+    net.start_waiting();
+    assert!(sent.collect().claims.is_empty());
+    submit_route_query(&mut net, b"/items", b"", Vec::new(), &mut console, true).unwrap();
+    assert_eq!(sent.collect().claims[0].0, LOAD_TICKET);
+
+    let (mut net, sent) = build_route_net(false, false);
+    submit_route_query(&mut net, b"/a", b"", Vec::new(), &mut console, true).unwrap();
+    submit_route_query(&mut net, b"/items", b"", Vec::new(), &mut console, true).unwrap();
+    let requests = sent.collect();
+    assert!(requests.cancels.is_empty());
+    assert_eq!(requests.claims[0].0, LOAD_TICKET);
+    net.start_waiting();
+    assert_eq!(sent.collect().calls.len(), 1);
+
+    let (mut net, sent) = build_route_net(false, false);
+    for user_data in 1..=3 {
+        let recv_len = match user_data {
+            3 => MAX_SQE_RECV_LEN - 72,
+            _ => MAX_SQE_RECV_LEN,
+        };
+        let sqe = Sqe {
+            recv_ptr: user_data as u32 * MAX_SQE_RECV_LEN,
+            ..build_call(OP_QUERY, user_data, recv_len)
+        };
+        submit(&mut net, sqe, b"/a", b"", Vec::new()).unwrap();
+    }
+    submit_route_query(&mut net, b"/items", b"", Vec::new(), &mut console, true).unwrap();
+    let requests = sent.collect();
+    assert_eq!(requests.cancels, [LOAD_TICKET]);
+    assert!(requests.claims.is_empty());
+}
+
+// Catches a result that came before the claim and does not settle the op at once, a stored reply past the buffer of the
+// guest that reaches it, and an error body that a guest that drops it receives, or that ends `Oversized` past its buffer
+#[test]
+fn a_reply_that_came_before_the_frame_settles_its_claim_under_the_limits_of_the_op() {
+    let big = CallResult {
+        outcome: CQE_OUTCOME_OK,
+        body: vec![7; 100],
+        ..CallResult::default()
+    };
+    let refused = CallResult {
+        outcome: CQE_OUTCOME_APP_ERROR,
+        body: b"no".to_vec(),
+        ..CallResult::default()
+    };
+    let not_found = CallResult {
+        outcome: CQE_OUTCOME_APP_ERROR,
+        code: 404,
+        body: vec![b'n'; 500],
+        ..CallResult::default()
+    };
+    let rows = [
+        (big, 0, CQE_OUTCOME_TRANSPORT_ERROR, 0),
+        (refused, SQE_DROP_ERROR_BODY, CQE_OUTCOME_APP_ERROR, 0),
+        (not_found, SQE_DROP_ERROR_BODY, CQE_OUTCOME_APP_ERROR, 0),
+    ];
+    for (result, flags, outcome, body_len) in rows {
+        let (mut net, sent) = build_route_net(false, false);
+        let mut console = ConsoleLog::default();
+        assert!(net.complete(
+            LOAD_TICKET,
+            result,
+            &mut RequestLog::default(),
+            &mut console
+        ));
+        submit_claim(&mut net, flags, &mut console);
+        let requests = sent.collect();
+        assert!(
+            requests.claims.is_empty() && requests.calls.is_empty() && requests.cancels.is_empty()
+        );
+        let completion = &net.completions()[0];
+        assert_eq!(
+            (completion.cqe.outcome, completion.body.len()),
+            (outcome, body_len)
+        );
+    }
+    let completion = {
+        let (mut net, _sent) = build_route_net(false, false);
+        let mut console = ConsoleLog::default();
+        let big = CallResult {
+            outcome: CQE_OUTCOME_OK,
+            body: vec![7; 100],
+            ..CallResult::default()
+        };
+        net.complete(LOAD_TICKET, big, &mut RequestLog::default(), &mut console);
+        submit_claim(&mut net, 0, &mut console);
+        net.completions()[0].cqe
+    };
+    assert_eq!(completion.body_len_hint, 100);
+}
+
+// Catches a claim of a reply that came over TCP for an op that runs on QUIC only, or in 0-RTT for an op that refuses it,
+// and a claimed reply whose result breaks the flags of the op, where each needs a fresh call of the op
+#[test]
+fn a_reply_against_the_flags_of_the_op_sends_the_op_as_a_fresh_call() {
+    let rows = [
+        ("TCP", true, false, SQE_QUIC_ONLY),
+        ("0-RTT", false, true, SQE_NO_0RTT),
+    ];
+    for (name, was_tcp, sent_early, flags) in rows {
+        let (mut net, sent) = build_route_net(was_tcp, sent_early);
+        let mut console = ConsoleLog::default();
+        submit_claim(&mut net, flags, &mut console);
+        net.start_waiting();
+        let requests = sent.collect();
+        assert_eq!(requests.cancels, [LOAD_TICKET], "{name}");
+        assert!(requests.claims.is_empty(), "{name}");
+        assert!(
+            requests.calls[0].0 != LOAD_TICKET && requests.calls[0].1.flags == flags,
+            "{name}"
+        );
+    }
+    let (mut net, sent) = build_route_net(false, false);
+    let mut console = ConsoleLog::default();
+    submit_claim(&mut net, SQE_QUIC_ONLY, &mut console);
+    assert_eq!(sent.collect().claims[0].0, LOAD_TICKET);
+    let degraded = CallResult {
+        outcome: CQE_OUTCOME_OK,
+        flags: CQE_DEGRADED,
+        ..CallResult::default()
+    };
+    assert!(net.complete(
+        LOAD_TICKET,
+        degraded,
+        &mut RequestLog::default(),
+        &mut console
+    ));
+    assert!(net.completions().is_empty());
+    net.start_waiting();
+    let calls = sent.collect().calls;
+    assert!(calls.len() == 1 && calls[0].0 != LOAD_TICKET);
+    assert!(net.holds_ticket(calls[0].0));
+}
+
+// Catches a hint that a frame of a stale route writes, and a hint written for each frame that asks for the route
+#[test]
+fn an_app_without_the_record_gets_one_console_line_when_its_first_told_frame_asks_for_its_route() {
+    let (mut net, _sent) = build_net();
+    net.hint_route("/items#top");
+    let mut console = ConsoleLog::default();
+    submit_route_query(&mut net, b"/items", b"", Vec::new(), &mut console, false).unwrap();
+    assert!(console.lines().is_empty());
+    submit_route_query(&mut net, b"/items", b"", Vec::new(), &mut console, true).unwrap();
+    submit_route_query(&mut net, b"/items", b"", Vec::new(), &mut console, true).unwrap();
+    assert_eq!(console.lines().len(), 1);
+    assert!(console.lines()[0].text.contains("prefetch_route = true"));
+}
+
+/// The `OP_QUERY` a first frame sends, none for an empty path.
+#[derive(Default)]
+struct Frame0Query<'a> {
+    path: &'a [u8],
+    meta: &'a [u8],
+    body: &'a [u8],
+}
+
+impl<'a> Frame0Query<'a> {
+    fn new(path: &'a [u8], meta: &'a [u8], body: &'a [u8]) -> Self {
+        Self { path, meta, body }
+    }
+}
+
+fn build_route_net(was_tcp: bool, sent_early: bool) -> (GuestNet, SentCommands) {
+    let (mut net, sent) = build_net();
+    let client = net.origin.as_ref().unwrap().net.clone();
+    let payload = RoutePayload::new(LOAD_TICKET, client, sent_early, was_tcp);
+    net.keep_route_payload(payload, "/items#top");
+    (net, sent)
+}
+
+fn submit_claim(net: &mut GuestNet, flags: u16, console: &mut ConsoleLog) {
+    let path = b"/items";
+    let sqe = Sqe {
+        flags,
+        path_len: path.len() as u32,
+        ..build_call(OP_QUERY, 1, 64)
+    };
+    let entry = SqeEntry {
+        sqe,
+        path,
+        meta: b"",
+        body: &mut Vec::new(),
+    };
+    let log = &mut RequestLog::default();
+    net.submit(entry, log, console, true, Instant::now())
+        .unwrap();
+}
+
+// A fresh `user_data` for each call, so the calls of one frame stay apart
+fn submit_route_query(
+    net: &mut GuestNet,
+    path: &[u8],
+    meta: &[u8],
+    body: Vec<u8>,
+    console: &mut ConsoleLog,
+    may_claim: bool,
+) -> Result<(), RequestError> {
+    let user_data = net.ops.len() as u64 + 100;
+    let sqe = Sqe {
+        path_len: path.len() as u32,
+        meta_len: meta.len() as u32,
+        send_len: body.len() as u32,
+        recv_ptr: 1000 + 100 * user_data as u32,
+        ..build_call(OP_QUERY, user_data, 64)
+    };
+    let mut body = body;
+    let entry = SqeEntry {
+        sqe,
+        path,
+        meta,
+        body: &mut body,
+    };
+    net.submit(
+        entry,
+        &mut RequestLog::default(),
+        console,
+        may_claim,
+        Instant::now(),
+    )
+}
+
 fn build_net() -> (GuestNet, SentCommands) {
     let (client, sent) = build_recording_client();
     let origin = CallOrigin {
@@ -1169,7 +1453,13 @@ fn submit(
         meta,
         body: &mut body,
     };
-    net.submit(entry, &mut RequestLog::default(), Instant::now())
+    net.submit(
+        entry,
+        &mut RequestLog::default(),
+        &mut ConsoleLog::default(),
+        true,
+        Instant::now(),
+    )
 }
 
 fn submit_to(
@@ -1184,7 +1474,7 @@ fn submit_to(
         meta: b"",
         body: &mut Vec::new(),
     };
-    net.submit(entry, log, now)
+    net.submit(entry, log, &mut ConsoleLog::default(), true, now)
 }
 
 fn collect_outcomes(net: &GuestNet) -> Vec<u8> {

@@ -2831,7 +2831,8 @@ impl QuicPeer {
                 jobs,
                 now,
             );
-            if has_answer {
+            // The image of a Flight-1 leaves while the backend of its route runs
+            if has_answer || parsed.has_lead {
                 self.write_stream(handle, id, jobs, now, false);
             }
         }
@@ -3015,7 +3016,8 @@ impl QuicPeer {
                     }
                     if exchange.outgoing[0].is_empty()
                         && exchange.outgoing[1].is_empty()
-                        && let Some(response) = &mut exchange.response
+                        && let Some(response) =
+                            exchange.lead.as_mut().or(exchange.response.as_mut())
                     {
                         if !response.head.is_empty() {
                             exchange.outgoing[0] = track_bytes(
@@ -3038,7 +3040,10 @@ impl QuicPeer {
                         }
                     }
                     if exchange.outgoing[0].is_empty() && exchange.outgoing[1].is_empty() {
-                        let Some(response) = exchange.response.take() else {
+                        // A lead that ends without `FIN` gives its stream to the reply behind it
+                        let Some(response) =
+                            exchange.lead.take().or_else(|| exchange.response.take())
+                        else {
                             exchange.resume_upstream(&mut jobs.upstreams, now);
                             break;
                         };
@@ -3465,11 +3470,18 @@ impl TcpPeer {
                     if let Some(mut part) = exchange.take_stream_chunk() {
                         self.guard.absorb(&mut part);
                         parts.push(part);
-                    } else if exchange.response.is_none() {
+                    } else if exchange.lead.is_none() && exchange.response.is_none() {
                         exchange.resume_upstream(&mut jobs.upstreams, now);
                     }
                 }
-                let Some(response) = &mut exchange.response else {
+                // The head and the image of a Flight-1 leave first, and the reply of its route as the second `HEADERS`
+                let is_lead = exchange.lead.is_some();
+                let slot = if is_lead {
+                    &mut exchange.lead
+                } else {
+                    &mut exchange.response
+                };
+                let Some(response) = slot else {
                     break;
                 };
                 if !response.head.is_empty() {
@@ -3495,11 +3507,11 @@ impl TcpPeer {
                     }
                     if response.body.is_empty() {
                         exchange.is_fin_queued = response.is_fin;
-                        exchange.response = None;
+                        *slot = None;
                         break;
                     }
                 }
-                if exchange.response.is_some() {
+                if slot.is_some() {
                     break;
                 }
             }

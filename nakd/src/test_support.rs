@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use nak_abi::ABI_VERSION;
 use nak_abi::nak_file::{
     MIN_FRAME_ARENA_SIZE, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
-    SYM_TAG_PREFIX, SYM_TAG_SIZE, TLV_TAG_KEY_CHAIN, TLV_TAG_TITLE,
+    SYM_TAG_PREFIX, SYM_TAG_SIZE, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE,
 };
 use nak_abi::wire::{
     Flight1RequestHeader, NAK1_WIRE_VERSION, REQ_FLAG_0RTT, RequestHeader, WIRE_OP_OPEN_APP,
@@ -76,12 +76,18 @@ pub(crate) fn build_test_sizing_for(limits: &ServerLimits, io_workers: usize) ->
 
 pub(crate) fn build_image(key: &[u8; 32], title: Option<&str>) -> Vec<u8> {
     let app_id = create_app_id(title.unwrap_or_default());
-    build_image_of_code(key, app_id, title, None, &NOP)
+    build_image_of_code(key, app_id, title, false, None, &NOP)
+}
+
+/// An image with the record that asks for the reply of its route, of `code_len` bytes of code.
+pub(crate) fn build_prefetch_image(key: &[u8; 32], title: &str, code_len: usize) -> Vec<u8> {
+    let code = NOP.repeat(code_len.div_ceil(NOP.len()));
+    build_image_of_code(key, create_app_id(title), Some(title), true, None, &code)
 }
 
 pub(crate) fn build_rotated_image(key: &PublisherKeyFile, title: Option<&str>) -> Vec<u8> {
     let app_id = create_app_id(title.unwrap_or_default());
-    build_image_of_code(&key.seed, app_id, title, key.key_chain(), &NOP)
+    build_image_of_code(&key.seed, app_id, title, false, key.key_chain(), &NOP)
 }
 
 pub(crate) fn build_rotated_key() -> PublisherKeyFile {
@@ -92,7 +98,7 @@ pub(crate) fn build_rotated_key() -> PublisherKeyFile {
 
 pub(crate) fn build_large_image(key: &[u8; 32], code_len: usize) -> Vec<u8> {
     let code = NOP.repeat(code_len / NOP.len());
-    build_image_of_code(key, create_app_id("large"), None, None, &code)
+    build_image_of_code(key, create_app_id("large"), None, false, None, &code)
 }
 
 pub(crate) fn build_symbols(image: &[u8]) -> Vec<u8> {
@@ -153,6 +159,7 @@ fn build_image_of_code(
     key: &[u8; 32],
     app_id: [u8; 16],
     title: Option<&str>,
+    prefetches_route: bool,
     key_chain: Option<&[u8]>,
     code: &[u8],
 ) -> Vec<u8> {
@@ -172,6 +179,10 @@ fn build_image_of_code(
         tlv.extend_from_slice(&TLV_TAG_TITLE.to_le_bytes());
         tlv.extend_from_slice(&(title.len() as u32).to_le_bytes());
         tlv.extend_from_slice(title.as_bytes());
+    }
+    if prefetches_route {
+        tlv.extend_from_slice(&TLV_TAG_PREFETCH_ROUTE.to_le_bytes());
+        tlv.extend_from_slice(&0u32.to_le_bytes());
     }
     if let Some(chain) = key_chain {
         tlv.extend_from_slice(&TLV_TAG_KEY_CHAIN.to_le_bytes());

@@ -26,6 +26,7 @@ use crate::sandbox::test_support::{
 };
 
 mod calls;
+mod prefetch;
 mod soak;
 mod streams;
 

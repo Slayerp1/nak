@@ -22,7 +22,7 @@ use super::{
     CallRequest, CallResult, Fetched, LoadPayload, LoadResult, NetClient, RemoteAddress, Transports,
 };
 use crate::measure::{measure, measure_timed_batch};
-use crate::sandbox::test_support::{NOP, TEST_KEY, sign_code};
+use crate::sandbox::test_support::{NOP, TEST_KEY, add_prefetch_record, sign_code};
 
 const TRANSPORTS: [(&str, Transports); 2] = [
     ("QUIC", Transports::QUIC_ONLY),
@@ -57,6 +57,9 @@ const NOISE_SEED: u64 = 0x5EED;
 const NETEM_VARIABLE: &str = "NAK_MEASURE_NETEM";
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const UPLOAD_WAIT: Duration = Duration::from_secs(90);
+const ROUTE_PAIRS: usize = 5;
+const ROUTE_REPLY_BYTES: usize = 4096;
+const ROUTE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[test]
 #[ignore]
@@ -277,6 +280,67 @@ fn measure_net_an_action_of_16_mib_at_a_round_trip_of_120_ms() {
     }
 }
 
+// Times the load of an app with the `QUERY` of its route sent when the image arrives, where the reply of the route comes
+// with the image for the app with the record and takes a second round trip for the app without it
+#[test]
+#[ignore]
+fn measure_net_route_prefetch_at_a_round_trip_of_120_ms() {
+    let plain = sign_code(&vec![NOP; SMALL_CODE_WORDS]);
+    let images = [
+        ("with the record", add_prefetch_record(&plain)),
+        ("without it", plain),
+    ];
+    let modes = [
+        ("QUIC", Transports::QUIC_ONLY, false),
+        ("QUIC resumed in 0-RTT", Transports::QUIC_ONLY, true),
+        ("TCP", Transports::TCP_ONLY, false),
+    ];
+    for (label, image) in images {
+        let has_record = label == "with the record";
+        let folder = create_folder(
+            &format!("measure-prefetch-{has_record}"),
+            &[("index.nak", &image)],
+        );
+        let router = Router::new().query("/items", |_| {
+            Ok(Reply::bytes(Bytes::from(vec![7; ROUTE_REPLY_BYTES])))
+        });
+        let limits = build_loopback_limits();
+        let server = LocalServer::start_with_router(&folder.path, &TEST_KEY, limits, router);
+        let path = DelayedPath::open(&server);
+        let link = path.find_link(&server, "/items");
+        for (transport, transports, is_resumed) in modes {
+            let (net, loads) = connect_client(transports);
+            let mut ticket = 1;
+            load_with_route(&net, &loads, &link, ticket, has_record);
+            let name = format!(
+                "net load and query of the route at a round trip of 120 ms, {label}, {transport}"
+            );
+            measure_timed_batch(&name, "load", ROUTE_PAIRS as u64, |samples| {
+                (0..samples)
+                    .map(|_| {
+                        let mut elapsed = Duration::ZERO;
+                        for _ in 0..ROUTE_PAIRS {
+                            if is_resumed {
+                                net.close_connections();
+                            }
+                            ticket += 4;
+                            let started = Instant::now();
+                            load_with_route(&net, &loads, &link, ticket, has_record);
+                            elapsed += started.elapsed();
+                            // @INVARIANT The server sends the next ticket after the Finished of the client, so a load
+                            // on the open connection waits for it before the next sample resumes
+                            if is_resumed {
+                                load_with_route(&net, &loads, &link, ticket + 2, has_record);
+                            }
+                        }
+                        elapsed
+                    })
+                    .collect()
+            });
+        }
+    }
+}
+
 #[test]
 #[ignore]
 fn measure_net_picture_fetches_by_count_and_byte_budget() {
@@ -371,6 +435,54 @@ fn load(
     };
     assert_eq!(fetched.body.len(), len);
     fetched.sent_early
+}
+
+/// Loads `remote` and waits for the reply of its route, which comes with the ticket of the load for the app with the
+/// record and takes a `QUERY` sent when the image arrives for the app without it.
+fn load_with_route(
+    net: &NetClient,
+    loads: &Receiver<LoadResult>,
+    remote: &RemoteAddress,
+    ticket: u64,
+    has_record: bool,
+) {
+    net.load(remote, None, ticket);
+    let (received, payload) = wait_for_result(loads);
+    assert_eq!(received, ticket);
+    let LoadPayload::Load(Ok(Fetched::App(fetched))) = payload else {
+        panic!("load {ticket} fails");
+    };
+    assert_eq!(fetched.has_route_payload, has_record);
+    let call_ticket = if has_record { ticket } else { ticket + 1 };
+    if !has_record {
+        send_route_query(net, remote, call_ticket);
+    }
+    let (received, payload) = wait_for_result(loads);
+    assert_eq!(received, call_ticket);
+    let LoadPayload::Call(result) = payload else {
+        panic!("the query of the route ends with the result of a call");
+    };
+    assert_eq!(
+        (result.outcome, result.body.len()),
+        (CQE_OUTCOME_OK, ROUTE_REPLY_BYTES)
+    );
+}
+
+fn send_route_query(net: &NetClient, remote: &RemoteAddress, call_ticket: u64) {
+    let request = CallRequest {
+        wire_op: WIRE_OP_QUERY,
+        flags: 0,
+        instance: 1,
+        slug: String::new(),
+        path: Bytes::from_static(b"/items"),
+        meta: Vec::new(),
+        body: Bytes::new(),
+        content_type: CONTENT_BYTES,
+        recv_len: ROUTE_REPLY_BYTES as u32,
+        timeout: ROUTE_TIMEOUT,
+        deadline: Instant::now() + ROUTE_TIMEOUT,
+    };
+    net.call(remote, None, request, call_ticket);
 }
 
 // @INVARIANT Every client of a row connects from 127.0.0.1, so the caps per IP sit at the cap of the whole server
@@ -528,6 +640,13 @@ impl DelayedPath {
         Self {
             link: server.parse_link_at(proxy.port(), "/"),
             proxy: Some(proxy),
+        }
+    }
+
+    fn find_link(&self, server: &LocalServer, route: &str) -> RemoteAddress {
+        match &self.proxy {
+            Some(proxy) => server.parse_link_at(proxy.port(), route),
+            None => server.parse_link(route),
         }
     }
 }

@@ -1014,6 +1014,9 @@ pub const fn calculate_app_id(name: &str) -> [u8; 16] {
 /// `title` (1 to 128 bytes) and `description` (1 to 512 bytes) name the app, and an empty literal
 /// or one with a control, BiDi, line or paragraph separator or private use character fails the
 /// build. `Ui::title` names the View frame by frame over the `title` of the manifest.
+/// `prefetch_route = true` lets a server that answers the route of the app from a `Router` route or an upstream send that
+/// reply together with the app. The first frame takes it when it calls `Query::fetch` with `frame.route()`, without meta
+/// or a body, so its data comes one round trip sooner.
 /// `app_id` is derived as the 128-bit FNV-1a hash of `CARGO_BIN_NAME` (falling back to
 /// `CARGO_PKG_NAME` outside binary targets), so each binary in a crate gets its own id. The macro
 /// does not take an `app_id` override. Clients track the `app_version` floor per publisher and

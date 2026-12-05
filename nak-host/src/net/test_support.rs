@@ -22,7 +22,8 @@ use nakd::{KeyFiles, ServeOptions, Server, ServerLimits, Site};
 use super::job::JobKind;
 use super::net_loop::Command;
 use super::{
-    CallRequest, LoadPayload, LoadResult, NetClient, RemoteAddress, Transports, WakeProxy, Worker,
+    CallRequest, LoadPayload, LoadResult, NetClient, RemoteAddress, RouteClaim, Transports,
+    WakeProxy, Worker,
 };
 use crate::data_dir::tests::TempDir;
 use crate::pins::{HostPin, PinExpectation};
@@ -67,7 +68,7 @@ impl SentCommands {
         self.collect().cancels
     }
 
-    /// The calls, the cancels and the dropped instances the client sent since the last read.
+    /// The calls, the claims, the cancels and the dropped instances the client sent since the last read.
     pub(crate) fn collect(&self) -> SentRequests {
         let mut sent = SentRequests::default();
         for command in self.commands.try_iter() {
@@ -81,6 +82,7 @@ impl SentCommands {
                     sent.calls.push((ticket, *request));
                     sent.call_pins.push(pin);
                 }
+                Command::ClaimRoute { ticket, claim } => sent.claims.push((ticket, claim)),
                 Command::Cancel { ticket } => sent.cancels.push(ticket),
                 Command::ReadStream { ticket, max_len } => {
                     sent.reads.push(SentRead { ticket, max_len });
@@ -104,6 +106,7 @@ pub(crate) struct SentRequests {
     pub(crate) calls     : Vec<(u64, CallRequest)>,
     pub(crate) call_pins : Vec<Option<PinExpectation>>,
     pub(crate) pictures  : Vec<(u64, CallRequest)>,
+    pub(crate) claims    : Vec<(u64, RouteClaim)>,
     pub(crate) cancels   : Vec<u64>,
     pub(crate) reads     : Vec<SentRead>,
     pub(crate) drops     : Vec<u64>,

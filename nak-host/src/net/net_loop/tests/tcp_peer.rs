@@ -5,7 +5,9 @@ use bytes::Bytes;
 use rustls::ServerConnection;
 
 use nak_abi::nak_file::NakHeader;
-use nak_abi::wire::{FLIGHT1_NAK_FOLLOWS, Flight1ResponseHeader, ResponseHeader};
+use nak_abi::wire::{
+    FLIGHT1_HAS_ROUTE_PAYLOAD, FLIGHT1_NAK_FOLLOWS, Flight1ResponseHeader, ResponseHeader,
+};
 use nak_transport::MuxEvent;
 
 use super::*;
@@ -133,6 +135,24 @@ impl TcpPeer {
             }
             if is_fin {
                 session.held.clear();
+            }
+            session.write();
+        }
+    }
+
+    /// Answers every held load with an image whose head carries `FLIGHT1_HAS_ROUTE_PAYLOAD`, then `header` as the second
+    /// `HEADERS` and `body` with its `FIN` when `is_fin`, and keeps the loads held.
+    pub(super) fn answer_route_loads(&mut self, header: ResponseHeader, body: &[u8], is_fin: bool) {
+        for session in &mut self.sessions {
+            let mux = session.link.mux_mut();
+            for request in &mut session.held {
+                let mut head = build_response_head(IMAGE_LEN as u32);
+                head[1] = FLIGHT1_HAS_ROUTE_PAYLOAD;
+                mux.send_headers(request.stream, head);
+                mux.send_data(request.stream, Bytes::from(vec![0; IMAGE_LEN]), false);
+                mux.send_headers(request.stream, header.to_le_bytes().to_vec());
+                mux.send_data(request.stream, Bytes::copy_from_slice(body), is_fin);
+                request.has_head = true;
             }
             session.write();
         }

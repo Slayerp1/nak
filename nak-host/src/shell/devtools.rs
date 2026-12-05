@@ -1049,7 +1049,7 @@ mod tests {
         failed.finish_load(Err(LoadError::Connect(
             "No connection could be made because the target machine actively refused it. (os error 10061)"
                 .to_owned(),
-        )), &mut build_memory_pins());
+        )), &mut build_memory_pins(), false);
         assert_tabs_fit(failed);
         for (address, remote_load) in guests {
             let image = counted_loop_image(1);

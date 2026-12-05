@@ -53,6 +53,9 @@ pub(crate) mod test_support;
 mod tests;
 mod utf8;
 
+/// The timeout of a call whose `Sqe` gives none, and of the query of a route before a guest claims it.
+pub const DEFAULT_CALL_TIMEOUT_MS: u32 = 15_000;
+
 pub type WakeProxy = Arc<Mutex<Option<EventLoopProxy<()>>>>;
 
 #[derive(Copy, Clone, Debug)]
@@ -95,6 +98,17 @@ pub struct CallRequest {
     pub deadline     : Instant,
 }
 
+/// The limits of the guest op that claims the reply of a route, given to the query of that route on the network thread.
+#[rustfmt::skip]
+#[derive(Copy, Clone, Debug)]
+pub struct RouteClaim {
+    pub instance : u64,
+    pub flags    : u16,
+    pub recv_len : u32,
+    pub timeout  : Duration,
+    pub deadline : Instant,
+}
+
 /// Network outcome, `Cqe` metadata, and response payload for a completed `CallRequest`.
 #[rustfmt::skip]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -122,13 +136,18 @@ impl CallResult {
     }
 }
 
+#[rustfmt::skip]
 #[derive(Debug)]
 pub struct FetchedBody {
-    pub body: Vec<u8>,
-    pub publisher: PublisherIdentity,
+    pub body              : Vec<u8>,
+    pub publisher         : PublisherIdentity,
     /// True when the request was sent in 0-RTT early data and accepted by the server.
-    pub sent_early: bool,
-    pub load: RemoteLoad,
+    pub sent_early        : bool,
+    /// True when the reply of the route of the app follows the image on its stream, as a result of a call for the ticket
+    /// of the load.
+    pub has_route_payload : bool,
+    pub was_tcp           : bool,
+    pub load              : RemoteLoad,
 }
 
 #[derive(Debug)]
@@ -458,6 +477,12 @@ impl NetClient {
             pin,
             request: Box::new(request),
         });
+    }
+
+    /// Gives the query of the route of the load `ticket` the limits of the op that claims it. A finished query keeps its
+    /// result, which is on its way to the main thread.
+    pub fn claim_route(&self, ticket: u64, claim: RouteClaim) {
+        self.send_if_running(Command::ClaimRoute { ticket, claim });
     }
 
     /// Cancels an in-flight load or call without spawning the network thread if it has not started.

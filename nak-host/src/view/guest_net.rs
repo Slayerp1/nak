@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::fmt;
+use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -9,12 +10,16 @@ use super::NEXT_TICKET;
 use crate::console::ConsoleLog;
 use crate::input_region::Completion;
 use crate::layout::SqeEntry;
-use crate::net::{CallRequest, CallResult, MAX_UTF8_LEN, NetClient, RemoteAddress, find_whole_len};
+use crate::net::{
+    CallRequest, CallResult, DEFAULT_CALL_TIMEOUT_MS, MAX_UTF8_LEN, NetClient, RemoteAddress,
+    RouteClaim, find_whole_len,
+};
 use crate::pins::PinExpectation;
 use nak_abi::queue::{
-    CQE_MORE, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, Cqe, MAX_IN_FLIGHT_OPS,
-    MAX_OPEN_STREAMS, MAX_TIMEOUT_MS, MAX_WAITING_CQES, OP_ACTION, OP_CANCEL, OP_QUERY,
-    OP_STREAM_OPEN, OP_STREAM_READ, SQE_DROP_ERROR_BODY, Sqe,
+    CQE_0RTT_USED, CQE_DEGRADED, CQE_MORE, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_CANCELLED,
+    CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, Cqe, MAX_IN_FLIGHT_OPS, MAX_OPEN_STREAMS,
+    MAX_TIMEOUT_MS, MAX_WAITING_CQES, OP_ACTION, OP_CANCEL, OP_QUERY, OP_STREAM_OPEN,
+    OP_STREAM_READ, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY, Sqe,
 };
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::route::split_route;
@@ -27,7 +32,6 @@ use nak_abi::wire::{
 };
 
 const MAX_HELD_BYTES: u64 = 48 * 1024 * 1024;
-const DEFAULT_CALL_TIMEOUT_MS: u32 = 15_000;
 const LOGGED_REQUESTS: usize = 64;
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The op of a DevTools row of a picture the Host fetched by its path, outside the `OP_*` values of the ABI.
@@ -61,6 +65,10 @@ pub struct GuestNet {
     last_handle         : u32,
     has_sent_request    : bool,
     has_told_oversized  : bool,
+    /// The reply of the route that the server sent behind the image, until the first frame told of its route claims it.
+    route_payload       : Option<RoutePayload>,
+    /// The route of an app without `TLV_TAG_PREFETCH_ROUTE`, whose first frame writes a Console line when it asks for it.
+    hinted_route        : Option<String>,
 }
 
 impl GuestNet {
@@ -75,6 +83,35 @@ impl GuestNet {
             last_handle: 0,
             has_sent_request: false,
             has_told_oversized: false,
+            route_payload: None,
+            hinted_route: None,
+        }
+    }
+
+    /// Keeps the route reply of the load that started this instance for the first frame that asks for `route`.
+    pub(crate) fn keep_route_payload(&mut self, mut payload: RoutePayload, route: &str) {
+        cut_fragment(route).clone_into(&mut payload.route);
+        self.route_payload = Some(payload);
+    }
+
+    /// Writes the Console line of the prefetch when the first frame told of `route` asks for it.
+    pub(crate) fn hint_route(&mut self, route: &str) {
+        self.hinted_route = Some(cut_fragment(route).to_owned());
+    }
+
+    pub(crate) fn holds_route_payload(&self) -> bool {
+        self.route_payload.is_some()
+    }
+
+    /// Ends the first frame told of the route of the instance. A reply that frame did not claim stops, with one Console
+    /// line, since the handler of its route ran for this load.
+    pub(crate) fn end_route_frame(&mut self, console: &mut ConsoleLog) {
+        self.hinted_route = None;
+        if let Some(payload) = self.route_payload.take() {
+            console.push_host(&format!(
+                "the server sent the reply of {} with the app, and the first frame did not ask for it with Query::fetch, so its handler ran for this load without use",
+                payload.route
+            ));
         }
     }
 
@@ -146,7 +183,8 @@ impl GuestNet {
     }
 
     pub fn holds_ticket(&self, ticket: u64) -> bool {
-        self.ops.iter().any(|op| op.ticket == ticket)
+        (self.route_payload.as_ref()).is_some_and(|payload| payload.ticket == ticket)
+            || self.ops.iter().any(|op| op.ticket == ticket)
             || self.streams.iter().any(|stream| stream.ticket == ticket)
     }
 
@@ -159,6 +197,8 @@ impl GuestNet {
         &mut self,
         entry: SqeEntry<'_>,
         log: &mut RequestLog,
+        console: &mut ConsoleLog,
+        may_claim: bool,
         now: Instant,
     ) -> Result<(), RequestError> {
         let sqe = entry.sqe;
@@ -209,17 +249,44 @@ impl GuestNet {
             self.push_completion(answer, CallResult::fail(code), log);
             return Ok(());
         }
+        let held_send = calculate_send_bytes(&entry);
+        let route = cut_fragment(&path);
+        let asks_route =
+            may_claim && sqe.op == OP_QUERY && entry.meta.is_empty() && entry.body.is_empty();
+        if asks_route && self.hinted_route.as_deref() == Some(route) {
+            self.hinted_route = None;
+            console.push_host(&format!(
+                "the first frame asks for its route {route}, so nak_main!(render, prefetch_route = true) and a backend for that route on the server would send its reply with the app, one round trip sooner"
+            ));
+        }
+        // A reply that came over TCP or in 0-RTT against the flags of the op stops, and the op goes the usual way
+        let payload = if asks_route
+            && (self.route_payload.as_ref()).is_some_and(|payload| payload.route == route)
+        {
+            let payload = self.route_payload.take().expect("checked above");
+            let waiting_recv: u64 = (self.ops.iter())
+                .filter(|op| op.op != OP_STREAM_OPEN && op.waiting.is_some())
+                .map(|op| u64::from(op.recv_len))
+                .sum();
+            let held = self.calculate_held_send() + self.calculate_held_recv() + waiting_recv;
+            let fits = held + held_send + u64::from(sqe.recv_len) <= MAX_HELD_BYTES;
+            (fits && payload.fits_flags(sqe.flags)).then_some(payload)
+        } else {
+            None
+        };
         let Some(origin) = &self.origin else {
             unreachable!("a call without an origin was answered above");
         };
-        let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
-        let held_send = calculate_send_bytes(&entry);
-        let wire_path = Bytes::copy_from_slice(cut_fragment(&path).as_bytes());
+        let ticket = (payload.as_ref()).map_or_else(
+            || NEXT_TICKET.fetch_add(1, Ordering::Relaxed),
+            |payload| payload.ticket,
+        );
+        let wire_path = Bytes::copy_from_slice(route.as_bytes());
         let timeout_ms = match sqe.timeout_ms {
             0 => DEFAULT_CALL_TIMEOUT_MS,
             timeout_ms => timeout_ms.min(MAX_TIMEOUT_MS),
         };
-        let request = CallRequest {
+        let request = Box::new(CallRequest {
             wire_op: match sqe.op {
                 OP_QUERY => WIRE_OP_QUERY,
                 OP_ACTION => WIRE_OP_ACTION,
@@ -235,16 +302,9 @@ impl GuestNet {
             recv_len: sqe.recv_len,
             timeout: Duration::from_millis(u64::from(timeout_ms)),
             deadline: now + Duration::from_millis(u64::from(timeout_ms)),
-        };
-        let waiting = if sqe.op == OP_STREAM_OPEN {
-            (origin.net).call(&origin.remote, origin.pin, request, ticket);
-            self.has_sent_request = true;
-            None
-        } else {
-            Some(Box::new(request))
-        };
+        });
         let request_id = log.push(sqe.op, &path);
-        self.ops.push(OpenOp {
+        let mut op = OpenOp {
             user_data: sqe.user_data,
             ticket,
             op: sqe.op,
@@ -253,8 +313,39 @@ impl GuestNet {
             held_send,
             request_id,
             path: wire_path,
-            waiting,
-        });
+            waiting: None,
+            claimed: None,
+        };
+        match payload {
+            Some(mut payload) => match payload.result.take() {
+                Some(result) => {
+                    payload.claim();
+                    self.settle_claim(op, request, result, log, console);
+                }
+                None => {
+                    let claim = RouteClaim {
+                        instance: self.instance,
+                        flags: request.flags,
+                        recv_len: request.recv_len,
+                        timeout: request.timeout,
+                        deadline: request.deadline,
+                    };
+                    origin.net.claim_route(payload.claim(), claim);
+                    self.has_sent_request = true;
+                    op.claimed = Some(request);
+                    self.ops.push(op);
+                }
+            },
+            None if sqe.op == OP_STREAM_OPEN => {
+                (origin.net).call(&origin.remote, origin.pin, *request, ticket);
+                self.has_sent_request = true;
+                self.ops.push(op);
+            }
+            None => {
+                op.waiting = Some(request);
+                self.ops.push(op);
+            }
+        }
         Ok(())
     }
 
@@ -320,6 +411,12 @@ impl GuestNet {
         log: &mut RequestLog,
         console: &mut ConsoleLog,
     ) -> bool {
+        if let Some(payload) = &mut self.route_payload
+            && payload.ticket == ticket
+        {
+            payload.result = Some(result);
+            return true;
+        }
         if let Some(at) = self
             .streams
             .iter()
@@ -330,8 +427,10 @@ impl GuestNet {
                 self.complete_read(at, log);
             }
         } else if let Some(at) = self.ops.iter().position(|op| op.ticket == ticket) {
-            let op = self.ops.remove(at);
-            if op.op == OP_STREAM_OPEN {
+            let mut op = self.ops.remove(at);
+            if let Some(request) = op.claimed.take() {
+                self.settle_claim(op, request, result, log, console);
+            } else if op.op == OP_STREAM_OPEN {
                 self.complete_open(op, result, log);
             } else {
                 self.complete_call(op, result, log, console);
@@ -373,6 +472,24 @@ impl GuestNet {
             ));
         }
         self.push_completion(op.answer(), result, log);
+    }
+
+    fn settle_claim(
+        &mut self,
+        mut op: OpenOp,
+        request: Box<CallRequest>,
+        result: CallResult,
+        log: &mut RequestLog,
+        console: &mut ConsoleLog,
+    ) {
+        match settle_route_result(result, request.flags, op.recv_len) {
+            Some(result) => self.complete_call(op, result, log, console),
+            None => {
+                op.ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+                op.waiting = Some(request);
+                self.ops.push(op);
+            }
+        }
     }
 
     fn complete_open(&mut self, op: OpenOp, result: CallResult, log: &mut RequestLog) {
@@ -751,6 +868,49 @@ impl Drop for GuestNet {
     }
 }
 
+/// The reply of the route of a load, which the query of that route on the network thread sends with the ticket of the
+/// load, and the route it answers, without its fragment. A drop ahead of a claim stops a query that has not ended with
+/// `ERR_PREFETCH_UNUSED`.
+#[rustfmt::skip]
+pub struct RoutePayload {
+    ticket     : u64,
+    route      : String,
+    net        : NetClient,
+    sent_early : bool,
+    was_tcp    : bool,
+    result     : Option<CallResult>,
+}
+
+impl RoutePayload {
+    pub fn new(ticket: u64, net: NetClient, sent_early: bool, was_tcp: bool) -> Self {
+        Self {
+            ticket,
+            route: String::new(),
+            net,
+            sent_early,
+            was_tcp,
+            result: None,
+        }
+    }
+
+    fn fits_flags(&self, flags: u16) -> bool {
+        !(flags & SQE_QUIC_ONLY != 0 && self.was_tcp)
+            && !(flags & SQE_NO_0RTT != 0 && self.sent_early)
+    }
+
+    fn claim(mut self) -> u64 {
+        mem::take(&mut self.ticket)
+    }
+}
+
+impl Drop for RoutePayload {
+    fn drop(&mut self) {
+        if self.ticket != 0 && self.result.is_none() {
+            self.net.cancel(self.ticket);
+        }
+    }
+}
+
 /// Bounded ring of recent calls and streams displayed in the DevTools Network tab.
 #[derive(Default)]
 pub struct RequestLog {
@@ -897,6 +1057,9 @@ struct OpenOp {
     path       : Bytes,
     /// Queued request payload while waiting in the byte-budget FIFO (`None` once dispatched to the network thread).
     waiting    : Option<Box<CallRequest>>,
+    /// The request of an op that claimed the reply of its route before that reply came, sent as a fresh call when the
+    /// reply took a transport or 0-RTT that its flags refuse.
+    claimed    : Option<Box<CallRequest>>,
 }
 
 impl OpenOp {
@@ -964,6 +1127,28 @@ fn build_cancelled(flags: u16) -> CallResult {
         body_len_hint: u32::MAX,
         ..CallResult::default()
     }
+}
+
+fn settle_route_result(mut result: CallResult, flags: u16, recv_len: u32) -> Option<CallResult> {
+    let is_refused = (flags & SQE_QUIC_ONLY != 0 && result.flags & CQE_DEGRADED != 0)
+        || (flags & SQE_NO_0RTT != 0 && result.flags & CQE_0RTT_USED != 0);
+    if is_refused {
+        return None;
+    }
+    if result.outcome == CQE_OUTCOME_APP_ERROR && flags & SQE_DROP_ERROR_BODY != 0 {
+        result.body.clear();
+        result.flags |= CQE_UTF8;
+        return Some(result);
+    }
+    if result.body.len() > recv_len as usize {
+        return Some(CallResult {
+            body_len_hint: result.body.len() as u32,
+            flags: result.flags & (CQE_DEGRADED | CQE_0RTT_USED),
+            rtt_us: result.rtt_us,
+            ..CallResult::fail(TRANSPORT_ERR_OVERSIZED)
+        });
+    }
+    Some(result)
 }
 
 fn calculate_send_bytes(entry: &SqeEntry<'_>) -> u64 {

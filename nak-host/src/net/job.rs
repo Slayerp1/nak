@@ -10,22 +10,25 @@ use nak_abi::queue::{
     CQE_MORE, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, SQE_DROP_ERROR_BODY, SQE_NO_0RTT,
     SQE_QUIC_ONLY,
 };
-use nak_abi::route::split_route;
+use nak_abi::route::{RouteParts, split_route, strip_slug};
 use nak_abi::wire::{
     CLIENT_MAX_STREAM_WINDOW, CONTENT_UTF8, ERR_BODY_IGNORED, ERR_CANCELLED, ERR_OVERSIZED,
     FLIGHT1_CATALOG_FOLLOWS, FLIGHT1_HAS_ROUTE_PAYLOAD, FLIGHT1_NAK_FOLLOWS,
     FLIGHT1_NAK_UP_TO_DATE, FLIGHT1_NOT_FOUND, FLIGHT1_RETRY_1RTT, Flight1RequestHeader,
-    Flight1ResponseHeader, MAX_0RTT_REPLAY_BYTES, MAX_SLUG_LEN, MAX_STREAM_CHUNK_LEN,
-    MUX_FILE_INITIAL_CREDIT, NAK1_WIRE_VERSION, OUTCOME_GATEWAY_ERROR, OUTCOME_OK,
-    OUTCOME_RETRY_1RTT, REQ_FLAG_0RTT, RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY,
-    TRANSPORT_ERR_OUT_OF_MEMORY, TRANSPORT_ERR_OVERSIZED, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM,
-    WIRE_OP_OPEN_APP, WIRE_OP_STREAM, is_valid_slug, validate_flight1_response_header,
-    validate_response_header,
+    Flight1ResponseHeader, MAX_0RTT_REPLAY_BYTES, MAX_SLUG_LEN, MAX_SQE_RECV_LEN,
+    MAX_STREAM_CHUNK_LEN, MUX_FILE_INITIAL_CREDIT, NAK1_WIRE_VERSION, OUTCOME_GATEWAY_ERROR,
+    OUTCOME_OK, OUTCOME_RETRY_1RTT, REQ_FLAG_0RTT, RequestHeader, ResponseHeader,
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_OUT_OF_MEMORY, TRANSPORT_ERR_OVERSIZED, WIRE_OP_ACTION,
+    WIRE_OP_FETCH_SYM, WIRE_OP_OPEN_APP, WIRE_OP_QUERY, WIRE_OP_STREAM, is_valid_slug,
+    validate_flight1_response_header, validate_response_header,
 };
 use nak_transport::Transport;
 
 use super::connection::{Conn, StreamKey};
-use super::{CallRequest, CallResult, LoadError, MAX_UTF8_LEN, find_whole_len};
+use super::{
+    CallRequest, CallResult, DEFAULT_CALL_TIMEOUT_MS, LoadError, MAX_UTF8_LEN, RouteClaim,
+    find_whole_len,
+};
 use crate::pins::PinExpectation;
 
 /// Maximum combined announced body bytes for concurrent admitted pictures of one instance (a single larger picture is
@@ -49,6 +52,9 @@ const PICTURE_PREFIX_BYTES: usize = 64 * 1024;
 const HELD_PICTURE_WINDOW: u32 =
     MAX_STREAM_CHUNK_LEN - RESPONSE_SIZE as u32 - PICTURE_PREFIX_BYTES as u32;
 const PICTURE_PREFIX_STEPS: [usize; 2] = [PICTURE_PREFIX_BYTES, MAX_STREAM_CHUNK_LEN as usize];
+/// The window of the reply of a route that came behind its image until a guest claims it, its head, one chunk and the
+/// byte past them.
+const UNCLAIMED_ROUTE_WINDOW: usize = RESPONSE_SIZE + MAX_STREAM_CHUNK_LEN as usize + 1;
 
 #[derive(Clone, Debug)]
 pub(super) enum JobKind {
@@ -118,6 +124,8 @@ pub(super) struct Job {
     pub(super) last_transport : Option<Transport>,
     /// Connection round-trip estimate from the latest send or response, in microseconds.
     pub(super) rtt_us         : u64,
+    /// True for the query of the route that came behind its image, until a guest claims it.
+    pub(super) is_prefetch    : bool,
     pub(super) kind           : JobKind,
     route       : String,
     head        : Vec<u8>,
@@ -149,6 +157,7 @@ impl Job {
             pin: None,
             last_transport: None,
             rtt_us: 0,
+            is_prefetch: false,
             kind,
             route: route.to_owned(),
             head: Vec::new(),
@@ -204,7 +213,9 @@ impl Job {
     /// the credit of a load, which its admission refills.
     pub(super) fn calculate_response_credit(&self) -> u32 {
         match &self.kind {
-            JobKind::Query(call) | JobKind::Action(call) => call.recv_len + 1,
+            JobKind::Query(call) | JobKind::Action(call) => {
+                (self.calculate_call_window(call) - RESPONSE_SIZE) as u32
+            }
             JobKind::Stream(_) => MAX_STREAM_CHUNK_LEN,
             JobKind::Load | JobKind::Symbols { .. } | JobKind::Picture(_) => {
                 MUX_FILE_INITIAL_CREDIT
@@ -217,9 +228,8 @@ impl Job {
     /// parameters.
     pub(super) fn calculate_quic_window(&self) -> u32 {
         match &self.kind {
-            JobKind::Query(call) | JobKind::Action(call) => {
-                call.recv_len + 1 + RESPONSE_SIZE as u32
-            }
+            JobKind::Query(_) if self.is_prefetch => MAX_STREAM_CHUNK_LEN,
+            JobKind::Query(call) | JobKind::Action(call) => self.calculate_call_window(call) as u32,
             JobKind::Stream(_) | JobKind::Load | JobKind::Symbols { .. } | JobKind::Picture(_) => {
                 MAX_STREAM_CHUNK_LEN
             }
@@ -238,11 +248,16 @@ impl Job {
         }
     }
 
-    /// The window ahead of the bytes read, on both transports. A call returns 0, since its window from byte 0 is granted
-    /// on open.
+    /// The window ahead of the bytes read, on both transports. A call keeps the end of the window its open granted, which
+    /// a claim of the reply of a route moves.
     pub(super) fn read_window(&mut self, len: usize, now: Instant) -> u32 {
         let window = match &self.kind {
-            JobKind::Query(_) | JobKind::Action(_) => return 0,
+            JobKind::Query(call) | JobKind::Action(call) => {
+                let left = self
+                    .calculate_call_window(call)
+                    .saturating_sub(self.rx_bytes);
+                return left.min(u32::MAX as usize) as u32;
+            }
             JobKind::Stream(call) => call.recv_len.min(MAX_STREAM_CHUNK_LEN) + 1,
             JobKind::Picture(_) if !self.is_admitted_picture() => MUX_FILE_INITIAL_CREDIT,
             JobKind::Load | JobKind::Symbols { .. } | JobKind::Picture(_) => {
@@ -262,8 +277,93 @@ impl Job {
         let Some(body) = &self.body else {
             return window;
         };
-        let left = (body.head_len + body.len).saturating_sub(self.rx_bytes) + 1;
+        // @SECURITY An image with the reply of its route behind it reads that reply up to the window it has before a
+        // guest claims it
+        let past = match body.kind {
+            BodyKind::Image {
+                has_route_payload: true,
+                ..
+            } => UNCLAIMED_ROUTE_WINDOW,
+            _ => 1,
+        };
+        let left = (body.head_len + body.len + past).saturating_sub(self.rx_bytes);
         window.min(left.min(u32::MAX as usize) as u32)
+    }
+
+    /// Turns a load whose image came with the reply of its route into the `QUERY` of that route on the same stream,
+    /// pinned to the publisher its connection showed, which keeps the ticket of the load until a guest claims it.
+    pub(super) fn start_route_query(
+        &mut self,
+        slug: String,
+        pin: Option<PinExpectation>,
+        now: Instant,
+    ) {
+        let parts = split_route(&self.route);
+        let route = RouteParts {
+            path: strip_slug(parts.path, &slug).unwrap_or(parts.path),
+            query: parts.query,
+            fragment: None,
+        };
+        let request = CallRequest {
+            wire_op: WIRE_OP_QUERY,
+            flags: 0,
+            instance: 0,
+            slug,
+            path: Bytes::from(route.to_string()),
+            meta: Vec::new(),
+            body: Bytes::new(),
+            content_type: 0,
+            recv_len: MAX_SQE_RECV_LEN,
+            timeout: Duration::from_millis(u64::from(DEFAULT_CALL_TIMEOUT_MS)),
+            deadline: now + Duration::from_millis(u64::from(DEFAULT_CALL_TIMEOUT_MS)),
+        };
+        self.deadline = Some(request.deadline);
+        self.kind = JobKind::Query(Box::new(request));
+        self.is_prefetch = true;
+        self.pin = pin;
+        self.started = now;
+        self.rx_bytes = 0;
+        self.first_byte_at = None;
+        self.is_reraced = false;
+        self.busy_retries = 0;
+        self.head.clear();
+        self.body = None;
+    }
+
+    /// Gives the query of a route the limits of the guest that claims it. Returns the end that its head already calls
+    /// for, an oversized reply or a dropped error body, and `Waiting` while the reply goes on.
+    pub(super) fn claim_route(&mut self, claim: RouteClaim) -> JobProgress {
+        let JobKind::Query(call) = &mut self.kind else {
+            return JobProgress::Waiting;
+        };
+        call.instance = claim.instance;
+        call.flags = claim.flags;
+        call.recv_len = claim.recv_len;
+        call.timeout = claim.timeout;
+        call.deadline = claim.deadline;
+        self.deadline = Some(claim.deadline);
+        self.is_prefetch = false;
+        let Some(Body {
+            kind: BodyKind::Call { header },
+            ..
+        }) = &self.body
+        else {
+            return JobProgress::Waiting;
+        };
+        if let Some(reply) = find_early_reply(header, call, call.recv_len) {
+            return JobProgress::Done(reply);
+        }
+        let body = self.body.as_mut().expect("checked above");
+        if body.ends_at_fin {
+            body.len = claim.recv_len as usize;
+        }
+        if body.bytes.len() > body.len {
+            return JobProgress::Done(build_oversized_reply());
+        }
+        if !body.ends_at_fin {
+            body.bytes.reserve_exact(body.len - body.bytes.len());
+        }
+        JobProgress::Waiting
     }
 
     /// Returns `true` when the request has not retried and satisfies `validate_header_fields` for `0-RTT` early data.
@@ -582,6 +682,7 @@ impl Job {
         }
         self.first_byte_at.get_or_insert(now);
         self.rx_bytes += bytes.len();
+        let joined;
         let mut rest = bytes;
         if self.body.is_none() {
             let room = HEAD_CAPACITY - self.head.len();
@@ -596,10 +697,15 @@ impl Job {
                 }
                 JobKind::Symbols { .. } => read_symbols_head(&self.head, may_retry),
                 JobKind::Query(call) | JobKind::Action(call) | JobKind::Stream(call) => {
-                    read_call_head(&self.head, call, may_retry, false)
+                    let max_reserved = if self.is_prefetch {
+                        MAX_STREAM_CHUNK_LEN as usize
+                    } else {
+                        usize::MAX
+                    };
+                    read_call_head(&self.head, call, may_retry, false, max_reserved)
                 }
                 JobKind::Picture(picture) => {
-                    read_call_head(&self.head, &picture.call, may_retry, true)
+                    read_call_head(&self.head, &picture.call, may_retry, true, usize::MAX)
                 }
             };
             let body = match step {
@@ -620,10 +726,22 @@ impl Job {
                 }
                 _ => {}
             }
+            // The bytes of the head buffer past the head come ahead of `rest`, since both can run past an image
             let early_body = self.head.split_off(body.head_len);
-            self.body.insert(body).bytes.extend_from_slice(&early_body);
+            self.body = Some(body);
+            if !early_body.is_empty() {
+                joined = [&early_body[..], rest].concat();
+                rest = &joined;
+            }
         }
         let body = self.body.as_mut().expect("body initialized above");
+        let (rest, past) = match body.kind {
+            BodyKind::Image {
+                has_route_payload: true,
+                ..
+            } => rest.split_at(rest.len().min(body.len - body.bytes.len())),
+            _ => (rest, &[][..]),
+        };
         if matches!(body.kind, BodyKind::Stream { .. }) {
             if body.bytes.len() + rest.len() > body.len {
                 return self.fail(LoadError::Protocol(
@@ -635,10 +753,7 @@ impl Job {
         }
         if body.bytes.len() + rest.len() > body.len {
             if body.ends_at_fin {
-                return JobProgress::Done(Reply::Call {
-                    result: CallResult::fail(TRANSPORT_ERR_OVERSIZED),
-                    stop_code: ERR_OVERSIZED,
-                });
+                return JobProgress::Done(build_oversized_reply());
             }
             return self.fail(LoadError::Protocol(
                 "response exceeded announced body length".to_owned(),
@@ -668,7 +783,14 @@ impl Job {
         if body.ends_at_fin || body.bytes.len() < body.len {
             return JobProgress::Waiting;
         }
-        self.finish_body()
+        let mut progress = self.finish_body();
+        if let JobProgress::Done(Reply::Image {
+            route: Some(route), ..
+        }) = &mut progress
+        {
+            route.extend_from_slice(past);
+        }
+        progress
     }
 
     pub(super) fn end(&mut self) -> JobProgress {
@@ -723,6 +845,13 @@ impl Job {
         }
     }
 
+    fn calculate_call_window(&self, call: &CallRequest) -> usize {
+        if self.is_prefetch {
+            return UNCLAIMED_ROUTE_WINDOW;
+        }
+        RESPONSE_SIZE + call.recv_len as usize + 1
+    }
+
     fn finish_body(&mut self) -> JobProgress {
         let Body {
             mut bytes,
@@ -735,7 +864,14 @@ impl Job {
             bytes.shrink_to_fit();
         }
         JobProgress::Done(match kind {
-            BodyKind::Image { slug } => Reply::Image { body: bytes, slug },
+            BodyKind::Image {
+                slug,
+                has_route_payload,
+            } => Reply::Image {
+                body: bytes,
+                slug,
+                route: has_route_payload.then(Vec::new),
+            },
             BodyKind::Catalog => Reply::Catalog { body: bytes },
             BodyKind::Symbols => Reply::Symbols(Some(bytes)),
             BodyKind::Call { header } => Reply::Call {
@@ -780,9 +916,11 @@ pub(super) enum JobProgress {
 }
 
 pub(super) enum Reply {
+    /// An app image, and with `FLIGHT1_HAS_ROUTE_PAYLOAD` the bytes of the reply of its route that came with its end.
     Image {
         body: Vec<u8>,
         slug: String,
+        route: Option<Vec<u8>>,
     },
     Catalog {
         body: Vec<u8>,
@@ -848,6 +986,7 @@ impl Body {
 enum BodyKind {
     Image {
         slug: String,
+        has_route_payload: bool,
     },
     Catalog,
     Symbols,
@@ -935,11 +1074,6 @@ fn read_load_head(head: &[u8], may_retry: bool, is_root: bool) -> HeadStep {
             )));
         }
     }
-    if header.flags & FLIGHT1_HAS_ROUTE_PAYLOAD != 0 {
-        return HeadStep::Failed(LoadError::Protocol(
-            "unsupported Flight 1 route payload".to_owned(),
-        ));
-    }
     let head_len = FLIGHT1_RESPONSE_SIZE + usize::from(header.slug_len);
     if head_len > HEAD_CAPACITY {
         return HeadStep::Failed(LoadError::Protocol(format!(
@@ -956,7 +1090,11 @@ fn read_load_head(head: &[u8], may_retry: bool, is_root: bool) -> HeadStep {
         ));
     }
     let slug = String::from_utf8_lossy(slug).into_owned();
-    Body::reserve(head_len, header.nak_len as usize, BodyKind::Image { slug })
+    let kind = BodyKind::Image {
+        slug,
+        has_route_payload: header.flags & FLIGHT1_HAS_ROUTE_PAYLOAD != 0,
+    };
+    Body::reserve(head_len, header.nak_len as usize, kind)
 }
 
 fn read_symbols_head(head: &[u8], may_retry: bool) -> HeadStep {
@@ -983,7 +1121,15 @@ fn read_symbols_head(head: &[u8], may_retry: bool) -> HeadStep {
 // bodies or zero-capacity `ACTION` calls before rejecting an oversized `body_len_hint`. The answer of a stream open is
 // capped at one chunk whatever its outcome, since its bytes stay out of the unary budget of the View. A picture does
 // not reserve its body here, since the budget of its instance admits it after its head
-fn read_call_head(head: &[u8], call: &CallRequest, may_retry: bool, is_picture: bool) -> HeadStep {
+// @SECURITY A reply that no guest claimed yet reserves at most `max_reserved` of its announced length, so a server
+// cannot make the client commit `MAX_SQE_RECV_LEN` per View ahead of the bytes its window lets in
+fn read_call_head(
+    head: &[u8],
+    call: &CallRequest,
+    may_retry: bool,
+    is_picture: bool,
+    max_reserved: usize,
+) -> HeadStep {
     let Some(header) = head.first_chunk::<RESPONSE_SIZE>() else {
         return HeadStep::Waiting;
     };
@@ -1034,16 +1180,8 @@ fn read_call_head(head: &[u8], call: &CallRequest, may_retry: bool, is_picture: 
             bytes: Vec::new(),
         });
     }
-    let drops_error = header.outcome != OUTCOME_OK && call.flags & SQE_DROP_ERROR_BODY != 0;
-    if drops_error || (call.wire_op == WIRE_OP_ACTION && recv_len == 0) {
-        return done(build_answer(&header, Vec::new()), ERR_BODY_IGNORED);
-    }
-    if hint != u32::MAX && hint > recv_len {
-        let result = CallResult {
-            body_len_hint: hint,
-            ..CallResult::fail(TRANSPORT_ERR_OVERSIZED)
-        };
-        return done(result, ERR_OVERSIZED);
+    if let Some(reply) = find_early_reply(&header, call, recv_len) {
+        return HeadStep::Done(reply);
     }
     if is_picture {
         let len = if hint == u32::MAX { recv_len } else { hint };
@@ -1060,7 +1198,13 @@ fn read_call_head(head: &[u8], call: &CallRequest, may_retry: bool, is_picture: 
     }
     let kind = BodyKind::Call { header };
     if hint != u32::MAX {
-        return Body::reserve(RESPONSE_SIZE, hint as usize, kind);
+        return HeadStep::Body(Body {
+            head_len: RESPONSE_SIZE,
+            len: hint as usize,
+            ends_at_fin: false,
+            kind,
+            bytes: Vec::with_capacity((hint as usize).min(max_reserved)),
+        });
     }
     HeadStep::Body(Body {
         head_len: RESPONSE_SIZE,
@@ -1069,6 +1213,31 @@ fn read_call_head(head: &[u8], call: &CallRequest, may_retry: bool, is_picture: 
         kind,
         bytes: Vec::new(),
     })
+}
+
+fn find_early_reply(header: &ResponseHeader, call: &CallRequest, recv_len: u32) -> Option<Reply> {
+    let drops_error = header.outcome != OUTCOME_OK && call.flags & SQE_DROP_ERROR_BODY != 0;
+    if drops_error || (call.wire_op == WIRE_OP_ACTION && recv_len == 0) {
+        return Some(Reply::Call {
+            result: build_answer(header, Vec::new()),
+            stop_code: ERR_BODY_IGNORED,
+        });
+    }
+    let hint = header.body_len_hint;
+    (hint != u32::MAX && hint > recv_len).then(|| Reply::Call {
+        result: CallResult {
+            body_len_hint: hint,
+            ..CallResult::fail(TRANSPORT_ERR_OVERSIZED)
+        },
+        stop_code: ERR_OVERSIZED,
+    })
+}
+
+fn build_oversized_reply() -> Reply {
+    Reply::Call {
+        result: CallResult::fail(TRANSPORT_ERR_OVERSIZED),
+        stop_code: ERR_OVERSIZED,
+    }
 }
 
 fn build_call_head(call: &CallRequest, flags: u16) -> Vec<u8> {

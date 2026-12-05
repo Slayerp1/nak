@@ -10,7 +10,7 @@
 #define RVTEST_CODE_BEGIN \
   .pushsection .nak_manifest, "", @progbits; \
   .zero 16; \
-  .word 0, 0, 16384, 65536, 0; \
+  .word 0, 0, 16384, 65536, 0, 0; \
   .zero 640; \
   .popsection; \
   .pushsection .bss; \

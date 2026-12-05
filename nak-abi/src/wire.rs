@@ -848,6 +848,7 @@ fn split_catalog_entry(bytes: &[u8]) -> Result<SplitEntry<'_>, CatalogError> {
         title,
         description,
         key_chain,
+        ..
     } = parse_trailing_tlv(trailing_tlv).map_err(CatalogError::Tlv)?;
     let slug = core::str::from_utf8(slug).map_err(|_| CatalogError::InvalidSlug)?;
     Ok(SplitEntry {

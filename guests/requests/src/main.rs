@@ -23,12 +23,12 @@ struct App {
     msgs      : u32,
 }
 
-fn render(_frame: &Frame, ui: &mut Ui, app: &mut App) {
+fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     app.frames += 1;
-    let page = if app.frames == 1 {
-        "/items/1"
-    } else {
-        "/items/2"
+    let page = match frame.route() {
+        "/" if app.frames == 1 => "/items/1",
+        "/" => "/items/2",
+        route => route,
     };
     app.items.fetch(ui, page);
     app.big.fetch(ui, "/big");
@@ -81,5 +81,6 @@ nak_main!(
         fed_len: 0,
         msgs: 0,
     },
-    title = "Requests"
+    title = "Requests",
+    prefetch_route = true
 );

@@ -84,7 +84,7 @@ fn an_image_reply_fails_on_a_status_a_slug_or_a_length_off_its_header() {
     ));
     assert!(matches!(
         thirds[2],
-        JobProgress::Done(Reply::Image { ref body, ref slug }) if *body == image && slug == "hello"
+        JobProgress::Done(Reply::Image { ref body, ref slug, .. }) if *body == image && slug == "hello"
     ));
     let mut partial_image = start_job();
     assert!(matches!(
@@ -108,18 +108,10 @@ fn an_image_reply_fails_on_a_status_a_slug_or_a_length_off_its_header() {
         partial_sym.end(),
         JobProgress::Done(Reply::Symbols(None))
     ));
-    let rows: [(&str, Vec<u8>); 4] = [
+    let rows: [(&str, Vec<u8>); 3] = [
         (
             "an image the request did not cache",
             build_head(FLIGHT1_NAK_UP_TO_DATE, 0, b"", 0),
-        ),
-        (
-            "a route payload",
-            [
-                build_head(FLIGHT1_NAK_FOLLOWS, FLIGHT1_HAS_ROUTE_PAYLOAD, b"", len),
-                image.clone(),
-            ]
-            .concat(),
         ),
         (
             "a slug off the slug rules, before the body",
@@ -136,6 +128,122 @@ fn an_image_reply_fails_on_a_status_a_slug_or_a_length_off_its_header() {
             "{name}"
         );
     }
+}
+
+// Catches a load that refuses the bytes past an image with the reply of its route, a split that gives the image a byte
+// of the reply or the reply a byte of the image at any cut of the reads, and a query of the route on another path
+#[test]
+fn an_image_with_the_reply_of_its_route_hands_the_bytes_past_it_to_the_query_of_that_route() {
+    let image = vec![7; 200];
+    let head = ResponseHeader {
+        outcome: OUTCOME_OK,
+        body_len_hint: 4,
+        ..ResponseHeader::default()
+    };
+    let reply = [&head.to_le_bytes()[..], b"page"].concat();
+    let flags = FLIGHT1_HAS_ROUTE_PAYLOAD;
+    let full = [
+        build_head(FLIGHT1_NAK_FOLLOWS, flags, b"hello", image.len() as u32),
+        image.clone(),
+        reply.clone(),
+    ]
+    .concat();
+    for step in [1, 7, 230, full.len()] {
+        let mut job = start_job_at("/hello/items/7?x=1#top");
+        let mut answer = None;
+        for chunk in full.chunks(step) {
+            let progress = match job.take(chunk, Instant::now()) {
+                JobProgress::Done(Reply::Image { body, slug, route }) => {
+                    assert_eq!(body, image, "{step}");
+                    job.start_route_query(slug, None, Instant::now());
+                    job.take(&route.expect("the image carries its route"), Instant::now())
+                }
+                progress => progress,
+            };
+            if let JobProgress::Done(Reply::Call { result, .. }) = progress {
+                answer = Some(result.body);
+            }
+        }
+        assert_eq!(answer.as_deref(), Some(&b"page"[..]), "{step}");
+        let JobKind::Query(call) = &job.kind else {
+            panic!("{step} the load goes on as a query");
+        };
+        assert_eq!(
+            (&call.slug[..], &call.path[..], call.recv_len),
+            ("hello", &b"/items/7?x=1"[..], MAX_SQE_RECV_LEN),
+            "{step}"
+        );
+    }
+}
+
+// Catches a reply of a route that reads past one chunk before its claim or opens a QUIC stream past it, an unclaimed
+// reply that reserves its announced length, a claim that keeps that window, and a claim that reads a body its head
+// announced past the `recv_len` of the guest
+#[test]
+fn the_query_of_a_route_reads_one_chunk_until_its_claim_and_then_the_window_of_the_guest() {
+    let start = || {
+        let mut job = start_job_at("/items");
+        let image = [
+            build_head(
+                FLIGHT1_NAK_FOLLOWS,
+                FLIGHT1_HAS_ROUTE_PAYLOAD,
+                b"items",
+                200,
+            ),
+            vec![7; 200],
+        ]
+        .concat();
+        let JobProgress::Done(Reply::Image { slug, .. }) = job.take(&image, Instant::now()) else {
+            panic!("the image ends at its last byte");
+        };
+        job.start_route_query(slug, None, Instant::now());
+        job
+    };
+    let unclaimed = RESPONSE_SIZE + MAX_STREAM_CHUNK_LEN as usize + 1;
+    let mut job = start();
+    assert_eq!(job.read_window(0, Instant::now()) as usize, unclaimed);
+    assert_eq!(job.calculate_quic_window(), MAX_STREAM_CHUNK_LEN);
+    let head = ResponseHeader {
+        outcome: OUTCOME_OK,
+        body_len_hint: 3 << 20,
+        ..ResponseHeader::default()
+    }
+    .to_le_bytes();
+    assert!(matches!(
+        job.take(&head, Instant::now()),
+        JobProgress::Waiting
+    ));
+    assert_eq!(
+        job.read_window(0, Instant::now()) as usize,
+        unclaimed - RESPONSE_SIZE
+    );
+    let reserved = |job: &Job| job.body.as_ref().map_or(0, |body| body.bytes.capacity());
+    assert!(reserved(&job) <= MAX_STREAM_CHUNK_LEN as usize);
+    let claim = |recv_len: u32| RouteClaim {
+        instance: 9,
+        flags: 0,
+        recv_len,
+        timeout: Duration::from_secs(1),
+        deadline: Instant::now() + Duration::from_secs(1),
+    };
+    let mut claimed = start();
+    assert!(matches!(
+        claimed.take(&head, Instant::now()),
+        JobProgress::Waiting
+    ));
+    assert!(matches!(
+        claimed.claim_route(claim(4 << 20)),
+        JobProgress::Waiting
+    ));
+    assert!(!claimed.is_prefetch);
+    assert!(reserved(&claimed) >= 3 << 20);
+    assert_eq!(claimed.instance(), Some(9));
+    assert_eq!(claimed.read_window(0, Instant::now()), (4 << 20) + 1);
+    assert!(matches!(
+        job.claim_route(claim(2 << 20)),
+        JobProgress::Done(Reply::Call { ref result, stop_code: ERR_OVERSIZED })
+            if result.body_len_hint == 3 << 20
+    ));
 }
 
 #[test]
@@ -352,7 +460,8 @@ fn a_load_doubles_its_window_on_a_round_trip_of_10_ms_at_least_and_stops_at_the_
         call.take(&header.to_le_bytes(), start),
         JobProgress::Waiting
     ));
-    assert_eq!(call.read_window(RESPONSE_SIZE, start), 0);
+    let open_window = call.calculate_quic_window() - RESPONSE_SIZE as u32;
+    assert_eq!(call.read_window(RESPONSE_SIZE, start), open_window);
 }
 
 // Catches a TCP job that measures its window only on the RTT of its connect, which a proxy that answers the connect

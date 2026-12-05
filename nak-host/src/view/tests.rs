@@ -183,6 +183,8 @@ pub(crate) fn build_fetched_image(
         body,
         publisher,
         sent_early: false,
+        has_route_payload: false,
+        was_tcp: false,
         load: RemoteLoad {
             slug: slug.to_owned(),
             tx_bytes: 0,
@@ -228,7 +230,7 @@ pub(crate) fn open_catalog_view(address: &str, apps: Vec<CatalogApp>, pins: &mut
         apps,
         publisher: PublisherChain::from_chain(publisher, None),
     };
-    assert!(view.finish_load(Ok(Fetched::Catalog(catalog)), pins));
+    assert!(view.finish_load(Ok(Fetched::Catalog(catalog)), pins, false));
     view.build_page(
         &SettingsState::default(),
         &mut DeterministicAtlas::default(),
@@ -991,6 +993,7 @@ fn a_remote_image_of_another_publisher_than_the_delegation_fails_its_view() {
     view.finish_load(
         Ok(build_fetched_app(OTHER_KEY, "")),
         &mut build_memory_pins(),
+        false,
     );
     assert_eq!(
         view.state,
@@ -1007,6 +1010,7 @@ fn a_remote_guest_without_a_manifest_title_takes_its_slug_and_the_root_app_its_h
         view.finish_load(
             Ok(build_fetched_app(publisher, slug)),
             &mut build_memory_pins(),
+            false,
         );
         assert!(view.get_guest().is_some(), "{slug:?} {:?}", view.state);
         assert_eq!(view.get_title(), title, "{slug:?}");
@@ -1020,7 +1024,7 @@ fn a_response_whose_slug_does_not_head_the_path_fails_before_its_pin() {
     let mut pins = build_memory_pins();
     let remote = RemoteAddress::parse("nak://example.org/doom").unwrap();
     let mut view = View::open_remote(remote.clone(), &build_idle_client(), &mut pins);
-    view.finish_load(Ok(build_fetched_app(publisher, "chat")), &mut pins);
+    view.finish_load(Ok(build_fetched_app(publisher, "chat")), &mut pins, false);
     assert!(
         matches!(
             view.state,
@@ -1615,7 +1619,7 @@ fn a_navigation_of_the_guest_during_a_load_that_steps_replaces_its_entry() {
     assert_eq!(previous, Some(first.clone()));
 
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
-    assert!(!view.finish_load(Ok(build_fetched_app(publisher, "doom")), &mut pins));
+    assert!(!view.finish_load(Ok(build_fetched_app(publisher, "doom")), &mut pins, false));
     assert_eq!(view.get_guest().unwrap().route, ROUTED_GUEST_ROUTE);
     assert!(view.history().peek(-1).is_none());
     let next = view.history().peek(1).map(|entry| entry.address.clone());
@@ -2403,7 +2407,7 @@ fn a_leave_through_a_failure_page_brings_the_app_back_at_its_offsets() {
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
     let app = RemoteAddress::parse("nak://example.org/app").unwrap();
     let mut view = View::open_remote(app.clone(), &net, &mut pins);
-    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins);
+    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
     view.render(FrameContext::default(), &mut FrameTimings::default());
     write_anchored_page(&mut view, 0, &[40; 20], Style::new().scroll_y());
     solve_list_view(&mut view, ClipRect::from_viewport(0, 0, 800, 600));
@@ -2418,7 +2422,7 @@ fn a_leave_through_a_failure_page_brings_the_app_back_at_its_offsets() {
         typed_host: None,
     };
     assert!(view.start_load(request, &net, &mut pins));
-    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins);
+    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
     view.render(FrameContext::default(), &mut FrameTimings::default());
     let saved_page = ScrollOffset {
         id: ANCHORED_PAGE,
@@ -2497,7 +2501,7 @@ fn a_forward_onto_an_entry_left_from_a_failure_page_lands_at_its_fragment() {
         typed_host: None,
     };
     assert!(view.start_load(back, &net, &mut pins));
-    view.finish_load(Ok(build_fetched_app(publisher, "doom")), &mut pins);
+    view.finish_load(Ok(build_fetched_app(publisher, "doom")), &mut pins, false);
     let forward = LoadRequest {
         remote: gallery,
         write: HistoryWrite::Step(1),
@@ -2505,7 +2509,7 @@ fn a_forward_onto_an_entry_left_from_a_failure_page_lands_at_its_fragment() {
         typed_host: None,
     };
     view.start_load(forward, &net, &mut pins);
-    assert!(view.finish_load(Ok(build_fetched_app(publisher, "doom")), &mut pins));
+    assert!(view.finish_load(Ok(build_fetched_app(publisher, "doom")), &mut pins, false));
     view.render(FrameContext::default(), &mut FrameTimings::default());
     assert_eq!(
         view.input.scrolls.target(),
@@ -2550,7 +2554,7 @@ fn a_first_load_of_a_public_host_reads_its_key_and_the_next_load_reads_pinned() 
     let mut pins = build_memory_pins();
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
     let mut first = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
-    first.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins);
+    first.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
     let guest = first.get_guest().expect("the first load opens");
     assert_eq!(guest.key.status, KeyStatus::FirstVisit);
     assert!(guest.key.pick_tone() == Tone::Neutral);
@@ -2560,7 +2564,7 @@ fn a_first_load_of_a_public_host_reads_its_key_and_the_next_load_reads_pinned() 
     );
     assert_eq!(guest.key.format_status().as_deref(), Some(badge.as_str()));
     let mut second = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
-    second.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins);
+    second.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
     let guest = second.get_guest().expect("the second load opens");
     assert_eq!(guest.key.format_status().as_deref(), Some("Pinned"));
     assert!(guest.key.pick_tone() == Tone::Success);
@@ -2589,7 +2593,7 @@ fn a_symbol_fetch_of_a_pinned_host_carries_the_saved_key_and_leaves_the_store_as
     let (net, sent) = build_recording_client();
     let mut view = View::open_remote(parse_public_remote(), &net, &mut pins);
     sent.take_pin(false);
-    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins);
+    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
     pins.wait_for_writes();
     let before = fs::read(dir.path.join(PINS_FILE_NAME)).unwrap();
     view.request_symbol_table(&net, &mut pins);
@@ -2638,7 +2642,7 @@ fn a_load_proven_by_a_link_key_pins_its_host_and_the_next_load_without_it_reads_
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
     let link = parse_public_remote_with_key(&publisher);
     let mut linked = View::open_remote(link, &build_idle_client(), &mut pins);
-    linked.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins);
+    linked.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
     let guest = linked.get_guest().expect("the link loads");
     assert_eq!(guest.key.format_status().as_deref(), Some("Verified"));
     pins.wait_for_writes();
@@ -2649,7 +2653,7 @@ fn a_load_proven_by_a_link_key_pins_its_host_and_the_next_load_without_it_reads_
         Some(publisher)
     );
     let mut plain = View::open_remote(parse_public_remote(), &build_idle_client(), &mut store);
-    plain.finish_load(Ok(build_fetched_app(publisher, "app")), &mut store);
+    plain.finish_load(Ok(build_fetched_app(publisher, "app")), &mut store, false);
     let guest = plain.get_guest().expect("the plain address loads");
     assert_eq!(guest.key.status, KeyStatus::Pinned);
 }
@@ -2663,7 +2667,7 @@ fn the_mismatch_page_of_a_server_dates_the_saved_key_and_offers_to_trust_the_new
         pins.replace_clock(clock);
         record(&mut pins, &parse_public_remote(), KEY_A, 1);
         let mut view = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
-        view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins);
+        view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
         let Some((_, LoadError::PinMismatch { source, .. })) = view.find_pin_failure() else {
             panic!("the server key fails on the saved key: {:?}", view.state);
         };
@@ -2735,10 +2739,18 @@ fn a_mismatch_page_in_a_narrow_pane_breaks_its_texts_and_its_key_into_lines() {
 fn a_version_under_the_floor_fails_with_a_page_of_both_numbers() {
     let mut pins = build_memory_pins();
     let mut newer = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
-    newer.finish_load(Ok(Fetched::App(build_versioned_body(50_005))), &mut pins);
+    newer.finish_load(
+        Ok(Fetched::App(build_versioned_body(50_005))),
+        &mut pins,
+        false,
+    );
     assert!(newer.get_guest().is_some());
     let mut older = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
-    older.finish_load(Ok(Fetched::App(build_versioned_body(30_003))), &mut pins);
+    older.finish_load(
+        Ok(Fetched::App(build_versioned_body(30_003))),
+        &mut pins,
+        false,
+    );
     let rollback = LoadError::Rollback {
         floor: 50_005,
         version: 30_003,
@@ -2811,7 +2823,7 @@ fn a_link_whose_host_got_another_pin_during_its_load_fails_as_a_link() {
     let mut view = View::open_remote(link, &build_idle_client(), &mut pins);
     assert!(view.is_loading());
     record(&mut pins, &parse_public_remote(), KEY_A, 1);
-    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins);
+    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
     let Some((_, LoadError::PinMismatch { source, .. })) = view.find_pin_failure() else {
         panic!(
             "the link fails on the pin of the other window: {:?}",
@@ -2899,6 +2911,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     failed.finish_load(
         Err(LoadError::Connect(String::new())),
         &mut build_memory_pins(),
+        false,
     );
     solve_idle_frames(&mut failed, &mut fonts, wide, NO_POINTER);
 }
@@ -4910,7 +4923,7 @@ fn finish_remote_load(view: &mut View, loads: &Receiver<LoadResult>) {
     let LoadPayload::Load(outcome) = payload else {
         panic!("the network thread reports an image");
     };
-    view.finish_load(outcome, &mut build_memory_pins());
+    view.finish_load(outcome, &mut build_memory_pins(), false);
 }
 
 fn render_page(view: &mut View, wall_clock_ms: u64) {
@@ -4931,7 +4944,7 @@ fn open_mismatch_page(source: KeySource) -> View {
         KeySource::Server => {
             let mut view =
                 View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
-            view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins);
+            view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
             view
         }
         KeySource::Link => {
@@ -4987,7 +5000,7 @@ fn an_answer_that_keeps_the_instance_passes_the_checks_of_a_new_one() {
         typed_host: None,
     };
     view.start_load(request("nak://example.org/doom/other"), &net, &mut pins);
-    assert!(!view.finish_load(Ok(build_fetched_app([7; 32], "doom")), &mut pins));
+    assert!(!view.finish_load(Ok(build_fetched_app([7; 32], "doom")), &mut pins, false));
     let error = view.load_banner().map(|banner| &banner.error);
     assert!(matches!(error, Some(LoadError::PublisherMismatch)));
     assert_eq!(view.serial(), serial);
@@ -4997,7 +5010,7 @@ fn an_answer_that_keeps_the_instance_passes_the_checks_of_a_new_one() {
     view.start_load(request(&keyed), &net, &mut pins);
     view.input.has_push_activation = true;
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
-    assert!(!view.finish_load(Ok(build_fetched_app(publisher, "doom")), &mut pins));
+    assert!(!view.finish_load(Ok(build_fetched_app(publisher, "doom")), &mut pins, false));
     assert_eq!(view.serial(), serial);
     assert!(!view.input.has_push_activation);
     assert!(matches!(
@@ -5021,14 +5034,14 @@ fn a_catalog_replaces_a_guest_and_a_refused_one_keeps_a_banner_over_a_page() {
         typed_host: None,
     };
     let mut view = View::open_remote(parse_public_remote(), &net, &mut pins);
-    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins);
+    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
     assert!(view.find_running_guest().is_some());
     assert!(!view.start_load(request(&root), &net, &mut pins));
     let catalog = FetchedCatalog {
         apps: build_catalog_apps(3),
         publisher: PublisherChain::from_chain(publisher, None),
     };
-    assert!(view.finish_load(Ok(Fetched::Catalog(catalog)), &mut pins));
+    assert!(view.finish_load(Ok(Fetched::Catalog(catalog)), &mut pins, false));
     assert!(view.get_guest().is_none());
     assert_eq!(
         view.get_catalog().map(|catalog| catalog.matches().len()),
@@ -5039,7 +5052,7 @@ fn a_catalog_replaces_a_guest_and_a_refused_one_keeps_a_banner_over_a_page() {
     let refused = LoadError::Protocol("app catalog lists an app without a slug".to_owned());
     let mut page = View::from_page(HostPage::Home);
     assert!(!page.start_load(request(&root), &net, &mut pins));
-    assert!(!page.finish_load(Err(refused.clone()), &mut pins));
+    assert!(!page.finish_load(Err(refused.clone()), &mut pins, false));
     assert!(page.is_home_page());
     assert_eq!(
         page.load_banner().map(|banner| &banner.error),
@@ -5047,7 +5060,7 @@ fn a_catalog_replaces_a_guest_and_a_refused_one_keeps_a_banner_over_a_page() {
     );
 
     let mut empty = View::open_remote(root, &net, &mut pins);
-    assert!(empty.finish_load(Err(refused.clone()), &mut pins));
+    assert!(empty.finish_load(Err(refused.clone()), &mut pins, false));
     assert_eq!(empty.state, ViewState::Failed(ViewError::Load(refused)));
 }
 
@@ -5611,7 +5624,7 @@ fn open_routed_guest() -> View {
     let mut pins = build_memory_pins();
     let mut view = View::open_remote(remote, &build_idle_client(), &mut pins);
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
-    view.finish_load(Ok(build_fetched_app(publisher, "doom")), &mut pins);
+    view.finish_load(Ok(build_fetched_app(publisher, "doom")), &mut pins, false);
     view
 }
 
@@ -5651,3 +5664,5 @@ fn move_routed_guest(view: &mut View, route: &str, write: HistoryWrite) {
     let remote = RemoteAddress::parse(&format!("nak://example.org/doom{route}")).unwrap();
     view.change_route(GuestAddress::Remote(remote), write);
 }
+
+mod route_prefetch;

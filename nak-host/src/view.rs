@@ -67,7 +67,7 @@ use path_images::{HeaderJob, PathImages, is_path_id};
 mod guest_net;
 pub mod history;
 
-pub(crate) use guest_net::{CallOrigin, GuestNet};
+pub(crate) use guest_net::{CallOrigin, GuestNet, RoutePayload};
 pub use guest_net::{PICTURE_ROW_OP, RequestLog, RequestRow};
 pub(crate) mod image_decodes;
 pub(crate) mod path_images;
@@ -242,52 +242,56 @@ pub struct LoadBanner {
 
 #[rustfmt::skip]
 pub struct View {
-    pub input           : InputState,
-    pub bar_reveal      : BarReveal,
-    source              : ViewSource,
-    solver              : LayoutSolver,
-    state               : ViewState,
-    has_unsolved_frame  : bool,
-    slow_jobs           : u8,
-    avg_job_us          : f64,
-    solved_hot_index    : Option<u32>,
-    solve_cache         : SolveCache,
-    input_bytes         : Vec<u8>,
-    sqes                : SqeList,
-    focus_ring_index    : Option<usize>,
-    watches             : Vec<WatchEntry>,
-    sent_watches        : Vec<WatchEntry>,
-    has_unsent_watch    : bool,
-    sent_viewport       : [u16; 2],
-    sent_scale          : u16,
-    wake_at_us          : u64,
-    has_due_wake        : bool,
-    redraw_at_us        : u64,
-    output_flags        : u32,
-    is_hidden           : bool,
+    pub input      : InputState,
+    pub bar_reveal : BarReveal,
+    source               : ViewSource,
+    solver               : LayoutSolver,
+    state                : ViewState,
+    has_unsolved_frame   : bool,
+    slow_jobs            : u8,
+    avg_job_us           : f64,
+    solved_hot_index     : Option<u32>,
+    solve_cache          : SolveCache,
+    input_bytes          : Vec<u8>,
+    sqes                 : SqeList,
+    focus_ring_index     : Option<usize>,
+    watches              : Vec<WatchEntry>,
+    sent_watches         : Vec<WatchEntry>,
+    has_unsent_watch     : bool,
+    sent_viewport        : [u16; 2],
+    sent_scale           : u16,
+    wake_at_us           : u64,
+    has_due_wake         : bool,
+    redraw_at_us         : u64,
+    output_flags         : u32,
+    is_hidden            : bool,
     /// Whether the last frame the guest received carried `FRAME_INPUT_HIDDEN`.
-    guest_sees_hidden   : bool,
-    last_hidden_run_us  : u64,
+    guest_sees_hidden    : bool,
+    last_hidden_run_us   : u64,
     /// The zoom the user gave this pane in percent, or `None` while it follows the default zoom of the settings.
-    zoom_pct            : Option<u16>,
+    zoom_pct             : Option<u16>,
     /// Whether a press, a key or another input of the user came since the last job, so the job that answers it draws at
     /// once when it comes back past the deadline.
-    has_immediate_input : bool,
-    serial              : u64,
-    frame_serial        : u64,
-    image_decodes       : ImageDecodes,
-    history             : History,
-    pending_load        : Option<PendingLoad>,
-    load_banner         : Option<LoadBanner>,
-    route_changes       : u32,
-    told_route_changes  : u32,
-    console             : ConsoleLog,
-    pending_scroll      : Option<PendingScroll>,
-    held_scroll         : Option<ScrollTarget>,
-    held_focus          : Option<HeldFocus>,
+    has_immediate_input  : bool,
+    serial               : u64,
+    frame_serial         : u64,
+    image_decodes        : ImageDecodes,
+    history              : History,
+    pending_load         : Option<PendingLoad>,
+    load_banner          : Option<LoadBanner>,
+    route_changes        : u32,
+    told_route_changes   : u32,
+    console              : ConsoleLog,
+    pending_scroll       : Option<PendingScroll>,
+    held_scroll          : Option<ScrollTarget>,
+    held_focus           : Option<HeldFocus>,
     /// The frames on screen that may start a hold, two from a frame with an input of the person and one after a navigation
     /// of the guest.
-    hold_trigger_frames : u8,
+    hold_trigger_frames  : u8,
+    /// True for app2 behind app1 in the pending load of a View, until its commit.
+    is_staged            : bool,
+    /// Whether the last adopted frame told of the route of the guest dropped the reply of that route without a claim.
+    has_left_route_reply : bool,
 }
 
 impl View {
@@ -671,6 +675,9 @@ impl View {
 
     /// Gives the calls of a guest of the publisher of `position` the position the store moved to or took.
     pub fn move_call_position(&mut self, position: PublisherIdentity) {
+        if let Some(staged) = self.get_staged_mut() {
+            staged.move_call_position(position);
+        }
         if let ViewSource::Guest(guest) = &mut self.source
             && let Some(net) = &mut guest.net
         {
@@ -809,6 +816,7 @@ impl View {
     pub fn holds_load_ticket(&self, ticket: u64) -> bool {
         matches!(self.state, ViewState::Loading { ticket: loading, .. } if loading == ticket)
             || (self.pending_load.as_ref()).is_some_and(|pending| pending.link.ticket == ticket)
+            || (self.get_staged()).is_some_and(|staged| staged.holds_load_ticket(ticket))
             || matches!(
                 &self.source,
                 ViewSource::Guest(guest) if guest.fault_symbol == FaultSymbol::LookingUp { ticket }
@@ -1102,6 +1110,9 @@ impl View {
     pub fn push_environment(&mut self, environment: &HostEnvironment) {
         if self.get_guest().is_some() {
             self.input.queue.push_environment(environment);
+        }
+        if let Some(staged) = self.get_staged_mut() {
+            staged.push_environment(environment);
         }
     }
 
@@ -1420,8 +1431,10 @@ impl View {
             FrameHold::Holding { .. } => true,
             FrameHold::Expired => false,
         };
+        // A staged View swaps in at its commit, so its frames do not hold
         job.may_hold = !is_opening
             && !self.is_hidden
+            && !self.is_staged
             && !leaves_valid_range
             && job.context.input_flags & shows_now == 0
             && may_hold_now;
@@ -1710,6 +1723,7 @@ impl View {
         } else {
             self.held_scroll = None;
         }
+        self.has_left_route_reply = self.end_route_frame(is_route_stale);
         if !self.finish_adopted_job(sqes) || is_held {
             return 0;
         }
@@ -1754,6 +1768,7 @@ impl View {
         if applies_sqes {
             self.apply_job_sqes(&mut sqes, has_push_activation, is_route_stale, true);
         }
+        self.end_route_frame(is_route_stale);
         self.finish_adopted_job(sqes);
         has_new_title
     }
@@ -2219,7 +2234,7 @@ impl View {
         }
         match send_load(&request.remote, net, pins) {
             Ok(link) => {
-                self.pending_load = Some(PendingLoad { link, request });
+                self.pending_load = Some(PendingLoad::new(link, request));
                 false
             }
             Err(error) => {
@@ -2231,7 +2246,9 @@ impl View {
     }
 
     pub fn cancel_pending_load(&mut self, net: &NetClient) {
-        if let Some(pending) = self.pending_load.take() {
+        if let Some(pending) = self.pending_load.take()
+            && pending.staged.is_none()
+        {
             net.cancel(pending.link.ticket);
         }
     }
@@ -2253,9 +2270,10 @@ impl View {
         &mut self,
         outcome: Result<Fetched, LoadError>,
         pins: &mut PinStore,
+        stages: bool,
     ) -> bool {
         if let Some(pending) = self.pending_load.take() {
-            return self.finish_pending_load(pending, outcome, pins);
+            return self.finish_pending_load(pending, outcome, pins, stages);
         }
         let ViewSource::Address {
             address: GuestAddress::Remote(remote),
@@ -2273,12 +2291,31 @@ impl View {
             } => previous_pubkey,
             _ => None,
         };
+        let route_payload = take_route_payload(&outcome, link.as_ref());
+        let stages = stages && !self.is_hidden && route_payload.is_some();
+        let request = LoadRequest {
+            remote: remote.clone(),
+            write: HistoryWrite::Replace,
+            keeps_same_app: false,
+            typed_host: None,
+        };
         let created = outcome.and_then(|fetched| {
-            Self::create_fetched(remote, fetched, pins, previous_pubkey, link.as_ref())
+            Self::create_fetched(
+                remote,
+                fetched,
+                pins,
+                previous_pubkey,
+                link.as_ref(),
+                route_payload,
+            )
         });
-        match created {
-            Ok(view) => self.replace(view, HistoryWrite::Replace),
-            Err(error) => {
+        match (created, link) {
+            (Ok(view), Some(link)) if stages => {
+                self.stage(link, request, view);
+                return false;
+            }
+            (Ok(view), _) => self.replace(view, HistoryWrite::Replace),
+            (Err(error), _) => {
                 self.input = InputState::default();
                 self.solver.clear();
                 self.solve_cache.forget();
@@ -2286,6 +2323,120 @@ impl View {
             }
         }
         true
+    }
+
+    /// Whether app2 behind this View waits for a frame, its opening frame or one that takes its completions.
+    pub fn needs_staged_frame(&self) -> bool {
+        self.get_staged().is_some_and(|staged| {
+            !staged.is_in_flight()
+                && (staged.needs_opening_frame() || staged.has_unsent_completions())
+        })
+    }
+
+    /// Hands out a frame of app2 at the scale of this View, which sets the time of its commit at its first frame.
+    pub fn dispatch_staged_render(
+        &mut self,
+        context: FrameContext,
+        environment: &HostEnvironment,
+        settings: &SettingsState,
+        metrics: &mut impl FontMetrics,
+    ) -> Option<RenderJob> {
+        let pending = self.pending_load.as_mut()?;
+        let staged = pending.staged.as_mut()?;
+        let rtt_us = staged.get_guest().map_or(0, |guest| guest.rtt_us);
+        (pending.commit_at_us).get_or_insert_with(|| {
+            context
+                .timestamp_us
+                .saturating_add(calculate_hold_us(rtt_us))
+        });
+        let is_opening = staged.needs_opening_frame();
+        staged.set_scale(context.scale_permille);
+        if is_opening {
+            staged.start_guest_input(environment);
+        }
+        let timings = &mut FrameTimings::default();
+        staged.dispatch_render(context, is_opening, settings, metrics, timings)
+    }
+
+    pub fn get_staged(&self) -> Option<&Self> {
+        self.pending_load.as_ref()?.staged.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn staged_viewport(&self) -> Option<[u16; 2]> {
+        self.get_staged().map(|staged| staged.sent_viewport)
+    }
+
+    pub fn holds_staged_job(&self, ticket: u64) -> bool {
+        self.get_staged()
+            .is_some_and(|staged| staged.holds_job(ticket))
+    }
+
+    /// Takes back a frame of app2, and returns whether app2 commits, at a frame that does not ask to hold, a frame told of
+    /// its route that left the reply of that route, a fault or a stopped guest, and at an opening frame that came back
+    /// after the time of the commit.
+    pub fn adopt_staged_render(
+        &mut self,
+        job: RenderJob,
+        deadlines: Option<RenderDeadlines>,
+        now_us: u64,
+    ) -> bool {
+        let Some(PendingLoad {
+            staged: Some(staged),
+            staged_focus,
+            ..
+        }) = &mut self.pending_load
+        else {
+            return false;
+        };
+        let focus = staged.adopt_render(job, deadlines, &mut FrameTimings::default());
+        if focus != 0 {
+            *staged_focus = focus;
+        }
+        let is_past_deadline = (self.find_commit_at_us()).is_some_and(|at_us| at_us <= now_us);
+        let Some(pending) = &mut self.pending_load else {
+            return false;
+        };
+        let Some(staged) = pending.staged.as_deref() else {
+            return false;
+        };
+        let commits = !staged.is_running()
+            || staged.output_flags & FRAME_OUTPUT_HOLD == 0
+            || staged.has_left_route_reply
+            || is_past_deadline;
+        pending.is_commit_due = commits;
+        commits
+    }
+
+    pub fn is_staged_commit_due(&self) -> bool {
+        (self.pending_load.as_ref()).is_some_and(|pending| pending.is_commit_due)
+    }
+
+    pub fn find_commit_at_us(&self) -> Option<u64> {
+        let pending = self.pending_load.as_ref()?;
+        let staged = pending.staged.as_ref()?;
+        let has_frame = !staged.needs_opening_frame() && !staged.is_opening();
+        pending.commit_at_us.filter(|_| has_frame)
+    }
+
+    /// Puts app2 in the place of this View with the history write of its load and its Console lines after those of this
+    /// View. Returns the focus request of its frames, 0 after a fault, and `None` without app2.
+    pub fn commit_staged(&mut self) -> Option<u64> {
+        let pending = (self.pending_load).take_if(|pending| pending.staged.is_some())?;
+        let PendingLoad {
+            request,
+            staged,
+            staged_focus,
+            ..
+        } = pending;
+        let mut staged = staged.expect("checked above");
+        staged.is_staged = false;
+        let console = mem::take(&mut staged.console);
+        let focus = if staged.is_running() { staged_focus } else { 0 };
+        self.replace(*staged, request.write);
+        self.arm_pending_scroll();
+        self.console.append(console);
+        Some(focus)
     }
 
     /// Moves the guest on screen to `address` without a load, a route of its app or of its local file, and writes the
@@ -2382,6 +2533,11 @@ impl View {
     /// Queues the completed call for `ticket` on this View's guest and returns `true` if the ticket belonged to it. The
     /// fetch of a picture by path binds the frame of the solver again, so the next frame solves without a render.
     pub fn finish_call(&mut self, ticket: u64, result: CallResult) -> bool {
+        if let Some(staged) = self.get_staged_mut()
+            && staged.holds_load_ticket(ticket)
+        {
+            return staged.finish_call(ticket, result);
+        }
         let ViewSource::Guest(guest) = &mut self.source else {
             return false;
         };
@@ -2509,6 +2665,9 @@ impl View {
 
     /// Completes expired FIFO calls on this View's guest with `Timeout` and returns `true` when at least one expired.
     pub fn expire_waiting_calls(&mut self, now: Instant) -> bool {
+        if let Some(staged) = self.get_staged_mut() {
+            staged.expire_waiting_calls(now);
+        }
         match &mut self.source {
             ViewSource::Guest(Guest {
                 net: Some(net),
@@ -2519,12 +2678,14 @@ impl View {
         }
     }
 
-    /// Earliest submission deadline among calls waiting in this View's byte-budget FIFO.
+    /// Earliest submission deadline among calls waiting in this View's byte-budget FIFO and in the one of app2 behind it.
     pub fn find_waiting_call_deadline(&self) -> Option<Instant> {
-        match &self.source {
+        let staged = self.get_staged().and_then(View::find_waiting_call_deadline);
+        let own = match &self.source {
             ViewSource::Guest(Guest { net: Some(net), .. }) => net.find_waiting_deadline(),
             _ => None,
-        }
+        };
+        own.into_iter().chain(staged).min()
     }
 
     pub fn finish_symbol_table(&mut self, table: Option<Vec<u8>>) {
@@ -2646,6 +2807,8 @@ impl View {
             held_scroll: None,
             held_focus: None,
             hold_trigger_frames: 0,
+            is_staged: false,
+            has_left_route_reply: false,
             source,
         }
     }
@@ -2709,6 +2872,7 @@ impl View {
         fetched: FetchedBody,
         pins: &mut PinStore,
         link: Option<&LoadLink>,
+        route_payload: Option<RoutePayload>,
     ) -> Result<Self, LoadError> {
         let route = remote
             .format_guest_route(&fetched.load.slug)
@@ -2718,6 +2882,7 @@ impl View {
                 )
             })?;
         let created = create_instance(&fetched.body, Some(&fetched.publisher))?;
+        let prefetches_route = created.prefetches_route;
         let key_status = pins.record_load(&remote, &fetched.body)?;
         let FetchedBody {
             body,
@@ -2750,7 +2915,13 @@ impl View {
                 pin: PinExpectation::new(Some(host), position),
                 slug: guest.slug().to_owned(),
             });
-            guest.net = Some(GuestNet::new(origin));
+            let mut net = GuestNet::new(origin);
+            match route_payload {
+                Some(payload) => net.keep_route_payload(payload, &guest.route),
+                None if !prefetches_route && net.has_origin() => net.hint_route(&guest.route),
+                None => {}
+            }
+            guest.net = Some(net);
         }
         Ok(view)
     }
@@ -2761,9 +2932,10 @@ impl View {
         pins: &mut PinStore,
         previous_pubkey: Option<[u8; 32]>,
         link: Option<&LoadLink>,
+        route_payload: Option<RoutePayload>,
     ) -> Result<Self, LoadError> {
         let mut view = match fetched {
-            Fetched::App(body) => Self::create_loaded(remote, body, pins, link)?,
+            Fetched::App(body) => Self::create_loaded(remote, body, pins, link, route_payload)?,
             Fetched::Catalog(catalog) => Self::create_catalog(remote, catalog, pins)?,
         };
         view.set_fragment_scroll();
@@ -2794,9 +2966,11 @@ impl View {
         pending: PendingLoad,
         outcome: Result<Fetched, LoadError>,
         pins: &mut PinStore,
+        stages: bool,
     ) -> bool {
-        let request = pending.request;
+        let PendingLoad { link, request, .. } = pending;
         let previous_pubkey = self.publisher_key().map(|key| key.genesis);
+        let route_payload = take_route_payload(&outcome, Some(&link));
         let fetched = match outcome {
             Ok(fetched) => fetched,
             Err(error) => return self.fail_pending_load(request, error),
@@ -2810,7 +2984,7 @@ impl View {
                 && self
                     .get_guest()
                     .is_some_and(|guest| guest.image == body.body);
-            if is_same_app && remote.format_guest_route(&body.load.slug).is_some() {
+            if is_same_app && let Some(route) = remote.format_guest_route(&body.load.slug) {
                 // @SECURITY The answer that keeps the instance passes the check of its publisher and of the pins that a new
                 // instance passes, so a pin changed by another window or a raised floor refuses it the same way
                 let checked = if read_app_identity(&body.body).map(|chain| chain.id)
@@ -2830,17 +3004,47 @@ impl View {
                     guest.remote_load = Some(body.load.clone());
                 }
                 self.change_route(GuestAddress::Remote(request.remote), request.write);
+                // The frame of the old route that is out does not claim, and the first frame told of the new one does
+                if let Some(payload) = route_payload
+                    && let ViewSource::Guest(Guest { net: Some(net), .. }) = &mut self.source
+                {
+                    net.keep_route_payload(payload, &route);
+                }
                 return false;
             }
         }
-        let link = Some(&pending.link);
-        match Self::create_fetched(remote.clone(), fetched, pins, previous_pubkey, link) {
+        let stages = stages && !self.is_hidden && route_payload.is_some();
+        let created = Self::create_fetched(
+            remote.clone(),
+            fetched,
+            pins,
+            previous_pubkey,
+            Some(&link),
+            route_payload,
+        );
+        match created {
+            Ok(view) if stages => {
+                self.stage(link, request, view);
+                false
+            }
             Ok(view) => {
                 self.replace(view, request.write);
                 true
             }
             Err(error) => self.fail_pending_load(request, error),
         }
+    }
+
+    fn stage(&mut self, link: LoadLink, request: LoadRequest, mut view: Self) {
+        view.is_staged = true;
+        self.pending_load = Some(PendingLoad {
+            staged: Some(Box::new(view)),
+            ..PendingLoad::new(link, request)
+        });
+    }
+
+    fn get_staged_mut(&mut self) -> Option<&mut Self> {
+        self.pending_load.as_mut()?.staged.as_deref_mut()
     }
 
     fn fail_pending_load(&mut self, request: LoadRequest, error: LoadError) -> bool {
@@ -2870,10 +3074,18 @@ impl View {
     }
 
     fn cancel_load_tickets(&self, net: &NetClient) {
-        if let ViewState::Loading { ticket, .. } = self.state {
+        let pending = self.pending_load.as_ref();
+        let staged_ticket = pending
+            .filter(|pending| pending.staged.is_some())
+            .map(|pending| pending.link.ticket);
+        if let ViewState::Loading { ticket, .. } = self.state
+            && staged_ticket != Some(ticket)
+        {
             net.cancel(ticket);
         }
-        if let Some(pending) = &self.pending_load {
+        if let Some(pending) = pending
+            && pending.staged.is_none()
+        {
             net.cancel(pending.link.ticket);
         }
     }
@@ -2932,10 +3144,8 @@ impl View {
             && let ViewSource::Guest(guest) = &mut self.source
             && guest.hold == FrameHold::Armed
         {
-            let wait_us =
-                (guest.rtt_us.saturating_add(HOLD_MARGIN_US)).clamp(MIN_HOLD_US, MAX_HOLD_US);
             guest.hold = FrameHold::Holding {
-                until_us: timestamp_us.saturating_add(wait_us),
+                until_us: timestamp_us.saturating_add(calculate_hold_us(guest.rtt_us)),
             };
         }
     }
@@ -3042,7 +3252,11 @@ impl View {
                     else {
                         return None;
                     };
-                    if let Err(error) = net.submit(entry, requests, Instant::now()) {
+                    let may_claim = !is_route_stale;
+                    let console = &mut self.console;
+                    if let Err(error) =
+                        net.submit(entry, requests, console, may_claim, Instant::now())
+                    {
                         self.state = ViewState::Failed(ViewError::Request(error));
                         return None;
                     }
@@ -3050,6 +3264,20 @@ impl View {
             }
         }
         scroll
+    }
+
+    // The first frame told of the route of a guest that runs ends the claim of its route reply. Returns whether it left
+    // the reply, which then stops
+    fn end_route_frame(&mut self, is_route_stale: bool) -> bool {
+        if is_route_stale || matches!(self.state, ViewState::Failed(_)) {
+            return false;
+        }
+        let ViewSource::Guest(Guest { net: Some(net), .. }) = &mut self.source else {
+            return false;
+        };
+        let has_left_reply = net.holds_route_payload();
+        net.end_route_frame(&mut self.console);
+        has_left_reply
     }
 
     fn start_waiting_calls(&mut self) {
@@ -3825,6 +4053,7 @@ pub(crate) struct CreatedInstance {
     pub(crate) instance: NakInstance,
     static_title: Option<String>,
     verify_us: f64,
+    prefetches_route: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3852,7 +4081,33 @@ pub(crate) fn create_instance(
         instance,
         static_title: verified.get_title().map(str::to_owned),
         verify_us,
+        prefetches_route: verified.prefetches_route(),
     })
+}
+
+fn calculate_hold_us(rtt_us: u64) -> u64 {
+    rtt_us
+        .saturating_add(HOLD_MARGIN_US)
+        .clamp(MIN_HOLD_US, MAX_HOLD_US)
+}
+
+/// The holder of the route reply that the network thread keeps for the guest of a load, whose drop stops that reply.
+fn take_route_payload(
+    outcome: &Result<Fetched, LoadError>,
+    link: Option<&LoadLink>,
+) -> Option<RoutePayload> {
+    match (outcome, link) {
+        (Ok(Fetched::App(body)), Some(link)) if body.has_route_payload => {
+            let net = link.net.clone();
+            Some(RoutePayload::new(
+                link.ticket,
+                net,
+                body.sent_early,
+                body.was_tcp,
+            ))
+        }
+        _ => None,
+    }
 }
 
 #[rustfmt::skip]
@@ -3911,9 +4166,32 @@ impl SolveCache {
     }
 }
 
+/// A load of the View with app2 behind app1 when the load carries the reply of its route. App2 runs its frames there and
+/// replaces this View at its commit.
+#[rustfmt::skip]
 struct PendingLoad {
-    link: LoadLink,
-    request: LoadRequest,
+    link          : LoadLink,
+    request       : LoadRequest,
+    staged        : Option<Box<View>>,
+    /// The time on the Host clock past which app2 commits with its latest frame.
+    commit_at_us  : Option<u64>,
+    /// The last focus request of the frames of app2, which its commit applies.
+    staged_focus  : u64,
+    /// Whether a frame of app2 called for the commit, which the next exchange of the worker jobs makes.
+    is_commit_due : bool,
+}
+
+impl PendingLoad {
+    fn new(link: LoadLink, request: LoadRequest) -> Self {
+        Self {
+            link,
+            request,
+            staged: None,
+            commit_at_us: None,
+            staged_focus: 0,
+            is_commit_due: false,
+        }
+    }
 }
 
 /// In-flight app load ticket paired with the `NetClient` handle inherited by the loaded `Guest`.

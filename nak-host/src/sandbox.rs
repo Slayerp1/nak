@@ -95,6 +95,11 @@ impl VerifiedNak<'_> {
     pub fn identity(&self) -> PublisherIdentity {
         self.identity
     }
+
+    /// Whether the image carries the record that asks a server for the reply of its route behind it.
+    pub fn prefetches_route(&self) -> bool {
+        self.envelope.prefetches_route
+    }
 }
 
 /// Parses and verifies an untrusted `.nak` image straight from a network buffer of any alignment.

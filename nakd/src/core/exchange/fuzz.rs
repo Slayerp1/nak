@@ -42,7 +42,7 @@ fn read_head<'a>(parsed: Result<Option<Request<'a>>, Violation>) -> Result<Optio
         return Ok(None);
     };
     match &request.op {
-        Op::OpenApp { path } => assert!(path.starts_with('/')),
+        Op::OpenApp { path, .. } => assert!(path.starts_with('/')),
         Op::FetchSym { slug } => assert!(is_valid_slug(slug)),
         Op::Call(call) => assert!(call.path.starts_with('/')),
         Op::ListApps | Op::InvalidMeta => {}

@@ -12,14 +12,16 @@ use std::time::Instant;
 use bytes::Bytes;
 use quinn_proto::VarInt;
 
+use nak_abi::route::{RouteParts, split_route, strip_slug};
 use nak_abi::wire::{
-    CONTENT_BYTES, CONTENT_UTF8, ERR_CANCELLED, FLIGHT1_CATALOG_FOLLOWS, FLIGHT1_NAK_FOLLOWS,
-    FLIGHT1_NOT_FOUND, Flight1RequestHeader, Flight1ResponseHeader, MAX_REQUEST_HEADERS_BYTES,
-    MAX_SQE_META_PAIRS, MUX_INITIAL_REQ_STREAM_CREDIT, OUTCOME_GATEWAY_ERROR, OUTCOME_OK,
-    REQ_FLAG_0RTT, RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG,
-    TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_TIMEOUT,
-    WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY,
-    is_valid_slug, validate_flight1_request_header, validate_meta_bytes, validate_request_header,
+    CONTENT_BYTES, CONTENT_UTF8, ERR_CANCELLED, FLIGHT1_CATALOG_FOLLOWS, FLIGHT1_HAS_ROUTE_PAYLOAD,
+    FLIGHT1_NAK_FOLLOWS, FLIGHT1_NOT_FOUND, Flight1RequestHeader, Flight1ResponseHeader,
+    MAX_REQUEST_HEADERS_BYTES, MAX_SQE_META_PAIRS, MUX_INITIAL_REQ_STREAM_CREDIT,
+    OUTCOME_GATEWAY_ERROR, OUTCOME_OK, REQ_FLAG_0RTT, RequestHeader, ResponseHeader,
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND,
+    TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_TIMEOUT, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM,
+    WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY, is_valid_slug,
+    validate_flight1_request_header, validate_meta_bytes, validate_request_header,
 };
 
 use crate::catalog::Route;
@@ -129,6 +131,8 @@ pub(super) struct Exchange {
     pub(super) pace_mark          : Option<PaceMark>,
     pub(super) is_counted_reply   : bool,
     pub(super) counted_reply_len  : usize,
+    /// The head and the image of a Flight-1 whose route reply waits in `response` behind it.
+    pub(super) lead               : Option<Response>,
     pub(super) response           : Option<Response>,
     pub(super) body_flow          : BodyFlow,
     pub(super) is_recv_done       : bool,
@@ -157,6 +161,7 @@ impl Exchange {
             is_counted_reply: false,
             counted_reply_len: 0,
             is_early,
+            lead: None,
             response: None,
             body_flow: BodyFlow::None,
             is_recv_done: false,
@@ -221,7 +226,10 @@ impl Exchange {
     }
 
     pub(super) fn holds_response(&self) -> bool {
-        self.response.is_some() || !self.outgoing[0].is_empty() || !self.outgoing[1].is_empty()
+        self.lead.is_some()
+            || self.response.is_some()
+            || !self.outgoing[0].is_empty()
+            || !self.outgoing[1].is_empty()
     }
 
     /// The ticket of a flow that waits at a gate.
@@ -428,6 +436,7 @@ impl Exchange {
             return Ok(self.finish_upload().map(|start| Taken {
                 stops_body: false,
                 is_parked: false,
+                has_lead: false,
                 start: Some(start),
             }));
         }
@@ -453,6 +462,7 @@ impl Exchange {
         let mut taken = Taken {
             stops_body: request.body_len > 0,
             is_parked: false,
+            has_lead: false,
             start: None,
         };
         if !self.is_send_done {
@@ -465,16 +475,21 @@ impl Exchange {
                     taken.start = Some(Start::Static(head));
                     None
                 }
-                Answer::Router(head, route) => Some(Destination::Router(head, route)),
+                // The image leaves at once while the backend answers the route behind it
+                Answer::ImageAndRoute(image, destination) => {
+                    self.lead = Some(image);
+                    taken.has_lead = true;
+                    Some(destination)
+                }
                 // A refused stream answers before its body uploads
-                Answer::Upstream(call)
+                Answer::Call(Destination::Upstream(call))
                     if call.op == CallOp::Stream && guard.is_stream_share_full() =>
                 {
                     guard.record_busy(BusyReason::StreamShare, now);
                     self.response = Some(Response::gateway_error(TRANSPORT_ERR_BUSY));
                     None
                 }
-                Answer::Upstream(call) => Some(Destination::Upstream(call)),
+                Answer::Call(destination) => Some(destination),
             };
             if let Some(destination) = destination {
                 if request.body_len == 0 {
@@ -549,6 +564,7 @@ impl Exchange {
     }
 
     pub(super) fn end_send(&mut self) {
+        self.lead = None;
         self.response = None;
         self.outgoing = [Bytes::new(), Bytes::new()];
         self.last_unacked_bytes = 0;
@@ -661,6 +677,7 @@ impl Exchange {
     }
 
     fn drop_unsent(&mut self) {
+        self.lead = None;
         self.response = None;
         self.outgoing = [Bytes::new(), Bytes::new()];
         self.last_unacked_bytes = self.unacked_len();
@@ -850,6 +867,7 @@ impl Exchange {
 pub(super) struct Taken {
     pub(super) stops_body: bool,
     pub(super) is_parked: bool,
+    pub(super) has_lead: bool,
     pub(super) start: Option<Start>,
 }
 
@@ -935,10 +953,11 @@ impl Response {
         if self.needs_count { self.body.len() } else { 0 }
     }
 
-    fn flight1(status: u8, slug: &str, body: Bytes) -> Self {
+    /// A head with `FLIGHT1_HAS_ROUTE_PAYLOAD` in `flags` leaves the stream open for the reply of the route.
+    fn flight1(status: u8, flags: u8, slug: &str, body: Bytes) -> Self {
         let header = Flight1ResponseHeader {
             status,
-            flags: 0,
+            flags,
             slug_len: slug.len() as u16,
             nak_len: body.len() as u32,
         };
@@ -946,7 +965,7 @@ impl Response {
             head: [&header.to_le_bytes()[..], slug.as_bytes()].concat().into(),
             body,
             needs_count: false,
-            is_fin: true,
+            is_fin: flags & FLIGHT1_HAS_ROUTE_PAYLOAD == 0,
         }
     }
 
@@ -1109,8 +1128,9 @@ impl Destination {
 enum Answer {
     Immediate(Response),
     Static(RequestHead),
-    Router(RequestHead, RouteMatch),
-    Upstream(UpstreamCall),
+    Call(Destination),
+    /// The Flight-1 head with the image, and the backend of the `QUERY` of its route.
+    ImageAndRoute(Response, Destination),
 }
 
 struct Request<'a> {
@@ -1120,7 +1140,7 @@ struct Request<'a> {
 }
 
 enum Op<'a> {
-    OpenApp { path: &'a str },
+    OpenApp { path: &'a str, is_0rtt: bool },
     ListApps,
     FetchSym { slug: &'a [u8] },
     Call(Call<'a>),
@@ -1187,6 +1207,7 @@ fn parse_request(
             body_len: 0,
             op: Op::OpenApp {
                 path: read_path(path)?,
+                is_0rtt: header.flags & REQ_FLAG_0RTT != 0,
             },
         }));
     }
@@ -1263,19 +1284,30 @@ fn read_path(bytes: &[u8]) -> Result<&str, Violation> {
 fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
     let catalog = &backends.catalog;
     match op {
-        Op::OpenApp { path } => match catalog.route(path) {
-            Route::App(app) => Answer::Immediate(Response::flight1(
-                FLIGHT1_NAK_FOLLOWS,
-                &app.slug,
-                app.image.clone(),
-            )),
+        Op::OpenApp { path, is_0rtt } => match catalog.route(path) {
+            Route::App(app) => {
+                let destination = (app.prefetches_route)
+                    .then(|| find_route_destination(path, &app.slug, *is_0rtt, backends, peer_ip))
+                    .flatten();
+                let flags = match destination {
+                    Some(_) => FLIGHT1_HAS_ROUTE_PAYLOAD,
+                    None => 0,
+                };
+                let image =
+                    Response::flight1(FLIGHT1_NAK_FOLLOWS, flags, &app.slug, app.image.clone());
+                match destination {
+                    Some(destination) => Answer::ImageAndRoute(image, destination),
+                    None => Answer::Immediate(image),
+                }
+            }
             Route::Catalog => Answer::Immediate(Response::flight1(
                 FLIGHT1_CATALOG_FOLLOWS,
+                0,
                 "",
                 catalog.body().clone(),
             )),
             Route::NotFound => {
-                Answer::Immediate(Response::flight1(FLIGHT1_NOT_FOUND, "", Bytes::new()))
+                Answer::Immediate(Response::flight1(FLIGHT1_NOT_FOUND, 0, "", Bytes::new()))
             }
         },
         Op::ListApps => Answer::Immediate(Response::unary(CONTENT_BYTES, catalog.body().clone())),
@@ -1283,43 +1315,86 @@ fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
             Some(table) => Answer::Immediate(Response::unary(CONTENT_UTF8, table)),
             None => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
         },
-        Op::Call(call) => {
-            let op = call.op;
-            // A slug has one dynamic backend, so its upstream answers before the routes and the files
-            if let Some(upstream) = backends.upstreams.find(call.slug, call.path) {
-                let head = encode_request(&ForwardedHead {
-                    wire_op: call.wire_op,
-                    content_type: call.content_type,
-                    path: call.path,
-                    meta: call.meta,
-                    body_len: call.body_len,
-                    peer_ip,
-                    is_early: call.is_0rtt,
-                });
-                return Answer::Upstream(UpstreamCall {
-                    op,
-                    upstream,
-                    head,
-                    is_early: call.is_0rtt,
-                });
+        Op::Call(call) => match find_destination(call, backends, peer_ip) {
+            Some(destination) => Answer::Call(destination),
+            // A static open reads the slug and the route, so it does not hold the metadata
+            None if call.op == CallOp::Query
+                && catalog.find_app(call.slug.as_bytes()).is_some() =>
+            {
+                Answer::Static(build_request_head(call, &[]))
             }
-            let build_head = |meta: &[u8]| RequestHead {
-                slug: call.slug.into(),
-                route: call.path.into(),
-                meta: meta.into(),
-                content_type: call.content_type,
-                is_0rtt: call.is_0rtt,
-            };
-            match backends.router.find_route(op, call.slug, call.path) {
-                Some(route) => Answer::Router(build_head(call.meta), route),
-                // A static open reads the slug and the route, so it does not hold the metadata
-                None if op == CallOp::Query && catalog.find_app(call.slug.as_bytes()).is_some() => {
-                    Answer::Static(build_head(&[]))
-                }
-                None => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
-            }
-        }
+            None => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
+        },
         Op::InvalidMeta => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_INVALID_ARG)),
+    }
+}
+
+/// The backend of the `QUERY` that the first frame of the app of `slug` sends for its route, the path of the Flight-1
+/// after `/<slug>` with its query, as the client gives it to the guest. A route that its slug serves from a file or
+/// answers with `NotFound` does not get a reply behind the image.
+// @SECURITY A Flight-1 that an attacker replays in 0-RTT runs the handler once per replay, which reads `is_0rtt` as the
+// handler of a `QUERY` sent in 0-RTT does, under the same gates
+fn find_route_destination(
+    path: &str,
+    slug: &str,
+    is_0rtt: bool,
+    backends: &Backends,
+    peer_ip: IpAddr,
+) -> Option<Destination> {
+    let parts = split_route(path);
+    let route = RouteParts {
+        path: strip_slug(parts.path, slug)?,
+        query: parts.query,
+        fragment: None,
+    }
+    .to_string();
+    let call = Call {
+        op: CallOp::Query,
+        wire_op: WIRE_OP_QUERY,
+        slug,
+        path: &route,
+        meta: &[],
+        content_type: CONTENT_BYTES,
+        body_len: 0,
+        is_0rtt,
+    };
+    find_destination(&call, backends, peer_ip)
+}
+
+/// The dynamic backend of a call, its upstream or else the route of the router that matches it.
+fn find_destination(call: &Call<'_>, backends: &Backends, peer_ip: IpAddr) -> Option<Destination> {
+    // A slug has one dynamic backend, so its upstream answers before the routes and the files
+    if let Some(upstream) = backends.upstreams.find(call.slug, call.path) {
+        let head = encode_request(&ForwardedHead {
+            wire_op: call.wire_op,
+            content_type: call.content_type,
+            path: call.path,
+            meta: call.meta,
+            body_len: call.body_len,
+            peer_ip,
+            is_early: call.is_0rtt,
+        });
+        return Some(Destination::Upstream(UpstreamCall {
+            op: call.op,
+            upstream,
+            head,
+            is_early: call.is_0rtt,
+        }));
+    }
+    let route = backends.router.find_route(call.op, call.slug, call.path)?;
+    Some(Destination::Router(
+        build_request_head(call, call.meta),
+        route,
+    ))
+}
+
+fn build_request_head(call: &Call<'_>, meta: &[u8]) -> RequestHead {
+    RequestHead {
+        slug: call.slug.into(),
+        route: call.path.into(),
+        meta: meta.into(),
+        content_type: call.content_type,
+        is_0rtt: call.is_0rtt,
     }
 }
 

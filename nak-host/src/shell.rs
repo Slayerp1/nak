@@ -192,6 +192,7 @@ pub struct Shell {
     shown_cursor           : CursorIcon,
     pointer_view           : Option<usize>,
     body_rect              : ClipRect,
+    has_drawn_frame        : bool,
     shell_selection        : Option<TextSelection>,
     clicks                 : Option<ClickSeries>,
     auto_scrolled_at       : Option<Instant>,
@@ -265,6 +266,7 @@ impl Shell {
             shown_cursor: CursorIcon::Default,
             pointer_view: None,
             body_rect: ClipRect::default(),
+            has_drawn_frame: false,
             shell_selection: None,
             clicks: None,
             auto_scrolled_at: None,
@@ -457,13 +459,19 @@ impl Shell {
                     LoadPayload::Load(outcome) => {
                         let is_active = tab_index == self.active;
                         let view = &mut views[view_index];
-                        let is_replaced = view.finish_load(outcome, &mut self.pins);
+                        let stages = self.has_drawn_frame;
+                        let is_replaced = view.finish_load(outcome, &mut self.pins, stages);
                         if is_replaced && self.settings.values.fetches_symbols_on_load {
                             view.request_symbol_table(&self.net, &mut self.pins);
                         }
+                        let has_staged = !is_replaced && view.get_staged().is_some();
                         if is_replaced && is_active {
                             self.release_replaced_view(view_index);
                             self.send_view_opening_frame(view_index, window_w, window_h);
+                        }
+                        self.send_staged_frame(tab_index, view_index);
+                        if has_staged {
+                            break;
                         }
                     }
                     LoadPayload::Symbol(table) => views[view_index].finish_symbol_table(table),
@@ -471,6 +479,7 @@ impl Shell {
                         let view = &mut views[view_index];
                         view.finish_call(result.ticket, call);
                         has_call_answer |= !view.is_hidden();
+                        self.send_staged_frame(tab_index, view_index);
                         break;
                     }
                     // A prefix asks for a frame only when it changed the size of a picture
@@ -514,6 +523,14 @@ impl Shell {
         while let Some(job) = self.workers.try_receive_job() {
             has_shown_change |= self.deliver_job(job);
         }
+        for tab_index in 0..self.tabs.len() {
+            for index in 0..self.tabs[tab_index].views.len() {
+                if self.tabs[tab_index].views[index].is_staged_commit_due() {
+                    let is_shown = tab_index == self.active && !self.is_window_hidden;
+                    has_shown_change |= self.commit_staged_view(tab_index, index) && is_shown;
+                }
+            }
+        }
         while let Some(reply) = self.decoders.try_receive_reply() {
             has_shown_change |= self.deliver_decode(reply);
         }
@@ -550,6 +567,7 @@ impl Shell {
             || (0..self.get_tab().views.len()).any(|index| {
                 let view = self.get_view(index);
                 view.has_returned_job()
+                    || view.is_staged_commit_due()
                     || (!view.is_in_flight()
                         && (view.is_redraw_due(clock_us) || self.has_unsent_input(index)))
             })
@@ -714,6 +732,7 @@ impl Shell {
         let window_h = slot.viewport_h;
         self.input.pending_drop = false;
         self.body_rect = calculate_body_rect(window_w, window_h, self.scale_permille());
+        self.has_drawn_frame = true;
         self.shell_hot_id = self.find_shell_hot_id();
         let rerun_us = if mem::take(&mut self.input.pending_shell_change) {
             self.solve_shell_hit_test(window_w, window_h)
@@ -724,7 +743,6 @@ impl Shell {
         self.pointer_view = pointer_view;
 
         self.fonts.start_frame(slot.frame, self.view_bake_budget);
-        let rects = self.calculate_view_rects();
         let view_capacity = slot.primitives.len() - SHELL_PRIMITIVES;
         let mut view_primitives = 0;
         let mut view_dropped = 0;
@@ -738,6 +756,7 @@ impl Shell {
         self.has_adopted_job = false;
         self.deadline_wait_us = 0.0;
         self.exchange_worker_jobs();
+        let rects = self.calculate_view_rects();
         let awaits_opening_frames = mem::take(&mut self.awaits_opening_frames);
         let mut awaited = [false; MAX_VIEWS];
         let mut defers_render = [false; MAX_VIEWS];
@@ -1239,6 +1258,16 @@ impl Shell {
             escape_deadline.is_some_and(|deadline| now >= deadline) && self.release_capture();
         let track_stepped = self.advance_scrollbar_track(now);
         let has_expired_call = self.expire_waiting_calls(now);
+        let mut has_commit = false;
+        for index in 0..self.get_tab().views.len() {
+            if self
+                .get_view(index)
+                .find_commit_at_us()
+                .is_some_and(|at_us| at_us <= now_us)
+            {
+                has_commit |= self.commit_staged_view(self.active, index);
+            }
+        }
         let has_woken_picture = self.wake_picture_retries(now);
         let has_shown_arrival = self.exchange_worker_jobs();
         let tips_shown = self.advance_tooltips(now);
@@ -1267,6 +1296,7 @@ impl Shell {
             || tips_shown
             || has_expired_call
             || has_woken_picture
+            || has_commit
     }
 
     pub fn get_next_deadline(&self) -> Option<Instant> {
@@ -1304,6 +1334,12 @@ impl Shell {
             .flat_map(|tab| &tab.views)
             .filter_map(View::find_waiting_call_deadline);
         let picture_retries = (self.get_tab().views.iter()).filter_map(View::find_picture_retry);
+        let commits = (self.get_tab().views.iter())
+            .filter_map(View::find_commit_at_us)
+            .filter_map(|at_us| {
+                self.started
+                    .checked_add(Duration::from_millis(at_us.div_ceil(1000)))
+            });
         escape_deadline
             .into_iter()
             .chain(track_step)
@@ -1313,6 +1349,7 @@ impl Shell {
             .chain(tip_deadlines)
             .chain(call_deadlines)
             .chain(picture_retries)
+            .chain(commits)
             .min()
     }
 
@@ -1826,6 +1863,9 @@ impl Shell {
         for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
             has_shown |= view.expire_waiting_calls(now) && !view.is_hidden();
         }
+        for index in 0..self.get_tab().views.len() {
+            self.send_staged_frame(self.active, index);
+        }
         has_shown
     }
 
@@ -2012,6 +2052,19 @@ impl Shell {
     // window adopts it and its hidden frame and its timer would wait for the View to show again
     fn deliver_job(&mut self, job: RenderJob) -> bool {
         let ticket = job.get_ticket();
+        let staged = (self.tabs.iter().enumerate()).find_map(|(tab_index, tab)| {
+            let index = (tab.views.iter()).position(|view| view.holds_staged_job(ticket))?;
+            Some((tab_index, index))
+        });
+        if let Some((tab_index, index)) = staged {
+            let deadlines = self.render_deadlines;
+            let now_us = self.calculate_clock_us(Instant::now());
+            let view = &mut self.tabs[tab_index].views[index];
+            if !view.adopt_staged_render(job, deadlines, now_us) {
+                self.send_staged_frame(tab_index, index);
+            }
+            return false;
+        }
         let found = (self.tabs.iter().enumerate()).find_map(|(tab_index, tab)| {
             let index = tab.views.iter().position(|view| view.holds_job(ticket))?;
             Some((tab_index, index))
@@ -2025,6 +2078,55 @@ impl Shell {
             return true;
         }
         self.adopt_hidden_arrival(tab_index, index, job) && !self.is_window_hidden
+    }
+
+    // App2 runs its frames at the size and the scale of the pane, without the pointer, the hover, the press and the
+    // capture of app1
+    fn send_staged_frame(&mut self, tab_index: usize, index: usize) {
+        if tab_index != self.active || !self.get_view(index).needs_staged_frame() {
+            return;
+        }
+        let pane = self.get_tab().calculate_pane_rects(self.body_rect)[index];
+        let Some(staged) = self.get_view(index).get_staged() else {
+            return;
+        };
+        let view_rect = self.calculate_view_rect(pane, staged);
+        let scale_permille = self.get_view(index).scale_permille();
+        let [viewport_w, viewport_h] = calculate_logical_viewport(view_rect, scale_permille);
+        let context = FrameContext {
+            viewport_w,
+            viewport_h,
+            scale_permille,
+            mouse_x: NO_POINTER,
+            mouse_y: NO_POINTER,
+            timestamp_us: self.calculate_clock_us(Instant::now()),
+            wall_clock_ms: read_wall_clock_ms(),
+            ..FrameContext::default()
+        };
+        let view = &mut self.tabs[self.active].views[index];
+        let metrics = &mut self.fonts.metrics;
+        if let Some(job) =
+            view.dispatch_staged_render(context, &self.environment, &self.settings, metrics)
+        {
+            self.workers.send_job(job);
+        }
+    }
+
+    fn commit_staged_view(&mut self, tab_index: usize, index: usize) -> bool {
+        let view = &mut self.tabs[tab_index].views[index];
+        let Some(focus) = view.commit_staged() else {
+            return false;
+        };
+        if self.settings.values.fetches_symbols_on_load {
+            view.request_symbol_table(&self.net, &mut self.pins);
+        }
+        view.request_fault_symbol(&self.net, &mut self.pins);
+        if tab_index == self.active {
+            self.release_replaced_view(index);
+            self.devtools.inspected_element = None;
+            self.apply_focus_request(index, focus, false);
+        }
+        true
     }
 
     // Returns whether the title of the View changed, which the pill of its tab shows
@@ -2109,6 +2211,9 @@ impl Shell {
         for tab_index in 0..self.tabs.len() {
             let is_hidden = self.is_window_hidden || tab_index != self.active;
             for index in 0..self.tabs[tab_index].views.len() {
+                if is_hidden {
+                    self.commit_staged_view(tab_index, index);
+                }
                 let view = &mut self.tabs[tab_index].views[index];
                 if !view.set_hidden(is_hidden) || !is_hidden {
                     continue;
@@ -2158,6 +2263,13 @@ impl Shell {
         let requested_focus = view.adopt_render(job, deadlines, &mut timings);
         self.has_adopted_job |= view.has_unsolved_frame();
         view.request_fault_symbol(&self.net, &mut self.pins);
+        self.apply_focus_request(index, requested_focus, had_unsent_input);
+        if index == self.get_tab().active_view {
+            self.devtools.record_guest_timings(&timings);
+        }
+    }
+
+    fn apply_focus_request(&mut self, index: usize, requested_focus: u64, had_unsent_input: bool) {
         let is_active = index == self.get_tab().active_view;
         // @INVARIANT A focus request loses to text typed or a field picked after its job left, read before the adoption because a field the job dropped looks like unsent input after it
         let takes_focus = is_active
@@ -2183,9 +2295,6 @@ impl Shell {
             } else if self.focus_field(index, requested_focus) {
                 self.get_view_mut(index).place_field_caret_at_end();
             }
-        }
-        if is_active {
-            self.devtools.record_guest_timings(&timings);
         }
     }
 
@@ -4886,14 +4995,18 @@ impl Shell {
 
     fn calculate_view_rects(&self) -> [ClipRect; 4] {
         let tab = self.get_tab();
-        let always_shows_address_bar = self.settings.values.always_shows_address_bar;
         let mut rects = tab.calculate_pane_rects(self.body_rect);
         for (rect, view) in rects.iter_mut().zip(&tab.views) {
-            if is_bar_always_shown(view, always_shows_address_bar) {
-                rect.min_y = (rect.min_y + self.to_device(BAR_HEIGHT)).min(rect.max_y);
-            }
+            *rect = self.calculate_view_rect(*rect, view);
         }
         rects
+    }
+
+    fn calculate_view_rect(&self, mut pane: ClipRect, view: &View) -> ClipRect {
+        if is_bar_always_shown(view, self.settings.values.always_shows_address_bar) {
+            pane.min_y = (pane.min_y + self.to_device(BAR_HEIGHT)).min(pane.max_y);
+        }
+        pane
     }
 
     fn update_bar_reveal(&mut self) -> bool {

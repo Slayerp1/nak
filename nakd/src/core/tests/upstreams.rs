@@ -2989,6 +2989,13 @@ impl Harness {
         }
     }
 
+    pub(super) fn write_upstream(&mut self, id: UpstreamId) -> Vec<u8> {
+        let mut forwarded = Vec::new();
+        let state = self.core.poll_upstream_bytes(id, &mut forwarded, self.now);
+        assert_eq!(state, UpstreamState::Open);
+        forwarded
+    }
+
     fn next_ready_upstream(&mut self) -> UpstreamId {
         self.poll_ready_id()
             .expect("an upstream socket waits for the loop")
@@ -3049,13 +3056,6 @@ impl Harness {
                 .address(conn.upstream)
                 .to_string(),
         )
-    }
-
-    fn write_upstream(&mut self, id: UpstreamId) -> Vec<u8> {
-        let mut forwarded = Vec::new();
-        let state = self.core.poll_upstream_bytes(id, &mut forwarded, self.now);
-        assert_eq!(state, UpstreamState::Open);
-        forwarded
     }
 
     fn take_summary(&mut self) -> Vec<String> {

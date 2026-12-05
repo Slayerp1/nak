@@ -32,7 +32,7 @@ use crate::layout::{
 };
 use crate::link::{ResolvedTarget, resolve_target};
 use crate::net::test_support::{LOAD_WAIT, LocalServer, connect_client, wait_for_result};
-use crate::net::{LoadError, LoadPayload, LoadResult, RemoteAddress, Transports};
+use crate::net::{Fetched, LoadError, LoadPayload, LoadResult, RemoteAddress, Transports};
 use crate::os::startup::StartupTimer;
 use crate::pins::tests::build_memory_pins;
 use crate::pins::{KeyStatus, PinStore};
@@ -2218,7 +2218,7 @@ fn hello_served_by_nakd_loads_verified_over_quic_and_tcp_and_lays_out_its_frame(
         let LoadPayload::Load(outcome) = payload else {
             panic!("the network thread reports an image");
         };
-        view.finish_load(outcome, &mut build_memory_pins());
+        view.finish_load(outcome, &mut build_memory_pins(), false);
 
         let guest = view.get_guest().expect("the image loads");
         assert_eq!(view.get_address(), link);
@@ -2303,7 +2303,7 @@ fn a_served_guest_reads_its_queries_its_stream_and_sends_its_action_through_nakd
     let LoadPayload::Load(outcome) = payload else {
         panic!("the network thread reports an image");
     };
-    assert!(view.finish_load(outcome, &mut pins));
+    assert!(view.finish_load(outcome, &mut pins, false));
     let viewport = FrameContext {
         viewport_w: 640,
         viewport_h: 480,
@@ -2361,6 +2361,106 @@ fn a_served_guest_reads_its_queries_its_stream_and_sends_its_action_through_nakd
     drop(server);
 }
 
+// Catches a served app with the record whose first frame sends its query of the route again where the reply came with
+// the app, a handler of the route that runs twice for one load, and a load that does not carry the reply on a transport
+#[test]
+fn a_served_guest_with_the_record_takes_the_reply_of_its_route_that_came_with_the_app() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("requests"), &TEST_KEY).expect("pack requests");
+    let dir = TempDir::create("pipeline-prefetch");
+    fs::write(dir.path.join("index.nak"), &packed.image).expect("write index.nak");
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let router = nakd::Router::new().query("/items/7", {
+        let calls = std::sync::Arc::clone(&calls);
+        move |_| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(nakd::Reply::text("page 7"))
+        }
+    });
+    let limits = nakd::ServerLimits::default();
+    let server = LocalServer::start_with_router(&dir.path, &TEST_KEY, limits, router);
+    for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
+        calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        let (net, loads) = connect_client(transports);
+        let mut pins = build_memory_pins();
+        let mut view = View::open_remote(server.parse_link("/items/7"), &net, &mut pins);
+        let (ticket, payload) = wait_for_result(&loads);
+        let LoadPayload::Load(Ok(Fetched::App(fetched))) = payload else {
+            panic!("{transports:?} the network thread reports an image");
+        };
+        assert!(fetched.has_route_payload, "{transports:?}");
+        assert!(view.finish_load(Ok(Fetched::App(fetched)), &mut pins, false));
+        let viewport = FrameContext {
+            viewport_w: 640,
+            viewport_h: 480,
+            ..FrameContext::default()
+        };
+        let has_text = |view: &View, text: &str| {
+            let solver = view.get_solver();
+            (0..solver.elements().len()).any(|index| solver.get_element_text(index) == text)
+        };
+        view.render(viewport, &mut FrameTimings::default());
+        assert!(has_text(&view, "loading"), "{transports:?}");
+        let mut has_claimed = false;
+        while !has_text(&view, "page 7") {
+            let result = loads
+                .recv_timeout(LOAD_WAIT)
+                .expect("the network thread answers a call");
+            let LoadPayload::Call(call) = result.payload else {
+                panic!("{transports:?} a call ends with the result of a call");
+            };
+            has_claimed |= result.ticket == ticket;
+            view.finish_call(result.ticket, call);
+            view.render(viewport, &mut FrameTimings::default());
+        }
+        assert!(
+            has_claimed,
+            "{transports:?} the query of the route holds the ticket of the load"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{transports:?}"
+        );
+    }
+}
+
+// Catches a screenshot of an app with the record that draws its page before the reply of its route that came with it
+#[test]
+fn pipeline_c_a_screenshot_of_a_served_app_with_the_record_draws_the_reply_of_its_route() {
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("requests"), &TEST_KEY).expect("pack requests");
+    let dir = TempDir::create("pipeline-prefetch-screenshot");
+    fs::write(dir.path.join("index.nak"), &packed.image).expect("write index.nak");
+    let router = nakd::Router::new().query("/items/7", |_| Ok(nakd::Reply::text("page 7")));
+    let limits = nakd::ServerLimits::default();
+    let server = LocalServer::start_with_router(&dir.path, &TEST_KEY, limits, router);
+    let (net, loads) = connect_client(Transports::BOTH);
+    let mut pins = build_memory_pins();
+    let mut view = View::open_remote(server.parse_link("/items/7"), &net, &mut pins);
+    wait_for_load(&mut view, &loads, &mut pins);
+    let settings = SettingsState::default();
+    write_screenshot(
+        &mut view,
+        &mut base,
+        &settings,
+        &loads,
+        ENCODED_PAGE,
+        DEFAULT_SCALE_PERMILLE,
+        &dir.path.join("prefetch.png"),
+    )
+    .expect("the screenshot of the app is written");
+    drop(base);
+    let solver = view.get_solver();
+    let texts: Vec<_> = (0..solver.elements().len())
+        .map(|index| solver.get_element_text(index))
+        .collect();
+    assert!(texts.contains(&"page 7"), "{texts:?}");
+}
+
 // Runs the requests guest in three hidden Views against a router that sends a message every 20 ms, renders a View only when
 // its wake rule is due, and prints the renders and the instructions of one hidden render against the 833,000 that the budget
 // of a key gives one View and the 277,000 it gives each of three
@@ -2411,7 +2511,7 @@ fn measure_hidden_views_with_a_stream() {
         let LoadPayload::Load(outcome) = payload else {
             panic!("the network thread reports an image");
         };
-        assert!(view.finish_load(outcome, &mut pins));
+        assert!(view.finish_load(outcome, &mut pins, false));
         loaded += 1;
     }
     for view in &mut views {
@@ -2491,7 +2591,7 @@ fn showcase_served_by_nakd_opens_the_tab_of_its_route_and_its_link_keeps_the_ins
         let LoadPayload::Load(outcome) = payload else {
             panic!("the network thread reports an image");
         };
-        view.finish_load(outcome, pins)
+        view.finish_load(outcome, pins, false)
     };
     let has_text = |view: &View, text: &str| {
         let solver = view.get_solver();
@@ -2557,7 +2657,7 @@ fn showcase_served_by_nakd_at_a_fragment_draws_that_section_under_its_bar_in_its
     let LoadPayload::Load(outcome) = payload else {
         panic!("the network thread reports an image");
     };
-    assert!(view.finish_load(outcome, &mut pins));
+    assert!(view.finish_load(outcome, &mut pins, false));
     let viewport = FrameContext {
         viewport_w: 1280,
         viewport_h: 800,
@@ -2675,7 +2775,7 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
         if is_held {
             match result.payload {
                 LoadPayload::Load(outcome) => {
-                    view.finish_load(outcome, &mut build_memory_pins());
+                    view.finish_load(outcome, &mut build_memory_pins(), false);
                 }
                 LoadPayload::Symbol(table) => view.finish_symbol_table(table),
                 LoadPayload::Call(call) => {

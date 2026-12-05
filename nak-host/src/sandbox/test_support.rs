@@ -24,7 +24,7 @@ use nak_abi::frame::{
 };
 use nak_abi::nak_file::{
     MIN_FRAME_ARENA_SIZE, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
-    SectionLayout, TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_TITLE,
+    SectionLayout, TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE,
 };
 use nak_abi::queue::{OP_CANCEL, OP_NAVIGATE_ROUTE, Sqe};
 use nak_pack::{PublisherKeyFile, parse_publisher_key_file, rotate_key};
@@ -216,6 +216,15 @@ pub(crate) fn read_doom_image() -> Option<Vec<u8>> {
     let image = fs::read(&path)
         .unwrap_or_else(|error| panic!("{DOOM_IMAGE_VARIABLE} names {}: {error}", path.display()));
     Some(image)
+}
+
+/// `image` with the empty record that asks a server for the reply of its route, signed again. The image holds records
+/// of lower tags only.
+pub(crate) fn add_prefetch_record(image: &[u8]) -> Vec<u8> {
+    let tag = TLV_TAG_PREFETCH_ROUTE.to_le_bytes();
+    let mut image = [image, &tag[..], &0u32.to_le_bytes()[..]].concat();
+    resign(&mut image);
+    image
 }
 
 pub(crate) fn signed_image(header: NakHeader, payload: &[u8]) -> Vec<u8> {

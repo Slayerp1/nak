@@ -218,6 +218,23 @@ impl Conn {
         }
     }
 
+    pub(super) fn grant_claimed_window(&mut self, stream: StreamKey, window: u32, now: Instant) {
+        match (&mut self.link, stream) {
+            (Link::Tcp(tcp), StreamKey::Tcp(stream)) => {
+                (tcp.link.mux_mut()).on_bytes_consumed(stream, 0, window, true, now);
+            }
+            (Link::Quic(quic), StreamKey::Quic(stream)) => {
+                let window = if window > MAX_STREAM_CHUNK_LEN {
+                    window.max(MIN_RAISED_STREAM_WINDOW)
+                } else {
+                    window
+                };
+                let _ = (quic.connection.recv_stream(stream)).set_window(VarInt::from_u32(window));
+            }
+            _ => {}
+        }
+    }
+
     /// Sets the remaining read allowance of a QUIC `stream` to `demand` bytes and drains up to that limit immediately,
     /// because `quinn-proto` fires `Readable` only when a peer frame arrives. TCP streams buffer within their mux credit
     /// without emitting signals here.

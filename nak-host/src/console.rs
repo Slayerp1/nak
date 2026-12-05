@@ -35,6 +35,13 @@ impl ConsoleLog {
         });
     }
 
+    /// Puts the lines of `later` after these, the newest `CONSOLE_LINES` of both.
+    pub fn append(&mut self, later: Self) {
+        self.lines.extend(later.lines);
+        let extra = self.lines.len().saturating_sub(CONSOLE_LINES);
+        self.lines.drain(..extra);
+    }
+
     pub fn lines(&self) -> &VecDeque<ConsoleLine> {
         &self.lines
     }

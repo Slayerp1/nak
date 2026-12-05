@@ -1777,6 +1777,7 @@ mod lines;
 mod measure;
 mod memory;
 mod parity;
+mod prefetch;
 mod routes;
 mod starvation;
 mod streams;

@@ -80,7 +80,7 @@ pub(crate) fn play_job(data: &[u8]) {
                 assert!(is_call);
                 return;
             }
-            JobProgress::Done(Reply::Image { body, slug }) => {
+            JobProgress::Done(Reply::Image { body, slug, .. }) => {
                 assert!(is_valid_slug(slug.as_bytes()));
                 assert!(body.len() as u64 <= MAX_IMAGE_SIZE);
                 assert_eq!(FLIGHT1_RESPONSE_SIZE + slug.len() + body.len(), fed);

@@ -46,10 +46,11 @@ impl Query {
 
     /// Declares `request` for this frame, cancelling any different in-flight request and clearing previous [`Query::data`]
     /// when the request changes. While waiting for room or in flight without existing `Ok` data on screen, requests
-    /// `FRAME_OUTPUT_HOLD` for up to `MAX_HOLD_US` (250 ms) from when the request started so fast responses skip the
-    /// loading state. Refreshes after [`Query::invalidate`] keep existing `Ok` data visible without holding. The Host
-    /// holds a frame that answers a click, a key or a navigation and the frame right after it, and shows the loading state
-    /// of a frame that a timer or another answer runs at once.
+    /// `FRAME_OUTPUT_HOLD` so the Host holds the previous frame for `clamp(rtt + 40 ms, 100 ms, 250 ms)` (capped at
+    /// `MAX_HOLD_US`) from when the request started so fast responses skip the loading state. Refreshes after
+    /// [`Query::invalidate`] keep existing `Ok` data visible without holding. The Host holds only a frame that answers
+    /// a click, a key, a pointer button, or a navigation and the frame right after it (the opening frame of a load
+    /// stays unheld), and shows the loading state of a frame that a timer or another answer runs at once.
     pub fn fetch<'a>(&mut self, ui: &mut Ui, request: impl IntoRequest<'a>) {
         self.fetch_with(ui, request.into_request(), false);
         if let Some(index) = self.find() {

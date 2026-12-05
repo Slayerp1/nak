@@ -46,7 +46,9 @@ const JOB_CANCELLED: u8 = 2;
 /// missing apps, and conflicts with `--upstream` are reported when `Server::start` runs.
 ///
 /// A `QUERY` without a matching route reads a static file, while an `ACTION` or `STREAM` without one answers
-/// `NotFound`. `Reply` and `AppError` bodies are capped at 16 MiB (`TRANSPORT_ERR_OVERSIZED` above that).
+/// `NotFound`. Apps declaring `prefetch_route = true` also run a matching `.query` route on load (with no metadata and
+/// no body, and `req.is_0rtt()` reflecting whether the load ran in 0-RTT). `Reply` and `AppError` bodies are capped at
+/// 16 MiB (`TRANSPORT_ERR_OVERSIZED` above that).
 #[derive(Default)]
 pub struct Router {
     routes: Vec<Route>,
@@ -62,7 +64,8 @@ impl Router {
     }
 
     /// Adds a `QUERY` route. A query is eligible for 0-RTT, so a handler that needs 1-RTT returns
-    /// `Reply::retry_1rtt()` when `req.is_0rtt()`.
+    /// `Reply::retry_1rtt()` when `req.is_0rtt()`. Also handles route prefetches for apps declaring
+    /// `prefetch_route = true` (with no metadata and no body).
     pub fn query(
         self,
         pattern: &str,
@@ -103,7 +106,8 @@ impl Router {
         self.add_route(CallOp::Stream, pattern, handler)
     }
 
-    /// Mounts the routes of the app `slug`, whose `.nak` sits in the served folder.
+    /// Mounts the routes of the app `slug`, whose `.nak` sits in the served folder. Apps mount on the top `Router`
+    /// only, and mounting an app that also has an `--upstream` of the same slug fails at start.
     pub fn app(mut self, slug: &str, router: Router) -> Self {
         self.apps.push((slug.to_owned(), router));
         self

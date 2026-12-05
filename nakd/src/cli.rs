@@ -405,11 +405,15 @@ fn format_help(binary: &str, has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
-        "                                  and its static files stay unserved. With a prefix, requests under it go to the upstream and"
+        "                                  and its static files stay unserved, apart from any --static prefix of that app. With a prefix,"
     );
     let _ = writeln!(
         help,
-        "                                  files under it stay unserved. Plain nak/1 over TCP or a Unix socket (see nakd/README.md)"
+        "                                  requests under it go to the upstream and files under it stay unserved."
+    );
+    let _ = writeln!(
+        help,
+        "                                  Plain nak/1 over TCP or a Unix socket (see nakd/README.md)"
     );
     let _ = writeln!(
         help,

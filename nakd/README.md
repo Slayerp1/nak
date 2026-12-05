@@ -17,32 +17,45 @@ Depend on `nakd` from a standard Rust binary crate:
 nakd = { path = "../nakd" }
 ```
 
-Register `.query`, `.action`, and `.stream` routes on `Router` and pass it to `nakd::run`:
+Register `.query`, `.action`, and `.stream` routes on `Router` and pass it to `nakd::run` (or configure startup programmatically with `ServeOptions`, `Site::prepare`, and `Server::start`):
 
 ```rust
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use nakd::{AppError, CONTENT_UTF8, Reply, Request, Router, StreamWriter};
 
 fn main() -> ExitCode {
+    let subscribers: Arc<Mutex<Vec<StreamWriter>>> = Arc::default();
+    let subs = Arc::clone(&subscribers);
+
     let notes = Router::new()
-        .query("/", |_req: &Request| Ok(Reply::text("hello")))
+        .query("/items/:id", |req: &Request| {
+            let id = req.param("id").unwrap_or_default();
+            Ok(Reply::text(format!("item {id}")).with_code(200))
+        })
         .action("/items", |req: &Request| {
             if req.body().is_empty() {
                 return Err(AppError::new(400).with_body(CONTENT_UTF8, "empty item"));
             }
             Ok(Reply::bytes(req.body().clone()))
         })
-        .stream("/events", CONTENT_UTF8, |_req, writer: StreamWriter| {
+        .stream("/events", CONTENT_UTF8, move |_req, writer: StreamWriter| {
             let _ = writer.try_send_msg("ready");
+            // Keep the writer alive to push later from any thread (dropping it sends FIN).
+            subs.lock().unwrap().push(writer);
             Ok(())
         });
 
-    let router = Router::new().app("notes", notes);
+    let router = Router::new().app("notes", notes).router_workers(4);
     nakd::run(std::env::args_os(), router)
 }
 ```
 
-Routes on the top `Router` serve `index.nak`, while `.app("notes", sub)` mounts routes for `notes.nak`. Unmatched `QUERY` calls fall through to static files inside the served folder. Unmatched `ACTION` and `STREAM` calls answer `NotFound`. Run your binary with the flags of `nakd`, such as `--key dev.key <dir>`.
+* **Mounting and fallthrough:** Routes on the top `Router` serve `index.nak` (or a single `.nak` file target), while `.app("notes", sub)` mounts routes for `notes.nak` on the top `Router` only. Unmatched `QUERY` calls fall through to static files inside the served folder, while unmatched `ACTION` and `STREAM` calls answer `NotFound`. `ui.image_path` sends a `QUERY` that a matching `.query` route can answer (capped at `16 MiB` by `Reply`, against `512 MiB` from static files or an upstream).
+* **Route patterns and `Request`:** Patterns support static segments, named `:param` segments, and a trailing `/*rest` segment. Matching ranks static segments over named ones over `*rest`, with ties going to the route added first. Handlers inspect `Request` via `path()`, `param(name)`, `query_param(name)`, `peer_ip()`, `meta_get(key)`, `body()`, `content_type()`, and `is_0rtt()`, and answer with `Reply::text`, `Reply::bytes`, `Reply::new`, `Reply::with_code`, or `Reply::retry_1rtt()`. Call `.router_workers(n)` on the top `Router` to override the default router thread count (`available_parallelism` clamped to `2..=16`).
+* **Streams:** `StreamWriter` is `Send + Sync`, so a shared hub can store writers and push from any thread with `try_send_msg` (for `Stream::next_msg`) or `try_send_chunk` (for `Stream::next_chunk`). Dropping a `StreamWriter` finishes the stream with `FIN` once queued bytes drain. `SendError::Full` means the per-stream `512 KiB` queue is full, `SendError::Busy` means server memory is at its cap, `SendError::Oversized` means the item exceeds `512 KiB` (including the 4-byte length prefix for messages), and `SendError::Closed` (or `writer.is_closed()`) means the client disconnected or cancelled the stream.
+
+Run your binary with the flags of `nakd`, such as `--key dev.key <dir>` (or `--key dev.key app.nak`).
 
 ## 2. Upstream Backend Protocol (`--upstream` and `--static`)
 
@@ -65,13 +78,13 @@ Under a `--static` prefix:
 * `QUERY` calls read files inside the folder of the prefix, and `ACTION` and `STREAM` calls answer `NotFound`.
 * A path that leaves that folder through `..` or a link answers `NotFound`.
 * Requests of other apps still find `<dir>/<slug>` hidden, the folder of the prefix included.
-* The route of an app that declares `prefetch_route = true` gets no reply behind the image.
+* A route under a `--static` prefix gets no prefetched reply behind the app image even when the app declares `prefetch_route = true`.
 
 Startup fails on a `--static` whose app has no `--upstream` without a prefix. It also fails on two prefixes of one app where one contains the other.
 
-`<addr>` is an IP literal with a non-zero port (`127.0.0.1:9001` or `[::1]:9001`) or `unix:/absolute/path` on Unix.
+`<addr>` is an IP literal with a non-zero port (`127.0.0.1:9001` or `[::1]:9001`) or `unix:/absolute/path` on Unix. `nakd` does not resolve host names and refuses unspecified (`0.0.0.0`, `::`), multicast, and broadcast addresses.
 
-The client sends the slug apart from the route, so the upstream receives the route without `/<slug>`. Opening `nak://host/gallery/album?tag=cats` on `gallery.nak` sends `/album?tag=cats` to the upstream. Apps declaring `prefetch_route = true` trigger a parallel `WIRE_OP_QUERY` (`body_len = 0`) when their route hits `--upstream`.
+The client sends the slug apart from the route, so the upstream receives the route without `/<slug>`. Opening `nak://host/gallery/album?tag=cats` on `gallery.nak` sends `/album?tag=cats` to the upstream. Apps declaring `prefetch_route = true` trigger a parallel `QUERY` (with empty `meta` and `body_len = 0`, carrying `is_0rtt` / `nak-early-data` if the load used 0-RTT) whenever their route hits `--upstream` or a matching `Router` `.query` route.
 
 ## 3. Request Layout (`nakd` to Upstream)
 
@@ -138,3 +151,34 @@ Write one 12-byte little-endian `ResponseHeader` (Python `struct` format `"<BBHI
 * Loop reading requests until EOF on sockets whose responses used a finite `body_len_hint`.
 * Before rejecting a large `ACTION` early, drain `body_len` bytes or call `shutdown(SHUT_WR)` and read until EOF. Closing with unread bytes in the OS receive buffer sends a TCP `RST` that drops your response.
 * `nakd` closes a cancelled or evicted TCP socket with `SO_LINGER = 0` (`RST`). A socket that the upstream closed first, and an idle socket at its `25 s` limit, close normally. Treat `ECONNRESET` at a request boundary or in a cancelled stream write as a normal disconnect.
+
+### Minimal Python 3 Upstream Example
+
+```python
+import socket, struct
+
+def recv_exact(conn, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+srv = socket.create_server(("127.0.0.1", 9001), reuse_address=True)
+while True:
+    conn, _ = srv.accept()
+    with conn:
+        while (hdr := recv_exact(conn, 16)) is not None:
+            _ver, op, _flags, _ct, _slug, path_len, meta_len, body_len = struct.unpack("<BBHHHHHI", hdr)
+            payload = recv_exact(conn, path_len + meta_len + body_len)
+            if payload is None:
+                break
+            path = payload[:path_len].decode("utf-8")
+            if op == 4:  # WIRE_OP_QUERY
+                body = f"hello from {path}".encode("utf-8")
+                conn.sendall(struct.pack("<BBHII", 0, 0, 1, 0, len(body)) + body)
+            else:
+                conn.sendall(struct.pack("<BBHII", 2, 0, 0, 9, 0))  # GATEWAY_ERROR, NotFound
+```

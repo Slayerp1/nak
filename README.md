@@ -89,7 +89,7 @@ cargo run --release -p nakd -- --key dev.key .
 cargo run --release -p nak-host -- nak://127.0.0.1:9000/showcase
 ```
 
-Pass `--help` to `nak-host`, `nakd`, or `nak-pack` for all options. [`nakd/README.md`](./nakd/README.md) shows a server that embeds `nakd` and the wire of a backend behind `nakd --upstream`.
+Pass `--help` to `nak-host`, `nakd`, or `nak-pack` for all options. Apps that make origin requests (`Query`, `Action`, `Stream`, `ui.image_path`) need a `nak://` origin from `nakd`, which a local `.nak` file lacks. [`nakd/README.md`](./nakd/README.md) shows a server that embeds `nakd` and the wire of a backend behind `nakd --upstream`.
 
 ## Writing Your Own App
 
@@ -114,7 +114,7 @@ cargo doc --no-deps -p nak-sdk -p nak-ui -p nak-abi -p nakd --open
 | [`nak-sdk`](./nak-sdk) | Rust SDK for building `.nak` apps (entrypoint macro, app state, memory helpers, origin requests, and route navigation). |
 | [`nak-ui`](./nak-ui) | Immediate-mode UI builder and widgets shared by apps and the client shell. |
 | [`nak-abi`](./nak-abi) | Shared binary format, `nak/1` wire contract, and delegation types between host, daemon, and apps. |
-| [`guests`](./guests) | Separate Cargo workspace of example apps (`hello`, `counter`, `form`, `animation`, `clock`, `keys`, `showcase`, `fluid`, `responsive`, `dashboard`, `doom`, and stress tests). |
+| [`guests`](./guests) | Separate Cargo workspace of example apps (`hello`, `counter`, `form`, `animation`, `clock`, `keys`, `showcase`, `fluid`, `responsive`, `requests`, `pictures`, `plain_rust`, `dashboard`, `doom`, and stress tests). |
 
 ## Compatibility
 

@@ -84,7 +84,7 @@ nak_main!(render, state: App = App { clicks: 0 }, title = "Counter");
 
 Stateless apps can omit `state` and just write `fn render(frame: &Frame, ui: &mut Ui)` with `nak_main!(render);`.
 
-`nak_main!` also accepts optional trailing settings for metadata and memory limits:
+`nak_main!` also accepts optional trailing settings for metadata, memory limits, versioning, and route prefetching:
 
 ```rust
 nak_main!(
@@ -94,10 +94,13 @@ nak_main!(
     description = "Counts button clicks.",
     frame_arena_size = 4 * MB,
     heap_size = 8 * MB,
+    stack_size = 512 * 1024,
+    app_version = 1,
+    prefetch_route = false,
 );
 ```
 
-`title` (1 to 128 UTF-8 bytes) appears in the tab and window title bar (defaulting to the filename without `.nak`). Both `title` and `description` (1 to 512 bytes) reject control, BiDi, line separator, and private-use characters at compile time.
+`title` (1 to 128 UTF-8 bytes) appears in the tab and window title bar (defaulting to the filename without `.nak`). Both `title` and `description` (1 to 512 bytes) reject control, BiDi, line separator, and private-use characters at compile time. `prefetch_route = true` lets `nakd` send the initial route's `QUERY` reply alongside the app image so the first frame can display data immediately.
 
 `nak_main!` hashes the binary name (`CARGO_BIN_NAME`) into `app_id`, so each binary in a crate gets its own identity. Clients track `app_version` per publisher and `app_id`. `nakd` refuses a folder where two apps share an `app_id`. Give each app under one publisher key a distinct package or binary name.
 
@@ -197,13 +200,15 @@ Window resizes, wheel scrolling, and regular mouse movement do **not** run your 
 
 ### Requests to the server
 
-- **Handles:** `nak_sdk::net::Query` reads data from the origin server and `nak_sdk::net::Action` sends state changes. Store handles in the `App` struct of `nak_main!` so responses persist across frames (up to 256 active handles, each holding a 32 KiB heap buffer by default, so apps keeping more than roughly 30 handles raise `heap_size`).
-- **Reading:** Call `query.fetch(ui, "/items")` on every `render` that displays the data, and inspect `data()`, `is_loading()`, `error()`, and `error_body()` in the same frame. The Host runs `render` again when the response arrives, and changing the request cancels the previous one. While a fresh or changed `fetch` awaits data, the Host holds the previous frame on screen for up to 250 ms (`FRAME_OUTPUT_HOLD`) so fast responses skip a loading flash, whereas refreshing with `query.invalidate()` ahead of `fetch` keeps existing `Ok` data visible without holding.
+- **Origin requirement:** A local `.nak` file opened directly from disk has no network origin, so every request fails with `NetError::Transport(TransportError::NoNetworkOrigin)`. To make network calls, serve the app through `nakd` as `index.nak` or `<slug>.nak` and open its `nak://` URL.
+- **Handles, payloads, and errors:** `nak_sdk::net::Query` reads data from the origin server and `nak_sdk::net::Action` sends state changes. Store handles in the `App` struct of `nak_main!` so responses persist across frames (up to 256 active handles, each holding a 32 KiB heap buffer by default, so apps keeping more than roughly 30 handles raise `heap_size`). Responses and application error bodies arrive as `Payload` (`bytes()`, `text()`, `content_type()`, `code()`), and failures report `NetError::App(code)`, `NetError::Transport(TransportError)`, or `NetError::Cancelled`. Every handle (`Query`, `Action`, `Stream`) also exposes `is_degraded()` to report when the origin fell back from QUIC to TCP.
+- **Reading:** Call `query.fetch(ui, "/items")` on every `render` that displays the data, and inspect `data()`, `is_loading()`, `error()`, and `error_body()` in the same frame. The Host runs `render` again when the response arrives, and changing the request cancels the previous one. While a fresh or changed `fetch` awaits data without existing `Ok` data, the Host holds the previous frame for `clamp(rtt + 40 ms, 100 ms, 250 ms)` (`FRAME_OUTPUT_HOLD`) when triggered by a click, key, pointer button, or navigation (and the frame right after it) so fast responses skip a loading flash. The opening frame of a load is not held, and refreshing with `query.invalidate()` ahead of `fetch` keeps existing `Ok` data visible without holding.
+- **Prefetching the opening route:** Set `prefetch_route = true` in `nak_main!` so `nakd` runs a parallel `QUERY` for the app's opening route (via `--upstream` or a matching `Router` `.query` handler) and streams the reply alongside the app image. When a first frame queries its own route without `prefetch_route = true`, DevTools logs a hint in the `Console` tab. A prefetched reply is dropped (and resent normally) if the guest's `Query` sets `.no_0rtt()` when the load ran in 0-RTT, or `.quic_only()` when the load fell back to TCP.
 - **Live typing:** Use `query.fetch_swr(ui, req)` when a search box, filter, or control updates the request frequently and should keep previous `Ok` `data()` interactive on screen without holding while the updated query loads.
 - **Buffer sizing:** Responses exceeding 32 KiB succeed automatically on a second round trip at the reported size, and `query.reserve(bytes)` avoids that extra round trip. DevTools logs the first oversized `Query` with the exact `Query::reserve` size in the `Console` tab.
-- **Mutations:** `action.send(ui, req("/save").content_type(CONTENT_JSON), body)` (or `send_borrowed` for static and heap slices) returns `false` while an earlier request is in flight or waiting for frame capacity. For live auto-save fields, keep a dirty flag for the latest value in `App`, poll `action.take_completed()` ahead of `send`, and clear the dirty flag once `send` returns `true`. Pass `action.button_state(ui)` to `ui.button_state` for automatic `Busy` (after 150 ms) and `Success` (for 1.5 s) states.
-- **Streams.** `nak_sdk::net::Stream` subscribes to server-pushed feeds such as live updates or chat. Call `stream.open(ui, "/feed")` on every `render` that displays the stream, and read incoming data with `stream.next_chunk(ui)` for raw byte chunks or `stream.next_msg(ui)` for messages sent via `nakd`'s `StreamWriter::try_send_msg`. Each chunk or message is yielded once, and at most one read stays in flight so a stream pauses automatically on the server while the app stops reading it. Visible Views can either drain messages in a `while let` loop or take one message per frame, whereas a hidden View renders at most once per second and should drain faster feeds in a `while let` loop. Inspect `stream.is_connecting()` while waiting for the open response, `stream.is_ended()` once the stream has failed or ended with all buffered bytes read, `stream.error()` for any terminal error, and `stream.error_body()` for an application error payload returned on open. Call `stream.reconnect()` or `stream.close()` (or change the request) to open an ended stream again, and call `stream.reserve(bytes)` to raise the default 64 KiB buffer for messages larger than 64 KiB minus their 4-byte length prefix (up to 32 concurrent streams per View).
-- **Request builder:** `req(path)` supports `.param(key, value)`, `.meta(key, value)`, `.content_type(tag)`, `.timeout_ms(ms)`, `.no_0rtt()`, and `.quic_only()`, and `encode(text)` percent-encodes dynamic path segments.
+- **Mutations:** `action.send(ui, req("/save").content_type(CONTENT_JSON), body)` (or `send_borrowed` for static slices) returns `false` while an earlier request is in flight or waiting for frame capacity, and returns `true` both when queued and when it failed locally (such as `InvalidArg` or `OutOfMemory`, which then show up in `take_completed()` and `error()`). Inspect `action.is_pending()`, `action.error()`, and `action.reset()` (to cancel an in-flight action and clear its state). For live auto-save fields, keep a dirty flag for the latest value in `App`, poll `action.take_completed()` ahead of `send`, and clear the dirty flag once `send` returns `true`. Pass `action.button_state(ui)` to `ui.button_state` for automatic `Busy` (after 150 ms) and `Success` (for 1.5 s) states.
+- **Streams:** `nak_sdk::net::Stream` subscribes to server-pushed feeds such as live updates or chat. Call `stream.open(ui, "/feed")` on every `render` that displays the stream, and read incoming data with `stream.next_chunk(ui)` for raw byte chunks or `stream.next_msg(ui)` for messages sent via `nakd`'s `StreamWriter::try_send_msg` (or an `--upstream` backend). Each chunk or message is yielded once, and at most one read stays in flight so a stream pauses automatically on the server while the app stops reading it. Visible Views can either drain messages in a `while let` loop or take one message per frame, whereas a hidden View renders at most once per second and should drain faster feeds in a `while let` loop. Inspect `stream.is_connecting()` while waiting for the open response, `stream.is_ended()` once the stream has failed or ended with all buffered bytes read, `stream.error()` for any terminal error, and `stream.error_body()` for an application error payload returned on open. Call `stream.reconnect()` or `stream.close()` (or change the request) to open an ended stream again, and call `stream.reserve(bytes)` to raise the default 64 KiB buffer for messages larger than 64 KiB minus their 4-byte length prefix (up to 32 concurrent streams per View).
+- **Request builder and limits:** `req(path)` supports `.param(key, value)`, `.meta(key, value)`, `.content_type(tag)`, `.timeout_ms(ms)`, `.no_0rtt()`, and `.quic_only()`, and `encode(text)` percent-encodes dynamic path segments. `Query` and `Stream` carry no request body, `.content_type` applies to `Action::send` / `send_borrowed` only, and only `Query` is eligible for 0-RTT early data. Requests cap at 32 query parameters, 32 metadata pairs, 4096 bytes for the encoded route, 4096 packed bytes for metadata, and a 15 s default timeout (clamped to 120 s max).
 
 ### IDs, focus, and interaction
 
@@ -359,14 +364,14 @@ Unreadable or broken files fall back to the element's `bg` without failing the f
 
 ### Images by path
 
-`ui.image_path` draws a PNG, JPEG, or WebP file that the client fetches from the server of your app. The path starts with `/` and takes any text source, such as a tuple.
+`ui.image_path` draws a PNG, JPEG, or WebP file that the client fetches from the origin server as a `QUERY` (answered by a static file, a `Router` `.query` handler, or an `--upstream` backend). The path starts with `/` and takes any text source, such as a tuple.
 
 ```rust
 let thumbnail = Style::new().w(200).h(150).bg(ui.theme.bg).fit_cover();
 ui.image_path(thumbnail, ("/photos/", photo_id, ".webp"));
 ```
 
-Give the box a size, since a picture lays out at 0 by 0 until its header arrives. For a private picture, pass a signed path that your server hands out in an authenticated `Query`. An empty, overlong, or invalid path draws the element's `bg` and adds a line in DevTools under Network.
+Give the box a size, since a picture lays out at 0 by 0 until its header arrives. For a private picture, pass a signed path that your server hands out in an authenticated `Query`. An empty, overlong, or invalid path, an app opened from a local `.nak` file without an origin, or a failed fetch or decode draws the element's `bg` placeholder and adds a line in DevTools under Network.
 
 ### Responsive label-and-control row
 
@@ -398,7 +403,7 @@ ui.container(Style::new().overlay().offset(0, y - H), |ui| {
 
 ### Text and lifetimes
 
-- **Do not pass stack `&str` slices to `ui.text` or `ui.title`:** Both store only the slice's address, and the client reads the bytes after `render` returns. String literals and `static`s work directly, and numbers (`u8` to `u32`, `i8` to `i32`), `char`, `format_args!`, and tuples like `("clicks: ", count)` are copied into the frame automatically. A `&TextBuffer` works like a `&str`. For temporary stack strings or a buffer you reuse multiple times in one frame, use `ui.text_copy` or `ui.title_copy`.
+- **Do not pass stack `&str` slices to `ui.text`, `ui.title`, or `ui.image_path`:** All three store only the slice's address, and the client reads the bytes after `render` returns. String literals and `static`s work directly, and numbers (`u8` to `u32`, `i8` to `i32`), `char`, `format_args!`, and tuples like `("clicks: ", count)` or `("/photos/", id, ".webp")` are copied into the frame automatically. A `&TextBuffer` works like a `&str`. For temporary stack strings or a buffer you reuse multiple times in one frame, use `ui.text_copy`, `ui.title_copy`, or `format_args!` (for `ui.image_path`).
 
 ### IDs and watches
 

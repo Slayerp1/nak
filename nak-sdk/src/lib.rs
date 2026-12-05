@@ -12,7 +12,9 @@
 //! the `TextBuffer` of every text input included.
 //!
 //! See `nak_ui` for the layout model, the three levels of a responsive page, styles, element ids, and built-in
-//! components, and `guests/README.md` for building, signing, serving, and running the `guests/hello` example below.
+//! components, [`net`] for origin server requests (`Query`, `Action`, `Stream`) and in-app navigation (`navigate`,
+//! `replace_route`), `nak_main!` for `prefetch_route` and memory limits, and `guests/README.md` for building, signing,
+//! serving, and running the `guests/hello` example below.
 //!
 #![doc = concat!("```rust,ignore\n", include_str!("../../guests/hello/src/main.rs"), "```")]
 #![no_std]

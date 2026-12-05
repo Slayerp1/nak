@@ -116,7 +116,7 @@ impl ServerLimits {
 pub struct ServeOptions {
     /// Served folder containing `.nak` apps and static assets, or a single `.nak` file served as the root app.
     pub target    : PathBuf,
-    /// Local IP addresses to bind on both UDP (QUIC) and TCP (TLS 1.3 mux).
+    /// Local IP addresses to bind on both UDP (QUIC) and TCP (TLS 1.3 mux). At least one address is required.
     pub binds     : Vec<IpAddr>,
     /// Port to bind. Defaults to `9000` when every bind is loopback, or with `--key` a private LAN, ULA or Tailscale
     /// address, and to `443` otherwise, while `Some(0)` binds an OS-assigned ephemeral port.
@@ -168,8 +168,8 @@ pub struct Site {
 }
 
 impl Site {
-    /// Validates `options`, loads the delegation and `.nak` catalog, and checks `--upstream` specs against `now_secs`
-    /// (Unix epoch seconds).
+    /// Validates `options`, loads the delegation and `.nak` catalog, and checks `--upstream` and `--static` specs
+    /// against `now_secs` (Unix epoch seconds).
     pub fn prepare(options: &ServeOptions, now_secs: u64) -> Result<Self, String> {
         options.limits.validate()?;
         let Some(&first_bind) = options.binds.first() else {

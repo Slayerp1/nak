@@ -1,12 +1,18 @@
 //! Origin server requests (`Query`, `Action`, and `Stream`) and in-app View navigation (`navigate` and `replace_route`).
 //!
 //! [`Query`] reads data from the server the app was loaded from and [`Action`] sends state-changing requests. Both are
-//! 8-byte handles stored in the `App` state of `nak_main!` so responses persist across frames. Call [`Query::fetch`] in
-//! every `render` that displays the data, inspect [`Query::data`], [`Query::is_loading`], [`Query::error`], and
-//! [`Query::error_body`] in the same frame, and the Host runs `render` again once the response arrives. When a fresh or
-//! changed [`Query::fetch`] has not yet produced `Ok` data, it sets `FRAME_OUTPUT_HOLD` for up to 250 ms from when the
-//! request started so fast responses swap in the new view without flashing a loading state, while refreshes triggered by
-//! [`Query::invalidate`] keep existing `Ok` data visible without holding.
+//! 8-byte handles stored in the `App` state of `nak_main!` so responses persist across frames. Requests are built from
+//! a path `&str` or with [`req`] (returning a [`Request`] builder for query parameters, metadata, `content_type`,
+//! `timeout_ms`, `no_0rtt`, and `quic_only`). Responses arrive as borrowed [`Payload`] values, and failures report
+//! [`NetError`] (including [`TransportError::NoNetworkOrigin`] when an app is opened from a local `.nak` file without
+//! `nakd`). Call [`Query::fetch`] in every `render` that displays the data, inspect [`Query::data`],
+//! [`Query::is_loading`], [`Query::error`], and [`Query::error_body`] in the same frame, and the Host runs `render`
+//! again once the response arrives. When a fresh or changed [`Query::fetch`] has not yet produced `Ok` data, it sets
+//! `FRAME_OUTPUT_HOLD` so the Host holds the previous frame for `clamp(rtt + 40 ms, 100 ms, 250 ms)` when triggered by
+//! a click, key, pointer button, or navigation (and the frame right after it), skipping a loading flash on fast
+//! responses. The opening frame of a load is not held, and refreshes triggered by [`Query::invalidate`] keep existing
+//! `Ok` data visible without holding. Set `prefetch_route = true` in `nak_main!` to let `nakd` send the initial route's
+//! `Query` reply alongside the app image.
 //!
 //! Reach for [`Query::fetch_swr`] on search boxes, filters, and controls whose request changes frequently and should
 //! keep previous `Ok` data interactive on screen while the updated response loads (without holding the frame). For
@@ -19,10 +25,10 @@
 //! exceeding a `Query`'s buffer succeed automatically on a second round trip at the server's reported size, which
 //! [`Query::reserve`] avoids.
 //!
-//! [`Stream`] subscribes to a server-pushed stream from a `nakd` handler. Call [`Stream::open`] in every `render` that
-//! displays the stream and read incoming data with [`Stream::next_msg`] (or [`Stream::next_chunk`] for raw byte chunks),
-//! and the Host runs `render` again as new data arrives. Each `Stream` allocates a 64 KiB buffer, which [`Stream::reserve`]
-//! raises for larger messages.
+//! [`Stream`] subscribes to a server-pushed stream from a `nakd` `Router` handler or an `--upstream` backend. Call
+//! [`Stream::open`] in every `render` that displays the stream and read incoming data with [`Stream::next_msg`] (or
+//! [`Stream::next_chunk`] for raw byte chunks), and the Host runs `render` again as new data arrives. Each `Stream`
+//! allocates a 64 KiB buffer, which [`Stream::reserve`] raises for larger messages.
 //!
 //! Guests that omit `Query`, `Action`, `Stream`, and `navigate` drop all request tables and frame hooks at link time.
 

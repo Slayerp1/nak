@@ -10,7 +10,7 @@ use quinn_proto::{
 use nak_abi::delegation::DelegationSan;
 use nak_abi::wire::{
     ERR_BUSY, ERR_CANCELLED, Flight1RequestHeader, MAX_ROUTE_LEN, MAX_SQE_RECV_LEN,
-    MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_LEN, MUX_FILE_INITIAL_CREDIT, MUX_MAX_STREAMS,
+    MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_LEN, MUX_INITIAL_REQ_STREAM_CREDIT,
 };
 use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{
@@ -100,33 +100,29 @@ fn a_local_unknown_ca_reads_as_another_key_and_every_other_alert_as_a_tls_failur
     }
 }
 
+// Catches a request whose tail passes the 64 KiB stream window before the server admits its body, and a tail held back
+// that does not reset its stream when its job is abandoned, while the requests beside it go on
 #[test]
-fn a_request_past_the_connection_window_waits_for_credit_and_an_abandoned_tail_resets_its_stream() {
+fn the_tail_of_a_request_past_its_stream_window_waits_and_an_abandoned_tail_resets_its_stream() {
     let mut pair = QuicPair::connect();
-    let request = vec![b'r'; size_of::<Flight1RequestHeader>() + MAX_ROUTE_LEN];
-    let streams: Vec<StreamKey> = (0..MUX_MAX_STREAMS)
-        .map(|_| {
-            pair.client
-                .open(request.clone(), Bytes::new(), MUX_FILE_INITIAL_CREDIT, 0)
-                .expect("a stream under the stream limit opens")
-        })
-        .collect();
-    let held = pair.client.quic_mut().unwrap().unsent.keys().max().copied();
-    let abandoned = StreamKey::Quic(held.expect("the connection window holds back a tail"));
-    pair.client.abandon(abandoned, ERR_CANCELLED);
+    let head = vec![b'h'; size_of::<Flight1RequestHeader>() + MAX_ROUTE_LEN];
+    let body = Bytes::from(vec![b'b'; 2 * MUX_INITIAL_REQ_STREAM_CREDIT as usize]);
+    let held = pair.client.open(head.clone(), body.clone(), 0, 0).unwrap();
+    let beside = pair.client.open(head.clone(), Bytes::new(), 0, 0).unwrap();
+    let (StreamKey::Quic(held_id), StreamKey::Quic(beside_id)) = (held, beside) else {
+        unreachable!("a QUIC connection opens QUIC streams");
+    };
+    let quic = pair.client.quic_mut().unwrap();
+    let tail: usize = quic.unsent[&held_id].iter().map(Bytes::len).sum();
+    let window = MUX_INITIAL_REQ_STREAM_CREDIT as usize;
+    assert_eq!(tail, head.len() + body.len() - window);
+    assert!(!quic.unsent.contains_key(&beside_id));
+    pair.client.abandon(held, ERR_CANCELLED);
     pair.pump();
-    for stream in streams {
-        let StreamKey::Quic(id) = stream else {
-            unreachable!("a QUIC connection opens QUIC streams");
-        };
-        let received = &pair.received[&id];
-        if stream == abandoned {
-            assert!(received.is_reset, "{id}");
-        } else {
-            assert!(received.is_finished, "{id}");
-            assert_eq!(received.bytes.len(), request.len(), "{id}");
-        }
-    }
+    assert!(pair.received[&held_id].is_reset);
+    let received = &pair.received[&beside_id];
+    assert!(received.is_finished);
+    assert_eq!(received.bytes, head);
 }
 
 // Catches a QUIC stream that reads past the demand of the guest, which returns window to a server the guest does not

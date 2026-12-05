@@ -24,7 +24,10 @@ use nak_abi::wire::{
 
 use crate::catalog::Route;
 use crate::limits::pace::{PaceMark, PaceVerdict, judge_pace};
-use crate::limits::{BODY_TIMEOUT, BusyReason, LineTicket, MemoryGuard, PeerGuard, SharedLimits};
+use crate::limits::{
+    BODY_TIMEOUT, BusyReason, HEADER_TIMEOUT, LineTicket, MemoryGuard, PeerGuard,
+    RequestWindowSlot, SharedLimits,
+};
 use crate::router::{LeaseHandle, RouteMatch, RouterStart};
 use crate::static_files::{DiskRequest, STATIC_CHUNK_SIZE, StaticReader};
 use crate::stream::StreamFeed;
@@ -98,6 +101,9 @@ pub(super) struct Exchange {
     pub(super) body_flow          : BodyFlow,
     pub(super) is_recv_done       : bool,
     pub(super) is_send_done       : bool,
+    /// The request bytes the transport granted the stream from byte 0, its initial window until an upload raises it.
+    pub(super) request_credit     : usize,
+    pub(super) request_window     : Option<RequestWindowSlot>,
     request  : Vec<u8>,
     is_early : bool,
 }
@@ -123,6 +129,8 @@ impl Exchange {
             body_flow: BodyFlow::None,
             is_recv_done: false,
             is_send_done: false,
+            request_credit: MUX_INITIAL_REQ_STREAM_CREDIT as usize,
+            request_window: None,
         }
     }
 
@@ -132,6 +140,16 @@ impl Exchange {
 
     pub(super) fn is_body_parked(&self) -> bool {
         matches!(self.body_flow, BodyFlow::PausedBody(_))
+    }
+
+    /// The request credit of an upload from byte 0 while its body arrives, its wire head with its body and at least
+    /// `floor`, when that passes the initial window of the stream.
+    pub(super) fn calculate_upload_credit(&self, floor: usize) -> Option<usize> {
+        let expected = self.expected_len?;
+        let is_raised = self.is_uploading()
+            && !self.is_recv_done
+            && expected > MUX_INITIAL_REQ_STREAM_CREDIT as usize;
+        is_raised.then(|| expected.max(floor))
     }
 
     /// An upload or a parked body, whose recv half carries body bytes.
@@ -282,6 +300,7 @@ impl Exchange {
                     body_len,
                     ..
                 } = *parked;
+                self.release_raised_window();
                 self.body_flow = BodyFlow::Uploading(Box::new(Upload {
                     destination,
                     body,
@@ -391,7 +410,6 @@ impl Exchange {
             return Err(Violation);
         }
         self.expected_len = Some(expected);
-        self.header_deadline = None;
         let mut taken = Taken {
             stops_body: request.body_len > 0,
             is_parked: false,
@@ -451,14 +469,12 @@ impl Exchange {
         if self.expected_len != Some(self.received) {
             return Err(Violation);
         }
-        self.is_recv_done = true;
-        self.header_deadline = None;
+        self.end_recv();
         Ok(())
     }
 
     pub(super) fn on_recv_reset(&mut self) -> Option<u32> {
-        self.is_recv_done = true;
-        self.header_deadline = None;
+        self.end_recv();
         // A reset before the last byte cancels an upload, and a start that waits at its gate goes whole with it
         let is_cancelled = matches!(
             self.body_flow,
@@ -472,6 +488,24 @@ impl Exchange {
         }
         self.end_send();
         Some(ERR_CANCELLED)
+    }
+
+    /// Ends the recv half and gives back its slot at once, so a stream of the same batch finds it.
+    pub(super) fn end_recv(&mut self) {
+        self.is_recv_done = true;
+        self.request_window = None;
+        self.header_deadline = None;
+    }
+
+    /// @SECURITY The header deadline runs from the first byte of a request until its body starts receiving or its recv
+    /// half ends, so a parsed head that holds its FIN gives its slot back at `HEADER_TIMEOUT`. A body that receives runs
+    /// on its body or gate deadline, and an upload whose last byte came without FIN gets the header deadline from then.
+    pub(super) fn arm_header_deadline(&mut self, now: Instant) {
+        if self.is_recv_done || self.is_receiving_body() {
+            self.header_deadline = None;
+        } else {
+            self.header_deadline.get_or_insert(now + HEADER_TIMEOUT);
+        }
     }
 
     pub(super) fn end_send(&mut self) {
@@ -601,7 +635,8 @@ impl Exchange {
     // @INVARIANT `InFlight` charges the chunk a disk thread reads, while the bytes of an upload and of a router job sit
     // in their `MemoryGuard`, so those states do not add to this sum and their bytes count once. The head and the buffer
     // of a parked body stay outside the counter inside the window of its stream, as the unread bytes of a QUIC stream
-    // do, so its need stays its charged head with its whole body
+    // do, so its need stays its charged head with its whole body. A granted window counts only for the bytes that used
+    // it, and the slots of `RequestWindowSlot` bound the windows granted
     fn heap_bytes(&self) -> usize {
         let flow = match &self.body_flow {
             BodyFlow::InFlight(_) => STATIC_CHUNK_SIZE,
@@ -609,6 +644,14 @@ impl Exchange {
             _ => 0,
         };
         self.request.capacity() + self.heap_response_bytes() + flow
+    }
+
+    /// @SECURITY A body of 64 KiB or less reserves its head and body only, inside the initial window of its stream, so
+    /// it keeps its slot until its request half closes.
+    fn release_raised_window(&mut self) {
+        if self.expected_len > Some(MUX_INITIAL_REQ_STREAM_CREDIT as usize) {
+            self.request_window = None;
+        }
     }
 
     fn waiting_bytes(&self) -> usize {
@@ -711,6 +754,7 @@ impl Exchange {
         taken.stops_body = false;
         match reserved {
             Ok(memory) => {
+                self.release_raised_window();
                 self.body_flow = BodyFlow::Uploading(Box::new(Upload {
                     destination,
                     body: Vec::new(),

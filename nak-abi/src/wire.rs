@@ -172,8 +172,11 @@ pub const MUX_MAX_DATA_PAYLOAD: u32 = 65_536;
 pub const MUX_MAX_STREAMS: usize = 128;
 /// Initial per-stream request credit granted by the server on TCP mux open (64 KiB).
 pub const MUX_INITIAL_REQ_STREAM_CREDIT: u32 = 65_536;
-/// Initial connection-wide request credit granted by the server on TCP mux open (512 KiB).
-pub const MUX_INITIAL_REQ_CONN_CREDIT: u32 = 524_288;
+/// Initial connection-wide request credit granted by the server on TCP mux open, the largest field of a frame. The
+/// credit of each stream bounds what a connection holds unread.
+pub const MUX_INITIAL_REQ_CONN_CREDIT: u32 = MUX_MAX_FIELD;
+/// Request credit of a stream whose body the server admitted, the largest head with the largest body.
+pub const MUX_MAX_REQ_STREAM_CREDIT: u32 = MAX_REQUEST_HEADERS_BYTES + MAX_SQE_SEND_BYTES_PER_FRAME;
 /// Maximum response credit a client grants one stream (one byte past `MAX_SQE_RECV_LEN` to detect oversize).
 pub const MUX_MAX_RESP_STREAM_CREDIT: u32 = MAX_SQE_RECV_LEN + 1;
 /// Initial response credit granted for static file transfers (one stream chunk plus one sentinel byte).
@@ -917,6 +920,8 @@ const _: () = {
     assert!(MUX_MAX_RESP_STREAM_CREDIT <= MUX_MAX_FIELD);
     assert!(MUX_MAX_DATA_PAYLOAD <= MUX_MAX_FIELD);
     assert!(MUX_INITIAL_REQ_STREAM_CREDIT >= MAX_REQUEST_HEADERS_BYTES);
+    assert!(MUX_INITIAL_REQ_STREAM_CREDIT <= MUX_MAX_REQ_STREAM_CREDIT);
+    assert!(MUX_MAX_REQ_STREAM_CREDIT <= MUX_INITIAL_REQ_CONN_CREDIT);
     assert!(MAX_CATALOG_SIZE <= u32::MAX as usize);
 };
 

@@ -36,8 +36,9 @@ use nak_transport::{
 use crate::catalog::Catalog;
 use crate::limits::clock::{WINDOW_LEN, calculate_boundary, calculate_window};
 use crate::limits::{
-    AskId, HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, IpCounters, IpKey, LineTicket, MemoryGuard,
-    PeerGuard, QuicDecision, Refusal, RejectionReason, SharedLimits, TicketPlace, UPSTREAM_TIMEOUT,
+    AskId, BusyReason, HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, IpCounters, IpKey, LineTicket,
+    MemoryGuard, PeerGuard, QuicDecision, Refusal, RejectionReason, SharedLimits, TicketPlace,
+    UPSTREAM_TIMEOUT,
 };
 use crate::router::{Router, RouterJob};
 use crate::startup::{ServerSizing, Site};
@@ -69,6 +70,10 @@ const TRACKED_CHUNK_OVERHEAD: usize = 128;
 const MAX_DIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
 const QUIC_CRYPTO_ERROR_START: u64 = 0x0100;
 const QUIC_CRYPTO_ERROR_END: u64 = 0x01FF;
+/// The smallest upload window past `MUX_INITIAL_REQ_STREAM_CREDIT` whose `MAX_STREAM_DATA` `quinn-proto` sends at once,
+/// since it sends one only for a raise of an eighth of the new window.
+const MIN_RAISED_REQ_WINDOW: usize =
+    (MUX_INITIAL_REQ_STREAM_CREDIT + MUX_INITIAL_REQ_STREAM_CREDIT / 7) as usize;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct TcpId(pub(crate) usize);
@@ -1085,7 +1090,7 @@ impl ServerCore {
                                         .connection
                                         .recv_stream(timeout.key)
                                         .stop(VarInt::from_u32(ERR_BODY_IGNORED));
-                                    exchange.is_recv_done = true;
+                                    exchange.end_recv();
                                 }
                                 peer.write_stream(handle, timeout.key, &mut self.jobs, now, false);
                             }
@@ -1129,7 +1134,7 @@ impl ServerCore {
                             && !exchange.is_recv_done
                         {
                             peer.link.mux_mut().stop_recv(timeout.key, ERR_BODY_IGNORED);
-                            exchange.is_recv_done = true;
+                            exchange.end_recv();
                         }
                     }
                     let has_answers = !answered.is_empty();
@@ -1571,7 +1576,18 @@ impl ServerCore {
                 return;
             }
         }
-        peer.link.mux_mut().set_credit_paused(false);
+        let mux = peer.link.mux_mut();
+        mux.set_credit_paused(false);
+        let now = mux.last_activity();
+        for (&stream_id, exchange) in &mut peer.exchanges {
+            if exchange.expected_len.is_some()
+                && !exchange.is_recv_done
+                && !exchange.is_body_parked()
+            {
+                let window = raise_tcp_request_credit(exchange);
+                mux.on_bytes_consumed(stream_id, 0, window, false, now);
+            }
+        }
         if peer.link.mux().has_pending_write() {
             self.enqueue_tcp(id);
         }
@@ -2575,7 +2591,7 @@ impl QuicPeer {
                         .connection
                         .recv_stream(id)
                         .stop(VarInt::from_u32(ERR_BODY_IGNORED));
-                    exchange.is_recv_done = true;
+                    exchange.end_recv();
                 }
                 self.write_stream(handle, id, jobs, now, false);
             }
@@ -2618,7 +2634,18 @@ impl QuicPeer {
                     if is_early {
                         self.guard.bind_early_ip(self.gates.ip_key, now);
                     }
-                    self.exchanges.insert(id, Exchange::new(is_early));
+                    // @SECURITY The window of a request half is granted at its open, so an address past its slots gets
+                    // `Busy` before a byte of the stream is read
+                    let Some(slot) = self.guard.try_take_request_window() else {
+                        let _ = (self.connection.recv_stream(id))
+                            .stop(VarInt::from_u32(ERR_BODY_IGNORED));
+                        let _ = (self.connection.send_stream(id)).reset(VarInt::from_u32(ERR_BUSY));
+                        self.guard.record_busy(BusyReason::RequestWindow, now);
+                        continue;
+                    };
+                    let mut exchange = Exchange::new(is_early);
+                    exchange.request_window = Some(slot);
+                    self.exchanges.insert(id, exchange);
                     self.read_stream(handle, id, backends, jobs, now)?;
                 }
             }
@@ -2644,7 +2671,7 @@ impl QuicPeer {
                             .connection
                             .recv_stream(id)
                             .stop(VarInt::from_u32(ERR_BODY_IGNORED));
-                        exchange.is_recv_done = true;
+                        exchange.end_recv();
                     }
                     exchange.end_send();
                 }
@@ -2737,13 +2764,23 @@ impl QuicPeer {
         }
         let _ = chunks.finalize();
         outcome?;
+        // @SECURITY `quinn-proto` rolls the window ahead of each read, so every read sets it to the credit of the exchange
+        // less its bytes read, and `MAX_STREAM_DATA` stays at that credit from byte 0
+        if let Some(credit) = exchange.calculate_upload_credit(MIN_RAISED_REQ_WINDOW) {
+            exchange.request_credit = credit;
+        }
+        if !exchange.is_recv_done {
+            let rest = exchange.request_credit.saturating_sub(exchange.received);
+            let window = VarInt::from_u64(rest as u64).unwrap_or(VarInt::MAX);
+            let _ = self.connection.recv_stream(id).set_window(window);
+        }
         if let Some(code) = send_reset {
             let _ = self
                 .connection
                 .send_stream(id)
                 .reset(VarInt::from_u32(code));
-        } else if !exchange.is_recv_done && exchange.expected_len.is_none() {
-            exchange.header_deadline.get_or_insert(now + HEADER_TIMEOUT);
+        } else {
+            exchange.arm_header_deadline(now);
         }
         if let Some(parsed) = parsed {
             if parsed.stops_body && !exchange.is_recv_done {
@@ -2751,7 +2788,7 @@ impl QuicPeer {
                     .connection
                     .recv_stream(id)
                     .stop(VarInt::from_u32(ERR_BODY_IGNORED));
-                exchange.is_recv_done = true;
+                exchange.end_recv();
             }
             let has_answer = self.gates.dispatch_start(
                 &mut self.exchanges,
@@ -2844,7 +2881,7 @@ impl QuicPeer {
                     .connection
                     .recv_stream(id)
                     .stop(VarInt::from_u32(ERR_BODY_IGNORED));
-                exchange.is_recv_done = true;
+                exchange.end_recv();
             }
             if is_upload {
                 self.write_stream(handle, id, jobs, now, false);
@@ -2879,7 +2916,7 @@ impl QuicPeer {
                     .connection
                     .recv_stream(id)
                     .stop(VarInt::from_u32(ERR_BODY_IGNORED));
-                exchange.is_recv_done = true;
+                exchange.end_recv();
             }
             forget_if_done(&mut self.exchanges, id);
         }
@@ -3059,7 +3096,7 @@ impl TcpPeer {
         match exchange.finish_body(outcome) {
             Ok(true) if is_retry && !exchange.is_recv_done => {
                 self.link.mux_mut().stop_recv(stream_id, ERR_BODY_IGNORED);
-                exchange.is_recv_done = true;
+                exchange.end_recv();
             }
             Ok(_) => {}
             Err(code) => {
@@ -3071,7 +3108,7 @@ impl TcpPeer {
         }
     }
 
-    // @INVARIANT Partial request headers stay unconsumed in `TcpMux` against the 512 KB window until parsed
+    // @INVARIANT Partial request headers stay unconsumed in `TcpMux` against the initial window of their stream until parsed
     fn handle_event(
         &mut self,
         id: TcpId,
@@ -3083,7 +3120,15 @@ impl TcpPeer {
     ) -> Result<(), Violation> {
         match event {
             MuxEvent::Headers { stream_id, payload } => {
+                let Some(slot) = self.guard.try_take_request_window() else {
+                    let mux = self.link.mux_mut();
+                    mux.stop_recv(stream_id, ERR_BODY_IGNORED);
+                    mux.reset_send(stream_id, ERR_BUSY);
+                    self.guard.record_busy(BusyReason::RequestWindow, now);
+                    return Ok(());
+                };
                 let mut exchange = Exchange::new(false);
+                exchange.request_window = Some(slot);
                 exchange.is_send_done = stopped.is_some_and(|ids| ids.contains(&stream_id));
                 self.exchanges.insert(stream_id, exchange);
                 self.take(id, stream_id, &payload, backends, jobs, now)?;
@@ -3124,7 +3169,7 @@ impl TcpPeer {
                     }
                     if exchange.is_receiving_body() && !exchange.is_recv_done {
                         self.link.mux_mut().stop_recv(stream_id, ERR_BODY_IGNORED);
-                        exchange.is_recv_done = true;
+                        exchange.end_recv();
                     }
                     exchange.end_send();
                 }
@@ -3181,6 +3226,7 @@ impl TcpPeer {
             // mark comes before the consume, which a paused credit holds for a stream without it
             mux.skip_credit_pause(stream_id);
         }
+        let window = raise_tcp_request_credit(exchange);
         if was_parsed || taken.is_some() {
             let consumed = if was_parsed {
                 bytes.len()
@@ -3188,22 +3234,16 @@ impl TcpPeer {
                 exchange.received
             };
             if !exchange.is_body_parked() {
-                mux.on_bytes_consumed(
-                    stream_id,
-                    consumed as u32,
-                    MUX_INITIAL_REQ_STREAM_CREDIT,
-                    false,
-                    now,
-                );
+                let is_admission = !was_parsed && exchange.is_uploading();
+                mux.on_bytes_consumed(stream_id, consumed as u32, window, is_admission, now);
             }
-        } else if !exchange.is_recv_done {
-            exchange.header_deadline.get_or_insert(now + HEADER_TIMEOUT);
         }
+        exchange.arm_header_deadline(now);
         let mut start = None;
         if let Some(taken) = taken {
             if taken.stops_body && !exchange.is_recv_done {
                 mux.stop_recv(stream_id, ERR_BODY_IGNORED);
-                exchange.is_recv_done = true;
+                exchange.end_recv();
             }
             start = taken.start;
         }
@@ -3236,13 +3276,8 @@ impl TcpPeer {
         };
         let mux = self.link.mux_mut();
         mux.skip_credit_pause(stream_id);
-        mux.on_bytes_consumed(
-            stream_id,
-            exchange.received as u32,
-            MUX_INITIAL_REQ_STREAM_CREDIT,
-            false,
-            now,
-        );
+        let window = raise_tcp_request_credit(exchange);
+        mux.on_bytes_consumed(stream_id, exchange.received as u32, window, true, now);
         let start = exchange.finish_upload();
         self.gates.dispatch_start(
             &mut self.exchanges,
@@ -3302,7 +3337,7 @@ impl TcpPeer {
             }
             if !exchange.is_recv_done {
                 mux.stop_recv(stream_id, ERR_BODY_IGNORED);
-                exchange.is_recv_done = true;
+                exchange.end_recv();
             }
             forget_if_done(&mut self.exchanges, stream_id);
             self.sync_memory();
@@ -3321,7 +3356,7 @@ impl TcpPeer {
             exchange.end_send();
             if !exchange.is_recv_done {
                 self.link.mux_mut().stop_recv(stream_id, ERR_BODY_IGNORED);
-                exchange.is_recv_done = true;
+                exchange.end_recv();
             }
             forget_if_done(&mut self.exchanges, stream_id);
         }
@@ -3429,6 +3464,16 @@ fn classify_quic_error(error: &ConnectionError) -> RejectionReason {
         }
         _ => RejectionReason::TlsOrAlpn,
     }
+}
+
+/// Raises the credit of a TCP upload from byte 0 to its wire head with its body, and returns the desired window of the
+/// stream, the rest of the credit of its exchange. Later bytes shrink that rest with the window they use, so the total
+/// granted from byte 0 stays at the credit.
+fn raise_tcp_request_credit(exchange: &mut Exchange) -> u32 {
+    if let Some(credit) = exchange.calculate_upload_credit(0) {
+        exchange.request_credit = credit;
+    }
+    exchange.request_credit.saturating_sub(exchange.received) as u32
 }
 
 fn update_timer<K: Copy + Ord>(

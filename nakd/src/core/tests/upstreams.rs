@@ -1063,7 +1063,7 @@ fn a_request_at_the_socket_gate_answers_timeout_at_sixty_seconds_and_a_reset_can
 }
 
 #[test]
-fn a_parked_body_answers_timeout_at_its_deadline_with_its_body_stopped_and_a_request_at_the_socket_gate_keeps_its_recv_half()
+fn a_parked_body_answers_timeout_at_its_deadline_with_its_body_stopped_beside_a_request_at_the_socket_gate()
  {
     let timeout = Seen::Done(build_gateway_error(TRANSPORT_ERR_TIMEOUT));
     let gated_request = [
@@ -1072,16 +1072,13 @@ fn a_parked_body_answers_timeout_at_its_deadline_with_its_body_stopped_and_a_req
     ]
     .concat();
     let parked_head = build_request(WIRE_OP_ACTION, b"", b"/r", b"", 1 << 20);
-    let path = [b"/".as_slice(), &[b'p'; MAX_ROUTE_LEN - 1]].concat();
-    let meta = build_meta(b"k", &vec![b'v'; MAX_SQE_META_LEN - 5]);
-    let probe = build_request(WIRE_OP_QUERY, b"absent", &path, &meta, 0);
     for transport in [Transport::Quic, Transport::Tcp] {
         let router = Router::new().action("/r", |_| Ok(RouteReply::text("r")));
         let mut harness = Harness::with_backends(ServerLimits::default(), router, &[PREFIXED]);
         let shared = harness.core.shared().clone();
         let mut client = Client::connect(&mut harness, transport);
         let held = hold_sockets(&shared, shared.max_upstream_sockets());
-        let gated = client.send_unfinished(&mut harness, &gated_request);
+        let gated = client.send(&mut harness, &gated_request);
         let filler = fill_memory_of_another_ip(&harness, 0);
         let before = shared.collect_counters();
         let parked = client.send_open(&mut harness, &parked_head);
@@ -1092,15 +1089,6 @@ fn a_parked_body_answers_timeout_at_its_deadline_with_its_body_stopped_and_a_req
             before,
             "{transport:?} a parked body does not move a counter"
         );
-        let held_head = match &mut client.link {
-            Link::Tcp(tcp, events) => Some(send_until_credit_runs_out(
-                &mut harness,
-                tcp,
-                events,
-                &probe,
-            )),
-            Link::Quic(_) => None,
-        };
 
         client.wait(&mut harness, BODY_TIMEOUT - Duration::from_millis(1));
         assert_eq!(count_parked_bodies(&harness), 1, "{transport:?}");
@@ -1109,9 +1097,6 @@ fn a_parked_body_answers_timeout_at_its_deadline_with_its_body_stopped_and_a_req
             Seen::Open(Vec::new()),
             "{transport:?} the parked body before its deadline"
         );
-        if let (Link::Tcp(tcp, _), Some(stream)) = (&client.link, held_head) {
-            assert!(tcp.link.mux().queued_send_len(stream) > 0);
-        }
         client.wait(&mut harness, Duration::from_millis(1));
         assert_eq!(
             client.read(&mut harness, parked),
@@ -1129,18 +1114,6 @@ fn a_parked_body_answers_timeout_at_its_deadline_with_its_body_stopped_and_a_req
             Some(false),
             "{transport:?} the body of the parked request is stopped"
         );
-        assert_eq!(
-            harness.find_recv_done(gated),
-            Some(false),
-            "{transport:?} the request at the socket gate keeps its recv half"
-        );
-        if let (Link::Tcp(tcp, _), Some(stream)) = (&client.link, held_head) {
-            assert_eq!(
-                tcp.link.mux().queued_send_len(stream),
-                0,
-                "the stop of the parked body returns its buffered bytes to the credit of the connection"
-            );
-        }
         drop((held, filler));
     }
 }
@@ -2361,7 +2334,7 @@ fn a_stop_at_the_socket_gate_frees_the_request_and_its_deadline_does_not_fire_la
         let shared = harness.core.shared().clone();
         let mut client = Client::connect(&mut harness, transport);
         let request = build_upload(WIRE_OP_ACTION, b"/pay", &vec![2u8; GATE_BODY]);
-        let (key, filler) = send_behind_closed_gate(&mut harness, &mut client, &request, false);
+        let (key, filler) = send_behind_closed_gate(&mut harness, &mut client, &request, true);
         assert!(shared.waiting_request_bytes() >= GATE_BODY, "{transport:?}");
         client.stop(&mut harness, key, ERR_VIEW_CLOSED);
         assert_eq!(shared.waiting_request_bytes(), 0, "{transport:?}");
@@ -2386,14 +2359,14 @@ fn a_stop_at_the_socket_gate_frees_the_request_and_its_deadline_does_not_fire_la
             };
         assert_eq!(
             find_exchange(&harness, &client),
-            Some((true, false, None)),
-            "{transport:?} the exchange waits for its FIN without a deadline"
+            None,
+            "{transport:?} the stopped exchange leaves the table"
         );
         drop(filler);
         client.wait(&mut harness, UPSTREAM_TIMEOUT);
         assert_eq!(
             find_exchange(&harness, &client),
-            Some((true, false, None)),
+            None,
             "{transport:?} the gate does not answer a stopped stream"
         );
         assert!(
@@ -3193,28 +3166,6 @@ fn link_folder(link: &std::path::Path, target: &std::path::Path) {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
     }
-}
-
-/// Opens streams with `head` until the credit of the connection holds the last one in the queue of the client, and
-/// returns that stream.
-fn send_until_credit_runs_out(
-    harness: &mut Harness,
-    client: &mut TcpClient,
-    events: &mut Vec<MuxEvent>,
-    head: &[u8],
-) -> u32 {
-    for _ in 0..MUX_MAX_STREAMS {
-        let stream = client
-            .link
-            .mux_mut()
-            .open_stream(head.to_vec(), MUX_FILE_INITIAL_CREDIT, true)
-            .unwrap();
-        events.extend(harness.pump_tcp(client));
-        if client.link.mux().queued_send_len(stream) > 0 {
-            return stream;
-        }
-    }
-    panic!("the credit of the connection holds {MUX_MAX_STREAMS} heads");
 }
 
 fn hold_sockets(shared: &Arc<SharedLimits>, count: usize) -> Vec<UpstreamSlot> {

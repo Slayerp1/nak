@@ -10,10 +10,7 @@ use quinn_proto::{
     TransportConfig, VarInt,
 };
 
-use nak_abi::wire::{
-    MAX_STREAM_CHUNK_LEN, MUX_INITIAL_REQ_CONN_CREDIT, MUX_INITIAL_REQ_STREAM_CREDIT,
-    MUX_MAX_STREAMS,
-};
+use nak_abi::wire::{MAX_STREAM_CHUNK_LEN, MUX_INITIAL_REQ_STREAM_CREDIT, MUX_MAX_STREAMS};
 
 use crate::{
     Clock, IDLE_TIMEOUT, ServerSessionStore, build_client_quic_tls_config,
@@ -66,7 +63,9 @@ fn wrap_server_tls(
         .max_concurrent_bidi_streams(VarInt::from_u32(MUX_MAX_STREAMS as u32))
         .max_concurrent_uni_streams(VarInt::from_u32(0))
         .stream_receive_window(VarInt::from_u32(MUX_INITIAL_REQ_STREAM_CREDIT))
-        .receive_window(VarInt::from_u32(MUX_INITIAL_REQ_CONN_CREDIT))
+        // @SECURITY The window of each request stream bounds the unread bytes of a connection, which `nakd` charges to
+        // its address while a request half stays open without a reservation
+        .receive_window(VarInt::MAX)
         .send_window(SERVER_SEND_WINDOW)
         .max_idle_timeout(Some(build_idle_timeout()))
         .datagram_receive_buffer_size(None);

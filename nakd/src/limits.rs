@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, MUX_MAX_STREAMS};
+use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, MUX_INITIAL_REQ_STREAM_CREDIT, MUX_MAX_STREAMS};
 
 use crate::core::{Ask, GATE_COUNT, Gate};
 use crate::startup::{
@@ -39,13 +39,19 @@ pub(crate) const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const REJECTION_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_EXPIRY_POLL_SECS: u64 = 365 * SECS_PER_DAY;
 const REJECTION_COUNT: usize = 8;
-const BUSY_COUNT: usize = 2;
+const BUSY_COUNT: usize = 3;
 const GATE_TIMEOUT_COUNT: usize = 2;
 const IP_SHARE_MULTIPLIER: usize = 8;
 const IP_SHARDS: usize = 64;
 const TRACKED_IPS_PER_CONNECTION: usize = 4;
 const MIN_TRACKED_IPS: usize = 1024;
 const STREAM_SHARE_DIVISOR: usize = 8;
+/// The most request halves of one address that are open without an upload reservation, 32 MiB of initial stream
+/// windows, the bound the connection windows of 512 KiB gave 64 connections before the windows of a stream.
+const MAX_IP_REQUEST_WINDOWS: usize = 512;
+/// Request halves without an upload reservation per connection of the server, 2 GiB of initial stream windows at the
+/// default 4096 connections, as the connection windows of 512 KiB gave them before the windows of a stream.
+const REQUEST_WINDOWS_PER_CONNECTION: usize = 8;
 const WORKER_BITS: usize = 64;
 const NO_WORKER: usize = usize::MAX;
 
@@ -112,15 +118,17 @@ impl RejectionReason {
 pub(crate) enum BusyReason {
     Body = 0,
     StreamShare = 1,
+    RequestWindow = 2,
 }
 
 impl BusyReason {
-    const ALL: [Self; BUSY_COUNT] = [Self::Body, Self::StreamShare];
+    const ALL: [Self; BUSY_COUNT] = [Self::Body, Self::StreamShare, Self::RequestWindow];
 
     const fn label(self) -> &'static str {
         match self {
             Self::Body => "body",
             Self::StreamShare => "stream_share",
+            Self::RequestWindow => "request_window",
         }
     }
 }
@@ -149,6 +157,7 @@ pub(crate) enum Refusal {
 #[rustfmt::skip]
 pub(crate) struct IpCounters {
     pub(crate) key   : IpKey,
+    request_windows  : AtomicUsize,
     memory           : AtomicUsize,
     waiting          : AtomicUsize,
     files            : AtomicUsize,
@@ -163,6 +172,7 @@ impl IpCounters {
     fn new(key: IpKey) -> Self {
         Self {
             key,
+            request_windows: AtomicUsize::new(0),
             memory: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
             files: AtomicUsize::new(0),
@@ -264,6 +274,8 @@ pub(crate) struct SharedLimits {
     ip_file_cap            : usize,
     ip_router_job_cap      : usize,
     ip_upstream_cap        : usize,
+    ip_request_window_cap  : usize,
+    max_request_windows    : usize,
     max_ip_shard_entries   : usize,
     not_after              : u64,
     started                : Instant,
@@ -276,6 +288,7 @@ pub(crate) struct SharedLimits {
     router_jobs            : AtomicUsize,
     router_reserved_bytes  : AtomicUsize,
     upstream_sockets       : AtomicUsize,
+    request_windows        : AtomicUsize,
     lines                  : [CacheAligned<ServerLine>; GATE_COUNT],
     active_heads           : AtomicU8,
     server_clock           : Clock,
@@ -331,6 +344,14 @@ impl SharedLimits {
         let ip_router_job_cap = calculate_share(sizing.router_workers, share_num, share_den).max(1);
         let ip_upstream_cap =
             calculate_share(sizing.max_upstream_sockets, share_num, share_den).max(1);
+        // @SECURITY An address holds as many request halves open without an upload reservation as half its share covers at
+        // the initial window of a stream, so its connections together take that half at the most
+        let ip_request_window_cap = (rules.ip_cap / 2 / MUX_INITIAL_REQ_STREAM_CREDIT as usize)
+            .clamp(1, MAX_IP_REQUEST_WINDOWS);
+        let max_request_windows = limits
+            .max_connections
+            .saturating_mul(REQUEST_WINDOWS_PER_CONNECTION)
+            .max(ip_request_window_cap);
         let tracked_ips = limits
             .max_connections
             .saturating_mul(TRACKED_IPS_PER_CONNECTION)
@@ -352,6 +373,8 @@ impl SharedLimits {
             ip_file_cap,
             ip_router_job_cap,
             ip_upstream_cap,
+            ip_request_window_cap,
+            max_request_windows,
             max_ip_shard_entries: tracked_ips.div_ceil(IP_SHARDS),
             not_after,
             started: Instant::now(),
@@ -364,6 +387,7 @@ impl SharedLimits {
             router_jobs: AtomicUsize::new(0),
             router_reserved_bytes: AtomicUsize::new(0),
             upstream_sockets: AtomicUsize::new(0),
+            request_windows: AtomicUsize::new(0),
             lines: std::array::from_fn(|_| CacheAligned(ServerLine::new(tracked_ips))),
             active_heads: AtomicU8::new(0),
             server_clock: Clock::new(),
@@ -422,6 +446,11 @@ impl SharedLimits {
 
     pub(crate) fn rules(&self) -> MemoryRules {
         self.rules
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_windows(&self) -> usize {
+        self.request_windows.load(Ordering::SeqCst)
     }
 
     pub(crate) fn has_running_clock(&self) -> bool {
@@ -1849,6 +1878,27 @@ impl PeerGuard {
         self.shared.is_stream_share_full(self.ip_counters.as_ref())
     }
 
+    /// Takes the slot of a request half that opens without an upload reservation, or `None` when its address or the
+    /// server holds every slot. A 0-RTT half-open whose address is not bound yet takes a slot of the server only.
+    pub(crate) fn try_take_request_window(&self) -> Option<RequestWindowSlot> {
+        let shared = &self.shared;
+        if let Some(ip) = &self.ip_counters
+            && !try_increment_bounded(&ip.request_windows, shared.ip_request_window_cap)
+        {
+            return None;
+        }
+        if !try_increment_bounded(&shared.request_windows, shared.max_request_windows) {
+            if let Some(ip) = &self.ip_counters {
+                ip.request_windows.fetch_sub(1, Ordering::SeqCst);
+            }
+            return None;
+        }
+        Some(RequestWindowSlot {
+            shared: shared.clone(),
+            ip_counters: self.ip_counters.clone(),
+        })
+    }
+
     pub(crate) fn record_busy(&self, reason: BusyReason, now: Instant) {
         self.shared.record_busy(reason, now);
     }
@@ -2065,6 +2115,20 @@ impl Drop for UpstreamSlot {
     fn drop(&mut self) {
         self.shared
             .release_upstream_sockets(1, self.ip_counters.as_ref());
+    }
+}
+
+pub(crate) struct RequestWindowSlot {
+    shared: Arc<SharedLimits>,
+    ip_counters: Option<Arc<IpCounters>>,
+}
+
+impl Drop for RequestWindowSlot {
+    fn drop(&mut self) {
+        if let Some(ip) = &self.ip_counters {
+            ip.request_windows.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.shared.request_windows.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

@@ -9,12 +9,13 @@ const RESPONSE: [u8; 12] = [b'r'; 12];
 const LARGE_HEADERS_LEN: usize = 5000;
 const CREDIT_FLOOD_FRAMES: usize = 4096;
 const REPLY_BURST: u32 = 100 << 10;
+const TEST_CONN_WINDOW: u32 = 512 * 1024;
 
 #[test]
 fn the_headers_of_a_stream_lead_its_frames_and_a_cancel_before_them_does_not_reach_the_wire() {
     let now = Instant::now();
-    let mut client = TcpMux::new(MuxRole::Client, now);
-    let mut server = TcpMux::new(MuxRole::Server, now);
+    let mut client = build_mux(MuxRole::Client, now);
+    let mut server = build_mux(MuxRole::Server, now);
     let busy = client.open_stream(REQUEST.to_vec(), 0, false).unwrap();
     client.send_data(busy, vec![7; 200_000].into(), true);
     let opened = client
@@ -244,7 +245,7 @@ fn a_server_reads_an_exchange_fed_five_bytes_at_a_time() {
 #[test]
 fn an_opening_that_does_not_fit_leaves_whole_before_other_streams_on_the_next_write() {
     let now = Instant::now();
-    let mut client = TcpMux::new(MuxRole::Client, now);
+    let mut client = build_mux(MuxRole::Client, now);
     let mut buffer = [0; MIN_WRITE_ROOM];
     let upload = client.open_stream(REQUEST.to_vec(), 0, false).unwrap();
     client.poll_write(&mut buffer);
@@ -422,6 +423,46 @@ fn a_server_grants_request_credit_at_half_of_its_stream_window() {
     }));
 }
 
+// Catches a client that refuses the raised request credit of an honest server, which closes its connection on the
+// first upload past 64 KiB, and a server that raises the credit of a stream it did not admit
+#[test]
+fn an_admitted_upload_takes_request_credit_up_to_its_cap_and_an_unmarked_stream_keeps_64_kib() {
+    let now = Instant::now();
+    let (mut client, mut server) = open_pair(now);
+    let window = MUX_INITIAL_REQ_STREAM_CREDIT as usize;
+    let admitted = client.open_stream(REQUEST.to_vec(), 0, false).unwrap();
+    let body = vec![5; 1 << 20];
+    client.send_data(admitted, body.into(), false);
+    let parked = client.open_stream(REQUEST.to_vec(), 0, false).unwrap();
+    client.send_data(parked, vec![6; 2 * window].into(), false);
+    let events = send_all(&mut client, &mut server, now);
+    let bodies = [admitted, parked].map(|stream_id| count_body(&events, stream_id));
+    assert_eq!(bodies, [window - REQUEST.len(); 2]);
+
+    server.skip_credit_pause(admitted);
+    for stream_id in [admitted, parked] {
+        let desired = MUX_MAX_REQ_STREAM_CREDIT + 1;
+        server.on_bytes_consumed(stream_id, u32::MAX, desired, false, now);
+    }
+    let mut buffer = [0; MIN_WRITE_ROOM];
+    let len = server.poll_write(&mut buffer);
+    let mut credits: Vec<(u32, u32)> = (decode_frames(&buffer[..len]).iter())
+        .filter(|frame| frame.kind == MUX_KIND_CREDIT && frame.stream_id != 0)
+        .map(|frame| (frame.stream_id, frame.field))
+        .collect();
+    credits.sort_unstable();
+    let mut expected = [
+        (admitted, MUX_MAX_REQ_STREAM_CREDIT),
+        (parked, MUX_INITIAL_REQ_STREAM_CREDIT),
+    ];
+    expected.sort_unstable();
+    assert_eq!(credits, expected);
+    client.feed_bytes(&buffer[..len], now).unwrap();
+    let events = send_all(&mut client, &mut server, now);
+    assert!(count_body(&events, admitted) > window);
+    assert_eq!(count_body(&events, parked), window);
+}
+
 #[test]
 fn twenty_thousand_streams_closed_every_way_return_all_the_credit_of_the_connection() {
     let now = Instant::now();
@@ -491,7 +532,7 @@ fn twenty_thousand_streams_closed_every_way_return_all_the_credit_of_the_connect
     assert_eq!(client.conn_credit.send, server.conn_credit.recv);
     assert_eq!(
         server.conn_credit.recv + server.conn_credit.unreturned,
-        MUX_INITIAL_REQ_CONN_CREDIT
+        TEST_CONN_WINDOW
     );
 }
 
@@ -510,7 +551,7 @@ fn a_hundred_and_twenty_eight_stalled_streams_stay_within_the_window_and_wake_in
     assert_eq!(client.open_stream(REQUEST.to_vec(), 0, true), None);
     let events = send_all(&mut client, &mut server, now);
     let held: usize = events.iter().map(count_payload).sum();
-    let window = MUX_INITIAL_REQ_CONN_CREDIT as usize;
+    let window = TEST_CONN_WINDOW as usize;
     assert!(
         held <= window && held > window - MAX_REQUEST_HEADERS_BYTES as usize,
         "{held}"
@@ -702,7 +743,7 @@ fn a_frame_past_the_rules_of_the_mux_fails_the_connection() {
         ),
     ];
     for (name, bytes) in rows {
-        let mut server = TcpMux::new(MuxRole::Server, now);
+        let mut server = build_mux(MuxRole::Server, now);
         assert!(
             matches!(server.feed_bytes(&bytes, now), Err(MuxError::Protocol(_))),
             "{name}"
@@ -769,8 +810,19 @@ fn a_frame_past_the_rules_of_the_mux_fails_the_connection() {
             false,
             build_frame_bytes(stream_id + 1, MUX_KIND_RESET, 1, &[]),
         ),
+        (
+            "a request CREDIT past the window of an admitted body",
+            false,
+            build_frame_bytes(
+                stream_id,
+                MUX_KIND_CREDIT,
+                MUX_MAX_REQ_STREAM_CREDIT - (MUX_INITIAL_REQ_STREAM_CREDIT - REQUEST.len() as u32)
+                    + 1,
+                &[],
+            ),
+        ),
     ] {
-        let mut client = TcpMux::new(MuxRole::Client, now);
+        let mut client = build_mux(MuxRole::Client, now);
         assert_eq!(
             client.open_stream(REQUEST.to_vec(), 10, false),
             Some(stream_id)
@@ -789,7 +841,7 @@ fn a_frame_past_the_rules_of_the_mux_fails_the_connection() {
 #[test]
 fn a_stop_keeps_the_slot_of_a_stream_while_the_server_app_holds_it() {
     let now = Instant::now();
-    let mut server = TcpMux::new(MuxRole::Server, now);
+    let mut server = build_mux(MuxRole::Server, now);
     let held: Vec<u8> = (1..=MUX_MAX_STREAMS as u32)
         .flat_map(build_stopped_request)
         .collect();
@@ -809,7 +861,7 @@ fn a_stop_keeps_the_slot_of_a_stream_while_the_server_app_holds_it() {
 #[test]
 fn a_peer_that_does_not_read_fails_once_the_control_frames_pass_their_cap() {
     let now = Instant::now();
-    let mut server = TcpMux::new(MuxRole::Server, now);
+    let mut server = build_mux(MuxRole::Server, now);
     let mut result = Ok(Vec::new());
     for stream_id in 1..=4 * MAX_CONTROL_FRAMES as u32 {
         result = server.feed_bytes(&build_stopped_request(stream_id), now);
@@ -825,7 +877,7 @@ fn a_peer_that_does_not_read_fails_once_the_control_frames_pass_their_cap() {
 #[test]
 fn a_window_under_one_headers_returns_the_dropped_bytes_in_one_credit() {
     let now = Instant::now();
-    let mut server = TcpMux::new(MuxRole::Server, now);
+    let mut server = build_mux(MuxRole::Server, now);
     let opened = [
         build_requests(8, 1, 65_534),
         build_frame_bytes(9, MUX_KIND_HEADERS, 1, &[0]),
@@ -857,7 +909,7 @@ fn a_window_under_one_headers_returns_the_dropped_bytes_in_one_credit() {
 #[test]
 fn a_paused_server_returns_the_credit_of_reserved_and_dropped_bytes_and_keeps_the_heads_parked() {
     let now = Instant::now();
-    let mut server = TcpMux::new(MuxRole::Server, now);
+    let mut server = build_mux(MuxRole::Server, now);
     let (reserved, head, dropped) = (1, 2, 3);
     server
         .feed_bytes(&build_requests(3, REQUEST.len(), 0), now)
@@ -882,7 +934,7 @@ fn a_paused_server_returns_the_credit_of_reserved_and_dropped_bytes_and_keeps_th
     let events = server.feed_bytes(&body, now).unwrap();
     assert_eq!(count_body(&events, reserved), 40_000);
     server.on_bytes_consumed(reserved, 40_000, MUX_INITIAL_REQ_STREAM_CREDIT, false, now);
-    assert_eq!(count_conn_credit(&server), MUX_INITIAL_REQ_CONN_CREDIT);
+    assert_eq!(count_conn_credit(&server), TEST_CONN_WINDOW);
     assert_eq!(server.conn_credit.unreturned, 2 * REQUEST.len() as u32);
 
     let mut buffer = [0; MIN_WRITE_ROOM];
@@ -918,7 +970,7 @@ fn crossing_frames_on_a_closed_stream_pass() {
 #[test]
 fn a_credit_flood_on_a_finished_send_half_leaves_the_stream_and_the_wire_unchanged() {
     let now = Instant::now();
-    let mut client = TcpMux::new(MuxRole::Client, now);
+    let mut client = build_mux(MuxRole::Client, now);
     let stream_id = client.open_stream(REQUEST.to_vec(), 10, true).unwrap();
     client.poll_write(&mut [0; MIN_WRITE_ROOM]);
     let credit = client.streams[&stream_id].send_credit;
@@ -963,7 +1015,7 @@ fn a_stop_drops_the_unsent_bytes_and_the_reset_leaves_when_the_app_sends_it() {
 #[test]
 fn a_stream_stopped_before_its_response_drops_the_data_the_app_sends() {
     let now = Instant::now();
-    let mut server = TcpMux::new(MuxRole::Server, now);
+    let mut server = build_mux(MuxRole::Server, now);
     server.feed_bytes(&build_stopped_request(1), now).unwrap();
     server.send_headers(1, RESPONSE.to_vec());
     server.send_data(1, vec![5; 100].into(), true);
@@ -973,7 +1025,7 @@ fn a_stream_stopped_before_its_response_drops_the_data_the_app_sends() {
 #[test]
 fn a_thousand_pings_get_one_pong() {
     let now = Instant::now();
-    let mut server = TcpMux::new(MuxRole::Server, now);
+    let mut server = build_mux(MuxRole::Server, now);
     let pings = build_frame_bytes(0, MUX_KIND_PING, 0, &[]).repeat(1000);
     server.feed_bytes(&pings, now).unwrap();
     let mut buffer = [0; MIN_WRITE_ROOM];
@@ -1058,7 +1110,7 @@ fn control_frames_go_first_and_streams_take_turns() {
 #[test]
 fn the_keep_alive_and_the_idle_timers_follow_activity() {
     let now = Instant::now();
-    let mut mux = TcpMux::new(MuxRole::Client, now);
+    let mut mux = build_mux(MuxRole::Client, now);
     let mut buffer = [0; MIN_WRITE_ROOM];
     mux.set_keep_alive(true, now);
     mux.handle_timeout(now + KEEP_ALIVE_INTERVAL - Duration::from_millis(1))
@@ -1190,9 +1242,13 @@ fn read_credits(client: &mut TcpMux, stream_id: u32) -> Vec<u32> {
 
 fn open_pair(now: Instant) -> (TcpMux, TcpMux) {
     (
-        TcpMux::new(MuxRole::Client, now),
-        TcpMux::new(MuxRole::Server, now),
+        build_mux(MuxRole::Client, now),
+        build_mux(MuxRole::Server, now),
     )
+}
+
+fn build_mux(role: MuxRole, now: Instant) -> TcpMux {
+    TcpMux::with_small_conn_window(role, now, TEST_CONN_WINDOW)
 }
 
 fn send_all(from: &mut TcpMux, to: &mut TcpMux, now: Instant) -> Vec<MuxEvent> {
@@ -1206,7 +1262,7 @@ fn send_all(from: &mut TcpMux, to: &mut TcpMux, now: Instant) -> Vec<MuxEvent> {
         events.extend(to.feed_bytes(&buffer[..len], now).unwrap());
         for mux in [&*from, &*to] {
             if mux.role == MuxRole::Server {
-                assert_eq!(count_conn_credit(mux), MUX_INITIAL_REQ_CONN_CREDIT);
+                assert_eq!(count_conn_credit(mux), TEST_CONN_WINDOW);
             }
         }
     }
@@ -1231,7 +1287,7 @@ fn reset_stopped_streams(mux: &mut TcpMux, events: &[MuxEvent]) {
 }
 
 fn build_server_with_closed_stream(now: Instant) -> TcpMux {
-    let mut server = TcpMux::new(MuxRole::Server, now);
+    let mut server = build_mux(MuxRole::Server, now);
     let request = [
         build_frame_bytes(1, MUX_KIND_HEADERS, REQUEST.len() as u32, &REQUEST),
         build_frame_bytes(1, MUX_KIND_FIN, 0, &[]),

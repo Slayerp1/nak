@@ -10,8 +10,8 @@ use nak_abi::wire::{
     ERR_BUSY, MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MUX_INITIAL_REQ_CONN_CREDIT,
     MUX_INITIAL_REQ_STREAM_CREDIT, MUX_KIND_CREDIT, MUX_KIND_DATA, MUX_KIND_FIN, MUX_KIND_HEADERS,
     MUX_KIND_PING, MUX_KIND_PONG, MUX_KIND_RESET, MUX_KIND_STOP, MUX_MAX_DATA_PAYLOAD,
-    MUX_MAX_FIELD, MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS, MUX_WRITE_SLICE_BYTES,
-    MuxFrameHeader,
+    MUX_MAX_FIELD, MUX_MAX_REQ_STREAM_CREDIT, MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS,
+    MUX_WRITE_SLICE_BYTES, MuxFrameHeader,
 };
 
 use crate::{IDLE_TIMEOUT, KEEP_ALIVE_INTERVAL};
@@ -93,31 +93,14 @@ pub struct TcpMux {
 
 impl TcpMux {
     pub fn new(role: MuxRole, now: Instant) -> Self {
-        Self {
-            role,
-            streams: HashMap::new(),
-            max_seen_id: 0,
-            next_stream_id: 1,
-            unopened: VecDeque::new(),
-            conn_credit: ConnCredit {
-                is_server: role == MuxRole::Server,
-                is_paused: false,
-                send: MUX_INITIAL_REQ_CONN_CREDIT,
-                recv: MUX_INITIAL_REQ_CONN_CREDIT,
-                unreturned: 0,
-                pending: 0,
-            },
-            pending_pong: false,
-            pending_ping: false,
-            control: VecDeque::new(),
-            ready: VecDeque::new(),
-            credit_waiters: VecDeque::new(),
-            inbound: Vec::new(),
-            partial_since: None,
-            last_activity: now,
-            next_ping_at: None,
-            reset_sends: Vec::new(),
-        }
+        Self::with_conn_window(role, now, MUX_INITIAL_REQ_CONN_CREDIT)
+    }
+
+    /// A mux whose connection credit starts at `window`, so a test or a fuzz target reaches the end of the connection
+    /// credit with a few streams. Both sides of a pair take the same window.
+    #[cfg(any(test, fuzzing))]
+    pub fn with_small_conn_window(role: MuxRole, now: Instant, window: u32) -> Self {
+        Self::with_conn_window(role, now, window)
     }
 
     /// Queues a new client stream (`headers` packs the request header, slug, route, and metadata).
@@ -225,7 +208,13 @@ impl TcpMux {
         self.conn_credit.is_paused
     }
 
-    /// Pauses or resumes server request `CREDIT` replenishment while global memory is over cap.
+    pub fn last_activity(&self) -> Instant {
+        self.last_activity
+    }
+
+    /// Pauses or resumes server request `CREDIT` replenishment while global memory is over cap. A resume returns the
+    /// connection credit, and the stream credit waits for `on_bytes_consumed`, since the owner of a stream knows its
+    /// window.
     pub fn set_credit_paused(&mut self, is_paused: bool) {
         if self.role != MuxRole::Server || self.conn_credit.is_paused == is_paused {
             return;
@@ -235,19 +224,6 @@ impl TcpMux {
             return;
         }
         self.conn_credit.return_bytes(0, false);
-        let now = self.last_activity;
-        for (&stream_id, stream) in &mut self.streams {
-            if stream.recv == RecvHalf::Open {
-                replenish_stream_credit(
-                    stream_id,
-                    stream,
-                    MUX_INITIAL_REQ_STREAM_CREDIT,
-                    false,
-                    now,
-                    &mut self.control,
-                );
-            }
-        }
     }
 
     pub fn grant_credit(&mut self, stream_id: u32, delta: u32) {
@@ -269,7 +245,8 @@ impl TcpMux {
     /// Marks `count` delivered bytes as consumed (including request `HEADERS` on the server) and replenishes stream
     /// credit toward `desired_window`. A grant is due at half the window, at the smaller of half the window and
     /// `MUX_MAX_DATA_PAYLOAD` once `CREDIT_STEP_INTERVAL` passed at `now` since the last grant of the stream, when the
-    /// peer window is empty, or with `force_flush`.
+    /// peer window is empty, or with `force_flush`. A server stream grants at most `MUX_INITIAL_REQ_STREAM_CREDIT`, and
+    /// a stream marked with `skip_credit_pause` at most `MUX_MAX_REQ_STREAM_CREDIT`.
     pub fn on_bytes_consumed(
         &mut self,
         stream_id: u32,
@@ -292,6 +269,7 @@ impl TcpMux {
         }
         let cap = match self.role {
             MuxRole::Client => MUX_MAX_RESP_STREAM_CREDIT,
+            MuxRole::Server if stream.skips_credit_pause => MUX_MAX_REQ_STREAM_CREDIT,
             MuxRole::Server => MUX_INITIAL_REQ_STREAM_CREDIT,
         };
         replenish_stream_credit(
@@ -305,7 +283,8 @@ impl TcpMux {
     }
 
     /// Marks `stream_id` so consumed bytes still return connection and stream credit while request credit is paused,
-    /// used for streams whose incoming bytes fill memory already reserved by the server.
+    /// used for streams whose incoming bytes fill memory already reserved by the server, and lifts its stream credit to
+    /// `MUX_MAX_REQ_STREAM_CREDIT`.
     pub fn skip_credit_pause(&mut self, stream_id: u32) {
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             stream.skips_credit_pause = true;
@@ -451,12 +430,15 @@ impl TcpMux {
         &self.reset_sends
     }
 
-    pub(crate) fn touch_activity(&mut self, now: Instant) {
-        self.last_activity = now;
+    /// Whether the stream is still in the table, since a stream with both halves closed leaves it and returns its
+    /// unread connection credit.
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn holds_stream(&self, stream_id: u32) -> bool {
+        self.streams.contains_key(&stream_id)
     }
 
-    pub(crate) fn last_activity(&self) -> Instant {
-        self.last_activity
+    pub(crate) fn touch_activity(&mut self, now: Instant) {
+        self.last_activity = now;
     }
 
     pub(crate) fn poll_write_at(&mut self, out: &mut [u8], now: Instant) -> usize {
@@ -511,6 +493,35 @@ impl TcpMux {
             }
         }
         written
+    }
+
+    fn with_conn_window(role: MuxRole, now: Instant, window: u32) -> Self {
+        Self {
+            role,
+            streams: HashMap::new(),
+            max_seen_id: 0,
+            next_stream_id: 1,
+            unopened: VecDeque::new(),
+            conn_credit: ConnCredit {
+                is_server: role == MuxRole::Server,
+                is_paused: false,
+                window,
+                send: window,
+                recv: window,
+                unreturned: 0,
+                pending: 0,
+            },
+            pending_pong: false,
+            pending_ping: false,
+            control: VecDeque::new(),
+            ready: VecDeque::new(),
+            credit_waiters: VecDeque::new(),
+            inbound: Vec::new(),
+            partial_since: None,
+            last_activity: now,
+            next_ping_at: None,
+            reset_sends: Vec::new(),
+        }
     }
 
     #[cold]
@@ -584,7 +595,7 @@ impl TcpMux {
                     .conn_credit
                     .send
                     .checked_add(field)
-                    .filter(|&credit| credit <= MUX_INITIAL_REQ_CONN_CREDIT)
+                    .filter(|&credit| credit <= self.conn_credit.window)
                     .ok_or(MuxError::Protocol("a connection CREDIT past the window"))?;
                 self.wake_credit_waiters();
             }
@@ -702,7 +713,7 @@ impl TcpMux {
             }
             MUX_KIND_CREDIT => {
                 let send_cap = match self.role {
-                    MuxRole::Client => MUX_INITIAL_REQ_STREAM_CREDIT,
+                    MuxRole::Client => MUX_MAX_REQ_STREAM_CREDIT,
                     MuxRole::Server => MUX_MAX_RESP_STREAM_CREDIT,
                 };
                 let Some(stream) = find_stream(&mut self.streams, self.max_seen_id, stream_id)?
@@ -940,6 +951,7 @@ struct UnopenedStream {
 struct ConnCredit {
     is_server  : bool,
     is_paused  : bool,
+    window     : u32,
     /// Remaining request bytes the client may send.
     send       : u32,
     /// Remaining request bytes the server still accepts from the client.
@@ -966,8 +978,7 @@ impl ConnCredit {
             return;
         }
         self.unreturned += count;
-        let is_due = self.unreturned >= MUX_INITIAL_REQ_CONN_CREDIT / 2
-            || self.recv < MAX_REQUEST_HEADERS_BYTES;
+        let is_due = self.unreturned >= self.window / 2 || self.recv < MAX_REQUEST_HEADERS_BYTES;
         if self.unreturned > 0 && is_due {
             self.pending += self.unreturned;
             self.recv += self.unreturned;

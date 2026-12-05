@@ -9,9 +9,9 @@ use nak_abi::delegation::{
     parse_delegation_cert, validate_dns_name,
 };
 use nak_abi::wire::{
-    MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MUX_INITIAL_REQ_CONN_CREDIT,
-    MUX_INITIAL_REQ_STREAM_CREDIT, MUX_KIND_CREDIT, MUX_KIND_DATA, MUX_KIND_FIN, MUX_KIND_HEADERS,
-    MUX_KIND_PING, MUX_KIND_PONG, MUX_KIND_RESET, MUX_KIND_STOP, MUX_MAX_DATA_PAYLOAD,
+    MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MUX_INITIAL_REQ_STREAM_CREDIT,
+    MUX_KIND_CREDIT, MUX_KIND_DATA, MUX_KIND_FIN, MUX_KIND_HEADERS, MUX_KIND_PING, MUX_KIND_PONG,
+    MUX_KIND_RESET, MUX_KIND_STOP, MUX_MAX_DATA_PAYLOAD, MUX_MAX_REQ_STREAM_CREDIT,
     MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS, MuxFrameHeader,
 };
 
@@ -20,6 +20,8 @@ use crate::{MIN_WRITE_ROOM, MuxEvent, MuxRole, TcpMux, verify_delegation};
 const DELEGATION_CHECKED_AT: u64 = 1_795_737_600;
 const MUX_PAIR_MAX_STEPS: usize = 400;
 const MUX_PAIR_MAX_ROUNDS: usize = 20_000;
+/// The connection credit of the muxes of the fuzz targets, small enough that an input reaches the end of it.
+const FUZZ_CONN_WINDOW: u32 = 512 * 1024;
 
 pub fn check_delegation(data: &[u8]) {
     let _ = verify_delegation(data, DELEGATION_CHECKED_AT);
@@ -67,11 +69,13 @@ pub fn play_mux(data: &[u8]) {
         MuxRole::Server
     };
     let mut now = Instant::now();
-    let mut mux = TcpMux::new(role, now);
+    let mut mux = TcpMux::with_small_conn_window(role, now, FUZZ_CONN_WINDOW);
     let mut unread: HashMap<u32, u64> = HashMap::new();
     let mut known: Vec<u32> = Vec::new();
     let mut opened_by_peer: HashSet<u32> = HashSet::new();
     let mut answered: HashSet<u32> = HashSet::new();
+    let mut admitted: HashSet<u32> = HashSet::new();
+    let mut finished: HashSet<u32> = HashSet::new();
     let mut out = vec![0; MIN_WRITE_ROOM + 1024];
     let max_buffered =
         size_of::<MuxFrameHeader>() + MAX_REQUEST_HEADERS_BYTES.max(MUX_MAX_DATA_PAYLOAD) as usize;
@@ -145,7 +149,9 @@ pub fn play_mux(data: &[u8]) {
             7 => {
                 let stream_id = input.pick_stream(&known);
                 mux.stop_recv(stream_id, 7);
-                unread.insert(stream_id, 0);
+                if !finished.contains(&stream_id) {
+                    unread.insert(stream_id, 0);
+                }
                 Ok(Vec::new())
             }
             8 => {
@@ -166,6 +172,9 @@ pub fn play_mux(data: &[u8]) {
                 } else {
                     let stream_id = input.pick_stream(&known);
                     mux.skip_credit_pause(stream_id);
+                    if opened_by_peer.contains(&stream_id) {
+                        admitted.insert(stream_id);
+                    }
                 }
                 Ok(Vec::new())
             }
@@ -192,16 +201,23 @@ pub fn play_mux(data: &[u8]) {
                 MuxEvent::Reset { stream_id, .. } => {
                     unread.insert(stream_id, 0);
                 }
+                MuxEvent::Fin { stream_id } => {
+                    finished.insert(stream_id);
+                }
                 _ => {}
             }
         }
+        unread.retain(|&stream_id, _| mux.holds_stream(stream_id));
         assert!(mux.buffered_bytes() <= max_buffered);
         assert!(mux.active_streams() <= MUX_MAX_STREAMS);
-        let stream_cap = match role {
-            MuxRole::Server => u64::from(MUX_INITIAL_REQ_STREAM_CREDIT),
-            MuxRole::Client => u64::from(MUX_MAX_RESP_STREAM_CREDIT),
-        };
         for (stream_id, &held) in &unread {
+            let stream_cap = match role {
+                MuxRole::Server if admitted.contains(stream_id) => {
+                    u64::from(MUX_MAX_REQ_STREAM_CREDIT)
+                }
+                MuxRole::Server => u64::from(MUX_INITIAL_REQ_STREAM_CREDIT),
+                MuxRole::Client => u64::from(MUX_MAX_RESP_STREAM_CREDIT),
+            };
             assert!(
                 held <= stream_cap,
                 "stream {stream_id} holds {held} unread bytes"
@@ -209,15 +225,15 @@ pub fn play_mux(data: &[u8]) {
         }
         if role == MuxRole::Server {
             let total: u64 = unread.values().sum();
-            assert!(total <= u64::from(MUX_INITIAL_REQ_CONN_CREDIT));
+            assert!(total <= u64::from(FUZZ_CONN_WINDOW));
         }
     }
 }
 
 pub fn play_mux_pair(data: &[u8]) {
     let now = Instant::now();
-    let mut client = TcpMux::new(MuxRole::Client, now);
-    let mut server = TcpMux::new(MuxRole::Server, now);
+    let mut client = TcpMux::with_small_conn_window(MuxRole::Client, now, FUZZ_CONN_WINDOW);
+    let mut server = TcpMux::with_small_conn_window(MuxRole::Server, now, FUZZ_CONN_WINDOW);
     let mut requests: BTreeMap<u32, Flow> = BTreeMap::new();
     let mut responses: HashMap<u32, Flow> = HashMap::new();
     let mut client_unread: HashMap<u32, u32> = HashMap::new();
@@ -316,7 +332,17 @@ pub fn play_mux_pair(data: &[u8]) {
                     client.grant_credit(stream_id, u32::from(next()) << 10);
                 }
             }
-            _ => server.set_credit_paused(next() & 1 == 1),
+            _ => {
+                let byte = next();
+                if byte & 2 == 0 {
+                    server.set_credit_paused(byte & 1 == 1);
+                } else if !exchanges.is_empty() {
+                    let pick = usize::from(next()) % exchanges.len();
+                    let (&stream_id, exchange) = exchanges.iter_mut().nth(pick).unwrap();
+                    server.skip_credit_pause(stream_id);
+                    exchange.is_admitted = true;
+                }
+            }
         }
     }
     server.set_credit_paused(false);
@@ -428,6 +454,7 @@ struct ServerExchange {
     got: Flow,
     unread: u32,
     sent: Flow,
+    is_admitted: bool,
 }
 
 fn check_mux_output(out: &[u8], role: MuxRole) {
@@ -534,7 +561,12 @@ fn consume_server_reads(
 ) {
     for (&stream_id, exchange) in exchanges.iter_mut() {
         let count = std::mem::take(&mut exchange.unread);
-        server.on_bytes_consumed(stream_id, count, MUX_INITIAL_REQ_STREAM_CREDIT, false, now);
+        let window = if exchange.is_admitted {
+            MUX_MAX_REQ_STREAM_CREDIT
+        } else {
+            MUX_INITIAL_REQ_STREAM_CREDIT
+        };
+        server.on_bytes_consumed(stream_id, count, window, false, now);
     }
 }
 

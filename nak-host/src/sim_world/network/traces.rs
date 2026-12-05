@@ -3,8 +3,8 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::{Answer, SimNet};
-use crate::net::{CallRequest, LoadPayload, LoadResult};
-use nak_abi::queue::CQE_MORE;
+use crate::net::{CallRequest, Fetched, LoadPayload, LoadResult, RouteClaim};
+use nak_abi::queue::{CQE_MORE, CQE_OUTCOME_OK};
 use nak_abi::wire::{TRANSPORT_ERR_BUSY, WIRE_OP_ACTION, WIRE_OP_QUERY, WIRE_OP_STREAM};
 use nak_transport::{FALLBACK_DELAY, Transport};
 
@@ -218,6 +218,87 @@ fn a_rejected_0rtt_leaves_no_request_bytes_or_read_allowance_of_its_early_stream
     sim.advance(EARLY_HANDSHAKE_HOLD);
     let is_clean = sim.count_stray_stream_entries() == 0;
     check_oracle(&mut sim, is_clean, EARLY_DATA_CLEANUP);
+}
+
+// Catches a Flight 1 prefetched route reply that stalls after filling UNCLAIMED_ROUTE_WINDOW when claimed with a
+// recv_len across the MAX_STREAM_CHUNK_LEN and 1 MiB boundaries on either QUIC or TCP
+#[test]
+fn a_claimed_route_reply_finishes_across_flow_control_boundaries_on_quic_and_tcp() {
+    const ROUTE_LENS: [usize; 6] = [0, 1024, 524_287, 524_289, 700_000, 1 << 20];
+    for transport in [Transport::Quic, Transport::Tcp] {
+        for &is_sized in &[true, false] {
+            for &route_len in &ROUTE_LENS {
+                let mut sim = SimNet::new(route_len as u64 + u64::from(is_sized), transport);
+                let route: Vec<u8> = (0..route_len).map(|i| (i % 251) as u8).collect();
+                let answer = Answer::AppAndRoute {
+                    image: IMAGE.to_vec(),
+                    route: route.clone(),
+                    split: 64 * 1024,
+                    is_sized,
+                };
+                sim.server().script("/", [answer]);
+                let ticket = 1;
+                sim.client().load(sim.remote(), None, ticket);
+                sim.settle();
+                let results = sim.take_results();
+                let has_app = results.iter().any(|result| {
+                    result.ticket == ticket
+                        && matches!(
+                            &result.payload,
+                            LoadPayload::Load(Ok(Fetched::App(app))) if app.has_route_payload
+                        )
+                });
+                check_oracle(
+                    &mut sim,
+                    has_app,
+                    &format!("app with route payload loaded ({transport:?}, len {route_len})"),
+                );
+                let mut route_result = results.into_iter().find_map(|result| {
+                    (result.ticket == ticket)
+                        .then_some(result.payload)
+                        .and_then(|payload| match payload {
+                            LoadPayload::Call(call) => Some(call),
+                            _ => None,
+                        })
+                });
+                if route_result.is_none() {
+                    let claim = RouteClaim {
+                        instance: 1,
+                        flags: 0,
+                        recv_len: route_len.max(1) as u32,
+                        timeout: CALL_TIMEOUT,
+                        deadline: sim.now() + CALL_TIMEOUT,
+                    };
+                    sim.client().claim_route(ticket, claim);
+                    sim.advance(CALL_TIMEOUT);
+                    route_result = sim.take_results().into_iter().find_map(|result| {
+                        (result.ticket == ticket)
+                            .then_some(result.payload)
+                            .and_then(|payload| match payload {
+                                LoadPayload::Call(call) => Some(call),
+                                _ => None,
+                            })
+                    });
+                }
+                let call = route_result.unwrap_or_else(|| {
+                    panic!("claimed route reply missing ({transport:?}, len {route_len}, sized {is_sized})")
+                });
+                check_oracle(
+                    &mut sim,
+                    call.outcome == CQE_OUTCOME_OK && call.body == route,
+                    &format!(
+                        "claimed route reply failed: outcome {}, code {}, got {} of {} bytes ({transport:?}, sized {is_sized})",
+                        call.outcome,
+                        call.code,
+                        call.body.len(),
+                        route_len,
+                    ),
+                );
+                let is_clean = sim.count_stray_stream_entries() == 0;
+                check_oracle(&mut sim, is_clean, EARLY_DATA_CLEANUP);
+            }
+        }
+    }
 }
 
 /// A guest request of `wire_op` to `path` of the instance 1, with a deadline `timeout` from now.

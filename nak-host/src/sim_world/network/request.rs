@@ -7,10 +7,10 @@ use quinn_proto::{Connection, ReadError, StreamId, VarInt, WriteError};
 
 use nak_abi::nak_file::NakHeader;
 use nak_abi::wire::{
-    CONTENT_BYTES, CONTENT_UTF8, ERR_BUSY, FLIGHT1_NAK_FOLLOWS, FLIGHT1_NOT_FOUND,
-    Flight1RequestHeader, Flight1ResponseHeader, OUTCOME_APP_ERROR, OUTCOME_GATEWAY_ERROR,
-    OUTCOME_OK, RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_REQUEST_TOO_LARGE,
-    WIRE_OP_FETCH_SYM, WIRE_OP_OPEN_APP, WIRE_OP_STREAM,
+    CONTENT_BYTES, CONTENT_UTF8, ERR_BUSY, FLIGHT1_HAS_ROUTE_PAYLOAD, FLIGHT1_NAK_FOLLOWS,
+    FLIGHT1_NOT_FOUND, Flight1RequestHeader, Flight1ResponseHeader, OUTCOME_APP_ERROR,
+    OUTCOME_GATEWAY_ERROR, OUTCOME_OK, RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY,
+    TRANSPORT_ERR_REQUEST_TOO_LARGE, WIRE_OP_FETCH_SYM, WIRE_OP_OPEN_APP, WIRE_OP_STREAM,
 };
 use nak_transport::TcpMux;
 
@@ -26,6 +26,13 @@ pub(crate) enum Answer {
     /// An `OK` head and `body` in pieces of `split` bytes, its length announced when `is_sized`, then the end.
     Ok {
         body: Vec<u8>,
+        split: usize,
+        is_sized: bool,
+    },
+    /// A Flight 1 app image followed on the same stream by a prefetched route reply, split into pieces of `split` bytes.
+    AppAndRoute {
+        image: Vec<u8>,
+        route: Vec<u8>,
         split: usize,
         is_sized: bool,
     },
@@ -72,6 +79,16 @@ impl Answer {
                 split,
                 is_sized,
             } => format!("ok {} bytes in {split} sized {is_sized}", body.len()),
+            Self::AppAndRoute {
+                image,
+                route,
+                split,
+                is_sized,
+            } => format!(
+                "app {} bytes + route {} bytes in {split} sized {is_sized}",
+                image.len(),
+                route.len()
+            ),
             Self::Open { body, split } => format!("open {} bytes in {split}", body.len()),
             Self::AppError { body } => format!("app error {} bytes", body.len()),
             Self::Gateway {
@@ -164,6 +181,32 @@ impl Request {
                 *split,
                 Ending::Fin,
             ),
+            Answer::AppAndRoute {
+                image,
+                route,
+                split,
+                is_sized,
+            } => {
+                let padded = pad_image(RequestKind::Load, image);
+                let header = Flight1ResponseHeader {
+                    status: FLIGHT1_NAK_FOLLOWS,
+                    flags: FLIGHT1_HAS_ROUTE_PAYLOAD,
+                    slug_len: SLUG.len() as u16,
+                    nak_len: padded.len() as u32,
+                };
+                let head = [&header.to_le_bytes()[..], SLUG.as_bytes()].concat();
+                let hint = if *is_sized {
+                    route.len() as u32
+                } else {
+                    u32::MAX
+                };
+                let route_head = build_head(OUTCOME_OK, 0, hint, route);
+                let mut body = Vec::with_capacity(padded.len() + route_head.len() + route.len());
+                body.extend_from_slice(&padded);
+                body.extend_from_slice(&route_head);
+                body.extend_from_slice(route);
+                (head, body, *split, Ending::Fin)
+            }
             Answer::Open { body, split } => (
                 build_ok_head(kind, body, false),
                 body.clone(),

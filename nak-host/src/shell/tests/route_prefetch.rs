@@ -142,6 +142,17 @@ fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its
         home_loads.forward(&mut home);
         thread::sleep(POLL_WAIT);
     }
+    home_loads.release(&mut home);
+    home_loads.run_until(&mut home, &mut home_buffers, |shell| {
+        shell.get_view(0).get_guest().is_some()
+    });
+    assert_eq!(read_route(&home), "/items/11");
+    let committed_y = home_buffers.primitives[0].pos[1];
+    home_buffers.draw(&mut home);
+    assert_eq!(
+        committed_y, home_buffers.primitives[0].pos[1],
+        "app2 committed inside render_frame draws at the same y as the next frame, not shifted by the home address bar"
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 6);
 }
 

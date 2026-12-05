@@ -5,8 +5,8 @@
 use std::time::{Duration, Instant};
 
 use nak_abi::queue::{
-    CQE_DEGRADED, CQE_MORE, CQE_UTF8, MAX_OPEN_STREAMS, OP_CANCEL, OP_STREAM_OPEN, OP_STREAM_READ,
-    Sqe,
+    CQE_DEGRADED, CQE_MORE, CQE_UTF8, MAX_OPEN_STREAMS, OP_CANCEL, OP_QUERY, OP_STREAM_OPEN,
+    OP_STREAM_READ, Sqe,
 };
 use nak_abi::wire::{TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT};
 use nak_sdk::net::{Action, NetError, Query, Stream, TransportError};
@@ -16,9 +16,10 @@ use super::guest::{RawGuest, SdkGuest};
 use super::lock_sdk_statics;
 use super::oracles::{
     CANCEL_BY_TIMING, HeldAnswer, RAISED_STREAM_STAYED_SHUT, STREAM_OPEN_REFUSED,
-    UNREAD_RESULT_RECLAIMED, check_held_answer, check_send_refusal, check_wake,
+    UNREAD_RESULT_RECLAIMED, check_held_answer, check_held_bytes, check_send_refusal, check_wake,
 };
 use crate::net::CallResult;
+use crate::view::RoutePayload;
 
 const PATH: &[u8] = b"/feed";
 const READ_LEN: u32 = 4096;
@@ -237,6 +238,40 @@ fn a_stream_past_32_open_streams_waits_and_opens_once_one_closes() {
     streams[0].close();
     guest.run_frame(now, 3 * FRAME_US, |ui| open_all(ui, &mut streams, 1));
     assert_eq!(net.take_call_tickets().len(), 1);
+}
+
+// Catches a route claim whose own send bytes (its path length) push GuestNet past MAX_HELD_BYTES
+#[test]
+fn a_route_claim_counts_its_send_bytes_against_the_held_budget() {
+    let net = BoundaryNet::new();
+    let mut guest = RawGuest::new(Some(net.origin()));
+    let route = b"/items/11";
+    let payload = RoutePayload::new(999, net.origin().net, false, false);
+    guest
+        .net
+        .keep_route_payload(payload, str::from_utf8(route).unwrap());
+    let now = Instant::now();
+    let half = 24 * 1024 * 1024u32;
+    let first = Sqe {
+        user_data: 1,
+        op: OP_QUERY,
+        path_len: 2,
+        recv_ptr: 0x100,
+        recv_len: half,
+        ..Sqe::default()
+    };
+    guest.submit(first, b"/a", &[], Vec::new(), now);
+    check_held_bytes(&guest.net);
+    let claim = Sqe {
+        user_data: 2,
+        op: OP_QUERY,
+        path_len: route.len() as u32,
+        recv_ptr: 0x100 + half,
+        recv_len: half - 5,
+        ..Sqe::default()
+    };
+    guest.submit(claim, route, &[], Vec::new(), now);
+    check_held_bytes(&guest.net);
 }
 
 fn run_cancelled_read(chunk_first: bool, last: CallResult) -> Vec<SeenCompletion> {

@@ -7,7 +7,7 @@ use super::traces::{
     EARLY_DATA_CLEANUP, SLUG, build_call, check_handler_ran_at_most_once, check_oracle,
 };
 use super::{Answer, SimNet, SplitMix64};
-use crate::net::LoadPayload;
+use crate::net::{Fetched, LoadPayload, RouteClaim};
 use nak_abi::queue::CQE_MORE;
 use nak_abi::wire::{
     TRANSPORT_ERR_BUSY, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND,
@@ -26,6 +26,7 @@ const MAX_WAIT_MS: u64 = 2000;
 /// The longest delay of the datagrams of the server, inside the wait of the probe of a lost server.
 const MAX_DELAY_MS: u64 = 150;
 const SPLITS: [usize; 4] = [1, 3, 1000, 64 * 1024];
+const ROUTE_PREFETCH_LENS: [usize; 5] = [0, 1024, 524_289, 700_000, 1 << 20];
 const READ_LENS: [u32; 5] = [0, 1, 7, 4096, 64 * 1024];
 const GATEWAY_CODES: [u32; 8] = [
     TRANSPORT_ERR_BUSY,
@@ -88,14 +89,15 @@ struct Scenario {
 
 impl Scenario {
     fn take_step(&mut self) {
-        match self.draws.below(10) {
+        match self.draws.below(11) {
             0..=2 => self.send_call(WIRE_OP_QUERY),
             3 => self.send_call(WIRE_OP_ACTION),
             4 => self.open_stream(),
             5 => self.read_streams(),
             6 => self.cancel_or_drop(),
             7 => self.load(),
-            8 => self.disturb(),
+            8 => self.claim_or_abandon_route(),
+            9 => self.disturb(),
             _ => self
                 .sim
                 .advance(Duration::from_millis(self.draws.below(MAX_WAIT_MS))),
@@ -184,12 +186,23 @@ impl Scenario {
     fn load(&mut self) {
         let is_symbols = self.draws.below(3) == 0;
         let busy_reset = Answer::BusyReset { after_head: false };
-        let answer = match self.draws.below(5) {
+        let answer = match self.draws.below(6) {
             0 => Answer::Hold,
             1 if !is_symbols => Answer::Kill {
                 after_head: self.draws.below(2) == 0,
             },
             2 => busy_reset,
+            3 | 4 if !is_symbols => {
+                let route_len = ROUTE_PREFETCH_LENS
+                    [self.draws.below(ROUTE_PREFETCH_LENS.len() as u64) as usize];
+                let route = (0..route_len).map(|i| (i % 251) as u8).collect();
+                Answer::AppAndRoute {
+                    image: self.draw_body(),
+                    route,
+                    split: 64 * 1024,
+                    is_sized: self.draws.below(2) == 0,
+                }
+            }
             _ => Answer::Ok {
                 body: self.draw_body(),
                 split: self.draw_split(),
@@ -212,6 +225,33 @@ impl Scenario {
         } else {
             self.sim.client().load(self.sim.remote(), None, ticket);
         }
+    }
+
+    fn claim_or_abandon_route(&mut self) {
+        let pending: Vec<usize> = (0..self.tickets.len())
+            .filter(|&at| self.tickets[at].is_unclaimed_route())
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let at = pending[self.draws.below(pending.len() as u64) as usize];
+        let ticket = self.tickets[at].ticket;
+        if self.draws.below(4) == 0 {
+            self.tickets[at].is_dropped = true;
+            self.sim.client().cancel(ticket);
+            return;
+        }
+        let recv_lens = [512, 524_289, 1 << 20, 2 << 20];
+        let recv_len = recv_lens[self.draws.below(recv_lens.len() as u64) as usize];
+        self.tickets[at].route_claimed = true;
+        let claim = RouteClaim {
+            instance: self.tickets[at].instance,
+            flags: 0,
+            recv_len,
+            timeout: CALL_TIMEOUT,
+            deadline: self.sim.now() + CALL_TIMEOUT,
+        };
+        self.sim.client().claim_route(ticket, claim);
     }
 
     fn disturb(&mut self) {
@@ -282,7 +322,7 @@ impl Scenario {
         for ticket in self
             .tickets
             .iter_mut()
-            .filter(|ticket| ticket.is_open_stream())
+            .filter(|ticket| ticket.is_open_stream() || ticket.is_unclaimed_route())
         {
             ticket.is_dropped = true;
             self.sim.client().cancel(ticket.ticket);
@@ -302,6 +342,13 @@ impl Scenario {
             };
             match &result.payload {
                 LoadPayload::Call(call) if call.flags & CQE_MORE != 0 => ticket.has_head = true,
+                LoadPayload::Call(_) if ticket.kind == TicketKind::Load => {
+                    ticket.route_endings += 1;
+                }
+                LoadPayload::Load(Ok(Fetched::App(app))) => {
+                    ticket.has_route_payload = app.has_route_payload;
+                    ticket.endings += 1;
+                }
                 _ => ticket.endings += 1,
             }
         }
@@ -317,7 +364,15 @@ impl Scenario {
             );
             let is_action = ticket.kind == TicketKind::Action;
             let name = ticket.name.clone();
+            let route_ok = !ticket.has_route_payload
+                || (ticket.route_endings <= 1
+                    && (!ticket.route_claimed || ticket.is_dropped || ticket.route_endings == 1));
+            let route_message = format!(
+                "seed {seed}: route of ticket {} ends {} times, claimed {}, dropped {}",
+                ticket.ticket, ticket.route_endings, ticket.route_claimed, ticket.is_dropped
+            );
             check_oracle(&mut self.sim, is_whole, &message);
+            check_oracle(&mut self.sim, route_ok, &route_message);
             if is_action {
                 check_handler_ran_at_most_once(&mut self.sim, &name);
             }
@@ -333,7 +388,10 @@ impl Scenario {
             instance: 1 + self.draws.below(2),
             is_dropped: false,
             has_head: false,
+            has_route_payload: false,
+            route_claimed: false,
             endings: 0,
+            route_endings: 0,
         });
         ticket
     }
@@ -389,20 +447,27 @@ impl Scenario {
 
 #[rustfmt::skip]
 struct Ticket {
-    ticket     : u64,
-    name       : String,
-    kind       : TicketKind,
-    instance   : u64,
+    ticket            : u64,
+    name              : String,
+    kind              : TicketKind,
+    instance          : u64,
     /// Whether the scenario cancelled the request or dropped its instance, which leaves it without a result.
-    is_dropped : bool,
-    has_head   : bool,
+    is_dropped        : bool,
+    has_head          : bool,
+    has_route_payload : bool,
+    route_claimed     : bool,
     /// The results without `CQE_MORE`, which end a request.
-    endings    : u32,
+    endings           : u32,
+    route_endings     : u32,
 }
 
 impl Ticket {
     fn is_open_stream(&self) -> bool {
         self.kind == TicketKind::Stream && self.has_head && self.endings == 0 && !self.is_dropped
+    }
+
+    fn is_unclaimed_route(&self) -> bool {
+        self.has_route_payload && !self.route_claimed && self.route_endings == 0 && !self.is_dropped
     }
 }
 

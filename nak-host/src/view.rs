@@ -2834,7 +2834,7 @@ impl View {
                 return false;
             }
         }
-        let stages = stages && !self.is_hidden && route_payload.is_some();
+        let stages = stages && !self.is_hidden && matches!(fetched, Fetched::App(_));
         let created = Self::create_fetched(
             remote.clone(),
             fetched,

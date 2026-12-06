@@ -178,6 +178,39 @@ fn a_new_tab_keeps_its_loading_page_until_the_data_of_an_app_without_the_reply_o
     );
 }
 
+// Catches a navigation that shows an app without the reply of its route before the frame with its data
+#[test]
+fn a_navigation_keeps_the_home_page_until_the_data_of_an_app_without_the_reply_of_its_route() {
+    let items = ItemsServer::start("shell-navigation-hold");
+    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    let mut loads = RouteLoads::take_from(&mut shell);
+    loads.drops_route_payload = true;
+    loads.holds_calls = true;
+    loads.route_rtt_us = Some(LONG_RTT_US);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    navigate(&mut shell, items.link("/items/6"));
+    loads.run_until(&mut shell, &mut buffers, |shell| {
+        shell.get_view(0).find_commit_at_us().is_some() && !shell.get_view(0).needs_staged_frame()
+    });
+    for _ in 0..4 {
+        loads.forward(&mut shell);
+        buffers.draw(&mut shell);
+    }
+    assert!(
+        shell.get_view(0).get_guest().is_none() && shell.get_view(0).has_pending_load(),
+        "the home page stays while the app waits for its data"
+    );
+    loads.release(&mut shell);
+    loads.run_until(&mut shell, &mut buffers, |shell| {
+        shell.get_view(0).get_guest().is_some()
+    });
+    assert!(
+        has_text(&shell, "page 6"),
+        "the first frame of the app on screen holds its data"
+    );
+}
+
 /// The load channel of a Shell, which holds the reply of the route of the latest load while `holds_route_reply` and the other
 /// answers while `holds_calls`. With `drops_route_payload` a load reads as one of an app without the reply of its route.
 #[rustfmt::skip]

@@ -117,6 +117,7 @@ const RESPONSIVE_MENU_LIST: u64 = id("menu_list");
 const RESPONSIVE_EVERY_PX: u64 = id("every_px");
 const RESPONSIVE_NOTES_COLUMN: u64 = id("notes_column");
 const ANIMATION_WAIT: Duration = Duration::from_millis(20);
+const MAX_STAGED_JOBS: usize = 16;
 const REDRAW_AT_US: u64 = 2_500;
 const REDRAW_WAKE: Duration = Duration::from_millis(3);
 const LATER_REDRAW_AT_US: u64 = 5_500;
@@ -11971,14 +11972,30 @@ struct AnsweredLoads {
 }
 
 impl AnsweredLoads {
-    /// Answers the oldest load that left with the app `slug` or with an error, and returns what `apply_loads` returns.
+    /// Answers the oldest load that left with the app `slug` or with an error, puts an app that runs behind the page on
+    /// screen at its first frame, and returns what `apply_loads` returns.
     fn answer(&self, shell: &mut Shell, outcome: Result<&str, LoadError>) -> bool {
         let ticket = self.left.try_recv().expect("a load left").ticket;
         let publisher = nak_pack::derive_pubkey(&TEST_KEY);
         let outcome = outcome.map(|slug| build_fetched_app(publisher, slug));
         let payload = LoadPayload::Load(outcome);
         self.answers.send(LoadResult { ticket, payload }).unwrap();
-        shell.apply_loads(1280, 800) != AppliedLoads::Unchanged
+        let mut applied = shell.apply_loads(1280, 800) != AppliedLoads::Unchanged;
+        for _ in 0..MAX_STAGED_JOBS {
+            let views = &shell.get_tab().views;
+            if views.iter().all(|view| view.get_staged().is_none()) {
+                return applied;
+            }
+            if views.iter().any(View::is_staged_commit_due) {
+                applied |= shell.exchange_worker_jobs();
+            } else {
+                let job = (shell.workers)
+                    .receive_job(false)
+                    .expect("a worker returns the frame of the app");
+                shell.deliver_job(job);
+            }
+        }
+        panic!("the app behind the page reaches the screen");
     }
 }
 

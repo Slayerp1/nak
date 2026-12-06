@@ -12,7 +12,7 @@ use nak_abi::wire::{
     TRANSPORT_ERR_OUT_OF_MEMORY, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_QUIC_UNAVAILABLE,
 };
 use nak_sdk::net::{Action, Query, Stream};
-use nak_transport::Transport;
+use nak_transport::{KEEP_ALIVE_INTERVAL, Transport};
 
 use super::guest::{RawGuest, SdkGuest};
 use super::lock_sdk_statics;
@@ -100,8 +100,17 @@ impl World {
         let answer = self.draw_answer();
         self.sim.server().answer_unscripted(answer);
         if self.is_quic && self.draws.chance(5) {
-            let delay = Duration::from_millis(self.draws.below(150));
-            self.sim.server().delay_datagrams(delay);
+            match self.draws.below(3) {
+                0 => {
+                    let delay = Duration::from_millis(self.draws.below(150));
+                    self.sim.server().delay_datagrams(delay);
+                }
+                1 => {
+                    let gap = Duration::from_millis(300 + self.draws.below(200));
+                    self.sim.server().hold_datagrams(gap);
+                }
+                _ => self.sim.server().drop_datagrams(1),
+            }
         }
         self.run_guest_frame();
         if self.draws.chance(20) {
@@ -114,8 +123,13 @@ impl World {
                 completion.body.len()
             ));
         }
-        self.sim.advance(FRAME);
-        self.timestamp_us += FRAME.as_micros() as u64;
+        let step = if self.draws.chance(5) {
+            KEEP_ALIVE_INTERVAL
+        } else {
+            FRAME
+        };
+        self.sim.advance(step);
+        self.timestamp_us += step.as_micros() as u64;
         self.hand_out_results();
         check_held_bytes(&self.guest.net);
         let server = self.sim.server();

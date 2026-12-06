@@ -477,6 +477,64 @@ fn a_quic_connection_pings_at_its_keep_alive_time_while_a_long_call_is_out() {
     assert!(count_pings(&mut rig) > pings);
 }
 
+// Catches a QUIC keep-alive PING that does not arm the 5 s liveness probe (leaving an open stream silent until the
+// 60 s IDLE_TIMEOUT when the server dies or restarts) or that uses the 250 ms idle-reuse floor and drops a live stream
+// over a 500 ms ACK gap
+#[test]
+fn a_silent_server_after_a_quic_keep_alive_ping_fails_at_the_probe_deadline() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    rig.race(vec![rig.create_job(1)], rig.build_quic_client());
+    rig.win_on_tcp();
+    rig.take_over_on_quic(2);
+    open_quic_stream(&mut rig, 3);
+    rig.quic.write_streams(&build_head(0).to_le_bytes());
+    rig.exchange_quic();
+    rig.turn();
+    assert_eq!(rig.calls.len(), 1);
+    assert_eq!(rig.calls[0].0, 3);
+    assert_eq!(rig.calls[0].1.code, 0);
+
+    let ping_at = (rig.find_live_conn(Transport::Quic).find_ping_deadline()).unwrap();
+    rig.now = ping_at;
+    rig.turn();
+    let probe_at = (rig.find_live_conn(Transport::Quic).find_probe_deadline())
+        .expect("a keep-alive PING arms the liveness probe");
+    assert_eq!(probe_at, ping_at + HANDSHAKE_TIMEOUT);
+
+    // A 500 ms ACK gap past the old 250 ms idle-reuse floor must leave the open stream live and clear the probe once a
+    // peer frame arrives
+    rig.now = ping_at + Duration::from_millis(500);
+    rig.turn();
+    assert_eq!(rig.calls.len(), 1);
+    rig.quic.write_streams(b"ok");
+    rig.exchange_quic();
+    rig.turn();
+    assert_eq!(
+        rig.find_live_conn(Transport::Quic).find_probe_deadline(),
+        None
+    );
+
+    // On the next silent interval, the server drops every datagram after the PING, so the open stream must end at
+    // `next_ping_at + HANDSHAKE_TIMEOUT` rather than waiting for the full 60 s idle timeout
+    let next_ping_at = (rig.find_live_conn(Transport::Quic).find_ping_deadline()).unwrap();
+    rig.now = next_ping_at;
+    rig.turn();
+    let next_probe_at = (rig.find_live_conn(Transport::Quic).find_probe_deadline())
+        .expect("the next keep-alive PING arms the liveness probe");
+    assert_eq!(next_probe_at, next_ping_at + HANDSHAKE_TIMEOUT);
+
+    rig.now = next_probe_at - Duration::from_millis(1);
+    rig.turn();
+    assert_eq!(rig.calls.len(), 1);
+
+    rig.now = next_probe_at;
+    rig.turn();
+    let ended: Vec<_> = (rig.calls.iter())
+        .map(|(ticket, result)| (*ticket, result.code))
+        .collect();
+    assert_eq!(ended, [(3, 0), (3, TRANSPORT_ERR_RESET_OR_TRUNCATED)]);
+}
+
 // Catches a QUIC read that hands on the first packet of a batch, which halves the speed of a bulk stream
 #[test]
 fn a_quic_read_hands_on_the_bytes_of_its_whole_batch() {

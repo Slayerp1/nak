@@ -15,7 +15,7 @@ use nak_abi::wire::{
     TRANSPORT_ERR_RATE_LIMITED, TRANSPORT_ERR_REQUEST_TOO_LARGE, WIRE_OP_ACTION, WIRE_OP_QUERY,
     WIRE_OP_STREAM,
 };
-use nak_transport::{FALLBACK_DELAY, Transport};
+use nak_transport::{FALLBACK_DELAY, KEEP_ALIVE_INTERVAL, Transport};
 
 const SEEDS: Range<u64> = 0..20;
 const STEPS: usize = 24;
@@ -98,9 +98,14 @@ impl Scenario {
             7 => self.load(),
             8 => self.claim_or_abandon_route(),
             9 => self.disturb(),
-            _ => self
-                .sim
-                .advance(Duration::from_millis(self.draws.below(MAX_WAIT_MS))),
+            _ => {
+                let wait = if self.draws.below(4) == 0 {
+                    KEEP_ALIVE_INTERVAL + Duration::from_millis(self.draws.below(500))
+                } else {
+                    Duration::from_millis(self.draws.below(MAX_WAIT_MS))
+                };
+                self.sim.advance(wait);
+            }
         }
         self.sim.settle();
         self.collect();

@@ -25,9 +25,9 @@ use nak_abi::wire::{
     TRANSPORT_ERR_QUIC_UNAVAILABLE, TRANSPORT_ERR_TOO_MANY_OPS,
 };
 use nak_transport::{
-    Clock, ConnectRacer, RacerAction, SystemClock, TLS_MUX_SCRATCH_SIZE, TlsMux, Transport,
-    UDP_RECV_BATCH_SIZE, UDP_RECV_BUFFER_SIZE, UdpPort, UdpRecvOutcome, build_client_quic_config,
-    build_client_tls_config, event_runs_read, event_runs_write,
+    Clock, ConnectRacer, FALLBACK_DELAY, RacerAction, SystemClock, TLS_MUX_SCRATCH_SIZE, TlsMux,
+    Transport, UDP_RECV_BATCH_SIZE, UDP_RECV_BUFFER_SIZE, UdpPort, UdpRecvOutcome,
+    build_client_quic_config, build_client_tls_config, event_runs_read, event_runs_write,
 };
 
 use super::address::{Host, RemoteAddress, filter_resolved};
@@ -1814,10 +1814,11 @@ impl Origin {
                 sent_jobs += 1;
             }
         }
-        // @INVARIANT The probe of a lost server starts only on a connection that carried no job, since a busy connection
-        // may go without ACKs for longer than its wait while it carries a stream or a slow call
+        // @INVARIANT The fast idle-reuse probe (`FALLBACK_DELAY` floor) starts only on a connection that carried no job,
+        // since a busy connection carrying a stream or slow call uses the 5 s `HANDSHAKE_TIMEOUT` probe on its 15 s
+        // keep-alive PING instead so brief ACK gaps never tear down an active stream
         if has_sent && is_reused && was_idle {
-            conn.start_probe(now);
+            conn.start_probe(now, FALLBACK_DELAY);
         }
     }
 

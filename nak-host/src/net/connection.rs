@@ -20,8 +20,8 @@ use rustls_pki_types::CertificateDer;
 
 use nak_abi::wire::MAX_STREAM_CHUNK_LEN;
 use nak_transport::{
-    FALLBACK_DELAY, KEEP_ALIVE_INTERVAL, MuxEvent, PeerDelegationError, TcpMux, TlsMux,
-    TlsMuxError, Transport, UdpPort, read_peer_delegation, rearm_writable,
+    KEEP_ALIVE_INTERVAL, MuxEvent, PeerDelegationError, TcpMux, TlsMux, TlsMuxError, Transport,
+    UdpPort, read_peer_delegation, rearm_writable,
 };
 
 use super::{LoadError, PublisherChain};
@@ -320,21 +320,25 @@ impl Conn {
         }
     }
 
-    /// Defers the next QUIC keep-alive deadline when peer frames arrived since the last check, or queues a `PING` once due.
+    /// Defers the next QUIC keep-alive deadline when peer frames arrived since the last check, or queues a `PING` and
+    /// arms the liveness probe with a `HANDSHAKE_TIMEOUT` floor once due.
     pub(super) fn send_due_ping(&mut self, now: Instant) {
-        let Link::Quic(quic) = &mut self.link else {
-            return;
-        };
-        let Some(ping) = &mut quic.ping else {
-            return;
-        };
-        let frames = count_authenticated_frames(&quic.connection);
-        if frames != ping.frames {
-            ping.frames = frames;
-            ping.deadline = now + KEEP_ALIVE_INTERVAL;
-        } else if now >= ping.deadline {
-            quic.connection.ping();
-            ping.deadline = now + KEEP_ALIVE_INTERVAL;
+        let mut sent_ping = false;
+        if let Link::Quic(quic) = &mut self.link
+            && let Some(ping) = &mut quic.ping
+        {
+            let frames = count_authenticated_frames(&quic.connection);
+            if frames != ping.frames {
+                ping.frames = frames;
+                ping.deadline = now + KEEP_ALIVE_INTERVAL;
+            } else if now >= ping.deadline {
+                quic.connection.ping();
+                ping.deadline = now + KEEP_ALIVE_INTERVAL;
+                sent_ping = true;
+            }
+        }
+        if sent_ping {
+            self.start_probe(now, HANDSHAKE_TIMEOUT);
         }
     }
 
@@ -345,12 +349,11 @@ impl Conn {
         }
     }
 
-    pub(super) fn start_probe(&mut self, now: Instant) {
+    pub(super) fn start_probe(&mut self, now: Instant, min_wait: Duration) {
         if let Link::Quic(quic) = &mut self.link
             && quic.probe.is_none()
         {
-            let wait =
-                (PROBE_RTTS * quic.connection.rtt()).clamp(FALLBACK_DELAY, HANDSHAKE_TIMEOUT);
+            let wait = (PROBE_RTTS * quic.connection.rtt()).clamp(min_wait, HANDSHAKE_TIMEOUT);
             quic.probe = Some(Probe {
                 frames: count_authenticated_frames(&quic.connection),
                 deadline: now + wait,

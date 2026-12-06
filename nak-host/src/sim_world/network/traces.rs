@@ -6,7 +6,7 @@ use super::{Answer, SimNet};
 use crate::net::{CallRequest, Fetched, LoadPayload, LoadResult, RouteClaim};
 use nak_abi::queue::{CQE_MORE, CQE_OUTCOME_OK};
 use nak_abi::wire::{TRANSPORT_ERR_BUSY, WIRE_OP_ACTION, WIRE_OP_QUERY, WIRE_OP_STREAM};
-use nak_transport::{FALLBACK_DELAY, Transport};
+use nak_transport::{FALLBACK_DELAY, KEEP_ALIVE_INTERVAL, Transport};
 
 const ANTI_STARVATION: &str = "anti-starvation: a Load waits behind guest calls";
 pub(super) const AT_MOST_ONCE: &str = "at-most-once: a handler ran twice";
@@ -139,6 +139,17 @@ fn an_ack_gap_of_300_ms_leaves_the_quic_connection_of_an_open_stream_and_a_call_
     let query = build_call(&sim, WIRE_OP_QUERY, "/query", CALL_TIMEOUT);
     sim.client().call(sim.remote(), None, query, 2);
     sim.advance(ACK_GAP);
+    let is_live = sim.server().count_closed_connections() == 0;
+    check_oracle(&mut sim, is_live, BUSY_CONNECTION_PROBE);
+
+    // After 15 s of silence the keep-alive PING arms a 5 s liveness probe, so a 500 ms ACK gap over the PING must
+    // still leave the busy connection and open stream live.
+    let ping_gap = Duration::from_millis(500);
+    let lead = Duration::from_millis(10);
+    sim.settle();
+    sim.advance(KEEP_ALIVE_INTERVAL - lead);
+    sim.server().hold_datagrams(ping_gap);
+    sim.advance(lead + ping_gap);
     let is_live = sim.server().count_closed_connections() == 0;
     check_oracle(&mut sim, is_live, BUSY_CONNECTION_PROBE);
 }

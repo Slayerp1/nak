@@ -18,7 +18,7 @@ use crate::studio::Studio;
 const STATE_FILE: &str = "studio.bin";
 const STATE_TEMP_FILE: &str = "studio.bin.tmp";
 const RESET_FILE: &str = "reset.request";
-const STATE_MAGIC: &[u8] = b"NAKS2\0";
+const STATE_MAGIC: &[u8] = b"NAKS3\0";
 
 pub(crate) struct Live {
     inner: Mutex<Inner>,

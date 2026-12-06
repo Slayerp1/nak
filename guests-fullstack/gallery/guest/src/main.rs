@@ -379,6 +379,7 @@ fn write_header(ui: &mut Ui, page: &str, route: &Route) {
         } else {
             ui.text(muted, (count, noun, " tagged ", tag));
         }
+        ui.text(muted.italic(), "Photos by Petros Papatheodorou");
     });
     ui.row(Style::new().wrap().gap(8).center_cross(), |ui| {
         write_chip(ui, ALL_TAGS, "all", "/", tag.is_empty());

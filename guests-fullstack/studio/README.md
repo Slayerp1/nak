@@ -2,7 +2,7 @@
 
 A control room for a live stream. Everyone who opens it sees the same studio and edits it live.
 
-The studio holds four sliders, four switches, three text fields, two text areas and a seven-row rundown table. Visitors edit the Segment, Minutes and Priority columns of the table. The server computes Starts, Ends and Share. A Chaos Bot on the server cycles through 30 s Calm, 10 s Angry and 10 s CHAOS (configurable via `--bot cycle|calm|angry|chaos|storm[:rate]`).
+The studio holds four sliders, eight switches, three text fields, two text areas and a seven-row rundown table. Visitors edit the Segment, Minutes and Priority columns of the table. The server computes Starts, Ends and Share. A Chaos Bot on the server cycles through 30 s Calm, 10 s Angry and 10 s CHAOS (configurable via `--bot cycle|calm|angry|chaos|storm[:rate]`).
 
 ## Files
 

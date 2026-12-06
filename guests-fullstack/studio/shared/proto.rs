@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub(crate) const SLIDER_COUNT: usize = 4;
-pub(crate) const TOGGLE_COUNT: usize = 4;
+pub(crate) const TOGGLE_COUNT: usize = 8;
 pub(crate) const TEXT_COUNT: usize = 5;
 pub(crate) const ROW_COUNT: usize = 7;
 pub(crate) const EDIT_COLUMN_COUNT: usize = 3;
@@ -17,7 +17,16 @@ pub(crate) const CELL_MAX_BYTES: [usize; EDIT_COLUMN_COUNT] = [32, 3, 1];
 pub(crate) const MINUTES_MAX: u16 = 240;
 pub(crate) const PRIORITY_MAX: u16 = 5;
 pub(crate) const SLIDER_NAMES: [&str; SLIDER_COUNT] = ["Music volume", "Mic gain", "Camera zoom", "Overlay opacity"];
-pub(crate) const TOGGLE_NAMES: [&str; TOGGLE_COUNT] = ["On air", "Chat overlay", "Captions", "Mute alerts"];
+pub(crate) const TOGGLE_NAMES: [&str; TOGGLE_COUNT] = [
+    "On air",
+    "Chat overlay",
+    "Captions",
+    "Mute alerts",
+    "Recording",
+    "Replay buffer",
+    "Slow chat",
+    "Green screen",
+];
 pub(crate) const TEXT_NAMES: [&str; TEXT_COUNT] = [
     "Stream title",
     "Now playing",

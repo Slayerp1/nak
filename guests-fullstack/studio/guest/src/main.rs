@@ -28,6 +28,7 @@ const SEND_GAP_US: u64 = 33_000;
 const GLIDE_MIN_US: u64 = 16_000;
 const GLIDE_MAX_US: u64 = 120_000;
 const REASON_US: u64 = 6_000_000;
+const BOT_REASON_US: u64 = 2_000_000;
 const RECONNECT_US: u64 = 1_000_000;
 const SECOND_US: u64 = 1_000_000;
 const BLUR_REASON_US: u64 = 750_000;
@@ -38,13 +39,17 @@ const SLIDER_W: u16 = 240;
 const VALUE_W: u16 = 64;
 const FIELD_W: u16 = 320;
 const TEXT_GAP: u16 = 12;
-const CONTROL_REASON_W: u16 = 200;
+const MIXER_GAP: u16 = 12;
+const SWITCH_COLUMN_ROWS: usize = 4;
+const SWITCH_COLUMN_GAP: u16 = 40;
+const CONTROL_ROW_H: u16 = 24;
+const SWITCHES_REASON_W: u16 = 320;
 const NOTES_H: u16 = 130;
 const PHASE_W: u16 = 110;
 const PHASE_H: u16 = 34;
 const PHASE_FONT: u16 = 18;
 const COUNTDOWN_W: u16 = 140;
-const VISITORS_W: u16 = 64;
+const VISITORS_W: u16 = 150;
 const VISITOR_DOT: u16 = 10;
 const INVITE_MAX_W: u16 = 900;
 const COLUMN_W: [u16; 6] = [200, 72, 72, 80, 80, 92];
@@ -191,6 +196,7 @@ impl View {
                     let text = core::str::from_utf8(reader.read_rest()).unwrap_or("");
                     self.bot_slot = slot;
                     self.bot_refused.show(text, now);
+                    self.bot_refused.until = now + BOT_REASON_US;
                 }
             }
             _ => {}
@@ -756,21 +762,22 @@ fn write_page(ui: &mut Ui, app: &mut App, now: u64) {
     ui.container(root, |ui| {
         write_header(ui, view, is_lost, load_error, now);
         let cards = Style::new().row().wrap().gap(16).expand_w();
-        ui.container(cards, |ui| {
-            let card = ui.style_panel().pad(16).gap(12);
-            ui.container(card, |ui| write_mixer(ui, view, now));
-            ui.container(card, |ui| write_switches(ui, view, now));
-        });
-        ui.container(cards, |ui| {
-            let card = ui.style_panel().pad(16).gap(12);
-            ui.container(card, |ui| write_texts(ui, view, now));
-            ui.container(card, |ui| write_rundown(ui, view, now));
+        let card = ui.style_panel().pad(16).gap(12);
+        ui.container(Style::new().gap(16), |ui| {
+            ui.container(cards, |ui| {
+                ui.container(card.expand_w().expand_h(), |ui| write_mixer(ui, view, now));
+                ui.container(card.expand_h(), |ui| write_switches(ui, view, now));
+            });
+            ui.container(cards, |ui| {
+                ui.container(card, |ui| write_texts(ui, view, now));
+                ui.container(card, |ui| write_rundown(ui, view, now));
+            });
         });
     });
 }
 
 fn write_header(ui: &mut Ui, view: &View, is_lost: bool, load_error: Option<NetError>, now: u64) {
-    ui.row(Style::new().center_cross().gap(16).expand_w().wrap(), |ui| {
+    ui.row(Style::new().baseline_cross().gap(16).expand_w().wrap(), |ui| {
         ui.text(Style::new().font_size(24).bold(), "Stream studio");
         write_visitors(ui, view, is_lost);
         let status = match (is_lost, view.has_data, load_error) {
@@ -799,20 +806,23 @@ fn write_header(ui: &mut Ui, view: &View, is_lost: bool, load_error: Option<NetE
             ui.text(ui.style_text_muted(), "offline");
         }
         ui.icon_tooltip(icon::INFO, BOT_INFO_TEXT);
-        if view.bot_refused.is_shown(now) {
-            view.bot_refused.request_hide(ui, now);
-            let danger = ui.theme.danger;
-            let name = slot_name(view.bot_slot);
-            ui.text(
-                Style::new().text_color(danger).wrap(),
-                (
-                    "Filter refused a bot write to ",
-                    name,
-                    ": ",
-                    view.bot_refused.text.as_str(),
-                ),
-            );
+    });
+    ui.row(Style::new().expand_w().h(REASON_LINE_H).center_cross(), |ui| {
+        if !view.bot_refused.is_shown(now) {
+            return;
         }
+        view.bot_refused.request_hide(ui, now);
+        let danger = ui.theme.danger;
+        let name = slot_name(view.bot_slot);
+        ui.text(
+            Style::new().text_color(danger).expand_w().ellipsis().tooltip_when_cut(),
+            (
+                "Filter refused a bot write to ",
+                name,
+                ": ",
+                view.bot_refused.text.as_str(),
+            ),
+        );
     });
 }
 
@@ -829,12 +839,12 @@ fn write_visitors(ui: &mut Ui, view: &View, is_lost: bool) {
         .h(VISITOR_DOT)
         .radius(VISITOR_DOT / 2)
         .bg(color);
-    let row = Style::new().center_cross().gap(8);
+    let row = Style::new().baseline_cross().gap(8);
     let row = if view.has_data { row.w(VISITORS_W) } else { row };
     ui.row(row, |ui| {
         ui.element(dot);
         if view.has_data {
-            ui.text(Style::new().bold(), view.visitors.max(1) as u32);
+            ui.text(Style::new().bold(), (view.visitors.max(1) as u32, " connected"));
         }
     });
     ui.tooltip("Visitors with the studio open right now");
@@ -907,27 +917,58 @@ fn write_mixer(ui: &mut Ui, view: &mut View, now: u64) {
     ui.text(Style::new().bold(), "Mixer");
     for (i, slider) in view.sliders.iter().enumerate() {
         let shown = slider.calculate_shown(now);
-        ui.row(Style::new().center_cross().gap(12), |ui| {
-            ui.text(Style::new().w(LABEL_W), SLIDER_NAMES[i]);
-            ui.container(Style::new().w(SLIDER_W), |ui| {
-                ui.slider(item_id(SLIDER_ID_NAME, i as u32), shown);
-            });
-            ui.row(Style::new().w(VALUE_W).end_main(), |ui| {
-                ui.text(Style::new(), ((shown / 10) as u32, '.', (shown % 10) as u32, " %"));
-            });
-            write_side_reason(ui, &slider.reason, now);
-        });
+        ui.row(
+            Style::new().h(CONTROL_ROW_H).center_cross().gap(MIXER_GAP).expand_w(),
+            |ui| {
+                ui.text(Style::new().w(LABEL_W), SLIDER_NAMES[i]);
+                ui.container(Style::new().w(SLIDER_W).expand_w(), |ui| {
+                    ui.slider(item_id(SLIDER_ID_NAME, i as u32), shown);
+                });
+                ui.row(Style::new().w(VALUE_W).end_main(), |ui| {
+                    ui.text(Style::new(), ((shown / 10) as u32, '.', (shown % 10) as u32, " %"));
+                });
+            },
+        );
     }
+    let shown = view
+        .sliders
+        .iter()
+        .enumerate()
+        .find(|(_, slider)| slider.reason.is_shown(now));
+    let width = LABEL_W + SLIDER_W + VALUE_W + 2 * MIXER_GAP;
+    write_reason_line(
+        ui,
+        shown.map(|(i, slider)| (SLIDER_NAMES[i], &slider.reason)),
+        Style::new().w(width),
+        now,
+    );
 }
 
 fn write_switches(ui: &mut Ui, view: &mut View, now: u64) {
     ui.text(Style::new().bold(), "Switches");
-    for (i, toggle) in view.toggles.iter().enumerate() {
-        ui.row(Style::new().center_cross().gap(12), |ui| {
-            ui.toggle(item_id(TOGGLE_ID_NAME, i as u32), TOGGLE_NAMES[i], toggle.is_on);
-            write_side_reason(ui, &toggle.reason, now);
-        });
-    }
+    ui.row(Style::new().gap(SWITCH_COLUMN_GAP), |ui| {
+        for (column_index, toggles) in view.toggles.chunks(SWITCH_COLUMN_ROWS).enumerate() {
+            ui.container(Style::new().gap(MIXER_GAP), |ui| {
+                for (row_index, toggle) in toggles.iter().enumerate() {
+                    let i = column_index * SWITCH_COLUMN_ROWS + row_index;
+                    ui.row(Style::new().h(CONTROL_ROW_H).center_cross(), |ui| {
+                        ui.toggle(item_id(TOGGLE_ID_NAME, i as u32), TOGGLE_NAMES[i], toggle.is_on);
+                    });
+                }
+            });
+        }
+    });
+    let shown = view
+        .toggles
+        .iter()
+        .enumerate()
+        .find(|(_, toggle)| toggle.reason.is_shown(now));
+    write_reason_line(
+        ui,
+        shown.map(|(i, toggle)| (TOGGLE_NAMES[i], &toggle.reason)),
+        Style::new().w(SWITCHES_REASON_W),
+        now,
+    );
 }
 
 fn write_texts(ui: &mut Ui, view: &mut View, now: u64) {
@@ -946,7 +987,12 @@ fn write_texts(ui: &mut Ui, view: &mut View, now: u64) {
     ];
     let shown = reasons.into_iter().enumerate().find(|(_, reason)| reason.is_shown(now));
     let width = LABEL_W + TEXT_GAP + FIELD_W;
-    write_reason_line(ui, shown.map(|(i, reason)| (TEXT_NAMES[i], reason)), width, now);
+    write_reason_line(
+        ui,
+        shown.map(|(i, reason)| (TEXT_NAMES[i], reason)),
+        Style::new().w(width),
+        now,
+    );
 }
 
 fn prepare_text_row(ui: &Ui, index: usize) -> (Style, Style) {
@@ -1017,7 +1063,7 @@ fn write_rundown_rows(ui: &mut Ui, view: &mut View, table_w: u16, now: u64) {
             write_reason_line(
                 ui,
                 shown.map(|(column, reason)| (EDIT_COLUMN_NAMES[column], reason)),
-                table_w,
+                Style::new().w(table_w),
                 now,
             );
         });
@@ -1060,8 +1106,8 @@ fn write_computed(ui: &mut Ui, text: ComputedText, column: usize, changed_at: u6
     });
 }
 
-fn write_reason_line(ui: &mut Ui, shown: Option<(&str, &Reason)>, width: u16, now: u64) {
-    ui.row(Style::new().w(width).h(REASON_LINE_H).center_cross().gap(8), |ui| {
+fn write_reason_line(ui: &mut Ui, shown: Option<(&str, &Reason)>, size: Style, now: u64) {
+    ui.row(size.h(REASON_LINE_H).center_cross().gap(8), |ui| {
         let Some((name, reason)) = shown else { return };
         reason.request_hide(ui, now);
         let danger = ui.theme.danger;
@@ -1070,17 +1116,6 @@ fn write_reason_line(ui: &mut Ui, shown: Option<(&str, &Reason)>, width: u16, no
             Style::new().text_color(danger).expand_w().ellipsis().tooltip_when_cut(),
             &reason.text,
         );
-    });
-}
-
-fn write_side_reason(ui: &mut Ui, reason: &Reason, now: u64) {
-    ui.container(Style::new().w(CONTROL_REASON_W), |ui| {
-        if !reason.is_shown(now) {
-            return;
-        }
-        reason.request_hide(ui, now);
-        let danger = ui.theme.danger;
-        ui.text(Style::new().text_color(danger).wrap().expand_w(), &reason.text);
     });
 }
 

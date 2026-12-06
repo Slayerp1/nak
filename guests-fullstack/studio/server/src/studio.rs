@@ -20,7 +20,7 @@ impl Studio {
     pub(crate) fn new() -> Studio {
         let mut studio = Studio {
             sliders: [700, 500, 250, 800],
-            toggles: [false, true, true, false],
+            toggles: [false, true, true, false, true, false, false, true],
             ..Studio::empty()
         };
         studio.texts[0] = "Friday night live".to_string();

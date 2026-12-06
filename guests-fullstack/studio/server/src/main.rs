@@ -26,6 +26,7 @@ use crate::proto::{LIVE_PATH, WRITE_PATH};
 
 const BUILTIN_WORDS: &str = include_str!("../../words.txt");
 const DATA_FLAG: &str = "--data";
+const APP_FLAG: &str = "--app";
 const WORDS_FLAG: &str = "--words";
 const BOT_FLAG: &str = "--bot";
 const STUDIOS_PER_IP_FLAG: &str = "--studios-per-ip";
@@ -41,10 +42,12 @@ const USAGE: &str = "studio-server: the shared stream studio, nakd with the stud
                      \n\
                      USAGE\n\
                        studio-server --data <dir> [nakd options] <studio.nak>\n\
+                       studio-server --data <dir> --app <slug> [nakd options] <folder>\n\
                        studio-server reset --data <dir>\n\
                      \n\
                      STUDIO OPTIONS\n\
                            --data <dir>                Folder that keeps the state of the studio across restarts (required)\n\
+                           --app <slug>                Serve the studio as the app <slug> of a folder of apps\n\
                            --words <file>              Word list file for the text filter (defaults to built-in words.txt)\n\
                            --bot <mode>                Bot mode: cycle (default), calm, angry, chaos, storm, or storm:<rate>\n\
                            --studios-per-ip <N>        Open studios per IP address (default: 8)\n\
@@ -113,8 +116,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let slug = take_flag_value(&mut args, APP_FLAG).map(|slug| slug.to_string_lossy().into_owned());
     start_background_work(&live, bot_mode);
-    nakd::run(args, create_router(live))
+    let routes = create_router(live);
+    match slug {
+        Some(slug) => nakd::run(args, Router::new().app(&slug, routes)),
+        None => nakd::run(args, routes),
+    }
 }
 
 fn create_router(live: Arc<Live>) -> Router {

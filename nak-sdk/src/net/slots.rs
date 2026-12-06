@@ -14,6 +14,7 @@ use super::blocks::{Bins, Links, calculate_class_size, find_class};
 use super::payload::{NetError, Payload, TransportError};
 use super::payload_state::{HOLDS_DATA, HOLDS_EMPTY, HOLDS_ERROR_BODY, PayloadState};
 use super::{FINISH_FRAME, FRAME_US, SQE_LEN, START_FRAME, submit, write_sqe_list};
+use crate::log::MAX_LOG_BYTES_PER_FRAME;
 use crate::{Ui, find_address, heap_alloc, locate, read_input_slice};
 
 pub(super) const KIND_QUERY: u8 = 1;
@@ -37,9 +38,13 @@ pub(super) const OPTION_NO_BLOCK: u16 = 1 << 13;
 pub(super) const OPTION_NO_SLOT_TAKEN: u16 = 1 << 14;
 pub(super) const OPTION_NO_SLOT: u16 = 1 << 15;
 pub(super) const SUCCESS_US: u64 = 1_500_000;
-/// Per-frame outgoing byte cap for calls, reserving `MAX_ROUTE_LEN` so a `navigate` in the same frame always fits.
-pub(super) const MAX_FRAME_SEND_BYTES: u32 = MAX_SQE_SEND_BYTES_PER_FRAME - MAX_ROUTE_LEN as u32;
+/// Per-frame outgoing byte cap for calls, reserving `MAX_ROUTE_LEN` and the text of the log lines, so a `navigate` and
+/// the lines of the same frame always fit.
+pub(super) const MAX_FRAME_SEND_BYTES: u32 =
+    MAX_SQE_SEND_BYTES_PER_FRAME - MAX_ROUTE_LEN as u32 - MAX_LOG_BYTES_PER_FRAME;
 pub(super) const SLOT_COUNT: usize = 256;
+/// `SQE_BUF` entries reserved for the deduplicated `navigate` and `scroll_into_view` submissions of the View.
+pub(super) const RESERVED_VIEW_SQES: u32 = 2;
 const KIND_FREE: u8 = 0;
 const KIND_DROPPED: u8 = 3;
 /// The marks the slot pass of `start_frame` reads.
@@ -47,8 +52,6 @@ const PASS_MARKS: u8 = MARK_CANCEL_PENDING | MARK_NEEDS_COMPACT | MARK_DRAINING;
 const SLOT_INDEX_BITS: u32 = 16;
 const SLOT_INDEX_MASK: u64 = (1 << SLOT_INDEX_BITS) - 1;
 const KIB: u32 = 1024;
-/// `SQE_BUF` entries reserved for the deduplicated `navigate` and `scroll_into_view` submissions of the View.
-const RESERVED_VIEW_SQES: u32 = 2;
 /// Maximum blocks deferred between two `start_frame` calls (at most 256 slot blocks plus 254 newly submitted calls).
 const MAX_DEFERRED_BLOCKS: usize = 512;
 const _: () = assert!(size_of::<Slot>() == 64);

@@ -1,15 +1,18 @@
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use super::tab::Tab;
 use super::ui::write_box_at;
+use crate::console::{ConsoleLine, LineKind};
+use crate::glyphs::TextMetrics;
 use crate::gpu_primitive::GpuPrimitive;
-use crate::layout::{ClipRect, LayoutSolver};
+use crate::layout::{ClipRect, LayoutSolver, count_wrapped_lines};
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::RenderFuel;
-use crate::scale::{CQ_PROGRESS_ONE, to_logical_offset, to_logical_size};
+use crate::scale::{CQ_PROGRESS_ONE, to_device_font_size, to_device_px, to_logical_offset, to_logical_size};
 use crate::view::{FrameTimings, PICTURE_ROW_OP, RequestLog, RequestRow, View};
 use nak_abi::element::{
     ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK,
@@ -50,7 +53,10 @@ const DEVTOOLS_GAP: u16 = 6;
 const DEVTOOLS_ROW_GAP: u16 = 2;
 const DEVTOOLS_FONT_SIZE: u16 = 14;
 const DEVTOOLS_KEY_WIDTH: u16 = 104;
-const CONSOLE_SHOWN_LINES: usize = 18;
+const CONSOLE_SHOWN_ROWS: usize = 24;
+const CONSOLE_TEXT_WIDTH: u16 = 340;
+const CONSOLE_LINE_CHARS: usize = 200;
+const HOST_MARK: &str = "Host";
 const SHOWN_REQUESTS: usize = 10;
 const PRESENT_BUTTON_HEIGHT: u16 = 24;
 const PRESENT_BUTTON_PADDING: u16 = 8;
@@ -305,6 +311,8 @@ pub(super) fn write_devtools(
     tab: &Tab,
     inspected: Option<InspectedElement>,
     default_zoom_pct: u16,
+    metrics: &mut TextMetrics,
+    scale_permille: u16,
 ) {
     let current = devtools.tab;
     let panel = ui
@@ -331,7 +339,7 @@ pub(super) fn write_devtools(
             }
             DevToolsTab::Memory => write_memory_rows(ui, tab.get_active_view()),
             DevToolsTab::Network => write_network_rows(ui, tab.get_active_view()),
-            DevToolsTab::Console => write_console_rows(ui, tab.get_active_view()),
+            DevToolsTab::Console => write_console_rows(ui, tab.get_active_view(), metrics, scale_permille),
         });
     });
 }
@@ -727,31 +735,62 @@ fn format_transport_error(code: u32) -> &'static str {
 }
 
 // The panel does not scroll, so it shows the newest lines that fit, each cut to one line, under the count of the older
-// ones. The count of a repeated line sits in the key column, so a line that comes in every frame keeps its place
-fn write_console_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
+// ones. The count of a repeated line sits in the key column in the color of text, so a line that comes in every frame
+// keeps its place. The Host marks its own lines with a badge, which the text of an app cannot draw
+// Each line wraps in a column of `CONSOLE_TEXT_WIDTH` and shows `CONSOLE_LINE_CHARS` characters at most, so the rows of
+// a line are counted before the solve and the newest lines that fit `CONSOLE_SHOWN_ROWS` are shown
+fn write_console_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, metrics: &mut TextMetrics, scale_permille: u16) {
     let lines = view.console().lines();
-    if lines.is_empty() {
-        write_row(ui, "", "The Host has not written a line for this View");
-        return;
+    let font_size = to_device_font_size(DEVTOOLS_FONT_SIZE, scale_permille);
+    let text_w = to_device_px(CONSOLE_TEXT_WIDTH.into(), scale_permille) as i32;
+    let mut rows = 0;
+    let mut older = lines.len();
+    for (index, line) in lines.iter().enumerate().rev() {
+        let line_rows = count_wrapped_lines(metrics, &format_console_text(line), font_size, text_w);
+        if rows + line_rows + usize::from(index > 0) > CONSOLE_SHOWN_ROWS {
+            break;
+        }
+        rows += line_rows;
+        older = index;
     }
-    let older = lines.len().saturating_sub(CONSOLE_SHOWN_LINES);
     if older > 0 {
         write_row(ui, "", format_args!("{older} older lines"));
     }
     for line in lines.iter().skip(older) {
-        let count = if line.count > 1 {
-            format!("{}x", line.count)
-        } else {
-            String::new()
-        };
-        write_row_with(ui, Style::new(), &count, |ui| {
+        ui.row(Style::new().expand_w().gap(8), |ui| {
+            ui.row(Style::new().w(DEVTOOLS_KEY_WIDTH).gap(8), |ui| {
+                if line.kind == LineKind::Host {
+                    ui.text(ui.style_badge(Tone::Info).h(0), HOST_MARK);
+                }
+                if line.count > 1 {
+                    let count = Style::new().font_size(DEVTOOLS_FONT_SIZE).text_color(ui.theme.text);
+                    ui.text(count, (line.count, "x"));
+                }
+            });
+            let color = match line.kind {
+                LineKind::Host | LineKind::Info => ui.theme.text,
+                LineKind::Warning => ui.theme.tone_color(Tone::Warning),
+                LineKind::Error => ui.theme.tone_color(Tone::Danger),
+            };
             let text = Style::new()
-                .expand_w()
-                .tooltip_when_cut()
+                .w(CONSOLE_TEXT_WIDTH)
+                .wrap()
                 .font_size(DEVTOOLS_FONT_SIZE)
-                .text_color(ui.theme.text);
-            ui.text(text, line.text.as_str());
+                .text_color(color);
+            let shown = format_console_text(line);
+            let is_cut = shown.len() < line.text.len();
+            ui.text(text, shown.as_ref());
+            if is_cut {
+                ui.tooltip(line.text.as_str());
+            }
         });
+    }
+}
+
+fn format_console_text(line: &ConsoleLine) -> Cow<'_, str> {
+    match line.text.char_indices().nth(CONSOLE_LINE_CHARS) {
+        Some((cut, _)) => Cow::Owned(format!("{}\u{2026}", &line.text[..cut])),
+        None => Cow::Borrowed(&line.text),
     }
 }
 
@@ -914,7 +953,7 @@ mod tests {
     use crate::scroll::ScrollStates;
     use crate::shell::BODY_PADDING;
     use crate::view::GuestAddress;
-    use nak_abi::frame::FrameContext;
+    use nak_abi::frame::{DEFAULT_SCALE_PERMILLE, FrameContext};
 
     const LONG_NAME_OF_GPU: &str = "NVIDIA GeForce RTX 4090 Laptop GPU";
     const LONG_DRIVER_INFO: &str = "2026.04.17 (AMD proprietary shader compiler)";
@@ -1108,7 +1147,17 @@ mod tests {
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0);
             let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
-            ui.container(layer, |ui| write_devtools(ui, &devtools, &tab, None, DEFAULT_ZOOM_PCT));
+            ui.container(layer, |ui| {
+                write_devtools(
+                    ui,
+                    &devtools,
+                    &tab,
+                    None,
+                    DEFAULT_ZOOM_PCT,
+                    &mut HostFonts::new().metrics,
+                    DEFAULT_SCALE_PERMILLE,
+                )
+            });
             let window = ClipRect::from_viewport(0, 0, window_w, 800);
             solver.solve(window, &rest, -1, -1, 0, None, None, &mut HostFonts::new(), &mut []);
             let [panel, tabs] = [1, 2].map(|index| solver.get_node_rect(index));
@@ -1280,7 +1329,16 @@ mod tests {
             let mut ui = solver.begin_host_frame(0);
             let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
             ui.container(layer, |ui| {
-                write_devtools(ui, &devtools, &tab, inspected, DEFAULT_ZOOM_PCT);
+                let metrics = &mut HostFonts::new().metrics;
+                write_devtools(
+                    ui,
+                    &devtools,
+                    &tab,
+                    inspected,
+                    DEFAULT_ZOOM_PCT,
+                    metrics,
+                    DEFAULT_SCALE_PERMILLE,
+                );
             });
             solver.solve(window, &rest, -1, -1, 0, None, None, &mut HostFonts::new(), &mut []);
             let [panel, tabs] = [1, 2].map(|index| solver.get_node_rect(index));
@@ -1314,6 +1372,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Catches a row budget of the Console that runs past the bottom of the panel with lines of one row each, which take a
+    // gap of the column per row
+    #[test]
+    fn a_console_of_one_row_lines_fits_inside_the_panel() {
+        let image = counted_loop_image(1);
+        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+        let address = GuestAddress::file(PathBuf::from("guests/hello.nak"));
+        let mut view = View::new(address, image, instance, None, 0.0, None, KeyStatus::File);
+        for index in 0..CONSOLE_LINES {
+            view.console_mut()
+                .push_app(LineKind::Info, format!("line {index}").as_bytes());
+        }
+        let tab = Tab::new(0, view);
+        let mut devtools = DevTools::new();
+        devtools.tab = DevToolsTab::Console;
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0);
+        let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
+        ui.container(layer, |ui| {
+            let metrics = &mut HostFonts::new().metrics;
+            write_devtools(
+                ui,
+                &devtools,
+                &tab,
+                None,
+                DEFAULT_ZOOM_PCT,
+                metrics,
+                DEFAULT_SCALE_PERMILLE,
+            );
+        });
+        let window = ClipRect::from_viewport(0, 0, 1280, 800);
+        solver.solve(
+            window,
+            &ScrollStates::default(),
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut HostFonts::new(),
+            &mut [],
+        );
+        let panel = solver.get_node_rect(1);
+        let bottom = (2..solver.count_solved_nodes())
+            .map(|index| solver.get_node_rect(index))
+            .map(|rect| rect.y + rect.h)
+            .max()
+            .expect("the Console shows its lines");
+        assert!(
+            bottom <= panel.y + panel.h - i32::from(DEVTOOLS_PADDING),
+            "{bottom} {panel:?}"
+        );
     }
 
     // Catches a flag of the element that the inspector leaves out of its flags row, and a sticky placement named by a

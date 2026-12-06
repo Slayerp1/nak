@@ -13,8 +13,8 @@
 //!
 //! See `nak_ui` for the layout model, the three levels of a responsive page, styles, element ids, and built-in
 //! components, [`net`] for origin server requests (`Query`, `Action`, `Stream`) and in-app navigation (`navigate`,
-//! `replace_route`), `nak_main!` for `prefetch_route` and memory limits, and `guests/README.md` for building, signing,
-//! serving, and running the `guests/hello` example below.
+//! `replace_route`), [`log`] for lines in the `Console` tab of DevTools, `nak_main!` for `prefetch_route` and memory
+//! limits, and `guests/README.md` for building, signing, serving, and running the `guests/hello` example below.
 //!
 #![doc = concat!("```rust,ignore\n", include_str!("../../guests/hello/src/main.rs"), "```")]
 #![no_std]
@@ -68,6 +68,7 @@ pub use net::{navigate, replace_route};
 #[doc(hidden)]
 pub use nak_abi::nak_file::NakManifestSection;
 
+pub mod log;
 pub mod net;
 
 #[cfg(any(test, feature = "host-sim"))]
@@ -859,10 +860,9 @@ impl Frame {
 #[doc(hidden)]
 pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&Frame, &mut Ui)) {
     EXT_INDEX.clear();
-    // @SAFETY the caller guarantees ctx points at the FrameContext inside the committed Frame
-    // Arena, render's borrow ends before the outputs below are written, ArenaSink only writes
-    // from FRAME_ELEMENTS_OFFSET upward, and `Frame` is a transparent wrapper of it
-    let frame = unsafe { &*ctx.cast::<Frame>() };
+    // @SAFETY the caller guarantees ctx points at the FrameContext inside the committed Frame Arena. `render` borrows a
+    // copy, since the panic handler writes the list of the frame through ctx while `render` still runs
+    let frame = &Frame(unsafe { ctx.read() });
     HEAP_OFFSET.store(frame.0.heap_offset, Ordering::Relaxed);
     HEAP_SIZE.store(frame.0.heap_size, Ordering::Relaxed);
     let frame_gen = next_frame_gen(FRAME_GEN.load(Ordering::Relaxed));
@@ -880,9 +880,10 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&Frame, &mut
     };
     // @SAFETY A guest runs on one thread, and only the handles of `net` read the time and write the hook
     unsafe {
+        (&raw mut log::FRAME_CONTEXT).write(ctx);
         (&raw mut net::FRAME_US).write(frame.0.timestamp_us);
         if let Some(start_frame) = (&raw const net::START_FRAME).read() {
-            // @SAFETY ctx is the FrameContext of this frame, and `render` has not borrowed it yet
+            // @SAFETY ctx is the FrameContext of this frame, and `render` borrows a copy of it
             start_frame(ctx);
         }
     }
@@ -916,7 +917,7 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&Frame, &mut
     let [title_offset, title_len] = ui.requested_title();
     let [[valid_w_min, valid_w_end], [valid_h_min, valid_h_end]] = ui.valid_ranges();
     let sink = ui.into_sink();
-    // @SAFETY ctx is the FrameContext borrowed above and that borrow ended when render returned
+    // @SAFETY ctx is the FrameContext of this frame, and `render` borrowed a copy of it
     unsafe {
         (*ctx).output_flags = output_flags;
         (*ctx).element_count = element_count;
@@ -935,7 +936,7 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&Frame, &mut
     }
     // @SAFETY A guest runs on one thread, and only `net::submit` writes the hook
     if let Some(finish_frame) = unsafe { (&raw const net::FINISH_FRAME).read() } {
-        // @SAFETY ctx is the FrameContext of this frame, whose borrow by `render` ended
+        // @SAFETY ctx is the FrameContext of this frame, and `render` borrowed a copy of it
         unsafe { finish_frame(ctx) };
     }
 }
@@ -1010,13 +1011,14 @@ pub const fn calculate_app_id(name: &str) -> [u8; 16] {
 /// folder where two apps share an `app_id`, so give separate apps under one publisher distinct
 /// package or binary names.
 /// Panicking traps the guest with `GuestPanic` and keeps the last rendered frame under the error
-/// banner.
+/// banner, and the `Console` of DevTools shows the lines the last frame wrote before the panic.
 #[macro_export]
 macro_rules! nak_main {
     (@runtime $($field:ident = $value:expr),*) => {
         #[allow(unsafe_code)]
         #[panic_handler]
         fn nak_panic(_: &core::panic::PanicInfo) -> ! {
+            $crate::log::write_panic();
             // @SAFETY unimp raises an illegal instruction trap that the Host reports as GuestPanic
             unsafe { core::arch::asm!("unimp", options(noreturn)) }
         }
@@ -1060,6 +1062,30 @@ macro_rules! nak_main {
         }
 
         $crate::nak_main!(@runtime $($field = $value),*);
+    };
+}
+
+/// Writes a line built from the arguments of `format!` to the `Console` of DevTools as information, like [`log::info`].
+#[macro_export]
+macro_rules! info {
+    ($($arg:tt)*) => {
+        $crate::log::write_args($crate::log::OP_LOG_INFO, format_args!($($arg)*))
+    };
+}
+
+/// Like [`info!`], as a warning.
+#[macro_export]
+macro_rules! warn {
+    ($($arg:tt)*) => {
+        $crate::log::write_args($crate::log::OP_LOG_WARNING, format_args!($($arg)*))
+    };
+}
+
+/// Like [`info!`], as an error.
+#[macro_export]
+macro_rules! error {
+    ($($arg:tt)*) => {
+        $crate::log::write_args($crate::log::OP_LOG_ERROR, format_args!($($arg)*))
     };
 }
 

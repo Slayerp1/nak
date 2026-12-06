@@ -8,8 +8,9 @@ use crate::sandbox::GuestArena;
 use nak_abi::element::DISABLED_ID;
 use nak_abi::frame::FrameContext;
 use nak_abi::queue::{
-    OP_ACTION, OP_CANCEL, OP_NAVIGATE_ROUTE, OP_QUERY, OP_SCROLL_INTO_VIEW, OP_STREAM_OPEN, OP_STREAM_READ,
-    SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe,
+    MAX_LOG_LEN, OP_ACTION, OP_CANCEL, OP_LOG_ERROR, OP_LOG_INFO, OP_LOG_WARNING, OP_NAVIGATE_ROUTE, OP_QUERY,
+    OP_SCROLL_INTO_VIEW, OP_STREAM_OPEN, OP_STREAM_READ, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY,
+    SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe,
 };
 use nak_abi::wire::{MAX_ROUTE_LEN, MAX_SQE_META_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
 
@@ -84,6 +85,36 @@ pub(crate) fn capture_sqes(
     read_sqe_list(arena, ctx, readable_tail, list).inspect_err(|_| list.clear())
 }
 
+/// Captures the valid log lines of a frame that stopped with `GuestPanic` into `list` and skips every other entry, since
+/// the panic may have cut any of them short. The list and its lines may lie in the sections a frame reads, the tail of
+/// the Frame Arena the guest named in `frame_bytes_used` included.
+#[cold]
+pub(crate) fn capture_panic_lines(arena: &GuestArena, ctx: &FrameContext, list: &mut SqeList) {
+    list.clear();
+    let readable_tail = arena.calculate_readable_tail(ctx.frame_bytes_used);
+    let count = u32::from(ctx.sqe_count);
+    if count == 0 || !arena.read_sqes(ctx.sqe_offset, count, readable_tail, &mut list.sqes) {
+        list.clear();
+        return;
+    }
+    list.sqes
+        .retain(|sqe| is_log_op(sqe.op) && check_sqe(sqe, arena, readable_tail).is_some());
+    for sqe in &list.sqes {
+        if arena
+            .append_slice(sqe.path_ptr, sqe.path_len, readable_tail, usize::MAX, &mut list.bytes)
+            .is_err()
+        {
+            list.clear();
+            return;
+        }
+        list.bodies.push(Vec::new());
+    }
+}
+
+fn is_log_op(op: u16) -> bool {
+    matches!(op, OP_LOG_INFO | OP_LOG_WARNING | OP_LOG_ERROR)
+}
+
 // @SECURITY Copy the `Sqe` array and outgoing slices into Host memory once and validate against that snapshot so a
 // shared-memory guest cannot mutate them before `View::apply_sqes`. Validate every entry and the per-frame byte total
 // before copying so repeated references to one large buffer cannot allocate past `MAX_SQE_SEND_BYTES_PER_FRAME`
@@ -138,7 +169,7 @@ fn sends_request(sqe: &Sqe) -> bool {
 fn calculate_copied_lens(sqe: &Sqe) -> [usize; 2] {
     if sends_request(sqe) {
         [sqe.path_len as usize, sqe.meta_len as usize]
-    } else if sqe.op == OP_NAVIGATE_ROUTE && sqe.path_ptr != 0 {
+    } else if (sqe.op == OP_NAVIGATE_ROUTE && sqe.path_ptr != 0) || is_log_op(sqe.op) {
         [sqe.path_len as usize, 0]
     } else {
         [0, 0]
@@ -205,6 +236,12 @@ fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
             let names_element = sqe.user_data != 0 && sqe.user_data != DISABLED_ID;
             let is_plain = sqe.handle == 0 && sqe.timeout_ms == 0 && moves_no_bytes;
             names_element && is_plain && sqe.flags & !SQE_SCROLL_START == 0
+        }
+        OP_LOG_INFO | OP_LOG_WARNING | OP_LOG_ERROR => {
+            let has_line = sqe.path_ptr != 0 && (1..=MAX_LOG_LEN as u32).contains(&sqe.path_len);
+            let only_path = [sqe.meta_len, sqe.send_len, sqe.recv_len] == [0; 3];
+            let is_plain = sqe.user_data == 0 && sqe.handle == 0 && sqe.timeout_ms == 0 && sqe.flags == 0;
+            has_line && only_path && is_plain
         }
         _ => false,
     };

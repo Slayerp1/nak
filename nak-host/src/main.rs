@@ -89,7 +89,7 @@ const WINDOW_FLAGS: [FlagId; 4] = [
     FlagId::MeasureResize,
 ];
 #[rustfmt::skip]
-const FLAGS: [Flag; 14] = [
+const FLAGS: [Flag; 15] = [
     Flag { id: FlagId::DataDir,        name: "--data-dir",        short_name: None,       placeholder: Some("<path>"),   section: "OPTIONS",     is_experimental: false, description: "keep settings and data here (or NAK_DATA_DIR)" },
     Flag { id: FlagId::Help,           name: "--help",            short_name: Some("-h"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print this help" },
     Flag { id: FlagId::Screenshot,     name: "--screenshot",      short_name: None,       placeholder: Some("<png>"),    section: "OPTIONS",     is_experimental: false, description: "write the first frame to <png>, then exit" },
@@ -102,6 +102,7 @@ const FLAGS: [Flag; 14] = [
     Flag { id: FlagId::Present,        name: "--present",         short_name: None,       placeholder: Some("<mode>"),   section: "DIAGNOSTICS", is_experimental: false, description: "fifo, mailbox or immediate, automatic by default" },
     Flag { id: FlagId::Engine,         name: "--engine",          short_name: None,       placeholder: Some("<engine>"), section: "DIAGNOSTICS", is_experimental: false, description: "jit or interpreter, jit by default" },
     Flag { id: FlagId::FrameLog,       name: "--frame-log",       short_name: None,       placeholder: Some("<file>"),   section: "DIAGNOSTICS", is_experimental: false, description: "write the times of every frame to this file at exit" },
+    Flag { id: FlagId::LogStderr,      name: "--log-stderr",      short_name: None,       placeholder: None,             section: "DIAGNOSTICS", is_experimental: false, description: "write the lines of the Console of DevTools to stderr" },
     Flag { id: FlagId::MeasureStartup, name: "--measure-startup", short_name: None,       placeholder: None,             section: "DIAGNOSTICS", is_experimental: false, description: "time the startup stages, exit after the first frame" },
     Flag { id: FlagId::MeasureResize,  name: "--measure-resize",  short_name: None,       placeholder: None,             section: "DIAGNOSTICS", is_experimental: false, description: "resize along the benchmark path for 20 s, then exit" },
 ];
@@ -123,7 +124,9 @@ fn main() -> ExitCode {
         Ok(Action::Open(options)) => {
             // @SAFETY No other thread exists yet, so the environment writes inside prepare race no reader
             let has_display_filter = unsafe { os::startup::prepare(options.name_of_gpu.is_none()) };
-            run(options, has_display_filter, timer)
+            let ran = run(options, has_display_filter, timer);
+            console::finish_stderr_log();
+            ran
         }
         Err(error) => {
             report_error(&error.to_string(), |has_colors| format_usage_error(&error, has_colors));
@@ -145,6 +148,11 @@ fn main() -> ExitCode {
 fn run(mut options: Options, has_display_filter: bool, mut timer: StartupTimer) -> Result<(), String> {
     if options.uses_interpreter {
         sandbox::request_interpreter();
+    }
+    if options.log_stderr
+        && let Some(stderr) = os::startup::open_log_stderr()
+    {
+        console::start_stderr_log(stderr);
     }
     let address = (options.address.take())
         .map(|arg| parse_command_line_address(&arg).and_then(make_absolute))
@@ -308,6 +316,7 @@ struct Options {
     frame_log        : Option<PathBuf>,
     measure_startup  : bool,
     measure_resize   : bool,
+    log_stderr       : bool,
     screenshot       : Option<PathBuf>,
     page_size        : Option<PageSize>,
     scale_permille   : Option<u16>,
@@ -385,6 +394,7 @@ enum FlagId {
     FrameLog,
     MeasureStartup,
     MeasureResize,
+    LogStderr,
     Screenshot,
     Size,
     Scale,
@@ -535,6 +545,7 @@ fn apply_flag(
         FlagId::FrameLog => options.frame_log = Some(PathBuf::from(value?)),
         FlagId::MeasureStartup => options.measure_startup = true,
         FlagId::MeasureResize => options.measure_resize = true,
+        FlagId::LogStderr => options.log_stderr = true,
         FlagId::Screenshot => options.screenshot = Some(PathBuf::from(value?)),
         FlagId::Size => {
             let value = value?;

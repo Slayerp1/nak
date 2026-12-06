@@ -17,6 +17,7 @@ pub fn reset_statics() {
     crate::HEAP_USED.store(0, Ordering::Relaxed);
     crate::FRAME_GEN.store(0, Ordering::Relaxed);
     crate::net::reset_statics();
+    crate::log::reset_statics();
 }
 
 /// Copies the `Sqe`s the last frame published into `out` and returns their count. `write_sqe_list` names the list by

@@ -10,6 +10,7 @@ use std::thread;
 
 use super::ui::{BAR_PADDING_X, KEY_PANEL, VIEW_BAR, format_same_key};
 use super::*;
+use crate::console::LineKind;
 use crate::data_dir::tests::TempDir;
 use crate::encoded_images::tests::PNG;
 use crate::encoded_images::{DecodedLevels, EncodedId, decode_levels, parse_header};
@@ -1805,7 +1806,7 @@ fn a_focus_request_on_a_link_is_refused_and_tab_and_enter_reach_each_link() {
     assert_eq!(shell.get_view(0).input.keyboard_focus, 0);
     let lines = shell.get_view(0).console().lines();
     assert_eq!(lines.len(), 1);
-    assert!(lines[0].count > 1 && lines[0].text.starts_with("[Host] "));
+    assert!(lines[0].count > 1 && lines[0].kind == LineKind::Host);
     shell.get_view_mut(0).set_keyboard_focus(HOST_LINK);
     assert!(shell.press_focused_link(1280, 800));
     assert_eq!(read_file_route(&shell), "/");

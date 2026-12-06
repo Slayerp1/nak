@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use crate::console::ConsoleLog;
+use crate::console::{ConsoleLog, LineKind};
 use crate::input_region::{Completion, InputQueue, write_input_region};
 use crate::layout::{CacheAlignedElement, SqeList, capture_sqes};
 use crate::net::CallResult;
@@ -149,6 +149,10 @@ impl SdkGuest {
         }
         self.net.return_written();
         for entry in self.sqes.iter_mut() {
+            if let Some(kind) = LineKind::from_log_op(entry.sqe.op) {
+                self.console.push_app(kind, entry.path);
+                continue;
+            }
             if let Err(error) = self.net.submit(entry, &mut self.log, &mut self.console, true, now) {
                 panic!("{SDK_REQUEST_ERROR}: {error}");
             }

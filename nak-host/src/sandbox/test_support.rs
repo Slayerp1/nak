@@ -24,7 +24,7 @@ use nak_abi::nak_file::{
     MIN_FRAME_ARENA_SIZE, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SectionLayout,
     TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE,
 };
-use nak_abi::queue::{OP_CANCEL, OP_NAVIGATE_ROUTE, Sqe};
+use nak_abi::queue::{OP_CANCEL, OP_LOG_ERROR, OP_LOG_INFO, OP_LOG_WARNING, OP_NAVIGATE_ROUTE, OP_QUERY, Sqe};
 use nak_pack::{PublisherKeyFile, parse_publisher_key_file, rotate_key};
 
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
@@ -255,6 +255,57 @@ pub(crate) fn build_slow_timed_redraw_image(iterations: u32, redraw_at_us: u64) 
 
 pub(crate) fn build_panic_image() -> Vec<u8> {
     sign_code(&[UNIMP])
+}
+
+pub(crate) fn build_panic_lines_image(entries: &[(u16, &str)]) -> Vec<u8> {
+    let texts: Vec<u8> = entries.iter().flat_map(|(_, text)| text.bytes()).collect();
+    let table_start = texts.len().next_multiple_of(size_of::<Sqe>());
+    let data_size = (table_start + entries.len() * size_of::<Sqe>()) as u32;
+    let assemble = |table_at: u32| {
+        let [upper, lower] = li(T2, table_at);
+        [
+            upper,
+            lower,
+            s(SW, A0, T2, offset_of!(FrameContext, sqe_offset) as i32),
+            i(ADDI, T2, ZERO, entries.len() as i32),
+            s(SH, A0, T2, offset_of!(FrameContext, sqe_count) as i32),
+            UNIMP,
+        ]
+    };
+    let header = NakHeader {
+        heap_size: OS_PAGE_SIZE,
+        ..test_header((assemble(0).len() * 4) as u32, 0, data_size)
+    };
+    let layout = SectionLayout::from_header(&header).unwrap();
+    let mut text_at = layout.data_offset;
+    let table: Vec<Sqe> = (entries.iter().enumerate())
+        .map(|(index, &(op, text))| {
+            let is_log = matches!(op, OP_LOG_INFO | OP_LOG_WARNING | OP_LOG_ERROR);
+            let recv = if op == OP_QUERY {
+                [layout.heap_offset, 64]
+            } else {
+                [0, 0]
+            };
+            let sqe = Sqe {
+                user_data: if is_log { 0 } else { index as u64 + 1 },
+                op,
+                path_ptr: text_at,
+                path_len: text.len() as u32,
+                recv_ptr: recv[0],
+                recv_len: recv[1],
+                ..Sqe::default()
+            };
+            text_at += text.len() as u32;
+            sqe
+        })
+        .collect();
+    let code: Vec<u8> = (assemble(layout.data_offset + table_start as u32).iter())
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let mut data = texts;
+    data.resize(table_start, 0);
+    data.extend_from_slice(bytemuck::cast_slice(&table));
+    signed_image(header, &[code, data].concat())
 }
 
 pub(crate) fn build_overlapping_frame_image() -> Vec<u8> {

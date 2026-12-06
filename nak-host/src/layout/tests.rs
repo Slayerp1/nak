@@ -33,8 +33,8 @@ use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ACTIVE_BITS, max_watch_
 use nak_abi::icon;
 use nak_abi::nak_file::{NakHeader, SectionLayout};
 use nak_abi::queue::{
-    OP_ACTION, OP_CANCEL, OP_NAVIGATE_ROUTE, OP_QUERY, OP_SCROLL_INTO_VIEW, OP_STREAM_OPEN, OP_STREAM_READ,
-    SQE_NO_0RTT, SQE_QUIC_ONLY, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe,
+    MAX_LOG_LEN, OP_ACTION, OP_CANCEL, OP_LOG_ERROR, OP_LOG_WARNING, OP_NAVIGATE_ROUTE, OP_QUERY, OP_SCROLL_INTO_VIEW,
+    OP_STREAM_OPEN, OP_STREAM_READ, SQE_NO_0RTT, SQE_QUIC_ONLY, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe,
 };
 use nak_abi::wire::{MAX_SQE_META_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
 use nak_ui::{
@@ -1325,7 +1325,7 @@ fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_re
 }
 
 // Catches per-opcode `Sqe` violations accepted by visible Pass 0 or hidden-frame validation, oversized, unaligned, or
-// empty-at-nonzero-offset tables accepted by either path, valid seven-opcode lists rejected or reordered, failed reads
+// empty-at-nonzero-offset tables accepted by either path, valid lists of every opcode rejected or reordered, failed reads
 // leaving stale `SqeList` entries behind, truncated navigation paths, rejected-route sentinels failing the frame, and
 // per-frame outgoing bytes exceeding `MAX_SQE_SEND_BYTES_PER_FRAME`
 #[test]
@@ -1392,10 +1392,16 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
             handle: 9,
             ..Sqe::default()
         },
+        Sqe {
+            op: OP_LOG_WARNING,
+            path_ptr: path_at,
+            path_len: 2,
+            ..Sqe::default()
+        },
     ];
     let expected: Vec<_> = (valid.iter())
         .map(|sqe| match sqe.op {
-            OP_NAVIGATE_ROUTE | OP_QUERY | OP_ACTION => (*sqe, b"/a".to_vec()),
+            OP_NAVIGATE_ROUTE | OP_QUERY | OP_ACTION | OP_LOG_WARNING => (*sqe, b"/a".to_vec()),
             OP_STREAM_OPEN => (*sqe, b"/a/a/a".to_vec()),
             _ => (*sqe, Vec::new()),
         })
@@ -1403,7 +1409,7 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
     let read = read_sqe_table(&mut arena, table_at, &valid, valid.len() as u16);
     assert_eq!(read, [Ok(expected.clone()), Ok(expected)]);
 
-    let refused: [(usize, SqeEdit); 25] = [
+    let refused: [(usize, SqeEdit); 30] = [
         (0, |sqe| sqe.user_data = 0),
         (0, |sqe| sqe.flags = SQE_REPLACE_ROUTE),
         (0, |sqe| sqe.recv_ptr = 8),
@@ -1431,7 +1437,12 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
         (5, |sqe| sqe.path_ptr = 8),
         (5, |sqe| sqe.flags = SQE_SCROLL_START),
         (6, |sqe| sqe.user_data = DISABLED_ID),
-        (6, |sqe| sqe.op = OP_SCROLL_INTO_VIEW + 1),
+        (6, |sqe| sqe.op = OP_LOG_ERROR + 1),
+        (8, |sqe| sqe.user_data = 1),
+        (8, |sqe| sqe.flags = SQE_REPLACE_ROUTE),
+        (8, |sqe| sqe.timeout_ms = 1),
+        (8, |sqe| [sqe.path_ptr, sqe.path_len] = [0, 0]),
+        (8, |sqe| sqe.path_len = MAX_LOG_LEN as u32 + 1),
     ];
     for (index, refuse) in refused {
         let mut sqes = valid;

@@ -30,7 +30,8 @@
 //! [`Stream::next_chunk`] for raw byte chunks), and the Host runs `render` again as new data arrives. Each `Stream`
 //! allocates a 64 KiB buffer, which [`Stream::reserve`] raises for larger messages.
 //!
-//! Guests that omit `Query`, `Action`, `Stream`, and `navigate` drop all request tables and frame hooks at link time.
+//! Guests that omit `Query`, `Action`, `Stream`, `navigate` and the lines of [`crate::log`] drop all request tables and
+//! frame hooks at link time.
 
 use core::mem;
 use core::ptr;
@@ -56,11 +57,16 @@ mod request;
 mod slots;
 mod stream;
 
-// @PERF Plain `static mut`s let LLVM fold an unwritten hook to `None`. `submit` writes `FINISH_FRAME`, while only
+/// Adds the lines of a panic to the list of the frame and returns the address and the count of the list.
+pub(crate) type SubmitPanicLines = unsafe fn(&[Sqe]) -> [u32; 2];
+
+// @PERF Plain `static mut`s let LLVM fold an unwritten hook to `None`. `arm_frame_hooks` writes `FINISH_FRAME`, while only
 // `Query`, `Action`, and `Stream` write `START_FRAME`, so a guest that only calls `navigate` omits the CQE drain at link
 // time. An atomic load would survive dead-code elimination in `run_frame`
 pub(crate) static mut START_FRAME: Option<unsafe fn(*mut FrameContext)> = None;
 pub(crate) static mut FINISH_FRAME: Option<unsafe fn(*mut FrameContext)> = None;
+/// Written by `arm_frame_hooks`, so the panic handler adds its line to the list of the frame only in a guest that has one.
+pub(crate) static mut PANIC_SUBMIT: Option<SubmitPanicLines> = None;
 /// Current frame timestamp in microseconds, written by `run_frame` and read by `Query`, `Action`, and `Stream`.
 pub(crate) static mut FRAME_US: u64 = 0;
 // @SAFETY Any bytes make a valid `Sqe`, zeros included. A guest runs on one thread, and every access goes through a raw
@@ -97,7 +103,7 @@ pub(crate) fn submit(sqe: Sqe) -> bool {
     // @SAFETY A guest runs on one thread, `len` stays at most `MAX_SQES`, and every slot read or written lies below it
     // inside `SQE_BUF`
     unsafe {
-        (&raw mut FINISH_FRAME).write(Some(write_sqe_list));
+        arm_frame_hooks();
         let buf = (&raw mut SQE_BUF).cast::<Sqe>();
         let len = (&raw const SQE_LEN).read();
         let same_op = if replaces {
@@ -115,6 +121,21 @@ pub(crate) fn submit(sqe: Sqe) -> bool {
         }
     }
     true
+}
+
+/// Makes `run_frame` close the list of every later frame and gives the panic handler a list to write into.
+pub(crate) fn arm_frame_hooks() {
+    // @SAFETY A guest runs on one thread, and `run_frame` reads `FINISH_FRAME` only after `render` returns
+    unsafe {
+        (&raw mut FINISH_FRAME).write(Some(write_sqe_list));
+        (&raw mut PANIC_SUBMIT).write(Some(submit_panic_lines));
+    }
+}
+
+pub(crate) fn count_log_places() -> u32 {
+    // @SAFETY A guest runs on one thread
+    let len = unsafe { (&raw const SQE_LEN).read() };
+    (MAX_SQES - slots::RESERVED_VIEW_SQES).saturating_sub(len)
 }
 
 fn write_route(route: &str, flags: u16) {
@@ -141,6 +162,7 @@ fn write_route(route: &str, flags: u16) {
 // Publishes this frame's `Sqe` slice and its hold, redraw and wake requests in `FrameContext` for Host Pass 0 and resets
 // `SQE_LEN` for the next frame while leaving `SQE_BUF` intact through Pass 0
 unsafe fn write_sqe_list(ctx: *mut FrameContext) {
+    crate::log::finish_frame();
     // @SAFETY `run_frame` passes the FrameContext of the frame after `render` returned, and a guest runs on one thread
     unsafe {
         if slots::take_hold_request() {
@@ -164,6 +186,19 @@ unsafe fn write_sqe_list(ctx: *mut FrameContext) {
     }
 }
 
+// Adds the lines of a panic after the entries of the frame, over the last ones when the list is full, and returns the
+// address and the count of the list. The Host reads only the log lines of a frame that panicked
+unsafe fn submit_panic_lines(lines: &[Sqe]) -> [u32; 2] {
+    // @SAFETY A guest runs on one thread, `lines` holds at most two entries, and `at + lines.len()` stays at most
+    // `MAX_SQES` inside `SQE_BUF`
+    unsafe {
+        let at = (&raw const SQE_LEN).read().min(MAX_SQES - lines.len() as u32);
+        let buf = (&raw mut SQE_BUF).cast::<Sqe>().add(at as usize);
+        ptr::copy_nonoverlapping(lines.as_ptr(), buf, lines.len());
+        [(&raw const SQE_BUF).addr() as u32, at + lines.len() as u32]
+    }
+}
+
 #[cfg(any(test, feature = "host-sim"))]
 pub(crate) fn reset_statics() {
     slots::reset_statics();
@@ -172,6 +207,7 @@ pub(crate) fn reset_statics() {
         (&raw mut SQE_LEN).write(0);
         (&raw mut START_FRAME).write(None);
         (&raw mut FINISH_FRAME).write(None);
+        (&raw mut PANIC_SUBMIT).write(None);
         (&raw mut FRAME_US).write(0);
     }
 }

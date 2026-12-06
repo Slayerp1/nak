@@ -62,10 +62,10 @@ use nak_abi::queue::MAX_SQES;
 use nak_abi::wire::{MAX_ROUTE_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
 use nak_ui::{ElementSink, ExtIndex, HostSink, SELECTION_COLOR, TextPart, Theme, Ui};
 use scroll::{CLOSES_ALL, OpenScroll};
-pub(crate) use sqe::capture_sqes;
 #[cfg(test)]
 pub(crate) use sqe::fuzz as sqe_fuzz;
 pub use sqe::{SqeEntry, SqeList};
+pub(crate) use sqe::{capture_panic_lines, capture_sqes};
 use sticky::StickyNode;
 pub use top_layer::{CutText, GroupStep, OpenLayer, PressDismissals, TipTrigger};
 use top_layer::{TopLayer, lies_in};
@@ -6183,6 +6183,12 @@ impl HostSink for &mut LayoutSolver {
 pub fn measure_text_width(metrics: &mut impl FontMetrics, text: &str, font_size: u16) -> i32 {
     let size = metrics.find_size(resolve_font_size(font_size));
     measure_unwrapped_text(size, text, true).w
+}
+
+/// The lines a wrapped text takes in a box `width` device pixels wide, with the line breaks of the solve.
+pub fn count_wrapped_lines(metrics: &mut impl FontMetrics, text: &str, font_size: u16, width: i32) -> usize {
+    let size = metrics.find_size(resolve_font_size(font_size));
+    count_text_lines(text, size, Some(i64::from(width))) as usize
 }
 
 /// The face and the size a solve draws `font_size` at, with the default size for a size of 0. The underline, the

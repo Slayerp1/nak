@@ -4,7 +4,7 @@
 use std::env;
 use std::time::Instant;
 
-pub use os::{lower_thread_priority, print_to_parent_console, report_failure};
+pub use os::{lower_thread_priority, open_log_stderr, print_to_parent_console, report_failure};
 
 const IMPLICIT_LAYER_VARIABLES: [&str; 3] = [
     "VK_LOADER_LAYERS_DISABLE",
@@ -134,9 +134,9 @@ unsafe fn disable_implicit_vulkan_layers() {
 #[cfg(windows)]
 mod os {
     use std::env;
-    use std::fs::OpenOptions;
+    use std::fs::{File, OpenOptions};
     use std::io::{self, Write};
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsHandle, AsRawHandle};
     use std::ptr;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -145,7 +145,8 @@ mod os {
     use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
     use windows_sys::Win32::System::Console::{
         ATTACH_PARENT_PROCESS, AttachConsole, ENABLE_VIRTUAL_TERMINAL_PROCESSING, FreeConsole, GetConsoleMode,
-        GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode, SetStdHandle,
+        GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
+        SetStdHandle, WriteConsoleW,
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
@@ -172,6 +173,36 @@ mod os {
 
     pub fn print_to_parent_console(print: impl FnOnce(bool)) {
         attach_and_print(print);
+    }
+
+    /// The stderr of `--log-stderr`, on a separate handle, so a full pipe does not hold the lock of `io::stderr` that
+    /// every `eprintln!` takes. A stderr that the shell sent to a file or a pipe keeps going there. Otherwise the
+    /// process joins the console of the shell for as long as it runs and ignores Ctrl+C there, so nak closes through its
+    /// window and writes `--frame-log` and the last lines. A console gets the text through `WriteConsoleW`, since it reads
+    /// the bytes of `WriteFile` in its code page.
+    pub fn open_log_stderr() -> Option<Box<dyn Write + Send>> {
+        // @SAFETY GetStdHandle and GetFileType only read the standard handles of this process
+        let is_open = unsafe {
+            let handle = GetStdHandle(STD_ERROR_HANDLE);
+            !handle.is_null() && handle != INVALID_HANDLE_VALUE && GetFileType(handle) != FILE_TYPE_UNKNOWN
+        };
+        let file = if is_open {
+            File::from(io::stderr().as_handle().try_clone_to_owned().ok()?)
+        } else {
+            // @SAFETY a failed AttachConsole leaves the process as it was
+            if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == 0 {
+                return None;
+            }
+            // @SAFETY a null routine with TRUE only makes this process ignore Ctrl+C
+            unsafe { SetConsoleCtrlHandler(None, 1) };
+            OpenOptions::new().write(true).open(CONSOLE_OUTPUT).ok()?
+        };
+        let mut mode = 0;
+        // @SAFETY GetConsoleMode writes one u32 for a console handle and fails for any other handle
+        if unsafe { GetConsoleMode(file.as_raw_handle(), &mut mode) } != 0 {
+            return Some(Box::new(ConsoleText(file)));
+        }
+        Some(Box::new(file))
     }
 
     pub fn lower_thread_priority() {
@@ -254,7 +285,8 @@ mod os {
         let _ = io::stdout().flush();
         let _ = io::stderr().flush();
         // The console belongs to the parent shell, so its mode goes back, and the standard handles with it,
-        // before the console is freed
+        // before the console is freed. A console that `--log-stderr` joined before counts as one this call joined
+        let has_console = console.is_some();
         if let Some(console) = console {
             // @SAFETY The CONOUT$ handle is still open, and the originals are the standard handles this process had on entry
             unsafe {
@@ -270,7 +302,7 @@ mod os {
             unsafe { FreeConsole() };
         }
         let [_, is_error_redirected] = is_redirected;
-        is_attached || is_error_redirected
+        has_console || is_error_redirected
     }
 
     #[cfg(not(debug_assertions))]
@@ -282,6 +314,41 @@ mod os {
 
     #[cfg(debug_assertions)]
     fn show_failure(_message: &str) {}
+
+    struct ConsoleText(File);
+
+    impl Write for ConsoleText {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let text: Vec<u16> = String::from_utf8_lossy(bytes).encode_utf16().collect();
+            let mut at = 0;
+            while at < text.len() {
+                let mut written = 0;
+                // @SAFETY the handle is the open console of `self`, the pointer and the count name the rest of `text`,
+                // and WriteConsoleW writes one u32 to `written`
+                let is_done = unsafe {
+                    WriteConsoleW(
+                        self.0.as_raw_handle(),
+                        text[at..].as_ptr(),
+                        (text.len() - at) as u32,
+                        &mut written,
+                        ptr::null(),
+                    )
+                };
+                if is_done == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if written == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                at += written as usize;
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     struct DisplayAdapter {
         vendor: Option<u16>,
@@ -388,7 +455,8 @@ mod os {
     use std::collections::HashMap;
     use std::env;
     use std::fs;
-    use std::os::fd::AsRawFd;
+    use std::io::{self, Write};
+    use std::os::fd::{AsFd, AsRawFd};
     use std::path::Path;
     use std::thread;
 
@@ -418,6 +486,12 @@ mod os {
 
     pub fn print_to_parent_console(print: impl FnOnce(bool)) {
         print(true);
+    }
+
+    // A separate handle keeps a full pipe from holding the lock of `io::stderr` that every `eprintln!` takes
+    pub fn open_log_stderr() -> Option<Box<dyn Write + Send>> {
+        let stderr = io::stderr().as_fd().try_clone_to_owned().ok()?;
+        Some(Box::new(fs::File::from(stderr)))
     }
 
     pub fn lower_thread_priority() {

@@ -2914,7 +2914,7 @@ impl Shell {
                 ui.container(overlay, |ui| {
                     let layer = Style::new().expand_w().expand_h().pad(BODY_PADDING);
                     ui.container(layer, |ui| {
-                        write_devtools(ui, devtools, tab, inspected, default_zoom_pct);
+                        write_devtools(ui, devtools, tab, inspected, default_zoom_pct, metrics, scale_permille);
                     });
                 });
             }

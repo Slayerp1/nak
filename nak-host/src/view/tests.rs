@@ -35,10 +35,10 @@ use crate::renderer::MAX_KEPT_BYTES;
 use crate::sandbox::test_support::{
     DATA_PICTURE, RODATA_PICTURE, TEST_KEY, build_blinking_picture_frame_image, build_ext_frame_image,
     build_false_viewport_frame_image, build_holding_frame_image, build_overlapping_frame_image, build_panic_image,
-    build_picture_frame_image, build_ranged_frame_image, build_request, build_requesting_frame_image,
-    build_rescaling_frame_image, build_rotated_key, build_static_frame_image, build_timed_redraw_image,
-    build_waking_frame_image, counted_loop_image, counted_output_loop_image, resign, resign_with, rotate_image,
-    set_heap_size,
+    build_panic_lines_image, build_picture_frame_image, build_ranged_frame_image, build_request,
+    build_requesting_frame_image, build_rescaling_frame_image, build_rotated_key, build_static_frame_image,
+    build_timed_redraw_image, build_waking_frame_image, counted_loop_image, counted_output_loop_image, resign,
+    resign_with, rotate_image, set_heap_size,
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use crate::scroll::{ScrollOffset, Scrollbar, TOP_FRAGMENT_ID, VERTICAL, calculate_glide_start};
@@ -54,7 +54,7 @@ use nak_abi::frame::{
 use nak_abi::nak_file::{ARENA_CODE_OFFSET, SectionLayout};
 use nak_abi::queue::{
     CQE_MORE, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, Cqe, MAX_WAITING_CQES, OP_ACTION,
-    OP_CANCEL, OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ,
+    OP_CANCEL, OP_LOG_ERROR, OP_LOG_INFO, OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ,
 };
 use nak_abi::wire::{TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN};
 use nak_pack::PublisherKeyFile;
@@ -854,6 +854,47 @@ fn a_guest_titles_its_view_over_its_manifest_and_an_empty_title_shows_the_name_o
     assert_eq!(render(&mut open(None), &untitled), "level");
 }
 
+// Catches a label of stderr that follows the title a guest sets in its frames, a page without a label, and a View that
+// keeps the label of its loading address once its app runs
+#[test]
+fn the_label_of_a_view_on_stderr_is_its_manifest_title_its_file_or_its_slug() {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let titled = build_static_frame_image(&[root], "E1M1: Hangar");
+    let open = |static_title: Option<&str>| {
+        let instance = NakInstance::new(&verify_nak(&titled).unwrap()).unwrap();
+        let address = GuestAddress::file(PathBuf::from("guests/level.nak"));
+        let static_title = static_title.map(str::to_owned);
+        View::new(
+            address,
+            titled.clone(),
+            instance,
+            static_title,
+            0.0,
+            None,
+            KeyStatus::File,
+        )
+    };
+    for (static_title, label) in [(Some("Level"), "Level"), (None, "level")] {
+        let mut view = open(static_title);
+        view.render(FrameContext::default(), &mut FrameTimings::default());
+        assert_eq!(view.get_title(), "E1M1: Hangar");
+        assert_eq!(view.console().label(), label);
+    }
+    assert_eq!(View::from_page(HostPage::Settings).console().label(), "about:settings");
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    let remote = RemoteAddress::parse("nak://127.0.0.1:1/docs/page").unwrap();
+    let mut view = View::open_remote(remote, &build_idle_client(), &mut build_memory_pins());
+    view.finish_load(
+        Ok(build_fetched_app(publisher, "docs")),
+        &mut build_memory_pins(),
+        false,
+    );
+    assert_eq!(view.console().label(), "docs");
+}
+
 // Catches a page that scrolls content that fits or scrolls past its end
 #[test]
 fn the_scroll_of_a_page_stops_at_its_content() {
@@ -1253,6 +1294,46 @@ fn a_call_the_returned_bytes_of_a_frame_let_through_stays_when_that_frame_cancel
         view.render(FrameContext::default(), &mut FrameTimings::default());
         assert!(sent.collect().calls.is_empty(), "{name}");
     }
+}
+
+// Catches the line of a panic that does not reach the Console of a visible or a hidden View, a request of the frame
+// that panicked that reaches the network or stops the lines after it, an invalid entry that drops the lines, and a
+// line that loses its kind or its order.
+#[test]
+fn the_log_lines_of_a_frame_that_panicked_reach_the_console_without_its_other_requests() {
+    let image = build_panic_lines_image(&[
+        (OP_LOG_INFO, "loading the cart"),
+        (OP_QUERY, "/cart"),
+        (OP_CANCEL, "/half"),
+        (OP_LOG_ERROR, "the app panicked"),
+    ]);
+    let expected = [
+        (LineKind::Info, "loading the cart"),
+        (LineKind::Error, "the app panicked"),
+    ];
+    let read_lines = |view: &View| -> Vec<(LineKind, String)> {
+        (view.console().lines().iter())
+            .map(|line| (line.kind, line.text.clone()))
+            .collect()
+    };
+    let expected: Vec<_> = expected.map(|(kind, text)| (kind, text.to_owned())).to_vec();
+
+    let mut visible = open_image(image.clone());
+    visible.render(FrameContext::default(), &mut FrameTimings::default());
+    let ViewState::Failed(ViewError::Guest(fault)) = visible.state else {
+        panic!("the guest panics, the view is {:?}", visible.state);
+    };
+    assert_eq!(fault.trap, SandboxTrap::GuestPanic);
+    assert_eq!(read_lines(&visible), expected);
+    assert!(visible.get_guest().unwrap().requests().rows().is_empty());
+    assert!(visible.sqes.is_empty());
+
+    let mut hidden = open_image(image);
+    let mut job = hidden.dispatch_hidden_render(HIDDEN_RUN_US, 0).unwrap();
+    job.run();
+    hidden.adopt_hidden_render(job, HIDDEN_RUN_US);
+    assert!(matches!(hidden.state, ViewState::Failed(ViewError::Guest(_))));
+    assert_eq!(read_lines(&hidden), expected);
 }
 
 // Catches an instance fault leaving open call rows unfinished in `RequestLog`

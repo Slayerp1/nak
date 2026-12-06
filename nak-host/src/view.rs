@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::console::ConsoleLog;
+use crate::console::{ConsoleLog, LineKind};
 use crate::encoded_images::{
     BrokenImage, DecodedLevels, EncodedId, EncodedImages, EncodedSource, ImageHeader, decode_levels,
 };
@@ -21,6 +21,7 @@ use crate::input_region::{Completion, HostEnvironment, InputQueue, calculate_max
 use crate::layout::{
     CapturedFrame, CaretTarget, ClipRect, FocusedField, FontMetrics, HeaderOutput, LayoutError, LayoutSolveResult,
     LayoutSolver, ScrollContainer, SqeList, TargetSolve, TextSelection, TipTrigger, capture_header_output,
+    capture_panic_lines,
 };
 use crate::link::{escape_target, resolve_route};
 use crate::net::{
@@ -383,24 +384,8 @@ impl View {
     pub fn get_title(&self) -> Cow<'_, str> {
         match &self.source {
             ViewSource::Guest(guest) if !guest.dynamic_title.is_empty() => Cow::Borrowed(&guest.dynamic_title),
-            ViewSource::Guest(Guest {
-                static_title: Some(title),
-                ..
-            }) => Cow::Borrowed(title),
-            ViewSource::Guest(guest) => guest.format_fallback_title(),
-            ViewSource::Address {
-                address: GuestAddress::Remote(remote),
-                ..
-            } => remote.format_title(),
-            ViewSource::Address {
-                address: GuestAddress::File { path, .. },
-                ..
-            } => strip_image_extension(
-                path.file_name()
-                    .map_or(Cow::Borrowed(""), |name| name.to_string_lossy()),
-            ),
             ViewSource::Page(page) => Cow::Borrowed(page.get_title()),
-            ViewSource::Catalog(catalog) => catalog.remote.format_host(),
+            source => source.format_console_label(),
         }
     }
 
@@ -1524,7 +1509,7 @@ impl View {
         timings.guest_us = job.guest_us;
         timings.pass0_us = job.pass0_us;
         timings.guest_fuel = job.calculate_fuel();
-        let is_route_stale = self.begin_adopted_job(&job);
+        let is_route_stale = self.begin_adopted_job(&mut job);
         // @INVARIANT A failed Pass 0 leaves an empty pane behind the banner and a guest fault keeps the last frame,
         // the same on the main thread and on a worker
         if is_held {
@@ -1656,7 +1641,7 @@ impl View {
     /// title and the timer of the guest, and the pane keeps the frame it last solved and the cost of its frames on screen.
     pub fn adopt_hidden_render(&mut self, mut job: RenderJob, now_us: u64) -> bool {
         let applies_sqes = job.result.is_ok() && job.pass0.is_ok() && !job.sqes.is_empty();
-        let is_route_stale = self.begin_adopted_job(&job);
+        let is_route_stale = self.begin_adopted_job(&mut job);
         let ViewSource::Guest(guest) = &mut self.source else {
             unreachable!("only a guest View hands out a job");
         };
@@ -2324,6 +2309,7 @@ impl View {
         self.zoom_pct = old.zoom_pct;
         self.history = old.history;
         self.console = old.console;
+        self.console.set_label(&self.source.format_console_label());
         let entry = self.to_entry();
         // A failure or loading View hands its offsets to the View its load answers with, so a Leave from a failure page
         // brings the app back where it was
@@ -2600,6 +2586,7 @@ impl View {
     }
 
     fn from_source(source: ViewSource) -> Self {
+        let console = ConsoleLog::new(&source.format_console_label());
         Self {
             input: InputState::default(),
             bar_reveal: BarReveal::None,
@@ -2635,7 +2622,7 @@ impl View {
             load_banner: None,
             route_changes: 0,
             told_route_changes: 0,
-            console: ConsoleLog::default(),
+            console,
             pending_scroll: None,
             held_scroll: None,
             held_focus: None,
@@ -2984,10 +2971,19 @@ impl View {
     }
 
     // Returns whether the Host changed the route again while the job was out
-    fn begin_adopted_job(&mut self, job: &RenderJob) -> bool {
+    // A frame that panicked holds only the log lines `capture_panic_lines` kept, which reach the Console before its banner
+    fn begin_adopted_job(&mut self, job: &mut RenderJob) -> bool {
         self.mark_route_change_told(job.route_count);
         let is_route_stale = self.find_untold_route_change().is_some();
         self.state = update_after_render(&self.state, job.result);
+        if job.result.is_err() {
+            for entry in job.sqes.iter_mut() {
+                if let Some(kind) = LineKind::from_log_op(entry.sqe.op) {
+                    self.console.push_app(kind, entry.path);
+                }
+            }
+            job.sqes.clear();
+        }
         is_route_stale
     }
 
@@ -3049,6 +3045,10 @@ impl View {
         let mut scroll = None;
         for entry in sqes.iter_mut() {
             let sqe = entry.sqe;
+            if let Some(kind) = LineKind::from_log_op(sqe.op) {
+                self.console.push_app(kind, entry.path);
+                continue;
+            }
             match sqe.op {
                 OP_NAVIGATE_ROUTE | OP_SCROLL_INTO_VIEW if is_route_stale => {}
                 OP_NAVIGATE_ROUTE => self.apply_route_request(&sqe, entry.path, parks_scroll),
@@ -3785,6 +3785,14 @@ impl RenderJob {
             Err(fault) => Err(fault),
         };
         self.guest_us = calculate_elapsed_us(started);
+        if let Err(GuestFault {
+            trap: SandboxTrap::GuestPanic,
+            ..
+        }) = self.result
+        {
+            let arena = self.instance.view();
+            capture_panic_lines(&arena, &arena.read_frame_context(), &mut self.sqes);
+        }
         if self.result.is_ok() {
             let pass0_started = Instant::now();
             let arena = self.instance.view();
@@ -4024,6 +4032,31 @@ impl ViewSource {
             address,
             slug,
             scroll: None,
+        }
+    }
+
+    // The manifest title, the slug or the name of the file, or the address of a page, so the lines of one View keep one
+    // name on stderr while its guest sets another title in every frame. `View::get_title` uses the same name for every
+    // View except a page and a guest that set a title
+    fn format_console_label(&self) -> Cow<'_, str> {
+        match self {
+            Self::Guest(guest) => match guest.static_title.as_deref() {
+                Some(title) if !title.is_empty() => Cow::Borrowed(title),
+                _ => guest.format_fallback_title(),
+            },
+            Self::Address {
+                address: GuestAddress::Remote(remote),
+                ..
+            } => remote.format_title(),
+            Self::Address {
+                address: GuestAddress::File { path, .. },
+                ..
+            } => strip_image_extension(
+                path.file_name()
+                    .map_or(Cow::Borrowed(""), |name| name.to_string_lossy()),
+            ),
+            Self::Page(page) => Cow::Borrowed(page.get_address()),
+            Self::Catalog(catalog) => catalog.remote.format_host(),
         }
     }
 }

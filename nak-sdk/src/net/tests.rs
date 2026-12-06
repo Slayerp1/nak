@@ -1,5 +1,6 @@
 extern crate std;
 
+use core::fmt;
 use core::ptr;
 use core::sync::atomic::Ordering;
 use std::boxed::Box;
@@ -11,8 +12,8 @@ use std::vec::Vec;
 use nak_abi::frame::{FRAME_OUTPUT_HOLD, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, MAX_HOLD_US};
 use nak_abi::queue::{
     CQE_DEGRADED, CQE_MORE, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR,
-    CQE_UTF8, Cqe, OP_ACTION, OP_CANCEL, OP_NAVIGATE_ROUTE, OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ,
-    SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY,
+    CQE_UTF8, Cqe, MAX_LOG_LEN, OP_ACTION, OP_CANCEL, OP_LOG_ERROR, OP_LOG_INFO, OP_LOG_WARNING, OP_NAVIGATE_ROUTE,
+    OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY,
 };
 use nak_abi::wire::{
     CONTENT_JSON, CONTENT_UTF8, MAX_ROUTE_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_LEN,
@@ -302,6 +303,195 @@ fn calls_leave_two_places_of_the_list_for_the_view() {
     });
     assert_eq!(full.sqes.len(), 1);
     assert_eq!(save.error(), Some(NetError::Transport(TransportError::InvalidArg)));
+}
+
+// Catches a line that a later line or a change of its source overwrites before the Host reads it, a long line cut inside
+// a character or past `MAX_LOG_LEN`, an empty line that takes a place, and a macro that loses its arguments
+#[test]
+fn each_log_line_keeps_a_copy_of_its_text_cut_at_a_character_boundary() {
+    let _guest = start_guest();
+    let long = "€".repeat(MAX_LOG_LEN / 2);
+    let frame = run(0, &[], |_| {
+        let mut on_stack = *b"aaa";
+        crate::log::info(core::str::from_utf8(&on_stack).unwrap());
+        on_stack[0] = b'z';
+        crate::warn!("{} of {}", on_stack.len(), "three");
+        crate::log::error("");
+        crate::log::error(&long);
+    });
+    let lines: Vec<(u16, &str)> = (frame.sqes.iter())
+        .map(|sqe| (sqe.op, crate::log::read_line(sqe)))
+        .collect();
+    let cut = MAX_LOG_LEN / 3 * 3;
+    assert_eq!(
+        lines,
+        [
+            (OP_LOG_INFO, "aaa"),
+            (OP_LOG_WARNING, "3 of three"),
+            (OP_LOG_ERROR, &long[..cut]),
+        ]
+    );
+}
+
+// Catches lines past the limits of a frame that take a place a `navigate` keeps or vanish without the warning that counts
+// them, counts that carry into the next frame, and log lines that push the text of a frame past the limit of Pass 0
+#[test]
+fn lines_past_the_limits_of_a_frame_end_in_one_warning_that_counts_them() {
+    let _guest = start_guest();
+    let frame = run(0, &[], |_| {
+        for index in 0..40 {
+            crate::info!("line {index}");
+        }
+        navigate("/next");
+    });
+    let ops: Vec<u16> = frame.sqes.iter().map(|sqe| sqe.op).collect();
+    assert_eq!(ops.len(), 34);
+    assert!(ops[..32].iter().all(|&op| op == OP_LOG_INFO));
+    assert_eq!(ops[32..], [OP_NAVIGATE_ROUTE, OP_LOG_WARNING]);
+    assert_eq!(crate::log::read_line(&frame.sqes[31]), "line 31");
+    assert_eq!(
+        crate::log::read_line(&frame.sqes[33]),
+        "8 more log lines did not fit in this frame"
+    );
+    let next = run(1, &[], |_| crate::log::info("again"));
+    assert_eq!(next.sqes.len(), 1);
+    assert_eq!(crate::log::read_line(&next.sqes[0]), "again");
+    assert_eq!(
+        (next.sqes[0].op, next.sqes[0].path_ptr),
+        (OP_LOG_INFO, frame.sqes[0].path_ptr)
+    );
+
+    let crowded = run(2, &[], |_| {
+        fill_sqe_list(1);
+        crate::log::info("a");
+        crate::log::info("b");
+        navigate("/next");
+    });
+    let own = find_own(&crowded.sqes);
+    let ops: Vec<u16> = own.iter().map(|sqe| sqe.op).collect();
+    assert_eq!(ops, [OP_LOG_INFO, OP_NAVIGATE_ROUTE, OP_LOG_WARNING]);
+    assert_eq!(
+        crate::log::read_line(&own[2]),
+        "1 more log line did not fit in this frame"
+    );
+
+    let mut save = Action::new();
+    let body = find_borrowed(slots::MAX_FRAME_SEND_BYTES - 2);
+    let line = "x".repeat(256);
+    let full = run(3, &[], |ui| {
+        assert!(save.send_borrowed(ui, "/x", body));
+        for _ in 0..33 {
+            crate::log::warn(&line);
+        }
+        navigate(&["/", &"y".repeat(MAX_ROUTE_LEN - 1)].concat());
+    });
+    assert_eq!(full.sqes.len(), 1 + 32 + 1 + 1);
+    assert_eq!(save.error(), None);
+}
+
+// Catches a line cut at the end of the text of a frame without a count, and a log call made while the arguments of
+// another one are formatted that writes over that line
+#[test]
+fn a_line_past_the_text_of_a_frame_or_inside_the_arguments_of_another_counts_as_dropped() {
+    struct Cart;
+
+    impl fmt::Display for Cart {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            crate::warn!("inside the {}", "cart");
+            f.write_str("cart")
+        }
+    }
+
+    let _guest = start_guest();
+    let long = "x".repeat(1000);
+    let frame = run(0, &[], |_| {
+        crate::info!("the {}", Cart);
+        for _ in 0..9 {
+            crate::log::info(&long);
+        }
+        crate::log::info("short");
+    });
+    let lines: Vec<&str> = frame.sqes.iter().map(crate::log::read_line).collect();
+    let mut expected = vec!["the cart"];
+    expected.extend([long.as_str(); 8]);
+    expected.extend(["short", "2 more log lines did not fit in this frame"]);
+    assert_eq!(lines, expected);
+}
+
+// Catches a dropped line that reaches the Console only in a later frame, when the frame that dropped it submitted no
+// entry
+#[test]
+fn a_frame_without_entries_still_ends_in_the_count_of_its_dropped_lines() {
+    struct Empty;
+
+    impl fmt::Display for Empty {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            crate::log::info("inside");
+            Ok(())
+        }
+    }
+
+    let _guest = start_guest();
+    let frame = run(0, &[], |_| crate::info!("{}", Empty));
+    let lines: Vec<&str> = frame.sqes.iter().map(crate::log::read_line).collect();
+    assert_eq!(lines, ["1 more log line did not fit in this frame"]);
+    assert!(run(1, &[], |_| {}).sqes.is_empty());
+}
+
+// Catches a panic that loses the count of the lines its frame dropped, a list of a panic that drops the entries before
+// it or writes past a full list, and a guest without a list that does not point the Host at its line
+#[test]
+fn a_panic_adds_the_dropped_count_and_its_line_after_the_entries_of_the_frame() {
+    let _guest = start_guest();
+    let read_list = || {
+        // @SAFETY the lock is held, and `run_frame` stored the FrameContext of the frame that runs
+        unsafe {
+            let ctx = (&raw const crate::log::FRAME_CONTEXT).read();
+            [(*ctx).sqe_offset, u32::from((*ctx).sqe_count)]
+        }
+    };
+    let mut list = [0; 2];
+    run(0, &[], |_| {
+        crate::log::write_panic();
+        list = read_list();
+    });
+    assert_eq!(list[1], 1);
+    assert_ne!(list[0], (&raw const SQE_BUF).addr() as u32);
+
+    let mut query = Query::new();
+    run(1, &[], |ui| {
+        query.fetch(ui, "/a");
+        for index in 0..40 {
+            crate::info!("line {index}");
+        }
+        crate::log::write_panic();
+        list = read_list();
+    });
+    assert_eq!(list, [(&raw const SQE_BUF).addr() as u32, 1 + 32 + 2]);
+    // @SAFETY the lock is held, and the list holds 35 entries
+    let tail = unsafe { [SQE_BUF[0], SQE_BUF[32], SQE_BUF[33], SQE_BUF[34]] };
+    assert_eq!(tail[0].op, OP_QUERY);
+    let tail_lines: Vec<&str> = tail[1..].iter().map(crate::log::read_line).collect();
+    let panic_line = "the app panicked";
+    assert_eq!(
+        tail_lines,
+        ["line 31", "8 more log lines did not fit in this frame", panic_line]
+    );
+
+    let line = tail[3];
+    run(2, &[], |_| {
+        fill_sqe_list(0);
+        // @SAFETY the lock is held, and the frame has not closed its list, which goes back to its fillers after the call
+        unsafe {
+            (&raw mut SQE_LEN).write(MAX_SQES);
+            list = submit_panic_lines(&[tail[2], line]);
+            (&raw mut SQE_LEN).write(MAX_SQES - RESERVED_VIEW_SQES);
+        }
+    });
+    assert_eq!(list[1], MAX_SQES);
+    // @SAFETY the lock is held, and the list holds `MAX_SQES` entries
+    let last = unsafe { [SQE_BUF[MAX_SQES as usize - 2], SQE_BUF[MAX_SQES as usize - 1]] };
+    assert_eq!(last, [tail[2], line]);
 }
 
 // Catches a smaller `reserve` lost while the data of `fetch_swr` does not fit it
@@ -1709,11 +1899,13 @@ fn start_guest() -> Guest {
     HEAP_USED.store(0, Ordering::Relaxed);
     OPEN_RECVS.lock().unwrap_or_else(PoisonError::into_inner).clear();
     slots::reset_statics();
+    crate::log::reset_statics();
     // @SAFETY the lock is held
     unsafe {
         (&raw mut SQE_LEN).write(0);
         (&raw mut START_FRAME).write(None);
         (&raw mut FINISH_FRAME).write(None);
+        (&raw mut PANIC_SUBMIT).write(None);
     }
     Guest { _statics: statics }
 }
@@ -1749,6 +1941,7 @@ fn run(now_us: u64, cqes: &[Cqe], render: impl FnOnce(&mut Ui)) -> FrameOut {
     for sqe in &sqes {
         match sqe.op {
             OP_NAVIGATE_ROUTE if sqe.path_ptr != 0 => sent += u64::from(sqe.path_len),
+            OP_LOG_INFO | OP_LOG_WARNING | OP_LOG_ERROR => sent += u64::from(sqe.path_len),
             OP_CANCEL if sqe.handle != 0 => open.retain(|recv| recv.handle != sqe.handle),
             OP_CANCEL => open.retain(|recv| recv.user_data != sqe.user_data),
             OP_QUERY | OP_ACTION | OP_STREAM_OPEN | OP_STREAM_READ if sqe.recv_len > 0 => {

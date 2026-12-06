@@ -431,6 +431,22 @@ ui.container(Style::new().overlay().offset(0, y - H), |ui| {
 - **Keep IDs unique:** Two pointer targets with the same ID share clicks and hover, so use `item_id("row", i)` in loops. Every `text_field` / `text_area` and every watched element must have a unique ID that is neither `0` nor `DISABLED_ID` (violating this rejects the frame).
 - **Watch limits:** Up to `max_watch_entries(frame_arena_size)` watched elements per frame, which is `frame_arena_size / 512`. That is 128 on the smallest arena of 64 KB and 32,768 on an arena of 16 MB. Watch boxes are reported starting on the frame after an element is first watched.
 
+### Logging to the Console
+
+`nak_sdk::log::info`, `warn` and `error` take a `&str`, and the `info!`, `warn!` and `error!` macros take the arguments of `format!`. The lines show in the `Console` tab of DevTools (`F12`), warnings in the color of `Tone::Warning` and errors in the color of `Tone::Danger`. The lines of the Host carry a `Host` badge.
+
+```rust
+nak_sdk::log::info("loading the cart");
+nak_sdk::warn!("{} items did not fit", hidden);
+```
+
+- **Copies:** Each call copies its text, so a string on the stack works.
+- **Limits:** A frame holds 32 lines and 8 KB of text. A line holds up to 1024 bytes and is cut at a character boundary past that. Lines past a limit are dropped, and so is a log call made inside the `Display` of a value another log call formats. The frame ends with a warning that counts them. An empty line is skipped.
+- **Repeats:** A line equal to the one before it shows once, with a count.
+- **Panics:** When the app panics, the lines of its last frame still reach the `Console`, followed by `the app panicked`.
+- **Terminal:** `nak --log-stderr app.nak` also writes every line of the `Console` to stderr.
+- **Binary size:** The macros pull `core::fmt` into the `.nak`, and the plain functions do not.
+
 ### Binary size, memory, and CPU budgets
 
 During development, press `F12` to open DevTools and inspect your app's live Frame Arena usage (including overflow warnings), heap usage, and per-frame instruction count against the budget.

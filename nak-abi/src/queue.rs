@@ -33,6 +33,14 @@ pub const OP_CANCEL: u16 = 5;
 pub const OP_NAVIGATE_ROUTE: u16 = 6;
 /// Scrolls the element with id `Sqe::user_data` into view.
 pub const OP_SCROLL_INTO_VIEW: u16 = 7;
+/// Writes the UTF-8 line at `Sqe::path_ptr` to the `Console` tab of DevTools as information.
+pub const OP_LOG_INFO: u16 = 8;
+/// Like `OP_LOG_INFO`, as a warning.
+pub const OP_LOG_WARNING: u16 = 9;
+/// Like `OP_LOG_INFO`, as an error.
+pub const OP_LOG_ERROR: u16 = 10;
+/// The bytes of one line of `OP_LOG_INFO`, `OP_LOG_WARNING` or `OP_LOG_ERROR`.
+pub const MAX_LOG_LEN: usize = 1024;
 
 /// Holds an `OP_QUERY` until the handshake finishes so it is excluded from `0-RTT` early data.
 pub const SQE_NO_0RTT: u16 = 1 << 0;
@@ -81,7 +89,11 @@ pub const CQE_OUTCOME_CANCELLED: u8 = 3;
 /// or `handle` (not both). `OP_NAVIGATE_ROUTE` takes a `path` and optional `SQE_REPLACE_ROUTE`, plus the sentinel
 /// `path_ptr == 0` with `path_len` of `0` or `MAX_ROUTE_LEN + 1` for routes rejected by the SDK as empty or overlong.
 /// `OP_SCROLL_INTO_VIEW` takes an element id (other than `0` and `DISABLED_ID`) in `user_data` and optional
-/// `SQE_SCROLL_START`. `OP_CANCEL`, `OP_NAVIGATE_ROUTE`, and `OP_SCROLL_INTO_VIEW` do not emit their own `Cqe`.
+/// `SQE_SCROLL_START`. The three log ops take a `path` of 1 to `MAX_LOG_LEN` bytes and leave every other field at 0.
+/// `OP_CANCEL`, `OP_NAVIGATE_ROUTE`, `OP_SCROLL_INTO_VIEW` and the log ops do not emit their own `Cqe`.
+///
+/// After a `GuestPanic` the Host reads the log ops of the list at `FrameContext::sqe_offset` from the same sections as
+/// a frame that returned, and skips every other entry, so a panic handler can leave its message in the `Console`.
 // @INVARIANT Integer-only fields without padding, so a guest writes the array with plain stores and the Host copies it whole
 #[rustfmt::skip]
 #[repr(C, align(8))]
@@ -98,9 +110,10 @@ pub struct Sqe {
     pub handle       : u32,
     /// Timeout in milliseconds (`0` uses the Host default, clamped to `MAX_TIMEOUT_MS`), or `0` for ops without a timeout.
     pub timeout_ms   : u32,
-    /// Guest address of the UTF-8 request or route path, or `0`.
+    /// Guest address of the UTF-8 request path, route or log line, or `0`.
     pub path_ptr     : u32,
-    /// Byte length of the path at `path_ptr`, at most `MAX_ROUTE_LEN` (or `MAX_ROUTE_LEN + 1` with `path_ptr == 0`).
+    /// Byte length of the path at `path_ptr`, at most `MAX_ROUTE_LEN` (or `MAX_ROUTE_LEN + 1` with `path_ptr == 0`), and
+    /// at most `MAX_LOG_LEN` for a log line.
     pub path_len     : u32,
     /// Guest address of the encoded metadata pairs, or `0`.
     pub meta_ptr     : u32,

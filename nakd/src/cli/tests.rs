@@ -3,9 +3,12 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::process::ExitCode;
 
-use super::{Action, Console, USAGE_EXIT_CODE, format_help, parse_options, read_binary_name, run_on};
+use super::{
+    Action, Console, SERVE, USAGE_EXIT_CODE, format_help, parse_backend_options, parse_options, read_binary_name,
+    run_on,
+};
 use crate::router::Router;
-use crate::startup::{KeyFiles, ServerLimits};
+use crate::startup::{BackendOptions, KeyFiles, ServeOptions, ServerLimits};
 
 #[test]
 fn a_dash_argument_is_a_flag_and_not_the_folder_or_a_value() {
@@ -23,6 +26,41 @@ fn help_and_version_win_over_any_error_and_a_flag_counts_once() {
     assert!(
         matches!(parse(&["--port", "1", "--port", "2", "dist"]), Err(message) if message == "cannot pass --port more than once")
     );
+}
+
+#[test]
+fn a_router_served_as_a_backend_takes_its_listener_and_its_caps_from_flags() {
+    let parse = |args: &[&str]| parse_backend_options(args.iter().map(OsString::from).collect());
+    let Ok(Action::Serve(options)) = parse(&["--listen", "127.0.0.1:9701", "--max-memory", "64"]) else {
+        panic!("a listener with a memory cap serves");
+    };
+    let defaults = BackendOptions::new("127.0.0.1:9701");
+    assert_eq!(
+        options,
+        BackendOptions {
+            max_memory_bytes: 64 << 20,
+            ..defaults
+        }
+    );
+    assert!(matches!(parse(&["studio.nak", "--help"]), Ok(Action::PrintHelp)));
+    for (args, fragment) in [
+        (&[][..], "missing --listen <addr>"),
+        (
+            &["--listen", "127.0.0.1:9701", "studio.nak"],
+            "unexpected argument 'studio.nak'",
+        ),
+        (
+            &["--listen", "127.0.0.1:9701", "--key", "dev.key"],
+            "unknown option '--key'",
+        ),
+        (
+            &["--listen", "127.0.0.1:9701", "--max-connections", "0"],
+            "must be greater than 0",
+        ),
+    ] {
+        let error = parse(args).err().unwrap_or_else(|| panic!("{args:?}"));
+        assert!(error.contains(fragment), "{args:?} {error}");
+    }
 }
 
 #[test]
@@ -242,6 +280,7 @@ fn run(args: &[impl AsRef<OsStr>]) -> (ExitCode, String, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = run_on(
+        &SERVE,
         args.iter().map(|arg| arg.as_ref().to_owned()),
         Router::new(),
         &mut Console {
@@ -254,6 +293,6 @@ fn run(args: &[impl AsRef<OsStr>]) -> (ExitCode, String, String) {
     (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
 }
 
-fn parse(args: &[&str]) -> Result<Action, String> {
+fn parse(args: &[&str]) -> Result<Action<ServeOptions>, String> {
     parse_options(args.iter().map(OsString::from).collect())
 }

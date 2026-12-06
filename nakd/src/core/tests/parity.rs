@@ -1,5 +1,5 @@
-use std::collections::BTreeSet;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hasher;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Mutex;
@@ -9,11 +9,12 @@ use quinn_proto::WriteError;
 use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, NAK1_WIRE_VERSION, WIRE_OP_OPEN_APP, WIRE_OP_STREAM};
 
 use super::memory::count_parked_bodies;
-use super::upstreams::{Client, Key, Link, PREFIXED, Seen};
+use super::upstreams::{Client, Key, Link, PREFIXED, Seen, UPSTREAM};
 use super::*;
 use crate::limits::{OpenFileGuard, RouterJobSlot};
 use crate::router::{AppError, Reply as RouteReply};
 use crate::stream::StreamWriter;
+use crate::test_support::{LoopSocket, build_test_backend, flush_ready_links};
 
 const STOP_CODE: u32 = 77;
 const RESET_CODE: u32 = 55;
@@ -34,12 +35,16 @@ const MAX_TCP_WRITE_ROUNDS: usize = 4096;
 const MAX_QUIC_BLOCKED_ROUNDS: usize = 4;
 const MAX_CLOSE_TIMERS: usize = 64;
 const MAX_TIMER_STEPS: usize = 64;
+/// The bytes one direction of a socket between the gateway and the backend holds, as the kernel buffers of loopback do.
+const PIPE_LEN: usize = 64 * 1024;
+const MAX_BRIDGE_ROUNDS: usize = 4096;
+const ROUTER_PATHS: [&[u8]; 5] = [b"/q", b"/err", b"/missing", b"/a", b"/s"];
 
 type Writers = Arc<Mutex<Vec<StreamWriter>>>;
 type ActRow = (&'static str, &'static [Act], &'static [Field]);
 
 #[test]
-fn every_scenario_plays_the_same_on_quic_and_tcp_apart_from_the_expected_differences() {
+fn every_scenario_plays_the_same_on_quic_and_tcp_and_through_a_gateway_apart_from_the_expected_differences() {
     let scenarios = build_scenarios();
     let threads = thread::available_parallelism().map_or(1, usize::from);
     let failures: Vec<String> = thread::scope(|scope| {
@@ -52,6 +57,14 @@ fn every_scenario_plays_the_same_on_quic_and_tcp_apart_from_the_expected_differe
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Leg {
+    Quic,
+    Tcp,
+    /// A TCP client of a `nakd` that sends the request through `--upstream` to the same `Router` served as a backend.
+    Gateway,
+}
+
 #[derive(Copy, Clone, Debug)]
 enum Rule {
     /// The client window of a QUIC stream holds `MAX_STREAM_CHUNK_LEN` bytes with the 12 bytes of the response head,
@@ -59,6 +72,15 @@ enum Rule {
     ResponseWindow,
     /// TCP carries no early data, so the early flag on a TCP request breaks the framing and closes the connection.
     EarlyFlagOverTcp,
+    /// The gateway ends a request whose backend sends no byte for `UPSTREAM_TIMEOUT` with `Timeout`, where an embedded
+    /// `Router` keeps the request at its gate until the gate opens.
+    UpstreamTimeout,
+    /// A route that the `Router` does not match reads the folder of an embedded server behind the gate of files. The
+    /// backend has no folder and answers `NotFound` at once.
+    BackendWithoutFolder,
+    /// The gateway relays a reply in the pieces of its reads of the upstream socket, so a slow reader counts other
+    /// bytes on the way.
+    RelayPieces,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -115,6 +137,12 @@ enum Act {
     Quiet(bool),
 }
 
+impl Act {
+    fn reads_the_front(&self) -> bool {
+        matches!(self, Self::ParkTwoBodies | Self::ParkBeside)
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 enum UpstreamBytes {
     Small,
@@ -150,12 +178,14 @@ impl UpstreamBytes {
 
 #[rustfmt::skip]
 struct Scenario {
-    name     : String,
-    request  : Vec<u8>,
-    head_len : usize,
-    acts     : Vec<Act>,
-    expected : Expected,
-    limits   : ServerLimits,
+    name        : String,
+    request     : Vec<u8>,
+    head_len    : usize,
+    acts        : Vec<Act>,
+    expected    : Expected,
+    limits      : ServerLimits,
+    has_gateway : bool,
+    through     : Expected,
 }
 
 impl Scenario {
@@ -168,17 +198,23 @@ impl Scenario {
         };
         Self {
             name: name.into(),
-            request,
             head_len,
             acts: acts.to_vec(),
             expected: Expected::Same,
             limits: ServerLimits::default(),
+            has_gateway: is_router_request(&request) && !acts.iter().any(Act::reads_the_front),
+            through: Expected::Same,
+            request,
         }
     }
 
     fn with_limits(mut self, limits: ServerLimits) -> Self {
         self.limits = limits;
         self
+    }
+
+    fn differs_through_gateway(&mut self, rule: Rule, fields: &[Field]) {
+        self.through = Expected::Differs(rule, fields.iter().copied().collect());
     }
 
     fn differs(mut self, rule: Rule, fields: &[Field]) -> Self {
@@ -256,9 +292,20 @@ struct Run {
 }
 
 impl Run {
-    fn new(transport: Transport, limits: ServerLimits) -> Self {
+    fn new(leg: Leg, limits: ServerLimits) -> Self {
         let writers = Writers::default();
-        let mut harness = Harness::with_backends(limits, build_router(&writers), &[PREFIXED]);
+        let mut harness = if leg == Leg::Gateway {
+            let mut harness = Harness::with_backends(limits, Router::new(), &[UPSTREAM]);
+            harness.bridge = Some(Box::new(GatewayBridge::new(limits, build_router(&writers))));
+            harness
+        } else {
+            Harness::with_backends(limits, build_router(&writers), &[PREFIXED])
+        };
+        let transport = if leg == Leg::Quic {
+            Transport::Quic
+        } else {
+            Transport::Tcp
+        };
         for (name, len) in [
             ("f0.bin", 0),
             ("f1.bin", 1),
@@ -356,18 +403,18 @@ impl Run {
                 self.pump();
             }
             Act::CloseMemoryGate => {
-                let cap = self.harness.core.shared().rules().cap;
+                let cap = self.find_router_shared().rules().cap;
                 self.hold_memory(ipv4_client(200, 1), cap);
             }
             Act::FillIpShare(short) => {
-                let ip_cap = self.harness.core.shared().rules().ip_cap;
+                let ip_cap = self.find_router_shared().rules().ip_cap;
                 self.hold_memory(CLIENT, ip_cap - short);
             }
             Act::OpenMemoryGate => {
                 if let Some(mut filler) = self.held.filler.take() {
                     filler.sync_memory(0, 0);
                 }
-                self.harness.core.resume_memory_paused(now);
+                self.resume_memory_paused(now);
                 self.pump();
             }
             Act::ParkTwoBodies => {
@@ -382,13 +429,13 @@ impl Run {
                 assert_eq!(self.harness.core.shared().line_count(Gate::Open), 1);
             }
             Act::HoldFiles => {
-                let shared = self.harness.core.shared().clone();
+                let shared = self.find_router_shared();
                 self.held
                     .files
                     .extend(std::iter::from_fn(|| shared.try_acquire_file(None).ok()));
             }
             Act::HoldJobSlots => {
-                let shared = self.harness.core.shared().clone();
+                let shared = self.find_router_shared();
                 self.held.jobs.extend(std::iter::from_fn(|| {
                     shared.try_acquire_router_job(None, STATIC_CHUNK_SIZE).ok()
                 }));
@@ -399,7 +446,7 @@ impl Run {
                 self.held.files.clear();
                 self.held.jobs.clear();
                 self.held.sockets.clear();
-                self.harness.core.resume_memory_paused(now);
+                self.resume_memory_paused(now);
                 self.pump();
             }
             Act::Quiet(is_quiet) => self.is_quiet = is_quiet,
@@ -495,7 +542,7 @@ impl Run {
             }
             Link::Tcp(client, _) => {
                 client.is_closed = true;
-                self.harness.core.handle_tcp_eof(client.id, self.harness.now);
+                self.harness.core.handle_link_eof(client.id, self.harness.now);
             }
         }
     }
@@ -521,7 +568,7 @@ impl Run {
     }
 
     fn hold_memory(&mut self, addr: SocketAddr, bytes: usize) {
-        let shared = self.harness.core.shared().clone();
+        let shared = self.find_router_shared();
         let mut filler = shared.admit_tcp(IpKey::from_ip(addr.ip()), self.harness.now).unwrap();
         filler.sync_memory(bytes, 0);
         self.held.filler = Some(filler);
@@ -646,7 +693,16 @@ impl Run {
             Link::Tcp(client, _) if !client.is_closed => client.link.mux().poll_timeout(),
             Link::Tcp(..) => None,
         };
-        client.into_iter().chain(self.harness.core.poll_timeout()).min()
+        let backend = self
+            .harness
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.backend.poll_timeout());
+        client
+            .into_iter()
+            .chain(self.harness.core.poll_timeout())
+            .chain(backend)
+            .min()
     }
 
     fn run_timers(&mut self, now: Instant) {
@@ -662,18 +718,37 @@ impl Run {
                     client.is_closed = true;
                 }
                 self.harness.core.handle_timeout(now);
+                if let Some(bridge) = &mut self.harness.bridge {
+                    bridge.backend.handle_timeout(now);
+                }
                 if !self.has_left && !client.is_closed {
                     events.extend(self.harness.pump_tcp(client));
+                } else {
+                    self.harness.drain_jobs();
                 }
             }
         }
+    }
+
+    fn find_router_shared(&self) -> Arc<SharedLimits> {
+        match &self.harness.bridge {
+            Some(bridge) => bridge.backend.shared().clone(),
+            None => self.harness.core.shared().clone(),
+        }
+    }
+
+    fn resume_memory_paused(&mut self, now: Instant) {
+        if let Some(bridge) = &mut self.harness.bridge {
+            bridge.backend.resume_memory_paused(now);
+        }
+        self.harness.core.resume_memory_paused(now);
     }
 
     fn finish(&mut self) {
         self.writers.lock().unwrap().clear();
         self.held = Held::default();
         self.harness.hold_jobs = false;
-        self.harness.core.resume_memory_paused(self.harness.now);
+        self.resume_memory_paused(self.harness.now);
         if !self.has_left {
             self.leave();
         }
@@ -688,6 +763,15 @@ impl Run {
             self.harness.core.handle_timeout(self.harness.now);
         }
         self.harness.drain_jobs();
+        if let Some(bridge) = &mut self.harness.bridge {
+            bridge.close_idle(self.harness.now);
+            assert!(bridge.backend.links.is_empty(), "the backend keeps a socket at the end");
+            assert_eq!(
+                bridge.configs.shared.collect_counters(),
+                CounterSnapshot::default(),
+                "the backend keeps counters at the end"
+            );
+        }
     }
 
     fn summarize(&self) -> Sum {
@@ -738,14 +822,18 @@ impl Run {
 }
 
 fn judge_scenario(scenario: &Scenario) -> Option<String> {
-    let quic = play(scenario, Transport::Quic);
-    let tcp = play(scenario, Transport::Tcp);
-    judge(scenario, quic, tcp).map(|failure| format!("== {}\n{failure}", scenario.name))
+    let quic = play(scenario, Leg::Quic);
+    let tcp = play(scenario, Leg::Tcp);
+    let mut failures: Vec<String> = judge(scenario, &quic, &tcp).into_iter().collect();
+    if scenario.has_gateway {
+        failures.extend(judge_gateway(scenario, &tcp, &play(scenario, Leg::Gateway)));
+    }
+    (!failures.is_empty()).then(|| format!("== {}\n{}", scenario.name, failures.join("\n")))
 }
 
-fn play(scenario: &Scenario, transport: Transport) -> Result<Vec<Step>, String> {
+fn play(scenario: &Scenario, leg: Leg) -> Result<Vec<Step>, String> {
     panic::catch_unwind(AssertUnwindSafe(|| {
-        let mut run = Run::new(transport, scenario.limits);
+        let mut run = Run::new(leg, scenario.limits);
         let mut steps = Vec::new();
         for &act in &scenario.acts {
             let timeline = run.apply(scenario, act);
@@ -764,16 +852,20 @@ fn play(scenario: &Scenario, transport: Transport) -> Result<Vec<Step>, String> 
     })
 }
 
-fn judge(scenario: &Scenario, quic: Result<Vec<Step>, String>, tcp: Result<Vec<Step>, String>) -> Option<String> {
+fn judge(scenario: &Scenario, quic: &Result<Vec<Step>, String>, tcp: &Result<Vec<Step>, String>) -> Option<String> {
     let (quic, tcp) = match (quic, tcp) {
         (Ok(quic), Ok(tcp)) => (quic, tcp),
         (quic, tcp) => {
-            return Some(format!("a panic, QUIC {:?} TCP {:?}", quic.err(), tcp.err()));
+            return Some(format!(
+                "a panic, QUIC {:?} TCP {:?}",
+                quic.as_ref().err(),
+                tcp.as_ref().err()
+            ));
         }
     };
     let mut differing = BTreeSet::new();
     let mut lines = Vec::new();
-    for (index, (q, t)) in quic.iter().zip(&tcp).enumerate() {
+    for (index, (q, t)) in quic.iter().zip(tcp).enumerate() {
         let fields = [
             (Field::Received, q.received != t.received),
             (Field::Closed, q.closed != t.closed),
@@ -797,6 +889,54 @@ fn judge(scenario: &Scenario, quic: Result<Vec<Step>, String>, tcp: Result<Vec<S
     (differing != expected).then(|| {
         format!(
             "differs in {differing:?} where {rule:?} expects {expected:?}\n{}",
+            lines.join("\n")
+        )
+    })
+}
+
+/// Compares the gateway leg with the TCP leg, whose client it shares. The counters of the two servers of the gateway
+/// leg read differently while a request runs, so they count at the end only, where `Run::finish` also checks that the
+/// backend holds zero counters.
+fn judge_gateway(
+    scenario: &Scenario,
+    tcp: &Result<Vec<Step>, String>,
+    gateway: &Result<Vec<Step>, String>,
+) -> Option<String> {
+    let (tcp, gateway) = match (tcp, gateway) {
+        (Ok(tcp), Ok(gateway)) => (tcp, gateway),
+        (tcp, gateway) => {
+            return Some(format!(
+                "a panic, TCP {:?} gateway {:?}",
+                tcp.as_ref().err(),
+                gateway.as_ref().err()
+            ));
+        }
+    };
+    let last = tcp.len() - 1;
+    let mut differing = BTreeSet::new();
+    let mut lines = Vec::new();
+    for (index, (t, g)) in tcp.iter().zip(gateway).enumerate() {
+        let fields = [
+            (Field::Received, t.received != g.received),
+            (Field::Closed, t.closed != g.closed),
+            (Field::Counters, index == last && t.counters != g.counters),
+            (Field::Timeline, t.timeline != g.timeline),
+        ];
+        for (field, _) in fields.into_iter().filter(|&(_, is_different)| is_different) {
+            differing.insert(field);
+            lines.push(format!(
+                "  gateway step {index} {} {field:?}\n    TCP     {t:?}\n    gateway {g:?}",
+                t.act
+            ));
+        }
+    }
+    let (rule, expected) = match &scenario.through {
+        Expected::Same => (None, BTreeSet::new()),
+        Expected::Differs(rule, fields) => (Some(*rule), fields.clone()),
+    };
+    (differing != expected).then(|| {
+        format!(
+            "the gateway leg differs in {differing:?} where {rule:?} expects {expected:?}\n{}",
             lines.join("\n")
         )
     })
@@ -851,6 +991,19 @@ fn build_router(writers: &Writers) -> Router {
             writers.lock().unwrap().push(writer);
             Ok(())
         })
+}
+
+fn is_router_request(request: &[u8]) -> bool {
+    let Some(head) = request.first_chunk::<REQUEST_SIZE>() else {
+        return false;
+    };
+    let header = RequestHeader::from_le_bytes(head);
+    let path_start = REQUEST_SIZE + usize::from(header.slug_len);
+    let path = request
+        .get(path_start..path_start + usize::from(header.path_len))
+        .unwrap_or_default();
+    let route = path.split(|&byte| byte == b'?').next().unwrap_or_default();
+    request.get(1) != Some(&WIRE_OP_OPEN_APP) && header.slug_len == 0 && ROUTER_PATHS.contains(&route)
 }
 
 fn calculate_head_len(request: &[u8]) -> usize {
@@ -1145,5 +1298,229 @@ fn build_scenarios() -> Vec<Scenario> {
             .with_limits(cap_of_1m),
     ];
     rows.extend(one_offs);
+    for row in rows.iter_mut().filter(|row| row.has_gateway) {
+        let is_long = row.name.ends_with("70s");
+        let waits_at_a_gate =
+            row.name.ends_with(" memory gate closed 70s") || row.name.ends_with(" file and job slots held then freed");
+        if row.name.starts_with("router absent ") && (waits_at_a_gate || row.name.contains("memory gate")) {
+            let fields: &[Field] = if is_long { &[Received, Timeline] } else { &[Received] };
+            row.differs_through_gateway(Rule::BackendWithoutFolder, fields);
+        } else if waits_at_a_gate {
+            row.differs_through_gateway(Rule::UpstreamTimeout, &[Received, Timeline]);
+        } else if row.name == "router query 1m slow reader 70s" {
+            row.differs_through_gateway(Rule::RelayPieces, &[Timeline]);
+        }
+    }
     rows
+}
+
+/// The sockets between the `nakd` of a test and a backend core that serves a `Router` behind its `--upstream`, with
+/// the work that the loops of the two processes do for them.
+#[rustfmt::skip]
+pub(super) struct GatewayBridge {
+    pub(super) backend : ServerCore,
+    configs            : ServerConfigs,
+    pipes              : BTreeMap<UpstreamId, Pipe>,
+    idle               : Vec<Pipe>,
+    ready              : CompletionSender,
+    ready_rx           : Receiver<Completion>,
+    _poll              : Poll,
+}
+
+impl GatewayBridge {
+    fn new(limits: ServerLimits, router: Router) -> Self {
+        let configs = build_test_backend(limits, None, router).configs;
+        let backend = ServerCore::new(Arc::default(), &configs, 0, true);
+        let poll = Poll::new().unwrap();
+        let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
+        let (ready_tx, ready_rx) = mpsc::channel();
+        Self {
+            backend,
+            configs,
+            pipes: BTreeMap::new(),
+            idle: Vec::new(),
+            ready: CompletionSender::new(ready_tx, waker),
+            ready_rx,
+            _poll: poll,
+        }
+    }
+
+    /// Runs turns of the two loops until bytes stop moving. A turn writes the requests of the gateway, reads them on
+    /// the backend, flushes the ready sockets of the backend and reads the responses on the gateway.
+    pub(super) fn step(&mut self, front: &mut ServerCore, now: Instant, hold_jobs: bool) -> bool {
+        let mut has_moved = false;
+        for _ in 0..MAX_BRIDGE_ROUNDS {
+            let mut moved = self.serve_ready(front, now);
+            if !hold_jobs {
+                moved |= self.run_jobs(now);
+            }
+            let ids: Vec<UpstreamId> = self.pipes.keys().copied().collect();
+            for &id in &ids {
+                moved |= self.send_up(front, id, now);
+            }
+            moved |= self.flush_backend(now);
+            for id in ids {
+                moved |= self.send_down(front, id, now);
+            }
+            if !moved {
+                break;
+            }
+            has_moved = true;
+        }
+        has_moved
+    }
+
+    fn close_idle(&mut self, now: Instant) {
+        for mut pipe in mem::take(&mut self.idle) {
+            pipe.socket.reset();
+            pipe.socket.read(&mut self.backend, now);
+        }
+        self.run_jobs(now);
+    }
+
+    fn serve_ready(&mut self, front: &mut ServerCore, now: Instant) -> bool {
+        let mut moved = false;
+        while let Some(ready) = front.poll_ready_upstream(now) {
+            moved = true;
+            match ready {
+                UpstreamReady::Open { id, may_reuse, .. } => {
+                    if self.pipes.contains_key(&id) {
+                        continue;
+                    }
+                    let reused = if may_reuse { self.idle.pop() } else { None };
+                    let is_reused = reused.is_some();
+                    match reused.or_else(|| self.backend.accept_link(None, now).map(Pipe::new)) {
+                        Some(pipe) => {
+                            self.pipes.insert(id, pipe);
+                            front.handle_upstream_connected(id, is_reused, now);
+                        }
+                        None => front.handle_upstream_failed(id, &io::Error::from(ErrorKind::ConnectionRefused), now),
+                    }
+                }
+                UpstreamReady::Idle { id, .. } => {
+                    if let Some(pipe) = self.pipes.remove(&id)
+                        && pipe.socket.is_held()
+                    {
+                        self.idle.push(pipe);
+                    }
+                }
+                UpstreamReady::Close(id) => {
+                    if let Some(mut pipe) = self.pipes.remove(&id) {
+                        pipe.socket.reset();
+                        pipe.socket.read(&mut self.backend, now);
+                    }
+                }
+            }
+        }
+        moved
+    }
+
+    fn run_jobs(&mut self, now: Instant) -> bool {
+        let mut ran = false;
+        loop {
+            let completion = match self.backend.poll_job() {
+                Some(Job::Router(job)) => job.start().map(|job| job.run(now, &self.ready)),
+                Some(Job::Disk(_)) => panic!("a Router served as a backend reads files"),
+                None => match self.ready_rx.try_recv() {
+                    Ok(completion) => Some(completion),
+                    Err(_) => return ran,
+                },
+            };
+            if let Some(completion) = completion {
+                self.backend.handle_completion(completion, now);
+            }
+            ran = true;
+        }
+    }
+
+    /// Writes the requests of the gateway into the pipe and reads them on the backend once the pipe is readable.
+    fn send_up(&mut self, front: &mut ServerCore, id: UpstreamId, now: Instant) -> bool {
+        let Some(pipe) = self.pipes.get_mut(&id) else {
+            return false;
+        };
+        let mut written = Vec::new();
+        let room = PIPE_LEN - pipe.socket.unread_len();
+        let state = front.poll_upstream_bytes(id, &mut CappedWriter::new(&mut written, room), now);
+        let mut moved = !written.is_empty();
+        pipe.socket.deliver(&written);
+        if state == UpstreamState::Closed {
+            let mut pipe = self.pipes.remove(&id).expect("the pipe of the socket");
+            pipe.socket.reset();
+            pipe.socket.read(&mut self.backend, now);
+            return true;
+        }
+        moved |= pipe.socket.read(&mut self.backend, now) > 0;
+        moved
+    }
+
+    /// Flushes the ready sockets of the backend as its loop does, keeps the read room that each flush returns, reads
+    /// again the sockets whose flush asks for a read and checks that each socket the bridge holds keeps its peer or its
+    /// place on the queue.
+    fn flush_backend(&mut self, now: Instant) -> bool {
+        let Self {
+            backend, pipes, idle, ..
+        } = self;
+        let mut moved = false;
+        flush_ready_links(backend, |backend, link| {
+            let mut held = pipes.values_mut().chain(idle.iter_mut());
+            let Some(pipe) = held.find(|pipe| pipe.socket.id() == link && pipe.socket.is_held()) else {
+                return;
+            };
+            let mut out = Vec::new();
+            let room = PIPE_LEN - pipe.down.len();
+            let state = pipe.socket.flush(backend, &mut CappedWriter::new(&mut out, room), now);
+            moved |= !out.is_empty();
+            pipe.down.extend(out);
+            moved |= match state {
+                LinkState::Open(read) | LinkState::Blocked(read) => read.needs_read,
+                LinkState::Closed => true,
+            };
+        });
+        let held = pipes.values().chain(idle.iter()).filter(|pipe| pipe.socket.is_held());
+        backend.check_links(held.map(|pipe| pipe.socket.id()));
+        moved
+    }
+
+    /// Reads the responses of the backend on the gateway, which gives the backend its writable readiness, and ends the
+    /// socket once the backend closed it and the gateway read its last byte.
+    fn send_down(&mut self, front: &mut ServerCore, id: UpstreamId, now: Instant) -> bool {
+        let Some(pipe) = self.pipes.get_mut(&id) else {
+            return false;
+        };
+        let mut moved = false;
+        loop {
+            let room = front.poll_upstream_read(id, now).min(pipe.down.len());
+            if room == 0 {
+                break;
+            }
+            front.handle_upstream_bytes(id, &pipe.down[..room], now);
+            pipe.down.drain(..room);
+            moved = true;
+        }
+        if moved {
+            pipe.socket.wake_writable(&mut self.backend);
+        }
+        if !pipe.socket.is_held() && pipe.down.is_empty() && front.poll_upstream_read(id, now) > 0 {
+            self.pipes.remove(&id);
+            front.handle_upstream_eof(id, now);
+            moved = true;
+        }
+        moved
+    }
+}
+
+/// A socket between the gateway and the backend, as the loop of the backend holds it, with the bytes that the backend
+/// wrote and the gateway has not read.
+struct Pipe {
+    socket: LoopSocket,
+    down: Vec<u8>,
+}
+
+impl Pipe {
+    fn new(accepted: AcceptedLink) -> Self {
+        Self {
+            socket: LoopSocket::new(accepted),
+            down: Vec::new(),
+        }
+    }
 }

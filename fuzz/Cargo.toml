@@ -82,6 +82,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "core_gateway"
+path = "fuzz_targets/core_gateway.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "nakd_parse_request"
 path = "fuzz_targets/nakd_parse_request.rs"
 test = false

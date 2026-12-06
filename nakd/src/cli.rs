@@ -18,13 +18,14 @@ use nak_transport::{Clock, SystemClock};
 use crate::io_loop::Server;
 use crate::router::Router;
 use crate::startup::{
-    BASE_UPSTREAM_SOCKETS, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_IP, DEFAULT_MAX_HANDSHAKES_PER_IP,
-    DEFAULT_MAX_MEMORY_MIB, KeyFiles, ServeOptions, ServerLimits, Site,
+    BASE_UPSTREAM_SOCKETS, BackendOptions, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_IP,
+    DEFAULT_MAX_HANDSHAKES_PER_IP, DEFAULT_MAX_MEMORY_MIB, KeyFiles, ServeOptions, ServerLimits, Site,
 };
 
 const DAEMON_NAME: &str = "nakd";
 const USAGE_EXIT_CODE: u8 = 2;
 const DESCRIPTION: &str = "Serves signed .nak apps over nak://.";
+const BACKEND_DESCRIPTION: &str = "Serves the routes of a Router to the nakd --upstream in front of it.";
 const PUBLIC_NOTE: &str =
     "Every file inside the folder is public. Apps (.nak) are preloaded at startup (restart after repacking).";
 const DEFAULT_IP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -34,16 +35,58 @@ const HEADING_STYLE: &str = "1";
 const FLAG_STYLE: &str = "32";
 const ERROR_STYLE: &str = "1;91";
 const ANSI_TERMINAL_VARIABLES: [&str; 5] = ["TERM", "WT_SESSION", "COLORTERM", "TERM_PROGRAM", "TERMINAL_EMULATOR"];
+const SERVE: Command<ServeOptions> = Command {
+    parse: parse_options,
+    format_help,
+    format_usage,
+    serve,
+};
+const SERVE_BACKEND: Command<BackendOptions> = Command {
+    parse: parse_backend_options,
+    format_help: format_backend_help,
+    format_usage: format_backend_usage,
+    serve: serve_routes,
+};
 
 /// Runs the command line of `nakd` with the routes of `router` and returns its exit code. `args` holds `argv[0]`
 /// first, whose file stem names the binary in the help and the version. An app that takes flags beyond those of
 /// `nakd` strips them from `args` before it calls `run`.
 pub fn run(args: impl IntoIterator<Item = OsString>, router: Router) -> ExitCode {
+    run_with_console(&SERVE, args, router)
+}
+
+/// Runs the command-line entry point for a standalone `Router` backend behind `nakd --upstream`, returning its process
+/// `ExitCode`.
+///
+/// `args` must start with `argv[0]`, whose file stem names the binary in help and version output. Supported flags are
+/// `--listen <addr>` (required loopback IP or `unix:/path`), `--max-memory <MiB>`, `--max-connections <N>`,
+/// `-h`/`--help`, and `-V`/`--version`. Binaries with their own flags should strip them from `args` before calling
+/// `serve_backend`.
+pub fn serve_backend(args: impl IntoIterator<Item = OsString>, router: Router) -> ExitCode {
+    run_with_console(&SERVE_BACKEND, args, router)
+}
+
+struct Command<O> {
+    parse: fn(Vec<OsString>) -> Result<Action<O>, String>,
+    format_help: fn(&str, bool) -> String,
+    format_usage: fn(&str, bool) -> String,
+    serve: fn(&O, Router, &mut dyn Write) -> Result<(), String>,
+}
+
+struct Console<'a> {
+    out: &'a mut dyn Write,
+    err: &'a mut dyn Write,
+    has_out_colors: bool,
+    has_err_colors: bool,
+}
+
+fn run_with_console<O>(command: &Command<O>, args: impl IntoIterator<Item = OsString>, router: Router) -> ExitCode {
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
     let has_out_colors = supports_colors(&stdout);
     let has_err_colors = supports_colors(&stderr);
     run_on(
+        command,
         args,
         router,
         &mut Console {
@@ -55,20 +98,18 @@ pub fn run(args: impl IntoIterator<Item = OsString>, router: Router) -> ExitCode
     )
 }
 
-struct Console<'a> {
-    out: &'a mut dyn Write,
-    err: &'a mut dyn Write,
-    has_out_colors: bool,
-    has_err_colors: bool,
-}
-
-fn run_on(args: impl IntoIterator<Item = OsString>, router: Router, console: &mut Console<'_>) -> ExitCode {
+fn run_on<O>(
+    command: &Command<O>,
+    args: impl IntoIterator<Item = OsString>,
+    router: Router,
+    console: &mut Console<'_>,
+) -> ExitCode {
     let mut args = args.into_iter();
     let name = read_binary_name(args.next());
-    let options = match parse_options(args.collect()) {
+    let options = match (command.parse)(args.collect()) {
         Ok(Action::Serve(options)) => options,
         Ok(Action::PrintHelp) => {
-            let help = format_help(&name, console.has_out_colors);
+            let help = (command.format_help)(&name, console.has_out_colors);
             let _ = console.out.write_all(help.as_bytes());
             return ExitCode::SUCCESS;
         }
@@ -77,12 +118,13 @@ fn run_on(args: impl IntoIterator<Item = OsString>, router: Router, console: &mu
             return ExitCode::SUCCESS;
         }
         Err(message) => {
-            let report = format_usage_error(&name, &message, console.has_err_colors);
+            let usage = (command.format_usage)(&name, console.has_err_colors);
+            let report = format_usage_error(&name, &usage, &message, console.has_err_colors);
             let _ = console.err.write_all(report.as_bytes());
             return ExitCode::from(USAGE_EXIT_CODE);
         }
     };
-    match serve(&options, router, console.out) {
+    match (command.serve)(&options, router, console.out) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             let label = paint(ERROR_LABEL, ERROR_STYLE, console.has_err_colors);
@@ -117,6 +159,14 @@ fn serve(options: &ServeOptions, router: Router, out: &mut dyn Write) -> Result<
     server.wait()
 }
 
+fn serve_routes(options: &BackendOptions, router: Router, out: &mut dyn Write) -> Result<(), String> {
+    let server = Server::start_backend(options, router)?;
+    for notice in server.notices() {
+        let _ = writeln!(out, "{LOG_PREFIX} {notice}");
+    }
+    server.wait()
+}
+
 fn read_binary_name(argv0: Option<OsString>) -> String {
     argv0
         .as_deref()
@@ -127,8 +177,8 @@ fn read_binary_name(argv0: Option<OsString>) -> String {
         .to_owned()
 }
 
-enum Action {
-    Serve(ServeOptions),
+enum Action<O> {
+    Serve(O),
     PrintHelp,
     PrintVersion,
 }
@@ -151,7 +201,7 @@ struct ParsedFlags {
     target                 : Option<PathBuf>,
 }
 
-fn parse_options(args: Vec<OsString>) -> Result<Action, String> {
+fn parse_options(args: Vec<OsString>) -> Result<Action<ServeOptions>, String> {
     let mut args = args.into_iter().peekable();
     let mut flags = ParsedFlags::default();
     let mut action = None;
@@ -197,14 +247,8 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, String> {
                     specs.extend(spec);
                 })
             }
-            Some(flag @ "--max-memory") => read_value(flag, &mut args, &mut flags.max_memory_bytes, |arg| {
-                let mib: usize = parse_nonzero(flag, "a positive MiB limit", arg)?;
-                mib.checked_mul(1 << 20)
-                    .ok_or_else(|| format!("{flag} exceeds maximum addressable memory"))
-            }),
-            Some(flag @ "--max-connections") => read_value(flag, &mut args, &mut flags.max_connections, |arg| {
-                parse_nonzero(flag, "a positive connection count", arg)
-            }),
+            Some(flag @ "--max-memory") => read_max_memory(flag, &mut args, &mut flags.max_memory_bytes),
+            Some(flag @ "--max-connections") => read_max_connections(flag, &mut args, &mut flags.max_connections),
             Some(flag @ "--max-connections-per-ip") => {
                 read_value(flag, &mut args, &mut flags.max_connections_per_ip, |arg| {
                     parse_nonzero(flag, "a positive per-IP connection count", arg)
@@ -279,6 +323,53 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, String> {
     }))
 }
 
+fn parse_backend_options(args: Vec<OsString>) -> Result<Action<BackendOptions>, String> {
+    let mut args = args.into_iter().peekable();
+    let mut listen = None;
+    let mut max_memory_bytes = None;
+    let mut max_connections = None;
+    let mut action = None;
+    let mut first_error = None;
+    while let Some(arg) = args.next() {
+        let result = match arg.to_str() {
+            Some("-h" | "--help") => {
+                action.get_or_insert(Action::PrintHelp);
+                Ok(())
+            }
+            Some("-V" | "--version") => {
+                action.get_or_insert(Action::PrintVersion);
+                Ok(())
+            }
+            Some(flag @ "--listen") => read_value(flag, &mut args, &mut listen, |arg| {
+                arg.into_string()
+                    .map_err(|arg| format!("{flag} expects UTF-8 text, got '{}'", arg.display()))
+            }),
+            Some(flag @ "--max-memory") => read_max_memory(flag, &mut args, &mut max_memory_bytes),
+            Some(flag @ "--max-connections") => read_max_connections(flag, &mut args, &mut max_connections),
+            _ if is_flag(&arg) => Err(format!("unknown option '{}'", arg.display())),
+            _ => Err(format!(
+                "unexpected argument '{}' (the routes are served from the Router, and the command line takes flags)",
+                arg.display()
+            )),
+        };
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
+        }
+    }
+    if let Some(action) = action {
+        return Ok(action);
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    let listen =
+        listen.ok_or("missing --listen <addr>, the loopback address or unix:/path that nakd --upstream connects to")?;
+    let mut options = BackendOptions::new(listen);
+    options.max_memory_bytes = max_memory_bytes.unwrap_or(options.max_memory_bytes);
+    options.max_connections = max_connections.unwrap_or(options.max_connections);
+    Ok(Action::Serve(options))
+}
+
 fn read_value<T>(
     flag: &str,
     args: &mut Peekable<vec::IntoIter<OsString>>,
@@ -292,6 +383,28 @@ fn read_value<T>(
         Some(_) => Err(format!("cannot pass {flag} more than once")),
         None => Ok(()),
     }
+}
+
+fn read_max_memory(
+    flag: &str,
+    args: &mut Peekable<vec::IntoIter<OsString>>,
+    max_memory_bytes: &mut Option<usize>,
+) -> Result<(), String> {
+    read_value(flag, args, max_memory_bytes, |arg| {
+        let mib: usize = parse_nonzero(flag, "a positive MiB limit", arg)?;
+        mib.checked_mul(1 << 20)
+            .ok_or_else(|| format!("{flag} exceeds maximum addressable memory"))
+    })
+}
+
+fn read_max_connections(
+    flag: &str,
+    args: &mut Peekable<vec::IntoIter<OsString>>,
+    max_connections: &mut Option<usize>,
+) -> Result<(), String> {
+    read_value(flag, args, max_connections, |arg| {
+        parse_nonzero(flag, "a positive connection count", arg)
+    })
 }
 
 fn read_path(arg: OsString) -> Result<PathBuf, String> {
@@ -432,6 +545,41 @@ fn format_help(binary: &str, has_colors: bool) -> String {
     help
 }
 
+fn format_backend_help(binary: &str, has_colors: bool) -> String {
+    let flag = |name: &str| paint(name, FLAG_STYLE, has_colors);
+    let mut help = format!(
+        "{}\n{BACKEND_DESCRIPTION}\n\n{}\n",
+        format_version(binary),
+        format_backend_usage(binary, has_colors)
+    );
+    let _ = writeln!(help, "{}", paint("OPTIONS", HEADING_STYLE, has_colors));
+    let _ = writeln!(
+        help,
+        "      {} <addr>         Address that nakd --upstream connects to (127.0.0.1:<port>, [::1]:<port> or unix:/path)",
+        flag("--listen")
+    );
+    let _ = writeln!(help, "  {}, {}                  Print help", flag("-h"), flag("--help"));
+    let _ = writeln!(
+        help,
+        "  {}, {}               Print version",
+        flag("-V"),
+        flag("--version")
+    );
+    let _ = writeln!(help);
+    let _ = writeln!(help, "{}", paint("LIMITS", HEADING_STYLE, has_colors));
+    let _ = writeln!(
+        help,
+        "      {} <MiB>      Maximum server buffer memory in MiB (default: {DEFAULT_MAX_MEMORY_MIB})",
+        flag("--max-memory")
+    );
+    let _ = writeln!(
+        help,
+        "      {} <N>   Maximum sockets of the gateway open at once (default: {DEFAULT_MAX_CONNECTIONS})",
+        flag("--max-connections")
+    );
+    help
+}
+
 fn format_usage(binary: &str, has_colors: bool) -> String {
     format!(
         "{}\n  {binary} [options] <dir | file.nak>\n",
@@ -439,11 +587,17 @@ fn format_usage(binary: &str, has_colors: bool) -> String {
     )
 }
 
-fn format_usage_error(binary: &str, message: &str, has_colors: bool) -> String {
+fn format_backend_usage(binary: &str, has_colors: bool) -> String {
+    format!(
+        "{}\n  {binary} --listen <addr> [options]\n",
+        paint("USAGE", HEADING_STYLE, has_colors)
+    )
+}
+
+fn format_usage_error(binary: &str, usage: &str, message: &str, has_colors: bool) -> String {
     format!(
         "{label} {message}\n\n{usage}\nRun '{binary} --help' for all options.\n",
         label = paint(ERROR_LABEL, ERROR_STYLE, has_colors),
-        usage = format_usage(binary, has_colors),
     )
 }
 

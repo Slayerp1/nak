@@ -3,13 +3,13 @@ use std::sync::mpsc::{self, Receiver};
 use mio::{Poll, Token, Waker};
 
 use super::*;
-use crate::core::TcpId;
+use crate::core::LinkId;
 use crate::limits::SharedLimits;
 use crate::startup::ServerLimits;
 use crate::test_support::{NOW, build_test_sizing};
 
-const TARGET: ExchangeTarget = ExchangeTarget::Tcp {
-    id: TcpId(0),
+const TARGET: ExchangeTarget = ExchangeTarget::Link {
+    id: LinkId(0),
     stream_id: 1,
 };
 

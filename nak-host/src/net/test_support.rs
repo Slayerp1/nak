@@ -139,12 +139,16 @@ impl LocalServer {
     }
 
     pub(crate) fn start_with_router(target: &Path, key: &[u8; 32], limits: ServerLimits, router: nakd::Router) -> Self {
-        let keys = Self::create_key_dir();
-        let key_path = keys.path.join("publisher.key");
-        fs::write(&key_path, key).expect("write the publisher key");
-        let now_secs = SystemClock.unix_secs().unwrap();
-        let files = KeyFiles::Publisher(key_path);
-        Self::launch(target, key, keys, files, now_secs, limits, router)
+        Self::start_with_publisher(target, key, limits, router, Vec::new())
+    }
+
+    pub(crate) fn start_with_upstream(
+        target: &Path,
+        key: &[u8; 32],
+        limits: ServerLimits,
+        upstream: SocketAddr,
+    ) -> Self {
+        Self::start_with_publisher(target, key, limits, nakd::Router::new(), vec![upstream.to_string()])
     }
 
     /// A server of `nakd --key` with a rotated key file, whose links name the genesis key.
@@ -156,7 +160,7 @@ impl LocalServer {
         let files = KeyFiles::Publisher(key_path);
         let limits = ServerLimits::default();
         let router = nakd::Router::new();
-        let mut server = Self::launch(target, &key.seed, keys, files, now_secs, limits, router);
+        let mut server = Self::launch(target, &key.seed, keys, files, now_secs, limits, router, Vec::new());
         server.publisher = key.identity.genesis;
         server
     }
@@ -182,7 +186,16 @@ impl LocalServer {
             server_key,
         };
         let limits = ServerLimits::default();
-        Self::launch(target, key, keys, files, started, limits, nakd::Router::new())
+        Self::launch(
+            target,
+            key,
+            keys,
+            files,
+            started,
+            limits,
+            nakd::Router::new(),
+            Vec::new(),
+        )
     }
 
     pub(crate) fn port(&self) -> u16 {
@@ -210,6 +223,21 @@ impl LocalServer {
         TempDir::create(&format!("net-key-{serial}"))
     }
 
+    fn start_with_publisher(
+        target: &Path,
+        key: &[u8; 32],
+        limits: ServerLimits,
+        router: nakd::Router,
+        upstreams: Vec<String>,
+    ) -> Self {
+        let keys = Self::create_key_dir();
+        let key_path = keys.path.join("publisher.key");
+        fs::write(&key_path, key).expect("write the publisher key");
+        let now_secs = SystemClock.unix_secs().unwrap();
+        let files = KeyFiles::Publisher(key_path);
+        Self::launch(target, key, keys, files, now_secs, limits, router, upstreams)
+    }
+
     fn launch(
         target: &Path,
         key: &[u8; 32],
@@ -218,6 +246,7 @@ impl LocalServer {
         now_secs: u64,
         limits: ServerLimits,
         router: nakd::Router,
+        upstreams: Vec<String>,
     ) -> Self {
         let options = ServeOptions {
             target: target.to_owned(),
@@ -225,7 +254,7 @@ impl LocalServer {
             port: Some(0),
             keys: files,
             limits,
-            upstreams: Vec::new(),
+            upstreams,
             statics: Vec::new(),
         };
         let site = Site::prepare(&options, now_secs).expect("nakd accepts the test folder");

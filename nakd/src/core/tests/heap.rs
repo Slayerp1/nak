@@ -326,7 +326,7 @@ impl Link {
                 None
             }
             (Self::Tcp(client, _), Key::Tcp(_), Leave::Close) => {
-                harness.core.handle_tcp_eof(client.id, harness.now);
+                harness.core.handle_link_eof(client.id, harness.now);
                 None
             }
             _ => unreachable!("a key of the other transport"),
@@ -534,7 +534,7 @@ fn run_read_gate(transport: Transport, size: usize, stop: Stop) -> Option<isize>
     let Some(Job::Disk(open)) = harness.core.poll_job() else {
         panic!("the query opens its file");
     };
-    let completion = open.execute(&harness.configs.static_dir);
+    let completion = open.execute(&harness.static_dir);
     let filler = fill_memory_of_another_ip(&harness, 0);
     harness.core.handle_completion(completion, harness.now);
     link.pump(&mut harness, stream);
@@ -547,8 +547,7 @@ fn run_read_gate(transport: Transport, size: usize, stop: Stop) -> Option<isize>
             .any(|peer| peer.exchanges.get(&id).is_some_and(is_paused)),
         Key::Tcp(id) => harness
             .core
-            .tcp
-            .values()
+            .mux_peers()
             .any(|peer| peer.exchanges.get(&id).is_some_and(is_paused)),
     };
     assert!(is_held);

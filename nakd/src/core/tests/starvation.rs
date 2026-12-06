@@ -236,6 +236,31 @@ fn a_stalled_holder_of_64_kib_is_kept_through_the_look_of_level_6_and_reset_at_t
 }
 
 #[test]
+fn a_look_that_resets_no_stream_of_a_tls_mux_leaves_it_off_the_ready_queue_with_its_timer_as_it_was() {
+    let mut scene = StarvedScene::new(Transport::Tcp);
+    let holder = Holder::stall(&mut scene.harness, Transport::Tcp, ipv4_client(20, 50_000), b"/k64");
+    scene.park_waiter();
+    let Link::Tcp(tcp, _) = &holder.client.link else {
+        unreachable!("a holder on TCP holds a TLS mux");
+    };
+    let id = tcp.id;
+    let core = &mut scene.harness.core;
+    while core.poll_ready_link().is_some() {}
+    let link = core.links.get_mut(&id).unwrap();
+    let at = link.armed_deadline.take().unwrap();
+    core.timers.remove(&(at, PeerTarget::Link(id)));
+    let last_look = core.jobs.last_look_window;
+    tick(&mut scene.harness, 1);
+    assert!(holder.find_exchange(&scene.harness).is_some());
+    let core = &scene.harness.core;
+    assert!(core.jobs.last_look_window > last_look);
+    assert!(!core.links[&id].queued_flush);
+    assert!(!core.ready_links.contains(&id));
+    assert_eq!(core.links[&id].armed_deadline, None);
+    assert!(!core.timers.iter().any(|(_, target)| *target == PeerTarget::Link(id)));
+}
+
+#[test]
 fn a_holder_marked_at_1_g_that_fails_level_3_is_kept_at_4_g_after_the_waiter_passed_at_3_g_where_the_level_decays_with_pass_below_at_usize_max_with_the_waiter_on_either_core_on_both_transports()
  {
     for transport in [Transport::Quic, Transport::Tcp] {
@@ -1248,7 +1273,7 @@ fn a_core_that_ticked_a_window_without_a_peer_arms_its_tick_for_a_reply_that_sta
     let _peer = cores.on_second(|harness| Client::connect_at(harness, Transport::Tcp, ipv4_client(50, 50_000)));
     cores.tick_both(1);
     cores.harness.now = started + WINDOW_LEN * 3 / 2;
-    cores.on_second(|harness| harness.core.tcp.clear());
+    cores.on_second(|harness| harness.core.links.clear());
     cores.tick_both(2);
 
     let arrival = started + WINDOW_LEN * 21 / 10;
@@ -1653,7 +1678,7 @@ impl TwoCores {
 impl Drop for TwoCores {
     fn drop(&mut self) {
         self.other.quic.clear();
-        self.other.tcp.clear();
+        self.other.links.clear();
     }
 }
 
@@ -1867,7 +1892,7 @@ fn run_next_disk_job(harness: &mut Harness) {
     let Some(Job::Disk(request)) = harness.core.poll_job() else {
         panic!("a disk job waits");
     };
-    let completion = request.execute(&harness.configs.static_dir);
+    let completion = request.execute(&harness.static_dir);
     harness.core.handle_completion(completion, harness.now);
 }
 

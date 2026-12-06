@@ -452,7 +452,7 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
             router_workers > 0,
             "{row}"
         );
-        assert_eq!(unbounded.max_tcp_connections, limits.max_connections, "{row}");
+        assert_eq!(unbounded.max_links, limits.max_connections, "{row}");
         let wanted_sockets = if upstreams > 0 {
             limits
                 .max_upstream_sockets
@@ -505,7 +505,7 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         assert!(unbounded.max_open_files >= floors.max_open_files, "{row}");
         assert!(sizing.ticket_capacity >= floors.ticket_capacity, "{row}");
         assert!(sizing.expected_token_uses >= floors.expected_token_uses, "{row}");
-        assert!(sizing.max_tcp_connections >= MIN_TCP_CONNECTIONS, "{row}");
+        assert!(sizing.max_links >= MIN_LINKS, "{row}");
         assert!(sizing.max_open_files >= MIN_OPEN_FILES, "{row}");
         assert!(
             (MIN_DISK_WORKERS..=MAX_DISK_WORKERS).contains(&sizing.disk_workers),
@@ -514,7 +514,7 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         let Some(limit) = open_file_limit else {
             continue;
         };
-        let opened = sizing.max_tcp_connections
+        let opened = sizing.max_links
             + sizing.max_open_files
             + sizing.max_upstream_sockets
             + idle
@@ -525,10 +525,7 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
             sizing
         } else {
             let is_socket_cut = sizing.max_upstream_sockets < wanted_sockets;
-            assert!(
-                sizing.max_tcp_connections < limits.max_connections || is_socket_cut,
-                "{row}"
-            );
+            assert!(sizing.max_links < limits.max_connections || is_socket_cut, "{row}");
             let notices = sizing.format_notices();
             assert_eq!(notices.len(), 2, "{row}");
             assert!(notices[1].contains(&sizing.wanted_fds.to_string()), "{row}");
@@ -541,13 +538,9 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
             calculate(Some(sizing.wanted_fds as u64)).unwrap()
         };
         assert_eq!(
+            (in_full.max_links, in_full.max_open_files, in_full.max_upstream_sockets),
             (
-                in_full.max_tcp_connections,
-                in_full.max_open_files,
-                in_full.max_upstream_sockets
-            ),
-            (
-                unbounded.max_tcp_connections,
+                unbounded.max_links,
                 unbounded.max_open_files,
                 unbounded.max_upstream_sockets
             ),
@@ -705,6 +698,40 @@ fn the_upstream_socket_count_sets_the_stream_share_and_the_share_of_an_ip() {
             SocketAcquire::Acquired(_)
         ),
         "a unary op takes the eighth kept for it"
+    );
+}
+
+#[test]
+fn an_address_holds_an_eighth_of_the_memory_of_a_backend_at_100_and_at_16_sockets() {
+    let shares = [100, 16].map(|count| {
+        let options = BackendOptions {
+            max_connections: count,
+            ..BackendOptions::new("127.0.0.1:0")
+        };
+        let limits = options.build_limits().unwrap();
+        let sizing = ServerSizing::calculate_backend(&limits, 1, None, 16).unwrap();
+        SharedLimits::new(limits, &sizing, NOW + 3600, NOW).rules().ip_cap
+    });
+    assert_eq!(shares, [(DEFAULT_MAX_MEMORY_MIB << 20) / 8; 2]);
+}
+
+#[test]
+fn a_backend_names_the_sockets_of_the_gateway_in_its_notice_its_warning_and_its_start_failure() {
+    let limits = BackendOptions::new("127.0.0.1:0").build_limits().unwrap();
+    let sizing = ServerSizing::calculate_backend(&limits, 1, Some(256), 1).unwrap();
+    let notices = sizing.format_notices();
+    let sockets = format!("up to {} sockets of the gateway", sizing.max_links);
+    assert!(notices[0].contains(&sockets), "{notices:?}");
+    let cut = format!(
+        "{} of the {} sockets of the gateway",
+        sizing.max_links, limits.max_connections
+    );
+    assert!(notices[1].contains(&cut), "{notices:?}");
+    assert!(notices.iter().all(|notice| !notice.contains("TCP")), "{notices:?}");
+    let error = ServerSizing::calculate_backend(&limits, 1, Some(80), 1).unwrap_err();
+    assert!(
+        error.contains(&format!("fewer than {MIN_LINKS} sockets of the gateway")),
+        "{error}"
     );
 }
 

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -9,7 +10,7 @@ use bytes::Bytes;
 
 use nak_abi::queue::CQE_MORE;
 use nak_abi::wire::{CONTENT_BYTES, WIRE_OP_ACTION, WIRE_OP_QUERY, WIRE_OP_STREAM};
-use nakd::{Reply, Router, SendError, ServerLimits};
+use nakd::{BackendOptions, Reply, Router, SendError, Server, ServerLimits};
 
 use super::*;
 
@@ -30,7 +31,8 @@ const SEED: u64 = 0x5EED;
 
 // Catches a request that ends twice or does not end, an `ACTION` that runs twice, a stream that stalls while the guest
 // reads it in pieces, and a network thread that does not stop while it keeps orphan actions, over real sockets of both
-// transports with cancels, dropped instances and connections closed under the requests
+// transports with cancels, dropped instances and connections closed under the requests, to an embedded `Router` and to
+// a `Router` behind a `nakd --upstream`
 #[test]
 #[ignore]
 fn a_soak_over_loopback_ends_every_request_once_and_runs_every_action_at_most_once() {
@@ -39,28 +41,37 @@ fn a_soak_over_loopback_ends_every_request_once_and_runs_every_action_at_most_on
     let runs = Arc::new(Mutex::new(HashMap::<Bytes, u32>::new()));
     let started_orphans = Arc::new(AtomicUsize::new(0));
     let router = build_router(&runs, &started_orphans);
-    let server = LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
-    let remote = server.parse_link("/");
+    let embedded = LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
+    let backend = Server::start_backend(
+        &BackendOptions::new("127.0.0.1:0"),
+        build_router(&runs, &started_orphans),
+    )
+    .expect("a Router served as a backend");
+    let backend_address = SocketAddr::from((Ipv4Addr::LOCALHOST, backend.port()));
+    let gateway = LocalServer::start_with_upstream(&folder.path, &TEST_KEY, ServerLimits::default(), backend_address);
     let mut seed = SEED;
     let mut next_ticket = 1;
-    for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
-        let (net, loads) = connect_client(transports);
-        let mut soak = Soak {
-            net,
-            loads,
-            remote: remote.clone(),
-            seed,
-            tickets: HashMap::new(),
-            next_ticket,
-            instance: 1,
-        };
-        soak.run();
-        soak.drain();
-        seed = soak.seed;
-        started_orphans.store(0, Ordering::SeqCst);
-        let tickets = soak.next_ticket..soak.next_ticket + ORPHANS;
-        next_ticket = tickets.end;
-        stop_with_orphans(soak.net, &remote, tickets, &started_orphans);
+    for server in [&embedded, &gateway] {
+        let remote = server.parse_link("/");
+        for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
+            let (net, loads) = connect_client(transports);
+            let mut soak = Soak {
+                net,
+                loads,
+                remote: remote.clone(),
+                seed,
+                tickets: HashMap::new(),
+                next_ticket,
+                instance: 1,
+            };
+            soak.run();
+            soak.drain();
+            seed = soak.seed;
+            started_orphans.store(0, Ordering::SeqCst);
+            let tickets = soak.next_ticket..soak.next_ticket + ORPHANS;
+            next_ticket = tickets.end;
+            stop_with_orphans(soak.net, &remote, tickets, &started_orphans);
+        }
     }
     let runs = runs.lock().unwrap();
     let twice = runs.iter().find(|(_, count)| **count > 1);

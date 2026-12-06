@@ -4,7 +4,7 @@ use std::sync::Once;
 use loom::model::Builder;
 use loom::sync::Notify;
 
-use crate::core::{ExchangeTarget, TcpId};
+use crate::core::{ExchangeTarget, LinkId};
 
 use super::*;
 
@@ -134,8 +134,8 @@ fn check_model(model: impl Fn() + Sync + Send + 'static) -> usize {
 }
 
 fn build_ready_completion(stream_id: u32) -> Completion {
-    Completion::StreamReady(ExchangeTarget::Tcp {
-        id: TcpId(0),
+    Completion::StreamReady(ExchangeTarget::Link {
+        id: LinkId(0),
         stream_id,
     })
 }

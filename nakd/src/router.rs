@@ -18,7 +18,7 @@ use bytes::Bytes;
 
 use nak_abi::route::{decode_percent, split_query_params};
 use nak_abi::wire::{
-    CONTENT_BYTES, CONTENT_UTF8, MAX_SQE_RECV_LEN, OUTCOME_APP_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT,
+    CONTENT_BYTES, CONTENT_UTF8, MAX_SQE_RECV_LEN, MetaPairs, OUTCOME_APP_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT,
     TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
 };
 
@@ -30,7 +30,6 @@ use crate::stream::{StreamWriter, open_stream};
 
 const MIN_ROUTER_WORKERS: usize = 2;
 const MAX_ROUTER_WORKERS: usize = 16;
-const META_PAIR_PREFIX_SIZE: usize = 4;
 const JOB_QUEUED: u8 = 0;
 const JOB_RUNNING: u8 = 1;
 const JOB_CANCELLED: u8 = 2;
@@ -132,12 +131,7 @@ impl Router {
     }
 
     pub(crate) fn check(&self, catalog: &Catalog, single_file: Option<&Path>) -> Result<(), String> {
-        if let Some(error) = self.errors.first() {
-            return Err(error.clone());
-        }
-        if self.router_workers == Some(0) {
-            return Err(".router_workers(n) needs at least 1 router thread".to_owned());
-        }
+        self.check_top_router()?;
         if !self.routes.is_empty() && catalog.find_app(b"").is_none() {
             return Err("the routes of the root app need index.nak in the served folder".to_owned());
         }
@@ -168,6 +162,21 @@ impl Router {
                 }
                 return Err(error);
             }
+        }
+        Ok(())
+    }
+
+    /// Checks a `Router` served as a backend. A request of the gateway carries the route of one app without its slug,
+    /// and a route that does not match has no folder to read, so the routes sit on the top `Router`.
+    pub(crate) fn check_backend(&self) -> Result<(), String> {
+        self.check_top_router()?;
+        if let Some((slug, _)) = self.apps.first() {
+            return Err(format!(
+                "a Router served as a backend holds the routes of one app on the top Router, and .app(\"{slug}\", ..) mounts another app"
+            ));
+        }
+        if self.routes.is_empty() {
+            return Err("a Router served as a backend needs at least one route".to_owned());
         }
         Ok(())
     }
@@ -208,6 +217,17 @@ impl Router {
         }
         self
     }
+
+    /// Checks the routes added to the top `Router` and its count of router threads.
+    fn check_top_router(&self) -> Result<(), String> {
+        if let Some(error) = self.errors.first() {
+            return Err(error.clone());
+        }
+        if self.router_workers == Some(0) {
+            return Err(".router_workers(n) needs at least 1 router thread".to_owned());
+        }
+        Ok(())
+    }
 }
 
 /// Decoded request passed to a `Router` handler.
@@ -215,7 +235,6 @@ pub struct Request {
     head: RequestHead,
     params: Vec<ParamSpan>,
     body: Bytes,
-    peer_ip: IpAddr,
 }
 
 impl Request {
@@ -270,23 +289,14 @@ impl Request {
 
     /// Returns the value of the first metadata pair matching `key`.
     pub fn meta_get(&self, key: &str) -> Option<&[u8]> {
-        let mut rest = &*self.head.meta;
-        while let Some((lens, tail)) = rest.split_first_chunk::<META_PAIR_PREFIX_SIZE>() {
-            let key_len = usize::from(u16::from_le_bytes([lens[0], lens[1]]));
-            let value_len = usize::from(u16::from_le_bytes([lens[2], lens[3]]));
-            let (pair_key, tail) = tail.split_at_checked(key_len)?;
-            let (value, tail) = tail.split_at_checked(value_len)?;
-            if pair_key == key.as_bytes() {
-                return Some(value);
-            }
-            rest = tail;
-        }
-        None
+        MetaPairs::new(&self.head.meta)
+            .map_while(Result::ok)
+            .find_map(|(pair_key, value)| (pair_key == key.as_bytes()).then_some(value))
     }
 
     /// Remote IP address of the client connection.
     pub fn peer_ip(&self) -> IpAddr {
-        self.peer_ip
+        self.head.peer_ip
     }
 
     /// Whether the client sent the request in 0-RTT early data, which an on-path attacker can replay.
@@ -417,12 +427,7 @@ pub(crate) struct RouterStart {
 
 impl RouterStart {
     /// Hands the start to the router threads once it passed its gate, which takes its bytes out of the waiting bytes.
-    pub(crate) fn into_job(
-        mut self,
-        target: ExchangeTarget,
-        slot: RouterJobSlot,
-        peer_ip: IpAddr,
-    ) -> (RouterJob, LeaseHandle) {
+    pub(crate) fn into_job(mut self, target: ExchangeTarget, slot: RouterJobSlot) -> (RouterJob, LeaseHandle) {
         self.guard.pass_gate();
         let lease = Arc::new(JobLease(AtomicU8::new(JOB_QUEUED)));
         let job = RouterJob {
@@ -433,7 +438,6 @@ impl RouterStart {
                 head: self.head,
                 params: self.route.params,
                 body: self.body,
-                peer_ip,
             },
             guard: self.guard,
             route_bound: self.route.route_bound,

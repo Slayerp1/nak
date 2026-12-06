@@ -8,6 +8,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
+use std::vec;
 
 use bytes::Bytes;
 use quinn_proto::VarInt;
@@ -16,22 +17,24 @@ use nak_abi::route::{RouteParts, split_route, strip_slug};
 use nak_abi::wire::{
     CONTENT_BYTES, CONTENT_UTF8, ERR_CANCELLED, FLIGHT1_CATALOG_FOLLOWS, FLIGHT1_HAS_ROUTE_PAYLOAD,
     FLIGHT1_NAK_FOLLOWS, FLIGHT1_NAK_UP_TO_DATE, FLIGHT1_NOT_FOUND, Flight1RequestHeader, Flight1ResponseHeader,
-    MAX_REQUEST_HEADERS_BYTES, MAX_SQE_META_PAIRS, MUX_INITIAL_REQ_STREAM_CREDIT, OUTCOME_GATEWAY_ERROR, OUTCOME_OK,
-    REQ_FLAG_0RTT, RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG,
-    TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_TIMEOUT, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM,
-    WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY, is_valid_slug, validate_flight1_request_header,
-    validate_meta_bytes, validate_request_header,
+    MAX_REQUEST_HEADERS_BYTES, MAX_ROUTE_LEN, MAX_SQE_META_PAIRS, MAX_UPSTREAM_META_LEN, MAX_UPSTREAM_META_PAIRS,
+    MUX_INITIAL_REQ_STREAM_CREDIT, OUTCOME_GATEWAY_ERROR, OUTCOME_OK, REQ_FLAG_0RTT, RequestHeader, ResponseHeader,
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_REQUEST_TOO_LARGE,
+    TRANSPORT_ERR_TIMEOUT, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY,
+    is_valid_slug, validate_flight1_request_header, validate_meta_bytes, validate_request_header,
+    validate_upstream_request_header,
 };
 
 use crate::catalog::Route;
 use crate::limits::pace::{PaceMark, PaceVerdict, judge_pace};
 use crate::limits::{
-    BODY_TIMEOUT, BusyReason, HEADER_TIMEOUT, LineTicket, MemoryGuard, PeerGuard, RequestWindowSlot, SharedLimits,
+    BODY_TIMEOUT, BusyReason, HEADER_TIMEOUT, IpCounters, LineTicket, MemoryGuard, PeerGuard, RequestWindowSlot,
+    SharedLimits,
 };
 use crate::router::{LeaseHandle, RouteMatch, RouterStart};
 use crate::static_files::{DiskRequest, STATIC_CHUNK_SIZE, StaticReader};
 use crate::stream::StreamFeed;
-use crate::upstream::{ForwardedHead, encode_request};
+use crate::upstream::{ForwardedHead, encode_request, read_gateway_pairs};
 
 use super::gates::{AskTest, GatePass, PeerGates};
 use super::upstream_table::{UpstreamHandle, UpstreamTable};
@@ -41,6 +44,7 @@ use super::{
 
 pub(super) const FLIGHT1_REQUEST_SIZE: usize = size_of::<Flight1RequestHeader>();
 pub(super) const REQUEST_SIZE: usize = size_of::<RequestHeader>();
+const MAX_GATEWAY_HEAD_LEN: usize = REQUEST_SIZE + MAX_ROUTE_LEN + MAX_UPSTREAM_META_LEN;
 const PARKED_BODIES_PER_PEER: usize = 2;
 const ID_HASH_FACTOR: u64 = 0x517c_c1b7_2722_0a95;
 
@@ -72,6 +76,24 @@ impl Hasher for IdHasher {
 
     fn write_usize(&mut self, value: usize) {
         self.write_u64(value as u64);
+    }
+}
+
+/// Where the bytes of a request come from, which sets the cap of its head, its parser and the address it answers to.
+/// A request of the gateway names its client address in its head.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum Origin {
+    Quic(IpAddr),
+    Tcp(IpAddr),
+    Gateway,
+}
+
+impl Origin {
+    fn max_head_len(self) -> usize {
+        match self {
+            Self::Gateway => MAX_GATEWAY_HEAD_LEN,
+            Self::Quic(_) | Self::Tcp(_) => MAX_REQUEST_HEADERS_BYTES as usize,
+        }
     }
 }
 
@@ -296,14 +318,7 @@ impl Exchange {
 
     /// Serves the pass of a flow that its walk took out of the line of the server, its ticket defused first. A body
     /// takes the guard that the walk reserved and uploads from the bytes it buffered, with the deadline of an upload.
-    pub(super) fn pass_gate(
-        &mut self,
-        pass: GatePass,
-        target: ExchangeTarget,
-        peer_ip: IpAddr,
-        jobs: &mut JobQueues,
-        now: Instant,
-    ) {
+    pub(super) fn pass_gate(&mut self, pass: GatePass, target: ExchangeTarget, jobs: &mut JobQueues, now: Instant) {
         if let Some(ticket) = self.ticket_mut() {
             ticket.defuse();
         }
@@ -319,7 +334,7 @@ impl Exchange {
                     .push_back(Job::Disk(DiskRequest::Open { target, head, guard }));
             }
             (BodyFlow::PausedStart(start, _), GatePass::Job(slot)) => {
-                let (job, lease) = start.into_job(target, slot, peer_ip);
+                let (job, lease) = start.into_job(target, slot);
                 self.body_flow = BodyFlow::InRouter(lease, None);
                 jobs.pending.push_back(Job::Router(job));
             }
@@ -401,13 +416,12 @@ impl Exchange {
     pub(super) fn take(
         &mut self,
         bytes: &[u8],
-        is_tcp: bool,
+        origin: Origin,
         can_park_body: bool,
         backends: &Backends,
-        gates: &PeerGates,
-        guard: &PeerGuard,
+        gates: &mut PeerGates,
+        guard: &mut PeerGuard,
         target: ExchangeTarget,
-        peer_ip: IpAddr,
         jobs: &mut JobQueues,
         now: Instant,
     ) -> Result<Option<Taken>, Violation> {
@@ -424,7 +438,7 @@ impl Exchange {
                 start: Some(start),
             }));
         }
-        let max_head = MAX_REQUEST_HEADERS_BYTES as usize;
+        let max_head = origin.max_head_len();
         let slice_len = bytes.len().min(max_head - self.request.len());
         let needed = self.request.len() + slice_len;
         if needed > self.request.capacity() {
@@ -432,8 +446,22 @@ impl Exchange {
             self.request.reserve_exact(target - self.request.len());
         }
         self.request.extend_from_slice(&bytes[..slice_len]);
-        let Some(request) = parse_request(&self.request, self.is_early, is_tcp)? else {
-            return Ok(None);
+        let (request, peer_ip) = match origin {
+            Origin::Quic(peer_ip) | Origin::Tcp(peer_ip) => {
+                let Some(request) = parse_request(&self.request, self.is_early, origin)? else {
+                    return Ok(None);
+                };
+                (request, peer_ip)
+            }
+            Origin::Gateway => {
+                let Some(GatewayRequest { request, client_ip }) = parse_gateway_request(&self.request)? else {
+                    return Ok(None);
+                };
+                // @INVARIANT A request of the gateway binds its client address before its first charge or gate, so
+                // every share it takes reads that address
+                gates.bind_client(guard, client_ip, now);
+                (request, client_ip)
+            }
         };
         let head_len = request.head_len;
         let expected = head_len + request.body_len;
@@ -616,13 +644,7 @@ impl Exchange {
         held + self.read_queued_len()
     }
 
-    pub(super) fn judge_backlog(
-        &mut self,
-        backlog: &Backlog<impl Copy>,
-        level: u32,
-        now: Instant,
-        is_fresh: bool,
-    ) -> bool {
+    fn judge_backlog(&mut self, backlog: &Backlog<impl Copy>, level: u32, now: Instant, is_fresh: bool) -> bool {
         let Backlog {
             pending,
             held,
@@ -883,6 +905,14 @@ impl Response {
         }
     }
 
+    /// Splits the next slice of at most `RESPONSE_CHUNK_SIZE` off the body. The slice counts on `tracked_send` while the
+    /// exchange counts the body, and on `unacked` for a transport that holds it until an acknowledgement.
+    pub(super) fn split_chunk(&mut self, tracked_send: &Arc<AtomicUsize>, unacked: Option<&Arc<AtomicUsize>>) -> Bytes {
+        self.track_whole_body(tracked_send);
+        let chunk = self.body.split_to(self.body.len().min(RESPONSE_CHUNK_SIZE));
+        track_bytes(chunk, self.needs_count.then_some(tracked_send), unacked)
+    }
+
     pub(super) fn body_head(head: Bytes, chunk: Bytes, is_fin: bool) -> Self {
         Self {
             head,
@@ -988,13 +1018,6 @@ pub(super) fn answer_gate_timeouts<K: Copy>(
     answered
 }
 
-/// Clears the marks of a peer whose scopes run no clock, so a clock that starts later judges from its first look.
-pub(super) fn clear_pace_marks<K>(exchanges: &mut ExchangeMap<K>) {
-    for exchange in exchanges.values_mut() {
-        exchange.pace_mark = None;
-    }
-}
-
 pub(super) struct GateTimeout<K> {
     pub(super) key: K,
     pub(super) stops_body: bool,
@@ -1027,37 +1050,97 @@ pub(super) fn calculate_counted_bytes<K>(exchanges: &ExchangeMap<K>) -> CountedB
     counted
 }
 
-/// The bytes an exchange has left for its client and the bytes it keeps counted at a look, read once, with the part
-/// its transport holds.
-pub(super) struct Backlog<K> {
-    pub(super) key: K,
-    pub(super) pending: usize,
-    pub(super) held: usize,
-    pub(super) in_transport: usize,
+/// One look of the pace judge at the exchanges of a peer. It yields the exchanges to reset one at a time, so the level
+/// of the next one is read after the reset of the one before it.
+#[rustfmt::skip]
+pub(super) struct PaceJudge<K> {
+    backlogs       : vec::IntoIter<Backlog<K>>,
+    is_under_floor : bool,
+    ip             : Option<Arc<IpCounters>>,
+    now            : Instant,
+    is_fresh       : bool,
 }
 
-pub(super) fn collect_backlogs<K: Copy>(
-    exchanges: &ExchangeMap<K>,
-    read_in_transport: impl Fn(K, &Exchange) -> usize,
-) -> Vec<Backlog<K>> {
-    exchanges
-        .iter()
-        .map(|(&key, exchange)| {
-            let in_transport = read_in_transport(key, exchange);
-            Backlog {
-                key,
-                pending: exchange.calculate_pending(in_transport),
-                held: exchange.calculate_held(in_transport),
-                in_transport,
+impl<K: Copy + Eq + Hash> PaceJudge<K> {
+    /// Reads the backlog of each exchange, with the bytes of it that `read_in_transport` finds in the transport of the
+    /// peer. Returns `None` while no scope of the peer runs a clock, and clears the marks then, so a clock that starts
+    /// later judges from its first look.
+    pub(super) fn start(
+        exchanges: &mut ExchangeMap<K>,
+        shared: &SharedLimits,
+        ip: Option<Arc<IpCounters>>,
+        now: Instant,
+        is_fresh: bool,
+        read_in_transport: impl Fn(K, &Exchange) -> usize,
+    ) -> Option<Self> {
+        if !shared.has_scope_clock(ip.as_deref(), true) {
+            for exchange in exchanges.values_mut() {
+                exchange.pace_mark = None;
             }
+            return None;
+        }
+        let backlogs: Vec<Backlog<K>> = exchanges
+            .iter()
+            .map(|(&key, exchange)| {
+                let in_transport = read_in_transport(key, exchange);
+                Backlog {
+                    key,
+                    pending: exchange.calculate_pending(in_transport),
+                    held: exchange.calculate_held(in_transport),
+                    in_transport,
+                }
+            })
+            .collect();
+        let held: usize = backlogs.iter().map(|backlog| backlog.held).sum();
+        Some(Self {
+            backlogs: backlogs.into_iter(),
+            is_under_floor: held < RESPONSE_CHUNK_SIZE,
+            ip,
+            now,
+            is_fresh,
         })
-        .collect()
+    }
+
+    /// The next exchange that falls behind the pace of its scope, its reset counted, or `None` once every backlog of
+    /// the look is judged.
+    pub(super) fn find_next_reset(&mut self, exchanges: &mut ExchangeMap<K>, shared: &SharedLimits) -> Option<K> {
+        let ip = self.ip.as_deref();
+        for backlog in self.backlogs.by_ref() {
+            let Some(exchange) = exchanges.get_mut(&backlog.key) else {
+                continue;
+            };
+            let is_upload = exchange.is_uploading();
+            if !shared.has_scope_clock(ip, is_upload) {
+                exchange.pace_mark = None;
+                continue;
+            }
+            let level = if self.is_under_floor {
+                0
+            } else {
+                shared.calculate_pace_level(ip, is_upload)
+            };
+            if exchange.judge_backlog(&backlog, level, self.now, self.is_fresh) {
+                shared.record_pace_reset(is_upload, self.now);
+                return Some(backlog.key);
+            }
+        }
+        None
+    }
 }
 
 pub(super) fn forget_if_done<K: Eq + Hash>(exchanges: &mut ExchangeMap<K>, id: K) {
     if exchanges.get(&id).is_some_and(Exchange::is_done) {
         exchanges.remove(&id);
     }
+}
+
+/// The bytes an exchange has left for its client and the bytes it keeps counted at a look, read once, with the part
+/// its transport holds.
+struct Backlog<K> {
+    key: K,
+    pending: usize,
+    held: usize,
+    in_transport: usize,
 }
 
 enum Destination {
@@ -1098,6 +1181,12 @@ struct Request<'a> {
     head_len: usize,
     body_len: usize,
     op: Op<'a>,
+}
+
+/// A request of the gateway with the client address that its pairs name.
+struct GatewayRequest<'a> {
+    request: Request<'a>,
+    client_ip: IpAddr,
 }
 
 enum Op<'a> {
@@ -1145,7 +1234,7 @@ fn calculate_head_len(bytes: &[u8]) -> usize {
 }
 
 /// Parses a stream's opening request once its header, slug, route, and metadata have arrived.
-fn parse_request(bytes: &[u8], is_early: bool, is_tcp: bool) -> Result<Option<Request<'_>>, Violation> {
+fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<Request<'_>>, Violation> {
     let Some(&op) = bytes.get(1) else {
         return Ok(None);
     };
@@ -1154,7 +1243,7 @@ fn parse_request(bytes: &[u8], is_early: bool, is_tcp: bool) -> Result<Option<Re
             return Ok(None);
         };
         let header = Flight1RequestHeader::from_le_bytes(head);
-        check_early_flag(header.flags, is_early, is_tcp)?;
+        check_early_flag(header.flags, is_early, origin)?;
         validate_flight1_request_header(&header).map_err(|_| Violation)?;
         let head_len = FLIGHT1_REQUEST_SIZE + usize::from(header.path_len);
         let Some(path) = bytes.get(FLIGHT1_REQUEST_SIZE..head_len) else {
@@ -1174,7 +1263,7 @@ fn parse_request(bytes: &[u8], is_early: bool, is_tcp: bool) -> Result<Option<Re
         return Ok(None);
     };
     let header = RequestHeader::from_le_bytes(head);
-    check_early_flag(header.flags, is_early, is_tcp)?;
+    check_early_flag(header.flags, is_early, origin)?;
     validate_request_header(&header).map_err(|_| Violation)?;
     let slug_end = REQUEST_SIZE + usize::from(header.slug_len);
     let path_end = slug_end + usize::from(header.path_len);
@@ -1222,12 +1311,55 @@ fn parse_request(bytes: &[u8], is_early: bool, is_tcp: bool) -> Result<Option<Re
     }))
 }
 
+fn parse_gateway_request(bytes: &[u8]) -> Result<Option<GatewayRequest<'_>>, Violation> {
+    let Some(head) = bytes.first_chunk::<REQUEST_SIZE>() else {
+        return Ok(None);
+    };
+    let header = RequestHeader::from_le_bytes(head);
+    validate_upstream_request_header(&header).map_err(|_| Violation)?;
+    let path_end = REQUEST_SIZE + usize::from(header.path_len);
+    let head_len = path_end + usize::from(header.meta_len);
+    if bytes.len() < head_len {
+        return Ok(None);
+    }
+    let path = read_path(&bytes[REQUEST_SIZE..path_end])?;
+    let meta = &bytes[path_end..head_len];
+    validate_meta_bytes(meta, MAX_UPSTREAM_META_PAIRS, false).map_err(|_| Violation)?;
+    let pairs = read_gateway_pairs(meta).ok_or(Violation)?;
+    let op = match header.wire_op {
+        WIRE_OP_QUERY => CallOp::Query,
+        WIRE_OP_ACTION => CallOp::Action,
+        _ => CallOp::Stream,
+    };
+    // @SECURITY The gateway marks an early `QUERY` only, since a replayed `ACTION` or `STREAM` would repeat its effect
+    if pairs.is_early && op != CallOp::Query {
+        return Err(Violation);
+    }
+    Ok(Some(GatewayRequest {
+        request: Request {
+            head_len,
+            body_len: header.body_len as usize,
+            op: Op::Call(Call {
+                op,
+                wire_op: header.wire_op,
+                slug: "",
+                path,
+                meta: &meta[..pairs.client_len],
+                content_type: header.content_type,
+                body_len: header.body_len,
+                is_0rtt: pairs.is_early,
+            }),
+        },
+        client_ip: pairs.client_ip,
+    }))
+}
+
 // @SECURITY On QUIC a stream opened while handshaking arrived in 0-RTT, so a header there without `REQ_FLAG_0RTT` is
 // a `Violation` and the validators check the flag the client sent. A flagged stream after the handshake stays legal,
 // since `quinn-proto 0.11.19` still decrypts 0-RTT packets after `Finished`. TCP does not carry early data.
-fn check_early_flag(flags: u16, is_early: bool, is_tcp: bool) -> Result<(), Violation> {
+fn check_early_flag(flags: u16, is_early: bool, origin: Origin) -> Result<(), Violation> {
     let is_flagged = flags & REQ_FLAG_0RTT != 0;
-    if (is_tcp && is_flagged) || (is_early && !is_flagged) {
+    if (matches!(origin, Origin::Tcp(_)) && is_flagged) || (is_early && !is_flagged) {
         return Err(Violation);
     }
     Ok(())
@@ -1282,7 +1414,7 @@ fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
             Some(destination) => Answer::Call(destination),
             // A static open reads the slug and the route, so it does not hold the metadata
             None if call.op == CallOp::Query && catalog.find_app(call.slug.as_bytes()).is_some() => {
-                Answer::Static(build_request_head(call, &[]))
+                Answer::Static(build_request_head(call, &[], peer_ip))
             }
             None => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
         },
@@ -1343,16 +1475,17 @@ fn find_destination(call: &Call<'_>, backends: &Backends, peer_ip: IpAddr) -> Op
         }));
     }
     let route = backends.router.find_route(call.op, call.slug, call.path)?;
-    Some(Destination::Router(build_request_head(call, call.meta), route))
+    Some(Destination::Router(build_request_head(call, call.meta, peer_ip), route))
 }
 
-fn build_request_head(call: &Call<'_>, meta: &[u8]) -> RequestHead {
+fn build_request_head(call: &Call<'_>, meta: &[u8], peer_ip: IpAddr) -> RequestHead {
     RequestHead {
         slug: call.slug.into(),
         route: call.path.into(),
         meta: meta.into(),
         content_type: call.content_type,
         is_0rtt: call.is_0rtt,
+        peer_ip,
     }
 }
 

@@ -30,13 +30,19 @@ use super::*;
 use crate::limits::{CounterSnapshot, SocketAcquire, UpstreamSlot};
 use crate::router::install_panic_hook;
 use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
-use crate::static_files::STATIC_CHUNK_SIZE;
+use crate::static_files::{STATIC_CHUNK_SIZE, StaticDir};
 use crate::test_support::{
     PUBLISHER_KEY, TEST_IO_WORKERS, TempDir, build_image, build_large_image, build_open, build_request, build_symbols,
     build_test_sizing, build_test_sizing_for, mark_early,
 };
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
+const MUX_READ: LinkRead = LinkRead {
+    room: usize::MAX,
+    needs_read: false,
+};
+const MUX_OPEN: LinkState = LinkState::Open(MUX_READ);
+const MUX_BLOCKED: LinkState = LinkState::Blocked(MUX_READ);
 const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
 const SERVER_NAME: &str = "127.0.0.1";
 const LARGE_IMAGE_CODE_LEN: usize = 1100 * 1024;
@@ -167,19 +173,19 @@ fn a_tcp_client_without_alpn_is_refused_after_the_handshake() {
     config.alpn_protocols.clear();
     let name = ServerName::try_from(SERVER_NAME).unwrap();
     let mut tls = ClientConnection::new(Arc::new(config), name).unwrap();
-    let id = harness.core.accept_tcp(CLIENT, harness.now).unwrap();
+    let id = harness.core.accept_link(Some(CLIENT), harness.now).unwrap().id;
     let mut is_closed = false;
     while !is_closed {
         let mut to_server = Vec::new();
         while tls.wants_write() {
             tls.write_tls(&mut to_server).unwrap();
         }
-        harness.core.handle_tcp_bytes(id, &to_server, harness.now);
+        harness.core.handle_link_bytes(id, &to_server, harness.now);
         let mut to_client = Vec::new();
-        let state = harness.core.poll_tcp_bytes(id, &mut to_client, harness.now);
+        let state = harness.core.poll_link_bytes(id, &mut to_client, harness.now);
         tls.read_tls(&mut &to_client[..]).unwrap();
         tls.process_new_packets().unwrap();
-        is_closed = state == TcpState::Closed;
+        is_closed = state == LinkState::Closed;
         assert!(
             !to_server.is_empty() || !to_client.is_empty() || is_closed,
             "the handshake stalls"
@@ -258,15 +264,15 @@ fn an_idle_tcp_peer_with_unread_response_bytes_goes_at_its_idle_expiry() {
         .open_stream(build_open(b"/large", 0), MUX_FILE_INITIAL_CREDIT, true)
         .unwrap();
     harness.push_tcp(&mut client);
-    assert_eq!(harness.core.tcp[&client.id].exchanges.len(), 1);
+    assert_eq!(harness.core.mux_peer(client.id).exchanges.len(), 1);
     harness.core.handle_timeout(harness.now + IDLE_TIMEOUT);
-    assert!(harness.core.tcp.is_empty());
+    assert!(harness.core.links.is_empty());
     assert_eq!(harness.core.poll_timeout(), None);
     assert_eq!(
         harness
             .core
-            .poll_tcp_bytes(client.id, &mut Vec::new(), harness.now + IDLE_TIMEOUT),
-        TcpState::Closed
+            .poll_link_bytes(client.id, &mut Vec::new(), harness.now + IDLE_TIMEOUT),
+        LinkState::Closed
     );
 }
 
@@ -282,8 +288,44 @@ fn a_tcp_peer_closed_on_a_violation_waits_on_its_last_records_without_a_timer() 
         .open_stream(unknown_op, MUX_FILE_INITIAL_CREDIT, true)
         .unwrap();
     harness.push_tcp(&mut client);
-    assert!(harness.core.tcp[&client.id].link.is_closing());
+    assert!(harness.core.mux_peer(client.id).link.is_closing());
     assert_eq!(harness.core.poll_timeout(), None);
+}
+
+#[test]
+fn a_tcp_client_that_breaks_the_mux_or_the_tls_records_reads_its_alert_in_the_flush_that_closes_the_link() {
+    let broken_record = [&[23u8, 3, 3, 0, 32][..], &[0u8; 32]].concat();
+    let rows: [(&str, bool, &str); 2] = [
+        ("a mux frame of an unknown kind", false, "close_notify"),
+        ("a TLS record that does not decrypt", true, "a fatal alert"),
+    ];
+    for (name, breaks_record, expected) in rows {
+        let mut harness = Harness::new();
+        let config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
+        let mut tls = ClientConnection::new(config, ServerName::try_from(SERVER_NAME).unwrap()).unwrap();
+        let id = harness.core.accept_link(Some(CLIENT), harness.now).unwrap().id;
+        while tls.is_handshaking() {
+            let (to_client, state) = exchange_tls(&mut harness, id, &mut tls, &[]);
+            assert_eq!(state, MUX_OPEN, "{name}");
+            tls.read_tls(&mut &to_client[..]).unwrap();
+            tls.process_new_packets().unwrap();
+        }
+        let broken = if breaks_record {
+            broken_record.clone()
+        } else {
+            tls.writer().write_all(&[0xFF; 8]).unwrap();
+            Vec::new()
+        };
+        let (to_client, state) = exchange_tls(&mut harness, id, &mut tls, &broken);
+        assert_eq!(state, LinkState::Closed, "{name}");
+        tls.read_tls(&mut &to_client[..]).unwrap();
+        let alert = match tls.process_new_packets() {
+            Ok(state) => state.peer_has_closed().then_some("close_notify"),
+            Err(rustls::Error::AlertReceived(_)) => Some("a fatal alert"),
+            Err(_) => None,
+        };
+        assert_eq!(alert, Some(expected), "{name}");
+    }
 }
 
 #[test]
@@ -304,7 +346,7 @@ fn a_stop_before_the_request_is_complete_leaves_the_exchange_without_a_response(
             .mux_mut()
             .send_data(stream, Bytes::copy_from_slice(&request[1..]), false);
         harness.push_tcp(&mut client);
-        let exchanges = &harness.core.tcp[&client.id].exchanges;
+        let exchanges = &harness.core.mux_peer(client.id).exchanges;
         assert!(
             exchanges
                 .get(&stream)
@@ -313,7 +355,7 @@ fn a_stop_before_the_request_is_complete_leaves_the_exchange_without_a_response(
         );
         client.link.mux_mut().send_data(stream, Bytes::new(), true);
         harness.push_tcp(&mut client);
-        assert!(harness.core.tcp[&client.id].exchanges.is_empty(), "{name}");
+        assert!(harness.core.mux_peer(client.id).exchanges.is_empty(), "{name}");
     }
 }
 
@@ -327,7 +369,7 @@ fn a_tcp_client_that_does_not_read_holds_the_server_to_two_chunks_of_its_respons
         .open_stream(build_open(b"/large", 0), MUX_FILE_INITIAL_CREDIT, true)
         .unwrap();
     harness.pump_tcp(&mut client);
-    let queued = harness.core.tcp[&client.id].link.mux().queued_send_len(stream);
+    let queued = harness.core.mux_peer(client.id).link.mux().queued_send_len(stream);
     assert!(queued > 0 && queued <= 2 * RESPONSE_CHUNK_SIZE, "{queued} bytes queued");
 }
 
@@ -403,13 +445,13 @@ fn the_server_stops_an_unread_body_and_resets_a_response_its_client_stopped() {
                 .any(|event| matches!(event, MuxEvent::Data { stream_id, .. } if *stream_id == stream)),
             "TCP {after:?}"
         );
-        let peer = &harness.core.tcp[&client.id];
+        let peer = &harness.core.mux_peer(client.id);
         assert!(!peer.exchanges.contains_key(&stream), "TCP");
         assert_eq!(peer.link.mux().queued_send_len(stream), 0, "TCP");
     }
     assert_eq!(client.link.mux().active_streams(), 0, "TCP client");
     assert_eq!(
-        harness.core.tcp[&client.id].link.mux().active_streams(),
+        harness.core.mux_peer(client.id).link.mux().active_streams(),
         0,
         "TCP server"
     );
@@ -581,7 +623,7 @@ fn ordered_timers_report_the_earliest_deadline_and_wake_only_expired_connections
 
     harness.now = t0 + std::time::Duration::from_secs(2);
     let early_tcp = harness.connect_tcp();
-    while harness.core.poll_ready_tcp().is_some() {}
+    while harness.core.poll_ready_link().is_some() {}
 
     harness.now = t0 + std::time::Duration::from_secs(5);
     let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
@@ -595,7 +637,7 @@ fn ordered_timers_report_the_earliest_deadline_and_wake_only_expired_connections
 
     harness.now = t0 + std::time::Duration::from_secs(20);
     let mut late_tcp = harness.connect_tcp();
-    while harness.core.poll_ready_tcp().is_some() {}
+    while harness.core.poll_ready_link().is_some() {}
     assert_eq!(
         harness.core.poll_timeout(),
         Some(t0 + std::time::Duration::from_secs(2) + IDLE_TIMEOUT)
@@ -614,16 +656,16 @@ fn ordered_timers_report_the_earliest_deadline_and_wake_only_expired_connections
     let Reply::Bytes(_) = harness.read_tcp_reply(&mut late_tcp, stream) else {
         panic!("late TCP client stays open");
     };
-    while harness.core.poll_ready_tcp().is_some() {}
+    while harness.core.poll_ready_link().is_some() {}
 
     harness
         .core
         .handle_timeout(t0 + std::time::Duration::from_secs(2) + IDLE_TIMEOUT);
-    assert!(!harness.core.tcp.contains_key(&early_tcp.id));
+    assert!(!harness.core.links.contains_key(&early_tcp.id));
     assert!(!harness.core.quic.is_empty());
-    assert!(harness.core.tcp.contains_key(&late_tcp.id));
-    assert_eq!(harness.core.poll_ready_tcp(), Some(early_tcp.id));
-    assert_eq!(harness.core.poll_ready_tcp(), None);
+    assert!(harness.core.links.contains_key(&late_tcp.id));
+    assert_eq!(harness.core.poll_ready_link(), Some(early_tcp.id));
+    assert_eq!(harness.core.poll_ready_link(), None);
     assert_eq!(harness.core.poll_timeout(), Some(quic_idle_at));
 
     harness
@@ -635,7 +677,7 @@ fn ordered_timers_report_the_earliest_deadline_and_wake_only_expired_connections
         Some(t0 + std::time::Duration::from_secs(35) + IDLE_TIMEOUT)
     );
 
-    harness.core.handle_tcp_eof(late_tcp.id, harness.now);
+    harness.core.handle_link_eof(late_tcp.id, harness.now);
     assert_eq!(harness.core.poll_timeout(), None);
 }
 
@@ -702,23 +744,23 @@ fn large_tcp_writes_yield_at_write_budget_and_requeue_until_drained() {
         .open_stream(build_open(b"/large", 0), MUX_MAX_RESP_STREAM_CREDIT, true)
         .unwrap();
     harness.push_tcp(&mut client);
-    assert!(harness.core.has_ready_tcp());
+    assert!(harness.core.has_ready_links());
 
-    let id = harness.core.poll_ready_tcp().unwrap();
+    let id = harness.core.poll_ready_link().unwrap();
     let mut first_slice = Vec::new();
     assert_eq!(
-        harness.core.poll_tcp_bytes(id, &mut first_slice, harness.now),
-        TcpState::Open
+        harness.core.poll_link_bytes(id, &mut first_slice, harness.now),
+        MUX_OPEN
     );
-    assert!(first_slice.len() >= TCP_WRITE_BUDGET);
-    assert!(first_slice.len() < TCP_WRITE_BUDGET + 32 * 1024);
-    assert!(harness.core.has_ready_tcp());
+    assert!(first_slice.len() >= LINK_WRITE_BUDGET);
+    assert!(first_slice.len() < LINK_WRITE_BUDGET + 32 * 1024);
+    assert!(harness.core.has_ready_links());
 
     let mut all_wire = first_slice;
-    while let Some(next_id) = harness.core.poll_ready_tcp() {
+    while let Some(next_id) = harness.core.poll_ready_link() {
         assert_eq!(
-            harness.core.poll_tcp_bytes(next_id, &mut all_wire, harness.now),
-            TcpState::Open
+            harness.core.poll_link_bytes(next_id, &mut all_wire, harness.now),
+            MUX_OPEN
         );
     }
     let mut events = Vec::new();
@@ -968,17 +1010,19 @@ enum Reply {
 
 #[rustfmt::skip]
 struct Harness {
-    dir       : TempDir,
-    _keys     : TempDir,
-    configs   : ServerConfigs,
-    core      : ServerCore,
-    catalog   : Arc<Catalog>,
-    index     : Vec<u8>,
-    now       : Instant,
-    hold_jobs : bool,
-    ready     : CompletionSender,
-    ready_rx  : Receiver<Completion>,
-    _poll     : Poll,
+    dir        : TempDir,
+    _keys      : TempDir,
+    configs    : ServerConfigs,
+    static_dir : Arc<StaticDir>,
+    core       : ServerCore,
+    catalog    : Arc<Catalog>,
+    index      : Vec<u8>,
+    now        : Instant,
+    hold_jobs  : bool,
+    bridge     : Option<Box<parity::GatewayBridge>>,
+    ready      : CompletionSender,
+    ready_rx   : Receiver<Completion>,
+    _poll      : Poll,
 }
 
 impl Harness {
@@ -1071,11 +1115,13 @@ impl Harness {
             dir,
             _keys: keys,
             configs,
+            static_dir: site.static_dir.clone(),
             catalog: site.catalog.clone(),
             core,
             index,
             now,
             hold_jobs: false,
+            bridge: None,
             ready: CompletionSender::new(ready_tx, waker),
             ready_rx,
             _poll: poll,
@@ -1083,13 +1129,16 @@ impl Harness {
     }
 
     fn drain_jobs(&mut self) -> bool {
+        if let Some(bridge) = &mut self.bridge {
+            return bridge.step(&mut self.core, self.now, self.hold_jobs);
+        }
         if self.hold_jobs {
             return false;
         }
         let mut ran = false;
         loop {
             let completion = match self.core.poll_job() {
-                Some(Job::Disk(request)) => Some(request.execute(&self.configs.static_dir)),
+                Some(Job::Disk(request)) => Some(request.execute(&self.static_dir)),
                 Some(Job::Router(job)) => job.start().map(|job| job.run(self.now, &self.ready)),
                 None => match self.ready_rx.try_recv() {
                     Ok(completion) => Some(completion),
@@ -1220,7 +1269,7 @@ impl Harness {
     }
 
     fn connect_tcp_at(&mut self, addr: SocketAddr) -> Option<TcpClient> {
-        let id = self.core.accept_tcp(addr, self.now)?;
+        let id = self.core.accept_link(Some(addr), self.now)?.id;
         let config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
         let name = ServerName::try_from(SERVER_NAME).unwrap();
         let mut client = TcpClient {
@@ -1339,7 +1388,7 @@ impl Harness {
             .link
             .write_tls(&mut client.scratch, &mut client.to_server)
             .unwrap();
-        self.core.handle_tcp_bytes(client.id, &client.to_server, self.now);
+        self.core.handle_link_bytes(client.id, &client.to_server, self.now);
         let ran_jobs = self.drain_jobs();
         !client.to_server.is_empty() || ran_jobs
     }
@@ -1349,12 +1398,12 @@ impl Harness {
         loop {
             let has_sent = self.push_tcp(client);
             let mut to_client = Vec::new();
-            let state = self.core.poll_tcp_bytes(client.id, &mut to_client, self.now);
+            let state = self.core.poll_link_bytes(client.id, &mut to_client, self.now);
             let ran_jobs = self.drain_jobs();
             if !to_client.is_empty() && client.link.feed_tls(&to_client, self.now, &mut events).is_err() {
                 client.is_closed = true;
             }
-            if state == TcpState::Closed {
+            if state == LinkState::Closed {
                 client.is_closed = true;
             }
             if (!has_sent && to_client.is_empty() && !ran_jobs) || client.is_closed {
@@ -1370,11 +1419,37 @@ impl Drop for Harness {
             return;
         }
         self.core.quic.clear();
-        self.core.tcp.clear();
+        self.core.links.clear();
         self.core.jobs.upstreams.conns.clear();
         self.hold_jobs = false;
         self.drain_jobs();
         assert_eq!(self.configs.shared.collect_counters(), CounterSnapshot::default());
+    }
+}
+
+impl ServerCore {
+    fn mux_peer(&self, id: LinkId) -> &MuxPeer {
+        self.find_mux_peer(id).expect("a TLS mux under the id")
+    }
+
+    fn mux_peer_mut(&mut self, id: LinkId) -> &mut MuxPeer {
+        (self.links.get_mut(&id))
+            .and_then(LinkPeer::mux_mut)
+            .expect("a TLS mux under the id")
+    }
+
+    fn find_mux_peer(&self, id: LinkId) -> Option<&MuxPeer> {
+        match &self.links.get(&id)?.kind {
+            LinkKind::Mux(peer) => Some(peer),
+            LinkKind::Gateway(_) => None,
+        }
+    }
+
+    fn mux_peers(&self) -> impl Iterator<Item = &MuxPeer> {
+        self.links.values().filter_map(|link| match &link.kind {
+            LinkKind::Mux(peer) => Some(peer),
+            LinkKind::Gateway(_) => None,
+        })
     }
 }
 
@@ -1469,7 +1544,7 @@ impl QuicClient {
 
 #[rustfmt::skip]
 struct TcpClient {
-    id        : TcpId,
+    id        : LinkId,
     link      : TlsMux,
     is_closed : bool,
     scratch   : Vec<u8>,
@@ -1506,6 +1581,20 @@ impl Write for CappedWriter<'_> {
 
 fn ipv4_client(host: u8, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, host)), port)
+}
+
+/// Writes the records that `tls` holds and the `raw` bytes after them to the link, and returns the bytes and the state
+/// of one flush of the link.
+fn exchange_tls(harness: &mut Harness, id: LinkId, tls: &mut ClientConnection, raw: &[u8]) -> (Vec<u8>, LinkState) {
+    let mut to_server = Vec::new();
+    while tls.wants_write() {
+        tls.write_tls(&mut to_server).unwrap();
+    }
+    to_server.extend_from_slice(raw);
+    harness.core.handle_link_bytes(id, &to_server, harness.now);
+    let mut to_client = Vec::new();
+    let state = harness.core.poll_link_bytes(id, &mut to_client, harness.now);
+    (to_client, state)
 }
 
 fn build_meta(key: &[u8], value: &[u8]) -> Vec<u8> {
@@ -1588,8 +1677,8 @@ fn register_polls(shared: &SharedLimits, count: usize) -> Vec<Poll> {
 /// does, and returns its ticket.
 fn park_in_server_line(shared: &Arc<SharedLimits>, worker: usize, key: IpKey, test: AskTest) -> LineTicket {
     let gate = test.gate();
-    let target = ExchangeTarget::Tcp {
-        id: TcpId(worker),
+    let target = ExchangeTarget::Link {
+        id: LinkId(worker),
         stream_id: 0,
     };
     let seq = shared.enter_line(key, Ask { worker, target, test });
@@ -1614,6 +1703,7 @@ fn build_unary_ok(body: &[u8]) -> Vec<u8> {
 }
 
 mod cached;
+mod gateway;
 mod heap;
 mod hostile;
 mod lines;

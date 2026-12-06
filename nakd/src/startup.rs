@@ -48,11 +48,13 @@ const ROUTER_JOBS_PER_WORKER: usize = 2;
 const SPARE_FDS: usize = 64;
 const FDS_PER_IO_WORKER: usize = 4;
 const FDS_PER_BIND: usize = 2;
-const MIN_TCP_CONNECTIONS: usize = 16;
+const MIN_LINKS: usize = 16;
 const MIN_OPEN_FILES: usize = 16;
 const MIN_UPSTREAM_SOCKETS: usize = 16;
 const IDLE_UPSTREAM_SOCKETS: usize = 64;
 const MIN_IDLE_UPSTREAM_SOCKETS: usize = 2;
+const IP_SHARE_MULTIPLIER: usize = 8;
+const BACKEND_ADDRESS_SHARE: AddressShare = AddressShare { num: 1, den: 8 };
 const NOFILE_HINT: &str = "LimitNOFILE= in a systemd unit, ulimit -n in a shell";
 
 /// Resource limits enforced across the server and per canonical client IP (`/32` IPv4, `/56` IPv6).
@@ -144,6 +146,50 @@ pub enum KeyFiles {
         /// Path to the online Ed25519 server private key matching the delegation (`--server-key`).
         server_key: PathBuf,
     },
+}
+
+/// Configuration passed to `Server::start_backend` to serve a `Router` as an isolated backend behind
+/// `nakd --upstream`.
+///
+/// The listener speaks plain `nak/1` without TLS or the TCP multiplexer header. Because `Request::peer_ip()` trusts
+/// the `nak-client-ip` metadata pair sent by `nakd`, `Server::start_backend` accepts only loopback IP addresses or
+/// absolute `unix:` paths and rejects any other bind address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendOptions {
+    /// Listener address in the same form as `--upstream`, either a loopback IP with its port (`127.0.0.1:9001`,
+    /// `[::1]:9001`, or port `0` for an OS-assigned ephemeral port) or `unix:/absolute/path` on Unix.
+    pub listen: String,
+    /// Maximum counted heap buffer memory in bytes across the backend process.
+    pub max_memory_bytes: usize,
+    /// Maximum concurrent gateway sockets accepted from `nakd`, clamped to the process open-file limit when lower.
+    pub max_connections: usize,
+}
+
+impl BackendOptions {
+    /// Creates `BackendOptions` for `listen` with the default memory (`512 MiB`) and connection (`4096`) limits from
+    /// `ServerLimits::default()`.
+    pub fn new(listen: impl Into<String>) -> Self {
+        let defaults = ServerLimits::default();
+        Self {
+            listen: listen.into(),
+            max_memory_bytes: defaults.max_memory_bytes,
+            max_connections: defaults.max_connections,
+        }
+    }
+
+    /// Builds and validates `ServerLimits` for a backend server.
+    ///
+    /// Per-IP connection and handshake caps stay at their defaults because gateway sockets do not claim a client IP,
+    /// while `ServerSizing::calculate_backend` assigns each `nak-client-ip` one eighth of every shared cap.
+    pub(crate) fn build_limits(&self) -> Result<ServerLimits, String> {
+        let limits = ServerLimits {
+            max_memory_bytes: self.max_memory_bytes,
+            max_connections: self.max_connections,
+            ..ServerLimits::default()
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
 }
 
 /// Validated startup configuration, delegation, preloaded app catalog, static root, and upstreams ready for
@@ -356,13 +402,15 @@ pub(crate) struct ServerSizing {
     pub(crate) disk_workers          : usize,
     pub(crate) router_workers        : usize,
     pub(crate) max_router_jobs       : usize,
-    pub(crate) max_tcp_connections   : usize,
+    pub(crate) max_links             : usize,
     pub(crate) max_open_files        : usize,
     pub(crate) max_upstream_sockets  : usize,
     /// The idle sockets that one I/O thread keeps for each upstream address.
     pub(crate) idle_upstream_sockets : usize,
     pub(crate) ticket_capacity       : usize,
     pub(crate) expected_token_uses   : u64,
+    pub(crate) address_share         : AddressShare,
+    role                    : ServerRole,
     max_connections         : usize,
     open_file_limit         : Option<u64>,
     wanted_fds              : usize,
@@ -383,59 +431,97 @@ impl ServerSizing {
         router_workers: usize,
         upstream_addresses: usize,
     ) -> Result<Self, String> {
-        let memory_scale = (limits.max_memory_bytes / (DEFAULT_MAX_MEMORY_MIB << 20)).max(1);
         let wanted_files = (limits.max_connections / CONNECTIONS_PER_OPEN_FILE).max(BASE_OPEN_FILES);
-        let idle_upstream_sockets = if upstream_addresses > 0 {
-            (IDLE_UPSTREAM_SOCKETS / io_workers.max(1)).max(MIN_IDLE_UPSTREAM_SOCKETS)
-        } else {
-            0
+        // @SECURITY An address holds the share of the server that its connections hold (1/8 at defaults, up to 1/1 for
+        // single-IP load tests)
+        let address_share = AddressShare {
+            num: limits
+                .max_connections_per_ip
+                .saturating_mul(IP_SHARE_MULTIPLIER)
+                .min(limits.max_connections),
+            den: limits.max_connections.max(1),
         };
-        let idle_fds = upstream_addresses
-            .saturating_mul(io_workers)
-            .saturating_mul(idle_upstream_sockets);
-        let fixed_fds = SPARE_FDS
-            .saturating_add(io_workers.saturating_mul(FDS_PER_IO_WORKER + FDS_PER_BIND * bind_count))
-            .saturating_add(idle_fds);
-        let wanted_sockets = if upstream_addresses > 0 {
-            limits
-                .max_upstream_sockets
-                .unwrap_or_else(|| limits.max_connections.max(BASE_UPSTREAM_SOCKETS))
-        } else {
-            0
-        };
-        let wanted_fds = fixed_fds
-            .saturating_add(limits.max_connections)
-            .saturating_add(wanted_files)
-            .saturating_add(wanted_sockets);
-        let wanted = FdCounts {
-            tcp_connections: limits.max_connections,
-            open_files: wanted_files,
-            upstream_sockets: wanted_sockets,
-        };
-        let fitted = match open_file_limit {
-            Some(limit) => fit_open_file_limit(limit, fixed_fds, wanted)?,
-            None => wanted,
-        };
-        Ok(Self {
+        Self::build(
+            limits,
+            ServerRole::Front,
+            bind_count,
             io_workers,
-            disk_workers: parallelism.clamp(MIN_DISK_WORKERS, MAX_DISK_WORKERS),
-            router_workers,
-            max_router_jobs: router_workers.saturating_mul(ROUTER_JOBS_PER_WORKER),
-            max_tcp_connections: fitted.tcp_connections,
-            max_open_files: fitted.open_files,
-            max_upstream_sockets: fitted.upstream_sockets,
-            idle_upstream_sockets,
-            ticket_capacity: BASE_SESSION_TICKETS.saturating_mul(memory_scale),
-            expected_token_uses: BASE_TOKEN_USES.saturating_mul(memory_scale as u64),
-            max_connections: limits.max_connections,
+            parallelism.clamp(MIN_DISK_WORKERS, MAX_DISK_WORKERS),
             open_file_limit,
-            wanted_fds,
-            wanted_upstream_sockets: wanted_sockets,
-            idle_fds,
-        })
+            router_workers,
+            upstream_addresses,
+            wanted_files,
+            address_share,
+        )
+    }
+
+    /// Sizes a `Router` served behind `nakd --upstream`. Its links are the sockets of the gateway, it reads no files
+    /// and dials no upstream, and each client address that the gateway names holds an eighth of every shared cap.
+    pub(crate) fn calculate_backend(
+        limits: &ServerLimits,
+        io_workers: usize,
+        open_file_limit: Option<u64>,
+        router_workers: usize,
+    ) -> Result<Self, String> {
+        Self::build(
+            limits,
+            ServerRole::Backend,
+            1,
+            io_workers,
+            0,
+            open_file_limit,
+            router_workers,
+            0,
+            0,
+            BACKEND_ADDRESS_SHARE,
+        )
+    }
+
+    pub(crate) fn format_warning(&self) -> Option<String> {
+        let mut cuts = Vec::new();
+        if self.max_links < self.max_connections {
+            cuts.push(match self.role {
+                ServerRole::Front => format!(
+                    "{} of the {} connections over TCP",
+                    self.max_links, self.max_connections
+                ),
+                ServerRole::Backend => format!(
+                    "{} of the {} sockets of the gateway",
+                    self.max_links, self.max_connections
+                ),
+            });
+        }
+        if self.max_upstream_sockets < self.wanted_upstream_sockets {
+            cuts.push(format!(
+                "{} of the {} upstream sockets",
+                self.max_upstream_sockets, self.wanted_upstream_sockets
+            ));
+        }
+        let limit = self.open_file_limit.filter(|_| !cuts.is_empty())?;
+        Some(format!(
+            "warning: the open file limit of {limit} leaves room for {}, raise it to {} ({NOFILE_HINT})",
+            cuts.join(" and "),
+            self.wanted_fds
+        ))
     }
 
     pub(crate) fn format_notices(&self) -> Vec<String> {
+        let mut line = match self.role {
+            ServerRole::Front => self.format_front_notice(),
+            ServerRole::Backend => format!(
+                "{} and {}, up to {} of the gateway",
+                format_count(self.io_workers, "I/O thread"),
+                format_count(self.router_workers, "router thread"),
+                format_count(self.max_links, "socket"),
+            ),
+        };
+        if let Some(limit) = self.open_file_limit {
+            let _ = write!(line, ", open file limit {limit}");
+        }
+        [line].into_iter().chain(self.format_warning()).collect()
+    }
+
+    fn format_front_notice(&self) -> String {
         let threads = if self.router_workers > 0 {
             format!(
                 "{}, {} and {}",
@@ -459,40 +545,94 @@ impl ServerSizing {
         } else {
             String::new()
         };
-        let mut line = format!(
+        format!(
             "{threads}, up to {} ({} over TCP), {}{sockets} and {}",
             format_count(self.max_connections, "connection"),
-            self.max_tcp_connections,
+            self.max_links,
             format_count(self.max_open_files, "open static file"),
             format_count(self.ticket_capacity, "resumption ticket"),
-        );
-        if let Some(limit) = self.open_file_limit {
-            let _ = write!(line, ", open file limit {limit}");
-        }
-        let mut notices = vec![line];
-        let mut cuts = Vec::new();
-        if self.max_tcp_connections < self.max_connections {
-            cuts.push(format!(
-                "{} of the {} connections over TCP",
-                self.max_tcp_connections, self.max_connections
-            ));
-        }
-        if self.max_upstream_sockets < self.wanted_upstream_sockets {
-            cuts.push(format!(
-                "{} of the {} upstream sockets",
-                self.max_upstream_sockets, self.wanted_upstream_sockets
-            ));
-        }
-        if !cuts.is_empty()
-            && let Some(limit) = self.open_file_limit
-        {
-            notices.push(format!(
-                "warning: the open file limit of {limit} leaves room for {}, raise it to {} ({NOFILE_HINT})",
-                cuts.join(" and "),
-                self.wanted_fds
-            ));
-        }
-        notices
+        )
+    }
+
+    /// Fits the counts that a constructor computed to the open file limit. `role` names the links in the notices.
+    fn build(
+        limits: &ServerLimits,
+        role: ServerRole,
+        bind_count: usize,
+        io_workers: usize,
+        disk_workers: usize,
+        open_file_limit: Option<u64>,
+        router_workers: usize,
+        upstream_addresses: usize,
+        wanted_files: usize,
+        address_share: AddressShare,
+    ) -> Result<Self, String> {
+        let memory_scale = (limits.max_memory_bytes / (DEFAULT_MAX_MEMORY_MIB << 20)).max(1);
+        let idle_upstream_sockets = if upstream_addresses > 0 {
+            (IDLE_UPSTREAM_SOCKETS / io_workers.max(1)).max(MIN_IDLE_UPSTREAM_SOCKETS)
+        } else {
+            0
+        };
+        let idle_fds = upstream_addresses
+            .saturating_mul(io_workers)
+            .saturating_mul(idle_upstream_sockets);
+        let fixed_fds = SPARE_FDS
+            .saturating_add(io_workers.saturating_mul(FDS_PER_IO_WORKER + FDS_PER_BIND * bind_count))
+            .saturating_add(idle_fds);
+        let wanted_sockets = if upstream_addresses > 0 {
+            limits
+                .max_upstream_sockets
+                .unwrap_or_else(|| limits.max_connections.max(BASE_UPSTREAM_SOCKETS))
+        } else {
+            0
+        };
+        let wanted_fds = fixed_fds
+            .saturating_add(limits.max_connections)
+            .saturating_add(wanted_files)
+            .saturating_add(wanted_sockets);
+        let wanted = FdCounts {
+            links: limits.max_connections,
+            open_files: wanted_files,
+            upstream_sockets: wanted_sockets,
+        };
+        let fitted = match open_file_limit {
+            Some(limit) => fit_open_file_limit(limit, fixed_fds, wanted, role)?,
+            None => wanted,
+        };
+        Ok(Self {
+            io_workers,
+            disk_workers,
+            router_workers,
+            max_router_jobs: router_workers.saturating_mul(ROUTER_JOBS_PER_WORKER),
+            max_links: fitted.links,
+            max_open_files: fitted.open_files,
+            max_upstream_sockets: fitted.upstream_sockets,
+            idle_upstream_sockets,
+            ticket_capacity: BASE_SESSION_TICKETS.saturating_mul(memory_scale),
+            expected_token_uses: BASE_TOKEN_USES.saturating_mul(memory_scale as u64),
+            address_share,
+            role,
+            max_connections: limits.max_connections,
+            open_file_limit,
+            wanted_fds,
+            wanted_upstream_sockets: wanted_sockets,
+            idle_fds,
+        })
+    }
+}
+
+/// The part of each shared cap that one client address holds, `num` of every `den`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AddressShare {
+    pub(crate) num: usize,
+    pub(crate) den: usize,
+}
+
+impl AddressShare {
+    /// A count without an open file limit to fit it can reach `usize::MAX`, so the product goes through `u128`, and with
+    /// `num <= den` the part fits a `usize`.
+    pub(crate) fn calculate_part(self, count: usize) -> usize {
+        (count as u128 * self.num as u128 / self.den as u128) as usize
     }
 }
 
@@ -652,10 +792,10 @@ fn is_inside(path: &Path, dir: &Path) -> bool {
     }
 }
 
-fn fit_open_file_limit(limit: u64, fixed_fds: usize, wanted: FdCounts) -> Result<FdCounts, String> {
+fn fit_open_file_limit(limit: u64, fixed_fds: usize, wanted: FdCounts, role: ServerRole) -> Result<FdCounts, String> {
     let room = usize::try_from(limit).unwrap_or(usize::MAX).saturating_sub(fixed_fds);
     let total = wanted
-        .tcp_connections
+        .links
         .saturating_add(wanted.open_files)
         .saturating_add(wanted.upstream_sockets);
     let min_sockets = if wanted.upstream_sockets > 0 {
@@ -663,35 +803,53 @@ fn fit_open_file_limit(limit: u64, fixed_fds: usize, wanted: FdCounts) -> Result
     } else {
         0
     };
-    if room < MIN_TCP_CONNECTIONS + MIN_OPEN_FILES + min_sockets {
-        let sockets = if min_sockets > 0 {
-            format!(", {MIN_OPEN_FILES} open files and {MIN_UPSTREAM_SOCKETS} upstream sockets")
+    let min_files = if wanted.open_files > 0 { MIN_OPEN_FILES } else { 0 };
+    if room < MIN_LINKS + min_files + min_sockets {
+        let others = [
+            (min_files > 0).then(|| format!("{MIN_OPEN_FILES} open files")),
+            (min_sockets > 0).then(|| format!("{MIN_UPSTREAM_SOCKETS} upstream sockets")),
+        ];
+        let mut items = vec![match role {
+            ServerRole::Front => format!("{MIN_LINKS} TCP connections"),
+            ServerRole::Backend => format!("{MIN_LINKS} sockets of the gateway"),
+        }];
+        items.extend(others.into_iter().flatten());
+        let last = items.pop().unwrap_or_default();
+        let needs = if items.is_empty() {
+            last
         } else {
-            format!(" and {MIN_OPEN_FILES} open files")
+            format!("{} and {last}", items.join(", "))
         };
         return Err(format!(
-            "the open file limit of {limit} leaves room for fewer than {MIN_TCP_CONNECTIONS} TCP connections{sockets}, \
-             raise it to {} ({NOFILE_HINT})",
+            "the open file limit of {limit} leaves room for fewer than {needs}, raise it to {} ({NOFILE_HINT})",
             fixed_fds.saturating_add(total)
         ));
     }
     if room >= total {
         return Ok(wanted);
     }
-    let min_tcp = MIN_TCP_CONNECTIONS.min(wanted.tcp_connections);
+    let min_links = MIN_LINKS.min(wanted.links);
     let scale = |count: usize| (count as u128 * room as u128 / total as u128) as usize;
-    let open_files = scale(wanted.open_files).clamp(MIN_OPEN_FILES, room - min_tcp - min_sockets);
-    let upstream_sockets = scale(wanted.upstream_sockets).clamp(min_sockets, room - min_tcp - open_files);
+    let open_files = scale(wanted.open_files).clamp(min_files, room - min_links - min_sockets);
+    let upstream_sockets = scale(wanted.upstream_sockets).clamp(min_sockets, room - min_links - open_files);
     Ok(FdCounts {
-        tcp_connections: (room - open_files - upstream_sockets).min(wanted.tcp_connections),
+        links: (room - open_files - upstream_sockets).min(wanted.links),
         open_files,
         upstream_sockets,
     })
 }
 
+/// What a server serves. `Front` serves clients over QUIC and TCP, and `Backend` serves a `Router` behind
+/// `nakd --upstream`, whose links are the sockets of the gateway over TCP or a `unix:` path.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ServerRole {
+    Front,
+    Backend,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct FdCounts {
-    tcp_connections: usize,
+    links: usize,
     open_files: usize,
     upstream_sockets: usize,
 }

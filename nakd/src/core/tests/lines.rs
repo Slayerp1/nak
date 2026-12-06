@@ -243,7 +243,7 @@ fn a_thread_that_serves_its_head_installs_the_head_of_another_thread_and_wakes_i
     mem::swap(&mut harness.core, &mut other);
     harness.core.resume_memory_paused(harness.now);
     assert!(matches!(second.read(&mut harness, fourth_key), Seen::Done(_)));
-    harness.core.tcp.clear();
+    harness.core.links.clear();
     mem::swap(&mut harness.core, &mut other);
     drop(slots);
 }
@@ -279,7 +279,7 @@ fn with_12_mib_free_a_head_of_16_mib_whose_peer_leaves_hands_the_line_to_an_ask_
     let Link::Tcp(client, _) = &leaving.link else {
         unreachable!("a TCP client")
     };
-    harness.core.handle_tcp_eof(client.id, harness.now);
+    harness.core.handle_link_eof(client.id, harness.now);
     mem::swap(&mut harness.core, &mut other);
     assert_eq!(
         read_wakes(&mut polls),
@@ -362,7 +362,7 @@ fn a_release_of_an_address_wakes_the_threads_on_its_bit_where_each_finds_its_ask
     ));
     mem::swap(&mut harness.core, &mut cores[1]);
     for core in &mut cores {
-        core.tcp.clear();
+        core.links.clear();
     }
     drop((first_filler, second_filler, quiet));
 }
@@ -397,8 +397,7 @@ fn a_release_that_fits_a_parked_ask_of_one_thread_serves_the_small_head_of_anoth
     assert!(!harness.core.credit_paused.is_empty());
     let hostile_need = harness
         .core
-        .tcp
-        .values()
+        .mux_peers()
         .flat_map(|peer| peer.exchanges.values())
         .find_map(Exchange::find_ask_test)
         .map(|test| test.read_need())
@@ -431,7 +430,7 @@ fn a_release_that_fits_a_parked_ask_of_one_thread_serves_the_small_head_of_anoth
         honest.read(&mut harness, key),
         Seen::Done(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"up"))
     );
-    harness.core.tcp.clear();
+    harness.core.links.clear();
     mem::swap(&mut harness.core, &mut other);
     assert_eq!(count_parked_bodies(&harness), 4);
     drop(filler);
@@ -476,7 +475,7 @@ fn a_thread_whose_pass_frees_16_mib_leaves_them_to_the_small_head_of_another_thr
             .quic
             .values()
             .flat_map(|peer| peer.exchanges.values())
-            .chain(harness.core.tcp.values().flat_map(|peer| peer.exchanges.values()))
+            .chain(harness.core.mux_peers().flat_map(|peer| peer.exchanges.values()))
             .find_map(Exchange::find_ask_test)
             .map(|test| test.read_need())
             .unwrap();
@@ -509,7 +508,7 @@ fn a_thread_whose_pass_frees_16_mib_leaves_them_to_the_small_head_of_another_thr
             "{transport:?}"
         );
         harness.core.quic.clear();
-        harness.core.tcp.clear();
+        harness.core.links.clear();
         mem::swap(&mut harness.core, &mut other);
         drop(filler);
     }
@@ -551,7 +550,7 @@ fn an_address_that_refuses_its_front_ask_holds_its_younger_ask_of_that_thread_wi
             "{transport:?}"
         );
         harness.core.quic.clear();
-        harness.core.tcp.clear();
+        harness.core.links.clear();
         drop(filler);
     }
 }
@@ -593,7 +592,7 @@ fn a_resume_beside_512_peers_held_at_their_address_tries_no_ask_at_a_gate_on_qui
             .values()
             .map(|entry| match transport {
                 Transport::Quic => entry.asks[Gate::Open as usize].len(),
-                Transport::Tcp => entry.paused_tcp.len(),
+                Transport::Tcp => entry.paused_mux.len(),
             })
             .sum();
         assert_eq!(
@@ -605,7 +604,7 @@ fn a_resume_beside_512_peers_held_at_their_address_tries_no_ask_at_a_gate_on_qui
         harness.core.resume_memory_paused(harness.now);
         assert_eq!(harness.core.jobs.tries, 0, "{transport:?}");
         harness.core.quic.clear();
-        harness.core.tcp.clear();
+        harness.core.links.clear();
         drop((clients, fillers));
     }
 }
@@ -663,10 +662,10 @@ fn each_path_that_ends_a_parked_body_takes_its_ask_out_of_the_line_of_the_server
                 (Ending::TlsError, Link::Tcp(tcp, _)) => {
                     harness
                         .core
-                        .handle_tcp_bytes(tcp.id, &[0x17, 0x03, 0x03, 0x00, 0x01, 0xff], harness.now);
+                        .handle_link_bytes(tcp.id, &[0x17, 0x03, 0x03, 0x00, 0x01, 0xff], harness.now);
                 }
                 (Ending::Removal, Link::Tcp(tcp, _)) => {
-                    harness.core.handle_tcp_eof(tcp.id, harness.now);
+                    harness.core.handle_link_eof(tcp.id, harness.now);
                 }
                 (Ending::Deadline, _) => {
                     harness.now += BODY_TIMEOUT;
@@ -676,7 +675,7 @@ fn each_path_that_ends_a_parked_body_takes_its_ask_out_of_the_line_of_the_server
             }
             assert_eq!(read_places(&harness), (1, 0, 0), "{row}");
             harness.core.quic.clear();
-            harness.core.tcp.clear();
+            harness.core.links.clear();
             drop((head, filler));
         }
     }
@@ -745,8 +744,8 @@ fn a_job_that_raises_the_bound_of_a_route_past_half_the_cap_and_drops_its_slot_b
     let bound = RouteBound::new(STATIC_CHUNK_SIZE);
     let ask = Ask {
         worker: 0,
-        target: ExchangeTarget::Tcp {
-            id: TcpId(0),
+        target: ExchangeTarget::Link {
+            id: LinkId(0),
             stream_id: 0,
         },
         test: AskTest::Start(bound.clone()),
@@ -814,8 +813,8 @@ fn the_map_of_a_line_holds_its_bound_of_addresses_ahead_of_vtime_and_an_empty_li
     assert_eq!(line.max_entries(), bound);
     let ask = |need: usize| Ask {
         worker: 0,
-        target: ExchangeTarget::Tcp {
-            id: TcpId(0),
+        target: ExchangeTarget::Link {
+            id: LinkId(0),
             stream_id: 0,
         },
         test: AskTest::Body { need },
@@ -838,8 +837,8 @@ fn the_drop_of_the_ticket_of_a_head_installs_the_ask_behind_it_and_wakes_its_thr
     let head = park_in_server_line(&shared, 1, IpKey::V4(9), AskTest::Read);
     let behind = Ask {
         worker: 0,
-        target: ExchangeTarget::Tcp {
-            id: TcpId(0),
+        target: ExchangeTarget::Link {
+            id: LinkId(0),
             stream_id: 0,
         },
         test: AskTest::Read,
@@ -891,7 +890,7 @@ fn a_body_of_1_kib_sent_after_a_body_of_16_mib_that_its_address_holds_waits_behi
         );
         assert_eq!(client.read(&mut harness, behind), up, "{transport:?}");
         harness.core.quic.clear();
-        harness.core.tcp.clear();
+        harness.core.links.clear();
     }
 }
 
@@ -922,7 +921,7 @@ fn two_opens_at_an_address_at_its_share_of_files_pass_in_the_order_of_their_arri
             assert!(is_done, "{transport:?} {key:?}");
         }
         harness.core.quic.clear();
-        harness.core.tcp.clear();
+        harness.core.links.clear();
         drop((slots, holder));
     }
 }
@@ -958,7 +957,7 @@ fn a_head_behind_an_ask_that_the_same_walk_moves_to_its_address_moves_behind_it_
         harness.core.resume_memory_paused(harness.now);
         assert_eq!(client.read(&mut harness, behind), up, "{transport:?}");
         harness.core.quic.clear();
-        harness.core.tcp.clear();
+        harness.core.links.clear();
     }
 }
 
@@ -1016,7 +1015,7 @@ fn a_walk_that_holds_a_head_at_its_address_takes_the_younger_ask_of_its_thread_t
         harness.core.resume_memory_paused(harness.now);
         assert_eq!(client.read(&mut harness, behind), up, "{transport:?}");
         harness.core.quic.clear();
-        harness.core.tcp.clear();
+        harness.core.links.clear();
     }
 }
 
@@ -1046,7 +1045,7 @@ fn a_head_that_arrived_before_the_ask_its_address_holds_tries_its_pass_on_both_t
         assert_eq!(count_address_asks(&harness), 1, "{transport:?}");
         drop(address);
         harness.core.quic.clear();
-        harness.core.tcp.clear();
+        harness.core.links.clear();
     }
 }
 
@@ -1064,7 +1063,7 @@ enum Ending {
 fn waits_at(harness: &Harness, key: Key, gate: Gate) -> bool {
     let exchange = match key {
         Key::Quic(stream) => (harness.core.quic.values().next()).and_then(|peer| peer.exchanges.get(&stream)),
-        Key::Tcp(stream) => (harness.core.tcp.values().next()).and_then(|peer| peer.exchanges.get(&stream)),
+        Key::Tcp(stream) => (harness.core.mux_peers().next()).and_then(|peer| peer.exchanges.get(&stream)),
     };
     exchange
         .and_then(Exchange::ticket)

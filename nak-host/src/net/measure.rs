@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
@@ -11,7 +12,7 @@ use bytes::Bytes;
 use nak_abi::queue::CQE_OUTCOME_OK;
 use nak_abi::wire::{CONTENT_BYTES, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, WIRE_OP_ACTION, WIRE_OP_QUERY};
 use nak_pack::derive_pubkey;
-use nakd::{Reply, Router, ServerLimits};
+use nakd::{BackendOptions, Reply, Router, Server, ServerLimits};
 
 use super::net_loop::{BUSY_RETRIES, LOWEST_BUSY_TOKEN_HALVES};
 use super::test_support::{DelayProxy, LocalServer, connect_client, create_folder, wait_for_result};
@@ -54,6 +55,7 @@ const ROUTE_PAIRS: usize = 5;
 const ROUTE_REPLY_BYTES: usize = 4096;
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(10);
 const CACHED_LOADS: usize = 5;
+const UPSTREAM_QUERIES: usize = 50;
 const DOOM_IMAGE_BYTES: usize = 4_635_722;
 
 #[test]
@@ -449,6 +451,38 @@ fn measure_net_picture_fetches_by_count_and_byte_budget() {
             format_spread(samples.iter().map(|sample| sample.page).collect()),
             format_spread(samples.iter().map(|sample| sample.thumbnails).collect()),
         );
+    }
+}
+
+#[test]
+#[ignore]
+fn measure_net_router_queries_embedded_and_behind_an_upstream() {
+    let image = sign_code(&vec![NOP; SMALL_CODE_WORDS]);
+    let folder = create_folder("measure-upstream", &[("index.nak", &image)]);
+    let build_router = || Router::new().query("/items", |_| Ok(Reply::bytes(Bytes::from(vec![7; ROUTE_REPLY_BYTES]))));
+    let embedded = LocalServer::start_with_router(&folder.path, &TEST_KEY, build_loopback_limits(), build_router());
+    let backend = Server::start_backend(&BackendOptions::new("127.0.0.1:0"), build_router())
+        .expect("a Router served as a backend");
+    let backend_address = SocketAddr::from((Ipv4Addr::LOCALHOST, backend.port()));
+    let gateway = LocalServer::start_with_upstream(&folder.path, &TEST_KEY, build_loopback_limits(), backend_address);
+    for (place, server) in [("embedded", &embedded), ("behind nakd --upstream", &gateway)] {
+        let remote = server.parse_link("/");
+        for (transport, transports) in TRANSPORTS {
+            let (net, loads) = connect_client(transports);
+            let mut ticket = 0;
+            let name = format!("net router query of 4 KiB on an open connection, {place}, {transport}");
+            measure(&name, "query", || {
+                for _ in 0..UPSTREAM_QUERIES {
+                    ticket += 1;
+                    send_route_query(&net, &remote, ticket);
+                    let LoadPayload::Call(result) = wait_for_result(&loads).1 else {
+                        panic!("a call ends with the result of a call");
+                    };
+                    assert_eq!(result.outcome, CQE_OUTCOME_OK);
+                }
+                UPSTREAM_QUERIES as u64
+            });
+        }
     }
 }
 

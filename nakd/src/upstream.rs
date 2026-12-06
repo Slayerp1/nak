@@ -1,16 +1,19 @@
 //! App-scoped upstream gateway parsing, prefix matching, request encoding, and response framing for `nakd`.
-//! Encodes forwarded `nak/1` requests with gateway metadata and tracks finite, capped, and streaming response lengths.
+//! Encodes forwarded `nak/1` requests with gateway metadata, reads that metadata back on the listener of a `Router`
+//! served as a backend, and tracks finite, capped, and streaming response lengths.
 #![forbid(unsafe_code)]
 
 use std::fmt;
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::str;
 
 use bytes::{BufMut, Bytes, BytesMut};
 
 use nak_abi::wire::{
-    MAX_ROUTE_LEN, NAK1_WIRE_VERSION, RequestHeader, ResponseHeader, WireError, is_valid_slug, validate_response_header,
+    MAX_ROUTE_LEN, META_PAIR_PREFIX_SIZE, MetaPairs, NAK_KEY_PREFIX, NAK1_WIRE_VERSION, RequestHeader, ResponseHeader,
+    WireError, is_valid_slug, validate_response_header,
 };
 
 use crate::catalog::Catalog;
@@ -21,11 +24,12 @@ pub(crate) const PAST_BODY_TEXT: &str = "a byte past the end of the response bod
 const REQUEST_SIZE: usize = size_of::<RequestHeader>();
 const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
 const MAX_READ_LEN: usize = 64 * 1024;
-const META_PAIR_PREFIX_SIZE: usize = 2 * size_of::<u16>();
 const CLIENT_IP_KEY: &[u8] = b"nak-client-ip";
 const EARLY_DATA_KEY: &[u8] = b"nak-early-data";
 const UNIX_SCHEME: &str = "unix:";
 const ADDRESS_FORMS: &str = "an IP address with a port (127.0.0.1:9001 or [::1]:9001) or unix:/absolute/path";
+const UPSTREAM_FLAG: &str = "--upstream";
+const LISTEN_FLAG: &str = "--listen";
 
 #[derive(Default)]
 pub(crate) struct Upstreams {
@@ -242,6 +246,62 @@ pub(crate) fn encode_request(head: &ForwardedHead<'_>) -> Bytes {
         bytes.put_slice(value);
     }
     bytes.freeze()
+}
+
+pub(crate) struct GatewayPairs {
+    pub(crate) client_ip: IpAddr,
+    pub(crate) is_early: bool,
+    pub(crate) client_len: usize,
+}
+
+/// Reads the gateway pairs of a forwarded metadata block that `validate_meta_bytes` passed. The pairs of the client
+/// end at the first `nak-` key. A pair of the client after it, a second known key, an `nak-early-data` other than `1`
+/// or a `nak-client-ip` that is missing or does not parse as an IP address returns `None`. Other `nak-` keys are
+/// skipped.
+pub(crate) fn read_gateway_pairs(meta: &[u8]) -> Option<GatewayPairs> {
+    let mut pairs = MetaPairs::new(meta);
+    let mut client_len = None;
+    let mut client_ip = None;
+    let mut is_early = false;
+    loop {
+        let pair_start = meta.len() - pairs.rest().len();
+        let Some(pair) = pairs.next() else {
+            break;
+        };
+        let (key, value) = pair.ok()?;
+        if key.starts_with(NAK_KEY_PREFIX) {
+            client_len.get_or_insert(pair_start);
+            match key {
+                CLIENT_IP_KEY if client_ip.is_none() => {
+                    client_ip = Some(str::from_utf8(value).ok()?.parse::<IpAddr>().ok()?);
+                }
+                EARLY_DATA_KEY if !is_early && value == b"1" => is_early = true,
+                CLIENT_IP_KEY | EARLY_DATA_KEY => return None,
+                _ => {}
+            }
+        } else if client_len.is_some() {
+            return None;
+        }
+    }
+    Some(GatewayPairs {
+        client_ip: client_ip?,
+        is_early,
+        client_len: client_len.unwrap_or(meta.len()),
+    })
+}
+
+// @SECURITY The routes read the client address from the pairs of the gateway, so a listener that another host reaches
+// would let that host name any client address
+pub(crate) fn parse_listen_address(text: &str) -> Result<UpstreamAddress, String> {
+    if let Some(path) = text.strip_prefix(UNIX_SCHEME) {
+        return parse_unix_address(LISTEN_FLAG, text, path);
+    }
+    match text.parse::<SocketAddr>() {
+        Ok(address) if address.ip().to_canonical().is_loopback() => Ok(UpstreamAddress::Ip(address)),
+        _ => Err(format!(
+            "{LISTEN_FLAG} '{text}' is not a loopback address with its port, and the listener binds 127.0.0.1:<port>, [::1]:<port> or a unix: path, since its routes trust the client address that nakd sends"
+        )),
+    }
 }
 
 #[rustfmt::skip]
@@ -473,48 +533,48 @@ fn check_prefix(prefix: &str) -> Result<(), &'static str> {
 
 fn parse_address(text: &str, address: &str) -> Result<UpstreamAddress, String> {
     if let Some(path) = address.strip_prefix(UNIX_SCHEME) {
-        return parse_unix_address(text, path);
+        return parse_unix_address(UPSTREAM_FLAG, text, path);
     }
     let Ok(socket) = address.parse::<SocketAddr>() else {
         return Err(format!(
-            "--upstream '{text}' has the address '{address}', and an upstream is {ADDRESS_FORMS}, since nakd does not resolve host names"
+            "{UPSTREAM_FLAG} '{text}' has the address '{address}', and an upstream is {ADDRESS_FORMS}, since nakd does not resolve host names"
         ));
     };
     if socket.port() == 0 {
         return Err(format!(
-            "--upstream '{text}' has port 0, and an upstream needs the port it listens on"
+            "{UPSTREAM_FLAG} '{text}' has port 0, and an upstream needs the port it listens on"
         ));
     }
     let ip = socket.ip().to_canonical();
     let is_broadcast = matches!(ip, IpAddr::V4(ip) if ip.is_broadcast());
     if ip.is_unspecified() || ip.is_multicast() || is_broadcast {
         return Err(format!(
-            "--upstream '{text}' has the address {ip}, which is unspecified, multicast or broadcast"
+            "{UPSTREAM_FLAG} '{text}' has the address {ip}, which is unspecified, multicast or broadcast"
         ));
     }
     Ok(UpstreamAddress::Ip(socket))
 }
 
 #[cfg(unix)]
-fn parse_unix_address(text: &str, path: &str) -> Result<UpstreamAddress, String> {
+fn parse_unix_address(flag: &str, text: &str, path: &str) -> Result<UpstreamAddress, String> {
     let path = Path::new(path);
     if !path.is_absolute() {
         return Err(format!(
-            "--upstream '{text}' has a relative unix: path, and a socket path starts with '/'"
+            "{flag} '{text}' has a relative unix: path, and a socket path starts with '/'"
         ));
     }
     if std::os::unix::net::SocketAddr::from_pathname(path).is_err() {
         return Err(format!(
-            "--upstream '{text}' has a unix: path that a socket address cannot hold (a NUL byte, or a length past the limit of this system)"
+            "{flag} '{text}' has a unix: path that a socket address cannot hold (a NUL byte, or a length past the limit of this system)"
         ));
     }
     Ok(UpstreamAddress::Unix(path.to_owned()))
 }
 
 #[cfg(not(unix))]
-fn parse_unix_address(text: &str, _path: &str) -> Result<UpstreamAddress, String> {
+fn parse_unix_address(flag: &str, text: &str, _path: &str) -> Result<UpstreamAddress, String> {
     Err(format!(
-        "--upstream '{text}' has a unix: address, and this system does not support Unix sockets"
+        "{flag} '{text}' has a unix: address, and this system does not support Unix sockets"
     ))
 }
 

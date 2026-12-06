@@ -682,7 +682,7 @@ fn an_upstream_of_single_bytes_to_a_tcp_stream_without_credit_leaves_the_mux_que
             fed += harness.feed_upstream(id, &reply[fed..(fed + 1)]);
         }
         events.extend(harness.pump_tcp(&mut client));
-        let queued = harness.core.tcp[&client.id].link.mux().queued_send_len(stream);
+        let queued = harness.core.mux_peer(client.id).link.mux().queued_send_len(stream);
         assert!(queued <= RESPONSE_SIZE + 1, "{queued}");
     }
     assert!(
@@ -738,7 +738,7 @@ fn the_unary_ops_keep_an_eighth_of_the_sockets_and_a_stream_at_its_share_answers
     let ip_cap = shared.ip_upstream_cap();
     let ip_share = (ip_cap - ip_cap / 8).max(MUX_MAX_STREAMS.min(ip_cap));
     let mut tcp = Client::connect(&mut harness, Transport::Tcp);
-    let peer_ip = harness.core.tcp.values().next().unwrap().guard.ip_counters().cloned();
+    let peer_ip = harness.core.mux_peers().next().unwrap().guard.ip_counters().cloned();
     let held = hold_ip_sockets(&shared, peer_ip.as_ref(), ip_share);
     let key = tcp.send(&mut harness, &build_request(WIRE_OP_STREAM, b"", b"/chat", b"", 0));
     assert_eq!(
@@ -1086,7 +1086,7 @@ fn four_uploads_of_16_mib_from_one_ip_read_their_heads_while_the_gates_are_close
         2,
         "two pass the gate, and two wait for the memory of the first two"
     );
-    let peer = harness.core.tcp.values().next().unwrap();
+    let peer = harness.core.mux_peers().next().unwrap();
     let paused = peer
         .exchanges
         .values()
@@ -1125,7 +1125,7 @@ fn four_uploads_of_16_mib_from_one_ip_read_their_heads_while_the_gates_are_close
     }
     assert_eq!(answered.len(), keys.len());
     for id in answered {
-        let ExchangeTarget::Tcp { stream_id, .. } = harness.core.jobs.upstreams.conns[&id].target else {
+        let ExchangeTarget::Link { stream_id, .. } = harness.core.jobs.upstreams.conns[&id].target else {
             unreachable!("a TCP client");
         };
         assert_eq!(
@@ -1231,7 +1231,7 @@ fn a_client_that_leaves_in_the_sent_phase_keeps_its_socket_slot_until_the_head_o
                     quic.connection.close(harness.now, VarInt::from_u32(0), Bytes::new());
                     harness.pump_quic(&mut quic);
                 }
-                Link::Tcp(tcp, _) => harness.core.handle_tcp_eof(tcp.id, harness.now),
+                Link::Tcp(tcp, _) => harness.core.handle_link_eof(tcp.id, harness.now),
             }
             harness.core.resume_memory_paused(harness.now);
             let row = format!("{transport:?} a head {has_head}");
@@ -1763,7 +1763,7 @@ fn an_action_dials_and_a_request_whose_client_stopped_or_left_ends_without_a_ret
                 quic.connection.close(harness.now, VarInt::from_u32(0), Bytes::new());
                 harness.pump_quic(&mut quic);
             }
-            Link::Tcp(tcp, _) => harness.core.handle_tcp_eof(tcp.id, harness.now),
+            Link::Tcp(tcp, _) => harness.core.handle_link_eof(tcp.id, harness.now),
         }
         harness.core.handle_upstream_eof(id, harness.now);
         assert_eq!(
@@ -1958,7 +1958,7 @@ fn a_stop_at_the_socket_gate_frees_the_request_and_its_deadline_does_not_fire_la
         let find_exchange = |harness: &Harness, client: &Client| -> Option<(bool, bool, Option<Instant>)> {
             let exchanges = match (&client.link, key) {
                 (Link::Quic(quic), Key::Quic(stream)) => harness.core.quic[&quic.handle].exchanges.get(&stream),
-                (Link::Tcp(tcp, _), Key::Tcp(stream)) => harness.core.tcp[&tcp.id].exchanges.get(&stream),
+                (Link::Tcp(tcp, _), Key::Tcp(stream)) => harness.core.mux_peer(tcp.id).exchanges.get(&stream),
                 _ => unreachable!("a key of the other transport"),
             };
             exchanges.map(|exchange| {
@@ -2014,7 +2014,7 @@ fn a_quiet_live_stream_closes_its_socket_on_every_path_that_drops_its_exchange()
             }
             (Link::Tcp(tcp, _), _) => {
                 let record = [&[0x17, 0x03, 0x03, 0x00, 0x20][..], &[0; 32]].concat();
-                harness.core.handle_tcp_bytes(tcp.id, &record, harness.now);
+                harness.core.handle_link_bytes(tcp.id, &record, harness.now);
             }
             (Link::Quic(quic), _) => {
                 let Key::Quic(stream) = key else {
@@ -2499,8 +2499,7 @@ impl Harness {
                 .map(|exchange| exchange.is_recv_done),
             Key::Tcp(stream) => self
                 .core
-                .tcp
-                .values()
+                .mux_peers()
                 .find_map(|peer| peer.exchanges.get(&stream))
                 .map(|exchange| exchange.is_recv_done),
         }

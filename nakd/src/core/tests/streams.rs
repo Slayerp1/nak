@@ -227,7 +227,7 @@ fn a_stop_after_the_stream_opened_frees_its_queue_and_its_writer_reads_closed() 
     let writer = hub.lock().unwrap().pop().unwrap();
     tcp.link.mux_mut().stop_recv(stream, ERR_CANCELLED);
     harness.pump_tcp(&mut tcp);
-    assert!(harness.core.tcp[&tcp.id].exchanges.is_empty());
+    assert!(harness.core.mux_peer(tcp.id).exchanges.is_empty());
     assert_eq!(writer.try_send_chunk(&b"x"[..]), Err(SendError::Closed));
 }
 
@@ -360,7 +360,7 @@ fn a_tcp_stream_without_credit_keeps_its_pushes_in_its_queue_and_sends_them_in_o
         }
         harness.pump_tcp(&mut tcp);
     }
-    let queued = harness.core.tcp[&tcp.id].link.mux().queued_send_len(stream);
+    let queued = harness.core.mux_peer(tcp.id).link.mux().queued_send_len(stream);
     assert!(queued <= RESPONSE_SIZE + 1, "{queued} bytes wait in the mux");
 
     tcp.link.mux_mut().grant_credit(stream, pushed.len() as u32);

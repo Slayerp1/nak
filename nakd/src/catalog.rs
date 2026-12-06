@@ -38,6 +38,7 @@ pub(crate) enum Route<'a> {
     NotFound,
 }
 
+#[derive(Default)]
 pub(crate) struct Catalog {
     /// Sorted by ascending slug so the root app (`""`) is first.
     apps: Vec<App>,

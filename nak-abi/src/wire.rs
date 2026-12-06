@@ -125,6 +125,11 @@ pub const MAX_UPSTREAM_META_LEN: usize = MAX_SQE_META_LEN + 256;
 pub const MAX_SQE_META_PAIRS: usize = 32;
 /// Maximum metadata pairs forwarded to a gateway, the pairs of a client and the two that `nakd` appends.
 pub const MAX_UPSTREAM_META_PAIRS: usize = MAX_SQE_META_PAIRS + 2;
+/// Byte length of the `(u16 key_len, u16 val_len)` prefix of one packed metadata pair.
+pub const META_PAIR_PREFIX_SIZE: usize = 2 * size_of::<u16>();
+/// Reserved metadata key prefix (`b"nak-"`) forbidden on client requests and used by `nakd` for gateway-injected
+/// pairs (such as `nak-client-ip` and `nak-early-data`) forwarded to `--upstream` backends.
+pub const NAK_KEY_PREFIX: &[u8] = b"nak-";
 /// Maximum request bytes submitted in one frame, which also caps any single request body.
 pub const MAX_SQE_SEND_BYTES_PER_FRAME: u32 = 16 * 1024 * 1024;
 /// Maximum total outgoing request bytes held across open calls of one guest instance before new calls fail with `Busy`.
@@ -191,8 +196,6 @@ const MUX_FIELD_BITS: u32 = 28;
 const CATALOG_COUNTS_SIZE: usize = 2 * size_of::<u32>();
 const CATALOG_ENTRY_PREFIX_SIZE: usize = 2 * size_of::<u16>() + size_of::<u32>();
 const CATALOG_PEER_PREFIX_SIZE: usize = size_of::<u16>();
-const META_PAIR_PREFIX_SIZE: usize = 2 * size_of::<u16>();
-const NAK_KEY_PREFIX: &[u8] = b"nak-";
 
 /// Fixed little-endian request header followed by the slug, route, metadata pairs, and request body.
 /// Forwarded gateway requests from `nakd` follow the upstream hop contract on `validate_upstream_request_header`.
@@ -411,6 +414,53 @@ pub enum MetaError {
     InvalidKey,
     /// Client metadata key started with the reserved `nak-` prefix.
     ReservedKey,
+}
+
+/// Iterator over packed little-endian `(u16 key_len, u16 val_len, key, val)` metadata pairs.
+///
+/// Yields `Ok((key, value))` for each complete pair without checking pair counts or key-character rules (call
+/// `validate_meta_bytes` first on untrusted input). A pair whose length runs past the end of the slice yields
+/// `Err(MetaError::Truncated)` and ends iteration.
+#[derive(Clone, Debug)]
+pub struct MetaPairs<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> MetaPairs<'a> {
+    /// Creates an iterator starting at the first byte of `bytes`.
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self { rest: bytes }
+    }
+
+    /// The bytes after the last pair yielded, empty once the iteration ended.
+    pub fn rest(&self) -> &'a [u8] {
+        self.rest
+    }
+}
+
+impl<'a> Iterator for MetaPairs<'a> {
+    type Item = Result<(&'a [u8], &'a [u8]), MetaError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let rest = core::mem::take(&mut self.rest);
+        let pair = rest
+            .split_first_chunk::<META_PAIR_PREFIX_SIZE>()
+            .and_then(|(lens, tail)| {
+                let (key, tail) = tail.split_at_checked(usize::from(read_u16(lens, 0)))?;
+                let (value, tail) = tail.split_at_checked(usize::from(read_u16(lens, 2)))?;
+                Some((key, value, tail))
+            });
+        Some(match pair {
+            Some((key, value, tail)) => {
+                self.rest = tail;
+                Ok((key, value))
+            }
+            None => Err(MetaError::Truncated),
+        })
+    }
 }
 
 /// Validation failure returned by `parse_catalog` on an untrusted `CatalogBody`.
@@ -672,19 +722,8 @@ pub fn validate_flight1_response_header(header: &Flight1ResponseHeader) -> Resul
 /// Upstreams validating forwarded metadata from `nakd` pass `MAX_UPSTREAM_META_PAIRS` and `false`.
 pub fn validate_meta_bytes(bytes: &[u8], max_pairs: usize, forbid_nak_prefix: bool) -> Result<usize, MetaError> {
     let mut pairs = 0;
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        let Some((lens, tail)) = rest.split_first_chunk::<META_PAIR_PREFIX_SIZE>() else {
-            return Err(MetaError::Truncated);
-        };
-        let key_len = usize::from(read_u16(lens, 0));
-        let value_len = usize::from(read_u16(lens, 2));
-        let Some((key, tail)) = tail.split_at_checked(key_len) else {
-            return Err(MetaError::Truncated);
-        };
-        let Some((_, tail)) = tail.split_at_checked(value_len) else {
-            return Err(MetaError::Truncated);
-        };
+    for pair in MetaPairs::new(bytes) {
+        let (key, _) = pair?;
         if pairs == max_pairs {
             return Err(MetaError::TooManyPairs);
         }
@@ -701,7 +740,6 @@ pub fn validate_meta_bytes(bytes: &[u8], max_pairs: usize, forbid_nak_prefix: bo
             return Err(MetaError::ReservedKey);
         }
         pairs += 1;
-        rest = tail;
     }
     Ok(pairs)
 }

@@ -1,9 +1,11 @@
-//! Sans-IO `nak/1` server state machine driving `quinn-proto` QUIC and the TLS-over-TCP credit mux on one I/O thread.
+//! Sans-IO `nak/1` server state machine driving `quinn-proto` QUIC, the TLS-over-TCP credit mux and the plain sockets of
+//! an `nakd --upstream` in front of a `Router` on one I/O thread.
 //! Callers supply `now` on every event so tests can drive the core deterministically without sockets or timers.
 #![forbid(unsafe_code)]
 
 mod exchange;
 mod gates;
+mod gateway;
 mod upstream_table;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -22,6 +24,7 @@ use quinn_proto::{
 };
 use rustls::ServerConnection;
 
+use nak_abi::delegation::NO_EXPIRATION_SECS;
 use nak_abi::wire::{
     ERR_BODY_IGNORED, ERR_BUSY, ERR_CANCELLED, ERR_PROTOCOL, MUX_INITIAL_REQ_STREAM_CREDIT, MUX_MAX_STREAMS,
     OUTCOME_GATEWAY_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT, ResponseHeader, TRANSPORT_ERR_BUSY,
@@ -39,19 +42,20 @@ use crate::limits::{
     QuicDecision, Refusal, RejectionReason, SharedLimits, TicketPlace, UPSTREAM_TIMEOUT,
 };
 use crate::router::{Router, RouterJob};
-use crate::startup::{ServerSizing, Site};
-use crate::static_files::{DiskRequest, StaticDir, StaticReader};
+use crate::startup::{ServerLimits, ServerSizing, Site};
+use crate::static_files::{DiskRequest, StaticReader};
 use crate::stream::StreamFeed;
 use crate::sync::{AtomicBool, Receiver, Sender, TryRecvError, Waker};
 use crate::upstream::{BodyStep, PAST_BODY_TEXT, UpstreamAddress, Upstreams};
 
 use exchange::{
-    Backlog, BodyFlow, Exchange, ExchangeMap, IdHasher, Response, Violation, answer_gate_timeouts,
-    calculate_counted_bytes, can_park_body, clear_pace_marks, collect_backlogs, find_body_deadline,
-    find_header_deadline, find_next_deadline, find_send_deadline, forget_if_done,
+    BodyFlow, Exchange, ExchangeMap, IdHasher, Origin, PaceJudge, Response, Violation, answer_gate_timeouts,
+    calculate_counted_bytes, can_park_body, find_body_deadline, find_header_deadline, find_next_deadline,
+    find_send_deadline, forget_if_done,
 };
 pub(crate) use gates::{Ask, Gate};
 use gates::{AskTest, GatePass, PeerGates, try_pass};
+use gateway::GatewayPeer;
 use upstream_table::{ConnPhase, DialState, Park, UpstreamConn, UpstreamEnd, UpstreamTable};
 
 #[cfg(any(test, fuzzing))]
@@ -59,7 +63,7 @@ pub use exchange::fuzz::check_request_head;
 
 pub(crate) const RESPONSE_CHUNK_SIZE: usize = 64 * 1024;
 pub(crate) const GATE_COUNT: usize = 5;
-const TCP_WRITE_BUDGET: usize = 256 * 1024;
+const LINK_WRITE_BUDGET: usize = 256 * 1024;
 const MAX_ENDPOINT_REPLIES: usize = 512;
 const TIMER_FLOOR: Duration = Duration::from_millis(1);
 const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
@@ -76,15 +80,34 @@ const SENT_PACKET_RECORD_BYTES: usize = 208;
 /// The payload of a packet in flight that the charge of the records counts by, the smallest QUIC datagram.
 const SENT_PACKET_PAYLOAD_BYTES: usize = 1200;
 
+/// A stream socket of one I/O thread, a TLS mux of a client or a socket of the gateway, numbered by a counter that
+/// does not reuse a value.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct TcpId(pub(crate) usize);
+pub(crate) struct LinkId(pub(crate) usize);
+
+/// A link that `accept_link` admitted, with the room of its first read.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AcceptedLink {
+    pub(crate) id: LinkId,
+    pub(crate) read_room: usize,
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum TcpState {
-    Open,
-    Blocked,
-    /// Connection was removed from the core and its socket should close.
+pub(crate) enum LinkState {
+    Open(LinkRead),
+    /// The socket blocked before the link wrote all it holds, so the link waits for its writable readiness.
+    Blocked(LinkRead),
+    /// The link was removed from the core and its socket closes.
     Closed,
+}
+
+/// The next read of a link that stays after a flush.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinkRead {
+    /// The bytes the next read takes, `usize::MAX` on a TLS mux.
+    pub(crate) room: usize,
+    /// The room grew from zero, so the loop reads the link without waiting for its readiness.
+    pub(crate) needs_read: bool,
 }
 
 /// An upstream socket of one I/O thread, numbered by a counter that does not reuse a value.
@@ -124,10 +147,9 @@ pub(crate) enum ExchangeTarget {
         generation: u64,
         stream_id: StreamId,
     },
-    Tcp {
-        id: TcpId,
-        stream_id: u32,
-    },
+    /// A stream of a TLS mux, or a request of a socket of the gateway by its number, so a completion of an earlier
+    /// request finds no exchange. Link ids only grow, so a late completion does not reach another socket.
+    Link { id: LinkId, stream_id: u32 },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -154,6 +176,7 @@ pub(crate) struct RequestHead {
     pub(crate) meta         : Box<[u8]>,
     pub(crate) content_type : u16,
     pub(crate) is_0rtt      : bool,
+    pub(crate) peer_ip      : IpAddr,
 }
 
 impl RequestHead {
@@ -300,17 +323,15 @@ impl BodyOutcome {
     }
 }
 
-/// Shared endpoint, QUIC, TLS, static root, routes, and admission state across server I/O threads.
+/// Shared endpoint, QUIC, TLS, routes, and admission state across server I/O threads.
 #[rustfmt::skip]
 #[derive(Clone)]
 pub(crate) struct ServerConfigs {
-    pub(crate) endpoint   : Arc<EndpointConfig>,
-    pub(crate) quic       : Arc<quinn_proto::ServerConfig>,
-    pub(crate) tcp        : Arc<rustls::ServerConfig>,
-    pub(crate) static_dir : Arc<StaticDir>,
-    pub(crate) router     : Arc<Router>,
-    pub(crate) upstreams  : Arc<Upstreams>,
-    pub(crate) shared     : Arc<SharedLimits>,
+    pub(crate) endpoint  : Arc<EndpointConfig>,
+    pub(crate) kind      : ServerKind,
+    pub(crate) router    : Arc<Router>,
+    pub(crate) upstreams : Arc<Upstreams>,
+    pub(crate) shared    : Arc<SharedLimits>,
 }
 
 impl ServerConfigs {
@@ -338,20 +359,60 @@ impl ServerConfigs {
         let shared = SharedLimits::new(site.limits, sizing, site.not_after, site.startup_secs);
         Ok(Self {
             endpoint: Arc::new(EndpointConfig::default()),
-            quic,
-            tcp,
-            static_dir: site.static_dir.clone(),
+            kind: ServerKind::Front(PublicConfigs { quic, tcp }),
             router,
             upstreams: site.upstreams.clone(),
             shared,
         })
     }
+
+    /// The configs of a `Router` served as a backend, whose limits do not expire with a delegation, with the sizing
+    /// that `ServerSizing::calculate_backend` gives its counts.
+    pub(crate) fn build_backend(
+        limits: ServerLimits,
+        io_workers: usize,
+        open_file_limit: Option<u64>,
+        router_workers: usize,
+        startup_secs: u64,
+        router: Router,
+    ) -> Result<BackendSetup, String> {
+        router.check_backend()?;
+        let sizing = ServerSizing::calculate_backend(&limits, io_workers, open_file_limit, router_workers)?;
+        let configs = Self {
+            endpoint: Arc::new(EndpointConfig::default()),
+            kind: ServerKind::Backend,
+            router: Arc::new(router),
+            upstreams: Arc::default(),
+            shared: SharedLimits::new(limits, &sizing, NO_EXPIRATION_SECS, startup_secs),
+        };
+        Ok(BackendSetup { configs, sizing })
+    }
+}
+
+/// The configs of a `Router` served as a backend and the sizing they were built from.
+pub(crate) struct BackendSetup {
+    pub(crate) configs: ServerConfigs,
+    pub(crate) sizing: ServerSizing,
+}
+
+/// What a server serves, the links it accepts and the configs they take. `Front` faces clients over QUIC and over a TLS
+/// mux on TCP. `Backend` serves a `Router` behind `nakd --upstream`, whose links are the sockets of the gateway.
+#[derive(Clone)]
+pub(crate) enum ServerKind {
+    Front(PublicConfigs),
+    Backend,
+}
+
+#[derive(Clone)]
+pub(crate) struct PublicConfigs {
+    pub(crate) quic: Arc<quinn_proto::ServerConfig>,
+    pub(crate) tcp: Arc<rustls::ServerConfig>,
 }
 
 #[rustfmt::skip]
 pub(crate) struct ServerCore {
     backends           : Backends,
-    tcp_config         : Arc<rustls::ServerConfig>,
+    kind               : ServerKind,
     jobs               : JobQueues,
     endpoint           : Endpoint,
     quic               : HashMap<ConnectionHandle, QuicPeer, BuildHasherDefault<IdHasher>>,
@@ -359,10 +420,10 @@ pub(crate) struct ServerCore {
     /// Active QUIC connections with pending transmits, rotated one batch per `poll_transmit` call for fairness.
     ready_quic         : VecDeque<(ConnectionHandle, u64)>,
     received_quic      : Vec<ConnectionHandle>,
-    tcp                : HashMap<TcpId, TcpPeer>,
-    next_tcp_id        : usize,
-    ready_tcp          : VecDeque<TcpId>,
-    credit_paused      : BTreeSet<TcpId>,
+    links              : HashMap<LinkId, LinkPeer>,
+    next_link_id       : usize,
+    ready_links        : VecDeque<LinkId>,
+    credit_paused      : BTreeSet<LinkId>,
     timers             : BTreeSet<(Instant, PeerTarget)>,
     endpoint_replies   : VecDeque<(Transmit, Vec<u8>)>,
     next_from_endpoint : bool,
@@ -380,7 +441,7 @@ impl ServerCore {
                 router: configs.router.clone(),
                 upstreams: configs.upstreams.clone(),
             },
-            tcp_config: configs.tcp.clone(),
+            kind: configs.kind.clone(),
             jobs: JobQueues {
                 shared: configs.shared.clone(),
                 worker,
@@ -395,14 +456,22 @@ impl ServerCore {
                 #[cfg(test)]
                 tries: 0,
             },
-            endpoint: Endpoint::new(configs.endpoint.clone(), Some(configs.quic.clone()), allow_mtud, None),
+            endpoint: Endpoint::new(
+                configs.endpoint.clone(),
+                match &configs.kind {
+                    ServerKind::Front(public) => Some(public.quic.clone()),
+                    ServerKind::Backend => None,
+                },
+                allow_mtud,
+                None,
+            ),
             quic: HashMap::default(),
             next_quic_gen: 0,
             ready_quic: VecDeque::new(),
             received_quic: Vec::new(),
-            tcp: HashMap::new(),
-            next_tcp_id: 0,
-            ready_tcp: VecDeque::new(),
+            links: HashMap::new(),
+            next_link_id: 0,
+            ready_links: VecDeque::new(),
             credit_paused: BTreeSet::new(),
             timers: BTreeSet::new(),
             endpoint_replies: VecDeque::new(),
@@ -421,16 +490,28 @@ impl ServerCore {
         self.jobs.pending.pop_front()
     }
 
-    pub(crate) fn ready_tcp_len(&self) -> usize {
-        self.ready_tcp.len()
+    pub(crate) fn ready_links_len(&self) -> usize {
+        self.ready_links.len()
     }
 
-    pub(crate) fn has_ready_tcp(&self) -> bool {
-        !self.ready_tcp.is_empty()
+    pub(crate) fn has_ready_links(&self) -> bool {
+        !self.ready_links.is_empty()
     }
 
-    pub(crate) fn schedule_tcp_flush(&mut self, id: TcpId) {
-        self.enqueue_tcp(id);
+    pub(crate) fn schedule_link_flush(&mut self, id: LinkId) {
+        self.enqueue_link(id);
+    }
+
+    /// Asserts after a flush that each link a loop holds keeps its peer here or its id on the ready queue, so the loop
+    /// flushes a link whose peer went, reads `LinkState::Closed` and closes its socket.
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn check_links(&self, held: impl IntoIterator<Item = LinkId>) {
+        for id in held {
+            assert!(
+                self.links.contains_key(&id) || self.ready_links.contains(&id),
+                "{id:?} lost its peer and holds no place on the ready queue, so its socket stays in the loop"
+            );
+        }
     }
 
     /// Hands one datagram of a receive batch to its connection and marks that connection, so `drive_received` drives
@@ -577,182 +658,120 @@ impl ServerCore {
         None
     }
 
-    pub(crate) fn accept_tcp(&mut self, remote: SocketAddr, now: Instant) -> Option<TcpId> {
-        let ip_key = IpKey::from_ip(remote.ip());
-        let guard = match self.jobs.shared.admit_tcp(ip_key, now) {
-            Ok(guard) => guard,
+    /// Admits the socket of a listener, a TLS connection of a client on a server that faces clients and a socket of the
+    /// gateway on a `Router` served as a backend. A socket of a Unix listener comes without `remote`, and a server that
+    /// faces clients drops a socket without `remote`.
+    pub(crate) fn accept_link(&mut self, remote: Option<SocketAddr>, now: Instant) -> Option<AcceptedLink> {
+        let admitted = match &self.kind {
+            ServerKind::Front(public) => {
+                let remote = remote?;
+                let tcp_config = public.tcp.clone();
+                (self.jobs.shared.admit_tcp(IpKey::from_ip(remote.ip()), now))
+                    .map(|guard| LinkKind::Mux(MuxPeer::new(tcp_config, guard, remote.ip(), now)))
+            }
+            ServerKind::Backend => {
+                (self.jobs.shared.admit_gateway()).map(|guard| LinkKind::Gateway(GatewayPeer::new(guard)))
+            }
+        };
+        let kind = match admitted {
+            Ok(kind) => kind,
             Err(reason) => {
                 self.jobs.record_rejection(reason, now);
                 return None;
             }
         };
-        let tls = ServerConnection::new(self.tcp_config.clone())
-            .expect("a config built by build_server_tls_config opens a connection");
-        let id = TcpId(self.next_tcp_id);
-        self.next_tcp_id += 1;
-        let link = TlsMux::new(tls, now);
-        self.tcp.insert(
+        let id = LinkId(self.next_link_id);
+        self.next_link_id += 1;
+        let read_room = kind.calculate_read_room();
+        self.links.insert(
             id,
-            TcpPeer {
-                link,
-                exchanges: ExchangeMap::default(),
-                gates: PeerGates::new(ip_key),
-                tracked_send: Arc::new(AtomicUsize::new(0)),
-                guard,
-                remote_ip: remote.ip(),
-                handshake_deadline: Some(now + HANDSHAKE_TIMEOUT),
+            LinkPeer {
                 queued_flush: false,
                 armed_deadline: None,
+                kind,
             },
         );
-        self.sync_tcp_timer(id);
-        Some(id)
+        self.sync_link_timer(id);
+        Some(AcceptedLink { id, read_room })
     }
 
-    pub(crate) fn handle_tcp_bytes(&mut self, id: TcpId, bytes: &[u8], now: Instant) -> bool {
-        self.pause_tcp_credit(id);
-        let is_open = {
-            let Some(peer) = self.tcp.get_mut(&id) else {
-                return false;
-            };
-            let mut events = Vec::new();
-            let fed = peer.link.feed_tls(bytes, now, &mut events);
-            if peer.link.is_ready() {
-                peer.handshake_deadline = None;
+    /// Takes the bytes of a read of the link. Returns the room of its next read, or `None` once the link closes or
+    /// waits for its flush to close.
+    pub(crate) fn handle_link_bytes(&mut self, id: LinkId, bytes: &[u8], now: Instant) -> Option<usize> {
+        let link = self.links.get_mut(&id)?;
+        let taken = match &mut link.kind {
+            LinkKind::Mux(peer) => {
+                let is_open = peer.feed_tls(id, bytes, &self.backends, &mut self.jobs, &mut self.credit_paused, now);
+                Ok(is_open.then_some(usize::MAX))
             }
-            // @SECURITY A stream stopped in the batch that opened it or completed its head costs the parse of its head
-            // and no start, as on QUIC, where the reset and the `STOP` reach the core before the head
-            let stopped: Option<HashSet<u32>> = events
-                .iter()
-                .any(|event| matches!(event, MuxEvent::Stopped { .. }))
-                .then(|| {
-                    events
-                        .iter()
-                        .filter_map(|event| match event {
-                            MuxEvent::Stopped { stream_id, .. } => Some(*stream_id),
-                            _ => None,
-                        })
-                        .collect()
-                });
-            let mut has_violation = false;
-            for event in events {
-                if peer
-                    .handle_event(id, event, stopped.as_ref(), &self.backends, &mut self.jobs, now)
-                    .is_err()
-                {
-                    peer.close();
-                    self.jobs.record_rejection(RejectionReason::ProtocolError, now);
-                    has_violation = true;
-                    break;
-                }
-            }
-            if !has_violation {
-                match fed {
-                    Ok(()) => {}
-                    // rustls already queued the fatal alert record, which flushes on the next poll without sending close_notify
-                    Err(TlsMuxError::Tls(_)) => {
-                        peer.exchanges.clear();
-                        self.jobs.record_rejection(RejectionReason::TlsOrAlpn, now);
-                    }
-                    Err(TlsMuxError::NoApplicationProtocol) => {
-                        peer.close();
-                        self.jobs.record_rejection(RejectionReason::TlsOrAlpn, now);
-                    }
-                    Err(TlsMuxError::Mux(MuxError::Protocol(_))) => {
-                        peer.close();
-                        self.jobs.record_rejection(RejectionReason::ProtocolError, now);
-                    }
-                    Err(_) => peer.close(),
-                }
-            }
-            peer.sync_memory();
-            !peer.link.is_closing()
+            LinkKind::Gateway(peer) => peer.take(id, bytes, &self.backends, &mut self.jobs, now).map(|()| {
+                peer.sync_memory();
+                Some(peer.calculate_read_room())
+            }),
         };
-        self.pause_tcp_credit(id);
+        let Ok(read_room) = taken else {
+            self.jobs.record_rejection(RejectionReason::ProtocolError, now);
+            self.close_link(id);
+            self.resume_memory_paused(now);
+            return None;
+        };
         self.resume_memory_paused(now);
-        self.sync_tcp_timer(id);
-        self.enqueue_tcp(id);
-        is_open
+        self.sync_link_timer(id);
+        self.enqueue_link(id);
+        read_room
     }
 
-    pub(crate) fn handle_tcp_eof(&mut self, id: TcpId, now: Instant) {
-        self.remove_tcp(id);
+    pub(crate) fn handle_link_eof(&mut self, id: LinkId, now: Instant) {
+        self.remove_link(id);
         self.resume_memory_paused(now);
     }
 
-    pub(crate) fn poll_ready_tcp(&mut self) -> Option<TcpId> {
-        while let Some(id) = self.ready_tcp.pop_front() {
-            match self.tcp.get_mut(&id) {
-                Some(peer) if peer.queued_flush => {
-                    peer.queued_flush = false;
+    pub(crate) fn poll_ready_link(&mut self) -> Option<LinkId> {
+        while let Some(id) = self.ready_links.pop_front() {
+            match self.links.get_mut(&id) {
+                Some(link) if link.queued_flush => {
+                    link.queued_flush = false;
                     return Some(id);
                 }
                 Some(_) => {}
-                // Yield removed connections (such as idle timeouts) so `IoLoop` closes and deregisters their socket
+                // Yield the links that `close_link` removed so `IoLoop` closes and deregisters their socket
                 None => return Some(id),
             }
         }
         None
     }
 
-    pub(crate) fn poll_tcp_bytes(&mut self, id: TcpId, socket: &mut dyn Write, now: Instant) -> TcpState {
-        let mut hit_budget = false;
+    /// Writes the pending bytes of the link into `socket`. A link that stays carries the room of its next read.
+    pub(crate) fn poll_link_bytes(&mut self, id: LinkId, socket: &mut dyn Write, now: Instant) -> LinkState {
+        let Some(link) = self.links.get_mut(&id) else {
+            return LinkState::Closed;
+        };
+        link.queued_flush = false;
         // The drained parts of a stream that the peer could not take over drop after the peer counts their bytes
         let mut parts = Vec::new();
-        let state = {
-            let Some(peer) = self.tcp.get_mut(&id) else {
-                return TcpState::Closed;
-            };
-            peer.queued_flush = false;
-            if !peer.link.is_closing() {
-                peer.refill_responses(id, &mut self.jobs, &mut parts, now);
-                peer.sync_memory();
-            }
-            let mut budget_left = TCP_WRITE_BUDGET;
-            let written = loop {
-                match peer
-                    .link
-                    .write_tls_bounded(&mut self.scratch, socket, now, &mut budget_left)
-                {
-                    Ok(true) => {
-                        hit_budget = true;
-                        break Ok(());
-                    }
-                    Ok(false) => {
-                        peer.sync_memory();
-                        if peer.link.is_closing() || !peer.refill_responses(id, &mut self.jobs, &mut parts, now) {
-                            break Ok(());
-                        }
-                        peer.sync_memory();
-                        if budget_left == 0 {
-                            hit_budget = true;
-                            break Ok(());
-                        }
-                    }
-                    Err(error) => break Err(error),
-                }
-            };
-            // @SECURITY Drop closing connections immediately if the socket blocks or errors so a stalled peer cannot pin state
-            match written {
-                Ok(()) if !peer.link.is_closing() => TcpState::Open,
-                Err(error) if error.kind() == ErrorKind::WouldBlock && !peer.link.is_closing() => TcpState::Blocked,
-                _ => TcpState::Closed,
-            }
+        let flush = match &mut link.kind {
+            LinkKind::Mux(peer) => peer.flush_tls(
+                id,
+                socket,
+                &mut self.scratch,
+                &mut self.jobs,
+                &mut self.credit_paused,
+                &mut parts,
+                now,
+            ),
+            LinkKind::Gateway(peer) => peer.flush(socket, &mut parts),
         };
-        if state == TcpState::Closed {
-            self.remove_tcp(id);
+        if flush.state == LinkState::Closed {
+            self.remove_link(id);
         } else {
-            if let Some(peer) = self.tcp.get_mut(&id) {
-                peer.sync_memory();
+            if flush.needs_flush {
+                self.enqueue_link(id);
             }
-            if hit_budget && state == TcpState::Open {
-                self.enqueue_tcp(id);
-            }
-            self.sync_tcp_timer(id);
-            self.pause_tcp_credit(id);
+            self.sync_link_timer(id);
         }
+        drop(parts);
         self.resume_memory_paused(now);
-        state
+        flush.state
     }
 
     pub(crate) fn handle_completion(&mut self, completion: Completion, now: Instant) {
@@ -1056,59 +1075,7 @@ impl ServerCore {
                         self.drive_quic(handle, now, floor);
                     }
                 }
-                PeerTarget::Tcp(id) => {
-                    let Some(peer) = self.tcp.get_mut(&id) else {
-                        continue;
-                    };
-                    peer.armed_deadline = None;
-                    if peer.link.is_closing() {
-                        continue;
-                    }
-                    let answered = answer_gate_timeouts(&mut peer.exchanges, &self.jobs.shared, now);
-                    for timeout in &answered {
-                        if timeout.stops_body
-                            && let Some(exchange) = peer.exchanges.get_mut(&timeout.key)
-                            && !exchange.is_recv_done
-                        {
-                            peer.link.mux_mut().stop_recv(timeout.key, ERR_BODY_IGNORED);
-                            exchange.end_recv();
-                        }
-                    }
-                    let has_answers = !answered.is_empty();
-                    let mut has_stalled = false;
-                    let timeout_reason = if peer.handshake_deadline.is_some_and(|due| now >= due) {
-                        Some(Some(RejectionReason::HandshakeTimeout))
-                    } else if peer.find_header_deadline().is_some_and(|due| now >= due) {
-                        Some(Some(RejectionReason::HeaderTimeout))
-                    } else if find_body_deadline(&peer.exchanges).is_some_and(|due| now >= due)
-                        || peer.link.write_stall_deadline().is_some_and(|due| now >= due)
-                    {
-                        Some(None)
-                    } else {
-                        match peer.link.mux_mut().handle_timeout(now) {
-                            Ok(is_stalled) => {
-                                has_stalled = is_stalled;
-                                None
-                            }
-                            Err(_) => Some(None),
-                        }
-                    };
-                    if let Some(reason) = timeout_reason {
-                        self.remove_tcp(id);
-                        self.ready_tcp.push_back(id);
-                        if let Some(reason) = reason {
-                            self.jobs.record_rejection(reason, now);
-                        }
-                    } else {
-                        if has_stalled {
-                            peer.end_stalled_sends();
-                        }
-                        if has_answers || has_stalled {
-                            self.enqueue_tcp(id);
-                        }
-                        self.sync_tcp_timer(id);
-                    }
-                }
+                PeerTarget::Link(id) => self.handle_link_timeout(id, now),
             }
         }
         while let Some(&(at, id)) = self.jobs.upstreams.deadlines.first() {
@@ -1127,6 +1094,35 @@ impl ServerCore {
 
     pub(crate) fn resume_memory_paused(&mut self, now: Instant) {
         self.resume_memory_paused_with_floor(now, None);
+    }
+
+    fn handle_link_timeout(&mut self, id: LinkId, now: Instant) {
+        let Some(link) = self.links.get_mut(&id) else {
+            return;
+        };
+        link.armed_deadline = None;
+        let timeout = match &mut link.kind {
+            LinkKind::Mux(peer) => peer.handle_timeout(&self.jobs.shared, now),
+            LinkKind::Gateway(peer) => peer.handle_timeout(&self.jobs.shared, now),
+        };
+        self.settle_link_timeout(id, timeout, now);
+    }
+
+    fn settle_link_timeout(&mut self, id: LinkId, timeout: LinkTimeout, now: Instant) {
+        match timeout {
+            LinkTimeout::Open { needs_flush } => {
+                if needs_flush {
+                    self.enqueue_link(id);
+                }
+                self.sync_link_timer(id);
+            }
+            LinkTimeout::Close(reason) => {
+                self.close_link(id);
+                if let Some(reason) = reason {
+                    self.jobs.record_rejection(reason, now);
+                }
+            }
+        }
     }
 
     /// Applies a completion to its exchange. The peer takes over the count of a reply before it counts the reply, so
@@ -1166,25 +1162,33 @@ impl ServerCore {
                     self.resume_memory_paused(now);
                 }
             }
-            ExchangeTarget::Tcp { id, stream_id } => {
-                let is_live = match self.tcp.get_mut(&id) {
-                    Some(peer) if !peer.link.is_closing() => {
+            ExchangeTarget::Link { id, stream_id } => {
+                let closes = match self.links.get_mut(&id).filter(|link| link.is_live()) {
+                    Some(link) => {
                         if let Some(reply) = &mut reply {
-                            peer.guard.absorb(reply);
+                            link.guard_mut().absorb(reply);
                         }
-                        peer.finish_body(stream_id, outcome);
-                        peer.sync_memory();
+                        let closes = match &mut link.kind {
+                            LinkKind::Mux(peer) => {
+                                peer.finish_body(stream_id, outcome);
+                                false
+                            }
+                            LinkKind::Gateway(peer) => peer.finish_body(stream_id, outcome),
+                        };
+                        link.sync_memory();
                         drop(reply);
-                        true
+                        Some(closes)
                     }
-                    _ => {
+                    None => {
                         drop(outcome);
                         drop(reply);
-                        false
+                        None
                     }
                 };
-                if is_live {
-                    self.enqueue_tcp(id);
+                match closes {
+                    Some(true) => self.close_link(id),
+                    Some(false) => self.enqueue_link(id),
+                    None => {}
                 }
                 self.resume_memory_paused(now);
             }
@@ -1207,7 +1211,7 @@ impl ServerCore {
                 peer.write_stream(handle, stream_id, &mut self.jobs, now, false);
                 self.drive_quic_and_resume(handle, now);
             }
-            ExchangeTarget::Tcp { id, .. } => self.enqueue_tcp(id),
+            ExchangeTarget::Link { id, .. } => self.enqueue_link(id),
         }
     }
 
@@ -1316,23 +1320,19 @@ impl ServerCore {
                 if peer.generation != generation || peer.connection.is_closed() {
                     return;
                 }
-                let peer_ip = peer.connection.remote_address().ip();
                 if let Some(exchange) = peer.exchanges.get_mut(&stream_id) {
-                    exchange.pass_gate(pass, target, peer_ip, &mut self.jobs, now);
+                    exchange.pass_gate(pass, target, &mut self.jobs, now);
                 }
                 peer.sync_memory();
             }
-            ExchangeTarget::Tcp { id, stream_id } => {
-                let Some(peer) = self.tcp.get_mut(&id) else {
+            ExchangeTarget::Link { id, stream_id } => {
+                let Some(link) = self.links.get_mut(&id).filter(|link| link.is_live()) else {
                     return;
                 };
-                if peer.link.is_closing() {
-                    return;
+                if let Some(exchange) = link.exchanges_mut().get_mut(&stream_id) {
+                    exchange.pass_gate(pass, target, &mut self.jobs, now);
                 }
-                if let Some(exchange) = peer.exchanges.get_mut(&stream_id) {
-                    exchange.pass_gate(pass, target, peer.remote_ip, &mut self.jobs, now);
-                }
-                peer.sync_memory();
+                link.sync_memory();
             }
         }
         if is_answer {
@@ -1429,10 +1429,10 @@ impl ServerCore {
             .jobs
             .addresses
             .get_mut(&key)
-            .map(|entry| mem::take(&mut entry.paused_tcp))
+            .map(|entry| mem::take(&mut entry.paused_mux))
             .unwrap_or_default();
         for id in paused {
-            self.settle_tcp_credit(id);
+            self.settle_mux_credit(id);
         }
         if self.jobs.addresses.get(&key).is_some_and(AddressEntry::is_empty) {
             self.jobs.addresses.remove(&key);
@@ -1450,51 +1450,15 @@ impl ServerCore {
             return;
         }
         for id in mem::take(&mut self.credit_paused) {
-            self.settle_tcp_credit(id);
+            self.settle_mux_credit(id);
         }
     }
 
-    /// Puts a TCP connection whose credit is paused where it waits, in `credit_paused` at the cap or in the entry of
-    /// its address at its share, each after the bit of this thread and a second read, and frees it otherwise.
-    fn settle_tcp_credit(&mut self, id: TcpId) {
-        let worker = self.jobs.worker;
-        let Some(peer) = self
-            .tcp
-            .get_mut(&id)
-            .filter(|peer| !peer.link.is_closing() && peer.link.mux().is_credit_paused())
-        else {
-            return;
-        };
-        self.jobs.count_try();
-        let shared = &self.jobs.shared;
-        if shared.is_over_memory_cap() {
-            shared.arm_credit_wait(worker);
-            if shared.is_over_memory_cap() {
-                self.credit_paused.insert(id);
-                return;
-            }
-        }
-        if let Some(ip) = peer.guard.ip_counters()
-            && shared.is_ip_over_memory(ip)
+    fn settle_mux_credit(&mut self, id: LinkId) {
+        if let Some(peer) = self.links.get_mut(&id).and_then(LinkPeer::mux_mut)
+            && peer.settle_credit(id, &mut self.jobs, &mut self.credit_paused)
         {
-            shared.arm_address_wait(ip, worker);
-            if shared.is_ip_over_memory(ip) {
-                let key = peer.gates.ip_key;
-                self.jobs.addresses.entry(key).or_default().paused_tcp.insert(id);
-                return;
-            }
-        }
-        let mux = peer.link.mux_mut();
-        mux.set_credit_paused(false);
-        let now = mux.last_activity();
-        for (&stream_id, exchange) in &mut peer.exchanges {
-            if exchange.expected_len.is_some() && !exchange.is_recv_done && !exchange.is_body_parked() {
-                let window = exchange.raise_request_window(0);
-                mux.on_bytes_consumed(stream_id, 0, window, false, now);
-            }
-        }
-        if peer.link.mux().has_pending_write() {
-            self.enqueue_tcp(id);
+            self.enqueue_link(id);
         }
     }
 
@@ -1547,7 +1511,7 @@ impl ServerCore {
     }
 
     fn has_peer(&self) -> bool {
-        !self.quic.is_empty() || !self.tcp.is_empty()
+        !self.quic.is_empty() || !self.links.is_empty()
     }
 
     fn check_parked_asks(&self, parked: &[bool; GATE_COUNT], now: Instant, window: u64) -> [Option<usize>; GATE_COUNT] {
@@ -1558,12 +1522,12 @@ impl ServerCore {
             .values()
             .filter(|peer| !peer.connection.is_closed())
             .flat_map(|peer| peer.exchanges.values().map(|exchange| (exchange, &peer.guard)));
-        let tcp = self
-            .tcp
+        let links = self
+            .links
             .values()
-            .filter(|peer| !peer.link.is_closing())
-            .flat_map(|peer| peer.exchanges.values().map(|exchange| (exchange, &peer.guard)));
-        for (exchange, guard) in quic.chain(tcp) {
+            .filter(|link| link.is_live())
+            .flat_map(|link| link.exchanges().values().map(|exchange| (exchange, link.guard())));
+        for (exchange, guard) in quic.chain(links) {
             let Some(ticket) = self.find_flow_ticket(exchange) else {
                 continue;
             };
@@ -1607,14 +1571,17 @@ impl ServerCore {
                 self.drive_quic(handle, now, floor);
             }
         }
-        let ids: Vec<TcpId> = self.tcp.keys().copied().collect();
+        let ids: Vec<LinkId> = self.links.keys().copied().collect();
         for id in ids {
-            let Some(peer) = self.tcp.get_mut(&id) else {
+            let Some(link) = self.links.get_mut(&id) else {
                 continue;
             };
-            if peer.judge_exchanges(&self.jobs.shared, now, is_fresh) {
-                self.sync_tcp_timer(id);
-                self.enqueue_tcp(id);
+            let verdict = match &mut link.kind {
+                LinkKind::Mux(peer) => peer.judge_exchanges(&self.jobs.shared, now, is_fresh),
+                LinkKind::Gateway(peer) => peer.judge_exchanges(&self.jobs.shared, now, is_fresh),
+            };
+            if !matches!(verdict, LinkTimeout::Open { needs_flush: false }) {
+                self.settle_link_timeout(id, verdict, now);
             }
         }
     }
@@ -1634,9 +1601,9 @@ impl ServerCore {
                     .filter(|peer| peer.generation == generation && !peer.connection.is_closed())?;
                 (peer.exchanges.get(&stream_id)?, &peer.guard)
             }
-            ExchangeTarget::Tcp { id, stream_id } => {
-                let peer = self.tcp.get(&id).filter(|peer| !peer.link.is_closing())?;
-                (peer.exchanges.get(&stream_id)?, &peer.guard)
+            ExchangeTarget::Link { id, stream_id } => {
+                let link = self.links.get(&id).filter(|link| link.is_live())?;
+                (link.exchanges().get(&stream_id)?, link.guard())
             }
         };
         let id = self.find_flow_ticket(exchange)?.id();
@@ -1672,7 +1639,7 @@ impl ServerCore {
                 .filter(|peer| peer.generation == generation)?
                 .exchanges
                 .get_mut(&stream_id)?,
-            ExchangeTarget::Tcp { id, stream_id } => self.tcp.get_mut(&id)?.exchanges.get_mut(&stream_id)?,
+            ExchangeTarget::Link { id, stream_id } => self.links.get_mut(&id)?.exchanges_mut().get_mut(&stream_id)?,
         };
         if let BodyFlow::Upstream(handle) = &exchange.body_flow {
             let conn = self.jobs.upstreams.conns.get_mut(&handle.id)?;
@@ -1708,28 +1675,17 @@ impl ServerCore {
                 }
                 self.drive_quic(handle, now, floor);
             }
-            ExchangeTarget::Tcp { id, stream_id } => {
-                let Some(peer) = self.tcp.get_mut(&id) else {
-                    return;
-                };
-                if peer.link.is_closing() {
-                    return;
+            ExchangeTarget::Link { id, stream_id } => {
+                match self.links.get_mut(&id).map(|link| &mut link.kind) {
+                    Some(LinkKind::Mux(peer)) if !peer.link.is_closing() => {
+                        peer.resume_promoted_body(id, stream_id, &mut self.jobs, now);
+                    }
+                    Some(LinkKind::Gateway(peer)) => peer.resume_promoted_body(id, stream_id, &mut self.jobs, now),
+                    Some(LinkKind::Mux(_)) | None => return,
                 }
-                peer.resume_promoted_body(id, stream_id, &mut self.jobs, now);
-                self.sync_tcp_timer(id);
-                self.enqueue_tcp(id);
+                self.sync_link_timer(id);
+                self.enqueue_link(id);
             }
-        }
-    }
-
-    fn pause_tcp_credit(&mut self, id: TcpId) {
-        if let Some(peer) = self.tcp.get_mut(&id)
-            && !peer.link.is_closing()
-            && !peer.link.mux().is_credit_paused()
-            && peer.guard.should_pause_for_memory()
-        {
-            peer.link.mux_mut().set_credit_paused(true);
-            self.settle_tcp_credit(id);
         }
     }
 
@@ -1825,31 +1781,43 @@ impl ServerCore {
         }
     }
 
-    fn enqueue_tcp(&mut self, id: TcpId) {
-        if let Some(peer) = self.tcp.get_mut(&id)
-            && !peer.queued_flush
+    fn enqueue_link(&mut self, id: LinkId) {
+        if let Some(link) = self.links.get_mut(&id)
+            && !link.queued_flush
         {
-            peer.queued_flush = true;
-            self.ready_tcp.push_back(id);
+            link.queued_flush = true;
+            self.ready_links.push_back(id);
         }
     }
 
-    /// Removes a TCP peer with its places in the credit pause, so both lose the connection when its peer goes.
-    fn remove_tcp(&mut self, id: TcpId) {
-        let Some(removed) = self.tcp.remove(&id) else {
-            return;
-        };
-        if let Some(at) = removed.armed_deadline {
-            self.timers.remove(&(at, PeerTarget::Tcp(id)));
+    /// Closes a link that has no bytes left to write, outside the flush. Its peer goes at once and its id joins the
+    /// ready queue, so the loop flushes it, reads `LinkState::Closed` and deregisters its socket.
+    fn close_link(&mut self, id: LinkId) {
+        if let Some(removed) = self.remove_link(id)
+            && !removed.queued_flush
+        {
+            self.ready_links.push_back(id);
         }
-        self.credit_paused.remove(&id);
-        let key = removed.gates.ip_key;
-        if let Some(entry) = self.jobs.addresses.get_mut(&key) {
-            entry.paused_tcp.remove(&id);
-            if entry.is_empty() {
-                self.jobs.addresses.remove(&key);
+    }
+
+    /// Removes a link with its timer and the places of a TLS mux in the credit pause, so both lose the link when its
+    /// peer goes.
+    fn remove_link(&mut self, id: LinkId) -> Option<LinkPeer> {
+        let removed = self.links.remove(&id)?;
+        if let Some(at) = removed.armed_deadline {
+            self.timers.remove(&(at, PeerTarget::Link(id)));
+        }
+        if let LinkKind::Mux(peer) = &removed.kind {
+            self.credit_paused.remove(&id);
+            let key = peer.gates.ip_key();
+            if let Some(entry) = self.jobs.addresses.get_mut(&key) {
+                entry.paused_mux.remove(&id);
+                if entry.is_empty() {
+                    self.jobs.addresses.remove(&key);
+                }
             }
         }
+        Some(removed)
     }
 
     /// Reads where a socket after its head waits for its read. A socket with the pass of `Read` reads one chunk
@@ -1870,8 +1838,8 @@ impl ServerCore {
                 let exchange = peer.exchanges.get(&stream_id);
                 (exchange, &peer.guard, &peer.gates)
             }
-            ExchangeTarget::Tcp { id, stream_id } => {
-                let Some(peer) = self.tcp.get_mut(&id) else {
+            ExchangeTarget::Link { id, stream_id } => {
+                let Some(peer) = self.links.get_mut(&id).and_then(LinkPeer::mux_mut) else {
                     return Some(Park::Client);
                 };
                 if peer.link.is_closing() || peer.link.mux().queued_send_len(stream_id) > RESPONSE_SIZE {
@@ -1959,11 +1927,11 @@ impl ServerCore {
                 .filter(|peer| peer.generation == generation && !peer.connection.is_closed())?
                 .exchanges
                 .get_mut(&stream_id),
-            ExchangeTarget::Tcp { id, stream_id } => self
-                .tcp
+            ExchangeTarget::Link { id, stream_id } => self
+                .links
                 .get_mut(&id)
-                .filter(|peer| !peer.link.is_closing())?
-                .exchanges
+                .filter(|link| link.is_live())?
+                .exchanges_mut()
                 .get_mut(&stream_id),
         }
     }
@@ -2077,15 +2045,15 @@ impl ServerCore {
                 }
                 self.drive_quic(handle, now, None);
             }
-            ExchangeTarget::Tcp { id, stream_id } => {
-                if let Some(peer) = self.tcp.get_mut(&id) {
-                    if let Some(code) = reset {
+            ExchangeTarget::Link { id, stream_id } => {
+                if let Some(link) = self.links.get_mut(&id) {
+                    if let (Some(code), LinkKind::Mux(peer)) = (reset, &mut link.kind) {
                         peer.link.mux_mut().reset_send(stream_id, code.into_inner() as u32);
                         forget_if_done(&mut peer.exchanges, stream_id);
                     }
-                    peer.sync_memory();
+                    link.sync_memory();
                 }
-                self.enqueue_tcp(id);
+                self.enqueue_link(id);
             }
         }
     }
@@ -2106,11 +2074,11 @@ impl ServerCore {
                 peer.write_stream(handle, stream_id, &mut self.jobs, now, false);
                 self.drive_quic(handle, now, floor);
             }
-            ExchangeTarget::Tcp { id, .. } => {
-                if let Some(peer) = self.tcp.get_mut(&id) {
-                    peer.sync_memory();
+            ExchangeTarget::Link { id, .. } => {
+                if let Some(link) = self.links.get_mut(&id) {
+                    link.sync_memory();
                 }
-                self.enqueue_tcp(id);
+                self.enqueue_link(id);
             }
         }
     }
@@ -2140,32 +2108,19 @@ impl ServerCore {
         );
     }
 
-    fn sync_tcp_timer(&mut self, id: TcpId) {
-        let Some(peer) = self.tcp.get_mut(&id) else {
+    fn sync_link_timer(&mut self, id: LinkId) {
+        let Some(link) = self.links.get_mut(&id) else {
             return;
         };
-        let next = (!peer.link.is_closing())
-            .then(|| {
-                [
-                    peer.link.mux().poll_timeout(),
-                    peer.link.write_stall_deadline(),
-                    peer.handshake_deadline,
-                    peer.find_partial_deadline(),
-                    find_next_deadline(&peer.exchanges),
-                ]
-                .into_iter()
-                .flatten()
-                .min()
-            })
-            .flatten();
-        update_timer(&mut self.timers, &mut peer.armed_deadline, next, PeerTarget::Tcp(id));
+        let next = link.find_next_deadline();
+        update_timer(&mut self.timers, &mut link.armed_deadline, next, PeerTarget::Link(id));
     }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum PeerTarget {
     Quic(ConnectionHandle, u64),
-    Tcp(TcpId),
+    Link(LinkId),
 }
 
 /// The work of one I/O thread, with the lines of the addresses whose share holds its asks. `next_seq` numbers the
@@ -2300,17 +2255,17 @@ struct ParkedAsk {
     ip: Option<Arc<IpCounters>>,
 }
 
-/// The asks this thread holds at one address per gate in order of arrival, and its TCP connections whose credit is
-/// paused at the share of that address.
+/// The asks this thread holds at one address per gate in order of arrival, and its TLS muxes whose credit is paused at
+/// the share of that address.
 #[derive(Default)]
 struct AddressEntry {
     asks: [BTreeMap<u64, ExchangeTarget>; GATE_COUNT],
-    paused_tcp: BTreeSet<TcpId>,
+    paused_mux: BTreeSet<LinkId>,
 }
 
 impl AddressEntry {
     fn is_empty(&self) -> bool {
-        self.paused_tcp.is_empty() && self.asks.iter().all(BTreeMap::is_empty)
+        self.paused_mux.is_empty() && self.asks.iter().all(BTreeMap::is_empty)
     }
 }
 
@@ -2341,10 +2296,6 @@ impl Drop for TrackedBytes {
             unacked.fetch_sub(self.bytes.len(), Ordering::Relaxed);
         }
     }
-}
-
-fn calculate_held_sum<K>(backlogs: &[Backlog<K>]) -> usize {
-    backlogs.iter().map(|backlog| backlog.held).sum()
 }
 
 // @SECURITY Charge `memory_used` strictly on heap-owned headers and dynamic bodies so zero-copy `Catalog` slices cannot
@@ -2455,7 +2406,7 @@ impl QuicPeer {
             Event::Connected => {
                 self.handshake_deadline = None;
                 self.guard.finish_handshake();
-                if let Err(reason) = self.guard.admit_ip(self.gates.ip_key, now) {
+                if let Err(reason) = self.guard.admit_ip(self.gates.ip_key(), now) {
                     jobs.record_rejection(reason, now);
                     self.close_connection(now, ERR_PROTOCOL);
                 }
@@ -2472,7 +2423,7 @@ impl QuicPeer {
                     // handshaking arrived in 0-RTT
                     let is_early = self.connection.is_handshaking();
                     if is_early {
-                        self.guard.bind_early_ip(self.gates.ip_key, now);
+                        self.guard.bind_ip(self.gates.ip_key(), now);
                     }
                     // @SECURITY The window of a request half is granted at its open, so an address past its slots gets
                     // `Busy` before a byte of the stream is read
@@ -2563,13 +2514,12 @@ impl QuicPeer {
                 Ok(Some(chunk)) => {
                     match exchange.take(
                         &chunk.bytes,
-                        false,
+                        Origin::Quic(peer_ip),
                         can_park,
                         backends,
-                        &self.gates,
-                        &self.guard,
+                        &mut self.gates,
+                        &mut self.guard,
                         target,
-                        peer_ip,
                         jobs,
                         now,
                     ) {
@@ -2617,16 +2567,9 @@ impl QuicPeer {
                 let _ = self.connection.recv_stream(id).stop(VarInt::from_u32(ERR_BODY_IGNORED));
                 exchange.end_recv();
             }
-            let has_answer = self.gates.dispatch_start(
-                &mut self.exchanges,
-                &self.guard,
-                target,
-                id,
-                parsed.start,
-                peer_ip,
-                jobs,
-                now,
-            );
+            let has_answer =
+                self.gates
+                    .dispatch_start(&mut self.exchanges, &self.guard, target, id, parsed.start, jobs, now);
             // The image of a Flight-1 leaves while the backend of its route runs
             if has_answer || parsed.has_lead {
                 self.write_stream(handle, id, jobs, now, false);
@@ -2667,33 +2610,18 @@ impl QuicPeer {
             return false;
         }
         let ip = self.guard.ip_counters().cloned();
-        if !jobs.shared.has_scope_clock(ip.as_deref(), true) {
-            clear_pace_marks(&mut self.exchanges);
+        let Some(mut judge) = PaceJudge::start(&mut self.exchanges, &jobs.shared, ip, now, is_fresh, |_, exchange| {
+            exchange.unacked_len()
+        }) else {
             return false;
-        }
-        let backlogs = collect_backlogs(&self.exchanges, |_, exchange| exchange.unacked_len());
-        let is_under_floor = calculate_held_sum(&backlogs) < RESPONSE_CHUNK_SIZE;
+        };
         let mut has_reset = false;
-        for backlog in backlogs {
-            let id = backlog.key;
+        while let Some(id) = judge.find_next_reset(&mut self.exchanges, &jobs.shared) {
             let Some(exchange) = self.exchanges.get_mut(&id) else {
                 continue;
             };
-            let is_upload = exchange.is_uploading();
-            if !jobs.shared.has_scope_clock(ip.as_deref(), is_upload) {
-                exchange.pace_mark = None;
-                continue;
-            }
-            let level = if is_under_floor {
-                0
-            } else {
-                jobs.shared.calculate_pace_level(ip.as_deref(), is_upload)
-            };
-            if !exchange.judge_backlog(&backlog, level, now, is_fresh) {
-                continue;
-            }
             has_reset = true;
-            jobs.shared.record_pace_reset(is_upload, now);
+            let is_upload = exchange.is_uploading();
             if is_upload {
                 exchange.answer_gate(TRANSPORT_ERR_BUSY);
             } else {
@@ -2812,17 +2740,14 @@ impl QuicPeer {
                             exchange.outgoing[0] =
                                 track_bytes(mem::take(&mut response.head), Some(&self.tracked_send), None);
                         }
-                        response.track_whole_body(&self.tracked_send);
-                        let len = response.body.len().min(RESPONSE_CHUNK_SIZE);
-                        if len > 0 {
-                            let chunk = response.body.split_to(len);
-                            let mem_counter = response.needs_count.then_some(&self.tracked_send);
+                        if !response.body.is_empty() {
                             let unacked = exchange
                                 .unacked_bytes
                                 .get_or_insert_with(|| Arc::new(AtomicUsize::new(0)));
-                            exchange.outgoing[1] = track_bytes(chunk, mem_counter, Some(&*unacked));
-                            exchange.last_unacked_bytes += len;
-                            exchange.handed_len += len;
+                            let chunk = response.split_chunk(&self.tracked_send, Some(unacked));
+                            exchange.last_unacked_bytes += chunk.len();
+                            exchange.handed_len += chunk.len();
+                            exchange.outgoing[1] = chunk;
                         }
                     }
                     if exchange.outgoing[0].is_empty() && exchange.outgoing[1].is_empty() {
@@ -2916,8 +2841,113 @@ impl ResetInFlight {
     }
 }
 
+/// A stream socket in the core, with the flush flag and the armed deadline that every kind of link keeps.
+struct LinkPeer {
+    queued_flush: bool,
+    armed_deadline: Option<Instant>,
+    kind: LinkKind,
+}
+
+impl LinkPeer {
+    /// Whether the link serves its exchanges, which a TLS mux stops once it closes and drains its alert or
+    /// `close_notify`.
+    fn is_live(&self) -> bool {
+        match &self.kind {
+            LinkKind::Mux(peer) => !peer.link.is_closing(),
+            LinkKind::Gateway(_) => true,
+        }
+    }
+
+    fn mux_mut(&mut self) -> Option<&mut MuxPeer> {
+        match &mut self.kind {
+            LinkKind::Mux(peer) => Some(peer),
+            LinkKind::Gateway(_) => None,
+        }
+    }
+
+    fn exchanges(&self) -> &ExchangeMap<u32> {
+        match &self.kind {
+            LinkKind::Mux(peer) => &peer.exchanges,
+            LinkKind::Gateway(peer) => &peer.exchanges,
+        }
+    }
+
+    fn exchanges_mut(&mut self) -> &mut ExchangeMap<u32> {
+        match &mut self.kind {
+            LinkKind::Mux(peer) => &mut peer.exchanges,
+            LinkKind::Gateway(peer) => &mut peer.exchanges,
+        }
+    }
+
+    fn guard(&self) -> &PeerGuard {
+        match &self.kind {
+            LinkKind::Mux(peer) => &peer.guard,
+            LinkKind::Gateway(peer) => &peer.guard,
+        }
+    }
+
+    fn guard_mut(&mut self) -> &mut PeerGuard {
+        match &mut self.kind {
+            LinkKind::Mux(peer) => &mut peer.guard,
+            LinkKind::Gateway(peer) => &mut peer.guard,
+        }
+    }
+
+    fn sync_memory(&mut self) {
+        match &mut self.kind {
+            LinkKind::Mux(peer) => peer.sync_memory(),
+            LinkKind::Gateway(peer) => peer.sync_memory(),
+        }
+    }
+
+    fn find_next_deadline(&self) -> Option<Instant> {
+        match &self.kind {
+            LinkKind::Mux(peer) => peer.find_next_deadline(),
+            LinkKind::Gateway(peer) => peer.find_next_deadline(),
+        }
+    }
+}
+
+/// The kind of a link, chosen once in `accept_link` from the configs of the core. The state that only a TLS mux has,
+/// its credit pause and its streams, is reached only through `Mux`.
+enum LinkKind {
+    Mux(MuxPeer),
+    Gateway(GatewayPeer),
+}
+
+impl LinkKind {
+    fn calculate_read_room(&self) -> usize {
+        match self {
+            Self::Mux(_) => usize::MAX,
+            Self::Gateway(peer) => peer.calculate_read_room(),
+        }
+    }
+}
+
+/// What a write of a link leaves to the core.
+struct LinkFlush {
+    state: LinkState,
+    /// The link joins the ready queue again, past its write budget or with records that a freed credit let out.
+    needs_flush: bool,
+}
+
+impl LinkFlush {
+    const CLOSED: Self = Self {
+        state: LinkState::Closed,
+        needs_flush: false,
+    };
+}
+
+/// What a deadline of a link or a look of the pace judge leaves to the core.
+enum LinkTimeout {
+    /// The link stays, and joins the ready queue when `needs_flush` holds.
+    Open { needs_flush: bool },
+    /// The link closes through `close_link`, with the rejection it counts.
+    Close(Option<RejectionReason>),
+}
+
 #[rustfmt::skip]
-struct TcpPeer {
+struct MuxPeer {
     link               : TlsMux,
     exchanges          : ExchangeMap<u32>,
     gates              : PeerGates,
@@ -2925,11 +2955,23 @@ struct TcpPeer {
     guard              : PeerGuard,
     remote_ip          : IpAddr,
     handshake_deadline : Option<Instant>,
-    queued_flush       : bool,
-    armed_deadline     : Option<Instant>,
 }
 
-impl TcpPeer {
+impl MuxPeer {
+    fn new(tcp_config: Arc<rustls::ServerConfig>, guard: PeerGuard, remote_ip: IpAddr, now: Instant) -> Self {
+        let tls =
+            ServerConnection::new(tcp_config).expect("a config built by build_server_tls_config opens a connection");
+        Self {
+            link: TlsMux::new(tls, now),
+            exchanges: ExchangeMap::default(),
+            gates: PeerGates::new(IpKey::from_ip(remote_ip)),
+            tracked_send: Arc::new(AtomicUsize::new(0)),
+            guard,
+            remote_ip,
+            handshake_deadline: Some(now + HANDSHAKE_TIMEOUT),
+        }
+    }
+
     fn close(&mut self) {
         self.link.close();
         self.handshake_deadline = None;
@@ -2956,6 +2998,232 @@ impl TcpPeer {
         self.link.partial_since().map(|since| since + HEADER_TIMEOUT)
     }
 
+    fn find_next_deadline(&self) -> Option<Instant> {
+        if self.link.is_closing() {
+            return None;
+        }
+        [
+            self.link.mux().poll_timeout(),
+            self.link.write_stall_deadline(),
+            self.handshake_deadline,
+            self.find_partial_deadline(),
+            find_next_deadline(&self.exchanges),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Answers the gate timeouts and closes the link at a deadline of the handshake, a head, a body or a stalled
+    /// write, or at a failed timeout of the mux. A closing mux waits for its flush.
+    fn handle_timeout(&mut self, shared: &SharedLimits, now: Instant) -> LinkTimeout {
+        if self.link.is_closing() {
+            return LinkTimeout::Open { needs_flush: false };
+        }
+        let answered = answer_gate_timeouts(&mut self.exchanges, shared, now);
+        for timeout in &answered {
+            if timeout.stops_body
+                && let Some(exchange) = self.exchanges.get_mut(&timeout.key)
+                && !exchange.is_recv_done
+            {
+                self.link.mux_mut().stop_recv(timeout.key, ERR_BODY_IGNORED);
+                exchange.end_recv();
+            }
+        }
+        if self.handshake_deadline.is_some_and(|due| now >= due) {
+            return LinkTimeout::Close(Some(RejectionReason::HandshakeTimeout));
+        }
+        if self.find_header_deadline().is_some_and(|due| now >= due) {
+            return LinkTimeout::Close(Some(RejectionReason::HeaderTimeout));
+        }
+        if find_body_deadline(&self.exchanges).is_some_and(|due| now >= due)
+            || self.link.write_stall_deadline().is_some_and(|due| now >= due)
+        {
+            return LinkTimeout::Close(None);
+        }
+        let Ok(has_stalled) = self.link.mux_mut().handle_timeout(now) else {
+            return LinkTimeout::Close(None);
+        };
+        if has_stalled {
+            self.end_stalled_sends();
+        }
+        LinkTimeout::Open {
+            needs_flush: !answered.is_empty() || has_stalled,
+        }
+    }
+
+    /// Feeds the TLS bytes of a read into the mux and takes the events they complete, with the credit paused before
+    /// and after them while memory is over a share. Returns whether the mux stays open.
+    fn feed_tls(
+        &mut self,
+        id: LinkId,
+        bytes: &[u8],
+        backends: &Backends,
+        jobs: &mut JobQueues,
+        credit_paused: &mut BTreeSet<LinkId>,
+        now: Instant,
+    ) -> bool {
+        self.pause_credit(id, jobs, credit_paused);
+        let mut events = Vec::new();
+        let fed = self.link.feed_tls(bytes, now, &mut events);
+        if self.link.is_ready() {
+            self.handshake_deadline = None;
+        }
+        // @SECURITY A stream stopped in the batch that opened it or completed its head costs the parse of its head
+        // and no start, as on QUIC, where the reset and the `STOP` reach the core before the head
+        let stopped: Option<HashSet<u32>> = events
+            .iter()
+            .any(|event| matches!(event, MuxEvent::Stopped { .. }))
+            .then(|| {
+                events
+                    .iter()
+                    .filter_map(|event| match event {
+                        MuxEvent::Stopped { stream_id, .. } => Some(*stream_id),
+                        _ => None,
+                    })
+                    .collect()
+            });
+        let mut has_violation = false;
+        for event in events {
+            if self
+                .handle_event(id, event, stopped.as_ref(), backends, jobs, now)
+                .is_err()
+            {
+                self.close();
+                jobs.record_rejection(RejectionReason::ProtocolError, now);
+                has_violation = true;
+                break;
+            }
+        }
+        if !has_violation {
+            match fed {
+                Ok(()) => {}
+                // rustls already queued the fatal alert record, which flushes on the next poll without sending close_notify
+                Err(TlsMuxError::Tls(_)) => {
+                    self.exchanges.clear();
+                    jobs.record_rejection(RejectionReason::TlsOrAlpn, now);
+                }
+                Err(TlsMuxError::NoApplicationProtocol) => {
+                    self.close();
+                    jobs.record_rejection(RejectionReason::TlsOrAlpn, now);
+                }
+                Err(TlsMuxError::Mux(MuxError::Protocol(_))) => {
+                    self.close();
+                    jobs.record_rejection(RejectionReason::ProtocolError, now);
+                }
+                Err(_) => self.close(),
+            }
+        }
+        self.sync_memory();
+        self.pause_credit(id, jobs, credit_paused);
+        !self.link.is_closing()
+    }
+
+    /// Writes the TLS records of the responses until the socket blocks, the responses run out or the write budget is
+    /// spent.
+    fn flush_tls(
+        &mut self,
+        id: LinkId,
+        socket: &mut dyn Write,
+        scratch: &mut [u8],
+        jobs: &mut JobQueues,
+        credit_paused: &mut BTreeSet<LinkId>,
+        parts: &mut Vec<MemoryGuard>,
+        now: Instant,
+    ) -> LinkFlush {
+        if !self.link.is_closing() {
+            self.refill_responses(id, jobs, parts, now);
+            self.sync_memory();
+        }
+        let mut hit_budget = false;
+        let mut budget_left = LINK_WRITE_BUDGET;
+        let written = loop {
+            match self.link.write_tls_bounded(scratch, socket, now, &mut budget_left) {
+                Ok(true) => {
+                    hit_budget = true;
+                    break Ok(());
+                }
+                Ok(false) => {
+                    self.sync_memory();
+                    if self.link.is_closing() || !self.refill_responses(id, jobs, parts, now) {
+                        break Ok(());
+                    }
+                    self.sync_memory();
+                    if budget_left == 0 {
+                        hit_budget = true;
+                        break Ok(());
+                    }
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        let read = LinkRead {
+            room: usize::MAX,
+            needs_read: false,
+        };
+        // @SECURITY Drop closing connections immediately if the socket blocks or errors so a stalled peer cannot pin state
+        let state = match written {
+            Ok(()) if !self.link.is_closing() => LinkState::Open(read),
+            Err(error) if error.kind() == ErrorKind::WouldBlock && !self.link.is_closing() => LinkState::Blocked(read),
+            _ => return LinkFlush::CLOSED,
+        };
+        self.sync_memory();
+        let needs_settle = self.pause_credit(id, jobs, credit_paused);
+        LinkFlush {
+            state,
+            needs_flush: (hit_budget && matches!(state, LinkState::Open(_))) || needs_settle,
+        }
+    }
+
+    /// Pauses the credit of the mux while memory is over a share and settles where it waits. Returns whether the mux
+    /// holds bytes to write once its credit is free again.
+    fn pause_credit(&mut self, id: LinkId, jobs: &mut JobQueues, credit_paused: &mut BTreeSet<LinkId>) -> bool {
+        if self.link.is_closing() || self.link.mux().is_credit_paused() || !self.guard.should_pause_for_memory() {
+            return false;
+        }
+        self.link.mux_mut().set_credit_paused(true);
+        self.settle_credit(id, jobs, credit_paused)
+    }
+
+    /// Puts a TCP connection whose credit is paused where it waits, in `credit_paused` at the cap or in the entry of
+    /// its address at its share, each after the bit of this thread and a second read, and frees it otherwise. Returns
+    /// whether the freed mux holds bytes to write.
+    fn settle_credit(&mut self, id: LinkId, jobs: &mut JobQueues, credit_paused: &mut BTreeSet<LinkId>) -> bool {
+        if self.link.is_closing() || !self.link.mux().is_credit_paused() {
+            return false;
+        }
+        let worker = jobs.worker;
+        jobs.count_try();
+        let shared = &jobs.shared;
+        if shared.is_over_memory_cap() {
+            shared.arm_credit_wait(worker);
+            if shared.is_over_memory_cap() {
+                credit_paused.insert(id);
+                return false;
+            }
+        }
+        if let Some(ip) = self.guard.ip_counters()
+            && shared.is_ip_over_memory(ip)
+        {
+            shared.arm_address_wait(ip, worker);
+            if shared.is_ip_over_memory(ip) {
+                let key = self.gates.ip_key();
+                jobs.addresses.entry(key).or_default().paused_mux.insert(id);
+                return false;
+            }
+        }
+        let mux = self.link.mux_mut();
+        mux.set_credit_paused(false);
+        let now = mux.last_activity();
+        for (&stream_id, exchange) in &mut self.exchanges {
+            if exchange.expected_len.is_some() && !exchange.is_recv_done && !exchange.is_body_parked() {
+                let window = exchange.raise_request_window(0);
+                mux.on_bytes_consumed(stream_id, 0, window, false, now);
+            }
+        }
+        self.link.mux().has_pending_write()
+    }
+
     fn finish_body(&mut self, stream_id: u32, outcome: BodyOutcome) {
         let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
             return;
@@ -2977,7 +3245,7 @@ impl TcpPeer {
     // @INVARIANT Partial request headers stay unconsumed in `TcpMux` against the initial window of their stream until parsed
     fn handle_event(
         &mut self,
-        id: TcpId,
+        id: LinkId,
         event: MuxEvent,
         stopped: Option<&HashSet<u32>>,
         backends: &Backends,
@@ -3048,7 +3316,7 @@ impl TcpPeer {
 
     fn take(
         &mut self,
-        id: TcpId,
+        id: LinkId,
         stream_id: u32,
         bytes: &[u8],
         backends: &Backends,
@@ -3070,13 +3338,12 @@ impl TcpPeer {
         let was_parsed = exchange.expected_len.is_some();
         let taken = exchange.take(
             bytes,
-            true,
+            Origin::Tcp(self.remote_ip),
             can_park,
             backends,
-            &self.gates,
-            &self.guard,
-            ExchangeTarget::Tcp { id, stream_id },
-            self.remote_ip,
+            &mut self.gates,
+            &mut self.guard,
+            ExchangeTarget::Link { id, stream_id },
             jobs,
             now,
         )?;
@@ -3106,10 +3373,9 @@ impl TcpPeer {
         self.gates.dispatch_start(
             &mut self.exchanges,
             &self.guard,
-            ExchangeTarget::Tcp { id, stream_id },
+            ExchangeTarget::Link { id, stream_id },
             stream_id,
             start,
-            self.remote_ip,
             jobs,
             now,
         );
@@ -3119,7 +3385,7 @@ impl TcpPeer {
 
     /// Returns the credit of a promoted body, the stream marked to skip the credit pause first, since a paused credit of
     /// the connection does not return stream credit, and dispatches its start when the buffered bytes hold the whole body.
-    fn resume_promoted_body(&mut self, id: TcpId, stream_id: u32, jobs: &mut JobQueues, now: Instant) {
+    fn resume_promoted_body(&mut self, id: LinkId, stream_id: u32, jobs: &mut JobQueues, now: Instant) {
         let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
             return;
         };
@@ -3131,10 +3397,9 @@ impl TcpPeer {
         self.gates.dispatch_start(
             &mut self.exchanges,
             &self.guard,
-            ExchangeTarget::Tcp { id, stream_id },
+            ExchangeTarget::Link { id, stream_id },
             stream_id,
             start,
-            self.remote_ip,
             jobs,
             now,
         );
@@ -3142,39 +3407,24 @@ impl TcpPeer {
         self.sync_memory();
     }
 
-    fn judge_exchanges(&mut self, shared: &SharedLimits, now: Instant, is_fresh: bool) -> bool {
+    fn judge_exchanges(&mut self, shared: &SharedLimits, now: Instant, is_fresh: bool) -> LinkTimeout {
         if self.link.is_closing() {
-            return false;
+            return LinkTimeout::Open { needs_flush: false };
         }
         let ip = self.guard.ip_counters().cloned();
-        if !shared.has_scope_clock(ip.as_deref(), true) {
-            clear_pace_marks(&mut self.exchanges);
-            return false;
-        }
         let mux = self.link.mux();
-        let backlogs = collect_backlogs(&self.exchanges, |stream_id, _| mux.queued_send_len(stream_id));
-        let is_under_floor = calculate_held_sum(&backlogs) < RESPONSE_CHUNK_SIZE;
+        let Some(mut judge) = PaceJudge::start(&mut self.exchanges, shared, ip, now, is_fresh, |stream_id, _| {
+            mux.queued_send_len(stream_id)
+        }) else {
+            return LinkTimeout::Open { needs_flush: false };
+        };
         let mut has_reset = false;
-        for backlog in backlogs {
-            let stream_id = backlog.key;
+        while let Some(stream_id) = judge.find_next_reset(&mut self.exchanges, shared) {
             let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
                 continue;
             };
-            let is_upload = exchange.is_uploading();
-            if !shared.has_scope_clock(ip.as_deref(), is_upload) {
-                exchange.pace_mark = None;
-                continue;
-            }
-            let level = if is_under_floor {
-                0
-            } else {
-                shared.calculate_pace_level(ip.as_deref(), is_upload)
-            };
-            if !exchange.judge_backlog(&backlog, level, now, is_fresh) {
-                continue;
-            }
             has_reset = true;
-            shared.record_pace_reset(is_upload, now);
+            let is_upload = exchange.is_uploading();
             let mux = self.link.mux_mut();
             if is_upload {
                 exchange.answer_gate(TRANSPORT_ERR_BUSY);
@@ -3189,7 +3439,7 @@ impl TcpPeer {
             forget_if_done(&mut self.exchanges, stream_id);
             self.sync_memory();
         }
-        has_reset
+        LinkTimeout::Open { needs_flush: has_reset }
     }
 
     /// Finalizes the exchanges whose send half `TcpMux` reset with `ERR_BUSY` after stalling for `IDLE_TIMEOUT`.
@@ -3212,7 +3462,7 @@ impl TcpPeer {
 
     fn refill_responses(
         &mut self,
-        id: TcpId,
+        id: LinkId,
         jobs: &mut JobQueues,
         parts: &mut Vec<MemoryGuard>,
         now: Instant,
@@ -3250,18 +3500,11 @@ impl TcpPeer {
                     has_queued = true;
                 }
                 while mux.queued_send_len(stream_id) < RESPONSE_CHUNK_SIZE {
-                    response.track_whole_body(&self.tracked_send);
-                    let len = response.body.len().min(RESPONSE_CHUNK_SIZE);
-                    let chunk = response.body.split_to(len);
+                    let chunk = response.split_chunk(&self.tracked_send, None);
                     let send_fin = response.body.is_empty() && response.is_fin;
                     if !chunk.is_empty() || send_fin {
-                        let tracked = if response.needs_count {
-                            track_bytes(chunk, Some(&self.tracked_send), None)
-                        } else {
-                            chunk
-                        };
-                        exchange.handed_len += len;
-                        mux.send_data(stream_id, tracked, send_fin);
+                        exchange.handed_len += chunk.len();
+                        mux.send_data(stream_id, chunk, send_fin);
                         has_queued = true;
                     }
                     if response.body.is_empty() {
@@ -3288,7 +3531,7 @@ impl TcpPeer {
             self.gates.schedule_next_chunk(
                 &mut self.exchanges,
                 &self.guard,
-                ExchangeTarget::Tcp { id, stream_id },
+                ExchangeTarget::Link { id, stream_id },
                 stream_id,
                 jobs,
                 now,

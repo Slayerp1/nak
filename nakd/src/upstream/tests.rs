@@ -99,6 +99,34 @@ fn a_spec_a_prefix_or_an_address_outside_the_forms_stops_the_startup() {
 }
 
 #[test]
+fn the_listener_of_a_router_binds_a_loopback_address_or_a_unix_path_and_refuses_any_other_address() {
+    let ip = |text: &str| UpstreamAddress::Ip(text.parse().unwrap());
+    for text in ["127.0.0.1:9701", "[::1]:9701", "127.8.9.10:9701", "127.0.0.1:0"] {
+        assert_eq!(parse_listen_address(text), Ok(ip(text)), "{text}");
+    }
+    for text in [
+        "10.0.0.2:9701",
+        "192.0.2.7:9701",
+        "[2001:db8::1]:9701",
+        "0.0.0.0:9701",
+        "[::]:9701",
+        "localhost:9701",
+        "127.0.0.1",
+    ] {
+        let error = parse_listen_address(text).err().unwrap_or_else(|| panic!("{text}"));
+        assert!(
+            error.starts_with(&format!("--listen '{text}' is not a loopback address")),
+            "{text} {error}"
+        );
+    }
+    let unix = parse_listen_address("unix:/run/studio.sock");
+    #[cfg(unix)]
+    assert_eq!(unix, Ok(UpstreamAddress::Unix("/run/studio.sock".into())));
+    #[cfg(not(unix))]
+    assert!(unix.err().unwrap().contains("Unix sockets"));
+}
+
+#[test]
 fn a_prefix_matches_its_path_and_the_paths_under_it_byte_for_byte() {
     let upstream = parse_upstream("chat:/api=127.0.0.1:9001").unwrap();
     for (route, is_match) in [

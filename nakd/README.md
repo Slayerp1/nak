@@ -1,6 +1,6 @@
 # `nakd`
 
-`nakd` serves signed `.nak` apps and static files over `nak://` using QUIC and TLS 1.3 over TCP. Run `nakd` standalone with `--upstream` backends, or embed `nakd::run` inside a Rust binary with `nakd::Router`.
+`nakd` serves signed `.nak` apps and static files over `nak://` using QUIC and TLS 1.3 over TCP. Run `nakd` standalone as a reverse proxy of `nak/1` with `--upstream` for app backends on loopback or Unix sockets (including Rust backends served with `nakd::serve_backend`), or embed `nakd::run` inside a Rust binary with `nakd::Router`.
 
 Generate local API documentation for `nakd` from the repository root:
 
@@ -59,7 +59,7 @@ Run your binary with the flags of `nakd`, such as `--key dev.key <dir>` (or `--k
 
 ## 2. Upstream Backend Protocol (`--upstream` and `--static`)
 
-`nakd --upstream` forwards requests over a local TCP or Unix stream socket using little-endian `nak/1` framing. Upstream sockets run without TLS and omit the 8-byte TCP multiplexer header. Any language with sockets and binary struct packing can serve `Query`, `Action`, `Stream`, and `ui.image_path`.
+With `--upstream`, `nakd` works as a reverse proxy of `nak/1`, terminating QUIC and TLS 1.3 and forwarding requests to app backends over loopback TCP or Unix stream sockets using little-endian `nak/1` framing. Upstream sockets run without TLS and omit the 8-byte TCP multiplexer header. Any language with sockets and binary struct packing can serve `Query`, `Action`, `Stream`, and `ui.image_path`.
 
 Pass `--upstream <spec>` to `nakd` (at most one upstream per app, separate from `Router` on that app):
 
@@ -85,6 +85,35 @@ Startup fails on a `--static` whose app has no `--upstream` without a prefix. It
 `<addr>` is an IP literal with a non-zero port (`127.0.0.1:9001` or `[::1]:9001`) or `unix:/absolute/path` on Unix. `nakd` does not resolve host names and refuses unspecified (`0.0.0.0`, `::`), multicast, and broadcast addresses.
 
 The client sends the slug apart from the route, so the upstream receives the route without `/<slug>`. Opening `nak://host/gallery/album?tag=cats` on `gallery.nak` sends `/album?tag=cats` to the upstream. Apps declaring `prefetch_route = true` trigger a parallel `QUERY` (with empty `meta` and `body_len = 0`, carrying `is_0rtt` / `nak-early-data` if the load used 0-RTT) whenever their route hits `--upstream` or a matching `Router` `.query` route.
+
+### Serving a Rust `Router` as a Backend (`nakd::serve_backend`)
+
+To keep standalone `nakd` on port `443` while isolating each Rust app in its own process, serve a `nakd::Router` as a backend behind `--upstream` with `nakd::serve_backend` (or programmatically with `BackendOptions` and `Server::start_backend`).
+
+```rust
+use std::process::ExitCode;
+use nakd::{Reply, Request, Router};
+
+fn main() -> ExitCode {
+    let router = Router::new().query("/items/:id", |req: &Request| {
+        let id = req.param("id").unwrap_or_default();
+        Ok(Reply::text(format!("item {id} for {}", req.peer_ip())))
+    });
+    nakd::serve_backend(std::env::args_os(), router)
+}
+```
+
+Run the backend on a loopback TCP address or Unix socket and point standalone `nakd` at it.
+
+```bash
+my-backend --listen 127.0.0.1:9001
+nakd --key dev.key --upstream notes=127.0.0.1:9001 <dir>
+```
+
+* **Same handler contract.** `Router`, `Request`, `Reply`, `AppError`, and `StreamWriter` work the same as in embedded mode. `Request::peer_ip()` reads `nak-client-ip`, `Request::is_0rtt()` reads `nak-early-data`, gateway `nak-*` pairs are stripped from `Request::meta()` and `Request::meta_get()`, and unmatched routes answer `NotFound`.
+* **Top-level routes only.** Because `nakd` strips the app slug before forwarding, `serve_backend` and `Server::start_backend` require at least one route on the top `Router` and reject `.app(...)` mounts.
+* **Loopback and Unix sockets only.** `--listen <addr>` accepts `127.0.0.1:<port>`, `[::1]:<port>` (including port `0` for an OS-assigned port), or `unix:/absolute/path` on Unix, and refuses non-loopback addresses so remote hosts cannot spoof `nak-client-ip`. On Unix, a stale socket file whose connect returns `ConnectionRefused` is removed before binding.
+* **Limits and socket reuse.** `--max-memory <MiB>` and `--max-connections <N>` bound buffer memory and concurrent gateway sockets (clamped to the process open-file limit). Gateway sockets skip the per-IP connection cap enforced by the front `nakd`, while each request still binds per-IP memory and router-job shares to its `nak-client-ip`, so one client address holds at most one eighth of the memory cap and of the router threads. Pooled sockets are reused across sequential unary replies and closed cleanly when a stream ends.
 
 ## 3. Request Layout (`nakd` to Upstream)
 

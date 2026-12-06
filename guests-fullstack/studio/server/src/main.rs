@@ -26,28 +26,23 @@ use crate::proto::{LIVE_PATH, WRITE_PATH};
 
 const BUILTIN_WORDS: &str = include_str!("../../words.txt");
 const DATA_FLAG: &str = "--data";
-const APP_FLAG: &str = "--app";
 const WORDS_FLAG: &str = "--words";
 const BOT_FLAG: &str = "--bot";
 const STUDIOS_PER_IP_FLAG: &str = "--studios-per-ip";
 const WRITES_PER_SECOND_FLAG: &str = "--writes-per-second";
 const DEFAULT_STUDIOS_PER_IP: u32 = 8;
 const DEFAULT_WRITES_PER_SECOND: u32 = 40;
-const CONNECTIONS_PER_IP_FLAG: &str = "--max-connections-per-ip";
-const CONNECTIONS_PER_IP: &str = "16";
 const SAVE_EVERY: Duration = Duration::from_millis(500);
 const RESET_CHECK_EVERY: Duration = Duration::from_millis(250);
 const SWEEP_EVERY: Duration = Duration::from_secs(1);
-const USAGE: &str = "studio-server: the shared stream studio, nakd with the studio routes.\n\
+const USAGE: &str = "studio-server: the shared stream studio, the backend of nakd --upstream.\n\
                      \n\
                      USAGE\n\
-                       studio-server --data <dir> [nakd options] <studio.nak>\n\
-                       studio-server --data <dir> --app <slug> [nakd options] <folder>\n\
+                       studio-server --data <dir> --listen <addr> [options]\n\
                        studio-server reset --data <dir>\n\
                      \n\
                      STUDIO OPTIONS\n\
                            --data <dir>                Folder that keeps the state of the studio across restarts (required)\n\
-                           --app <slug>                Serve the studio as the app <slug> of a folder of apps\n\
                            --words <file>              Word list file for the text filter (defaults to built-in words.txt)\n\
                            --bot <mode>                Bot mode: cycle (default), calm, angry, chaos, storm, or storm:<rate>\n\
                            --studios-per-ip <N>        Open studios per IP address (default: 8)\n\
@@ -59,7 +54,7 @@ const USAGE: &str = "studio-server: the shared stream studio, nakd with the stud
 fn main() -> ExitCode {
     let mut args: Vec<OsString> = std::env::args_os().collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        print!("{USAGE}\nThe nakd options follow.\n\n");
+        print!("{USAGE}\nThe options of the listener follow.\n\n");
     }
     let is_reset = args.get(1).is_some_and(|a| a == "reset");
     if is_reset {
@@ -71,7 +66,7 @@ fn main() -> ExitCode {
             .iter()
             .any(|a| a == "-h" || a == "--help" || a == "-V" || a == "--version") =>
         {
-            return nakd::run(args, Router::new());
+            return nakd::serve_backend(args, Router::new());
         }
         None => {
             eprintln!("studio-server: {DATA_FLAG} <dir> is required\n\n{USAGE}");
@@ -80,10 +75,6 @@ fn main() -> ExitCode {
     };
     if is_reset {
         return run_reset(&data_dir);
-    }
-    if !args.iter().any(|a| a == CONNECTIONS_PER_IP_FLAG) {
-        args.insert(1, CONNECTIONS_PER_IP.into());
-        args.insert(1, CONNECTIONS_PER_IP_FLAG.into());
     }
     let bot_mode = match read_bot_mode(&mut args) {
         Ok(mode) => mode,
@@ -116,13 +107,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let slug = take_flag_value(&mut args, APP_FLAG).map(|slug| slug.to_string_lossy().into_owned());
     start_background_work(&live, bot_mode);
-    let routes = create_router(live);
-    match slug {
-        Some(slug) => nakd::run(args, Router::new().app(&slug, routes)),
-        None => nakd::run(args, routes),
-    }
+    nakd::serve_backend(args, create_router(live))
 }
 
 fn create_router(live: Arc<Live>) -> Router {

@@ -122,7 +122,7 @@ fn a_16_mib_action_reaches_its_handler_whole_before_the_fin_over_quic_and_tcp() 
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     tcp.link.mux_mut().send_data(stream, Bytes::new(), true);
     harness.push_tcp(&mut tcp);
-    assert!(harness.core.tcp[&tcp.id].exchanges.is_empty());
+    assert!(harness.core.mux_peer(tcp.id).exchanges.is_empty());
 }
 
 #[test]
@@ -292,7 +292,7 @@ fn a_reset_in_the_middle_of_a_body_frees_its_reservation_and_its_stream_slot_wit
     assert!(harness.core.shared().waiting_request_bytes() >= 1 << 20);
     tcp.link.mux_mut().reset_send(stream, ERR_CANCELLED);
     harness.pump_tcp(&mut tcp);
-    let peer = &harness.core.tcp[&tcp.id];
+    let peer = &harness.core.mux_peer(tcp.id);
     assert!(peer.exchanges.is_empty());
     assert_eq!(peer.link.mux().active_streams(), 0);
     assert_eq!(harness.core.shared().waiting_request_bytes(), 0);
@@ -347,11 +347,11 @@ fn a_stop_in_the_middle_of_a_body_stops_its_receive_half_and_frees_its_reservati
         stream_id: stream,
         code: ERR_BODY_IGNORED
     }));
-    assert!(harness.core.tcp[&tcp.id].exchanges.is_empty());
+    assert!(harness.core.mux_peer(tcp.id).exchanges.is_empty());
     assert_eq!(harness.core.shared().waiting_request_bytes(), 0);
     tcp.link.mux_mut().reset_send(stream, ERR_BODY_IGNORED);
     harness.pump_tcp(&mut tcp);
-    assert_eq!(harness.core.tcp[&tcp.id].link.mux().active_streams(), 0);
+    assert_eq!(harness.core.mux_peer(tcp.id).link.mux().active_streams(), 0);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
@@ -681,7 +681,7 @@ fn an_ip_that_does_not_read_runs_its_cap_of_router_jobs_and_the_next_ones_wait_a
     assert!(
         clients
             .iter()
-            .any(|client| holds_parked_ask(&harness.core.tcp[&client.id].exchanges, Gate::Start))
+            .any(|client| holds_parked_ask(&harness.core.mux_peer(client.id).exchanges, Gate::Start))
     );
 
     harness.hold_jobs = false;
@@ -778,7 +778,10 @@ fn the_first_large_reply_of_a_route_passes_the_cap_by_its_excess_once_and_the_ne
     harness.hold_jobs = true;
     let second = open_held_stream(&mut harness, &mut client, &query);
     assert!(harness.core.jobs.pending.is_empty());
-    assert!(holds_parked_ask(&harness.core.tcp[&client.id].exchanges, Gate::Start));
+    assert!(holds_parked_ask(
+        &harness.core.mux_peer(client.id).exchanges,
+        Gate::Start
+    ));
     filler.sync_memory(0, 0);
     harness.core.resume_memory_paused(harness.now);
     let Some(Job::Router(job)) = harness.core.poll_job() else {

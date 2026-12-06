@@ -20,6 +20,10 @@ use crate::static_files::DiskRequest;
 use super::exchange::{BodyFlow, ExchangeMap, Start, UpstreamStart};
 use super::{CallOp, ExchangeTarget, GATE_COUNT, Job, JobQueues, RequestHead};
 
+/// The address key of a gateway socket between two requests, which every request replaces with its client before its
+/// first gate.
+pub(super) const UNBOUND_CLIENT: IpKey = IpKey::V4(0);
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Gate {
     Read,
@@ -92,12 +96,29 @@ pub(super) enum GatePass {
 
 /// The starts of the exchanges of one peer, each through the arrival of its ask at the address of the peer.
 pub(super) struct PeerGates {
-    pub(super) ip_key: IpKey,
+    ip_key: IpKey,
 }
 
 impl PeerGates {
     pub(super) fn new(ip_key: IpKey) -> Self {
         Self { ip_key }
+    }
+
+    pub(super) fn ip_key(&self) -> IpKey {
+        self.ip_key
+    }
+
+    /// Binds the client address that a request of the gateway names, in the counters of `guard` and in the lines of
+    /// the asks, before the request is charged.
+    pub(super) fn bind_client(&mut self, guard: &mut PeerGuard, client_ip: IpAddr, now: Instant) {
+        let key = IpKey::from_ip(client_ip);
+        guard.bind_ip(key, now);
+        self.ip_key = key;
+    }
+
+    pub(super) fn release_client(&mut self, guard: &mut PeerGuard) {
+        guard.release_client_ip();
+        self.ip_key = UNBOUND_CLIENT;
     }
 
     /// Runs the arrival of an ask. On a line without asks the acquire runs at once, one load on a server with free
@@ -140,7 +161,6 @@ impl PeerGates {
         target: ExchangeTarget,
         stream_id: S,
         start: Option<Start>,
-        peer_ip: IpAddr,
         jobs: &mut JobQueues,
         now: Instant,
     ) -> bool {
@@ -150,7 +170,7 @@ impl PeerGates {
                 false
             }
             Some(Start::Router(start)) => {
-                self.start_job(exchanges, guard, target, stream_id, start, peer_ip, jobs, now);
+                self.start_job(exchanges, guard, target, stream_id, start, jobs, now);
                 false
             }
             Some(Start::Upstream(start)) => self.start_upstream(exchanges, guard, target, stream_id, start, jobs, now),
@@ -197,7 +217,6 @@ impl PeerGates {
         target: ExchangeTarget,
         stream_id: S,
         start: Box<RouterStart>,
-        peer_ip: IpAddr,
         jobs: &mut JobQueues,
         now: Instant,
     ) {
@@ -211,7 +230,7 @@ impl PeerGates {
         });
         match arrival {
             Ok(slot) => {
-                let (job, lease) = start.into_job(target, slot, peer_ip);
+                let (job, lease) = start.into_job(target, slot);
                 exchange.body_flow = BodyFlow::InRouter(lease, None);
                 jobs.pending.push_back(Job::Router(job));
             }

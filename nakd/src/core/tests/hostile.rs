@@ -249,7 +249,10 @@ fn closed_quic_peers_count_their_unacked_chunks_until_drained_and_a_request_they
             )
             .unwrap();
         harness.pump_tcp(&mut waiting);
-        assert!(holds_parked_ask(&harness.core.tcp[&waiting.id].exchanges, Gate::Start));
+        assert!(holds_parked_ask(
+            &harness.core.mux_peer(waiting.id).exchanges,
+            Gate::Start
+        ));
 
         for client in &mut stalled {
             if is_closed_by_server {
@@ -274,7 +277,10 @@ fn closed_quic_peers_count_their_unacked_chunks_until_drained_and_a_request_they
         assert!((servers.iter()).all(|server| harness.core.quic[server].connection.is_closed()));
         while (servers.iter()).all(|server| harness.core.quic.contains_key(server)) {
             assert!(harness.core.shared().is_over_memory_cap());
-            assert!(holds_parked_ask(&harness.core.tcp[&waiting.id].exchanges, Gate::Start));
+            assert!(holds_parked_ask(
+                &harness.core.mux_peer(waiting.id).exchanges,
+                Gate::Start
+            ));
             harness.now = harness.core.poll_timeout().unwrap();
             harness.core.handle_timeout(harness.now);
         }
@@ -559,7 +565,7 @@ fn per_ip_caps_count_validated_peers_only_with_canonical_v4_and_v6_slash56_bucke
     assert!(
         harness
             .core
-            .accept_tcp(SocketAddr::new(mapped_v6, 55_102), harness.now)
+            .accept_link(Some(SocketAddr::new(mapped_v6, 55_102)), harness.now)
             .is_none()
     );
     let loopback_slash56 = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 2));
@@ -576,15 +582,15 @@ fn per_ip_caps_count_validated_peers_only_with_canonical_v4_and_v6_slash56_bucke
     assert!(drain_server_flight(&mut harness.core, harness.now).is_empty());
 
     // Closing one victim connection frees 1 connection slot for handshake #3, then handshake #4 hits 3/10s rate cap
-    harness.core.handle_tcp_eof(first_victim.id, harness.now);
+    harness.core.handle_link_eof(first_victim.id, harness.now);
     let third_victim = harness
         .connect_tcp_at(SocketAddr::new(victim, 55_105))
         .expect("third handshake within 10s succeeds");
-    harness.core.handle_tcp_eof(third_victim.id, harness.now);
+    harness.core.handle_link_eof(third_victim.id, harness.now);
     assert!(
         harness
             .core
-            .accept_tcp(SocketAddr::new(victim, 55_106), harness.now)
+            .accept_link(Some(SocketAddr::new(victim, 55_106)), harness.now)
             .is_none()
     );
 
@@ -602,7 +608,7 @@ fn per_ip_caps_count_validated_peers_only_with_canonical_v4_and_v6_slash56_bucke
     assert!(
         harness
             .core
-            .accept_tcp(SocketAddr::new(v6_c, 55_202), harness.now)
+            .accept_link(Some(SocketAddr::new(v6_c, 55_202)), harness.now)
             .is_none()
     );
     assert!(harness.connect_tcp_at(SocketAddr::new(v6_other, 55_203)).is_some());
@@ -640,16 +646,16 @@ fn handshake_5s_and_slowloris_10s_header_timeouts_close_stalled_quic_and_tcp_con
     let quic_handle = *harness.core.quic.keys().next().unwrap();
 
     // 5s TCP handshake timeout (accepted TCP socket without TLS ClientHello)
-    let half_tcp = harness.core.accept_tcp(ipv4_client(31, 56_001), t0).unwrap();
+    let half_tcp = harness.core.accept_link(Some(ipv4_client(31, 56_001)), t0).unwrap().id;
 
     harness.core.handle_timeout(t0 + Duration::from_millis(4_900));
     assert!(!harness.core.quic[&quic_handle].connection.is_closed());
-    assert!(harness.core.tcp.contains_key(&half_tcp));
+    assert!(harness.core.links.contains_key(&half_tcp));
 
     harness.core.handle_timeout(t0 + HANDSHAKE_TIMEOUT);
     assert!(harness.core.quic[&quic_handle].connection.is_closed());
-    assert!(!harness.core.tcp.contains_key(&half_tcp));
-    assert_eq!(harness.core.poll_ready_tcp(), Some(half_tcp));
+    assert!(!harness.core.links.contains_key(&half_tcp));
+    assert_eq!(harness.core.poll_ready_link(), Some(half_tcp));
 
     // 10s QUIC Slowloris stream header timeout (1 byte dripped every 4s does not extend header_deadline)
     let mut slow_harness = Harness::new();
@@ -705,7 +711,7 @@ fn handshake_5s_and_slowloris_10s_header_timeouts_close_stalled_quic_and_tcp_con
     );
     slow_harness
         .core
-        .handle_tcp_bytes(slow_record_id, &raw_tls_record[..1], tcp_start);
+        .handle_link_bytes(slow_record_id, &raw_tls_record[..1], tcp_start);
 
     for step_secs in [4u64, 8] {
         let tick = tcp_start + Duration::from_secs(step_secs);
@@ -726,18 +732,18 @@ fn handshake_5s_and_slowloris_10s_header_timeouts_close_stalled_quic_and_tcp_con
         );
         slow_harness
             .core
-            .handle_tcp_bytes(slow_record_id, &raw_tls_record[idx..idx + 1], tick);
+            .handle_link_bytes(slow_record_id, &raw_tls_record[idx..idx + 1], tick);
 
         slow_harness.core.handle_timeout(tick);
-        assert!(slow_harness.core.tcp.contains_key(&slow_tcp_exchange.id));
-        assert!(slow_harness.core.tcp.contains_key(&slow_frame_id));
-        assert!(slow_harness.core.tcp.contains_key(&slow_record_id));
+        assert!(slow_harness.core.links.contains_key(&slow_tcp_exchange.id));
+        assert!(slow_harness.core.links.contains_key(&slow_frame_id));
+        assert!(slow_harness.core.links.contains_key(&slow_record_id));
     }
 
     slow_harness.core.handle_timeout(tcp_start + HEADER_TIMEOUT);
-    assert!(!slow_harness.core.tcp.contains_key(&slow_tcp_exchange.id));
-    assert!(!slow_harness.core.tcp.contains_key(&slow_frame_id));
-    assert!(!slow_harness.core.tcp.contains_key(&slow_record_id));
+    assert!(!slow_harness.core.links.contains_key(&slow_tcp_exchange.id));
+    assert!(!slow_harness.core.links.contains_key(&slow_frame_id));
+    assert!(!slow_harness.core.links.contains_key(&slow_record_id));
 
     // Complete TLS 1.3 KeyUpdate record keeps partial_record_since clear, whereas coalescing a trailing partial record arms it
     let ku_start = slow_harness.now + HEADER_TIMEOUT;
@@ -749,7 +755,7 @@ fn handshake_5s_and_slowloris_10s_header_timeouts_close_stalled_quic_and_tcp_con
     while ku_ok_tls.wants_write() {
         ku_ok_tls.write_tls(&mut ku_ok_bytes).unwrap();
     }
-    slow_harness.core.handle_tcp_bytes(ku_ok_id, &ku_ok_bytes, ku_start);
+    slow_harness.core.handle_link_bytes(ku_ok_id, &ku_ok_bytes, ku_start);
 
     ku_coalesced_tls.refresh_traffic_keys().unwrap();
     let mut ku_plus_partial = Vec::new();
@@ -759,11 +765,11 @@ fn handshake_5s_and_slowloris_10s_header_timeouts_close_stalled_quic_and_tcp_con
     ku_plus_partial.extend_from_slice(&raw_tls_record[..3]);
     slow_harness
         .core
-        .handle_tcp_bytes(ku_coalesced_id, &ku_plus_partial, ku_start);
+        .handle_link_bytes(ku_coalesced_id, &ku_plus_partial, ku_start);
 
     slow_harness.core.handle_timeout(ku_start + HEADER_TIMEOUT);
-    assert!(slow_harness.core.tcp.contains_key(&ku_ok_id));
-    assert!(!slow_harness.core.tcp.contains_key(&ku_coalesced_id));
+    assert!(slow_harness.core.links.contains_key(&ku_ok_id));
+    assert!(!slow_harness.core.links.contains_key(&ku_coalesced_id));
 }
 
 #[test]
@@ -812,13 +818,13 @@ fn the_first_summary_prints_at_once_a_rollup_after_60s_and_the_first_one_after_a
 
     // Admit 1 TCP connection, reject a 2nd on max_connections, then send an invalid stream_id = 0 DATA mux frame
     let (id, mut raw_tls) = connect_raw_tls(&mut core, CLIENT, t0);
-    assert!(core.accept_tcp(ipv4_client(40, 57_000), t0).is_none());
+    assert!(core.accept_link(Some(ipv4_client(40, 57_000)), t0).is_none());
 
     let mut invalid_mux = MuxFrameHeader::new(0, MUX_KIND_DATA, 1).unwrap().to_le_bytes().to_vec();
     invalid_mux.push(0xAA);
     assert!(!push_raw_tls(&mut core, id, &mut raw_tls, &invalid_mux, t0));
     let mut close_out = Vec::new();
-    assert_eq!(core.poll_tcp_bytes(id, &mut close_out, t0), TcpState::Closed);
+    assert_eq!(core.poll_link_bytes(id, &mut close_out, t0), LinkState::Closed);
     assert_eq!(core.shared().active_connections(), 0);
 
     assert_eq!(core.shared().find_next_housekeeping_at(t0, NOW), Some(t0));
@@ -947,12 +953,11 @@ fn static_dir_four_layer_path_and_key_hardening_rejects_traversal_devices_symlin
     };
     let keys_unused = TempDir::create("static-hardening-unused");
     let mut harness = Harness::from_options(dir, keys_unused, &options, index, Router::new());
-    assert_eq!(harness.configs.static_dir.max_file_len, MAX_RESPONSE_LEN);
-    harness.configs.static_dir = Arc::new(harness.configs.static_dir.with_max_file_len(TEST_STATIC_CAP));
+    assert_eq!(harness.static_dir.max_file_len, MAX_RESPONSE_LEN);
+    harness.static_dir = Arc::new(harness.static_dir.with_max_file_len(TEST_STATIC_CAP));
 
     let guard_ok = harness.core.shared().try_acquire_file(None).unwrap();
     let exact = harness
-        .configs
         .static_dir
         .open_and_read_first("", "/boundary.bin", guard_ok)
         .unwrap();
@@ -1309,14 +1314,14 @@ fn a_tcp_send_stalled_for_the_idle_timeout_is_reset_busy_and_its_connection_serv
             .unwrap();
         assert!(matches!(harness.read_tcp_reply(&mut client, next_sid), Reply::Bytes(_)));
         harness.core.handle_timeout(harness.now);
-        assert!(harness.core.tcp.contains_key(&client.id));
+        assert!(harness.core.links.contains_key(&client.id));
     }
 
     // At IDLE_TIMEOUT each stalled stream is reset with ERR_BUSY and the connection answers the next request
     harness.now = t0 + IDLE_TIMEOUT;
     harness.core.handle_timeout(harness.now);
-    assert!(harness.core.tcp.contains_key(&client.id));
-    assert!(harness.core.tcp[&client.id].exchanges.is_empty());
+    assert!(harness.core.links.contains_key(&client.id));
+    assert!(harness.core.mux_peer(client.id).exchanges.is_empty());
     assert_eq!(harness.core.shared().open_files(), 0);
     let mut reset: Vec<u32> = harness
         .pump_tcp(&mut client)
@@ -1464,7 +1469,7 @@ fn a_router_stream_stalled_past_its_queue_is_reset_busy_at_the_idle_timeout_and_
                 .find(|peer| peer.connection.remote_address() == quic.addr)
                 .filter(|peer| !peer.connection.is_closed())
                 .map(|peer| peer.exchanges.len()),
-            Link::Tcp(tcp, _) => harness.core.tcp.get(&tcp.id).map(|peer| peer.exchanges.len()),
+            Link::Tcp(tcp, _) => harness.core.find_mux_peer(tcp.id).map(|peer| peer.exchanges.len()),
         };
 
         client.wait(&mut harness, Duration::from_secs(40));
@@ -1510,8 +1515,8 @@ fn a_socket_stalled_for_the_idle_timeout_closes_its_connection_while_slow_progre
     let mut empty = Vec::new();
     let mut blocked_out = CappedWriter::new(&mut empty, 0);
     assert_eq!(
-        harness.core.poll_tcp_bytes(socket_stalled.id, &mut blocked_out, t1),
-        TcpState::Blocked
+        harness.core.poll_link_bytes(socket_stalled.id, &mut blocked_out, t1),
+        MUX_BLOCKED
     );
     assert_eq!(harness.core.shared().open_files(), 1);
 
@@ -1523,15 +1528,15 @@ fn a_socket_stalled_for_the_idle_timeout_closes_its_connection_while_slow_progre
         assert_eq!(
             harness
                 .core
-                .poll_tcp_bytes(socket_stalled.id, &mut still_blocked, harness.now),
-            TcpState::Blocked
+                .poll_link_bytes(socket_stalled.id, &mut still_blocked, harness.now),
+            MUX_BLOCKED
         );
         harness.core.handle_timeout(harness.now);
-        assert!(harness.core.tcp.contains_key(&socket_stalled.id));
+        assert!(harness.core.links.contains_key(&socket_stalled.id));
     }
     harness.now = t1 + IDLE_TIMEOUT;
     harness.core.handle_timeout(harness.now);
-    assert!(!harness.core.tcp.contains_key(&socket_stalled.id));
+    assert!(!harness.core.links.contains_key(&socket_stalled.id));
     assert_eq!(harness.core.shared().open_files(), 0);
 
     // Honest slow TCP download starting at 0 credit then granting CREDIT at +5s while draining 2 KiB every 20s survives past +60s
@@ -1546,8 +1551,8 @@ fn a_socket_stalled_for_the_idle_timeout_closes_its_connection_while_slow_progre
     let mut wire_bytes = Vec::new();
     let mut first_trickle = CappedWriter::new(&mut wire_bytes, 2048);
     assert_ne!(
-        harness.core.poll_tcp_bytes(honest_slow.id, &mut first_trickle, t3),
-        TcpState::Closed
+        harness.core.poll_link_bytes(honest_slow.id, &mut first_trickle, t3),
+        LinkState::Closed
     );
 
     harness.now = t3 + Duration::from_secs(5);
@@ -1560,10 +1565,10 @@ fn a_socket_stalled_for_the_idle_timeout_closes_its_connection_while_slow_progre
     for step in [20u64, 40, 60, 80, 100] {
         harness.now = t3 + Duration::from_secs(step);
         harness.core.handle_timeout(harness.now);
-        assert!(harness.core.tcp.contains_key(&honest_slow.id));
+        assert!(harness.core.links.contains_key(&honest_slow.id));
         let mut trickle = CappedWriter::new(&mut wire_bytes, 2560);
-        let state = harness.core.poll_tcp_bytes(honest_slow.id, &mut trickle, harness.now);
-        assert_ne!(state, TcpState::Closed);
+        let state = harness.core.poll_link_bytes(honest_slow.id, &mut trickle, harness.now);
+        assert_ne!(state, LinkState::Closed);
     }
     let mut events = Vec::new();
     honest_slow
@@ -1677,12 +1682,11 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
             .open_stream(query_small.clone(), MUX_FILE_INITIAL_CREDIT, true)
             .unwrap();
         harness.pump_tcp(&mut transient);
-        harness.core.handle_tcp_eof(transient.id, harness.now);
+        harness.core.handle_link_eof(transient.id, harness.now);
     }
     let parked = harness
         .core
-        .tcp
-        .values()
+        .mux_peers()
         .flat_map(|peer| peer.exchanges.values())
         .filter(|exchange| matches!(exchange.body_flow, BodyFlow::PausedOpen(..)))
         .count();
@@ -1715,11 +1719,11 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
         let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
         let mut ping_bytes = Vec::new();
         hog_b.link.write_tls(&mut scratch, &mut ping_bytes).unwrap();
-        harness.core.handle_tcp_bytes(hog_b.id, &ping_bytes, tick);
+        harness.core.handle_link_bytes(hog_b.id, &ping_bytes, tick);
     }
     harness.now += IDLE_TIMEOUT;
     harness.core.handle_timeout(harness.now);
-    assert!(!harness.core.tcp.contains_key(&hog_a.id));
+    assert!(!harness.core.links.contains_key(&hog_a.id));
     assert_eq!(
         harness.read_tcp_reply(&mut hog_b, hog_paused_sid),
         Reply::Bytes(build_unary_ok(b"small-ok"))
@@ -1745,7 +1749,7 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
     assert!(
         harness
             .core
-            .accept_tcp(SocketAddr::new(mem_hog_ip, 58_699), harness.now)
+            .accept_link(Some(SocketAddr::new(mem_hog_ip, 58_699)), harness.now)
             .is_none()
     );
     let paused_hog_sid = hog_waiter.write(&query_small, true);
@@ -1886,14 +1890,14 @@ fn deferred_stop_on_in_flight_disk_job_holds_stream_slot_until_completion_on_qui
     tcp_client.link.mux_mut().stop_recv(t_sid, ERR_CANCELLED);
     harness.pump_tcp(&mut tcp_client);
     assert_eq!(tcp_client.link.mux().active_streams(), 1);
-    assert_eq!(harness.core.tcp[&tcp_client.id].link.mux().active_streams(), 1);
-    assert!(harness.core.tcp[&tcp_client.id].exchanges.contains_key(&t_sid));
+    assert_eq!(harness.core.mux_peer(tcp_client.id).link.mux().active_streams(), 1);
+    assert!(harness.core.mux_peer(tcp_client.id).exchanges.contains_key(&t_sid));
     harness.hold_jobs = false;
     assert!(harness.drain_jobs());
     let after_events = harness.pump_tcp(&mut tcp_client);
     assert!(after_events.is_empty());
     assert_eq!(tcp_client.link.mux().active_streams(), 0);
-    assert_eq!(harness.core.tcp[&tcp_client.id].link.mux().active_streams(), 0);
+    assert_eq!(harness.core.mux_peer(tcp_client.id).link.mux().active_streams(), 0);
     assert_eq!(harness.core.shared().open_files(), 0);
 }
 
@@ -1969,11 +1973,11 @@ fn paused_reads_dispatch_ahead_of_paused_opens_when_memory_recovers() {
         .unwrap();
     mem_harness.pump_tcp(&mut opener_tcp);
     assert!(holds_parked_ask(
-        &mem_harness.core.tcp[&reader_tcp.id].exchanges,
+        &mem_harness.core.mux_peer(reader_tcp.id).exchanges,
         Gate::Read
     ));
     assert!(holds_parked_ask(
-        &mem_harness.core.tcp[&opener_tcp.id].exchanges,
+        &mem_harness.core.mux_peer(opener_tcp.id).exchanges,
         Gate::Open
     ));
 
@@ -1990,7 +1994,7 @@ fn paused_reads_dispatch_ahead_of_paused_opens_when_memory_recovers() {
 
     blocker_tcp.link.mux_mut().stop_recv(block_b, ERR_CANCELLED);
     mem_harness.pump_tcp(&mut blocker_tcp);
-    let first_done = first_job.execute(&mem_harness.configs.static_dir);
+    let first_done = first_job.execute(&mem_harness.static_dir);
     mem_harness.core.handle_completion(first_done, mem_harness.now);
 
     mem_harness.hold_jobs = false;
@@ -2179,16 +2183,16 @@ fn endpoint_reply_queue_caps_at_512_and_alternates_fairly_with_ready_connections
 fn tcp_stops_at_the_cap_of_the_open_file_limit_while_quic_still_admits() {
     let limits = ServerLimits::default();
     let sizing = ServerSizing::calculate(&limits, 1, 2, 2, Some(2048), 0, 0).unwrap();
-    assert!(sizing.max_tcp_connections < limits.max_connections);
+    assert!(sizing.max_links < limits.max_connections);
     let shared = SharedLimits::new(limits, &sizing, NOW + 3600, NOW);
     let now = Instant::now();
 
-    let mut guards: Vec<_> = (0..sizing.max_tcp_connections as u32)
+    let mut guards: Vec<_> = (0..sizing.max_links as u32)
         .map(|host| shared.admit_tcp(IpKey::V4(host), now).unwrap())
         .collect();
     let next = IpKey::V4(u32::MAX);
     assert_eq!(shared.admit_tcp(next, now).err(), Some(RejectionReason::MaxConnections));
-    assert_eq!(shared.active_connections(), sizing.max_tcp_connections);
+    assert_eq!(shared.active_connections(), sizing.max_links);
     assert!(matches!(shared.admit_quic(next, false, now), QuicDecision::Accept(_)));
 
     guards.pop();
@@ -2316,7 +2320,7 @@ fn a_refused_head_with_a_short_fin_keeps_the_tcp_connection_split_or_coalesced()
         mux.send_data(refused, Bytes::from_static(b"abc"), false);
         if !coalesced {
             client.link.write_tls(&mut scratch, &mut batch).unwrap();
-            assert!(harness.core.handle_tcp_bytes(client.id, &batch, harness.now));
+            assert!(harness.core.handle_link_bytes(client.id, &batch, harness.now).is_some());
             batch.clear();
         }
         client.link.mux_mut().send_data(refused, Bytes::new(), true);
@@ -2330,7 +2334,7 @@ fn a_refused_head_with_a_short_fin_keeps_the_tcp_connection_split_or_coalesced()
             )
             .unwrap();
         client.link.write_tls(&mut scratch, &mut batch).unwrap();
-        let is_open = harness.core.handle_tcp_bytes(client.id, &batch, harness.now);
+        let is_open = harness.core.handle_link_bytes(client.id, &batch, harness.now).is_some();
         assert!(is_open, "coalesced {coalesced}: the short FIN of a refused stream");
         let replies = harness.read_tcp_replies(&mut client, &[sibling]);
         assert_eq!(replies[&sibling], build_unary_ok(b"page"), "coalesced {coalesced}");
@@ -2381,7 +2385,12 @@ fn a_head_with_its_fin_and_stop_sending_in_one_quic_packet_starts_no_work_as_on_
         tcp.link.write_tls(&mut scratch, &mut batch).unwrap();
         tcp.link.mux_mut().stop_recv(stream, ERR_CANCELLED);
         tcp.link.write_tls(&mut scratch, &mut batch).unwrap();
-        assert!(tcp_harness.core.handle_tcp_bytes(tcp.id, &batch, tcp_harness.now));
+        assert!(
+            tcp_harness
+                .core
+                .handle_link_bytes(tcp.id, &batch, tcp_harness.now)
+                .is_some()
+        );
         tcp_counts.push((
             String::from_utf8_lossy(path).into_owned(),
             tcp_harness.core.jobs.pending.len(),
@@ -2407,14 +2416,14 @@ fn a_tcp_head_that_data_completes_in_the_batch_of_its_stop_starts_no_work() {
         .open_stream(request[..1].to_vec(), MUX_FILE_INITIAL_CREDIT, false)
         .unwrap();
     client.link.write_tls(&mut scratch, &mut batch).unwrap();
-    assert!(harness.core.handle_tcp_bytes(client.id, &batch, harness.now));
+    assert!(harness.core.handle_link_bytes(client.id, &batch, harness.now).is_some());
     batch.clear();
     let mux = client.link.mux_mut();
     mux.send_data(stream, Bytes::copy_from_slice(&request[1..]), true);
     client.link.write_tls(&mut scratch, &mut batch).unwrap();
     client.link.mux_mut().stop_recv(stream, ERR_CANCELLED);
     client.link.write_tls(&mut scratch, &mut batch).unwrap();
-    assert!(harness.core.handle_tcp_bytes(client.id, &batch, harness.now));
+    assert!(harness.core.handle_link_bytes(client.id, &batch, harness.now).is_some());
     assert_eq!(
         (harness.core.jobs.pending.len(), harness.core.shared().open_files()),
         (0, 0),
@@ -2435,7 +2444,7 @@ fn a_tcp_stream_stopped_in_the_batch_that_opened_it_opens_no_file_and_takes_no_j
         assert!(harness.core.jobs.pending.is_empty());
         assert_eq!(harness.core.shared().open_files(), 0);
         assert_eq!(harness.core.shared().router_jobs(), 0);
-        assert!(harness.core.tcp[&client.id].exchanges.is_empty());
+        assert!(harness.core.mux_peer(client.id).exchanges.is_empty());
     }
     harness.pump_tcp(&mut client);
     let stream = client
@@ -2478,13 +2487,13 @@ fn a_tcp_query_reset_without_a_stop_in_the_batch_that_opened_it_gets_its_respons
 }
 
 #[test]
-fn an_upload_admitted_at_once_whose_head_and_first_bytes_fill_its_stream_window_in_one_frame_gets_its_stream_credit_under_a_paused_tcp_credit()
+fn an_upload_admitted_at_once_whose_head_and_first_bytes_fill_its_stream_window_in_one_frame_gets_its_stream_credit_under_a_paused_mux_credit()
  {
     let router = Router::new().action("/up", |_| Ok(RouteReply::text("up")));
     let mut harness = Harness::with_router(ServerLimits::default(), router);
     let now = harness.now;
     let (id, mut tls) = connect_raw_tls(&mut harness.core, CLIENT, now);
-    let peer = harness.core.tcp.get_mut(&id).unwrap();
+    let peer = harness.core.mux_peer_mut(id);
     peer.link.mux_mut().set_credit_paused(true);
     let upload = build_upload(WIRE_OP_ACTION, b"/up", &vec![3u8; 1 << 20]);
     let window = MUX_INITIAL_REQ_STREAM_CREDIT as usize;
@@ -2500,7 +2509,7 @@ fn an_upload_admitted_at_once_whose_head_and_first_bytes_fill_its_stream_window_
     for part in frames.chunks(RAW_TLS_PART) {
         push_raw_tls(&mut harness.core, id, &mut tls, part, now);
     }
-    assert!(harness.core.tcp[&id].exchanges[&1].is_uploading());
+    assert!(harness.core.mux_peer(id).exchanges[&1].is_uploading());
     let credits: Vec<u32> = read_raw_frames(&mut harness.core, id, &mut tls, now)
         .into_iter()
         .filter(|frame| frame.stream_id == 1 && frame.kind() == MUX_KIND_CREDIT)
@@ -2905,9 +2914,9 @@ fn a_resumed_tcp_credit_does_not_grant_a_raised_upload_or_a_small_one_past_their
             granted += found as usize;
             credit = window + granted;
         }
-        let peer = harness.core.tcp.get_mut(&id).unwrap();
+        let peer = harness.core.mux_peer_mut(id);
         peer.link.mux_mut().set_credit_paused(true);
-        harness.core.settle_tcp_credit(id);
+        harness.core.settle_mux_credit(id);
         granted += (read_raw_frames(&mut harness.core, id, &mut tls, now).iter())
             .filter(|frame| frame.stream_id == 1 && frame.kind() == MUX_KIND_CREDIT)
             .map(|frame| frame.field() as usize)
@@ -3181,12 +3190,15 @@ fn send_in_one_batch(harness: &mut Harness, client: &mut TcpClient, request: &[u
         mux.stop_recv(stream, ERR_CANCELLED);
     }
     client.link.write_tls(&mut scratch, &mut batch).unwrap();
-    let is_open = harness.core.handle_tcp_bytes(client.id, &batch, harness.now);
+    let is_open = harness.core.handle_link_bytes(client.id, &batch, harness.now).is_some();
     (stream, is_open)
 }
 
-fn connect_raw_tls(core: &mut ServerCore, addr: SocketAddr, now: Instant) -> (TcpId, ClientConnection) {
-    let id = core.accept_tcp(addr, now).expect("raw TLS test client admitted");
+fn connect_raw_tls(core: &mut ServerCore, addr: SocketAddr, now: Instant) -> (LinkId, ClientConnection) {
+    let id = core
+        .accept_link(Some(addr), now)
+        .expect("raw TLS test client admitted")
+        .id;
     let config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
     let name = ServerName::try_from(SERVER_NAME).unwrap();
     let mut tls = ClientConnection::new(config, name).unwrap();
@@ -3195,9 +3207,9 @@ fn connect_raw_tls(core: &mut ServerCore, addr: SocketAddr, now: Instant) -> (Tc
         while tls.wants_write() {
             tls.write_tls(&mut to_server).unwrap();
         }
-        core.handle_tcp_bytes(id, &to_server, now);
+        core.handle_link_bytes(id, &to_server, now);
         let mut to_client = Vec::new();
-        core.poll_tcp_bytes(id, &mut to_client, now);
+        core.poll_link_bytes(id, &mut to_client, now);
         if !to_client.is_empty() {
             tls.read_tls(&mut &to_client[..]).unwrap();
             tls.process_new_packets().unwrap();
@@ -3209,19 +3221,19 @@ fn connect_raw_tls(core: &mut ServerCore, addr: SocketAddr, now: Instant) -> (Tc
     (id, tls)
 }
 
-fn push_raw_tls(core: &mut ServerCore, id: TcpId, tls: &mut ClientConnection, plain: &[u8], now: Instant) -> bool {
+fn push_raw_tls(core: &mut ServerCore, id: LinkId, tls: &mut ClientConnection, plain: &[u8], now: Instant) -> bool {
     tls.writer().write_all(plain).unwrap();
     let mut cipher = Vec::new();
     while tls.wants_write() {
         tls.write_tls(&mut cipher).unwrap();
     }
-    core.handle_tcp_bytes(id, &cipher, now)
+    core.handle_link_bytes(id, &cipher, now).is_some()
 }
 
 /// The mux frames the server writes to a raw TLS client, payloads skipped.
-fn read_raw_frames(core: &mut ServerCore, id: TcpId, tls: &mut ClientConnection, now: Instant) -> Vec<MuxFrameHeader> {
+fn read_raw_frames(core: &mut ServerCore, id: LinkId, tls: &mut ClientConnection, now: Instant) -> Vec<MuxFrameHeader> {
     let mut cipher = Vec::new();
-    core.poll_tcp_bytes(id, &mut cipher, now);
+    core.poll_link_bytes(id, &mut cipher, now);
     if cipher.is_empty() {
         return Vec::new();
     }

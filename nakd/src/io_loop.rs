@@ -1,22 +1,28 @@
 //! Non-blocking `mio` worker loops driving per-core UDP and TCP sockets alongside the shared `WorkerPool` threads.
-//! Bounds per-turn accept, UDP receive, TCP read, and TCP write budgets so bursts on one socket cannot starve peers.
+//! Bounds per-turn accept, UDP receive, stream read, and link write budgets so bursts on one socket cannot starve peers.
 #![forbid(unsafe_code)]
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::io::{self, ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::fs;
+use std::io::{self, ErrorKind, IoSlice, Read, Write};
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
+#[cfg(unix)]
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use mio::event::Source;
-#[cfg(unix)]
-use mio::net::UnixStream;
 use mio::net::{TcpListener, TcpStream, UdpSocket};
+#[cfg(unix)]
+use mio::net::{UnixListener, UnixStream};
 use mio::{Events, Interest, Poll, Registry, Token};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
@@ -27,17 +33,17 @@ use nak_transport::{
 
 use crate::catalog::Catalog;
 use crate::core::{
-    Completion, CompletionReceiver, CompletionSender, Job, ServerConfigs, ServerCore, TcpId, TcpState, UpstreamId,
-    UpstreamReady, UpstreamState,
+    AcceptedLink, BackendSetup, Completion, CompletionReceiver, CompletionSender, Job, LinkId, LinkRead, LinkState,
+    ServerConfigs, ServerCore, UpstreamId, UpstreamReady, UpstreamState,
 };
 use crate::limits::SharedLimits;
 use crate::os::{raise_open_file_limit, set_allocator_thresholds};
 use crate::router::{Router, RouterJob, install_panic_hook};
-use crate::startup::{ServerSizing, Site};
+use crate::startup::{BackendOptions, ServerSizing, Site};
 use crate::static_files::{DiskRequest, StaticDir};
 use crate::sync::thread::{self, JoinHandle};
 use crate::sync::{AtomicBool, AtomicUsize, Condvar, Mutex, PoolInstant, Waker, channel};
-use crate::upstream::{PAST_BODY_TEXT, UpstreamAddress};
+use crate::upstream::{PAST_BODY_TEXT, UpstreamAddress, parse_listen_address};
 
 const WAKER: Token = Token(0);
 const FIRST_UDP: usize = 1;
@@ -49,9 +55,9 @@ const LISTEN_BACKLOG: i32 = 1024;
 const BIND_ATTEMPTS: usize = 64;
 // Windows hands out TCP ports in order, and its excluded UDP ranges can cover hundreds of ports in a row
 const ALTERNATES_BIND_ORDER: bool = cfg!(windows);
-const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
-const TCP_READ_BUDGET: usize = TCP_READ_BUFFER_SIZE;
-const TCP_ACCEPT_BUDGET: usize = 64;
+const STREAM_READ_BUFFER_SIZE: usize = 64 * 1024;
+const STREAM_READ_BUDGET: usize = STREAM_READ_BUFFER_SIZE;
+const LINK_ACCEPT_BUDGET: usize = 64;
 const UPSTREAM_BUFFER_SIZE: usize = 64 * 1024;
 const IDLE_UPSTREAM_TTL: Duration = Duration::from_secs(25);
 const UDP_RECV_BATCH_BUDGET: usize = 64;
@@ -121,7 +127,106 @@ impl Server {
                 ),
                 _ => format!("cannot bind port {}: {error}", site.port),
             })?;
-        let disk_pool = start_disk_pool(configs.static_dir.clone(), sizing.disk_workers)?;
+        let disk_pool = start_disk_pool(site.static_dir.clone(), sizing.disk_workers)?;
+        let launch = Launch {
+            worker_sockets,
+            port,
+            catalog: site.catalog.clone(),
+            disk_pool,
+            notices: sizing.format_notices(),
+        };
+        Self::launch(launch, configs, &sizing)
+    }
+
+    /// Validates `options`, raises the open-file limit, checks `router` and sizes the backend, binds the plain `nak/1`
+    /// backend listener, and spawns the I/O and router worker threads.
+    ///
+    /// Handlers run with the same `Request`, `Reply`, `AppError`, and `StreamWriter` contract as `Server::start`.
+    /// `Request::peer_ip()` reads `nak-client-ip`, `Request::is_0rtt()` reads `nak-early-data`, gateway `nak-*` pairs
+    /// are stripped from `Request::meta()` and `Request::meta_get()`, and unmatched routes answer `NotFound`. Each
+    /// request binds per-IP memory and router-job shares (one eighth of each cap) to its `nak-client-ip`, while
+    /// gateway sockets bypass the per-IP connection cap. Pooled sockets are reused across sequential unary replies and
+    /// closed after a stream ends or on protocol error.
+    ///
+    /// Fails if `options.listen` is not a loopback IP or `unix:` path, if a limit is `0`, or if `router` registers
+    /// `.app(...)` mounts, zero routes, or `.router_workers(0)`. On Unix, a stale socket file at a `unix:` path whose
+    /// connect returns `ConnectionRefused` is removed before binding. Installs the process-wide handler panic hook
+    /// once. Call `Server::port()` to read the bound port (`0` on a Unix socket).
+    pub fn start_backend(options: &BackendOptions, router: Router) -> Result<Self, String> {
+        let address = parse_listen_address(&options.listen)?;
+        let limits = options.build_limits()?;
+        set_allocator_thresholds();
+        let parallelism = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let worker_count = match address {
+            UpstreamAddress::Ip(_) if cfg!(target_os = "linux") => parallelism,
+            _ => 1,
+        };
+        let startup_secs = SystemClock.unix_secs().ok_or("system clock is set before 1970")?;
+        let router_workers = router.calculate_workers(parallelism);
+        let BackendSetup { configs, sizing } = ServerConfigs::build_backend(
+            limits,
+            worker_count,
+            raise_open_file_limit(),
+            router_workers,
+            startup_secs,
+            router,
+        )?;
+        install_panic_hook();
+        let (worker_sockets, port) = bind_gateway_listeners(&address, sizing.io_workers)
+            .map_err(|error| format!("cannot bind --listen {}: {error}", options.listen))?;
+        let disk_pool = start_idle_disk_pool()?;
+        let bound = match address {
+            UpstreamAddress::Ip(address) => UpstreamAddress::Ip(SocketAddr::new(address.ip(), port)),
+            #[cfg(unix)]
+            unix => unix,
+        };
+        let mut notices = sizing.format_notices();
+        notices.push(format!("Serving the routes as a backend on {bound}"));
+        let launch = Launch {
+            worker_sockets,
+            port,
+            catalog: Arc::default(),
+            disk_pool,
+            notices,
+        };
+        Self::launch(launch, configs, &sizing)
+    }
+
+    /// Bound port shared by every worker (the OS-assigned port when `ServeOptions::port` was `Some(0)` or
+    /// `BackendOptions::listen` used port `0`, and `0` for a Unix socket listener).
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Sizing summary line and any open-file limit warnings computed at startup.
+    pub fn notices(&self) -> &[String] {
+        &self.notices
+    }
+
+    /// Blocks until every I/O thread exits, shuts down the disk and router pools, and returns the first thread error.
+    pub fn wait(mut self) -> Result<(), String> {
+        let mut first_error = None;
+        for thread in self.threads.drain(..) {
+            if let Err(error) = read_join(thread.join()) {
+                first_error.get_or_insert(error);
+            }
+        }
+        self.disk_pool.shut_down();
+        self.router_pool.shut_down();
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn launch(launch: Launch, configs: ServerConfigs, sizing: &ServerSizing) -> Result<Self, String> {
+        let Launch {
+            worker_sockets,
+            port,
+            catalog,
+            disk_pool,
+            notices,
+        } = launch;
         let router_pool = start_router_pool(sizing.router_workers)?;
         let stop = Arc::new(AtomicBool::new(false));
         let mut wakers = Vec::with_capacity(worker_sockets.len());
@@ -135,7 +240,7 @@ impl Server {
                 disk_pool.clone(),
                 router_pool.clone(),
                 sockets,
-                site.catalog.clone(),
+                catalog.clone(),
                 &configs,
                 index,
                 stop.clone(),
@@ -182,34 +287,8 @@ impl Server {
             disk_pool,
             router_pool,
             threads,
-            notices: sizing.format_notices(),
+            notices,
         })
-    }
-
-    /// Bound TCP and UDP port shared by every worker (the OS-assigned port when `ServeOptions::port` was `Some(0)`).
-    pub fn port(&self) -> u16 {
-        self.port
-    }
-
-    /// Sizing summary line and any open-file limit warnings computed at startup.
-    pub fn notices(&self) -> &[String] {
-        &self.notices
-    }
-
-    /// Blocks until every I/O thread exits, shuts down the disk and router pools, and returns the first thread error.
-    pub fn wait(mut self) -> Result<(), String> {
-        let mut first_error = None;
-        for thread in self.threads.drain(..) {
-            if let Err(error) = read_join(thread.join()) {
-                first_error.get_or_insert(error);
-            }
-        }
-        self.disk_pool.shut_down();
-        self.router_pool.shut_down();
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
     }
 }
 
@@ -232,6 +311,15 @@ impl fmt::Debug for Server {
             .field("threads", &self.threads.len())
             .finish_non_exhaustive()
     }
+}
+
+#[rustfmt::skip]
+struct Launch {
+    worker_sockets : Vec<Sockets>,
+    port           : u16,
+    catalog        : Arc<Catalog>,
+    disk_pool      : Arc<WorkerPool<DiskRequest>>,
+    notices        : Vec<String>,
 }
 
 struct PoolJob<J> {
@@ -424,8 +512,52 @@ impl Drop for WorkerExitGuard {
 
 struct Sockets {
     udp: Vec<UdpSocket>,
-    tcp: Vec<TcpListener>,
+    listeners: Vec<Listener>,
     port: u16,
+}
+
+enum Listener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(UnixListener),
+}
+
+impl Listener {
+    fn accept(&self) -> io::Result<(StreamSocket, Option<SocketAddr>)> {
+        match self {
+            Self::Tcp(listener) => listener
+                .accept()
+                .map(|(socket, remote)| (StreamSocket::Tcp(socket), Some(remote))),
+            #[cfg(unix)]
+            Self::Unix(listener) => listener.accept().map(|(socket, _)| (StreamSocket::Unix(socket), None)),
+        }
+    }
+}
+
+impl Source for Listener {
+    fn register(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
+        match self {
+            Self::Tcp(listener) => listener.register(registry, token, interests),
+            #[cfg(unix)]
+            Self::Unix(listener) => listener.register(registry, token, interests),
+        }
+    }
+
+    fn reregister(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
+        match self {
+            Self::Tcp(listener) => listener.reregister(registry, token, interests),
+            #[cfg(unix)]
+            Self::Unix(listener) => listener.reregister(registry, token, interests),
+        }
+    }
+
+    fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
+        match self {
+            Self::Tcp(listener) => listener.deregister(registry),
+            #[cfg(unix)]
+            Self::Unix(listener) => listener.deregister(registry),
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -434,44 +566,18 @@ enum BindOrder {
     UdpFirst,
 }
 
-struct TcpLink {
-    socket: TcpStream,
-    id: TcpId,
-    is_write_armed: bool,
-    is_read_queued: bool,
-}
-
-enum UpstreamSocket {
+enum StreamSocket {
     Tcp(TcpStream),
     #[cfg(unix)]
     Unix(UnixStream),
 }
 
-impl UpstreamSocket {
-    /// Locks both kernel buffers of a TCP socket at `UPSTREAM_BUFFER_SIZE` before a byte moves, which also turns the
-    /// autotuning of Linux off.
-    fn dial(address: &UpstreamAddress) -> io::Result<Self> {
-        match address {
-            UpstreamAddress::Ip(address) => {
-                let socket = TcpStream::connect(*address)?;
-                let socket_ref = SockRef::from(&socket);
-                let _ = socket_ref.set_recv_buffer_size(UPSTREAM_BUFFER_SIZE);
-                let _ = socket_ref.set_send_buffer_size(UPSTREAM_BUFFER_SIZE);
-                Ok(Self::Tcp(socket))
-            }
-            #[cfg(unix)]
-            UpstreamAddress::Unix(path) => UnixStream::connect(path).map(Self::Unix),
-        }
-    }
-
-    /// Makes the drop of a TCP socket send a reset, so `nakd` keeps zero `TIME_WAIT` for it.
-    fn arm_reset(&self) {
+impl StreamSocket {
+    fn set_nodelay(&self) -> io::Result<()> {
         match self {
-            Self::Tcp(socket) => {
-                let _ = SockRef::from(socket).set_linger(Some(Duration::ZERO));
-            }
+            Self::Tcp(socket) => socket.set_nodelay(true),
             #[cfg(unix)]
-            Self::Unix(_) => {}
+            Self::Unix(_) => Ok(()),
         }
     }
 
@@ -500,7 +606,7 @@ impl UpstreamSocket {
     }
 }
 
-impl Read for UpstreamSocket {
+impl Read for StreamSocket {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Tcp(socket) => socket.read(buffer),
@@ -510,7 +616,7 @@ impl Read for UpstreamSocket {
     }
 }
 
-impl Write for UpstreamSocket {
+impl Write for StreamSocket {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         match self {
             Self::Tcp(socket) => socket.write(bytes),
@@ -519,12 +625,21 @@ impl Write for UpstreamSocket {
         }
     }
 
+    // rustls hands up to 64 records to one `write_vectored`, and the default of `Write` sends one record per syscall
+    fn write_vectored(&mut self, slices: &[IoSlice<'_>]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(socket) => socket.write_vectored(slices),
+            #[cfg(unix)]
+            Self::Unix(socket) => socket.write_vectored(slices),
+        }
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
 
-impl Source for UpstreamSocket {
+impl Source for StreamSocket {
     fn register(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
         match self {
             Self::Tcp(socket) => socket.register(registry, token, interests),
@@ -550,9 +665,20 @@ impl Source for UpstreamSocket {
     }
 }
 
+/// A stream socket of the loop. `read_room` is the room of its next read, as the core returned it last.
+#[rustfmt::skip]
+struct LoopLink {
+    socket         : StreamSocket,
+    id             : LinkId,
+    read_room      : usize,
+    is_write_armed : bool,
+    is_read_queued : bool,
+    is_read_closed : bool,
+}
+
 #[rustfmt::skip]
 struct UpstreamLink {
-    socket         : UpstreamSocket,
+    socket         : StreamSocket,
     id             : UpstreamId,
     is_connected   : bool,
     is_write_armed : bool,
@@ -591,7 +717,7 @@ impl IdlePool {
         registry: &Registry,
         address: UpstreamAddress,
         token: Token,
-        mut socket: UpstreamSocket,
+        mut socket: StreamSocket,
         now: Instant,
     ) {
         if registry.reregister(&mut socket, token, Interest::READABLE).is_err() {
@@ -617,7 +743,7 @@ impl IdlePool {
         address: &UpstreamAddress,
         shared: &SharedLimits,
         now: Instant,
-    ) -> Option<UpstreamSocket> {
+    ) -> Option<StreamSocket> {
         let sockets = self.sockets.get_mut(address)?;
         while let Some(mut idle) = sockets.pop() {
             match probe_idle(&mut idle.socket) {
@@ -663,7 +789,7 @@ impl IdlePool {
 }
 
 struct IdleSocket {
-    socket: UpstreamSocket,
+    socket: StreamSocket,
     token: Token,
     idle_since: Instant,
 }
@@ -685,10 +811,10 @@ struct IoLoop {
     udp                 : Vec<UdpPort>,
     udp_queued          : Vec<bool>,
     ready_udp           : VecDeque<usize>,
-    listeners           : Vec<TcpListener>,
+    listeners           : Vec<Listener>,
     listener_queued     : Vec<bool>,
     ready_listeners     : VecDeque<usize>,
-    links               : HashMap<Token, TcpLink>,
+    links               : HashMap<Token, LoopLink>,
     ready_reads         : VecDeque<Token>,
     upstream_links      : HashMap<Token, UpstreamLink>,
     upstream_events     : VecDeque<Token>,
@@ -696,7 +822,7 @@ struct IoLoop {
     core                : ServerCore,
     recv_buffer         : Vec<u8>,
     send_buffer         : Vec<u8>,
-    tcp_buffer          : Vec<u8>,
+    stream_buffer       : Vec<u8>,
     accept_paused_until : Option<Instant>,
     udp_paused_until    : Option<Instant>,
     is_primary          : bool,
@@ -726,7 +852,7 @@ impl IoLoop {
         let allow_mtud = udp.iter().all(|port| !port.may_fragment());
         let core = ServerCore::new(catalog, configs, worker, allow_mtud);
         let mut listeners = Vec::new();
-        for (index, mut listener) in sockets.tcp.into_iter().enumerate() {
+        for (index, mut listener) in sockets.listeners.into_iter().enumerate() {
             poll.registry()
                 .register(&mut listener, Token(FIRST_LISTENER + index), Interest::READABLE)?;
             listeners.push(listener);
@@ -752,7 +878,7 @@ impl IoLoop {
             core,
             recv_buffer: vec![0; UDP_RECV_BUFFER_SIZE],
             send_buffer: Vec::new(),
-            tcp_buffer: vec![0; TCP_READ_BUFFER_SIZE],
+            stream_buffer: vec![0; STREAM_READ_BUFFER_SIZE],
             accept_paused_until: None,
             udp_paused_until: None,
             is_primary: worker == 0,
@@ -780,7 +906,7 @@ impl IoLoop {
             if self.stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            self.run_turn(&events, Instant::now(), TCP_READ_BUDGET);
+            self.run_turn(&events, Instant::now(), STREAM_READ_BUDGET);
         }
     }
 
@@ -809,7 +935,7 @@ impl IoLoop {
                         self.idle_upstreams.handle_event(registry, token, shared, now);
                     }
                 }
-                token => self.queue_link(token, runs_read, runs_write),
+                token => self.queue_link(token, runs_read, runs_write, event.is_read_closed()),
             }
         }
         self.drain_accepts(now);
@@ -831,7 +957,7 @@ impl IoLoop {
         self.flush_links(now);
         self.flush_udp(now);
         // @INVARIANT Submit jobs after `flush_links` and `flush_udp` so `ReadChunk` requests queued inside
-        // `poll_tcp_bytes` leave in the same turn without waiting for another socket event
+        // `poll_link_bytes` leave in the same turn without waiting for another socket event
         if self.submit_jobs() && self.router_pool.is_dense() {
             self.spin_for_completions();
         }
@@ -894,7 +1020,7 @@ impl IoLoop {
         if !self.ready_reads.is_empty()
             || has_ready_listeners
             || has_ready_udp
-            || self.core.has_ready_tcp()
+            || self.core.has_ready_links()
             || !self.upstream_events.is_empty()
             || self.core.has_ready_upstreams()
         {
@@ -1015,7 +1141,7 @@ impl IoLoop {
                 break;
             };
             self.listener_queued[listener] = false;
-            if self.accept_from(listener, now, TCP_ACCEPT_BUDGET, TcpListener::accept) {
+            if self.accept_from(listener, now, LINK_ACCEPT_BUDGET, Listener::accept) {
                 self.enqueue_listener(listener);
             }
         }
@@ -1026,11 +1152,11 @@ impl IoLoop {
         listener: usize,
         now: Instant,
         budget: usize,
-        mut next_socket: impl FnMut(&TcpListener) -> io::Result<(TcpStream, SocketAddr)>,
+        mut next_socket: impl FnMut(&Listener) -> io::Result<(StreamSocket, Option<SocketAddr>)>,
     ) -> bool {
         let mut accepted_attempts = 0;
         while accepted_attempts < budget {
-            let (mut socket, peer_addr) = match next_socket(&self.listeners[listener]) {
+            let (mut socket, remote) = match next_socket(&self.listeners[listener]) {
                 Ok(accepted) => accepted,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return false,
                 Err(error) if is_skipped_accept_error(&error) => {
@@ -1044,33 +1170,38 @@ impl IoLoop {
                 }
             };
             accepted_attempts += 1;
-            let Some(id) = self.core.accept_tcp(peer_addr, now) else {
+            let Some(AcceptedLink { id, read_room }) = self.core.accept_link(remote, now) else {
                 continue;
             };
             let token = link_token(id);
             let registered = socket
-                .set_nodelay(true)
+                .set_nodelay()
                 .and_then(|()| self.poll.registry().register(&mut socket, token, Interest::READABLE));
             if registered.is_err() {
-                self.core.handle_tcp_eof(id, now);
+                self.core.handle_link_eof(id, now);
                 continue;
             }
             self.links.insert(
                 token,
-                TcpLink {
+                LoopLink {
                     socket,
                     id,
+                    read_room,
                     is_write_armed: false,
                     is_read_queued: false,
+                    is_read_closed: false,
                 },
             );
         }
         true
     }
 
-    fn queue_link(&mut self, token: Token, runs_read: bool, runs_write: bool) {
-        if runs_write && let Some(link) = self.links.get(&token) {
-            self.core.schedule_tcp_flush(link.id);
+    fn queue_link(&mut self, token: Token, runs_read: bool, runs_write: bool, is_read_closed: bool) {
+        if let Some(link) = self.links.get_mut(&token) {
+            link.is_read_closed |= is_read_closed;
+            if runs_write {
+                self.core.schedule_link_flush(link.id);
+            }
         }
         if runs_read {
             self.enqueue_read(token);
@@ -1101,20 +1232,29 @@ impl IoLoop {
         }
     }
 
-    /// Reads up to `budget` bytes from `token`, returning `true` when the budget stopped the loop before `WouldBlock`.
+    /// Reads up to `budget` bytes from `token`, each read sized by the core, returning `true` when the budget stopped the
+    /// loop before `WouldBlock`. A link whose read room is zero ends once its peer closed, since the bytes it waits
+    /// for will not come.
     fn read_link(&mut self, token: Token, now: Instant, budget: usize) -> bool {
         let Some(link) = self.links.get_mut(&token) else {
             return false;
         };
         let mut total_read = 0;
         while total_read < budget {
-            let room = (budget - total_read).min(self.tcp_buffer.len());
-            match link.socket.read(&mut self.tcp_buffer[..room]) {
+            let room = (budget - total_read).min(self.stream_buffer.len()).min(link.read_room);
+            if room == 0 {
+                if !link.is_read_closed {
+                    return false;
+                }
+                break;
+            }
+            match link.socket.read(&mut self.stream_buffer[..room]) {
                 Ok(0) => break,
                 Ok(len) => {
                     total_read += len;
-                    if !self.core.handle_tcp_bytes(link.id, &self.tcp_buffer[..len], now) {
-                        return false;
+                    match self.core.handle_link_bytes(link.id, &self.stream_buffer[..len], now) {
+                        Some(read_room) => link.read_room = read_room,
+                        None => return false,
                     }
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return false,
@@ -1125,7 +1265,7 @@ impl IoLoop {
         if total_read >= budget {
             return true;
         }
-        self.core.handle_tcp_eof(link.id, now);
+        self.core.handle_link_eof(link.id, now);
         if let Some(mut link) = self.links.remove(&token) {
             let _ = self.poll.registry().deregister(&mut link.socket);
         }
@@ -1248,7 +1388,7 @@ impl IoLoop {
 
     fn dial_upstream(&mut self, id: UpstreamId, address: &UpstreamAddress, now: Instant) {
         let token = upstream_token(id);
-        let dialed = UpstreamSocket::dial(address).and_then(|mut socket| {
+        let dialed = dial_socket(address).and_then(|mut socket| {
             self.poll
                 .registry()
                 .register(&mut socket, token, Interest::READABLE | Interest::WRITABLE)?;
@@ -1310,12 +1450,12 @@ impl IoLoop {
             let room = self
                 .core
                 .poll_upstream_read(id, now)
-                .min(self.tcp_buffer.len())
+                .min(self.stream_buffer.len())
                 .min(budget - total_read);
             if room == 0 {
                 return;
             }
-            match link.socket.read(&mut self.tcp_buffer[..room]) {
+            match link.socket.read(&mut self.stream_buffer[..room]) {
                 Ok(0) => {
                     self.core.handle_upstream_eof(id, now);
                     self.close_upstream(token, CloseKind::Fin);
@@ -1323,7 +1463,7 @@ impl IoLoop {
                 }
                 Ok(len) => {
                     total_read += len;
-                    self.core.handle_upstream_bytes(id, &self.tcp_buffer[..len], now);
+                    self.core.handle_upstream_bytes(id, &self.stream_buffer[..len], now);
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     if is_after_write_error {
@@ -1350,15 +1490,19 @@ impl IoLoop {
 
     fn flush_one_link(&mut self, token: Token, now: Instant) {
         if let Some(mut link) = self.links.remove(&token)
-            && flush_link(&mut self.core, self.poll.registry(), token, &mut link, now)
+            && let Some(read) = flush_link(&mut self.core, self.poll.registry(), token, &mut link, now)
         {
+            link.read_room = read.room;
             self.links.insert(token, link);
+            if read.needs_read {
+                self.enqueue_read(token);
+            }
         }
     }
 
     fn flush_links(&mut self, now: Instant) {
-        for _ in 0..self.core.ready_tcp_len() {
-            let Some(id) = self.core.poll_ready_tcp() else {
+        for _ in 0..self.core.ready_links_len() {
+            let Some(id) = self.core.poll_ready_link() else {
                 break;
             };
             self.flush_one_link(link_token(id), now);
@@ -1370,6 +1514,11 @@ fn start_disk_pool(static_dir: Arc<StaticDir>, count: usize) -> Result<Arc<Worke
     WorkerPool::start("disk", count, move |request: DiskRequest, _| {
         Some(request.execute(&static_dir))
     })
+}
+
+/// The disk pool of a `Router` served as a backend, which reads no files, so the pool holds no thread.
+fn start_idle_disk_pool() -> Result<Arc<WorkerPool<DiskRequest>>, String> {
+    WorkerPool::start("disk", 0, |_: DiskRequest, _| None)
 }
 
 fn start_router_pool(count: usize) -> Result<Arc<WorkerPool<RouterJob>>, String> {
@@ -1411,6 +1560,22 @@ fn calculate_average(average: Duration, sample: Duration) -> Duration {
     (average * 7 + sample.min(MAX_AVERAGE_SAMPLE)) / 8
 }
 
+/// Locks both kernel buffers of a TCP socket at `UPSTREAM_BUFFER_SIZE` before a byte moves, which also turns the
+/// autotuning of Linux off.
+fn dial_socket(address: &UpstreamAddress) -> io::Result<StreamSocket> {
+    match address {
+        UpstreamAddress::Ip(address) => {
+            let socket = TcpStream::connect(*address)?;
+            let socket_ref = SockRef::from(&socket);
+            let _ = socket_ref.set_recv_buffer_size(UPSTREAM_BUFFER_SIZE);
+            let _ = socket_ref.set_send_buffer_size(UPSTREAM_BUFFER_SIZE);
+            Ok(StreamSocket::Tcp(socket))
+        }
+        #[cfg(unix)]
+        UpstreamAddress::Unix(path) => UnixStream::connect(path).map(StreamSocket::Unix),
+    }
+}
+
 /// Reads one byte of an idle socket. A `WouldBlock` returns `None`, which leaves the socket in step for the next
 /// request.
 fn probe_idle(socket: &mut impl Read) -> Option<IdleEnd> {
@@ -1428,7 +1593,7 @@ fn probe_idle(socket: &mut impl Read) -> Option<IdleEnd> {
 /// A byte left unread at the end of an exchange counts as a failure of its upstream.
 fn end_idle(
     registry: &Registry,
-    socket: UpstreamSocket,
+    socket: StreamSocket,
     end: IdleEnd,
     address: &UpstreamAddress,
     shared: &SharedLimits,
@@ -1445,41 +1610,61 @@ fn end_idle(
     close_socket(registry, socket, kind);
 }
 
-fn close_socket(registry: &Registry, mut socket: UpstreamSocket, kind: CloseKind) {
+fn close_socket(registry: &Registry, mut socket: StreamSocket, kind: CloseKind) {
     let _ = registry.deregister(&mut socket);
     if kind == CloseKind::Reset {
-        socket.arm_reset();
+        arm_reset(&socket);
     }
 }
 
-// @INVARIANT TCP ids grow from `FIRST_STREAM` without reuse, and the targets of `nakd` hold 64-bit tokens, so a link
+/// Makes the drop of a TCP socket send a reset, so `nakd` keeps zero `TIME_WAIT` for it.
+fn arm_reset(socket: &StreamSocket) {
+    match socket {
+        StreamSocket::Tcp(socket) => {
+            let _ = SockRef::from(socket).set_linger(Some(Duration::ZERO));
+        }
+        #[cfg(unix)]
+        StreamSocket::Unix(_) => {}
+    }
+}
+
+// @INVARIANT Link ids grow from `FIRST_STREAM` without reuse, and the targets of `nakd` hold 64-bit tokens, so a link
 // token stays below `UPSTREAM_TOKEN_BIT`
 fn upstream_token(id: UpstreamId) -> Token {
     Token(UPSTREAM_TOKEN_BIT | id.0)
 }
 
-fn link_token(id: TcpId) -> Token {
-    Token(
-        FIRST_STREAM
-            .checked_add(id.0)
-            .expect("TCP connection id fits in mio Token"),
-    )
+fn link_token(id: LinkId) -> Token {
+    Token(FIRST_STREAM.checked_add(id.0).expect("a link id fits in mio Token"))
 }
 
-fn flush_link(core: &mut ServerCore, registry: &Registry, token: Token, link: &mut TcpLink, now: Instant) -> bool {
-    let state = core.poll_tcp_bytes(link.id, &mut link.socket, now);
-    if state == TcpState::Closed {
-        let _ = registry.deregister(&mut link.socket);
-        return false;
-    }
-    rearm_writable(
-        registry,
-        &mut link.socket,
-        token,
-        &mut link.is_write_armed,
-        state == TcpState::Blocked,
-    );
-    true
+/// Returns the next read of a link that stays, or `None` once its socket closed.
+fn flush_link(
+    core: &mut ServerCore,
+    registry: &Registry,
+    token: Token,
+    link: &mut LoopLink,
+    now: Instant,
+) -> Option<LinkRead> {
+    let (read, is_blocked) = match core.poll_link_bytes(link.id, &mut link.socket, now) {
+        LinkState::Open(read) => (read, false),
+        LinkState::Blocked(read) => (read, true),
+        LinkState::Closed => {
+            let _ = registry.deregister(&mut link.socket);
+            return None;
+        }
+    };
+    rearm_writable(registry, &mut link.socket, token, &mut link.is_write_armed, is_blocked);
+    Some(read)
+}
+
+/// Whether `path` holds a socket file that a stopped listener left, which refuses a connect. A live listener accepts
+/// the connect and keeps its file.
+#[cfg(unix)]
+fn is_stale_socket(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+        && std::os::unix::net::UnixStream::connect(path)
+            .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused)
 }
 
 fn is_skipped_accept_error(error: &io::Error) -> bool {
@@ -1622,7 +1807,11 @@ fn bind_tcp_first(binds: &[IpAddr], initial_port: u16, reuse_port: bool) -> io::
     for &ip in binds {
         udp.push(bind_udp(SocketAddr::new(ip, port), reuse_port)?);
     }
-    Ok(Sockets { udp, tcp, port })
+    Ok(Sockets {
+        udp,
+        listeners: tcp.into_iter().map(Listener::Tcp).collect(),
+        port,
+    })
 }
 
 fn bind_udp_first(binds: &[IpAddr], initial_port: u16, reuse_port: bool) -> io::Result<Sockets> {
@@ -1637,7 +1826,11 @@ fn bind_udp_first(binds: &[IpAddr], initial_port: u16, reuse_port: bool) -> io::
     for &ip in binds {
         tcp.push(bind_tcp(SocketAddr::new(ip, port), reuse_port)?);
     }
-    Ok(Sockets { udp, tcp, port })
+    Ok(Sockets {
+        udp,
+        listeners: tcp.into_iter().map(Listener::Tcp).collect(),
+        port,
+    })
 }
 
 fn bind_udp(address: SocketAddr, reuse_port: bool) -> io::Result<UdpSocket> {
@@ -1674,6 +1867,42 @@ fn bind_tcp(address: SocketAddr, reuse_port: bool) -> io::Result<TcpListener> {
     socket.bind(&address.into())?;
     socket.listen(LISTEN_BACKLOG)?;
     Ok(TcpListener::from_std(socket.into()))
+}
+
+fn bind_gateway_listeners(address: &UpstreamAddress, worker_count: usize) -> io::Result<(Vec<Sockets>, u16)> {
+    let into_sockets = |listener, port| Sockets {
+        udp: Vec::new(),
+        listeners: vec![listener],
+        port,
+    };
+    match address {
+        UpstreamAddress::Ip(address) => {
+            let reuse_port = worker_count > 1;
+            #[cfg(target_os = "linux")]
+            if reuse_port && address.port() != 0 {
+                probe_tcp_available(*address)?;
+            }
+            let mut bound = *address;
+            let mut workers = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let listener = bind_tcp(bound, reuse_port)?;
+                bound.set_port(listener.local_addr()?.port());
+                workers.push(into_sockets(Listener::Tcp(listener), bound.port()));
+            }
+            Ok((workers, bound.port()))
+        }
+        #[cfg(unix)]
+        UpstreamAddress::Unix(path) => {
+            let listener = match UnixListener::bind(path) {
+                Err(error) if error.kind() == ErrorKind::AddrInUse && is_stale_socket(path) => {
+                    fs::remove_file(path)?;
+                    UnixListener::bind(path)?
+                }
+                bound => bound?,
+            };
+            Ok((vec![into_sockets(Listener::Unix(listener), 0)], 0))
+        }
+    }
 }
 
 #[cfg(all(test, not(loom)))]

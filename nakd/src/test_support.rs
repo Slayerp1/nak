@@ -3,11 +3,14 @@
 
 use std::env;
 use std::fs;
+use std::io::Write;
+use std::mem;
 use std::mem::offset_of;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Once;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
 
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
@@ -20,7 +23,9 @@ use nak_abi::nak_file::{
 use nak_abi::wire::{Flight1RequestHeader, NAK1_WIRE_VERSION, REQ_FLAG_0RTT, RequestHeader, WIRE_OP_OPEN_APP};
 use nak_pack::{PublisherKeyFile, parse_publisher_key_file, rotate_key};
 
+use crate::core::{AcceptedLink, BackendSetup, LinkId, LinkState, ServerConfigs, ServerCore};
 use crate::os::raise_open_file_limit;
+use crate::router::Router;
 use crate::startup::{ServerLimits, ServerSizing};
 
 pub(crate) const PUBLISHER_KEY: [u8; 32] = [0x15; 32];
@@ -66,6 +71,137 @@ impl Drop for TempDir {
     }
 }
 
+/// A stream socket of a test core as `IoLoop` holds it, with the bytes that arrived and the readiness the loop keeps.
+/// Bytes that arrive queue a read only on an edge, after a read that ended at `WouldBlock`, and a flush that asks for
+/// a read queues one. `is_held` holds while the loop keeps the socket.
+#[rustfmt::skip]
+pub(crate) struct LoopSocket {
+    id             : LinkId,
+    read_room      : usize,
+    arrived        : Vec<u8>,
+    is_read_armed  : bool,
+    wants_read     : bool,
+    is_read_closed : bool,
+    is_write_armed : bool,
+    is_held        : bool,
+}
+
+impl LoopSocket {
+    pub(crate) fn new(accepted: AcceptedLink) -> Self {
+        Self {
+            id: accepted.id,
+            read_room: accepted.read_room,
+            arrived: Vec::new(),
+            is_read_armed: true,
+            wants_read: false,
+            is_read_closed: false,
+            is_write_armed: false,
+            is_held: true,
+        }
+    }
+
+    pub(crate) fn id(&self) -> LinkId {
+        self.id
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        self.is_held
+    }
+
+    pub(crate) fn read_room(&self) -> usize {
+        self.read_room
+    }
+
+    pub(crate) fn wants_read(&self) -> bool {
+        self.wants_read
+    }
+
+    pub(crate) fn unread_len(&self) -> usize {
+        self.arrived.len()
+    }
+
+    /// Moves `bytes` into the receive buffer. An edge readiness fires only for a socket whose last read ended at
+    /// `WouldBlock`.
+    pub(crate) fn deliver(&mut self, bytes: &[u8]) {
+        self.arrived.extend_from_slice(bytes);
+        if !bytes.is_empty() && self.is_read_armed {
+            self.is_read_armed = false;
+            self.wants_read = true;
+        }
+    }
+
+    /// Takes the bytes that the reads left in the receive buffer back out of it.
+    pub(crate) fn take_unread(&mut self) -> Vec<u8> {
+        mem::take(&mut self.arrived)
+    }
+
+    /// Resets the socket from the other end. The receive buffer drops its bytes and the read-closed event queues a read.
+    pub(crate) fn reset(&mut self) {
+        self.arrived.clear();
+        self.is_read_closed = true;
+        self.wants_read = true;
+    }
+
+    /// Runs the queued read as `read_link` does, each read sized by the room the core returned last, and returns the
+    /// bytes it handed to the core. A read that the room stops waits for a flush that asks for a read, and a read that
+    /// empties the buffer waits for the next edge. Once the read side closed, a room of zero or an empty buffer ends
+    /// the link and the loop drops the socket.
+    pub(crate) fn read(&mut self, core: &mut ServerCore, now: Instant) -> usize {
+        if !mem::take(&mut self.wants_read) || !self.is_held {
+            return 0;
+        }
+        let mut taken = 0;
+        loop {
+            if self.read_room == 0 {
+                if !self.is_read_closed {
+                    return taken;
+                }
+                break;
+            }
+            if self.arrived.is_empty() {
+                if self.is_read_closed {
+                    break;
+                }
+                self.is_read_armed = true;
+                return taken;
+            }
+            let len = self.read_room.min(self.arrived.len());
+            let read_room = core.handle_link_bytes(self.id, &self.arrived[..len], now);
+            self.arrived.drain(..len);
+            taken += len;
+            match read_room {
+                Some(read_room) => self.read_room = read_room,
+                None => return taken,
+            }
+        }
+        core.handle_link_eof(self.id, now);
+        self.is_held = false;
+        taken
+    }
+
+    /// Writes the link into `socket` as the loop flushes it. The read of a link that stays takes the room the flush
+    /// returned, a flush that asks for a read queues one, and a blocked flush waits for the writable readiness.
+    pub(crate) fn flush(&mut self, core: &mut ServerCore, socket: &mut dyn Write, now: Instant) -> LinkState {
+        let state = core.poll_link_bytes(self.id, socket, now);
+        match state {
+            LinkState::Open(read) | LinkState::Blocked(read) => {
+                self.read_room = read.room;
+                self.wants_read |= read.needs_read;
+                self.is_write_armed |= matches!(state, LinkState::Blocked(_));
+            }
+            LinkState::Closed => self.is_held = false,
+        }
+        state
+    }
+
+    /// Fires the writable readiness of a socket whose last flush blocked, which queues its flush.
+    pub(crate) fn wake_writable(&mut self, core: &mut ServerCore) {
+        if mem::take(&mut self.is_write_armed) && self.is_held {
+            core.schedule_link_flush(self.id);
+        }
+    }
+}
+
 /// Sizes a test server as two I/O workers, two router threads and one upstream address without an open file limit,
 /// so the caps are the same on every machine.
 pub(crate) fn build_test_sizing(limits: &ServerLimits) -> ServerSizing {
@@ -75,6 +211,22 @@ pub(crate) fn build_test_sizing(limits: &ServerLimits) -> ServerSizing {
 pub(crate) fn build_test_sizing_for(limits: &ServerLimits, io_workers: usize) -> ServerSizing {
     ensure_test_file_limit();
     ServerSizing::calculate(limits, 1, io_workers, 2, None, TEST_ROUTER_WORKERS, 1).unwrap()
+}
+
+/// Builds a `Router` served as a backend on one I/O thread and two router threads, sized as the product sizes it.
+pub(crate) fn build_test_backend(limits: ServerLimits, open_file_limit: Option<u64>, router: Router) -> BackendSetup {
+    ServerConfigs::build_backend(limits, 1, open_file_limit, TEST_ROUTER_WORKERS, NOW, router).unwrap()
+}
+
+/// Takes the ready queue of `core` as `IoLoop` does, one pass over the links queued when it starts, and hands each
+/// id to `flush`.
+pub(crate) fn flush_ready_links(core: &mut ServerCore, mut flush: impl FnMut(&mut ServerCore, LinkId)) {
+    for _ in 0..core.ready_links_len() {
+        let Some(id) = core.poll_ready_link() else {
+            break;
+        };
+        flush(core, id);
+    }
 }
 
 pub(crate) fn build_image(key: &[u8; 32], title: Option<&str>) -> Vec<u8> {

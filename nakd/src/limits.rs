@@ -41,7 +41,6 @@ const MAX_EXPIRY_POLL_SECS: u64 = 365 * SECS_PER_DAY;
 const REJECTION_COUNT: usize = 8;
 const BUSY_COUNT: usize = 3;
 const GATE_TIMEOUT_COUNT: usize = 2;
-const IP_SHARE_MULTIPLIER: usize = 8;
 const IP_SHARDS: usize = 64;
 const TRACKED_IPS_PER_CONNECTION: usize = 4;
 const MIN_TRACKED_IPS: usize = 1024;
@@ -260,7 +259,7 @@ pub(crate) fn fits_router_reserved(reserved: usize, bound: usize, cap: usize) ->
 pub(crate) struct SharedLimits {
     limits                 : ServerLimits,
     rules                  : MemoryRules,
-    max_tcp_connections    : usize,
+    max_links              : usize,
     max_open_files         : usize,
     max_router_jobs        : usize,
     max_upstream_sockets   : usize,
@@ -276,7 +275,7 @@ pub(crate) struct SharedLimits {
     memory_used            : AtomicUsize,
     waiting_request_bytes  : AtomicUsize,
     active_connections     : AtomicUsize,
-    active_tcp_connections : AtomicUsize,
+    active_links           : AtomicUsize,
     half_open_quic         : AtomicUsize,
     open_files             : AtomicUsize,
     router_jobs            : AtomicUsize,
@@ -313,25 +312,21 @@ pub(crate) struct SharedLimits {
 
 impl SharedLimits {
     pub(crate) fn new(limits: ServerLimits, sizing: &ServerSizing, not_after: u64, startup_secs: u64) -> Arc<Self> {
-        // @SECURITY Scale per-IP memory, file, router job and upstream socket shares from the connection ratio (1/8 at
-        // defaults, up to 1/1 for single-IP load tests), flooring memory at one full request body plus one static chunk
-        // so a single stream cannot stall on the share of its IP
-        let share_num = limits
-            .max_connections_per_ip
-            .saturating_mul(IP_SHARE_MULTIPLIER)
-            .min(limits.max_connections);
-        let share_den = limits.max_connections.max(1);
-        let scaled_memory = calculate_share(limits.max_memory_bytes, share_num, share_den);
+        // @SECURITY Scale per-IP memory, file, router job and upstream socket shares by the share of an address in the
+        // sizing, flooring memory at one full request body plus one static chunk so a single stream cannot stall on the
+        // share of its IP
+        let share = sizing.address_share;
+        let scaled_memory = share.calculate_part(limits.max_memory_bytes);
         let rules = MemoryRules::new(
             limits.max_memory_bytes,
             scaled_memory,
             MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_SIZE,
         );
-        let ip_file_cap = calculate_share(sizing.max_open_files, share_num, share_den).max(1);
+        let ip_file_cap = share.calculate_part(sizing.max_open_files).max(1);
         // @SECURITY The jobs of one IP that run at once follow its share of the router threads, and each reserves the
         // bound of its route on the share of its IP, which holds the replies of the IP once that bound is learned
-        let ip_router_job_cap = calculate_share(sizing.router_workers, share_num, share_den).max(1);
-        let ip_upstream_cap = calculate_share(sizing.max_upstream_sockets, share_num, share_den).max(1);
+        let ip_router_job_cap = share.calculate_part(sizing.router_workers).max(1);
+        let ip_upstream_cap = share.calculate_part(sizing.max_upstream_sockets).max(1);
         // @SECURITY An address holds as many request halves open without an upload reservation as half its share covers at
         // the initial window of a stream, so its connections together take that half at the most
         let ip_request_window_cap =
@@ -356,7 +351,7 @@ impl SharedLimits {
         Arc::new(Self {
             limits,
             rules,
-            max_tcp_connections: sizing.max_tcp_connections,
+            max_links: sizing.max_links,
             max_open_files: sizing.max_open_files,
             max_router_jobs: sizing.max_router_jobs,
             max_upstream_sockets: sizing.max_upstream_sockets,
@@ -372,7 +367,7 @@ impl SharedLimits {
             memory_used: AtomicUsize::new(0),
             waiting_request_bytes: AtomicUsize::new(0),
             active_connections: AtomicUsize::new(0),
-            active_tcp_connections: AtomicUsize::new(0),
+            active_links: AtomicUsize::new(0),
             half_open_quic: AtomicUsize::new(0),
             open_files: AtomicUsize::new(0),
             router_jobs: AtomicUsize::new(0),
@@ -969,25 +964,23 @@ impl SharedLimits {
             self.half_open_quic.fetch_sub(1, Ordering::Relaxed);
             return reject(RejectionReason::MaxConnections);
         }
-        QuicDecision::Accept(PeerGuard::new(self.clone(), None, false))
+        QuicDecision::Accept(PeerGuard::new(self.clone(), None, PeerKind::Quic))
     }
 
     pub(crate) fn admit_tcp(self: &Arc<Self>, ip_key: IpKey, now: Instant) -> Result<PeerGuard, RejectionReason> {
-        if self.active_connections.load(Ordering::Relaxed) >= self.limits.max_connections {
-            return Err(RejectionReason::MaxConnections);
-        }
-        if !try_increment_bounded(&self.active_tcp_connections, self.max_tcp_connections) {
-            return Err(RejectionReason::MaxConnections);
-        }
-        if !try_increment_bounded(&self.active_connections, self.limits.max_connections) {
-            self.active_tcp_connections.fetch_sub(1, Ordering::Relaxed);
-            return Err(RejectionReason::MaxConnections);
-        }
+        self.try_count_link()?;
         let counters = self.try_claim_ip(ip_key, now, true).inspect_err(|_| {
-            self.active_tcp_connections.fetch_sub(1, Ordering::Relaxed);
+            self.active_links.fetch_sub(1, Ordering::Relaxed);
             self.active_connections.fetch_sub(1, Ordering::Relaxed);
         })?;
-        Ok(PeerGuard::new(self.clone(), Some(counters), true))
+        Ok(PeerGuard::new(self.clone(), Some(counters), PeerKind::Link))
+    }
+
+    /// Admits a socket of the gateway in front of a `Router` served as a backend under the caps of a TCP
+    /// connection. Its guard does not claim an address, and each request binds the address that its gateway names.
+    pub(crate) fn admit_gateway(self: &Arc<Self>) -> Result<PeerGuard, RejectionReason> {
+        self.try_count_link()?;
+        Ok(PeerGuard::new(self.clone(), None, PeerKind::Link))
     }
 
     /// Counts one rejection on the cache line of `worker`, so workers rejecting a flood do not share a written line.
@@ -1325,6 +1318,20 @@ impl SharedLimits {
         if let Some(ip) = ip_counters {
             ip.memory.fetch_add(len, Ordering::SeqCst);
         }
+    }
+
+    fn try_count_link(&self) -> Result<(), RejectionReason> {
+        if self.active_connections.load(Ordering::Relaxed) >= self.limits.max_connections {
+            return Err(RejectionReason::MaxConnections);
+        }
+        if !try_increment_bounded(&self.active_links, self.max_links) {
+            return Err(RejectionReason::MaxConnections);
+        }
+        if !try_increment_bounded(&self.active_connections, self.limits.max_connections) {
+            self.active_links.fetch_sub(1, Ordering::Relaxed);
+            return Err(RejectionReason::MaxConnections);
+        }
+        Ok(())
     }
 
     fn lock_ip_shard(&self, ip_key: IpKey) -> MutexGuard<'_, HashMap<IpKey, IpEntry>> {
@@ -1714,7 +1721,7 @@ pub(crate) struct PeerGuard {
     ip_counters       : Option<Arc<IpCounters>>,
     is_ip_claimed     : bool,
     is_handshaking    : bool,
-    is_tcp            : bool,
+    kind              : PeerKind,
 }
 
 impl PeerGuard {
@@ -1780,12 +1787,26 @@ impl PeerGuard {
 
     // @SECURITY Attach per-IP memory and open-file counters as soon as a single-use 0-RTT session ticket opens an early
     // stream so 0-RTT `QUERY` bursts obey per-IP file and memory shares before `Connected` claims connection slots
-    pub(crate) fn bind_early_ip(&mut self, ip_key: IpKey, now: Instant) {
+    /// Binds the counters of `ip_key` to a guard without counters, at an early stream or at a request of the gateway
+    /// before the request is charged, so its shares of memory and router jobs read that address.
+    pub(crate) fn bind_ip(&mut self, ip_key: IpKey, now: Instant) {
         if self.ip_counters.is_some() {
             return;
         }
         let counters = self.shared.bind_ip_counters(ip_key, now);
         self.attach_ip_counters(counters);
+    }
+
+    /// Moves what this guard counts off the counters of its client address, which the gateway socket drops between
+    /// two requests.
+    pub(crate) fn release_client_ip(&mut self) {
+        if self.is_ip_claimed || self.ip_counters.is_none() {
+            return;
+        }
+        let (live_bytes, waiting_bytes) = (self.accounted_bytes, self.accounted_waiting);
+        self.sync_memory(0, 0);
+        self.ip_counters = None;
+        self.sync_memory(live_bytes, waiting_bytes);
     }
 
     pub(crate) fn admit_ip(&mut self, ip_key: IpKey, now: Instant) -> Result<(), RejectionReason> {
@@ -1834,15 +1855,15 @@ impl PeerGuard {
         }
     }
 
-    fn new(shared: Arc<SharedLimits>, ip_counters: Option<Arc<IpCounters>>, is_tcp: bool) -> Self {
+    fn new(shared: Arc<SharedLimits>, ip_counters: Option<Arc<IpCounters>>, kind: PeerKind) -> Self {
         Self {
             shared,
             accounted_bytes: 0,
             accounted_waiting: 0,
             is_ip_claimed: ip_counters.is_some(),
             ip_counters,
-            is_handshaking: !is_tcp,
-            is_tcp,
+            is_handshaking: kind == PeerKind::Quic,
+            kind,
         }
     }
 
@@ -1862,8 +1883,8 @@ impl Drop for PeerGuard {
         {
             self.shared.release_ip(ip.key);
         }
-        if self.is_tcp {
-            self.shared.active_tcp_connections.fetch_sub(1, Ordering::Relaxed);
+        if self.kind == PeerKind::Link {
+            self.shared.active_links.fetch_sub(1, Ordering::Relaxed);
         }
         self.shared.active_connections.fetch_sub(1, Ordering::Relaxed);
     }
@@ -2074,6 +2095,12 @@ pub(crate) enum TicketPlace {
     Left,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PeerKind {
+    Quic,
+    Link,
+}
+
 struct UpstreamFailures {
     address: String,
     count: u64,
@@ -2212,12 +2239,6 @@ fn format_bound(bytes: usize) -> String {
     }
 }
 
-/// A count without an open file limit to fit it can reach `usize::MAX`, so the product goes through `u128`, and with
-/// `share_num <= share_den` the share fits a `usize`.
-fn calculate_share(count: usize, share_num: usize, share_den: usize) -> usize {
-    (count as u128 * share_num as u128 / share_den as u128) as usize
-}
-
 fn format_reason_line(
     prefix: &str,
     noun: &str,
@@ -2292,6 +2313,21 @@ impl SharedLimits {
     pub(crate) fn count_ip_clocks(&self) -> usize {
         self.clock_book.lock().expect("clock book poisoned").ip_clocks.len()
     }
+
+    /// The request windows that the requests of `ip_key` hold, which `CounterSnapshot` leaves out since a parked
+    /// body of QUIC holds its window where TCP gives it back.
+    pub(crate) fn count_ip_request_windows(&self, ip_key: IpKey) -> usize {
+        (self.lock_ip_shard(ip_key).get(&ip_key))
+            .map_or(0, |entry| entry.counters.request_windows.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn collect_ip_counters(&self, ip_key: IpKey) -> CounterSnapshot {
+        let mut snapshot = CounterSnapshot::default();
+        if let Some(entry) = self.lock_ip_shard(ip_key).get(&ip_key) {
+            snapshot.add_ip_entry(entry);
+        }
+        snapshot
+    }
 }
 
 #[cfg(any(test, fuzzing))]
@@ -2354,18 +2390,13 @@ impl SharedLimits {
             router_reserved_bytes: self.router_reserved_bytes.load(Ordering::SeqCst),
             upstream_sockets: self.upstream_sockets.load(Ordering::SeqCst),
             active_connections: self.active_connections.load(Ordering::SeqCst),
-            active_tcp_connections: self.active_tcp_connections.load(Ordering::SeqCst),
+            active_links: self.active_links.load(Ordering::SeqCst),
             half_open_quic: self.half_open_quic.load(Ordering::SeqCst),
             ..CounterSnapshot::default()
         };
         for shard in &self.per_ip {
             for entry in lock_ip_table(&shard.0).values() {
-                snapshot.ip_connections += entry.connections;
-                snapshot.ip_memory += entry.counters.memory.load(Ordering::SeqCst);
-                snapshot.ip_waiting += entry.counters.waiting.load(Ordering::SeqCst);
-                snapshot.ip_files += entry.counters.files.load(Ordering::SeqCst);
-                snapshot.ip_router_jobs += entry.counters.router_jobs.load(Ordering::SeqCst);
-                snapshot.ip_upstream_sockets += entry.counters.upstream_sockets.load(Ordering::SeqCst);
+                snapshot.add_ip_entry(entry);
             }
         }
         snapshot
@@ -2376,21 +2407,33 @@ impl SharedLimits {
 #[rustfmt::skip]
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct CounterSnapshot {
-    memory_used            : usize,
-    waiting_request_bytes  : usize,
-    open_files             : usize,
-    router_jobs            : usize,
-    router_reserved_bytes  : usize,
-    upstream_sockets       : usize,
-    active_connections     : usize,
-    active_tcp_connections : usize,
-    half_open_quic         : usize,
-    ip_connections         : usize,
-    ip_memory              : usize,
-    ip_waiting             : usize,
-    ip_files               : usize,
-    ip_router_jobs         : usize,
-    ip_upstream_sockets    : usize,
+    memory_used           : usize,
+    waiting_request_bytes : usize,
+    open_files            : usize,
+    router_jobs           : usize,
+    router_reserved_bytes : usize,
+    upstream_sockets      : usize,
+    active_connections    : usize,
+    active_links          : usize,
+    half_open_quic        : usize,
+    ip_connections        : usize,
+    ip_memory             : usize,
+    ip_waiting            : usize,
+    ip_files              : usize,
+    ip_router_jobs        : usize,
+    ip_upstream_sockets   : usize,
+}
+
+#[cfg(any(test, fuzzing))]
+impl CounterSnapshot {
+    fn add_ip_entry(&mut self, entry: &IpEntry) {
+        self.ip_connections += entry.connections;
+        self.ip_memory += entry.counters.memory.load(Ordering::SeqCst);
+        self.ip_waiting += entry.counters.waiting.load(Ordering::SeqCst);
+        self.ip_files += entry.counters.files.load(Ordering::SeqCst);
+        self.ip_router_jobs += entry.counters.router_jobs.load(Ordering::SeqCst);
+        self.ip_upstream_sockets += entry.counters.upstream_sockets.load(Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]
@@ -2406,13 +2449,17 @@ impl CounterSnapshot {
         self.ip_memory
     }
 
+    pub(crate) fn ip_router_jobs(&self) -> usize {
+        self.ip_router_jobs
+    }
+
     /// The counters a request moves the same way on both transports, without the connection counts each transport
     /// keeps for itself and the memory, which QUIC and TCP buffer in different places.
     pub(crate) fn without_connections_and_memory(self) -> Self {
         Self {
             memory_used: 0,
             active_connections: 0,
-            active_tcp_connections: 0,
+            active_links: 0,
             half_open_quic: 0,
             ip_connections: 0,
             ip_memory: 0,

@@ -2,25 +2,34 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::mpsc;
 
+use bytes::Bytes;
 use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
 
 use nak_abi::wire::{
-    CONTENT_BYTES, MUX_FILE_INITIAL_CREDIT, OUTCOME_GATEWAY_ERROR, ResponseHeader, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
-    WIRE_OP_ACTION, WIRE_OP_LIST_APPS, WIRE_OP_QUERY, WIRE_OP_STREAM,
+    CONTENT_BYTES, ERR_CANCELLED, MUX_FILE_INITIAL_CREDIT, MUX_INITIAL_REQ_STREAM_CREDIT, OUTCOME_GATEWAY_ERROR,
+    OUTCOME_OK, ResponseHeader, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_ACTION,
+    WIRE_OP_LIST_APPS, WIRE_OP_QUERY, WIRE_OP_STREAM,
 };
 use nak_transport::{Clock, IDLE_TIMEOUT, MuxEvent, TLS_MUX_SCRATCH_SIZE, TlsMux, build_client_tls_config};
 
-use crate::core::ExchangeTarget;
+use crate::core::{ExchangeTarget, Gate};
 use crate::counting_allocator::read_live_bytes;
-use crate::limits::REJECTION_SUMMARY_INTERVAL;
+use crate::limits::{CounterSnapshot, REJECTION_SUMMARY_INTERVAL};
 use crate::router::{AppError, Reply};
-use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
-use crate::test_support::{NOW, PUBLISHER_KEY, TempDir, build_image, build_request, build_test_sizing};
+use crate::startup::{BackendOptions, DEFAULT_MAX_CONNECTIONS_PER_IP, KeyFiles, ServeOptions, ServerLimits};
+use crate::test_support::{
+    NOW, PUBLISHER_KEY, TempDir, build_image, build_open, build_request, build_test_backend, build_test_sizing,
+};
+use crate::upstream::{ForwardedHead, encode_request};
 
 use super::*;
 
 const ACCEPT_ERROR_CODE: i32 = 24;
+const CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+const POLL_ROUNDS: usize = 10;
+const WAIT_BOUND: Duration = Duration::from_secs(30);
+const PROMOTED_BODY_LEN: usize = 3 * MUX_INITIAL_REQ_STREAM_CREDIT as usize;
 
 #[test]
 fn an_accept_error_pauses_the_listener_counts_the_pause_and_drains_the_backlog_at_expiry() {
@@ -33,7 +42,7 @@ fn an_accept_error_pauses_the_listener_counts_the_pause_and_drains_the_backlog_a
     assert!(events.iter().any(|event| event.token() == Token(FIRST_LISTENER)));
 
     let started = Instant::now();
-    io_loop.accept_from(0, started, TCP_ACCEPT_BUDGET, |_| {
+    io_loop.accept_from(0, started, LINK_ACCEPT_BUDGET, |_| {
         Err(io::Error::from_raw_os_error(ACCEPT_ERROR_CODE))
     });
     assert_eq!(io_loop.accept_paused_until, Some(started + RETRY_PAUSE));
@@ -70,7 +79,7 @@ fn an_accept_error_pauses_the_listener_counts_the_pause_and_drains_the_backlog_a
     let _third = std::net::TcpStream::connect(addr).unwrap();
     let _fourth = std::net::TcpStream::connect(addr).unwrap();
     while io_loop.links.len() < 3 {
-        if io_loop.accept_from(0, started + RETRY_PAUSE, 1, TcpListener::accept) {
+        if io_loop.accept_from(0, started + RETRY_PAUSE, 1, Listener::accept) {
             io_loop.enqueue_listener(0);
         }
     }
@@ -116,16 +125,7 @@ fn a_tcp_burst_past_the_read_budget_yields_between_turns_and_rearms_socket_readi
     client_socket.set_nonblocking(true).unwrap();
 
     let mut peek_buf = vec![0u8; 2 * test_budget];
-    while io_loop
-        .links
-        .values()
-        .next()
-        .unwrap()
-        .socket
-        .peek(&mut peek_buf)
-        .unwrap_or(0)
-        < 2 * test_budget
-    {
+    while peek_link(&io_loop.links.values().next().unwrap().socket, &mut peek_buf) < 2 * test_budget {
         thread::yield_now();
     }
 
@@ -161,7 +161,7 @@ fn a_tcp_burst_past_the_read_budget_yields_between_turns_and_rearms_socket_readi
 
     let mut saw_fin = false;
     while !saw_fin {
-        step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), TCP_READ_BUDGET);
+        step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), STREAM_READ_BUDGET);
         let mut decoded = Vec::new();
         while let Ok(len) = client_socket.read(&mut rx_buf) {
             if len == 0 {
@@ -173,6 +173,8 @@ fn a_tcp_burst_past_the_read_budget_yields_between_turns_and_rearms_socket_readi
             .iter()
             .any(|event| matches!(event, MuxEvent::Fin { stream_id } if *stream_id == list_stream));
     }
+    drop(client_socket);
+    close_links_and_check_counters(&mut io_loop, &mut events);
 }
 
 #[test]
@@ -184,17 +186,20 @@ fn an_idle_timeout_closes_and_deregisters_the_expired_tcp_socket_without_touchin
     let (mut expired, _expired_tls) = connect_handshaked_tcp(&mut io_loop, &mut events, addr, t0);
     assert_eq!(io_loop.links.len(), 1);
 
-    let (_alive, _alive_tls) = connect_handshaked_tcp(&mut io_loop, &mut events, addr, t0 + Duration::from_secs(20));
+    let (alive, _alive_tls) = connect_handshaked_tcp(&mut io_loop, &mut events, addr, t0 + Duration::from_secs(20));
     assert_eq!(io_loop.links.len(), 2);
 
     let expired_at = t0 + IDLE_TIMEOUT;
     io_loop.core.handle_timeout(expired_at);
     io_loop.flush_links(expired_at);
+    check_links(&io_loop);
     assert_eq!(io_loop.links.len(), 1);
 
     expired.set_nonblocking(false).unwrap();
     let mut probe = [0u8; 1];
     assert_eq!(expired.read(&mut probe).unwrap(), 0);
+    drop(alive);
+    close_links_and_check_counters(&mut io_loop, &mut events);
 }
 
 #[test]
@@ -363,13 +368,276 @@ fn a_real_server_dials_for_an_action_and_hands_the_idle_sockets_to_the_queries_t
 }
 
 #[test]
+fn a_router_behind_a_real_nakd_upstream_answers_its_query_action_and_stream_with_the_client_address() {
+    let (hub_tx, hub_rx) = mpsc::channel();
+    let router = Router::new()
+        .router_workers(1)
+        .query("/who", |request| {
+            Ok(Reply::text(format!("{} {}", request.peer_ip(), request.meta().len())))
+        })
+        .action("/echo", |request| Ok(Reply::bytes(request.body().clone())))
+        .stream("/live", CONTENT_BYTES, move |_, writer| {
+            let _ = hub_tx.send(writer);
+            Ok(())
+        });
+    let backend = Server::start_backend(&BackendOptions::new("127.0.0.1:0"), router).unwrap();
+    let dir = TempDir::create("router-upstream");
+    dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
+    let keys = TempDir::create("router-upstream-keys");
+    let address = format!("127.0.0.1:{}", backend.port());
+    let gateway = start_server_with_upstreams(&dir, &keys, Router::new(), vec![address]);
+    let mut client = RealClient::connect(gateway.port());
+    let head_size = size_of::<ResponseHeader>();
+    for _ in 0..2 {
+        let who = client.ask(build_request(WIRE_OP_QUERY, b"", b"/who", b"", 0));
+        assert_eq!(&who[head_size..], b"127.0.0.1 0");
+    }
+    let echo = client.ask([build_request(WIRE_OP_ACTION, b"", b"/echo", b"", 5), b"hello".to_vec()].concat());
+    assert_eq!(&echo[head_size..], b"hello");
+    let missing = client.ask(build_request(WIRE_OP_QUERY, b"", b"/absent", b"", 0));
+    let header = ResponseHeader::from_le_bytes(missing[..head_size].try_into().unwrap());
+    assert_eq!(
+        (header.outcome, header.code),
+        (OUTCOME_GATEWAY_ERROR, TRANSPORT_ERR_NOT_FOUND)
+    );
+
+    let stream = client.open(build_request(WIRE_OP_STREAM, b"", b"/live", b"", 0));
+    let head = client.read_reply(stream, head_size);
+    assert_eq!(
+        ResponseHeader::from_le_bytes(head[..].try_into().unwrap()).body_len_hint,
+        u32::MAX
+    );
+    let writer = hub_rx.recv().unwrap();
+    assert_eq!(writer.try_send_msg(&b"hi"[..]), Ok(()));
+    drop(writer);
+    assert_eq!(client.read_reply(stream, usize::MAX), b"\x02\x00\x00\x00hi");
+}
+
+#[test]
+fn a_stream_that_its_client_cancels_through_a_real_nakd_upstream_closes_the_writer_of_its_handler() {
+    let (hub_tx, hub_rx) = mpsc::channel();
+    let router = Router::new()
+        .router_workers(1)
+        .stream("/live", CONTENT_BYTES, move |_, writer| {
+            let _ = hub_tx.send(writer);
+            Ok(())
+        });
+    let backend = Server::start_backend(&BackendOptions::new("127.0.0.1:0"), router).unwrap();
+    let dir = TempDir::create("router-upstream-cancel");
+    dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
+    let keys = TempDir::create("router-upstream-cancel-keys");
+    let address = format!("127.0.0.1:{}", backend.port());
+    let gateway = start_server_with_upstreams(&dir, &keys, Router::new(), vec![address]);
+    let mut client = RealClient::connect(gateway.port());
+    let stream = client.open(build_request(WIRE_OP_STREAM, b"", b"/live", b"", 0));
+    client.read_reply(stream, size_of::<ResponseHeader>());
+    let writer = hub_rx.recv().unwrap();
+    assert!(!writer.is_closed());
+    client.cancel(stream);
+    let started = Instant::now();
+    while !writer.is_closed() {
+        assert!(
+            started.elapsed() < WAIT_BOUND,
+            "the cancel of the client closes the writer"
+        );
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn a_router_served_as_a_backend_answers_more_sockets_of_one_client_address_than_the_cap_of_an_address() {
+    let router = Router::new()
+        .router_workers(1)
+        .query("/who", |request| Ok(Reply::text(request.peer_ip().to_string())));
+    let backend = Server::start_backend(&BackendOptions::new("127.0.0.1:0"), router).unwrap();
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), backend.port());
+    let request = build_forwarded_query("/who", CLIENT_IP);
+    let mut sockets: Vec<std::net::TcpStream> = (0..2 * DEFAULT_MAX_CONNECTIONS_PER_IP)
+        .map(|_| {
+            let mut socket = std::net::TcpStream::connect(address).unwrap();
+            socket.set_read_timeout(Some(WAIT_BOUND)).unwrap();
+            socket.write_all(&request).unwrap();
+            socket
+        })
+        .collect();
+    let text = CLIENT_IP.to_string();
+    for socket in &mut sockets {
+        let mut head = [0u8; size_of::<ResponseHeader>()];
+        socket.read_exact(&mut head).unwrap();
+        let header = ResponseHeader::from_le_bytes(&head);
+        assert_eq!((header.outcome, header.body_len_hint), (OUTCOME_OK, text.len() as u32));
+        let mut body = vec![0u8; text.len()];
+        socket.read_exact(&mut body).unwrap();
+        assert_eq!(body, text.as_bytes());
+    }
+}
+
+#[test]
+fn a_gateway_that_closes_its_socket_while_its_body_waits_at_its_gate_ends_the_socket() {
+    let router = Router::new().action("/up", |_| Ok(Reply::text("up")));
+    let head = encode_request(&ForwardedHead {
+        wire_op: WIRE_OP_ACTION,
+        content_type: CONTENT_BYTES,
+        path: "/up",
+        meta: b"",
+        body_len: 200_000,
+        peer_ip: CLIENT_IP,
+        is_early: false,
+    });
+    close_gateway_while_its_request_waits(router, &[&head[..], &[1u8; 1000]].concat(), Gate::Body);
+}
+
+#[test]
+fn a_gateway_that_closes_its_socket_while_its_whole_request_waits_at_its_gate_ends_the_socket() {
+    let router = Router::new().query("/feed", |_| Ok(Reply::text("feed")));
+    close_gateway_while_its_request_waits(router, &build_forwarded_query("/feed", CLIENT_IP), Gate::Start);
+}
+
+#[test]
+fn a_gateway_socket_reads_the_rest_of_a_body_promoted_from_its_gate_and_then_its_next_request() {
+    let router = Router::new()
+        .action("/echo", |request| Ok(Reply::bytes(request.body().clone())))
+        .query("/feed", |_| Ok(Reply::text("feed")));
+    let router_pool = start_router_pool(1).unwrap();
+    let (mut io_loop, address) = start_backend_loop(router, router_pool.clone());
+    let shared = io_loop.core.shared().clone();
+    let mut full = shared.charge_waiting(None, shared.rules().cap);
+    full.pass_gate();
+    let body: Vec<u8> = (0..PROMOTED_BODY_LEN).map(|index| index as u8).collect();
+    let head = encode_request(&ForwardedHead {
+        wire_op: WIRE_OP_ACTION,
+        content_type: CONTENT_BYTES,
+        path: "/echo",
+        meta: b"",
+        body_len: body.len() as u32,
+        peer_ip: CLIENT_IP,
+        is_early: false,
+    });
+    let request = [&head[..], &body[..]].concat();
+    let mut gateway = std::net::TcpStream::connect(address).unwrap();
+    let mut writer = gateway.try_clone().unwrap();
+    let sender = thread::spawn(move || writer.write_all(&request));
+    let mut events = Events::with_capacity(16);
+    let started = Instant::now();
+    while shared.line_count(Gate::Body) == 0 {
+        assert!(started.elapsed() < WAIT_BOUND, "the body parks at its gate");
+        step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), STREAM_READ_BUDGET);
+    }
+    drop(full);
+    assert_eq!(
+        read_ok_reply(&mut io_loop, &mut events, &mut gateway),
+        body,
+        "the socket reads the rest of the body once it leaves its gate"
+    );
+    sender.join().unwrap().unwrap();
+    gateway.write_all(&build_forwarded_query("/feed", CLIENT_IP)).unwrap();
+    assert_eq!(
+        read_ok_reply(&mut io_loop, &mut events, &mut gateway),
+        b"feed",
+        "the same socket reads the next request after the reply"
+    );
+    drop(gateway);
+    close_links_and_check_counters(&mut io_loop, &mut events);
+    router_pool.shut_down();
+}
+
+#[test]
+fn a_gateway_socket_whose_head_breaks_the_upstream_protocol_reads_an_eof_and_leaves_the_loop() {
+    let router = Router::new().query("/feed", |_| Ok(Reply::text("feed")));
+    let (mut io_loop, address) = start_backend_loop(router, start_router_pool(0).unwrap());
+    let mut gateway = std::net::TcpStream::connect(address).unwrap();
+    gateway.set_read_timeout(Some(WAIT_BOUND)).unwrap();
+    gateway.write_all(&build_open(b"/", 0)).unwrap();
+    let mut events = Events::with_capacity(16);
+    let mut has_linked = false;
+    for _ in 0..POLL_ROUNDS {
+        io_loop.poll.poll(&mut events, Some(Duration::from_secs(2))).unwrap();
+        run_checked_turn(&mut io_loop, &events, Instant::now(), STREAM_READ_BUDGET);
+        has_linked |= !io_loop.links.is_empty();
+        if has_linked && io_loop.links.is_empty() {
+            break;
+        }
+    }
+    assert!(has_linked, "the loop accepts the socket of the gateway");
+    assert!(
+        io_loop.links.is_empty(),
+        "the loop deregisters the socket of a head that breaks the protocol"
+    );
+    let mut byte = [0u8; 1];
+    assert_eq!(gateway.read(&mut byte).unwrap(), 0, "the gateway reads an EOF");
+    close_links_and_check_counters(&mut io_loop, &mut events);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_unix_listener_binds_over_a_stale_socket_file_and_refuses_the_path_of_a_live_listener() {
+    let dir = TempDir::create("unix-listen");
+    let path = dir.path().join("backend.sock");
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    let address = UpstreamAddress::Unix(path.clone());
+    let live = bind_gateway_listeners(&address, 1).expect("a stale socket file gives way to the listener");
+    let error = bind_gateway_listeners(&address, 1)
+        .err()
+        .expect("a live listener keeps its path");
+    assert_eq!(error.kind(), ErrorKind::AddrInUse);
+    drop(live);
+    let file = dir.path().join("notes.txt");
+    fs::write(&file, b"kept").unwrap();
+    let error = bind_gateway_listeners(&UpstreamAddress::Unix(file.clone()), 1)
+        .err()
+        .expect("a file that is not a socket stays");
+    assert_eq!(error.kind(), ErrorKind::AddrInUse);
+    assert_eq!(fs::read(&file).unwrap(), b"kept");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_router_behind_a_real_nakd_upstream_over_a_unix_socket_answers_with_the_client_address() {
+    let sockets = TempDir::create("unix-upstream-sockets");
+    let listen = format!("unix:{}", sockets.path().join("backend.sock").display());
+    let router = Router::new()
+        .router_workers(1)
+        .query("/who", |request| Ok(Reply::text(request.peer_ip().to_string())));
+    let backend = Server::start_backend(&BackendOptions::new(listen.clone()), router).unwrap();
+    assert_eq!(
+        backend.notices().last().unwrap(),
+        &format!("Serving the routes as a backend on {listen}")
+    );
+    let dir = TempDir::create("unix-upstream");
+    dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
+    let keys = TempDir::create("unix-upstream-keys");
+    let gateway = start_server_with_upstreams(&dir, &keys, Router::new(), vec![listen]);
+    let mut client = RealClient::connect(gateway.port());
+    let head_size = size_of::<ResponseHeader>();
+    for _ in 0..2 {
+        let who = client.ask(build_request(WIRE_OP_QUERY, b"", b"/who", b"", 0));
+        assert_eq!(&who[head_size..], b"127.0.0.1");
+    }
+}
+
+#[test]
+fn a_router_served_as_a_backend_holds_routes_of_one_app_on_the_top_router() {
+    let options = BackendOptions::new("127.0.0.1:0");
+    let feed = || Router::new().query("/feed", |_| Ok(Reply::text("feed")));
+    let rows: [(&str, Router); 3] = [
+        ("needs at least one route", Router::new()),
+        (".app(\"notes\", ..) mounts another app", feed().app("notes", feed())),
+        ("needs at least 1 router thread", feed().router_workers(0)),
+    ];
+    for (reason, router) in rows {
+        let error = Server::start_backend(&options, router).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
 fn an_upstream_socket_locks_64_kib_of_kernel_buffer_in_each_direction() {
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let socket = UpstreamSocket::dial(&UpstreamAddress::Ip(listener.local_addr().unwrap())).unwrap();
+    let socket = dial_socket(&UpstreamAddress::Ip(listener.local_addr().unwrap())).unwrap();
     let socket = match &socket {
-        UpstreamSocket::Tcp(socket) => SockRef::from(socket),
+        StreamSocket::Tcp(socket) => SockRef::from(socket),
         #[cfg(unix)]
-        UpstreamSocket::Unix(_) => unreachable!("an IP address dials TCP"),
+        StreamSocket::Unix(_) => unreachable!("an IP address dials TCP"),
     };
     let sizes = (socket.recv_buffer_size().unwrap(), socket.send_buffer_size().unwrap());
     // Linux reports twice the size that was set, for its bookkeeping
@@ -547,7 +815,7 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
         client.write_tls(&mut scratch, &mut client_socket).unwrap();
         while io_loop.upstream_links.is_empty() {
             guard();
-            step_io_loop_with_budget(&mut io_loop, &mut events, now, TCP_READ_BUDGET);
+            step_io_loop_with_budget(&mut io_loop, &mut events, now, STREAM_READ_BUDGET);
         }
         let upstream = upstream.get_or_insert_with(|| {
             let (upstream, _) = listener.accept().unwrap();
@@ -557,7 +825,7 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
         let mut request = Vec::new();
         while request.len() < 16 || request.len() < find_forwarded_len(&request) {
             guard();
-            step_io_loop_with_budget(&mut io_loop, &mut events, now, TCP_READ_BUDGET);
+            step_io_loop_with_budget(&mut io_loop, &mut events, now, STREAM_READ_BUDGET);
             let mut buffer = [0u8; 1024];
             match upstream.read(&mut buffer) {
                 Ok(0) => panic!("nakd closed the upstream socket"),
@@ -570,7 +838,7 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
         let mut is_done = false;
         while !is_done {
             guard();
-            step_io_loop_with_budget(&mut io_loop, &mut events, now, TCP_READ_BUDGET);
+            step_io_loop_with_budget(&mut io_loop, &mut events, now, STREAM_READ_BUDGET);
             let mut rx_buf = [0u8; 16 * 1024];
             let mut decoded = Vec::new();
             while let Ok(len) = client_socket.read(&mut rx_buf) {
@@ -583,7 +851,7 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
                 .iter()
                 .any(|event| matches!(event, MuxEvent::Fin { stream_id } if *stream_id == stream));
         }
-        step_io_loop_with_budget(&mut io_loop, &mut events, now, TCP_READ_BUDGET);
+        step_io_loop_with_budget(&mut io_loop, &mut events, now, STREAM_READ_BUDGET);
         assert!(io_loop.upstream_links.is_empty());
         assert_eq!(io_loop.core.shared().upstream_sockets(), 0);
     }
@@ -613,7 +881,7 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
         .unwrap();
     client.write_tls(&mut scratch, &mut client_socket).unwrap();
     let (&link_token, link) = io_loop.links.iter().next().unwrap();
-    while link.socket.peek(&mut [0; 1]).unwrap_or(0) == 0 {
+    while peek_link(&link.socket, &mut [0; 1]) == 0 {
         guard();
         thread::yield_now();
     }
@@ -624,7 +892,7 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
             break;
         }
     }
-    io_loop.run_turn(&events, later, TCP_READ_BUDGET);
+    run_checked_turn(&mut io_loop, &events, later, STREAM_READ_BUDGET);
     assert_eq!(
         (&upstream).read(&mut [0; 1]).unwrap(),
         0,
@@ -635,7 +903,7 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
 
     let address = UpstreamAddress::Ip(listener.local_addr().unwrap());
     let token = upstream_token(UpstreamId(usize::MAX >> 1));
-    let mut socket = UpstreamSocket::dial(&address).unwrap();
+    let mut socket = dial_socket(&address).unwrap();
     let registry = io_loop.poll.registry();
     registry.register(&mut socket, token, Interest::READABLE).unwrap();
     let (mut stray_upstream, _) = listener.accept().unwrap();
@@ -646,13 +914,15 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
     stray_upstream.write_all(b"!").unwrap();
     while !io_loop.idle_upstreams.sockets[&address].is_empty() {
         guard();
-        step_io_loop_with_budget(&mut io_loop, &mut events, later, TCP_READ_BUDGET);
+        step_io_loop_with_budget(&mut io_loop, &mut events, later, STREAM_READ_BUDGET);
     }
     assert_eq!(
         stray_upstream.read(&mut [0; 1]).unwrap_err().kind(),
         ErrorKind::ConnectionReset,
         "the event of an idle socket reaches the pool in the turn of the loop"
     );
+    drop(client_socket);
+    close_links_and_check_counters(&mut io_loop, &mut events);
 }
 
 #[test]
@@ -668,10 +938,15 @@ fn each_bind_order_gives_one_port_to_tcp_and_udp_on_every_bind_address() {
             })
             .unwrap_or_else(|| panic!("{order:?} found a port"));
         assert_ne!(sockets.port, 0);
-        assert_eq!(sockets.tcp.len(), binds.len());
+        assert_eq!(sockets.listeners.len(), binds.len());
         assert_eq!(sockets.udp.len(), binds.len());
-        for (listener, &ip) in sockets.tcp.iter().zip(&binds) {
-            assert_eq!(listener.local_addr().unwrap(), SocketAddr::new(ip, sockets.port));
+        for (listener, &ip) in sockets.listeners.iter().zip(&binds) {
+            let address = match listener {
+                Listener::Tcp(listener) => listener.local_addr().unwrap(),
+                #[cfg(unix)]
+                Listener::Unix(_) => panic!("a public bind listens on TCP"),
+            };
+            assert_eq!(address, SocketAddr::new(ip, sockets.port));
         }
         for (socket, &ip) in sockets.udp.iter().zip(&binds) {
             assert_eq!(socket.local_addr().unwrap(), SocketAddr::new(ip, sockets.port));
@@ -763,8 +1038,8 @@ fn a_sender_with_a_wait_flag_wakes_its_loop_once_while_the_flag_is_up_and_queues
     let is_waiting = Arc::new(AtomicBool::new(true));
     let sender = CompletionSender::with_wait_flag(tx, waker, is_waiting.clone());
     let ready = || {
-        Completion::StreamReady(ExchangeTarget::Tcp {
-            id: TcpId(0),
+        Completion::StreamReady(ExchangeTarget::Link {
+            id: LinkId(0),
             stream_id: 1,
         })
     };
@@ -803,6 +1078,17 @@ fn a_pool_with_every_worker_parked_runs_a_submitted_job_and_joins_its_workers_at
 
     pool.shut_down();
     assert!(pool.threads.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_stream_socket_writes_every_slice_of_a_vectored_write_in_one_call() {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let _server = listener.accept().unwrap();
+    let mut socket = StreamSocket::Tcp(TcpStream::from_std(client));
+    let records = [[1; 100], [2; 100], [3; 100]];
+    let slices: Vec<IoSlice> = records.iter().map(|record| IoSlice::new(record)).collect();
+    assert_eq!(socket.write_vectored(&slices).unwrap(), 300);
 }
 
 fn start_server(dir: &TempDir, keys: &TempDir, router: Router) -> Server {
@@ -866,6 +1152,13 @@ impl RealClient {
             .unwrap();
         self.link.write_tls(&mut self.scratch, &mut self.socket).unwrap();
         stream
+    }
+
+    fn cancel(&mut self, stream: u32) {
+        let mux = self.link.mux_mut();
+        mux.stop_recv(stream, ERR_CANCELLED);
+        mux.reset_send(stream, ERR_CANCELLED);
+        self.link.write_tls(&mut self.scratch, &mut self.socket).unwrap();
     }
 
     fn read_reply(&mut self, stream: u32, len: usize) -> Vec<u8> {
@@ -941,6 +1234,105 @@ fn start_test_loop(name: &str, upstreams: Vec<String>) -> (TempDir, TempDir, IoL
     (dir, keys, io_loop, addr)
 }
 
+fn start_backend_loop(router: Router, router_pool: Arc<WorkerPool<RouterJob>>) -> (IoLoop, SocketAddr) {
+    let limits = BackendOptions::new("127.0.0.1:0").build_limits().unwrap();
+    let configs = build_test_backend(limits, None, router).configs;
+    let listen = parse_listen_address("127.0.0.1:0").unwrap();
+    let (mut workers, port) = bind_gateway_listeners(&listen, 1).unwrap();
+    let poll = Poll::new().unwrap();
+    let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
+    let disk_pool = start_idle_disk_pool().unwrap();
+    let io_loop = IoLoop::new(
+        poll,
+        waker,
+        disk_pool,
+        router_pool,
+        workers.pop().unwrap(),
+        Arc::default(),
+        &configs,
+        0,
+        Arc::new(AtomicBool::new(false)),
+        0,
+    )
+    .unwrap();
+    (io_loop, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+}
+
+/// Sends `request` while live bytes fill the memory cap, so it waits at `gate` with its socket at a read room of zero, then
+/// closes the socket of the gateway in a later turn and steps the loop until the close ends the socket.
+fn close_gateway_while_its_request_waits(router: Router, request: &[u8], gate: Gate) {
+    let (mut io_loop, address) = start_backend_loop(router, start_router_pool(0).unwrap());
+    let shared = io_loop.core.shared().clone();
+    let mut full = shared.charge_waiting(None, shared.rules().cap);
+    full.pass_gate();
+    let mut gateway = std::net::TcpStream::connect(address).unwrap();
+    gateway.write_all(request).unwrap();
+    let mut events = Events::with_capacity(16);
+    for _ in 0..POLL_ROUNDS {
+        if shared.line_count(gate) == 1 {
+            break;
+        }
+        step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), STREAM_READ_BUDGET);
+    }
+    assert_eq!(shared.line_count(gate), 1, "the request waits at {gate:?}");
+    assert_eq!(io_loop.links.len(), 1, "the loop holds the socket of the gateway");
+    drop(gateway);
+    for _ in 0..POLL_ROUNDS {
+        if io_loop.links.is_empty() {
+            break;
+        }
+        step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), STREAM_READ_BUDGET);
+    }
+    assert!(
+        io_loop.links.is_empty(),
+        "the close of the gateway ends a socket whose request waits at {gate:?}"
+    );
+    assert_eq!(shared.line_count(gate), 0);
+    drop(full);
+    close_links_and_check_counters(&mut io_loop, &mut events);
+}
+
+/// Steps the loop until the gateway reads a whole response, asserts that it answers `OK`, and returns its body.
+fn read_ok_reply(io_loop: &mut IoLoop, events: &mut Events, gateway: &mut std::net::TcpStream) -> Vec<u8> {
+    let head_len = size_of::<ResponseHeader>();
+    let started = Instant::now();
+    let mut reply = Vec::new();
+    let mut buffer = vec![0u8; STREAM_READ_BUDGET];
+    gateway.set_nonblocking(true).unwrap();
+    loop {
+        if reply.len() >= head_len {
+            let header = ResponseHeader::from_le_bytes(reply[..head_len].try_into().unwrap());
+            if reply.len() >= head_len + header.body_len_hint as usize {
+                assert_eq!(header.outcome, OUTCOME_OK);
+                gateway.set_nonblocking(false).unwrap();
+                return reply.split_off(head_len);
+            }
+        }
+        assert!(started.elapsed() < WAIT_BOUND, "the reply comes");
+        step_io_loop_with_budget(io_loop, events, Instant::now(), STREAM_READ_BUDGET);
+        loop {
+            match gateway.read(&mut buffer) {
+                Ok(0) => panic!("the backend closed the socket of the gateway"),
+                Ok(len) => reply.extend_from_slice(&buffer[..len]),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+}
+
+fn build_forwarded_query(path: &str, client_ip: IpAddr) -> Bytes {
+    encode_request(&ForwardedHead {
+        wire_op: WIRE_OP_QUERY,
+        content_type: CONTENT_BYTES,
+        path,
+        meta: b"",
+        body_len: 0,
+        peer_ip: client_ip,
+        is_early: false,
+    })
+}
+
 struct PoolBench {
     poll: Poll,
     listener: std::net::TcpListener,
@@ -966,8 +1358,8 @@ impl PoolBench {
         self.poll.registry()
     }
 
-    fn connect(&self, token: Token) -> (UpstreamSocket, std::net::TcpStream) {
-        let mut socket = UpstreamSocket::dial(&self.address).unwrap();
+    fn connect(&self, token: Token) -> (StreamSocket, std::net::TcpStream) {
+        let mut socket = dial_socket(&self.address).unwrap();
         self.registry()
             .register(&mut socket, token, Interest::READABLE | Interest::WRITABLE)
             .unwrap();
@@ -1010,11 +1402,19 @@ fn accept_within(listener: &std::net::TcpListener, bound: Duration) -> std::net:
     upstream
 }
 
-fn find_local_addr(socket: &UpstreamSocket) -> SocketAddr {
+fn peek_link(socket: &StreamSocket, buffer: &mut [u8]) -> usize {
     match socket {
-        UpstreamSocket::Tcp(socket) => socket.local_addr().unwrap(),
+        StreamSocket::Tcp(socket) => socket.peek(buffer).unwrap_or(0),
         #[cfg(unix)]
-        UpstreamSocket::Unix(_) => unreachable!("an IP address dials TCP"),
+        StreamSocket::Unix(_) => unreachable!("a TLS link is a TCP socket"),
+    }
+}
+
+fn find_local_addr(socket: &StreamSocket) -> SocketAddr {
+    match socket {
+        StreamSocket::Tcp(socket) => socket.local_addr().unwrap(),
+        #[cfg(unix)]
+        StreamSocket::Unix(_) => unreachable!("an IP address dials TCP"),
     }
 }
 
@@ -1030,7 +1430,28 @@ fn step_io_loop_with_budget(io_loop: &mut IoLoop, events: &mut Events, now: Inst
         .unwrap_or(Duration::from_secs(2))
         .min(Duration::from_secs(2));
     io_loop.poll.poll(events, Some(timeout)).unwrap();
+    run_checked_turn(io_loop, events, now, budget);
+}
+
+fn run_checked_turn(io_loop: &mut IoLoop, events: &Events, now: Instant, budget: usize) {
     io_loop.run_turn(events, now, budget);
+    check_links(io_loop);
+}
+
+fn check_links(io_loop: &IoLoop) {
+    io_loop.core.check_links(io_loop.links.values().map(|link| link.id));
+}
+
+/// Steps the loop until the sockets its clients dropped leave it, then checks that every counter is back at zero.
+fn close_links_and_check_counters(io_loop: &mut IoLoop, events: &mut Events) {
+    for _ in 0..POLL_ROUNDS {
+        if io_loop.links.is_empty() {
+            break;
+        }
+        step_io_loop_with_budget(io_loop, events, Instant::now(), STREAM_READ_BUDGET);
+    }
+    assert!(io_loop.links.is_empty(), "the loop ends the sockets its clients closed");
+    assert_eq!(io_loop.core.shared().collect_counters(), CounterSnapshot::default());
 }
 
 fn connect_handshaked_tcp(
@@ -1050,7 +1471,7 @@ fn connect_handshaked_tcp(
     let mut rx_buf = [0u8; 16 * 1024];
     while !client.is_ready() || client.has_unsent() {
         let _ = client.write_tls(&mut scratch, &mut socket);
-        step_io_loop_with_budget(io_loop, events, now, TCP_READ_BUDGET);
+        step_io_loop_with_budget(io_loop, events, now, STREAM_READ_BUDGET);
         while let Ok(len) = socket.read(&mut rx_buf) {
             if len == 0 {
                 break;

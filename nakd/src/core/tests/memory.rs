@@ -552,7 +552,10 @@ fn a_small_query_at_the_cap_waits_at_the_router_gate_on_tcp_and_runs_once_the_me
         .unwrap();
     harness.pump_tcp(&mut client);
     assert!(harness.core.jobs.pending.is_empty());
-    assert!(holds_parked_ask(&harness.core.tcp[&client.id].exchanges, Gate::Start));
+    assert!(holds_parked_ask(
+        &harness.core.mux_peer(client.id).exchanges,
+        Gate::Start
+    ));
     assert!(harness.core.shared().waiting_request_bytes() > 0);
 
     for stream in &stalled {
@@ -878,7 +881,7 @@ fn a_tcp_client_that_pushes_past_its_stream_window_on_a_parked_body_stays_at_64_
     for _ in 0..4 {
         harness.pump_tcp(&mut client);
     }
-    let peer = &harness.core.tcp[&client.id];
+    let peer = &harness.core.mux_peer(client.id);
     assert!(!peer.link.mux().is_credit_paused());
     let exchange = &peer.exchanges[&stream];
     assert!(exchange.is_body_parked());
@@ -1097,9 +1100,9 @@ fn a_promoted_body_past_64_kib_reads_and_returns_its_window_in_the_turn_of_its_p
                 drop(filler);
                 harness.core.walk_line(Gate::Body, harness.now, None);
                 assert_eq!(count_parked_bodies(&harness), 0);
-                assert!(harness.core.tcp[&client.id].link.mux().is_credit_paused());
+                assert!(harness.core.mux_peer(client.id).link.mux().is_credit_paused());
                 let mut to_client = Vec::new();
-                harness.core.poll_tcp_bytes(client.id, &mut to_client, harness.now);
+                harness.core.poll_link_bytes(client.id, &mut to_client, harness.now);
                 client.link.feed_tls(&to_client, harness.now, &mut Vec::new()).unwrap();
                 let mut to_server = Vec::new();
                 client.link.write_tls(&mut client.scratch, &mut to_server).unwrap();
@@ -1107,7 +1110,7 @@ fn a_promoted_body_past_64_kib_reads_and_returns_its_window_in_the_turn_of_its_p
                     client.link.mux().queued_send_len(stream) < queued,
                     "the stream credit of the promotion reaches the client under a paused connection credit"
                 );
-                harness.core.handle_tcp_bytes(client.id, &to_server, harness.now);
+                harness.core.handle_link_bytes(client.id, &to_server, harness.now);
                 assert_eq!(harness.read_tcp_reply(&mut client, stream), reply);
             }
         }
@@ -1117,7 +1120,7 @@ fn a_promoted_body_past_64_kib_reads_and_returns_its_window_in_the_turn_of_its_p
 /// The bodies that wait at the gate of bodies, on every connection of both transports.
 pub(super) fn count_parked_bodies(harness: &Harness) -> usize {
     let quic = harness.core.quic.values().flat_map(|peer| peer.exchanges.values());
-    let tcp = harness.core.tcp.values().flat_map(|peer| peer.exchanges.values());
+    let tcp = harness.core.mux_peers().flat_map(|peer| peer.exchanges.values());
     quic.chain(tcp).filter(|exchange| exchange.is_body_parked()).count()
 }
 
@@ -1191,7 +1194,7 @@ pub(super) fn find_exchange<'a>(harness: &'a Harness, client: &Client, key: Key)
             .find(|peer| peer.connection.remote_address() == quic.addr)?
             .exchanges
             .get(&stream),
-        (Link::Tcp(tcp, _), Key::Tcp(stream)) => harness.core.tcp.get(&tcp.id)?.exchanges.get(&stream),
+        (Link::Tcp(tcp, _), Key::Tcp(stream)) => harness.core.find_mux_peer(tcp.id)?.exchanges.get(&stream),
         _ => None,
     }
 }
@@ -1208,7 +1211,7 @@ pub(super) fn find_ip(harness: &Harness, client: &Client) -> Arc<IpCounters> {
                 .unwrap()
                 .guard
         }
-        Link::Tcp(tcp, _) => &harness.core.tcp[&tcp.id].guard,
+        Link::Tcp(tcp, _) => &harness.core.mux_peer(tcp.id).guard,
     };
     guard.ip_counters().unwrap().clone()
 }
@@ -1876,7 +1879,7 @@ fn send_at_full_memory(harness: &mut Harness, transport: Transport, part: &[u8])
 fn is_connected(harness: &Harness, transport: Transport) -> bool {
     match transport {
         Transport::Quic => harness.core.quic.values().any(|peer| !peer.connection.is_closed()),
-        Transport::Tcp => !harness.core.tcp.is_empty(),
+        Transport::Tcp => !harness.core.links.is_empty(),
     }
 }
 

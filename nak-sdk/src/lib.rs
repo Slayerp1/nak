@@ -1014,12 +1014,14 @@ pub const fn calculate_app_id(name: &str) -> [u8; 16] {
 #[macro_export]
 macro_rules! nak_main {
     (@runtime $($field:ident = $value:expr),*) => {
+        #[allow(unsafe_code)]
         #[panic_handler]
         fn nak_panic(_: &core::panic::PanicInfo) -> ! {
             // @SAFETY unimp raises an illegal instruction trap that the Host reports as GuestPanic
             unsafe { core::arch::asm!("unimp", options(noreturn)) }
         }
 
+        #[allow(unsafe_code)]
         const _: () = {
             #[used]
             #[unsafe(link_section = ".nak_manifest")]
@@ -1034,6 +1036,7 @@ macro_rules! nak_main {
         };
     };
     ($render:path, state: $state:ty = $init:expr $(, $field:ident = $value:expr)* $(,)?) => {
+        #[allow(unsafe_code)]
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn nak_render(ctx: *mut $crate::FrameContext) {
             static mut NAK_STATE: $state = $init;
@@ -1048,6 +1051,7 @@ macro_rules! nak_main {
         $crate::nak_main!(@runtime $($field = $value),*);
     };
     ($render:path $(, $field:ident = $value:expr)* $(,)?) => {
+        #[allow(unsafe_code)]
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn nak_render(ctx: *mut $crate::FrameContext) {
             // @SAFETY the Host calls nak_render once per frame with a0 pointing at the

@@ -68,7 +68,7 @@ Also add `panic = "abort"` to `[profile.release]` (and an empty `[workspace]` ta
 
 ### 2. Write `src/main.rs`
 
-Apps are `#![no_std]` and `#![no_main]`. Keep persistent state in a struct and wire up your `render` function with `nak_main!`:
+Apps are `#![no_std]` and `#![no_main]` (and can add `#![deny(unsafe_code)]`). Keep persistent state in a struct and wire up your `render` function with `nak_main!`:
 
 ```rust
 #![no_std]

@@ -4,7 +4,7 @@
 //! `text_color` of its element.
 
 /// Number of built-in `icon::*` PUA characters the Host rasterizes.
-pub const COUNT: u32 = 20;
+pub const COUNT: u32 = 25;
 /// A cross.
 pub const CLOSE: char = '\u{E000}';
 /// Three horizontal bars.
@@ -45,3 +45,13 @@ pub const INFO: char = '\u{E011}';
 pub const ARROW_LEFT: char = '\u{E012}';
 /// An arrow that points right, the mark of Forward.
 pub const ARROW_RIGHT: char = '\u{E013}';
+/// An arrow that leaves a box, the mark of a link that opens outside the page.
+pub const EXTERNAL_LINK: char = '\u{E014}';
+/// Three lines with a dot before each, the mark of a list.
+pub const LIST: char = '\u{E015}';
+/// A wide block above two smaller ones, the mark of a template.
+pub const TEMPLATE: char = '\u{E016}';
+/// A heart, the mark of a like.
+pub const HEART: char = '\u{E017}';
+/// A speech bubble, the mark of comments.
+pub const COMMENT: char = '\u{E018}';

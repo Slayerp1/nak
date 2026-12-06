@@ -26,6 +26,10 @@ use nak_abi::icon;
 pub const GLYPH_PAGE_BYTES: u32 = 4 * 1024 * 1024;
 /// The bytes of both glyph pages, which the atlas holds before the slots of the pictures.
 pub const GLYPH_PAGES_BYTES: usize = 2 * GLYPH_PAGE_BYTES as usize;
+/// The logo of Discord, an icon of the pages of the Host that `nak_abi::icon` leaves out, after the last icon there.
+pub const DISCORD_ICON: char = '\u{E019}';
+/// `DISCORD_ICON` as a text.
+pub const DISCORD_ICON_TEXT: &str = "\u{E019}";
 #[rustfmt::skip]
 const FONT_FILES: [&[u8]; FONT_FILE_COUNT] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/Inter-Regular.ttf.zlib")),
@@ -93,8 +97,9 @@ const UNBAKED: GlyphBitmap = GlyphBitmap {
     atlas_offset: u32::MAX,
 };
 const ICON_FIRST: u32 = icon::CLOSE as u32;
+const HOST_ICON_COUNT: u32 = icon::COUNT + 1;
 #[rustfmt::skip]
-const ICONS: [(char, &str); icon::COUNT as usize] = [
+const ICONS: [(char, &str); HOST_ICON_COUNT as usize] = [
     (icon::CLOSE,         "M6 6 L18 18 M18 6 L6 18"),
     (icon::MENU,          "M4 7 H20 M4 12 H20 M4 17 H20"),
     (icon::RELOAD,        "M20 12 A8 8 0 1 1 17.7 6.3 L20 9 M20 4 V9 H15"),
@@ -115,6 +120,12 @@ const ICONS: [(char, &str); icon::COUNT as usize] = [
     (icon::INFO,          "M21 12 A9 9 0 1 1 3 12 A9 9 0 1 1 21 12 Z M12 11 V17 M12 7 V8.5"),
     (icon::ARROW_LEFT,    "M20 12 H4 M10 6 L4 12 L10 18"),
     (icon::ARROW_RIGHT,   "M4 12 H20 M14 6 L20 12 L14 18"),
+    (icon::EXTERNAL_LINK, "M14 4 H20 V10 M20 4 L11 13 M18 14 V20 H4 V6 H10"),
+    (icon::LIST,          "M9 6 H20 M9 12 H20 M9 18 H20 M4 6 H5 M4 12 H5 M4 18 H5"),
+    (icon::TEMPLATE,      "M4 4 H20 V9 H4 Z M4 13 H11 V20 H4 Z M15 13 H20 V20 H15 Z"),
+    (icon::HEART,         "M12 20 L4.6 12.6 A5 5 0 0 1 12 6.2 A5 5 0 0 1 19.4 12.6 Z"),
+    (icon::COMMENT,       "M4 5 H20 V16 H11 L7 20 V16 H4 Z"),
+    (DISCORD_ICON,        "M8.5 6 C6.8 6.3 5.5 6.8 4.3 7.6 C2.6 10.9 2.2 14.1 2.6 17.2 C4.2 18.4 5.8 19.1 7.3 19.5 L8.4 17.6 M15.5 6 C17.2 6.3 18.5 6.8 19.7 7.6 C21.4 10.9 21.8 14.1 21.4 17.2 C19.8 18.4 18.2 19.1 16.7 19.5 L15.6 17.6 M6.5 16.5 C10 18 14 18 17.5 16.5 M8.5 6 L9 7.4 C11 7 13 7 15 7.4 L15.5 6 M10.6 12.5 A1.3 1.3 0 1 1 8 12.5 A1.3 1.3 0 1 1 10.6 12.5 Z M16 12.5 A1.3 1.3 0 1 1 13.4 12.5 A1.3 1.3 0 1 1 16 12.5 Z"),
 ];
 const ICON_VIEWBOX: f32 = 24.0;
 const ICON_STROKE_WIDTH: f32 = 2.0;
@@ -1011,7 +1022,7 @@ fn measure_face_units(font_size: u16, first: u32) -> FaceUnits {
     let mut is_mapped = false;
     let units = array::from_fn(|index| {
         let codepoint = first + index as u32;
-        if codepoint.wrapping_sub(ICON_FIRST) < icon::COUNT {
+        if codepoint.wrapping_sub(ICON_FIRST) < HOST_ICON_COUNT {
             is_mapped = true;
             return i32::from(units_per_em);
         }
@@ -1356,7 +1367,7 @@ mod tests {
     fn collect_test_chars() -> Vec<char> {
         (ASCII_FIRST..=ASCII_LAST)
             .chain(0x391..=0x3A9)
-            .chain(ICON_FIRST..ICON_FIRST + icon::COUNT)
+            .chain(ICON_FIRST..ICON_FIRST + HOST_ICON_COUNT)
             .filter_map(char::from_u32)
             .collect()
     }
@@ -1426,7 +1437,7 @@ mod tests {
     #[test]
     fn the_icons_keep_their_ink_inside_the_one_em_icon_box() {
         let mut glyphs = BakedGlyphs::new(GLYPH_PAGE_BYTES);
-        for icon in (ICON_FIRST..ICON_FIRST + icon::COUNT).filter_map(char::from_u32) {
+        for icon in (ICON_FIRST..ICON_FIRST + HOST_ICON_COUNT).filter_map(char::from_u32) {
             assert_eq!(glyphs.fonts.metrics.find_size(16).measure_advance_26_6(icon), 16 * 64);
             for phase in 0..PHASE_COUNT as u8 {
                 let (glyph, _) = glyphs.bake(icon, 16, phase).unwrap();
@@ -1467,7 +1478,7 @@ mod tests {
             let face = read_face(face_bits);
             let charmap = face.font.charmap();
             let codepoints: Vec<u32> = (charmap.mappings().map(|(codepoint, _)| codepoint))
-                .chain(ICON_FIRST..ICON_FIRST + icon::COUNT)
+                .chain(ICON_FIRST..ICON_FIRST + HOST_ICON_COUNT)
                 .chain([0x4E00, 0xE0001, 0x10FFFF])
                 .collect();
             let whole_sizes = [1, 6, 12, 14, 16, 23, 28, 40, 97, 255, 256, 300, 1023].map(|px| px * 64);
@@ -1483,7 +1494,7 @@ mod tests {
                     metrics.find_fractional_size(font_size, px_26_6)
                 };
                 for &codepoint in &codepoints {
-                    let is_icon = codepoint.wrapping_sub(ICON_FIRST) < icon::COUNT;
+                    let is_icon = codepoint.wrapping_sub(ICON_FIRST) < HOST_ICON_COUNT;
                     let expected = if is_icon {
                         px_26_6 as i32
                     } else {

@@ -186,7 +186,7 @@ const TONE_FILL_ALPHA: u8 = 0x33;
 const ICON_TEXTS: [&str; icon::COUNT as usize] = [
     "\u{E000}", "\u{E001}", "\u{E002}", "\u{E003}", "\u{E004}", "\u{E005}", "\u{E006}", "\u{E007}", "\u{E008}",
     "\u{E009}", "\u{E00A}", "\u{E00B}", "\u{E00C}", "\u{E00D}", "\u{E00E}", "\u{E00F}", "\u{E010}", "\u{E011}",
-    "\u{E012}", "\u{E013}",
+    "\u{E012}", "\u{E013}", "\u{E014}", "\u{E015}", "\u{E016}", "\u{E017}", "\u{E018}",
 ];
 const BANNER_PANEL: u64 = id("nak_ui::banner");
 const MODAL_BACKDROP_ALPHA: u8 = 0xB0;

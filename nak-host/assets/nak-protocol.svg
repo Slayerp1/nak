@@ -16,10 +16,20 @@
       <stop offset="55%" stop-color="#d5dae2"/>
       <stop offset="100%" stop-color="#8b92a0"/>
     </linearGradient>
-    <linearGradient id="dot" x1="0.15" y1="0" x2="0.85" y2="1">
-      <stop offset="0%" stop-color="#3be2f8"/>
-      <stop offset="55%" stop-color="#22d3ee"/>
-      <stop offset="100%" stop-color="#0e9fb8"/>
+    <linearGradient id="dot-red" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#ff5a7d"/>
+      <stop offset="55%" stop-color="#e6194b"/>
+      <stop offset="100%" stop-color="#a8102f"/>
+    </linearGradient>
+    <linearGradient id="dot-green" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#6fd77c"/>
+      <stop offset="55%" stop-color="#3cb44b"/>
+      <stop offset="100%" stop-color="#257a30"/>
+    </linearGradient>
+    <linearGradient id="dot-blue" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#8fa6ff"/>
+      <stop offset="55%" stop-color="#5b7bf0"/>
+      <stop offset="100%" stop-color="#3653bf"/>
     </linearGradient>
     <clipPath id="body-clip">
       <rect x="3.5" y="3.5" width="197" height="73" rx="13"/>
@@ -28,16 +38,20 @@
       <feDropShadow dx="0.5" dy="2.5" stdDeviation="2.5" flood-color="#000000" flood-opacity="0.65"/>
     </filter>
     <filter id="glow" x="-120%" y="-120%" width="340%" height="340%">
-      <feGaussianBlur stdDeviation="5"/>
+      <feGaussianBlur stdDeviation="3.5"/>
     </filter>
   </defs>
   <rect x="2.5" y="2.5" width="199" height="75" rx="14" fill="url(#bg)" stroke="url(#rim)" stroke-width="2.6"/>
   <g clip-path="url(#body-clip)">
-    <circle cx="38" cy="40" r="19" fill="#22d3ee" opacity="0.30" filter="url(#glow)"/>
+    <circle cx="38" cy="32.49" r="9.10" fill="#e6194b" opacity="0.32" filter="url(#glow)"/>
+    <circle cx="29.3333" cy="47.51" r="9.10" fill="#3cb44b" opacity="0.32" filter="url(#glow)"/>
+    <circle cx="46.6667" cy="47.51" r="9.10" fill="#5b7bf0" opacity="0.32" filter="url(#glow)"/>
   </g>
   <rect x="4.5" y="4.5" width="195" height="71" rx="11.5" fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-width="1"/>
   <g filter="url(#shadow)">
-    <circle cx="38" cy="40" r="13.5" fill="url(#dot)"/>
+    <circle cx="38.00" cy="32.49" r="6.50" fill="url(#dot-red)"/>
+    <circle cx="29.33" cy="47.51" r="6.50" fill="url(#dot-green)"/>
+    <circle cx="46.67" cy="47.51" r="6.50" fill="url(#dot-blue)"/>
     <text x="64" y="53" fill="url(#metal)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="37" font-weight="700" letter-spacing="0.5">NAK://</text>
   </g>
 </svg>

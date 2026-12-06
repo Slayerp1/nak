@@ -6,6 +6,7 @@
 
 use std::array;
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::mem;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -77,13 +78,13 @@ use shortcuts::{ShellAction, find_shortcut_action, is_letter_key};
 pub(crate) use tab::MAX_VIEWS;
 use tab::{OpenError, Tab};
 use ui::{
-    ADDRESS_ID_NAME, ADDRESS_PREVIEW_FONT_PX, ADDRESS_PREVIEW_PADDING_X, ADDRESS_PREVIEW_PADDING_Y, BAR_BACK_ID_NAME,
-    BAR_FORWARD_ID_NAME, BAR_RELOAD_ID_NAME, BarTip, BarTips, COPY_KEY, CutTip, DEVTOOLS, DISMISS_LOAD_ID_NAME,
+    ADDRESS_ID_NAME, BAR_BACK_ID_NAME, BAR_FORWARD_ID_NAME, BAR_RELOAD_ID_NAME, BarTip, BarTips, COPY_KEY,
+    CORNER_BOX_FONT_PX, CORNER_BOX_PADDING_X, CORNER_BOX_PADDING_Y, CutTip, DEVTOOLS, DISMISS_LOAD_ID_NAME,
     DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS, KEY_ID_NAME, KEY_PANEL, MENU,
     MENU_DEVTOOLS, NEW_TAB, NEW_VIEW, OPEN_LICENSES, OPEN_SEARCH_SETTINGS, OPEN_SETTINGS, RELOAD_VIEW_ID_NAME,
     RESUME_ID_NAME, RETRY_LOAD_ID_NAME, SEARCH_ID_NAME, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME,
     ZOOM_RESET_ID_NAME, write_active_border, write_address_preview, write_autoscroll_ring, write_cells, write_cut_tip,
-    write_dividers, write_window_bar,
+    write_dividers, write_viewport_size, write_window_bar,
 };
 use workers::RenderWorkers;
 
@@ -113,6 +114,7 @@ const AUTOSCROLL_DEADZONE_PX: u16 = 15;
 const AUTOSCROLL_EXPONENT: f64 = 2.2;
 const AUTOSCROLL_SPEED_FACTOR: f64 = 0.02;
 const SCROLL_FONT_PX: u16 = 14;
+const VIEWPORT_SIZE_DIGITS: usize = 4;
 /// A line of the wheel in logical pixels, the 100/3 of Chromium and WebKit on Windows, so the 3 lines of Windows move 100 px.
 const WHEEL_LINE_PX: f64 = 100.0 / 3.0;
 const ZOOM_WHEEL_STEP_PX: u16 = 50;
@@ -2826,6 +2828,11 @@ impl Shell {
         let cut_tip = self.find_cut_tip(&view_rects);
         let pointer_view = self.find_pointer_view(self.shell_hot_id);
         self.shown_address_preview = self.find_address_preview(&view_rects, pointer_view);
+        let viewport_size = self
+            .devtools
+            .visible
+            .then(|| self.find_viewport_size(&view_rects))
+            .flatten();
         let address_preview = self.shown_address_preview.as_ref();
         let revealed_view = self.revealed_view;
         let has_settings_warning = self.settings.get_banner().is_some();
@@ -2918,6 +2925,9 @@ impl Shell {
                     });
                 });
             }
+            if let Some(size) = &viewport_size {
+                write_viewport_size(ui, size, scale_permille);
+            }
             if let Some(origin) = autoscroll_origin {
                 write_autoscroll_ring(ui, origin, scale_permille);
             }
@@ -2981,8 +2991,8 @@ impl Shell {
                 .map_err(|_| escape_target(text)),
         };
         let scale_permille = self.scale_permille();
-        let font_size = to_device_font_size(ADDRESS_PREVIEW_FONT_PX, scale_permille);
-        let [pad_x, pad_y] = [ADDRESS_PREVIEW_PADDING_X, ADDRESS_PREVIEW_PADDING_Y].map(|px| self.to_device(px));
+        let font_size = to_device_font_size(CORNER_BOX_FONT_PX, scale_permille);
+        let [pad_x, pad_y] = [CORNER_BOX_PADDING_X, CORNER_BOX_PADDING_Y].map(|px| self.to_device(px));
         let view_rect = view_rects[index];
         let max_w = i32::from(view_rect.get_width()) / 2;
         let metrics = &mut self.fonts.metrics;
@@ -3013,6 +3023,34 @@ impl Shell {
             left_rect,
             is_right,
             rect,
+        })
+    }
+
+    // Each digit counts as the widest digit of the font, so a resize keeps the width of the box
+    fn find_viewport_size(&mut self, view_rects: &[ClipRect; 4]) -> Option<ViewportSize> {
+        let index = self.get_tab().active_view;
+        let view_rect = view_rects[index];
+        let [w, h] = calculate_logical_viewport(view_rect, self.get_view(index).scale_permille());
+        let display = self.display_scale_permille;
+        let scaling_pct = (display != DEFAULT_SCALE_PERMILLE).then(|| (u32::from(display) + 5) / 10);
+        let text = format_viewport_size(w, h, scaling_pct);
+        let font_size = to_device_font_size(CORNER_BOX_FONT_PX, self.scale_permille());
+        let [pad_x, pad_y] = [CORNER_BOX_PADDING_X, CORNER_BOX_PADDING_Y].map(|px| self.to_device(px));
+        let metrics = &mut self.fonts.metrics;
+        let widest_digit =
+            ('0'..='9').max_by_key(|digit| measure_text_width(metrics, &digit.to_string(), font_size))?;
+        let digits = widest_digit.to_string().repeat(VIEWPORT_SIZE_DIGITS);
+        let widest = format_viewport_size(&digits, &digits, scaling_pct);
+        let text_w = measure_text_width(metrics, &text, font_size).max(measure_text_width(metrics, &widest, font_size));
+        let box_w = text_w + 2 * pad_x;
+        let box_h = metrics.find_size(font_size).line_height() + 2 * pad_y;
+        // The box is not clipped, so a View too small for it would see it painted over its bar or the pane beside it
+        if i32::from(view_rect.get_width()) < box_w || i32::from(view_rect.get_height()) < box_h {
+            return None;
+        }
+        Some(ViewportSize {
+            text,
+            rect: ClipRect::from_viewport(view_rect.max_x - box_w, view_rect.min_y, box_w, box_h),
         })
     }
 
@@ -5623,6 +5661,11 @@ struct AddressPreview {
     rect       : ClipRect,
 }
 
+struct ViewportSize {
+    text: String,
+    rect: ClipRect,
+}
+
 struct InlineJob {
     index: usize,
     job: RenderJob,
@@ -5717,6 +5760,13 @@ fn build_whole_selection(element_count: usize) -> Option<TextSelection> {
 
 fn is_bar_always_shown(view: &View, always_shows_address_bar: bool) -> bool {
     always_shows_address_bar || view.is_home_page()
+}
+
+fn format_viewport_size(w: impl Display, h: impl Display, scaling_pct: Option<u32>) -> String {
+    match scaling_pct {
+        Some(pct) => format!("{w} × {h} ({pct}% screen scaling)"),
+        None => format!("{w} × {h}"),
+    }
 }
 
 fn calculate_logical_viewport(view_rect: ClipRect, scale_permille: u16) -> [u16; 2] {

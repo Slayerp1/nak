@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use super::shortcuts::{ShellAction, find_shortcut_label};
 use super::tab::{MAX_VIEWS, OpenError, Tab};
-use super::{AddressPreview, BAR_HEIGHT, BODY_PADDING, ShellPopover, is_bar_always_shown};
+use super::{AddressPreview, BAR_HEIGHT, BODY_PADDING, ShellPopover, ViewportSize, is_bar_always_shown};
 use crate::glyphs::TextMetrics;
 use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
 use crate::net::RemoteAddress;
@@ -52,9 +52,9 @@ pub(super) const DIVIDER_CROSS: u64 = id("divider_cross");
 // @INVARIANT The order follows the divider slots of the Tab, so the index of a band id here is its slot
 pub(super) const DIVIDERS: [u64; 4] = [DIVIDER_X, DIVIDER_Y, DIVIDER_X2, DIVIDER_CROSS];
 pub(super) const DISMISS_OPEN_ERROR: u64 = id("dismiss_open_error");
-pub(super) const ADDRESS_PREVIEW_FONT_PX: u16 = 14;
-pub(super) const ADDRESS_PREVIEW_PADDING_X: u16 = 6;
-pub(super) const ADDRESS_PREVIEW_PADDING_Y: u16 = 4;
+pub(super) const CORNER_BOX_FONT_PX: u16 = 14;
+pub(super) const CORNER_BOX_PADDING_X: u16 = 6;
+pub(super) const CORNER_BOX_PADDING_Y: u16 = 4;
 // The window bar and the View bars take the pointer by `.takes_pointer()` and the menu by its kind as a top layer, which keeps
 // hover and clicks away from the View underneath. These three ids are the nonzero ids the shell hit test reads over them, and
 // the code does not compare them. A banner carries the id the UI builder gives every banner
@@ -309,32 +309,18 @@ pub(super) fn write_active_border(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect
     write_box_at(ui, rect, border);
 }
 
-// The address preview of a link target on an opaque background with a border, so a guest cannot hide it by painting the corner.
-// It does not take the pointer and stays out of the selection. A refused target shows in the danger color, cut at its end
 pub(super) fn write_address_preview(ui: &mut Ui<&mut LayoutSolver>, preview: &AddressPreview, scale_permille: u16) {
-    let theme = ui.theme;
-    let [pad_x, pad_y] = [ADDRESS_PREVIEW_PADDING_X, ADDRESS_PREVIEW_PADDING_Y].map(|px| to_device(px, scale_permille));
-    let border = to_device_size(1, scale_permille).min(u8::MAX.into()) as u8;
-    let color = if preview.is_refused { theme.danger } else { theme.text };
-    let panel = Style::new()
-        .no_select()
-        .expand_w()
-        .expand_h()
-        .pad_xy(pad_x, pad_y)
-        .font_size(to_device_font_size(ADDRESS_PREVIEW_FONT_PX, scale_permille))
-        .bg(theme.bg)
-        .border(theme.border, border)
-        .text_color(color)
-        .ellipsis();
-    let place = Style::new()
-        .overlay()
-        .row()
-        .offset(preview.rect.min_x, preview.rect.min_y)
-        .w(preview.rect.get_width())
-        .h(preview.rect.get_height());
-    ui.device_px_container(place, |ui| {
-        ui.device_px_text(panel, &preview.text);
-    });
+    let color = if preview.is_refused {
+        ui.theme.danger
+    } else {
+        ui.theme.text
+    };
+    write_corner_box(ui, preview.rect, &preview.text, color, scale_permille);
+}
+
+pub(super) fn write_viewport_size(ui: &mut Ui<&mut LayoutSolver>, size: &ViewportSize, scale_permille: u16) {
+    let color = ui.theme.text;
+    write_corner_box(ui, size.rect, &size.text, color, scale_permille);
 }
 
 // Writes the whole text of `tip` in place over its cut text, a panel in the top layer whose text starts where the cut text
@@ -765,6 +751,33 @@ fn write_warning_dot(ui: &mut Ui<&mut LayoutSolver>, place: Style) {
         .bg(ui.theme.tone_color(Tone::Warning));
     ui.container(place, |ui| {
         ui.element(dot);
+    });
+}
+
+// A box of text over a corner of a View on an opaque background with a border, so a guest cannot hide it by painting the
+// corner. It does not take the pointer and stays out of the selection, and a text wider than the box is cut at its end
+fn write_corner_box(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect, text: &str, color: u32, scale_permille: u16) {
+    let theme = ui.theme;
+    let [pad_x, pad_y] = [CORNER_BOX_PADDING_X, CORNER_BOX_PADDING_Y].map(|px| to_device(px, scale_permille));
+    let border = to_device_size(1, scale_permille).min(u8::MAX.into()) as u8;
+    let panel = Style::new()
+        .no_select()
+        .expand_w()
+        .expand_h()
+        .pad_xy(pad_x, pad_y)
+        .font_size(to_device_font_size(CORNER_BOX_FONT_PX, scale_permille))
+        .bg(theme.bg)
+        .border(theme.border, border)
+        .text_color(color)
+        .ellipsis();
+    let place = Style::new()
+        .overlay()
+        .row()
+        .offset(rect.min_x, rect.min_y)
+        .w(rect.get_width())
+        .h(rect.get_height());
+    ui.device_px_container(place, |ui| {
+        ui.device_px_text(panel, text);
     });
 }
 

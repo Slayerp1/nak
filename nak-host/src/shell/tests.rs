@@ -1993,6 +1993,38 @@ fn the_address_preview_shows_the_target_of_the_link_under_the_pointer_or_the_foc
     }
 }
 
+// Catches a size box without DevTools, a size other than the one the app of the active View reads, a box away from the top
+// right of that View, a box whose width follows the digits of the size, and a scale of the display left out of it
+#[test]
+fn devtools_shows_the_size_the_app_reads_with_the_scale_of_the_display_in_a_box_of_one_width() {
+    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    let find_size_box = |shell: &Shell| {
+        let solver = &shell.shell_solver;
+        let index = (0..solver.elements().len()).find(|&index| solver.get_element_text(index).contains(" × "))?;
+        Some((solver.get_element_text(index).to_owned(), solver.get_node_rect(index)))
+    };
+    buffers.draw(&mut shell);
+    assert!(find_size_box(&shell).is_none());
+    shell.devtools.visible = true;
+    let mut widths = HashSet::new();
+    for [window_w, window_h] in [[1280, 800], [700, 500], [1919, 1079]] {
+        buffers.draw_at(&mut shell, window_w, window_h);
+        let (text, rect) = find_size_box(&shell).expect("a size box with DevTools open");
+        let view_rect = shell.calculate_view_rects()[0];
+        let [w, h] = calculate_logical_viewport(view_rect, shell.get_view(0).scale_permille());
+        assert_eq!(text, format!("{w} × {h}"));
+        assert_eq!([rect.x + rect.w, rect.y], [view_rect.max_x, view_rect.min_y]);
+        widths.insert(rect.w);
+    }
+    assert_eq!(widths.len(), 1, "{widths:?}");
+    shell.set_scale(1250);
+    buffers.draw(&mut shell);
+    let (text, _) = find_size_box(&shell).expect("a size box at 125 %");
+    assert!(text.ends_with(" (125% screen scaling)"), "{text}");
+}
+
 // Catches a named child of a card link that takes the pointer from the card, so the address preview leaves over the child
 // and a press and a release there do not open the target of the card.
 #[test]

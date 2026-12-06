@@ -22,6 +22,8 @@ const IMAGE_LEN: usize = size_of::<NakHeader>();
 pub(super) struct TcpPeer {
     pub(super) address : SocketAddr,
     listener           : TcpListener,
+    /// Holds the UDP port of the listener, so the QUIC Initials a row sends to the address of the peer reach no server.
+    _silent_udp        : StdUdpSocket,
     config             : Arc<rustls::ServerConfig>,
     sessions           : Vec<TcpSession>,
     is_answering       : bool,
@@ -29,13 +31,14 @@ pub(super) struct TcpPeer {
 
 impl TcpPeer {
     pub(super) fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (silent_udp, listener) = bind_silent_port();
         listener.set_nonblocking(true).unwrap();
         let cert = build_test_delegation(&TEST_KEY);
         let config = build_server_tls_config(cert, &SERVER_KEY, Arc::new(SystemClock)).unwrap();
         Self {
             address: listener.local_addr().unwrap(),
             listener,
+            _silent_udp: silent_udp,
             config,
             sessions: Vec::new(),
             is_answering: false,
@@ -310,6 +313,12 @@ impl ClientRig {
 
     pub(super) fn take_results(&mut self) -> Vec<(u64, Result<(), LoadError>)> {
         mem::take(&mut self.results)
+    }
+
+    pub(super) fn collect_ended_calls(&self) -> Vec<(u64, u32)> {
+        (self.calls.iter())
+            .map(|(ticket, result)| (*ticket, result.code))
+            .collect()
     }
 
     fn collect_results(&mut self) {

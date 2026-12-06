@@ -2,7 +2,7 @@ use std::io::{self, ErrorKind, Read};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::{env, fs};
@@ -17,8 +17,8 @@ use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{Clock, SystemClock, build_server_tls_config};
 
 use super::test_support::{
-    LocalServer, SECS_PER_DAY, build_host_pin, build_pin, connect_client, create_folder, format_link_at,
-    wait_for_result,
+    LocalServer, SECS_PER_DAY, bind_port_pair, bind_silent_port, build_host_pin, build_pin, connect_client,
+    create_folder, format_link_at, wait_for_result,
 };
 use super::*;
 use crate::sandbox::test_support::{NOP, TEST_KEY, build_rotated_key, counted_loop_image, rotate_image, sign_code};
@@ -28,12 +28,8 @@ mod prefetch;
 mod soak;
 mod streams;
 
-const DYNAMIC_PORT_START: u16 = 49_152;
-const SILENT_PORT_CANDIDATES: u16 = 64;
 const RELAY_DATAGRAM_SIZE: usize = 65_536;
 const CORPUS_VARIABLE: &str = "NAK_FUZZ_CORPUS";
-
-static NEXT_SILENT_PORT: AtomicU16 = AtomicU16::new(0);
 
 type FuzzTarget<'a> = (&'a str, &'a dyn Fn(&[u8]));
 
@@ -447,10 +443,6 @@ fn every_corpus_input_passes_the_fuzz_targets_of_nak_host() {
     ]);
 }
 
-fn bind_silent_port() -> (UdpSocket, TcpListener) {
-    bind_port_pair(|port| TcpListener::bind(("127.0.0.1", port)))
-}
-
 // A TCP socket bound without listen refuses a connect, and its port stays out of every other bind until the test drops it
 fn bind_refusing_port() -> (UdpSocket, Socket) {
     bind_port_pair(|port| {
@@ -458,23 +450,6 @@ fn bind_refusing_port() -> (UdpSocket, Socket) {
         socket.bind(&SocketAddr::from(([127, 0, 0, 1], port)).into())?;
         Ok(socket)
     })
-}
-
-// A bind to port 0 takes the next free UDP port, so a block that Windows reserves for TCP holds every pick in a row. Each
-// call takes the next candidate, so a port that one test closes stays closed while the tests beside it bind theirs.
-fn bind_port_pair<T>(bind_tcp: impl Fn(u16) -> io::Result<T>) -> (UdpSocket, T) {
-    let stride = (u16::MAX - DYNAMIC_PORT_START) / SILENT_PORT_CANDIDATES;
-    for _ in 0..SILENT_PORT_CANDIDATES {
-        let index = NEXT_SILENT_PORT.fetch_add(1, Ordering::Relaxed) % SILENT_PORT_CANDIDATES;
-        let port = DYNAMIC_PORT_START + index * stride;
-        let Ok(udp) = UdpSocket::bind(("127.0.0.1", port)) else {
-            continue;
-        };
-        if let Ok(tcp) = bind_tcp(port) {
-            return (udp, tcp);
-        }
-    }
-    panic!("a free port on both UDP and TCP");
 }
 
 fn forward_tcp(listener: TcpListener, target: u16, has_forwarded: Arc<AtomicBool>) {

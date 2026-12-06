@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, IoSlice, Read, Write};
+use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 #[cfg(test)]
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -623,6 +624,14 @@ impl TcpConn {
 
     pub(super) fn fail(&mut self, error: AttemptError) {
         self.failure.get_or_insert(error);
+    }
+
+    pub(super) fn find_peer_address(&self) -> Option<SocketAddr> {
+        match &self.socket {
+            TcpSocket::Os(socket) => socket.peer_addr().ok(),
+            #[cfg(test)]
+            TcpSocket::Memory(_) => None,
+        }
     }
 
     #[cfg(test)]

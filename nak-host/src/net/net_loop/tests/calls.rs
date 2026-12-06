@@ -80,6 +80,7 @@ fn the_bucket_stops_the_retries_at_16_tokens_and_a_retry_past_the_deadline_fails
         phase: Phase::Resolving,
         pin: None,
         busy_tokens: BUSY_BUCKET_HALVES,
+        quic_lost_at: None,
     };
     for _ in 0..16 {
         let index = origin.jobs.iter().position(|job| job.busy_retries == 0).unwrap();
@@ -103,6 +104,7 @@ fn the_bucket_stops_the_retries_at_16_tokens_and_a_retry_past_the_deadline_fails
         phase: Phase::Resolving,
         pin: None,
         busy_tokens: BUSY_BUCKET_HALVES,
+        quic_lost_at: None,
     };
     for (retry, cap_ms) in (1..=MAX_BUSY_RETRIES).zip([100, 200, 400]) {
         origin.retry_busy(0, now, &results, &wake, |cap| cap);
@@ -119,6 +121,7 @@ fn the_bucket_stops_the_retries_at_16_tokens_and_a_retry_past_the_deadline_fails
         phase: Phase::Resolving,
         pin: None,
         busy_tokens: BUSY_BUCKET_HALVES,
+        quic_lost_at: None,
     };
     origin.jobs[0].deadline = Some(now + Duration::from_millis(99));
     origin.retry_busy(0, now, &results, &wake, |cap| cap);
@@ -138,6 +141,7 @@ fn a_call_ends_with_timeout_at_its_own_deadline() {
         phase: Phase::Resolving,
         pin: None,
         busy_tokens: BUSY_BUCKET_HALVES,
+        quic_lost_at: None,
     };
     origin.expire_jobs(now, &results, &WakeProxy::default());
     let expired = loads.try_recv().unwrap();
@@ -260,15 +264,35 @@ fn a_call_of_40_s_that_waited_12_s_in_the_fifo_keeps_the_deadline_of_its_submit_
 #[test]
 fn a_quic_only_call_fails_at_once_on_an_origin_live_on_tcp() {
     let started = Instant::now();
-    let mut quic_only = build_call_job(1, WIRE_OP_QUERY, 1, started);
-    if let JobKind::Query(call) = &mut quic_only.kind {
-        call.flags = SQE_QUIC_ONLY;
-    }
+    let quic_only = build_quic_only_call(1, started);
     let mut rig = start_rig(vec![quic_only], started);
     rig.run_until(|rig| !rig.calls.is_empty());
     let (ticket, failed) = &rig.calls[0];
     assert_eq!((*ticket, failed.code), (1, TRANSPORT_ERR_QUIC_UNAVAILABLE));
     assert_eq!(rig.tcp.held_len(), 0);
+}
+
+// Catches a QUIC attempt of an origin live on TCP that goes to another address than the one its TCP connection reached
+#[test]
+fn a_quic_only_call_past_the_pause_opens_a_quic_side_toward_the_address_of_the_tcp_connection() {
+    let started = Instant::now();
+    let mut rig = start_rig(Vec::new(), started);
+    rig.net_loop.transports = Transports::BOTH;
+    rig.run_until(|rig| {
+        let origin = rig.net_loop.origins.values().next().unwrap();
+        matches!(&origin.phase, Phase::Live { main, .. } if main.publisher.is_some())
+    });
+    rig.now = started + QUIC_RETRY_PAUSE;
+    let quic_only = build_quic_only_call(1, rig.now);
+    rig.find_origin().jobs.push(quic_only);
+    rig.turn();
+    assert!(rig.calls.is_empty());
+    let address = rig.tcp.address;
+    let Phase::Live { side: Some(side), .. } = &mut rig.find_origin().phase else {
+        panic!("the call starts a QUIC side");
+    };
+    let quic = side.quic_mut().expect("the side runs on QUIC");
+    assert_eq!(quic.connection.remote_address(), address);
 }
 
 // Catches a call with a mismatched key retiring a live connection, sending on it, or overwriting `Origin::pin`
@@ -611,6 +635,14 @@ pub(super) fn build_call_job(ticket: u64, wire_op: u8, instance: u64, now: Insta
         deadline: now + CALL_TIMEOUT,
     };
     Job::new(ticket, JobKind::from_request(Box::new(request)), "/", now)
+}
+
+pub(super) fn build_quic_only_call(ticket: u64, now: Instant) -> Job {
+    let mut job = build_call_job(ticket, WIRE_OP_QUERY, 1, now);
+    if let JobKind::Query(call) = &mut job.kind {
+        call.flags = SQE_QUIC_ONLY;
+    }
+    job
 }
 
 pub(super) fn start_rig(jobs: Vec<Job>, now: Instant) -> ClientRig {

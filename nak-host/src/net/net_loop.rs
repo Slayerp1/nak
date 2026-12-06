@@ -66,6 +66,7 @@ const MAX_BUSY_RETRIES: u32 = 3;
 const BUSY_RETRY_BASE: Duration = Duration::from_millis(100);
 const MAX_BUSY_RETRY_WAIT: Duration = Duration::from_secs(2);
 const ORPHAN_ACTION_WAIT: Duration = Duration::from_secs(5);
+const QUIC_RETRY_PAUSE: Duration = Duration::from_secs(10);
 const MAX_EXPIRY_POLL_SECS: u64 = 365 * 24 * 60 * 60;
 /// The calls and streams of the guests that one connection carries, orphans included, so 8 of its `MUX_MAX_STREAMS` stay
 /// for loads and symbol tables.
@@ -326,6 +327,7 @@ impl NetLoop {
                 phase: Phase::Resolving,
                 pin: None,
                 busy_tokens: BUSY_BUCKET_HALVES,
+                quic_lost_at: None,
             }
         };
         origin.jobs.push(job);
@@ -809,8 +811,17 @@ impl NetLoop {
             return false;
         };
         origin.phase = phase;
-        origin.fail_quic_only_jobs(self.transports.quic, &self.results, &self.wake);
+        // Arm the retry pause on the first turn the origin is live on TCP without a QUIC side, regardless of how QUIC ended
+        let is_without_quic = matches!(
+            &origin.phase,
+            Phase::Live { main, side: None } if main.transport() == Transport::Tcp
+        );
+        origin.quic_lost_at = is_without_quic.then(|| origin.quic_lost_at.unwrap_or(now));
         origin.fail_other_key_calls(&self.results, &self.wake);
+        if self.transports.quic && origin.needs_quic_side(now, now_secs) {
+            self.start_quic_side(key, origin, now, now_secs);
+        }
+        origin.fail_quic_only_jobs(self.transports.quic, &self.results, &self.wake);
         origin.fail_crowded_streams(now_secs, &self.results, &self.wake);
         origin.update_keep_alive(now);
         origin.clear_idle_probe();
@@ -1072,6 +1083,24 @@ impl NetLoop {
         mem::swap(main, &mut side);
         origin.send_jobs(main, None, now, false);
         Some(side)
+    }
+
+    /// Starts a QUIC side attempt toward the live TCP peer, or records a loss at `now` so waiting `quic_only` jobs fail
+    /// in this turn.
+    fn start_quic_side(&mut self, key: &OriginKey, origin: &mut Origin, now: Instant, now_secs: u64) {
+        let address = match &mut origin.phase {
+            Phase::Live { main, .. } => main.tcp_mut().and_then(|tcp| tcp.find_peer_address()),
+            Phase::Resolving | Phase::Racing(_) => None,
+        };
+        let attempt = address.and_then(|address| {
+            let configs = self.configs.find_or_build(key, now_secs).ok()?;
+            let server_name = key.host.format_server_name();
+            self.connect_quic(address, configs.quic, &server_name, now).ok()
+        });
+        match attempt {
+            Some(conn) => origin.install_quic_side(conn),
+            None => origin.quic_lost_at = Some(now),
+        }
     }
 
     fn step_tcp_side(
@@ -1607,15 +1636,18 @@ enum RaceStep {
     Lost(Box<Race>),
 }
 
+#[rustfmt::skip]
 struct Origin {
-    jobs: Vec<Job>,
-    phase: Phase,
+    jobs         : Vec<Job>,
+    phase        : Phase,
     /// Expected publisher key from the latest load on this origin, checked against every handshake.
-    pin: Option<PinExpectation>,
+    pin          : Option<PinExpectation>,
     /// Per-origin `Busy` retry budget in half-tokens. Each `Busy` spends one token, each answer refunds half a token
     /// (plus the token from the last `Busy` when a retried job succeeds), and retries require a balance above
     /// `BUSY_RETRY_FLOOR_HALVES`.
-    busy_tokens: u32,
+    busy_tokens  : u32,
+    /// First turn the origin was live on a TCP `main` without a QUIC side, anchoring `QUIC_RETRY_PAUSE`.
+    quic_lost_at : Option<Instant>,
 }
 
 impl Origin {
@@ -1758,6 +1790,26 @@ impl Origin {
             );
             false
         });
+    }
+
+    fn needs_quic_side(&self, now: Instant, now_secs: u64) -> bool {
+        let Phase::Live { main, side: None } = &self.phase else {
+            return false;
+        };
+        main.transport() == Transport::Tcp
+            && !main.is_expired(now_secs)
+            && self
+                .quic_lost_at
+                .is_some_and(|lost_at| now >= lost_at + QUIC_RETRY_PAUSE)
+            && (self.jobs.iter()).any(|job| job.sent.is_none() && job.is_quic_only())
+    }
+
+    /// Installs a QUIC attempt as the live `side` and clears `quic_lost_at` so a next-turn failure starts a fresh pause.
+    fn install_quic_side(&mut self, conn: Conn) {
+        if let Phase::Live { side, .. } = &mut self.phase {
+            *side = Some(conn);
+        }
+        self.quic_lost_at = None;
     }
 
     /// Immediately fails unsent `quic_only` jobs when QUIC is disabled or the origin has neither a live QUIC connection

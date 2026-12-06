@@ -14,7 +14,7 @@ use nak_transport::{FALLBACK_DELAY, build_server_tls_config};
 
 use super::*;
 use crate::net::job::LOAD_TIMEOUT;
-use crate::net::test_support::{build_host_pin, build_pin};
+use crate::net::test_support::{bind_silent_port, build_host_pin, build_pin};
 use crate::net::{KeySource, LoadPayload};
 use crate::sandbox::test_support::TEST_KEY;
 
@@ -117,6 +117,7 @@ fn a_refused_tcp_connect_ends_a_quic_attempt_that_has_not_received_a_datagram() 
         phase: Phase::Resolving,
         pin: None,
         busy_tokens: BUSY_BUCKET_HALVES,
+        quic_lost_at: None,
     };
     let refused = AttemptError::Refused("refused".to_owned());
     net_loop.lose(&key, &mut race, Transport::Tcp, refused, &mut origin, tcp, now);
@@ -174,6 +175,7 @@ fn an_expired_job_abandons_its_stream_before_its_headers_leave() {
         phase: Phase::Live { main: conn, side: None },
         pin: None,
         busy_tokens: BUSY_BUCKET_HALVES,
+        quic_lost_at: None,
     };
     let (results, loads) = mpsc::channel();
     origin.expire_jobs(now + LOAD_TIMEOUT, &results, &WakeProxy::default());
@@ -435,6 +437,7 @@ fn a_pin_mismatch_on_the_first_address_fails_at_once_and_leaves_the_next_address
         phase: Phase::Racing(race),
         pin: Some(build_pin(OTHER_KEY)),
         busy_tokens: BUSY_BUCKET_HALVES,
+        quic_lost_at: None,
     };
     rig.net_loop.origins.insert(key, origin);
     rig.run_until(|rig| rig.loads_len() == 1);
@@ -481,6 +484,7 @@ fn a_pinned_job_retires_a_race_on_a_config_of_another_key_and_joins_a_resolving_
         phase: Phase::Resolving,
         pin: None,
         busy_tokens: BUSY_BUCKET_HALVES,
+        quic_lost_at: None,
     };
     rig.net_loop.origins.insert(key.clone(), origin);
     rig.net_loop.start_job(2, &remote, Some(pin), JobKind::Load, rig.now);
@@ -617,6 +621,7 @@ fn connect_live(net_loop: &mut NetLoop, address: SocketAddr, jobs: Vec<Job>) -> 
             phase: Phase::Live { main: conn, side: None },
             pin: None,
             busy_tokens: BUSY_BUCKET_HALVES,
+            quic_lost_at: None,
         },
     );
     token

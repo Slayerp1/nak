@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -34,10 +34,11 @@ const PROXY_ONE_WAY: Duration = Duration::from_millis(60);
 const PROXY_READ_SIZE: usize = 64 * 1024;
 const PROXY_SOCKET_BUFFER: usize = 8 << 20;
 const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(1);
-const PROXY_FIRST_PORT: u16 = 49_152;
-const PROXY_PORT_PICKS: u16 = 64;
+const DYNAMIC_PORT_START: u16 = 49_152;
+const SILENT_PORT_CANDIDATES: u16 = 64;
 
 static NEXT_KEY_DIR: AtomicU32 = AtomicU32::new(0);
+static NEXT_SILENT_PORT: AtomicU16 = AtomicU16::new(0);
 
 /// The commands a client sent, read by the row in the place of a network thread.
 pub(crate) struct SentCommands {
@@ -318,6 +319,27 @@ pub(crate) fn build_host_pin(genesis: [u8; 32]) -> HostPin {
     HostPin { genesis, pinned_at: 0 }
 }
 
+pub(crate) fn bind_silent_port() -> (UdpSocket, TcpListener) {
+    bind_port_pair(|port| TcpListener::bind(("127.0.0.1", port)))
+}
+
+// A bind to port 0 takes the next free UDP port, so a block that Windows reserves for TCP holds every pick in a row. Each
+// call takes the next candidate, so a port that one test closes stays closed while the tests beside it bind theirs.
+pub(crate) fn bind_port_pair<T>(bind_tcp: impl Fn(u16) -> io::Result<T>) -> (UdpSocket, T) {
+    let stride = (u16::MAX - DYNAMIC_PORT_START) / SILENT_PORT_CANDIDATES;
+    for _ in 0..SILENT_PORT_CANDIDATES {
+        let index = NEXT_SILENT_PORT.fetch_add(1, Ordering::Relaxed) % SILENT_PORT_CANDIDATES;
+        let port = DYNAMIC_PORT_START + index * stride;
+        let Ok(udp) = UdpSocket::bind(("127.0.0.1", port)) else {
+            continue;
+        };
+        if let Ok(tcp) = bind_tcp(port) {
+            return (udp, tcp);
+        }
+    }
+    panic!("a free port on both UDP and TCP");
+}
+
 /// A path of 120 ms round trip between a client and a local server, on UDP and TCP at one port, without a cap of
 /// bandwidth and without loss. A TCP connection also waits the round trip of its handshake, which the loopback connect
 /// to the proxy skips.
@@ -330,7 +352,8 @@ pub(super) struct DelayProxy {
 impl DelayProxy {
     pub(super) fn start(server_port: u16) -> Self {
         let server = SocketAddr::from((Ipv4Addr::LOCALHOST, server_port));
-        let (front, listener) = bind_proxy_port();
+        let (front, listener) = bind_silent_port();
+        size_proxy_buffers(&front).unwrap();
         let port = listener.local_addr().unwrap().port();
         let is_stopped = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&is_stopped);
@@ -396,27 +419,9 @@ struct Reply {
     bytes: Vec<u8>,
 }
 
-// A bind to port 0 takes the next free port of one protocol, so a block that Windows reserves for the other one holds
-// every pick in a row. The picks spread over the dynamic range.
-fn bind_proxy_port() -> (UdpSocket, TcpListener) {
-    let stride = (u16::MAX - PROXY_FIRST_PORT) / PROXY_PORT_PICKS;
-    for pick in 0..PROXY_PORT_PICKS {
-        let port = PROXY_FIRST_PORT + pick * stride;
-        let Ok(front) = bind_proxy_udp(port) else {
-            continue;
-        };
-        if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
-            return (front, listener);
-        }
-    }
-    panic!("a free port on both UDP and TCP");
-}
-
-fn bind_proxy_udp(port: u16) -> io::Result<UdpSocket> {
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, port))?;
-    SockRef::from(&socket).set_recv_buffer_size(PROXY_SOCKET_BUFFER)?;
-    SockRef::from(&socket).set_send_buffer_size(PROXY_SOCKET_BUFFER)?;
-    Ok(socket)
+fn size_proxy_buffers(socket: &UdpSocket) -> io::Result<()> {
+    SockRef::from(socket).set_recv_buffer_size(PROXY_SOCKET_BUFFER)?;
+    SockRef::from(socket).set_send_buffer_size(PROXY_SOCKET_BUFFER)
 }
 
 fn relay_datagrams(front: UdpSocket, server: SocketAddr, is_stopped: &Arc<AtomicBool>) {
@@ -464,7 +469,9 @@ fn open_upstream(
     to_client: Sender<Delayed<Reply>>,
     is_stopped: Arc<AtomicBool>,
 ) -> Arc<UdpSocket> {
-    let upstream = Arc::new(bind_proxy_udp(0).expect("a UDP socket toward the server"));
+    let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a UDP socket toward the server");
+    size_proxy_buffers(&upstream).unwrap();
+    let upstream = Arc::new(upstream);
     upstream.connect(server).unwrap();
     upstream.set_read_timeout(Some(PROXY_READ_TIMEOUT)).unwrap();
     let received = Arc::clone(&upstream);

@@ -40,7 +40,9 @@ pub const SQE_NO_0RTT: u16 = 1 << 0;
 pub const SQE_REPLACE_ROUTE: u16 = 1 << 1;
 /// Discards the response body when an `OP_QUERY` fails so the `recv` buffer keeps the previous response.
 pub const SQE_DROP_ERROR_BODY: u16 = 1 << 2;
-/// Requires QUIC and fails immediately with `wire::TRANSPORT_ERR_QUIC_UNAVAILABLE` on the TCP fallback.
+/// Requires QUIC transport. When the origin is on the TCP fallback, waits up to 5 s for an in-progress or newly
+/// retried QUIC handshake (at most once every 10 s after a lost QUIC attempt), failing with
+/// `wire::TRANSPORT_ERR_QUIC_UNAVAILABLE` during the retry pause or if QUIC is unavailable.
 pub const SQE_QUIC_ONLY: u16 = 1 << 3;
 /// Aligns the target of `OP_SCROLL_INTO_VIEW` to the start edge of each ancestor scroll container. Without this flag, each
 /// container scrolls to the nearest edge.

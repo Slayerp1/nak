@@ -138,10 +138,10 @@ fn an_expired_delegation_ends_a_stream_and_the_next_call_races_again() {
     main.not_after = Some(0);
     origin.jobs.push(build_call_job(2, WIRE_OP_QUERY, 1, started));
     rig.turn();
-    let ended: Vec<_> = (rig.calls.iter())
-        .map(|(ticket, result)| (*ticket, result.code))
-        .collect();
-    assert_eq!(ended, [(1, 0), (1, TRANSPORT_ERR_RESET_OR_TRUNCATED)]);
+    assert_eq!(
+        rig.collect_ended_calls(),
+        [(1, 0), (1, TRANSPORT_ERR_RESET_OR_TRUNCATED)]
+    );
     let origin = rig.find_origin();
     assert!(matches!(origin.phase, Phase::Racing(_) | Phase::Resolving));
     assert_eq!(origin.jobs.len(), 1);
@@ -206,10 +206,7 @@ fn a_stream_of_another_key_on_a_crowded_connection_ends_with_connect_failed() {
     rig.net_loop
         .start_job(200, &remote, Some(build_pin(OTHER_KEY)), other, rig.now);
     rig.run_until(|rig| !rig.calls.is_empty());
-    let ended: Vec<_> = (rig.calls.iter())
-        .map(|(ticket, result)| (*ticket, result.code))
-        .collect();
-    assert_eq!(ended, [(200, TRANSPORT_ERR_CONNECT_FAILED)]);
+    assert_eq!(rig.collect_ended_calls(), [(200, TRANSPORT_ERR_CONNECT_FAILED)]);
 }
 
 // Catches a crowded connection past its delegation that fails a waiting stream with `TooManyOps`, where the stream waits
@@ -294,10 +291,7 @@ fn an_open_ends_with_timeout_at_its_deadline_before_its_head_and_during_an_answe
         }
         rig.now = started + OPEN_TIMEOUT;
         rig.turn();
-        let ended: Vec<_> = (rig.calls.iter())
-            .map(|(ticket, result)| (*ticket, result.code))
-            .collect();
-        assert_eq!(ended, [(1, TRANSPORT_ERR_TIMEOUT)], "{has_head}");
+        assert_eq!(rig.collect_ended_calls(), [(1, TRANSPORT_ERR_TIMEOUT)], "{has_head}");
     }
 }
 

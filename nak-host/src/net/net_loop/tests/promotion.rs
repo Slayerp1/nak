@@ -6,10 +6,13 @@ use quinn_proto::crypto::rustls::QuicServerConfig;
 use quinn_proto::{Connection, ConnectionHandle, Dir, Event, ServerConfig, StreamEvent, StreamId};
 
 use nak_abi::queue::SQE_QUIC_ONLY;
-use nak_abi::wire::{MAX_RESPONSE_LEN, OUTCOME_OK, ResponseHeader, TRANSPORT_ERR_CONNECT_FAILED, WIRE_OP_QUERY};
+use nak_abi::wire::{
+    MAX_RESPONSE_LEN, OUTCOME_OK, ResponseHeader, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_QUIC_UNAVAILABLE,
+    WIRE_OP_QUERY,
+};
 use nak_transport::{KEEP_ALIVE_INTERVAL, ServerSessionStore, build_server_quic_config};
 
-use super::calls::build_call_job;
+use super::calls::{build_call_job, build_quic_only_call};
 use super::streams::{build_head, build_stream_job};
 use super::tcp_peer::{ClientRig, POLL_WAIT, SECS_PER_DAY, SERVER_KEY, WAIT_TURNS, build_test_delegation};
 use super::*;
@@ -374,18 +377,183 @@ fn a_quic_only_call_waits_for_the_quic_handshake_under_way_and_goes_out_on_quic(
     let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
     rig.race(vec![rig.create_job(1)], rig.build_quic_client());
     rig.win_on_tcp();
-    let mut quic_only = build_call_job(2, WIRE_OP_QUERY, 1, rig.now);
-    if let JobKind::Query(call) = &mut quic_only.kind {
-        call.flags = SQE_QUIC_ONLY;
-    }
     rig.net_loop.transports = Transports::BOTH;
-    rig.find_origin().jobs.push(quic_only);
+    rig.add_quic_only_call(2);
     rig.turn();
     assert_eq!(rig.find_sent_transport(2), None);
     assert!(rig.calls.is_empty());
     rig.exchange_quic();
     rig.turn();
     assert_eq!(rig.find_sent_transport(2), Some(Transport::Quic));
+}
+
+// Catches an attempt inside the pause, which costs a network that blocks UDP 5 s on every call
+#[test]
+fn a_quic_only_call_inside_the_pause_after_a_lost_quic_attempt_fails_at_once_and_starts_no_side() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    let lost_at = rig.lose_quic_attempt();
+    rig.now = lost_at + QUIC_RETRY_PAUSE - Duration::from_millis(1);
+    rig.add_quic_only_call(2);
+    rig.turn();
+    assert_eq!(rig.collect_ended_calls(), [(2, TRANSPORT_ERR_QUIC_UNAVAILABLE)]);
+    assert_eq!(rig.live_transports(), Some((Transport::Tcp, None)));
+}
+
+// Catches a call held past `HANDSHAKE_TIMEOUT` or failed before it, and a pause that does not start again
+#[test]
+fn a_new_quic_side_that_reaches_its_handshake_timeout_fails_its_call_and_the_next_call_at_once() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    let lost_at = rig.lose_quic_attempt();
+    rig.now = lost_at + QUIC_RETRY_PAUSE;
+    rig.add_quic_only_call(2);
+    rig.turn();
+    assert_eq!(rig.live_transports(), Some((Transport::Tcp, Some(Transport::Quic))));
+    rig.now += HANDSHAKE_TIMEOUT - Duration::from_millis(1);
+    rig.turn();
+    assert!(rig.calls.is_empty());
+    rig.now += Duration::from_millis(1);
+    rig.turn();
+    assert_eq!(rig.collect_ended_calls(), [(2, TRANSPORT_ERR_QUIC_UNAVAILABLE)]);
+    rig.add_quic_only_call(3);
+    rig.turn();
+    let ended = [(2, TRANSPORT_ERR_QUIC_UNAVAILABLE), (3, TRANSPORT_ERR_QUIC_UNAVAILABLE)];
+    assert_eq!(rig.collect_ended_calls(), ended);
+    assert_eq!(rig.live_transports(), Some((Transport::Tcp, None)));
+}
+
+// Catches a side that fails in the turn after its start and finds the earlier loss, so its call waits
+#[test]
+fn a_new_quic_side_that_fails_in_the_turn_after_its_start_fails_its_call_and_the_next_call_at_once() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server_without_nak_1());
+    let lost_at = rig.lose_quic_attempt();
+    rig.now = lost_at + QUIC_RETRY_PAUSE;
+    rig.add_quic_only_call(2);
+    rig.turn();
+    rig.attach_quic_side();
+    rig.exchange_quic();
+    rig.turn();
+    assert_eq!(rig.collect_ended_calls(), [(2, TRANSPORT_ERR_QUIC_UNAVAILABLE)]);
+    rig.add_quic_only_call(3);
+    rig.turn();
+    let ended = [(2, TRANSPORT_ERR_QUIC_UNAVAILABLE), (3, TRANSPORT_ERR_QUIC_UNAVAILABLE)];
+    assert_eq!(rig.collect_ended_calls(), ended);
+    assert_eq!(rig.live_transports(), Some((Transport::Tcp, None)));
+}
+
+// Catches an attempt that does not start and leaves its call waiting on the earlier loss
+#[test]
+fn a_quic_side_that_does_not_start_fails_its_call_in_that_turn_and_starts_the_pause() {
+    let (_commands, received) = mpsc::channel();
+    let (results, loads) = mpsc::channel();
+    let mut net_loop = NetLoop::new(received, results, WakeProxy::default(), Transports::BOTH).unwrap();
+    let lost_at = Instant::now();
+    let now = lost_at + QUIC_RETRY_PAUSE;
+    let config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
+    let tls = ClientConnection::new(config, ServerName::try_from("127.0.0.1").unwrap()).unwrap();
+    let (socket, _peer) = MemorySocket::pair();
+    let tcp = TcpConn::new_in_memory(Token(FIRST_TCP), socket, TlsMux::new(tls, lost_at), lost_at);
+    let mut origin = Origin {
+        jobs: vec![build_quic_only_call(1, now)],
+        phase: Phase::Live {
+            main: Conn::new(Link::Tcp(Box::new(tcp)), lost_at),
+            side: None,
+        },
+        pin: None,
+        busy_tokens: BUSY_BUCKET_HALVES,
+        quic_lost_at: Some(lost_at),
+    };
+    let key = OriginKey {
+        host: Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        port: 1,
+        expected: None,
+    };
+    assert!(net_loop.step_origin(&key, &mut origin, now));
+    assert!(matches!(origin.phase, Phase::Live { side: None, .. }));
+    assert_eq!(origin.quic_lost_at, Some(now));
+    let ended: Vec<_> = (loads.try_iter())
+        .map(|result| match result.payload {
+            LoadPayload::Call(call) => (result.ticket, call.code),
+            _ => panic!("the row sends a call"),
+        })
+        .collect();
+    assert_eq!(ended, [(1, TRANSPORT_ERR_QUIC_UNAVAILABLE)]);
+}
+
+// Catches a call lacking the bit that sends Initials behind every call of an app on a network that blocks UDP
+#[test]
+fn a_call_without_quic_only_past_the_pause_starts_no_quic_side() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    let lost_at = rig.lose_quic_attempt();
+    rig.now = lost_at + QUIC_RETRY_PAUSE;
+    let mut call = build_call_job(2, WIRE_OP_QUERY, 1, rig.now);
+    call.retry_at = Some(rig.now + Duration::from_secs(1));
+    rig.find_origin().jobs.push(call);
+    rig.turn();
+    assert_eq!(rig.find_sent_transport(2), None);
+    assert_eq!(rig.live_transports(), Some((Transport::Tcp, None)));
+}
+
+// Catches a call of another key that starts an attempt before it fails
+#[test]
+fn a_quic_only_call_of_another_key_past_the_pause_fails_and_starts_no_quic_side() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    let lost_at = rig.lose_quic_attempt();
+    rig.now = lost_at + QUIC_RETRY_PAUSE;
+    let mut call = build_quic_only_call(2, rig.now);
+    call.pin = Some(build_pin(derive_pubkey(&OTHER_PUBLISHER_KEY)));
+    rig.find_origin().jobs.push(call);
+    rig.turn();
+    assert_eq!(rig.collect_ended_calls(), [(2, TRANSPORT_ERR_CONNECT_FAILED)]);
+    assert_eq!(rig.live_transports(), Some((Transport::Tcp, None)));
+}
+
+// Catches a hand-back to the TCP side that skips the pause, or one after which the origin does not try QUIC again
+#[test]
+fn a_lost_quic_main_handed_back_to_its_tcp_side_starts_the_pause() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    rig.net_loop.transports = Transports::BOTH;
+    rig.race(vec![rig.create_job(1)], rig.build_quic_client());
+    rig.win_on_tcp();
+    rig.run_until(|rig| rig.tcp.held_len() == 1);
+    rig.take_over_on_quic(2);
+    rig.quic.close_all(rig.now);
+    rig.exchange_quic();
+    rig.turn();
+    assert_eq!(rig.live_transports(), Some((Transport::Tcp, None)));
+    rig.add_quic_only_call(3);
+    rig.turn();
+    assert_eq!(rig.collect_ended_calls(), [(3, TRANSPORT_ERR_QUIC_UNAVAILABLE)]);
+    rig.now += QUIC_RETRY_PAUSE;
+    rig.add_quic_only_call(4);
+    rig.turn();
+    assert_eq!(rig.live_transports(), Some((Transport::Tcp, Some(Transport::Quic))));
+    assert_eq!(rig.collect_ended_calls(), [(3, TRANSPORT_ERR_QUIC_UNAVAILABLE)]);
+}
+
+// Catches a client started on TCP only that opens a QUIC attempt once the pause is over
+#[test]
+fn a_quic_only_call_past_the_pause_on_a_client_without_quic_fails_and_starts_no_quic_side() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    let lost_at = rig.lose_quic_attempt();
+    rig.net_loop.transports = Transports::TCP_ONLY;
+    rig.now = lost_at + QUIC_RETRY_PAUSE;
+    rig.add_quic_only_call(2);
+    rig.turn();
+    assert_eq!(rig.collect_ended_calls(), [(2, TRANSPORT_ERR_QUIC_UNAVAILABLE)]);
+    assert_eq!(rig.live_transports(), Some((Transport::Tcp, None)));
+}
+
+// Catches a TCP `main` past its delegation that starts a QUIC attempt while it drains its sent jobs
+#[test]
+fn a_tcp_main_past_its_delegation_starts_no_quic_side() {
+    let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
+    let lost_at = rig.lose_quic_attempt();
+    rig.now = lost_at + QUIC_RETRY_PAUSE;
+    rig.find_live_conn(Transport::Tcp).not_after = Some(0);
+    rig.add_quic_only_call(2);
+    rig.turn();
+    assert_eq!(rig.live_transports(), Some((Transport::Tcp, None)));
+    assert_eq!(rig.collect_ended_calls(), [(2, TRANSPORT_ERR_QUIC_UNAVAILABLE)]);
 }
 
 // Catches a mismatched-key call stalling behind a handshaking QUIC `side` connection that `step_quic_side` cannot promote
@@ -399,8 +567,7 @@ fn a_call_of_another_key_fails_at_once_beside_a_quic_side_in_its_handshake() {
     rig.net_loop.transports = Transports::BOTH;
     rig.find_origin().jobs.push(other);
     rig.turn();
-    let ended: Vec<_> = rig.calls.iter().map(|(ticket, call)| (*ticket, call.code)).collect();
-    assert_eq!(ended, [(2, TRANSPORT_ERR_CONNECT_FAILED)]);
+    assert_eq!(rig.collect_ended_calls(), [(2, TRANSPORT_ERR_CONNECT_FAILED)]);
 }
 
 // Catches a QUIC connection that stays silent past the idle time of a NAT while a long call is out
@@ -484,10 +651,10 @@ fn a_silent_server_after_a_quic_keep_alive_ping_fails_at_the_probe_deadline() {
 
     rig.now = next_probe_at;
     rig.turn();
-    let ended: Vec<_> = (rig.calls.iter())
-        .map(|(ticket, result)| (*ticket, result.code))
-        .collect();
-    assert_eq!(ended, [(3, 0), (3, TRANSPORT_ERR_RESET_OR_TRUNCATED)]);
+    assert_eq!(
+        rig.collect_ended_calls(),
+        [(3, 0), (3, TRANSPORT_ERR_RESET_OR_TRUNCATED)]
+    );
 }
 
 // Catches a QUIC read that hands on the first packet of a batch, which halves the speed of a bulk stream
@@ -559,10 +726,10 @@ fn a_tcp_side_past_its_delegation_ends_its_streams_and_the_expiry_wakes_the_loop
     rig.take_over_on_quic(2);
     rig.find_live_conn(Transport::Tcp).not_after = Some(0);
     rig.turn();
-    let ended: Vec<_> = (rig.calls.iter())
-        .map(|(ticket, result)| (*ticket, result.code))
-        .collect();
-    assert_eq!(ended, [(1, 0), (1, TRANSPORT_ERR_RESET_OR_TRUNCATED)]);
+    assert_eq!(
+        rig.collect_ended_calls(),
+        [(1, 0), (1, TRANSPORT_ERR_RESET_OR_TRUNCATED)]
+    );
 }
 
 // Catches a connection past its delegation that hands on the bytes of the turn of its expiry before it ends its streams
@@ -825,6 +992,7 @@ impl Rig {
                 phase: Phase::Racing(race),
                 pin: None,
                 busy_tokens: BUSY_BUCKET_HALVES,
+                quic_lost_at: None,
             },
         );
     }
@@ -845,6 +1013,38 @@ impl Rig {
         self.now += FALLBACK_DELAY;
         self.run_until(|rig| rig.live_transports().is_some());
         assert_eq!(self.live_transports(), Some((Transport::Tcp, Some(Transport::Quic))));
+    }
+
+    /// Leaves load 1 held on TCP and the origin without QUIC from the returned time.
+    fn lose_quic_attempt(&mut self) -> Instant {
+        self.net_loop.transports = Transports::BOTH;
+        self.race(vec![self.create_job(1)], self.build_quic_client());
+        self.win_on_tcp();
+        self.run_until(|rig| rig.tcp.held_len() == 1);
+        self.now += HANDSHAKE_TIMEOUT;
+        self.turn();
+        assert_eq!(self.live_transports(), Some((Transport::Tcp, None)));
+        self.now
+    }
+
+    /// Replaces the real QUIC side opened toward the silent port with an in-memory peer so the test drives its
+    /// handshake.
+    fn attach_quic_side(&mut self) {
+        let config = self.build_quic_client();
+        let now = self.now;
+        let conn = self.quic.connect(config, now);
+        let key = self.key.clone();
+        let opened = match &mut self.find_origin().phase {
+            Phase::Live { side, .. } => side.take().expect("the call opened a QUIC side"),
+            Phase::Resolving | Phase::Racing(_) => panic!("the origin is live"),
+        };
+        self.net_loop.retire_conn(&key, opened, now);
+        self.find_origin().install_quic_side(conn);
+    }
+
+    fn add_quic_only_call(&mut self, ticket: u64) {
+        let call = build_quic_only_call(ticket, self.now);
+        self.find_origin().jobs.push(call);
     }
 
     fn take_over_on_quic(&mut self, ticket: u64) {

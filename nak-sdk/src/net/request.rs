@@ -103,8 +103,9 @@ impl<'a> Request<'a> {
         self
     }
 
-    /// Requires QUIC transport, failing immediately with [`super::TransportError::QuicUnavailable`] when the origin
-    /// runs over TCP fallback.
+    /// Requires QUIC transport. When the origin is on the TCP fallback, the Host waits up to 5 s for an in-progress
+    /// or newly retried QUIC handshake (at most once every 10 s after a lost QUIC attempt) and otherwise fails with
+    /// [`super::TransportError::QuicUnavailable`].
     pub fn quic_only(mut self) -> Self {
         self.flags |= SQE_QUIC_ONLY;
         self

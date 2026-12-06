@@ -10,7 +10,9 @@ use winit::raw_window_handle::RawWindowHandle;
 use winit::window::Window;
 
 use crate::net::WakeProxy;
-pub use os::{DRAWS_IN_RESIZE, IS_SMOOTH_SCROLL_SETTABLE, add_window_icons, read_scroll_preferences};
+pub use os::{
+    CLOAKS_FIRST_SHOW, DRAWS_IN_RESIZE, IS_SMOOTH_SCROLL_SETTABLE, add_window_icons, read_scroll_preferences,
+};
 
 const CHANGE_ENVIRONMENT: u8 = 1 << 0;
 const CHANGE_CLOCK: u8 = 1 << 1;
@@ -55,6 +57,16 @@ pub fn set_transitions_disabled(window: RawWindowHandle, disabled: bool) {
     }
 }
 
+pub fn set_cloaked(window: RawWindowHandle, cloaked: bool) {
+    if let RawWindowHandle::Win32(handle) = window {
+        os::set_cloaked(handle.hwnd.get(), cloaked);
+    }
+}
+
+pub fn wait_for_composition() {
+    os::wait_for_composition();
+}
+
 pub fn read_cursor_position(window: RawWindowHandle) -> Option<PhysicalPosition<f64>> {
     let [x, y] = os::read_cursor_position(window)?;
     Some(PhysicalPosition::new(x.into(), y.into()))
@@ -69,7 +81,9 @@ mod os {
     use std::sync::atomic::Ordering;
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
+    };
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -91,6 +105,7 @@ mod os {
     // @PERF A resize draws inside the size message, because request_redraw is a WM_PAINT that waits for an empty queue and
     // the DWM stretches the previous frame until then
     pub const DRAWS_IN_RESIZE: bool = true;
+    pub const CLOAKS_FIRST_SHOW: bool = true;
     const WHEEL_PAGESCROLL: u32 = u32::MAX;
     const APP_ICON_GROUP: u16 = 1;
     const MESSAGES_SUBCLASS_ID: usize = 1;
@@ -163,6 +178,26 @@ mod os {
         }
     }
 
+    pub(super) fn set_cloaked(hwnd: isize, cloaked: bool) {
+        let value = BOOL::from(cloaked);
+        // @SAFETY The HWND belongs to a live window of this thread and the attribute reads exactly one BOOL from a local
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd as _,
+                DWMWA_CLOAK as u32,
+                (&raw const value).cast(),
+                size_of::<BOOL>() as u32,
+            );
+        }
+    }
+
+    pub(super) fn wait_for_composition() {
+        // @SAFETY DwmFlush takes no arguments
+        unsafe {
+            DwmFlush();
+        }
+    }
+
     pub(super) fn read_cursor_position(window: RawWindowHandle) -> Option<[i32; 2]> {
         let RawWindowHandle::Win32(handle) = window else {
             return None;
@@ -231,6 +266,7 @@ mod os {
     pub const IS_SMOOTH_SCROLL_SETTABLE: bool = true;
     // A resize asks for a frame, so the frame of a Wayland window waits for the frame callback of the compositor
     pub const DRAWS_IN_RESIZE: bool = false;
+    pub const CLOAKS_FIRST_SHOW: bool = false;
     const WINDOW_ICON_SIZE: u32 = 48;
     const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../../assets/nak-48.rgba");
     const APP_ID: &str = "nak";
@@ -272,6 +308,10 @@ mod os {
     pub(super) fn watch_window_messages(_window: RawWindowHandle) {}
 
     pub(super) fn set_transitions_disabled(_hwnd: isize, _disabled: bool) {}
+
+    pub(super) fn set_cloaked(_hwnd: isize, _cloaked: bool) {}
+
+    pub(super) fn wait_for_composition() {}
 
     pub(super) fn read_cursor_position(window: RawWindowHandle) -> Option<[i32; 2]> {
         let window = match window {

@@ -80,6 +80,7 @@ pub struct App {
     pending_redraw_since      : Option<Instant>,
     is_x11                    : bool,
     is_minimized              : bool,
+    is_cloaked                : bool,
     minimized_poll_at         : Option<Instant>,
     is_stalled                : bool,
     is_gpu_stalled            : bool,
@@ -126,6 +127,7 @@ impl App {
             pending_redraw_since: None,
             is_x11: false,
             is_minimized: false,
+            is_cloaked: false,
             minimized_poll_at: None,
             is_stalled: false,
             is_gpu_stalled: false,
@@ -367,14 +369,24 @@ impl App {
         self.window = Some(window);
         self.renderer = Some(renderer);
 
+        // @PERF DWM transitions stay off for the first show so the window appears without the 9 to 10 ms open fade,
+        // and come back after TRANSITION_FRAMES so minimize and restore animate again
+        self.set_transitions_disabled(true);
+        // @INVARIANT On Windows the window shows cloaked and uncloaks at its first present that lands, since the DWM shows a
+        // window that has not presented while visible in white for a frame, and a present made while hidden does not count
+        if desktop::CLOAKS_FIRST_SHOW {
+            self.set_cloaked(true);
+            if let Some(window) = &self.window {
+                window.set_visible(true);
+            }
+        }
         self.draw(event_loop, FrameKind::Opening);
         if event_loop.exiting() {
             return Ok(());
         }
-        // @PERF DWM transitions stay off for the first show so the window appears without the 9 to 10 ms open fade,
-        // and come back after TRANSITION_FRAMES so minimize and restore animate again
-        self.set_transitions_disabled(true);
-        if let Some(window) = &self.window {
+        if !desktop::CLOAKS_FIRST_SHOW
+            && let Some(window) = &self.window
+        {
             window.set_visible(true);
         }
         self.request_redraw();
@@ -560,6 +572,10 @@ impl App {
 
     fn finish_presented_frame(&mut self, event_loop: &ActiveEventLoop, frame_size: PhysicalSize<u32>) {
         self.frames_presented += 1;
+        if self.is_cloaked {
+            desktop::wait_for_composition();
+            self.set_cloaked(false);
+        }
         if self.frames_presented == 1 {
             self.timer.mark("first_present");
         }
@@ -750,6 +766,15 @@ impl App {
             && let Ok(handle) = window.window_handle()
         {
             desktop::set_transitions_disabled(handle.as_raw(), disabled);
+        }
+    }
+
+    fn set_cloaked(&mut self, cloaked: bool) {
+        self.is_cloaked = cloaked;
+        if let Some(window) = &self.window
+            && let Ok(handle) = window.window_handle()
+        {
+            desktop::set_cloaked(handle.as_raw(), cloaked);
         }
     }
 

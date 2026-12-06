@@ -54,6 +54,20 @@ pub enum NetError {
     Cancelled,
 }
 
+impl NetError {
+    /// Short user-facing description of the error, without pulling `core::fmt::Debug` into the guest binary.
+    ///
+    /// For [`NetError::App`], prefer `error_body().and_then(|body| body.text())` when the server sent a message,
+    /// and fall back to this text otherwise.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::App(_) => "request rejected",
+            Self::Transport(error) => error.as_str(),
+            Self::Cancelled => "request cancelled",
+        }
+    }
+}
+
 /// Transport, gateway, and local resource errors corresponding to `nak_abi::wire::TRANSPORT_ERR_*`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportError {
@@ -92,6 +106,28 @@ pub enum TransportError {
 }
 
 impl TransportError {
+    /// Short user-facing description of the error, without pulling `core::fmt::Debug` into the guest binary.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::InvalidArg => "invalid request",
+            Self::TooManyOps => "too many requests",
+            Self::Busy => "server busy",
+            Self::NoNetworkOrigin => "no network origin",
+            Self::ConnectFailed => "connection failed",
+            Self::Timeout => "request timed out",
+            Self::Oversized => "response too large",
+            Self::ResetOrTruncated => "connection reset",
+            Self::NotFound => "not found",
+            Self::UpstreamUnavailable => "service unavailable",
+            Self::RateLimited => "rate limited",
+            Self::ProtocolError => "protocol error",
+            Self::OutOfMemory => "out of memory",
+            Self::QuicUnavailable => "QUIC unavailable",
+            Self::RequestTooLarge => "request too large",
+            Self::Other(_) => "unknown transport error",
+        }
+    }
+
     pub(super) fn from_code(code: u32) -> Self {
         match code {
             TRANSPORT_ERR_INVALID_ARG => Self::InvalidArg,
@@ -111,5 +147,38 @@ impl TransportError {
             TRANSPORT_ERR_REQUEST_TOO_LARGE => Self::RequestTooLarge,
             code => Self::Other(code),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NetError, TransportError};
+
+    #[test]
+    fn net_and_transport_errors_have_non_empty_static_labels() {
+        let transport_variants = [
+            TransportError::InvalidArg,
+            TransportError::TooManyOps,
+            TransportError::Busy,
+            TransportError::NoNetworkOrigin,
+            TransportError::ConnectFailed,
+            TransportError::Timeout,
+            TransportError::Oversized,
+            TransportError::ResetOrTruncated,
+            TransportError::NotFound,
+            TransportError::UpstreamUnavailable,
+            TransportError::RateLimited,
+            TransportError::ProtocolError,
+            TransportError::OutOfMemory,
+            TransportError::QuicUnavailable,
+            TransportError::RequestTooLarge,
+            TransportError::Other(999),
+        ];
+        for variant in transport_variants {
+            assert!(!variant.as_str().is_empty());
+            assert_eq!(NetError::Transport(variant).as_str(), variant.as_str());
+        }
+        assert_eq!(NetError::App(422).as_str(), "request rejected");
+        assert_eq!(NetError::Cancelled.as_str(), "request cancelled");
     }
 }

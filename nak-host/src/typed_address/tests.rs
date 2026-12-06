@@ -126,7 +126,6 @@ fn the_bar_reads_each_text_by_its_first_rule_in_the_order_of_the_rules() {
         ("NAK://Example.org", remote("nak://example.org/", None)),
         ("./app.nak", path("./app.nak")),
         ("../app.nak", path("../app.nak")),
-        ("/x/app.nak", path("/x/app.nak")),
         ("./notes", path("./notes.nak")),
         ("./APP.NAK", path("./APP.NAK")),
         ("\"./my app.nak\"", path("./my app.nak")),
@@ -188,6 +187,9 @@ fn the_bar_reads_each_text_by_its_first_rule_in_the_order_of_the_rules() {
     ];
     for (text, expected) in rows {
         assert_eq!(read_bar_text(text), expected, "{text:?}");
+    }
+    if !cfg!(windows) {
+        assert_eq!(read_bar_text("/x/app.nak"), path("/x/app.nak"));
     }
     let searches = [
         "v0.1",
@@ -255,7 +257,8 @@ fn a_refused_link_form_a_bare_file_name_and_another_scheme_name_the_form_the_bar
 }
 
 // Catches a drive path of Windows that the bar refuses, a file address that keeps the slash before its drive or drops it
-// before a drive without a separator, and a hint without the path the person meant
+// before a drive without a separator, a hint without the path the person meant, and a path without a drive that opens
+// the root of the drive without a hint
 #[cfg(windows)]
 #[test]
 fn the_bar_reads_the_paths_and_the_drives_of_windows() {
@@ -263,7 +266,6 @@ fn the_bar_reads_the_paths_and_the_drives_of_windows() {
         ("C:\\x\\app.nak", path("C:\\x\\app.nak")),
         ("C:/x/app.nak", path("C:/x/app.nak")),
         ("C://x/app.nak", path("C://x/app.nak")),
-        ("\\x\\app.nak", path("\\x\\app.nak")),
         (".\\app.nak", path(".\\app.nak")),
         ("..\\app.nak", path("..\\app.nak")),
         ("\"C:\\x\\my app.nak\"", path("C:\\x\\my app.nak")),
@@ -275,6 +277,23 @@ fn the_bar_reads_the_paths_and_the_drives_of_windows() {
     }
     assert_eq!(read_hint("C:foo"), "write C:\\foo for a file");
     assert_eq!(read_hint("c:9000"), "write c:\\9000 for a file");
+    let folder = std::env::current_dir().unwrap();
+    let drive = folder
+        .components()
+        .next()
+        .unwrap()
+        .as_os_str()
+        .to_string_lossy()
+        .into_owned();
+    for (text, in_folder, at_root) in [
+        ("/name", "./name", "\\name"),
+        ("\\name", ".\\name", "\\name"),
+        ("/x/app.nak", "./x/app.nak", "\\x\\app.nak"),
+    ] {
+        let expected =
+            format!("write {in_folder} for a file in this folder, or {drive}{at_root} for the root of the drive");
+        assert_eq!(read_hint(text), expected, "{text}");
+    }
 }
 
 // Catches a panic of the bar or a text that breaks a rule of `check_bar_text`, on texts the fuzz binary does not build

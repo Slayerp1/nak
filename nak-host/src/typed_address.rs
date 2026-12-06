@@ -68,6 +68,9 @@ pub fn parse_bar_text(text: &str) -> Result<Option<BarTarget>, String> {
     if is_nak_address(text) {
         return RemoteAddress::parse(text).map(|remote| Some(open(remote_address(remote))));
     }
+    if let Some(hint) = find_drive_root_hint(text) {
+        return Err(hint);
+    }
     if let Some(path) = find_local_path(text)? {
         return Ok(Some(open(ViewAddress::Guest(GuestAddress::file(path)))));
     }
@@ -237,6 +240,18 @@ fn decode_file_path(rest: &str, text: &str) -> Result<String, String> {
         return Err(refusal());
     }
     String::from_utf8(decoded.to_vec()).map_err(|_| refusal())
+}
+
+fn find_drive_root_hint(text: &str) -> Option<String> {
+    let rest = text.strip_prefix(['/', '\\'])?;
+    if !cfg!(windows) || rest.is_empty() || is_shared_or_device_path(text) {
+        return None;
+    }
+    let in_folder = format!("write .{text} for a file in this folder");
+    Some(match std::path::absolute(text) {
+        Ok(root) => format!("{in_folder}, or {} for the root of the drive", root.display()),
+        Err(_) => in_folder,
+    })
 }
 
 fn find_scheme_refusal(text: &str) -> Option<&'static str> {

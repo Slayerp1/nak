@@ -21,6 +21,7 @@ use nak_ui::{
 };
 
 pub const ABOUT_SCHEME: &str = "about:";
+pub const SEARCH_ENGINE_ROW: u64 = id(SEARCH_ENGINE_LABEL);
 const HOME_ADDRESS: &str = "about:home";
 const LICENSES_ADDRESS: &str = "about:licenses";
 const SETTINGS_ADDRESS: &str = "about:settings";
@@ -120,6 +121,7 @@ const PIN_START_NEW_STORE: u64 = id("pin_failure_start_new_store");
 const ZOOM_LABELS: [u16; 4] = [50, 100, 150, 200];
 const SEARCH_URL_FIELD: u64 = id("settings_default_search_url");
 const SEARCH_URL_CAPACITY: u32 = 4608;
+const SEARCH_ENGINE_LABEL: &str = "Search engine";
 const SEARCH_URL_NOTE: &str = "Opens what you type in the address bar when it is not an address";
 const SEARCH_URL_INFO_TEXT: &str =
     "An app on a nak:// server that finds other apps and pages. Its author gives the address to paste here.";
@@ -1001,10 +1003,10 @@ fn write_search_url_setting(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyle
     let draft = settings.search_draft.as_ref();
     let text = draft.map_or(saved.as_deref().unwrap_or_default(), |draft| draft.text.as_str());
     let lines = Style::new().expand_w().gap(ZOOM_SLIDER_GAP);
-    ui.container(styles.row, |ui| {
+    ui.container(styles.row.id(SEARCH_ENGINE_ROW), |ui| {
         ui.container(lines, |ui| {
             let label = SettingLabel {
-                text: "Search engine",
+                text: SEARCH_ENGINE_LABEL,
                 info: Some((SEARCH_URL_INFO, SEARCH_URL_INFO_TEXT)),
                 dot_colors: None,
             };
@@ -1056,7 +1058,7 @@ fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, 
                 });
             }
             None => {
-                ui.container(styles.row, |ui| {
+                ui.container(styles.row.id(id("Data folder")), |ui| {
                     write_setting_text(ui, styles, "Data folder".into(), &["Unavailable"]);
                 });
             }
@@ -1077,9 +1079,11 @@ fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, 
     });
 }
 
+// A section and each of its rows take the id of their title, the place a button that sends the person to one setting
+// opens the page at
 fn write_section(ui: &mut Ui<&mut LayoutSolver>, title: &str, settings: impl FnOnce(&mut Ui<&mut LayoutSolver>)) {
     let theme = ui.theme;
-    ui.container(Style::new().expand_w().gap(HEADING_GAP), |ui| {
+    ui.container(Style::new().id(id(title)).expand_w().gap(HEADING_GAP), |ui| {
         let heading = Style::new()
             .pad_xy(HEADING_INDENT, 0)
             .font_size(HEADING_FONT_PX)
@@ -1108,10 +1112,11 @@ fn write_setting<'a>(
         .center_cross()
         .expand_w()
         .gap(SETTING_COLUMN_GAP);
+    let label = label.into();
     // A wrap row stacks its lines from its top, so the row around it centers one line of text and controls in the least height
-    ui.container(styles.row, |ui| {
+    ui.container(styles.row.id(id(label.text)), |ui| {
         ui.container(lines, |ui| {
-            write_setting_text(ui, styles, label.into(), notes);
+            write_setting_text(ui, styles, label, notes);
             let controls_style = Style::new().row().wrap().center_cross().gap(CONTROL_GAP);
             ui.container(controls_style, controls);
         });
@@ -1129,7 +1134,7 @@ fn write_zoom_setting(
     zoom_pct: u16,
 ) {
     let lines = Style::new().expand_w().gap(ZOOM_SLIDER_GAP);
-    ui.container(styles.row, |ui| {
+    ui.container(styles.row.id(nak_ui::id(label)), |ui| {
         ui.container(lines, |ui| {
             ui.container(styles.text, |ui| {
                 let title = Style::new().row().expand_w().gap(SETTING_COLUMN_GAP);

@@ -334,6 +334,16 @@ impl View {
         Self::from_source(ViewSource::Page(page))
     }
 
+    pub fn from_page_at(page: HostPage, place_id: u64) -> Self {
+        let mut view = Self::from_page(page);
+        let target = ScrollTarget::Fragment {
+            plain: place_id,
+            item: None,
+        };
+        view.input.scrolls.arm_target(target, false);
+        view
+    }
+
     pub fn open_address(typed: &TypedAddress, net: &NetClient, pins: &mut PinStore) -> Result<Self, String> {
         match &typed.address {
             ViewAddress::Page(page) => Ok(Self::from_page(*page)),

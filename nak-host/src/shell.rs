@@ -35,7 +35,7 @@ use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
 use crate::os::files::open_external_url;
 use crate::pages::{
-    HostPage, PinFailureAction, find_pin_failure_action, find_settings_action, find_zoom_at_pointer,
+    HostPage, PinFailureAction, SEARCH_ENGINE_ROW, find_pin_failure_action, find_settings_action, find_zoom_at_pointer,
     find_zoom_slider_key, is_search_url_field, is_selected_setting,
 };
 use crate::pins::{PinStore, PinStoreError, SameKey};
@@ -2652,7 +2652,11 @@ impl Shell {
                 if self.get_tab().open_error == Some(OpenError::SearchEngineUnset) {
                     self.get_tab_mut().open_error = None;
                 }
-                let settings = View::from_page(HostPage::Settings);
+                let settings = if id == OPEN_SEARCH_SETTINGS {
+                    View::from_page_at(HostPage::Settings, SEARCH_ENGINE_ROW)
+                } else {
+                    View::from_page(HostPage::Settings)
+                };
                 self.open_tab(Ok(settings), window_w, window_h);
             }
             NEW_TAB => {

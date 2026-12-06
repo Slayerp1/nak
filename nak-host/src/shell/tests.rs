@@ -1411,8 +1411,9 @@ fn a_plain_failure_keeps_the_page_with_a_banner_and_a_pin_failure_replaces_it_un
     assert!(!view.can_step(1) && !view.can_step(-1));
 }
 
-// Catches a refusal without a way to set a search app, a Settings button or menu item that does not open the settings, keeps
-// the refusal or drops the text of the bar, and Alt+Enter that opens a tab for a search it cannot run
+// Catches a refusal without a way to set a search app, a Settings button or menu item that does not open the settings, a
+// Settings button that leaves the row of the search app below the fold, a button that keeps the refusal or drops the text of
+// the bar, and Alt+Enter that opens a tab for a search it cannot run
 #[test]
 fn a_search_without_a_search_app_offers_the_settings_without_opening_a_tab() {
     let (mut shell, loads) = open_answered_shell();
@@ -1429,6 +1430,12 @@ fn a_search_without_a_search_app_offers_the_settings_without_opening_a_tab() {
     assert_eq!(shell.tabs.len(), 2);
     assert!(shell.get_active_view().is_settings_page());
     assert!(shell.tabs[0].open_error.is_none());
+    buffers.draw(&mut shell);
+    let page = shell.get_active_view();
+    let row = (page.get_solver()).get_node_rect(find_view_element(page, SEARCH_ENGINE_ROW));
+    let pane = shell.get_tab().calculate_pane_rects(shell.body_rect)[0];
+    let top_half = pane.min_y..pane.min_y + i32::from(pane.get_height()) / 2;
+    assert!(top_half.contains(&row.y), "row at {}", row.y);
     shell.select_tab(0);
     assert_eq!(shell.get_address_edit().map(TextEdit::get_text), Some("?rust"));
 

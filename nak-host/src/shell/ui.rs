@@ -634,7 +634,7 @@ fn write_view_bar(
             field
         };
         ui.text_field_copy(field, edited.unwrap_or(&address));
-        if view.has_pending_load() {
+        if view.has_pending_load() && !view.is_status_page() {
             ui.badge(LOADING_MARK, Tone::Neutral);
         }
         if let Some(key) = view.publisher_key() {

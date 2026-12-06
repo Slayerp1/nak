@@ -6,6 +6,7 @@ use super::*;
 const PAGE_WAIT: Duration = Duration::from_secs(20);
 const POLL_WAIT: Duration = Duration::from_millis(5);
 const ROUTE_RTT_US: u64 = 70_500;
+const LONG_RTT_US: u64 = 300_000;
 const MAX_WAKES: usize = 8;
 
 // Catches a new tab or a navigation that shows app2 before the frame with the reply of its route, an address, a history
@@ -15,21 +16,8 @@ const MAX_WAKES: usize = 8;
 // inside a wait for jobs, and a handler that runs twice for one load
 #[test]
 fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its_route() {
-    build_guests();
-    let packed = nak_pack::pack(&read_guest_elf("requests"), &TEST_KEY).unwrap();
-    let dir = TempDir::create("shell-route-prefetch");
-    fs::write(dir.path.join("index.nak"), &packed.image).unwrap();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let router = nakd::Router::new().query("/items/:id", {
-        let calls = Arc::clone(&calls);
-        move |request| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            let id = request.param("id").unwrap_or_default();
-            Ok(nakd::Reply::text(format!("page {id}")))
-        }
-    });
-    let server = LocalServer::start_with_router(&dir.path, &TEST_KEY, nakd::ServerLimits::default(), router);
-    let link = |route: &str| RemoteAddress::parse(&server.format_link(route, None)).unwrap();
+    let items = ItemsServer::start("shell-route-prefetch");
+    let link = |route: &str| items.link(route);
     let mut launched = Shell::open_remote(link("/items/8"), None);
     let mut launch_loads = RouteLoads::take_from(&mut launched);
     let give_up = Instant::now() + PAGE_WAIT;
@@ -143,19 +131,66 @@ fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its
         committed_y, home_buffers.primitives[0].pos[1],
         "app2 committed inside render_frame draws at the same y as the next frame, not shifted by the home address bar"
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    assert_eq!(items.calls.load(Ordering::SeqCst), 6);
 }
 
-/// The load channel of a Shell, which holds the reply of the route of the latest load while `holds_route_reply`.
+// Catches a new tab that drops its loading page for an app without the reply of its route before the frame with the data
+// that app fetches after its first frame, a Loading badge of the bar over that page, and a frame of the page for an answer
+// of the app behind it
+#[test]
+fn a_new_tab_keeps_its_loading_page_until_the_data_of_an_app_without_the_reply_of_its_route() {
+    let items = ItemsServer::start("shell-loading-page");
+    let mut shell = Shell::open_remote(items.link("/items/5"), None);
+    let mut loads = RouteLoads::take_from(&mut shell);
+    loads.drops_route_payload = true;
+    loads.holds_calls = true;
+    loads.route_rtt_us = Some(LONG_RTT_US);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    loads.run_until(&mut shell, &mut buffers, |shell| {
+        shell.get_view(0).find_commit_at_us().is_some() && !shell.get_view(0).needs_staged_frame()
+    });
+    for _ in 0..4 {
+        loads.forward(&mut shell);
+        buffers.draw(&mut shell);
+    }
+    let view = shell.get_view(0);
+    assert!(
+        view.get_guest().is_none() && view.is_loading(),
+        "the loading page stays while the app waits for its data"
+    );
+    let bar = &shell.shell_solver;
+    assert!(
+        (0..bar.elements().len()).all(|index| bar.get_element_text(index) != "Loading"),
+        "the bar adds no Loading badge to the loading page"
+    );
+    assert_ne!(
+        loads.release(&mut shell),
+        AppliedLoads::CallAnswers,
+        "an answer of the app behind the loading page draws no frame of the page"
+    );
+    loads.run_until(&mut shell, &mut buffers, |shell| {
+        shell.get_view(0).get_guest().is_some()
+    });
+    assert!(
+        has_text(&shell, "page 5"),
+        "the first frame of the app on screen holds its data"
+    );
+}
+
+/// The load channel of a Shell, which holds the reply of the route of the latest load while `holds_route_reply` and the other
+/// answers while `holds_calls`. With `drops_route_payload` a load reads as one of an app without the reply of its route.
 #[rustfmt::skip]
 struct RouteLoads {
-    fetched           : Receiver<LoadResult>,
-    handed            : Sender<LoadResult>,
-    route_ticket      : Option<u64>,
-    route_replies     : usize,
-    held              : Option<LoadResult>,
-    holds_route_reply : bool,
-    route_rtt_us      : Option<u64>,
+    fetched             : Receiver<LoadResult>,
+    handed              : Sender<LoadResult>,
+    route_ticket        : Option<u64>,
+    route_replies       : usize,
+    held                : Vec<LoadResult>,
+    holds_route_reply   : bool,
+    holds_calls         : bool,
+    drops_route_payload : bool,
+    route_rtt_us        : Option<u64>,
 }
 
 impl RouteLoads {
@@ -167,8 +202,10 @@ impl RouteLoads {
             handed,
             route_ticket: None,
             route_replies: 0,
-            held: None,
+            held: Vec::new(),
             holds_route_reply: false,
+            holds_calls: false,
+            drops_route_payload: false,
             route_rtt_us: None,
         }
     }
@@ -180,12 +217,16 @@ impl RouteLoads {
             {
                 self.route_ticket = Some(result.ticket);
                 body.load.rtt_us = self.route_rtt_us.unwrap_or(body.load.rtt_us);
+                body.has_route_payload = !self.drops_route_payload;
             }
-            let is_route_reply =
-                matches!(result.payload, LoadPayload::Call(_)) && self.route_ticket == Some(result.ticket);
+            let is_call = matches!(result.payload, LoadPayload::Call(_));
+            let is_route_reply = is_call && self.route_ticket == Some(result.ticket);
             self.route_replies += usize::from(is_route_reply);
-            if is_route_reply && self.holds_route_reply {
-                self.held = Some(result);
+            if is_route_reply && self.drops_route_payload {
+                continue;
+            }
+            if (is_route_reply && self.holds_route_reply) || (is_call && !is_route_reply && self.holds_calls) {
+                self.held.push(result);
                 continue;
             }
             self.handed.send(result).unwrap();
@@ -193,12 +234,13 @@ impl RouteLoads {
         shell.apply_loads(1280, 800);
     }
 
-    fn release(&mut self, shell: &mut Shell) {
+    fn release(&mut self, shell: &mut Shell) -> AppliedLoads {
         self.holds_route_reply = false;
-        if let Some(result) = self.held.take() {
+        self.holds_calls = false;
+        for result in self.held.drain(..) {
             self.handed.send(result).unwrap();
         }
-        shell.apply_loads(1280, 800);
+        shell.apply_loads(1280, 800)
     }
 
     fn run_until(&mut self, shell: &mut Shell, buffers: &mut FrameBuffers, is_done: impl Fn(&Shell) -> bool) {
@@ -212,6 +254,40 @@ impl RouteLoads {
             buffers.draw(shell);
             thread::sleep(POLL_WAIT);
         }
+    }
+}
+
+struct ItemsServer {
+    server: LocalServer,
+    calls: Arc<AtomicUsize>,
+    _dir: TempDir,
+}
+
+impl ItemsServer {
+    fn start(name: &str) -> Self {
+        build_guests();
+        let packed = nak_pack::pack(&read_guest_elf("requests"), &TEST_KEY).unwrap();
+        let dir = TempDir::create(name);
+        fs::write(dir.path.join("index.nak"), &packed.image).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let router = nakd::Router::new().query("/items/:id", {
+            let calls = Arc::clone(&calls);
+            move |request| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let id = request.param("id").unwrap_or_default();
+                Ok(nakd::Reply::text(format!("page {id}")))
+            }
+        });
+        let server = LocalServer::start_with_router(&dir.path, &TEST_KEY, nakd::ServerLimits::default(), router);
+        Self {
+            server,
+            calls,
+            _dir: dir,
+        }
+    }
+
+    fn link(&self, route: &str) -> RemoteAddress {
+        RemoteAddress::parse(&self.server.format_link(route, None)).unwrap()
     }
 }
 

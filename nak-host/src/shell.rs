@@ -507,8 +507,11 @@ impl Shell {
                     LoadPayload::Symbol(table) => views[view_index].finish_symbol_table(table),
                     LoadPayload::Call(call) => {
                         let view = &mut views[view_index];
+                        let is_staged = view
+                            .get_staged()
+                            .is_some_and(|staged| staged.holds_load_ticket(result.ticket));
                         view.finish_call(result.ticket, call);
-                        has_call_answer |= !view.is_hidden();
+                        has_call_answer |= !view.is_hidden() && !is_staged;
                         has_hidden_answer |= view.is_hidden();
                         self.send_staged_frame(tab_index, view_index);
                         break;

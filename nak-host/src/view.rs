@@ -564,6 +564,11 @@ impl View {
         matches!(self.state, ViewState::Loading { .. }) || self.pending_load.is_some()
     }
 
+    /// Whether the View shows the page of an address that is loading or did not open, which names its load itself.
+    pub fn is_status_page(&self) -> bool {
+        matches!(self.source, ViewSource::Address { .. })
+    }
+
     pub fn history(&self) -> &History {
         &self.history
     }
@@ -2146,8 +2151,9 @@ impl View {
             ViewState::Loading { previous_pubkey, .. } => previous_pubkey,
             _ => None,
         };
+        let is_app = matches!(outcome, Ok(Fetched::App(_)));
         let route_payload = take_route_payload(&outcome, link.as_ref());
-        let stages = stages && !self.is_hidden && route_payload.is_some();
+        let stages = stages && !self.is_hidden && is_app;
         let request = LoadRequest {
             remote: remote.clone(),
             write: HistoryWrite::Replace,

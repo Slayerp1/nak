@@ -25,7 +25,7 @@ A NAK server delivers kilobyte-sized apps that the client verifies, sandboxes, l
 
 ## How It Works
 
-- **Tiny, signed apps (`.nak`):** Apps compile to small RISC-V binaries (from ~1 KB for `hello` to ~14 KB for a full dashboard) signed with Ed25519 keys. The client verifies every signature before running a single instruction.
+- **Tiny, signed apps (`.nak`):** Apps compile to small RISC-V binaries (from ~1.3 KB for `hello` to ~26 KB for a 10,000-card dashboard and tens of KB for full networked apps) signed with Ed25519 keys. The client verifies every signature before running a single instruction.
 - **Fully Sandboxed:** Each app runs in an isolated memory sandbox with strict instruction budgets per frame. A buggy or infinite-looping app cannot crash the client or touch your machine. Its pane simply stops with an error banner.
 - **Event-driven UI, host-side layout:** Apps only run when something changes (initial load, clicks, typing, timers, or animations). Resizing the window or scrolling does not re-run app code unless the app explicitly opts in, because the native client recalculates the layout itself.
 - **Single-draw-call GPU rendering:** Text is rasterized on demand (using embedded Inter and Cascadia Mono fonts), and the entire window (tabs, chrome, DevTools, and every open app) renders in a single Vulkan draw call. When nothing is changing, the client draws zero frames.

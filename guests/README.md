@@ -45,7 +45,26 @@ Copy `guests/hello` to `guests/<name>`, set `name = "<name>"` in its `Cargo.toml
 nak-sdk = { path = "../../nak-sdk" }
 ```
 
-[`guests/.cargo/config.toml`](.cargo/config.toml) configures the `riscv32im-unknown-none-elf` target, links against `nak-sdk`'s `link.x` (the linker script that places code, constants, data, and app metadata at the exact memory addresses the NAK sandbox expects). It also passes the LLVM flags `-max-store-memset=16`, `-max-store-memcpy=16` and `-inline-threshold=2000`. With them, plain `&mut Ui` helpers and element writes stay in registers, and a guest needs no attribute for speed. If you create a standalone app outside `guests/`, copy that `.cargo/config.toml` into your project folder, add `panic = "abort"` to `[profile.release]` (and an empty `[workspace]` table if the folder sits inside another Cargo workspace), and run `cargo build` from inside that project folder so Cargo picks up `.cargo/config.toml` (not via `--manifest-path` from a parent directory).
+[`guests/.cargo/config.toml`](.cargo/config.toml) configures the `riscv32im-unknown-none-elf` target, links against `nak-sdk`'s `link.x` (the linker script that places code, constants, data, and app metadata at the exact memory addresses the NAK sandbox expects), and passes `-max-store-memset=16`, `-max-store-memcpy=16`, and `-inline-threshold=2000`. The higher inline threshold keeps plain `&mut Ui` helpers in registers inside tight hot loops (such as the 10,000-card `dashboard`), at the cost of roughly 30% larger `.nak` binaries for typical multi-section apps.
+
+If you create a standalone app outside `guests/`, create a `.cargo/config.toml` in your project folder with `-inline-threshold=2000` commented out by default:
+
+```toml
+[build]
+target = "riscv32im-unknown-none-elf"
+
+[target.riscv32im-unknown-none-elf]
+rustflags = [
+    "-C", "link-arg=-Tlink.x",
+    "-C", "llvm-args=-max-store-memset=16",
+    "-C", "llvm-args=-max-store-memcpy=16",
+    # Uncomment for high-element-count apps with tight hot loops (e.g. thousands of elements per frame).
+    # Keeps plain `&mut Ui` helpers inlined in registers, at the cost of ~30% larger `.nak` binaries.
+    # "-C", "llvm-args=-inline-threshold=2000",
+]
+```
+
+Also add `panic = "abort"` to `[profile.release]` (and an empty `[workspace]` table if the folder sits inside another Cargo workspace), and run `cargo build` from inside that project folder so Cargo picks up `.cargo/config.toml` (not via `--manifest-path` from a parent directory).
 
 ### 2. Write `src/main.rs`
 

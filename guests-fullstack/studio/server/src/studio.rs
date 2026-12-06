@@ -25,11 +25,16 @@ impl Studio {
         };
         studio.texts[0] = "Friday night live".to_string();
         studio.texts[1] = "Opening theme".to_string();
+        studio.texts[3] = "Camera 2 holds the wide shot.\nKeep mic gain near 50 %.".to_string();
+        studio.texts[4] = "Cue music bed on intro.\nRoll lower third before Q and A.".to_string();
         let rundown = [
             ("Intro", "5", "3"),
             ("News", "15", "4"),
             ("Guest talk", "25", "5"),
-            ("Q and A", "10", "2"),
+            ("Live demo", "15", "4"),
+            ("Viewer Q and A", "10", "3"),
+            ("Music break", "5", "2"),
+            ("Outro", "5", "1"),
         ];
         for (row, (segment, minutes, priority)) in rundown.iter().enumerate() {
             studio.cells[row] = [segment.to_string(), minutes.to_string(), priority.to_string()];
@@ -67,7 +72,7 @@ impl Studio {
                 };
             }
             Slot::Text(i) => {
-                let text = check_text(payload, TEXT_MAX_BYTES[i], i == NOTES_TEXT, filter)?;
+                let text = check_text(payload, TEXT_MAX_BYTES[i], i >= NOTES_TEXT, filter)?;
                 self.texts[i] = text;
             }
             Slot::Cell { row, column } => {
@@ -206,6 +211,7 @@ mod tests {
         assert!(studio.apply(Slot::Text(2).index(), &[b'a'; 41], &f).is_err());
         assert!(studio.apply(Slot::Text(0).index(), b"a\nb", &f).is_err());
         assert!(studio.apply(Slot::Text(3).index(), b"a\nb", &f).is_ok());
+        assert!(studio.apply(Slot::Text(4).index(), b"cue 1\ncue 2", &f).is_ok());
         assert!(
             studio
                 .apply(Slot::Cell { row: 0, column: 1 }.index(), b"241", &f)
@@ -221,7 +227,7 @@ mod tests {
                 .apply(Slot::Cell { row: 0, column: 2 }.index(), b"0", &f)
                 .is_err()
         );
-        assert!(studio.apply(Slot::Cell { row: 4, column: 2 }.index(), b"5", &f).is_ok());
+        assert!(studio.apply(Slot::Cell { row: 6, column: 2 }.index(), b"5", &f).is_ok());
         assert!(studio.apply(Slot::Text(1).index(), &[0xff, 0xfe], &f).is_err());
     }
 

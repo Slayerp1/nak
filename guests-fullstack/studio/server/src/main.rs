@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use nakd::{CONTENT_BYTES, Reply, Router};
 
+use crate::bot::BotMode;
 use crate::filter::Filter;
 use crate::live::{Limits, Live};
 use crate::proto::{LIVE_PATH, WRITE_PATH};
@@ -26,6 +27,7 @@ use crate::proto::{LIVE_PATH, WRITE_PATH};
 const BUILTIN_WORDS: &str = include_str!("../../words.txt");
 const DATA_FLAG: &str = "--data";
 const WORDS_FLAG: &str = "--words";
+const BOT_FLAG: &str = "--bot";
 const STUDIOS_PER_IP_FLAG: &str = "--studios-per-ip";
 const WRITES_PER_SECOND_FLAG: &str = "--writes-per-second";
 const DEFAULT_STUDIOS_PER_IP: u32 = 8;
@@ -44,6 +46,7 @@ const USAGE: &str = "studio-server: the shared stream studio, nakd with the stud
                      STUDIO OPTIONS\n\
                            --data <dir>                Folder that keeps the state of the studio across restarts (required)\n\
                            --words <file>              Word list file for the text filter (defaults to built-in words.txt)\n\
+                           --bot <mode>                Bot mode: cycle (default), calm, angry, chaos, storm, or storm:<rate>\n\
                            --studios-per-ip <N>        Open studios per IP address (default: 8)\n\
                            --writes-per-second <N>     Writes per second per IP address, with bursts of twice that (default: 40)\n\
                      \n\
@@ -79,6 +82,13 @@ fn main() -> ExitCode {
         args.insert(1, CONNECTIONS_PER_IP.into());
         args.insert(1, CONNECTIONS_PER_IP_FLAG.into());
     }
+    let bot_mode = match read_bot_mode(&mut args) {
+        Ok(mode) => mode,
+        Err(message) => {
+            eprintln!("studio-server: {message}");
+            return ExitCode::from(2);
+        }
+    };
     let limits = match read_limits(&mut args) {
         Ok(limits) => limits,
         Err(message) => {
@@ -103,7 +113,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    start_background_work(&live);
+    start_background_work(&live, bot_mode);
     nakd::run(args, create_router(live))
 }
 
@@ -123,9 +133,9 @@ fn create_router(live: Arc<Live>) -> Router {
         })
 }
 
-fn start_background_work(live: &Arc<Live>) {
+fn start_background_work(live: &Arc<Live>, bot_mode: BotMode) {
     let bot_live = Arc::clone(live);
-    std::thread::spawn(move || bot::run(bot_live));
+    std::thread::spawn(move || bot::run(bot_live, bot_mode));
     let keeper = Arc::clone(live);
     std::thread::spawn(move || keep_state(&keeper));
     let sweeper = Arc::clone(live);
@@ -172,6 +182,16 @@ fn run_reset(data_dir: &Path) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn read_bot_mode(args: &mut Vec<OsString>) -> Result<BotMode, String> {
+    let Some(value) = take_flag_value(args, BOT_FLAG) else {
+        return Ok(BotMode::Cycle);
+    };
+    let Some(text) = value.to_str() else {
+        return Err(format!("{BOT_FLAG} takes UTF-8 text"));
+    };
+    bot::parse_mode(text)
 }
 
 fn read_words(args: &mut Vec<OsString>) -> Result<String, String> {

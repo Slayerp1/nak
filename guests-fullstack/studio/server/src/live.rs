@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use nakd::{AppError, Bytes, CONTENT_UTF8, StreamWriter};
+use nakd::{AppError, Bytes, CONTENT_UTF8, SendError, StreamWriter};
 
 use crate::filter::Filter;
 use crate::limits::WriteBuckets;
@@ -18,7 +18,7 @@ use crate::studio::Studio;
 const STATE_FILE: &str = "studio.bin";
 const STATE_TEMP_FILE: &str = "studio.bin.tmp";
 const RESET_FILE: &str = "reset.request";
-const STATE_MAGIC: &[u8] = b"STUDIO1";
+const STATE_MAGIC: &[u8] = b"NAKS2\0";
 
 pub(crate) struct Live {
     inner: Mutex<Inner>,
@@ -37,7 +37,7 @@ impl Live {
             visitors: Vec::new(),
             writes: WriteBuckets::new(limits.writes_per_second),
             phase: PHASE_CALM,
-            phase_ends: Instant::now(),
+            phase_ends: None,
             is_dirty: false,
         };
         Ok(Live {
@@ -95,7 +95,7 @@ impl Live {
         self.inner.lock().unwrap().studio.read_slider(index)
     }
 
-    pub(crate) fn set_phase(&self, phase: u8, ends: Instant) {
+    pub(crate) fn set_phase(&self, phase: u8, ends: Option<Instant>) {
         let mut inner = self.inner.lock().unwrap();
         inner.phase = phase;
         inner.phase_ends = ends;
@@ -172,7 +172,7 @@ struct Inner {
     visitors   : Vec<Visitor>,
     writes     : WriteBuckets,
     phase      : u8,
-    phase_ends : Instant,
+    phase_ends : Option<Instant>,
     is_dirty   : bool,
 }
 
@@ -201,7 +201,9 @@ impl Inner {
     }
 
     fn create_phase_message(&self) -> Vec<u8> {
-        let left = self.phase_ends.saturating_duration_since(Instant::now()).as_millis() as u32;
+        let left = self.phase_ends.map_or(0, |ends| {
+            ends.saturating_duration_since(Instant::now()).as_millis() as u32
+        });
         let mut msg = vec![MSG_PHASE, self.phase];
         msg.extend_from_slice(&left.to_le_bytes());
         msg
@@ -217,7 +219,7 @@ impl Inner {
         let msg = Bytes::from(msg);
         let before = self.visitors.len();
         self.visitors
-            .retain(|visitor| visitor.writer.try_send_msg(msg.clone()).is_ok());
+            .retain(|visitor| !matches!(visitor.writer.try_send_msg(msg.clone()), Err(SendError::Closed)));
         if self.visitors.len() != before {
             self.broadcast_visitors();
         }

@@ -11,14 +11,16 @@ use nak_sdk::{Frame, MB, Style, TextBuffer, Ui, icon, item_id, nak_main, with_al
 
 use crate::proto::{
     COMPUTED_COLUMN_COUNT, COMPUTED_COLUMN_NAMES, EDIT_COLUMN_NAMES, LIVE_PATH, MSG_BOT_REFUSED, MSG_COMPUTED,
-    MSG_PHASE, MSG_SNAPSHOT, MSG_VALUE, MSG_VISITORS, PHASE_ANGRY, PHASE_CALM, PHASE_NAMES, ROW_COUNT, Reader,
-    SLIDER_COUNT, SLIDER_NAMES, SLOT_COUNT, Slot, TEXT_NAMES, TOGGLE_COUNT, TOGGLE_NAMES, WRITE_PATH, format_clock,
+    MSG_PHASE, MSG_SNAPSHOT, MSG_VALUE, MSG_VISITORS, PHASE_ANGRY, PHASE_CALM, PHASE_CHAOS, PHASE_NAMES, ROW_COUNT,
+    Reader, SLIDER_COUNT, SLIDER_NAMES, SLOT_COUNT, Slot, TEXT_COUNT, TEXT_NAMES, TOGGLE_COUNT, TOGGLE_NAMES,
+    WRITE_PATH, format_clock,
 };
 
 const SLIDER_ID_NAME: &str = "slider";
 const TOGGLE_ID_NAME: &str = "toggle";
 const TEXT_ID_NAME: &str = "text";
 const CELL_ID_NAME: &str = "cell";
+const STREAM_BUFFER_BYTES: u32 = 256 * 1024;
 const ACTION_BUFFER_BYTES: u32 = 1024;
 const MAX_WRITE_BYTES: usize = 401;
 const REASON_BYTES: usize = 96;
@@ -37,7 +39,7 @@ const VALUE_W: u16 = 64;
 const FIELD_W: u16 = 320;
 const TEXT_GAP: u16 = 12;
 const CONTROL_REASON_W: u16 = 200;
-const NOTES_H: u16 = 96;
+const NOTES_H: u16 = 130;
 const PHASE_W: u16 = 110;
 const PHASE_H: u16 = 34;
 const PHASE_FONT: u16 = 18;
@@ -54,22 +56,23 @@ const FLASH_ALPHA: u8 = 0x70;
 const REASON_LINE_H: u16 = 18;
 #[rustfmt::skip]
 const PHASE_MOTION: [PhaseMotion; 3] = [
-    PhaseMotion { pulse_us: 2_400_000, pulse_px: 2, shake_us: 0,       shake_px: 0 },
-    PhaseMotion { pulse_us: 600_000,   pulse_px: 4, shake_us: 120_000, shake_px: 2 },
-    PhaseMotion { pulse_us: 300_000,   pulse_px: 8, shake_us: 60_000,  shake_px: 5 },
+    PhaseMotion { pulse_us: 0,       pulse_px: 0, shake_us: 0,       shake_px: 0 },
+    PhaseMotion { pulse_us: 600_000, pulse_px: 4, shake_us: 120_000, shake_px: 2 },
+    PhaseMotion { pulse_us: 260_000, pulse_px: 8, shake_us: 55_000,  shake_px: 5 },
 ];
 const INVITE_TEXT: &str =
     "Every control and table cell here is shared live with everyone connected to this page, so go wild.";
 const RUNDOWN_TEXT: &str = "The server computes the = columns from Minutes.";
-const BOT_INFO_TEXT: &str = "The Chaos Bot runs on the server. It stays calm for 60 s and does not write. Then 10 s \
-                             of Chaos: about 5 writes a second while it drags one slider like a person. Then 5 s \
-                             ANGRY: 30 writes a second into random fields and cells, texts included, and the filter \
-                             refuses some of them.";
-const TEXT_PLACEHOLDERS: [&str; 4] = [
+const BOT_INFO_TEXT: &str = "The Chaos Bot runs on the server. It stays Calm for 30 s and does not write. Then 10 s \
+                             of Angry: dragging two sliders while writing random toggles, texts and cells. Then 10 s \
+                             of CHAOS: sweeping all four sliders and flooding random fields and rundown cells while \
+                             the filter refuses bad texts.";
+const TEXT_PLACEHOLDERS: [&str; TEXT_COUNT] = [
     "Title of the stream",
     "Song or segment on air",
     "Who comes on next",
     "Notes for the crew",
+    "Cues and callouts",
 ];
 
 #[rustfmt::skip]
@@ -92,6 +95,7 @@ struct View {
     playing        : TextSlot<60>,
     next_guest     : TextSlot<40>,
     notes          : TextSlot<400>,
+    cues           : TextSlot<400>,
     rows           : [Row; ROW_COUNT],
     computed       : [[u16; COMPUTED_COLUMN_COUNT]; ROW_COUNT],
     computed_at    : [[u64; COMPUTED_COLUMN_COUNT]; ROW_COUNT],
@@ -113,6 +117,7 @@ impl View {
             playing: TextSlot::new(),
             next_guest: TextSlot::new(),
             notes: TextSlot::new(),
+            cues: TextSlot::new(),
             rows: [const { Row::new() }; ROW_COUNT],
             computed: [[0; COMPUTED_COLUMN_COUNT]; ROW_COUNT],
             computed_at: [[0; COMPUTED_COLUMN_COUNT]; ROW_COUNT],
@@ -142,6 +147,7 @@ impl View {
         self.playing.sync(frame, text_id(Slot::Text(1)));
         self.next_guest.sync(frame, text_id(Slot::Text(2)));
         self.notes.sync(frame, text_id(Slot::Text(3)));
+        self.cues.sync(frame, text_id(Slot::Text(4)));
         for (row_index, row) in self.rows.iter_mut().enumerate() {
             row.segment.sync(
                 frame,
@@ -236,7 +242,8 @@ impl View {
                     Slot::Text(0) => self.title.apply_remote(text),
                     Slot::Text(1) => self.playing.apply_remote(text),
                     Slot::Text(2) => self.next_guest.apply_remote(text),
-                    Slot::Text(_) => self.notes.apply_remote(text),
+                    Slot::Text(3) => self.notes.apply_remote(text),
+                    Slot::Text(_) => self.cues.apply_remote(text),
                     Slot::Cell { row, column: 0 } => self.rows[row].segment.apply_remote(text),
                     Slot::Cell { row, column: 1 } => self.rows[row].minutes.apply_remote(text),
                     Slot::Cell { row, .. } => self.rows[row].priority.apply_remote(text),
@@ -260,8 +267,12 @@ impl View {
 
     fn read_phase(&mut self, reader: &mut Reader, now: u64) {
         if let (Some(phase), Some(left_ms)) = (reader.read_u8(), reader.read_u32()) {
-            self.phase = phase.min(PHASE_ANGRY);
-            self.phase_ends = now + u64::from(left_ms) * 1000;
+            self.phase = phase.min(PHASE_CHAOS);
+            self.phase_ends = if left_ms == 0 {
+                0
+            } else {
+                now + u64::from(left_ms) * 1000
+            };
         }
     }
 
@@ -276,6 +287,7 @@ impl View {
         self.playing.pump(frame, ui, Slot::Text(1), now);
         self.next_guest.pump(frame, ui, Slot::Text(2), now);
         self.notes.pump(frame, ui, Slot::Text(3), now);
+        self.cues.pump(frame, ui, Slot::Text(4), now);
         for (row_index, row) in self.rows.iter_mut().enumerate() {
             row.segment.pump(
                 frame,
@@ -312,6 +324,7 @@ impl View {
         self.playing.remember_shown();
         self.next_guest.remember_shown();
         self.notes.remember_shown();
+        self.cues.remember_shown();
         for row in self.rows.iter_mut() {
             row.segment.remember_shown();
             row.minutes.remember_shown();
@@ -675,6 +688,7 @@ fn keep_live(ui: &mut Ui, app: &mut App, now: u64) {
 #[cold]
 #[inline(never)]
 fn init(app: &mut App) {
+    app.live.reserve(STREAM_BUFFER_BYTES);
     for slider in app.view.sliders.iter_mut() {
         slider.action.reserve(ACTION_BUFFER_BYTES);
     }
@@ -685,6 +699,7 @@ fn init(app: &mut App) {
     app.view.playing.meta.reserve();
     app.view.next_guest.meta.reserve();
     app.view.notes.meta.reserve();
+    app.view.cues.meta.reserve();
     for row in app.view.rows.iter_mut() {
         row.segment.meta.reserve();
         row.minutes.meta.reserve();
@@ -829,8 +844,8 @@ fn write_phase_word(ui: &mut Ui, view: &View, now: u64) {
     let motion = PHASE_MOTION[usize::from(view.phase)];
     let color = match view.phase {
         PHASE_CALM => ui.theme.success,
-        PHASE_ANGRY => ui.theme.danger,
-        _ => ui.theme.warning,
+        PHASE_ANGRY => ui.theme.warning,
+        _ => ui.theme.danger,
     };
     let (grow, next_pulse) = step_wave(now, motion.pulse_us, motion.pulse_px);
     let (shake, next_shake) = step_wave(now, motion.shake_us, 2 * motion.shake_px);
@@ -870,16 +885,21 @@ fn step_wave(now: u64, period_us: u64, height: u16) -> (u16, Option<u64>) {
 }
 
 fn write_countdown(ui: &mut Ui, view: &View, now: u64) {
-    let next = PHASE_NAMES[usize::from((view.phase + 1) % 3)];
-    let left = view.phase_ends.saturating_sub(now);
-    let seconds = left.div_ceil(SECOND_US);
-    if left > 0 {
-        ui.request_redraw_at(view.phase_ends - (seconds - 1) * SECOND_US);
-    }
     ui.row(Style::new().w(COUNTDOWN_W), |ui| {
-        if view.has_data {
-            ui.text(Style::new(), (next, " in ", seconds as u32, " s"));
+        if !view.has_data {
+            return;
         }
+        if view.phase_ends == 0 {
+            ui.text(ui.style_text_muted(), "pinned");
+            return;
+        }
+        let next = PHASE_NAMES[usize::from((view.phase + 1) % 3)];
+        let left = view.phase_ends.saturating_sub(now);
+        let seconds = left.div_ceil(SECOND_US);
+        if left > 0 {
+            ui.request_redraw_at(view.phase_ends - (seconds - 1) * SECOND_US);
+        }
+        ui.text(Style::new(), (next, " in ", seconds as u32, " s"));
     });
 }
 
@@ -916,11 +936,13 @@ fn write_texts(ui: &mut Ui, view: &mut View, now: u64) {
     write_text_row(ui, &mut view.playing.buf, 1);
     write_text_row(ui, &mut view.next_guest.buf, 2);
     write_text_row(ui, &mut view.notes.buf, 3);
+    write_text_row(ui, &mut view.cues.buf, 4);
     let reasons = [
         &view.title.meta.reason,
         &view.playing.meta.reason,
         &view.next_guest.meta.reason,
         &view.notes.meta.reason,
+        &view.cues.meta.reason,
     ];
     let shown = reasons.into_iter().enumerate().find(|(_, reason)| reason.is_shown(now));
     let width = LABEL_W + TEXT_GAP + FIELD_W;
@@ -929,7 +951,7 @@ fn write_texts(ui: &mut Ui, view: &mut View, now: u64) {
 
 fn prepare_text_row(ui: &Ui, index: usize) -> (Style, Style) {
     let which = Slot::Text(index);
-    let is_area = index == 3;
+    let is_area = index >= 3;
     let row = if is_area {
         Style::new()
     } else {

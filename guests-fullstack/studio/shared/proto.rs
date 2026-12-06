@@ -2,8 +2,8 @@
 
 pub(crate) const SLIDER_COUNT: usize = 4;
 pub(crate) const TOGGLE_COUNT: usize = 4;
-pub(crate) const TEXT_COUNT: usize = 4;
-pub(crate) const ROW_COUNT: usize = 5;
+pub(crate) const TEXT_COUNT: usize = 5;
+pub(crate) const ROW_COUNT: usize = 7;
 pub(crate) const EDIT_COLUMN_COUNT: usize = 3;
 pub(crate) const COMPUTED_COLUMN_COUNT: usize = 3;
 pub(crate) const SLOT_SLIDER: u8 = 0;
@@ -12,13 +12,19 @@ pub(crate) const SLOT_TEXT: u8 = SLOT_TOGGLE + TOGGLE_COUNT as u8;
 pub(crate) const SLOT_CELL: u8 = SLOT_TEXT + TEXT_COUNT as u8;
 pub(crate) const SLOT_COUNT: u8 = SLOT_CELL + (ROW_COUNT * EDIT_COLUMN_COUNT) as u8;
 pub(crate) const SLIDER_MAX: u16 = 1000;
-pub(crate) const TEXT_MAX_BYTES: [usize; TEXT_COUNT] = [80, 60, 40, 400];
+pub(crate) const TEXT_MAX_BYTES: [usize; TEXT_COUNT] = [80, 60, 40, 400, 400];
 pub(crate) const CELL_MAX_BYTES: [usize; EDIT_COLUMN_COUNT] = [32, 3, 1];
 pub(crate) const MINUTES_MAX: u16 = 240;
 pub(crate) const PRIORITY_MAX: u16 = 5;
 pub(crate) const SLIDER_NAMES: [&str; SLIDER_COUNT] = ["Music volume", "Mic gain", "Camera zoom", "Overlay opacity"];
 pub(crate) const TOGGLE_NAMES: [&str; TOGGLE_COUNT] = ["On air", "Chat overlay", "Captions", "Mute alerts"];
-pub(crate) const TEXT_NAMES: [&str; TEXT_COUNT] = ["Stream title", "Now playing", "Next guest", "Producer notes"];
+pub(crate) const TEXT_NAMES: [&str; TEXT_COUNT] = [
+    "Stream title",
+    "Now playing",
+    "Next guest",
+    "Producer notes",
+    "Show cues",
+];
 pub(crate) const EDIT_COLUMN_NAMES: [&str; EDIT_COLUMN_COUNT] = ["Segment", "Minutes", "Priority"];
 pub(crate) const COMPUTED_COLUMN_NAMES: [&str; COMPUTED_COLUMN_COUNT] = ["Starts", "Ends", "Share"];
 pub(crate) const MSG_SNAPSHOT: u8 = 1;
@@ -28,10 +34,10 @@ pub(crate) const MSG_VISITORS: u8 = 4;
 pub(crate) const MSG_PHASE: u8 = 5;
 pub(crate) const MSG_BOT_REFUSED: u8 = 6;
 pub(crate) const PHASE_CALM: u8 = 0;
-pub(crate) const PHASE_CHAOS: u8 = 1;
-pub(crate) const PHASE_ANGRY: u8 = 2;
-pub(crate) const PHASE_NAMES: [&str; 3] = ["Calm", "Chaos", "ANGRY"];
-pub(crate) const PHASE_MS: [u32; 3] = [60_000, 10_000, 5_000];
+pub(crate) const PHASE_ANGRY: u8 = 1;
+pub(crate) const PHASE_CHAOS: u8 = 2;
+pub(crate) const PHASE_NAMES: [&str; 3] = ["Calm", "Angry", "CHAOS"];
+pub(crate) const PHASE_MS: [u32; 3] = [30_000, 10_000, 10_000];
 pub(crate) const CODE_REFUSED: u32 = 422;
 pub(crate) const CODE_RATE_LIMITED: u32 = 429;
 pub(crate) const CODE_BAD_REQUEST: u32 = 400;

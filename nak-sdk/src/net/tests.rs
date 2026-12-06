@@ -932,15 +932,22 @@ fn a_query_under_fetch_holds_its_frames_until_max_hold_us_of_its_send() {
     assert!(!answered.asks_hold);
 }
 
-// Catches `fetch_swr` or an idle frame setting `FRAME_OUTPUT_HOLD`
+// Catches `fetch_swr` that skips the hold of a load without data or holds over kept data, and an idle frame that holds
 #[test]
-fn fetch_swr_and_a_frame_without_a_query_do_not_hold() {
+fn fetch_swr_holds_only_a_load_without_data_and_a_frame_without_a_query_does_not_hold() {
     let _guest = start_guest();
     let mut query = Query::new();
-    let swr = run(SEND_AT_US, &[], |ui| query.fetch_swr(ui, "/items"));
-    assert_eq!(swr.sqes.len(), 1);
-    assert!(!swr.asks_hold);
-    let plain = run(SEND_AT_US + 1, &[], |_| {});
+    let first = run(SEND_AT_US, &[], |ui| query.fetch_swr(ui, "/items"));
+    assert_eq!(first.sqes.len(), 1);
+    assert!(first.asks_hold);
+    let answered = run(SEND_AT_US + 1, &[answer(&first.sqes[0], b"[1]")], |ui| {
+        query.fetch_swr(ui, "/items")
+    });
+    assert!(!answered.asks_hold);
+    let changed = run(SEND_AT_US + 2, &[], |ui| query.fetch_swr(ui, "/items?page=2"));
+    assert_eq!(changed.sqes.len(), 1);
+    assert!(!changed.asks_hold);
+    let plain = run(SEND_AT_US + 3, &[], |_| {});
     assert!(!plain.asks_hold);
 }
 
@@ -977,21 +984,23 @@ fn a_query_whose_data_stays_on_screen_does_not_hold() {
     assert!(!refresh.asks_hold);
 }
 
-// Catches `fetch` holding the frame when joining an identical request already sent by `fetch_swr`
+// Catches `fetch` that sends again or opens a new hold window when joining an identical request already sent by `fetch_swr`
 #[test]
-fn a_fetch_of_a_request_that_a_fetch_swr_already_sent_does_not_hold() {
+fn a_fetch_of_a_request_that_a_fetch_swr_already_sent_holds_within_the_window_of_that_send() {
     let _guest = start_guest();
     let mut search = Query::new();
     run(SEND_AT_US, &[], |ui| search.fetch_swr(ui, "/search"));
     let same = run(SEND_AT_US + 1, &[], |ui| search.fetch(ui, "/search"));
     assert!(same.sqes.is_empty());
-    assert!(!same.asks_hold);
+    assert!(same.asks_hold);
+    let late = run(SEND_AT_US + MAX_HOLD_US, &[], |ui| search.fetch(ui, "/search"));
+    assert!(!late.asks_hold);
 }
 
-// Catches a stale retry resetting its hold window on every waiting frame, or a changed `fetch` after `fetch_swr` keeping
-// `MARK_KEEPS_DATA` while waiting for SQE room and skipping its hold
+// Catches a stale retry resetting its hold window on every waiting frame, or a changed `fetch` after `fetch_swr` that
+// skips its hold while waiting for SQE room
 #[test]
-fn a_request_that_waits_holds_from_its_first_wait_with_the_mark_of_its_own_fetch() {
+fn a_request_that_waits_holds_from_its_first_wait_and_a_changed_fetch_after_fetch_swr_holds() {
     let _guest = start_guest();
     let mut retry = Query::new();
     let sent = run(SEND_AT_US, &[], |ui| retry.fetch(ui, "/a"));

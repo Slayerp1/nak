@@ -180,7 +180,7 @@ pub(super) fn write_slot(index: usize, slot: Slot) {
 /// `MAX_HOLD_US` of when the request started.
 pub(super) fn request_hold(slot: &Slot, now: u64) {
     let is_open = matches!(slot.state, STATE_WAITING | STATE_IN_FLIGHT);
-    let shows_data = slot.payload.holds() == HOLDS_DATA || slot.marks & MARK_KEEPS_DATA != 0;
+    let shows_data = slot.payload.holds() == HOLDS_DATA;
     if is_open && !shows_data && now.saturating_sub(slot.time_us) < MAX_HOLD_US {
         // @SAFETY A guest runs on one thread, and `run_frame` reads `FINISH_FRAME` only after `render` returns
         unsafe {

@@ -45,24 +45,25 @@ impl Query {
     }
 
     /// Declares `request` for this frame, cancelling any different in-flight request and clearing previous [`Query::data`]
-    /// when the request changes. While waiting for room or in flight without existing `Ok` data on screen, requests
-    /// `FRAME_OUTPUT_HOLD` so the Host holds the previous frame for `clamp(rtt + 40 ms, 100 ms, 250 ms)` (capped at
-    /// `MAX_HOLD_US`) from when the request started so fast responses skip the loading state. Refreshes after
-    /// [`Query::invalidate`] keep existing `Ok` data visible without holding. The Host holds only a frame that answers
-    /// a click, a key, a pointer button, or a navigation and the frame right after it (the opening frame of a load
-    /// stays unheld), and shows the loading state of a frame that a timer or another answer runs at once.
+    /// when the request changes. While waiting for room or in flight without existing `Ok` data on screen, it requests
+    /// `FRAME_OUTPUT_HOLD` for up to `clamp(rtt + 40 ms, 100 ms, 250 ms)`, so fast responses skip the loading state. On
+    /// an app load after the opening frame of the window, the Host keeps the loading page or the previous View on screen
+    /// until the first frame that does not hold. Inside a running app, it holds the previous frame when a click, a key, a
+    /// pointer button, or a navigation triggered it, and the frame right after it. A load ready before the opening frame
+    /// of the window shows at once. Refreshes after [`Query::invalidate`] keep existing `Ok` data visible without
+    /// holding, and frames woken by a timer or another response show their loading state at once.
     pub fn fetch<'a>(&mut self, ui: &mut Ui, request: impl IntoRequest<'a>) {
         self.fetch_with(ui, request.into_request(), false);
-        if let Some(index) = self.find() {
-            request_hold(&read_slot(index), read_frame_us());
-        }
+        self.request_hold_without_data();
     }
 
-    /// Declares `request` without holding the frame, keeping the previous `Ok` [`Query::data`] visible across request
-    /// changes and errors until a new `Ok` response arrives. Suited to live search boxes, filters, and controls where
-    /// stale results stay interactive while updated data loads.
+    /// Declares `request` while keeping previous `Ok` [`Query::data`] visible across request changes and errors until a
+    /// new `Ok` response arrives. While it holds no `Ok` data, as at its first load, it requests `FRAME_OUTPUT_HOLD` like
+    /// [`Query::fetch`]. Once `Ok` data is on screen, request changes and refreshes do not hold. Suited to live search
+    /// boxes, filters, and controls where stale results stay interactive while updated data loads.
     pub fn fetch_swr<'a>(&mut self, ui: &mut Ui, request: impl IntoRequest<'a>) {
         self.fetch_with(ui, request.into_request(), true);
+        self.request_hold_without_data();
     }
 
     /// Marks the current request stale so the next [`Query::fetch`] or [`Query::fetch_swr`] dispatches it again while
@@ -245,6 +246,12 @@ impl Query {
         match self.options & OPTION_CLASS {
             0 => find_class(DEFAULT_QUERY_BYTES).unwrap_or(0),
             class => usize::from(class) - 1,
+        }
+    }
+
+    fn request_hold_without_data(&self) {
+        if let Some(index) = self.find() {
+            request_hold(&read_slot(index), read_frame_us());
         }
     }
 }

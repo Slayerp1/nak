@@ -7,17 +7,19 @@
 //! [`NetError`] (including [`TransportError::NoNetworkOrigin`] when an app is opened from a local `.nak` file without
 //! `nakd`). Call [`Query::fetch`] in every `render` that displays the data, inspect [`Query::data`],
 //! [`Query::is_loading`], [`Query::error`], and [`Query::error_body`] in the same frame, and the Host runs `render`
-//! again once the response arrives. When a fresh or changed [`Query::fetch`] has not yet produced `Ok` data, it sets
-//! `FRAME_OUTPUT_HOLD` so the Host holds the previous frame for `clamp(rtt + 40 ms, 100 ms, 250 ms)` when triggered by
-//! a click, key, pointer button, or navigation (and the frame right after it), skipping a loading flash on fast
-//! responses. The opening frame of a load is not held, and refreshes triggered by [`Query::invalidate`] keep existing
-//! `Ok` data visible without holding. Set `prefetch_route = true` in `nak_main!` to let `nakd` send the initial route's
-//! `Query` reply alongside the app image.
+//! again once the response arrives. While [`Query::fetch`] has no `Ok` data on screen, it sets `FRAME_OUTPUT_HOLD` for
+//! up to `clamp(rtt + 40 ms, 100 ms, 250 ms)`, so fast responses skip a loading flash. On an app load after the opening
+//! frame of the window, the Host keeps the loading page or the previous View on screen until the first frame that does
+//! not hold. Inside a running app, it holds the previous frame when a click, key, pointer button, or navigation
+//! triggered it, and the frame right after it. A load ready before the opening frame of the window shows at once, and
+//! refreshes triggered by [`Query::invalidate`] keep existing `Ok` data visible without holding. Set
+//! `prefetch_route = true` in `nak_main!` to let `nakd` send the initial route's `Query` reply alongside the app image.
 //!
-//! Reach for [`Query::fetch_swr`] on search boxes, filters, and controls whose request changes frequently and should
-//! keep previous `Ok` data interactive on screen while the updated response loads (without holding the frame). For
-//! fields that save while the user types, keep one [`Action`] per field alongside a dirty flag in `App`, poll
-//! [`Action::take_completed`] ahead of [`Action::send`], and clear the dirty flag once `send` returns `true`.
+//! Reach for [`Query::fetch_swr`] on search boxes, filters, and controls whose request changes frequently. It holds
+//! like [`Query::fetch`] while it has no `Ok` data, then keeps previous `Ok` data interactive on screen without holding
+//! while updated responses load. For fields that save while the user types, keep one [`Action`] per field alongside a
+//! dirty flag in `App`, poll [`Action::take_completed`] ahead of [`Action::send`], and clear the dirty flag once `send`
+//! returns `true`.
 //!
 //! Each active handle allocates a 32 KiB receive buffer from the persistent heap on its first request (or the size set
 //! by `reserve`), and up to 256 handles can hold slots at once. Because `nak_main!` defaults `heap_size` to 1 MB

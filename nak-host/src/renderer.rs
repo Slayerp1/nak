@@ -718,14 +718,12 @@ impl Renderer {
         self.wait_us
     }
 
-    pub fn get_present_mode_name(&self) -> &'static str {
-        match self.present_mode {
-            vk::PresentModeKHR::MAILBOX => "MAILBOX",
-            vk::PresentModeKHR::FIFO => "FIFO",
-            vk::PresentModeKHR::IMMEDIATE => "IMMEDIATE",
-            vk::PresentModeKHR::FIFO_RELAXED => "FIFO_RELAXED",
-            _ => "other",
-        }
+    pub fn get_present_mode_name(&self, is_paced: bool) -> &'static str {
+        format_present_mode_name(self.present_mode, is_paced)
+    }
+
+    pub fn is_mailbox_mode(&self) -> bool {
+        self.present_mode == vk::PresentModeKHR::MAILBOX
     }
 
     pub fn has_fifo_swapchain(&self) -> bool {
@@ -1263,5 +1261,42 @@ fn create_surface(
             }
             _ => Err(RendererError::UnsupportedWindowSystem),
         }
+    }
+}
+
+fn format_present_mode_name(mode: vk::PresentModeKHR, is_paced: bool) -> &'static str {
+    match mode {
+        vk::PresentModeKHR::MAILBOX if is_paced => "MAILBOX (paced)",
+        vk::PresentModeKHR::MAILBOX => "MAILBOX",
+        vk::PresentModeKHR::FIFO => "FIFO",
+        vk::PresentModeKHR::IMMEDIATE => "IMMEDIATE",
+        vk::PresentModeKHR::FIFO_RELAXED => "FIFO_RELAXED",
+        _ => "other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Catches a paced MAILBOX label that looks identical to unpaced MAILBOX, or a non-MAILBOX mode that shows as paced.
+    #[test]
+    fn paced_label_applies_only_to_mailbox() {
+        assert_eq!(
+            format_present_mode_name(vk::PresentModeKHR::MAILBOX, true),
+            "MAILBOX (paced)"
+        );
+        assert_eq!(
+            format_present_mode_name(vk::PresentModeKHR::MAILBOX, false),
+            "MAILBOX"
+        );
+        assert_eq!(
+            format_present_mode_name(vk::PresentModeKHR::FIFO, true),
+            "FIFO"
+        );
+        assert_eq!(
+            format_present_mode_name(vk::PresentModeKHR::IMMEDIATE, true),
+            "IMMEDIATE"
+        );
     }
 }

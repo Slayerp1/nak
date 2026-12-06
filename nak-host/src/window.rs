@@ -519,8 +519,8 @@ impl App {
         if frame.cycle_present_mode
             && let Some(window) = &self.window
         {
-            self.present_mode_is_automatic = false;
             renderer.cycle_present_mode();
+            self.present_mode_is_automatic = PACES_REDRAW && renderer.is_mailbox_mode();
             window.request_redraw();
         }
         if self.present_mode_is_automatic
@@ -534,7 +534,8 @@ impl App {
             renderer.set_present_mode(vk::PresentModeKHR::FIFO);
             self.present_mode_is_automatic = false;
         }
-        let present_mode = renderer.get_present_mode_name();
+        let present_mode =
+            renderer.get_present_mode_name(PACES_REDRAW && self.present_mode_is_automatic);
         let frame_us = calculate_elapsed_us(frame_started) - wait_us;
         match outcome {
             FrameOutcome::Presented => {

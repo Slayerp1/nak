@@ -6,6 +6,7 @@ use std::fs;
 use std::mem::offset_of;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::Once;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -19,6 +20,7 @@ use nak_abi::nak_file::{
 use nak_abi::wire::{Flight1RequestHeader, NAK1_WIRE_VERSION, REQ_FLAG_0RTT, RequestHeader, WIRE_OP_OPEN_APP};
 use nak_pack::{PublisherKeyFile, parse_publisher_key_file, rotate_key};
 
+use crate::os::raise_open_file_limit;
 use crate::startup::{ServerLimits, ServerSizing};
 
 pub(crate) const PUBLISHER_KEY: [u8; 32] = [0x15; 32];
@@ -31,6 +33,7 @@ const TEST_ROUTER_WORKERS: usize = 2;
 const NOP: [u8; 4] = [0x13, 0, 0, 0];
 
 static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
+static RAISED_NOFILE: Once = Once::new();
 
 pub(crate) struct TempDir {
     path: PathBuf,
@@ -38,6 +41,7 @@ pub(crate) struct TempDir {
 
 impl TempDir {
     pub(crate) fn create(label: &str) -> Self {
+        ensure_test_file_limit();
         let serial = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
         let path = env::temp_dir().join(format!("nakd-{}-{label}-{serial}", process::id()));
         let _ = fs::remove_dir_all(&path);
@@ -69,6 +73,7 @@ pub(crate) fn build_test_sizing(limits: &ServerLimits) -> ServerSizing {
 }
 
 pub(crate) fn build_test_sizing_for(limits: &ServerLimits, io_workers: usize) -> ServerSizing {
+    ensure_test_file_limit();
     ServerSizing::calculate(limits, 1, io_workers, 2, None, TEST_ROUTER_WORKERS, 1).unwrap()
 }
 
@@ -190,4 +195,10 @@ fn build_image_of_code(
     .concat();
     header.signature = signing_key.sign(&message).to_bytes();
     [bytemuck::bytes_of(&header), code, &tlv].concat()
+}
+
+fn ensure_test_file_limit() {
+    RAISED_NOFILE.call_once(|| {
+        let _ = raise_open_file_limit();
+    });
 }

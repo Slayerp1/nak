@@ -19,6 +19,7 @@ use nak_pack::{
 use nak_transport::{DelegationCheckError, VerifiedDelegation, verify_delegation};
 
 use crate::catalog::{Catalog, read_single_file_stem};
+use crate::os::raise_open_file_limit;
 use crate::static_files::StaticDir;
 use crate::upstream::Upstreams;
 
@@ -170,6 +171,7 @@ impl Site {
     /// Validates `options`, loads the delegation and `.nak` catalog, and checks `--upstream` and `--static` specs
     /// against `now_secs` (Unix epoch seconds).
     pub fn prepare(options: &ServeOptions, now_secs: u64) -> Result<Self, String> {
+        let _ = raise_open_file_limit();
         options.limits.validate()?;
         let Some(&first_bind) = options.binds.first() else {
             return Err("at least one --bind address is required".to_owned());

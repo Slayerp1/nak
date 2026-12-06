@@ -4,10 +4,9 @@ use std::time::Duration;
 use quinn_proto::{ClientConfig, ReadError};
 
 use nak_abi::wire::{
-    ERR_VIEW_CLOSED, MAX_RESPONSE_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, OUTCOME_APP_ERROR,
-    OUTCOME_GATEWAY_ERROR, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_PROTOCOL_ERROR,
-    TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
-    WIRE_OP_STREAM, validate_upstream_request_header,
+    ERR_VIEW_CLOSED, MAX_RESPONSE_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, OUTCOME_APP_ERROR, OUTCOME_GATEWAY_ERROR,
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_TIMEOUT,
+    TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_STREAM, validate_upstream_request_header,
 };
 
 use super::memory::{count_parked_bodies, fill_memory_of_another_ip, fill_share_of_address};
@@ -26,10 +25,8 @@ const TEST_RESPONSE_CAP: u32 = 256 * 1024;
 #[test]
 fn a_prefix_sends_its_requests_upstream_and_the_rest_of_its_app_reads_files_or_answers_not_found() {
     for transport in [Transport::Quic, Transport::Tcp] {
-        let mut harness = Harness::with_upstreams(
-            ServerLimits::default(),
-            &["hello:/api=127.0.0.1:9001", "[::1]:9002"],
-        );
+        let mut harness =
+            Harness::with_upstreams(ServerLimits::default(), &["hello:/api=127.0.0.1:9001", "[::1]:9002"]);
         std::fs::create_dir_all(harness.dir.path().join("hello/api")).unwrap();
         harness.dir.write("hello/api/hidden.txt", b"hidden");
         harness.dir.write("hello/apix", b"apix file");
@@ -38,21 +35,13 @@ fn a_prefix_sends_its_requests_upstream_and_the_rest_of_its_app_reads_files_or_a
         let routed: [(u8, &[u8], &[u8], &str); 6] = [
             (WIRE_OP_QUERY, b"hello", b"/api", "127.0.0.1:9001"),
             (WIRE_OP_QUERY, b"hello", b"/api/feed?x=1", "127.0.0.1:9001"),
-            (
-                WIRE_OP_QUERY,
-                b"hello",
-                b"/api/hidden.txt",
-                "127.0.0.1:9001",
-            ),
+            (WIRE_OP_QUERY, b"hello", b"/api/hidden.txt", "127.0.0.1:9001"),
             (WIRE_OP_QUERY, b"", b"/root.txt", "[::1]:9002"),
             (WIRE_OP_ACTION, b"", b"/pay", "[::1]:9002"),
             (WIRE_OP_STREAM, b"", b"/chat", "[::1]:9002"),
         ];
         for (op, slug, path, address) in routed {
-            let row = format!(
-                "{transport:?} {op} {slug:?} {}",
-                String::from_utf8_lossy(path)
-            );
+            let row = format!("{transport:?} {op} {slug:?} {}", String::from_utf8_lossy(path));
             let mut client = Client::connect(&mut harness, transport);
             let key = client.send(&mut harness, &build_request(op, slug, path, b"", 0));
             let id = harness.dial_upstream();
@@ -70,21 +59,9 @@ fn a_prefix_sends_its_requests_upstream_and_the_rest_of_its_app_reads_files_or_a
         }
         let files: [(u8, &[u8], Vec<u8>); 4] = [
             (WIRE_OP_QUERY, b"/apix", build_unary_ok(b"apix file")),
-            (
-                WIRE_OP_QUERY,
-                b"/absent",
-                build_gateway_error(TRANSPORT_ERR_NOT_FOUND),
-            ),
-            (
-                WIRE_OP_ACTION,
-                b"/pay",
-                build_gateway_error(TRANSPORT_ERR_NOT_FOUND),
-            ),
-            (
-                WIRE_OP_STREAM,
-                b"/chat",
-                build_gateway_error(TRANSPORT_ERR_NOT_FOUND),
-            ),
+            (WIRE_OP_QUERY, b"/absent", build_gateway_error(TRANSPORT_ERR_NOT_FOUND)),
+            (WIRE_OP_ACTION, b"/pay", build_gateway_error(TRANSPORT_ERR_NOT_FOUND)),
+            (WIRE_OP_STREAM, b"/chat", build_gateway_error(TRANSPORT_ERR_NOT_FOUND)),
         ];
         for (op, path, expected) in files {
             let request = build_request(op, b"hello", path, b"", 0);
@@ -108,8 +85,7 @@ fn a_prefix_sends_its_requests_upstream_and_the_rest_of_its_app_reads_files_or_a
 }
 
 #[test]
-fn the_folders_that_the_upstreams_take_over_answer_not_found_on_every_static_path_that_reaches_them()
- {
+fn the_folders_that_the_upstreams_take_over_answer_not_found_on_every_static_path_that_reaches_them() {
     let mut harness = Harness::with_upstreams(
         ServerLimits::default(),
         &["hello:/api=127.0.0.1:9001", "large=127.0.0.1:9003"],
@@ -149,13 +125,10 @@ fn the_folders_that_the_upstreams_take_over_answer_not_found_on_every_static_pat
 #[test]
 fn an_app_folder_that_is_a_link_reaches_the_hidden_folder_of_another_app_and_finds_it_hidden() {
     for (real, link) in [("hello", "large"), ("large", "hello")] {
-        let mut harness =
-            Harness::with_upstreams(ServerLimits::default(), &["hello:/api=127.0.0.1:9001"]);
+        let mut harness = Harness::with_upstreams(ServerLimits::default(), &["hello:/api=127.0.0.1:9001"]);
         let dir = harness.dir.path().to_owned();
         std::fs::create_dir_all(dir.join(real).join("api")).unwrap();
-        harness
-            .dir
-            .write(&format!("{real}/api/hidden.txt"), b"hidden");
+        harness.dir.write(&format!("{real}/api/hidden.txt"), b"hidden");
         harness.dir.write(&format!("{real}/beside.txt"), b"beside");
         link_folder(&dir.join(link), &dir.join(real));
         let not_found = build_gateway_error(TRANSPORT_ERR_NOT_FOUND);
@@ -226,10 +199,7 @@ fn the_forwarded_request_carries_the_path_verbatim_the_client_ip_and_the_early_m
             b"127.0.0.1",
         ]
         .concat();
-        assert_eq!(
-            &forwarded[path_end..meta_end],
-            &[client_meta, &gateway].concat()[..]
-        );
+        assert_eq!(&forwarded[path_end..meta_end], &[client_meta, &gateway].concat()[..]);
         assert_eq!(&forwarded[meta_end..], body);
         assert_eq!(header.body_len as usize, body.len());
         let up = build_reply(OUTCOME_OK, CONTENT_BYTES, 7, b"ok");
@@ -239,17 +209,11 @@ fn the_forwarded_request_carries_the_path_verbatim_the_client_ip_and_the_early_m
     let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
     let mut warm = harness.connect_quic(config.clone());
     assert!(matches!(
-        harness.ask_quic(
-            &mut warm,
-            &build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0)
-        ),
+        harness.ask_quic(&mut warm, &build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0)),
         Reply::Bytes(_)
     ));
     let mut early = harness.start_quic(config);
-    let stream = early.write(
-        &mark_early(build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0)),
-        true,
-    );
+    let stream = early.write(&mark_early(build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0)), true);
     harness.pump_quic(&mut early);
     assert!(early.connection.accepted_0rtt());
     let id = harness.dial_upstream();
@@ -364,10 +328,7 @@ fn an_upstream_that_fails_before_or_after_its_head_answers_a_gateway_error_or_re
         } in &rows
         {
             let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
-            assert_eq!(
-                harness.core.jobs.upstreams.max_response_len,
-                MAX_RESPONSE_LEN
-            );
+            assert_eq!(harness.core.jobs.upstreams.max_response_len, MAX_RESPONSE_LEN);
             harness.core.jobs.upstreams.max_response_len = TEST_RESPONSE_CAP;
             let mut client = Client::connect(&mut harness, transport);
             let key = client.send(&mut harness, request);
@@ -396,10 +357,7 @@ fn an_upstream_that_fails_before_or_after_its_head_answers_a_gateway_error_or_re
                 is_failure,
                 "{row} {summary:?}"
             );
-            assert!(
-                !harness.core.jobs.upstreams.conns.contains_key(&id),
-                "{row}"
-            );
+            assert!(!harness.core.jobs.upstreams.conns.contains_key(&id), "{row}");
         }
 
         let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
@@ -407,9 +365,7 @@ fn an_upstream_that_fails_before_or_after_its_head_answers_a_gateway_error_or_re
         let key = client.send(&mut harness, &query);
         let id = harness.find_dial();
         let refused = io::Error::from(ErrorKind::ConnectionRefused);
-        harness
-            .core
-            .handle_upstream_failed(id, &refused, harness.now);
+        harness.core.handle_upstream_failed(id, &refused, harness.now);
         assert_eq!(
             client.read(&mut harness, key),
             Seen::Done(build_gateway_error(TRANSPORT_ERR_UPSTREAM_UNAVAILABLE)),
@@ -417,10 +373,10 @@ fn an_upstream_that_fails_before_or_after_its_head_answers_a_gateway_error_or_re
         );
         let summary = harness.take_summary();
         assert!(
-            summary.iter().any(
-                |line| line.starts_with("upstream 127.0.0.1:9001 failed 1 time")
-                    && line.contains(&refused.to_string())
-            ),
+            summary
+                .iter()
+                .any(|line| line.starts_with("upstream 127.0.0.1:9001 failed 1 time")
+                    && line.contains(&refused.to_string())),
             "{summary:?}"
         );
     }
@@ -431,10 +387,7 @@ fn an_eof_ends_a_live_stream_and_a_unary_body_of_unknown_length_with_a_fin_and_w
     let mut unknown = build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"");
     unknown[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
     let past_cap = vec![3u8; TEST_RESPONSE_CAP as usize + 1];
-    let rows: [(u8, &[u8]); 2] = [
-        (WIRE_OP_QUERY, b"partial body"),
-        (WIRE_OP_STREAM, &past_cap),
-    ];
+    let rows: [(u8, &[u8]); 2] = [(WIRE_OP_QUERY, b"partial body"), (WIRE_OP_STREAM, &past_cap)];
     for transport in [Transport::Quic, Transport::Tcp] {
         for (op, body) in rows {
             let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
@@ -444,10 +397,7 @@ fn an_eof_ends_a_live_stream_and_a_unary_body_of_unknown_length_with_a_fin_and_w
             let id = harness.dial_upstream();
             harness.write_upstream(id);
             let reply = [unknown.as_slice(), body].concat();
-            assert!(matches!(
-                client.relay(&mut harness, key, id, &reply),
-                Seen::Open(_)
-            ));
+            assert!(matches!(client.relay(&mut harness, key, id, &reply), Seen::Open(_)));
             assert_eq!(
                 client.end_with_eof(&mut harness, key, id),
                 Seen::Done(reply),
@@ -459,8 +409,7 @@ fn an_eof_ends_a_live_stream_and_a_unary_body_of_unknown_length_with_a_fin_and_w
 }
 
 #[test]
-fn a_response_that_completes_while_the_body_still_writes_stops_the_write_and_an_early_head_keeps_the_body_counted()
- {
+fn a_response_that_completes_while_the_body_still_writes_stops_the_write_and_an_early_head_keeps_the_body_counted() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
         let body = vec![5u8; BODY_16_MIB];
@@ -469,18 +418,13 @@ fn a_response_that_completes_while_the_body_still_writes_stops_the_write_and_an_
         let key = client.send(&mut harness, &request);
         let id = harness.dial_upstream();
         let mut taken = Vec::new();
-        let state = harness.core.poll_upstream_bytes(
-            id,
-            &mut CappedWriter::new(&mut taken, 1 << 20),
-            harness.now,
-        );
+        let state = harness
+            .core
+            .poll_upstream_bytes(id, &mut CappedWriter::new(&mut taken, 1 << 20), harness.now);
         assert_eq!(state, UpstreamState::Blocked);
         let unwritten = request.len() - taken.len();
         let head = build_reply(OUTCOME_OK, 0, 0, b"done");
-        assert_eq!(
-            harness.feed_upstream(id, &head[..RESPONSE_SIZE]),
-            RESPONSE_SIZE
-        );
+        assert_eq!(harness.feed_upstream(id, &head[..RESPONSE_SIZE]), RESPONSE_SIZE);
         assert!(
             harness.core.shared().memory_used() >= unwritten,
             "{transport:?} the unwritten part of the body stays counted"
@@ -495,14 +439,9 @@ fn a_response_that_completes_while_the_body_still_writes_stops_the_write_and_an_
             !harness.core.jobs.upstreams.conns.contains_key(&id),
             "{transport:?} the last byte closes the socket before the client reads it"
         );
-        assert!(
-            harness.core.shared().memory_used() < 1 << 20,
-            "{transport:?}"
-        );
+        assert!(harness.core.shared().memory_used() < 1 << 20, "{transport:?}");
         assert_eq!(
-            harness
-                .core
-                .poll_upstream_bytes(id, &mut Vec::new(), harness.now),
+            harness.core.poll_upstream_bytes(id, &mut Vec::new(), harness.now),
             UpstreamState::Closed
         );
         assert_eq!(client.read(&mut harness, key), Seen::Done(head.clone()));
@@ -517,67 +456,46 @@ fn a_write_error_drops_the_request_and_a_response_already_sent_still_reaches_the
             let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
             let body = vec![9u8; 1 << 20];
             let mut client = Client::connect(&mut harness, transport);
-            let key = client.send(
-                &mut harness,
-                &build_upload(WIRE_OP_ACTION, b"/upload", &body),
-            );
+            let key = client.send(&mut harness, &build_upload(WIRE_OP_ACTION, b"/upload", &body));
             let id = harness.dial_upstream();
             let before = harness.core.shared().memory_used();
             assert!(before >= body.len());
-            let state = harness.core.poll_upstream_bytes(
-                id,
-                &mut FailingWriter(Some(failing.kind())),
-                harness.now,
-            );
+            let state = harness
+                .core
+                .poll_upstream_bytes(id, &mut FailingWriter(Some(failing.kind())), harness.now);
             assert_eq!(state, UpstreamState::ReadOnce);
             assert!(harness.core.shared().memory_used() < before - body.len() / 2);
             let row = format!("{transport:?} a response {has_response}");
             if has_response {
                 let reply = build_reply(OUTCOME_APP_ERROR, 0, 413, b"too large");
-                assert_eq!(
-                    client.relay(&mut harness, key, id, &reply),
-                    Seen::Done(reply),
-                    "{row}"
-                );
+                assert_eq!(client.relay(&mut harness, key, id, &reply), Seen::Done(reply), "{row}");
                 assert!(harness.take_summary().is_empty(), "{row}");
             } else {
                 let would_block = io::Error::from(ErrorKind::WouldBlock);
-                harness
-                    .core
-                    .handle_upstream_failed(id, &would_block, harness.now);
+                harness.core.handle_upstream_failed(id, &would_block, harness.now);
                 assert_eq!(
                     client.read(&mut harness, key),
                     Seen::Done(build_gateway_error(TRANSPORT_ERR_UPSTREAM_UNAVAILABLE)),
                     "{row}"
                 );
                 let summary = harness.take_summary();
-                assert!(
-                    summary[0].contains(&failing.to_string()),
-                    "{row} {summary:?}"
-                );
+                assert!(summary[0].contains(&failing.to_string()), "{row} {summary:?}");
             }
         }
     }
 }
 
 #[test]
-fn a_parked_upstream_read_counts_as_a_reply_read_and_resumes_on_its_client_and_at_the_gate_of_reads()
- {
+fn a_parked_upstream_read_counts_as_a_reply_read_and_resumes_on_its_client_and_at_the_gate_of_reads() {
     let body = vec![4u8; 3 * 64 * 1024];
     let reply = build_reply(OUTCOME_OK, CONTENT_BYTES, 0, &body);
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
         let mut client = Client::connect(&mut harness, transport);
-        let key = client.send(
-            &mut harness,
-            &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0),
-        );
+        let key = client.send(&mut harness, &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0));
         let id = harness.dial_upstream();
         harness.write_upstream(id);
-        assert_eq!(
-            harness.feed_upstream(id, &reply[..RESPONSE_SIZE]),
-            RESPONSE_SIZE
-        );
+        assert_eq!(harness.feed_upstream(id, &reply[..RESPONSE_SIZE]), RESPONSE_SIZE);
 
         let mut filler = harness
             .core
@@ -586,17 +504,9 @@ fn a_parked_upstream_read_counts_as_a_reply_read_and_resumes_on_its_client_and_a
             .unwrap();
         client.read(&mut harness, key);
         filler.sync_memory(harness.core.shared().rules().ip_cap, 0);
-        assert_eq!(
-            harness.core.poll_upstream_read(id, harness.now),
-            0,
-            "{transport:?}"
-        );
+        assert_eq!(harness.core.poll_upstream_read(id, harness.now), 0, "{transport:?}");
         assert!(harness.core.jobs.upstreams.conns[&id].is_parked_at_gate());
-        assert_eq!(
-            harness.core.poll_upstream_read(id, harness.now),
-            0,
-            "{transport:?}"
-        );
+        assert_eq!(harness.core.poll_upstream_read(id, harness.now), 0, "{transport:?}");
         let queued: Vec<String> = harness
             .core
             .shared()
@@ -604,16 +514,9 @@ fn a_parked_upstream_read_counts_as_a_reply_read_and_resumes_on_its_client_and_a
             .into_iter()
             .filter(|line| line.starts_with("queued "))
             .collect();
-        assert_eq!(
-            queued,
-            ["queued 1 operation (reply_read=1)"],
-            "{transport:?}"
-        );
+        assert_eq!(queued, ["queued 1 operation (reply_read=1)"], "{transport:?}");
         let deadline = harness.core.jobs.upstreams.conns[&id].deadline;
-        assert_eq!(
-            deadline, None,
-            "{transport:?} the clock stands while the read waits"
-        );
+        assert_eq!(deadline, None, "{transport:?} the clock stands while the read waits");
         while harness.poll_ready_id().is_some() {}
         filler.sync_memory(0, 0);
         harness.core.resume_memory_paused(harness.now);
@@ -628,11 +531,7 @@ fn a_parked_upstream_read_counts_as_a_reply_read_and_resumes_on_its_client_and_a
             assert_eq!(harness.core.poll_upstream_read(id, harness.now), 0);
             while harness.poll_ready_id().is_some() {}
             client.read(&mut harness, key);
-            assert_eq!(
-                harness.next_ready_upstream(),
-                id,
-                "{transport:?} the client"
-            );
+            assert_eq!(harness.next_ready_upstream(), id, "{transport:?} the client");
         }
         assert_eq!(
             client.relay(&mut harness, key, id, &reply[fed..]),
@@ -646,16 +545,8 @@ fn a_parked_upstream_read_counts_as_a_reply_read_and_resumes_on_its_client_and_a
 fn a_chunk_counts_before_the_next_socket_of_the_turn_reads_so_the_second_socket_parks_at_the_cap() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
-        let mut first = Client::connect_at(
-            &mut harness,
-            transport,
-            SocketAddr::new(CLIENT.ip(), 50_101),
-        );
-        let mut second = Client::connect_at(
-            &mut harness,
-            transport,
-            SocketAddr::new(CLIENT.ip(), 50_102),
-        );
+        let mut first = Client::connect_at(&mut harness, transport, SocketAddr::new(CLIENT.ip(), 50_101));
+        let mut second = Client::connect_at(&mut harness, transport, SocketAddr::new(CLIENT.ip(), 50_102));
         let request = build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0);
         let first_key = first.send(&mut harness, &request);
         let first_id = harness.dial_upstream();
@@ -664,27 +555,20 @@ fn a_chunk_counts_before_the_next_socket_of_the_turn_reads_so_the_second_socket_
         let reply = build_reply(OUTCOME_OK, 0, 0, &vec![1u8; 4 * 64 * 1024]);
         for id in [first_id, second_id] {
             harness.write_upstream(id);
-            assert_eq!(
-                harness.feed_upstream(id, &reply[..RESPONSE_SIZE]),
-                RESPONSE_SIZE
-            );
+            assert_eq!(harness.feed_upstream(id, &reply[..RESPONSE_SIZE]), RESPONSE_SIZE);
         }
         first.read(&mut harness, first_key);
         second.read(&mut harness, second_key);
         let shared = harness.core.shared().clone();
         let ip_cap = shared.rules().ip_cap;
-        let mut filler = shared
-            .admit_tcp(IpKey::from_ip(CLIENT.ip()), harness.now)
-            .unwrap();
+        let mut filler = shared.admit_tcp(IpKey::from_ip(CLIENT.ip()), harness.now).unwrap();
         let before = filler.ip_counters().unwrap().memory();
         filler.sync_memory(ip_cap - before - 1024, 0);
         assert!(harness.core.poll_upstream_read(first_id, harness.now) > 0);
         let chunk = harness.core.poll_upstream_read(first_id, harness.now);
-        harness.core.handle_upstream_bytes(
-            first_id,
-            &reply[RESPONSE_SIZE..RESPONSE_SIZE + chunk],
-            harness.now,
-        );
+        harness
+            .core
+            .handle_upstream_bytes(first_id, &reply[RESPONSE_SIZE..RESPONSE_SIZE + chunk], harness.now);
         assert_eq!(
             harness.core.poll_upstream_read(second_id, harness.now),
             0,
@@ -703,23 +587,13 @@ fn an_upstream_socket_that_passed_read_reads_its_chunk_beside_an_ask_of_another_
         let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
         let shared = harness.core.shared().clone();
         let mut client = Client::connect(&mut harness, transport);
-        let key = client.send(
-            &mut harness,
-            &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0),
-        );
+        let key = client.send(&mut harness, &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0));
         let id = harness.dial_upstream();
         harness.write_upstream(id);
-        assert_eq!(
-            harness.feed_upstream(id, &reply[..RESPONSE_SIZE]),
-            RESPONSE_SIZE
-        );
+        assert_eq!(harness.feed_upstream(id, &reply[..RESPONSE_SIZE]), RESPONSE_SIZE);
         client.read(&mut harness, key);
         let mut filler = fill_memory_of_another_ip(&harness, 0);
-        assert_eq!(
-            harness.core.poll_upstream_read(id, harness.now),
-            0,
-            "{transport:?}"
-        );
+        assert_eq!(harness.core.poll_upstream_read(id, harness.now), 0, "{transport:?}");
         let other = park_in_server_line(&shared, 1, IpKey::V4(10), AskTest::Read);
         filler.sync_memory(0, 0);
         harness.core.resume_memory_paused(harness.now);
@@ -730,11 +604,9 @@ fn an_upstream_socket_that_passed_read_reads_its_chunk_beside_an_ask_of_another_
         );
         let chunk = harness.core.poll_upstream_read(id, harness.now);
         assert!(chunk > 0, "{transport:?} the pass covers one chunk");
-        harness.core.handle_upstream_bytes(
-            id,
-            &reply[RESPONSE_SIZE..RESPONSE_SIZE + chunk],
-            harness.now,
-        );
+        harness
+            .core
+            .handle_upstream_bytes(id, &reply[RESPONSE_SIZE..RESPONSE_SIZE + chunk], harness.now);
         client.read(&mut harness, key);
         assert_eq!(
             harness.core.poll_upstream_read(id, harness.now),
@@ -754,10 +626,7 @@ fn a_client_that_does_not_read_holds_its_upstream_to_the_window_of_its_stream() 
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
         let mut client = Client::connect(&mut harness, transport);
-        let key = client.send(
-            &mut harness,
-            &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0),
-        );
+        let key = client.send(&mut harness, &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0));
         let id = harness.dial_upstream();
         harness.write_upstream(id);
         let mut fed = 0;
@@ -775,11 +644,7 @@ fn a_client_that_does_not_read_holds_its_upstream_to_the_window_of_its_stream() 
             harness.core.shared().memory_used()
         );
         while harness.poll_ready_id().is_some() {}
-        assert_eq!(
-            harness.core.poll_upstream_read(id, harness.now),
-            0,
-            "{transport:?}"
-        );
+        assert_eq!(harness.core.poll_upstream_read(id, harness.now), 0, "{transport:?}");
         for _ in 0..3 {
             client.read(&mut harness, key);
         }
@@ -817,10 +682,7 @@ fn an_upstream_of_single_bytes_to_a_tcp_stream_without_credit_leaves_the_mux_que
             fed += harness.feed_upstream(id, &reply[fed..(fed + 1)]);
         }
         events.extend(harness.pump_tcp(&mut client));
-        let queued = harness.core.tcp[&client.id]
-            .link
-            .mux()
-            .queued_send_len(stream);
+        let queued = harness.core.tcp[&client.id].link.mux().queued_send_len(stream);
         assert!(queued <= RESPONSE_SIZE + 1, "{queued}");
     }
     assert!(
@@ -839,8 +701,7 @@ fn an_upstream_of_single_bytes_to_a_tcp_stream_without_credit_leaves_the_mux_que
 }
 
 #[test]
-fn the_unary_ops_keep_an_eighth_of_the_sockets_and_a_stream_at_its_share_answers_busy_before_its_body()
- {
+fn the_unary_ops_keep_an_eighth_of_the_sockets_and_a_stream_at_its_share_answers_busy_before_its_body() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
         let shared = harness.core.shared().clone();
@@ -877,20 +738,9 @@ fn the_unary_ops_keep_an_eighth_of_the_sockets_and_a_stream_at_its_share_answers
     let ip_cap = shared.ip_upstream_cap();
     let ip_share = (ip_cap - ip_cap / 8).max(MUX_MAX_STREAMS.min(ip_cap));
     let mut tcp = Client::connect(&mut harness, Transport::Tcp);
-    let peer_ip = harness
-        .core
-        .tcp
-        .values()
-        .next()
-        .unwrap()
-        .guard
-        .ip_counters()
-        .cloned();
+    let peer_ip = harness.core.tcp.values().next().unwrap().guard.ip_counters().cloned();
     let held = hold_ip_sockets(&shared, peer_ip.as_ref(), ip_share);
-    let key = tcp.send(
-        &mut harness,
-        &build_request(WIRE_OP_STREAM, b"", b"/chat", b"", 0),
-    );
+    let key = tcp.send(&mut harness, &build_request(WIRE_OP_STREAM, b"", b"/chat", b"", 0));
     assert_eq!(
         tcp.read(&mut harness, key),
         Seen::Done(build_gateway_error(TRANSPORT_ERR_BUSY)),
@@ -933,10 +783,7 @@ fn a_stream_held_at_its_address_answers_busy_when_its_address_lets_it_go_beside_
         let mut client = Client::connect(&mut harness, transport);
         let request = build_upload(WIRE_OP_STREAM, b"/chat", &vec![1u8; GATE_BODY]);
         let (key, filler) = send_behind_closed_gate(&mut harness, &mut client, &request, true);
-        assert!(
-            harness.core.jobs.upstreams.conns.is_empty(),
-            "{transport:?}"
-        );
+        assert!(harness.core.jobs.upstreams.conns.is_empty(), "{transport:?}");
         assert!(matches!(client.read(&mut harness, key), Seen::Open(bytes) if bytes.is_empty()));
         let cap = shared.max_upstream_sockets();
         let held = hold_sockets(&shared, cap - cap / 8);
@@ -963,18 +810,12 @@ fn a_stream_held_at_its_address_answers_busy_when_its_address_lets_it_go_beside_
 }
 
 #[test]
-fn a_stream_whose_address_is_at_its_share_of_memory_answers_busy_at_once_when_the_stream_share_is_full()
- {
+fn a_stream_whose_address_is_at_its_share_of_memory_answers_busy_at_once_when_the_stream_share_is_full() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
         let shared = harness.core.shared().clone();
         let cap = shared.max_upstream_sockets();
-        let waiting = park_in_server_line(
-            &shared,
-            1,
-            IpKey::V4(10),
-            AskTest::Upstream { is_stream: false },
-        );
+        let waiting = park_in_server_line(&shared, 1, IpKey::V4(10), AskTest::Upstream { is_stream: false });
         let mut client = Client::connect(&mut harness, transport);
         let request = build_upload(WIRE_OP_STREAM, b"/chat", &[6u8; 1024]);
         let (sent, last) = request.split_at(request.len() - 1);
@@ -1005,10 +846,7 @@ fn a_request_at_the_socket_gate_answers_timeout_at_sixty_seconds_and_a_reset_can
         let request = build_upload(WIRE_OP_ACTION, b"/pay", &vec![2u8; GATE_BODY]);
         let (key, filler) = send_behind_closed_gate(&mut harness, &mut client, &request, true);
         assert!(shared.waiting_request_bytes() >= GATE_BODY, "{transport:?}");
-        assert!(
-            harness.core.jobs.upstreams.conns.is_empty(),
-            "{transport:?}"
-        );
+        assert!(harness.core.jobs.upstreams.conns.is_empty(), "{transport:?}");
         assert!(
             harness
                 .core
@@ -1036,22 +874,13 @@ fn a_request_at_the_socket_gate_answers_timeout_at_sixty_seconds_and_a_reset_can
         drop(filler);
         harness.core.resume_memory_paused(harness.now);
         assert!(
-            matches!(
-                client.read(&mut harness, key),
-                Seen::Reset(_, ERR_CANCELLED)
-            ),
+            matches!(client.read(&mut harness, key), Seen::Reset(_, ERR_CANCELLED)),
             "{transport:?} a reset of the request half"
         );
         assert_eq!(shared.waiting_request_bytes(), 0, "{transport:?}");
-        assert!(
-            harness.core.jobs.upstreams.conns.is_empty(),
-            "{transport:?}"
-        );
+        assert!(harness.core.jobs.upstreams.conns.is_empty(), "{transport:?}");
         let up = build_reply(OUTCOME_OK, 0, 0, b"open");
-        let key = client.send(
-            &mut harness,
-            &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0),
-        );
+        let key = client.send(&mut harness, &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0));
         let id = harness.dial_upstream();
         harness.write_upstream(id);
         assert_eq!(
@@ -1063,8 +892,7 @@ fn a_request_at_the_socket_gate_answers_timeout_at_sixty_seconds_and_a_reset_can
 }
 
 #[test]
-fn a_parked_body_answers_timeout_at_its_deadline_with_its_body_stopped_beside_a_request_at_the_socket_gate()
- {
+fn a_parked_body_answers_timeout_at_its_deadline_with_its_body_stopped_beside_a_request_at_the_socket_gate() {
     let timeout = Seen::Done(build_gateway_error(TRANSPORT_ERR_TIMEOUT));
     let gated_request = [
         build_request(WIRE_OP_ACTION, b"hello", b"/up/a", b"", 1024),
@@ -1127,28 +955,16 @@ fn a_body_past_the_bounds_by_the_charged_length_of_its_head_gets_request_too_lar
     };
     let too_large = Seen::Done(build_gateway_error(TRANSPORT_ERR_REQUEST_TOO_LARGE));
     for transport in [Transport::Quic, Transport::Tcp] {
-        let router = Router::new().action("/r", |request| {
-            Ok(RouteReply::text(request.body().len().to_string()))
-        });
+        let router = Router::new().action("/r", |request| Ok(RouteReply::text(request.body().len().to_string())));
         let mut harness = Harness::with_backends(limits, router, &[PREFIXED]);
         let cap = harness.core.shared().rules().cap;
         assert!(cap < MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_SIZE);
         let mut client = Client::connect(&mut harness, transport);
 
         let router_charged = build_request(WIRE_OP_ACTION, b"", b"/r", b"", 0).len() - REQUEST_SIZE;
-        let past = build_request(
-            WIRE_OP_ACTION,
-            b"",
-            b"/r",
-            b"",
-            (cap - router_charged + 1) as u32,
-        );
+        let past = build_request(WIRE_OP_ACTION, b"", b"/r", b"", (cap - router_charged + 1) as u32);
         let key = client.send_open(&mut harness, &past);
-        assert_eq!(
-            client.read(&mut harness, key),
-            too_large,
-            "{transport:?} router"
-        );
+        assert_eq!(client.read(&mut harness, key), too_large, "{transport:?} router");
         let body = vec![1u8; cap - router_charged];
         let fits = [
             build_request(WIRE_OP_ACTION, b"", b"/r", b"", body.len() as u32),
@@ -1186,11 +1002,7 @@ fn a_body_past_the_bounds_by_the_charged_length_of_its_head_gets_request_too_lar
             (cap - upstream_charged + 1) as u32,
         );
         let key = client.send_open(&mut harness, &past);
-        assert_eq!(
-            client.read(&mut harness, key),
-            too_large,
-            "{transport:?} upstream"
-        );
+        assert_eq!(client.read(&mut harness, key), too_large, "{transport:?} upstream");
         let body = vec![1u8; cap - upstream_charged];
         let fits_body_len = body.len();
         let fits = [
@@ -1203,10 +1015,7 @@ fn a_body_past_the_bounds_by_the_charged_length_of_its_head_gets_request_too_lar
         let mut forwarded = Vec::new();
         while forwarded.len() < upstream_charged + fits_body_len {
             let written = harness.write_upstream(id);
-            assert!(
-                !written.is_empty(),
-                "{transport:?} the upstream call stalls"
-            );
+            assert!(!written.is_empty(), "{transport:?} the upstream call stalls");
             forwarded.extend(written);
             client.read(&mut harness, key);
         }
@@ -1231,12 +1040,7 @@ fn a_freed_socket_slot_wakes_the_thread_of_the_head_of_upstream() {
         shared.try_acquire_upstream_socket(None, false),
         SocketAcquire::Blocked(Refusal::Server)
     ));
-    let head = park_in_server_line(
-        &shared,
-        1,
-        IpKey::V4(9),
-        AskTest::Upstream { is_stream: false },
-    );
+    let head = park_in_server_line(&shared, 1, IpKey::V4(9), AskTest::Upstream { is_stream: false });
     held.pop();
     assert_eq!(super::memory::read_wakes(&mut polls), [false, true]);
     assert_eq!(shared.upstream_sockets(), cap - 1);
@@ -1245,8 +1049,7 @@ fn a_freed_socket_slot_wakes_the_thread_of_the_head_of_upstream() {
 }
 
 #[test]
-fn four_uploads_of_16_mib_from_one_ip_read_their_heads_while_the_gates_are_closed_and_free_their_bodies()
- {
+fn four_uploads_of_16_mib_from_one_ip_read_their_heads_while_the_gates_are_closed_and_free_their_bodies() {
     let limits = ServerLimits {
         max_memory_bytes: 8 * (4 * BODY_16_MIB + (1 << 20)),
         ..ServerLimits::default()
@@ -1275,9 +1078,7 @@ fn four_uploads_of_16_mib_from_one_ip_read_their_heads_while_the_gates_are_close
     }
     let mut dialed = Vec::new();
     while let Some(id) = harness.poll_ready_id() {
-        harness
-            .core
-            .handle_upstream_connected(id, false, harness.now);
+        harness.core.handle_upstream_connected(id, false, harness.now);
         dialed.push(id);
     }
     assert_eq!(
@@ -1293,10 +1094,7 @@ fn four_uploads_of_16_mib_from_one_ip_read_their_heads_while_the_gates_are_close
         .count();
     assert_eq!(paused, 2);
     assert_eq!(
-        harness
-            .core
-            .shared()
-            .passes_memory_gates(peer.guard.ip_counters()),
+        harness.core.shared().passes_memory_gates(peer.guard.ip_counters()),
         Err(Refusal::Address),
         "the gate of the IP is closed"
     );
@@ -1320,26 +1118,18 @@ fn four_uploads_of_16_mib_from_one_ip_read_their_heads_while_the_gates_are_close
                 .get(&next)
                 .is_some_and(|conn| !conn.is_connected())
             {
-                harness
-                    .core
-                    .handle_upstream_connected(next, false, harness.now);
+                harness.core.handle_upstream_connected(next, false, harness.now);
                 dialed.push(next);
             }
         }
     }
     assert_eq!(answered.len(), keys.len());
     for id in answered {
-        let ExchangeTarget::Tcp { stream_id, .. } = harness.core.jobs.upstreams.conns[&id].target
-        else {
+        let ExchangeTarget::Tcp { stream_id, .. } = harness.core.jobs.upstreams.conns[&id].target else {
             unreachable!("a TCP client");
         };
         assert_eq!(
-            client.relay(
-                &mut harness,
-                Key::Tcp(stream_id),
-                id,
-                &reply[RESPONSE_SIZE..]
-            ),
+            client.relay(&mut harness, Key::Tcp(stream_id), id, &reply[RESPONSE_SIZE..]),
             Seen::Done(reply.clone())
         );
     }
@@ -1358,26 +1148,15 @@ fn a_stop_frees_an_unsent_or_answered_socket_at_once_and_a_sent_one_at_the_head_
         let dialing = harness.find_dial();
         assert_eq!(shared.upstream_sockets(), 1);
         client.stop(&mut harness, key, ERR_VIEW_CLOSED);
-        assert_eq!(
-            client.read(&mut harness, key),
-            Seen::Reset(Vec::new(), ERR_VIEW_CLOSED)
-        );
-        assert_eq!(
-            shared.upstream_sockets(),
-            0,
-            "{transport:?} the unsent phase"
-        );
+        assert_eq!(client.read(&mut harness, key), Seen::Reset(Vec::new(), ERR_VIEW_CLOSED));
+        assert_eq!(shared.upstream_sockets(), 0, "{transport:?} the unsent phase");
         assert!(harness.find_upstream_address(dialing).is_none());
 
         let key = client.send(&mut harness, &query);
         let id = harness.dial_upstream();
         harness.write_upstream(id);
         client.stop(&mut harness, key, ERR_VIEW_CLOSED);
-        assert_eq!(
-            client.read(&mut harness, key),
-            Seen::Open(Vec::new()),
-            "{transport:?}"
-        );
+        assert_eq!(client.read(&mut harness, key), Seen::Open(Vec::new()), "{transport:?}");
         assert_eq!(
             harness.core.jobs.upstreams.conns[&id].phase,
             ConnPhase::Stopped(VarInt::from_u32(ERR_VIEW_CLOSED)),
@@ -1400,38 +1179,27 @@ fn a_stop_frees_an_unsent_or_answered_socket_at_once_and_a_sent_one_at_the_head_
         let key = client.send(&mut harness, &query);
         let id = harness.dial_upstream();
         harness.write_upstream(id);
-        assert_eq!(
-            harness.feed_upstream(id, &head[..RESPONSE_SIZE]),
-            RESPONSE_SIZE
-        );
+        assert_eq!(harness.feed_upstream(id, &head[..RESPONSE_SIZE]), RESPONSE_SIZE);
         client.read(&mut harness, key);
         client.stop(&mut harness, key, ERR_VIEW_CLOSED);
         assert!(matches!(
             client.read(&mut harness, key),
             Seen::Reset(_, ERR_VIEW_CLOSED)
         ));
-        assert_eq!(
-            shared.upstream_sockets(),
-            0,
-            "{transport:?} the answered phase"
-        );
+        assert_eq!(shared.upstream_sockets(), 0, "{transport:?} the answered phase");
         assert!(harness.core.jobs.upstreams.conns.is_empty());
     }
 }
 
 #[test]
-fn a_connection_opens_130_upstream_rooms_one_after_another_and_each_room_it_leaves_frees_its_socket()
- {
+fn a_connection_opens_130_upstream_rooms_one_after_another_and_each_room_it_leaves_frees_its_socket() {
     let mut head = build_reply(OUTCOME_OK, CONTENT_BYTES, 0, b"");
     head[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
         let mut client = Client::connect(&mut harness, transport);
         for room in 0..130 {
-            let key = client.send(
-                &mut harness,
-                &build_request(WIRE_OP_STREAM, b"", b"/room", b"", 0),
-            );
+            let key = client.send(&mut harness, &build_request(WIRE_OP_STREAM, b"", b"/room", b"", 0));
             let id = harness.dial_upstream();
             harness.write_upstream(id);
             assert_eq!(
@@ -1440,11 +1208,7 @@ fn a_connection_opens_130_upstream_rooms_one_after_another_and_each_room_it_leav
                 "{transport:?} room {room}"
             );
             client.stop(&mut harness, key, ERR_CANCELLED);
-            assert_eq!(
-                harness.core.shared().upstream_sockets(),
-                0,
-                "{transport:?} room {room}"
-            );
+            assert_eq!(harness.core.shared().upstream_sockets(), 0, "{transport:?} room {room}");
         }
         assert_eq!(harness.core.jobs.upstreams.next_id, 130);
     }
@@ -1458,28 +1222,20 @@ fn a_client_that_leaves_in_the_sent_phase_keeps_its_socket_slot_until_the_head_o
             let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
             let shared = harness.core.shared().clone();
             let mut client = Client::connect(&mut harness, transport);
-            client.send(
-                &mut harness,
-                &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0),
-            );
+            client.send(&mut harness, &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0));
             let id = harness.dial_upstream();
             harness.write_upstream(id);
             let left_at = harness.now;
             match client.link {
                 Link::Quic(mut quic) => {
-                    quic.connection
-                        .close(harness.now, VarInt::from_u32(0), Bytes::new());
+                    quic.connection.close(harness.now, VarInt::from_u32(0), Bytes::new());
                     harness.pump_quic(&mut quic);
                 }
                 Link::Tcp(tcp, _) => harness.core.handle_tcp_eof(tcp.id, harness.now),
             }
             harness.core.resume_memory_paused(harness.now);
             let row = format!("{transport:?} a head {has_head}");
-            assert_eq!(
-                shared.upstream_sockets(),
-                1,
-                "{row} the slot stays without its client"
-            );
+            assert_eq!(shared.upstream_sockets(), 1, "{row} the slot stays without its client");
             if has_head {
                 assert_eq!(harness.feed_upstream(id, &head), RESPONSE_SIZE, "{row}");
                 assert!(harness.take_summary().is_empty(), "{row}");
@@ -1491,10 +1247,7 @@ fn a_client_that_leaves_in_the_sent_phase_keeps_its_socket_slot_until_the_head_o
                 );
                 harness.core.handle_timeout(left_at + UPSTREAM_TIMEOUT);
                 let summary = harness.take_summary();
-                assert!(
-                    summary[0].contains("after its client cancelled"),
-                    "{row} {summary:?}"
-                );
+                assert!(summary[0].contains("after its client cancelled"), "{row} {summary:?}");
             }
             assert_eq!(shared.upstream_sockets(), 0, "{row}");
             assert!(harness.find_upstream_address(id).is_none(), "{row}");
@@ -1503,8 +1256,7 @@ fn a_client_that_leaves_in_the_sent_phase_keeps_its_socket_slot_until_the_head_o
 }
 
 #[test]
-fn a_dial_past_five_seconds_answers_unavailable_and_a_silent_upstream_times_out_before_its_head_and_resets_after_it()
- {
+fn a_dial_past_five_seconds_answers_unavailable_and_a_silent_upstream_times_out_before_its_head_and_resets_after_it() {
     let finite = build_reply(OUTCOME_OK, 0, 0, b"0123456789");
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
@@ -1521,10 +1273,7 @@ fn a_dial_past_five_seconds_answers_unavailable_and_a_silent_upstream_times_out_
             "{transport:?} a dial past 5 s"
         );
         let summary = harness.take_summary();
-        assert!(
-            summary[0].contains("a dial without a connection in 5s"),
-            "{summary:?}"
-        );
+        assert!(summary[0].contains("a dial without a connection in 5s"), "{summary:?}");
 
         let key = client.send(&mut harness, &request);
         let id = harness.dial_upstream();
@@ -1544,10 +1293,7 @@ fn a_dial_past_five_seconds_answers_unavailable_and_a_silent_upstream_times_out_
             Seen::Open(_)
         ));
         client.wait(&mut harness, UPSTREAM_TIMEOUT - Duration::from_secs(1));
-        assert!(
-            harness.core.jobs.upstreams.conns.contains_key(&id),
-            "{transport:?}"
-        );
+        assert!(harness.core.jobs.upstreams.conns.contains_key(&id), "{transport:?}");
         client.wait(&mut harness, Duration::from_secs(1));
         assert_eq!(
             client.read(&mut harness, key),
@@ -1574,9 +1320,7 @@ fn a_dial_that_meets_a_full_backlog_dials_again_until_it_connects_or_its_five_se
     let key = client.send(&mut harness, &request);
     let id = harness.find_dial();
     for delay in [10, 20, 40] {
-        harness
-            .core
-            .handle_upstream_failed(id, &full_backlog, harness.now);
+        harness.core.handle_upstream_failed(id, &full_backlog, harness.now);
         harness.now += Duration::from_millis(delay - 1);
         harness.core.handle_timeout(harness.now);
         assert_eq!(harness.poll_ready_id(), None, "{delay}");
@@ -1584,23 +1328,16 @@ fn a_dial_that_meets_a_full_backlog_dials_again_until_it_connects_or_its_five_se
         harness.core.handle_timeout(harness.now);
         assert_eq!(harness.poll_ready_id(), Some(id), "{delay}");
     }
-    harness
-        .core
-        .handle_upstream_connected(id, false, harness.now);
+    harness.core.handle_upstream_connected(id, false, harness.now);
     harness.write_upstream(id);
-    assert_eq!(
-        client.relay(&mut harness, key, id, &reply),
-        Seen::Done(reply.clone())
-    );
+    assert_eq!(client.relay(&mut harness, key, id, &reply), Seen::Done(reply.clone()));
 
     let key = client.send(&mut harness, &request);
     let id = harness.find_dial();
     let end = harness.now + HANDSHAKE_TIMEOUT;
     let mut dials = 1;
     while harness.core.jobs.upstreams.conns.contains_key(&id) {
-        harness
-            .core
-            .handle_upstream_failed(id, &full_backlog, harness.now);
+        harness.core.handle_upstream_failed(id, &full_backlog, harness.now);
         harness.now += MAX_DIAL_RETRY_DELAY;
         harness.core.handle_timeout(harness.now);
         if harness.poll_ready_id() == Some(id) && harness.find_upstream_address(id).is_some() {
@@ -1622,10 +1359,7 @@ fn a_dial_that_meets_a_full_backlog_dials_again_until_it_connects_or_its_five_se
 fn a_handle_dropped_after_the_last_drain_of_a_turn_asks_the_loop_for_another_turn() {
     let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
     let mut client = Client::connect(&mut harness, Transport::Quic);
-    client.send(
-        &mut harness,
-        &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0),
-    );
+    client.send(&mut harness, &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0));
     let id = harness.dial_upstream();
     assert!(!harness.core.has_ready_upstreams());
     let target = harness.core.jobs.upstreams.conns[&id].target;
@@ -1636,16 +1370,11 @@ fn a_handle_dropped_after_the_last_drain_of_a_turn_asks_the_loop_for_another_tur
 }
 
 #[test]
-fn a_unary_socket_idles_after_an_exact_body_without_its_slot_and_a_reused_socket_serves_the_next_request()
- {
+fn a_unary_socket_idles_after_an_exact_body_without_its_slot_and_a_reused_socket_serves_the_next_request() {
     let reply = build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"up");
     let address = UpstreamAddress::Ip(UPSTREAM.parse().unwrap());
     let query = build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0);
-    let action = [
-        build_request(WIRE_OP_ACTION, b"", b"/pay", b"", 3),
-        b"abc".to_vec(),
-    ]
-    .concat();
+    let action = [build_request(WIRE_OP_ACTION, b"", b"/pay", b"", 3), b"abc".to_vec()].concat();
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
         let shared = harness.core.shared().clone();
@@ -1653,10 +1382,7 @@ fn a_unary_socket_idles_after_an_exact_body_without_its_slot_and_a_reused_socket
         let key = client.send(&mut harness, &query);
         let id = harness.dial_upstream();
         harness.write_upstream(id);
-        assert_eq!(
-            client.relay(&mut harness, key, id, &reply),
-            Seen::Done(reply.clone())
-        );
+        assert_eq!(client.relay(&mut harness, key, id, &reply), Seen::Done(reply.clone()));
         assert!(harness.core.has_ready_upstreams(), "{transport:?}");
         let idle = UpstreamReady::Idle {
             id,
@@ -1676,19 +1402,10 @@ fn a_unary_socket_idles_after_an_exact_body_without_its_slot_and_a_reused_socket
             address: address.clone(),
             may_reuse: false,
         };
-        assert_eq!(
-            harness.collect_ready(),
-            [open],
-            "{transport:?} an action dials"
-        );
-        harness
-            .core
-            .handle_upstream_connected(id, false, harness.now);
+        assert_eq!(harness.collect_ready(), [open], "{transport:?} an action dials");
+        harness.core.handle_upstream_connected(id, false, harness.now);
         assert!(harness.write_upstream(id).ends_with(b"abc"));
-        assert_eq!(
-            client.relay(&mut harness, key, id, &reply),
-            Seen::Done(reply.clone())
-        );
+        assert_eq!(client.relay(&mut harness, key, id, &reply), Seen::Done(reply.clone()));
         let idle = UpstreamReady::Idle {
             id,
             address: address.clone(),
@@ -1702,10 +1419,7 @@ fn a_unary_socket_idles_after_an_exact_body_without_its_slot_and_a_reused_socket
         let key = client.send(&mut harness, &query);
         let id = harness.reuse_upstream();
         harness.write_upstream(id);
-        assert_eq!(
-            client.relay(&mut harness, key, id, &reply),
-            Seen::Done(reply.clone())
-        );
+        assert_eq!(client.relay(&mut harness, key, id, &reply), Seen::Done(reply.clone()));
         let idle = UpstreamReady::Idle {
             id,
             address: address.clone(),
@@ -1715,39 +1429,23 @@ fn a_unary_socket_idles_after_an_exact_body_without_its_slot_and_a_reused_socket
         let key = client.send(&mut harness, &query);
         let id = harness.find_newest_id();
         harness.collect_ready();
-        harness
-            .core
-            .handle_upstream_connected(id, true, harness.now);
+        harness.core.handle_upstream_connected(id, true, harness.now);
         client.stop(&mut harness, key, ERR_VIEW_CLOSED);
-        assert_eq!(
-            client.read(&mut harness, key),
-            Seen::Reset(Vec::new(), ERR_VIEW_CLOSED)
-        );
+        assert_eq!(client.read(&mut harness, key), Seen::Reset(Vec::new(), ERR_VIEW_CLOSED));
         let idle = UpstreamReady::Idle {
             id,
             address: address.clone(),
         };
-        assert_eq!(
-            harness.find_end(id),
-            idle,
-            "{transport:?} a stop before a request byte"
-        );
+        assert_eq!(harness.find_end(id), idle, "{transport:?} a stop before a request byte");
 
-        client.send(
-            &mut harness,
-            &build_request(WIRE_OP_STREAM, b"", b"/chat", b"", 0),
-        );
+        client.send(&mut harness, &build_request(WIRE_OP_STREAM, b"", b"/chat", b"", 0));
         let id = harness.find_newest_id();
         let open = UpstreamReady::Open {
             id,
             address: address.clone(),
             may_reuse: false,
         };
-        assert_eq!(
-            harness.collect_ready(),
-            [open],
-            "{transport:?} a stream dials"
-        );
+        assert_eq!(harness.collect_ready(), [open], "{transport:?} a stream dials");
         assert_eq!(shared.upstream_sockets(), 1, "{transport:?}");
     }
 }
@@ -1769,10 +1467,7 @@ fn a_request_that_takes_the_slot_of_an_exact_end_finds_its_socket_idle_before_it
         harness.collect_ready().is_empty(),
         "the second request waits for a slot"
     );
-    assert_eq!(
-        client.relay(&mut harness, first, id, &reply),
-        Seen::Done(reply.clone())
-    );
+    assert_eq!(client.relay(&mut harness, first, id, &reply), Seen::Done(reply.clone()));
     let ready = harness.collect_ready();
     let next = harness.find_newest_id();
     let idle = UpstreamReady::Idle {
@@ -1786,9 +1481,7 @@ fn a_request_that_takes_the_slot_of_an_exact_end_finds_its_socket_idle_before_it
     };
     assert_eq!(ready.first(), Some(&idle), "{ready:?}");
     assert!(ready.contains(&open), "{ready:?}");
-    harness
-        .core
-        .handle_upstream_connected(next, true, harness.now);
+    harness.core.handle_upstream_connected(next, true, harness.now);
     harness.write_upstream(next);
     assert_eq!(
         client.relay(&mut harness, second, next, &reply),
@@ -1828,11 +1521,7 @@ fn a_socket_out_of_step_closes_at_the_end_of_its_exchange() {
         let id = harness.dial_upstream();
         harness.write_upstream(id);
         client.relay(&mut harness, key, id, &finite);
-        assert_eq!(
-            harness.find_end(id),
-            UpstreamReady::Close(id),
-            "{transport:?} a stream"
-        );
+        assert_eq!(harness.find_end(id), UpstreamReady::Close(id), "{transport:?} a stream");
 
         let key = client.send(&mut harness, &query);
         let id = harness.dial_upstream();
@@ -1868,9 +1557,7 @@ fn a_socket_out_of_step_closes_at_the_end_of_its_exchange() {
         let key = client.send(&mut harness, &query);
         let id = harness.dial_upstream();
         let mut broken = FailingWriter(Some(ErrorKind::BrokenPipe));
-        harness
-            .core
-            .poll_upstream_bytes(id, &mut broken, harness.now);
+        harness.core.poll_upstream_bytes(id, &mut broken, harness.now);
         client.relay(&mut harness, key, id, &finite);
         assert_eq!(
             harness.find_end(id),
@@ -1882,9 +1569,7 @@ fn a_socket_out_of_step_closes_at_the_end_of_its_exchange() {
         let id = harness.dial_upstream();
         let mut forwarded = Vec::new();
         let mut writer = CappedWriter::new(&mut forwarded, 1024);
-        harness
-            .core
-            .poll_upstream_bytes(id, &mut writer, harness.now);
+        harness.core.poll_upstream_bytes(id, &mut writer, harness.now);
         client.relay(&mut harness, key, id, &finite);
         assert_eq!(
             harness.find_end(id),
@@ -1896,13 +1581,8 @@ fn a_socket_out_of_step_closes_at_the_end_of_its_exchange() {
         let id = harness.dial_upstream();
         let mut forwarded = Vec::new();
         let mut writer = CappedWriter::new(&mut forwarded, 1024);
-        harness
-            .core
-            .poll_upstream_bytes(id, &mut writer, harness.now);
-        assert_eq!(
-            harness.feed_upstream(id, &finite[..RESPONSE_SIZE]),
-            RESPONSE_SIZE
-        );
+        harness.core.poll_upstream_bytes(id, &mut writer, harness.now);
+        assert_eq!(harness.feed_upstream(id, &finite[..RESPONSE_SIZE]), RESPONSE_SIZE);
         let mut rest = Vec::new();
         assert_eq!(
             harness.core.poll_upstream_bytes(id, &mut rest, harness.now),
@@ -1922,9 +1602,7 @@ fn a_socket_out_of_step_closes_at_the_end_of_its_exchange() {
         let key = client.send(&mut harness, &query);
         let id = harness.dial_upstream();
         let mut blocked = FailingWriter(None);
-        harness
-            .core
-            .poll_upstream_bytes(id, &mut blocked, harness.now);
+        harness.core.poll_upstream_bytes(id, &mut blocked, harness.now);
         assert_eq!(harness.feed_upstream(id, &finite[..3]), 3);
         client.stop(&mut harness, key, ERR_VIEW_CLOSED);
         assert_eq!(
@@ -1936,9 +1614,7 @@ fn a_socket_out_of_step_closes_at_the_end_of_its_exchange() {
         let key = client.send(&mut harness, &query);
         let id = harness.reuse_upstream();
         let mut broken = FailingWriter(Some(ErrorKind::BrokenPipe));
-        harness
-            .core
-            .poll_upstream_bytes(id, &mut broken, harness.now);
+        harness.core.poll_upstream_bytes(id, &mut broken, harness.now);
         client.stop(&mut harness, key, ERR_VIEW_CLOSED);
         assert_eq!(
             harness.find_end(id),
@@ -1949,8 +1625,7 @@ fn a_socket_out_of_step_closes_at_the_end_of_its_exchange() {
 }
 
 #[test]
-fn a_query_on_a_stale_reused_socket_goes_once_more_over_a_fresh_dial_and_the_failure_line_stays_quiet()
- {
+fn a_query_on_a_stale_reused_socket_goes_once_more_over_a_fresh_dial_and_the_failure_line_stays_quiet() {
     let reply = build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"up");
     let query = build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0);
     let address = UpstreamAddress::Ip(UPSTREAM.parse().unwrap());
@@ -1960,13 +1635,8 @@ fn a_query_on_a_stale_reused_socket_goes_once_more_over_a_fresh_dial_and_the_fai
         let key = client.send(&mut harness, &query);
         let id = harness.reuse_upstream();
         let mut broken = FailingWriter(Some(ErrorKind::BrokenPipe));
-        harness
-            .core
-            .poll_upstream_bytes(id, &mut broken, harness.now);
-        assert_eq!(
-            harness.feed_upstream(id, &reply[..RESPONSE_SIZE]),
-            RESPONSE_SIZE
-        );
+        harness.core.poll_upstream_bytes(id, &mut broken, harness.now);
+        assert_eq!(harness.feed_upstream(id, &reply[..RESPONSE_SIZE]), RESPONSE_SIZE);
         assert!(
             harness.core.jobs.upstreams.conns[&id].request.is_none(),
             "{transport:?} a response after a failed write frees the request"
@@ -1989,16 +1659,12 @@ fn a_query_on_a_stale_reused_socket_goes_once_more_over_a_fresh_dial_and_the_fai
                 _ => {
                     let mut broken = FailingWriter(Some(ErrorKind::BrokenPipe));
                     assert_eq!(
-                        harness
-                            .core
-                            .poll_upstream_bytes(id, &mut broken, harness.now),
+                        harness.core.poll_upstream_bytes(id, &mut broken, harness.now),
                         UpstreamState::ReadOnce,
                         "{row}"
                     );
                     let read_once = io::Error::from(ErrorKind::WouldBlock);
-                    harness
-                        .core
-                        .handle_upstream_failed(id, &read_once, harness.now);
+                    harness.core.handle_upstream_failed(id, &read_once, harness.now);
                     Vec::new()
                 }
             };
@@ -2008,25 +1674,11 @@ fn a_query_on_a_stale_reused_socket_goes_once_more_over_a_fresh_dial_and_the_fai
                 address: address.clone(),
                 may_reuse: false,
             };
-            assert_eq!(
-                harness.collect_ready(),
-                [UpstreamReady::Close(id), open],
-                "{row}"
-            );
-            assert_eq!(
-                client.read(&mut harness, key),
-                Seen::Open(Vec::new()),
-                "{row}"
-            );
-            harness
-                .core
-                .handle_upstream_connected(retry, false, harness.now);
+            assert_eq!(harness.collect_ready(), [UpstreamReady::Close(id), open], "{row}");
+            assert_eq!(client.read(&mut harness, key), Seen::Open(Vec::new()), "{row}");
+            harness.core.handle_upstream_connected(retry, false, harness.now);
             let resent = harness.write_upstream(retry);
-            assert_eq!(
-                read_forwarded_header(&resent).wire_op,
-                WIRE_OP_QUERY,
-                "{row}"
-            );
+            assert_eq!(read_forwarded_header(&resent).wire_op, WIRE_OP_QUERY, "{row}");
             if !forwarded.is_empty() {
                 assert_eq!(resent, forwarded, "{row}");
             }
@@ -2045,9 +1697,7 @@ fn a_query_on_a_stale_reused_socket_goes_once_more_over_a_fresh_dial_and_the_fai
         harness.core.handle_upstream_eof(id, harness.now);
         let retry = harness.find_newest_id();
         harness.collect_ready();
-        harness
-            .core
-            .handle_upstream_connected(retry, false, harness.now);
+        harness.core.handle_upstream_connected(retry, false, harness.now);
         harness.write_upstream(retry);
         harness.core.handle_upstream_eof(retry, harness.now);
         assert_eq!(
@@ -2055,11 +1705,7 @@ fn a_query_on_a_stale_reused_socket_goes_once_more_over_a_fresh_dial_and_the_fai
             Seen::Done(build_gateway_error(TRANSPORT_ERR_UPSTREAM_UNAVAILABLE)),
             "{transport:?} a second failure"
         );
-        assert_eq!(
-            harness.collect_ready(),
-            [UpstreamReady::Close(retry)],
-            "{transport:?}"
-        );
+        assert_eq!(harness.collect_ready(), [UpstreamReady::Close(retry)], "{transport:?}");
         assert_eq!(
             harness.take_summary(),
             ["upstream 127.0.0.1:9001 failed 1 time, last: an EOF before the response head"],
@@ -2070,11 +1716,7 @@ fn a_query_on_a_stale_reused_socket_goes_once_more_over_a_fresh_dial_and_the_fai
 
 #[test]
 fn an_action_dials_and_a_request_whose_client_stopped_or_left_ends_without_a_retry() {
-    let action = [
-        build_request(WIRE_OP_ACTION, b"", b"/pay", b"", 3),
-        b"abc".to_vec(),
-    ]
-    .concat();
+    let action = [build_request(WIRE_OP_ACTION, b"", b"/pay", b"", 3), b"abc".to_vec()].concat();
     let query = build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0);
     let unavailable = build_gateway_error(TRANSPORT_ERR_UPSTREAM_UNAVAILABLE);
     let address = UpstreamAddress::Ip(UPSTREAM.parse().unwrap());
@@ -2090,9 +1732,7 @@ fn an_action_dials_and_a_request_whose_client_stopped_or_left_ends_without_a_ret
             may_reuse: false,
         };
         assert_eq!(harness.collect_ready(), [open], "{transport:?}");
-        harness
-            .core
-            .handle_upstream_connected(id, false, harness.now);
+        harness.core.handle_upstream_connected(id, false, harness.now);
         harness.write_upstream(id);
         harness.core.handle_upstream_eof(id, harness.now);
         assert_eq!(
@@ -2120,8 +1760,7 @@ fn an_action_dials_and_a_request_whose_client_stopped_or_left_ends_without_a_ret
         harness.write_upstream(id);
         match leaving.link {
             Link::Quic(mut quic) => {
-                quic.connection
-                    .close(harness.now, VarInt::from_u32(0), Bytes::new());
+                quic.connection.close(harness.now, VarInt::from_u32(0), Bytes::new());
                 harness.pump_quic(&mut quic);
             }
             Link::Tcp(tcp, _) => harness.core.handle_tcp_eof(tcp.id, harness.now),
@@ -2177,8 +1816,7 @@ fn the_clock_of_a_socket_stands_while_its_client_does_not_read_and_runs_again_wh
 }
 
 #[test]
-fn a_stop_and_the_headers_of_a_new_stream_in_one_flight_at_the_stream_share_find_the_socket_slot_free()
- {
+fn a_stop_and_the_headers_of_a_new_stream_in_one_flight_at_the_stream_share_find_the_socket_slot_free() {
     let mut head = build_reply(OUTCOME_OK, CONTENT_BYTES, 0, b"");
     head[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
     let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
@@ -2193,10 +1831,7 @@ fn a_stop_and_the_headers_of_a_new_stream_in_one_flight_at_the_stream_share_find
         let key = client.send(&mut harness, &room);
         let id = harness.dial_upstream();
         harness.write_upstream(id);
-        assert_eq!(
-            client.relay(&mut harness, key, id, &head),
-            Seen::Open(head.clone())
-        );
+        assert_eq!(client.relay(&mut harness, key, id, &head), Seen::Open(head.clone()));
         keys.push(key);
     }
     assert!(shared.is_stream_share_full(None));
@@ -2208,9 +1843,7 @@ fn a_stop_and_the_headers_of_a_new_stream_in_one_flight_at_the_stream_share_find
     };
     let mux = tcp.link.mux_mut();
     mux.stop_recv(first, ERR_CANCELLED);
-    let next = mux
-        .open_stream(room.clone(), MUX_FILE_INITIAL_CREDIT, true)
-        .unwrap();
+    let next = mux.open_stream(room.clone(), MUX_FILE_INITIAL_CREDIT, true).unwrap();
     events.extend(harness.pump_tcp(tcp));
     let id = harness.dial_upstream();
     harness.write_upstream(id);
@@ -2231,10 +1864,7 @@ fn a_deferred_stop_ends_with_a_reset_of_its_code_at_an_eof_a_bad_head_or_its_fro
         for event in ["an EOF", "a bad head", "the deadline"] {
             let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
             let mut client = Client::connect(&mut harness, transport);
-            let key = client.send(
-                &mut harness,
-                &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0),
-            );
+            let key = client.send(&mut harness, &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0));
             let id = harness.dial_upstream();
             harness.write_upstream(id);
             client.stop(&mut harness, key, ERR_VIEW_CLOSED);
@@ -2269,10 +1899,7 @@ fn a_cancelled_upload_whose_upstream_reads_a_byte_a_second_ends_sixty_seconds_af
         let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
         let body = vec![3u8; 64 * 1024];
         let mut client = Client::connect(&mut harness, transport);
-        let key = client.send(
-            &mut harness,
-            &build_upload(WIRE_OP_ACTION, b"/upload", &body),
-        );
+        let key = client.send(&mut harness, &build_upload(WIRE_OP_ACTION, b"/upload", &body));
         let id = harness.dial_upstream();
         let mut taken = Vec::new();
         harness
@@ -2285,11 +1912,9 @@ fn a_cancelled_upload_whose_upstream_reads_a_byte_a_second_ends_sixty_seconds_af
         }
         for second in 1..=60 {
             harness.now = stopped_at + Duration::from_secs(second);
-            let state = harness.core.poll_upstream_bytes(
-                id,
-                &mut CappedWriter::new(&mut taken, 1),
-                harness.now,
-            );
+            let state = harness
+                .core
+                .poll_upstream_bytes(id, &mut CappedWriter::new(&mut taken, 1), harness.now);
             if second % 20 == 0 {
                 match &mut client.link {
                     Link::Quic(quic) => {
@@ -2306,19 +1931,11 @@ fn a_cancelled_upload_whose_upstream_reads_a_byte_a_second_ends_sixty_seconds_af
             harness.core.handle_timeout(harness.now);
             if second < 60 {
                 assert_eq!(state, UpstreamState::Blocked, "{transport:?} {second} s");
-                assert_eq!(
-                    harness.core.shared().upstream_sockets(),
-                    1,
-                    "{transport:?} {second} s"
-                );
+                assert_eq!(harness.core.shared().upstream_sockets(), 1, "{transport:?} {second} s");
             }
         }
         assert_eq!(harness.core.shared().upstream_sockets(), 0, "{transport:?}");
-        assert!(
-            taken.len() > 50 && taken.len() < 64,
-            "{transport:?} {}",
-            taken.len()
-        );
+        assert!(taken.len() > 50 && taken.len() < 64, "{transport:?} {}", taken.len());
         assert_eq!(
             client.read(&mut harness, key),
             Seen::Reset(Vec::new(), ERR_VIEW_CLOSED),
@@ -2338,25 +1955,20 @@ fn a_stop_at_the_socket_gate_frees_the_request_and_its_deadline_does_not_fire_la
         assert!(shared.waiting_request_bytes() >= GATE_BODY, "{transport:?}");
         client.stop(&mut harness, key, ERR_VIEW_CLOSED);
         assert_eq!(shared.waiting_request_bytes(), 0, "{transport:?}");
-        let find_exchange =
-            |harness: &Harness, client: &Client| -> Option<(bool, bool, Option<Instant>)> {
-                let exchanges = match (&client.link, key) {
-                    (Link::Quic(quic), Key::Quic(stream)) => {
-                        harness.core.quic[&quic.handle].exchanges.get(&stream)
-                    }
-                    (Link::Tcp(tcp, _), Key::Tcp(stream)) => {
-                        harness.core.tcp[&tcp.id].exchanges.get(&stream)
-                    }
-                    _ => unreachable!("a key of the other transport"),
-                };
-                exchanges.map(|exchange| {
-                    (
-                        exchange.is_send_done,
-                        exchange.response.is_some(),
-                        exchange.gate_deadline(),
-                    )
-                })
+        let find_exchange = |harness: &Harness, client: &Client| -> Option<(bool, bool, Option<Instant>)> {
+            let exchanges = match (&client.link, key) {
+                (Link::Quic(quic), Key::Quic(stream)) => harness.core.quic[&quic.handle].exchanges.get(&stream),
+                (Link::Tcp(tcp, _), Key::Tcp(stream)) => harness.core.tcp[&tcp.id].exchanges.get(&stream),
+                _ => unreachable!("a key of the other transport"),
             };
+            exchanges.map(|exchange| {
+                (
+                    exchange.is_send_done,
+                    exchange.response.is_some(),
+                    exchange.gate_deadline(),
+                )
+            })
+        };
         assert_eq!(
             find_exchange(&harness, &client),
             None,
@@ -2369,10 +1981,7 @@ fn a_stop_at_the_socket_gate_frees_the_request_and_its_deadline_does_not_fire_la
             None,
             "{transport:?} the gate does not answer a stopped stream"
         );
-        assert!(
-            harness.core.jobs.upstreams.conns.is_empty(),
-            "{transport:?}"
-        );
+        assert!(harness.core.jobs.upstreams.conns.is_empty(), "{transport:?}");
     }
 }
 
@@ -2396,14 +2005,8 @@ fn a_quiet_live_stream_closes_its_socket_on_every_path_that_drops_its_exchange()
         let key = client.send(&mut harness, &room);
         let id = harness.dial_upstream();
         harness.write_upstream(id);
-        assert_eq!(
-            client.relay(&mut harness, key, id, &head),
-            Seen::Open(head.clone())
-        );
-        assert_eq!(
-            harness.core.jobs.upstreams.conns[&id].deadline, None,
-            "{path}"
-        );
+        assert_eq!(client.relay(&mut harness, key, id, &head), Seen::Open(head.clone()));
+        assert_eq!(harness.core.jobs.upstreams.conns[&id].deadline, None, "{path}");
         match (&mut client.link, path) {
             (Link::Tcp(_, _), "a TCP peer that times out") => {
                 harness.now += IDLE_TIMEOUT;
@@ -2422,9 +2025,7 @@ fn a_quiet_live_stream_closes_its_socket_on_every_path_that_drops_its_exchange()
                     .stop(VarInt::from_u32(ERR_CANCELLED))
                     .unwrap();
                 let mut buffer = Vec::new();
-                while let Some(transmit) =
-                    quic.connection.poll_transmit(harness.now, 1, &mut buffer)
-                {
+                while let Some(transmit) = quic.connection.poll_transmit(harness.now, 1, &mut buffer) {
                     let datagram = BytesMut::from(&buffer[..transmit.size]);
                     buffer.clear();
                     let core = &mut harness.core;
@@ -2437,11 +2038,7 @@ fn a_quiet_live_stream_closes_its_socket_on_every_path_that_drops_its_exchange()
                         &mut Vec::new(),
                     );
                     if let Some(DatagramEvent::ConnectionEvent(handle, event)) = event {
-                        core.quic
-                            .get_mut(&handle)
-                            .unwrap()
-                            .connection
-                            .handle_event(event);
+                        core.quic.get_mut(&handle).unwrap().connection.handle_event(event);
                     }
                 }
                 harness.feed_upstream(id, b"chunk");
@@ -2463,8 +2060,7 @@ fn a_quiet_live_stream_closes_its_socket_on_every_path_that_drops_its_exchange()
 }
 
 #[test]
-fn a_live_stream_whose_upstream_stops_reading_its_body_after_ok_closes_after_sixty_seconds_without_progress()
- {
+fn a_live_stream_whose_upstream_stops_reading_its_body_after_ok_closes_after_sixty_seconds_without_progress() {
     let mut head = build_reply(OUTCOME_OK, CONTENT_BYTES, 0, b"");
     head[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
     for transport in [Transport::Quic, Transport::Tcp] {
@@ -2474,15 +2070,10 @@ fn a_live_stream_whose_upstream_stops_reading_its_body_after_ok_closes_after_six
         let key = client.send(&mut harness, &build_upload(WIRE_OP_STREAM, b"/room", &body));
         let id = harness.dial_upstream();
         let mut taken = Vec::new();
-        harness.core.poll_upstream_bytes(
-            id,
-            &mut CappedWriter::new(&mut taken, 64 * 1024),
-            harness.now,
-        );
-        assert_eq!(
-            client.relay(&mut harness, key, id, &head),
-            Seen::Open(head.clone())
-        );
+        harness
+            .core
+            .poll_upstream_bytes(id, &mut CappedWriter::new(&mut taken, 64 * 1024), harness.now);
+        assert_eq!(client.relay(&mut harness, key, id, &head), Seen::Open(head.clone()));
         assert!(
             harness.core.jobs.upstreams.conns[&id].deadline.is_some(),
             "{transport:?} the unwritten body keeps the clock"
@@ -2493,31 +2084,18 @@ fn a_live_stream_whose_upstream_stops_reading_its_body_after_ok_closes_after_six
             Seen::Reset(head.clone(), ERR_CANCELLED),
             "{transport:?}"
         );
-        assert!(
-            harness.core.shared().memory_used() < body.len(),
-            "{transport:?}"
-        );
+        assert!(harness.core.shared().memory_used() < body.len(), "{transport:?}");
     }
 }
 
 #[test]
 fn the_summary_has_one_line_for_each_failing_address_and_one_for_the_busy_answers() {
-    let mut harness = Harness::with_upstreams(
-        ServerLimits::default(),
-        &["127.0.0.1:9001", "hello=127.0.0.1:9002"],
-    );
+    let mut harness = Harness::with_upstreams(ServerLimits::default(), &["127.0.0.1:9001", "hello=127.0.0.1:9002"]);
     let refused = io::Error::from(ErrorKind::ConnectionRefused);
     let timed_out = io::Error::from(ErrorKind::TimedOut);
-    for (slug, error) in [
-        (b"".as_slice(), &refused),
-        (b"", &timed_out),
-        (b"hello", &refused),
-    ] {
+    for (slug, error) in [(b"".as_slice(), &refused), (b"", &timed_out), (b"hello", &refused)] {
         let mut client = Client::connect(&mut harness, Transport::Tcp);
-        let key = client.send(
-            &mut harness,
-            &build_request(WIRE_OP_QUERY, slug, b"/feed", b"", 0),
-        );
+        let key = client.send(&mut harness, &build_request(WIRE_OP_QUERY, slug, b"/feed", b"", 0));
         let id = harness.find_dial();
         harness.core.handle_upstream_failed(id, error, harness.now);
         assert!(matches!(client.read(&mut harness, key), Seen::Done(_)));
@@ -2532,18 +2110,11 @@ fn the_summary_has_one_line_for_each_failing_address_and_one_for_the_busy_answer
             &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0),
             &reply,
         );
-        assert_eq!(
-            seen,
-            Seen::Done(reply),
-            "an answer of the upstream is relayed as it is"
-        );
+        assert_eq!(seen, Seen::Done(reply), "an answer of the upstream is relayed as it is");
     }
     let shared = harness.core.shared().clone();
     let held = hold_sockets(&shared, shared.max_upstream_sockets());
-    harness.ask(
-        Transport::Tcp,
-        &build_request(WIRE_OP_STREAM, b"", b"/room", b"", 0),
-    );
+    harness.ask(Transport::Tcp, &build_request(WIRE_OP_STREAM, b"", b"/room", b"", 0));
     drop(held);
     assert_eq!(
         harness.take_summary(),
@@ -2556,8 +2127,7 @@ fn the_summary_has_one_line_for_each_failing_address_and_one_for_the_busy_answer
 }
 
 #[test]
-fn a_static_read_a_file_open_a_router_job_and_an_upstream_socket_that_wait_count_in_the_queued_line()
- {
+fn a_static_read_a_file_open_a_router_job_and_an_upstream_socket_that_wait_count_in_the_queued_line() {
     let router = Router::new().query("/q", |_| Ok(crate::router::Reply::text("q")));
     let mut harness = Harness::with_backends(
         ServerLimits {
@@ -2567,9 +2137,7 @@ fn a_static_read_a_file_open_a_router_job_and_an_upstream_socket_that_wait_count
         router,
         &["hello=127.0.0.1:9001"],
     );
-    harness
-        .dir
-        .write("big.bin", &vec![0x5Au8; 4 * STATIC_CHUNK_SIZE]);
+    harness.dir.write("big.bin", &vec![0x5Au8; 4 * STATIC_CHUNK_SIZE]);
     harness.dir.write("small.txt", b"small");
     let shared = harness.core.shared().clone();
     let mut client = harness.connect_tcp();
@@ -2586,10 +2154,7 @@ fn a_static_read_a_file_open_a_router_job_and_an_upstream_socket_that_wait_count
     other.sync_memory(shared.rules().cap, 0);
     open(&mut harness, &mut client, b"", b"/q");
     open(&mut harness, &mut client, b"", b"/small.txt");
-    client
-        .link
-        .mux_mut()
-        .grant_credit(download, MUX_FILE_INITIAL_CREDIT);
+    client.link.mux_mut().grant_credit(download, MUX_FILE_INITIAL_CREDIT);
     harness.pump_tcp(&mut client);
 
     let queued: Vec<String> = shared
@@ -2609,18 +2174,9 @@ fn a_static_read_a_file_open_a_router_job_and_an_upstream_socket_that_wait_count
 #[test]
 fn an_upstream_busy_reaches_an_action_as_upstream_unavailable_and_a_query_as_busy() {
     let busy = build_reply(OUTCOME_GATEWAY_ERROR, 0, TRANSPORT_ERR_BUSY, b"");
-    let unavailable = build_reply(
-        OUTCOME_GATEWAY_ERROR,
-        0,
-        TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
-        b"",
-    );
+    let unavailable = build_reply(OUTCOME_GATEWAY_ERROR, 0, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, b"");
     let query = build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0);
-    let action = [
-        build_request(WIRE_OP_ACTION, b"", b"/pay", b"", 3),
-        b"abc".to_vec(),
-    ]
-    .concat();
+    let action = [build_request(WIRE_OP_ACTION, b"", b"/pay", b"", 3), b"abc".to_vec()].concat();
     for transport in [Transport::Quic, Transport::Tcp] {
         for (request, relayed) in [(&query, &busy), (&action, &unavailable)] {
             let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
@@ -2668,15 +2224,9 @@ impl Client {
         Self::connect_at(harness, transport, CLIENT)
     }
 
-    pub(super) fn connect_at(
-        harness: &mut Harness,
-        transport: Transport,
-        addr: SocketAddr,
-    ) -> Self {
+    pub(super) fn connect_at(harness: &mut Harness, transport: Transport, addr: SocketAddr) -> Self {
         match transport {
-            Transport::Quic => Self::from_link(Link::Quic(
-                harness.connect_quic_at(build_quic_config(), addr),
-            )),
+            Transport::Quic => Self::from_link(Link::Quic(harness.connect_quic_at(build_quic_config(), addr))),
             Transport::Tcp => Self::from_link(Link::Tcp(
                 harness.connect_tcp_at(addr).expect("TCP client admitted"),
                 Vec::new(),
@@ -2700,11 +2250,7 @@ impl Client {
                 let mux = client.link.mux_mut();
                 let is_head_only = head_len == request.len();
                 let stream = mux
-                    .open_stream(
-                        request[..head_len].to_vec(),
-                        MUX_FILE_INITIAL_CREDIT,
-                        is_head_only,
-                    )
+                    .open_stream(request[..head_len].to_vec(), MUX_FILE_INITIAL_CREDIT, is_head_only)
                     .unwrap();
                 if !is_head_only {
                     mux.send_data(stream, Bytes::copy_from_slice(&request[head_len..]), true);
@@ -2832,10 +2378,7 @@ impl Client {
                         MuxEvent::Reset { stream_id, code } => (stream_id, Err(Some(code))),
                         MuxEvent::Stopped { .. } => continue,
                     };
-                    let entry = self
-                        .seen
-                        .entry(Key::Tcp(stream_id))
-                        .or_insert(Seen::Open(Vec::new()));
+                    let entry = self.seen.entry(Key::Tcp(stream_id)).or_insert(Seen::Open(Vec::new()));
                     let Seen::Open(bytes) = entry else {
                         continue;
                     };
@@ -2861,13 +2404,7 @@ impl Client {
         entry.clone()
     }
 
-    pub(super) fn relay(
-        &mut self,
-        harness: &mut Harness,
-        key: Key,
-        id: UpstreamId,
-        reply: &[u8],
-    ) -> Seen {
+    pub(super) fn relay(&mut self, harness: &mut Harness, key: Key, id: UpstreamId, reply: &[u8]) -> Seen {
         let mut fed = 0;
         let mut received = 0;
         let mut idle_rounds = 0;
@@ -2927,10 +2464,7 @@ impl Client {
 
 pub(super) fn find_head_len(request: &[u8]) -> usize {
     let header = RequestHeader::from_le_bytes(request[..REQUEST_SIZE].try_into().unwrap());
-    REQUEST_SIZE
-        + usize::from(header.slug_len)
-        + usize::from(header.path_len)
-        + usize::from(header.meta_len)
+    REQUEST_SIZE + usize::from(header.slug_len) + usize::from(header.path_len) + usize::from(header.meta_len)
 }
 
 impl Harness {
@@ -2948,8 +2482,7 @@ impl Harness {
                 break;
             }
             let len = room.min(bytes.len() - fed);
-            self.core
-                .handle_upstream_bytes(id, &bytes[fed..fed + len], self.now);
+            self.core.handle_upstream_bytes(id, &bytes[fed..fed + len], self.now);
             fed += len;
         }
         fed
@@ -2997,18 +2530,13 @@ impl Harness {
     }
 
     fn next_ready_upstream(&mut self) -> UpstreamId {
-        self.poll_ready_id()
-            .expect("an upstream socket waits for the loop")
+        self.poll_ready_id().expect("an upstream socket waits for the loop")
     }
 
     fn poll_ready_id(&mut self) -> Option<UpstreamId> {
-        self.core
-            .poll_ready_upstream(self.now)
-            .map(|ready| match ready {
-                UpstreamReady::Open { id, .. }
-                | UpstreamReady::Idle { id, .. }
-                | UpstreamReady::Close(id) => id,
-            })
+        self.core.poll_ready_upstream(self.now).map(|ready| match ready {
+            UpstreamReady::Open { id, .. } | UpstreamReady::Idle { id, .. } | UpstreamReady::Close(id) => id,
+        })
     }
 
     fn collect_ready(&mut self) -> Vec<UpstreamReady> {
@@ -3018,10 +2546,7 @@ impl Harness {
     /// The answer for a conn that ended, past the entries of earlier reads of the same id.
     fn find_end(&mut self, id: UpstreamId) -> UpstreamReady {
         let ready = self.collect_ready();
-        assert!(
-            !self.core.jobs.upstreams.conns.contains_key(&id),
-            "{ready:?}"
-        );
+        assert!(!self.core.jobs.upstreams.conns.contains_key(&id), "{ready:?}");
         ready
             .into_iter()
             .find(|ready| match ready {
@@ -3040,7 +2565,9 @@ impl Harness {
         let id = self.find_newest_id();
         let ready = self.collect_ready();
         assert!(
-            ready.iter().any(|ready| matches!(ready, UpstreamReady::Open { id: open, may_reuse: true, .. } if *open == id)),
+            ready
+                .iter()
+                .any(|ready| matches!(ready, UpstreamReady::Open { id: open, may_reuse: true, .. } if *open == id)),
             "{ready:?}"
         );
         self.core.handle_upstream_connected(id, true, self.now);
@@ -3049,13 +2576,7 @@ impl Harness {
 
     fn find_upstream_address(&self, id: UpstreamId) -> Option<String> {
         let conn = self.core.jobs.upstreams.conns.get(&id)?;
-        Some(
-            self.core
-                .backends
-                .upstreams
-                .address(conn.upstream)
-                .to_string(),
-        )
+        Some(self.core.backends.upstreams.address(conn.upstream).to_string())
     }
 
     fn take_summary(&mut self) -> Vec<String> {
@@ -3090,12 +2611,7 @@ impl Write for FailingWriter {
     }
 }
 
-fn ask_upstream(
-    harness: &mut Harness,
-    transport: Transport,
-    request: &[u8],
-    reply: &[u8],
-) -> (Vec<u8>, Seen) {
+fn ask_upstream(harness: &mut Harness, transport: Transport, request: &[u8], reply: &[u8]) -> (Vec<u8>, Seen) {
     let mut client = Client::connect(harness, transport);
     let key = client.send(harness, request);
     let id = harness.dial_upstream();
@@ -3135,19 +2651,10 @@ fn read_quic_stream(client: &mut QuicClient, stream: StreamId, seen: &mut Seen) 
 /// Sends `request` short of its last byte, so its head reserves its body, then holds the whole share of the IP of
 /// `CLIENT` and sends that byte, so the body meets the closed gate of its IP. A `fin` of `false` leaves the request
 /// half open.
-fn send_behind_closed_gate(
-    harness: &mut Harness,
-    client: &mut Client,
-    request: &[u8],
-    fin: bool,
-) -> (Key, PeerGuard) {
+fn send_behind_closed_gate(harness: &mut Harness, client: &mut Client, request: &[u8], fin: bool) -> (Key, PeerGuard) {
     let (sent, last) = request.split_at(request.len() - 1);
     let key = client.send_unfinished(harness, sent);
-    let filler = fill_share_of_address(
-        harness.core.shared(),
-        IpKey::from_ip(CLIENT.ip()),
-        harness.now,
-    );
+    let filler = fill_share_of_address(harness.core.shared(), IpKey::from_ip(CLIENT.ip()), harness.now);
     client.send_rest(harness, key, last, fin);
     (key, filler)
 }
@@ -3178,12 +2685,10 @@ fn hold_ip_sockets(
     count: usize,
 ) -> Vec<UpstreamSlot> {
     (0..count)
-        .map(
-            |_| match shared.try_acquire_upstream_socket(ip_counters, false) {
-                SocketAcquire::Acquired(slot) => slot,
-                _ => panic!("a free socket slot"),
-            },
-        )
+        .map(|_| match shared.try_acquire_upstream_socket(ip_counters, false) {
+            SocketAcquire::Acquired(slot) => slot,
+            _ => panic!("a free socket slot"),
+        })
         .collect()
 }
 

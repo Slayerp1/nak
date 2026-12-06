@@ -10,9 +10,7 @@ use winit::raw_window_handle::RawWindowHandle;
 use winit::window::Window;
 
 use crate::net::WakeProxy;
-pub use os::{
-    DRAWS_IN_RESIZE, IS_SMOOTH_SCROLL_SETTABLE, add_window_icons, read_scroll_preferences,
-};
+pub use os::{DRAWS_IN_RESIZE, IS_SMOOTH_SCROLL_SETTABLE, add_window_icons, read_scroll_preferences};
 
 const CHANGE_ENVIRONMENT: u8 = 1 << 0;
 const CHANGE_CLOCK: u8 = 1 << 1;
@@ -71,16 +69,13 @@ mod os {
     use std::sync::atomic::Ordering;
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-    use windows_sys::Win32::Graphics::Dwm::{
-        DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
-    };
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetSystemMetrics, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXSMICON,
-        SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
-        WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_POWERBROADCAST, WM_SETTINGCHANGE,
-        WM_TIMECHANGE,
+        SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+        WM_NCDESTROY, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMECHANGE,
     };
     use windows_sys::core::BOOL;
     use winit::dpi::PhysicalSize;
@@ -100,21 +95,16 @@ mod os {
     const APP_ICON_GROUP: u16 = 1;
     const MESSAGES_SUBCLASS_ID: usize = 1;
 
-    // Animation effects turned off in the settings of Windows turn the glide off, and a setting of 0 lines scrolls one, because a wheel that moves nothing looks broken
+    // Animation effects turned off in the settings of Windows turn the glide off, and a setting of 0 lines
+    // scrolls one, because a wheel that moves nothing looks broken
     pub fn read_scroll_preferences() -> ScrollPreferences {
         let mut is_animated = BOOL::from(true);
         let mut wheel_lines = DEFAULT_WHEEL_LINES;
         // @SAFETY Each action writes one BOOL or one u32 into the local it points at
         let (has_animation, has_wheel_lines) = unsafe {
             (
-                SystemParametersInfoW(
-                    SPI_GETCLIENTAREAANIMATION,
-                    0,
-                    (&raw mut is_animated).cast(),
-                    0,
-                ) != 0,
-                SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut wheel_lines).cast(), 0)
-                    != 0,
+                SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut is_animated).cast(), 0) != 0,
+                SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut wheel_lines).cast(), 0) != 0,
             )
         };
         let wheel_step = match wheel_lines {
@@ -131,16 +121,13 @@ mod os {
 
     pub fn add_window_icons(attributes: WindowAttributes) -> Result<WindowAttributes, String> {
         let load = |size| {
-            Icon::from_resource(APP_ICON_GROUP, size)
-                .map_err(|error| format!("cannot load the window icon: {error}"))
+            Icon::from_resource(APP_ICON_GROUP, size).map_err(|error| format!("cannot load the window icon: {error}"))
         };
         // @SAFETY GetSystemMetrics takes no pointers and only reads one system value
         let small_side = unsafe { GetSystemMetrics(SM_CXSMICON) } as u32;
         let small = load(Some(PhysicalSize::new(small_side, small_side)))?;
         let big = load(None)?;
-        Ok(attributes
-            .with_window_icon(Some(small))
-            .with_taskbar_icon(Some(big)))
+        Ok(attributes.with_window_icon(Some(small)).with_taskbar_icon(Some(big)))
     }
 
     pub(super) fn start_os_watchers(_wake: WakeProxy) {}
@@ -182,9 +169,7 @@ mod os {
         };
         let mut point = POINT::default();
         // @SAFETY Both calls write one POINT into a local, and the HWND belongs to a live window of this thread
-        let read = unsafe {
-            GetCursorPos(&mut point) != 0 && ScreenToClient(handle.hwnd.get() as _, &mut point) != 0
-        };
+        let read = unsafe { GetCursorPos(&mut point) != 0 && ScreenToClient(handle.hwnd.get() as _, &mut point) != 0 };
         read.then_some([point.x, point.y])
     }
 
@@ -261,15 +246,9 @@ mod os {
     }
 
     pub fn add_window_icons(attributes: WindowAttributes) -> Result<WindowAttributes, String> {
-        let icon = Icon::from_rgba(
-            WINDOW_ICON_RGBA.to_vec(),
-            WINDOW_ICON_SIZE,
-            WINDOW_ICON_SIZE,
-        )
-        .map_err(|error| format!("invalid window icon: {error}"))?;
-        Ok(attributes
-            .with_window_icon(Some(icon))
-            .with_name(APP_ID, APP_ID))
+        let icon = Icon::from_rgba(WINDOW_ICON_RGBA.to_vec(), WINDOW_ICON_SIZE, WINDOW_ICON_SIZE)
+            .map_err(|error| format!("invalid window icon: {error}"))?;
+        Ok(attributes.with_window_icon(Some(icon)).with_name(APP_ID, APP_ID))
     }
 
     // A timer of CLOCK_REALTIME with TFD_TIMER_CANCEL_ON_SET ends its read with ECANCELED when the clock is set and when
@@ -284,13 +263,9 @@ mod os {
         if let Some(bus_path) = portal::find_session_bus() {
             // @SAFETY getuid takes no arguments and always succeeds
             let uid = unsafe { libc::getuid() };
-            let _ = thread::Builder::new()
-                .name("nak-portal".to_owned())
-                .spawn(move || {
-                    portal::watch_settings(&bus_path, uid, || {
-                        record_change(CHANGE_ENVIRONMENT, &settings_wake)
-                    })
-                });
+            let _ = thread::Builder::new().name("nak-portal".to_owned()).spawn(move || {
+                portal::watch_settings(&bus_path, uid, || record_change(CHANGE_ENVIRONMENT, &settings_wake))
+            });
         }
     }
 
@@ -312,8 +287,8 @@ mod os {
     // On X11 winit 0.30.13 grants the request and announces a startup on the root window, which a browser that already runs
     // does not end, so the launch cursor of the desktop would spin for about 15 seconds. Only a Wayland window asks
     pub(super) fn request_activation_token(window: &Window) -> bool {
-        let is_wayland = (window.window_handle())
-            .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)));
+        let is_wayland =
+            (window.window_handle()).is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)));
         is_wayland && window.request_activation_token().is_ok()
     }
 
@@ -324,19 +299,13 @@ mod os {
             return;
         }
         loop {
-            let mut now = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
+            let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
             let mut expirations = 0u64;
             // @SAFETY Each call reads or writes one value of the type it points at in a local, and the timer is open
             let read = unsafe {
                 libc::clock_gettime(libc::CLOCK_REALTIME, &raw mut now);
                 let far = libc::itimerspec {
-                    it_interval: libc::timespec {
-                        tv_sec: 0,
-                        tv_nsec: 0,
-                    },
+                    it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
                     it_value: libc::timespec {
                         tv_sec: now.tv_sec.saturating_add(CLOCK_WATCH_SECONDS),
                         tv_nsec: 0,
@@ -350,9 +319,7 @@ mod os {
             };
             let error = (read < 0).then(|| io::Error::last_os_error().raw_os_error());
             match error {
-                Some(Some(libc::ECANCELED)) => {
-                    record_change(CHANGE_ENVIRONMENT | CHANGE_CLOCK, wake)
-                }
+                Some(Some(libc::ECANCELED)) => record_change(CHANGE_ENVIRONMENT | CHANGE_CLOCK, wake),
                 Some(Some(libc::EINTR)) | None => {}
                 Some(_) => break,
             }

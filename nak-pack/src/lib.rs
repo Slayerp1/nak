@@ -11,19 +11,19 @@ use sha2::{Digest, Sha256};
 
 use nak_abi::ABI_VERSION;
 use nak_abi::delegation::{
-    DelegationError, DelegationParams, DelegationSan, MAX_DELEGATION_CERT_LEN,
-    MAX_DELEGATION_TBS_LEN, encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert,
+    DelegationError, DelegationParams, DelegationSan, MAX_DELEGATION_CERT_LEN, MAX_DELEGATION_TBS_LEN,
+    encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert,
 };
 use nak_abi::nak_file::{
     ARENA_CODE_OFFSET, HeaderError, MANIFEST_PREFETCH_ROUTE, MAX_DESCRIPTION_SIZE, MAX_TITLE_SIZE,
-    MIN_FRAME_ARENA_SIZE, MetadataTextError, NAK_MAGIC, NakHeader, NakManifestSection,
-    OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SYM_NAME_BYTE_RANGE, SYM_TAG_PREFIX,
-    SYM_TAG_SIZE, SectionLayout, TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE,
-    TLV_TAG_TITLE, parse_nak_envelope, read_padded_metadata, validate_metadata_str,
+    MIN_FRAME_ARENA_SIZE, MetadataTextError, NAK_MAGIC, NakHeader, NakManifestSection, OS_PAGE_SIZE, SIG_DOMAIN,
+    SIGNED_HEADER_SIZE, SYM_NAME_BYTE_RANGE, SYM_TAG_PREFIX, SYM_TAG_SIZE, SectionLayout, TLV_TAG_DESCRIPTION,
+    TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE, parse_nak_envelope, read_padded_metadata,
+    validate_metadata_str,
 };
 use nak_abi::rotation::{
-    ChainError, MAX_KEY_CHAIN_SIZE, MAX_KEY_ROTATIONS, MIN_KEY_CHAIN_SIZE, PublisherIdentity,
-    format_rotation_message, validate_chain_signer, verify_key_chain,
+    ChainError, MAX_KEY_CHAIN_SIZE, MAX_KEY_ROTATIONS, MIN_KEY_CHAIN_SIZE, PublisherIdentity, format_rotation_message,
+    validate_chain_signer, verify_key_chain,
 };
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
@@ -123,30 +123,21 @@ pub fn pack(elf: &[u8], key: &[u8; 32]) -> Result<Packed, PackError> {
 }
 
 /// Packages and signs `elf`, applying any title or description overrides in `options`.
-pub fn pack_with_options(
-    elf: &[u8],
-    key: &[u8; 32],
-    options: PackOptions<'_>,
-) -> Result<Packed, PackError> {
+pub fn pack_with_options(elf: &[u8], key: &[u8; 32], options: PackOptions<'_>) -> Result<Packed, PackError> {
     let guest = read_elf32(elf)?;
     if guest.manifest.flags & !MANIFEST_PREFETCH_ROUTE != 0 {
         return Err(PackError::ManifestFlags(guest.manifest.flags));
     }
     let title = read_padded_metadata(&guest.manifest.title).map_err(PackError::InvalidTitle)?;
-    let description =
-        read_padded_metadata(&guest.manifest.description).map_err(PackError::InvalidDescription)?;
+    let description = read_padded_metadata(&guest.manifest.description).map_err(PackError::InvalidDescription)?;
     let title = match options.title {
-        Some(text) => Some(
-            validate_metadata_str(text.as_bytes(), MAX_TITLE_SIZE)
-                .map_err(PackError::InvalidTitle)?,
-        ),
+        Some(text) => Some(validate_metadata_str(text.as_bytes(), MAX_TITLE_SIZE).map_err(PackError::InvalidTitle)?),
         None => title,
     };
     let description = match options.description {
-        Some(text) => Some(
-            validate_metadata_str(text.as_bytes(), MAX_DESCRIPTION_SIZE)
-                .map_err(PackError::InvalidDescription)?,
-        ),
+        Some(text) => {
+            Some(validate_metadata_str(text.as_bytes(), MAX_DESCRIPTION_SIZE).map_err(PackError::InvalidDescription)?)
+        }
         None => description,
     };
     let signing_key = SigningKey::from_bytes(key);
@@ -157,17 +148,9 @@ pub fn pack_with_options(
     let header = build_header(&guest, pubkey)?;
     let mut image = build_image(&header, &guest);
     write_tlv_record(&mut image, TLV_TAG_TITLE, title.map(str::as_bytes));
-    write_tlv_record(
-        &mut image,
-        TLV_TAG_DESCRIPTION,
-        description.map(str::as_bytes),
-    );
+    write_tlv_record(&mut image, TLV_TAG_DESCRIPTION, description.map(str::as_bytes));
     let prefetches_route = guest.manifest.flags & MANIFEST_PREFETCH_ROUTE != 0;
-    write_tlv_record(
-        &mut image,
-        TLV_TAG_PREFETCH_ROUTE,
-        prefetches_route.then_some(&[][..]),
-    );
+    write_tlv_record(&mut image, TLV_TAG_PREFETCH_ROUTE, prefetches_route.then_some(&[][..]));
     write_tlv_record(&mut image, TLV_TAG_KEY_CHAIN, options.key_chain);
     sign_image(&mut image, &signing_key);
     Ok(Packed {
@@ -212,9 +195,7 @@ pub fn parse_publisher_key_file(bytes: &[u8]) -> Result<PublisherKeyFile, String
             bytes.len()
         )
     };
-    let (seed, chain) = bytes
-        .split_first_chunk::<SEED_SIZE>()
-        .ok_or_else(length_error)?;
+    let (seed, chain) = bytes.split_first_chunk::<SEED_SIZE>().ok_or_else(length_error)?;
     let active = derive_pubkey(seed);
     let identity = if chain.is_empty() {
         PublisherIdentity::unrotated(active)
@@ -241,16 +222,8 @@ pub fn rotate_key(current: &PublisherKeyFile, new_seed: &[u8; 32]) -> Result<Vec
     let new_pubkey = derive_pubkey(new_seed);
     let message = format_rotation_message(&current.identity.genesis, links as u32 + 1, &new_pubkey);
     let signature = SigningKey::from_bytes(&current.seed).sign(&message);
-    let chain = current
-        .key_chain()
-        .unwrap_or(current.identity.genesis.as_slice());
-    let file = [
-        new_seed.as_slice(),
-        chain,
-        &new_pubkey,
-        &signature.to_bytes(),
-    ]
-    .concat();
+    let chain = current.key_chain().unwrap_or(current.identity.genesis.as_slice());
+    let file = [new_seed.as_slice(), chain, &new_pubkey, &signature.to_bytes()].concat();
     parse_publisher_key_file(&file)?;
     Ok(file)
 }
@@ -264,15 +237,7 @@ pub fn build_delegation(
     server_pubkey: [u8; 32],
     sans: &[DelegationSan<'_>],
 ) -> Result<Vec<u8>, DelegationError> {
-    build_delegation_with_chain(
-        publisher_key,
-        serial,
-        not_before,
-        not_after,
-        server_pubkey,
-        sans,
-        None,
-    )
+    build_delegation_with_chain(publisher_key, serial, not_before, not_after, server_pubkey, sans, None)
 }
 
 pub fn build_delegation_with_chain(
@@ -371,14 +336,9 @@ struct GuestElf<'a> {
 }
 
 fn read_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
-    let ehdr_bytes = elf
-        .get(..size_of::<Elf32Ehdr>())
-        .ok_or(PackError::NotElf32Le)?;
+    let ehdr_bytes = elf.get(..size_of::<Elf32Ehdr>()).ok_or(PackError::NotElf32Le)?;
     let ehdr: Elf32Ehdr = bytemuck::pod_read_unaligned(ehdr_bytes);
-    if ehdr.e_ident[..4] != ELF_MAGIC
-        || ehdr.e_ident[4] != ELFCLASS32
-        || ehdr.e_ident[5] != ELFDATA2LSB
-    {
+    if ehdr.e_ident[..4] != ELF_MAGIC || ehdr.e_ident[4] != ELFCLASS32 || ehdr.e_ident[5] != ELFDATA2LSB {
         return Err(PackError::NotElf32Le);
     }
     if ehdr.e_machine != EM_RISCV {
@@ -454,10 +414,7 @@ fn read_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
         return Err(PackError::MalformedElf("manifest bytes"));
     }
     let entry = ehdr.e_entry;
-    if entry & 3 != 0
-        || entry < text.addr
-        || u64::from(entry) >= u64::from(text.addr) + u64::from(text.size)
-    {
+    if entry & 3 != 0 || entry < text.addr || u64::from(entry) >= u64::from(text.addr) + u64::from(text.size) {
         return Err(PackError::InvalidEntry(entry));
     }
     Ok(GuestElf {
@@ -553,19 +510,11 @@ fn check_vma(section: &'static str, elf: u32, header: u32) -> Result<(), PackErr
     if elf == header {
         Ok(())
     } else {
-        Err(PackError::LayoutMismatch {
-            section,
-            elf,
-            header,
-        })
+        Err(PackError::LayoutMismatch { section, elf, header })
     }
 }
 
-fn collect_functions(
-    symtab: &[u8],
-    strings: &[u8],
-    text: &Section<'_>,
-) -> Result<Vec<Symbol>, PackError> {
+fn collect_functions(symtab: &[u8], strings: &[u8], text: &Section<'_>) -> Result<Vec<Symbol>, PackError> {
     let text_end = u64::from(text.addr) + u64::from(text.size);
     let mut functions = Vec::new();
     let mut locals = Vec::new();
@@ -573,8 +522,7 @@ fn collect_functions(
         let sym: Elf32Sym = bytemuck::pod_read_unaligned(entry);
         let end = u64::from(sym.st_value) + u64::from(sym.st_size);
         let is_in_text = sym.st_value >= text.addr && end <= text_end;
-        if sym.st_info & 0xF != STT_FUNC || sym.st_value & 3 != 0 || sym.st_size == 0 || !is_in_text
-        {
+        if sym.st_info & 0xF != STT_FUNC || sym.st_value & 3 != 0 || sym.st_size == 0 || !is_in_text {
             continue;
         }
         let name = read_name(strings, sym.st_name, "symbol name")?;
@@ -614,18 +562,9 @@ fn read_section<'a>(elf: &'a [u8], h: &Elf32Shdr) -> Result<Section<'a>, PackErr
     })
 }
 
-fn read_name<'a>(
-    strings: &'a [u8],
-    offset: u32,
-    what: &'static str,
-) -> Result<&'a [u8], PackError> {
-    let tail = strings
-        .get(offset as usize..)
-        .ok_or(PackError::MalformedElf(what))?;
-    let len = tail
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or(PackError::MalformedElf(what))?;
+fn read_name<'a>(strings: &'a [u8], offset: u32, what: &'static str) -> Result<&'a [u8], PackError> {
+    let tail = strings.get(offset as usize..).ok_or(PackError::MalformedElf(what))?;
+    let len = tail.iter().position(|&b| b == 0).ok_or(PackError::MalformedElf(what))?;
     Ok(&tail[..len])
 }
 
@@ -672,8 +611,7 @@ mod tests {
         let manifest = find_section_header(&elf, ".nak_manifest");
         let rodata = find_section_header(&elf, ".rodata");
         let sh_name = offset_of!(Elf32Shdr, sh_name);
-        let manifest_name =
-            word(names + offset_of!(Elf32Shdr, sh_offset)) + word(manifest + sh_name);
+        let manifest_name = word(names + offset_of!(Elf32Shdr, sh_offset)) + word(manifest + sh_name);
         let manifest_bytes = word(manifest + offset_of!(Elf32Shdr, sh_offset)) as usize;
         let rodata_addr = word(rodata + offset_of!(Elf32Shdr, sh_addr));
         let e_flags = offset_of!(Elf32Ehdr, e_flags);
@@ -685,12 +623,7 @@ mod tests {
                 word(e_flags) | 0x1,
                 PackError::CompressedInstructions,
             ),
-            (
-                "float ABI",
-                e_flags,
-                word(e_flags) | 0x4,
-                PackError::FloatAbi,
-            ),
+            ("float ABI", e_flags, word(e_flags) | 0x4, PackError::FloatAbi),
             (
                 "manifest marked SHF_ALLOC",
                 manifest + offset_of!(Elf32Shdr, sh_flags),
@@ -824,9 +757,9 @@ mod tests {
         };
         assert_eq!(
             pack_with_options(&titled, &TEST_KEY, options).err(),
-            Some(PackError::InvalidDescription(
-                MetadataTextError::ForbiddenChar('\u{202E}')
-            )),
+            Some(PackError::InvalidDescription(MetadataTextError::ForbiddenChar(
+                '\u{202E}'
+            ))),
             "a BiDi override in the description of the options"
         );
         let options = PackOptions {
@@ -835,9 +768,7 @@ mod tests {
         };
         assert_eq!(
             pack_with_options(&titled, &TEST_KEY, options).err(),
-            Some(PackError::InvalidTitle(MetadataTextError::ForbiddenChar(
-                '\u{E00B}'
-            ))),
+            Some(PackError::InvalidTitle(MetadataTextError::ForbiddenChar('\u{E00B}'))),
             "an icon of the Host in the title of the options"
         );
     }
@@ -847,15 +778,12 @@ mod tests {
         build_guests();
         let elf = read_guest_elf("hello");
         let genesis = parse_publisher_key_file(&TEST_KEY).unwrap();
-        let rotated =
-            parse_publisher_key_file(&rotate_key(&genesis, &[0x40; 32]).unwrap()).unwrap();
+        let rotated = parse_publisher_key_file(&rotate_key(&genesis, &[0x40; 32]).unwrap()).unwrap();
         let options = PackOptions {
             key_chain: rotated.key_chain(),
             ..PackOptions::default()
         };
-        let image = pack_with_options(&elf, &rotated.seed, options)
-            .unwrap()
-            .image;
+        let image = pack_with_options(&elf, &rotated.seed, options).unwrap().image;
         let envelope = parse_nak_envelope(&image).unwrap();
         assert_eq!(envelope.key_chain, rotated.key_chain());
         assert_eq!(envelope.header.pubkey, rotated.identity.active);
@@ -868,8 +796,7 @@ mod tests {
     // Catches a pack that drops the record of the prefetch, writes it out of the ascending order of the tags, or
     // signs a manifest flag that a reader does not know
     #[test]
-    fn the_prefetch_of_the_route_packs_an_empty_record_before_the_key_chain_and_an_unknown_flag_fails()
-     {
+    fn the_prefetch_of_the_route_packs_an_empty_record_before_the_key_chain_and_an_unknown_flag_fails() {
         build_guests();
         let mut elf = read_guest_elf("hello");
         let manifest = read_u32(
@@ -879,8 +806,7 @@ mod tests {
         let flags_at = manifest as usize + offset_of!(NakManifestSection, flags);
         let description_at = manifest as usize + offset_of!(NakManifestSection, description);
         let genesis = parse_publisher_key_file(&TEST_KEY).unwrap();
-        let rotated =
-            parse_publisher_key_file(&rotate_key(&genesis, &[0x40; 32]).unwrap()).unwrap();
+        let rotated = parse_publisher_key_file(&rotate_key(&genesis, &[0x40; 32]).unwrap()).unwrap();
         let options = PackOptions {
             key_chain: rotated.key_chain(),
             ..PackOptions::default()
@@ -890,15 +816,11 @@ mod tests {
         elf[title_at..title_at + 5].copy_from_slice(b"Hello");
         elf[description_at..description_at + MAX_DESCRIPTION_SIZE].fill(0);
         elf[description_at..description_at + 4].copy_from_slice(b"Demo");
-        let plain = pack_with_options(&elf, &rotated.seed, options)
-            .unwrap()
-            .image;
+        let plain = pack_with_options(&elf, &rotated.seed, options).unwrap().image;
         assert!(!parse_nak_envelope(&plain).unwrap().prefetches_route);
 
         elf[flags_at..flags_at + 4].copy_from_slice(&MANIFEST_PREFETCH_ROUTE.to_le_bytes());
-        let image = pack_with_options(&elf, &rotated.seed, options)
-            .unwrap()
-            .image;
+        let image = pack_with_options(&elf, &rotated.seed, options).unwrap().image;
         let envelope = parse_nak_envelope(&image).unwrap();
         assert!(envelope.prefetches_route);
         assert_eq!(image.len(), plain.len() + TLV_HEADER_SIZE);
@@ -919,10 +841,7 @@ mod tests {
 
         let unknown = MANIFEST_PREFETCH_ROUTE | 1 << 1;
         elf[flags_at..flags_at + 4].copy_from_slice(&unknown.to_le_bytes());
-        assert_eq!(
-            pack(&elf, &TEST_KEY).err(),
-            Some(PackError::ManifestFlags(unknown))
-        );
+        assert_eq!(pack(&elf, &TEST_KEY).err(), Some(PackError::ManifestFlags(unknown)));
     }
 
     fn build_guests() {
@@ -944,19 +863,13 @@ mod tests {
     }
 
     fn read_guest_elf(name: &str) -> Vec<u8> {
-        fs::read(Path::new(GUESTS_DIR).join(GUEST_BIN_DIR).join(name))
-            .expect("read the guest ELF, build guests/ first")
+        fs::read(Path::new(GUESTS_DIR).join(GUEST_BIN_DIR).join(name)).expect("read the guest ELF, build guests/ first")
     }
 
     fn find_section_header(elf: &[u8], name: &str) -> usize {
         let ehdr: Elf32Ehdr = read_pod(elf, 0, "test offset").unwrap();
         let header_at = |i: usize| ehdr.e_shoff as usize + i * size_of::<Elf32Shdr>();
-        let names: Elf32Shdr = read_pod(
-            elf,
-            header_at(usize::from(ehdr.e_shstrndx)),
-            "section table",
-        )
-        .unwrap();
+        let names: Elf32Shdr = read_pod(elf, header_at(usize::from(ehdr.e_shstrndx)), "section table").unwrap();
         let names = read_section(elf, &names).unwrap().bytes;
         (0..usize::from(ehdr.e_shnum))
             .map(header_at)

@@ -1,9 +1,9 @@
 use nak_abi::queue::{CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, SQE_QUIC_ONLY};
 use nak_abi::wire::{
-    ERR_VIEW_CLOSED, OUTCOME_GATEWAY_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT, ResponseHeader,
-    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_OVERSIZED,
-    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_QUIC_UNAVAILABLE, TRANSPORT_ERR_RESET_OR_TRUNCATED,
-    TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_ACTION, WIRE_OP_QUERY,
+    ERR_VIEW_CLOSED, OUTCOME_GATEWAY_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT, ResponseHeader, TRANSPORT_ERR_BUSY,
+    TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR,
+    TRANSPORT_ERR_QUIC_UNAVAILABLE, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
+    TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_ACTION, WIRE_OP_QUERY,
 };
 use nak_transport::{IDLE_TIMEOUT, KEEP_ALIVE_INTERVAL};
 
@@ -33,10 +33,7 @@ fn a_gateway_busy_sends_a_query_and_an_action_again_and_a_busy_reset_ends_only_t
     let mut rig = start_rig(jobs, started);
     rig.run_until(|rig| rig.tcp.held_len() == 2);
     rig.tcp.answer_calls(BUSY, &[], true);
-    rig.run_until(|rig| {
-        (rig.net_loop.origins.values())
-            .all(|origin| origin.jobs.iter().all(|job| job.sent.is_none()))
-    });
+    rig.run_until(|rig| (rig.net_loop.origins.values()).all(|origin| origin.jobs.iter().all(|job| job.sent.is_none())));
     assert!(rig.calls.is_empty());
     let wait = Duration::from_millis(100);
     rig.now = started + wait - Duration::from_millis(1);
@@ -49,11 +46,7 @@ fn a_gateway_busy_sends_a_query_and_an_action_again_and_a_busy_reset_ends_only_t
     let (ticket, ended) = &rig.calls[0];
     assert_eq!(
         (*ticket, ended.outcome, ended.code),
-        (
-            2,
-            CQE_OUTCOME_TRANSPORT_ERROR,
-            TRANSPORT_ERR_RESET_OR_TRUNCATED
-        )
+        (2, CQE_OUTCOME_TRANSPORT_ERROR, TRANSPORT_ERR_RESET_OR_TRUNCATED)
     );
     assert_eq!(rig.find_job(1).busy_retries, 2);
     rig.now += Duration::from_millis(200);
@@ -89,11 +82,7 @@ fn the_bucket_stops_the_retries_at_16_tokens_and_a_retry_past_the_deadline_fails
         busy_tokens: BUSY_BUCKET_HALVES,
     };
     for _ in 0..16 {
-        let index = origin
-            .jobs
-            .iter()
-            .position(|job| job.busy_retries == 0)
-            .unwrap();
+        let index = origin.jobs.iter().position(|job| job.busy_retries == 0).unwrap();
         origin.retry_busy(index, now, &results, &wake, |cap| cap);
     }
     assert!(loads.try_recv().is_err());
@@ -200,18 +189,10 @@ fn a_dropped_instance_ends_its_calls_and_keeps_an_action_sent_whole_until_its_an
         let Phase::Live { main, .. } = &origin.phase else {
             return false;
         };
-        (origin.jobs.iter()).all(|job| {
-            job.sent
-                .is_some_and(|sent| main.has_sent_whole(sent.stream))
-        })
+        (origin.jobs.iter()).all(|job| job.sent.is_some_and(|sent| main.has_sent_whole(sent.stream)))
     });
     rig.net_loop.drop_instance(1, rig.now);
-    let tickets: Vec<_> = rig
-        .find_origin()
-        .jobs
-        .iter()
-        .map(|job| job.ticket)
-        .collect();
+    let tickets: Vec<_> = rig.find_origin().jobs.iter().map(|job| job.ticket).collect();
     assert_eq!(tickets, [2, 3]);
     assert!(rig.find_job(2).is_orphaned);
     assert_eq!(rig.find_job(2).deadline, Some(rig.now + ORPHAN_ACTION_WAIT));
@@ -221,12 +202,7 @@ fn a_dropped_instance_ends_its_calls_and_keeps_an_action_sent_whole_until_its_an
         ..ResponseHeader::default()
     };
     rig.tcp.answer_calls(answer, b"x", true);
-    rig.run_until(|rig| {
-        rig.net_loop
-            .origins
-            .values()
-            .all(|origin| origin.jobs.is_empty())
-    });
+    rig.run_until(|rig| rig.net_loop.origins.values().all(|origin| origin.jobs.is_empty()));
     let tickets: Vec<_> = rig.calls.iter().map(|call| call.0).collect();
     assert_eq!(tickets, [3]);
 }
@@ -267,8 +243,7 @@ fn a_tcp_connection_pings_while_a_long_call_is_out_and_stops_after_it_ends() {
 // Catches `Job::new` restarting `deadline` when the FIFO dispatches a call or evaluating keep-alive against remaining
 // time after FIFO wait
 #[test]
-fn a_call_of_40_s_that_waited_12_s_in_the_fifo_keeps_the_deadline_of_its_submit_and_its_keep_alive()
-{
+fn a_call_of_40_s_that_waited_12_s_in_the_fifo_keeps_the_deadline_of_its_submit_and_its_keep_alive() {
     let submitted = Instant::now();
     let JobKind::Query(mut call) = build_call_job(1, WIRE_OP_QUERY, 1, submitted).kind else {
         unreachable!("the helper builds a call");
@@ -336,12 +311,7 @@ fn an_action_of_an_instance_dropped_before_its_first_turn_does_not_go_out() {
     rig.net_loop.start_job(2, &remote, None, query, rig.now);
     rig.net_loop.drop_instance(1, rig.now);
     rig.run_until(|rig| rig.tcp.held_len() == 1);
-    let tickets: Vec<_> = rig
-        .find_origin()
-        .jobs
-        .iter()
-        .map(|job| job.ticket)
-        .collect();
+    let tickets: Vec<_> = rig.find_origin().jobs.iter().map(|job| job.ticket).collect();
     assert_eq!(tickets, [2]);
     rig.tcp.answer_calls(build_ok(1), b"x", true);
     rig.run_until(|rig| rig.calls.len() == 1);
@@ -365,10 +335,7 @@ fn a_dropped_instance_and_an_expired_orphan_stop_with_view_closed_and_a_cancel_w
         let Phase::Live { main, .. } = &origin.phase else {
             return false;
         };
-        (origin.jobs.iter()).all(|job| {
-            job.sent
-                .is_some_and(|sent| main.has_sent_whole(sent.stream))
-        })
+        (origin.jobs.iter()).all(|job| job.sent.is_some_and(|sent| main.has_sent_whole(sent.stream)))
     });
     rig.net_loop.drop_instance(1, rig.now);
     rig.net_loop.drop_instance(2, rig.now);
@@ -408,8 +375,7 @@ fn a_load_without_a_pin_does_not_open_a_call_to_a_connection_of_another_key() {
     let call = build_call_job(1, WIRE_OP_QUERY, 1, rig.now).kind;
     let pin = Some(build_pin(OTHER_KEY));
     rig.net_loop.start_job(1, &remote, pin, call, rig.now);
-    rig.net_loop
-        .start_job(2, &remote, None, JobKind::Load, rig.now);
+    rig.net_loop.start_job(2, &remote, None, JobKind::Load, rig.now);
     rig.run_until(|rig| rig.calls.len() == 1 && rig.tcp.held_len() == 1);
     assert_eq!(rig.calls[0].1.code, TRANSPORT_ERR_CONNECT_FAILED);
     assert_eq!(rig.tcp.collect_held_payloads().len(), 1);
@@ -419,8 +385,7 @@ fn a_load_without_a_pin_does_not_open_a_call_to_a_connection_of_another_key() {
 // Catches an elapsed `Busy` backoff deadline remaining in `find_next_deadline` and spinning the network thread while
 // waiting for a connection
 #[test]
-fn a_passed_retry_time_of_a_job_that_waits_for_its_origin_leaves_the_next_deadline_at_the_job_deadline()
- {
+fn a_passed_retry_time_of_a_job_that_waits_for_its_origin_leaves_the_next_deadline_at_the_job_deadline() {
     let now = Instant::now();
     let mut rig = ClientRig::start(now);
     let remote = format_peer_remote(rig.tcp.address);
@@ -431,10 +396,7 @@ fn a_passed_retry_time_of_a_job_that_waits_for_its_origin_leaves_the_next_deadli
     origin.phase = Phase::Resolving;
     origin.jobs[0].retry_at = Some(now);
     let NetLoop {
-        origins,
-        results,
-        wake,
-        ..
+        origins, results, wake, ..
     } = &mut rig.net_loop;
     for origin in origins.values_mut() {
         origin.expire_jobs(now, results, wake);
@@ -543,10 +505,7 @@ fn a_body_of_unknown_length_ends_at_fin_past_its_buffer_as_oversized_and_at_a_re
         let ended = &rig.calls[0].1;
         assert_eq!(ended.code, code, "{body:?}");
         if code == 0 {
-            assert_eq!(
-                (ended.outcome, ended.body.as_slice()),
-                (CQE_OUTCOME_OK, body)
-            );
+            assert_eq!((ended.outcome, ended.body.as_slice()), (CQE_OUTCOME_OK, body));
         }
     }
 }
@@ -554,8 +513,7 @@ fn a_body_of_unknown_length_ends_at_fin_past_its_buffer_as_oversized_and_at_a_re
 // Catches `OUTCOME_RETRY_1RTT` failing to resend an early call, retaining `CQE_0RTT_USED` on the `1-RTT` retry, or
 // succeeding on a `1-RTT` request
 #[test]
-fn a_retry_in_1rtt_sends_an_early_call_again_without_0rtt_used_and_fails_a_call_that_was_not_early()
-{
+fn a_retry_in_1rtt_sends_an_early_call_again_without_0rtt_used_and_fails_a_call_that_was_not_early() {
     let started = Instant::now();
     let retry = ResponseHeader {
         outcome: OUTCOME_RETRY_1RTT,
@@ -568,10 +526,7 @@ fn a_retry_in_1rtt_sends_an_early_call_again_without_0rtt_used_and_fails_a_call_
         is_early: true,
     };
     job.mark_sent(early, 10, Instant::now());
-    assert!(matches!(
-        job.take(&retry.to_le_bytes(), started),
-        JobProgress::Resend
-    ));
+    assert!(matches!(job.take(&retry.to_le_bytes(), started), JobProgress::Resend));
     job.has_retried = true;
     let late = Sent {
         stream: StreamKey::Tcp(3),
@@ -629,19 +584,11 @@ fn an_action_the_server_holds_whole_still_gets_its_answer_after_stop() {
         let Phase::Live { main, .. } = &origin.phase else {
             return false;
         };
-        (origin.jobs.iter()).all(|job| {
-            job.sent
-                .is_some_and(|sent| main.has_sent_whole(sent.stream))
-        })
+        (origin.jobs.iter()).all(|job| job.sent.is_some_and(|sent| main.has_sent_whole(sent.stream)))
     });
     rig.commands.send(Command::Stop).unwrap();
     rig.turn();
-    let tickets: Vec<_> = rig
-        .find_origin()
-        .jobs
-        .iter()
-        .map(|job| job.ticket)
-        .collect();
+    let tickets: Vec<_> = rig.find_origin().jobs.iter().map(|job| job.ticket).collect();
     assert_eq!(tickets, [1]);
     assert!(rig.find_job(1).is_orphaned);
     rig.tcp.answer_calls(build_ok(1), b"x", true);

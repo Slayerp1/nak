@@ -22,13 +22,9 @@ use crate::os::desktop;
 use crate::os::environment::read_environment;
 use crate::os::pacer::{PACES_REDRAW, Pacer};
 use crate::os::startup::{StartupTimer, print_to_parent_console};
-use crate::renderer::{
-    FrameOutcome, FrameStart, GPU_WAIT_TIMEOUT, Renderer, RendererError, VulkanBase,
-};
+use crate::renderer::{FrameOutcome, FrameStart, GPU_WAIT_TIMEOUT, Renderer, RendererError, VulkanBase};
 use crate::scale::{MAX_SCALE_PERMILLE, MIN_SCALE_PERMILLE, to_device_px};
-use crate::shell::{
-    AppliedLoads, BAR_HEIGHT, ImeFocus, MIN_RENDER_DEADLINE, Shell, VIEW_BAKE_BUDGET,
-};
+use crate::shell::{AppliedLoads, BAR_HEIGHT, ImeFocus, MIN_RENDER_DEADLINE, Shell, VIEW_BAKE_BUDGET};
 use crate::view::calculate_elapsed_us;
 use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 
@@ -157,12 +153,7 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
-        event: WindowEvent,
-    ) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _window_id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
                 self.shell.commit_search_draft();
@@ -210,7 +201,8 @@ impl ApplicationHandler for App {
                     self.request_input_frame("move", arrived);
                 }
             }
-            // CursorLeft leaves a drag running, because Windows keeps the capture while the button is down and sends CursorLeft as soon as the pointer crosses the client edge
+            // CursorLeft leaves a drag running, because Windows keeps the capture while the button is down and sends
+            // CursorLeft as soon as the pointer crosses the client edge
             WindowEvent::CursorLeft { .. } => {
                 if self.shell.record_pointer_left() {
                     self.request_redraw();
@@ -262,12 +254,7 @@ impl ApplicationHandler for App {
         self.request_external_open();
     }
 
-    fn device_event(
-        &mut self,
-        _event_loop: &ActiveEventLoop,
-        _device_id: DeviceId,
-        event: DeviceEvent,
-    ) {
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _device_id: DeviceId, event: DeviceEvent) {
         let DeviceEvent::MouseMotion {
             delta: (delta_x, delta_y),
         } = event
@@ -336,17 +323,13 @@ impl Drop for App {
 }
 
 impl App {
-    fn start(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        worker: JoinHandle<VulkanStartup>,
-    ) -> Result<(), String> {
+    fn start(&mut self, event_loop: &ActiveEventLoop, worker: JoinHandle<VulkanStartup>) -> Result<(), String> {
         let window = self.create_window(event_loop);
         if let Ok(window) = &window {
             let size = window.inner_size();
-            let scale_permille = self.fixed_scale_permille.unwrap_or_else(|| {
-                calculate_scale_permille(window.scale_factor()).unwrap_or(DEFAULT_SCALE_PERMILLE)
-            });
+            let scale_permille = self
+                .fixed_scale_permille
+                .unwrap_or_else(|| calculate_scale_permille(window.scale_factor()).unwrap_or(DEFAULT_SCALE_PERMILLE));
             self.shell.set_scale(scale_permille);
             let is_dark = window.theme() == Some(Theme::Dark);
             self.shell.start_environment(read_environment(is_dark));
@@ -369,22 +352,17 @@ impl App {
         let startup = startup.map_err(|_| "the Vulkan worker panicked".to_owned())?;
         self.timer.merge(startup.timer);
         let base = startup.base.map_err(|error| error.to_string())?;
-        self.shell
-            .record_gpu(base.get_name_of_gpu(), base.get_driver_info());
+        self.shell.record_gpu(base.get_name_of_gpu(), base.get_driver_info());
         let summary_of_gpu = base.format_summary_of_gpu();
-        let renderer = Renderer::attach_window(
-            base,
-            Arc::clone(&window),
-            self.present_mode,
-            &mut self.timer,
-        )
-        .map_err(|error| {
-            RendererError::OnGpu {
-                summary_of_gpu,
-                error: Box::new(error),
-            }
-            .to_string()
-        })?;
+        let renderer = Renderer::attach_window(base, Arc::clone(&window), self.present_mode, &mut self.timer).map_err(
+            |error| {
+                RendererError::OnGpu {
+                    summary_of_gpu,
+                    error: Box::new(error),
+                }
+                .to_string()
+            },
+        )?;
         self.timer.mark("swapchain_created");
         self.window = Some(window);
         self.renderer = Some(renderer);
@@ -393,7 +371,8 @@ impl App {
         if event_loop.exiting() {
             return Ok(());
         }
-        // @PERF DWM transitions stay off for the first show so the window appears without the 9 to 10 ms open fade, and come back after TRANSITION_FRAMES so minimize and restore animate again
+        // @PERF DWM transitions stay off for the first show so the window appears without the 9 to 10 ms open fade,
+        // and come back after TRANSITION_FRAMES so minimize and restore animate again
         self.set_transitions_disabled(true);
         if let Some(window) = &self.window {
             window.set_visible(true);
@@ -423,7 +402,8 @@ impl App {
         Ok(Arc::new(window))
     }
 
-    // @INVARIANT No frame is drawn once the loop exits, because winit still delivers the redraw and resize events queued before the exit
+    // @INVARIANT No frame is drawn once the loop exits, because winit still delivers the redraw and resize events
+    // queued before the exit
     fn draw(&mut self, event_loop: &ActiveEventLoop, kind: FrameKind) {
         if event_loop.exiting() {
             return;
@@ -449,11 +429,7 @@ impl App {
         }
     }
 
-    fn render_frame(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        kind: FrameKind,
-    ) -> Result<(), String> {
+    fn render_frame(&mut self, event_loop: &ActiveEventLoop, kind: FrameKind) -> Result<(), String> {
         let frame_started = Instant::now();
         let is_on_tick = self.pacer.take_frame_on_tick();
         self.resize_frame_size = None;
@@ -471,10 +447,7 @@ impl App {
         let Some(renderer) = self.renderer.as_mut() else {
             return Ok(());
         };
-        let mut slot = match renderer
-            .begin_frame(wait_ns)
-            .map_err(|error| error.to_string())?
-        {
+        let mut slot = match renderer.begin_frame(wait_ns).map_err(|error| error.to_string())? {
             FrameStart::Open(slot) => slot,
             FrameStart::NoSwapchain => return Ok(()),
             FrameStart::TimedOut => {
@@ -534,8 +507,7 @@ impl App {
             renderer.set_present_mode(vk::PresentModeKHR::FIFO);
             self.present_mode_is_automatic = false;
         }
-        let present_mode =
-            renderer.get_present_mode_name(PACES_REDRAW && self.present_mode_is_automatic);
+        let present_mode = renderer.get_present_mode_name(PACES_REDRAW && self.present_mode_is_automatic);
         let frame_us = calculate_elapsed_us(frame_started) - wait_us;
         match outcome {
             FrameOutcome::Presented => {
@@ -543,8 +515,7 @@ impl App {
                 self.set_window_state(self.is_minimized, false);
                 let monitor = (self.window.as_ref()).and_then(|window| window.current_monitor());
                 let refresh_period = read_refresh_period(monitor.as_ref());
-                self.shell
-                    .update_render_deadlines(frame_us, gpu_us, refresh_period);
+                self.shell.update_render_deadlines(frame_us, gpu_us, refresh_period);
                 self.record_present(kind, frame_size, monitor.as_ref(), refresh_period);
                 self.finish_presented_frame(event_loop, frame_size);
             }
@@ -582,17 +553,12 @@ impl App {
         refresh_period: Duration,
     ) {
         if kind != FrameKind::Opening {
-            self.pacer
-                .mark_presented(monitor, refresh_period, Instant::now());
+            self.pacer.mark_presented(monitor, refresh_period, Instant::now());
         }
         self.resize_frame_size = (kind == FrameKind::Resize).then_some(frame_size);
     }
 
-    fn finish_presented_frame(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        frame_size: PhysicalSize<u32>,
-    ) {
+    fn finish_presented_frame(&mut self, event_loop: &ActiveEventLoop, frame_size: PhysicalSize<u32>) {
         self.frames_presented += 1;
         if self.frames_presented == 1 {
             self.timer.mark("first_present");
@@ -679,7 +645,8 @@ impl App {
         }
     }
 
-    // @INVARIANT The lock follows the capture from here, because the capture ends on many paths and render_frame returns early while the window is minimized
+    // @INVARIANT The lock follows the capture from here, because the capture ends on many paths and render_frame returns
+    // early while the window is minimized
     fn update_pointer_lock(&mut self) {
         let has_capture = self.shell.has_capture();
         let Some(window) = &self.window else {
@@ -704,7 +671,8 @@ impl App {
         self.is_pointer_locked = has_capture;
     }
 
-    // @INVARIANT A new field, address bar or tab closes the IME and opens it again, so a half composition never lands in the next one
+    // @INVARIANT A new field, address bar or tab closes the IME and opens it again, so a half composition never lands
+    // in the next one
     fn update_ime(&mut self) {
         let Some(window) = &self.window else {
             return;
@@ -732,8 +700,7 @@ impl App {
         if !self.shell.mark_pending_external_asked() {
             return;
         }
-        let is_asked =
-            (self.window.as_ref()).is_some_and(|window| desktop::request_activation_token(window));
+        let is_asked = (self.window.as_ref()).is_some_and(|window| desktop::request_activation_token(window));
         if !is_asked && self.shell.open_pending_external(None) {
             self.request_redraw();
         }
@@ -857,14 +824,12 @@ impl App {
     // so the window reads the state the window manager wrote before it draws. Windows gives a minimized window the size 0
     // and Wayland reports no state, so neither takes this path
     fn sync_minimized_property(&mut self, now: Instant, requests_redraw: bool) -> bool {
-        let has_size =
-            (self.get_window_size()).is_some_and(|size| size.width > 0 && size.height > 0);
+        let has_size = (self.get_window_size()).is_some_and(|size| size.width > 0 && size.height > 0);
         if !has_size {
             self.minimized_poll_at = None;
             return self.is_minimized;
         }
-        let is_minimized =
-            (self.window.as_ref()).and_then(|window| window.is_minimized()) == Some(true);
+        let is_minimized = (self.window.as_ref()).and_then(|window| window.is_minimized()) == Some(true);
         let was_minimized = self.is_minimized;
         self.minimized_poll_at = is_minimized.then_some(now + MINIMIZED_POLL_INTERVAL);
         self.set_window_state(is_minimized, self.is_stalled);
@@ -901,11 +866,7 @@ impl App {
     }
 
     // A frame frees the images and resizes the staging buffer too, so the wake matters while the window does not draw
-    fn free_due_resources(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        now: Instant,
-    ) -> Option<Instant> {
+    fn free_due_resources(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> Option<Instant> {
         let renderer = self.renderer.as_mut()?;
         let wake = renderer.find_image_wake();
         if !wake.is_some_and(|wake| wake <= now) {
@@ -925,8 +886,7 @@ impl App {
     fn apply_os_changes(&mut self) {
         let changes = desktop::take_os_changes();
         if changes.has_environment {
-            let is_dark =
-                (self.window.as_ref()).is_some_and(|window| window.theme() == Some(Theme::Dark));
+            let is_dark = (self.window.as_ref()).is_some_and(|window| window.theme() == Some(Theme::Dark));
             self.apply_environment(is_dark);
         }
         if changes.has_clock && self.shell.expire_timers() {
@@ -959,8 +919,7 @@ impl App {
     }
 
     fn record_waiting_input(&mut self, kind: &'static str, arrived: Instant) {
-        self.waiting_input
-            .get_or_insert(WaitingInput { kind, arrived });
+        self.waiting_input.get_or_insert(WaitingInput { kind, arrived });
     }
 
     fn fail(&mut self, event_loop: &ActiveEventLoop, message: String) {
@@ -1005,19 +964,18 @@ impl ResizeRun {
         }
     }
 
-    // @INVARIANT Request 0 is the largest size, asked for at once and held for the settle time, so a script can click the page before the sweep, and request n after it is step n of the sweep
+    // @INVARIANT Request 0 is the largest size, asked for at once and held for the settle time, so a script can click
+    // the page before the sweep, and request n after it is step n of the sweep
     fn find_next_size(&self, now: Instant, scale_permille: u16) -> Option<PhysicalSize<u32>> {
-        let is_due =
-            self.awaited_size.is_none() && now < self.ends_at && now >= self.calculate_due_time();
+        let is_due = self.awaited_size.is_none() && now < self.ends_at && now >= self.calculate_due_time();
         is_due.then(|| calculate_resize_size(self.requested_sizes, scale_permille))
     }
 
     // winit can read the ConfigureNotify of X11 into its queue and sleep on the socket, so a wait for a size wakes the loop
     // that drains the queue
     fn calculate_wake_time(&self, now: Instant) -> Instant {
-        let awaited_wakes = (now.saturating_duration_since(self.requested_at)).as_millis()
-            / RESIZE_AWAIT_WAKE.as_millis()
-            + 1;
+        let awaited_wakes =
+            (now.saturating_duration_since(self.requested_at)).as_millis() / RESIZE_AWAIT_WAKE.as_millis() + 1;
         match self.awaited_size {
             Some(_) => self
                 .ends_at
@@ -1034,12 +992,7 @@ impl ResizeRun {
         }
     }
 
-    fn record_request(
-        &mut self,
-        awaited_size: Option<PhysicalSize<u32>>,
-        now: Instant,
-        resizes: u64,
-    ) {
+    fn record_request(&mut self, awaited_size: Option<PhysicalSize<u32>>, now: Instant, resizes: u64) {
         if self.requested_sizes == 1 {
             self.resizes_before = Some(resizes);
         }
@@ -1082,9 +1035,7 @@ impl ResizeRun {
 fn calculate_resize_size(step: u32, scale_permille: u16) -> PhysicalSize<u32> {
     let phase = step % (2 * RESIZE_STEPS_PER_SWEEP);
     let position = phase.min(2 * RESIZE_STEPS_PER_SWEEP - phase);
-    let shrink = |largest: u32, smallest: u32| {
-        largest - (largest - smallest) * position / RESIZE_STEPS_PER_SWEEP
-    };
+    let shrink = |largest: u32, smallest: u32| largest - (largest - smallest) * position / RESIZE_STEPS_PER_SWEEP;
     PhysicalSize::new(
         shrink(LARGEST_RESIZE_PAGE.width, SMALLEST_RESIZE_PAGE.width),
         shrink(LARGEST_RESIZE_PAGE.height, SMALLEST_RESIZE_PAGE.height)
@@ -1093,18 +1044,12 @@ fn calculate_resize_size(step: u32, scale_permille: u16) -> PhysicalSize<u32> {
 }
 
 // X11 has no Wayland frame callbacks, so drags and pointer capture switch to FIFO there while Wayland stays on MAILBOX
-fn should_pace_with_fifo(
-    is_x11: bool,
-    paces_redraw: bool,
-    is_dragging: bool,
-    has_capture: bool,
-) -> bool {
+fn should_pace_with_fifo(is_x11: bool, paces_redraw: bool, is_dragging: bool, has_capture: bool) -> bool {
     !PACES_REDRAW && (paces_redraw || (is_x11 && (is_dragging || has_capture)))
 }
 
 fn is_rounded_to(asked: PhysicalSize<u32>, size: PhysicalSize<u32>) -> bool {
-    asked.width.abs_diff(size.width) <= RESIZE_ROUNDING_PX
-        && asked.height.abs_diff(size.height) <= RESIZE_ROUNDING_PX
+    asked.width.abs_diff(size.width) <= RESIZE_ROUNDING_PX && asked.height.abs_diff(size.height) <= RESIZE_ROUNDING_PX
 }
 
 fn read_refresh_period(monitor: Option<&MonitorHandle>) -> Duration {
@@ -1112,9 +1057,7 @@ fn read_refresh_period(monitor: Option<&MonitorHandle>) -> Duration {
         .and_then(MonitorHandle::refresh_rate_millihertz)
         // Windows reports 0 or 1 Hz for the default rate of the hardware, so both take the default period
         .filter(|&millihertz| millihertz > ONE_HZ_IN_MILLIHERTZ)
-        .map_or(DEFAULT_REFRESH_PERIOD, |millihertz| {
-            MILLIHERTZ_PERIOD / millihertz
-        })
+        .map_or(DEFAULT_REFRESH_PERIOD, |millihertz| MILLIHERTZ_PERIOD / millihertz)
 }
 
 fn calculate_scale_permille(scale_factor: f64) -> Option<u16> {
@@ -1141,15 +1084,7 @@ mod tests {
             timer: StartupTimer::start(),
         });
         let shell = Shell::new(View::from_page(HostPage::Home));
-        App::new(
-            shell,
-            worker,
-            StartupTimer::start(),
-            None,
-            false,
-            false,
-            None,
-        )
+        App::new(shell, worker, StartupTimer::start(), None, false, false, None)
     }
 
     // Catches a run with --scale that a change of the scale of the OS moves to another scale, and a change of the OS that a
@@ -1167,7 +1102,8 @@ mod tests {
         assert_eq!(app.shell.scale_permille(), 1250);
     }
 
-    // Catches a later event that replaces the one waiting, which hides the wait of the first, and a frame that leaves the input waiting, which charges it to the next frame again.
+    // Catches a later event that replaces the one waiting, which hides the wait of the first, and a frame that leaves
+    // the input waiting, which charges it to the next frame again.
     #[test]
     fn the_first_input_waits_until_a_frame_takes_it() {
         let mut app = build_app();
@@ -1220,18 +1156,19 @@ mod tests {
         for step in 0..=240 {
             let size = sweep_size(step);
             assert!(
-                (800..=1280).contains(&size.width)
-                    && (500 + bar..=800 + bar).contains(&size.height),
+                (800..=1280).contains(&size.width) && (500 + bar..=800 + bar).contains(&size.height),
                 "step {step} gives {size:?}"
             );
         }
         assert_eq!(calculate_resize_size(0, 1250), PhysicalSize::new(1280, 840));
     }
 
-    // Catches a sweep that starts before the settle time is over, a size asked for before 16 ms have passed or before a frame of the size asked for last was presented, a frame of another size taken for that frame, a refused size that stalls the run, the resizes of the settle time counted as drawn, a wake time that spins, and a size asked for after the run ended.
+    // Catches a sweep that starts before the settle time is over, a size asked for before 16 ms have passed or before
+    // a frame of the size asked for last was presented, a frame of another size taken for that frame, a refused size
+    // that stalls the run, the resizes of the settle time counted as drawn, a wake time that spins, and a size asked
+    // for after the run ended.
     #[test]
-    fn the_run_settles_at_the_largest_size_then_asks_for_a_size_every_16_ms_once_the_last_was_presented()
-     {
+    fn the_run_settles_at_the_largest_size_then_asks_for_a_size_every_16_ms_once_the_last_was_presented() {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
         let sweep_size = |step| calculate_resize_size(step, DEFAULT_SCALE_PERMILLE);
@@ -1273,10 +1210,7 @@ mod tests {
         let mut run = ResizeRun::new(start);
         run.record_request(Some(size), start, 0);
         run.record_resized(PhysicalSize::new(1600, 956));
-        assert_eq!(
-            run.find_next_size(start, DEFAULT_SCALE_PERMILLE),
-            Some(size)
-        );
+        assert_eq!(run.find_next_size(start, DEFAULT_SCALE_PERMILLE), Some(size));
         run.record_request(Some(size), start, 0);
         let rounded = PhysicalSize::new(size.width, size.height + 1);
         run.record_resized(rounded);
@@ -1288,19 +1222,10 @@ mod tests {
     // though frame callbacks already pace it.
     #[test]
     fn x11_drags_and_capture_switch_to_fifo_while_wayland_drags_stay_on_mailbox() {
-        assert_eq!(
-            should_pace_with_fifo(true, false, true, false),
-            !PACES_REDRAW
-        );
-        assert_eq!(
-            should_pace_with_fifo(true, false, false, true),
-            !PACES_REDRAW
-        );
+        assert_eq!(should_pace_with_fifo(true, false, true, false), !PACES_REDRAW);
+        assert_eq!(should_pace_with_fifo(true, false, false, true), !PACES_REDRAW);
         assert!(!should_pace_with_fifo(true, false, false, false));
         assert!(!should_pace_with_fifo(false, false, true, true));
-        assert_eq!(
-            should_pace_with_fifo(false, true, false, false),
-            !PACES_REDRAW
-        );
+        assert_eq!(should_pace_with_fifo(false, true, false, false), !PACES_REDRAW);
     }
 }

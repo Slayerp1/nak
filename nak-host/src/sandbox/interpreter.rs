@@ -1,5 +1,6 @@
 //! The `rv32im` interpreter, the oracle and the fallback of the sandbox.
-//! Runs one guest call instruction by instruction with an exact fuel count, takes over at the pc of every exit of the JIT, and holds the field decoders, the opcode names and the jump target check that the JIT shares.
+//! Runs one guest call instruction by instruction with an exact fuel count, takes over at the pc of every exit of
+//! the JIT, and holds the field decoders, the opcode names and the jump target check that the JIT shares.
 // @SECURITY Guest instructions run in safe Rust, every raw memory access goes through `MmuSandbox::load` and `store`
 // in the parent module, and this file holds no `unsafe`
 #![forbid(unsafe_code)]
@@ -65,12 +66,7 @@ impl Cpu {
 
     /// Runs the guest entry point with `a0` until it returns to `RETURN_SENTINEL_PC`, traps, or
     /// executes `fuel` instructions. `Ok` carries the number of executed instructions.
-    pub(super) fn call(
-        &mut self,
-        mem: &mut MmuSandbox,
-        a0: u32,
-        fuel: u32,
-    ) -> Result<u32, GuestFault> {
+    pub(super) fn call(&mut self, mem: &mut MmuSandbox, a0: u32, fuel: u32) -> Result<u32, GuestFault> {
         self.reset_registers(mem, a0);
         let entry_pc = mem.layout.entry_pc;
         self.resume(mem, entry_pc, fuel, fuel)
@@ -197,9 +193,7 @@ impl Cpu {
             _ => return Err(SandboxTrap::IllegalInstruction(insn)),
         };
         if taken {
-            Ok(Flow::Next(
-                self.checked_target(pc.wrapping_add(imm_b(insn)))?,
-            ))
+            Ok(Flow::Next(self.checked_target(pc.wrapping_add(imm_b(insn)))?))
         } else {
             Ok(Flow::Next(next))
         }
@@ -309,10 +303,7 @@ pub(super) const fn imm_s(insn: u32) -> u32 {
 }
 
 pub(super) const fn imm_b(insn: u32) -> u32 {
-    (((insn as i32) >> 19) as u32 & !0xFFF)
-        | ((insn << 4) & 0x800)
-        | ((insn >> 20) & 0x7E0)
-        | ((insn >> 7) & 0x1E)
+    (((insn as i32) >> 19) as u32 & !0xFFF) | ((insn << 4) & 0x800) | ((insn >> 20) & 0x7E0) | ((insn >> 7) & 0x1E)
 }
 
 pub(super) const fn imm_u(insn: u32) -> u32 {
@@ -320,10 +311,7 @@ pub(super) const fn imm_u(insn: u32) -> u32 {
 }
 
 pub(super) const fn imm_j(insn: u32) -> u32 {
-    (((insn as i32) >> 11) as u32 & !0xF_FFFF)
-        | (insn & 0xF_F000)
-        | ((insn >> 9) & 0x800)
-        | ((insn >> 20) & 0x7FE)
+    (((insn as i32) >> 11) as u32 & !0xF_FFFF) | (insn & 0xF_F000) | ((insn >> 9) & 0x800) | ((insn >> 20) & 0x7FE)
 }
 
 pub(super) fn find_target_index(target: u32, code_len: u32) -> Option<u32> {
@@ -386,9 +374,7 @@ mod tests {
     }
 
     fn measure_engine(name: &str, mut call: impl FnMut() -> Result<u32, GuestFault>) {
-        let rate = measure(name, "instruction", || {
-            u64::from(call().expect("the loop must return"))
-        });
+        let rate = measure(name, "instruction", || u64::from(call().expect("the loop must return")));
         if let Some(rate) = rate {
             println!("{name}: 16 ms holds {:.0} instructions", rate * 0.016);
         }
@@ -538,11 +524,7 @@ mod tests {
             (S4, 1, "MULHU(0xFFFF_FFFF, 2)"),
             (ZERO, 0, "x0 after addi zero, zero, 5"),
             (A7, 0, "add a7, zero, zero"),
-            (
-                S5,
-                0xFFFF_FFEF,
-                "LB sign-extends the little-endian low byte",
-            ),
+            (S5, 0xFFFF_FFEF, "LB sign-extends the little-endian low byte"),
             (S6, 0xBEEF, "LHU zero-extends"),
             (S7, 0xDEAD_BEEF, "unaligned LW"),
             (S8, 0x2152_4111, "MUL wraps"),

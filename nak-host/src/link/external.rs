@@ -37,9 +37,7 @@ pub fn parse_external_target(target: &str) -> Result<String, String> {
         return Err("has a scheme this Host does not open".to_owned());
     };
     if url.len() > MAX_ROUTE_LEN {
-        return Err(format!(
-            "passes {MAX_ROUTE_LEN} bytes once its characters are escaped"
-        ));
+        return Err(format!("passes {MAX_ROUTE_LEN} bytes once its characters are escaped"));
     }
     Ok(url)
 }
@@ -75,9 +73,7 @@ fn parse_web_address(rest: &str, target: &str) -> Result<String, String> {
             && bytes
                 .get(at + 1..at + 3)
                 .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit));
-        let is_kept = (byte != b'%' || is_escape)
-            && is_printable_ascii(byte)
-            && !ESCAPED_WEB_BYTES.contains(&byte);
+        let is_kept = (byte != b'%' || is_escape) && is_printable_ascii(byte) && !ESCAPED_WEB_BYTES.contains(&byte);
         write_byte(&mut url, byte, is_kept);
     }
     Ok(url)
@@ -153,8 +149,8 @@ fn write_recipients(out: &mut String, list: &str) -> Result<(), String> {
 }
 
 fn write_mail_text(out: &mut String, value: &str) -> Result<(), String> {
-    let decoded = String::from_utf8(decode_text(value))
-        .map_err(|_| "holds a subject or a body that is not valid UTF-8")?;
+    let decoded =
+        String::from_utf8(decode_text(value)).map_err(|_| "holds a subject or a body that is not valid UTF-8")?;
     if decoded.contains('\0') {
         return Err("holds a subject or a body with a NUL character".to_owned());
     }

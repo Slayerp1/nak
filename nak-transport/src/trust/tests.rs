@@ -7,8 +7,7 @@ use nak_pack::{build_delegation_with_chain, derive_pubkey};
 
 use super::*;
 use crate::test_support::{
-    NOT_AFTER, NOT_BEFORE, NOW, PUBLISHER_KEY, SANS, SERVER_KEY, build_leaf, build_rotated_key,
-    build_rotated_leaf,
+    NOT_AFTER, NOT_BEFORE, NOW, PUBLISHER_KEY, SANS, SERVER_KEY, build_leaf, build_rotated_key, build_rotated_leaf,
 };
 
 #[test]
@@ -46,9 +45,7 @@ fn a_delegation_verifies_from_its_first_second_and_refuses_a_publisher_key_off_t
 
 #[test]
 fn a_key_chain_of_1_and_of_the_most_links_passes_and_every_broken_chain_fails() {
-    let seeds: Vec<[u8; 32]> = (0..MAX_KEY_ROTATIONS as u8 + 2)
-        .map(|seed| [0x60 + seed; 32])
-        .collect();
+    let seeds: Vec<[u8; 32]> = (0..MAX_KEY_ROTATIONS as u8 + 2).map(|seed| [0x60 + seed; 32]).collect();
     let key = |index: usize| derive_pubkey(&seeds[index]);
     for links in [1, MAX_KEY_ROTATIONS] {
         let chain = build_chain(&seeds[..=links]);
@@ -74,12 +71,7 @@ fn a_key_chain_of_1_and_of_the_most_links_passes_and_every_broken_chain_fails() 
     let repeated = build_chain(&[seeds[0], seeds[1], seeds[0]]);
     let too_many_links = build_chain(&seeds);
     let rows = [
-        (
-            "a flipped signature byte",
-            flipped,
-            key(2),
-            ChainError::BadSignature,
-        ),
+        ("a flipped signature byte", flipped, key(2), ChainError::BadSignature),
         (
             "two links in each other's place",
             swapped,
@@ -92,12 +84,7 @@ fn a_key_chain_of_1_and_of_the_most_links_passes_and_every_broken_chain_fails() 
             key(2),
             ChainError::BadSignature,
         ),
-        (
-            "a key that appears twice",
-            repeated,
-            key(0),
-            ChainError::DuplicateKey,
-        ),
+        ("a key that appears twice", repeated, key(0), ChainError::DuplicateKey),
         (
             "one link past the limit",
             too_many_links,
@@ -128,10 +115,7 @@ fn a_leaf_and_an_app_name_the_publisher_of_their_chain_and_refuse_a_chain_that_f
     *flipped.last_mut().unwrap() ^= 1;
 
     let leaf = build_rotated_leaf(&key);
-    assert_eq!(
-        verify_delegation(&leaf, NOW).unwrap().identity,
-        key.identity
-    );
+    assert_eq!(verify_delegation(&leaf, NOW).unwrap().identity, key.identity);
     let forged = build_delegation_with_chain(
         &key.seed,
         0x1515,
@@ -144,18 +128,14 @@ fn a_leaf_and_an_app_name_the_publisher_of_their_chain_and_refuse_a_chain_that_f
     .unwrap();
     assert_eq!(
         verify_delegation(&forged, NOW).err(),
-        Some(DelegationCheckError::InvalidKeyChain(
-            ChainError::BadSignature
-        ))
+        Some(DelegationCheckError::InvalidKeyChain(ChainError::BadSignature))
     );
 
     for (records, expected) in [
         (build_key_chain_record(chain), Ok(key.identity)),
         (
             build_key_chain_record(&flipped),
-            Err(ManifestCheckError::InvalidKeyChain(
-                ChainError::BadSignature,
-            )),
+            Err(ManifestCheckError::InvalidKeyChain(ChainError::BadSignature)),
         ),
     ] {
         let (header, payload_hash) = build_signed_header(&key.seed, &records);
@@ -188,10 +168,7 @@ fn build_key_chain_record(chain: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-fn build_signed_header(
-    seed: &[u8; 32],
-    trailing_tlv: &[u8],
-) -> (NakHeader, [u8; PAYLOAD_HASH_SIZE]) {
+fn build_signed_header(seed: &[u8; 32], trailing_tlv: &[u8]) -> (NakHeader, [u8; PAYLOAD_HASH_SIZE]) {
     let payload_hash = [0x07; PAYLOAD_HASH_SIZE];
     let mut header = NakHeader::zeroed();
     header.pubkey = derive_pubkey(seed);

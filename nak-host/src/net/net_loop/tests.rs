@@ -6,8 +6,8 @@ use rustls::{ServerConnection, StreamOwned};
 
 use nak_abi::delegation::DelegationSan;
 use nak_abi::wire::{
-    Flight1RequestHeader, MUX_FILE_INITIAL_CREDIT, MUX_KIND_PING, MuxFrameHeader,
-    TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_RESET_OR_TRUNCATED, WIRE_OP_QUERY,
+    Flight1RequestHeader, MUX_FILE_INITIAL_CREDIT, MUX_KIND_PING, MuxFrameHeader, TRANSPORT_ERR_CONNECT_FAILED,
+    TRANSPORT_ERR_RESET_OR_TRUNCATED, WIRE_OP_QUERY,
 };
 use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{FALLBACK_DELAY, build_server_tls_config};
@@ -100,8 +100,7 @@ fn a_lost_address_reports_a_tls_failure_and_moves_on_with_the_tcp_error_after_a_
 fn a_refused_tcp_connect_ends_a_quic_attempt_that_has_not_received_a_datagram() {
     let (_commands, received) = mpsc::channel();
     let (results, _loads) = mpsc::channel();
-    let mut net_loop =
-        NetLoop::new(received, results, WakeProxy::default(), Transports::BOTH).unwrap();
+    let mut net_loop = NetLoop::new(received, results, WakeProxy::default(), Transports::BOTH).unwrap();
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
     let key = OriginKey {
         host: Host::Ip(address.ip()),
@@ -109,9 +108,7 @@ fn a_refused_tcp_connect_ends_a_quic_attempt_that_has_not_received_a_datagram() 
         expected: None,
     };
     let now = Instant::now();
-    let mut race = net_loop
-        .start_race(&key, address, VecDeque::new(), None, now)
-        .unwrap();
+    let mut race = net_loop.start_race(&key, address, VecDeque::new(), None, now).unwrap();
     let action = race.racer.handle_timeout(now + FALLBACK_DELAY);
     net_loop.act_on(&key, &mut race, action, now);
     let tcp = race.tcp.take().expect("the fallback starts TCP");
@@ -122,15 +119,7 @@ fn a_refused_tcp_connect_ends_a_quic_attempt_that_has_not_received_a_datagram() 
         busy_tokens: BUSY_BUCKET_HALVES,
     };
     let refused = AttemptError::Refused("refused".to_owned());
-    net_loop.lose(
-        &key,
-        &mut race,
-        Transport::Tcp,
-        refused,
-        &mut origin,
-        tcp,
-        now,
-    );
+    net_loop.lose(&key, &mut race, Transport::Tcp, refused, &mut origin, tcp, now);
     assert!(race.quic.is_none());
     assert_eq!(race.racer, ConnectRacer::Lost);
 }
@@ -182,10 +171,7 @@ fn an_expired_job_abandons_its_stream_before_its_headers_leave() {
     );
     let mut origin = Origin {
         jobs: vec![job],
-        phase: Phase::Live {
-            main: conn,
-            side: None,
-        },
+        phase: Phase::Live { main: conn, side: None },
         pin: None,
         busy_tokens: BUSY_BUCKET_HALVES,
     };
@@ -193,31 +179,19 @@ fn an_expired_job_abandons_its_stream_before_its_headers_leave() {
     origin.expire_jobs(now + LOAD_TIMEOUT, &results, &WakeProxy::default());
     let expired = loads.try_recv().unwrap();
     assert_eq!(expired.ticket, 7);
-    assert!(matches!(
-        expired.payload,
-        LoadPayload::Load(Err(LoadError::TimedOut))
-    ));
+    assert!(matches!(expired.payload, LoadPayload::Load(Err(LoadError::TimedOut))));
     let Phase::Live { main: conn, .. } = &mut origin.phase else {
         unreachable!("the phase stays live");
     };
     let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
-    assert_eq!(
-        conn.tcp_mut().unwrap().mux_mut().poll_write(&mut scratch),
-        0
-    );
+    assert_eq!(conn.tcp_mut().unwrap().mux_mut().poll_write(&mut scratch), 0);
 }
 
 #[test]
 fn a_loop_that_stops_on_a_poll_error_fails_the_loads_it_holds_and_the_ones_it_has_not_taken() {
     let (commands, received) = mpsc::channel();
     let (results, loads) = mpsc::channel();
-    let mut net_loop = NetLoop::new(
-        received,
-        results,
-        WakeProxy::default(),
-        Transports::QUIC_ONLY,
-    )
-    .unwrap();
+    let mut net_loop = NetLoop::new(received, results, WakeProxy::default(), Transports::QUIC_ONLY).unwrap();
     let remote = RemoteAddress::parse("nak://127.0.0.1:9/").unwrap();
     net_loop.start_job(1, &remote, None, JobKind::Load, Instant::now());
     commands
@@ -240,7 +214,7 @@ fn a_loop_that_stops_on_a_poll_error_fails_the_loads_it_holds_and_the_ones_it_ha
 // nested lost-connection prefix
 #[test]
 fn a_loop_that_stops_on_a_poll_error_fails_what_did_not_leave_as_a_connect_failure_and_what_left_as_a_lost_connection()
- {
+{
     let (mut net_loop, commands, loads) = build_loop();
     let remote = RemoteAddress::parse("nak://127.0.0.1:9/").unwrap();
     let now = Instant::now();
@@ -279,10 +253,7 @@ fn a_loop_that_stops_on_a_poll_error_fails_what_did_not_leave_as_a_connect_failu
     ended.sort();
     let connect_failed = TRANSPORT_ERR_CONNECT_FAILED.to_string();
     let expected = [
-        (
-            1,
-            LoadError::Connect("the poll failed".to_owned()).to_string(),
-        ),
+        (1, LoadError::Connect("the poll failed".to_owned()).to_string()),
         (2, connect_failed.clone()),
         (3, TRANSPORT_ERR_RESET_OR_TRUNCATED.to_string()),
         (4, connect_failed),
@@ -293,10 +264,7 @@ fn a_loop_that_stops_on_a_poll_error_fails_what_did_not_leave_as_a_connect_failu
 #[test]
 fn a_flooded_socket_reads_one_budget_a_turn_and_the_other_connection_reads_in_between() {
     let (mut net_loop, _commands, _loads) = build_loop();
-    let peers = [
-        spawn_flooding_peer(FLOOD_LEN),
-        spawn_flooding_peer(FLOOD_LEN),
-    ];
+    let peers = [spawn_flooding_peer(FLOOD_LEN), spawn_flooding_peer(FLOOD_LEN)];
     let tokens: Vec<Token> = peers
         .iter()
         .map(|peer| connect_live(&mut net_loop, peer.address, Vec::new()))
@@ -337,10 +305,7 @@ fn a_load_times_out_at_its_bound_while_its_socket_stays_readable() {
     assert!(net_loop.run_turn(&events, started + LOAD_TIMEOUT, TEST_BUDGET));
     let expired = loads.try_recv().unwrap();
     assert_eq!(expired.ticket, 1);
-    assert!(matches!(
-        expired.payload,
-        LoadPayload::Load(Err(LoadError::TimedOut))
-    ));
+    assert!(matches!(expired.payload, LoadPayload::Load(Err(LoadError::TimedOut))));
     assert_eq!(Vec::from(net_loop.ready_reads.clone()), [token]);
 }
 
@@ -375,8 +340,7 @@ fn the_request_of_an_address_with_a_fragment_leaves_the_fragment_in_the_client()
     let mut rig = ClientRig::start(Instant::now());
     let link = format!("nak://127.0.0.1:{}/app#secret", rig.tcp.address.port());
     let remote = RemoteAddress::parse(&link).unwrap();
-    rig.net_loop
-        .start_job(1, &remote, None, JobKind::Load, rig.now);
+    rig.net_loop.start_job(1, &remote, None, JobKind::Load, rig.now);
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     let payloads = rig.tcp.collect_held_payloads();
     assert_eq!(&payloads[0][size_of::<Flight1RequestHeader>()..], b"/app");
@@ -384,13 +348,11 @@ fn the_request_of_an_address_with_a_fragment_leaves_the_fragment_in_the_client()
 
 // Catches a pinned load that writes its request to a server of another key, and a config of that server that outlives it
 #[test]
-fn a_tcp_server_of_another_key_than_the_pin_fails_the_load_before_its_request_and_drops_its_config()
-{
+fn a_tcp_server_of_another_key_than_the_pin_fails_the_load_before_its_request_and_drops_its_config() {
     let mut rig = ClientRig::start(Instant::now());
     let remote = format_peer_remote(rig.tcp.address);
     let pin = build_pin(OTHER_KEY);
-    rig.net_loop
-        .start_job(1, &remote, Some(pin), JobKind::Load, rig.now);
+    rig.net_loop.start_job(1, &remote, Some(pin), JobKind::Load, rig.now);
     rig.run_until(|rig| rig.loads_len() == 1);
     let refused = LoadError::PinMismatch {
         saved: pin.host.unwrap(),
@@ -409,15 +371,13 @@ fn a_tcp_server_of_another_key_than_the_pin_fails_the_load_before_its_request_an
 fn a_job_whose_pin_refuses_a_live_connection_races_a_fresh_handshake_and_shows_its_key() {
     let mut rig = ClientRig::start(Instant::now());
     let remote = format_peer_remote(rig.tcp.address);
-    rig.net_loop
-        .start_job(1, &remote, None, JobKind::Load, rig.now);
+    rig.net_loop.start_job(1, &remote, None, JobKind::Load, rig.now);
     rig.tcp.answer_all();
     rig.run_until(|rig| rig.loads_len() == 1);
     assert_eq!(rig.take_results(), [(1, Ok(()))]);
     assert_eq!(rig.tcp.session_count(), 1);
     let pin = build_pin(OTHER_KEY);
-    rig.net_loop
-        .start_job(2, &remote, Some(pin), JobKind::Load, rig.now);
+    rig.net_loop.start_job(2, &remote, Some(pin), JobKind::Load, rig.now);
     rig.run_until(|rig| rig.loads_len() == 1);
     let refused = LoadError::PinMismatch {
         saved: pin.host.unwrap(),
@@ -433,14 +393,12 @@ fn a_job_whose_pin_refuses_a_live_connection_races_a_fresh_handshake_and_shows_i
 fn a_job_with_half_its_reply_gets_one_result_when_a_pinned_job_retires_its_connection() {
     let mut rig = ClientRig::start(Instant::now());
     let remote = format_peer_remote(rig.tcp.address);
-    rig.net_loop
-        .start_job(1, &remote, None, JobKind::Load, rig.now);
+    rig.net_loop.start_job(1, &remote, None, JobKind::Load, rig.now);
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     rig.tcp.answer_heads();
     rig.run_until(|rig| rig.find_job(1).first_byte_at.is_some());
     let pin = build_pin(OTHER_KEY);
-    rig.net_loop
-        .start_job(2, &remote, Some(pin), JobKind::Load, rig.now);
+    rig.net_loop.start_job(2, &remote, Some(pin), JobKind::Load, rig.now);
     rig.run_until(|rig| rig.loads_len() == 2);
     for _ in 0..3 {
         rig.turn();
@@ -500,13 +458,11 @@ fn a_pinned_job_retires_a_race_on_a_config_of_another_key_and_joins_a_resolving_
     let remote = format_peer_remote(rig.tcp.address);
     let key = build_peer_key(rig.tcp.address);
     let pin = build_pin(derive_pubkey(&TEST_KEY));
-    rig.net_loop
-        .start_job(1, &remote, None, JobKind::Load, rig.now);
+    rig.net_loop.start_job(1, &remote, None, JobKind::Load, rig.now);
     assert!(matches!(rig.find_origin().phase, Phase::Racing(_)));
     rig.set_cached_identity(&key, Some(OTHER_KEY));
     let first_token = rig.net_loop.next_token;
-    rig.net_loop
-        .start_job(2, &remote, Some(pin), JobKind::Load, rig.now);
+    rig.net_loop.start_job(2, &remote, Some(pin), JobKind::Load, rig.now);
     assert_eq!(rig.net_loop.next_token, first_token + 1);
     assert_eq!(rig.net_loop.configs.entries[&key].last_identity, None);
     assert_eq!(rig.find_origin().pin, Some(pin));
@@ -527,8 +483,7 @@ fn a_pinned_job_retires_a_race_on_a_config_of_another_key_and_joins_a_resolving_
         busy_tokens: BUSY_BUCKET_HALVES,
     };
     rig.net_loop.origins.insert(key.clone(), origin);
-    rig.net_loop
-        .start_job(2, &remote, Some(pin), JobKind::Load, rig.now);
+    rig.net_loop.start_job(2, &remote, Some(pin), JobKind::Load, rig.now);
     let origin = rig.find_origin();
     assert!(matches!(origin.phase, Phase::Resolving));
     assert_eq!((origin.jobs.len(), origin.pin), (2, Some(pin)));
@@ -542,15 +497,13 @@ fn a_tcp_connection_does_not_record_its_key_and_drops_a_config_that_holds_anothe
     let mut rig = ClientRig::start(Instant::now());
     let remote = format_peer_remote(rig.tcp.address);
     let key = build_peer_key(rig.tcp.address);
-    rig.net_loop
-        .start_job(1, &remote, None, JobKind::Load, rig.now);
+    rig.net_loop.start_job(1, &remote, None, JobKind::Load, rig.now);
     rig.tcp.answer_all();
     rig.run_until(|rig| rig.loads_len() == 1);
     assert_eq!(rig.net_loop.configs.entries[&key].last_identity, None);
     rig.net_loop.close_idle_connections(rig.now);
     rig.set_cached_identity(&key, Some(OTHER_KEY));
-    rig.net_loop
-        .start_job(2, &remote, None, JobKind::Load, rig.now);
+    rig.net_loop.start_job(2, &remote, None, JobKind::Load, rig.now);
     rig.run_until(|rig| rig.loads_len() == 2);
     assert!(!rig.net_loop.configs.entries.contains_key(&key));
 }
@@ -604,13 +557,7 @@ fn build_tcp_conn(now: Instant) -> (Conn, TcpListener) {
 fn build_loop() -> (NetLoop, Sender<Command>, Receiver<LoadResult>) {
     let (commands, received) = mpsc::channel();
     let (results, loads) = mpsc::channel();
-    let net_loop = NetLoop::new(
-        received,
-        results,
-        WakeProxy::default(),
-        Transports::TCP_ONLY,
-    )
-    .unwrap();
+    let net_loop = NetLoop::new(received, results, WakeProxy::default(), Transports::TCP_ONLY).unwrap();
     (net_loop, commands, loads)
 }
 
@@ -642,25 +589,18 @@ fn spawn_flooding_peer(flood: usize) -> FloodingPeer {
         if go_rx.recv().is_err() {
             return;
         }
-        let ping = MuxFrameHeader::new(0, MUX_KIND_PING, 0)
-            .unwrap()
-            .to_le_bytes();
+        let ping = MuxFrameHeader::new(0, MUX_KIND_PING, 0).unwrap().to_le_bytes();
         let pings: Vec<u8> = ping.iter().copied().cycle().take(flood).collect();
         tls.write_all(&pings).unwrap();
         tls.flush().unwrap();
         written_tx.send(()).unwrap();
         let _ = go_rx.recv();
     });
-    FloodingPeer {
-        address,
-        go,
-        written,
-    }
+    FloodingPeer { address, go, written }
 }
 
 fn connect_live(net_loop: &mut NetLoop, address: SocketAddr, jobs: Vec<Job>) -> Token {
-    let config =
-        build_client_tls_config(Some(derive_pubkey(&TEST_KEY)), Arc::new(SystemClock)).unwrap();
+    let config = build_client_tls_config(Some(derive_pubkey(&TEST_KEY)), Arc::new(SystemClock)).unwrap();
     let conn = net_loop
         .connect_tcp(address, config, "127.0.0.1", Instant::now())
         .unwrap();
@@ -674,10 +614,7 @@ fn connect_live(net_loop: &mut NetLoop, address: SocketAddr, jobs: Vec<Job>) -> 
         key,
         Origin {
             jobs,
-            phase: Phase::Live {
-                main: conn,
-                side: None,
-            },
+            phase: Phase::Live { main: conn, side: None },
             pin: None,
             busy_tokens: BUSY_BUCKET_HALVES,
         },
@@ -689,9 +626,10 @@ fn connect_live(net_loop: &mut NetLoop, address: SocketAddr, jobs: Vec<Job>) -> 
 fn complete_handshakes(net_loop: &mut NetLoop) {
     let mut events = Events::with_capacity(EVENT_CAPACITY);
     for _ in 0..1000 {
-        let is_connected = net_loop.origins.values().all(
-            |origin| matches!(&origin.phase, Phase::Live { main, .. } if main.publisher.is_some()),
-        );
+        let is_connected = net_loop
+            .origins
+            .values()
+            .all(|origin| matches!(&origin.phase, Phase::Live { main, .. } if main.publisher.is_some()));
         if is_connected {
             return;
         }

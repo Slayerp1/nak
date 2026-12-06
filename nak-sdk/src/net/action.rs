@@ -9,11 +9,10 @@ use super::payload::{NetError, Payload, TransportError};
 use super::payload_state::{HOLDS_DATA, HOLDS_ERROR_BODY};
 use super::request::{IntoRequest, Request};
 use super::slots::{
-    KIND_ACTION, MARK_CANCEL_PENDING, MARK_TAKEN, MAX_FRAME_SEND_BYTES, OPTION_CLASS,
-    OPTION_NO_BLOCK, OPTION_NO_SLOT, OPTION_NO_SLOT_TAKEN, Room, STATE_ENDED, STATE_IDLE,
-    STATE_IN_FLIGHT, SUCCESS_US, Slot, cancel_op, check_room, claim_slot, defer_block,
-    fail_with_transport, find_slot, has_deferred_blocks, move_block, read_error, read_frame_us,
-    read_payload, read_slot, release_slot, request_next_frame, submit_op, write_slot,
+    KIND_ACTION, MARK_CANCEL_PENDING, MARK_TAKEN, MAX_FRAME_SEND_BYTES, OPTION_CLASS, OPTION_NO_BLOCK, OPTION_NO_SLOT,
+    OPTION_NO_SLOT_TAKEN, Room, STATE_ENDED, STATE_IDLE, STATE_IN_FLIGHT, SUCCESS_US, Slot, cancel_op, check_room,
+    claim_slot, defer_block, fail_with_transport, find_slot, has_deferred_blocks, move_block, read_error,
+    read_frame_us, read_payload, read_slot, release_slot, request_next_frame, submit_op, write_slot,
 };
 use crate::{SinkKey, Ui, find_address};
 
@@ -57,12 +56,7 @@ impl Action {
     /// Queues `request` reading `body` directly in place from static or persistent-heap memory without copying into
     /// the Frame Arena, with the same return and deferral behavior as [`Action::send`].
     #[must_use]
-    pub fn send_borrowed<'a>(
-        &mut self,
-        ui: &mut Ui,
-        request: impl IntoRequest<'a>,
-        body: &'static [u8],
-    ) -> bool {
+    pub fn send_borrowed<'a>(&mut self, ui: &mut Ui, request: impl IntoRequest<'a>, body: &'static [u8]) -> bool {
         self.send_with(ui, request.into_request(), body, false)
     }
 
@@ -174,8 +168,7 @@ impl Action {
     /// Returns `true` when the last completed request arrived over the TCP fallback because QUIC could not reach the
     /// server.
     pub fn is_degraded(&self) -> bool {
-        self.find()
-            .is_some_and(|index| read_slot(index).payload.is_degraded())
+        self.find().is_some_and(|index| read_slot(index).payload.is_degraded())
     }
 
     fn find(&self) -> Option<usize> {
@@ -254,11 +247,7 @@ impl Action {
             meta_len: written.meta_len,
             send_ptr,
             send_len: body.len() as u32,
-            content_type: if body.is_empty() {
-                0
-            } else {
-                request.content_type
-            },
+            content_type: if body.is_empty() { 0 } else { request.content_type },
             recv_ptr: slot.block,
             recv_len: if slot.block == 0 {
                 0

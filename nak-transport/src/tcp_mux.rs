@@ -8,17 +8,15 @@ use bytes::Bytes;
 
 use nak_abi::wire::{
     ERR_BUSY, MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MUX_INITIAL_REQ_CONN_CREDIT,
-    MUX_INITIAL_REQ_STREAM_CREDIT, MUX_KIND_CREDIT, MUX_KIND_DATA, MUX_KIND_FIN, MUX_KIND_HEADERS,
-    MUX_KIND_PING, MUX_KIND_PONG, MUX_KIND_RESET, MUX_KIND_STOP, MUX_MAX_DATA_PAYLOAD,
-    MUX_MAX_FIELD, MUX_MAX_REQ_STREAM_CREDIT, MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS,
-    MUX_WRITE_SLICE_BYTES, MuxFrameHeader,
+    MUX_INITIAL_REQ_STREAM_CREDIT, MUX_KIND_CREDIT, MUX_KIND_DATA, MUX_KIND_FIN, MUX_KIND_HEADERS, MUX_KIND_PING,
+    MUX_KIND_PONG, MUX_KIND_RESET, MUX_KIND_STOP, MUX_MAX_DATA_PAYLOAD, MUX_MAX_FIELD, MUX_MAX_REQ_STREAM_CREDIT,
+    MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS, MUX_WRITE_SLICE_BYTES, MuxFrameHeader,
 };
 
 use crate::{IDLE_TIMEOUT, KEEP_ALIVE_INTERVAL};
 
 /// Minimum `poll_write` buffer capacity (fits a maximum-size opening `HEADERS` plus its trailing control frames).
-pub const MIN_WRITE_ROOM: usize =
-    FRAME_HEADER_SIZE + MAX_REQUEST_HEADERS_BYTES as usize + OPENING_TAIL_SIZE;
+pub const MIN_WRITE_ROOM: usize = FRAME_HEADER_SIZE + MAX_REQUEST_HEADERS_BYTES as usize + OPENING_TAIL_SIZE;
 const FRAME_HEADER_SIZE: usize = size_of::<MuxFrameHeader>();
 /// Space reserved after a client's opening `HEADERS` for its initial `CREDIT` and optional `STOP` frames.
 const OPENING_TAIL_SIZE: usize = 2 * FRAME_HEADER_SIZE;
@@ -98,12 +96,7 @@ impl TcpMux {
 
     /// Queues a new client stream (`headers` packs the request header, slug, route, and metadata).
     /// Returns `None` on servers, at `MUX_MAX_STREAMS`, or when `headers.len()` is outside `1..=MAX_REQUEST_HEADERS_BYTES`.
-    pub fn open_stream(
-        &mut self,
-        headers: Vec<u8>,
-        initial_resp_credit: u32,
-        fin_after_headers: bool,
-    ) -> Option<u32> {
+    pub fn open_stream(&mut self, headers: Vec<u8>, initial_resp_credit: u32, fin_after_headers: bool) -> Option<u32> {
         let is_valid = self.role == MuxRole::Client
             && self.streams.len() < MUX_MAX_STREAMS
             && (1..=MAX_REQUEST_HEADERS_BYTES as usize).contains(&headers.len());
@@ -176,9 +169,7 @@ impl TcpMux {
     }
 
     pub fn queued_send_len(&self, stream_id: u32) -> usize {
-        self.streams
-            .get(&stream_id)
-            .map_or(0, MuxStream::unsent_len)
+        self.streams.get(&stream_id).map_or(0, MuxStream::unsent_len)
     }
 
     pub fn buffered_bytes(&self) -> usize {
@@ -229,8 +220,7 @@ impl TcpMux {
         if stream.recv != RecvHalf::Open {
             return;
         }
-        let delta =
-            delta.min(MUX_MAX_RESP_STREAM_CREDIT - (stream.recv_window + stream.recv_unconsumed));
+        let delta = delta.min(MUX_MAX_RESP_STREAM_CREDIT - (stream.recv_window + stream.recv_unconsumed));
         stream.recv_window += delta;
         queue_credit(stream_id, stream, delta, &mut self.control);
     }
@@ -253,11 +243,8 @@ impl TcpMux {
         };
         let count = count.min(stream.recv_unconsumed);
         stream.recv_unconsumed -= count;
-        self.conn_credit
-            .return_bytes(count, stream.skips_credit_pause);
-        if stream.recv != RecvHalf::Open
-            || (self.conn_credit.is_paused && !stream.skips_credit_pause)
-        {
+        self.conn_credit.return_bytes(count, stream.skips_credit_pause);
+        if stream.recv != RecvHalf::Open || (self.conn_credit.is_paused && !stream.skips_credit_pause) {
             return;
         }
         let cap = match self.role {
@@ -296,8 +283,7 @@ impl TcpMux {
         self.conn_credit.return_bytes(stream.recv_unconsumed, true);
         stream.recv_unconsumed = 0;
         if stream.is_opening_sent {
-            self.control
-                .push_back(build_frame(stream_id, MUX_KIND_STOP, code));
+            self.control.push_back(build_frame(stream_id, MUX_KIND_STOP, code));
         } else {
             stream.recv_window = 0;
             stream.opening_credit = 0;
@@ -316,8 +302,7 @@ impl TcpMux {
         }
         if !stream.is_opening_sent {
             self.streams.remove(&stream_id);
-            self.unopened
-                .retain(|unopened| unopened.stream_id != stream_id);
+            self.unopened.retain(|unopened| unopened.stream_id != stream_id);
             self.ready.retain(|&ready| ready != stream_id);
             self.credit_waiters.retain(|&waiter| waiter != stream_id);
             self.wake_credit_waiters();
@@ -330,8 +315,7 @@ impl TcpMux {
         stream.data_blocked_since = None;
         stream.is_fin_queued = false;
         stream.send = SendHalf::ResetSent;
-        self.control
-            .push_back(build_frame(stream_id, MUX_KIND_RESET, code));
+        self.control.push_back(build_frame(stream_id, MUX_KIND_RESET, code));
         self.remove_if_closed(stream_id);
     }
 
@@ -352,9 +336,7 @@ impl TcpMux {
         inbound.extend_from_slice(bytes);
         let mut events = Vec::new();
         let mut at = 0;
-        while let Some((header_bytes, rest)) =
-            inbound[at..].split_first_chunk::<FRAME_HEADER_SIZE>()
-        {
+        while let Some((header_bytes, rest)) = inbound[at..].split_first_chunk::<FRAME_HEADER_SIZE>() {
             let header = MuxFrameHeader::from_le_bytes(header_bytes);
             let payload_len = self.check_frame_header(&header)?;
             let Some(payload) = rest.get(..payload_len) else {
@@ -373,9 +355,7 @@ impl TcpMux {
         // @INVARIANT Incoming frames shrink `conn_credit.recv`, so flush owed connection credit if under one max HEADERS
         self.conn_credit.return_bytes(0, false);
         if self.control.len() > MAX_CONTROL_FRAMES {
-            return Err(MuxError::Protocol(
-                "peer left too many control frames unread",
-            ));
+            return Err(MuxError::Protocol("peer left too many control frames unread"));
         }
         Ok(events)
     }
@@ -391,10 +371,7 @@ impl TcpMux {
     pub fn poll_timeout(&self) -> Option<Instant> {
         let idle_at = self.last_activity + IDLE_TIMEOUT;
         let stall_at = self.find_data_stall_deadline();
-        [Some(idle_at), self.next_ping_at, stall_at]
-            .into_iter()
-            .flatten()
-            .min()
+        [Some(idle_at), self.next_ping_at, stall_at].into_iter().flatten().min()
     }
 
     /// Fails the connection when the peer stays silent for `IDLE_TIMEOUT`, or resets with `ERR_BUSY` each stream whose
@@ -528,9 +505,7 @@ impl TcpMux {
     fn reset_stalled_sends(&mut self, now: Instant) {
         self.reset_sends.clear();
         let stalled = (self.streams.iter())
-            .filter(|(_, stream)| {
-                (stream.data_blocked_since).is_some_and(|since| now >= since + IDLE_TIMEOUT)
-            })
+            .filter(|(_, stream)| (stream.data_blocked_since).is_some_and(|since| now >= since + IDLE_TIMEOUT))
             .map(|(&stream_id, _)| stream_id);
         self.reset_sends.extend(stalled);
         self.reset_sends.sort_unstable();
@@ -555,9 +530,7 @@ impl TcpMux {
             MuxRole::Server => MAX_REQUEST_HEADERS_BYTES,
         };
         match header.kind() {
-            MUX_KIND_PING | MUX_KIND_PONG if !is_stream_zero => {
-                Err(MuxError::Protocol("PING or PONG off stream 0"))
-            }
+            MUX_KIND_PING | MUX_KIND_PONG if !is_stream_zero => Err(MuxError::Protocol("PING or PONG off stream 0")),
             MUX_KIND_PING | MUX_KIND_PONG | MUX_KIND_FIN if field != 0 => {
                 Err(MuxError::Protocol("a FIN, PING or PONG with a value"))
             }
@@ -572,9 +545,7 @@ impl TcpMux {
             MUX_KIND_FIN | MUX_KIND_RESET | MUX_KIND_STOP | MUX_KIND_CREDIT => Ok(0),
             MUX_KIND_DATA if (1..=MUX_MAX_DATA_PAYLOAD).contains(&field) => Ok(field as usize),
             MUX_KIND_HEADERS if (1..=max_headers).contains(&field) => Ok(field as usize),
-            MUX_KIND_DATA | MUX_KIND_HEADERS => {
-                Err(MuxError::Protocol("a payload length off its range"))
-            }
+            MUX_KIND_DATA | MUX_KIND_HEADERS => Err(MuxError::Protocol("a payload length off its range")),
             _ => Err(MuxError::Protocol("an unknown frame kind")),
         }
     }
@@ -674,18 +645,14 @@ impl TcpMux {
                 self.remove_if_closed(stream_id);
             }
             MUX_KIND_RESET => {
-                let Some(stream) = find_stream(&mut self.streams, self.max_seen_id, stream_id)?
-                else {
+                let Some(stream) = find_stream(&mut self.streams, self.max_seen_id, stream_id)? else {
                     return Ok(());
                 };
                 if !matches!(stream.recv, RecvHalf::Open | RecvHalf::StoppedWaitingPeer) {
                     return Ok(());
                 }
                 if stream.recv == RecvHalf::Open {
-                    events.push(MuxEvent::Reset {
-                        stream_id,
-                        code: field,
-                    });
+                    events.push(MuxEvent::Reset { stream_id, code: field });
                 }
                 stream.recv = RecvHalf::ResetRecv;
                 self.conn_credit.return_bytes(stream.recv_unconsumed, true);
@@ -693,8 +660,7 @@ impl TcpMux {
                 self.remove_if_closed(stream_id);
             }
             MUX_KIND_STOP => {
-                let Some(stream) = find_stream(&mut self.streams, self.max_seen_id, stream_id)?
-                else {
+                let Some(stream) = find_stream(&mut self.streams, self.max_seen_id, stream_id)? else {
                     return Ok(());
                 };
                 if stream.send != SendHalf::Open {
@@ -706,18 +672,14 @@ impl TcpMux {
                 stream.data_blocked_since = None;
                 stream.is_fin_queued = false;
                 stream.send = SendHalf::Stopped;
-                events.push(MuxEvent::Stopped {
-                    stream_id,
-                    code: field,
-                });
+                events.push(MuxEvent::Stopped { stream_id, code: field });
             }
             MUX_KIND_CREDIT => {
                 let send_cap = match self.role {
                     MuxRole::Client => MUX_MAX_REQ_STREAM_CREDIT,
                     MuxRole::Server => MUX_MAX_RESP_STREAM_CREDIT,
                 };
-                let Some(stream) = find_stream(&mut self.streams, self.max_seen_id, stream_id)?
-                else {
+                let Some(stream) = find_stream(&mut self.streams, self.max_seen_id, stream_id)? else {
                     return Ok(());
                 };
                 if stream.send != SendHalf::Open {
@@ -780,11 +742,7 @@ impl TcpMux {
             match item {
                 Outgoing::Headers(headers) => {
                     let len = headers.len();
-                    let tail = if stream.is_opening_sent {
-                        0
-                    } else {
-                        OPENING_TAIL_SIZE
-                    };
+                    let tail = if stream.is_opening_sent { 0 } else { OPENING_TAIL_SIZE };
                     if written + FRAME_HEADER_SIZE + len + tail > out.len() {
                         return Slice::new(written, SliceEnd::OutOfRoom);
                     }
@@ -805,16 +763,12 @@ impl TcpMux {
                         self.max_seen_id = stream_id;
                         self.unopened.pop_front();
                         if stream.opening_credit > 0 && stream.recv == RecvHalf::Open {
-                            let frame =
-                                build_frame(stream_id, MUX_KIND_CREDIT, stream.opening_credit);
+                            let frame = build_frame(stream_id, MUX_KIND_CREDIT, stream.opening_credit);
                             written += write_frame(&mut out[written..], frame, &[]);
                         }
                         if let Some(code) = stream.opening_stop.take() {
-                            written += write_frame(
-                                &mut out[written..],
-                                build_frame(stream_id, MUX_KIND_STOP, code),
-                                &[],
-                            );
+                            written +=
+                                write_frame(&mut out[written..], build_frame(stream_id, MUX_KIND_STOP, code), &[]);
                         }
                     }
                 }
@@ -845,15 +799,13 @@ impl TcpMux {
                         return Slice::new(written, end);
                     }
                     let frame = build_frame(stream_id, MUX_KIND_DATA, allowed as u32);
-                    written +=
-                        write_frame(&mut out[written..], frame, &bytes[*sent..*sent + allowed]);
+                    written += write_frame(&mut out[written..], frame, &bytes[*sent..*sent + allowed]);
                     *sent += allowed;
                     stream.send_credit -= allowed as u32;
                     if is_client {
                         self.conn_credit.send -= allowed as u32;
                     } else {
-                        stream.data_blocked_since =
-                            (*sent < bytes.len() && stream.send_credit == 0).then_some(now);
+                        stream.data_blocked_since = (*sent < bytes.len() && stream.send_credit == 0).then_some(now);
                     }
                     if *sent == bytes.len() {
                         stream.outgoing.pop_front();
@@ -871,11 +823,7 @@ impl TcpMux {
             if out.len() - written < FRAME_HEADER_SIZE {
                 return Slice::new(written, SliceEnd::OutOfRoom);
             }
-            written += write_frame(
-                &mut out[written..],
-                build_frame(stream_id, MUX_KIND_FIN, 0),
-                &[],
-            );
+            written += write_frame(&mut out[written..], build_frame(stream_id, MUX_KIND_FIN, 0), &[]);
             stream.is_fin_queued = false;
             stream.send = SendHalf::FinSent;
             self.remove_if_closed(stream_id);
@@ -1095,9 +1043,7 @@ fn find_stream(
     match streams.get_mut(&stream_id) {
         Some(stream) if stream.is_opening_sent => Ok(Some(stream)),
         None if stream_id <= max_seen_id => Ok(None),
-        _ => Err(MuxError::Protocol(
-            "a frame on a stream that was not opened",
-        )),
+        _ => Err(MuxError::Protocol("a frame on a stream that was not opened")),
     }
 }
 
@@ -1122,12 +1068,7 @@ fn replenish_stream_credit(
 }
 
 /// Queues stream `CREDIT` in Tier 0 if opened, or folds it into `opening_credit` beforehand.
-fn queue_credit(
-    stream_id: u32,
-    stream: &mut MuxStream,
-    delta: u32,
-    control: &mut VecDeque<MuxFrameHeader>,
-) {
+fn queue_credit(stream_id: u32, stream: &mut MuxStream, delta: u32, control: &mut VecDeque<MuxFrameHeader>) {
     if delta == 0 {
         return;
     }

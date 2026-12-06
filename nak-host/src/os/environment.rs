@@ -42,18 +42,8 @@ mod os {
         let (locale_len, has_animation, has_contrast) = unsafe {
             (
                 GetUserDefaultLocaleName(locale.as_mut_ptr(), locale.len() as i32),
-                SystemParametersInfoW(
-                    SPI_GETCLIENTAREAANIMATION,
-                    0,
-                    (&raw mut is_animated).cast(),
-                    0,
-                ) != 0,
-                SystemParametersInfoW(
-                    SPI_GETHIGHCONTRAST,
-                    contrast.cbSize,
-                    (&raw mut contrast).cast(),
-                    0,
-                ) != 0,
+                SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut is_animated).cast(), 0) != 0,
+                SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, (&raw mut contrast).cast(), 0) != 0,
             )
         };
         let locale_chars = usize::try_from(locale_len - 1).unwrap_or(0);

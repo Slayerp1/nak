@@ -4,8 +4,8 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::nak_file::{
-    EnvelopeError, HeaderError, MAX_IMAGE_SIZE, NakHeader, PAYLOAD_HASH_SIZE, SectionLayout,
-    TlvMetadata, parse_trailing_tlv, validate_metadata_str,
+    EnvelopeError, HeaderError, MAX_IMAGE_SIZE, NakHeader, PAYLOAD_HASH_SIZE, SectionLayout, TlvMetadata,
+    parse_trailing_tlv, validate_metadata_str,
 };
 
 /// TLS 1.3 and QUIC ALPN protocol identifier for `nak/1`.
@@ -145,8 +145,7 @@ pub const MAX_CATALOG_PEER_URL_LEN: usize = 255;
 pub const MAX_REQUEST_HEADERS_BYTES: u32 =
     (size_of::<RequestHeader>() + MAX_SLUG_LEN + MAX_ROUTE_LEN + MAX_SQE_META_LEN) as u32;
 /// Maximum combined byte length of `Flight1ResponseHeader` and its app slug.
-pub const MAX_RESPONSE_HEADERS_BYTES: u32 =
-    (size_of::<Flight1ResponseHeader>() + MAX_SLUG_LEN) as u32;
+pub const MAX_RESPONSE_HEADERS_BYTES: u32 = (size_of::<Flight1ResponseHeader>() + MAX_SLUG_LEN) as u32;
 
 /// TCP mux frame kind (`0`) carrying stream payload bytes (`field` holds payload length).
 pub const MUX_KIND_DATA: u8 = 0;
@@ -502,9 +501,9 @@ impl CatalogEntry<'_> {
 /// Returns `true` for valid slugs (`a-z`, `0-9`, `-`, `_`, up to `MAX_SLUG_LEN` bytes, or empty for the root app).
 pub fn is_valid_slug(slug: &[u8]) -> bool {
     slug.len() <= MAX_SLUG_LEN
-        && slug.iter().all(|&byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
-        })
+        && slug
+            .iter()
+            .all(|&byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_'))
 }
 
 /// Validates a client `RequestHeader` (excluding the variable-length slug, route, and metadata bytes).
@@ -573,10 +572,7 @@ pub fn validate_request_header(header: &RequestHeader) -> Result<(), WireError> 
 ///   first or when an idle pooled socket expires at its 25 s TTL. An upstream should treat `ECONNRESET` at a request
 ///   boundary as a normal close.
 pub fn validate_upstream_request_header(header: &RequestHeader) -> Result<(), WireError> {
-    if !matches!(
-        header.wire_op,
-        WIRE_OP_QUERY | WIRE_OP_ACTION | WIRE_OP_STREAM
-    ) {
+    if !matches!(header.wire_op, WIRE_OP_QUERY | WIRE_OP_ACTION | WIRE_OP_STREAM) {
         return Err(WireError::UnknownOp(header.wire_op));
     }
     if header.flags != 0 {
@@ -674,11 +670,7 @@ pub fn validate_flight1_response_header(header: &Flight1ResponseHeader) -> Resul
 /// Validates packed little-endian `(u16 key_len, u16 val_len, key, val)` metadata pairs filling `bytes` and returns
 /// the pair count. Keys allow `a-z`, `0-9`, and `-`, and `forbid_nak_prefix` rejects client-supplied `nak-` keys.
 /// Upstreams validating forwarded metadata from `nakd` pass `MAX_UPSTREAM_META_PAIRS` and `false`.
-pub fn validate_meta_bytes(
-    bytes: &[u8],
-    max_pairs: usize,
-    forbid_nak_prefix: bool,
-) -> Result<usize, MetaError> {
+pub fn validate_meta_bytes(bytes: &[u8], max_pairs: usize, forbid_nak_prefix: bool) -> Result<usize, MetaError> {
     let mut pairs = 0;
     let mut rest = bytes;
     while !rest.is_empty() {
@@ -876,8 +868,7 @@ fn split_catalog_peer(bytes: &[u8]) -> Result<SplitPeer<'_>, CatalogError> {
     let Some((url, rest)) = rest.split_at_checked(url_len) else {
         return Err(CatalogError::Truncated);
     };
-    let url =
-        validate_metadata_str(url, MAX_CATALOG_PEER_URL_LEN).map_err(|_| CatalogError::PeerUrl)?;
+    let url = validate_metadata_str(url, MAX_CATALOG_PEER_URL_LEN).map_err(|_| CatalogError::PeerUrl)?;
     Ok(SplitPeer { url, rest })
 }
 

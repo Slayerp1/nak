@@ -17,10 +17,7 @@ pub fn check_request_head(data: &[u8]) {
     };
     assert!(head.len <= bytes.len());
     assert!(head.len <= MAX_REQUEST_HEADERS_BYTES as usize);
-    assert_eq!(
-        read_head(parse_request(&bytes[..head.len], is_early, is_tcp)),
-        parsed
-    );
+    assert_eq!(read_head(parse_request(&bytes[..head.len], is_early, is_tcp)), parsed);
     for cut in [0, 1, 2, head.len / 2, head.len - 1] {
         assert!(
             matches!(parse_request(&bytes[..cut], is_early, is_tcp), Ok(None)),

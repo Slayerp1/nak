@@ -36,26 +36,14 @@ fn the_query_goes_first_and_a_short_one_stays() {
         "https://shop.org/cart/checkout?..."
     );
     let short = parts_of("https://shop.org/cart/checkout/now?ab#xyz1");
-    assert_eq!(
-        format_in_chars(&short, 41),
-        "https://shop.org/cart/checkout/now?ab#..."
-    );
-    assert_eq!(
-        format_in_chars(&short, 37),
-        "https://shop.org/cart/.../now?ab#..."
-    );
+    assert_eq!(format_in_chars(&short, 41), "https://shop.org/cart/checkout/now?ab#...");
+    assert_eq!(format_in_chars(&short, 37), "https://shop.org/cart/.../now?ab#...");
     let mail = parts_of("mailto:a@b.org,c@d.org,e@f.org?subject=Hello");
-    assert_eq!(
-        format_in_chars(&mail, 34),
-        "mailto:a@b.org,c@d.org,e@f.org?..."
-    );
+    assert_eq!(format_in_chars(&mail, 34), "mailto:a@b.org,c@d.org,e@f.org?...");
     assert_eq!(format_in_chars(&mail, 30), "mailto:a@b.org,...,e@f.org?...");
     assert_eq!(format_in_chars(&mail, 22), "mailto:...e@f.org?...");
     assert_eq!(format_in_chars(&mail, 20), "mailto:...@f.org?...");
-    assert_eq!(
-        format_in_chars(&parts_of("mailto:a@b.org"), 14),
-        "mailto:a@b.org"
-    );
+    assert_eq!(format_in_chars(&parts_of("mailto:a@b.org"), 14), "mailto:a@b.org");
     assert_eq!(
         format_in_chars(&parts_of("mailto:xo%27brien@x.org"), 22),
         "mailto:...brien@x.org"
@@ -81,10 +69,7 @@ fn a_path_that_ends_in_a_slash_keeps_its_last_segment() {
         format_in_chars(&parts, 43),
         "https://doc.rust-lang.org/std/.../hash_map/"
     );
-    assert_eq!(
-        format_in_chars(&parts, 40),
-        "https://doc.rust-lang.org/.../hash_map/"
-    );
+    assert_eq!(format_in_chars(&parts, 40), "https://doc.rust-lang.org/.../hash_map/");
     assert_eq!(
         format_in_chars(&parts_of("https://example.org/docs/"), 24),
         "https://example.org/..."
@@ -95,12 +80,7 @@ fn a_path_that_ends_in_a_slash_keeps_its_last_segment() {
 // an IPv6 literal that loses its port.
 #[test]
 fn a_host_keeps_its_right_end_and_its_port_at_every_width() {
-    let labels = [
-        "a".repeat(63),
-        "b".repeat(63),
-        "c".repeat(63),
-        "d".repeat(61),
-    ];
+    let labels = ["a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61)];
     let long_host = format!("nak://{}:9000/app/page", labels.join("."));
     assert_eq!(labels.join(".").len(), 253);
     let parts = parts_of(&long_host);
@@ -130,10 +110,7 @@ fn a_local_file_loses_its_folders_before_its_name() {
         format_in_chars(&parts, 100),
         "D:\\guests\\very\\deep\\showcase.nak/gallery"
     );
-    assert_eq!(
-        format_in_chars(&parts, 36),
-        "D:\\guests\\very\\deep\\showcase.nak/..."
-    );
+    assert_eq!(format_in_chars(&parts, 36), "D:\\guests\\very\\deep\\showcase.nak/...");
     assert_eq!(format_in_chars(&parts, 24), "...\\showcase.nak/...");
     assert_eq!(format_in_chars(&parts, 19), "...showcase.nak/...");
     assert_eq!(format_in_chars(&parts, 10), "...nak/...");

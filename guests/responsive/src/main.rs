@@ -1,9 +1,7 @@
 #![no_std]
 #![no_main]
 
-use nak_sdk::{
-    Frame, Style, TextBuffer, Tone, Ui, Variant, icon, id, item_id, item_index, nak_main,
-};
+use nak_sdk::{Frame, Style, TextBuffer, Tone, Ui, Variant, icon, id, item_id, item_index, nak_main};
 
 const MENU: u64 = id("menu");
 const MENU_LIST: u64 = id("menu_list");
@@ -49,11 +47,7 @@ struct Note {
 
 impl Note {
     const fn new(section: u32, title: &'static str, body: &'static str) -> Self {
-        Self {
-            section,
-            title,
-            body,
-        }
+        Self { section, title, body }
     }
 }
 
@@ -147,13 +141,7 @@ fn write_bar(ui: &mut Ui, app: &App, has_sidebar: bool, has_inline_nav: bool) {
     });
 }
 
-fn write_frame_strip(
-    ui: &mut Ui,
-    app: &App,
-    has_sidebar: bool,
-    has_inline_nav: bool,
-    viewport: Option<[u16; 2]>,
-) {
+fn write_frame_strip(ui: &mut Ui, app: &App, has_sidebar: bool, has_inline_nav: bool, viewport: Option<[u16; 2]>) {
     let band = match (has_sidebar, has_inline_nav) {
         (true, _) => "Wide",
         (false, true) => "Medium",
@@ -201,16 +189,9 @@ fn write_sidebar(ui: &mut Ui, app: &App) {
     ui.container(sidebar, |ui| {
         for (index, label) in SECTIONS.iter().enumerate() {
             let index = index as u32;
-            let count = NOTES
-                .iter()
-                .filter(|note| is_shown_in(app, note, index))
-                .count();
+            let count = NOTES.iter().filter(|note| is_shown_in(app, note, index)).count();
             let selected = index == app.section;
-            ui.choice(
-                item_id(SECTION_ID_NAME, index),
-                (*label, "  ", count as u32),
-                selected,
-            );
+            ui.choice(item_id(SECTION_ID_NAME, index), (*label, "  ", count as u32), selected);
         }
     });
 }
@@ -280,9 +261,8 @@ fn is_shown(app: &App, note: &Note) -> bool {
 
 fn is_shown_in(app: &App, note: &Note, section: u32) -> bool {
     let filter = app.filter.as_str();
-    let matches = filter.is_empty()
-        || contains_ignoring_case(note.title, filter)
-        || contains_ignoring_case(note.body, filter);
+    let matches =
+        filter.is_empty() || contains_ignoring_case(note.title, filter) || contains_ignoring_case(note.body, filter);
     (section == ALL || section == note.section) && matches
 }
 

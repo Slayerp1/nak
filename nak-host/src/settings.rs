@@ -1,4 +1,5 @@
-//! The sparse `settings.cfg` is shared with other builds, so every write keeps the comments and the keys this build does not know, and every value is recalculated from the OS defaults plus the keys of the file.
+//! The sparse `settings.cfg` is shared with other builds, so every write keeps the comments and the keys this build
+//! does not know, and every value is recalculated from the OS defaults plus the keys of the file.
 #![forbid(unsafe_code)]
 
 use std::fs::{self, File};
@@ -6,8 +7,8 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use crate::data_dir::{
-    CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX, CRASHES_DIR_NAME, DataDir, FileStamp,
-    create_data_dir, format_file_error, update_atomically,
+    CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX, CRASHES_DIR_NAME, DataDir, FileStamp, create_data_dir, format_file_error,
+    update_atomically,
 };
 use crate::net::RemoteAddress;
 use crate::os::associations::{Registration, read_registration, register, unregister};
@@ -206,11 +207,7 @@ impl SettingsState {
                 self.write_key(UI_ZOOM_KEY, &zoom_pct.to_string());
             }
             SettingsAction::ToggleWheelZoom => {
-                let value = if self.values.zooms_with_wheel {
-                    OFF
-                } else {
-                    ON
-                };
+                let value = if self.values.zooms_with_wheel { OFF } else { ON };
                 self.write_key(CTRL_WHEEL_ZOOM_KEY, value);
             }
             SettingsAction::ToggleTabDots => {
@@ -231,8 +228,7 @@ impl SettingsState {
             }
             SettingsAction::OpenDataDir => {
                 if let Some(data_dir) = &self.data_dir {
-                    let opened = create_data_dir(&data_dir.path)
-                        .and_then(|()| open_in_shell(&data_dir.path));
+                    let opened = create_data_dir(&data_dir.path).and_then(|()| open_in_shell(&data_dir.path));
                     self.error = opened.err();
                 }
             }
@@ -271,9 +267,7 @@ impl SettingsState {
     }
 
     pub fn scan_crash_reports(&mut self) -> bool {
-        let crashes = self
-            .find_crashes_dir()
-            .and_then(|dir| find_crash_reports(&dir));
+        let crashes = self.find_crashes_dir().and_then(|dir| find_crash_reports(&dir));
         let has_changed = crashes != self.crashes;
         self.crashes = crashes;
         has_changed
@@ -394,8 +388,7 @@ struct KeyChange<'a> {
 }
 
 fn decode_text<'a>(bytes: &'a [u8], path: &Path) -> Result<&'a str, String> {
-    str::from_utf8(bytes)
-        .map_err(|_| format!("cannot read {}: the text is not UTF-8", path.display()))
+    str::from_utf8(bytes).map_err(|_| format!("cannot read {}: the text is not UTF-8", path.display()))
 }
 
 fn split_lines(text: &str) -> Vec<&str> {
@@ -408,9 +401,7 @@ fn format_lines(lines: &[&str], changes: &[KeyChange]) -> String {
     for (index, line) in lines.iter().enumerate() {
         let line_key = read_key(line);
         let later = &lines[index + 1..];
-        if line_key
-            .is_some_and(|line_key| later.iter().any(|next| read_key(next) == Some(line_key)))
-        {
+        if line_key.is_some_and(|line_key| later.iter().any(|next| read_key(next) == Some(line_key))) {
             continue;
         }
         match changes.iter().find(|change| line_key == Some(change.key)) {
@@ -442,10 +433,7 @@ fn read_key(line: &str) -> Option<&str> {
 }
 
 fn find_value<'a>(lines: &[&'a str], key: &str) -> Option<&'a str> {
-    let line = lines
-        .iter()
-        .rev()
-        .find(|line| read_key(line) == Some(key))?;
+    let line = lines.iter().rev().find(|line| read_key(line) == Some(key))?;
     line.split_once(KEY_END).map(|(_, value)| value.trim())
 }
 
@@ -529,9 +517,7 @@ fn format_wheel_step(step: WheelStep) -> String {
 
 fn decrease_wheel_step(step: WheelStep) -> WheelStep {
     match step {
-        WheelStep::Lines(lines) => {
-            WheelStep::Lines(lines.saturating_sub(1).clamp(1, MAX_WHEEL_LINES))
-        }
+        WheelStep::Lines(lines) => WheelStep::Lines(lines.saturating_sub(1).clamp(1, MAX_WHEEL_LINES)),
         WheelStep::Page => WheelStep::Lines(MAX_WHEEL_LINES),
     }
 }
@@ -614,13 +600,11 @@ pub(crate) mod tests {
     #[test]
     fn the_last_line_of_a_key_wins_and_a_value_out_of_range_keeps_the_os_value() {
         let dir = TempDir::create("settings-read");
-        let text = "\u{feff}# wheel_lines=7\r\nwheel_lines=2\nwheel_lines=5\r\nsmooth_scroll=maybe\nscrollbar_track = page\n";
+        let text =
+            "\u{feff}# wheel_lines=7\r\nwheel_lines=2\nwheel_lines=5\r\nsmooth_scroll=maybe\nscrollbar_track = page\n";
         fs::write(dir.path.join(SETTINGS_FILE_NAME), text).unwrap();
         let state = read_settings(&dir);
-        assert!(matches!(
-            state.values.scroll.wheel_step,
-            WheelStep::Lines(5)
-        ));
+        assert!(matches!(state.values.scroll.wheel_step, WheelStep::Lines(5)));
         assert!(state.values.scroll.is_smooth);
         assert!(state.values.scroll.track_pages);
         assert_eq!(state.seen_file, read_seen_file(&dir));
@@ -638,23 +622,11 @@ pub(crate) mod tests {
             read_values("wheel_lines = 10").wheel_step,
             WheelStep::Lines(10)
         ));
-        assert!(matches!(
-            read_values("wheel_lines=page").wheel_step,
-            WheelStep::Page
-        ));
-        assert!(matches!(
-            read_values("wheel_lines=0").wheel_step,
-            WheelStep::Lines(3)
-        ));
-        assert!(matches!(
-            read_values("wheel_lines=11").wheel_step,
-            WheelStep::Lines(3)
-        ));
+        assert!(matches!(read_values("wheel_lines=page").wheel_step, WheelStep::Page));
+        assert!(matches!(read_values("wheel_lines=0").wheel_step, WheelStep::Lines(3)));
+        assert!(matches!(read_values("wheel_lines=11").wheel_step, WheelStep::Lines(3)));
         assert!(!read_values("scrollbar_track=left").track_pages);
-        assert_eq!(
-            read_values("smooth_scroll=off").is_smooth,
-            !IS_SMOOTH_SCROLL_SETTABLE
-        );
+        assert_eq!(read_values("smooth_scroll=off").is_smooth, !IS_SMOOTH_SCROLL_SETTABLE);
     }
 
     #[test]
@@ -663,24 +635,15 @@ pub(crate) mod tests {
         let path = dir.path.join(SETTINGS_FILE_NAME);
         fs::write(&path, "").unwrap();
         let mut state = read_settings(&dir);
-        assert!(matches!(
-            state.values.scroll.wheel_step,
-            WheelStep::Lines(3)
-        ));
+        assert!(matches!(state.values.scroll.wheel_step, WheelStep::Lines(3)));
         assert_eq!(state.seen_file, read_seen_file(&dir));
         state.write_key(WHEEL_LINES_KEY, "7");
         assert_eq!(fs::read_to_string(&path).unwrap(), "wheel_lines=7\n");
-        assert!(matches!(
-            state.values.scroll.wheel_step,
-            WheelStep::Lines(7)
-        ));
+        assert!(matches!(state.values.scroll.wheel_step, WheelStep::Lines(7)));
         assert_eq!(state.seen_file, read_seen_file(&dir));
         delete_key(&mut state, WHEEL_LINES_KEY);
         assert_eq!(fs::read(&path).unwrap(), b"");
-        assert!(matches!(
-            state.values.scroll.wheel_step,
-            WheelStep::Lines(3)
-        ));
+        assert!(matches!(state.values.scroll.wheel_step, WheelStep::Lines(3)));
         assert_eq!(state.seen_file, read_seen_file(&dir));
         assert!(state.get_banner().is_none());
     }
@@ -692,10 +655,7 @@ pub(crate) mod tests {
         let text = "\u{feff}# mine\r\nfuture_key=1\nwheel_lines=2\nfuture_key=2\nwheel_lines=4\n";
         fs::write(&path, text).unwrap();
         let mut state = read_settings(&dir);
-        assert!(matches!(
-            state.values.scroll.wheel_step,
-            WheelStep::Lines(4)
-        ));
+        assert!(matches!(state.values.scroll.wheel_step, WheelStep::Lines(4)));
         fs::write(&path, format!("{text}smooth_scroll=off\n")).unwrap();
         state.write_key(WHEEL_LINES_KEY, "page");
         assert_eq!(
@@ -726,25 +686,16 @@ pub(crate) mod tests {
         fs::write(&path, &utf16).unwrap();
         let mut state = read_settings(&dir);
         assert!(state.get_banner().is_some());
-        assert!(matches!(
-            state.values.scroll.wheel_step,
-            WheelStep::Lines(3)
-        ));
+        assert!(matches!(state.values.scroll.wheel_step, WheelStep::Lines(3)));
         state.write_key(WHEEL_LINES_KEY, "7");
         assert!(state.get_banner().is_some());
-        assert!(matches!(
-            state.values.scroll.wheel_step,
-            WheelStep::Lines(7)
-        ));
+        assert!(matches!(state.values.scroll.wheel_step, WheelStep::Lines(7)));
         assert_eq!(fs::read(&path).unwrap(), utf16);
         let mut without_folder = SettingsState::read(OS_DEFAULTS, None);
         assert!(without_folder.get_banner().is_none());
         without_folder.write_key(WHEEL_LINES_KEY, "7");
         assert!(without_folder.get_banner().is_some());
-        assert!(matches!(
-            without_folder.values.scroll.wheel_step,
-            WheelStep::Lines(7)
-        ));
+        assert!(matches!(without_folder.values.scroll.wheel_step, WheelStep::Lines(7)));
     }
 
     #[test]
@@ -763,37 +714,21 @@ pub(crate) mod tests {
             state.apply_action(action);
             fs::read_to_string(&path).unwrap()
         };
-        assert_eq!(
-            press(SettingsAction::DecreaseWheelLines),
-            "wheel_lines=10\n"
-        );
+        assert_eq!(press(SettingsAction::DecreaseWheelLines), "wheel_lines=10\n");
         assert_eq!(press(SettingsAction::DecreaseWheelLines), "wheel_lines=9\n");
-        assert_eq!(
-            press(SettingsAction::IncreaseWheelLines),
-            "wheel_lines=10\n"
-        );
-        assert_eq!(
-            press(SettingsAction::IncreaseWheelLines),
-            "wheel_lines=page\n"
-        );
-        assert_eq!(
-            press(SettingsAction::DecreaseWheelLines),
-            "wheel_lines=10\n"
-        );
+        assert_eq!(press(SettingsAction::IncreaseWheelLines), "wheel_lines=10\n");
+        assert_eq!(press(SettingsAction::IncreaseWheelLines), "wheel_lines=page\n");
+        assert_eq!(press(SettingsAction::DecreaseWheelLines), "wheel_lines=10\n");
         let mut in_memory = SettingsState::read(os_page_lines, None);
         in_memory.apply_action(SettingsAction::IncreaseWheelLines);
-        assert!(matches!(
-            in_memory.values.scroll.wheel_step,
-            WheelStep::Page
-        ));
+        assert!(matches!(in_memory.values.scroll.wheel_step, WheelStep::Page));
     }
 
     #[test]
     fn reset_to_defaults_removes_the_known_keys_in_one_write_and_keeps_comments_and_unknown_keys() {
         let dir = TempDir::create("settings-reset");
         let path = dir.path.join(SETTINGS_FILE_NAME);
-        let text =
-            "# mine\nwheel_lines=20\nfuture_key=1\nscrollbar_track=left\naddress_bar=always\n";
+        let text = "# mine\nwheel_lines=20\nfuture_key=1\nscrollbar_track=left\naddress_bar=always\n";
         fs::write(&path, text).unwrap();
         let mut state = read_settings(&dir);
         assert_eq!(
@@ -817,33 +752,23 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_file_changed_by_another_window_is_read_once_and_a_removed_file_brings_back_the_os_values()
-    {
+    fn a_file_changed_by_another_window_is_read_once_and_a_removed_file_brings_back_the_os_values() {
         let dir = TempDir::create("settings-changed");
         let path = dir.path.join(SETTINGS_FILE_NAME);
         let mut state = read_settings(&dir);
         assert!(!state.read_changed_file());
         fs::write(&path, "wheel_lines=5\n").unwrap();
         assert!(state.read_changed_file());
-        assert!(matches!(
-            state.values.scroll.wheel_step,
-            WheelStep::Lines(5)
-        ));
+        assert!(matches!(state.values.scroll.wheel_step, WheelStep::Lines(5)));
         assert!(!state.read_changed_file());
         fs::write(&path, b"wheel_lines=\xff\xff\n").unwrap();
         assert!(state.read_changed_file());
         assert!(state.get_banner().is_some());
-        assert!(matches!(
-            state.values.scroll.wheel_step,
-            WheelStep::Lines(5)
-        ));
+        assert!(matches!(state.values.scroll.wheel_step, WheelStep::Lines(5)));
         fs::remove_file(&path).unwrap();
         assert!(state.read_changed_file());
         assert!(state.get_banner().is_none());
-        assert!(matches!(
-            state.values.scroll.wheel_step,
-            WheelStep::Lines(3)
-        ));
+        assert!(matches!(state.values.scroll.wheel_step, WheelStep::Lines(3)));
         assert!(!state.read_changed_file());
     }
 
@@ -906,15 +831,8 @@ pub(crate) mod tests {
     fn the_zoom_keys_round_trip_take_only_a_step_and_leave_with_a_reset() {
         let dir = TempDir::create("settings-zoom");
         let path = dir.path.join(SETTINGS_FILE_NAME);
-        let read_zoom = |values: &Settings| {
-            (
-                values.default_zoom_pct,
-                values.ui_zoom_pct,
-                values.zooms_with_wheel,
-            )
-        };
-        let [smallest, small, largest] =
-            [0, 1, ZOOM_STEPS.len() - 1].map(|index| ZOOM_STEPS[index]);
+        let read_zoom = |values: &Settings| (values.default_zoom_pct, values.ui_zoom_pct, values.zooms_with_wheel);
+        let [smallest, small, largest] = [0, 1, ZOOM_STEPS.len() - 1].map(|index| ZOOM_STEPS[index]);
         let mut state = read_settings(&dir);
         assert_eq!(read_zoom(&state.values), (100, 100, true));
         state.apply_action(SettingsAction::SetDefaultZoom(largest));
@@ -925,16 +843,9 @@ pub(crate) mod tests {
             format!("default_zoom={largest}\nui_zoom={small}\nctrl_wheel_zoom=off\n")
         );
         assert_eq!(read_zoom(&state.values), (largest, small, false));
-        assert_eq!(
-            read_zoom(&read_settings(&dir).values),
-            (largest, small, false)
-        );
+        assert_eq!(read_zoom(&read_settings(&dir).values), (largest, small, false));
 
-        fs::write(
-            &path,
-            "default_zoom=105\nui_zoom=0\nctrl_wheel_zoom=maybe\n",
-        )
-        .unwrap();
+        fs::write(&path, "default_zoom=105\nui_zoom=0\nctrl_wheel_zoom=maybe\n").unwrap();
         assert!(state.read_changed_file());
         assert_eq!(read_zoom(&state.values), (100, 100, true));
         assert_eq!(
@@ -961,11 +872,7 @@ pub(crate) mod tests {
             fs::write(&path, format!("default_zoom={former}\nui_zoom={former}\n")).unwrap();
             let state = read_settings(&dir);
             let values = &state.values;
-            assert_eq!(
-                (values.default_zoom_pct, values.ui_zoom_pct),
-                (step, step),
-                "{former}"
-            );
+            assert_eq!((values.default_zoom_pct, values.ui_zoom_pct), (step, step), "{former}");
             assert!(state.get_banner().is_none(), "{former}");
         }
     }
@@ -983,11 +890,7 @@ pub(crate) mod tests {
 
         fs::write(&path, "default_search_url=nak://find.example/s?lang=en\n").unwrap();
         assert!(state.read_changed_file());
-        let engine = state
-            .values
-            .search_url
-            .as_ref()
-            .map(RemoteAddress::to_string);
+        let engine = state.values.search_url.as_ref().map(RemoteAddress::to_string);
         assert_eq!(engine.as_deref(), Some("nak://find.example/s?lang=en"));
 
         fs::write(&path, "default_search_url=https://find.example\n").unwrap();

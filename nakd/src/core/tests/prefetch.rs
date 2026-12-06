@@ -13,8 +13,7 @@ const LARGE_SHOP_CODE_LEN: usize = 1100 * 1024;
 // Catches an image that waits on the handler of its route, a reply that leaves ahead of the image, and a head without the
 // flag or with a `FIN` that ends the stream before the reply
 #[test]
-fn a_load_of_an_app_with_the_record_sends_the_image_and_then_the_reply_of_its_route_on_quic_and_tcp()
- {
+fn a_load_of_an_app_with_the_record_sends_the_image_and_then_the_reply_of_its_route_on_quic_and_tcp() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let calls = Arc::new(AtomicUsize::new(0));
         let shop = Router::new().query("/items", {
@@ -57,8 +56,7 @@ fn a_load_of_an_app_with_the_record_sends_the_image_and_then_the_reply_of_its_ro
 fn an_upstream_reply_whose_head_comes_before_the_end_of_the_image_leaves_after_it() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let upstreams = ["shop:/items=127.0.0.1:9001"];
-        let (mut harness, image) =
-            build_shop_harness(Router::new(), &upstreams, LARGE_SHOP_CODE_LEN);
+        let (mut harness, image) = build_shop_harness(Router::new(), &upstreams, LARGE_SHOP_CODE_LEN);
         let mut client = Client::connect(&mut harness, transport);
         let key = open_app(&mut harness, &mut client, b"/shop/items", 0);
         let id = harness.dial_upstream();
@@ -75,10 +73,7 @@ fn an_upstream_reply_whose_head_comes_before_the_end_of_the_image_leaves_after_i
         let Seen::Open(first) = client.read(&mut harness, key) else {
             panic!("{transport:?} the stream stays open for the reply");
         };
-        assert!(
-            first.len() < lead.len(),
-            "{transport:?} the image is still in transit"
-        );
+        assert!(first.len() < lead.len(), "{transport:?} the image is still in transit");
         assert_eq!(
             client.relay(&mut harness, key, id, &reply[fed..]),
             Seen::Done([lead, reply].concat()),
@@ -90,8 +85,7 @@ fn an_upstream_reply_whose_head_comes_before_the_end_of_the_image_leaves_after_i
 // Catches a flag that promises a reply which does not come, for an app without the record and for a route that its slug
 // serves from a file or answers with `NotFound`
 #[test]
-fn the_flag_stays_off_for_an_app_without_the_record_and_for_a_route_that_a_backend_does_not_match()
-{
+fn the_flag_stays_off_for_an_app_without_the_record_and_for_a_route_that_a_backend_does_not_match() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let shop = Router::new().query("/items", |_| Ok(RouteReply::text("items")));
         let hello = Router::new().query("/items", |_| Ok(RouteReply::text("items")));
@@ -105,17 +99,9 @@ fn the_flag_stays_off_for_an_app_without_the_record_and_for_a_route_that_a_backe
         for (name, path, image) in rows {
             let mut client = Client::connect(&mut harness, transport);
             let key = open_app(&mut harness, &mut client, path, 0);
-            let slug = if name.starts_with("an app") {
-                "hello"
-            } else {
-                "shop"
-            };
+            let slug = if name.starts_with("an app") { "hello" } else { "shop" };
             let lead = [build_head(0, slug, image), image.to_vec()].concat();
-            assert_eq!(
-                client.read(&mut harness, key),
-                Seen::Done(lead),
-                "{transport:?} {name}"
-            );
+            assert_eq!(client.read(&mut harness, key), Seen::Done(lead), "{transport:?} {name}");
         }
     }
 }
@@ -131,8 +117,7 @@ fn a_flight1_in_0rtt_tells_its_route_handler_and_its_retry_reaches_the_client_as
             RouteReply::text("me")
         })
     });
-    let (mut harness, image) =
-        build_shop_harness(Router::new().app("shop", shop), &[], SHOP_CODE_LEN);
+    let (mut harness, image) = build_shop_harness(Router::new().app("shop", shop), &[], SHOP_CODE_LEN);
     let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
     let mut warm = harness.connect_quic(config.clone());
     assert!(matches!(
@@ -195,10 +180,7 @@ fn a_stop_with_prefetch_unused_cancels_a_queued_route_job_and_takes_a_parked_one
         unreachable!("a QUIC client");
     };
     let exchanges = &harness.core.quic[&quic.handle].exchanges;
-    assert!(matches!(
-        exchanges[&stream].body_flow,
-        BodyFlow::PausedStart(..)
-    ));
+    assert!(matches!(exchanges[&stream].body_flow, BodyFlow::PausedStart(..)));
     client.stop(&mut harness, parked, ERR_PREFETCH_UNUSED);
     assert_eq!(count_address_asks(&harness), lined - 1);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -231,9 +213,7 @@ fn open_app(harness: &mut Harness, client: &mut Client, path: &[u8], flags: u16)
         Link::Quic(quic) => Key::Quic(harness.send_quic(quic, &request, true)),
         Link::Tcp(tcp, events) => {
             let mux = tcp.link.mux_mut();
-            let stream = mux
-                .open_stream(request, MUX_FILE_INITIAL_CREDIT, true)
-                .unwrap();
+            let stream = mux.open_stream(request, MUX_FILE_INITIAL_CREDIT, true).unwrap();
             events.extend(harness.pump_tcp(tcp));
             Key::Tcp(stream)
         }

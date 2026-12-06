@@ -62,7 +62,9 @@ pub const FRAME_OUTPUT_REQUEST_REDRAW: u32 = 1 << 1;
 /// Set in `FrameContext::output_flags` when a click inside the View, or an Enter while the View is active and no control
 /// or text field in it has the focus, gives the keys and the mouse to the guest.
 pub const FRAME_OUTPUT_WANTS_CAPTURE: u32 = 1 << 2;
-/// Set in `FrameContext::output_flags` when the guest read the hover of an element in this frame, so the Host calls `render()` again when the element under the pointer changes. A guest that leaves it clear runs no code when the hover changes, and the Host paints its declared hover and pressed states by itself.
+/// Set in `FrameContext::output_flags` when the guest read the hover of an element in this frame, so the Host
+/// calls `render()` again when the element under the pointer changes. A guest that leaves it clear runs no code
+/// when the hover changes, and the Host paints its declared hover and pressed states by itself.
 pub const FRAME_OUTPUT_HOVER_WAKE: u32 = 1 << 3;
 /// Set in `FrameContext::output_flags` while a frame awaits an origin response (set automatically by `Query::fetch` in
 /// `nak-sdk`). The Host keeps the previous frame on screen and runs `render()` again when a response arrives, when key
@@ -145,7 +147,8 @@ pub struct FrameContext {
     pub clicked_id         : u64,
     /// The id of the text input or the other control with the focus, or 0.
     pub focused_id         : u64,
-    /// Microseconds since `nak` started, in whole milliseconds. It never goes back, and `Ui::request_redraw_at` takes a time on the same clock.
+    /// Microseconds since `nak` started, in whole milliseconds. It never goes back, and `Ui::request_redraw_at`
+    /// takes a time on the same clock.
     // @SECURITY Rounded to the millisecond while several origins share the process, and to the microsecond in
     // Process-per-Origin mode.
     pub timestamp_us       : u64,

@@ -1,10 +1,10 @@
 use nak_abi::queue::{
-    CQE_DEGRADED, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, OP_ACTION,
-    OP_CANCEL, OP_QUERY, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY, Sqe,
+    CQE_DEGRADED, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, OP_ACTION, OP_CANCEL, OP_QUERY,
+    SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY, Sqe,
 };
 use nak_abi::wire::{
-    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN,
-    TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_TOO_MANY_OPS,
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND,
+    TRANSPORT_ERR_TOO_MANY_OPS,
 };
 
 use super::*;
@@ -35,14 +35,7 @@ fn a_call_answers_invalid_arg_for_a_refused_path_or_meta_ahead_of_no_network_ori
     let (mut net, sent) = build_net();
     for (index, (path, meta)) in refused.iter().enumerate() {
         let user_data = index as u64 + 1;
-        submit(
-            &mut net,
-            build_call(OP_QUERY, user_data, 0),
-            path,
-            meta,
-            Vec::new(),
-        )
-        .unwrap();
+        submit(&mut net, build_call(OP_QUERY, user_data, 0), path, meta, Vec::new()).unwrap();
         let completion = net.completions().back().unwrap().cqe;
         assert_eq!(
             (completion.user_data, completion.code),
@@ -65,29 +58,12 @@ fn a_call_answers_invalid_arg_for_a_refused_path_or_meta_ahead_of_no_network_ori
     assert_eq!(calls[0].1.instance, net.instance());
 
     let mut local = GuestNet::new(None);
-    submit(
-        &mut local,
-        build_call(OP_QUERY, 1, 0),
-        b"/a b",
-        b"",
-        Vec::new(),
-    )
-    .unwrap();
-    submit(
-        &mut local,
-        build_call(OP_QUERY, 2, 64),
-        PATH,
-        b"",
-        Vec::new(),
-    )
-    .unwrap();
+    submit(&mut local, build_call(OP_QUERY, 1, 0), b"/a b", b"", Vec::new()).unwrap();
+    submit(&mut local, build_call(OP_QUERY, 2, 64), PATH, b"", Vec::new()).unwrap();
     let codes: Vec<_> = (local.completions().iter())
         .map(|completion| completion.cqe.code)
         .collect();
-    assert_eq!(
-        codes,
-        [TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN]
-    );
+    assert_eq!(codes, [TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN]);
 }
 
 // Catches a 129th open call that goes out, bodies past the send budget of an instance that go out, a `recv` buffer two open
@@ -104,14 +80,7 @@ fn the_table_answers_too_many_ops_and_busy_and_stops_on_an_overlap_or_a_duplicat
     }
     assert!(net.completions().is_empty());
     let past = MAX_IN_FLIGHT_OPS as u64 + 1;
-    submit(
-        &mut net,
-        build_call(OP_QUERY, past, 1),
-        PATH,
-        b"",
-        Vec::new(),
-    )
-    .unwrap();
+    submit(&mut net, build_call(OP_QUERY, past, 1), PATH, b"", Vec::new()).unwrap();
     let completion = net.completions().back().unwrap().cqe;
     assert_eq!(
         (completion.user_data, completion.code),
@@ -126,22 +95,9 @@ fn the_table_answers_too_many_ops_and_busy_and_stops_on_an_overlap_or_a_duplicat
         ..build_call(OP_ACTION, 1, 0)
     };
     submit(&mut net, first, PATH, b"", large.clone()).unwrap();
-    submit(
-        &mut net,
-        Sqe {
-            user_data: 2,
-            ..first
-        },
-        PATH,
-        b"",
-        large,
-    )
-    .unwrap();
+    submit(&mut net, Sqe { user_data: 2, ..first }, PATH, b"", large).unwrap();
     let completion = net.completions().back().unwrap().cqe;
-    assert_eq!(
-        (completion.user_data, completion.code),
-        (2, TRANSPORT_ERR_BUSY)
-    );
+    assert_eq!((completion.user_data, completion.code), (2, TRANSPORT_ERR_BUSY));
 
     let (mut net, _sent) = build_net();
     submit(&mut net, build_call(OP_QUERY, 1, 64), PATH, b"", Vec::new()).unwrap();
@@ -294,29 +250,12 @@ fn a_cancel_frees_the_interval_and_the_user_data_and_a_waiting_body_holds_its_in
 fn a_cancel_of_a_waiting_completion_marks_the_row_of_its_call_as_cancelled() {
     let (mut net, sent) = build_net();
     let mut log = RequestLog::default();
-    submit_to(
-        &mut net,
-        build_call(OP_QUERY, 1, 8),
-        &mut log,
-        Instant::now(),
-    )
-    .unwrap();
+    submit_to(&mut net, build_call(OP_QUERY, 1, 8), &mut log, Instant::now()).unwrap();
     net.start_waiting();
     let ticket = sent.collect().calls[0].0;
-    assert!(net.complete(
-        ticket,
-        build_answer(4),
-        &mut log,
-        &mut ConsoleLog::default()
-    ));
+    assert!(net.complete(ticket, build_answer(4), &mut log, &mut ConsoleLog::default()));
     assert_eq!(log.rows()[0].outcome, CQE_OUTCOME_OK);
-    submit_to(
-        &mut net,
-        build_call(OP_CANCEL, 1, 0),
-        &mut log,
-        Instant::now(),
-    )
-    .unwrap();
+    submit_to(&mut net, build_call(OP_CANCEL, 1, 0), &mut log, Instant::now()).unwrap();
     assert_eq!(log.rows()[0].outcome, CQE_OUTCOME_CANCELLED);
 }
 
@@ -388,15 +327,10 @@ fn the_first_oversized_query_of_known_length_writes_one_console_line() {
         };
         assert!(net.complete(ticket, oversized, &mut log, &mut console));
     }
-    let lines: Vec<&str> = (console.lines().iter())
-        .map(|line| line.text.as_str())
-        .collect();
+    let lines: Vec<&str> = (console.lines().iter()).map(|line| line.text.as_str()).collect();
     assert_eq!(lines.len(), 1);
     let names = ["/a", "9000", "Query::reserve(9000)"];
-    assert!(
-        names.iter().all(|name| lines[0].contains(name)),
-        "{lines:?}"
-    );
+    assert!(names.iter().all(|name| lines[0].contains(name)), "{lines:?}");
 }
 
 // Catches an open that waits in the FIFO, a head with `CQE_MORE` that omits its handle or initial bytes, a head that
@@ -419,11 +353,7 @@ fn an_open_gives_a_handle_at_its_head_and_any_other_head_a_unary_answer() {
     ));
     let head = &net.completions()[0];
     assert_eq!(
-        (
-            head.cqe.flags & CQE_MORE,
-            head.cqe.handle,
-            head.cqe.bytes_written
-        ),
+        (head.cqe.flags & CQE_MORE, head.cqe.handle, head.cqe.bytes_written),
         (CQE_MORE, 1, 3)
     );
     assert!(head.from_stream && net.holds_ticket(*ticket));
@@ -439,22 +369,10 @@ fn an_open_gives_a_handle_at_its_head_and_any_other_head_a_unary_answer() {
     let ended = build_chunk(2, false);
     for (user_data, result) in [(2, app_error), (3, not_found), (4, ended)] {
         let (mut net, sent) = build_net();
-        submit(
-            &mut net,
-            build_open(user_data, 100, 64),
-            PATH,
-            b"",
-            Vec::new(),
-        )
-        .unwrap();
+        submit(&mut net, build_open(user_data, 100, 64), PATH, b"", Vec::new()).unwrap();
         let ticket = sent.collect().calls[0].0;
         let body_len = result.body.len() as u32;
-        assert!(net.complete(
-            ticket,
-            result,
-            &mut RequestLog::default(),
-            &mut ConsoleLog::default()
-        ));
+        assert!(net.complete(ticket, result, &mut RequestLog::default(), &mut ConsoleLog::default()));
         let head = net.completions()[0].cqe;
         assert_eq!(
             (head.flags & CQE_MORE, head.handle, head.bytes_written),
@@ -472,14 +390,7 @@ fn opens_answer_too_many_ops_at_32_streams_and_reads_at_128_ops() {
     let (mut net, sent) = build_net();
     for user_data in 1..=16 {
         let recv_ptr = user_data as u32 * 100;
-        submit(
-            &mut net,
-            build_open(user_data, recv_ptr, 64),
-            PATH,
-            b"",
-            Vec::new(),
-        )
-        .unwrap();
+        submit(&mut net, build_open(user_data, recv_ptr, 64), PATH, b"", Vec::new()).unwrap();
     }
     for (ticket, _) in sent.collect().calls {
         assert!(net.complete(
@@ -491,20 +402,10 @@ fn opens_answer_too_many_ops_at_32_streams_and_reads_at_128_ops() {
     }
     for user_data in 17..=33 {
         let recv_ptr = user_data as u32 * 100;
-        submit(
-            &mut net,
-            build_open(user_data, recv_ptr, 64),
-            PATH,
-            b"",
-            Vec::new(),
-        )
-        .unwrap();
+        submit(&mut net, build_open(user_data, recv_ptr, 64), PATH, b"", Vec::new()).unwrap();
     }
     let last = net.completions().back().unwrap().cqe;
-    assert_eq!(
-        (last.user_data, last.code),
-        (33, TRANSPORT_ERR_TOO_MANY_OPS)
-    );
+    assert_eq!((last.user_data, last.code), (33, TRANSPORT_ERR_TOO_MANY_OPS));
     assert_eq!(net.completions().len(), 17);
 
     let (mut net, sent) = build_net();
@@ -518,10 +419,7 @@ fn opens_answer_too_many_ops_at_32_streams_and_reads_at_128_ops() {
     }
     submit(&mut net, build_read(500, 1, 200, 64), b"", b"", Vec::new()).unwrap();
     let refused = net.completions().back().unwrap().cqe;
-    assert_eq!(
-        (refused.user_data, refused.code),
-        (500, TRANSPORT_ERR_TOO_MANY_OPS)
-    );
+    assert_eq!((refused.user_data, refused.code), (500, TRANSPORT_ERR_TOO_MANY_OPS));
     assert_eq!((refused.flags & CQE_MORE, refused.handle), (CQE_MORE, 1));
     assert!(net.holds_ticket(ticket));
 }
@@ -533,10 +431,7 @@ fn a_second_read_stops_the_view_and_a_read_of_an_unknown_handle_answers_invalid_
     let (mut net, sent) = build_net();
     submit(&mut net, build_read(7, 9, 200, 64), b"", b"", Vec::new()).unwrap();
     let unknown = net.completions()[0].cqe;
-    assert_eq!(
-        (unknown.code, unknown.handle),
-        (TRANSPORT_ERR_INVALID_ARG, 0)
-    );
+    assert_eq!((unknown.code, unknown.handle), (TRANSPORT_ERR_INVALID_ARG, 0));
     open_stream(&mut net, &sent, 1);
     submit(&mut net, build_read(2, 1, 200, 64), b"", b"", Vec::new()).unwrap();
     let ticket = sent.collect().reads[0].ticket;
@@ -552,10 +447,7 @@ fn a_second_read_stops_the_view_and_a_read_of_an_unknown_handle_answers_invalid_
         &mut ConsoleLog::default()
     ));
     let chunk = net.completions().back().unwrap().cqe;
-    assert_eq!(
-        (chunk.user_data, chunk.bytes_written, chunk.handle),
-        (2, 5, 1)
-    );
+    assert_eq!((chunk.user_data, chunk.bytes_written, chunk.handle), (2, 5, 1));
 }
 
 // Catches a close that leaves the read out open or completes a paused stream, a close that keeps a waiting chunk with
@@ -568,23 +460,13 @@ fn a_close_ends_the_read_out_and_a_cancel_of_a_read_keeps_its_stream() {
     submit(&mut net, build_cancel(2, 0), b"", b"", Vec::new()).unwrap();
     let cancelled = net.completions().back().unwrap().cqe;
     assert_eq!(
-        (
-            cancelled.outcome,
-            cancelled.flags & CQE_MORE,
-            cancelled.handle
-        ),
+        (cancelled.outcome, cancelled.flags & CQE_MORE, cancelled.handle),
         (CQE_OUTCOME_CANCELLED, CQE_MORE, 1)
     );
     let sent_now = sent.collect();
     assert_eq!(
         sent_now.reads,
-        [
-            SentRead {
-                ticket,
-                max_len: 64
-            },
-            SentRead { ticket, max_len: 0 }
-        ]
+        [SentRead { ticket, max_len: 64 }, SentRead { ticket, max_len: 0 }]
     );
     assert!(sent_now.cancels.is_empty() && net.holds_ticket(ticket));
 
@@ -634,12 +516,7 @@ fn a_result_that_reaches_a_paused_stream_waits_for_the_next_read() {
     let mut text = build_chunk(0, true);
     text.body = "aé".repeat(5).into_bytes();
     text.flags |= CQE_UTF8;
-    assert!(net.complete(
-        ticket,
-        text,
-        &mut RequestLog::default(),
-        &mut ConsoleLog::default()
-    ));
+    assert!(net.complete(ticket, text, &mut RequestLog::default(), &mut ConsoleLog::default()));
     assert!(net.complete(
         ticket,
         build_chunk(0, false),
@@ -650,19 +527,9 @@ fn a_result_that_reaches_a_paused_stream_waits_for_the_next_read() {
     let mut taken = Vec::new();
     for (at, recv_len) in [2, 2, 64, 64].into_iter().enumerate() {
         let user_data = at as u64 + 10;
-        submit(
-            &mut net,
-            build_read(user_data, 1, 200, recv_len),
-            b"",
-            b"",
-            Vec::new(),
-        )
-        .unwrap();
+        submit(&mut net, build_read(user_data, 1, 200, recv_len), b"", b"", Vec::new()).unwrap();
         let completion = net.completions_mut().pop_front().unwrap();
-        taken.push((
-            completion.body,
-            completion.cqe.flags & (CQE_MORE | CQE_UTF8),
-        ));
+        taken.push((completion.body, completion.cqe.flags & (CQE_MORE | CQE_UTF8)));
     }
     let expected: [(&[u8], u16); 3] = [
         (b"a\xC3", CQE_MORE),
@@ -685,12 +552,7 @@ fn a_cancel_of_an_open_whose_head_waits_closes_its_stream() {
     submit(&mut net, build_open(1, 100, 64), PATH, b"", Vec::new()).unwrap();
     let ticket = sent.collect().calls[0].0;
     let head = build_chunk(0, true);
-    assert!(net.complete(
-        ticket,
-        head,
-        &mut RequestLog::default(),
-        &mut ConsoleLog::default()
-    ));
+    assert!(net.complete(ticket, head, &mut RequestLog::default(), &mut ConsoleLog::default()));
     submit(&mut net, build_cancel(1, 0), b"", b"", Vec::new()).unwrap();
     let head = net.completions()[0].cqe;
     assert_eq!(
@@ -710,12 +572,7 @@ fn chunks_stay_out_of_held_recv_and_the_row_of_a_stream_sums_its_chunks() {
     let mut log = RequestLog::default();
     submit_to(&mut net, build_open(1, 100, 64), &mut log, Instant::now()).unwrap();
     let ticket = sent.collect().calls[0].0;
-    assert!(net.complete(
-        ticket,
-        build_chunk(4, true),
-        &mut log,
-        &mut ConsoleLog::default()
-    ));
+    assert!(net.complete(ticket, build_chunk(4, true), &mut log, &mut ConsoleLog::default()));
     let row = log.rows().back().unwrap();
     assert_eq!(
         (row.op, row.is_streaming, row.bytes, row.elapsed),
@@ -723,42 +580,17 @@ fn chunks_stay_out_of_held_recv_and_the_row_of_a_stream_sums_its_chunks() {
     );
     net.completions_mut().clear();
     for (user_data, len) in [(2, 10), (3, 20)] {
-        submit_to(
-            &mut net,
-            build_read(user_data, 1, 200, 64),
-            &mut log,
-            Instant::now(),
-        )
-        .unwrap();
-        assert!(net.complete(
-            ticket,
-            build_chunk(len, true),
-            &mut log,
-            &mut ConsoleLog::default()
-        ));
+        submit_to(&mut net, build_read(user_data, 1, 200, 64), &mut log, Instant::now()).unwrap();
+        assert!(net.complete(ticket, build_chunk(len, true), &mut log, &mut ConsoleLog::default()));
         net.completions_mut().clear();
     }
     assert_eq!(net.held_bytes(), [2, 0]);
     let row = log.rows().back().unwrap();
     assert_eq!((row.is_streaming, row.bytes), (true, 34));
-    submit_to(
-        &mut net,
-        build_read(4, 1, 200, 64),
-        &mut log,
-        Instant::now(),
-    )
-    .unwrap();
-    assert!(net.complete(
-        ticket,
-        build_chunk(0, false),
-        &mut log,
-        &mut ConsoleLog::default()
-    ));
+    submit_to(&mut net, build_read(4, 1, 200, 64), &mut log, Instant::now()).unwrap();
+    assert!(net.complete(ticket, build_chunk(0, false), &mut log, &mut ConsoleLog::default()));
     let row = log.rows().back().unwrap();
-    assert_eq!(
-        (row.is_streaming, row.bytes, row.outcome),
-        (false, 34, CQE_OUTCOME_OK)
-    );
+    assert_eq!((row.is_streaming, row.bytes, row.outcome), (false, 34, CQE_OUTCOME_OK));
     assert!(row.elapsed.is_some());
     assert_eq!(log.rows().len(), 1);
     assert_eq!(net.held_bytes(), [0, 0]);
@@ -783,10 +615,7 @@ fn the_answer_of_an_open_is_capped_at_one_chunk_whatever_its_outcome() {
         &mut ConsoleLog::default()
     ));
     let answer = net.completions()[0].cqe;
-    assert_eq!(
-        (answer.code, answer.bytes_written),
-        (TRANSPORT_ERR_PROTOCOL_ERROR, 0)
-    );
+    assert_eq!((answer.code, answer.bytes_written), (TRANSPORT_ERR_PROTOCOL_ERROR, 0));
 }
 
 // Catches a read that passes while a chunk of its stream waits for the guest, which lets a guest with disjoint buffers
@@ -830,14 +659,7 @@ fn the_end_of_a_stream_starts_a_query_that_waits_behind_its_send_bytes() {
             &mut RequestLog::default(),
             &mut ConsoleLog::default()
         ));
-        submit(
-            &mut net,
-            build_open(2, 100, 64),
-            PATH,
-            b"",
-            vec![0; 16 * MB as usize],
-        )
-        .unwrap();
+        submit(&mut net, build_open(2, 100, 64), PATH, b"", vec![0; 16 * MB as usize]).unwrap();
         let open_ticket = sent.collect().calls[0].0;
         let waiting = Sqe {
             recv_ptr: 32 * MB,
@@ -874,20 +696,8 @@ fn a_read_that_takes_the_end_of_its_stream_leaves_the_fifo_to_the_end_of_the_fra
     let first_ticket = sent.collect().calls[0].0;
     let mut log = RequestLog::default();
     let mut console = ConsoleLog::default();
-    assert!(net.complete(
-        first_ticket,
-        build_answer(16 * MB as usize),
-        &mut log,
-        &mut console
-    ));
-    submit(
-        &mut net,
-        build_open(2, 100, 64),
-        PATH,
-        b"",
-        vec![0; 16 * MB as usize],
-    )
-    .unwrap();
+    assert!(net.complete(first_ticket, build_answer(16 * MB as usize), &mut log, &mut console));
+    submit(&mut net, build_open(2, 100, 64), PATH, b"", vec![0; 16 * MB as usize]).unwrap();
     let open_ticket = sent.collect().calls[0].0;
     assert!(net.complete(open_ticket, build_chunk(0, true), &mut log, &mut console));
     net.completions_mut().clear();
@@ -911,12 +721,7 @@ fn a_read_while_the_head_of_its_stream_waits_stops_the_view() {
     submit(&mut net, build_open(1, 100, 64), PATH, b"", Vec::new()).unwrap();
     let ticket = sent.collect().calls[0].0;
     let head = build_chunk(8, true);
-    assert!(net.complete(
-        ticket,
-        head,
-        &mut RequestLog::default(),
-        &mut ConsoleLog::default()
-    ));
+    assert!(net.complete(ticket, head, &mut RequestLog::default(), &mut ConsoleLog::default()));
     assert_eq!(
         submit(&mut net, build_read(2, 1, 200, 64), b"", b"", Vec::new()),
         Err(RequestError::SecondRead(1))
@@ -936,14 +741,7 @@ fn an_open_past_the_bytes_the_view_holds_answers_busy() {
     }
     net.start_waiting();
     assert_eq!(sent.collect().calls.len(), 3);
-    submit(
-        &mut net,
-        build_open(4, 100, 64),
-        PATH,
-        b"",
-        vec![0; 16 * 1024],
-    )
-    .unwrap();
+    submit(&mut net, build_open(4, 100, 64), PATH, b"", vec![0; 16 * 1024]).unwrap();
     let answer = net.completions().back().unwrap().cqe;
     assert_eq!((answer.user_data, answer.code), (4, TRANSPORT_ERR_BUSY));
     assert!(sent.collect().calls.is_empty());
@@ -961,22 +759,13 @@ fn a_cancel_of_the_last_read_of_an_ended_stream_keeps_the_row_of_the_stream() {
     head.code = 200;
     assert!(net.complete(ticket, head, &mut log, &mut console));
     net.completions_mut().clear();
-    submit_to(
-        &mut net,
-        build_read(2, 1, 200, 64),
-        &mut log,
-        Instant::now(),
-    )
-    .unwrap();
+    submit_to(&mut net, build_read(2, 1, 200, 64), &mut log, Instant::now()).unwrap();
     let mut end = build_chunk(0, false);
     end.code = 200;
     assert!(net.complete(ticket, end, &mut log, &mut console));
     submit_to(&mut net, build_cancel(2, 0), &mut log, Instant::now()).unwrap();
     let row = log.rows().back().unwrap();
-    assert_eq!(
-        (row.outcome, row.code, row.is_streaming),
-        (CQE_OUTCOME_OK, 200, false)
-    );
+    assert_eq!((row.outcome, row.code, row.is_streaming), (CQE_OUTCOME_OK, 200, false));
 }
 
 // Catches a waiting chunk of text that a short read cuts inside a code point
@@ -989,23 +778,11 @@ fn a_read_of_a_waiting_chunk_of_text_ends_at_a_whole_code_point() {
         body: "abc\u{e9}".as_bytes().to_vec(),
         ..build_chunk(0, true)
     };
-    assert!(net.complete(
-        ticket,
-        text,
-        &mut RequestLog::default(),
-        &mut ConsoleLog::default()
-    ));
+    assert!(net.complete(ticket, text, &mut RequestLog::default(), &mut ConsoleLog::default()));
     let mut lens = Vec::new();
     for (user_data, recv_ptr) in [(2, 200), (3, 300)] {
         net.completions_mut().clear();
-        submit(
-            &mut net,
-            build_read(user_data, 1, recv_ptr, 4),
-            b"",
-            b"",
-            Vec::new(),
-        )
-        .unwrap();
+        submit(&mut net, build_read(user_data, 1, recv_ptr, 4), b"", b"", Vec::new()).unwrap();
         let read = net.completions()[0].cqe;
         lens.push((read.bytes_written, read.flags & CQE_UTF8 != 0));
     }
@@ -1053,8 +830,7 @@ fn a_read_out_holds_its_buffer_its_user_data_and_a_place_among_the_ops() {
 // Catches a cancel of a read that writes `Cancelled` over the open row of its stream, a dropped chunk whose bytes the row
 // keeps, and a stop of the guest that leaves the row of a stream open
 #[test]
-fn the_row_of_a_stream_keeps_its_status_across_a_cancel_of_a_read_and_drops_the_bytes_of_a_dropped_chunk()
- {
+fn the_row_of_a_stream_keeps_its_status_across_a_cancel_of_a_read_and_drops_the_bytes_of_a_dropped_chunk() {
     let (mut net, sent) = build_net();
     let mut log = RequestLog::default();
     let mut console = ConsoleLog::default();
@@ -1064,26 +840,14 @@ fn the_row_of_a_stream_keeps_its_status_across_a_cancel_of_a_read_and_drops_the_
     head.code = 200;
     assert!(net.complete(ticket, head, &mut log, &mut console));
     net.completions_mut().clear();
-    submit_to(
-        &mut net,
-        build_read(2, 1, 200, 64),
-        &mut log,
-        Instant::now(),
-    )
-    .unwrap();
+    submit_to(&mut net, build_read(2, 1, 200, 64), &mut log, Instant::now()).unwrap();
     submit_to(&mut net, build_cancel(2, 0), &mut log, Instant::now()).unwrap();
     let row = log.rows().back().unwrap();
     assert_eq!(
         (row.outcome, row.code, row.is_streaming, row.bytes),
         (CQE_OUTCOME_OK, 200, true, 4)
     );
-    submit_to(
-        &mut net,
-        build_read(3, 1, 300, 64),
-        &mut log,
-        Instant::now(),
-    )
-    .unwrap();
+    submit_to(&mut net, build_read(3, 1, 300, 64), &mut log, Instant::now()).unwrap();
     let mut chunk = build_chunk(10, true);
     chunk.code = 200;
     assert!(net.complete(ticket, chunk.clone(), &mut log, &mut console));
@@ -1094,13 +858,7 @@ fn the_row_of_a_stream_keeps_its_status_across_a_cancel_of_a_read_and_drops_the_
         (row.outcome, row.code, row.is_streaming, row.bytes),
         (CQE_OUTCOME_OK, 200, true, 4)
     );
-    submit_to(
-        &mut net,
-        build_read(4, 1, 400, 64),
-        &mut log,
-        Instant::now(),
-    )
-    .unwrap();
+    submit_to(&mut net, build_read(4, 1, 400, 64), &mut log, Instant::now()).unwrap();
     assert!(net.complete(ticket, chunk, &mut log, &mut console));
     assert_eq!(log.rows().back().unwrap().bytes, 14);
     submit_to(&mut net, build_cancel(0, 1), &mut log, Instant::now()).unwrap();
@@ -1117,10 +875,7 @@ fn the_row_of_a_stream_keeps_its_status_across_a_cancel_of_a_read_and_drops_the_
     assert!(net.complete(ticket, build_chunk(4, true), &mut log, &mut console));
     log.cancel_open_rows();
     let row = log.rows().back().unwrap();
-    assert_eq!(
-        (row.outcome, row.is_streaming),
-        (CQE_OUTCOME_CANCELLED, false)
-    );
+    assert_eq!((row.outcome, row.is_streaming), (CQE_OUTCOME_CANCELLED, false));
     assert!(row.elapsed.is_some());
 }
 
@@ -1149,18 +904,9 @@ fn the_first_frame_told_of_the_route_claims_its_reply_and_a_frame_without_a_matc
     let meta = [&3u16.to_le_bytes()[..], &0u16.to_le_bytes(), b"nak"].concat();
     let rows = [
         ("a frame without a query", Frame0Query::default()),
-        (
-            "a query with a meta",
-            Frame0Query::new(b"/items", &meta, b""),
-        ),
-        (
-            "a query with a body",
-            Frame0Query::new(b"/items", b"", &[1]),
-        ),
-        (
-            "a query of another route",
-            Frame0Query::new(b"/other#items", b"", b""),
-        ),
+        ("a query with a meta", Frame0Query::new(b"/items", &meta, b"")),
+        ("a query with a body", Frame0Query::new(b"/items", b"", &[1])),
+        ("a query of another route", Frame0Query::new(b"/other#items", b"", b"")),
     ];
     for (name, query) in rows {
         let (mut net, sent) = build_route_net(false, false);
@@ -1245,22 +991,12 @@ fn a_reply_that_came_before_the_frame_settles_its_claim_under_the_limits_of_the_
     for (result, flags, outcome, body_len) in rows {
         let (mut net, sent) = build_route_net(false, false);
         let mut console = ConsoleLog::default();
-        assert!(net.complete(
-            LOAD_TICKET,
-            result,
-            &mut RequestLog::default(),
-            &mut console
-        ));
+        assert!(net.complete(LOAD_TICKET, result, &mut RequestLog::default(), &mut console));
         submit_claim(&mut net, flags, &mut console);
         let requests = sent.collect();
-        assert!(
-            requests.claims.is_empty() && requests.calls.is_empty() && requests.cancels.is_empty()
-        );
+        assert!(requests.claims.is_empty() && requests.calls.is_empty() && requests.cancels.is_empty());
         let completion = &net.completions()[0];
-        assert_eq!(
-            (completion.cqe.outcome, completion.body.len()),
-            (outcome, body_len)
-        );
+        assert_eq!((completion.cqe.outcome, completion.body.len()), (outcome, body_len));
     }
     let completion = {
         let (mut net, _sent) = build_route_net(false, false);
@@ -1281,10 +1017,7 @@ fn a_reply_that_came_before_the_frame_settles_its_claim_under_the_limits_of_the_
 // and a claimed reply whose result breaks the flags of the op, where each needs a fresh call of the op
 #[test]
 fn a_reply_against_the_flags_of_the_op_sends_the_op_as_a_fresh_call() {
-    let rows = [
-        ("TCP", true, false, SQE_QUIC_ONLY),
-        ("0-RTT", false, true, SQE_NO_0RTT),
-    ];
+    let rows = [("TCP", true, false, SQE_QUIC_ONLY), ("0-RTT", false, true, SQE_NO_0RTT)];
     for (name, was_tcp, sent_early, flags) in rows {
         let (mut net, sent) = build_route_net(was_tcp, sent_early);
         let mut console = ConsoleLog::default();
@@ -1307,12 +1040,7 @@ fn a_reply_against_the_flags_of_the_op_sends_the_op_as_a_fresh_call() {
         flags: CQE_DEGRADED,
         ..CallResult::default()
     };
-    assert!(net.complete(
-        LOAD_TICKET,
-        degraded,
-        &mut RequestLog::default(),
-        &mut console
-    ));
+    assert!(net.complete(LOAD_TICKET, degraded, &mut RequestLog::default(), &mut console));
     assert!(net.completions().is_empty());
     net.start_waiting();
     let calls = sent.collect().calls;
@@ -1370,8 +1098,7 @@ fn submit_claim(net: &mut GuestNet, flags: u16, console: &mut ConsoleLog) {
         body: &mut Vec::new(),
     };
     let log = &mut RequestLog::default();
-    net.submit(entry, log, console, true, Instant::now())
-        .unwrap();
+    net.submit(entry, log, console, true, Instant::now()).unwrap();
 }
 
 // A fresh `user_data` for each call, so the calls of one frame stay apart
@@ -1398,13 +1125,7 @@ fn submit_route_query(
         meta,
         body: &mut body,
     };
-    net.submit(
-        entry,
-        &mut RequestLog::default(),
-        console,
-        may_claim,
-        Instant::now(),
-    )
+    net.submit(entry, &mut RequestLog::default(), console, may_claim, Instant::now())
 }
 
 fn build_net() -> (GuestNet, SentCommands) {
@@ -1439,13 +1160,7 @@ fn build_answer(len: usize) -> CallResult {
     }
 }
 
-fn submit(
-    net: &mut GuestNet,
-    sqe: Sqe,
-    path: &[u8],
-    meta: &[u8],
-    body: Vec<u8>,
-) -> Result<(), RequestError> {
+fn submit(net: &mut GuestNet, sqe: Sqe, path: &[u8], meta: &[u8], body: Vec<u8>) -> Result<(), RequestError> {
     let mut body = body;
     let entry = SqeEntry {
         sqe,
@@ -1462,12 +1177,7 @@ fn submit(
     )
 }
 
-fn submit_to(
-    net: &mut GuestNet,
-    sqe: Sqe,
-    log: &mut RequestLog,
-    now: Instant,
-) -> Result<(), RequestError> {
+fn submit_to(net: &mut GuestNet, sqe: Sqe, log: &mut RequestLog, now: Instant) -> Result<(), RequestError> {
     let entry = SqeEntry {
         sqe,
         path: PATH,

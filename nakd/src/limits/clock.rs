@@ -31,13 +31,7 @@ impl Clock {
     /// largest `min_demand`, so a head younger than one window still sets the room a pass frees. A running clock behind
     /// `window` first steps into it by the rule of `step`, and an assertion for a window the clock already left counts
     /// for the window of the clock.
-    pub(super) fn assert_starved(
-        &self,
-        window: u64,
-        limit: usize,
-        demand: usize,
-        min_demand: usize,
-    ) -> bool {
+    pub(super) fn assert_starved(&self, window: u64, limit: usize, demand: usize, min_demand: usize) -> bool {
         let mut state = self.state.lock().expect("clock poisoned");
         self.move_to_window(&mut state, window);
         let is_started = !self.is_running.load(Ordering::SeqCst);

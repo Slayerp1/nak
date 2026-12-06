@@ -9,15 +9,9 @@ fn check(vars: &[(&str, &str)]) -> bool {
 
 #[test]
 fn an_environment_that_sets_a_threshold_keeps_its_allocator() {
-    assert!(check(&[
-        ("PATH", "/bin"),
-        ("MALLOC_MMAP_THRESHOLD_", "1048576")
-    ]));
+    assert!(check(&[("PATH", "/bin"), ("MALLOC_MMAP_THRESHOLD_", "1048576")]));
     assert!(check(&[("MALLOC_TRIM_THRESHOLD_", "0")]));
-    assert!(check(&[(
-        "GLIBC_TUNABLES",
-        "glibc.malloc.mmap_threshold=65536"
-    )]));
+    assert!(check(&[("GLIBC_TUNABLES", "glibc.malloc.mmap_threshold=65536")]));
     assert!(check(&[(
         "GLIBC_TUNABLES",
         "glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=0"

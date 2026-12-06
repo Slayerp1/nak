@@ -1,5 +1,7 @@
-//! The `x86_64` encoder of the JIT, the small subset of instructions the translator emits, written straight into a byte buffer.
-//! Never sets `REX.W`, so every write to a guest register leaves its upper half zero, and its types (`GuestRegister`, `HostRegister`, `ArenaAddress`) keep the translator from naming `r14`, `r15` or `rsp` as a target or a guest memory operand other than `[r15 + base + disp]`.
+//! The `x86_64` encoder of the JIT, the small subset of instructions the translator emits, written straight into a
+//! byte buffer. Never sets `REX.W`, so every write to a guest register leaves its upper half zero, and its types
+//! (`GuestRegister`, `HostRegister`, `ArenaAddress`) keep the translator from naming `r14`, `r15` or `rsp` as a
+//! target or a guest memory operand other than `[r15 + base + disp]`.
 
 use nak_abi::nak_file::ARENA_CODE_OFFSET;
 
@@ -158,12 +160,7 @@ impl Encoder {
         self.emit_guest_operand(&[0x0F, 0xAF], target.0, source);
     }
 
-    pub(super) fn multiply_high(
-        &mut self,
-        is_accumulator_signed: bool,
-        source: GuestRegister,
-        is_source_signed: bool,
-    ) {
+    pub(super) fn multiply_high(&mut self, is_accumulator_signed: bool, source: GuestRegister, is_source_signed: bool) {
         if is_accumulator_signed {
             self.code.extend_from_slice(MOVSXD_RAX_EAX);
         }
@@ -175,20 +172,14 @@ impl Encoder {
         self.code.extend_from_slice(SHR_RAX_32);
     }
 
-    pub(super) fn divide(
-        &mut self,
-        divisor: GuestRegister,
-        is_signed: bool,
-        wants_remainder: bool,
-    ) {
+    pub(super) fn divide(&mut self, divisor: GuestRegister, is_signed: bool, wants_remainder: bool) {
         self.compare_guest_operand(divisor, 0);
         let by_zero = self.jump_if(EQUAL);
         let by_minus_one = is_signed.then(|| {
             self.compare_guest_operand(divisor, -1);
             self.jump_if(EQUAL)
         });
-        self.code
-            .extend_from_slice(if is_signed { CDQ } else { XOR_EDX_EDX });
+        self.code.extend_from_slice(if is_signed { CDQ } else { XOR_EDX_EDX });
         self.emit_guest_operand(&[0xF7], if is_signed { 7 } else { 6 }, divisor);
         if wants_remainder {
             self.code.extend_from_slice(MOV_EAX_EDX);
@@ -196,11 +187,8 @@ impl Encoder {
         let divided = self.jump();
         let negated = by_minus_one.map(|at| {
             self.patch_relative(at, self.get_position());
-            self.code.extend_from_slice(if wants_remainder {
-                XOR_EAX_EAX
-            } else {
-                NEG_EAX
-            });
+            self.code
+                .extend_from_slice(if wants_remainder { XOR_EAX_EAX } else { NEG_EAX });
             self.jump()
         });
         self.patch_relative(by_zero, self.get_position());
@@ -213,14 +201,7 @@ impl Encoder {
         }
     }
 
-    pub(super) fn load(
-        &mut self,
-        target: HostRegister,
-        width: u8,
-        is_signed: bool,
-        base: GuestRegister,
-        offset: u32,
-    ) {
+    pub(super) fn load(&mut self, target: HostRegister, width: u8, is_signed: bool, base: GuestRegister, offset: u32) {
         let address = self.locate_arena(base, offset);
         let opcode: &[u8] = match (width, is_signed) {
             (1, true) => &[0x0F, 0xBE],
@@ -232,13 +213,7 @@ impl Encoder {
         self.emit_arena_operand(opcode, target.0, address);
     }
 
-    pub(super) fn store(
-        &mut self,
-        width: u8,
-        base: GuestRegister,
-        offset: u32,
-        value: GuestRegister,
-    ) {
+    pub(super) fn store(&mut self, width: u8, base: GuestRegister, offset: u32, value: GuestRegister) {
         let source = match (value.index, value.host) {
             (0, _) => None,
             (_, Some(host)) => Some(host),
@@ -254,7 +229,8 @@ impl Encoder {
         let is_byte = width == 1;
         match source {
             Some(source) => {
-                // @INVARIANT A byte store from a pinned rbp, rsi or rdi reads bpl, sil or dil because `emit_arena_operand` always writes REX for r15, and without REX the same bytes read ch, dh or bh
+                // @INVARIANT A byte store from a pinned rbp, rsi or rdi reads bpl, sil or dil because
+                // `emit_arena_operand` always writes REX for r15, and without REX the same bytes read ch, dh or bh
                 self.emit_arena_operand(&[if is_byte { 0x88 } else { 0x89 }], source, address);
             }
             None => {
@@ -342,8 +318,7 @@ impl Encoder {
         self.code.extend_from_slice(SUB_RAX_RDX);
         self.code.extend_from_slice(SHR_EAX_1);
         self.code.extend_from_slice(ADD_EAX_IMM32);
-        self.code
-            .extend_from_slice(&ARENA_CODE_OFFSET.to_le_bytes());
+        self.code.extend_from_slice(&ARENA_CODE_OFFSET.to_le_bytes());
         let at = self.jump();
         self.patch_relative(at, epilogue);
         table
@@ -351,7 +326,8 @@ impl Encoder {
 
     fn locate_arena(&mut self, base: GuestRegister, offset: u32) -> ArenaAddress {
         let disp = offset as i32;
-        // @SECURITY The 64 KB Lower and Upper Guard Pages cover a 12-bit displacement, so `[r15 + base + disp]` with a zero-extended 32-bit base stays inside the reservation
+        // @SECURITY The 64 KB Lower and Upper Guard Pages cover a 12-bit displacement, so
+        // `[r15 + base + disp]` with a zero-extended 32-bit base stays inside the reservation
         assert!(
             (-2048..2048).contains(&disp),
             "a guest access displacement is a 12-bit immediate"
@@ -366,8 +342,7 @@ impl Encoder {
     }
 
     fn load_rip_relative_address(&mut self, target: u8) -> usize {
-        self.code
-            .extend_from_slice(&[0x48, 0x8D, 0x05 | (target << 3)]);
+        self.code.extend_from_slice(&[0x48, 0x8D, 0x05 | (target << 3)]);
         self.reserve_u32()
     }
 
@@ -411,9 +386,7 @@ impl Encoder {
         let sib = ((address.base & 7) << 3) | (R15 & 7);
         match i8::try_from(address.disp) {
             Ok(0) => self.code.extend_from_slice(&[modrm, sib]),
-            Ok(short) => self
-                .code
-                .extend_from_slice(&[0x40 | modrm, sib, short as u8]),
+            Ok(short) => self.code.extend_from_slice(&[0x40 | modrm, sib, short as u8]),
             Err(_) => {
                 self.code.extend_from_slice(&[0x80 | modrm, sib]);
                 self.code.extend_from_slice(&address.disp.to_le_bytes());
@@ -421,7 +394,8 @@ impl Encoder {
         }
     }
 
-    // @SECURITY Never sets REX.W, so every write to a pinned register is a 32-bit operation that leaves its upper half zero for `[r15 + base + disp]`
+    // @SECURITY Never sets REX.W, so every write to a pinned register is a 32-bit operation that leaves its upper
+    // half zero for `[r15 + base + disp]`
     fn emit_rex(&mut self, register: u8, index: u8, base: u8) {
         let rex = ((register >> 3) << 2) | ((index >> 3) << 1) | (base >> 3);
         if rex != 0 {

@@ -15,19 +15,17 @@ use crate::encoded_images::{BrokenImage, EncodedId, EncodedPicture, IMAGE_CLOCK,
 use crate::glyphs::HostFonts;
 use crate::gpu_primitive::{PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
 use crate::layout::tests::{
-    DeterministicAtlas, PATH_RECORD, SCROLLED_LIST, TestArena, VIRTUAL_BOX, VIRTUAL_LIST_H,
-    VIRTUAL_PAGE, VIRTUAL_ROW_ESTIMATE, VIRTUAL_ROW_ID_NAME, VirtualGuest, build_list_frame,
-    build_path_picture, capture_host_frame, collect_dot_colors, find_anchor, find_element,
-    find_last_row_gap, has_cut_line,
+    DeterministicAtlas, PATH_RECORD, SCROLLED_LIST, TestArena, VIRTUAL_BOX, VIRTUAL_LIST_H, VIRTUAL_PAGE,
+    VIRTUAL_ROW_ESTIMATE, VIRTUAL_ROW_ID_NAME, VirtualGuest, build_list_frame, build_path_picture, capture_host_frame,
+    collect_dot_colors, find_anchor, find_element, find_last_row_gap, has_cut_line,
 };
 use crate::layout::{GlyphBitmaps, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos};
 use crate::net::test_support::{
-    LocalServer, SentCommands, build_idle_client, build_recording_client, connect_client,
-    wait_for_result,
+    LocalServer, SentCommands, build_idle_client, build_recording_client, connect_client, wait_for_result,
 };
 use crate::net::{
-    CatalogApp, Fetched, FetchedBody, FetchedCatalog, KeySource, LoadPayload, LoadResult,
-    LoadTimings, PublisherChain, RemoteLoad, Transports, WakeProxy,
+    CatalogApp, Fetched, FetchedBody, FetchedCatalog, KeySource, LoadPayload, LoadResult, LoadTimings, PublisherChain,
+    RemoteLoad, Transports, WakeProxy,
 };
 use crate::pages::{HostPage, PinFailureAction, find_pin_failure_action, pick_key_colors};
 use crate::pins::tests::{KEY_A, PINNED_SECS, build_memory_pins, open_store, record};
@@ -35,30 +33,28 @@ use crate::pins::{PINS_FILE_NAME, PinStoreError};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::MAX_KEPT_BYTES;
 use crate::sandbox::test_support::{
-    DATA_PICTURE, RODATA_PICTURE, TEST_KEY, build_blinking_picture_frame_image,
-    build_ext_frame_image, build_false_viewport_frame_image, build_holding_frame_image,
-    build_overlapping_frame_image, build_panic_image, build_picture_frame_image,
-    build_ranged_frame_image, build_request, build_requesting_frame_image,
-    build_rescaling_frame_image, build_rotated_key, build_static_frame_image,
-    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
-    counted_output_loop_image, resign, resign_with, rotate_image, set_heap_size,
+    DATA_PICTURE, RODATA_PICTURE, TEST_KEY, build_blinking_picture_frame_image, build_ext_frame_image,
+    build_false_viewport_frame_image, build_holding_frame_image, build_overlapping_frame_image, build_panic_image,
+    build_picture_frame_image, build_ranged_frame_image, build_request, build_requesting_frame_image,
+    build_rescaling_frame_image, build_rotated_key, build_static_frame_image, build_timed_redraw_image,
+    build_waking_frame_image, counted_loop_image, counted_output_loop_image, resign, resign_with, rotate_image,
+    set_heap_size,
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use crate::scroll::{ScrollOffset, Scrollbar, TOP_FRAGMENT_ID, VERTICAL, calculate_glide_start};
 use bytemuck::Pod;
 use nak_abi::element::{
-    CONTAINER_COL, CONTAINER_ROW, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
-    LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, ROLE_LINK, UiElement,
+    CONTAINER_COL, CONTAINER_ROW, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM,
+    LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, ROLE_LINK, UiElement,
 };
 use nak_abi::encode_pubkey_hex;
 use nak_abi::frame::{
-    FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_ACTIVE_BITS,
-    FRAME_OUTPUT_HOLD,
+    FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_ACTIVE_BITS, FRAME_OUTPUT_HOLD,
 };
 use nak_abi::nak_file::{ARENA_CODE_OFFSET, SectionLayout};
 use nak_abi::queue::{
-    CQE_MORE, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, Cqe,
-    MAX_WAITING_CQES, OP_ACTION, OP_CANCEL, OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ,
+    CQE_MORE, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, Cqe, MAX_WAITING_CQES, OP_ACTION,
+    OP_CANCEL, OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ,
 };
 use nak_abi::wire::{TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN};
 use nak_pack::PublisherKeyFile;
@@ -102,11 +98,11 @@ const SMALL_PAGE_BYTES: u32 = 4096;
 const NO_POINTER: [i32; 2] = [-1, -1];
 const REDRAW_AT_US: u64 = 2_500;
 const HOT_FRAME_INSTRUCTIONS: u32 = calculate_hot_frame_instructions(MAX_FRAME_INSTRUCTIONS);
-// The counted loop runs two instructions per iteration, so these two counts land each frame halfway between the hot threshold and the limit
+// The counted loop runs two instructions per iteration, so these two counts land each frame halfway between the hot
+// threshold and the limit
 const LOOP_ITERATIONS: u32 = (HOT_FRAME_INSTRUCTIONS + MAX_FRAME_INSTRUCTIONS) / 4;
-const INIT_LOOP_ITERATIONS: u32 = (calculate_hot_frame_instructions(MAX_FIRST_FRAME_INSTRUCTIONS)
-    + MAX_FIRST_FRAME_INSTRUCTIONS)
-    / 4;
+const INIT_LOOP_ITERATIONS: u32 =
+    (calculate_hot_frame_instructions(MAX_FIRST_FRAME_INSTRUCTIONS) + MAX_FIRST_FRAME_INSTRUCTIONS) / 4;
 const RUNAWAY_INIT_LOOP_ITERATIONS: u32 = MAX_FIRST_FRAME_INSTRUCTIONS / 2;
 const LICENSES_VIEW_H: i32 = 200;
 const THUMB_SHIFT_PX: i32 = 10;
@@ -174,11 +170,7 @@ pub(crate) fn build_rotated_app(key: &PublisherKeyFile) -> Fetched {
     Fetched::App(build_fetched_image(image, key.identity, "app"))
 }
 
-pub(crate) fn build_fetched_image(
-    body: Vec<u8>,
-    publisher: PublisherIdentity,
-    slug: &str,
-) -> FetchedBody {
+pub(crate) fn build_fetched_image(body: Vec<u8>, publisher: PublisherIdentity, slug: &str) -> FetchedBody {
     FetchedBody {
         body,
         publisher,
@@ -231,19 +223,13 @@ pub(crate) fn open_catalog_view(address: &str, apps: Vec<CatalogApp>, pins: &mut
         publisher: PublisherChain::from_chain(publisher, None),
     };
     assert!(view.finish_load(Ok(Fetched::Catalog(catalog)), pins, false));
-    view.build_page(
-        &SettingsState::default(),
-        &mut DeterministicAtlas::default(),
-    );
+    view.build_page(&SettingsState::default(), &mut DeterministicAtlas::default());
     view
 }
 
 pub(crate) fn count_catalog_links(view: &View) -> usize {
     let elements = view.get_solver().elements();
-    elements
-        .iter()
-        .filter(|element| element.role == ROLE_LINK)
-        .count()
+    elements.iter().filter(|element| element.role == ROLE_LINK).count()
 }
 
 /// An idle client whose results the row reads, so an empty channel proves that a command did not leave.
@@ -259,8 +245,7 @@ pub(crate) fn find_pin_failure_button(view: &View, action: PinFailureAction) -> 
 }
 
 pub(crate) fn has_page_text(view: &View, text: &str) -> bool {
-    (0..view.solver.elements().len())
-        .any(|index| view.solver.get_element_text(index).contains(text))
+    (0..view.solver.elements().len()).any(|index| view.solver.get_element_text(index).contains(text))
 }
 
 pub(crate) fn build_image_table() -> ImageTable {
@@ -283,10 +268,7 @@ impl View {
     pub(crate) fn scroll_root_to_element(&mut self, id: u64) {
         let elements = self.solver.elements();
         let index = elements.iter().position(|element| element.id == id);
-        let y = self
-            .solver
-            .get_node_rect(index.expect("the frame shows the element"))
-            .y;
+        let y = self.solver.get_node_rect(index.expect("the frame shows the element")).y;
         self.scroll_root_to(y);
     }
 
@@ -403,8 +385,7 @@ impl View {
     pub(crate) fn read_guest_splice(&self) -> Option<SentSplice> {
         let arena = self.get_guest_instance().view();
         let context = arena.read_frame_context();
-        let splice_flags =
-            nak_abi::frame::FRAME_INPUT_TEXT_EDITED | nak_abi::frame::FRAME_INPUT_TEXT_SUBMITTED;
+        let splice_flags = nak_abi::frame::FRAME_INPUT_TEXT_EDITED | nak_abi::frame::FRAME_INPUT_TEXT_SUBMITTED;
         if context.input_flags & splice_flags == 0 {
             return None;
         }
@@ -484,8 +465,7 @@ impl View {
         let solver = &self.solver;
         (solver.elements().iter().enumerate())
             .find(|&(index, element)| {
-                item_index(element.id, SHOWCASE_SECTION_ID_NAME).is_some()
-                    && solver.get_element_text(index) == label
+                item_index(element.id, SHOWCASE_SECTION_ID_NAME).is_some() && solver.get_element_text(index) == label
             })
             .map(|(_, element)| element.id)
             .unwrap_or_else(|| panic!("the showcase has the section {label}"))
@@ -496,10 +476,7 @@ impl View {
             return Vec::new();
         };
         (guest.net.as_ref()).map_or_else(Vec::new, |net| {
-            net.completions()
-                .iter()
-                .map(|completion| completion.cqe)
-                .collect()
+            net.completions().iter().map(|completion| completion.cqe).collect()
         })
     }
 
@@ -533,7 +510,8 @@ impl RenderJob {
     }
 }
 
-// Catches a hot-frame counter that never resets on a cheap frame, a `>` where the limit is `>=`, a first call measured against the limit of a later call, and a fault that fails to stop a throttled view.
+// Catches a hot-frame counter that never resets on a cheap frame, a `>` where the limit is `>=`, a first call measured
+// against the limit of a later call, and a fault that fails to stop a throttled view.
 #[test]
 fn three_consecutive_hot_frames_throttle_the_view_and_a_fault_fails_it_from_any_state() {
     let fuel = |instructions, instruction_limit| {
@@ -554,14 +532,10 @@ fn three_consecutive_hot_frames_throttle_the_view_and_a_fault_fails_it_from_any_
     }
     assert_eq!(throttled_at, [5]);
     let fresh = ViewState::Running { hot_frames: 0 };
-    let first_call = |instructions| {
-        update_after_render(&fresh, fuel(instructions, MAX_FIRST_FRAME_INSTRUCTIONS))
-    };
+    let first_call = |instructions| update_after_render(&fresh, fuel(instructions, MAX_FIRST_FRAME_INSTRUCTIONS));
     assert_eq!(first_call(HOT_FRAME_INSTRUCTIONS), fresh);
     assert_eq!(
-        first_call(calculate_hot_frame_instructions(
-            MAX_FIRST_FRAME_INSTRUCTIONS
-        )),
+        first_call(calculate_hot_frame_instructions(MAX_FIRST_FRAME_INSTRUCTIONS)),
         ViewState::Running { hot_frames: 1 }
     );
 
@@ -583,7 +557,8 @@ fn three_consecutive_hot_frames_throttle_the_view_and_a_fault_fails_it_from_any_
     }
 }
 
-// Catches a throttle policy that counts instructions from the wrong source or lets a real guest keep burning its budget past the third click.
+// Catches a throttle policy that counts instructions from the wrong source or lets a real guest keep burning its
+// budget past the third click.
 #[test]
 fn a_guest_that_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_click() {
     let mut view = open_image(counted_loop_image(LOOP_ITERATIONS));
@@ -600,8 +575,7 @@ fn a_guest_that_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_cli
     ] {
         view.render(click, &mut timings);
         assert!(
-            (HOT_FRAME_INSTRUCTIONS..MAX_FRAME_INSTRUCTIONS)
-                .contains(&timings.guest_fuel.instructions),
+            (HOT_FRAME_INSTRUCTIONS..MAX_FRAME_INSTRUCTIONS).contains(&timings.guest_fuel.instructions),
             "the loop ran {} instructions",
             timings.guest_fuel.instructions
         );
@@ -611,12 +585,8 @@ fn a_guest_that_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_cli
 
 // Catches a redraw request that keeps a guest running past the throttle and a throttled view that still asks for frames.
 #[test]
-fn a_guest_that_requests_redraw_and_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_frame()
- {
-    let mut view = open_image(counted_output_loop_image(
-        LOOP_ITERATIONS,
-        FRAME_OUTPUT_REQUEST_REDRAW,
-    ));
+fn a_guest_that_requests_redraw_and_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_frame() {
+    let mut view = open_image(counted_output_loop_image(LOOP_ITERATIONS, FRAME_OUTPUT_REQUEST_REDRAW));
     let mut timings = FrameTimings::default();
     view.render(FrameContext::default(), &mut timings);
     for expected in [
@@ -631,7 +601,11 @@ fn a_guest_that_requests_redraw_and_burns_ninety_percent_of_its_budget_is_thrott
     }
 }
 
-// Catches an animating View, by the flag or by a redraw time, whose slow state ends at its first fast job, so a guest whose slow jobs come between cheap ones flips between the wait and the pipeline, a View with no redraw that stays slow past one job under three quarters of the deadline, a job between three quarters and the deadline that moves the count, a View under the deadline that the lower limit marks slow, and an opening job or a frame with no deadline that keeps the count.
+// Catches an animating View, by the flag or by a redraw time, whose slow state ends at its first fast job, so a guest
+// whose slow jobs come between cheap ones flips between the wait and the pipeline, a View with no redraw that stays
+// slow past one job under three quarters of the deadline, a job between three quarters and the deadline that moves the
+// count, a View under the deadline that the lower limit marks slow, and an opening job or a frame with no deadline
+// that keeps the count.
 #[test]
 fn an_animating_view_stays_slow_for_its_count_of_fast_jobs_and_any_other_view_for_one() {
     let images = [
@@ -681,20 +655,18 @@ fn an_animating_view_stays_slow_for_its_count_of_fast_jobs_and_any_other_view_fo
     }
 }
 
-// Catches an animating View held to the rest of the two refreshes a waiting frame needs, which keeps its job in front of a solve that fills most of a refresh and draws the View at half the rate of the screen, and a View with no redraw that leaves the wait for a job shorter than the rest of its frame.
+// Catches an animating View held to the rest of the two refreshes a waiting frame needs, which keeps its job in front
+// of a solve that fills most of a refresh and draws the View at half the rate of the screen, and a View with no redraw
+// that leaves the wait for a job shorter than the rest of its frame.
 #[test]
-fn an_animating_view_is_slow_past_the_rest_of_the_next_refresh_and_any_other_view_past_the_rest_of_its_frame()
- {
+fn an_animating_view_is_slow_past_the_rest_of_the_next_refresh_and_any_other_view_past_the_rest_of_its_frame() {
     let deadlines = Some(RenderDeadlines {
         frame: Duration::from_micros(7_888),
         refresh: Duration::from_micros(944),
     });
     let images = [
         (counted_loop_image(1), false),
-        (
-            counted_output_loop_image(1, FRAME_OUTPUT_REQUEST_REDRAW),
-            true,
-        ),
+        (counted_output_loop_image(1, FRAME_OUTPUT_REQUEST_REDRAW), true),
     ];
     for (image, is_animating) in images {
         let mut view = open_image(image);
@@ -717,10 +689,10 @@ fn an_animating_view_is_slow_past_the_rest_of_the_next_refresh_and_any_other_vie
     }
 }
 
-// Catches a first-call limit that holds on every call or on none, a Reload that keeps the spent first call, a banner or timings that show the limit of another call, and a panic that shows a limit.
+// Catches a first-call limit that holds on every call or on none, a Reload that keeps the spent first call, a banner
+// or timings that show the limit of another call, and a panic that shows a limit.
 #[test]
-fn the_first_render_of_an_instance_runs_under_the_first_frame_limit_and_every_later_one_under_the_frame_limit()
- {
+fn the_first_render_of_an_instance_runs_under_the_first_frame_limit_and_every_later_one_under_the_frame_limit() {
     let path = env::temp_dir().join(format!("nak-first-frame-{}.nak", process::id()));
     fs::write(&path, counted_loop_image(INIT_LOOP_ITERATIONS)).unwrap();
     let mut view = View::open_file(&path, ROOT_ROUTE).unwrap();
@@ -728,20 +700,14 @@ fn the_first_render_of_an_instance_runs_under_the_first_frame_limit_and_every_la
     let mut timings = FrameTimings::default();
     view.render(FrameContext::default(), &mut timings);
     assert_eq!(view.state, ViewState::Running { hot_frames: 1 });
-    assert_eq!(
-        timings.guest_fuel.instruction_limit,
-        MAX_FIRST_FRAME_INSTRUCTIONS
-    );
+    assert_eq!(timings.guest_fuel.instruction_limit, MAX_FIRST_FRAME_INSTRUCTIONS);
     view.render(FrameContext::default(), &mut timings);
     assert_out_of_fuel(&view, &timings, MAX_FRAME_INSTRUCTIONS);
     assert!(view.reload(&net, &mut build_memory_pins()));
     view.render(FrameContext::default(), &mut timings);
     fs::remove_file(&path).unwrap();
     assert!(view.is_running());
-    assert_eq!(
-        timings.guest_fuel.instruction_limit,
-        MAX_FIRST_FRAME_INSTRUCTIONS
-    );
+    assert_eq!(timings.guest_fuel.instruction_limit, MAX_FIRST_FRAME_INSTRUCTIONS);
 
     let mut runaway = open_image(counted_loop_image(RUNAWAY_INIT_LOOP_ITERATIONS));
     runaway.render(FrameContext::default(), &mut timings);
@@ -764,10 +730,7 @@ fn the_first_render_of_an_instance_runs_under_the_first_frame_limit_and_every_la
 fn a_failed_pass0_empties_the_pane_and_a_guest_fault_keeps_the_last_frame_on_either_thread() {
     build_guests();
     let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
-    let failures = [
-        (build_overlapping_frame_image(), false),
-        (build_panic_image(), true),
-    ];
+    let failures = [(build_overlapping_frame_image(), false), (build_panic_image(), true)];
     for runs_inline in [true, false] {
         for (image, keeps_frame) in &failures {
             let mut view = open_image(packed.image.clone());
@@ -795,11 +758,7 @@ fn a_failed_pass0_empties_the_pane_and_a_guest_fault_keeps_the_last_frame_on_eit
             let ViewState::Failed(error) = &view.state else {
                 panic!("the guest fails, the view is {:?}", view.state);
             };
-            assert_eq!(
-                matches!(error, ViewError::Guest(_)),
-                *keeps_frame,
-                "{error:?}"
-            );
+            assert_eq!(matches!(error, ViewError::Guest(_)), *keeps_frame, "{error:?}");
             let shown = if *keeps_frame { passed } else { Vec::new() };
             assert_eq!(view.solver.elements(), shown);
             assert!(view.input.field_edit.is_none());
@@ -878,10 +837,7 @@ fn a_guest_titles_its_view_over_its_manifest_and_an_empty_title_shows_the_name_o
     assert_eq!(render(&mut view, &titled), "E1M1: Hangar");
     assert_eq!(render(&mut view, &untitled), "Level");
     render(&mut view, &titled);
-    assert_eq!(
-        render(&mut view, &build_overlapping_frame_image()),
-        "E1M1: Hangar"
-    );
+    assert_eq!(render(&mut view, &build_overlapping_frame_image()), "E1M1: Hangar");
     assert_eq!(render(&mut open(None), &untitled), "level");
 }
 
@@ -921,10 +877,7 @@ fn the_scroll_thumb_spans_the_pane_keeps_its_minimum_and_moves_the_content_by_it
         view
     };
     let home = open_page(HostPage::Home, 728);
-    assert_eq!(
-        home.calculate_scroll_thumb(home.find_root_bar(VERTICAL).unwrap()),
-        None
-    );
+    assert_eq!(home.calculate_scroll_thumb(home.find_root_bar(VERTICAL).unwrap()), None);
 
     let mut licenses = open_page(HostPage::Licenses, LICENSES_VIEW_H);
     let bar = licenses.find_root_bar(VERTICAL).unwrap();
@@ -990,11 +943,7 @@ fn a_nak_link_opens_only_under_the_key_it_names_and_a_reload_checks_the_key_agai
 fn a_remote_image_of_another_publisher_than_the_delegation_fails_its_view() {
     let remote = RemoteAddress::parse("nak://127.0.0.1:1/").unwrap();
     let mut view = View::open_remote(remote, &build_idle_client(), &mut build_memory_pins());
-    view.finish_load(
-        Ok(build_fetched_app(OTHER_KEY, "")),
-        &mut build_memory_pins(),
-        false,
-    );
+    view.finish_load(Ok(build_fetched_app(OTHER_KEY, "")), &mut build_memory_pins(), false);
     assert_eq!(
         view.state,
         ViewState::Failed(ViewError::Load(LoadError::PublisherMismatch))
@@ -1007,11 +956,7 @@ fn a_remote_guest_without_a_manifest_title_takes_its_slug_and_the_root_app_its_h
     for (slug, title) in [("docs", "docs"), ("", "127.0.0.1")] {
         let remote = RemoteAddress::parse("nak://127.0.0.1:1/docs/page").unwrap();
         let mut view = View::open_remote(remote, &build_idle_client(), &mut build_memory_pins());
-        view.finish_load(
-            Ok(build_fetched_app(publisher, slug)),
-            &mut build_memory_pins(),
-            false,
-        );
+        view.finish_load(Ok(build_fetched_app(publisher, slug)), &mut build_memory_pins(), false);
         assert!(view.get_guest().is_some(), "{slug:?} {:?}", view.state);
         assert_eq!(view.get_title(), title, "{slug:?}");
     }
@@ -1026,10 +971,7 @@ fn a_response_whose_slug_does_not_head_the_path_fails_before_its_pin() {
     let mut view = View::open_remote(remote.clone(), &build_idle_client(), &mut pins);
     view.finish_load(Ok(build_fetched_app(publisher, "chat")), &mut pins, false);
     assert!(
-        matches!(
-            view.state,
-            ViewState::Failed(ViewError::Load(LoadError::Protocol(_)))
-        ),
+        matches!(view.state, ViewState::Failed(ViewError::Load(LoadError::Protocol(_)))),
         "{:?}",
         view.state
     );
@@ -1231,10 +1173,7 @@ fn each_end_of_an_instance_sends_one_drop_instance() {
     });
     let ends: [(&str, Vec<u8>); 3] = [
         ("a fault of the guest", build_panic_image()),
-        (
-            "a failed Pass 0",
-            build_static_frame_image(&[root, orphan], ""),
-        ),
+        ("a failed Pass 0", build_static_frame_image(&[root, orphan], "")),
         ("a stopped request", duplicate),
     ];
     for (name, image) in ends {
@@ -1394,10 +1333,7 @@ fn a_cancel_turns_one_waiting_completion_and_an_open_user_data_sent_again_stops_
         build_request(OP_QUERY, 6),
         read,
     ];
-    assert_eq!(
-        view.apply_sqes(&mut build_sqe_list(&requests), false, false),
-        None
-    );
+    assert_eq!(view.apply_sqes(&mut build_sqe_list(&requests), false, false), None);
     let waiting = view.collect_waiting_cqes();
     assert!(waiting.iter().all(|cqe| cqe.body_len_hint == u32::MAX));
     let outcomes: Vec<_> = (waiting.iter())
@@ -1408,19 +1344,11 @@ fn a_cancel_turns_one_waiting_completion_and_an_open_user_data_sent_again_stops_
         [
             (5, CQE_OUTCOME_CANCELLED, 0),
             (5, CQE_OUTCOME_CANCELLED, 0),
-            (
-                6,
-                CQE_OUTCOME_TRANSPORT_ERROR,
-                TRANSPORT_ERR_NO_NETWORK_ORIGIN
-            ),
+            (6, CQE_OUTCOME_TRANSPORT_ERROR, TRANSPORT_ERR_NO_NETWORK_ORIGIN),
             (7, CQE_OUTCOME_TRANSPORT_ERROR, TRANSPORT_ERR_INVALID_ARG),
         ]
     );
-    view.apply_sqes(
-        &mut build_sqe_list(&[build_request(OP_QUERY, 6)]),
-        false,
-        false,
-    );
+    view.apply_sqes(&mut build_sqe_list(&[build_request(OP_QUERY, 6)]), false, false);
     let duplicate = ViewError::Request(RequestError::DuplicateUserData(6));
     assert_eq!(view.state, ViewState::Failed(duplicate));
     assert!(!view.has_unsent_completions());
@@ -1438,11 +1366,7 @@ fn a_waiting_completion_wakes_a_shown_view_and_a_hidden_view_at_the_next_whole_s
     let mut view = open_image(build_waking_frame_image(&[root], "", far_wake_us));
     view.render(FrameContext::default(), &mut FrameTimings::default());
     assert!(!view.has_unsent_completions());
-    view.apply_sqes(
-        &mut build_sqe_list(&[build_request(OP_QUERY, 1)]),
-        false,
-        false,
-    );
+    view.apply_sqes(&mut build_sqe_list(&[build_request(OP_QUERY, 1)]), false, false);
     assert!(view.has_unsent_completions());
 
     view.set_hidden(true);
@@ -1451,11 +1375,7 @@ fn a_waiting_completion_wakes_a_shown_view_and_a_hidden_view_at_the_next_whole_s
     view.adopt_hidden_render(job, HIDDEN_RUN_US);
     assert!(!view.has_unsent_completions());
     assert_eq!(view.calculate_hidden_wake_us(), Some(far_wake_us));
-    view.apply_sqes(
-        &mut build_sqe_list(&[build_request(OP_QUERY, 2)]),
-        false,
-        false,
-    );
+    view.apply_sqes(&mut build_sqe_list(&[build_request(OP_QUERY, 2)]), false, false);
     let next_second_us = HIDDEN_RUN_US.next_multiple_of(US_PER_SECOND);
     assert_eq!(view.calculate_hidden_wake_us(), Some(next_second_us));
 }
@@ -1463,8 +1383,7 @@ fn a_waiting_completion_wakes_a_shown_view_and_a_hidden_view_at_the_next_whole_s
 // Catches a chunk of a stream that leaves a hidden View asleep while a read of its guest waits for it, and a chunk with no
 // read out that wakes the View before its guest asks for one
 #[test]
-fn a_chunk_with_a_read_out_wakes_a_hidden_view_at_the_next_whole_second_and_one_without_leaves_it_asleep()
- {
+fn a_chunk_with_a_read_out_wakes_a_hidden_view_at_the_next_whole_second_and_one_without_leaves_it_asleep() {
     let root = UiElement {
         parent_idx: u32::MAX,
         ..UiElement::default()
@@ -1498,22 +1417,10 @@ fn a_chunk_with_a_read_out_wakes_a_hidden_view_at_the_next_whole_second_and_one_
             };
             view.apply_test_requests(&[read]);
         }
-        assert_eq!(
-            view.calculate_hidden_wake_us(),
-            Some(far_wake_us),
-            "{has_read}"
-        );
+        assert_eq!(view.calculate_hidden_wake_us(), Some(far_wake_us), "{has_read}");
         assert!(view.finish_call(ticket, build_chunk(8)), "{has_read}");
-        let expected = if has_read {
-            next_second_us
-        } else {
-            far_wake_us
-        };
-        assert_eq!(
-            view.calculate_hidden_wake_us(),
-            Some(expected),
-            "{has_read}"
-        );
+        let expected = if has_read { next_second_us } else { far_wake_us };
+        assert_eq!(view.calculate_hidden_wake_us(), Some(expected), "{has_read}");
     }
 }
 
@@ -1543,11 +1450,7 @@ fn a_route_request_pushes_once_for_each_activation_and_writes_a_refused_route_in
 
     view.input.has_push_activation = true;
     let changes = view.route_changes;
-    view.apply_sqes(
-        &mut build_route_list(b"?page=2", SQE_REPLACE_ROUTE),
-        false,
-        false,
-    );
+    view.apply_sqes(&mut build_route_list(b"?page=2", SQE_REPLACE_ROUTE), false, false);
     assert_eq!(view.route_changes, changes);
     assert!(view.input.has_push_activation);
 
@@ -1716,10 +1619,7 @@ fn a_frame_drawn_before_a_route_change_of_the_host_keeps_its_requests_and_drops_
     assert_eq!(view.get_guest().unwrap().route, "/host");
     let previous = view.history().peek(-1).map(|entry| entry.address.clone());
     assert_eq!(previous, entry_before);
-    assert_eq!(
-        view.history().peek(0).map(|entry| &entry.address),
-        Some(&host_address)
-    );
+    assert_eq!(view.history().peek(0).map(|entry| &entry.address), Some(&host_address));
     assert!(view.input.has_push_activation);
     assert_eq!(view.input.scrolls.target(), None);
     assert_eq!(view.get_guest().unwrap().requests().rows().len(), 1);
@@ -1774,8 +1674,7 @@ fn the_first_frame_of_an_instance_tells_a_route_change_made_before_it() {
 // Catches a navigation of a click frame whose reset waits for a later frame, a scroll request of the same frame that waits
 // behind it, and an element that a second solve brings into view
 #[test]
-fn a_click_frame_that_navigates_to_a_new_path_resets_and_lands_at_the_element_it_asks_for_in_one_solve()
- {
+fn a_click_frame_that_navigates_to_a_new_path_resets_and_lands_at_the_element_it_asks_for_in_one_solve() {
     let view_rect = ClipRect::from_viewport(0, 0, 800, 600);
     let mut view = open_routed_guest();
     view.render(FrameContext::default(), &mut FrameTimings::default());
@@ -1880,10 +1779,7 @@ fn a_hidden_replace_of_the_same_path_keeps_the_offsets_a_back_left_waiting() {
     hidden.sqes = build_route_list(b"?x=2", 0);
     view.adopt_hidden_render(hidden, HIDDEN_RUN_US);
     assert_eq!(view.get_guest().unwrap().route, "/level?x=2");
-    let waiting = view
-        .pending_scroll
-        .as_ref()
-        .and_then(|pending| pending.target.as_ref());
+    let waiting = view.pending_scroll.as_ref().and_then(|pending| pending.target.as_ref());
     let keeps_offset = matches!(
         waiting,
         Some(ScrollTarget::Offsets(saved)) if saved.offsets.iter().any(|pair| pair.offset == [0, 300])
@@ -1907,10 +1803,7 @@ fn the_navigation_of_a_hidden_frame_arms_its_scroll_with_the_first_frame_on_scre
     view.set_hidden(false);
     let shown = dispatch_routed_job(&mut view);
     adopt_routed_job(&mut view, shown);
-    assert_eq!(
-        view.input.scrolls.target(),
-        Some(&ScrollTarget::from_fragment("w"))
-    );
+    assert_eq!(view.input.scrolls.target(), Some(&ScrollTarget::from_fragment("w")));
 }
 
 // Catches a route that names the route the guest sees in another form of its address and counts as a change
@@ -1946,16 +1839,11 @@ fn a_request_for_an_element_in_sight_keeps_a_glide_and_the_stick_to_the_bottom()
     assert!(view.scroll_target_by_wheel(PAGE_SCROLL_BAR, -200, true));
     view.step_glides(Duration::from_millis(8));
     solve_list_view(&mut view, rect);
-    let destination = view
-        .input
-        .scrolls
-        .calculate_glide_destination(PAGE_SCROLL_BAR);
+    let destination = view.input.scrolls.calculate_glide_destination(PAGE_SCROLL_BAR);
     request(&mut view, 15);
     assert!(view.input.scrolls.is_gliding(PAGE_SCROLL_BAR));
     assert_eq!(
-        view.input
-            .scrolls
-            .calculate_glide_destination(PAGE_SCROLL_BAR),
+        view.input.scrolls.calculate_glide_destination(PAGE_SCROLL_BAR),
         destination
     );
 
@@ -1983,9 +1871,7 @@ fn a_request_for_an_element_is_judged_where_the_glide_lands() {
     };
     let request = |view: &mut View, number, align| {
         let id = item_id(GLIDE_BOX_ID_NAME, number);
-        view.input
-            .scrolls
-            .arm_target(ScrollTarget::Element { id, align }, true);
+        view.input.scrolls.arm_target(ScrollTarget::Element { id, align }, true);
         solve_list_view(view, rect);
     };
     let step = |view: &mut View| {
@@ -2002,11 +1888,7 @@ fn a_request_for_an_element_is_judged_where_the_glide_lands() {
     step(&mut once);
     let read_offset = |view: &View| view.input.scrolls.find_offset(ANCHORED_PAGE)[VERTICAL];
     assert_eq!(read_offset(&repeated), read_offset(&once));
-    let destination = |view: &View| {
-        view.input
-            .scrolls
-            .calculate_glide_destination(PAGE_SCROLL_BAR)
-    };
+    let destination = |view: &View| view.input.scrolls.calculate_glide_destination(PAGE_SCROLL_BAR);
     assert_eq!(destination(&repeated), 50 * GLIDE_BOX_H);
 
     let mut view = open();
@@ -2023,13 +1905,7 @@ fn a_request_that_moves_only_x_keeps_a_list_that_fits_stuck_to_its_bottom() {
     let far_cell = nak_ui::id("far_cell");
     let write_list = |view: &mut View, rows: usize| {
         capture_host_frame(&mut view.solver, |ui| {
-            let list = Style::new()
-                .col()
-                .w(400)
-                .h(300)
-                .scroll_x()
-                .scroll_y()
-                .stick_to_bottom();
+            let list = Style::new().col().w(400).h(300).scroll_x().scroll_y().stick_to_bottom();
             ui.container(list.id(SCROLLED_LIST), |ui| {
                 ui.container(Style::new().row().w(1200).h(40), |ui| {
                     ui.element(Style::new().w(1000).h(40));
@@ -2168,12 +2044,7 @@ fn the_showcase_pushes_the_route_of_a_section_and_jumps_to_a_far_row_of_its_long
     solve_list_view(&mut view, view_rect);
     press_showcase(&mut view, nak_ui::id("jump_to_row"));
     let row = item_id("row", 49_999);
-    assert!(
-        view.solver
-            .elements()
-            .iter()
-            .any(|element| element.id == row)
-    );
+    assert!(view.solver.elements().iter().any(|element| element.id == row));
     assert_eq!(
         view.input.scrolls.target(),
         Some(&ScrollTarget::Element {
@@ -2226,10 +2097,7 @@ fn a_fragment_names_its_plain_id_and_its_item_id() {
 fn the_scroll_of_a_navigation_arms_with_the_first_job_on_screen_after_its_route_change() {
     let mut view = open_routed_guest();
     view.render(FrameContext::default(), &mut FrameTimings::default());
-    assert_eq!(
-        view.input.scrolls.target(),
-        Some(&ScrollTarget::from_fragment("y"))
-    );
+    assert_eq!(view.input.scrolls.target(), Some(&ScrollTarget::from_fragment("y")));
     assert!(!view.input.scrolls.allows_target_glide());
 
     let early = dispatch_routed_job(&mut view);
@@ -2245,10 +2113,7 @@ fn the_scroll_of_a_navigation_arms_with_the_first_job_on_screen_after_its_route_
     view.state = ViewState::Running { hot_frames: 0 };
     let told = dispatch_routed_job(&mut view);
     adopt_routed_job(&mut view, told);
-    assert_eq!(
-        view.input.scrolls.target(),
-        Some(&ScrollTarget::from_fragment("z"))
-    );
+    assert_eq!(view.input.scrolls.target(), Some(&ScrollTarget::from_fragment("z")));
     assert!(view.input.scrolls.allows_target_glide());
 
     move_routed_guest(&mut view, "/level?x=1#w", HistoryWrite::Push);
@@ -2260,10 +2125,7 @@ fn the_scroll_of_a_navigation_arms_with_the_first_job_on_screen_after_its_route_
     view.set_hidden(false);
     let shown = dispatch_routed_job(&mut view);
     adopt_routed_job(&mut view, shown);
-    assert_eq!(
-        view.input.scrolls.target(),
-        Some(&ScrollTarget::from_fragment("w"))
-    );
+    assert_eq!(view.input.scrolls.target(), Some(&ScrollTarget::from_fragment("w")));
 }
 
 // Catches a page on screen that jumps under `smooth_scroll`, a glide that starts past two heights, a first frame that
@@ -2278,12 +2140,7 @@ fn a_fragment_on_the_page_on_screen_glides_and_a_returned_page_jumps() {
         move_routed_guest(&mut view, "/level?x=1#anchored_row-0", HistoryWrite::Push);
         let told = dispatch_routed_job(&mut view);
         adopt_routed_job(&mut view, told);
-        write_anchored_page(
-            &mut view,
-            FAR_PAGE_BOXES,
-            &[40; 20],
-            Style::new().scroll_y(),
-        );
+        write_anchored_page(&mut view, FAR_PAGE_BOXES, &[40; 20], Style::new().scroll_y());
         let fonts = &mut HostFonts::with_empty_system();
         view.solve_unseen(view_rect, fonts, &mut []);
         assert!(view.input.scrolls.target().is_some());
@@ -2297,17 +2154,10 @@ fn a_fragment_on_the_page_on_screen_glides_and_a_returned_page_jumps() {
         view.finish_glides();
 
         move_routed_guest(&mut view, "/level?x=1", HistoryWrite::Push);
-        move_routed_guest(
-            &mut view,
-            "/level?x=1#anchored_row-0",
-            HistoryWrite::Step(-1),
-        );
+        move_routed_guest(&mut view, "/level?x=1#anchored_row-0", HistoryWrite::Step(-1));
         let told = dispatch_routed_job(&mut view);
         adopt_routed_job(&mut view, told);
-        assert!(matches!(
-            view.input.scrolls.target(),
-            Some(ScrollTarget::Offsets(_))
-        ));
+        assert!(matches!(view.input.scrolls.target(), Some(ScrollTarget::Offsets(_))));
         assert!(!view.input.scrolls.allows_target_glide());
     }
 }
@@ -2374,10 +2224,7 @@ fn a_fragment_on_a_path_not_drawn_yet_jumps() {
     }
     let told = dispatch_routed_job(&mut view);
     adopt_routed_job(&mut view, told);
-    assert_eq!(
-        view.input.scrolls.target(),
-        Some(&ScrollTarget::from_fragment("sec"))
-    );
+    assert_eq!(view.input.scrolls.target(), Some(&ScrollTarget::from_fragment("sec")));
     assert!(!view.input.scrolls.allows_target_glide());
 }
 
@@ -2474,10 +2321,7 @@ fn a_back_onto_an_entry_of_the_same_path_without_offsets_jumps() {
     move_routed_guest(&mut view, "/doc#sec", HistoryWrite::Step(-1));
     let told = dispatch_routed_job(&mut view);
     adopt_routed_job(&mut view, told);
-    assert_eq!(
-        view.input.scrolls.target(),
-        Some(&ScrollTarget::from_fragment("sec"))
-    );
+    assert_eq!(view.input.scrolls.target(), Some(&ScrollTarget::from_fragment("sec")));
     assert!(!view.input.scrolls.allows_target_glide());
 }
 
@@ -2558,10 +2402,7 @@ fn a_first_load_of_a_public_host_reads_its_key_and_the_next_load_reads_pinned() 
     let guest = first.get_guest().expect("the first load opens");
     assert_eq!(guest.key.status, KeyStatus::FirstVisit);
     assert!(guest.key.pick_tone() == Tone::Neutral);
-    let badge = format!(
-        "Key {:02x}{:02x}..{:02x}",
-        publisher[0], publisher[1], publisher[31]
-    );
+    let badge = format!("Key {:02x}{:02x}..{:02x}", publisher[0], publisher[1], publisher[31]);
     assert_eq!(guest.key.format_status().as_deref(), Some(badge.as_str()));
     let mut second = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
     second.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
@@ -2613,21 +2454,10 @@ fn a_link_key_other_than_the_pin_fails_before_its_command_leaves_and_does_not_of
     let link_key = nak_pack::derive_pubkey(&TEST_KEY);
     let mut view = View::open_remote(parse_public_remote_with_key(&link_key), &net, &mut pins);
     assert!(loads.try_recv().is_err());
-    let Some((
-        _,
-        LoadError::PinMismatch {
-            saved,
-            shown,
-            source,
-        },
-    )) = view.find_pin_failure()
-    else {
+    let Some((_, LoadError::PinMismatch { saved, shown, source })) = view.find_pin_failure() else {
         panic!("the link fails on the saved key: {:?}", view.state);
     };
-    assert_eq!(
-        (saved.genesis, *shown, *source),
-        (KEY_A, link_key, KeySource::Link)
-    );
+    assert_eq!((saved.genesis, *shown, *source), (KEY_A, link_key, KeySource::Link));
     render_page(&mut view, PINNED_SECS * 1000);
     assert!(find_pin_failure_button(&view, PinFailureAction::OpenWithoutLinkKey).is_some());
     assert!(find_pin_failure_button(&view, PinFailureAction::TrustNewKey).is_none());
@@ -2648,10 +2478,7 @@ fn a_load_proven_by_a_link_key_pins_its_host_and_the_next_load_without_it_reads_
     pins.wait_for_writes();
     let mut store = open_store(&dir);
     let saved = store.check_load(&parse_public_remote()).unwrap();
-    assert_eq!(
-        saved.and_then(|pin| pin.host).map(|pin| pin.genesis),
-        Some(publisher)
-    );
+    assert_eq!(saved.and_then(|pin| pin.host).map(|pin| pin.genesis), Some(publisher));
     let mut plain = View::open_remote(parse_public_remote(), &build_idle_client(), &mut store);
     plain.finish_load(Ok(build_fetched_app(publisher, "app")), &mut store, false);
     let guest = plain.get_guest().expect("the plain address loads");
@@ -2689,18 +2516,8 @@ fn a_mismatch_page_shows_the_dots_of_the_saved_key_and_then_of_the_key_shown() {
     for source in [KeySource::Server, KeySource::Link] {
         let mut view = open_mismatch_page(source);
         let view_rect = ClipRect::from_viewport(0, 0, 800, 600);
-        view.solve(
-            view_rect,
-            -1,
-            -1,
-            &mut HostFonts::with_empty_system(),
-            &mut [],
-        );
-        assert_eq!(
-            collect_dot_colors(view.get_solver(), 0),
-            expected,
-            "{source:?}"
-        );
+        view.solve(view_rect, -1, -1, &mut HostFonts::with_empty_system(), &mut []);
+        assert_eq!(collect_dot_colors(view.get_solver(), 0), expected, "{source:?}");
     }
 }
 
@@ -2739,18 +2556,10 @@ fn a_mismatch_page_in_a_narrow_pane_breaks_its_texts_and_its_key_into_lines() {
 fn a_version_under_the_floor_fails_with_a_page_of_both_numbers() {
     let mut pins = build_memory_pins();
     let mut newer = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
-    newer.finish_load(
-        Ok(Fetched::App(build_versioned_body(50_005))),
-        &mut pins,
-        false,
-    );
+    newer.finish_load(Ok(Fetched::App(build_versioned_body(50_005))), &mut pins, false);
     assert!(newer.get_guest().is_some());
     let mut older = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
-    older.finish_load(
-        Ok(Fetched::App(build_versioned_body(30_003))),
-        &mut pins,
-        false,
-    );
+    older.finish_load(Ok(Fetched::App(build_versioned_body(30_003))), &mut pins, false);
     let rollback = LoadError::Rollback {
         floor: 50_005,
         version: 30_003,
@@ -2793,12 +2602,7 @@ fn an_app_with_another_key_chain_than_its_connection_fails_with_publisher_mismat
     resign_with(&mut without_chain, &key.seed);
     let leaf_without_chain = PublisherIdentity::unrotated(key.identity.active);
     let rows = [
-        (
-            "a chain behind a leaf without one",
-            &rotated,
-            leaf_without_chain,
-            true,
-        ),
+        ("a chain behind a leaf without one", &rotated, leaf_without_chain, true),
         (
             "a leaf with a chain over an app without one",
             &without_chain,
@@ -2825,15 +2629,13 @@ fn a_link_whose_host_got_another_pin_during_its_load_fails_as_a_link() {
     record(&mut pins, &parse_public_remote(), KEY_A, 1);
     view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
     let Some((_, LoadError::PinMismatch { source, .. })) = view.find_pin_failure() else {
-        panic!(
-            "the link fails on the pin of the other window: {:?}",
-            view.state
-        );
+        panic!("the link fails on the pin of the other window: {:?}", view.state);
     };
     assert_eq!(*source, KeySource::Link);
 }
 
-// Catches a solve cache that hands back primitives, a result or a solver state that a full solve of the same state would not give, after an event that changes the content or an input of the solve.
+// Catches a solve cache that hands back primitives, a result or a solver state that a full solve of the same state
+// would not give, after an event that changes the content or an input of the solve.
 #[test]
 fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     build_guests();
@@ -2908,11 +2710,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     });
     failed.render(viewport, &mut timings);
     solve_idle_frames(&mut failed, &mut fonts, wide, NO_POINTER);
-    failed.finish_load(
-        Err(LoadError::Connect(String::new())),
-        &mut build_memory_pins(),
-        false,
-    );
+    failed.finish_load(Err(LoadError::Connect(String::new())), &mut build_memory_pins(), false);
     solve_idle_frames(&mut failed, &mut fonts, wide, NO_POINTER);
 }
 
@@ -2950,13 +2748,7 @@ fn a_picture_uploads_once_and_the_idle_frames_draw_it_from_its_image() {
     for frame in 1..=CACHE_IDLE_FRAMES as u64 {
         images.start_frame(frame);
         let mut primitives = vec![GpuPrimitive::default(); CACHE_PRIMITIVES];
-        let solved = view.solve(
-            wide,
-            NO_POINTER[0],
-            NO_POINTER[1],
-            &mut fonts,
-            &mut primitives,
-        );
+        let solved = view.solve(wide, NO_POINTER[0], NO_POINTER[1], &mut fonts, &mut primitives);
         view.place_images(&mut images, &mut staging, &mut primitives);
         let rect = view.solver.get_node_rect(picture);
         let emitted = &primitives[..solved.emitted_primitives];
@@ -2976,7 +2768,9 @@ fn a_picture_uploads_once_and_the_idle_frames_draw_it_from_its_image() {
     assert!(view.is_copying_kept_solve());
 }
 
-// Catches a solve key that holds the pointer, which solves the pane again for every move inside one element, a key without the hot index or the pressed bit, which copies the paint of the element the pointer left, and a kept key with the hot index from before a solve that placed again, which keeps a still pointer from copying after a scroll.
+// Catches a solve key that holds the pointer, which solves the pane again for every move inside one element, a key
+// without the hot index or the pressed bit, which copies the paint of the element the pointer left, and a kept key
+// with the hot index from before a solve that placed again, which keeps a still pointer from copying after a scroll.
 #[test]
 fn a_pointer_copies_inside_one_hot_element_and_emits_the_paint_of_the_next_one() {
     let mut view = open_showcase("nak-solve-pointer");
@@ -3035,10 +2829,7 @@ fn a_flip_of_the_glyph_pages_solves_the_view_again_from_the_live_page() {
     assert!(flipped.is_some());
     let solved = view.solve(view_rect, -1, -1, &mut fonts, &mut primitives);
     assert!(!view.is_copying_kept_solve());
-    let glyphs = filter_primitives(
-        &primitives[..solved.emitted_primitives],
-        PRIM_KIND_GLYPH_GRAY,
-    );
+    let glyphs = filter_primitives(&primitives[..solved.emitted_primitives], PRIM_KIND_GLYPH_GRAY);
     assert!(!glyphs.is_empty());
     for glyph in glyphs {
         let offset = glyph.kind_and_offset & 0x00FF_FFFF;
@@ -3062,10 +2853,7 @@ fn a_solve_with_glyphs_left_out_of_the_atlas_is_never_kept() {
             .filter(|&frame| {
                 fonts.glyphs.start_frame(frame, None);
                 let solved = view.solve(view_rect, -1, -1, &mut fonts, &mut primitives);
-                assert_eq!(
-                    solved.dropped_primitives > 0,
-                    fonts.glyphs.has_missing_glyphs()
-                );
+                assert_eq!(solved.dropped_primitives > 0, fonts.glyphs.has_missing_glyphs());
                 view.is_copying_kept_solve()
             })
             .count()
@@ -3116,9 +2904,7 @@ fn the_splice_of_an_edit_starts_and_ends_on_character_boundaries_and_goes_in_par
     };
     let mut build = |old: &str, new: &str, flags: u32, max_inserted: usize| {
         arena.write_text_input(buffer, old.len() as u32, old.as_bytes());
-        arena
-            .capture(&mut solver, &[root, field(flags)], 0)
-            .unwrap();
+        arena.capture(&mut solver, &[root, field(flags)], 0).unwrap();
         let mut edit = FieldEdit {
             id: SPLICE_FIELD,
             edit: TextEdit::new(new, SPLICE_CAPACITY, flags != 0, false),
@@ -3157,10 +2943,7 @@ fn a_page_built_again_keeps_the_ring_on_its_element() {
     view.show_keyboard_focus(first);
     view.focus_ring_index = Some(0);
     view.build_page(&settings, &mut DeterministicAtlas::default());
-    assert_eq!(
-        view.focus_ring_index,
-        view.get_solver().find_focusable_index(first)
-    );
+    assert_eq!(view.focus_ring_index, view.get_solver().find_focusable_index(first));
     assert!(view.focus_ring_index.is_some());
 }
 
@@ -3219,22 +3002,10 @@ fn a_field_that_a_resize_hides_loses_the_focus() {
     let mut view = open_image(image);
     view.render(FrameContext::default(), &mut FrameTimings::default());
     let mut fonts = HostFonts::new();
-    view.solve(
-        ClipRect::from_viewport(0, 0, 600, 200),
-        -1,
-        -1,
-        &mut fonts,
-        &mut [],
-    );
+    view.solve(ClipRect::from_viewport(0, 0, 600, 200), -1, -1, &mut fonts, &mut []);
     view.focus_field(SPLICE_FIELD);
     assert!(view.input.field_edit.is_some());
-    view.solve(
-        ClipRect::from_viewport(0, 0, 350, 200),
-        -1,
-        -1,
-        &mut fonts,
-        &mut [],
-    );
+    view.solve(ClipRect::from_viewport(0, 0, 350, 200), -1, -1, &mut fonts, &mut []);
     assert!(view.input.field_edit.is_none());
     assert_eq!(view.focused_id(), 0);
 }
@@ -3274,16 +3045,10 @@ fn a_hidden_frame_applies_only_the_title_and_the_timer_of_the_guest() {
     job.run();
     view.adopt_hidden_render(job, HIDDEN_RUN_US);
     assert_eq!(view.solver.elements(), elements);
-    assert_eq!(
-        [view.solver.get_title(), &view.get_title()],
-        ["Shown", "Hidden"]
-    );
+    assert_eq!([view.solver.get_title(), &view.get_title()], ["Shown", "Hidden"]);
     assert_eq!(view.get_wake_at_us(), HIDDEN_WAKE_US);
     let pending_flags = view.input.field_edit.as_ref().unwrap().pending_flags;
-    assert_eq!(
-        pending_flags,
-        FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED
-    );
+    assert_eq!(pending_flags, FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED);
     let context = view.read_guest_frame_context();
     assert_eq!(context.input_flags, FRAME_INPUT_HIDDEN);
     assert_eq!([context.mouse_x, context.mouse_y], [-1, -1]);
@@ -3444,10 +3209,7 @@ fn the_scale_of_every_frame_comes_from_the_host() {
 
     let mut view = open_image(build_static_frame_image(&[root, card], ""));
     view.render(FrameContext::default(), &mut timings);
-    assert_eq!(
-        view.read_guest_frame_context().scale_permille,
-        DEFAULT_SCALE_PERMILLE
-    );
+    assert_eq!(view.read_guest_frame_context().scale_permille, DEFAULT_SCALE_PERMILLE);
     view.set_scale(1250);
     view.render(scaled, &mut timings);
     view.set_hidden(true);
@@ -3473,13 +3235,7 @@ fn a_reloaded_view_keeps_its_scale() {
     };
     view.render(scaled, &mut FrameTimings::default());
     let view_rect = ClipRect::from_viewport(0, 0, 400, 300);
-    view.solve(
-        view_rect,
-        -1,
-        -1,
-        &mut HostFonts::with_empty_system(),
-        &mut [],
-    );
+    view.solve(view_rect, -1, -1, &mut HostFonts::with_empty_system(), &mut []);
     assert_eq!(view.solver.get_node_rect(1).w, 125);
 }
 
@@ -3496,15 +3252,9 @@ fn a_change_of_scale_keeps_every_offset_at_its_place() {
     view.input.scrolls.scroll_to(LIST_SCROLL_BAR, 60);
     view.scroll_root_to(120);
     view.set_scale(2000);
-    assert_eq!(
-        [view.read_root_scroll(), read_list_scroll(&view)],
-        [240, 120]
-    );
+    assert_eq!([view.read_root_scroll(), read_list_scroll(&view)], [240, 120]);
     solve_list_view(&mut view, rect);
-    assert_eq!(
-        [view.read_root_scroll(), read_list_scroll(&view)],
-        [240, 120]
-    );
+    assert_eq!([view.read_root_scroll(), read_list_scroll(&view)], [240, 120]);
 }
 
 // Catches a list whose content shrank that keeps its old offset past the new end, a write back that leaves the old offset
@@ -3820,9 +3570,7 @@ fn the_focus_lands_clear_of_the_sticky_elements_that_can_cover_it() {
         view.show_keyboard_focus(id);
         solve_list_view(view, rect);
         let solver = &view.solver;
-        solver
-            .get_node_rect(solver.find_focusable_index(id).unwrap())
-            .y
+        solver.get_node_rect(solver.find_focusable_index(id).unwrap()).y
     };
     let below_bar_and_header = 40 + 30;
     assert_eq!(
@@ -3843,9 +3591,7 @@ fn the_focus_lands_clear_of_the_sticky_elements_that_can_cover_it() {
     solve_list_view(&mut view, short);
     view.show_keyboard_focus(item_id(SECTION_BUTTON_ID_NAME, 10));
     solve_list_view(&mut view, short);
-    let index = view
-        .solver
-        .find_focusable_index(item_id(SECTION_BUTTON_ID_NAME, 10));
+    let index = view.solver.find_focusable_index(item_id(SECTION_BUTTON_ID_NAME, 10));
     assert_eq!(view.solver.get_node_rect(index.unwrap()).y, 60);
 }
 
@@ -3883,17 +3629,10 @@ fn end_and_a_thumb_dragged_to_the_end_land_on_the_last_row_of_a_virtual_list() {
     type MoveToEnd = fn(&mut View, Scrollbar) -> bool;
     let moves: [(&str, MoveToEnd); 3] = [
         ("End", |view, bar| view.scroll_page_to(bar, i32::MAX, false)),
-        ("a smooth End", |view, bar| {
-            view.scroll_page_to(bar, i32::MAX, true)
-        }),
-        ("the thumb", |view, bar| {
-            view.drag_scroll_thumb(bar, 0, i32::MAX / 4)
-        }),
+        ("a smooth End", |view, bar| view.scroll_page_to(bar, i32::MAX, true)),
+        ("the thumb", |view, bar| view.drag_scroll_thumb(bar, 0, i32::MAX / 4)),
     ];
-    for (layout, bar, is_in_page) in [
-        ("box", VIRTUAL_BAR, false),
-        ("page", VIRTUAL_PAGE_BAR, true),
-    ] {
+    for (layout, bar, is_in_page) in [("box", VIRTUAL_BAR, false), ("page", VIRTUAL_PAGE_BAR, true)] {
         for (name, move_to_end) in moves {
             let guest = VirtualGuest::new(1000, 60);
             let guest = if is_in_page { guest.in_page() } else { guest };
@@ -3928,10 +3667,7 @@ fn a_virtual_list_stops_seeking_its_end_once_it_lands_or_the_wheel_moves_it() {
     guest.write(&mut view.solver);
     view.has_unsolved_frame = true;
     solve_list_view(&mut view, rect);
-    assert_eq!(
-        view.input.scrolls.find_offset(VIRTUAL_BOX)[VERTICAL],
-        landed
-    );
+    assert_eq!(view.input.scrolls.find_offset(VIRTUAL_BOX)[VERTICAL], landed);
     let mut view = View::from_page(HostPage::Home);
     let plain = build_list_frame(SCROLLED_ROWS, true, 0, LAYOUT_SCROLL_Y);
     capture_list_frame(&mut view, &plain);
@@ -3971,11 +3707,7 @@ fn a_body_that_fails_lays_out_at_0_by_0_drops_the_solve_and_does_not_ask_for_a_s
     let png = encode_png([CUT_PICTURE_SIDE; 2], &pixels);
     let idat = png.windows(4).position(|kind| kind == b"IDAT").unwrap();
     let cut = &png[..idat + 4 + (png.len() - idat) / 2];
-    let mut view = open_image(build_picture_frame_image(
-        &build_picture_frame(cut),
-        cut,
-        &[],
-    ));
+    let mut view = open_image(build_picture_frame_image(&build_picture_frame(cut), cut, &[]));
     let mut fonts = HostFonts::with_empty_system();
     let mut images = build_image_table();
     let mut staging = vec![0; SOLVE_STAGING_BYTES];
@@ -3988,10 +3720,7 @@ fn a_body_that_fails_lays_out_at_0_by_0_drops_the_solve_and_does_not_ask_for_a_s
         ([rect.w, rect.h], view.decode_requests().len())
     };
     view.render(build_picture_context(), &mut FrameTimings::default());
-    assert_eq!(
-        solve_and_place(&mut view, 1),
-        ([CUT_PICTURE_SIDE.into(); 2], 1)
-    );
+    assert_eq!(solve_and_place(&mut view, 1), ([CUT_PICTURE_SIDE.into(); 2], 1));
     assert!(view.decode_requested_pictures());
     assert_eq!(solve_and_place(&mut view, 2), ([0, 0], 0));
     view.render(build_picture_context(), &mut FrameTimings::default());
@@ -4003,11 +3732,7 @@ fn a_body_that_fails_lays_out_at_0_by_0_drops_the_solve_and_does_not_ask_for_a_s
 // for another entry, and a failure that reaches the header table and leaves the frame at its size.
 #[test]
 fn a_decode_of_another_generation_is_dropped_and_a_failure_breaks_the_picture_at_once() {
-    let mut view = open_image(build_picture_frame_image(
-        &build_picture_frame(PNG),
-        PNG,
-        &[],
-    ));
+    let mut view = open_image(build_picture_frame_image(&build_picture_frame(PNG), PNG, &[]));
     let mut fonts = HostFonts::with_empty_system();
     let mut solve = |view: &mut View| {
         view.solve(PICTURE_VIEW, -1, -1, &mut fonts, &mut []);
@@ -4074,21 +3799,14 @@ fn a_screenshot_decodes_a_picture_that_a_broken_body_brings_into_the_page() {
     let idat = tall.windows(4).position(|kind| kind == b"IDAT").unwrap();
     let cut = &tall[..idat + 4 + (tall.len() - idat) / 2];
     let large_side = 480;
-    let large = encode_png(
-        [large_side; 2],
-        &vec![u8::MAX; usize::from(large_side).pow(2) * 4],
-    );
+    let large = encode_png([large_side; 2], &vec![u8::MAX; usize::from(large_side).pow(2) * 4]);
     let [root, broken] = build_picture_frame(cut);
     let below = UiElement {
         text_offset: RODATA_PICTURE,
         text_len: large.len() as u32,
         ..broken
     };
-    let mut view = open_image(build_picture_frame_image(
-        &[root, broken, below],
-        cut,
-        &large,
-    ));
+    let mut view = open_image(build_picture_frame_image(&[root, broken, below], cut, &large));
     view.render(build_picture_context(), &mut FrameTimings::default());
     let mut fonts = HostFonts::with_empty_system();
     let mut images = build_image_table();
@@ -4138,10 +3856,7 @@ fn the_showcase_gallery_reads_its_nine_pictures_without_a_broken_one_and_turns_t
         .iter()
         .find(|picture| u64::from(picture.id.entry[1]) == turned_len);
     let [width, height] = TURNED_PHOTO_SIZE;
-    assert_eq!(
-        turned.map(|picture| picture.size_word),
-        Some(width | height << 16)
-    );
+    assert_eq!(turned.map(|picture| picture.size_word), Some(width | height << 16));
 }
 
 // Catches a Next that stops at the last photo and a Previous that stops at the first, which a viewer that cycles turns into
@@ -4168,8 +3883,7 @@ fn previous_and_next_of_the_showcase_gallery_keep_their_place_for_every_photo() 
     let mut frames = GalleryFrames::new();
     let mut read_buttons_x = |view: &mut View| {
         frames.solve(view);
-        [PHOTO_PREVIOUS, PHOTO_NEXT]
-            .map(|id| view.solver.get_node_rect(find_element(&view.solver, id)).x)
+        [PHOTO_PREVIOUS, PHOTO_NEXT].map(|id| view.solver.get_node_rect(find_element(&view.solver, id)).x)
     };
     let first = read_buttons_x(&mut view);
     for photo in 1..GALLERY_PHOTOS.len() {
@@ -4190,10 +3904,7 @@ fn a_press_on_a_thumbnail_of_the_showcase_gallery_selects_its_photo_and_moves_th
     view.scroll_root_to_element(fifth);
     frames.solve(&mut view);
     let rect = view.solver.get_node_rect(find_element(&view.solver, fifth));
-    assert_eq!(
-        view.hit_test(rect.x + rect.w / 2, rect.y + rect.h / 2),
-        fifth
-    );
+    assert_eq!(view.hit_test(rect.x + rect.w / 2, rect.y + rect.h / 2), fifth);
     let read_borders = |view: &View| {
         (0..GALLERY_PHOTOS.len() as u32)
             .map(|index| {
@@ -4216,17 +3927,14 @@ fn a_press_on_a_thumbnail_of_the_showcase_gallery_selects_its_photo_and_moves_th
 // Catches a viewer whose height follows the aspect of its photo, which a portrait photo turns into a box taller than two
 // screens, and a fit that cuts the photo or stretches it.
 #[test]
-fn the_viewer_keeps_one_height_for_a_portrait_and_a_landscape_photo_and_draws_the_portrait_whole_inside_it()
- {
+fn the_viewer_keeps_one_height_for_a_portrait_and_a_landscape_photo_and_draws_the_portrait_whole_inside_it() {
     let mut view = open_showcase_gallery("nak-gallery-portrait");
     assert_eq!(find_viewer_photo(&view), 0);
     let mut frames = GalleryFrames::new();
     frames.solve(&mut view);
     view.scroll_root_to_element(VIEWER);
     frames.solve(&mut view);
-    let rect = view
-        .solver
-        .get_node_rect(find_element(&view.solver, VIEWER));
+    let rect = view.solver.get_node_rect(find_element(&view.solver, VIEWER));
     assert!(rect.h < i32::from(GALLERY_VIEW[1]));
     let drawn = frames.find_picture(&view, VIEWER);
     let dest = [drawn.shadow_blur & 0xFFFF, drawn.shadow_blur >> 16].map(i64::from);
@@ -4246,22 +3954,17 @@ fn a_taller_view_gives_the_viewer_a_taller_box_without_a_frame_of_the_guest() {
     let mut view = open_showcase_gallery("nak-gallery-resize");
     let mut frames = GalleryFrames::new();
     frames.solve(&mut view);
-    let short_h = (view.solver)
-        .get_node_rect(find_element(&view.solver, VIEWER))
-        .h;
+    let short_h = (view.solver).get_node_rect(find_element(&view.solver, VIEWER)).h;
     assert!(!view.is_outside_valid_range(|| TALLER_GALLERY_VIEW));
     frames.solve_at(&mut view, TALLER_GALLERY_VIEW);
-    let tall_h = (view.solver)
-        .get_node_rect(find_element(&view.solver, VIEWER))
-        .h;
+    let tall_h = (view.solver).get_node_rect(find_element(&view.solver, VIEWER)).h;
     assert!(tall_h > short_h, "{short_h} {tall_h}");
 }
 
 // Catches a viewer that waits with its empty box for the level its new photo needs while the table holds the complete
 // image its thumbnail draws from, and a smaller image that stays in the viewer once the larger level has come.
 #[test]
-fn the_frame_after_a_press_draws_the_viewer_from_the_image_of_its_thumbnail_until_its_level_arrives()
- {
+fn the_frame_after_a_press_draws_the_viewer_from_the_image_of_its_thumbnail_until_its_level_arrives() {
     let mut view = open_showcase_gallery("nak-gallery-levels");
     let mut frames = GalleryFrames::new();
     frames.solve(&mut view);
@@ -4273,10 +3976,7 @@ fn the_frame_after_a_press_draws_the_viewer_from_the_image_of_its_thumbnail_unti
     assert_eq!(frames.find_slot(&view, VIEWER), thumbnail_slot);
     frames.settle(&mut view);
     let viewer_slot = frames.find_slot(&view, VIEWER);
-    assert!(
-        viewer_slot != thumbnail_slot
-            && viewer_slot != crate::gpu_primitive::IMAGE_SLOT_NONE & SLOT_BITS
-    );
+    assert!(viewer_slot != thumbnail_slot && viewer_slot != crate::gpu_primitive::IMAGE_SLOT_NONE & SLOT_BITS);
 }
 
 // Catches a job adopted while its View hides that keeps the levels its Pass 0 decoded, which stay counted while the View
@@ -4316,10 +4016,7 @@ fn a_job_that_a_hidden_view_adopts_leaves_its_inline_levels_out() {
 // their clock ends, past the placement of the picture that comes back.
 #[test]
 fn a_data_picture_that_returns_after_60_s_retires_the_image_of_its_old_generation() {
-    let mut view = open_image(build_blinking_picture_frame_image(
-        &build_picture_frame(PNG),
-        PNG,
-    ));
+    let mut view = open_image(build_blinking_picture_frame_image(&build_picture_frame(PNG), PNG));
     let mut fonts = HostFonts::with_empty_system();
     let mut images = build_image_table();
     let mut staging = vec![0; SOLVE_STAGING_BYTES];
@@ -4353,11 +4050,7 @@ fn a_data_picture_that_returns_after_60_s_retires_the_image_of_its_old_generatio
 
 /// A View of a guest that shows the picture in `bytes` from its `.data`, after its first frame.
 pub(crate) fn open_picture_view(bytes: &[u8]) -> View {
-    let mut view = open_image(build_picture_frame_image(
-        &build_picture_frame(bytes),
-        bytes,
-        &[],
-    ));
+    let mut view = open_image(build_picture_frame_image(&build_picture_frame(bytes), bytes, &[]));
     view.render(build_picture_context(), &mut FrameTimings::default());
     view
 }
@@ -4412,11 +4105,7 @@ pub(crate) fn open_rodata_picture_view(bytes: &[u8]) -> View {
         text_offset: RODATA_PICTURE,
         ..picture
     };
-    let mut view = open_image(build_picture_frame_image(
-        &[root, rodata_picture],
-        &[],
-        bytes,
-    ));
+    let mut view = open_image(build_picture_frame_image(&[root, rodata_picture], &[], bytes));
     view.render(build_picture_context(), &mut FrameTimings::default());
     view
 }
@@ -4514,12 +4203,7 @@ fn open_image(image: Vec<u8>) -> View {
     )
 }
 
-fn run_holding_frame(
-    view: &mut View,
-    timestamp_us: u64,
-    is_opening: bool,
-    sqes: Option<SqeList>,
-) -> u64 {
+fn run_holding_frame(view: &mut View, timestamp_us: u64, is_opening: bool, sqes: Option<SqeList>) -> u64 {
     let context = FrameContext {
         timestamp_us,
         ..FrameContext::default()
@@ -4527,12 +4211,7 @@ fn run_holding_frame(
     run_holding_context(view, context, is_opening, sqes)
 }
 
-fn run_holding_context(
-    view: &mut View,
-    context: FrameContext,
-    is_opening: bool,
-    sqes: Option<SqeList>,
-) -> u64 {
+fn run_holding_context(view: &mut View, context: FrameContext, is_opening: bool, sqes: Option<SqeList>) -> u64 {
     // A press on the page lets the frame start a hold
     let context = FrameContext {
         clicked_id: nak_ui::id("press"),
@@ -4592,22 +4271,14 @@ fn assert_out_of_fuel(view: &View, timings: &FrameTimings, instruction_limit: u3
     assert!(text.contains(&limit), "{text}");
 }
 
-fn solve_idle_frames(
-    view: &mut View,
-    fonts: &mut HostFonts,
-    view_rect: ClipRect,
-    pointer: [i32; 2],
-) {
+fn solve_idle_frames(view: &mut View, fonts: &mut HostFonts, view_rect: ClipRect, pointer: [i32; 2]) {
     let copies = (0..CACHE_IDLE_FRAMES)
         .filter(|_| {
             solve_and_compare(view, fonts, view_rect, pointer, CACHE_PRIMITIVES);
             view.solve_cache.idle_frames == COPY_IDLE_FRAMES
         })
         .count();
-    assert_eq!(
-        copies,
-        CACHE_IDLE_FRAMES - usize::try_from(COPY_IDLE_FRAMES).unwrap()
-    );
+    assert_eq!(copies, CACHE_IDLE_FRAMES - usize::try_from(COPY_IDLE_FRAMES).unwrap());
 }
 
 struct ComparedFrame {
@@ -4684,9 +4355,7 @@ fn find_clickable_center(view: &View, skipped_id: u64) -> (u64, [i32; 2]) {
 fn find_text_selection(view: &View) -> TextSelection {
     let solver = &view.solver;
     let element_index = (0..solver.count_solved_nodes())
-        .find(|&index| {
-            solver.elements()[index].text_len > 8 && !solver.get_node_clip(index).is_empty()
-        })
+        .find(|&index| solver.elements()[index].text_len > 8 && !solver.get_node_clip(index).is_empty())
         .expect("the showcase shows text");
     TextSelection {
         anchor: TextPos {
@@ -4702,9 +4371,7 @@ fn find_text_selection(view: &View) -> TextSelection {
 }
 
 fn capture_list_frame(view: &mut View, elements: &[UiElement]) {
-    TestArena::new()
-        .capture(&mut view.solver, elements, 0)
-        .unwrap();
+    TestArena::new().capture(&mut view.solver, elements, 0).unwrap();
     view.has_unsolved_frame = true;
 }
 
@@ -4838,9 +4505,7 @@ fn find_viewer_photo(view: &View) -> usize {
     let viewer = view.solver.elements()[find_element(&view.solver, VIEWER)];
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join(GALLERY_ASSETS);
     (GALLERY_PHOTOS.iter())
-        .position(|name| {
-            fs::metadata(assets.join(name)).unwrap().len() == u64::from(viewer.text_len)
-        })
+        .position(|name| fs::metadata(assets.join(name)).unwrap().len() == u64::from(viewer.text_len))
         .expect("the viewer shows a photo of the Gallery")
 }
 
@@ -4942,8 +4607,7 @@ fn open_mismatch_page(source: KeySource) -> View {
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
     let mut view = match source {
         KeySource::Server => {
-            let mut view =
-                View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
+            let mut view = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
             view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
             view
         }
@@ -5013,10 +4677,7 @@ fn an_answer_that_keeps_the_instance_passes_the_checks_of_a_new_one() {
     assert!(!view.finish_load(Ok(build_fetched_app(publisher, "doom")), &mut pins, false));
     assert_eq!(view.serial(), serial);
     assert!(!view.input.has_push_activation);
-    assert!(matches!(
-        view.get_guest().unwrap().key.status,
-        KeyStatus::Verified
-    ));
+    assert!(matches!(view.get_guest().unwrap().key.status, KeyStatus::Verified));
 }
 
 // Catches a catalog that leaves the guest on screen, a refused catalog that drops the page under it, and a pane without
@@ -5043,10 +4704,7 @@ fn a_catalog_replaces_a_guest_and_a_refused_one_keeps_a_banner_over_a_page() {
     };
     assert!(view.finish_load(Ok(Fetched::Catalog(catalog)), &mut pins, false));
     assert!(view.get_guest().is_none());
-    assert_eq!(
-        view.get_catalog().map(|catalog| catalog.matches().len()),
-        Some(3)
-    );
+    assert_eq!(view.get_catalog().map(|catalog| catalog.matches().len()), Some(3));
     assert!(view.can_step(-1), "the guest stays in the history");
 
     let refused = LoadError::Protocol("app catalog lists an app without a slug".to_owned());
@@ -5054,10 +4712,7 @@ fn a_catalog_replaces_a_guest_and_a_refused_one_keeps_a_banner_over_a_page() {
     assert!(!page.start_load(request(&root), &net, &mut pins));
     assert!(!page.finish_load(Err(refused.clone()), &mut pins, false));
     assert!(page.is_home_page());
-    assert_eq!(
-        page.load_banner().map(|banner| &banner.error),
-        Some(&refused)
-    );
+    assert_eq!(page.load_banner().map(|banner| &banner.error), Some(&refused));
 
     let mut empty = View::open_remote(root, &net, &mut pins);
     assert!(empty.finish_load(Err(refused.clone()), &mut pins, false));
@@ -5082,11 +4737,7 @@ fn a_catalog_opened_at_the_fragment_of_a_far_row_shows_that_row_at_the_top() {
 // filter that writes the rows it does not match
 #[test]
 fn a_catalog_of_20000_apps_writes_only_the_rows_near_its_view() {
-    let mut view = open_catalog_view(
-        CATALOG_ADDRESS,
-        build_catalog_apps(20_000),
-        &mut build_memory_pins(),
-    );
+    let mut view = open_catalog_view(CATALOG_ADDRESS, build_catalog_apps(20_000), &mut build_memory_pins());
     let mut fonts = HostFonts::new();
     solve_catalog(&mut view, &mut fonts);
     assert_eq!(view.get_catalog().unwrap().rows().first, 0);
@@ -5108,11 +4759,7 @@ fn a_catalog_of_20000_apps_writes_only_the_rows_near_its_view() {
 // before it
 #[test]
 fn a_change_of_the_filter_finds_its_matches_once_and_shows_them_from_the_top() {
-    let mut view = open_catalog_view(
-        CATALOG_ADDRESS,
-        build_catalog_apps(5_000),
-        &mut build_memory_pins(),
-    );
+    let mut view = open_catalog_view(CATALOG_ADDRESS, build_catalog_apps(5_000), &mut build_memory_pins());
     let mut fonts = HostFonts::new();
     view.write_catalog_filter("APP01");
     solve_catalog(&mut view, &mut fonts);
@@ -5172,8 +4819,7 @@ fn a_held_frame_keeps_the_frame_on_screen_for_the_clamp_of_the_round_trip_once_p
 // Catches a held frame delaying its route change, network submissions, or wake timer, or applying navigation and
 // scroll-into-view targets before the next on-screen frame (or keeping an older held scroll over a newer one)
 #[test]
-fn a_held_frame_applies_its_route_calls_and_timer_at_once_and_its_scrolls_with_the_next_frame_on_screen()
- {
+fn a_held_frame_applies_its_route_calls_and_timer_at_once_and_its_scrolls_with_the_next_frame_on_screen() {
     let root = UiElement {
         parent_idx: u32::MAX,
         ..UiElement::default()
@@ -5193,10 +4839,7 @@ fn a_held_frame_applies_its_route_calls_and_timer_at_once_and_its_scrolls_with_t
     assert_eq!(view.scroll_target(), None);
     view.replace_guest_instance(&shown);
     run_holding_frame(&mut view, HOLD_AT_US + 1, false, None);
-    assert_eq!(
-        view.scroll_target(),
-        Some(&ScrollTarget::from_fragment("z"))
-    );
+    assert_eq!(view.scroll_target(), Some(&ScrollTarget::from_fragment("z")));
 
     view.input.scrolls.clear_target();
     view.replace_guest_instance(&held);
@@ -5338,10 +4981,7 @@ fn an_inline_held_frame_keeps_the_solve_of_the_frame_on_screen() {
     run_holding_context(&mut view, context(HOLD_AT_US), false, None);
     solve_to_copy_state(&mut view);
     assert_eq!(view.solver.count_solved_nodes(), 2);
-    for (at_us, image) in [
-        (HOLD_AT_US + 1, held),
-        (HOLD_AT_US + 2, build_panic_image()),
-    ] {
+    for (at_us, image) in [(HOLD_AT_US + 1, held), (HOLD_AT_US + 2, build_panic_image())] {
         view.replace_guest_instance(&image);
         run_holding_context(&mut view, context(at_us), false, None);
         assert_eq!(view.solver.count_solved_nodes(), 2, "{at_us}");
@@ -5376,12 +5016,7 @@ fn a_replace_of_the_route_keeps_what_a_held_frame_asked_for() {
         op: OP_SCROLL_INTO_VIEW,
         ..Sqe::default()
     };
-    run_holding_frame(
-        &mut view,
-        HOLD_AT_US,
-        false,
-        Some(build_sqe_list(&[scroll])),
-    );
+    run_holding_frame(&mut view, HOLD_AT_US, false, Some(build_sqe_list(&[scroll])));
     view.replace_guest_instance(&shown);
     let replace = build_route_list(b"/synced", SQE_REPLACE_ROUTE);
     let requested = run_holding_frame(&mut view, HOLD_AT_US + 1, false, Some(replace));
@@ -5444,11 +5079,7 @@ fn a_throttle_during_a_hold_drops_what_the_held_frame_asked_for() {
         assert!(!view.is_running());
         view.resume();
         assert_eq!(view.get_guest().unwrap().hold, FrameHold::Armed, "{hides}");
-        assert_eq!(
-            run_holding_frame(&mut view, HOLD_AT_US + 2, false, None),
-            0,
-            "{hides}"
-        );
+        assert_eq!(run_holding_frame(&mut view, HOLD_AT_US + 2, false, None), 0, "{hides}");
     }
 }
 
@@ -5530,12 +5161,7 @@ fn a_navigation_to_a_new_path_on_screen_drops_the_scroll_a_held_frame_asked_for(
         op: OP_SCROLL_INTO_VIEW,
         ..Sqe::default()
     };
-    run_holding_frame(
-        &mut view,
-        HOLD_AT_US,
-        false,
-        Some(build_sqe_list(&[scroll])),
-    );
+    run_holding_frame(&mut view, HOLD_AT_US, false, Some(build_sqe_list(&[scroll])));
     view.replace_guest_instance(&build_static_frame_image(&[root], "Shown"));
     let navigation = build_route_list(b"/other", 0);
     run_holding_frame(&mut view, HOLD_AT_US + 1, false, Some(navigation));

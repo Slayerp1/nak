@@ -22,8 +22,8 @@ use crate::gpu_primitive::GpuPrimitive;
 use crate::os::startup::StartupTimer;
 use crate::view::calculate_elapsed_us;
 pub use gpu_images::{
-    DecodedImage, FoundImage, ImageKey, ImageNeed, ImageSource, ImageTable, MAX_DRAWN_BYTES,
-    MAX_KEPT_BYTES, NEW_IMAGES_PER_FRAME,
+    DecodedImage, FoundImage, ImageKey, ImageNeed, ImageSource, ImageTable, MAX_DRAWN_BYTES, MAX_KEPT_BYTES,
+    NEW_IMAGES_PER_FRAME,
 };
 use gpu_images::{ImageStore, open_staging_slot};
 pub(crate) use gpu_images::{MAX_STALLED_FRAMES, StagedStrips};
@@ -32,10 +32,9 @@ use nak_ui::Theme;
 #[cfg(test)]
 pub(crate) use offscreen::test_support::read_validation_message_count;
 use vulkan_setup::{
-    DebugMessenger, Gpu, MappedBuffer, VALIDATION_MESSAGES, build_messenger_info,
-    choose_composite_alpha, choose_extent, choose_surface_format, create_binary_semaphore,
-    create_device, create_image_view, create_mapped_buffer, create_pipeline, fail_in, find_gpu,
-    format_summary_of_gpu, has_validation_layer,
+    DebugMessenger, Gpu, MappedBuffer, VALIDATION_MESSAGES, build_messenger_info, choose_composite_alpha,
+    choose_extent, choose_surface_format, create_binary_semaphore, create_device, create_image_view,
+    create_mapped_buffer, create_pipeline, fail_in, find_gpu, format_summary_of_gpu, has_validation_layer,
 };
 
 mod gpu_images;
@@ -48,11 +47,7 @@ const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
 #[cfg(windows)]
 const SURFACE_EXTENSIONS: [&CStr; 2] = [khr::surface::NAME, khr::win32_surface::NAME];
 #[cfg(unix)]
-const SURFACE_EXTENSIONS: [&CStr; 3] = [
-    khr::surface::NAME,
-    khr::wayland_surface::NAME,
-    khr::xlib_surface::NAME,
-];
+const SURFACE_EXTENSIONS: [&CStr; 3] = [khr::surface::NAME, khr::wayland_surface::NAME, khr::xlib_surface::NAME];
 const PUSH_CONSTANT_BYTES: u32 = size_of::<PushConstants>() as u32;
 pub(crate) const FRAMES_IN_FLIGHT: usize = 2;
 /// The longest wait for the GPU before a frame, after which the window counts as stalled.
@@ -118,10 +113,7 @@ impl fmt::Display for RendererError {
                 "no GPU has Vulkan 1.3, the required features and a graphics queue. Found {}",
                 summaries_of_gpus.join("; ")
             ),
-            Self::OnGpu {
-                summary_of_gpu,
-                error,
-            } => write!(f, "{error}, on {summary_of_gpu}"),
+            Self::OnGpu { summary_of_gpu, error } => write!(f, "{error}, on {summary_of_gpu}"),
             Self::NoMatchingGpu {
                 name_of_gpu,
                 names_of_suitable_gpus,
@@ -131,15 +123,9 @@ impl fmt::Display for RendererError {
                 names_of_suitable_gpus.join(", ")
             ),
             Self::WindowHandle(error) => write!(f, "the window handle is unavailable, {error}"),
-            Self::UnsupportedWindowSystem => {
-                f.write_str("the window has no Win32, Wayland or Xlib handle")
-            }
-            Self::NoPresentSupport => {
-                f.write_str("the queue family cannot present to this surface")
-            }
-            Self::NoSurfaceFormat => {
-                f.write_str("no surface format with sRGB nonlinear color space")
-            }
+            Self::UnsupportedWindowSystem => f.write_str("the window has no Win32, Wayland or Xlib handle"),
+            Self::NoPresentSupport => f.write_str("the queue family cannot present to this surface"),
+            Self::NoSurfaceFormat => f.write_str("no surface format with sRGB nonlinear color space"),
             Self::ImageTooLarge { max_side } => {
                 write!(f, "the GPU draws images up to {max_side} pixels on a side")
             }
@@ -221,10 +207,7 @@ impl VulkanBase {
         } else {
             Vec::new()
         };
-        let mut extensions: Vec<*const c_char> = SURFACE_EXTENSIONS
-            .iter()
-            .map(|name| name.as_ptr())
-            .collect();
+        let mut extensions: Vec<*const c_char> = SURFACE_EXTENSIONS.iter().map(|name| name.as_ptr()).collect();
         if validation {
             extensions.push(ext::debug_utils::NAME.as_ptr());
         }
@@ -252,9 +235,8 @@ impl VulkanBase {
         timer.mark("instance_created");
         let debug = if validation {
             let loader = ext::debug_utils::Instance::new(&entry, &instance);
-            let messenger =
-                unsafe { loader.create_debug_utils_messenger(&instance_messenger, None) }
-                    .map_err(fail_in("vkCreateDebugUtilsMessengerEXT"))?;
+            let messenger = unsafe { loader.create_debug_utils_messenger(&instance_messenger, None) }
+                .map_err(fail_in("vkCreateDebugUtilsMessengerEXT"))?;
             Some(DebugMessenger { loader, messenger })
         } else {
             None
@@ -266,9 +248,7 @@ impl VulkanBase {
                 // @SAFETY The messenger is the one object created from the instance, and it goes first
                 unsafe {
                     if let Some(debug) = &debug {
-                        debug
-                            .loader
-                            .destroy_debug_utils_messenger(debug.messenger, None);
+                        debug.loader.destroy_debug_utils_messenger(debug.messenger, None);
                     }
                     instance.destroy_instance(None);
                 }
@@ -276,11 +256,9 @@ impl VulkanBase {
             }
         };
         let summary_of_gpu = format_summary_of_gpu(&gpu.name, gpu.api_version, &gpu.driver_info);
-        Self::create_on_gpu(entry, instance, debug, gpu, timer).map_err(|error| {
-            RendererError::OnGpu {
-                summary_of_gpu,
-                error: Box::new(error),
-            }
+        Self::create_on_gpu(entry, instance, debug, gpu, timer).map_err(|error| RendererError::OnGpu {
+            summary_of_gpu,
+            error: Box::new(error),
         })
     }
 
@@ -293,11 +271,7 @@ impl VulkanBase {
     }
 
     pub fn format_summary_of_gpu(&self) -> String {
-        format_summary_of_gpu(
-            &self.name_of_gpu,
-            self.api_version_of_gpu,
-            &self.driver_info,
-        )
+        format_summary_of_gpu(&self.name_of_gpu, self.api_version_of_gpu, &self.driver_info)
     }
 
     fn create_on_gpu(
@@ -313,11 +287,11 @@ impl VulkanBase {
         timer.mark("device_created");
         let queue = unsafe { device.get_device_queue(gpu.queue_family, 0) };
 
-        let words = ash::util::read_spv(&mut Cursor::new(SPIRV))
-            .expect("the embedded SPIR-V is a whole number of words");
+        let words =
+            ash::util::read_spv(&mut Cursor::new(SPIRV)).expect("the embedded SPIR-V is a whole number of words");
         let shader_info = vk::ShaderModuleCreateInfo::default().code(&words);
-        let shader = unsafe { device.create_shader_module(&shader_info, None) }
-            .map_err(fail_in("vkCreateShaderModule"))?;
+        let shader =
+            unsafe { device.create_shader_module(&shader_info, None) }.map_err(fail_in("vkCreateShaderModule"))?;
         let images = timer.time_call("image store", || {
             ImageStore::create(&instance, gpu.physical_device, &device)
         })?;
@@ -327,21 +301,16 @@ impl VulkanBase {
         let layout_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(slice::from_ref(&images.set_layout))
             .push_constant_ranges(&push_constants);
-        let pipeline_layout = unsafe { device.create_pipeline_layout(&layout_info, None) }
-            .map_err(fail_in("vkCreatePipelineLayout"))?;
+        let pipeline_layout =
+            unsafe { device.create_pipeline_layout(&layout_info, None) }.map_err(fail_in("vkCreatePipelineLayout"))?;
         let pipeline = timer.time_call("vkCreateGraphicsPipelines", || {
             create_pipeline(&device, pipeline_layout, shader, PIPELINE_FORMAT)
         })?;
         timer.mark("pipeline_created");
 
-        let memory_properties =
-            unsafe { instance.get_physical_device_memory_properties(gpu.physical_device) };
+        let memory_properties = unsafe { instance.get_physical_device_memory_properties(gpu.physical_device) };
         let ring = timer.time_call("ring buffer", || {
-            create_mapped_buffer(
-                &device,
-                &memory_properties,
-                FRAMES_IN_FLIGHT * RING_SLOT_BYTES,
-            )
+            create_mapped_buffer(&device, &memory_properties, FRAMES_IN_FLIGHT * RING_SLOT_BYTES)
         })?;
         let atlas = timer.time_call("atlas buffer", || {
             create_mapped_buffer(&device, &memory_properties, GLYPH_PAGES_BYTES)
@@ -355,8 +324,8 @@ impl VulkanBase {
         let pool_info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
             .queue_family_index(gpu.queue_family);
-        let command_pool = unsafe { device.create_command_pool(&pool_info, None) }
-            .map_err(fail_in("vkCreateCommandPool"))?;
+        let command_pool =
+            unsafe { device.create_command_pool(&pool_info, None) }.map_err(fail_in("vkCreateCommandPool"))?;
         let allocate_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
@@ -369,18 +338,14 @@ impl VulkanBase {
             .semaphore_type(vk::SemaphoreType::TIMELINE)
             .initial_value(0);
         let timeline_info = vk::SemaphoreCreateInfo::default().push_next(&mut timeline_type);
-        let timeline = unsafe { device.create_semaphore(&timeline_info, None) }
-            .map_err(fail_in("vkCreateSemaphore"))?;
-        let acquire_semaphores = [
-            create_binary_semaphore(&device)?,
-            create_binary_semaphore(&device)?,
-        ];
+        let timeline =
+            unsafe { device.create_semaphore(&timeline_info, None) }.map_err(fail_in("vkCreateSemaphore"))?;
+        let acquire_semaphores = [create_binary_semaphore(&device)?, create_binary_semaphore(&device)?];
         let timestamps = if gpu.timestamp_valid_bits > 0 {
             let query_info = vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::TIMESTAMP)
                 .query_count(FRAMES_IN_FLIGHT as u32 * TIMESTAMPS_PER_SLOT);
-            let pool = unsafe { device.create_query_pool(&query_info, None) }
-                .map_err(fail_in("vkCreateQueryPool"))?;
+            let pool = unsafe { device.create_query_pool(&query_info, None) }.map_err(fail_in("vkCreateQueryPool"))?;
             Some(pool)
         } else {
             None
@@ -446,8 +411,7 @@ impl VulkanBase {
         // @SAFETY The glyph pages lie inside mapped, coherent memory apart from the ring, and other code does not write them
         // while the slice lives. The glyph cache writes them only past every byte a frame in flight reads, and rewrites a page
         // only after the frames that read it finished
-        let glyph_pages =
-            unsafe { slice::from_raw_parts_mut(self.atlas.mapped.as_ptr(), GLYPH_PAGES_BYTES) };
+        let glyph_pages = unsafe { slice::from_raw_parts_mut(self.atlas.mapped.as_ptr(), GLYPH_PAGES_BYTES) };
         let frame = self.next_submit;
         let ImageStore { table, staging, .. } = &mut self.images;
         table.start_frame(frame);
@@ -478,18 +442,13 @@ impl VulkanBase {
 
     // Creates the images of the uploads of the frame in the ring slot `slot`, after the placement wrote its
     // `primitive_count` primitives
-    fn create_frame_images(
-        &mut self,
-        slot: usize,
-        primitive_count: usize,
-    ) -> Result<(), RendererError> {
+    fn create_frame_images(&mut self, slot: usize, primitive_count: usize) -> Result<(), RendererError> {
         if !self.images.table.has_uploads() {
             return Ok(());
         }
         let primitives = open_ring_slot(&mut self.ring, slot);
         let primitives = &mut primitives[..primitive_count.min(RING_SLOT_PRIMITIVES)];
-        let has_frame_request =
-            (self.images).create_images(&self.device, self.timeline, primitives)?;
+        let has_frame_request = (self.images).create_images(&self.device, self.timeline, primitives)?;
         self.has_frame_request |= has_frame_request;
         Ok(())
     }
@@ -524,9 +483,7 @@ impl VulkanBase {
             .load_op(vk::AttachmentLoadOp::CLEAR)
             .store_op(vk::AttachmentStoreOp::STORE)
             .clear_value(vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: CLEAR_COLOR,
-                },
+                color: vk::ClearColorValue { float32: CLEAR_COLOR },
             })];
         let render_area = vk::Rect2D {
             offset: vk::Offset2D::default(),
@@ -544,14 +501,12 @@ impl VulkanBase {
             min_depth: 0.0,
             max_depth: 1.0,
         }];
-        // @SAFETY Callers record into a command buffer in the recording state, after a barrier that moved the image of the view to COLOR_ATTACHMENT_OPTIMAL
+        // @SAFETY Callers record into a command buffer in the recording state, after a barrier that moved the image of
+        // the view to COLOR_ATTACHMENT_OPTIMAL
         unsafe {
             self.device.cmd_begin_rendering(command_buffer, &rendering);
-            self.device.cmd_bind_pipeline(
-                command_buffer,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.pipeline,
-            );
+            self.device
+                .cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
             self.device.cmd_bind_descriptor_sets(
                 command_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
@@ -570,8 +525,7 @@ impl VulkanBase {
                 0,
                 bytemuck::bytes_of(&push_constants),
             );
-            self.device
-                .cmd_draw(command_buffer, 4, instance_count, 0, 0);
+            self.device.cmd_draw(command_buffer, 4, instance_count, 0, 0);
             self.device.cmd_end_rendering(command_buffer);
         }
     }
@@ -599,22 +553,16 @@ impl Drop for VulkanBase {
             self.atlas.destroy(&self.device);
             self.ring.destroy(&self.device);
             self.device.destroy_pipeline(self.pipeline, None);
-            self.device
-                .destroy_pipeline_layout(self.pipeline_layout, None);
+            self.device.destroy_pipeline_layout(self.pipeline_layout, None);
             self.device.destroy_shader_module(self.shader, None);
             self.device.destroy_device(None);
             if let Some(debug) = &self.debug {
-                debug
-                    .loader
-                    .destroy_debug_utils_messenger(debug.messenger, None);
+                debug.loader.destroy_debug_utils_messenger(debug.messenger, None);
             }
             self.instance.destroy_instance(None);
         }
         if self.debug.is_some() {
-            eprintln!(
-                "validation\t{} messages",
-                VALIDATION_MESSAGES.load(Ordering::Relaxed)
-            );
+            eprintln!("validation\t{} messages", VALIDATION_MESSAGES.load(Ordering::Relaxed));
         }
     }
 }
@@ -652,9 +600,7 @@ impl Renderer {
     ) -> Result<Self, RendererError> {
         let surface_loader = khr::surface::Instance::new(&base.entry, &base.instance);
         let swapchain_loader = khr::swapchain::Device::new(&base.instance, &base.device);
-        let surface = timer.time_call("surface", || {
-            create_surface(&base.entry, &base.instance, &window)
-        })?;
+        let surface = timer.time_call("surface", || create_surface(&base.entry, &base.instance, &window))?;
         let mut renderer = Self {
             base,
             window,
@@ -770,12 +716,8 @@ impl Renderer {
         }
         let slot = self.calculate_slot();
         let wait_started = Instant::now();
-        let has_finished = self.wait_for_frame(
-            self.base
-                .next_submit
-                .saturating_sub(FRAMES_IN_FLIGHT as u64),
-            wait_ns,
-        )?;
+        let has_finished =
+            self.wait_for_frame(self.base.next_submit.saturating_sub(FRAMES_IN_FLIGHT as u64), wait_ns)?;
         self.wait_us = calculate_elapsed_us(wait_started);
         if !has_finished {
             return Ok(FrameStart::TimedOut);
@@ -793,29 +735,21 @@ impl Renderer {
         Ok(FrameStart::Open(frame_slot))
     }
 
-    pub fn end_frame(
-        &mut self,
-        primitive_count: usize,
-        wait_ns: u64,
-    ) -> Result<FrameOutcome, RendererError> {
+    pub fn end_frame(&mut self, primitive_count: usize, wait_ns: u64) -> Result<FrameOutcome, RendererError> {
         assert!(mem::replace(&mut self.slot_is_open, false));
         let slot = self.calculate_slot();
         let command_buffer = self.base.command_buffers[slot];
         let acquire_semaphore = self.base.acquire_semaphores[slot];
         let images_started = self.base.images.table.has_uploads().then(Instant::now);
         self.base.create_frame_images(slot, primitive_count)?;
-        // @SAFETY The timeline wait in begin_frame proves the slot's command buffer and acquire semaphore are free before they are reused
+        // @SAFETY The timeline wait in begin_frame proves the slot's command buffer and acquire semaphore are free
+        // before they are reused
         unsafe {
             let acquire_started = Instant::now();
-            let images_us = images_started.map_or(0.0, |started| {
-                calculate_us_between(started, acquire_started)
-            });
-            let acquired = self.swapchain_loader.acquire_next_image(
-                self.swapchain,
-                wait_ns,
-                acquire_semaphore,
-                vk::Fence::null(),
-            );
+            let images_us = images_started.map_or(0.0, |started| calculate_us_between(started, acquire_started));
+            let acquired =
+                self.swapchain_loader
+                    .acquire_next_image(self.swapchain, wait_ns, acquire_semaphore, vk::Fence::null());
             self.wait_us += calculate_elapsed_us(acquire_started);
             let image_index = match acquired {
                 Ok((index, suboptimal)) => {
@@ -852,8 +786,7 @@ impl Renderer {
                     .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
                 self.base.build_timeline_signal(),
             ];
-            let command_buffers =
-                [vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer)];
+            let command_buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer)];
             let submit = vk::SubmitInfo2::default()
                 .wait_semaphore_infos(&waits)
                 .command_buffer_infos(&command_buffers)
@@ -875,9 +808,7 @@ impl Renderer {
                 .swapchains(&swapchains)
                 .image_indices(&image_indices);
             let present_started = Instant::now();
-            let presented = self
-                .swapchain_loader
-                .queue_present(self.base.queue, &present);
+            let presented = self.swapchain_loader.queue_present(self.base.queue, &present);
             self.wait_us += calculate_elapsed_us(present_started);
             match presented {
                 Ok(suboptimal) => {
@@ -898,11 +829,7 @@ impl Renderer {
         unsafe {
             let supported = self
                 .surface_loader
-                .get_physical_device_surface_support(
-                    physical_device,
-                    self.base.queue_family,
-                    self.surface,
-                )
+                .get_physical_device_surface_support(physical_device, self.base.queue_family, self.surface)
                 .map_err(fail_in("vkGetPhysicalDeviceSurfaceSupportKHR"))?;
             if !supported {
                 return Err(RendererError::NoPresentSupport);
@@ -956,10 +883,11 @@ impl Renderer {
                 .device_wait_idle()
                 .map_err(fail_in("vkDeviceWaitIdle"))?;
             self.destroy_per_image_objects();
-            // A present mode change builds the swapchain with a null old_swapchain, because on the RTX 3070 (drivers 610.88 and 621.14) a swapchain built over a retired one with another present mode shows stretched old frames on every later resize, while each acquire and present succeeds and the extent equals the window
+            // A present mode change builds the swapchain with a null old_swapchain, because on the RTX 3070 (drivers
+            // 610.88 and 621.14) a swapchain built over a retired one with another present mode shows stretched old
+            // frames on every later resize, while each acquire and present succeeds and the extent equals the window
             if self.swapchain_present_mode != self.present_mode {
-                self.swapchain_loader
-                    .destroy_swapchain(self.swapchain, None);
+                self.swapchain_loader.destroy_swapchain(self.swapchain, None);
                 self.swapchain = vk::SwapchainKHR::null();
             }
             let max_images = match capabilities.max_image_count {
@@ -976,9 +904,7 @@ impl Renderer {
                 .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
                 .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
                 .pre_transform(capabilities.current_transform)
-                .composite_alpha(choose_composite_alpha(
-                    capabilities.supported_composite_alpha,
-                ))
+                .composite_alpha(choose_composite_alpha(capabilities.supported_composite_alpha))
                 .present_mode(self.present_mode)
                 .clipped(true)
                 .old_swapchain(self.swapchain);
@@ -986,8 +912,7 @@ impl Renderer {
                 .swapchain_loader
                 .create_swapchain(&info, None)
                 .map_err(fail_in("vkCreateSwapchainKHR"))?;
-            self.swapchain_loader
-                .destroy_swapchain(self.swapchain, None);
+            self.swapchain_loader.destroy_swapchain(self.swapchain, None);
             self.swapchain = swapchain;
             self.swapchain_present_mode = self.present_mode;
             self.images = self
@@ -1045,8 +970,7 @@ impl Renderer {
         .map_err(fail_in("vkGetQueryPoolResults"))?;
         self.timestamps_pending[slot] = false;
         let [start, end] = ticks;
-        self.gpu_time_us =
-            end.saturating_sub(start) as f64 * f64::from(self.base.timestamp_period_ns) / 1e3;
+        self.gpu_time_us = end.saturating_sub(start) as f64 * f64::from(self.base.timestamp_period_ns) / 1e3;
         Ok(())
     }
 
@@ -1078,7 +1002,8 @@ impl Renderer {
             .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
             .image(self.images[image_index])
             .subresource_range(range)];
-        // @SAFETY The caller waited on the timeline for this command buffer, and the image index came from the acquire of this frame
+        // @SAFETY The caller waited on the timeline for this command buffer, and the image index came from the
+        // acquire of this frame
         unsafe {
             device
                 .reset_command_buffer(command_buffer, vk::CommandBufferResetFlags::empty())
@@ -1086,21 +1011,13 @@ impl Renderer {
             device
                 .begin_command_buffer(
                     command_buffer,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(fail_in("vkBeginCommandBuffer"))?;
             if let Some(pool) = self.base.timestamps {
-                device.cmd_reset_query_pool(
-                    command_buffer,
-                    pool,
-                    first_timestamp,
-                    TIMESTAMPS_PER_SLOT,
-                );
+                device.cmd_reset_query_pool(command_buffer, pool, first_timestamp, TIMESTAMPS_PER_SLOT);
             }
-            self.base
-                .images
-                .record_uploads(device, command_buffer, slot);
+            self.base.images.record_uploads(device, command_buffer, slot);
             device.cmd_pipeline_barrier2(
                 command_buffer,
                 &vk::DependencyInfo::default().image_memory_barriers(&to_attachment),
@@ -1165,8 +1082,7 @@ impl Drop for Renderer {
         unsafe {
             let _ = self.base.device.device_wait_idle();
             self.destroy_per_image_objects();
-            self.swapchain_loader
-                .destroy_swapchain(self.swapchain, None);
+            self.swapchain_loader.destroy_swapchain(self.swapchain, None);
             self.surface_loader.destroy_surface(self.surface, None);
         }
     }
@@ -1186,10 +1102,7 @@ struct PushConstants {
 fn open_ring_slot(ring: &mut MappedBuffer, slot: usize) -> &mut [GpuPrimitive] {
     unsafe {
         slice::from_raw_parts_mut(
-            ring.mapped
-                .as_ptr()
-                .add(slot * RING_SLOT_BYTES)
-                .cast::<GpuPrimitive>(),
+            ring.mapped.as_ptr().add(slot * RING_SLOT_BYTES).cast::<GpuPrimitive>(),
             RING_SLOT_PRIMITIVES,
         )
     }
@@ -1200,16 +1113,8 @@ fn calculate_us_between(started: Instant, ended: Instant) -> f64 {
 }
 
 #[cfg(windows)]
-fn create_surface(
-    entry: &Entry,
-    instance: &Instance,
-    window: &Window,
-) -> Result<vk::SurfaceKHR, RendererError> {
-    let RawWindowHandle::Win32(handle) = window
-        .window_handle()
-        .map_err(RendererError::WindowHandle)?
-        .as_raw()
-    else {
+fn create_surface(entry: &Entry, instance: &Instance, window: &Window) -> Result<vk::SurfaceKHR, RendererError> {
+    let RawWindowHandle::Win32(handle) = window.window_handle().map_err(RendererError::WindowHandle)?.as_raw() else {
         return Err(RendererError::UnsupportedWindowSystem);
     };
     let Some(hinstance) = handle.hinstance else {
@@ -1224,19 +1129,9 @@ fn create_surface(
 }
 
 #[cfg(unix)]
-fn create_surface(
-    entry: &Entry,
-    instance: &Instance,
-    window: &Window,
-) -> Result<vk::SurfaceKHR, RendererError> {
-    let display = window
-        .display_handle()
-        .map_err(RendererError::WindowHandle)?
-        .as_raw();
-    let handle = window
-        .window_handle()
-        .map_err(RendererError::WindowHandle)?
-        .as_raw();
+fn create_surface(entry: &Entry, instance: &Instance, window: &Window) -> Result<vk::SurfaceKHR, RendererError> {
+    let display = window.display_handle().map_err(RendererError::WindowHandle)?.as_raw();
+    let handle = window.window_handle().map_err(RendererError::WindowHandle)?.as_raw();
     // @SAFETY The display and the window belong to a window that the renderer keeps alive until the surface is destroyed
     unsafe {
         match (display, handle) {
@@ -1286,14 +1181,8 @@ mod tests {
             format_present_mode_name(vk::PresentModeKHR::MAILBOX, true),
             "MAILBOX (paced)"
         );
-        assert_eq!(
-            format_present_mode_name(vk::PresentModeKHR::MAILBOX, false),
-            "MAILBOX"
-        );
-        assert_eq!(
-            format_present_mode_name(vk::PresentModeKHR::FIFO, true),
-            "FIFO"
-        );
+        assert_eq!(format_present_mode_name(vk::PresentModeKHR::MAILBOX, false), "MAILBOX");
+        assert_eq!(format_present_mode_name(vk::PresentModeKHR::FIFO, true), "FIFO");
         assert_eq!(
             format_present_mode_name(vk::PresentModeKHR::IMMEDIATE, true),
             "IMMEDIATE"

@@ -6,9 +6,7 @@ use std::sync::Mutex;
 
 use quinn_proto::WriteError;
 
-use nak_abi::wire::{
-    MAX_SQE_SEND_BYTES_PER_FRAME, NAK1_WIRE_VERSION, WIRE_OP_OPEN_APP, WIRE_OP_STREAM,
-};
+use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, NAK1_WIRE_VERSION, WIRE_OP_OPEN_APP, WIRE_OP_STREAM};
 
 use super::memory::count_parked_bodies;
 use super::upstreams::{Client, Key, Link, PREFIXED, Seen};
@@ -47,14 +45,9 @@ fn every_scenario_plays_the_same_on_quic_and_tcp_apart_from_the_expected_differe
     let failures: Vec<String> = thread::scope(|scope| {
         let workers: Vec<_> = scenarios
             .chunks(scenarios.len().div_ceil(threads))
-            .map(|chunk| {
-                scope.spawn(|| chunk.iter().filter_map(judge_scenario).collect::<Vec<_>>())
-            })
+            .map(|chunk| scope.spawn(|| chunk.iter().filter_map(judge_scenario).collect::<Vec<_>>()))
             .collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().unwrap())
-            .collect()
+        workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect()
     });
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -138,16 +131,9 @@ enum UpstreamBytes {
 impl UpstreamBytes {
     fn build(self) -> Vec<u8> {
         let reply = |body: &[u8]| build_reply(OUTCOME_OK, CONTENT_BYTES, 0, body);
-        let big = || {
-            reply(
-                &(0..MIB1)
-                    .map(|index| (index % 249) as u8)
-                    .collect::<Vec<u8>>(),
-            )
-        };
+        let big = || reply(&(0..MIB1).map(|index| (index % 249) as u8).collect::<Vec<u8>>());
         let mut stream_head = reply(b"");
-        stream_head[offset_of!(ResponseHeader, body_len_hint)..RESPONSE_SIZE]
-            .copy_from_slice(&u32::MAX.to_le_bytes());
+        stream_head[offset_of!(ResponseHeader, body_len_hint)..RESPONSE_SIZE].copy_from_slice(&u32::MAX.to_le_bytes());
         match self {
             Self::Small => reply(b"ok"),
             Self::Early => reply(b"early"),
@@ -174,8 +160,7 @@ struct Scenario {
 
 impl Scenario {
     fn new(name: impl Into<String>, request: Vec<u8>, acts: &[Act]) -> Self {
-        let is_open_app = request.first() == Some(&NAK1_WIRE_VERSION)
-            && request.get(1) == Some(&WIRE_OP_OPEN_APP);
+        let is_open_app = request.first() == Some(&NAK1_WIRE_VERSION) && request.get(1) == Some(&WIRE_OP_OPEN_APP);
         let head_len = if is_open_app {
             request.len()
         } else {
@@ -349,17 +334,12 @@ impl Run {
             Act::FindDial => self.upstream = Some(self.harness.find_dial()),
             Act::WriteUp => {
                 let id = self.upstream.unwrap();
-                let _ = self
-                    .harness
-                    .core
-                    .poll_upstream_bytes(id, &mut Vec::new(), now);
+                let _ = self.harness.core.poll_upstream_bytes(id, &mut Vec::new(), now);
                 self.pump();
             }
             Act::FeedUp(reply) => self.feed_upstream(&reply.build()),
             Act::EofUp => {
-                self.harness
-                    .core
-                    .handle_upstream_eof(self.upstream.unwrap(), now);
+                self.harness.core.handle_upstream_eof(self.upstream.unwrap(), now);
                 self.pump();
             }
             Act::FailUp => {
@@ -515,9 +495,7 @@ impl Run {
             }
             Link::Tcp(client, _) => {
                 client.is_closed = true;
-                self.harness
-                    .core
-                    .handle_tcp_eof(client.id, self.harness.now);
+                self.harness.core.handle_tcp_eof(client.id, self.harness.now);
             }
         }
     }
@@ -544,18 +522,14 @@ impl Run {
 
     fn hold_memory(&mut self, addr: SocketAddr, bytes: usize) {
         let shared = self.harness.core.shared().clone();
-        let mut filler = shared
-            .admit_tcp(IpKey::from_ip(addr.ip()), self.harness.now)
-            .unwrap();
+        let mut filler = shared.admit_tcp(IpKey::from_ip(addr.ip()), self.harness.now).unwrap();
         filler.sync_memory(bytes, 0);
         self.held.filler = Some(filler);
     }
 
     fn hold_sockets(&mut self, is_stream: bool) {
         let shared = self.harness.core.shared().clone();
-        while let SocketAcquire::Acquired(slot) =
-            shared.try_acquire_upstream_socket(None, is_stream)
-        {
+        while let SocketAcquire::Acquired(slot) = shared.try_acquire_upstream_socket(None, is_stream) {
             self.held.sockets.push(slot);
         }
     }
@@ -623,10 +597,7 @@ impl Run {
         let mut timeline = Vec::new();
         let mut last = (self.summarize(), self.is_closed());
         if let Link::Tcp(client, _) = &mut self.client.link {
-            client
-                .link
-                .mux_mut()
-                .set_keep_alive(keeps_alive, self.harness.now);
+            client.link.mux_mut().set_keep_alive(keeps_alive, self.harness.now);
         }
         for second in 1..=secs {
             self.send_unsent();
@@ -675,10 +646,7 @@ impl Run {
             Link::Tcp(client, _) if !client.is_closed => client.link.mux().poll_timeout(),
             Link::Tcp(..) => None,
         };
-        client
-            .into_iter()
-            .chain(self.harness.core.poll_timeout())
-            .min()
+        client.into_iter().chain(self.harness.core.poll_timeout()).min()
     }
 
     fn run_timers(&mut self, now: Instant) {
@@ -690,10 +658,7 @@ impl Run {
                 self.harness.pump_quic(client);
             }
             Link::Tcp(client, events) => {
-                if !self.has_left
-                    && !client.is_closed
-                    && client.link.mux_mut().handle_timeout(now).is_err()
-                {
+                if !self.has_left && !client.is_closed && client.link.mux_mut().handle_timeout(now).is_err() {
                     client.is_closed = true;
                 }
                 self.harness.core.handle_timeout(now);
@@ -753,9 +718,8 @@ impl Run {
     /// The step after `act`, or the end when `act` is `None`. The bytes count only after an act that reads, so the end
     /// holds the close and the counters.
     fn observe(&self, act: Option<Act>, timeline: Vec<Moment>) -> Step {
-        let reads = act
-            .is_some_and(|act| matches!(act, Act::Read | Act::Advance(_) | Act::AdvanceQuiet(_)))
-            && !self.has_left;
+        let reads =
+            act.is_some_and(|act| matches!(act, Act::Read | Act::Advance(_) | Act::AdvanceQuiet(_))) && !self.has_left;
         Step {
             act: act.map_or("End".to_owned(), |act| {
                 format!("{act:?}").chars().take(ACT_LABEL_LEN).collect()
@@ -800,19 +764,11 @@ fn play(scenario: &Scenario, transport: Transport) -> Result<Vec<Step>, String> 
     })
 }
 
-fn judge(
-    scenario: &Scenario,
-    quic: Result<Vec<Step>, String>,
-    tcp: Result<Vec<Step>, String>,
-) -> Option<String> {
+fn judge(scenario: &Scenario, quic: Result<Vec<Step>, String>, tcp: Result<Vec<Step>, String>) -> Option<String> {
     let (quic, tcp) = match (quic, tcp) {
         (Ok(quic), Ok(tcp)) => (quic, tcp),
         (quic, tcp) => {
-            return Some(format!(
-                "a panic, QUIC {:?} TCP {:?}",
-                quic.err(),
-                tcp.err()
-            ));
+            return Some(format!("a panic, QUIC {:?} TCP {:?}", quic.err(), tcp.err()));
         }
     };
     let mut differing = BTreeSet::new();
@@ -883,15 +839,10 @@ fn build_router(writers: &Writers) -> Router {
     let writers = writers.clone();
     Router::new()
         .query("/q", |request| {
-            let len = request
-                .query_param("n")
-                .and_then(|len| len.parse().ok())
-                .unwrap_or(2);
+            let len = request.query_param("n").and_then(|len| len.parse().ok()).unwrap_or(2);
             Ok(RouteReply::bytes(vec![b'q'; len]))
         })
-        .query("/err", |_| {
-            Err(AppError::new(9).with_body(CONTENT_UTF8, "bad"))
-        })
+        .query("/err", |_| Err(AppError::new(9).with_body(CONTENT_UTF8, "bad")))
         .action("/a", |request| {
             Ok(RouteReply::text(format!("len {}", request.body().len())))
         })
@@ -907,11 +858,8 @@ fn calculate_head_len(request: &[u8]) -> usize {
         return request.len();
     };
     let header = RequestHeader::from_le_bytes(head);
-    (REQUEST_SIZE
-        + usize::from(header.slug_len)
-        + usize::from(header.path_len)
-        + usize::from(header.meta_len))
-    .min(request.len())
+    (REQUEST_SIZE + usize::from(header.slug_len) + usize::from(header.path_len) + usize::from(header.meta_len))
+        .min(request.len())
 }
 
 fn build_query(slug: &[u8], path: &[u8]) -> Vec<u8> {
@@ -925,13 +873,7 @@ fn build_body_request(op: u8, slug: &[u8], path: &[u8], len: usize) -> Vec<u8> {
 
 /// One scenario for each row of `acts` on `request`, named after `kind` and the row. A row lists the fields where a
 /// response past one client window differs by `Rule::ResponseWindow`, which applies when `is_past_window` holds.
-fn add_rows(
-    rows: &mut Vec<Scenario>,
-    kind: &str,
-    request: &[u8],
-    acts: &[ActRow],
-    is_past_window: bool,
-) {
+fn add_rows(rows: &mut Vec<Scenario>, kind: &str, request: &[u8], acts: &[ActRow], is_past_window: bool) {
     for &(label, acts, fields) in acts {
         let scenario = Scenario::new(format!("{kind} {label}"), request.to_vec(), acts);
         rows.push(if is_past_window {
@@ -945,9 +887,7 @@ fn add_rows(
 fn build_scenarios() -> Vec<Scenario> {
     use Act::*;
     use Field::{Closed, Received, Timeline};
-    use UpstreamBytes::{
-        Big, BigPart, Early, HelloAndByte, HelloFirstFive, HelloHead, Small, StreamHead, StreamOpen,
-    };
+    use UpstreamBytes::{Big, BigPart, Early, HelloAndByte, HelloFirstFive, HelloHead, Small, StreamHead, StreamOpen};
 
     #[rustfmt::skip]
     let unary_kinds: [(&str, Vec<u8>, bool); 16] = [
@@ -1098,21 +1038,9 @@ fn build_scenarios() -> Vec<Scenario> {
     for len in [0, 1, KIB64, KIB64 + 1, MIB1] {
         let action = build_body_request(WIRE_OP_ACTION, b"", b"/a", len);
         let upstream_action = build_body_request(WIRE_OP_ACTION, b"hello", b"/up/a", len);
-        add_rows(
-            &mut rows,
-            &format!("action {len}"),
-            &action,
-            &action_acts,
-            false,
-        );
+        add_rows(&mut rows, &format!("action {len}"), &action, &action_acts, false);
         if len > 1 {
-            add_rows(
-                &mut rows,
-                &format!("action {len}"),
-                &action,
-                &body_acts,
-                false,
-            );
+            add_rows(&mut rows, &format!("action {len}"), &action, &body_acts, false);
         }
         add_rows(
             &mut rows,
@@ -1174,13 +1102,7 @@ fn build_scenarios() -> Vec<Scenario> {
     let stream = build_request(WIRE_OP_STREAM, b"", b"/s", b"", 0);
     add_rows(&mut rows, "router stream", &stream, &stream_acts, true);
     let upstream_query = build_query(b"hello", b"/up/q");
-    add_rows(
-        &mut rows,
-        "upstream query",
-        &upstream_query,
-        &upstream_query_acts,
-        true,
-    );
+    add_rows(&mut rows, "upstream query", &upstream_query, &upstream_query_acts, true);
     let upstream_stream = build_request(WIRE_OP_STREAM, b"hello", b"/up/s", b"", 0);
     add_rows(
         &mut rows,
@@ -1190,13 +1112,7 @@ fn build_scenarios() -> Vec<Scenario> {
         false,
     );
     let split_at = rows.len();
-    add_rows(
-        &mut rows,
-        "head",
-        &build_query(b"", b"/f1.bin"),
-        &split_acts,
-        false,
-    );
+    add_rows(&mut rows, "head", &build_query(b"", b"/f1.bin"), &split_acts, false);
     for row in &mut rows[split_at..] {
         row.head_len = 10;
     }

@@ -10,12 +10,10 @@ use std::time::Instant;
 
 use nak_abi::frame::FRAME_OUTPUT_REQUEST_REDRAW;
 use nak_abi::queue::{
-    CQE_DEGRADED, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8,
-    SQE_DROP_ERROR_BODY,
+    CQE_DEGRADED, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, SQE_DROP_ERROR_BODY,
 };
 use nak_abi::wire::{
-    CONTENT_BYTES, CONTENT_UTF8, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
-    WIRE_OP_QUERY, WIRE_OP_STREAM,
+    CONTENT_BYTES, CONTENT_UTF8, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT, WIRE_OP_QUERY, WIRE_OP_STREAM,
 };
 use nak_sdk::net::{Action, Query, Stream};
 
@@ -23,9 +21,7 @@ use super::boundary::{BoundaryNet, answer_text, stream_chunk, stream_head};
 use super::guest::SdkGuest;
 use super::lock_sdk_statics;
 use super::network::SplitMix64;
-use super::oracles::{
-    HeldAnswer, WORK_WITHOUT_WAKE, check_held_answer, check_held_bytes, check_text,
-};
+use super::oracles::{HeldAnswer, WORK_WITHOUT_WAKE, check_held_answer, check_held_bytes, check_text};
 use crate::net::CallResult;
 
 pub(super) const STRESS_SEEDS: u64 = 5000;
@@ -129,9 +125,8 @@ impl GuestWorld {
         self.now_us += FRAME_US + self.rng.pick(4) as u64 * 250_000;
         let before: Vec<HeldAnswer> = self.queries.iter().map(HeldAnswer::read).collect();
         let picks = Picks::draw(&mut self.rng);
-        let touched: [bool; QUERIES] = array::from_fn(|at| {
-            picks.query_paths[at] != self.query_paths[at] || self.invalidated[at]
-        });
+        let touched: [bool; QUERIES] =
+            array::from_fn(|at| picks.query_paths[at] != self.query_paths[at] || self.invalidated[at]);
         self.query_paths = picks.query_paths;
         let mut ended = [false; STREAMS];
         let Self {
@@ -194,8 +189,7 @@ impl GuestWorld {
             if !touched[at] {
                 check_held_answer(&before[at], &after, self.landed[at]);
             }
-            self.seen
-                .push(format!("query {at} {:?} {:?}", after, query.error()));
+            self.seen.push(format!("query {at} {:?} {:?}", after, query.error()));
         }
         for at in 0..STREAMS {
             let sent = self.sent_messages.get(&self.stream_paths[at]);
@@ -207,8 +201,7 @@ impl GuestWorld {
             );
         }
         check_held_bytes(&self.guest.net);
-        self.seen
-            .push(format!("frame {} {}", output.sqes, output.cqes));
+        self.seen.push(format!("frame {} {}", output.sqes, output.cqes));
         self.take_requests();
         for (at, query) in self.queries.iter_mut().enumerate() {
             if picks.invalidates[at] {
@@ -300,9 +293,7 @@ impl GuestWorld {
                     if flags & SQE_DROP_ERROR_BODY != 0 && result.outcome != CQE_OUTCOME_OK {
                         result.body.clear();
                     }
-                    if let Some(at) =
-                        query.filter(|_| result.outcome != CQE_OUTCOME_TRANSPORT_ERROR)
-                    {
+                    if let Some(at) = query.filter(|_| result.outcome != CQE_OUTCOME_TRANSPORT_ERROR) {
                         self.landed[at] = true;
                     }
                     self.guest.finish_call(ticket, result);

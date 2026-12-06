@@ -28,8 +28,7 @@ fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its
             Ok(nakd::Reply::text(format!("page {id}")))
         }
     });
-    let server =
-        LocalServer::start_with_router(&dir.path, &TEST_KEY, nakd::ServerLimits::default(), router);
+    let server = LocalServer::start_with_router(&dir.path, &TEST_KEY, nakd::ServerLimits::default(), router);
     let link = |route: &str| RemoteAddress::parse(&server.format_link(route, None)).unwrap();
     let mut launched = Shell::open_remote(link("/items/8"), None);
     let mut launch_loads = RouteLoads::take_from(&mut launched);
@@ -82,15 +81,8 @@ fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its
     }
     assert!(shell.exchange_worker_jobs());
     assert_eq!(read_route(&shell), "/items/7");
-    assert!(
-        has_text(&shell, "page 7"),
-        "app2 commits at the frame with its data"
-    );
-    let back = shell
-        .get_view(0)
-        .history()
-        .peek(-1)
-        .map(|entry| entry.address.clone());
+    assert!(has_text(&shell, "page 7"), "app2 commits at the frame with its data");
+    let back = shell.get_view(0).history().peek(-1).map(|entry| entry.address.clone());
     assert!(back == Some(ViewAddress::Guest(GuestAddress::Remote(link("/items/8")))));
 
     loads.route_rtt_us = Some(ROUTE_RTT_US);
@@ -105,9 +97,7 @@ fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its
             let mut wakes = 0;
             while read_route(&shell) != route {
                 assert!(wakes < MAX_WAKES, "the wake of the commit commits app2");
-                let wake = shell
-                    .get_next_deadline()
-                    .expect("the commit wakes the Shell");
+                let wake = shell.get_next_deadline().expect("the commit wakes the Shell");
                 shell.advance_deadlines(wake);
                 wakes += 1;
             }
@@ -191,8 +181,8 @@ impl RouteLoads {
                 self.route_ticket = Some(result.ticket);
                 body.load.rtt_us = self.route_rtt_us.unwrap_or(body.load.rtt_us);
             }
-            let is_route_reply = matches!(result.payload, LoadPayload::Call(_))
-                && self.route_ticket == Some(result.ticket);
+            let is_route_reply =
+                matches!(result.payload, LoadPayload::Call(_)) && self.route_ticket == Some(result.ticket);
             self.route_replies += usize::from(is_route_reply);
             if is_route_reply && self.holds_route_reply {
                 self.held = Some(result);
@@ -211,12 +201,7 @@ impl RouteLoads {
         shell.apply_loads(1280, 800);
     }
 
-    fn run_until(
-        &mut self,
-        shell: &mut Shell,
-        buffers: &mut FrameBuffers,
-        is_done: impl Fn(&Shell) -> bool,
-    ) {
+    fn run_until(&mut self, shell: &mut Shell, buffers: &mut FrameBuffers, is_done: impl Fn(&Shell) -> bool) {
         let give_up = Instant::now() + PAGE_WAIT;
         while !is_done(shell) {
             assert!(

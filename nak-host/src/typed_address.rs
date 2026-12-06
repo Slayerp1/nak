@@ -119,22 +119,15 @@ pub fn make_absolute(address: ViewAddress) -> Result<ViewAddress, String> {
     let ViewAddress::Guest(GuestAddress::File { path, route }) = address else {
         return Ok(address);
     };
-    let absolute =
-        std::path::absolute(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let absolute = std::path::absolute(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     if is_new_device_path(&path, &absolute) {
         return Err(format!("{} names a device of Windows", path.display()));
     }
-    Ok(ViewAddress::Guest(GuestAddress::File {
-        path: absolute,
-        route,
-    }))
+    Ok(ViewAddress::Guest(GuestAddress::File { path: absolute, route }))
 }
 
 fn strip_path_quotes(text: &str) -> &str {
-    match text
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-    {
+    match text.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
         Some(inside)
             if !inside.contains('"')
                 && (is_path_form(inside)
@@ -149,9 +142,7 @@ fn strip_path_quotes(text: &str) -> &str {
 
 fn parse_typed_host(text: &str) -> Option<Result<TypedAddress, String>> {
     let parts = split_route(text);
-    let (authority, path) = parts
-        .path
-        .split_at(parts.path.find('/').unwrap_or(parts.path.len()));
+    let (authority, path) = parts.path.split_at(parts.path.find('/').unwrap_or(parts.path.len()));
     let form = find_host_form(authority)?;
     let is_bare = path.is_empty() && parts.query.is_none() && parts.fragment.is_none();
     let typed_host = (is_bare && form == HostForm::ListedName).then(|| text.to_owned());
@@ -167,10 +158,7 @@ fn parse_typed_host(text: &str) -> Option<Result<TypedAddress, String>> {
 fn find_host_form(authority: &str) -> Option<HostForm> {
     if let Some(inside) = authority.strip_prefix('[') {
         let (address, _) = inside.split_once(']')?;
-        return address
-            .parse::<Ipv6Addr>()
-            .is_ok()
-            .then_some(HostForm::Explicit);
+        return address.parse::<Ipv6Addr>().is_ok().then_some(HostForm::Explicit);
     }
     let (host, port) = match authority.split_once(':') {
         Some((host, port)) => (host, Some(port)),
@@ -188,15 +176,12 @@ fn find_host_form(authority: &str) -> Option<HostForm> {
         return Some(HostForm::Explicit);
     }
     let (_, last) = name.rsplit_once('.')?;
-    TLDS.binary_search(&last)
-        .is_ok()
-        .then_some(HostForm::ListedName)
+    TLDS.binary_search(&last).is_ok().then_some(HostForm::ListedName)
 }
 
 // The digits test comes first, since a `u16` parses from `+80`
 fn is_port(text: &str) -> bool {
-    text.bytes().all(|byte| byte.is_ascii_digit())
-        && text.parse::<u16>().is_ok_and(|port| port != 0)
+    text.bytes().all(|byte| byte.is_ascii_digit()) && text.parse::<u16>().is_ok_and(|port| port != 0)
 }
 
 fn find_local_path(text: &str) -> Result<Option<PathBuf>, String> {
@@ -241,8 +226,7 @@ fn decode_file_path(rest: &str, text: &str) -> Result<String, String> {
     };
     let refusal = || format!("{text} is not a file address that nak opens");
     let has_escaped_separator = ESCAPED_SEPARATORS.iter().any(|escape| {
-        (path.as_bytes().windows(escape.len()))
-            .any(|window| window.eq_ignore_ascii_case(escape.as_bytes()))
+        (path.as_bytes().windows(escape.len())).any(|window| window.eq_ignore_ascii_case(escape.as_bytes()))
     });
     if has_escaped_separator {
         return Err(refusal());
@@ -283,13 +267,11 @@ fn find_drive_or_scheme_hint(text: &str) -> Option<String> {
 
 fn has_nak_suffix(bytes: &[u8]) -> bool {
     let suffix = NAK_FILE_SUFFIX.as_bytes();
-    (bytes.len().checked_sub(suffix.len()))
-        .is_some_and(|start| bytes[start..].eq_ignore_ascii_case(suffix))
+    (bytes.len().checked_sub(suffix.len())).is_some_and(|start| bytes[start..].eq_ignore_ascii_case(suffix))
 }
 
 fn is_path_form(text: &str) -> bool {
-    let starts_with_any =
-        |prefixes: &[&str]| prefixes.iter().any(|prefix| text.starts_with(prefix));
+    let starts_with_any = |prefixes: &[&str]| prefixes.iter().any(|prefix| text.starts_with(prefix));
     let is_windows_form = match text.as_bytes() {
         [drive, b':', separator, ..] => drive.is_ascii_alphabetic() && is_separator(*separator),
         _ => starts_with_any(&["\\", ".\\", "..\\"]),
@@ -307,16 +289,12 @@ fn is_shared_or_device_path(path: &str) -> bool {
 }
 
 fn is_new_device_path(given: &Path, absolute: &Path) -> bool {
-    let is_device = |path: &Path| {
-        (path.as_os_str().as_encoded_bytes()).starts_with(DEVICE_NAMESPACE.as_bytes())
-    };
+    let is_device = |path: &Path| (path.as_os_str().as_encoded_bytes()).starts_with(DEVICE_NAMESPACE.as_bytes());
     is_device(absolute) && !is_device(given)
 }
 
 fn has_colon_before_path(text: &str) -> bool {
-    text.split('/')
-        .next()
-        .is_some_and(|authority| authority.contains(':'))
+    text.split('/').next().is_some_and(|authority| authority.contains(':'))
 }
 
 // One letter before a colon is a drive of Windows

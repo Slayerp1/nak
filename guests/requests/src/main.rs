@@ -49,11 +49,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
         app.fed[app.fed_len..app.fed_len + len].copy_from_slice(&text[..len]);
         app.fed_len += len;
     }
-    let items = app
-        .items
-        .data()
-        .and_then(|data| data.text())
-        .unwrap_or("loading");
+    let items = app.items.data().and_then(|data| data.text()).unwrap_or("loading");
     ui.text_copy(Style::new(), items);
     let big = app.big.data().map_or(0, |data| data.bytes().len() as u32);
     ui.text(Style::new(), ("big ", big));

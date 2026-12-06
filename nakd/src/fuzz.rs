@@ -80,9 +80,7 @@ impl TcpCore {
     pub fn play(&self, data: &[u8]) {
         let router = Router::new()
             .query("/feed", |_| Ok(Reply::text("feed")))
-            .action("/pay/:id", |request| {
-                Ok(Reply::bytes(request.body().clone()))
-            });
+            .action("/pay/:id", |request| Ok(Reply::bytes(request.body().clone())));
         let configs = ServerConfigs::build(
             &self.site,
             &build_test_sizing(&self.site.limits),
@@ -92,10 +90,7 @@ impl TcpCore {
         .unwrap();
         let mut run = CoreRun::new(&self.site, configs);
         let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), CLIENT_PORT);
-        let id = run
-            .core
-            .accept_tcp(remote, run.now)
-            .expect("a first connection");
+        let id = run.core.accept_tcp(remote, run.now).expect("a first connection");
         let config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
         let name = ServerName::try_from(SERVER_NAME).unwrap();
         let mut tls = ClientConnection::new(config, name).unwrap();
@@ -132,14 +127,8 @@ impl TcpCore {
         run.now += CLOSE_AFTER;
         run.core.handle_timeout(run.now);
         run.drain_jobs();
-        assert_eq!(
-            run.core.poll_tcp_bytes(id, &mut Vec::new(), run.now),
-            TcpState::Closed
-        );
-        assert_eq!(
-            run.configs.shared.collect_counters(),
-            CounterSnapshot::default()
-        );
+        assert_eq!(run.core.poll_tcp_bytes(id, &mut Vec::new(), run.now), TcpState::Closed);
+        assert_eq!(run.configs.shared.collect_counters(), CounterSnapshot::default());
     }
 }
 

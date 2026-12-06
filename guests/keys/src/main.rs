@@ -2,11 +2,11 @@
 #![no_main]
 
 use nak_sdk::{
-    Frame, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, Style, TextBuffer, Tone, Ui, id, key,
-    nak_main,
+    Frame, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, Style, TextBuffer, Tone, Ui, id, key, nak_main,
 };
 
-const HINT: &str = "Click here or press Enter to send the keys and the mouse to this pane, and hold Esc to take them back.";
+const HINT: &str =
+    "Click here or press Enter to send the keys and the mouse to this pane, and hold Esc to take them back.";
 const INPUT_LINE: u64 = id("input_line");
 const HOVERED_LABEL: &str = "pointer on the input line";
 const NOT_HOVERED_LABEL: &str = "pointer off the input line";
@@ -74,12 +74,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     // === Step 2. Request host capture and emit the UI tree ===
     ui.request_capture();
     let theme = ui.theme;
-    let page = Style::new()
-        .expand_w()
-        .expand_h()
-        .pad(16)
-        .gap(12)
-        .bg(theme.bg);
+    let page = Style::new().expand_w().expand_h().pad(16).gap(12).bg(theme.bg);
     ui.container(page, |ui| {
         ui.text(Style::new().font_size(20), "Keys");
         let hint = ui.style_text_muted().wrap().expand_w();
@@ -132,18 +127,13 @@ fn read_input(frame: &Frame, app: &mut App) {
         } else if let Some(wheel) = event.wheel() {
             app.wheel = app.wheel.wrapping_add(wheel.dy_subpx);
         } else if let Some(text) = event.text_committed() {
-            app.typed
-                .set(frame.read_input_text(text.text_offset, text.text_len));
+            app.typed.set(frame.read_input_text(text.text_offset, text.text_len));
         }
     }
 }
 
 fn pick_tone(is_held: bool) -> Tone {
-    if is_held {
-        Tone::Success
-    } else {
-        Tone::Neutral
-    }
+    if is_held { Tone::Success } else { Tone::Neutral }
 }
 
 nak_main!(

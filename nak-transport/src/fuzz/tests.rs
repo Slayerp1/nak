@@ -25,8 +25,8 @@ fn replay_corpus(targets: &[Target]) {
     };
     for &(target, check) in targets {
         let folder = Path::new(&corpus).join(target);
-        let entries = fs::read_dir(&folder)
-            .unwrap_or_else(|error| panic!("{} cannot be read: {error}", folder.display()));
+        let entries =
+            fs::read_dir(&folder).unwrap_or_else(|error| panic!("{} cannot be read: {error}", folder.display()));
         let mut count = 0;
         for entry in entries {
             let path = entry.unwrap().path();

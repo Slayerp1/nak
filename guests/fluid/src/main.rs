@@ -2,9 +2,8 @@
 #![no_main]
 
 use nak_sdk::{
-    Frame, POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP,
-    POINTER_BUTTON_PRIMARY, Paint, SUBPX_PER_UNIT, Style, Tone, Ui, Variant, child_id, id,
-    nak_main, with_alpha,
+    Frame, POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_BUTTON_PRIMARY,
+    Paint, SUBPX_PER_UNIT, Style, Tone, Ui, Variant, child_id, id, nak_main, with_alpha,
 };
 
 const PAGE: u8 = 1;
@@ -60,13 +59,7 @@ const INNER_FLOOR: u16 = 240;
 const INNER_CEIL: u16 = 560;
 
 const SLOT_WIDTHS: [u16; 3] = [240, 380, 520];
-const SIDEBAR_LINKS: [&str; 5] = [
-    "Overview",
-    "Collections",
-    "Recently added",
-    "Shared with me",
-    "Archive",
-];
+const SIDEBAR_LINKS: [&str; 5] = ["Overview", "Collections", "Recently added", "Shared with me", "Archive"];
 const BAR_LINKS: [&str; 3] = ["Browse", "Upload", "Settings"];
 
 const SHOT_WIDTH: u16 = 48;
@@ -223,9 +216,7 @@ fn apply_drag(frame: &Frame, app: &mut App) {
                     }
                 }
             }
-            POINTER_ACTION_UP | POINTER_ACTION_CANCEL
-                if (pointer.buttons & POINTER_BUTTON_PRIMARY) == 0 =>
-            {
+            POINTER_ACTION_UP | POINTER_ACTION_CANCEL if (pointer.buttons & POINTER_BUTTON_PRIMARY) == 0 => {
                 app.drag_handle = 0;
             }
             _ => {}
@@ -267,9 +258,7 @@ fn write_handle_size(app: &mut App, handle: u64, width: i32, height: i32) {
             app.inner_frame_w = app.inner_frame_w.min(max_inner);
         }
         INNER_GRIP => {
-            let max_inner = app.frame_w[3]
-                .saturating_sub(INNER_MARGIN_W)
-                .max(INNER_MIN_W);
+            let max_inner = app.frame_w[3].saturating_sub(INNER_MARGIN_W).max(INNER_MIN_W);
             app.inner_frame_w = width.clamp(INNER_MIN_W.into(), max_inner.into()) as u16;
         }
         _ => {}
@@ -334,11 +323,7 @@ fn write_sidebar(ui: &mut Ui, app: &App) {
         base
     };
     ui.container(side, |ui| {
-        let heading_row = Style::new()
-            .expand_w()
-            .space_between()
-            .center_cross()
-            .gap(4);
+        let heading_row = Style::new().expand_w().space_between().center_cross().gap(4);
         ui.row(heading_row, |ui| {
             let heading = ui.style_text_muted().bold().cq_font_size(14, 18);
             ui.text(heading, "LIBRARY");
@@ -409,19 +394,11 @@ fn write_main_column(ui: &mut Ui, app: &App) {
             });
         });
 
-        let main_body = Style::new()
-            .expand_w()
-            .cq_pad_xy([12, 26], [12, 20])
-            .cq_gap(10, 16);
+        let main_body = Style::new().expand_w().cq_pad_xy([12, 26], [12, 20]).cq_gap(10, 16);
         ui.container(main_body, |ui| {
             let title = Style::new().bold().wrap().expand_w().cq_font_size(22, 36);
             ui.text(title, "One card, three containers, one viewport.");
-            let lede = ui
-                .style_text_muted()
-                .wrap()
-                .expand_w()
-                .max_w(640)
-                .cq_font_size(14, 17);
+            let lede = ui.style_text_muted().wrap().expand_w().max_w(640).cq_font_size(14, 17);
             ui.text(lede, HERO_LEDE);
 
             let tri = Style::new().wrap().expand_w().cq_gap(12, 20);
@@ -438,11 +415,7 @@ fn write_main_column(ui: &mut Ui, app: &App) {
                 .bg(theme.card)
                 .border(theme.border, 1);
             ui.container(verdict_box, |ui| {
-                let text = if app.use_cq {
-                    VERDICT_CQ
-                } else {
-                    VERDICT_FIXED
-                };
+                let text = if app.use_cq { VERDICT_CQ } else { VERDICT_FIXED };
                 let style = ui.style_text_muted().wrap().expand_w().font_size(14);
                 ui.text(style, text);
             });
@@ -487,17 +460,9 @@ fn write_card(ui: &mut Ui) {
             .fit_fill()
             .pixelated();
         ui.pixels(shot, &SHOT_PIXELS, SHOT_WIDTH, SHOT_HEIGHT);
-        let body = Style::new()
-            .expand_w()
-            .cq_pad_xy([4, 10], [2, 8])
-            .cq_gap(4, 10);
+        let body = Style::new().expand_w().cq_pad_xy([4, 10], [2, 8]).cq_gap(4, 10);
         ui.container(body, |ui| {
-            let head = Style::new()
-                .wrap()
-                .expand_w()
-                .space_between()
-                .center_cross()
-                .gap(6);
+            let head = Style::new().wrap().expand_w().space_between().center_cross().gap(6);
             ui.row(head, |ui| {
                 let heading = Style::new().bold().cq_font_size(14, 24);
                 ui.text(heading, "Northern Light");
@@ -515,12 +480,7 @@ fn write_card(ui: &mut Ui) {
                     .cq_radius(5, 10);
                 ui.text(page_badge, "PAGE");
             });
-            let meta = Style::new()
-                .wrap()
-                .expand_w()
-                .space_between()
-                .center_cross()
-                .gap(6);
+            let meta = Style::new().wrap().expand_w().space_between().center_cross().gap(6);
             ui.row(meta, |ui| {
                 let label = ui.style_text_muted().cq_font_size(14, 18);
                 ui.text(label, "Iceland");
@@ -554,22 +514,13 @@ fn write_drawer(ui: &mut Ui) {
         .cq_gap(10, 18);
     ui.container(backdrop, |ui| {
         ui.container(panel, |ui| {
-            let head = Style::new()
-                .expand_w()
-                .space_between()
-                .center_cross()
-                .gap(8);
+            let head = Style::new().expand_w().space_between().center_cross().gap(8);
             ui.row(head, |ui| {
                 let title = Style::new().bold().cq_of(PAGE).cq_font_size(16, 22);
                 ui.text(title, "Northern Light");
                 ui.button(CLOSE_DRAWER, "Close", Variant::Secondary);
             });
-            let copy = ui
-                .style_text_muted()
-                .wrap()
-                .expand_w()
-                .cq_of(PAGE)
-                .cq_font_size(14, 16);
+            let copy = ui.style_text_muted().wrap().expand_w().cq_of(PAGE).cq_font_size(14, 16);
             ui.text(copy, DRAWER_COPY);
             let spec = Style::new()
                 .expand_w()
@@ -590,10 +541,7 @@ fn write_drawer(ui: &mut Ui) {
 }
 
 fn write_playground(ui: &mut Ui, app: &App) {
-    let page = Style::new()
-        .expand_w()
-        .cq_pad_xy([16, 36], [16, 28])
-        .cq_gap(18, 28);
+    let page = Style::new().expand_w().cq_pad_xy([16, 36], [16, 28]).cq_gap(18, 28);
     ui.container(page, |ui| {
         write_squash_section(ui, app);
         write_curves_section(ui, app);
@@ -819,12 +767,7 @@ fn write_nested_section(ui: &mut Ui, app: &App) {
 fn write_section_heading(ui: &mut Ui, title: &str, subtitle: &str) {
     ui.container(Style::new().expand_w().gap(4), |ui| {
         ui.text(Style::new().bold().font_size(18), title);
-        let desc = ui
-            .style_text_muted()
-            .wrap()
-            .expand_w()
-            .max_w(680)
-            .font_size(14);
+        let desc = ui.style_text_muted().wrap().expand_w().max_w(680).font_size(14);
         ui.text(desc, subtitle);
     });
 }
@@ -854,23 +797,15 @@ fn write_draggable_frame(
             .cq_track(floor, ceil)
             .cq_name(track_name);
         ui.container(box_style, |ui| {
-            let meta = Style::new()
-                .expand_w()
-                .space_between()
-                .center_cross()
-                .gap(8);
+            let meta = Style::new().expand_w().space_between().center_cross().gap(8);
             ui.row(meta, |ui| {
                 let tag = Style::new().mono().font_size(14).text_color(theme.text);
                 ui.text(tag, ("track ", floor, "..", ceil));
-                let live = Style::new()
-                    .mono()
-                    .bold()
-                    .font_size(14)
-                    .text_color(if is_dragging {
-                        theme.primary
-                    } else {
-                        theme.text
-                    });
+                let live = Style::new().mono().bold().font_size(14).text_color(if is_dragging {
+                    theme.primary
+                } else {
+                    theme.text
+                });
                 if let Some(height) = corner_height {
                     ui.text(live, (width, "x", height, " px"));
                 } else {

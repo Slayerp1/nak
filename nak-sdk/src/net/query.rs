@@ -8,11 +8,10 @@ use super::payload::{NetError, Payload, TransportError};
 use super::payload_state::{HOLDS_DATA, HOLDS_EMPTY, HOLDS_ERROR_BODY};
 use super::request::{FULL_ARENA_HASH, INVALID_REQUEST_HASH, IntoRequest, Request, WriteError};
 use super::slots::{
-    KIND_QUERY, MARK_CANCEL_PENDING, MARK_KEEPS_DATA, MARK_RESEND, MARK_SECOND_SEND, MARK_STALE,
-    OPTION_CLASS, OPTION_NO_SLOT, OPTION_RESIZE, Room, STATE_ENDED, STATE_IN_FLIGHT, STATE_WAITING,
-    Slot, cancel_op, check_room, claim_slot, fail_with_transport, find_slot, has_deferred_blocks,
-    move_block, read_error, read_frame_us, read_payload, read_slot, release_slot, request_hold,
-    request_next_frame, submit_op, write_slot,
+    KIND_QUERY, MARK_CANCEL_PENDING, MARK_KEEPS_DATA, MARK_RESEND, MARK_SECOND_SEND, MARK_STALE, OPTION_CLASS,
+    OPTION_NO_SLOT, OPTION_RESIZE, Room, STATE_ENDED, STATE_IN_FLIGHT, STATE_WAITING, Slot, cancel_op, check_room,
+    claim_slot, fail_with_transport, find_slot, has_deferred_blocks, move_block, read_error, read_frame_us,
+    read_payload, read_slot, release_slot, request_hold, request_next_frame, submit_op, write_slot,
 };
 use crate::{SinkKey, Ui};
 
@@ -116,8 +115,7 @@ impl Query {
     /// Returns `true` when the held answer arrived over the TCP fallback because QUIC could not reach the server. A
     /// refresh that fails keeps the mark of the answer that stays on screen.
     pub fn is_degraded(&self) -> bool {
-        self.find()
-            .is_some_and(|index| read_slot(index).payload.is_degraded())
+        self.find().is_some_and(|index| read_slot(index).payload.is_degraded())
     }
 
     fn find(&self) -> Option<usize> {
@@ -187,8 +185,7 @@ impl Query {
         } else {
             wanted
         };
-        let fits_data = slot.payload.holds() == HOLDS_EMPTY
-            || slot.payload.len() <= calculate_class_size(class);
+        let fits_data = slot.payload.holds() == HOLDS_EMPTY || slot.payload.len() <= calculate_class_size(class);
         let moves = !has_op && !fits_class(usize::from(slot.class), class) && fits_data;
         if (slot.block == 0 || moves) && !move_block(&mut slot, class) {
             sink.rewind(high);

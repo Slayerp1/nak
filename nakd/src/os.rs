@@ -72,8 +72,7 @@ fn has_allocator_setting(vars: impl Iterator<Item = (String, String)>) -> bool {
         name == "MALLOC_MMAP_THRESHOLD_"
             || name == "MALLOC_TRIM_THRESHOLD_"
             || (name == "GLIBC_TUNABLES"
-                && (value.contains("glibc.malloc.mmap_threshold")
-                    || value.contains("glibc.malloc.trim_threshold")))
+                && (value.contains("glibc.malloc.mmap_threshold") || value.contains("glibc.malloc.trim_threshold")))
     })
 }
 

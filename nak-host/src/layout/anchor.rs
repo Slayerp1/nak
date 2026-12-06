@@ -34,9 +34,7 @@ impl LayoutSolver {
             self.place_again(placed);
         }
         let outcome = self.apply_scroll_target(scrolls, placed);
-        let moves = outcome
-            .as_ref()
-            .map_or(&[][..], |outcome| &outcome.moves[..]);
+        let moves = outcome.as_ref().map_or(&[][..], |outcome| &outcome.moves[..]);
         let field_index = focused_field.and_then(|focus| self.find_field_index(focus.id));
         for at in 0..self.frame.scroll_containers.len() {
             let record = self.frame.scroll_containers[at];
@@ -75,8 +73,7 @@ impl LayoutSolver {
             let Some(index) = self.find_anchored_element(container, anchor) else {
                 continue;
             };
-            let content_y =
-                self.calculate_anchor_content_y(container, index, record.offset[VERTICAL]);
+            let content_y = self.calculate_anchor_content_y(container, index, record.offset[VERTICAL]);
             let delta = content_y - i64::from(anchor.content_y);
             let max = self.calculate_max_scroll(&record)[VERTICAL];
             let offset = (i64::from(base) + delta).clamp(0, max.into()) as i32;
@@ -143,10 +140,7 @@ impl LayoutSolver {
             position += 1;
             let rect = self.read_box(index);
             let flags = elem.layout_flags;
-            if (flags & PLACEMENT_MASK) != 0
-                || self.frame.has_flow_offset(index)
-                || !meets_port(rect, port)
-            {
+            if (flags & PLACEMENT_MASK) != 0 || self.frame.has_flow_offset(index) || !meets_port(rect, port) {
                 position = skip_visible_subtree(elements, visible, position, index);
                 continue;
             }
@@ -173,10 +167,7 @@ impl LayoutSolver {
             let elem = &elements[index];
             let rect = self.read_box(index);
             let flags = elem.layout_flags;
-            if (flags & PLACEMENT_MASK) != 0
-                || self.frame.has_flow_offset(index)
-                || !meets_port(rect, port)
-            {
+            if (flags & PLACEMENT_MASK) != 0 || self.frame.has_flow_offset(index) || !meets_port(rect, port) {
                 index = self.find_next_in_walk(index, false, bound);
                 continue;
             }
@@ -221,26 +212,17 @@ impl LayoutSolver {
     fn find_anchored_element(&self, container: usize, anchor: Anchor) -> Option<usize> {
         let elements = self.frame.elements();
         let stored = anchor.index as usize;
-        if elements
-            .get(stored)
-            .is_some_and(|elem| elem.id == anchor.id)
-            && self.is_walked_by(container, stored)
-        {
+        if elements.get(stored).is_some_and(|elem| elem.id == anchor.id) && self.is_walked_by(container, stored) {
             return Some(stored);
         }
         let mut index = container + 1;
         while index < elements.len() && elements[index].parent_idx as usize >= container {
             let flags = elements[index].layout_flags;
             let has_flow_offset = self.frame.has_flow_offset(index);
-            if (flags & (PLACEMENT_MASK | HOST_HIDDEN)) == 0
-                && !has_flow_offset
-                && elements[index].id == anchor.id
-            {
+            if (flags & (PLACEMENT_MASK | HOST_HIDDEN)) == 0 && !has_flow_offset && elements[index].id == anchor.id {
                 return Some(index);
             }
-            index = if (flags & (PLACEMENT_MASK | LAYOUT_SCROLL_Y | HOST_HIDDEN)) != 0
-                || has_flow_offset
-            {
+            index = if (flags & (PLACEMENT_MASK | LAYOUT_SCROLL_Y | HOST_HIDDEN)) != 0 || has_flow_offset {
                 find_subtree_end(elements, index)
             } else {
                 index + 1
@@ -259,9 +241,7 @@ impl LayoutSolver {
         }
         let mut at = elements[index].parent_idx as usize;
         while at > container {
-            if (elements[at].layout_flags & (PLACEMENT_MASK | LAYOUT_SCROLL_Y)) != 0
-                || self.frame.has_flow_offset(at)
-            {
+            if (elements[at].layout_flags & (PLACEMENT_MASK | LAYOUT_SCROLL_Y)) != 0 || self.frame.has_flow_offset(at) {
                 return false;
             }
             at = elements[at].parent_idx as usize;
@@ -297,12 +277,7 @@ pub(super) fn find_subtree_end(elements: &[UiElement], index: usize) -> usize {
         .unwrap_or(elements.len())
 }
 
-fn skip_visible_subtree(
-    elements: &[UiElement],
-    visible: &[u32],
-    mut position: usize,
-    index: usize,
-) -> usize {
+fn skip_visible_subtree(elements: &[UiElement], visible: &[u32], mut position: usize, index: usize) -> usize {
     while visible
         .get(position)
         .is_some_and(|&next| elements[next as usize].parent_idx as usize >= index)

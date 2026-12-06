@@ -21,10 +21,7 @@ pub enum ResolvedTarget {
 
 /// `base` is the address and the slug of the guest of the link, which a route of the app and a path of its server need.
 /// A page of the Host does not have one, so its links name whole addresses.
-pub fn resolve_target(
-    base: Option<(&GuestAddress, &str)>,
-    target: &str,
-) -> Result<ResolvedTarget, String> {
+pub fn resolve_target(base: Option<(&GuestAddress, &str)>, target: &str) -> Result<ResolvedTarget, String> {
     let refused = |reason: &str| format!("the link target \"{}\" {reason}", escape_target(target));
     match (parse_link_target(target), base) {
         (LinkKind::Route(_) | LinkKind::App(_), None) => Err(refused(
@@ -33,9 +30,9 @@ pub fn resolve_target(
         (LinkKind::Route(parts), Some(base)) => resolve_route(base, parts)
             .map(ResolvedTarget::Nak)
             .ok_or_else(|| refused("is not a valid route")),
-        (LinkKind::App(_), Some((GuestAddress::File { .. }, _))) => Err(refused(
-            "names a path of a server, and a local file does not have one",
-        )),
+        (LinkKind::App(_), Some((GuestAddress::File { .. }, _))) => {
+            Err(refused("names a path of a server, and a local file does not have one"))
+        }
         (LinkKind::App(parts), Some((GuestAddress::Remote(remote), _))) => {
             let address = remote
                 .with_guest_route("", &parts.to_string())
@@ -43,8 +40,7 @@ pub fn resolve_target(
             Ok(ResolvedTarget::Nak(GuestAddress::Remote(address)))
         }
         (LinkKind::Remote(text), _) => {
-            let address =
-                RemoteAddress::parse(text).map_err(|error| refused(&escape_target(&error)))?;
+            let address = RemoteAddress::parse(text).map_err(|error| refused(&escape_target(&error)))?;
             Ok(ResolvedTarget::Nak(GuestAddress::Remote(address)))
         }
         (LinkKind::Other, _) => parse_external_target(target)
@@ -54,18 +50,12 @@ pub fn resolve_target(
 }
 
 /// Resolves relative route `parts` against `base` (`(address, slug)`), returning `None` if the joined route is invalid.
-pub fn resolve_route(
-    (address, slug): (&GuestAddress, &str),
-    parts: RouteParts<'_>,
-) -> Option<GuestAddress> {
+pub fn resolve_route((address, slug): (&GuestAddress, &str), parts: RouteParts<'_>) -> Option<GuestAddress> {
     match address {
         GuestAddress::Remote(remote) => {
             let route = remote.format_guest_route(slug).unwrap_or_default();
             let joined = join_route(&route, parts);
-            remote
-                .with_guest_route(slug, &joined)
-                .ok()
-                .map(GuestAddress::Remote)
+            remote.with_guest_route(slug, &joined).ok().map(GuestAddress::Remote)
         }
         GuestAddress::File { path, route } => {
             let joined = join_route(route, parts);

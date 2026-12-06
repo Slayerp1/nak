@@ -6,8 +6,8 @@ use mio::Poll;
 use nak_abi::wire::MAX_SQE_SEND_BYTES_PER_FRAME;
 
 use super::memory::{
-    build_shared_with_polls, count_parked_bodies, fill_memory_of_another_ip, fill_share_of_address,
-    find_exchange, find_ip, read_wakes,
+    build_shared_with_polls, count_parked_bodies, fill_memory_of_another_ip, fill_share_of_address, find_exchange,
+    find_ip, read_wakes,
 };
 use super::upstreams::{Client, Key, Link, Seen};
 use super::*;
@@ -43,11 +43,7 @@ fn two_releases_past_the_value_of_one_head_wake_its_thread_once_and_a_head_that_
     assert_eq!(read_wakes(&mut polls), [false, true]);
     assert!(!shared.is_head_active(Gate::Read));
     holder.sync_memory(900, 0);
-    assert_eq!(
-        read_wakes(&mut polls),
-        [false, false],
-        "the first release took the bit"
-    );
+    assert_eq!(read_wakes(&mut polls), [false, false], "the first release took the bit");
     holder.sync_memory(1100, 0);
     {
         let line = shared.lock_line(Gate::Read);
@@ -83,11 +79,7 @@ fn a_release_before_the_second_read_of_an_install_or_after_its_bit_wakes_the_thr
     let late = park_in_server_line(&shared, 0, IpKey::V4(9), AskTest::Read);
     assert_eq!(read_wakes(&mut polls), [false, false]);
     holder.sync_memory(1000, 0);
-    assert_eq!(
-        read_wakes(&mut polls),
-        [true, false],
-        "a release after the bit"
-    );
+    assert_eq!(read_wakes(&mut polls), [true, false], "a release after the bit");
     drop(late);
 }
 
@@ -113,11 +105,7 @@ fn a_read_beside_16_mib_waiting_at_24_mib_wakes_at_27_5_mib_and_a_start_of_16_mi
         let mut holder = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
         holder.sync_memory(used, waiting);
         let head = park_in_server_line(&shared, 1, IpKey::V4(9), test);
-        assert_eq!(
-            read_wakes(&mut polls),
-            [false, false],
-            "{gate:?} the head waits"
-        );
+        assert_eq!(read_wakes(&mut polls), [false, false], "{gate:?} the head waits");
         holder.sync_memory(freed, waiting);
         assert_eq!(read_wakes(&mut polls), [false, true], "{gate:?}");
         drop(head);
@@ -187,16 +175,11 @@ fn the_wake_values_of_a_head_equal_its_test_on_random_states_of_the_cap_the_need
             .all(|&kind| passes[kind] > 0 && passes[kind] < per_kind),
         "{passes:?}"
     );
-    assert_eq!(
-        (passes[3], passes[5]),
-        (0, 0),
-        "a head whose slots are taken"
-    );
+    assert_eq!((passes[3], passes[5]), (0, 0), "a head whose slots are taken");
 }
 
 #[test]
-fn a_thread_that_serves_its_head_installs_the_head_of_another_thread_and_wakes_it_when_it_passes_already()
- {
+fn a_thread_that_serves_its_head_installs_the_head_of_another_thread_and_wakes_it_when_it_passes_already() {
     let mut harness = Harness::new();
     harness.dir.write("small.txt", b"small-ok");
     let request = build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", 0);
@@ -211,13 +194,7 @@ fn a_thread_that_serves_its_head_installs_the_head_of_another_thread_and_wakes_i
     let second_key = second.send(&mut harness, &request);
     mem::swap(&mut harness.core, &mut other);
     read_wakes(&mut polls);
-    assert_eq!(
-        (
-            shared.line_count(Gate::Open),
-            shared.head_worker(Gate::Open)
-        ),
-        (2, 0)
-    );
+    assert_eq!((shared.line_count(Gate::Open), shared.head_worker(Gate::Open)), (2, 0));
     slots.pop();
     assert_eq!(read_wakes(&mut polls), [true, false], "a slot that frees");
 
@@ -240,10 +217,7 @@ fn a_thread_that_serves_its_head_installs_the_head_of_another_thread_and_wakes_i
     );
     mem::swap(&mut harness.core, &mut other);
     harness.core.resume_memory_paused(harness.now);
-    assert!(matches!(
-        second.read(&mut harness, second_key),
-        Seen::Done(_)
-    ));
+    assert!(matches!(second.read(&mut harness, second_key), Seen::Done(_)));
     mem::swap(&mut harness.core, &mut other);
     assert_eq!(shared.line_count(Gate::Open), 0);
     assert_eq!(shared.head_worker(Gate::Open), usize::MAX);
@@ -256,11 +230,7 @@ fn a_thread_that_serves_its_head_installs_the_head_of_another_thread_and_wakes_i
     mem::swap(&mut harness.core, &mut other);
     read_wakes(&mut polls);
     slots.pop();
-    assert_eq!(
-        read_wakes(&mut polls),
-        [true, false],
-        "the first slot takes the bit"
-    );
+    assert_eq!(read_wakes(&mut polls), [true, false], "the first slot takes the bit");
     slots.pop();
     assert_eq!(
         read_wakes(&mut polls),
@@ -268,18 +238,11 @@ fn a_thread_that_serves_its_head_installs_the_head_of_another_thread_and_wakes_i
         "the second slot finds the bit taken"
     );
     harness.core.resume_memory_paused(harness.now);
-    assert_eq!(
-        read_wakes(&mut polls),
-        [false, true],
-        "the head that passes already"
-    );
+    assert_eq!(read_wakes(&mut polls), [false, true], "the head that passes already");
     assert!(matches!(first.read(&mut harness, third_key), Seen::Done(_)));
     mem::swap(&mut harness.core, &mut other);
     harness.core.resume_memory_paused(harness.now);
-    assert!(matches!(
-        second.read(&mut harness, fourth_key),
-        Seen::Done(_)
-    ));
+    assert!(matches!(second.read(&mut harness, fourth_key), Seen::Done(_)));
     harness.core.tcp.clear();
     mem::swap(&mut harness.core, &mut other);
     drop(slots);
@@ -294,13 +257,7 @@ fn with_12_mib_free_a_head_of_16_mib_whose_peer_leaves_hands_the_line_to_an_ask_
     let mut polls = register_polls(&shared, TEST_IO_WORKERS);
     let mut other = ServerCore::new(harness.catalog.clone(), &harness.configs, 1, true);
     let filler = fill_memory_of_another_ip(&harness, 12 << 20);
-    let large = build_request(
-        WIRE_OP_ACTION,
-        b"",
-        b"/up",
-        b"",
-        MAX_SQE_SEND_BYTES_PER_FRAME,
-    );
+    let large = build_request(WIRE_OP_ACTION, b"", b"/up", b"", MAX_SQE_SEND_BYTES_PER_FRAME);
     let small = build_upload(WIRE_OP_ACTION, b"/up", &vec![2u8; STATIC_CHUNK_SIZE]);
 
     mem::swap(&mut harness.core, &mut other);
@@ -339,8 +296,7 @@ fn with_12_mib_free_a_head_of_16_mib_whose_peer_leaves_hands_the_line_to_an_ask_
 #[test]
 fn a_release_of_an_address_wakes_the_threads_on_its_bit_where_each_finds_its_asks_and_a_release_of_another_address_wakes_none()
  {
-    let mut harness =
-        Harness::with_workers(ServerLimits::default(), Router::new(), &[], MASK_WORKERS);
+    let mut harness = Harness::with_workers(ServerLimits::default(), Router::new(), &[], MASK_WORKERS);
     harness.dir.write("small.txt", b"small-ok");
     let request = build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", 0);
     let shared = harness.core.shared().clone();
@@ -364,11 +320,7 @@ fn a_release_of_an_address_wakes_the_threads_on_its_bit_where_each_finds_its_ask
     let mut first_filler = fill(first_addr);
     let one_key = on_one.send(&mut harness, &request);
     mem::swap(&mut harness.core, &mut cores[0]);
-    assert_eq!(
-        shared.line_count(Gate::Open),
-        0,
-        "the address holds the ask"
-    );
+    assert_eq!(shared.line_count(Gate::Open), 0, "the address holds the ask");
     read_wakes(&mut polls);
     let mut quiet = fill(quiet_addr);
     quiet.sync_memory(0, 0);
@@ -393,10 +345,7 @@ fn a_release_of_an_address_wakes_the_threads_on_its_bit_where_each_finds_its_ask
     first_filler.sync_memory(0, 0);
     assert_eq!(woken(&mut polls), [0, 64], "threads 0 and 64 on one bit");
     harness.core.resume_memory_paused(harness.now);
-    assert!(matches!(
-        on_zero.read(&mut harness, zero_key),
-        Seen::Done(_)
-    ));
+    assert!(matches!(on_zero.read(&mut harness, zero_key), Seen::Done(_)));
     mem::swap(&mut harness.core, &mut cores[1]);
     harness.core.resume_memory_paused(harness.now);
     assert_eq!(
@@ -427,18 +376,10 @@ fn a_release_that_fits_a_parked_ask_of_one_thread_serves_the_small_head_of_anoth
     let mut polls = register_polls(&shared, TEST_IO_WORKERS);
     let mut other = ServerCore::new(harness.catalog.clone(), &harness.configs, 1, true);
     let mut filler = fill_memory_of_another_ip(&harness, 0);
-    let large = build_request(
-        WIRE_OP_ACTION,
-        b"",
-        b"/up",
-        b"",
-        MAX_SQE_SEND_BYTES_PER_FRAME,
-    );
+    let large = build_request(WIRE_OP_ACTION, b"", b"/up", b"", MAX_SQE_SEND_BYTES_PER_FRAME);
     let small = build_upload(WIRE_OP_ACTION, b"/up", &[2u8; 1024]);
     let mut hostile: Vec<Client> = (0..4)
-        .map(|host| {
-            Client::connect_at(&mut harness, Transport::Tcp, ipv4_client(70 + host, 57_000))
-        })
+        .map(|host| Client::connect_at(&mut harness, Transport::Tcp, ipv4_client(70 + host, 57_000)))
         .collect();
     for client in &mut hostile {
         client.send_open(&mut harness, &large);
@@ -447,13 +388,7 @@ fn a_release_that_fits_a_parked_ask_of_one_thread_serves_the_small_head_of_anoth
     let mut honest = Client::connect_at(&mut harness, Transport::Tcp, ipv4_client(80, 57_100));
     let key = honest.send(&mut harness, &small);
     mem::swap(&mut harness.core, &mut other);
-    assert_eq!(
-        (
-            shared.line_count(Gate::Body),
-            shared.head_worker(Gate::Body)
-        ),
-        (5, 1)
-    );
+    assert_eq!((shared.line_count(Gate::Body), shared.head_worker(Gate::Body)), (5, 1));
     harness.now += WINDOW_LEN;
     harness.core.handle_timeout(harness.now);
     assert!(shared.has_running_clock());
@@ -477,10 +412,7 @@ fn a_release_that_fits_a_parked_ask_of_one_thread_serves_the_small_head_of_anoth
     harness.core.resume_memory_paused(harness.now);
     assert_eq!(count_parked_bodies(&harness), 4);
     assert_eq!(
-        (
-            shared.line_count(Gate::Body),
-            shared.head_worker(Gate::Body)
-        ),
+        (shared.line_count(Gate::Body), shared.head_worker(Gate::Body)),
         (5, 1),
         "the resume of the thread that runs first leaves the bytes to the head"
     );
@@ -524,33 +456,18 @@ fn a_thread_whose_pass_frees_16_mib_leaves_them_to_the_small_head_of_another_thr
         let mut polls = register_polls(&shared, TEST_IO_WORKERS);
         let mut other = ServerCore::new(harness.catalog.clone(), &harness.configs, 1, true);
         let mut stalled = Client::connect_at(&mut harness, transport, ipv4_client(70, 57_000));
-        let stalled_key = stalled.send(
-            &mut harness,
-            &build_request(WIRE_OP_QUERY, b"", b"/big", b"", 0),
-        );
+        let stalled_key = stalled.send(&mut harness, &build_request(WIRE_OP_QUERY, b"", b"/big", b"", 0));
         let mut filler = shared.admit_tcp(IpKey::V4(9), harness.now).unwrap();
         filler.sync_memory(cap - ROOM_UNDER_SMALL - shared.memory_used(), 0);
         let mut hostile = Client::connect_at(&mut harness, transport, ipv4_client(71, 57_000));
-        let large = build_request(
-            WIRE_OP_ACTION,
-            b"",
-            b"/up",
-            b"",
-            MAX_SQE_SEND_BYTES_PER_FRAME,
-        );
+        let large = build_request(WIRE_OP_ACTION, b"", b"/up", b"", MAX_SQE_SEND_BYTES_PER_FRAME);
         hostile.send_open(&mut harness, &large);
         mem::swap(&mut harness.core, &mut other);
         let mut honest = Client::connect_at(&mut harness, transport, ipv4_client(80, 57_100));
-        let key = honest.send(
-            &mut harness,
-            &build_upload(WIRE_OP_ACTION, b"/up", &[2u8; 1024]),
-        );
+        let key = honest.send(&mut harness, &build_upload(WIRE_OP_ACTION, b"/up", &[2u8; 1024]));
         mem::swap(&mut harness.core, &mut other);
         assert_eq!(
-            (
-                shared.line_count(Gate::Body),
-                shared.head_worker(Gate::Body)
-            ),
+            (shared.line_count(Gate::Body), shared.head_worker(Gate::Body)),
             (2, 1),
             "{transport:?}"
         );
@@ -559,13 +476,7 @@ fn a_thread_whose_pass_frees_16_mib_leaves_them_to_the_small_head_of_another_thr
             .quic
             .values()
             .flat_map(|peer| peer.exchanges.values())
-            .chain(
-                harness
-                    .core
-                    .tcp
-                    .values()
-                    .flat_map(|peer| peer.exchanges.values()),
-            )
+            .chain(harness.core.tcp.values().flat_map(|peer| peer.exchanges.values()))
             .find_map(Exchange::find_ask_test)
             .map(|test| test.read_need())
             .unwrap();
@@ -575,10 +486,7 @@ fn a_thread_whose_pass_frees_16_mib_leaves_them_to_the_small_head_of_another_thr
             harness.core.handle_timeout(harness.now);
         }
         assert!(
-            matches!(
-                stalled.read(&mut harness, stalled_key),
-                Seen::Reset(_, ERR_BUSY)
-            ),
+            matches!(stalled.read(&mut harness, stalled_key), Seen::Reset(_, ERR_BUSY)),
             "{transport:?} the pass at 3 G resets the stalled reply"
         );
         assert!(
@@ -587,10 +495,7 @@ fn a_thread_whose_pass_frees_16_mib_leaves_them_to_the_small_head_of_another_thr
         );
         assert_eq!(count_parked_bodies(&harness), 1, "{transport:?}");
         assert_eq!(
-            (
-                shared.line_count(Gate::Body),
-                shared.head_worker(Gate::Body)
-            ),
+            (shared.line_count(Gate::Body), shared.head_worker(Gate::Body)),
             (2, 1),
             "{transport:?}"
         );
@@ -652,8 +557,7 @@ fn an_address_that_refuses_its_front_ask_holds_its_younger_ask_of_that_thread_wi
 }
 
 #[test]
-fn a_resume_beside_512_peers_held_at_their_address_tries_no_ask_at_a_gate_on_quic_and_in_the_credit_pause_on_tcp()
- {
+fn a_resume_beside_512_peers_held_at_their_address_tries_no_ask_at_a_gate_on_quic_and_in_the_credit_pause_on_tcp() {
     let limits = ServerLimits {
         max_memory_bytes: 512 << 20,
         max_connections: 16_384,
@@ -669,8 +573,7 @@ fn a_resume_beside_512_peers_held_at_their_address_tries_no_ask_at_a_gate_on_qui
         let mut fillers = Vec::new();
         let mut clients = Vec::new();
         for host in 0..HELD_ADDRESSES {
-            let addresses =
-                (0..HELD_PEERS_PER_ADDRESS).map(|port| ipv4_client(100 + host, 58_000 + port));
+            let addresses = (0..HELD_PEERS_PER_ADDRESS).map(|port| ipv4_client(100 + host, 58_000 + port));
             let mut held: Vec<Client> = addresses
                 .map(|addr| Client::connect_at(&mut harness, transport, addr))
                 .collect();
@@ -708,8 +611,7 @@ fn a_resume_beside_512_peers_held_at_their_address_tries_no_ask_at_a_gate_on_qui
 }
 
 #[test]
-fn each_path_that_ends_a_parked_body_takes_its_ask_out_of_the_line_of_the_server_and_of_its_address()
- {
+fn each_path_that_ends_a_parked_body_takes_its_ask_out_of_the_line_of_the_server_and_of_its_address() {
     let parked = build_request(WIRE_OP_ACTION, b"", b"/up", b"", 1 << 20);
     let paths = [
         (Transport::Quic, Ending::Stop),
@@ -729,9 +631,7 @@ fn each_path_that_ends_a_parked_body_takes_its_ask_out_of_the_line_of_the_server
             let shared = harness.core.shared().clone();
             let mut client = Client::connect(&mut harness, transport);
             let mut filler = if is_at_address {
-                shared
-                    .admit_tcp(IpKey::from_ip(CLIENT.ip()), harness.now)
-                    .unwrap()
+                shared.admit_tcp(IpKey::from_ip(CLIENT.ip()), harness.now).unwrap()
             } else {
                 shared.admit_tcp(IpKey::V4(9), harness.now).unwrap()
             };
@@ -757,16 +657,13 @@ fn each_path_that_ends_a_parked_body_takes_its_ask_out_of_the_line_of_the_server
                 (Ending::Stop, _) => client.stop(&mut harness, key, ERR_CANCELLED),
                 (Ending::Reset, _) => client.reset_request(&mut harness, key),
                 (Ending::Close, Link::Quic(quic)) => {
-                    quic.connection
-                        .close(harness.now, VarInt::from_u32(0), Bytes::new());
+                    quic.connection.close(harness.now, VarInt::from_u32(0), Bytes::new());
                     harness.pump_quic(quic);
                 }
                 (Ending::TlsError, Link::Tcp(tcp, _)) => {
-                    harness.core.handle_tcp_bytes(
-                        tcp.id,
-                        &[0x17, 0x03, 0x03, 0x00, 0x01, 0xff],
-                        harness.now,
-                    );
+                    harness
+                        .core
+                        .handle_tcp_bytes(tcp.id, &[0x17, 0x03, 0x03, 0x00, 0x01, 0xff], harness.now);
                 }
                 (Ending::Removal, Link::Tcp(tcp, _)) => {
                     harness.core.handle_tcp_eof(tcp.id, harness.now);
@@ -808,9 +705,7 @@ fn an_ask_held_at_its_address_is_served_at_the_next_tick_once_the_bound_of_its_r
         let ip_cap = shared.rules().ip_cap;
         let address = ipv4_client(20, 50_000);
         let mut held = Client::connect_at(&mut harness, transport, address);
-        let mut downloads = shared
-            .admit_tcp(IpKey::from_ip(address.ip()), harness.now)
-            .unwrap();
+        let mut downloads = shared.admit_tcp(IpKey::from_ip(address.ip()), harness.now).unwrap();
         downloads.sync_memory(ip_cap - (32 << 10), 0);
         let query = build_request(WIRE_OP_QUERY, b"", b"/r", b"", 0);
         let key = held.send(&mut harness, &query);
@@ -844,9 +739,7 @@ fn a_job_that_raises_the_bound_of_a_route_past_half_the_cap_and_drops_its_slot_b
         ..ServerLimits::default()
     });
     let cap = shared.rules().cap;
-    let jobs: Vec<_> =
-        std::iter::from_fn(|| shared.try_acquire_router_job(None, STATIC_CHUNK_SIZE).ok())
-            .collect();
+    let jobs: Vec<_> = std::iter::from_fn(|| shared.try_acquire_router_job(None, STATIC_CHUNK_SIZE).ok()).collect();
     let mut holder = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
     holder.sync_memory(cap - (32 << 10), 0);
     let bound = RouteBound::new(STATIC_CHUNK_SIZE);
@@ -868,11 +761,7 @@ fn a_job_that_raises_the_bound_of_a_route_past_half_the_cap_and_drops_its_slot_b
         });
         (seq, passing)
     };
-    assert_eq!(
-        passing,
-        Some(0),
-        "the install reads the need of the bound that rose"
-    );
+    assert_eq!(passing, Some(0), "the install reads the need of the bound that rose");
     let mut line = shared.lock_line(Gate::Start);
     line.remove(key, seq);
     shared.install_head(Gate::Start, &line);
@@ -889,10 +778,7 @@ fn a_parked_body_past_its_deadline_counts_as_request_body_in_the_line_of_timeout
         let shared = harness.core.shared().clone();
         let mut client = Client::connect_at(&mut harness, transport, ipv4_client(20, 50_000));
         let filler = fill_memory_of_another_ip(&harness, 0);
-        client.send(
-            &mut harness,
-            &build_upload(WIRE_OP_ACTION, b"/up", &[1u8; 1024]),
-        );
+        client.send(&mut harness, &build_upload(WIRE_OP_ACTION, b"/up", &[1u8; 1024]));
         assert_eq!(shared.line_count(Gate::Body), 1, "{transport:?}");
         harness.now += BODY_TIMEOUT;
         harness.core.handle_timeout(harness.now);
@@ -947,8 +833,7 @@ fn the_map_of_a_line_holds_its_bound_of_addresses_ahead_of_vtime_and_an_empty_li
 }
 
 #[test]
-fn the_drop_of_the_ticket_of_a_head_installs_the_ask_behind_it_and_wakes_its_thread_when_it_passes()
-{
+fn the_drop_of_the_ticket_of_a_head_installs_the_ask_behind_it_and_wakes_its_thread_when_it_passes() {
     let (mut polls, shared) = build_shared_with_polls(ServerLimits::default());
     let head = park_in_server_line(&shared, 1, IpKey::V4(9), AskTest::Read);
     let behind = Ask {
@@ -969,13 +854,7 @@ fn the_drop_of_the_ticket_of_a_head_installs_the_ask_behind_it_and_wakes_its_thr
 #[test]
 fn a_body_of_1_kib_sent_after_a_body_of_16_mib_that_its_address_holds_waits_behind_it_and_a_third_body_gets_busy_on_both_transports()
  {
-    let large = build_request(
-        WIRE_OP_ACTION,
-        b"",
-        b"/up",
-        b"",
-        MAX_SQE_SEND_BYTES_PER_FRAME,
-    );
+    let large = build_request(WIRE_OP_ACTION, b"", b"/up", b"", MAX_SQE_SEND_BYTES_PER_FRAME);
     let small = build_upload(WIRE_OP_ACTION, b"/up", &[2u8; 1024]);
     let small_head = build_request(WIRE_OP_ACTION, b"", b"/up", b"", 1024);
     let up = Seen::Done(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"up"));
@@ -984,9 +863,7 @@ fn a_body_of_1_kib_sent_after_a_body_of_16_mib_that_its_address_holds_waits_behi
         let mut harness = Harness::with_router(ServerLimits::default(), router);
         let shared = harness.core.shared().clone();
         let mut client = Client::connect(&mut harness, transport);
-        let mut address = shared
-            .admit_tcp(IpKey::from_ip(CLIENT.ip()), harness.now)
-            .unwrap();
+        let mut address = shared.admit_tcp(IpKey::from_ip(CLIENT.ip()), harness.now).unwrap();
         address.sync_memory(shared.rules().ip_cap - (1 << 20), 0);
         client.send_open(&mut harness, &large);
         let behind = client.send(&mut harness, &small);
@@ -1019,19 +896,15 @@ fn a_body_of_1_kib_sent_after_a_body_of_16_mib_that_its_address_holds_waits_behi
 }
 
 #[test]
-fn two_opens_at_an_address_at_its_share_of_files_pass_in_the_order_of_their_arrival_on_both_transports()
- {
+fn two_opens_at_an_address_at_its_share_of_files_pass_in_the_order_of_their_arrival_on_both_transports() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut harness = Harness::new();
         harness.dir.write("large.bin", &vec![7u8; LARGE_FILE]);
         let request = build_request(WIRE_OP_QUERY, b"", b"/large.bin", b"", 0);
         let shared = harness.core.shared().clone();
         let mut client = Client::connect(&mut harness, transport);
-        let holder = shared
-            .admit_tcp(IpKey::from_ip(CLIENT.ip()), harness.now)
-            .unwrap();
-        let mut slots: Vec<_> =
-            std::iter::from_fn(|| shared.try_acquire_file(holder.ip_counters()).ok()).collect();
+        let holder = shared.admit_tcp(IpKey::from_ip(CLIENT.ip()), harness.now).unwrap();
+        let mut slots: Vec<_> = std::iter::from_fn(|| shared.try_acquire_file(holder.ip_counters()).ok()).collect();
         let first = client.send(&mut harness, &request);
         assert!(waits_at(&harness, first, Gate::Open), "{transport:?}");
         slots.pop();
@@ -1045,8 +918,7 @@ fn two_opens_at_an_address_at_its_share_of_files_pass_in_the_order_of_their_arri
             "{transport:?} the first open holds the freed slot while its client reads, and the second waits behind it"
         );
         for key in [first, second] {
-            let is_done = (0..LARGE_FILE_READS)
-                .any(|_| matches!(client.read(&mut harness, key), Seen::Done(_)));
+            let is_done = (0..LARGE_FILE_READS).any(|_| matches!(client.read(&mut harness, key), Seen::Done(_)));
             assert!(is_done, "{transport:?} {key:?}");
         }
         harness.core.quic.clear();
@@ -1056,15 +928,8 @@ fn two_opens_at_an_address_at_its_share_of_files_pass_in_the_order_of_their_arri
 }
 
 #[test]
-fn a_head_behind_an_ask_that_the_same_walk_moves_to_its_address_moves_behind_it_without_a_try_on_both_transports()
- {
-    let large = build_request(
-        WIRE_OP_ACTION,
-        b"",
-        b"/up",
-        b"",
-        MAX_SQE_SEND_BYTES_PER_FRAME,
-    );
+fn a_head_behind_an_ask_that_the_same_walk_moves_to_its_address_moves_behind_it_without_a_try_on_both_transports() {
+    let large = build_request(WIRE_OP_ACTION, b"", b"/up", b"", MAX_SQE_SEND_BYTES_PER_FRAME);
     let small = build_upload(WIRE_OP_ACTION, b"/up", &[2u8; 1024]);
     let up = Seen::Done(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"up"));
     for transport in [Transport::Quic, Transport::Tcp] {
@@ -1076,9 +941,7 @@ fn a_head_behind_an_ask_that_the_same_walk_moves_to_its_address_moves_behind_it_
         client.send_open(&mut harness, &large);
         let behind = client.send(&mut harness, &small);
         assert_eq!(shared.line_count(Gate::Body), 2, "{transport:?}");
-        let mut address = shared
-            .admit_tcp(IpKey::from_ip(CLIENT.ip()), harness.now)
-            .unwrap();
+        let mut address = shared.admit_tcp(IpKey::from_ip(CLIENT.ip()), harness.now).unwrap();
         address.sync_memory(shared.rules().ip_cap - (1 << 20), 0);
         server.sync_memory(0, 0);
         harness.core.resume_memory_paused(harness.now);
@@ -1102,13 +965,7 @@ fn a_head_behind_an_ask_that_the_same_walk_moves_to_its_address_moves_behind_it_
 #[test]
 fn a_walk_that_holds_a_head_at_its_address_takes_the_younger_ask_of_its_thread_there_without_a_try_and_both_stay_across_the_turns_that_follow_on_both_transports()
  {
-    let large = build_request(
-        WIRE_OP_ACTION,
-        b"",
-        b"/up",
-        b"",
-        MAX_SQE_SEND_BYTES_PER_FRAME,
-    );
+    let large = build_request(WIRE_OP_ACTION, b"", b"/up", b"", MAX_SQE_SEND_BYTES_PER_FRAME);
     let small = build_upload(WIRE_OP_ACTION, b"/up", &[2u8; 1024]);
     let up = Seen::Done(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"up"));
     for transport in [Transport::Quic, Transport::Tcp] {
@@ -1118,8 +975,7 @@ fn a_walk_that_holds_a_head_at_its_address_takes_the_younger_ask_of_its_thread_t
         let mut polls = register_polls(&shared, TEST_IO_WORKERS);
         let mut client = Client::connect(&mut harness, transport);
         let keep = park_in_server_line(&shared, 1, IpKey::V4(12), AskTest::Body { need: 1 << 40 });
-        let granted =
-            park_in_server_line(&shared, 1, IpKey::V4(11), AskTest::Body { need: 32 << 20 });
+        let granted = park_in_server_line(&shared, 1, IpKey::V4(11), AskTest::Body { need: 32 << 20 });
         {
             let mut line = shared.lock_line(Gate::Body);
             line.pass_head();
@@ -1131,9 +987,7 @@ fn a_walk_that_holds_a_head_at_its_address_takes_the_younger_ask_of_its_thread_t
         let behind = client.send(&mut harness, &small);
         let between = park_in_server_line(&shared, 1, IpKey::V4(11), AskTest::Body { need: 1 });
         drop(keep);
-        let mut address = shared
-            .admit_tcp(IpKey::from_ip(CLIENT.ip()), harness.now)
-            .unwrap();
+        let mut address = shared.admit_tcp(IpKey::from_ip(CLIENT.ip()), harness.now).unwrap();
         address.sync_memory(shared.rules().ip_cap - (1 << 20), 0);
         server.sync_memory(0, 0);
         harness.core.resume_memory_paused(harness.now);
@@ -1168,13 +1022,7 @@ fn a_walk_that_holds_a_head_at_its_address_takes_the_younger_ask_of_its_thread_t
 
 #[test]
 fn a_head_that_arrived_before_the_ask_its_address_holds_tries_its_pass_on_both_transports() {
-    let large = build_request(
-        WIRE_OP_ACTION,
-        b"",
-        b"/up",
-        b"",
-        MAX_SQE_SEND_BYTES_PER_FRAME,
-    );
+    let large = build_request(WIRE_OP_ACTION, b"", b"/up", b"", MAX_SQE_SEND_BYTES_PER_FRAME);
     let small = build_upload(WIRE_OP_ACTION, b"/up", &[2u8; 1024]);
     let up = Seen::Done(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"up"));
     for transport in [Transport::Quic, Transport::Tcp] {
@@ -1184,9 +1032,7 @@ fn a_head_that_arrived_before_the_ask_its_address_holds_tries_its_pass_on_both_t
         let mut client = Client::connect(&mut harness, transport);
         let mut server = fill_memory_of_another_ip(&harness, 0);
         let older = client.send(&mut harness, &small);
-        let mut address = shared
-            .admit_tcp(IpKey::from_ip(CLIENT.ip()), harness.now)
-            .unwrap();
+        let mut address = shared.admit_tcp(IpKey::from_ip(CLIENT.ip()), harness.now).unwrap();
         address.sync_memory(shared.rules().ip_cap - (1 << 20), 0);
         client.send_open(&mut harness, &large);
         assert_eq!(
@@ -1217,12 +1063,8 @@ enum Ending {
 /// Whether the exchange of `key` on the one peer of its transport waits at `gate` with the ticket of its ask.
 fn waits_at(harness: &Harness, key: Key, gate: Gate) -> bool {
     let exchange = match key {
-        Key::Quic(stream) => {
-            (harness.core.quic.values().next()).and_then(|peer| peer.exchanges.get(&stream))
-        }
-        Key::Tcp(stream) => {
-            (harness.core.tcp.values().next()).and_then(|peer| peer.exchanges.get(&stream))
-        }
+        Key::Quic(stream) => (harness.core.quic.values().next()).and_then(|peer| peer.exchanges.get(&stream)),
+        Key::Tcp(stream) => (harness.core.tcp.values().next()).and_then(|peer| peer.exchanges.get(&stream)),
     };
     exchange
         .and_then(Exchange::ticket)

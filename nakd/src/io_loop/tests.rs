@@ -6,22 +6,17 @@ use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
 
 use nak_abi::wire::{
-    CONTENT_BYTES, MUX_FILE_INITIAL_CREDIT, OUTCOME_GATEWAY_ERROR, ResponseHeader,
-    TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_ACTION, WIRE_OP_LIST_APPS, WIRE_OP_QUERY,
-    WIRE_OP_STREAM,
+    CONTENT_BYTES, MUX_FILE_INITIAL_CREDIT, OUTCOME_GATEWAY_ERROR, ResponseHeader, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
+    WIRE_OP_ACTION, WIRE_OP_LIST_APPS, WIRE_OP_QUERY, WIRE_OP_STREAM,
 };
-use nak_transport::{
-    Clock, IDLE_TIMEOUT, MuxEvent, TLS_MUX_SCRATCH_SIZE, TlsMux, build_client_tls_config,
-};
+use nak_transport::{Clock, IDLE_TIMEOUT, MuxEvent, TLS_MUX_SCRATCH_SIZE, TlsMux, build_client_tls_config};
 
 use crate::core::ExchangeTarget;
 use crate::counting_allocator::read_live_bytes;
 use crate::limits::REJECTION_SUMMARY_INTERVAL;
 use crate::router::{AppError, Reply};
 use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
-use crate::test_support::{
-    NOW, PUBLISHER_KEY, TempDir, build_image, build_request, build_test_sizing,
-};
+use crate::test_support::{NOW, PUBLISHER_KEY, TempDir, build_image, build_request, build_test_sizing};
 
 use super::*;
 
@@ -34,15 +29,8 @@ fn an_accept_error_pauses_the_listener_counts_the_pause_and_drains_the_backlog_a
     let _first = std::net::TcpStream::connect(addr).unwrap();
     let _second = std::net::TcpStream::connect(addr).unwrap();
     let mut events = Events::with_capacity(16);
-    io_loop
-        .poll
-        .poll(&mut events, Some(Duration::from_secs(2)))
-        .unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|event| event.token() == Token(FIRST_LISTENER))
-    );
+    io_loop.poll.poll(&mut events, Some(Duration::from_secs(2))).unwrap();
+    assert!(events.iter().any(|event| event.token() == Token(FIRST_LISTENER)));
 
     let started = Instant::now();
     io_loop.accept_from(0, started, TCP_ACCEPT_BUDGET, |_| {
@@ -62,10 +50,7 @@ fn an_accept_error_pauses_the_listener_counts_the_pause_and_drains_the_backlog_a
             .any(|line| line.starts_with("TCP accept paused 1 time, ") && line.ends_with(&os_text)),
         "{lines:?}"
     );
-    assert_eq!(
-        io_loop.find_next_deadline(started),
-        Some(started + RETRY_PAUSE)
-    );
+    assert_eq!(io_loop.find_next_deadline(started), Some(started + RETRY_PAUSE));
     assert!(io_loop.links.is_empty());
 
     io_loop.resume_paused(started + Duration::from_millis(50));
@@ -106,8 +91,7 @@ fn a_tcp_burst_past_the_read_budget_yields_between_turns_and_rearms_socket_readi
     let mut events = Events::with_capacity(16);
     let now = Instant::now();
 
-    let (mut client_socket, mut client) =
-        connect_handshaked_tcp(&mut io_loop, &mut events, addr, now);
+    let (mut client_socket, mut client) = connect_handshaked_tcp(&mut io_loop, &mut events, addr, now);
     let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
     let mut rx_buf = [0u8; 16 * 1024];
     assert_eq!(io_loop.links.len(), 1);
@@ -183,9 +167,7 @@ fn a_tcp_burst_past_the_read_budget_yields_between_turns_and_rearms_socket_readi
             if len == 0 {
                 break;
             }
-            client
-                .feed_tls(&rx_buf[..len], Instant::now(), &mut decoded)
-                .unwrap();
+            client.feed_tls(&rx_buf[..len], Instant::now(), &mut decoded).unwrap();
         }
         saw_fin = decoded
             .iter()
@@ -202,12 +184,7 @@ fn an_idle_timeout_closes_and_deregisters_the_expired_tcp_socket_without_touchin
     let (mut expired, _expired_tls) = connect_handshaked_tcp(&mut io_loop, &mut events, addr, t0);
     assert_eq!(io_loop.links.len(), 1);
 
-    let (_alive, _alive_tls) = connect_handshaked_tcp(
-        &mut io_loop,
-        &mut events,
-        addr,
-        t0 + Duration::from_secs(20),
-    );
+    let (_alive, _alive_tls) = connect_handshaked_tcp(&mut io_loop, &mut events, addr, t0 + Duration::from_secs(20));
     assert_eq!(io_loop.links.len(), 2);
 
     let expired_at = t0 + IDLE_TIMEOUT;
@@ -223,10 +200,8 @@ fn an_idle_timeout_closes_and_deregisters_the_expired_tcp_socket_without_touchin
 #[test]
 fn paused_udp_ports_ignore_readable_events_sleep_until_retry_pause_and_resume_all_ports() {
     let (_dir, _keys, mut io_loop, _addr) = start_test_loop("udp-pause", Vec::new());
-    let extra_socket =
-        bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), false).unwrap();
-    let extra_port =
-        UdpPort::new(extra_socket, io_loop.poll.registry(), Token(FIRST_UDP + 1)).unwrap();
+    let extra_socket = bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), false).unwrap();
+    let extra_port = UdpPort::new(extra_socket, io_loop.poll.registry(), Token(FIRST_UDP + 1)).unwrap();
     io_loop.udp.push(extra_port);
     io_loop.udp_queued.push(false);
 
@@ -247,10 +222,7 @@ fn paused_udp_ports_ignore_readable_events_sleep_until_retry_pause_and_resume_al
     io_loop.resume_paused(t0 + RETRY_PAUSE);
     assert!(io_loop.udp_paused_until.is_none());
     assert!(io_loop.udp_queued[0] && io_loop.udp_queued[1]);
-    assert_eq!(
-        io_loop.find_next_deadline(t0 + RETRY_PAUSE),
-        Some(t0 + RETRY_PAUSE)
-    );
+    assert_eq!(io_loop.find_next_deadline(t0 + RETRY_PAUSE), Some(t0 + RETRY_PAUSE));
     io_loop.drain_udp_reads(t0 + RETRY_PAUSE);
     assert!(io_loop.ready_udp.is_empty());
 }
@@ -284,8 +256,7 @@ fn a_handler_that_panics_on_a_router_thread_answers_and_leaves_the_thread_servin
     let mut client = RealClient::connect(server.port());
     let head_size = size_of::<nak_abi::wire::ResponseHeader>();
     let boom = client.ask(build_request(WIRE_OP_QUERY, b"", b"/boom", b"", 0));
-    let header =
-        nak_abi::wire::ResponseHeader::from_le_bytes(boom[..head_size].try_into().unwrap());
+    let header = nak_abi::wire::ResponseHeader::from_le_bytes(boom[..head_size].try_into().unwrap());
     assert_eq!(
         (header.outcome, header.code),
         (OUTCOME_GATEWAY_ERROR, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE)
@@ -295,19 +266,17 @@ fn a_handler_that_panics_on_a_router_thread_answers_and_leaves_the_thread_servin
 }
 
 #[test]
-fn a_hub_thread_pushes_into_an_open_stream_of_a_real_server_and_its_dropped_writer_ends_the_stream()
-{
+fn a_hub_thread_pushes_into_an_open_stream_of_a_real_server_and_its_dropped_writer_ends_the_stream() {
     let dir = TempDir::create("router-stream");
     dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
     let keys = TempDir::create("router-stream-keys");
     let (hub_tx, hub_rx) = mpsc::channel();
-    let router =
-        Router::new()
-            .router_workers(1)
-            .stream("/room", CONTENT_BYTES, move |_, writer| {
-                let _ = hub_tx.send(writer);
-                Ok(())
-            });
+    let router = Router::new()
+        .router_workers(1)
+        .stream("/room", CONTENT_BYTES, move |_, writer| {
+            let _ = hub_tx.send(writer);
+            Ok(())
+        });
     let server = start_server(&dir, &keys, router);
     let mut client = RealClient::connect(server.port());
     let stream = client.open(build_request(WIRE_OP_STREAM, b"", b"/room", b"", 0));
@@ -321,10 +290,7 @@ fn a_hub_thread_pushes_into_an_open_stream_of_a_real_server_and_its_dropped_writ
     assert_eq!(writer.try_send_chunk(&b"ab"[..]), Ok(()));
     assert_eq!(writer.try_send_msg(&b"c"[..]), Ok(()));
     drop(writer);
-    assert_eq!(
-        client.read_reply(stream, usize::MAX),
-        b"ab\x01\x00\x00\x00c"
-    );
+    assert_eq!(client.read_reply(stream, usize::MAX), b"ab\x01\x00\x00\x00c");
 }
 
 #[test]
@@ -358,9 +324,7 @@ fn a_real_server_dials_for_an_action_and_hands_the_idle_sockets_to_the_queries_t
         if sockets.len() == socket {
             let upstream = accept_within(&listener, Duration::from_secs(30));
             // A request on another socket would leave this read waiting, so the row fails at the timeout
-            upstream
-                .set_read_timeout(Some(Duration::from_secs(30)))
-                .unwrap();
+            upstream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
             sockets.push(upstream);
         }
         let upstream = &mut sockets[socket];
@@ -368,8 +332,7 @@ fn a_real_server_dials_for_an_action_and_hands_the_idle_sockets_to_the_queries_t
         upstream.read_exact(&mut header).unwrap();
         let header = nak_abi::wire::RequestHeader::from_le_bytes(&header);
         assert_eq!((header.wire_op, header.slug_len), (op, 0));
-        let mut rest =
-            vec![0; usize::from(header.path_len) + usize::from(header.meta_len) + body.len()];
+        let mut rest = vec![0; usize::from(header.path_len) + usize::from(header.meta_len) + body.len()];
         upstream.read_exact(&mut rest).unwrap();
         assert!(rest.starts_with(b"/feed?x=1"));
         assert!(rest.ends_with(&[b"nak-client-ip127.0.0.1".as_slice(), body].concat()));
@@ -402,22 +365,15 @@ fn a_real_server_dials_for_an_action_and_hands_the_idle_sockets_to_the_queries_t
 #[test]
 fn an_upstream_socket_locks_64_kib_of_kernel_buffer_in_each_direction() {
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let socket =
-        UpstreamSocket::dial(&UpstreamAddress::Ip(listener.local_addr().unwrap())).unwrap();
+    let socket = UpstreamSocket::dial(&UpstreamAddress::Ip(listener.local_addr().unwrap())).unwrap();
     let socket = match &socket {
         UpstreamSocket::Tcp(socket) => SockRef::from(socket),
         #[cfg(unix)]
         UpstreamSocket::Unix(_) => unreachable!("an IP address dials TCP"),
     };
-    let sizes = (
-        socket.recv_buffer_size().unwrap(),
-        socket.send_buffer_size().unwrap(),
-    );
+    let sizes = (socket.recv_buffer_size().unwrap(), socket.send_buffer_size().unwrap());
     // Linux reports twice the size that was set, for its bookkeeping
-    assert!(
-        matches!(sizes, (65536, 65536) | (131072, 131072)),
-        "{sizes:?}"
-    );
+    assert!(matches!(sizes, (65536, 65536) | (131072, 131072)), "{sizes:?}");
 }
 
 #[test]
@@ -429,13 +385,7 @@ fn the_idle_pool_hands_out_its_newest_socket_and_resets_its_oldest_when_it_is_fu
     for index in 0..3 {
         let (socket, upstream) = bench.connect(Token(index));
         let at = now + Duration::from_secs(index as u64);
-        pool.park(
-            bench.registry(),
-            bench.address.clone(),
-            Token(index),
-            socket,
-            at,
-        );
+        pool.park(bench.registry(), bench.address.clone(), Token(index), socket, at);
         upstreams.push(upstream);
     }
     assert_eq!(
@@ -444,13 +394,8 @@ fn the_idle_pool_hands_out_its_newest_socket_and_resets_its_oldest_when_it_is_fu
         "the oldest socket of a full pool closes with a reset"
     );
     for newest in [2, 1] {
-        let socket = pool
-            .take(bench.registry(), &bench.address, &bench.shared, now)
-            .unwrap();
-        assert_eq!(
-            find_local_addr(&socket),
-            upstreams[newest].peer_addr().unwrap()
-        );
+        let socket = pool.take(bench.registry(), &bench.address, &bench.shared, now).unwrap();
+        assert_eq!(find_local_addr(&socket), upstreams[newest].peer_addr().unwrap());
     }
     assert!(
         pool.take(bench.registry(), &bench.address, &bench.shared, now)
@@ -468,13 +413,7 @@ fn an_idle_socket_holds_the_same_heap_whatever_its_upstream_writes_to_it() {
         let now = Instant::now();
         let baseline = read_live_bytes();
         let (socket, mut upstream) = bench.connect(Token(0));
-        pool.park(
-            bench.registry(),
-            bench.address.clone(),
-            Token(0),
-            socket,
-            now,
-        );
+        pool.park(bench.registry(), bench.address.clone(), Token(0), socket, now);
         println!("an idle socket {} B", read_live_bytes() - baseline);
         upstream.write_all(&stray).unwrap();
         bench.wait_readable(Token(0));
@@ -495,26 +434,11 @@ fn the_idle_pool_closes_a_socket_idle_for_25_seconds_with_a_fin() {
     let now = Instant::now();
     let (first, mut first_upstream) = bench.connect(Token(0));
     let (second, second_upstream) = bench.connect(Token(1));
-    pool.park(
-        bench.registry(),
-        bench.address.clone(),
-        Token(0),
-        first,
-        now,
-    );
+    pool.park(bench.registry(), bench.address.clone(), Token(0), first, now);
     let later = now + Duration::from_secs(10);
-    pool.park(
-        bench.registry(),
-        bench.address.clone(),
-        Token(1),
-        second,
-        later,
-    );
+    pool.park(bench.registry(), bench.address.clone(), Token(1), second, later);
     assert_eq!(pool.find_next_expiry(), Some(now + IDLE_UPSTREAM_TTL));
-    pool.expire(
-        bench.registry(),
-        now + IDLE_UPSTREAM_TTL - Duration::from_millis(1),
-    );
+    pool.expire(bench.registry(), now + IDLE_UPSTREAM_TTL - Duration::from_millis(1));
     assert_eq!(pool.find_next_expiry(), Some(now + IDLE_UPSTREAM_TTL));
     pool.expire(bench.registry(), now + IDLE_UPSTREAM_TTL);
     assert_eq!(
@@ -523,40 +447,22 @@ fn the_idle_pool_closes_a_socket_idle_for_25_seconds_with_a_fin() {
         "an idle upstream reads an EOF"
     );
     assert_eq!(pool.find_next_expiry(), Some(later + IDLE_UPSTREAM_TTL));
-    let socket = pool
-        .take(bench.registry(), &bench.address, &bench.shared, now)
-        .unwrap();
-    assert_eq!(
-        find_local_addr(&socket),
-        second_upstream.peer_addr().unwrap()
-    );
+    let socket = pool.take(bench.registry(), &bench.address, &bench.shared, now).unwrap();
+    assert_eq!(find_local_addr(&socket), second_upstream.peer_addr().unwrap());
 }
 
 #[test]
-fn an_idle_socket_closes_at_the_eof_or_the_stray_byte_of_its_upstream_and_counts_the_byte_as_a_failure()
- {
+fn an_idle_socket_closes_at_the_eof_or_the_stray_byte_of_its_upstream_and_counts_the_byte_as_a_failure() {
     let mut bench = PoolBench::new();
     let mut pool = IdlePool::new(8);
     let now = Instant::now();
     let (socket, upstream) = bench.connect(Token(0));
-    pool.park(
-        bench.registry(),
-        bench.address.clone(),
-        Token(0),
-        socket,
-        now,
-    );
+    pool.park(bench.registry(), bench.address.clone(), Token(0), socket, now);
     drop(upstream);
     bench.wait_readable(Token(0));
     pool.handle_event(bench.registry(), Token(0), &bench.shared, now);
     let (socket, mut upstream) = bench.connect(Token(1));
-    pool.park(
-        bench.registry(),
-        bench.address.clone(),
-        Token(1),
-        socket,
-        now,
-    );
+    pool.park(bench.registry(), bench.address.clone(), Token(1), socket, now);
     upstream.write_all(b"!").unwrap();
     bench.wait_readable(Token(1));
     pool.handle_event(bench.registry(), Token(1), &bench.shared, now);
@@ -575,21 +481,13 @@ fn an_idle_socket_closes_at_the_eof_or_the_stray_byte_of_its_upstream_and_counts
     let (stray, mut stray_upstream) = bench.connect(Token(3));
     let (ended, ended_upstream) = bench.connect(Token(4));
     for (token, socket) in [(2, in_step), (3, stray), (4, ended)] {
-        pool.park(
-            bench.registry(),
-            bench.address.clone(),
-            Token(token),
-            socket,
-            now,
-        );
+        pool.park(bench.registry(), bench.address.clone(), Token(token), socket, now);
     }
     stray_upstream.write_all(b"!").unwrap();
     bench.wait_readable(Token(3));
     drop(ended_upstream);
     bench.wait_readable(Token(4));
-    let socket = pool
-        .take(bench.registry(), &bench.address, &bench.shared, now)
-        .unwrap();
+    let socket = pool.take(bench.registry(), &bench.address, &bench.shared, now).unwrap();
     assert_eq!(
         find_local_addr(&socket),
         in_step_upstream.peer_addr().unwrap(),
@@ -616,15 +514,13 @@ fn an_idle_socket_closes_at_the_eof_or_the_stray_byte_of_its_upstream_and_counts
 }
 
 #[test]
-fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_closes_with_a_fin_at_its_ttl()
- {
+fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_closes_with_a_fin_at_its_ttl() {
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let (_dir, _keys, mut io_loop, addr) = start_test_loop("upstream-idle", vec![address]);
     let mut events = Events::with_capacity(16);
     let now = Instant::now();
-    let (mut client_socket, mut client) =
-        connect_handshaked_tcp(&mut io_loop, &mut events, addr, now);
+    let (mut client_socket, mut client) = connect_handshaked_tcp(&mut io_loop, &mut events, addr, now);
     let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
     let reply = ResponseHeader {
         outcome: nak_abi::wire::OUTCOME_OK,
@@ -637,10 +533,7 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
     let started = Instant::now();
     let guard = || {
         // A missing mechanism leaves these loops waiting, so the row fails at a bound of wall time
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "the loop stalls"
-        );
+        assert!(started.elapsed() < Duration::from_secs(30), "the loop stalls");
     };
     for _ in 0..2 {
         let stream = client
@@ -673,9 +566,7 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
                 Err(error) => panic!("{error}"),
             }
         }
-        upstream
-            .write_all(&[&reply.to_le_bytes()[..], b"ok"].concat())
-            .unwrap();
+        upstream.write_all(&[&reply.to_le_bytes()[..], b"ok"].concat()).unwrap();
         let mut is_done = false;
         while !is_done {
             guard();
@@ -710,9 +601,7 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
     );
     let upstream = upstream.unwrap();
     upstream.set_nonblocking(false).unwrap();
-    upstream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
+    upstream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     let later = now + IDLE_UPSTREAM_TTL;
     client
         .mux_mut()
@@ -730,10 +619,7 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
     }
     loop {
         guard();
-        io_loop
-            .poll
-            .poll(&mut events, Some(Duration::from_secs(2)))
-            .unwrap();
+        io_loop.poll.poll(&mut events, Some(Duration::from_secs(2))).unwrap();
         if events.iter().any(|event| event.token() == link_token) {
             break;
         }
@@ -751,13 +637,9 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
     let token = upstream_token(UpstreamId(usize::MAX >> 1));
     let mut socket = UpstreamSocket::dial(&address).unwrap();
     let registry = io_loop.poll.registry();
-    registry
-        .register(&mut socket, token, Interest::READABLE)
-        .unwrap();
+    registry.register(&mut socket, token, Interest::READABLE).unwrap();
     let (mut stray_upstream, _) = listener.accept().unwrap();
-    stray_upstream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
+    stray_upstream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     io_loop
         .idle_upstreams
         .park(registry, address.clone(), token, socket, later);
@@ -775,23 +657,13 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
 
 #[test]
 fn each_bind_order_gives_one_port_to_tcp_and_udp_on_every_bind_address() {
-    let binds = [
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
-    ];
+    let binds = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))];
     for order in [BindOrder::TcpFirst, BindOrder::UdpFirst] {
         // An excluded UDP range of Windows can hold the TCP ports of many binds in a row
         let sockets = (0..BIND_ATTEMPTS * 64)
             .find_map(|_| match bind_all(&binds, 0, false, order) {
                 Ok(sockets) => Some(sockets),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::AddrInUse | ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    None
-                }
+                Err(error) if matches!(error.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => None,
                 Err(error) => panic!("{order:?}: {error}"),
             })
             .unwrap_or_else(|| panic!("{order:?} found a port"));
@@ -799,23 +671,16 @@ fn each_bind_order_gives_one_port_to_tcp_and_udp_on_every_bind_address() {
         assert_eq!(sockets.tcp.len(), binds.len());
         assert_eq!(sockets.udp.len(), binds.len());
         for (listener, &ip) in sockets.tcp.iter().zip(&binds) {
-            assert_eq!(
-                listener.local_addr().unwrap(),
-                SocketAddr::new(ip, sockets.port)
-            );
+            assert_eq!(listener.local_addr().unwrap(), SocketAddr::new(ip, sockets.port));
         }
         for (socket, &ip) in sockets.udp.iter().zip(&binds) {
-            assert_eq!(
-                socket.local_addr().unwrap(),
-                SocketAddr::new(ip, sockets.port)
-            );
+            assert_eq!(socket.local_addr().unwrap(), SocketAddr::new(ip, sockets.port));
         }
     }
 }
 
 #[test]
-fn the_gap_of_submits_turns_dense_under_short_gaps_and_sparse_under_long_ones_with_a_sample_capped_at_1_ms()
- {
+fn the_gap_of_submits_turns_dense_under_short_gaps_and_sparse_under_long_ones_with_a_sample_capped_at_1_ms() {
     let mut gap = MAX_AVERAGE_SAMPLE;
     for _ in 0..64 {
         gap = calculate_average(gap, Duration::from_micros(5));
@@ -832,8 +697,7 @@ fn the_gap_of_submits_turns_dense_under_short_gaps_and_sparse_under_long_ones_wi
 }
 
 #[test]
-fn the_job_time_of_a_worker_leaves_the_spin_window_under_jobs_of_140_us_and_returns_under_short_ones()
- {
+fn the_job_time_of_a_worker_leaves_the_spin_window_under_jobs_of_140_us_and_returns_under_short_ones() {
     let mut job_time = Duration::ZERO;
     for _ in 0..64 {
         job_time = calculate_average(job_time, Duration::from_micros(140));
@@ -892,8 +756,7 @@ fn a_submit_wakes_a_parked_worker_when_the_queue_holds_more_jobs_than_the_spinne
 }
 
 #[test]
-fn a_sender_with_a_wait_flag_wakes_its_loop_once_while_the_flag_is_up_and_queues_every_completion()
-{
+fn a_sender_with_a_wait_flag_wakes_its_loop_once_while_the_flag_is_up_and_queues_every_completion() {
     let mut poll = Poll::new().unwrap();
     let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
     let (tx, rx) = mpsc::channel();
@@ -910,10 +773,7 @@ fn a_sender_with_a_wait_flag_wakes_its_loop_once_while_the_flag_is_up_and_queues
     sender.send(ready());
     assert!(!is_waiting.load(Ordering::SeqCst));
     poll.poll(&mut events, Some(Duration::ZERO)).unwrap();
-    assert_eq!(
-        events.iter().filter(|event| event.token() == WAKER).count(),
-        1
-    );
+    assert_eq!(events.iter().filter(|event| event.token() == WAKER).count(), 1);
 
     sender.send(ready());
     poll.poll(&mut events, Some(Duration::ZERO)).unwrap();
@@ -949,12 +809,7 @@ fn start_server(dir: &TempDir, keys: &TempDir, router: Router) -> Server {
     start_server_with_upstreams(dir, keys, router, Vec::new())
 }
 
-fn start_server_with_upstreams(
-    dir: &TempDir,
-    keys: &TempDir,
-    router: Router,
-    upstreams: Vec<String>,
-) -> Server {
+fn start_server_with_upstreams(dir: &TempDir, keys: &TempDir, router: Router, upstreams: Vec<String>) -> Server {
     let options = ServeOptions {
         target: dir.path().to_owned(),
         binds: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
@@ -992,15 +847,10 @@ impl RealClient {
             if !link.is_ready() {
                 let len = socket.read(&mut rx_buf).unwrap();
                 assert!(len > 0);
-                link.feed_tls(&rx_buf[..len], Instant::now(), &mut Vec::new())
-                    .unwrap();
+                link.feed_tls(&rx_buf[..len], Instant::now(), &mut Vec::new()).unwrap();
             }
         }
-        Self {
-            socket,
-            link,
-            scratch,
-        }
+        Self { socket, link, scratch }
     }
 
     fn ask(&mut self, request: Vec<u8>) -> Vec<u8> {
@@ -1014,9 +864,7 @@ impl RealClient {
             .mux_mut()
             .open_stream(request, MUX_FILE_INITIAL_CREDIT, true)
             .unwrap();
-        self.link
-            .write_tls(&mut self.scratch, &mut self.socket)
-            .unwrap();
+        self.link.write_tls(&mut self.scratch, &mut self.socket).unwrap();
         stream
     }
 
@@ -1025,16 +873,12 @@ impl RealClient {
         let mut received = Vec::new();
         while received.len() < len {
             if self.link.mux().has_pending_write() || self.link.has_unsent() {
-                self.link
-                    .write_tls(&mut self.scratch, &mut self.socket)
-                    .unwrap();
+                self.link.write_tls(&mut self.scratch, &mut self.socket).unwrap();
             }
             let len = self.socket.read(&mut rx_buf).unwrap();
             assert!(len > 0);
             let mut events = Vec::new();
-            self.link
-                .feed_tls(&rx_buf[..len], Instant::now(), &mut events)
-                .unwrap();
+            self.link.feed_tls(&rx_buf[..len], Instant::now(), &mut events).unwrap();
             for event in events {
                 match event {
                     MuxEvent::Headers { stream_id, payload } if stream_id == stream => {
@@ -1074,8 +918,7 @@ fn start_test_loop(name: &str, upstreams: Vec<String>) -> (TempDir, TempDir, IoL
     };
     let site = Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap();
     let sizing = build_test_sizing(&site.limits);
-    let configs =
-        ServerConfigs::build(&site, &sizing, Arc::new(SystemClock), Arc::default()).unwrap();
+    let configs = ServerConfigs::build(&site, &sizing, Arc::new(SystemClock), Arc::default()).unwrap();
     let sockets = bind_sockets(&site.binds, 0).unwrap();
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), sockets.port);
     let poll = Poll::new().unwrap();
@@ -1129,18 +972,14 @@ impl PoolBench {
             .register(&mut socket, token, Interest::READABLE | Interest::WRITABLE)
             .unwrap();
         let (upstream, _) = self.listener.accept().unwrap();
-        upstream
-            .set_read_timeout(Some(Duration::from_secs(30)))
-            .unwrap();
+        upstream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         (socket, upstream)
     }
 
     fn wait_readable(&mut self, token: Token) {
         let mut events = Events::with_capacity(16);
         loop {
-            self.poll
-                .poll(&mut events, Some(Duration::from_secs(30)))
-                .unwrap();
+            self.poll.poll(&mut events, Some(Duration::from_secs(30))).unwrap();
             assert!(!events.is_empty(), "the event of {token:?} arrives");
             if events
                 .iter()
@@ -1184,12 +1023,7 @@ fn find_forwarded_len(request: &[u8]) -> usize {
     16 + usize::from(header.path_len) + usize::from(header.meta_len) + header.body_len as usize
 }
 
-fn step_io_loop_with_budget(
-    io_loop: &mut IoLoop,
-    events: &mut Events,
-    now: Instant,
-    budget: usize,
-) {
+fn step_io_loop_with_budget(io_loop: &mut IoLoop, events: &mut Events, now: Instant, budget: usize) {
     let timeout = io_loop
         .find_next_deadline(now)
         .map(|at| at.saturating_duration_since(now))
@@ -1221,9 +1055,7 @@ fn connect_handshaked_tcp(
             if len == 0 {
                 break;
             }
-            client
-                .feed_tls(&rx_buf[..len], now, &mut Vec::new())
-                .unwrap();
+            client.feed_tls(&rx_buf[..len], now, &mut Vec::new()).unwrap();
         }
     }
     (socket, client)

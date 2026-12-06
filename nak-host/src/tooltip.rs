@@ -146,10 +146,7 @@ mod tests {
         assert!(tips.track(None, left_again));
         assert!(!tips.track(Some(SAVE), left_again + TOOLTIP_RESHOW));
         assert_eq!(tips.shown(), None);
-        assert_eq!(
-            tips.get_deadline(),
-            Some(left_again + TOOLTIP_RESHOW + TOOLTIP_DELAY)
-        );
+        assert_eq!(tips.get_deadline(), Some(left_again + TOOLTIP_RESHOW + TOOLTIP_DELAY));
     }
 
     #[test]
@@ -184,9 +181,6 @@ mod tests {
         };
         tips.track(Some(text), start + TOOLTIP_DELAY * 3);
         assert!(!tips.track(Some(text), start + TOOLTIP_DELAY * 4));
-        assert!(tips.track(
-            Some(TipTrigger { index: 7, ..text }),
-            start + TOOLTIP_DELAY * 4
-        ));
+        assert!(tips.track(Some(TipTrigger { index: 7, ..text }), start + TOOLTIP_DELAY * 4));
     }
 }

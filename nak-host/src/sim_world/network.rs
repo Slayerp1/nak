@@ -9,8 +9,7 @@ use rustls::time_provider::TimeProvider;
 use rustls_pki_types::UnixTime;
 
 use crate::net::{
-    Fetched, LoadPayload, LoadResult, MemorySocket, NetClient, NetLoop, PictureProbe,
-    RemoteAddress, Transports,
+    Fetched, LoadPayload, LoadResult, MemorySocket, NetClient, NetLoop, PictureProbe, RemoteAddress, Transports,
 };
 use nak_transport::Transport;
 
@@ -64,8 +63,7 @@ impl SimNet {
             quic: transport == Transport::Quic,
             tcp: false,
         };
-        let (client, net_loop) =
-            NetClient::with_simulated_loop(sender, clock.clone(), draw_seeded_wait, transports);
+        let (client, net_loop) = NetClient::with_simulated_loop(sender, clock.clone(), draw_seeded_wait, transports);
         let link = format!("nak://127.0.0.1:{SERVER_PORT}/");
         Self {
             server: SimServer::new(Arc::clone(&clock), seed),
@@ -290,10 +288,7 @@ impl SimClock {
     }
 
     fn move_to(&self, at: Instant) {
-        assert!(
-            at >= self.now(),
-            "the clock of a simulated network moves forward"
-        );
+        assert!(at >= self.now(), "the clock of a simulated network moves forward");
         let elapsed = at.duration_since(self.base).as_nanos() as u64;
         self.elapsed_nanos.store(elapsed, Ordering::Relaxed);
     }

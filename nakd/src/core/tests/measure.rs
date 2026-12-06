@@ -164,9 +164,7 @@ fn measure_net_nakd_queries_through_an_upstream() {
                 let stream = conn.send(&mut harness, &query, &Bytes::new());
                 let id = take_upstream(&mut harness);
                 let mut forwarded = Vec::new();
-                let state = harness
-                    .core
-                    .poll_upstream_bytes(id, &mut forwarded, harness.now);
+                let state = harness.core.poll_upstream_bytes(id, &mut forwarded, harness.now);
                 assert_eq!(state, UpstreamState::Open);
                 let mut fed = 0;
                 let len = conn.relay(&mut harness, stream, |harness| {
@@ -183,19 +181,14 @@ fn measure_net_nakd_queries_through_an_upstream() {
 
 /// Spreads the clients of a row over the addresses of `CLIENT_IPS` hosts, so the caps per IP stay out of the row.
 fn spread_client(index: usize) -> SocketAddr {
-    ipv4_client(
-        (index % CLIENT_IPS) as u8 + 1,
-        50_000 + (index / CLIENT_IPS) as u16,
-    )
+    ipv4_client((index % CLIENT_IPS) as u8 + 1, 50_000 + (index / CLIENT_IPS) as u16)
 }
 
 fn take_upstream(harness: &mut Harness) -> UpstreamId {
     loop {
         match harness.core.poll_ready_upstream(harness.now) {
             Some(UpstreamReady::Open { id, may_reuse, .. }) => {
-                harness
-                    .core
-                    .handle_upstream_connected(id, may_reuse, harness.now);
+                harness.core.handle_upstream_connected(id, may_reuse, harness.now);
                 return id;
             }
             Some(UpstreamReady::Idle { .. } | UpstreamReady::Close(_)) => {}
@@ -221,12 +214,7 @@ fn measure(name: &str, unit: &str, mut run: impl FnMut() -> u64) {
 }
 
 /// `run` takes the count of samples and returns one time each, the first of them a warm-up that the report drops.
-fn measure_timed_batch(
-    name: &str,
-    unit: &str,
-    units: u64,
-    run: impl FnOnce(usize) -> Vec<Duration>,
-) {
+fn measure_timed_batch(name: &str, unit: &str, units: u64, run: impl FnOnce(usize) -> Vec<Duration>) {
     let Some(samples) = prepare_samples(name) else {
         return;
     };
@@ -237,9 +225,7 @@ fn measure_timed_batch(
 
 fn prepare_samples(name: &str) -> Option<usize> {
     if cfg!(debug_assertions) {
-        panic!(
-            "{name} is timing a debug build. Run the measure tests with `cargo test --profile measure`."
-        );
+        panic!("{name} is timing a debug build. Run the measure tests with `cargo test --profile measure`.");
     }
     let samples = read_sample_count();
     (samples > 0).then_some(samples)
@@ -349,10 +335,7 @@ impl Conn {
                 let fed = feed(harness);
                 let events = harness.pump_tcp(client);
                 assert!(!client.is_closed, "the server closes the connection");
-                assert!(
-                    fed > 0 || !events.is_empty(),
-                    "the reply stalls at {len} bytes"
-                );
+                assert!(fed > 0 || !events.is_empty(), "the reply stalls at {len} bytes");
                 for event in events {
                     match event {
                         MuxEvent::Headers { stream_id, payload } if stream_id == stream => {

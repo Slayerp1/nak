@@ -74,11 +74,7 @@ fn write_clock(ui: &mut Ui, elapsed_us: u64) {
 fn write_track(ui: &mut Ui, elapsed_us: u64) {
     let theme = ui.theme;
     let phase = elapsed_us % (2 * SWEEP_US);
-    let along = if phase < SWEEP_US {
-        phase
-    } else {
-        2 * SWEEP_US - phase
-    };
+    let along = if phase < SWEEP_US { phase } else { 2 * SWEEP_US - phase };
     let x = (along * TRAVEL / SWEEP_US) as u16;
     let offset = i32::from(x) - (TRAVEL / 2) as i32;
     let track = Style::new()

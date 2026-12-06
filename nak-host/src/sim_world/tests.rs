@@ -9,9 +9,7 @@ use super::seeds::{count_stress_seeds, run_seed};
 use super::world::run_world;
 use crate::layout::sqe_fuzz;
 use nak_abi::nak_file::SectionLayout;
-use nak_abi::queue::{
-    OP_ACTION, OP_CANCEL, OP_NAVIGATE_ROUTE, OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ, Sqe,
-};
+use nak_abi::queue::{OP_ACTION, OP_CANCEL, OP_NAVIGATE_ROUTE, OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ, Sqe};
 
 const FIXED_SEEDS: u64 = 50;
 const REPEATED_SEEDS: u64 = 5;
@@ -82,25 +80,13 @@ fn fixed_seeds_of_hostile_sqe_lists_pass_the_body_of_host_sqe() {
         let raw: Vec<u8> = (0..rng.pick(2048)).map(|_| rng.next_u64() as u8).collect();
         sqe_fuzz::play_sqes(&raw);
     }
-    assert!(
-        taken > SQE_SEEDS / 4,
-        "a quarter of the lists of the seeds pass Pass 0"
-    );
+    assert!(taken > SQE_SEEDS / 4, "a quarter of the lists of the seeds pass Pass 0");
 }
 
 fn draw_sqe(rng: &mut SplitMix64, layout: &SectionLayout) -> Sqe {
-    let path = (
-        layout.rodata_offset + rng.pick(256) as u32,
-        1 + rng.pick(64) as u32,
-    );
-    let body = (
-        layout.data_offset + rng.pick(1024) as u32,
-        rng.pick(512) as u32,
-    );
-    let recv = (
-        layout.heap_offset + 8 * rng.pick(256) as u32,
-        1 + rng.pick(4096) as u32,
-    );
+    let path = (layout.rodata_offset + rng.pick(256) as u32, 1 + rng.pick(64) as u32);
+    let body = (layout.data_offset + rng.pick(1024) as u32, rng.pick(512) as u32);
+    let recv = (layout.heap_offset + 8 * rng.pick(256) as u32, 1 + rng.pick(4096) as u32);
     let op = 1 + rng.pick(7) as u16;
     let mut sqe = Sqe {
         user_data: 1 + rng.pick(1000) as u64,

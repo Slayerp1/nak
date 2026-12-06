@@ -1,5 +1,7 @@
 //! Untrusted `.sym` symbol table reader and guest fault `pc` resolver.
-//! Accepts a local or fetched table only when it fits within the ABI size bound and its header tag matches the loaded image signature, requires printable ASCII symbol names, and resolves the innermost function covering the faulting `pc`.
+//! Accepts a local or fetched table only when it fits within the ABI size bound and its header tag
+//! matches the loaded image signature, requires printable ASCII symbol names, and resolves the
+//! innermost function covering the faulting `pc`.
 #![forbid(unsafe_code)]
 
 use std::fs::File;
@@ -26,7 +28,9 @@ pub fn read_fault_symbol(nak_path: &Path, lookup: &FaultLookup) -> Option<String
     find_fault_symbol(&table, lookup)
 }
 
-// @SECURITY The table is unsigned and may come from any server, so it reaches the banner only when its tag names the loaded image and it stays within MAX_SYM_SIZE, and the name it gives is printable ASCII with no space, cut at MAX_SHOWN_NAME_BYTES
+// @SECURITY The table is unsigned and may come from any server, so it reaches the banner only when its tag
+// names the loaded image and it stays within MAX_SYM_SIZE, and the name it gives is printable ASCII with no
+// space, cut at MAX_SHOWN_NAME_BYTES
 pub fn find_fault_symbol(table: &[u8], lookup: &FaultLookup) -> Option<String> {
     if table.len() as u64 > MAX_SYM_SIZE {
         return None;
@@ -75,9 +79,9 @@ fn parse_symbol_line(line: &str) -> Option<SymbolLine<'_>> {
     let mut fields = line.splitn(3, ' ');
     let addr = u32::from_str_radix(fields.next()?, 16).ok()?;
     let size = fields.next()?.parse().ok().filter(|&size: &u32| size > 0)?;
-    let name = fields.next().filter(|name| {
-        !name.is_empty() && name.bytes().all(|byte| SYM_NAME_BYTE_RANGE.contains(&byte))
-    })?;
+    let name = fields
+        .next()
+        .filter(|name| !name.is_empty() && name.bytes().all(|byte| SYM_NAME_BYTE_RANGE.contains(&byte)))?;
     Some(SymbolLine { addr, size, name })
 }
 
@@ -89,7 +93,9 @@ mod tests {
     const SIGNATURE: [u8; 64] = [0xA5; 64];
     const PC: u32 = 0x1010;
 
-    // Catches a table that reaches the banner with a control character, a space or the tag of another build, a tag line ended by CRLF that is turned away, an outer function shown where an inner one holds the pc, and a long name shown whole.
+    // Catches a table that reaches the banner with a control character, a space or the tag of another build, a
+    // tag line ended by CRLF that is turned away, an outer function shown where an inner one holds the pc, and
+    // a long name shown whole.
     #[test]
     fn only_a_bounded_printable_table_of_this_build_names_the_innermost_function() {
         let lookup = FaultLookup {
@@ -111,23 +117,14 @@ mod tests {
         let find = |table: Vec<u8>| find_fault_symbol(&table, &lookup);
 
         let nested = ["00001000 64 outer", "00001008 16 inner", "00001010 0 empty"];
-        assert_eq!(
-            find(build(&SIGNATURE, &nested)).as_deref(),
-            Some("inner+0x8")
-        );
+        assert_eq!(find(build(&SIGNATURE, &nested)).as_deref(), Some("inner+0x8"));
         assert_eq!(find(build(&[0; 64], &nested)), None);
         let crlf = String::from_utf8(build(&SIGNATURE, &nested))
             .unwrap()
             .replace('\n', "\r\n");
         assert_eq!(find(crlf.into_bytes()).as_deref(), Some("inner+0x8"));
-        assert_eq!(
-            find(build(&SIGNATURE, &["00001000 64 out\u{1b}[31mer"])),
-            None
-        );
-        assert_eq!(
-            find(build(&SIGNATURE, &["00001000 64 out\u{202e}er"])),
-            None
-        );
+        assert_eq!(find(build(&SIGNATURE, &["00001000 64 out\u{1b}[31mer"])), None);
+        assert_eq!(find(build(&SIGNATURE, &["00001000 64 out\u{202e}er"])), None);
         assert_eq!(find(build(&SIGNATURE, &["00002000 16 elsewhere"])), None);
 
         assert_eq!(find(build(&SIGNATURE, &["00001000 64 out er"])), None);

@@ -74,8 +74,4 @@ fn write_oversized_parts(ui: &mut Ui, frames: u32) {
     ui.element(Style::new().w(8).h(8));
 }
 
-nak_main!(
-    render,
-    frame_arena_size = FRAME_ARENA_SIZE,
-    title = "Stress"
-);
+nak_main!(render, frame_arena_size = FRAME_ARENA_SIZE, title = "Stress");

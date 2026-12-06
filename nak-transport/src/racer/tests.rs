@@ -11,23 +11,14 @@ fn tcp_starts_after_300_ms_or_on_a_quic_failure_and_only_a_quic_win_aborts_the_o
         None
     );
     assert_eq!(slow.poll_timeout(), Some(start + FALLBACK_DELAY));
-    assert_eq!(
-        slow.handle_timeout(start + FALLBACK_DELAY),
-        Some(RacerAction::StartTcp)
-    );
+    assert_eq!(slow.handle_timeout(start + FALLBACK_DELAY), Some(RacerAction::StartTcp));
     assert_eq!(slow.poll_timeout(), None);
     slow.on_tcp_connected();
     assert_eq!(slow, ConnectRacer::Won(Transport::Tcp));
 
     let mut refused = ConnectRacer::new(start);
-    assert_eq!(
-        refused.on_quic_terminal_error(),
-        Some(RacerAction::StartTcp)
-    );
-    assert_eq!(
-        refused.handle_timeout(start + Duration::from_millis(5)),
-        None
-    );
+    assert_eq!(refused.on_quic_terminal_error(), Some(RacerAction::StartTcp));
+    assert_eq!(refused.handle_timeout(start + Duration::from_millis(5)), None);
     refused.on_tcp_connected();
     assert_eq!(refused, ConnectRacer::Won(Transport::Tcp));
 

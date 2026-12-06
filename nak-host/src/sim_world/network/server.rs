@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use quinn_proto::{
-    ClientConfig, Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig,
-    Event, ServerConfig, StreamEvent, VarInt,
+    ClientConfig, Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig, Event, ServerConfig,
+    StreamEvent, VarInt,
 };
 use rustls::ServerConnection;
 
@@ -61,10 +61,7 @@ pub(crate) struct SimServer {
 impl SimServer {
     /// Queues `answers` for the next requests named `name`, one answer for each run of its handler.
     pub(crate) fn script(&mut self, name: &str, answers: impl IntoIterator<Item = Answer>) {
-        self.scripts
-            .entry(name.to_owned())
-            .or_default()
-            .extend(answers);
+        self.scripts.entry(name.to_owned()).or_default().extend(answers);
     }
 
     /// The answer of every request whose name lacks a script or has used up its script.
@@ -105,9 +102,7 @@ impl SimServer {
     /// How many accepted connections ended, closed by either side.
     pub(crate) fn count_closed_connections(&self) -> usize {
         let quic = self.quic.iter().filter(|session| session.is_closed).count();
-        let tcp = (self.tcp.iter())
-            .filter(|session| session.socket.is_none())
-            .count();
+        let tcp = (self.tcp.iter()).filter(|session| session.socket.is_none()).count();
         quic + tcp
     }
 
@@ -187,9 +182,7 @@ impl SimServer {
     /// A QUIC connection of the loop to this server, whose datagrams the server routes.
     pub(super) fn connect_quic(&mut self, config: ClientConfig) -> (ConnectionHandle, Connection) {
         let now = self.clock.now();
-        let connection = self
-            .client
-            .connect(now, config, SERVER_ADDRESS, SERVER_NAME);
+        let connection = self.client.connect(now, config, SERVER_ADDRESS, SERVER_NAME);
         connection.expect("a client endpoint in memory connects")
     }
 
@@ -217,10 +210,7 @@ impl SimServer {
 
     /// Moves the datagrams of `connections` to the server, serves every request, and hands the due datagrams of the
     /// server to `connections`. Returns how much moved.
-    pub(super) fn step(
-        &mut self,
-        mut connections: Vec<(ConnectionHandle, &mut Connection)>,
-    ) -> usize {
+    pub(super) fn step(&mut self, mut connections: Vec<(ConnectionHandle, &mut Connection)>) -> usize {
         self.round += 1;
         let now = self.clock.now();
         let mut moved = self.take_client_datagrams(&mut connections, now);
@@ -301,8 +291,8 @@ impl SimServer {
             }
             Some(DatagramEvent::ConnectionEvent(handle, event)) => {
                 // An endpoint hands the handle of a drained connection to the next one
-                let session = (self.quic.iter_mut())
-                    .find(|session| session.handle == handle && !session.connection.is_drained());
+                let session =
+                    (self.quic.iter_mut()).find(|session| session.handle == handle && !session.connection.is_drained());
                 if let Some(session) = session {
                     session.connection.handle_event(event);
                 }
@@ -316,10 +306,7 @@ impl SimServer {
 
     fn read_quic_sessions(&mut self, now: Instant) -> usize {
         let Self {
-            quic,
-            requests,
-            events,
-            ..
+            quic, requests, events, ..
         } = self;
         let mut moved = 0;
         for session in quic.iter_mut() {
@@ -347,9 +334,8 @@ impl SimServer {
                 session.note_closed(events);
             }
             let serial = session.serial;
-            let reading = (requests.iter_mut()).filter(|request| {
-                request.serial == serial && request.state == RequestState::Reading
-            });
+            let reading = (requests.iter_mut())
+                .filter(|request| request.serial == serial && request.state == RequestState::Reading);
             for request in reading {
                 if let ServerStream::Quic(id) = request.stream {
                     moved += request.read_quic(&mut session.connection, id);
@@ -510,23 +496,18 @@ impl SimServer {
         }
     }
 
-    fn deliver_datagrams(
-        &mut self,
-        connections: &mut [(ConnectionHandle, &mut Connection)],
-        now: Instant,
-    ) -> usize {
+    fn deliver_datagrams(&mut self, connections: &mut [(ConnectionHandle, &mut Connection)], now: Instant) -> usize {
         let due = self.datagrams.take_due(now);
         let mut buffer = Vec::new();
         for datagram in &due {
             let datagram = BytesMut::from(&datagram[..]);
-            let event =
-                (self.client).handle(now, SERVER_ADDRESS, None, None, datagram, &mut buffer);
+            let event = (self.client).handle(now, SERVER_ADDRESS, None, None, datagram, &mut buffer);
             buffer.clear();
             let Some(DatagramEvent::ConnectionEvent(handle, event)) = event else {
                 continue;
             };
-            let connection = (connections.iter_mut())
-                .find(|(at, connection)| *at == handle && !connection.is_drained());
+            let connection =
+                (connections.iter_mut()).find(|(at, connection)| *at == handle && !connection.is_drained());
             if let Some((_, connection)) = connection {
                 connection.handle_event(event);
             }
@@ -628,11 +609,7 @@ impl TcpSession {
     }
 }
 
-fn build_configs(
-    clock: &Arc<SimClock>,
-    serial: u64,
-    not_after: u64,
-) -> (Arc<ServerConfig>, Arc<rustls::ServerConfig>) {
+fn build_configs(clock: &Arc<SimClock>, serial: u64, not_after: u64) -> (Arc<ServerConfig>, Arc<rustls::ServerConfig>) {
     let clock: Arc<dyn Clock> = Arc::clone(clock) as Arc<dyn Clock>;
     let not_before = clock.unix_secs().unwrap_or(0) - DELEGATION_LEAD_SECS;
     let cert = build_delegation(
@@ -667,14 +644,9 @@ fn build_endpoint_seed(draws: &mut SplitMix64) -> [u8; 32] {
     seed
 }
 
-fn find_request(
-    requests: &mut [Request],
-    serial: usize,
-    stream: ServerStream,
-) -> Option<&mut Request> {
-    (requests.iter_mut()).find(|request| {
-        request.serial == serial && request.stream == stream && request.state != RequestState::Done
-    })
+fn find_request(requests: &mut [Request], serial: usize, stream: ServerStream) -> Option<&mut Request> {
+    (requests.iter_mut())
+        .find(|request| request.serial == serial && request.stream == stream && request.state != RequestState::Done)
 }
 
 fn end_request(requests: &mut [Request], serial: usize, stream: ServerStream) {

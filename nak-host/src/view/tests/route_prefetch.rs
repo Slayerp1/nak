@@ -2,9 +2,7 @@ use super::*;
 use crate::console::ConsoleLog;
 use crate::input_region::HostEnvironment;
 use crate::layout::SqeEntry;
-use crate::sandbox::test_support::{
-    add_prefetch_record, build_flagged_requesting_frame_image, build_panic_image,
-};
+use crate::sandbox::test_support::{add_prefetch_record, build_flagged_requesting_frame_image, build_panic_image};
 use crate::view::guest_net::RequestLog;
 
 const ROUTE: &[u8] = b"/app";
@@ -30,11 +28,7 @@ fn the_first_frame_that_asks_for_its_route_claims_the_reply_with_the_ticket_of_t
 fn a_navigation_with_a_route_reply_keeps_app1_until_app2_commits_with_its_latest_frame() {
     let (mut view, net, sent) = load_app1();
     let app1 = view.to_entry();
-    let ticket = stage_next(
-        &mut view,
-        &net,
-        build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD),
-    );
+    let ticket = stage_next(&mut view, &net, build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD));
     assert!(view.to_entry() == app1 && view.history().peek(-1).is_none());
     assert!(view.needs_staged_frame());
     assert!(!run_staged_frame(&mut view, FRAME_AT_US));
@@ -54,10 +48,7 @@ fn a_navigation_with_a_route_reply_keeps_app1_until_app2_commits_with_its_latest
             .peek(-1)
             .is_some_and(|entry| entry.address == app1.address)
     );
-    assert_eq!(
-        view.get_guest().map(|guest| guest.route.as_str()),
-        Some("/next")
-    );
+    assert_eq!(view.get_guest().map(|guest| guest.route.as_str()), Some("/next"));
     assert!(view.has_unsolved_frame() && view.is_running());
 }
 
@@ -66,20 +57,12 @@ fn a_navigation_with_a_route_reply_keeps_app1_until_app2_commits_with_its_latest
 #[test]
 fn an_app2_that_asks_another_route_or_faults_commits_at_once() {
     let (mut view, net, sent) = load_app1();
-    let ticket = stage_next(
-        &mut view,
-        &net,
-        build_route_image(b"/other", FRAME_OUTPUT_HOLD),
-    );
+    let ticket = stage_next(&mut view, &net, build_route_image(b"/other", FRAME_OUTPUT_HOLD));
     assert!(run_staged_frame(&mut view, FRAME_AT_US));
     assert_eq!(sent.collect().cancels, [ticket]);
     assert_eq!(view.commit_staged(), Some(0));
     let lines = view.console().lines();
-    assert!(
-        lines
-            .back()
-            .is_some_and(|line| line.text.contains("Query::fetch"))
-    );
+    assert!(lines.back().is_some_and(|line| line.text.contains("Query::fetch")));
 
     let (mut view, net, _) = load_app1();
     stage_next(&mut view, &net, add_prefetch_record(&build_panic_image()));
@@ -119,11 +102,7 @@ fn a_hidden_view_and_a_screenshot_replace_at_once_and_a_new_tab_keeps_its_loadin
 fn a_new_load_during_the_wait_cancels_the_reply_before_the_claim_and_drops_app2_after_it() {
     for has_claimed in [false, true] {
         let (mut view, net, sent) = load_app1();
-        let ticket = stage_next(
-            &mut view,
-            &net,
-            build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD),
-        );
+        let ticket = stage_next(&mut view, &net, build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD));
         if has_claimed {
             run_staged_frame(&mut view, FRAME_AT_US);
         }
@@ -132,11 +111,7 @@ fn a_new_load_during_the_wait_cancels_the_reply_before_the_claim_and_drops_app2_
         let requests = sent.collect();
         let cancels: &[u64] = if has_claimed { &[] } else { &[ticket] };
         assert_eq!(requests.cancels, cancels, "{has_claimed}");
-        assert_eq!(
-            requests.drops.len(),
-            usize::from(has_claimed),
-            "{has_claimed}"
-        );
+        assert_eq!(requests.drops.len(), usize::from(has_claimed), "{has_claimed}");
     }
 }
 
@@ -164,11 +139,7 @@ fn a_load_that_keeps_the_instance_claims_in_its_first_frame_told_of_the_route() 
     let mut pins = build_memory_pins();
     let (net, sent) = build_recording_client();
     let mut view = View::open_remote(start, &net, &mut pins);
-    assert!(view.finish_load(
-        Ok(Fetched::App(build_app_body(image.clone(), false))),
-        &mut pins,
-        false
-    ));
+    assert!(view.finish_load(Ok(Fetched::App(build_app_body(image.clone(), false))), &mut pins, false));
     for _ in 0..2 {
         view.render(FrameContext::default(), &mut FrameTimings::default());
         let calls = sent.collect().calls;
@@ -186,11 +157,7 @@ fn a_load_that_keeps_the_instance_claims_in_its_first_frame_told_of_the_route() 
         panic!("the guest runs while its load is out");
     };
     let ticket = view.pending_load.as_ref().unwrap().link.ticket;
-    let kept = view.finish_load(
-        Ok(Fetched::App(build_app_body(image, true))),
-        &mut pins,
-        false,
-    );
+    let kept = view.finish_load(Ok(Fetched::App(build_app_body(image, true))), &mut pins, false);
     assert!(!kept, "the answer keeps the instance");
     view.render(FrameContext::default(), &mut FrameTimings::default());
     let requests = sent.collect();
@@ -221,11 +188,7 @@ fn an_app_without_the_record_gets_one_console_line_when_its_first_frame_asks_for
 #[test]
 fn the_deadline_waits_for_the_opening_frame_of_app2_and_commits_at_its_adoption() {
     let (mut view, net, _) = load_app1();
-    stage_next(
-        &mut view,
-        &net,
-        build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD),
-    );
+    stage_next(&mut view, &net, build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD));
     let job = dispatch_staged_frame(&mut view, FRAME_AT_US);
     assert!(view.find_commit_at_us().is_none());
     assert!(adopt_staged_frame(&mut view, job, FRAME_AT_US + 200_000));
@@ -236,11 +199,7 @@ fn the_deadline_waits_for_the_opening_frame_of_app2_and_commits_at_its_adoption(
 #[test]
 fn a_back_to_a_staged_app_arms_the_offsets_of_its_entry_at_the_commit() {
     let (mut view, net, _) = load_app1();
-    stage_next(
-        &mut view,
-        &net,
-        build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD),
-    );
+    stage_next(&mut view, &net, build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD));
     run_staged_frame(&mut view, FRAME_AT_US);
     assert!(view.commit_staged().is_some());
     let mut pins = build_memory_pins();
@@ -255,10 +214,7 @@ fn a_back_to_a_staged_app_arms_the_offsets_of_its_entry_at_the_commit() {
     assert!(!view.finish_load(Ok(Fetched::App(fetched)), &mut pins, true));
     run_staged_frame(&mut view, FRAME_AT_US);
     assert!(view.commit_staged().is_some());
-    assert!(matches!(
-        view.input.scrolls.target(),
-        Some(ScrollTarget::Offsets(_))
-    ));
+    assert!(matches!(view.input.scrolls.target(), Some(ScrollTarget::Offsets(_))));
 }
 
 // Catches a new tab behind app2 whose close stops the reply twice before the claim, and with `ERR_CANCELLED` after it
@@ -283,11 +239,7 @@ fn a_new_tab_behind_app2_leaves_its_load_ticket_to_app2_when_it_closes() {
         let requests = sent.collect();
         let cancels: &[u64] = if has_claimed { &[] } else { &[ticket] };
         assert_eq!(requests.cancels, cancels, "{has_claimed}");
-        assert_eq!(
-            requests.drops.len(),
-            usize::from(has_claimed),
-            "{has_claimed}"
-        );
+        assert_eq!(requests.drops.len(), usize::from(has_claimed), "{has_claimed}");
     }
 }
 
@@ -295,11 +247,7 @@ fn a_new_tab_behind_app2_leaves_its_load_ticket_to_app2_when_it_closes() {
 #[test]
 fn every_staged_frame_takes_the_scale_of_the_pane() {
     let (mut view, net, _) = load_app1();
-    let ticket = stage_next(
-        &mut view,
-        &net,
-        build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD),
-    );
+    let ticket = stage_next(&mut view, &net, build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD));
     run_staged_frame(&mut view, FRAME_AT_US);
     assert!(view.finish_call(ticket, CallResult::default()));
     let context = FrameContext {
@@ -322,17 +270,12 @@ fn every_staged_frame_takes_the_scale_of_the_pane() {
 #[test]
 fn a_waiting_call_of_app2_gives_its_deadline_to_the_view_and_expires_into_a_staged_frame() {
     let (mut view, net, _) = load_app1();
-    stage_next(
-        &mut view,
-        &net,
-        build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD),
-    );
+    stage_next(&mut view, &net, build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD));
     run_staged_frame(&mut view, FRAME_AT_US);
     assert!(!view.needs_staged_frame());
     let staged = view.get_staged_mut().unwrap();
     let ViewSource::Guest(Guest {
-        net: Some(guest_net),
-        ..
+        net: Some(guest_net), ..
     }) = &mut staged.source
     else {
         panic!("app2 runs a guest with a network origin");
@@ -348,12 +291,8 @@ fn a_waiting_call_of_app2_gives_its_deadline_to_the_view_and_expires_into_a_stag
     };
     let log = &mut RequestLog::default();
     let console = &mut ConsoleLog::default();
-    guest_net
-        .submit(entry, log, console, false, Instant::now())
-        .unwrap();
-    let deadline = view
-        .find_waiting_call_deadline()
-        .expect("the call of app2 waits");
+    guest_net.submit(entry, log, console, false, Instant::now()).unwrap();
+    let deadline = view.find_waiting_call_deadline().expect("the call of app2 waits");
     view.expire_waiting_calls(deadline + Duration::from_secs(1));
     assert!(view.needs_staged_frame());
 }
@@ -362,11 +301,7 @@ fn a_waiting_call_of_app2_gives_its_deadline_to_the_view_and_expires_into_a_stag
 #[test]
 fn a_change_of_the_environment_during_the_wait_reaches_app2() {
     let (mut view, net, _) = load_app1();
-    stage_next(
-        &mut view,
-        &net,
-        build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD),
-    );
+    stage_next(&mut view, &net, build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD));
     run_staged_frame(&mut view, FRAME_AT_US);
     let environment = HostEnvironment {
         utc_offset_minutes: 120,

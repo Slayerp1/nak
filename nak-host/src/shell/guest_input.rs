@@ -186,9 +186,7 @@ pub(super) fn find_hid_scancode(physical: PhysicalKey) -> Option<u8> {
 /// The `KeyEvent::logical_key` of `logical` in the layout of the keyboard.
 pub(super) fn calculate_logical_key(logical: &Key) -> u32 {
     match logical {
-        Key::Named(named) => {
-            find_named_hid_usage(*named).map_or(0, |usage| key::NAMED_BIT | u32::from(usage))
-        }
+        Key::Named(named) => find_named_hid_usage(*named).map_or(0, |usage| key::NAMED_BIT | u32::from(usage)),
         Key::Character(text) => {
             let mut chars = text.chars();
             match (chars.next(), chars.next()) {

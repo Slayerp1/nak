@@ -9,9 +9,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 
 pub(crate) use super::interpreter::{A0, A7, EBREAK, ECALL, UNIMP};
-use super::interpreter::{
-    Cpu, OP_AUIPC, OP_BRANCH, OP_IMM, OP_JAL, OP_JALR, OP_LOAD, OP_LUI, OP_REG, OP_STORE, RA,
-};
+use super::interpreter::{Cpu, OP_AUIPC, OP_BRANCH, OP_IMM, OP_JAL, OP_JALR, OP_LOAD, OP_LUI, OP_REG, OP_STORE, RA};
 #[cfg(target_arch = "x86_64")]
 use super::jit::NativeCode;
 use super::{GuestFault, MmuSandbox, VerifiedNak, verify_nak};
@@ -23,8 +21,8 @@ use nak_abi::frame::{
     FRAME_OUTPUT_REQUEST_REDRAW, FrameContext,
 };
 use nak_abi::nak_file::{
-    MIN_FRAME_ARENA_SIZE, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
-    SectionLayout, TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE,
+    MIN_FRAME_ARENA_SIZE, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SectionLayout,
+    TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE,
 };
 use nak_abi::queue::{OP_CANCEL, OP_NAVIGATE_ROUTE, Sqe};
 use nak_pack::{PublisherKeyFile, parse_publisher_key_file, rotate_key};
@@ -163,12 +161,7 @@ pub(crate) fn resign_with(image: &mut [u8], key: &[u8; 32]) {
 }
 
 /// An empty description leaves its record out.
-pub(crate) fn build_listed_image(
-    key: &[u8; 32],
-    app_id: u8,
-    title: &str,
-    description: &str,
-) -> Vec<u8> {
+pub(crate) fn build_listed_image(key: &[u8; 32], app_id: u8, title: &str, description: &str) -> Vec<u8> {
     let payload = ret().to_le_bytes();
     let mut header = test_header(payload.len() as u32, 0, 0);
     header.pubkey = SigningKey::from_bytes(key).verifying_key().to_bytes();
@@ -213,8 +206,8 @@ pub(crate) fn read_doom_image() -> Option<Vec<u8>> {
         println!("{DOOM_IMAGE_VARIABLE} is not set, so the doom run is skipped");
         return None;
     };
-    let image = fs::read(&path)
-        .unwrap_or_else(|error| panic!("{DOOM_IMAGE_VARIABLE} names {}: {error}", path.display()));
+    let image =
+        fs::read(&path).unwrap_or_else(|error| panic!("{DOOM_IMAGE_VARIABLE} names {}: {error}", path.display()));
     Some(image)
 }
 
@@ -239,16 +232,9 @@ pub(crate) fn counted_loop_image(iterations: u32) -> Vec<u8> {
 }
 
 pub(crate) fn counted_output_loop_image(iterations: u32, output_flags: u32) -> Vec<u8> {
-    assert!(
-        output_flags < 2048,
-        "one ADDI holds a 12-bit signed immediate"
-    );
+    assert!(output_flags < 2048, "one ADDI holds a 12-bit signed immediate");
     let offset = offset_of!(FrameContext, output_flags) as i32;
-    let request = [
-        i(ADDI, T1, ZERO, output_flags as i32),
-        s(SW, A0, T1, offset),
-        ret(),
-    ];
+    let request = [i(ADDI, T1, ZERO, output_flags as i32), s(SW, A0, T1, offset), ret()];
     sign_code(&[&assemble_counted_loop(iterations)[..], &request].concat())
 }
 
@@ -337,11 +323,7 @@ pub(crate) fn build_static_frame_image(elements: &[UiElement], title: &str) -> V
 /// A guest that writes `elements` in every frame, with each pixels leaf whose `text_offset` is `DATA_PICTURE` pointed at
 /// `data_picture` in `.data` and each one whose `text_offset` is `RODATA_PICTURE` pointed at `rodata_picture` in
 /// `.rodata`.
-pub(crate) fn build_picture_frame_image(
-    elements: &[UiElement],
-    data_picture: &[u8],
-    rodata_picture: &[u8],
-) -> Vec<u8> {
+pub(crate) fn build_picture_frame_image(elements: &[UiElement], data_picture: &[u8], rodata_picture: &[u8]) -> Vec<u8> {
     assemble_picture_frame_image(elements, data_picture, rodata_picture, false, 0)
 }
 
@@ -389,55 +371,29 @@ pub(crate) fn build_ext_frame_image(elements: &[UiElement], ext: &[u32], paths: 
     let code: Vec<u8> = (assemble(layout.data_offset, layout.rodata_offset).iter())
         .flat_map(|word| word.to_le_bytes())
         .collect();
-    signed_image(
-        header,
-        &[&code[..], &rodata, bytemuck::cast_slice(&frame)].concat(),
-    )
+    signed_image(header, &[&code[..], &rodata, bytemuck::cast_slice(&frame)].concat())
 }
 
 /// The guest of `build_picture_frame_image` that leaves its last element out of every second frame, from its second frame
 /// on.
-pub(crate) fn build_blinking_picture_frame_image(
-    elements: &[UiElement],
-    data_picture: &[u8],
-) -> Vec<u8> {
+pub(crate) fn build_blinking_picture_frame_image(elements: &[UiElement], data_picture: &[u8]) -> Vec<u8> {
     assemble_picture_frame_image(elements, data_picture, &[], true, 0)
 }
 
 /// The guest of `build_picture_frame_image` that asks for the next frame in every frame, as an animation does.
-pub(crate) fn build_redrawing_picture_frame_image(
-    elements: &[UiElement],
-    data_picture: &[u8],
-) -> Vec<u8> {
-    assemble_picture_frame_image(
-        elements,
-        data_picture,
-        &[],
-        false,
-        FRAME_OUTPUT_REQUEST_REDRAW,
-    )
+pub(crate) fn build_redrawing_picture_frame_image(elements: &[UiElement], data_picture: &[u8]) -> Vec<u8> {
+    assemble_picture_frame_image(elements, data_picture, &[], false, FRAME_OUTPUT_REQUEST_REDRAW)
 }
 
 /// The guest of `build_static_frame_image` that also writes `wake_at_us` in every frame.
-pub(crate) fn build_waking_frame_image(
-    elements: &[UiElement],
-    title: &str,
-    wake_at_us: u64,
-) -> Vec<u8> {
+pub(crate) fn build_waking_frame_image(elements: &[UiElement], title: &str, wake_at_us: u64) -> Vec<u8> {
     let wake_at = offset_of!(FrameContext, wake_at_us) as i32;
-    let stores = [
-        (wake_at_us as u32, wake_at),
-        ((wake_at_us >> 32) as u32, wake_at + 4),
-    ];
+    let stores = [(wake_at_us as u32, wake_at), ((wake_at_us >> 32) as u32, wake_at + 4)];
     build_storing_frame_image(elements, title, "", &stores, &[], &[])
 }
 
 /// The guest of `build_static_frame_image` whose frame names the ext table `ext_words`, which `.data` holds after `title`.
-pub(crate) fn build_extended_frame_image(
-    elements: &[UiElement],
-    title: &str,
-    ext_words: &[u32],
-) -> Vec<u8> {
+pub(crate) fn build_extended_frame_image(elements: &[UiElement], title: &str, ext_words: &[u32]) -> Vec<u8> {
     build_storing_frame_image(elements, title, "", &[], &[], ext_words)
 }
 
@@ -449,10 +405,7 @@ pub(crate) fn build_focusing_frame_image(
     focus_id: u64,
 ) -> Vec<u8> {
     let focus_at = offset_of!(FrameContext, requested_focus_id) as i32;
-    let stores = [
-        (focus_id as u32, focus_at),
-        ((focus_id >> 32) as u32, focus_at + 4),
-    ];
+    let stores = [(focus_id as u32, focus_at), ((focus_id >> 32) as u32, focus_at + 4)];
     build_storing_frame_image(elements, title, "", &stores, &[], ext_words)
 }
 
@@ -500,10 +453,7 @@ pub(crate) fn build_rescaling_frame_image(elements: &[UiElement], scale_permille
 
 /// The guest of `build_static_frame_image` that is valid for the viewport widths and the heights of `valid_ranges`, each
 /// `[min, end]` as the `FrameContext` holds it.
-pub(crate) fn build_ranged_frame_image(
-    elements: &[UiElement],
-    valid_ranges: [[u16; 2]; 2],
-) -> Vec<u8> {
+pub(crate) fn build_ranged_frame_image(elements: &[UiElement], valid_ranges: [[u16; 2]; 2]) -> Vec<u8> {
     let [w, h] = valid_ranges.map(|[min, end]| u32::from(min) | u32::from(end) << 16);
     let stores = [
         (w, offset_of!(FrameContext, valid_w_min) as i32),
@@ -520,10 +470,7 @@ pub(crate) fn build_false_viewport_frame_image(
     [min, end]: [u16; 2],
 ) -> Vec<u8> {
     let stores = [
-        (
-            u32::from(viewport_w),
-            offset_of!(FrameContext, viewport_w) as i32,
-        ),
+        (u32::from(viewport_w), offset_of!(FrameContext, viewport_w) as i32),
         (
             u32::from(min) | u32::from(end) << 16,
             offset_of!(FrameContext, valid_w_min) as i32,
@@ -567,10 +514,7 @@ pub(crate) fn build_banded_frame_image(elements: &[UiElement], cuts: [u16; 2]) -
 
 /// A guest whose `render()` writes a root and the requests `sqes` builds from the guest address of `paths` in `.data` and
 /// the address of its heap of 16 KB, in every frame.
-pub(crate) fn build_requesting_frame_image(
-    paths: &[u8],
-    sqes: impl Fn(u32, u32) -> Vec<Sqe>,
-) -> Vec<u8> {
+pub(crate) fn build_requesting_frame_image(paths: &[u8], sqes: impl Fn(u32, u32) -> Vec<Sqe>) -> Vec<u8> {
     build_flagged_requesting_frame_image(paths, 0, sqes)
 }
 
@@ -619,11 +563,7 @@ pub(crate) fn build_flagged_requesting_frame_image(
 
 /// A guest whose `render()` writes `elements`, and navigates to `edited` in a frame with `FRAME_INPUT_TEXT_EDITED` and to
 /// `clicked` in a frame with a click, a push when the View holds an activation. Its text inputs are empty.
-pub(crate) fn build_navigating_input_image(
-    elements: &[UiElement],
-    edited: &[u8],
-    clicked: &[u8],
-) -> Vec<u8> {
+pub(crate) fn build_navigating_input_image(elements: &[UiElement], edited: &[u8], clicked: &[u8]) -> Vec<u8> {
     let routes = [edited, clicked].concat();
     let table_start = (STATIC_FIELD_BYTES + routes.len()).next_multiple_of(align_of::<Sqe>());
     let data_size = (table_start + 2 * size_of::<Sqe>()) as u32;
@@ -652,54 +592,29 @@ pub(crate) fn build_navigating_input_image(
             .collect();
         code.extend([
             i(ADDI, T2, ZERO, elements.len() as i32),
-            s(
-                SW,
-                A0,
-                T2,
-                context_field(offset_of!(FrameContext, element_count)),
-            ),
+            s(SW, A0, T2, context_field(offset_of!(FrameContext, element_count))),
         ]);
         let request = |table_at: u32| {
             let [upper, lower] = li(T2, table_at);
             [
                 upper,
                 lower,
-                s(
-                    SW,
-                    A0,
-                    T2,
-                    context_field(offset_of!(FrameContext, sqe_offset)),
-                ),
+                s(SW, A0, T2, context_field(offset_of!(FrameContext, sqe_offset))),
                 i(ADDI, T2, ZERO, 1),
-                s(
-                    SH,
-                    A0,
-                    T2,
-                    context_field(offset_of!(FrameContext, sqe_count)),
-                ),
+                s(SH, A0, T2, context_field(offset_of!(FrameContext, sqe_count))),
                 ret(),
             ]
         };
         let skip = 4 * (request(0).len() as i32 + 1);
         let tables = [0, 1].map(|at| data_offset + (table_start + at * size_of::<Sqe>()) as u32);
         code.extend([
-            i(
-                LW,
-                T3,
-                A0,
-                context_field(offset_of!(FrameContext, input_flags)),
-            ),
+            i(LW, T3, A0, context_field(offset_of!(FrameContext, input_flags))),
             i(ANDI, T3, T3, FRAME_INPUT_TEXT_EDITED as i32),
             b(BEQ, T3, ZERO, skip),
         ]);
         code.extend(request(tables[0]));
         code.extend([
-            i(
-                LW,
-                T3,
-                A0,
-                context_field(offset_of!(FrameContext, clicked_id)),
-            ),
+            i(LW, T3, A0, context_field(offset_of!(FrameContext, clicked_id))),
             b(BEQ, T3, ZERO, skip),
         ]);
         code.extend(request(tables[1]));
@@ -714,10 +629,7 @@ pub(crate) fn build_navigating_input_image(
         path_len: len as u32,
         ..Sqe::default()
     };
-    let table = [
-        navigation(0, edited.len()),
-        navigation(edited.len(), clicked.len()),
-    ];
+    let table = [navigation(0, edited.len()), navigation(edited.len(), clicked.len())];
     let code: Vec<u8> = (assemble(layout.data_offset).iter())
         .flat_map(|word| word.to_le_bytes())
         .collect();
@@ -749,11 +661,7 @@ pub(crate) fn build_request(op: u16, user_data: u64) -> Sqe {
 }
 
 /// The guest of `build_static_frame_image` whose text inputs hold `field_text`, at most 12 bytes.
-pub(crate) fn build_filled_field_image(
-    elements: &[UiElement],
-    title: &str,
-    field_text: &str,
-) -> Vec<u8> {
+pub(crate) fn build_filled_field_image(elements: &[UiElement], title: &str, field_text: &str) -> Vec<u8> {
     build_storing_frame_image(elements, title, field_text, &[], &[], &[])
 }
 
@@ -765,17 +673,11 @@ pub(super) fn run_program(code: &[u32], fuel: u32) -> GuestRun {
     {
         let native = NativeCode::new(&nak).unwrap();
         let compare = |fuel, expected: &GuestRun| {
-            let actual = run_engine(&nak, fuel, |cpu, mem, a0, fuel| {
-                native.call(cpu, mem, a0, fuel)
-            });
+            let actual = run_engine(&nak, fuel, |cpu, mem, a0, fuel| native.call(cpu, mem, a0, fuel));
             assert_eq!(&actual, expected, "native code with fuel {fuel}");
         };
         compare(fuel, &interpreted);
-        if let Some(fuel) = interpreted
-            .result
-            .ok()
-            .and_then(|executed| executed.checked_sub(1))
-        {
+        if let Some(fuel) = interpreted.result.ok().and_then(|executed| executed.checked_sub(1)) {
             compare(fuel, &run_engine(&nak, fuel, Cpu::call));
         }
     }
@@ -797,9 +699,7 @@ pub(super) fn run_engine(
     let result = call_guest(&mut cpu, &mut mem, l.frame_arena_offset, fuel);
     let mut memory = DefaultHasher::new();
     for offset in pages.into_iter().chain([l.data_offset]) {
-        mem.load::<{ OS_PAGE_SIZE as usize }>(offset)
-            .ok()
-            .hash(&mut memory);
+        mem.load::<{ OS_PAGE_SIZE as usize }>(offset).ok().hash(&mut memory);
     }
     GuestRun {
         result,
@@ -814,12 +714,7 @@ pub(crate) fn sign_code(code: &[u32]) -> Vec<u8> {
 }
 
 pub(crate) const fn r((funct7, funct3): Op, rd: usize, rs1: usize, rs2: usize) -> u32 {
-    funct7 << 25
-        | (rs2 as u32) << 20
-        | (rs1 as u32) << 15
-        | funct3 << 12
-        | (rd as u32) << 7
-        | OP_REG
+    funct7 << 25 | (rs2 as u32) << 20 | (rs1 as u32) << 15 | funct3 << 12 | (rd as u32) << 7 | OP_REG
 }
 
 pub(crate) const fn i((opcode, funct3): Op, rd: usize, rs1: usize, imm: i32) -> u32 {
@@ -828,12 +723,7 @@ pub(crate) const fn i((opcode, funct3): Op, rd: usize, rs1: usize, imm: i32) -> 
 
 pub(crate) const fn s(funct3: u32, rs1: usize, rs2: usize, imm: i32) -> u32 {
     let imm = imm as u32;
-    (imm >> 5) << 25
-        | (rs2 as u32) << 20
-        | (rs1 as u32) << 15
-        | funct3 << 12
-        | (imm & 31) << 7
-        | OP_STORE
+    (imm >> 5) << 25 | (rs2 as u32) << 20 | (rs1 as u32) << 15 | funct3 << 12 | (imm & 31) << 7 | OP_STORE
 }
 
 pub(crate) const fn b(funct3: u32, rs1: usize, rs2: usize, imm: i32) -> u32 {
@@ -975,12 +865,7 @@ fn assemble_timed_redraw(output_flags: u32, redraw_at_us: u64) -> Vec<u32> {
 
 fn assemble_counted_loop(iterations: u32) -> [u32; 4] {
     let [load_upper, add_lower] = li(T0, iterations);
-    [
-        load_upper,
-        add_lower,
-        i(ADDI, T0, T0, -1),
-        b(BNE, T0, ZERO, -4),
-    ]
+    [load_upper, add_lower, i(ADDI, T0, T0, -1), b(BNE, T0, ZERO, -4)]
 }
 
 fn build_storing_frame_image(
@@ -993,10 +878,7 @@ fn build_storing_frame_image(
 ) -> Vec<u8> {
     let field_len = (field_text.len() as u32).to_le_bytes();
     let field = [&field_len[..], field_text.as_bytes()].concat();
-    assert!(
-        field.len() <= STATIC_FIELD_BYTES,
-        "the field text fits its buffer"
-    );
+    assert!(field.len() <= STATIC_FIELD_BYTES, "the field text fits its buffer");
     let words = size_of_val(elements) / 4;
     assert!(
         FRAME_ELEMENTS_OFFSET as usize + 4 * words <= 2048,
@@ -1013,10 +895,7 @@ fn build_storing_frame_image(
     };
     let ext_stores = |data_offset: u32| {
         let table = [
-            (
-                data_offset + ext_start as u32,
-                offset_of!(FrameContext, ext_offset),
-            ),
+            (data_offset + ext_start as u32, offset_of!(FrameContext, ext_offset)),
             (ext_words.len() as u32, offset_of!(FrameContext, ext_count)),
         ];
         let count = if ext_words.is_empty() { 0 } else { table.len() };
@@ -1076,13 +955,7 @@ fn build_storing_frame_image(
         .flat_map(|word| word.to_le_bytes())
         .collect();
     let ext_words: Vec<u32> = (ext_words.iter())
-        .map(|&word| {
-            if word == TITLE_ADDRESS {
-                title_at
-            } else {
-                word
-            }
-        })
+        .map(|&word| if word == TITLE_ADDRESS { title_at } else { word })
         .collect();
     let data = [
         &field[..],

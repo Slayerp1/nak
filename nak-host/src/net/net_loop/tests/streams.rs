@@ -1,9 +1,8 @@
 use nak_abi::queue::{CQE_MORE, CQE_OUTCOME_OK, CQE_UTF8};
 use nak_abi::wire::{
-    CONTENT_UTF8, ERR_VIEW_CLOSED, MAX_STREAM_CHUNK_LEN, OUTCOME_APP_ERROR, OUTCOME_GATEWAY_ERROR,
-    OUTCOME_OK, ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED,
-    TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS,
-    WIRE_OP_QUERY, WIRE_OP_STREAM,
+    CONTENT_UTF8, ERR_VIEW_CLOSED, MAX_STREAM_CHUNK_LEN, OUTCOME_APP_ERROR, OUTCOME_GATEWAY_ERROR, OUTCOME_OK,
+    ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_RESET_OR_TRUNCATED,
+    TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS, WIRE_OP_QUERY, WIRE_OP_STREAM,
 };
 use nak_transport::{IDLE_TIMEOUT, KEEP_ALIVE_INTERVAL};
 
@@ -56,8 +55,7 @@ fn a_tcp_stream_returns_its_credit_only_when_a_chunk_goes_to_the_guest() {
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     rig.tcp.answer_calls(build_head(0), b"", false);
     rig.run_until(|rig| rig.calls.len() == 1);
-    rig.tcp
-        .answer_calls(build_head(0), &vec![b'd'; sent], false);
+    rig.tcp.answer_calls(build_head(0), &vec![b'd'; sent], false);
     let window = size_of::<ResponseHeader>() + MAX_STREAM_CHUNK_LEN as usize;
     rig.run_until(|rig| rig.find_job(1).rx_bytes == window);
     rig.turn();
@@ -83,8 +81,7 @@ fn a_chunk_of_text_ends_at_a_whole_code_point_and_its_tail_goes_with_the_next_re
     read_stream(&mut rig, 1, 64);
     rig.turn();
     assert_eq!(rig.calls.len(), 2);
-    rig.tcp
-        .answer_calls(build_head(CONTENT_UTF8), b"\xA9b", false);
+    rig.tcp.answer_calls(build_head(CONTENT_UTF8), b"\xA9b", false);
     rig.run_until(|rig| rig.calls.len() == 3);
     assert_eq!(
         collect_chunks(&rig)[1..],
@@ -139,9 +136,7 @@ fn an_expired_delegation_ends_a_stream_and_the_next_call_races_again() {
         panic!("the origin is live");
     };
     main.not_after = Some(0);
-    origin
-        .jobs
-        .push(build_call_job(2, WIRE_OP_QUERY, 1, started));
+    origin.jobs.push(build_call_job(2, WIRE_OP_QUERY, 1, started));
     rig.turn();
     let ended: Vec<_> = (rig.calls.iter())
         .map(|(ticket, result)| (*ticket, result.code))
@@ -160,9 +155,7 @@ fn a_dropped_instance_ends_its_streams_without_a_result() {
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     rig.tcp.answer_calls(build_head(0), b"", false);
     rig.run_until(|rig| rig.calls.len() == 1);
-    rig.commands
-        .send(Command::DropInstance { instance: 1 })
-        .unwrap();
+    rig.commands.send(Command::DropInstance { instance: 1 }).unwrap();
     rig.run_until(|rig| rig.tcp.collect_stop_codes() == [ERR_VIEW_CLOSED]);
     assert!(rig.find_origin().jobs.is_empty());
     assert_eq!(rig.calls.len(), 1);
@@ -186,10 +179,7 @@ fn a_stream_of_another_key_ends_with_connect_failed_and_leaves_the_connection_an
     let pin = Some(build_pin(OTHER_KEY));
     rig.net_loop.start_job(2, &remote, pin, other, rig.now);
     rig.run_until(|rig| rig.calls.len() == 1);
-    assert_eq!(
-        (rig.calls[0].0, rig.calls[0].1.code),
-        (2, TRANSPORT_ERR_CONNECT_FAILED)
-    );
+    assert_eq!((rig.calls[0].0, rig.calls[0].1.code), (2, TRANSPORT_ERR_CONNECT_FAILED));
     assert_eq!(rig.tcp.held_len(), 1);
     assert_eq!(rig.tcp.session_count(), 1);
     assert_eq!(rig.find_origin().pin, None);
@@ -227,9 +217,7 @@ fn a_stream_of_another_key_on_a_crowded_connection_ends_with_connect_failed() {
 #[test]
 fn a_crowded_connection_past_its_delegation_leaves_a_waiting_stream_waiting() {
     let started = Instant::now();
-    let jobs = (1..=112)
-        .map(|ticket| build_stream_job(ticket, 64, started))
-        .collect();
+    let jobs = (1..=112).map(|ticket| build_stream_job(ticket, 64, started)).collect();
     let mut rig = start_rig(jobs, started);
     rig.run_until(|rig| rig.tcp.held_len() == 112);
     let origin = rig.find_origin();
@@ -277,16 +265,11 @@ fn an_ok_head_after_a_busy_retry_refills_the_bucket_as_an_answer_does() {
 #[test]
 fn a_connection_that_carries_112_streams_fails_the_next_stream_and_sends_a_query() {
     let started = Instant::now();
-    let mut jobs: Vec<Job> = (1..=113)
-        .map(|ticket| build_stream_job(ticket, 64, started))
-        .collect();
+    let mut jobs: Vec<Job> = (1..=113).map(|ticket| build_stream_job(ticket, 64, started)).collect();
     jobs.push(build_call_job(114, WIRE_OP_QUERY, 1, started));
     let mut rig = start_rig(jobs, started);
     rig.run_until(|rig| rig.tcp.held_len() == 113 && !rig.calls.is_empty());
-    assert_eq!(
-        (rig.calls[0].0, rig.calls[0].1.code),
-        (113, TRANSPORT_ERR_TOO_MANY_OPS)
-    );
+    assert_eq!((rig.calls[0].0, rig.calls[0].1.code), (113, TRANSPORT_ERR_TOO_MANY_OPS));
     assert!(rig.find_job(114).sent.is_some());
     assert_eq!(rig.calls.len(), 1);
 }
@@ -332,12 +315,7 @@ fn a_tcp_connection_stops_its_pings_once_its_stream_ends_or_closes() {
         } else {
             rig.tcp.answer_calls(build_head(0), b"", true);
         }
-        rig.run_until(|rig| {
-            rig.net_loop
-                .origins
-                .values()
-                .all(|origin| origin.jobs.is_empty())
-        });
+        rig.run_until(|rig| rig.net_loop.origins.values().all(|origin| origin.jobs.is_empty()));
         rig.turn();
         let Phase::Live { main, .. } = &mut rig.find_origin().phase else {
             panic!("the origin is live");
@@ -385,9 +363,7 @@ fn send_head_then(rig: &mut ClientRig, content_type: u16, bytes: &[u8]) {
 }
 
 fn read_stream(rig: &mut ClientRig, ticket: u64, max_len: u32) {
-    rig.commands
-        .send(Command::ReadStream { ticket, max_len })
-        .unwrap();
+    rig.commands.send(Command::ReadStream { ticket, max_len }).unwrap();
     rig.turn();
 }
 

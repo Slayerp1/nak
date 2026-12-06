@@ -10,9 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use bytes::Bytes;
 
-use nak_abi::wire::{
-    CONTENT_BYTES, MAX_RESPONSE_LEN, OUTCOME_OK, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED,
-};
+use nak_abi::wire::{CONTENT_BYTES, MAX_RESPONSE_LEN, OUTCOME_OK, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED};
 
 use crate::catalog::is_windows_device_name;
 use crate::core::{BodyOutcome, Completion, ExchangeTarget, RequestHead};
@@ -78,11 +76,7 @@ pub(crate) enum DiskRequest {
 impl DiskRequest {
     pub(crate) fn execute(self, static_dir: &StaticDir) -> Completion {
         match self {
-            Self::Open {
-                target,
-                head,
-                guard,
-            } => {
+            Self::Open { target, head, guard } => {
                 let outcome = match static_dir.open_and_read_first(&head.slug, &head.route, guard) {
                     Ok(opened) => BodyOutcome::Head {
                         outcome: OUTCOME_OK,
@@ -133,9 +127,7 @@ impl StaticDir {
     ) -> Self {
         let startup_canon_key = fs::canonicalize(&excluded_key).ok();
         #[cfg(unix)]
-        let startup_key_inode = fs::metadata(&excluded_key)
-            .ok()
-            .map(|meta| (meta.dev(), meta.ino()));
+        let startup_key_inode = fs::metadata(&excluded_key).ok().map(|meta| (meta.dev(), meta.ino()));
         Self {
             max_file_len: MAX_RESPONSE_LEN,
             files_dir,
@@ -164,8 +156,7 @@ impl StaticDir {
         let candidate = app_root.join(&rel_sub);
 
         // Layer 2 resolves 8.3 short names, case, trailing Win32 characters, and symlinks
-        let canon_base =
-            fs::canonicalize(&self.files_dir).map_err(|_| StaticOpenError::NotFound)?;
+        let canon_base = fs::canonicalize(&self.files_dir).map_err(|_| StaticOpenError::NotFound)?;
         let canon_file = fs::canonicalize(&candidate).map_err(|_| StaticOpenError::NotFound)?;
 
         // @SECURITY Layer 3 checks containment against `canon_base` first so `<dir>/<slug>` symlinks cannot escape
@@ -207,8 +198,7 @@ impl StaticDir {
         if !pre_meta.file_type().is_file() {
             return Err(StaticOpenError::NotFound);
         }
-        let mut file =
-            open_nonblocking_regular(&canon_file).map_err(|_| StaticOpenError::NotFound)?;
+        let mut file = open_nonblocking_regular(&canon_file).map_err(|_| StaticOpenError::NotFound)?;
         let post_meta = file.metadata().map_err(|_| StaticOpenError::NotFound)?;
         if !post_meta.file_type().is_file() {
             return Err(StaticOpenError::NotFound);
@@ -228,8 +218,7 @@ impl StaticDir {
 
         let total_usize = total_len as usize;
         let first_target = total_usize.min(STATIC_CHUNK_SIZE);
-        let first_chunk =
-            read_full_chunk(&mut file, first_target).map_err(|_| StaticOpenError::NotFound)?;
+        let first_chunk = read_full_chunk(&mut file, first_target).map_err(|_| StaticOpenError::NotFound)?;
         if first_chunk.len() < first_target {
             return Ok(OpenedStatic {
                 total_len: first_chunk.len() as u32,
@@ -276,8 +265,7 @@ impl StaticDir {
                 .ancestors()
                 .take_while(|ancestor| *ancestor != canon_base)
                 .any(|ancestor| {
-                    fs::symlink_metadata(ancestor)
-                        .is_ok_and(|meta| hidden.contains(&(meta.dev(), meta.ino())))
+                    fs::symlink_metadata(ancestor).is_ok_and(|meta| hidden.contains(&(meta.dev(), meta.ino())))
                 })
     }
 
@@ -286,10 +274,7 @@ impl StaticDir {
         self.hidden_folders
             .iter()
             .filter(|folder| Some(folder.as_path()) != passed)
-            .any(|folder| {
-                fs::canonicalize(folder)
-                    .is_ok_and(|canon_hidden| canon_file.starts_with(canon_hidden))
-            })
+            .any(|folder| fs::canonicalize(folder).is_ok_and(|canon_hidden| canon_file.starts_with(canon_hidden)))
     }
 }
 
@@ -304,9 +289,7 @@ fn is_inside(canon_file: &Path, folder: &Path, canon_base: &Path) -> bool {
     canon_file
         .ancestors()
         .take_while(|ancestor| *ancestor != canon_base)
-        .any(|ancestor| {
-            fs::symlink_metadata(ancestor).is_ok_and(|meta| (meta.dev(), meta.ino()) == folder_id)
-        })
+        .any(|ancestor| fs::symlink_metadata(ancestor).is_ok_and(|meta| (meta.dev(), meta.ino()) == folder_id))
 }
 
 #[cfg(not(unix))]
@@ -316,9 +299,7 @@ fn is_inside(canon_file: &Path, folder: &Path, _canon_base: &Path) -> bool {
 
 /// Layer 1 raw segment check rejecting `..`, `\`, NUL, colon, `~`, empty segments, dotfiles, trailing `.`/`' '`, and devices.
 fn validate_raw_relative_path(raw_path: &str) -> Result<PathBuf, StaticOpenError> {
-    let rel = raw_path
-        .strip_prefix('/')
-        .ok_or(StaticOpenError::NotFound)?;
+    let rel = raw_path.strip_prefix('/').ok_or(StaticOpenError::NotFound)?;
     let mut out = PathBuf::new();
     let mut last_seg = "";
     for seg in rel.split('/') {
@@ -334,10 +315,7 @@ fn validate_raw_relative_path(raw_path: &str) -> Result<PathBuf, StaticOpenError
     Ok(out)
 }
 
-fn validate_canonical_relative(
-    canon_file: &Path,
-    canon_root: &Path,
-) -> Result<(), StaticOpenError> {
+fn validate_canonical_relative(canon_file: &Path, canon_root: &Path) -> Result<(), StaticOpenError> {
     let rel = canon_file
         .strip_prefix(canon_root)
         .map_err(|_| StaticOpenError::NotFound)?;
@@ -364,9 +342,7 @@ pub(crate) fn is_safe_segment(seg: &str) -> bool {
     !seg.is_empty()
         && !seg.starts_with('.')
         && !seg.ends_with(['.', ' '])
-        && !seg
-            .bytes()
-            .any(|byte| matches!(byte, b'\\' | 0 | b':' | b'~'))
+        && !seg.bytes().any(|byte| matches!(byte, b'\\' | 0 | b':' | b'~'))
         && !is_windows_device_name(seg)
 }
 

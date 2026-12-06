@@ -20,8 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::data_dir::{format_file_error, rename_under_lock, update_atomically};
 use crate::net::{
-    KeySource, LoadError, PublisherChain, RemoteAddress, WakeProxy, format_host_with_port,
-    is_public_server_name,
+    KeySource, LoadError, PublisherChain, RemoteAddress, WakeProxy, format_host_with_port, is_public_server_name,
 };
 use nak_abi::delegation::validate_dns_name;
 use nak_abi::nak_file::{NakHeader, parse_nak_envelope};
@@ -192,10 +191,7 @@ impl PinStore {
         self.dir.as_deref()
     }
 
-    pub fn check_load(
-        &mut self,
-        remote: &RemoteAddress,
-    ) -> Result<Option<PinExpectation>, LoadError> {
+    pub fn check_load(&mut self, remote: &RemoteAddress) -> Result<Option<PinExpectation>, LoadError> {
         if !remote.has_public_host() {
             return Ok(None);
         }
@@ -217,11 +213,7 @@ impl PinStore {
     }
 
     /// `image` passed `verify_nak`.
-    pub fn record_load(
-        &mut self,
-        remote: &RemoteAddress,
-        image: &[u8],
-    ) -> Result<KeyStatus, LoadError> {
+    pub fn record_load(&mut self, remote: &RemoteAddress, image: &[u8]) -> Result<KeyStatus, LoadError> {
         let envelope = parse_nak_envelope(image)
             .map_err(|error| LoadError::Protocol(format!("the app does not parse: {error:?}")))?;
         let chain = PublisherChain::from_chain(envelope.header.pubkey, envelope.key_chain);
@@ -230,11 +222,7 @@ impl PinStore {
 
     /// Pins the host of `remote` to `identity`, the publisher of its connection, as `record_load` does for a page without
     /// an app, and leaves every floor as it is.
-    pub fn record_host(
-        &mut self,
-        remote: &RemoteAddress,
-        identity: &PublisherChain,
-    ) -> Result<KeyStatus, LoadError> {
+    pub fn record_host(&mut self, remote: &RemoteAddress, identity: &PublisherChain) -> Result<KeyStatus, LoadError> {
         self.record_pins(remote, identity, None)
     }
 
@@ -275,13 +263,7 @@ impl PinStore {
                 saved_signing_key,
                 shown,
                 is_downgrade: false,
-            } if self
-                .find_position(&shown.genesis)
-                .map(|position| position.active)
-                == Some(saved_signing_key) =>
-            {
-                shown
-            }
+            } if self.find_position(&shown.genesis).map(|position| position.active) == Some(saved_signing_key) => shown,
             _ => return,
         };
         let pin = HostPin {
@@ -330,11 +312,7 @@ impl PinStore {
     }
 
     pub fn take_writer_answers(&mut self) {
-        while let Some(answer) = self
-            .writer
-            .as_ref()
-            .and_then(|writer| writer.answers.try_recv().ok())
-        {
+        while let Some(answer) = self.writer.as_ref().and_then(|writer| writer.answers.try_recv().ok()) {
             self.take_answer(answer);
         }
     }
@@ -354,14 +332,10 @@ impl PinStore {
         let own_host = own_host.map(HostKey::from_remote);
         let mut hosts = (self.pins.hosts.iter())
             .filter(|(key, saved)| {
-                saved.value.genesis == *genesis
-                    && Some(*key) != own_host.as_ref()
-                    && is_public_server_name(&key.host)
+                saved.value.genesis == *genesis && Some(*key) != own_host.as_ref() && is_public_server_name(&key.host)
             })
             .map(|(key, _)| key);
-        let first_host = hosts
-            .next()
-            .map(|key| format_host_with_port(&key.host, key.port));
+        let first_host = hosts.next().map(|key| format_host_with_port(&key.host, key.port));
         let more_hosts = hosts.count();
         let other_apps = (self.pins.floors.keys())
             .filter(|key| key.genesis == *genesis && Some(&key.app_id) != own_app)
@@ -397,9 +371,7 @@ impl PinStore {
                 (pins, seen)
             }),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok((Pins::empty(), Seen::Missing)),
-            Err(error) => Err(PinStoreError::Damaged(format_file_error(
-                "read", path, &error,
-            ))),
+            Err(error) => Err(PinStoreError::Damaged(format_file_error("read", path, &error))),
         };
         match parsed {
             Ok((pins, seen)) => {
@@ -460,8 +432,8 @@ impl PinStore {
         } else {
             KeySource::Server
         };
-        if let Some(error) = PinExpectation::new(saved, position)
-            .and_then(|expected| expected.find_conflict(identity, source))
+        if let Some(error) =
+            PinExpectation::new(saved, position).and_then(|expected| expected.find_conflict(identity, source))
         {
             return Err(error);
         }
@@ -510,9 +482,7 @@ impl PinStore {
             match &change {
                 PinChange::MovePosition(chain) => self.moved.push(chain.id),
                 PinChange::ReplacePosition(position) => self.moved.push(*position),
-                PinChange::PinHost { .. }
-                | PinChange::ReplaceHostPin { .. }
-                | PinChange::RaiseFloor { .. } => {}
+                PinChange::PinHost { .. } | PinChange::ReplaceHostPin { .. } | PinChange::RaiseFloor { .. } => {}
             }
             if self.dir.is_some() {
                 self.pending.push(change);
@@ -603,10 +573,7 @@ pub fn format_pinned_date(pinned_at: u64, now_secs: u64) -> Option<String> {
 /// The publisher of an image with the keys of its chain, `None` for an image that does not parse.
 pub(crate) fn read_app_identity(image: &[u8]) -> Option<PublisherChain> {
     let envelope = parse_nak_envelope(image).ok()?;
-    Some(PublisherChain::from_chain(
-        envelope.header.pubkey,
-        envelope.key_chain,
-    ))
+    Some(PublisherChain::from_chain(envelope.header.pubkey, envelope.key_chain))
 }
 
 #[rustfmt::skip]
@@ -864,8 +831,7 @@ impl Pins {
                 // @SECURITY A position moves only forward along its own chain, so a window that checked a fork against
                 // an older position cannot write it over the position another window moved meanwhile
                 Entry::Occupied(mut entry)
-                    if entry.get().value.chain_len < chain.id.chain_len
-                        && holds_position(entry.get().value, chain) =>
+                    if entry.get().value.chain_len < chain.id.chain_len && holds_position(entry.get().value, chain) =>
                 {
                     entry.get_mut().value = chain.id;
                     true
@@ -960,9 +926,7 @@ impl Writer {
                     }
                 }
             })
-            .map_err(|error| {
-                format!("cannot start the thread that writes the saved keys: {error}")
-            })?;
+            .map_err(|error| format!("cannot start the thread that writes the saved keys: {error}"))?;
         Ok(Self {
             batches,
             answers,
@@ -1063,16 +1027,13 @@ fn find_free_damaged_name(dir: &Path, now_secs: u64) -> String {
 fn is_canonical_host(host: &str) -> bool {
     match host.parse::<IpAddr>() {
         Ok(ip) => ip.to_canonical().to_string() == host,
-        Err(_) => {
-            !host.bytes().any(|byte| byte.is_ascii_uppercase()) && validate_dns_name(host).is_ok()
-        }
+        Err(_) => !host.bytes().any(|byte| byte.is_ascii_uppercase()) && validate_dns_name(host).is_ok(),
     }
 }
 
 /// Whether `shown` holds the saved key position at its place, so it is that chain or a later handover of it.
 fn holds_position(saved: PublisherIdentity, shown: &PublisherChain) -> bool {
-    shown.id.genesis == saved.genesis
-        && shown.key_at(usize::from(saved.chain_len)) == Some(saved.active)
+    shown.id.genesis == saved.genesis && shown.key_at(usize::from(saved.chain_len)) == Some(saved.active)
 }
 
 fn write_record(bytes: &mut Vec<u8>, kind: u16, payload: &[u8]) {
@@ -1091,8 +1052,7 @@ fn calculate_civil_date(days: i64) -> (i64, u32, u32) {
     let shifted = days + 719_468;
     let era = shifted.div_euclid(146_097);
     let day_of_era = shifted.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let month_index = (5 * day_of_year + 2) / 153;
     let day = (day_of_year - (153 * month_index + 2) / 5 + 1) as u32;
@@ -1109,14 +1069,8 @@ fn calculate_civil_date(days: i64) -> (i64, u32, u32) {
 impl PinStore {
     pub fn wait_for_writes(&mut self) {
         while self.in_flight.is_some() {
-            let writer = self
-                .writer
-                .as_ref()
-                .expect("a batch in flight has its writer");
-            let answer = writer
-                .answers
-                .recv()
-                .expect("the writer answers each batch");
+            let writer = self.writer.as_ref().expect("a batch in flight has its writer");
+            let answer = writer.answers.recv().expect("the writer answers each batch");
             self.take_answer(answer);
         }
     }

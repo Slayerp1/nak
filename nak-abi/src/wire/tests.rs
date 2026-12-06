@@ -6,8 +6,7 @@ use std::vec::Vec;
 use super::*;
 use crate::ABI_VERSION;
 use crate::nak_file::{
-    MIN_FRAME_ARENA_SIZE, NAK_MAGIC, OS_PAGE_SIZE, TLV_CRITICAL_BIT, TLV_TAG_DESCRIPTION,
-    TLV_TAG_TITLE,
+    MIN_FRAME_ARENA_SIZE, NAK_MAGIC, OS_PAGE_SIZE, TLV_CRITICAL_BIT, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE,
 };
 
 const PEERS: [&str; 2] = ["nak://peer.example", "nak://192.0.2.7:9000"];
@@ -36,10 +35,7 @@ fn a_catalog_returns_its_apps_in_slug_order_with_their_sizes_and_its_peers() {
         TestApp {
             slug: "chat",
             header: chat,
-            trailing_tlv: build_tlv_records(&[
-                (TLV_TAG_TITLE, b"Chat"),
-                (TLV_TAG_DESCRIPTION, b"Rooms"),
-            ]),
+            trailing_tlv: build_tlv_records(&[(TLV_TAG_TITLE, b"Chat"), (TLV_TAG_DESCRIPTION, b"Rooms")]),
         },
         TestApp {
             slug: "photo_2",
@@ -51,25 +47,13 @@ fn a_catalog_returns_its_apps_in_slug_order_with_their_sizes_and_its_peers() {
     let catalog = parse_catalog(&bytes).unwrap();
     let read: Vec<_> = catalog
         .entries()
-        .map(|entry| {
-            (
-                entry.slug,
-                entry.title,
-                entry.description,
-                entry.image_size(),
-            )
-        })
+        .map(|entry| (entry.slug, entry.title, entry.description, entry.image_size()))
         .collect();
     assert_eq!(
         read,
         vec![
             ("", Some("Home"), None, 160 + 4 + 10),
-            (
-                "chat",
-                Some("Chat"),
-                Some("Rooms"),
-                160 + 4096 + 300 + 12 + 21
-            ),
+            ("chat", Some("Chat"), Some("Rooms"), 160 + 4096 + 300 + 12 + 21),
             ("photo_2", None, None, 160 + 4),
         ]
     );
@@ -120,9 +104,7 @@ fn a_hostile_catalog_is_refused() {
         (
             "unknown critical TLV tag",
             build_catalog(&[with_tlv(&[(TLV_CRITICAL_BIT | 0x0100, b"x")])], &[]),
-            CatalogError::Tlv(EnvelopeError::UnsupportedCriticalTag(
-                TLV_CRITICAL_BIT | 0x0100,
-            )),
+            CatalogError::Tlv(EnvelopeError::UnsupportedCriticalTag(TLV_CRITICAL_BIT | 0x0100)),
         ),
         (
             "a slash in a slug",
@@ -145,11 +127,7 @@ fn a_hostile_catalog_is_refused() {
             ),
             CatalogError::Header(HeaderError::InvalidCodeSize(0)),
         ),
-        (
-            "an empty peer URL",
-            build_catalog(&[], &[""]),
-            CatalogError::PeerUrl,
-        ),
+        ("an empty peer URL", build_catalog(&[], &[""]), CatalogError::PeerUrl),
         (
             "a BiDi control in a peer URL",
             build_catalog(&[], &["nak://\u{202E}elpmaxe.peer"]),
@@ -250,10 +228,7 @@ fn the_header_validators_refuse_what_the_wire_does_not_allow() {
         ),
         (
             "an early query with metadata",
-            RequestHeader {
-                meta_len: 8,
-                ..query
-            },
+            RequestHeader { meta_len: 8, ..query },
             Err(WireError::EarlyDataNotAllowed),
         ),
         (
@@ -275,26 +250,17 @@ fn the_header_validators_refuse_what_the_wire_does_not_allow() {
         ("an early app list", list, Ok(())),
         (
             "an app list with a slug",
-            RequestHeader {
-                slug_len: 1,
-                ..list
-            },
+            RequestHeader { slug_len: 1, ..list },
             Err(WireError::SlugLength(1)),
         ),
         (
             "an app list with a route",
-            RequestHeader {
-                path_len: 1,
-                ..list
-            },
+            RequestHeader { path_len: 1, ..list },
             Err(WireError::PathLength(1)),
         ),
         (
             "a query without a route",
-            RequestHeader {
-                path_len: 0,
-                ..query
-            },
+            RequestHeader { path_len: 0, ..query },
             Err(WireError::PathLength(0)),
         ),
         (
@@ -424,17 +390,11 @@ fn the_header_validators_refuse_what_the_wire_does_not_allow() {
     };
     assert_eq!(validate_flight1_request_header(&open), Ok(()));
     assert_eq!(
-        validate_flight1_request_header(&Flight1RequestHeader {
-            reserved: 1,
-            ..open
-        }),
+        validate_flight1_request_header(&Flight1RequestHeader { reserved: 1, ..open }),
         Err(WireError::ReservedNotZero)
     );
     assert_eq!(
-        validate_flight1_request_header(&Flight1RequestHeader {
-            path_len: 4097,
-            ..open
-        }),
+        validate_flight1_request_header(&Flight1RequestHeader { path_len: 4097, ..open }),
         Err(WireError::PathLength(4097))
     );
 
@@ -531,29 +491,19 @@ fn the_header_validators_refuse_what_the_wire_does_not_allow() {
         ),
         (
             "an unknown status",
-            Flight1ResponseHeader {
-                status: 5,
-                ..not_found
-            },
+            Flight1ResponseHeader { status: 5, ..not_found },
             Err(WireError::UnknownStatus(5)),
         ),
     ];
     for (name, header, expected) in flight1_responses {
-        assert_eq!(
-            validate_flight1_response_header(&header),
-            expected,
-            "{name}"
-        );
+        assert_eq!(validate_flight1_response_header(&header), expected, "{name}");
     }
 }
 
 #[test]
 fn metadata_pairs_end_at_the_last_byte_and_a_client_cannot_set_a_nak_key() {
     let pairs = build_meta(&[(b"lang", b"el"), (b"nak-client-ip", b"192.0.2.1")]);
-    assert_eq!(
-        validate_meta_bytes(&pairs, MAX_SQE_META_PAIRS, false),
-        Ok(2)
-    );
+    assert_eq!(validate_meta_bytes(&pairs, MAX_SQE_META_PAIRS, false), Ok(2));
     assert_eq!(
         validate_meta_bytes(&pairs, MAX_SQE_META_PAIRS, true),
         Err(MetaError::ReservedKey)
@@ -572,11 +522,7 @@ fn metadata_pairs_end_at_the_last_byte_and_a_client_cannot_set_a_nak_key() {
         "a\nb",
     ] {
         assert_eq!(
-            validate_meta_bytes(
-                &build_meta(&[(key.as_bytes(), b"v")]),
-                MAX_SQE_META_PAIRS,
-                true
-            ),
+            validate_meta_bytes(&build_meta(&[(key.as_bytes(), b"v")]), MAX_SQE_META_PAIRS, true),
             Err(MetaError::InvalidKey),
             "{key:?}"
         );
@@ -597,11 +543,7 @@ fn a_forwarded_head_holds_34_pairs_in_4352_bytes_of_metadata_past_the_limits_of_
     let value = [b'v'; 123];
     let pairs: Vec<(&[u8], &[u8])> = vec![(b"k", &value); MAX_UPSTREAM_META_PAIRS];
     let meta = build_meta(&pairs);
-    assert_eq!(
-        (pairs.len(), meta.len()),
-        (34, 4352),
-        "the rows hold the two limits"
-    );
+    assert_eq!((pairs.len(), meta.len()), (34, 4352), "the rows hold the two limits");
     assert_eq!(meta.len(), MAX_UPSTREAM_META_LEN);
     let forwarded = RequestHeader {
         wire_version: NAK1_WIRE_VERSION,
@@ -618,10 +560,7 @@ fn a_forwarded_head_holds_34_pairs_in_4352_bytes_of_metadata_past_the_limits_of_
         validate_meta_bytes(&meta, MAX_UPSTREAM_META_PAIRS, false),
         Ok(MAX_UPSTREAM_META_PAIRS)
     );
-    assert_eq!(
-        validate_request_header(&forwarded),
-        Err(WireError::MetaLength(4352))
-    );
+    assert_eq!(validate_request_header(&forwarded), Err(WireError::MetaLength(4352)));
     assert_eq!(
         validate_meta_bytes(&meta, MAX_SQE_META_PAIRS, false),
         Err(MetaError::TooManyPairs)
@@ -680,11 +619,7 @@ fn a_forwarded_head_holds_34_pairs_in_4352_bytes_of_metadata_past_the_limits_of_
         ),
     ];
     for (name, header, expected) in rows {
-        assert_eq!(
-            validate_upstream_request_header(&header),
-            expected,
-            "{name}"
-        );
+        assert_eq!(validate_upstream_request_header(&header), expected, "{name}");
     }
 }
 

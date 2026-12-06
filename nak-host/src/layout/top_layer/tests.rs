@@ -3,9 +3,8 @@ use crate::layout::tests::{DeterministicFonts, PRIMITIVE_CAPACITY, TestArena, fi
 use crate::layout::{GpuPrimitive, NodeRect};
 use crate::scroll::{ScrollStates, VERTICAL};
 use nak_abi::element::{
-    A11Y_TAKES_POINTER, CONTAINER_COL, CURSOR_AUTO, DISABLED_ID, LAYER_SIDE_INLINE_END,
-    PLACEMENT_SHIFT, PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_DIALOG, ROLE_TOOLTIP,
-    UiElement,
+    A11Y_TAKES_POINTER, CONTAINER_COL, CURSOR_AUTO, DISABLED_ID, LAYER_SIDE_INLINE_END, PLACEMENT_SHIFT,
+    PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_DIALOG, ROLE_TOOLTIP, UiElement,
 };
 use nak_abi::icon;
 use nak_ui::{Cursor, IntoStyle, Style, Ui, Variant, id, item_id};
@@ -44,12 +43,8 @@ fn rect_of(solver: &LayoutSolver, id: u64) -> NodeRect {
 }
 
 // A root that fills the View, an anchor of 40 by 20 at `anchor_at` and a layer of 100 by `layer_h` as its child
-fn write_anchored<E: Copy>(
-    solver: &mut LayoutSolver,
-    anchor_at: [i32; 2],
-    layer: Style<E>,
-    layer_h: u16,
-) where
+fn write_anchored<E: Copy>(solver: &mut LayoutSolver, anchor_at: [i32; 2], layer: Style<E>, layer_h: u16)
+where
     Style<E>: IntoStyle,
 {
     let mut ui = solver.begin_host_frame(0);
@@ -66,12 +61,7 @@ fn write_anchored<E: Copy>(
     });
 }
 
-fn place<E: Copy>(
-    solver: &mut LayoutSolver,
-    anchor_at: [i32; 2],
-    layer: Style<E>,
-    layer_h: u16,
-) -> NodeRect
+fn place<E: Copy>(solver: &mut LayoutSolver, anchor_at: [i32; 2], layer: Style<E>, layer_h: u16) -> NodeRect
 where
     Style<E>: IntoStyle,
 {
@@ -139,19 +129,12 @@ fn a_top_layer_takes_its_side_and_alignment_flips_at_an_edge_and_is_cut_when_no_
 // Catches a layer that takes the inner width of its anchor, a fit width past the View minus its margins, and an `INSIDE`
 // layer that keeps the margins.
 #[test]
-fn a_top_layer_is_as_wide_as_its_content_up_to_the_view_and_expands_to_the_border_box_of_its_anchor()
- {
+fn a_top_layer_is_as_wide_as_its_content_up_to_the_view_and_expands_to_the_border_box_of_its_anchor() {
     let mut solver = LayoutSolver::new();
     let mut write = |layer: Style| {
         let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new(), |ui| {
-            let anchor = Style::new()
-                .overlay()
-                .offset(10, 10)
-                .w(40)
-                .h(20)
-                .pad(5)
-                .id(ANCHOR);
+            let anchor = Style::new().overlay().offset(10, 10).w(40).h(20).pad(5).id(ANCHOR);
             ui.container(anchor, |ui| {
                 ui.text(
                     layer.id(LAYER),
@@ -176,13 +159,7 @@ fn top_layers_paint_and_take_presses_above_the_page_in_the_order_of_the_frame() 
     ui.container(Style::new(), |ui| {
         let anchor = Style::new().overlay().offset(50, 50).w(40).h(20).id(ANCHOR);
         ui.container(anchor, |ui| {
-            let layer = Style::new()
-                .top_layer()
-                .w(150)
-                .h(100)
-                .pad(10)
-                .bg(0x1111_11FF)
-                .id(LAYER);
+            let layer = Style::new().top_layer().w(150).h(100).pad(10).bg(0x1111_11FF).id(LAYER);
             ui.container(layer, |ui| {
                 let item = Style::new().w(60).h(20).id(item_id(ITEM_ID_NAME, 0));
                 ui.container(item, |ui| {
@@ -199,11 +176,7 @@ fn top_layers_paint_and_take_presses_above_the_page_in_the_order_of_the_frame() 
     assert_eq!(solver.hit_test(65, 75), LAYER);
     assert_eq!(solver.hit_test(130, 90), INNER_LAYER);
     assert_eq!(solver.hit_test(300, 200), PAGE_BOX);
-    let at = |color: u32| {
-        (prims.iter())
-            .position(|prim| prim.bg_color == color)
-            .unwrap()
-    };
+    let at = |color: u32| (prims.iter()).position(|prim| prim.bg_color == color).unwrap();
     assert!(at(0x3333_33FF) < at(0x1111_11FF));
     assert!(at(0x1111_11FF) < at(0x2222_22FF));
 
@@ -216,10 +189,7 @@ fn top_layers_paint_and_take_presses_above_the_page_in_the_order_of_the_frame() 
     let button = rect_of(&solver, MODAL_BUTTON);
     assert_eq!(solver.hit_test(5, 5), MODAL_BACKDROP);
     let first_item = item_id(ITEM_ID_NAME, 0);
-    assert_eq!(
-        solver.hit_test(button.x + 5, button.y + button.h + 10),
-        first_item
-    );
+    assert_eq!(solver.hit_test(button.x + 5, button.y + button.h + 10), first_item);
 }
 
 // Catches a popover left in sight while its anchor scrolled out of its container, a context menu on a point hidden with
@@ -242,17 +212,9 @@ fn a_layer_hides_with_an_anchor_out_of_sight_and_a_hover_layer_shows_only_with_i
             ui.container(Style::new().overlay().offset(300, 200), |ui| {
                 ui.element(Style::new().top_layer().w(60).h(30).id(INNER_LAYER));
             });
-            ui.container(
-                Style::new()
-                    .overlay()
-                    .offset(250, 20)
-                    .w(40)
-                    .h(20)
-                    .id(PAGE_BOX),
-                |ui| {
-                    ui.element(Style::new().hover_layer().w(60).h(30).bg(0x2222_22FF));
-                },
-            );
+            ui.container(Style::new().overlay().offset(250, 20).w(40).h(20).id(PAGE_BOX), |ui| {
+                ui.element(Style::new().hover_layer().w(60).h(30).bg(0x2222_22FF));
+            });
         });
     };
     write(&mut solver);
@@ -261,17 +223,9 @@ fn a_layer_hides_with_an_anchor_out_of_sight_and_a_hover_layer_shows_only_with_i
     let fonts = &mut DeterministicFonts::default();
     let solved = solver.solve(VIEW, &scrolls, -1, -1, 0, None, None, fonts, &mut prims);
     let prims = &prims[..solved.emitted_primitives];
-    assert!(
-        solver
-            .get_node_clip(find_element(&solver, LAYER))
-            .is_empty()
-    );
+    assert!(solver.get_node_clip(find_element(&solver, LAYER)).is_empty());
     assert!(!prims.iter().any(|prim| prim.bg_color == 0x1111_11FF));
-    assert!(
-        !solver
-            .get_node_clip(find_element(&solver, INNER_LAYER))
-            .is_empty()
-    );
+    assert!(!solver.get_node_clip(find_element(&solver, INNER_LAYER)).is_empty());
     assert!(!prims.iter().any(|prim| prim.bg_color == 0x2222_22FF));
 
     show_tip_of(&mut solver, PAGE_BOX);
@@ -325,14 +279,7 @@ fn a_layer_takes_no_cursor_of_its_anchor_and_a_tooltip_lets_presses_through() {
         ui.container(anchor, |ui| {
             ui.element(Style::new().top_layer().w(100).h(50).id(LAYER));
         });
-        ui.element(
-            Style::new()
-                .overlay()
-                .offset(200, 50)
-                .w(40)
-                .h(20)
-                .id(PAGE_BOX),
-        );
+        ui.element(Style::new().overlay().offset(200, 50).w(40).h(20).id(PAGE_BOX));
         ui.element(
             Style::new()
                 .overlay()
@@ -357,17 +304,9 @@ fn a_layer_takes_no_cursor_of_its_anchor_and_a_tooltip_lets_presses_through() {
                 .id(item_id(ITEM_ID_NAME, 0))
                 .takes_pointer(),
         );
-        ui.container(
-            Style::new()
-                .overlay()
-                .offset(200, 50)
-                .w(40)
-                .h(20)
-                .id(PAGE_BOX),
-            |ui| {
-                ui.element(Style::new().hover_layer().w(100).h(50).bg(0x2222_22FF));
-            },
-        );
+        ui.container(Style::new().overlay().offset(200, 50).w(40).h(20).id(PAGE_BOX), |ui| {
+            ui.element(Style::new().hover_layer().w(100).h(50).bg(0x2222_22FF));
+        });
     });
     show_tip_of(&mut solver, PAGE_BOX);
     let prims = solve(&mut solver, NO_POINTER);
@@ -379,8 +318,7 @@ fn a_layer_takes_no_cursor_of_its_anchor_and_a_tooltip_lets_presses_through() {
 // reopens what it closes, a modal layer closed by a press outside it or that lets that press through, and nested layers
 // closed in another order than the innermost first.
 #[test]
-fn a_press_closes_the_layers_that_do_not_hold_it_and_reaches_the_page_unless_it_lies_on_their_anchor()
- {
+fn a_press_closes_the_layers_that_do_not_hold_it_and_reaches_the_page_unless_it_lies_on_their_anchor() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
@@ -469,19 +407,13 @@ fn a_press_closes_the_layers_that_do_not_hold_it_and_reaches_the_page_unless_it_
         height: 100,
         ..UiElement::default()
     };
-    let dialog_of = |parent_idx: u32| UiElement {
-        parent_idx,
-        ..dialog
-    };
+    let dialog_of = |parent_idx: u32| UiElement { parent_idx, ..dialog };
     let elements = [
         root,
         anchor,
         modal_layer(LAYER, 1, 0),
         dialog_of(2),
-        UiElement {
-            id: PAGE_BOX,
-            ..anchor
-        },
+        UiElement { id: PAGE_BOX, ..anchor },
         modal_layer(INNER_LAYER, 4, LAYER_SIDE_INLINE_END),
         dialog_of(5),
         UiElement {
@@ -497,12 +429,7 @@ fn a_press_closes_the_layers_that_do_not_hold_it_and_reaches_the_page_unless_it_
 
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
-        let anchor = Style::new()
-            .overlay()
-            .offset(50, 50)
-            .w(200)
-            .h(40)
-            .id(ANCHOR);
+        let anchor = Style::new().overlay().offset(50, 50).w(200).h(40).id(ANCHOR);
         ui.container(anchor, |ui| {
             let beside = Style::new().top_layer().side_inline_end().w(80).h(40);
             ui.element(beside.id(LAYER));
@@ -512,10 +439,7 @@ fn a_press_closes_the_layers_that_do_not_hold_it_and_reaches_the_page_unless_it_
     });
     solve(&mut solver, NO_POINTER);
     let item = rect_of(&solver, item_id(ITEM_ID_NAME, 0));
-    assert_eq!(
-        press(&solver, [item.x + 2, item.y + 2]),
-        (vec![LAYER], true)
-    );
+    assert_eq!(press(&solver, [item.x + 2, item.y + 2]), (vec![LAYER], true));
 
     let hover_modal = UiElement {
         layout_flags: PLACEMENT_TOP_LAYER_HOVER << PLACEMENT_SHIFT,
@@ -535,10 +459,7 @@ fn a_press_closes_the_layers_that_do_not_hold_it_and_reaches_the_page_unless_it_
     solve(&mut solver, NO_POINTER);
     let button = rect_of(&solver, MODAL_BUTTON);
     assert_eq!(press(&solver, [5, 5]), (vec![LIST], true));
-    assert_eq!(
-        press(&solver, [button.x + 5, button.y + 5]),
-        (vec![LIST], false)
-    );
+    assert_eq!(press(&solver, [button.x + 5, button.y + 5]), (vec![LIST], false));
 }
 
 // Catches a step past the items of the group, an item inside a row of the menu left out, a step that keeps no wrap, and a
@@ -574,8 +495,7 @@ fn the_keys_of_a_menu_step_over_its_items_and_wrap_at_both_ends() {
 // Catches a trigger lost while the pointer lies on the shown tooltip, a cut text with the bit that gives no trigger, and a
 // text that fits and still gives one.
 #[test]
-fn the_trigger_of_a_tooltip_is_its_anchor_under_the_pointer_or_on_the_tooltip_and_a_cut_text_with_the_bit()
- {
+fn the_trigger_of_a_tooltip_is_its_anchor_under_the_pointer_or_on_the_tooltip_and_a_cut_text_with_the_bit() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().gap(10), |ui| {
@@ -602,10 +522,7 @@ fn the_trigger_of_a_tooltip_is_its_anchor_under_the_pointer_or_on_the_tooltip_an
     assert_eq!(trigger(&solver, at(&solver, fits)), None);
     show_tip_of(&mut solver, ANCHOR);
     solve(&mut solver, NO_POINTER);
-    assert_eq!(
-        trigger(&solver, at(&solver, anchor + 1)),
-        Some((anchor, false))
-    );
+    assert_eq!(trigger(&solver, at(&solver, anchor + 1)), Some((anchor, false)));
     let cut_trigger = TipTrigger {
         index: cut as u32,
         id: 0,
@@ -641,10 +558,7 @@ fn the_trigger_of_a_tooltip_is_its_anchor_under_the_pointer_or_on_the_tooltip_an
     }));
     solve(&mut solver, NO_POINTER);
     let is_shown = |index: usize| !solver.get_node_clip(index).is_empty();
-    assert_eq!(
-        [is_shown(disabled[0] + 1), is_shown(disabled[1] + 1)],
-        [false, true]
-    );
+    assert_eq!([is_shown(disabled[0] + 1), is_shown(disabled[1] + 1)], [false, true]);
 }
 
 // Catches a tooltip that covers the open menu of its control, from the pointer on the control, from the pointer on a cut
@@ -656,12 +570,7 @@ fn a_control_with_an_open_menu_gives_no_tooltip() {
     for is_open in [false, true] {
         let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().w(90), |ui| {
-            ui.select(
-                ANCHOR,
-                &["a choice much longer than its select", "b"],
-                0,
-                is_open,
-            );
+            ui.select(ANCHOR, &["a choice much longer than its select", "b"], 0, is_open);
             ui.tooltip("The choice");
         });
         solve(&mut solver, NO_POINTER);
@@ -727,9 +636,7 @@ fn a_cut_menu_item_centers_its_label_and_its_tooltip_starts_at_its_first_line() 
         is_cut_text: true,
     };
     let metrics = &mut DeterministicFonts::default().metrics;
-    let cut = solver
-        .find_cut_text(trigger, metrics)
-        .expect("the label is cut");
+    let cut = solver.find_cut_text(trigger, metrics).expect("the label is cut");
     assert_eq!(cut.inner.min_x, rect.x + 8);
     assert!(cut.inner.min_y > rect.y && cut.inner.max_y == rect.y + rect.h);
 }
@@ -744,9 +651,7 @@ fn the_ends_of_the_top_layers_from_one_walk_are_the_ends_of_their_subtrees() {
         ui.button(ANCHOR, "Open", Variant::Ghost);
         ui.dropdown(LIST, |ui| {
             ui.menu_item(item_id(ITEM_ID_NAME, 0), "First");
-            ui.dropdown(INNER_LAYER, |ui| {
-                ui.menu_item(item_id(ITEM_ID_NAME, 1), "Inner")
-            });
+            ui.dropdown(INNER_LAYER, |ui| ui.menu_item(item_id(ITEM_ID_NAME, 1), "Inner"));
             ui.menu_item(item_id(ITEM_ID_NAME, 2), "Second");
         });
         ui.button(PAGE_BOX, "Help", Variant::Ghost);
@@ -785,8 +690,7 @@ fn layer_builders_attach_to_the_last_widget_written_at_their_level() {
         .filter(|&index| elements[index].role == ROLE_TOOLTIP)
         .map(parent_of)
         .collect();
-    let [tab, menu, list, inner] =
-        [ANCHOR, MODAL_BUTTON, LIST, INNER_LAYER].map(|id| find_element(&solver, id));
+    let [tab, menu, list, inner] = [ANCHOR, MODAL_BUTTON, LIST, INNER_LAYER].map(|id| find_element(&solver, id));
     assert_eq!(tooltip_parents, [tab, menu, inner]);
     assert_eq!(parent_of(list), menu);
 }

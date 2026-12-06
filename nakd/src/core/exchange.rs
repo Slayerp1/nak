@@ -15,20 +15,18 @@ use quinn_proto::VarInt;
 use nak_abi::route::{RouteParts, split_route, strip_slug};
 use nak_abi::wire::{
     CONTENT_BYTES, CONTENT_UTF8, ERR_CANCELLED, FLIGHT1_CATALOG_FOLLOWS, FLIGHT1_HAS_ROUTE_PAYLOAD,
-    FLIGHT1_NAK_FOLLOWS, FLIGHT1_NOT_FOUND, Flight1RequestHeader, Flight1ResponseHeader,
-    MAX_REQUEST_HEADERS_BYTES, MAX_SQE_META_PAIRS, MUX_INITIAL_REQ_STREAM_CREDIT,
-    OUTCOME_GATEWAY_ERROR, OUTCOME_OK, REQ_FLAG_0RTT, RequestHeader, ResponseHeader,
-    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND,
-    TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_TIMEOUT, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM,
-    WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY, is_valid_slug,
-    validate_flight1_request_header, validate_meta_bytes, validate_request_header,
+    FLIGHT1_NAK_FOLLOWS, FLIGHT1_NOT_FOUND, Flight1RequestHeader, Flight1ResponseHeader, MAX_REQUEST_HEADERS_BYTES,
+    MAX_SQE_META_PAIRS, MUX_INITIAL_REQ_STREAM_CREDIT, OUTCOME_GATEWAY_ERROR, OUTCOME_OK, REQ_FLAG_0RTT, RequestHeader,
+    ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND,
+    TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_TIMEOUT, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS,
+    WIRE_OP_OPEN_APP, WIRE_OP_QUERY, is_valid_slug, validate_flight1_request_header, validate_meta_bytes,
+    validate_request_header,
 };
 
 use crate::catalog::Route;
 use crate::limits::pace::{PaceMark, PaceVerdict, judge_pace};
 use crate::limits::{
-    BODY_TIMEOUT, BusyReason, HEADER_TIMEOUT, LineTicket, MemoryGuard, PeerGuard,
-    RequestWindowSlot, SharedLimits,
+    BODY_TIMEOUT, BusyReason, HEADER_TIMEOUT, LineTicket, MemoryGuard, PeerGuard, RequestWindowSlot, SharedLimits,
 };
 use crate::router::{LeaseHandle, RouteMatch, RouterStart};
 use crate::static_files::{DiskRequest, STATIC_CHUNK_SIZE, StaticReader};
@@ -38,8 +36,7 @@ use crate::upstream::{ForwardedHead, encode_request};
 use super::gates::{AskTest, GatePass, PeerGates};
 use super::upstream_table::{UpstreamHandle, UpstreamTable};
 use super::{
-    Backends, BodyOutcome, CallOp, ExchangeTarget, Job, JobQueues, RESPONSE_CHUNK_SIZE,
-    RequestHead, track_bytes,
+    Backends, BodyOutcome, CallOp, ExchangeTarget, Job, JobQueues, RESPONSE_CHUNK_SIZE, RequestHead, track_bytes,
 };
 
 pub(super) const FLIGHT1_REQUEST_SIZE: usize = size_of::<Flight1RequestHeader>();
@@ -226,10 +223,7 @@ impl Exchange {
     }
 
     pub(super) fn holds_response(&self) -> bool {
-        self.lead.is_some()
-            || self.response.is_some()
-            || !self.outgoing[0].is_empty()
-            || !self.outgoing[1].is_empty()
+        self.lead.is_some() || self.response.is_some() || !self.outgoing[0].is_empty() || !self.outgoing[1].is_empty()
     }
 
     /// The ticket of a flow that waits at a gate.
@@ -261,9 +255,7 @@ impl Exchange {
         match &self.body_flow {
             BodyFlow::PausedRead(..) | BodyFlow::Upstream(_) => Some(AskTest::Read),
             BodyFlow::PausedOpen(..) => Some(AskTest::Open),
-            BodyFlow::PausedStart(start, _) => {
-                Some(AskTest::Start(start.route.route_bound().clone()))
-            }
+            BodyFlow::PausedStart(start, _) => Some(AskTest::Start(start.route.route_bound().clone())),
             BodyFlow::PausedUpstream { start, .. } => Some(AskTest::Upstream {
                 is_stream: start.call.op == CallOp::Stream,
             }),
@@ -323,11 +315,8 @@ impl Exchange {
             }
             (BodyFlow::PausedOpen(head, _), GatePass::File(guard)) => {
                 self.body_flow = BodyFlow::InFlight(None);
-                jobs.pending.push_back(Job::Disk(DiskRequest::Open {
-                    target,
-                    head,
-                    guard,
-                }));
+                jobs.pending
+                    .push_back(Job::Disk(DiskRequest::Open { target, head, guard }));
             }
             (BodyFlow::PausedStart(start, _), GatePass::Job(slot)) => {
                 let (job, lease) = start.into_job(target, slot, peer_ip);
@@ -365,12 +354,7 @@ impl Exchange {
         }
     }
 
-    pub(super) fn defer_stop(
-        &mut self,
-        code: VarInt,
-        upstreams: &mut UpstreamTable,
-        now: Instant,
-    ) -> bool {
+    pub(super) fn defer_stop(&mut self, code: VarInt, upstreams: &mut UpstreamTable, now: Instant) -> bool {
         match &mut self.body_flow {
             BodyFlow::InFlight(stopped) => *stopped = Some(code),
             // A job still queued is cancelled, so its stream slot frees at once
@@ -444,9 +428,7 @@ impl Exchange {
         let slice_len = bytes.len().min(max_head - self.request.len());
         let needed = self.request.len() + slice_len;
         if needed > self.request.capacity() {
-            let target = needed
-                .max(self.request.capacity().saturating_mul(2))
-                .min(max_head);
+            let target = needed.max(self.request.capacity().saturating_mul(2)).min(max_head);
             self.request.reserve_exact(target - self.request.len());
         }
         self.request.extend_from_slice(&bytes[..slice_len]);
@@ -662,10 +644,7 @@ impl Exchange {
     }
 
     fn calculate_in_flight(&self, in_transport: usize) -> usize {
-        let unsent = self
-            .response
-            .as_ref()
-            .map_or(0, |response| response.body.len());
+        let unsent = self.response.as_ref().map_or(0, |response| response.body.len());
         unsent + in_transport
     }
 
@@ -800,14 +779,9 @@ impl Exchange {
             self.response = Some(Response::gateway_error(TRANSPORT_ERR_BUSY));
             return;
         }
-        let reserved = gates.arrive(
-            AskTest::Body { need },
-            target,
-            guard,
-            jobs,
-            now,
-            |shared, ip| shared.try_reserve_body(ip, need),
-        );
+        let reserved = gates.arrive(AskTest::Body { need }, target, guard, jobs, now, |shared, ip| {
+            shared.try_reserve_body(ip, need)
+        });
         taken.stops_body = false;
         match reserved {
             Ok(memory) => {
@@ -983,10 +957,7 @@ impl Response {
 pub(super) struct Violation;
 
 pub(super) fn find_header_deadline<K>(exchanges: &ExchangeMap<K>) -> Option<Instant> {
-    exchanges
-        .values()
-        .filter_map(|exchange| exchange.header_deadline)
-        .min()
+    exchanges.values().filter_map(|exchange| exchange.header_deadline).min()
 }
 
 pub(super) fn find_body_deadline<K>(exchanges: &ExchangeMap<K>) -> Option<Instant> {
@@ -1035,18 +1006,11 @@ pub(super) fn can_park_body<K: Eq + Hash>(exchanges: &ExchangeMap<K>, key: &K) -
     exchanges
         .get(key)
         .is_some_and(|exchange| exchange.expected_len.is_none())
-        && exchanges
-            .values()
-            .filter(|exchange| exchange.is_body_parked())
-            .count()
-            < PARKED_BODIES_PER_PEER
+        && exchanges.values().filter(|exchange| exchange.is_body_parked()).count() < PARKED_BODIES_PER_PEER
 }
 
 pub(super) fn find_send_deadline<K>(exchanges: &ExchangeMap<K>) -> Option<Instant> {
-    exchanges
-        .values()
-        .filter_map(|exchange| exchange.send_deadline)
-        .min()
+    exchanges.values().filter_map(|exchange| exchange.send_deadline).min()
 }
 
 pub(super) struct CountedBytes {
@@ -1055,10 +1019,7 @@ pub(super) struct CountedBytes {
 }
 
 pub(super) fn calculate_counted_bytes<K>(exchanges: &ExchangeMap<K>) -> CountedBytes {
-    let mut counted = CountedBytes {
-        live: 0,
-        waiting: 0,
-    };
+    let mut counted = CountedBytes { live: 0, waiting: 0 };
     for exchange in exchanges.values() {
         counted.live += exchange.heap_bytes();
         counted.waiting += exchange.waiting_bytes();
@@ -1171,23 +1132,14 @@ fn calculate_head_len(bytes: &[u8]) -> usize {
                 FLIGHT1_REQUEST_SIZE + usize::from(header.path_len)
             });
     }
-    bytes
-        .first_chunk::<REQUEST_SIZE>()
-        .map_or(REQUEST_SIZE, |head| {
-            let header = RequestHeader::from_le_bytes(head);
-            REQUEST_SIZE
-                + usize::from(header.slug_len)
-                + usize::from(header.path_len)
-                + usize::from(header.meta_len)
-        })
+    bytes.first_chunk::<REQUEST_SIZE>().map_or(REQUEST_SIZE, |head| {
+        let header = RequestHeader::from_le_bytes(head);
+        REQUEST_SIZE + usize::from(header.slug_len) + usize::from(header.path_len) + usize::from(header.meta_len)
+    })
 }
 
 /// Parses a stream's opening request once its header, slug, route, and metadata have arrived.
-fn parse_request(
-    bytes: &[u8],
-    is_early: bool,
-    is_tcp: bool,
-) -> Result<Option<Request<'_>>, Violation> {
+fn parse_request(bytes: &[u8], is_early: bool, is_tcp: bool) -> Result<Option<Request<'_>>, Violation> {
     let Some(&op) = bytes.get(1) else {
         return Ok(None);
     };
@@ -1293,8 +1245,7 @@ fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
                     Some(_) => FLIGHT1_HAS_ROUTE_PAYLOAD,
                     None => 0,
                 };
-                let image =
-                    Response::flight1(FLIGHT1_NAK_FOLLOWS, flags, &app.slug, app.image.clone());
+                let image = Response::flight1(FLIGHT1_NAK_FOLLOWS, flags, &app.slug, app.image.clone());
                 match destination {
                     Some(destination) => Answer::ImageAndRoute(image, destination),
                     None => Answer::Immediate(image),
@@ -1306,9 +1257,7 @@ fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
                 "",
                 catalog.body().clone(),
             )),
-            Route::NotFound => {
-                Answer::Immediate(Response::flight1(FLIGHT1_NOT_FOUND, 0, "", Bytes::new()))
-            }
+            Route::NotFound => Answer::Immediate(Response::flight1(FLIGHT1_NOT_FOUND, 0, "", Bytes::new())),
         },
         Op::ListApps => Answer::Immediate(Response::unary(CONTENT_BYTES, catalog.body().clone())),
         Op::FetchSym { slug } => match catalog.find_app(slug).and_then(|app| app.symbols.clone()) {
@@ -1318,9 +1267,7 @@ fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
         Op::Call(call) => match find_destination(call, backends, peer_ip) {
             Some(destination) => Answer::Call(destination),
             // A static open reads the slug and the route, so it does not hold the metadata
-            None if call.op == CallOp::Query
-                && catalog.find_app(call.slug.as_bytes()).is_some() =>
-            {
+            None if call.op == CallOp::Query && catalog.find_app(call.slug.as_bytes()).is_some() => {
                 Answer::Static(build_request_head(call, &[]))
             }
             None => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
@@ -1382,10 +1329,7 @@ fn find_destination(call: &Call<'_>, backends: &Backends, peer_ip: IpAddr) -> Op
         }));
     }
     let route = backends.router.find_route(call.op, call.slug, call.path)?;
-    Some(Destination::Router(
-        build_request_head(call, call.meta),
-        route,
-    ))
+    Some(Destination::Router(build_request_head(call, call.meta), route))
 }
 
 fn build_request_head(call: &Call<'_>, meta: &[u8]) -> RequestHead {

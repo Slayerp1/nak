@@ -20,14 +20,13 @@ use rustls_pki_types::ServerName;
 
 use nak_abi::queue::{CQE_0RTT_USED, CQE_DEGRADED, CQE_MORE};
 use nak_abi::wire::{
-    ERR_BODY_IGNORED, ERR_BUSY, ERR_CANCELLED, ERR_PREFETCH_UNUSED, ERR_VIEW_CLOSED,
-    MAX_STREAM_CHUNK_LEN, MUX_MAX_STREAMS, TRANSPORT_ERR_OUT_OF_MEMORY,
-    TRANSPORT_ERR_QUIC_UNAVAILABLE, TRANSPORT_ERR_TOO_MANY_OPS,
+    ERR_BODY_IGNORED, ERR_BUSY, ERR_CANCELLED, ERR_PREFETCH_UNUSED, ERR_VIEW_CLOSED, MAX_STREAM_CHUNK_LEN,
+    MUX_MAX_STREAMS, TRANSPORT_ERR_OUT_OF_MEMORY, TRANSPORT_ERR_QUIC_UNAVAILABLE, TRANSPORT_ERR_TOO_MANY_OPS,
 };
 use nak_transport::{
-    Clock, ConnectRacer, FALLBACK_DELAY, RacerAction, SystemClock, TLS_MUX_SCRATCH_SIZE, TlsMux,
-    Transport, UDP_RECV_BATCH_SIZE, UDP_RECV_BUFFER_SIZE, UdpPort, UdpRecvOutcome,
-    build_client_quic_config, build_client_tls_config, event_runs_read, event_runs_write,
+    Clock, ConnectRacer, FALLBACK_DELAY, RacerAction, SystemClock, TLS_MUX_SCRATCH_SIZE, TlsMux, Transport,
+    UDP_RECV_BATCH_SIZE, UDP_RECV_BUFFER_SIZE, UdpPort, UdpRecvOutcome, build_client_quic_config,
+    build_client_tls_config, event_runs_read, event_runs_write,
 };
 
 use super::address::{Host, RemoteAddress, filter_resolved};
@@ -37,13 +36,10 @@ use super::connection::MemorySocket;
 use super::connection::{
     AttemptError, Conn, HANDSHAKE_TIMEOUT, Link, QuicConn, Signal, StreamKey, TcpConn, UdpEndpoint,
 };
-use super::job::{
-    Job, JobKind, JobProgress, LOAD_TIMEOUT, PICTURE_BYTES_BUDGET, Reply, SEND_TIERS, Sent,
-};
+use super::job::{Job, JobKind, JobProgress, LOAD_TIMEOUT, PICTURE_BYTES_BUDGET, Reply, SEND_TIERS, Sent};
 use super::{
-    CallRequest, CallResult, Fetched, FetchedBody, KeySource, LoadError, LoadPayload, LoadResult,
-    LoadTimings, PublisherChain, RemoteLoad, RouteClaim, Transports, WakeProxy, build_failure,
-    notify,
+    CallRequest, CallResult, Fetched, FetchedBody, KeySource, LoadError, LoadPayload, LoadResult, LoadTimings,
+    PublisherChain, RemoteLoad, RouteClaim, Transports, WakeProxy, build_failure, notify,
 };
 use crate::os::socket::connect_tcp_socket;
 use crate::pins::PinExpectation;
@@ -82,8 +78,7 @@ const MAX_STREAM_JOBS: usize = MUX_MAX_STREAMS * 7 / 8;
 const MAX_PICTURE_CONN_JOBS: usize = MUX_MAX_STREAMS - 16;
 /// The orphan `ACTION` jobs an origin keeps, so the calls of the other Views keep most of the guest share.
 const MAX_ORPHAN_ACTIONS: usize = 32;
-const RETIRED_CONNECTION: &str =
-    "connection closed because a pinned request expected a different publisher key";
+const RETIRED_CONNECTION: &str = "connection closed because a pinned request expected a different publisher key";
 
 pub(super) enum Command {
     Load {
@@ -310,9 +305,8 @@ impl NetLoop {
         if is_other {
             self.configs.forget(&key);
         }
-        let is_retired = is_other
-            && (self.origins.get(&key))
-                .is_some_and(|origin| !matches!(origin.phase, Phase::Resolving));
+        let is_retired =
+            is_other && (self.origins.get(&key)).is_some_and(|origin| !matches!(origin.phase, Phase::Resolving));
         let mut origin = if is_retired {
             let mut origin = self.origins.remove(&key).expect("checked above");
             let phase = mem::replace(&mut origin.phase, Phase::Resolving);
@@ -359,8 +353,7 @@ impl NetLoop {
         has_cached
             || self.origins.get_mut(key).is_some_and(|origin| {
                 origin.phase.conns_mut().any(|conn| {
-                    (conn.publisher.as_ref())
-                        .is_some_and(|shown| pin.find_conflict(shown, KeySource::Server).is_some())
+                    (conn.publisher.as_ref()).is_some_and(|shown| pin.find_conflict(shown, KeySource::Server).is_some())
                 })
             })
     }
@@ -459,9 +452,7 @@ impl NetLoop {
             };
             let now_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
             let mut phase = mem::replace(&mut origin.phase, Phase::Resolving);
-            if let Some(conn) =
-                (phase.find_conn_mut(sent.stream)).filter(|conn| !conn.is_expired(now_secs))
-            {
+            if let Some(conn) = (phase.find_conn_mut(sent.stream)).filter(|conn| !conn.is_expired(now_secs)) {
                 for signal in conn.set_read_demand(sent.stream, room) {
                     origin.deliver(conn, signal, now, &self.results, &self.wake, self.draw_wait);
                 }
@@ -501,9 +492,7 @@ impl NetLoop {
                     index += 1;
                     continue;
                 }
-                let is_whole = job
-                    .sent
-                    .is_some_and(|sent| phase.has_sent_whole(sent.stream));
+                let is_whole = job.sent.is_some_and(|sent| phase.has_sent_whole(sent.stream));
                 let is_unanswered = is_whole && job.first_byte_at.is_none();
                 if job.outlives_its_instance() && is_unanswered && orphans < MAX_ORPHAN_ACTIONS {
                     job.is_orphaned = true;
@@ -537,17 +526,16 @@ impl NetLoop {
                     continue;
                 }
             };
-            let mut addresses: VecDeque<SocketAddr> =
-                match filter_resolved(&lookup.key.host, resolved) {
-                    Ok(addresses) => addresses
-                        .into_iter()
-                        .map(|ip| SocketAddr::new(ip, lookup.key.port))
-                        .collect(),
-                    Err(error) => {
-                        self.end_origin(&lookup.key, LoadError::Connect(error), now);
-                        continue;
-                    }
-                };
+            let mut addresses: VecDeque<SocketAddr> = match filter_resolved(&lookup.key.host, resolved) {
+                Ok(addresses) => addresses
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, lookup.key.port))
+                    .collect(),
+                Err(error) => {
+                    self.end_origin(&lookup.key, LoadError::Connect(error), now);
+                    continue;
+                }
+            };
             let Some(first) = addresses.pop_front() else {
                 let error = LoadError::Resolve("host resolved to zero addresses".to_owned());
                 self.end_origin(&lookup.key, error, now);
@@ -621,10 +609,7 @@ impl NetLoop {
             .endpoint
             .connect(now, config, address, server_name)
             .map_err(|error| error.to_string())?;
-        Ok(Conn::new(
-            Link::Quic(QuicConn::new(family, handle, connection)),
-            now,
-        ))
+        Ok(Conn::new(Link::Quic(QuicConn::new(family, handle, connection)), now))
     }
 
     /// Binds the UDP socket lazily per address family so IPv4-only machines only fail on IPv6 targets.
@@ -636,23 +621,16 @@ impl NetLoop {
                 (Ipv6Addr::UNSPECIFIED, 0).into()
             };
             let socket = UdpSocket::bind(any).map_err(|error| error.to_string())?;
-            let port = UdpPort::new(socket, self.poll.registry(), UDP_TOKENS[family])
-                .map_err(|error| error.to_string())?;
+            let port =
+                UdpPort::new(socket, self.poll.registry(), UDP_TOKENS[family]).map_err(|error| error.to_string())?;
             let allow_mtud = !port.may_fragment();
-            let endpoint =
-                Endpoint::new(Arc::new(EndpointConfig::default()), None, allow_mtud, None);
+            let endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, allow_mtud, None);
             self.udp[family] = Some(UdpEndpoint::new(port, endpoint));
         }
         Ok(self.udp[family].as_mut().expect("bound above"))
     }
 
-    fn act_on(
-        &mut self,
-        key: &OriginKey,
-        race: &mut Race,
-        action: Option<RacerAction>,
-        now: Instant,
-    ) {
+    fn act_on(&mut self, key: &OriginKey, race: &mut Race, action: Option<RacerAction>, now: Instant) {
         match action {
             Some(RacerAction::StartTcp) => self.start_tcp(race, now),
             Some(RacerAction::AbortTcp) => {
@@ -669,12 +647,7 @@ impl NetLoop {
             race.racer.on_tcp_terminal_error();
             return;
         }
-        match self.connect_tcp(
-            race.address,
-            race.tcp_config.clone(),
-            &race.server_name,
-            now,
-        ) {
+        match self.connect_tcp(race.address, race.tcp_config.clone(), &race.server_name, now) {
             Ok(conn) => race.tcp = Some(conn),
             Err(error) => {
                 race.tcp_error = Some(AttemptError::Connect(error));
@@ -690,8 +663,7 @@ impl NetLoop {
         server_name: &str,
         now: Instant,
     ) -> Result<Conn, String> {
-        let name =
-            ServerName::try_from(server_name.to_owned()).map_err(|error| error.to_string())?;
+        let name = ServerName::try_from(server_name.to_owned()).map_err(|error| error.to_string())?;
         let tls = ClientConnection::new(config, name).map_err(|error| error.to_string())?;
         let mut socket = connect_tcp_socket(address).map_err(|error| error.to_string())?;
         let token = Token(self.next_token);
@@ -751,9 +723,7 @@ impl NetLoop {
         };
         udp.port
             .receive_bounded(&mut buffers.recv, batches, |addr, dst_ip, ecn, datagram| {
-                let event = udp
-                    .endpoint
-                    .handle(now, addr, dst_ip, ecn, datagram, &mut Vec::new());
+                let event = udp.endpoint.handle(now, addr, dst_ip, ecn, datagram, &mut Vec::new());
                 let Some(DatagramEvent::ConnectionEvent(handle, event)) = event else {
                     return;
                 };
@@ -762,8 +732,7 @@ impl NetLoop {
                     .flat_map(|origin| origin.phase.conns_mut())
                     .filter_map(Conn::quic_mut)
                     .chain(closing.iter_mut());
-                if let Some(conn) = quic.find(|conn| conn.family == family && conn.handle == handle)
-                {
+                if let Some(conn) = quic.find(|conn| conn.family == family && conn.handle == handle) {
                     conn.connection.handle_event(event);
                 }
             })
@@ -771,9 +740,7 @@ impl NetLoop {
 
     fn serve_tcp(&mut self, token: Token, runs_read: bool, runs_write: bool, now: Instant) {
         if runs_write {
-            let Self {
-                origins, buffers, ..
-            } = self;
+            let Self { origins, buffers, .. } = self;
             if let Some(conn) = find_tcp(origins, token) {
                 conn.serve_write(&mut buffers.scratch, now);
             }
@@ -788,11 +755,9 @@ impl NetLoop {
             let Some(token) = self.ready_reads.pop_front() else {
                 break;
             };
-            let Self {
-                origins, buffers, ..
-            } = self;
-            let has_more = find_tcp(origins, token)
-                .is_some_and(|conn| conn.read_socket(&mut buffers.tcp_read, now, budget));
+            let Self { origins, buffers, .. } = self;
+            let has_more =
+                find_tcp(origins, token).is_some_and(|conn| conn.read_socket(&mut buffers.tcp_read, now, budget));
             if has_more {
                 self.ready_reads.push_back(token);
             }
@@ -800,8 +765,7 @@ impl NetLoop {
     }
 
     fn has_ready_reads(&self) -> bool {
-        !self.ready_reads.is_empty()
-            || (!self.ready_udp.is_empty() && self.udp_paused_until.is_none())
+        !self.ready_reads.is_empty() || (!self.ready_udp.is_empty() && self.udp_paused_until.is_none())
     }
 
     fn handle_timeouts(&mut self, now: Instant) {
@@ -811,11 +775,7 @@ impl NetLoop {
                 quic.connection.handle_timeout(now);
             }
         }
-        for conn in self
-            .origins
-            .values_mut()
-            .flat_map(|origin| origin.phase.conns_mut())
-        {
+        for conn in self.origins.values_mut().flat_map(|origin| origin.phase.conns_mut()) {
             conn.send_due_ping(now);
             match &mut conn.link {
                 Link::Quic(quic) => {
@@ -826,9 +786,7 @@ impl NetLoop {
                 Link::Tcp(tcp) => {
                     let mux = tcp.mux_mut();
                     if is_due(mux.poll_timeout()) && mux.handle_timeout(now).is_err() {
-                        tcp.fail(AttemptError::Connect(
-                            "connection timed out while idle".to_owned(),
-                        ));
+                        tcp.fail(AttemptError::Connect("connection timed out while idle".to_owned()));
                     }
                 }
             }
@@ -897,10 +855,9 @@ impl NetLoop {
             for signal in conn.take_signals(now, now_secs) {
                 match signal {
                     Signal::Connected { not_after } => {
-                        let shown = (conn.publisher.as_ref())
-                            .expect("a connection reads its key before it signals");
-                        if let Some(error) = (origin.pin.as_ref())
-                            .and_then(|pin| pin.find_conflict(shown, KeySource::Server))
+                        let shown = (conn.publisher.as_ref()).expect("a connection reads its key before it signals");
+                        if let Some(error) =
+                            (origin.pin.as_ref()).and_then(|pin| pin.find_conflict(shown, KeySource::Server))
                         {
                             failure = Some(AttemptError::PinRefused(error));
                             break;
@@ -915,14 +872,7 @@ impl NetLoop {
                         failure = Some(error);
                         break;
                     }
-                    signal => origin.deliver(
-                        &mut conn,
-                        signal,
-                        now,
-                        &self.results,
-                        &self.wake,
-                        self.draw_wait,
-                    ),
+                    signal => origin.deliver(&mut conn, signal, now, &self.results, &self.wake, self.draw_wait),
                 }
             }
             if let Some(error @ AttemptError::PinRefused(_)) = failure {
@@ -979,10 +929,7 @@ impl NetLoop {
         conn: Conn,
         now: Instant,
     ) -> RaceStep {
-        for conn in [Some(conn), race.quic.take(), race.tcp.take()]
-            .into_iter()
-            .flatten()
-        {
+        for conn in [Some(conn), race.quic.take(), race.tcp.take()].into_iter().flatten() {
             self.retire_conn(key, conn, now);
         }
         self.configs.forget(key);
@@ -993,13 +940,7 @@ impl NetLoop {
         RaceStep::Lost(race)
     }
 
-    fn race_next_address(
-        &mut self,
-        key: &OriginKey,
-        origin: &mut Origin,
-        race: Race,
-        now: Instant,
-    ) -> Option<Phase> {
+    fn race_next_address(&mut self, key: &OriginKey, origin: &mut Origin, race: Race, now: Instant) -> Option<Phase> {
         let Race {
             mut remaining,
             quic_error,
@@ -1051,14 +992,7 @@ impl NetLoop {
                     failure = Some(error);
                     break;
                 }
-                signal => origin.deliver(
-                    &mut main,
-                    signal,
-                    now,
-                    &self.results,
-                    &self.wake,
-                    self.draw_wait,
-                ),
+                signal => origin.deliver(&mut main, signal, now, &self.results, &self.wake, self.draw_wait),
             }
         }
         self.hand_off_streams(origin, &mut main, now, now_secs);
@@ -1072,9 +1006,9 @@ impl NetLoop {
         }
         let lost = match failure {
             Some(error) => Some(error.into_lost_error()),
-            None if main.has_lost_server(now) => Some(LoadError::Io(
-                "server stopped responding on connection".to_owned(),
-            )),
+            None if main.has_lost_server(now) => {
+                Some(LoadError::Io("server stopped responding on connection".to_owned()))
+            }
             None => None,
         };
         let Some(error) = lost else {
@@ -1155,14 +1089,7 @@ impl NetLoop {
                     failure = Some(error);
                     break;
                 }
-                signal => origin.deliver(
-                    &mut side,
-                    signal,
-                    now,
-                    &self.results,
-                    &self.wake,
-                    self.draw_wait,
-                ),
+                signal => origin.deliver(&mut side, signal, now, &self.results, &self.wake, self.draw_wait),
             }
         }
         self.hand_off_streams(origin, &mut side, now, now_secs);
@@ -1205,12 +1132,7 @@ impl NetLoop {
             }
             for conn in [Some(main), side].into_iter().flatten() {
                 let transport = conn.transport();
-                origin.keep_jobs_sent_on(
-                    transport,
-                    &LoadError::Truncated,
-                    &self.results,
-                    &self.wake,
-                );
+                origin.keep_jobs_sent_on(transport, &LoadError::Truncated, &self.results, &self.wake);
                 self.retire_conn(key, conn, now);
             }
             return self.race_again(key, origin, now);
@@ -1315,8 +1237,7 @@ impl NetLoop {
                 if is_unjudged && !quic.connection.crypto_session().is_handshaking() {
                     self.configs.forget(key);
                 }
-                quic.connection
-                    .close(now, VarInt::from_u32(0), bytes::Bytes::new());
+                quic.connection.close(now, VarInt::from_u32(0), bytes::Bytes::new());
                 self.closing.push(quic);
             }
             Link::Tcp(mut tcp) => tcp.deregister(self.poll.registry()),
@@ -1332,10 +1253,7 @@ impl NetLoop {
             buffers,
             ..
         } = self;
-        for conn in origins
-            .values_mut()
-            .flat_map(|origin| origin.phase.conns_mut())
-        {
+        for conn in origins.values_mut().flat_map(|origin| origin.phase.conns_mut()) {
             match &mut conn.link {
                 Link::Quic(quic) => {
                     if let Some(udp) = &mut udp[quic.family] {
@@ -1386,20 +1304,15 @@ impl NetLoop {
                     take(Some(conn.started + HANDSHAKE_TIMEOUT));
                 }
                 let transport = conn.transport();
-                let carries_stream = origin.jobs.iter().any(|job| {
-                    job.is_streaming()
-                        && job
-                            .sent
-                            .is_some_and(|sent| sent.stream.transport() == transport)
-                });
+                let carries_stream = origin
+                    .jobs
+                    .iter()
+                    .any(|job| job.is_streaming() && job.sent.is_some_and(|sent| sent.stream.transport() == transport));
                 if carries_stream && let Some(not_after) = conn.not_after {
                     let wait_secs = not_after.saturating_sub(now_secs).min(MAX_EXPIRY_POLL_SECS);
                     take(now.checked_add(Duration::from_secs(wait_secs)));
                 }
-                take(
-                    conn.expired_at
-                        .map(|expired_at| expired_at + ORPHAN_ACTION_WAIT),
-                );
+                take(conn.expired_at.map(|expired_at| expired_at + ORPHAN_ACTION_WAIT));
                 take(conn.find_probe_deadline());
                 take(conn.find_ping_deadline());
                 match &mut conn.link {
@@ -1425,9 +1338,9 @@ impl NetLoop {
         while let Ok(command) = self.commands.try_recv() {
             let failure = match command {
                 Command::Load { ticket, kind, .. } => build_failure(ticket, &kind, error),
-                Command::Call {
-                    ticket, request, ..
-                } => build_failure(ticket, &JobKind::from_request(request), &unsent),
+                Command::Call { ticket, request, .. } => {
+                    build_failure(ticket, &JobKind::from_request(request), &unsent)
+                }
                 _ => continue,
             };
             notify(&self.results, &self.wake, failure);
@@ -1445,9 +1358,7 @@ impl NetLoop {
         let idle: Vec<OriginKey> = self
             .origins
             .iter()
-            .filter(|(_, origin)| {
-                matches!(origin.phase, Phase::Live { .. }) && origin.jobs.is_empty()
-            })
+            .filter(|(_, origin)| matches!(origin.phase, Phase::Live { .. }) && origin.jobs.is_empty())
             .map(|(key, _)| key.clone())
             .collect();
         for key in idle {
@@ -1460,11 +1371,7 @@ impl NetLoop {
 
 /// Chooses the terminal error or next-address fallback once both transports fail on an address.
 /// `KeyMismatch` takes priority over other TLS alerts, while connect errors advance to the next address.
-fn decide_after_lost(
-    quic: Option<AttemptError>,
-    tcp: Option<AttemptError>,
-    last_error: Option<LoadError>,
-) -> LostStep {
+fn decide_after_lost(quic: Option<AttemptError>, tcp: Option<AttemptError>, last_error: Option<LoadError>) -> LostStep {
     let errors = [tcp, quic];
     if let Some(error) = errors
         .iter()
@@ -1473,11 +1380,7 @@ fn decide_after_lost(
     {
         return LostStep::Fail(error.clone().into_load_error());
     }
-    if errors
-        .iter()
-        .flatten()
-        .any(|error| *error == AttemptError::KeyMismatch)
-    {
+    if errors.iter().flatten().any(|error| *error == AttemptError::KeyMismatch) {
         return LostStep::Fail(LoadError::KeyMismatch);
     }
     if let Some(AttemptError::Tls(alert)) = errors
@@ -1488,9 +1391,7 @@ fn decide_after_lost(
         return LostStep::Fail(LoadError::Tls(alert.clone()));
     }
     let connect = errors.into_iter().flatten().find_map(|error| match error {
-        AttemptError::Connect(reason) | AttemptError::Refused(reason) => {
-            Some(LoadError::Connect(reason))
-        }
+        AttemptError::Connect(reason) | AttemptError::Refused(reason) => Some(LoadError::Connect(reason)),
         _ => None,
     });
     LostStep::TryNext(
@@ -1544,10 +1445,7 @@ fn count_guest_jobs_on(jobs: &[Job], transport: Transport) -> usize {
 fn count_sent_on(jobs: &[Job], transport: Transport, is_counted: fn(&Job) -> bool) -> usize {
     (jobs.iter())
         .filter(|job| is_counted(job))
-        .filter(|job| {
-            job.sent
-                .is_some_and(|sent| sent.stream.transport() == transport)
-        })
+        .filter(|job| job.sent.is_some_and(|sent| sent.stream.transport() == transport))
         .count()
 }
 
@@ -1587,16 +1485,12 @@ fn find_admitted_picture(jobs: &[Job], transport: Transport) -> Option<usize> {
         if held_back.contains(&instance) {
             continue;
         }
-        let fits =
-            (admitted.get(&instance)).is_none_or(|&bytes| bytes + len <= PICTURE_BYTES_BUDGET);
+        let fits = (admitted.get(&instance)).is_none_or(|&bytes| bytes + len <= PICTURE_BYTES_BUDGET);
         if !fits {
             held_back.push(instance);
             continue;
         }
-        if job
-            .sent
-            .is_some_and(|sent| sent.stream.transport() == transport)
-        {
+        if job.sent.is_some_and(|sent| sent.stream.transport() == transport) {
             return Some(index);
         }
         *admitted.entry(instance).or_default() += len;
@@ -1731,13 +1625,7 @@ impl Origin {
     /// carry a job. Pinned jobs enter `0-RTT` only when `pin` accepts `early` as resumed, and calls require `pin` to
     /// accept `conn.publisher`. Jobs in `Busy` backoff, `1-RTT`-only jobs during `0-RTT`, `quic_only` jobs on TCP, and a
     /// picture of a known length that the budget of its instance does not fit wait.
-    fn send_jobs(
-        &mut self,
-        conn: &mut Conn,
-        early: Option<Option<PublisherIdentity>>,
-        now: Instant,
-        is_reused: bool,
-    ) {
+    fn send_jobs(&mut self, conn: &mut Conn, early: Option<Option<PublisherIdentity>>, now: Instant, is_reused: bool) {
         let transport = conn.transport();
         let was_idle = !self.has_jobs_on(transport);
         let mut has_sent = false;
@@ -1751,8 +1639,7 @@ impl Origin {
             .any(|job| job.sent.is_none() && job.find_picture_len().is_some())
             .then(|| collect_picture_bytes(&self.jobs));
         'tiers: for tier in 0..SEND_TIERS {
-            let waiting =
-                (self.jobs.iter_mut()).filter(|job| job.sent.is_none() && job.send_tier() == tier);
+            let waiting = (self.jobs.iter_mut()).filter(|job| job.sent.is_none() && job.send_tier() == tier);
             for job in waiting {
                 let is_guest = job.is_guest_request();
                 let is_stream = job.opens_stream();
@@ -1772,29 +1659,21 @@ impl Origin {
                 let is_waiting = job.retry_at.is_some();
                 let is_key_shown = match (job.pin, early) {
                     (None, _) => true,
-                    (Some(pin), Some(identity)) => {
-                        identity.is_some_and(|identity| pin.accepts_resumed(&identity))
-                    }
+                    (Some(pin), Some(identity)) => identity.is_some_and(|identity| pin.accepts_resumed(&identity)),
                     (Some(pin), None) => {
                         !is_guest
-                            || (conn.publisher.as_ref()).is_some_and(|shown| {
-                                pin.find_conflict(shown, KeySource::Server).is_none()
-                            })
+                            || (conn.publisher.as_ref())
+                                .is_some_and(|shown| pin.find_conflict(shown, KeySource::Server).is_none())
                     }
                 };
-                if is_waiting
-                    || !is_key_shown
-                    || (is_early && !job.can_go_early())
-                    || (is_tcp && job.is_quic_only())
-                {
+                if is_waiting || !is_key_shown || (is_early && !job.can_go_early()) || (is_tcp && job.is_quic_only()) {
                     continue;
                 }
                 let head = job.build_request_head(is_early);
                 let body = job.request_body();
                 let len = head.len() + body.len();
                 let credit = job.calculate_response_credit();
-                let Some(stream) = conn.open(head, body, credit, job.calculate_quic_window())
-                else {
+                let Some(stream) = conn.open(head, body, credit, job.calculate_quic_window()) else {
                     break 'tiers;
                 };
                 job.mark_sent(Sent { stream, is_early }, len, now);
@@ -1823,19 +1702,16 @@ impl Origin {
     }
 
     fn has_jobs_on(&self, transport: Transport) -> bool {
-        self.jobs.iter().any(|job| {
-            job.sent
-                .is_some_and(|sent| sent.stream.transport() == transport)
-        })
+        self.jobs
+            .iter()
+            .any(|job| job.sent.is_some_and(|sent| sent.stream.transport() == transport))
     }
 
     /// Clears the probe of a live `main` while its transport does not carry a job, so a job that drains on a TCP side
     /// does not leave a stale probe armed on QUIC.
     fn clear_idle_probe(&mut self) {
         let is_idle = match &self.phase {
-            Phase::Live { main, .. } => {
-                main.find_probe_deadline().is_some() && !self.has_jobs_on(main.transport())
-            }
+            Phase::Live { main, .. } => main.find_probe_deadline().is_some() && !self.has_jobs_on(main.transport()),
             Phase::Resolving | Phase::Racing(_) => false,
         };
         if is_idle && let Phase::Live { main, .. } = &mut self.phase {
@@ -1856,12 +1732,7 @@ impl Origin {
 
     /// Fails the streams that wait while the live connection carries `MAX_STREAM_JOBS` streams, so the calls and loads of
     /// every View on the origin keep the other slots of the connection.
-    fn fail_crowded_streams(
-        &mut self,
-        now_secs: u64,
-        results: &Sender<LoadResult>,
-        wake: &WakeProxy,
-    ) {
+    fn fail_crowded_streams(&mut self, now_secs: u64, results: &Sender<LoadResult>, wake: &WakeProxy) {
         let Phase::Live { main, .. } = &self.phase else {
             return;
         };
@@ -1891,20 +1762,13 @@ impl Origin {
 
     /// Immediately fails unsent `quic_only` jobs when QUIC is disabled or the origin has neither a live QUIC connection
     /// nor a QUIC handshake in progress.
-    fn fail_quic_only_jobs(
-        &mut self,
-        has_quic: bool,
-        results: &Sender<LoadResult>,
-        wake: &WakeProxy,
-    ) {
+    fn fail_quic_only_jobs(&mut self, has_quic: bool, results: &Sender<LoadResult>, wake: &WakeProxy) {
         let has_quic_conn = |conn: &Conn| conn.transport() == Transport::Quic;
         let can_reach_quic = has_quic
             && match &self.phase {
                 Phase::Resolving => true,
                 Phase::Racing(race) => race.quic.is_some(),
-                Phase::Live { main, side } => {
-                    has_quic_conn(main) || side.as_ref().is_some_and(has_quic_conn)
-                }
+                Phase::Live { main, side } => has_quic_conn(main) || side.as_ref().is_some_and(has_quic_conn),
             };
         if can_reach_quic {
             return;
@@ -1948,12 +1812,9 @@ impl Origin {
     /// Enables keep-alive pings on each transport that currently carries a call past `LONG_CALL_TIMEOUT`.
     fn update_keep_alive(&mut self, now: Instant) {
         let carries_long_call = |transport: Transport| {
-            self.jobs.iter().any(|job| {
-                job.needs_keep_alive()
-                    && job
-                        .sent
-                        .is_some_and(|sent| sent.stream.transport() == transport)
-            })
+            self.jobs
+                .iter()
+                .any(|job| job.needs_keep_alive() && job.sent.is_some_and(|sent| sent.stream.transport() == transport))
         };
         let wants = [Transport::Quic, Transport::Tcp].map(carries_long_call);
         for conn in self.phase.conns_mut() {
@@ -1986,8 +1847,7 @@ impl Origin {
         if uses_bucket {
             self.busy_tokens = self.busy_tokens.saturating_sub(BUSY_TOKEN_HALVES);
             #[cfg(test)]
-            LOWEST_BUSY_TOKEN_HALVES
-                .fetch_min(self.busy_tokens, std::sync::atomic::Ordering::Relaxed);
+            LOWEST_BUSY_TOKEN_HALVES.fetch_min(self.busy_tokens, std::sync::atomic::Ordering::Relaxed);
         }
         if may_retry && job.busy_retries < MAX_BUSY_RETRIES {
             let retry_at = now + draw_wait(calculate_busy_wait_cap(job.busy_retries));
@@ -2006,10 +1866,7 @@ impl Origin {
 
     fn forget_sent(&mut self, transport: Transport) {
         for job in &mut self.jobs {
-            if job
-                .sent
-                .is_some_and(|sent| sent.stream.transport() == transport)
-            {
+            if job.sent.is_some_and(|sent| sent.stream.transport() == transport) {
                 job.sent = None;
             }
         }
@@ -2045,19 +1902,13 @@ impl Origin {
         let progress = match signal {
             Signal::Bytes { bytes, .. } => job.take(&bytes, now),
             Signal::End { .. } => job.end(),
-            Signal::Reset { code, .. }
-                if code == u64::from(ERR_BUSY) && job.retries_busy_reset() =>
-            {
-                JobProgress::Busy
-            }
+            Signal::Reset { code, .. } if code == u64::from(ERR_BUSY) && job.retries_busy_reset() => JobProgress::Busy,
             _ => JobProgress::Failed(LoadError::Truncated),
         };
         if let Some(rtt) = conn.find_rtt() {
             job.rtt_us = rtt.as_micros() as u64;
         }
-        self.settle(
-            index, conn, stream, bytes_len, progress, now, results, wake, draw_wait,
-        );
+        self.settle(index, conn, stream, bytes_len, progress, now, results, wake, draw_wait);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2106,30 +1957,20 @@ impl Origin {
                 let payload = build_image_payload(job, conn, body, slug.clone(), true, now);
                 let ticket = job.ticket;
                 notify(results, wake, LoadResult { ticket, payload });
-                let pin = (conn.publisher.as_ref())
-                    .and_then(|chain| PinExpectation::new(None, Some(chain.id)));
+                let pin = (conn.publisher.as_ref()).and_then(|chain| PinExpectation::new(None, Some(chain.id)));
                 job.start_route_query(slug, pin, now);
                 let progress = job.take(&route, now);
-                self.settle(
-                    index, conn, stream, bytes_len, progress, now, results, wake, draw_wait,
-                );
+                self.settle(index, conn, stream, bytes_len, progress, now, results, wake, draw_wait);
             }
             JobProgress::Done(reply) => {
                 conn.abandon(stream, reply.stop_code());
                 let job = self.jobs.remove(index);
                 if reply.is_answer() && job.uses_busy_bucket() {
-                    let returned = if job.busy_retries > 0 {
-                        BUSY_TOKEN_HALVES
-                    } else {
-                        0
-                    };
-                    self.busy_tokens =
-                        (self.busy_tokens + BUSY_ANSWER_HALVES + returned).min(BUSY_BUCKET_HALVES);
+                    let returned = if job.busy_retries > 0 { BUSY_TOKEN_HALVES } else { 0 };
+                    self.busy_tokens = (self.busy_tokens + BUSY_ANSWER_HALVES + returned).min(BUSY_BUCKET_HALVES);
                 }
                 let payload = match reply {
-                    Reply::Image { body, slug, .. } => {
-                        build_image_payload(&job, conn, body, slug, false, now)
-                    }
+                    Reply::Image { body, slug, .. } => build_image_payload(&job, conn, body, slug, false, now),
                     Reply::Catalog { body } => {
                         let publisher = copy_shown_chain(conn);
                         match spawn_catalog_check(job.ticket, body, publisher, results, wake) {
@@ -2216,12 +2057,7 @@ impl Origin {
                 );
                 continue;
             }
-            conn.consume(
-                sent.stream,
-                job.rx_bytes,
-                job.read_window(job.rx_bytes, now),
-                now,
-            );
+            conn.consume(sent.stream, job.rx_bytes, job.read_window(job.rx_bytes, now), now);
             for signal in conn.clear_read_demand(sent.stream) {
                 self.deliver(conn, signal, now, results, wake, draw_wait);
             }
@@ -2248,13 +2084,8 @@ impl Origin {
         while let Some(mut result) = job.take_stream_result() {
             if is_head {
                 is_head = false;
-                let returned = if job.busy_retries > 0 {
-                    BUSY_TOKEN_HALVES
-                } else {
-                    0
-                };
-                self.busy_tokens =
-                    (self.busy_tokens + BUSY_ANSWER_HALVES + returned).min(BUSY_BUCKET_HALVES);
+                let returned = if job.busy_retries > 0 { BUSY_TOKEN_HALVES } else { 0 };
+                self.busy_tokens = (self.busy_tokens + BUSY_ANSWER_HALVES + returned).min(BUSY_BUCKET_HALVES);
             }
             conn.consume(sent.stream, result.body.len(), MAX_STREAM_CHUNK_LEN, now);
             mark_call_result(job, &mut result);
@@ -2344,12 +2175,7 @@ impl Origin {
         }
     }
 
-    fn keep_jobs_to_race_again(
-        &mut self,
-        error: &LoadError,
-        results: &Sender<LoadResult>,
-        wake: &WakeProxy,
-    ) {
+    fn keep_jobs_to_race_again(&mut self, error: &LoadError, results: &Sender<LoadResult>, wake: &WakeProxy) {
         for mut job in mem::take(&mut self.jobs) {
             if job.spend_retry() {
                 self.jobs.push(job);
@@ -2367,9 +2193,7 @@ impl Origin {
         wake: &WakeProxy,
     ) {
         for mut job in mem::take(&mut self.jobs) {
-            let is_sent_on = job
-                .sent
-                .is_some_and(|sent| sent.stream.transport() == transport);
+            let is_sent_on = job.sent.is_some_and(|sent| sent.stream.transport() == transport);
             if !is_sent_on || job.spend_retry() {
                 self.jobs.push(job);
             } else {
@@ -2521,12 +2345,7 @@ impl ConfigCache {
 
     /// Keeps the config of an origin to the tickets of one key. Only QUIC records the key, since the TCP config does not
     /// hold a ticket.
-    fn record_identity(
-        &mut self,
-        key: &OriginKey,
-        identity: PublisherIdentity,
-        transport: Transport,
-    ) {
+    fn record_identity(&mut self, key: &OriginKey, identity: PublisherIdentity, transport: Transport) {
         let Some(entry) = self.entries.get_mut(key) else {
             return;
         };
@@ -2583,10 +2402,7 @@ impl NetLoop {
 
     /// Whether the origin of `remote` holds a race that waits for its first attempt.
     pub(crate) fn needs_attempt(&self, remote: &RemoteAddress) -> bool {
-        let phase = self
-            .origins
-            .get(&build_origin_key(remote))
-            .map(|origin| &origin.phase);
+        let phase = self.origins.get(&build_origin_key(remote)).map(|origin| &origin.phase);
         matches!(
             phase,
             Some(Phase::Racing(race))
@@ -2599,9 +2415,7 @@ impl NetLoop {
     /// The QUIC client config the origin of `remote` keeps, whose tickets a later connection resumes with.
     pub(crate) fn find_quic_config(&mut self, remote: &RemoteAddress) -> ClientConfig {
         let now_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
-        let configs = self
-            .configs
-            .find_or_build(&build_origin_key(remote), now_secs);
+        let configs = self.configs.find_or_build(&build_origin_key(remote), now_secs);
         configs.expect("a simulated origin builds its configs").quic
     }
 
@@ -2618,12 +2432,7 @@ impl NetLoop {
     }
 
     /// Hands the waiting race of the origin of `remote` a TCP attempt over `socket`, as after a QUIC attempt that failed.
-    pub(crate) fn attach_tcp_attempt(
-        &mut self,
-        remote: &RemoteAddress,
-        socket: MemorySocket,
-        now: Instant,
-    ) {
+    pub(crate) fn attach_tcp_attempt(&mut self, remote: &RemoteAddress, socket: MemorySocket, now: Instant) {
         let token = Token(self.next_token);
         self.next_token += 1;
         let race = self.find_waiting_race(remote);
@@ -2658,9 +2467,7 @@ impl NetLoop {
 
     /// The QUIC connections of the loop, racing, live and closing, which a server in memory trades datagrams with.
     pub(crate) fn collect_quic_connections(&mut self) -> Vec<(ConnectionHandle, &mut Connection)> {
-        let Self {
-            origins, closing, ..
-        } = self;
+        let Self { origins, closing, .. } = self;
         (origins.values_mut())
             .flat_map(|origin| origin.phase.conns_mut())
             .filter_map(Conn::quic_mut)
@@ -2676,10 +2483,7 @@ impl NetLoop {
         for origin in self.origins.values_mut() {
             let Origin { jobs, phase, .. } = origin;
             let is_held = |id: &StreamId| {
-                (jobs.iter()).any(|job| {
-                    job.sent
-                        .is_some_and(|sent| sent.stream == StreamKey::Quic(*id))
-                })
+                (jobs.iter()).any(|job| job.sent.is_some_and(|sent| sent.stream == StreamKey::Quic(*id)))
             };
             for quic in phase.conns_mut().filter_map(Conn::quic_mut) {
                 let kept = quic.collect_kept_streams();
@@ -2725,13 +2529,11 @@ fn build_origin_key(remote: &RemoteAddress) -> OriginKey {
 
 /// Total `Busy` retries scheduled across network threads in test builds.
 #[cfg(test)]
-pub(super) static BUSY_RETRIES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+pub(super) static BUSY_RETRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Minimum `Busy` retry bucket balance (in half-tokens) observed across origins in test builds.
 #[cfg(test)]
-pub(super) static LOWEST_BUSY_TOKEN_HALVES: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(u32::MAX);
+pub(super) static LOWEST_BUSY_TOKEN_HALVES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 
 #[cfg(test)]
 mod tests;

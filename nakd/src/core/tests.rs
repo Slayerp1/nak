@@ -9,22 +9,20 @@ use std::time::Instant;
 use bytes::{Bytes, BytesMut};
 use mio::{Poll, Token};
 use quinn_proto::{
-    ApplicationClose, ClientConfig, Connection, ConnectionError, ConnectionHandle, DatagramEvent,
-    Endpoint, EndpointConfig, Event, StreamId,
+    ApplicationClose, ClientConfig, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Endpoint,
+    EndpointConfig, Event, StreamId,
 };
 use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
 
 use nak_abi::wire::{
-    CONTENT_BYTES, CONTENT_UTF8, FLIGHT1_NAK_FOLLOWS, Flight1ResponseHeader,
-    MAX_REQUEST_HEADERS_BYTES, MAX_ROUTE_LEN, MAX_SQE_META_LEN, MUX_FILE_INITIAL_CREDIT,
-    MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS, OUTCOME_GATEWAY_ERROR, REQ_FLAG_0RTT,
-    RequestHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND,
+    CONTENT_BYTES, CONTENT_UTF8, FLIGHT1_NAK_FOLLOWS, Flight1ResponseHeader, MAX_REQUEST_HEADERS_BYTES, MAX_ROUTE_LEN,
+    MAX_SQE_META_LEN, MUX_FILE_INITIAL_CREDIT, MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS, OUTCOME_GATEWAY_ERROR,
+    REQ_FLAG_0RTT, RequestHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND,
     WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_QUERY,
 };
 use nak_transport::{
-    IDLE_TIMEOUT, MAX_TRANSMIT_SEGMENTS, MuxEvent, SystemClock, build_client_quic_config,
-    build_client_tls_config,
+    IDLE_TIMEOUT, MAX_TRANSMIT_SEGMENTS, MuxEvent, SystemClock, build_client_quic_config, build_client_tls_config,
 };
 
 use super::exchange::{FLIGHT1_REQUEST_SIZE, REQUEST_SIZE};
@@ -34,8 +32,8 @@ use crate::router::install_panic_hook;
 use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
 use crate::static_files::STATIC_CHUNK_SIZE;
 use crate::test_support::{
-    PUBLISHER_KEY, TEST_IO_WORKERS, TempDir, build_image, build_large_image, build_open,
-    build_request, build_symbols, build_test_sizing, build_test_sizing_for, mark_early,
+    PUBLISHER_KEY, TEST_IO_WORKERS, TempDir, build_image, build_large_image, build_open, build_request, build_symbols,
+    build_test_sizing, build_test_sizing_for, mark_early,
 };
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
@@ -58,27 +56,16 @@ fn a_folder_answers_its_apps_its_catalog_and_its_symbol_tables_on_both_transport
         let Reply::Bytes(hello) = harness.ask(transport, &build_open(b"/hello?x=1", 0)) else {
             panic!("{transport:?} answers /hello");
         };
-        let header = Flight1ResponseHeader::from_le_bytes(
-            hello[..FLIGHT1_RESPONSE_SIZE].try_into().unwrap(),
-        );
+        let header = Flight1ResponseHeader::from_le_bytes(hello[..FLIGHT1_RESPONSE_SIZE].try_into().unwrap());
         assert_eq!((header.status, header.slug_len), (FLIGHT1_NAK_FOLLOWS, 5));
-        assert_eq!(
-            &hello[FLIGHT1_RESPONSE_SIZE..FLIGHT1_RESPONSE_SIZE + 5],
-            b"hello"
-        );
+        assert_eq!(&hello[FLIGHT1_RESPONSE_SIZE..FLIGHT1_RESPONSE_SIZE + 5], b"hello");
 
-        let Reply::Bytes(listed) = harness.ask(
-            transport,
-            &build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0),
-        ) else {
+        let Reply::Bytes(listed) = harness.ask(transport, &build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0)) else {
             panic!("{transport:?} lists the apps");
         };
         assert_eq!(&listed[RESPONSE_SIZE..], &harness.catalog.body()[..]);
 
-        let symbols = harness.ask(
-            transport,
-            &build_request(WIRE_OP_FETCH_SYM, b"", b"", b"", 0),
-        );
+        let symbols = harness.ask(transport, &build_request(WIRE_OP_FETCH_SYM, b"", b"", b"", 0));
         let mut expected = ResponseHeader {
             outcome: OUTCOME_OK,
             reserved: 0,
@@ -105,11 +92,7 @@ fn a_folder_answers_its_apps_its_catalog_and_its_symbol_tables_on_both_transport
             ),
         ];
         for (name, request, reply) in gateway_rows {
-            assert_eq!(
-                &harness.ask(transport, &request),
-                reply,
-                "{transport:?} {name}"
-            );
+            assert_eq!(&harness.ask(transport, &request), reply, "{transport:?} {name}");
         }
         let reserved_meta = build_meta(b"nak-client-ip", b"1.2.3.4");
         assert_eq!(
@@ -132,11 +115,7 @@ fn a_violation_of_the_framing_or_the_header_rules_closes_the_connection() {
     let flags = offset_of!(RequestHeader, flags);
     early_action[flags..flags + 2].copy_from_slice(&REQ_FLAG_0RTT.to_le_bytes());
     let rows: [(&str, Vec<u8>, &[Transport]); 8] = [
-        (
-            "an unknown op",
-            unknown_op,
-            &[Transport::Quic, Transport::Tcp],
-        ),
+        ("an unknown op", unknown_op, &[Transport::Quic, Transport::Tcp]),
         (
             "a slug with an upper case byte",
             build_request(WIRE_OP_FETCH_SYM, b"Hello", b"", b"", 0),
@@ -176,11 +155,7 @@ fn a_violation_of_the_framing_or_the_header_rules_closes_the_connection() {
     for (name, request, transports) in rows {
         for &transport in transports {
             let mut harness = Harness::new();
-            assert_eq!(
-                harness.ask(transport, &request),
-                Reply::Closed,
-                "{transport:?} {name}"
-            );
+            assert_eq!(harness.ask(transport, &request), Reply::Closed, "{transport:?} {name}");
         }
     }
 }
@@ -256,10 +231,7 @@ fn early_data_takes_a_read_and_an_early_action_closes_the_connection() {
     let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
     let mut first = harness.connect_quic(config.clone());
     let list = build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0);
-    assert!(matches!(
-        harness.ask_quic(&mut first, &list),
-        Reply::Bytes(_)
-    ));
+    assert!(matches!(harness.ask_quic(&mut first, &list), Reply::Bytes(_)));
 
     let mut resumed = harness.start_quic(config.clone());
     assert!(resumed.connection.has_0rtt());
@@ -317,11 +289,7 @@ fn a_tcp_peer_closed_on_a_violation_waits_on_its_last_records_without_a_timer() 
 #[test]
 fn a_stop_before_the_request_is_complete_leaves_the_exchange_without_a_response() {
     let list = build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0);
-    let query = [
-        build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 3),
-        b"abc".to_vec(),
-    ]
-    .concat();
+    let query = [build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 3), b"abc".to_vec()].concat();
     for (name, request) in [("a request without a body", list), ("a query", query)] {
         let mut harness = Harness::new();
         let mut client = harness.connect_tcp();
@@ -359,14 +327,8 @@ fn a_tcp_client_that_does_not_read_holds_the_server_to_two_chunks_of_its_respons
         .open_stream(build_open(b"/large", 0), MUX_FILE_INITIAL_CREDIT, true)
         .unwrap();
     harness.pump_tcp(&mut client);
-    let queued = harness.core.tcp[&client.id]
-        .link
-        .mux()
-        .queued_send_len(stream);
-    assert!(
-        queued > 0 && queued <= 2 * RESPONSE_CHUNK_SIZE,
-        "{queued} bytes queued"
-    );
+    let queued = harness.core.tcp[&client.id].link.mux().queued_send_len(stream);
+    assert!(queued > 0 && queued <= 2 * RESPONSE_CHUNK_SIZE, "{queued} bytes queued");
 }
 
 #[test]
@@ -376,8 +338,7 @@ fn the_server_stops_an_unread_body_and_resets_a_response_its_client_stopped() {
     let open_large = build_open(b"/large", 0);
 
     let mut harness = Harness::new();
-    let mut client =
-        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
     client.write(&body_start, false);
     harness.pump_quic(&mut client);
     let mut stopped = None;
@@ -408,9 +369,7 @@ fn the_server_stops_an_unread_body_and_resets_a_response_its_client_stopped() {
     let mut harness = Harness::new();
     let mut client = harness.connect_tcp();
     let mux = client.link.mux_mut();
-    let unread = mux
-        .open_stream(query, MUX_FILE_INITIAL_CREDIT, false)
-        .unwrap();
+    let unread = mux.open_stream(query, MUX_FILE_INITIAL_CREDIT, false).unwrap();
     mux.send_data(unread, Bytes::from_static(b"abc"), false);
     let events = harness.pump_tcp(&mut client);
     assert!(
@@ -431,17 +390,17 @@ fn the_server_stops_an_unread_body_and_resets_a_response_its_client_stopped() {
             .unwrap();
         let first = harness.pump_tcp(&mut client);
         assert!(
-            first.iter().any(
-                |event| matches!(event, MuxEvent::Data { stream_id, .. } if *stream_id == stream)
-            ),
+            first
+                .iter()
+                .any(|event| matches!(event, MuxEvent::Data { stream_id, .. } if *stream_id == stream)),
             "TCP"
         );
         client.link.mux_mut().stop_recv(stream, ERR_CANCELLED);
         let after = harness.pump_tcp(&mut client);
         assert!(
-            !after.iter().any(
-                |event| matches!(event, MuxEvent::Data { stream_id, .. } if *stream_id == stream)
-            ),
+            !after
+                .iter()
+                .any(|event| matches!(event, MuxEvent::Data { stream_id, .. } if *stream_id == stream)),
             "TCP {after:?}"
         );
         let peer = &harness.core.tcp[&client.id];
@@ -466,9 +425,7 @@ fn concurrent_large_quic_responses_drain_past_the_connection_send_window() {
     let streams: Vec<StreamId> = (0..count).map(|_| client.write(&request, true)).collect();
     harness.pump_quic(&mut client);
 
-    let expected_len = FLIGHT1_RESPONSE_SIZE
-        + "large".len()
-        + harness.catalog.find_app(b"large").unwrap().image.len();
+    let expected_len = FLIGHT1_RESPONSE_SIZE + "large".len() + harness.catalog.find_app(b"large").unwrap().image.len();
     let mut replies = vec![Vec::new(); streams.len()];
     let mut done = vec![false; streams.len()];
     for _ in 0..1024 {
@@ -490,19 +447,11 @@ fn concurrent_large_quic_responses_drain_past_the_connection_send_window() {
 
 #[test]
 fn a_request_ended_before_its_declared_body_length_closes_the_connection() {
-    let truncated = [
-        build_request(WIRE_OP_ACTION, b"", b"/feed", b"", 10),
-        b"abc".to_vec(),
-    ]
-    .concat();
+    let truncated = [build_request(WIRE_OP_ACTION, b"", b"/feed", b"", 10), b"abc".to_vec()].concat();
     for transport in [Transport::Quic, Transport::Tcp] {
         let router = Router::new().action("/feed", |_| Ok(crate::router::Reply::text("fed")));
         let mut harness = Harness::with_router(ServerLimits::default(), router);
-        assert_eq!(
-            harness.ask(transport, &truncated),
-            Reply::Closed,
-            "{transport:?}"
-        );
+        assert_eq!(harness.ask(transport, &truncated), Reply::Closed, "{transport:?}");
     }
 }
 
@@ -559,10 +508,7 @@ fn ready_quic_rotates_active_transmitters_one_batch_each_and_omits_idle_connecti
             target.connection.handle_event(event);
         }
     }
-    assert_eq!(
-        destinations,
-        vec![first.addr, second.addr, first.addr, second.addr]
-    );
+    assert_eq!(destinations, vec![first.addr, second.addr, first.addr, second.addr]);
 
     let mut first_reply = Vec::new();
     let mut second_reply = Vec::new();
@@ -613,11 +559,7 @@ fn one_receive_batch_drives_each_connection_once_and_both_get_their_replies() {
     let [first_batch, second_batch] = batches;
     assert!(first_batch.len() > 1 && second_batch.len() > 1);
     let drives = harness.core.quic_drives;
-    for (addr, datagram) in first_batch
-        .into_iter()
-        .zip(second_batch)
-        .flat_map(|(a, b)| [a, b])
-    {
+    for (addr, datagram) in first_batch.into_iter().zip(second_batch).flat_map(|(a, b)| [a, b]) {
         harness
             .core
             .receive_datagram(harness.now, addr, Some(SERVER.ip()), None, datagram);
@@ -727,9 +669,7 @@ fn handle_timeout_floors_untransmitted_pto_deadlines_and_skips_reused_quic_handl
 
     // Close and drain `first` (handle 0, gen 0), reuse handle 0 on `second` (gen 1), and verify a stale gen 0 timer is ignored
     harness.now = jumped;
-    first
-        .connection
-        .close(harness.now, VarInt::from_u32(0), Bytes::new());
+    first.connection.close(harness.now, VarInt::from_u32(0), Bytes::new());
     harness.pump_quic(&mut first);
     harness.now += IDLE_TIMEOUT + std::time::Duration::from_secs(20);
     harness.core.handle_timeout(harness.now);
@@ -745,11 +685,7 @@ fn handle_timeout_floors_untransmitted_pto_deadlines_and_skips_reused_quic_handl
         .timers
         .insert((harness.now, PeerTarget::Quic(ConnectionHandle(0), 0)));
     harness.core.handle_timeout(harness.now);
-    assert!(
-        !harness.core.quic[&ConnectionHandle(0)]
-            .connection
-            .is_closed()
-    );
+    assert!(!harness.core.quic[&ConnectionHandle(0)].connection.is_closed());
     assert!(matches!(
         harness.ask_quic(&mut second, &build_open(b"/", 0)),
         Reply::Bytes(_)
@@ -771,9 +707,7 @@ fn large_tcp_writes_yield_at_write_budget_and_requeue_until_drained() {
     let id = harness.core.poll_ready_tcp().unwrap();
     let mut first_slice = Vec::new();
     assert_eq!(
-        harness
-            .core
-            .poll_tcp_bytes(id, &mut first_slice, harness.now),
+        harness.core.poll_tcp_bytes(id, &mut first_slice, harness.now),
         TcpState::Open
     );
     assert!(first_slice.len() >= TCP_WRITE_BUDGET);
@@ -783,24 +717,17 @@ fn large_tcp_writes_yield_at_write_budget_and_requeue_until_drained() {
     let mut all_wire = first_slice;
     while let Some(next_id) = harness.core.poll_ready_tcp() {
         assert_eq!(
-            harness
-                .core
-                .poll_tcp_bytes(next_id, &mut all_wire, harness.now),
+            harness.core.poll_tcp_bytes(next_id, &mut all_wire, harness.now),
             TcpState::Open
         );
     }
     let mut events = Vec::new();
-    client
-        .link
-        .feed_tls(&all_wire, harness.now, &mut events)
-        .unwrap();
+    client.link.feed_tls(&all_wire, harness.now, &mut events).unwrap();
     let mut received = Vec::new();
     let mut saw_fin = false;
     for event in events {
         match event {
-            MuxEvent::Headers { stream_id, payload } | MuxEvent::Data { stream_id, payload }
-                if stream_id == stream =>
-            {
+            MuxEvent::Headers { stream_id, payload } | MuxEvent::Data { stream_id, payload } if stream_id == stream => {
                 received.extend_from_slice(&payload);
             }
             MuxEvent::Fin { stream_id } if stream_id == stream => saw_fin = true,
@@ -822,17 +749,12 @@ fn stale_disk_completion_after_quic_handle_reuse_does_not_corrupt_new_connection
 
     let mut first = harness.connect_quic_at(config(), addr(50_110));
     harness.hold_jobs = true;
-    let _old_stream = first.write(
-        &build_request(WIRE_OP_QUERY, b"", b"/old.txt", b"", 0),
-        true,
-    );
+    let _old_stream = first.write(&build_request(WIRE_OP_QUERY, b"", b"/old.txt", b"", 0), true);
     harness.pump_quic(&mut first);
     assert_eq!(harness.core.shared().open_files(), 1);
 
     // Close and drain `first` while its disk open sits held in `pending`, freeing `ConnectionHandle(0)`
-    first
-        .connection
-        .close(harness.now, VarInt::from_u32(0), Bytes::new());
+    first.connection.close(harness.now, VarInt::from_u32(0), Bytes::new());
     harness.pump_quic(&mut first);
     harness.now += IDLE_TIMEOUT + std::time::Duration::from_secs(30);
     harness.core.handle_timeout(harness.now);
@@ -843,10 +765,7 @@ fn stale_disk_completion_after_quic_handle_reuse_does_not_corrupt_new_connection
     // `second` reuses `ConnectionHandle(0)` on stream 0 before the held `Completion::Disk` of `first` arrives
     let mut second = harness.connect_quic_at(config(), addr(50_111));
     assert!(harness.core.quic.contains_key(&ConnectionHandle(0)));
-    let new_stream = second.write(
-        &build_request(WIRE_OP_QUERY, b"", b"/new.txt", b"", 0),
-        true,
-    );
+    let new_stream = second.write(&build_request(WIRE_OP_QUERY, b"", b"/new.txt", b"", 0), true);
     harness.pump_quic(&mut second);
 
     harness.hold_jobs = false;
@@ -876,13 +795,7 @@ fn static_dir_serves_multi_chunk_empty_early_data_and_single_file_assets_while_i
         assert_eq!(
             harness.ask(
                 transport,
-                &build_request(
-                    WIRE_OP_QUERY,
-                    b"",
-                    b"/media/banner.bin?u=nak://host:443/a/b",
-                    b"",
-                    0
-                ),
+                &build_request(WIRE_OP_QUERY, b"", b"/media/banner.bin?u=nak://host:443/a/b", b"", 0),
             ),
             Reply::Bytes(build_unary_ok(&banner)),
             "{transport:?} root multi-chunk"
@@ -908,18 +821,12 @@ fn static_dir_serves_multi_chunk_empty_early_data_and_single_file_assets_while_i
 
         // Empty 0 B file and percent-encoded segments stay literal without decoding `%65` into `empty.bin`
         assert_eq!(
-            harness.ask(
-                transport,
-                &build_request(WIRE_OP_QUERY, b"", b"/empty.bin", b"", 0),
-            ),
+            harness.ask(transport, &build_request(WIRE_OP_QUERY, b"", b"/empty.bin", b"", 0),),
             Reply::Bytes(build_unary_ok(b"")),
             "{transport:?} empty file"
         );
         assert_eq!(
-            harness.ask(
-                transport,
-                &build_request(WIRE_OP_QUERY, b"", b"/%65mpty.bin", b"", 0),
-            ),
+            harness.ask(transport, &build_request(WIRE_OP_QUERY, b"", b"/%65mpty.bin", b"", 0),),
             Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND)),
             "{transport:?} percent-encoded byte stays literal"
         );
@@ -1006,13 +913,7 @@ fn static_dir_serves_multi_chunk_empty_early_data_and_single_file_assets_while_i
         upstreams: Vec::new(),
         statics: Vec::new(),
     };
-    let mut single = Harness::from_options(
-        single_parent,
-        single_keys,
-        &single_opts,
-        vec![],
-        Router::new(),
-    );
+    let mut single = Harness::from_options(single_parent, single_keys, &single_opts, vec![], Router::new());
     assert_eq!(
         single.ask(
             Transport::Tcp,
@@ -1046,17 +947,10 @@ fn a_server_on_ports_that_may_fragment_keeps_its_packets_at_the_initial_mtu() {
         harness.core = ServerCore::new(harness.catalog.clone(), &harness.configs, 0, allow_mtud);
         let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
         let mut client = harness.connect_quic(config);
-        assert!(matches!(
-            harness.ask_quic(&mut client, &list),
-            Reply::Bytes(_)
-        ));
+        assert!(matches!(harness.ask_quic(&mut client, &list), Reply::Bytes(_)));
         let peer = harness.core.quic.values().next().expect("one connection");
         let mtu = peer.connection.current_mtu();
-        assert_eq!(
-            mtu > INITIAL_MTU,
-            allow_mtud,
-            "allow_mtud {allow_mtud}, mtu {mtu}"
-        );
+        assert_eq!(mtu > INITIAL_MTU, allow_mtud, "allow_mtud {allow_mtud}, mtu {mtu}");
     }
 }
 
@@ -1109,12 +1003,7 @@ impl Harness {
     }
 
     /// A harness whose server sizes its limits for `io_workers` threads, so a row can step a second core of any index.
-    fn with_workers(
-        limits: ServerLimits,
-        router: Router,
-        upstreams: &[&str],
-        io_workers: usize,
-    ) -> Self {
+    fn with_workers(limits: ServerLimits, router: Router, upstreams: &[&str], io_workers: usize) -> Self {
         Self::with_specs(limits, router, upstreams, &[], io_workers)
     }
 
@@ -1140,10 +1029,7 @@ impl Harness {
         dir.write("index.nak", &index);
         dir.write("index.sym", &build_symbols(&index));
         dir.write("hello.nak", &build_image(&PUBLISHER_KEY, Some("hello")));
-        dir.write(
-            "large.nak",
-            &build_large_image(&PUBLISHER_KEY, LARGE_IMAGE_CODE_LEN),
-        );
+        dir.write("large.nak", &build_large_image(&PUBLISHER_KEY, LARGE_IMAGE_CODE_LEN));
         let keys = TempDir::create("core-keys");
         let options = ServeOptions {
             target: dir.path().to_owned(),
@@ -1157,13 +1043,7 @@ impl Harness {
         Self::from_sized_options(dir, keys, &options, index, router, io_workers)
     }
 
-    fn from_options(
-        dir: TempDir,
-        keys: TempDir,
-        options: &ServeOptions,
-        index: Vec<u8>,
-        router: Router,
-    ) -> Self {
+    fn from_options(dir: TempDir, keys: TempDir, options: &ServeOptions, index: Vec<u8>, router: Router) -> Self {
         Self::from_sized_options(dir, keys, options, index, router, TEST_IO_WORKERS)
     }
 
@@ -1181,8 +1061,7 @@ impl Harness {
         if router.has_routes() {
             install_panic_hook();
         }
-        let configs =
-            ServerConfigs::build(&site, &sizing, Arc::new(SystemClock), Arc::new(router)).unwrap();
+        let configs = ServerConfigs::build(&site, &sizing, Arc::new(SystemClock), Arc::new(router)).unwrap();
         let core = ServerCore::new(site.catalog.clone(), &configs, 0, true);
         let poll = Poll::new().unwrap();
         let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
@@ -1233,11 +1112,11 @@ impl Harness {
             }
             Transport::Tcp => {
                 let mut client = self.connect_tcp();
-                let Some(stream) = client.link.mux_mut().open_stream(
-                    request.to_vec(),
-                    MUX_FILE_INITIAL_CREDIT,
-                    true,
-                ) else {
+                let Some(stream) = client
+                    .link
+                    .mux_mut()
+                    .open_stream(request.to_vec(), MUX_FILE_INITIAL_CREDIT, true)
+                else {
                     return Reply::Closed;
                 };
                 self.read_tcp_reply(&mut client, stream)
@@ -1262,9 +1141,7 @@ impl Harness {
 
     fn start_quic_at(&mut self, config: ClientConfig, addr: SocketAddr) -> QuicClient {
         let mut endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
-        let (handle, connection) = endpoint
-            .connect(self.now, config, SERVER, SERVER_NAME)
-            .unwrap();
+        let (handle, connection) = endpoint.connect(self.now, config, SERVER, SERVER_NAME).unwrap();
         QuicClient {
             endpoint,
             handle,
@@ -1291,21 +1168,12 @@ impl Harness {
         loop {
             let mut has_moved = false;
             for client in clients.iter_mut() {
-                while let Some(transmit) =
-                    client
-                        .connection
-                        .poll_transmit(now, MAX_TRANSMIT_SEGMENTS, &mut buffer)
-                {
+                while let Some(transmit) = client.connection.poll_transmit(now, MAX_TRANSMIT_SEGMENTS, &mut buffer) {
                     let segment = transmit.segment_size.unwrap_or(transmit.size);
                     for datagram in buffer[..transmit.size].chunks(segment) {
                         let datagram = BytesMut::from(datagram);
-                        self.core.receive_datagram(
-                            now,
-                            client.addr,
-                            Some(SERVER.ip()),
-                            None,
-                            datagram,
-                        );
+                        self.core
+                            .receive_datagram(now, client.addr, Some(SERVER.ip()), None, datagram);
                     }
                     self.core.drive_received(now);
                     buffer.clear();
@@ -1320,25 +1188,14 @@ impl Harness {
             if self.drain_jobs() {
                 has_moved = true;
             }
-            while let Some(transmit) =
-                self.core
-                    .poll_transmit(now, MAX_TRANSMIT_SEGMENTS, &mut buffer)
-            {
-                if let Some(client) = clients
-                    .iter_mut()
-                    .find(|client| client.addr == transmit.destination)
-                {
+            while let Some(transmit) = self.core.poll_transmit(now, MAX_TRANSMIT_SEGMENTS, &mut buffer) {
+                if let Some(client) = clients.iter_mut().find(|client| client.addr == transmit.destination) {
                     let segment = transmit.segment_size.unwrap_or(transmit.size);
                     for datagram in buffer[..transmit.size].chunks(segment) {
                         let datagram = BytesMut::from(datagram);
-                        let event = client.endpoint.handle(
-                            now,
-                            SERVER,
-                            None,
-                            None,
-                            datagram,
-                            &mut Vec::new(),
-                        );
+                        let event = client
+                            .endpoint
+                            .handle(now, SERVER, None, None, datagram, &mut Vec::new());
                         if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
                             client.connection.handle_event(event);
                         }
@@ -1431,10 +1288,7 @@ impl Harness {
                 }
                 Err(error) => {
                     blocked_rounds += 1;
-                    assert!(
-                        blocked_rounds < 8,
-                        "the request stalls at {sent} bytes with {error:?}"
-                    );
+                    assert!(blocked_rounds < 8, "the request stalls at {sent} bytes with {error:?}");
                 }
             }
             self.pump_quic(client);
@@ -1446,11 +1300,7 @@ impl Harness {
     }
 
     /// Reads the replies of `streams` together, so the bytes of one stream that arrive while another is read stay.
-    fn read_tcp_replies(
-        &mut self,
-        client: &mut TcpClient,
-        streams: &[u32],
-    ) -> HashMap<u32, Vec<u8>> {
+    fn read_tcp_replies(&mut self, client: &mut TcpClient, streams: &[u32]) -> HashMap<u32, Vec<u8>> {
         let mut replies: HashMap<u32, Vec<u8>> = HashMap::new();
         let mut finished = 0;
         while finished < streams.len() {
@@ -1489,8 +1339,7 @@ impl Harness {
             .link
             .write_tls(&mut client.scratch, &mut client.to_server)
             .unwrap();
-        self.core
-            .handle_tcp_bytes(client.id, &client.to_server, self.now);
+        self.core.handle_tcp_bytes(client.id, &client.to_server, self.now);
         let ran_jobs = self.drain_jobs();
         !client.to_server.is_empty() || ran_jobs
     }
@@ -1500,16 +1349,9 @@ impl Harness {
         loop {
             let has_sent = self.push_tcp(client);
             let mut to_client = Vec::new();
-            let state = self
-                .core
-                .poll_tcp_bytes(client.id, &mut to_client, self.now);
+            let state = self.core.poll_tcp_bytes(client.id, &mut to_client, self.now);
             let ran_jobs = self.drain_jobs();
-            if !to_client.is_empty()
-                && client
-                    .link
-                    .feed_tls(&to_client, self.now, &mut events)
-                    .is_err()
-            {
+            if !to_client.is_empty() && client.link.feed_tls(&to_client, self.now, &mut events).is_err() {
                 client.is_closed = true;
             }
             if state == TcpState::Closed {
@@ -1532,10 +1374,7 @@ impl Drop for Harness {
         self.core.jobs.upstreams.conns.clear();
         self.hold_jobs = false;
         self.drain_jobs();
-        assert_eq!(
-            self.configs.shared.collect_counters(),
-            CounterSnapshot::default()
-        );
+        assert_eq!(self.configs.shared.collect_counters(), CounterSnapshot::default());
     }
 }
 
@@ -1564,9 +1403,7 @@ impl QuicClient {
     fn read(&mut self, stream: StreamId) -> Reply {
         while let Some(event) = self.connection.poll() {
             if let Event::ConnectionLost { reason } = event {
-                if let ConnectionError::ApplicationClosed(ApplicationClose { error_code, .. }) =
-                    reason
-                {
+                if let ConnectionError::ApplicationClosed(ApplicationClose { error_code, .. }) = reason {
                     assert_eq!(error_code, VarInt::from_u32(ERR_PROTOCOL));
                 }
                 return Reply::Closed;
@@ -1704,11 +1541,7 @@ fn build_gateway_error(code: u32) -> Vec<u8> {
 }
 
 fn build_upload(op: u8, path: &[u8], body: &[u8]) -> Vec<u8> {
-    [
-        build_request(op, b"", path, b"", body.len() as u32),
-        body.to_vec(),
-    ]
-    .concat()
+    [build_request(op, b"", path, b"", body.len() as u32), body.to_vec()].concat()
 }
 
 fn build_reply(outcome: u8, content_type: u16, code: u32, body: &[u8]) -> Vec<u8> {
@@ -1726,9 +1559,7 @@ fn build_reply(outcome: u8, content_type: u16, code: u32, body: &[u8]) -> Vec<u8
 fn holds_parked_ask<K>(exchanges: &ExchangeMap<K>, gate: Gate) -> bool {
     exchanges.values().any(|exchange| {
         !matches!(exchange.body_flow, BodyFlow::Upstream(_))
-            && exchange
-                .find_ask_test()
-                .is_some_and(|test| test.gate() == gate)
+            && exchange.find_ask_test().is_some_and(|test| test.gate() == gate)
     })
 }
 
@@ -1755,25 +1586,13 @@ fn register_polls(shared: &SharedLimits, count: usize) -> Vec<Poll> {
 
 /// Parks an ask of `worker` at the address `key` in the line of the server, as an arrival that the server refused
 /// does, and returns its ticket.
-fn park_in_server_line(
-    shared: &Arc<SharedLimits>,
-    worker: usize,
-    key: IpKey,
-    test: AskTest,
-) -> LineTicket {
+fn park_in_server_line(shared: &Arc<SharedLimits>, worker: usize, key: IpKey, test: AskTest) -> LineTicket {
     let gate = test.gate();
     let target = ExchangeTarget::Tcp {
         id: TcpId(worker),
         stream_id: 0,
     };
-    let seq = shared.enter_line(
-        key,
-        Ask {
-            worker,
-            target,
-            test,
-        },
-    );
+    let seq = shared.enter_line(key, Ask { worker, target, test });
     shared.create_ticket(
         worker,
         AskId { gate, key, seq },

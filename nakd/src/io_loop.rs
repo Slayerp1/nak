@@ -21,14 +21,14 @@ use mio::{Events, Interest, Poll, Registry, Token};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use nak_transport::{
-    Clock, SystemClock, UDP_RECV_BUFFER_SIZE, UdpPort, UdpRecvOutcome, event_runs_read,
-    event_runs_write, rearm_writable,
+    Clock, SystemClock, UDP_RECV_BUFFER_SIZE, UdpPort, UdpRecvOutcome, event_runs_read, event_runs_write,
+    rearm_writable,
 };
 
 use crate::catalog::Catalog;
 use crate::core::{
-    Completion, CompletionReceiver, CompletionSender, Job, ServerConfigs, ServerCore, TcpId,
-    TcpState, UpstreamId, UpstreamReady, UpstreamState,
+    Completion, CompletionReceiver, CompletionSender, Job, ServerConfigs, ServerCore, TcpId, TcpState, UpstreamId,
+    UpstreamReady, UpstreamState,
 };
 use crate::limits::SharedLimits;
 use crate::os::{raise_open_file_limit, set_allocator_thresholds};
@@ -99,11 +99,7 @@ impl Server {
         site.upstreams.check_mounts(&router)?;
         set_allocator_thresholds();
         let parallelism = thread::available_parallelism().map_or(1, NonZeroUsize::get);
-        let worker_count = if cfg!(target_os = "linux") {
-            parallelism
-        } else {
-            1
-        };
+        let worker_count = if cfg!(target_os = "linux") { parallelism } else { 1 };
         let sizing = ServerSizing::calculate(
             &site.limits,
             site.binds.len(),
@@ -117,8 +113,8 @@ impl Server {
             install_panic_hook();
         }
         let configs = ServerConfigs::build(site, &sizing, Arc::new(SystemClock), Arc::new(router))?;
-        let (worker_sockets, port) = bind_worker_sockets(&site.binds, site.port, sizing.io_workers)
-            .map_err(|error| match error.kind() {
+        let (worker_sockets, port) =
+            bind_worker_sockets(&site.binds, site.port, sizing.io_workers).map_err(|error| match error.kind() {
                 ErrorKind::AddrInUse => format!(
                     "port {} is already in use (choose another port with --port <N>): {error}",
                     site.port
@@ -132,8 +128,7 @@ impl Server {
         let mut loops = Vec::with_capacity(worker_sockets.len());
         for (index, sockets) in worker_sockets.into_iter().enumerate() {
             let poll = Poll::new().map_err(|error| error.to_string())?;
-            let waker =
-                Arc::new(Waker::new(poll.registry(), WAKER).map_err(|error| error.to_string())?);
+            let waker = Arc::new(Waker::new(poll.registry(), WAKER).map_err(|error| error.to_string())?);
             let io_loop = IoLoop::new(
                 poll,
                 waker.clone(),
@@ -330,20 +325,14 @@ impl<J> WorkerPool<J> {
             if let Some(last) = guard.last_submit {
                 guard.submit_gap = calculate_average(guard.submit_gap, now - last);
                 state.is_dense.store(
-                    state.can_spin
-                        && state.is_quick.load(Ordering::Relaxed)
-                        && guard.submit_gap <= DENSE_SUBMIT_GAP,
+                    state.can_spin && state.is_quick.load(Ordering::Relaxed) && guard.submit_gap <= DENSE_SUBMIT_GAP,
                     Ordering::Relaxed,
                 );
             }
             guard.last_submit = Some(now);
             guard.jobs.push_back(job);
             state.queued.fetch_add(1, Ordering::SeqCst);
-            wakes_parked_worker(
-                guard.parked,
-                guard.jobs.len(),
-                state.has_spinner.load(Ordering::SeqCst),
-            )
+            wakes_parked_worker(guard.parked, guard.jobs.len(), state.has_spinner.load(Ordering::SeqCst))
         };
         if wakes {
             state.wake.notify_one();
@@ -536,12 +525,7 @@ impl Write for UpstreamSocket {
 }
 
 impl Source for UpstreamSocket {
-    fn register(
-        &mut self,
-        registry: &Registry,
-        token: Token,
-        interests: Interest,
-    ) -> io::Result<()> {
+    fn register(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
         match self {
             Self::Tcp(socket) => socket.register(registry, token, interests),
             #[cfg(unix)]
@@ -549,12 +533,7 @@ impl Source for UpstreamSocket {
         }
     }
 
-    fn reregister(
-        &mut self,
-        registry: &Registry,
-        token: Token,
-        interests: Interest,
-    ) -> io::Result<()> {
+    fn reregister(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
         match self {
             Self::Tcp(socket) => socket.reregister(registry, token, interests),
             #[cfg(unix)]
@@ -615,10 +594,7 @@ impl IdlePool {
         mut socket: UpstreamSocket,
         now: Instant,
     ) {
-        if registry
-            .reregister(&mut socket, token, Interest::READABLE)
-            .is_err()
-        {
+        if registry.reregister(&mut socket, token, Interest::READABLE).is_err() {
             close_socket(registry, socket, CloseKind::Reset);
             return;
         }
@@ -652,13 +628,7 @@ impl IdlePool {
         None
     }
 
-    fn handle_event(
-        &mut self,
-        registry: &Registry,
-        token: Token,
-        shared: &SharedLimits,
-        now: Instant,
-    ) {
+    fn handle_event(&mut self, registry: &Registry, token: Token, shared: &SharedLimits, now: Instant) {
         for (address, sockets) in &mut self.sockets {
             let Some(index) = sockets.iter().position(|idle| idle.token == token) else {
                 continue;
@@ -750,22 +720,15 @@ impl IoLoop {
         let is_waiting = Arc::new(AtomicBool::new(false));
         let mut udp = Vec::new();
         for (index, socket) in sockets.udp.into_iter().enumerate() {
-            udp.push(UdpPort::new(
-                socket,
-                poll.registry(),
-                Token(FIRST_UDP + index),
-            )?);
+            udp.push(UdpPort::new(socket, poll.registry(), Token(FIRST_UDP + index))?);
         }
         let udp_count = udp.len();
         let allow_mtud = udp.iter().all(|port| !port.may_fragment());
         let core = ServerCore::new(catalog, configs, worker, allow_mtud);
         let mut listeners = Vec::new();
         for (index, mut listener) in sockets.tcp.into_iter().enumerate() {
-            poll.registry().register(
-                &mut listener,
-                Token(FIRST_LISTENER + index),
-                Interest::READABLE,
-            )?;
+            poll.registry()
+                .register(&mut listener, Token(FIRST_LISTENER + index), Interest::READABLE)?;
             listeners.push(listener);
         }
         let listener_count = listeners.len();
@@ -804,8 +767,7 @@ impl IoLoop {
             let timeout = if self.take_completions_before_wait(now) {
                 Some(Duration::ZERO)
             } else {
-                self.find_next_deadline(now)
-                    .map(|at| at.saturating_duration_since(now))
+                self.find_next_deadline(now).map(|at| at.saturating_duration_since(now))
             };
             let polled = self.poll.poll(&mut events, timeout);
             self.completion_rx.end_wait();
@@ -844,8 +806,7 @@ impl IoLoop {
                     } else {
                         let registry = self.poll.registry();
                         let shared = self.core.shared();
-                        self.idle_upstreams
-                            .handle_event(registry, token, shared, now);
+                        self.idle_upstreams.handle_event(registry, token, shared, now);
                     }
                 }
                 token => self.queue_link(token, runs_read, runs_write),
@@ -928,8 +889,7 @@ impl IoLoop {
     }
 
     fn find_next_deadline(&self, now: Instant) -> Option<Instant> {
-        let has_ready_listeners =
-            !self.ready_listeners.is_empty() && self.accept_paused_until.is_none();
+        let has_ready_listeners = !self.ready_listeners.is_empty() && self.accept_paused_until.is_none();
         let has_ready_udp = !self.ready_udp.is_empty() && self.udp_paused_until.is_none();
         if !self.ready_reads.is_empty()
             || has_ready_listeners
@@ -1011,34 +971,19 @@ impl IoLoop {
 
     fn receive(&mut self, port: usize, now: Instant) -> UdpRecvOutcome {
         let Self {
-            udp,
-            core,
-            recv_buffer,
-            ..
+            udp, core, recv_buffer, ..
         } = self;
-        let outcome = udp[port].receive_bounded(
-            recv_buffer,
-            UDP_RECV_BATCH_BUDGET,
-            |addr, dst_ip, ecn, datagram| {
-                core.receive_datagram(now, addr, dst_ip, ecn, datagram);
-            },
-        );
+        let outcome = udp[port].receive_bounded(recv_buffer, UDP_RECV_BATCH_BUDGET, |addr, dst_ip, ecn, datagram| {
+            core.receive_datagram(now, addr, dst_ip, ecn, datagram);
+        });
         core.drive_received(now);
         outcome
     }
 
     fn flush_udp(&mut self, now: Instant) {
         while !self.udp.iter().any(UdpPort::has_blocked) {
-            let max_datagrams = self
-                .udp
-                .iter()
-                .map(UdpPort::max_datagrams)
-                .min()
-                .unwrap_or(1);
-            let Some(transmit) = self
-                .core
-                .poll_transmit(now, max_datagrams, &mut self.send_buffer)
-            else {
+            let max_datagrams = self.udp.iter().map(UdpPort::max_datagrams).min().unwrap_or(1);
+            let Some(transmit) = self.core.poll_transmit(now, max_datagrams, &mut self.send_buffer) else {
                 break;
             };
             let port = pick_port(&self.udp, &transmit);
@@ -1103,11 +1048,9 @@ impl IoLoop {
                 continue;
             };
             let token = link_token(id);
-            let registered = socket.set_nodelay(true).and_then(|()| {
-                self.poll
-                    .registry()
-                    .register(&mut socket, token, Interest::READABLE)
-            });
+            let registered = socket
+                .set_nodelay(true)
+                .and_then(|()| self.poll.registry().register(&mut socket, token, Interest::READABLE));
             if registered.is_err() {
                 self.core.handle_tcp_eof(id, now);
                 continue;
@@ -1170,10 +1113,7 @@ impl IoLoop {
                 Ok(0) => break,
                 Ok(len) => {
                     total_read += len;
-                    if !self
-                        .core
-                        .handle_tcp_bytes(link.id, &self.tcp_buffer[..len], now)
-                    {
+                    if !self.core.handle_tcp_bytes(link.id, &self.tcp_buffer[..len], now) {
                         return false;
                     }
                 }
@@ -1255,11 +1195,7 @@ impl IoLoop {
     fn serve_ready_upstreams(&mut self, now: Instant, budget: usize) {
         while let Some(ready) = self.core.poll_ready_upstream(now) {
             match ready {
-                UpstreamReady::Open {
-                    id,
-                    address,
-                    may_reuse,
-                } => {
+                UpstreamReady::Open { id, address, may_reuse } => {
                     let token = upstream_token(id);
                     if self.upstream_links.contains_key(&token) {
                         self.read_upstream(token, now, budget, false);
@@ -1271,8 +1207,7 @@ impl IoLoop {
                     let token = upstream_token(id);
                     if let Some(link) = self.upstream_links.remove(&token) {
                         let registry = self.poll.registry();
-                        self.idle_upstreams
-                            .park(registry, address, token, link.socket, now);
+                        self.idle_upstreams.park(registry, address, token, link.socket, now);
                     }
                 }
                 UpstreamReady::Close(id) => {
@@ -1282,23 +1217,14 @@ impl IoLoop {
         }
     }
 
-    fn reuse_upstream(
-        &mut self,
-        id: UpstreamId,
-        address: &UpstreamAddress,
-        now: Instant,
-        budget: usize,
-    ) -> bool {
+    fn reuse_upstream(&mut self, id: UpstreamId, address: &UpstreamAddress, now: Instant, budget: usize) -> bool {
         let token = upstream_token(id);
         let registry = self.poll.registry();
         let shared = self.core.shared();
         let Some(mut socket) = self.idle_upstreams.take(registry, address, shared, now) else {
             return false;
         };
-        if registry
-            .reregister(&mut socket, token, Interest::READABLE)
-            .is_err()
-        {
+        if registry.reregister(&mut socket, token, Interest::READABLE).is_err() {
             close_socket(registry, socket, CloseKind::Reset);
             return false;
         }
@@ -1323,11 +1249,9 @@ impl IoLoop {
     fn dial_upstream(&mut self, id: UpstreamId, address: &UpstreamAddress, now: Instant) {
         let token = upstream_token(id);
         let dialed = UpstreamSocket::dial(address).and_then(|mut socket| {
-            self.poll.registry().register(
-                &mut socket,
-                token,
-                Interest::READABLE | Interest::WRITABLE,
-            )?;
+            self.poll
+                .registry()
+                .register(&mut socket, token, Interest::READABLE | Interest::WRITABLE)?;
             Ok(socket)
         });
         match dialed {
@@ -1353,10 +1277,7 @@ impl IoLoop {
         let Some(link) = self.upstream_links.get_mut(&token) else {
             return;
         };
-        match self
-            .core
-            .poll_upstream_bytes(link.id, &mut link.socket, now)
-        {
+        match self.core.poll_upstream_bytes(link.id, &mut link.socket, now) {
             UpstreamState::Closed => self.close_upstream(token, CloseKind::Reset),
             UpstreamState::ReadOnce => {
                 rearm_writable(
@@ -1379,13 +1300,7 @@ impl IoLoop {
     }
 
     /// A `WouldBlock` after a failed write tells the core that the socket held zero bytes more.
-    fn read_upstream(
-        &mut self,
-        token: Token,
-        now: Instant,
-        budget: usize,
-        is_after_write_error: bool,
-    ) {
+    fn read_upstream(&mut self, token: Token, now: Instant, budget: usize, is_after_write_error: bool) {
         let Some(link) = self.upstream_links.get_mut(&token) else {
             return;
         };
@@ -1408,8 +1323,7 @@ impl IoLoop {
                 }
                 Ok(len) => {
                     total_read += len;
-                    self.core
-                        .handle_upstream_bytes(id, &self.tcp_buffer[..len], now);
+                    self.core.handle_upstream_bytes(id, &self.tcp_buffer[..len], now);
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     if is_after_write_error {
@@ -1452,10 +1366,7 @@ impl IoLoop {
     }
 }
 
-fn start_disk_pool(
-    static_dir: Arc<StaticDir>,
-    count: usize,
-) -> Result<Arc<WorkerPool<DiskRequest>>, String> {
+fn start_disk_pool(static_dir: Arc<StaticDir>, count: usize) -> Result<Arc<WorkerPool<DiskRequest>>, String> {
     WorkerPool::start("disk", count, move |request: DiskRequest, _| {
         Some(request.execute(&static_dir))
     })
@@ -1467,10 +1378,7 @@ fn start_router_pool(count: usize) -> Result<Arc<WorkerPool<RouterJob>>, String>
     })
 }
 
-fn run_pool_worker<J>(
-    state: &PoolState<J>,
-    run_job: &impl Fn(J, &CompletionSender) -> Option<Completion>,
-) {
+fn run_pool_worker<J>(state: &PoolState<J>, run_job: &impl Fn(J, &CompletionSender) -> Option<Completion>) {
     let mut job_time = Duration::ZERO;
     while let Some(job) = state.spin_for_job().or_else(|| state.wait_for_job()) {
         let started = PoolInstant::now();
@@ -1558,13 +1466,7 @@ fn link_token(id: TcpId) -> Token {
     )
 }
 
-fn flush_link(
-    core: &mut ServerCore,
-    registry: &Registry,
-    token: Token,
-    link: &mut TcpLink,
-    now: Instant,
-) -> bool {
+fn flush_link(core: &mut ServerCore, registry: &Registry, token: Token, link: &mut TcpLink, now: Instant) -> bool {
     let state = core.poll_tcp_bytes(link.id, &mut link.socket, now);
     if state == TcpState::Closed {
         let _ = registry.deregister(&mut link.socket);
@@ -1591,10 +1493,7 @@ fn read_join(joined: thread::Result<io::Result<()>>) -> Result<(), String> {
     match joined {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(format!("I/O loop failed: {error}")),
-        Err(payload) => Err(format!(
-            "I/O thread panicked: {}",
-            read_panic_message(&*payload)
-        )),
+        Err(payload) => Err(format!("I/O thread panicked: {}", read_panic_message(&*payload))),
     }
 }
 
@@ -1613,20 +1512,12 @@ fn pick_port(ports: &[UdpPort], transmit: &quinn_proto::Transmit) -> usize {
     let is_v6 = transmit.destination.is_ipv6();
     let find = |is_match: &dyn Fn(&UdpPort) -> bool| ports.iter().position(is_match);
     find(&|port| Some(port.local_addr().ip()) == transmit.src_ip)
-        .or_else(|| {
-            find(&|port| {
-                port.local_addr().is_ipv6() == is_v6 && port.local_addr().ip().is_unspecified()
-            })
-        })
+        .or_else(|| find(&|port| port.local_addr().is_ipv6() == is_v6 && port.local_addr().ip().is_unspecified()))
         .or_else(|| find(&|port| port.local_addr().is_ipv6() == is_v6))
         .unwrap_or(0)
 }
 
-fn bind_worker_sockets(
-    binds: &[IpAddr],
-    port: u16,
-    worker_count: usize,
-) -> io::Result<(Vec<Sockets>, u16)> {
+fn bind_worker_sockets(binds: &[IpAddr], port: u16, worker_count: usize) -> io::Result<(Vec<Sockets>, u16)> {
     let reuse_port = worker_count > 1;
     let attempts = if port == 0 { BIND_ATTEMPTS } else { 1 };
     let mut last_error = None;
@@ -1639,12 +1530,7 @@ fn bind_worker_sockets(
         match bind_all_workers(binds, port, worker_count, reuse_port, order) {
             Ok(bound) => return Ok(bound),
             // Windows rejects binds in excluded port ranges with `PermissionDenied`, so ephemeral port 0 retries on both errors
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::AddrInUse | ErrorKind::PermissionDenied
-                ) =>
-            {
+            Err(error) if matches!(error.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => {
                 last_error = Some(error)
             }
             Err(error) => return Err(error),
@@ -1685,11 +1571,7 @@ fn probe_port_available(address: SocketAddr) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn probe_tcp_available(address: SocketAddr) -> io::Result<()> {
-    let probe = Socket::new(
-        Domain::for_address(address),
-        Type::STREAM,
-        Some(Protocol::TCP),
-    )?;
+    let probe = Socket::new(Domain::for_address(address), Type::STREAM, Some(Protocol::TCP))?;
     if address.is_ipv6() {
         probe.set_only_v6(true)?;
     }
@@ -1699,11 +1581,7 @@ fn probe_tcp_available(address: SocketAddr) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn probe_udp_available(address: SocketAddr) -> io::Result<()> {
-    let probe = Socket::new(
-        Domain::for_address(address),
-        Type::DGRAM,
-        Some(Protocol::UDP),
-    )?;
+    let probe = Socket::new(Domain::for_address(address), Type::DGRAM, Some(Protocol::UDP))?;
     if address.is_ipv6() {
         probe.set_only_v6(true)?;
     }
@@ -1712,12 +1590,7 @@ fn probe_udp_available(address: SocketAddr) -> io::Result<()> {
 
 // TCP first on port 0 lets Windows skip its excluded TCP ranges without probing blocked UDP ports, and Linux keeps that
 // order with its probes. Windows retries UDP first, since its TCP ports in a row can sit inside one excluded UDP range
-fn bind_all(
-    binds: &[IpAddr],
-    initial_port: u16,
-    reuse_port: bool,
-    order: BindOrder,
-) -> io::Result<Sockets> {
+fn bind_all(binds: &[IpAddr], initial_port: u16, reuse_port: bool, order: BindOrder) -> io::Result<Sockets> {
     match order {
         BindOrder::TcpFirst => bind_tcp_first(binds, initial_port, reuse_port),
         BindOrder::UdpFirst => bind_udp_first(binds, initial_port, reuse_port),
@@ -1770,11 +1643,7 @@ fn bind_udp_first(binds: &[IpAddr], initial_port: u16, reuse_port: bool) -> io::
 fn bind_udp(address: SocketAddr, reuse_port: bool) -> io::Result<UdpSocket> {
     #[cfg(not(target_os = "linux"))]
     let _ = reuse_port;
-    let socket = Socket::new(
-        Domain::for_address(address),
-        Type::DGRAM,
-        Some(Protocol::UDP),
-    )?;
+    let socket = Socket::new(Domain::for_address(address), Type::DGRAM, Some(Protocol::UDP))?;
     // Linux defaults IPv6 sockets to dual-stack, which causes `AddrInUse` when binding both wildcard IPv4 and IPv6
     if address.is_ipv6() {
         socket.set_only_v6(true)?;
@@ -1791,11 +1660,7 @@ fn bind_udp(address: SocketAddr, reuse_port: bool) -> io::Result<UdpSocket> {
 fn bind_tcp(address: SocketAddr, reuse_port: bool) -> io::Result<TcpListener> {
     #[cfg(not(target_os = "linux"))]
     let _ = reuse_port;
-    let socket = Socket::new(
-        Domain::for_address(address),
-        Type::STREAM,
-        Some(Protocol::TCP),
-    )?;
+    let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(Protocol::TCP))?;
     if address.is_ipv6() {
         socket.set_only_v6(true)?;
     }

@@ -29,8 +29,8 @@ use nak_abi::element::{
     MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, TEXT_INPUT_HEADER_SIZE, UiElement, count_ext_record_words,
 };
 use nak_abi::frame::{
-    FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_HOVER_WAKE,
-    FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE,
+    FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
+    FRAME_OUTPUT_WANTS_CAPTURE,
 };
 use nak_abi::queue::Sqe;
 use nak_abi::route::{split_query_params, split_route};
@@ -38,34 +38,30 @@ use nak_ui::{ElementSink, ExtIndex, TextPart, TextSpliceInput, U32_DIGITS};
 
 pub use nak_abi::element::DISABLED_ID;
 pub use nak_abi::event::{
-    DismissedEvent, ENV_DARK, ENV_HIGH_CONTRAST, ENV_REDUCED_MOTION, EVENT_DISMISSED,
-    EVENT_ENVIRONMENT, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_POINTER, EVENT_TEXT_COMMITTED,
-    EVENT_WHEEL, EnvironmentEvent, InputEvent, KeyEvent, POINTER_ACTION_CANCEL,
-    POINTER_ACTION_DOWN, POINTER_ACTION_ENTER, POINTER_ACTION_LEAVE, POINTER_ACTION_MOVE,
-    POINTER_ACTION_UP, POINTER_BUTTON_BACK, POINTER_BUTTON_FORWARD, POINTER_BUTTON_MIDDLE,
-    POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, POINTER_KIND_MOUSE, POINTER_KIND_PEN,
-    POINTER_KIND_TOUCH, PointerEvent, SUBPX_PER_UNIT, TextCommittedEvent, WHEEL_UNIT_LINE,
-    WHEEL_UNIT_PAGE, WHEEL_UNIT_PIXEL, WheelEvent,
+    DismissedEvent, ENV_DARK, ENV_HIGH_CONTRAST, ENV_REDUCED_MOTION, EVENT_DISMISSED, EVENT_ENVIRONMENT,
+    EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_POINTER, EVENT_TEXT_COMMITTED, EVENT_WHEEL, EnvironmentEvent, InputEvent,
+    KeyEvent, POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_ENTER, POINTER_ACTION_LEAVE,
+    POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_BUTTON_BACK, POINTER_BUTTON_FORWARD, POINTER_BUTTON_MIDDLE,
+    POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, POINTER_KIND_MOUSE, POINTER_KIND_PEN, POINTER_KIND_TOUCH,
+    PointerEvent, SUBPX_PER_UNIT, TextCommittedEvent, WHEEL_UNIT_LINE, WHEEL_UNIT_PAGE, WHEEL_UNIT_PIXEL, WheelEvent,
 };
 pub use nak_abi::frame::{
-    FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_HIDDEN, FRAME_INPUT_ROUTE_CHANGED,
-    FRAME_INPUT_SHOWN, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext,
-    TextSplice, WATCH_FLAG_VISIBLE, WatchEntry,
+    FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_HIDDEN, FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_SHOWN,
+    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, TextSplice, WATCH_FLAG_VISIBLE, WatchEntry,
 };
 pub use nak_abi::nak_file::{
-    DEFAULT_FRAME_ARENA_SIZE, DEFAULT_HEAP_SIZE, DEFAULT_STACK_SIZE, MAX_FRAME_ARENA_SIZE,
-    MAX_HEAP_SIZE, MAX_STACK_SIZE,
+    DEFAULT_FRAME_ARENA_SIZE, DEFAULT_HEAP_SIZE, DEFAULT_STACK_SIZE, MAX_FRAME_ARENA_SIZE, MAX_HEAP_SIZE,
+    MAX_STACK_SIZE,
 };
 pub use nak_abi::route::decode_percent;
 pub use nak_abi::{icon, key};
 pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE,
-    CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint,
-    SLIDER_HEIGHT, SLIDER_THUMB_SIZE, ScrollAlign, SliderSteps, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH,
-    TextInputBuffer, TextSource, Theme, Tone, Variant, VirtualList, VirtualRows, blend_opaque,
-    child_id, hex, icon_text, id, item_id, item_index, oklch, oklcha, option_id, premultiply, rgb,
-    rgba, select_list_id, slider_permille_from_key, slider_permille_from_pointer,
-    slider_step_from_key, slider_step_from_pointer, to_pixel, with_alpha,
+    CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint, SLIDER_HEIGHT,
+    SLIDER_THUMB_SIZE, ScrollAlign, SliderSteps, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInputBuffer, TextSource,
+    Theme, Tone, Variant, VirtualList, VirtualRows, blend_opaque, child_id, hex, icon_text, id, item_id, item_index,
+    oklch, oklcha, option_id, premultiply, rgb, rgba, select_list_id, slider_permille_from_key,
+    slider_permille_from_pointer, slider_step_from_key, slider_step_from_pointer, to_pixel, with_alpha,
 };
 pub use net::{navigate, replace_route};
 
@@ -148,9 +144,8 @@ impl ElementSink for ArenaSink {
         let tail_style = u32::from(element.corner_radius)
             | u32::from(element.border_width) << 16
             | u32::from(element.shadow_blur) << 24;
-        let tail_a11y = u32::from(element.role)
-            | u32::from(element.dir_and_level) << 8
-            | u32::from(element.a11y_flags) << 16;
+        let tail_a11y =
+            u32::from(element.role) | u32::from(element.dir_and_level) << 8 | u32::from(element.a11y_flags) << 16;
         // @SAFETY low plus 64 is at most high inside the committed Frame Arena, and low stays
         // 8-byte aligned from frame_arena_offset plus FRAME_ELEMENTS_OFFSET
         // @PERF Packed 32-bit tail writes let LLVM emit word stores with no byte-store tail
@@ -364,9 +359,7 @@ impl ArenaSink {
         // @SAFETY ext_start is 4-byte aligned inside the committed Frame Arena and grow_ext_table
         // guarantees ext_capacity >= len (record.len() <= MAX_EXT_RECORD_WORDS <= FIRST_EXT_WORDS)
         unsafe {
-            let end = locate(self.ext_start)
-                .cast::<u32>()
-                .add(self.ext_len as usize);
+            let end = locate(self.ext_start).cast::<u32>().add(self.ext_len as usize);
             ptr::copy_nonoverlapping(record.as_ptr(), end, record.len());
         }
         let ext_idx = self.ext_len + 1;
@@ -521,10 +514,7 @@ impl<const N: usize> TextBuffer<N> {
     /// Creates an `N`-byte buffer holding `text` (`text.len() > N` fails to compile), which puts the `App` into `.data`.
     pub const fn from_text(text: &str) -> Self {
         let source = text.as_bytes();
-        assert!(
-            source.len() <= N,
-            "the text of a TextBuffer is longer than N bytes"
-        );
+        assert!(source.len() <= N, "the text of a TextBuffer is longer than N bytes");
         let mut buffer = Self::new();
         let mut index = 0;
         while index < source.len() {
@@ -566,12 +556,7 @@ impl<const N: usize> TextBuffer<N> {
         self.wrote_gen = FRAME_GEN.load(Ordering::Relaxed);
     }
 
-    fn apply_splice_in_frame(
-        &mut self,
-        splice: &nak_abi::frame::TextSplice,
-        inserted: &str,
-        frame_gen: u32,
-    ) {
+    fn apply_splice_in_frame(&mut self, splice: &nak_abi::frame::TextSplice, inserted: &str, frame_gen: u32) {
         if self.wrote_gen == frame_gen || self.len != splice.base_len {
             return;
         }
@@ -883,8 +868,7 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&Frame, &mut
     let frame_gen = next_frame_gen(FRAME_GEN.load(Ordering::Relaxed));
     FRAME_GEN.store(frame_gen, Ordering::Relaxed);
     let usable_end = frame.0.calculate_input_base();
-    let has_splice = frame.0.input_flags & (FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED)
-        != 0
+    let has_splice = frame.0.input_flags & (FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED) != 0
         && frame.0.host_input_bytes as usize >= size_of::<nak_abi::frame::TextSplice>();
     TEXT_SPLICE_OFFSET.store(if has_splice { usable_end } else { 0 }, Ordering::Relaxed);
     let sink = ArenaSink {
@@ -1138,21 +1122,9 @@ struct SliderInput<'a> {
     pressed_id : u64,
 }
 
-fn move_permille(
-    input: &SliderInput<'_>,
-    id: u64,
-    permille: &mut u16,
-    dragged_id: &mut u64,
-) -> bool {
+fn move_permille(input: &SliderInput<'_>, id: u64, permille: &mut u16, dragged_id: &mut u64) -> bool {
     let read_pointer = slider_permille_from_pointer;
-    move_slider(
-        input,
-        id,
-        permille,
-        dragged_id,
-        read_pointer,
-        slider_permille_from_key,
-    )
+    move_slider(input, id, permille, dragged_id, read_pointer, slider_permille_from_key)
 }
 
 fn move_step<T: Copy + Into<i32>>(
@@ -1183,14 +1155,10 @@ fn move_slider<V: Copy + PartialEq>(
     // The frame of a release holds the last moves of the drag while `pressed_id` is already 0, so only another frame
     // ends a drag that the events of its slider no longer reach, such as a slider hidden during its drag
     if *dragged_id != 0 && input.pressed_id != *dragged_id {
-        let has_release = input
-            .events
-            .iter()
-            .filter_map(InputEvent::pointer)
-            .any(|pointer| {
-                pointer.action == POINTER_ACTION_CANCEL
-                    || (pointer.action == POINTER_ACTION_UP && pointer.button == PRIMARY_BUTTON)
-            });
+        let has_release = input.events.iter().filter_map(InputEvent::pointer).any(|pointer| {
+            pointer.action == POINTER_ACTION_CANCEL
+                || (pointer.action == POINTER_ACTION_UP && pointer.button == PRIMARY_BUTTON)
+        });
         if !has_release {
             *dragged_id = 0;
         }
@@ -1198,8 +1166,7 @@ fn move_slider<V: Copy + PartialEq>(
     for event in input.events {
         if let Some(pointer) = event.pointer() {
             let is_held = (pointer.buttons & POINTER_BUTTON_PRIMARY) != 0;
-            let is_primary_press =
-                pointer.action == POINTER_ACTION_DOWN && pointer.button == PRIMARY_BUTTON;
+            let is_primary_press = pointer.action == POINTER_ACTION_DOWN && pointer.button == PRIMARY_BUTTON;
             let ends = match pointer.action {
                 POINTER_ACTION_CANCEL => true,
                 POINTER_ACTION_MOVE => !is_held,
@@ -1309,12 +1276,7 @@ mod tests {
                 ui.viewport_w().below(900);
             });
         }
-        let ranges = [
-            ctx.valid_w_min,
-            ctx.valid_w_end,
-            ctx.valid_h_min,
-            ctx.valid_h_end,
-        ];
+        let ranges = [ctx.valid_w_min, ctx.valid_w_end, ctx.valid_h_min, ctx.valid_h_end];
         assert_eq!(ranges, [600, 900, 0, 0]);
     }
 
@@ -1492,14 +1454,7 @@ mod tests {
         for (evenly, step) in [(false, 2), (true, 1)] {
             let (mut index, mut dragged) = (0, 0);
             let pressed = input(&press_at_110, ZOOM, 0);
-            assert!(move_step(
-                &pressed,
-                ZOOM,
-                &mut index,
-                &VALUES,
-                evenly,
-                &mut dragged
-            ));
+            assert!(move_step(&pressed, ZOOM, &mut index, &VALUES, evenly, &mut dragged));
             assert_eq!((index, dragged), (step, ZOOM));
         }
 

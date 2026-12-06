@@ -1,6 +1,6 @@
 //! Host operating system boundary for the clipboard.
-//! Wraps the native clipboard on Windows and the X11 CLIPBOARD selection on Linux, which a separate thread serves to other programs.
-//! A test build keeps a written text in its thread and does not reach the clipboard of the system.
+//! Wraps the native clipboard on Windows and the X11 CLIPBOARD selection on Linux, which a separate thread serves to
+//! other programs. A test build keeps a written text in its thread and does not reach the clipboard of the system.
 
 pub use os::read_clipboard;
 #[cfg(test)]
@@ -24,15 +24,14 @@ mod os {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
     };
-    use windows_sys::Win32::System::Memory::{
-        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
-    };
+    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 
     const CF_UNICODETEXT: u32 = 13;
 
     pub fn write_clipboard(text: &str) {
         let utf16: Vec<u16> = text.encode_utf16().chain([0]).collect();
-        // @SAFETY GlobalLock returns a writable pointer to the utf16 length allocated by GlobalAlloc or null, and SetClipboardData owns the memory once it succeeds
+        // @SAFETY GlobalLock returns a writable pointer to the utf16 length allocated by GlobalAlloc or null, and
+        // SetClipboardData owns the memory once it succeeds
         unsafe {
             if OpenClipboard(ptr::null_mut()) == 0 {
                 return;
@@ -54,7 +53,8 @@ mod os {
     }
 
     pub fn read_clipboard() -> Option<String> {
-        // @SAFETY GetClipboardData returns memory that stays valid while the clipboard is open, and GlobalSize bounds the UTF 16 units GlobalLock points at
+        // @SAFETY GetClipboardData returns memory that stays valid while the clipboard is open, and GlobalSize bounds
+        // the UTF 16 units GlobalLock points at
         unsafe {
             if OpenClipboard(ptr::null_mut()) == 0 {
                 return None;
@@ -63,10 +63,7 @@ mod os {
             let source = GlobalLock(memory).cast::<u16>();
             let text = (!source.is_null()).then(|| {
                 let units = slice::from_raw_parts(source, GlobalSize(memory) / size_of::<u16>());
-                let len = units
-                    .iter()
-                    .position(|&unit| unit == 0)
-                    .unwrap_or(units.len());
+                let len = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
                 let text = String::from_utf16_lossy(&units[..len]);
                 GlobalUnlock(memory);
                 text
@@ -98,7 +95,8 @@ mod os {
     const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(1);
     const WHOLE_PROPERTY_UNITS: u32 = u32::MAX / 4;
 
-    // The clipboard is the X11 CLIPBOARD selection, and on Wayland, Xwayland and the compositor pass it to and from Wayland windows
+    // The clipboard is the X11 CLIPBOARD selection, and on Wayland, Xwayland and the compositor pass it
+    // to and from Wayland windows
     pub fn write_clipboard(text: &str) {
         if let Some(clipboard) = Clipboard::get() {
             clipboard.write(text);
@@ -162,23 +160,15 @@ mod os {
         }
 
         fn write(&self, text: &str) {
-            *self
-                .copied_text
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = text.to_owned();
-            let _ = self.connection.set_selection_owner(
-                self.window,
-                self.atoms.clipboard,
-                CURRENT_TIME,
-            );
+            *self.copied_text.lock().unwrap_or_else(PoisonError::into_inner) = text.to_owned();
+            let _ = self
+                .connection
+                .set_selection_owner(self.window, self.atoms.clipboard, CURRENT_TIME);
             let _ = self.connection.flush();
         }
 
         fn read(&self) -> Option<String> {
-            let fetched_texts = self
-                .fetched_texts
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let fetched_texts = self.fetched_texts.lock().unwrap_or_else(PoisonError::into_inner);
             while fetched_texts.try_recv().is_ok() {}
             self.connection
                 .convert_selection(
@@ -265,21 +255,13 @@ mod os {
             requestor,
             selection: request.selection,
             target: request.target,
-            property: if is_stored {
-                property
-            } else {
-                AtomEnum::NONE.into()
-            },
+            property: if is_stored { property } else { AtomEnum::NONE.into() },
         };
         let _ = connection.send_event(false, requestor, EventMask::NO_EVENT, notify);
         let _ = connection.flush();
     }
 
-    fn read_fetched_text(
-        connection: &RustConnection,
-        window: Window,
-        atoms: ClipboardAtoms,
-    ) -> Option<String> {
+    fn read_fetched_text(connection: &RustConnection, window: Window, atoms: ClipboardAtoms) -> Option<String> {
         let reply = connection
             .get_property(
                 true,

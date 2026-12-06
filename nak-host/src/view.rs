@@ -17,18 +17,14 @@ use crate::encoded_images::{
 };
 use crate::glyphs::{HostFonts, TextMetrics};
 use crate::gpu_primitive::GpuPrimitive;
-use crate::input_region::{
-    Completion, HostEnvironment, InputQueue, calculate_max_inserted, write_input_region,
-};
+use crate::input_region::{Completion, HostEnvironment, InputQueue, calculate_max_inserted, write_input_region};
 use crate::layout::{
-    CapturedFrame, CaretTarget, ClipRect, FocusedField, FontMetrics, HeaderOutput, LayoutError,
-    LayoutSolveResult, LayoutSolver, ScrollContainer, SqeList, TargetSolve, TextSelection,
-    TipTrigger, capture_header_output,
+    CapturedFrame, CaretTarget, ClipRect, FocusedField, FontMetrics, HeaderOutput, LayoutError, LayoutSolveResult,
+    LayoutSolver, ScrollContainer, SqeList, TargetSolve, TextSelection, TipTrigger, capture_header_output,
 };
 use crate::link::{escape_target, resolve_route};
 use crate::net::{
-    CallResult, Fetched, FetchedBody, FetchedCatalog, LoadError, LoadTimings, NetClient,
-    RemoteAddress, RemoteLoad,
+    CallResult, Fetched, FetchedBody, FetchedCatalog, LoadError, LoadTimings, NetClient, RemoteAddress, RemoteLoad,
 };
 use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{CatalogPage, HostPage, build_pin_failure_page, build_status_page};
@@ -37,8 +33,8 @@ use crate::renderer::{ImageKey, ImageSource, ImageTable};
 use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
 use crate::scale::resolve_scale_permille;
 use crate::scroll::{
-    HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, SavedScroll, ScrollStates, ScrollTarget,
-    ScrollThumb, Scrollbar, VERTICAL, calculate_glide_start,
+    HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, SavedScroll, ScrollStates, ScrollTarget, ScrollThumb, Scrollbar,
+    VERTICAL, calculate_glide_start,
 };
 use crate::settings::SettingsState;
 use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};
@@ -49,15 +45,12 @@ use guest_net::RequestError;
 use history::{History, HistoryEntry, HistoryWrite, ViewAddress};
 use image_decodes::{DecodeRequest, ImageDecodes};
 use nak_abi::frame::{
-    DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_HIDDEN, FRAME_INPUT_ROUTE_CHANGED,
-    FRAME_INPUT_SHOWN, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD,
-    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, FrameContext,
-    MAX_HOLD_US, TextSplice, WatchEntry,
+    DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_HIDDEN, FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_SHOWN,
+    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE,
+    FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, MAX_HOLD_US, TextSplice, WatchEntry,
 };
 use nak_abi::nak_file::{MAX_IMAGE_SIZE, NAK_FILE_SUFFIX, NakHeader};
-use nak_abi::queue::{
-    OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe,
-};
+use nak_abi::queue::{OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe};
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::route::split_route;
 use nak_abi::wire::MAX_ROUTE_LEN;
@@ -186,9 +179,7 @@ impl FieldEdit {
     /// Ends the wait for the next part of a long edit, and returns whether the guest buffer holds a text other than the part
     /// sent, which means the guest wrote it.
     fn take_guest_write(&mut self, text: &str) -> bool {
-        self.expected_text
-            .take()
-            .is_some_and(|expected| expected != text)
+        self.expected_text.take().is_some_and(|expected| expected != text)
     }
 
     // @INVARIANT A text the guest wrote into its buffer replaces the copy of a field with focus and drops a departed edit,
@@ -207,13 +198,8 @@ impl FieldEdit {
         }
         let keeps_text = is_departed || self.pending_flags & FRAME_INPUT_TEXT_EDITED != 0;
         let capacity = input.capacity as usize;
-        self.edit.sync(
-            text,
-            capacity,
-            input.is_multiline,
-            input.is_masked,
-            keeps_text,
-        );
+        self.edit
+            .sync(text, capacity, input.is_multiline, input.is_masked, keeps_text);
         true
     }
 }
@@ -347,22 +333,13 @@ impl View {
         Self::from_source(ViewSource::Page(page))
     }
 
-    pub fn open_address(
-        typed: &TypedAddress,
-        net: &NetClient,
-        pins: &mut PinStore,
-    ) -> Result<Self, String> {
+    pub fn open_address(typed: &TypedAddress, net: &NetClient, pins: &mut PinStore) -> Result<Self, String> {
         match &typed.address {
             ViewAddress::Page(page) => Ok(Self::from_page(*page)),
             ViewAddress::Guest(GuestAddress::File { path, route }) => Self::open_file(path, route),
             ViewAddress::Guest(GuestAddress::Remote(remote)) => {
                 let typed_host = typed.typed_host.clone();
-                Ok(Self::open_typed_remote(
-                    remote.clone(),
-                    typed_host,
-                    net,
-                    pins,
-                ))
+                Ok(Self::open_typed_remote(remote.clone(), typed_host, net, pins))
             }
         }
     }
@@ -393,28 +370,19 @@ impl View {
                 return Ok(Self::open_remote(catalog.remote.clone(), net, pins));
             }
             ViewSource::Address {
-                address,
-                typed_host,
-                ..
+                address, typed_host, ..
             } => (address, typed_host.clone()),
             ViewSource::Guest(Guest { address, .. }) => (address, None),
         };
         match address {
-            GuestAddress::Remote(remote) => Ok(Self::open_typed_remote(
-                remote.clone(),
-                typed_host,
-                net,
-                pins,
-            )),
+            GuestAddress::Remote(remote) => Ok(Self::open_typed_remote(remote.clone(), typed_host, net, pins)),
             GuestAddress::File { path, .. } => Self::open_file(path, ROOT_ROUTE),
         }
     }
 
     pub fn get_title(&self) -> Cow<'_, str> {
         match &self.source {
-            ViewSource::Guest(guest) if !guest.dynamic_title.is_empty() => {
-                Cow::Borrowed(&guest.dynamic_title)
-            }
+            ViewSource::Guest(guest) if !guest.dynamic_title.is_empty() => Cow::Borrowed(&guest.dynamic_title),
             ViewSource::Guest(Guest {
                 static_title: Some(title),
                 ..
@@ -493,8 +461,7 @@ impl View {
     // `wake_at_us` leaves the pacing of the frames and the count of slow jobs as they are, and a wake asked for at once runs
     // paced like a redraw
     pub fn is_animating(&self) -> bool {
-        self.requests_every_frame()
-            || (self.is_running() && (self.redraw_at_us != 0 || self.has_due_wake))
+        self.requests_every_frame() || (self.is_running() && (self.redraw_at_us != 0 || self.has_due_wake))
     }
 
     pub fn requests_every_frame(&self) -> bool {
@@ -566,15 +533,11 @@ impl View {
     // Queued completions wake at the next whole-second boundary even if `wake_at_us` is scheduled further in the future
     pub fn calculate_hidden_wake_us(&self) -> Option<u64> {
         let has_completions = self.has_unsent_completions();
-        let has_timer = self.can_render_hidden()
-            && self.guest_sees_hidden
-            && (self.wake_at_us != 0 || has_completions);
+        let has_timer = self.can_render_hidden() && self.guest_sees_hidden && (self.wake_at_us != 0 || has_completions);
         has_timer.then(|| {
             let wake_at_us = if has_completions { 0 } else { self.wake_at_us };
             let earliest_us = wake_at_us.max(self.last_hidden_run_us.saturating_add(1));
-            earliest_us
-                .div_ceil(US_PER_SECOND)
-                .saturating_mul(US_PER_SECOND)
+            earliest_us.div_ceil(US_PER_SECOND).saturating_mul(US_PER_SECOND)
         })
     }
 
@@ -619,17 +582,12 @@ impl View {
     pub fn find_search_offer(&self) -> Option<&str> {
         if let Some(banner) = &self.load_banner {
             let has_failed_lookup = matches!(banner.error, LoadError::Resolve(_));
-            return banner
-                .request
-                .typed_host
-                .as_deref()
-                .filter(|_| has_failed_lookup);
+            return banner.request.typed_host.as_deref().filter(|_| has_failed_lookup);
         }
         match (&self.source, &self.state) {
-            (
-                ViewSource::Address { typed_host, .. },
-                ViewState::Failed(ViewError::Load(LoadError::Resolve(_))),
-            ) => typed_host.as_deref(),
+            (ViewSource::Address { typed_host, .. }, ViewState::Failed(ViewError::Load(LoadError::Resolve(_)))) => {
+                typed_host.as_deref()
+            }
             _ => None,
         }
     }
@@ -650,11 +608,7 @@ impl View {
     /// The step from the entry on screen to the entry `delta` away from the target of a pending Back or Forward, or from
     /// the entry on screen without one, with that entry.
     pub fn find_step(&self, delta: isize) -> Option<(isize, &HistoryEntry)> {
-        let pending = match self
-            .pending_load
-            .as_ref()
-            .map(|pending| pending.request.write)
-        {
+        let pending = match self.pending_load.as_ref().map(|pending| pending.request.write) {
             Some(HistoryWrite::Step(pending)) => pending,
             _ => 0,
         };
@@ -704,8 +658,7 @@ impl View {
     /// The address and the slug that a relative link of the page and a link to another app of its server resolve against.
     /// Only a guest has them.
     pub fn find_link_base(&self) -> Option<(&GuestAddress, &str)> {
-        self.get_guest()
-            .map(|guest| (guest.address(), guest.slug()))
+        self.get_guest().map(|guest| (guest.address(), guest.slug()))
     }
 
     pub fn holds_host_page(&self) -> bool {
@@ -734,14 +687,10 @@ impl View {
             return false;
         };
         match (&entry.address, &entry.slug, guest.address()) {
-            (ViewAddress::Guest(GuestAddress::Remote(remote)), Some(slug), _) => {
-                self.runs_app(remote, slug)
+            (ViewAddress::Guest(GuestAddress::Remote(remote)), Some(slug), _) => self.runs_app(remote, slug),
+            (ViewAddress::Guest(GuestAddress::File { path, .. }), _, GuestAddress::File { path: running, .. }) => {
+                path == running
             }
-            (
-                ViewAddress::Guest(GuestAddress::File { path, .. }),
-                _,
-                GuestAddress::File { path: running, .. },
-            ) => path == running,
             _ => false,
         }
     }
@@ -766,19 +715,13 @@ impl View {
     }
 
     pub fn is_in_flight(&self) -> bool {
-        matches!(
-            self.get_instance_state(),
-            Some(InstanceState::InFlight { .. })
-        )
+        matches!(self.get_instance_state(), Some(InstanceState::InFlight { .. }))
     }
 
     pub fn is_opening(&self) -> bool {
         matches!(
             self.get_instance_state(),
-            Some(InstanceState::InFlight {
-                is_opening: true,
-                ..
-            })
+            Some(InstanceState::InFlight { is_opening: true, .. })
         )
     }
 
@@ -791,8 +734,7 @@ impl View {
     pub fn has_immediate_arrival(&self) -> bool {
         match self.get_instance_state() {
             Some(InstanceState::InFlight {
-                returned: Some(job),
-                ..
+                returned: Some(job), ..
             }) => job.is_immediate || self.has_immediate_input,
             _ => false,
         }
@@ -806,10 +748,7 @@ impl View {
     pub fn has_returned_job(&self) -> bool {
         matches!(
             self.get_instance_state(),
-            Some(InstanceState::InFlight {
-                returned: Some(_),
-                ..
-            })
+            Some(InstanceState::InFlight { returned: Some(_), .. })
         )
     }
 
@@ -928,12 +867,7 @@ impl View {
     /// over a text input already focused.
     pub fn show_keyboard_focus(&mut self, id: u64) {
         let link_focus = mem::take(&mut self.input.link_focus);
-        if self
-            .input
-            .field_edit
-            .as_ref()
-            .is_none_or(|field| field.id != id)
-        {
+        if self.input.field_edit.as_ref().is_none_or(|field| field.id != id) {
             self.input.keyboard_focus = id;
         }
         self.input.focus_ring_id = id;
@@ -952,17 +886,15 @@ impl View {
         self.input.keyboard_focus = id;
         self.input.focus_ring_id = 0;
         self.focus_ring_index = None;
-        let index = (id != 0)
-            .then(|| self.solver.find_focusable_index(id))
-            .flatten();
+        let index = (id != 0).then(|| self.solver.find_focusable_index(id)).flatten();
         self.keep_focus_anchor(index, link_focus);
     }
 
     /// Keeps the keyboard focus as the link Enter follows when the person moved it onto a link of the Host.
     pub fn mark_link_focus(&mut self) {
         let focus = self.input.keyboard_focus;
-        let is_host_link = (self.solver.find_focusable_index(focus))
-            .is_some_and(|index| self.solver.find_link(index).is_some());
+        let is_host_link =
+            (self.solver.find_focusable_index(focus)).is_some_and(|index| self.solver.find_link(index).is_some());
         if focus != 0 && is_host_link {
             self.input.link_focus = focus;
         }
@@ -975,8 +907,7 @@ impl View {
 
     pub fn has_unsent_completions(&self) -> bool {
         self.accepts_guest_input()
-            && (self.get_guest())
-                .is_some_and(|guest| guest.net.as_ref().is_some_and(GuestNet::has_completions))
+            && (self.get_guest()).is_some_and(|guest| guest.net.as_ref().is_some_and(GuestNet::has_completions))
     }
 
     pub fn has_unsent_watch(&self) -> bool {
@@ -1003,8 +934,7 @@ impl View {
     pub fn passes_wheel_to_guest(&self, mouse_x: i32, mouse_y: i32, axis: usize) -> bool {
         let has_field = self.find_wheel_field(mouse_x, mouse_y, axis).is_some();
         let ids = self.collect_pointer_scroll_ids(mouse_x, mouse_y);
-        let can_scroll =
-            (ids.into_iter()).any(|id| self.calculate_max_scroll(Scrollbar { id, axis }) > 0);
+        let can_scroll = (ids.into_iter()).any(|id| self.calculate_max_scroll(Scrollbar { id, axis }) > 0);
         self.accepts_guest_input() && !can_scroll && !has_field
     }
 
@@ -1036,9 +966,7 @@ impl View {
     /// around the element under it.
     pub fn is_wheel_target_at(&self, mouse_x: i32, mouse_y: i32, id: u64) -> bool {
         self.find_hot_text_area(mouse_x, mouse_y) == Some(id)
-            || self
-                .collect_pointer_scroll_ids(mouse_x, mouse_y)
-                .contains(&id)
+            || self.collect_pointer_scroll_ids(mouse_x, mouse_y).contains(&id)
     }
 
     /// Whether the wheel target `id`, the text area with focus or a scroll container of the last solve, scrolls on `axis`.
@@ -1048,9 +976,7 @@ impl View {
             return axis == VERTICAL;
         }
         let index = self.find_solved_scroll_index(id);
-        index.is_some_and(|index| {
-            (self.solver.elements()[index].layout_flags & SCROLL_AXIS_BITS[axis]) != 0
-        })
+        index.is_some_and(|index| (self.solver.elements()[index].layout_flags & SCROLL_AXIS_BITS[axis]) != 0)
     }
 
     /// How far the wheel target `bar`, the text area with focus or a scroll container, can still move on its axis from where
@@ -1087,10 +1013,7 @@ impl View {
         let root = self.solver.elements().first()?;
         let scrolls = (root.layout_flags & SCROLL_AXIS_BITS[axis]) != 0;
         let record = self.solver.find_root_scroll().filter(|_| scrolls);
-        record.map(|record| Scrollbar {
-            id: record.id,
-            axis,
-        })
+        record.map(|record| Scrollbar { id: record.id, axis })
     }
 
     /// The scrollbar whose band lies under the pointer in the last solve, as `LayoutSolver::find_scrollbar_at` finds it.
@@ -1154,14 +1077,13 @@ impl View {
         self.focus_ring_index = None;
         self.keep_focus_anchor(input.map(|input| input.index), link_focus);
         let old_field = mem::replace(&mut self.input.field_edit, new_field);
-        if let Some(field) =
-            old_field.filter(|field| field.pending_flags != 0 && field.id != id && is_running)
-        {
+        if let Some(field) = old_field.filter(|field| field.pending_flags != 0 && field.id != id && is_running) {
             self.input.departed_edits.push_back(field);
         }
     }
 
-    /// Puts the caret of the field with focus after its last character with nothing selected, so text typed after a `request_focus` of the guest goes to the end of the field.
+    /// Puts the caret of the field with focus after its last character with nothing selected, so text typed after a
+    /// `request_focus` of the guest goes to the end of the field.
     pub fn place_field_caret_at_end(&mut self) {
         if let Some(field) = self.input.field_edit.as_mut() {
             let end = field.edit.get_text().len();
@@ -1242,9 +1164,7 @@ impl View {
     pub fn has_field_scroll_room(&self, speed: f64) -> bool {
         let scroll = self.solver.get_field_scroll();
         let max_scroll = self.solver.get_field_max_scroll();
-        (0..2).any(|axis| {
-            (speed < 0.0 && scroll[axis] > 0) || (speed > 0.0 && scroll[axis] < max_scroll[axis])
-        })
+        (0..2).any(|axis| (speed < 0.0 && scroll[axis] > 0) || (speed > 0.0 && scroll[axis] < max_scroll[axis]))
     }
 
     pub fn calculate_field_overshoot(&self, mouse_x: i32, mouse_y: i32) -> i32 {
@@ -1277,9 +1197,9 @@ impl View {
         };
         let unit = pressed_unit.unwrap_or(field.edit.get_selection_unit());
         let picks_glyph_cell = unit != TextUnit::Char;
-        let byte =
-            self.solver
-                .hit_test_input_byte(field.id, mouse_x, mouse_y, picks_glyph_cell, metrics);
+        let byte = self
+            .solver
+            .hit_test_input_byte(field.id, mouse_x, mouse_y, picks_glyph_cell, metrics);
         if let Some(byte) = byte {
             field.edit.place_caret_by_unit(byte, pressed_unit);
             if is_past_edge {
@@ -1301,8 +1221,7 @@ impl View {
         let focused_id = self.focused_id();
         let untold_route_change = self.find_untold_route_change();
         let is_running = self.is_running();
-        let leaves_valid_range =
-            self.is_outside_valid_range(|| [context.viewport_w, context.viewport_h]);
+        let leaves_valid_range = self.is_outside_valid_range(|| [context.viewport_w, context.viewport_h]);
         let guest = match &mut self.source {
             ViewSource::Guest(guest) => guest,
             ViewSource::Page(_) | ViewSource::Catalog(_) => {
@@ -1366,10 +1285,7 @@ impl View {
         let arena_end = job.instance.calculate_arena_end();
         let max_inserted = calculate_max_inserted(budget, self.watches.len(), guest.route.len());
         let input = &mut self.input;
-        let sent_field = input
-            .departed_edits
-            .front_mut()
-            .or(input.field_edit.as_mut());
+        let sent_field = input.departed_edits.front_mut().or(input.field_edit.as_mut());
         // @INVARIANT TEXT_EDITED and TEXT_SUBMITTED go out only with a splice and never in the same frame, so an edit always
         // reaches the guest before its Enter
         let splice_input = sent_field.and_then(|field| {
@@ -1415,9 +1331,7 @@ impl View {
         // @INVARIANT A hold starts only on a frame with a click, a key, a pointer button or a route change of the Host, on
         // the frame after it and on the frame after a navigation of the guest. The events of the frame are known only once
         // the input region took them
-        if has_key_or_button
-            || job.context.clicked_id != 0
-            || job.context.input_flags & FRAME_INPUT_ROUTE_CHANGED != 0
+        if has_key_or_button || job.context.clicked_id != 0 || job.context.input_flags & FRAME_INPUT_ROUTE_CHANGED != 0
         {
             self.hold_trigger_frames = 2;
         }
@@ -1440,8 +1354,7 @@ impl View {
             && may_hold_now;
         self.sent_watches.clone_from(&self.watches);
         self.has_unsent_watch = false;
-        if (input.departed_edits.front())
-            .is_some_and(|field| field.expected_text.is_none() && field.pending_flags == 0)
+        if (input.departed_edits.front()).is_some_and(|field| field.expected_text.is_none() && field.pending_flags == 0)
         {
             input.departed_edits.pop_front();
         }
@@ -1452,11 +1365,7 @@ impl View {
     /// Hands out a frame of a hidden View with `FRAME_INPUT_HIDDEN`, which the Host reads with no Pass 0. The guest gets the
     /// size and the focus it last rendered with, no pointer, no hover and no edit of a field, and its queued events.
     // @INVARIANT A hidden frame carries no splice, so the edits of a field wait for a frame whose Pass 0 the field follows
-    pub fn dispatch_hidden_render(
-        &mut self,
-        timestamp_us: u64,
-        wall_clock_ms: u64,
-    ) -> Option<RenderJob> {
+    pub fn dispatch_hidden_render(&mut self, timestamp_us: u64, wall_clock_ms: u64) -> Option<RenderJob> {
         let is_running = self.is_running();
         let route_count = self.find_untold_route_change();
         let ViewSource::Guest(guest) = &mut self.source else {
@@ -1607,7 +1516,8 @@ impl View {
         timings.pass0_us = job.pass0_us;
         timings.guest_fuel = job.calculate_fuel();
         let is_route_stale = self.begin_adopted_job(&job);
-        // @INVARIANT A failed Pass 0 leaves an empty pane behind the banner and a guest fault keeps the last frame, the same on the main thread and on a worker
+        // @INVARIANT A failed Pass 0 leaves an empty pane behind the banner and a guest fault keeps the last frame,
+        // the same on the main thread and on a worker
         if is_held {
             self.keep_held_output(job.header, job.context.timestamp_us, is_route_stale);
         } else if job.result.is_ok() {
@@ -1622,17 +1532,11 @@ impl View {
             match &job.pass0 {
                 Ok(()) => {
                     if let ViewSource::Guest(guest) = &mut self.source {
-                        guest
-                            .dynamic_title
-                            .replace_range(.., self.solver.get_title());
+                        guest.dynamic_title.replace_range(.., self.solver.get_title());
                         // Bypassed frames that set `FRAME_OUTPUT_HOLD` still mark the hold expired so
                         // unconditional callers hold once
                         let asks = self.solver.get_output_flags() & FRAME_OUTPUT_HOLD != 0;
-                        guest.hold = if asks {
-                            FrameHold::Expired
-                        } else {
-                            FrameHold::Armed
-                        };
+                        guest.hold = if asks { FrameHold::Expired } else { FrameHold::Armed };
                     }
                 }
                 Err(error) => self.state = ViewState::Failed(ViewError::Layout(error.clone())),
@@ -1666,7 +1570,9 @@ impl View {
                 }
             })
             .map(|deadline| deadline.as_secs_f64() * 1e6);
-        // @PERF A job past the deadline keeps an animating View slow for SLOW_REDRAW_JOBS jobs under three quarters of it and any other View for one, because a guest whose slow jobs come between cheap ones loses a frame of the screen each time it crosses back
+        // @PERF A job past the deadline keeps an animating View slow for SLOW_REDRAW_JOBS jobs under three quarters
+        // of it and any other View for one, because a guest whose slow jobs come between cheap ones loses a frame of
+        // the screen each time it crosses back
         self.slow_jobs = match deadline_us {
             None => 0,
             Some(deadline_us) if cost_us >= deadline_us => {
@@ -1676,9 +1582,7 @@ impl View {
                     1
                 }
             }
-            Some(deadline_us) if cost_us < deadline_us * BACK_UNDER_DEADLINE_RATIO => {
-                self.slow_jobs.saturating_sub(1)
-            }
+            Some(deadline_us) if cost_us < deadline_us * BACK_UNDER_DEADLINE_RATIO => self.slow_jobs.saturating_sub(1),
             Some(_) => self.slow_jobs,
         };
         let inline_levels = job.images.take_inline_levels();
@@ -1694,8 +1598,7 @@ impl View {
         let mut sqes = self.return_adopted_job(job);
         if is_held {
             if !sqes.is_empty()
-                && let Some(target) =
-                    self.apply_job_sqes(&mut sqes, has_push_activation, is_route_stale, true)
+                && let Some(target) = self.apply_job_sqes(&mut sqes, has_push_activation, is_route_stale, true)
             {
                 self.held_scroll = Some(target);
             }
@@ -1784,7 +1687,8 @@ impl View {
         // @INVARIANT A solve of a new frame drops the scroll of the containers the frame no longer holds, the frames of a
         // page of the Host included, which no Pass 0 writes
         let prunes_scrolls = self.has_unsolved_frame;
-        // @INVARIANT A solve into an empty slice draws nothing, so the frame stays unsolved and a guest that asks for redraw waits until the frame is drawn
+        // @INVARIANT A solve into an empty slice draws nothing, so the frame stays unsolved and a guest that asks for
+        // redraw waits until the frame is drawn
         if !out_primitives.is_empty() {
             self.has_unsolved_frame = false;
         }
@@ -1814,9 +1718,7 @@ impl View {
             scale_permille: self.scale_permille(),
         };
         let pointer = [mouse_x, mouse_y];
-        let idle_frames = self
-            .solve_cache
-            .count_idle_frames(key, out_primitives.len());
+        let idle_frames = self.solve_cache.count_idle_frames(key, out_primitives.len());
         let mut active_bar = key.active_bar;
         let is_copied = idle_frames >= COPY_IDLE_FRAMES;
         let mut outcome = None;
@@ -1848,7 +1750,8 @@ impl View {
             self.solve_cache.record(key, solved, is_kept, idle_frames);
             let is_pressed = self.is_pressed(solved.hot_id);
             active_bar = self.solver.find_marked_bar();
-            // @INVARIANT A solve that placed again found its hot element and its bar after the hit test of the key, so the kept key takes the hot index, the bar and the pressed bit this solve painted with
+            // @INVARIANT A solve that placed again found its hot element and its bar after the hit test of the key, so
+            // the kept key takes the hot index, the bar and the pressed bit this solve painted with
             if let Some(kept) = &mut self.solve_cache.key {
                 kept.hot_index = solved.hot_index;
                 kept.active_bar = active_bar;
@@ -1892,12 +1795,7 @@ impl View {
     /// Solves the frame of the View into `out_primitives` with no pointer, which rasterizes its glyphs and fills the
     /// caches of the solver. The kept solve and the state of the frame stay as they were, so the next `solve` runs as if
     /// this one never ran.
-    pub fn solve_unseen(
-        &mut self,
-        view_rect: ClipRect,
-        fonts: &mut HostFonts,
-        out_primitives: &mut [GpuPrimitive],
-    ) {
+    pub fn solve_unseen(&mut self, view_rect: ClipRect, fonts: &mut HostFonts, out_primitives: &mut [GpuPrimitive]) {
         let field = self.input.field_edit.as_ref();
         let focused_field = field.map(|field| field.edit.to_focused_field(field.id));
         let solved = self.solver.solve_with_target(
@@ -1924,17 +1822,17 @@ impl View {
         staging: &mut [u8],
         out_primitives: &mut [GpuPrimitive],
     ) -> usize {
-        let dropped =
-            self.solver
-                .place_images(out_primitives, |offset, [width, height], pixels| {
-                    let key = ImageKey {
-                        view_serial: self.serial,
-                        width,
-                        height,
-                        source: ImageSource::Raw { offset },
-                    };
-                    images.place(staging, key, self.frame_serial, pixels)
-                });
+        let dropped = self
+            .solver
+            .place_images(out_primitives, |offset, [width, height], pixels| {
+                let key = ImageKey {
+                    view_serial: self.serial,
+                    width,
+                    height,
+                    source: ImageSource::Raw { offset },
+                };
+                images.place(staging, key, self.frame_serial, pixels)
+            });
         (self.image_decodes).place(&self.solver, self.serial, images, out_primitives);
         dropped
     }
@@ -1957,12 +1855,7 @@ impl View {
         let Some(margin_picture) = self.solver.margin_pictures().get(turn) else {
             return false;
         };
-        (self.image_decodes).place_margin_picture(
-            &self.solver,
-            margin_picture,
-            self.serial,
-            images,
-        );
+        (self.image_decodes).place_margin_picture(&self.solver, margin_picture, self.serial, images);
         true
     }
 
@@ -1997,10 +1890,7 @@ impl View {
         {
             return Some(source);
         }
-        let Some(InstanceState::Ready {
-            instance, images, ..
-        }) = self.get_instance_state()
-        else {
+        let Some(InstanceState::Ready { instance, images, .. }) = self.get_instance_state() else {
             return None;
         };
         images.find_source(&instance.view(), request.id)
@@ -2008,11 +1898,7 @@ impl View {
 
     /// Takes the decode of the picture of `id`, and returns whether the frame of the View shows that picture. A broken
     /// body drops the solve, so the picture lays out at 0 by 0 in the next frame.
-    pub(crate) fn accept_decode(
-        &mut self,
-        id: EncodedId,
-        decoded: Result<DecodedLevels, BrokenImage>,
-    ) -> bool {
+    pub(crate) fn accept_decode(&mut self, id: EncodedId, decoded: Result<DecodedLevels, BrokenImage>) -> bool {
         let is_shown = (self.solver.encoded_pictures().iter()).any(|picture| picture.id == id);
         if !is_shown {
             return false;
@@ -2024,16 +1910,11 @@ impl View {
                 self.solver.break_encoded_picture(id);
                 self.solve_cache.forget();
                 let Self {
-                    source,
-                    image_decodes,
-                    ..
+                    source, image_decodes, ..
                 } = self;
                 match source {
                     ViewSource::Guest(Guest {
-                        paths,
-                        requests,
-                        net,
-                        ..
+                        paths, requests, net, ..
                     }) if is_path_id(id) => paths.break_entry(id, &broken, requests, net.as_ref()),
                     ViewSource::Guest(Guest {
                         instance: InstanceState::Ready { images, .. },
@@ -2092,17 +1973,11 @@ impl View {
     pub fn calculate_scroll_band(&self, bar: Scrollbar) -> Option<ClipRect> {
         let index = self.find_solved_scroll_index(bar.id)?;
         let chrome_scale = self.input.scrolls.chrome_scale_permille;
-        Some(
-            self.solver
-                .calculate_scroll_band(index, bar.axis, chrome_scale),
-        )
+        Some(self.solver.calculate_scroll_band(index, bar.axis, chrome_scale))
     }
 
     pub fn drag_scroll_thumb(&mut self, bar: Scrollbar, start_offset: i32, shift_px: i32) -> bool {
-        let (Some(thumb), Some(band)) = (
-            self.calculate_scroll_thumb(bar),
-            self.calculate_scroll_band(bar),
-        ) else {
+        let (Some(thumb), Some(band)) = (self.calculate_scroll_thumb(bar), self.calculate_scroll_band(bar)) else {
             return false;
         };
         let [start, end] = band.span(bar.axis);
@@ -2193,9 +2068,7 @@ impl View {
             ViewSource::Page(_) => return false,
             ViewSource::Catalog(catalog) => (GuestAddress::Remote(catalog.remote.clone()), None),
             ViewSource::Address {
-                address,
-                typed_host,
-                ..
+                address, typed_host, ..
             } => (address.clone(), typed_host.clone()),
             ViewSource::Guest(guest) => (guest.address.clone(), None),
         };
@@ -2217,12 +2090,7 @@ impl View {
     /// screen and running until the server answers, and one without content shows the load at once. A pin that refuses
     /// the address at once replaces the View with its failure page and writes the refused entry, so `Leave` returns to
     /// the page before it.
-    pub fn start_load(
-        &mut self,
-        request: LoadRequest,
-        net: &NetClient,
-        pins: &mut PinStore,
-    ) -> bool {
+    pub fn start_load(&mut self, request: LoadRequest, net: &NetClient, pins: &mut PinStore) -> bool {
         self.cancel_load_tickets(net);
         self.pending_load = None;
         self.load_banner = None;
@@ -2266,12 +2134,7 @@ impl View {
     /// a guest or a page, a plain failure keeps the View with a banner, an answer with the app and the image on screen
     /// changes the route of its instance, and a success or a failure of a pin, a rollback or the store replaces it. A
     /// catalog is a success.
-    pub fn finish_load(
-        &mut self,
-        outcome: Result<Fetched, LoadError>,
-        pins: &mut PinStore,
-        stages: bool,
-    ) -> bool {
+    pub fn finish_load(&mut self, outcome: Result<Fetched, LoadError>, pins: &mut PinStore, stages: bool) -> bool {
         if let Some(pending) = self.pending_load.take() {
             return self.finish_pending_load(pending, outcome, pins, stages);
         }
@@ -2286,9 +2149,7 @@ impl View {
         let remote = remote.clone();
         let link = link.clone();
         let previous_pubkey = match self.state {
-            ViewState::Loading {
-                previous_pubkey, ..
-            } => previous_pubkey,
+            ViewState::Loading { previous_pubkey, .. } => previous_pubkey,
             _ => None,
         };
         let route_payload = take_route_payload(&outcome, link.as_ref());
@@ -2300,14 +2161,7 @@ impl View {
             typed_host: None,
         };
         let created = outcome.and_then(|fetched| {
-            Self::create_fetched(
-                remote,
-                fetched,
-                pins,
-                previous_pubkey,
-                link.as_ref(),
-                route_payload,
-            )
+            Self::create_fetched(remote, fetched, pins, previous_pubkey, link.as_ref(), route_payload)
         });
         match (created, link) {
             (Ok(view), Some(link)) if stages => {
@@ -2328,8 +2182,7 @@ impl View {
     /// Whether app2 behind this View waits for a frame, its opening frame or one that takes its completions.
     pub fn needs_staged_frame(&self) -> bool {
         self.get_staged().is_some_and(|staged| {
-            !staged.is_in_flight()
-                && (staged.needs_opening_frame() || staged.has_unsent_completions())
+            !staged.is_in_flight() && (staged.needs_opening_frame() || staged.has_unsent_completions())
         })
     }
 
@@ -2344,11 +2197,7 @@ impl View {
         let pending = self.pending_load.as_mut()?;
         let staged = pending.staged.as_mut()?;
         let rtt_us = staged.get_guest().map_or(0, |guest| guest.rtt_us);
-        (pending.commit_at_us).get_or_insert_with(|| {
-            context
-                .timestamp_us
-                .saturating_add(calculate_hold_us(rtt_us))
-        });
+        (pending.commit_at_us).get_or_insert_with(|| context.timestamp_us.saturating_add(calculate_hold_us(rtt_us)));
         let is_opening = staged.needs_opening_frame();
         staged.set_scale(context.scale_permille);
         if is_opening {
@@ -2368,19 +2217,13 @@ impl View {
     }
 
     pub fn holds_staged_job(&self, ticket: u64) -> bool {
-        self.get_staged()
-            .is_some_and(|staged| staged.holds_job(ticket))
+        self.get_staged().is_some_and(|staged| staged.holds_job(ticket))
     }
 
     /// Takes back a frame of app2, and returns whether app2 commits, at a frame that does not ask to hold, a frame told of
     /// its route that left the reply of that route, a fault or a stopped guest, and at an opening frame that came back
     /// after the time of the commit.
-    pub fn adopt_staged_render(
-        &mut self,
-        job: RenderJob,
-        deadlines: Option<RenderDeadlines>,
-        now_us: u64,
-    ) -> bool {
+    pub fn adopt_staged_render(&mut self, job: RenderJob, deadlines: Option<RenderDeadlines>, now_us: u64) -> bool {
         let Some(PendingLoad {
             staged: Some(staged),
             staged_focus,
@@ -2517,9 +2360,7 @@ impl View {
             return;
         };
         guest.fault_symbol = match (&guest.fault_symbol, &guest.address) {
-            (FaultSymbol::Fetched(table), _) => {
-                FaultSymbol::from(find_fault_symbol(table, &lookup))
-            }
+            (FaultSymbol::Fetched(table), _) => FaultSymbol::from(find_fault_symbol(table, &lookup)),
             (FaultSymbol::Unresolved, GuestAddress::File { path, .. }) => {
                 FaultSymbol::from(read_fault_symbol(path, &lookup))
             }
@@ -2545,10 +2386,7 @@ impl View {
             guest.rtt_us = result.rtt_us;
         }
         if guest.paths.holds_ticket(ticket) {
-            if guest
-                .paths
-                .finish(ticket, result, &mut guest.requests, Instant::now())
-            {
+            if guest.paths.finish(ticket, result, &mut guest.requests, Instant::now()) {
                 self.bind_path_pictures(Instant::now());
             } else {
                 self.drop_path_copies();
@@ -2576,16 +2414,9 @@ impl View {
         paths.take_prefix(ticket, prefix, net, requests) && self.bind_path_pictures(Instant::now())
     }
 
-    pub(crate) fn accept_path_header(
-        &mut self,
-        id: EncodedId,
-        header: Result<ImageHeader, BrokenImage>,
-    ) -> bool {
+    pub(crate) fn accept_path_header(&mut self, id: EncodedId, header: Result<ImageHeader, BrokenImage>) -> bool {
         let ViewSource::Guest(Guest {
-            paths,
-            requests,
-            net,
-            ..
+            paths, requests, net, ..
         }) = &mut self.source
         else {
             return false;
@@ -2608,9 +2439,7 @@ impl View {
     /// hidden).
     pub fn start_picture_fetches(&mut self, now: Instant) {
         let ViewSource::Guest(Guest {
-            net: Some(net),
-            paths,
-            ..
+            net: Some(net), paths, ..
         }) = &mut self.source
         else {
             return;
@@ -2640,8 +2469,7 @@ impl View {
         metrics: &mut impl FontMetrics,
         timings: &mut FrameTimings,
     ) {
-        if let Some(mut job) = self.dispatch_render(context, is_opening, settings, metrics, timings)
-        {
+        if let Some(mut job) = self.dispatch_render(context, is_opening, settings, metrics, timings) {
             job.may_hold = false;
             let job = self.run_inline_job(job);
             self.adopt_render(job, None, timings);
@@ -2694,9 +2522,7 @@ impl View {
             && matches!(guest.fault_symbol, FaultSymbol::LookingUp { .. })
         {
             guest.fault_symbol = match (table, lookup) {
-                (Some(table), Some(lookup)) => {
-                    FaultSymbol::from(find_fault_symbol(&table, &lookup))
-                }
+                (Some(table), Some(lookup)) => FaultSymbol::from(find_fault_symbol(&table, &lookup)),
                 (Some(table), None) => FaultSymbol::Fetched(table),
                 (None, _) => FaultSymbol::Missing,
             };
@@ -2720,9 +2546,7 @@ impl View {
 
     pub fn format_load_status(&self) -> Option<Cow<'static, str>> {
         match (&self.source, &self.state) {
-            (ViewSource::Address { .. }, ViewState::Loading { .. }) => {
-                Some(Cow::Borrowed(LOADING_STATUS))
-            }
+            (ViewSource::Address { .. }, ViewState::Loading { .. }) => Some(Cow::Borrowed(LOADING_STATUS)),
             (ViewSource::Address { .. }, ViewState::Failed(ViewError::Load(error))) => {
                 Some(Cow::Owned(error.to_string()))
             }
@@ -2874,21 +2698,14 @@ impl View {
         link: Option<&LoadLink>,
         route_payload: Option<RoutePayload>,
     ) -> Result<Self, LoadError> {
-        let route = remote
-            .format_guest_route(&fetched.load.slug)
-            .ok_or_else(|| {
-                LoadError::Protocol(
-                    "the app slug of the response does not head the requested path".to_owned(),
-                )
-            })?;
+        let route = remote.format_guest_route(&fetched.load.slug).ok_or_else(|| {
+            LoadError::Protocol("the app slug of the response does not head the requested path".to_owned())
+        })?;
         let created = create_instance(&fetched.body, Some(&fetched.publisher))?;
         let prefetches_route = created.prefetches_route;
         let key_status = pins.record_load(&remote, &fetched.body)?;
         let FetchedBody {
-            body,
-            load,
-            publisher,
-            ..
+            body, load, publisher, ..
         } = fetched;
         let mut view = Self::new(
             GuestAddress::Remote(remote),
@@ -2945,11 +2762,7 @@ impl View {
         Ok(view)
     }
 
-    fn create_catalog(
-        remote: RemoteAddress,
-        fetched: FetchedCatalog,
-        pins: &mut PinStore,
-    ) -> Result<Self, LoadError> {
+    fn create_catalog(remote: RemoteAddress, fetched: FetchedCatalog, pins: &mut PinStore) -> Result<Self, LoadError> {
         let FetchedCatalog { apps, publisher } = fetched;
         let key = PublisherKey {
             genesis: publisher.id.genesis,
@@ -2981,15 +2794,11 @@ impl View {
             // starts that build
             let is_same_app = request.keeps_same_app
                 && self.runs_app(remote, &body.load.slug)
-                && self
-                    .get_guest()
-                    .is_some_and(|guest| guest.image == body.body);
+                && self.get_guest().is_some_and(|guest| guest.image == body.body);
             if is_same_app && let Some(route) = remote.format_guest_route(&body.load.slug) {
                 // @SECURITY The answer that keeps the instance passes the check of its publisher and of the pins that a new
                 // instance passes, so a pin changed by another window or a raised floor refuses it the same way
-                let checked = if read_app_identity(&body.body).map(|chain| chain.id)
-                    == Some(body.publisher)
-                {
+                let checked = if read_app_identity(&body.body).map(|chain| chain.id) == Some(body.publisher) {
                     pins.record_load(remote, &body.body)
                 } else {
                     Err(LoadError::PublisherMismatch)
@@ -3067,10 +2876,7 @@ impl View {
             return false;
         };
         let has_key = remote.key().is_none_or(|key| *key == guest.key.genesis);
-        running.host() == remote.host()
-            && running.port() == remote.port()
-            && guest.slug() == slug
-            && has_key
+        running.host() == remote.host() && running.port() == remote.port() && guest.slug() == slug && has_key
     }
 
     fn cancel_load_tickets(&self, net: &NetClient) {
@@ -3220,12 +3026,7 @@ impl View {
     // Stop applying submissions as soon as one fails the View. When the Host changed the route while this job was in
     // flight (`is_route_stale`), keep network ops and drop route and scroll ops tied to the old page. Queued FIFO calls
     // start at the end of adoption so same-frame cancellations or faults do not reach the network thread
-    fn apply_sqes(
-        &mut self,
-        sqes: &mut SqeList,
-        is_route_stale: bool,
-        parks_scroll: bool,
-    ) -> Option<ScrollTarget> {
+    fn apply_sqes(&mut self, sqes: &mut SqeList, is_route_stale: bool, parks_scroll: bool) -> Option<ScrollTarget> {
         let mut scroll = None;
         for entry in sqes.iter_mut() {
             let sqe = entry.sqe;
@@ -3254,9 +3055,7 @@ impl View {
                     };
                     let may_claim = !is_route_stale;
                     let console = &mut self.console;
-                    if let Err(error) =
-                        net.submit(entry, requests, console, may_claim, Instant::now())
-                    {
+                    if let Err(error) = net.submit(entry, requests, console, may_claim, Instant::now()) {
                         self.state = ViewState::Failed(ViewError::Request(error));
                         return None;
                     }
@@ -3313,12 +3112,7 @@ impl View {
         let ViewSource::Guest(guest) = &mut self.source else {
             return false;
         };
-        let has_changed = (guest.paths).bind(
-            &mut self.solver,
-            guest.net.as_ref(),
-            &mut guest.requests,
-            now,
-        );
+        let has_changed = (guest.paths).bind(&mut self.solver, guest.net.as_ref(), &mut guest.requests, now);
         (self.image_decodes).add_dead_generations(guest.paths.take_dead_generations());
         if has_changed {
             self.solve_cache.forget();
@@ -3356,12 +3150,7 @@ impl View {
                     escape_target(text)
                 )),
                 Ok(text) => resolve_route((guest.address(), guest.slug()), split_route(text))
-                    .ok_or_else(|| {
-                        format!(
-                            "route \"{}\", which is not a valid route",
-                            escape_target(text)
-                        )
-                    }),
+                    .ok_or_else(|| format!("route \"{}\", which is not a valid route", escape_target(text))),
             }
         };
         let address = match resolved {
@@ -3379,15 +3168,13 @@ impl View {
             RouteOrigin::GuestNavigate { parks_scroll }
         };
         // Force a replace while a cross-app load is in flight because that load may hold a `HistoryWrite::Step`
-        let write = if origin != RouteOrigin::GuestReplace
-            && self.input.has_push_activation
-            && self.pending_load.is_none()
-        {
-            self.input.has_push_activation = false;
-            HistoryWrite::Push
-        } else {
-            HistoryWrite::Replace
-        };
+        let write =
+            if origin != RouteOrigin::GuestReplace && self.input.has_push_activation && self.pending_load.is_none() {
+                self.input.has_push_activation = false;
+                HistoryWrite::Push
+            } else {
+                HistoryWrite::Replace
+            };
         self.move_route(address, write, origin);
     }
 
@@ -3436,11 +3223,7 @@ impl View {
             (None, None) if write == HistoryWrite::Replace && is_host => Some(ScrollTarget::Top),
             (None, None) => None,
         };
-        let resets = has_new_path
-            || self
-                .pending_scroll
-                .as_ref()
-                .is_some_and(|pending| pending.resets);
+        let resets = has_new_path || self.pending_scroll.as_ref().is_some_and(|pending| pending.resets);
         self.input.scrolls.clear_target();
         self.held_scroll = None;
         let allows_glide = !resets && matches!(write, HistoryWrite::Push | HistoryWrite::Replace);
@@ -3450,9 +3233,7 @@ impl View {
             target,
         });
         match origin {
-            RouteOrigin::GuestNavigate {
-                parks_scroll: false,
-            } => {
+            RouteOrigin::GuestNavigate { parks_scroll: false } => {
                 self.pending_scroll = None;
                 if let Some(pending) = pending {
                     self.apply_navigation_scroll(pending);
@@ -3475,10 +3256,7 @@ impl View {
             };
         }
         let mut saved = self.input.scrolls.collect_offsets(self.scale_permille());
-        let pending = self
-            .pending_scroll
-            .as_ref()
-            .and_then(|pending| pending.target.as_ref());
+        let pending = self.pending_scroll.as_ref().and_then(|pending| pending.target.as_ref());
         for waiting in [self.input.scrolls.target(), pending].into_iter().flatten() {
             if let ScrollTarget::Offsets(waiting) = waiting {
                 saved.merge(waiting);
@@ -3496,7 +3274,8 @@ impl View {
                 true
             }
             Err(error) => {
-                // @INVARIANT A failed reload drops the instance of the old guest, so a job of it that comes back finds no View and is dropped as after a close
+                // @INVARIANT A failed reload drops the instance of the old guest, so a job of it that comes back
+                // finds no View and is dropped as after a close
                 if let ViewSource::Guest(guest) = &mut self.source {
                     guest.instance = InstanceState::Dropped;
                 }
@@ -3552,8 +3331,7 @@ impl View {
         );
         // @PERF The View writes the ring after the solve, so the solver and the emit of every element keep their body
         // and their state as they were before the focus of the keyboard
-        let ring = (self.focus_ring_index)
-            .and_then(|index| self.solver.build_focus_ring(index, key.view_rect));
+        let ring = (self.focus_ring_index).and_then(|index| self.solver.build_focus_ring(index, key.view_rect));
         if let Some(ring) = ring.filter(|_| !out_primitives.is_empty()) {
             match out_primitives.get_mut(solved.emitted_primitives) {
                 Some(slot) => {
@@ -3565,8 +3343,7 @@ impl View {
         }
         // @PERF The View reads the watched boxes after the solve like the ring, so a frame with no `WATCH` pays two tests
         if self.solver.has_watches() || !self.watches.is_empty() {
-            self.has_unsent_watch =
-                (self.solver).build_watch_entries(&self.sent_watches, &mut self.watches);
+            self.has_unsent_watch = (self.solver).build_watch_entries(&self.sent_watches, &mut self.watches);
         }
         TargetSolve { solved, target }
     }
@@ -3576,10 +3353,7 @@ impl View {
     }
 
     fn can_render_hidden(&self) -> bool {
-        self.is_hidden
-            && self.accepts_guest_input()
-            && !self.is_in_flight()
-            && !self.needs_opening_frame()
+        self.is_hidden && self.accepts_guest_input() && !self.is_in_flight() && !self.needs_opening_frame()
     }
 
     // @INVARIANT A View that stopped running and a field the guest dropped from its frame lose the focus and their departed edits
@@ -3594,8 +3368,8 @@ impl View {
         }
         let solver = &self.solver;
         let had_field = input.field_edit.is_some();
-        input.field_edit = (input.field_edit.take())
-            .and_then(|mut field| field.sync_with_frame(solver, false).then_some(field));
+        input.field_edit =
+            (input.field_edit.take()).and_then(|mut field| field.sync_with_frame(solver, false).then_some(field));
         (input.departed_edits).retain_mut(|field| field.sync_with_frame(solver, true));
         had_field && input.field_edit.is_none()
     }
@@ -3655,9 +3429,7 @@ impl View {
         };
         let scrolls = &self.input.scrolls;
         let read_offset = |record: &ScrollContainer| scrolls.find_offset(record.id);
-        let pairs = self
-            .solver
-            .calculate_into_view_offsets(index, [false; 2], read_offset);
+        let pairs = self.solver.calculate_into_view_offsets(index, [false; 2], read_offset);
         for pair in pairs {
             for axis in [HORIZONTAL, VERTICAL] {
                 if pair.offset[axis] != self.input.scrolls.find_offset(pair.id)[axis] {
@@ -3692,8 +3464,7 @@ impl View {
 
     // The focused text area under the pointer when the wheel scrolls it on `axis`, which for a text area is y
     fn find_wheel_field(&self, mouse_x: i32, mouse_y: i32, axis: usize) -> Option<u64> {
-        self.find_hot_text_area(mouse_x, mouse_y)
-            .filter(|_| axis == VERTICAL)
+        self.find_hot_text_area(mouse_x, mouse_y).filter(|_| axis == VERTICAL)
     }
 
     // The text area with focus when it lies under the pointer
@@ -3728,9 +3499,7 @@ impl View {
     }
 
     fn find_fault_lookup(&self) -> Option<FaultLookup> {
-        let (ViewSource::Guest(guest), ViewState::Failed(ViewError::Guest(fault))) =
-            (&self.source, &self.state)
-        else {
+        let (ViewSource::Guest(guest), ViewState::Failed(ViewError::Guest(fault))) = (&self.source, &self.state) else {
             return None;
         };
         Some(FaultLookup {
@@ -3774,9 +3543,7 @@ impl GuestAddress {
     fn format_guest_route(&self, slug: &str) -> String {
         match self {
             Self::File { route, .. } => route.clone(),
-            Self::Remote(remote) => {
-                (remote.format_guest_route(slug)).unwrap_or_else(|| ROOT_ROUTE.to_owned())
-            }
+            Self::Remote(remote) => (remote.format_guest_route(slug)).unwrap_or_else(|| ROOT_ROUTE.to_owned()),
         }
     }
 }
@@ -3854,9 +3621,7 @@ impl Guest {
     }
 
     pub fn slug(&self) -> &str {
-        self.remote_load
-            .as_ref()
-            .map_or("", |load| load.slug.as_str())
+        self.remote_load.as_ref().map_or("", |load| load.slug.as_str())
     }
 
     pub fn format_fallback_title(&self) -> Cow<'_, str> {
@@ -3865,9 +3630,7 @@ impl Guest {
                 path.file_name()
                     .map_or(Cow::Borrowed(""), |name| name.to_string_lossy()),
             ),
-            (GuestAddress::Remote(_), Some(load)) if !load.slug.is_empty() => {
-                Cow::Borrowed(&load.slug)
-            }
+            (GuestAddress::Remote(_), Some(load)) if !load.slug.is_empty() => Cow::Borrowed(&load.slug),
             (GuestAddress::Remote(remote), Some(_)) => remote.format_host(),
             (GuestAddress::Remote(remote), None) => remote.format_title(),
         }
@@ -3985,9 +3748,7 @@ impl RenderJob {
 
     /// Total response body bytes queued for heap writeback before `render()`.
     pub fn calculate_writeback_len(&self) -> usize {
-        (self.completion_writes.iter())
-            .map(|write| write.body.len())
-            .sum()
+        (self.completion_writes.iter()).map(|write| write.body.len()).sum()
     }
 
     pub fn run(&mut self) {
@@ -4004,12 +3765,10 @@ impl RenderJob {
             // so a viewport read there would pass a range that leaves out the real one, and a scale read there would send
             // the conversion of every frame to the main thread
             let viewport = [self.context.viewport_w, self.context.viewport_h];
-            self.is_held =
-                self.may_hold && arena.read_frame_context().output_flags & FRAME_OUTPUT_HOLD != 0;
+            self.is_held = self.may_hold && arena.read_frame_context().output_flags & FRAME_OUTPUT_HOLD != 0;
             if self.is_hidden || self.is_held {
-                self.pass0 =
-                    capture_header_output(&arena, viewport, &mut self.hidden_title, &mut self.sqes)
-                        .map(|header| self.header = header);
+                self.pass0 = capture_header_output(&arena, viewport, &mut self.hidden_title, &mut self.sqes)
+                    .map(|header| self.header = header);
             }
             // @INVARIANT A frame that scrolls an element into sight runs its whole Pass 0 and reaches the screen, since the
             // walk to the element reads the watches and the boxes of that frame
@@ -4041,8 +3800,7 @@ impl RenderJob {
     // Drain each `Completion` buffer immediately after copying to avoid holding duplicate copies across `render()`
     fn store_completion_bodies(&mut self) -> Result<(), GuestFault> {
         for write in self.completion_writes.drain(..) {
-            self.instance
-                .store_heap_bytes(write.recv_ptr, &write.body)?;
+            self.instance.store_heap_bytes(write.recv_ptr, &write.body)?;
             self.written_bytes += write.body.len() as u64;
         }
         Ok(())
@@ -4075,8 +3833,7 @@ pub(crate) fn create_instance(
     if publisher.is_some_and(|publisher| verified.identity() != *publisher) {
         return Err(LoadError::PublisherMismatch);
     }
-    let instance =
-        NakInstance::new(&verified).map_err(|error| LoadError::Sandbox(error.to_string()))?;
+    let instance = NakInstance::new(&verified).map_err(|error| LoadError::Sandbox(error.to_string()))?;
     Ok(CreatedInstance {
         instance,
         static_title: verified.get_title().map(str::to_owned),
@@ -4086,25 +3843,15 @@ pub(crate) fn create_instance(
 }
 
 fn calculate_hold_us(rtt_us: u64) -> u64 {
-    rtt_us
-        .saturating_add(HOLD_MARGIN_US)
-        .clamp(MIN_HOLD_US, MAX_HOLD_US)
+    rtt_us.saturating_add(HOLD_MARGIN_US).clamp(MIN_HOLD_US, MAX_HOLD_US)
 }
 
 /// The holder of the route reply that the network thread keeps for the guest of a load, whose drop stops that reply.
-fn take_route_payload(
-    outcome: &Result<Fetched, LoadError>,
-    link: Option<&LoadLink>,
-) -> Option<RoutePayload> {
+fn take_route_payload(outcome: &Result<Fetched, LoadError>, link: Option<&LoadLink>) -> Option<RoutePayload> {
     match (outcome, link) {
         (Ok(Fetched::App(body)), Some(link)) if body.has_route_payload => {
             let net = link.net.clone();
-            Some(RoutePayload::new(
-                link.ticket,
-                net,
-                body.sent_early,
-                body.was_tcp,
-            ))
+            Some(RoutePayload::new(link.ticket, net, body.sent_early, body.was_tcp))
         }
         _ => None,
     }
@@ -4144,13 +3891,7 @@ impl SolveCache {
         }
     }
 
-    fn record(
-        &mut self,
-        key: SolveKey,
-        solved: LayoutSolveResult,
-        is_kept: bool,
-        idle_frames: u32,
-    ) {
+    fn record(&mut self, key: SolveKey, solved: LayoutSolveResult, is_kept: bool, idle_frames: u32) {
         if is_kept && solved.dropped_primitives == 0 {
             self.key = Some(key);
             self.result = solved;
@@ -4327,11 +4068,7 @@ fn read_header(image: &[u8]) -> NakHeader {
     bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()])
 }
 
-fn send_load(
-    remote: &RemoteAddress,
-    net: &NetClient,
-    pins: &mut PinStore,
-) -> Result<LoadLink, LoadError> {
+fn send_load(remote: &RemoteAddress, net: &NetClient, pins: &mut PinStore) -> Result<LoadLink, LoadError> {
     let pin = pins.check_load(remote)?;
     let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
     net.load(remote, pin, ticket);
@@ -4341,12 +4078,7 @@ fn send_load(
     })
 }
 
-fn start_symbol_fetch(
-    remote: &RemoteAddress,
-    slug: &str,
-    net: &NetClient,
-    pins: &mut PinStore,
-) -> FaultSymbol {
+fn start_symbol_fetch(remote: &RemoteAddress, slug: &str, net: &NetClient, pins: &mut PinStore) -> FaultSymbol {
     let Ok(pin) = pins.check_load(remote) else {
         return FaultSymbol::Missing;
     };
@@ -4358,11 +4090,7 @@ fn start_symbol_fetch(
 fn strip_image_extension(name: Cow<'_, str>) -> Cow<'_, str> {
     match name {
         Cow::Borrowed(name) => Cow::Borrowed(name.strip_suffix(NAK_FILE_SUFFIX).unwrap_or(name)),
-        Cow::Owned(name) => Cow::Owned(
-            name.strip_suffix(NAK_FILE_SUFFIX)
-                .unwrap_or(&name)
-                .to_owned(),
-        ),
+        Cow::Owned(name) => Cow::Owned(name.strip_suffix(NAK_FILE_SUFFIX).unwrap_or(&name).to_owned()),
     }
 }
 
@@ -4376,11 +4104,7 @@ fn record_host_frame(timings: &mut FrameTimings, started: Instant) {
 // character boundaries. A field of one line whose Pass 0 dropped line breaks gets the whole text, because the length of its
 // guest buffer is not the length of its text then. An insertion past `max_inserted` goes in part, and the field keeps the text
 // the next Pass 0 shows.
-fn build_text_splice(
-    field: &mut FieldEdit,
-    solver: &LayoutSolver,
-    max_inserted: usize,
-) -> Option<TextSplice> {
+fn build_text_splice(field: &mut FieldEdit, solver: &LayoutSolver, max_inserted: usize) -> Option<TextSplice> {
     if field.pending_flags == 0 {
         return None;
     }

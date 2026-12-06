@@ -10,15 +10,13 @@ use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
 use crate::net::RemoteAddress;
 use crate::pages::{pick_key_colors, write_key, write_key_dots};
 use crate::pins::{KeyStatus, PublisherKey, SameKey};
-use crate::scale::{
-    to_device_font_size, to_device_px, to_device_size, to_logical_offset, to_logical_size,
-};
+use crate::scale::{to_device_font_size, to_device_px, to_device_size, to_logical_offset, to_logical_size};
 use crate::view::{BarReveal, View};
 use nak_abi::element::{DISABLED_ID, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK};
 use nak_abi::icon;
 use nak_ui::{
-    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ButtonState, CLOSABLE_TAB_MIN_WIDTH,
-    ICON_FONT_SIZE, INACTIVE_TAB_MIN_WIDTH, Style, Tone, Ui, Variant, icon_text, id, item_id,
+    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ButtonState, CLOSABLE_TAB_MIN_WIDTH, ICON_FONT_SIZE,
+    INACTIVE_TAB_MIN_WIDTH, Style, Tone, Ui, Variant, icon_text, id, item_id,
 };
 
 pub(super) const BAR_PADDING_X: u16 = 4;
@@ -154,11 +152,7 @@ pub(super) fn write_window_bar(
                 write_warning_dot(ui, Style::new().overlay().anchor_right().pad(BAR_DOT_INSET));
             }
         });
-        let strip_style = Style::new()
-            .row()
-            .w(strip.width)
-            .h(BUTTON_HEIGHT)
-            .gap(BAR_GAP);
+        let strip_style = Style::new().row().w(strip.width).h(BUTTON_HEIGHT).gap(BAR_GAP);
         ui.container(strip_style, |ui| {
             for (index, tab) in tabs.iter().enumerate() {
                 let width = strip.tab_width(index);
@@ -192,11 +186,7 @@ pub(super) fn write_window_bar(
         let view_count = tabs[active].views.len();
         let anchor = ui.element_count();
         ui.icon_button(
-            if view_count < MAX_VIEWS {
-                NEW_VIEW
-            } else {
-                DISABLED_ID
-            },
+            if view_count < MAX_VIEWS { NEW_VIEW } else { DISABLED_ID },
             icon::NEW_VIEW,
             Variant::Ghost,
         );
@@ -253,20 +243,15 @@ pub(super) fn write_cells(
 }
 
 pub(super) fn format_same_key(same_key: &SameKey) -> [Option<String>; 2] {
-    let hosts = same_key
-        .first_host
-        .as_ref()
-        .map(|first| match same_key.more_hosts {
-            0 => format!("Also saved for {first}"),
-            1 => format!("Also saved for {first} and 1 more host"),
-            more => format!("Also saved for {first} and {more} more hosts"),
-        });
+    let hosts = same_key.first_host.as_ref().map(|first| match same_key.more_hosts {
+        0 => format!("Also saved for {first}"),
+        1 => format!("Also saved for {first} and 1 more host"),
+        more => format!("Also saved for {first} and {more} more hosts"),
+    });
     let apps = match same_key.other_apps {
         0 => None,
         1 => Some("Also signed 1 other app opened on this computer".to_owned()),
-        count => Some(format!(
-            "Also signed {count} other apps opened on this computer"
-        )),
+        count => Some(format!("Also signed {count} other apps opened on this computer")),
     };
     [hosts, apps]
 }
@@ -289,11 +274,7 @@ pub(super) fn write_dividers(
         } else {
             theme.border
         };
-        let band = Style::new()
-            .overlay()
-            .center_main()
-            .id(divider)
-            .takes_pointer();
+        let band = Style::new().overlay().center_main().id(divider).takes_pointer();
         if divider == DIVIDER_CROSS {
             let cross = band
                 .offset(line.min_x - band_offset, line.min_y - band_offset)
@@ -330,20 +311,11 @@ pub(super) fn write_active_border(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect
 
 // The address preview of a link target on an opaque background with a border, so a guest cannot hide it by painting the corner.
 // It does not take the pointer and stays out of the selection. A refused target shows in the danger color, cut at its end
-pub(super) fn write_address_preview(
-    ui: &mut Ui<&mut LayoutSolver>,
-    preview: &AddressPreview,
-    scale_permille: u16,
-) {
+pub(super) fn write_address_preview(ui: &mut Ui<&mut LayoutSolver>, preview: &AddressPreview, scale_permille: u16) {
     let theme = ui.theme;
-    let [pad_x, pad_y] = [ADDRESS_PREVIEW_PADDING_X, ADDRESS_PREVIEW_PADDING_Y]
-        .map(|px| to_device(px, scale_permille));
+    let [pad_x, pad_y] = [ADDRESS_PREVIEW_PADDING_X, ADDRESS_PREVIEW_PADDING_Y].map(|px| to_device(px, scale_permille));
     let border = to_device_size(1, scale_permille).min(u8::MAX.into()) as u8;
-    let color = if preview.is_refused {
-        theme.danger
-    } else {
-        theme.text
-    };
+    let color = if preview.is_refused { theme.danger } else { theme.text };
     let panel = Style::new()
         .no_select()
         .expand_w()
@@ -367,14 +339,9 @@ pub(super) fn write_address_preview(
 
 // Writes the whole text of `tip` in place over its cut text, a panel in the top layer whose text starts where the cut text
 // starts, and returns the index of its anchor, which the shell solver shows the tooltip of
-pub(super) fn write_cut_tip(
-    ui: &mut Ui<&mut LayoutSolver>,
-    tip: &CutTip,
-    scale_permille: u16,
-) -> u32 {
+pub(super) fn write_cut_tip(ui: &mut Ui<&mut LayoutSolver>, tip: &CutTip, scale_permille: u16) -> u32 {
     let theme = ui.theme;
-    let [pad_x, pad_y] =
-        [CUT_TIP_PADDING_X, CUT_TIP_PADDING_Y].map(|px| to_device(px, scale_permille));
+    let [pad_x, pad_y] = [CUT_TIP_PADDING_X, CUT_TIP_PADDING_Y].map(|px| to_device(px, scale_permille));
     let anchor = ClipRect::from_viewport(
         tip.inner.min_x - i32::from(pad_x),
         tip.inner.min_y - i32::from(pad_y),
@@ -408,11 +375,7 @@ pub(super) fn write_cut_tip(
     index
 }
 
-pub(super) fn write_autoscroll_ring(
-    ui: &mut Ui<&mut LayoutSolver>,
-    origin: [i16; 2],
-    scale_permille: u16,
-) {
+pub(super) fn write_autoscroll_ring(ui: &mut Ui<&mut LayoutSolver>, origin: [i16; 2], scale_permille: u16) {
     let color = ui.theme.text;
     let ring = Style::new()
         .center_main()
@@ -471,12 +434,7 @@ impl TabStrip {
     }
 }
 
-fn calculate_tab_strip(
-    window_w: u32,
-    tab_count: usize,
-    active: usize,
-    capture_hint_w: Option<u32>,
-) -> TabStrip {
+fn calculate_tab_strip(window_w: u32, tab_count: usize, active: usize, capture_hint_w: Option<u32>) -> TabStrip {
     let tab_count = tab_count as u32;
     let gap = u32::from(BAR_GAP);
     let fixed = 2 * u32::from(BAR_PADDING_X)
@@ -505,11 +463,7 @@ fn calculate_tab_strip(
         let rest = tabs_space.saturating_sub(focused_min);
         let others_share = rest / others;
         let base = others_share.max(u32::from(INACTIVE_TAB_MIN_WIDTH));
-        let spare = if base == others_share {
-            rest % others
-        } else {
-            0
-        };
+        let spare = if base == others_share { rest % others } else { 0 };
         (base, focused_min, spare)
     };
     let others = tab_count - 1;
@@ -530,11 +484,7 @@ fn format_tab_title(tab: &Tab) -> Cow<'_, str> {
         return view.get_title();
     }
     let titles: Vec<_> = tab.views.iter().map(View::get_title).collect();
-    Cow::Owned(format!(
-        "({}) {}",
-        titles.len(),
-        titles.join(TAB_TITLE_SEPARATOR)
-    ))
+    Cow::Owned(format!("({}) {}", titles.len(), titles.join(TAB_TITLE_SEPARATOR)))
 }
 
 // The title of each View of the tab on its line, a remote View with the state of its key
@@ -553,13 +503,7 @@ fn format_tab_tip(tab: &Tab) -> String {
 
 // Keeps the element `anchor` as the anchor of the tooltip `id`, and writes the tooltip with the text of `text` on the last
 // element at the level while the shell shows it
-fn write_tip(
-    ui: &mut Ui<&mut LayoutSolver>,
-    tips: &mut BarTips,
-    anchor: u32,
-    id: u64,
-    text: impl FnOnce() -> String,
-) {
+fn write_tip(ui: &mut Ui<&mut LayoutSolver>, tips: &mut BarTips, anchor: u32, id: u64, text: impl FnOnce() -> String) {
     tips.anchors.push(BarTip { index: anchor, id });
     if tips.shown_id == Some(id) {
         ui.tooltip(&text());
@@ -675,13 +619,7 @@ fn write_view_bar(
     let address = view.get_address();
     ui.container(bar, |ui| {
         let steps = [
-            (
-                BAR_BACK_ID_NAME,
-                -1,
-                icon::ARROW_LEFT,
-                "Back",
-                ShellAction::Back,
-            ),
+            (BAR_BACK_ID_NAME, -1, icon::ARROW_LEFT, "Back", ShellAction::Back),
             (
                 BAR_FORWARD_ID_NAME,
                 1,
@@ -692,11 +630,7 @@ fn write_view_bar(
         ];
         for (name, delta, glyph, label, action) in steps {
             let tip = item_id(name, index as u32);
-            let step = if view.can_step(delta) {
-                tip
-            } else {
-                DISABLED_ID
-            };
+            let step = if view.can_step(delta) { tip } else { DISABLED_ID };
             let anchor = ui.element_count();
             ui.icon_button(step, glyph, Variant::Ghost);
             write_tip(ui, tips, anchor, tip, || format_action_tip(label, action));
@@ -729,9 +663,7 @@ fn write_view_bar(
                 }
             });
             if let Some(ShellPopover::Key {
-                same_key,
-                is_copied,
-                ..
+                same_key, is_copied, ..
             }) = popover
             {
                 let remote = view.get_remote();
@@ -776,12 +708,7 @@ fn write_key_popover(
                     format!("This publisher rotated its signing key {rotations} times.").as_str(),
                 ),
             }
-            for line in same_key
-                .map(format_same_key)
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
+            for line in same_key.map(format_same_key).into_iter().flatten().flatten() {
                 ui.text(text, line.as_str());
             }
             let state = if is_copied {
@@ -795,53 +722,34 @@ fn write_key_popover(
 }
 
 fn format_key_sentence(key: &PublisherKey, remote: Option<&RemoteAddress>) -> String {
-    let host = remote
-        .map(|remote| remote.format_host_with_port())
-        .unwrap_or_default();
+    let host = remote.map(|remote| remote.format_host_with_port()).unwrap_or_default();
     match key.status {
         KeyStatus::Pinned => format!("{host} matched the key saved on an earlier visit."),
-        KeyStatus::FirstVisit => format!(
-            "This is the first visit to {host}. The key is saved and later visits must match it."
-        ),
+        KeyStatus::FirstVisit => {
+            format!("This is the first visit to {host}. The key is saved and later visits must match it.")
+        }
         KeyStatus::Verified => format!("The link included this key, and {host} matched it."),
         KeyStatus::Unsaved => "Keys of local addresses are not saved.".to_owned(),
-        KeyStatus::File if key.rotations > 0 => {
-            "This file is signed by a later key of this publisher.".to_owned()
-        }
+        KeyStatus::File if key.rotations > 0 => "This file is signed by a later key of this publisher.".to_owned(),
         KeyStatus::File => "This file is signed with this key.".to_owned(),
     }
 }
 
 fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: bool) {
     ui.dropdown(MENU_PANEL, |ui| {
-        write_menu_item(
-            ui,
-            OPEN_SETTINGS,
-            icon::SETTINGS,
-            "Settings",
-            has_settings_warning,
-        );
+        write_menu_item(ui, OPEN_SETTINGS, icon::SETTINGS, "Settings", has_settings_warning);
         write_menu_item(ui, OPEN_LICENSES, icon::LICENSES, "Licenses", false);
         write_menu_item(ui, MENU_DEVTOOLS, icon::DEVTOOLS, "DevTools", false);
     });
 }
 
-fn write_menu_item(
-    ui: &mut Ui<&mut LayoutSolver>,
-    id: u64,
-    icon: char,
-    label: &str,
-    has_warning: bool,
-) {
+fn write_menu_item(ui: &mut Ui<&mut LayoutSolver>, id: u64, icon: char, label: &str, has_warning: bool) {
     let color = ui.theme.text;
     let item = ui.style_menu_item(id).gap(MENU_ICON_GAP);
     ui.container(item, |ui| {
         let icon_style = Style::new().font_size(ICON_FONT_SIZE).text_color(color);
         ui.text(icon_style, icon_text(icon));
-        let label_style = Style::new()
-            .expand_w()
-            .font_size(MENU_FONT_PX)
-            .text_color(color);
+        let label_style = Style::new().expand_w().font_size(MENU_FONT_PX).text_color(color);
         ui.text(label_style, label);
         if has_warning {
             write_warning_dot(ui, Style::new());

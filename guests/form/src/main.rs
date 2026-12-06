@@ -2,8 +2,7 @@
 #![no_main]
 
 use nak_sdk::{
-    DISABLED_ID, Frame, Style, TextBuffer, TextSource, Tone, Ui, Variant, id, item_id, item_index,
-    nak_main,
+    DISABLED_ID, Frame, Style, TextBuffer, TextSource, Tone, Ui, Variant, id, item_id, item_index, nak_main,
 };
 
 const NAME: u64 = id("name");
@@ -59,11 +58,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
         ui.container(panel, |ui| {
             write_fields(ui, app);
             write_choices(ui, app);
-            let submit = if app.name.is_empty() {
-                DISABLED_ID
-            } else {
-                SUBMIT
-            };
+            let submit = if app.name.is_empty() { DISABLED_ID } else { SUBMIT };
             ui.button(submit, "Submit", Variant::Primary);
         });
         if app.sent_count > 0 {

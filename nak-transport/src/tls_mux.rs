@@ -102,12 +102,7 @@ impl TlsMux {
     }
 
     /// Feeds incoming TLS ciphertext and appends any decoded mux events (including events preceding an error).
-    pub fn feed_tls(
-        &mut self,
-        bytes: &[u8],
-        now: Instant,
-        events: &mut Vec<MuxEvent>,
-    ) -> Result<(), TlsMuxError> {
+    pub fn feed_tls(&mut self, bytes: &[u8], now: Instant, events: &mut Vec<MuxEvent>) -> Result<(), TlsMuxError> {
         if self.is_closing {
             return Ok(());
         }
@@ -131,8 +126,7 @@ impl TlsMux {
     pub fn write_tls(&mut self, scratch: &mut [u8], out: &mut dyn Write) -> io::Result<()> {
         let mut unlimited = usize::MAX;
         let now = self.mux.last_activity();
-        self.write_tls_bounded(scratch, out, now, &mut unlimited)
-            .map(|_| ())
+        self.write_tls_bounded(scratch, out, now, &mut unlimited).map(|_| ())
     }
 
     /// Flushes up to `*budget` ciphertext bytes to `out`, returning `Ok(true)` when stopped by `*budget` with work left.
@@ -187,12 +181,7 @@ impl TlsMux {
         }
     }
 
-    fn read_records(
-        &mut self,
-        bytes: &[u8],
-        now: Instant,
-        events: &mut Vec<MuxEvent>,
-    ) -> Result<(), TlsMuxError> {
+    fn read_records(&mut self, bytes: &[u8], now: Instant, events: &mut Vec<MuxEvent>) -> Result<(), TlsMuxError> {
         let mut rest = bytes;
         while !rest.is_empty() {
             let was_ready = self.is_ready;

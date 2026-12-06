@@ -82,8 +82,8 @@ const AKI_PREFIX: [u8; 13] = [
 // The OID 2.25.99354029547267441069601160263402906978 of the key chain extension, under the UUID arc of ITU-T X.667.
 // The extension is non-critical, so rustls-webpki 0.103.17 accepts the leaf when nakd builds its TLS config.
 const KEY_CHAIN_OID: [u8; 22] = [
-    0x06, 0x14, 0x69, 0x81, 0x95, 0xBE, 0xF1, 0xF6, 0xDF, 0x9E, 0xC2, 0xAB, 0xE7, 0xB6, 0xB2, 0x9C,
-    0x9C, 0xB9, 0x9E, 0xA7, 0xCA, 0x62,
+    0x06, 0x14, 0x69, 0x81, 0x95, 0xBE, 0xF1, 0xF6, 0xDF, 0x9E, 0xC2, 0xAB, 0xE7, 0xB6, 0xB2, 0x9C, 0x9C, 0xB9, 0x9E,
+    0xA7, 0xCA, 0x62,
 ];
 const SIGNATURE_PREFIX: [u8; 3] = [0x03, 0x41, 0x00];
 const UTC_TIME_DIGITS: usize = 12;
@@ -220,10 +220,7 @@ pub fn validate_dns_name(name: &str) -> Result<(), DelegationError> {
 }
 
 /// Encodes canonical DER `tbsCertificate` bytes from `params` into `out` and returns the written byte length.
-pub fn encode_delegation_tbs(
-    params: &DelegationParams<'_>,
-    out: &mut [u8],
-) -> Result<usize, DelegationError> {
+pub fn encode_delegation_tbs(params: &DelegationParams<'_>, out: &mut [u8]) -> Result<usize, DelegationError> {
     if params.serial == 0 {
         return Err(DelegationError::SerialZero);
     }
@@ -243,15 +240,13 @@ pub fn encode_delegation_tbs(
     let serial = SerialBytes::new(params.serial);
     let not_before = DerTime::new(params.not_before)?;
     let not_after = DerTime::new(params.not_after)?;
-    let validity_len =
-        calculate_tlv_size(not_before.bytes().len()) + calculate_tlv_size(not_after.bytes().len());
+    let validity_len = calculate_tlv_size(not_before.bytes().len()) + calculate_tlv_size(not_after.bytes().len());
     let san_octets_len = calculate_tlv_size(names_len);
     let san_len = SAN_OID_AND_CRITICAL.len() + calculate_tlv_size(san_octets_len);
     let aki_len = AKI_PREFIX.len() + 32;
     let key_chain_len = match params.key_chain {
         Some(chain) => {
-            validate_chain_signer(chain, &params.publisher_pubkey)
-                .map_err(DelegationError::InvalidKeyChain)?;
+            validate_chain_signer(chain, &params.publisher_pubkey).map_err(DelegationError::InvalidKeyChain)?;
             calculate_tlv_size(KEY_CHAIN_OID.len() + calculate_tlv_size(chain.len()))
         }
         None => 0,
@@ -304,10 +299,7 @@ pub fn encode_delegation_tbs(
     writer.write_bytes(&AKI_PREFIX)?;
     writer.write_bytes(&params.publisher_pubkey)?;
     if let Some(chain) = params.key_chain {
-        writer.write_header(
-            TAG_SEQUENCE,
-            KEY_CHAIN_OID.len() + calculate_tlv_size(chain.len()),
-        )?;
+        writer.write_header(TAG_SEQUENCE, KEY_CHAIN_OID.len() + calculate_tlv_size(chain.len()))?;
         writer.write_bytes(&KEY_CHAIN_OID)?;
         writer.write_header(TAG_OCTET_STRING, chain.len())?;
         writer.write_bytes(chain)?;
@@ -328,8 +320,7 @@ pub fn encode_delegation_cert(
     if tbs_der.first() != Some(&TAG_SEQUENCE) {
         return Err(DelegationError::Malformed);
     }
-    let cert_len =
-        tbs_der.len() + ED25519_ALGORITHM.len() + SIGNATURE_PREFIX.len() + publisher_sig.len();
+    let cert_len = tbs_der.len() + ED25519_ALGORITHM.len() + SIGNATURE_PREFIX.len() + publisher_sig.len();
     let mut writer = DerWriter { out, at: 0 };
     writer.write_header(TAG_SEQUENCE, cert_len)?;
     writer.write_bytes(tbs_der)?;
@@ -482,9 +473,7 @@ impl<'a> DerReader<'a> {
                 _ => return Err(DelegationError::Malformed),
             },
             0x82 => match after_first.split_first_chunk::<2>() {
-                Some((&[high, low], rest)) if high != 0 => {
-                    (usize::from(u16::from_be_bytes([high, low])), rest)
-                }
+                Some((&[high, low], rest)) if high != 0 => (usize::from(u16::from_be_bytes([high, low])), rest),
                 _ => return Err(DelegationError::Malformed),
             },
             _ => return Err(DelegationError::Malformed),
@@ -493,11 +482,7 @@ impl<'a> DerReader<'a> {
         let header_len = bytes.len() - after_len.len();
         let (encoded, rest) = bytes.split_at(header_len + len);
         self.rest = rest;
-        Ok(DerElement {
-            tag,
-            value,
-            encoded,
-        })
+        Ok(DerElement { tag, value, encoded })
     }
 
     fn read_value(&mut self, tag: u8) -> Result<&'a [u8], DelegationError> {
@@ -525,10 +510,7 @@ impl<'a> DerReader<'a> {
     }
 
     fn read_array<const N: usize>(&mut self) -> Result<[u8; N], DelegationError> {
-        let (array, rest) = self
-            .rest
-            .split_first_chunk::<N>()
-            .ok_or(DelegationError::Malformed)?;
+        let (array, rest) = self.rest.split_first_chunk::<N>().ok_or(DelegationError::Malformed)?;
         self.rest = rest;
         Ok(*array)
     }
@@ -597,11 +579,7 @@ impl DerTime {
         }
         text[len] = b'Z';
         Ok(Self {
-            tag: if is_utc {
-                TAG_UTC_TIME
-            } else {
-                TAG_GENERALIZED_TIME
-            },
+            tag: if is_utc { TAG_UTC_TIME } else { TAG_GENERALIZED_TIME },
             text,
             len: len + 1,
         })
@@ -631,8 +609,7 @@ impl CivilTime {
         let shifted = days + 719_468;
         let era = shifted / 146_097;
         let day_of_era = shifted - era * 146_097;
-        let year_of_era =
-            (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+        let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
         let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
         let month_from_march = (5 * day_of_year + 2) / 153;
         let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
@@ -654,11 +631,7 @@ impl CivilTime {
 
     /// Converts a civil date-time (1970 or later) to Unix seconds via Howard Hinnant's `days_from_civil`.
     fn calculate_unix_secs(&self) -> u64 {
-        let year = if self.month <= 2 {
-            self.year - 1
-        } else {
-            self.year
-        };
+        let year = if self.month <= 2 { self.year - 1 } else { self.year };
         let era = year / 400;
         let year_of_era = year - era * 400;
         let month_from_march = (self.month + 9) % 12;

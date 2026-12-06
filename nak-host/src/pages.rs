@@ -16,8 +16,8 @@ use nak_abi::frame::WatchEntry;
 use nak_abi::route::decode_percent;
 use nak_abi::{RELEASE_DATE, encode_pubkey_hex, icon};
 use nak_ui::{
-    Ext, Paint, Style, Tone, Ui, Variant, VirtualList, VirtualRows, icon_text, id,
-    slider_step_from_key, slider_step_from_pointer,
+    Ext, Paint, Style, Tone, Ui, Variant, VirtualList, VirtualRows, icon_text, id, slider_step_from_key,
+    slider_step_from_pointer,
 };
 
 pub const ABOUT_SCHEME: &str = "about:";
@@ -121,7 +121,8 @@ const ZOOM_LABELS: [u16; 4] = [50, 100, 150, 200];
 const SEARCH_URL_FIELD: u64 = id("settings_default_search_url");
 const SEARCH_URL_CAPACITY: u32 = 4608;
 const SEARCH_URL_NOTE: &str = "Opens what you type in the address bar when it is not an address";
-const SEARCH_URL_INFO_TEXT: &str = "An app on a nak:// server that finds other apps and pages. Its author gives the address to paste here.";
+const SEARCH_URL_INFO_TEXT: &str =
+    "An app on a nak:// server that finds other apps and pages. Its author gives the address to paste here.";
 const SEARCH_URL_PLACEHOLDER: &str = "nak://search.example/find";
 const CATALOG_FILTER: u64 = id("catalog.filter");
 const CATALOG_ROW_ID_NAME: &str = "catalog.row";
@@ -143,10 +144,7 @@ const SETTING_ROW: Style<Ext> = Style::new()
     .expand_w()
     .pad_xy(SETTING_PADDING_X, SETTING_PADDING_Y)
     .min_h(SETTING_MIN_HEIGHT);
-const SETTING_TEXT: Style<Ext> = Style::new()
-    .expand_w()
-    .gap(LABEL_GAP)
-    .min_w(SETTING_TEXT_MIN_WIDTH);
+const SETTING_TEXT: Style<Ext> = Style::new().expand_w().gap(LABEL_GAP).min_w(SETTING_TEXT_MIN_WIDTH);
 #[rustfmt::skip]
 const SHORTCUT_GROUPS: [ShortcutGroup; 4] = [
     ShortcutGroup {
@@ -242,12 +240,7 @@ impl HostPage {
         }
     }
 
-    pub fn build(
-        self,
-        ui: &mut Ui<&mut LayoutSolver>,
-        settings: &SettingsState,
-        metrics: &mut impl FontMetrics,
-    ) {
+    pub fn build(self, ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState, metrics: &mut impl FontMetrics) {
         match self {
             Self::Home => build_home(ui, settings.values.scroll.track_pages, metrics),
             Self::Licenses => build_licenses(ui),
@@ -306,10 +299,7 @@ impl CatalogPage {
             .center_cross()
             .pad_xy(PAGE_PADDING, SETTINGS_PADDING_Y)
             .bg(theme.surface);
-        let column = Style::new()
-            .expand_w()
-            .gap(CATALOG_GAP)
-            .max_w(CATALOG_MAX_WIDTH);
+        let column = Style::new().expand_w().gap(CATALOG_GAP).max_w(CATALOG_MAX_WIDTH);
         ui.container(page, |ui| {
             ui.container(column, |ui| {
                 ui.container(Style::new().gap(HEADER_GAP), |ui| {
@@ -320,12 +310,7 @@ impl CatalogPage {
                     ui.text(Style::new(), format_args!("{count} {noun} on this server"));
                 });
                 let field = ui.style_text_field(CATALOG_FILTER);
-                ui.host_text_field(
-                    field,
-                    &self.filter,
-                    CATALOG_FILTER_CAPACITY,
-                    FILTER_PLACEHOLDER,
-                );
+                ui.host_text_field(field, &self.filter, CATALOG_FILTER_CAPACITY, FILTER_PLACEHOLDER);
                 if self.apps.is_empty() {
                     ui.text(Style::new().wrap(), "This server does not list any apps");
                 } else if self.matches.is_empty() {
@@ -357,15 +342,10 @@ impl CatalogPage {
                 .active(Paint::new().bg(theme.surface_active)),
         );
         // The gap under a card lies inside the row height, so every row of the list takes `CATALOG_ROW_HEIGHT`
-        let slot = Style::new()
-            .expand_w()
-            .h(CATALOG_ROW_HEIGHT)
-            .pad_bottom(ROW_GAP);
+        let slot = Style::new().expand_w().h(CATALOG_ROW_HEIGHT).pad_bottom(ROW_GAP);
         let texts = Style::new().expand_w().gap(CATALOG_TEXT_GAP);
         let title = (Style::new().font_size(LABEL_FONT_PX).ellipsis()).text_color(theme.primary);
-        let chevron = Style::new()
-            .font_size(LABEL_FONT_PX)
-            .text_color(theme.text_muted);
+        let chevron = Style::new().font_size(LABEL_FONT_PX).text_color(theme.text_muted);
         let description = Style::new().expand_w().tooltip_when_cut();
         let ends = self.remote.format_app_address_ends();
         let mut target = String::new();
@@ -454,10 +434,7 @@ pub fn build_pin_failure_page(
         .center_cross()
         .pad(PAGE_PADDING)
         .bg(theme.surface);
-    let column = Style::new()
-        .expand_w()
-        .gap(PIN_PAGE_GAP)
-        .max_w(PIN_PAGE_MAX_WIDTH);
+    let column = Style::new().expand_w().gap(PIN_PAGE_GAP).max_w(PIN_PAGE_MAX_WIDTH);
     let host = remote.format_host_with_port();
     ui.container(page, |ui| {
         ui.container(column, |ui| match error {
@@ -591,9 +568,7 @@ pub fn is_selected_setting(action: SettingsAction, values: &Settings) -> bool {
         SettingsAction::JumpToClickedSpot => !values.scroll.track_pages,
         SettingsAction::ScrollByPage => values.scroll.track_pages,
         SettingsAction::ShowHomeOnLastTab => values.close_last_view == CloseLastView::HomeOnLastTab,
-        SettingsAction::ShowHomeOnEveryTab => {
-            values.close_last_view == CloseLastView::HomeOnEveryTab
-        }
+        SettingsAction::ShowHomeOnEveryTab => values.close_last_view == CloseLastView::HomeOnEveryTab,
         SettingsAction::NeverShowHome => values.close_last_view == CloseLastView::Close,
         SettingsAction::AutoHideAddressBar => !values.always_shows_address_bar,
         SettingsAction::AlwaysShowAddressBar => values.always_shows_address_bar,
@@ -616,11 +591,7 @@ pub fn find_zoom_at_pointer(id: u64, mouse_x: i32, track: ClipRect) -> Option<Se
     build_zoom_action(id, ZOOM_STEPS[index])
 }
 
-pub fn find_zoom_slider_key(
-    id: u64,
-    logical_key: u32,
-    values: &Settings,
-) -> Option<SettingsAction> {
+pub fn find_zoom_slider_key(id: u64, logical_key: u32, values: &Settings) -> Option<SettingsAction> {
     let zoom_pct = match id {
         DEFAULT_ZOOM_SLIDER => values.default_zoom_pct,
         UI_ZOOM_SLIDER => values.ui_zoom_pct,
@@ -710,10 +681,8 @@ fn format_key_groups(key: &[u8; 32]) -> String {
 }
 
 fn write_saved_key(ui: &mut Ui<&mut LayoutSolver>, saved: &HostPin, now_secs: u64) {
-    let label = format_pinned_date(saved.pinned_at, now_secs).map_or_else(
-        || "Saved key".to_owned(),
-        |date| format!("Saved key (since {date})"),
-    );
+    let label = format_pinned_date(saved.pinned_at, now_secs)
+        .map_or_else(|| "Saved key".to_owned(), |date| format!("Saved key (since {date})"));
     write_key(ui, &label, &saved.genesis);
 }
 
@@ -765,18 +734,10 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool, metrics: &mut i
     });
 }
 
-fn write_shortcuts(
-    ui: &mut Ui<&mut LayoutSolver>,
-    track_pages: bool,
-    metrics: &mut impl FontMetrics,
-) {
+fn write_shortcuts(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool, metrics: &mut impl FontMetrics) {
     let theme = ui.theme;
-    let title_style = Style::new()
-        .font_size(HEADING_FONT_PX)
-        .text_color(theme.primary);
-    let key_style = Style::new()
-        .w(measure_widest_key(metrics))
-        .font_size(HEADING_FONT_PX);
+    let title_style = Style::new().font_size(HEADING_FONT_PX).text_color(theme.primary);
+    let key_style = Style::new().w(measure_widest_key(metrics)).font_size(HEADING_FONT_PX);
     let value_style = ui.style_text_muted();
     let pairs = Style::new().row().wrap().center_main().gap(GROUP_GAP);
     ui.container(pairs, |ui| {
@@ -837,10 +798,7 @@ fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
         .center_cross()
         .pad_xy(PAGE_PADDING, SETTINGS_PADDING_Y)
         .bg(theme.surface);
-    let column = Style::new()
-        .expand_w()
-        .gap(SECTION_GAP)
-        .max_w(SETTINGS_MAX_WIDTH);
+    let column = Style::new().expand_w().gap(SECTION_GAP).max_w(SETTINGS_MAX_WIDTH);
     let styles = SettingStyles {
         row: ui.bake(SETTING_ROW),
         text: ui.bake(SETTING_TEXT),
@@ -861,11 +819,7 @@ fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
     });
 }
 
-fn write_scroll_settings(
-    ui: &mut Ui<&mut LayoutSolver>,
-    styles: SettingStyles,
-    settings: &SettingsState,
-) {
+fn write_scroll_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {
     let scroll = settings.values.scroll;
     write_section(ui, "Scroll", |ui| {
         if IS_SMOOTH_SCROLL_SETTABLE {
@@ -909,11 +863,7 @@ fn write_scroll_settings(
     });
 }
 
-fn write_zoom_settings(
-    ui: &mut Ui<&mut LayoutSolver>,
-    styles: SettingStyles,
-    settings: &SettingsState,
-) {
+fn write_zoom_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {
     let values = &settings.values;
     let [page_zoom_pct, ui_zoom_pct] = match settings.dragged_zoom {
         Some(SettingsAction::SetDefaultZoom(zoom_pct)) => [zoom_pct, values.ui_zoom_pct],
@@ -921,18 +871,8 @@ fn write_zoom_settings(
         _ => [values.default_zoom_pct, values.ui_zoom_pct],
     };
     write_section(ui, "Zoom", |ui| {
-        let page_notes = [
-            "Pages open at this zoom",
-            "A page zoomed with Ctrl keeps its zoom",
-        ];
-        write_zoom_setting(
-            ui,
-            styles,
-            "Page zoom",
-            &page_notes,
-            DEFAULT_ZOOM_SLIDER,
-            page_zoom_pct,
-        );
+        let page_notes = ["Pages open at this zoom", "A page zoomed with Ctrl keeps its zoom"];
+        write_zoom_setting(ui, styles, "Page zoom", &page_notes, DEFAULT_ZOOM_SLIDER, page_zoom_pct);
         write_separator(ui);
         let interface_note = "Scales the bar, the tabs, the menus and DevTools";
         write_zoom_setting(
@@ -952,21 +892,13 @@ fn write_zoom_settings(
     });
 }
 
-fn write_tab_settings(
-    ui: &mut Ui<&mut LayoutSolver>,
-    styles: SettingStyles,
-    settings: &SettingsState,
-) {
+fn write_tab_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {
     let values = &settings.values;
     write_section(ui, "Tabs and views", |ui| {
         let close = values.close_last_view;
         let close_note = match close {
-            CloseLastView::HomeOnLastTab => {
-                "On the last tab Ctrl+W shows Home first, so nak stays open"
-            }
-            CloseLastView::HomeOnEveryTab => {
-                "Ctrl+W shows Home first, and a second Ctrl+W closes the tab"
-            }
+            CloseLastView::HomeOnLastTab => "On the last tab Ctrl+W shows Home first, so nak stays open",
+            CloseLastView::HomeOnEveryTab => "Ctrl+W shows Home first, and a second Ctrl+W closes the tab",
             CloseLastView::Close => "Ctrl+W closes the tab, and on the last tab it closes nak",
         };
         let close_label = "Show Home before Ctrl+W closes a tab";
@@ -1033,11 +965,7 @@ fn write_tab_settings(
     });
 }
 
-fn write_guest_settings(
-    ui: &mut Ui<&mut LayoutSolver>,
-    styles: SettingStyles,
-    settings: &SettingsState,
-) {
+fn write_guest_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {
     let on_load = settings.values.fetches_symbols_on_load;
     write_section(ui, "Guests", |ui| {
         let symbols_note = if on_load {
@@ -1068,16 +996,10 @@ fn write_guest_settings(
     });
 }
 
-fn write_search_url_setting(
-    ui: &mut Ui<&mut LayoutSolver>,
-    styles: SettingStyles,
-    settings: &SettingsState,
-) {
+fn write_search_url_setting(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {
     let saved = (settings.values.search_url.as_ref()).map(ToString::to_string);
     let draft = settings.search_draft.as_ref();
-    let text = draft.map_or(saved.as_deref().unwrap_or_default(), |draft| {
-        draft.text.as_str()
-    });
+    let text = draft.map_or(saved.as_deref().unwrap_or_default(), |draft| draft.text.as_str());
     let lines = Style::new().expand_w().gap(ZOOM_SLIDER_GAP);
     ui.container(styles.row, |ui| {
         ui.container(lines, |ui| {
@@ -1097,11 +1019,7 @@ fn write_search_url_setting(
     });
 }
 
-fn write_system_settings(
-    ui: &mut Ui<&mut LayoutSolver>,
-    styles: SettingStyles,
-    settings: &SettingsState,
-) {
+fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {
     write_section(ui, "System", |ui| {
         let registration = settings.registration;
         let is_registered_here = registration == Registration::RegisteredToThisNak;
@@ -1111,26 +1029,16 @@ fn write_system_settings(
                 |path| path.display().to_string(),
             ),
             Registration::NotRegistered => "No program opens them now".to_owned(),
-            Registration::RegisteredToAnotherPath => {
-                "Another copy of nak opens them now".to_owned()
-            }
+            Registration::RegisteredToAnotherPath => "Another copy of nak opens them now".to_owned(),
         };
         let registration_label = "Open .nak files and nak:// links with this copy of nak";
         let notes = [registration_note.as_str()];
         write_setting(ui, styles, registration_label, &notes, |ui| {
-            let id = if is_registered_here {
-                UNREGISTER
-            } else {
-                REGISTER
-            };
+            let id = if is_registered_here { UNREGISTER } else { REGISTER };
             ui.toggle(id, "", is_registered_here);
         });
         if let Some(crashes) = &settings.crashes {
-            let noun = if crashes.count == 1 {
-                "report"
-            } else {
-                "reports"
-            };
+            let noun = if crashes.count == 1 { "report" } else { "reports" };
             let summary = format!("{} {noun} in the data folder", crashes.count);
             write_separator(ui);
             write_setting(ui, styles, "nak crash reports", &[&summary], |ui| {
@@ -1154,8 +1062,7 @@ fn write_system_settings(
             }
         }
         write_separator(ui);
-        let has_draft =
-            (settings.search_draft.as_ref()).is_some_and(|draft| !draft.text.trim().is_empty());
+        let has_draft = (settings.search_draft.as_ref()).is_some_and(|draft| !draft.text.trim().is_empty());
         let has_keys = settings.has_known_keys() || has_draft;
         let reset_note = if has_keys {
             "Scroll, zoom, tabs and guest settings go back to the defaults"
@@ -1170,11 +1077,7 @@ fn write_system_settings(
     });
 }
 
-fn write_section(
-    ui: &mut Ui<&mut LayoutSolver>,
-    title: &str,
-    settings: impl FnOnce(&mut Ui<&mut LayoutSolver>),
-) {
+fn write_section(ui: &mut Ui<&mut LayoutSolver>, title: &str, settings: impl FnOnce(&mut Ui<&mut LayoutSolver>)) {
     let theme = ui.theme;
     ui.container(Style::new().expand_w().gap(HEADING_GAP), |ui| {
         let heading = Style::new()
@@ -1249,12 +1152,7 @@ fn write_zoom_setting(
     });
 }
 
-fn write_setting_text(
-    ui: &mut Ui<&mut LayoutSolver>,
-    styles: SettingStyles,
-    label: SettingLabel<'_>,
-    notes: &[&str],
-) {
+fn write_setting_text(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, label: SettingLabel<'_>, notes: &[&str]) {
     ui.container(styles.text, |ui| {
         let label_style = Style::new().wrap().font_size(LABEL_FONT_PX);
         if label.info.is_none() && label.dot_colors.is_none() {
@@ -1342,10 +1240,7 @@ fn write_wheel_step(ui: &mut Ui<&mut LayoutSolver>, wheel_step: WheelStep) {
     ui.container(stepper, |ui| {
         let can_decrease = !matches!(wheel_step, WheelStep::Lines(0 | 1));
         write_step_button(ui, DECREASE_WHEEL_LINES, icon::MINUS, can_decrease);
-        let divider = Style::new()
-            .w(1)
-            .h(STEP_BUTTON_HEIGHT)
-            .bg(theme.surface_active);
+        let divider = Style::new().w(1).h(STEP_BUTTON_HEIGHT).bg(theme.surface_active);
         ui.element(divider);
         let value = Style::new()
             .w(STEP_VALUE_WIDTH)
@@ -1399,16 +1294,13 @@ mod tests {
     use crate::data_dir::DataDir;
     use crate::data_dir::tests::TempDir;
     use crate::glyphs::HostFonts;
-    use crate::layout::tests::{
-        DeterministicAtlas, DeterministicFonts, collect_dot_colors, find_element,
-    };
+    use crate::layout::tests::{DeterministicAtlas, DeterministicFonts, collect_dot_colors, find_element};
     use crate::layout::{ClipRect, NodeRect};
     use crate::settings::tests::read_temp_settings;
     use crate::settings::{CrashReports, Settings};
     use nak_abi::element::{
-        CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY,
-        CURSOR_NOT_ALLOWED, DISABLED_ID, LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED, ROLE_TOOLTIP,
-        UiElement,
+        CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CURSOR_NOT_ALLOWED, DISABLED_ID,
+        LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED, ROLE_TOOLTIP, UiElement,
     };
     use nak_abi::key;
 
@@ -1432,11 +1324,7 @@ mod tests {
     fn the_licenses_page_shows_the_license_of_inter_and_of_cascadia_mono() {
         let mut solver = LayoutSolver::new();
         let mut ui = solver.begin_host_frame(0);
-        HostPage::Licenses.build(
-            &mut ui,
-            &SettingsState::default(),
-            &mut DeterministicAtlas::default(),
-        );
+        HostPage::Licenses.build(&mut ui, &SettingsState::default(), &mut DeterministicAtlas::default());
         let texts: Vec<&str> = (0..solver.elements().len())
             .map(|index| solver.get_element_text(index))
             .collect();
@@ -1450,19 +1338,11 @@ mod tests {
         let pair_w = i32::from(2 * GROUP_WIDTH + GROUP_GAP);
         let all_w = 2 * pair_w + i32::from(GROUP_GAP);
         let padding = i32::from(PAGE_PADDING);
-        let cases: [(i32, &[usize]); 3] = [
-            (all_w + 100, &[4]),
-            (pair_w, &[2, 2]),
-            (pair_w - 1, &[1, 1, 1, 1]),
-        ];
+        let cases: [(i32, &[usize]); 3] = [(all_w + 100, &[4]), (pair_w, &[2, 2]), (pair_w - 1, &[1, 1, 1, 1])];
         let mut solver = LayoutSolver::new();
         for (inner_w, shape) in cases {
             let mut ui = solver.begin_host_frame(0);
-            HostPage::Home.build(
-                &mut ui,
-                &SettingsState::default(),
-                &mut DeterministicAtlas::default(),
-            );
+            HostPage::Home.build(&mut ui, &SettingsState::default(), &mut DeterministicAtlas::default());
             let viewport = ClipRect::from_viewport(0, 0, inner_w + 2 * padding, 2000);
             solver.solve(
                 viewport,
@@ -1477,9 +1357,7 @@ mod tests {
             );
             let elements = solver.elements();
             let outer = (elements.iter())
-                .position(|element| {
-                    element.layout_flags & CONTAINER_MODE_MASK == CONTAINER_WRAP_GREEDY
-                })
+                .position(|element| element.layout_flags & CONTAINER_MODE_MASK == CONTAINER_WRAP_GREEDY)
                 .unwrap();
             let groups: Vec<NodeRect> = (outer..elements.len())
                 .filter(|&index| {
@@ -1516,17 +1394,7 @@ mod tests {
         HostPage::Home.build(&mut ui, &SettingsState::default(), &mut fonts.metrics);
         let viewport = ClipRect::from_viewport(0, 0, 4000, 2000);
         let scrolls = crate::scroll::ScrollStates::default();
-        solver.solve(
-            viewport,
-            &scrolls,
-            -1,
-            -1,
-            0,
-            None,
-            None,
-            &mut fonts,
-            &mut [],
-        );
+        solver.solve(viewport, &scrolls, -1, -1, 0, None, None, &mut fonts, &mut []);
         let elements = solver.elements();
         let find_children = |parent: usize| -> Vec<usize> {
             (parent + 1..elements.len())
@@ -1545,10 +1413,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let count: usize = SHORTCUT_GROUPS
-            .iter()
-            .map(|group| group.shortcuts.len())
-            .sum();
+        let count: usize = SHORTCUT_GROUPS.iter().map(|group| group.shortcuts.len()).sum();
         assert_eq!(rows.len(), count);
         let label_start = rows[0][0];
         for [start, gap] in rows {
@@ -1556,7 +1421,9 @@ mod tests {
         }
     }
 
-    // Catches a settings button that keeps its action while the action can change nothing, a disabled button the page repaints over the disabled look of style_button or gives a record, and a press on a disabled button that lands on an id with an action
+    // Catches a settings button that keeps its action while the action can change nothing, a disabled button the
+    // page repaints over the disabled look of style_button or gives a record, and a press on a disabled button
+    // that lands on an id with an action
     #[test]
     fn a_settings_button_carries_its_action_only_while_the_action_can_change_something() {
         let collect_actions = |settings: &SettingsState| -> Vec<SettingsAction> {
@@ -1607,10 +1474,7 @@ mod tests {
             count: 1,
             latest: PathBuf::from("data/crashes/nak-crash-1-1.txt"),
         });
-        let scroll_at_page = [
-            SettingsAction::DecreaseWheelLines,
-            SettingsAction::JumpToClickedSpot,
-        ];
+        let scroll_at_page = [SettingsAction::DecreaseWheelLines, SettingsAction::JumpToClickedSpot];
         let at_page = [
             SettingsAction::ShowHomeOnLastTab,
             SettingsAction::ShowHomeOnEveryTab,
@@ -1646,8 +1510,7 @@ mod tests {
     // a label that leaves its card or meets the next label in a narrow pane, a drag that shows the zoom of the settings,
     // a pointer that picks a step other than the nearest, and a key that steps from a zoom other than its own
     #[test]
-    fn a_zoom_slider_puts_its_steps_and_labels_at_their_values_and_keeps_them_in_place_at_every_zoom()
-     {
+    fn a_zoom_slider_puts_its_steps_and_labels_at_their_values_and_keeps_them_in_place_at_every_zoom() {
         let last = ZOOM_STEPS.len() - 1;
         let mut settings = SettingsState::default();
         let rects = ZOOM_STEPS.map(|zoom_pct| {
@@ -1702,10 +1565,7 @@ mod tests {
                 "{at}"
             );
             for part in solved.labels.iter().chain([&solved.chosen]) {
-                assert!(
-                    part.x >= solved.row.x && part.x + part.w <= row_end,
-                    "{at}, {part:?}"
-                );
+                assert!(part.x >= solved.row.x && part.x + part.w <= row_end, "{at}, {part:?}");
             }
         }
 
@@ -1715,8 +1575,7 @@ mod tests {
             ..ClipRect::default()
         };
         let span = i32::from(ZOOM_STEPS[last] - ZOOM_STEPS[0]);
-        let find_step_x =
-            |step: usize| 100 + 1500 * i32::from(ZOOM_STEPS[step] - ZOOM_STEPS[0]) / span;
+        let find_step_x = |step: usize| 100 + 1500 * i32::from(ZOOM_STEPS[step] - ZOOM_STEPS[0]) / span;
         let drag = |id: u64, mouse_x: i32| find_zoom_at_pointer(id, mouse_x, track);
         assert_eq!(
             drag(DEFAULT_ZOOM_SLIDER, find_step_x(7) + 2),
@@ -1726,18 +1585,13 @@ mod tests {
             drag(UI_ZOOM_SLIDER, find_step_x(last) + 40),
             Some(SettingsAction::SetUiZoom(ZOOM_STEPS[last]))
         );
-        assert_eq!(
-            drag(UI_ZOOM_SLIDER, 0),
-            Some(SettingsAction::SetUiZoom(ZOOM_STEPS[0]))
-        );
+        assert_eq!(drag(UI_ZOOM_SLIDER, 0), Some(SettingsAction::SetUiZoom(ZOOM_STEPS[0])));
         assert_eq!(drag(WHEEL_ZOOM_TOGGLE, find_step_x(7)), None);
         let values = Settings {
             ui_zoom_pct: ZOOM_STEPS[0],
             ..Settings::default()
         };
-        let step = |id: u64, usage: u8| {
-            find_zoom_slider_key(id, key::NAMED_BIT | u32::from(usage), &values)
-        };
+        let step = |id: u64, usage: u8| find_zoom_slider_key(id, key::NAMED_BIT | u32::from(usage), &values);
         let default_step = find_zoom_step_index(values.default_zoom_pct);
         assert_eq!(
             step(DEFAULT_ZOOM_SLIDER, key::ARROW_RIGHT),
@@ -1755,7 +1609,8 @@ mod tests {
         assert_eq!(step(WHEEL_ZOOM_TOGGLE, key::ARROW_RIGHT), None);
     }
 
-    // Catches a settings column with no cap, a capped column the page does not center, and a column that keeps its cap in a narrower pane and runs past it
+    // Catches a settings column with no cap, a capped column the page does not center, and a column that keeps its
+    // cap in a narrower pane and runs past it
     #[test]
     fn the_settings_column_stops_at_its_cap_centered_in_a_wide_pane_and_fills_a_narrow_one() {
         let padding = i32::from(PAGE_PADDING);
@@ -1772,7 +1627,11 @@ mod tests {
         }
     }
 
-    // Catches a setting whose controls or their buttons leave its lines, a row that keeps its controls beside a text squeezed under its least width, a row that stacks while its text and its controls fit side by side, controls off the middle of the text beside them, stacked controls that do not start the second line, a stacked text that does not take the first line whole, a row under its least height, a row with no note among them, and a line of text and controls off the middle of its row
+    // Catches a setting whose controls or their buttons leave its lines, a row that keeps its controls beside a
+    // text squeezed under its least width, a row that stacks while its text and its controls fit side by side,
+    // controls off the middle of the text beside them, stacked controls that do not start the second line, a
+    // stacked text that does not take the first line whole, a row under its least height, a row with no note
+    // among them, and a line of text and controls off the middle of its row
     #[test]
     fn a_setting_keeps_its_controls_beside_its_text_while_they_fit_and_below_it_inside_its_lines() {
         let dir = TempDir::create("pages-settings-width");
@@ -1829,7 +1688,8 @@ mod tests {
         }
     }
 
-    // Catches a setting with no controls that still writes their container, which takes the gap beside the text in a wide pane and a second line under it in a narrow one
+    // Catches a setting with no controls that still writes their container, which takes the gap beside the text in
+    // a wide pane and a second line under it in a narrow one
     #[test]
     fn a_setting_with_no_controls_gives_its_whole_row_to_its_text() {
         let settings = SettingsState::default();
@@ -1848,14 +1708,8 @@ mod tests {
                     .collect()
             };
             let bare: Vec<usize> = (0..elements.len())
-                .filter(|&row| {
-                    elements[row].layout_flags & row_flags == CONTAINER_ROW | LAYOUT_HOST_SIZED
-                })
-                .filter(|&row| {
-                    collect_inside(row)
-                        .iter()
-                        .all(|&index| elements[index].id == 0)
-                })
+                .filter(|&row| elements[row].layout_flags & row_flags == CONTAINER_ROW | LAYOUT_HOST_SIZED)
+                .filter(|&row| collect_inside(row).iter().all(|&index| elements[index].id == 0))
                 .collect();
             assert_eq!(bare.len(), 1, "pane {pane_w}");
             let text = (collect_inside(bare[0]).into_iter())
@@ -1889,8 +1743,7 @@ mod tests {
             (group_to_pane + one_line + 2 * pad - 1, &[1, 1, 1]),
         ];
         for (pane_w, shape) in cases {
-            let SolvedChoiceGroup { group, choices } =
-                find_close_choices(&solve_settings_page(&settings, pane_w));
+            let SolvedChoiceGroup { group, choices } = find_close_choices(&solve_settings_page(&settings, pane_w));
             let lines: Vec<&[NodeRect]> = choices.chunk_by(|a, b| a.y == b.y).collect();
             let found: Vec<usize> = lines.iter().map(|line| line.len()).collect();
             assert_eq!(found, shape, "pane {pane_w}");
@@ -1932,12 +1785,8 @@ mod tests {
         let scale = *collect_children(column).last().unwrap();
         let chosen = *collect_children(title).last().unwrap();
         let slider_parts = collect_children(slider);
-        let collect_rects = |indices: &[usize]| -> Vec<NodeRect> {
-            indices
-                .iter()
-                .map(|&index| solver.get_node_rect(index))
-                .collect()
-        };
+        let collect_rects =
+            |indices: &[usize]| -> Vec<NodeRect> { indices.iter().map(|&index| solver.get_node_rect(index)).collect() };
         SolvedZoomSlider {
             track: solver.calculate_content_rect(slider),
             card: solver.calculate_content_rect(card),
@@ -2034,22 +1883,19 @@ mod tests {
         let group = elements[choices[0]].parent_idx as usize;
         SolvedChoiceGroup {
             group: solver.get_node_rect(group),
-            choices: choices
-                .iter()
-                .map(|&index| solver.get_node_rect(index))
-                .collect(),
+            choices: choices.iter().map(|&index| solver.get_node_rect(index)).collect(),
         }
     }
 
     fn read_settings_with_long_texts(dir: &TempDir) -> SettingsState {
-        let invalid = "wheel_lines=20\nscrollbar_track=left\nclose_last_view=sometimes\naddress_bar=maybe\nsymbol_fetch=never\n";
+        let invalid =
+            "wheel_lines=20\nscrollbar_track=left\nclose_last_view=sometimes\naddress_bar=maybe\nsymbol_fetch=never\n";
         fs::write(dir.path.join("settings.cfg"), invalid).unwrap();
         let mut settings = read_temp_settings(dir, Settings::default());
         assert!(settings.get_banner().is_some());
         settings.registration = Registration::RegisteredToAnotherPath;
-        let long_path = PathBuf::from(
-            "C:/Users/someone with a long name/AppData/Local/Programs/nak/portable/nak-data/profile",
-        );
+        let long_path =
+            PathBuf::from("C:/Users/someone with a long name/AppData/Local/Programs/nak/portable/nak-data/profile");
         settings.crashes = Some(CrashReports {
             count: 12,
             latest: long_path.join("crashes/nak-crash-1763460000-123456.txt"),
@@ -2067,27 +1913,18 @@ mod tests {
             .filter(|&index| solver.elements()[index].id == DISABLED_ID)
             .collect();
         assert_eq!(disabled.len(), variants.len());
-        let read_look =
-            |element: UiElement| [element.bg_color, element.border_color, element.text_color];
+        let read_look = |element: UiElement| [element.bg_color, element.border_color, element.text_color];
         for (&index, &variant) in disabled.iter().zip(variants) {
             let mut look_solver = LayoutSolver::new();
             let mut ui = look_solver.begin_host_frame(0);
             let look = ui.style_button(DISABLED_ID, variant);
             ui.element(look);
             let expected = read_look(look_solver.elements()[0]);
-            assert_eq!(
-                read_look(solver.elements()[index]),
-                expected,
-                "element {index}"
-            );
+            assert_eq!(read_look(solver.elements()[index]), expected, "element {index}");
             let rect = solver.get_node_rect(index);
             let [x, y] = [rect.x + rect.w / 2, rect.y + rect.h / 2];
             assert_eq!(solver.hit_test(x, y), DISABLED_ID, "element {index}");
-            assert_eq!(
-                solver.find_cursor_at(x, y),
-                CURSOR_NOT_ALLOWED,
-                "element {index}"
-            );
+            assert_eq!(solver.find_cursor_at(x, y), CURSOR_NOT_ALLOWED, "element {index}");
             let pressed = solver.hit_test(x, y);
             assert!(find_settings_action(pressed, &Settings::default()).is_none());
         }
@@ -2106,11 +1943,7 @@ mod tests {
             assert!(setting.descendants.contains(&info));
             let title = solver.elements()[info].parent_idx as usize;
             let muted = solver.elements()[info].text_color;
-            let expected = if is_on {
-                TAB_DOTS_ON_COLORS
-            } else {
-                [muted; 3]
-            };
+            let expected = if is_on { TAB_DOTS_ON_COLORS } else { [muted; 3] };
             assert_eq!(collect_dot_colors(&solver, title), expected, "{is_on}");
         }
     }

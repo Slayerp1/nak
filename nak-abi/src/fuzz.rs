@@ -4,22 +4,18 @@ use std::string::{String, ToString};
 use std::vec;
 
 use crate::nak_file::{
-    MAX_DESCRIPTION_SIZE, MAX_IMAGE_SIZE, MAX_TITLE_SIZE, NakHeader, SectionLayout,
-    is_forbidden_metadata_char, parse_nak_envelope, parse_trailing_tlv, strip_sym_tag,
+    MAX_DESCRIPTION_SIZE, MAX_IMAGE_SIZE, MAX_TITLE_SIZE, NakHeader, SectionLayout, is_forbidden_metadata_char,
+    parse_nak_envelope, parse_trailing_tlv, strip_sym_tag,
 };
 use crate::rotation::{MAX_KEY_CHAIN_SIZE, MIN_KEY_CHAIN_SIZE};
-use crate::route::{
-    RouteError, RouteParts, decode_percent, split_query_params, split_route, write_percent_encoded,
-};
+use crate::route::{RouteError, RouteParts, decode_percent, split_query_params, split_route, write_percent_encoded};
 use crate::wire::{
-    Flight1RequestHeader, Flight1ResponseHeader, MAX_CATALOG_PEER_URL_LEN,
-    MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MAX_RESPONSE_LEN, MAX_ROUTE_LEN,
-    MAX_SLUG_LEN, MAX_SQE_META_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, MAX_UPSTREAM_META_LEN,
-    MUX_MAX_FIELD, MuxFrameHeader, REQ_FLAG_0RTT, RequestHeader, ResponseHeader, WIRE_OP_ACTION,
-    WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_QUERY, WIRE_OP_STREAM, is_valid_slug,
-    parse_catalog, validate_flight1_request_header, validate_flight1_response_header,
-    validate_meta_bytes, validate_request_header, validate_response_header,
-    validate_upstream_request_header,
+    Flight1RequestHeader, Flight1ResponseHeader, MAX_CATALOG_PEER_URL_LEN, MAX_REQUEST_HEADERS_BYTES,
+    MAX_RESPONSE_HEADERS_BYTES, MAX_RESPONSE_LEN, MAX_ROUTE_LEN, MAX_SLUG_LEN, MAX_SQE_META_LEN,
+    MAX_SQE_SEND_BYTES_PER_FRAME, MAX_UPSTREAM_META_LEN, MUX_MAX_FIELD, MuxFrameHeader, REQ_FLAG_0RTT, RequestHeader,
+    ResponseHeader, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_QUERY, WIRE_OP_STREAM, is_valid_slug,
+    parse_catalog, validate_flight1_request_header, validate_flight1_response_header, validate_meta_bytes,
+    validate_request_header, validate_response_header, validate_upstream_request_header,
 };
 use crate::{decode_pubkey_hex, encode_pubkey_hex};
 
@@ -62,18 +58,14 @@ pub fn check_wire_headers(data: &[u8]) {
         let header = Flight1RequestHeader::from_le_bytes(bytes);
         if validate_flight1_request_header(&header).is_ok() {
             assert!((1..=MAX_ROUTE_LEN).contains(&usize::from(header.path_len)));
-            assert!(
-                bytes.len() + usize::from(header.path_len) <= MAX_REQUEST_HEADERS_BYTES as usize
-            );
+            assert!(bytes.len() + usize::from(header.path_len) <= MAX_REQUEST_HEADERS_BYTES as usize);
         }
     }
     if let Some(bytes) = data.first_chunk() {
         let header = Flight1ResponseHeader::from_le_bytes(bytes);
         if validate_flight1_response_header(&header).is_ok() {
             assert!(u64::from(header.nak_len) <= MAX_IMAGE_SIZE);
-            assert!(
-                bytes.len() + usize::from(header.slug_len) <= MAX_RESPONSE_HEADERS_BYTES as usize
-            );
+            assert!(bytes.len() + usize::from(header.slug_len) <= MAX_RESPONSE_HEADERS_BYTES as usize);
         }
         let frame = MuxFrameHeader::from_le_bytes(bytes);
         assert_eq!(
@@ -102,9 +94,10 @@ pub fn check_meta_and_query(data: &[u8]) {
                 let value_len = usize::from(u16::from_le_bytes([walk[2], walk[3]]));
                 let key = &walk[4..4 + key_len];
                 assert!(!key.is_empty());
-                assert!(key.iter().all(|&byte| byte.is_ascii_lowercase()
-                    || byte.is_ascii_digit()
-                    || byte == b'-'));
+                assert!(
+                    key.iter()
+                        .all(|&byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+                );
                 assert!(!is_reserved_refused || !key.starts_with(b"nak-"));
                 walk = &walk[4 + key_len + value_len..];
                 count += 1;
@@ -221,10 +214,7 @@ pub fn check_envelope(data: &[u8]) {
             if let Ok(text) = core::str::from_utf8(rest)
                 && let Ok(key) = decode_pubkey_hex(text)
             {
-                assert_eq!(
-                    &encode_pubkey_hex(&key)[..],
-                    text.to_ascii_lowercase().as_bytes()
-                );
+                assert_eq!(&encode_pubkey_hex(&key)[..], text.to_ascii_lowercase().as_bytes());
             }
         }
     }

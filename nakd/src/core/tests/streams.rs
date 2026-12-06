@@ -16,8 +16,7 @@ const ROOMS: usize = 130;
 type Hub = Arc<Mutex<Vec<StreamWriter>>>;
 
 #[test]
-fn a_stream_opens_with_the_chunks_its_handler_pushed_and_an_error_answers_without_them_and_closes_the_writer()
- {
+fn a_stream_opens_with_the_chunks_its_handler_pushed_and_an_error_answers_without_them_and_closes_the_writer() {
     let hub = Hub::default();
     let (feed_hub, fail_hub) = (hub.clone(), hub.clone());
     let router = Router::new()
@@ -33,8 +32,7 @@ fn a_stream_opens_with_the_chunks_its_handler_pushed_and_an_error_answers_withou
             Err(AppError::new(7).with_body(CONTENT_UTF8, "no room"))
         });
     let mut harness = Harness::with_router(ServerLimits::default(), router);
-    let mut client =
-        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
 
     harness.hold_jobs = true;
     let stream = client.write(&build_stream(b"/feed"), true);
@@ -51,12 +49,7 @@ fn a_stream_opens_with_the_chunks_its_handler_pushed_and_an_error_answers_withou
     harness.pump_quic(&mut client);
     let mut received = Vec::new();
     assert!(!client.drain_available(stream, &mut received));
-    let expected = [
-        build_stream_head(CONTENT_UTF8),
-        b"one".to_vec(),
-        build_msg(b"two"),
-    ]
-    .concat();
+    let expected = [build_stream_head(CONTENT_UTF8), b"one".to_vec(), build_msg(b"two")].concat();
     assert_eq!(received, expected);
 
     harness.hold_jobs = false;
@@ -71,21 +64,16 @@ fn a_stream_opens_with_the_chunks_its_handler_pushed_and_an_error_answers_withou
 }
 
 #[test]
-fn a_writer_refuses_an_oversized_message_and_a_full_queue_and_takes_a_chunk_of_zero_bytes_without_a_wake()
- {
+fn a_writer_refuses_an_oversized_message_and_a_full_queue_and_takes_a_chunk_of_zero_bytes_without_a_wake() {
     let hub = Hub::default();
     let mut harness = Harness::with_router(ServerLimits::default(), build_hub_router(&hub));
-    let mut client =
-        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
     let stream = open_quic_room(&mut harness, &mut client);
     let writer = hub.lock().unwrap().pop().unwrap();
     harness.hold_jobs = true;
 
     let message = Bytes::from(vec![1u8; QUEUE_SIZE]);
-    assert_eq!(
-        writer.try_send_msg(message.clone()),
-        Err(SendError::Oversized(message))
-    );
+    assert_eq!(writer.try_send_msg(message.clone()), Err(SendError::Oversized(message)));
     assert_eq!(writer.try_send_chunk(Bytes::new()), Ok(()));
     assert!(harness.ready_rx.try_recv().is_err());
     assert_eq!(writer.try_send_chunk(vec![2u8; QUEUE_SIZE]), Ok(()));
@@ -103,8 +91,7 @@ fn a_writer_refuses_an_oversized_message_and_a_full_queue_and_takes_a_chunk_of_z
 }
 
 #[test]
-fn a_writer_answers_busy_while_the_gates_are_closed_and_sends_while_its_ip_holds_a_reserved_16_mib_body()
- {
+fn a_writer_answers_busy_while_the_gates_are_closed_and_sends_while_its_ip_holds_a_reserved_16_mib_body() {
     let hub = Hub::default();
     let router = build_hub_router(&hub).action("/upload", |_| Ok(RouteReply::text("ok")));
     let mut harness = Harness::with_router(
@@ -119,17 +106,12 @@ fn a_writer_answers_busy_while_the_gates_are_closed_and_sends_while_its_ip_holds
         harness.core.shared().rules().ip_cap,
         MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_SIZE
     );
-    let mut client =
-        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
     open_quic_room(&mut harness, &mut client);
     let writer = hub.lock().unwrap().pop().unwrap();
     harness.hold_jobs = true;
 
-    let mut full = harness
-        .core
-        .shared()
-        .admit_tcp(IpKey::V4(9), harness.now)
-        .unwrap();
+    let mut full = harness.core.shared().admit_tcp(IpKey::V4(9), harness.now).unwrap();
     full.sync_memory(cap, 0);
     assert_eq!(
         writer.try_send_chunk(&b"x"[..]),
@@ -137,28 +119,18 @@ fn a_writer_answers_busy_while_the_gates_are_closed_and_sends_while_its_ip_holds
     );
     full.sync_memory(0, 0);
 
-    let upload = build_request(
-        WIRE_OP_ACTION,
-        b"",
-        b"/upload",
-        b"",
-        MAX_SQE_SEND_BYTES_PER_FRAME,
-    );
+    let upload = build_request(WIRE_OP_ACTION, b"", b"/upload", b"", MAX_SQE_SEND_BYTES_PER_FRAME);
     client.write(&upload, false);
     harness.pump_quic(&mut client);
     assert!(harness.core.shared().waiting_request_bytes() >= MAX_SQE_SEND_BYTES_PER_FRAME as usize);
     assert_eq!(writer.try_send_chunk(vec![3u8; QUEUE_SIZE / 2]), Ok(()));
-    let ip = harness.core.quic[&client.handle]
-        .guard
-        .ip_counters()
-        .cloned();
+    let ip = harness.core.quic[&client.handle].guard.ip_counters().cloned();
     assert!(harness.core.shared().should_pause_for_memory(ip.as_ref()));
     assert_eq!(writer.try_send_chunk(vec![4u8; 1024]), Ok(()));
 }
 
 #[test]
-fn a_stream_chunk_passes_to_its_peer_without_a_second_count_on_the_share_of_its_ip_on_both_transports()
- {
+fn a_stream_chunk_passes_to_its_peer_without_a_second_count_on_the_share_of_its_ip_on_both_transports() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let hub = Hub::default();
         let mut poll = Poll::new().unwrap();
@@ -175,10 +147,7 @@ fn a_stream_chunk_passes_to_its_peer_without_a_second_count_on_the_share_of_its_
         }
         let writer = hub.lock().unwrap().pop().unwrap();
         let ip = find_ip(&harness, &client);
-        assert_eq!(
-            writer.try_send_chunk(vec![6u8; RESPONSE_CHUNK_SIZE]),
-            Ok(())
-        );
+        assert_eq!(writer.try_send_chunk(vec![6u8; RESPONSE_CHUNK_SIZE]), Ok(()));
         harness.core.shared().arm_address_wait(&ip, 0);
         has_woken(&mut poll);
         let ready: Vec<Completion> = harness.ready_rx.try_iter().collect();
@@ -203,8 +172,7 @@ fn a_stream_chunk_passes_to_its_peer_without_a_second_count_on_the_share_of_its_
 fn a_dropped_writer_ends_its_stream_with_a_fin_after_its_queued_chunks_and_on_an_empty_queue() {
     let hub = Hub::default();
     let mut harness = Harness::with_router(ServerLimits::default(), build_hub_router(&hub));
-    let mut quic =
-        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
 
     let queued = open_quic_room(&mut harness, &mut quic);
     let writer = hub.lock().unwrap().pop().unwrap();
@@ -230,18 +198,14 @@ fn a_dropped_writer_ends_its_stream_with_a_fin_after_its_queued_chunks_and_on_an
     let writer = hub.lock().unwrap().pop().unwrap();
     assert_eq!(writer.try_send_chunk(&b"z"[..]), Ok(()));
     drop(writer);
-    assert_eq!(
-        read_tcp_stream(&mut harness, &mut tcp, stream),
-        (b"z".to_vec(), true)
-    );
+    assert_eq!(read_tcp_stream(&mut harness, &mut tcp, stream), (b"z".to_vec(), true));
 }
 
 #[test]
 fn a_stop_after_the_stream_opened_frees_its_queue_and_its_writer_reads_closed() {
     let hub = Hub::default();
     let mut harness = Harness::with_router(ServerLimits::default(), build_hub_router(&hub));
-    let mut quic =
-        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
     let stream = open_quic_room(&mut harness, &mut quic);
     let writer = hub.lock().unwrap().pop().unwrap();
     harness.hold_jobs = true;
@@ -252,11 +216,7 @@ fn a_stop_after_the_stream_opened_frees_its_queue_and_its_writer_reads_closed() 
         .stop(VarInt::from_u32(ERR_CANCELLED))
         .unwrap();
     harness.pump_quic(&mut quic);
-    assert!(
-        !harness.core.quic[&quic.handle]
-            .exchanges
-            .contains_key(&stream)
-    );
+    assert!(!harness.core.quic[&quic.handle].exchanges.contains_key(&stream));
     assert!(writer.is_closed());
     assert_eq!(writer.try_send_chunk(&b"x"[..]), Err(SendError::Closed));
     assert!(harness.core.shared().memory_used() < 100_000);
@@ -275,8 +235,7 @@ fn a_stop_after_the_stream_opened_frees_its_queue_and_its_writer_reads_closed() 
 fn a_connection_opens_130_quiet_rooms_one_after_another_and_each_room_it_leaves_frees_its_slot() {
     let hub = Hub::default();
     let mut harness = Harness::with_router(ServerLimits::default(), build_hub_router(&hub));
-    let mut quic =
-        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
     let mut tcp = harness.connect_tcp();
     for _ in 0..ROOMS {
         let stream = open_quic_room(&mut harness, &mut quic);
@@ -299,8 +258,7 @@ fn a_connection_opens_130_quiet_rooms_one_after_another_and_each_room_it_leaves_
 fn a_stop_while_the_stream_handler_runs_holds_the_stream_slot_until_the_handler_returns() {
     let hub = Hub::default();
     let mut harness = Harness::with_router(ServerLimits::default(), build_hub_router(&hub));
-    let mut client =
-        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
     harness.hold_jobs = true;
     let stream = client.write(&build_stream(b"/room"), true);
     harness.pump_quic(&mut client);
@@ -314,19 +272,11 @@ fn a_stop_while_the_stream_handler_runs_holds_the_stream_slot_until_the_handler_
         .stop(VarInt::from_u32(ERR_CANCELLED))
         .unwrap();
     harness.pump_quic(&mut client);
-    assert!(
-        harness.core.quic[&client.handle]
-            .exchanges
-            .contains_key(&stream)
-    );
+    assert!(harness.core.quic[&client.handle].exchanges.contains_key(&stream));
     let completion = started.run(harness.now, &harness.ready);
     harness.core.handle_completion(completion, harness.now);
     harness.pump_quic(&mut client);
-    assert!(
-        !harness.core.quic[&client.handle]
-            .exchanges
-            .contains_key(&stream)
-    );
+    assert!(!harness.core.quic[&client.handle].exchanges.contains_key(&stream));
     assert!(hub.lock().unwrap()[0].is_closed());
 }
 
@@ -334,8 +284,7 @@ fn a_stop_while_the_stream_handler_runs_holds_the_stream_slot_until_the_handler_
 fn a_burst_of_pushes_sends_one_stream_ready_and_a_push_after_the_drain_sends_a_second() {
     let hub = Hub::default();
     let mut harness = Harness::with_router(ServerLimits::default(), build_hub_router(&hub));
-    let mut client =
-        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
     let stream = open_quic_room(&mut harness, &mut client);
     let writer = hub.lock().unwrap().pop().unwrap();
     harness.hold_jobs = true;
@@ -356,8 +305,7 @@ fn a_burst_of_pushes_sends_one_stream_ready_and_a_push_after_the_drain_sends_a_s
 }
 
 #[test]
-fn a_writer_reads_busy_while_its_client_holds_back_its_acks_long_before_two_mib_of_one_byte_chunks()
-{
+fn a_writer_reads_busy_while_its_client_holds_back_its_acks_long_before_two_mib_of_one_byte_chunks() {
     let cap = 1 << 20;
     let hub = Hub::default();
     let mut harness = Harness::with_router(
@@ -367,8 +315,7 @@ fn a_writer_reads_busy_while_its_client_holds_back_its_acks_long_before_two_mib_
         },
         build_hub_router(&hub),
     );
-    let mut client =
-        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
     open_quic_room(&mut harness, &mut client);
     let writer = hub.lock().unwrap().pop().unwrap();
     harness.hold_jobs = true;
@@ -393,16 +340,11 @@ fn a_writer_reads_busy_while_its_client_holds_back_its_acks_long_before_two_mib_
 }
 
 #[test]
-fn a_tcp_stream_without_credit_keeps_its_pushes_in_its_queue_and_sends_them_in_order_once_credit_comes()
- {
+fn a_tcp_stream_without_credit_keeps_its_pushes_in_its_queue_and_sends_them_in_order_once_credit_comes() {
     let hub = Hub::default();
     let mut harness = Harness::with_router(ServerLimits::default(), build_hub_router(&hub));
     let mut tcp = harness.connect_tcp();
-    let stream = tcp
-        .link
-        .mux_mut()
-        .open_stream(build_stream(b"/room"), 0, true)
-        .unwrap();
+    let stream = tcp.link.mux_mut().open_stream(build_stream(b"/room"), 0, true).unwrap();
     assert_eq!(
         read_tcp_stream(&mut harness, &mut tcp, stream),
         (build_stream_head(CONTENT_BYTES), false)
@@ -419,28 +361,20 @@ fn a_tcp_stream_without_credit_keeps_its_pushes_in_its_queue_and_sends_them_in_o
         harness.pump_tcp(&mut tcp);
     }
     let queued = harness.core.tcp[&tcp.id].link.mux().queued_send_len(stream);
-    assert!(
-        queued <= RESPONSE_SIZE + 1,
-        "{queued} bytes wait in the mux"
-    );
+    assert!(queued <= RESPONSE_SIZE + 1, "{queued} bytes wait in the mux");
 
     tcp.link.mux_mut().grant_credit(stream, pushed.len() as u32);
     let mut received = Vec::new();
     while received.len() < pushed.len() {
         let (bytes, _) = read_tcp_stream(&mut harness, &mut tcp, stream);
-        assert!(
-            !bytes.is_empty(),
-            "the stream stalls at {} bytes",
-            received.len()
-        );
+        assert!(!bytes.is_empty(), "the stream stalls at {} bytes", received.len());
         received.extend(bytes);
     }
     assert_eq!(received, pushed);
 }
 
 #[test]
-fn a_stream_chunk_past_one_chunk_stays_counted_whole_while_its_client_reads_it_on_both_transports()
-{
+fn a_stream_chunk_past_one_chunk_stays_counted_whole_while_its_client_reads_it_on_both_transports() {
     for chunk_len in [RESPONSE_CHUNK_SIZE, 300 * 1024] {
         let hub = Hub::default();
         let mut harness = Harness::with_router(ServerLimits::default(), build_hub_router(&hub));
@@ -448,8 +382,7 @@ fn a_stream_chunk_past_one_chunk_stays_counted_whole_while_its_client_reads_it_o
         let expected = [chunk.as_slice(), &chunk].concat();
 
         // Two chunks pass the window of 512 KiB, so the server keeps the rest of the second until the client reads
-        let mut quic =
-            harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+        let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
         let stream = open_quic_room(&mut harness, &mut quic);
         let writer = hub.lock().unwrap().pop().unwrap();
         for _ in 0..2 {
@@ -463,10 +396,7 @@ fn a_stream_chunk_past_one_chunk_stays_counted_whole_while_its_client_reads_it_o
             if received.len() == expected.len() {
                 break;
             }
-            assert!(
-                received.len() > before,
-                "the stream stalls at {before} bytes"
-            );
+            assert!(received.len() > before, "the stream stalls at {before} bytes");
             assert_counted_whole(&harness, chunk_len);
             harness.pump_quic(&mut quic);
         }
@@ -499,11 +429,7 @@ fn a_stream_chunk_past_one_chunk_stays_counted_whole_while_its_client_reads_it_o
         while received.len() < expected.len() {
             assert_counted_whole(&harness, chunk_len);
             let (bytes, _) = read_tcp_stream(&mut harness, &mut tcp, stream);
-            assert!(
-                !bytes.is_empty(),
-                "the stream stalls at {} bytes",
-                received.len()
-            );
+            assert!(!bytes.is_empty(), "the stream stalls at {} bytes", received.len());
             received.extend(bytes);
         }
         assert_eq!(received, expected);
@@ -512,18 +438,12 @@ fn a_stream_chunk_past_one_chunk_stays_counted_whole_while_its_client_reads_it_o
     }
 }
 
-pub(super) fn read_tcp_stream(
-    harness: &mut Harness,
-    client: &mut TcpClient,
-    stream: u32,
-) -> (Vec<u8>, bool) {
+pub(super) fn read_tcp_stream(harness: &mut Harness, client: &mut TcpClient, stream: u32) -> (Vec<u8>, bool) {
     let mut bytes = Vec::new();
     let mut is_fin = false;
     for event in harness.pump_tcp(client) {
         match event {
-            MuxEvent::Headers { stream_id, payload } if stream_id == stream => {
-                bytes.extend(payload)
-            }
+            MuxEvent::Headers { stream_id, payload } if stream_id == stream => bytes.extend(payload),
             MuxEvent::Data { stream_id, payload } if stream_id == stream => {
                 client.link.mux_mut().on_bytes_consumed(
                     stream,
@@ -618,21 +538,13 @@ fn deliver_ready(harness: &mut Harness, client: &mut QuicClient) -> usize {
     count
 }
 
-fn read_quic_bytes(
-    harness: &mut Harness,
-    client: &mut QuicClient,
-    stream: StreamId,
-    len: usize,
-) -> Vec<u8> {
+fn read_quic_bytes(harness: &mut Harness, client: &mut QuicClient, stream: StreamId, len: usize) -> Vec<u8> {
     let mut received = Vec::new();
     while received.len() < len {
         let before = received.len();
         harness.pump_quic(client);
         client.drain_available(stream, &mut received);
-        assert!(
-            received.len() > before,
-            "the stream stalls at {before} bytes"
-        );
+        assert!(received.len() > before, "the stream stalls at {before} bytes");
     }
     received
 }

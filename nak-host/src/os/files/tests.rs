@@ -33,10 +33,7 @@ fn only_a_launcher_that_did_not_start_or_lacked_a_tool_lets_the_next_one_try() {
     assert_eq!(judge(LauncherOutcome::Exited(0), true), Some(Ok(())));
     let not_started = || LauncherOutcome::NotStarted("not found".to_owned());
     assert_eq!(judge(not_started(), false), None);
-    assert_eq!(
-        judge(LauncherOutcome::Exited(MISSING_TOOL_EXIT), false),
-        None
-    );
+    assert_eq!(judge(LauncherOutcome::Exited(MISSING_TOOL_EXIT), false), None);
     let reported = [
         (LauncherOutcome::Exited(1), false),
         (LauncherOutcome::Exited(2), false),

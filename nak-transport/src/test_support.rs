@@ -7,8 +7,8 @@ use rustls_pki_types::UnixTime;
 
 use nak_abi::delegation::DelegationSan;
 use nak_pack::{
-    PublisherKeyFile, build_delegation, build_delegation_with_chain, derive_pubkey,
-    parse_publisher_key_file, rotate_key,
+    PublisherKeyFile, build_delegation, build_delegation_with_chain, derive_pubkey, parse_publisher_key_file,
+    rotate_key,
 };
 
 pub const PUBLISHER_KEY: [u8; 32] = [0x11; 32];
@@ -54,10 +54,9 @@ impl TimeProvider for TestClock {
 
 impl TimeSource for TestClock {
     fn now(&self) -> SystemTime {
-        self.read_secs()
-            .map_or(UNIX_EPOCH - Duration::from_secs(1), |secs| {
-                UNIX_EPOCH + Duration::from_secs(secs)
-            })
+        self.read_secs().map_or(UNIX_EPOCH - Duration::from_secs(1), |secs| {
+            UNIX_EPOCH + Duration::from_secs(secs)
+        })
     }
 }
 

@@ -69,19 +69,14 @@ impl StartupTimer {
 
     pub fn record_call(&mut self, call: &'static str, started_ms: f64) {
         let ms = self.read_ms() - started_ms;
-        self.calls.push(CallTime {
-            call,
-            started_ms,
-            ms,
-        });
+        self.calls.push(CallTime { call, started_ms, ms });
     }
 
     pub fn merge(&mut self, other: Self) {
         self.marks.extend(other.marks);
         self.marks.sort_by(|a, b| a.ms.total_cmp(&b.ms));
         self.calls.extend(other.calls);
-        self.calls
-            .sort_by(|a, b| a.started_ms.total_cmp(&b.started_ms));
+        self.calls.sort_by(|a, b| a.started_ms.total_cmp(&b.started_ms));
     }
 
     pub fn print(&self) {
@@ -101,8 +96,7 @@ pub(crate) unsafe fn prepare(is_display_filter_wanted: bool) -> bool {
         .iter()
         .all(|variable| env::var_os(variable).is_none());
     unsafe {
-        let has_display_filter =
-            is_driver_filter_allowed && os::disable_vulkan_drivers(is_display_filter_wanted);
+        let has_display_filter = is_driver_filter_allowed && os::disable_vulkan_drivers(is_display_filter_wanted);
         disable_implicit_vulkan_layers();
         // @INVARIANT The environment writes come first because the Linux prepare can start the thread that asks rtkit
         os::prepare();
@@ -132,7 +126,8 @@ unsafe fn disable_implicit_vulkan_layers() {
     {
         return;
     }
-    // @PERF Overlay DLLs that load as implicit layers cost 2 to 6 ms in vkCreateInstance, and any of the three variables keeps them because a user who set one chose layers, RenderDoc included since it loads as an implicit layer
+    // @PERF Overlay DLLs that load as implicit layers cost 2 to 6 ms in vkCreateInstance, and any of the three variables
+    // keeps them because a user who set one chose layers, RenderDoc included since it loads as an implicit layer
     unsafe { env::set_var("VK_LOADER_LAYERS_DISABLE", "~implicit~") };
 }
 
@@ -146,18 +141,15 @@ mod os {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Graphics::Gdi::{
-        DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, EnumDisplayDevicesW,
-    };
+    use windows_sys::Win32::Graphics::Gdi::{DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, EnumDisplayDevicesW};
     use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
     use windows_sys::Win32::System::Console::{
-        ATTACH_PARENT_PROCESS, AttachConsole, ENABLE_VIRTUAL_TERMINAL_PROCESSING, FreeConsole,
-        GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE,
-        SetConsoleMode, SetStdHandle,
+        ATTACH_PARENT_PROCESS, AttachConsole, ENABLE_VIRTUAL_TERMINAL_PROCESSING, FreeConsole, GetConsoleMode,
+        GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode, SetStdHandle,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetThreadPriority,
-        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
+        GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        THREAD_PRIORITY_BELOW_NORMAL,
     };
     #[cfg(not(debug_assertions))]
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
@@ -168,8 +160,7 @@ mod os {
     const PRINTED_STREAMS: [STD_HANDLE; 2] = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
     const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
     const FILETIME_TICKS_PER_MS: f64 = 10_000.0;
-    const VULKAN_DRIVERS_BY_VENDOR: [(&str, u16); 3] =
-        [("*amd*", 0x1002), ("nv-vk*", 0x10DE), ("igvk*", 0x8086)];
+    const VULKAN_DRIVERS_BY_VENDOR: [(&str, u16); 3] = [("*amd*", 0x1002), ("nv-vk*", 0x10DE), ("igvk*", 0x8086)];
     const PCI_VENDOR_PREFIX: &str = "PCI\\VEN_";
     const VENDOR_DIGITS: usize = 4;
 
@@ -189,9 +180,11 @@ mod os {
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
     }
 
-    // @PERF The main thread runs above normal priority, because at normal priority it waits whole scheduler quanta behind the busy threads of other programs, and the threads spawned later start at normal priority
+    // @PERF The main thread runs above normal priority, because at normal priority it waits whole scheduler quanta
+    // behind the busy threads of other programs, and the threads spawned later start at normal priority
     pub(super) unsafe fn prepare() {
-        // @SAFETY GetCurrentThread returns a pseudo handle of this thread that needs no closing, and SetThreadPriority only changes its scheduling priority
+        // @SAFETY GetCurrentThread returns a pseudo handle of this thread that needs no closing, and SetThreadPriority
+        // only changes its scheduling priority
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
     }
 
@@ -212,51 +205,37 @@ mod os {
         let mut exit = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
-        let read = unsafe {
-            GetProcessTimes(
-                GetCurrentProcess(),
-                &mut creation,
-                &mut exit,
-                &mut kernel,
-                &mut user,
-            )
-        };
+        let read = unsafe { GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit, &mut kernel, &mut user) };
         if read == 0 {
             return 0.0;
         }
-        let created =
-            (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
-        let since_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
+        let created = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+        let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let now = UNIX_EPOCH_AS_FILETIME + (since_epoch.as_nanos() / 100) as u64;
         now.saturating_sub(created) as f64 / FILETIME_TICKS_PER_MS
     }
 
-    // The release nak is a GUI program, so it joins the console of the shell that started it only for the text it prints right before it exits, because a console held while the window lives would close nak on Ctrl+C
+    // The release nak is a GUI program, so it joins the console of the shell that started it only for the text it
+    // prints right before it exits, because a console held while the window lives would close nak on Ctrl+C
     fn attach_and_print(print: impl FnOnce(bool)) -> bool {
-        // @SAFETY GetStdHandle and GetFileType only read the standard handles of this process, and a failed AttachConsole leaves the process as it was
+        // @SAFETY GetStdHandle and GetFileType only read the standard handles of this process, and a failed
+        // AttachConsole leaves the process as it was
         let (originals, is_redirected, is_attached) = unsafe {
             let originals = PRINTED_STREAMS.map(|stream| GetStdHandle(stream));
             let is_redirected = originals.map(|handle| {
-                !handle.is_null()
-                    && handle != INVALID_HANDLE_VALUE
-                    && GetFileType(handle) != FILE_TYPE_UNKNOWN
+                !handle.is_null() && handle != INVALID_HANDLE_VALUE && GetFileType(handle) != FILE_TYPE_UNKNOWN
             });
             let is_attached = AttachConsole(ATTACH_PARENT_PROCESS) != 0;
             (originals, is_redirected, is_attached)
         };
-        let console = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(CONSOLE_OUTPUT)
-            .ok();
+        let console = OpenOptions::new().read(true).write(true).open(CONSOLE_OUTPUT).ok();
         let mut original_mode = None;
         let mut has_vt = true;
         if let Some(console) = &console {
             let handle = console.as_raw_handle();
             let mut mode = 0;
-            // @SAFETY The CONOUT$ handle stays open until the standard handles point back at the originals, and the mode calls read and write one u32
+            // @SAFETY The CONOUT$ handle stays open until the standard handles point back at the originals, and the mode
+            // calls read and write one u32
             unsafe {
                 for (stream, is_redirected) in PRINTED_STREAMS.into_iter().zip(is_redirected) {
                     if !is_redirected {
@@ -274,7 +253,8 @@ mod os {
         print(has_vt);
         let _ = io::stdout().flush();
         let _ = io::stderr().flush();
-        // The console belongs to the parent shell, so its mode goes back, and the standard handles with it, before the console is freed
+        // The console belongs to the parent shell, so its mode goes back, and the standard handles with it,
+        // before the console is freed
         if let Some(console) = console {
             // @SAFETY The CONOUT$ handle is still open, and the originals are the standard handles this process had on entry
             unsafe {
@@ -297,14 +277,7 @@ mod os {
     fn show_failure(message: &str) {
         let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
         let caption: Vec<u16> = "nak".encode_utf16().chain([0]).collect();
-        unsafe {
-            MessageBoxW(
-                ptr::null_mut(),
-                text.as_ptr(),
-                caption.as_ptr(),
-                MB_OK | MB_ICONERROR,
-            )
-        };
+        unsafe { MessageBoxW(ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONERROR) };
     }
 
     #[cfg(debug_assertions)]
@@ -322,9 +295,7 @@ mod os {
             ..DISPLAY_DEVICEW::default()
         };
         // @SAFETY A null device name asks for the adapters, and each call writes one DISPLAY_DEVICEW whose cb holds its size
-        while unsafe { EnumDisplayDevicesW(ptr::null(), adapters.len() as u32, &mut device, 0) }
-            != 0
-        {
+        while unsafe { EnumDisplayDevicesW(ptr::null(), adapters.len() as u32, &mut device, 0) } != 0 {
             let id = &device.DeviceID;
             let len = id.iter().position(|&unit| unit == 0).unwrap_or(id.len());
             adapters.push(DisplayAdapter {
@@ -341,10 +312,7 @@ mod os {
                 .iter()
                 .any(|adapter| adapter.vendor == Some(vendor) && adapter.is_attached)
         };
-        if !VULKAN_DRIVERS_BY_VENDOR
-            .iter()
-            .any(|&(_, vendor)| is_attached(vendor))
-        {
+        if !VULKAN_DRIVERS_BY_VENDOR.iter().any(|&(_, vendor)| is_attached(vendor)) {
             return Vec::new();
         }
         VULKAN_DRIVERS_BY_VENDOR
@@ -356,8 +324,7 @@ mod os {
 
     fn parse_vendor(device_id: &str) -> Option<u16> {
         let prefix = device_id.get(..PCI_VENDOR_PREFIX.len())?;
-        let digits =
-            device_id.get(PCI_VENDOR_PREFIX.len()..PCI_VENDOR_PREFIX.len() + VENDOR_DIGITS)?;
+        let digits = device_id.get(PCI_VENDOR_PREFIX.len()..PCI_VENDOR_PREFIX.len() + VENDOR_DIGITS)?;
         if !prefix.eq_ignore_ascii_case(PCI_VENDOR_PREFIX) {
             return None;
         }
@@ -384,19 +351,13 @@ mod os {
             let rtx_display = [build_adapter(NVIDIA, true), build_adapter(AMD, false)];
             assert_eq!(find_idle_vulkan_drivers(&rtx_display), ["*amd*", "igvk*"]);
             let motherboard_display = [build_adapter(NVIDIA, false), build_adapter(AMD, true)];
-            assert_eq!(
-                find_idle_vulkan_drivers(&motherboard_display),
-                ["nv-vk*", "igvk*"]
-            );
+            assert_eq!(find_idle_vulkan_drivers(&motherboard_display), ["nv-vk*", "igvk*"]);
         }
 
         #[test]
         fn a_vendor_keeps_its_driver_while_any_of_its_cards_drives_a_display() {
             let apu_and_radeon = [build_adapter(AMD, false), build_adapter(AMD, true)];
-            assert_eq!(
-                find_idle_vulkan_drivers(&apu_and_radeon),
-                ["nv-vk*", "igvk*"]
-            );
+            assert_eq!(find_idle_vulkan_drivers(&apu_and_radeon), ["nv-vk*", "igvk*"]);
             let two_displays = [build_adapter(NVIDIA, true), build_adapter(AMD, true)];
             assert_eq!(find_idle_vulkan_drivers(&two_displays), ["igvk*"]);
         }
@@ -414,10 +375,7 @@ mod os {
 
         #[test]
         fn the_vendor_is_read_from_a_pci_device_id_in_either_case() {
-            assert_eq!(
-                parse_vendor("PCI\\VEN_10DE&DEV_2488&SUBSYS_00000000"),
-                Some(NVIDIA)
-            );
+            assert_eq!(parse_vendor("PCI\\VEN_10DE&DEV_2488&SUBSYS_00000000"), Some(NVIDIA));
             assert_eq!(parse_vendor("pci\\ven_1002&dev_13c0"), Some(AMD));
             assert_eq!(parse_vendor("ROOT\\BasicDisplay"), None);
             assert_eq!(parse_vendor("PCI\\VEN_"), None);
@@ -468,11 +426,7 @@ mod os {
         // the stack
         unsafe {
             libc::sched_setscheduler(0, libc::SCHED_BATCH, &batch);
-            libc::setpriority(
-                libc::PRIO_PROCESS,
-                libc::gettid() as libc::id_t,
-                LOWERED_THREAD_NICE,
-            );
+            libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, LOWERED_THREAD_NICE);
         }
     }
 
@@ -485,8 +439,7 @@ mod os {
         let Some(connectors_by_kernel_driver) = read_gpu_kernel_drivers() else {
             return false;
         };
-        let disabled =
-            find_disabled_vulkan_drivers(&connectors_by_kernel_driver, is_display_filter_wanted);
+        let disabled = find_disabled_vulkan_drivers(&connectors_by_kernel_driver, is_display_filter_wanted);
         let manifests = [disabled.absent.as_slice(), disabled.idle.as_slice()].concat();
         if !manifests.is_empty() {
             unsafe { env::set_var(DRIVER_FILTER_VARIABLE, manifests.join(",")) };
@@ -495,11 +448,9 @@ mod os {
     }
 
     pub(super) fn read_process_age_ms() -> f64 {
-        let mut now = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // The start time in /proc/self/stat has CLK_TCK resolution, 10 ms on Debian, so the age at main is the CPU time charged to the process since fork, 0.2 to 0.5 ms above the wall time on a warm start
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // The start time in /proc/self/stat has CLK_TCK resolution, 10 ms on Debian, so the age at main is the CPU time
+        // charged to the process since fork, 0.2 to 0.5 ms above the wall time on a warm start
         if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut now) } != 0 {
             return 0.0;
         }
@@ -541,7 +492,8 @@ mod os {
             return;
         }
         let highest = FILE_TABLE_SLOTS.min(limit.rlim_cur).saturating_sub(1) as libc::c_int;
-        // @PERF Growing the file table to 1024 slots while main is the only thread spares the 36 ms expand_files RCU stall that hits when the Vulkan loader opens many files during vkCreateInstance
+        // @PERF Growing the file table to 1024 slots while main is the only thread spares the 36 ms expand_files RCU
+        // stall that hits when the Vulkan loader opens many files during vkCreateInstance
         unsafe {
             let copy = libc::fcntl(null.as_raw_fd(), libc::F_DUPFD_CLOEXEC, highest);
             if copy >= 0 {
@@ -631,9 +583,7 @@ mod os {
             }
         }
         if Path::new("/sys/module/nvidia").exists() {
-            connectors_by_kernel_driver
-                .entry("nvidia".to_owned())
-                .or_default();
+            connectors_by_kernel_driver.entry("nvidia".to_owned()).or_default();
         }
         connectors_by_kernel_driver
             .keys()
@@ -647,9 +597,8 @@ mod os {
 
     fn is_device_node(name: &str) -> bool {
         ["card", "renderD"].iter().any(|prefix| {
-            name.strip_prefix(prefix).is_some_and(|number| {
-                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-            })
+            name.strip_prefix(prefix)
+                .is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
         })
     }
 
@@ -674,8 +623,7 @@ mod os {
             has_any: false,
             has_active: false,
         };
-        const ABSENT_BESIDE_NVIDIA_AND_AMD: [&str; 4] =
-            ["*intel*", "*nouveau*", "*virtio*", "*gfxstream*"];
+        const ABSENT_BESIDE_NVIDIA_AND_AMD: [&str; 4] = ["*intel*", "*nouveau*", "*virtio*", "*gfxstream*"];
 
         fn build_kernel_drivers<const N: usize>(
             kernel_drivers: [(&str, Connectors); N],
@@ -699,8 +647,7 @@ mod os {
 
         #[test]
         fn a_kernel_driver_without_connectors_never_counts_as_idle() {
-            let nvidia_without_modeset =
-                build_kernel_drivers([("nvidia", UNKNOWN), ("amdgpu", ACTIVE)]);
+            let nvidia_without_modeset = build_kernel_drivers([("nvidia", UNKNOWN), ("amdgpu", ACTIVE)]);
             let disabled = find_disabled_vulkan_drivers(&nvidia_without_modeset, true);
             assert_eq!(disabled.idle, ["*lvp*"]);
         }
@@ -721,10 +668,7 @@ mod os {
         fn a_virtual_machine_display_keeps_its_driver_and_drops_lavapipe() {
             let virtual_machine = build_kernel_drivers([("virtio_gpu", ACTIVE)]);
             let disabled = find_disabled_vulkan_drivers(&virtual_machine, true);
-            assert_eq!(
-                disabled.absent,
-                ["*intel*", "*radeon*", "*nouveau*", "*nvidia*"]
-            );
+            assert_eq!(disabled.absent, ["*intel*", "*radeon*", "*nouveau*", "*nvidia*"]);
             assert_eq!(disabled.idle, ["*lvp*"]);
         }
 
@@ -736,8 +680,8 @@ mod os {
                 // @SAFETY These calls read the scheduling of this thread
                 let tid = unsafe { libc::gettid() } as libc::id_t;
                 let policy_before = unsafe { libc::sched_getscheduler(0) };
-                let is_untouched = policy_before == libc::SCHED_OTHER
-                    && unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) } == 0;
+                let is_untouched =
+                    policy_before == libc::SCHED_OTHER && unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) } == 0;
                 raise_main_thread();
                 let policy_after = unsafe { libc::sched_getscheduler(0) };
                 if is_untouched {

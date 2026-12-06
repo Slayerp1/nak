@@ -90,12 +90,7 @@ impl UdpPort {
         &mut self,
         recv_buffer: &mut [u8],
         max_batches: usize,
-        mut on_datagram: impl FnMut(
-            SocketAddr,
-            Option<IpAddr>,
-            Option<quinn_proto::EcnCodepoint>,
-            BytesMut,
-        ),
+        mut on_datagram: impl FnMut(SocketAddr, Option<IpAddr>, Option<quinn_proto::EcnCodepoint>, BytesMut),
     ) -> UdpRecvOutcome {
         let mut slices: Vec<IoSliceMut<'_>> = recv_buffer
             .chunks_mut(UDP_RECV_SLICE_SIZE)
@@ -104,10 +99,9 @@ impl UdpPort {
         let mut metas = [RecvMeta::default(); BATCH_SIZE];
         let mut batches = 0;
         while batches < max_batches {
-            let received = self.socket.try_io(|| {
-                self.state
-                    .recv(UdpSockRef::from(&self.socket), &mut slices, &mut metas)
-            });
+            let received = self
+                .socket
+                .try_io(|| self.state.recv(UdpSockRef::from(&self.socket), &mut slices, &mut metas));
             let count = match received {
                 Ok(count) => count,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
@@ -118,9 +112,7 @@ impl UdpPort {
             };
             batches += 1;
             for (meta, slice) in metas.iter().zip(&slices).take(count) {
-                let ecn = meta
-                    .ecn
-                    .and_then(|ecn| quinn_proto::EcnCodepoint::from_bits(ecn as u8));
+                let ecn = meta.ecn.and_then(|ecn| quinn_proto::EcnCodepoint::from_bits(ecn as u8));
                 let slots = &mut self.datagram_slots;
                 split_datagrams(&slice[..meta.len], meta.stride, slots, |datagram| {
                     on_datagram(meta.addr, meta.dst_ip, ecn, datagram);
@@ -148,9 +140,7 @@ impl UdpPort {
                 // @INVARIANT `quinn-udp 0.6.3` on Windows enables USO at bind time without resetting `max_gso_segments`
                 // when an adapter rejects segmented sends, so fall back to single datagrams on GSO errors
                 if self.is_gso_error(&error)
-                    && let Some(seg) = transmit
-                        .segment_size
-                        .filter(|&seg| seg > 0 && seg < bytes.len())
+                    && let Some(seg) = transmit.segment_size.filter(|&seg| seg > 0 && seg < bytes.len())
                 {
                     self.gso_segments = 1;
                     return self.send_segments(&transmit, bytes, seg);
@@ -186,13 +176,7 @@ impl UdpPort {
             error.kind() == ErrorKind::InvalidInput
                 || matches!(
                     error.raw_os_error(),
-                    Some(
-                        ERROR_INVALID_PARAMETER
-                            | WSAEINVAL
-                            | WSAEMSGSIZE
-                            | WSAENOPROTOOPT
-                            | WSAEOPNOTSUPP
-                    )
+                    Some(ERROR_INVALID_PARAMETER | WSAEINVAL | WSAEMSGSIZE | WSAENOPROTOOPT | WSAEOPNOTSUPP)
                 )
         }
         #[cfg(not(any(unix, windows)))]
@@ -201,12 +185,7 @@ impl UdpPort {
         }
     }
 
-    fn send_segments(
-        &mut self,
-        transmit: &quinn_proto::Transmit,
-        bytes: &[u8],
-        seg: usize,
-    ) -> bool {
+    fn send_segments(&mut self, transmit: &quinn_proto::Transmit, bytes: &[u8], seg: usize) -> bool {
         let mut offset = 0;
         while offset < bytes.len() {
             let chunk = &bytes[offset..(offset + seg).min(bytes.len())];
@@ -247,10 +226,8 @@ impl UdpPort {
             segment_size: transmit.segment_size,
             src_ip: transmit.src_ip,
         };
-        self.socket.try_io(|| {
-            self.state
-                .try_send(UdpSockRef::from(&self.socket), &udp_transmit)
-        })
+        self.socket
+            .try_io(|| self.state.try_send(UdpSockRef::from(&self.socket), &udp_transmit))
     }
 }
 
@@ -326,20 +303,14 @@ fn build_interest(wants_writable: bool) -> Interest {
     }
 }
 
-fn split_datagrams(
-    batch: &[u8],
-    stride: usize,
-    slots: &mut DatagramSlots,
-    mut on_datagram: impl FnMut(BytesMut),
-) {
+fn split_datagrams(batch: &[u8], stride: usize, slots: &mut DatagramSlots, mut on_datagram: impl FnMut(BytesMut)) {
     for datagram in batch.chunks(stride.max(1)) {
         on_datagram(slots.copy(datagram));
     }
 }
 
 fn is_lost_datagram(error: &io::Error) -> bool {
-    error.kind() == ErrorKind::ConnectionReset
-        || (cfg!(windows) && error.raw_os_error() == Some(WSAENETRESET))
+    error.kind() == ErrorKind::ConnectionReset || (cfg!(windows) && error.raw_os_error() == Some(WSAENETRESET))
 }
 
 #[cfg(test)]

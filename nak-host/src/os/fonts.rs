@@ -69,12 +69,8 @@ mod os {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
-    use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-    };
-    use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
-    };
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY};
     use windows_sys::core::{GUID, HRESULT};
 
     use super::{FaceStyle, FontFile};
@@ -85,8 +81,7 @@ mod os {
     const IID_UNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
     const IID_TEXT_ANALYSIS_SOURCE: GUID = GUID::from_u128(0x688e1a58_5094_47c8_adc8_fbcea60ae92b);
     const IID_FACTORY_2: GUID = GUID::from_u128(0x0439fc60_ca44_4994_8dee_3a9af7b732ec);
-    const IID_LOCAL_FONT_FILE_LOADER: GUID =
-        GUID::from_u128(0xb2d9f3ec_c9fe_4a11_a2ec_d86208f7c0a2);
+    const IID_LOCAL_FONT_FILE_LOADER: GUID = GUID::from_u128(0xb2d9f3ec_c9fe_4a11_a2ec_d86208f7c0a2);
     const S_OK: HRESULT = 0;
     const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as HRESULT;
     const LOCALE_NAME_MAX_LENGTH: usize = 85;
@@ -129,8 +124,7 @@ mod os {
 
     type CreateFactory = unsafe extern "system" fn(u32, *const GUID, *mut *mut c_void) -> HRESULT;
     type ReadObject = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
-    type QueryInterface =
-        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+    type QueryInterface = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
     type ReadValue = unsafe extern "system" fn(*mut c_void) -> u32;
     type MapCharacters = unsafe extern "system" fn(
         *mut c_void,
@@ -147,14 +141,10 @@ mod os {
         *mut f32,
     ) -> HRESULT;
     type ReadFiles = unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut c_void) -> HRESULT;
-    type ReadReferenceKey =
-        unsafe extern "system" fn(*mut c_void, *mut *const c_void, *mut u32) -> HRESULT;
-    type ReadPathLength =
-        unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut u32) -> HRESULT;
-    type ReadPath =
-        unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut u16, u32) -> HRESULT;
-    type SourceText =
-        unsafe extern "system" fn(*mut AnalysisSource, u32, *mut *const u16, *mut u32) -> HRESULT;
+    type ReadReferenceKey = unsafe extern "system" fn(*mut c_void, *mut *const c_void, *mut u32) -> HRESULT;
+    type ReadPathLength = unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut u32) -> HRESULT;
+    type ReadPath = unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut u16, u32) -> HRESULT;
+    type SourceText = unsafe extern "system" fn(*mut AnalysisSource, u32, *mut *const u16, *mut u32) -> HRESULT;
 
     pub(super) fn find_font_file(codepoint: u32, style: FaceStyle) -> Option<FontFile> {
         let fallback = SYSTEM_FALLBACK.get_or_init(create_fallback).as_ref()?;
@@ -175,14 +165,7 @@ mod os {
         // @SAFETY A read only view of an open file of `len` bytes. The handles of the file and of the mapping close once
         // the view is mapped, which keeps the view, and the share mode lets the file be renamed, replaced or deleted
         unsafe {
-            let mapping = CreateFileMappingW(
-                file.as_raw_handle(),
-                ptr::null(),
-                PAGE_READONLY,
-                0,
-                0,
-                ptr::null(),
-            );
+            let mapping = CreateFileMappingW(file.as_raw_handle(), ptr::null(), PAGE_READONLY, 0, 0, ptr::null());
             if mapping.is_null() {
                 return None;
             }
@@ -284,8 +267,7 @@ mod os {
                 }
                 let loader = file.read_object(GET_LOADER_SLOT)?;
                 let local_loader = loader.query_interface(&IID_LOCAL_FONT_FILE_LOADER)?;
-                let read_path_len: ReadPathLength =
-                    local_loader.read_method(GET_FILE_PATH_LENGTH_SLOT);
+                let read_path_len: ReadPathLength = local_loader.read_method(GET_FILE_PATH_LENGTH_SLOT);
                 let mut path_len = 0u32;
                 if read_path_len(local_loader.0, key, key_size, &raw mut path_len) < 0 {
                     return None;
@@ -293,14 +275,7 @@ mod os {
                 let path_capacity = path_len.checked_add(1)?;
                 let mut path = vec![0u16; path_capacity as usize];
                 let read_path: ReadPath = local_loader.read_method(GET_FILE_PATH_SLOT);
-                if read_path(
-                    local_loader.0,
-                    key,
-                    key_size,
-                    path.as_mut_ptr(),
-                    path_capacity,
-                ) < 0
-                {
+                if read_path(local_loader.0, key, key_size, path.as_mut_ptr(), path_capacity) < 0 {
                     return None;
                 }
                 path.truncate(path_len as usize);
@@ -372,11 +347,7 @@ mod os {
         // @SAFETY The library name ends in a null, the procedure has the signature of DWriteCreateFactory, the out
         // pointers outlive the calls, and the locale buffer holds the length it is given
         unsafe {
-            let library = LoadLibraryExW(
-                library_name.as_ptr(),
-                ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            );
+            let library = LoadLibraryExW(library_name.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
             if library.is_null() {
                 return None;
             }
@@ -424,8 +395,7 @@ mod os {
     }
 
     fn is_same_guid(left: &GUID, right: &GUID) -> bool {
-        (left.data1, left.data2, left.data3, left.data4)
-            == (right.data1, right.data2, right.data3, right.data4)
+        (left.data1, left.data2, left.data3, left.data4) == (right.data1, right.data2, right.data3, right.data4)
     }
 
     // @SAFETY DirectWrite calls the methods of the source with the source it was given and with valid out pointers
@@ -629,27 +599,20 @@ mod os {
             // @SAFETY Every pattern and charset is destroyed by its guard, the charset after the pattern copied it, and
             // the values read from the match belong to it and are copied before its guard drops
             unsafe {
-                let pattern =
-                    Pattern::new((functions.pattern_create)(), functions.pattern_destroy)?;
+                let pattern = Pattern::new((functions.pattern_create)(), functions.pattern_destroy)?;
                 let charset = (functions.charset_create)();
                 if charset.is_null() {
                     return None;
                 }
-                let has_pattern = (functions.pattern_add_string)(
-                    pattern.0,
-                    FC_FAMILY.as_ptr(),
-                    family.as_ptr().cast(),
-                ) != 0
+                let has_pattern = (functions.pattern_add_string)(pattern.0, FC_FAMILY.as_ptr(), family.as_ptr().cast())
+                    != 0
                     && (functions.pattern_add_integer)(pattern.0, FC_WEIGHT.as_ptr(), weight) != 0
                     && (functions.pattern_add_integer)(pattern.0, FC_SLANT.as_ptr(), slant) != 0
                     && (functions.pattern_add_bool)(pattern.0, FC_OUTLINE.as_ptr(), FC_TRUE) != 0
                     && (functions.charset_add_char)(charset, codepoint) != 0
-                    && (functions.pattern_add_charset)(pattern.0, FC_CHARSET.as_ptr(), charset)
-                        != 0;
+                    && (functions.pattern_add_charset)(pattern.0, FC_CHARSET.as_ptr(), charset) != 0;
                 (functions.charset_destroy)(charset);
-                if !has_pattern
-                    || (functions.config_substitute)(self.config, pattern.0, FC_MATCH_PATTERN) == 0
-                {
+                if !has_pattern || (functions.config_substitute)(self.config, pattern.0, FC_MATCH_PATTERN) == 0 {
                     return None;
                 }
                 (functions.default_substitute)(pattern.0);
@@ -659,20 +622,14 @@ mod os {
                     functions.pattern_destroy,
                 )?;
                 let mut covered = ptr::null_mut();
-                if (functions.pattern_get_charset)(
-                    found.0,
-                    FC_CHARSET.as_ptr(),
-                    0,
-                    &raw mut covered,
-                ) != FC_RESULT_MATCH
+                if (functions.pattern_get_charset)(found.0, FC_CHARSET.as_ptr(), 0, &raw mut covered) != FC_RESULT_MATCH
                     || covered.is_null()
                     || (functions.charset_has_char)(covered, codepoint) == 0
                 {
                     return None;
                 }
                 let mut file = ptr::null();
-                if (functions.pattern_get_string)(found.0, FC_FILE.as_ptr(), 0, &raw mut file)
-                    != FC_RESULT_MATCH
+                if (functions.pattern_get_string)(found.0, FC_FILE.as_ptr(), 0, &raw mut file) != FC_RESULT_MATCH
                     || file.is_null()
                 {
                     return None;
@@ -681,19 +638,10 @@ mod os {
                 let mut index = 0;
                 (functions.pattern_get_integer)(found.0, FC_INDEX.as_ptr(), 0, &raw mut index);
                 let mut is_emboldened = 0;
-                (functions.pattern_get_bool)(
-                    found.0,
-                    FC_EMBOLDEN.as_ptr(),
-                    0,
-                    &raw mut is_emboldened,
-                );
+                (functions.pattern_get_bool)(found.0, FC_EMBOLDEN.as_ptr(), 0, &raw mut is_emboldened);
                 let mut matrix: *const FcMatrix = ptr::null();
-                let skew = if (functions.pattern_get_matrix)(
-                    found.0,
-                    FC_MATRIX.as_ptr(),
-                    0,
-                    &raw mut matrix,
-                ) == FC_RESULT_MATCH
+                let skew = if (functions.pattern_get_matrix)(found.0, FC_MATRIX.as_ptr(), 0, &raw mut matrix)
+                    == FC_RESULT_MATCH
                     && !matrix.is_null()
                     && (*matrix).xy.is_finite()
                 {
@@ -810,8 +758,7 @@ mod tests {
     use super::*;
 
     const SAMPLE_CODEPOINTS: [u32; 12] = [
-        0x4E2D, 0x3042, 0xD55C, 0x0531, 0x10D0, 0x222E, 0x2135, 0x2713, 0x2603, 0x20BF, 0x1D538,
-        0x10FFFF,
+        0x4E2D, 0x3042, 0xD55C, 0x0531, 0x10D0, 0x222E, 0x2135, 0x2713, 0x2603, 0x20BF, 0x1D538, 0x10FFFF,
     ];
 
     // Catches an answer from the wrong face of a collection or a font that lacks the character, which draws the tofu or
@@ -845,9 +792,7 @@ mod tests {
         let directory = env::temp_dir().join(format!("nak-fonts-{}", process::id()));
         fs::create_dir_all(&directory).unwrap();
         let path = directory.join("font.bin");
-        let bytes: Vec<u8> = (0..70_000u32)
-            .map(|index| (index * 31 % 251) as u8)
-            .collect();
+        let bytes: Vec<u8> = (0..70_000u32).map(|index| (index * 31 % 251) as u8).collect();
         fs::write(&path, &bytes).unwrap();
         let empty = directory.join("empty.bin");
         fs::write(&empty, b"").unwrap();

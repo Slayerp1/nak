@@ -16,33 +16,31 @@ use crate::renderer::{ImageTable, MAX_KEPT_BYTES};
 use crate::sandbox::test_support::test_header;
 use crate::scale::{CQ_PROGRESS_ONE, ZOOM_STEPS, compose_scale};
 use crate::scroll::{
-    HORIZONTAL, LANDED_AXIS, SCROLLBAR_BAND_PX, SavedScroll, ScrollOffset, ScrollTarget,
-    THUMB_HOT_FILL, THUMB_REST_FILL, VERTICAL,
+    HORIZONTAL, LANDED_AXIS, SCROLLBAR_BAND_PX, SavedScroll, ScrollOffset, ScrollTarget, THUMB_HOT_FILL,
+    THUMB_REST_FILL, VERTICAL,
 };
 use crate::settings::SettingsState;
 use crate::text_edit::TextEdit;
 use crate::view::image_decodes::ImageDecodes;
 use nak_abi::element::{
-    A11Y_BUSY, A11Y_DISABLED, A11Y_EXPANDED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED,
-    BORDER_BOTTOM, BORDER_LEFT, BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED,
-    CURSOR_POINTER, EXT_IMAGE_BLOCK_WORDS, EXT_LINK, EXT_LINK_BLOCK_WORDS,
-    EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS,
-    PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK,
-    ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, TEXT_INPUT_HEADER_SIZE,
-    WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
+    A11Y_BUSY, A11Y_DISABLED, A11Y_EXPANDED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, BORDER_BOTTOM, BORDER_LEFT,
+    BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, EXT_IMAGE_BLOCK_WORDS, EXT_LINK,
+    EXT_LINK_BLOCK_WORDS, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS,
+    PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP,
+    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, TEXT_INPUT_HEADER_SIZE, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ACTIVE_BITS, max_watch_entries};
 use nak_abi::icon;
 use nak_abi::nak_file::{NakHeader, SectionLayout};
 use nak_abi::queue::{
-    OP_ACTION, OP_CANCEL, OP_NAVIGATE_ROUTE, OP_QUERY, OP_SCROLL_INTO_VIEW, OP_STREAM_OPEN,
-    OP_STREAM_READ, SQE_NO_0RTT, SQE_QUIC_ONLY, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe,
+    OP_ACTION, OP_CANCEL, OP_NAVIGATE_ROUTE, OP_QUERY, OP_SCROLL_INTO_VIEW, OP_STREAM_OPEN, OP_STREAM_READ,
+    SQE_NO_0RTT, SQE_QUIC_ONLY, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe,
 };
 use nak_abi::wire::{MAX_SQE_META_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
 use nak_ui::{
-    BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE,
-    IntoStyle, MAX_EXT_INDEX_RECORDS, Paint, ScrollAlign, Style, Theme, Tone, Variant, id, item_id,
-    item_index, slider_permille_from_pointer, with_alpha,
+    BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle,
+    MAX_EXT_INDEX_RECORDS, Paint, ScrollAlign, Style, Theme, Tone, Variant, id, item_id, item_index,
+    slider_permille_from_pointer, with_alpha,
 };
 
 const CENTER_MAIN: u32 = ALIGN_CENTER << MAIN_ALIGN_SHIFT;
@@ -303,11 +301,7 @@ impl GlyphBitmaps for DeterministicAtlas {
         Some(GlyphBitmap {
             bearing_x: 0,
             bearing_y: ((fs * 4) / 5) as i16,
-            width: if is_space {
-                0
-            } else {
-                ((fs * 6 + 9) / 10) as u16
-            },
+            width: if is_space { 0 } else { ((fs * 6 + 9) / 10) as u16 },
             height: if is_space { 0 } else { fs as u16 },
             atlas_offset: 64 + ((subpixel_phase as u32) & 3) * 16,
         })
@@ -376,12 +370,7 @@ pub(crate) fn scroll_root(solver: &LayoutSolver, scroll_y: i32) -> ScrollStates 
 
 /// A page of a box, a list with `list_flags` of `rows` rows of 900 by 40 px in a box of 600 by 300 px with the id
 /// `SCROLLED_LIST` when `has_list` holds, and a box of 2000 px, under a root with `root_flags`.
-pub(crate) fn build_list_frame(
-    rows: usize,
-    has_list: bool,
-    root_flags: u32,
-    list_flags: u32,
-) -> Vec<UiElement> {
+pub(crate) fn build_list_frame(rows: usize, has_list: bool, root_flags: u32, list_flags: u32) -> Vec<UiElement> {
     let element = |parent_idx: u32, width: u16, height: u16| UiElement {
         parent_idx,
         width,
@@ -443,11 +432,7 @@ pub(crate) fn collect_subtree(solver: &LayoutSolver, root: usize) -> Vec<usize> 
     subtree.split_off(1)
 }
 
-pub(crate) fn has_cut_line(
-    solver: &LayoutSolver,
-    index: usize,
-    metrics: &mut impl FontMetrics,
-) -> bool {
+pub(crate) fn has_cut_line(solver: &LayoutSolver, index: usize, metrics: &mut impl FontMetrics) -> bool {
     let inner_w = solver.get_solved_nodes()[index].inner_w;
     let mut is_cut = false;
     solver.for_each_visible_element_line(index, metrics, |size, line| {
@@ -465,18 +450,14 @@ impl LayoutSolver {
         images: &mut EncodedImages,
     ) -> Result<(), LayoutError> {
         let mut frame = mem::take(&mut self.frame);
-        let result =
-            frame.capture_and_validate_pass0(arena, viewport, images, &mut SqeList::default());
+        let result = frame.capture_and_validate_pass0(arena, viewport, images, &mut SqeList::default());
         self.swap_frame(&mut frame);
         result
     }
 
     /// The width and the height of the pixels of the picture `index`.
     pub(crate) fn read_pixels_size(&self, index: usize) -> [u32; 2] {
-        self.frame
-            .read_image_size(index)
-            .src
-            .map(|side| side as u32)
+        self.frame.read_image_size(index).src.map(|side| side as u32)
     }
 }
 
@@ -545,12 +526,7 @@ impl TestArena {
         elements: &[UiElement],
         frame_bytes_used: u32,
     ) -> Result<(), LayoutError> {
-        self.capture_with_images(
-            solver,
-            elements,
-            frame_bytes_used,
-            &mut EncodedImages::default(),
-        )
+        self.capture_with_images(solver, elements, frame_bytes_used, &mut EncodedImages::default())
     }
 
     pub(crate) fn capture_with_images(
@@ -615,8 +591,7 @@ pub(crate) struct HostFrame {
 
 impl HostFrame {
     pub(crate) fn capture(&mut self, solver: &mut LayoutSolver) -> Result<(), LayoutError> {
-        self.arena
-            .capture(solver, &self.elements, self.frame_bytes_used)
+        self.arena.capture(solver, &self.elements, self.frame_bytes_used)
     }
 }
 
@@ -756,9 +731,7 @@ fn measure_fluid_titles(title: &str, style_count: u16, view_ws: [i32; 2], name: 
                 .cq_font_size(12 + step, 16 + step)
                 .cq_linear()
         };
-        let titles: Vec<Style> = (0..style_count)
-            .map(|step| ui.bake(title_style(step)))
-            .collect();
+        let titles: Vec<Style> = (0..style_count).map(|step| ui.bake(title_style(step))).collect();
         for index in 0..10_000 {
             ui.container(card, |ui| {
                 ui.text(titles[index % titles.len()], title);
@@ -863,63 +836,52 @@ fn build_layout_tour(solver: &mut LayoutSolver) {
     let mut ui = solver.begin_host_frame(0);
     let field = ui.style_text_field(FIELD);
     let area = ui.style_text_area(OTHER_FIELD).h(32);
-    ui.container(
-        Style::new().col().scroll_y().pad(8).gap(8).bg(HOST_ROOT_BG),
-        |ui| {
-            ui.container(Style::new().row().expand_w().gap(8), |ui| {
-                ui.element(Style::new().w(16).h(16).bg(HOST_ROOT_BG));
-                ui.text(text.wrap().expand_w(), &words);
-                let card = Style::new()
-                    .row()
-                    .pad(4)
-                    .bg(HOST_ROOT_BG)
-                    .id(CARD)
-                    .takes_pointer();
-                ui.container(
-                    card.hover(Paint::new().border(PAINT_BORDER, 2).shadow(6)),
-                    |ui| {
-                        ui.button(CARD_BUTTON, "go", Variant::Primary);
-                    },
-                );
+    ui.container(Style::new().col().scroll_y().pad(8).gap(8).bg(HOST_ROOT_BG), |ui| {
+        ui.container(Style::new().row().expand_w().gap(8), |ui| {
+            ui.element(Style::new().w(16).h(16).bg(HOST_ROOT_BG));
+            ui.text(text.wrap().expand_w(), &words);
+            let card = Style::new().row().pad(4).bg(HOST_ROOT_BG).id(CARD).takes_pointer();
+            ui.container(card.hover(Paint::new().border(PAINT_BORDER, 2).shadow(6)), |ui| {
+                ui.button(CARD_BUTTON, "go", Variant::Primary);
             });
-            let wrap_row = Style::new().row().wrap().center_main().expand_w().gap(8);
-            ui.container(wrap_row, |ui| {
-                for width in [120, 90, 150, 60] {
-                    ui.element(Style::new().w(width).h(width / 3).bg(HOST_ROOT_BG));
-                }
-            });
-            ui.container(Style::new().masonry().expand_w().gap(8), |ui| {
-                for height in [40, 20, 30, 50] {
-                    ui.element(Style::new().w(100).expand_w().h(height).bg(HOST_ROOT_BG));
-                }
-            });
-            ui.container(Style::new().col().center_cross().h(120).gap(4), |ui| {
-                ui.element(Style::new().expand_h().w(50).bg(HOST_ROOT_BG));
-                ui.text(text, "between");
-                ui.element(Style::new().expand_h().w(30).bg(HOST_ROOT_BG));
-            });
-            ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
-                ui.text(text, "name");
-                ui.text_field_copy(field, "a field of one line");
-            });
-            ui.text_field_copy(area, &words);
-            ui.pixels(Style::new(), &[], 64, 32);
-            ui.container(Style::new().row().expand_w().gap(8), |ui| {
-                for permille in [333, 250] {
-                    ui.element(Style::new().w_permille(permille).h(12).bg(HOST_ROOT_BG));
-                }
-                ui.element(Style::new().expand_w().h(12).bg(HOST_ROOT_BG));
-            });
-            let corner = Style::new().overlay().anchor_right().w(30).h(30);
-            ui.element(corner.bg(HOST_ROOT_BG));
-            let band = Style::new().overlay().anchor_center_y().expand_w().h(20);
-            ui.element(band.bg(HOST_ROOT_BG));
-            ui.container(Style::new().row().gap(8), |ui| {
-                ui.text(text.wrap(), &words);
-                ui.text(text, "end");
-            });
-        },
-    );
+        });
+        let wrap_row = Style::new().row().wrap().center_main().expand_w().gap(8);
+        ui.container(wrap_row, |ui| {
+            for width in [120, 90, 150, 60] {
+                ui.element(Style::new().w(width).h(width / 3).bg(HOST_ROOT_BG));
+            }
+        });
+        ui.container(Style::new().masonry().expand_w().gap(8), |ui| {
+            for height in [40, 20, 30, 50] {
+                ui.element(Style::new().w(100).expand_w().h(height).bg(HOST_ROOT_BG));
+            }
+        });
+        ui.container(Style::new().col().center_cross().h(120).gap(4), |ui| {
+            ui.element(Style::new().expand_h().w(50).bg(HOST_ROOT_BG));
+            ui.text(text, "between");
+            ui.element(Style::new().expand_h().w(30).bg(HOST_ROOT_BG));
+        });
+        ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
+            ui.text(text, "name");
+            ui.text_field_copy(field, "a field of one line");
+        });
+        ui.text_field_copy(area, &words);
+        ui.pixels(Style::new(), &[], 64, 32);
+        ui.container(Style::new().row().expand_w().gap(8), |ui| {
+            for permille in [333, 250] {
+                ui.element(Style::new().w_permille(permille).h(12).bg(HOST_ROOT_BG));
+            }
+            ui.element(Style::new().expand_w().h(12).bg(HOST_ROOT_BG));
+        });
+        let corner = Style::new().overlay().anchor_right().w(30).h(30);
+        ui.element(corner.bg(HOST_ROOT_BG));
+        let band = Style::new().overlay().anchor_center_y().expand_w().h(20);
+        ui.element(band.bg(HOST_ROOT_BG));
+        ui.container(Style::new().row().gap(8), |ui| {
+            ui.text(text.wrap(), &words);
+            ui.text(text, "end");
+        });
+    });
 }
 
 fn write_widths_with_no_sharing(ui: &mut Ui<&mut LayoutSolver>) {
@@ -1020,10 +982,7 @@ fn write_wrap_row_of_every_kind(ui: &mut Ui<&mut LayoutSolver>, row: Style) {
         ui.element(Style::new().w(40).expand_w().expand_h().h(10));
         ui.element(Style::new().min_w(30).max_w(120).expand_w().h(10));
         ui.text(Style::new().wrap().font_size(10), &words);
-        ui.text(
-            Style::new().wrap().expand_w().max_w(150).font_size(10),
-            &words,
-        );
+        ui.text(Style::new().wrap().expand_w().max_w(150).font_size(10), &words);
         ui.element(Style::new().w_permille(300).h(10));
         ui.container(Style::new().col().expand_w(), |ui| {
             ui.element(Style::new().w(70).h(10));
@@ -1103,11 +1062,7 @@ fn collect_zoom_scales(others: &[u16]) -> Vec<u16> {
     scales
 }
 
-fn solve_painted(
-    solver: &mut LayoutSolver,
-    [mouse_x, mouse_y]: [i32; 2],
-    pressed_id: u64,
-) -> Vec<GpuPrimitive> {
+fn solve_painted(solver: &mut LayoutSolver, [mouse_x, mouse_y]: [i32; 2], pressed_id: u64) -> Vec<GpuPrimitive> {
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let viewport = ClipRect::from_viewport(0, 0, 400, 300);
     let solved = solver.solve(
@@ -1227,10 +1182,7 @@ pub(crate) fn read_image_dest(primitive: &GpuPrimitive) -> [u32; 2] {
     ]
 }
 
-pub(crate) fn capture_host_frame(
-    solver: &mut LayoutSolver,
-    write: impl FnOnce(&mut Ui<&mut LayoutSolver>),
-) {
+pub(crate) fn capture_host_frame(solver: &mut LayoutSolver, write: impl FnOnce(&mut Ui<&mut LayoutSolver>)) {
     build_host_frame(write).capture(solver).unwrap();
 }
 
@@ -1300,16 +1252,8 @@ fn a_hidden_or_held_frame_whose_bytes_reach_past_its_room_is_refused() {
     let used_at = layout.frame_arena_offset as usize + offset_of!(FrameContext, frame_bytes_used);
     let used = layout.frame_arena_size.to_le_bytes();
     arena.as_bytes_mut()[used_at..used_at + 4].copy_from_slice(&used);
-    let captured = capture_header_output(
-        &arena.view(),
-        [0, 0],
-        &mut String::new(),
-        &mut SqeList::default(),
-    );
-    assert!(matches!(
-        captured,
-        Err(LayoutError::FrameArenaOverlap { .. })
-    ));
+    let captured = capture_header_output(&arena.view(), [0, 0], &mut String::new(), &mut SqeList::default());
+    assert!(matches!(captured, Err(LayoutError::FrameArenaOverlap { .. })));
 }
 
 // Catches a reserved output bit that Pass 0 or the read of a hidden frame lets through, a wake time either one refuses or
@@ -1331,8 +1275,7 @@ fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_re
     arena.as_bytes_mut()[output_flags..output_flags + 4]
         .copy_from_slice(&(1u32 << (!FRAME_OUTPUT_ACTIVE_BITS).trailing_zeros()).to_le_bytes());
     let hidden = capture_header_output(&arena.view(), [0, 0], &mut title, &mut SqeList::default());
-    let refused =
-        solver.capture_and_validate_pass0(&arena.view(), [0, 0], &mut EncodedImages::default());
+    let refused = solver.capture_and_validate_pass0(&arena.view(), [0, 0], &mut EncodedImages::default());
     assert_eq!(
         [refused, hidden.map(|_| ())],
         [
@@ -1363,10 +1306,7 @@ fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_re
         ..root
     };
     let outside = arena.capture(&mut solver, &[text], 0);
-    assert!(matches!(
-        outside,
-        Err(LayoutError::TextSliceOutOfBounds { .. })
-    ));
+    assert!(matches!(outside, Err(LayoutError::TextSliceOutOfBounds { .. })));
     solver
         .capture_and_validate_pass0(
             &arena.view().with_host_input_bytes(8),
@@ -1381,10 +1321,7 @@ fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_re
         [0, 0],
         &mut EncodedImages::default(),
     );
-    assert!(matches!(
-        overlap,
-        Err(LayoutError::FrameArenaOverlap { .. })
-    ));
+    assert!(matches!(overlap, Err(LayoutError::FrameArenaOverlap { .. })));
 }
 
 // Catches per-opcode `Sqe` violations accepted by visible Pass 0 or hidden-frame validation, oversized, unaligned, or
@@ -1504,22 +1441,11 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
         assert_eq!(read, [error.clone(), error], "{:?}", sqes[index]);
     }
 
-    let list_error = |sqe_offset, sqe_count| {
-        Err(LayoutError::InvalidSqeList {
-            sqe_offset,
-            sqe_count,
-        })
-    };
+    let list_error = |sqe_offset, sqe_count| Err(LayoutError::InvalidSqeList { sqe_offset, sqe_count });
     let past_limit = read_sqe_table(&mut arena, table_at, &valid[..1], 257);
-    assert_eq!(
-        past_limit,
-        [list_error(table_at, 257), list_error(table_at, 257)]
-    );
+    assert_eq!(past_limit, [list_error(table_at, 257), list_error(table_at, 257)]);
     let unaligned = read_sqe_table(&mut arena, table_at + 4, &valid[..1], 1);
-    assert_eq!(
-        unaligned,
-        [list_error(table_at + 4, 1), list_error(table_at + 4, 1)]
-    );
+    assert_eq!(unaligned, [list_error(table_at + 4, 1), list_error(table_at + 4, 1)]);
     let empty = read_sqe_table(&mut arena, table_at, &[], 0);
     assert_eq!(empty, [list_error(table_at, 0), list_error(table_at, 0)]);
 
@@ -1608,14 +1534,8 @@ fn pass0_and_a_hidden_frame_refuse_a_range_that_leaves_out_the_viewport_they_wer
             let at = context + offset;
             arena.as_bytes_mut()[at..at + 2].copy_from_slice(&value.to_le_bytes());
         }
-        let hidden =
-            capture_header_output(&arena.view(), viewport, &mut title, &mut SqeList::default())
-                .map(|_| ());
-        let shown = solver.capture_and_validate_pass0(
-            &arena.view(),
-            viewport,
-            &mut EncodedImages::default(),
-        );
+        let hidden = capture_header_output(&arena.view(), viewport, &mut title, &mut SqeList::default()).map(|_| ());
+        let shown = solver.capture_and_validate_pass0(&arena.view(), viewport, &mut EncodedImages::default());
         assert_eq!(hidden, shown, "{ranges:?} at {viewport:?}");
         if shown.is_ok() {
             assert_eq!(solver.valid_ranges(), ranges);
@@ -1632,10 +1552,7 @@ fn pass0_and_a_hidden_frame_refuse_a_range_that_leaves_out_the_viewport_they_wer
         [any, [500, 400]],
     ];
     for ranges in refused {
-        assert!(
-            check(ranges, [1000, 500], [1000, 500]).is_err(),
-            "{ranges:?}"
-        );
+        assert!(check(ranges, [1000, 500], [1000, 500]).is_err(), "{ranges:?}");
     }
     let accepted = [
         ([any, any], [0, 0]),
@@ -1696,9 +1613,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
             ext_idx: 1,
             ..Default::default()
         }];
-        arena
-            .capture(&mut solver, &valid_rgba, record_bytes)
-            .unwrap();
+        arena.capture(&mut solver, &valid_rgba, record_bytes).unwrap();
         prims.fill(stale);
         let solved = solver.solve(
             ClipRect::from_viewport(0, 0, 800, 600),
@@ -1715,10 +1630,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         let unplaced = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, IMAGE_SLOT_NONE);
         assert_eq!(prims[0].kind_and_offset, unplaced);
         let dropped = solver.place_images(&mut prims, |offset, size, pixels| {
-            assert_eq!(
-                [offset, size[0].into(), size[1].into()],
-                [pixels_offset, 4, 2]
-            );
+            assert_eq!([offset, size[0].into(), size[1].into()], [pixels_offset, 4, 2]);
             assert_eq!(pixels, [0xFF; 32]);
             Some(7)
         });
@@ -1736,10 +1648,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
                     | GpuPrimitive::pack_image_fields([320, 200], u8::MAX, true),
             ]
         );
-        assert_eq!(
-            [prims[0].bg_color, prims[0].border_color],
-            [PAINT_REST_BG, 0xCBA6F7FF]
-        );
+        assert_eq!([prims[0].bg_color, prims[0].border_color], [PAINT_REST_BG, 0xCBA6F7FF]);
     }
     arena.ext = [0, 0];
 
@@ -1777,9 +1686,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         ..text(layout.rodata_offset, pixel_bytes)
     };
     let mut pictures = vec![picture; (MAX_FRAME_ARENA_SIZE / pixel_bytes) as usize];
-    pictures[1..]
-        .iter_mut()
-        .for_each(|element| element.parent_idx = 0);
+    pictures[1..].iter_mut().for_each(|element| element.parent_idx = 0);
     assert_eq!(
         arena.capture(&mut solver, &pictures, record_bytes),
         Ok(()),
@@ -1871,9 +1778,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         u32::MAX,
         u32::MAX,
         u32::from(u16::MAX) | u32::from(FONT_PX_MASK) << 16,
-        u32::from(u16::MAX)
-            | 0xFF << 16
-            | u32::from(CQ_LERP_LINEAR | CQ_LERP_LENGTH_FLAGS) << CQ_LERP_FLAGS_SHIFT,
+        u32::from(u16::MAX) | 0xFF << 16 | u32::from(CQ_LERP_LINEAR | CQ_LERP_LENGTH_FLAGS) << CQ_LERP_FLAGS_SHIFT,
         u32::MAX,
         u32::from(u8::MAX),
         (-MAX_OFFSET_PERMILLE) as u32,
@@ -1926,10 +1831,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     let mode = (IMAGE_MODE_BITS & !IMAGE_FIT_MASK) | IMAGE_FIT_NONE;
     pictured.extend([1 | 1 << 16, mode, 0, 0]);
     pictured.extend(link);
-    assert_eq!(
-        pictured.len() + EXT_VIRTUAL_LIST_BLOCK_WORDS,
-        MAX_EXT_RECORD_WORDS
-    );
+    assert_eq!(pictured.len() + EXT_VIRTUAL_LIST_BLOCK_WORDS, MAX_EXT_RECORD_WORDS);
     arena.write_words(table, &pictured);
     arena.ext = [table, pictured.len() as u32];
     let picture = UiElement {
@@ -1945,9 +1847,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     );
     arena.ext = [0, 0];
     let aligned = UiElement {
-        layout_flags: CONTAINER_WRAP_STACK
-            | ALIGN_SPACE_BETWEEN << MAIN_ALIGN_SHIFT
-            | ALIGN_END << CROSS_ALIGN_SHIFT,
+        layout_flags: CONTAINER_WRAP_STACK | ALIGN_SPACE_BETWEEN << MAIN_ALIGN_SHIFT | ALIGN_END << CROSS_ALIGN_SHIFT,
         ..root
     };
     assert_eq!(
@@ -1956,11 +1856,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         "a stack that spreads its children and puts them at the end of its cross axis"
     );
 
-    assert!(
-        arena
-            .capture(&mut solver, &[text(layout.stack_offset, 4)], 0)
-            .is_err()
-    );
+    assert!(arena.capture(&mut solver, &[text(layout.stack_offset, 4)], 0).is_err());
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 800, 600),
         &ScrollStates::default(),
@@ -1972,10 +1868,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         &mut DeterministicFonts::default(),
         &mut prims,
     );
-    assert_eq!(
-        solved.emitted_primitives, 0,
-        "a failed Pass 0 leaves nothing to solve"
-    );
+    assert_eq!(solved.emitted_primitives, 0, "a failed Pass 0 leaves nothing to solve");
 }
 
 // Catches a Tab that follows the order of the ids after the duplicate check sorts them, a Shift+Tab that steps forward,
@@ -1998,8 +1891,7 @@ fn pass0_keeps_the_fields_in_tree_order_and_drops_a_focus_request_for_anything_e
     assert_eq!(steps, [Some(3), Some(2)]);
 
     let request_focus = |arena: &mut TestArena, solver: &mut LayoutSolver, id: u64| {
-        let start = arena.layout.frame_arena_offset as usize
-            + core::mem::offset_of!(FrameContext, requested_focus_id);
+        let start = arena.layout.frame_arena_offset as usize + core::mem::offset_of!(FrameContext, requested_focus_id);
         arena.as_bytes_mut()[start..start + 8].copy_from_slice(&id.to_le_bytes());
         solver
             .capture_and_validate_pass0(&arena.view(), [0, 0], &mut EncodedImages::default())
@@ -2089,10 +1981,7 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
     let ring = solver.build_focus_ring(4, viewport).unwrap();
     assert_eq!(ring.pos, [link.x as f32 - 4.0, link.y as f32 - 4.0]);
     assert_eq!(ring.size, [link.w as f32 + 8.0, link.h as f32 + 8.0]);
-    assert_eq!(
-        [ring.bg_color, ring.border_color],
-        [0, Theme::MOCHA.primary]
-    );
+    assert_eq!([ring.bg_color, ring.border_color], [0, Theme::MOCHA.primary]);
     let outside = ClipRect::from_viewport(0, 600, 800, 600);
     assert_eq!(solver.build_focus_ring(4, outside), None);
 }
@@ -2295,7 +2184,10 @@ fn the_focus_ring_keeps_to_the_edges_an_ancestor_cuts() {
     assert_eq!(solver.build_focus_ring(5, viewport), None);
 }
 
-// Catches a Pass 0 that accepts a frame whose last text ends inside a character, that drops the line breaks of a field of one line before its check so the character they cut joins again, that names an element other than the first text that is not UTF-8 by itself, that reads the pixels of a picture as text while it looks for that element, or that rejects texts and fields with characters of two to four bytes.
+// Catches a Pass 0 that accepts a frame whose last text ends inside a character, that drops the line breaks of a
+// field of one line before its check so the character they cut joins again, that names an element other than the
+// first text that is not UTF-8 by itself, that reads the pixels of a picture as text while it looks for that
+// element, or that rejects texts and fields with characters of two to four bytes.
 #[test]
 fn pass0_names_the_first_text_that_is_not_utf8_by_itself() {
     let mut arena = TestArena::new();
@@ -2345,21 +2237,9 @@ fn pass0_names_the_first_text_that_is_not_utf8_by_itself() {
     };
     let mut solver = LayoutSolver::new();
     let rejected = [
-        (
-            "a continuation byte at the start",
-            vec![text(0), text(1)],
-            2,
-        ),
-        (
-            "a bad byte in the middle",
-            vec![text(0), text(2), text(0)],
-            2,
-        ),
-        (
-            "the last text cut in a character",
-            vec![text(0), text(3)],
-            2,
-        ),
+        ("a continuation byte at the start", vec![text(0), text(1)], 2),
+        ("a bad byte in the middle", vec![text(0), text(2), text(0)], 2),
+        ("the last text cut in a character", vec![text(0), text(3)], 2),
         (
             "a bad text before a bad field",
             vec![text(5), field(split_field_offset)],
@@ -2370,11 +2250,7 @@ fn pass0_names_the_first_text_that_is_not_utf8_by_itself() {
             vec![text(0), field(split_field_offset)],
             2,
         ),
-        (
-            "a picture between two texts",
-            vec![text(4), picture, text(5)],
-            3,
-        ),
+        ("a picture between two texts", vec![text(4), picture, text(5)], 3),
     ];
     for (name, children, index) in rejected {
         let elements = [&[root][..], &children].concat();
@@ -2560,9 +2436,7 @@ fn watched_boxes_hold_the_inner_box_inside_the_view_and_wake_the_guest_only_for_
         height: 3000,
         ..Default::default()
     };
-    arena
-        .capture(&mut solver, &[root, card, filler], 0)
-        .unwrap();
+    arena.capture(&mut solver, &[root, card, filler], 0).unwrap();
     let view_rect = ClipRect::from_viewport(5, 7, 800, 600);
     let solve = |solver: &mut LayoutSolver, scroll_y: i32| {
         solver.solve(
@@ -2621,24 +2495,16 @@ fn watched_boxes_hold_the_inner_box_inside_the_view_and_wake_the_guest_only_for_
         sent[1].x += 3;
         sent[1].y -= 3;
     });
-    assert!(
-        !solver.build_watch_entries(&quiet, &mut entries),
-        "moves alone"
-    );
+    assert!(!solver.build_watch_entries(&quiet, &mut entries), "moves alone");
     let waking: [(&str, EditSent); 5] = [
         ("a new size", |sent| sent[1].w += 1),
-        ("a box seen before", |sent| {
-            sent[1].flags = WATCH_FLAG_VISIBLE
-        }),
+        ("a box seen before", |sent| sent[1].flags = WATCH_FLAG_VISIBLE),
         ("a scroll of the root", |sent| sent[0].scroll_y -= 1),
         ("a content of the root", |sent| sent[0].content_h += 1),
         ("a new id", |sent| sent[1].id = OTHER_ROW),
     ];
     for (name, edit) in waking {
-        assert!(
-            solver.build_watch_entries(&change(edit), &mut entries),
-            "{name}"
-        );
+        assert!(solver.build_watch_entries(&change(edit), &mut entries), "{name}");
     }
     solve(&mut solver, 0);
     assert!(solver.build_watch_entries(&sent, &mut entries));
@@ -2696,11 +2562,7 @@ fn a_solve_wakes_a_watched_root_whose_box_a_resize_or_a_scale_changes() {
     };
     let roots = [
         ("both axes follow", watched_root(0, 0, 0), true),
-        (
-            "a permille width",
-            watched_root(LAYOUT_WIDTH_PERMILLE, 500, 300),
-            true,
-        ),
+        ("a permille width", watched_root(LAYOUT_WIDTH_PERMILLE, 500, 300), true),
         ("a fixed width", watched_root(0, 400, 0), true),
         ("a fixed size", watched_root(0, 400, 300), false),
     ];
@@ -2726,7 +2588,11 @@ fn a_solve_wakes_a_watched_root_whose_box_a_resize_or_a_scale_changes() {
     }
 }
 
-// Catches `i32` overflow in Passes 1..4 from guest-controlled `u16` fields, nested rows of expanding children whose preferred width doubles per level past `i64`, the losses of a row of 100,000 shrinking children past `i64` (a panic in debug builds), the column of a fluid masonry card at the widest width and gap, size bounds at the `u16` extremes with the least above the most on both axes, which a `clamp` turns into a panic, and the same bounds on the expanding children of a wrap row whose gap and padding are at the extremes.
+// Catches `i32` overflow in Passes 1..4 from guest-controlled `u16` fields, nested rows of expanding children whose
+// preferred width doubles per level past `i64`, the losses of a row of 100,000 shrinking children past `i64` (a
+// panic in debug builds), the column of a fluid masonry card at the widest width and gap, size bounds at the `u16`
+// extremes with the least above the most on both axes, which a `clamp` turns into a panic, and the same bounds on
+// the expanding children of a wrap row whose gap and padding are at the extremes.
 #[test]
 fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     let mut arena = TestArena::new();
@@ -2881,11 +2747,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     );
     assert_eq!(solver.get_node_rect(1).w, i32::from(u16::MAX));
 
-    let least_above_most = Style::new()
-        .min_w(u16::MAX)
-        .max_w(1)
-        .min_h(u16::MAX)
-        .max_h(1);
+    let least_above_most = Style::new().min_w(u16::MAX).max_w(1).min_h(u16::MAX).max_h(1);
     let widest = Style::new().max_w(u16::MAX).max_h(u16::MAX);
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().max_w(u16::MAX).max_h(u16::MAX), |ui| {
@@ -2900,12 +2762,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
             ui.element(widest.expand_w().expand_h());
         });
         ui.element(least_above_most.w_permille(1000));
-        let line = Style::new()
-            .row()
-            .wrap()
-            .w(u16::MAX)
-            .gap(u16::MAX)
-            .pad(u16::MAX);
+        let line = Style::new().row().wrap().w(u16::MAX).gap(u16::MAX).pad(u16::MAX);
         ui.container(line, |ui| {
             ui.element(least_above_most.expand_w().expand_h());
             ui.element(widest.w(u16::MAX).expand_w().expand_h());
@@ -2931,7 +2788,8 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     assert_eq!(least, [[i32::from(u16::MAX); 2]; 6]);
 }
 
-// The running permille widths stay wide and only the stored width and position of a child are cut. Held in `i32` they stopped at `i32::MAX`, handed the children after it a width of 0 and wrapped their positions
+// The running permille widths stay wide and only the stored width and position of a child are cut. Held in `i32`
+// they stopped at `i32::MAX`, handed the children after it a width of 0 and wrapped their positions
 #[test]
 fn a_row_of_permille_children_past_i32_max_gives_every_child_its_share() {
     let mut solver = LayoutSolver::new();
@@ -2955,13 +2813,12 @@ fn a_row_of_permille_children_past_i32_max_gives_every_child_its_share() {
         &mut prims,
     );
     assert!((1..=3_000).all(|index| solver.get_node_rect(index).w == 1_000_000));
-    let xs: Vec<i32> = (1..=3_000)
-        .map(|index| solver.get_node_rect(index).x)
-        .collect();
+    let xs: Vec<i32> = (1..=3_000).map(|index| solver.get_node_rect(index).x).collect();
     assert!(xs.is_sorted() && xs[2_999] > 1_000_000);
 }
 
-// The column heights of a masonry stay wide and a stored height or position is cut at the bound. Summed in `i32` they overflowed on a tall page and panicked or wrapped the cards below to negative positions
+// The column heights of a masonry stay wide and a stored height or position is cut at the bound. Summed in `i32`
+// they overflowed on a tall page and panicked or wrapped the cards below to negative positions
 #[test]
 fn a_masonry_whose_columns_pass_i32_max_places_its_first_cards_and_stops_the_rest_at_the_edge() {
     let cards = 65_538;
@@ -2991,13 +2848,8 @@ fn a_masonry_whose_columns_pass_i32_max_places_its_first_cards_and_stops_the_res
         let rect = solver.get_node_rect(index);
         [rect.x, rect.y]
     });
-    assert_eq!(
-        first_cards,
-        [[0, 0], [stride, 0], [0, step], [stride, step]]
-    );
-    let ys: Vec<i32> = (1..=cards)
-        .map(|index| solver.get_node_rect(index).y)
-        .collect();
+    assert_eq!(first_cards, [[0, 0], [stride, 0], [0, step], [stride, step]]);
+    let ys: Vec<i32> = (1..=cards).map(|index| solver.get_node_rect(index).y).collect();
     let content_h = solver.calculate_root_content_h();
     assert!(ys.is_sorted() && content_h >= ys[cards - 1] && ys[cards - 1] > step);
 }
@@ -3223,14 +3075,13 @@ fn zero_guest_cycle_resize_reflows_wrapped_rows_and_text() {
     assert_eq!(lines, vec![("a b", 18, 0), ("cdef", 24, 4), ("g", 6, 8)]);
 }
 
-// Catches a solve at a scroll past the end of the content, which drew the cards above the viewport and hit tested the pointer where nothing was drawn.
+// Catches a solve at a scroll past the end of the content, which drew the cards above the viewport and hit tested the
+// pointer where nothing was drawn.
 #[test]
 fn a_scroll_past_the_end_solves_at_the_end() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
-    arena
-        .capture(&mut solver, &build_card_list(100), 0)
-        .unwrap();
+    arena.capture(&mut solver, &build_card_list(100), 0).unwrap();
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     let mut at_end = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let mut past_end = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
@@ -3272,10 +3123,7 @@ fn a_scroll_past_the_end_solves_at_the_end() {
     assert_eq!(end.hot_id, 100);
     assert_eq!(past.hot_id, end.hot_id);
     assert_eq!(past.emitted_primitives, end.emitted_primitives);
-    assert_eq!(
-        past_end[..past.emitted_primitives],
-        at_end[..end.emitted_primitives]
-    );
+    assert_eq!(past_end[..past.emitted_primitives], at_end[..end.emitted_primitives]);
 }
 
 // Catches `u16` coordinate overflow (`800,000 px > 65,535`), negative `scroll_y` underflow,
@@ -3334,15 +3182,14 @@ fn ten_thousand_cards_scroll_culling_and_clipped_hit_testing() {
     assert_eq!(capped[..], prims[..5]);
 }
 
-// Catches an index hit test that skips id 0 elements or finds an element of a solve that was forgotten, swapped out or cleared, and a node rect or clip that misses the scroll offset.
+// Catches an index hit test that skips id 0 elements or finds an element of a solve that was forgotten, swapped out
+// or cleared, and a node rect or clip that misses the scroll offset.
 #[test]
 fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-    arena
-        .capture(&mut solver, &build_card_list(10_000), 0)
-        .unwrap();
+    arena.capture(&mut solver, &build_card_list(10_000), 0).unwrap();
     solver.solve(
         viewport,
         &scroll_root(&solver, 400_000),
@@ -3357,10 +3204,7 @@ fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
     assert_eq!(solver.hit_test_index(500, 10), Some(5001));
     let card = solver.get_node_rect(5001);
     assert_eq!([card.y, card.h], [0, 80]);
-    assert_eq!(
-        solver.get_node_clip(5001),
-        ClipRect::from_viewport(0, 0, 1000, 80)
-    );
+    assert_eq!(solver.get_node_clip(5001), ClipRect::from_viewport(0, 0, 1000, 80));
     solver.forget_solve();
     assert_eq!(solver.hit_test_index(500, 10), None);
     solver.solve(
@@ -3397,7 +3241,8 @@ fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
     assert_eq!(solver.hit_test_index(50, 30), Some(1));
 }
 
-// Catches a short tree that reports the viewport as its content height after Pass 4A stretches the root, while the 10,000-card test pins the tall case at 800,000.
+// Catches a short tree that reports the viewport as its content height after Pass 4A stretches the root, while the
+// 10,000-card test pins the tall case at 800,000.
 #[test]
 fn a_short_tree_reports_its_own_height_while_its_root_stretches_to_the_viewport() {
     let mut solver = LayoutSolver::new();
@@ -3422,7 +3267,9 @@ fn a_short_tree_reports_its_own_height_while_its_root_stretches_to_the_viewport(
     assert_eq!(solver.get_node_rect(0).h, 800);
 }
 
-// Catches an expanding child that takes its share of the parent height before the parent took its share, a share that loses the odd pixel, a root with a fixed height stretched to the viewport, a column that centers children that took all its free height, and a list of expanding nodes kept from the frame before.
+// Catches an expanding child that takes its share of the parent height before the parent took its share, a share that
+// loses the odd pixel, a root with a fixed height stretched to the viewport, a column that centers children that
+// took all its free height, and a list of expanding nodes kept from the frame before.
 #[test]
 fn expanding_children_share_the_final_height_of_their_parent_down_the_tree() {
     let mut solver = LayoutSolver::new();
@@ -3543,12 +3390,10 @@ fn a_child_wider_than_its_parent_stops_at_the_parent_unless_it_sets_a_width_or_h
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    let [section, filling, hugging, sized, frame, pixels] =
-        [1, 3, 4, 6, 8, 9].map(|index| solver.get_node_rect(index));
+    let [section, filling, hugging, sized, frame, pixels] = [1, 3, 4, 6, 8, 9].map(|index| solver.get_node_rect(index));
     assert_eq!([section.w, filling.w, hugging.w], [500, 500, 500]);
     assert!(
-        filling.h > DeterministicAtlas::at(14).line_height()
-            && hugging.h > DeterministicAtlas::at(14).line_height()
+        filling.h > DeterministicAtlas::at(14).line_height() && hugging.h > DeterministicAtlas::at(14).line_height()
     );
     assert_eq!([sized.w, frame.w, pixels.w], [300, 100, 160]);
 }
@@ -3578,13 +3423,14 @@ fn a_row_without_a_width_gives_each_expanding_child_room_for_the_widest_one() {
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    let [row, wide, wide_content, narrow, narrow_content] =
-        [1, 2, 3, 4, 5].map(|index| solver.get_node_rect(index));
+    let [row, wide, wide_content, narrow, narrow_content] = [1, 2, 3, 4, 5].map(|index| solver.get_node_rect(index));
     assert_eq!(wide.w + narrow.w + 8 + 2 * 4, row.w);
     assert!(wide.w >= wide_content.w && narrow.w >= narrow_content.w);
 }
 
-// Catches a row that leaves the widths of its permille children in the free width of its expanding children, a share computed per child that loses the odd pixel, a permille child that drops the width its row wrote, and a permille above 1000 that is not cut to the whole row.
+// Catches a row that leaves the widths of its permille children in the free width of its expanding children, a share
+// computed per child that loses the odd pixel, a permille child that drops the width its row wrote, and a permille
+// above 1000 that is not cut to the whole row.
 #[test]
 fn a_row_hands_its_permille_children_their_shares_before_its_expanding_children_take_the_rest() {
     let mut solver = LayoutSolver::new();
@@ -3627,10 +3473,11 @@ fn a_row_hands_its_permille_children_their_shares_before_its_expanding_children_
     assert_eq!(widths, [300, 696, 333, 334, 322, 333, 334, 336, 1003]);
 }
 
-// Catches a permille child of a column, a wrap row or an overlay that takes the width of the row walk or counts in the free width of its row, an overlay above 1000 that is not cut to its parent, a root that ignores the flag, and a parent with no width that counts a permille child in its own width.
+// Catches a permille child of a column, a wrap row or an overlay that takes the width of the row walk or counts in
+// the free width of its row, an overlay above 1000 that is not cut to its parent, a root that ignores the flag, and
+// a parent with no width that counts a permille child in its own width.
 #[test]
-fn a_permille_child_takes_its_share_of_the_inner_width_of_any_other_parent_and_the_root_of_the_viewport()
- {
+fn a_permille_child_takes_its_share_of_the_inner_width_of_any_other_parent_and_the_root_of_the_viewport() {
     let mut solver = LayoutSolver::new();
     let share = |permille| Style::new().w_permille(permille).h(10);
     let mut ui = solver.begin_host_frame(0);
@@ -3666,7 +3513,8 @@ fn a_permille_child_takes_its_share_of_the_inner_width_of_any_other_parent_and_t
     assert_eq!(widths, [750, 100, 201, 403, 403, 200]);
 }
 
-// Catches a row walk that skips a permille child of 0, which then keeps the width it got in an earlier solve because the scratch is never zeroed, and a permille child that keeps the width of an earlier size of its row.
+// Catches a row walk that skips a permille child of 0, which then keeps the width it got in an earlier solve
+// because the scratch is never zeroed, and a permille child that keeps the width of an earlier size of its row.
 #[test]
 fn a_permille_child_of_a_row_follows_its_row_and_keeps_no_width_of_an_earlier_solve() {
     let mut solver = LayoutSolver::new();
@@ -3699,7 +3547,8 @@ fn a_permille_child_of_a_row_follows_its_row_and_keeps_no_width_of_an_earlier_so
     assert_eq!(solve_share(&mut solver, 600), 0);
 }
 
-// Catches an element with both the permille and the expand flag that counts as an expanding child of its row, so the real expanding child loses its width or a centered row stops centering.
+// Catches an element with both the permille and the expand flag that counts as an expanding child of its row, so
+// the real expanding child loses its width or a centered row stops centering.
 #[test]
 fn an_element_with_the_permille_and_the_expand_flag_is_a_permille_child_of_its_row() {
     let mut solver = LayoutSolver::new();
@@ -3733,13 +3582,11 @@ fn an_element_with_the_permille_and_the_expand_flag_is_a_permille_child_of_its_r
         let rect = solver.get_node_rect(index);
         [rect.x, rect.w]
     });
-    assert_eq!(
-        spans,
-        [[0, 100], [110, 100], [220, 180], [95, 100], [205, 100]]
-    );
+    assert_eq!(spans, [[0, 100], [110, 100], [220, 180], [95, 100], [205, 100]]);
 }
 
-// Catches a row too narrow for a paragraph and a button that pushes the button past its edge, a button that gives up width to the paragraph, and a paragraph that keeps its shrunk width once its row fits again.
+// Catches a row too narrow for a paragraph and a button that pushes the button past its edge, a button that gives
+// up width to the paragraph, and a paragraph that keeps its shrunk width once its row fits again.
 #[test]
 fn a_paragraph_beside_a_button_in_a_narrow_row_wraps_and_leaves_the_button_whole() {
     let mut solver = LayoutSolver::new();
@@ -3773,7 +3620,11 @@ fn a_paragraph_beside_a_button_in_a_narrow_row_wraps_and_leaves_the_button_whole
     assert_eq!(solve_row(1000), wide);
 }
 
-// Catches a running sum replaced by a product per child that loses the odd pixel, a column that sums the minimums of its children or counts its gaps, a row that shrinks below its summed minimum, a text with no wrap or a picture that shrinks, a deficit past the room that pushes a child below its minimum, a centered row in deficit that shifts its children or counts an overlay in its room, an expanding child that takes a negative share or counts in the room, and a permille child that loses its share.
+// Catches a running sum replaced by a product per child that loses the odd pixel, a column that sums the minimums
+// of its children or counts its gaps, a row that shrinks below its summed minimum, a text with no wrap or a picture
+// that shrinks, a deficit past the room that pushes a child below its minimum, a centered row in deficit that shifts
+// its children or counts an overlay in its room, an expanding child that takes a negative share or counts in the
+// room, and a permille child that loses its share.
 #[test]
 fn a_row_in_deficit_shrinks_each_fit_child_in_proportion_to_its_room_above_its_minimum() {
     let mut solver = LayoutSolver::new();
@@ -3829,16 +3680,14 @@ fn a_row_in_deficit_shrinks_each_fit_child_in_proportion_to_its_room_above_its_m
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    let widths = [2, 6, 7, 10, 11, 14, 15, 17, 20, 21, 23, 24, 25]
-        .map(|index| solver.get_node_rect(index).w);
-    assert_eq!(
-        widths,
-        [193, 100, 66, 30, 162, 4, 60, 0, 225, 89, 100, 54, 30]
-    );
+    let widths = [2, 6, 7, 10, 11, 14, 15, 17, 20, 21, 23, 24, 25].map(|index| solver.get_node_rect(index).w);
+    assert_eq!(widths, [193, 100, 66, 30, 162, 4, 60, 0, 225, 89, 100, 54, 30]);
     assert_eq!(solver.get_node_rect(10).x, 0);
 }
 
-// Catches a row walk that skips a row in deficit where no child has room, which leaves its children the widths of an earlier frame because the scratch is never zeroed, and a Pass 1 that keeps the minimum widths measured for the frame before.
+// Catches a row walk that skips a row in deficit where no child has room, which leaves its children the
+// widths of an earlier frame because the scratch is never zeroed, and a Pass 1 that keeps the minimum
+// widths measured for the frame before.
 #[test]
 fn a_row_in_deficit_keeps_no_width_and_no_minimum_of_an_earlier_frame() {
     let mut solver = LayoutSolver::new();
@@ -3869,7 +3718,8 @@ fn a_row_in_deficit_keeps_no_width_and_no_minimum_of_an_earlier_frame() {
     }
 }
 
-// Catches parts joined out of order, a number in the middle that loses its digits, and an empty part that moves the offset of the next text.
+// Catches parts joined out of order, a number in the middle that loses its digits, and an empty part that moves
+// the offset of the next text.
 #[test]
 fn a_host_text_of_three_parts_with_a_number_in_the_middle_and_an_empty_part_lands_as_one_text() {
     let mut solver = LayoutSolver::new();
@@ -3883,10 +3733,10 @@ fn a_host_text_of_three_parts_with_a_number_in_the_middle_and_an_empty_part_land
     assert_eq!(texts, ["", "cards: 10000", "after"]);
 }
 
-// Catches a wrong offset into text_scratch, a wrong current_parent after a container closes, and a button that turns into a container plus a text.
+// Catches a wrong offset into text_scratch, a wrong current_parent after a container closes, and a button that
+// turns into a container plus a text.
 #[test]
-fn a_host_frame_built_with_nak_ui_lands_in_the_solver_with_its_parents_texts_and_one_element_per_button()
- {
+fn a_host_frame_built_with_nak_ui_lands_in_the_solver_with_its_parents_texts_and_one_element_per_button() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     let text_style = Style::new().font_size(16).text_color(HOST_TEXT_COLOR);
@@ -3900,11 +3750,7 @@ fn a_host_frame_built_with_nak_ui_lands_in_the_solver_with_its_parents_texts_and
     });
     assert_eq!(ui.element_count(), 6);
 
-    let parents: Vec<u32> = solver
-        .elements()
-        .iter()
-        .map(|element| element.parent_idx)
-        .collect();
+    let parents: Vec<u32> = solver.elements().iter().map(|element| element.parent_idx).collect();
     assert_eq!(parents, [u32::MAX, 0, 1, 1, 0, 0]);
     let texts: Vec<&str> = (0..6).map(|index| solver.get_element_text(index)).collect();
     assert_eq!(texts, ["", "", "first", "second", "count 42", "Go"]);
@@ -3929,10 +3775,10 @@ fn a_host_frame_built_with_nak_ui_lands_in_the_solver_with_its_parents_texts_and
     assert_eq!(solved.emitted_primitives, 2 + glyphs);
 }
 
-// Catches an overlay that still takes space in its parent's flow, moves an in-flow sibling, or lands away from its anchored corner.
+// Catches an overlay that still takes space in its parent's flow, moves an in-flow sibling, or lands
+// away from its anchored corner.
 #[test]
-fn overlays_leave_the_flow_untouched_and_land_at_the_inner_origin_the_center_and_the_bottom_right_corner()
- {
+fn overlays_leave_the_flow_untouched_and_land_at_the_inner_origin_the_center_and_the_bottom_right_corner() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     let root = Style::new()
@@ -3983,10 +3829,7 @@ fn overlays_leave_the_flow_untouched_and_land_at_the_inner_origin_the_center_and
         &mut prims,
     );
     assert_eq!(solved.emitted_primitives, 7);
-    let boxes: Vec<[[f32; 2]; 2]> = prims[..7]
-        .iter()
-        .map(|prim| [prim.pos, prim.size])
-        .collect();
+    let boxes: Vec<[[f32; 2]; 2]> = prims[..7].iter().map(|prim| [prim.pos, prim.size]).collect();
     assert_eq!(
         boxes,
         [
@@ -4001,25 +3844,18 @@ fn overlays_leave_the_flow_untouched_and_land_at_the_inner_origin_the_center_and
     );
 }
 
-// Catches a masonry card placed under a taller column, a card placed without the container's content origin, a container height measured by the row wrap rule, and a block of columns off the middle.
+// Catches a masonry card placed under a taller column, a card placed without the container's content origin, a
+// container height measured by the row wrap rule, and a block of columns off the middle.
 #[test]
 fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_its_columns() {
     let rest = ScrollStates::default();
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
-    ui.container(
-        Style::new()
-            .masonry()
-            .scroll_y()
-            .center_main()
-            .pad(5)
-            .gap(10),
-        |ui| {
-            for height in [100, 60, 80, 50] {
-                ui.element(Style::new().w(100).h(height));
-            }
-        },
-    );
+    ui.container(Style::new().masonry().scroll_y().center_main().pad(5).gap(10), |ui| {
+        for height in [100, 60, 80, 50] {
+            ui.element(Style::new().w(100).h(height));
+        }
+    });
     let viewport = |width| ClipRect::from_viewport(0, 0, width, 400);
     let read_positions = |solver: &LayoutSolver| {
         [1, 2, 3, 4].map(|index| {
@@ -4040,10 +3876,7 @@ fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_it
         &mut [],
     );
     assert_eq!(solver.calculate_root_content_h(), 170);
-    assert_eq!(
-        read_positions(&solver),
-        [[5, 5], [115, 5], [115, 75], [5, 115]]
-    );
+    assert_eq!(read_positions(&solver), [[5, 5], [115, 5], [115, 75], [5, 115]]);
     solver.solve(
         viewport(330),
         &ScrollStates::default(),
@@ -4056,10 +3889,7 @@ fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_it
         &mut [],
     );
     assert_eq!(solver.calculate_root_content_h(), 130);
-    assert_eq!(
-        read_positions(&solver),
-        [[5, 5], [115, 5], [225, 5], [115, 75]]
-    );
+    assert_eq!(read_positions(&solver), [[5, 5], [115, 5], [225, 5], [115, 75]]);
     let wide = viewport(600);
     solver.solve(
         wide,
@@ -4077,7 +3907,10 @@ fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_it
     assert!((first.x - 5).abs_diff(600 - 5 - (last.x + last.w)) <= 1);
 }
 
-// Catches a fluid card that keeps its own width or takes the whole masonry, a column width that counts one gap too many, a count of columns that wants a gap after the last column, a card below its width in a masonry narrower than one column, a card text that keeps its lines on a resize, and an overlay of a masonry that takes a column width.
+// Catches a fluid card that keeps its own width or takes the whole masonry, a column width that counts one gap
+// too many, a count of columns that wants a gap after the last column, a card below its width in a masonry
+// narrower than one column, a card text that keeps its lines on a resize, and an overlay of a masonry that
+// takes a column width.
 #[test]
 fn fluid_masonry_cards_share_the_inner_width_in_as_many_columns_as_fit_and_wrap_their_text_again() {
     let mut solver = LayoutSolver::new();
@@ -4086,10 +3919,7 @@ fn fluid_masonry_cards_share_the_inner_width_in_as_many_columns_as_fit_and_wrap_
     ui.container(Style::new().col().scroll_y(), |ui| {
         ui.container(Style::new().masonry().expand_w().pad(5).gap(10), |ui| {
             ui.container(card, |ui| {
-                ui.text(
-                    Style::new().wrap().expand_w().font_size(10),
-                    &"word ".repeat(8),
-                );
+                ui.text(Style::new().wrap().expand_w().font_size(10), &"word ".repeat(8));
             });
             for height in [60, 80, 50] {
                 ui.element(card.h(height));
@@ -4115,12 +3945,7 @@ fn fluid_masonry_cards_share_the_inner_width_in_as_many_columns_as_fit_and_wrap_
             [rect.x, rect.w]
         });
         let [text_card, overlay] = [2, 7].map(|index| solver.get_node_rect(index));
-        (
-            cards,
-            text_card.h,
-            solver.calculate_root_content_h(),
-            overlay.w,
-        )
+        (cards, text_card.h, solver.calculate_root_content_h(), overlay.w)
     };
     let three_columns = [[5, 101], [116, 101], [227, 101], [5, 101]];
     assert_eq!(solve_at(335), (three_columns, 39, 109, 325));
@@ -4129,7 +3954,8 @@ fn fluid_masonry_cards_share_the_inner_width_in_as_many_columns_as_fit_and_wrap_
     assert_eq!(solve_at(90), ([[5, 100]; 4], 39, 269, 80));
 }
 
-// Catches more than 16 columns, a division by zero for an expanding child with no width in a masonry with no gap, and a column width given to a child of a column with a stray masonry bit or of a wrap row with no masonry flag.
+// Catches more than 16 columns, a division by zero for an expanding child with no width in a masonry with no gap,
+// and a column width given to a child of a column with a stray masonry bit or of a wrap row with no masonry flag.
 #[test]
 fn a_fluid_masonry_stops_at_sixteen_columns_and_only_a_masonry_child_with_a_width_takes_a_column() {
     let mut solver = LayoutSolver::new();
@@ -4170,7 +3996,10 @@ fn a_fluid_masonry_stops_at_sixteen_columns_and_only_a_masonry_child_with_a_widt
     assert_eq!(rect(21).y - rect(20).y, 10);
 }
 
-// Catches a text hit on the wrong byte of a wrapped line, a press on a button under a transparent overlay that starts a selection, a press on empty space that starts one, a drag that stops over a button or above the text, a backward drag that copies nothing, a highlight box drawn over its glyphs, and a selection that outlives a change in the element count.
+// Catches a text hit on the wrong byte of a wrapped line, a press on a button under a transparent overlay that
+// starts a selection, a press on empty space that starts one, a drag that stops over a button or above the text,
+// a backward drag that copies nothing, a highlight box drawn over its glyphs, and a selection that outlives a
+// change in the element count.
 #[test]
 fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_glyphs() {
     let mut solver = LayoutSolver::new();
@@ -4200,13 +4029,7 @@ fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_gly
     );
     let hit = |x, y, extends_selection| {
         let pos = solver
-            .hit_test_text_pos(
-                x,
-                y,
-                extends_selection,
-                false,
-                &mut DeterministicAtlas::default(),
-            )?
+            .hit_test_text_pos(x, y, extends_selection, false, &mut DeterministicAtlas::default())?
             .pos;
         Some([pos.element_index, pos.byte_offset])
     };
@@ -4231,10 +4054,7 @@ fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_gly
         },
         element_count: 7,
     };
-    assert_eq!(
-        solver.collect_selected_text(selection).as_deref(),
-        Some("orld\nok\nκα")
-    );
+    assert_eq!(solver.collect_selected_text(selection).as_deref(), Some("orld\nok\nκα"));
     let solved = solver.solve(
         viewport,
         &ScrollStates::default(),
@@ -4251,12 +4071,7 @@ fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_gly
         .collect();
     let placed: Vec<[f32; 4]> = boxes
         .iter()
-        .map(|&index| {
-            [prims[index].pos, prims[index].size]
-                .concat()
-                .try_into()
-                .unwrap()
-        })
+        .map(|&index| [prims[index].pos, prims[index].size].concat().try_into().unwrap())
         .collect();
     assert_eq!(
         placed,
@@ -4325,17 +4140,8 @@ fn a_press_on_an_icon_starts_no_selection() {
     );
     for index in 1..=icons.len() {
         let rect = solver.get_node_rect(index);
-        let hit = solver.hit_test_text_pos(
-            rect.x + 1,
-            rect.y + 1,
-            false,
-            false,
-            &mut DeterministicAtlas::default(),
-        );
-        assert!(
-            hit.is_none(),
-            "the icon of element {index} starts a selection"
-        );
+        let hit = solver.hit_test_text_pos(rect.x + 1, rect.y + 1, false, false, &mut DeterministicAtlas::default());
+        assert!(hit.is_none(), "the icon of element {index} starts a selection");
     }
 }
 
@@ -4457,7 +4263,9 @@ fn a_selection_starts_by_the_elements_that_take_the_pointer_and_passes_a_named_b
     assert_eq!(hit, Some("under"));
 }
 
-// Catches a field whose long text widens the row it expands in, an empty field with no height, a caret left outside the box at the end of a long text, glyphs or a caret painted over the padding, a press on the padding that misses the field, and a solve into an empty slice that drops the scroll of the field.
+// Catches a field whose long text widens the row it expands in, an empty field with no height, a caret left
+// outside the box at the end of a long text, glyphs or a caret painted over the padding, a press on the padding
+// that misses the field, and a solve into an empty slice that drops the scroll of the field.
 #[test]
 fn a_focused_field_fills_its_row_scrolls_to_its_caret_and_paints_inside_its_padding() {
     let long_text = "0123456789".repeat(20);
@@ -4521,10 +4329,7 @@ fn a_focused_field_fills_its_row_scrolls_to_its_caret_and_paints_inside_its_padd
             .chain([caret])
             .all(|prim| [prim.clip_min_xy, prim.clip_max_xy] == inner_clip)
     );
-    assert_eq!(
-        solver.hit_test(field.x + left / 2, field.y + field.h / 2),
-        FIELD
-    );
+    assert_eq!(solver.hit_test(field.x + left / 2, field.y + field.h / 2), FIELD);
     let scroll = solver.get_field_scroll();
     solver.solve(
         viewport,
@@ -4604,26 +4409,16 @@ fn a_progress_bar_always_writes_its_fill_and_draws_it_only_past_zero_width() {
 // shift of the active block, an active paint without a press, after a drag off the pressed button or under the hover fields
 // it does not name, and a paint that outlives the pointer.
 #[test]
-fn a_card_lights_under_its_children_and_its_button_shows_its_active_paint_only_while_pressed_under_the_pointer()
- {
+fn a_card_lights_under_its_children_and_its_button_shows_its_active_paint_only_while_pressed_under_the_pointer() {
     let build = |solver: &mut LayoutSolver| {
         let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col().pad(8), |ui| {
-            let card = Style::new()
-                .col()
-                .pad(8)
-                .gap(8)
-                .radius(10)
-                .bg(PAINT_REST_BG);
+            let card = Style::new().col().pad(8).gap(8).radius(10).bg(PAINT_REST_BG);
             let lit = Paint::new().border(PAINT_BORDER, 2).shadow(6);
             ui.container(card.id(CARD).takes_pointer().hover(lit), |ui| {
                 let line = Style::new().font_size(14).text_color(HOST_TEXT_COLOR);
                 ui.text(line, "a line of text");
-                let button = line
-                    .id(CARD_BUTTON)
-                    .takes_pointer()
-                    .pad(4)
-                    .bg(PAINT_REST_BG);
+                let button = line.id(CARD_BUTTON).takes_pointer().pad(4).bg(PAINT_REST_BG);
                 let hover = Paint::new().bg(PAINT_HOVER_BG).border(PAINT_BORDER, 1);
                 let active = Paint::new().bg(PAINT_ACTIVE_BG);
                 ui.text(button.hover(hover).active(active), "go");
@@ -4673,8 +4468,7 @@ fn a_card_lights_under_its_children_and_its_button_shows_its_active_paint_only_w
 }
 
 #[test]
-fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_and_a_hover_alone_does_not()
- {
+fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_and_a_hover_alone_does_not() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().pad(8).gap(8), |ui| {
@@ -4715,12 +4509,7 @@ fn a_pressed_paint_on_a_target_without_an_id_does_not_make_it_pressable_and_with
         let mut solver = LayoutSolver::new();
         let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col().pad(8), |ui| {
-            let target = Style::new()
-                .w(80)
-                .h(30)
-                .bg(PAINT_REST_BG)
-                .id(id)
-                .takes_pointer();
+            let target = Style::new().w(80).h(30).bg(PAINT_REST_BG).id(id).takes_pointer();
             ui.element(target.active(Paint::new().bg(PAINT_ACTIVE_BG)));
         });
         solve_painted(&mut solver, NO_POINTER, 0);
@@ -4765,34 +4554,19 @@ fn a_tab_draws_its_three_dots_only_where_they_fit_and_keeps_every_child_inside_i
         for index in collect_subtree(&solver, tab) {
             let rect = solver.get_node_rect(index);
             let is_inside = rect.x >= tab_rect.x && rect.x + rect.w <= tab_rect.x + tab_rect.w;
-            let is_inside =
-                is_inside && rect.y >= tab_rect.y && rect.y + rect.h <= tab_rect.y + tab_rect.h;
+            let is_inside = is_inside && rect.y >= tab_rect.y && rect.y + rect.h <= tab_rect.y + tab_rect.h;
             assert!(is_inside, "{width} {active} {rect:?}");
         }
         let element = solver.elements()[tab];
         let children: Vec<usize> = (collect_subtree(&solver, tab).into_iter())
             .filter(|&index| solver.elements()[index].parent_idx as usize == tab)
             .collect();
-        let children_w: i32 = (children.iter())
-            .map(|&index| solver.get_node_rect(index).w)
-            .sum();
+        let children_w: i32 = (children.iter()).map(|&index| solver.get_node_rect(index).w).sum();
         let gaps_w = i32::from(element.gap) * (children.len() as i32 - 1);
         let padding_w = i32::from(element.padding[1]) + i32::from(element.padding[3]);
-        assert_eq!(
-            children_w + gaps_w + padding_w,
-            tab_rect.w,
-            "{width} {active}"
-        );
-        let expected = if has_dots {
-            TAB_DOT_COLORS.to_vec()
-        } else {
-            Vec::new()
-        };
-        assert_eq!(
-            collect_dot_colors(&solver, tab),
-            expected,
-            "{width} {active}"
-        );
+        assert_eq!(children_w + gaps_w + padding_w, tab_rect.w, "{width} {active}");
+        let expected = if has_dots { TAB_DOT_COLORS.to_vec() } else { Vec::new() };
+        assert_eq!(collect_dot_colors(&solver, tab), expected, "{width} {active}");
     }
 }
 
@@ -4832,10 +4606,7 @@ fn an_element_that_does_not_take_the_pointer_lights_only_with_its_nearest_target
         for row in [ROW, OTHER_ROW] {
             ui.container(Style::new().row().gap(8).id(row).takes_pointer(), |ui| {
                 ui.element(track);
-                ui.text(
-                    Style::new().font_size(14).text_color(HOST_TEXT_COLOR),
-                    "label",
-                );
+                ui.text(Style::new().font_size(14).text_color(HOST_TEXT_COLOR), "label");
             });
         }
         ui.element(block.hover(lit));
@@ -4858,10 +4629,7 @@ fn an_element_that_does_not_take_the_pointer_lights_only_with_its_nearest_target
         [lit_track, other_track, ownerless, press_only]
     );
     let on_press_only = calculate_center(&solver, 8);
-    assert_eq!(
-        collect_boxes(&solve_painted(&mut solver, on_press_only, 0)),
-        rest
-    );
+    assert_eq!(collect_boxes(&solve_painted(&mut solver, on_press_only, 0)), rest);
     let pressed = GpuPrimitive {
         bg_color: PAINT_ACTIVE_BG,
         ..press_only
@@ -4887,17 +4655,7 @@ fn a_picture_under_the_pointer_takes_its_hover_bg_and_border_and_keeps_its_buffe
     let mask = EXT_HOVER_PAINT | fields << EXT_HOVER_FIELDS_SHIFT | sides | EXT_IMAGE;
     let width_word = u32::from_le_bytes([0, 0, 3, 0]);
     let size_word = 2 | 2 << 16;
-    let record = [
-        mask,
-        PAINT_HOVER_BG,
-        PAINT_BORDER,
-        0,
-        width_word,
-        size_word,
-        0,
-        0,
-        0,
-    ];
+    let record = [mask, PAINT_HOVER_BG, PAINT_BORDER, 0, width_word, size_word, 0, 0, 0];
     arena.write_words(table, &record);
     arena.ext = [table, record.len() as u32];
     let picture = UiElement {
@@ -4942,8 +4700,7 @@ fn a_picture_under_the_pointer_takes_its_hover_bg_and_border_and_keeps_its_buffe
     let lit = GpuPrimitive {
         bg_color: PAINT_HOVER_BG,
         border_color: PAINT_BORDER,
-        border_width_and_sides: GpuPrimitive::pack_border_width_and_sides(3, BORDER_LEFT)
-            | rest.border_width_and_sides,
+        border_width_and_sides: GpuPrimitive::pack_border_width_and_sides(3, BORDER_LEFT) | rest.border_width_and_sides,
         ..rest
     };
     assert_eq!(place(on_picture), lit);
@@ -4962,10 +4719,7 @@ fn each_fit_draws_its_picture_at_the_size_css_gives_it_and_a_natural_size_follow
         IMAGE_FIT_NONE,
         IMAGE_FIT_SCALE_DOWN,
     ];
-    let mut table: Vec<u32> = fits
-        .iter()
-        .flat_map(|&fit| build_image_record(40, 20, fit))
-        .collect();
+    let mut table: Vec<u32> = fits.iter().flat_map(|&fit| build_image_record(40, 20, fit)).collect();
     table.extend(build_image_record(1, 10_000, IMAGE_FIT_COVER));
     let table_bytes = arena.write_ext_table(&table);
     let wide_bytes = 40 * 20 * 4;
@@ -5009,9 +4763,7 @@ fn each_fit_draws_its_picture_at_the_size_css_gives_it_and_a_natural_size_follow
         },
     ];
     let mut solver = LayoutSolver::new();
-    arena
-        .capture(&mut solver, &elements, frame_bytes_used)
-        .unwrap();
+    arena.capture(&mut solver, &elements, frame_bytes_used).unwrap();
     let mut solve_dests = |scale_permille: u16| {
         solver.set_scale(scale_permille);
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
@@ -5028,10 +4780,7 @@ fn each_fit_draws_its_picture_at_the_size_css_gives_it_and_a_natural_size_follow
             &mut prims,
         );
         let images = filter_primitives(&prims[..solved.emitted_primitives], PRIM_KIND_IMAGE);
-        images
-            .iter()
-            .map(|image| read_image_dest(image))
-            .collect::<Vec<_>>()
+        images.iter().map(|image| read_image_dest(image)).collect::<Vec<_>>()
     };
     let at_one = [
         [100, 50],
@@ -5174,22 +4923,12 @@ fn a_contain_stays_inside_its_content_box_and_a_cover_covers_it_at_every_scale()
         IMAGE_FIT_NONE,
         IMAGE_FIT_SCALE_DOWN,
     ];
-    let sources: [[u32; 2]; 6] = [
-        [1000, 11],
-        [3, 20],
-        [1304, 67],
-        [48, 30],
-        [320, 200],
-        [593, 186],
-    ];
+    let sources: [[u32; 2]; 6] = [[1000, 11], [3, 20], [1304, 67], [48, 30], [320, 200], [593, 186]];
     let dests = |[src_w, src_h]: [u32; 2], scale_permille: u16, content: [i64; 2]| {
         let size = ImageSize::new(src_w | src_h << 16, scale_permille);
         [IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER].map(|fit| size.calculate_dest(fit, content))
     };
-    assert_eq!(
-        dests([1000, 11], 1250, [1230, 13]),
-        [[1182, 13], [1230, 14]]
-    );
+    assert_eq!(dests([1000, 11], 1250, [1230, 13]), [[1182, 13], [1230, 14]]);
     assert_eq!(dests([3, 20], 1250, [3, 24]), [[3, 20], [4, 24]]);
     assert_eq!(dests([1304, 67], 670, [868, 44]), [[856, 44], [868, 45]]);
     assert_eq!(dests([1973, 1], 250, [513, 1]), [[513, 1], [1973, 1]]);
@@ -5212,8 +4951,7 @@ fn a_contain_stays_inside_its_content_box_and_a_cover_covers_it_at_every_scale()
                     rows += 1;
                     let [contain, cover] = [IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER]
                         .map(|fit| size.calculate_dest(fit, content).map(i64::from));
-                    let takes_a_side =
-                        |dest: [i64; 2]| dest[0] == content[0] || dest[1] == content[1];
+                    let takes_a_side = |dest: [i64; 2]| dest[0] == content[0] || dest[1] == content[1];
                     let inside = contain[0] <= content[0] && contain[1] <= content[1];
                     let covers = cover[0] >= content[0] && cover[1] >= content[1];
                     if !inside || !covers || !takes_a_side(contain) || !takes_a_side(cover) {
@@ -5223,11 +4961,7 @@ fn a_contain_stays_inside_its_content_box_and_a_cover_covers_it_at_every_scale()
             }
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "{} of {rows} rows: {wrong:?}",
-        wrong.len()
-    );
+    assert!(wrong.is_empty(), "{} of {rows} rows: {wrong:?}", wrong.len());
 }
 
 // Catches a picture with no width whose height follows a track and whose width stays at the aspect of its full height.
@@ -5253,8 +4987,7 @@ fn a_picture_whose_height_follows_a_track_takes_its_width_from_the_aspect_at_eve
 // Catches an encoded picture that keeps the size 0 of its block, a broken picture that takes a size, a sized broken picture
 // that drops its background, an encoded picture that counts as dropped, and a drawn size taken from the wrong picture.
 #[test]
-fn an_encoded_picture_takes_the_size_in_its_header_on_the_first_frame_and_a_broken_one_draws_its_box()
- {
+fn an_encoded_picture_takes_the_size_in_its_header_on_the_first_frame_and_a_broken_one_draws_its_box() {
     let mut arena = TestArena::new();
     let EncodedFiles { starts, broken } = write_encoded_files(&mut arena);
     let table_bytes = arena.write_ext_table(&build_image_record(0, 0, IMAGE_FIT_COVER));
@@ -5373,9 +5106,7 @@ fn the_store_drops_the_copies_a_frame_left_out_at_its_end_and_fails_a_frame_past
             text_len: len - shorter,
             ..UiElement::default()
         });
-        iter::once(build_column_root())
-            .chain(pictures)
-            .collect::<Vec<_>>()
+        iter::once(build_column_root()).chain(pictures).collect::<Vec<_>>()
     };
     let mut images = EncodedImages::default();
     let mut solver = LayoutSolver::new();
@@ -5471,11 +5202,7 @@ fn the_decode_margin_holds_the_pictures_within_one_size_of_their_scroll_containe
         .map(|margin| [margin.picture, margin.distance as u32])
         .collect();
     assert_eq!(found, [[10, 0], [8, 10], [3, 20], [4, 60]]);
-    assert!(
-        margin
-            .iter()
-            .all(|margin| margin.drawn == solver.encoded_draws()[0])
-    );
+    assert!(margin.iter().all(|margin| margin.drawn == solver.encoded_draws()[0]));
 }
 
 // Catches a carousel whose growth on x the page cuts back to its box because the page scrolls only on y, and a margin
@@ -5589,10 +5316,7 @@ fn the_decode_margin_of_a_list_in_a_fixed_shell_holds_the_rows_within_one_height
         height: 50,
         ..build_encoded_picture(heap + index * 512, PNG)
     });
-    let elements: Vec<_> = [build_column_root(), shell, list]
-        .into_iter()
-        .chain(rows)
-        .collect();
+    let elements: Vec<_> = [build_column_root(), shell, list].into_iter().chain(rows).collect();
     assert_eq!(solve_margin(&mut arena, &elements, 5), [[2, 0], [3, 50]]);
 }
 
@@ -5628,10 +5352,7 @@ fn the_decode_margin_leaves_out_a_container_five_screens_below() {
         height: 50,
         ..build_encoded_picture(heap + index * 512, PNG)
     });
-    let elements: Vec<_> = [page, spacer, container]
-        .into_iter()
-        .chain(pictures)
-        .collect();
+    let elements: Vec<_> = [page, spacer, container].into_iter().chain(pictures).collect();
     assert!(solve_margin(&mut arena, &elements, 2).is_empty());
 }
 
@@ -5639,8 +5360,7 @@ fn the_decode_margin_leaves_out_a_container_five_screens_below() {
 // that grows with the square of the frame, a clip of a deep chain that loses its rows, a walk that computes the clip of
 // an ancestor once per picture, and a solve after a scroll of the list that keeps the clips of the solve before.
 #[test]
-fn the_decode_margin_of_10000_pictures_under_10000_nested_containers_holds_the_rows_below_the_list()
-{
+fn the_decode_margin_of_10000_pictures_under_10000_nested_containers_holds_the_rows_below_the_list() {
     let count = 10_000;
     let len = PNG.len() as u32;
     let mut arena = TestArena::with_rodata_size(count * len);
@@ -5679,9 +5399,7 @@ fn the_decode_margin_of_10000_pictures_under_10000_nested_containers_holds_the_r
     assert_eq!(solver.margin_clip_count, count as usize + 1);
     solve_in_view_at(&mut solver, &ScrollStates::with_offset(4, VERTICAL, 50));
     let above = (0..5).map(|row| [row, (4 - row) * 10]);
-    let mut expected: Vec<_> = above
-        .chain((15..25).map(|row| [row, (row - 15) * 10]))
-        .collect();
+    let mut expected: Vec<_> = above.chain((15..25).map(|row| [row, (row - 15) * 10])).collect();
     expected.sort_unstable_by_key(|&[row, distance]| (distance, row));
     assert_eq!(read_margin(&solver), expected);
     assert_eq!(solver.margin_clip_count, count as usize + 1);
@@ -5767,9 +5485,7 @@ fn a_picture_without_a_record_takes_the_host_sizing_bit_and_a_guest_one_fails_th
             flags: LAYOUT_HOST_VIRTUAL,
         })
     );
-    arena
-        .capture(&mut solver, &[build_column_root(), picture], 0)
-        .unwrap();
+    arena.capture(&mut solver, &[build_column_root(), picture], 0).unwrap();
     assert_ne!(solver.elements()[1].layout_flags & LAYOUT_HOST_SIZED, 0);
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| ui.image_bytes(Style::new(), PNG));
@@ -5791,10 +5507,7 @@ fn a_picture_whose_visit_failed_keeps_the_guest_sizing_bit_in_the_first_error() 
     let scrolled = PIXELS_LEAF | LAYOUT_HOST_SIZED | LAYOUT_SCROLL_Y;
     let cases = [
         (
-            UiElement {
-                ext_idx: 1,
-                ..flagged
-            },
+            UiElement { ext_idx: 1, ..flagged },
             LayoutError::UnsupportedLayoutFlags {
                 index: 1,
                 flags: PIXELS_LEAF | LAYOUT_HOST_SIZED,
@@ -5870,11 +5583,7 @@ fn a_picture_outside_the_memory_of_the_guest_fails_out_of_bounds_past_the_bytes_
     let mut solver = LayoutSolver::new();
     assert_eq!(
         arena.capture(&mut solver, &[build_column_root(), outside], 0),
-        Err(LayoutError::EncodedImageOutOfBounds {
-            index: 1,
-            offset,
-            len
-        })
+        Err(LayoutError::EncodedImageOutOfBounds { index: 1, offset, len })
     );
 }
 
@@ -5899,11 +5608,7 @@ fn a_failed_pass_0_drops_the_pictures_it_read() {
         parent_idx: 5,
         ..UiElement::default()
     };
-    let failed = [
-        build_column_root(),
-        build_encoded_picture(rodata, PNG),
-        orphan,
-    ];
+    let failed = [build_column_root(), build_encoded_picture(rodata, PNG), orphan];
     let captured = arena.capture_with_images(&mut solver, &failed, 0, &mut images);
     assert!(captured.is_err());
     assert_eq!(images.broken_count(), 0);
@@ -6204,9 +5909,7 @@ fn copies_of_paths_that_leave_the_text_count_against_the_text_of_a_frame() {
             Err(LayoutError::TextScratchOverflow)
         );
     }
-    arena
-        .capture(&mut solver, &build_frame(0), frame_bytes)
-        .unwrap();
+    arena.capture(&mut solver, &build_frame(0), frame_bytes).unwrap();
     assert_eq!(solver.path_pictures().count(), 1);
     assert_eq!(solver.frame.text_scratch.len(), MAX_ROUTE_LEN);
 }
@@ -6259,13 +5962,8 @@ fn image_bytes_does_not_write_a_record_for_a_plain_style_and_writes_one_for_a_ba
     let elements = solver.elements();
     assert_eq!([1, 2].map(|index| elements[index].ext_idx), [0, 0]);
     assert_eq!(elements[3].ext_idx, elements[4].ext_idx);
-    assert_eq!(
-        read_record(&solver, 3),
-        [EXT_IMAGE, 0, IMAGE_FIT_COVER, 0, 0]
-    );
-    let is_picture = |elem: &UiElement| {
-        (elem.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF && elem.role == ROLE_IMAGE
-    };
+    assert_eq!(read_record(&solver, 3), [EXT_IMAGE, 0, IMAGE_FIT_COVER, 0, 0]);
+    let is_picture = |elem: &UiElement| (elem.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF && elem.role == ROLE_IMAGE;
     assert!(elements[1..].iter().all(is_picture));
 }
 
@@ -6296,9 +5994,7 @@ fn image_path_writes_its_source_into_the_image_block_and_points_the_leaf_at_the_
     });
     let expected = ["/a.png", "/photos/7.webp", "/c.png", "/a.png", "/b.png"];
     assert_eq!(paths, expected);
-    let is_picture = |elem: &UiElement| {
-        (elem.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF && elem.role == ROLE_IMAGE
-    };
+    let is_picture = |elem: &UiElement| (elem.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF && elem.role == ROLE_IMAGE;
     assert!(elements[1..].iter().all(is_picture));
 }
 
@@ -6335,10 +6031,7 @@ fn pictures_in_rodata_past_the_bytes_a_view_holds_pass_and_copies_outside_rodata
     arena
         .capture_with_images(&mut solver, &frame, tail, &mut images)
         .unwrap();
-    let sizes = solver
-        .encoded_pictures()
-        .iter()
-        .map(|picture| picture.size_word);
+    let sizes = solver.encoded_pictures().iter().map(|picture| picture.size_word);
     assert_eq!(sizes.collect::<Vec<_>>(), [6 | 4 << 16; 4]);
     let past_the_copies: Vec<_> = iter::once(build_column_root()).chain(copies(5)).collect();
     let captured = arena.capture_with_images(&mut solver, &past_the_copies, tail, &mut images);
@@ -6362,8 +6055,7 @@ fn the_new_rodata_entries_of_a_frame_copy_at_most_the_bytes_of_rodata() {
     };
     let mut images = EncodedImages::default();
     let mut solver = LayoutSolver::new();
-    let mut capture =
-        |elements: &[UiElement]| arena.capture_with_images(&mut solver, elements, 0, &mut images);
+    let mut capture = |elements: &[UiElement]| arena.capture_with_images(&mut solver, elements, 0, &mut images);
     assert_eq!(capture(&cut(1)), Ok(()));
     assert_eq!(capture(&cut(2)), Ok(()));
     assert_eq!(capture(&cut(4)), Err(LayoutError::EncodedImageOverflow));
@@ -6380,12 +6072,7 @@ fn solve_in_view(arena: &mut TestArena, elements: &[UiElement], pictures: usize)
     let mut images = EncodedImages::default();
     (arena.capture_with_images(&mut solver, elements, 0, &mut images)).unwrap();
     assert_eq!(solver.encoded_pictures().len(), pictures);
-    assert!(
-        solver
-            .encoded_pictures()
-            .iter()
-            .all(|picture| picture.size_word != 0)
-    );
+    assert!(solver.encoded_pictures().iter().all(|picture| picture.size_word != 0));
     solve_in_view_at(&mut solver, &ScrollStates::default());
     solver
 }
@@ -6434,9 +6121,7 @@ fn read_wanted_paths(solver: &mut LayoutSolver) -> Vec<u32> {
 // Each margin picture of the last solve of `solver` as its index and its distance
 fn read_margin(solver: &LayoutSolver) -> Vec<[u32; 2]> {
     let margin = solver.margin_pictures().iter();
-    margin
-        .map(|margin| [margin.picture, margin.distance as u32])
-        .collect()
+    margin.map(|margin| [margin.picture, margin.distance as u32]).collect()
 }
 
 pub(crate) fn build_column_root() -> UiElement {
@@ -6510,9 +6195,7 @@ fn a_picture_reads_its_image_block_from_the_table_pass0_checked_at_every_scale()
         },
     ];
     let mut solver = LayoutSolver::new();
-    arena
-        .capture(&mut solver, &elements, table_bytes + 4)
-        .unwrap();
+    arena.capture(&mut solver, &elements, table_bytes + 4).unwrap();
     solver.set_scale(2000);
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     solver.solve(
@@ -6567,9 +6250,7 @@ fn a_shadowed_picture_draws_its_shadow_first_and_its_box_until_its_image_is_plac
         },
     ];
     let mut solver = LayoutSolver::new();
-    arena
-        .capture(&mut solver, &elements, table_bytes + 4)
-        .unwrap();
+    arena.capture(&mut solver, &elements, table_bytes + 4).unwrap();
     let solve_into = |solver: &mut LayoutSolver, prims: &mut [GpuPrimitive]| {
         solver.solve(
             ClipRect::from_viewport(0, 0, 200, 200),
@@ -6585,21 +6266,14 @@ fn a_shadowed_picture_draws_its_shadow_first_and_its_box_until_its_image_is_plac
     };
     let mut prims = vec![GpuPrimitive::default(); 2];
     let solved = solve_into(&mut solver, &mut prims);
-    assert_eq!(
-        [solved.emitted_primitives, solved.dropped_primitives],
-        [2, 0]
-    );
+    assert_eq!([solved.emitted_primitives, solved.dropped_primitives], [2, 0]);
     let [shadow, picture] = [prims[0], prims[1]];
     assert_eq!(
         [shadow.pos, shadow.size, picture.pos, picture.size],
         [[20.0, 20.0], [40.0, 20.0], [20.0, 20.0], [40.0, 20.0]]
     );
     assert_eq!(
-        [
-            shadow.kind_and_offset >> 24,
-            shadow.bg_color,
-            shadow.shadow_blur
-        ],
+        [shadow.kind_and_offset >> 24, shadow.bg_color, shadow.shadow_blur],
         [PRIM_KIND_SHADOW, 51, 6.0f32.to_bits()]
     );
     let unplaced = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, IMAGE_SLOT_NONE);
@@ -6628,10 +6302,7 @@ fn a_shadowed_picture_draws_its_shadow_first_and_its_box_until_its_image_is_plac
     );
     let mut full = vec![GpuPrimitive::default(); 1];
     let solved = solve_into(&mut solver, &mut full);
-    assert_eq!(
-        [solved.emitted_primitives, solved.dropped_primitives],
-        [1, 1]
-    );
+    assert_eq!([solved.emitted_primitives, solved.dropped_primitives], [1, 1]);
     assert_eq!(full[0].kind_and_offset, unplaced);
 }
 
@@ -6642,27 +6313,18 @@ fn a_shadow_passes_the_containers_that_hold_its_box_whole_and_stops_at_its_scrol
     let mut solver = LayoutSolver::new();
     {
         let mut ui = solver.begin_host_frame(0);
-        let card = Style::new()
-            .w(100)
-            .h(40)
-            .bg(PAINT_REST_BG)
-            .radius(12)
-            .shadow(8);
+        let card = Style::new().w(100).h(40).bg(PAINT_REST_BG).radius(12).shadow(8);
         let narrow = Style::new().col().w(30);
         ui.container(Style::new().col().pad(20).gap(30), |ui| {
             ui.container(Style::new().col(), |ui| ui.element(card.id(WRAPPED_CARD)));
             ui.container(narrow, |ui| ui.element(card.id(CUT_CARD)));
             ui.container(narrow, |ui| {
-                ui.container(Style::new().col().w(100), |ui| {
-                    ui.element(card.id(DEEP_CUT_CARD))
-                })
+                ui.container(Style::new().col().w(100), |ui| ui.element(card.id(DEEP_CUT_CARD)))
             });
             ui.container(Style::new().col(), |ui| {
                 ui.pixels(card.id(WRAPPED_PICTURE), &[[0; 4]], 1, 1)
             });
-            ui.container(narrow, |ui| {
-                ui.pixels(card.id(CUT_PICTURE), &[[0; 4]], 1, 1)
-            });
+            ui.container(narrow, |ui| ui.pixels(card.id(CUT_PICTURE), &[[0; 4]], 1, 1));
             ui.container(Style::new().col(), |ui| {
                 let list = Style::new().col().w(300).h(200).scroll_y().shadow(8);
                 ui.container(list.id(SHADOW_LIST), |ui| {
@@ -6679,9 +6341,7 @@ fn a_shadow_passes_the_containers_that_hold_its_box_whole_and_stops_at_its_scrol
     let find_clip = |id: u64, kind: u32| {
         let rect = solver.get_node_rect(find_element(&solver, id));
         let primitive = (prims.iter())
-            .find(|prim| {
-                prim.kind_and_offset >> 24 == kind && prim.pos == [rect.x as f32, rect.y as f32]
-            })
+            .find(|prim| prim.kind_and_offset >> 24 == kind && prim.pos == [rect.x as f32, rect.y as f32])
             .expect("the element draws its shadow");
         [primitive.clip_min_xy, primitive.clip_max_xy]
     };
@@ -6730,9 +6390,7 @@ fn a_shadow_reaches_into_its_list_from_a_card_scrolled_out_of_sight_inside_a_wra
                 ui.element(head.id(PEEK_HEAD));
                 ui.container(Style::new().row(), |ui| {
                     ui.container(Style::new().col(), |ui| ui.element(card.id(PEEK_CARD)));
-                    ui.container(Style::new().col().h(1), |ui| {
-                        ui.element(card.id(COLLAPSED_CARD))
-                    });
+                    ui.container(Style::new().col().h(1), |ui| ui.element(card.id(COLLAPSED_CARD)));
                 });
                 ui.element(Style::new().w(100).h(1000));
             });
@@ -6743,8 +6401,7 @@ fn a_shadow_reaches_into_its_list_from_a_card_scrolled_out_of_sight_inside_a_wra
     let solved = solve_scrolled(&mut solver, &scrolls, &mut prims);
     prims.truncate(solved.emitted_primitives);
     let list_index = find_element(&solver, PEEK_LIST);
-    let [list, peek] =
-        [list_index, find_element(&solver, PEEK_CARD)].map(|at| solver.get_node_rect(at));
+    let [list, peek] = [list_index, find_element(&solver, PEEK_CARD)].map(|at| solver.get_node_rect(at));
     assert_eq!(peek.y + peek.h, list.y - 4);
     let boxes_of = |id: u64| {
         let rect = solver.get_node_rect(find_element(&solver, id));
@@ -6756,10 +6413,7 @@ fn a_shadow_reaches_into_its_list_from_a_card_scrolled_out_of_sight_inside_a_wra
     };
     let list_clip = solver.scratch[list_index].clip_rect;
     let [card, head] = [PEEK_CARD, PEEK_HEAD].map(&boxes_of);
-    assert_eq!(
-        [card.len(), head.len(), boxes_of(COLLAPSED_CARD).len()],
-        [1, 1, 0]
-    );
+    assert_eq!([card.len(), head.len(), boxes_of(COLLAPSED_CARD).len()], [1, 1, 0]);
     assert_eq!(card[0].1, [list_clip.pack_min(), list_clip.pack_max()]);
     assert!(card[0].0 < head[0].0);
 }
@@ -6786,7 +6440,10 @@ fn each_frame_paints_by_its_own_owners_while_the_ids_move_between_its_elements()
     assert_eq!(lit, [PAINT_HOVER_BG; 3]);
 }
 
-// Catches an active tab that changes under the pointer, a button around a pressed button that keeps its hover paint, an inactive tab that darkens under its pressed close button, a component that takes the kept paint of another variant or of the other state of a toggle, and a button that keeps the paint of the theme set before it.
+// Catches an active tab that changes under the pointer, a button around a pressed button that keeps its hover
+// paint, an inactive tab that darkens under its pressed close button, a component that takes the kept paint of
+// another variant or of the other state of a toggle, and a button that keeps the paint of the theme
+// set before it.
 #[test]
 fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_with() {
     let mut solver = LayoutSolver::new();
@@ -6805,8 +6462,7 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
         ui.button(OTHER_PRIMARY_BUTTON, "go", Variant::Primary);
     });
     let rest = solve_painted(&mut solver, NO_POINTER, 0);
-    let [tab, other_tab, other_close] =
-        [TAB, OTHER_TAB, OTHER_TAB_CLOSE].map(|id| find_element(&solver, id));
+    let [tab, other_tab, other_close] = [TAB, OTHER_TAB, OTHER_TAB_CLOSE].map(|id| find_element(&solver, id));
     let on_tab = calculate_center(&solver, tab + 1);
     assert_eq!(solve_painted(&mut solver, on_tab, 0), rest);
     let on_close = calculate_center(&solver, other_close);
@@ -6847,7 +6503,8 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
     assert_eq!(hover_bgs, expected);
 }
 
-// Catches a button or a toggle with DISABLED_ID that names a record, keeps the colors of the enabled control or fades another color, changes its size when it turns off, and a component with an id that changes with it.
+// Catches a button or a toggle with DISABLED_ID that names a record, keeps the colors of the enabled control or
+// fades another color, changes its size when it turns off, and a component with an id that changes with it.
 #[test]
 fn text_with_no_color_set_draws_in_the_text_color_of_the_current_theme() {
     let mut solver = LayoutSolver::new();
@@ -6863,22 +6520,11 @@ fn text_with_no_color_set_draws_in_the_text_color_of_the_current_theme() {
         ui.text(Style::new(), "other theme");
     });
     solve_painted(&mut solver, NO_POINTER, 0);
-    let colors: Vec<u32> = solver.elements()[1..]
-        .iter()
-        .map(|elem| elem.text_color)
-        .collect();
+    let colors: Vec<u32> = solver.elements()[1..].iter().map(|elem| elem.text_color).collect();
     let text = Theme::MOCHA.text;
     assert_eq!(
         colors,
-        [
-            text,
-            text,
-            text,
-            HOST_TEXT_COLOR,
-            0xFFFF_FF00,
-            0,
-            PAINT_BORDER
-        ]
+        [text, text, text, HOST_TEXT_COLOR, 0xFFFF_FF00, 0, PAINT_BORDER]
     );
 }
 
@@ -6919,10 +6565,7 @@ fn a_component_with_disabled_id_is_disabled_in_the_faded_colors_of_its_state_at_
             .filter(|&index| is_wanted(&elements[index]))
             .collect()
     };
-    assert_eq!(
-        collect_indices(|elem| elem.id == DISABLED_ID),
-        [2, 4, 6, 11, 19]
-    );
+    assert_eq!(collect_indices(|elem| elem.id == DISABLED_ID), [2, 4, 6, 11, 19]);
     assert_eq!(
         collect_indices(|elem| elem.ext_idx != 0),
         [1, 2, 3, 4, 5, 6, 8, 11, 16, 19]
@@ -7067,27 +6710,16 @@ fn a_slider_thumb_sits_where_its_fill_ends_and_the_pointer_there_reads_its_value
             });
             solve_view(&mut solver, ClipRect::from_viewport(0, 0, 1000, 300), 0);
             let slider = find_element(&solver, SLIDER);
-            let [track, fill, thumb] =
-                [1, 2, 3].map(|offset| solver.get_node_rect(slider + offset));
+            let [track, fill, thumb] = [1, 2, 3].map(|offset| solver.get_node_rect(slider + offset));
             let doubled_center = 2 * thumb.x + thumb.w;
-            let fill_end = if permille == 0 {
-                track.x
-            } else {
-                fill.x + fill.w
-            };
-            assert!(
-                (doubled_center - 2 * fill_end).abs() <= 2,
-                "{permille} at {scale}"
-            );
+            let fill_end = if permille == 0 { track.x } else { fill.x + fill.w };
+            assert!((doubled_center - 2 * fill_end).abs() <= 2, "{permille} at {scale}");
             let mut entries = Vec::new();
             solver.build_watch_entries(&[], &mut entries);
             let watch = entries.iter().find(|entry| entry.id == SLIDER).unwrap();
             let pointer_x = doubled_center * 1000 / (2 * i32::from(scale));
             let read = slider_permille_from_pointer(pointer_x, watch);
-            assert!(
-                read.abs_diff(permille) <= 10,
-                "{read} for {permille} at {scale}"
-            );
+            assert!(read.abs_diff(permille) <= 10, "{read} for {permille} at {scale}");
         }
     }
 }
@@ -7152,10 +6784,7 @@ fn the_radios_of_a_group_take_one_tab_stop_and_the_slider_after_them_takes_its_k
     });
     assert_eq!(solver.find_next_focus(0, false), Some(sizes[1]));
     assert_eq!(solver.find_next_focus(sizes[1], false), Some(SLIDER));
-    assert_eq!(
-        solver.find_radio_group_step(sizes[1], false),
-        Some((sizes[2], false))
-    );
+    assert_eq!(solver.find_radio_group_step(sizes[1], false), Some((sizes[2], false)));
     assert_eq!(solver.find_focusable_role(SLIDER), Some(ROLE_SLIDER));
 }
 
@@ -7205,22 +6834,17 @@ fn the_border_sides_of_a_style_reach_the_primitive_of_its_box() {
             write(&mut solver.begin_host_frame(0));
         }
         let boxes = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
-        let borders: Vec<_> = boxes
-            .iter()
-            .map(|prim| prim.border_width_and_sides)
-            .collect();
+        let borders: Vec<_> = boxes.iter().map(|prim| prim.border_width_and_sides).collect();
         assert_eq!(
             borders,
-            [
-                pack(1, 0),
-                pack(1, BORDER_BOTTOM),
-                pack(2, BORDER_TOP | BORDER_LEFT)
-            ]
+            [pack(1, 0), pack(1, BORDER_BOTTOM), pack(2, BORDER_TOP | BORDER_LEFT)]
         );
     }
 }
 
-// Catches a disabled button that lights the card around it, shows the card as pressable, hands its own id or the ids of its ancestors to the guest as a hover, or hit tests as the card, a card that stops lighting beside it, and a host frame that takes the id of a disabled button of the bar as its hot id.
+// Catches a disabled button that lights the card around it, shows the card as pressable, hands its own id or the
+// ids of its ancestors to the guest as a hover, or hit tests as the card, a card that stops lighting beside it,
+// and a host frame that takes the id of a disabled button of the bar as its hot id.
 #[test]
 fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_beside_it() {
     let lit = Paint::new().border(PAINT_BORDER, 2);
@@ -7237,20 +6861,14 @@ fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_besid
             .takes_pointer();
         ui.container(card.hover(lit).active(pressed), |ui| {
             ui.button(DISABLED_ID, "off", Variant::Secondary);
-            ui.text(
-                Style::new().font_size(14).text_color(HOST_TEXT_COLOR),
-                "beside",
-            );
+            ui.text(Style::new().font_size(14).text_color(HOST_TEXT_COLOR), "beside");
         });
     });
     let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
     let [on_button, beside] = [2, 3].map(|index| calculate_center(&solver, index));
     let [mouse_x, mouse_y] = on_button;
     assert_eq!(solver.hit_test(mouse_x, mouse_y), DISABLED_ID);
-    assert_eq!(
-        solver.find_hover_ids(mouse_x, mouse_y),
-        [0; FRAME_HOVER_IDS]
-    );
+    assert_eq!(solver.find_hover_ids(mouse_x, mouse_y), [0; FRAME_HOVER_IDS]);
     let [card, button] = rest[..] else {
         panic!("two boxes, {rest:?}");
     };
@@ -7282,7 +6900,9 @@ fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_besid
     assert!(!ui.is_hovered(DISABLED_ID));
 }
 
-// Catches a spacer that sets expand_h or draws a primitive or leaves free width before the trailing sibling, and a checkbox whose empty label adds a gap or whose unchecked state draws a glyph or whose disabled form loses DISABLED_ID or its enabled size.
+// Catches a spacer that sets expand_h or draws a primitive or leaves free width before the trailing sibling, and
+// a checkbox whose empty label adds a gap or whose unchecked state draws a glyph or whose disabled form loses
+// DISABLED_ID or its enabled size.
 #[test]
 fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
     let mut solver = LayoutSolver::new();
@@ -7298,11 +6918,7 @@ fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
     let elements = solver.elements();
     let spacer_index = 4;
     assert_eq!(elements[spacer_index].layout_flags, LAYOUT_EXPAND_W);
-    let [bare, enabled, disabled] = [
-        find_element(&solver, TOGGLE_OFF),
-        find_element(&solver, TOGGLE_ON),
-        9,
-    ];
+    let [bare, enabled, disabled] = [find_element(&solver, TOGGLE_OFF), find_element(&solver, TOGGLE_ON), 9];
     assert_eq!(elements[disabled].id, DISABLED_ID);
     let ext_idx = elements[disabled].ext_idx as usize;
     assert_eq!(solver.frame.ext_words[ext_idx - 1], NOT_ALLOWED_RECORD);
@@ -7314,11 +6930,7 @@ fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
             elements[disabled + 2].text_color,
             elements[disabled + 3].text_color,
         ],
-        [
-            fade(theme.primary),
-            fade(theme.on_primary),
-            fade(theme.text_muted),
-        ]
+        [fade(theme.primary), fade(theme.on_primary), fade(theme.text_muted),]
     );
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     for view_w in [400, 280] {
@@ -7339,16 +6951,14 @@ fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
         assert_eq!([bare_rect.w, bare_rect.h], [box_size, box_size]);
         let enabled_rect = solver.get_node_rect(enabled);
         let disabled_rect = solver.get_node_rect(disabled);
-        assert_eq!(
-            [enabled_rect.w, enabled_rect.h],
-            [disabled_rect.w, disabled_rect.h]
-        );
+        assert_eq!([enabled_rect.w, enabled_rect.h], [disabled_rect.w, disabled_rect.h]);
         assert_eq!(enabled_rect.x + enabled_rect.w, view_w);
         assert_eq!(
             solver.get_node_rect(spacer_index).w,
             view_w - box_size - enabled_rect.w - 16
         );
-        // Three checkbox boxes plus two check marks plus eight glyph primitives for the two "Done" labels, and zero primitives from the spacer or the unchecked mark.
+        // Three checkbox boxes plus two check marks plus eight glyph primitives for the two "Done" labels, and
+        // zero primitives from the spacer or the unchecked mark.
         assert_eq!(solved.emitted_primitives, 13);
     }
     let tight = ClipRect::from_viewport(0, 0, 40, 200);
@@ -7401,28 +7011,21 @@ fn icon_button_takes_its_variant_and_id_0_delegates_to_its_card_while_disabled_i
     let square = i32::from(BUTTON_HEIGHT);
     assert_eq!([icon_rect.w, icon_rect.h], [square, square]);
     let [on_passive_button, _] = [2, icon_index].map(|index| calculate_center(&solver, index));
-    assert_eq!(
-        solver.hit_test(on_passive_button[0], on_passive_button[1]),
-        CARD
-    );
+    assert_eq!(solver.hit_test(on_passive_button[0], on_passive_button[1]), CARD);
     let hovered = solve_painted(&mut solver, on_passive_button, 0);
     let card_rect = solver.get_node_rect(1);
     assert_eq!(find_box(&hovered, card_rect).bg_color, PAINT_HOVER_BG);
 }
 
-// Catches a hover walk that tests only the element under the pointer for `DISABLED_ID`, so a control with an id inside a disabled container hands the id of the container to the guest as a hover and lights the card past it.
+// Catches a hover walk that tests only the element under the pointer for `DISABLED_ID`, so a control with an id
+// inside a disabled container hands the id of the container to the guest as a hover and lights the card past it.
 #[test]
 fn a_disabled_container_hides_itself_and_the_card_past_it_from_the_hover_of_a_control_inside_it() {
     let lit = Paint::new().border(PAINT_BORDER, 2);
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().pad(8), |ui| {
-        let card = Style::new()
-            .row()
-            .pad(8)
-            .bg(PAINT_REST_BG)
-            .id(CARD)
-            .takes_pointer();
+        let card = Style::new().row().pad(8).bg(PAINT_REST_BG).id(CARD).takes_pointer();
         ui.container(card.hover(lit), |ui| {
             let off = ui.style_button(DISABLED_ID, Variant::Ghost).h(60).pad(8);
             ui.container(off, |ui| {
@@ -7450,20 +7053,12 @@ fn a_named_child_inside_a_target_passes_the_pointer_to_the_target_and_lights_wit
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().pad(8), |ui| {
-        let card = Style::new()
-            .row()
-            .pad(8)
-            .bg(PAINT_REST_BG)
-            .id(CARD)
-            .takes_pointer();
+        let card = Style::new().row().pad(8).bg(PAINT_REST_BG).id(CARD).takes_pointer();
         let pressed = Paint::new().bg(PAINT_ACTIVE_BG);
-        ui.container(
-            card.hover(Paint::new().bg(PAINT_HOVER_BG)).active(pressed),
-            |ui| {
-                let child = Style::new().w(40).h(20).bg(PAINT_REST_BG).id(ROW);
-                ui.element(child.hover(Paint::new().border(PAINT_BORDER, 2)));
-            },
-        );
+        ui.container(card.hover(Paint::new().bg(PAINT_HOVER_BG)).active(pressed), |ui| {
+            let child = Style::new().w(40).h(20).bg(PAINT_REST_BG).id(ROW);
+            ui.element(child.hover(Paint::new().border(PAINT_BORDER, 2)));
+        });
     });
     let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
     let [card, child] = rest[..] else {
@@ -7508,19 +7103,9 @@ fn a_target_without_an_id_over_a_named_target_takes_the_pointer_and_lights_its_o
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().pad(8), |ui| {
-        let below = Style::new()
-            .w(200)
-            .h(100)
-            .bg(PAINT_REST_BG)
-            .id(CARD)
-            .takes_pointer();
+        let below = Style::new().w(200).h(100).bg(PAINT_REST_BG).id(CARD).takes_pointer();
         ui.element(below.hover(Paint::new().bg(PAINT_HOVER_BG)));
-        let cover = Style::new()
-            .overlay()
-            .w(200)
-            .h(100)
-            .bg(PAINT_REST_BG)
-            .takes_pointer();
+        let cover = Style::new().overlay().w(200).h(100).bg(PAINT_REST_BG).takes_pointer();
         ui.element(cover.hover(Paint::new().border(PAINT_BORDER, 2)));
     });
     let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
@@ -7615,12 +7200,7 @@ fn a_text_input_and_a_top_layer_take_the_pointer_by_their_kind_and_a_hover_layer
         assert_eq!(solver.hit_test(x, y), id);
     }
 
-    let elements = [
-        root,
-        card,
-        layer(MENU_PANEL, PLACEMENT_TOP_LAYER_HOVER),
-        field,
-    ];
+    let elements = [root, card, layer(MENU_PANEL, PLACEMENT_TOP_LAYER_HOVER), field];
     arena.capture(&mut solver, &elements, 0).unwrap();
     solver.set_shown_tip(Some(TipTrigger {
         index: 1,
@@ -7702,10 +7282,7 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
     let hover = EXT_HOVER_PAINT | EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT;
     let active = EXT_ACTIVE_PAINT | EXT_PAINT_BG << EXT_ACTIVE_FIELDS_SHIFT;
     let [lit, pressed] = [[PAINT_HOVER_BG, 0, 0, 0], [PAINT_ACTIVE_BG, 0, 0, 0]];
-    let [rest_hover, rest_active] = [
-        [theme.surface_hover, 0, 0, 0],
-        [theme.surface_active, 0, 0, 0],
-    ];
+    let [rest_hover, rest_active] = [[theme.surface_hover, 0, 0, 0], [theme.surface_active, 0, 0, 0]];
     let track = u32::from(CQ_FLOOR) | u32::from(CQ_CEIL) << 16;
     let flags = |flags: u8| u32::from(flags) << CQ_LERP_FLAGS_SHIFT;
     let records = [1, 3, 5, 6, 7, 8, 9, 11].map(|index| read_record(&solver, index).to_vec());
@@ -7762,22 +7339,9 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
     assert_eq!(bare, [0; 3]);
     assert_eq!(elements[15].padding, [9, 7, 9, 7]);
     let sides = [5 | 3 << 16, 5 | 3 << 16, 0, flags(CQ_LERP_PADDING), 0, 0];
-    assert_eq!(
-        read_record(&solver, 15),
-        [&[EXT_CQ_LERP][..], &sides].concat()
-    );
-    let sizes = [
-        0,
-        0,
-        0,
-        flags(CQ_LERP_WIDTH | CQ_LERP_HEIGHT),
-        1 | 1 << 16,
-        0,
-    ];
-    assert_eq!(
-        read_record(&solver, 16),
-        [&[EXT_CQ_LERP][..], &sizes].concat()
-    );
+    assert_eq!(read_record(&solver, 15), [&[EXT_CQ_LERP][..], &sides].concat());
+    let sizes = [0, 0, 0, flags(CQ_LERP_WIDTH | CQ_LERP_HEIGHT), 1 | 1 << 16, 0];
+    assert_eq!(read_record(&solver, 16), [&[EXT_CQ_LERP][..], &sizes].concat());
     assert_eq!(solver.frame.ext_words.len(), 110);
 }
 
@@ -7809,10 +7373,7 @@ fn a_style_that_adds_nothing_keeps_its_record_and_a_name_merges_over_a_baked_rec
         .count();
     assert_eq!(button_records, 0);
     let named = first_button + buttons as usize;
-    assert_eq!(
-        read_record(&solver, named)[..3],
-        [EXT_CQ_TRACK, 100 | 400 << 16, 1]
-    );
+    assert_eq!(read_record(&solver, named)[..3], [EXT_CQ_TRACK, 100 | 400 << 16, 1]);
     let of_track = read_record(&solver, named + 1);
     assert_eq!([of_track[0], of_track[6]], [EXT_CQ_LERP, 2]);
 }
@@ -7832,8 +7393,7 @@ fn a_bound_after_a_link_finds_its_record_and_a_style_over_a_link_keeps_its_targe
         ui.element(card.min_w(10));
     });
     let [first, second, bound, same_bound, card] =
-        ["first", "second", "bound", "same_bound", "card"]
-            .map(|name| find_element(&solver, id(name)));
+        ["first", "second", "bound", "same_bound", "card"].map(|name| find_element(&solver, id(name)));
     let ext_idx = |index: usize| solver.elements()[index].ext_idx;
     assert_ne!(ext_idx(first), ext_idx(second));
     assert_eq!(ext_idx(bound), ext_idx(same_bound));
@@ -7868,10 +7428,7 @@ fn a_selection_across_links_copies_their_text() {
         element_count: count,
     };
     let copied = solver.collect_selected_text(selection).unwrap();
-    assert!(
-        copied.contains("the guide") && copied.contains("the notes"),
-        "{copied}"
-    );
+    assert!(copied.contains("the guide") && copied.contains("the notes"), "{copied}");
 }
 
 // Catches a link of the Host that loses its target, an invalid target that fails the frame where it keeps the View, a
@@ -7884,13 +7441,7 @@ fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_faili
     arena.write_bytes(rodata, b"/gallery\xFF\xFE");
     let block = |offset: u32, len: u32| [EXT_MORE, EXT_LINK, offset, len];
     let past = MAX_ROUTE_LEN as u32 + 1;
-    let table = [
-        block(rodata, 8),
-        block(0, 0),
-        block(0, past),
-        block(rodata + 8, 2),
-    ]
-    .concat();
+    let table = [block(rodata, 8), block(0, 0), block(0, past), block(rodata + 8, 2)].concat();
     let table_bytes = arena.write_ext_table(&table);
     let element = |id: u64, role: u8, record: u32| UiElement {
         id,
@@ -7919,9 +7470,7 @@ fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_faili
     ];
     let mut solver = LayoutSolver::new();
     arena.capture(&mut solver, &elements, table_bytes).unwrap();
-    let links: Vec<_> = (0..elements.len())
-        .map(|index| solver.find_link(index))
-        .collect();
+    let links: Vec<_> = (0..elements.len()).map(|index| solver.find_link(index)).collect();
     let invalid = |reason| Some(Err(reason));
     assert_eq!(
         links,
@@ -7947,8 +7496,7 @@ fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_faili
 // Catches Pass 0 that copies the target of an element other than a link of the Host, and a target that fails UTF-8 whose
 // dropped bytes stay outside the text budget of the frame
 #[test]
-fn pass0_reads_only_the_range_of_another_element_and_counts_a_dropped_target_against_the_text_budget()
- {
+fn pass0_reads_only_the_range_of_another_element_and_counts_a_dropped_target_against_the_text_budget() {
     let mut arena = TestArena::new();
     let rodata = arena.layout.rodata_offset;
     let len = MAX_ROUTE_LEN as u32;
@@ -7968,10 +7516,7 @@ fn pass0_reads_only_the_range_of_another_element_and_counts_a_dropped_target_aga
             a11y_flags: A11Y_TAKES_POINTER,
             ..UiElement::default()
         };
-        [root]
-            .into_iter()
-            .chain((0..count).map(element))
-            .collect::<Vec<_>>()
+        [root].into_iter().chain((0..count).map(element)).collect::<Vec<_>>()
     };
     let mut solver = LayoutSolver::new();
     arena
@@ -8023,7 +7568,8 @@ fn a_scale_keeps_the_mask2_pass0_checked_and_a_device_box_copies_its_whole_recor
     assert_eq!(record[first], EXT_LINK);
 }
 
-// Catches a paint pass that builds the owners table for a frame whose records hold only bounds, which walks every element of the frame.
+// Catches a paint pass that builds the owners table for a frame whose records hold only bounds, which walks every
+// element of the frame.
 #[test]
 fn a_frame_whose_records_hold_only_bounds_builds_no_owners_table() {
     let mut solver = LayoutSolver::new();
@@ -8038,7 +7584,10 @@ fn a_frame_whose_records_hold_only_bounds_builds_no_owners_table() {
     assert!(solver.owners.is_empty());
 }
 
-// Catches a preferred width that ignores its bounds, a cut written with the bounds swapped or with `clamp`, which leaves the most or panics when the least is above it, an expanding or a permille child of a column that passes its `max_w`, a text that a narrow parent squeezes below its `min_w`, and a root that keeps the whole viewport past its `max_w`.
+// Catches a preferred width that ignores its bounds, a cut written with the bounds swapped or with `clamp`, which
+// leaves the most or panics when the least is above it, an expanding or a permille child of a column that passes
+// its `max_w`, a text that a narrow parent squeezes below its `min_w`, and a root that keeps the whole viewport
+// past its `max_w`.
 #[test]
 fn an_element_takes_its_width_inside_its_bounds_and_its_least_wins_over_its_most_and_its_parent() {
     let mut solver = LayoutSolver::new();
@@ -8073,7 +7622,11 @@ fn a_root_takes_its_bounds_in_the_device_pixels_of_its_scale() {
     assert_eq!([root.w, root.h], [375, 250]);
 }
 
-// Catches a capped child that takes an equal share past its cap, a share that loses the pixels left or hands them to a child with no room, a least width left out of the basis, a row whose capped children leave the free width uncentered, a helper that leaves the count of its row above 0 or what it handed out in the free width, a permille child that passes its `max_w` or leaves its uncut width out of the free width, and a row with no width that measures the content of an expanding child past its `width` field where its basis is its `min_w`.
+// Catches a capped child that takes an equal share past its cap, a share that loses the pixels left or hands them
+// to a child with no room, a least width left out of the basis, a row whose capped children leave the free width
+// uncentered, a helper that leaves the count of its row above 0 or what it handed out in the free width, a permille
+// child that passes its `max_w` or leaves its uncut width out of the free width, and a row with no width that
+// measures the content of an expanding child past its `width` field where its basis is its `min_w`.
 #[test]
 fn a_row_hands_its_free_width_to_its_expanding_children_up_to_their_caps_exact_to_the_pixel() {
     let mut solver = LayoutSolver::new();
@@ -8113,7 +7666,8 @@ fn a_row_hands_its_free_width_to_its_expanding_children_up_to_their_caps_exact_t
     assert_eq!(spans.to_vec(), expected);
 }
 
-// Catches a minimum width that ignores `min_w`, so a child with a least width shrinks below it beside a sibling that keeps its room, and a basis that counts on one side of the room of a row in deficit.
+// Catches a minimum width that ignores `min_w`, so a child with a least width shrinks below it beside a sibling
+// that keeps its room, and a basis that counts on one side of the room of a row in deficit.
 #[test]
 fn a_child_with_a_least_width_keeps_it_in_a_row_in_deficit_while_its_siblings_shrink() {
     let mut solver = LayoutSolver::new();
@@ -8135,15 +7689,14 @@ fn a_child_with_a_least_width_keeps_it_in_a_row_in_deficit_while_its_siblings_sh
     assert_eq!(widths, [120, 70, 60]);
 }
 
-// Catches a height that ignores its bounds and a content height that keeps the uncut heights, an overlay, a stretched child of a row or a root that passes its `max_h`, a share of a column that passes a cap, loses the pixel left or lands twice, and a column whose capped children leave the free height uncentered.
+// Catches a height that ignores its bounds and a content height that keeps the uncut heights, an overlay, a
+// stretched child of a row or a root that passes its `max_h`, a share of a column that passes a cap, loses the
+// pixel left or lands twice, and a column whose capped children leave the free height uncentered.
 #[test]
 fn heights_stay_inside_their_bounds_and_a_column_shares_its_free_height_up_to_the_caps() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
-    ui.container(
-        Style::new().col().scroll_y().max_h(500),
-        write_heights_with_bounds,
-    );
+    ui.container(Style::new().col().scroll_y().max_h(500), write_heights_with_bounds);
     let viewport = ClipRect::from_viewport(0, 0, 400, 600);
     solver.solve(
         viewport,
@@ -8177,7 +7730,8 @@ fn heights_stay_inside_their_bounds_and_a_column_shares_its_free_height_up_to_th
     assert_eq!(spans.to_vec(), expected);
 }
 
-// Catches a fluid masonry card that finds its column from its `width` field and skips its `min_w`, so a card with only a least width spans the whole masonry.
+// Catches a fluid masonry card that finds its column from its `width` field and skips its `min_w`, so a card
+// with only a least width spans the whole masonry.
 #[test]
 fn fluid_masonry_cards_with_a_least_width_land_where_cards_of_that_width_land() {
     let viewport = ClipRect::from_viewport(0, 0, 700, 800);
@@ -8193,16 +7747,12 @@ fn fluid_masonry_cards_with_a_least_width_land_where_cards_of_that_width_land() 
             &mut DeterministicFonts::default(),
             &mut [],
         );
-        (2..7)
-            .map(|index| solver.get_node_rect(index))
-            .collect::<Vec<_>>()
+        (2..7).map(|index| solver.get_node_rect(index)).collect::<Vec<_>>()
     };
     let card = Style::new().col().expand_w().bg(HOST_ROOT_BG);
     let mut sized = LayoutSolver::new();
     let mut ui = sized.begin_host_frame(0);
-    ui.container(Style::new().col(), |ui| {
-        write_fluid_masonry(ui, card.w(220))
-    });
+    ui.container(Style::new().col(), |ui| write_fluid_masonry(ui, card.w(220)));
     let mut least = LayoutSolver::new();
     let mut ui = least.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
@@ -8213,7 +7763,9 @@ fn fluid_masonry_cards_with_a_least_width_land_where_cards_of_that_width_land() 
     assert_eq!(collect_cards(&mut least), cards);
 }
 
-// Catches a helper that writes the widths of the capped children of a row and leaves another expanding child of that row the `inner_w` of an earlier solve or frame, the same for an expanding child of a wrap row whose lines move with the width, and any read of a bound that depends on what an earlier solve left in the scratch.
+// Catches a helper that writes the widths of the capped children of a row and leaves another expanding child of
+// that row the `inner_w` of an earlier solve or frame, the same for an expanding child of a wrap row whose lines
+// move with the width, and any read of a bound that depends on what an earlier solve left in the scratch.
 #[test]
 fn a_frame_with_bounds_solved_after_another_frame_lays_out_like_a_new_solver() {
     let build_bounded_tour = |solver: &mut LayoutSolver| {
@@ -8298,9 +7850,7 @@ fn pass0_sets_the_sized_bit_from_the_record() {
     };
     let elements = [root, node(0), node(1), node(6)];
     let mut solver = LayoutSolver::new();
-    arena
-        .capture(&mut solver, &elements, frame_bytes_used)
-        .unwrap();
+    arena.capture(&mut solver, &elements, frame_bytes_used).unwrap();
     let sized: Vec<bool> = (0..4)
         .map(|index| (solver.elements()[index].layout_flags & LAYOUT_HOST_SIZED) != 0)
         .collect();
@@ -8386,7 +7936,9 @@ fn pass0_reports_the_first_refused_element_after_a_sized_one() {
     );
 }
 
-// Catches an expanding child of a wrap row that takes the whole inner width and starts a line of one, a line broken without its gaps, a free width that loses the pixels left or goes to a child of another line, and a line with no expanding child whose children grow.
+// Catches an expanding child of a wrap row that takes the whole inner width and starts a line of one, a line
+// broken without its gaps, a free width that loses the pixels left or goes to a child of another line, and a
+// line with no expanding child whose children grow.
 #[test]
 fn the_expanding_children_of_a_wrap_row_break_lines_at_their_widths_and_fill_each_line() {
     let mut solver = LayoutSolver::new();
@@ -8440,11 +7992,7 @@ fn capped_children_of_a_wrap_row_share_each_line_up_to_their_caps_and_a_lone_one
     let all_on_one_line = [[0, 0, 126], [136, 0, 127], [273, 0, 127]];
     let two_and_one = [[0, 0, 145], [155, 0, 145], [75, 30, 150]];
     let one_per_line = [[25, 0, 150], [25, 30, 150], [25, 60, 150]];
-    for (view_w, expected) in [
-        (400, all_on_one_line),
-        (300, two_and_one),
-        (200, one_per_line),
-    ] {
+    for (view_w, expected) in [(400, all_on_one_line), (300, two_and_one), (200, one_per_line)] {
         let viewport = ClipRect::from_viewport(0, 0, view_w, 300);
         solver.solve(
             viewport,
@@ -8461,7 +8009,10 @@ fn capped_children_of_a_wrap_row_share_each_line_up_to_their_caps_and_a_lone_one
     }
 }
 
-// Catches a wrapping text with a `max_w` that starts its line at the whole width and pushes its sibling below, a wrapping text with no `max_w` that shares a line, an expanding column that starts its line at a content width past the row or at no width, one with a `min_w` that starts its line at its content width, and a row that wraps inside a wrap row and takes a whole line like a text that wraps.
+// Catches a wrapping text with a `max_w` that starts its line at the whole width and pushes its sibling below, a
+// wrapping text with no `max_w` that shares a line, an expanding column that starts its line at a content width
+// past the row or at no width, one with a `min_w` that starts its line at its content width, and a row that wraps
+// inside a wrap row and takes a whole line like a text that wraps.
 #[test]
 fn a_wrapping_text_and_an_expanding_column_start_their_line_at_their_basis() {
     let mut solver = LayoutSolver::new();
@@ -8515,10 +8066,7 @@ fn a_wrapping_text_and_an_expanding_column_start_their_line_at_their_basis() {
         &mut [],
     );
     let wrap_row_beside_its_sibling = collect_spans(&solver, 18..20);
-    assert_eq!(
-        wrap_row_beside_its_sibling,
-        [[0, 132, 100], [110, 132, 190]]
-    );
+    assert_eq!(wrap_row_beside_its_sibling, [[0, 132, 100], [110, 132, 190]]);
     let text_beside_its_sibling = collect_spans(&solver, 2..4);
     let text_over_its_sibling = collect_spans(&solver, 5..7);
     let columns = [8, 9, 11, 14, 16].map(|index| {
@@ -8535,7 +8083,9 @@ fn a_wrapping_text_and_an_expanding_column_start_their_line_at_their_basis() {
     );
 }
 
-// Catches a child of a wrap row that expands in height and keeps its own height on its line, a stretch past its `max_h`, a stretch to the height of another line or of the row, a wrap row with a fixed height that stretches nothing, and a stretched child whose expanding child keeps the free height it had before the stretch.
+// Catches a child of a wrap row that expands in height and keeps its own height on its line, a stretch past its
+// `max_h`, a stretch to the height of another line or of the row, a wrap row with a fixed height that stretches
+// nothing, and a stretched child whose expanding child keeps the free height it had before the stretch.
 #[test]
 fn a_child_of_a_wrap_row_that_expands_in_height_fills_its_line_inside_its_bounds() {
     let mut solver = LayoutSolver::new();
@@ -8587,7 +8137,9 @@ fn a_child_of_a_wrap_row_that_expands_in_height_fills_its_line_inside_its_bounds
     assert_eq!(spans, expected);
 }
 
-// Catches Pass 2 and `measure_wrap_line` breaking a wrap row at different children, which leaves a line that holds an uncapped expanding child short of the right edge or pushes a child of a shared line past it, at any width from 60 to 700 px.
+// Catches Pass 2 and `measure_wrap_line` breaking a wrap row at different children, which leaves a line that holds
+// an uncapped expanding child short of the right edge or pushes a child of a shared line past it, at any width
+// from 60 to 700 px.
 #[test]
 fn each_line_of_a_wrap_row_with_an_uncapped_expanding_child_ends_at_its_edge_at_every_width() {
     let mut solver = LayoutSolver::new();
@@ -8598,8 +8150,7 @@ fn each_line_of_a_wrap_row_with_an_uncapped_expanding_child_ends_at_its_edge_at_
         .collect::<Vec<_>>();
     let is_uncapped = |solver: &LayoutSolver, index: usize| {
         let elem = &solver.elements()[index];
-        let is_expanding =
-            (elem.layout_flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
+        let is_expanding = (elem.layout_flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
         is_expanding && read_size_bounds(&solver.frame.ext_words, elem).max_w == i64::MAX
     };
     let mut filled_shared_lines = 0;
@@ -8632,11 +8183,7 @@ fn each_line_of_a_wrap_row_with_an_uncapped_expanding_child_ends_at_its_edge_at_
         for line in &lines {
             let has_uncapped = line.iter().any(|&child| is_uncapped(&solver, child));
             if has_uncapped {
-                assert_eq!(
-                    end(line[line.len() - 1]),
-                    right_edge,
-                    "inner width {inner_w}"
-                );
+                assert_eq!(end(line[line.len() - 1]), right_edge, "inner width {inner_w}");
             }
             if line.len() > 1 {
                 assert!(
@@ -8690,11 +8237,7 @@ fn a_stack_holds_its_children_on_one_line_while_they_fit_and_one_per_line_below(
     let whole_lines = vec![[0, 0, 345], [0, 28, 345], [0, 56, 345]];
     for (view_w, expected) in [(400, shared), (346, at_preferred), (345, whole_lines)] {
         solve_at(&mut solver, view_w, 0);
-        assert_eq!(
-            collect_spans(&solver, 2..5),
-            expected,
-            "choices in {view_w}"
-        );
+        assert_eq!(collect_spans(&solver, 2..5), expected, "choices in {view_w}");
     }
 
     let mut ui = solver.begin_host_frame(0);
@@ -8828,13 +8371,9 @@ fn a_text_at_the_end_lies_against_the_end_and_a_spread_text_stays_at_the_start()
     solve_at(&mut solver, 300, 0);
     let starts = [1, 2].map(|index| {
         let mut start = None;
-        solver.for_each_visible_element_line(
-            index,
-            &mut DeterministicAtlas::default(),
-            |_, line| {
-                start = Some([line.start_x, line.top_y]);
-            },
-        );
+        solver.for_each_visible_element_line(index, &mut DeterministicAtlas::default(), |_, line| {
+            start = Some([line.start_x, line.top_y]);
+        });
         start
     });
     assert_eq!(starts, [Some([176, 27]), Some([0, 40])]);
@@ -8848,30 +8387,21 @@ fn line_gap_sets_the_room_between_two_lines_and_gap_the_room_inside_a_line() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
-        ui.container(
-            Style::new().row().wrap().gap(10).line_gap(4).expand_w(),
-            |ui| {
-                for _ in 0..3 {
-                    ui.element(Style::new().w(100).h(20));
-                }
-            },
-        );
-        ui.container(
-            Style::new().row_or_col().gap(10).line_gap(0).expand_w(),
-            |ui| {
-                for _ in 0..3 {
-                    ui.element(Style::new().w(110).h(20));
-                }
-            },
-        );
-        ui.container(
-            Style::new().masonry().gap(10).line_gap(2).expand_w(),
-            |ui| {
-                for h in [20, 30, 20] {
-                    ui.element(Style::new().w(100).h(h));
-                }
-            },
-        );
+        ui.container(Style::new().row().wrap().gap(10).line_gap(4).expand_w(), |ui| {
+            for _ in 0..3 {
+                ui.element(Style::new().w(100).h(20));
+            }
+        });
+        ui.container(Style::new().row_or_col().gap(10).line_gap(0).expand_w(), |ui| {
+            for _ in 0..3 {
+                ui.element(Style::new().w(110).h(20));
+            }
+        });
+        ui.container(Style::new().masonry().gap(10).line_gap(2).expand_w(), |ui| {
+            for h in [20, 30, 20] {
+                ui.element(Style::new().w(100).h(h));
+            }
+        });
     });
     solve_at(&mut solver, 300, 0);
     let children = [2, 3, 4, 6, 7, 8, 10, 11, 12];
@@ -8914,10 +8444,7 @@ fn an_offset_moves_an_overlay_from_where_its_anchors_put_it() {
         let rect = solver.get_node_rect(index);
         [rect.x, rect.y]
     });
-    assert_eq!(
-        corners,
-        [[40, 50], [40, 50], [175, 15], [110, 65], [40, 50], [40, 50]]
-    );
+    assert_eq!(corners, [[40, 50], [40, 50], [175, 15], [110, 65], [40, 50], [40, 50]]);
     let elements = solver.elements();
     assert_ne!(elements[1].ext_idx, elements[5].ext_idx);
     assert_eq!(read_record(&solver, 1), read_record(&solver, 5));
@@ -8965,10 +8492,7 @@ fn a_picture_writes_its_image_block_last_and_its_style_wins_over_its_base_one_fi
     let transparency = u32::from(u8::MAX - 100) << IMAGE_TRANSPARENCY_SHIFT;
     let covered = IMAGE_FIT_COVER | IMAGE_PIXELATED | transparency;
     let bounded = [mask, PAINT_HOVER_BG, 0, 0, 0, 30, 0, 0, 0, size];
-    assert_eq!(
-        read_record(&solver, 1),
-        [&bounded[..], &[covered, 0, 0]].concat()
-    );
+    assert_eq!(read_record(&solver, 1), [&bounded[..], &[covered, 0, 0]].concat());
     assert_eq!(
         read_record(&solver, 2),
         [&bounded[..], &[IMAGE_PIXELATED, 0, 0]].concat()
@@ -9012,8 +8536,7 @@ fn a_virtual_list_writes_its_window_after_the_track_of_its_base() {
 // Catches hover ids that start above the target under the pointer, come outermost first, take a box or a target without an
 // id, keep an id past the sixth or stay set with the pointer outside.
 #[test]
-fn the_hover_ids_are_the_target_under_the_pointer_and_the_nearest_five_targets_around_it_with_an_id()
- {
+fn the_hover_ids_are_the_target_under_the_pointer_and_the_nearest_five_targets_around_it_with_an_id() {
     let mut solver = LayoutSolver::new();
     let ids: [u64; 8] = array::from_fn(|depth| item_id("level", depth as u32));
     let mut ui = solver.begin_host_frame(0);
@@ -9065,7 +8588,8 @@ fn an_item_of_an_open_menu_hovers_the_item_and_the_menu_and_leaves_the_button_at
     }
 }
 
-// Catches an is_hovered that reads only the id under the pointer, answers for the id 0, or leaves the wake unasked, and a frame of the Host that hands its hot id to no hover id.
+// Catches an is_hovered that reads only the id under the pointer, answers for the id 0, or leaves the wake
+// unasked, and a frame of the Host that hands its hot id to no hover id.
 #[test]
 fn is_hovered_reads_every_hover_id_and_asks_for_the_wake() {
     let mut solver = LayoutSolver::new();
@@ -9081,7 +8605,8 @@ fn is_hovered_reads_every_hover_id_and_asks_for_the_wake() {
     assert!(solver.begin_host_frame(ROW).is_hovered(ROW));
 }
 
-// Catches a solve that skips measure, place or the field scroll while its inputs changed, or keeps a size, a position, a caret, a field scroll, a hit or a hover chain from an earlier solve of the same frame.
+// Catches a solve that skips measure, place or the field scroll while its inputs changed, or keeps a size, a
+// position, a caret, a field scroll, a hit or a hover chain from an earlier solve of the same frame.
 #[test]
 fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
     let rest = ScrollStates::default();
@@ -9108,10 +8633,7 @@ fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
     );
     let on_button = calculate_center(&probe, find_element(&probe, CARD_BUTTON));
     let on_card = calculate_center(&probe, find_element(&probe, CARD));
-    let on_card = [
-        on_card[0],
-        probe.get_node_rect(find_element(&probe, CARD)).y + 1,
-    ];
+    let on_card = [on_card[0], probe.get_node_rect(find_element(&probe, CARD)).y + 1];
     let selection = TextSelection {
         anchor: TextPos {
             element_index: 3,
@@ -9195,7 +8717,8 @@ fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
     check(full, moved, end, other_pointer, None, Some(scrolled), 0);
 }
 
-// Catches a new frame with as many elements that keeps the widths, the child lists, the widest child or an expand count of the frame it replaced.
+// Catches a new frame with as many elements that keeps the widths, the child lists, the widest child or an
+// expand count of the frame it replaced.
 #[test]
 fn a_frame_that_replaces_one_with_as_many_elements_lays_out_like_it_does_in_a_new_solver() {
     let rest = ScrollStates::default();
@@ -9259,7 +8782,9 @@ fn a_frame_that_replaces_one_with_as_many_elements_lays_out_like_it_does_in_a_ne
     );
 }
 
-// Catches a solve that composes a preedit with the widths or the minimum widths of the solve before it, a solve after a preedit that keeps the widths of the composed text, and an empty field sized by its text that squeezes a preedit into the width of its caret or shrinks in a row in deficit.
+// Catches a solve that composes a preedit with the widths or the minimum widths of the solve before it, a solve
+// after a preedit that keeps the widths of the composed text, and an empty field sized by its text that squeezes
+// a preedit into the width of its caret or shrinks in a row in deficit.
 #[test]
 fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
     let build_field_row = |solver: &mut LayoutSolver, text: &str| {
@@ -9432,14 +8957,13 @@ fn underline_and_strikethrough_draw_one_rect_per_line_from_the_metrics_in_the_te
         &mut DeterministicFonts::default(),
         &mut prims,
     );
-    let rects: Vec<[f32; 4]> =
-        filter_primitives(&prims[..solved.emitted_primitives], PRIM_KIND_BOX)
-            .iter()
-            .map(|prim| {
-                assert_eq!(prim.bg_color, HOST_TEXT_COLOR);
-                [prim.pos[0], prim.pos[1], prim.size[0], prim.size[1]]
-            })
-            .collect();
+    let rects: Vec<[f32; 4]> = filter_primitives(&prims[..solved.emitted_primitives], PRIM_KIND_BOX)
+        .iter()
+        .map(|prim| {
+            assert_eq!(prim.bg_color, HOST_TEXT_COLOR);
+            [prim.pos[0], prim.pos[1], prim.size[0], prim.size[1]]
+        })
+        .collect();
     assert_eq!(
         rects,
         [
@@ -9466,9 +8990,7 @@ fn a_line_wider_than_its_box_ends_with_the_ellipsis_inside_the_box_at_every_scal
             let rect = solver.get_node_rect(1);
             let right = (rect.x + rect.w) as f32;
             assert!(
-                glyphs
-                    .iter()
-                    .all(|glyph| glyph.pos[0] + glyph.size[0] <= right),
+                glyphs.iter().all(|glyph| glyph.pos[0] + glyph.size[0] <= right),
                 "{scale_permille}"
             );
             drawn
@@ -9514,10 +9036,7 @@ fn a_wrapped_text_bounded_to_two_lines_draws_two_and_ends_the_second_with_the_el
             ui.text(bound(text.text_color(HOST_TEXT_COLOR)), "aaaa bbbbb cc")
         });
         let (drawn, glyphs) = solve_drawn_glyphs(&mut solver, None, None);
-        let top = glyphs
-            .iter()
-            .map(|glyph| glyph.pos[1])
-            .fold(f32::MAX, f32::min);
+        let top = glyphs.iter().map(|glyph| glyph.pos[1]).fold(f32::MAX, f32::min);
         (drawn, top - solver.get_node_rect(1).y as f32)
     };
     assert_eq!(draw(|text| text.h(50)).0, "aaaabbbb…");
@@ -9562,10 +9081,7 @@ fn the_ellipsis_stands_for_the_hidden_bytes_under_a_press_a_selection_and_a_copy
         },
         element_count: 2,
     };
-    assert_eq!(
-        solver.collect_selected_text(select(2, 10)).as_deref(),
-        Some("cdefghij")
-    );
+    assert_eq!(solver.collect_selected_text(select(2, 10)).as_deref(), Some("cdefghij"));
     let mut solve_selection_box = |start, end| {
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let solved = solver.solve(
@@ -9592,14 +9108,11 @@ fn the_ellipsis_stands_for_the_hidden_bytes_under_a_press_a_selection_and_a_copy
 // Catches a paragraph of a text without wrap whose `…` hides the bytes of the next paragraph, and a double click on `…`
 // that lands on the line break after the hidden bytes, which selects a character nobody sees.
 #[test]
-fn a_text_without_wrap_cuts_each_paragraph_and_a_double_click_on_the_ellipsis_takes_its_last_word()
-{
+fn a_text_without_wrap_cuts_each_paragraph_and_a_double_click_on_the_ellipsis_takes_its_last_word() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     let style = Style::new().w(60).font_size(20).text_color(HOST_TEXT_COLOR);
-    ui.container(Style::new(), |ui| {
-        ui.text(style.ellipsis(), "abcdefghij\nklmnopqrst")
-    });
+    ui.container(Style::new(), |ui| ui.text(style.ellipsis(), "abcdefghij\nklmnopqrst"));
     assert_eq!(solve_drawn_glyphs(&mut solver, None, None).0, "abcd…klmn…");
     let hit = |y, picks_glyph_cell| {
         let mut atlas = DeterministicAtlas::default();
@@ -9611,8 +9124,7 @@ fn a_text_without_wrap_cuts_each_paragraph_and_a_double_click_on_the_ellipsis_ta
         [10, 9, 21, 20]
     );
     let text = solver.get_element_text(1);
-    let word =
-        crate::text_edit::find_unit_range(text, hit(5, true), crate::text_edit::TextUnit::Word);
+    let word = crate::text_edit::find_unit_range(text, hit(5, true), crate::text_edit::TextUnit::Word);
     assert_eq!(&text[word], "abcdefghij");
 }
 
@@ -9622,11 +9134,7 @@ fn a_text_without_wrap_cuts_each_paragraph_and_a_double_click_on_the_ellipsis_ta
 fn a_text_input_draws_the_ellipsis_only_while_it_lacks_the_focus() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
-    let field = Style::new()
-        .w(60)
-        .h(30)
-        .font_size(20)
-        .text_color(HOST_TEXT_COLOR);
+    let field = Style::new().w(60).h(30).font_size(20).text_color(HOST_TEXT_COLOR);
     ui.container(Style::new(), |ui| {
         ui.text_field_copy(field.ellipsis().id(FIELD), "abcdefghij")
     });
@@ -9665,10 +9173,7 @@ fn pass0_draws_a_password_as_one_bullet_for_each_character_and_keeps_its_text_fo
     let bullets = MASK_CHAR.to_string().repeat(5);
     let input = solver.find_text_input(FIELD).unwrap();
     assert_eq!(solver.frame_text(1), bullets);
-    assert_eq!(
-        (solver.get_field_text(&input), input.guest_len),
-        ("aé bc", 7)
-    );
+    assert_eq!((solver.get_field_text(&input), input.guest_len), ("aé bc", 7));
 
     let mut edit = TextEdit::new(solver.get_field_text(&input), 16, false, true);
     let mut solve_caret_x = |edit: &TextEdit| {
@@ -9708,13 +9213,7 @@ fn a_text_with_the_ellipsis_shrinks_beside_a_fixed_box_in_a_row_too_narrow_for_b
 fn pass0_accepts_every_style_of_the_font_and_a_guest_row_lines_up_on_the_baseline() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
-    let font_size = 16
-        | FONT_BOLD
-        | FONT_ITALIC
-        | FONT_MONO
-        | FONT_UNDERLINE
-        | FONT_STRIKETHROUGH
-        | FONT_ELLIPSIS;
+    let font_size = 16 | FONT_BOLD | FONT_ITALIC | FONT_MONO | FONT_UNDERLINE | FONT_STRIKETHROUGH | FONT_ELLIPSIS;
     let row = UiElement {
         parent_idx: u32::MAX,
         layout_flags: CONTAINER_ROW | BASELINE_CROSS,
@@ -9810,10 +9309,7 @@ fn expand_h_leaves_the_children_of_a_baseline_row_at_their_heights() {
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(
-        solve_boxes(Style::new().expand_h()),
-        solve_boxes(Style::new())
-    );
+    assert_eq!(solve_boxes(Style::new().expand_h()), solve_boxes(Style::new()));
 }
 
 // Catches a Pass 4 that looks up the glyphs of a text past a full slot of primitives, which rasterizes glyphs that draw
@@ -9830,10 +9326,7 @@ fn pass4_looks_up_no_glyph_past_a_full_slot_of_primitives() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
-        ui.text(
-            Style::new().font_size(10).text_color(HOST_TEXT_COLOR),
-            "abcdefghij",
-        );
+        ui.text(Style::new().font_size(10).text_color(HOST_TEXT_COLOR), "abcdefghij");
     });
     let mut prims = vec![GpuPrimitive::default(); 4];
     let mut fonts = Fonts {
@@ -9852,11 +9345,7 @@ fn pass4_looks_up_no_glyph_past_a_full_slot_of_primitives() {
         &mut prims,
     );
     assert_eq!(
-        [
-            fonts.glyphs.0,
-            solved.emitted_primitives,
-            solved.dropped_primitives
-        ],
+        [fonts.glyphs.0, solved.emitted_primitives, solved.dropped_primitives],
         [4, 4, 6]
     );
 }
@@ -9867,19 +9356,14 @@ fn pass4_looks_up_no_glyph_past_a_full_slot_of_primitives() {
 fn siblings_that_share_a_row_meet_edge_to_edge_at_every_fractional_scale() {
     for scale_permille in collect_zoom_scales(&[1083, 1333, 2750]) {
         for count in 3..=7_u16 {
-            let shares = [
-                Style::new().expand_w(),
-                Style::new().w_permille(1000 / count),
-            ];
+            let shares = [Style::new().expand_w(), Style::new().w_permille(1000 / count)];
             for (kind, share) in shares.into_iter().enumerate() {
                 let mut solver = LayoutSolver::new();
                 let mut ui = solver.begin_host_frame(0);
                 ui.container(Style::new().row().w(301).pad(3), |ui| {
                     for child in 1..=count {
                         let share = match kind {
-                            1 if child == count => {
-                                Style::new().w_permille(1000 - (count - 1) * (1000 / count))
-                            }
+                            1 if child == count => Style::new().w_permille(1000 - (count - 1) * (1000 / count)),
                             _ => share,
                         };
                         ui.container(share.h(10), |_| {});
@@ -9897,15 +9381,8 @@ fn siblings_that_share_a_row_meet_edge_to_edge_at_every_fractional_scale() {
                     .collect();
                 let case = format!("{count} children of kind {kind} at {scale_permille}");
                 assert_eq!(edges[0][0], inner_left, "{case}");
-                assert!(
-                    edges.windows(2).all(|pair| pair[0][1] == pair[1][0]),
-                    "{case}"
-                );
-                assert_eq!(
-                    edges[edges.len() - 1][1],
-                    inner_left + row.inner_w,
-                    "{case}"
-                );
+                assert!(edges.windows(2).all(|pair| pair[0][1] == pair[1][0]), "{case}");
+                assert_eq!(edges[edges.len() - 1][1], inner_left + row.inner_w, "{case}");
             }
         }
     }
@@ -9971,26 +9448,8 @@ fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_devic
     assert_eq!(solver.elements().len(), 12);
     assert_eq!(solver.elements()[6].ext_idx, solver.elements()[7].ext_idx);
     let cases = [
-        (
-            1250,
-            [26, 26, 1, 3, 6, 1, 1],
-            17,
-            [3, 6],
-            [37, 12],
-            8,
-            -4,
-            (1, 10.0),
-        ),
-        (
-            500,
-            [10, 10, 0, 1, 2, 1, 1],
-            7,
-            [1, 2],
-            [15, 5],
-            3,
-            -2,
-            (1, 4.0),
-        ),
+        (1250, [26, 26, 1, 3, 6, 1, 1], 17, [3, 6], [37, 12], 8, -4, (1, 10.0)),
+        (500, [10, 10, 0, 1, 2, 1, 1], 7, [1, 2], [15, 5], 3, -2, (1, 4.0)),
     ];
     for (scale_permille, card, font_px, picture, bounded, line_step, offset_x, painted) in cases {
         solver.set_scale(scale_permille);
@@ -10020,17 +9479,9 @@ fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_devic
             e.shadow_blur.into(),
         ];
         assert_eq!(read, card, "{scale_permille}");
-        assert_eq!(
-            [elements[2].width, elements[2].height],
-            [1, 1],
-            "{scale_permille}"
-        );
+        assert_eq!([elements[2].width, elements[2].height], [1, 1], "{scale_permille}");
         assert_eq!(elements[3].width, 500, "{scale_permille}");
-        assert_eq!(
-            elements[4].font_size & FONT_PX_MASK,
-            font_px,
-            "{scale_permille}"
-        );
+        assert_eq!(elements[4].font_size & FONT_PX_MASK, font_px, "{scale_permille}");
         let rect = |index| solver.get_node_rect(index);
         assert_eq!([rect(5).w, rect(5).h], picture, "{scale_permille}");
         for index in [6, 7] {
@@ -10126,38 +9577,17 @@ fn the_caret_the_preedit_line_and_the_focus_ring_widen_with_the_scale() {
         solver.set_scale(scale_permille);
         solver.set_preedit("x");
         let fonts = &mut DeterministicFonts::default();
-        let solved = solver.solve(
-            viewport,
-            &rest,
-            -1,
-            -1,
-            0,
-            None,
-            Some(focus),
-            fonts,
-            &mut prims,
-        );
+        let solved = solver.solve(viewport, &rest, -1, -1, 0, None, Some(focus), fonts, &mut prims);
         let caret = solver.get_caret_rect().expect("the field shows its caret");
         assert_eq!(caret.get_width(), line_px as u16, "{scale_permille}");
-        let underline = (prims[..solved.emitted_primitives].iter()).find(|prim| {
-            prim.bg_color == HOST_TEXT_COLOR && prim.size[0] > prim.size[1] && prim.size[1] < 3.0
-        });
+        let underline = (prims[..solved.emitted_primitives].iter())
+            .find(|prim| prim.bg_color == HOST_TEXT_COLOR && prim.size[0] > prim.size[1] && prim.size[1] < 3.0);
         assert_eq!(
             underline.map(|prim| prim.size[1]),
             Some(line_px as f32),
             "{scale_permille}"
         );
-        solver.solve(
-            viewport,
-            &rest,
-            -1,
-            -1,
-            0,
-            None,
-            Some(focus),
-            fonts,
-            &mut [],
-        );
+        solver.solve(viewport, &rest, -1, -1, 0, None, Some(focus), fonts, &mut []);
         let elem = solver.frame.elements()[field];
         let text_w = measure_text_width(&mut DeterministicAtlas::default(), "ab", elem.font_size);
         let pad_w = i32::from(elem.padding[1]) + i32::from(elem.padding[3]);
@@ -10168,10 +9598,7 @@ fn the_caret_the_preedit_line_and_the_focus_ring_widen_with_the_scale() {
         );
         let rect = solver.get_node_rect(button);
         let ring = solver.build_focus_ring(button, viewport).unwrap();
-        assert_eq!(
-            ring.border_width_and_sides, ring_w as u32,
-            "{scale_permille}"
-        );
+        assert_eq!(ring.border_width_and_sides, ring_w as u32, "{scale_permille}");
         assert_eq!(ring.pos, [(rect.x - reach) as f32, (rect.y - reach) as f32]);
     }
 }
@@ -10185,10 +9612,7 @@ fn a_frame_solved_at_one_scale_after_another_lays_out_like_a_new_solve_at_each()
     let build = |solver: &mut LayoutSolver| {
         let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col().pad(5).gap(3), |ui| {
-            ui.text(
-                Style::new().text_color(HOST_TEXT_COLOR),
-                "a text in its own width",
-            );
+            ui.text(Style::new().text_color(HOST_TEXT_COLOR), "a text in its own width");
             ui.container(Style::new().row().gap(7), |ui| {
                 ui.container(Style::new().w(33).h(21).pad(2), |_| {});
                 ui.container(Style::new().expand_w().h(21), |_| {});
@@ -10346,11 +9770,7 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
     let from_whole_px = |scales: Vec<u16>| scales.into_iter().filter(|&scale| scale >= 1000);
     for scale_permille in from_whole_px(collect_zoom_scales(&[])) {
         arena
-            .capture(
-                &mut solver,
-                &[watched_root(WATCH_SIZE_AND_VISIBILITY, 0), card],
-                0,
-            )
+            .capture(&mut solver, &[watched_root(WATCH_SIZE_AND_VISIBILITY, 0), card], 0)
             .unwrap();
         solver.set_scale(scale_permille);
         solve_at(&mut solver, 400, 0);
@@ -10374,28 +9794,17 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
                 solver.build_watch_entries(&[], &mut entries);
                 let root = entries[0];
                 let case = format!("{content_h} in {view_h} at {scale_permille}");
-                assert!(
-                    root.scroll_y as i64 + root.h as i64 >= root.content_h as i64,
-                    "{case}"
-                );
+                assert!(root.scroll_y as i64 + root.h as i64 >= root.content_h as i64, "{case}");
             }
         }
         arena
-            .capture(
-                &mut solver,
-                &[watched_root(WATCH_SIZE_AND_VISIBILITY, 0)],
-                0,
-            )
+            .capture(&mut solver, &[watched_root(WATCH_SIZE_AND_VISIBILITY, 0)], 0)
             .unwrap();
         for device_w in 1..=300 {
             solve_view(&mut solver, ClipRect::from_viewport(0, 0, device_w, 50), 0);
             solver.build_watch_entries(&[], &mut entries);
             let viewport_w = to_logical_size(device_w.into(), scale_permille);
-            assert_eq!(
-                i64::from(entries[0].w),
-                viewport_w,
-                "{device_w} at {scale_permille}"
-            );
+            assert_eq!(i64::from(entries[0].w), viewport_w, "{device_w} at {scale_permille}");
             let child_w = to_device_size(entries[0].w, scale_permille);
             let child_h = to_device_size(entries[0].h, scale_permille);
             assert!(
@@ -10407,11 +9816,7 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
         }
     }
 
-    let page = [
-        watched_root(WATCH_SIZE_AND_VISIBILITY, 0),
-        card,
-        filler(400),
-    ];
+    let page = [watched_root(WATCH_SIZE_AND_VISIBILITY, 0), card, filler(400)];
     arena.capture(&mut solver, &page, 0).unwrap();
     solver.set_scale(1250);
     solve_view(&mut solver, ClipRect::from_viewport(0, 0, 200, 300), 6);
@@ -10420,11 +9825,7 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
     assert_eq!([entries[1].dev_inner_w, entries[1].dev_inner_h], [26, 26]);
 
     arena
-        .capture(
-            &mut solver,
-            &[watched_root(WATCH_SIZE_AND_VISIBILITY, 0)],
-            0,
-        )
+        .capture(&mut solver, &[watched_root(WATCH_SIZE_AND_VISIBILITY, 0)], 0)
         .unwrap();
     solver.set_scale(500);
     solve_view(&mut solver, ClipRect::from_viewport(0, 0, 0, 50), 0);
@@ -10436,23 +9837,10 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
 // pixels at a scale, a length between the two off the line from its floor to its full size, a font that loses its style
 // bits, and a length with no flag that moves.
 #[test]
-fn each_length_runs_from_its_floor_to_its_full_size_at_every_scale_and_a_length_with_no_flag_stays()
-{
-    let full = Style::new()
-        .w(50)
-        .h(10)
-        .pad_xy(20, 12)
-        .gap(10)
-        .font_size(30)
-        .bold();
+fn each_length_runs_from_its_floor_to_its_full_size_at_every_scale_and_a_length_with_no_flag_stays() {
+    let full = Style::new().w(50).h(10).pad_xy(20, 12).gap(10).font_size(30).bold();
     let full = full.radius(12).shadow(8);
-    let floor = Style::new()
-        .w(50)
-        .h(10)
-        .pad_xy(4, 2)
-        .gap(2)
-        .font_size(10)
-        .bold();
+    let floor = Style::new().w(50).h(10).pad_xy(4, 2).gap(2).font_size(10).bold();
     let floor = floor.radius(2).shadow(1).w(20).h(4);
     let fluid = Style::new()
         .bold()
@@ -10484,39 +9872,26 @@ fn each_length_runs_from_its_floor_to_its_full_size_at_every_scale_and_a_length_
         for track_w in [50, 200, 1000] {
             let (child, sibling, progress) = solve(scale_permille, track_w, fluid);
             let progress = progress.expect("the child follows the track");
-            let lerp = |floor: u16, full: u16| {
-                calculate_cq_length(floor.into(), full.into(), progress) as u16
-            };
+            let lerp = |floor: u16, full: u16| calculate_cq_length(floor.into(), full.into(), progress) as u16;
             let font_px_26_6 = |elem: UiElement| u32::from(elem.font_size & FONT_PX_MASK) << 6;
-            let font_px_26_6 =
-                calculate_cq_length(font_px_26_6(floor_elem), font_px_26_6(full_elem), progress);
+            let font_px_26_6 = calculate_cq_length(font_px_26_6(floor_elem), font_px_26_6(full_elem), progress);
             let expected = match track_w {
                 50 => floor_elem,
                 1000 => full_elem,
                 _ => UiElement {
                     width: lerp(floor_elem.width, full_elem.width),
                     height: lerp(floor_elem.height, full_elem.height),
-                    padding: array::from_fn(|side| {
-                        lerp(floor_elem.padding[side], full_elem.padding[side])
-                    }),
+                    padding: array::from_fn(|side| lerp(floor_elem.padding[side], full_elem.padding[side])),
                     gap: lerp(floor_elem.gap, full_elem.gap),
                     font_size: FONT_BOLD | ((font_px_26_6 + 32) >> 6) as u16,
                     corner_radius: lerp(floor_elem.corner_radius, full_elem.corner_radius),
-                    shadow_blur: lerp(floor_elem.shadow_blur.into(), full_elem.shadow_blur.into())
-                        as u8,
+                    shadow_blur: lerp(floor_elem.shadow_blur.into(), full_elem.shadow_blur.into()) as u8,
                     ..full_elem
                 },
             };
             let at = format!("{scale_permille} {track_w}");
             let ext_idx = child.ext_idx;
-            assert_eq!(
-                child,
-                UiElement {
-                    ext_idx,
-                    ..expected
-                },
-                "{at}"
-            );
+            assert_eq!(child, UiElement { ext_idx, ..expected }, "{at}");
             let ext_idx = sibling.ext_idx;
             let gap = child.gap;
             assert_eq!(
@@ -10551,10 +9926,7 @@ fn a_track_takes_its_floor_and_its_ceil_in_logical_pixels_at_every_scale() {
     };
     assert_eq!(find_progress(500, 100, 100, 101), Some(CQ_PROGRESS_ONE));
     assert_eq!(find_progress(250, 2, 1, 3), Some(CQ_PROGRESS_ONE));
-    assert_eq!(
-        find_progress(1000, 200, CQ_FLOOR, CQ_CEIL),
-        Some(HALF_PROGRESS)
-    );
+    assert_eq!(find_progress(1000, 200, CQ_FLOOR, CQ_CEIL), Some(HALF_PROGRESS));
     for scale_permille in collect_zoom_scales(&[]) {
         let device_w = to_device_size(200, scale_permille);
         let inner_w = to_logical_size(device_w.into(), scale_permille);
@@ -10567,16 +9939,12 @@ fn a_track_takes_its_floor_and_its_ceil_in_logical_pixels_at_every_scale() {
 // Catches a lerp that loses its sign when the floor of a length lies above its full size, and a row that keeps the used
 // width of the full size of a child that grew, which leaves the row out of deficit.
 #[test]
-fn a_length_whose_floor_lies_above_its_full_size_grows_toward_its_floor_and_puts_its_row_in_deficit()
- {
+fn a_length_whose_floor_lies_above_its_full_size_grows_toward_its_floor_and_puts_its_row_in_deficit() {
     let mut solver = LayoutSolver::new();
     capture_host_frame(&mut solver, |ui| {
         ui.container(CQ_TRACK, |ui| {
             ui.container(Style::new().row().w(100), |ui| {
-                ui.text(
-                    Style::new().font_size(10).cq_pad_xy([20, 0], [0, 0]),
-                    "abcd",
-                );
+                ui.text(Style::new().font_size(10).cq_pad_xy([20, 0], [0, 0]), "abcd");
                 ui.element(Style::new().w(40).h(10));
             });
         });
@@ -10631,10 +9999,7 @@ fn a_text_between_two_whole_font_sizes_measures_between_their_widths() {
     };
     let [below, above] = [20, 21].map(|px| solve_text_w(Style::new().font_size(px).to_ext()));
     let between = solve_text_w(Style::new().cq_font_size(16, 32).cq_linear());
-    assert!(
-        below < between && between < above,
-        "{below} {between} {above}"
-    );
+    assert!(below < between && between < above, "{below} {between} {above}");
 }
 
 // Catches a wrapping text whose font follows its track in whole pixels, which at each new whole size widens every line at
@@ -10642,11 +10007,7 @@ fn a_text_between_two_whole_font_sizes_measures_between_their_widths() {
 #[test]
 fn the_lines_of_a_wrapping_text_on_a_track_move_one_way_as_its_track_grows() {
     let text = "a ".repeat(200);
-    let fluid = Style::new()
-        .wrap()
-        .expand_w()
-        .cq_font_size(8, 12)
-        .cq_linear();
+    let fluid = Style::new().wrap().expand_w().cq_font_size(8, 12).cq_linear();
     let mut line_counts = Vec::new();
     for track_w in CQ_FLOOR..=CQ_CEIL {
         let mut solver = LayoutSolver::new();
@@ -10666,10 +10027,7 @@ fn the_lines_of_a_wrapping_text_on_a_track_move_one_way_as_its_track_grows() {
         .map(|pair| (pair[1] - pair[0]).signum())
         .filter(|&step| step != 0)
         .collect();
-    assert!(
-        steps.windows(2).all(|pair| pair[0] == pair[1]),
-        "{line_counts:?}"
-    );
+    assert!(steps.windows(2).all(|pair| pair[0] == pair[1]), "{line_counts:?}");
 }
 
 // Catches a text between two whole font sizes whose glyphs come from the whole size below it, which draws them up to a
@@ -10701,9 +10059,7 @@ fn a_text_between_two_whole_font_sizes_draws_the_glyphs_of_the_nearest_whole_siz
         };
         let viewport = ClipRect::from_viewport(0, 0, 400, 300);
         let rest = ScrollStates::default();
-        solver.solve(
-            viewport, &rest, -1, -1, 0, None, None, &mut fonts, &mut prims,
-        );
+        solver.solve(viewport, &rest, -1, -1, 0, None, None, &mut fonts, &mut prims);
         assert_eq!(fonts.glyphs.0, [px; 3], "{track_w}");
     }
 }
@@ -10751,10 +10107,7 @@ fn the_nearest_track_wins_and_cq_of_reads_the_nearest_track_of_its_name_past_the
     solve_at(&mut solver, 1000, 0);
     let outer = calculate_cq_progress(400, 100, 500, false);
     let progress = [3, 4, 5].map(|index| solver.find_cq_progress(index));
-    assert_eq!(
-        progress,
-        [Some(HALF_PROGRESS), Some(outer), Some(HALF_PROGRESS)]
-    );
+    assert_eq!(progress, [Some(HALF_PROGRESS), Some(outer), Some(HALF_PROGRESS)]);
 }
 
 // Catches a track whose lengths follow its own progress, and the children of a track that read the track above it.
@@ -10817,8 +10170,7 @@ fn lengths_with_no_track_to_follow_solve_like_the_frame_without_them() {
 // Catches a label or a button whose box keeps its full width around its smaller text, a sibling placed after the full
 // width, a padding scaled on one side only, and a track with no width that takes its width from the lengths of its children.
 #[test]
-fn a_label_and_a_button_close_on_their_scaled_text_and_a_track_with_no_width_keeps_its_full_width()
-{
+fn a_label_and_a_button_close_on_their_scaled_text_and_a_track_with_no_width_keeps_its_full_width() {
     let mut solver = LayoutSolver::new();
     capture_host_frame(&mut solver, |ui| {
         ui.container(Style::new().col(), |ui| {
@@ -10838,10 +10190,7 @@ fn a_label_and_a_button_close_on_their_scaled_text_and_a_track_with_no_width_kee
     assert_eq!([label.w, sibling.x - label.x, row.w], [24, 34, 88]);
     let text = solver.calculate_content_rect(5);
     let margins = [text.min_x - button.x, button.x + button.w - text.max_x];
-    assert_eq!(
-        [margins[0], margins[1], text.max_x - text.min_x],
-        [10, 10, 24]
-    );
+    assert_eq!([margins[0], margins[1], text.max_x - text.min_x], [10, 10, 24]);
 }
 
 // Catches a wrapping text that breaks its lines at its full size inside the width it takes.
@@ -10968,11 +10317,7 @@ fn a_length_of_the_view_follows_the_view_at_every_scale_and_widens_its_parent() 
     for scale_permille in [1000, 1250] {
         solver.set_scale(scale_permille);
         for [view_w, view_h] in [[800, 600], [1000, 400]] {
-            solve_view(
-                &mut solver,
-                ClipRect::from_viewport(0, 0, view_w, view_h),
-                0,
-            );
+            solve_view(&mut solver, ClipRect::from_viewport(0, 0, view_w, view_h), 0);
             let [card, sized] = [1, 2].map(|index| solver.get_node_rect(index));
             let pad = sized.x - card.x;
             assert_eq!(
@@ -10994,13 +10339,7 @@ fn bounds_cut_a_length_of_the_view_a_scroll_container_scrolls_past_it_and_pixels
     let mut ui = solver.begin_host_frame(0);
     let half_view = ui.bake(Style::new().h_view_permille(500));
     ui.container(Style::new().col(), |ui| {
-        ui.element(
-            Style::new()
-                .w(10)
-                .h_view_permille(500)
-                .min_h(100)
-                .max_h(300),
-        );
+        ui.element(Style::new().w(10).h_view_permille(500).min_h(100).max_h(300));
         ui.container(Style::new().col().scroll_y().h(150).id(SCROLLER), |ui| {
             ui.element(half_view.w(10));
         });
@@ -11012,22 +10351,17 @@ fn bounds_cut_a_length_of_the_view_a_scroll_container_scrolls_past_it_and_pixels
         let viewport = ClipRect::from_viewport(0, 0, 200, view_h);
         let fonts = &mut DeterministicFonts::default();
         solver.solve(viewport, &scrolls, -1, -1, 0, None, None, fonts, &mut []);
-        let [bounded, scroller, scrolled, pixels] =
-            [1, 2, 3, 4].map(|index| solver.get_node_rect(index));
+        let [bounded, scroller, scrolled, pixels] = [1, 2, 3, 4].map(|index| solver.get_node_rect(index));
         solved.push([bounded.h, scrolled.h, scroller.y - scrolled.y, pixels.h]);
     }
-    assert_eq!(
-        solved,
-        [[100, 50, 0, 30], [200, 200, 50, 30], [300, 500, 350, 30]]
-    );
+    assert_eq!(solved, [[100, 50, 0, 30], [200, 200, 50, 30], [300, 500, 350, 30]]);
     let written = [1, 3, 4].map(|index| solver.find_written_element(index).height);
     assert_eq!(written, [0, 0, 30]);
 }
 
 // Catches a Pass 1 that keeps the width a picture took from its aspect at the height of the View of its first solve.
 #[test]
-fn a_picture_with_a_height_of_the_view_takes_its_width_from_its_aspect_at_every_height_of_the_view()
-{
+fn a_picture_with_a_height_of_the_view_takes_its_width_from_its_aspect_at_every_height_of_the_view() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
@@ -11062,23 +10396,16 @@ fn a_track_leaves_a_height_of_the_view_to_the_view_and_a_resize_solves_like_a_ne
     }
     assert_eq!(heights, [[200, 200], [400, 400]]);
     let viewport = ClipRect::from_viewport(0, 0, 280, 800);
-    assert_solves_like_a_new_solver(
-        &mut kept,
-        build,
-        PRIMITIVE_CAPACITY,
-        NO_POINTER,
-        |solver, _, prims| {
-            let fonts = &mut DeterministicFonts::default();
-            solver.solve(viewport, &rest, -1, -1, 0, None, None, fonts, prims)
-        },
-    );
+    assert_solves_like_a_new_solver(&mut kept, build, PRIMITIVE_CAPACITY, NO_POINTER, |solver, _, prims| {
+        let fonts = &mut DeterministicFonts::default();
+        solver.solve(viewport, &rest, -1, -1, 0, None, None, fonts, prims)
+    });
 }
 
 // Catches a conversion that takes a length of the View for a length the guest wrote and scales it into the logical
 // elements, and a new scale that keeps the lengths of the View of the scale before.
 #[test]
-fn a_new_scale_converts_what_the_guest_wrote_under_lengths_of_the_view_and_solves_like_a_new_solver()
- {
+fn a_new_scale_converts_what_the_guest_wrote_under_lengths_of_the_view_and_solves_like_a_new_solver() {
     let rest = ScrollStates::default();
     let build = |solver: &mut LayoutSolver| {
         let mut ui = solver.begin_host_frame(0);
@@ -11142,17 +10469,11 @@ fn a_preedit_in_a_frame_with_a_track_solves_like_a_new_solver() {
     let mut kept = LayoutSolver::new();
     build(&mut kept);
     solve_view(&mut kept, viewport, 0);
-    assert_solves_like_a_new_solver(
-        &mut kept,
-        build,
-        PRIMITIVE_CAPACITY,
-        NO_POINTER,
-        |solver, _, prims| {
-            solver.set_preedit("x");
-            let fonts = &mut DeterministicFonts::default();
-            solver.solve(viewport, &rest, -1, -1, 0, None, Some(focus), fonts, prims)
-        },
-    );
+    assert_solves_like_a_new_solver(&mut kept, build, PRIMITIVE_CAPACITY, NO_POINTER, |solver, _, prims| {
+        solver.set_preedit("x");
+        let fonts = &mut DeterministicFonts::default();
+        solver.solve(viewport, &rest, -1, -1, 0, None, Some(focus), fonts, prims)
+    });
 }
 
 // Catches a hover radius or blur drawn at full size on an element whose radius and blur rest below their full size, and a
@@ -11163,27 +10484,12 @@ fn the_hover_radius_and_blur_of_an_element_follow_the_ratio_of_its_lengths() {
     capture_host_frame(&mut solver, |ui| {
         ui.container(Style::new().col().cq_track(400, 800), |ui| {
             let hover = Paint::new().radius(20).shadow(9);
-            let card = Style::new()
-                .id(CARD)
-                .takes_pointer()
-                .w(80)
-                .h(30)
-                .bg(PAINT_REST_BG);
+            let card = Style::new().id(CARD).takes_pointer().w(80).h(30).bg(PAINT_REST_BG);
             let card = card.cq_radius(8, 16).cq_shadow(3, 6);
             ui.element(card.hover(hover));
-            let square = Style::new()
-                .id(ROW)
-                .takes_pointer()
-                .w(80)
-                .h(30)
-                .bg(PAINT_REST_BG);
+            let square = Style::new().id(ROW).takes_pointer().w(80).h(30).bg(PAINT_REST_BG);
             ui.element(square.cq_radius(4, 0).hover(hover));
-            let pill = Style::new()
-                .id(OTHER_ROW)
-                .takes_pointer()
-                .w(80)
-                .h(30)
-                .bg(PAINT_REST_BG);
+            let pill = Style::new().id(OTHER_ROW).takes_pointer().w(80).h(30).bg(PAINT_REST_BG);
             let pill = pill.cq_radius(5, 12);
             ui.element(pill.hover(Paint::new().radius(12)));
         });
@@ -11197,16 +10503,10 @@ fn the_hover_radius_and_blur_of_an_element_follow_the_ratio_of_its_lengths() {
     assert_eq!(find_box(&prims, pill).radius, 5.0);
     let prims = solve_painted(&mut solver, card_center, 0);
     let hovered = find_box(&prims, card);
-    assert_eq!(
-        [hovered.radius, f32::from_bits(hovered.shadow_blur)],
-        [10.0, 4.0]
-    );
+    assert_eq!([hovered.radius, f32::from_bits(hovered.shadow_blur)], [10.0, 4.0]);
     let prims = solve_painted(&mut solver, square_center, 0);
     let hovered = find_box(&prims, square);
-    assert_eq!(
-        [hovered.radius, f32::from_bits(hovered.shadow_blur)],
-        [20.0, 9.0]
-    );
+    assert_eq!([hovered.radius, f32::from_bits(hovered.shadow_blur)], [20.0, 9.0]);
 }
 
 // Catches a row that hands out the room of the full width of a child whose width follows a track, a preferred width left
@@ -11302,9 +10602,7 @@ fn elements_written_between_the_children_of_another_parent_find_the_tracks_above
         element(2, 0, any),
     ];
     let mut solver = LayoutSolver::new();
-    arena
-        .capture(&mut solver, &elements, frame_bytes_used)
-        .unwrap();
+    arena.capture(&mut solver, &elements, frame_bytes_used).unwrap();
     solve_at(&mut solver, 1000, 0);
     let progress = [1, 4, 5, 6, 7].map(|index| solver.find_cq_progress(index));
     let half = Some(HALF_PROGRESS);
@@ -11404,9 +10702,7 @@ fn lengths_under_the_sizing_block_of_another_record_read_the_words_the_guest_wro
     };
     let elements = [root, element(1, [0; 4]), element(2, [40, 0, 40, 0])];
     let mut solver = LayoutSolver::new();
-    arena
-        .capture(&mut solver, &elements, frame_bytes_used)
-        .unwrap();
+    arena.capture(&mut solver, &elements, frame_bytes_used).unwrap();
     solver.set_scale(1250);
     solve_at(&mut solver, 250, 0);
     assert_ne!(solver.frame.ext_words[2..4], words[2..4]);
@@ -11574,19 +10870,13 @@ fn measure_layout_solve_on_ten_thousand_fluid_cards() {
 #[test]
 #[ignore]
 fn measure_layout_solve_on_ten_thousand_cards_that_fill_wrap_lines() {
-    measure_card_board(
-        Style::new().row().wrap().gap(8),
-        "cards that fill wrap lines",
-    );
+    measure_card_board(Style::new().row().wrap().gap(8), "cards that fill wrap lines");
 }
 
 #[test]
 #[ignore]
 fn measure_layout_solve_on_ten_thousand_cards_in_a_row_of_columns() {
-    measure_card_board(
-        Style::new().wrap_columns().gap(8),
-        "cards in a row of columns",
-    );
+    measure_card_board(Style::new().wrap_columns().gap(8), "cards in a row of columns");
 }
 
 #[test]
@@ -11619,13 +10909,9 @@ fn measure_layout_solve_on_ten_thousand_fluid_cards_with_a_baked_max_w() {
         &mut prims,
     );
     let on_card = calculate_center(&solver, 1);
-    let pointers = [
-        ("pointer outside", NO_POINTER),
-        ("pointer on a card", on_card),
-    ];
+    let pointers = [("pointer outside", NO_POINTER), ("pointer on a card", on_card)];
     for (pointer_name, [mouse_x, mouse_y]) in pointers {
-        let name =
-            format!("layout Passes 1..4, 10,000 fluid cards with a baked max_w, {pointer_name}");
+        let name = format!("layout Passes 1..4, 10,000 fluid cards with a baked max_w, {pointer_name}");
         measure(&name, "element", || {
             for _ in 0..MEASURED_FRAMES {
                 solver.forget_solve();
@@ -11705,18 +10991,8 @@ fn measure_layout_solve_of_cards_on_a_track_between_two_whole_font_sizes() {
 #[ignore]
 fn measure_layout_solve_of_cards_on_a_track_in_many_font_sizes() {
     measure_fluid_titles("Card title", 9, [1000, 1200], "9 styles, whole sizes");
-    measure_fluid_titles(
-        "Card title",
-        8,
-        [1032, 1232],
-        "8 styles, between whole sizes",
-    );
-    measure_fluid_titles(
-        "Card title",
-        9,
-        [1032, 1232],
-        "9 styles, between whole sizes",
-    );
+    measure_fluid_titles("Card title", 8, [1032, 1232], "8 styles, between whole sizes");
+    measure_fluid_titles("Card title", 9, [1032, 1232], "9 styles, between whole sizes");
 }
 
 #[test]
@@ -11735,8 +11011,7 @@ fn measure_layout_solve_on_three_thousand_selected_text_lines() {
 // content under a height or counts no lines of its own text, and an `expand_h` pane of a wrap, a stack, a masonry or a row
 // on the baseline left at 0 px.
 #[test]
-fn a_scroll_container_measures_its_content_at_every_height_and_takes_the_height_its_parent_allows()
-{
+fn a_scroll_container_measures_its_content_at_every_height_and_takes_the_height_its_parent_allows() {
     let mut solver = LayoutSolver::new();
     let mut solve_list = |rows: usize, list: Style<Ext>| {
         let mut ui = solver.begin_host_frame(0);
@@ -11749,50 +11024,29 @@ fn a_scroll_container_measures_its_content_at_every_height_and_takes_the_height_
         });
         let scrolls = ScrollStates::with_offset(SCROLLED_LIST, VERTICAL, i32::MAX);
         solve_scrolled(&mut solver, &scrolls, &mut []);
-        let rows: Vec<NodeRect> = (2..2 + rows)
-            .map(|index| solver.get_node_rect(index))
-            .collect();
+        let rows: Vec<NodeRect> = (2..2 + rows).map(|index| solver.get_node_rect(index)).collect();
         (solver.get_node_rect(1), solver.scroll_containers()[0], rows)
     };
     let bounded = Style::new().col().scroll_y().id(SCROLLED_LIST).max_h(300);
     let (short, record, _) = solve_list(2, bounded);
     assert_eq!([short.h, record.content[1]], [40, 40]);
     let (long, record, rows) = solve_list(50, bounded);
-    assert_eq!(
-        [long.h, record.content[1], record.offset[1]],
-        [300, 1000, 700]
-    );
+    assert_eq!([long.h, record.content[1], record.offset[1]], [300, 1000, 700]);
     let last = rows.last().unwrap();
     assert_eq!(last.y + last.h, long.y + long.h);
-    let fixed = Style::new()
-        .col()
-        .scroll_y()
-        .id(SCROLLED_LIST)
-        .h(200)
-        .to_ext();
+    let fixed = Style::new().col().scroll_y().id(SCROLLED_LIST).h(200).to_ext();
     let (fixed, record, _) = solve_list(50, fixed);
-    assert_eq!(
-        [fixed.h, record.content[1], record.offset[1]],
-        [200, 1000, 800]
-    );
+    assert_eq!([fixed.h, record.content[1], record.offset[1]], [200, 1000, 800]);
 
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
-        let text = Style::new()
-            .w(600)
-            .h(300)
-            .scroll_y()
-            .id(SCROLLED_LIST)
-            .font_size(16);
+        let text = Style::new().w(600).h(300).scroll_y().id(SCROLLED_LIST).font_size(16);
         let lines = "line\n".repeat(49) + "last";
         ui.text(text.text_color(HOST_TEXT_COLOR), &lines);
     });
     let scrolls = ScrollStates::with_offset(SCROLLED_LIST, VERTICAL, i32::MAX);
     solve_scrolled(&mut solver, &scrolls, &mut []);
-    let line_h = DeterministicFonts::default()
-        .metrics
-        .find_size(16)
-        .line_height();
+    let line_h = DeterministicFonts::default().metrics.find_size(16).line_height();
     assert_eq!(solver.scroll_containers()[0].content[1], 50 * line_h);
     let text = solver.get_node_rect(1);
     let mut bottoms = Vec::new();
@@ -11806,21 +11060,13 @@ fn a_scroll_container_measures_its_content_at_every_height_and_takes_the_height_
         ("a wrap", Style::new().row().wrap().to_ext()),
         ("a stack", Style::new().row_or_col().to_ext()),
         ("a masonry", Style::new().masonry().to_ext()),
-        (
-            "a row on the baseline",
-            Style::new().row().baseline_cross().to_ext(),
-        ),
+        ("a row on the baseline", Style::new().row().baseline_cross().to_ext()),
     ];
     for (name, parent) in parents {
         let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col(), |ui| {
             ui.container(parent.w(400).h(500), |ui| {
-                let pane = Style::new()
-                    .col()
-                    .w(100)
-                    .expand_h()
-                    .scroll_y()
-                    .id(SCROLLED_LIST);
+                let pane = Style::new().col().w(100).expand_h().scroll_y().id(SCROLLED_LIST);
                 ui.container(pane, |ui| {
                     for _ in 0..3 {
                         ui.element(Style::new().w(100).h(20));
@@ -12038,9 +11284,11 @@ fn a_list_inside_a_page_moves_its_flow_by_both_offsets_and_keeps_its_overlay_in_
         tops
     };
     let text_at_rest = read_line_tops(&solver);
-    let scrolled =
-        (ScrollStates::with_offset(0, VERTICAL, 50).add_offset(SCROLLED_LIST, VERTICAL, 30))
-            .add_offset(OTHER_SCROLLED_LIST, VERTICAL, 20);
+    let scrolled = (ScrollStates::with_offset(0, VERTICAL, 50).add_offset(SCROLLED_LIST, VERTICAL, 30)).add_offset(
+        OTHER_SCROLLED_LIST,
+        VERTICAL,
+        20,
+    );
     solve_scrolled(&mut solver, &scrolled, &mut []);
     assert_eq!(solver.get_node_rect(2).y, list_at_rest.y - 50);
     assert_eq!(solver.get_node_rect(4).y, row_at_rest.y - 80);
@@ -12074,11 +11322,7 @@ fn a_scroll_container_starts_a_child_taller_than_itself_at_its_start() {
         ui.container(row.w(300).h(100), |ui| {
             ui.element(Style::new().w(500).h(400));
         });
-        let column = Style::new()
-            .col()
-            .center_main()
-            .scroll_y()
-            .id(OTHER_SCROLLED_LIST);
+        let column = Style::new().col().center_main().scroll_y().id(OTHER_SCROLLED_LIST);
         ui.container(column.w(300).h(100), |ui| {
             ui.element(Style::new().w(100).h(400));
         });
@@ -12112,11 +11356,7 @@ fn each_scroll_container_closes_with_its_border_and_its_thumb_right_after_its_su
             }
         });
         ui.element(Style::new().overlay().w(10).h(10).bg(PAINT_ACTIVE_BG));
-        let hidden = Style::new()
-            .col()
-            .scroll_y()
-            .hide_scrollbar()
-            .id(OTHER_SCROLLED_LIST);
+        let hidden = Style::new().col().scroll_y().hide_scrollbar().id(OTHER_SCROLLED_LIST);
         ui.container(hidden.w(300).h(100), |ui| {
             for _ in 0..20 {
                 ui.element(Style::new().w(300).h(40).bg(PAINT_HOVER_BG));
@@ -12152,9 +11392,7 @@ fn each_scroll_container_closes_with_its_border_and_its_thumb_right_after_its_su
         primitive.kind_and_offset >> 24 == PRIM_KIND_BOX
             && [THUMB_REST_FILL, THUMB_HOT_FILL].contains(&primitive.bg_color)
     };
-    let thumbs: Vec<usize> = (0..prims.len())
-        .filter(|&at| is_thumb(&prims[at]))
-        .collect();
+    let thumbs: Vec<usize> = (0..prims.len()).filter(|&at| is_thumb(&prims[at])).collect();
     assert_eq!(
         thumbs.len(),
         2,
@@ -12271,12 +11509,7 @@ fn five_nested_containers_of_huge_content_scrolled_to_their_ends_on_each_axis_so
         let solved = solve_scrolled(&mut solver, &scrolls, &mut prims);
         assert!(solved.emitted_primitives > 0, "{name}");
         let records = solver.scroll_containers();
-        assert!(
-            records
-                .iter()
-                .all(|record| record.offset[axis] > MAX_PX / 2),
-            "{name}"
-        );
+        assert!(records.iter().all(|record| record.offset[axis] > MAX_PX / 2), "{name}");
     }
 }
 
@@ -12303,9 +11536,7 @@ fn a_child_after_the_subtree_of_its_scroll_container_closed_paints() {
     ];
     for count in [5, 6] {
         let mut solver = LayoutSolver::new();
-        TestArena::new()
-            .capture(&mut solver, &elements[..count], 0)
-            .unwrap();
+        TestArena::new().capture(&mut solver, &elements[..count], 0).unwrap();
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let solved = solve_scrolled(&mut solver, &ScrollStates::default(), &mut prims);
         let late_child = solver.get_node_rect(4);
@@ -12337,14 +11568,8 @@ fn a_watched_list_reports_its_content_and_scroll_and_an_element_in_it_follows_bo
     solve_scrolled(&mut solver, &scrolls, &mut []);
     let mut entries = Vec::new();
     solver.build_watch_entries(&[], &mut entries);
-    let list = entries
-        .iter()
-        .find(|entry| entry.id == SCROLLED_LIST)
-        .unwrap();
-    assert_eq!(
-        [list.content_w, list.w, list.content_h, list.h],
-        [900, 600, 800, 300]
-    );
+    let list = entries.iter().find(|entry| entry.id == SCROLLED_LIST).unwrap();
+    assert_eq!([list.content_w, list.w, list.content_h, list.h], [900, 600, 800, 300]);
     assert_eq!([list.scroll_x, list.scroll_y], [25, 30]);
     let row = entries.iter().find(|entry| entry.id == ROW).unwrap();
     assert_eq!([row.x, row.y], [-25, 100 - 50 + 10 * 40 - 30]);
@@ -12357,14 +11582,8 @@ fn each_refusal_prints_its_sentence_and_a_valid_frame_keeps_its_scroll_records_i
     let scroll = |index, reason| LayoutError::InvalidScroll { index, reason };
     let input_flags = CONTAINER_COL | TEXT_INPUT_LEAF | LAYOUT_SCROLL_Y;
     let sentences = [
-        (
-            scroll(1, IdRefusal::Zero),
-            "element 1 scrolls with the id 0",
-        ),
-        (
-            scroll(1, IdRefusal::Disabled),
-            "element 1 scrolls with DISABLED_ID",
-        ),
+        (scroll(1, IdRefusal::Zero), "element 1 scrolls with the id 0"),
+        (scroll(1, IdRefusal::Disabled), "element 1 scrolls with DISABLED_ID"),
         (
             scroll(2, IdRefusal::Repeated),
             "element 2 scrolls with the id of another scroll container",
@@ -12430,9 +11649,7 @@ fn each_refusal_prints_its_sentence_and_a_valid_frame_keeps_its_scroll_records_i
     let passed = [root, list(3), list(2), list(1)];
     assert_eq!(arena.capture(&mut solver, &passed, 0), Ok(()));
     let records = solver.scroll_containers().iter();
-    let order: Vec<[u64; 2]> = records
-        .map(|record| [record.index.into(), record.id])
-        .collect();
+    let order: Vec<[u64; 2]> = records.map(|record| [record.index.into(), record.id]).collect();
     assert_eq!(order, [[0, 0], [1, 3], [2, 2], [3, 1]]);
 }
 
@@ -12474,20 +11691,9 @@ fn a_container_that_scrolls_on_x_measures_its_content_from_the_final_widths() {
                     ui.element(Style::new().w(100).h(40));
                 }
             });
-            let text = Style::new()
-                .w(300)
-                .scroll_x()
-                .id(ids[1])
-                .pad(8)
-                .font_size(16);
+            let text = Style::new().w(300).scroll_x().id(ids[1]).pad(8).font_size(16);
             ui.text(text.text_color(HOST_TEXT_COLOR), &line);
-            let both = Style::new()
-                .col()
-                .scroll_x()
-                .scroll_y()
-                .id(ids[2])
-                .w(300)
-                .h(200);
+            let both = Style::new().col().scroll_x().scroll_y().id(ids[2]).w(300).h(200);
             ui.container(both, |ui| {
                 for _ in 0..20 {
                     ui.element(Style::new().w(600).h(40));
@@ -12497,19 +11703,11 @@ fn a_container_that_scrolls_on_x_measures_its_content_from_the_final_widths() {
             ui.container(track, |ui| {
                 ui.element(Style::new().h(10).cq_w(60, 400));
             });
-            let centered = Style::new()
-                .row()
-                .center_main()
-                .scroll_x()
-                .id(FIFTH_SCROLLED_LIST);
+            let centered = Style::new().row().center_main().scroll_x().id(FIFTH_SCROLLED_LIST);
             ui.container(centered.w(300).h(60), |ui| {
                 ui.element(Style::new().w(500).h(40));
             });
-            let column = Style::new()
-                .col()
-                .center_cross()
-                .scroll_x()
-                .id(SIXTH_SCROLLED_LIST);
+            let column = Style::new().col().center_cross().scroll_x().id(SIXTH_SCROLLED_LIST);
             ui.container(column.w(300).h(60), |ui| {
                 ui.element(Style::new().w(500).h(40));
             });
@@ -12669,10 +11867,7 @@ fn a_root_that_scrolls_only_on_x_has_its_box_as_its_vertical_content() {
     assert_eq!(solver.calculate_root_content_h(), 600);
     let thumbs = collect_thumbs(&prims[..solved.emitted_primitives], rect);
     assert_eq!(thumbs.len(), 1);
-    assert!(
-        thumbs[0].size[0] > thumbs[0].size[1],
-        "the thumb lies along x"
-    );
+    assert!(thumbs[0].size[0] > thumbs[0].size[1], "the thumb lies along x");
     let mut entries = Vec::new();
     solver.build_watch_entries(&[], &mut entries);
     let entry = entries[0];
@@ -12731,12 +11926,7 @@ fn every_line_of_a_wrap_that_scrolls_on_x_moves_by_its_offset() {
     let write = |solver: &mut LayoutSolver| {
         let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col(), |ui| {
-            let wrap = Style::new()
-                .row()
-                .wrap()
-                .gap(10)
-                .scroll_x()
-                .id(SCROLLED_LIST);
+            let wrap = Style::new().row().wrap().gap(10).scroll_x().id(SCROLLED_LIST);
             ui.container(wrap.w(300).pad(10), |ui| {
                 for w in widths {
                     ui.element(Style::new().w(w).h(20));
@@ -12751,11 +11941,7 @@ fn every_line_of_a_wrap_that_scrolls_on_x_moves_by_its_offset() {
     let scrolls = ScrollStates::with_offset(SCROLLED_LIST, HORIZONTAL, 70);
     solve_scrolled(&mut solver, &scrolls, &mut []);
     let scrolled: Vec<i32> = (2..6).map(|index| solver.get_node_rect(index).x).collect();
-    let moved: Vec<i32> = at_rest
-        .iter()
-        .zip(&scrolled)
-        .map(|(rest, now)| rest - now)
-        .collect();
+    let moved: Vec<i32> = at_rest.iter().zip(&scrolled).map(|(rest, now)| rest - now).collect();
     assert_eq!(moved, [70; 4]);
 }
 
@@ -12774,48 +11960,27 @@ fn the_bar_on_x_lies_at_the_bottom_and_two_bars_leave_the_corner_to_the_page() {
         }
     };
     ui.container(Style::new().col(), |ui| {
-        let sideways = Style::new()
-            .col()
-            .scroll_x()
-            .id(SCROLLED_LIST)
-            .w(300)
-            .h(100);
+        let sideways = Style::new().col().scroll_x().id(SCROLLED_LIST).w(300).h(100);
         ui.container(sideways.border(LIST_BORDER, 2), rows(1));
-        let both = Style::new()
-            .col()
-            .scroll_x()
-            .scroll_y()
-            .id(OTHER_SCROLLED_LIST);
+        let both = Style::new().col().scroll_x().scroll_y().id(OTHER_SCROLLED_LIST);
         ui.container(both.w(300).h(200), rows(20));
-        let short = Style::new()
-            .col()
-            .scroll_x()
-            .scroll_y()
-            .id(THIRD_SCROLLED_LIST);
+        let short = Style::new().col().scroll_x().scroll_y().id(THIRD_SCROLLED_LIST);
         ui.container(short.w(300).h(40), rows(3));
-        let hidden =
-            (Style::new().col().scroll_x().scroll_y().hide_scrollbar()).id(FOURTH_SCROLLED_LIST);
+        let hidden = (Style::new().col().scroll_x().scroll_y().hide_scrollbar()).id(FOURTH_SCROLLED_LIST);
         ui.container(hidden.w(300).h(200), rows(20));
     });
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solve_scrolled(&mut solver, &ScrollStates::default(), &mut prims);
     let prims = &prims[..solved.emitted_primitives];
     let band_px = i32::from(SCROLLBAR_BAND_PX);
-    let band = |index: usize, axis: usize| {
-        solver.calculate_scroll_band(index, axis, DEFAULT_SCALE_PERMILLE)
-    };
+    let band = |index: usize, axis: usize| solver.calculate_scroll_band(index, axis, DEFAULT_SCALE_PERMILLE);
     let records = solver.scroll_containers().to_vec();
     let [sideways, both, short, hidden] = [0, 1, 2, 3].map(|at| records[at].index as usize);
 
     let rect = solver.get_node_rect(sideways);
     assert_eq!(
         band(sideways, HORIZONTAL),
-        ClipRect::from_viewport(
-            rect.x + 2,
-            rect.y + rect.h - 2 - band_px,
-            rect.w - 4,
-            band_px
-        )
+        ClipRect::from_viewport(rect.x + 2, rect.y + rect.h - 2 - band_px, rect.w - 4, band_px)
     );
     let thumbs = collect_thumbs(prims, rect);
     assert_eq!(thumbs.len(), 1);
@@ -12832,11 +11997,7 @@ fn the_bar_on_x_lies_at_the_bottom_and_two_bars_leave_the_corner_to_the_page() {
     let rect = solver.get_node_rect(short);
     assert_eq!(band(short, HORIZONTAL).max_x, rect.x + rect.w - band_px);
     let thumbs = collect_thumbs(prims, rect);
-    assert_eq!(
-        thumbs.len(),
-        1,
-        "the vertical track has no room for a thumb"
-    );
+    assert_eq!(thumbs.len(), 1, "the vertical track has no room for a thumb");
     assert!(thumbs[0].size[0] > thumbs[0].size[1]);
 
     assert!(collect_thumbs(prims, solver.get_node_rect(hidden)).is_empty());
@@ -12865,10 +12026,7 @@ fn the_children_of_a_container_that_scrolls_on_x_take_the_widths_a_browser_gives
                     ui.element(Style::new().w(200).h(30));
                 }
             });
-            let paragraph = Style::new()
-                .wrap()
-                .font_size(16)
-                .text_color(HOST_TEXT_COLOR);
+            let paragraph = Style::new().wrap().font_size(16).text_color(HOST_TEXT_COLOR);
             ui.text(paragraph, &long_text);
             let block = Style::new().col().scroll_x().id(OTHER_SCROLLED_LIST);
             ui.container(block, |ui| {
@@ -12890,11 +12048,7 @@ fn the_children_of_a_container_that_scrolls_on_x_take_the_widths_a_browser_gives
                 ui.text(Style::new().wrap().font_size(16), &long_text);
             }
         });
-        let page = Style::new()
-            .col()
-            .scroll_x()
-            .id(FOURTH_SCROLLED_LIST)
-            .w(600);
+        let page = Style::new().col().scroll_x().id(FOURTH_SCROLLED_LIST).w(600);
         ui.container(page, |ui| {
             ui.container(Style::new().row(), |ui| {
                 let carousel = Style::new().row().expand_w().scroll_x();
@@ -13015,15 +12169,11 @@ fn a_sticky_keeps_its_inset_inside_the_content_of_its_parent_and_moves_only_towa
             .add_offset(LOW_HEADER_LIST, VERTICAL, scroll)
             .add_offset(SHORT_SECTION_LIST, VERTICAL, scroll);
         solve_scrolled(&mut solver, &scrolls, &mut []);
-        [FOOTER, LOW_HEADER, LATE_HEADER, DEEP_INSET_HEADER]
-            .map(|id| solver.get_node_rect(find_element(&solver, id)).y)
+        [FOOTER, LOW_HEADER, LATE_HEADER, DEEP_INSET_HEADER].map(|id| solver.get_node_rect(find_element(&solver, id)).y)
     };
     let low_header_y = 300 * 900 / 1000;
     assert_eq!(solve_at_scroll(0), [300 - 10 - 30, low_header_y, 40, 100]);
-    assert_eq!(
-        solve_at_scroll(100),
-        [300 - 10 - 30, low_header_y, -60, 100]
-    );
+    assert_eq!(solve_at_scroll(100), [300 - 10 - 30, low_header_y, -60, 100]);
 }
 
 // Catches a sticky port that takes in the padding of its scroll container, which holds a header and a footer over the
@@ -13052,10 +12202,7 @@ fn the_padding_of_a_scroll_container_keeps_its_sticky_children_and_the_focus_off
     assert_eq!([y(PADDED_HEAD), y(PADDED_FOOT)], [20, 300 - 20 - 30]);
     let row = find_element(&solver, item_id(PADDED_ROW_ID_NAME, 5));
     let list = find_element(&solver, PADDED_LIST);
-    assert_eq!(
-        solver.calculate_sticky_cover(row, list, VERTICAL),
-        [20 + 30, 20 + 30]
-    );
+    assert_eq!(solver.calculate_sticky_cover(row, list, VERTICAL), [20 + 30, 20 + 30]);
 }
 
 // Catches one scroll container for both axes, which sticks the header of a table that scrolls only on x to the table where
@@ -13072,11 +12219,7 @@ fn each_axis_of_a_sticky_element_sticks_to_the_nearest_container_that_scrolls_on
             ui.container(table.id(WIDE_TABLE), |ui| {
                 for line in 0..9 {
                     let row = Style::new().row();
-                    let row = if line == 0 {
-                        row.sticky_y().id(TABLE_HEAD)
-                    } else {
-                        row
-                    };
+                    let row = if line == 0 { row.sticky_y().id(TABLE_HEAD) } else { row };
                     ui.container(row, |ui| {
                         let region = Style::new().w(100).h(20).sticky_x();
                         ui.element(region.id(item_id(REGION_CELL_ID_NAME, line)));
@@ -13134,8 +12277,7 @@ fn sticky_subtrees_paint_after_their_flow_siblings_under_later_overlays_and_unde
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let solved = solve_scrolled(&mut solver, &scrolls, &mut prims);
         let prims = &prims[..solved.emitted_primitives];
-        let find_top_id =
-            |x, y| (solver.hit_test_index(x, y)).map(|index| solver.elements()[index].id);
+        let find_top_id = |x, y| (solver.hit_test_index(x, y)).map(|index| solver.elements()[index].id);
         let top = if has_modal { BACKDROP } else { STICKY_BAR };
         assert_eq!(find_top_id(5, 5), Some(top));
         if has_modal {
@@ -13143,10 +12285,7 @@ fn sticky_subtrees_paint_after_their_flow_siblings_under_later_overlays_and_unde
         }
         assert_eq!(solver.get_node_rect(find_element(&solver, BADGE)).y, -10);
         assert_eq!(find_top_id(30, 100), Some(MAP_CORNER));
-        assert_eq!(
-            find_top_id(60, 100),
-            Some(item_id(MAP_HEAD_CELL_ID_NAME, 0))
-        );
+        assert_eq!(find_top_id(60, 100), Some(item_id(MAP_HEAD_CELL_ID_NAME, 0)));
         assert_eq!(find_top_id(30, 135), Some(item_id(MAP_LABEL_ID_NAME, 2)));
         assert_eq!(find_top_id(100, 300), Some(LIST_HEAD));
 
@@ -13217,10 +12356,7 @@ fn a_scrolled_container_anchors_the_first_box_with_an_id_inside_its_scrollport_i
     let scrolls = ScrollStates::with_offset(STICKY_PAGE, VERTICAL, 50);
     solve_scrolled(&mut solver, &scrolls, &mut []);
     assert_eq!(find_anchor(&solver, STICKY_PAGE).id, MAP);
-    let counts = [
-        solver.scroll_containers().len(),
-        solver.scroll_anchors().len(),
-    ];
+    let counts = [solver.scroll_containers().len(), solver.scroll_anchors().len()];
     assert_eq!(counts, [3, 3]);
 }
 
@@ -13254,22 +12390,12 @@ fn the_text_input_with_focus_is_the_anchor_of_its_list() {
             let list = Style::new().col().w(400).h(100).scroll_y();
             ui.container(list.id(SCROLLED_LIST), |ui| {
                 for item in 0..2 {
-                    ui.element(
-                        Style::new()
-                            .w(300)
-                            .h(40)
-                            .id(item_id(FLAT_ITEM_ID_NAME, item)),
-                    );
+                    ui.element(Style::new().w(300).h(40).id(item_id(FLAT_ITEM_ID_NAME, item)));
                 }
                 ui.element(Style::new().w(300).h(box_h));
                 ui.text_field_copy(Style::new().w(300).h(30).id(FIELD), "field");
                 for item in 2..7 {
-                    ui.element(
-                        Style::new()
-                            .w(300)
-                            .h(40)
-                            .id(item_id(FLAT_ITEM_ID_NAME, item)),
-                    );
+                    ui.element(Style::new().w(300).h(40).id(item_id(FLAT_ITEM_ID_NAME, item)));
                 }
             });
         });
@@ -13288,23 +12414,10 @@ fn the_text_input_with_focus_is_the_anchor_of_its_list() {
     let mut scrolls = ScrollStates::with_offset(SCROLLED_LIST, VERTICAL, 40);
     for (box_h, offset) in [(20, 40), (80, 100)] {
         write_list(&mut solver, box_h);
-        solver.solve(
-            viewport,
-            &scrolls,
-            -1,
-            -1,
-            0,
-            None,
-            Some(focus),
-            fonts,
-            &mut [],
-        );
+        solver.solve(viewport, &scrolls, -1, -1, 0, None, Some(focus), fonts, &mut []);
         let record = find_record(&solver, SCROLLED_LIST);
         assert_eq!(
-            [
-                find_anchor(&solver, SCROLLED_LIST).id,
-                record.offset[VERTICAL] as u64
-            ],
+            [find_anchor(&solver, SCROLLED_LIST).id, record.offset[VERTICAL] as u64],
             [FIELD, offset]
         );
         let find_max = |record: &ScrollContainer| solver.calculate_max_scroll(record);
@@ -13361,9 +12474,7 @@ fn a_fragment_finds_the_first_shown_element_with_its_id() {
             ui.element(cell.id(TWIN));
             ui.container(cell.id(TIP_ANCHOR), |ui| {
                 let layer = Style::new().hover_layer().w(50).h(20);
-                ui.container(layer, |ui| {
-                    ui.element(Style::new().w(10).h(10).id(TIP_CHILD))
-                });
+                ui.container(layer, |ui| ui.element(Style::new().w(10).h(10).id(TIP_CHILD)));
             });
         });
     });
@@ -13371,19 +12482,12 @@ fn a_fragment_finds_the_first_shown_element_with_its_id() {
     let first_twin = find_element(&solver, TWIN);
     for (fragment, found) in [
         ("intro", Some(find_element(&solver, INTRO))),
-        (
-            "comment-42",
-            Some(find_element(&solver, item_id(COMMENT_ID_NAME, 42))),
-        ),
+        ("comment-42", Some(find_element(&solver, item_id(COMMENT_ID_NAME, 42)))),
         ("twin", Some(first_twin)),
         ("tip_child", None),
         ("missing", None),
     ] {
-        assert_eq!(
-            find_fragment_element(&solver, fragment),
-            found,
-            "{fragment}"
-        );
+        assert_eq!(find_fragment_element(&solver, fragment), found, "{fragment}");
     }
 
     write_hidden_parts(&mut solver);
@@ -13396,8 +12500,7 @@ fn a_fragment_finds_the_first_shown_element_with_its_id() {
 // Catches a fragment that lands under a sticky bar, a container aligned to its end, a page aligned before the list inside it
 // moved, a horizontal target aligned to the start, and a target that stays after it applied
 #[test]
-fn a_fragment_lands_at_the_start_of_each_container_below_a_sticky_bar_and_at_the_nearest_edge_on_x()
-{
+fn a_fragment_lands_at_the_start_of_each_container_below_a_sticky_bar_and_at_the_nearest_edge_on_x() {
     let mut solver = LayoutSolver::new();
     let mut scrolls = ScrollStates::default();
     write_target_page(&mut solver, 20, false);
@@ -13479,10 +12582,7 @@ fn an_element_the_guest_asks_for_lands_at_its_alignment_on_both_axes_and_a_missi
         });
     };
     let mut solver = LayoutSolver::new();
-    for (align, offset) in [
-        (ScrollAlign::Nearest, [100, 0]),
-        (ScrollAlign::Start, [200, 100]),
-    ] {
+    for (align, offset) in [(ScrollAlign::Nearest, [100, 0]), (ScrollAlign::Start, [200, 100])] {
         let mut scrolls = ScrollStates::default();
         write_grid(&mut solver);
         solve_and_keep(&mut solver, &mut scrolls, None);
@@ -13551,16 +12651,10 @@ fn saved_offsets_wait_for_a_frame_tall_enough_and_a_moved_container_chooses_its_
 
     assert!(scrolls.scroll_to(Scrollbar::vertical(TARGET_LIST), 100));
     solve_and_keep(&mut solver, &mut scrolls, None);
-    assert_eq!(
-        find_anchor(&solver, TARGET_LIST).id,
-        item_id(TARGET_ROW_ID_NAME, 2)
-    );
+    assert_eq!(find_anchor(&solver, TARGET_LIST).id, item_id(TARGET_ROW_ID_NAME, 2));
     scrolls.arm_target(saved(&[(TARGET_LIST, [0, 60])]), false);
     solve_and_keep(&mut solver, &mut scrolls, None);
-    assert_eq!(
-        find_anchor(&solver, TARGET_LIST).id,
-        item_id(TARGET_ROW_ID_NAME, 1)
-    );
+    assert_eq!(find_anchor(&solver, TARGET_LIST).id, item_id(TARGET_ROW_ID_NAME, 1));
 }
 
 // Catches a list stuck to its bottom that the next frame puts back at its end after a target moved it up, a save that leaves
@@ -13741,8 +12835,7 @@ fn the_walk_of_the_focus_brings_a_row_to_the_nearest_edge_of_each_container_belo
 // Catches written rows placed at the top of the list, a list whose height leaves out its window, and a window of (0, 0)
 // that lays out a list other than the same list with no block.
 #[test]
-fn a_virtual_list_places_its_rows_below_the_rows_it_leaves_out_and_its_scroller_scrolls_over_all_of_them()
- {
+fn a_virtual_list_places_its_rows_below_the_rows_it_leaves_out_and_its_scroller_scrolls_over_all_of_them() {
     let mut solver = LayoutSolver::new();
     let list = virtual_list([4000, 2000]);
     capture_host_frame(&mut solver, |ui| {
@@ -13763,9 +12856,7 @@ fn a_virtual_list_places_its_rows_below_the_rows_it_leaves_out_and_its_scroller_
 
     let solve_rows = |list: Style<Ext>| {
         let mut solver = LayoutSolver::new();
-        capture_host_frame(&mut solver, |ui| {
-            write_virtual_list(ui, virtual_box(), list, 0..10, 40)
-        });
+        capture_host_frame(&mut solver, |ui| write_virtual_list(ui, virtual_box(), list, 0..10, 40));
         let scrolls = ScrollStates::with_offset(VIRTUAL_BOX, VERTICAL, 60);
         solve_scrolled(&mut solver, &scrolls, &mut []);
         let content = solver.calculate_scroll_content(&find_record(&solver, VIRTUAL_BOX));
@@ -13798,10 +12889,7 @@ fn a_virtual_list_under_a_header_reads_the_view_of_the_page_from_its_own_top() {
     solve_scrolled(&mut solver, &scrolls, &mut []);
     let mut entries = Vec::new();
     solver.build_watch_entries(&[], &mut entries);
-    let entry = entries
-        .iter()
-        .find(|entry| entry.id == VIRTUAL_LIST)
-        .unwrap();
+    let entry = entries.iter().find(|entry| entry.id == VIRTUAL_LIST).unwrap();
     assert_eq!(entry.scroll_y, -150);
     assert_eq!([entry.h, u32::from(entry.dev_inner_h)], [600, 600]);
     assert_eq!([entry.content_h, entry.rendered_h], [800 + 4000, 800]);
@@ -13881,18 +12969,13 @@ fn a_window_at_its_bounds_at_a_scale_of_2500_permille_cuts_the_list_at_max_px() 
     let mut solver = LayoutSolver::new();
     solver.set_scale(2500);
     let list = virtual_list([MAX_VIRTUAL_PX, MAX_VIRTUAL_PX]);
-    capture_host_frame(&mut solver, |ui| {
-        write_virtual_list(ui, virtual_box(), list, 0..10, 40)
-    });
+    capture_host_frame(&mut solver, |ui| write_virtual_list(ui, virtual_box(), list, 0..10, 40));
     let scrolls = ScrollStates::with_offset(VIRTUAL_BOX, VERTICAL, i32::MAX);
     solve_scrolled(&mut solver, &scrolls, &mut []);
     let record = find_record(&solver, VIRTUAL_BOX);
     let box_h = solver.get_node_rect(find_element(&solver, VIRTUAL_BOX)).h;
     assert_eq!(box_h, 750);
-    assert_eq!(
-        solver.get_node_rect(find_element(&solver, VIRTUAL_LIST)).h,
-        MAX_PX
-    );
+    assert_eq!(solver.get_node_rect(find_element(&solver, VIRTUAL_LIST)).h, MAX_PX);
     assert_eq!(solver.calculate_scroll_content(&record)[VERTICAL], MAX_PX);
     assert_eq!(record.offset[VERTICAL], MAX_PX - box_h);
     let read_y = |id: u64| solver.get_node_rect(find_element(&solver, id)).y;
@@ -13979,10 +13062,7 @@ fn a_page_of_the_host_lays_out_a_virtual_list_as_pass0_does() {
     write(&mut host.begin_host_frame(0));
     let (contents, rects) = solve(&mut host);
     let heights: Vec<i32> = contents.iter().map(|content| content[VERTICAL]).collect();
-    assert_eq!(
-        heights,
-        [100 + 300 + 400 + 400 + 800 + 2000, 400 + 400 + 800]
-    );
+    assert_eq!(heights, [100 + 300 + 400 + 400 + 800 + 2000, 400 + 400 + 800]);
     assert_eq!((contents, rects), solve(&mut guest));
 }
 
@@ -14004,38 +13084,24 @@ fn a_virtual_list_wakes_its_guest_near_an_end_of_its_written_rows_that_is_no_end
             write_virtual_list(ui, scroll_box.id(VIRTUAL_BOX), list, rows, 40)
         });
     };
-    let solve_list_at =
-        |solver: &mut LayoutSolver, offset: i32, view_w: i32, sent: &[WatchEntry]| {
-            let viewport = ClipRect::from_viewport(0, 0, view_w, 600);
-            let scrolls = ScrollStates::with_offset(VIRTUAL_BOX, VERTICAL, offset);
-            let fonts = &mut DeterministicFonts::default();
-            solver.solve(viewport, &scrolls, -1, -1, 0, None, None, fonts, &mut []);
-            let mut entries = Vec::new();
-            let wakes = solver.build_watch_entries(sent, &mut entries);
-            (wakes, entries)
-        };
+    let solve_list_at = |solver: &mut LayoutSolver, offset: i32, view_w: i32, sent: &[WatchEntry]| {
+        let viewport = ClipRect::from_viewport(0, 0, view_w, 600);
+        let scrolls = ScrollStates::with_offset(VIRTUAL_BOX, VERTICAL, offset);
+        let fonts = &mut DeterministicFonts::default();
+        solver.solve(viewport, &scrolls, -1, -1, 0, None, None, fonts, &mut []);
+        let mut entries = Vec::new();
+        let wakes = solver.build_watch_entries(sent, &mut entries);
+        (wakes, entries)
+    };
     write(&mut solver, list([4000, 2000]), 100..130);
     let (_, sent) = solve_list_at(&mut solver, 4300, 800, &[]);
-    for (offset, wakes) in [
-        (4400, false),
-        (4750, false),
-        (4760, true),
-        (4160, false),
-        (4140, true),
-    ] {
-        assert_eq!(
-            solve_list_at(&mut solver, offset, 800, &sent).0,
-            wakes,
-            "{offset}"
-        );
+    for (offset, wakes) in [(4400, false), (4750, false), (4760, true), (4160, false), (4140, true)] {
+        assert_eq!(solve_list_at(&mut solver, offset, 800, &sent).0, wakes, "{offset}");
     }
     assert!(solve_list_at(&mut solver, 4400, 700, &sent).0, "a resize");
     let (_, near) = solve_list_at(&mut solver, 4760, 800, &sent);
     write(&mut solver, list([4000, 2000]), 100..130);
-    assert!(
-        !solve_list_at(&mut solver, 4760, 800, &near).0,
-        "the same frame again"
-    );
+    assert!(!solve_list_at(&mut solver, 4760, 800, &near).0, "the same frame again");
     let (wakes, jumped) = solve_list_at(&mut solver, 1000, 800, &sent);
     assert!(wakes, "a jump of the thumb");
     assert_eq!(jumped[0].anchor_id, 0);
@@ -14046,20 +13112,10 @@ fn a_virtual_list_wakes_its_guest_near_an_end_of_its_written_rows_that_is_no_end
     );
     write(&mut solver, list([4000, 0]), 100..130);
     let (_, sent) = solve_list_at(&mut solver, 4300, 800, &[]);
-    assert!(
-        !solve_list_at(&mut solver, 4900, 800, &sent).0,
-        "the end of the list"
-    );
-    write(
-        &mut solver,
-        list([4000, 2000]).watch_size_and_visibility(),
-        100..130,
-    );
+    assert!(!solve_list_at(&mut solver, 4900, 800, &sent).0, "the end of the list");
+    write(&mut solver, list([4000, 2000]).watch_size_and_visibility(), 100..130);
     let (_, sent) = solve_list_at(&mut solver, 4300, 800, &[]);
-    assert!(
-        !solve_list_at(&mut solver, 4760, 800, &sent).0,
-        "a watch of the size"
-    );
+    assert!(!solve_list_at(&mut solver, 4760, 800, &sent).0, "a watch of the size");
 }
 
 // Catches an `expand_h` child of a virtual list that takes the rows the list leaves out as free height.
@@ -14193,11 +13249,7 @@ fn find_record(solver: &LayoutSolver, id: u64) -> ScrollContainer {
         .unwrap()
 }
 
-fn solve_scrolled(
-    solver: &mut LayoutSolver,
-    scrolls: &ScrollStates,
-    prims: &mut [GpuPrimitive],
-) -> LayoutSolveResult {
+fn solve_scrolled(solver: &mut LayoutSolver, scrolls: &ScrollStates, prims: &mut [GpuPrimitive]) -> LayoutSolveResult {
     let viewport = ClipRect::from_viewport(0, 0, 800, 600);
     let fonts = &mut DeterministicFonts::default();
     solver.solve(viewport, scrolls, -1, -1, 0, None, None, fonts, prims)
@@ -14207,18 +13259,10 @@ fn write_nested_list(solver: &mut LayoutSolver) {
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().scroll_y(), |ui| {
         ui.element(Style::new().w(100).h(100));
-        let list = Style::new()
-            .col()
-            .scroll_y()
-            .id(SCROLLED_LIST)
-            .w(300)
-            .h(300);
+        let list = Style::new().col().scroll_y().id(SCROLLED_LIST).w(300).h(300);
         ui.container(list, |ui| {
             let text = Style::new().w(300).h(60).scroll_y().id(OTHER_SCROLLED_LIST);
-            ui.text(
-                text.font_size(16).text_color(HOST_TEXT_COLOR),
-                &"line\n".repeat(20),
-            );
+            ui.text(text.font_size(16).text_color(HOST_TEXT_COLOR), &"line\n".repeat(20));
             for _ in 0..NESTED_ROWS {
                 ui.element(Style::new().w(300).h(40));
             }
@@ -14268,11 +13312,7 @@ fn write_sticky_page(solver: &mut LayoutSolver, has_modal: bool) {
             });
             for line in 0..10 {
                 ui.container(Style::new().row(), |ui| {
-                    ui.element(
-                        filled(50, 20)
-                            .sticky_x()
-                            .id(item_id(MAP_LABEL_ID_NAME, line)),
-                    );
+                    ui.element(filled(50, 20).sticky_x().id(item_id(MAP_LABEL_ID_NAME, line)));
                     for column in 0..6 {
                         ui.element(filled(50, 20).id(item_id(MAP_CELL_ID_NAME, line * 6 + column)));
                     }
@@ -14359,12 +13399,7 @@ fn write_kept_anchor_page(solver: &mut LayoutSolver, list: Style, rows: u32) {
                 if item == 3 {
                     ui.text_field_copy(Style::new().w(300).h(30).id(FIELD), "field");
                 }
-                ui.element(
-                    Style::new()
-                        .w(400)
-                        .h(40)
-                        .id(item_id(KEPT_ROW_ID_NAME, item)),
-                );
+                ui.element(Style::new().w(400).h(40).id(item_id(KEPT_ROW_ID_NAME, item)));
             }
         });
         ui.element(Style::new().w(100).h(2000));
@@ -14372,12 +13407,7 @@ fn write_kept_anchor_page(solver: &mut LayoutSolver, list: Style, rows: u32) {
 }
 
 // The requests a frame on screen and a hidden frame read from `sqes` written at `table_at` and named with `count`
-fn read_sqe_table(
-    arena: &mut TestArena,
-    table_at: u32,
-    sqes: &[Sqe],
-    count: u16,
-) -> [ReadRequests; 2] {
+fn read_sqe_table(arena: &mut TestArena, table_at: u32, sqes: &[Sqe], count: u16) -> [ReadRequests; 2] {
     let root = UiElement {
         parent_idx: u32::MAX,
         ..Default::default()
@@ -14388,15 +13418,11 @@ fn read_sqe_table(
     arena.as_bytes_mut()[table..table + written.len()].copy_from_slice(written);
     let context = arena.layout.frame_arena_offset as usize;
     let fields: [(usize, &[u8]); 2] = [
-        (
-            offset_of!(FrameContext, sqe_offset),
-            &table_at.to_le_bytes(),
-        ),
+        (offset_of!(FrameContext, sqe_offset), &table_at.to_le_bytes()),
         (offset_of!(FrameContext, sqe_count), &count.to_le_bytes()),
     ];
     for (offset, value) in fields {
-        arena.as_bytes_mut()[context + offset..context + offset + value.len()]
-            .copy_from_slice(value);
+        arena.as_bytes_mut()[context + offset..context + offset + value.len()].copy_from_slice(value);
     }
     let collect = |list: &mut SqeList| {
         (list.iter_mut())
@@ -14405,21 +13431,13 @@ fn read_sqe_table(
     };
     let mut shown = SqeList::default();
     let shown_read = CapturedFrame::default()
-        .capture_and_validate_pass0(
-            &arena.view(),
-            [0, 0],
-            &mut EncodedImages::default(),
-            &mut shown,
-        )
+        .capture_and_validate_pass0(&arena.view(), [0, 0], &mut EncodedImages::default(), &mut shown)
         .map(|()| collect(&mut shown));
     let mut hidden = SqeList::default();
-    let hidden_read = capture_header_output(&arena.view(), [0, 0], &mut String::new(), &mut hidden)
-        .map(|_| collect(&mut hidden));
+    let hidden_read =
+        capture_header_output(&arena.view(), [0, 0], &mut String::new(), &mut hidden).map(|_| collect(&mut hidden));
     for (read, list) in [(&shown_read, &shown), (&hidden_read, &hidden)] {
-        assert!(
-            read.is_ok() || list.is_empty(),
-            "a refused list must be cleared"
-        );
+        assert!(read.is_ok() || list.is_empty(), "a refused list must be cleared");
     }
     [shown_read, hidden_read]
 }
@@ -14432,23 +13450,13 @@ fn write_target_page(solver: &mut LayoutSolver, rows: u32, has_late: bool) {
         let list = Style::new().col().w(400).h(300).scroll_y();
         ui.container(list.id(TARGET_LIST), |ui| {
             for row in 0..rows {
-                ui.element(
-                    Style::new()
-                        .w(400)
-                        .h(40)
-                        .id(item_id(TARGET_ROW_ID_NAME, row)),
-                );
+                ui.element(Style::new().w(400).h(40).id(item_id(TARGET_ROW_ID_NAME, row)));
             }
         });
         let strip = Style::new().row().w(400).h(40).scroll_x();
         ui.container(strip.id(TARGET_STRIP), |ui| {
             for cell in 0..2 {
-                ui.element(
-                    Style::new()
-                        .w(300)
-                        .h(40)
-                        .id(item_id(TARGET_CELL_ID_NAME, cell)),
-                );
+                ui.element(Style::new().w(300).h(40).id(item_id(TARGET_CELL_ID_NAME, cell)));
             }
         });
         if has_late {
@@ -14467,12 +13475,7 @@ fn write_two_axis_list(solver: &mut LayoutSolver, lead_rows: u32) {
                 ui.element(Style::new().w(450).h(40).id(item_id(LEAD_ROW_ID_NAME, row)));
             }
             for row in 0..20 {
-                ui.element(
-                    Style::new()
-                        .w(450)
-                        .h(40)
-                        .id(item_id(TWO_AXIS_ROW_ID_NAME, row)),
-                );
+                ui.element(Style::new().w(450).h(40).id(item_id(TWO_AXIS_ROW_ID_NAME, row)));
             }
         });
     });
@@ -14485,24 +13488,10 @@ fn find_fragment_element(solver: &LayoutSolver, fragment: &str) -> Option<usize>
     }
 }
 
-fn solve_and_keep(
-    solver: &mut LayoutSolver,
-    scrolls: &mut ScrollStates,
-    focused_field: Option<FocusedField>,
-) {
+fn solve_and_keep(solver: &mut LayoutSolver, scrolls: &mut ScrollStates, focused_field: Option<FocusedField>) {
     let viewport = ClipRect::from_viewport(0, 0, 800, 600);
     let fonts = &mut DeterministicFonts::default();
-    let solved = solver.solve_with_target(
-        viewport,
-        scrolls,
-        -1,
-        -1,
-        0,
-        None,
-        focused_field,
-        fonts,
-        &mut [],
-    );
+    let solved = solver.solve_with_target(viewport, scrolls, -1, -1, 0, None, focused_field, fonts, &mut []);
     let find_max = |record: &ScrollContainer| solver.calculate_max_scroll(record);
     let (records, anchors) = (solver.scroll_containers(), solver.scroll_anchors());
     scrolls.keep_solved(records, anchors, solver.virtual_lists(), find_max, false);
@@ -14517,16 +13506,11 @@ fn virtual_box() -> Style {
 }
 
 fn virtual_list(window: [u32; 2]) -> Style<Ext> {
-    Style::new()
-        .virtual_list(window[0], window[1])
-        .id(VIRTUAL_LIST)
+    Style::new().virtual_list(window[0], window[1]).id(VIRTUAL_LIST)
 }
 
 fn virtual_row(row: u32, row_h: u16) -> Style {
-    Style::new()
-        .w(400)
-        .h(row_h)
-        .id(item_id(VIRTUAL_ROW_ID_NAME, row))
+    Style::new().w(400).h(row_h).id(item_id(VIRTUAL_ROW_ID_NAME, row))
 }
 
 fn write_virtual_list(
@@ -14547,12 +13531,7 @@ fn write_virtual_list(
     });
 }
 
-fn write_paged_virtual_list(
-    ui: &mut Ui<&mut LayoutSolver>,
-    list: Style<Ext>,
-    rows: Range<u32>,
-    row_h: u16,
-) {
+fn write_paged_virtual_list(ui: &mut Ui<&mut LayoutSolver>, list: Style<Ext>, rows: Range<u32>, row_h: u16) {
     ui.container(Style::new().col().scroll_y().id(VIRTUAL_PAGE), |ui| {
         ui.container(Style::new().col(), |ui| {
             ui.element(Style::new().w(400).h(50).sticky_y().id(VIRTUAL_HEAD));
@@ -14565,11 +13544,7 @@ fn write_paged_virtual_list(
     });
 }
 
-fn calculate_virtual_rows(
-    entry: Option<&WatchEntry>,
-    [first, end]: [u32; 2],
-    count: u32,
-) -> [u32; 2] {
+fn calculate_virtual_rows(entry: Option<&WatchEntry>, [first, end]: [u32; 2], count: u32) -> [u32; 2] {
     let Some(entry) = entry else {
         let rows = (2 * u32::from(VIRTUAL_LIST_H)).div_ceil(VIRTUAL_ROW_ESTIMATE);
         return [0, rows.min(count)];
@@ -14594,11 +13569,7 @@ fn calculate_virtual_rows(
     [first, end.min(count)]
 }
 
-fn settle_virtual_list(
-    solver: &mut LayoutSolver,
-    scrolls: &mut ScrollStates,
-    guest: &mut VirtualGuest,
-) {
+fn settle_virtual_list(solver: &mut LayoutSolver, scrolls: &mut ScrollStates, guest: &mut VirtualGuest) {
     for _ in 0..VIRTUAL_SETTLE_FRAMES {
         solve_and_keep(solver, scrolls, None);
         if !guest.follow(solver) {
@@ -14700,25 +13671,18 @@ fn measure_layout_solve_on_ten_thousand_card_rows_with_an_optional_part() {
     );
 }
 
-fn assert_resized_solve_matches_a_new_solver(
-    write: impl Fn(&mut LayoutSolver),
-    earlier_widths: &[i32],
-    view_w: i32,
-) {
+fn assert_resized_solve_matches_a_new_solver(write: impl Fn(&mut LayoutSolver), earlier_widths: &[i32], view_w: i32) {
     let mut kept = LayoutSolver::new();
     write(&mut kept);
     for &width in earlier_widths {
         solve_at(&mut kept, width, 0);
     }
-    let solve =
-        |solver: &mut LayoutSolver, [mouse_x, mouse_y]: [i32; 2], prims: &mut [GpuPrimitive]| {
-            let viewport = ClipRect::from_viewport(0, 0, view_w, 300);
-            let fonts = &mut DeterministicFonts::default();
-            let scrolls = ScrollStates::default();
-            solver.solve(
-                viewport, &scrolls, mouse_x, mouse_y, 0, None, None, fonts, prims,
-            )
-        };
+    let solve = |solver: &mut LayoutSolver, [mouse_x, mouse_y]: [i32; 2], prims: &mut [GpuPrimitive]| {
+        let viewport = ClipRect::from_viewport(0, 0, view_w, 300);
+        let fonts = &mut DeterministicFonts::default();
+        let scrolls = ScrollStates::default();
+        solver.solve(viewport, &scrolls, mouse_x, mouse_y, 0, None, None, fonts, prims)
+    };
     assert_solves_like_a_new_solver(&mut kept, &write, PRIMITIVE_CAPACITY, [-1, -1], solve);
 }
 
@@ -14803,7 +13767,8 @@ fn write_blocked_toolbar(solver: &mut LayoutSolver) {
     });
 }
 
-// Catches a compaction that hides an optional part of a column whose width another child sets, where hiding it does not free any width
+// Catches a compaction that hides an optional part of a column whose width another child sets, where hiding it
+// does not free any width
 #[test]
 fn a_column_as_wide_as_another_child_keeps_the_optional_parts_inside_it() {
     let mut solver = LayoutSolver::new();
@@ -14999,8 +13964,7 @@ fn the_written_element_shows_the_optional_bit_where_the_guest_set_it() {
         write_hidden_parts(&mut solver);
         solve_at(&mut solver, 240, 0);
         assert!(solver.get_node_clip(3).is_empty());
-        let flags =
-            [2, 3].map(|index| solver.find_written_element(index).layout_flags & LAYOUT_OPTIONAL);
+        let flags = [2, 3].map(|index| solver.find_written_element(index).layout_flags & LAYOUT_OPTIONAL);
         assert_eq!(flags, [LAYOUT_OPTIONAL, 0], "{scale_permille}");
     }
 }
@@ -15040,8 +14004,7 @@ fn a_hidden_subtree_does_not_take_the_focus_a_scroll_or_a_watch_or_draw_its_laye
     let watched = (solver.elements().iter())
         .position(|elem| elem.id == HIDDEN_WATCHED)
         .unwrap();
-    let read_watch =
-        |solver: &LayoutSolver| solver.build_watch_entry(watched, solver.place_key.unwrap());
+    let read_watch = |solver: &LayoutSolver| solver.build_watch_entry(watched, solver.place_key.unwrap());
     let visible = find_element(&solver, VISIBLE_BUTTON);
     solve_at(&mut solver, 700, 0);
     assert_eq!(solver.find_next_focus(0, false), Some(MODAL_BUTTON));
@@ -15090,20 +14053,13 @@ fn write_tracked_toolbar(solver: &mut LayoutSolver) {
 #[test]
 fn a_row_with_a_tracked_child_widens_and_narrows_to_the_boxes_of_a_fresh_solve() {
     for final_w in [330, 420, 900] {
-        assert_resized_solve_matches_a_new_solver(
-            write_tracked_toolbar,
-            &[900, 330, 600, 420, 300],
-            final_w,
-        );
+        assert_resized_solve_matches_a_new_solver(write_tracked_toolbar, &[900, 330, 600, 420, 300], final_w);
     }
 }
 
 fn write_titled_status(solver: &mut LayoutSolver, actions_w: u16, has_outer_label: bool) {
     let cell = Style::new().h(16).bg(HOST_ROOT_BG);
-    let title = Style::new()
-        .font_size(16)
-        .ellipsis()
-        .text_color(HOST_TEXT_COLOR);
+    let title = Style::new().font_size(16).ellipsis().text_color(HOST_TEXT_COLOR);
     solver.begin_host_frame(0).row(Style::new(), |ui| {
         ui.row(Style::new(), |ui| {
             if has_outer_label {
@@ -15131,8 +14087,7 @@ fn a_status_label_under_a_cut_title_hides_when_the_row_does_not_fit_at_the_minim
         (250, false, false),
         (250, true, false),
     ] {
-        let write =
-            |solver: &mut LayoutSolver| write_titled_status(solver, actions_w, has_outer_label);
+        let write = |solver: &mut LayoutSolver| write_titled_status(solver, actions_w, has_outer_label);
         let mut solver = LayoutSolver::new();
         write(&mut solver);
         solve_at(&mut solver, 350, 0);
@@ -15147,10 +14102,7 @@ fn a_status_label_under_a_cut_title_hides_when_the_row_does_not_fit_at_the_minim
 
 fn write_stacked_status(solver: &mut LayoutSolver, parent: Style, has_outer_label: bool) {
     let cell = Style::new().h(16).bg(HOST_ROOT_BG);
-    let title = Style::new()
-        .font_size(16)
-        .ellipsis()
-        .text_color(HOST_TEXT_COLOR);
+    let title = Style::new().font_size(16).ellipsis().text_color(HOST_TEXT_COLOR);
     solver.begin_host_frame(0).container(parent, |ui| {
         ui.row(Style::new(), |ui| {
             if has_outer_label {
@@ -15173,13 +14125,9 @@ fn write_stacked_status(solver: &mut LayoutSolver, parent: Style, has_outer_labe
 // the stack rolled its column back first, so its actions run past the edge where the same row in a column fits
 #[test]
 fn a_status_label_hides_in_a_row_of_a_stacked_row_or_col() {
-    for (name, parent) in [
-        ("col", Style::new().col()),
-        ("row_or_col", Style::new().row_or_col()),
-    ] {
+    for (name, parent) in [("col", Style::new().col()), ("row_or_col", Style::new().row_or_col())] {
         for has_outer_label in [false, true] {
-            let write =
-                |solver: &mut LayoutSolver| write_stacked_status(solver, parent, has_outer_label);
+            let write = |solver: &mut LayoutSolver| write_stacked_status(solver, parent, has_outer_label);
             let mut solver = LayoutSolver::new();
             write(&mut solver);
             solve_at(&mut solver, 350, 0);
@@ -15212,8 +14160,7 @@ fn a_row_with_a_share_and_an_expanding_child_compacts_to_the_boxes_of_a_fresh_so
     write_shared_row(&mut solver);
     for view_w in [400, 200] {
         solve_at(&mut solver, view_w, 0);
-        let [share, expanding, optional, fixed] =
-            [1, 2, 3, 4].map(|index| solver.get_node_rect(index));
+        let [share, expanding, optional, fixed] = [1, 2, 3, 4].map(|index| solver.get_node_rect(index));
         assert_eq!(share.w, view_w * 300 / 1000);
         assert!(solver.get_node_clip(3).is_empty() && optional.w == 0);
         assert_eq!(expanding.x, share.x + share.w + 8);
@@ -15252,11 +14199,7 @@ fn pass0_refuses_a_weight_on_an_element_that_does_not_expand_on_its_axis() {
         } else {
             Err(LayoutError::InvalidElementExt { index: 1 })
         };
-        assert_eq!(
-            captured.map(|_| ()),
-            expected,
-            "{word:#x} {layout_flags:#x}"
-        );
+        assert_eq!(captured.map(|_| ()), expected, "{word:#x} {layout_flags:#x}");
     }
 }
 
@@ -15349,11 +14292,7 @@ fn a_bound_that_binds_nothing_leaves_the_equal_shares_of_a_row_and_a_column_as_t
         (2..6)
             .map(|index| {
                 let rect = solver.get_node_rect(index);
-                if is_row {
-                    [rect.x, rect.w]
-                } else {
-                    [rect.y, rect.h]
-                }
+                if is_row { [rect.x, rect.w] } else { [rect.y, rect.h] }
             })
             .collect::<Vec<_>>()
     };
@@ -15476,11 +14415,7 @@ fn pass0_lays_out_a_row_of_columns_and_refuses_the_next_mode() {
         layout_flags: mode,
         ..build_column_root()
     };
-    assert!(
-        arena
-            .capture(&mut solver, &[root(CONTAINER_WRAP_COLUMNS)], 0)
-            .is_ok()
-    );
+    assert!(arena.capture(&mut solver, &[root(CONTAINER_WRAP_COLUMNS)], 0).is_ok());
     assert_eq!(
         arena.capture(&mut solver, &[root(CONTAINER_WRAP_COLUMNS + 1)], 0),
         Err(LayoutError::UnsupportedLayoutFlags {
@@ -15496,9 +14431,7 @@ fn write_card_grid(solver: &mut LayoutSolver, card: Style<Ext>) {
         let grid = Style::new().wrap_columns().expand_w().gap(10).line_gap(20);
         ui.container(grid, |ui| {
             for content_h in [20, 40, 30, 50, 10] {
-                ui.container(card.expand_h(), |ui| {
-                    ui.element(Style::new().w(40).h(content_h))
-                });
+                ui.container(card.expand_h(), |ui| ui.element(Style::new().w(40).h(content_h)));
             }
             ui.element(Style::new().expand_w().h(10));
             ui.element(Style::new().expand_w().max_w(300).h(10));
@@ -15551,11 +14484,7 @@ fn a_row_of_columns_lines_its_cards_up_on_their_first_baseline() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
-        let grid = Style::new()
-            .wrap_columns()
-            .expand_w()
-            .baseline_cross()
-            .gap(10);
+        let grid = Style::new().wrap_columns().expand_w().baseline_cross().gap(10);
         ui.container(grid, |ui| {
             for px in [14, 28] {
                 ui.text(Style::new().w(180).expand_w().font_size(px), "Card");
@@ -15605,10 +14534,7 @@ fn a_host_field_records_a_text_input_with_its_capacity_text_and_index() {
     });
     let input = solver.find_text_input(FILTER).unwrap();
     assert_eq!(solver.elements()[input.index].id, FILTER);
-    assert_eq!(
-        (input.capacity, solver.get_field_text(&input)),
-        (64, "chat")
-    );
+    assert_eq!((input.capacity, solver.get_field_text(&input)), (64, "chat"));
     assert_eq!(solver.frame.text_inputs.len(), 1);
     let next = solver.elements()[input.index + 1];
     assert_ne!(
@@ -15623,10 +14549,7 @@ fn a_host_field_records_a_text_input_with_its_capacity_text_and_index() {
 fn a_status_label_hides_in_a_capped_row_that_an_outer_walk_rolled_back() {
     let write = |solver: &mut LayoutSolver| {
         let cell = Style::new().h(16).bg(HOST_ROOT_BG);
-        let title = Style::new()
-            .font_size(16)
-            .ellipsis()
-            .text_color(HOST_TEXT_COLOR);
+        let title = Style::new().font_size(16).ellipsis().text_color(HOST_TEXT_COLOR);
         solver.begin_host_frame(0).row(Style::new(), |ui| {
             ui.row(Style::new().min_w(160).max_w(160), |ui| {
                 ui.container(Style::new().col(), |ui| {
@@ -15657,22 +14580,14 @@ fn flow_offset_shifts_box_and_subtree_without_moving_siblings_or_double_offsetti
     const OVERLAY: u64 = id("flow_overlay");
 
     let write = |solver: &mut LayoutSolver| {
-        solver
-            .begin_host_frame(0)
-            .container(Style::new().col(), |ui| {
-                ui.container(Style::new().w(100).h(40).offset(10, -4).id(SHIFTED), |ui| {
-                    ui.element(Style::new().w(20).h(10).id(CHILD));
-                });
-                ui.element(Style::new().w(100).h(30).id(SIBLING));
-                ui.element(
-                    Style::new()
-                        .w(80)
-                        .h(40)
-                        .offset_permille(500, -250)
-                        .id(PERMILLE),
-                );
-                ui.element(Style::new().overlay().w(20).h(20).offset(7, 9).id(OVERLAY));
+        solver.begin_host_frame(0).container(Style::new().col(), |ui| {
+            ui.container(Style::new().w(100).h(40).offset(10, -4).id(SHIFTED), |ui| {
+                ui.element(Style::new().w(20).h(10).id(CHILD));
             });
+            ui.element(Style::new().w(100).h(30).id(SIBLING));
+            ui.element(Style::new().w(80).h(40).offset_permille(500, -250).id(PERMILLE));
+            ui.element(Style::new().overlay().w(20).h(20).offset(7, 9).id(OVERLAY));
+        });
     };
 
     let mut solver = LayoutSolver::new();
@@ -15712,10 +14627,7 @@ fn flow_offset_shifts_box_and_subtree_without_moving_siblings_or_double_offsetti
         arena.capture(&mut solver, &[bad_root], used),
         Err(LayoutError::InvalidElementExt { index: 0 })
     );
-    assert_eq!(
-        arena.capture(&mut solver, &[ok_root, ok_child], used),
-        Ok(())
-    );
+    assert_eq!(arena.capture(&mut solver, &[ok_root, ok_child], used), Ok(()));
     assert!(solver.frame.has_flow_offsets);
 }
 
@@ -15727,9 +14639,9 @@ fn flow_offset_subtree_is_skipped_by_scroll_anchoring_even_after_starting_to_mov
     const ROW_2: u64 = id("shake_row_2");
 
     let write = |solver: &mut LayoutSolver, dy: i32| {
-        solver.begin_host_frame(0).container(
-            Style::new().col().w(200).h(120).scroll_y().id(LIST),
-            |ui| {
+        solver
+            .begin_host_frame(0)
+            .container(Style::new().col().w(200).h(120).scroll_y().id(LIST), |ui| {
                 ui.element(Style::new().w(180).h(40).id(ROW_0));
                 let row1 = if dy == 0 {
                     Style::new().col().w(180).h(40).id(ROW_1).to_ext()
@@ -15743,8 +14655,7 @@ fn flow_offset_subtree_is_skipped_by_scroll_anchoring_even_after_starting_to_mov
                 for k in 0..8 {
                     ui.element(Style::new().w(180).h(40).id(item_id("shake_tail", k)));
                 }
-            },
-        );
+            });
     };
 
     let mut solver = LayoutSolver::new();

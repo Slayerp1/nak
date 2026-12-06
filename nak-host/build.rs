@@ -54,12 +54,7 @@ fn write_icon_resources(out: &Path) {
         for entry in &entries[..image_count] {
             let size = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
             let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
-            append_resource(
-                &mut resources,
-                RT_ICON,
-                next_icon_id,
-                &ico[offset..offset + size],
-            );
+            append_resource(&mut resources, RT_ICON, next_icon_id, &ico[offset..offset + size]);
             group.extend_from_slice(&entry[..GROUP_ENTRY_SHARED_BYTES]);
             group.extend_from_slice(&next_icon_id.to_le_bytes());
             next_icon_id += 1;

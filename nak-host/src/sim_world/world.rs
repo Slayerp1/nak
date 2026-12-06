@@ -8,8 +8,8 @@ use std::time::Duration;
 use nak_abi::frame::FRAME_OUTPUT_REQUEST_REDRAW;
 use nak_abi::queue::{CQE_MORE, OP_QUERY, Sqe};
 use nak_abi::wire::{
-    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND,
-    TRANSPORT_ERR_OUT_OF_MEMORY, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_QUIC_UNAVAILABLE,
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OUT_OF_MEMORY,
+    TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_QUIC_UNAVAILABLE,
 };
 use nak_sdk::net::{Action, Query, Stream};
 use nak_transport::{KEEP_ALIVE_INTERVAL, Transport};
@@ -117,11 +117,8 @@ impl World {
             self.send_raw_query();
         }
         for completion in self.raw.take_completions() {
-            self.seen.push(format!(
-                "raw {} {}",
-                completion.cqe.outcome,
-                completion.body.len()
-            ));
+            self.seen
+                .push(format!("raw {} {}", completion.cqe.outcome, completion.body.len()));
         }
         let step = if self.draws.chance(5) {
             KEEP_ALIVE_INTERVAL
@@ -134,10 +131,7 @@ impl World {
         check_held_bytes(&self.guest.net);
         let server = self.sim.server();
         for path in &self.sent_actions {
-            assert!(
-                server.count_handler_runs(path) <= 1,
-                "{ACTION_RAN_TWICE}, {path}"
-            );
+            assert!(server.count_handler_runs(path) <= 1, "{ACTION_RAN_TWICE}, {path}");
         }
     }
 
@@ -215,8 +209,7 @@ impl World {
             recv_len: RAW_RECV_LEN,
             ..Sqe::default()
         };
-        self.raw
-            .submit(sqe, path.as_bytes(), &[], Vec::new(), self.sim.now());
+        self.raw.submit(sqe, path.as_bytes(), &[], Vec::new(), self.sim.now());
     }
 
     fn hand_out_results(&mut self) {
@@ -227,11 +220,7 @@ impl World {
             if call.flags & CQE_MORE == 0 {
                 let endings = self.endings.entry(result.ticket).or_default();
                 *endings += 1;
-                assert!(
-                    *endings <= 1,
-                    "{REQUEST_ENDED_TWICE}, ticket {}",
-                    result.ticket
-                );
+                assert!(*endings <= 1, "{REQUEST_ENDED_TWICE}, ticket {}", result.ticket);
             }
             if !self.guest.finish_call(result.ticket, call.clone()) {
                 self.raw.finish_call(result.ticket, call);

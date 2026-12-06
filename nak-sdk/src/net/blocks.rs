@@ -120,10 +120,7 @@ mod tests {
         assert_eq!(find_class(16 * MIB + 1), None);
         for len in (1..=16 * MIB).step_by(4093) {
             let size = calculate_class_size(find_class(len).unwrap());
-            assert!(
-                size >= len && (len <= KIB || size - len <= size / 4),
-                "{len}"
-            );
+            assert!(size >= len && (len <= KIB || size - len <= size / 4), "{len}");
         }
     }
 

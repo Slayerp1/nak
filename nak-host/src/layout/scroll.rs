@@ -3,25 +3,23 @@
 //! and thumbs in emit.
 
 use super::{
-    Anchor, CapturedFrame, ClipRect, FontMetrics, HOST_HIDDEN, IdRefusal, LAYOUT_OPTIONAL,
-    LayoutError, LayoutSolver, MAX_PX, PointerTarget, ScrollContainer, StickyNode, TopLayer,
-    VirtualList, WrapLine, align_wrap_line, build_box_primitive, clamp_to_px, container_mode,
-    is_baseline_row, is_fit_content_box, is_hover_layer, is_overlay, is_pixels, is_sticky,
-    is_top_layer, measure_unwrapped_text, read_border_sides, read_size_bounds, takes_pointer,
+    Anchor, CapturedFrame, ClipRect, FontMetrics, HOST_HIDDEN, IdRefusal, LAYOUT_OPTIONAL, LayoutError, LayoutSolver,
+    MAX_PX, PointerTarget, ScrollContainer, StickyNode, TopLayer, VirtualList, WrapLine, align_wrap_line,
+    build_box_primitive, clamp_to_px, container_mode, is_baseline_row, is_fit_content_box, is_hover_layer, is_overlay,
+    is_pixels, is_sticky, is_top_layer, measure_unwrapped_text, read_border_sides, read_size_bounds, takes_pointer,
 };
 use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_BOX};
 use crate::scale::{to_device_px, to_device_size};
 
 use crate::scroll::{
-    HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX,
-    SCROLLBAR_THUMB_PX, ScrollStates, ScrollThumb, Scrollbar, THUMB_HOT_FILL, THUMB_REST_FILL,
-    VERTICAL, calculate_scroll_thumb,
+    HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX,
+    ScrollStates, ScrollThumb, Scrollbar, THUMB_HOT_FILL, THUMB_REST_FILL, VERTICAL, calculate_scroll_thumb,
 };
 use nak_abi::element::{
-    BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_ROW,
-    DISABLED_ID, EXT_VIRTUAL_LIST, LAYOUT_EXPAND_H, LAYOUT_HIDE_SCROLLBAR, LAYOUT_HOST_VIRTUAL,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
-    LAYOUT_WIDTH_PERMILLE, MAIN_ALIGN_MASK, UiElement, count_ext_words_before,
+    BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, DISABLED_ID, EXT_VIRTUAL_LIST,
+    LAYOUT_EXPAND_H, LAYOUT_HIDE_SCROLLBAR, LAYOUT_HOST_VIRTUAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
+    LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, MAIN_ALIGN_MASK, UiElement,
+    count_ext_words_before,
 };
 
 /// The `parent` that makes `close_scroll_containers` close every open container, the root included.
@@ -101,45 +99,21 @@ impl LayoutSolver {
     /// vertical axis and at the bottom edge for the horizontal one, inside each side its border draws at rest, where no
     /// side set draws all four, at the scale of the chrome. When the container draws both bars, each band stops one band
     /// width before the corner of the box.
-    pub fn calculate_scroll_band(
-        &self,
-        index: usize,
-        axis: usize,
-        chrome_scale_permille: u16,
-    ) -> ClipRect {
+    pub fn calculate_scroll_band(&self, index: usize, axis: usize, chrome_scale_permille: u16) -> ClipRect {
         let band_px = to_device_size(SCROLLBAR_BAND_PX.into(), chrome_scale_permille) as i32;
         let [left, top, right, bottom] = self.calculate_scrollport(index);
-        let corner = if self.has_scroll_corner(index) {
-            band_px
-        } else {
-            0
-        };
+        let corner = if self.has_scroll_corner(index) { band_px } else { 0 };
         if axis == VERTICAL {
-            ClipRect::from_rect(
-                right - band_px,
-                top,
-                band_px,
-                (bottom - corner - top).max(0),
-            )
+            ClipRect::from_rect(right - band_px, top, band_px, (bottom - corner - top).max(0))
         } else {
-            ClipRect::from_rect(
-                left,
-                bottom - band_px,
-                (right - corner - left).max(0),
-                band_px,
-            )
+            ClipRect::from_rect(left, bottom - band_px, (right - corner - left).max(0), band_px)
         }
     }
 
     /// The scrollbar whose band lies under the pointer in the last placement, of a visible container with a thumb whose
     /// subtree holds the top element under the pointer, so an overlay painted later hides the band. The outermost wins, since
     /// it paints last. The square where the bands of a container with both bars meet belongs to no band.
-    pub fn find_scrollbar_at(
-        &self,
-        mouse_x: i32,
-        mouse_y: i32,
-        scrolls: &ScrollStates,
-    ) -> Option<Scrollbar> {
+    pub fn find_scrollbar_at(&self, mouse_x: i32, mouse_y: i32, scrolls: &ScrollStates) -> Option<Scrollbar> {
         if !scrolls.draws_scrollbars || self.frame.scroll_containers.is_empty() {
             return None;
         }
@@ -149,21 +123,11 @@ impl LayoutSolver {
 
     /// What the pointer takes in the next solve on the boxes of the last placement, the bar under it when `scrolls` lets it
     /// take one, and else the top element under it that takes the pointer.
-    pub fn find_pointer_target(
-        &self,
-        mouse_x: i32,
-        mouse_y: i32,
-        scrolls: &ScrollStates,
-    ) -> PointerTarget {
-        let takes_bar = scrolls.hovers_bars
-            && scrolls.draws_scrollbars
-            && !self.frame.scroll_containers.is_empty();
+    pub fn find_pointer_target(&self, mouse_x: i32, mouse_y: i32, scrolls: &ScrollStates) -> PointerTarget {
+        let takes_bar = scrolls.hovers_bars && scrolls.draws_scrollbars && !self.frame.scroll_containers.is_empty();
         if !takes_bar {
             let hot_index = self.find_hot_index(mouse_x, mouse_y);
-            return PointerTarget {
-                bar: None,
-                hot_index,
-            };
+            return PointerTarget { bar: None, hot_index };
         }
         // @PERF One walk of the visible elements from the top finds the top element and the hot element, so a solve with the
         // pointer in a View with a scroll container walks them once
@@ -198,9 +162,7 @@ impl LayoutSolver {
         chrome_scale_permille: u16,
     ) -> Option<ScrollThumb> {
         let index = record.index as usize;
-        if index >= self.solved_node_count
-            || (self.frame.elements()[index].layout_flags & LAYOUT_HIDE_SCROLLBAR) != 0
-        {
+        if index >= self.solved_node_count || (self.frame.elements()[index].layout_flags & LAYOUT_HIDE_SCROLLBAR) != 0 {
             return None;
         }
         let band = self.calculate_scroll_band(index, axis, chrome_scale_permille);
@@ -217,10 +179,7 @@ impl LayoutSolver {
     pub fn find_marked_bar(&self) -> Option<Scrollbar> {
         (self.frame.scroll_containers.iter()).find_map(|record| {
             let axis = record.active_bars.iter().position(|&is_active| is_active)?;
-            Some(Scrollbar {
-                id: record.id,
-                axis,
-            })
+            Some(Scrollbar { id: record.id, axis })
         })
     }
 }
@@ -480,15 +439,7 @@ impl LayoutSolver {
     ) -> i32 {
         let flags = self.frame.elements()[row].layout_flags;
         let lead = if (flags & MAIN_ALIGN_MASK) != 0 {
-            align_wrap_line(
-                &mut self.scratch,
-                &self.intrinsic,
-                flags,
-                row,
-                line_start,
-                line,
-                free,
-            )
+            align_wrap_line(&mut self.scratch, &self.intrinsic, flags, row, line_start, line, free)
         } else {
             0
         };
@@ -519,8 +470,7 @@ impl LayoutSolver {
             let elem = &solver.frame.elements()[child];
             let flags = elem.layout_flags;
             let pane_bits = LAYOUT_EXPAND_H | LAYOUT_SCROLL_Y;
-            let is_pane =
-                (flags & pane_bits) == pane_bits && elem.height == 0 && !is_overlay(flags);
+            let is_pane = (flags & pane_bits) == pane_bits && elem.height == 0 && !is_overlay(flags);
             let h = i64::from(solver.scratch[child].h);
             let min_h = read_size_bounds(&solver.frame.ext_words, elem).min_h;
             (is_pane && h > min_h).then_some((h, min_h))
@@ -646,8 +596,7 @@ impl LayoutSolver {
             if self.keeps_end(&record, scrolls) && !scrolls.is_gliding(bar) {
                 offset[VERTICAL] = max[VERTICAL];
             }
-            self.frame.scroll_containers[at].offset =
-                [0, 1].map(|axis| offset[axis].clamp(0, max[axis]));
+            self.frame.scroll_containers[at].offset = [0, 1].map(|axis| offset[axis].clamp(0, max[axis]));
         }
     }
 
@@ -762,13 +711,7 @@ impl LayoutSolver {
             let band = self.calculate_scroll_band(index, axis, chrome_scale);
             let [start, end] = band.span(axis);
             let offset = record.offset[axis];
-            let thumb = calculate_scroll_thumb(
-                end - start,
-                boxes[axis],
-                content[axis],
-                offset,
-                chrome_scale,
-            );
+            let thumb = calculate_scroll_thumb(end - start, boxes[axis], content[axis], offset, chrome_scale);
             let Some(thumb) = thumb else {
                 continue;
             };
@@ -792,16 +735,7 @@ impl LayoutSolver {
                 ..UiElement::default()
             };
             let clip = node.clip_rect;
-            write(build_box_primitive(
-                primitive,
-                0,
-                x,
-                y,
-                w,
-                h,
-                clip,
-                PRIM_KIND_BOX,
-            ));
+            write(build_box_primitive(primitive, 0, x, y, w, h, clip, PRIM_KIND_BOX));
         }
     }
 
@@ -817,11 +751,7 @@ impl LayoutSolver {
         let mut child = node.first_child as usize;
         while child != 0 {
             let w = i64::from(self.scratch[child].w);
-            children_w = if is_row {
-                children_w + w
-            } else {
-                children_w.max(w)
-            };
+            children_w = if is_row { children_w + w } else { children_w.max(w) };
             child = self.intrinsic[child].next_sibling as usize;
         }
         if is_row {
@@ -859,16 +789,11 @@ impl LayoutSolver {
                 let axis = [HORIZONTAL, VERTICAL].into_iter().find(|&axis| {
                     let band = self.calculate_scroll_band(at, axis, chrome_scale);
                     let offset = record.offset[axis];
-                    band.intersect(self.get_node_clip(at))
-                        .contains(mouse_x, mouse_y)
-                        && (self.calculate_record_thumb(record, axis, offset, chrome_scale))
-                            .is_some()
+                    band.intersect(self.get_node_clip(at)).contains(mouse_x, mouse_y)
+                        && (self.calculate_record_thumb(record, axis, offset, chrome_scale)).is_some()
                 });
                 if let Some(axis) = axis {
-                    outermost = Some(Scrollbar {
-                        id: record.id,
-                        axis,
-                    });
+                    outermost = Some(Scrollbar { id: record.id, axis });
                 }
             }
             // A top layer that takes the press hides the bars of the page under it, and a tooltip lets the press through
@@ -982,6 +907,5 @@ fn find_list_scroller(elements: &[UiElement], parent_idx: u32) -> u32 {
 // A column and a row with no baseline give an `expand_h` child the height they have left
 #[inline(always)]
 const fn hands_height_left(flags: u32) -> bool {
-    container_mode(flags) == CONTAINER_COL
-        || (container_mode(flags) == CONTAINER_ROW && !is_baseline_row(flags))
+    container_mode(flags) == CONTAINER_COL || (container_mode(flags) == CONTAINER_ROW && !is_baseline_row(flags))
 }

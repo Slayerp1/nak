@@ -16,8 +16,7 @@ use crate::os::startup::StartupTimer;
 use crate::pins::KeyStatus;
 use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
 use crate::renderer::{
-    ImageKey, ImageSource, ImageTable, MAX_KEPT_BYTES, NEW_IMAGES_PER_FRAME, RING_SLOT_BYTES,
-    VulkanBase,
+    ImageKey, ImageSource, ImageTable, MAX_KEPT_BYTES, NEW_IMAGES_PER_FRAME, RING_SLOT_BYTES, VulkanBase,
 };
 use crate::sandbox::test_support::{
     TEST_KEY, counted_loop_image, read_doom_image, set_heap_size, signed_image, test_header,
@@ -27,8 +26,8 @@ use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL};
 use crate::text_edit::TextEdit;
 use crate::view::{FrameTimings, GuestAddress, View};
 use nak_abi::element::{
-    CONTAINER_COL, CONTAINER_ROW, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, PLACEMENT_SHIFT,
-    PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, UiElement,
+    CONTAINER_COL, CONTAINER_ROW, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
+    PLACEMENT_STICKY_Y, UiElement,
 };
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FrameContext, TextSplice};
 use nak_abi::nak_file::{NakHeader, SectionLayout};
@@ -101,10 +100,7 @@ const CANVAS_SCALE_PERMILLE: u16 = 2000;
 const CANVAS_VIEWPORT: [u16; 2] = [3200, 1600];
 const CANVAS_BYTES: usize = 2560 * 128 * 4;
 const CANVAS_ID_NAME: &str = "wave_canvas";
-const PICTURES_EXTENT: vk::Extent2D = vk::Extent2D {
-    width: 64,
-    height: 64,
-};
+const PICTURES_EXTENT: vk::Extent2D = vk::Extent2D { width: 64, height: 64 };
 const ONE_PIXEL_PICTURE: GpuPrimitive = GpuPrimitive {
     pos: [0.0, 0.0],
     size: [1.0, 1.0],
@@ -147,9 +143,7 @@ pub(crate) fn measure_timed_batch(
 
 fn prepare_samples(name: &str) -> Option<usize> {
     if cfg!(debug_assertions) {
-        panic!(
-            "{name} is timing a debug build. Run the measure tests with `cargo test --profile measure`."
-        );
+        panic!("{name} is timing a debug build. Run the measure tests with `cargo test --profile measure`.");
     }
     let samples = read_sample_count();
     (samples > 0).then_some(samples)
@@ -208,12 +202,7 @@ fn render_guest(instance: &mut NakInstance) -> u32 {
 
 // Sends `text` to the text input `id` as the View does, in splices that fit the input region of each frame, the first one
 // replacing the whole buffer, with the render and the Pass 0 of every frame
-fn send_text_in_splices(
-    instance: &mut NakInstance,
-    solver: &mut LayoutSolver,
-    id: u64,
-    text: &str,
-) {
+fn send_text_in_splices(instance: &mut NakInstance, solver: &mut LayoutSolver, id: u64, text: &str) {
     let budget = instance.calculate_input_budget();
     let max_inserted = calculate_max_inserted(budget, 0, ROOT_ROUTE.len());
     let mut input = Vec::new();
@@ -274,14 +263,7 @@ fn capture_dashboard() -> CapturedDashboard {
 
 fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32, pointer: [i32; 2]) {
     let CapturedDashboard { solver, .. } = capture_dashboard();
-    measure_fresh_solve(
-        name,
-        solver,
-        view_w,
-        scroll_share,
-        pointer,
-        MEASURED_DASHBOARD_FRAMES,
-    );
+    measure_fresh_solve(name, solver, view_w, scroll_share, pointer, MEASURED_DASHBOARD_FRAMES);
 }
 
 fn measure_fresh_solve(
@@ -338,12 +320,7 @@ fn measure_fresh_solve(
     });
 }
 
-fn measure_dashboard_solve_again(
-    name: &str,
-    view_widths: [i32; 2],
-    scroll_shares: [i32; 2],
-    pointers: [[i32; 2]; 2],
-) {
+fn measure_dashboard_solve_again(name: &str, view_widths: [i32; 2], scroll_shares: [i32; 2], pointers: [[i32; 2]; 2]) {
     let CapturedDashboard { mut solver, .. } = capture_dashboard();
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let mut fonts = HostFonts::new();
@@ -403,27 +380,18 @@ fn find_open_button_centers() -> [[i32; 2]; 2] {
     );
     [0, 1].map(|card| {
         let open = item_id(OPEN_ID_NAME, card);
-        let index = solver
-            .elements()
-            .iter()
-            .position(|element| element.id == open);
+        let index = solver.elements().iter().position(|element| element.id == open);
         let rect = solver.get_node_rect(index.unwrap());
         [rect.x + rect.w / 2, rect.y + rect.h / 2]
     })
 }
 
 fn calculate_scroll_y(content_h: i32, scroll_share: i32) -> i32 {
-    if scroll_share == 0 {
-        0
-    } else {
-        content_h / scroll_share
-    }
+    if scroll_share == 0 { 0 } else { content_h / scroll_share }
 }
 
 fn open_dashboard_view() -> View {
-    let image = nak_pack::pack(&read_guest_elf("dashboard"), &TEST_KEY)
-        .unwrap()
-        .image;
+    let image = nak_pack::pack(&read_guest_elf("dashboard"), &TEST_KEY).unwrap().image;
     let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
     let mut view = View::new(
         GuestAddress::file(PathBuf::new()),
@@ -601,17 +569,7 @@ fn measure_list_place_and_emit_at_two_scrolls(is_virtual: bool) {
     let mut sent = Vec::new();
     let mut watches = Vec::new();
     let mut solve = |scrolls: &mut ScrollStates| {
-        solver.solve(
-            view_rect,
-            scrolls,
-            -1,
-            -1,
-            0,
-            None,
-            None,
-            &mut fonts,
-            &mut primitives,
-        );
+        solver.solve(view_rect, scrolls, -1, -1, 0, None, None, &mut fonts, &mut primitives);
         let (records, anchors) = (solver.scroll_containers(), solver.scroll_anchors());
         scrolls.keep_solved(
             records,
@@ -642,8 +600,7 @@ fn measure_list_place_and_emit_at_two_scrolls(is_virtual: bool) {
 }
 
 fn measure_list_with_a_new_range_in_every_frame(is_virtual: bool) {
-    let mut frames =
-        VIRTUAL_FIRST_ROWS.map(|first_row| build_virtual_list_frame(first_row, is_virtual));
+    let mut frames = VIRTUAL_FIRST_ROWS.map(|first_row| build_virtual_list_frame(first_row, is_virtual));
     let mut solver = LayoutSolver::new();
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let mut fonts = HostFonts::new();
@@ -654,17 +611,7 @@ fn measure_list_with_a_new_range_in_every_frame(is_virtual: bool) {
     let mut watches = Vec::new();
     let mut solve = |frame: &mut HostFrame, scrolls: &mut ScrollStates| {
         frame.capture(&mut solver).unwrap();
-        solver.solve(
-            view_rect,
-            scrolls,
-            -1,
-            -1,
-            0,
-            None,
-            None,
-            &mut fonts,
-            &mut primitives,
-        );
+        solver.solve(view_rect, scrolls, -1, -1, 0, None, None, &mut fonts, &mut primitives);
         let (records, anchors) = (solver.scroll_containers(), solver.scroll_anchors());
         scrolls.keep_solved(
             records,
@@ -707,19 +654,8 @@ fn measure_scroll_table_place_and_emit(name: &str, elements: &[UiElement]) {
     let scrolls = TABLE_SCROLLS_PX.map(|[scroll_x, scroll_y]| {
         ScrollStates::with_offset(root, VERTICAL, scroll_y).add_offset(table, HORIZONTAL, scroll_x)
     });
-    let mut solve = |scrolls: &ScrollStates| {
-        solver.solve(
-            view_rect,
-            scrolls,
-            -1,
-            -1,
-            0,
-            None,
-            None,
-            &mut fonts,
-            &mut primitives,
-        )
-    };
+    let mut solve =
+        |scrolls: &ScrollStates| solver.solve(view_rect, scrolls, -1, -1, 0, None, None, &mut fonts, &mut primitives);
     let solved = solve(&scrolls[0]);
     println!(
         "{name}: {count} elements, scrolls {TABLE_SCROLLS_PX:?} px, {} primitives emitted, {} dropped",
@@ -738,12 +674,7 @@ struct CapturedDashboard {
     solver: LayoutSolver,
 }
 
-fn measure_place_images(
-    name: &str,
-    view: &mut View,
-    primitives: &mut [GpuPrimitive],
-    least_staged_bytes: usize,
-) {
+fn measure_place_images(name: &str, view: &mut View, primitives: &mut [GpuPrimitive], least_staged_bytes: usize) {
     let mut images = ImageTable::new(MEASURED_IMAGE_SLOTS, MEASURED_IMAGE_SIDE, MAX_KEPT_BYTES);
     let mut staging = vec![0u8; MEASURED_STAGING_BYTES];
     let mut frame = 1;
@@ -754,16 +685,12 @@ fn measure_place_images(
     assert!(staged_bytes >= least_staged_bytes && dropped == 0);
     // Every start_frame takes back the uploads of a frame that reached no finish_frame, so each run of this row stages the
     // pixels again, as the first frame after a render of the guest does
-    measure(
-        &format!("{name}, a frame the guest rendered"),
-        "byte",
-        || {
-            frame += 1;
-            images.start_frame(frame);
-            view.place_images(&mut images, &mut staging, primitives);
-            images.staged_bytes() as u64
-        },
-    );
+    measure(&format!("{name}, a frame the guest rendered"), "byte", || {
+        frame += 1;
+        images.start_frame(frame);
+        view.place_images(&mut images, &mut staging, primitives);
+        images.staged_bytes() as u64
+    });
     images.finish_frame(Instant::now());
     measure(&format!("{name}, an idle frame"), "frame", || {
         frame += 1;
@@ -800,9 +727,7 @@ fn draw_one_pixel_pictures(base: &mut VulkanBase, view_serial: u64, content: u64
 #[test]
 #[ignore]
 fn measure_verify_nak_hello() {
-    let image = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY)
-        .unwrap()
-        .image;
+    let image = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).unwrap().image;
     let name = format!("verify_nak, hello.nak of {} bytes", image.len());
     measure(&name, "verification", || {
         for _ in 0..MEASURED_HELLO_VERIFICATIONS {
@@ -816,10 +741,7 @@ fn measure_verify_nak_hello() {
 #[ignore]
 fn measure_verify_nak_4mb() {
     let payload = vec![0; 4 + (LARGE_RODATA_BYTES + LARGE_DATA_BYTES) as usize];
-    let image = signed_image(
-        test_header(4, LARGE_RODATA_BYTES, LARGE_DATA_BYTES),
-        &payload,
-    );
+    let image = signed_image(test_header(4, LARGE_RODATA_BYTES, LARGE_DATA_BYTES), &payload);
     let name = format!("verify_nak, synthetic image of {} bytes", image.len());
     measure(&name, "verification", || {
         for _ in 0..MEASURED_LARGE_VERIFICATIONS {
@@ -972,10 +894,7 @@ fn measure_paste_into_a_text_area() {
 #[test]
 #[ignore]
 fn measure_dashboard_pass0() {
-    let CapturedDashboard {
-        instance,
-        mut solver,
-    } = capture_dashboard();
+    let CapturedDashboard { instance, mut solver } = capture_dashboard();
     let arena = instance.view();
     let elements = solver.elements().len() as u64;
     measure("dashboard Pass 0", "element", || {
@@ -996,23 +915,13 @@ fn measure_dashboard_pass0_and_conversion_to_1250() {
     let arena = instance.view();
     let mut frame = CapturedFrame::default();
     frame
-        .capture_and_validate_pass0(
-            &arena,
-            VIEWPORT,
-            &mut EncodedImages::default(),
-            &mut SqeList::default(),
-        )
+        .capture_and_validate_pass0(&arena, VIEWPORT, &mut EncodedImages::default(), &mut SqeList::default())
         .unwrap();
     let elements = frame.elements().len() as u64;
     measure("dashboard Pass 0 and conversion to 1250", "element", || {
         for _ in 0..MEASURED_DASHBOARD_FRAMES {
             frame
-                .capture_and_validate_pass0(
-                    &arena,
-                    VIEWPORT,
-                    &mut EncodedImages::default(),
-                    &mut SqeList::default(),
-                )
+                .capture_and_validate_pass0(&arena, VIEWPORT, &mut EncodedImages::default(), &mut SqeList::default())
                 .unwrap();
             frame.convert_to_scale(1250);
         }
@@ -1023,23 +932,13 @@ fn measure_dashboard_pass0_and_conversion_to_1250() {
 #[test]
 #[ignore]
 fn measure_dashboard_solve_at_the_top() {
-    measure_dashboard_solve(
-        "dashboard Passes 1..4, 1280 px, top",
-        VIEW_W,
-        0,
-        POINTER_OUTSIDE,
-    );
+    measure_dashboard_solve("dashboard Passes 1..4, 1280 px, top", VIEW_W, 0, POINTER_OUTSIDE);
 }
 
 #[test]
 #[ignore]
 fn measure_dashboard_solve_narrow_at_the_top() {
-    measure_dashboard_solve(
-        "dashboard Passes 1..4, 900 px, top",
-        NARROW_VIEW_W,
-        0,
-        POINTER_OUTSIDE,
-    );
+    measure_dashboard_solve("dashboard Passes 1..4, 900 px, top", NARROW_VIEW_W, 0, POINTER_OUTSIDE);
 }
 
 #[test]
@@ -1080,9 +979,7 @@ fn measure_dashboard_solve_again_at_another_scroll() {
 fn measure_scroll_lists_place_and_emit_at_another_list_scroll() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
-    arena
-        .capture(&mut solver, &build_scroll_lists(), 0)
-        .unwrap();
+    arena.capture(&mut solver, &build_scroll_lists(), 0).unwrap();
     let elements = solver.elements().len();
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let mut fonts = HostFonts::new();
@@ -1091,23 +988,11 @@ fn measure_scroll_lists_place_and_emit_at_another_list_scroll() {
     let offsets = [0, LIST_SCROLL_PX];
     // @INVARIANT The two states have two `ScrollStates`, so every solve places the page again at the offset of the list
     let scrolls = offsets.map(|offset_y| ScrollStates::with_offset(list, VERTICAL, offset_y));
-    let mut solve = |scrolls: &ScrollStates| {
-        solver.solve(
-            view_rect,
-            scrolls,
-            -1,
-            -1,
-            0,
-            None,
-            None,
-            &mut fonts,
-            &mut primitives,
-        )
-    };
+    let mut solve =
+        |scrolls: &ScrollStates| solver.solve(view_rect, scrolls, -1, -1, 0, None, None, &mut fonts, &mut primitives);
     solve(&scrolls[0]);
-    let name = format!(
-        "{SCROLL_LISTS} lists of {ROWS_PER_LIST} rows place and emit, {VIEW_W} px, a list at two offsets"
-    );
+    let name =
+        format!("{SCROLL_LISTS} lists of {ROWS_PER_LIST} rows place and emit, {VIEW_W} px, a list at two offsets");
     println!("{name}: {elements} elements, list {SCROLLED_LIST_AT} at {offsets:?} px");
     measure(&name, "element", || {
         for frame in 0..MEASURED_DASHBOARD_FRAMES {
@@ -1122,20 +1007,10 @@ fn measure_scroll_lists_place_and_emit_at_another_list_scroll() {
 fn measure_scroll_table_solve() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
-    arena
-        .capture(&mut solver, &build_scroll_table(), 0)
-        .unwrap();
-    let name = format!(
-        "a table of {TABLE_ROWS} rows of {TABLE_COLUMNS} cells under scroll_x, Passes 1..4, {VIEW_W} px, top"
-    );
-    measure_fresh_solve(
-        &name,
-        solver,
-        VIEW_W,
-        0,
-        POINTER_OUTSIDE,
-        MEASURED_DASHBOARD_FRAMES,
-    );
+    arena.capture(&mut solver, &build_scroll_table(), 0).unwrap();
+    let name =
+        format!("a table of {TABLE_ROWS} rows of {TABLE_COLUMNS} cells under scroll_x, Passes 1..4, {VIEW_W} px, top");
+    measure_fresh_solve(&name, solver, VIEW_W, 0, POINTER_OUTSIDE, MEASURED_DASHBOARD_FRAMES);
 }
 
 #[test]
@@ -1166,21 +1041,14 @@ fn measure_long_list_with_rows_prepended_above_its_anchor() {
     let mut fonts = HostFonts::new();
     let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
     let list = item_id(LONG_LIST_ID_NAME, 0);
-    let mut scrolls = ScrollStates::with_offset(frames[0][0].id, VERTICAL, PAGE_SCROLL_TO_LIST_PX)
-        .add_offset(list, VERTICAL, LONG_LIST_SCROLL_PX);
+    let mut scrolls = ScrollStates::with_offset(frames[0][0].id, VERTICAL, PAGE_SCROLL_TO_LIST_PX).add_offset(
+        list,
+        VERTICAL,
+        LONG_LIST_SCROLL_PX,
+    );
     let mut solve = |frame: &[UiElement], scrolls: &mut ScrollStates| {
         arena.capture(&mut solver, frame, 0).unwrap();
-        solver.solve(
-            view_rect,
-            scrolls,
-            -1,
-            -1,
-            0,
-            None,
-            None,
-            &mut fonts,
-            &mut primitives,
-        );
+        solver.solve(view_rect, scrolls, -1, -1, 0, None, None, &mut fonts, &mut primitives);
         let (records, anchors) = (solver.scroll_containers(), solver.scroll_anchors());
         scrolls.keep_solved(
             records,
@@ -1219,24 +1087,13 @@ fn measure_long_list_cut_by_the_window_place_and_emit_at_two_page_scrolls() {
         axis: VERTICAL,
     };
     let list = item_id(LONG_LIST_ID_NAME, 0);
-    let mut scrolls = ScrollStates::with_offset(
-        page.id,
+    let mut scrolls = ScrollStates::with_offset(page.id, VERTICAL, PAGE_SCROLLS_PAST_LIST_TOP_PX[0]).add_offset(
+        list,
         VERTICAL,
-        PAGE_SCROLLS_PAST_LIST_TOP_PX[0],
-    )
-    .add_offset(list, VERTICAL, LONG_LIST_SCROLL_PX);
+        LONG_LIST_SCROLL_PX,
+    );
     let mut solve = |scrolls: &mut ScrollStates| {
-        solver.solve(
-            view_rect,
-            scrolls,
-            -1,
-            -1,
-            0,
-            None,
-            None,
-            &mut fonts,
-            &mut primitives,
-        );
+        solver.solve(view_rect, scrolls, -1, -1, 0, None, None, &mut fonts, &mut primitives);
         let (records, anchors) = (solver.scroll_containers(), solver.scroll_anchors());
         scrolls.keep_solved(
             records,
@@ -1255,10 +1112,7 @@ fn measure_long_list_cut_by_the_window_place_and_emit_at_two_page_scrolls() {
     );
     measure(&name, "element", || {
         for frame in 0..MEASURED_DASHBOARD_FRAMES {
-            scrolls.scroll_to(
-                page,
-                PAGE_SCROLLS_PAST_LIST_TOP_PX[((frame + 1) % 2) as usize],
-            );
+            scrolls.scroll_to(page, PAGE_SCROLLS_PAST_LIST_TOP_PX[((frame + 1) % 2) as usize]);
             solve(&mut scrolls);
         }
         MEASURED_DASHBOARD_FRAMES * count as u64
@@ -1294,9 +1148,7 @@ fn measure_spaced_list_with_a_new_range_in_every_frame() {
 fn measure_scroll_lists_pass0() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
-    arena
-        .capture(&mut solver, &build_scroll_lists(), 0)
-        .unwrap();
+    arena.capture(&mut solver, &build_scroll_lists(), 0).unwrap();
     let view = arena.view();
     let elements = solver.elements().len() as u64;
     let name = format!("{SCROLL_LISTS} lists of {ROWS_PER_LIST} rows Pass 0");
@@ -1348,11 +1200,10 @@ fn measure_dashboard_solve_again_between_two_open_buttons() {
 #[ignore]
 fn measure_dashboard_draw_on_the_gpu() {
     let name_of_gpu = env::var(GPU_VARIABLE).ok();
-    let mut base = VulkanBase::create(false, name_of_gpu.as_deref(), &mut StartupTimer::start())
-        .expect("a GPU renders offscreen");
+    let mut base =
+        VulkanBase::create(false, name_of_gpu.as_deref(), &mut StartupTimer::start()).expect("a GPU renders offscreen");
     let CapturedDashboard { mut solver, .. } = capture_dashboard();
-    let view_rect =
-        ClipRect::from_viewport(0, 0, DRAW_EXTENT.width as i32, DRAW_EXTENT.height as i32);
+    let view_rect = ClipRect::from_viewport(0, 0, DRAW_EXTENT.width as i32, DRAW_EXTENT.height as i32);
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let mut fonts = HostFonts::new();
     let solved = solver.solve(
@@ -1394,11 +1245,10 @@ fn measure_dashboard_draw_on_the_gpu() {
 #[ignore]
 fn measure_dashboard_frame_from_the_bar_and_from_system_memory() {
     let name_of_gpu = env::var(GPU_VARIABLE).ok();
-    let mut base = VulkanBase::create(false, name_of_gpu.as_deref(), &mut StartupTimer::start())
-        .expect("a GPU renders offscreen");
+    let mut base =
+        VulkanBase::create(false, name_of_gpu.as_deref(), &mut StartupTimer::start()).expect("a GPU renders offscreen");
     let CapturedDashboard { mut solver, .. } = capture_dashboard();
-    let view_rect =
-        ClipRect::from_viewport(0, 0, DRAW_EXTENT.width as i32, DRAW_EXTENT.height as i32);
+    let view_rect = ClipRect::from_viewport(0, 0, DRAW_EXTENT.width as i32, DRAW_EXTENT.height as i32);
     println!(
         "dashboard frame: {}, {}",
         base.get_name_of_gpu(),
@@ -1463,9 +1313,8 @@ fn measure_dashboard_solve_cache() {
     let narrower_rect = ClipRect::from_viewport(0, 0, VIEW_W - 1, VIEW_H);
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let mut fonts = HostFonts::new();
-    let mut solve = |view: &mut View, view_rect, mouse_x| {
-        view.solve(view_rect, mouse_x, -1, &mut fonts, &mut primitives)
-    };
+    let mut solve =
+        |view: &mut View, view_rect, mouse_x| view.solve(view_rect, mouse_x, -1, &mut fonts, &mut primitives);
     let solved = solve(&mut view, view_rect, -1);
     println!(
         "dashboard solve cache: {elements} elements, {} primitives kept, {} bytes",
@@ -1474,28 +1323,20 @@ fn measure_dashboard_solve_cache() {
     );
     measure("dashboard View::solve, key changes", "element", || {
         for frame in 0..MEASURED_DASHBOARD_FRAMES {
-            let rect = if frame % 2 == 0 {
-                narrower_rect
-            } else {
-                view_rect
-            };
+            let rect = if frame % 2 == 0 { narrower_rect } else { view_rect };
             black_box(solve(&mut view, rect, -1));
         }
         MEASURED_DASHBOARD_FRAMES * elements
     });
     solve(&mut view, view_rect, -1);
     solve(&mut view, view_rect, -1);
-    measure(
-        "dashboard View::solve, second idle frame",
-        "element",
-        || {
-            for _ in 0..MEASURED_DASHBOARD_FRAMES {
-                view.rewind_solve_cache_to_first_idle_frame();
-                black_box(solve(&mut view, view_rect, -1));
-            }
-            MEASURED_DASHBOARD_FRAMES * elements
-        },
-    );
+    measure("dashboard View::solve, second idle frame", "element", || {
+        for _ in 0..MEASURED_DASHBOARD_FRAMES {
+            view.rewind_solve_cache_to_first_idle_frame();
+            black_box(solve(&mut view, view_rect, -1));
+        }
+        MEASURED_DASHBOARD_FRAMES * elements
+    });
     solve(&mut view, view_rect, -1);
     measure("dashboard View::solve, copy", "element", || {
         for _ in 0..MEASURED_DASHBOARD_FRAMES {
@@ -1528,11 +1369,7 @@ fn measure_doom_timedemo() {
         let mut demo = Duration::ZERO;
         let mut instructions = 0u64;
         for call in 0..=click + 5_000 {
-            let hover_id = if call == 300 || call == click {
-                timedemo
-            } else {
-                0
-            };
+            let hover_id = if call == 300 || call == click { timedemo } else { 0 };
             let context = FrameContext {
                 viewport_w: 1030,
                 viewport_h: 700,
@@ -1580,20 +1417,13 @@ fn measure_doom_place_images() {
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
     view.solve(view_rect, -1, -1, &mut HostFonts::new(), &mut primitives);
-    measure_place_images(
-        "doom View::place_images",
-        &mut view,
-        &mut primitives,
-        DOOM_FRAME_BYTES,
-    );
+    measure_place_images("doom View::place_images", &mut view, &mut primitives, DOOM_FRAME_BYTES);
 }
 
 #[test]
 #[ignore]
 fn measure_showcase_canvas_place_images() {
-    let image = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY)
-        .unwrap()
-        .image;
+    let image = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap().image;
     let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
     let mut view = View::new(
         GuestAddress::file(PathBuf::new()),
@@ -1611,8 +1441,7 @@ fn measure_showcase_canvas_place_images() {
         scale_permille: CANVAS_SCALE_PERMILLE,
         ..FrameContext::default()
     };
-    let view_rect =
-        ClipRect::from_viewport(0, 0, CANVAS_VIEWPORT[0].into(), CANVAS_VIEWPORT[1].into());
+    let view_rect = ClipRect::from_viewport(0, 0, CANVAS_VIEWPORT[0].into(), CANVAS_VIEWPORT[1].into());
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let mut fonts = HostFonts::new();
     // The guest paints the canvas at the size its watch read in the solve before, so the second render paints 2560x128
@@ -1634,13 +1463,9 @@ fn measure_showcase_canvas_place_images() {
 #[ignore]
 fn measure_offscreen_frame_that_creates_its_images() {
     let name_of_gpu = env::var(GPU_VARIABLE).ok();
-    let mut base = VulkanBase::create(false, name_of_gpu.as_deref(), &mut StartupTimer::start())
-        .expect("a GPU renders offscreen");
-    println!(
-        "pictures frame: {}, {}",
-        base.get_name_of_gpu(),
-        base.get_driver_info()
-    );
+    let mut base =
+        VulkanBase::create(false, name_of_gpu.as_deref(), &mut StartupTimer::start()).expect("a GPU renders offscreen");
+    println!("pictures frame: {}, {}", base.get_name_of_gpu(), base.get_driver_info());
     let pictures = u64::from(NEW_IMAGES_PER_FRAME);
     let mut view_serial = 0;
     let new_name = format!("offscreen frame with {pictures} new 1x1 pictures");
@@ -1668,13 +1493,7 @@ fn measure_store_heap_bytes_into_fresh_pages() {
     let header: NakHeader = bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()]);
     let heap_offset = SectionLayout::from_header(&header).unwrap().heap_offset;
     let verified = verify_nak(&image).unwrap();
-    for size in [
-        64 * KIB,
-        256 * KIB,
-        KIB * KIB,
-        4 * KIB * KIB,
-        16 * KIB * KIB,
-    ] {
+    for size in [64 * KIB, 256 * KIB, KIB * KIB, 4 * KIB * KIB, 16 * KIB * KIB] {
         let bytes = vec![0x5A; size as usize];
         let name = format!("store_heap_bytes of {} KiB into fresh pages", size / KIB);
         measure_timed_batch(&name, "byte", u64::from(size), |runs| {
@@ -1682,9 +1501,7 @@ fn measure_store_heap_bytes_into_fresh_pages() {
                 .map(|_| {
                     let mut instance = NakInstance::new(&verified).unwrap();
                     let started = Instant::now();
-                    instance
-                        .store_heap_bytes(heap_offset, black_box(&bytes))
-                        .unwrap();
+                    instance.store_heap_bytes(heap_offset, black_box(&bytes)).unwrap();
                     started.elapsed()
                 })
                 .collect()

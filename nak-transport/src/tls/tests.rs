@@ -8,8 +8,7 @@ use nak_abi::rotation::MAX_KEY_ROTATIONS;
 
 use super::*;
 use crate::test_support::{
-    NOT_AFTER, NOW, SERVER_KEY, TICKET_CAPACITY, TestClock, build_leaf, build_rotated_key,
-    build_rotated_leaf,
+    NOT_AFTER, NOW, SERVER_KEY, TICKET_CAPACITY, TestClock, build_leaf, build_rotated_key, build_rotated_leaf,
 };
 
 #[test]
@@ -30,11 +29,7 @@ fn a_server_serves_a_leaf_with_a_key_chain_that_proves_the_genesis_key_and_not_t
         let server = build_server_tls_config(leaf, &SERVER_KEY, clock.clone()).unwrap();
         let rows = [
             ("a client without a link key", None, None),
-            (
-                "a link with the genesis key",
-                Some(key.identity.genesis),
-                None,
-            ),
+            ("a link with the genesis key", Some(key.identity.genesis), None),
             (
                 "a link with the signing key",
                 Some(key.identity.active),
@@ -79,20 +74,10 @@ fn a_repeat_tcp_connection_does_not_resume_and_a_tcp_server_does_not_issue_a_tic
     ];
     for (name, is_quic_client, is_quic_server, expected_tickets, second_handshake) in rows {
         let clock: Arc<dyn Clock> = TestClock::new(NOW);
-        let store = is_quic_server.then(|| {
-            Arc::new(ServerSessionStore::new(
-                NOT_AFTER,
-                TICKET_CAPACITY,
-                clock.clone(),
-            ))
-        });
+        let store =
+            is_quic_server.then(|| Arc::new(ServerSessionStore::new(NOT_AFTER, TICKET_CAPACITY, clock.clone())));
         let server = match &store {
-            Some(store) => build_server_quic_tls_config(
-                build_leaf(),
-                &SERVER_KEY,
-                store.clone(),
-                clock.clone(),
-            ),
+            Some(store) => build_server_quic_tls_config(build_leaf(), &SERVER_KEY, store.clone(), clock.clone()),
             None => build_server_tls_config(build_leaf(), &SERVER_KEY, clock.clone()),
         }
         .unwrap();
@@ -106,11 +91,7 @@ fn a_repeat_tcp_connection_does_not_resume_and_a_tcp_server_does_not_issue_a_tic
         if let (Some(store), Some(tickets)) = (&store, expected_tickets) {
             assert_eq!(count_tickets(store), tickets, "{name}");
         }
-        assert_eq!(
-            run_handshake(&client, &server),
-            Some(second_handshake),
-            "{name}"
-        );
+        assert_eq!(run_handshake(&client, &server), Some(second_handshake), "{name}");
     }
 }
 
@@ -128,8 +109,7 @@ fn a_ticket_resumes_once_within_the_delegation_and_the_store_stays_bounded() {
     assert!(!store.put(vec![3; 32], vec![0xCC]));
 
     let far = TestClock::new(NOW);
-    let store =
-        ServerSessionStore::new(NOW + 10 * MAX_TICKET_TTL_SECS, TICKET_CAPACITY, far.clone());
+    let store = ServerSessionStore::new(NOW + 10 * MAX_TICKET_TTL_SECS, TICKET_CAPACITY, far.clone());
     assert!(store.put(vec![4; 32], vec![0xDD]));
     far.set(Some(NOW + MAX_TICKET_TTL_SECS));
     assert_eq!(store.take(&[4; 32]), None);
@@ -176,29 +156,20 @@ fn a_store_refuses_and_drops_its_tickets_while_the_clock_reads_before_1970() {
     assert_eq!(store.take(&[1; 32]), None);
 }
 
-fn run_handshake(
-    client_config: &Arc<ClientConfig>,
-    server_config: &Arc<ServerConfig>,
-) -> Option<HandshakeKind> {
+fn run_handshake(client_config: &Arc<ClientConfig>, server_config: &Arc<ServerConfig>) -> Option<HandshakeKind> {
     let (client, server) = start_connections(client_config, server_config);
     let (mut client, mut server) = (Connection::from(client), Connection::from(server));
-    while move_bytes(&mut client, &mut server).unwrap()
-        + move_bytes(&mut server, &mut client).unwrap()
-        > 0
-    {}
+    while move_bytes(&mut client, &mut server).unwrap() + move_bytes(&mut server, &mut client).unwrap() > 0 {}
     assert!(!client.is_handshaking() && !server.is_handshaking());
     client.handshake_kind()
 }
 
-fn find_handshake_error(
-    client_config: &Arc<ClientConfig>,
-    server_config: &Arc<ServerConfig>,
-) -> Option<Error> {
+fn find_handshake_error(client_config: &Arc<ClientConfig>, server_config: &Arc<ServerConfig>) -> Option<Error> {
     let (client, server) = start_connections(client_config, server_config);
     let (mut client, mut server) = (Connection::from(client), Connection::from(server));
     loop {
-        let moved = move_bytes(&mut client, &mut server)
-            .and_then(|sent| Ok(sent + move_bytes(&mut server, &mut client)?));
+        let moved =
+            move_bytes(&mut client, &mut server).and_then(|sent| Ok(sent + move_bytes(&mut server, &mut client)?));
         match moved {
             Ok(0) => {
                 assert!(!client.is_handshaking() && !server.is_handshaking());

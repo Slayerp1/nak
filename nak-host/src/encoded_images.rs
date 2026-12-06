@@ -266,8 +266,7 @@ impl EncodedImages {
     /// The bytes and the header of the picture of `id`. The bytes of `.rodata` are copied from `arena` again, and the copy
     /// of other bytes is shared.
     pub(crate) fn find_source(&self, arena: &GuestArena, id: EncodedId) -> Option<EncodedSource> {
-        let image =
-            (self.entries.get(&id.entry)).filter(|image| image.generation == id.generation)?;
+        let image = (self.entries.get(&id.entry)).filter(|image| image.generation == id.generation)?;
         let header = image.header?;
         let bytes = if image.is_rodata {
             let [offset, len] = id.entry;
@@ -282,8 +281,7 @@ impl EncodedImages {
 
     /// Makes the picture of `id` broken after its pixels failed to decode, so every later Pass 0 gives it the size 0 by 0.
     pub(crate) fn break_entry(&mut self, id: EncodedId, broken: &BrokenImage) {
-        let image =
-            (self.entries.get_mut(&id.entry)).filter(|image| image.generation == id.generation);
+        let image = (self.entries.get_mut(&id.entry)).filter(|image| image.generation == id.generation);
         if let Some(image) = image
             && image.header.take().is_some()
         {
@@ -327,12 +325,7 @@ impl EncodedImages {
 
     // A small `.rodata` picture seen for the first time decodes here while the pixels of the job stay under their budget,
     // so an icon draws in the frame that brings it
-    fn decode_inline(
-        &mut self,
-        bytes: &[u8],
-        header: ImageHeader,
-        entry: [u32; 2],
-    ) -> Option<ImageHeader> {
+    fn decode_inline(&mut self, bytes: &[u8], header: ImageHeader, entry: [u32; 2]) -> Option<ImageHeader> {
         let pixels = header.count_pixels();
         let is_small = entry[1] <= INLINE_MAX_ENCODED_BYTES
             && header.format != ImageFormat::MultiScanJpeg
@@ -345,10 +338,7 @@ impl EncodedImages {
         match decode_levels(bytes, header, 0) {
             Ok(levels) => {
                 self.inline_levels.push(DecodedEntry {
-                    id: EncodedId {
-                        entry,
-                        generation: 0,
-                    },
+                    id: EncodedId { entry, generation: 0 },
                     levels,
                 });
                 Some(header)
@@ -395,9 +385,7 @@ impl EncodedImages {
     fn drop_expired(&mut self) {
         let now_us = self.frame_us;
         let expired: Vec<[u32; 2]> = (self.entries.iter())
-            .filter(|(_, image)| {
-                (image.clock_us).is_some_and(|clock_us| clock_us + IMAGE_CLOCK_US <= now_us)
-            })
+            .filter(|(_, image)| (image.clock_us).is_some_and(|clock_us| clock_us + IMAGE_CLOCK_US <= now_us))
             .map(|(&key, _)| key)
             .collect();
         for key in expired {
@@ -590,16 +578,10 @@ fn guard_decoder_code<T>(run: impl FnOnce() -> Result<T, BrokenImage>) -> Result
 /// `MAX_DECODED_BYTES` before any pixel is decoded.
 pub(crate) fn parse_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
     #[cfg(feature = "panic-probe")]
-    assert!(
-        bytes != PANIC_PROBE_OUTSIDE,
-        "the panic probe outside decoder code"
-    );
+    assert!(bytes != PANIC_PROBE_OUTSIDE, "the panic probe outside decoder code");
     guard_decoder_code(|| {
         #[cfg(feature = "panic-probe")]
-        assert!(
-            bytes != PANIC_PROBE_INSIDE,
-            "the panic probe inside decoder code"
-        );
+        assert!(bytes != PANIC_PROBE_INSIDE, "the panic probe inside decoder code");
         if bytes.starts_with(PNG_SIGNATURE) {
             parse_png_header(bytes)
         } else if bytes.starts_with(JPEG_SIGNATURE) {
@@ -630,11 +612,7 @@ pub(crate) fn read_prefix_size(bytes: &[u8]) -> PrefixSize {
 
 /// Decodes the file in `bytes`, whose header `parse_header` gave, into its levels from `level` down, turned by its
 /// orientation and premultiplied when it has alpha. Every buffer of the levels comes from `try_reserve_exact`.
-pub(crate) fn decode_levels(
-    bytes: &[u8],
-    header: ImageHeader,
-    level: u8,
-) -> Result<DecodedLevels, BrokenImage> {
+pub(crate) fn decode_levels(bytes: &[u8], header: ImageHeader, level: u8) -> Result<DecodedLevels, BrokenImage> {
     guard_decoder_code(|| {
         let size = header.oriented_size();
         let levels = count_levels(size);
@@ -761,8 +739,7 @@ impl JpegMarkers {
             return 0;
         }
         let mcu_w = width.next_multiple_of(JPEG_MAX_MCU_SIDE);
-        let mcu_h = (height.next_multiple_of(JPEG_MAX_MCU_SIDE))
-            .max(height.next_multiple_of(JPEG_FACTOR_3_MCU_SIDE));
+        let mcu_h = (height.next_multiple_of(JPEG_MAX_MCU_SIDE)).max(height.next_multiple_of(JPEG_FACTOR_3_MCU_SIDE));
         2 * u64::from(self.frame_components) * u64::from(mcu_w) * u64::from(mcu_h)
     }
 }
@@ -789,10 +766,7 @@ impl JpegMetadata {
     // Sorts the segment as `parse_app1` and `parse_app2` of the crate do
     fn count(&mut self, marker: u8, payload: &[u8]) -> Result<(), String> {
         match marker {
-            JPEG_APP2
-                if payload.len() > ICC_HEAD.len() + ICC_CHUNK_FIELDS_BYTES
-                    && payload.starts_with(ICC_HEAD) =>
-            {
+            JPEG_APP2 if payload.len() > ICC_HEAD.len() + ICC_CHUNK_FIELDS_BYTES && payload.starts_with(ICC_HEAD) => {
                 self.icc_chunks += 1;
                 self.icc_bytes += payload.len() - ICC_HEAD.len() - ICC_CHUNK_FIELDS_BYTES;
             }
@@ -807,8 +781,7 @@ impl JpegMetadata {
                     && payload.starts_with(XMP_EXTENSION_HEAD) =>
             {
                 self.xmp_segments += 1;
-                self.xmp_bytes +=
-                    payload.len() - XMP_EXTENSION_HEAD.len() - XMP_EXTENSION_FIELDS_BYTES;
+                self.xmp_bytes += payload.len() - XMP_EXTENSION_HEAD.len() - XMP_EXTENSION_FIELDS_BYTES;
             }
             _ => return Ok(()),
         }
@@ -820,11 +793,7 @@ impl JpegMetadata {
                 MAX_JPEG_EXTENDED_XMP_SEGMENTS,
                 "Extended XMP segments",
             ),
-            (
-                self.xmp_bytes,
-                MAX_JPEG_EXTENDED_XMP_BYTES,
-                "B of Extended XMP",
-            ),
+            (self.xmp_bytes, MAX_JPEG_EXTENDED_XMP_BYTES, "B of Extended XMP"),
             (self.gain_maps, MAX_JPEG_GAIN_MAPS, "gain map records"),
         ];
         match caps.into_iter().find(|&(count, cap, _)| count > cap) {
@@ -910,11 +879,7 @@ fn parse_webp_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
     let decoder_bytes = if decoder.is_animated() {
         8 * pixels
     } else if decoder.is_lossy() {
-        if has_alpha {
-            13 * pixels / 2
-        } else {
-            3 * pixels / 2
-        }
+        if has_alpha { 13 * pixels / 2 } else { 3 * pixels / 2 }
     } else if has_alpha {
         0
     } else {
@@ -970,18 +935,14 @@ fn walk_png_chunks(bytes: &[u8]) -> Result<PngChunks, BrokenImage> {
                 let has_crc = has_png_crc(bytes, at, len);
                 if has_crc == Some(false) {
                     let kind = String::from_utf8_lossy(&kind);
-                    return Err(BrokenImage::BadHeader(format!(
-                        "invalid CRC in {kind} chunk"
-                    )));
+                    return Err(BrokenImage::BadHeader(format!("invalid CRC in {kind} chunk")));
                 }
-                let is_first_ihdr =
-                    at == PNG_SIGNATURE.len() && &kind == b"IHDR" && len == PNG_IHDR_LEN;
+                let is_first_ihdr = at == PNG_SIGNATURE.len() && &kind == b"IHDR" && len == PNG_IHDR_LEN;
                 let data = at + CHUNK_HEADER_BYTES;
                 if let (true, Some(true), Some(&[w0, w1, w2, w3, h0, h1, h2, h3])) =
                     (is_first_ihdr, has_crc, bytes.get(data..data + 8))
                 {
-                    found.ihdr_size =
-                        Some([[w0, w1, w2, w3], [h0, h1, h2, h3]].map(u32::from_be_bytes));
+                    found.ihdr_size = Some([[w0, w1, w2, w3], [h0, h1, h2, h3]].map(u32::from_be_bytes));
                 }
             }
             b"eXIf" => {
@@ -1059,8 +1020,7 @@ fn walk_jpeg_markers(bytes: &[u8]) -> Result<JpegMarkers, BrokenImage> {
         // A marker starts at most the bytes left under the cap past `at`, so the gap stops at its second byte there
         let rest = bytes.get(at..).unwrap_or_default();
         let gap = &rest[..rest.len().min(MAX_JPEG_STRAY_BYTES - stray_bytes + 2)];
-        let found =
-            (gap.windows(2)).position(|pair| pair[0] == 0xFF && pair[1] != 0xFF && pair[1] != 0);
+        let found = (gap.windows(2)).position(|pair| pair[0] == 0xFF && pair[1] != 0xFF && pair[1] != 0);
         let Some(fill) = found else {
             if gap.len() < rest.len() {
                 return Err(BrokenImage::BadHeader(format!(
@@ -1087,9 +1047,8 @@ fn walk_jpeg_markers(bytes: &[u8]) -> Result<JpegMarkers, BrokenImage> {
                 return Ok(markers);
             };
             markers.scan_start = Some(code + 1 + len);
-            markers.is_multi_scan = frame_marker == 0
-                || matches!(frame_marker, 0xC2 | 0xCA)
-                || scan_components < markers.frame_components;
+            markers.is_multi_scan =
+                frame_marker == 0 || matches!(frame_marker, 0xC2 | 0xCA) || scan_components < markers.frame_components;
             return Ok(markers);
         }
         segments += 1;
@@ -1127,8 +1086,7 @@ fn walk_jpeg_markers(bytes: &[u8]) -> Result<JpegMarkers, BrokenImage> {
                 frame_marker = marker;
                 markers.frame_components = payload.get(5).copied().unwrap_or_default();
                 if let Some(&[h0, h1, w0, w1]) = payload.get(1..5) {
-                    markers.frame_size =
-                        [[w0, w1], [h0, h1]].map(|side| u16::from_be_bytes(side).into());
+                    markers.frame_size = [[w0, w1], [h0, h1]].map(|side| u16::from_be_bytes(side).into());
                 }
             }
             _ => {}
@@ -1181,9 +1139,7 @@ fn walk_webp_chunks(bytes: &[u8]) -> Result<(), BrokenImage> {
         return Ok(());
     };
     let riff_len = u32::from_le_bytes([r0, r1, r2, r3]) as usize;
-    let end = vp8x
-        .end
-        .saturating_add(riff_len.saturating_sub(RIFF_HEADER_BYTES));
+    let end = vp8x.end.saturating_add(riff_len.saturating_sub(RIFF_HEADER_BYTES));
     let mut others = 1;
     let mut frames = 0;
     let mut at = vp8x.end;
@@ -1193,9 +1149,7 @@ fn walk_webp_chunks(bytes: &[u8]) -> Result<(), BrokenImage> {
         let frame = if &chunk.kind == b"ANMF" {
             frames += 1;
             if frames > MAX_WEBP_FRAMES {
-                return Err(BrokenImage::BadHeader(format!(
-                    "more than {MAX_WEBP_FRAMES} frames"
-                )));
+                return Err(BrokenImage::BadHeader(format!("more than {MAX_WEBP_FRAMES} frames")));
             }
             read_anmf_frame_size(bytes, at)
         } else {
@@ -1229,19 +1183,14 @@ fn read_riff_chunk(bytes: &[u8], at: usize) -> Option<RiffChunk<'_>> {
     Some(RiffChunk {
         kind: [k0, k1, k2, k3],
         payload: &rest[..len.min(rest.len())],
-        end: (at + CHUNK_HEADER_BYTES)
-            .saturating_add(len)
-            .saturating_add(len & 1),
+        end: (at + CHUNK_HEADER_BYTES).saturating_add(len).saturating_add(len & 1),
     })
 }
 
 // `read_frame` of image-webp 0.2.4 reads the sub-chunks of a frame from the file past the header of its `ANMF`, each
 // cut by its own length, decodes the first one, and after an `ALPH` the next one as VP8 whatever its name
 fn read_anmf_frame_size(bytes: &[u8], anmf: usize) -> Option<[u32; 2]> {
-    let first = read_riff_chunk(
-        bytes,
-        anmf.checked_add(CHUNK_HEADER_BYTES + ANMF_HEADER_BYTES)?,
-    )?;
+    let first = read_riff_chunk(bytes, anmf.checked_add(CHUNK_HEADER_BYTES + ANMF_HEADER_BYTES)?)?;
     if &first.kind != b"ALPH" {
         return read_frame_size(first.kind, first.payload);
     }
@@ -1261,10 +1210,7 @@ fn read_vp8x_canvas(payload: &[u8]) -> Option<[u32; 2]> {
     let &[w0, w1, w2, h0, h1, h2] = payload.get(4..10)? else {
         return None;
     };
-    Some(
-        [[w0, w1, w2], [h0, h1, h2]]
-            .map(|[low, mid, high]| u32::from_le_bytes([low, mid, high, 0]) + 1),
-    )
+    Some([[w0, w1, w2], [h0, h1, h2]].map(|[low, mid, high]| u32::from_le_bytes([low, mid, high, 0]) + 1))
 }
 
 // png 0.18.1 fails a file whose first chunk is not an `IHDR` of 13 B
@@ -1273,9 +1219,7 @@ fn read_png_prefix_size(bytes: &[u8]) -> PrefixSize {
         return PrefixSize::MoreBytes;
     };
     if &first.kind != b"IHDR" || first.len != PNG_IHDR_LEN {
-        return PrefixSize::Refused(BrokenImage::BadHeader(
-            "first chunk is not a 13 B IHDR".to_owned(),
-        ));
+        return PrefixSize::Refused(BrokenImage::BadHeader("first chunk is not a 13 B IHDR".to_owned()));
     }
     let chunks = match walk_png_chunks(bytes) {
         Ok(chunks) => chunks,
@@ -1317,9 +1261,7 @@ fn read_webp_prefix_size(bytes: &[u8]) -> PrefixSize {
         b"VP8X" => read_vp8x_canvas(chunk.payload),
         // image-webp 0.2.4 reads the sides of a simple VP8L as `(1 + field) & 0x3FFF`, so a field of 0x3FFF gives a side
         // of 0, which its header refuses
-        b"VP8L" => {
-            read_vp8l_size(chunk.payload).map(|sides| sides.map(|side| side & WEBP_SIDE_BITS))
-        }
+        b"VP8L" => read_vp8l_size(chunk.payload).map(|sides| sides.map(|side| side & WEBP_SIDE_BITS)),
         _ => read_frame_size(chunk.kind, chunk.payload),
     });
     match size {
@@ -1343,8 +1285,7 @@ fn check_prefix_size(size: [u32; 2], orientation: u16, decoder_bytes: u64) -> Pr
 }
 
 fn read_orientation(bytes: &[u8], exif: Option<Range<usize>>) -> u16 {
-    exif.and_then(|exif| bytes.get(exif))
-        .map_or(1, read_exif_orientation)
+    exif.and_then(|exif| bytes.get(exif)).map_or(1, read_exif_orientation)
 }
 
 fn is_webp(bytes: &[u8]) -> bool {
@@ -1367,9 +1308,8 @@ fn read_vp8_size(payload: &[u8]) -> Option<[u32; 2]> {
     let &[_, _, _, s0, s1, s2, w0, w1, h0, h1] = payload.get(..10)? else {
         return None;
     };
-    ([s0, s1, s2] == VP8_START_CODE).then(|| {
-        [[w0, w1], [h0, h1]].map(|side| u32::from(u16::from_le_bytes(side)) & WEBP_SIDE_BITS)
-    })
+    ([s0, s1, s2] == VP8_START_CODE)
+        .then(|| [[w0, w1], [h0, h1]].map(|side| u32::from(u16::from_le_bytes(side)) & WEBP_SIDE_BITS))
 }
 
 fn read_vp8l_size(payload: &[u8]) -> Option<[u32; 2]> {
@@ -1377,12 +1317,7 @@ fn read_vp8l_size(payload: &[u8]) -> Option<[u32; 2]> {
         return None;
     };
     let bits = u32::from_le_bytes([b0, b1, b2, b3]);
-    (signature == VP8L_SIGNATURE).then(|| {
-        [
-            (bits & WEBP_SIDE_BITS) + 1,
-            ((bits >> 14) & WEBP_SIDE_BITS) + 1,
-        ]
-    })
+    (signature == VP8L_SIGNATURE).then(|| [(bits & WEBP_SIDE_BITS) + 1, ((bits >> 14) & WEBP_SIDE_BITS) + 1])
 }
 
 fn build_jpeg_options() -> DecoderOptions {
@@ -1498,14 +1433,8 @@ fn calculate_png_raw_bytes(info: &png::Info) -> u64 {
     }
     (ADAM7_PASSES.iter())
         .map(|pass| {
-            let width = info
-                .width
-                .saturating_sub(pass.x_offset)
-                .div_ceil(pass.x_step);
-            let lines = info
-                .height
-                .saturating_sub(pass.y_offset)
-                .div_ceil(pass.y_step);
+            let width = info.width.saturating_sub(pass.x_offset).div_ceil(pass.x_step);
+            let lines = info.height.saturating_sub(pass.y_offset).div_ceil(pass.y_step);
             count_rows(width, lines)
         })
         .sum()
@@ -1518,9 +1447,7 @@ fn decode_jpeg(bytes: &[u8], pixels: &mut [u8]) -> Result<(), BrokenImage> {
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), build_jpeg_options());
     decoder.decode_headers().map_err(to_bad_body)?;
     if decoder.output_buffer_size() != Some(pixels.len()) {
-        return Err(BrokenImage::BadBody(
-            "its frame differs from its header".to_owned(),
-        ));
+        return Err(BrokenImage::BadBody("its frame differs from its header".to_owned()));
     }
     decoder.decode_into(pixels).map_err(to_bad_body)
 }
@@ -1544,11 +1471,7 @@ fn check_jpeg_tables(bytes: &[u8], markers: &JpegMarkers) -> Result<(), BrokenIm
         let Some(body) = bytes.get(len_at + 2..end) else {
             continue;
         };
-        tables += count_tables(
-            body,
-            MAX_JPEG_FILE_HUFFMAN_TABLES - tables,
-            read_huffman_table_len,
-        );
+        tables += count_tables(body, MAX_JPEG_FILE_HUFFMAN_TABLES - tables, read_huffman_table_len);
         if tables > MAX_JPEG_FILE_HUFFMAN_TABLES {
             return Err(BrokenImage::BadBody(format!(
                 "more than {MAX_JPEG_FILE_HUFFMAN_TABLES} Huffman tables"
@@ -1575,9 +1498,7 @@ fn check_jpeg_metadata(bytes: &[u8], markers: &JpegMarkers) -> Result<(), Broken
             let Some(payload) = bytes.get(len_at + 2..end) else {
                 continue;
             };
-            metadata
-                .count(marker, payload)
-                .map_err(BrokenImage::BadBody)?;
+            metadata.count(marker, payload).map_err(BrokenImage::BadBody)?;
         }
     }
     Ok(())
@@ -1588,13 +1509,9 @@ fn decode_webp(bytes: &[u8], pixels: &mut [u8]) -> Result<(), BrokenImage> {
     let channels = if decoder.has_alpha() { 4 } else { 3 };
     let len = pixels.len() / RGBA_BYTES * channels;
     if decoder.output_buffer_size() != Some(len) {
-        return Err(BrokenImage::BadBody(
-            "its frame differs from its header".to_owned(),
-        ));
+        return Err(BrokenImage::BadBody("its frame differs from its header".to_owned()));
     }
-    decoder
-        .read_image(&mut pixels[..len])
-        .map_err(to_bad_body)?;
+    decoder.read_image(&mut pixels[..len]).map_err(to_bad_body)?;
     expand_to_rgba(pixels, channels);
     Ok(())
 }
@@ -1616,11 +1533,7 @@ fn expand_to_rgba(pixels: &mut [u8], channels: usize) {
     }
 }
 
-fn turn_by_orientation(
-    pixels: Vec<u8>,
-    header: ImageHeader,
-    capacity: usize,
-) -> Result<Vec<u8>, BrokenImage> {
+fn turn_by_orientation(pixels: Vec<u8>, header: ImageHeader, capacity: usize) -> Result<Vec<u8>, BrokenImage> {
     let [width, height] = header.size.map(|side| side as isize);
     let (start, step_x, step_y) = match header.orientation {
         2 => (width - 1, -1, width),
@@ -1668,16 +1581,14 @@ fn append_half_level(chain: &mut Vec<u8>, start: usize, size: [u16; 2]) {
     let (source, half_level) = chain.split_at_mut(half_start);
     let source = &source[start..];
     let row_bytes = width * RGBA_BYTES;
-    let [fast_w, fast_h] =
-        [width, height].map(|side| if side == 1 { 0 } else { side / 2 - side % 2 });
+    let [fast_w, fast_h] = [width, height].map(|side| if side == 1 { 0 } else { side / 2 - side % 2 });
     for (y, row) in half_level.chunks_exact_mut(half_w * RGBA_BYTES).enumerate() {
         let mut x = 0;
         if y < fast_h {
             let top = &source[2 * y * row_bytes..][..fast_w * 2 * RGBA_BYTES];
             let bottom = &source[(2 * y + 1) * row_bytes..][..fast_w * 2 * RGBA_BYTES];
             let pairs = (top.as_chunks::<8>().0.iter()).zip(bottom.as_chunks::<8>().0);
-            for (pixel, (top, bottom)) in row.as_chunks_mut::<RGBA_BYTES>().0.iter_mut().zip(pairs)
-            {
+            for (pixel, (top, bottom)) in row.as_chunks_mut::<RGBA_BYTES>().0.iter_mut().zip(pairs) {
                 for channel in 0..RGBA_BYTES {
                     let sum = u16::from(top[channel])
                         + u16::from(top[channel + RGBA_BYTES])
@@ -1744,10 +1655,7 @@ fn to_bad_body(error: impl fmt::Display) -> BrokenImage {
 fn format_panic(payload: &(dyn Any + Send)) -> String {
     match payload.downcast_ref::<&str>() {
         Some(message) => (*message).to_owned(),
-        None => payload
-            .downcast_ref::<String>()
-            .cloned()
-            .unwrap_or_default(),
+        None => payload.downcast_ref::<String>().cloned().unwrap_or_default(),
     }
 }
 

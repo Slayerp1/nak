@@ -18,11 +18,7 @@ mod os {
     /// scale reaches it. A mux window past the receive buffer closes the TCP window, and Windows reopens it about 10 ms
     /// after the reader drains it. A Winsock that refuses the size keeps its default buffer.
     pub(crate) fn connect_tcp_socket(address: SocketAddr) -> io::Result<TcpStream> {
-        let socket = Socket::new(
-            Domain::for_address(address),
-            Type::STREAM,
-            Some(Protocol::TCP),
-        )?;
+        let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(Protocol::TCP))?;
         socket.set_nonblocking(true)?;
         let _ = socket.set_recv_buffer_size(CLIENT_MAX_STREAM_WINDOW as usize);
         match socket.connect(&address.into()) {

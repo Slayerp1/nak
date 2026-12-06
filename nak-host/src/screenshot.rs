@@ -50,8 +50,7 @@ impl PageSize {
     /// window and at least 1 on a side, or `None` when a side passes `u16::MAX`.
     pub fn to_device(self, scale_permille: u16) -> Option<Self> {
         let to_device = |side: u16| {
-            let device = (u32::from(side) * u32::from(scale_permille)
-                + u32::from(DEFAULT_SCALE_PERMILLE) / 2)
+            let device = (u32::from(side) * u32::from(scale_permille) + u32::from(DEFAULT_SCALE_PERMILLE) / 2)
                 / u32::from(DEFAULT_SCALE_PERMILLE);
             u16::try_from(device.max(1)).ok()
         };
@@ -87,12 +86,12 @@ pub fn write_screenshot(
     path: &Path,
 ) -> Result<(), String> {
     let PageSize { width, height } = page_size;
-    let size = page_size.to_device(scale_permille).ok_or_else(|| {
-        format!("the page of {width}x{height} passes 65535 device pixels on a side at this scale")
-    })?;
+    let size = page_size
+        .to_device(scale_permille)
+        .ok_or_else(|| format!("the page of {width}x{height} passes 65535 device pixels on a side at this scale"))?;
     view.set_scale(scale_permille);
-    let [viewport_w, viewport_h] = [size.width, size.height]
-        .map(|side| to_logical_size(side.into(), scale_permille).min(u16::MAX.into()) as u16);
+    let [viewport_w, viewport_h] =
+        [size.width, size.height].map(|side| to_logical_size(side.into(), scale_permille).min(u16::MAX.into()) as u16);
     let context = FrameContext {
         viewport_w,
         viewport_h,
@@ -132,9 +131,7 @@ pub fn write_screenshot(
                 } = slot;
                 fonts.start_frame(frame, None);
                 view.input.scrolls.draws_scrollbars = false;
-                let solved = solve_and_decode_pictures(
-                    view, page_rect, &mut fonts, images, staging, primitives,
-                );
+                let solved = solve_and_decode_pictures(view, page_rect, &mut fonts, images, staging, primitives);
                 view.place_images(images, staging, primitives);
                 view.stage_decoded_images(images, staging, primitives);
                 view.start_picture_fetches(Instant::now());
@@ -154,8 +151,8 @@ pub fn write_screenshot(
             Settle::Done => break,
         }
     }
-    let png = encode_png(size, &convert_bgra_to_rgb(&pixels))
-        .map_err(|error| format!("cannot encode the PNG, {error}"))?;
+    let png =
+        encode_png(size, &convert_bgra_to_rgb(&pixels)).map_err(|error| format!("cannot encode the PNG, {error}"))?;
     fs::write(path, png).map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
@@ -168,13 +165,7 @@ enum Settle {
 }
 
 // A completion the guest did not read goes to it ahead of a wait, which the completion would hold for the whole settle
-fn find_settle(
-    view: &View,
-    has_deferred_pictures: bool,
-    is_connected: bool,
-    now: Instant,
-    until: Instant,
-) -> Settle {
+fn find_settle(view: &View, has_deferred_pictures: bool, is_connected: bool, now: Instant, until: Instant) -> Settle {
     let is_settling = now < until;
     if is_settling && view.has_unsent_completions() {
         Settle::Render
@@ -188,15 +179,8 @@ fn find_settle(
 }
 
 // Returns whether the network thread still holds the sender, since a dropped one answers every wait at once
-fn take_network_results(
-    view: &mut View,
-    loads: &Receiver<LoadResult>,
-    now: Instant,
-    until: Instant,
-) -> bool {
-    let wait_until = view
-        .find_picture_retry()
-        .map_or(until, |retry| retry.min(until));
+fn take_network_results(view: &mut View, loads: &Receiver<LoadResult>, now: Instant, until: Instant) -> bool {
+    let wait_until = view.find_picture_retry().map_or(until, |retry| retry.min(until));
     let (first, waited_to) = match loads.recv_timeout(wait_until.saturating_duration_since(now)) {
         Ok(result) => (Some(result), now),
         Err(RecvTimeoutError::Timeout) => (None, wait_until.max(now)),

@@ -5,12 +5,11 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use nak_abi::queue::{
-    CQE_0RTT_USED, CQE_DEGRADED, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_OK,
-    CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, SQE_DROP_ERROR_BODY, SQE_QUIC_ONLY,
+    CQE_0RTT_USED, CQE_DEGRADED, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8,
+    SQE_DROP_ERROR_BODY, SQE_QUIC_ONLY,
 };
 use nak_abi::wire::{
-    CONTENT_BYTES, CONTENT_UTF8, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_OVERSIZED,
-    WIRE_OP_ACTION, WIRE_OP_QUERY,
+    CONTENT_BYTES, CONTENT_UTF8, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_OVERSIZED, WIRE_OP_ACTION, WIRE_OP_QUERY,
 };
 use nakd::{AppError, Reply, Router, ServerLimits};
 
@@ -27,12 +26,9 @@ fn a_query_and_an_action_return_their_body_content_type_and_code_on_each_transpo
     let folder = create_folder("calls", &[("index.nak", &image)]);
     let router = Router::new()
         .query("/items", |_| Ok(Reply::text(TEXT).with_code(201)))
-        .query("/fail", |_| {
-            Err(AppError::new(404).with_body(CONTENT_UTF8, "missing"))
-        })
+        .query("/fail", |_| Err(AppError::new(404).with_body(CONTENT_UTF8, "missing")))
         .action("/save", |request| Ok(Reply::bytes(request.body().clone())));
-    let server =
-        LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
+    let server = LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
     let remote = server.parse_link("/");
     for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
         let degraded = if transports.tcp { CQE_DEGRADED } else { 0 };
@@ -54,24 +50,13 @@ fn a_query_and_an_action_return_their_body_content_type_and_code_on_each_transpo
                 text.flags,
                 text.body.as_slice()
             ),
-            (
-                CQE_OUTCOME_OK,
-                201,
-                CONTENT_UTF8,
-                CQE_UTF8 | degraded,
-                TEXT.as_bytes()
-            )
+            (CQE_OUTCOME_OK, 201, CONTENT_UTF8, CQE_UTF8 | degraded, TEXT.as_bytes())
         );
         let exact = call(build_call(WIRE_OP_QUERY, "/items", TEXT.len() as u32));
         assert_eq!(exact.body, TEXT.as_bytes());
         let short = call(build_call(WIRE_OP_QUERY, "/items", TEXT.len() as u32 - 1));
         assert_eq!(
-            (
-                short.outcome,
-                short.code,
-                short.body_len_hint,
-                short.body.len()
-            ),
+            (short.outcome, short.code, short.body_len_hint, short.body.len()),
             (
                 CQE_OUTCOME_TRANSPORT_ERROR,
                 TRANSPORT_ERR_OVERSIZED,
@@ -115,8 +100,7 @@ fn a_resumed_query_goes_out_in_0rtt_and_a_query_with_meta_in_1rtt() {
     let image = counted_loop_image(1);
     let folder = create_folder("early-calls", &[("index.nak", &image)]);
     let router = Router::new().query("/items", |_| Ok(Reply::text(TEXT)));
-    let server =
-        LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
+    let server = LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
     let remote = server.parse_link("/");
     let (net, loads) = connect_client(Transports::QUIC_ONLY);
     let call = |request: CallRequest| {
@@ -157,8 +141,7 @@ fn a_dropped_instance_reports_no_result_for_an_action_the_server_took() {
             Ok(Reply::bytes(Bytes::new()))
         })
         .query("/ping", |_| Ok(Reply::text(TEXT)));
-    let server =
-        LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
+    let server = LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
     let remote = server.parse_link("/");
     let (net, loads) = connect_client(Transports::TCP_ONLY);
     let save = |instance: u64| CallRequest {

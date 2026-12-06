@@ -234,20 +234,13 @@ impl Link {
         match self {
             Self::Quic(client) => Key::Quic(harness.send_quic(client, request, true)),
             Self::Tcp(client, ended) => {
-                let head =
-                    RequestHeader::from_le_bytes(request[..REQUEST_SIZE].try_into().unwrap());
-                let head_len = REQUEST_SIZE
-                    + usize::from(head.slug_len)
-                    + usize::from(head.path_len)
-                    + usize::from(head.meta_len);
+                let head = RequestHeader::from_le_bytes(request[..REQUEST_SIZE].try_into().unwrap());
+                let head_len =
+                    REQUEST_SIZE + usize::from(head.slug_len) + usize::from(head.path_len) + usize::from(head.meta_len);
                 let is_head_only = head_len == request.len();
                 let mux = client.link.mux_mut();
                 let stream = mux
-                    .open_stream(
-                        request[..head_len].to_vec(),
-                        MUX_FILE_INITIAL_CREDIT,
-                        is_head_only,
-                    )
+                    .open_stream(request[..head_len].to_vec(), MUX_FILE_INITIAL_CREDIT, is_head_only)
                     .unwrap();
                 if !is_head_only {
                     mux.send_data(stream, Bytes::copy_from_slice(&request[head_len..]), true);
@@ -291,8 +284,7 @@ impl Link {
                 read_quic_discarding(client, stream, usize::MAX).1
             }
             (Self::Tcp(client, ended), Key::Tcp(stream)) => {
-                let is_end =
-                    take_tcp_discarding(harness, client, stream).1 || ended.contains(&stream);
+                let is_end = take_tcp_discarding(harness, client, stream).1 || ended.contains(&stream);
                 consume_tcp(client, stream, harness.now);
                 is_end
             }
@@ -324,9 +316,7 @@ impl Link {
                 None
             }
             (Self::Quic(client), Key::Quic(_), Leave::Close) => {
-                client
-                    .connection
-                    .close(harness.now, VarInt::from_u32(0), Bytes::new());
+                client.connection.close(harness.now, VarInt::from_u32(0), Bytes::new());
                 harness.pump_quic(client);
                 Some(client.addr)
             }
@@ -347,19 +337,13 @@ impl Link {
 /// Runs `path` to its end at both sizes, then to each of its `points` at both sizes, and holds the uncounted part of
 /// each point within `SLACK` across the sizes. The runs to the end come first, so a one-time allocation of the
 /// thread falls outside the points.
-fn assert_flat(
-    name: &str,
-    sizes: [usize; 2],
-    points: usize,
-    path: impl Fn(usize, Stop) -> Option<isize>,
-) {
+fn assert_flat(name: &str, sizes: [usize; 2], points: usize, path: impl Fn(usize, Stop) -> Option<isize>) {
     for size in sizes {
         assert_eq!(path(size, Stop::End), None, "{name} at {size} B");
     }
     for point in 0..points {
-        let [small, large] = sizes.map(|size| {
-            path(size, Stop::At(point)).unwrap_or_else(|| panic!("{name} reaches point {point}"))
-        });
+        let [small, large] =
+            sizes.map(|size| path(size, Stop::At(point)).unwrap_or_else(|| panic!("{name} reaches point {point}")));
         assert!(
             small.abs_diff(large) <= SLACK,
             "{name}, point {point}: {small} B uncounted at {} B and {large} B at {} B",
@@ -585,8 +569,7 @@ fn run_open_gate(transport: Transport, route_len: usize, stop: Stop) -> Option<i
     let route = [b"/".as_slice(), &vec![b'w'; route_len - 1]].concat();
     let request = build_request(WIRE_OP_QUERY, b"", &route, b"", 0);
     let mut link = Link::connect(&mut harness, transport);
-    let slots: Vec<OpenFileGuard> =
-        std::iter::from_fn(|| harness.core.shared().try_acquire_file(None).ok()).collect();
+    let slots: Vec<OpenFileGuard> = std::iter::from_fn(|| harness.core.shared().try_acquire_file(None).ok()).collect();
     let meter = HeapMeter::start(&harness);
     let stream = link.send(&mut harness, &request);
     assert!(harness.core.jobs.pending.is_empty());
@@ -632,17 +615,14 @@ fn run_socket_gate(transport: Transport, size: usize, stop: Stop) -> Option<isiz
     let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
     let request = build_upload(WIRE_OP_ACTION, b"/sink", &vec![5u8; size]);
     let mut link = Link::connect(&mut harness, transport);
-    let slots: Vec<UpstreamSlot> = std::iter::from_fn(|| {
-        match harness
-            .core
-            .shared()
-            .try_acquire_upstream_socket(None, false)
-        {
-            SocketAcquire::Acquired(slot) => Some(slot),
-            _ => None,
-        }
-    })
-    .collect();
+    let slots: Vec<UpstreamSlot> =
+        std::iter::from_fn(
+            || match harness.core.shared().try_acquire_upstream_socket(None, false) {
+                SocketAcquire::Acquired(slot) => Some(slot),
+                _ => None,
+            },
+        )
+        .collect();
     let meter = HeapMeter::start(&harness);
     let stream = link.send(&mut harness, &request);
     assert!(harness.core.jobs.upstreams.conns.is_empty());
@@ -653,9 +633,7 @@ fn run_socket_gate(transport: Transport, size: usize, stop: Stop) -> Option<isiz
     drop(slots);
     harness.core.resume_memory_paused(harness.now);
     let id = harness.dial_upstream();
-    harness
-        .core
-        .poll_upstream_bytes(id, &mut io::sink(), harness.now);
+    harness.core.poll_upstream_bytes(id, &mut io::sink(), harness.now);
     harness.feed_upstream(id, &build_unary_ok(b""));
     link.finish(&mut harness, stream);
     assert_eq!(harness.core.shared().memory_used(), 0);
@@ -714,9 +692,7 @@ fn run_upstream_answer(transport: Transport, size: usize, stop: Stop) -> Option<
         return Some(meter.read_uncounted(&harness, link));
     }
     let id = harness.dial_upstream();
-    let state = harness
-        .core
-        .poll_upstream_bytes(id, &mut io::sink(), harness.now);
+    let state = harness.core.poll_upstream_bytes(id, &mut io::sink(), harness.now);
     assert_eq!(state, UpstreamState::Open);
     if stop == Stop::At(1) {
         link.settle(&mut harness);
@@ -755,21 +731,14 @@ fn run_upstream_answer(transport: Transport, size: usize, stop: Stop) -> Option<
     None
 }
 
-fn run_upstream_leave(
-    transport: Transport,
-    leave: Leave,
-    size: usize,
-    stop: Stop,
-) -> Option<isize> {
+fn run_upstream_leave(transport: Transport, leave: Leave, size: usize, stop: Stop) -> Option<isize> {
     let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
     let request = build_upload(WIRE_OP_ACTION, b"/feed", &vec![5u8; size]);
     let mut link = Link::connect(&mut harness, transport);
     let meter = HeapMeter::start(&harness);
     let stream = link.send(&mut harness, &request);
     let id = harness.dial_upstream();
-    harness
-        .core
-        .poll_upstream_bytes(id, &mut io::sink(), harness.now);
+    harness.core.poll_upstream_bytes(id, &mut io::sink(), harness.now);
     let addr = link.leave(&mut harness, stream, leave);
     let expected = match leave {
         Leave::Stop => ConnPhase::Stopped(VarInt::from_u32(ERR_CANCELLED)),
@@ -822,17 +791,9 @@ fn run_closed_peer(size: usize, stop: Stop) -> Option<isize> {
     send_client_flight(&mut harness.core, &mut client, harness.now);
     harness.drain_jobs();
     drop(drain_server_flight(&mut harness.core, harness.now));
-    client
-        .connection
-        .close(harness.now, VarInt::from_u32(0), Bytes::new());
+    client.connection.close(harness.now, VarInt::from_u32(0), Bytes::new());
     send_client_flight(&mut harness.core, &mut client, harness.now);
-    assert!(
-        harness
-            .core
-            .quic
-            .values()
-            .all(|peer| peer.connection.is_closed())
-    );
+    assert!(harness.core.quic.values().all(|peer| peer.connection.is_closed()));
     if stop == Stop::At(0) {
         return Some(meter.read_uncounted(&harness, client));
     }
@@ -920,20 +881,11 @@ fn deliver_stream_ready(harness: &mut Harness) {
 }
 
 fn open_tcp(client: &mut TcpClient, request: Vec<u8>, credit: u32) -> u32 {
-    client
-        .link
-        .mux_mut()
-        .open_stream(request, credit, true)
-        .unwrap()
+    client.link.mux_mut().open_stream(request, credit, true).unwrap()
 }
 
 /// Reads `target` bytes of `stream` and drops them, so the window of the client ends `QUIC_WINDOW` bytes past them.
-fn read_quic_up_to(
-    harness: &mut Harness,
-    client: &mut QuicClient,
-    stream: StreamId,
-    target: usize,
-) {
+fn read_quic_up_to(harness: &mut Harness, client: &mut QuicClient, stream: StreamId, target: usize) {
     let mut read = 0;
     let mut rounds = 0;
     loop {
@@ -970,21 +922,13 @@ fn read_quic_discarding(client: &mut QuicClient, stream: StreamId, limit: usize)
 }
 
 /// Counts the data bytes of `stream` that arrive and drops them, without the credit that a read gives back.
-fn take_tcp_discarding(
-    harness: &mut Harness,
-    client: &mut TcpClient,
-    stream: u32,
-) -> (usize, bool) {
+fn take_tcp_discarding(harness: &mut Harness, client: &mut TcpClient, stream: u32) -> (usize, bool) {
     let mut read = 0;
     let mut is_end = false;
     for event in harness.pump_tcp(client) {
         match event {
             MuxEvent::Data { stream_id, payload } if stream_id == stream => read += payload.len(),
-            MuxEvent::Fin { stream_id } | MuxEvent::Reset { stream_id, .. }
-                if stream_id == stream =>
-            {
-                is_end = true
-            }
+            MuxEvent::Fin { stream_id } | MuxEvent::Reset { stream_id, .. } if stream_id == stream => is_end = true,
             _ => {}
         }
     }
@@ -996,8 +940,7 @@ fn take_tcp_discarding(
 fn settle_tcp(harness: &mut Harness, client: &mut TcpClient) {
     let mux = client.link.mux_mut();
     mux.set_keep_alive(true, harness.now);
-    mux.handle_timeout(harness.now + KEEP_ALIVE_INTERVAL)
-        .unwrap();
+    mux.handle_timeout(harness.now + KEEP_ALIVE_INTERVAL).unwrap();
     mux.set_keep_alive(false, harness.now);
     harness.push_tcp(client);
 }

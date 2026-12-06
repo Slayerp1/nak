@@ -17,26 +17,15 @@ fn a_push_cuts_the_forward_entries_and_the_oldest_entry_goes_past_the_cap() {
     assert_eq!(history.peek(-1), Some(&page(HostPage::Home)));
 
     for index in 0..MAX_HISTORY {
-        write_entry(
-            &mut history,
-            HistoryWrite::Push,
-            file(&format!("{index}.nak")),
-        );
+        write_entry(&mut history, HistoryWrite::Push, file(&format!("{index}.nak")));
     }
     let oldest = -(MAX_HISTORY as isize - 1);
     assert_eq!(history.peek(oldest), Some(&file("0.nak")));
     assert_eq!(history.peek(oldest - 1), None);
-    assert_eq!(
-        history.peek(0),
-        Some(&file(&format!("{}.nak", MAX_HISTORY - 1)))
-    );
+    assert_eq!(history.peek(0), Some(&file(&format!("{}.nak", MAX_HISTORY - 1))));
 
     write_entry(&mut history, HistoryWrite::Step(-3), file("stepped.nak"));
-    write_entry(
-        &mut history,
-        HistoryWrite::Replace,
-        page(HostPage::Settings),
-    );
+    write_entry(&mut history, HistoryWrite::Replace, page(HostPage::Settings));
     assert_eq!(history.peek(0), Some(&page(HostPage::Settings)));
     assert!(history.peek(3).is_some() && history.peek(4).is_none());
 }
@@ -66,10 +55,7 @@ fn leave_returns_to_the_entry_the_person_came_from_and_drops_the_refused_one() {
     assert_eq!(back.peek_leave(), Some(&file("other.nak")));
     write_entry(&mut back, HistoryWrite::Leave, file("other.nak"));
     let expected = build_history(&[page(HostPage::Home), file("app1.nak"), file("other.nak")]);
-    assert_eq!(
-        (back.entries, back.index),
-        (expected.entries, expected.index)
-    );
+    assert_eq!((back.entries, back.index), (expected.entries, expected.index));
 
     let mut forward = build_history(&entries);
     write_entry(&mut forward, HistoryWrite::Step(-2), file("app1.nak"));
@@ -85,10 +71,7 @@ fn leave_returns_to_the_entry_the_person_came_from_and_drops_the_refused_one() {
 fn a_push_and_a_step_save_the_offsets_they_leave_and_a_return_gives_them_back() {
     let offsets_at = |y: i32| SavedScroll {
         scale_permille: 1000,
-        offsets: vec![ScrollOffset {
-            id: 7,
-            offset: [0, y],
-        }],
+        offsets: vec![ScrollOffset { id: 7, offset: [0, y] }],
         stuck_ids: Vec::new(),
     };
     let mut history = History::new(file("a.nak"));

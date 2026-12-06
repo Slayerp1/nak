@@ -333,7 +333,8 @@ pub const EXT_PAINT_BG: u32 = 1 << 0;
 pub const EXT_PAINT_BORDER_COLOR: u32 = 1 << 1;
 /// Field bit of a paint block whose word 2 replaces `text_color`.
 pub const EXT_PAINT_TEXT_COLOR: u32 = 1 << 2;
-/// Field bit of a paint block whose bits 0 to 15 of word 3 replace `corner_radius`. Word 3 holds bytes 52 to 56 of `UiElement` as a little endian `u32`.
+/// Field bit of a paint block whose bits 0 to 15 of word 3 replace `corner_radius`. Word 3 holds bytes 52 to 56 of
+/// `UiElement` as a little endian `u32`.
 pub const EXT_PAINT_RADIUS: u32 = 1 << 3;
 /// Field bit of a paint block whose bits 16 to 23 of word 3 replace `border_width`.
 pub const EXT_PAINT_BORDER_WIDTH: u32 = 1 << 4;
@@ -458,8 +459,7 @@ pub const IMAGE_SOURCE_PATH: u32 = 1;
 /// Bit shift of the 8-bit `255 - opacity` byte in word 1 of an `EXT_IMAGE` block.
 pub const IMAGE_TRANSPARENCY_SHIFT: u32 = 8;
 /// The bits of word 1 of an image block that set how the picture draws, its fit, its sampler and its transparency.
-pub const IMAGE_MODE_BITS: u32 =
-    IMAGE_FIT_MASK | IMAGE_PIXELATED | 0xFF << IMAGE_TRANSPARENCY_SHIFT;
+pub const IMAGE_MODE_BITS: u32 = IMAGE_FIT_MASK | IMAGE_PIXELATED | 0xFF << IMAGE_TRANSPARENCY_SHIFT;
 /// Set in the mask word of an ext record for a draggable element that takes the pointer. A left press on it starts a guest
 /// pointer drag in the Host, keeps page text selection off, locks the element cursor icon until release, and wakes the
 /// guest on pointer move, release and cancel.
@@ -570,8 +570,7 @@ pub const EXT_IMAGE_BLOCK_WORDS: usize = 4;
 /// Word count (`u32`) of an `EXT_LINK` block in an ext record.
 pub const EXT_LINK_BLOCK_WORDS: usize = 2;
 /// Maximum word count (`u32`) of a single ext record when every ext block is present.
-pub const MAX_EXT_RECORD_WORDS: usize =
-    count_first_mask_words(EXT_MASK_BITS) + 1 + EXT_LINK_BLOCK_WORDS;
+pub const MAX_EXT_RECORD_WORDS: usize = count_first_mask_words(EXT_MASK_BITS) + 1 + EXT_LINK_BLOCK_WORDS;
 /// Byte length of the leading `u32` current-length header preceding a `LEAF_TEXT_INPUT` buffer.
 pub const TEXT_INPUT_HEADER_SIZE: usize = size_of::<u32>();
 
@@ -584,8 +583,7 @@ pub const DISABLED_ID: u64 = u64::MAX;
 /// Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`) and the extension (`56..64B`).
 pub const UI_ELEMENT_HOT_SIZE: usize = 40;
 
-const EXT_LAYOUT_COMPONENTS: u32 =
-    EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_CQ_TRACK | EXT_VIRTUAL_LIST | EXT_IMAGE;
+const EXT_LAYOUT_COMPONENTS: u32 = EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_CQ_TRACK | EXT_VIRTUAL_LIST | EXT_IMAGE;
 const EXT_LAYOUT_SHIFT: u32 = EXT_LAYOUT_COMPONENTS.trailing_zeros();
 const EXT_LAYOUT_SETS: usize = 1 << EXT_LAYOUT_COMPONENTS.count_ones();
 // The words of the layout blocks of every set of layout components, at the bits of the set from `EXT_LAYOUT_SHIFT` up
@@ -780,10 +778,7 @@ const _: () = {
     let mut full = [0; MAX_EXT_RECORD_WORDS];
     full[0] = EXT_MASK_BITS;
     full[count_first_mask_words(EXT_MASK_BITS)] = EXT_MORE_BITS;
-    assert!(matches!(
-        count_ext_record_words(&full),
-        Some(MAX_EXT_RECORD_WORDS)
-    ));
+    assert!(matches!(count_ext_record_words(&full), Some(MAX_EXT_RECORD_WORDS)));
     // The side and the alignment of a top layer take the four bits of the anchors of an overlay
     assert!(
         LAYER_SIDE_MASK | LAYER_ALIGN_MASK
@@ -859,9 +854,6 @@ const _: () = {
         i += 1;
     }
     assert!(covered == u16::MAX);
-    assert!(
-        DIR_MASK & HEADING_LEVEL_MASK == 0
-            && (DIR_MASK | HEADING_LEVEL_MASK) & DIR_AND_LEVEL_RESERVED_BITS == 0
-    );
+    assert!(DIR_MASK & HEADING_LEVEL_MASK == 0 && (DIR_MASK | HEADING_LEVEL_MASK) & DIR_AND_LEVEL_RESERVED_BITS == 0);
     assert!(DIR_MASK | HEADING_LEVEL_MASK | DIR_AND_LEVEL_RESERVED_BITS == u8::MAX);
 };

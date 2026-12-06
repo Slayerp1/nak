@@ -19,8 +19,8 @@ use nak_abi::nak_file::MAX_IMAGE_SIZE;
 use nak_abi::queue::CQE_OUTCOME_TRANSPORT_ERROR;
 use nak_abi::rotation::{PublisherIdentity, read_chain_key, validate_chain_signer};
 use nak_abi::wire::{
-    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_NOT_FOUND,
-    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_PROTOCOL_ERROR,
+    TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
 };
 #[cfg(test)]
 use nak_transport::Clock;
@@ -28,10 +28,7 @@ use net_loop::Command;
 #[cfg(not(test))]
 use net_loop::NetLoop;
 
-pub use address::{
-    Host, RemoteAddress, format_host_with_port, is_nak_address, is_public_server_name,
-    parse_authority,
-};
+pub use address::{Host, RemoteAddress, format_host_with_port, is_nak_address, is_public_server_name, parse_authority};
 #[cfg(test)]
 pub(crate) use connection::MemorySocket;
 #[cfg(test)]
@@ -211,9 +208,7 @@ pub struct CatalogApp {
 
 impl CatalogApp {
     pub fn new(slug: String, title: String, description: String, size: u32) -> Self {
-        let search_key = [&title, &slug, &description]
-            .map(|text| text.to_lowercase())
-            .join("\n");
+        let search_key = [&title, &slug, &description].map(|text| text.to_lowercase()).join("\n");
         Self {
             slug,
             title,
@@ -271,10 +266,7 @@ impl LoadError {
     pub fn is_pin_failure(&self) -> bool {
         matches!(
             self,
-            Self::PinStore(_)
-                | Self::PinMismatch { .. }
-                | Self::Rollback { .. }
-                | Self::KeyPositionConflict { .. }
+            Self::PinStore(_) | Self::PinMismatch { .. } | Self::Rollback { .. } | Self::KeyPositionConflict { .. }
         )
     }
 
@@ -315,27 +307,19 @@ impl fmt::Display for LoadError {
             Self::Connect(error) => write!(f, "failed to connect to server: {error}"),
             Self::Io(error) => write!(f, "connection error: {error}"),
             Self::TimedOut => f.write_str("request timed out waiting for app image"),
-            Self::Truncated => {
-                f.write_str("server closed the stream before sending the full app image")
-            }
+            Self::Truncated => f.write_str("server closed the stream before sending the full app image"),
             Self::Busy => f.write_str("server is too busy to handle the request"),
             Self::NotFound => f.write_str("app was not found at this path"),
             Self::Protocol(error) => write!(f, "nak/1 protocol error: {error}"),
             Self::Tls(alert) => write!(f, "TLS handshake failed ({alert})"),
-            Self::KeyMismatch => {
-                f.write_str("server delegation key does not match the pinned nak-key in the URL")
-            }
-            Self::PublisherMismatch => {
-                f.write_str("app signature key does not match the server's publisher key")
-            }
+            Self::KeyMismatch => f.write_str("server delegation key does not match the pinned nak-key in the URL"),
+            Self::PublisherMismatch => f.write_str("app signature key does not match the server's publisher key"),
             Self::Verify(error) => write!(f, "app verification failed: {error:?}"),
             Self::Sandbox(error) => write!(f, "failed to initialize guest sandbox: {error}"),
             Self::PinStore(PinStoreError::Damaged(reason)) => {
                 write!(f, "the saved keys cannot be read: {reason}")
             }
-            Self::PinStore(PinStoreError::Newer) => {
-                f.write_str("the saved keys were written by a newer nak")
-            }
+            Self::PinStore(PinStoreError::Newer) => f.write_str("the saved keys were written by a newer nak"),
             Self::PinMismatch {
                 source: KeySource::Server,
                 ..
@@ -348,12 +332,11 @@ impl fmt::Display for LoadError {
                 f,
                 "app version {version} is older than version {floor}, which this computer already ran"
             ),
+            Self::KeyPositionConflict { is_downgrade: true, .. } => {
+                f.write_str("the server showed a signing key that this publisher retired")
+            }
             Self::KeyPositionConflict {
-                is_downgrade: true, ..
-            } => f.write_str("the server showed a signing key that this publisher retired"),
-            Self::KeyPositionConflict {
-                is_downgrade: false,
-                ..
+                is_downgrade: false, ..
             } => f.write_str("the server showed a signing key that conflicts with the saved one"),
         }
     }
@@ -386,20 +369,11 @@ pub struct Transports {
 }
 
 impl Transports {
-    pub const BOTH: Self = Self {
-        quic: true,
-        tcp: true,
-    };
+    pub const BOTH: Self = Self { quic: true, tcp: true };
     #[cfg(test)]
-    pub const QUIC_ONLY: Self = Self {
-        quic: true,
-        tcp: false,
-    };
+    pub const QUIC_ONLY: Self = Self { quic: true, tcp: false };
     #[cfg(test)]
-    pub const TCP_ONLY: Self = Self {
-        quic: false,
-        tcp: true,
-    };
+    pub const TCP_ONLY: Self = Self { quic: false, tcp: true };
 }
 
 /// Shared handle to the background network thread, which stops when the last clone drops.
@@ -430,20 +404,12 @@ impl NetClient {
         });
     }
 
-    pub fn fetch_symbols(
-        &self,
-        remote: &RemoteAddress,
-        pin: Option<PinExpectation>,
-        slug: &str,
-        ticket: u64,
-    ) {
+    pub fn fetch_symbols(&self, remote: &RemoteAddress, pin: Option<PinExpectation>, slug: &str, ticket: u64) {
         self.send(Command::Load {
             ticket,
             remote: remote.clone(),
             pin,
-            kind: JobKind::Symbols {
-                slug: slug.to_owned(),
-            },
+            kind: JobKind::Symbols { slug: slug.to_owned() },
         });
     }
 
@@ -464,13 +430,7 @@ impl NetClient {
         });
     }
 
-    pub fn call(
-        &self,
-        remote: &RemoteAddress,
-        pin: Option<PinExpectation>,
-        request: CallRequest,
-        ticket: u64,
-    ) {
+    pub fn call(&self, remote: &RemoteAddress, pin: Option<PinExpectation>, request: CallRequest, ticket: u64) {
         self.send(Command::Call {
             ticket,
             remote: remote.clone(),
@@ -510,13 +470,9 @@ impl NetClient {
     }
 
     fn send(&self, command: Command) {
-        let worker = self.worker.get_or_init(|| {
-            Worker::spawn(
-                self.results.clone(),
-                Arc::clone(&self.wake),
-                self.transports,
-            )
-        });
+        let worker = self
+            .worker
+            .get_or_init(|| Worker::spawn(self.results.clone(), Arc::clone(&self.wake), self.transports));
         let refused = match worker {
             Some(worker) => match worker.commands.send(command) {
                 Ok(()) => {
@@ -532,9 +488,7 @@ impl NetClient {
                 let error = LoadError::Io("network thread is unavailable".to_owned());
                 build_failure(ticket, &kind, &error)
             }
-            Command::Call {
-                ticket, request, ..
-            } => {
+            Command::Call { ticket, request, .. } => {
                 let error = LoadError::Connect("network thread is unavailable".to_owned());
                 build_failure(ticket, &JobKind::from_request(request), &error)
             }
@@ -544,11 +498,7 @@ impl NetClient {
     }
 
     #[cfg(test)]
-    pub fn with_transports(
-        results: Sender<LoadResult>,
-        wake: WakeProxy,
-        transports: Transports,
-    ) -> Self {
+    pub fn with_transports(results: Sender<LoadResult>, wake: WakeProxy, transports: Transports) -> Self {
         Self {
             results,
             wake,
@@ -567,9 +517,8 @@ impl NetClient {
         transports: Transports,
     ) -> (Self, NetLoop) {
         let (commands, received) = mpsc::channel();
-        let net_loop =
-            NetLoop::new_simulated(received, results.clone(), clock, draw_wait, transports)
-                .expect("a poll opens for the waker");
+        let net_loop = NetLoop::new_simulated(received, results.clone(), clock, draw_wait, transports)
+            .expect("a poll opens for the waker");
         let worker = Worker {
             commands,
             waker: net_loop.clone_waker(),

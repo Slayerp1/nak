@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use bytes::BytesMut;
 use quinn_proto::{
-    Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig,
-    Event, TokenMemoryCache, TransportErrorCode,
+    Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig, Event,
+    TokenMemoryCache, TransportErrorCode,
 };
 use rustls::AlertDescription;
 use rustls::crypto::ring::sign::any_supported_type;
@@ -17,8 +17,7 @@ use nak_pack::derive_pubkey;
 
 use super::*;
 use crate::test_support::{
-    NOT_AFTER, NOT_BEFORE, NOW, PUBLISHER_KEY, SANS, SERVER_KEY, TICKET_CAPACITY, TOKEN_USES,
-    TestClock, build_leaf,
+    NOT_AFTER, NOT_BEFORE, NOW, PUBLISHER_KEY, SANS, SERVER_KEY, TICKET_CAPACITY, TOKEN_USES, TestClock, build_leaf,
 };
 use crate::{PeerDelegationError, read_peer_delegation, wrap_ed25519_pkcs8};
 
@@ -33,11 +32,7 @@ fn a_full_handshake_trusts_the_leaf_only_for_its_names_its_publisher_and_its_tim
             let mut pair = QuicPair::new(build_server(build_leaf()));
             let client = pair.connect(build_client(expected, NOW), name);
             pair.drive();
-            assert_eq!(
-                pair.read_outcome(client),
-                Outcome::Connected,
-                "{name} {expected:?}"
-            );
+            assert_eq!(pair.read_outcome(client), Outcome::Connected, "{name} {expected:?}");
         }
     }
 
@@ -107,12 +102,7 @@ fn a_full_handshake_trusts_the_leaf_only_for_its_names_its_publisher_and_its_tim
         let mut pair = QuicPair::new(build_server_with_chain(row.chain, &row.signing_key));
         let client = pair.connect(build_client(row.expected, row.client_now), row.server_name);
         pair.drive();
-        assert_eq!(
-            pair.read_outcome(client),
-            Outcome::Lost(row.error),
-            "{}",
-            row.name
-        );
+        assert_eq!(pair.read_outcome(client), Outcome::Lost(row.error), "{}", row.name);
     }
 }
 
@@ -200,11 +190,7 @@ impl QuicPair {
         }
     }
 
-    fn connect(
-        &mut self,
-        config: quinn_proto::ClientConfig,
-        server_name: &str,
-    ) -> ConnectionHandle {
+    fn connect(&mut self, config: quinn_proto::ClientConfig, server_name: &str) -> ConnectionHandle {
         let (handle, connection) = self
             .client
             .endpoint
@@ -221,10 +207,7 @@ impl QuicPair {
     fn write_early(&mut self, handle: ConnectionHandle, bytes: &[u8]) {
         let connection = self.client_connection(handle);
         let stream = connection.streams().open(Dir::Bi).unwrap();
-        assert_eq!(
-            connection.send_stream(stream).write(bytes).unwrap(),
-            bytes.len()
-        );
+        assert_eq!(connection.send_stream(stream).write(bytes).unwrap(), bytes.len());
         connection.send_stream(stream).finish().unwrap();
     }
 
@@ -267,12 +250,7 @@ struct Side {
 impl Side {
     fn new(server_config: Option<Arc<quinn_proto::ServerConfig>>) -> Self {
         Self {
-            endpoint: Endpoint::new(
-                Arc::new(EndpointConfig::default()),
-                server_config,
-                false,
-                None,
-            ),
+            endpoint: Endpoint::new(Arc::new(EndpointConfig::default()), server_config, false, None),
             connections: HashMap::new(),
             validated: Vec::new(),
         }
@@ -309,14 +287,9 @@ impl Side {
         let mut replies = Vec::new();
         for datagram in datagrams {
             let mut buffer = Vec::new();
-            let event = self.endpoint.handle(
-                now,
-                from,
-                None,
-                None,
-                BytesMut::from(&datagram[..]),
-                &mut buffer,
-            );
+            let event = self
+                .endpoint
+                .handle(now, from, None, None, BytesMut::from(&datagram[..]), &mut buffer);
             match event {
                 Some(DatagramEvent::NewConnection(incoming)) => {
                     self.validated.push(incoming.remote_address_validated());
@@ -337,9 +310,7 @@ impl Side {
                         connection.handle_event(event);
                     }
                 }
-                Some(DatagramEvent::Response(transmit)) => {
-                    replies.push(buffer[..transmit.size].to_vec())
-                }
+                Some(DatagramEvent::Response(transmit)) => replies.push(buffer[..transmit.size].to_vec()),
                 None => {}
             }
         }
@@ -372,14 +343,10 @@ fn build_server(leaf: Vec<u8>) -> Arc<quinn_proto::ServerConfig> {
 }
 
 // Bypasses `with_single_cert` validation so tests can present mismatched keys or multi-cert chains.
-fn build_server_with_chain(
-    chain: Vec<Vec<u8>>,
-    signing_key: &[u8; 32],
-) -> Arc<quinn_proto::ServerConfig> {
+fn build_server_with_chain(chain: Vec<Vec<u8>>, signing_key: &[u8; 32]) -> Arc<quinn_proto::ServerConfig> {
     let clock = TestClock::new(NOW);
     let sessions = build_sessions(&clock);
-    let mut tls =
-        build_server_quic_tls_config(build_leaf(), &SERVER_KEY, sessions, clock.clone()).unwrap();
+    let mut tls = build_server_quic_tls_config(build_leaf(), &SERVER_KEY, sessions, clock.clone()).unwrap();
     let certified = CertifiedKey::new(
         chain.into_iter().map(CertificateDer::from).collect(),
         any_supported_type(&wrap_ed25519_pkcs8(signing_key)).unwrap(),
@@ -389,11 +356,7 @@ fn build_server_with_chain(
 }
 
 fn build_sessions(clock: &Arc<TestClock>) -> Arc<ServerSessionStore> {
-    Arc::new(ServerSessionStore::new(
-        NOT_AFTER,
-        TICKET_CAPACITY,
-        clock.clone(),
-    ))
+    Arc::new(ServerSessionStore::new(NOT_AFTER, TICKET_CAPACITY, clock.clone()))
 }
 
 fn build_client(expected: Option<[u8; 32]>, now: u64) -> quinn_proto::ClientConfig {

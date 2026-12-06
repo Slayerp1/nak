@@ -9,33 +9,20 @@ fn a_web_target_is_rebuilt_with_its_unsafe_bytes_escaped_and_its_bad_hosts_refus
     let rows = [
         ("https://Example.ORG", "https://example.org/"),
         ("HTTPS://example.org:443/a", "https://example.org/a"),
-        (
-            "https://example.org:8443?q=1#top",
-            "https://example.org:8443/?q=1#top",
-        ),
+        ("https://example.org:8443?q=1#top", "https://example.org:8443/?q=1#top"),
         (
             "https://example.org/a b\"c'd<e>\u{e9}",
             "https://example.org/a%20b%22c%27d%3Ce%3E%C3%A9",
         ),
-        (
-            "https://example.org/100%/%41%4",
-            "https://example.org/100%25/%41%254",
-        ),
-        (
-            "https://[2001:db8::1]:8080/x",
-            "https://[2001:db8::1]:8080/x",
-        ),
+        ("https://example.org/100%/%41%4", "https://example.org/100%25/%41%254"),
+        ("https://[2001:db8::1]:8080/x", "https://[2001:db8::1]:8080/x"),
         (
             "https://example.org/a\\b`{}|^",
             "https://example.org/a%5Cb%60%7B%7D%7C%5E",
         ),
     ];
     for (target, expected) in rows {
-        assert_eq!(
-            parse_external_target(target).as_deref(),
-            Ok(expected),
-            "{target}"
-        );
+        assert_eq!(parse_external_target(target).as_deref(), Ok(expected), "{target}");
     }
     let refused = [
         "https://user@example.org/",
@@ -70,17 +57,10 @@ fn a_mail_target_keeps_four_fields_and_checks_every_recipient_after_decoding() {
             "mailto:a@b.org,c@d.org?Subject=Hi%0Athere&body=x%20y&cc=e@f.org&bcc=g@h.org",
             "mailto:a@b.org,c@d.org?subject=Hi%0Athere&body=x%20y&cc=e@f.org&bcc=g@h.org",
         ),
-        (
-            "mailto:a@b.org?subject=caf\u{e9}",
-            "mailto:a@b.org?subject=caf%C3%A9",
-        ),
+        ("mailto:a@b.org?subject=caf\u{e9}", "mailto:a@b.org?subject=caf%C3%A9"),
     ];
     for (target, expected) in rows {
-        assert_eq!(
-            parse_external_target(target).as_deref(),
-            Ok(expected),
-            "{target}"
-        );
+        assert_eq!(parse_external_target(target).as_deref(), Ok(expected), "{target}");
     }
     let refused = [
         "mailto:a@b.org?attach=/etc/passwd",

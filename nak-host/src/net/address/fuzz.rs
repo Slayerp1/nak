@@ -31,12 +31,9 @@ pub(crate) fn check_address(data: &[u8]) {
         Ok(parsed.clone()),
         "{text:?} shown as {shown:?}"
     );
-    let bare = RemoteAddress::parse(&parsed.format_without_key())
-        .expect("an address parses without its key");
+    let bare = RemoteAddress::parse(&parsed.format_without_key()).expect("an address parses without its key");
     assert_eq!(bare, parsed.clone_without_key());
-    let guest_route = parsed
-        .format_guest_route("")
-        .expect("the root app takes every path");
+    let guest_route = parsed.format_guest_route("").expect("the root app takes every path");
     match &parsed.fragment {
         Some(fragment) => assert_eq!(guest_route, format!("{}#{fragment}", parsed.route())),
         None => assert_eq!(guest_route, parsed.route()),

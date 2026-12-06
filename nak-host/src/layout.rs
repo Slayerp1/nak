@@ -15,52 +15,46 @@ use std::hash::{DefaultHasher, Hasher};
 
 use crate::encoded_images::{EncodedId, EncodedImages, EncodedPicture, MAX_ENCODED_BYTES};
 use crate::gpu_primitive::{
-    GpuPrimitive, IMAGE_SLOT_NONE, MAX_IMAGE_DEST, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY,
-    PRIM_KIND_IMAGE, PRIM_KIND_SHADOW,
+    GpuPrimitive, IMAGE_SLOT_NONE, MAX_IMAGE_DEST, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE,
+    PRIM_KIND_SHADOW,
 };
 use crate::sandbox::{AppendError, ElementCheck, ElementVisitor, ElementsRead, GuestArena};
 use crate::scale::{
-    calculate_cq_length, calculate_cq_progress, resolve_scale_permille, scale_element,
-    to_device_font_size, to_device_px, to_device_size, to_logical_offset, to_logical_size,
+    calculate_cq_length, calculate_cq_progress, resolve_scale_permille, scale_element, to_device_font_size,
+    to_device_px, to_device_size, to_logical_offset, to_logical_size,
 };
 use crate::scroll::{HORIZONTAL, SCROLL_BITS, ScrollStates, Scrollbar, TargetOutcome, VERTICAL};
 pub use anchor::Anchor;
 use anchor::find_subtree_end;
 use bytemuck::{Pod, Zeroable};
 use nak_abi::element::{
-    A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_TAKES_POINTER,
-    A11Y_TIP_WHEN_CUT, A11Y_TOGGLED, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN,
-    ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL,
-    CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY,
-    CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
-    CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING,
-    CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT,
-    CURSOR_AUTO, DEFAULT_FONT_PX, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID,
-    EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT,
-    EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE,
-    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_MORE, EXT_MORE_BITS, EXT_OFFSET,
-    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
-    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
-    EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT,
-    EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
-    FONT_STRIKETHROUGH, FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT, IMAGE_FIT_COVER,
-    IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS,
-    IMAGE_PIXELATED, IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT,
-    IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_SIDE_BLOCK_END,
-    LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
-    LAYOUT_HOST_VIRTUAL, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
-    LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
-    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_CURSOR,
-    MAX_EXT_WORDS, MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE,
-    MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
-    PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER_HOVER, ROLE_BUTTON, ROLE_CHECKBOX,
-    ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH,
-    ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT,
-    count_ext_record_words, count_ext_words_before, count_first_mask_words, read_link_block,
+    A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_TAKES_POINTER, A11Y_TIP_WHEN_CUT, A11Y_TOGGLED,
+    ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK,
+    ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS,
+    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
+    CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW,
+    CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, DEFAULT_FONT_PX, DIR_AND_LEVEL_RESERVED_BITS,
+    DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT,
+    EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT,
+    EXT_HOVER_PAINT, EXT_IMAGE, EXT_MORE, EXT_MORE_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE,
+    EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
+    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT,
+    EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH,
+    FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK,
+    IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH,
+    IMAGE_SOURCE_SHIFT, IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_SIDE_BLOCK_END,
+    LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL,
+    LAYOUT_NO_SELECT, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
+    LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
+    MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_WORDS, MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE,
+    MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
+    PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER_HOVER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION,
+    ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_MASK,
+    WATCH_SCROLL, WATCH_SHIFT, count_ext_record_words, count_ext_words_before, count_first_mask_words, read_link_block,
 };
 use nak_abi::frame::{
-    DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext,
-    WATCH_FLAG_VISIBLE, WatchEntry, is_in_valid_range, max_watch_entries,
+    DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext, WATCH_FLAG_VISIBLE, WatchEntry,
+    is_in_valid_range, max_watch_entries,
 };
 use nak_abi::icon;
 use nak_abi::nak_file::{MAX_FRAME_ARENA_SIZE, MAX_TITLE_SIZE, is_forbidden_metadata_char};
@@ -99,8 +93,7 @@ const MIN_CHARS_BEFORE_ELLIPSIS: usize = 3;
 const LINEAR_SENT_WATCHES: usize = 32;
 const BASELINE_CROSS: u32 = ALIGN_BASELINE << CROSS_ALIGN_SHIFT;
 // The bits of `layout_flags` this Host does not lay out yet, and the bits of the Host
-const UNSUPPORTED_LAYOUT_BITS: u32 =
-    LAYOUT_HEIGHT_PERMILLE | LAYOUT_HOST_VIRTUAL | LAYOUT_HOST_SIZED;
+const UNSUPPORTED_LAYOUT_BITS: u32 = LAYOUT_HEIGHT_PERMILLE | LAYOUT_HOST_VIRTUAL | LAYOUT_HOST_SIZED;
 // Bit 28 marks on the working copy an element that a compaction hides, the bit the guest set as `LAYOUT_OPTIONAL` before
 // Pass 0 moved it into `CapturedFrame::optionals`
 const HOST_HIDDEN: u32 = LAYOUT_OPTIONAL;
@@ -116,22 +109,16 @@ const MARK_CQ_BOUNDARY: u8 = 1 << 5;
 // A node the walk of the minimum widths finished in this solve, so another walk of the solve takes it as it is
 const MARK_MIN_DONE: u8 = 1 << 6;
 // The bits of an optional element whose width does not come from its content, so hiding it does not give the row any width back
-const REFUSED_OPTIONAL_BITS: u32 =
-    PLACEMENT_MASK | LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE | LAYOUT_HOST_VIRTUAL;
+const REFUSED_OPTIONAL_BITS: u32 = PLACEMENT_MASK | LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE | LAYOUT_HOST_VIRTUAL;
 // The bits of a node whose width a compaction of its children does not change, where the marks of an optional element stop
-const COMPACT_BOUNDARY_BITS: u32 = LAYOUT_WIDTH_PERMILLE
-    | LAYOUT_EXPAND_W
-    | LAYOUT_SCROLL_X
-    | LAYOUT_HOST_VIRTUAL
-    | LEAF_KIND_MASK
-    | OVERLAY;
+const COMPACT_BOUNDARY_BITS: u32 =
+    LAYOUT_WIDTH_PERMILLE | LAYOUT_EXPAND_W | LAYOUT_SCROLL_X | LAYOUT_HOST_VIRTUAL | LEAF_KIND_MASK | OVERLAY;
 // The bits of `dir_and_level` this Host refuses, the high bit of the direction for `DIR_RTL` and `DIR_AUTO` and the
 // reserved bits
 const UNSUPPORTED_DIR_AND_LEVEL_BITS: u8 = DIR_RTL | DIR_AND_LEVEL_RESERVED_BITS;
 // The bits of an element that Pass 0 handles out of the loop of the texts, a leaf kind, a scroll, the stick to the bottom,
 // a sticky axis, which a top layer sets too, and `LAYOUT_OPTIONAL`
-const MARKED_ELEMENT_BITS: u32 =
-    LEAF_KIND_MASK | SCROLL_BITS | LAYOUT_STICK_TO_BOTTOM | STICKY_BITS | LAYOUT_OPTIONAL;
+const MARKED_ELEMENT_BITS: u32 = LEAF_KIND_MASK | SCROLL_BITS | LAYOUT_STICK_TO_BOTTOM | STICKY_BITS | LAYOUT_OPTIONAL;
 // @SECURITY Every value of the ABI this Host does not implement fails the frame, so a guest built for a newer Host never
 // runs here with a part of its layout dropped. The container modes, the leaf kinds, the roles and the heading levels are
 // numbered in the order Hosts implement them, so the highest value of each covers what this Host lays out. Every main
@@ -156,10 +143,7 @@ static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
         A11Y_TIP_WHEN_CUT,
     ),
     element_bytes(
-        CONTAINER_WRAP_COLUMNS
-            | BASELINE_CROSS
-            | WATCH_SCROLL << WATCH_SHIFT
-            | LEAF_PIXELS << LEAF_KIND_SHIFT,
+        CONTAINER_WRAP_COLUMNS | BASELINE_CROSS | WATCH_SCROLL << WATCH_SHIFT | LEAF_PIXELS << LEAF_KIND_SHIFT,
         0,
         MAX_ROLE,
         MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT,
@@ -167,8 +151,7 @@ static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
     ),
 );
 const WATCH_BYTE: usize = mem::offset_of!(UiElement, layout_flags) + (WATCH_SHIFT / 8) as usize;
-const CROSS_ALIGN_BYTE: usize =
-    mem::offset_of!(UiElement, layout_flags) + (CROSS_ALIGN_SHIFT / 8) as usize;
+const CROSS_ALIGN_BYTE: usize = mem::offset_of!(UiElement, layout_flags) + (CROSS_ALIGN_SHIFT / 8) as usize;
 const TIP_WHEN_CUT_BYTE: usize =
     mem::offset_of!(UiElement, a11y_flags) + (A11Y_TIP_WHEN_CUT.trailing_zeros() / 8) as usize;
 const MAX_MASONRY_COLS: usize = 16;
@@ -194,7 +177,8 @@ const OFFSET_PERMILLE_BITS: u32 = EXT_OFFSET_X_PERMILLE | EXT_OFFSET_Y_PERMILLE;
 // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of text, so a `.nak` that aliases
 // 10,000 elements onto one multi-MB string cannot turn Passes 1, 3 and 4 into gigabytes of glyph work.
 const MAX_TEXT_BYTES: usize = MAX_FRAME_ARENA_SIZE as usize;
-// The bound of every size and position the solver stores. Three of them and the paddings of an element add up inside `i32`, and the page of 10,000 dashboard cards is 604,570 px
+// The bound of every size and position the solver stores. Three of them and the paddings of an element add up inside
+// `i32`, and the page of 10,000 dashboard cards is 604,570 px
 const MAX_PX: i32 = 1 << 29;
 const CARET_WIDTH_PX: u32 = 1;
 const FOCUS_RING_COLOR: u32 = Theme::MOCHA.primary;
@@ -227,8 +211,7 @@ const _: () = assert!(
     "the widest text a frame can hold stays far below i64::MAX in 26.6 units"
 );
 const _: () = assert!(
-    (MAX_FRAME_ARENA_SIZE as i64 / size_of::<UiElement>() as i64) * (i32::MAX as i64)
-        < i64::MAX / 4,
+    (MAX_FRAME_ARENA_SIZE as i64 / size_of::<UiElement>() as i64) * (i32::MAX as i64) < i64::MAX / 4,
     "the stored sizes of all the elements a frame can hold add up far below i64::MAX"
 );
 const _: () = assert!(
@@ -340,7 +323,8 @@ impl ClipRect {
         }
     }
 
-    /// Computes `x + w` and `y + h` in `i64` and clamps every edge into `i32`, for a box placed from a text whose pen or scroll can pass `i32`.
+    /// Computes `x + w` and `y + h` in `i64` and clamps every edge into `i32`, for a box placed from a text whose
+    /// pen or scroll can pass `i32`.
     #[inline]
     const fn from_rect_i64(x: i64, y: i64, w: i64, h: i64) -> Self {
         Self {
@@ -353,10 +337,7 @@ impl ClipRect {
 
     #[inline]
     const fn contains_rect(self, rect: Self) -> bool {
-        rect.min_x >= self.min_x
-            && rect.min_y >= self.min_y
-            && rect.max_x <= self.max_x
-            && rect.max_y <= self.max_y
+        rect.min_x >= self.min_x && rect.min_y >= self.min_y && rect.max_x <= self.max_x && rect.max_y <= self.max_y
     }
 }
 
@@ -553,10 +534,7 @@ impl fmt::Display for LayoutError {
             Self::InvalidUtf8 { index } => {
                 write!(f, "the text of element {index} is no valid UTF-8")
             }
-            Self::TextScratchOverflow => write!(
-                f,
-                "the texts of the frame pass the limit of {MAX_TEXT_BYTES} bytes"
-            ),
+            Self::TextScratchOverflow => write!(f, "the texts of the frame pass the limit of {MAX_TEXT_BYTES} bytes"),
             Self::InvalidPixels {
                 index,
                 src_w,
@@ -587,10 +565,7 @@ impl fmt::Display for LayoutError {
                 f,
                 "the ext record of element {index} is malformed, moves an element in the flow by an offset, holds the fit, the sampling or the opacity of a picture on an element other than a picture, or sets a reserved bit of a link block"
             ),
-            Self::InvalidExtTable {
-                ext_offset,
-                ext_count,
-            } => write!(
+            Self::InvalidExtTable { ext_offset, ext_count } => write!(
                 f,
                 "the ext table of {ext_count} words at {ext_offset:#010x} is unaligned, too long or outside the readable memory of the guest"
             ),
@@ -612,10 +587,7 @@ impl fmt::Display for LayoutError {
                 f,
                 "the title of {len} bytes at {offset:#010x} is too long or lies outside the readable memory of the guest"
             ),
-            Self::InvalidTitleUtf8 => write!(
-                f,
-                "the title is no valid UTF-8 or holds a control character"
-            ),
+            Self::InvalidTitleUtf8 => write!(f, "the title is no valid UTF-8 or holds a control character"),
             Self::InvalidWatch { index, reason } => match reason {
                 IdRefusal::Zero => write!(f, "element {index} watches its box with the id 0"),
                 IdRefusal::Disabled => {
@@ -633,10 +605,9 @@ impl fmt::Display for LayoutError {
             Self::InvalidScroll { index, reason } => match reason {
                 IdRefusal::Zero => write!(f, "element {index} scrolls with the id 0"),
                 IdRefusal::Disabled => write!(f, "element {index} scrolls with DISABLED_ID"),
-                IdRefusal::Repeated | IdRefusal::TooMany => write!(
-                    f,
-                    "element {index} scrolls with the id of another scroll container"
-                ),
+                IdRefusal::Repeated | IdRefusal::TooMany => {
+                    write!(f, "element {index} scrolls with the id of another scroll container")
+                }
             },
             Self::InvalidTopLayer { index, reason } => match reason {
                 IdRefusal::Zero => write!(f, "element {index} is a top layer with the id 0"),
@@ -644,10 +615,7 @@ impl fmt::Display for LayoutError {
                     write!(f, "element {index} is a top layer with DISABLED_ID")
                 }
             },
-            Self::InvalidSqeList {
-                sqe_offset,
-                sqe_count,
-            } => write!(
+            Self::InvalidSqeList { sqe_offset, sqe_count } => write!(
                 f,
                 "the request list of {sqe_count} entries at {sqe_offset:#010x} has a zero count at a non-zero offset, is unaligned, exceeds {MAX_SQES} entries, or lies outside readable guest memory"
             ),
@@ -693,9 +661,17 @@ impl LayoutError {
 }
 
 // @PERF A solve never zeroes the scratch, which grows only for a frame with more elements than any before it
-// @INVARIANT Pass 2 resets the three sums that Pass 3 adds into. Measure writes every size field and place writes every position, cursor, line, clip and selection field before the same part reads it, so a part that a solve skips leaves what it wrote for the same inputs
-// @PERF Every solve walks this table for every element, so its sizes and positions stay `i32` and an element takes 84 bytes. A field widened to `i64` brings back the memory traffic, and a clamp added to a hot loop costs two compares and two moves per store, which on the 10,000 card dashboard ate the whole gain
-// @INVARIANT Every stored size lies between 0 and `MAX_PX`, every cursor between `-2 * MAX_PX` and `MAX_PX`, and every position at most one size past the cursor it comes from, so the sums of the hot loops stay inside `i32` with no clamp. A cursor, a sum of children and a height gather many values and are cut when they are stored, at `MAX_PX`, or at `i32::MAX` for the used width of Pass 1. A sum cut there holds for its sign only, so a reader that needs the exact sum adds it again in `i64`
+// @INVARIANT Pass 2 resets the three sums that Pass 3 adds into. Measure writes every size field and place writes
+// every position, cursor, line, clip and selection field before the same part reads it, so a part that a solve skips
+// leaves what it wrote for the same inputs
+// @PERF Every solve walks this table for every element, so its sizes and positions stay `i32` and an element takes
+// 84 bytes. A field widened to `i64` brings back the memory traffic, and a clamp added to a hot loop costs two
+// compares and two moves per store, which on the 10,000 card dashboard ate the whole gain
+// @INVARIANT Every stored size lies between 0 and `MAX_PX`, every cursor between `-2 * MAX_PX` and `MAX_PX`, and every
+// position at most one size past the cursor it comes from, so the sums of the hot loops stay inside `i32` with no
+// clamp. A cursor, a sum of children and a height gather many values and are cut when they are stored, at `MAX_PX`,
+// or at `i32::MAX` for the used width of Pass 1. A sum cut there holds for its sign only, so a reader that needs the
+// exact sum adds it again in `i64`
 // @PERF `repr(C)` keeps the written order, so the positions, sizes and cursors that place reads for every child share the
 // first 64 bytes, and the clip and the two flags follow them
 #[rustfmt::skip]
@@ -833,7 +809,8 @@ pub struct TextHit {
     pub is_on_line: bool,
 }
 
-/// The text input with focus as the solver draws it, with the caret and the anchor as byte offsets into its text and its scroll in pixels, which keeps the caret in sight while `follows_caret` holds.
+/// The text input with focus as the solver draws it, with the caret and the anchor as byte offsets into its text
+/// and its scroll in pixels, which keeps the caret in sight while `follows_caret` holds.
 #[rustfmt::skip]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct FocusedField {
@@ -1008,12 +985,7 @@ impl CapturedFrame {
             elements.extend(logical_elements.iter().map(|elem| {
                 if (elem.0.layout_flags & LAYOUT_HOST_SIZED) != 0 {
                     has_sizing = true;
-                    write_scaled_sizing_block(
-                        logical_ext_words,
-                        ext_words,
-                        elem.0.ext_idx,
-                        scale_permille,
-                    );
+                    write_scaled_sizing_block(logical_ext_words, ext_words, elem.0.ext_idx, scale_permille);
                 }
                 CacheAlignedElement(scale_element(&elem.0, scale_permille))
             }));
@@ -1051,8 +1023,10 @@ impl CapturedFrame {
         self.scale_permille = scale_permille;
     }
 
-    /// Pass 0. Snapshots the frame, validates the DAG order, the axis flags, every slice, every ext record and the ids of the watched elements, and copies the UTF-8 text, the RGBA pixels, the ext table and the title into Host memory.
-    /// `viewport` is the width and the height the Host built the frame at, from the `FrameContext` the Host kept.
+    /// Pass 0. Snapshots the frame, validates the DAG order, the axis flags, every slice, every ext record and the ids
+    /// of the watched elements, and copies the UTF-8 text, the RGBA pixels, the ext table and the title into Host
+    /// memory. `viewport` is the width and the height the Host built the frame at, from the
+    /// `FrameContext` the Host kept.
     pub fn capture_and_validate_pass0(
         &mut self,
         arena: &GuestArena,
@@ -1064,11 +1038,13 @@ impl CapturedFrame {
         let result = self.validate_pass0(arena, viewport, images, sqes, &mut text_bytes);
         if result.is_err() {
             cold_path();
-            // @INVARIANT A text input names its element by index, so a failed frame keeps no record and a swap moves the records together with their elements
+            // @INVARIANT A text input names its element by index, so a failed frame keeps no record and a swap moves
+            // the records together with their elements
             self.clear();
             images.clear();
             text_bytes.clear();
-            // `validate_pass0` moves the text into `text_scratch` as its last step, so a failed frame hands its bytes back here, and once cleared they keep their allocation
+            // `validate_pass0` moves the text into `text_scratch` as its last step, so a failed frame hands its
+            // bytes back here, and once cleared they keep their allocation
             self.text_scratch = String::from_utf8(text_bytes).unwrap_or_default();
         }
         result
@@ -1193,12 +1169,7 @@ impl CapturedFrame {
             self.ext_words.clear();
             ctx.ext_offset == 0
         } else {
-            arena.read_ext_words(
-                ctx.ext_offset,
-                ctx.ext_count,
-                readable_tail,
-                &mut self.ext_words,
-            )
+            arena.read_ext_words(ctx.ext_offset, ctx.ext_count, readable_tail, &mut self.ext_words)
         };
         if !has_ext_table {
             cold_path();
@@ -1265,19 +1236,17 @@ impl CapturedFrame {
                 cold_path();
                 return Err(self.order_first_error(index, error));
             }
-            ElementsRead::Visited {
-                is_supported,
-                largest,
-            } => {
+            ElementsRead::Visited { is_supported, largest } => {
                 if !is_supported {
                     cold_path();
                     let elements = self.elements();
                     return Err(
-                        (self.find_unsupported_element(0..elements.len(), elements.len()))
-                            .unwrap_or(LayoutError::UnsupportedLayoutFlags {
+                        (self.find_unsupported_element(0..elements.len(), elements.len())).unwrap_or(
+                            LayoutError::UnsupportedLayoutFlags {
                                 index: 0,
                                 flags: elements[0].layout_flags,
-                            }),
+                            },
+                        ),
                     );
                 }
                 self.watched.clear();
@@ -1303,11 +1272,7 @@ impl CapturedFrame {
 
         // @INVARIANT The Host finds the text input with focus by its id, so two fields of one frame never share an id
         self.text_inputs.sort_unstable_by_key(|input| input.id);
-        if let Some(pair) = self
-            .text_inputs
-            .windows(2)
-            .find(|pair| pair[0].id == pair[1].id)
-        {
+        if let Some(pair) = self.text_inputs.windows(2).find(|pair| pair[0].id == pair[1].id) {
             cold_path();
             return Err(LayoutError::InvalidTextInput {
                 index: pair[0].index.max(pair[1].index),
@@ -1413,8 +1378,7 @@ impl CapturedFrame {
         let mut shapes_widths = false;
         for sized in &self.view_sized {
             let elem = &mut self.elements[sized.index as usize].0;
-            let [w, h] =
-                [0, 1].map(|axis| calculate_view_length(viewport[axis], sized.permille[axis]));
+            let [w, h] = [0, 1].map(|axis| calculate_view_length(viewport[axis], sized.permille[axis]));
             if sized.permille[0] != 0 {
                 shapes_widths |= elem.width != w;
                 elem.width = w;
@@ -1461,21 +1425,15 @@ impl CapturedFrame {
             LayoutError::InvalidRootParent(_) | LayoutError::InvalidParentIdx { .. }
         );
         let end = if is_parent_error { index } else { index + 1 };
-        self.find_unsupported_element(0..end, index)
-            .unwrap_or(error)
+        self.find_unsupported_element(0..end, index).unwrap_or(error)
     }
 
     #[cold]
     #[inline(never)]
-    fn find_unsupported_element(
-        &self,
-        range: Range<usize>,
-        visited_end: usize,
-    ) -> Option<LayoutError> {
+    fn find_unsupported_element(&self, range: Range<usize>, visited_end: usize) -> Option<LayoutError> {
         range.into_iter().find_map(|index| {
             let written = self.restore_guest_element(index, index < visited_end);
-            (!ELEMENT_CHECK.passes(&written))
-                .then(|| LayoutError::from_unsupported_element(index, &written))
+            (!ELEMENT_CHECK.passes(&written)).then(|| LayoutError::from_unsupported_element(index, &written))
         })
     }
 
@@ -1493,9 +1451,7 @@ impl CapturedFrame {
         };
         let mut written = *elem;
         if (mask & (EXT_SIZING | EXT_IMAGE)) != 0
-            || (is_visited
-                && ((elem.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF
-                    || is_top_layer(elem.layout_flags)))
+            || (is_visited && ((elem.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF || is_top_layer(elem.layout_flags)))
         {
             written.layout_flags &= !LAYOUT_HOST_SIZED;
         }
@@ -1519,8 +1475,7 @@ impl CapturedFrame {
     fn find_invalid_text(&self, text_bytes: &[u8]) -> usize {
         let is_invalid = |(elem, &start): (&UiElement, &u32)| {
             let range = start as usize..start as usize + elem.text_len as usize;
-            (elem.layout_flags & LEAF_KIND_MASK) != PIXELS_LEAF
-                && str::from_utf8(&text_bytes[range]).is_err()
+            (elem.layout_flags & LEAF_KIND_MASK) != PIXELS_LEAF && str::from_utf8(&text_bytes[range]).is_err()
         };
         let mut texts = self.elements().iter().zip(&self.snap_text_offsets);
         texts.position(is_invalid).unwrap_or_default()
@@ -1535,11 +1490,7 @@ impl CapturedFrame {
     }
 
     fn find_block_scale(&self, index: usize) -> u16 {
-        if self
-            .device_px_elements
-            .binary_search(&(index as u32))
-            .is_ok()
-        {
+        if self.device_px_elements.binary_search(&(index as u32)).is_ok() {
             DEFAULT_SCALE_PERMILLE
         } else {
             self.scale_permille()
@@ -1565,9 +1516,7 @@ impl CapturedFrame {
         let size_word = match size_word {
             0 => {
                 let at = self.snap_text_offsets[index] as usize;
-                self.encoded_pictures
-                    .get(at)
-                    .map_or(0, |picture| picture.size_word)
+                self.encoded_pictures.get(at).map_or(0, |picture| picture.size_word)
             }
             size_word => size_word,
         };
@@ -1729,11 +1678,7 @@ impl LayoutSolver {
     }
 
     pub fn find_text_input(&self, id: u64) -> Option<TextInput> {
-        self.frame
-            .text_inputs
-            .iter()
-            .copied()
-            .find(|input| input.id == id)
+        self.frame.text_inputs.iter().copied().find(|input| input.id == id)
     }
 
     /// The text the guest wrote, which for a password differs from its frame text of bullets.
@@ -1769,9 +1714,7 @@ impl LayoutSolver {
                 None => {
                     group_stops.insert(group, (priority, stop.id));
                 }
-                Some(entry)
-                    if priority > entry.0 || (priority == 1 && entry.0 == 1 && is_backward) =>
-                {
+                Some(entry) if priority > entry.0 || (priority == 1 && entry.0 == 1 && is_backward) => {
                     *entry = (priority, stop.id);
                 }
                 Some(_) => {}
@@ -1780,11 +1723,8 @@ impl LayoutSolver {
         let stops: Vec<u64> = focusables
             .into_iter()
             .filter(|stop| {
-                stop.radio_group.is_none_or(|group| {
-                    group_stops
-                        .get(&group)
-                        .is_some_and(|&(_, stop_id)| stop_id == stop.id)
-                })
+                stop.radio_group
+                    .is_none_or(|group| group_stops.get(&group).is_some_and(|&(_, stop_id)| stop_id == stop.id))
             })
             .map(|stop| stop.id)
             .collect();
@@ -1817,10 +1757,7 @@ impl LayoutSolver {
     /// inside a radio group in the focus scope.
     pub fn find_radio_group_step(&self, focused_id: u64, is_backward: bool) -> Option<(u64, bool)> {
         let focusables = self.collect_focusables();
-        let group = focusables
-            .iter()
-            .find(|stop| stop.id == focused_id)?
-            .radio_group?;
+        let group = focusables.iter().find(|stop| stop.id == focused_id)?.radio_group?;
         let radios: Vec<(u64, bool)> = focusables
             .into_iter()
             .filter(|stop| stop.radio_group == Some(group))
@@ -1847,9 +1784,8 @@ impl LayoutSolver {
             if !is_focusable(elem) || lies_in(&hidden, index) || !seen.insert(elem.id) {
                 continue;
             }
-            let radio_group = is_radio(elem).then(|| {
-                find_nearest_ancestor_role(elements, scope.start, index, ROLE_RADIO_GROUP)
-            });
+            let radio_group =
+                is_radio(elem).then(|| find_nearest_ancestor_role(elements, scope.start, index, ROLE_RADIO_GROUP));
             stops.push(FocusableStop {
                 id: elem.id,
                 radio_group: radio_group.flatten(),
@@ -1866,17 +1802,11 @@ impl LayoutSolver {
             return None;
         }
         let LayoutNodeScratch {
-            x,
-            y,
-            w,
-            h,
-            clip_rect,
-            ..
+            x, y, w, h, clip_rect, ..
         } = self.scratch[index];
         let scale_permille = self.frame.scale_permille();
         let ring_width = to_device_size(FOCUS_RING_WIDTH, scale_permille).min(u8::MAX.into()) as u8;
-        let reach =
-            to_device_size(FOCUS_RING_GAP_PX, scale_permille) as i32 + i32::from(ring_width);
+        let reach = to_device_size(FOCUS_RING_GAP_PX, scale_permille) as i32 + i32::from(ring_width);
         let [ring_x, ring_y, ring_w, ring_h] = [x - reach, y - reach, w + 2 * reach, h + 2 * reach];
         let ring_rect = ClipRect::from_rect(ring_x, ring_y, ring_w, ring_h);
         // @INVARIANT An edge of the box an ancestor cut clips the ring there, and every other edge lets the ring reach past
@@ -1911,8 +1841,7 @@ impl LayoutSolver {
         let ring = UiElement {
             border_color: FOCUS_RING_COLOR,
             border_width: ring_width,
-            corner_radius: (self.frame.elements()[index].corner_radius)
-                .saturating_add(reach as u16),
+            corner_radius: (self.frame.elements()[index].corner_radius).saturating_add(reach as u16),
             ..UiElement::default()
         };
         Some(build_box_primitive(
@@ -2069,7 +1998,8 @@ impl LayoutSolver {
         mem::swap(&mut self.frame, frame);
     }
 
-    /// Leaves the frame unsolved, so the next `solve` runs every part again and no reader finds the nodes, the visible elements, the field or the caret of the solve before.
+    /// Leaves the frame unsolved, so the next `solve` runs every part again and no reader finds the nodes, the visible
+    /// elements, the field or the caret of the solve before.
     pub(crate) fn forget_solve(&mut self) {
         if self.compact.is_dirty() {
             self.restore_compacted();
@@ -2087,16 +2017,21 @@ impl LayoutSolver {
         self.margin_pictures.clear();
         self.wanted_path_slots.clear();
         self.kept_path_slots.clear();
-        // @INVARIANT The lines of a field cut the text of the frame they were solved in, so a frame left unsolved drops the solved field and its caret
+        // @INVARIANT The lines of a field cut the text of the frame they were solved in, so a frame left unsolved
+        // drops the solved field and its caret
         self.solved_field = None;
         self.solved_caret = None;
     }
 
-    /// Lays out the validated snapshot and writes its visible `GpuPrimitive`s into `out_primitives` until it is full, with zero heap allocations once `scratch` is warm.
-    /// A part runs only when its inputs changed since it last ran. Pass 1 runs for a new frame, when a preedit is composed now or was in the last solve, and for another size of the View that changes a width that follows the View, `measure_widths` and `measure_heights` for another size of the View, and `place_elements` for another rect or clamped scroll, so a solve that moves the pointer, the selection or the caret hit tests and emits over the visible elements.
-    /// The text input named by `focused_field` gets its caret, its selection and a scroll that keeps the caret inside the field while `follows_caret` holds.
-    /// A picture leaves a primitive that draws its box with no pixels, which `place_images` points at the GPU image of its
-    /// pixels.
+    /// Lays out the validated snapshot and writes its visible `GpuPrimitive`s into `out_primitives` until it is full,
+    /// with zero heap allocations once `scratch` is warm. A part runs only when its inputs changed since it last ran.
+    /// Pass 1 runs for a new frame, when a preedit is composed now or was in the last solve, and for another size of
+    /// the View that changes a width that follows the View, `measure_widths` and `measure_heights` for another size
+    /// of the View, and `place_elements` for another rect or clamped scroll, so a solve that moves the pointer, the
+    /// selection or the caret hit tests and emits over the visible elements. The text input named by `focused_field`
+    /// gets its caret, its selection and a scroll that keeps the caret inside the field while `follows_caret` holds. A
+    /// picture leaves a primitive that draws its box with no pixels, which `place_images` points at the GPU image
+    /// of its pixels.
     pub fn solve(
         &mut self,
         view_rect: ClipRect,
@@ -2181,9 +2116,7 @@ impl LayoutSolver {
         if !self.frame.top_layers.is_empty() {
             self.prepare_top_layers(measure_key);
         }
-        if !self.frame.view_sized.is_empty()
-            && (runs_pass1 || self.measure_key != Some(measure_key))
-        {
+        if !self.frame.view_sized.is_empty() && (runs_pass1 || self.measure_key != Some(measure_key)) {
             runs_pass1 |= self.frame.resolve_view_lengths(measure_key);
         }
         if runs_pass1 {
@@ -2240,8 +2173,7 @@ impl LayoutSolver {
                 self.place_elements::<false>(place_key);
             }
             if !self.frame.scroll_containers.is_empty() || scrolls.target().is_some() {
-                applied =
-                    self.anchor_scroll_containers(scrolls, has_measured, place_key, focused_field);
+                applied = self.anchor_scroll_containers(scrolls, has_measured, place_key, focused_field);
             }
             self.place_key = Some(place_key);
         }
@@ -2366,8 +2298,7 @@ impl LayoutSolver {
         } = &mut self.frame;
         let mut has_changed = false;
         for path in path_pictures.iter() {
-            let target = (path.target)
-                .map(|[start, len]| &text_scratch[start as usize..(start + len) as usize]);
+            let target = (path.target).map(|[start, len]| &text_scratch[start as usize..(start + len) as usize]);
             let (id, size_word) = find(target);
             let picture = &mut encoded_pictures[path.slot as usize];
             if (picture.id, picture.size_word) != (id, size_word) {
@@ -2415,29 +2346,20 @@ impl LayoutSolver {
     // slower at 64 bytes per element than at 56
     pub fn find_hot_index(&self, mouse_x: i32, mouse_y: i32) -> Option<usize> {
         self.find_topmost_visible(|index, node| {
-            node.clip_rect.contains(mouse_x, mouse_y)
-                && takes_pointer(&self.frame.elements()[index])
+            node.clip_rect.contains(mouse_x, mouse_y) && takes_pointer(&self.frame.elements()[index])
         })
     }
 
     pub fn find_link(&self, index: usize) -> Option<Result<&str, InvalidTarget>> {
         let links = &self.frame.links;
-        let at = links
-            .binary_search_by_key(&(index as u32), |link| link.index)
-            .ok()?;
+        let at = links.binary_search_by_key(&(index as u32), |link| link.index).ok()?;
         Some(match links[at].target {
-            LinkTarget::Valid { start, len } => {
-                Ok(&self.frame.text_scratch[start as usize..(start + len) as usize])
-            }
+            LinkTarget::Valid { start, len } => Ok(&self.frame.text_scratch[start as usize..(start + len) as usize]),
             LinkTarget::Invalid(reason) => Err(reason),
         })
     }
 
-    pub fn find_link_at(
-        &self,
-        mouse_x: i32,
-        mouse_y: i32,
-    ) -> Option<(usize, Result<&str, InvalidTarget>)> {
+    pub fn find_link_at(&self, mouse_x: i32, mouse_y: i32) -> Option<(usize, Result<&str, InvalidTarget>)> {
         let index = self.find_hot_index(mouse_x, mouse_y)?;
         Some((index, self.find_link(index)?))
     }
@@ -2563,7 +2485,8 @@ impl LayoutSolver {
         })
     }
 
-    /// The byte of the text input `field_id` nearest to the pointer, or the start of the glyph under it while `picks_glyph_cell` holds, on the last line that starts above it, with the scroll of the last solve.
+    /// The byte of the text input `field_id` nearest to the pointer, or the start of the glyph under it while
+    /// `picks_glyph_cell` holds, on the last line that starts above it, with the scroll of the last solve.
     pub fn hit_test_input_byte(
         &self,
         field_id: u64,
@@ -2637,18 +2560,17 @@ impl LayoutSolver {
 
     /// The View rect of the last solve, whose origin the node rects of that solve start from.
     pub fn get_solved_view_rect(&self) -> ClipRect {
-        self.place_key
-            .map_or_else(ClipRect::default, |placed| placed.view_rect)
+        self.place_key.map_or_else(ClipRect::default, |placed| placed.view_rect)
     }
 
     /// The scroll in pixels the last solve gave the text input with focus, which the Host keeps for the next one.
     pub fn get_field_scroll(&self) -> [i32; 2] {
-        self.solved_field.map_or([0, 0], |field| {
-            [field.scroll_x, field.scroll_y].map(clamp_to_i32)
-        })
+        self.solved_field
+            .map_or([0, 0], |field| [field.scroll_x, field.scroll_y].map(clamp_to_i32))
     }
 
-    /// How far the text input with focus can scroll on each axis, in pixels. A field of one line scrolls sideways and a wrapping field scrolls its lines, so one of the two is 0.
+    /// How far the text input with focus can scroll on each axis, in pixels. A field of one line scrolls sideways
+    /// and a wrapping field scrolls its lines, so one of the two is 0.
     pub fn get_field_max_scroll(&self) -> [i32; 2] {
         self.solved_field.map_or([0, 0], |field| {
             [field.max_scroll_x, field.max_scroll_y].map(clamp_to_i32)
@@ -2696,9 +2618,7 @@ impl LayoutSolver {
         let elements = self.frame.elements();
         // A modal inside a top layer the last solve hid traps no focus
         let Some(modal) = (elements.iter().enumerate()).rposition(|(index, elem)| {
-            (elem.a11y_flags & A11Y_MODAL) != 0
-                && (elem.layout_flags & HOST_HIDDEN) == 0
-                && !lies_in(hidden, index)
+            (elem.a11y_flags & A11Y_MODAL) != 0 && (elem.layout_flags & HOST_HIDDEN) == 0 && !lies_in(hidden, index)
         }) else {
             return 0..elements.len();
         };
@@ -2711,12 +2631,7 @@ impl LayoutSolver {
     }
 
     // The element of `find_focusable_index` inside `scope`, with `hidden` the subtrees of the top layers the last solve hid
-    fn find_focusable_index_in(
-        &self,
-        scope: Range<usize>,
-        hidden: &[Range<usize>],
-        id: u64,
-    ) -> Option<usize> {
+    fn find_focusable_index_in(&self, scope: Range<usize>, hidden: &[Range<usize>], id: u64) -> Option<usize> {
         let start = scope.start;
         // @PERF Only a match is looked up in the hidden subtrees, so a frame with no top layer pays the scan of the ids
         (self.frame.elements()[scope].iter())
@@ -2725,7 +2640,9 @@ impl LayoutSolver {
             .map(|(at, _)| start + at)
     }
 
-    // @INVARIANT A new frame zeroes the count of solved nodes and the scratch keeps the geometry of earlier frames, so every reader outside a solve indexes the scratch through this slice and an index on a frame that was not solved fails
+    // @INVARIANT A new frame zeroes the count of solved nodes and the scratch keeps the geometry of earlier frames, so
+    // every reader outside a solve indexes the scratch through this slice and an index on a frame that
+    // was not solved fails
     fn get_solved_nodes(&self) -> &[LayoutNodeScratch] {
         &self.scratch[..self.solved_node_count]
     }
@@ -2743,8 +2660,7 @@ impl LayoutSolver {
         !text.is_empty()
             && !self.get_solved_nodes()[index].no_select
             && !text.starts_with(|ch| {
-                (nak_abi::icon::CLOSE as u32..nak_abi::icon::CLOSE as u32 + icon::COUNT)
-                    .contains(&u32::from(ch))
+                (nak_abi::icon::CLOSE as u32..nak_abi::icon::CLOSE as u32 + icon::COUNT).contains(&u32::from(ch))
             })
     }
 
@@ -2756,10 +2672,7 @@ impl LayoutSolver {
         .is_some_and(|index| self.get_solved_nodes()[index].no_select)
     }
 
-    fn find_topmost_visible(
-        &self,
-        is_hit: impl Fn(usize, &LayoutNodeScratch) -> bool,
-    ) -> Option<usize> {
+    fn find_topmost_visible(&self, is_hit: impl Fn(usize, &LayoutNodeScratch) -> bool) -> Option<usize> {
         let solved_nodes = self.get_solved_nodes();
         self.paint_indices()
             .iter()
@@ -2768,12 +2681,7 @@ impl LayoutSolver {
             .find(|&index| is_hit(index, &solved_nodes[index]))
     }
 
-    fn find_selectable_text_at(
-        &self,
-        mouse_x: i32,
-        mouse_y: i32,
-        metrics: &mut impl FontMetrics,
-    ) -> Option<usize> {
+    fn find_selectable_text_at(&self, mouse_x: i32, mouse_y: i32, metrics: &mut impl FontMetrics) -> Option<usize> {
         let visible = &self.visible_indices;
         let empty = HitTreeNode {
             is_text: false,
@@ -2786,9 +2694,8 @@ impl LayoutSolver {
             let index = visible[position] as usize;
             if self.is_element_selectable(index) && self.has_visible_line(index, metrics) {
                 nodes[position].is_text = true;
-                nodes[position].nearest_text_distance = self
-                    .get_node_rect(index)
-                    .calculate_distance_squared(mouse_x, mouse_y);
+                nodes[position].nearest_text_distance =
+                    self.get_node_rect(index).calculate_distance_squared(mouse_x, mouse_y);
             }
             let node = nodes[position];
             if !node.holds_text() {
@@ -2799,15 +2706,12 @@ impl LayoutSolver {
             };
             nodes[position].next_sibling = nodes[parent].first_child;
             nodes[parent].first_child = Some(position as u32);
-            nodes[parent].nearest_text_distance = nodes[parent]
-                .nearest_text_distance
-                .min(node.nearest_text_distance);
+            nodes[parent].nearest_text_distance = nodes[parent].nearest_text_distance.min(node.nearest_text_distance);
         }
         let start = self.find_topmost_visible(|index, node| {
             let elem = &self.frame.elements()[index];
             let is_filled = is_pixels(elem.layout_flags) || (elem.bg_color & 0xFF) != 0;
-            (takes_pointer(elem) || elem.text_len > 0 || is_filled)
-                && node.clip_rect.contains(mouse_x, mouse_y)
+            (takes_pointer(elem) || elem.text_len > 0 || is_filled) && node.clip_rect.contains(mouse_x, mouse_y)
         });
         let mut position = start
             .and_then(|index| visible.binary_search(&(index as u32)).ok())
@@ -2829,10 +2733,8 @@ impl LayoutSolver {
         mouse_y: i32,
     ) -> Option<usize> {
         let children = || {
-            iter::successors(nodes[parent].first_child, |&child| {
-                nodes[child as usize].next_sibling
-            })
-            .map(|child| child as usize)
+            iter::successors(nodes[parent].first_child, |&child| nodes[child as usize].next_sibling)
+                .map(|child| child as usize)
         };
         let element_of = |position: usize| self.visible_indices[position] as usize;
         let node_of = |position: usize| &self.get_solved_nodes()[element_of(position)];
@@ -2880,14 +2782,12 @@ impl LayoutSolver {
     }
 
     fn find_field_index(&self, id: u64) -> Option<usize> {
-        self.find_text_input(id)
-            .map(|input| input.index)
-            .or_else(|| {
-                self.frame
-                    .elements()
-                    .iter()
-                    .position(|elem| elem.id == id && is_text_input(elem.layout_flags))
-            })
+        self.find_text_input(id).map(|input| input.index).or_else(|| {
+            self.frame
+                .elements()
+                .iter()
+                .position(|elem| elem.id == id && is_text_input(elem.layout_flags))
+        })
     }
 
     fn find_selected_bytes(&self, index: usize, range: &Range<TextPos>) -> Option<Range<usize>> {
@@ -2928,10 +2828,10 @@ impl LayoutSolver {
         self.intrinsic.clear();
         self.intrinsic.resize(n, IntrinsicNode::default());
         self.child_width_maxima.clear();
-        self.child_width_maxima
-            .resize(n, ChildWidthMaxima::default());
+        self.child_width_maxima.resize(n, ChildWidthMaxima::default());
         self.expand_h_indices.clear();
-        // @INVARIANT The minimum widths follow the elements and their texts, so every run of Pass 1 drops them and the next row in deficit measures them again
+        // @INVARIANT The minimum widths follow the elements and their texts, so every run of Pass 1 drops them
+        // and the next row in deficit measures them again
         self.min_widths.clear();
         // @INVARIANT The owners follow the elements that take the pointer and the parents of the elements, so every run of Pass 1
         // drops them and the next paint finds them again
@@ -2945,15 +2845,13 @@ impl LayoutSolver {
         }
     }
 
-    // @PERF Stays cold and out of line, so the Pass 1 loop keeps for an element without `LAYOUT_HOST_SIZED` the code and the registers it had before the bounds, with one test of the bit. Read inside the loop, the bounds took it past the 100 uses of `self` that LLVM follows to prove that a store into a `Vec` changes no field of `self`, and every element reloaded the length and the pointer of `intrinsic` before each of its stores
+    // @PERF Stays cold and out of line, so the Pass 1 loop keeps for an element without `LAYOUT_HOST_SIZED` the code
+    // and the registers it had before the bounds, with one test of the bit. Read inside the loop, the bounds took it
+    // past the 100 uses of `self` that LLVM follows to prove that a store into a `Vec` changes no field of `self`,
+    // and every element reloaded the length and the pointer of `intrinsic` before each of its stores
     #[cold]
     #[inline(never)]
-    fn measure_sized_intrinsic_node(
-        &mut self,
-        i: usize,
-        scale_permille: u16,
-        metrics: &mut impl FontMetrics,
-    ) {
+    fn measure_sized_intrinsic_node(&mut self, i: usize, scale_permille: u16, metrics: &mut impl FontMetrics) {
         self.measure_intrinsic_node::<true>(i, scale_permille, metrics);
     }
 
@@ -2969,15 +2867,15 @@ impl LayoutSolver {
         if i > 0 && (flags & LAYOUT_EXPAND_H) != 0 {
             self.expand_h_indices.push(i as u32);
         }
-        // @INVARIANT A wrapping or cut text or a text input that expands takes its width from the parent, so a long text never widens the row it sits in
+        // @INVARIANT A wrapping or cut text or a text input that expands takes its width from the parent, so a
+        // long text never widens the row it sits in
         let fills_width = fills_width_from_parent(&elem);
         let has_text = elem.text_len > 0 || is_text_input(flags);
         // @INVARIANT Pass 0 and the host sink set `LAYOUT_HOST_SIZED` on every picture, so the instance of the elements with
         // no bounds holds no test of the picture
         let is_picture = IS_SIZED && is_pixels(flags);
         let measures_width = elem.width == 0 && has_text && !fills_width && !is_picture;
-        let counts_lines =
-            elem.height == 0 && has_text && !is_picture && (flags & LAYOUT_TEXT_WRAP) == 0;
+        let counts_lines = elem.height == 0 && has_text && !is_picture && (flags & LAYOUT_TEXT_WRAP) == 0;
         let text = if measures_width || counts_lines {
             let size = metrics.find_size(resolve_font_size(elem.font_size));
             measure_unwrapped_text(size, self.get_element_text(i), measures_width)
@@ -2998,8 +2896,7 @@ impl LayoutSolver {
                 // @INVARIANT Pass 2 gives every expanding child its basis plus its weight times the level of the share,
                 // or with a width bound at least the smaller of that share and its room up to `max_w`, so a row with no
                 // width holds the content of every expanding child at a level of `max_extra_per_weight`
-                let expand_extra =
-                    i64::from(node.expand_w_weight) * i64::from(maxima.max_extra_per_weight);
+                let expand_extra = i64::from(node.expand_w_weight) * i64::from(maxima.max_extra_per_weight);
                 i64::from(node.used_child_w) + expand_extra + gaps
             } else if is_row_axis(flags) {
                 i64::from(node.used_child_w) + gaps
@@ -3017,7 +2914,9 @@ impl LayoutSolver {
             } else {
                 0
             };
-            // @INVARIANT A row with no width doubles the widest expanding content of its children at every level of nesting, so every preferred width is cut at `MAX_PX`. A used width cut at `i32::MAX` lies above that cut, so the preferred width of its row comes out the same
+            // @INVARIANT A row with no width doubles the widest expanding content of its children at every level of
+            // nesting, so every preferred width is cut at `MAX_PX`. A used width cut at `i32::MAX` lies above that
+            // cut, so the preferred width of its row comes out the same
             (child_content_w.max(text_w + caret_w) + pad_h).min(MAX_PX.into())
         };
         let mut basis = elem.width as i64;
@@ -3032,24 +2931,25 @@ impl LayoutSolver {
             }
             basis = bounds.calculate_basis(&elem);
         }
-        // The preferred width is cut at `MAX_PX` above or is a `u16` width, and the bounds of `Sizing` are `u16` too, so it fits the field with no clamp
+        // The preferred width is cut at `MAX_PX` above or is a `u16` width, and the bounds of `Sizing` are `u16`
+        // too, so it fits the field with no clamp
         let pref_w = pref as i32;
         self.intrinsic[i].pref_w = pref_w;
         self.intrinsic[i].text_lines = text.line_count;
 
         if i > 0 && !is_overlay(flags) {
             let p = elem.parent_idx as usize;
-            let is_expand_w =
-                (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
-            // @INVARIANT Iterating in reverse from `N - 1` down to `1` and prepending `i` to the `first_child` of its parent builds the sibling list in forward order
+            let is_expand_w = (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
+            // @INVARIANT Iterating in reverse from `N - 1` down to `1` and prepending `i` to the `first_child` of
+            // its parent builds the sibling list in forward order
             self.intrinsic[i].next_sibling = self.intrinsic[p].first_child;
             self.intrinsic[p].first_child = i as u32;
             self.intrinsic[p].child_count += 1;
             let maxima = &mut self.child_width_maxima[p];
             maxima.max_child_w = maxima.max_child_w.max(pref_w);
-            // @PERF The parent flags are read for an expanding or a permille child only. Reading them for every child cost 40 µs per solve of the 100,000 dashboard elements
-            if is_expand_w && container_mode(self.frame.elements()[p].layout_flags) == CONTAINER_ROW
-            {
+            // @PERF The parent flags are read for an expanding or a permille child only. Reading them for every
+            // child cost 40 µs per solve of the 100,000 dashboard elements
+            if is_expand_w && container_mode(self.frame.elements()[p].layout_flags) == CONTAINER_ROW {
                 // The basis is a `u16` width cut by `u16` bounds, so the extra and the basis fit `i32` with no clamp
                 let extra = if IS_SIZED && w_weight > 1 {
                     ((pref - basis).max(0) + w_weight - 1) / w_weight
@@ -3075,8 +2975,7 @@ impl LayoutSolver {
                 self.intrinsic[p].handed_out_child_count += 1;
             }
             let wants_width_share = is_expand_w && (bounds.has_width_bound() || w_weight > 1);
-            let wants_height_share =
-                (flags & LAYOUT_EXPAND_H) != 0 && (bounds.max_h != i64::MAX || h_weight > 1);
+            let wants_height_share = (flags & LAYOUT_EXPAND_H) != 0 && (bounds.max_h != i64::MAX || h_weight > 1);
             if IS_SIZED && (wants_width_share || wants_height_share) {
                 let p_flags = self.frame.elements()[p].layout_flags;
                 if (wants_width_share && container_mode(p_flags) == CONTAINER_ROW)
@@ -3091,7 +2990,8 @@ impl LayoutSolver {
     // @PERF Stays cold and out of line like `measure_sized_intrinsic_node`, so the Pass 2 loop keeps for a child without
     // `LAYOUT_HOST_SIZED` the branches and the registers it had before the bounds. With bounds the basis takes the place of
     // `width`, so the branch of a column width is written again here with it
-    // @INVARIANT With no bounds a child that does not expand gets here the width of its branch in `measure_widths`, so `write_line_basis` reads here the width the visit of any such child gives it
+    // @INVARIANT With no bounds a child that does not expand gets here the width of its branch in `measure_widths`,
+    // so `write_line_basis` reads here the width the visit of any such child gives it
     #[cold]
     #[inline(never)]
     fn calculate_bounded_child_width(&self, index: usize, p_inner_w: i64) -> i64 {
@@ -3193,9 +3093,7 @@ impl LayoutSolver {
             .filter(|_| (elem.layout_flags & SCROLL_BITS) != 0);
         let record = at.map(|at| self.frame.scroll_containers[at]);
         let pads = [pad_left + pad_right, pad_top + pad_bottom];
-        let content = record.map_or([node.w, node.h], |record| {
-            self.calculate_scroll_content(&record)
-        });
+        let content = record.map_or([node.w, node.h], |record| self.calculate_scroll_content(&record));
         let offset = record.map_or([0; 2], |record| record.offset);
         let anchor = at.map_or(Anchor::default(), |at| self.frame.scroll_anchors[at]);
         let logical = inner.map(|size| to_logical_size(size, scale_permille));
@@ -3204,8 +3102,7 @@ impl LayoutSolver {
             logical[axis] + to_logical_offset(excess, scale_permille)
         });
         let [logical_w, logical_h] = logical;
-        let to_offset =
-            |device_px: i32| clamp_to_i32(to_logical_offset(device_px.into(), scale_permille));
+        let to_offset = |device_px: i32| clamp_to_i32(to_logical_offset(device_px.into(), scale_permille));
         let anchor_offset = if anchor.id == 0 {
             0
         } else {
@@ -3233,12 +3130,7 @@ impl LayoutSolver {
 
     #[cold]
     #[inline(never)]
-    fn build_list_watch_entry(
-        &self,
-        index: usize,
-        elem: &UiElement,
-        placed: PlaceKey,
-    ) -> WatchEntry {
+    fn build_list_watch_entry(&self, index: usize, elem: &UiElement, placed: PlaceKey) -> WatchEntry {
         let scale_permille = self.frame.scale_permille();
         let node = &self.scratch[index];
         let [pad_top, _, _, pad_left] = elem.padding.map(i32::from);
@@ -3251,8 +3143,7 @@ impl LayoutSolver {
         let to_size = |device_px: i64| to_logical_size(device_px.max(0), scale_permille);
         let logical_w = to_size(node.inner_w.into()) as u32;
         let logical_h = to_size(view_h);
-        let content_h =
-            logical_h + to_logical_offset(i64::from(node.inner_h) - view_h, scale_permille);
+        let content_h = logical_h + to_logical_offset(i64::from(node.inner_h) - view_h, scale_permille);
         let anchor = (self.frame.find_scroll_record(list.scroller as usize))
             .map(|scroller| self.frame.scroll_anchors[scroller])
             .filter(|anchor| anchor.id != 0 && self.lies_inside(anchor.index as usize, index))
@@ -3287,11 +3178,7 @@ impl LayoutSolver {
         let pad_top = self.frame.elements()[index].padding[0];
         let inner_top = i64::from(self.scratch[index].y) + i64::from(pad_top);
         let [port_top, port_bottom] = [port_top, port_bottom].map(i64::from);
-        [
-            port_top - inner_top,
-            (port_bottom - port_top).max(0),
-            port_top,
-        ]
+        [port_top - inner_top, (port_bottom - port_top).max(0), port_top]
     }
 
     fn lies_inside(&self, index: usize, ancestor: usize) -> bool {
@@ -3306,12 +3193,7 @@ impl LayoutSolver {
         at == ancestor
     }
 
-    fn is_waking_change(
-        &self,
-        index: usize,
-        entry: &WatchEntry,
-        last: Option<&WatchEntry>,
-    ) -> bool {
+    fn is_waking_change(&self, index: usize, entry: &WatchEntry, last: Option<&WatchEntry>) -> bool {
         let Some(last) = last else {
             return true;
         };
@@ -3332,11 +3214,7 @@ impl LayoutSolver {
         if ((elem.layout_flags & WATCH_MASK) >> WATCH_SHIFT) != WATCH_SCROLL {
             return false;
         }
-        let unmoved = |entry: &WatchEntry| WatchEntry {
-            x: 0,
-            y: 0,
-            ..*entry
-        };
+        let unmoved = |entry: &WatchEntry| WatchEntry { x: 0, y: 0, ..*entry };
         if unmoved(entry) == unmoved(last) {
             return false;
         }
@@ -3350,19 +3228,17 @@ impl LayoutSolver {
         let list = self.frame.virtual_lists[at];
         let [top, h, _] = self.calculate_list_view(&list);
         let [above_h, rows_h] = [list.above_px, list.rows_px].map(i64::from);
-        (list.above_h > 0 && top - h / 2 < above_h)
-            || (list.below_h > 0 && top + h + h / 2 > above_h + rows_h)
+        (list.above_h > 0 && top - h / 2 < above_h) || (list.below_h > 0 && top + h + h / 2 > above_h + rows_h)
     }
 
-    // @PERF Stays out of line, so `solve` carries only the decisions. Pass 2 and Pass 3 are two functions because LLVM follows at most 100 uses of `self` to prove that a store into a `Vec` changes no field of `self`. As one function they passed that count and reloaded the pointers and the lengths of `scratch` and `intrinsic` after their stores, and the drag row of the dashboard was 3 % slower
+    // @PERF Stays out of line, so `solve` carries only the decisions. Pass 2 and Pass 3 are two functions because
+    // LLVM follows at most 100 uses of `self` to prove that a store into a `Vec` changes no field of `self`. As one
+    // function they passed that count and reloaded the pointers and the lengths of `scratch` and `intrinsic` after
+    // their stores, and the drag row of the dashboard was 3 % slower
     // @PERF A frame with no element that follows a track runs a loop with no test of the next node, like the loops of
     // `ALIGNS_BASELINES`
     #[inline(never)]
-    fn measure_widths<const HAS_CQ: bool>(
-        &mut self,
-        viewport_w: i64,
-        metrics: &mut impl FontMetrics,
-    ) {
+    fn measure_widths<const HAS_CQ: bool>(&mut self, viewport_w: i64, metrics: &mut impl FontMetrics) {
         let n = self.frame.elements.len();
         let mut cq_cursor = 0;
         if HAS_CQ {
@@ -3382,8 +3258,7 @@ impl LayoutSolver {
             let elem = self.frame.elements()[i];
             let flags = elem.layout_flags;
             let is_permille = (flags & LAYOUT_WIDTH_PERMILLE) != 0;
-            let is_expand_w =
-                (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
+            let is_expand_w = (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
             let intrinsic = self.intrinsic[i];
             self.scratch[i].w = intrinsic.pref_w;
             self.scratch[i].remaining_expand_w_count = intrinsic.expand_w_weight;
@@ -3408,7 +3283,10 @@ impl LayoutSolver {
                 if !is_overlay(flags) && container_mode(p_flags) == CONTAINER_ROW {
                     let count = self.scratch[p].remaining_expand_w_count;
                     if is_expand_w && count > 0 {
-                        // @INVARIANT Pass 1 counted the basis of this child in the used width of the row, so the basis plus the share keeps the sum exact to the pixel and inside the inner width of the row. In a row in deficit the share is 0 and the free width stays negative for the fit children after it
+                        // @INVARIANT Pass 1 counted the basis of this child in the used width of the row, so the
+                        // basis plus the share keeps the sum exact to the pixel and inside the inner width of
+                        // the row. In a row in deficit the share is 0 and the free width stays negative for
+                        // the fit children after it
                         let share = self.scratch[p].remaining_free_w.max(0) / count as i32;
                         self.scratch[i].w = width + share;
                         self.scratch[p].remaining_free_w -= share;
@@ -3416,7 +3294,12 @@ impl LayoutSolver {
                     } else if (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) != 0
                         || self.scratch[p].remaining_free_w < 0
                     {
-                        // @INVARIANT The row wrote into the `inner_w` of the child in its own visit, which comes first, the width of every permille child, the width of every expanding child when `hand_out_expanding_widths` set the count of the row to 0, and in deficit the width of every child with neither flag. No visit reads the `inner_w` of a node before the visit of that node writes it below, and a count above 0 sends every expanding child to the share above
+                        // @INVARIANT The row wrote into the `inner_w` of the child in its own visit, which comes
+                        // first, the width of every permille child, the width of every expanding child when
+                        // `hand_out_expanding_widths` set the count of the row to 0, and in deficit the width
+                        // of every child with neither flag. No visit reads the `inner_w` of a node before the
+                        // visit of that node writes it below, and a count above 0 sends every expanding child
+                        // to the share above
                         self.scratch[i].w = self.scratch[i].inner_w;
                     }
                 } else if (flags & LAYOUT_HOST_SIZED) != 0 {
@@ -3440,8 +3323,8 @@ impl LayoutSolver {
                         self.scratch[i].w = width.max(p_inner_w);
                     }
                 } else if elem.width == 0 {
-                    // @PERF Only a child wider than a parent that scrolls on x leaves the loop, and every other child is cut at the
-                    // inner width of its parent with no branch
+                    // @PERF Only a child wider than a parent that scrolls on x leaves the loop, and every other
+                    // child is cut at the inner width of its parent with no branch
                     let w = self.scratch[i].w;
                     self.scratch[i].w = if w > p_inner_w && (p_flags & LAYOUT_SCROLL_X) != 0 {
                         clamp_to_px(self.calculate_overflowing_width(i, p_inner_w.into()))
@@ -3455,12 +3338,9 @@ impl LayoutSolver {
             let inner_w = (self.scratch[i].w - pad_h).max(0);
             self.scratch[i].inner_w = inner_w;
             let inner_w = i64::from(inner_w);
-            let total_gaps_w =
-                i64::from(intrinsic.child_count.saturating_sub(1)) * (elem.gap as i64);
+            let total_gaps_w = i64::from(intrinsic.child_count.saturating_sub(1)) * (elem.gap as i64);
             let mut used_child_w = i64::from(intrinsic.used_child_w);
-            if HAS_CQ
-                && (self.frame.cq_nodes.get(cq_cursor)).is_some_and(|node| node.parent == i as u32)
-            {
+            if HAS_CQ && (self.frame.cq_nodes.get(cq_cursor)).is_some_and(|node| node.parent == i as u32) {
                 let grown_w = self.scale_cq_children(i, &mut cq_cursor, metrics);
                 // A used width cut at the largest `i32` holds for its sign only, so it keeps that sign with no change
                 if intrinsic.used_child_w != i32::MAX {
@@ -3474,18 +3354,21 @@ impl LayoutSolver {
                     free_w -= self.hand_out_permille_widths(i, inner_w);
                     free_w -= self.hand_out_expanding_widths(i, free_w);
                 }
-                // @INVARIANT The inner width stays at `MAX_PX` or below, so a used width cut at `i32::MAX` leaves the free width negative and the row shrinks its children as it does with the exact sum. The cut sum holds for its sign only, and `hand_out_shrunk_widths` adds the exact used width again
+                // @INVARIANT The inner width stays at `MAX_PX` or below, so a used width cut at `i32::MAX` leaves the
+                // free width negative and the row shrinks its children as it does with the exact sum. The cut sum
+                // holds for its sign only, and `hand_out_shrunk_widths` adds the exact used width again
                 if mode == CONTAINER_ROW && free_w < 0 {
                     self.hand_out_shrunk_widths(i, used_child_w + free_w);
-                } else if mode == CONTAINER_WRAP_GREEDY
-                    && self.scratch[i].remaining_expand_w_count > 0
-                {
+                } else if mode == CONTAINER_WRAP_GREEDY && self.scratch[i].remaining_expand_w_count > 0 {
                     self.hand_out_line_widths(i, inner_w);
                 } else if mode == CONTAINER_WRAP_STACK {
                     free_w = self.decide_stack_lines(i, inner_w, free_w);
                 }
             }
-            // @INVARIANT The free width keeps its sign, so the fit children of a row in deficit find it negative, and the share and the centering of a row read it through `.max(0)`. A column and a wrap row store a value with no meaning for them, which no visit reads. It is at most the inner width, so only its low side is cut
+            // @INVARIANT The free width keeps its sign, so the fit children of a row in deficit find it negative, and
+            // the share and the centering of a row read it through `.max(0)`. A column and a wrap row store a value
+            // with no meaning for them, which no visit reads. It is at most the inner width, so only its low
+            // side is cut
             self.scratch[i].remaining_free_w = free_w.max(-2 * i64::from(MAX_PX)) as i32;
         }
     }
@@ -3498,12 +3381,7 @@ impl LayoutSolver {
     // full size, so the width of an element never follows the lengths of the children inside it
     #[cold]
     #[inline(never)]
-    fn scale_cq_children(
-        &mut self,
-        parent: usize,
-        cursor: &mut usize,
-        metrics: &mut impl FontMetrics,
-    ) -> i64 {
+    fn scale_cq_children(&mut self, parent: usize, cursor: &mut usize, metrics: &mut impl FontMetrics) -> i64 {
         let scale_permille = self.frame.scale_permille();
         let is_row = container_mode(self.frame.elements()[parent].layout_flags) == CONTAINER_ROW;
         let mut grown_w = 0;
@@ -3567,8 +3445,7 @@ impl LayoutSolver {
             let pad_h = i64::from(elem.padding[1]) + i64::from(elem.padding[3]);
             let gaps = i64::from(intrinsic.child_count.saturating_sub(1)) * i64::from(elem.gap);
             let child_content_w = if container_mode(flags) == CONTAINER_ROW {
-                let expand_extra =
-                    i64::from(intrinsic.expand_w_weight) * i64::from(maxima.max_extra_per_weight);
+                let expand_extra = i64::from(intrinsic.expand_w_weight) * i64::from(maxima.max_extra_per_weight);
                 i64::from(intrinsic.used_child_w) + expand_extra + gaps
             } else if is_row_axis(flags) {
                 i64::from(intrinsic.used_child_w) + gaps
@@ -3579,8 +3456,7 @@ impl LayoutSolver {
             let content_w = child_content_w.max(text_w + caret_w) + pad_h;
             let pref_w = bounds.cut_width(content_w.min(MAX_PX.into()));
             self.intrinsic[index].pref_w = pref_w as i32;
-            let is_expand_w =
-                (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
+            let is_expand_w = (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
             if !is_overlay(flags) && !(is_row && is_expand_w) {
                 grown_w += pref_w - i64::from(node.full_pref_w);
             }
@@ -3650,7 +3526,9 @@ impl LayoutSolver {
             self.scratch[0].h = h;
             self.calculate_inner_height(0);
         }
-        // @INVARIANT Pass 1 lists every node with `LAYOUT_EXPAND_H` in descending order, so this walk from the end of the list reaches a parent before its expanding children, and a parent without the flag keeps the height Pass 3 gave it
+        // @INVARIANT Pass 1 lists every node with `LAYOUT_EXPAND_H` in descending order, so this walk from the end of
+        // the list reaches a parent before its expanding children, and a parent without the flag keeps the height
+        // Pass 3 gave it
         for position in (0..self.expand_h_indices.len()).rev() {
             let i = self.expand_h_indices[position] as usize;
             let elem = self.frame.elements()[i];
@@ -3683,8 +3561,7 @@ impl LayoutSolver {
                     h = self.calculate_stretched_height(i, h);
                 }
                 self.scratch[i].h = clamp_to_px(h);
-            } else if container_mode(p_flags) != CONTAINER_WRAP_MASONRY
-                && self.scratch[p].remaining_expand_h_count > 0
+            } else if container_mode(p_flags) != CONTAINER_WRAP_MASONRY && self.scratch[p].remaining_expand_h_count > 0
             {
                 self.stretch_to_line_heights(p);
             }
@@ -3714,8 +3591,7 @@ impl LayoutSolver {
             let mut wrapped_h = 0;
             let mut line_start = self.intrinsic[i].first_child;
             while line_start != 0 {
-                let line =
-                    self.measure_greedy_line::<ALIGNS_BASELINES>(i, line_start, inner_w, gap);
+                let line = self.measure_greedy_line::<ALIGNS_BASELINES>(i, line_start, inner_w, gap);
                 wrapped_h += line.h + line_gap;
                 line_start = line.next_line_start;
             }
@@ -3761,8 +3637,7 @@ impl LayoutSolver {
         let child_count = self.intrinsic[index].child_count;
         let total_gaps_h = i64::from(child_count.saturating_sub(1)) * (elem.gap as i64);
         let used_child_h = i64::from(self.scratch[index].used_child_h);
-        self.scratch[index].remaining_free_h =
-            (i64::from(inner_h) - used_child_h - total_gaps_h).max(0) as i32;
+        self.scratch[index].remaining_free_h = (i64::from(inner_h) - used_child_h - total_gaps_h).max(0) as i32;
     }
 
     #[cold]
@@ -3872,12 +3747,8 @@ impl LayoutSolver {
         let mut room_w = 0;
         let mut child = self.intrinsic[row].first_child as usize;
         while child != 0 {
-            if (self.frame.elements()[child].layout_flags
-                & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE))
-                == 0
-            {
-                room_w += i64::from(self.intrinsic[child].pref_w)
-                    - i64::from(self.min_widths[child].min_w);
+            if (self.frame.elements()[child].layout_flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == 0 {
+                room_w += i64::from(self.intrinsic[child].pref_w) - i64::from(self.min_widths[child].min_w);
             }
             child = self.intrinsic[child].next_sibling as usize;
         }
@@ -3978,12 +3849,7 @@ impl LayoutSolver {
     }
 
     #[inline(never)]
-    fn finish_compact_step(
-        &mut self,
-        step: &CompactStep,
-        is_deciding_row: bool,
-        counts_min_gain: bool,
-    ) {
+    fn finish_compact_step(&mut self, step: &CompactStep, is_deciding_row: bool, counts_min_gain: bool) {
         let node = step.node as usize;
         let last = step.last_visible as usize;
         if last != 0 && self.intrinsic[last].next_sibling != 0 {
@@ -3992,11 +3858,7 @@ impl LayoutSolver {
         }
         let is_changed = self.compact.undo.len() != step.undo_mark as usize
             || self.compact.hidden.len() != step.hidden_mark as usize;
-        let no_gain = if counts_min_gain {
-            MARK_MIN_DONE
-        } else {
-            MARK_NO_GAIN
-        };
+        let no_gain = if counts_min_gain { MARK_MIN_DONE } else { MARK_NO_GAIN };
         if !is_changed {
             if !is_deciding_row {
                 self.mark_compact_result(node, no_gain);
@@ -4032,11 +3894,7 @@ impl LayoutSolver {
         if is_deciding_row {
             return;
         }
-        let child_min_w = if is_row {
-            step.min_sum_w
-        } else {
-            step.min_max_w
-        };
+        let child_min_w = if is_row { step.min_sum_w } else { step.min_max_w };
         self.intrinsic[node].pref_w = pref_w as i32;
         self.child_width_maxima[node].max_child_w = clamp_to_px(step.max_w);
         let row_gaps = if is_row { gaps } else { 0 };
@@ -4114,11 +3972,13 @@ impl LayoutSolver {
         self.compact.solve_marked.push(node as u32);
     }
 
-    // @PERF Stays cold and out of line, so the Pass 2 loop keeps its registers and its stack frame for the rows that hand out no width, the lesson of `emit_image_primitives` in Pass 4
+    // @PERF Stays cold and out of line, so the Pass 2 loop keeps its registers and its stack frame for the rows that
+    // hand out no width, the lesson of `emit_image_primitives` in Pass 4
     #[cold]
     #[inline(never)]
     fn hand_out_permille_widths(&mut self, row: usize, inner_w: i64) -> i64 {
-        // The running widths stay `i64` because a row of many permille children runs past `i32`, and only the width handed to each child is stored
+        // The running widths stay `i64` because a row of many permille children runs past `i32`, and only the width
+        // handed to each child is stored
         let mut permille_before = 0;
         let mut width_before = 0;
         let mut handed_w = 0;
@@ -4129,8 +3989,7 @@ impl LayoutSolver {
                 let permille_after = permille_before + i128::from(elem.width.min(MAX_PERMILLE));
                 let width_after = i128::from(inner_w) * permille_after / i128::from(MAX_PERMILLE);
                 let width_after = i64::try_from(width_after).unwrap_or(i64::MAX);
-                let width = read_size_bounds(&self.frame.ext_words, &elem)
-                    .cut_width(width_after - width_before);
+                let width = read_size_bounds(&self.frame.ext_words, &elem).cut_width(width_after - width_before);
                 self.scratch[child].inner_w = clamp_to_px(width);
                 handed_w += width;
                 permille_before = permille_after;
@@ -4172,8 +4031,7 @@ impl LayoutSolver {
                 if !is_expanding_w(elem) {
                     return None;
                 }
-                let (bounds, [w_weight, _]) =
-                    read_bounds_and_weights(&solver.frame.ext_words, elem);
+                let (bounds, [w_weight, _]) = read_bounds_and_weights(&solver.frame.ext_words, elem);
                 let basis = bounds.calculate_basis(elem);
                 let room = if bounds.max_w == i64::MAX {
                     free_w
@@ -4192,14 +4050,15 @@ impl LayoutSolver {
         handed_w
     }
 
-    // @INVARIANT Every child ends at least as wide as its basis, and the widths of a line of two or more children add up to at most `inner_w`, so `measure_wrap_line` finds these lines again from the final widths in Pass 3 and in `place_elements`
+    // @INVARIANT Every child ends at least as wide as its basis, and the widths of a line of two or more children add
+    // up to at most `inner_w`, so `measure_wrap_line` finds these lines again from the final widths in Pass 3
+    // and in `place_elements`
     #[cold]
     #[inline(never)]
     fn hand_out_line_widths(&mut self, row: usize, inner_w: i64) {
         let gap = i64::from(self.frame.elements()[row].gap);
         let mut line_start = self.intrinsic[row].first_child as usize;
-        let mut next_basis =
-            (line_start != 0).then(|| self.write_line_basis(line_start, inner_w, true));
+        let mut next_basis = (line_start != 0).then(|| self.write_line_basis(line_start, inner_w, true));
         while let Some(mut line_w) = next_basis.take() {
             let mut next_line_start = self.intrinsic[line_start].next_sibling as usize;
             while next_line_start != 0 {
@@ -4236,8 +4095,7 @@ impl LayoutSolver {
         } else {
             free_w
         };
-        let is_compacted =
-            free_w < 0 && !self.frame.optionals.is_empty() && self.compact_row(stack, false);
+        let is_compacted = free_w < 0 && !self.frame.optionals.is_empty() && self.compact_row(stack, false);
         let child_count = self.intrinsic[stack].child_count;
         let free_w = if is_compacted {
             self.calculate_compacted_free_width(stack, inner_w)
@@ -4288,13 +4146,10 @@ impl LayoutSolver {
             free,
             |solver, child| {
                 let elem = &solver.frame.elements()[child];
-                if (elem.layout_flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE))
-                    != LAYOUT_EXPAND_W
-                {
+                if (elem.layout_flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) != LAYOUT_EXPAND_W {
                     return None;
                 }
-                let (SizeBounds { max_w, .. }, [w_weight, _]) =
-                    read_bounds_and_weights(&solver.frame.ext_words, elem);
+                let (SizeBounds { max_w, .. }, [w_weight, _]) = read_bounds_and_weights(&solver.frame.ext_words, elem);
                 let basis = i64::from(solver.scratch[child].inner_w);
                 let room = if max_w == i64::MAX {
                     free
@@ -4310,7 +4165,8 @@ impl LayoutSolver {
         )
     }
 
-    // The basis of an expanding child waits in its `inner_w` for the share of its line, so a line with no free width leaves every such child at its basis
+    // The basis of an expanding child waits in its `inner_w` for the share of its line, so a line with no free width
+    // leaves every such child at its basis
     fn write_line_basis(&mut self, child: usize, inner_w: i64, fills_line: bool) -> i64 {
         let elem = self.frame.elements()[child];
         let flags = elem.layout_flags;
@@ -4318,7 +4174,8 @@ impl LayoutSolver {
             return self.calculate_bounded_child_width(child, inner_w);
         }
         let bounds = read_size_bounds(&self.frame.ext_words, &elem);
-        // @INVARIANT Only a field and a text that wraps or cuts start at the whole line, the ones that Pass 1 measures with no width of their text. A row that wraps starts at the width of its content like any other container
+        // @INVARIANT Only a field and a text that wraps or cuts start at the whole line, the ones that Pass 1 measures
+        // with no width of their text. A row that wraps starts at the width of its content like any other container
         // In a stack they start at their preferred width and take the free width of the one line, so a button beside a field
         // stays on its line until the `min_w` of the field passes the room
         let fills_width = fills_width_from_parent(&elem);
@@ -4336,7 +4193,8 @@ impl LayoutSolver {
         basis
     }
 
-    // @INVARIANT The walk reaches the first expanding child of the column before the others, so every share lands before any of them computes its inner height
+    // @INVARIANT The walk reaches the first expanding child of the column before the others, so every share lands
+    // before any of them computes its inner height
     #[cold]
     #[inline(never)]
     fn hand_out_expanding_heights(&mut self, column: usize) {
@@ -4350,14 +4208,9 @@ impl LayoutSolver {
                 if (elem.layout_flags & LAYOUT_EXPAND_H) == 0 {
                     return None;
                 }
-                let (SizeBounds { max_h, .. }, [_, h_weight]) =
-                    read_bounds_and_weights(&solver.frame.ext_words, elem);
+                let (SizeBounds { max_h, .. }, [_, h_weight]) = read_bounds_and_weights(&solver.frame.ext_words, elem);
                 let h = i64::from(solver.scratch[child].h);
-                let room = if max_h == i64::MAX {
-                    free
-                } else {
-                    max_h.max(h) - h
-                };
+                let room = if max_h == i64::MAX { free } else { max_h.max(h) - h };
                 Some((room, h_weight))
             },
             |solver, child, share| {
@@ -4427,12 +4280,9 @@ impl LayoutSolver {
             CONTAINER_WRAP_GREEDY | CONTAINER_WRAP_COLUMNS => {
                 let inner_w = i64::from(self.scratch[row].inner_w);
                 let gap = i64::from(elem.gap);
-                measure_wrap_line(&self.scratch, &self.intrinsic, first, inner_w, gap)
-                    .next_line_start
+                measure_wrap_line(&self.scratch, &self.intrinsic, first, inner_w, gap).next_line_start
             }
-            CONTAINER_WRAP_STACK if self.scratch[row].is_stacked => {
-                self.intrinsic[first as usize].next_sibling
-            }
+            CONTAINER_WRAP_STACK if self.scratch[row].is_stacked => self.intrinsic[first as usize].next_sibling,
             _ => 0,
         }
     }
@@ -4463,12 +4313,8 @@ impl LayoutSolver {
         gap: i64,
     ) -> WrapLine {
         let mut line = measure_wrap_line(&self.scratch, &self.intrinsic, line_start, inner_w, gap);
-        if ALIGNS_BASELINES
-            && (self.frame.elements()[row].layout_flags & CROSS_ALIGN_MASK) == BASELINE_CROSS
-        {
-            line.h = self
-                .measure_baseline_line(line_start, line.next_line_start)
-                .h();
+        if ALIGNS_BASELINES && (self.frame.elements()[row].layout_flags & CROSS_ALIGN_MASK) == BASELINE_CROSS {
+            line.h = self.measure_baseline_line(line_start, line.next_line_start).h();
         }
         line
     }
@@ -4511,8 +4357,12 @@ impl LayoutSolver {
         i64::from(node.used_child_h) + line_gaps
     }
 
-    // @PERF Runs in the walk after Pass 3 at the first child of the row that expands in height, so the Pass 3 loop pays nothing for it. A test in the loop kept the masked flags of every element alive and cost a store and a reload per element
-    // @INVARIANT The walk reaches the first child of the row that expands in height before the others and before any of their descendants, so every stretch lands before any of them computes its inner height, and this helper computes no inner height
+    // @PERF Runs in the walk after Pass 3 at the first child of the row that expands in height, so the Pass 3 loop
+    // pays nothing for it. A test in the loop kept the masked flags of every element alive and cost a store and a
+    // reload per element
+    // @INVARIANT The walk reaches the first child of the row that expands in height before the others and before any
+    // of their descendants, so every stretch lands before any of them computes its inner height, and this helper
+    // computes no inner height
     // @INVARIANT A child alone on a line is as tall as its line, so a stack of one child per line stretches nothing
     #[cold]
     #[inline(never)]
@@ -4666,9 +4516,14 @@ impl LayoutSolver {
         handed
     }
 
-    // @PERF Stays cold and out of line like `hand_out_permille_widths`, so the Pass 2 loop pays one check for a node whose children fit
-    // @INVARIANT The used width of Pass 1 and the minimum width of the children are cut when they are stored and hold for their sign only, so the first walk adds the used width and the room of the children again in `i64`, with a basis for an expanding child and a preferred width for every other child as Pass 1 does
-    // @INVARIANT Every minimum width lies between 0 and the preferred width, so the rooms of the children with neither flag add up to `room_w`, the running sum hands out exactly `loss_w`, which is 0 when `room_w` is 0, and no loss passes the room of its child
+    // @PERF Stays cold and out of line like `hand_out_permille_widths`, so the Pass 2 loop pays one check for a node
+    // whose children fit
+    // @INVARIANT The used width of Pass 1 and the minimum width of the children are cut when they are stored and hold
+    // for their sign only, so the first walk adds the used width and the room of the children again in `i64`, with a
+    // basis for an expanding child and a preferred width for every other child as Pass 1 does
+    // @INVARIANT Every minimum width lies between 0 and the preferred width, so the rooms of the children with neither
+    // flag add up to `room_w`, the running sum hands out exactly `loss_w`, which is 0 when `room_w` is 0, and no
+    // loss passes the room of its child
     #[cold]
     #[inline(never)]
     fn hand_out_shrunk_widths(&mut self, row: usize, children_w: i64) {
@@ -4724,7 +4579,8 @@ impl LayoutSolver {
         }
     }
 
-    // @PERF Runs for the first row in deficit after a Pass 1, so a frame whose rows all fit pays nothing for the minimum widths. Written into Pass 1 they left a fresh frame of the 100,006 element dashboard 8 to 10 % slower
+    // @PERF Runs for the first row in deficit after a Pass 1, so a frame whose rows all fit pays nothing for the
+    // minimum widths. Written into Pass 1 they left a fresh frame of the 100,006 element dashboard 8 to 10 % slower
     // @INVARIANT The reverse order hands every node the minimum of its children before its own visit. A node with a text
     // that does not wrap and is not cut with `…`, or with a pixel buffer, keeps its preferred width, which for a leaf is its
     // text, its caret and its padding
@@ -4751,7 +4607,8 @@ impl LayoutSolver {
                 } else {
                     0
                 };
-                // @INVARIANT A minimum width of the children cut at `MAX_PX` lies at or above the preferred width, so the cut leaves the minimum width of the node as it is with the exact sum
+                // @INVARIANT A minimum width of the children cut at `MAX_PX` lies at or above the preferred width, so
+                // the cut leaves the minimum width of the node as it is with the exact sum
                 let child_min_w = i64::from(self.min_widths[i].child_min_w);
                 (child_min_w + gaps + pad_h).min(pref_w)
             };
@@ -4763,8 +4620,7 @@ impl LayoutSolver {
             if i > 0 && !is_overlay(flags) {
                 let p = elem.parent_idx as usize;
                 let p_flags = self.frame.elements()[p].layout_flags;
-                let is_expand_w =
-                    (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
+                let is_expand_w = (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
                 let child_min_w = &mut self.min_widths[p].child_min_w;
                 if container_mode(p_flags) != CONTAINER_ROW {
                     *child_min_w = (*child_min_w).max(min_w);
@@ -4864,11 +4720,8 @@ impl LayoutSolver {
             let elem = &frame.elements()[index];
             // A width or a height follows a track only where the element sets it in pixels, since 0 lets the content set it,
             // a width in thousandths is a share of the parent and a length of the View follows the View
-            let view = frame
-                .find_view_sized(index)
-                .map_or([0; 2], |sized| sized.permille);
-            let has_width =
-                elem.width != 0 && (elem.layout_flags & LAYOUT_WIDTH_PERMILLE) == 0 && view[0] == 0;
+            let view = frame.find_view_sized(index).map_or([0; 2], |sized| sized.permille);
+            let has_width = elem.width != 0 && (elem.layout_flags & LAYOUT_WIDTH_PERMILLE) == 0 && view[0] == 0;
             let mut flags = (lengths[3] >> CQ_LERP_FLAGS_SHIFT) as u8;
             if !has_width {
                 flags &= !CQ_LERP_WIDTH;
@@ -4879,13 +4732,11 @@ impl LayoutSolver {
             node.flags = flags;
             node.full = CqLengths::from_element(elem);
             let scale_permille = frame.find_block_scale(index);
-            node.floor =
-                CqLengths::from_floor_block(lengths, node.flags, scale_permille, &node.full);
+            node.floor = CqLengths::from_floor_block(lengths, node.flags, scale_permille, &node.full);
             node.full_pref_w = self.intrinsic[index].pref_w;
             // @PERF Decided at the capture, as a test in every solve made the solve of 10,000 fluid cards 1.1 to 1.3 % slower
             let follows_aspect = is_pixels(elem.layout_flags) && elem.width == 0;
-            node.moves_width =
-                (flags & CQ_WIDTH_FLAGS) != 0 || (follows_aspect && (flags & CQ_LERP_HEIGHT) != 0);
+            node.moves_width = (flags & CQ_WIDTH_FLAGS) != 0 || (follows_aspect && (flags & CQ_LERP_HEIGHT) != 0);
             moves_widths |= node.moves_width;
         }
         nodes.sort_unstable_by_key(|node| (node.parent, node.index));
@@ -4930,21 +4781,17 @@ impl LayoutSolver {
 
     // Places the element `i` and gives it its clip. A top layer takes its place outside its anchor and the clip of the View
     #[inline(always)]
-    fn place_element<const ALIGNS_BASELINES: bool, const IS_TOP_LAYER: bool>(
-        &mut self,
-        i: usize,
-        view_rect: ClipRect,
-    ) {
+    fn place_element<const ALIGNS_BASELINES: bool, const IS_TOP_LAYER: bool>(&mut self, i: usize, view_rect: ClipRect) {
         let UiElement {
             parent_idx,
             layout_flags: flags,
             ..
         } = self.frame.elements()[i];
         let parent_no_select = i > 0 && self.scratch[parent_idx as usize].no_select;
-        // @INVARIANT A text input and everything inside it stay out of the page selection, because the field has a separate caret and selection
-        self.scratch[i].no_select = (flags & (LAYOUT_NO_SELECT | HOST_HIDDEN)) != 0
-            || is_text_input(flags)
-            || parent_no_select;
+        // @INVARIANT A text input and everything inside it stay out of the page selection, because the field has a
+        // separate caret and selection
+        self.scratch[i].no_select =
+            (flags & (LAYOUT_NO_SELECT | HOST_HIDDEN)) != 0 || is_text_input(flags) || parent_no_select;
 
         let parent_clip = if i == 0 {
             self.scratch[0].x = view_rect.min_x.clamp(-MAX_PX, MAX_PX);
@@ -4960,7 +4807,8 @@ impl LayoutSolver {
                 if (flags & (PLACEMENT_MASK | HOST_HIDDEN)) != 0 {
                     self.place_positioned::<ALIGNS_BASELINES>(i, p, p_flags);
                 } else if container_mode(p_flags) == CONTAINER_WRAP_MASONRY {
-                    // @INVARIANT The cursor step of the masonry parent placed this child, because the parent comes first in index order
+                    // @INVARIANT The cursor step of the masonry parent placed this child, because the parent comes
+                    // first in index order
                 } else if is_main_spread(p_flags) {
                     self.place_spread_child::<ALIGNS_BASELINES>(i, p, p_flags);
                 } else {
@@ -4993,8 +4841,8 @@ impl LayoutSolver {
         // overflows with starts at its start, as `safe center` does in CSS
         // @INVARIANT Every element with a scroll bit has one record, which a binary search out of line finds, so the loop
         // carries no scroll state from one element to the next. The flow children follow the offset and an overlay child
-        // keeps its place. A start below `-2 * MAX_PX` stops there, so containers nested deep with huge content and scrolled to their
-        // ends stay inside `i32`
+        // keeps its place. A start below `-2 * MAX_PX` stops there, so containers nested deep with huge content and
+        // scrolled to their ends stay inside `i32`
         if (flags & (MAIN_ALIGN_MASK | SCROLL_BITS | LAYOUT_HOST_VIRTUAL)) != 0 {
             if mode == CONTAINER_ROW && self.scratch[i].remaining_expand_w_count == 0 {
                 start_x += calculate_main_lead(flags, self.scratch[i].remaining_free_w.max(0));
@@ -5030,11 +4878,7 @@ impl LayoutSolver {
 
     // @PERF Stays out of line, so the loop keeps the registers it had before the top layers
     #[inline(never)]
-    fn place_range<const ALIGNS_BASELINES: bool>(
-        &mut self,
-        range: Range<usize>,
-        view_rect: ClipRect,
-    ) {
+    fn place_range<const ALIGNS_BASELINES: bool>(&mut self, range: Range<usize>, view_rect: ClipRect) {
         for i in range {
             self.place_element::<ALIGNS_BASELINES, false>(i, view_rect);
         }
@@ -5042,11 +4886,7 @@ impl LayoutSolver {
 
     #[cold]
     #[inline(never)]
-    fn place_layer_element<const ALIGNS_BASELINES: bool>(
-        &mut self,
-        index: usize,
-        view_rect: ClipRect,
-    ) {
+    fn place_layer_element<const ALIGNS_BASELINES: bool>(&mut self, index: usize, view_rect: ClipRect) {
         self.place_element::<ALIGNS_BASELINES, true>(index, view_rect);
     }
 
@@ -5100,11 +4940,7 @@ impl LayoutSolver {
             let is_layer = is_top_layer(elem.layout_flags);
             if elem.parent_idx < open_top || is_layer {
                 open_top = self.close_scroll_containers(
-                    if is_layer {
-                        CLOSES_ALL
-                    } else {
-                        elem.parent_idx
-                    },
+                    if is_layer { CLOSES_ALL } else { elem.parent_idx },
                     view_rect,
                     scrolls,
                     out_primitives,
@@ -5165,8 +5001,7 @@ impl LayoutSolver {
                 } else {
                     parent_clip
                 };
-                out_primitives[written] =
-                    build_box_primitive(elem, border_sides, x, y, w, h, clip, PRIM_KIND_BOX);
+                out_primitives[written] = build_box_primitive(elem, border_sides, x, y, w, h, clip, PRIM_KIND_BOX);
                 written += 1;
             }
 
@@ -5232,21 +5067,15 @@ impl LayoutSolver {
                             (line.start_x + start_x, end_x - start_x)
                         })
                     };
-                    let selection_span =
-                        (selected_bytes.as_ref()).and_then(|bytes| measure_span(size, bytes));
+                    let selection_span = (selected_bytes.as_ref()).and_then(|bytes| measure_span(size, bytes));
                     if let Some((box_x, box_w)) = selection_span {
-                        let selection_box =
-                            ClipRect::from_rect_i64(box_x, line.top_y, box_w, line.line_h);
+                        let selection_box = ClipRect::from_rect_i64(box_x, line.top_y, box_w, line.line_h);
                         write(selection_box, SELECTION_COLOR, box_kind);
                     }
 
                     let baseline_y = line.top_y + line.ascent;
                     let mut pen_x_26_6 = 0i64;
-                    let ellipsis = if line.ellipsis.is_some() {
-                        ELLIPSIS
-                    } else {
-                        ""
-                    };
+                    let ellipsis = if line.ellipsis.is_some() { ELLIPSIS } else { "" };
                     for part in [line.text, ellipsis] {
                         for ch in part.chars() {
                             let phase = ((pen_x_26_6 >> 4) & 3) as u8;
@@ -5256,8 +5085,7 @@ impl LayoutSolver {
                             // an em past the clip of its text draws nothing, so Pass 4 rasterizes it into no page
                             let em = i64::from(line.font_size & FONT_PX_MASK);
                             if pen_x - em >= i64::from(text_clip.max_x)
-                                || line.start_x + (pen_x_26_6 >> 6) + em
-                                    <= i64::from(text_clip.min_x)
+                                || line.start_x + (pen_x_26_6 >> 6) + em <= i64::from(text_clip.min_x)
                             {
                                 continue;
                             }
@@ -5278,16 +5106,10 @@ impl LayoutSolver {
                             let is_beside_clip = gx >= i64::from(text_clip.max_x)
                                 || gx + i64::from(m.width) <= i64::from(text_clip.min_x);
                             if m.width > 0 && m.height > 0 && !is_beside_clip {
-                                let glyph_box = ClipRect::from_rect(
-                                    gx as i32,
-                                    gy as i32,
-                                    m.width.into(),
-                                    m.height.into(),
-                                );
-                                let glyph_kind = GpuPrimitive::pack_kind_and_offset(
-                                    PRIM_KIND_GLYPH_GRAY,
-                                    m.atlas_offset,
-                                );
+                                let glyph_box =
+                                    ClipRect::from_rect(gx as i32, gy as i32, m.width.into(), m.height.into());
+                                let glyph_kind =
+                                    GpuPrimitive::pack_kind_and_offset(PRIM_KIND_GLYPH_GRAY, m.atlas_offset);
                                 is_slot_full = write(glyph_box, text_color, glyph_kind);
                             }
                         }
@@ -5298,13 +5120,10 @@ impl LayoutSolver {
                             (FONT_UNDERLINE, size.underline()),
                             (FONT_STRIKETHROUGH, size.strikethrough()),
                         ];
-                        for (_, decoration) in
-                            lines.iter().filter(|(bit, _)| decorations & bit != 0)
-                        {
+                        for (_, decoration) in lines.iter().filter(|(bit, _)| decorations & bit != 0) {
                             let top = baseline_y + i64::from(decoration.top);
                             let thickness = i64::from(decoration.thickness);
-                            let rect =
-                                ClipRect::from_rect_i64(line.start_x, top, line_w, thickness);
+                            let rect = ClipRect::from_rect_i64(line.start_x, top, line_w, thickness);
                             write(rect, text_color, box_kind);
                         }
                     }
@@ -5312,8 +5131,7 @@ impl LayoutSolver {
                     let preedit_span = preedit.as_ref().and_then(|bytes| measure_span(size, bytes));
                     if let Some((box_x, box_w)) = preedit_span {
                         let underline_y = line.top_y + line.line_h - preedit_underline_h;
-                        let underline =
-                            ClipRect::from_rect_i64(box_x, underline_y, box_w, preedit_underline_h);
+                        let underline = ClipRect::from_rect_i64(box_x, underline_y, box_w, preedit_underline_h);
                         write(underline, text_color, box_kind);
                     }
 
@@ -5321,8 +5139,7 @@ impl LayoutSolver {
                         && line.byte_offset == caret_line_start
                     {
                         let caret_x = line.start_x + measure_to(size, byte.min(line_end));
-                        let caret_box =
-                            ClipRect::from_rect_i64(caret_x, line.top_y, caret_w, line.line_h);
+                        let caret_box = ClipRect::from_rect_i64(caret_x, line.top_y, caret_w, line.line_h);
                         write(caret_box, text_color, box_kind);
                         caret_rect = Some(caret_box);
                     }
@@ -5340,14 +5157,7 @@ impl LayoutSolver {
         }
         // @INVARIANT The root closes after every element, so its scrollbar and its border lie over every overlay of the page
         while let Some(open) = self.open_scrolls.pop() {
-            self.write_scroll_closing(
-                open,
-                view_rect,
-                scrolls,
-                out_primitives,
-                &mut written,
-                &mut dropped,
-            );
+            self.write_scroll_closing(open, view_rect, scrolls, out_primitives, &mut written, &mut dropped);
         }
 
         LayoutSolveResult {
@@ -5361,12 +5171,7 @@ impl LayoutSolver {
     // in the flow there, and then moves to stay inside the scrollport, before any child reads its box
     #[cold]
     #[inline(never)]
-    fn place_positioned<const ALIGNS_BASELINES: bool>(
-        &mut self,
-        index: usize,
-        parent: usize,
-        p_flags: u32,
-    ) {
+    fn place_positioned<const ALIGNS_BASELINES: bool>(&mut self, index: usize, parent: usize, p_flags: u32) {
         let flags = self.frame.elements()[index].layout_flags;
         if (flags & HOST_HIDDEN) != 0 {
             self.place_hidden_node(index, parent);
@@ -5436,28 +5241,19 @@ impl LayoutSolver {
     // @INVARIANT Pass 0 lets through only the modes up to `CONTAINER_WRAP_COLUMNS` and place sends the children of a
     // masonry elsewhere, so a parent that is neither a column nor a row is a wrapping row, a row of columns or a stack
     #[inline(always)]
-    fn place_flow_child<const ALIGNS_BASELINES: bool>(
-        &mut self,
-        index: usize,
-        parent: usize,
-        p_flags: u32,
-    ) {
+    fn place_flow_child<const ALIGNS_BASELINES: bool>(&mut self, index: usize, parent: usize, p_flags: u32) {
         let p_gap = i32::from(self.frame.elements()[parent].gap);
         let p_mode = container_mode(p_flags);
         let LayoutNodeScratch { w: cw, h: ch, .. } = self.scratch[index];
         if p_mode == CONTAINER_COL {
             let cross_off = if (p_flags & CROSS_ALIGN_MASK) != 0 {
-                calculate_cross_offset::<ALIGNS_BASELINES>(
-                    p_flags,
-                    self.scratch[parent].inner_w - cw,
-                )
+                calculate_cross_offset::<ALIGNS_BASELINES>(p_flags, self.scratch[parent].inner_w - cw)
             } else {
                 0
             };
             self.scratch[index].x = self.scratch[parent].cursor_x + cross_off;
             self.scratch[index].y = self.scratch[parent].cursor_y;
-            self.scratch[parent].cursor_y =
-                (self.scratch[parent].cursor_y + ch + p_gap).min(MAX_PX);
+            self.scratch[parent].cursor_y = (self.scratch[parent].cursor_y + ch + p_gap).min(MAX_PX);
         } else if p_mode == CONTAINER_ROW {
             let cross_off = if (p_flags & CROSS_ALIGN_MASK) == 0 {
                 0
@@ -5468,8 +5264,7 @@ impl LayoutSolver {
             };
             self.scratch[index].x = self.scratch[parent].cursor_x;
             self.scratch[index].y = self.scratch[parent].cursor_y + cross_off;
-            self.scratch[parent].cursor_x =
-                (self.scratch[parent].cursor_x + cw + p_gap).min(MAX_PX);
+            self.scratch[parent].cursor_x = (self.scratch[parent].cursor_x + cw + p_gap).min(MAX_PX);
         } else {
             let child = index as u32;
             let is_first_line = child == self.intrinsic[parent].first_child;
@@ -5497,12 +5292,7 @@ impl LayoutSolver {
     // free width of a stack on one line, which Pass 2 stores at 0 or above, the value its line keeps there
     #[cold]
     #[inline(never)]
-    fn place_spread_child<const ALIGNS_BASELINES: bool>(
-        &mut self,
-        index: usize,
-        parent: usize,
-        p_flags: u32,
-    ) {
+    fn place_spread_child<const ALIGNS_BASELINES: bool>(&mut self, index: usize, parent: usize, p_flags: u32) {
         self.place_flow_child::<ALIGNS_BASELINES>(index, parent, p_flags);
         let mode = container_mode(p_flags);
         let is_first = index as u32 == self.intrinsic[parent].first_child;
@@ -5534,12 +5324,7 @@ impl LayoutSolver {
     // of the solver as arguments went through the stack, and inlined into the loop the line start made the place and emit
     // row of the dashboard 6 % slower
     #[inline(never)]
-    fn start_wrap_line<const ALIGNS_BASELINES: bool>(
-        &mut self,
-        row: usize,
-        line_start: u32,
-        is_first_line: bool,
-    ) {
+    fn start_wrap_line<const ALIGNS_BASELINES: bool>(&mut self, row: usize, line_start: u32, is_first_line: bool) {
         let row_elem = &self.frame.elements()[row];
         let flags = row_elem.layout_flags;
         let pad_left = i32::from(row_elem.padding[3]);
@@ -5595,13 +5380,12 @@ impl LayoutSolver {
         } else {
             0
         };
-        // The column heights stay `i64` because a tall masonry runs past `MAX_PX`, and only the position of each card is cut when it is stored
+        // The column heights stay `i64` because a tall masonry runs past `MAX_PX`, and only the position of each
+        // card is cut when it is stored
         let mut heights = [0i64; MAX_MASONRY_COLS];
         let mut child = first;
         while child != 0 {
-            let column = (0..columns as usize)
-                .min_by_key(|&column| heights[column])
-                .unwrap_or(0);
+            let column = (0..columns as usize).min_by_key(|&column| heights[column]).unwrap_or(0);
             let x = origin_x + offset_x + column as i64 * stride;
             self.scratch[child].x = x.min(MAX_PX.into()) as i32;
             self.scratch[child].y = (origin_y + heights[column]).min(MAX_PX.into()) as i32;
@@ -5629,10 +5413,8 @@ impl LayoutSolver {
     fn apply_flow_offset(&mut self, index: usize) {
         let LayoutNodeScratch { x, y, w, h, .. } = self.scratch[index];
         let offset = self.read_offset_block(index, [w, h]);
-        self.scratch[index].x =
-            (i64::from(x) + offset[0]).clamp(-2 * i64::from(MAX_PX), MAX_PX.into()) as i32;
-        self.scratch[index].y =
-            (i64::from(y) + offset[1]).clamp(-2 * i64::from(MAX_PX), MAX_PX.into()) as i32;
+        self.scratch[index].x = (i64::from(x) + offset[0]).clamp(-2 * i64::from(MAX_PX), MAX_PX.into()) as i32;
+        self.scratch[index].y = (i64::from(y) + offset[1]).clamp(-2 * i64::from(MAX_PX), MAX_PX.into()) as i32;
     }
 
     fn read_offset_block(&self, index: usize, base: [i32; 2]) -> [i64; 2] {
@@ -5656,7 +5438,8 @@ impl LayoutSolver {
         })
     }
 
-    // @INVARIANT The preedit goes into a copy of the field text at the caret, so Passes 1 to 4 lay it out while the guest buffer and the snapshot keep their text
+    // @INVARIANT The preedit goes into a copy of the field text at the caret, so Passes 1 to 4 lay it out while
+    // the guest buffer and the snapshot keep their text
     fn compose_preedit(&mut self, focus: FocusedField, preedit: &str) -> FocusedField {
         if preedit.is_empty() {
             return focus;
@@ -5707,23 +5490,13 @@ impl LayoutSolver {
                 ..*elem
             };
             let shadow_clip = self.find_shadow_clip(index, view_rect);
-            out_primitives[*written] =
-                build_box_primitive(shadow, 0, x, y, w, h, shadow_clip, PRIM_KIND_SHADOW);
+            out_primitives[*written] = build_box_primitive(shadow, 0, x, y, w, h, shadow_clip, PRIM_KIND_SHADOW);
             *written += 1;
         } else if elem.shadow_blur > 0 {
             *dropped += 1;
         }
         let border_sides = read_border_sides(&self.frame.ext_words, elem);
-        let primitive = build_box_primitive(
-            *elem,
-            border_sides,
-            x,
-            y,
-            w,
-            h,
-            parent_clip,
-            PRIM_KIND_IMAGE,
-        );
+        let primitive = build_box_primitive(*elem, border_sides, x, y, w, h, parent_clip, PRIM_KIND_IMAGE);
         let is_nearest = (mode & IMAGE_PIXELATED) != 0;
         out_primitives[*written] = GpuPrimitive {
             shadow_blur: GpuPrimitive::pack_image_dest(dest),
@@ -5736,19 +5509,15 @@ impl LayoutSolver {
         let pixels = start..start + elem.text_len as usize;
         // @SECURITY A host frame does not copy pixels or read a header, so its picture finds neither bytes nor an
         // encoded picture here, does not get a GPU image and draws its box
-        let has_pixels =
-            (self.frame.rgba_scratch.get(pixels.clone())).is_some_and(|bytes| !bytes.is_empty());
-        let is_encoded = size_word == 0
-            && (self.frame.encoded_pictures.get(start))
-                .is_some_and(|picture| picture.size_word != 0);
+        let has_pixels = (self.frame.rgba_scratch.get(pixels.clone())).is_some_and(|bytes| !bytes.is_empty());
+        let is_encoded =
+            size_word == 0 && (self.frame.encoded_pictures.get(start)).is_some_and(|picture| picture.size_word != 0);
         if is_encoded {
             let drawn = &mut self.encoded_draws[start];
             *drawn = [0, 1].map(|axis| drawn[axis].max(dest[axis]).max(1));
             self.image_placements.push(ImagePlacement {
                 primitive_index: *written,
-                source: PlacedPicture::Encoded {
-                    picture: start as u32,
-                },
+                source: PlacedPicture::Encoded { picture: start as u32 },
             });
         } else if size_word != 0 && has_pixels {
             self.image_placements.push(ImagePlacement {
@@ -5839,13 +5608,7 @@ impl LayoutSolver {
         self.visible_indices.push(index as u32);
     }
 
-    fn calculate_image_dest(
-        &self,
-        index: usize,
-        elem: &UiElement,
-        size_word: u32,
-        mode: u32,
-    ) -> [u32; 2] {
+    fn calculate_image_dest(&self, index: usize, elem: &UiElement, size_word: u32, mode: u32) -> [u32; 2] {
         let LayoutNodeScratch { w, h, .. } = self.get_solved_nodes()[index];
         let content = [
             w - i32::from(elem.padding[1]) - i32::from(elem.padding[3]),
@@ -6003,7 +5766,8 @@ impl LayoutSolver {
         }
     }
 
-    // @PERF Stays cold and out of line like `emit_image_primitives`, so the emit loop keeps its registers for the elements with no paint
+    // @PERF Stays cold and out of line like `emit_image_primitives`, so the emit loop keeps its registers for the
+    // elements with no paint
     #[cold]
     #[inline(never)]
     fn apply_paint(&mut self, index: usize, is_pressed: bool, elem: &mut UiElement) {
@@ -6016,11 +5780,7 @@ impl LayoutSolver {
             self.collect_owners();
         }
         let owner = self.owners[index];
-        if self
-            .hover_chain
-            .binary_search_by(|probe| owner.cmp(probe))
-            .is_err()
-        {
+        if self.hover_chain.binary_search_by(|probe| owner.cmp(probe)).is_err() {
             return;
         }
         let record = &self.frame.ext_words[record_start..];
@@ -6044,11 +5804,7 @@ impl LayoutSolver {
             paint_fields(elem, fields, &record[1..], scale_permille, cq_lengths);
         }
         if is_pressed && (mask & EXT_ACTIVE_PAINT) != 0 {
-            let start = if has_hover {
-                1 + EXT_PAINT_BLOCK_WORDS
-            } else {
-                1
-            };
+            let start = if has_hover { 1 + EXT_PAINT_BLOCK_WORDS } else { 1 };
             let fields = mask >> EXT_ACTIVE_FIELDS_SHIFT;
             paint_fields(elem, fields, &record[start..], scale_permille, cq_lengths);
         }
@@ -6094,7 +5850,8 @@ impl LayoutSolver {
         }
     }
 
-    // @INVARIANT The box inside the padding clips the text, the caret and the children of a field, while its clip_rect stays the outer box, so a press on the padding still finds the field
+    // @INVARIANT The box inside the padding clips the text, the caret and the children of a field, while its
+    // clip_rect stays the outer box, so a press on the padding still finds the field
     fn calculate_content_clip(&self, index: usize) -> ClipRect {
         let elem = &self.frame.elements()[index];
         let scratch = &self.scratch[index];
@@ -6110,13 +5867,10 @@ impl LayoutSolver {
         scratch.clip_rect.intersect(inner_box)
     }
 
-    // @INVARIANT While `follows_caret` holds the scroll keeps the caret inside the field, no scroll leaves empty space after the end of the text, and the glyphs are laid out from byte 0 of the line, so their subpixel phases stay the same at every scroll
-    fn solve_field_scroll(
-        &mut self,
-        index: usize,
-        focus: FocusedField,
-        metrics: &mut impl FontMetrics,
-    ) -> SolvedField {
+    // @INVARIANT While `follows_caret` holds the scroll keeps the caret inside the field, no scroll leaves empty
+    // space after the end of the text, and the glyphs are laid out from byte 0 of the line, so their subpixel
+    // phases stay the same at every scroll
+    fn solve_field_scroll(&mut self, index: usize, focus: FocusedField, metrics: &mut impl FontMetrics) -> SolvedField {
         let elem = self.frame.elements()[index];
         let scratch = self.scratch[index];
         let [inner_w, inner_h] = [scratch.inner_w, scratch.inner_h].map(i64::from);
@@ -6145,10 +5899,7 @@ impl LayoutSolver {
             lines.push(offset..offset + line.len());
             ControlFlow::Continue(())
         });
-        let caret_line = lines
-            .iter()
-            .rposition(|line| line.start <= caret)
-            .unwrap_or(0);
+        let caret_line = lines.iter().rposition(|line| line.start <= caret).unwrap_or(0);
         solved.caret_line_start = lines.get(caret_line).map_or(0, |line| line.start);
         let line_h = i64::from(size.line_height());
         let caret_y = caret_line as i64 * line_h;
@@ -6162,11 +5913,7 @@ impl LayoutSolver {
         solved
     }
 
-    fn find_text_size<'m, M: FontMetrics>(
-        &self,
-        index: usize,
-        metrics: &'m mut M,
-    ) -> &'m mut M::Size {
+    fn find_text_size<'m, M: FontMetrics>(&self, index: usize, metrics: &'m mut M) -> &'m mut M::Size {
         let font_size = resolve_font_size(self.frame.elements()[index].font_size);
         let px_26_6 = if self.frame.holds_cq_lengths {
             self.frame.cq_font_px_26_6[index]
@@ -6227,8 +5974,7 @@ impl LayoutSolver {
         let scroll_x = i64::from(scroll_offset[0]) + field.map_or(0, |field| field.scroll_x);
         let scroll_y = i64::from(scroll_offset[1]) + field.map_or(0, |field| field.scroll_y);
         let text_origin_x = i64::from(scratch.x) + (elem.padding[3] as i64) - scroll_x;
-        let text_origin_y =
-            i64::from(scratch.y) + (elem.padding[0] as i64) - scroll_y + base_y_offset;
+        let text_origin_y = i64::from(scratch.y) + (elem.padding[0] as i64) - scroll_y + base_y_offset;
 
         let mut line_idx = 0i64;
         for_each_text_line(
@@ -6254,8 +6000,7 @@ impl LayoutSolver {
                 let full_len = line_str.len();
                 let (line_str, ellipsis) = if cuts {
                     let line_end = byte_offset + line_str.len();
-                    let is_last = line_idx == max_lines
-                        && text[line_end..].chars().any(|ch| !ch.is_whitespace());
+                    let is_last = line_idx == max_lines && text[line_end..].chars().any(|ch| !ch.is_whitespace());
                     let hidden_end = if is_last { text.len() } else { line_end };
                     cut_line(size, line_str, inner_w, ellipsis_26_6, is_last, hidden_end)
                 } else {
@@ -6263,9 +6008,7 @@ impl LayoutSolver {
                 };
                 let drawn_w = match ellipsis {
                     Some(ellipsis) => ellipsis.end_x,
-                    None if line_str.len() < full_len => {
-                        i64::from(measure_unwrapped_text(size, line_str, true).w)
-                    }
+                    None if line_str.len() < full_len => i64::from(measure_unwrapped_text(size, line_str, true).w),
                     None => line_w_px,
                 };
                 let start_x = if halves_h != 0 {
@@ -6452,12 +6195,7 @@ pub fn resolve_font_size(font_size: u16) -> u16 {
     (font_size & FONT_FACE_BITS) | px
 }
 
-fn find_nearest_char_boundary(
-    size: &mut impl SizeMetrics,
-    text: &str,
-    x: i32,
-    picks_glyph_cell: bool,
-) -> usize {
+fn find_nearest_char_boundary(size: &mut impl SizeMetrics, text: &str, x: i32, picks_glyph_cell: bool) -> usize {
     let target_26_6 = i64::from(x) * 64;
     let mut pen_x_26_6 = 0i64;
     for (index, ch) in text.char_indices() {
@@ -6473,10 +6211,7 @@ fn find_nearest_char_boundary(
         pen_x_26_6 = next_pen;
     }
     if picks_glyph_cell {
-        return text
-            .char_indices()
-            .next_back()
-            .map_or(0, |(index, _)| index);
+        return text.char_indices().next_back().map_or(0, |(index, _)| index);
     }
     text.len()
 }
@@ -6542,13 +6277,7 @@ struct ElementLine<'a> {
 }
 
 impl ElementLine<'_> {
-    fn find_byte_at(
-        &self,
-        size: &mut impl SizeMetrics,
-        text: &str,
-        x: i64,
-        picks_glyph_cell: bool,
-    ) -> usize {
+    fn find_byte_at(&self, size: &mut impl SizeMetrics, text: &str, x: i64, picks_glyph_cell: bool) -> usize {
         match self.ellipsis {
             Some(ellipsis) if x >= ellipsis.x && picks_glyph_cell => {
                 let hidden = text[..ellipsis.hidden_end].trim_end_matches('\n');
@@ -6556,8 +6285,7 @@ impl ElementLine<'_> {
             }
             Some(ellipsis) if x >= ellipsis.x => ellipsis.hidden_end,
             _ => {
-                let offset =
-                    find_nearest_char_boundary(size, self.text, clamp_to_i32(x), picks_glyph_cell);
+                let offset = find_nearest_char_boundary(size, self.text, clamp_to_i32(x), picks_glyph_cell);
                 self.byte_offset + offset
             }
         }
@@ -6565,9 +6293,7 @@ impl ElementLine<'_> {
 
     fn end_byte(&self) -> usize {
         self.ellipsis
-            .map_or(self.byte_offset + self.text.len(), |ellipsis| {
-                ellipsis.hidden_end
-            })
+            .map_or(self.byte_offset + self.text.len(), |ellipsis| ellipsis.hidden_end)
     }
 }
 
@@ -6667,7 +6393,8 @@ struct PlaceKey {
 
 // @INVARIANT Pass 0 bounds elements to the Frame Arena and copied text to `MAX_TEXT_BYTES`, so child counts, indices,
 // and line counts all fit in `u32`. Root `0` has no parent and every child has index > 0, so `0` terminates child lists.
-// @PERF Passes 2 to 4 read this node of every element in every solve, so its widths stay `i32` and an element takes 32 bytes. Widened to `i64` the node takes 40 bytes again
+// @PERF Passes 2 to 4 read this node of every element in every solve, so its widths stay `i32` and an element takes
+// 32 bytes. Widened to `i64` the node takes 40 bytes again
 #[rustfmt::skip]
 #[derive(Copy, Clone, Default)]
 struct IntrinsicNode {
@@ -6681,14 +6408,16 @@ struct IntrinsicNode {
     handed_out_child_count : u32,
 }
 
-// @PERF Pass 1 writes the maxima of every parent of a new frame, so they stay `i32` like the widths they come from and a parent takes 8 bytes
+// @PERF Pass 1 writes the maxima of every parent of a new frame, so they stay `i32` like the widths they come from
+// and a parent takes 8 bytes
 #[derive(Copy, Clone, Default)]
 struct ChildWidthMaxima {
     max_child_w: i32,
     max_extra_per_weight: i32,
 }
 
-// The minimum widths stay `i32` like the preferred widths they are cut from. The sum over the children of a row stops at `MAX_PX`, and `hand_out_shrunk_widths` adds the exact room again
+// The minimum widths stay `i32` like the preferred widths they are cut from. The sum over the children of a row
+// stops at `MAX_PX`, and `hand_out_shrunk_widths` adds the exact room again
 #[derive(Copy, Clone, Default)]
 struct MinWidthNode {
     min_w: i32,
@@ -6782,10 +6511,8 @@ impl CqLengths {
     // leaves it as it is
     fn from_floor_block(block: &[u32], flags: u8, scale_permille: u16, full: &Self) -> Self {
         let has = |flag: u8| (flags & flag) != 0;
-        let to_length =
-            |px: u32| to_device_px(px & 0xFFFF, scale_permille).min(u16::MAX.into()) as u16;
-        let to_size =
-            |px: u32| to_device_size(px & 0xFFFF, scale_permille).min(u16::MAX.into()) as u16;
+        let to_length = |px: u32| to_device_px(px & 0xFFFF, scale_permille).min(u16::MAX.into()) as u16;
+        let to_size = |px: u32| to_device_size(px & 0xFFFF, scale_permille).min(u16::MAX.into()) as u16;
         let blur = (block[3] >> 16) & 0xFF;
         Self {
             width: if has(CQ_LERP_WIDTH) {
@@ -6870,9 +6597,7 @@ impl CqNode {
 
     // The font keeps the bits of its face and its lines and takes the whole size nearest to its `26.6` size
     fn calculate_lengths(&self, font_px_26_6: u32) -> CqLengths {
-        let lerp = |floor: u16, full: u16| {
-            calculate_cq_length(floor.into(), full.into(), self.progress) as u16
-        };
+        let lerp = |floor: u16, full: u16| calculate_cq_length(floor.into(), full.into(), self.progress) as u16;
         let [floor, full] = [self.floor, self.full];
         let font_px = (font_px_26_6 + 32) >> 6;
         CqLengths {
@@ -6888,8 +6613,7 @@ impl CqNode {
 
     // A font of 0 at full size moves from the default size
     fn calculate_font_px_26_6(&self) -> u32 {
-        let font_px_26_6 =
-            |font_size: u16| u32::from(resolve_font_size(font_size) & FONT_PX_MASK) << 6;
+        let font_px_26_6 = |font_size: u16| u32::from(resolve_font_size(font_size) & FONT_PX_MASK) << 6;
         let [floor, full] = [self.floor.font_size, self.full.font_size].map(font_px_26_6);
         calculate_cq_length(floor, full, self.progress)
     }
@@ -7023,11 +6747,7 @@ impl ViewSized {
         let sets_width = elem.width != 0 || (elem.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0;
         let permille = [
             if sets_width { 0 } else { view as u16 },
-            if elem.height != 0 {
-                0
-            } else {
-                (view >> 16) as u16
-            },
+            if elem.height != 0 { 0 } else { (view >> 16) as u16 },
         ];
         (permille != [0; 2]).then_some(Self {
             index: index as u32,
@@ -7118,12 +6838,7 @@ impl ElementVisitor for Pass0Visitor<'_> {
     }
 
     #[inline(always)]
-    fn visit(
-        &mut self,
-        arena: &GuestArena,
-        index: usize,
-        elem: &mut UiElement,
-    ) -> Result<(), LayoutError> {
+    fn visit(&mut self, arena: &GuestArena, index: usize, elem: &mut UiElement) -> Result<(), LayoutError> {
         // @INVARIANT Root (`i == 0`) must have `parent_idx == u32::MAX` and every node `i > 0` must satisfy `parent_idx < i`,
         // so the tree is a topological DAG without cycles
         if index == 0 {
@@ -7141,9 +6856,7 @@ impl ElementVisitor for Pass0Visitor<'_> {
 
         let ext_idx = elem.ext_idx;
         if ext_idx != 0 {
-            let Some(record) =
-                read_valid_ext_record(self.ext_words, ext_idx as usize, elem.layout_flags)
-            else {
+            let Some(record) = read_valid_ext_record(self.ext_words, ext_idx as usize, elem.layout_flags) else {
                 cold_path();
                 return Err(LayoutError::InvalidElementExt { index });
             };
@@ -7157,15 +6870,7 @@ impl ElementVisitor for Pass0Visitor<'_> {
             }
             // @PERF A record with a lengths block, a cursor hint, a virtual block or an image block is checked inside the
             // branch of the sizing block, so a record with paints only passes one test here, as it did before the lengths
-            if (mask
-                & (EXT_SIZING
-                    | EXT_CQ_LERP
-                    | EXT_CURSOR_MASK
-                    | EXT_VIRTUAL_LIST
-                    | EXT_IMAGE
-                    | EXT_MORE))
-                != 0
-            {
+            if (mask & (EXT_SIZING | EXT_CQ_LERP | EXT_CURSOR_MASK | EXT_VIRTUAL_LIST | EXT_IMAGE | EXT_MORE)) != 0 {
                 if (mask & EXT_MORE) != 0 {
                     self.capture_link(arena, index, elem)?;
                 }
@@ -7209,12 +6914,7 @@ impl ElementVisitor for Pass0Visitor<'_> {
 
 impl Pass0Visitor<'_> {
     #[inline(always)]
-    fn copy_element_text(
-        &mut self,
-        arena: &GuestArena,
-        index: usize,
-        elem: &UiElement,
-    ) -> Result<(), LayoutError> {
+    fn copy_element_text(&mut self, arena: &GuestArena, index: usize, elem: &UiElement) -> Result<(), LayoutError> {
         let start = self.text_bytes.len();
         let copied = arena.append_slice(
             elem.text_offset,
@@ -7245,12 +6945,7 @@ impl Pass0Visitor<'_> {
     // link invalid, since the targets of a chat come from what people post
     #[cold]
     #[inline(never)]
-    fn capture_link(
-        &mut self,
-        arena: &GuestArena,
-        index: usize,
-        elem: &UiElement,
-    ) -> Result<(), LayoutError> {
+    fn capture_link(&mut self, arena: &GuestArena, index: usize, elem: &UiElement) -> Result<(), LayoutError> {
         let record = &self.ext_words[elem.ext_idx as usize - 1..];
         let Some([offset, len]) = read_link_block(record) else {
             return Ok(());
@@ -7261,15 +6956,9 @@ impl Pass0Visitor<'_> {
         let invalid = find_invalid_target_len(len);
         let out_of_bounds = LayoutError::LinkSliceOutOfBounds { index, offset, len };
         if !is_host_link(elem) {
-            let is_readable = invalid.is_some()
-                || arena
-                    .read_prefix(offset, len, self.readable_tail, &mut [])
-                    .is_some();
-            return if is_readable {
-                Ok(())
-            } else {
-                Err(out_of_bounds)
-            };
+            let is_readable =
+                invalid.is_some() || arena.read_prefix(offset, len, self.readable_tail, &mut []).is_some();
+            return if is_readable { Ok(()) } else { Err(out_of_bounds) };
         }
         let copied = match invalid {
             Some(invalid) => Err(invalid),
@@ -7282,10 +6971,7 @@ impl Pass0Visitor<'_> {
                 out_of_bounds,
             )?,
         };
-        let target = copied.map_or_else(LinkTarget::Invalid, |[start, len]| LinkTarget::Valid {
-            start,
-            len,
-        });
+        let target = copied.map_or_else(LinkTarget::Invalid, |[start, len]| LinkTarget::Valid { start, len });
         self.links.push(FrameLink {
             index: index as u32,
             target,
@@ -7324,8 +7010,7 @@ impl Pass0Visitor<'_> {
         let sets_height = elem.height != 0
             || (flags & (LAYOUT_EXPAND_H | LAYOUT_HEIGHT_PERMILLE)) != 0
             || (view >> 16) != 0
-            || ((mask & EXT_SIZING) != 0
-                && self.ext_words[record + count_ext_words_before(mask, EXT_SIZING) + 1] != 0);
+            || ((mask & EXT_SIZING) != 0 && self.ext_words[record + count_ext_words_before(mask, EXT_SIZING) + 1] != 0);
         let refused_bits = SCROLL_BITS | LEAF_KIND_MASK | MAIN_ALIGN_MASK;
         if index == 0
             || (flags & CONTAINER_MODE_MASK) != CONTAINER_COL
@@ -7384,11 +7069,7 @@ impl Pass0Visitor<'_> {
         }
         // @INVARIANT A top layer takes `LAYOUT_HOST_SIZED` once every check of its visit passed, its text copied here too,
         // so an error of its visit names the flags the guest wrote
-        let layer_bit = if is_top_layer(flags) {
-            LAYOUT_HOST_SIZED
-        } else {
-            0
-        };
+        let layer_bit = if is_top_layer(flags) { LAYOUT_HOST_SIZED } else { 0 };
         let leaf_kind = flags & LEAF_KIND_MASK;
         if (leaf_kind == PIXELS_LEAF || layer_bit != 0) && (flags & LAYOUT_HOST_SIZED) != 0 {
             let mask = if ext_idx == 0 {
@@ -7429,8 +7110,7 @@ impl Pass0Visitor<'_> {
         }
         if leaf_kind == TEXT_INPUT_LEAF {
             let is_masked = (a11y_flags & A11Y_PASSWORD) != 0;
-            let kept_len =
-                self.capture_text_input(arena, index, id, offset, len, flags, is_masked)?;
+            let kept_len = self.capture_text_input(arena, index, id, offset, len, flags, is_masked)?;
             return Ok(Some(CapturedLeaf {
                 text_len: kept_len,
                 host_flags: layer_bit,
@@ -7438,9 +7118,7 @@ impl Pass0Visitor<'_> {
         }
         if leaf_kind == PIXELS_LEAF {
             let block = find_layout_block(self.ext_words, ext_idx as usize, EXT_IMAGE);
-            let [size_word, mode] = block.map_or([0; 2], |block| {
-                [self.ext_words[block], self.ext_words[block + 1]]
-            });
+            let [size_word, mode] = block.map_or([0; 2], |block| [self.ext_words[block], self.ext_words[block + 1]]);
             if size_word != 0 {
                 self.copy_rgba_pixels(arena, index, size_word, offset, len)?;
             } else {
@@ -7475,15 +7153,10 @@ impl Pass0Visitor<'_> {
 
     // @SECURITY A top layer closes by its id, so a layer of the placement 5 with an id of 0 or `DISABLED_ID` fails the frame.
     // The side of an `INSIDE` layer has no meaning and the root has no anchor, so both fail with `refusal`
-    fn capture_top_layer(
-        &mut self,
-        index: usize,
-        elem: &UiElement,
-        refusal: &LayoutError,
-    ) -> Result<(), LayoutError> {
+    fn capture_top_layer(&mut self, index: usize, elem: &UiElement, refusal: &LayoutError) -> Result<(), LayoutError> {
         let flags = elem.layout_flags;
-        let is_inside_with_side = (flags & LAYER_ALIGN_MASK) == LAYER_ALIGN_INSIDE
-            && (flags & LAYER_SIDE_MASK) != LAYER_SIDE_BLOCK_END;
+        let is_inside_with_side =
+            (flags & LAYER_ALIGN_MASK) == LAYER_ALIGN_INSIDE && (flags & LAYER_SIDE_MASK) != LAYER_SIDE_BLOCK_END;
         if !is_top_layer(flags) || index == 0 || is_inside_with_side {
             return Err(refusal.clone());
         }
@@ -7497,8 +7170,7 @@ impl Pass0Visitor<'_> {
         if let Some(reason) = reason {
             return Err(LayoutError::InvalidTopLayer { index, reason });
         }
-        self.top_layers
-            .push(TopLayer::new(index, elem.parent_idx, is_hover));
+        self.top_layers.push(TopLayer::new(index, elem.parent_idx, is_hover));
         Ok(())
     }
 
@@ -7513,9 +7185,7 @@ impl Pass0Visitor<'_> {
         let pictures = &mut *self.encoded_pictures;
         let captured = (self.images).capture(arena, offset, len, readable_tail, pictures);
         captured.map_err(|error| match error {
-            AppendError::InvalidRange => {
-                LayoutError::EncodedImageOutOfBounds { index, offset, len }
-            }
+            AppendError::InvalidRange => LayoutError::EncodedImageOutOfBounds { index, offset, len },
             AppendError::OutputFull => LayoutError::EncodedImageOverflow,
         })
     }
@@ -7605,9 +7275,7 @@ impl Pass0Visitor<'_> {
         let expected_bytes = (src_w as u64) * (src_h as u64) * 4;
         if src_w == 0 || src_h == 0 || expected_bytes != (len as u64) {
             cold_path();
-            return Err(LayoutError::from_pixels_element(
-                index, size_word, offset, len,
-            ));
+            return Err(LayoutError::from_pixels_element(index, size_word, offset, len));
         }
         let start = self.rgba_scratch.len();
         // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of pixels, so a `.nak` that
@@ -7626,9 +7294,7 @@ impl Pass0Visitor<'_> {
             }
             Err(AppendError::InvalidRange) => {
                 cold_path();
-                Err(LayoutError::from_pixels_element(
-                    index, size_word, offset, len,
-                ))
+                Err(LayoutError::from_pixels_element(index, size_word, offset, len))
             }
             Err(AppendError::OutputFull) => {
                 cold_path();
@@ -7732,10 +7398,7 @@ fn check_frame_output(ctx: &FrameContext, viewport: [u16; 2]) -> Result<(), Layo
 }
 
 fn read_valid_ranges(ctx: &FrameContext) -> [[u16; 2]; 2] {
-    [
-        [ctx.valid_w_min, ctx.valid_w_end],
-        [ctx.valid_h_min, ctx.valid_h_end],
-    ]
+    [[ctx.valid_w_min, ctx.valid_w_end], [ctx.valid_h_min, ctx.valid_h_end]]
 }
 
 // @PERF Stays out of line, so the Pass 0 of a frame with no title keeps its body
@@ -7780,17 +7443,12 @@ fn capture_title(
 // @PERF A record with paints only is checked here by its two paint bits, and a record with any other bit goes whole to
 // `read_valid_layout_record`, so the Pass 0 loop holds no code for the layout blocks. With the words of every component
 // counted in the loop, the two `cq` blocks made the Pass 0 of the dashboard 4 % slower
-fn read_valid_ext_record(
-    ext_words: &[u32],
-    ext_idx: usize,
-    layout_flags: u32,
-) -> Option<CheckedRecord> {
+fn read_valid_ext_record(ext_words: &[u32], ext_idx: usize, layout_flags: u32) -> Option<CheckedRecord> {
     let mask = *ext_words.get(ext_idx - 1)?;
     if (mask & !EXT_PAINT_BITS) != 0 {
         return read_valid_layout_record(ext_words, ext_idx - 1, mask, layout_flags);
     }
-    let paints =
-        usize::from((mask & EXT_HOVER_PAINT) != 0) + usize::from((mask & EXT_ACTIVE_PAINT) != 0);
+    let paints = usize::from((mask & EXT_HOVER_PAINT) != 0) + usize::from((mask & EXT_ACTIVE_PAINT) != 0);
     let end = ext_idx + EXT_PAINT_BLOCK_WORDS * paints;
     (paints != 0 && end <= ext_words.len()).then_some(CheckedRecord { mask, view: 0 })
 }
@@ -7798,12 +7456,7 @@ fn read_valid_ext_record(
 // The check reads word 3 of the sizing block, so the loop of Pass 0 reads the lengths of the View without a load
 #[cold]
 #[inline(never)]
-fn read_valid_layout_record(
-    ext_words: &[u32],
-    start: usize,
-    mask: u32,
-    layout_flags: u32,
-) -> Option<CheckedRecord> {
+fn read_valid_layout_record(ext_words: &[u32], start: usize, mask: u32, layout_flags: u32) -> Option<CheckedRecord> {
     let end = start + count_ext_record_words(&ext_words[start..])?;
     if (mask & EXT_COMPONENTS) == 0 || end > ext_words.len() {
         return None;
@@ -7898,15 +7551,11 @@ fn has_valid_layout_blocks(record: &[u32], layout_flags: u32) -> bool {
         };
         (word as i32).unsigned_abs() <= most.unsigned_abs()
     };
-    is_inside(record[block], EXT_OFFSET_X_PERMILLE)
-        && is_inside(record[block + 1], EXT_OFFSET_Y_PERMILLE)
+    is_inside(record[block], EXT_OFFSET_X_PERMILLE) && is_inside(record[block + 1], EXT_OFFSET_Y_PERMILLE)
 }
 
 fn is_host_link(elem: &UiElement) -> bool {
-    elem.role == ROLE_LINK
-        && elem.id != 0
-        && elem.id != DISABLED_ID
-        && (elem.a11y_flags & A11Y_TAKES_POINTER) != 0
+    elem.role == ROLE_LINK && elem.id != 0 && elem.id != DISABLED_ID && (elem.a11y_flags & A11Y_TAKES_POINTER) != 0
 }
 
 // @INVARIANT A text input and a top layer of the placement 5 have an id other than 0, which Pass 0 checks for a guest and the
@@ -7988,11 +7637,7 @@ fn hash_path(bytes: &[u8]) -> u64 {
 // @SECURITY Pass 0 refuses a `LAYOUT_HOST_SIZED` the guest wrote and sets it on a picture and on a record with a sizing
 // block. A block is found behind the mask of a record Pass 0 checked whole, and a picture without a record finds none
 fn find_layout_block(ext_words: &[u32], ext_idx: usize, component: u32) -> Option<usize> {
-    let mask = if ext_idx == 0 {
-        0
-    } else {
-        ext_words[ext_idx - 1]
-    };
+    let mask = if ext_idx == 0 { 0 } else { ext_words[ext_idx - 1] };
     ((mask & component) != 0).then(|| ext_idx - 1 + count_ext_words_before(mask, component))
 }
 
@@ -8013,24 +7658,16 @@ fn read_bounds_and_weights(ext_words: &[u32], elem: &UiElement) -> (SizeBounds, 
     if (elem.layout_flags & LAYOUT_HOST_SIZED) == 0 {
         return (NO_SIZE_BOUNDS, [1, 1]);
     }
-    find_layout_block(ext_words, elem.ext_idx as usize, EXT_SIZING).map_or(
-        (NO_SIZE_BOUNDS, [1, 1]),
-        |block| {
-            let weights = [EXT_SIZING_W_WEIGHT_SHIFT, EXT_SIZING_H_WEIGHT_SHIFT]
-                .map(|shift| i64::from((ext_words[block + 2] >> shift) & 0xFF).max(1));
-            (SizeBounds::read_block(ext_words, block), weights)
-        },
-    )
+    find_layout_block(ext_words, elem.ext_idx as usize, EXT_SIZING).map_or((NO_SIZE_BOUNDS, [1, 1]), |block| {
+        let weights = [EXT_SIZING_W_WEIGHT_SHIFT, EXT_SIZING_H_WEIGHT_SHIFT]
+            .map(|shift| i64::from((ext_words[block + 2] >> shift) & 0xFF).max(1));
+        (SizeBounds::read_block(ext_words, block), weights)
+    })
 }
 
 // Every write reads the logical words, so a record that many elements share takes the same device words from each of
 // them. A bound stops at `u16::MAX` device pixels like a width
-fn write_scaled_sizing_block(
-    logical_ext_words: &[u32],
-    ext_words: &mut [u32],
-    ext_idx: u32,
-    scale_permille: u16,
-) {
+fn write_scaled_sizing_block(logical_ext_words: &[u32], ext_words: &mut [u32], ext_idx: u32, scale_permille: u16) {
     let Some(block) = find_layout_block(logical_ext_words, ext_idx as usize, EXT_SIZING) else {
         return;
     };
@@ -8071,28 +7708,19 @@ const fn is_baseline_row(flags: u32) -> bool {
 // A wrapping row and a row of columns find each line from the final widths of its children
 #[inline(always)]
 const fn breaks_greedy_lines(flags: u32) -> bool {
-    matches!(
-        container_mode(flags),
-        CONTAINER_WRAP_GREEDY | CONTAINER_WRAP_COLUMNS
-    )
+    matches!(container_mode(flags), CONTAINER_WRAP_GREEDY | CONTAINER_WRAP_COLUMNS)
 }
 
 // An expanding child with a basis takes the width of a column of a masonry or of a row of columns
 #[inline(always)]
 const fn takes_column_width(flags: u32) -> bool {
-    matches!(
-        container_mode(flags),
-        CONTAINER_WRAP_MASONRY | CONTAINER_WRAP_COLUMNS
-    )
+    matches!(container_mode(flags), CONTAINER_WRAP_MASONRY | CONTAINER_WRAP_COLUMNS)
 }
 
 // A wrapping row and a stack hand out the widths of their lines in their own visit of Pass 2
 #[inline(always)]
 const fn hands_out_line_widths(flags: u32) -> bool {
-    matches!(
-        container_mode(flags),
-        CONTAINER_WRAP_GREEDY | CONTAINER_WRAP_STACK
-    )
+    matches!(container_mode(flags), CONTAINER_WRAP_GREEDY | CONTAINER_WRAP_STACK)
 }
 
 // @INVARIANT Pass 0 lets through only `PLACEMENT_FLOW`, `PLACEMENT_OVERLAY`, the three sticky values, none of which sets
@@ -8107,10 +7735,7 @@ const fn is_overlay(flags: u32) -> bool {
 }
 
 const fn is_compact_boundary(elem: &UiElement, index: usize) -> bool {
-    index == 0
-        || elem.width != 0
-        || elem.text_len != 0
-        || (elem.layout_flags & COMPACT_BOUNDARY_BITS) != 0
+    index == 0 || elem.width != 0 || elem.text_len != 0 || (elem.layout_flags & COMPACT_BOUNDARY_BITS) != 0
 }
 
 const fn is_expanding_w(elem: &UiElement) -> bool {
@@ -8156,12 +7781,7 @@ fn is_radio(elem: &UiElement) -> bool {
     elem.role == ROLE_RADIO && !is_text_input(elem.layout_flags)
 }
 
-fn find_nearest_ancestor_role(
-    elements: &[UiElement],
-    scope_start: usize,
-    mut index: usize,
-    role: u8,
-) -> Option<usize> {
+fn find_nearest_ancestor_role(elements: &[UiElement], scope_start: usize, mut index: usize, role: u8) -> Option<usize> {
     while index > scope_start {
         let parent = elements[index].parent_idx as usize;
         if parent >= index || parent < scope_start {
@@ -8302,8 +7922,8 @@ fn read_line_gap(ext_words: &[u32], elem: &UiElement) -> i64 {
 #[cold]
 #[inline(never)]
 fn read_sized_line_gap(ext_words: &[u32], ext_idx: u32, gap: u16) -> i64 {
-    let line_gap_plus_one = find_layout_block(ext_words, ext_idx as usize, EXT_SIZING)
-        .map_or(0, |block| ext_words[block + 2] & 0xFFFF);
+    let line_gap_plus_one =
+        find_layout_block(ext_words, ext_idx as usize, EXT_SIZING).map_or(0, |block| ext_words[block + 2] & 0xFFFF);
     match line_gap_plus_one {
         0 => gap.into(),
         plus_one => (plus_one - 1).into(),
@@ -8328,19 +7948,11 @@ fn is_text_input_id(id: u64) -> bool {
 // on a character boundary, which the slices of `get_element_text` need.
 #[inline(always)]
 fn is_continuation_byte_at(text_bytes: &[u8], start: usize) -> bool {
-    text_bytes
-        .get(start)
-        .is_some_and(|byte| (byte & 0xC0) == 0x80)
+    text_bytes.get(start).is_some_and(|byte| (byte & 0xC0) == 0x80)
 }
 
 // The 64 bytes of a `UiElement` with these fields and every other byte 0
-const fn element_bytes(
-    layout_flags: u32,
-    font_size: u16,
-    role: u8,
-    dir_and_level: u8,
-    a11y_flags: u16,
-) -> [u8; 64] {
+const fn element_bytes(layout_flags: u32, font_size: u16, role: u8, dir_and_level: u8, a11y_flags: u16) -> [u8; 64] {
     let mut bytes = [0; 64];
     let flags = layout_flags.to_le_bytes();
     let at = mem::offset_of!(UiElement, layout_flags);
@@ -8406,11 +8018,7 @@ fn paint_fields(
         let radius = u16::from_le_bytes([radius_low, radius_high]);
         let mut radius = to_device_px(radius.into(), scale_permille);
         if let Some([current, full]) = cq_lengths {
-            radius = scale_to_current(
-                radius,
-                current.corner_radius.into(),
-                full.corner_radius.into(),
-            );
+            radius = scale_to_current(radius, current.corner_radius.into(), full.corner_radius.into());
         }
         elem.corner_radius = radius.min(u16::MAX.into()) as u16;
     }
@@ -8447,10 +8055,7 @@ fn build_box_primitive(
         clip_min_xy: parent_clip.pack_min(),
         clip_max_xy: parent_clip.pack_max(),
         kind_and_offset: GpuPrimitive::pack_kind_and_offset(kind, 0),
-        border_width_and_sides: GpuPrimitive::pack_border_width_and_sides(
-            elem.border_width,
-            border_sides,
-        ),
+        border_width_and_sides: GpuPrimitive::pack_border_width_and_sides(elem.border_width, border_sides),
     }
 }
 
@@ -8481,10 +8086,7 @@ fn write_flat_primitive(
     }
     out_primitives[*written] = GpuPrimitive {
         pos: [rect.min_x as f32, rect.min_y as f32],
-        size: [
-            (rect.max_x - rect.min_x) as f32,
-            (rect.max_y - rect.min_y) as f32,
-        ],
+        size: [(rect.max_x - rect.min_x) as f32, (rect.max_y - rect.min_y) as f32],
         bg_color: color,
         border_color: 0,
         radius: 0.0,
@@ -8497,11 +8099,7 @@ fn write_flat_primitive(
     *written += 1;
 }
 
-fn measure_unwrapped_text(
-    size: &mut impl SizeMetrics,
-    text: &str,
-    needs_width: bool,
-) -> UnwrappedText {
+fn measure_unwrapped_text(size: &mut impl SizeMetrics, text: &str, needs_width: bool) -> UnwrappedText {
     let mut width = 0i64;
     let mut line_count = 0;
     for_each_text_line(text, size, None, needs_width, |_, _, line_w, _| {
@@ -8543,9 +8141,7 @@ fn for_each_text_line<'a, S: SizeMetrics>(
         para_offset += para.len() + 1;
         let Some(limit_px) = max_width_px else {
             let pen_26_6: i64 = if need_width {
-                para.chars()
-                    .map(|ch| i64::from(size.measure_advance_26_6(ch)))
-                    .sum()
+                para.chars().map(|ch| i64::from(size.measure_advance_26_6(ch))).sum()
             } else {
                 0
             };
@@ -8651,12 +8247,7 @@ fn measure_wrap_line(
 
 // @INVARIANT Pass 2 decided the lines of the stack, so a child alone on a line ends its line and a stack on one line holds
 // every child, as tall as the tallest of them
-fn find_stack_line(
-    nodes: &[LayoutNodeScratch],
-    intrinsic: &[IntrinsicNode],
-    stack: usize,
-    child: u32,
-) -> WrapLine {
+fn find_stack_line(nodes: &[LayoutNodeScratch], intrinsic: &[IntrinsicNode], stack: usize, child: u32) -> WrapLine {
     let node = &nodes[child as usize];
     let stack_node = &nodes[stack];
     if stack_node.is_stacked {
@@ -8710,8 +8301,10 @@ fn calculate_view_length(viewport: i64, permille: u16) -> u16 {
     calculate_permille_width(viewport, permille).clamp(1, u16::MAX.into()) as u16
 }
 
-// @PERF Stays cold and out of line like `hand_out_permille_widths`, so the Pass 2 loop keeps its registers for the elements that are no fluid masonry card
-// @INVARIANT For the first card of a masonry `place_masonry_children` finds this count of columns from the stride of this width, so the columns fill the inner width up to a remainder below their count
+// @PERF Stays cold and out of line like `hand_out_permille_widths`, so the Pass 2 loop keeps its registers for the
+// elements that are no fluid masonry card
+// @INVARIANT For the first card of a masonry `place_masonry_children` finds this count of columns from the stride of
+// this width, so the columns fill the inner width up to a remainder below their count
 #[cold]
 #[inline(never)]
 fn calculate_column_width(parent: &UiElement, inner_w: i64, narrowest_w: i64) -> i64 {
@@ -8760,11 +8353,7 @@ fn calculate_distance(shown: ClipRect, picture_box: ClipRect) -> u64 {
 }
 
 fn calculate_watch_flags(clip: ClipRect) -> u32 {
-    if clip.is_empty() {
-        0
-    } else {
-        WATCH_FLAG_VISIBLE
-    }
+    if clip.is_empty() { 0 } else { WATCH_FLAG_VISIBLE }
 }
 
 fn clamp_to_u16(value: i32) -> u16 {

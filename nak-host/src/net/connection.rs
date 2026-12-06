@@ -12,16 +12,16 @@ use bytes::Bytes;
 use mio::net::TcpStream;
 use mio::{Registry, Token};
 use quinn_proto::{
-    Connection, ConnectionError, ConnectionHandle, Dir, Endpoint, Event, ReadError, StreamEvent,
-    StreamId, VarInt, WriteError,
+    Connection, ConnectionError, ConnectionHandle, Dir, Endpoint, Event, ReadError, StreamEvent, StreamId, VarInt,
+    WriteError,
 };
 use rustls::{AlertDescription, CertificateError};
 use rustls_pki_types::CertificateDer;
 
 use nak_abi::wire::MAX_STREAM_CHUNK_LEN;
 use nak_transport::{
-    KEEP_ALIVE_INTERVAL, MuxEvent, PeerDelegationError, TcpMux, TlsMux, TlsMuxError, Transport,
-    UdpPort, read_peer_delegation, rearm_writable,
+    KEEP_ALIVE_INTERVAL, MuxEvent, PeerDelegationError, TcpMux, TlsMux, TlsMuxError, Transport, UdpPort,
+    read_peer_delegation, rearm_writable,
 };
 
 use super::{LoadError, PublisherChain};
@@ -107,8 +107,7 @@ impl Conn {
     }
 
     pub(super) fn is_expired(&self, now_secs: u64) -> bool {
-        self.not_after
-            .is_some_and(|not_after| now_secs >= not_after)
+        self.not_after.is_some_and(|not_after| now_secs >= not_after)
     }
 
     pub(super) fn transport(&self) -> Transport {
@@ -178,8 +177,7 @@ impl Conn {
                 let stream = quic.connection.streams().open(Dir::Bi)?;
                 if quic_window > MAX_STREAM_CHUNK_LEN {
                     let window = quic_window.max(MIN_RAISED_STREAM_WINDOW);
-                    let _ =
-                        (quic.connection.recv_stream(stream)).set_window(VarInt::from_u32(window));
+                    let _ = (quic.connection.recv_stream(stream)).set_window(VarInt::from_u32(window));
                 }
                 let mut chunks = vec![Bytes::from(head)];
                 if !body.is_empty() {
@@ -242,12 +240,7 @@ impl Conn {
         let mut signals = Vec::new();
         if let (Link::Quic(quic), StreamKey::Quic(id)) = (&mut self.link, stream) {
             quic.demands.insert(id, demand);
-            read_quic_stream(
-                &mut quic.connection,
-                id,
-                quic.demands.get_mut(&id),
-                &mut signals,
-            );
+            read_quic_stream(&mut quic.connection, id, quic.demands.get_mut(&id), &mut signals);
         }
         signals
     }
@@ -394,20 +387,18 @@ impl Conn {
             Link::Quic(quic) => {
                 while let Some(event) = quic.connection.poll() {
                     match event {
-                        Event::Connected => {
-                            match read_quic_delegation(&quic.connection, now_secs) {
-                                Ok((publisher, not_after)) => {
-                                    self.publisher = Some(publisher);
-                                    self.not_after = Some(not_after);
-                                    self.connected_at = Some(now);
-                                    signals.push(Signal::Connected { not_after });
-                                }
-                                Err(error) => {
-                                    signals.push(Signal::Failed(error));
-                                    break;
-                                }
+                        Event::Connected => match read_quic_delegation(&quic.connection, now_secs) {
+                            Ok((publisher, not_after)) => {
+                                self.publisher = Some(publisher);
+                                self.not_after = Some(not_after);
+                                self.connected_at = Some(now);
+                                signals.push(Signal::Connected { not_after });
                             }
-                        }
+                            Err(error) => {
+                                signals.push(Signal::Failed(error));
+                                break;
+                            }
+                        },
                         Event::ConnectionLost { reason } => {
                             signals.push(Signal::Failed(classify_quic_error(&reason)));
                         }
@@ -423,20 +414,18 @@ impl Conn {
             Link::Tcp(tcp) => {
                 while let Some(input) = tcp.inbox.pop_front() {
                     match input {
-                        TcpInput::HandshakeDone => {
-                            match read_tcp_delegation(tcp.link.tls(), now_secs) {
-                                Ok((publisher, not_after)) => {
-                                    self.publisher = Some(publisher);
-                                    self.not_after = Some(not_after);
-                                    self.connected_at = Some(now);
-                                    signals.push(Signal::Connected { not_after });
-                                }
-                                Err(error) => {
-                                    tcp.fail(error);
-                                    tcp.inbox.clear();
-                                }
+                        TcpInput::HandshakeDone => match read_tcp_delegation(tcp.link.tls(), now_secs) {
+                            Ok((publisher, not_after)) => {
+                                self.publisher = Some(publisher);
+                                self.not_after = Some(not_after);
+                                self.connected_at = Some(now);
+                                signals.push(Signal::Connected { not_after });
                             }
-                        }
+                            Err(error) => {
+                                tcp.fail(error);
+                                tcp.inbox.clear();
+                            }
+                        },
                         TcpInput::Mux(event) => read_mux_event(tcp, event, &mut signals),
                     }
                 }
@@ -483,11 +472,7 @@ impl QuicConn {
     /// The streams whose unsent request bytes or read allowance the connection keeps.
     #[cfg(test)]
     pub(super) fn collect_kept_streams(&self) -> Vec<StreamId> {
-        self.unsent
-            .keys()
-            .chain(self.demands.keys())
-            .copied()
-            .collect()
+        self.unsent.keys().chain(self.demands.keys()).copied().collect()
     }
 
     fn write_unsent(&mut self, stream: StreamId) {
@@ -547,12 +532,7 @@ impl TcpConn {
 
     /// A connection over `socket` in memory, which counts as connected at once and stays outside the poll.
     #[cfg(test)]
-    pub(super) fn new_in_memory(
-        token: Token,
-        socket: MemorySocket,
-        link: TlsMux,
-        now: Instant,
-    ) -> Self {
+    pub(super) fn new_in_memory(token: Token, socket: MemorySocket, link: TlsMux, now: Instant) -> Self {
         Self {
             token,
             socket: TcpSocket::Memory(socket),
@@ -582,9 +562,7 @@ impl TcpConn {
             let room = (budget - total_read).min(buffer.len());
             let len = match self.socket.read(&mut buffer[..room]) {
                 Ok(0) => {
-                    self.fail(AttemptError::Connect(
-                        "server closed the connection".to_owned(),
-                    ));
+                    self.fail(AttemptError::Connect("server closed the connection".to_owned()));
                     return false;
                 }
                 Ok(len) => len,
@@ -623,16 +601,9 @@ impl TcpConn {
     }
 
     pub(super) fn rearm(&mut self, registry: &Registry) {
-        let wants_writable =
-            self.failure.is_none() && (!self.is_connected || self.link.has_unsent());
+        let wants_writable = self.failure.is_none() && (!self.is_connected || self.link.has_unsent());
         if let Some(socket) = self.socket.os_mut() {
-            rearm_writable(
-                registry,
-                socket,
-                self.token,
-                &mut self.is_write_armed,
-                wants_writable,
-            );
+            rearm_writable(registry, socket, self.token, &mut self.is_write_armed, wants_writable);
         }
     }
 
@@ -744,9 +715,7 @@ pub(super) fn classify_quic_error(error: &ConnectionError) -> AttemptError {
 
 pub(super) fn classify_tls_error(error: &rustls::Error) -> AttemptError {
     match error {
-        rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer) => {
-            AttemptError::KeyMismatch
-        }
+        rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer) => AttemptError::KeyMismatch,
         rustls::Error::InvalidCertificate(error) => {
             AttemptError::Tls(format!("{:?}", AlertDescription::from(error.clone())))
         }
@@ -830,9 +799,7 @@ fn count_authenticated_frames(connection: &Connection) -> u64 {
 fn classify_link_error(error: TlsMuxError) -> AttemptError {
     match error {
         TlsMuxError::Tls(error) => classify_tls_error(&error),
-        TlsMuxError::NoApplicationProtocol => {
-            classify_tls_error(&rustls::Error::NoApplicationProtocol)
-        }
+        TlsMuxError::NoApplicationProtocol => classify_tls_error(&rustls::Error::NoApplicationProtocol),
         TlsMuxError::Mux(error) => AttemptError::Connect(format!("{error:?}")),
         TlsMuxError::Closed => AttemptError::Connect("server closed the connection".to_owned()),
         TlsMuxError::Io(error) => AttemptError::Connect(error.to_string()),
@@ -920,10 +887,7 @@ fn read_quic_stream(
 }
 
 // @SECURITY Resumed QUIC sessions carry the ticket's leaf certificate, so re-check delegation expiry on every connect
-fn read_quic_delegation(
-    connection: &Connection,
-    now_secs: u64,
-) -> Result<(PublisherChain, u64), AttemptError> {
+fn read_quic_delegation(connection: &Connection, now_secs: u64) -> Result<(PublisherChain, u64), AttemptError> {
     let certs = connection
         .crypto_session()
         .peer_identity()
@@ -932,20 +896,14 @@ fn read_quic_delegation(
     read_delegation_keys(&certs, now_secs)
 }
 
-fn read_tcp_delegation(
-    tls: &rustls::Connection,
-    now_secs: u64,
-) -> Result<(PublisherChain, u64), AttemptError> {
+fn read_tcp_delegation(tls: &rustls::Connection, now_secs: u64) -> Result<(PublisherChain, u64), AttemptError> {
     let certs = tls
         .peer_certificates()
         .ok_or_else(|| AttemptError::Tls("BadCertificate".to_owned()))?;
     read_delegation_keys(certs, now_secs)
 }
 
-fn read_delegation_keys(
-    certs: &[CertificateDer<'_>],
-    now_secs: u64,
-) -> Result<(PublisherChain, u64), AttemptError> {
+fn read_delegation_keys(certs: &[CertificateDer<'_>], now_secs: u64) -> Result<(PublisherChain, u64), AttemptError> {
     let delegation = read_peer_delegation(certs, now_secs).map_err(|error| match error {
         PeerDelegationError::NotValidAt(_) => AttemptError::Tls("CertificateExpired".to_owned()),
         _ => AttemptError::Tls("BadCertificate".to_owned()),

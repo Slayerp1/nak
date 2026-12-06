@@ -7,9 +7,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use nak_abi::delegation::validate_dns_name;
-use nak_abi::route::{
-    RouteError, RouteParts, split_route, strip_slug, write_app_route, write_percent_encoded,
-};
+use nak_abi::route::{RouteError, RouteParts, split_route, strip_slug, write_app_route, write_percent_encoded};
 use nak_abi::wire::{DEFAULT_PORT, MAX_ROUTE_LEN};
 use nak_abi::{PUBKEY_HEX_LEN, PubkeyHexError, decode_pubkey_hex, encode_pubkey_hex};
 
@@ -64,8 +62,7 @@ pub struct AppAddressEnds {
 
 impl RemoteAddress {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let rest = strip_scheme(text)
-            .ok_or_else(|| format!("URL '{text}' must start with {NAK_SCHEME}"))?;
+        let rest = strip_scheme(text).ok_or_else(|| format!("URL '{text}' must start with {NAK_SCHEME}"))?;
         let location = split_route(rest);
         let authority_end = location.path.find('/').unwrap_or(location.path.len());
         let (authority, path) = location.path.split_at(authority_end);
@@ -176,9 +173,7 @@ impl RemoteAddress {
         write_app_route(&mut path, slug, route).expect("writing to a String");
         let parts = split_route(&path);
         if holds_parameter(parts.query, KEY_PARAMETER) {
-            return Err(format!(
-                "the route {path} holds a '{KEY_PARAMETER}' parameter"
-            ));
+            return Err(format!("the route {path} holds a '{KEY_PARAMETER}' parameter"));
         }
         Self::from_route_parts(self.host.clone(), self.port, parts, self.key, &path)
     }
@@ -203,10 +198,7 @@ impl RemoteAddress {
     }
 
     pub fn is_same_document(&self, other: &Self) -> bool {
-        self.host == other.host
-            && self.port == other.port
-            && self.route == other.route
-            && self.key == other.key
+        self.host == other.host && self.port == other.port && self.route == other.route && self.key == other.key
     }
 
     /// `None` when `slug` does not head the path.
@@ -227,9 +219,7 @@ impl RemoteAddress {
         key: Option<[u8; KEY_SIZE]>,
         text: &str,
     ) -> Result<Self, String> {
-        parts
-            .check()
-            .map_err(|error| format_route_error(error, text))?;
+        parts.check().map_err(|error| format_route_error(error, text))?;
         Ok(Self {
             host,
             port,
@@ -336,9 +326,7 @@ pub fn filter_resolved(host: &Host, resolved: Vec<IpAddr>) -> Result<Vec<IpAddr>
                 .map(|ip| ip.to_canonical())
                 .collect();
             if reachable.is_empty() {
-                return Err(format!(
-                    "{name} resolved only to private or reserved addresses"
-                ));
+                return Err(format!("{name} resolved only to private or reserved addresses"));
             }
             reachable
         }
@@ -406,8 +394,7 @@ fn check_literal(ip: IpAddr, full: &str) -> Result<IpAddr, String> {
                 let [c, d] = s7.to_be_bytes();
                 is_refused_literal_v4(Ipv4Addr::new(a, b, c, d))
             } else {
-                let is_unspecified_or_siit = ((s0, s1, s2, s3, s4, s5) == (0, 0, 0, 0, 0, 0)
-                    && !v6.is_loopback())
+                let is_unspecified_or_siit = ((s0, s1, s2, s3, s4, s5) == (0, 0, 0, 0, 0, 0) && !v6.is_loopback())
                     || (s0, s1, s2, s3, s4, s5) == (0, 0, 0, 0, 0xFFFF, 0);
                 is_unspecified_or_siit || s0 & 0xFFC0 == 0xFE80 || s0 & 0xFF00 == 0xFF00
             }
@@ -450,10 +437,7 @@ fn format_route_error(error: RouteError, text: &str) -> String {
     }
 }
 
-fn split_authority<'a>(
-    authority: &'a str,
-    text: &str,
-) -> Result<(&'a str, Option<&'a str>), String> {
+fn split_authority<'a>(authority: &'a str, text: &str) -> Result<(&'a str, Option<&'a str>), String> {
     if let Some(bracketed) = authority.strip_prefix('[') {
         let Some((host, after)) = bracketed.split_once(']') else {
             return Err(format!("unclosed '[' around IPv6 host in {text}"));
@@ -481,10 +465,7 @@ fn parse_host(host: &str, full: &str) -> Result<Host, String> {
     if host.contains('%') {
         return Err(format!("IPv6 zone identifiers are unsupported in {full}"));
     }
-    if let Some(inner) = host
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-    {
+    if let Some(inner) = host.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
         let v6: Ipv6Addr = inner
             .parse()
             .map_err(|_| format!("invalid IPv6 address '{host}' in {full}"))?;
@@ -510,9 +491,7 @@ fn cut_key(query: &str, full: &str) -> Result<(Option<String>, Option<[u8; KEY_S
     let mut kept = Vec::new();
     let mut key = None;
     for parameter in query.split('&') {
-        let name = parameter
-            .split_once('=')
-            .map_or(parameter, |(name, _)| name);
+        let name = parameter.split_once('=').map_or(parameter, |(name, _)| name);
         if name != KEY_PARAMETER {
             kept.push(parameter);
             continue;

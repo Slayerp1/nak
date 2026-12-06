@@ -5,8 +5,7 @@ use core::fmt::{self, Write};
 use nak_abi::queue::{MAX_TIMEOUT_MS, SQE_NO_0RTT, SQE_QUIC_ONLY};
 use nak_abi::route::write_percent_encoded;
 use nak_abi::wire::{
-    MAX_ROUTE_LEN, MAX_SQE_META_LEN, MAX_SQE_META_PAIRS, TRANSPORT_ERR_INVALID_ARG,
-    TRANSPORT_ERR_OUT_OF_MEMORY,
+    MAX_ROUTE_LEN, MAX_SQE_META_LEN, MAX_SQE_META_PAIRS, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_OUT_OF_MEMORY,
 };
 
 use crate::{ArenaSink, ArenaWriter, locate};
@@ -143,9 +142,7 @@ impl<'a> Request<'a> {
             writer
                 .write_bytes(&(value.len() as u16).to_le_bytes())
                 .map_err(|_| WriteError::Full)?;
-            writer
-                .write_bytes(key.as_bytes())
-                .map_err(|_| WriteError::Full)?;
+            writer.write_bytes(key.as_bytes()).map_err(|_| WriteError::Full)?;
             writer.write_bytes(value).map_err(|_| WriteError::Full)?;
         }
         let len = writer.written;
@@ -170,11 +167,7 @@ impl<'a> Request<'a> {
         Ok(Written {
             path_ptr: sink.high,
             path_len,
-            meta_ptr: if len == path_len {
-                0
-            } else {
-                sink.high + path_len
-            },
+            meta_ptr: if len == path_len { 0 } else { sink.high + path_len },
             meta_len: len - path_len,
             hash: hash_bytes(hash, bytes).max(LAST_RESERVED_HASH + 1),
         })
@@ -206,8 +199,7 @@ impl<'a> Request<'a> {
             separator = '&';
         }
         if fragment_at.is_some() {
-            writer.written_bytes_mut()[path_end as usize..]
-                .rotate_left((before - path_end) as usize);
+            writer.written_bytes_mut()[path_end as usize..].rotate_left((before - path_end) as usize);
         }
         Ok(())
     }
@@ -303,13 +295,7 @@ impl ArenaWriter {
         }
         // @SAFETY the check above keeps the destination inside the free part of the committed Frame Arena, and copy
         // tolerates any overlap
-        unsafe {
-            core::ptr::copy(
-                bytes.as_ptr(),
-                locate(self.start + self.written),
-                bytes.len(),
-            )
-        };
+        unsafe { core::ptr::copy(bytes.as_ptr(), locate(self.start + self.written), bytes.len()) };
         self.written += bytes.len() as u32;
         Ok(())
     }

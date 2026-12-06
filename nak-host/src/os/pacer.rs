@@ -15,8 +15,8 @@ mod os {
     use std::time::{Duration, Instant};
 
     use windows_sys::Wdk::Graphics::Direct3D::{
-        D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMHDC, D3DKMT_WAITFORVERTICALBLANKEVENT,
-        D3DKMTCloseAdapter, D3DKMTOpenAdapterFromHdc, D3DKMTWaitForVerticalBlankEvent,
+        D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMHDC, D3DKMT_WAITFORVERTICALBLANKEVENT, D3DKMTCloseAdapter,
+        D3DKMTOpenAdapterFromHdc, D3DKMTWaitForVerticalBlankEvent,
     };
     use windows_sys::Win32::Graphics::Gdi::{CreateDCW, DeleteDC};
     use winit::monitor::MonitorHandle;
@@ -59,12 +59,7 @@ mod os {
 
         // @INVARIANT The sequence of the clock is read after the present, so the next redraw of a frame longer than one
         // period waits for the tick after its present
-        pub fn mark_presented(
-            &mut self,
-            monitor: Option<&MonitorHandle>,
-            period: Duration,
-            now: Instant,
-        ) {
+        pub fn mark_presented(&mut self, monitor: Option<&MonitorHandle>, period: Duration, now: Instant) {
             let has_new_device = monitor.is_some_and(|monitor| monitor.hmonitor() != self.hmonitor);
             if let Some(monitor) = monitor.filter(|_| has_new_device) {
                 self.hmonitor = monitor.hmonitor();
@@ -79,24 +74,18 @@ mod os {
                 }
                 state.seq
             });
-            self.last_presented = Some(PresentedFrame {
-                seq,
-                at: now,
-                period,
-            });
+            self.last_presented = Some(PresentedFrame { seq, at: now, period });
         }
 
         pub fn request_paced(&mut self, now: Instant) -> bool {
             if self.gate != GateState::Idle {
                 return false;
             }
-            let Some(last) = (self.last_presented).filter(|last| now < last.calculate_period_end())
-            else {
+            let Some(last) = (self.last_presented).filter(|last| now < last.calculate_period_end()) else {
                 self.gate = GateState::Requested { on_tick: false };
                 return true;
             };
-            let clock = (self.clock)
-                .get_or_insert_with(|| spawn_clock(&self.wake, last.period, &self.device));
+            let clock = (self.clock).get_or_insert_with(|| spawn_clock(&self.wake, last.period, &self.device));
             let mut state = clock.lock_state();
             clock.renew_lease(&mut state);
             if state.seq != last.seq {
@@ -115,8 +104,7 @@ mod os {
         // Returns whether the redraw that waits for the clock goes, once the clock ticked or the period of the last
         // present ended
         pub fn release_redraw(&mut self, now: Instant) -> bool {
-            let (GateState::WaitingVblank, Some(clock), Some(last)) =
-                (self.gate, &self.clock, self.last_presented)
+            let (GateState::WaitingVblank, Some(clock), Some(last)) = (self.gate, &self.clock, self.last_presented)
             else {
                 return false;
             };
@@ -129,9 +117,7 @@ mod os {
             if has_ticked {
                 clock.renew_lease(&mut state);
             }
-            self.gate = GateState::Requested {
-                on_tick: has_ticked,
-            };
+            self.gate = GateState::Requested { on_tick: has_ticked };
             true
         }
 
@@ -150,8 +136,7 @@ mod os {
                 return;
             };
             let vblank_at = clock.lock_state().vblank_at;
-            if let Some(rest) = vblank_at
-                .and_then(|vblank_at| calculate_present_hold(vblank_at.elapsed(), last.period))
+            if let Some(rest) = vblank_at.and_then(|vblank_at| calculate_present_hold(vblank_at.elapsed(), last.period))
             {
                 thread::sleep(rest);
             }
@@ -159,12 +144,10 @@ mod os {
 
         // Only the size loop of Windows waits here, since that loop holds the pointer and the keys
         pub fn wait_for_tick(&mut self, now: Instant) {
-            let Some(last) = (self.last_presented).filter(|last| now < last.calculate_period_end())
-            else {
+            let Some(last) = (self.last_presented).filter(|last| now < last.calculate_period_end()) else {
                 return;
             };
-            let clock = (self.clock)
-                .get_or_insert_with(|| spawn_clock(&self.wake, last.period, &self.device));
+            let clock = (self.clock).get_or_insert_with(|| spawn_clock(&self.wake, last.period, &self.device));
             let mut state = clock.lock_state();
             clock.renew_lease(&mut state);
             while let Some(rest) = calculate_tick_wait(last, state.seq, Instant::now()) {
@@ -250,8 +233,7 @@ mod os {
             let wakes = mem::take(&mut state.wake_requested);
             drop(state);
             self.ticked.notify_one();
-            if wakes && let Some(proxy) = &*self.wake.lock().unwrap_or_else(PoisonError::into_inner)
-            {
+            if wakes && let Some(proxy) = &*self.wake.lock().unwrap_or_else(PoisonError::into_inner) {
                 let _ = proxy.send_event(());
             }
         }
@@ -266,10 +248,7 @@ mod os {
                 let period = {
                     let mut state = self.lock_state();
                     while state.lease == 0 && !state.wake_requested && !state.is_closed {
-                        state = self
-                            .leased
-                            .wait(state)
-                            .unwrap_or_else(PoisonError::into_inner);
+                        state = self.leased.wait(state).unwrap_or_else(PoisonError::into_inner);
                         instant_waits = 0;
                     }
                     if state.is_closed {
@@ -289,16 +268,15 @@ mod os {
                 }
                 let started = Instant::now();
                 let has_waited = adapter.as_ref().is_some_and(wait_for_vertical_blank);
-                let vblank_at =
-                    if is_vertical_blank(has_waited, started.elapsed(), &mut instant_waits) {
-                        Some(Instant::now())
-                    } else {
-                        if !has_waited {
-                            close_adapter(adapter.take());
-                        }
-                        thread::sleep(period);
-                        None
-                    };
+                let vblank_at = if is_vertical_blank(has_waited, started.elapsed(), &mut instant_waits) {
+                    Some(Instant::now())
+                } else {
+                    if !has_waited {
+                        close_adapter(adapter.take());
+                    }
+                    thread::sleep(period);
+                    None
+                };
                 self.publish_tick(vblank_at);
             }
             close_adapter(adapter);
@@ -415,7 +393,9 @@ mod os {
             (pacer, clock)
         }
 
-        // Catches a clock that takes the one early return after its park for a sleeping monitor and sleeps over a vertical blank, a clock that keeps giving a time to its ticks while the monitor sends no vertical blank, and a failed wait that counts toward the next pair.
+        // Catches a clock that takes the one early return after its park for a sleeping monitor and sleeps over
+        // a vertical blank, a clock that keeps giving a time to its ticks while the monitor sends no vertical
+        // blank, and a failed wait that counts toward the next pair.
         #[test]
         fn one_instant_wait_is_a_vertical_blank_and_two_in_a_row_are_a_monitor_with_none() {
             let instant = Duration::from_micros(150);
@@ -433,7 +413,8 @@ mod os {
             assert!(is_vertical_blank(true, instant, &mut instant_waits));
         }
 
-        // Catches a hold that keeps a frame past a quarter of the period or past 2 ms, a hold on a frame that is already later than that, and a sleep of zero.
+        // Catches a hold that keeps a frame past a quarter of the period or past 2 ms, a hold on a frame that is
+        // already later than that, and a sleep of zero.
         #[test]
         fn a_frame_holds_its_present_to_a_quarter_of_the_period_and_2_ms_at_most() {
             let at_144_hz = Duration::from_nanos(6_945_892);
@@ -477,10 +458,7 @@ mod os {
             assert!(!pacer.request_paced(inside));
             assert!(clock.lock_state().wake_requested);
             assert!(!pacer.release_redraw(inside));
-            assert_eq!(
-                pacer.find_wake_time(),
-                Some(idle + AT_144_HZ + PERIOD_MARGIN)
-            );
+            assert_eq!(pacer.find_wake_time(), Some(idle + AT_144_HZ + PERIOD_MARGIN));
 
             clock.publish_tick(Some(inside));
             assert!(!clock.lock_state().wake_requested);
@@ -518,8 +496,7 @@ mod os {
         // Catches a frame of the size loop that waits on after the clock ticked or past the period of its present, a wait
         // after an old present that starts the clock thread, and a wait that leaves the clock parked so its tick does not come.
         #[test]
-        fn a_frame_of_the_size_loop_waits_until_the_tick_after_its_present_or_the_end_of_its_period()
-         {
+        fn a_frame_of_the_size_loop_waits_until_the_tick_after_its_present_or_the_end_of_its_period() {
             let start = Instant::now();
             let period_end = start + AT_144_HZ + PERIOD_MARGIN;
             let last = PresentedFrame {
@@ -529,10 +506,7 @@ mod os {
             };
             let ms = Duration::from_millis;
 
-            assert_eq!(
-                calculate_tick_wait(last, 4, period_end - ms(1)),
-                Some(ms(1))
-            );
+            assert_eq!(calculate_tick_wait(last, 4, period_end - ms(1)), Some(ms(1)));
             assert_eq!(calculate_tick_wait(last, 4, period_end), None);
             assert_eq!(calculate_tick_wait(last, 5, start), None);
 
@@ -593,13 +567,7 @@ mod os {
             Self {}
         }
 
-        pub fn mark_presented(
-            &mut self,
-            _monitor: Option<&MonitorHandle>,
-            _period: Duration,
-            _now: Instant,
-        ) {
-        }
+        pub fn mark_presented(&mut self, _monitor: Option<&MonitorHandle>, _period: Duration, _now: Instant) {}
 
         pub fn request_paced(&mut self, _now: Instant) -> bool {
             true

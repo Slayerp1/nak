@@ -2,10 +2,9 @@
 #![no_main]
 
 use nak_sdk::{
-    ButtonState, Cursor, DISABLED_ID, Frame, ICON_FONT_SIZE, POINTER_ACTION_DOWN,
-    POINTER_BUTTON_SECONDARY, Paint, SUBPX_PER_UNIT, ScrollAlign, Style, TextBuffer, Tone, Ui,
-    Variant, VirtualList, VirtualRows, hex, icon, icon_text, id, item_id, item_index, nak_main,
-    oklch, option_id, rgb, select_list_id, to_pixel,
+    ButtonState, Cursor, DISABLED_ID, Frame, ICON_FONT_SIZE, POINTER_ACTION_DOWN, POINTER_BUTTON_SECONDARY, Paint,
+    SUBPX_PER_UNIT, ScrollAlign, Style, TextBuffer, Tone, Ui, Variant, VirtualList, VirtualRows, hex, icon, icon_text,
+    id, item_id, item_index, nak_main, oklch, option_id, rgb, select_list_id, to_pixel,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -220,8 +219,7 @@ const CANVAS_LINE_STEP: u32 = 16;
 const WHITE: [u8; 4] = [0xFF; 4];
 const SAMPLING_PICTURE_WIDTH: u16 = 48;
 const SAMPLING_PICTURE_HEIGHT: u16 = 30;
-const SAMPLING_PICTURE_PIXELS: usize =
-    SAMPLING_PICTURE_WIDTH as usize * SAMPLING_PICTURE_HEIGHT as usize;
+const SAMPLING_PICTURE_PIXELS: usize = SAMPLING_PICTURE_WIDTH as usize * SAMPLING_PICTURE_HEIGHT as usize;
 const SAMPLING_HALF_ALPHA: u32 = 0x80;
 const SAMPLING_SCALE: u16 = 5;
 const NAK_MARK: &[u8] = include_bytes!("../assets/nak-mark.png");
@@ -252,8 +250,7 @@ const GALLERY_BOX: u16 = 160;
 const FRAME_SHADOW: u8 = 12;
 const FRAME_BORDER: u8 = 3;
 const FRAME_RADIUS: u16 = 12;
-const FIT_NOTE: &str =
-    "The photo is larger than its box, so scale down equals contain and none shows its centre.";
+const FIT_NOTE: &str = "The photo is larger than its box, so scale down equals contain and none shows its centre.";
 const MARK_OPACITY: u8 = 128;
 const VIEWER_VIEW_PERMILLE: u16 = 700;
 const VIEWER_MIN_HEIGHT: u16 = 320;
@@ -307,9 +304,7 @@ const LOAD_OLDER: u64 = id("load_older");
 const SIDEWAYS_CARD_H: u16 = 320;
 const TABLE_CARD_W: u16 = 420;
 const TABLE_CELL_W: u16 = 96;
-const REGIONS: [&str; 8] = [
-    "North", "South", "East", "West", "Central", "Coast", "Hills", "Islands",
-];
+const REGIONS: [&str; 8] = ["North", "South", "East", "West", "Central", "Coast", "Hills", "Islands"];
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
@@ -320,23 +315,14 @@ const MAP_CARD_W: u16 = 300;
 const MAP_CELL_W: u16 = 56;
 const MAP_ROWS: u32 = 30;
 const MAP_COLUMNS: [&str; 20] = [
-    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
-    "T",
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T",
 ];
 const SCROLL_CARD_H: u16 = 320;
 const SCROLL_TITLE_PX: u16 = 16;
 const SCROLL_ROW_PAD: u16 = 4;
 const MAX_H_CARD_W: u16 = 180;
 const MAX_H_ROWS: u32 = 100;
-const SENDERS: [&str; 7] = [
-    "Maria",
-    "Nikos",
-    "Eleni",
-    "Build bot",
-    "Giorgos",
-    "Anna",
-    "Billing",
-];
+const SENDERS: [&str; 7] = ["Maria", "Nikos", "Eleni", "Build bot", "Giorgos", "Anna", "Billing"];
 const MESSAGES: [&str; 16] = [
     "Quarterly report draft",
     "Lunch on Friday?",
@@ -448,8 +434,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
         app.sent.set(field.as_str());
         field.clear();
     }
-    app.virtual_rows
-        .update(frame.find_watch(VIRTUAL_LIST), &LONG_LIST);
+    app.virtual_rows.update(frame.find_watch(VIRTUAL_LIST), &LONG_LIST);
     if frame.clicked_id() == JUMP_TO_ROW {
         (app.virtual_rows).scroll_to_row(ui, &LONG_LIST, JUMPED_ROW, ScrollAlign::Start);
     }
@@ -546,11 +531,8 @@ fn apply_dismissals(frame: &Frame, app: &mut App) {
 // A right press inside the area opens the context menu at the pointer, which the page lays out from the top left of the View.
 // A layer still open after the dismissals holds the press, so the area under that layer opens no menu
 fn open_context_menu(frame: &Frame, app: &mut App) {
-    let is_layer_open = app.menu_open
-        || app.modal_open
-        || app.view_select_open
-        || app.actions_open
-        || app.context_point.is_some();
+    let is_layer_open =
+        app.menu_open || app.modal_open || app.view_select_open || app.actions_open || app.context_point.is_some();
     let Some(area) = frame.find_watch(CONTEXT_AREA).filter(|_| !is_layer_open) else {
         return;
     };
@@ -628,8 +610,8 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
             {
                 app.size = size;
             }
-            if let Some(choice) = (0..VIEW_LABELS.len() as u32)
-                .find(|&index| clicked_id == option_id(VIEW_SELECT, index))
+            if let Some(choice) =
+                (0..VIEW_LABELS.len() as u32).find(|&index| clicked_id == option_id(VIEW_SELECT, index))
             {
                 app.view_choice = choice;
                 app.view_select_open = false;
@@ -720,11 +702,7 @@ fn write_menu(ui: &mut Ui, section: u32) {
             for (index, label) in SECTION_LABELS.iter().enumerate() {
                 let index = index as u32;
                 let id = item_id(SECTION_ID_NAME, index);
-                let row = ui
-                    .style_choice(id, index == section)
-                    .expand_w()
-                    .row()
-                    .start_main();
+                let row = ui.style_choice(id, index == section).expand_w().row().start_main();
                 ui.text(row, label);
             }
         });
@@ -792,9 +770,7 @@ fn write_widget_cards(ui: &mut Ui, app: &App, route: &str) {
             ui.radio(DISABLED_ID, "Disabled", false);
         });
         ui.container(card, |ui| write_sliders(ui, app));
-        ui.container(card.w(DISCLOSURE_CARD_WIDTH), |ui| {
-            write_disclosure(ui, app)
-        });
+        ui.container(card.w(DISCLOSURE_CARD_WIDTH), |ui| write_disclosure(ui, app));
         ui.container(card, write_swatches);
         ui.container(card.w(TEXT_CARD_WIDTH), write_cut_texts);
         ui.container(card.w(POPUPS_CARD_WIDTH), |ui| write_popups(ui, app));
@@ -843,11 +819,7 @@ fn write_links(ui: &mut Ui, route: &str) {
     });
     ui.link_to(OPEN_GALLERY, "Open the Gallery tab", "/gallery");
     ui.link_to(BACK_TO_ALL, "Back to All", "/");
-    ui.link_to(
-        LOAD_FROM_ROOT,
-        "Load this app from the server root",
-        "nak:/showcase",
-    );
+    ui.link_to(LOAD_FROM_ROOT, "Load this app from the server root", "nak:/showcase");
     ui.link_to(
         OPEN_RUST_LANG,
         "Open rust-lang.org in your browser",
@@ -920,11 +892,7 @@ fn write_cut_texts(ui: &mut Ui) {
         ui.text(title, "A title longer than its card");
         ui.badge("New", Tone::Info);
     });
-    let note = ui
-        .style_text_muted()
-        .wrap()
-        .tooltip_when_cut()
-        .max_h(TWO_LINES_HEIGHT);
+    let note = ui.style_text_muted().wrap().tooltip_when_cut().max_h(TWO_LINES_HEIGHT);
     ui.text(
         note,
         "A paragraph that wraps keeps to two lines and ends with an ellipsis where the rest of its words would go.",
@@ -935,11 +903,7 @@ fn write_swatches(ui: &mut Ui) {
     ui.row(Style::new().gap(12), |ui| {
         for swatch in &SWATCHES {
             ui.container(Style::new().center_cross().gap(4), |ui| {
-                let color = Style::new()
-                    .w(SWATCH_SIZE)
-                    .h(SWATCH_SIZE)
-                    .radius(6)
-                    .bg(swatch.color);
+                let color = Style::new().w(SWATCH_SIZE).h(SWATCH_SIZE).radius(6).bg(swatch.color);
                 ui.element(color);
                 ui.label(swatch.label);
             });
@@ -999,9 +963,7 @@ fn write_telemetry(ui: &mut Ui, app: &mut App, tick: u32) {
 }
 
 fn advance_permille(app: &mut App, tick: u32) {
-    let step = tick
-        .wrapping_sub(app.last_animation_tick)
-        .min(MAX_ANIMATION_FRAME_STEP);
+    let step = tick.wrapping_sub(app.last_animation_tick).min(MAX_ANIMATION_FRAME_STEP);
     app.last_animation_tick = tick;
     app.permille = (app.permille + step) % (PERMILLE_MAX + 1);
 }
@@ -1172,19 +1134,13 @@ fn write_gallery(ui: &mut Ui, app: &App) {
             ];
             let captions = ["contain", "cover", "fill", "scale down", "none"];
             for (index, (fit, caption)) in (0..).zip(fits.into_iter().zip(captions)) {
-                write_captioned(ui, caption, |ui| {
-                    ui.image_bytes(fit.id(fit_id(index)), photo)
-                });
+                write_captioned(ui, caption, |ui| ui.image_bytes(fit.id(fit_id(index)), photo));
             }
         });
         ui.text(Style::new().wrap().expand_w(), FIT_NOTE);
         ui.container(row, |ui| {
             let small_mark_id = |index| item_id(SMALL_MARK_ID_NAME, index);
-            let small_marks = [
-                fit_box.fit_contain(),
-                fit_box.fit_scale_down(),
-                fit_box.fit_none(),
-            ];
+            let small_marks = [fit_box.fit_contain(), fit_box.fit_scale_down(), fit_box.fit_none()];
             let captions = ["contain", "scale down", "none"];
             for (index, (mark, caption)) in (0..).zip(small_marks.into_iter().zip(captions)) {
                 let mark = mark.id(small_mark_id(index));
@@ -1198,9 +1154,7 @@ fn write_gallery(ui: &mut Ui, app: &App) {
             let captions = ["linear", "pixelated"];
             for (index, (sampling, caption)) in (0..).zip(samplings.into_iter().zip(captions)) {
                 let sampling = sampling.id(item_id(SAMPLING_ID_NAME, index));
-                write_captioned(ui, caption, |ui| {
-                    ui.pixels(sampling, &SAMPLING_PICTURE, w, h)
-                });
+                write_captioned(ui, caption, |ui| ui.pixels(sampling, &SAMPLING_PICTURE, w, h));
             }
             let framed = square
                 .bg(theme.bg)
@@ -1208,9 +1162,7 @@ fn write_gallery(ui: &mut Ui, app: &App) {
                 .border(theme.primary, FRAME_BORDER);
             let framed = framed.radius(FRAME_RADIUS).fit_cover().id(FRAMED);
             let photo = PHOTOS[FRAMED_PHOTO].bytes;
-            write_captioned(ui, "shadow, border, radius", |ui| {
-                ui.image_bytes(framed, photo)
-            });
+            write_captioned(ui, "shadow, border, radius", |ui| ui.image_bytes(framed, photo));
         });
         ui.text(title, "Viewer");
         let selected = &PHOTOS[app.photo as usize];
@@ -1219,10 +1171,7 @@ fn write_gallery(ui: &mut Ui, app: &App) {
             .h_view_permille(VIEWER_VIEW_PERMILLE)
             .min_h(VIEWER_MIN_HEIGHT)
             .max_h(VIEWER_MAX_HEIGHT);
-        let viewer = viewer
-            .border(theme.border, 1)
-            .radius(PHOTO_RADIUS)
-            .id(VIEWER);
+        let viewer = viewer.border(theme.border, 1).radius(PHOTO_RADIUS).id(VIEWER);
         ui.image_bytes(viewer.fit_contain(), selected.bytes);
         let controls = Style::new().expand_w().center_main().center_cross();
         ui.row(controls.gap(12), |ui| {
@@ -1240,17 +1189,13 @@ fn write_gallery(ui: &mut Ui, app: &App) {
             let thumbnail = Style::new().w(w).h(h).fit_cover().radius(PHOTO_RADIUS);
             let thumbnail = thumbnail.cursor(Cursor::Pointer).bg(theme.bg);
             for (index, photo) in (0..).zip(&PHOTOS) {
-                let thumbnail = thumbnail
-                    .id(item_id(THUMBNAIL_ID_NAME, index))
-                    .takes_pointer();
+                let thumbnail = thumbnail.id(item_id(THUMBNAIL_ID_NAME, index)).takes_pointer();
                 let thumbnail = if index == app.photo {
                     thumbnail.border(theme.primary, SELECTED_BORDER)
                 } else {
                     thumbnail
                 };
-                write_captioned(ui, photo.format, |ui| {
-                    ui.image_bytes(thumbnail, photo.bytes)
-                });
+                write_captioned(ui, photo.format, |ui| ui.image_bytes(thumbnail, photo.bytes));
             }
         });
     });
@@ -1318,10 +1263,7 @@ const fn paint_picture() -> [[u8; 4]; PICTURE_PIXELS] {
 }
 
 const fn paint_sampling_picture() -> [[u8; 4]; SAMPLING_PICTURE_PIXELS] {
-    let [w, h] = [
-        SAMPLING_PICTURE_WIDTH as i32,
-        SAMPLING_PICTURE_HEIGHT as i32,
-    ];
+    let [w, h] = [SAMPLING_PICTURE_WIDTH as i32, SAMPLING_PICTURE_HEIGHT as i32];
     let rim = (w * h) * (w * h);
     let mut pixels = [[0; 4]; SAMPLING_PICTURE_PIXELS];
     let mut index = 0;
@@ -1336,8 +1278,7 @@ const fn paint_sampling_picture() -> [[u8; 4]; SAMPLING_PICTURE_PIXELS] {
         } else {
             OPAQUE_ALPHA as u32
         };
-        let [red, green, blue, _] =
-            calculate_gradient_pixel(x as u32, y as u32, w as u32, h as u32);
+        let [red, green, blue, _] = calculate_gradient_pixel(x as u32, y as u32, w as u32, h as u32);
         let color = u32::from_be_bytes([red, green, blue, 0]) | alpha;
         pixels[index] = to_pixel(color);
         index += 1;
@@ -1356,10 +1297,7 @@ fn write_fluid(ui: &mut Ui) {
     let [pad_floor, pad] = FLUID_PADDING;
     let [gap_floor, gap] = FLUID_GAP;
     let [radius_floor, radius] = FLUID_RADIUS;
-    let page = Style::new()
-        .expand_w()
-        .gap(12)
-        .cq_track(FLUID_FLOOR, FLUID_CEIL);
+    let page = Style::new().expand_w().gap(12).cq_track(FLUID_FLOOR, FLUID_CEIL);
     ui.container(page.cq_name(FLUID_PAGE), |ui| {
         let card = ui.style_panel().id(FLUID_CARD).expand_w();
         let card = card
@@ -1446,11 +1384,7 @@ fn write_scroll(ui: &mut Ui, app: &App) {
                 }
                 for number in 0..app.chat_messages {
                     let index = number as usize;
-                    let text = (
-                        SENDERS[index % SENDERS.len()],
-                        ", ",
-                        MESSAGES[index % MESSAGES.len()],
-                    );
+                    let text = (SENDERS[index % SENDERS.len()], ", ", MESSAGES[index % MESSAGES.len()]);
                     ui.text(message.id(item_id(CHAT_ID_NAME, number)), text);
                 }
             });

@@ -17,13 +17,11 @@ use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{Clock, SystemClock, build_server_tls_config};
 
 use super::test_support::{
-    LocalServer, SECS_PER_DAY, build_host_pin, build_pin, connect_client, create_folder,
-    format_link_at, wait_for_result,
+    LocalServer, SECS_PER_DAY, build_host_pin, build_pin, connect_client, create_folder, format_link_at,
+    wait_for_result,
 };
 use super::*;
-use crate::sandbox::test_support::{
-    NOP, TEST_KEY, build_rotated_key, counted_loop_image, rotate_image, sign_code,
-};
+use crate::sandbox::test_support::{NOP, TEST_KEY, build_rotated_key, counted_loop_image, rotate_image, sign_code};
 
 mod calls;
 mod prefetch;
@@ -50,11 +48,7 @@ impl Relay {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
         let target = Arc::new(Mutex::new(SocketAddr::from(([127, 0, 0, 1], server_port))));
         let is_stopped = Arc::new(AtomicBool::new(false));
-        let (relayed, shared_target, stopped) = (
-            Arc::clone(&socket),
-            Arc::clone(&target),
-            Arc::clone(&is_stopped),
-        );
+        let (relayed, shared_target, stopped) = (Arc::clone(&socket), Arc::clone(&target), Arc::clone(&is_stopped));
         thread::spawn(move || {
             let mut client = None;
             let mut datagram = vec![0; RELAY_DATAGRAM_SIZE];
@@ -96,14 +90,12 @@ impl Relay {
 impl Drop for Relay {
     fn drop(&mut self) {
         self.is_stopped.store(true, Ordering::Relaxed);
-        let _ = UdpSocket::bind("127.0.0.1:0")
-            .and_then(|waker| waker.send_to(&[], ("127.0.0.1", self.port())));
+        let _ = UdpSocket::bind("127.0.0.1:0").and_then(|waker| waker.send_to(&[], ("127.0.0.1", self.port())));
     }
 }
 
 #[test]
-fn a_second_load_resumes_in_0rtt_and_a_server_that_lost_the_connection_takes_the_load_on_a_new_race()
- {
+fn a_second_load_resumes_in_0rtt_and_a_server_that_lost_the_connection_takes_the_load_on_a_new_race() {
     let image = counted_loop_image(1);
     let folder = create_folder("early", &[("index.nak", &image)]);
     let mut first = LocalServer::start(&folder.path, &TEST_KEY);
@@ -193,10 +185,7 @@ fn a_folder_without_index_answers_the_root_with_its_catalog_and_a_missing_app_wi
     assert_eq!(catalog.apps[0].size, image.len() as u32);
     net.load(&server.parse_link("/absent"), None, 2);
     let (_, payload) = wait_for_result(&loads);
-    assert!(matches!(
-        payload,
-        LoadPayload::Load(Err(LoadError::NotFound))
-    ));
+    assert!(matches!(payload, LoadPayload::Load(Err(LoadError::NotFound))));
 }
 
 #[test]
@@ -251,11 +240,7 @@ fn an_expired_delegation_fails_each_transport_with_the_tls_alert() {
     let folder = create_folder("expired", &[("index.nak", &counted_loop_image(1))]);
     let server = LocalServer::start_expired(&folder.path, &TEST_KEY);
     let expired = LoadError::Tls("CertificateExpired".to_owned());
-    for transports in [
-        Transports::BOTH,
-        Transports::QUIC_ONLY,
-        Transports::TCP_ONLY,
-    ] {
+    for transports in [Transports::BOTH, Transports::QUIC_ONLY, Transports::TCP_ONLY] {
         let (net, loads) = connect_client(transports);
         net.load(&server.parse_link("/"), None, 1);
         let (_, payload) = wait_for_result(&loads);
@@ -279,8 +264,7 @@ fn a_tcp_server_that_does_not_select_nak_1_is_refused() {
         &[DelegationSan::Ipv4([127, 0, 0, 1])],
     )
     .unwrap();
-    let mut config =
-        (*build_server_tls_config(cert, &server_key, Arc::new(SystemClock)).unwrap()).clone();
+    let mut config = (*build_server_tls_config(cert, &server_key, Arc::new(SystemClock)).unwrap()).clone();
     config.alpn_protocols.clear();
     let config = Arc::new(config);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -405,8 +389,7 @@ fn a_rotated_server_proves_its_genesis_key_and_the_saved_key_position_before_a_r
         chain_len: key.identity.chain_len + 1,
         ..key.identity
     };
-    let expect =
-        |position| PinExpectation::new(Some(build_host_pin(key.identity.genesis)), position);
+    let expect = |position| PinExpectation::new(Some(build_host_pin(key.identity.genesis)), position);
     for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
         let (net, loads) = connect_client(transports);
         let load = |remote: &RemoteAddress, pin: Option<PinExpectation>, ticket: u64| {
@@ -445,10 +428,7 @@ fn a_rotated_server_proves_its_genesis_key_and_the_saved_key_position_before_a_r
     };
     assert!(!load(expect(Some(key.identity)), 1));
     net.close_connections();
-    assert!(
-        load(expect(Some(key.identity)), 2),
-        "the saved position itself resumes"
-    );
+    assert!(load(expect(Some(key.identity)), 2), "the saved position itself resumes");
     net.close_connections();
     assert!(
         !load(expect(Some(once)), 3),
@@ -525,8 +505,8 @@ fn replay_corpus(targets: &[FuzzTarget]) {
     };
     for &(target, check) in targets {
         let folder = Path::new(&corpus).join(target);
-        let entries = fs::read_dir(&folder)
-            .unwrap_or_else(|error| panic!("{} cannot be read: {error}", folder.display()));
+        let entries =
+            fs::read_dir(&folder).unwrap_or_else(|error| panic!("{} cannot be read: {error}", folder.display()));
         let mut count = 0;
         for entry in entries {
             let path = entry.unwrap().path();

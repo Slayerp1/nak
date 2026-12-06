@@ -55,11 +55,7 @@ pub enum ChainError {
 }
 
 /// Builds the message of link `index` (from 1), which key `index - 1` of the chain of `genesis` signs.
-pub fn format_rotation_message(
-    genesis: &[u8; 32],
-    index: u32,
-    new_pubkey: &[u8; 32],
-) -> [u8; ROTATION_MSG_SIZE] {
+pub fn format_rotation_message(genesis: &[u8; 32], index: u32, new_pubkey: &[u8; 32]) -> [u8; ROTATION_MSG_SIZE] {
     let mut message = [0; ROTATION_MSG_SIZE];
     let (domain, rest) = message.split_at_mut(ROTATION_DOMAIN.len());
     let (genesis_bytes, rest) = rest.split_at_mut(32);
@@ -94,10 +90,7 @@ pub fn validate_chain_shape(chain: &[u8]) -> Result<([u8; 32], u16), ChainError>
 
 /// Checks the shape of `chain` and that its last key is `active`, the key that signed its carrier, and returns its
 /// genesis key and link count. It does not verify a signature.
-pub fn validate_chain_signer(
-    chain: &[u8],
-    active: &[u8; 32],
-) -> Result<([u8; 32], u16), ChainError> {
+pub fn validate_chain_signer(chain: &[u8], active: &[u8; 32]) -> Result<([u8; 32], u16), ChainError> {
     let (genesis, chain_len) = validate_chain_shape(chain)?;
     if read_chain_key(chain, usize::from(chain_len)) != Some(*active) {
         return Err(ChainError::ActiveMismatch);
@@ -107,22 +100,13 @@ pub fn validate_chain_signer(
 
 /// Verifies every link of `chain` with `verify` and that its last key is `active`, the key that signed its carrier.
 /// `verify` gets the key before a link, the message of the link and its signature, so this crate stays without crypto.
-pub fn verify_key_chain<F>(
-    chain: &[u8],
-    active: &[u8; 32],
-    mut verify: F,
-) -> Result<PublisherIdentity, ChainError>
+pub fn verify_key_chain<F>(chain: &[u8], active: &[u8; 32], mut verify: F) -> Result<PublisherIdentity, ChainError>
 where
     F: FnMut(&[u8; 32], &[u8; ROTATION_MSG_SIZE], &[u8; 64]) -> Result<(), ChainError>,
 {
     let (genesis, chain_len) = validate_chain_signer(chain, active)?;
     let mut signer = genesis;
-    for (link, index) in chain[32..]
-        .as_chunks::<ROTATION_LINK_SIZE>()
-        .0
-        .iter()
-        .zip(1..)
-    {
+    for (link, index) in chain[32..].as_chunks::<ROTATION_LINK_SIZE>().0.iter().zip(1..) {
         let (new_pubkey, signature) = link.split_first_chunk::<32>().expect("a link of 96 bytes");
         let signature = signature.first_chunk::<64>().expect("a link of 96 bytes");
         verify(
@@ -150,9 +134,7 @@ pub fn has_chain_key(chain: &[u8], key: &[u8; 32]) -> bool {
 pub fn read_chain_key(chain: &[u8], index: usize) -> Option<[u8; 32]> {
     let start = match index {
         0 => 0,
-        _ => (index - 1)
-            .checked_mul(ROTATION_LINK_SIZE)?
-            .checked_add(32)?,
+        _ => (index - 1).checked_mul(ROTATION_LINK_SIZE)?.checked_add(32)?,
     };
     chain.get(start..)?.first_chunk::<32>().copied()
 }

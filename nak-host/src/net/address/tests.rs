@@ -14,17 +14,9 @@ fn a_link_carries_its_key_in_one_nak_key_parameter_cut_out_of_the_route() {
             "/feed?a=1&b=2",
             Some([0xAB; KEY_SIZE]),
         ),
-        (
-            "nak://host/feed?nak-key=KEY",
-            "/feed",
-            Some([0xAB; KEY_SIZE]),
-        ),
+        ("nak://host/feed?nak-key=KEY", "/feed", Some([0xAB; KEY_SIZE])),
         ("nak://host/feed?", "/feed?", None),
-        (
-            "nak://[::1]:9100/hello?nak-key=KEY",
-            "/hello",
-            Some([0xAB; KEY_SIZE]),
-        ),
+        ("nak://[::1]:9100/hello?nak-key=KEY", "/hello", Some([0xAB; KEY_SIZE])),
     ];
     for (link, route, expected_key) in rows {
         let link = link.replace("KEY", &key);
@@ -37,10 +29,7 @@ fn a_link_carries_its_key_in_one_nak_key_parameter_cut_out_of_the_route() {
     assert_eq!(remote.port(), DEFAULT_PORT);
     assert_eq!(remote.to_string(), "nak://host.example/docs");
     let keyed = RemoteAddress::parse(&format!("nak://[::1]:9100/feed?a=1&nak-key={key}")).unwrap();
-    assert_eq!(
-        keyed.to_string(),
-        format!("nak://[::1]:9100/feed?a=1&nak-key={key}")
-    );
+    assert_eq!(keyed.to_string(), format!("nak://[::1]:9100/feed?a=1&nak-key={key}"));
     assert_eq!(keyed.format_without_key(), "nak://[::1]:9100/feed?a=1");
     let bare = RemoteAddress::parse(&format!("nak://host/?nak-key={key}")).unwrap();
     assert_eq!(bare.to_string(), format!("nak://host/?nak-key={key}"));
@@ -54,14 +43,8 @@ fn a_fragment_stays_out_of_the_wire_route_and_shares_its_budget_and_its_check() 
     assert_eq!(remote.route(), "/doom/level?x=1");
     assert_eq!(remote.key(), Some(&[0xAB; KEY_SIZE]));
     assert_eq!(remote.fragment.as_deref(), Some("y"));
-    assert_eq!(
-        RemoteAddress::parse(&remote.to_string()),
-        Ok(remote.clone())
-    );
-    assert_eq!(
-        remote.format_without_key(),
-        "nak://example.org/doom/level?x=1#y"
-    );
+    assert_eq!(RemoteAddress::parse(&remote.to_string()), Ok(remote.clone()));
+    assert_eq!(remote.format_without_key(), "nak://example.org/doom/level?x=1#y");
 
     let empty_fragment = RemoteAddress::parse("nak://h/p#").unwrap();
     assert_eq!(empty_fragment.fragment.as_deref(), Some(""));
@@ -75,11 +58,7 @@ fn a_fragment_stays_out_of_the_wire_route_and_shares_its_budget_and_its_check() 
 #[test]
 fn the_guest_route_is_the_path_after_the_slug_with_the_query_and_the_fragment() {
     let rows = [
-        (
-            "nak://example.org/doom/level?x=1#y",
-            "doom",
-            Some("/level?x=1#y"),
-        ),
+        ("nak://example.org/doom/level?x=1#y", "doom", Some("/level?x=1#y")),
         ("nak://example.org/doom?x=1#top", "doom", Some("/?x=1#top")),
         ("nak://example.org/doom", "doom", Some("/")),
         ("nak://example.org/a/b?q#f", "", Some("/a/b?q#f")),
@@ -96,8 +75,7 @@ fn the_guest_route_is_the_path_after_the_slug_with_the_query_and_the_fragment() 
 }
 
 #[test]
-fn a_guest_route_keeps_the_host_the_port_and_the_key_and_a_route_past_the_budget_or_with_a_key_fails()
- {
+fn a_guest_route_keeps_the_host_the_port_and_the_key_and_a_route_past_the_budget_or_with_a_key_fails() {
     let key = "ab".repeat(KEY_SIZE);
     let link = format!("nak://example.org:9000/doom?nak-key={key}#top");
     let remote = RemoteAddress::parse(&link).unwrap();
@@ -119,12 +97,8 @@ fn a_guest_route_keeps_the_host_the_port_and_the_key_and_a_route_past_the_budget
 #[test]
 fn a_search_adds_its_text_as_one_encoded_q_and_keeps_the_key_and_the_parameters_of_the_engine() {
     let key = "ab".repeat(KEY_SIZE);
-    let engine =
-        RemoteAddress::parse_search_engine(&format!("nak://find.example/s?lang=en&nak-key={key}"))
-            .unwrap();
-    let search = engine
-        .with_search_query(&format!("a&nak-key={key}"))
-        .unwrap();
+    let engine = RemoteAddress::parse_search_engine(&format!("nak://find.example/s?lang=en&nak-key={key}")).unwrap();
+    let search = engine.with_search_query(&format!("a&nak-key={key}")).unwrap();
     assert_eq!(search.route(), format!("/s?lang=en&q=a%26nak-key%3D{key}"));
     assert_eq!(search.key(), Some(&[0xAB; KEY_SIZE]));
     assert_eq!(RemoteAddress::parse(&search.to_string()), Ok(search));
@@ -135,10 +109,7 @@ fn a_search_adds_its_text_as_one_encoded_q_and_keeps_the_key_and_the_parameters_
         Err(SEARCH_TOO_LONG.to_owned())
     );
     for refused in ["https://x", "nak://x/#f", "nak://x/?q=1", "nak://x/?a=1&q"] {
-        assert!(
-            RemoteAddress::parse_search_engine(refused).is_err(),
-            "{refused}"
-        );
+        assert!(RemoteAddress::parse_search_engine(refused).is_err(), "{refused}");
     }
 }
 
@@ -199,15 +170,11 @@ fn a_link_off_the_rules_of_the_host_the_port_the_key_or_the_route_does_not_parse
         assert!(RemoteAddress::parse(link).is_ok(), "{link}");
     }
     assert_eq!(
-        RemoteAddress::parse("nak://[::ffff:127.0.0.1]/hello")
-            .unwrap()
-            .host(),
+        RemoteAddress::parse("nak://[::ffff:127.0.0.1]/hello").unwrap().host(),
         &Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
     );
     assert!(matches!(
-        RemoteAddress::parse("nak://[64:ff9b::c0a8:101]/hello")
-            .unwrap()
-            .host(),
+        RemoteAddress::parse("nak://[64:ff9b::c0a8:101]/hello").unwrap().host(),
         Host::Ip(IpAddr::V6(_))
     ));
 }
@@ -257,10 +224,7 @@ fn a_name_reaches_global_addresses_only_and_localhost_reaches_loopback_only() {
 
     let name = Host::Name("nak.example".to_owned());
     assert_eq!(
-        filter_resolved(
-            &name,
-            vec![ip("10.0.0.1"), ip("2606:4700::1"), ip("1.1.1.1")]
-        ),
+        filter_resolved(&name, vec![ip("10.0.0.1"), ip("2606:4700::1"), ip("1.1.1.1")]),
         Ok(vec![ip("1.1.1.1"), ip("2606:4700::1")])
     );
     assert!(filter_resolved(&name, vec![ip("127.0.0.1"), ip("192.168.1.1")]).is_err());
@@ -279,10 +243,6 @@ fn the_title_of_a_loading_link_is_its_first_segment_or_its_host() {
         ("nak://nak.example/?x=1", "nak.example"),
         ("nak://[::1]:9000", "[::1]"),
     ] {
-        assert_eq!(
-            RemoteAddress::parse(link).unwrap().format_title(),
-            title,
-            "{link}"
-        );
+        assert_eq!(RemoteAddress::parse(link).unwrap().format_title(), title, "{link}");
     }
 }

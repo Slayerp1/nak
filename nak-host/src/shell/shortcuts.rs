@@ -91,10 +91,7 @@ pub(super) enum ShellAction {
 }
 
 /// The action of the first shortcut that `event` with `modifiers` matches.
-pub(super) fn find_shortcut_action(
-    event: &KeyEvent,
-    modifiers: ModifiersState,
-) -> Option<ShellAction> {
+pub(super) fn find_shortcut_action(event: &KeyEvent, modifiers: ModifiersState) -> Option<ShellAction> {
     (SHORTCUTS.iter())
         .chain([&SECOND_RELOAD])
         .find(|shortcut| shortcut.chord.matches(modifiers) && shortcut.key.matches(event))
@@ -158,12 +155,7 @@ struct Shortcut {
     label: &'static str,
 }
 
-const fn shortcut(
-    chord: Chord,
-    key: ShortcutKey,
-    action: ShellAction,
-    label: &'static str,
-) -> Shortcut {
+const fn shortcut(chord: Chord, key: ShortcutKey, action: ShellAction, label: &'static str) -> Shortcut {
     Shortcut {
         chord,
         key,

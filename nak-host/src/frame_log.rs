@@ -69,7 +69,9 @@ mod tests {
     use super::*;
     use crate::sandbox::RenderFuel;
 
-    // Catches a column moved out of its place or written in another number format, which breaks the scripts that read the log, a frame with no guest render that keeps the guest numbers of an earlier render, and a frame with no input that writes no dash.
+    // Catches a column moved out of its place or written in another number format, which breaks the scripts that
+    // read the log, a frame with no guest render that keeps the guest numbers of an earlier render, and a frame
+    // with no input that writes no dash.
     #[test]
     fn the_log_writes_one_line_per_frame_and_zeros_for_a_frame_with_no_guest_render() {
         let timings = FrameTimings {

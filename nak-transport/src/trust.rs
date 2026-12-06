@@ -8,16 +8,15 @@ use ed25519_dalek::{Signature, VerifyingKey};
 
 use nak_abi::delegation::{DelegationError, ParsedDelegation, parse_delegation_cert};
 use nak_abi::nak_file::{
-    MAX_DESCRIPTION_SIZE, MAX_TITLE_SIZE, NakHeader, PAYLOAD_HASH_SIZE, SIG_DOMAIN,
-    SIGNED_HEADER_SIZE, SIGNED_PREFIX_SIZE, TLV_HEADER_SIZE,
+    MAX_DESCRIPTION_SIZE, MAX_TITLE_SIZE, NakHeader, PAYLOAD_HASH_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
+    SIGNED_PREFIX_SIZE, TLV_HEADER_SIZE,
 };
 use nak_abi::rotation::{ChainError, PublisherIdentity, verify_key_chain};
 
 const SIGNED_MESSAGE_STACK_SIZE: usize = 1024;
 
 const _: () = assert!(
-    SIGNED_PREFIX_SIZE + 2 * TLV_HEADER_SIZE + MAX_TITLE_SIZE + MAX_DESCRIPTION_SIZE
-        <= SIGNED_MESSAGE_STACK_SIZE,
+    SIGNED_PREFIX_SIZE + 2 * TLV_HEADER_SIZE + MAX_TITLE_SIZE + MAX_DESCRIPTION_SIZE <= SIGNED_MESSAGE_STACK_SIZE,
     "the signed message of an app with the longest title and description fits the stack buffer"
 );
 
@@ -44,10 +43,7 @@ pub struct VerifiedDelegation<'a> {
     pub identity: PublisherIdentity,
 }
 
-pub fn verify_delegation(
-    der: &[u8],
-    now_secs: u64,
-) -> Result<VerifiedDelegation<'_>, DelegationCheckError> {
+pub fn verify_delegation(der: &[u8], now_secs: u64) -> Result<VerifiedDelegation<'_>, DelegationCheckError> {
     let delegation = parse_delegation_cert(der).map_err(DelegationCheckError::Malformed)?;
     let publisher = VerifyingKey::from_bytes(&delegation.publisher_pubkey)
         .map_err(|_| DelegationCheckError::InvalidPublisherKey)?;
@@ -67,10 +63,7 @@ pub fn verify_delegation(
     }
     let identity = verify_publisher_identity(delegation.key_chain, &delegation.publisher_pubkey)
         .map_err(DelegationCheckError::InvalidKeyChain)?;
-    Ok(VerifiedDelegation {
-        delegation,
-        identity,
-    })
+    Ok(VerifiedDelegation { delegation, identity })
 }
 
 /// `key_chain` is the `TLV_TAG_KEY_CHAIN` record inside `trailing_tlv`, which the caller parsed.
@@ -80,8 +73,7 @@ pub fn verify_signed_manifest(
     trailing_tlv: &[u8],
     key_chain: Option<&[u8]>,
 ) -> Result<PublisherIdentity, ManifestCheckError> {
-    let key = VerifyingKey::from_bytes(&header.pubkey)
-        .map_err(|_| ManifestCheckError::InvalidPublisherKey)?;
+    let key = VerifyingKey::from_bytes(&header.pubkey).map_err(|_| ManifestCheckError::InvalidPublisherKey)?;
     let signature = Signature::from_bytes(&header.signature);
     // @PERF Verify manifests with max-length titles and descriptions on the stack, allocating only for larger custom TLVs
     let mut on_stack = [0; SIGNED_MESSAGE_STACK_SIZE];
@@ -104,14 +96,10 @@ pub fn verify_signed_manifest(
     tlv.copy_from_slice(trailing_tlv);
     key.verify_strict(message, &signature)
         .map_err(|_| ManifestCheckError::BadSignature)?;
-    verify_publisher_identity(key_chain, &header.pubkey)
-        .map_err(ManifestCheckError::InvalidKeyChain)
+    verify_publisher_identity(key_chain, &header.pubkey).map_err(ManifestCheckError::InvalidKeyChain)
 }
 
-fn verify_publisher_identity(
-    key_chain: Option<&[u8]>,
-    active: &[u8; 32],
-) -> Result<PublisherIdentity, ChainError> {
+fn verify_publisher_identity(key_chain: Option<&[u8]>, active: &[u8; 32]) -> Result<PublisherIdentity, ChainError> {
     let Some(chain) = key_chain else {
         return Ok(PublisherIdentity::unrotated(*active));
     };

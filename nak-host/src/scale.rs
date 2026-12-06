@@ -3,9 +3,9 @@
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
-    __m128i, _mm_add_epi16, _mm_adds_epu16, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi16,
-    _mm_insert_epi16, _mm_mulhi_epu16, _mm_mullo_epi16, _mm_or_si128, _mm_set_epi16,
-    _mm_set1_epi16, _mm_setzero_si128, _mm_sub_epi16, _mm_xor_si128,
+    __m128i, _mm_add_epi16, _mm_adds_epu16, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi16, _mm_insert_epi16,
+    _mm_mulhi_epu16, _mm_mullo_epi16, _mm_or_si128, _mm_set_epi16, _mm_set1_epi16, _mm_setzero_si128, _mm_sub_epi16,
+    _mm_xor_si128,
 };
 #[cfg(target_arch = "x86_64")]
 use core::mem;
@@ -84,11 +84,7 @@ pub const fn to_device_px(px: u32, scale_permille: u16) -> u32 {
 /// The device pixels of a size whose 0 means automatic or none, at least 1 when `px` is not 0.
 pub const fn to_device_size(px: u32, scale_permille: u16) -> u32 {
     let device_px = to_device_px(px, scale_permille);
-    if px != 0 && device_px == 0 {
-        1
-    } else {
-        device_px
-    }
+    if px != 0 && device_px == 0 { 1 } else { device_px }
 }
 
 /// The font size a solve at `scale_permille` draws `font_size` at, with the default size for a size of 0 and every bit
@@ -170,16 +166,11 @@ pub fn to_logical_subpx(device_px: i64, scale_permille: u16) -> i64 {
 #[inline(always)]
 fn scale_element_sse2(elem: &UiElement, scale_permille: u16) -> UiElement {
     // The rounded factor adds under 2^-10 of a pixel to a `u16`, so one multiply gives the floor of `to_device_px`
-    let factor =
-        (u64::from(scale_permille) << FACTOR_SHIFT).div_ceil(DEFAULT_SCALE_PERMILLE.into());
+    let factor = (u64::from(scale_permille) << FACTOR_SHIFT).div_ceil(DEFAULT_SCALE_PERMILLE.into());
     let to_px = |px: u32| ((u64::from(px) * factor) >> FACTOR_SHIFT) as u32;
     let to_line = |px: u8| {
         let device_px = to_px(px.into());
-        let device_px = if px != 0 && device_px == 0 {
-            1
-        } else {
-            device_px
-        };
+        let device_px = if px != 0 && device_px == 0 { 1 } else { device_px };
         device_px.min(u8::MAX.into()) as u8
     };
     let keeps_width = (elem.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0;
@@ -187,8 +178,7 @@ fn scale_element_sse2(elem: &UiElement, scale_permille: u16) -> UiElement {
     let font_px = to_px(font_px.into()).clamp(1, FONT_PX_MASK.into()) as u16;
     let font_size = (elem.font_size & !FONT_PX_MASK) | font_px;
     let bytes: &[u8; size_of::<UiElement>()] = bytemuck::cast_ref(elem);
-    let lengths: [u8; LENGTHS_END - LENGTHS_START] =
-        bytes[LENGTHS_START..LENGTHS_END].try_into().unwrap();
+    let lengths: [u8; LENGTHS_END - LENGTHS_START] = bytes[LENGTHS_START..LENGTHS_END].try_into().unwrap();
     let lengths = scale_lengths(lengths, scale_permille, keeps_width, font_size);
     let mut scaled = *elem;
     let bytes: &mut [u8; size_of::<UiElement>()] = bytemuck::cast_mut(&mut scaled);
@@ -222,8 +212,7 @@ fn scale_lengths(
         let fraction_low = _mm_set1_epi16(fraction as i16);
         let low = _mm_mullo_epi16(px, fraction_high);
         let carried = _mm_mulhi_epu16(px, fraction_low);
-        let has_no_carry =
-            _mm_cmpeq_epi16(_mm_adds_epu16(low, carried), _mm_add_epi16(low, carried));
+        let has_no_carry = _mm_cmpeq_epi16(_mm_adds_epu16(low, carried), _mm_add_epi16(low, carried));
         let high = _mm_mulhi_epu16(px, fraction_high);
         let fraction_px = _mm_sub_epi16(_mm_add_epi16(high, has_no_carry), ones);
         let fits = _mm_cmpeq_epi16(_mm_mulhi_epu16(px, whole), zero);

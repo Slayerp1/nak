@@ -1,5 +1,7 @@
-//! Registers nak for the current user as the opener of `.nak` files and nak links, and reads back whether those entries open this nak, in the Windows registry under HKEY_CURRENT_USER and in XDG desktop entries with hicolor icons on Linux, with no administrator rights.
-//! Every open command it writes puts the file or link after a `--` sentinel, so `parse_options` takes it as the one address of the launch.
+//! Registers nak for the current user as the opener of `.nak` files and nak links, and reads back whether those entries
+//! open this nak, in the Windows registry under HKEY_CURRENT_USER and in XDG desktop entries with hicolor icons on
+//! Linux, with no administrator rights. Every open command it writes puts the file or link after a `--` sentinel,
+//! so `parse_options` takes it as the one address of the launch.
 
 use std::env;
 
@@ -14,8 +16,7 @@ pub enum Registration {
 }
 
 fn read_exe_path() -> Result<String, String> {
-    let exe =
-        env::current_exe().map_err(|error| format!("cannot read the path of nak: {error}"))?;
+    let exe = env::current_exe().map_err(|error| format!("cannot read the path of nak: {error}"))?;
     exe.into_os_string()
         .into_string()
         .map_err(|exe| format!("the path {} is not valid Unicode", exe.to_string_lossy()))
@@ -55,14 +56,13 @@ mod os {
     use windows_sys::Win32::System::Registry::{
         HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
     };
-    use windows_sys::Win32::UI::Shell::{
-        SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify,
-    };
+    use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify};
 
     use super::{Registration, compare_registration, read_exe_path};
 
     const IGNORES_PATH_CASE: bool = true;
-    // Explorer also writes the Applications key of the exe at an Open With choice, so that entry comes last and only the three before it make a registration
+    // Explorer also writes the Applications key of the exe at an Open With choice, so that entry comes last and only
+    // the three before it make a registration
     const NAK_ENTRIES: usize = 3;
     const EXTENSION_KEY: &str = "Software\\Classes\\.nak";
     const FILE_TYPE_KEY: &str = "Software\\Classes\\nak.file";
@@ -96,14 +96,11 @@ mod os {
     pub fn register() -> Result<(), String> {
         let exe = read_exe_path()?;
         write_value(EXTENSION_KEY, DEFAULT_VALUE_NAME, FILE_TYPE_NAME)?;
-        write_value(
-            &format!("{EXTENSION_KEY}\\OpenWithProgids"),
-            FILE_TYPE_NAME,
-            "",
-        )?;
+        write_value(&format!("{EXTENSION_KEY}\\OpenWithProgids"), FILE_TYPE_NAME, "")?;
         write_value(FILE_TYPE_KEY, DEFAULT_VALUE_NAME, FILE_TYPE_DESCRIPTION)?;
         write_opener(FILE_TYPE_KEY, &exe, FILE_ICON_INDEX)?;
-        // Explorer pins UserChoice to Applications\nak.exe when the user first picked nak.exe in Open With, so that key gets the file icon and sentinel too
+        // Explorer pins UserChoice to Applications\nak.exe when the user first picked nak.exe in Open With, so that
+        // key gets the file icon and sentinel too
         if let Some(application_key) = build_application_key(&exe) {
             write_value(&application_key, FRIENDLY_APP_VALUE_NAME, APP_NAME)?;
             write_opener(&application_key, &exe, FILE_ICON_INDEX)?;
@@ -116,9 +113,7 @@ mod os {
     }
 
     pub fn unregister() -> Result<(), String> {
-        let application_key = read_exe_path()
-            .ok()
-            .and_then(|exe| build_application_key(&exe));
+        let application_key = read_exe_path().ok().and_then(|exe| build_application_key(&exe));
         let mut has_removed = false;
         for key in [EXTENSION_KEY, FILE_TYPE_KEY, SCHEME_KEY]
             .into_iter()
@@ -131,9 +126,7 @@ mod os {
                 ERROR_SUCCESS => has_removed = true,
                 ERROR_FILE_NOT_FOUND => {}
                 _ => {
-                    return Err(format!(
-                        "cannot delete HKEY_CURRENT_USER\\{key} (error {status})"
-                    ));
+                    return Err(format!("cannot delete HKEY_CURRENT_USER\\{key} (error {status})"));
                 }
             }
         }
@@ -167,7 +160,8 @@ mod os {
         let wide_key = encode_wide(key);
         let wide_name = encode_wide(DEFAULT_VALUE_NAME);
         let mut data_bytes = 0u32;
-        // @SAFETY The key and name are NUL terminated UTF 16 buffers that outlive the call, and a null data pointer asks only for the byte count
+        // @SAFETY The key and name are NUL terminated UTF 16 buffers that outlive the call, and a null data pointer
+        // asks only for the byte count
         let status = unsafe {
             RegGetValueW(
                 HKEY_CURRENT_USER,
@@ -185,7 +179,8 @@ mod os {
             _ => return Some(String::new()),
         }
         let mut data = vec![0u16; (data_bytes as usize).div_ceil(size_of::<u16>())];
-        // @SAFETY The data buffer holds at least data_bytes bytes and outlives the call, and the call writes no more than the count it is given
+        // @SAFETY The data buffer holds at least data_bytes bytes and outlives the call, and the call writes no more
+        // than the count it is given
         let status = unsafe {
             RegGetValueW(
                 HKEY_CURRENT_USER,
@@ -200,10 +195,7 @@ mod os {
         if status != ERROR_SUCCESS {
             return Some(String::new());
         }
-        let len = data
-            .iter()
-            .position(|&unit| unit == 0)
-            .unwrap_or(data.len());
+        let len = data.iter().position(|&unit| unit == 0).unwrap_or(data.len());
         Some(String::from_utf16_lossy(&data[..len]))
     }
 
@@ -212,7 +204,8 @@ mod os {
         let wide_name = encode_wide(name);
         let wide_data = encode_wide(data);
         let data_bytes = (wide_data.len() * size_of::<u16>()) as u32;
-        // @SAFETY The key, name and data are NUL terminated UTF 16 buffers that outlive the call, and the byte count is the length of the data buffer
+        // @SAFETY The key, name and data are NUL terminated UTF 16 buffers that outlive the call, and the byte count is
+        // the length of the data buffer
         let status = unsafe {
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
@@ -224,9 +217,7 @@ mod os {
             )
         };
         if status != ERROR_SUCCESS {
-            return Err(format!(
-                "cannot write HKEY_CURRENT_USER\\{key} (error {status})"
-            ));
+            return Err(format!("cannot write HKEY_CURRENT_USER\\{key} (error {status})"));
         }
         Ok(())
     }
@@ -307,7 +298,8 @@ mod os {
         "</mime-info>\n",
     );
 
-    // A file that is there and cannot be read counts as found, and the MIME package names no path of nak, so only its presence is compared
+    // A file that is there and cannot be read counts as found, and the MIME package names no path of nak, so only its
+    // presence is compared
     pub fn read_registration() -> Registration {
         let Ok(data_home) = find_data_home() else {
             return Registration::NotRegistered;
@@ -334,9 +326,7 @@ mod os {
     // A file manager fills %u with a file URI and %f with a path, so files and links get one entry each
     pub fn register() -> Result<(), String> {
         let exe = read_exe_path()?;
-        let is_reserved = |character: char| {
-            character.is_control() || EXEC_RESERVED_CHARACTERS.contains(&character)
-        };
+        let is_reserved = |character: char| character.is_control() || EXEC_RESERVED_CHARACTERS.contains(&character);
         if exe.contains(is_reserved) {
             return Err(format!(
                 "cannot register {exe}, a path with a quote, backquote, dollar, backslash, percent sign or control character"
@@ -396,20 +386,14 @@ mod os {
 
     fn write_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), String> {
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)
-                .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+            fs::create_dir_all(dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
         }
-        fs::write(path, contents)
-            .map_err(|error| format!("cannot write {}: {error}", path.display()))
+        fs::write(path, contents).map_err(|error| format!("cannot write {}: {error}", path.display()))
     }
 
     fn update_databases(data_home: &Path) -> Result<(), String> {
         run_database_update("update-mime-database", &[], &data_home.join(MIME_DIR))?;
-        run_database_update(
-            "update-desktop-database",
-            &[],
-            &data_home.join(APPLICATIONS_DIR),
-        )?;
+        run_database_update("update-desktop-database", &[], &data_home.join(APPLICATIONS_DIR))?;
         let icons = data_home.join(ICONS_DIR);
         if icons.join(ICON_CACHE_NAME).exists() {
             let flags = ["--force", "--ignore-theme-index", "--quiet"];
@@ -459,10 +443,7 @@ mod tests {
             compare_registration(&partial, &expected, 2, true),
             Registration::RegisteredToAnotherPath
         );
-        let moved = [
-            Some("\"D:\\nak\\nak.exe\" -- \"%1\"".to_owned()),
-            other_case[1].clone(),
-        ];
+        let moved = [Some("\"D:\\nak\\nak.exe\" -- \"%1\"".to_owned()), other_case[1].clone()];
         assert_eq!(
             compare_registration(&moved, &expected, 2, true),
             Registration::RegisteredToAnotherPath

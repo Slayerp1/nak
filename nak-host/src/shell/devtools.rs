@@ -12,30 +12,25 @@ use crate::sandbox::RenderFuel;
 use crate::scale::{CQ_PROGRESS_ONE, to_logical_offset, to_logical_size};
 use crate::view::{FrameTimings, PICTURE_ROW_OP, RequestLog, RequestRow, View};
 use nak_abi::element::{
-    ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END,
-    ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_MODE_MASK,
-    CONTAINER_ROW, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY,
-    CONTAINER_WRAP_STACK, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DISABLED_ID, FONT_BOLD,
-    FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE,
-    LAYER_ALIGN_CENTER, LAYER_ALIGN_END, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK,
-    LAYER_SIDE_BLOCK_START, LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START, LAYER_SIDE_MASK,
-    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
-    LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
-    MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
-    PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER,
-    PLACEMENT_TOP_LAYER_HOVER, UiElement,
+    ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK,
+    ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS,
+    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT,
+    DISABLED_ID, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE,
+    LAYER_ALIGN_CENTER, LAYER_ALIGN_END, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_SIDE_BLOCK_START,
+    LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START, LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
+    LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM,
+    LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
+    MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
+    PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, UiElement,
 };
 use nak_abi::frame::FRAME_OUTPUT_ARENA_OVERFLOW;
-use nak_abi::queue::{
-    CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, OP_ACTION, OP_STREAM_OPEN,
-};
+use nak_abi::queue::{CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, OP_ACTION, OP_STREAM_OPEN};
 use nak_abi::wire::{
-    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_INVALID_ARG,
-    TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OUT_OF_MEMORY,
-    TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_QUIC_UNAVAILABLE,
-    TRANSPORT_ERR_RATE_LIMITED, TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_RESET_OR_TRUNCATED,
-    TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN,
+    TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OUT_OF_MEMORY, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR,
+    TRANSPORT_ERR_QUIC_UNAVAILABLE, TRANSPORT_ERR_RATE_LIMITED, TRANSPORT_ERR_REQUEST_TOO_LARGE,
+    TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS,
+    TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
 };
 use nak_ui::{Style, TextSource, Tone, Ui, Variant, id, with_alpha};
 
@@ -174,7 +169,8 @@ impl DevTools {
 
     pub(super) fn add_frame(&mut self, frame_started: Instant) -> bool {
         let starts_after_pause = self.timing_window.add_frame(&self.timings, frame_started);
-        // The panel of this frame was built before its timings entered the window, so a frame after a pause asks for one more frame to show its own numbers
+        // The panel of this frame was built before its timings entered the window, so a frame after a pause asks for
+        // one more frame to show its own numbers
         starts_after_pause && self.is_showing(DevToolsTab::Performance)
     }
 }
@@ -233,9 +229,7 @@ pub(super) struct TimingWindow {
 
 impl TimingWindow {
     pub(super) fn add_frame(&mut self, timings: &FrameTimings, frame_started: Instant) -> bool {
-        let since = |instant: Option<Instant>| {
-            instant.map(|instant| frame_started.saturating_duration_since(instant))
-        };
+        let since = |instant: Option<Instant>| instant.map(|instant| frame_started.saturating_duration_since(instant));
         let starts_after_pause = since(self.last_frame).is_none_or(|gap| gap >= TIMING_WINDOW);
         if starts_after_pause {
             self.start_window();
@@ -327,36 +321,22 @@ pub(super) fn write_devtools(
     ui.container(panel, |ui| {
         ui.container(ui.style_choice_group(), |ui| {
             for devtools_tab in DEVTOOLS_TABS {
-                ui.choice(
-                    devtools_tab.get_id(),
-                    devtools_tab.get_label(),
-                    devtools_tab == current,
-                );
+                ui.choice(devtools_tab.get_id(), devtools_tab.get_label(), devtools_tab == current);
             }
         });
-        ui.container(
-            Style::new().expand_w().gap(DEVTOOLS_ROW_GAP),
-            |ui| match current {
-                DevToolsTab::Performance => {
-                    write_performance_rows(ui, devtools, tab.get_active_view())
-                }
-                DevToolsTab::Elements => {
-                    write_elements_rows(ui, tab, inspected, default_zoom_pct);
-                }
-                DevToolsTab::Memory => write_memory_rows(ui, tab.get_active_view()),
-                DevToolsTab::Network => write_network_rows(ui, tab.get_active_view()),
-                DevToolsTab::Console => write_console_rows(ui, tab.get_active_view()),
-            },
-        );
+        ui.container(Style::new().expand_w().gap(DEVTOOLS_ROW_GAP), |ui| match current {
+            DevToolsTab::Performance => write_performance_rows(ui, devtools, tab.get_active_view()),
+            DevToolsTab::Elements => {
+                write_elements_rows(ui, tab, inspected, default_zoom_pct);
+            }
+            DevToolsTab::Memory => write_memory_rows(ui, tab.get_active_view()),
+            DevToolsTab::Network => write_network_rows(ui, tab.get_active_view()),
+            DevToolsTab::Console => write_console_rows(ui, tab.get_active_view()),
+        });
     });
 }
 
-pub(super) fn write_inspector_boxes(
-    ui: &mut Ui<&mut LayoutSolver>,
-    view: &View,
-    element_index: usize,
-    pane: ClipRect,
-) {
+pub(super) fn write_inspector_boxes(ui: &mut Ui<&mut LayoutSolver>, view: &View, element_index: usize, pane: ClipRect) {
     let theme = ui.theme;
     let solver = view.get_solver();
     let rect = solver.get_node_rect(element_index);
@@ -372,11 +352,7 @@ pub(super) fn write_inspector_boxes(
     let content_fill = Style::new().bg(with_alpha(theme.primary, INSPECTOR_CONTENT_ALPHA));
     write_box_at(ui, pane.intersect(content), content_fill);
     let clip_border = Style::new().border(theme.danger, 1);
-    write_box_at(
-        ui,
-        pane.intersect(solver.get_node_clip(element_index)),
-        clip_border,
-    );
+    write_box_at(ui, pane.intersect(solver.get_node_clip(element_index)), clip_border);
 }
 
 pub(super) fn format_hex(bytes: &[u8]) -> String {
@@ -413,18 +389,12 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
     write_row(
         ui,
         "view",
-        format_args!(
-            "{} elements, {} prims",
-            timings.elements, timings.primitives
-        ),
+        format_args!("{} elements, {} prims", timings.elements, timings.primitives),
     );
     write_row(
         ui,
         "views",
-        format_args!(
-            "{} panes, {:.1} {MICROSECONDS}",
-            timings.views, shown.views_solve_us
-        ),
+        format_args!("{} panes, {:.1} {MICROSECONDS}", timings.views, shown.views_solve_us),
     );
     write_us_row(ui, "shell", shown.shell_us);
     write_us_row(ui, "record+submit", shown.record_submit_us);
@@ -447,9 +417,7 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
         Some(fps) => {
             let fps_color = refresh_period
                 .filter(|_| view.requests_every_frame())
-                .map_or(theme.text, |period| {
-                    theme.tone_color(pick_fps_tone(fps, period))
-                });
+                .map_or(theme.text, |period| theme.tone_color(pick_fps_tone(fps, period)));
             write_colored_row(ui, "fps", format_args!("{fps:.1}"), fps_color);
         }
         None => write_row(ui, "fps", "1 frame"),
@@ -457,24 +425,12 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
     write_us_row(ui, "wait", shown.wait_us);
     write_row(ui, "draws", "1, descriptor sets: 1");
     let ring_used_kb = (timings.total_primitives * size_of::<GpuPrimitive>()).div_ceil(1024);
-    write_row(
-        ui,
-        "ring",
-        format_args!("{ring_used_kb} / {RING_SLOT_KB} KB"),
-    );
+    write_row(ui, "ring", format_args!("{ring_used_kb} / {RING_SLOT_KB} KB"));
     let uploaded_kb = timings.uploaded_bytes.div_ceil(1024);
     let staging_slot_kb = timings.staging_slot_bytes / 1024;
-    write_row(
-        ui,
-        "uploads",
-        format_args!("{uploaded_kb} / {staging_slot_kb} KB"),
-    );
+    write_row(ui, "uploads", format_args!("{uploaded_kb} / {staging_slot_kb} KB"));
     if timings.dropped_primitives > 0 {
-        write_row(
-            ui,
-            "dropped",
-            format_args!("{}", timings.dropped_primitives),
-        );
+        write_row(ui, "dropped", format_args!("{}", timings.dropped_primitives));
     }
     write_button_row(ui, "present", PRESENT_MODE, timings.present_mode);
     write_row(ui, "resizes", format_args!("{}", timings.resizes));
@@ -542,10 +498,7 @@ fn write_elements_rows(
     write_row(
         ui,
         "element",
-        format_args!(
-            "{} in pane {}",
-            inspected.element_index, inspected.view_index
-        ),
+        format_args!("{} in pane {}", inspected.element_index, inspected.view_index),
     );
     if element.parent_idx == u32::MAX {
         write_row(ui, "parent", "none, the root");
@@ -553,8 +506,7 @@ fn write_elements_rows(
         write_row(ui, "parent", element.parent_idx);
     }
     let pane = solver.get_solved_view_rect();
-    let [x, y] = [rect.x - pane.min_x, rect.y - pane.min_y]
-        .map(|px| to_logical_offset(px.into(), scale_permille));
+    let [x, y] = [rect.x - pane.min_x, rect.y - pane.min_y].map(|px| to_logical_offset(px.into(), scale_permille));
     let [w, h] = [rect.w, rect.h].map(|px| to_logical_size(px.into(), scale_permille));
     write_row(ui, "rect", format_args!("x {x}, y {y}, w {w}, h {h}"));
     let percent = f64::from(scale_permille) / 10.0;
@@ -602,12 +554,7 @@ fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     );
     write_kb_row(ui, "frame tail", tail_bytes);
     write_kb_row(ui, "frame arena", u64::from(header.frame_arena_size));
-    write_frame_gauge(
-        ui,
-        element_bytes,
-        tail_bytes,
-        u64::from(header.frame_arena_size),
-    );
+    write_frame_gauge(ui, element_bytes, tail_bytes, u64::from(header.frame_arena_size));
     if view.get_solver().get_output_flags() & FRAME_OUTPUT_ARENA_OVERFLOW != 0 {
         let message = "the frame filled the arena, and the elements after it are missing";
         write_colored_row(ui, "overflow", message, ui.theme.danger);
@@ -615,26 +562,16 @@ fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     write_row(
         ui,
         "heap",
-        format_args!(
-            "{} KB, usage: guest-side",
-            u64::from(header.heap_size).div_ceil(1024)
-        ),
+        format_args!("{} KB, usage: guest-side", u64::from(header.heap_size).div_ceil(1024)),
     );
     write_kb_row(ui, "stack", u64::from(header.stack_size));
 }
 
-fn write_frame_gauge(
-    ui: &mut Ui<&mut LayoutSolver>,
-    element_bytes: u64,
-    tail_bytes: u64,
-    arena_bytes: u64,
-) {
+fn write_frame_gauge(ui: &mut Ui<&mut LayoutSolver>, element_bytes: u64, tail_bytes: u64, arena_bytes: u64) {
     let theme = ui.theme;
     let arena_bytes = arena_bytes.max(1);
-    let element_permille =
-        (element_bytes * WHOLE_GAUGE_PERMILLE / arena_bytes).min(WHOLE_GAUGE_PERMILLE);
-    let tail_permille = (tail_bytes * WHOLE_GAUGE_PERMILLE / arena_bytes)
-        .min(WHOLE_GAUGE_PERMILLE - element_permille);
+    let element_permille = (element_bytes * WHOLE_GAUGE_PERMILLE / arena_bytes).min(WHOLE_GAUGE_PERMILLE);
+    let tail_permille = (tail_bytes * WHOLE_GAUGE_PERMILLE / arena_bytes).min(WHOLE_GAUGE_PERMILLE - element_permille);
     let gauge = Style::new()
         .row()
         .expand_w()
@@ -685,11 +622,7 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     match guest.broken_images() {
         0 => write_row(ui, "image", format_args!("{image_kb} KB")),
         broken => {
-            let label = if broken == 1 {
-                "broken image"
-            } else {
-                "broken images"
-            };
+            let label = if broken == 1 { "broken image" } else { "broken images" };
             write_colored_row(
                 ui,
                 "image",
@@ -733,13 +666,8 @@ fn write_request_rows(ui: &mut Ui<&mut LayoutSolver>, requests: &RequestLog) {
         };
         let status = format_request_status(row);
         let is_failed = row.op == PICTURE_ROW_OP
-            || (row.elapsed.is_some()
-                && !matches!(row.outcome, CQE_OUTCOME_OK | CQE_OUTCOME_CANCELLED));
-        let color = if is_failed {
-            ui.theme.danger
-        } else {
-            ui.theme.text
-        };
+            || (row.elapsed.is_some() && !matches!(row.outcome, CQE_OUTCOME_OK | CQE_OUTCOME_CANCELLED));
+        let color = if is_failed { ui.theme.danger } else { ui.theme.text };
         write_row_with(ui, Style::new(), key, |ui| {
             let text = Style::new()
                 .expand_w()
@@ -768,11 +696,7 @@ fn format_request_status(row: &RequestRow) -> String {
     let ms = elapsed.as_secs_f64() * 1000.0;
     match row.outcome {
         CQE_OUTCOME_OK | CQE_OUTCOME_APP_ERROR => {
-            let kind = if row.outcome == CQE_OUTCOME_OK {
-                "ok"
-            } else {
-                "error"
-            };
+            let kind = if row.outcome == CQE_OUTCOME_OK { "ok" } else { "error" };
             format!("{kind} {} {} B {ms:.0} ms", row.code, row.bytes)
         }
         CQE_OUTCOME_CANCELLED => format!("cancelled {ms:.0} ms"),
@@ -877,12 +801,7 @@ fn write_cut_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: &str) {
     });
 }
 
-fn write_colored_row(
-    ui: &mut Ui<&mut LayoutSolver>,
-    key: &str,
-    value: impl TextSource,
-    color: u32,
-) {
+fn write_colored_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: impl TextSource, color: u32) {
     write_row_with(ui, Style::new(), key, |ui| {
         let value_style = Style::new()
             .wrap()
@@ -933,9 +852,7 @@ fn pick_fps_tone(fps: f64, refresh_period: Duration) -> Tone {
 
 fn format_font(font_size: u16) -> String {
     let mut font = format!("{} px", font_size & FONT_PX_MASK);
-    let styles = FONT_STYLE_NAMES
-        .iter()
-        .filter(|(bit, _)| font_size & bit != 0);
+    let styles = FONT_STYLE_NAMES.iter().filter(|(bit, _)| font_size & bit != 0);
     for (_, name) in styles {
         font.push(' ');
         font.push_str(name);
@@ -953,8 +870,7 @@ fn format_layout_flags(flags: u32) -> String {
         PLACEMENT_TOP_LAYER | PLACEMENT_TOP_LAYER_HOVER
     );
     let layer_bits = LAYER_SIDE_MASK | LAYER_ALIGN_MASK;
-    let anchor_names =
-        (LAYOUT_FLAG_NAMES.iter()).filter(|flag| !is_layer || (flag.mask & layer_bits) == 0);
+    let anchor_names = (LAYOUT_FLAG_NAMES.iter()).filter(|flag| !is_layer || (flag.mask & layer_bits) == 0);
     let layer_names = (LAYER_FLAG_NAMES.iter()).filter(|_| is_layer);
     for flag in anchor_names
         .chain(layer_names)
@@ -991,12 +907,8 @@ mod tests {
     use crate::net::{LoadError, LoadTimings, RemoteAddress, RemoteLoad};
     use crate::pins::KeyStatus;
     use crate::pins::tests::build_memory_pins;
-    use crate::sandbox::test_support::{
-        build_ranged_frame_image, build_static_frame_image, counted_loop_image,
-    };
-    use crate::sandbox::{
-        MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak,
-    };
+    use crate::sandbox::test_support::{build_ranged_frame_image, build_static_frame_image, counted_loop_image};
+    use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
     use crate::scale::DEFAULT_ZOOM_PCT;
     use crate::scroll::ScrollStates;
     use crate::shell::BODY_PADDING;
@@ -1035,21 +947,17 @@ mod tests {
         ];
         let link = format!("nak://127.0.0.1:65535/hello?nak-key={key}");
         let net = build_idle_client();
-        let loading = View::open_remote(
-            RemoteAddress::parse(&link).unwrap(),
-            &net,
-            &mut build_memory_pins(),
-        );
+        let loading = View::open_remote(RemoteAddress::parse(&link).unwrap(), &net, &mut build_memory_pins());
         assert_tabs_fit(loading);
-        let mut failed = View::open_remote(
-            RemoteAddress::parse(&link).unwrap(),
-            &net,
+        let mut failed = View::open_remote(RemoteAddress::parse(&link).unwrap(), &net, &mut build_memory_pins());
+        failed.finish_load(
+            Err(LoadError::Connect(
+                "No connection could be made because the target machine actively refused it. (os error 10061)"
+                    .to_owned(),
+            )),
             &mut build_memory_pins(),
+            false,
         );
-        failed.finish_load(Err(LoadError::Connect(
-            "No connection could be made because the target machine actively refused it. (os error 10061)"
-                .to_owned(),
-        )), &mut build_memory_pins(), false);
         assert_tabs_fit(failed);
         for (address, remote_load) in guests {
             let image = counted_loop_image(1);
@@ -1058,15 +966,7 @@ mod tests {
                 GuestAddress::File { .. } => KeyStatus::File,
                 GuestAddress::Remote(_) => KeyStatus::Unsaved,
             };
-            let mut guest = View::new(
-                address,
-                image,
-                instance,
-                None,
-                12.3,
-                remote_load,
-                key_status,
-            );
+            let mut guest = View::new(address, image, instance, None, 12.3, remote_load, key_status);
             guest.fill_test_request_log();
             assert_tabs_fit(guest);
         }
@@ -1089,7 +989,9 @@ mod tests {
         assert_tabs_fit(ranged);
     }
 
-    // Catches a window that shows numbers from before a pause, hides sparse frames, averages over frames of another window, loses the maximum of the instructions or of the frame, pairs that maximum with the limit of another frame, or claims a rate from one frame.
+    // Catches a window that shows numbers from before a pause, hides sparse frames, averages over frames of another
+    // window, loses the maximum of the instructions or of the frame, pairs that maximum with the limit of another
+    // frame, or claims a rate from one frame.
     #[test]
     fn the_timing_window_starts_over_after_a_pause_and_publishes_half_seconds_of_steady_frames() {
         let start = Instant::now();
@@ -1139,27 +1041,16 @@ mod tests {
         window.add_frame(&frame(1100.0, 11, MAX_FRAME_INSTRUCTIONS), at(7600));
         assert_eq!(window.shown, frame(200.0, 3, MAX_FRAME_INSTRUCTIONS));
 
-        window.add_frame(
-            &frame(500.0, 16_000_000, MAX_FIRST_FRAME_INSTRUCTIONS),
-            at(9000),
-        );
+        window.add_frame(&frame(500.0, 16_000_000, MAX_FIRST_FRAME_INSTRUCTIONS), at(9000));
         window.add_frame(&frame(100.0, 3_000_000, MAX_FRAME_INSTRUCTIONS), at(9010));
-        assert_eq!(
-            window.shown,
-            frame(300.0, 16_000_000, MAX_FIRST_FRAME_INSTRUCTIONS)
-        );
-        window.add_frame(
-            &frame(100.0, 2_000_000, MAX_FIRST_FRAME_INSTRUCTIONS),
-            at(11000),
-        );
+        assert_eq!(window.shown, frame(300.0, 16_000_000, MAX_FIRST_FRAME_INSTRUCTIONS));
+        window.add_frame(&frame(100.0, 2_000_000, MAX_FIRST_FRAME_INSTRUCTIONS), at(11000));
         window.add_frame(&frame(100.0, 5_000_000, MAX_FRAME_INSTRUCTIONS), at(11010));
-        assert_eq!(
-            window.shown,
-            frame(100.0, 5_000_000, MAX_FRAME_INSTRUCTIONS)
-        );
+        assert_eq!(window.shown, frame(100.0, 5_000_000, MAX_FRAME_INSTRUCTIONS));
     }
 
-    // Catches a frame or fps tone on the wrong side of its limit, limits that ignore the refresh period, and 140 fps on a 144 Hz screen shown as missed frames.
+    // Catches a frame or fps tone on the wrong side of its limit, limits that ignore the refresh period, and 140 fps
+    // on a 144 Hz screen shown as missed frames.
     #[test]
     fn the_frame_and_fps_tones_follow_the_refresh_period_of_the_screen() {
         let at_60_hz = Duration::from_nanos(16_666_667);
@@ -1191,10 +1082,7 @@ mod tests {
             (107.5, at_144_hz, Tone::Danger),
         ];
         for (fps, period, tone) in rates {
-            assert!(
-                pick_fps_tone(fps, period) == tone,
-                "{fps} fps at {period:?}"
-            );
+            assert!(pick_fps_tone(fps, period) == tone, "{fps} fps at {period:?}");
         }
     }
 
@@ -1218,21 +1106,9 @@ mod tests {
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0);
             let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
-            ui.container(layer, |ui| {
-                write_devtools(ui, &devtools, &tab, None, DEFAULT_ZOOM_PCT)
-            });
+            ui.container(layer, |ui| write_devtools(ui, &devtools, &tab, None, DEFAULT_ZOOM_PCT));
             let window = ClipRect::from_viewport(0, 0, window_w, 800);
-            solver.solve(
-                window,
-                &rest,
-                -1,
-                -1,
-                0,
-                None,
-                None,
-                &mut HostFonts::new(),
-                &mut [],
-            );
+            solver.solve(window, &rest, -1, -1, 0, None, None, &mut HostFonts::new(), &mut []);
             let [panel, tabs] = [1, 2].map(|index| solver.get_node_rect(index));
             assert_eq!(panel.w, tabs.w + 2 * padding, "window {window_w}");
             assert_eq!(panel.x + panel.w, window_w - body, "window {window_w}");
@@ -1251,30 +1127,11 @@ mod tests {
             let mut ui = solver.begin_host_frame(0);
             let column = Style::new().col().w(bar.w as u16);
             ui.container(column, |ui| write_frame_gauge(ui, 300, 250, 1000));
-            solver.solve(
-                window,
-                &rest,
-                -1,
-                -1,
-                0,
-                None,
-                None,
-                &mut HostFonts::new(),
-                &mut [],
-            );
-            let [element_part, free_part, tail_part] =
-                [2, 3, 4].map(|part| solver.get_node_rect(part).w);
+            solver.solve(window, &rest, -1, -1, 0, None, None, &mut HostFonts::new(), &mut []);
+            let [element_part, free_part, tail_part] = [2, 3, 4].map(|part| solver.get_node_rect(part).w);
             assert_eq!(element_part, bar.w * 300 / 1000, "window {window_w}");
-            assert_eq!(
-                element_part + tail_part,
-                bar.w * 550 / 1000,
-                "window {window_w}"
-            );
-            assert_eq!(
-                element_part + free_part + tail_part,
-                bar.w,
-                "window {window_w}"
-            );
+            assert_eq!(element_part + tail_part, bar.w * 550 / 1000, "window {window_w}");
+            assert_eq!(element_part + free_part + tail_part, bar.w, "window {window_w}");
         }
     }
 
@@ -1282,7 +1139,7 @@ mod tests {
     // conversion scales again at 1250, and a rect row in device pixels beside the logical padding of the same element.
     #[test]
     fn the_inspector_at_1250_covers_the_device_boxes_of_an_element_and_its_rect_row_reads_logical_pixels_from_its_pane()
-     {
+    {
         let rest = ScrollStates::default();
         let root = UiElement {
             parent_idx: u32::MAX,
@@ -1298,10 +1155,7 @@ mod tests {
         let image = build_static_frame_image(&[root, card], "");
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
         let address = GuestAddress::file(PathBuf::from("card.nak"));
-        let mut tab = Tab::new(
-            0,
-            View::new(address, image, instance, None, 0.0, None, KeyStatus::File),
-        );
+        let mut tab = Tab::new(0, View::new(address, image, instance, None, 0.0, None, KeyStatus::File));
         let pane = ClipRect::from_viewport(801, 38, 500, 400);
         let mut fonts = HostFonts::new();
         let scaled = FrameContext {
@@ -1316,10 +1170,7 @@ mod tests {
         let card_box = to_clip(solver.get_node_rect(1));
         let content = solver.calculate_content_rect(1);
         assert_eq!(
-            [
-                content.min_x - card_box.min_x,
-                card_box.max_x - content.max_x
-            ],
+            [content.min_x - card_box.min_x, card_box.max_x - content.max_x],
             [10, 10]
         );
 
@@ -1345,20 +1196,14 @@ mod tests {
         ui.container(Style::new().col(), |ui| {
             write_elements_rows(ui, &tab, Some(inspected), DEFAULT_ZOOM_PCT);
         });
-        let texts: Vec<&str> = (0..rows.elements().len())
-            .map(|index| rows.frame_text(index))
-            .collect();
+        let texts: Vec<&str> = (0..rows.elements().len()).map(|index| rows.frame_text(index)).collect();
         let read_row = |key: &str| texts[texts.iter().position(|&text| text == key).unwrap() + 1];
         assert_eq!(read_row("rect"), "x 0, y 0, w 200, h 40");
         assert_eq!(read_row("scale"), "125 %");
         assert_eq!(read_row("padding"), "8 8 8 8");
     }
 
-    fn build_window_timings(
-        frame_us: f64,
-        instructions: u32,
-        instruction_limit: u32,
-    ) -> FrameTimings {
+    fn build_window_timings(frame_us: f64, instructions: u32, instruction_limit: u32) -> FrameTimings {
         FrameTimings {
             guest_us: frame_us * 0.5,
             guest_fuel: RenderFuel {
@@ -1379,10 +1224,7 @@ mod tests {
 
     fn assert_rate(fps: Option<f64>, expected: f64) {
         let fps = fps.expect("a window of two frames or more has a rate");
-        assert!(
-            (fps - expected).abs() < 1e-6,
-            "fps {fps}, expected {expected}"
-        );
+        assert!((fps - expected).abs() < 1e-6, "fps {fps}, expected {expected}");
     }
 
     fn assert_tabs_fit(mut guest: View) {
@@ -1438,17 +1280,7 @@ mod tests {
             ui.container(layer, |ui| {
                 write_devtools(ui, &devtools, &tab, inspected, DEFAULT_ZOOM_PCT);
             });
-            solver.solve(
-                window,
-                &rest,
-                -1,
-                -1,
-                0,
-                None,
-                None,
-                &mut HostFonts::new(),
-                &mut [],
-            );
+            solver.solve(window, &rest, -1, -1, 0, None, None, &mut HostFonts::new(), &mut []);
             let [panel, tabs] = [1, 2].map(|index| solver.get_node_rect(index));
             let padding = i32::from(DEVTOOLS_PADDING);
             assert_eq!(
@@ -1485,8 +1317,7 @@ mod tests {
     // Catches a flag of the element that the inspector leaves out of its flags row, and a sticky placement named by a
     // single bit, which names `STICKY_XY` as two placements.
     #[test]
-    fn the_flags_row_names_both_scrolls_the_stick_to_the_bottom_a_hidden_scrollbar_and_each_sticky()
-    {
+    fn the_flags_row_names_both_scrolls_the_stick_to_the_bottom_a_hidden_scrollbar_and_each_sticky() {
         let scrolls = LAYOUT_SCROLL_Y | LAYOUT_SCROLL_X;
         let flags = format_layout_flags(scrolls | LAYOUT_STICK_TO_BOTTOM | LAYOUT_HIDE_SCROLLBAR);
         assert_eq!(flags, "SCROLL_Y SCROLL_X STICK_TO_BOTTOM HIDE_SCROLLBAR");

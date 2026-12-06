@@ -158,20 +158,8 @@ impl<T> GateLine<T> {
         };
         entry.start = self.vtime.max(entry.last_finish);
         entry.finish = entry.start + ask.need.max(1) as u64;
-        self.by_finish.insert(
-            OrderKey {
-                tag: entry.finish,
-                seq,
-            },
-            key,
-        );
-        self.by_start.insert(
-            OrderKey {
-                tag: entry.start,
-                seq,
-            },
-            key,
-        );
+        self.by_finish.insert(OrderKey { tag: entry.finish, seq }, key);
+        self.by_start.insert(OrderKey { tag: entry.start, seq }, key);
     }
 
     fn untag_front(&mut self, key: IpKey) {
@@ -181,14 +169,8 @@ impl<T> GateLine<T> {
         let Some(&seq) = entry.asks.keys().next() else {
             return;
         };
-        self.by_finish.remove(&OrderKey {
-            tag: entry.finish,
-            seq,
-        });
-        self.by_start.remove(&OrderKey {
-            tag: entry.start,
-            seq,
-        });
+        self.by_finish.remove(&OrderKey { tag: entry.finish, seq });
+        self.by_start.remove(&OrderKey { tag: entry.start, seq });
     }
 
     fn tag_next_or_idle(&mut self, key: IpKey) {

@@ -35,8 +35,7 @@ fn a_stream_hands_on_only_what_each_read_asks_on_each_transport() {
             writer.try_send_chunk(sent_text.clone()).unwrap();
             Ok(())
         });
-    let server =
-        LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
+    let server = LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
     let remote = server.parse_link("/");
     for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
         let (net, loads) = connect_client(transports);
@@ -48,11 +47,7 @@ fn a_stream_hands_on_only_what_each_read_asks_on_each_transport() {
                     panic!("a stream ends with results of a call");
                 };
                 assert_eq!(result.outcome, CQE_OUTCOME_OK);
-                let max_len = if chunks.is_empty() {
-                    open_len
-                } else {
-                    read_len
-                };
+                let max_len = if chunks.is_empty() { open_len } else { read_len };
                 assert!(
                     result.body.len() <= max_len as usize,
                     "{} past {max_len}",
@@ -122,8 +117,7 @@ fn a_stream_of_4_mib_arrives_whole_through_its_window_on_each_transport() {
         });
         Ok(())
     });
-    let server =
-        LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
+    let server = LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
     let remote = server.parse_link("/");
     for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
         let (net, loads) = connect_client(transports);
@@ -135,10 +129,7 @@ fn a_stream_of_4_mib_arrives_whole_through_its_window_on_each_transport() {
             let LoadPayload::Call(result) = wait_for_result(&loads).1 else {
                 panic!("a stream ends with results of a call");
             };
-            assert_eq!(
-                result.outcome, CQE_OUTCOME_OK,
-                "{transports:?} after {read} bytes"
-            );
+            assert_eq!(result.outcome, CQE_OUTCOME_OK, "{transports:?} after {read} bytes");
             if is_first {
                 is_first = false;
                 assert!(pushes.recv_timeout(LOAD_WAIT).unwrap(), "{transports:?}");

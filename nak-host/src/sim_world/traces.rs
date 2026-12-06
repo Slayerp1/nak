@@ -5,8 +5,7 @@
 use std::time::{Duration, Instant};
 
 use nak_abi::queue::{
-    CQE_DEGRADED, CQE_MORE, CQE_UTF8, MAX_OPEN_STREAMS, OP_CANCEL, OP_QUERY, OP_STREAM_OPEN,
-    OP_STREAM_READ, Sqe,
+    CQE_DEGRADED, CQE_MORE, CQE_UTF8, MAX_OPEN_STREAMS, OP_CANCEL, OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ, Sqe,
 };
 use nak_abi::wire::{TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT};
 use nak_sdk::net::{Action, NetError, Query, Stream, TransportError};
@@ -15,8 +14,8 @@ use super::boundary::{BoundaryNet, answer_text, stream_chunk, stream_head};
 use super::guest::{RawGuest, SdkGuest};
 use super::lock_sdk_statics;
 use super::oracles::{
-    CANCEL_BY_TIMING, HeldAnswer, RAISED_STREAM_STAYED_SHUT, STREAM_OPEN_REFUSED,
-    UNREAD_RESULT_RECLAIMED, check_held_answer, check_held_bytes, check_send_refusal, check_wake,
+    CANCEL_BY_TIMING, HeldAnswer, RAISED_STREAM_STAYED_SHUT, STREAM_OPEN_REFUSED, UNREAD_RESULT_RECLAIMED,
+    check_held_answer, check_held_bytes, check_send_refusal, check_wake,
 };
 use crate::net::CallResult;
 use crate::view::RoutePayload;
@@ -201,10 +200,7 @@ fn a_stream_raised_by_reserve_after_oversized_opens_again() {
         stream.open(ui, "/feed");
         ended = stream.next_msg(ui).map(|msg| msg.map(|_| ()));
     });
-    assert_eq!(
-        ended,
-        Some(Err(NetError::Transport(TransportError::Oversized)))
-    );
+    assert_eq!(ended, Some(Err(NetError::Transport(TransportError::Oversized))));
     net.take_sent();
     stream.reserve(256 * 1024);
     guest.run_frame(now, 4 * FRAME_US, |ui| stream.open(ui, "/feed"));
@@ -247,9 +243,7 @@ fn a_route_claim_counts_its_send_bytes_against_the_held_budget() {
     let mut guest = RawGuest::new(Some(net.origin()));
     let route = b"/items/11";
     let payload = RoutePayload::new(999, net.origin().net, false, false);
-    guest
-        .net
-        .keep_route_payload(payload, str::from_utf8(route).unwrap());
+    guest.net.keep_route_payload(payload, str::from_utf8(route).unwrap());
     let now = Instant::now();
     let half = 24 * 1024 * 1024u32;
     let first = Sqe {
@@ -318,11 +312,7 @@ fn run_cancelled_read(chunk_first: bool, last: CallResult) -> Vec<SeenCompletion
 }
 
 fn build_raw(user_data: u64, op: u16, handle: u32, recv_ptr: u32) -> Sqe {
-    let path_len = if op == OP_STREAM_OPEN {
-        PATH.len() as u32
-    } else {
-        0
-    };
+    let path_len = if op == OP_STREAM_OPEN { PATH.len() as u32 } else { 0 };
     Sqe {
         user_data,
         op,

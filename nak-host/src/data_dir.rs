@@ -1,4 +1,5 @@
-//! Every nak process and build of the user shares this folder, so a file changes only under its lock and through an atomic rename, and a reader always meets a whole file.
+//! Every nak process and build of the user shares this folder, so a file changes only under its lock and through an
+//! atomic rename, and a reader always meets a whole file.
 #![forbid(unsafe_code)]
 
 use std::ffi::OsStr;
@@ -87,8 +88,7 @@ pub fn update_atomically(
     let temporary_path = dir.join(format!("{file_name}.{TEMPORARY_EXTENSION}"));
     write_temporary_file(&temporary_path, &bytes, needs_sync)
         .map_err(|error| format_file_error("write", &temporary_path, &error))?;
-    rename_with_retries(&temporary_path, &path)
-        .map_err(|error| format_file_error("replace", &path, &error))?;
+    rename_with_retries(&temporary_path, &path).map_err(|error| format_file_error("replace", &path, &error))?;
     let metadata = fs::metadata(&path).map_err(|error| format_file_error("read", &path, &error))?;
     Ok(FileStamp::from_metadata(&metadata))
 }
@@ -104,8 +104,7 @@ pub fn rename_under_lock(
     let Some(name) = pick_name(&path) else {
         return Ok(());
     };
-    rename_with_retries(&path, &dir.join(name))
-        .map_err(|error| format_file_error("rename", &path, &error))
+    rename_with_retries(&path, &dir.join(name)).map_err(|error| format_file_error("rename", &path, &error))
 }
 
 pub fn create_data_dir(dir: &Path) -> Result<(), String> {
@@ -139,8 +138,7 @@ fn write_temporary_file(path: &Path, bytes: &[u8], needs_sync: bool) -> io::Resu
         Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
         _ => {}
     }
-    let mut file =
-        restrict_file_to_owner(OpenOptions::new().write(true).create_new(true)).open(path)?;
+    let mut file = restrict_file_to_owner(OpenOptions::new().write(true).create_new(true)).open(path)?;
     file.write_all(bytes)?;
     if needs_sync {
         file.sync_all()?;
@@ -244,10 +242,7 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(read_file_names(&dir), ["state.cfg", "state.cfg.lock"]);
         let path = dir.join("state.cfg");
-        assert_eq!(
-            first,
-            FileStamp::from_metadata(&fs::metadata(&path).unwrap())
-        );
+        assert_eq!(first, FileStamp::from_metadata(&fs::metadata(&path).unwrap()));
         fs::write(dir.join("state.cfg.tmp"), b"half").unwrap();
         let second = update_atomically(&dir, "state.cfg", true, |current| {
             assert_eq!(current, Some(&b"one"[..]));
@@ -256,10 +251,7 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"three");
         assert_ne!(second, first);
-        assert_eq!(
-            second,
-            FileStamp::from_metadata(&fs::metadata(&path).unwrap())
-        );
+        assert_eq!(second, FileStamp::from_metadata(&fs::metadata(&path).unwrap()));
         assert_eq!(read_file_names(&dir), ["state.cfg", "state.cfg.lock"]);
     }
 

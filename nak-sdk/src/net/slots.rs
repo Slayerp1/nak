@@ -3,12 +3,11 @@
 
 use nak_abi::frame::{FrameContext, MAX_HOLD_US};
 use nak_abi::queue::{
-    CQE_MORE, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, Cqe,
-    MAX_IN_FLIGHT_OPS, MAX_OPEN_STREAMS, MAX_SQES, OP_CANCEL, Sqe,
+    CQE_MORE, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, Cqe, MAX_IN_FLIGHT_OPS,
+    MAX_OPEN_STREAMS, MAX_SQES, OP_CANCEL, Sqe,
 };
 use nak_abi::wire::{
-    MAX_HELD_SEND_BYTES, MAX_ROUTE_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME,
-    TRANSPORT_ERR_OVERSIZED,
+    MAX_HELD_SEND_BYTES, MAX_ROUTE_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, TRANSPORT_ERR_OVERSIZED,
 };
 
 use super::blocks::{Bins, Links, calculate_class_size, find_class};
@@ -57,8 +56,7 @@ const _: () = assert!(size_of::<Slot>() == 64);
 // @SAFETY A guest runs on one thread, and every access goes through a raw pointer without forming a reference to a static
 static mut SLOTS: [Slot; SLOT_COUNT] = [Slot::FREE; SLOT_COUNT];
 static mut BINS: Bins = Bins::new();
-static mut DEFERRED: [DeferredBlock; MAX_DEFERRED_BLOCKS] =
-    [DeferredBlock { block: 0, class: 0 }; MAX_DEFERRED_BLOCKS];
+static mut DEFERRED: [DeferredBlock; MAX_DEFERRED_BLOCKS] = [DeferredBlock { block: 0, class: 0 }; MAX_DEFERRED_BLOCKS];
 static mut DEFERRED_LEN: u32 = 0;
 static mut NEXT_OP: u64 = 1;
 static mut FRAME_SEND_BYTES: u32 = 0;
@@ -255,12 +253,10 @@ pub(super) fn count_active_usage(excluded: Option<usize>) -> ActiveUsage {
 /// now from `SLOTS[index]`, whose own op or stream the call replaces. A stream waits while 32 others are open.
 pub(super) fn check_room(index: usize, places: u32, bytes: u32) -> Room {
     let usage = count_active_usage(Some(index));
-    let has_all_streams =
-        read_slot(index).kind == KIND_STREAM && usage.streams as usize >= MAX_OPEN_STREAMS;
+    let has_all_streams = read_slot(index).kind == KIND_STREAM && usage.streams as usize >= MAX_OPEN_STREAMS;
     let is_full = usage.ops as usize >= MAX_IN_FLIGHT_OPS || has_all_streams;
     let send_kib = usage.send_kib + bytes.div_ceil(KIB);
-    let free_places =
-        (MAX_SQES - RESERVED_VIEW_SQES).saturating_sub(read_count(&raw const SQE_LEN));
+    let free_places = (MAX_SQES - RESERVED_VIEW_SQES).saturating_sub(read_count(&raw const SQE_LEN));
     let sent = read_count(&raw const FRAME_SEND_BYTES);
     if is_full || send_kib > MAX_HELD_SEND_BYTES / KIB {
         Room::AfterCompletion
@@ -316,13 +312,7 @@ pub(super) fn move_block(slot: &mut Slot, class: usize) -> bool {
     if slot.block != 0 && slot.payload.holds() != HOLDS_EMPTY {
         // @SAFETY both blocks reside in the guest heap, the old block holds `len` bytes, and the caller verified
         // the destination block capacity
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                locate(slot.block),
-                locate(block),
-                slot.payload.len() as usize,
-            )
-        };
+        unsafe { core::ptr::copy_nonoverlapping(locate(slot.block), locate(block), slot.payload.len() as usize) };
     }
     defer_block(slot);
     slot.block = block;
@@ -367,8 +357,7 @@ pub(super) fn fail_with_transport(slot: &mut Slot, code: u32, now: u64) {
 
 pub(super) fn read_payload<'a>(slot: &Slot, holds: u8) -> Option<Payload<'a>> {
     let payload = &slot.payload;
-    (payload.holds() == holds)
-        .then(|| payload.read_bytes(slot.block, 0, payload.len(), payload.is_utf8()))
+    (payload.holds() == holds).then(|| payload.read_bytes(slot.block, 0, payload.len(), payload.is_utf8()))
 }
 
 pub(super) fn read_error(slot: &Slot) -> Option<NetError> {
@@ -378,9 +367,7 @@ pub(super) fn read_error(slot: &Slot) -> Option<NetError> {
     match slot.outcome {
         CQE_OUTCOME_OK => None,
         CQE_OUTCOME_APP_ERROR => Some(NetError::App(slot.error_code)),
-        CQE_OUTCOME_TRANSPORT_ERROR => Some(NetError::Transport(TransportError::from_code(
-            slot.error_code,
-        ))),
+        CQE_OUTCOME_TRANSPORT_ERROR => Some(NetError::Transport(TransportError::from_code(slot.error_code))),
         _ => Some(NetError::Cancelled),
     }
 }
@@ -481,10 +468,8 @@ fn end_flight(slot: &mut Slot, cqe: &Cqe, now: u64) {
         return;
     }
     let hint = cqe.body_len_hint;
-    let fits_hint =
-        hint > calculate_class_size(usize::from(slot.class)) && hint <= MAX_SQE_RECV_LEN;
-    let is_oversized =
-        cqe.outcome == CQE_OUTCOME_TRANSPORT_ERROR && cqe.code == TRANSPORT_ERR_OVERSIZED;
+    let fits_hint = hint > calculate_class_size(usize::from(slot.class)) && hint <= MAX_SQE_RECV_LEN;
+    let is_oversized = cqe.outcome == CQE_OUTCOME_TRANSPORT_ERROR && cqe.code == TRANSPORT_ERR_OVERSIZED;
     if is_oversized && fits_hint && !second_send {
         slot.resend_class = find_class(hint).unwrap_or(0) as u8;
         slot.marks |= MARK_RESEND;

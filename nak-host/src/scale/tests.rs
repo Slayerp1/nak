@@ -24,11 +24,7 @@ fn an_element_converts_to_the_same_device_pixels_as_field_by_field() {
             let elem = UiElement {
                 id: 0x0123_4567_89AB_CDEF,
                 parent_idx: 7,
-                layout_flags: if px % 3 == 0 {
-                    LAYOUT_WIDTH_PERMILLE
-                } else {
-                    0
-                },
+                layout_flags: if px % 3 == 0 { LAYOUT_WIDTH_PERMILLE } else { 0 },
                 text_offset: 9,
                 text_len: 11,
                 width: px,
@@ -66,14 +62,8 @@ fn a_zoom_stays_inside_the_range_of_a_scale_and_a_step_moves_one_zoom_and_stops_
     let last = ZOOM_STEPS.len() - 1;
     for (index, zoom_pct) in ZOOM_STEPS.into_iter().enumerate() {
         assert_eq!(find_zoom_step(zoom_pct, 0), zoom_pct);
-        assert_eq!(
-            find_zoom_step(zoom_pct, 1),
-            ZOOM_STEPS[(index + 1).min(last)]
-        );
-        assert_eq!(
-            find_zoom_step(zoom_pct, -1),
-            ZOOM_STEPS[index.saturating_sub(1)]
-        );
+        assert_eq!(find_zoom_step(zoom_pct, 1), ZOOM_STEPS[(index + 1).min(last)]);
+        assert_eq!(find_zoom_step(zoom_pct, -1), ZOOM_STEPS[index.saturating_sub(1)]);
         assert_eq!(find_zoom_step(zoom_pct, i32::MAX), ZOOM_STEPS[last]);
         assert_eq!(find_zoom_step(zoom_pct, i32::MIN), ZOOM_STEPS[0]);
     }
@@ -97,16 +87,12 @@ fn a_length_past_the_range_of_a_u32_product_converts_at_every_scale() {
 // a smoothstep that overflows `u64` at the ceil, and a length that misses its floor at 0 or its full size at 1 or rounds
 // toward 0 when its floor lies above its full size.
 #[test]
-fn the_cq_progress_runs_from_0_at_the_floor_to_1_at_the_ceil_and_a_length_from_its_floor_to_its_full_size()
- {
+fn the_cq_progress_runs_from_0_at_the_floor_to_1_at_the_ceil_and_a_length_from_its_floor_to_its_full_size() {
     let half = CQ_PROGRESS_ONE / 2;
     for is_linear in [false, true] {
         let progress = |inner_w| calculate_cq_progress(inner_w, 100, 300, is_linear);
         assert_eq!([progress(0), progress(100)], [0; 2]);
-        assert_eq!(
-            [progress(300), progress(i64::from(u16::MAX))],
-            [CQ_PROGRESS_ONE; 2]
-        );
+        assert_eq!([progress(300), progress(i64::from(u16::MAX))], [CQ_PROGRESS_ONE; 2]);
         assert_eq!(progress(200), half);
     }
     for [floor, ceil] in [[600, 600], [600, 400]] {
@@ -119,8 +105,5 @@ fn the_cq_progress_runs_from_0_at_the_floor_to_1_at_the_ceil_and_a_length_from_i
         progress.map(|progress| calculate_cq_length(floor_px, full_px, progress))
     };
     assert_eq!(lengths(10, 30, [0, half, CQ_PROGRESS_ONE]), [10, 20, 30]);
-    assert_eq!(
-        lengths(30, 10, [0, half + 1, CQ_PROGRESS_ONE]),
-        [30, 19, 10]
-    );
+    assert_eq!(lengths(30, 10, [0, half + 1, CQ_PROGRESS_ONE]), [30, 19, 10]);
 }

@@ -22,42 +22,27 @@ fn file(route: &str) -> GuestAddress {
 #[test]
 fn a_target_resolves_against_the_address_of_its_view() {
     let app = remote(&format!("nak://h:9000/showcase/list?tab=2&{KEY}#top"));
-    let resolved = |current: &GuestAddress, slug: &str, target: &str| match resolve_target(
-        Some((current, slug)),
-        target,
-    )? {
-        ResolvedTarget::Nak(address) => Ok(address),
-        ResolvedTarget::External(url) => Err(url),
-    };
+    let resolved =
+        |current: &GuestAddress, slug: &str, target: &str| match resolve_target(Some((current, slug)), target)? {
+            ResolvedTarget::Nak(address) => Ok(address),
+            ResolvedTarget::External(url) => Err(url),
+        };
     let rows = [
         ("/gallery", format!("nak://h:9000/showcase/gallery?{KEY}")),
         ("/", format!("nak://h:9000/showcase?{KEY}")),
         ("?q=1", format!("nak://h:9000/showcase/list?q=1&{KEY}")),
-        (
-            "#cards",
-            format!("nak://h:9000/showcase/list?tab=2&{KEY}#cards"),
-        ),
+        ("#cards", format!("nak://h:9000/showcase/list?tab=2&{KEY}#cards")),
         ("nak:/chat?x", format!("nak://h:9000/chat?x&{KEY}")),
         ("nak://other.org/doom", "nak://other.org/doom".to_owned()),
     ];
     for (target, expected) in rows {
-        assert_eq!(
-            resolved(&app, "showcase", target),
-            Ok(remote(&expected)),
-            "{target}"
-        );
+        assert_eq!(resolved(&app, "showcase", target), Ok(remote(&expected)), "{target}");
     }
-    assert_eq!(
-        resolved(&remote("nak://h/a/b"), "", "?q"),
-        Ok(remote("nak://h/a/b?q"))
-    );
+    assert_eq!(resolved(&remote("nak://h/a/b"), "", "?q"), Ok(remote("nak://h/a/b?q")));
 
     let local = file("/list?tab=2#top");
     assert_eq!(resolved(&local, "", "/gallery"), Ok(file("/gallery")));
-    assert_eq!(
-        resolved(&local, "", "#cards"),
-        Ok(file("/list?tab=2#cards"))
-    );
+    assert_eq!(resolved(&local, "", "#cards"), Ok(file("/list?tab=2#cards")));
     assert_eq!(resolved(&local, "", "?q"), Ok(file("/list?q")));
     assert_eq!(resolved(&local, "", "nak://h/x"), Ok(remote("nak://h/x")));
 

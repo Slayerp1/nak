@@ -3,17 +3,14 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use super::traces::{
-    EARLY_DATA_CLEANUP, SLUG, build_call, check_handler_ran_at_most_once, check_oracle,
-};
+use super::traces::{EARLY_DATA_CLEANUP, SLUG, build_call, check_handler_ran_at_most_once, check_oracle};
 use super::{Answer, SimNet, SplitMix64};
 use crate::net::{Fetched, LoadPayload, RouteClaim};
 use nak_abi::queue::CQE_MORE;
 use nak_abi::wire::{
-    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND,
-    TRANSPORT_ERR_OUT_OF_MEMORY, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_QUIC_UNAVAILABLE,
-    TRANSPORT_ERR_RATE_LIMITED, TRANSPORT_ERR_REQUEST_TOO_LARGE, WIRE_OP_ACTION, WIRE_OP_QUERY,
-    WIRE_OP_STREAM,
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OUT_OF_MEMORY,
+    TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_QUIC_UNAVAILABLE, TRANSPORT_ERR_RATE_LIMITED,
+    TRANSPORT_ERR_REQUEST_TOO_LARGE, WIRE_OP_ACTION, WIRE_OP_QUERY, WIRE_OP_STREAM,
 };
 use nak_transport::{FALLBACK_DELAY, KEEP_ALIVE_INTERVAL, Transport};
 
@@ -122,9 +119,7 @@ impl Scenario {
         request.instance = self.tickets.last().expect("added above").instance;
         request.recv_len = 1 + self.draws.below(MAX_RECV_LEN) as u32;
         request.body = Bytes::from(self.draw_body());
-        self.sim
-            .client()
-            .call(self.sim.remote(), None, request, ticket);
+        self.sim.client().call(self.sim.remote(), None, request, ticket);
     }
 
     fn open_stream(&mut self) {
@@ -152,9 +147,7 @@ impl Scenario {
         self.sim.server().script(&name, [answer]);
         let mut request = build_call(&self.sim, WIRE_OP_STREAM, &name, CALL_TIMEOUT);
         request.instance = self.tickets.last().expect("added above").instance;
-        self.sim
-            .client()
-            .call(self.sim.remote(), None, request, ticket);
+        self.sim.client().call(self.sim.remote(), None, request, ticket);
     }
 
     fn read_streams(&mut self) {
@@ -198,8 +191,7 @@ impl Scenario {
             },
             2 => busy_reset,
             3 | 4 if !is_symbols => {
-                let route_len = ROUTE_PREFETCH_LENS
-                    [self.draws.below(ROUTE_PREFETCH_LENS.len() as u64) as usize];
+                let route_len = ROUTE_PREFETCH_LENS[self.draws.below(ROUTE_PREFETCH_LENS.len() as u64) as usize];
                 let route = (0..route_len).map(|i| (i % 251) as u8).collect();
                 Answer::AppAndRoute {
                     image: self.draw_body(),
@@ -220,13 +212,9 @@ impl Scenario {
             TicketKind::Load
         };
         let ticket = self.add_ticket(kind);
-        self.sim
-            .server()
-            .script(&kind.format_name(ticket), [answer]);
+        self.sim.server().script(&kind.format_name(ticket), [answer]);
         if is_symbols {
-            self.sim
-                .client()
-                .fetch_symbols(self.sim.remote(), None, SLUG, ticket);
+            self.sim.client().fetch_symbols(self.sim.remote(), None, SLUG, ticket);
         } else {
             self.sim.client().load(self.sim.remote(), None, ticket);
         }
@@ -286,9 +274,7 @@ impl Scenario {
             self.sim.server().script(&name, [Answer::Hold]);
             let mut request = build_call(&self.sim, WIRE_OP_QUERY, &name, CALL_TIMEOUT);
             request.instance = self.tickets.last().expect("added above").instance;
-            self.sim
-                .client()
-                .call(self.sim.remote(), None, request, ticket);
+            self.sim.client().call(self.sim.remote(), None, request, ticket);
         }
         let ticket = self.add_ticket(TicketKind::Load);
         self.sim.server().script("/", [Answer::ok(b"image")]);
@@ -338,11 +324,7 @@ impl Scenario {
 
     fn collect(&mut self) {
         for result in self.sim.take_results() {
-            let Some(ticket) = self
-                .tickets
-                .iter_mut()
-                .find(|ticket| ticket.ticket == result.ticket)
-            else {
+            let Some(ticket) = self.tickets.iter_mut().find(|ticket| ticket.ticket == result.ticket) else {
                 continue;
             };
             match &result.payload {
@@ -413,9 +395,7 @@ impl Scenario {
                 split: self.draw_split(),
                 is_sized: false,
             },
-            3 => Answer::AppError {
-                body: self.draw_body(),
-            },
+            3 => Answer::AppError { body: self.draw_body() },
             4 => Answer::Gateway {
                 code: GATEWAY_CODES[self.draws.below(GATEWAY_CODES.len() as u64) as usize],
                 body_len_hint: HINTS[self.draws.below(HINTS.len() as u64) as usize],

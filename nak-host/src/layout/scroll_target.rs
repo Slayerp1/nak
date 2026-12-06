@@ -4,13 +4,11 @@
 use std::mem;
 use std::ops::Range;
 
-use super::{
-    HOST_HIDDEN, LayoutSolver, PlaceKey, ScrollContainer, is_top_layer, top_layer::lies_in,
-};
+use super::{HOST_HIDDEN, LayoutSolver, PlaceKey, ScrollContainer, is_top_layer, top_layer::lies_in};
 use crate::scale::rescale_device_px;
 use crate::scroll::{
-    HORIZONTAL, LANDED_AXIS, SCROLL_BITS, SavedScroll, ScrollOffset, ScrollStates, ScrollTarget,
-    TOP_FRAGMENT_ID, TargetMove, TargetOutcome, VERTICAL, calculate_glide_start,
+    HORIZONTAL, LANDED_AXIS, SCROLL_BITS, SavedScroll, ScrollOffset, ScrollStates, ScrollTarget, TOP_FRAGMENT_ID,
+    TargetMove, TargetOutcome, VERTICAL, calculate_glide_start,
 };
 use nak_ui::ScrollAlign;
 
@@ -54,17 +52,13 @@ impl LayoutSolver {
             let record = self.frame.scroll_containers[record_at];
             let max = self.calculate_max_scroll(&record);
             let container_box = self.get_node_rect(at);
-            let boxes = [
-                [container_box.x, container_box.w],
-                [container_box.y, container_box.h],
-            ];
+            let boxes = [[container_box.x, container_box.w], [container_box.y, container_box.h]];
             let current = read_offset(&record).map(i64::from);
             let mut offset = record.offset;
             for axis in [HORIZONTAL, VERTICAL] {
                 let placed = i64::from(record.offset[axis]);
                 let [box_start, box_length] = boxes[axis].map(i64::from);
-                let [start_cover, end_cover] =
-                    self.calculate_sticky_cover(index, at, axis).map(i64::from);
+                let [start_cover, end_cover] = self.calculate_sticky_cover(index, at, axis).map(i64::from);
                 let start_cover = start_cover.min(box_length.max(0));
                 let range_start = box_start + start_cover;
                 let range_length = (box_length - start_cover - end_cover).max(0);
@@ -81,10 +75,7 @@ impl LayoutSolver {
                 offset[axis] = after as i32;
                 places[axis] -= after - placed;
             }
-            offsets.push(ScrollOffset {
-                id: record.id,
-                offset,
-            });
+            offsets.push(ScrollOffset { id: record.id, offset });
         }
         offsets
     }
@@ -93,16 +84,9 @@ impl LayoutSolver {
     // anchors, so the correction does not undo it, and a moved record chooses its anchor at the place the target gave it.
     // A fragment whose element is absent does not move a container and stays armed, and an element the guest asked for
     // clears with its solve, found or missing
-    pub(super) fn apply_scroll_target(
-        &mut self,
-        scrolls: &ScrollStates,
-        placed: PlaceKey,
-    ) -> Option<TargetOutcome> {
+    pub(super) fn apply_scroll_target(&mut self, scrolls: &ScrollStates, placed: PlaceKey) -> Option<TargetOutcome> {
         let target = scrolls.target()?;
-        let sticks_at_end = matches!(
-            target,
-            ScrollTarget::Fragment { .. } | ScrollTarget::Element { .. }
-        );
+        let sticks_at_end = matches!(target, ScrollTarget::Fragment { .. } | ScrollTarget::Element { .. });
         let keeps_landed = matches!(target, ScrollTarget::Element { .. });
         let mut outcome = match target {
             ScrollTarget::Top => TargetOutcome {
@@ -122,9 +106,8 @@ impl LayoutSolver {
             // its glide as `LANDED_AXIS`, and a landed y keeps the stick to the bottom
             ScrollTarget::Element { id, align } => {
                 let starts = [*align == ScrollAlign::Start; 2];
-                let moves = (self.find_element_by_ids(*id, None)).map_or_else(Vec::new, |index| {
-                    self.collect_element_moves(index, starts, scrolls)
-                });
+                let moves = (self.find_element_by_ids(*id, None))
+                    .map_or_else(Vec::new, |index| self.collect_element_moves(index, starts, scrolls));
                 TargetOutcome { moves, left: None }
             }
         };
@@ -145,12 +128,7 @@ impl LayoutSolver {
             });
             let moved = &mut self.frame.scroll_containers[at];
             for axis in [HORIZONTAL, VERTICAL] {
-                let start = calculate_glide_start(
-                    moved.offset[axis],
-                    destination[axis],
-                    boxes[axis],
-                    glides,
-                );
+                let start = calculate_glide_start(moved.offset[axis], destination[axis], boxes[axis], glides);
                 has_moved |= start != moved.offset[axis];
                 moved.offset[axis] = start;
             }
@@ -165,11 +143,7 @@ impl LayoutSolver {
             outcome.moves.push(TargetMove {
                 id: pair.id,
                 offset,
-                sticks: if sticks_at_end {
-                    reaches_end
-                } else {
-                    pair.sticks
-                },
+                sticks: if sticks_at_end { reaches_end } else { pair.sticks },
             });
         }
         if has_moved {
@@ -200,38 +174,30 @@ impl LayoutSolver {
         .collect()
     }
 
-    fn collect_element_moves(
-        &self,
-        index: usize,
-        starts: [bool; 2],
-        scrolls: &ScrollStates,
-    ) -> Vec<TargetMove> {
+    fn collect_element_moves(&self, index: usize, starts: [bool; 2], scrolls: &ScrollStates) -> Vec<TargetMove> {
         let resting = |record: &ScrollContainer| {
             let pending = scrolls.calculate_pending_glide_px(record.id);
             let max = self.calculate_max_scroll(record);
-            [HORIZONTAL, VERTICAL]
-                .map(|axis| (record.offset[axis].saturating_sub(pending[axis])).clamp(0, max[axis]))
+            [HORIZONTAL, VERTICAL].map(|axis| (record.offset[axis].saturating_sub(pending[axis])).clamp(0, max[axis]))
         };
-        (self
-            .calculate_into_view_offsets(index, starts, resting)
-            .into_iter())
-        .filter_map(|pair| {
-            let at = self.find_scroll_record_by_id(pair.id)?;
-            let rest = resting(&self.frame.scroll_containers[at]);
-            let offset = [HORIZONTAL, VERTICAL].map(|axis| {
-                if pair.offset[axis] == rest[axis] {
-                    LANDED_AXIS
-                } else {
-                    pair.offset[axis]
-                }
-            });
-            (offset != [LANDED_AXIS; 2]).then_some(TargetMove {
-                id: pair.id,
-                offset,
-                sticks: false,
+        (self.calculate_into_view_offsets(index, starts, resting).into_iter())
+            .filter_map(|pair| {
+                let at = self.find_scroll_record_by_id(pair.id)?;
+                let rest = resting(&self.frame.scroll_containers[at]);
+                let offset = [HORIZONTAL, VERTICAL].map(|axis| {
+                    if pair.offset[axis] == rest[axis] {
+                        LANDED_AXIS
+                    } else {
+                        pair.offset[axis]
+                    }
+                });
+                (offset != [LANDED_AXIS; 2]).then_some(TargetMove {
+                    id: pair.id,
+                    offset,
+                    sticks: false,
+                })
             })
-        })
-        .collect()
+            .collect()
     }
 
     // An axis whose container is absent, hidden or too short stays as the target, so a later frame with more content takes
@@ -254,10 +220,7 @@ impl LayoutSolver {
                 .map(|at| self.frame.scroll_containers[at])
                 .filter(|record| !self.is_unshown(record.index as usize, &hidden));
             let Some(record) = record else {
-                waiting.offsets.push(ScrollOffset {
-                    id: pair.id,
-                    offset,
-                });
+                waiting.offsets.push(ScrollOffset { id: pair.id, offset });
                 if saved.stuck_ids.contains(&pair.id) {
                     waiting.stuck_ids.push(pair.id);
                 }
@@ -269,13 +232,7 @@ impl LayoutSolver {
             }
             let fits = [HORIZONTAL, VERTICAL].map(|axis| offset[axis] <= max[axis]);
             if fits.contains(&false) {
-                let left = [HORIZONTAL, VERTICAL].map(|axis| {
-                    if fits[axis] {
-                        LANDED_AXIS
-                    } else {
-                        offset[axis]
-                    }
-                });
+                let left = [HORIZONTAL, VERTICAL].map(|axis| if fits[axis] { LANDED_AXIS } else { offset[axis] });
                 waiting.offsets.push(ScrollOffset {
                     id: pair.id,
                     offset: left,

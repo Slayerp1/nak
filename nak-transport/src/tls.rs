@@ -15,16 +15,11 @@ use rustls::server::{NoServerSessionStorage, StoresServerSessions};
 use rustls::time_provider::TimeProvider;
 use rustls::version::TLS13;
 use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, Error, PeerMisbehaved, ServerConfig,
-    SignatureScheme,
+    CertificateError, ClientConfig, DigitallySignedStruct, Error, PeerMisbehaved, ServerConfig, SignatureScheme,
 };
-use rustls_pki_types::{
-    CertificateDer, IpAddr, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime,
-};
+use rustls_pki_types::{CertificateDer, IpAddr, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 
-use nak_abi::delegation::{
-    DelegationError, DelegationSan, ParsedDelegation, parse_delegation_cert,
-};
+use nak_abi::delegation::{DelegationError, DelegationSan, ParsedDelegation, parse_delegation_cert};
 use nak_abi::rotation::ChainError;
 use nak_abi::wire::ALPN_NAK_1;
 
@@ -117,9 +112,7 @@ impl StoresServerSessions for ServerSessionStore {
         if now >= self.delegation_not_after {
             return false;
         }
-        let expires_at = now
-            .saturating_add(MAX_TICKET_TTL_SECS)
-            .min(self.delegation_not_after);
+        let expires_at = now.saturating_add(MAX_TICKET_TTL_SECS).min(self.delegation_not_after);
         lock_shard(&self.shards, &key).insert(key, value, expires_at, self.shard_capacity);
         true
     }
@@ -132,8 +125,7 @@ impl StoresServerSessions for ServerSessionStore {
     fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
         let now = self.clock.unix_secs();
         let ticket = lock_shard(&self.shards, key).tickets.remove(key)?;
-        now.is_some_and(|now| now < ticket.expires_at)
-            .then_some(ticket.value)
+        now.is_some_and(|now| now < ticket.expires_at).then_some(ticket.value)
     }
 
     fn can_cache(&self) -> bool {
@@ -234,9 +226,7 @@ impl ServerCertVerifier for DelegationCertVerifier {
             Error::InvalidCertificate(match error {
                 DelegationCheckError::Malformed(_)
                 | DelegationCheckError::InvalidPublisherKey
-                | DelegationCheckError::InvalidKeyChain(ChainError::InvalidKey) => {
-                    CertificateError::BadEncoding
-                }
+                | DelegationCheckError::InvalidKeyChain(ChainError::InvalidKey) => CertificateError::BadEncoding,
                 DelegationCheckError::BadSignature | DelegationCheckError::InvalidKeyChain(_) => {
                     CertificateError::BadSignature
                 }
@@ -277,8 +267,8 @@ impl ServerCertVerifier for DelegationCertVerifier {
                 PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme,
             ));
         }
-        let delegation = parse_delegation_cert(cert)
-            .map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?;
+        let delegation =
+            parse_delegation_cert(cert).map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?;
         let server = VerifyingKey::from_bytes(&delegation.server_pubkey)
             .map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?;
         let signature = Signature::from_slice(dss.signature())
@@ -334,10 +324,7 @@ fn build_leaf_server_config(
     let mut config = ServerConfig::builder_with_details(Arc::new(default_provider()), clock)
         .with_protocol_versions(&[&TLS13])?
         .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(cert_der)],
-            wrap_ed25519_pkcs8(server_seed),
-        )?;
+        .with_single_cert(vec![CertificateDer::from(cert_der)], wrap_ed25519_pkcs8(server_seed))?;
     config.alpn_protocols = vec![ALPN_NAK_1.to_vec()];
     Ok(config)
 }
@@ -346,9 +333,7 @@ fn build_delegation_client_config(
     expected_publisher_key: Option<[u8; 32]>,
     clock: Arc<dyn Clock>,
 ) -> Result<ClientConfig, Error> {
-    let verifier = Arc::new(DelegationCertVerifier {
-        expected_publisher_key,
-    });
+    let verifier = Arc::new(DelegationCertVerifier { expected_publisher_key });
     let mut config = ClientConfig::builder_with_details(Arc::new(default_provider()), clock)
         .with_protocol_versions(&[&TLS13])?
         .dangerous()
@@ -360,21 +345,12 @@ fn build_delegation_client_config(
 }
 
 fn is_named_by(delegation: &ParsedDelegation<'_>, server_name: &ServerName<'_>) -> bool {
-    delegation
-        .sans()
-        .iter()
-        .any(|san| match (san, server_name) {
-            (DelegationSan::Dns(name), ServerName::DnsName(dns)) => {
-                name.eq_ignore_ascii_case(dns.as_ref())
-            }
-            (DelegationSan::Ipv4(octets), ServerName::IpAddress(IpAddr::V4(address))) => {
-                octets == address.as_ref()
-            }
-            (DelegationSan::Ipv6(octets), ServerName::IpAddress(IpAddr::V6(address))) => {
-                octets == address.as_ref()
-            }
-            _ => false,
-        })
+    delegation.sans().iter().any(|san| match (san, server_name) {
+        (DelegationSan::Dns(name), ServerName::DnsName(dns)) => name.eq_ignore_ascii_case(dns.as_ref()),
+        (DelegationSan::Ipv4(octets), ServerName::IpAddress(IpAddr::V4(address))) => octets == address.as_ref(),
+        (DelegationSan::Ipv6(octets), ServerName::IpAddress(IpAddr::V6(address))) => octets == address.as_ref(),
+        _ => false,
+    })
 }
 
 /// Selects a shard from the first two bytes of the random `rustls` ticket identifier.

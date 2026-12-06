@@ -2,14 +2,11 @@ use std::collections::HashMap;
 use std::mem;
 use std::ops::RangeInclusive;
 
-use crate::encoded_images::{
-    BrokenImage, DecodedLevels, EncodedId, EncodedPicture, count_levels, find_level_within,
-};
+use crate::encoded_images::{BrokenImage, DecodedLevels, EncodedId, EncodedPicture, count_levels, find_level_within};
 use crate::gpu_primitive::{GpuPrimitive, IMAGE_SLOT_NONE};
 use crate::layout::{LayoutSolver, MarginPicture};
 use crate::renderer::{
-    DecodedImage, FRAMES_IN_FLIGHT, FoundImage, ImageKey, ImageNeed, ImageTable,
-    MAX_STALLED_FRAMES, StagedStrips,
+    DecodedImage, FRAMES_IN_FLIGHT, FoundImage, ImageKey, ImageNeed, ImageTable, MAX_STALLED_FRAMES, StagedStrips,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,12 +108,7 @@ impl ImageDecodes {
     }
 
     /// Stages the strips of the margin pictures `place_margin_picture` noted, after the strips of every drawn picture.
-    pub(crate) fn stage_margin(
-        &mut self,
-        solver: &LayoutSolver,
-        images: &mut ImageTable,
-        staging: &mut [u8],
-    ) {
+    pub(crate) fn stage_margin(&mut self, solver: &LayoutSolver, images: &mut ImageTable, staging: &mut [u8]) {
         self.stage_uploads(solver, images, staging, true);
     }
 
@@ -170,12 +162,7 @@ impl ImageDecodes {
         self.dead_generations.extend(dead);
     }
 
-    fn find_levels(
-        &self,
-        images: &ImageTable,
-        size: [u16; 2],
-        drawn: [u32; 2],
-    ) -> RangeInclusive<u8> {
+    fn find_levels(&self, images: &ImageTable, size: [u16; 2], drawn: [u32; 2]) -> RangeInclusive<u8> {
         let share = images.calculate_drawn_share();
         let largest = find_level_within(size, share.saturating_sub(self.counted_bytes));
         largest..=images.find_level(size, drawn).max(largest)
@@ -208,10 +195,7 @@ impl ImageDecodes {
                 key.calculate_gpu_bytes()
             }
             None => {
-                requests.push(DecodeRequest {
-                    id: decoded.id,
-                    level,
-                });
+                requests.push(DecodeRequest { id: decoded.id, level });
                 found.bytes
             }
         }
@@ -225,11 +209,7 @@ impl ImageDecodes {
         staging: &mut [u8],
         is_margin: bool,
     ) -> bool {
-        let uploads = if is_margin {
-            &self.margin_uploads
-        } else {
-            &self.uploads
-        };
+        let uploads = if is_margin { &self.margin_uploads } else { &self.uploads };
         if uploads.is_empty() {
             return false;
         }
@@ -239,8 +219,7 @@ impl ImageDecodes {
             let picture = pictures[upload.index];
             let staged = match self.held.get_mut(&picture.id) {
                 Some(held) => {
-                    let staged =
-                        images.stage_strips(staging, upload.key, &mut held.levels, is_margin);
+                    let staged = images.stage_strips(staging, upload.key, &mut held.levels, is_margin);
                     held.count_frame(staged);
                     staged
                 }
@@ -259,11 +238,7 @@ impl ImageDecodes {
 
     // The key of the levels held for `decoded` when their level lies in `levels`, which a picture of this frame then keeps.
     // Levels larger than the share of the View leaves drop at once, so the decode of a smaller level takes their place
-    fn find_held_key(
-        &mut self,
-        decoded: DecodedImage,
-        levels: RangeInclusive<u8>,
-    ) -> Option<ImageKey> {
+    fn find_held_key(&mut self, decoded: DecodedImage, levels: RangeInclusive<u8>) -> Option<ImageKey> {
         let held = self.held.get_mut(&decoded.id)?;
         let held_level = count_levels(decoded.size) - count_levels(held.levels.as_ref()?.size);
         if held_level < *levels.start() {
@@ -308,9 +283,7 @@ impl HeldLevels {
         } else {
             self.frames_without_slot = 0;
         }
-        if usize::from(self.frames_without_slot) > FRAMES_IN_FLIGHT
-            || self.frames_waiting >= MAX_STALLED_FRAMES
-        {
+        if usize::from(self.frames_without_slot) > FRAMES_IN_FLIGHT || self.frames_waiting >= MAX_STALLED_FRAMES {
             self.levels = None;
         }
     }

@@ -7,10 +7,10 @@ use quinn_proto::{Connection, ReadError, StreamId, VarInt, WriteError};
 
 use nak_abi::nak_file::NakHeader;
 use nak_abi::wire::{
-    CONTENT_BYTES, CONTENT_UTF8, ERR_BUSY, FLIGHT1_HAS_ROUTE_PAYLOAD, FLIGHT1_NAK_FOLLOWS,
-    FLIGHT1_NOT_FOUND, Flight1RequestHeader, Flight1ResponseHeader, OUTCOME_APP_ERROR,
-    OUTCOME_GATEWAY_ERROR, OUTCOME_OK, RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY,
-    TRANSPORT_ERR_REQUEST_TOO_LARGE, WIRE_OP_FETCH_SYM, WIRE_OP_OPEN_APP, WIRE_OP_STREAM,
+    CONTENT_BYTES, CONTENT_UTF8, ERR_BUSY, FLIGHT1_HAS_ROUTE_PAYLOAD, FLIGHT1_NAK_FOLLOWS, FLIGHT1_NOT_FOUND,
+    Flight1RequestHeader, Flight1ResponseHeader, OUTCOME_APP_ERROR, OUTCOME_GATEWAY_ERROR, OUTCOME_OK, RequestHeader,
+    ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_REQUEST_TOO_LARGE, WIRE_OP_FETCH_SYM, WIRE_OP_OPEN_APP,
+    WIRE_OP_STREAM,
 };
 use nak_transport::TcpMux;
 
@@ -74,11 +74,7 @@ impl Answer {
 
     pub(super) fn format_label(&self) -> String {
         match self {
-            Self::Ok {
-                body,
-                split,
-                is_sized,
-            } => format!("ok {} bytes in {split} sized {is_sized}", body.len()),
+            Self::Ok { body, split, is_sized } => format!("ok {} bytes in {split} sized {is_sized}", body.len()),
             Self::AppAndRoute {
                 image,
                 route,
@@ -91,10 +87,7 @@ impl Answer {
             ),
             Self::Open { body, split } => format!("open {} bytes in {split}", body.len()),
             Self::AppError { body } => format!("app error {} bytes", body.len()),
-            Self::Gateway {
-                code,
-                body_len_hint,
-            } => format!("gateway {code} hint {body_len_hint}"),
+            Self::Gateway { code, body_len_hint } => format!("gateway {code} hint {body_len_hint}"),
             Self::BusyReset { after_head } => format!("busy reset after head {after_head}"),
             Self::Hold => "hold".to_owned(),
             Self::Kill { after_head } => format!("kill after head {after_head}"),
@@ -143,9 +136,7 @@ impl Request {
 
     /// Whether the head and the whole body of the request arrived, so its handler may run.
     pub(super) fn is_whole(&self) -> bool {
-        self.head
-            .as_ref()
-            .is_some_and(|head| self.bytes.len() >= head.len)
+        self.head.as_ref().is_some_and(|head| self.bytes.len() >= head.len)
     }
 
     pub(super) fn take_bytes(&mut self, bytes: &[u8]) {
@@ -161,21 +152,14 @@ impl Request {
 
     /// Turns `answer` into the bytes of the answer and its ending, which the next writes send.
     pub(super) fn start(&mut self, answer: &Answer) {
-        let kind = self
-            .head
-            .as_ref()
-            .map_or(RequestKind::Call, |head| head.kind);
+        let kind = self.head.as_ref().map_or(RequestKind::Call, |head| head.kind);
         let ok_head = || build_ok_head(kind, &[], false);
         let (head, body, split, ending) = match answer {
             Answer::Hold => {
                 self.state = RequestState::Held;
                 return;
             }
-            Answer::Ok {
-                body,
-                split,
-                is_sized,
-            } => (
+            Answer::Ok { body, split, is_sized } => (
                 build_ok_head(kind, body, *is_sized),
                 pad_image(kind, body),
                 *split,
@@ -195,11 +179,7 @@ impl Request {
                     nak_len: padded.len() as u32,
                 };
                 let head = [&header.to_le_bytes()[..], SLUG.as_bytes()].concat();
-                let hint = if *is_sized {
-                    route.len() as u32
-                } else {
-                    u32::MAX
-                };
+                let hint = if *is_sized { route.len() as u32 } else { u32::MAX };
                 let route_head = build_head(OUTCOME_OK, 0, hint, route);
                 let mut body = Vec::with_capacity(padded.len() + route_head.len() + route.len());
                 body.extend_from_slice(&padded);
@@ -207,24 +187,15 @@ impl Request {
                 body.extend_from_slice(route);
                 (head, body, *split, Ending::Fin)
             }
-            Answer::Open { body, split } => (
-                build_ok_head(kind, body, false),
-                body.clone(),
-                *split,
-                Ending::Open,
-            ),
+            Answer::Open { body, split } => (build_ok_head(kind, body, false), body.clone(), *split, Ending::Open),
             Answer::AppError { body } => match kind {
                 RequestKind::Load => (build_not_found(), Vec::new(), 1, Ending::Fin),
                 _ => {
-                    let head =
-                        build_head(OUTCOME_APP_ERROR, APP_ERROR_CODE, body.len() as u32, body);
+                    let head = build_head(OUTCOME_APP_ERROR, APP_ERROR_CODE, body.len() as u32, body);
                     (head, body.clone(), body.len().max(1), Ending::Fin)
                 }
             },
-            Answer::Gateway {
-                code,
-                body_len_hint,
-            } => match kind {
+            Answer::Gateway { code, body_len_hint } => match kind {
                 RequestKind::Load => (build_not_found(), Vec::new(), 1, Ending::Fin),
                 _ => {
                     let head = build_head(OUTCOME_GATEWAY_ERROR, *code, *body_len_hint, &[]);
@@ -285,13 +256,7 @@ impl Request {
 
     /// Writes the answer on the QUIC stream `id` as far as its window lets it, then its ending, and returns how much
     /// moved.
-    pub(super) fn write_quic(
-        &mut self,
-        connection: &mut Connection,
-        id: StreamId,
-        round: u64,
-        now: Instant,
-    ) -> usize {
+    pub(super) fn write_quic(&mut self, connection: &mut Connection, id: StreamId, round: u64, now: Instant) -> usize {
         let mut moved = 0;
         while let Some(piece) = self.output.front_mut() {
             match connection.send_stream(id).write(piece) {
@@ -412,9 +377,7 @@ struct RequestHead {
 fn parse_request_head(bytes: &[u8]) -> Option<RequestHead> {
     let wire_op = *bytes.get(1)?;
     let read_text = |range: Range<usize>| -> Option<String> {
-        bytes
-            .get(range)
-            .map(|text| String::from_utf8_lossy(text).into_owned())
+        bytes.get(range).map(|text| String::from_utf8_lossy(text).into_owned())
     };
     if wire_op == WIRE_OP_OPEN_APP {
         let header = Flight1RequestHeader::from_le_bytes(bytes.first_chunk()?);
@@ -454,11 +417,7 @@ fn build_ok_head(kind: RequestKind, body: &[u8], is_sized: bool) -> Vec<u8> {
         }
         RequestKind::Symbols => build_head(OUTCOME_OK, 0, body.len() as u32, body),
         RequestKind::Call | RequestKind::Stream => {
-            let hint = if is_sized {
-                body.len() as u32
-            } else {
-                u32::MAX
-            };
+            let hint = if is_sized { body.len() as u32 } else { u32::MAX };
             build_head(OUTCOME_OK, 0, hint, body)
         }
     }

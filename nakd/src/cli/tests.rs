@@ -3,18 +3,14 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::process::ExitCode;
 
-use super::{
-    Action, Console, USAGE_EXIT_CODE, format_help, parse_options, read_binary_name, run_on,
-};
+use super::{Action, Console, USAGE_EXIT_CODE, format_help, parse_options, read_binary_name, run_on};
 use crate::router::Router;
 use crate::startup::{KeyFiles, ServerLimits};
 
 #[test]
 fn a_dash_argument_is_a_flag_and_not_the_folder_or_a_value() {
     assert!(matches!(parse(&["-v"]), Err(message) if message == "unknown option '-v'"));
-    assert!(
-        matches!(parse(&["--port", "-1", "dist"]), Err(message) if message == "--port requires a value")
-    );
+    assert!(matches!(parse(&["--port", "-1", "dist"]), Err(message) if message == "--port requires a value"));
     assert!(
         matches!(parse(&["./-v", "--key", "dev.key"]), Ok(Action::Serve(options)) if options.target.as_os_str() == "./-v")
     );
@@ -22,10 +18,7 @@ fn a_dash_argument_is_a_flag_and_not_the_folder_or_a_value() {
 
 #[test]
 fn help_and_version_win_over_any_error_and_a_flag_counts_once() {
-    assert!(matches!(
-        parse(&["--port", "--help"]),
-        Ok(Action::PrintHelp)
-    ));
+    assert!(matches!(parse(&["--port", "--help"]), Ok(Action::PrintHelp)));
     assert!(matches!(parse(&["a", "b", "-V"]), Ok(Action::PrintVersion)));
     assert!(
         matches!(parse(&["--port", "1", "--port", "2", "dist"]), Err(message) if message == "cannot pass --port more than once")
@@ -60,15 +53,7 @@ fn the_keys_come_as_one_key_or_as_a_delegation_with_its_server_key() {
     for (args, fragment) in [
         (&["dist"][..], "--key <publisher.key>"),
         (
-            &[
-                "dist",
-                "--key",
-                "a",
-                "--delegation",
-                "c",
-                "--server-key",
-                "s",
-            ],
+            &["dist", "--key", "a", "--delegation", "c", "--server-key", "s"],
             "cannot combine --key",
         ),
         (&["dist", "--delegation", "c"], "must be passed together"),
@@ -97,10 +82,7 @@ fn the_upstream_flag_repeats_and_keeps_its_texts_for_the_startup_checks() {
     ]) else {
         panic!("two upstreams parse");
     };
-    assert_eq!(
-        options.upstreams,
-        ["127.0.0.1:9001", "chat:/api=unix:/run/chat.sock"]
-    );
+    assert_eq!(options.upstreams, ["127.0.0.1:9001", "chat:/api=unix:/run/chat.sock"]);
     assert_eq!(options.statics, ["/assets", "gallery:/photos"]);
     assert!(
         matches!(parse(&["dist", "--key", "k", "--upstream"]), Err(message) if message == "--upstream requires a value")
@@ -136,8 +118,7 @@ fn limits_flags_default_cleanly_override_independently_and_refuse_zero() {
     };
     assert_eq!(defaults.limits, ServerLimits::default());
 
-    let Ok(Action::Serve(single)) = parse(&["dist", "--key", "dev.key", "--max-memory", "64"])
-    else {
+    let Ok(Action::Serve(single)) = parse(&["dist", "--key", "dev.key", "--max-memory", "64"]) else {
         panic!("single limit flag parses");
     };
     assert_eq!(
@@ -196,12 +177,7 @@ fn limits_flags_default_cleanly_override_independently_and_refuse_zero() {
         Some("--max-upstream-sockets expects a positive socket count, got 'many'".to_owned())
     );
     assert_eq!(
-        sockets(&[
-            "--max-upstream-sockets",
-            "64",
-            "--max-upstream-sockets",
-            "128"
-        ]),
+        sockets(&["--max-upstream-sockets", "64", "--max-upstream-sockets", "128"]),
         Some("cannot pass --max-upstream-sockets more than once".to_owned())
     );
 }
@@ -209,14 +185,8 @@ fn limits_flags_default_cleanly_override_independently_and_refuse_zero() {
 #[test]
 fn the_name_of_the_binary_comes_from_its_first_argument_into_the_usage_and_the_version() {
     let folder = Path::new("target").join("release");
-    assert_eq!(
-        read_binary_name(Some(folder.join("nakd.exe").into())),
-        "nakd"
-    );
-    assert_eq!(
-        read_binary_name(Some(folder.join("my-app").into())),
-        "my-app"
-    );
+    assert_eq!(read_binary_name(Some(folder.join("nakd.exe").into())), "nakd");
+    assert_eq!(read_binary_name(Some(folder.join("my-app").into())), "my-app");
     assert_eq!(read_binary_name(None), "nakd");
 
     let (code, _, err) = run(&[folder.join("nakd.exe").as_os_str(), OsStr::new("--port")]);
@@ -255,14 +225,7 @@ fn the_name_of_the_binary_comes_from_its_first_argument_into_the_usage_and_the_v
 
 #[test]
 fn an_app_strips_a_flag_of_the_app_before_run_and_nakd_reads_the_rest() {
-    let args = [
-        "my-app",
-        "--theme",
-        "dark",
-        "./missing-folder",
-        "--key",
-        "dev.key",
-    ];
+    let args = ["my-app", "--theme", "dark", "./missing-folder", "--key", "dev.key"];
     let (code, _, err) = run(&args);
     assert_eq!(code, ExitCode::from(USAGE_EXIT_CODE));
     assert!(err.contains("unknown option '--theme'"), "{err}");
@@ -288,11 +251,7 @@ fn run(args: &[impl AsRef<OsStr>]) -> (ExitCode, String, String) {
             has_err_colors: false,
         },
     );
-    (
-        code,
-        String::from_utf8(out).unwrap(),
-        String::from_utf8(err).unwrap(),
-    )
+    (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
 }
 
 fn parse(args: &[&str]) -> Result<Action, String> {

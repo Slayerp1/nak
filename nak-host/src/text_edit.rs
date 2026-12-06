@@ -107,7 +107,8 @@ impl TextEdit {
         self.desired_x = None;
     }
 
-    /// Scrolls a field on the axis it scrolls, the lines of a multi-line field and a field of one line sideways, inside `[0, max_scroll]` of that axis. The caret may leave the view until it moves again. Returns whether the text moved.
+    /// Scrolls a field on the axis it scrolls, the lines of a multi-line field and a field of one line sideways, inside
+    /// `[0, max_scroll]` of that axis. The caret may leave the view until it moves again. Returns whether the text moved.
     pub fn scroll_by(&mut self, delta_px: i32, max_scroll: [i32; 2]) -> bool {
         let axis = self.get_scroll_axis();
         let scroll = &mut self.scroll[axis];
@@ -120,20 +121,18 @@ impl TextEdit {
         true
     }
 
-    /// Adds `delta_px` to the glide of the axis the field scrolls while its text can move that way, and lets the caret leave the view until it moves again.
+    /// Adds `delta_px` to the glide of the axis the field scrolls while its text can move that way, and lets the caret
+    /// leave the view until it moves again.
     pub fn glide_by(&mut self, delta_px: i32, max_scroll: [i32; 2]) -> bool {
         let axis = self.get_scroll_axis();
-        let is_added = self
-            .glide
-            .add(delta_px, self.scroll[axis], max_scroll[axis]);
+        let is_added = self.glide.add(delta_px, self.scroll[axis], max_scroll[axis]);
         self.follows_caret &= !is_added;
         is_added
     }
 
     pub fn step_glide(&mut self, elapsed: Duration, max_scroll: [i32; 2]) {
         let axis = self.get_scroll_axis();
-        self.glide
-            .step(elapsed, &mut self.scroll[axis], max_scroll[axis]);
+        self.glide.step(elapsed, &mut self.scroll[axis], max_scroll[axis]);
     }
 
     pub fn finish_glide(&mut self) -> i32 {
@@ -146,11 +145,11 @@ impl TextEdit {
 
     /// The scroll on the axis the field scrolls where its glide comes to rest, before `[0, max_scroll]` cuts it.
     pub fn calculate_scroll_destination(&self) -> i32 {
-        self.glide
-            .calculate_destination(self.scroll[self.get_scroll_axis()])
+        self.glide.calculate_destination(self.scroll[self.get_scroll_axis()])
     }
 
-    /// Lets the caret leave the view until it moves again, which a drag past an edge of a field needs, because it scrolls the text by time and a scroll that followed the caret would jump to it on every step.
+    /// Lets the caret leave the view until it moves again, which a drag past an edge of a field needs, because it
+    /// scrolls the text by time and a scroll that followed the caret would jump to it on every step.
     pub fn stop_following_caret(&mut self) {
         self.follows_caret = false;
     }
@@ -162,14 +161,7 @@ impl TextEdit {
     /// A field that turns masked drops its composition, so the solver never draws the composed text of a password. A text the
     /// guest wrote, a new capacity or a new line mode drops the undo steps, so an undo never puts back a text the buffer
     /// cannot hold.
-    pub fn sync(
-        &mut self,
-        text: &str,
-        max_bytes: usize,
-        is_multiline: bool,
-        is_masked: bool,
-        keeps_text: bool,
-    ) {
+    pub fn sync(&mut self, text: &str, max_bytes: usize, is_multiline: bool, is_masked: bool, keeps_text: bool) {
         if max_bytes != self.max_bytes || is_multiline != self.is_multiline {
             self.history = History::default();
         }
@@ -295,12 +287,7 @@ impl TextEdit {
 
     /// Places the caret at `drawn_byte` of the text the solver draws, and keeps `desired_x` for the next move up or down, so a
     /// column of moves does not drift left on short lines.
-    pub fn place_caret_on_line(
-        &mut self,
-        drawn_byte: usize,
-        desired_x: Option<i32>,
-        extends_selection: bool,
-    ) {
+    pub fn place_caret_on_line(&mut self, drawn_byte: usize, desired_x: Option<i32>, extends_selection: bool) {
         self.place_caret(self.to_text_byte(drawn_byte), extends_selection);
         self.desired_x = desired_x;
     }
@@ -324,19 +311,13 @@ impl TextEdit {
             None if self.unit == TextUnit::Char => self.move_caret(byte, true),
             None => {
                 let target = find_unit_range(&self.text, byte, self.unit);
-                let [anchor, caret] =
-                    extend_unit_selection(self.unit_origin, [target.start, target.end]);
+                let [anchor, caret] = extend_unit_selection(self.unit_origin, [target.start, target.end]);
                 self.select_range(anchor, caret);
             }
         }
     }
 
-    pub fn apply_key(
-        &mut self,
-        event: &KeyEvent,
-        is_shortcut: bool,
-        extends_selection: bool,
-    ) -> bool {
+    pub fn apply_key(&mut self, event: &KeyEvent, is_shortcut: bool, extends_selection: bool) -> bool {
         let [find_start, find_next_start] = self.find_word_moves();
         match &event.logical_key {
             Key::Named(NamedKey::ArrowLeft) => {
@@ -363,11 +344,7 @@ impl TextEdit {
             Key::Named(NamedKey::Delete) => self.delete_to(find_next_char),
             _ if is_shortcut => return false,
             _ => {
-                let Some(typed) = event
-                    .text
-                    .as_deref()
-                    .filter(|text| !text.chars().any(char::is_control))
-                else {
+                let Some(typed) = event.text.as_deref().filter(|text| !text.chars().any(char::is_control)) else {
                     return false;
                 };
                 self.insert(typed);
@@ -511,9 +488,7 @@ pub fn find_unit_range(text: &str, byte: usize, unit: TextUnit) -> Range<usize> 
         TextUnit::Char => byte..byte,
         TextUnit::Line => {
             let start = text[..byte].rfind('\n').map_or(0, |index| index + 1);
-            let end = text[byte..]
-                .find('\n')
-                .map_or(text.len(), |index| byte + index);
+            let end = text[byte..].find('\n').map_or(text.len(), |index| byte + index);
             start..end
         }
         TextUnit::Word => {
@@ -572,9 +547,7 @@ impl Step {
     fn join(&mut self, next: &Step, kind: EditKind) -> bool {
         let is_delete = next.inserted.is_empty() && self.inserted.is_empty();
         match kind {
-            EditKind::Typing
-                if next.removed.is_empty() && next.start == self.start + self.inserted.len() =>
-            {
+            EditKind::Typing if next.removed.is_empty() && next.start == self.start + self.inserted.len() => {
                 self.inserted.push_str(&next.inserted);
             }
             EditKind::Deleting if is_delete && next.start + next.removed.len() == self.start => {
@@ -604,9 +577,7 @@ struct History {
 impl History {
     fn record(&mut self, step: Step, kind: Option<EditKind>) {
         let is_paused = match (self.input_at, self.edit_at) {
-            (Some(input_at), Some(edit_at)) => {
-                input_at.saturating_duration_since(edit_at) >= TYPING_PAUSE
-            }
+            (Some(input_at), Some(edit_at)) => input_at.saturating_duration_since(edit_at) >= TYPING_PAUSE,
             _ => false,
         };
         self.edit_at = self.input_at;
@@ -614,9 +585,7 @@ impl History {
         self.bytes -= dropped;
         let joined_kind = kind.filter(|&kind| !is_paused && self.open_kind == Some(kind));
         let last = self.undo.back_mut();
-        let is_joined = joined_kind
-            .zip(last)
-            .is_some_and(|(kind, last)| last.join(&step, kind));
+        let is_joined = joined_kind.zip(last).is_some_and(|(kind, last)| last.join(&step, kind));
         if is_joined {
             self.bytes += step.removed.len() + step.inserted.len();
         } else {
@@ -641,17 +610,11 @@ fn is_gap_char(ch: char) -> bool {
 }
 
 fn find_previous_char(text: &str, index: usize) -> usize {
-    text[..index]
-        .char_indices()
-        .next_back()
-        .map_or(0, |(start, _)| start)
+    text[..index].char_indices().next_back().map_or(0, |(start, _)| start)
 }
 
 fn find_next_char(text: &str, index: usize) -> usize {
-    text[index..]
-        .chars()
-        .next()
-        .map_or(index, |ch| index + ch.len_utf8())
+    text[index..].chars().next().map_or(index, |ch| index + ch.len_utf8())
 }
 
 fn find_text_start(_text: &str, _index: usize) -> usize {
@@ -664,8 +627,7 @@ fn find_text_end(text: &str, _index: usize) -> usize {
 
 fn find_word_start(text: &str, index: usize) -> usize {
     let head = text[..index].trim_end_matches(WORD_SEPARATORS);
-    head.rfind(WORD_SEPARATORS)
-        .map_or(0, |separator| separator + 1)
+    head.rfind(WORD_SEPARATORS).map_or(0, |separator| separator + 1)
 }
 
 fn find_next_word_start(text: &str, index: usize) -> usize {
@@ -761,7 +723,10 @@ mod tests {
         assert_eq!(edit.caret, 16);
     }
 
-    // Catches an insertion that grows the guest buffer past its capacity or cuts a character in half, which Pass 0 rejects and fails the guest, a text the guest wrote that comes back to it as an edit, and a caret or anchor left inside a character or past the end once the guest rewrites its buffer, and a paste that glues the words of a field of one line together.
+    // Catches an insertion that grows the guest buffer past its capacity or cuts a character in half, which Pass 0
+    // rejects and fails the guest, a text the guest wrote that comes back to it as an edit, and a caret or anchor
+    // left inside a character or past the end once the guest rewrites its buffer, and a paste that glues the words of
+    // a field of one line together.
     #[test]
     fn a_field_copy_stays_inside_the_capacity_and_the_text_the_guest_holds() {
         let mut edit = TextEdit::new("αβ", 7, false, false);
@@ -783,8 +748,7 @@ mod tests {
     // a character, a move or a delete by word and a double click or its drag that show where the spaces are, and a selection,
     // a preedit or a field turned masked that hands the text to a copy, a cut or the IME.
     #[test]
-    fn a_password_crosses_into_the_solver_as_bullets_and_keeps_its_text_from_copy_words_and_the_ime()
-     {
+    fn a_password_crosses_into_the_solver_as_bullets_and_keeps_its_text_from_copy_words_and_the_ime() {
         let bullet = MASK_CHAR.len_utf8();
         let mut edit = TextEdit::new("aé😀 b", usize::MAX, false, true);
         let focus = edit.to_focused_field(1);
@@ -877,15 +841,9 @@ mod tests {
         edit.insert("x");
         edit.insert("y");
         assert!(edit.undo());
-        assert_eq!(
-            (edit.text.as_str(), edit.get_selection()),
-            ("hello world", Some(6..11))
-        );
+        assert_eq!((edit.text.as_str(), edit.get_selection()), ("hello world", Some(6..11)));
         assert!(edit.redo());
-        assert_eq!(
-            (edit.text.as_str(), edit.caret, edit.anchor),
-            ("hello xy", 8, None)
-        );
+        assert_eq!((edit.text.as_str(), edit.caret, edit.anchor), ("hello xy", 8, None));
 
         assert!(edit.undo());
         edit.place_caret(0, false);
@@ -905,24 +863,17 @@ mod tests {
         assert!(edit.undo());
         assert_eq!((edit.text.as_str(), edit.get_preedit()), ("world", ""));
         assert!(edit.undo());
-        assert_eq!(
-            (edit.text.as_str(), edit.get_selection()),
-            ("!hello world", Some(0..7))
-        );
+        assert_eq!((edit.text.as_str(), edit.get_selection()), ("!hello world", Some(0..7)));
     }
 
     // Catches a history that grows past its cap after a new step or a step that grew, a count of bytes that keeps the redo
     // steps an edit dropped, a step past the cap left to undo, and a text of the guest, a new capacity or a new line mode
     // that leaves steps an undo would put back.
     #[test]
-    fn the_history_stays_under_its_cap_and_goes_when_the_guest_writes_the_text_or_the_field_changes()
-     {
+    fn the_history_stays_under_its_cap_and_goes_when_the_guest_writes_the_text_or_the_field_changes() {
         let counted = |edit: &TextEdit| {
             let steps = edit.history.undo.iter().chain(&edit.history.redo);
-            (
-                edit.history.bytes,
-                steps.map(Step::calculate_bytes).sum::<usize>(),
-            )
+            (edit.history.bytes, steps.map(Step::calculate_bytes).sum::<usize>())
         };
         let mut edit = TextEdit::new("", usize::MAX, false, false);
         edit.paste(&"a".repeat(HISTORY_BYTES * 3 / 10));
@@ -974,8 +925,7 @@ mod tests {
         assert_eq!(
             backward,
             [
-                "deadbeef", "1#", "v=", "abcd&", "nak-key=", "nak?", "app.", "443/", "host:",
-                "nak://",
+                "deadbeef", "1#", "v=", "abcd&", "nak-key=", "nak?", "app.", "443/", "host:", "nak://",
             ]
         );
 
@@ -989,8 +939,7 @@ mod tests {
         assert_eq!(
             forward,
             [
-                "nak://", "host:", "443/", "app.", "nak?", "nak-key=", "abcd&", "v=", "1#",
-                "deadbeef",
+                "nak://", "host:", "443/", "app.", "nak?", "nak-key=", "abcd&", "v=", "1#", "deadbeef",
             ]
         );
     }

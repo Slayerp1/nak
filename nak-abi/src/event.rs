@@ -258,10 +258,7 @@ const _: () = {
     assert!(size_of::<KeyEvent>() == 28 && size_of::<TextCommittedEvent>() == 28);
     assert!(size_of::<PointerEvent>() == 28 && size_of::<WheelEvent>() == 28);
     assert!(size_of::<EnvironmentEvent>() == 28 && size_of::<DismissedEvent>() == 28);
-    assert!(
-        offset_of!(PointerEvent, pointer_id) + 4 == 20
-            && offset_of!(PointerEvent, action) + 4 == 28
-    );
+    assert!(offset_of!(PointerEvent, pointer_id) + 4 == 20 && offset_of!(PointerEvent, action) + 4 == 28);
     assert!(offset_of!(EnvironmentEvent, host_abi_version) + 4 == 16);
     assert!(offset_of!(InputEvent, kind) == 0);
     assert!(offset_of!(InputEvent, modifiers) == 2);

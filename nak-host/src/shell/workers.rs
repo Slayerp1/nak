@@ -55,7 +55,8 @@ impl RenderWorkers {
         if self.spawned < self.in_flight.min(MAX_WORKERS) {
             self.spawn_worker();
         }
-        // @PERF Sleeping workers wait in the Condvar with the lock released and the push guard drops before notify_one, so a woken worker never blocks on the queue lock
+        // @PERF Sleeping workers wait in the Condvar with the lock released and the push guard drops before
+        // notify_one, so a woken worker never blocks on the queue lock
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         if job.is_hidden() {
             queue.hidden_jobs.push_back(job);
@@ -101,10 +102,7 @@ impl RenderWorkers {
             if stops_at_deadline && self.has_deadline_passed {
                 return None;
             }
-            let reply = self
-                .replies
-                .recv()
-                .expect("the shell keeps a sender of its replies");
+            let reply = self.replies.recv().expect("the shell keeps a sender of its replies");
             if let Some(job) = self.accept_reply(reply) {
                 return Some(job);
             }
@@ -141,10 +139,7 @@ impl RenderWorkers {
 
 impl Drop for RenderWorkers {
     fn drop(&mut self) {
-        self.queue
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_closed = true;
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner).is_closed = true;
         self.job_ready.notify_all();
     }
 }
@@ -163,9 +158,7 @@ impl JobQueue {
     }
 
     fn pop_front(&mut self) -> Option<RenderJob> {
-        self.live_jobs
-            .pop_front()
-            .or_else(|| self.hidden_jobs.pop_front())
+        self.live_jobs.pop_front().or_else(|| self.hidden_jobs.pop_front())
     }
 }
 
@@ -180,12 +173,7 @@ struct DeadlineRequest {
 }
 
 // @INVARIANT A panic inside a job aborts the process, because the View that handed the job out would wait for it forever
-fn run_worker(
-    queue: &Mutex<JobQueue>,
-    job_ready: &Condvar,
-    replies: &Sender<WorkerReply>,
-    wake: &WakeProxy,
-) {
+fn run_worker(queue: &Mutex<JobQueue>, job_ready: &Condvar, replies: &Sender<WorkerReply>, wake: &WakeProxy) {
     let finished = panic::catch_unwind(AssertUnwindSafe(|| {
         loop {
             let Some(mut job) = take_next_job(queue, job_ready) else {
@@ -213,7 +201,8 @@ fn take_next_job(queue: &Mutex<JobQueue>, job_ready: &Condvar) -> Option<RenderJ
         .pop_front()
 }
 
-// @PERF The expiry is a thread that sleeps, because a timed receive on Windows rounds a wait of 1.5 ms up to the 15.6 ms system tick
+// @PERF The expiry is a thread that sleeps, because a timed receive on Windows rounds a wait of 1.5 ms up to
+// the 15.6 ms system tick
 fn spawn_deadline_thread(replies: &Sender<WorkerReply>) -> Sender<DeadlineRequest> {
     let (requests, received) = mpsc::channel::<DeadlineRequest>();
     let replies = replies.clone();
@@ -258,7 +247,8 @@ mod tests {
 
     const LATER_DEADLINE: Duration = Duration::from_millis(50);
 
-    // Catches a deadline thread that never answers, which turns every frame of the app into a wait for all of its jobs, and the expiry of an earlier frame that cuts the wait of a later frame short.
+    // Catches a deadline thread that never answers, which turns every frame of the app into a wait for all of its
+    // jobs, and the expiry of an earlier frame that cuts the wait of a later frame short.
     #[test]
     fn an_armed_deadline_ends_a_wait_that_no_job_ends_and_only_in_its_own_frame() {
         let mut workers = RenderWorkers::new(Arc::new(Mutex::new(None)));

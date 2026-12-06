@@ -9,8 +9,8 @@ use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex};
 use super::*;
 use crate::limits::{SharedLimits, SocketAcquire};
 use crate::test_support::{
-    NOW, OTHER_KEY, PUBLISHER_KEY, SERVER_KEY, TempDir, build_image, build_rotated_image,
-    build_rotated_key, build_test_sizing,
+    NOW, OTHER_KEY, PUBLISHER_KEY, SERVER_KEY, TempDir, build_image, build_rotated_image, build_rotated_key,
+    build_test_sizing,
 };
 
 const NOT_AFTER: u64 = NOW + 30 * SECS_PER_DAY;
@@ -18,19 +18,14 @@ const NOT_AFTER: u64 = NOW + 30 * SECS_PER_DAY;
 #[test]
 fn a_loopback_bind_signs_a_dev_delegation_for_the_loopback_names() {
     let fixture = Fixture::new("dev");
-    let site = fixture
-        .prepare(&["127.0.0.1"], fixture.publisher_key(), NOW)
-        .unwrap();
+    let site = fixture.prepare(&["127.0.0.1"], fixture.publisher_key(), NOW).unwrap();
     assert!(site.is_dev());
     assert_eq!(site.port, DEFAULT_DEV_PORT);
     let delegation = parse_delegation_cert(&site.cert_der).unwrap();
     assert_eq!(delegation.sans(), LOOPBACK_SANS);
     assert_eq!(delegation.publisher_pubkey, derive_pubkey(&PUBLISHER_KEY));
     assert_eq!(delegation.server_pubkey, derive_pubkey(&site.server_seed));
-    assert_eq!(
-        (delegation.not_before, delegation.not_after),
-        (0, NO_EXPIRATION_SECS)
-    );
+    assert_eq!((delegation.not_before, delegation.not_after), (0, NO_EXPIRATION_SECS));
     let key = format_pubkey_hex(&derive_pubkey(&PUBLISHER_KEY));
     assert_eq!(
         site.format_links(9001),
@@ -41,11 +36,7 @@ fn a_loopback_bind_signs_a_dev_delegation_for_the_loopback_names() {
     );
 
     let site = fixture
-        .prepare(
-            &["::1", "192.168.1.5", "127.0.0.1"],
-            fixture.publisher_key(),
-            NOW,
-        )
+        .prepare(&["::1", "192.168.1.5", "127.0.0.1"], fixture.publisher_key(), NOW)
         .unwrap();
     let delegation = parse_delegation_cert(&site.cert_der).unwrap();
     assert_eq!(
@@ -54,20 +45,12 @@ fn a_loopback_bind_signs_a_dev_delegation_for_the_loopback_names() {
     );
     assert!(site.format_links(9000)[0].starts_with("nak://[::1]:9000/?nak-key="));
 
-    let lan = [
-        "10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5", "10.0.0.6",
-    ];
+    let lan = ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5", "10.0.0.6"];
     let site = fixture.prepare(&lan, fixture.publisher_key(), NOW).unwrap();
-    assert_eq!(
-        parse_delegation_cert(&site.cert_der).unwrap().sans().len(),
-        lan.len()
-    );
+    assert_eq!(parse_delegation_cert(&site.cert_der).unwrap().sans().len(), lan.len());
     let crowded = [&lan[..], &["127.0.0.1"]].concat();
     assert_eq!(
-        fixture
-            .prepare(&crowded, fixture.publisher_key(), NOW)
-            .err()
-            .as_deref(),
+        fixture.prepare(&crowded, fixture.publisher_key(), NOW).err().as_deref(),
         Some("dev delegation includes 9 SAN entries, exceeding the maximum of 8")
     );
 }
@@ -92,17 +75,8 @@ fn a_loopback_private_ula_or_shared_address_is_a_local_network_address() {
 #[test]
 fn a_delegation_outside_loopback_is_production_and_a_key_takes_only_dev_binds() {
     let fixture = Fixture::new("production");
-    let sans = [
-        DelegationSan::Dns("nak.example"),
-        DelegationSan::Ipv4([203, 0, 113, 5]),
-    ];
-    let cert = build_cert(
-        &PUBLISHER_KEY,
-        derive_pubkey(&SERVER_KEY),
-        NOW - 60,
-        NOT_AFTER,
-        &sans,
-    );
+    let sans = [DelegationSan::Dns("nak.example"), DelegationSan::Ipv4([203, 0, 113, 5])];
+    let cert = build_cert(&PUBLISHER_KEY, derive_pubkey(&SERVER_KEY), NOW - 60, NOT_AFTER, &sans);
     for binds in [
         &["0.0.0.0"][..],
         &["::"],
@@ -111,9 +85,7 @@ fn a_delegation_outside_loopback_is_production_and_a_key_takes_only_dev_binds() 
         &["10.0.1.5"],
         &["127.0.0.1", "fd12::1"],
     ] {
-        let site = fixture
-            .prepare(binds, fixture.write_delegation(&cert), NOW)
-            .unwrap();
+        let site = fixture.prepare(binds, fixture.write_delegation(&cert), NOW).unwrap();
         assert!(!site.is_dev(), "{binds:?}");
         assert_eq!(site.port, DEFAULT_PORT, "{binds:?}");
         assert!(site.format_links(443)[0].starts_with("nak://nak.example:443/?nak-key="));
@@ -129,24 +101,16 @@ fn a_delegation_outside_loopback_is_production_and_a_key_takes_only_dev_binds() 
         "{printed}"
     );
 
-    let lan = fixture
-        .prepare(&["10.0.1.5"], fixture.publisher_key(), NOW)
-        .unwrap();
+    let lan = fixture.prepare(&["10.0.1.5"], fixture.publisher_key(), NOW).unwrap();
     assert!(lan.is_dev());
     assert_eq!(lan.port, DEFAULT_DEV_PORT);
     for binds in [&["0.0.0.0"][..], &["127.0.0.1", "203.0.113.5"]] {
-        let error = fixture
-            .prepare(binds, fixture.publisher_key(), NOW)
-            .err()
-            .unwrap();
+        let error = fixture.prepare(binds, fixture.publisher_key(), NOW).err().unwrap();
         assert!(
             error.starts_with("--key is only allowed on loopback or LAN binds"),
             "{error}"
         );
-        assert!(
-            error.contains("--bind 192.168.x.y --key dev.key"),
-            "{error}"
-        );
+        assert!(error.contains("--bind 192.168.x.y --key dev.key"), "{error}");
         assert!(
             error.contains("--delegation <cert.der> with --server-key <server.key>"),
             "{error}"
@@ -176,12 +140,7 @@ fn a_delegation_that_fails_a_startup_check_stops_the_startup() {
             NOW - 61,
             &["2026-11-26 23:59 UTC"],
         ),
-        (
-            "a broken publisher signature",
-            forged,
-            NOW,
-            &["publisher signature"],
-        ),
+        ("a broken publisher signature", forged, NOW, &["publisher signature"]),
         (
             "the publisher key as the server key",
             build_cert(
@@ -196,13 +155,7 @@ fn a_delegation_that_fails_a_startup_check_stops_the_startup() {
         ),
         (
             "another server key",
-            build_cert(
-                &PUBLISHER_KEY,
-                derive_pubkey(&OTHER_KEY),
-                NOW - 60,
-                NOT_AFTER,
-                &sans,
-            ),
+            build_cert(&PUBLISHER_KEY, derive_pubkey(&OTHER_KEY), NOW - 60, NOT_AFTER, &sans),
             NOW,
             &["--server-key does not match"],
         ),
@@ -224,13 +177,7 @@ fn a_delegation_that_fails_a_startup_check_stops_the_startup() {
     let error = fixture.prepare(&["0.0.0.0"], inside, NOW).err().unwrap();
     assert!(error.contains("inside the served folder"), "{error}");
 
-    let soon = build_cert(
-        &PUBLISHER_KEY,
-        server,
-        NOW - 60,
-        NOW + 3 * SECS_PER_DAY,
-        &sans,
-    );
+    let soon = build_cert(&PUBLISHER_KEY, server, NOW - 60, NOW + 3 * SECS_PER_DAY, &sans);
     let site = fixture
         .prepare(&["0.0.0.0"], fixture.write_delegation(&soon), NOW)
         .unwrap();
@@ -299,21 +246,15 @@ fn the_images_of_a_folder_and_of_a_single_file_pass_their_signature_and_publishe
     assert_eq!(site.format_links(9000).len(), 1);
     assert!(site.format_links(9000)[0].contains(":9000/?nak-key="));
     for name in [".nak", "..nak", "...nak"] {
-        let error = single(name, &image)
-            .err()
-            .unwrap_or_else(|| panic!("{name} starts"));
+        let error = single(name, &image).err().unwrap_or_else(|| panic!("{name} starts"));
         assert!(error.starts_with("invalid file name"), "{name}: {error}");
     }
     let error = single("broken.nak", &broken).err().unwrap();
     assert!(error.contains("broken.nak"), "{error}");
-    let error = single("other.nak", &build_image(&OTHER_KEY, None))
-        .err()
-        .unwrap();
+    let error = single("other.nak", &build_image(&OTHER_KEY, None)).err().unwrap();
     assert!(error.contains("other.nak"), "{error}");
 
-    fixture
-        .site
-        .write("other.nak", &build_image(&OTHER_KEY, None));
+    fixture.site.write("other.nak", &build_image(&OTHER_KEY, None));
     let error = fixture
         .prepare(&["127.0.0.1"], fixture.publisher_key(), NOW)
         .err()
@@ -363,10 +304,9 @@ fn a_rotated_key_file_signs_a_leaf_with_its_chain_and_a_file_cut_inside_its_chai
             .is_ok()
     );
 
-    let cut = fixture.keys.write(
-        "cut.key",
-        &fixture.rotated_bytes[..fixture.rotated_bytes.len() - 1],
-    );
+    let cut = fixture
+        .keys
+        .write("cut.key", &fixture.rotated_bytes[..fixture.rotated_bytes.len() - 1]);
     let genesis_as_server = build_rotated_cert(derive_pubkey(&PUBLISHER_KEY));
     let rows = [
         (
@@ -399,8 +339,7 @@ fn a_rotated_key_file_signs_a_leaf_with_its_chain_and_a_file_cut_inside_its_chai
 }
 
 #[test]
-fn a_folder_with_another_key_chain_than_the_delegation_stops_the_startup_with_the_name_of_the_file()
-{
+fn a_folder_with_another_key_chain_than_the_delegation_stops_the_startup_with_the_name_of_the_file() {
     let fixture = RotatedFixture::new("mixed-chains");
     let genesis = fixture.keys.write("publisher.key", &PUBLISHER_KEY);
     let error = fixture
@@ -427,9 +366,7 @@ fn a_folder_with_another_key_chain_than_the_delegation_stops_the_startup_with_th
         "an app without a chain behind a leaf with one: {error}"
     );
 
-    fixture
-        .site
-        .write("old.nak", &build_image(&PUBLISHER_KEY, Some("old")));
+    fixture.site.write("old.nak", &build_image(&PUBLISHER_KEY, Some("old")));
     let error = fixture
         .prepare(&["127.0.0.1"], KeyFiles::Publisher(fixture.rotated_key()))
         .err()
@@ -491,9 +428,7 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         (with_sockets(large, 200_000), 2, 64, Some(1_048_576), 16, 2),
     ];
     for (limits, binds, workers, open_file_limit, router_workers, upstreams) in rows {
-        let row = format!(
-            "{limits:?} {binds} {workers} {open_file_limit:?} {router_workers} {upstreams}"
-        );
+        let row = format!("{limits:?} {binds} {workers} {open_file_limit:?} {router_workers} {upstreams}");
         let calculate = |open_file_limit| {
             ServerSizing::calculate(
                 &limits,
@@ -517,10 +452,7 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
             router_workers > 0,
             "{row}"
         );
-        assert_eq!(
-            unbounded.max_tcp_connections, limits.max_connections,
-            "{row}"
-        );
+        assert_eq!(unbounded.max_tcp_connections, limits.max_connections, "{row}");
         let wanted_sockets = if upstreams > 0 {
             limits
                 .max_upstream_sockets
@@ -566,25 +498,13 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         } else {
             assert_eq!(
                 calculate(open_file_limit).unwrap(),
-                ServerSizing::calculate(
-                    &limits,
-                    binds,
-                    workers,
-                    workers,
-                    open_file_limit,
-                    router_workers,
-                    0
-                )
-                .unwrap(),
+                ServerSizing::calculate(&limits, binds, workers, workers, open_file_limit, router_workers, 0).unwrap(),
                 "{row}"
             );
         }
         assert!(unbounded.max_open_files >= floors.max_open_files, "{row}");
         assert!(sizing.ticket_capacity >= floors.ticket_capacity, "{row}");
-        assert!(
-            sizing.expected_token_uses >= floors.expected_token_uses,
-            "{row}"
-        );
+        assert!(sizing.expected_token_uses >= floors.expected_token_uses, "{row}");
         assert!(sizing.max_tcp_connections >= MIN_TCP_CONNECTIONS, "{row}");
         assert!(sizing.max_open_files >= MIN_OPEN_FILES, "{row}");
         assert!(
@@ -617,11 +537,7 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
                 "{} of the {wanted_sockets} upstream sockets",
                 sizing.max_upstream_sockets
             );
-            assert_eq!(
-                notices[1].contains(&socket_cut),
-                is_socket_cut,
-                "{row} {notices:?}"
-            );
+            assert_eq!(notices[1].contains(&socket_cut), is_socket_cut, "{row} {notices:?}");
             calculate(Some(sizing.wanted_fds as u64)).unwrap()
         };
         assert_eq!(
@@ -744,21 +660,14 @@ fn a_static_prefix_needs_an_unprefixed_upstream_of_its_app_and_refuses_an_overla
             &["/photos"],
             "--static '/photos' needs --upstream <addr> without a prefix",
         ),
-        (
-            &hello,
-            &["hello:/.git"],
-            "a segment that the static reader refuses",
-        ),
+        (&hello, &["hello:/.git"], "a segment that the static reader refuses"),
     ];
     for (upstreams, statics, reason) in rows {
         let error = prepare(upstreams, statics).unwrap_or_else(|| panic!("{statics:?}"));
         assert!(error.contains(reason), "{statics:?} {error}");
     }
     let both = ["127.0.0.1:9001", "hello=127.0.0.1:9002"];
-    assert_eq!(
-        prepare(&both, &["/photos", "hello:/photos", "hello:/photosx"]),
-        None
-    );
+    assert_eq!(prepare(&both, &["/photos", "hello:/photos", "hello:/photosx"]), None);
 }
 
 #[test]
@@ -789,11 +698,7 @@ fn the_upstream_socket_count_sets_the_stream_share_and_the_share_of_an_ip() {
     while let SocketAcquire::Acquired(slot) = named.try_acquire_upstream_socket(None, true) {
         streams.push(slot);
     }
-    assert_eq!(
-        streams.len(),
-        8192 - 8192 / 8,
-        "the streams stop at seven eighths"
-    );
+    assert_eq!(streams.len(), 8192 - 8192 / 8, "the streams stop at seven eighths");
     assert!(
         matches!(
             named.try_acquire_upstream_socket(None, false),
@@ -866,18 +771,10 @@ impl RotatedFixture {
     }
 }
 
-fn prepare_target(
-    target: PathBuf,
-    binds: &[&str],
-    keys: KeyFiles,
-    now: u64,
-) -> Result<Site, String> {
+fn prepare_target(target: PathBuf, binds: &[&str], keys: KeyFiles, now: u64) -> Result<Site, String> {
     let options = ServeOptions {
         target,
-        binds: binds
-            .iter()
-            .map(|bind| bind.parse::<IpAddr>().unwrap())
-            .collect(),
+        binds: binds.iter().map(|bind| bind.parse::<IpAddr>().unwrap()).collect(),
         port: None,
         keys,
         limits: ServerLimits::default(),

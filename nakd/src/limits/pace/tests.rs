@@ -62,14 +62,7 @@ fn the_allowance_halves_at_each_level_from_300_s_to_2_34_s() {
         let allowance = FINISH_ALLOWANCE / (1 << (level - 1));
         let inside = start + allowance;
         assert_eq!(
-            judge_pace(
-                Some(mark),
-                2 * PACE_STEP,
-                3 * PACE_STEP,
-                PACE_STEP,
-                inside,
-                level
-            ),
+            judge_pace(Some(mark), 2 * PACE_STEP, 3 * PACE_STEP, PACE_STEP, inside, level),
             PaceVerdict::Keep(Some(PaceMark {
                 had_step: true,
                 ..build_mark(2 * PACE_STEP, 3 * PACE_STEP, PACE_STEP, inside)
@@ -94,14 +87,7 @@ fn the_allowance_halves_at_each_level_from_300_s_to_2_34_s() {
         Duration::from_micros(2_343_750)
     );
     assert_eq!(
-        judge_pace(
-            Some(mark),
-            3 * PACE_STEP,
-            3 * PACE_STEP,
-            0,
-            start + 1000 * SECOND,
-            0
-        ),
+        judge_pace(Some(mark), 3 * PACE_STEP, 3 * PACE_STEP, 0, start + 1000 * SECOND, 0),
         PaceVerdict::Keep(Some(mark))
     );
 }
@@ -112,14 +98,7 @@ fn a_stalled_holder_of_64_kib_is_kept_through_level_6_and_reset_at_level_7() {
     let mark = build_mark(64 * KIB, 64 * KIB, 0, start);
     for level in 1..=6 {
         assert_eq!(
-            judge_pace(
-                Some(mark),
-                64 * KIB,
-                64 * KIB,
-                0,
-                start + level * SECOND,
-                level
-            ),
+            judge_pace(Some(mark), 64 * KIB, 64 * KIB, 0, start + level * SECOND, level),
             PaceVerdict::Keep(Some(mark)),
             "level {level}"
         );
@@ -145,14 +124,7 @@ fn an_empty_queue_holds_no_mark_and_bytes_marked_at_one_look_are_judged_at_the_n
         PaceVerdict::Keep(Some(pushed))
     );
     assert_eq!(
-        judge_pace(
-            Some(pushed),
-            2 * MIB,
-            2 * MIB,
-            64 * KIB,
-            look + SECOND,
-            MAX_LEVEL
-        ),
+        judge_pace(Some(pushed), 2 * MIB, 2 * MIB, 64 * KIB, look + SECOND, MAX_LEVEL),
         PaceVerdict::Reset
     );
 }
@@ -167,25 +139,11 @@ fn bytes_that_arrive_on_a_stalled_mark_count_from_the_next_look_with_the_time_of
         ..mark
     };
     assert_eq!(
-        judge_pace(
-            Some(mark),
-            200 * PACE_STEP,
-            200 * PACE_STEP,
-            0,
-            start + 2 * SECOND,
-            1
-        ),
+        judge_pace(Some(mark), 200 * PACE_STEP, 200 * PACE_STEP, 0, start + 2 * SECOND, 1),
         PaceVerdict::Keep(Some(grown))
     );
     assert_eq!(
-        judge_pace(
-            Some(grown),
-            200 * PACE_STEP,
-            200 * PACE_STEP,
-            0,
-            start + 3 * SECOND,
-            1
-        ),
+        judge_pace(Some(grown), 200 * PACE_STEP, 200 * PACE_STEP, 0, start + 3 * SECOND, 1),
         PaceVerdict::Reset
     );
 }
@@ -204,21 +162,13 @@ fn moved_past_the_pending_of_the_mark_keeps_the_exchange_and_the_largest_values_
     );
     let largest = build_mark(16 * MIB, 16 * MIB, 0, start);
     assert_eq!(
-        judge_pace(
-            Some(largest),
-            16 * MIB,
-            16 * MIB,
-            0,
-            start + 60 * SECOND,
-            MAX_LEVEL
-        ),
+        judge_pace(Some(largest), 16 * MIB, 16 * MIB, 0, start + 60 * SECOND, MAX_LEVEL),
         PaceVerdict::Reset
     );
 }
 
 #[test]
-fn a_mark_reads_held_until_a_look_finds_a_step_and_the_bytes_left_at_the_one_look_after_that_step()
-{
+fn a_mark_reads_held_until_a_look_finds_a_step_and_the_bytes_left_at_the_one_look_after_that_step() {
     let start = Instant::now();
     let look = start + SECOND;
     let unstepped = build_mark(KIB, 16 * MIB, 15 * MIB, start);
@@ -238,20 +188,14 @@ fn a_mark_reads_held_until_a_look_finds_a_step_and_the_bytes_left_at_the_one_loo
             None,
             0,
             MAX_LEVEL,
-            PaceVerdict::Keep(Some(PaceMark {
-                at: look,
-                ..unstepped
-            })),
+            PaceVerdict::Keep(Some(PaceMark { at: look, ..unstepped })),
         ),
         (
             "a step",
             Some(before_step),
             0,
             1,
-            PaceVerdict::Keep(Some(PaceMark {
-                at: look,
-                ..stepped
-            })),
+            PaceVerdict::Keep(Some(PaceMark { at: look, ..stepped })),
         ),
         (
             "a look under a step after a step",
@@ -285,14 +229,7 @@ fn a_holder_of_60_kib_that_moves_one_byte_a_window_is_kept_through_level_6_and_r
     for level in 1..=6 {
         let moved = level as usize;
         let look = start + level * SECOND;
-        mark = judge_mark(judge_pace(
-            Some(mark),
-            held - moved,
-            held,
-            moved,
-            look,
-            level,
-        ));
+        mark = judge_mark(judge_pace(Some(mark), held - moved, held, moved, look, level));
     }
     assert_eq!(
         judge_pace(Some(mark), held - 7, held, 7, start + 7 * SECOND, 7),
@@ -301,28 +238,13 @@ fn a_holder_of_60_kib_that_moves_one_byte_a_window_is_kept_through_level_6_and_r
 }
 
 #[test]
-fn a_reader_whose_mark_was_taken_again_with_under_64_kib_left_is_kept_at_level_8_while_its_last_ack_is_in_flight()
- {
+fn a_reader_whose_mark_was_taken_again_with_under_64_kib_left_is_kept_at_level_8_while_its_last_ack_is_in_flight() {
     let start = Instant::now();
     let before = build_mark(PACE_STEP + 1, 16 * MIB, 16 * MIB - PACE_STEP - 1, start);
     let look = start + SECOND;
-    let last = judge_mark(judge_pace(
-        Some(before),
-        1,
-        16 * MIB,
-        16 * MIB - 1,
-        look,
-        MAX_LEVEL,
-    ));
+    let last = judge_mark(judge_pace(Some(before), 1, 16 * MIB, 16 * MIB - 1, look, MAX_LEVEL));
     assert_eq!(
-        judge_pace(
-            Some(last),
-            1,
-            16 * MIB,
-            16 * MIB - 1,
-            look + SECOND,
-            MAX_LEVEL
-        ),
+        judge_pace(Some(last), 1, 16 * MIB, 16 * MIB - 1, look + SECOND, MAX_LEVEL),
         PaceVerdict::Keep(Some(PaceMark {
             had_step: false,
             ..last
@@ -331,8 +253,7 @@ fn a_reader_whose_mark_was_taken_again_with_under_64_kib_left_is_kept_at_level_8
 }
 
 #[test]
-fn a_reader_of_16_mib_at_60_to_90_kib_a_second_at_94_percent_is_kept_at_level_3_across_one_look_without_a_moved_byte()
- {
+fn a_reader_of_16_mib_at_60_to_90_kib_a_second_at_94_percent_is_kept_at_level_3_across_one_look_without_a_moved_byte() {
     let start = Instant::now();
     let total = 16 * MIB;
     let mut delivered = total * 94 / 100;

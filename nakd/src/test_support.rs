@@ -13,12 +13,10 @@ use sha2::{Digest, Sha256};
 
 use nak_abi::ABI_VERSION;
 use nak_abi::nak_file::{
-    MIN_FRAME_ARENA_SIZE, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
-    SYM_TAG_PREFIX, SYM_TAG_SIZE, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE,
+    MIN_FRAME_ARENA_SIZE, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SYM_TAG_PREFIX,
+    SYM_TAG_SIZE, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE,
 };
-use nak_abi::wire::{
-    Flight1RequestHeader, NAK1_WIRE_VERSION, REQ_FLAG_0RTT, RequestHeader, WIRE_OP_OPEN_APP,
-};
+use nak_abi::wire::{Flight1RequestHeader, NAK1_WIRE_VERSION, REQ_FLAG_0RTT, RequestHeader, WIRE_OP_OPEN_APP};
 use nak_pack::{PublisherKeyFile, parse_publisher_key_file, rotate_key};
 
 use crate::startup::{ServerLimits, ServerSizing};
@@ -122,13 +120,7 @@ pub(crate) fn build_open(path: &[u8], flags: u16) -> Vec<u8> {
     [&header.to_le_bytes()[..], path].concat()
 }
 
-pub(crate) fn build_request(
-    op: u8,
-    slug: &[u8],
-    path: &[u8],
-    meta: &[u8],
-    body_len: u32,
-) -> Vec<u8> {
+pub(crate) fn build_request(op: u8, slug: &[u8], path: &[u8], meta: &[u8], body_len: u32) -> Vec<u8> {
     let header = RequestHeader {
         wire_version: NAK1_WIRE_VERSION,
         wire_op: op,

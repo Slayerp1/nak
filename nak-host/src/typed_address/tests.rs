@@ -39,24 +39,18 @@ enum Read {
     LeavesEdit,
     Search(String),
     Page(HostPage),
-    Remote {
-        shown: String,
-        typed_host: Option<String>,
-    },
+    Remote { shown: String, typed_host: Option<String> },
     Path(PathBuf),
     Refused,
 }
 
 pub(crate) fn check_bar_text(text: &str) {
     match parse_bar_text(text) {
-        Ok(Some(BarTarget::Open(TypedAddress {
-            address,
-            typed_host,
-        }))) => {
+        Ok(Some(BarTarget::Open(TypedAddress { address, typed_host }))) => {
             if let Some(typed_host) = typed_host {
                 assert_eq!(typed_host, text.trim(), "{text:?}");
-                let has_delimiter = typed_host.contains(['/', ':', '?', '#'])
-                    || typed_host.contains(char::is_whitespace);
+                let has_delimiter =
+                    typed_host.contains(['/', ':', '?', '#']) || typed_host.contains(char::is_whitespace);
                 assert!(!has_delimiter, "{text:?}");
             }
             match address {
@@ -81,10 +75,7 @@ fn read_bar_text(text: &str) -> Read {
     match parse_bar_text(text) {
         Ok(None) => Read::LeavesEdit,
         Ok(Some(BarTarget::Search(text))) => Read::Search(text),
-        Ok(Some(BarTarget::Open(TypedAddress {
-            address,
-            typed_host,
-        }))) => match address {
+        Ok(Some(BarTarget::Open(TypedAddress { address, typed_host }))) => match address {
             ViewAddress::Page(page) => Read::Page(page),
             ViewAddress::Guest(GuestAddress::Remote(remote)) => Read::Remote {
                 shown: remote.to_string(),
@@ -131,10 +122,7 @@ fn the_bar_reads_each_text_by_its_first_rule_in_the_order_of_the_rules() {
         ("about:settings", Read::Page(HostPage::Settings)),
         ("ABOUT:HOME", Read::Page(HostPage::Home)),
         ("about:unknown", Read::Refused),
-        (
-            "nak://example.org/doom",
-            remote("nak://example.org/doom", None),
-        ),
+        ("nak://example.org/doom", remote("nak://example.org/doom", None)),
         ("NAK://Example.org", remote("nak://example.org/", None)),
         ("./app.nak", path("./app.nak")),
         ("../app.nak", path("../app.nak")),
@@ -178,14 +166,8 @@ fn the_bar_reads_each_text_by_its_first_rule_in_the_order_of_the_rules() {
         ("C:foo", Read::Refused),
         ("localhost", remote("nak://localhost/", None)),
         ("LOCALHOST:9000", remote("nak://localhost:9000/", None)),
-        (
-            "localhost:9000/app",
-            remote("nak://localhost:9000/app", None),
-        ),
-        (
-            "localhost:9000?x=1",
-            remote("nak://localhost:9000/?x=1", None),
-        ),
+        ("localhost:9000/app", remote("nak://localhost:9000/app", None)),
+        ("localhost:9000?x=1", remote("nak://localhost:9000/?x=1", None)),
         ("127.0.0.1", remote("nak://127.0.0.1/", None)),
         ("[::1]:9000", remote("nak://[::1]:9000/", None)),
         ("wiki.org", remote("nak://wiki.org/", Some("wiki.org"))),
@@ -193,10 +175,7 @@ fn the_bar_reads_each_text_by_its_first_rule_in_the_order_of_the_rules() {
         ("main.rs", remote("nak://main.rs/", Some("main.rs"))),
         ("wiki.org/docs", remote("nak://wiki.org/docs", None)),
         ("wiki.org#sec", remote("nak://wiki.org/#sec", None)),
-        (
-            "host.example:9000",
-            remote("nak://host.example:9000/", None),
-        ),
+        ("host.example:9000", remote("nak://host.example:9000/", None)),
         (
             "example.xn--p1ai",
             remote("nak://example.xn--p1ai/", Some("example.xn--p1ai")),
@@ -247,11 +226,7 @@ fn the_bar_reads_each_text_by_its_first_rule_in_the_order_of_the_rules() {
         "\u{3c0}\u{3b1}\u{3c1}\u{3ac}\u{3b4}\u{3b5}\u{3b9}\u{3b3}\u{3bc}\u{3b1}.gr",
     ];
     for text in searches {
-        assert_eq!(
-            read_bar_text(text),
-            Read::Search(text.to_owned()),
-            "{text:?}"
-        );
+        assert_eq!(read_bar_text(text), Read::Search(text.to_owned()), "{text:?}");
     }
 }
 
@@ -317,14 +292,9 @@ fn every_text_of_three_pieces_keeps_the_rules_of_the_bar() {
 // Catches a list the update script wrote out of order, which the binary search of the host rule misses
 #[test]
 fn the_top_level_domains_are_lowercase_ascii_in_ascending_byte_order() {
-    assert!(
-        TLDS.windows(2)
-            .all(|pair| pair[0].as_bytes() < pair[1].as_bytes())
-    );
-    let is_label = |name: &&str| {
-        (name.bytes())
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    };
+    assert!(TLDS.windows(2).all(|pair| pair[0].as_bytes() < pair[1].as_bytes()));
+    let is_label =
+        |name: &&str| (name.bytes()).all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
     assert!(TLDS.iter().all(is_label));
     for name in ["com", "org", "rs", "xn--p1ai"] {
         assert!(TLDS.binary_search(&name).is_ok(), "{name}");
@@ -336,10 +306,7 @@ fn the_top_level_domains_are_lowercase_ascii_in_ascending_byte_order() {
 #[test]
 fn the_command_line_opens_pages_addresses_and_paths_with_one_suffix_and_keeps_a_share() {
     let read = |arg: &str| parse_command_line_address(OsStr::new(arg));
-    assert_eq!(
-        read("about:settings"),
-        Ok(ViewAddress::Page(HostPage::Settings))
-    );
+    assert_eq!(read("about:settings"), Ok(ViewAddress::Page(HostPage::Settings)));
     assert!(read("about:unknown").is_err());
     let link = format!("nak://example.org/app?nak-key={KEY_HEX}");
     let Ok(ViewAddress::Guest(GuestAddress::Remote(remote))) = read(&link) else {
@@ -383,8 +350,7 @@ fn an_argument_outside_utf8_gets_the_suffix() {
 // a device
 #[test]
 fn a_path_becomes_absolute_and_a_device_it_did_not_name_is_refused() {
-    let Ok(ViewAddress::Guest(GuestAddress::File { path, .. })) = make_absolute(file("./x.nak"))
-    else {
+    let Ok(ViewAddress::Guest(GuestAddress::File { path, .. })) = make_absolute(file("./x.nak")) else {
         panic!("a relative path becomes absolute");
     };
     assert!(path.is_absolute());

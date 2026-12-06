@@ -47,13 +47,7 @@ impl PayloadState {
         self.flags & PAYLOAD_DEGRADED != 0
     }
 
-    pub(super) fn read_bytes<'a>(
-        &self,
-        block: u32,
-        at: u32,
-        len: u32,
-        is_utf8: bool,
-    ) -> Payload<'a> {
+    pub(super) fn read_bytes<'a>(&self, block: u32, at: u32, len: u32, is_utf8: bool) -> Payload<'a> {
         let bytes = if len == 0 {
             &[]
         } else {
@@ -96,13 +90,7 @@ impl PayloadState {
 
     /// Counts the `written` bytes the Host put after the held ones and moves every byte past `read_pos` to the start of
     /// `block`. The bytes read as text when every held byte was read before they came.
-    pub(super) fn append_stream_bytes(
-        &mut self,
-        block: u32,
-        read_pos: u32,
-        written: u32,
-        is_utf8: bool,
-    ) {
+    pub(super) fn append_stream_bytes(&mut self, block: u32, read_pos: u32, written: u32, is_utf8: bool) {
         let is_text = is_utf8 && self.len == read_pos;
         self.len += written;
         self.shift_stream_bytes(block, read_pos);

@@ -6,16 +6,12 @@ use quinn_proto::crypto::rustls::QuicServerConfig;
 use quinn_proto::{Connection, ConnectionHandle, Dir, Event, ServerConfig, StreamEvent, StreamId};
 
 use nak_abi::queue::SQE_QUIC_ONLY;
-use nak_abi::wire::{
-    MAX_RESPONSE_LEN, OUTCOME_OK, ResponseHeader, TRANSPORT_ERR_CONNECT_FAILED, WIRE_OP_QUERY,
-};
+use nak_abi::wire::{MAX_RESPONSE_LEN, OUTCOME_OK, ResponseHeader, TRANSPORT_ERR_CONNECT_FAILED, WIRE_OP_QUERY};
 use nak_transport::{KEEP_ALIVE_INTERVAL, ServerSessionStore, build_server_quic_config};
 
 use super::calls::build_call_job;
 use super::streams::{build_head, build_stream_job};
-use super::tcp_peer::{
-    ClientRig, POLL_WAIT, SECS_PER_DAY, SERVER_KEY, WAIT_TURNS, build_test_delegation,
-};
+use super::tcp_peer::{ClientRig, POLL_WAIT, SECS_PER_DAY, SERVER_KEY, WAIT_TURNS, build_test_delegation};
 use super::*;
 use crate::net::KeySource;
 use crate::net::job::PictureFetch;
@@ -36,10 +32,7 @@ fn a_tcp_win_keeps_an_unanswered_quic_attempt_until_its_handshake_timeout_and_lo
     rig.tcp.answer_all();
     rig.run_until(|rig| rig.loads_len() == 1);
     assert_eq!(rig.take_results(), [(1, Ok(()))]);
-    assert_eq!(
-        rig.live_transports(),
-        Some((Transport::Tcp, Some(Transport::Quic)))
-    );
+    assert_eq!(rig.live_transports(), Some((Transport::Tcp, Some(Transport::Quic))));
     for _ in 0..DEADLINE_TURNS {
         if rig.live_transports() == Some((Transport::Tcp, None)) {
             break;
@@ -61,10 +54,7 @@ fn a_quic_handshake_after_a_tcp_win_takes_the_next_job_while_the_job_in_flight_c
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     rig.exchange_quic();
     rig.turn();
-    assert_eq!(
-        rig.live_transports(),
-        Some((Transport::Quic, Some(Transport::Tcp)))
-    );
+    assert_eq!(rig.live_transports(), Some((Transport::Quic, Some(Transport::Tcp))));
     rig.add_job(2);
     rig.turn();
     assert_eq!(rig.find_sent_transport(2), Some(Transport::Quic));
@@ -91,14 +81,8 @@ fn a_tcp_connection_without_a_job_leaves_in_the_turn_quic_takes_over() {
 #[test]
 fn a_quic_attempt_that_fails_after_a_tcp_win_leaves_the_load_on_tcp_without_an_error() {
     let rows = [
-        (
-            "a crypto alert of the peer",
-            build_quic_server_without_nak_1(),
-        ),
-        (
-            "a key the pin refuses",
-            build_quic_server(&OTHER_PUBLISHER_KEY),
-        ),
+        ("a crypto alert of the peer", build_quic_server_without_nak_1()),
+        ("a key the pin refuses", build_quic_server(&OTHER_PUBLISHER_KEY)),
     ];
     for (name, quic_server) in rows {
         let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), quic_server);
@@ -108,11 +92,7 @@ fn a_quic_attempt_that_fails_after_a_tcp_win_leaves_the_load_on_tcp_without_an_e
         rig.exchange_quic();
         assert!(rig.is_quic_side_closed(), "{name}");
         rig.turn();
-        assert_eq!(
-            rig.live_transports(),
-            Some((Transport::Tcp, None)),
-            "{name}"
-        );
+        assert_eq!(rig.live_transports(), Some((Transport::Tcp, None)), "{name}");
         assert!(rig.take_results().is_empty(), "{name}");
         rig.tcp.answer_all();
         rig.run_until(|rig| rig.loads_len() == 1);
@@ -169,15 +149,9 @@ fn quic_and_the_draining_tcp_connection_failing_together_race_again_with_the_job
     rig.quic.close_all(rig.now);
     rig.exchange_quic();
     rig.turn();
-    assert!(matches!(
-        rig.net_loop.origins[&rig.key].phase,
-        Phase::Racing(_)
-    ));
+    assert!(matches!(rig.net_loop.origins[&rig.key].phase, Phase::Racing(_)));
     let results = rig.take_results();
-    assert!(
-        matches!(results[..], [(1, Err(LoadError::Io(_)))]),
-        "{results:?}"
-    );
+    assert!(matches!(results[..], [(1, Err(LoadError::Io(_)))]), "{results:?}");
     rig.tcp.answer_all();
     rig.run_until(|rig| rig.loads_len() == 2);
     let mut results = rig.take_results();
@@ -194,10 +168,7 @@ fn a_lost_tcp_connection_retires_the_quic_attempt_in_its_handshake_and_races_aga
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     rig.fail_tcp();
     rig.turn();
-    assert!(matches!(
-        rig.net_loop.origins[&rig.key].phase,
-        Phase::Racing(_)
-    ));
+    assert!(matches!(rig.net_loop.origins[&rig.key].phase, Phase::Racing(_)));
     assert_eq!(rig.net_loop.closing.len(), 1);
     assert!(rig.take_results().is_empty());
     rig.tcp.answer_all();
@@ -298,10 +269,7 @@ fn a_cancelled_quic_job_clears_its_probe_while_a_job_drains_on_tcp() {
     rig.net_loop.cancel_job(2);
     rig.now = deadline;
     rig.turn();
-    assert_eq!(
-        rig.live_transports(),
-        Some((Transport::Quic, Some(Transport::Tcp)))
-    );
+    assert_eq!(rig.live_transports(), Some((Transport::Quic, Some(Transport::Tcp))));
     assert!(rig.take_results().is_empty());
 }
 
@@ -331,10 +299,7 @@ fn a_quic_server_of_another_key_than_the_pin_fails_before_a_stream_and_takes_its
 #[test]
 fn a_quic_server_that_connects_and_closes_in_one_batch_is_judged_before_its_close() {
     let mut rig = Rig::start(None, build_quic_server(&OTHER_PUBLISHER_KEY));
-    rig.race_on_cached_config(
-        vec![rig.create_job(1)],
-        Some(build_pin(derive_pubkey(&TEST_KEY))),
-    );
+    rig.race_on_cached_config(vec![rig.create_job(1)], Some(build_pin(derive_pubkey(&TEST_KEY))));
     rig.exchange_quic();
     rig.quic.close_all(rig.now);
     rig.exchange_quic();
@@ -434,11 +399,7 @@ fn a_call_of_another_key_fails_at_once_beside_a_quic_side_in_its_handshake() {
     rig.net_loop.transports = Transports::BOTH;
     rig.find_origin().jobs.push(other);
     rig.turn();
-    let ended: Vec<_> = rig
-        .calls
-        .iter()
-        .map(|(ticket, call)| (*ticket, call.code))
-        .collect();
+    let ended: Vec<_> = rig.calls.iter().map(|(ticket, call)| (*ticket, call.code)).collect();
     assert_eq!(ended, [(2, TRANSPORT_ERR_CONNECT_FAILED)]);
 }
 
@@ -449,10 +410,7 @@ fn a_quic_connection_pings_at_its_keep_alive_time_while_a_long_call_is_out() {
     rig.race(vec![rig.create_job(1)], rig.build_quic_client());
     rig.win_on_tcp();
     rig.take_over_on_quic(2);
-    assert_eq!(
-        rig.find_live_conn(Transport::Quic).find_ping_deadline(),
-        None
-    );
+    assert_eq!(rig.find_live_conn(Transport::Quic).find_ping_deadline(), None);
     let mut long = build_call_job(3, WIRE_OP_QUERY, 1, rig.now);
     long.deadline = Some(rig.now + Duration::from_secs(60));
     if let JobKind::Query(call) = &mut long.kind {
@@ -497,8 +455,8 @@ fn a_silent_server_after_a_quic_keep_alive_ping_fails_at_the_probe_deadline() {
     let ping_at = (rig.find_live_conn(Transport::Quic).find_ping_deadline()).unwrap();
     rig.now = ping_at;
     rig.turn();
-    let probe_at = (rig.find_live_conn(Transport::Quic).find_probe_deadline())
-        .expect("a keep-alive PING arms the liveness probe");
+    let probe_at =
+        (rig.find_live_conn(Transport::Quic).find_probe_deadline()).expect("a keep-alive PING arms the liveness probe");
     assert_eq!(probe_at, ping_at + HANDSHAKE_TIMEOUT);
 
     // A 500 ms ACK gap past the old 250 ms idle-reuse floor must leave the open stream live and clear the probe once a
@@ -509,10 +467,7 @@ fn a_silent_server_after_a_quic_keep_alive_ping_fails_at_the_probe_deadline() {
     rig.quic.write_streams(b"ok");
     rig.exchange_quic();
     rig.turn();
-    assert_eq!(
-        rig.find_live_conn(Transport::Quic).find_probe_deadline(),
-        None
-    );
+    assert_eq!(rig.find_live_conn(Transport::Quic).find_probe_deadline(), None);
 
     // On the next silent interval, the server drops every datagram after the PING, so the open stream must end at
     // `next_ping_at + HANDSHAKE_TIMEOUT` rather than waiting for the full 60 s idle timeout
@@ -566,10 +521,7 @@ fn a_quic_read_hands_on_the_bytes_of_its_whole_batch() {
 #[test]
 fn a_stream_open_on_tcp_keeps_its_connection_past_the_promotion_to_quic_and_ends_there() {
     let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
-    rig.race(
-        vec![build_stream_job(1, 64, rig.now)],
-        rig.build_quic_client(),
-    );
+    rig.race(vec![build_stream_job(1, 64, rig.now)], rig.build_quic_client());
     rig.win_on_tcp();
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     rig.tcp.answer_calls(build_head(0), b"", false);
@@ -580,10 +532,7 @@ fn a_stream_open_on_tcp_keeps_its_connection_past_the_promotion_to_quic_and_ends
     assert_eq!(rig.calls.len(), 1);
     rig.tcp.answer_calls(build_head(0), b"tail", true);
     rig.commands
-        .send(Command::ReadStream {
-            ticket: 1,
-            max_len: 64,
-        })
+        .send(Command::ReadStream { ticket: 1, max_len: 64 })
         .unwrap();
     rig.run_until(|rig| rig.calls.len() == 3);
     let ends: Vec<_> = (rig.calls.iter())
@@ -598,19 +547,13 @@ fn a_stream_open_on_tcp_keeps_its_connection_past_the_promotion_to_quic_and_ends
 #[test]
 fn a_tcp_side_past_its_delegation_ends_its_streams_and_the_expiry_wakes_the_loop() {
     let mut rig = Rig::start(Some(derive_pubkey(&TEST_KEY)), build_quic_server(&TEST_KEY));
-    rig.race(
-        vec![build_stream_job(1, 64, rig.now)],
-        rig.build_quic_client(),
-    );
+    rig.race(vec![build_stream_job(1, 64, rig.now)], rig.build_quic_client());
     rig.win_on_tcp();
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     rig.tcp.answer_calls(build_head(0), b"", false);
     rig.run_until(|rig| rig.calls.len() == 1);
     let now_secs = SystemClock.unix_secs().unwrap();
-    let not_after = rig
-        .find_live_conn(Transport::Tcp)
-        .not_after
-        .replace(now_secs);
+    let not_after = rig.find_live_conn(Transport::Tcp).not_after.replace(now_secs);
     assert_eq!(rig.find_next_deadline(), Some(rig.now));
     rig.find_live_conn(Transport::Tcp).not_after = not_after;
     rig.take_over_on_quic(2);
@@ -634,10 +577,7 @@ fn a_quic_connection_past_its_delegation_ends_its_stream_before_the_bytes_of_tha
     rig.exchange_quic();
     rig.turn();
     rig.commands
-        .send(Command::ReadStream {
-            ticket: 3,
-            max_len: 64,
-        })
+        .send(Command::ReadStream { ticket: 3, max_len: 64 })
         .unwrap();
     rig.turn();
     rig.quic.write_streams(b"abc");
@@ -664,10 +604,7 @@ fn a_stream_that_ends_as_its_quic_connection_closes_hands_on_its_last_chunk_and_
     rig.exchange_quic();
     rig.turn();
     rig.commands
-        .send(Command::ReadStream {
-            ticket: 3,
-            max_len: 64,
-        })
+        .send(Command::ReadStream { ticket: 3, max_len: 64 })
         .unwrap();
     rig.turn();
     let calls = rig.calls.len();
@@ -702,10 +639,7 @@ fn a_quic_connection_past_its_delegation_hands_on_no_head_and_no_read_of_that_tu
             rig.quic.write_streams(b"fresh");
             rig.exchange_quic();
             rig.commands
-                .send(Command::ReadStream {
-                    ticket: 3,
-                    max_len: 64,
-                })
+                .send(Command::ReadStream { ticket: 3, max_len: 64 })
                 .unwrap();
         }
         rig.find_live_conn(Transport::Quic).not_after = Some(0);
@@ -756,30 +690,19 @@ fn a_quic_read_of_0_bytes_hands_on_nothing_and_a_closed_stream_stops_the_pings()
     rig.take_over_on_quic(2);
     open_quic_stream(&mut rig, 3);
     let head = build_head(0).to_le_bytes();
-    rig.quic
-        .write_streams(&[&head[..], &[b'q'; 128 * 1024]].concat());
+    rig.quic.write_streams(&[&head[..], &[b'q'; 128 * 1024]].concat());
     rig.exchange_quic();
     rig.turn();
     assert_eq!(rig.calls.len(), 1);
-    assert!(
-        rig.find_live_conn(Transport::Quic)
-            .find_ping_deadline()
-            .is_some()
-    );
+    assert!(rig.find_live_conn(Transport::Quic).find_ping_deadline().is_some());
     rig.commands
-        .send(Command::ReadStream {
-            ticket: 3,
-            max_len: 0,
-        })
+        .send(Command::ReadStream { ticket: 3, max_len: 0 })
         .unwrap();
     rig.turn();
     assert_eq!(rig.calls.len(), 1);
     rig.commands.send(Command::Cancel { ticket: 3 }).unwrap();
     rig.turn();
-    assert_eq!(
-        rig.find_live_conn(Transport::Quic).find_ping_deadline(),
-        None
-    );
+    assert_eq!(rig.find_live_conn(Transport::Quic).find_ping_deadline(), None);
 }
 
 // Catches a held picture on the TCP side that waits for the next event of that connection once the admitted picture on
@@ -914,30 +837,20 @@ impl Rig {
 
     fn find_cached_quic_config(&mut self) -> ClientConfig {
         let now_secs = SystemClock.unix_secs().unwrap();
-        let configs = self
-            .client
-            .net_loop
-            .configs
-            .find_or_build(&self.key, now_secs);
+        let configs = self.client.net_loop.configs.find_or_build(&self.key, now_secs);
         configs.unwrap().quic
     }
 
     fn win_on_tcp(&mut self) {
         self.now += FALLBACK_DELAY;
         self.run_until(|rig| rig.live_transports().is_some());
-        assert_eq!(
-            self.live_transports(),
-            Some((Transport::Tcp, Some(Transport::Quic)))
-        );
+        assert_eq!(self.live_transports(), Some((Transport::Tcp, Some(Transport::Quic))));
     }
 
     fn take_over_on_quic(&mut self, ticket: u64) {
         self.exchange_quic();
         self.turn();
-        assert_eq!(
-            self.live_transports(),
-            Some((Transport::Quic, Some(Transport::Tcp)))
-        );
+        assert_eq!(self.live_transports(), Some((Transport::Quic, Some(Transport::Tcp))));
         self.add_job(ticket);
         self.turn();
         assert_eq!(self.find_sent_transport(ticket), Some(Transport::Quic));
@@ -957,9 +870,7 @@ impl Rig {
 
     fn fail_tcp(&mut self) {
         let tcp = self.find_live_conn(Transport::Tcp).tcp_mut().unwrap();
-        tcp.fail(AttemptError::Connect(
-            "the row drops the connection".to_owned(),
-        ));
+        tcp.fail(AttemptError::Connect("the row drops the connection".to_owned()));
     }
 
     /// The client turn runs before `serve`, so the client has not read the flight when this returns.
@@ -967,10 +878,7 @@ impl Rig {
         let mut events = Events::with_capacity(EVENT_CAPACITY);
         let now = self.now;
         for _ in 0..WAIT_TURNS {
-            self.net_loop
-                .poll
-                .poll(&mut events, Some(POLL_WAIT))
-                .unwrap();
+            self.net_loop.poll.poll(&mut events, Some(POLL_WAIT)).unwrap();
             assert!(self.net_loop.run_turn(&events, now, TURN_BUDGET));
             self.tcp.serve();
             if self.tcp.has_sent_server_flight() {
@@ -989,15 +897,10 @@ impl Rig {
             let tcp = self.find_live_conn(Transport::Tcp).tcp_mut().unwrap();
             tcp.read_socket(&mut buffer, now, TURN_BUDGET.tcp_bytes);
             if tcp.is_handshake_done() {
-                tcp.fail(AttemptError::Connect(
-                    "the server closes after its flight".to_owned(),
-                ));
+                tcp.fail(AttemptError::Connect("the server closes after its flight".to_owned()));
                 return;
             }
-            self.net_loop
-                .poll
-                .poll(&mut events, Some(POLL_WAIT))
-                .unwrap();
+            self.net_loop.poll.poll(&mut events, Some(POLL_WAIT)).unwrap();
         }
         panic!("the client reads the flight of the server");
     }
@@ -1016,9 +919,7 @@ impl Rig {
     }
 
     fn find_sent_transport(&self, ticket: u64) -> Option<Transport> {
-        self.find_job(ticket)
-            .sent
-            .map(|sent| sent.stream.transport())
+        self.find_job(ticket).sent.map(|sent| sent.stream.transport())
     }
 }
 
@@ -1062,10 +963,7 @@ impl QuicPeer {
     }
 
     fn connect(&mut self, config: ClientConfig, now: Instant) -> Conn {
-        let (handle, connection) = self
-            .client
-            .connect(now, config, QUIC_SERVER, "127.0.0.1")
-            .unwrap();
+        let (handle, connection) = self.client.connect(now, config, QUIC_SERVER, "127.0.0.1").unwrap();
         Conn::new(Link::Quic(QuicConn::new(0, handle, connection)), now)
     }
 
@@ -1092,23 +990,18 @@ impl QuicPeer {
                     let datagram = BytesMut::from(&buffer[..transmit.size]);
                     buffer.clear();
                     has_moved = true;
-                    let event =
-                        server_endpoint.handle(now, QUIC_CLIENT, None, None, datagram, &mut buffer);
+                    let event = server_endpoint.handle(now, QUIC_CLIENT, None, None, datagram, &mut buffer);
                     match event {
                         Some(DatagramEvent::NewConnection(incoming)) => {
                             match server_endpoint.accept(incoming, now, &mut buffer, None) {
                                 Ok(accepted) => conns.push(accepted),
-                                Err(error) => to_client.extend(
-                                    error
-                                        .response
-                                        .map(|reply| BytesMut::from(&buffer[..reply.size])),
-                                ),
+                                Err(error) => {
+                                    to_client.extend(error.response.map(|reply| BytesMut::from(&buffer[..reply.size])))
+                                }
                             }
                         }
                         Some(DatagramEvent::ConnectionEvent(handle, event)) => {
-                            if let Some((_, server)) =
-                                conns.iter_mut().find(|(at, _)| *at == handle)
-                            {
+                            if let Some((_, server)) = conns.iter_mut().find(|(at, _)| *at == handle) {
                                 server.handle_event(event);
                             }
                         }
@@ -1147,8 +1040,7 @@ impl QuicPeer {
             }
             has_moved |= !to_client.is_empty();
             for datagram in to_client {
-                let event =
-                    client_endpoint.handle(now, QUIC_SERVER, None, None, datagram, &mut buffer);
+                let event = client_endpoint.handle(now, QUIC_SERVER, None, None, datagram, &mut buffer);
                 buffer.clear();
                 if let Some(DatagramEvent::ConnectionEvent(handle, event)) = event
                     && let Some(client) = clients.iter_mut().find(|client| client.handle == handle)

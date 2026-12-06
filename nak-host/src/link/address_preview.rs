@@ -70,10 +70,7 @@ impl AddressParts {
                         fragment: None,
                     }
                 }
-                None => Self::from_web_address(
-                    WEB_SCHEME,
-                    url.get(WEB_SCHEME.len()..).unwrap_or_default(),
-                ),
+                None => Self::from_web_address(WEB_SCHEME, url.get(WEB_SCHEME.len()..).unwrap_or_default()),
             },
         }
     }
@@ -81,11 +78,7 @@ impl AddressParts {
     /// The address preview at most `max_w` wide by `measure`, or its shortest form when none fits. The query and the
     /// fragment become `...` first, then the segments of the path from its middle, then the path, then the head from its
     /// left, so the scheme, the right end of a host and its port stay on screen at every width.
-    pub fn format_address_preview(
-        &self,
-        max_w: i32,
-        mut measure: impl FnMut(&str) -> i32,
-    ) -> String {
+    pub fn format_address_preview(&self, max_w: i32, mut measure: impl FnMut(&str) -> i32) -> String {
         let mut measure_cut = |cut: PreviewCut| measure(&self.format(cut));
         let mut cut = PreviewCut::default();
         let mut width = measure_cut(cut);
@@ -156,10 +149,7 @@ impl AddressParts {
     }
 
     fn count_cuts(&self, step: CutStep) -> usize {
-        let is_long = |part: &Option<String>| {
-            part.as_ref()
-                .is_some_and(|part| part.len() > MAX_KEPT_PART_LEN)
-        };
+        let is_long = |part: &Option<String>| part.as_ref().is_some_and(|part| part.len() > MAX_KEPT_PART_LEN);
         let segments = self.collect_segments().len();
         match step {
             CutStep::Query => usize::from(is_long(&self.query)),
@@ -245,9 +235,7 @@ impl AddressParts {
             }
             (HeadCut::Chars(count), _) => {
                 let unit = self.find_last_unit();
-                let mut kept_from = (unit.char_indices())
-                    .nth(count - 1)
-                    .map_or(unit.len(), |(at, _)| at);
+                let mut kept_from = (unit.char_indices()).nth(count - 1).map_or(unit.len(), |(at, _)| at);
                 // A cut inside a %XX escape of a recipient moves to its end, so the text does not show half of an escape
                 let escape_end = (unit[..kept_from].rfind('%'))
                     .filter(|_| self.units == HeadUnits::Recipients)

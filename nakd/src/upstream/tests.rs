@@ -2,9 +2,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::wire::{
-    MAX_RESPONSE_LEN, MAX_SQE_META_PAIRS, MAX_UPSTREAM_META_LEN, MAX_UPSTREAM_META_PAIRS,
-    OUTCOME_OK, WIRE_OP_QUERY, WIRE_OP_STREAM, validate_meta_bytes,
-    validate_upstream_request_header,
+    MAX_RESPONSE_LEN, MAX_SQE_META_PAIRS, MAX_UPSTREAM_META_LEN, MAX_UPSTREAM_META_PAIRS, OUTCOME_OK, WIRE_OP_QUERY,
+    WIRE_OP_STREAM, validate_meta_bytes, validate_upstream_request_header,
 };
 use nak_pack::derive_pubkey;
 
@@ -40,10 +39,7 @@ fn the_four_forms_of_the_flag_parse_with_their_address_forms() {
     }
     let unix = parse_upstream("chat=unix:/run/chat.sock");
     #[cfg(unix)]
-    assert_eq!(
-        unix.unwrap().address,
-        UpstreamAddress::Unix("/run/chat.sock".into())
-    );
+    assert_eq!(unix.unwrap().address, UpstreamAddress::Unix("/run/chat.sock".into()));
     #[cfg(not(unix))]
     assert!(unix.err().unwrap().contains("Unix sockets"));
     assert_eq!(ip("[::1]:9001").to_string(), "[::1]:9001");
@@ -80,19 +76,11 @@ fn a_spec_a_prefix_or_an_address_outside_the_forms_stops_the_startup() {
         ("0.0.0.0:9001", "unspecified, multicast or broadcast"),
         ("[::]:9001", "unspecified, multicast or broadcast"),
         ("224.0.0.1:9001", "unspecified, multicast or broadcast"),
-        (
-            "255.255.255.255:9001",
-            "unspecified, multicast or broadcast",
-        ),
-        (
-            "[::ffff:255.255.255.255]:9001",
-            "unspecified, multicast or broadcast",
-        ),
+        ("255.255.255.255:9001", "unspecified, multicast or broadcast"),
+        ("[::ffff:255.255.255.255]:9001", "unspecified, multicast or broadcast"),
     ];
     for (text, reason) in rows {
-        let error = parse_upstream(text)
-            .err()
-            .unwrap_or_else(|| panic!("{text}"));
+        let error = parse_upstream(text).err().unwrap_or_else(|| panic!("{text}"));
         assert!(error.contains(reason), "{text} {error}");
         assert!(error.starts_with("--upstream '"), "{text} {error}");
     }
@@ -141,15 +129,9 @@ fn an_upstream_needs_an_app_of_the_catalog_and_is_the_one_dynamic_backend_of_its
         Upstreams::parse(&texts, &[], catalog, None)
     };
     let rows: [(&[&str], &str); 5] = [
-        (
-            &["absent=127.0.0.1:9001"],
-            "the app 'absent', which needs absent.nak",
-        ),
+        (&["absent=127.0.0.1:9001"], "the app 'absent', which needs absent.nak"),
         (&["127.0.0.1:9001"], "the root app, which needs index.nak"),
-        (
-            &["/api=127.0.0.1:9001"],
-            "the root app, which needs index.nak",
-        ),
+        (&["/api=127.0.0.1:9001"], "the root app, which needs index.nak"),
         (
             &["hello=127.0.0.1:9001", "hello:/api=127.0.0.1:9002"],
             "the app 'hello' has two --upstream flags",
@@ -167,9 +149,7 @@ fn an_upstream_needs_an_app_of_the_catalog_and_is_the_one_dynamic_backend_of_its
     let file = single.write("site.nak", &build_image(&PUBLISHER_KEY, None));
     let site = Catalog::load_file(&file, &publisher, &mut Vec::new()).unwrap();
     let texts = vec!["chat=127.0.0.1:9001".to_owned()];
-    let error = Upstreams::parse(&texts, &[], &site, Some(&file))
-        .err()
-        .unwrap();
+    let error = Upstreams::parse(&texts, &[], &site, Some(&file)).err().unwrap();
     assert!(
         error.contains("needs chat.nak in the served folder, and ")
             && error.ends_with("site.nak is served as the root app"),
@@ -226,12 +206,7 @@ fn a_forwarded_head_carries_the_gateway_pairs_after_the_pairs_of_the_client() {
         let header = RequestHeader::from_le_bytes(bytes[..REQUEST_SIZE].try_into().unwrap());
         assert_eq!(validate_upstream_request_header(&header), Ok(()));
         assert_eq!(
-            (
-                header.slug_len,
-                header.flags,
-                header.content_type,
-                header.body_len
-            ),
+            (header.slug_len, header.flags, header.content_type, header.body_len),
             (0, 0, 3, 7)
         );
         let path_end = REQUEST_SIZE + usize::from(header.path_len);
@@ -255,15 +230,7 @@ fn a_forwarded_head_carries_the_gateway_pairs_after_the_pairs_of_the_client() {
     }
 
     let full_meta: Vec<u8> = (0..MAX_SQE_META_PAIRS)
-        .flat_map(|_| {
-            [
-                &1u16.to_le_bytes()[..],
-                &123u16.to_le_bytes(),
-                b"k",
-                &[b'v'; 123],
-            ]
-            .concat()
-        })
+        .flat_map(|_| [&1u16.to_le_bytes()[..], &123u16.to_le_bytes(), b"k", &[b'v'; 123]].concat())
         .collect();
     let widest = IpAddr::V6("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe".parse().unwrap());
     let bytes = encode_request(&ForwardedHead {
@@ -276,11 +243,7 @@ fn a_forwarded_head_carries_the_gateway_pairs_after_the_pairs_of_the_client() {
         is_early: true,
     });
     let meta = &bytes[REQUEST_SIZE + 1..];
-    assert!(
-        meta.len() - full_meta.len() <= 75,
-        "{}",
-        meta.len() - full_meta.len()
-    );
+    assert!(meta.len() - full_meta.len() <= 75, "{}", meta.len() - full_meta.len());
     assert!(meta.len() <= MAX_UPSTREAM_META_LEN);
     assert_eq!(
         validate_meta_bytes(meta, MAX_UPSTREAM_META_PAIRS, false),
@@ -306,13 +269,7 @@ fn a_response_reads_its_head_then_its_body_to_the_hint_or_the_cap() {
     assert_eq!(finite.read_len(), RESPONSE_SIZE - 4);
     assert!(matches!(finite.take_head(&head(5)[4..]), Some(Ok(_))));
     assert_eq!(finite.read_len(), 6);
-    assert!(matches!(
-        finite.take_body(3),
-        BodyStep::Chunk {
-            len: 3,
-            is_end: false
-        }
-    ));
+    assert!(matches!(finite.take_body(3), BodyStep::Chunk { len: 3, is_end: false }));
     assert!(matches!(finite.take_body(3), BodyStep::PastEnd { len: 2 }));
     assert!(finite.is_body_done() && !finite.ends_on_eof());
 

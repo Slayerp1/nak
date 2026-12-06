@@ -4,15 +4,11 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::encoded_images::tests::{FILES, PNG, encode_png, with_png_size};
-use crate::encoded_images::{
-    EncodedImages, IMAGE_CLOCK, calculate_chain_bytes, decode_levels, parse_header,
-};
+use crate::encoded_images::{EncodedImages, IMAGE_CLOCK, calculate_chain_bytes, decode_levels, parse_header};
 use crate::glyphs::HostFonts;
 use crate::gpu_primitive::PRIM_KIND_IMAGE;
 use crate::layout::ClipRect;
-use crate::layout::tests::{
-    TestArena, build_column_root, build_encoded_picture, build_image_record,
-};
+use crate::layout::tests::{TestArena, build_column_root, build_encoded_picture, build_image_record};
 use crate::renderer::{DecodedImage, ImageSource, MAX_DRAWN_BYTES, MAX_KEPT_BYTES};
 use crate::scroll::ScrollStates;
 use crate::shell::MAX_VIEWS;
@@ -58,8 +54,8 @@ fn a_rodata_picture_decodes_in_its_job_once_and_draws_from_one_image_over_many_f
 // image, and an old image that stays in the table past the frame that brings the new bytes.
 #[test]
 fn a_heap_picture_whose_bytes_change_gets_a_new_generation_a_new_image_and_its_old_image_retires() {
-    let [mut red, mut blue] = [[u8::MAX, 0, 0, u8::MAX], [0, 0, u8::MAX, u8::MAX]]
-        .map(|pixel| encode_png([6, 4], &pixel.repeat(24)));
+    let [mut red, mut blue] =
+        [[u8::MAX, 0, 0, u8::MAX], [0, 0, u8::MAX, u8::MAX]].map(|pixel| encode_png([6, 4], &pixel.repeat(24)));
     let len = red.len().max(blue.len());
     red.resize(len, 0);
     blue.resize(len, 0);
@@ -78,10 +74,7 @@ fn a_heap_picture_whose_bytes_change_gets_a_new_generation_a_new_image_and_its_o
     assert_eq!(frames.table.count_view_images(VIEW_SERIAL), 1);
     frames.table.start_frame(u64::MAX);
     assert_eq!(frames.table.find_decoded(old, 0, 0).slot, None);
-    assert_eq!(
-        frames.table.find_decoded(new, 0, 0).slot,
-        Some(new_slots[0])
-    );
+    assert_eq!(frames.table.find_decoded(new, 0, 0).slot, Some(new_slots[0]));
 }
 
 // Catches a clock of an entry that runs from the last frame that held it, which drops the entries of a page a user reads
@@ -114,8 +107,7 @@ fn the_pictures_on_screen_keep_their_entries_and_images_after_5_minutes_without_
 // Catches an entry that a frame leaving its picture out drops, whose picture then decodes and uploads again when it
 // returns while its old image waits out its clock beside the new one.
 #[test]
-fn a_heap_picture_that_returns_within_60_s_keeps_its_generation_and_its_image_serves_it_without_a_second_decode()
- {
+fn a_heap_picture_that_returns_within_60_s_keeps_its_generation_and_its_image_serves_it_without_a_second_decode() {
     let mut frames = PictureFrames::new(TestArena::new());
     let heap = frames.arena.layout.heap_offset;
     frames.arena.write_bytes(heap, PNG);
@@ -154,7 +146,7 @@ fn a_heap_picture_that_returns_after_60_s_gets_a_new_generation_and_its_old_imag
 // `IMAGE_CLOCK`, whose picture would then wait for a decode thread once its image leaves.
 #[test]
 fn a_rodata_picture_that_returns_within_60_s_does_not_decode_again_and_after_60_s_decodes_in_the_frame_that_brings_it()
- {
+{
     let mut frames = PictureFrames::new(TestArena::new());
     let rodata = frames.arena.layout.rodata_offset;
     frames.arena.write_bytes(rodata, PNG);
@@ -213,10 +205,7 @@ fn an_unseen_heap_entry_dropped_for_room_retires_its_cached_image() {
     assert_eq!(frames.table.count_view_images(VIEW_SERIAL), 4);
     frames.table.start_frame(u64::MAX);
     assert_eq!(frames.table.find_decoded(pictures[0], 0, 0).slot, None);
-    assert_eq!(
-        frames.table.find_decoded(pictures[1], 0, 0).need,
-        ImageNeed::Served
-    );
+    assert_eq!(frames.table.find_decoded(pictures[1], 0, 0).need, ImageNeed::Served);
 }
 
 // Catches levels a View holds for a picture the solve left out, which stay counted against every later decode until the
@@ -253,24 +242,16 @@ fn a_late_decode_of_a_smaller_level_leaves_the_larger_levels_held() {
         (frames.image_decodes).keep_levels(picture.id, levels);
     }
     frames.table.start_frame(1);
-    (frames.image_decodes).place(
-        &frames.solver,
-        VIEW_SERIAL,
-        &mut frames.table,
-        &mut frames.primitives,
-    );
+    (frames.image_decodes).place(&frames.solver, VIEW_SERIAL, &mut frames.table, &mut frames.primitives);
     assert!(frames.image_decodes.requests().is_empty());
-    let uploads: Vec<_> = (frames.image_decodes.uploads.iter())
-        .map(|upload| upload.key)
-        .collect();
+    let uploads: Vec<_> = (frames.image_decodes.uploads.iter()).map(|upload| upload.key).collect();
     assert_eq!(uploads, [picture.build_key(0)]);
 }
 
 // Catches a picture in the decode margin that waits for its decode until it shows, which a scroll then meets as an empty
 // box, and a margin picture past the share that a scroll decodes again once it shows.
 #[test]
-fn a_picture_in_the_decode_margin_decodes_and_uploads_before_it_shows_and_draws_at_once_when_it_does()
- {
+fn a_picture_in_the_decode_margin_decodes_and_uploads_before_it_shows_and_draws_at_once_when_it_does() {
     let [whole, half] = [0, 1].map(|level| calculate_chain_bytes(PATTERN_SIZE, level) as u64);
     for drawn_limit in [MAX_DRAWN_BYTES, whole + half] {
         let mut frames = PictureFrames::new(TestArena::new());
@@ -295,12 +276,7 @@ fn a_picture_in_the_decode_margin_decodes_and_uploads_before_it_shows_and_draws_
                 height: 40,
                 ..build_encoded_picture(start, PNG)
             };
-            [
-                build_column_root(),
-                scroller,
-                picture(starts[0]),
-                picture(starts[1]),
-            ]
+            [build_column_root(), scroller, picture(starts[0]), picture(starts[1])]
         };
         let (slots, _) = frames.run(&build_frame(40));
         assert_eq!(slots.len(), 1);
@@ -325,13 +301,7 @@ fn held_levels_drop_at_the_third_frame_in_a_row_without_a_free_slot_and_at_the_1
     };
     let mut held = build_held();
     let [without_slot, pending] = [StagedStrips::WithoutSlot, StagedStrips::Pending];
-    for staged in [
-        without_slot,
-        without_slot,
-        pending,
-        without_slot,
-        without_slot,
-    ] {
+    for staged in [without_slot, without_slot, pending, without_slot, without_slot] {
         held.count_frame(staged);
     }
     assert!(held.levels.is_some());
@@ -445,8 +415,7 @@ fn twenty_keys_of_a_picture_of_11585_by_11585_ask_for_levels_whose_chains_stay_u
 // Catches new pictures ahead of the old ones that push the bytes of the View past its share, an old picture past the share
 // that its large image still serves, and an old picture whose share shrank that draws its box meanwhile.
 #[test]
-fn new_pictures_ahead_of_old_ones_move_the_old_ones_to_smaller_levels_drawn_from_their_large_images_meanwhile()
- {
+fn new_pictures_ahead_of_old_ones_move_the_old_ones_to_smaller_levels_drawn_from_their_large_images_meanwhile() {
     let [whole, half] = [0, 1].map(|level| calculate_chain_bytes(PATTERN_SIZE, level) as u64);
     let share = 2 * whole + half + 1;
     let mut frames = PictureFrames::new(TestArena::new());
@@ -458,9 +427,7 @@ fn new_pictures_ahead_of_old_ones_move_the_old_ones_to_smaller_levels_drawn_from
         frames.arena.write_bytes(offset, PNG);
     }
     let show = |offsets: &[u32]| -> Vec<UiElement> {
-        let pictures = offsets
-            .iter()
-            .map(|&offset| build_encoded_picture(offset, PNG));
+        let pictures = offsets.iter().map(|&offset| build_encoded_picture(offset, PNG));
         iter::once(build_column_root()).chain(pictures).collect()
     };
     let (first_slots, _) = frames.run(&show(&[old_a, old_b]));
@@ -477,10 +444,7 @@ fn new_pictures_ahead_of_old_ones_move_the_old_ones_to_smaller_levels_drawn_from
     let [new, old_a, old_b] = [0, 1, 2].map(|index| frames.build_picture(index));
     frames.table.start_frame(u64::MAX);
     for (picture, level) in [(new, 0), (old_a, 0), (old_b, 1)] {
-        assert_eq!(
-            frames.table.find_decoded(picture, level, level).need,
-            ImageNeed::Served
-        );
+        assert_eq!(frames.table.find_decoded(picture, level, level).need, ImageNeed::Served);
     }
 }
 
@@ -533,10 +497,7 @@ fn a_page_under_its_share_asks_for_the_levels_its_drawn_sizes_ask_for() {
     frames.table.start_frame(u64::MAX);
     for (index, level) in (0..).zip(0..4) {
         let picture = frames.build_picture(index);
-        assert_eq!(
-            frames.table.find_decoded(picture, 0, level).need,
-            ImageNeed::Served
-        );
+        assert_eq!(frames.table.find_decoded(picture, 0, level).need, ImageNeed::Served);
     }
 }
 
@@ -607,12 +568,7 @@ impl PictureFrames {
         self.frame += 1;
         self.table.start_frame(self.frame);
         let place = |frames: &mut Self| {
-            (frames.image_decodes).place(
-                &frames.solver,
-                VIEW_SERIAL,
-                &mut frames.table,
-                &mut frames.primitives,
-            );
+            (frames.image_decodes).place(&frames.solver, VIEW_SERIAL, &mut frames.table, &mut frames.primitives);
         };
         place(self);
         for request in self.image_decodes.take_requests() {
@@ -621,19 +577,9 @@ impl PictureFrames {
         place(self);
         for margin_picture in self.solver.margin_pictures() {
             let decodes = &mut self.image_decodes;
-            decodes.place_margin_picture(
-                &self.solver,
-                margin_picture,
-                VIEW_SERIAL,
-                &mut self.table,
-            );
+            decodes.place_margin_picture(&self.solver, margin_picture, VIEW_SERIAL, &mut self.table);
         }
-        (self.image_decodes).stage(
-            &self.solver,
-            &mut self.table,
-            &mut self.staging,
-            &mut self.primitives,
-        );
+        (self.image_decodes).stage(&self.solver, &mut self.table, &mut self.staging, &mut self.primitives);
         (self.image_decodes).stage_margin(&self.solver, &mut self.table, &mut self.staging);
         let staged = self.table.staged_bytes();
         (self.table).finish_frame(self.started + Duration::from_micros(self.now_us));
@@ -653,13 +599,7 @@ impl PictureFrames {
     fn solve(&mut self, elements: &[UiElement]) -> usize {
         let images = &mut self.images;
         (self.arena)
-            .capture_at(
-                &mut self.solver,
-                elements,
-                self.frame_bytes_used,
-                self.now_us,
-                images,
-            )
+            .capture_at(&mut self.solver, elements, self.frame_bytes_used, self.now_us, images)
             .unwrap();
         for decoded in self.images.take_inline_levels() {
             (self.image_decodes).keep_levels(decoded.id, decoded.levels);
@@ -708,12 +648,7 @@ impl PictureFrames {
         self.solve(elements);
         self.frame += 1;
         self.table.start_frame(self.frame);
-        (self.image_decodes).place(
-            &self.solver,
-            VIEW_SERIAL,
-            &mut self.table,
-            &mut self.primitives,
-        );
+        (self.image_decodes).place(&self.solver, VIEW_SERIAL, &mut self.table, &mut self.primitives);
         let requests = self.image_decodes.requests().iter();
         requests.map(|request| request.level).collect()
     }

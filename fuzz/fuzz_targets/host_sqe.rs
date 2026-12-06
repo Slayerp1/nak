@@ -49,22 +49,18 @@ mod sandbox {
             tail.min(u64::from(self.layout.frame_arena_size)) as u32
         }
 
-        pub(crate) fn read_sqes(
-            &self,
-            offset: u32,
-            count: u32,
-            readable_tail: u32,
-            out: &mut Vec<Sqe>,
-        ) -> bool {
+        pub(crate) fn read_sqes(&self, offset: u32, count: u32, readable_tail: u32, out: &mut Vec<Sqe>) -> bool {
             out.clear();
             let len = count.saturating_mul(size_of::<Sqe>() as u32);
-            let is_valid = offset & 7 == 0
-                && count <= MAX_SQES
-                && self.is_readable(offset, len, readable_tail);
+            let is_valid = offset & 7 == 0 && count <= MAX_SQES && self.is_readable(offset, len, readable_tail);
             if is_valid {
                 let start = offset as usize;
                 let bytes = &self.bytes[start..start + len as usize];
-                out.extend(bytes.chunks_exact(size_of::<Sqe>()).map(bytemuck::pod_read_unaligned::<Sqe>));
+                out.extend(
+                    bytes
+                        .chunks_exact(size_of::<Sqe>())
+                        .map(bytemuck::pod_read_unaligned::<Sqe>),
+                );
             }
             is_valid
         }

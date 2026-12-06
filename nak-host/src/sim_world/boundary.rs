@@ -33,11 +33,7 @@ impl BoundaryNet {
     }
 
     pub(super) fn take_call_tickets(&self) -> Vec<u64> {
-        self.take_sent()
-            .calls
-            .into_iter()
-            .map(|(ticket, _)| ticket)
-            .collect()
+        self.take_sent().calls.into_iter().map(|(ticket, _)| ticket).collect()
     }
 }
 

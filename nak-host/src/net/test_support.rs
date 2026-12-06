@@ -22,8 +22,7 @@ use nakd::{KeyFiles, ServeOptions, Server, ServerLimits, Site};
 use super::job::JobKind;
 use super::net_loop::Command;
 use super::{
-    CallRequest, LoadPayload, LoadResult, NetClient, RemoteAddress, RouteClaim, Transports,
-    WakeProxy, Worker,
+    CallRequest, LoadPayload, LoadResult, NetClient, RemoteAddress, RouteClaim, Transports, WakeProxy, Worker,
 };
 use crate::data_dir::tests::TempDir;
 use crate::pins::{HostPin, PinExpectation};
@@ -74,10 +73,7 @@ impl SentCommands {
         for command in self.commands.try_iter() {
             match command {
                 Command::Call {
-                    ticket,
-                    request,
-                    pin,
-                    ..
+                    ticket, request, pin, ..
                 } => {
                     sent.calls.push((ticket, *request));
                     sent.call_pins.push(pin);
@@ -134,12 +130,7 @@ impl LocalServer {
         Self::start_with_router(target, key, limits, nakd::Router::new())
     }
 
-    pub(crate) fn start_with_router(
-        target: &Path,
-        key: &[u8; 32],
-        limits: ServerLimits,
-        router: nakd::Router,
-    ) -> Self {
+    pub(crate) fn start_with_router(target: &Path, key: &[u8; 32], limits: ServerLimits, router: nakd::Router) -> Self {
         let keys = Self::create_key_dir();
         let key_path = keys.path.join("publisher.key");
         fs::write(&key_path, key).expect("write the publisher key");
@@ -183,15 +174,7 @@ impl LocalServer {
             server_key,
         };
         let limits = ServerLimits::default();
-        Self::launch(
-            target,
-            key,
-            keys,
-            files,
-            started,
-            limits,
-            nakd::Router::new(),
-        )
+        Self::launch(target, key, keys, files, started, limits, nakd::Router::new())
     }
 
     pub(crate) fn port(&self) -> u16 {
@@ -211,8 +194,7 @@ impl LocalServer {
     }
 
     pub(super) fn parse_link_at(&self, port: u16, route: &str) -> RemoteAddress {
-        RemoteAddress::parse(&format_link_at(port, route, Some(&self.publisher)))
-            .expect("a test link")
+        RemoteAddress::parse(&format_link_at(port, route, Some(&self.publisher))).expect("a test link")
     }
 
     fn create_key_dir() -> TempDir {
@@ -279,9 +261,7 @@ pub(crate) fn build_idle_client() -> NetClient {
 }
 
 pub(crate) fn wait_for_result(loads: &Receiver<LoadResult>) -> (u64, LoadPayload) {
-    let result = loads
-        .recv_timeout(LOAD_WAIT)
-        .expect("the network thread reports");
+    let result = loads.recv_timeout(LOAD_WAIT).expect("the network thread reports");
     (result.ticket, result.payload)
 }
 
@@ -335,10 +315,7 @@ pub(crate) fn build_pin(genesis: [u8; 32]) -> PinExpectation {
 }
 
 pub(crate) fn build_host_pin(genesis: [u8; 32]) -> HostPin {
-    HostPin {
-        genesis,
-        pinned_at: 0,
-    }
+    HostPin { genesis, pinned_at: 0 }
 }
 
 /// A path of 120 ms round trip between a client and a local server, on UDP and TCP at one port, without a cap of
@@ -389,8 +366,7 @@ impl Drop for DelayProxy {
     fn drop(&mut self) {
         self.is_stopped.store(true, Ordering::Relaxed);
         let front = (Ipv4Addr::LOCALHOST, self.port);
-        let _ =
-            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|waker| waker.send_to(&[], front));
+        let _ = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|waker| waker.send_to(&[], front));
         let _ = TcpStream::connect(front);
         for thread in self.threads.drain(..) {
             let _ = thread.join();
@@ -522,10 +498,7 @@ fn open_upstream(
 fn is_proxy_read_retry(kind: ErrorKind) -> bool {
     matches!(
         kind,
-        ErrorKind::WouldBlock
-            | ErrorKind::TimedOut
-            | ErrorKind::ConnectionReset
-            | ErrorKind::Interrupted
+        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionReset | ErrorKind::Interrupted
     )
 }
 
@@ -567,9 +540,7 @@ fn pump_bytes(from: &TcpStream, to: &TcpStream, earliest: Instant, is_stopped: A
     });
 }
 
-fn spawn_delay_line<T: Send + 'static>(
-    mut deliver: impl FnMut(T) + Send + 'static,
-) -> Sender<Delayed<T>> {
+fn spawn_delay_line<T: Send + 'static>(mut deliver: impl FnMut(T) + Send + 'static) -> Sender<Delayed<T>> {
     let (sender, items) = mpsc::channel::<Delayed<T>>();
     thread::spawn(move || {
         for delayed in items {

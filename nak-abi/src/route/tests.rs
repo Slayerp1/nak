@@ -20,15 +20,7 @@ fn a_route_splits_at_its_first_hash_then_at_the_first_question_mark_before_it_an
     ];
     for (route, path, query, fragment) in rows {
         let parts = split_route(route);
-        assert_eq!(
-            parts,
-            RouteParts {
-                path,
-                query,
-                fragment
-            },
-            "{route}"
-        );
+        assert_eq!(parts, RouteParts { path, query, fragment }, "{route}");
         assert_eq!(parts.to_string(), route);
     }
 }
@@ -45,11 +37,7 @@ fn a_slug_strips_only_when_it_heads_the_path_and_the_root_app_takes_every_path()
         ("", "", Some("/")),
     ];
     for (path, slug, expected) in rows {
-        assert_eq!(
-            strip_slug(path, slug),
-            expected,
-            "{path} with the slug {slug:?}"
-        );
+        assert_eq!(strip_slug(path, slug), expected, "{path} with the slug {slug:?}");
     }
 }
 
@@ -136,10 +124,7 @@ fn a_query_splits_on_ampersands_and_its_escapes_decode_with_a_stray_percent_kept
     assert_eq!(pairs, [("q", "a%20b"), ("flag", ""), ("x", "1=2")]);
     let mut out = [0u8; 16];
     assert_eq!(decode_percent("a%20b%2", &mut out), Some(&b"a b%2"[..]));
-    assert_eq!(
-        decode_percent("%e2%9C%93%zz", &mut out),
-        Some("\u{2713}%zz".as_bytes())
-    );
+    assert_eq!(decode_percent("%e2%9C%93%zz", &mut out), Some("\u{2713}%zz".as_bytes()));
     assert_eq!(decode_percent("longer-than-four", &mut [0; 4]), None);
 }
 
@@ -158,10 +143,6 @@ fn a_percent_encoded_text_keeps_the_unreserved_bytes_and_decodes_back_to_its_byt
         write_percent_encoded(&mut encoded, text.as_bytes()).unwrap();
         assert_eq!(encoded, expected, "{text}");
         let mut out = vec![0; encoded.len()];
-        assert_eq!(
-            decode_percent(&encoded, &mut out),
-            Some(text.as_bytes()),
-            "{text}"
-        );
+        assert_eq!(decode_percent(&encoded, &mut out), Some(text.as_bytes()), "{text}");
     }
 }

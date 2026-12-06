@@ -26,21 +26,13 @@ const SANS: [DelegationSan<'static>; 8] = [
 #[test]
 fn a_delegation_reads_back_every_field_and_matches_an_independent_encoding() {
     let windows: [(u64, u64, [&[u8]; 2]); 3] = [
-        (
-            NOV_2026,
-            LAST_UTC_TIME,
-            [b"261127000000Z", b"491231235959Z"],
-        ),
+        (NOV_2026, LAST_UTC_TIME, [b"261127000000Z", b"491231235959Z"]),
         (
             LEAP_DAY_2028_NOON,
             LAST_UTC_TIME + 1,
             [b"280229120000Z", b"20500101000000Z"],
         ),
-        (
-            0,
-            NO_EXPIRATION_SECS,
-            [b"700101000000Z", b"99991231235959Z"],
-        ),
+        (0, NO_EXPIRATION_SECS, [b"700101000000Z", b"99991231235959Z"]),
     ];
     for san_count in 1..=MAX_DELEGATION_SANS {
         for (not_before, not_after, texts) in windows {
@@ -59,26 +51,14 @@ fn a_delegation_reads_back_every_field_and_matches_an_independent_encoding() {
                 (parsed.serial, parsed.not_before, parsed.not_after),
                 (params.serial, not_before, not_after)
             );
-            assert_eq!(
-                (parsed.publisher_pubkey, parsed.server_pubkey),
-                (PUBLISHER, SERVER)
-            );
-            assert_eq!(
-                (parsed.publisher_sig, parsed.sans()),
-                (SIGNATURE, &SANS[..san_count])
-            );
+            assert_eq!((parsed.publisher_pubkey, parsed.server_pubkey), (PUBLISHER, SERVER));
+            assert_eq!((parsed.publisher_sig, parsed.sans()), (SIGNATURE, &SANS[..san_count]));
             let tbs = build_tbs_by_hand(&TbsParts::from_params(&params));
             assert_eq!(parsed.tbs_der, tbs.as_slice(), "{san_count} names");
             assert!(texts.iter().all(|text| contains(&cert, text)));
         }
     }
-    let longest = "a".repeat(MAX_DNS_LABEL_LEN)
-        + "."
-        + &"b".repeat(63)
-        + "."
-        + &"c".repeat(63)
-        + "."
-        + &"d".repeat(61);
+    let longest = "a".repeat(MAX_DNS_LABEL_LEN) + "." + &"b".repeat(63) + "." + &"c".repeat(63) + "." + &"d".repeat(61);
     let longest = [DelegationSan::Dns(&longest); MAX_DELEGATION_SANS];
     let mut longest_chain = vec![0; MAX_KEY_CHAIN_SIZE];
     longest_chain[..32].fill(1);
@@ -118,8 +98,7 @@ fn a_delegation_with_any_other_encoding_is_refused() {
             let mut tbs = [0; MAX_DELEGATION_TBS_LEN];
             let tbs_len = encode_delegation_tbs(&read, &mut tbs).unwrap();
             let mut encoded = [0; MAX_DELEGATION_CERT_LEN];
-            let len = encode_delegation_cert(&tbs[..tbs_len], &parsed.publisher_sig, &mut encoded)
-                .unwrap();
+            let len = encode_delegation_cert(&tbs[..tbs_len], &parsed.publisher_sig, &mut encoded).unwrap();
             assert_eq!(&encoded[..len], flipped.as_slice(), "bit {bit}");
         }
     }
@@ -148,16 +127,8 @@ fn a_delegation_with_any_other_encoding_is_refused() {
             long_tbs_length,
             DelegationError::Malformed,
         ),
-        (
-            "a TRUE other than 0xFF",
-            weak_boolean,
-            DelegationError::Malformed,
-        ),
-        (
-            "an uppercase DNS name",
-            upper,
-            DelegationError::InvalidDnsName,
-        ),
+        ("a TRUE other than 0xFF", weak_boolean, DelegationError::Malformed),
+        ("an uppercase DNS name", upper, DelegationError::InvalidDnsName),
     ];
     for (name, der, expected) in patched {
         assert_eq!(parse_delegation_cert(&der).err(), Some(expected), "{name}");
@@ -169,11 +140,7 @@ fn a_delegation_with_any_other_encoding_is_refused() {
     let basic_constraints = build_der(0x06, &[0x55, 0x1D, 0x13]);
     let unknown = build_der(
         TAG_SEQUENCE,
-        &[
-            basic_constraints,
-            build_der(TAG_OCTET_STRING, &[TAG_SEQUENCE, 0x00]),
-        ]
-        .concat(),
+        &[basic_constraints, build_der(TAG_OCTET_STRING, &[TAG_SEQUENCE, 0x00])].concat(),
     );
     let rows: [(&str, TbsParts, DelegationError); 16] = [
         (
@@ -317,23 +284,13 @@ fn a_delegation_with_any_other_encoding_is_refused() {
         let tbs = build_tbs_by_hand(&parts);
         let mut der = [0; MAX_DELEGATION_CERT_LEN];
         let len = encode_delegation_cert(&tbs, &SIGNATURE, &mut der).unwrap();
-        assert_eq!(
-            parse_delegation_cert(&der[..len]).err(),
-            Some(expected),
-            "{name}"
-        );
+        assert_eq!(parse_delegation_cert(&der[..len]).err(), Some(expected), "{name}");
     }
 }
 
 #[test]
 fn a_dns_name_of_a_delegation_is_lowercase_ldh_that_does_not_read_as_an_address() {
-    for name in [
-        "localhost",
-        "nak-labs.org",
-        "xn--bcher-kva.example",
-        "a-b.c0",
-        "x",
-    ] {
+    for name in ["localhost", "nak-labs.org", "xn--bcher-kva.example", "a-b.c0", "x"] {
         assert_eq!(validate_dns_name(name), Ok(()), "{name}");
     }
     let too_long = "a.".repeat(126) + "bc";
@@ -356,11 +313,7 @@ fn a_dns_name_of_a_delegation_is_lowercase_ldh_that_does_not_read_as_an_address(
         too_long.as_str(),
         long_label.as_str(),
     ] {
-        assert_eq!(
-            validate_dns_name(name),
-            Err(DelegationError::InvalidDnsName),
-            "{name}"
-        );
+        assert_eq!(validate_dns_name(name), Err(DelegationError::InvalidDnsName), "{name}");
     }
 }
 
@@ -430,16 +383,9 @@ fn build_tbs_by_hand(parts: &TbsParts) -> Vec<u8> {
     );
     let spki = build_der(
         TAG_SEQUENCE,
-        &[
-            ed25519.clone(),
-            build_der(0x03, &[&[0][..], &SERVER[..]].concat()),
-        ]
-        .concat(),
+        &[ed25519.clone(), build_der(0x03, &[&[0][..], &SERVER[..]].concat())].concat(),
     );
-    let extensions = build_der(
-        TAG_EXTENSIONS,
-        &build_der(TAG_SEQUENCE, &parts.extensions.concat()),
-    );
+    let extensions = build_der(TAG_EXTENSIONS, &build_der(TAG_SEQUENCE, &parts.extensions.concat()));
     let fields = [
         build_der(0xA0, &build_der(TAG_INTEGER, &[2])),
         parts.serial.clone(),
@@ -499,7 +445,5 @@ fn find(haystack: &[u8], needle: &[u8]) -> usize {
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+    haystack.windows(needle.len()).any(|window| window == needle)
 }

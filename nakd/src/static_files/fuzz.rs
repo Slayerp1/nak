@@ -21,17 +21,10 @@ pub(crate) fn check_static_path(text: &str) {
         let name = name.to_str().unwrap();
         assert!(!name.starts_with('.') && !name.contains(['\\', ':', '~', '\0']));
         assert!(!name.ends_with(['.', ' ']));
-        assert!(
-            !is_device(name),
-            "{raw:?} is accepted with the device {name:?}"
-        );
+        assert!(!is_device(name), "{raw:?} is accepted with the device {name:?}");
         count += 1;
     }
-    assert_eq!(
-        count,
-        raw[1..].split('/').count(),
-        "{raw:?} folds into {path:?}"
-    );
+    assert_eq!(count, raw[1..].split('/').count(), "{raw:?} folds into {path:?}");
     let last = raw.rsplit('/').next().unwrap();
     assert!(!is_forbidden_file_name(last));
     let upper = last.to_uppercase();

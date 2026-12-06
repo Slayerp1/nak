@@ -449,11 +449,7 @@ impl SectionLayout {
         if !is_page_multiple_in(h.stack_size, OS_PAGE_SIZE, MAX_STACK_SIZE) {
             return Err(HeaderError::InvalidStackSize(h.stack_size));
         }
-        if !is_page_multiple_in(
-            h.frame_arena_size,
-            MIN_FRAME_ARENA_SIZE,
-            MAX_FRAME_ARENA_SIZE,
-        ) {
+        if !is_page_multiple_in(h.frame_arena_size, MIN_FRAME_ARENA_SIZE, MAX_FRAME_ARENA_SIZE) {
             return Err(HeaderError::InvalidFrameArenaSize(h.frame_arena_size));
         }
         if !is_page_multiple_in(h.heap_size, 0, MAX_HEAP_SIZE) {
@@ -467,8 +463,7 @@ impl SectionLayout {
         let data_offset = align_up(rodata_end + OS_PAGE_SIZE, SHARED_SECTION_ALIGN);
         let data_bss_size = h.data_size + h.bss_size;
         let data_bss_end = data_offset + align_up(data_bss_size, OS_PAGE_SIZE);
-        let frame_arena_offset =
-            align_up(data_bss_end + SHARED_SECTION_ALIGN, SHARED_SECTION_ALIGN);
+        let frame_arena_offset = align_up(data_bss_end + SHARED_SECTION_ALIGN, SHARED_SECTION_ALIGN);
         let frame_arena_end = frame_arena_offset + h.frame_arena_size;
         let heap_offset = align_up(frame_arena_end + SHARED_SECTION_ALIGN, SHARED_SECTION_ALIGN);
 
@@ -509,10 +504,7 @@ pub const fn is_forbidden_metadata_char(ch: char) -> bool {
 }
 
 /// The text of `bytes` when it holds 1 to `max_len` bytes of UTF-8 with no character `is_forbidden_metadata_char` rejects.
-pub const fn validate_metadata_str(
-    bytes: &[u8],
-    max_len: usize,
-) -> Result<&str, MetadataTextError> {
+pub const fn validate_metadata_str(bytes: &[u8], max_len: usize) -> Result<&str, MetadataTextError> {
     if bytes.is_empty() {
         return Err(MetadataTextError::Empty);
     }
@@ -577,8 +569,7 @@ pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError
         });
     }
     // Every end is at most `bytes.len()`, so the casts are exact
-    let (code_end, rodata_end, payload_end) =
-        (code_end as usize, rodata_end as usize, payload_end as usize);
+    let (code_end, rodata_end, payload_end) = (code_end as usize, rodata_end as usize, payload_end as usize);
     let trailing_tlv = &bytes[payload_end..];
     let metadata = parse_trailing_tlv(trailing_tlv)?;
     Ok(NakEnvelope {
@@ -669,9 +660,7 @@ pub fn strip_sym_tag<'a>(table: &'a [u8], signature: &[u8; 64]) -> Option<&'a [u
             .0
             .iter()
             .zip(&signature[..SYM_TAG_SIZE])
-            .all(|(pair, &byte)| {
-                *pair == [encode_hex_nibble(byte >> 4), encode_hex_nibble(byte & 0xF)]
-            });
+            .all(|(pair, &byte)| *pair == [encode_hex_nibble(byte >> 4), encode_hex_nibble(byte & 0xF)]);
     is_this_build.then_some(body)
 }
 
@@ -807,19 +796,13 @@ const _: () = {
         }
         Err(_) => panic!("worst-case header must pass validation"),
     }
-    let no_rodata = NakHeader {
-        data_size: 4,
-        ..base
-    };
+    let no_rodata = NakHeader { data_size: 4, ..base };
     let rodata_to_64k = NakHeader {
         rodata_size: 0xC000,
         data_size: 4,
         ..base
     };
-    let no_data_bss = NakHeader {
-        rodata_size: 4,
-        ..base
-    };
+    let no_data_bss = NakHeader { rodata_size: 4, ..base };
     let edges = [no_rodata, rodata_to_64k, no_data_bss];
     let mut i = 0;
     while i < edges.len() {

@@ -101,11 +101,7 @@ impl StreamFeed {
         };
         let memory = state.memory.split_off(bytes.len());
         let is_last = state.chunks.is_empty() && state.tail.is_empty() && state.is_writer_gone;
-        Some(DrainedChunk {
-            bytes,
-            memory,
-            is_last,
-        })
+        Some(DrainedChunk { bytes, memory, is_last })
     }
 
     pub(crate) fn queued_len(&self) -> usize {

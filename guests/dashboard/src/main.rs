@@ -2,8 +2,7 @@
 #![no_main]
 
 use nak_sdk::{
-    Frame, MB, Style, TextBuffer, Tone, Ui, Variant, WatchEntry, heap_alloc_slice, id, item_id,
-    item_index, nak_main,
+    Frame, MB, Style, TextBuffer, Tone, Ui, Variant, WatchEntry, heap_alloc_slice, id, item_id, item_index, nak_main,
 };
 
 const DEFAULT_CARD_COUNT: u32 = 10_000;
@@ -148,9 +147,7 @@ impl MasonryLayout {
         let mut lane_tops = [0u32; MAX_LANES];
         self.last_in_lane = [u32::MAX; MAX_LANES];
         for index in 0..card_count {
-            let lane = (0..lane_count)
-                .min_by_key(|&lane| lane_tops[lane])
-                .unwrap_or(0);
+            let lane = (0..lane_count).min_by_key(|&lane| lane_tops[lane]).unwrap_or(0);
             self.tops[index as usize] = lane_tops[lane];
             self.lanes[index as usize] = lane as u8;
             self.last_in_lane[lane] = index;
@@ -203,10 +200,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     let step = app.step;
     let masonry = app.layout == Layout::Masonry;
     ui.container(ui.style_page(), |ui| {
-        let page = Style::new()
-            .expand_w()
-            .pad_xy(PAGE_PADDING, 0)
-            .pad_bottom(PAGE_PADDING);
+        let page = Style::new().expand_w().pad_xy(PAGE_PADDING, 0).pad_bottom(PAGE_PADDING);
         ui.container(page, |ui| {
             write_bar(ui, app);
             if app.is_virtual {
@@ -264,9 +258,7 @@ fn parse_card_count(text: &str) -> Option<u32> {
         if !byte.is_ascii_digit() {
             return None;
         }
-        acc = acc
-            .saturating_mul(10)
-            .saturating_add(u32::from(byte - b'0'));
+        acc = acc.saturating_mul(10).saturating_add(u32::from(byte - b'0'));
     }
     (acc > 0).then_some(acc)
 }
@@ -289,11 +281,7 @@ fn write_u32_into_count_text(count_text: &mut TextBuffer<COUNT_FIELD_BYTES>, mut
 
 fn write_bar(ui: &mut Ui, app: &mut App) {
     let theme = ui.theme;
-    let bar = Style::new()
-        .sticky_y()
-        .expand_w()
-        .bg(theme.bg)
-        .takes_pointer();
+    let bar = Style::new().sticky_y().expand_w().bg(theme.bg).takes_pointer();
     ui.container(bar, |ui| {
         ui.element(Style::new().h(BAR_TOP_PADDING));
         let row = Style::new()
@@ -330,23 +318,14 @@ fn write_bar(ui: &mut Ui, app: &mut App) {
     });
 }
 
-fn prepare_virtual_board(
-    app: &mut App,
-    frame: &Frame,
-    [viewport_w, viewport_h]: [u16; 2],
-    board: Option<&WatchEntry>,
-) {
+fn prepare_virtual_board(app: &mut App, frame: &Frame, [viewport_w, viewport_h]: [u16; 2], board: Option<&WatchEntry>) {
     let page_w = u32::from(viewport_w).saturating_sub(2 * u32::from(PAGE_PADDING));
     let width = board.map_or(page_w, |entry| entry.w);
     match app.layout {
         Layout::Grid => {
             let cols = ((width + u32::from(BOARD_GAP)) / CARD_STRIDE).max(1);
             let rows = app.card_count.div_ceil(cols);
-            let old_cols = if app.grid_cols == 0 {
-                cols
-            } else {
-                app.grid_cols
-            };
+            let old_cols = if app.grid_cols == 0 { cols } else { app.grid_cols };
             let view_h = u32::from(viewport_h);
             let range = calculate_grid_rows(board, app.grid_rows, rows, old_cols, cols, view_h);
             app.grid_rows = range;

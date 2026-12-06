@@ -132,11 +132,7 @@ pub fn split_route(route: &str) -> RouteParts<'_> {
         Some((path, query)) => (path, Some(query)),
         None => (rest, None),
     };
-    RouteParts {
-        path,
-        query,
-        fragment,
-    }
+    RouteParts { path, query, fragment }
 }
 
 /// The path after `/<slug>`, or `None` when `/<slug>` is not followed by the end of the path or a `/`. An empty slug,
@@ -208,9 +204,9 @@ pub fn write_percent_encoded(out: &mut impl fmt::Write, bytes: &[u8]) -> fmt::Re
 fn is_dot_segment(segment: &str) -> bool {
     let is_dot = |part: &str| part == "." || part.eq_ignore_ascii_case("%2e");
     is_dot(segment)
-        || [1, 3].into_iter().any(|at| {
-            segment.get(..at).is_some_and(is_dot) && segment.get(at..).is_some_and(is_dot)
-        })
+        || [1, 3]
+            .into_iter()
+            .any(|at| segment.get(..at).is_some_and(is_dot) && segment.get(at..).is_some_and(is_dot))
 }
 
 fn read_hex_pair(pair: &[u8]) -> Option<u8> {

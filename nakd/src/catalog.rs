@@ -12,8 +12,7 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
 use nak_abi::nak_file::{
-    MAX_IMAGE_SIZE, MAX_SYM_SIZE, NAK_FILE_SUFFIX, NakHeader, SYM_FILE_SUFFIX, parse_nak_envelope,
-    strip_sym_tag,
+    MAX_IMAGE_SIZE, MAX_SYM_SIZE, NAK_FILE_SUFFIX, NakHeader, SYM_FILE_SUFFIX, parse_nak_envelope, strip_sym_tag,
 };
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::wire::{MAX_CATALOG_SIZE, is_valid_slug};
@@ -49,8 +48,7 @@ impl Catalog {
         publisher: &PublisherIdentity,
         notices: &mut Vec<String>,
     ) -> Result<Self, String> {
-        let entries =
-            fs::read_dir(dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
+        let entries = fs::read_dir(dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
         let mut files = Vec::new();
         for entry in entries {
             let path = entry
@@ -97,8 +95,8 @@ impl Catalog {
         notices: &mut Vec<String>,
     ) -> Result<Self, String> {
         let stem = read_single_file_stem(path)?;
-        let app = read_app(path, "", notices)
-            .map_err(|reason| format!("cannot serve {stem}{NAK_FILE_SUFFIX}: {reason}"))?;
+        let app =
+            read_app(path, "", notices).map_err(|reason| format!("cannot serve {stem}{NAK_FILE_SUFFIX}: {reason}"))?;
         Self::build(vec![app], publisher)
     }
 
@@ -215,15 +213,8 @@ pub(crate) fn read_single_file_stem(path: &Path) -> Result<&str, String> {
 /// Matches Windows reserved device names on the prefix before the first `.` after trimming trailing spaces and dots
 /// (matching Go `filepath.IsLocal` and CPython `ntpath.isreserved`).
 pub(crate) fn is_windows_device_name(name: &str) -> bool {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches([' ', '.']);
-    if DEVICE_NAMES
-        .iter()
-        .any(|device| stem.eq_ignore_ascii_case(device))
-    {
+    let stem = name.split('.').next().unwrap_or_default().trim_end_matches([' ', '.']);
+    if DEVICE_NAMES.iter().any(|device| stem.eq_ignore_ascii_case(device)) {
         return true;
     }
     let (Some(prefix), Some(number)) = (stem.get(..3), stem.get(3..)) else {
@@ -272,9 +263,7 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let stem = file_name
-        .strip_suffix(NAK_FILE_SUFFIX)
-        .unwrap_or(&file_name);
+    let stem = file_name.strip_suffix(NAK_FILE_SUFFIX).unwrap_or(&file_name);
     let sym_path = path.with_file_name(format!("{stem}{SYM_FILE_SUFFIX}"));
     let symbols = match sym_path.is_file() {
         false => None,

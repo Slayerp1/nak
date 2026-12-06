@@ -49,8 +49,7 @@ pub(crate) fn play_sqes(data: &[u8]) -> bool {
     }
     let frame_bytes_used = u32::from(u16::from_le_bytes([*tail_low, *tail_high])) * 8;
     let budget = layout.frame_arena_size / 4;
-    let host_input_bytes =
-        (u32::from(u16::from_le_bytes([*input_low, *input_high])) * 8).min(budget);
+    let host_input_bytes = (u32::from(u16::from_le_bytes([*input_low, *input_high])) * 8).min(budget);
     let sqe_offset = match place % 4 {
         0 => layout.data_offset,
         1 => layout.rodata_offset,
@@ -76,11 +75,7 @@ pub(crate) fn play_sqes(data: &[u8]) -> bool {
     for entry in list.iter_mut() {
         let sqe = entry.sqe;
         let [path_len, meta_len] = calculate_copied_lens(&sqe);
-        let send_len = if sends_request(&sqe) {
-            sqe.send_len as usize
-        } else {
-            0
-        };
+        let send_len = if sends_request(&sqe) { sqe.send_len as usize } else { 0 };
         let copies = [
             (sqe.path_ptr, path_len, entry.path),
             (sqe.meta_ptr, meta_len, entry.meta),

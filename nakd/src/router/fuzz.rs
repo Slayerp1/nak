@@ -14,10 +14,7 @@ pub(crate) fn check_route(text: &str) {
             .query("/users/:id/files/*rest", reply)
             .query("/static/x", reply)
             .query("/*all", reply)
-            .app(
-                "hello",
-                Router::new().query("/:a/:b", reply).query("/a/*", reply),
-            )
+            .app("hello", Router::new().query("/:a/:b", reply).query("/a/*", reply))
     });
     let (slug, route) = text.split_once('\n').unwrap_or(("", text));
     if let Some(found) = router.find_route(CallOp::Query, slug, route) {

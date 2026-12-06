@@ -6,16 +6,12 @@ use std::time::{Duration, SystemTime};
 
 use quinn_proto::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn_proto::{
-    BloomTokenLog, ClientConfig, IdleTimeout, ServerConfig, TokenLog, TokenReuseError,
-    TransportConfig, VarInt,
+    BloomTokenLog, ClientConfig, IdleTimeout, ServerConfig, TokenLog, TokenReuseError, TransportConfig, VarInt,
 };
 
 use nak_abi::wire::{MAX_STREAM_CHUNK_LEN, MUX_INITIAL_REQ_STREAM_CREDIT, MUX_MAX_STREAMS};
 
-use crate::{
-    Clock, IDLE_TIMEOUT, ServerSessionStore, build_client_quic_tls_config,
-    build_server_quic_tls_config,
-};
+use crate::{Clock, IDLE_TIMEOUT, ServerSessionStore, build_client_quic_tls_config, build_server_quic_tls_config};
 
 /// Unacknowledged send window of a server connection until its handshake completes, and its floor after that.
 pub const MIN_SERVER_SEND_WINDOW: u64 = 2 << 20;
@@ -30,8 +26,7 @@ const TOKEN_USES_PER_SHARD: u64 = 200_000;
 /// Unacknowledged send window of a client connection, so an upload of 16 MiB leaves in one round trip with room for the
 /// other requests of its Views.
 const CLIENT_SEND_WINDOW: u64 = 64 << 20;
-const RING_HOLDS_INITIAL_SUITE: &str =
-    "ring provider includes TLS13_AES_128_GCM_SHA256 for QUIC Initial packets";
+const RING_HOLDS_INITIAL_SUITE: &str = "ring provider includes TLS13_AES_128_GCM_SHA256 for QUIC Initial packets";
 
 pub fn build_server_quic_config(
     cert_der: Vec<u8>,
@@ -125,12 +120,7 @@ impl ShardedTokenLog {
 }
 
 impl TokenLog for ShardedTokenLog {
-    fn check_and_insert(
-        &self,
-        nonce: u128,
-        issued: SystemTime,
-        lifetime: Duration,
-    ) -> Result<(), TokenReuseError> {
+    fn check_and_insert(&self, nonce: u128, issued: SystemTime, lifetime: Duration) -> Result<(), TokenReuseError> {
         // `quinn-proto` keeps the low 64 bits of the random nonce in the filter, so the shard reads the high 64
         let shard = ((nonce >> 64) as u64 % self.shards.len() as u64) as usize;
         self.shards[shard].check_and_insert(nonce, issued, lifetime)

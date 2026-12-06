@@ -126,9 +126,7 @@ fn main() -> ExitCode {
             run(options, has_display_filter, timer)
         }
         Err(error) => {
-            report_error(&error.to_string(), |has_colors| {
-                format_usage_error(&error, has_colors)
-            });
+            report_error(&error.to_string(), |has_colors| format_usage_error(&error, has_colors));
             return ExitCode::from(USAGE_EXIT_CODE);
         }
     };
@@ -144,11 +142,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(
-    mut options: Options,
-    has_display_filter: bool,
-    mut timer: StartupTimer,
-) -> Result<(), String> {
+fn run(mut options: Options, has_display_filter: bool, mut timer: StartupTimer) -> Result<(), String> {
     if options.uses_interpreter {
         sandbox::request_interpreter();
     }
@@ -161,15 +155,10 @@ fn run(
     let (mut shell, resolved_dir) = match address {
         None => (Shell::new(View::from_page(HostPage::Home)), None),
         Some(ViewAddress::Page(page)) => (Shell::new(View::from_page(page)), None),
-        Some(ViewAddress::Guest(GuestAddress::File { path, .. })) => {
-            (Shell::new(open_guest(&path, &mut timer)?), None)
-        }
+        Some(ViewAddress::Guest(GuestAddress::File { path, .. })) => (Shell::new(open_guest(&path, &mut timer)?), None),
         Some(ViewAddress::Guest(GuestAddress::Remote(remote))) => {
             let data_dir = resolve_data_dir(options.data_dir.as_deref());
-            (
-                Shell::open_remote(remote, data_dir.as_ref()),
-                Some(data_dir),
-            )
+            (Shell::open_remote(remote, data_dir.as_ref()), Some(data_dir))
         }
     };
 
@@ -239,9 +228,7 @@ fn run_screenshot(
         None => View::from_page(HostPage::Home),
         Some(ViewAddress::Page(page)) => View::from_page(page),
         Some(ViewAddress::Guest(GuestAddress::File { path, .. })) => open_guest(&path, &mut timer)?,
-        Some(ViewAddress::Guest(GuestAddress::Remote(remote))) => {
-            View::open_remote(remote, &net, &mut pins)
-        }
+        Some(ViewAddress::Guest(GuestAddress::Remote(remote))) => View::open_remote(remote, &net, &mut pins),
     };
     let validation = cfg!(debug_assertions);
     let name_of_gpu = options.name_of_gpu.as_deref();
@@ -254,15 +241,7 @@ fn run_screenshot(
     wait_for_load(&mut view, &loads, &mut pins);
     let size = options.page_size.unwrap_or(DEFAULT_PAGE_SIZE);
     let scale_permille = options.scale_permille.unwrap_or(DEFAULT_SCALE_PERMILLE);
-    write_screenshot(
-        &mut view,
-        &mut base,
-        &settings,
-        &loads,
-        size,
-        scale_permille,
-        png_path,
-    )
+    write_screenshot(&mut view, &mut base, &settings, &loads, size, scale_permille, png_path)
 }
 
 fn create_vulkan_base(
@@ -273,7 +252,9 @@ fn create_vulkan_base(
 ) -> Result<VulkanBase, RendererError> {
     let base = VulkanBase::create(validation, name_of_gpu, timer);
     if has_display_filter && matches!(base, Err(RendererError::NoSuitableGpu { .. })) {
-        // @SAFETY The variable removed is the one prepare set before VK_LOADER_LAYERS_DISABLE, and unsetenv moves only the entries after it, which only the loader reads and only on this thread. Windows also locks its environment block, and glibc from 2.41 keeps getenv safe against unsetenv
+        // @SAFETY The variable removed is the one prepare set before VK_LOADER_LAYERS_DISABLE, and unsetenv moves only
+        // the entries after it, which only the loader reads and only on this thread. Windows also locks its environment
+        // block, and glibc from 2.41 keeps getenv safe against unsetenv
         unsafe { os::startup::remove_driver_filter() };
         return VulkanBase::create(validation, name_of_gpu, timer);
     }
@@ -304,7 +285,8 @@ fn read_settings(data_dir: Option<DataDir>) -> SettingsState {
 }
 
 fn open_guest(path: &Path, timer: &mut StartupTimer) -> Result<View, String> {
-    // @PERF The 4 GB reservation runs before the Vulkan worker exists, so on Linux the loader's page faults never wait on mmap_lock behind it
+    // @PERF The 4 GB reservation runs before the Vulkan worker exists, so on Linux the loader's page faults
+    // never wait on mmap_lock behind it
     let view = View::open_file(path, ROOT_ROUTE)?;
     timer.mark("verified");
     Ok(view)
@@ -312,8 +294,7 @@ fn open_guest(path: &Path, timer: &mut StartupTimer) -> Result<View, String> {
 
 fn write_frame_log(path: &Path, app: &mut App) -> Result<(), String> {
     let records = app.take_frame_log().unwrap_or_default();
-    fs::write(path, format_frame_log(&records))
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))
+    fs::write(path, format_frame_log(&records)).map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
 #[rustfmt::skip]
@@ -374,32 +355,18 @@ impl fmt::Display for UsageError {
                 name_of_flag,
                 value,
                 choices,
-            } => write!(
-                f,
-                "{name_of_flag} takes {choices}, got '{}'",
-                value.display()
-            ),
-            Self::SecondAddress(arg) => write!(
-                f,
-                "nak opens one address, and '{}' starts a second",
-                arg.display()
-            ),
+            } => write!(f, "{name_of_flag} takes {choices}, got '{}'", value.display()),
+            Self::SecondAddress(arg) => write!(f, "nak opens one address, and '{}' starts a second", arg.display()),
             Self::RepeatedFlag(name_of_flag) => write!(f, "{name_of_flag} is given twice"),
             Self::RegistrationWithArguments(name_of_flag) => {
                 write!(f, "{name_of_flag} takes no other arguments")
             }
             Self::UnsafeAddress(arg) => {
-                write!(
-                    f,
-                    "the address {arg:?} holds a quote or a control character"
-                )
+                write!(f, "the address {arg:?} holds a quote or a control character")
             }
             Self::SizeWithoutScreenshot => f.write_str("--size works only with --screenshot"),
             Self::WindowFlagWithScreenshot(name_of_flag) => {
-                write!(
-                    f,
-                    "{name_of_flag} needs a window, and --screenshot opens none"
-                )
+                write!(f, "{name_of_flag} needs a window, and --screenshot opens none")
             }
         }
     }
@@ -436,9 +403,7 @@ struct Flag {
 
 impl Flag {
     fn calculate_width(&self) -> usize {
-        let placeholder_width = self
-            .placeholder
-            .map_or(0, |placeholder| placeholder.len() + 1);
+        let placeholder_width = self.placeholder.map_or(0, |placeholder| placeholder.len() + 1);
         self.name.len() + placeholder_width
     }
 }
@@ -452,26 +417,23 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, UsageError> {
     let mut first_error = None;
     while let Some(arg) = args.next() {
         let result = if arg == "--" {
-            // @SECURITY The registered open commands put the file or link after this sentinel, so a crafted link reaches nothing but the address
+            // @SECURITY The registered open commands put the file or link after this sentinel, so a crafted link
+            // reaches nothing but the address
             let slot = match options.address {
                 Some(_) => Err(UsageError::SecondAddress(arg)),
                 None => Ok(()),
             };
-            args.by_ref().fold(slot, |result, arg| {
-                result.and(place_address(&mut options.address, arg))
-            })
+            args.by_ref()
+                .fold(slot, |result, arg| result.and(place_address(&mut options.address, arg)))
         } else if !is_flag(&arg) {
             place_address(&mut options.address, arg)
         } else if let Some(flag) = find_flag(&arg) {
-            let value = flag
-                .placeholder
-                .and_then(|_| args.next_if(|next| !is_flag(next)));
+            let value = flag.placeholder.and_then(|_| args.next_if(|next| !is_flag(next)));
             if given_flags.contains(&flag.id) {
                 Err(UsageError::RepeatedFlag(flag.name))
             } else {
                 given_flags.push(flag.id);
-                apply_flag(flag, value, is_alone, &mut options)
-                    .map(|chosen| action = action.take().or(chosen))
+                apply_flag(flag, value, is_alone, &mut options).map(|chosen| action = action.take().or(chosen))
             }
         } else {
             Err(UsageError::UnknownFlag {
@@ -576,13 +538,16 @@ fn apply_flag(
         FlagId::Screenshot => options.screenshot = Some(PathBuf::from(value?)),
         FlagId::Size => {
             let value = value?;
-            options.page_size = Some(value.to_str().and_then(PageSize::parse).ok_or(
-                UsageError::InvalidValue {
-                    name_of_flag: flag.name,
-                    value,
-                    choices: PAGE_SIZES,
-                },
-            )?);
+            options.page_size = Some(
+                value
+                    .to_str()
+                    .and_then(PageSize::parse)
+                    .ok_or(UsageError::InvalidValue {
+                        name_of_flag: flag.name,
+                        value,
+                        choices: PAGE_SIZES,
+                    })?,
+            );
         }
         FlagId::Scale => {
             let value = value?;
@@ -607,9 +572,9 @@ fn apply_flag(
 }
 
 fn find_flag(arg: &OsStr) -> Option<&'static Flag> {
-    FLAGS.iter().find(|flag| {
-        arg == flag.name || flag.short_name.is_some_and(|short_name| arg == short_name)
-    })
+    FLAGS
+        .iter()
+        .find(|flag| arg == flag.name || flag.short_name.is_some_and(|short_name| arg == short_name))
 }
 
 fn suggest_flag(arg: &OsStr) -> Option<&'static str> {
@@ -666,11 +631,7 @@ fn supports_colors(stream: &impl IsTerminal) -> bool {
 }
 
 fn format_help(has_colors: bool) -> String {
-    let mut help = format!(
-        "{}\n{DESCRIPTION}\n\n{}",
-        format_version(),
-        format_usage(has_colors)
-    );
+    let mut help = format!("{}\n{DESCRIPTION}\n\n{}", format_version(), format_usage(has_colors));
     let width = FLAGS.iter().map(Flag::calculate_width).max().unwrap_or(0);
     let mut section = "";
     for flag in &FLAGS {
@@ -780,10 +741,7 @@ mod tests {
             parse(&["hello.nak", "--", "other.nak"]),
             Err(UsageError::SecondAddress(_))
         ));
-        assert!(matches!(
-            parse(&["hello.nak", "--"]),
-            Err(UsageError::SecondAddress(_))
-        ));
+        assert!(matches!(parse(&["hello.nak", "--"]), Err(UsageError::SecondAddress(_))));
         assert!(matches!(
             parse(&["--", "nak://host/app\" --gpu \"x"]),
             Err(UsageError::UnsafeAddress(_))
@@ -804,36 +762,23 @@ mod tests {
             parse(&["--gpu", "--measure-startup"]),
             Err(UsageError::MissingValue("--gpu"))
         ));
-        assert!(matches!(
-            parse(&["-x"]),
-            Err(UsageError::UnknownFlag { .. })
-        ));
+        assert!(matches!(parse(&["-x"]), Err(UsageError::UnknownFlag { .. })));
     }
 
     #[test]
     fn the_data_dir_flag_needs_a_path() {
-        assert!(matches!(
-            parse(&["--data-dir", ""]),
-            Err(UsageError::MissingValue(_))
-        ));
-        assert!(matches!(
-            parse(&["--data-dir"]),
-            Err(UsageError::MissingValue(_))
-        ));
+        assert!(matches!(parse(&["--data-dir", ""]), Err(UsageError::MissingValue(_))));
+        assert!(matches!(parse(&["--data-dir"]), Err(UsageError::MissingValue(_))));
         let options = expect_options(&["--data-dir", "profile", "hello.nak"]);
         assert_eq!(options.data_dir, Some(PathBuf::from("profile")));
         assert_eq!(options.address, Some(OsString::from("hello.nak")));
     }
 
-    // Catches a frame log file or a resize run that the parser drops, a resize run that takes the address as its value, a frame log with no file, and a second frame log that replaces the first.
+    // Catches a frame log file or a resize run that the parser drops, a resize run that takes the address as its
+    // value, a frame log with no file, and a second frame log that replaces the first.
     #[test]
     fn the_frame_log_takes_one_file_and_the_resize_run_takes_no_value() {
-        let options = expect_options(&[
-            "--frame-log",
-            "frames.tsv",
-            "--measure-resize",
-            "dashboard.nak",
-        ]);
+        let options = expect_options(&["--frame-log", "frames.tsv", "--measure-resize", "dashboard.nak"]);
         assert_eq!(options.frame_log, Some(PathBuf::from("frames.tsv")));
         assert!(options.measure_resize);
         assert_eq!(options.address, Some(OsString::from("dashboard.nak")));
@@ -847,11 +792,11 @@ mod tests {
         ));
     }
 
-    // Catches a page size with a zero side, a missing side or a side past u16 that the parser takes, and a page size or a window flag that a screenshot run drops without a word
+    // Catches a page size with a zero side, a missing side or a side past u16 that the parser takes, and a page
+    // size or a window flag that a screenshot run drops without a word
     #[test]
     fn a_screenshot_takes_a_page_size_and_refuses_the_flags_of_a_window() {
-        let options =
-            expect_options(&["--screenshot", "page.png", "--size", "640x480", "hello.nak"]);
+        let options = expect_options(&["--screenshot", "page.png", "--size", "640x480", "hello.nak"]);
         assert_eq!(options.screenshot, Some(PathBuf::from("page.png")));
         assert_eq!(
             options.page_size,
@@ -888,12 +833,7 @@ mod tests {
     // and an image with a side of 0 pixels
     #[test]
     fn a_window_and_a_screenshot_take_a_display_scale_from_a_quarter_to_ten() {
-        for (factor, permille) in [
-            ("1.25", 1250),
-            ("0.25", 250),
-            ("10", 10_000),
-            ("1.0834", 1083),
-        ] {
+        for (factor, permille) in [("1.25", 1250), ("0.25", 250), ("10", 10_000), ("1.0834", 1083)] {
             let options = expect_options(&["--screenshot", "page.png", "--scale", factor]);
             assert_eq!(options.scale_permille, Some(permille), "{factor}");
         }
@@ -923,26 +863,17 @@ mod tests {
     #[test]
     fn help_and_version_before_the_sentinel_win_over_any_error() {
         assert!(matches!(parse(&["--gpu", "--help"]), Ok(Action::PrintHelp)));
-        assert!(matches!(
-            parse(&["--data-dir", "-h"]),
-            Ok(Action::PrintHelp)
-        ));
+        assert!(matches!(parse(&["--data-dir", "-h"]), Ok(Action::PrintHelp)));
         assert!(matches!(
             parse(&["--present", "vsync", "a.nak", "b.nak", "--help"]),
             Ok(Action::PrintHelp)
         ));
-        assert!(matches!(
-            parse(&["--register", "-V"]),
-            Ok(Action::PrintVersion)
-        ));
+        assert!(matches!(parse(&["--register", "-V"]), Ok(Action::PrintVersion)));
         assert!(matches!(
             parse(&["hello.nak", "--", "--help"]),
             Err(UsageError::SecondAddress(_))
         ));
-        assert_eq!(
-            expect_options(&["--", "-h"]).address,
-            Some(OsString::from("-h"))
-        );
+        assert_eq!(expect_options(&["--", "-h"]).address, Some(OsString::from("-h")));
     }
 
     #[test]
@@ -975,14 +906,8 @@ mod tests {
     #[test]
     fn the_flag_table_names_each_flag_once_and_every_placeholder_is_read() {
         for (at, flag) in FLAGS.iter().enumerate() {
-            assert!(
-                FLAGS[..at].iter().all(|earlier| earlier.id != flag.id),
-                "{}",
-                flag.name
-            );
-            let args: Vec<&str> = iter::once(flag.name)
-                .chain(flag.placeholder.map(|_| "x"))
-                .collect();
+            assert!(FLAGS[..at].iter().all(|earlier| earlier.id != flag.id), "{}", flag.name);
+            let args: Vec<&str> = iter::once(flag.name).chain(flag.placeholder.map(|_| "x")).collect();
             assert!(
                 !matches!(parse(&args), Err(UsageError::MissingValue(_))),
                 "{}",

@@ -38,8 +38,7 @@ const GRAY_ROWS: [u8; 4] = [255, 170, 85, 0];
 // JPEG of halved chroma is one color
 const JPEG_ROWS: [[u8; 3]; 4] = [[254, 0, 0], [170, 2, 89], [86, 0, 171], [0, 0, 251]];
 const LOSSY_WEBP_ROWS: [[u8; 3]; 4] = [[212, 9, 41], [166, 3, 81], [83, 0, 166], [37, 0, 204]];
-const LOSSY_ALPHA_WEBP_ROWS: [[u8; 3]; 4] =
-    [[219, 11, 45], [167, 2, 81], [83, 3, 174], [32, 0, 210]];
+const LOSSY_ALPHA_WEBP_ROWS: [[u8; 3]; 4] = [[219, 11, 45], [167, 2, 81], [83, 3, 174], [32, 0, 210]];
 const ANIMATED_WEBP_ROWS: [[[u8; 3]; 2]; 4] = [
     [[224, 9, 39], [224, 9, 41]],
     [[173, 4, 77], [173, 4, 79]],
@@ -93,8 +92,7 @@ const UNKNOWN_WEBP_CHUNK: [u8; 4] = *b"zzzz";
 // Catches a header read of one format that swaps the two sides or takes the size of another chunk, and an alpha taken
 // from the wrong field of a PNG or a WebP.
 #[test]
-fn the_header_of_a_png_a_jpeg_and_both_kinds_of_webp_gives_their_size_their_format_and_their_alpha()
-{
+fn the_header_of_a_png_a_jpeg_and_both_kinds_of_webp_gives_their_size_their_format_and_their_alpha() {
     let expected = FORMATS.map(|(format, has_alpha, decoder_bytes)| {
         Ok(ImageHeader {
             size: [6, 4],
@@ -112,19 +110,12 @@ fn the_header_of_a_png_a_jpeg_and_both_kinds_of_webp_gives_their_size_their_form
 #[test]
 fn each_exif_orientation_turns_a_jpeg_and_a_png_and_5_to_8_swap_their_sides() {
     for orientation in 1..=9 {
-        let shown = if (5..=8).contains(&orientation) {
-            [4, 6]
-        } else {
-            [6, 4]
-        };
+        let shown = if (5..=8).contains(&orientation) { [4, 6] } else { [6, 4] };
         let jpeg = insert_jpeg_exif(&build_tiff(orientation, true));
         let png = insert_png_chunk(*b"eXIf", &build_tiff(orientation, false));
         for file in [jpeg, png] {
             let header = parse_header(&file).unwrap();
-            assert_eq!(
-                header.orientation,
-                if orientation == 9 { 1 } else { orientation }
-            );
+            assert_eq!(header.orientation, if orientation == 9 { 1 } else { orientation });
             assert_eq!(header.oriented_size(), shown);
         }
     }
@@ -150,16 +141,10 @@ fn the_level_within_some_bytes_is_the_first_whose_chain_fits_down_to_1_by_1() {
 fn a_turned_picture_counts_twice_the_bytes_of_its_decode() {
     let upright = parse_header(PNG).unwrap();
     let counted = (1..=8).map(|orientation| {
-        let header = ImageHeader {
-            orientation,
-            ..upright
-        };
+        let header = ImageHeader { orientation, ..upright };
         header.calculate_decoded_bytes()
     });
-    assert_eq!(
-        Vec::from_iter(counted),
-        [128, 256, 256, 256, 256, 256, 256, 256]
-    );
+    assert_eq!(Vec::from_iter(counted), [128, 256, 256, 256, 256, 256, 256, 256]);
     let decoding = ImageHeader {
         orientation: 6,
         decoder_bytes: 1000,
@@ -177,10 +162,7 @@ fn an_extended_webp_with_a_frame_past_its_canvas_is_a_broken_image() {
     let lossy_frame = [0x10, 0, 0, 0x9D, 0x01, 0x2A, 0xFF, 0x3F, 0xFF, 0x3F];
     let vp8 = build_riff_chunk(*b"VP8 ", &lossy_frame);
     let lossless_sides = 99u32 | (99 << 14);
-    let vp8l = build_riff_chunk(
-        *b"VP8L",
-        &[&[0x2F_u8][..], &lossless_sides.to_le_bytes()].concat(),
-    );
+    let vp8l = build_riff_chunk(*b"VP8L", &[&[0x2F_u8][..], &lossless_sides.to_le_bytes()].concat());
     let anim = build_riff_chunk(*b"ANIM", &[0; 6]);
     let anmf = build_riff_chunk(*b"ANMF", &[&[0_u8; 16][..], &vp8].concat());
     let behind_alph = [
@@ -199,10 +181,7 @@ fn an_extended_webp_with_a_frame_past_its_canvas_is_a_broken_image() {
         build_extended_webp(ANIMATION_FLAG, &[anim, anmf].concat()),
     ];
     for file in files.into_iter().chain(frames_behind_alph) {
-        assert!(matches!(
-            parse_header(&file),
-            Err(BrokenImage::BadHeader(_))
-        ));
+        assert!(matches!(parse_header(&file), Err(BrokenImage::BadHeader(_))));
     }
     for file in [LOSSY_ALPHA_WEBP, ANIMATED_WEBP] {
         assert_eq!(parse_header(file).unwrap().size, PATTERN_SIZE);
@@ -243,10 +222,7 @@ fn a_multi_scan_jpeg_counts_two_bytes_per_pixel_and_component_beside_its_pixels(
         let header = parse_header(&file).unwrap();
         assert_eq!(header.format, ImageFormat::MultiScanJpeg);
         assert_eq!(header.decoder_bytes, 2 * 4 * 4000 * 4008);
-        assert_eq!(
-            header.calculate_decoded_bytes(),
-            4000 * 4000 * 16 / 3 + 128_256_000
-        );
+        assert_eq!(header.calculate_decoded_bytes(), 4000 * 4000 * 16 / 3 + 128_256_000);
     }
     let past_an_mcu = parse_header(&with_jpeg_side(PROGRESSIVE_JPEG, 4001)).unwrap();
     assert_eq!(past_an_mcu.decoder_bytes, 2 * 4 * 4032 * 4032);
@@ -259,8 +235,7 @@ fn a_multi_scan_jpeg_counts_two_bytes_per_pixel_and_component_beside_its_pixels(
 // Catches a walk that reads a length after FF 00, where zune-jpeg skips the 00 and reads the progressive frame behind
 // the next FF. That walk lands in an APP segment past the frame, on a baseline frame and a scan of every component.
 #[test]
-fn a_frame_marker_behind_a_stuffed_byte_counts_the_jpeg_as_multi_scan_past_a_decoy_in_an_app_segment()
- {
+fn a_frame_marker_behind_a_stuffed_byte_counts_the_jpeg_as_multi_scan_past_a_decoy_in_an_app_segment() {
     let frame = find_jpeg_segment(PROGRESSIVE_JPEG, JPEG_SOF2);
     let scan = find_jpeg_segment(PROGRESSIVE_JPEG, JPEG_SOS);
     let mut decoy_frame = PROGRESSIVE_JPEG[frame.clone()].to_vec();
@@ -296,8 +271,7 @@ fn a_jpeg_past_a_cap_of_its_header_walk_is_a_broken_image() {
     let table = build_one_symbol_table();
     let with_tables = |count: usize| {
         let added = count - OWN_JPEG_TABLES;
-        let segments = [added / 2, added - added / 2]
-            .map(|tables| build_jpeg_segment(JPEG_DHT, &table.repeat(tables)));
+        let segments = [added / 2, added - added / 2].map(|tables| build_jpeg_segment(JPEG_DHT, &table.repeat(tables)));
         with_jpeg_segments(&segments.concat())
     };
     let quant_table = [&[0][..], &[1; 64]].concat();
@@ -309,8 +283,7 @@ fn a_jpeg_past_a_cap_of_its_header_walk_is_a_broken_image() {
     let with_gap = |gap: &[u8]| [&JPEG[..app0_end], gap, &JPEG[app0_end..]].concat();
     let with_fill = |len: usize| [&JPEG[..2], &vec![0xFF; len], &JPEG[2..]].concat();
     let with_stuffing = |len: usize| with_gap(&vec![0; len]);
-    let with_stray =
-        |len: usize| with_gap(&[[1].repeat(len % 3), [0xFF, 0, 1].repeat(len / 3)].concat());
+    let with_stray = |len: usize| with_gap(&[[1].repeat(len % 3), [0xFF, 0, 1].repeat(len / 3)].concat());
     assert_cap(with_segments, MAX_JPEG_SEGMENTS);
     assert_cap(with_tables, MAX_JPEG_HUFFMAN_TABLES);
     assert_cap(with_quant_tables, MAX_JPEG_QUANT_TABLES);
@@ -341,8 +314,7 @@ fn a_png_past_a_cap_of_its_header_walk_is_a_broken_image() {
 // of 16 bits or without the passes of an interlaced picture of 1 bit.
 #[test]
 fn a_png_whose_image_data_passes_its_rows_by_a_quarter_breaks_at_its_decode() {
-    let decode =
-        |file: &[u8]| decode_levels(file, parse_header(file).unwrap(), 0).map(|levels| levels.size);
+    let decode = |file: &[u8]| decode_levels(file, parse_header(file).unwrap(), 0).map(|levels| levels.size);
     let image_data = find_png_chunk(PNG, *b"IDAT").unwrap();
     let stream = &PNG[image_data.start + CHUNK_HEADER_BYTES..image_data.end - 4];
     let rows = decompress_to_vec_zlib(stream).unwrap();
@@ -353,15 +325,11 @@ fn a_png_whose_image_data_passes_its_rows_by_a_quarter_breaks_at_its_decode() {
     };
     assert_eq!(decode(&with_image_data(most)), Ok(PATTERN_SIZE));
     let past_most = decode(&with_image_data(most + 1));
-    assert!(
-        matches!(past_most, Err(BrokenImage::BadBody(_))),
-        "{past_most:?}"
-    );
+    assert!(matches!(past_most, Err(BrokenImage::BadBody(_))), "{past_most:?}");
     let wide_row_bytes = WIDE_SIDE as usize * 8;
-    let wide_rows: Vec<u8> = (build_noise(WIDE_SIDE as usize * wide_row_bytes)
-        .chunks(wide_row_bytes))
-    .flat_map(|row| [&[0][..], row].concat())
-    .collect();
+    let wide_rows: Vec<u8> = (build_noise(WIDE_SIDE as usize * wide_row_bytes).chunks(wide_row_bytes))
+        .flat_map(|row| [&[0][..], row].concat())
+        .collect();
     let wide = build_stored_png([WIDE_SIDE, WIDE_SIDE], [16, 6, 0], &wide_rows);
     let pass_lines = TALL_HEIGHT as usize / 8 * 15;
     let tall_rows: Vec<u8> = (build_noise(pass_lines).into_iter())
@@ -378,10 +346,7 @@ fn a_png_whose_image_data_passes_its_rows_by_a_quarter_breaks_at_its_decode() {
 fn a_png_with_a_second_fctl_ahead_of_its_image_data_is_a_broken_image() {
     let animation = build_png_chunk(*b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]);
     let one = with_png_chunks(&[animation.clone(), build_frame_control(0)].concat());
-    assert_eq!(
-        parse_header(&one).map(|header| header.size),
-        Ok(PATTERN_SIZE)
-    );
+    assert_eq!(parse_header(&one).map(|header| header.size), Ok(PATTERN_SIZE));
     let frames = [animation, build_frame_control(0), build_frame_control(1)];
     let two = parse_header(&with_png_chunks(&frames.concat()));
     assert!(matches!(two, Err(BrokenImage::BadHeader(_))), "{two:?}");
@@ -398,23 +363,14 @@ fn a_jpeg_past_the_huffman_tables_a_file_may_hold_breaks_at_its_decode() {
         let added = count - OWN_JPEG_TABLES;
         let segments: Vec<u8> = (0..added)
             .step_by(3000)
-            .flat_map(|first| {
-                build_jpeg_segment(JPEG_DHT, &table.repeat((added - first).min(3000)))
-            })
+            .flat_map(|first| build_jpeg_segment(JPEG_DHT, &table.repeat((added - first).min(3000))))
             .collect();
         [&JPEG[..end], &segments, &JPEG[end..]].concat()
     };
-    let decode =
-        |file: &[u8]| decode_levels(file, parse_header(file).unwrap(), 0).map(|levels| levels.size);
-    assert_eq!(
-        decode(&with_tables(MAX_JPEG_FILE_HUFFMAN_TABLES)),
-        Ok(PATTERN_SIZE)
-    );
+    let decode = |file: &[u8]| decode_levels(file, parse_header(file).unwrap(), 0).map(|levels| levels.size);
+    assert_eq!(decode(&with_tables(MAX_JPEG_FILE_HUFFMAN_TABLES)), Ok(PATTERN_SIZE));
     let past_cap = decode(&with_tables(MAX_JPEG_FILE_HUFFMAN_TABLES + 1));
-    assert!(
-        matches!(past_cap, Err(BrokenImage::BadBody(_))),
-        "{past_cap:?}"
-    );
+    assert!(matches!(past_cap, Err(BrokenImage::BadBody(_))), "{past_cap:?}");
     let mut decoy = vec![0xFF, JPEG_DHT, 0xFF, 0xFF];
     decoy.resize(usize::from(u16::MAX) - 2, 0);
     let with_decoys = with_jpeg_segments(&build_jpeg_segment(JPEG_APP15, &decoy).repeat(2));
@@ -452,20 +408,11 @@ fn the_png_header_checks_the_crc_of_ihdr_plte_and_exif_and_the_decode_checks_eve
         .find(|file| file.starts_with(PNG_SIGNATURE) && find_png_chunk(file, *b"PLTE").is_some())
         .unwrap();
     for file in [damage(PNG, *b"IHDR"), damage(&palette, *b"PLTE")] {
-        assert!(matches!(
-            parse_header(&file),
-            Err(BrokenImage::BadHeader(_))
-        ));
+        assert!(matches!(parse_header(&file), Err(BrokenImage::BadHeader(_))));
     }
     let exif = insert_png_chunk(*b"eXIf", &build_tiff(6, true));
-    assert_eq!(
-        parse_header(&damage(&exif, *b"eXIf")).unwrap().orientation,
-        1
-    );
-    let private = damage(
-        &insert_png_chunk(PRIVATE_PNG_CHUNK, b"data"),
-        PRIVATE_PNG_CHUNK,
-    );
+    assert_eq!(parse_header(&damage(&exif, *b"eXIf")).unwrap().orientation, 1);
+    let private = damage(&insert_png_chunk(PRIVATE_PNG_CHUNK, b"data"), PRIVATE_PNG_CHUNK);
     assert!(decode_levels(&private, parse_header(&private).unwrap(), 0).is_ok());
     let image_data = damage(PNG, *b"IDAT");
     assert!(matches!(
@@ -481,9 +428,7 @@ fn a_webp_past_a_cap_of_its_chunks_is_a_broken_image() {
     let unknown = build_riff_chunk(UNKNOWN_WEBP_CHUNK, &[]);
     let vp8x_end = CHUNK_HEADER_BYTES + 10;
     let (vp8x, image) = LOSSY_ALPHA_WEBP[RIFF_HEADER_BYTES..].split_at(vp8x_end);
-    let with_chunks = |count: usize| {
-        build_webp(&[vp8x, &unknown.repeat(count - OWN_WEBP_CHUNKS), image].concat())
-    };
+    let with_chunks = |count: usize| build_webp(&[vp8x, &unknown.repeat(count - OWN_WEBP_CHUNKS), image].concat());
     let frame = build_riff_chunk(*b"ANMF", &[&[0; ANMF_HEADER_BYTES][..], &unknown].concat());
     let with_frames = |count: usize| {
         let animation = &ANIMATED_WEBP[RIFF_HEADER_BYTES..];
@@ -492,10 +437,7 @@ fn a_webp_past_a_cap_of_its_chunks_is_a_broken_image() {
     assert_cap(with_chunks, MAX_WEBP_CHUNKS);
     assert_cap(with_frames, MAX_WEBP_FRAMES);
     let past_end = [LOSSY_ALPHA_WEBP, &[0; 40 << 10]].concat();
-    assert_eq!(
-        parse_header(&past_end).map(|header| header.size),
-        Ok(PATTERN_SIZE)
-    );
+    assert_eq!(parse_header(&past_end).map(|header| header.size), Ok(PATTERN_SIZE));
 }
 
 // Catches a prefix size that swaps the sides or misses the orientation, a walk that reads another SOF, IHDR or canvas
@@ -509,10 +451,7 @@ fn the_size_of_a_prefix_matches_the_header_of_the_whole_file() {
     huge[sof.start + 5..sof.start + 9].fill(0xFF);
     let refused = read_prefix_size(&huge[..sof.end]);
     assert!(
-        matches!(
-            refused,
-            PrefixSize::Refused(BrokenImage::InvalidSize { .. })
-        ),
+        matches!(refused, PrefixSize::Refused(BrokenImage::InvalidSize { .. })),
         "{refused:?}"
     );
     assert!(parse_header(&huge).is_err());
@@ -537,16 +476,9 @@ fn the_size_of_a_prefix_matches_the_header_of_the_whole_file() {
         })
     );
     let dnl = build_dnl_jpeg();
-    assert_eq!(
-        parse_header(&dnl).map(|header| header.size),
-        Ok(PATTERN_SIZE)
-    );
+    assert_eq!(parse_header(&dnl).map(|header| header.size), Ok(PATTERN_SIZE));
     for len in 0..=dnl.len() {
-        assert_eq!(
-            read_prefix_size(&dnl[..len]),
-            PrefixSize::MoreBytes,
-            "{len} B"
-        );
+        assert_eq!(read_prefix_size(&dnl[..len]), PrefixSize::MoreBytes, "{len} B");
     }
     let png_bomb = with_png_size(20_000, 20_000);
     assert_eq!(
@@ -623,13 +555,7 @@ fn the_size_of_a_prefix_matches_the_header_of_the_whole_file() {
 // buffer of RGBA or the frame of an animation.
 #[test]
 fn each_kind_of_webp_counts_the_bytes_its_decoder_holds() {
-    let files = [
-        WEBP,
-        LOSSY_WEBP,
-        LOSSY_ALPHA_WEBP,
-        OPAQUE_WEBP,
-        ANIMATED_WEBP,
-    ];
+    let files = [WEBP, LOSSY_WEBP, LOSSY_ALPHA_WEBP, OPAQUE_WEBP, ANIMATED_WEBP];
     let counted = files.map(|file| parse_header(file).unwrap().decoder_bytes);
     assert_eq!(counted, [0, 36, 156, 96, 192]);
 }
@@ -640,10 +566,7 @@ fn each_kind_of_webp_counts_the_bytes_its_decoder_holds() {
 fn a_bomb_is_refused_by_the_size_in_its_header_before_its_pixels_are_read() {
     let png_bomb = with_png_size(20_000, 20_000);
     let mut jpeg_bomb = JPEG.to_vec();
-    let sof = JPEG
-        .windows(2)
-        .position(|pair| pair == [0xFF, 0xC0])
-        .unwrap();
+    let sof = JPEG.windows(2).position(|pair| pair == [0xFF, 0xC0]).unwrap();
     jpeg_bomb[sof + 5..sof + 9].fill(0xFF);
     let mut webp_bomb = LOSSY_WEBP.to_vec();
     let start_code = LOSSY_WEBP
@@ -653,10 +576,7 @@ fn a_bomb_is_refused_by_the_size_in_its_header_before_its_pixels_are_read() {
     webp_bomb[start_code + 3..start_code + 7].copy_from_slice(&[0xFF, 0x3F, 0xFF, 0x3F]);
     let sides = [[20_000, 20_000], [65_535, 65_535], [16_383, 16_383]];
     for (bomb, [width, height]) in [png_bomb, jpeg_bomb, webp_bomb].iter().zip(sides) {
-        assert_eq!(
-            parse_header(bomb),
-            Err(BrokenImage::InvalidSize { width, height })
-        );
+        assert_eq!(parse_header(bomb), Err(BrokenImage::InvalidSize { width, height }));
     }
     let largest = with_png_size(i32::MAX as u32, i32::MAX as u32);
     assert_eq!(
@@ -683,20 +603,14 @@ fn bytes_that_are_not_a_known_format_and_a_malformed_header_give_a_broken_pictur
     assert_eq!(parse_header(b"GIF89a"), Err(BrokenImage::UnknownFormat));
     assert_eq!(parse_header(&[]), Err(BrokenImage::UnknownFormat));
     let cut_png = &PNG[..PNG_SIGNATURE_BYTES + 4];
-    assert!(matches!(
-        parse_header(cut_png),
-        Err(BrokenImage::BadHeader(_))
-    ));
+    assert!(matches!(parse_header(cut_png), Err(BrokenImage::BadHeader(_))));
 }
 
 // Catches a guard that lets a panic through, keeps the flag of the panic hook set after it, or drops the message.
 #[test]
 fn a_panic_inside_the_guard_gives_a_broken_picture_with_its_message() {
     let fixed = guard_decoder_code::<()>(|| panic!("a decoder fell over"));
-    assert_eq!(
-        fixed,
-        Err(BrokenImage::Panic("a decoder fell over".to_owned()))
-    );
+    assert_eq!(fixed, Err(BrokenImage::Panic("a decoder fell over".to_owned())));
     let formatted = guard_decoder_code::<()>(|| panic!("byte {}", 7));
     assert_eq!(formatted, Err(BrokenImage::Panic("byte 7".to_owned())));
     assert!(!RUNS_DECODER_CODE.get());
@@ -749,8 +663,7 @@ fn every_form_of_the_three_formats_decodes_to_its_pixels_with_its_colors_premult
             .flat_map(|row| {
                 (0..alphas.len()).flat_map(move |column| {
                     let alpha = alphas[column];
-                    let premultiplied =
-                        color(row, column).map(|channel| divide_by_255(channel, alpha));
+                    let premultiplied = color(row, column).map(|channel| divide_by_255(channel, alpha));
                     premultiplied.into_iter().chain([alpha])
                 })
             })
@@ -798,9 +711,7 @@ fn each_orientation_lays_the_pixels_out_as_exif_turns_and_mirrors_them() {
 #[test]
 fn the_premultiply_rounds_every_color_at_every_alpha_as_a_division_by_255() {
     for alpha in 0..=u8::MAX {
-        let mut pixels: Vec<u8> = (0..=u8::MAX)
-            .flat_map(|color| [color, color, color, alpha])
-            .collect();
+        let mut pixels: Vec<u8> = (0..=u8::MAX).flat_map(|color| [color, color, color, alpha]).collect();
         premultiply(&mut pixels);
         for (color, pixel) in (0..=u8::MAX).zip(pixels.as_chunks::<4>().0) {
             let expected = divide_by_255(color, alpha);
@@ -813,8 +724,7 @@ fn the_premultiply_rounds_every_color_at_every_alpha_as_a_division_by_255() {
 // 1 and 1, a corner taken from the wrong pixels, a color past its alpha on any level, and a decode that keeps the levels
 // above the one asked.
 #[test]
-fn each_level_halves_its_sides_weighs_an_odd_edge_one_two_one_and_keeps_every_color_under_its_alpha()
- {
+fn each_level_halves_its_sides_weighs_an_odd_edge_one_two_one_and_keeps_every_color_under_its_alpha() {
     let [width, height] = MIP_SOURCE_SIZE.map(usize::from);
     let mut seed = 0x2545_F491_u32;
     let mut chain: Vec<u8> = (0..width * height)
@@ -863,14 +773,8 @@ fn each_level_halves_its_sides_weighs_an_odd_edge_one_two_one_and_keeps_every_co
     assert_eq!(half[5], weigh(&odd_edge(4), &odd_edge(2), 4));
     let second = decode_levels(PNG, parse_header(PNG).unwrap(), 1).unwrap();
     let whole = decode_levels(PNG, parse_header(PNG).unwrap(), 0).unwrap();
-    assert_eq!(
-        [second.size, [count_levels(second.size).into(), 0]],
-        [[3, 2], [2, 0]]
-    );
-    assert_eq!(
-        second.bytes,
-        whole.bytes[calculate_level_bytes(PATTERN_SIZE)..]
-    );
+    assert_eq!([second.size, [count_levels(second.size).into(), 0]], [[3, 2], [2, 0]]);
+    assert_eq!(second.bytes, whole.bytes[calculate_level_bytes(PATTERN_SIZE)..]);
 }
 
 // Catches a decoder that panics out of the guard or reads past its slice on a body of any form cut short or changed, and
@@ -884,10 +788,7 @@ fn every_truncation_and_three_changes_of_each_byte_decode_inside_the_guard() {
         };
         let outcome = match decode_levels(input, header, 0) {
             Ok(levels) => {
-                assert_eq!(
-                    levels.bytes.len(),
-                    calculate_chain_bytes(header.oriented_size(), 0)
-                );
+                assert_eq!(levels.bytes.len(), calculate_chain_bytes(header.oriented_size(), 0));
                 0
             }
             Err(BrokenImage::Panic(_)) => 2,
@@ -918,18 +819,14 @@ fn every_truncation_and_three_changes_of_each_byte_decode_inside_the_guard() {
 #[test]
 fn a_small_rodata_picture_seen_first_decodes_in_its_job_under_each_of_its_conditions() {
     let rows = (INLINE_PIXELS_PER_JOB - 24) / 1024;
-    let budget = encode_png(
-        [1024, rows as u16],
-        &vec![u8::MAX; 1024 * rows as usize * 4],
-    );
+    let budget = encode_png([1024, rows as u16], &vec![u8::MAX; 1024 * rows as usize * 4]);
     let row = encode_png([1024, 1], &[u8::MAX; 1024 * 4]);
     let wide = with_png_size(u32::from(INLINE_MAX_SIDE) + 1, 1);
     assert!(budget.len() <= INLINE_MAX_ENCODED_BYTES as usize);
     let mut arena = TestArena::with_rodata_size(256 << 10);
     let rodata = arena.layout.rodata_offset;
     let heap = arena.layout.heap_offset;
-    let [progressive_at, padded, wide_at, budget_at, row_at] =
-        [8, 16, 96, 128, 192].map(|kb| rodata + (kb << 10));
+    let [progressive_at, padded, wide_at, budget_at, row_at] = [8, 16, 96, 128, 192].map(|kb| rodata + (kb << 10));
     for (offset, bytes) in [
         (rodata, PNG),
         (heap, PNG),
@@ -963,12 +860,7 @@ fn a_small_rodata_picture_seen_first_decodes_in_its_job_under_each_of_its_condit
         let decoded = images.take_inline_levels();
         let entries: Vec<_> = decoded.iter().map(|decoded| decoded.id.entry[0]).collect();
         assert_eq!(entries, decoded_entries);
-        assert!(
-            solver
-                .encoded_pictures()
-                .iter()
-                .all(|picture| picture.size_word != 0)
-        );
+        assert!(solver.encoded_pictures().iter().all(|picture| picture.size_word != 0));
     }
 }
 
@@ -995,10 +887,7 @@ fn the_copies_past_the_limit_leave_at_the_end_of_the_frame_oldest_first_and_a_ro
         arena
             .capture_with_images(&mut solver, &elements, TAIL_BYTES, images)
             .unwrap();
-        let generations = solver
-            .encoded_pictures()
-            .iter()
-            .map(|picture| picture.id.generation);
+        let generations = solver.encoded_pictures().iter().map(|picture| picture.id.generation);
         generations.collect::<Vec<_>>()
     };
     let first = capture(&[icon, copy(0)], &mut images);
@@ -1040,8 +929,7 @@ fn a_picture_held_again_leaves_60_s_after_the_first_frame_that_leaves_it_out() {
 // Catches a clock that runs from the last frame that held an entry, which drops a picture that comes back within a
 // minute of the frame that left it out when the frame before lies further back.
 #[test]
-fn a_picture_that_returns_59_s_after_the_frame_that_left_it_out_keeps_its_generation_after_a_gap_of_100_s()
- {
+fn a_picture_that_returns_59_s_after_the_frame_that_left_it_out_keeps_its_generation_after_a_gap_of_100_s() {
     let mut frames = EntryFrames::new();
     let [a, _] = frames.write_two_heap_pictures();
     let first = frames.capture(&[a], 0);
@@ -1089,9 +977,7 @@ fn a_copy_never_drops_an_entry_the_frame_being_read_shows_further_on() {
             .collect();
         (arena.capture_with_images(&mut solver, &elements, LARGE_TAIL_BYTES, images)).unwrap();
         let pictures = solver.encoded_pictures().iter();
-        pictures
-            .map(|picture| picture.id.generation)
-            .collect::<Vec<_>>()
+        pictures.map(|picture| picture.id.generation).collect::<Vec<_>>()
     };
     let first = capture(&[a, b], &mut images);
     let second = capture(&[c, a], &mut images);
@@ -1132,8 +1018,7 @@ fn a_held_copy_that_passes_the_copies_of_its_frame_fails_the_frame() {
 // Catches a guest that names new bytes in every frame and grows the entries of its View for `IMAGE_CLOCK`, and a cap
 // that drops newer entries before older ones.
 #[test]
-fn a_guest_that_names_new_pictures_in_every_frame_keeps_the_entries_at_the_cap_plus_the_pictures_of_the_frame()
- {
+fn a_guest_that_names_new_pictures_in_every_frame_keeps_the_entries_at_the_cap_plus_the_pictures_of_the_frame() {
     let mut arena = TestArena::new();
     let layout = arena.layout;
     let start = layout.frame_arena_offset + layout.frame_arena_size - TAIL_BYTES;
@@ -1152,17 +1037,9 @@ fn a_guest_that_names_new_pictures_in_every_frame_keeps_the_entries_at_the_cap_p
             .capture_with_images(&mut solver, &elements, TAIL_BYTES, &mut images)
             .unwrap();
         assert!(images.count_entries() <= MAX_UNSEEN_ENTRIES + NEW_PICTURES_PER_FRAME);
-        dead.extend(
-            images
-                .take_dead_generations()
-                .iter()
-                .map(|dead| dead.generation),
-        );
+        dead.extend(images.take_dead_generations().iter().map(|dead| dead.generation));
     }
-    assert_eq!(
-        images.count_entries(),
-        MAX_UNSEEN_ENTRIES + NEW_PICTURES_PER_FRAME
-    );
+    assert_eq!(images.count_entries(), MAX_UNSEEN_ENTRIES + NEW_PICTURES_PER_FRAME);
     let dropped = frames * NEW_PICTURES_PER_FRAME - images.count_entries();
     assert_eq!(dead, (1..=dropped as u64).collect::<Vec<_>>());
 }
@@ -1214,13 +1091,7 @@ impl EntryFrames {
 
 fn build_riff_chunk(kind: [u8; 4], payload: &[u8]) -> Vec<u8> {
     let pad: &[u8] = if payload.len() % 2 == 1 { &[0] } else { &[] };
-    [
-        &kind[..],
-        &(payload.len() as u32).to_le_bytes(),
-        payload,
-        pad,
-    ]
-    .concat()
+    [&kind[..], &(payload.len() as u32).to_le_bytes(), payload, pad].concat()
 }
 
 // A canvas of 1 by 1 around `chunks`
@@ -1267,9 +1138,7 @@ fn with_one_component_scan(jpeg: &[u8]) -> Vec<u8> {
 }
 
 fn find_jpeg_marker(jpeg: &[u8], marker: u8) -> usize {
-    jpeg.windows(2)
-        .position(|pair| pair == [0xFF, marker])
-        .unwrap()
+    jpeg.windows(2).position(|pair| pair == [0xFF, marker]).unwrap()
 }
 
 fn find_jpeg_segment(jpeg: &[u8], marker: u8) -> Range<usize> {
@@ -1316,12 +1185,7 @@ fn insert_png_chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
 }
 
 fn insert_chunk_into(png: &[u8], kind: [u8; 4], data: &[u8]) -> Vec<u8> {
-    [
-        &png[..IHDR_END],
-        &build_png_chunk(kind, data),
-        &png[IHDR_END..],
-    ]
-    .concat()
+    [&png[..IHDR_END], &build_png_chunk(kind, data), &png[IHDR_END..]].concat()
 }
 
 fn with_png_chunks(chunks: &[u8]) -> Vec<u8> {
@@ -1330,13 +1194,7 @@ fn with_png_chunks(chunks: &[u8]) -> Vec<u8> {
 
 fn build_png_chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
     let crc = crc32fast::hash(&[&kind[..], data].concat());
-    [
-        &(data.len() as u32).to_be_bytes()[..],
-        &kind,
-        data,
-        &crc.to_be_bytes(),
-    ]
-    .concat()
+    [&(data.len() as u32).to_be_bytes()[..], &kind, data, &crc.to_be_bytes()].concat()
 }
 
 fn build_frame_control(sequence: u32) -> Vec<u8> {
@@ -1345,11 +1203,7 @@ fn build_frame_control(sequence: u32) -> Vec<u8> {
     build_png_chunk(*b"fcTL", &[&placement.concat()[..], &[0; 6]].concat())
 }
 
-fn build_stored_png(
-    [width, height]: [u32; 2],
-    [depth, color, interlace]: [u8; 3],
-    rows: &[u8],
-) -> Vec<u8> {
+fn build_stored_png([width, height]: [u32; 2], [depth, color, interlace]: [u8; 3], rows: &[u8]) -> Vec<u8> {
     let sides = [width, height].map(u32::to_be_bytes).concat();
     let header = [&sides[..], &[depth, color, 0, 0, interlace]].concat();
     let image_data = compress_to_vec_zlib(rows, STORED_LEVEL);
@@ -1365,10 +1219,7 @@ fn build_stored_png(
 fn build_padded_stream(rows: &[u8], len: usize) -> Vec<u8> {
     let stream = compress_to_vec_zlib(rows, 6);
     let padding = len - stream.len();
-    let [stored_len, fixed_len] = [
-        EMPTY_STORED_BLOCK.len(),
-        EMPTY_FIXED_AND_STORED_BLOCKS.len(),
-    ];
+    let [stored_len, fixed_len] = [EMPTY_STORED_BLOCK.len(), EMPTY_FIXED_AND_STORED_BLOCKS.len()];
     let fixed = (0..stored_len)
         .find(|fixed| (padding - fixed * fixed_len).is_multiple_of(stored_len))
         .unwrap();
@@ -1399,22 +1250,12 @@ fn find_png_chunk(png: &[u8], kind: [u8; 4]) -> Option<Range<usize>> {
 // of them ahead of the first scan and behind it, and a cap that refuses a file at it.
 #[test]
 fn the_metadata_of_a_jpeg_stops_at_its_caps_ahead_of_and_behind_the_scan() {
-    let icc = |payload: usize| {
-        build_jpeg_segment(JPEG_APP2, &[ICC_HEAD, &[1, 1], &vec![7; payload]].concat())
-    };
+    let icc = |payload: usize| build_jpeg_segment(JPEG_APP2, &[ICC_HEAD, &[1, 1], &vec![7; payload]].concat());
     let xmp = |payload: usize| {
         let fields = [0; XMP_EXTENSION_FIELDS_BYTES];
-        build_jpeg_segment(
-            JPEG_APP1,
-            &[XMP_EXTENSION_HEAD, &fields, &vec![7; payload]].concat(),
-        )
+        build_jpeg_segment(JPEG_APP1, &[XMP_EXTENSION_HEAD, &fields, &vec![7; payload]].concat())
     };
-    let gain_map = |_| {
-        build_jpeg_segment(
-            JPEG_APP2,
-            &[GAIN_MAP_HEAD, &[0; GAIN_MAP_VERSION_BYTES]].concat(),
-        )
-    };
+    let gain_map = |_| build_jpeg_segment(JPEG_APP2, &[GAIN_MAP_HEAD, &[0; GAIN_MAP_VERSION_BYTES]].concat());
     let largest_icc = u16::MAX as usize - 2 - ICC_HEAD.len() - ICC_CHUNK_FIELDS_BYTES;
     let largest_xmp = u16::MAX as usize - 2 - XMP_EXTENSION_HEAD.len() - XMP_EXTENSION_FIELDS_BYTES;
     let build_bytes = |build: &dyn Fn(usize) -> Vec<u8>, total: usize, largest: usize| {
@@ -1445,11 +1286,7 @@ fn the_metadata_of_a_jpeg_stops_at_its_caps_ahead_of_and_behind_the_scan() {
         for (count, is_kept) in [(cap, true), (cap + 1, false)] {
             let segments = build(name, count);
             let ahead = with_jpeg_segments(&segments);
-            assert_eq!(
-                parse_header(&ahead).is_ok(),
-                is_kept,
-                "{name} {count} ahead"
-            );
+            assert_eq!(parse_header(&ahead).is_ok(), is_kept, "{name} {count} ahead");
             let behind = [&JPEG[..eoi], &segments, &JPEG[eoi..]].concat();
             let header = parse_header(&behind).unwrap();
             let decoded = decode_levels(&behind, header, 0);
@@ -1466,12 +1303,7 @@ pub(crate) fn build_dnl_jpeg() -> Vec<u8> {
     without_height[sof.start + 5..sof.start + 7].fill(0);
     let scan_at = find_jpeg_marker(JPEG, JPEG_SOS);
     let line_count = build_jpeg_segment(JPEG_DNL, &PATTERN_SIZE[1].to_be_bytes());
-    [
-        &without_height[..scan_at],
-        &line_count,
-        &without_height[scan_at..],
-    ]
-    .concat()
+    [&without_height[..scan_at], &line_count, &without_height[scan_at..]].concat()
 }
 
 pub(crate) fn encode_png(size: [u16; 2], rgba: &[u8]) -> Vec<u8> {
@@ -1510,13 +1342,9 @@ fn build_forms() -> Vec<DecodedForm> {
     };
     let pattern = |row: usize, _| PATTERN_ROWS[row];
     let gray = |row: usize, _| [GRAY_ROWS[row]; 3];
-    let pixels = || {
-        (0..PATTERN_ROWS.len())
-            .flat_map(|row| (0..PATTERN_ALPHAS.len()).map(move |column| [row, column]))
-    };
-    let encode = |color_type, depth, data: Vec<u8>, palette| {
-        encode_png_as(PATTERN_SIZE, color_type, depth, &data, palette)
-    };
+    let pixels = || (0..PATTERN_ROWS.len()).flat_map(|row| (0..PATTERN_ALPHAS.len()).map(move |column| [row, column]));
+    let encode =
+        |color_type, depth, data: Vec<u8>, palette| encode_png_as(PATTERN_SIZE, color_type, depth, &data, palette);
     let gray_png = encode(
         png::ColorType::Grayscale,
         BitDepth::Eight,
@@ -1557,11 +1385,7 @@ fn build_forms() -> Vec<DecodedForm> {
         form(WEBP, pattern, PATTERN_ALPHAS),
         form(LOSSY_WEBP, |row, _| LOSSY_WEBP_ROWS[row], OPAQUE_ALPHAS),
         form(OPAQUE_WEBP, pattern, OPAQUE_ALPHAS),
-        form(
-            LOSSY_ALPHA_WEBP,
-            |row, _| LOSSY_ALPHA_WEBP_ROWS[row],
-            PATTERN_ALPHAS,
-        ),
+        form(LOSSY_ALPHA_WEBP, |row, _| LOSSY_ALPHA_WEBP_ROWS[row], PATTERN_ALPHAS),
         form(
             ANIMATED_WEBP,
             |row, column| ANIMATED_WEBP_ROWS[row][usize::from(column >= ANIMATED_SPLIT_COLUMN)],

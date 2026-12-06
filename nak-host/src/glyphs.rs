@@ -11,19 +11,13 @@ use skrifa::charmap::Charmap;
 use skrifa::instance::{Location, LocationRef, Size};
 use skrifa::metrics::Decoration;
 use skrifa::outline::{
-    DrawSettings, Engine, GlyphStyles, HintingInstance, HintingOptions, OutlinePen, SmoothMode,
-    Target,
+    DrawSettings, Engine, GlyphStyles, HintingInstance, HintingOptions, OutlinePen, SmoothMode, Target,
 };
 use skrifa::raw::types::Fixed;
 use skrifa::{FontRef, GlyphId, MetadataProvider, OutlineGlyphCollection};
-use zeno::{
-    Command, Format, Mask, Origin, PathBuilder, PathData, Placement, Scratch, Stroke, Transform,
-    Vector,
-};
+use zeno::{Command, Format, Mask, Origin, PathBuilder, PathData, Placement, Scratch, Stroke, Transform, Vector};
 
-use crate::layout::{
-    FONT_FACE_BITS, FontMetrics, Fonts, GlyphBitmap, GlyphBitmaps, LineDecoration, SizeMetrics,
-};
+use crate::layout::{FONT_FACE_BITS, FontMetrics, Fonts, GlyphBitmap, GlyphBitmaps, LineDecoration, SizeMetrics};
 use crate::os::fonts::{FaceStyle, SystemFont, find_system_font};
 use nak_abi::element::{FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK};
 use nak_abi::icon;
@@ -133,14 +127,12 @@ const _: () = {
     }
 };
 
-static FONT_BYTES: [OnceLock<Box<[u8]>>; FONT_FILE_COUNT] =
-    [const { OnceLock::new() }; FONT_FILE_COUNT];
+static FONT_BYTES: [OnceLock<Box<[u8]>>; FONT_FILE_COUNT] = [const { OnceLock::new() }; FONT_FILE_COUNT];
 // @SECURITY A block of the advances of a face in font units holds values only when the face maps a codepoint of it, so a
 // guest that measures every codepoint in every face and size measures each block once and keeps only the mapped ones
 // @PERF A face takes its blocks on its first use, because an array of every block in the `static` sat in `.data` and made
 // `nak.exe` 1.1 MB larger
-static FACE_ADVANCES: [OnceLock<Box<[OnceLock<FaceUnits>]>>; FACE_COUNT] =
-    [const { OnceLock::new() }; FACE_COUNT];
+static FACE_ADVANCES: [OnceLock<Box<[OnceLock<FaceUnits>]>>; FACE_COUNT] = [const { OnceLock::new() }; FACE_COUNT];
 
 /// The fonts of the Host, which every solve of the Shell, of its Views and of `--screenshot` draws with.
 pub type HostFonts = Fonts<TextMetrics, GlyphCache>;
@@ -215,12 +207,7 @@ impl FontMetrics for TextMetrics {
         let (fallback, kept_blocks) = (&self.fallback, &self.kept_blocks);
         self.sizes[index].get_or_insert_with(|| {
             let px_26_6 = u32::from(font_size & FONT_PX_MASK) * UNITS_PER_PX_26_6 as u32;
-            AdvanceTable::new(
-                font_size,
-                px_26_6,
-                Rc::clone(fallback),
-                Rc::clone(kept_blocks),
-            )
+            AdvanceTable::new(font_size, px_26_6, Rc::clone(fallback), Rc::clone(kept_blocks))
         })
     }
 
@@ -233,14 +220,8 @@ impl FontMetrics for TextMetrics {
         }
         let (fallback, kept_blocks) = (&self.fallback, &self.kept_blocks);
         let sizes = self.fractional_sizes[index].get_or_insert_with(create_fractional_sizes);
-        sizes[slot].get_or_insert_with(|| {
-            AdvanceTable::new(
-                font_size,
-                px_26_6,
-                Rc::clone(fallback),
-                Rc::clone(kept_blocks),
-            )
-        })
+        sizes[slot]
+            .get_or_insert_with(|| AdvanceTable::new(font_size, px_26_6, Rc::clone(fallback), Rc::clone(kept_blocks)))
     }
 }
 
@@ -365,8 +346,7 @@ impl AdvanceTable {
             Some(units) if units[index] != UNRESOLVED => fallback.find_block(face, block),
             _ => Some(fallback.resolve(face, codepoint)),
         };
-        let measure =
-            |index| calculate_advance(self.scale, self.notdef, face_units, fallback_block, index);
+        let measure = |index| calculate_advance(self.scale, self.notdef, face_units, fallback_block, index);
         let block = block as usize;
         if block >= CACHED_BLOCK_END as usize {
             return measure(index);
@@ -464,10 +444,7 @@ impl GlyphCache {
             glyph_pages[start..start + page.bytes.len()].copy_from_slice(&page.bytes);
             page.bytes.clear();
             // @PERF The next frame writes from a new cache line, so the CPU never writes a line that a frame in flight reads
-            page.cursor = page
-                .cursor
-                .next_multiple_of(FRAME_ALIGN_BYTES)
-                .min(page_bytes);
+            page.cursor = page.cursor.next_multiple_of(FRAME_ALIGN_BYTES).min(page_bytes);
             page.staged_from = page.cursor;
         }
     }
@@ -585,10 +562,7 @@ impl GlyphTable {
             return &mut self.ascii[index];
         }
         let block = codepoint >> BLOCK_SHIFT;
-        let at = match self
-            .blocks
-            .binary_search_by_key(&block, |&(block, _)| block)
-        {
+        let at = match self.blocks.binary_search_by_key(&block, |&(block, _)| block) {
             Ok(at) => at,
             Err(at) => {
                 let phases = Box::new([[UNBAKED; PHASE_COUNT]; BLOCK_CODEPOINTS]);
@@ -617,9 +591,7 @@ impl FallbackState {
 
     fn find_block(&self, face: usize, block: u32) -> Option<&FallbackBlock> {
         let blocks = &self.faces[face];
-        let at = blocks
-            .binary_search_by_key(&block, |&(block, _)| block)
-            .ok()?;
+        let at = blocks.binary_search_by_key(&block, |&(block, _)| block).ok()?;
         Some(&blocks[at].1)
     }
 
@@ -654,33 +626,21 @@ impl FallbackState {
         block.queries += 1;
         if let Some(slot) = slot {
             let first = codepoint & !(BLOCK_CODEPOINTS as u32 - 1);
-            block.resolve(
-                &self.fonts[usize::from(slot) - 1],
-                slot,
-                first,
-                face_units_per_em,
-            );
+            block.resolve(&self.fonts[usize::from(slot) - 1], slot, first, face_units_per_em);
         }
         let index = codepoint as usize % BLOCK_CODEPOINTS;
         if block.slots[index] == UNRESOLVED_SLOT {
             block.slots[index] = NO_FONT_SLOT;
         }
         if block.queries == MAX_QUERIES_PER_BLOCK {
-            for slot in block
-                .slots
-                .iter_mut()
-                .filter(|slot| **slot == UNRESOLVED_SLOT)
-            {
+            for slot in block.slots.iter_mut().filter(|slot| **slot == UNRESOLVED_SLOT) {
                 *slot = NO_FONT_SLOT;
             }
         }
     }
 
     fn find_or_add_font(&mut self, system: SystemFont) -> Option<u8> {
-        let known = self
-            .fonts
-            .iter()
-            .position(|font| is_same_font(&font.system, &system));
+        let known = self.fonts.iter().position(|font| is_same_font(&font.system, &system));
         if let Some(index) = known {
             return Some(index as u8 + 1);
         }
@@ -731,8 +691,7 @@ impl FallbackBlock {
         } else {
             0
         };
-        for (index, (block_slot, units)) in (self.slots.iter_mut().zip(&mut self.units)).enumerate()
-        {
+        for (index, (block_slot, units)) in (self.slots.iter_mut().zip(&mut self.units)).enumerate() {
             if *block_slot != UNRESOLVED_SLOT {
                 continue;
             }
@@ -765,9 +724,7 @@ struct GlyphPages {
 impl GlyphPages {
     fn place(&mut self, bitmap: &[u8]) -> Option<u32> {
         let len = bitmap.len() as u32;
-        let mut start = self.staged[self.current]
-            .cursor
-            .next_multiple_of(GLYPH_ALIGN_BYTES);
+        let mut start = self.staged[self.current].cursor.next_multiple_of(GLYPH_ALIGN_BYTES);
         if u64::from(start) + u64::from(len) > u64::from(self.page_bytes) {
             if !self.can_flip() {
                 self.has_missing_glyphs = true;
@@ -821,13 +778,7 @@ struct GlyphBaker {
 }
 
 impl GlyphBaker {
-    fn rasterize(
-        &mut self,
-        ch: char,
-        font_size: u16,
-        phase: u8,
-        fallback: &RefCell<FallbackState>,
-    ) -> GlyphBitmap {
+    fn rasterize(&mut self, ch: char, font_size: u16, phase: u8, fallback: &RefCell<FallbackState>) -> GlyphBitmap {
         let offset = Vector::new(f32::from(phase) * PHASE_STEP_PX, 0.0);
         let px = font_size & FONT_PX_MASK;
         let codepoint = u32::from(ch);
@@ -858,10 +809,8 @@ impl GlyphBaker {
                         if self.fallback_faces.len() < usize::from(slot) {
                             self.fallback_faces.resize_with(usize::from(slot), || None);
                         }
-                        let baker =
-                            self.fallback_faces[usize::from(slot) - 1].get_or_insert_with(|| {
-                                FaceBaker::new(font.font.clone(), Location::default())
-                            });
+                        let baker = self.fallback_faces[usize::from(slot) - 1]
+                            .get_or_insert_with(|| FaceBaker::new(font.font.clone(), Location::default()));
                         let glyph_id = baker.charmap.map(ch).unwrap_or(GlyphId::NOTDEF);
                         (baker, glyph_id, Some(font.system))
                     }
@@ -877,9 +826,7 @@ impl GlyphBaker {
                 None
             };
             let drawn = match hinting {
-                Some(hinting) => {
-                    glyph.draw(DrawSettings::hinted(hinting, false), &mut self.outline)
-                }
+                Some(hinting) => glyph.draw(DrawSettings::hinted(hinting, false), &mut self.outline),
                 None => {
                     let size = Size::new(f32::from(px));
                     let settings = DrawSettings::unhinted(size, &baker.location);
@@ -905,12 +852,7 @@ impl GlyphBaker {
 
     // The bold of FreeType widens the ink by 1/24 of the em. A mask takes one style, so the fill and a stroke of that width
     // render apart and each pixel keeps the larger coverage of the two
-    fn render_emboldened(
-        &mut self,
-        px: u16,
-        transform: Option<Transform>,
-        offset: Vector,
-    ) -> Placement {
+    fn render_emboldened(&mut self, px: u16, transform: Option<Transform>, offset: Vector) -> Placement {
         let fill = {
             let mut mask = Mask::with_scratch(&self.outline.0, &mut self.scratch);
             mask.transform(transform);
@@ -922,10 +864,7 @@ impl GlyphBaker {
             mask.style(Stroke::new(width)).transform(transform);
             render_mask(&mut mask, offset, &mut self.stroke)
         };
-        let placement = merge_coverage(
-            [(&self.mask, fill), (&self.stroke, stroke)],
-            &mut self.union,
-        );
+        let placement = merge_coverage([(&self.mask, fill), (&self.stroke, stroke)], &mut self.union);
         mem::swap(&mut self.mask, &mut self.union);
         placement
     }
@@ -967,8 +906,7 @@ impl FaceBaker {
                     },
                 };
                 let size = Size::new(f32::from(px));
-                let instance =
-                    HintingInstance::new(&self.outlines, size, &self.location, options).ok()?;
+                let instance = HintingInstance::new(&self.outlines, size, &self.location, options).ok()?;
                 self.hinting.truncate(HINTING_INSTANCES - 1);
                 self.hinting.push((px, instance));
                 self.hinting.len() - 1
@@ -1043,11 +981,7 @@ fn find_size_index(font_size: u16) -> usize {
     usize::from(font_size & (FONT_FACE_BITS | FONT_PX_MASK))
 }
 
-fn calculate_new_table_bytes(
-    sizes: &[Option<Box<GlyphTable>>],
-    font_size: u16,
-    codepoint: u32,
-) -> usize {
+fn calculate_new_table_bytes(sizes: &[Option<Box<GlyphTable>>], font_size: u16, codepoint: u32) -> usize {
     let is_ascii = codepoint < BLOCK_CODEPOINTS as u32;
     match &sizes[find_size_index(font_size)] {
         None if is_ascii => GLYPH_TABLE_BYTES,
@@ -1059,8 +993,8 @@ fn calculate_new_table_bytes(
 
 #[inline]
 fn find_face_units(font_size: u16, codepoint: u32) -> &'static FaceUnits {
-    let blocks = FACE_ADVANCES[find_face_index(font_size)]
-        .get_or_init(|| (0..BLOCK_COUNT).map(|_| OnceLock::new()).collect());
+    let blocks =
+        FACE_ADVANCES[find_face_index(font_size)].get_or_init(|| (0..BLOCK_COUNT).map(|_| OnceLock::new()).collect());
     blocks[(codepoint >> BLOCK_SHIFT) as usize]
         .get_or_init(|| measure_face_units(font_size, codepoint & !(BLOCK_CODEPOINTS as u32 - 1)))
 }
@@ -1184,11 +1118,7 @@ fn quantize_phase(font_size: u16, subpixel_phase: u8) -> u8 {
     }
 }
 
-fn render_mask<D: PathData>(
-    mask: &mut Mask<'_, '_, D>,
-    offset: Vector,
-    buffer: &mut Vec<u8>,
-) -> Placement {
+fn render_mask<D: PathData>(mask: &mut Mask<'_, '_, D>, offset: Vector, buffer: &mut Vec<u8>) -> Placement {
     mask.format(Format::Alpha)
         .origin(Origin::TopLeft)
         .offset(offset)
@@ -1231,11 +1161,7 @@ fn crop_to_ink(bytes: &[u8], placement: Placement, ink: &mut Vec<u8>) -> GlyphBi
     ink.clear();
     let width = placement.width as usize;
     let mut bounds: Option<[usize; 4]> = None;
-    for (index, _) in bytes
-        .iter()
-        .enumerate()
-        .filter(|&(_, &coverage)| coverage != 0)
-    {
+    for (index, _) in bytes.iter().enumerate().filter(|&(_, &coverage)| coverage != 0) {
         let (x, y) = (index % width, index / width);
         let [min_x, min_y, max_x, max_y] = bounds.unwrap_or([x, y, x, y]);
         bounds = Some([min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y)]);
@@ -1282,9 +1208,8 @@ mod tests {
 
         pub(crate) fn count_baked_glyphs(&self) -> usize {
             let tables = self.sizes.iter().flatten();
-            let blocks = tables.flat_map(|table| {
-                std::iter::once(&table.ascii).chain(table.blocks.iter().map(|(_, block)| &**block))
-            });
+            let blocks = tables
+                .flat_map(|table| std::iter::once(&table.ascii).chain(table.blocks.iter().map(|(_, block)| &**block)));
             (blocks.flatten().flatten())
                 .filter(|glyph| glyph.atlas_offset != UNBAKED.atlas_offset)
                 .count()
@@ -1320,10 +1245,7 @@ mod tests {
         }
 
         fn measure(&mut self, ch: char, font_size: u16) -> i32 {
-            self.fonts
-                .metrics
-                .find_size(font_size)
-                .measure_advance_26_6(ch)
+            self.fonts.metrics.find_size(font_size).measure_advance_26_6(ch)
         }
 
         fn bake(&mut self, ch: char, font_size: u16, phase: u8) -> Option<(GlyphBitmap, Vec<u8>)> {
@@ -1384,13 +1306,9 @@ mod tests {
     }
 
     fn build_collection(fonts: [&[u8]; 2]) -> Vec<u8> {
-        let read_u16 =
-            |bytes: &[u8], at: usize| usize::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]));
-        let read_u32 = |bytes: &[u8], at: usize| {
-            u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
-        };
-        let directory_bytes =
-            |font: &[u8]| SFNT_HEADER_BYTES + read_u16(font, 4) * TABLE_RECORD_BYTES;
+        let read_u16 = |bytes: &[u8], at: usize| usize::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]));
+        let read_u32 = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let directory_bytes = |font: &[u8]| SFNT_HEADER_BYTES + read_u16(font, 4) * TABLE_RECORD_BYTES;
         let header_bytes = TTC_HEADER_BYTES + 4 * fonts.len();
         let mut collection = b"ttcf".to_vec();
         collection.extend_from_slice(&0x0001_0000u32.to_be_bytes());
@@ -1462,8 +1380,7 @@ mod tests {
                     "{ch:?} at {font_size} px has an empty first or last row"
                 );
                 assert!(
-                    rows.iter().any(|row| row[0] != 0)
-                        && rows.iter().any(|row| row[width - 1] != 0),
+                    rows.iter().any(|row| row[0] != 0) && rows.iter().any(|row| row[width - 1] != 0),
                     "{ch:?} at {font_size} px has an empty first or last column"
                 );
             }
@@ -1478,20 +1395,11 @@ mod tests {
         let (missing, missing_bitmap) = glyphs.bake('\u{4E00}', 16, 0).unwrap();
         assert!(missing.width > 0 && missing.height > 0);
         assert_eq!(
-            (
-                missing.bearing_x,
-                missing.bearing_y,
-                missing.width,
-                missing.height
-            ),
+            (missing.bearing_x, missing.bearing_y, missing.width, missing.height),
             (hole.bearing_x, hole.bearing_y, hole.width, hole.height)
         );
         assert_eq!(missing_bitmap, hole_bitmap);
-        let advance = glyphs
-            .fonts
-            .metrics
-            .find_size(16)
-            .measure_advance_26_6('\u{4E00}');
+        let advance = glyphs.fonts.metrics.find_size(16).measure_advance_26_6('\u{4E00}');
         assert!(advance > 0);
     }
 
@@ -1507,8 +1415,7 @@ mod tests {
             (coverage_3 - coverage_0).abs() <= coverage_0 * 0.02,
             "the H coverage went from {coverage_0} to {coverage_3}"
         );
-        let shift = calculate_ink_centroid_x(phase_3, &bitmap_3)
-            - calculate_ink_centroid_x(phase_0, &bitmap_0);
+        let shift = calculate_ink_centroid_x(phase_3, &bitmap_3) - calculate_ink_centroid_x(phase_0, &bitmap_0);
         assert!(
             (0.6..=0.9).contains(&shift),
             "the H ink moved {shift} px from phase 0 to phase 3"
@@ -1520,25 +1427,16 @@ mod tests {
     fn the_icons_keep_their_ink_inside_the_one_em_icon_box() {
         let mut glyphs = BakedGlyphs::new(GLYPH_PAGE_BYTES);
         for icon in (ICON_FIRST..ICON_FIRST + icon::COUNT).filter_map(char::from_u32) {
-            assert_eq!(
-                glyphs
-                    .fonts
-                    .metrics
-                    .find_size(16)
-                    .measure_advance_26_6(icon),
-                16 * 64
-            );
+            assert_eq!(glyphs.fonts.metrics.find_size(16).measure_advance_26_6(icon), 16 * 64);
             for phase in 0..PHASE_COUNT as u8 {
                 let (glyph, _) = glyphs.bake(icon, 16, phase).unwrap();
                 assert!(glyph.width > 0 && glyph.height > 0, "{glyph:?}");
                 assert!(
-                    glyph.bearing_y <= 14
-                        && i32::from(glyph.height) - i32::from(glyph.bearing_y) <= 2,
+                    glyph.bearing_y <= 14 && i32::from(glyph.height) - i32::from(glyph.bearing_y) <= 2,
                     "{icon:?} phase {phase} {glyph:?} leaves the icon box vertically"
                 );
                 assert!(
-                    glyph.bearing_x >= 0
-                        && i32::from(glyph.bearing_x) + i32::from(glyph.width) <= 16,
+                    glyph.bearing_x >= 0 && i32::from(glyph.bearing_x) + i32::from(glyph.width) <= 16,
                     "{icon:?} phase {phase} {glyph:?} leaves the icon box horizontally"
                 );
             }
@@ -1556,10 +1454,7 @@ mod tests {
             offsets.dedup();
             offsets.len()
         };
-        assert_eq!(
-            [27, 28, 39, 40, 41].map(&mut count_offsets),
-            [4, 2, 2, 1, 1]
-        );
+        assert_eq!([27, 28, 39, 40, 41].map(&mut count_offsets), [4, 2, 2, 1, 1]);
     }
 
     // Catches an advance off the one skrifa measures at its size, from a scale or a rounding other than skrifa's, a size
@@ -1575,8 +1470,7 @@ mod tests {
                 .chain(ICON_FIRST..ICON_FIRST + icon::COUNT)
                 .chain([0x4E00, 0xE0001, 0x10FFFF])
                 .collect();
-            let whole_sizes =
-                [1, 6, 12, 14, 16, 23, 28, 40, 97, 255, 256, 300, 1023].map(|px| px * 64);
+            let whole_sizes = [1, 6, 12, 14, 16, 23, 28, 40, 97, 255, 256, 300, 1023].map(|px| px * 64);
             let fractional_sizes = [65, 13 * 64 + 26, 16 * 64 + 1, 27 * 64 + 32, 1022 * 64 + 63];
             for px_26_6 in whole_sizes.into_iter().chain(fractional_sizes) {
                 let ppem = px_26_6 as f32 / UNITS_PER_PX_26_6 as f32;
@@ -1617,8 +1511,7 @@ mod tests {
         for face_bits in (0..FACE_COUNT as u16).map(|face| face << FACE_SHIFT) {
             let size = metrics.find_size(face_bits | 16);
             assert_eq!(size.measure_advance_26_6('\u{10FFFF}'), size.notdef);
-            let block =
-                &FACE_ADVANCES[find_face_index(face_bits)].get().unwrap()[0x10FFFF >> BLOCK_SHIFT];
+            let block = &FACE_ADVANCES[find_face_index(face_bits)].get().unwrap()[0x10FFFF >> BLOCK_SHIFT];
             assert_eq!(block.get(), Some(&None));
         }
     }
@@ -1627,8 +1520,7 @@ mod tests {
     // every block of Unicode in each of them after grow the metrics of the Host, a limit that stays reached in the sizes
     // already made, which measures every new block of them on every use, and metrics that keep every size
     #[test]
-    fn the_blocks_of_every_size_and_the_sizes_stay_inside_their_limits_with_cjk_text_in_many_sizes()
-    {
+    fn the_blocks_of_every_size_and_the_sizes_stay_inside_their_limits_with_cjk_text_in_many_sizes() {
         let mut fonts = HostFonts::with_system(GLYPH_PAGE_BYTES, create_empty_system());
         let count_blocks = |metrics: &TextMetrics| {
             (metrics.sizes.iter().flatten())
@@ -1644,9 +1536,7 @@ mod tests {
             px += 1;
             let size = metrics.find_size(px);
             for block in 0..CJK_BLOCKS {
-                size.measure_advance_26_6(
-                    char::from_u32(CJK_FIRST + (block << BLOCK_SHIFT)).unwrap(),
-                );
+                size.measure_advance_26_6(char::from_u32(CJK_FIRST + (block << BLOCK_SHIFT)).unwrap());
             }
         }
         assert_eq!(count_blocks(metrics), KEPT_BLOCKS as usize);
@@ -1667,10 +1557,7 @@ mod tests {
         for px in 1..=300 {
             metrics.find_size(px);
         }
-        assert_eq!(
-            metrics.sizes.iter().flatten().count(),
-            300 - usize::from(KEPT_SIZES)
-        );
+        assert_eq!(metrics.sizes.iter().flatten().count(), 300 - usize::from(KEPT_SIZES));
     }
 
     // Catches a size between two whole pixels that the limits of the metrics leave out, which lets a guest that drags a
@@ -1693,9 +1580,7 @@ mod tests {
                 .metrics
                 .find_fractional_size(((px_26_6 + 32) >> 6) as u16, px_26_6);
             for block in (0..CJK_BLOCKS).filter(|_| frame >= drag_count) {
-                size.measure_advance_26_6(
-                    char::from_u32(CJK_FIRST + (block << BLOCK_SHIFT)).unwrap(),
-                );
+                size.measure_advance_26_6(char::from_u32(CJK_FIRST + (block << BLOCK_SHIFT)).unwrap());
             }
             let blocks_per_table = count_blocks_per_table(&fonts.metrics);
             assert!(blocks_per_table.len() <= usize::from(KEPT_SIZES), "{frame}");
@@ -1741,8 +1626,7 @@ mod tests {
     // Catches a flip that rewrites a page a frame in flight still reads, a glyph placed past the live page or outside its
     // cursor, and a flip that keeps a glyph of the old page
     #[test]
-    fn many_flips_of_small_pages_place_every_glyph_in_the_live_page_with_the_bytes_of_a_fresh_cache()
-     {
+    fn many_flips_of_small_pages_place_every_glyph_in_the_live_page_with_the_bytes_of_a_fresh_cache() {
         let mut small = BakedGlyphs::new(SMALL_PAGE_BYTES);
         let mut fresh = BakedGlyphs::new(GLYPH_PAGE_BYTES);
         let chars: Vec<char> = ('A'..='Z').chain('a'..='z').collect();
@@ -1766,8 +1650,7 @@ mod tests {
                 let len = u32::from(glyph.width) * u32::from(glyph.height);
                 assert!(
                     glyph.atlas_offset >= page * SMALL_PAGE_BYTES
-                        && glyph.atlas_offset + len
-                            <= page * SMALL_PAGE_BYTES + small.fonts.glyphs.cursor(),
+                        && glyph.atlas_offset + len <= page * SMALL_PAGE_BYTES + small.fonts.glyphs.cursor(),
                     "{ch:?} at {font_size} px lands at {} outside page {page} and its cursor",
                     glyph.atlas_offset
                 );
@@ -1781,10 +1664,7 @@ mod tests {
                         fresh_glyph.height
                     )
                 );
-                assert_eq!(
-                    bitmap, fresh_bitmap,
-                    "{ch:?} at {font_size} px phase {phase}"
-                );
+                assert_eq!(bitmap, fresh_bitmap, "{ch:?} at {font_size} px phase {phase}");
             }
         }
         assert!(flip_frames.len() >= 5, "flips at frames {flip_frames:?}");
@@ -1859,19 +1739,14 @@ mod tests {
         for face in faces {
             let size = glyphs.fonts.metrics.find_size(face | 16);
             let [i, w] = ['i', 'W'].map(|ch| size.measure_advance_26_6(ch));
-            assert_eq!(
-                i == w,
-                face & FONT_MONO != 0,
-                "face {face:#06x} gives i {i} and W {w}"
-            );
+            assert_eq!(i == w, face & FONT_MONO != 0, "face {face:#06x} gives i {i} and W {w}");
         }
     }
 
     // Catches an underline above the baseline or a strikethrough below it, a decoration that rounds to no pixel at a small
     // size, and a strikethrough that misses the lowercase letters
     #[test]
-    fn the_decorations_of_every_face_sit_below_and_across_the_baseline_and_are_at_least_one_pixel_thick()
-     {
+    fn the_decorations_of_every_face_sit_below_and_across_the_baseline_and_are_at_least_one_pixel_thick() {
         let mut metrics = HostFonts::new().metrics;
         for face in (0..FACE_COUNT as u16).map(|face| face << FACE_SHIFT) {
             for px in [6, 16, 40] {
@@ -1939,9 +1814,7 @@ mod tests {
         let (system, queries) = create_counted_system(|_, _| None);
         let mut glyphs = BakedGlyphs::with_system(system);
         let notdef = glyphs.fonts.metrics.find_size(16).notdef;
-        let chars: Vec<char> = (CJK_FIRST..CJK_FIRST + 6)
-            .filter_map(char::from_u32)
-            .collect();
+        let chars: Vec<char> = (CJK_FIRST..CJK_FIRST + 6).filter_map(char::from_u32).collect();
         for px in [16, 20] {
             for &ch in &chars {
                 let advance = glyphs.measure(ch, px);
@@ -1979,10 +1852,7 @@ mod tests {
         for &(face, ch) in &pairs {
             glyphs.measure(ch, face | 16);
         }
-        assert_eq!(
-            glyphs.fonts.glyphs.fallback.borrow().fonts.len(),
-            MAX_FALLBACK_FONTS
-        );
+        assert_eq!(glyphs.fonts.glyphs.fallback.borrow().fonts.len(), MAX_FALLBACK_FONTS);
         let (face, ch) = pairs[MAX_FALLBACK_FONTS];
         let mut empty = BakedGlyphs::with_system(create_empty_system());
         assert_eq!(glyphs.measure(ch, face | 16), empty.measure(ch, face | 16));
@@ -2027,10 +1897,7 @@ mod tests {
         assert_eq!(queries.get(), 0);
         glyphs.measure(missing, 20);
         assert_eq!(queries.get(), 1);
-        assert_eq!(
-            glyphs.measure(missing, 16),
-            mono.measure(missing, FONT_MONO | 16)
-        );
+        assert_eq!(glyphs.measure(missing, 16), mono.measure(missing, FONT_MONO | 16));
         assert_eq!(queries.get(), 1);
     }
 
@@ -2061,20 +1928,14 @@ mod tests {
         assert_eq!(convert_units(-1, 2, 1), -1);
         assert_eq!(convert_units(-3, 1000, 2048), -6);
         for units in 0..=2000 {
-            assert_eq!(
-                convert_units(convert_units(units, 1000, 2048), 2048, 1000),
-                units
-            );
+            assert_eq!(convert_units(convert_units(units, 1000, 2048), 2048, 1000), units);
         }
     }
 
     // Catches the index of a face inside a collection that is dropped, which draws the first face of the file
     #[test]
     fn the_second_face_of_a_collection_draws_from_that_face() {
-        let fonts = [
-            read_font_file(INTER_REGULAR_FILE),
-            read_font_file(CASCADIA_MONO_FILE),
-        ];
+        let fonts = [read_font_file(INTER_REGULAR_FILE), read_font_file(CASCADIA_MONO_FILE)];
         let collection: &'static [u8] = Vec::leak(build_collection(fonts));
         let mut glyphs = BakedGlyphs::with_system(Box::new(move |_, _| {
             Some(SystemFont {
@@ -2115,10 +1976,7 @@ mod tests {
             (top - bottom) / last as f64
         };
         let [upright_lean, oblique_lean] = [lean(&mut upright), lean(&mut oblique)];
-        assert!(
-            upright_lean.abs() < 0.02,
-            "the upright stem leans {upright_lean}"
-        );
+        assert!(upright_lean.abs() < 0.02, "the upright stem leans {upright_lean}");
         assert!(
             (0.2..=0.3).contains(&oblique_lean),
             "the oblique stem leans {oblique_lean}"
@@ -2141,10 +1999,7 @@ mod tests {
         let ch = find_cascadia_only_char(BOX_DRAWING_BLOCK + 2);
         let em_24th = 48 * UNITS_PER_PX_26_6 / EMBOLDEN_EM_FRACTION;
         let widening = bold.measure(ch, 48) - regular.measure(ch, 48);
-        assert!(
-            (widening - em_24th).abs() <= 1,
-            "the advance grew by {widening}"
-        );
+        assert!((widening - em_24th).abs() <= 1, "the advance grew by {widening}");
         let (regular_glyph, regular_bitmap) = regular.bake(ch, 48, 0).unwrap();
         let (bold_glyph, bold_bitmap) = bold.bake(ch, 48, 0).unwrap();
         let coverage = |bitmap: &[u8]| bitmap.iter().map(|&value| u32::from(value)).sum::<u32>();
@@ -2167,12 +2022,7 @@ mod tests {
         let mut union = Vec::new();
         let placement = merge_coverage([(&[], empty), (&[255; 4], stroke)], &mut union);
         assert_eq!(
-            (
-                placement.left,
-                placement.top,
-                placement.width,
-                placement.height
-            ),
+            (placement.left, placement.top, placement.width, placement.height),
             (400, -800, 2, 2)
         );
         assert_eq!(union, [255; 4]);

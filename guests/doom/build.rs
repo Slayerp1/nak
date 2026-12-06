@@ -135,21 +135,14 @@ fn main() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     let object_dir = out_dir.join("obj");
     fs::create_dir_all(&object_dir).expect("create the object folder in OUT_DIR");
-    let manifest_dir =
-        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
+    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
     let include_dir = manifest_dir.join("include");
     let mut sources: Vec<PathBuf> = DOOM_SOURCES
         .iter()
         .map(|name| source_dir.join(format!("{name}.c")))
         .collect();
     sources.extend(GUEST_SOURCES.map(|source| manifest_dir.join(source)));
-    let objects = compile_sources(
-        &zig,
-        &out_dir,
-        &object_dir,
-        &sources,
-        &[&include_dir, &source_dir],
-    );
+    let objects = compile_sources(&zig, &out_dir, &object_dir, &sources, &[&include_dir, &source_dir]);
     let library = out_dir.join(format!("lib{LIBRARY_NAME}.a"));
     let _ = fs::remove_file(&library);
     let mut archive = create_zig_command(&zig, &out_dir);
@@ -246,9 +239,7 @@ fn start_command(command: &mut Command) -> Child {
 }
 
 fn wait_for_success(mut child: Child, task: &str) {
-    let status = child
-        .wait()
-        .unwrap_or_else(|error| panic!("wait for {task}: {error}"));
+    let status = child.wait().unwrap_or_else(|error| panic!("wait for {task}: {error}"));
     if !status.success() {
         eprintln!("{task} failed with {status}");
         process::exit(1);

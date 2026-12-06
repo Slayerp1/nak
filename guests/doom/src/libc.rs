@@ -109,12 +109,7 @@ pub unsafe extern "C" fn remove(path: *const c_char) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int {
-    let (from, to) = unsafe {
-        (
-            CStr::from_ptr(from).to_bytes(),
-            CStr::from_ptr(to).to_bytes(),
-        )
-    };
+    let (from, to) = unsafe { (CStr::from_ptr(from).to_bytes(), CStr::from_ptr(to).to_bytes()) };
     if to.len() > FILE_NAME_CAPACITY {
         return -1;
     }
@@ -268,12 +263,7 @@ pub extern "C" fn fflush(_file: *mut c_void) -> c_int {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fread(
-    buffer: *mut c_void,
-    size: usize,
-    count: usize,
-    file: *mut c_void,
-) -> usize {
+pub unsafe extern "C" fn fread(buffer: *mut c_void, size: usize, count: usize, file: *mut c_void) -> usize {
     let file = unsafe { &mut *file.cast::<MemoryFile>() };
     if size * count == 1 {
         if file.position >= file.len {
@@ -294,12 +284,7 @@ pub unsafe extern "C" fn fread(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fwrite(
-    buffer: *const c_void,
-    size: usize,
-    count: usize,
-    file: *mut c_void,
-) -> usize {
+pub unsafe extern "C" fn fwrite(buffer: *const c_void, size: usize, count: usize, file: *mut c_void) -> usize {
     let file = unsafe { &mut *file.cast::<MemoryFile>() };
     let bytes = size * count;
     if bytes == 1 && file.position < file.capacity {
@@ -358,11 +343,7 @@ pub unsafe extern "C" fn fprintf(_file: *mut c_void, _format: *const c_char, _ar
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vfprintf(
-    _file: *mut c_void,
-    format: *const c_char,
-    mut args: VaList,
-) -> c_int {
+pub unsafe extern "C" fn vfprintf(_file: *mut c_void, format: *const c_char, mut args: VaList) -> c_int {
     let message = unsafe { &mut *STOP_MESSAGE.as_ptr() };
     let mut out = BufferOut {
         buffer: message.bytes.as_mut_ptr(),
@@ -375,22 +356,12 @@ pub unsafe extern "C" fn vfprintf(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn snprintf(
-    buffer: *mut c_char,
-    n: usize,
-    format: *const c_char,
-    args: ...
-) -> c_int {
+pub unsafe extern "C" fn snprintf(buffer: *mut c_char, n: usize, format: *const c_char, args: ...) -> c_int {
     unsafe { vsnprintf(buffer, n, format, args) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vsnprintf(
-    buffer: *mut c_char,
-    n: usize,
-    format: *const c_char,
-    mut args: VaList,
-) -> c_int {
+pub unsafe extern "C" fn vsnprintf(buffer: *mut c_char, n: usize, format: *const c_char, mut args: VaList) -> c_int {
     let mut out = BufferOut {
         buffer: buffer.cast(),
         capacity: n,
@@ -514,12 +485,7 @@ unsafe fn create_save_file(name: &[u8]) -> Option<&'static mut SaveFile> {
     Some(save)
 }
 
-unsafe fn compare_bytes(
-    a: *const c_char,
-    b: *const c_char,
-    n: usize,
-    fold: impl Fn(u8) -> u8,
-) -> c_int {
+unsafe fn compare_bytes(a: *const c_char, b: *const c_char, n: usize, fold: impl Fn(u8) -> u8) -> c_int {
     let (a, b) = (a.cast::<u8>(), b.cast::<u8>());
     for i in 0..n {
         let (x, y) = unsafe { (fold(*a.add(i)), fold(*b.add(i))) };
@@ -577,13 +543,7 @@ fn read_number(format: &[u8], i: &mut usize) -> usize {
     value
 }
 
-fn write_integer(
-    out: &mut BufferOut,
-    value: c_int,
-    width: usize,
-    precision: Option<usize>,
-    is_zero_padded: bool,
-) {
+fn write_integer(out: &mut BufferOut, value: c_int, width: usize, precision: Option<usize>, is_zero_padded: bool) {
     let mut digits = [0u8; U32_DIGITS];
     let mut count = 0;
     let mut magnitude = value.unsigned_abs();

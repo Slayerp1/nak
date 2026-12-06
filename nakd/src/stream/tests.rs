@@ -19,21 +19,13 @@ fn a_push_wakes_the_io_thread_once_per_drain_to_empty_and_a_dropped_writer_wakes
     let (writer, feed) = bench.open();
 
     assert_eq!(writer.try_send_chunk(&b"a"[..]), Ok(()));
-    assert_eq!(
-        bench.count_ready(),
-        0,
-        "the flag starts set until the stream opens"
-    );
+    assert_eq!(bench.count_ready(), 0, "the flag starts set until the stream opens");
     assert_eq!(take(&feed), (b"a".to_vec(), false));
     assert!(feed.take_chunk().is_none());
 
     assert_eq!(writer.try_send_chunk(&b"b"[..]), Ok(()));
     assert_eq!(writer.try_send_chunk(&b"c"[..]), Ok(()));
-    assert_eq!(
-        bench.count_ready(),
-        1,
-        "a burst after a drain to empty sends one"
-    );
+    assert_eq!(bench.count_ready(), 1, "a burst after a drain to empty sends one");
     assert_eq!(take(&feed), (b"bc".to_vec(), false));
     assert_eq!(writer.try_send_chunk(&b"x"[..]), Ok(()));
     assert_eq!(
@@ -61,18 +53,14 @@ fn a_push_wakes_the_io_thread_once_per_drain_to_empty_and_a_dropped_writer_wakes
     assert_eq!(writer.try_send_chunk(Bytes::new()), Ok(()));
     assert_eq!(bench.count_ready(), 0, "a chunk of 0 B does not wake");
     drop(writer);
-    assert_eq!(
-        bench.count_ready(),
-        1,
-        "a drop on a drained queue wakes for the FIN"
-    );
+    assert_eq!(bench.count_ready(), 1, "a drop on a drained queue wakes for the FIN");
     assert_eq!(take(&feed), (Vec::new(), true));
     assert_eq!(bench.shared.memory_used(), 0);
 }
 
 #[test]
 fn a_writer_dropped_with_queued_chunks_ends_on_its_last_chunk_and_a_dropped_feed_closes_the_writer_and_frees_the_queue()
- {
+{
     let mut bench = QueueBench::new();
     let (writer, feed) = bench.open();
     assert_eq!(writer.try_send_msg(&b"hi"[..]), Ok(()));
@@ -92,8 +80,7 @@ fn a_writer_dropped_with_queued_chunks_ends_on_its_last_chunk_and_a_dropped_feed
 }
 
 #[test]
-fn a_queue_full_of_one_byte_chunks_or_empty_messages_holds_a_few_items_and_frees_its_tail_on_the_drain()
- {
+fn a_queue_full_of_one_byte_chunks_or_empty_messages_holds_a_few_items_and_frees_its_tail_on_the_drain() {
     let mut bench = QueueBench::new();
     for is_msg in [false, true] {
         let (writer, feed) = bench.open();
@@ -113,11 +100,7 @@ fn a_queue_full_of_one_byte_chunks_or_empty_messages_holds_a_few_items_and_frees
                 "{}",
                 state.chunks.len()
             );
-            assert!(
-                state.tail.capacity() <= MAX_TAIL_LEN,
-                "{}",
-                state.tail.capacity()
-            );
+            assert!(state.tail.capacity() <= MAX_TAIL_LEN, "{}", state.tail.capacity());
         }
         while feed.take_chunk().is_some() {}
         assert_eq!(writer.0.lock().tail.capacity(), 0);
@@ -126,8 +109,7 @@ fn a_queue_full_of_one_byte_chunks_or_empty_messages_holds_a_few_items_and_frees
 }
 
 #[test]
-fn a_message_of_the_copy_limit_reaches_the_feed_as_the_allocation_the_hub_pushed_after_its_prefix()
-{
+fn a_message_of_the_copy_limit_reaches_the_feed_as_the_allocation_the_hub_pushed_after_its_prefix() {
     let mut bench = QueueBench::new();
     let (writer, feed) = bench.open();
     let payload = Bytes::from(vec![9u8; COPY_LIMIT]);
@@ -136,10 +118,7 @@ fn a_message_of_the_copy_limit_reaches_the_feed_as_the_allocation_the_hub_pushed
     let prefix = feed.take_chunk().unwrap();
     assert_eq!(&prefix.bytes[..], &(COPY_LIMIT as u32).to_le_bytes()[..]);
     let body = feed.take_chunk().unwrap();
-    assert_eq!(
-        (body.bytes.as_ptr(), body.bytes.len()),
-        (pointer, COPY_LIMIT)
-    );
+    assert_eq!((body.bytes.as_ptr(), body.bytes.len()), (pointer, COPY_LIMIT));
 }
 
 #[test]

@@ -3,9 +3,9 @@
 //! the trigger of a tooltip.
 
 use super::{
-    CapturedFrame, ClipRect, FontMetrics, HOST_HIDDEN, LayoutSolver, MAX_PX,
-    calculate_permille_width, find_nearest_ancestor_role, is_focusable, is_hover_layer,
-    is_top_layer, read_size_bounds, resolve_font_size, takes_pointer,
+    CapturedFrame, ClipRect, FontMetrics, HOST_HIDDEN, LayoutSolver, MAX_PX, calculate_permille_width,
+    find_nearest_ancestor_role, is_focusable, is_hover_layer, is_top_layer, read_size_bounds, resolve_font_size,
+    takes_pointer,
 };
 use std::collections::HashSet;
 use std::ops::Range;
@@ -14,10 +14,10 @@ use crate::layout::anchor::find_subtree_end;
 use crate::scale::to_device_size;
 use crate::scroll::{HORIZONTAL, VERTICAL};
 use nak_abi::element::{
-    A11Y_MODAL, A11Y_TIP_WHEN_CUT, DISABLED_ID, FONT_ELLIPSIS, LAYER_ALIGN_CENTER, LAYER_ALIGN_END,
-    LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_SIDE_BLOCK_END, LAYER_SIDE_INLINE_END,
-    LAYER_SIDE_INLINE_START, LAYER_SIDE_MASK, LAYOUT_EXPAND_W, LAYOUT_TEXT_WRAP,
-    LAYOUT_WIDTH_PERMILLE, ROLE_LISTBOX, ROLE_MENU, ROLE_MENU_ITEM, ROLE_OPTION, UiElement,
+    A11Y_MODAL, A11Y_TIP_WHEN_CUT, DISABLED_ID, FONT_ELLIPSIS, LAYER_ALIGN_CENTER, LAYER_ALIGN_END, LAYER_ALIGN_INSIDE,
+    LAYER_ALIGN_MASK, LAYER_SIDE_BLOCK_END, LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START, LAYER_SIDE_MASK,
+    LAYOUT_EXPAND_W, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, ROLE_LISTBOX, ROLE_MENU, ROLE_MENU_ITEM, ROLE_OPTION,
+    UiElement,
 };
 
 /// The room a top layer keeps from the edges of the View on a side of its anchor, in logical pixels.
@@ -145,9 +145,7 @@ impl LayoutSolver {
         let elements = self.frame.elements();
         let ends = self.collect_layer_ends();
         let modals: Vec<usize> = (elements.iter().enumerate())
-            .filter(|(_, elem)| {
-                (elem.a11y_flags & A11Y_MODAL) != 0 && (elem.layout_flags & HOST_HIDDEN) == 0
-            })
+            .filter(|(_, elem)| (elem.a11y_flags & A11Y_MODAL) != 0 && (elem.layout_flags & HOST_HIDDEN) == 0)
             .map(|(index, _)| index)
             .collect();
         // The element under the press and its ancestors from the root on, so an element holds the press when it is in it
@@ -237,9 +235,7 @@ impl LayoutSolver {
         while at < end {
             let elem = &elements[at];
             // A nested group and a hidden layer keep their items to themselves
-            if elem.role == group_role
-                || (is_top_layer(elem.layout_flags) && self.is_layer_hidden(at))
-            {
+            if elem.role == group_role || (is_top_layer(elem.layout_flags) && self.is_layer_hidden(at)) {
                 at = find_subtree_end(elements, at);
                 continue;
             }
@@ -263,12 +259,7 @@ impl LayoutSolver {
     /// through its ancestors, it is the first that is the anchor of a hover layer or a text with `A11Y_TIP_WHEN_CUT` that
     /// a line cuts with `…`. A trigger in a control whose layer of the placement 5 shows gives none, so a tooltip never
     /// covers its menu.
-    pub fn find_tip_trigger(
-        &self,
-        mouse_x: i32,
-        mouse_y: i32,
-        metrics: &mut impl FontMetrics,
-    ) -> Option<TipTrigger> {
+    pub fn find_tip_trigger(&self, mouse_x: i32, mouse_y: i32, metrics: &mut impl FontMetrics) -> Option<TipTrigger> {
         if !self.has_tooltips() {
             return None;
         }
@@ -276,9 +267,7 @@ impl LayoutSolver {
         let mut index = self.hit_test_index(mouse_x, mouse_y)?;
         loop {
             let elem = &elements[index];
-            let is_anchor = (self.frame.hover_anchors)
-                .binary_search(&(index as u32))
-                .is_ok();
+            let is_anchor = (self.frame.hover_anchors).binary_search(&(index as u32)).is_ok();
             let is_cut_text = !is_anchor
                 && (elem.a11y_flags & A11Y_TIP_WHEN_CUT) != 0
                 && (elem.font_size & FONT_ELLIPSIS) != 0
@@ -306,11 +295,8 @@ impl LayoutSolver {
     /// Whether the last solve showed the tooltip of a hover layer.
     pub fn has_shown_tip(&self) -> bool {
         self.shown_anchor.is_some_and(|anchor| {
-            (self.frame.top_layers.iter()).any(|layer| {
-                layer.is_hover
-                    && layer.anchor == anchor
-                    && !self.is_layer_hidden(layer.index as usize)
-            })
+            (self.frame.top_layers.iter())
+                .any(|layer| layer.is_hover && layer.anchor == anchor && !self.is_layer_hidden(layer.index as usize))
         })
     }
 
@@ -336,9 +322,7 @@ impl LayoutSolver {
     /// The trigger of the tooltip of the focusable element `id`, when it is the anchor of a hover layer.
     pub fn find_focus_tip_trigger(&self, id: u64) -> Option<TipTrigger> {
         let index = self.find_focusable_index(id)?;
-        (self.frame.hover_anchors)
-            .binary_search(&(index as u32))
-            .ok()?;
+        (self.frame.hover_anchors).binary_search(&(index as u32)).ok()?;
         if self.has_shown_layer(index) {
             return None;
         }
@@ -347,15 +331,10 @@ impl LayoutSolver {
 
     /// The text of the cut text of `trigger` while a line of the last solve cuts it with `…`, at the index of `trigger` or,
     /// for a trigger with an id that a new frame moved, at the element of that id.
-    pub fn find_cut_text(
-        &self,
-        trigger: TipTrigger,
-        metrics: &mut impl FontMetrics,
-    ) -> Option<CutText<'_>> {
+    pub fn find_cut_text(&self, trigger: TipTrigger, metrics: &mut impl FontMetrics) -> Option<CutText<'_>> {
         let elements = self.frame.elements();
-        let is_trigger = |elem: &UiElement| {
-            to_tip_id(elem.id) == trigger.id && (elem.a11y_flags & A11Y_TIP_WHEN_CUT) != 0
-        };
+        let is_trigger =
+            |elem: &UiElement| to_tip_id(elem.id) == trigger.id && (elem.a11y_flags & A11Y_TIP_WHEN_CUT) != 0;
         let at = trigger.index as usize;
         let index = if elements.get(at).is_some_and(is_trigger) {
             at
@@ -377,8 +356,7 @@ impl LayoutSolver {
         let [start_x, top_y] = first_line.filter(|_| is_cut)?.map(|at| at as i32);
         let node = &self.scratch[index];
         let [top, _, _, left] = elem.padding.map(i32::from);
-        let [inner_end_x, inner_end_y] =
-            [node.x + left + node.inner_w, node.y + top + node.inner_h];
+        let [inner_end_x, inner_end_y] = [node.x + left + node.inner_w, node.y + top + node.inner_h];
         Some(CutText {
             inner: ClipRect::from_rect(start_x, top_y, inner_end_x - start_x, inner_end_y - top_y),
             font_size: resolve_font_size(elem.font_size) & !FONT_ELLIPSIS,
@@ -437,12 +415,7 @@ impl LayoutSolver {
     // it was, and the scroll of the layer is clamped to the box this place leaves
     #[cold]
     #[inline(never)]
-    pub(super) fn place_top_layer(
-        &mut self,
-        index: usize,
-        parent: usize,
-        view_rect: ClipRect,
-    ) -> ClipRect {
+    pub(super) fn place_top_layer(&mut self, index: usize, parent: usize, view_rect: ClipRect) -> ClipRect {
         let Some(layer) = self.frame.find_top_layer(index) else {
             return ClipRect::default();
         };
@@ -459,19 +432,13 @@ impl LayoutSolver {
         let mut cut = size;
         if is_shown {
             let offset = self.read_offset_block(index, [anchor.inner_w, anchor.inner_h]);
-            let spans =
-                [[anchor.x, anchor.w], [anchor.y, anchor.h]].map(|span| span.map(i64::from));
-            let view = [
-                [view_rect.min_x, view_rect.max_x],
-                [view_rect.min_y, view_rect.max_y],
-            ]
-            .map(|span| span.map(i64::from));
+            let spans = [[anchor.x, anchor.w], [anchor.y, anchor.h]].map(|span| span.map(i64::from));
+            let view = [[view_rect.min_x, view_rect.max_x], [view_rect.min_y, view_rect.max_y]]
+                .map(|span| span.map(i64::from));
             if (flags & LAYER_ALIGN_MASK) == LAYER_ALIGN_INSIDE {
                 for axis in [HORIZONTAL, VERTICAL] {
                     let [start, end] = view[axis];
-                    let at = (spans[axis][0] + offset[axis])
-                        .min(end - size[axis])
-                        .max(start);
+                    let at = (spans[axis][0] + offset[axis]).min(end - size[axis]).max(start);
                     position[axis] = at;
                     cut[axis] = size[axis].min(end - at).max(0);
                 }
@@ -500,11 +467,7 @@ impl LayoutSolver {
                 let prefers_after = matches!(side, LAYER_SIDE_BLOCK_END | LAYER_SIDE_INLINE_END);
                 // The offset on the main axis moves the layer away from its anchor on its side, so a flip negates it. An
                 // anchor that passes an edge leaves its layer at the edge
-                let away = if prefers_after {
-                    offset[main]
-                } else {
-                    -offset[main]
-                };
+                let away = if prefers_after { offset[main] } else { -offset[main] };
                 let [anchor_start, anchor_len] = spans[main];
                 let after_at = (anchor_start + anchor_len + gap + away).max(start);
                 let before_end = (anchor_start - gap - away).min(end);
@@ -600,9 +563,7 @@ impl LayoutSolver {
         } else {
             self.calculate_content_clip(self.frame.elements()[anchor].parent_idx as usize)
         };
-        !clip.is_empty()
-            && (clip.min_x..=clip.max_x).contains(&node.x)
-            && (clip.min_y..=clip.max_y).contains(&node.y)
+        !clip.is_empty() && (clip.min_x..=clip.max_x).contains(&node.x) && (clip.min_y..=clip.max_y).contains(&node.y)
     }
 
     // The subtrees of the top layers `indices`, which come in the order of the frame, each apart from the ones before it, so
@@ -626,9 +587,7 @@ impl LayoutSolver {
         let mut ends = vec![elements.len(); layers.len()];
         let mut open: Vec<usize> = Vec::new();
         let mut next = 0;
-        let first = layers
-            .first()
-            .map_or(elements.len(), |layer| layer.index as usize);
+        let first = layers.first().map_or(elements.len(), |layer| layer.index as usize);
         for (at, elem) in elements.iter().enumerate().skip(first) {
             let parent = elem.parent_idx as usize;
             while let Some(&last) = open.last()
@@ -637,10 +596,7 @@ impl LayoutSolver {
                 ends[last] = at;
                 open.pop();
             }
-            if layers
-                .get(next)
-                .is_some_and(|layer| layer.index as usize == at)
-            {
+            if layers.get(next).is_some_and(|layer| layer.index as usize == at) {
                 open.push(next);
                 next += 1;
             }
@@ -664,9 +620,7 @@ impl LayoutSolver {
 
     fn has_shown_layer(&self, anchor: usize) -> bool {
         (self.frame.top_layers.iter()).any(|layer| {
-            !layer.is_hover
-                && layer.anchor as usize == anchor
-                && !self.is_layer_hidden(layer.index as usize)
+            !layer.is_hover && layer.anchor as usize == anchor && !self.is_layer_hidden(layer.index as usize)
         })
     }
 
@@ -684,8 +638,7 @@ impl LayoutSolver {
         let elements = self.frame.elements();
         let anchors = &self.frame.hover_anchors;
         if trigger.id != 0 {
-            return (anchors.iter().copied())
-                .find(|&anchor| elements[anchor as usize].id == trigger.id);
+            return (anchors.iter().copied()).find(|&anchor| elements[anchor as usize].id == trigger.id);
         }
         let is_anchor = anchors.binary_search(&trigger.index).is_ok();
         (is_anchor && to_tip_id(elements[trigger.index as usize].id) == 0).then_some(trigger.index)

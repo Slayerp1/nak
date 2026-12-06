@@ -59,8 +59,7 @@ impl SdkGuest {
         header.heap_size = HEAP_BYTES.next_multiple_of(OS_PAGE_SIZE);
         let layout = SectionLayout::from_header(&header).expect("a valid header of SimWorld");
         let len = (layout.heap_offset + layout.heap_size) as usize;
-        let memory =
-            vec![CacheAlignedElement::default(); len.div_ceil(size_of::<CacheAlignedElement>())];
+        let memory = vec![CacheAlignedElement::default(); len.div_ceil(size_of::<CacheAlignedElement>())];
         nak_sdk::host_sim::reset_statics();
         Self {
             memory,
@@ -85,8 +84,7 @@ impl SdkGuest {
         render: impl FnOnce(&mut nak_sdk::Ui),
     ) -> FrameOutput {
         let arena_end = self.layout.frame_arena_offset + self.layout.frame_arena_size;
-        let budget =
-            (self.layout.frame_arena_size / MAX_HOST_INPUT_DIVISOR) & !(HOST_INPUT_ALIGN - 1);
+        let budget = (self.layout.frame_arena_size / MAX_HOST_INPUT_DIVISOR) & !(HOST_INPUT_ALIGN - 1);
         let mut context = FrameContext {
             timestamp_us,
             ..FrameContext::default()
@@ -108,8 +106,7 @@ impl SdkGuest {
             let at = write.recv_ptr as usize;
             assert!(
                 at >= self.layout.heap_offset as usize
-                    && at + write.body.len()
-                        <= (self.layout.heap_offset + self.layout.heap_size) as usize,
+                    && at + write.body.len() <= (self.layout.heap_offset + self.layout.heap_size) as usize,
                 "a completion writes inside the heap"
             );
             bytes_mut(&mut self.memory)[at..at + write.body.len()].copy_from_slice(&write.body);
@@ -126,8 +123,7 @@ impl SdkGuest {
         let ctx_at = self.layout.frame_arena_offset as usize;
         let input_at = (arena_end - host_input_bytes) as usize;
         let memory = bytes_mut(&mut self.memory);
-        memory[ctx_at..ctx_at + size_of::<FrameContext>()]
-            .copy_from_slice(bytemuck::bytes_of(&context));
+        memory[ctx_at..ctx_at + size_of::<FrameContext>()].copy_from_slice(bytemuck::bytes_of(&context));
         memory[input_at..input_at + self.input.len()].copy_from_slice(&self.input);
         let base = memory.as_mut_ptr();
         nak_sdk::host_sim::set_guest_memory(base.expose_provenance());
@@ -146,18 +142,14 @@ impl SdkGuest {
             memory[list_at..list_at + list.len()].copy_from_slice(list);
             context.sqe_offset = self.layout.data_offset;
         }
-        let arena = GuestArena::from_slice(bytes(&self.memory), &self.header)
-            .with_host_input_bytes(host_input_bytes);
+        let arena = GuestArena::from_slice(bytes(&self.memory), &self.header).with_host_input_bytes(host_input_bytes);
         let readable_tail = arena.calculate_readable_tail(context.frame_bytes_used);
         if capture_sqes(&arena, &context, readable_tail, &mut self.sqes).is_err() {
             panic!("{SDK_SQE_REFUSED}");
         }
         self.net.return_written();
         for entry in self.sqes.iter_mut() {
-            if let Err(error) = self
-                .net
-                .submit(entry, &mut self.log, &mut self.console, true, now)
-            {
+            if let Err(error) = self.net.submit(entry, &mut self.log, &mut self.console, true, now) {
                 panic!("{SDK_REQUEST_ERROR}: {error}");
             }
         }
@@ -172,8 +164,7 @@ impl SdkGuest {
     }
 
     pub(super) fn finish_call(&mut self, ticket: u64, result: CallResult) -> bool {
-        self.net
-            .complete(ticket, result, &mut self.log, &mut self.console)
+        self.net.complete(ticket, result, &mut self.log, &mut self.console)
     }
 }
 
@@ -192,21 +183,11 @@ impl RawGuest {
         }
     }
 
-    pub(super) fn submit(
-        &mut self,
-        sqe: Sqe,
-        path: &[u8],
-        meta: &[u8],
-        body: Vec<u8>,
-        now: Instant,
-    ) {
+    pub(super) fn submit(&mut self, sqe: Sqe, path: &[u8], meta: &[u8], body: Vec<u8>, now: Instant) {
         let mut list = SqeList::default();
         list.push_call(sqe, path, meta, body);
         for entry in list.iter_mut() {
-            if let Err(error) = self
-                .net
-                .submit(entry, &mut self.log, &mut self.console, true, now)
-            {
+            if let Err(error) = self.net.submit(entry, &mut self.log, &mut self.console, true, now) {
                 panic!("a raw Sqe of SimWorld raised a RequestError: {error}");
             }
         }
@@ -218,8 +199,7 @@ impl RawGuest {
     pub(super) fn take_completions(&mut self) -> Vec<Completion> {
         let mut taken = Vec::new();
         let count = self.net.completions().len();
-        self.net
-            .drain_completions(count, |completion| taken.push(completion));
+        self.net.drain_completions(count, |completion| taken.push(completion));
         check_writeback(&self.net, &taken);
         self.net.return_written();
         self.net.start_waiting();
@@ -227,8 +207,7 @@ impl RawGuest {
     }
 
     pub(super) fn finish_call(&mut self, ticket: u64, result: CallResult) -> bool {
-        self.net
-            .complete(ticket, result, &mut self.log, &mut self.console)
+        self.net.complete(ticket, result, &mut self.log, &mut self.console)
     }
 }
 

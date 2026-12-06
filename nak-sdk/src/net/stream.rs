@@ -1,8 +1,6 @@
 //! Declarative [`Stream`] handle for opening a server stream and reading raw chunks or length-prefixed messages.
 
-use nak_abi::queue::{
-    CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, OP_STREAM_OPEN, OP_STREAM_READ, SQE_QUIC_ONLY, Sqe,
-};
+use nak_abi::queue::{CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, OP_STREAM_OPEN, OP_STREAM_READ, SQE_QUIC_ONLY, Sqe};
 use nak_abi::wire::{
     MAX_SQE_RECV_LEN, MAX_STREAM_CHUNK_LEN, TRANSPORT_ERR_OUT_OF_MEMORY, TRANSPORT_ERR_OVERSIZED,
     TRANSPORT_ERR_RESET_OR_TRUNCATED,
@@ -13,11 +11,10 @@ use super::payload::{NetError, Payload, TransportError};
 use super::payload_state::HOLDS_ERROR_BODY;
 use super::request::{FULL_ARENA_HASH, INVALID_REQUEST_HASH, IntoRequest, Request, WriteError};
 use super::slots::{
-    KIND_STREAM, MARK_CANCEL_PENDING, MARK_DRAINING, MARK_NEEDS_COMPACT, MARK_STALE, MARK_TAKEN,
-    OPTION_CLASS, OPTION_NO_SLOT, OPTION_NO_SLOT_TAKEN, OPTION_RESIZE, Room, STATE_ENDED,
-    STATE_IDLE, STATE_IN_FLIGHT, STATE_WAITING, Slot, cancel_op, check_room, claim_slot, find_slot,
-    has_deferred_blocks, mark_for_slot_pass, move_block, read_error, read_frame_us, read_payload,
-    read_slot, release_slot, request_next_frame, submit_op, write_slot,
+    KIND_STREAM, MARK_CANCEL_PENDING, MARK_DRAINING, MARK_NEEDS_COMPACT, MARK_STALE, MARK_TAKEN, OPTION_CLASS,
+    OPTION_NO_SLOT, OPTION_NO_SLOT_TAKEN, OPTION_RESIZE, Room, STATE_ENDED, STATE_IDLE, STATE_IN_FLIGHT, STATE_WAITING,
+    Slot, cancel_op, check_room, claim_slot, find_slot, has_deferred_blocks, mark_for_slot_pass, move_block,
+    read_error, read_frame_us, read_payload, read_slot, release_slot, request_next_frame, submit_op, write_slot,
 };
 use crate::{SinkKey, Ui};
 
@@ -118,8 +115,7 @@ impl Stream {
         }
         let at = slot.read_pos;
         let is_utf8 = at == 0 && payload.is_utf8();
-        let chunk = (payload.len() > at)
-            .then(|| payload.read_bytes(slot.block, at, payload.len() - at, is_utf8));
+        let chunk = (payload.len() > at).then(|| payload.read_bytes(slot.block, at, payload.len() - at, is_utf8));
         if slot.user_data == 0 {
             slot.payload.clear_stream_bytes();
             slot.read_pos = 0;
@@ -194,8 +190,7 @@ impl Stream {
 
     /// Returns `true` when the stream runs over the TCP fallback because QUIC could not reach the server.
     pub fn is_degraded(&self) -> bool {
-        self.find()
-            .is_some_and(|index| read_slot(index).payload.is_degraded())
+        self.find().is_some_and(|index| read_slot(index).payload.is_degraded())
     }
 
     fn find(&self) -> Option<usize> {
@@ -324,11 +319,7 @@ impl Drop for Stream {
     }
 }
 
-fn take_msg<'a>(
-    ui: &mut Ui,
-    index: usize,
-    slot: &mut Slot,
-) -> Option<Result<Payload<'a>, NetError>> {
+fn take_msg<'a>(ui: &mut Ui, index: usize, slot: &mut Slot) -> Option<Result<Payload<'a>, NetError>> {
     let at = slot.read_pos;
     let ready = if slot.payload.holds() == HOLDS_ERROR_BODY {
         0
@@ -336,10 +327,7 @@ fn take_msg<'a>(
         slot.payload.len() - at
     };
     if ready >= MSG_PREFIX_LEN {
-        let prefix = slot
-            .payload
-            .read_bytes(slot.block, at, MSG_PREFIX_LEN, false)
-            .bytes;
+        let prefix = slot.payload.read_bytes(slot.block, at, MSG_PREFIX_LEN, false).bytes;
         let len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
         if len > calculate_class_size(usize::from(slot.class)) - MSG_PREFIX_LEN {
             cancel_op(slot);
@@ -352,9 +340,7 @@ fn take_msg<'a>(
             slot.read_pos = at + MSG_PREFIX_LEN + len;
             mark_for_slot_pass(slot, MARK_DRAINING);
             write_slot(index, *slot);
-            let msg = slot
-                .payload
-                .read_bytes(slot.block, at + MSG_PREFIX_LEN, len, false);
+            let msg = slot.payload.read_bytes(slot.block, at + MSG_PREFIX_LEN, len, false);
             let is_utf8 = core::str::from_utf8(msg.bytes).is_ok();
             return Some(Ok(Payload { is_utf8, ..msg }));
         }

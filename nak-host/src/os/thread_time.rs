@@ -13,10 +13,7 @@ mod os {
 #[cfg(target_os = "linux")]
 mod os {
     pub fn read_thread_cpu_us() -> Option<f64> {
-        let mut now = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         // @SAFETY clock_gettime writes one timespec into the local it is given
         if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) } != 0 {
             return None;

@@ -19,12 +19,8 @@ use crate::layout::CacheAlignedElement;
 use crate::scale::resolve_scale_permille;
 use interpreter::Cpu;
 use nak_abi::element::{MAX_EXT_WORDS, TEXT_INPUT_HEADER_SIZE, UiElement};
-use nak_abi::frame::{
-    FRAME_ELEMENTS_OFFSET, FrameContext, HOST_INPUT_ALIGN, MAX_HOST_INPUT_DIVISOR,
-};
-use nak_abi::nak_file::{
-    EnvelopeError, NakEnvelope, OS_PAGE_SIZE, SectionLayout, parse_nak_envelope,
-};
+use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FrameContext, HOST_INPUT_ALIGN, MAX_HOST_INPUT_DIVISOR};
+use nak_abi::nak_file::{EnvelopeError, NakEnvelope, OS_PAGE_SIZE, SectionLayout, parse_nak_envelope};
 use nak_abi::queue::{MAX_SQES, Sqe};
 use nak_abi::rotation::{ChainError, PublisherIdentity};
 use nak_transport::{ManifestCheckError, verify_signed_manifest};
@@ -150,11 +146,7 @@ pub enum SandboxTrap {
 impl fmt::Display for SandboxTrap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MemoryAccessViolation {
-                addr,
-                size,
-                is_write,
-            } => write!(
+            Self::MemoryAccessViolation { addr, size, is_write } => write!(
                 f,
                 "MemoryAccessViolation {{ addr: 0x{addr:08x}, size: 0x{size:08x}, is_write: {is_write} }}"
             ),
@@ -273,11 +265,7 @@ impl NakInstance {
     /// The first call runs under `MAX_FIRST_FRAME_INSTRUCTIONS` and every later call under `MAX_FRAME_INSTRUCTIONS`.
     /// `input` is the input region, which ends at `calculate_arena_end`, at most `calculate_input_budget` bytes and a
     /// multiple of `HOST_INPUT_ALIGN`.
-    pub fn run_render(
-        &mut self,
-        ctx: FrameContext,
-        input: &[u8],
-    ) -> Result<RenderFuel, GuestFault> {
+    pub fn run_render(&mut self, ctx: FrameContext, input: &[u8]) -> Result<RenderFuel, GuestFault> {
         if let Some(fault) = self.fault {
             cold_path();
             return Err(fault);
@@ -285,11 +273,12 @@ impl NakInstance {
         let l = self.mem.layout;
         let host_input_bytes = input.len() as u32;
         assert!(
-            host_input_bytes <= self.calculate_input_budget()
-                && host_input_bytes.is_multiple_of(HOST_INPUT_ALIGN),
+            host_input_bytes <= self.calculate_input_budget() && host_input_bytes.is_multiple_of(HOST_INPUT_ALIGN),
             "the input region fits the budget of the Frame Arena"
         );
-        // @SECURITY Only the input fields of the caller pass and the Host's layout fills the section fields, so line 2 and every reserved field reach the guest as 0 and an old FrameContext passed again hands no stale output to a guest that does not write it
+        // @SECURITY Only the input fields of the caller pass and the Host's layout fills the section fields, so line 2
+        // and every reserved field reach the guest as 0 and an old FrameContext passed again hands no stale output to
+        // a guest that does not write it
         let ctx = FrameContext {
             viewport_w: ctx.viewport_w,
             viewport_h: ctx.viewport_h,
@@ -356,8 +345,7 @@ impl NakInstance {
             // The ranking of the last window of samples is compiled at the start of the next call, so the frame that
             // took the samples does not pay for the translation too
             if let Some(ranking) = self.sampler.pending_ranking.take()
-                && let Ok(code) =
-                    native.rebuild(self.cpu.code_words(), self.mem.layout.entry_pc, &ranking)
+                && let Ok(code) = native.rebuild(self.cpu.code_words(), self.mem.layout.entry_pc, &ranking)
             {
                 *native = code;
             }
@@ -365,9 +353,7 @@ impl NakInstance {
             if sampler.sleep_remaining > 0 {
                 let result = native.call(&mut self.cpu, &mut self.mem, a0, fuel);
                 if let Ok(instructions) = result {
-                    sampler.sleep_remaining = sampler
-                        .sleep_remaining
-                        .saturating_sub(u64::from(instructions));
+                    sampler.sleep_remaining = sampler.sleep_remaining.saturating_sub(u64::from(instructions));
                 }
                 return result;
             }
@@ -462,7 +448,8 @@ struct MmuSandbox {
     layout: SectionLayout,
 }
 
-// @SAFETY The reservation behind `alloc_base` and `arena_base` is owned by this sandbox and by no other pointer, so a move to another thread hands over the whole Arena and every access runs on the thread that holds the sandbox
+// @SAFETY The reservation behind `alloc_base` and `arena_base` is owned by this sandbox and by no other pointer,
+// so a move to another thread hands over the whole Arena and every access runs on the thread that holds the sandbox
 unsafe impl Send for MmuSandbox {}
 
 impl MmuSandbox {
@@ -538,13 +525,7 @@ impl MmuSandbox {
     ///
     /// # Safety
     /// The range must be page-aligned, inside the Arena, and `init.len() <= len`.
-    unsafe fn commit_section(
-        &self,
-        offset: u32,
-        len: u32,
-        init: &[u8],
-        read_only: bool,
-    ) -> io::Result<()> {
+    unsafe fn commit_section(&self, offset: u32, len: u32, init: &[u8], read_only: bool) -> io::Result<()> {
         // Windows fails `VirtualAlloc` / `VirtualProtect` with `ERROR_INVALID_PARAMETER` for `dwSize == 0`, so empty
         // optional sections skip the syscalls entirely.
         if len == 0 {
@@ -578,11 +559,7 @@ impl MmuSandbox {
             || (!is_write && is_inside(addr, size, l.rodata_offset, rodata_pages));
         if !allowed {
             cold_path();
-            return Err(SandboxTrap::MemoryAccessViolation {
-                addr,
-                size,
-                is_write,
-            });
+            return Err(SandboxTrap::MemoryAccessViolation { addr, size, is_write });
         }
         // @SAFETY `addr` lies inside a committed section below `STACK_TOP`, so the pointer stays inside the reservation
         // of `TOTAL_RESERVE_BYTES`.
@@ -597,11 +574,7 @@ impl Drop for MmuSandbox {
         let released = unsafe { os::release(self.alloc_base.as_ptr(), TOTAL_RESERVE_BYTES) };
         // A failure means wrong arguments, a deterministic Host bug that the first debug test catches. A panic here
         // would end every tab through the panic hook, which is worse than leaking VA.
-        debug_assert!(
-            released,
-            "Arena release failed: {}",
-            io::Error::last_os_error()
-        );
+        debug_assert!(released, "Arena release failed: {}", io::Error::last_os_error());
     }
 }
 
@@ -671,13 +644,7 @@ impl<'a> GuestArena<'a> {
 
     /// Replaces `out` with the `count` words at `offset` in a readable section, and leaves it empty and returns
     /// `false` when the table is unaligned, longer than `MAX_EXT_WORDS` or outside the readable sections.
-    pub fn read_ext_words(
-        &self,
-        offset: u32,
-        count: u32,
-        readable_tail: u32,
-        out: &mut Vec<u32>,
-    ) -> bool {
+    pub fn read_ext_words(&self, offset: u32, count: u32, readable_tail: u32, out: &mut Vec<u32>) -> bool {
         out.clear();
         let len = count.saturating_mul(size_of::<u32>() as u32);
         let src = ((offset & 3) == 0 && count <= MAX_EXT_WORDS)
@@ -699,13 +666,7 @@ impl<'a> GuestArena<'a> {
 
     /// Copies `count` `Sqe` entries from `offset` into `out`, clearing `out` and returning `false` when `offset` is not
     /// 8-byte aligned, `count` exceeds `MAX_SQES`, or the slice lies outside a single readable section.
-    pub fn read_sqes(
-        &self,
-        offset: u32,
-        count: u32,
-        readable_tail: u32,
-        out: &mut Vec<Sqe>,
-    ) -> bool {
+    pub fn read_sqes(&self, offset: u32, count: u32, readable_tail: u32, out: &mut Vec<Sqe>) -> bool {
         out.clear();
         let len = count.saturating_mul(size_of::<Sqe>() as u32);
         let src = ((offset & 7) == 0 && count <= MAX_SQES)
@@ -752,13 +713,7 @@ impl<'a> GuestArena<'a> {
     }
 
     /// Copies the first `out.len()` of the `len` bytes at `offset` once all `len` lie in the sections `append_slice` reads.
-    pub fn read_prefix(
-        &self,
-        offset: u32,
-        len: u32,
-        readable_tail: u32,
-        out: &mut [u8],
-    ) -> Option<usize> {
+    pub fn read_prefix(&self, offset: u32, len: u32, readable_tail: u32, out: &mut [u8]) -> Option<usize> {
         let Some(src) = self.find_readable(offset, len, readable_tail) else {
             cold_path();
             return None;
@@ -771,12 +726,7 @@ impl<'a> GuestArena<'a> {
 
     /// Whether the `len` bytes at `offset` lie in `.rodata`, which the guest cannot write.
     pub fn is_rodata(&self, offset: u32, len: u32) -> bool {
-        is_inside(
-            offset,
-            len,
-            self.layout.rodata_offset,
-            self.layout.rodata_size,
-        )
+        is_inside(offset, len, self.layout.rodata_offset, self.layout.rodata_size)
     }
 
     pub fn rodata_size(&self) -> u32 {
@@ -801,9 +751,7 @@ impl<'a> GuestArena<'a> {
             .all(|(expected, start)| {
                 // @SAFETY `find_readable` proved the `len` bytes lie inside one committed section, and the chunk of
                 // `expected` holds at most the bytes of `chunk`
-                unsafe {
-                    copy_from_guest(chunk.as_mut_ptr(), src.wrapping_add(start), expected.len())
-                };
+                unsafe { copy_from_guest(chunk.as_mut_ptr(), src.wrapping_add(start), expected.len()) };
                 chunk[..expected.len()] == *expected
             })
     }
@@ -835,12 +783,7 @@ impl<'a> GuestArena<'a> {
             cold_path();
             return Err(AppendError::InvalidRange);
         }
-        append_from_guest(
-            field.wrapping_add(TEXT_INPUT_HEADER_SIZE),
-            len as usize,
-            max_out,
-            out,
-        )
+        append_from_guest(field.wrapping_add(TEXT_INPUT_HEADER_SIZE), len as usize, max_out, out)
     }
 
     pub(crate) fn frame_fits(&self, count: u32, frame_bytes_used: u32) -> bool {
@@ -899,19 +842,11 @@ pub struct ElementCheck {
 impl ElementCheck {
     /// Panics, at compile time in a `const`, on a byte with a refused bit inside its field, a highest value outside its
     /// field or two fields, and on a rule in the bytes 16 to 47 that the readers of 16 bytes leave out.
-    pub const fn new(
-        refused_bits: [u8; 64],
-        ordered_fields: [u8; 64],
-        highest_values: [u8; 64],
-    ) -> Self {
+    pub const fn new(refused_bits: [u8; 64], ordered_fields: [u8; 64], highest_values: [u8; 64]) -> Self {
         let mut at = 0;
         while at < 64 {
             let field = ordered_fields[at] as u16;
-            let run = if field == 0 {
-                0
-            } else {
-                field >> field.trailing_zeros()
-            };
+            let run = if field == 0 { 0 } else { field >> field.trailing_zeros() };
             assert!(refused_bits[at] & ordered_fields[at] == 0);
             assert!(highest_values[at] & !ordered_fields[at] == 0);
             assert!(run & (run + 1) == 0);
@@ -929,8 +864,7 @@ impl ElementCheck {
     pub fn passes(&self, elem: &UiElement) -> bool {
         let bytes = bytemuck::bytes_of(elem);
         (0..size_of::<UiElement>()).all(|at| {
-            (bytes[at] & self.refused_bits[at]) == 0
-                && (bytes[at] & self.ordered_fields[at]) <= self.highest_values[at]
+            (bytes[at] & self.refused_bits[at]) == 0 && (bytes[at] & self.ordered_fields[at]) <= self.highest_values[at]
         })
     }
 }
@@ -944,12 +878,7 @@ pub trait ElementVisitor {
     fn start(&mut self, count: usize);
 
     /// Checks and copies what the element at `index` points at, and may change the element in the snapshot.
-    fn visit(
-        &mut self,
-        arena: &GuestArena,
-        index: usize,
-        elem: &mut UiElement,
-    ) -> Result<(), Self::Error>;
+    fn visit(&mut self, arena: &GuestArena, index: usize, elem: &mut UiElement) -> Result<(), Self::Error>;
 }
 
 /// What `GuestArena::read_elements` did with the elements of a frame.
@@ -959,20 +888,12 @@ pub enum ElementsRead<E> {
     /// `ElementVisitor::visit` failed at `index`, and the snapshot holds the elements up to it.
     Failed { index: usize, error: E },
     /// Every element went through `ElementVisitor::visit` into the snapshot, with the largest value of each ordered field.
-    Visited {
-        is_supported: bool,
-        largest: [u8; 64],
-    },
+    Visited { is_supported: bool, largest: [u8; 64] },
 }
 
 /// Appends the `len` guest bytes at `src` to `out` unless that takes `out` past `max_out` bytes.
 #[inline(always)]
-fn append_from_guest(
-    src: *const u8,
-    len: usize,
-    max_out: usize,
-    out: &mut Vec<u8>,
-) -> Result<(), AppendError> {
+fn append_from_guest(src: *const u8, len: usize, max_out: usize, out: &mut Vec<u8>) -> Result<(), AppendError> {
     if out.len() + len > max_out {
         cold_path();
         return Err(AppendError::OutputFull);
@@ -1133,8 +1054,7 @@ unsafe fn copy_from_guest(dst: *mut u8, src: *const u8, len: usize) {
 
     // @SAFETY Every load and store below stays inside `[0 .. len)` of its buffer, which the caller proved valid.
     unsafe {
-        let store16 =
-            |at: usize, chunk: Chunk16| dst.add(at).cast::<Chunk16>().write_unaligned(chunk);
+        let store16 = |at: usize, chunk: Chunk16| dst.add(at).cast::<Chunk16>().write_unaligned(chunk);
         let copy64 = |at: usize| {
             let [a, b, c, d] = load64(src.add(at));
             store16(at, a);
@@ -1234,8 +1154,7 @@ impl ElementReader for VolatileReader<'_> {
     fn passes(&self) -> bool {
         let check = self.check;
         (0..size_of::<UiElement>()).all(|at| {
-            (self.seen_bits[at] & check.refused_bits[at]) == 0
-                && self.largest[at] <= check.highest_values[at]
+            (self.seen_bits[at] & check.refused_bits[at]) == 0 && self.largest[at] <= check.highest_values[at]
         })
     }
 
@@ -1259,12 +1178,11 @@ fn join_largest_halves([first, last]: [[u8; 16]; 2]) -> [u8; 64] {
 mod guest_loads {
     use core::arch::asm;
     use core::arch::x86_64::{
-        __m128i, __m256i, __m512i, _mm_and_si128, _mm_cmpeq_epi8, _mm_load_si128, _mm_max_epu8,
-        _mm_movemask_epi8, _mm_or_si128, _mm_setzero_si128, _mm_subs_epu8, _mm256_and_si256,
-        _mm256_load_si256, _mm256_max_epu8, _mm256_or_si256, _mm256_setzero_si256,
-        _mm256_subs_epu8, _mm256_testz_si256, _mm512_and_si512, _mm512_load_si512, _mm512_max_epu8,
-        _mm512_or_si512, _mm512_setzero_si512, _mm512_subs_epu8, _mm512_ternarylogic_epi64,
-        _mm512_test_epi64_mask,
+        __m128i, __m256i, __m512i, _mm_and_si128, _mm_cmpeq_epi8, _mm_load_si128, _mm_max_epu8, _mm_movemask_epi8,
+        _mm_or_si128, _mm_setzero_si128, _mm_subs_epu8, _mm256_and_si256, _mm256_load_si256, _mm256_max_epu8,
+        _mm256_or_si256, _mm256_setzero_si256, _mm256_subs_epu8, _mm256_testz_si256, _mm512_and_si512,
+        _mm512_load_si512, _mm512_max_epu8, _mm512_or_si512, _mm512_setzero_si512, _mm512_subs_epu8,
+        _mm512_ternarylogic_epi64, _mm512_test_epi64_mask,
     };
 
     use super::{
@@ -1685,10 +1603,7 @@ mod guest_loads {
                     check,
                     seen_bits: [_mm_setzero_si128(); 3],
                     largest: [_mm_setzero_si128(); 2],
-                    ordered: [
-                        _mm_load_si128(fields.cast()),
-                        _mm_load_si128(fields.add(48).cast()),
-                    ],
+                    ordered: [_mm_load_si128(fields.cast()), _mm_load_si128(fields.add(48).cast())],
                 }
             }
         }
@@ -1750,9 +1665,7 @@ mod guest_loads {
 /// Each one reads the bytes at `p` that its name counts, and its caller proves them readable.
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 mod guest_loads {
-    use core::arch::aarch64::{
-        uint8x16_t, vandq_u8, vdupq_n_u8, vld1q_u8, vmaxq_u8, vmaxvq_u8, vorrq_u8, vqsubq_u8,
-    };
+    use core::arch::aarch64::{uint8x16_t, vandq_u8, vdupq_n_u8, vld1q_u8, vmaxq_u8, vmaxvq_u8, vorrq_u8, vqsubq_u8};
     use core::arch::asm;
 
     use super::{
@@ -1925,8 +1838,8 @@ mod os {
     use core::ptr::NonNull;
     use std::io;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-        VirtualAlloc, VirtualFree, VirtualProtect,
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        VirtualProtect,
     };
 
     pub(super) fn reserve(len: usize) -> io::Result<NonNull<u8>> {
@@ -1968,8 +1881,8 @@ mod os {
 
         use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
         use windows_sys::Win32::System::Diagnostics::Debug::{
-            AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
-            EXCEPTION_POINTERS, FlushInstructionCache,
+            AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+            FlushInstructionCache,
         };
         use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, VirtualProtect};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -1978,17 +1891,11 @@ mod os {
 
         static FAULT_HANDLER_INSTALLED: OnceLock<bool> = OnceLock::new();
 
-        pub(in crate::sandbox) unsafe fn protect_executable(
-            addr: *mut u8,
-            len: usize,
-        ) -> io::Result<()> {
+        pub(in crate::sandbox) unsafe fn protect_executable(addr: *mut u8, len: usize) -> io::Result<()> {
             let mut old = 0;
             // @SAFETY Caller guarantees `[addr, addr + len)` is committed inside our reservation
-            let is_executable =
-                unsafe { VirtualProtect(addr.cast(), len, PAGE_EXECUTE_READ, &mut old) } != 0;
-            if is_executable
-                && unsafe { FlushInstructionCache(GetCurrentProcess(), addr.cast(), len) } != 0
-            {
+            let is_executable = unsafe { VirtualProtect(addr.cast(), len, PAGE_EXECUTE_READ, &mut old) } != 0;
+            if is_executable && unsafe { FlushInstructionCache(GetCurrentProcess(), addr.cast(), len) } != 0 {
                 Ok(())
             } else {
                 Err(io::Error::last_os_error())
@@ -2004,8 +1911,7 @@ mod os {
 
         unsafe extern "system" fn redirect_native_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
             // @SAFETY The system passes exception and context records that stay valid until the handler returns
-            let (record, context) =
-                unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+            let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
             let ip = context.Rip as usize;
             if record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
                 && let Some(epilogue) = claim_fault(ip, record.ExceptionInformation[1])
@@ -2022,18 +1928,12 @@ mod os {
     #[cfg(test)]
     pub(super) fn query(addr: *const u8) -> super::Protection {
         use super::Protection;
-        use windows_sys::Win32::System::Memory::{
-            MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery,
-        };
+        use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
 
         // @SAFETY `VirtualQuery` only inspects the address space and writes into `info`.
         let info = unsafe {
             let mut info: MEMORY_BASIC_INFORMATION = core::mem::zeroed();
-            VirtualQuery(
-                addr.cast(),
-                &mut info,
-                size_of::<MEMORY_BASIC_INFORMATION>(),
-            );
+            VirtualQuery(addr.cast(), &mut info, size_of::<MEMORY_BASIC_INFORMATION>());
             info
         };
         match (info.State, info.Protect) {
@@ -2102,8 +2002,7 @@ mod os {
 
         use crate::sandbox::jit::{FAULT_EXIT_PC, claim_fault};
 
-        type SignalAction =
-            unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void);
+        type SignalAction = unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void);
         type SignalHandler = unsafe extern "C" fn(libc::c_int);
 
         const SEGV_MAPERR: libc::c_int = 1;
@@ -2111,10 +2010,7 @@ mod os {
 
         static PREVIOUS_SEGV_ACTION: OnceLock<Option<libc::sigaction>> = OnceLock::new();
 
-        pub(in crate::sandbox) unsafe fn protect_executable(
-            addr: *mut u8,
-            len: usize,
-        ) -> io::Result<()> {
+        pub(in crate::sandbox) unsafe fn protect_executable(addr: *mut u8, len: usize) -> io::Result<()> {
             // @SAFETY Caller guarantees `[addr, addr + len)` is page aligned inside our mapping
             unsafe { super::protect(addr, len, libc::PROT_READ | libc::PROT_EXEC) }
         }
@@ -2122,14 +2018,13 @@ mod os {
         pub(in crate::sandbox) fn install_fault_handler() -> bool {
             PREVIOUS_SEGV_ACTION
                 .get_or_init(|| {
-                    // @SAFETY An all zero sigaction is an empty action with an empty mask, and the handler matches the `SA_SIGINFO` signature
+                    // @SAFETY An all zero sigaction is an empty action with an empty mask, and the handler matches
+                    // the `SA_SIGINFO` signature
                     let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
-                    action.sa_sigaction =
-                        redirect_native_fault as SignalAction as libc::sighandler_t;
+                    action.sa_sigaction = redirect_native_fault as SignalAction as libc::sighandler_t;
                     action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
                     let mut previous: libc::sigaction = unsafe { core::mem::zeroed() };
-                    let is_installed =
-                        unsafe { libc::sigaction(libc::SIGSEGV, &action, &mut previous) } == 0;
+                    let is_installed = unsafe { libc::sigaction(libc::SIGSEGV, &action, &mut previous) } == 0;
                     is_installed.then_some(previous)
                 })
                 .is_some()
@@ -2162,14 +2057,11 @@ mod os {
                     libc::signal(signal, libc::SIG_DFL);
                 },
                 Some(p) => {
-                    // @SAFETY `sa_sigaction` holds the previous handler, which takes three arguments exactly when `SA_SIGINFO` is set
+                    // @SAFETY `sa_sigaction` holds the previous handler, which takes three arguments exactly when
+                    // `SA_SIGINFO` is set
                     let handler = core::ptr::with_exposed_provenance::<()>(p.sa_sigaction);
                     if p.sa_flags & libc::SA_SIGINFO != 0 {
-                        unsafe {
-                            core::mem::transmute::<*const (), SignalAction>(handler)(
-                                signal, info, context,
-                            )
-                        }
+                        unsafe { core::mem::transmute::<*const (), SignalAction>(handler)(signal, info, context) }
                     } else {
                         unsafe { core::mem::transmute::<*const (), SignalHandler>(handler)(signal) }
                     }
@@ -2212,15 +2104,9 @@ impl<'a> GuestArena<'a> {
     pub(crate) fn from_slice(bytes: &'a [u8], header: &nak_abi::nak_file::NakHeader) -> Self {
         let layout = SectionLayout::from_header(header).expect("valid test header");
         let heap_end = (layout.heap_offset as usize) + (layout.heap_size as usize);
+        assert!(heap_end <= bytes.len(), "the test buffer must reach heap_end");
         assert!(
-            heap_end <= bytes.len(),
-            "the test buffer must reach heap_end"
-        );
-        assert!(
-            bytes
-                .as_ptr()
-                .addr()
-                .is_multiple_of(align_of::<FrameContext>()),
+            bytes.as_ptr().addr().is_multiple_of(align_of::<FrameContext>()),
             "the test buffer must be 64-byte aligned like a page-aligned Arena"
         );
         Self {
@@ -2284,7 +2170,8 @@ mod tests {
     fn mmu_sandbox_isolates_sections_guards_and_commits_empty_optional_sections() {
         const NOP: [u8; 4] = [0x13, 0, 0, 0];
 
-        // Zero-length .rodata / .data / .bss / heap must not reach `VirtualAlloc(.., 0, ..)`. Unix `mprotect` accepts a zero length, so only Windows proves the guard.
+        // Zero-length .rodata / .data / .bss / heap must not reach `VirtualAlloc(.., 0, ..)`. Unix `mprotect` accepts
+        // a zero length, so only Windows proves the guard.
         let empty_image = signed_image(test_header(4, 0, 0), &NOP);
         let empty = MmuSandbox::new(&verify_nak(&empty_image).unwrap()).expect("empty sections");
         let e = empty.layout;
@@ -2308,19 +2195,11 @@ mod tests {
 
         assert_eq!(mem.load::<4>(l.rodata_offset), Ok(*b"hell"));
         assert_eq!(mem.load::<8>(l.data_offset), Ok([1, 2, 3, 4, 0, 0, 0, 0]));
-        assert_eq!(
-            mem.load::<4>(l.rodata_offset + OS_PAGE_SIZE - 4),
-            Ok([0; 4])
-        );
+        assert_eq!(mem.load::<4>(l.rodata_offset + OS_PAGE_SIZE - 4), Ok([0; 4]));
         assert_eq!(mem.store(l.data_offset + OS_PAGE_SIZE - 4, [0; 4]), Ok(()));
 
-        let mav = |addr: u32, size: u32, is_write: bool| {
-            Some(SandboxTrap::MemoryAccessViolation {
-                addr,
-                size,
-                is_write,
-            })
-        };
+        let mav =
+            |addr: u32, size: u32, is_write: bool| Some(SandboxTrap::MemoryAccessViolation { addr, size, is_write });
         let rodata_tail = l.rodata_offset + OS_PAGE_SIZE - 2;
         let bss_tail = l.data_offset + OS_PAGE_SIZE - 2;
         let below_stack = l.stack_offset - 4;
@@ -2391,18 +2270,10 @@ mod tests {
             (l.heap_offset as i64 + page, NoAccess, "above heap"),
             (ARENA_BYTES as i64 - 1, NoAccess, "Arena end"),
             (ARENA_BYTES as i64, NoAccess, "Upper Guard start"),
-            (
-                (ARENA_BYTES + GUARD_BYTES) as i64 - 1,
-                NoAccess,
-                "Upper Guard end",
-            ),
+            ((ARENA_BYTES + GUARD_BYTES) as i64 - 1, NoAccess, "Upper Guard end"),
         ];
         for (offset, expected, name) in layer2 {
-            assert_eq!(
-                query_host_protection(&mem, offset),
-                expected,
-                "{name} at {offset:#x}"
-            );
+            assert_eq!(query_host_protection(&mem, offset), expected, "{name} at {offset:#x}");
         }
     }
 
@@ -2430,10 +2301,10 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let child_bg_color = (FRAME_ELEMENTS_OFFSET as usize
-            + size_of::<UiElement>()
-            + offset_of!(UiElement, bg_color)) as i32;
-        // Copies both templates from `.data` into the element array and stores the `heap_offset` read from `a0` into the child's `bg_color`.
+        let child_bg_color =
+            (FRAME_ELEMENTS_OFFSET as usize + size_of::<UiElement>() + offset_of!(UiElement, bg_color)) as i32;
+        // Copies both templates from `.data` into the element array and stores the `heap_offset` read from `a0` into
+        // the child's `bg_color`.
         let program = [
             i(LW, T0, A0, offset_of!(FrameContext, heap_offset) as i32),
             u(LUI, T1, l.data_offset >> 12),
@@ -2458,9 +2329,7 @@ mod tests {
 
         let stale: FrameContext = bytemuck::cast([u8::MAX; size_of::<FrameContext>()]);
         assert_eq!(
-            instance
-                .run_render(stale, &[])
-                .map(|fuel| fuel.instructions),
+            instance.run_render(stale, &[]).map(|fuel| fuel.instructions),
             Ok(4 + 6 * template_words + 4)
         );
 
@@ -2516,10 +2385,7 @@ mod tests {
             },
             "the guest must see the Host's heap_offset, never the caller's"
         );
-        assert_eq!(
-            arena.slice(l.rodata_offset, text.len() as u32, 0),
-            Some(&text[..])
-        );
+        assert_eq!(arena.slice(l.rodata_offset, text.len() as u32, 0), Some(&text[..]));
 
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let solved = solver.solve(
@@ -2633,18 +2499,11 @@ mod tests {
                             &mut visitor,
                         )
                     };
-                    let ElementsRead::Visited {
-                        is_supported,
-                        largest,
-                    } = read
-                    else {
+                    let ElementsRead::Visited { is_supported, largest } = read else {
                         panic!("{name}: the visitor failed no element");
                     };
                     assert_eq!(is_supported, expected, "{name}: byte {at} at {value:#04x}");
-                    assert_eq!(
-                        largest, expected_largest,
-                        "{name}: largest, byte {at} at {value:#04x}"
-                    );
+                    assert_eq!(largest, expected_largest, "{name}: largest, byte {at} at {value:#04x}");
                     let stored: Vec<UiElement> = out.iter().map(|element| element.0).collect();
                     let loaded: Vec<UiElement> = source.iter().map(|element| element.0).collect();
                     assert_eq!(stored, loaded, "{name}: the stored elements");
@@ -2672,10 +2531,7 @@ mod tests {
         }
     }
 
-    fn assert_copies(
-        copy: unsafe fn(*mut u8, *const u8, usize),
-        lens: impl Iterator<Item = usize>,
-    ) {
+    fn assert_copies(copy: unsafe fn(*mut u8, *const u8, usize), lens: impl Iterator<Item = usize>) {
         const GUARD: u8 = 0xAA;
         const MARGIN: usize = 16;
         let source: Vec<u8> = (0..4500u32).map(|byte| (byte * 0x9D + 7) as u8).collect();
@@ -2683,20 +2539,10 @@ mod tests {
             for start in 0..MARGIN {
                 let mut destination = vec![GUARD; MARGIN + len + MARGIN];
                 // @SAFETY Both ranges lie inside their vectors, and the caller passes a wide copy only where the CPU has it
-                unsafe {
-                    copy(
-                        destination[MARGIN..].as_mut_ptr(),
-                        source[start..].as_ptr(),
-                        len,
-                    )
-                };
+                unsafe { copy(destination[MARGIN..].as_mut_ptr(), source[start..].as_ptr(), len) };
                 let (head, rest) = destination.split_at(MARGIN);
                 let (body, tail) = rest.split_at(len);
-                assert_eq!(
-                    body,
-                    &source[start..start + len],
-                    "{len} bytes from offset {start}"
-                );
+                assert_eq!(body, &source[start..start + len], "{len} bytes from offset {start}");
                 assert!(
                     head.iter().chain(tail).all(|&byte| byte == GUARD),
                     "{len} bytes from offset {start}"
@@ -2705,7 +2551,8 @@ mod tests {
         }
     }
 
-    // Catches a fault that a later run_render forgets, and a later run_render that runs the guest again before it returns the fault.
+    // Catches a fault that a later run_render forgets, and a later run_render that runs the guest again before it
+    // returns the fault.
     #[test]
     fn a_fault_sticks_and_a_later_render_never_runs_the_guest_again() {
         let header = test_header(20, 0, 4);
@@ -2734,10 +2581,7 @@ mod tests {
     #[ignore]
     fn measure_sandbox_creation() {
         let code = [0x13u8, 0, 0, 0, 0x67, 0x80, 0, 0];
-        let bytes = signed_image(
-            test_header(8, 5, 4),
-            &[&code[..], b"hello", &[1, 2, 3, 4]].concat(),
-        );
+        let bytes = signed_image(test_header(8, 5, 4), &[&code[..], b"hello", &[1, 2, 3, 4]].concat());
         let image = verify_nak(&bytes).unwrap();
         measure("MmuSandbox::new and drop", "creation", || {
             for _ in 0..MEASURED_SANDBOXES {

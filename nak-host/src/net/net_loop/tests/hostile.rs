@@ -18,10 +18,7 @@ fn a_lying_length_with_a_trickling_body_ends_at_the_load_timeout_and_the_origin_
     rig.run_until(|rig| rig.find_job(1).rx_bytes == RESPONSE_HEAD_LEN);
     for arrived in 1..=TRICKLE_BYTES {
         rig.now = started + TRICKLE_STEP * arrived as u32;
-        rig.tcp.answer(ResponsePart::Body {
-            len: 1,
-            is_fin: false,
-        });
+        rig.tcp.answer(ResponsePart::Body { len: 1, is_fin: false });
         rig.run_until(|rig| rig.find_job(1).rx_bytes == RESPONSE_HEAD_LEN + arrived);
     }
     rig.now = started + LOAD_TIMEOUT - Duration::from_millis(1);
@@ -47,11 +44,7 @@ fn withheld_fins_hold_the_stream_slots_of_an_origin_and_its_next_load_ends_at_th
     rig.run_until(|rig| rig.tcp.held_len() == MUX_MAX_STREAMS);
     rig.tcp.answer(ResponsePart::WHOLE_WITHOUT_FIN);
     rig.run_until(|rig| rig.results.len() == MUX_MAX_STREAMS);
-    assert!(
-        rig.take_results()
-            .iter()
-            .all(|(_, outcome)| outcome.is_ok())
-    );
+    assert!(rig.take_results().iter().all(|(_, outcome)| outcome.is_ok()));
 
     let ticket = MUX_MAX_STREAMS as u64 + 1;
     rig.add_job(ticket);

@@ -77,12 +77,7 @@ fn a_busy_fetch_tries_again_after_one_two_and_four_seconds_and_a_missing_file_br
     let mut log = RequestLog::default();
     let start = Instant::now();
     bind_and_fetch(&mut images, &mut solver, &mut net, 0, start);
-    let tickets: Vec<u64> = sent
-        .collect()
-        .pictures
-        .iter()
-        .map(|&(ticket, _)| ticket)
-        .collect();
+    let tickets: Vec<u64> = sent.collect().pictures.iter().map(|&(ticket, _)| ticket).collect();
     let [busy, missing] = tickets[..] else {
         panic!("both pictures fetch");
     };
@@ -124,12 +119,7 @@ fn a_fetched_file_takes_the_size_of_its_leading_bytes_and_a_refused_prefix_stops
     let mut log = RequestLog::default();
     let now = Instant::now();
     bind_and_fetch(&mut images, &mut solver, &mut net, 0, now);
-    let tickets: Vec<u64> = sent
-        .collect()
-        .pictures
-        .iter()
-        .map(|&(ticket, _)| ticket)
-        .collect();
+    let tickets: Vec<u64> = sent.collect().pictures.iter().map(|&(ticket, _)| ticket).collect();
     let header = parse_header(PNG).unwrap();
     let size_word = header.to_size_word();
     assert!(images.finish(tickets[0], build_file(PNG.to_vec()), &mut log, now));
@@ -182,9 +172,7 @@ fn a_fragment_names_the_same_picture_and_a_bad_path_or_a_missing_origin_breaks_w
     let mut local = PathImages::default();
     local.bind(&mut solver, None, &mut log, Instant::now());
     assert_eq!(local.broken_slots(), 6);
-    let codes: Vec<_> = (log.rows().iter())
-        .map(|row| (row.path.as_str(), row.code))
-        .collect();
+    let codes: Vec<_> = (log.rows().iter()).map(|row| (row.path.as_str(), row.code)).collect();
     let expected = [
         ("/../b.png", TRANSPORT_ERR_INVALID_ARG),
         ("/a.png#bad space", TRANSPORT_ERR_INVALID_ARG),
@@ -208,12 +196,7 @@ fn a_copy_past_the_budget_leaves_and_its_picture_fetches_again_when_a_decode_ask
     let mut log = RequestLog::default();
     let now = Instant::now();
     bind_and_fetch(&mut images, &mut solver, &mut net, 0, now);
-    let tickets: Vec<u64> = sent
-        .collect()
-        .pictures
-        .iter()
-        .map(|&(ticket, _)| ticket)
-        .collect();
+    let tickets: Vec<u64> = sent.collect().pictures.iter().map(|&(ticket, _)| ticket).collect();
     let old_id = solver.encoded_pictures()[0].id;
     let mut large = PNG.to_vec();
     large.resize(LARGE_COPY, 0);
@@ -239,8 +222,7 @@ fn a_copy_past_the_budget_leaves_and_its_picture_fetches_again_when_a_decode_ask
 // decode is pending, which fetches it again in every frame, and a drop that takes a copy the page keeps ahead of one
 // the frames left out.
 #[test]
-fn copies_past_the_budget_leave_unseen_first_then_outside_the_kept_slots_and_a_pending_decode_keeps_its_copy()
- {
+fn copies_past_the_budget_leave_unseen_first_then_outside_the_kept_slots_and_a_pending_decode_keeps_its_copy() {
     let mut rows = vec![""; 60];
     rows[0] = "/top.png";
     rows[30] = "/mid.png";
@@ -274,10 +256,7 @@ fn copies_past_the_budget_leave_unseen_first_then_outside_the_kept_slots_and_a_p
     };
     images.copy_budget = 3 << 20;
     images.drop_copies(&gallery, iter::once(mid));
-    assert_eq!(
-        collect_copies(&images),
-        ["/top.png", "/mid.png", "/far.png"]
-    );
+    assert_eq!(collect_copies(&images), ["/top.png", "/mid.png", "/far.png"]);
     images.copy_budget = 2 << 20;
     images.drop_copies(&gallery, iter::once(mid));
     assert_eq!(collect_copies(&images), ["/top.png", "/mid.png"]);
@@ -295,20 +274,11 @@ fn a_broken_picture_stops_its_fetch_and_a_file_whose_header_is_out_does_not_fetc
     let mut log = RequestLog::default();
     let now = Instant::now();
     bind_and_fetch(&mut images, &mut solver, &mut net, 0, now);
-    let tickets: Vec<u64> = (sent.collect().pictures.iter())
-        .map(|&(ticket, _)| ticket)
-        .collect();
-    let ids: Vec<EncodedId> = (solver.encoded_pictures().iter())
-        .map(|picture| picture.id)
-        .collect();
+    let tickets: Vec<u64> = (sent.collect().pictures.iter()).map(|&(ticket, _)| ticket).collect();
+    let ids: Vec<EncodedId> = (solver.encoded_pictures().iter()).map(|picture| picture.id).collect();
     images.break_entry(ids[0], &BrokenImage::UnknownFormat, &mut log, Some(&net));
     assert_eq!(sent.collect().cancels, [tickets[0]]);
-    assert!(!images.finish(
-        tickets[0],
-        CallResult::fail(TRANSPORT_ERR_BUSY),
-        &mut log,
-        now
-    ));
+    assert!(!images.finish(tickets[0], CallResult::fail(TRANSPORT_ERR_BUSY), &mut log, now));
     assert!(!images.accept_header(ids[0], parse_header(PNG), &mut log, Some(&net)));
     assert_eq!(images.find_next_retry(), None);
     images.finish(tickets[1], build_file(build_dnl_jpeg()), &mut log, now);
@@ -328,21 +298,12 @@ fn a_picture_sized_by_its_prefix_fetches_again_for_a_decode_after_its_fetch_stop
     let mut log = RequestLog::default();
     let now = Instant::now();
     bind_and_fetch(&mut images, &mut solver, &mut net, 0, now);
-    let tickets: Vec<u64> = (sent.collect().pictures.iter())
-        .map(|&(ticket, _)| ticket)
-        .collect();
-    let ids: Vec<EncodedId> = (solver.encoded_pictures().iter())
-        .map(|picture| picture.id)
-        .collect();
+    let tickets: Vec<u64> = (sent.collect().pictures.iter()).map(|&(ticket, _)| ticket).collect();
+    let ids: Vec<EncodedId> = (solver.encoded_pictures().iter()).map(|picture| picture.id).collect();
     for &ticket in &tickets {
         assert!(images.take_prefix(ticket, PNG, &net, &mut log));
     }
-    images.finish(
-        tickets[1],
-        CallResult::fail(TRANSPORT_ERR_BUSY),
-        &mut log,
-        now,
-    );
+    images.finish(tickets[1], CallResult::fail(TRANSPORT_ERR_BUSY), &mut log, now);
     let mut busy_only = build_gallery(&["/busy.png"]);
     bind_and_fetch(&mut images, &mut busy_only, &mut net, 0, now);
     assert_eq!(sent.collect().cancels, [tickets[0]]);
@@ -364,9 +325,7 @@ fn a_header_that_renews_the_generation_keeps_the_fetch_in_flight_on_the_new_one(
     let mut log = RequestLog::default();
     let now = Instant::now();
     bind_and_fetch(&mut images, &mut solver, &mut net, 0, now);
-    let tickets: Vec<u64> = (sent.collect().pictures.iter())
-        .map(|&(ticket, _)| ticket)
-        .collect();
+    let tickets: Vec<u64> = (sent.collect().pictures.iter()).map(|&(ticket, _)| ticket).collect();
     let old_id = solver.encoded_pictures()[0].id;
     let mut large = PNG.to_vec();
     large.resize(LARGE_COPY, 0);
@@ -386,10 +345,7 @@ fn a_header_that_renews_the_generation_keeps_the_fetch_in_flight_on_the_new_one(
     let renewed = build_id(images.generations["/old.png"]);
     assert_ne!(renewed, old_id);
     let jobs = images.take_header_jobs(usize::MAX);
-    assert!(
-        jobs.iter()
-            .any(|job| job.id == renewed && *job.bytes == other)
-    );
+    assert!(jobs.iter().any(|job| job.id == renewed && *job.bytes == other));
 }
 
 // Catches an entry the frames leave out that stays past `IMAGE_CLOCK` and keeps its decoded levels and its GPU image.
@@ -414,10 +370,7 @@ fn a_picture_the_frames_leave_out_for_a_minute_leaves_with_its_generation() {
 #[test]
 fn an_instance_that_fetched_only_pictures_drops_its_requests_with_it() {
     let (mut net, sent) = build_net();
-    assert!(
-        net.send_picture_fetch("/a.png#top", Instant::now())
-            .is_some()
-    );
+    assert!(net.send_picture_fetch("/a.png#top", Instant::now()).is_some());
     drop(net);
     let sent = sent.collect();
     assert_eq!(&sent.pictures[0].1.path[..], b"/a.png");
@@ -474,13 +427,7 @@ fn build_gallery(rows: &[&str]) -> LayoutSolver {
     solver
 }
 
-fn bind_and_fetch(
-    images: &mut PathImages,
-    solver: &mut LayoutSolver,
-    net: &mut GuestNet,
-    scroll_y: i32,
-    now: Instant,
-) {
+fn bind_and_fetch(images: &mut PathImages, solver: &mut LayoutSolver, net: &mut GuestNet, scroll_y: i32, now: Instant) {
     let mut log = RequestLog::default();
     images.bind(solver, Some(net), &mut log, now);
     solver.solve(

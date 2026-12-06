@@ -45,10 +45,7 @@ fn an_address_that_asserts_for_the_window_before_the_book_reads_level_1_at_the_n
     shared.step_clocks(BOOK_WINDOW + 1);
     let clock = ip.clock();
     assert!(clock.is_running());
-    assert_eq!(
-        (clock.level(), clock.pass_below()),
-        (1, shared.rules.ip_cap)
-    );
+    assert_eq!((clock.level(), clock.pass_below()), (1, shared.rules.ip_cap));
 }
 
 #[test]
@@ -71,13 +68,7 @@ fn a_start_while_another_clock_runs_leaves_the_epoch() {
     let first = fill_share(&shared, IpKey::V4(1));
     let second = fill_share(&shared, IpKey::V4(2));
     shared.step_clocks(BOOK_WINDOW);
-    shared.assert_address(
-        Gate::Read,
-        0,
-        first.ip_counters().unwrap(),
-        BOOK_WINDOW,
-        true,
-    );
+    shared.assert_address(Gate::Read, 0, first.ip_counters().unwrap(), BOOK_WINDOW, true);
     let epoch = shared.clock_epoch();
     let ip = second.ip_counters().unwrap();
     shared.assert_address(Gate::Read, 0, ip, BOOK_WINDOW, true);
@@ -90,11 +81,7 @@ fn a_start_while_another_clock_runs_leaves_the_epoch() {
 #[test]
 fn the_send_window_of_a_connection_is_half_the_share_of_its_address_within_64_mib() {
     let mib = 1 << 20;
-    for (memory, window) in [
-        (512 * mib, 32 * mib),
-        (4096 * mib, 64 * mib),
-        (4 * mib, 2 * mib),
-    ] {
+    for (memory, window) in [(512 * mib, 32 * mib), (4096 * mib, 64 * mib), (4 * mib, 2 * mib)] {
         let limits = ServerLimits {
             max_memory_bytes: memory,
             ..ServerLimits::default()

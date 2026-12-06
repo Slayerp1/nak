@@ -17,77 +17,67 @@ use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
 use crate::gpu_primitive::{IMAGE_SLOT_NONE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
 use crate::input_region::HostEnvironment;
 use crate::layout::tests::{
-    DeterministicAtlas, SCROLLED_LIST, build_image_record, build_list_frame, collect_dot_colors,
-    collect_subtree, collect_thumbs, find_anchor, has_cut_line,
+    DeterministicAtlas, SCROLLED_LIST, build_image_record, build_list_frame, collect_dot_colors, collect_subtree,
+    collect_thumbs, find_anchor, has_cut_line,
 };
-use crate::layout::{
-    LayoutSolver, MASK_CHAR, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width,
-};
+use crate::layout::{LayoutSolver, MASK_CHAR, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width};
 use crate::measure::measure;
 use crate::net::test_support::{LocalServer, build_idle_client, build_recording_client};
-use crate::net::{
-    CallResult, Fetched, FetchedBody, LoadError, LoadTimings, PublisherChain, RemoteLoad,
-};
+use crate::net::{CallResult, Fetched, FetchedBody, LoadError, LoadTimings, PublisherChain, RemoteLoad};
 use crate::os::clipboard::take_copied_text;
 use crate::os::files::take_opened_urls;
 use crate::pages::pick_key_colors;
-use crate::pins::tests::{
-    KEY_A, PINNED_SECS, build_memory_pins, build_test_image, open_store, record,
-};
+use crate::pins::tests::{KEY_A, PINNED_SECS, build_memory_pins, build_test_image, open_store, record};
 use crate::pins::{KeyStatus, PINS_FILE_NAME, SameKey};
 use crate::pipeline::{build_guests, filter_primitives, find_sticky_bar, read_guest_elf};
 use crate::renderer::{ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
 use crate::sandbox::test_support::{
     DATA_PICTURE, TEST_KEY, TITLE_ADDRESS, build_banded_frame_image, build_extended_frame_image,
     build_field_steps_image, build_filled_field_image, build_flagged_requesting_frame_image,
-    build_focusing_frame_image, build_holding_frame_image, build_hovering_frame_image,
-    build_listed_image, build_navigating_input_image, build_panic_image,
-    build_redrawing_picture_frame_image, build_request, build_requesting_frame_image,
-    build_rotated_key, build_slow_timed_redraw_image, build_static_frame_image,
-    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
-    counted_output_loop_image, rotate_image, signed_image, test_header,
+    build_focusing_frame_image, build_holding_frame_image, build_hovering_frame_image, build_listed_image,
+    build_navigating_input_image, build_panic_image, build_redrawing_picture_frame_image, build_request,
+    build_requesting_frame_image, build_rotated_key, build_slow_timed_redraw_image, build_static_frame_image,
+    build_timed_redraw_image, build_waking_frame_image, counted_loop_image, counted_output_loop_image, rotate_image,
+    signed_image, test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, rescale_device_px, to_logical_size};
 use crate::screenshot::solve_and_decode_pictures;
 use crate::scroll::{
-    DEFAULT_WHEEL_LINES, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX,
-    SavedScroll, ScrollPreferences, ScrollTarget, ScrollThumb, THUMB_HOT_FILL, THUMB_REST_FILL,
+    DEFAULT_WHEEL_LINES, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX, SavedScroll, ScrollPreferences,
+    ScrollTarget, ScrollThumb, THUMB_HOT_FILL, THUMB_REST_FILL,
 };
 use crate::settings::tests::read_temp_settings;
 use crate::settings::{Settings, SettingsAction};
 use crate::tooltip::TOOLTIP_DELAY;
 use crate::view::tests::{
-    PUBLIC_ADDRESS, SentEvent, build_catalog_apps, build_fetched_app, build_fetched_body,
-    build_fetched_image, build_image_table, build_picture_file, build_rotated_app,
-    count_catalog_links, find_pin_failure_button, open_catalog_view, open_path_picture_view,
-    open_picture_view, open_rodata_picture_view, parse_public_remote, parse_public_remote_with_key,
+    PUBLIC_ADDRESS, SentEvent, build_catalog_apps, build_fetched_app, build_fetched_body, build_fetched_image,
+    build_image_table, build_picture_file, build_rotated_app, count_catalog_links, find_pin_failure_button,
+    open_catalog_view, open_path_picture_view, open_picture_view, open_rodata_picture_view, parse_public_remote,
+    parse_public_remote_with_key,
 };
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
 use decode_threads::{DecodeReply, DecodeResult};
 use nak_abi::element::{
-    A11Y_DISABLED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, CONTAINER_COL, CONTAINER_ROW,
-    EXT_LINK, EXT_MORE, FONT_ELLIPSIS, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
-    LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
-    PLACEMENT_SHIFT, PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_DIALOG, ROLE_RADIO, ROLE_RADIO_GROUP,
-    ROLE_SLIDER, ROLE_TOOLTIP, UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
+    A11Y_DISABLED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, CONTAINER_COL, CONTAINER_ROW, EXT_LINK, EXT_MORE,
+    FONT_ELLIPSIS, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X,
+    LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, PLACEMENT_SHIFT, PLACEMENT_TOP_LAYER, ROLE_BUTTON,
+    ROLE_DIALOG, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_TOOLTIP, UiElement, WATCH_SHIFT,
+    WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::event::{
-    ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED, POINTER_ACTION_DOWN,
-    POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, WHEEL_UNIT_LINE,
-    WHEEL_UNIT_PIXEL,
+    ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE,
+    POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
 };
 use nak_abi::frame::{
-    FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE,
-    FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE,
+    FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
+    FRAME_OUTPUT_WANTS_CAPTURE,
 };
 use nak_abi::key;
 use nak_abi::queue::{OP_ACTION, OP_QUERY, OP_SCROLL_INTO_VIEW, Sqe};
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_TIMEOUT};
-use nak_ui::{
-    CLOSABLE_TAB_MIN_WIDTH, INACTIVE_TAB_MIN_WIDTH, TAB_FONT_SIZE, Theme, calculate_tab_label_width,
-};
+use nak_ui::{CLOSABLE_TAB_MIN_WIDTH, INACTIVE_TAB_MIN_WIDTH, TAB_FONT_SIZE, Theme, calculate_tab_label_width};
 use winit::event::MouseButton;
 use winit::keyboard::NamedKey::{ArrowDown, ArrowUp, End, Home, PageDown, Space};
 
@@ -133,7 +123,8 @@ const LATER_REDRAW_AT_US: u64 = 5_500;
 const SLOW_RENDER_ITERATIONS: u32 = 15_000_000;
 const LATER_REDRAW_WAKE: Duration = Duration::from_millis(6);
 const CLOCK_MARGIN: Duration = Duration::from_secs(3 * 60 * 60);
-// The counted loop runs two instructions per iteration, so this count lands each frame halfway between the hot threshold and the limit
+// The counted loop runs two instructions per iteration, so this count lands each frame halfway between
+// the hot threshold and the limit
 const HOT_LOOP_ITERATIONS: u32 =
     (calculate_hot_frame_instructions(MAX_FRAME_INSTRUCTIONS) + MAX_FRAME_INSTRUCTIONS) / 4;
 const THUMB_DRAG_PX: i32 = 100;
@@ -208,7 +199,9 @@ const SEARCH_URL_FIELD: u64 = id("settings_default_search_url");
 const SEARCH_ENGINE: &str = "nak://find.example/s";
 const SEARCH_URL_KEY: &str = "default_search_url";
 
-// Catches a tab id built from the index, which sends a click or Ctrl+Shift+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
+// Catches a tab id built from the index, which sends a click or Ctrl+Shift+W to the wrong tab after a close, an
+// active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with
+// no tab or keeps the window open.
 #[test]
 fn closing_a_tab_keeps_the_active_one_by_serial_and_closing_the_last_requests_the_exit() {
     let mut shell = Shell::new(View::from_page(HostPage::Home));
@@ -227,7 +220,8 @@ fn closing_a_tab_keeps_the_active_one_by_serial_and_closing_the_last_requests_th
     assert_eq!(shell.tabs.len(), 1);
 }
 
-// Catches a frame after a pause that leaves the F12 numbers from before the pause on screen, and a host that keeps asking for frames or asks while the Performance rows are hidden.
+// Catches a frame after a pause that leaves the F12 numbers from before the pause on screen, and a host that keeps
+// asking for frames or asks while the Performance rows are hidden.
 #[test]
 fn a_frame_after_a_pause_asks_for_one_more_frame_only_while_the_performance_rows_show() {
     let mut shell = Shell::new(View::from_page(HostPage::Home));
@@ -257,7 +251,8 @@ fn a_frame_after_a_pause_asks_for_one_more_frame_only_while_the_performance_rows
     assert!(!record(&mut shell, 3000));
 }
 
-// Catches a cause out of its order of precedence, a resize or a scroll compared with a frame other than the one before, and a frame log that misses a frame or its guest render and scroll position.
+// Catches a cause out of its order of precedence, a resize or a scroll compared with a frame other than the one
+// before, and a frame log that misses a frame or its guest render and scroll position.
 #[test]
 fn each_frame_takes_the_first_of_resize_input_guest_render_and_scroll_as_its_cause() {
     let mut shell = Shell::new(View::from_page(HostPage::Licenses));
@@ -289,15 +284,14 @@ fn each_frame_takes_the_first_of_resize_input_guest_render_and_scroll_as_its_cau
         ]
     );
     let rendered: Vec<_> = log.iter().map(|record| record.has_rendered_guest).collect();
-    assert_eq!(
-        rendered,
-        frames.map(|(_, _, has_adopted_job, _)| has_adopted_job)
-    );
+    assert_eq!(rendered, frames.map(|(_, _, has_adopted_job, _)| has_adopted_job));
     let scrolls: Vec<_> = log.iter().map(|record| record.scroll_y).collect();
     assert_eq!(scrolls, frames.map(|(_, _, _, scroll_y)| scroll_y));
 }
 
-// Catches a View cursor that advances by the count of the first solve of a View when its second solve wrote a different count, or a View slice that runs into the shell reserve, which overlaps or drops primitives between panes.
+// Catches a View cursor that advances by the count of the first solve of a View when its second solve
+// wrote a different count, or a View slice that runs into the shell reserve, which overlaps or drops
+// primitives between panes.
 #[test]
 fn four_panes_and_the_shell_share_the_ring_slot_and_every_pane_draws_inside_its_rect() {
     let mut shell = Shell::new(View::from_page(HostPage::Home));
@@ -337,17 +331,14 @@ fn four_panes_and_the_shell_share_the_ring_slot_and_every_pane_draws_inside_its_
         assert!(solved.emitted_primitives > 0);
         let pane = &primitives[view_primitives..view_primitives + solved.emitted_primitives];
         assert!(
-            pane.iter().all(|primitive| {
-                rect.contains(primitive.pos[0] as i32, primitive.pos[1] as i32)
-            })
+            pane.iter()
+                .all(|primitive| { rect.contains(primitive.pos[0] as i32, primitive.pos[1] as i32) })
         );
         view_primitives += solved.emitted_primitives;
     }
     assert!(view_primitives <= ring_primitives - SHELL_PRIMITIVES);
     let mut shell_scratch = vec![GpuPrimitive::default(); SHELL_PRIMITIVES];
-    let shell_primitives = shell
-        .solve_shell(1280, 800, &mut shell_scratch)
-        .emitted_primitives;
+    let shell_primitives = shell.solve_shell(1280, 800, &mut shell_scratch).emitted_primitives;
     assert_eq!(frame.primitive_count, view_primitives + shell_primitives);
 }
 
@@ -376,10 +367,7 @@ fn a_picture_past_a_full_staging_slot_asks_for_the_next_frame_and_is_drawn_there
         let timings = &shell.devtools.timings;
         let images = filter_primitives(drawn, PRIM_KIND_IMAGE);
         [
-            images
-                .iter()
-                .filter(|image| image.kind_and_offset != unplaced)
-                .count(),
+            images.iter().filter(|image| image.kind_and_offset != unplaced).count(),
             timings.dropped_primitives,
             timings.uploaded_bytes,
         ]
@@ -446,8 +434,7 @@ fn two_panes_that_run_in_one_frame_take_one_worker_and_draw_what_they_draw_one_a
 // another pane exceeds 1.5x its average cost
 #[test]
 #[cfg(target_arch = "x86_64")]
-fn the_heavier_pane_keeps_its_job_inline_whichever_pane_sends_first_and_only_past_half_again_the_inline_one()
- {
+fn the_heavier_pane_keeps_its_job_inline_whichever_pane_sends_first_and_only_past_half_again_the_inline_one() {
     let files = GuestFiles::write("heavier_inline", 2);
     let mut shell = open_two_guests(&files);
     FrameBuffers::new().draw(&mut shell);
@@ -473,8 +460,7 @@ fn the_heavier_pane_keeps_its_job_inline_whichever_pane_sends_first_and_only_pas
 // or a job dropped by either engine
 #[test]
 #[cfg(target_arch = "x86_64")]
-fn a_lone_pane_runs_its_startup_frame_and_jit_jobs_on_the_main_thread_and_interpreter_jobs_on_a_worker()
- {
+fn a_lone_pane_runs_its_startup_frame_and_jit_jobs_on_the_main_thread_and_interpreter_jobs_on_a_worker() {
     let files = GuestFiles::write("inline_by_engine", 1);
     for uses_interpreter in [false, true] {
         let mut view = View::open_file(&files.paths[0], ROOT_ROUTE).unwrap();
@@ -643,10 +629,7 @@ fn the_answer_of_a_call_asks_for_a_paced_draw_and_a_hidden_view_asks_for_none() 
     fs::create_dir_all(&directory).unwrap();
     let path = directory.join("answer.nak");
     fs::write(&path, &image).unwrap();
-    for (is_window_hidden, applied) in [
-        (false, AppliedLoads::CallAnswers),
-        (true, AppliedLoads::Unchanged),
-    ] {
+    for (is_window_hidden, applied) in [(false, AppliedLoads::CallAnswers), (true, AppliedLoads::Unchanged)] {
         let mut view = View::open_file(&path, ROOT_ROUTE).unwrap();
         let (client, sent) = build_recording_client();
         view.attach_test_origin(client);
@@ -664,7 +647,8 @@ fn the_answer_of_a_call_asks_for_a_paced_draw_and_a_hidden_view_asks_for_none() 
     fs::remove_dir_all(&directory).unwrap();
 }
 
-// Catches a pointer that leaves the window from an element without id while the Elements tab shows its pane, which left the inspector boxes painted with no frame to clear them.
+// Catches a pointer that leaves the window from an element without id while the Elements tab shows its pane, which
+// left the inspector boxes painted with no frame to clear them.
 #[test]
 fn leaving_the_window_from_an_inspected_pane_draws_a_frame() {
     let mut shell = Shell::new(View::from_page(HostPage::Home));
@@ -693,7 +677,8 @@ fn leaving_the_window_from_an_inspected_pane_draws_a_frame() {
     assert!(shell.record_pointer_left());
 }
 
-// Catches a Reload that keeps the inspected element or the text selection of the frame before it, so the Elements tab reads that index into the fresh opening frame and Ctrl+C copies text the guest no longer draws.
+// Catches a Reload that keeps the inspected element or the text selection of the frame before it, so the Elements
+// tab reads that index into the fresh opening frame and Ctrl+C copies text the guest no longer draws.
 #[test]
 fn a_reload_forgets_the_inspected_element_and_the_selection() {
     let files = GuestFiles::write("reload", 1);
@@ -795,10 +780,7 @@ fn a_press_on_open_without_the_link_key_sends_one_load_that_reads_pinned() {
     let Shell { tabs, pins, .. } = &mut shell;
     tabs[0].views[0].finish_load(Ok(build_fetched_app(publisher, "app")), pins, false);
     assert!(shell.get_view(0).get_guest().is_some(), "the address loads");
-    assert_eq!(
-        shell.get_view(0).publisher_key().unwrap().status,
-        KeyStatus::Pinned
-    );
+    assert_eq!(shell.get_view(0).publisher_key().unwrap().status, KeyStatus::Pinned);
 }
 
 // Catches a trusted key that loses the floors of the old key, or a reload after it that meets the same page
@@ -835,10 +817,7 @@ fn trust_new_key_replaces_the_pin_of_the_host_and_keeps_the_floor_of_the_old_key
     store.trust_key(&parse_public_remote(), &page);
     assert_eq!(
         store.record_load(&parse_public_remote(), &build_test_image(KEY_A, 3)),
-        Err(LoadError::Rollback {
-            floor: 4,
-            version: 3
-        })
+        Err(LoadError::Rollback { floor: 4, version: 3 })
     );
 }
 
@@ -850,10 +829,7 @@ fn a_fork_offers_to_trust_its_signing_key_and_an_older_signing_key_does_not() {
     let genesis = build_rotated_key(0);
     let fork = nak_pack::rotate_key(&genesis, &[0x55; 32]).unwrap();
     let fork = nak_pack::parse_publisher_key_file(&fork).unwrap();
-    let rows = [
-        ("an older signing key", genesis, true),
-        ("a fork", fork, false),
-    ];
+    let rows = [("an older signing key", genesis, true), ("a fork", fork, false)];
     for (name, shown, is_downgrade) in rows {
         let dir = TempDir::create("shell-key-position");
         let (mut shell, loads) = open_idle_shell(Some(&dir));
@@ -885,10 +861,7 @@ fn a_fork_offers_to_trust_its_signing_key_and_an_older_signing_key_does_not() {
         assert_eq!(loads.try_iter().count(), 1, "{name}");
         shell.pins.wait_for_writes();
         let mut store = open_store(&dir);
-        let position = store
-            .check_load(&remote)
-            .unwrap()
-            .and_then(|pin| pin.position);
+        let position = store.check_load(&remote).unwrap().and_then(|pin| pin.position);
         assert_eq!(position, Some(shown.identity), "{name}");
         let mut reloaded = View::open_remote(remote, &shell.net, &mut store);
         reloaded.finish_load(Ok(build_rotated_app(&shown)), &mut store, false);
@@ -946,10 +919,7 @@ fn a_position_moved_after_a_load_reaches_the_next_call_of_its_open_guest() {
         is_downgrade: true,
     };
     let second_pin = second.call_pins[0].unwrap();
-    assert_eq!(
-        second_pin.find_conflict(&retired, KeySource::Server),
-        Some(refused)
-    );
+    assert_eq!(second_pin.find_conflict(&retired, KeySource::Server), Some(refused));
 }
 
 // Catches a file signed after a rotation that shows the dots of its signing key, or a popover without the rotations or
@@ -996,9 +966,7 @@ fn start_a_new_pin_store_sets_the_damaged_file_aside_and_the_next_load_leaves() 
     shell.render_opening_frame(1280, 800);
     FrameBuffers::new().draw(&mut shell);
     press_pin_failure_button(&mut shell, PinFailureAction::StartNewStore);
-    let aside = dir
-        .path
-        .join(format!("known_origins.damaged-{PINNED_SECS}.bin"));
+    let aside = dir.path.join(format!("known_origins.damaged-{PINNED_SECS}.bin"));
     assert_eq!(fs::read(aside).unwrap(), b"damaged");
     assert!(shell.get_view(0).is_loading());
     assert_eq!(loads.try_iter().count(), 1);
@@ -1043,13 +1011,7 @@ fn a_write_of_the_saved_keys_that_the_folder_refuses_reaches_the_banner_of_the_s
     shell.set_settings(read_temp_settings(&dir, Settings::default()));
     record(&mut shell.pins, &parse_public_remote(), KEY_A, 1);
     shell.pins.wait_for_writes();
-    assert!(
-        shell
-            .pins
-            .check_load(&parse_public_remote())
-            .unwrap()
-            .is_some()
-    );
+    assert!(shell.pins.check_load(&parse_public_remote()).unwrap().is_some());
     let error = shell
         .pins
         .write_error()
@@ -1130,10 +1092,7 @@ fn back_to_an_entry_of_the_running_app_changes_its_route_and_back_to_a_page_load
     assert!(shell.get_view(0).get_guest().is_some());
     assert!(loads.answer(&mut shell, Ok("app")));
     assert_eq!(shell.get_view(0).serial(), serial);
-    assert_eq!(
-        shell.get_view(0).get_address(),
-        "nak://example.org/app/level?x=1"
-    );
+    assert_eq!(shell.get_view(0).get_address(), "nak://example.org/app/level?x=1");
     assert!(shell.get_view(0).has_unsent_route_change());
 
     shell.navigate(0, Navigation::Back, 1280, 800);
@@ -1404,9 +1363,7 @@ fn a_plain_failure_keeps_the_page_with_a_banner_and_a_pin_failure_replaces_it_un
     let (mut shell, loads) = open_answered_shell();
     shell.render_opening_frame(1280, 800);
     let second = shell.add_view(1280, 800).expect("a second pane");
-    let address = TypedAddress::from(ViewAddress::Guest(GuestAddress::Remote(
-        parse_public_remote(),
-    )));
+    let address = TypedAddress::from(ViewAddress::Guest(GuestAddress::Remote(parse_public_remote())));
     shell.navigate(second, Navigation::Open(address.clone()), 1280, 800);
     let refused = Err(LoadError::Connect("refused".to_owned()));
     assert!(loads.answer(&mut shell, refused));
@@ -1421,10 +1378,7 @@ fn a_plain_failure_keeps_the_page_with_a_banner_and_a_pin_failure_replaces_it_un
     assert!(find_shell_rect(&shell, item_id(RETRY_LOAD_ID_NAME, 0)).is_none());
 
     shell.navigate(second, Navigation::Open(address), 1280, 800);
-    let rollback = Err(LoadError::Rollback {
-        floor: 2,
-        version: 1,
-    });
+    let rollback = Err(LoadError::Rollback { floor: 2, version: 1 });
     assert!(loads.answer(&mut shell, rollback));
     assert!(shell.get_view(second).find_pin_failure().is_some());
     shell.navigate(second, Navigation::Leave, 1280, 800);
@@ -1441,10 +1395,7 @@ fn a_search_without_a_search_app_offers_the_settings_without_opening_a_tab() {
     shell.render_opening_frame(1280, 800);
     type_into_bar(&mut shell, "?rust");
     shell.open_address(1280, 800);
-    assert_eq!(
-        shell.get_tab().open_error,
-        Some(OpenError::SearchEngineUnset)
-    );
+    assert_eq!(shell.get_tab().open_error, Some(OpenError::SearchEngineUnset));
     assert!(loads.left.try_recv().is_err());
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
@@ -1455,17 +1406,11 @@ fn a_search_without_a_search_app_offers_the_settings_without_opening_a_tab() {
     assert!(shell.get_active_view().is_settings_page());
     assert!(shell.tabs[0].open_error.is_none());
     shell.select_tab(0);
-    assert_eq!(
-        shell.get_address_edit().map(TextEdit::get_text),
-        Some("?rust")
-    );
+    assert_eq!(shell.get_address_edit().map(TextEdit::get_text), Some("?rust"));
 
     shell.apply_shell_action(OPEN_IN_NEW_TAB, 1280, 800);
     assert_eq!(shell.tabs.len(), 2);
-    assert_eq!(
-        shell.get_tab().open_error,
-        Some(OpenError::SearchEngineUnset)
-    );
+    assert_eq!(shell.get_tab().open_error, Some(OpenError::SearchEngineUnset));
     assert!(loads.left.try_recv().is_err());
     shell.apply_shell_action(OPEN_SETTINGS, 1280, 800);
     assert!(shell.tabs[0].open_error.is_none());
@@ -1478,11 +1423,7 @@ fn a_search_loads_the_search_app_once_and_the_shown_address_of_a_file_reloads_it
     let dir = TempDir::create("shell-search");
     let key = "ab".repeat(32);
     let engine = format!("nak://find.example/s?nak-key={key}");
-    fs::write(
-        dir.path.join("settings.cfg"),
-        format!("default_search_url={engine}\n"),
-    )
-    .unwrap();
+    fs::write(dir.path.join("settings.cfg"), format!("default_search_url={engine}\n")).unwrap();
     let (mut shell, loads) = open_answered_shell();
     shell.set_settings(read_temp_settings(&dir, Settings::default()));
     shell.render_opening_frame(1280, 800);
@@ -1524,11 +1465,7 @@ fn a_search_loads_the_search_app_once_and_the_shown_address_of_a_file_reloads_it
 fn a_failed_lookup_of_a_typed_host_offers_to_search_its_text_in_the_load_banner() {
     let dir = TempDir::create("shell-search-offer");
     let engine = "nak://find.example/s";
-    fs::write(
-        dir.path.join("settings.cfg"),
-        format!("default_search_url={engine}\n"),
-    )
-    .unwrap();
+    fs::write(dir.path.join("settings.cfg"), format!("default_search_url={engine}\n")).unwrap();
     let (mut shell, loads) = open_answered_shell();
     shell.set_settings(read_temp_settings(&dir, Settings::default()));
     shell.render_opening_frame(1280, 800);
@@ -1545,10 +1482,7 @@ fn a_failed_lookup_of_a_typed_host_offers_to_search_its_text_in_the_load_banner(
     shell.apply_shell_action(search, 1280, 800);
     loads.answer(&mut shell, Err(LoadError::Connect(String::new())));
     let banner = shell.get_view(0).load_banner().expect("the search failed");
-    assert_eq!(
-        banner.request.remote.to_string(),
-        format!("{engine}?q=main.rs")
-    );
+    assert_eq!(banner.request.remote.to_string(), format!("{engine}?q=main.rs"));
     assert_eq!(shell.get_view(0).find_search_offer(), None);
 
     for text in ["main.rs/", "main.rs:9000", "main.rs#x", "nak://main.rs"] {
@@ -1580,10 +1514,7 @@ fn a_failure_page_of_a_typed_host_offers_to_search_its_text_beside_reload() {
     shell.render_opening_frame(1280, 800);
     type_into_bar(&mut shell, "?rust");
     shell.open_address(1280, 800);
-    assert_eq!(
-        shell.get_tab().open_error,
-        Some(OpenError::SearchEngineUnset)
-    );
+    assert_eq!(shell.get_tab().open_error, Some(OpenError::SearchEngineUnset));
     type_into_bar(&mut shell, "main.rs");
     shell.apply_shell_action(OPEN_IN_NEW_TAB, 1280, 800);
     assert_eq!(shell.tabs.len(), 2);
@@ -1600,10 +1531,7 @@ fn a_failure_page_of_a_typed_host_offers_to_search_its_text_beside_reload() {
     loads.answer(&mut shell, lookup_failed());
     assert_eq!(shell.get_active_view().find_search_offer(), Some("main.rs"));
     shell.apply_shell_action(item_id(SEARCH_ID_NAME, 0), 1280, 800);
-    assert_eq!(
-        shell.get_tab().open_error,
-        Some(OpenError::SearchEngineUnset)
-    );
+    assert_eq!(shell.get_tab().open_error, Some(OpenError::SearchEngineUnset));
 }
 
 // Catches an address typed again on its failure page that keeps the typed host of the Enter before it, and a typed address
@@ -1660,10 +1588,7 @@ fn enter_on_the_address_on_screen_restarts_the_app_and_a_link_to_it_tells_the_ru
     follow(&mut shell, &format!("{PUBLIC_ADDRESS}#top"));
     assert!(loads.left.try_recv().is_err());
     assert_eq!(shell.get_view(0).serial(), serial);
-    assert_eq!(
-        shell.get_view(0).get_address(),
-        format!("{PUBLIC_ADDRESS}#top")
-    );
+    assert_eq!(shell.get_view(0).get_address(), format!("{PUBLIC_ADDRESS}#top"));
 
     shell.get_view_mut(0).throttle();
     follow(&mut shell, &format!("{PUBLIC_ADDRESS}#top"));
@@ -1703,8 +1628,7 @@ fn a_local_file_reloads_at_its_route_and_back_steps_once_per_click() {
 // Catches a route change of the same instance whose answer forgets the inspected element, and a load banner that takes the
 // place of the banner of a throttled guest.
 #[test]
-fn a_route_change_keeps_the_inspected_element_and_a_throttled_view_keeps_its_banner_beside_a_load_banner()
- {
+fn a_route_change_keeps_the_inspected_element_and_a_throttled_view_keeps_its_banner_beside_a_load_banner() {
     let (mut shell, loads) = open_answered_shell();
     shell.render_opening_frame(1280, 800);
     open_through_bar(&mut shell, PUBLIC_ADDRESS);
@@ -1766,18 +1690,14 @@ fn a_host_link_follows_on_a_release_over_it_and_a_guest_link_keeps_its_press() {
 // tab or in its place, a left release after a middle press that follows the link, and a button inside a card link that
 // loses its press to the card.
 #[test]
-fn a_middle_click_on_a_link_opens_it_in_a_background_tab_and_a_button_inside_a_card_keeps_its_press()
- {
+fn a_middle_click_on_a_link_opens_it_in_a_background_tab_and_a_button_inside_a_card_keeps_its_press() {
     let files = GuestFiles::write("middle_links", 1);
     let mut shell = open_link_guest(&files, 0, &[]);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
 
     press_link_element(&mut shell, &mut buffers, HOST_LINK, MouseButton::Middle);
-    assert!(!matches!(
-        shell.mode,
-        Mode::Dragging(Drag::Autoscroll { .. })
-    ));
+    assert!(!matches!(shell.mode, Mode::Dragging(Drag::Autoscroll { .. })));
     shell.apply_mouse_button(MouseButton::Left, false, Instant::now(), 1280, 800);
     assert_eq!(read_file_route(&shell), "/");
     shell.apply_mouse_button(MouseButton::Middle, false, Instant::now(), 1280, 800);
@@ -1926,16 +1846,7 @@ fn a_pending_web_open_takes_the_last_address_and_its_failure_reaches_the_console
     });
     assert!(shell.open_pending_external(None));
     assert!(take_opened_urls().is_empty());
-    let read_last_line = |shell: &Shell| {
-        shell
-            .get_view(0)
-            .console()
-            .lines()
-            .back()
-            .unwrap()
-            .text
-            .clone()
-    };
+    let read_last_line = |shell: &Shell| shell.get_view(0).console().lines().back().unwrap().text.clone();
     assert!(read_last_line(&shell).contains("x.bat"));
     let line = "cannot open https://a.org/, the handler failed".to_owned();
     shell
@@ -1959,16 +1870,8 @@ fn the_address_preview_shows_the_target_of_the_link_under_the_pointer_or_the_foc
     buffers.draw(&mut shell);
     let view_rect = shell.calculate_view_rects()[0];
     let read_preview = |shell: &Shell| {
-        let preview = shell
-            .shown_address_preview
-            .as_ref()
-            .expect("an address preview");
-        (
-            preview.text.clone(),
-            preview.is_right,
-            preview.rect,
-            preview.left_rect,
-        )
+        let preview = shell.shown_address_preview.as_ref().expect("an address preview");
+        (preview.text.clone(), preview.is_right, preview.rect, preview.left_rect)
     };
     move_to_view_element(&mut shell, &mut buffers, HOST_LINK);
     let (text, is_right, rect, _) = read_preview(&shell);
@@ -2054,12 +1957,7 @@ fn the_address_preview_shows_the_target_of_the_link_under_the_pointer_or_the_foc
             id("sized_card"),
             Some(InvalidTarget::Empty.to_string()),
         ),
-        (
-            "/a\u{202E}b",
-            &[],
-            HOST_LINK,
-            Some("/a\u{FFFD}b".to_owned()),
-        ),
+        ("/a\u{202E}b", &[], HOST_LINK, Some("/a\u{FFFD}b".to_owned())),
     ];
     for (target, layers, link_id, expected) in refusals {
         let mut shell = open_link_guest_to(&files, target, target.len(), 0, layers);
@@ -2093,10 +1991,7 @@ fn a_named_child_of_a_card_link_shows_its_address_and_opens_its_target() {
     record_pointer_at(&mut shell, on_label);
     buffers.draw(&mut shell);
     let preview = (shell.shown_address_preview.as_ref()).map(|preview| preview.text.as_str());
-    assert!(
-        preview.is_some_and(|text| text.ends_with(LINK_TARGET)),
-        "{preview:?}"
-    );
+    assert!(preview.is_some_and(|text| text.ends_with(LINK_TARGET)), "{preview:?}");
     press_left(&mut shell);
     assert_eq!(shell.get_view(0).input.pressed_id, CARD_LINK);
     release_left(&mut shell);
@@ -2164,10 +2059,7 @@ fn the_symbol_table_comes_with_the_load_under_on_load_and_with_the_fault_under_o
     assert!(!loads.apply_next_load(&mut after_fault));
     buffers.draw(&mut after_fault);
     let banner = read_banner(&after_fault);
-    assert!(
-        banner.contains("pc 0x") && !banner.contains("+0x"),
-        "{banner}"
-    );
+    assert!(banner.contains("pc 0x") && !banner.contains("+0x"), "{banner}");
     assert!(loads.apply_next_load(&mut after_fault));
     let banner = read_banner(&after_fault);
     assert!(banner.contains("(nak_render+0x"), "{banner}");
@@ -2180,7 +2072,10 @@ fn the_symbol_table_comes_with_the_load_under_on_load_and_with_the_fault_under_o
     assert!(on_fault.get_view(0).is_fetching_symbol_table());
 }
 
-// Catches a press on page text or on a DevTools row that starts no selection, a drag that keeps the arrow cursor, a press on one surface that leaves the selection of the other in place, a press on a shell button that clears the page selection, a press that closes the address edit and so leaves its drag with a selection counted on the old shell elements, and a drag that outlives a change of tab.
+// Catches a press on page text or on a DevTools row that starts no selection, a drag that keeps the arrow cursor,
+// a press on one surface that leaves the selection of the other in place, a press on a shell button that clears
+// the page selection, a press that closes the address edit and so leaves its drag with a selection counted on the
+// old shell elements, and a drag that outlives a change of tab.
 #[test]
 fn a_drag_selects_page_text_or_a_devtools_row_and_each_press_clears_the_other() {
     let mut shell = Shell::new(View::from_page(HostPage::Home));
@@ -2211,9 +2106,7 @@ fn a_drag_selects_page_text_or_a_devtools_row_and_each_press_clears_the_other() 
     let page_text = find_text_rect(shell.get_view(0).get_solver(), 0);
     let network_tab = DevToolsTab::Network.get_id();
     let elements = shell.shell_solver.elements();
-    let after_tabs = elements
-        .iter()
-        .position(|element| element.id == network_tab);
+    let after_tabs = elements.iter().position(|element| element.id == network_tab);
     let devtools_row = find_text_rect(&shell.shell_solver, after_tabs.unwrap());
     let drag_across = |shell: &mut Shell, slot: &mut FrameSlot<'_>, rect: NodeRect| {
         let move_to = |shell: &mut Shell, x: i32| {
@@ -2236,12 +2129,9 @@ fn a_drag_selects_page_text_or_a_devtools_row_and_each_press_clears_the_other() 
     assert_eq!(selected_page_text.as_deref(), Some("nak"));
     let performance_tab = DevToolsTab::Performance.get_id();
     let elements = shell.shell_solver.elements();
-    let tab_button = elements
-        .iter()
-        .position(|element| element.id == performance_tab);
+    let tab_button = elements.iter().position(|element| element.id == performance_tab);
     let tab_button = shell.shell_solver.get_node_rect(tab_button.unwrap());
-    let on_tab_button =
-        PhysicalPosition::new(f64::from(tab_button.x + 4), f64::from(tab_button.y + 4));
+    let on_tab_button = PhysicalPosition::new(f64::from(tab_button.x + 4), f64::from(tab_button.y + 4));
     shell.record_pointer(on_tab_button);
     press_left(&mut shell);
     shell.render_frame(&mut slot);
@@ -2265,7 +2155,9 @@ fn a_drag_selects_page_text_or_a_devtools_row_and_each_press_clears_the_other() 
     assert!(release_left(&mut shell));
 }
 
-// Catches a Ctrl+A that leaves a DevTools selection for Ctrl+C to copy first, a select all that takes the button labels or misses the first or the last text of the page, and a Ctrl+A that skips the address in edit and selects the page.
+// Catches a Ctrl+A that leaves a DevTools selection for Ctrl+C to copy first, a select all that takes the button
+// labels or misses the first or the last text of the page, and a Ctrl+A that skips the address in edit and
+// selects the page.
 #[test]
 fn ctrl_a_selects_the_whole_page_without_its_button_labels_and_stays_inside_an_edit() {
     let files = GuestFiles::write("select_all", 1);
@@ -2292,10 +2184,7 @@ fn ctrl_a_selects_the_whole_page_without_its_button_labels_and_stays_inside_an_e
     shell.apply_shell_action(item_id(ADDRESS_ID_NAME, 0), 1280, 800);
     shell.get_address_edit_mut().unwrap().place_caret(0, false);
     shell.select_all_text();
-    assert_eq!(
-        shell.collect_text_to_copy().as_deref(),
-        Some(files.get_address(0))
-    );
+    assert_eq!(shell.collect_text_to_copy().as_deref(), Some(files.get_address(0)));
 
     let mut licenses = open_licenses_panes(0);
     FrameBuffers::new().draw(&mut licenses);
@@ -2307,7 +2196,10 @@ fn ctrl_a_selects_the_whole_page_without_its_button_labels_and_stays_inside_an_e
     assert!(copied.trim_end().ends_with(&last_line), "{copied}");
 }
 
-// Catches a second press that selects no word, a double click on the right half of a period between letters that selects the word after it, a triple click whose line takes its line break, a drag after a double click that drops the first word or extends by characters, and a press 500 ms after the last that still counts as a double click.
+// Catches a second press that selects no word, a double click on the right half of a period between letters that
+// selects the word after it, a triple click whose line takes its line break, a drag after a double click that
+// drops the first word or extends by characters, and a press 500 ms after the last that still counts
+// as a double click.
 #[test]
 fn double_and_triple_clicks_select_a_word_and_a_line_and_a_drag_extends_by_words() {
     let mut shell = open_licenses_panes(0);
@@ -2354,7 +2246,10 @@ fn double_and_triple_clicks_select_a_word_and_a_line_and_a_drag_extends_by_words
     assert_eq!(words.as_deref(), Some("Inter Project"));
 }
 
-// Catches an address that takes no word on a double click or misses its whole text on a triple click, a double click on the right half of the last letter of a word that selects the colon after it, a drag after a double click that drops the first word or extends by characters, and a Shift press after a double click that extends by characters.
+// Catches an address that takes no word on a double click or misses its whole text on a triple click, a double
+// click on the right half of the last letter of a word that selects the colon after it, a drag after a double
+// click that drops the first word or extends by characters, and a Shift press after a double click
+// that extends by characters.
 #[test]
 fn the_address_selects_by_word_and_line_and_a_drag_or_a_shift_press_extends_by_words() {
     let mut shell = open_licenses_panes(0);
@@ -2385,32 +2280,23 @@ fn the_address_selects_by_word_and_line_and_a_drag_or_a_shift_press_extends_by_w
         edit.get_selected_text().map(str::to_owned)
     };
 
-    for (ms, selected) in [
-        (0, None),
-        (100, Some("licenses")),
-        (200, Some("about:licenses")),
-    ] {
+    for (ms, selected) in [(0, None), (100, Some("licenses")), (200, Some("about:licenses"))] {
         assert_eq!(press_at(&mut shell, on_licenses, ms).as_deref(), selected);
         release_left(&mut shell);
     }
     press_at(&mut shell, on_about, 800);
     release_left(&mut shell);
-    assert_eq!(
-        press_at(&mut shell, on_about, 900).as_deref(),
-        Some("about")
-    );
+    assert_eq!(press_at(&mut shell, on_about, 900).as_deref(), Some("about"));
     shell.record_pointer(PhysicalPosition::new(f64::from(on_licenses), f64::from(y)));
     let edit = shell.get_address_edit().unwrap();
     assert_eq!(edit.get_selected_text(), Some("about:licenses"));
     release_left(&mut shell);
     shell.record_modifiers(ModifiersState::SHIFT);
-    assert_eq!(
-        press_at(&mut shell, in_about, 1600).as_deref(),
-        Some("about")
-    );
+    assert_eq!(press_at(&mut shell, in_about, 1600).as_deref(), Some("about"));
 }
 
-// Catches a press in the belt that scrolls before the pointer moves, and an edge scroll that fails to start, runs on past the end, or stops one frame early and leaves the last lines out of the selection.
+// Catches a press in the belt that scrolls before the pointer moves, and an edge scroll that fails to start, runs
+// on past the end, or stops one frame early and leaves the last lines out of the selection.
 #[test]
 fn a_text_drag_into_the_bottom_belt_scrolls_to_the_end_and_selects_the_last_line() {
     let mut shell = open_licenses_panes(0);
@@ -2456,7 +2342,10 @@ fn a_text_drag_into_the_bottom_belt_scrolls_to_the_end_and_selects_the_last_line
     assert!(copied.trim_end().ends_with(&last_line), "{copied}");
 }
 
-// Catches a middle press that starts no autoscroll on a scrollable pane, a release inside the dead zone that ends it, a pointer past the dead zone that scrolls nothing or keeps the cursor of the dead zone, a left press that ends it and still clicks the page or starts a selection, and a pointer that left the window during a sticky autoscroll and still hovers the page once it ends.
+// Catches a middle press that starts no autoscroll on a scrollable pane, a release inside the dead zone that ends
+// it, a pointer past the dead zone that scrolls nothing or keeps the cursor of the dead zone, a left press that
+// ends it and still clicks the page or starts a selection, and a pointer that left the window during a sticky
+// autoscroll and still hovers the page once it ends.
 #[test]
 fn a_middle_press_scrolls_its_pane_past_the_dead_zone_until_the_next_press() {
     let mut shell = open_licenses_panes(0);
@@ -2492,7 +2381,8 @@ fn a_middle_press_scrolls_its_pane_past_the_dead_zone_until_the_next_press() {
     assert_eq!([shell.input.mouse_x, shell.input.mouse_y], [NO_POINTER; 2]);
 }
 
-// Catches a glide that loses or adds pixels against the same notches with no glide, one that jumps a whole notch in its first frame, and one that never comes to rest, at three refresh rates.
+// Catches a glide that loses or adds pixels against the same notches with no glide, one that jumps a whole notch
+// in its first frame, and one that never comes to rest, at three refresh rates.
 #[test]
 fn wheel_notches_glide_to_the_pixel_the_same_notches_reach_at_once_and_stop() {
     let notches = [(0, -1.0), (20, -1.0), (40, -1.0), (120, 1.0)];
@@ -2501,11 +2391,7 @@ fn wheel_notches_glide_to_the_pixel_the_same_notches_reach_at_once_and_stop() {
         let mut buffers = FrameBuffers::new();
         let [mut gliding, mut stepped] = [0, 1].map(|_| open_licenses_under_pointer(&mut buffers));
         gliding.settings.values.scroll = SMOOTH_SCROLL;
-        let notch_px = gliding.calculate_wheel_px(
-            0,
-            gliding.get_view(0).find_root_bar(VERTICAL).unwrap(),
-            1.0,
-        ) as i32;
+        let notch_px = gliding.calculate_wheel_px(0, gliding.get_view(0).find_root_bar(VERTICAL).unwrap(), 1.0) as i32;
         let start = Instant::now();
         let notch_at = |ms: u64| start + Duration::from_millis(ms);
         for (ms, lines) in notches {
@@ -2515,8 +2401,7 @@ fn wheel_notches_glide_to_the_pixel_the_same_notches_reach_at_once_and_stop() {
         let mut sent = 0;
         let mut frames = 0;
         while sent < notches.len() || gliding.has_active_glide() {
-            while let Some(&(ms, lines)) = notches.get(sent).filter(|&&(ms, _)| notch_at(ms) <= at)
-            {
+            while let Some(&(ms, lines)) = notches.get(sent).filter(|&&(ms, _)| notch_at(ms) <= at) {
                 gliding.scroll(MouseScrollDelta::LineDelta(0.0, lines), notch_at(ms));
                 sent += 1;
             }
@@ -2535,18 +2420,18 @@ fn wheel_notches_glide_to_the_pixel_the_same_notches_reach_at_once_and_stop() {
     }
 }
 
-// Catches a glide that keeps pushing into the end of the page once it lands there, so a notch back from the end moves less than a notch or nothing, at any distance from the end and any refresh rate, and a notch past the end that piles up behind it.
+// Catches a glide that keeps pushing into the end of the page once it lands there, so a notch back from the end
+// moves less than a notch or nothing, at any distance from the end and any refresh rate, and a notch past the end
+// that piles up behind it.
 #[test]
 fn a_notch_back_from_the_end_glides_one_whole_notch_from_any_distance() {
     let mut buffers = FrameBuffers::new();
     let mut shell = open_licenses_under_pointer(&mut buffers);
     shell.settings.values.scroll = SMOOTH_SCROLL;
     let max_scroll_y = shell.get_view(0).calculate_root_max_scroll();
-    let notch_px =
-        shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar(VERTICAL).unwrap(), 1.0) as i32;
+    let notch_px = shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar(VERTICAL).unwrap(), 1.0) as i32;
     let read_scroll_y = |shell: &Shell| shell.get_view(0).read_root_scroll();
-    let notch =
-        |shell: &mut Shell, lines, at| shell.scroll(MouseScrollDelta::LineDelta(0.0, lines), at);
+    let notch = |shell: &mut Shell, lines, at| shell.scroll(MouseScrollDelta::LineDelta(0.0, lines), at);
     for hz in GLIDE_REFRESH_RATES {
         let frame = Duration::from_secs(1) / hz;
         for offset in 1..=notch_px {
@@ -2577,14 +2462,14 @@ fn a_notch_back_from_the_end_glides_one_whole_notch_from_any_distance() {
     }
 }
 
-// Catches touchpad packets under a pixel that are each cut to nothing, a whole packet of a touchpad swipe that waits for a glide, and a wheel notch past the swipe that moves at once.
+// Catches touchpad packets under a pixel that are each cut to nothing, a whole packet of a touchpad swipe that
+// waits for a glide, and a wheel notch past the swipe that moves at once.
 #[test]
 fn a_whole_line_delta_inside_the_swipe_window_scrolls_at_once_and_one_past_it_glides() {
     let mut buffers = FrameBuffers::new();
     let mut shell = open_licenses_under_pointer(&mut buffers);
     shell.settings.values.scroll = SMOOTH_SCROLL;
-    let notch_px =
-        shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar(VERTICAL).unwrap(), 1.0) as i32;
+    let notch_px = shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar(VERTICAL).unwrap(), 1.0) as i32;
     let read_scroll_y = |shell: &Shell| shell.get_view(0).read_root_scroll();
     let at = Instant::now();
     let packet_lines = 0.55 / notch_px as f32;
@@ -2605,7 +2490,8 @@ fn a_whole_line_delta_inside_the_swipe_window_scrolls_at_once_and_one_past_it_gl
     assert!(shell.has_active_glide());
 }
 
-// Catches a notch over a focused text area that glides the page, and a glide of the area that keeps pulling its lines once a typed character moves the caret.
+// Catches a notch over a focused text area that glides the page, and a glide of the area that keeps pulling its
+// lines once a typed character moves the caret.
 #[test]
 fn a_notch_glides_a_focused_text_area_until_a_typed_character_moves_the_caret() {
     let files = GuestFiles::write("text_area_glide", 1);
@@ -2613,9 +2499,7 @@ fn a_notch_glides_a_focused_text_area_until_a_typed_character_moves_the_caret() 
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     click_view_element(&mut shell, &mut buffers, NOTES);
-    shell.apply_ime(&Ime::Commit(
-        "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl".to_owned(),
-    ));
+    shell.apply_ime(&Ime::Commit("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl".to_owned()));
     buffers.draw(&mut shell);
     shell.settings.values.scroll = SMOOTH_SCROLL;
     let read_scroll_y = |shell: &Shell| read_field_edit(shell).to_focused_field(NOTES).scroll_y;
@@ -2638,7 +2522,8 @@ fn a_notch_glides_a_focused_text_area_until_a_typed_character_moves_the_caret() 
     assert_eq!(read_scroll_y(&shell), max_scroll_y);
 }
 
-// Catches a Shift press on the track that jumps or steps more than a page, a repeat that starts before its delay, runs past the pointer or never stops, and a release that leaves the repeat running.
+// Catches a Shift press on the track that jumps or steps more than a page, a repeat that starts before its
+// delay, runs past the pointer or never stops, and a release that leaves the repeat running.
 #[test]
 fn a_shift_press_below_the_thumb_steps_by_pages_until_the_thumb_covers_the_pointer() {
     let mut buffers = FrameBuffers::new();
@@ -2659,10 +2544,7 @@ fn a_shift_press_below_the_thumb_steps_by_pages_until_the_thumb_covers_the_point
     shell.apply_mouse_button(MouseButton::Left, true, pressed_at, 1280, 800);
     assert_eq!(shell.get_view(0).read_root_scroll(), 0);
     assert_eq!(read_destination(&shell), page_px);
-    assert_eq!(
-        shell.get_next_deadline(),
-        Some(pressed_at + TRACK_REPEAT_DELAY)
-    );
+    assert_eq!(shell.get_next_deadline(), Some(pressed_at + TRACK_REPEAT_DELAY));
 
     let mut at = pressed_at;
     let mut first_repeat_at = None;
@@ -2700,10 +2582,7 @@ fn with_track_pages_a_plain_press_steps_a_page_and_a_shift_press_jumps() {
     let page_px = shell.get_view(0).calculate_root_page_step();
 
     press_left(&mut shell);
-    assert!(matches!(
-        shell.mode,
-        Mode::Dragging(Drag::ScrollbarTrack { .. })
-    ));
+    assert!(matches!(shell.mode, Mode::Dragging(Drag::ScrollbarTrack { .. })));
     assert_eq!(shell.get_view(0).read_root_scroll(), page_px);
     release_left(&mut shell);
     buffers.draw(&mut shell);
@@ -2725,38 +2604,17 @@ fn a_settings_button_writes_the_file_and_rebuilds_the_pages_of_every_tab() {
     shell.apply_shell_action(OPEN_SETTINGS, 1280, 800);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let scroll_by_page = find_settings_button(
-        shell.get_view(0),
-        &shell.settings.values,
-        SettingsAction::ScrollByPage,
-    );
+    let scroll_by_page = find_settings_button(shell.get_view(0), &shell.settings.values, SettingsAction::ScrollByPage);
 
     press_view_element(&mut shell, scroll_by_page.unwrap());
     let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
     assert_eq!(written, "scrollbar_track=page\n");
     assert!(shell.settings.values.scroll.track_pages);
     let settings_page = shell.get_view(0);
-    assert!(
-        find_settings_button(
-            settings_page,
-            &shell.settings.values,
-            SettingsAction::ScrollByPage,
-        )
-        .is_none()
-    );
-    assert!(
-        find_settings_button(
-            settings_page,
-            &shell.settings.values,
-            SettingsAction::JumpToClickedSpot,
-        )
-        .is_some()
-    );
+    assert!(find_settings_button(settings_page, &shell.settings.values, SettingsAction::ScrollByPage,).is_none());
+    assert!(find_settings_button(settings_page, &shell.settings.values, SettingsAction::JumpToClickedSpot,).is_some());
     let home = shell.tabs[0].views[0].get_solver();
-    assert!(
-        (0..home.elements().len())
-            .any(|index| home.get_element_text(index) == "Jump to clicked spot")
-    );
+    assert!((0..home.elements().len()).any(|index| home.get_element_text(index) == "Jump to clicked spot"));
 }
 
 #[test]
@@ -2767,10 +2625,7 @@ fn a_focus_reads_a_changed_settings_file_and_new_crash_reports_while_the_page_is
     assert!(!shell.refresh_settings());
     fs::write(dir.path.join("settings.cfg"), "wheel_lines=7\n").unwrap();
     assert!(shell.refresh_settings());
-    assert!(matches!(
-        shell.settings.values.scroll.wheel_step,
-        WheelStep::Lines(7)
-    ));
+    assert!(matches!(shell.settings.values.scroll.wheel_step, WheelStep::Lines(7)));
     let crashes = dir.path.join("crashes");
     fs::create_dir(&crashes).unwrap();
     fs::write(crashes.join("nak-crash-5-1.txt"), "").unwrap();
@@ -2930,7 +2785,8 @@ fn a_settings_file_that_turns_on_the_address_bar_takes_the_pointer_off_the_view(
     assert_eq!(shell.pointer_view, None);
 }
 
-// Catches a page key that a focused field loses to the page, and a PageDown, Space or End that leaves the active pane where it was.
+// Catches a page key that a focused field loses to the page, and a PageDown, Space or End that leaves the active
+// pane where it was.
 #[test]
 fn page_keys_move_the_active_pane_and_leave_a_focused_field_alone() {
     let files = GuestFiles::write("scroll_keys", 1);
@@ -2949,10 +2805,7 @@ fn page_keys_move_the_active_pane_and_leave_a_focused_field_alone() {
     let mut shell = open_licenses_under_pointer(&mut buffers);
     shell.settings.values.scroll = SMOOTH_SCROLL;
     let view = shell.get_view(0);
-    let [page_px, max_scroll_y] = [
-        view.calculate_root_page_step(),
-        view.calculate_root_max_scroll(),
-    ];
+    let [page_px, max_scroll_y] = [view.calculate_root_page_step(), view.calculate_root_max_scroll()];
     let mut at = Instant::now();
     let mut press = |shell: &mut Shell, key| {
         assert!(shell.apply_scroll_key(&Key::Named(key), at));
@@ -2971,8 +2824,7 @@ fn a_tab_switch_in_the_middle_of_a_glide_brings_the_page_to_its_destination() {
     let mut buffers = FrameBuffers::new();
     let mut shell = open_licenses_under_pointer(&mut buffers);
     shell.settings.values.scroll = SMOOTH_SCROLL;
-    let notch_px =
-        shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar(VERTICAL).unwrap(), 1.0) as i32;
+    let notch_px = shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar(VERTICAL).unwrap(), 1.0) as i32;
     let mut at = Instant::now();
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), at));
     step_glide_frame(&mut shell, &mut buffers, &mut at, GLIDE_FRAME);
@@ -3010,18 +2862,11 @@ fn three_files_dropped_on_a_single_guest_open_one_view_each() {
     let files = GuestFiles::write("single_guest", 4);
     let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     drop_files(&mut shell, 640.0, 400.0, &files.paths[1..3]);
-    assert_eq!(
-        collect_addresses(&shell),
-        [files.get_address(1), files.get_address(2)]
-    );
+    assert_eq!(collect_addresses(&shell), [files.get_address(1), files.get_address(2)]);
     shell.open_dropped_file(&files.paths[3], 1280, 800);
     assert_eq!(
         collect_addresses(&shell),
-        [
-            files.get_address(1),
-            files.get_address(2),
-            files.get_address(3),
-        ]
+        [files.get_address(1), files.get_address(2), files.get_address(3),]
     );
     assert_eq!(shell.get_tab().active_view, 0);
 }
@@ -3031,11 +2876,7 @@ fn three_files_dropped_on_a_single_guest_open_one_view_each() {
 fn one_file_dropped_on_a_columns_pane_goes_into_the_pane_under_the_pointer() {
     let files = GuestFiles::write("columns_one", 2);
     for (mouse_x, expected, active_view) in [
-        (
-            300.0,
-            [files.get_address(1), HostPage::Home.get_address()],
-            0,
-        ),
+        (300.0, [files.get_address(1), HostPage::Home.get_address()], 0),
         (900.0, [files.get_address(0), files.get_address(1)], 1),
     ] {
         let mut shell = open_guest_beside_home(&files);
@@ -3053,11 +2894,7 @@ fn three_files_dropped_on_the_guest_of_columns_fill_the_home_pane_before_a_view_
     drop_files(&mut shell, 300.0, 400.0, &files.paths[1..]);
     assert_eq!(
         collect_addresses(&shell),
-        [
-            files.get_address(1),
-            files.get_address(2),
-            files.get_address(3),
-        ]
+        [files.get_address(1), files.get_address(2), files.get_address(3),]
     );
 }
 
@@ -3121,7 +2958,8 @@ fn files_dropped_on_the_tab_row_open_one_tab_each() {
     assert_eq!(shell.active, 3);
 }
 
-// Catches a new View that leaves its pane with no address field on screen, an edit that stays on the first pane, and an Enter that loads into a pane other than the one the address was typed in.
+// Catches a new View that leaves its pane with no address field on screen, an edit that stays on the first pane,
+// and an Enter that loads into a pane other than the one the address was typed in.
 #[test]
 fn a_new_view_opens_with_its_address_in_edit_and_enter_loads_into_it() {
     let files = GuestFiles::write("split_address", 2);
@@ -3135,19 +2973,14 @@ fn a_new_view_opens_with_its_address_in_edit_and_enter_loads_into_it() {
     assert!(find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 1)).is_some());
     assert!(find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).is_none());
 
-    shell
-        .get_address_edit_mut()
-        .unwrap()
-        .insert(files.get_address(1));
+    shell.get_address_edit_mut().unwrap().insert(files.get_address(1));
     shell.open_address(1280, 800);
-    assert_eq!(
-        collect_addresses(&shell),
-        [files.get_address(0), files.get_address(1)]
-    );
+    assert_eq!(collect_addresses(&shell), [files.get_address(0), files.get_address(1)]);
     assert!(shell.get_address_edit().is_none());
 }
 
-// Catches a move into the zone that opens no bar or draws no frame, and a revealed bar that closes while the pointer is still inside it or stays once the pointer leaves it.
+// Catches a move into the zone that opens no bar or draws no frame, and a revealed bar that closes while the
+// pointer is still inside it or stays once the pointer leaves it.
 #[test]
 fn the_top_of_a_loaded_view_reveals_its_bar_on_entering_the_zone() {
     let mut shell = Shell::new(View::from_page(HostPage::Licenses));
@@ -3173,7 +3006,8 @@ fn the_top_of_a_loaded_view_reveals_its_bar_on_entering_the_zone() {
     assert!(find_shell_rect(&shell, address).is_none());
 }
 
-// Catches a press on the address of another pane that edits the active pane, keeps the text typed there, or leaves the active pane where it was.
+// Catches a press on the address of another pane that edits the active pane, keeps the text typed there, or
+// leaves the active pane where it was.
 #[test]
 fn a_press_on_the_address_of_another_pane_makes_it_active_and_edits_its_address() {
     let mut shell = Shell::new(View::from_page(HostPage::Home));
@@ -3192,7 +3026,8 @@ fn a_press_on_the_address_of_another_pane_makes_it_active_and_edits_its_address(
     assert_eq!(edit.get_text(), HostPage::Home.get_address());
 }
 
-// Catches a press that waits for the next frame to decide what it hit, so a move before that frame collapses the selection started in the address field or fires the shell button the pointer reached.
+// Catches a press that waits for the next frame to decide what it hit, so a move before that frame collapses
+// the selection started in the address field or fires the shell button the pointer reached.
 #[test]
 fn a_press_acts_where_it_lands_when_the_pointer_moves_before_the_next_frame() {
     let mut buffers = FrameBuffers::new();
@@ -3210,10 +3045,7 @@ fn a_press_acts_where_it_lands_when_the_pointer_moves_before_the_next_frame() {
     buffers.draw(&mut shell);
     release_left(&mut shell);
     let edit = shell.get_address_edit().unwrap();
-    assert!(
-        edit.get_selected_text()
-            .is_some_and(|text| !text.is_empty())
-    );
+    assert!(edit.get_selected_text().is_some_and(|text| !text.is_empty()));
 
     let new_tab = find_shell_rect(&shell, NEW_TAB).unwrap();
     let on_new_tab = PhysicalPosition::new(
@@ -3228,7 +3060,8 @@ fn a_press_acts_where_it_lands_when_the_pointer_moves_before_the_next_frame() {
     assert_eq!(shell.tabs.len(), 1);
 }
 
-// Catches a shell that drops the scroll the solver gave the address, so the field jumps toward its start when the caret moves left inside it, and an arrow over the address field or a text cursor away from it.
+// Catches a shell that drops the scroll the solver gave the address, so the field jumps toward its start when
+// the caret moves left inside it, and an arrow over the address field or a text cursor away from it.
 #[test]
 fn the_address_keeps_its_scroll_when_the_caret_moves_inside_it_and_shows_the_text_cursor() {
     let mut buffers = FrameBuffers::new();
@@ -3244,10 +3077,7 @@ fn the_address_keeps_its_scroll_when_the_caret_moves_inside_it_and_shows_the_tex
     let edit = shell.get_address_edit_mut().unwrap();
     edit.place_caret(at_end.caret - segment.len(), false);
     buffers.draw(&mut shell);
-    assert_eq!(
-        shell.build_focused_address().unwrap().scroll_x,
-        at_end.scroll_x
-    );
+    assert_eq!(shell.build_focused_address().unwrap().scroll_x, at_end.scroll_x);
 
     let field = find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).unwrap();
     let on_field = [field.x + field.w / 2, field.y + field.h / 2].map(f64::from);
@@ -3257,7 +3087,11 @@ fn the_address_keeps_its_scroll_when_the_caret_moves_inside_it_and_shows_the_tex
     assert_eq!(buffers.draw(&mut shell).cursor, CursorIcon::Default);
 }
 
-// Catches a composition that misses the field, reaches the guest before its commit or leaves the IME window at the old caret, committed text that misses the guest buffer or FRAME_INPUT_TEXT_EDITED, a host copy that keeps the text a guest cleared on submit, a key right after Enter that joins the submitted text, a Tab or a blur that drops an edit the guest has not seen, a Tab to the wrong field or one that leaves the text of the next field unselected, and a focus request the shell ignores or that selects the text so typing replaces it.
+// Catches a composition that misses the field, reaches the guest before its commit or leaves the IME window at
+// the old caret, committed text that misses the guest buffer or FRAME_INPUT_TEXT_EDITED, a host copy that keeps
+// the text a guest cleared on submit, a key right after Enter that joins the submitted text, a Tab or a blur
+// that drops an edit the guest has not seen, a Tab to the wrong field or one that leaves the text of the next
+// field unselected, and a focus request the shell ignores or that selects the text so typing replaces it.
 #[test]
 fn showcase_fields_hand_every_edit_and_enter_to_the_guest_before_the_focus_moves() {
     let files = GuestFiles::write("text_field", 1);
@@ -3325,12 +3159,8 @@ fn a_showcase_resize_reaches_the_guest_in_its_frame_and_the_canvas_takes_its_dev
         let solver = shell.get_view(0).get_solver();
         (0..solver.elements().len()).any(|index| solver.get_element_text(index) == text)
     };
-    let read_size_text = |shell: &Shell, rect: ClipRect| {
-        has_text(
-            shell,
-            format!("View {} x {}", rect.get_width(), rect.get_height()),
-        )
-    };
+    let read_size_text =
+        |shell: &Shell, rect: ClipRect| has_text(shell, format!("View {} x {}", rect.get_width(), rect.get_height()));
     let read_canvas = |shell: &Shell| {
         let view = shell.get_view(0);
         let canvas = (view.get_solver()).get_node_rect(find_view_element(view, CANVAS));
@@ -3424,10 +3254,7 @@ fn the_showcase_bar_takes_one_row_two_rows_or_a_menu_and_its_menu_closes_on_a_wi
         bar_h_at(&mut shell, &mut buffers, SHOWCASE_BAR_ONE_ROW_W - 1),
         two_rows_h
     );
-    assert_eq!(
-        bar_h_at(&mut shell, &mut buffers, SHOWCASE_BAR_ONE_ROW_W),
-        one_row_h
-    );
+    assert_eq!(bar_h_at(&mut shell, &mut buffers, SHOWCASE_BAR_ONE_ROW_W), one_row_h);
     bar_h_at(&mut shell, &mut buffers, 500);
     assert!(has_view_element(shell.get_view(0), SHOWCASE_MENU));
     let has_section = |shell: &Shell| {
@@ -3510,11 +3337,7 @@ fn the_responsive_page_renders_when_the_width_crosses_a_band_and_its_menu_closes
         (1000, true),
     ];
     for (window_w, renders) in steps {
-        assert_eq!(
-            renders_at(&mut shell, &mut buffers, window_w),
-            renders,
-            "{window_w}"
-        );
+        assert_eq!(renders_at(&mut shell, &mut buffers, window_w), renders, "{window_w}");
     }
 
     renders_at(&mut shell, &mut buffers, 500);
@@ -3603,9 +3426,8 @@ fn a_divider_moved_across_the_cut_of_one_pane_renders_that_pane_alone() {
     for _ in 0..3 {
         buffers.draw(&mut shell);
     }
-    let read_sent_widths = |shell: &Shell| {
-        [0, 1].map(|index| shell.get_view(index).read_guest_frame_context().viewport_w)
-    };
+    let read_sent_widths =
+        |shell: &Shell| [0, 1].map(|index| shell.get_view(index).read_guest_frame_context().viewport_w);
     let [left, right] = read_sent_widths(&shell);
     assert!(left >= 600 && right >= 600, "{left} {right}");
 
@@ -3623,8 +3445,7 @@ fn a_divider_moved_across_the_cut_of_one_pane_renders_that_pane_alone() {
 // Catches a frame built before a resize that runs the guest again before it is solved, and a wake checked only where a
 // frame renders, which asks for no next frame and keeps the stale frame on screen until the next input.
 #[test]
-fn an_opening_frame_built_before_a_resize_is_drawn_once_and_the_next_frame_renders_at_the_new_size()
-{
+fn an_opening_frame_built_before_a_resize_is_drawn_once_and_the_next_frame_renders_at_the_new_size() {
     let files = GuestFiles::write("valid_ranges_opening", 1);
     let mut shell = open_banded_guest(&files, BANDED_CUTS);
     let mut buffers = FrameBuffers::new();
@@ -3666,13 +3487,7 @@ fn the_showcase_scroll_section_holds_eight_containers_that_each_scroll() {
             .find(|record| record.id == id(name))
             .unwrap_or_else(|| panic!("the showcase has the scroll container {name}"))
     };
-    for name in [
-        "card_list",
-        "virtual_box",
-        "outer_list",
-        "inner_list",
-        "chat",
-    ] {
+    for name in ["card_list", "virtual_box", "outer_list", "inner_list", "chat"] {
         let record = find_record(name);
         assert!(solver.calculate_max_scroll(record)[1] > 0, "{name} scrolls");
     }
@@ -3755,13 +3570,7 @@ fn the_virtual_dashboard_keeps_its_view_full_in_grid_and_masonry_and_ends_on_its
         let bar = (shell.get_view(0).find_root_bar(VERTICAL)).expect("the dashboard page scrolls");
         let jump = |shell: &mut Shell, buffers: &mut FrameBuffers, quarters: i32| {
             let max = shell.get_view(0).calculate_max_scroll(bar);
-            assert!(
-                shell
-                    .get_view_mut(0)
-                    .input
-                    .scrolls
-                    .scroll_to(bar, max / 4 * quarters)
-            );
+            assert!(shell.get_view_mut(0).input.scrolls.scroll_to(bar, max / 4 * quarters));
             let mut guest_frames = 0;
             for _ in 0..DASHBOARD_SETTLE_DRAWS {
                 guest_frames += usize::from(buffers.draw_and_detect_render(shell));
@@ -3778,10 +3587,7 @@ fn the_virtual_dashboard_keeps_its_view_full_in_grid_and_masonry_and_ends_on_its
             assert!(shell.get_view_mut(0).scroll_by(bar, -DASHBOARD_NOTCH_PX));
             buffers.draw(&mut shell);
             let view = shell.get_view(0);
-            assert!(
-                is_dashboard_view_full(view, is_masonry),
-                "{layout} notch {notch}"
-            );
+            assert!(is_dashboard_view_full(view, is_masonry), "{layout} notch {notch}");
             let after = read_open_tops(view);
             for (id, top) in before {
                 if let Some(&moved) = after.get(&id) {
@@ -3794,9 +3600,7 @@ fn the_virtual_dashboard_keeps_its_view_full_in_grid_and_masonry_and_ends_on_its
         settle_dashboard(&mut shell, &mut buffers);
         let view = shell.get_view(0);
         let last = item_id(DASHBOARD_OPEN_ID_NAME, DASHBOARD_CARD_COUNT - 1);
-        let last_rect = view
-            .get_solver()
-            .get_node_rect(find_view_element(view, last));
+        let last_rect = view.get_solver().get_node_rect(find_view_element(view, last));
         let root = view.get_solver().get_node_rect(0);
         assert!(
             last_rect.y + last_rect.h <= root.y + root.h,
@@ -3835,13 +3639,7 @@ fn the_showcase_chat_keeps_its_message_on_screen_in_place_when_older_messages_lo
     };
     let (_, max) = read_chat(&shell);
     let chat_bar = Scrollbar::vertical(SHOWCASE_CHAT);
-    assert!(
-        shell
-            .get_view_mut(0)
-            .input
-            .scrolls
-            .scroll_to(chat_bar, max / 2)
-    );
+    assert!(shell.get_view_mut(0).input.scrolls.scroll_to(chat_bar, max / 2));
     buffers.draw(&mut shell);
     let read_anchor = |shell: &Shell| {
         let view = shell.get_view(0);
@@ -3898,12 +3696,8 @@ fn a_guest_at_a_scale_reads_its_viewport_its_pointer_and_its_wheel_in_logical_pi
     buffers.draw(&mut shell);
     let view = shell.get_view(0);
     let context = view.read_guest_frame_context();
-    let viewport =
-        [rect.get_width(), rect.get_height()].map(|side| to_logical_size(side.into(), 1250));
-    assert_eq!(
-        [context.viewport_w, context.viewport_h].map(i64::from),
-        viewport
-    );
+    let viewport = [rect.get_width(), rect.get_height()].map(|side| to_logical_size(side.into(), 1250));
+    assert_eq!([context.viewport_w, context.viewport_h].map(i64::from), viewport);
     assert_eq!(context.scale_permille, 1250);
     assert_eq!([context.mouse_x, context.mouse_y], [80, 162]);
     let events = view.read_guest_events();
@@ -3973,8 +3767,7 @@ fn the_window_bar_at_1250_ends_where_the_body_starts_and_keeps_its_tabs_and_its_
 // Catches a box of the Shell taken from a solved rect that the conversion scales again, which at 1250 draws a pane, a divider
 // band and a scroll thumb a quarter larger and further than their rects, and a press on the painted thumb that the drag misses.
 #[test]
-fn the_pane_the_divider_and_the_thumb_at_1250_lie_on_their_device_rects_and_a_press_grabs_the_painted_thumb()
- {
+fn the_pane_the_divider_and_the_thumb_at_1250_lie_on_their_device_rects_and_a_press_grabs_the_painted_thumb() {
     let mut shell = Shell::new(View::from_page(HostPage::Home));
     shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
@@ -3996,11 +3789,7 @@ fn the_pane_the_divider_and_the_thumb_at_1250_lie_on_their_device_rects_and_a_pr
 
     let solver = &shell.shell_solver;
     let to_clip = |rect: NodeRect| ClipRect::from_viewport(rect.x, rect.y, rect.w, rect.h);
-    let find_index = |id: u64| {
-        (solver.elements().iter())
-            .position(|element| element.id == id)
-            .unwrap()
-    };
+    let find_index = |id: u64| (solver.elements().iter()).position(|element| element.id == id).unwrap();
     let panes = shell.get_tab().calculate_pane_rects(shell.body_rect);
     let cell = solver.elements()[find_index(VIEW_BAR)].parent_idx as usize;
     assert_eq!(to_clip(solver.get_node_rect(cell)), panes[0]);
@@ -4096,11 +3885,7 @@ fn the_bar_the_double_click_and_the_scroll_speeds_match_in_logical_pixels_at_100
 
         let now = Instant::now();
         let units = [0, 3, 8].map(|logical_x| {
-            point_at(
-                &mut shell,
-                x + to_device_px(logical_x, scale_permille) as i32,
-                300,
-            );
+            point_at(&mut shell, x + to_device_px(logical_x, scale_permille) as i32, 300);
             shell.record_click(now)
         });
         assert_eq!(
@@ -4118,10 +3903,7 @@ fn the_bar_the_double_click_and_the_scroll_speeds_match_in_logical_pixels_at_100
         press_middle(&mut shell, false);
         let keeps_autoscroll = matches!(shell.mode, Mode::Dragging(Drag::Autoscroll { .. }));
         point_at(&mut shell, x, 340);
-        let origin = [
-            x as i16,
-            (pane.min_y + to_device_px(300, scale_permille) as i32) as i16,
-        ];
+        let origin = [x as i16, (pane.min_y + to_device_px(300, scale_permille) as i32) as i16];
         let scale = f64::from(scale_permille) / 1000.0;
         let middle_speed = shell.calculate_middle_scroll_speed(origin)[VERTICAL] / scale;
         shell.end_autoscroll();
@@ -4131,11 +3913,7 @@ fn the_bar_the_double_click_and_the_scroll_speeds_match_in_logical_pixels_at_100
             .and_then(|velocity| velocity.axes[VERTICAL])
             .map_or(0.0, |axis| axis.speed)
             / scale;
-        (
-            [reveals, holds, closes, keeps_autoscroll],
-            middle_speed,
-            edge_speed,
-        )
+        ([reveals, holds, closes, keeps_autoscroll], middle_speed, edge_speed)
     };
     let at_1000 = read_reach(1000);
     assert_eq!(at_1000.0, [true; 4]);
@@ -4147,8 +3925,7 @@ fn the_bar_the_double_click_and_the_scroll_speeds_match_in_logical_pixels_at_100
 // for a solve, a scroll that creeps a pixel on every round trip between two scales, and a drag of the scroll thumb that goes on
 // in the device pixels of the old scale after a change.
 #[test]
-fn the_scale_the_window_has_changes_nothing_and_a_new_one_ends_the_thumb_drag_and_keeps_the_scroll()
-{
+fn the_scale_the_window_has_changes_nothing_and_a_new_one_ends_the_thumb_drag_and_keeps_the_scroll() {
     let mut buffers = FrameBuffers::new();
     let mut shell = open_licenses_panes(0);
     buffers.draw(&mut shell);
@@ -4234,8 +4011,7 @@ fn a_scale_change_at_the_same_window_size_wakes_a_guest_that_watches_its_box() {
 // copy after Ctrl+A or selects a word on a double click, a text that misses the guest buffer, and a Show that leaves the
 // field masked.
 #[test]
-fn a_showcase_password_draws_bullets_keeps_its_text_from_the_ime_copy_and_devtools_and_shows_it_on_show()
- {
+fn a_showcase_password_draws_bullets_keeps_its_text_from_the_ime_copy_and_devtools_and_shows_it_on_show() {
     let files = GuestFiles::write("password", 1);
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
@@ -4249,8 +4025,7 @@ fn a_showcase_password_draws_bullets_keeps_its_text_from_the_ime_copy_and_devtoo
     shell.select_all_text();
     assert_eq!(shell.collect_text_to_copy(), None);
 
-    let [x, y] =
-        bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_PASSWORD, [1280, 800]);
+    let [x, y] = bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_PASSWORD, [1280, 800]);
     shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
     shell.clicks = None;
     let now = Instant::now();
@@ -4265,8 +4040,7 @@ fn a_showcase_password_draws_bullets_keeps_its_text_from_the_ime_copy_and_devtoo
     shell.apply_shell_action(DEVTOOLS, 1280, 800);
     shell.apply_shell_action(DevToolsTab::Elements.get_id(), 1280, 800);
     buffers.draw(&mut shell);
-    let [x, y] =
-        bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_PASSWORD, [1280, 800]);
+    let [x, y] = bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_PASSWORD, [1280, 800]);
     shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw(&mut shell);
     let solver = &shell.shell_solver;
@@ -4316,7 +4090,9 @@ fn a_showcase_field_undoes_and_redoes_into_the_guest_buffer_until_the_guest_writ
     assert!(!shell.edit_focused_text(TextEdit::undo));
 }
 
-// Catches line breaks that miss the guest buffer of a text area, an Enter that submits in place of a new line, moves up and down that drift left over a short line, Home and End that leave the line, and a wheel over an overflowing area that scrolls the page.
+// Catches line breaks that miss the guest buffer of a text area, an Enter that submits in place of a new line,
+// moves up and down that drift left over a short line, Home and End that leave the line, and a wheel over an
+// overflowing area that scrolls the page.
 #[test]
 fn a_showcase_text_area_keeps_its_lines_moves_its_caret_by_lines_and_takes_the_wheel() {
     let files = GuestFiles::write("text_area", 1);
@@ -4347,7 +4123,9 @@ fn a_showcase_text_area_keeps_its_lines_moves_its_caret_by_lines_and_takes_the_w
     assert!(!shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0), Instant::now()));
 }
 
-// Catches a drag past an edge of a field that scrolls nothing once the pointer rests, jumps to the caret on a pointer move, keeps asking for frames once the text reaches its end, or stops before the first or last byte is selected, for a text area that scrolls its lines and for a field of one line that scrolls sideways.
+// Catches a drag past an edge of a field that scrolls nothing once the pointer rests, jumps to the caret on a
+// pointer move, keeps asking for frames once the text reaches its end, or stops before the first or last byte
+// is selected, for a text area that scrolls its lines and for a field of one line that scrolls sideways.
 #[test]
 fn a_field_drag_past_an_edge_scrolls_a_text_area_and_a_field_of_one_line_to_both_ends() {
     let lines = "a
@@ -4426,16 +4204,15 @@ l";
         move_to(&mut shell, [rect.x + rect.w + 4000, rect.y + rect.h + 4000]);
         scroll_to_rest(&mut shell, &mut buffers, &mut at);
         let edit = read_field_edit(&shell);
-        assert_eq!(
-            (read_scroll(&shell), edit.get_caret()),
-            (max_scroll, text.len())
-        );
+        assert_eq!((read_scroll(&shell), edit.get_caret()), (max_scroll, text.len()));
         let selected = edit.get_selected_text().unwrap();
         assert!(text.ends_with(selected));
     }
 }
 
-// Catches a press on a field while another field holds text the guest has not seen, which hands the text over in a render that clears the solve, so the pressed field keeps all of its text selected with no caret, or scrolls to the end of its text before the caret lands under the pointer.
+// Catches a press on a field while another field holds text the guest has not seen, which hands the text over in
+// a render that clears the solve, so the pressed field keeps all of its text selected with no caret, or scrolls
+// to the end of its text before the caret lands under the pointer.
 #[test]
 fn a_press_on_a_field_while_another_holds_unsent_text_places_the_caret_under_the_pointer() {
     let files = GuestFiles::write("press_past_unsent", 1);
@@ -4444,15 +4221,11 @@ fn a_press_on_a_field_while_another_holds_unsent_text_places_the_caret_under_the
     buffers.draw(&mut shell);
     let first = item_id(FIELD_ID_NAME, 0);
     click_view_element(&mut shell, &mut buffers, NOTES);
-    shell.apply_ime(&Ime::Commit(
-        "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl".to_owned(),
-    ));
+    shell.apply_ime(&Ime::Commit("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl".to_owned()));
     click_view_element(&mut shell, &mut buffers, first);
     shell.apply_ime(&Ime::Commit("x".to_owned()));
     let view = shell.get_view(0);
-    let notes = view
-        .get_solver()
-        .get_node_rect(find_view_element(view, NOTES));
+    let notes = view.get_solver().get_node_rect(find_view_element(view, NOTES));
     let [x, y] = [notes.x + notes.w / 2, notes.y + 1];
     assert_eq!(view.hit_test(x, y), NOTES);
     shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
@@ -4464,7 +4237,8 @@ fn a_press_on_a_field_while_another_holds_unsent_text_places_the_caret_under_the
     assert_eq!(read_view_text(&shell, first), "x");
 }
 
-// Catches a press right after an Enter handed the text over in a render outside the frame, which hits nothing in the frame that render left unsolved, so the guest gets a click on nothing and the pressed field gets no focus.
+// Catches a press right after an Enter handed the text over in a render outside the frame, which hits nothing in
+// the frame that render left unsolved, so the guest gets a click on nothing and the pressed field gets no focus.
 #[test]
 fn a_press_before_the_frame_that_follows_an_enter_reaches_the_field_under_the_pointer() {
     let files = GuestFiles::write("press_after_enter", 1);
@@ -4477,9 +4251,7 @@ fn a_press_before_the_frame_that_follows_an_enter_reaches_the_field_under_the_po
     shell.apply_field_key(&Key::Named(NamedKey::Enter), false);
     buffers.draw(&mut shell);
     let view = shell.get_view(0);
-    let rect = view
-        .get_solver()
-        .get_node_rect(find_view_element(view, second));
+    let rect = view.get_solver().get_node_rect(find_view_element(view, second));
     let [x, y] = [rect.x + rect.w / 2, rect.y + rect.h / 2].map(f64::from);
     shell.apply_ime(&Ime::Commit("y".to_owned()));
     shell.apply_field_key(&Key::Named(NamedKey::Enter), false);
@@ -4547,7 +4319,9 @@ fn a_named_child_of_a_card_in_a_scrolled_page_clicks_the_card_and_keeps_its_hove
     assert_eq!(read_frame_clicked_id(&shell), CARD);
 }
 
-// Catches a press on a disabled control that clicks it or the card around it, paints it as pressed or takes the focus from a field, a press beside it that stops clicking the card, and a press on a disabled button of the bar that clicks it or reaches the View.
+// Catches a press on a disabled control that clicks it or the card around it, paints it as pressed or takes the
+// focus from a field, a press beside it that stops clicking the card, and a press on a disabled button of the
+// bar that clicks it or reaches the View.
 #[test]
 fn a_press_on_a_disabled_control_clicks_nothing_and_a_press_beside_it_clicks_its_card() {
     let files = GuestFiles::write("disabled_press", 1);
@@ -4564,10 +4338,7 @@ fn a_press_on_a_disabled_control_clicks_nothing_and_a_press_beside_it_clicks_its
     press_left(&mut shell);
     let input = &shell.get_view(0).input;
     assert_eq!((input.pending_click, input.pressed_id), (None, 0));
-    assert_eq!(
-        input.field_edit.as_ref().map(|field| field.id),
-        Some(STATIC_FIELD)
-    );
+    assert_eq!(input.field_edit.as_ref().map(|field| field.id), Some(STATIC_FIELD));
     release_left(&mut shell);
     let [x, y] = [beside.x + beside.w / 2, beside.y + beside.h / 2];
     shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
@@ -4643,7 +4414,8 @@ fn the_elements_tab_reads_whether_the_element_under_the_pointer_takes_it() {
     }
 }
 
-// Catches a failed drop on another pane that carries the text typed for the active pane into the bar of the pane under the pointer.
+// Catches a failed drop on another pane that carries the text typed for the active pane into the bar of the pane
+// under the pointer.
 #[test]
 fn a_failed_drop_on_another_pane_leaves_no_typed_text_in_its_bar() {
     let mut shell = Shell::new(View::from_page(HostPage::Home));
@@ -4657,7 +4429,8 @@ fn a_failed_drop_on_another_pane_leaves_no_typed_text_in_its_bar() {
     assert!(shell.get_address_edit().is_none());
 }
 
-// Catches a home page laid out under its bar, and an opened bar that moves the loaded View it covers and so hands the guest a new viewport.
+// Catches a home page laid out under its bar, and an opened bar that moves the loaded View it covers and so
+// hands the guest a new viewport.
 #[test]
 fn a_home_view_starts_below_its_bar_and_a_loaded_view_keeps_its_rect_when_the_bar_opens() {
     let mut shell = Shell::new(View::from_page(HostPage::Licenses));
@@ -4667,8 +4440,7 @@ fn a_home_view_starts_below_its_bar_and_a_loaded_view_keeps_its_rect_when_the_ba
     frame.draw(&mut shell);
     let panes = shell.get_tab().calculate_pane_rects(shell.body_rect);
     let bar_h = i32::from(BAR_HEIGHT);
-    let find_view_top =
-        |shell: &Shell, index| shell.get_view(index).get_solver().get_node_rect(0).y;
+    let find_view_top = |shell: &Shell, index| shell.get_view(index).get_solver().get_node_rect(0).y;
     assert_eq!(find_view_top(&shell, 1), panes[1].min_y + bar_h);
     assert_eq!(find_view_top(&shell, 0), panes[0].min_y);
 
@@ -4711,8 +4483,7 @@ fn the_margin_beside_a_banner_belongs_to_the_view() {
 // Catches a banner or a bar of a View that lets the pointer through to the View, so the text of the banner or a point of
 // the bar between its controls hovers and presses the page beneath it.
 #[test]
-fn the_text_of_a_banner_and_a_point_of_a_view_bar_between_its_controls_keep_the_pointer_from_the_view()
- {
+fn the_text_of_a_banner_and_a_point_of_a_view_bar_between_its_controls_keep_the_pointer_from_the_view() {
     let mut shell = Shell::new(View::from_page(HostPage::Licenses));
     let mut frame = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
@@ -4745,7 +4516,8 @@ fn the_text_of_a_banner_and_a_point_of_a_view_bar_between_its_controls_keep_the_
     }
 }
 
-// Catches a window bar that opens no pane bar, opens the bar of the pane beside the pointer, or keeps the first bar open once the pointer moves over the other pane.
+// Catches a window bar that opens no pane bar, opens the bar of the pane beside the pointer, or keeps the first
+// bar open once the pointer moves over the other pane.
 #[test]
 fn the_window_bar_reveals_the_bar_of_the_top_pane_under_the_pointer() {
     let mut shell = open_licenses_panes(1);
@@ -4764,7 +4536,8 @@ fn the_window_bar_reveals_the_bar_of_the_top_pane_under_the_pointer() {
     assert!(find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 1)).is_none());
 }
 
-// Catches a bar opened from the window bar that closes as the pointer moves down into it, or stays open once the pointer is below its 36 px.
+// Catches a bar opened from the window bar that closes as the pointer moves down into it, or stays open once the
+// pointer is below its 36 px.
 #[test]
 fn a_bar_opened_from_the_window_bar_stays_while_the_pointer_moves_down_into_it() {
     let mut shell = open_licenses_panes(1);
@@ -4844,7 +4617,10 @@ fn the_previous_tab_shortcut_steps_back_and_wraps_to_the_last_tab() {
     assert_eq!(shell.active, 2);
 }
 
-// Catches a new View, a layout change or a switch that replaces the running guest, a previous layout or View that steps forward, a copy that opens a fifth View, changes the View it copies or ignores the typed address, and a Ctrl+W that closes a View other than the active one, takes two presses for a tab of one View, or exits from a guest before it goes home.
+// Catches a new View, a layout change or a switch that replaces the running guest, a previous layout or View
+// that steps forward, a copy that opens a fifth View, changes the View it copies or ignores the typed address,
+// and a Ctrl+W that closes a View other than the active one, takes two presses for a tab of one View, or exits
+// from a guest before it goes home.
 #[test]
 fn the_view_keys_leave_the_guest_running_and_ctrl_w_closes_views_then_tabs_then_goes_home() {
     let files = GuestFiles::write("view_keys", 2);
@@ -4971,7 +4747,8 @@ fn an_animating_guest_sleeps_behind_another_tab_and_runs_again_when_its_tab_come
     assert_ne!(read_progress_permille(shell.get_view(0)), permille);
 }
 
-// Catches a redraw request from the opening frame that runs the guest again before that frame was ever solved, which throws the opening render away and counts it toward the throttle, at startup and on Reload.
+// Catches a redraw request from the opening frame that runs the guest again before that frame was ever solved,
+// which throws the opening render away and counts it toward the throttle, at startup and on Reload.
 #[test]
 fn a_guest_that_asks_for_redraw_from_its_first_frame_runs_once_before_its_opening_frame_is_drawn() {
     let files = GuestFiles::write("redraw_opening", 1);
@@ -5001,10 +4778,11 @@ fn a_guest_that_asks_for_redraw_from_its_first_frame_runs_once_before_its_openin
     }
 }
 
-// Catches a redraw time that runs the guest before the clock reaches it or never after, a flag that waits for the time written beside it, a pane waiting for its time that stops pacing the present or asks for a frame, and a guest woken for its time that sees a clock below it.
+// Catches a redraw time that runs the guest before the clock reaches it or never after, a flag that waits for
+// the time written beside it, a pane waiting for its time that stops pacing the present or asks for a frame, and
+// a guest woken for its time that sees a clock below it.
 #[test]
-fn a_guest_runs_once_the_clock_reaches_its_redraw_time_or_in_the_next_frame_with_the_flag_beside_it()
- {
+fn a_guest_runs_once_the_clock_reaches_its_redraw_time_or_in_the_next_frame_with_the_flag_beside_it() {
     let files = GuestFiles::write("redraw_time", 1);
     for output_flags in [0, FRAME_OUTPUT_REQUEST_REDRAW] {
         let mut buffers = FrameBuffers::new();
@@ -5022,15 +4800,14 @@ fn a_guest_runs_once_the_clock_reaches_its_redraw_time_or_in_the_next_frame_with
     }
 }
 
-// Catches a redraw time that outlives the frame a guest wrote after an input, so a guest that dropped its time still runs at the old one and keeps pacing the present.
+// Catches a redraw time that outlives the frame a guest wrote after an input, so a guest that dropped its time
+// still runs at the old one and keeps pacing the present.
 #[test]
 fn an_input_before_the_redraw_time_runs_the_guest_and_the_time_of_its_new_frame_counts() {
     let files = GuestFiles::write("redraw_input", 1);
     let mut buffers = FrameBuffers::new();
     let mut shell = open_timed_redraw_guest(&files, 0, &mut buffers);
-    shell
-        .get_view_mut(0)
-        .replace_guest_instance(&counted_loop_image(1));
+    shell.get_view_mut(0).replace_guest_instance(&counted_loop_image(1));
     shell.get_view_mut(0).input.pending_click = Some(0);
     assert!(buffers.draw_and_detect_render(&mut shell));
 
@@ -5039,7 +4816,9 @@ fn an_input_before_the_redraw_time_runs_the_guest_and_the_time_of_its_new_frame_
     assert!(!buffers.draw_and_detect_render(&mut shell));
 }
 
-// Catches a redraw time that wakes the loop on every turn once it has passed, so a minimized window spins, a time that never wakes it or wakes it a millisecond before the guest would see its time, and a wake while the job of the pane is out.
+// Catches a redraw time that wakes the loop on every turn once it has passed, so a minimized window spins, a
+// time that never wakes it or wakes it a millisecond before the guest would see its time, and a wake while
+// the job of the pane is out.
 #[test]
 fn a_redraw_time_wakes_the_loop_once_at_its_first_millisecond_and_never_while_the_job_is_out() {
     let files = GuestFiles::write("redraw_wake", 1);
@@ -5094,10 +4873,7 @@ fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_key_and_button_rea
     assert!(shell.get_capture().is_some());
     assert!(shell.get_view(0).input.selection.is_none());
     assert_eq!(read_frame_clicked_id(&shell), 0);
-    assert_eq!(
-        read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(&[], 0)
-    );
+    assert_eq!(read_shown_input(shell.get_view(0)), ShownInput::new_captured(&[], 0));
 
     press_left(&mut shell);
     apply_key(&mut shell, KeyCode::KeyW, true);
@@ -5156,10 +4932,7 @@ fn enter_captures_a_pane_that_asked_with_nothing_in_focus_and_its_repeat_never_r
     let logical_key = Key::Named(NamedKey::Enter);
     assert!(!shell.apply_captured_key(key, &logical_key, None, true, true));
     buffers.draw(&mut shell);
-    assert_eq!(
-        read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(&[], 0)
-    );
+    assert_eq!(read_shown_input(shell.get_view(0)), ShownInput::new_captured(&[], 0));
     assert!(shell.get_view(0).read_guest_events().is_empty());
 
     let shell = open_captured_keys(&files, &mut buffers);
@@ -5199,12 +4972,7 @@ fn every_way_out_of_the_capture_runs_the_guest_once_more_with_no_button_held() {
     assert_keys_released(&mut shell, &mut buffers);
 
     let mut shell = open_captured_keys(&files, &mut buffers);
-    drop_files(
-        &mut shell,
-        640.0,
-        f64::from(BAR_HEIGHT / 2),
-        &files.paths[..1],
-    );
+    drop_files(&mut shell, 640.0, f64::from(BAR_HEIGHT / 2), &files.paths[..1]);
     assert!(shell.get_capture().is_none());
     assert_eq!(shell.tabs.len(), 3);
     let first_tab = item_id(TAB_ID_NAME, shell.tabs[0].serial);
@@ -5212,12 +4980,7 @@ fn every_way_out_of_the_capture_runs_the_guest_once_more_with_no_button_held() {
     assert_keys_released(&mut shell, &mut buffers);
 
     let mut shell = open_captured_keys(&files, &mut buffers);
-    drop_files(
-        &mut shell,
-        960.0,
-        400.0,
-        &[files.directory.join("missing.nak")],
-    );
+    drop_files(&mut shell, 960.0, 400.0, &[files.directory.join("missing.nak")]);
     assert_keys_released(&mut shell, &mut buffers);
 }
 
@@ -5302,10 +5065,7 @@ fn the_mouse_motion_reaches_the_captured_guest_once_in_sixteenths_of_a_count() {
     assert!(shell.record_mouse_motion(0.03125, 0.0));
     apply_key(&mut shell, KeyCode::KeyS, true);
     buffers.draw(&mut shell);
-    assert_eq!(
-        read_pointer_moves(&shell),
-        [[entry[0] * 16, entry[1] * 16, 1, 0]]
-    );
+    assert_eq!(read_pointer_moves(&shell), [[entry[0] * 16, entry[1] * 16, 1, 0]]);
     assert!(shell.record_mouse_motion(1.0, 0.0));
     assert!(!shell.record_mouse_motion(1e12, 0.0));
     buffers.draw(&mut shell);
@@ -5432,13 +5192,7 @@ fn typed_text_reaches_a_captured_guest_whole_with_its_key() {
     let mut shell = open_captured_keys(&files, &mut buffers);
     let typed = format!("a{}", "αβγδεζηθικλμνξοπρστυ");
     let key = Key::Character("a".into());
-    assert!(shell.apply_captured_key(
-        PhysicalKey::Code(KeyCode::KeyA),
-        &key,
-        Some(&typed),
-        true,
-        false
-    ));
+    assert!(shell.apply_captured_key(PhysicalKey::Code(KeyCode::KeyA), &key, Some(&typed), true, false));
     assert!(shell.has_redraw_request());
     buffers.draw(&mut shell);
     let events = shell.get_view(0).read_guest_events();
@@ -5453,7 +5207,8 @@ fn typed_text_reaches_a_captured_guest_whole_with_its_key() {
     assert!(!shell.has_redraw_request());
 }
 
-// Catches a capture that outlives its guest once the guest stops running, which keeps the hint on the bar and the keys away from the shell.
+// Catches a capture that outlives its guest once the guest stops running, which keeps the hint on the bar and
+// the keys away from the shell.
 #[test]
 fn the_capture_ends_once_its_guest_is_throttled() {
     let files = GuestFiles::write("capture_throttle", 1);
@@ -5495,7 +5250,9 @@ fn a_click_on_a_throttled_view_does_not_reach_its_guest_after_resume() {
     assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
 }
 
-// Catches a stopped View whose hot_id stays where it was when the guest stopped, or that a copy of its kept solve takes from an earlier pointer, so every pointer move over another element of its last frame asks for a frame.
+// Catches a stopped View whose hot_id stays where it was when the guest stopped, or that a copy of its kept
+// solve takes from an earlier pointer, so every pointer move over another element of its last frame
+// asks for a frame.
 #[test]
 fn a_pointer_that_moves_inside_an_element_of_a_stopped_pane_asks_for_no_frame() {
     let files = GuestFiles::write("stopped_hover", 1);
@@ -5525,7 +5282,10 @@ fn a_pointer_that_moves_inside_an_element_of_a_stopped_pane_asks_for_no_frame() 
     assert!(!shell.record_pointer(PhysicalPosition::new(x + 1.0, y)));
 }
 
-// Catches a press that paints no active state, an active paint kept after a drag off the pressed button, a release or a focus loss that keeps the pressed id or asks for no frame, a release that renders the guest again, the same on a button of the chrome, a release with nothing pressed that asks for a frame, and a left release under a middle autoscroll that keeps the pressed id.
+// Catches a press that paints no active state, an active paint kept after a drag off the pressed button, a
+// release or a focus loss that keeps the pressed id or asks for no frame, a release that renders the guest
+// again, the same on a button of the chrome, a release with nothing pressed that asks for a frame, and a left
+// release under a middle autoscroll that keeps the pressed id.
 #[test]
 fn a_press_paints_its_button_until_the_release_which_repaints_it_with_no_render_of_the_guest() {
     let files = GuestFiles::write("pressed_paint", 1);
@@ -5533,14 +5293,9 @@ fn a_press_paints_its_button_until_the_release_which_repaints_it_with_no_render_
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     let view = shell.get_view(0);
-    let button = view
-        .get_solver()
-        .get_node_rect(find_view_element(view, id("primary")));
+    let button = view.get_solver().get_node_rect(find_view_element(view, id("primary")));
     let elements = shell.shell_solver.elements();
-    let menu = elements
-        .iter()
-        .position(|element| element.id == MENU)
-        .unwrap();
+    let menu = elements.iter().position(|element| element.id == MENU).unwrap();
     let menu = shell.shell_solver.get_node_rect(menu);
     for rect in [button, menu] {
         let on = [rect.x + rect.w / 2, rect.y + rect.h / 2].map(f64::from);
@@ -5555,13 +5310,7 @@ fn a_press_paints_its_button_until_the_release_which_repaints_it_with_no_render_
                         && prim.pos == [rect.x as f32, rect.y as f32]
                         && prim.size == [rect.w as f32, rect.h as f32]
                 })
-                .map(|prim| {
-                    [
-                        prim.bg_color,
-                        prim.border_color,
-                        prim.border_width_and_sides,
-                    ]
-                })
+                .map(|prim| [prim.bg_color, prim.border_color, prim.border_width_and_sides])
         };
         shell.record_pointer(off);
         let rest = draw_box(&mut shell);
@@ -5592,7 +5341,8 @@ fn a_press_paints_its_button_until_the_release_which_repaints_it_with_no_render_
     assert_eq!(shell.get_view(0).input.pressed_id, 0);
 }
 
-// Catches a text drag that leaves a painted element past the end of its text, where the selection stays the same, and keeps the element painted with no frame until the release.
+// Catches a text drag that leaves a painted element past the end of its text, where the selection stays the
+// same, and keeps the element painted with no frame until the release.
 #[test]
 fn a_text_drag_that_leaves_the_hover_card_past_its_text_repaints_the_card_at_rest() {
     let files = GuestFiles::write("drag_hover", 1);
@@ -5626,7 +5376,9 @@ fn a_text_drag_that_leaves_the_hover_card_past_its_text_repaints_the_card_at_res
     assert_eq!(draw_card(&mut shell), rest);
 }
 
-// Catches a hover that runs a guest whose last frame read no hover, a pointer on another element of such a guest that asks for no frame or leaves the old paint, a guest that read a hover and is not rendered when the element under the pointer changes, and a frame that hands it another id than the one under the pointer.
+// Catches a hover that runs a guest whose last frame read no hover, a pointer on another element of such a
+// guest that asks for no frame or leaves the old paint, a guest that read a hover and is not rendered when the
+// element under the pointer changes, and a frame that hands it another id than the one under the pointer.
 #[test]
 fn a_hover_renders_only_a_guest_whose_last_frame_read_one() {
     let files = GuestFiles::write("hover_wake", 1);
@@ -5664,9 +5416,7 @@ fn a_hover_renders_only_a_guest_whose_last_frame_read_one() {
     let view = shell.get_view(0);
     assert!(view.wants_hover_wake());
     let input_line = id("input_line");
-    let line = view
-        .get_solver()
-        .get_node_rect(find_view_element(view, input_line));
+    let line = view.get_solver().get_node_rect(find_view_element(view, input_line));
     let on_line = [line.x + line.w / 2, line.y + line.h / 2].map(f64::from);
     let off_line = [on_line[0], f64::from(line.y + line.h + 200)];
     let mut expected = [0; FRAME_HOVER_IDS];
@@ -5679,7 +5429,8 @@ fn a_hover_renders_only_a_guest_whose_last_frame_read_one() {
     }
 }
 
-// Catches a pane that goes blank or keeps its old scroll while its job is out past the deadline, and a job that comes back and is never adopted.
+// Catches a pane that goes blank or keeps its old scroll while its job is out past the deadline, and a job
+// that comes back and is never adopted.
 #[test]
 fn a_pane_whose_job_misses_the_deadline_draws_its_last_frame_at_the_new_scroll() {
     let files = GuestFiles::write("missed_deadline", 1);
@@ -5694,11 +5445,7 @@ fn a_pane_whose_job_misses_the_deadline_draws_its_last_frame_at_the_new_scroll()
     view.replace_guest_instance(&counted_loop_image(1));
     view.input.pending_click = Some(0);
     late.workers.expire_next_deadline();
-    let frames = [
-        (&mut late, &mut late_buffers),
-        (&mut reference, &mut reference_buffers),
-    ]
-    .map(|(shell, buffers)| {
+    let frames = [(&mut late, &mut late_buffers), (&mut reference, &mut reference_buffers)].map(|(shell, buffers)| {
         shell.get_view_mut(0).scroll_root_by(-200);
         let frame = buffers.draw(shell);
         buffers.primitives[..frame.primitive_count].to_vec()
@@ -5713,7 +5460,9 @@ fn a_pane_whose_job_misses_the_deadline_draws_its_last_frame_at_the_new_scroll()
     assert_eq!(late.get_view(0).count_elements(), 0);
 }
 
-// Catches a frame that waits for every View whose job is out, which stalls the shell behind a slow pane and keeps a fast pane beside it out of the frame, and a click on the slow pane that a frame takes and drops while its job is out.
+// Catches a frame that waits for every View whose job is out, which stalls the shell behind a slow pane and
+// keeps a fast pane beside it out of the frame, and a click on the slow pane that a frame takes and drops
+// while its job is out.
 #[test]
 fn a_job_out_since_an_earlier_frame_holds_up_no_frame_and_a_fast_pane_lands_beside_it() {
     let files = GuestFiles::write("stuck_job", 2);
@@ -5741,7 +5490,8 @@ fn a_job_out_since_an_earlier_frame_holds_up_no_frame_and_a_fast_pane_lands_besi
     assert!(!view.is_in_flight() && view.input.pending_click.is_none());
 }
 
-// Catches a frame that sends a job to a worker with no deadline armed, which makes every frame of the app wait for all of its guests.
+// Catches a frame that sends a job to a worker with no deadline armed, which makes every frame of the app
+// wait for all of its guests.
 #[test]
 fn a_frame_that_sends_a_job_arms_its_deadline() {
     let files = GuestFiles::write("armed_deadline", 1);
@@ -5755,7 +5505,9 @@ fn a_frame_that_sends_a_job_arms_its_deadline() {
     assert!(shell.workers.receive_job(true).is_none());
 }
 
-// Catches an arrival that swaps the frame in, so a click before the next frame hits nothing and drops the field focus, a click or a hover on a View whose job is out that never reaches the guest or reaches it twice, and a background click there that never wakes the guest.
+// Catches an arrival that swaps the frame in, so a click before the next frame hits nothing and drops the
+// field focus, a click or a hover on a View whose job is out that never reaches the guest or reaches it twice,
+// and a background click there that never wakes the guest.
 #[test]
 fn a_click_and_a_hover_on_a_view_whose_job_is_out_reach_its_next_job_once() {
     let files = GuestFiles::write("input_in_flight", 1);
@@ -5780,10 +5532,7 @@ fn a_click_and_a_hover_on_a_view_whose_job_is_out_reach_its_next_job_once() {
         buffers.draw_past_deadline(&mut shell);
         assert!(wait_for_arrivals(&mut shell));
         let context = shell.get_view(0).read_guest_frame_context();
-        assert_eq!(
-            [context.clicked_id, context.hover_ids[0]],
-            [sent_id, sent_id]
-        );
+        assert_eq!([context.clicked_id, context.hover_ids[0]], [sent_id, sent_id]);
     }
     press_left(&mut shell);
     release_left(&mut shell);
@@ -5826,7 +5575,8 @@ fn the_job_out_at_an_input_and_the_job_after_it_come_back_at_once_and_a_mark_no_
     assert!(!send_late_job(&mut shell, &mut buffers));
 }
 
-// Catches a job that a wait for another pane adopts on the spot, after its frame decided what to send, which leaves the click that waited for it without a frame until the next event.
+// Catches a job that a wait for another pane adopts on the spot, after its frame decided what to send, which
+// leaves the click that waited for it without a frame until the next event.
 #[test]
 fn a_job_that_comes_back_inside_the_wait_of_another_pane_sends_its_waiting_click_next_frame() {
     let files = GuestFiles::write("arrival_in_wait", 2);
@@ -5912,12 +5662,7 @@ fn a_hide_sends_one_hidden_frame_with_the_key_release_and_a_timer_on_a_whole_sec
     buffers.draw_past_deadline(&mut shell);
     wait_for_arrivals(&mut shell);
     assert!(buffers.draw(&mut shell).primitive_count > 0);
-    assert!(
-        shell
-            .get_view(0)
-            .read_guest_frame_context()
-            .is_scancode_down(key::W)
-    );
+    assert!(shell.get_view(0).read_guest_frame_context().is_scancode_down(key::W));
 
     shell.apply_shell_action(NEW_TAB, 1280, 800);
     let now = Instant::now();
@@ -5948,18 +5693,13 @@ fn a_hide_sends_one_hidden_frame_with_the_key_release_and_a_timer_on_a_whole_sec
 fn the_clock_guest_names_its_hidden_tab_with_the_time_and_keeps_its_timer() {
     let files = GuestFiles::write("clock_guest", 1);
     let mut shell = open_workspace_guest(&files, "clock");
-    let is_time = |title: &str| {
-        title.len() == 8 && title.as_bytes()[2] == b':' && title.as_bytes()[5] == b':'
-    };
+    let is_time = |title: &str| title.len() == 8 && title.as_bytes()[2] == b':' && title.as_bytes()[5] == b':';
     assert!(is_time(&shell.get_view(0).get_title()));
     shell.apply_shell_action(NEW_TAB, 1280, 800);
     shell.advance_deadlines(Instant::now());
     wait_for_arrivals(&mut shell);
     let hidden = &shell.tabs[0].views[0];
-    assert_eq!(
-        hidden.read_guest_frame_context().input_flags,
-        FRAME_INPUT_HIDDEN
-    );
+    assert_eq!(hidden.read_guest_frame_context().input_flags, FRAME_INPUT_HIDDEN);
     assert!(is_time(&hidden.get_title()));
     assert!(hidden.calculate_hidden_wake_us().is_some());
     assert!(shell.get_next_deadline().is_some());
@@ -5984,9 +5724,7 @@ fn a_view_that_hides_with_its_job_out_or_stored_takes_the_job_and_sends_its_hidd
             &mut DeterministicAtlas::default(),
             &mut timings,
         );
-        shell
-            .workers
-            .send_job(job.expect("a guest View hands out a job"));
+        shell.workers.send_job(job.expect("a guest View hands out a job"));
     };
     send_job(&mut shell);
     shell.set_window_hidden(true);
@@ -6006,10 +5744,7 @@ fn a_view_that_hides_with_its_job_out_or_stored_takes_the_job_and_sends_its_hidd
     shell.advance_deadlines(Instant::now());
     wait_for_arrivals(&mut shell);
     let hidden = &shell.tabs[0].views[0];
-    assert_eq!(
-        hidden.read_guest_frame_context().input_flags,
-        FRAME_INPUT_HIDDEN
-    );
+    assert_eq!(hidden.read_guest_frame_context().input_flags, FRAME_INPUT_HIDDEN);
 }
 
 // Catches a View loaded into a tab in the background that lets go of the keys the active guest holds, a View opened while the
@@ -6117,8 +5852,7 @@ fn input_the_guest_receives_sets_the_push_activation_and_a_navigation_of_the_hos
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     let has_activation = |shell: &Shell| shell.get_view(0).input.has_push_activation;
-    let set_activation =
-        |shell: &mut Shell, is_set: bool| shell.get_view_mut(0).input.has_push_activation = is_set;
+    let set_activation = |shell: &mut Shell, is_set: bool| shell.get_view_mut(0).input.has_push_activation = is_set;
 
     press_view_element(&mut shell, CARD_BUTTON);
     assert!(has_activation(&shell), "a left press");
@@ -6153,10 +5887,7 @@ fn input_the_guest_receives_sets_the_push_activation_and_a_navigation_of_the_hos
     shell.close_address_edit();
     shell.apply_scroll_key(&Key::Named(PageDown), Instant::now());
     shell.apply_shell_action(ZOOM_IN, 1280, 800);
-    assert!(
-        !has_activation(&shell),
-        "a key of the bar, a scroll key or a shortcut"
-    );
+    assert!(!has_activation(&shell), "a key of the bar, a scroll key or a shortcut");
 
     buffers.draw(&mut shell);
     set_activation(&mut shell, true);
@@ -6297,7 +6028,8 @@ fn a_timer_on_screen_wakes_the_loop_and_leaves_the_present_unpaced() {
     assert!(shell.has_redraw_request() && !shell.paces_redraw());
 }
 
-// Catches captured motion and typed text that the adoption of the job that was out consumes before any job carries them to the guest.
+// Catches captured motion and typed text that the adoption of the job that was out consumes before any job
+// carries them to the guest.
 #[test]
 fn the_input_of_a_captured_pane_while_its_job_is_out_reaches_its_next_job() {
     let files = GuestFiles::write("capture_in_flight", 1);
@@ -6312,13 +6044,7 @@ fn the_input_of_a_captured_pane_while_its_job_is_out_reaches_its_next_job() {
     buffers.draw_past_deadline(&mut shell);
     shell.record_mouse_motion(5.0, 3.0);
     let key = Key::Character("a".into());
-    shell.apply_captured_key(
-        PhysicalKey::Code(KeyCode::KeyA),
-        &key,
-        Some("ab"),
-        true,
-        false,
-    );
+    shell.apply_captured_key(PhysicalKey::Code(KeyCode::KeyA), &key, Some("ab"), true, false);
     assert!(wait_for_arrivals(&mut shell));
     buffers.draw(&mut shell);
     let events = shell.get_view(0).read_guest_events();
@@ -6327,7 +6053,9 @@ fn the_input_of_a_captured_pane_while_its_job_is_out_reaches_its_next_job() {
     assert_eq!(events[2].text, "ab");
 }
 
-// Catches a job that comes back to a closed or reloaded View and panics the shell, asks for a frame, or lands in the View that replaced its own and hands it the frame and the instance of the old guest, and a failed reload that keeps the job of the old guest out and adopts it behind the load error.
+// Catches a job that comes back to a closed or reloaded View and panics the shell, asks for a frame, or lands
+// in the View that replaced its own and hands it the frame and the instance of the old guest, and a failed
+// reload that keeps the job of the old guest out and adopts it behind the load error.
 #[test]
 fn a_job_out_during_a_close_or_a_reload_is_dropped_when_it_comes_back() {
     let files = GuestFiles::write("close_reload", 2);
@@ -6399,9 +6127,7 @@ fn a_press_leaving_an_edited_field_delivers_pointer_down_with_clicked_id() {
     click_view_element(&mut shell, &mut buffers, first);
     shell.apply_ime(&Ime::Commit("ab".to_owned()));
     let view = shell.get_view(0);
-    let button = view
-        .get_solver()
-        .get_node_rect(find_view_element(view, primary));
+    let button = view.get_solver().get_node_rect(find_view_element(view, primary));
     shell.record_pointer(PhysicalPosition::new(
         f64::from(button.x + button.w / 2),
         f64::from(button.y + button.h / 2),
@@ -6505,15 +6231,7 @@ fn an_edit_of_a_field_the_focus_left_reaches_its_guest_in_the_next_render() {
     buffers.draw(&mut shell);
     let context = shell.get_view(0).read_guest_frame_context();
     assert_eq!(context.focused_id, second);
-    assert_eq!(
-        shell
-            .get_view(0)
-            .read_guest_splice()
-            .unwrap()
-            .splice
-            .field_id,
-        first
-    );
+    assert_eq!(shell.get_view(0).read_guest_splice().unwrap().splice.field_id, first);
     assert_eq!(read_view_text(&shell, first), "ab");
     assert!(shell.has_redraw_request());
     buffers.draw(&mut shell);
@@ -6593,9 +6311,7 @@ fn a_wheel_near_the_top_edge_of_a_focused_text_area_stays_out_of_the_guest() {
     click_view_element(&mut shell, &mut buffers, MESSAGE);
     buffers.draw(&mut shell);
     let view = shell.get_view(0);
-    let rect = view
-        .get_solver()
-        .get_node_rect(find_view_element(view, MESSAGE));
+    let rect = view.get_solver().get_node_rect(find_view_element(view, MESSAGE));
     let [x, y] = [rect.x + rect.w / 2, rect.y + 2];
     assert_eq!(view.hit_test(x, y), MESSAGE);
     shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
@@ -6612,8 +6328,7 @@ fn a_paste_past_the_room_of_one_frame_reaches_the_guest_whole_over_several_frame
     let mut shell = open_workspace_guest(&files, "showcase");
     buffers.draw(&mut shell);
     assert!(shell.focus_field(0, NOTES));
-    let budget = (nak_abi::nak_file::DEFAULT_FRAME_ARENA_SIZE
-        / nak_abi::frame::MAX_HOST_INPUT_DIVISOR) as usize;
+    let budget = (nak_abi::nak_file::DEFAULT_FRAME_ARENA_SIZE / nak_abi::frame::MAX_HOST_INPUT_DIVISOR) as usize;
     let pasted = "αβγ 0123456789\n".repeat(budget / 8);
     assert!(shell.edit_focused_text(|edit| {
         edit.paste(&pasted);
@@ -6633,8 +6348,7 @@ fn a_paste_past_the_room_of_one_frame_reaches_the_guest_whole_over_several_frame
 // the splice cut the rest of the paste away.
 #[test]
 fn every_edit_the_focus_leaves_during_a_long_paste_reaches_the_guest() {
-    let budget = (nak_abi::nak_file::DEFAULT_FRAME_ARENA_SIZE
-        / nak_abi::frame::MAX_HOST_INPUT_DIVISOR) as usize;
+    let budget = (nak_abi::nak_file::DEFAULT_FRAME_ARENA_SIZE / nak_abi::frame::MAX_HOST_INPUT_DIVISOR) as usize;
     let pasted = "αβγ 0123456789\n".repeat(budget / 8);
     let [first, second] = [0, 1].map(|index| item_id(FIELD_ID_NAME, index));
     let draw_all = |shell: &mut Shell, buffers: &mut FrameBuffers| {
@@ -6683,8 +6397,7 @@ fn every_edit_the_focus_leaves_during_a_long_paste_reaches_the_guest() {
 // silently dropping the Enter the user pressed before focus moved away.
 #[test]
 fn a_departed_field_with_a_chunked_paste_still_delivers_its_enter() {
-    let budget = (nak_abi::nak_file::DEFAULT_FRAME_ARENA_SIZE
-        / nak_abi::frame::MAX_HOST_INPUT_DIVISOR) as usize;
+    let budget = (nak_abi::nak_file::DEFAULT_FRAME_ARENA_SIZE / nak_abi::frame::MAX_HOST_INPUT_DIVISOR) as usize;
     let pasted = "a".repeat(budget * 3 + budget / 2);
     let first = item_id(FIELD_ID_NAME, 0);
     let text_flags = FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED;
@@ -6747,10 +6460,7 @@ fn an_engine_switch_keeps_the_held_keys_and_a_reload_cancels_the_held_button() {
     shell.apply_shell_action(ENGINE, 1280, 800);
     shell.wait_for_job_out(0);
     buffers.draw(&mut shell);
-    assert_ne!(
-        shell.get_view(0).read_guest_frame_context().scancodes_down,
-        [0; 4]
-    );
+    assert_ne!(shell.get_view(0).read_guest_frame_context().scancodes_down, [0; 4]);
 
     let rect = shell.calculate_view_rects()[0];
     let [x, y] = [rect.min_x + 40, rect.min_y + 200].map(f64::from);
@@ -6845,10 +6555,7 @@ fn tab_walks_the_controls_of_a_guest_and_enter_or_space_presses_the_one_with_foc
     assert_ne!(shell.get_view(0).input.focus_ring_id, 0);
     click_view_element(&mut shell, &mut buffers, OPEN_MODAL);
     let view = shell.get_view(0);
-    assert_eq!(
-        [view.input.keyboard_focus, view.input.focus_ring_id],
-        [0, 0]
-    );
+    assert_eq!([view.input.keyboard_focus, view.input.focus_ring_id], [0, 0]);
 }
 
 // Catches a control of the settings page that Enter or Space leaves as it was, and one that runs an action other than the one
@@ -6928,9 +6635,7 @@ fn about_settings_radio_arrows_keep_focus_and_update_settings() {
     buffers.draw_at(&mut shell, 1280, 500);
     let view_rect = shell.calculate_view_rects()[0];
     let view = shell.get_view(0);
-    let always_rect = view
-        .get_solver()
-        .get_node_rect(find_view_element(view, always));
+    let always_rect = view.get_solver().get_node_rect(find_view_element(view, always));
     assert!(always_rect.y >= view_rect.min_y && always_rect.y + always_rect.h <= view_rect.max_y);
 
     // Shift+ArrowLeft moves back to Auto-hide (Shift stays allowed like scroll) and keeps focus on it.
@@ -6961,11 +6666,7 @@ fn about_settings_radio_arrows_keep_focus_and_update_settings() {
     assert_ne!(after_group, always);
     assert_ne!(
         after_group,
-        shell
-            .get_view(0)
-            .get_solver()
-            .find_next_focus(0, false)
-            .unwrap()
+        shell.get_view(0).get_solver().find_next_focus(0, false).unwrap()
     );
 }
 
@@ -6996,9 +6697,8 @@ fn a_zoom_slider_of_the_settings_page_shows_its_drag_and_applies_it_on_release_a
         let offset = i32::from(ZOOM_STEPS[step] - ZOOM_STEPS[0]);
         track.min_x + (track.max_x - track.min_x) * offset / span
     };
-    let move_to = |shell: &mut Shell, x: i32| {
-        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(middle_y)))
-    };
+    let move_to =
+        |shell: &mut Shell, x: i32| shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(middle_y)));
     let find_thumb_x = |shell: &Shell| {
         let view = shell.get_view(0);
         let slider = find_view_element(view, page_zoom);
@@ -7020,8 +6720,7 @@ fn a_zoom_slider_of_the_settings_page_shows_its_drag_and_applies_it_on_release_a
     assert!(find_thumb_x(&shell).abs_diff(track.max_x) <= 1);
     assert_eq!(shell.get_view(0).scale_permille(), 1000);
     let view = shell.get_view(0);
-    let shown_track =
-        (view.get_solver()).calculate_content_rect(find_view_element(view, page_zoom));
+    let shown_track = (view.get_solver()).calculate_content_rect(find_view_element(view, page_zoom));
     assert_eq!(shown_track, track);
     shell.record_pointer(PhysicalPosition::new(f64::from(track.max_x + 40), 0.0));
     assert_eq!(shell.find_pointer_view(shell.find_shell_hot_id()), Some(0));
@@ -7128,13 +6827,9 @@ fn radio_group_arrows_move_focus_and_click_without_scrolling_the_page() {
         if key == NamedKey::Tab {
             return shell.move_keyboard_focus(shell.modifiers.shift_key());
         }
-        if let Some(handled) = shell.apply_focused_control_key(
-            PhysicalKey::Code(code),
-            &logical,
-            None,
-            repeat,
-            [1280, 800],
-        ) {
+        if let Some(handled) =
+            shell.apply_focused_control_key(PhysicalKey::Code(code), &logical, None, repeat, [1280, 800])
+        {
             return handled;
         }
         if shell.apply_scroll_key(&logical, Instant::now()) {
@@ -7145,33 +6840,13 @@ fn radio_group_arrows_move_focus_and_click_without_scrolling_the_page() {
     };
 
     // Tab enters the first group on radio 11, then stops once on groups 21 and 26, then button 30.
-    assert!(press_page_key(
-        &mut shell,
-        KeyCode::Tab,
-        NamedKey::Tab,
-        false
-    ));
+    assert!(press_page_key(&mut shell, KeyCode::Tab, NamedKey::Tab, false));
     assert_eq!(shell.get_view(0).focused_id(), 11);
-    assert!(press_page_key(
-        &mut shell,
-        KeyCode::Tab,
-        NamedKey::Tab,
-        false
-    ));
+    assert!(press_page_key(&mut shell, KeyCode::Tab, NamedKey::Tab, false));
     assert_eq!(shell.get_view(0).focused_id(), 21);
-    assert!(press_page_key(
-        &mut shell,
-        KeyCode::Tab,
-        NamedKey::Tab,
-        false
-    ));
+    assert!(press_page_key(&mut shell, KeyCode::Tab, NamedKey::Tab, false));
     assert_eq!(shell.get_view(0).focused_id(), 26);
-    assert!(press_page_key(
-        &mut shell,
-        KeyCode::Tab,
-        NamedKey::Tab,
-        false
-    ));
+    assert!(press_page_key(&mut shell, KeyCode::Tab, NamedKey::Tab, false));
     assert_eq!(shell.get_view(0).focused_id(), 30);
 
     // Back to radio 11, ArrowDown moves to 12, queues clicked_id 12, does not scroll, and does not send a key event.
@@ -7187,12 +6862,7 @@ fn radio_group_arrows_move_focus_and_click_without_scrolling_the_page() {
     assert_eq!(shell.get_view(0).read_root_scroll(), 0);
     assert!(!shell.get_view(0).input.queue.has_waking_events());
     // Immediate Tab before the next frame exits the group to 21 without jumping back to 11.
-    assert!(press_page_key(
-        &mut shell,
-        KeyCode::Tab,
-        NamedKey::Tab,
-        false
-    ));
+    assert!(press_page_key(&mut shell, KeyCode::Tab, NamedKey::Tab, false));
     assert_eq!(shell.get_view(0).focused_id(), 21);
 
     // ArrowDown on toggled single-radio group 21 consumes the key without scrolling, clicking, or queueing a key event.
@@ -7254,13 +6924,7 @@ fn a_press_gives_its_control_the_keyboard_focus_without_a_ring() {
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     let press_arrow = |shell: &mut Shell, key: NamedKey, code: KeyCode| {
-        shell.apply_focused_control_key(
-            PhysicalKey::Code(code),
-            &Key::Named(key),
-            None,
-            false,
-            [1280, 800],
-        )
+        shell.apply_focused_control_key(PhysicalKey::Code(code), &Key::Named(key), None, false, [1280, 800])
     };
     let [small, medium] = [0, 1].map(|index| item_id(SHOWCASE_SIZE_ID_NAME, index));
     click_view_element(&mut shell, &mut buffers, small);
@@ -7322,8 +6986,7 @@ fn a_slider_drag_follows_the_pointer_to_the_release_and_frames_carry_the_pressed
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let [_, y] =
-        bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_SLIDER, [1280, 800]);
+    let [_, y] = bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_SLIDER, [1280, 800]);
     let find_track = |shell: &Shell| {
         let view = shell.get_view(0);
         let slider = find_view_element(view, SHOWCASE_SLIDER);
@@ -7342,10 +7005,7 @@ fn a_slider_drag_follows_the_pointer_to_the_release_and_frames_carry_the_pressed
     buffers.draw(&mut shell);
     press_left(&mut shell);
     draw_guest_frame(&mut shell, &mut buffers);
-    assert_eq!(
-        shell.get_view(0).read_guest_frame_context().pressed_id,
-        SHOWCASE_SLIDER
-    );
+    assert_eq!(shell.get_view(0).read_guest_frame_context().pressed_id, SHOWCASE_SLIDER);
     shell.apply_mouse_button(MouseButton::Right, true, Instant::now(), 1280, 800);
     move_to(&mut shell, 500);
     shell.apply_mouse_button(MouseButton::Right, false, Instant::now(), 1280, 800);
@@ -7427,31 +7087,11 @@ fn slider_keys_reach_the_guest_ahead_of_page_scroll() {
     assert!(start_scroll[HORIZONTAL] > 0 && start_scroll[VERTICAL] > 0);
 
     let keys = [
-        (
-            KeyCode::ArrowLeft,
-            NamedKey::ArrowLeft,
-            false,
-            key::ARROW_LEFT,
-        ),
-        (
-            KeyCode::ArrowRight,
-            NamedKey::ArrowRight,
-            false,
-            key::ARROW_RIGHT,
-        ),
-        (
-            KeyCode::ArrowRight,
-            NamedKey::ArrowRight,
-            true,
-            key::ARROW_RIGHT,
-        ),
+        (KeyCode::ArrowLeft, NamedKey::ArrowLeft, false, key::ARROW_LEFT),
+        (KeyCode::ArrowRight, NamedKey::ArrowRight, false, key::ARROW_RIGHT),
+        (KeyCode::ArrowRight, NamedKey::ArrowRight, true, key::ARROW_RIGHT),
         (KeyCode::ArrowUp, NamedKey::ArrowUp, false, key::ARROW_UP),
-        (
-            KeyCode::ArrowDown,
-            NamedKey::ArrowDown,
-            false,
-            key::ARROW_DOWN,
-        ),
+        (KeyCode::ArrowDown, NamedKey::ArrowDown, false, key::ARROW_DOWN),
         (KeyCode::Home, NamedKey::Home, false, key::HOME),
         (KeyCode::End, NamedKey::End, false, key::END),
         (KeyCode::PageUp, NamedKey::PageUp, false, key::PAGE_UP),
@@ -7460,13 +7100,7 @@ fn slider_keys_reach_the_guest_ahead_of_page_scroll() {
     for (code, named, repeat, _) in keys {
         let logical = Key::Named(named);
         assert_eq!(
-            shell.apply_focused_control_key(
-                PhysicalKey::Code(code),
-                &logical,
-                None,
-                repeat,
-                [1280, 800]
-            ),
+            shell.apply_focused_control_key(PhysicalKey::Code(code), &logical, None, repeat, [1280, 800]),
             Some(true)
         );
     }
@@ -7563,7 +7197,8 @@ fn an_edit_left_behind_while_a_job_is_out_waits_for_its_render() {
     assert_eq!(shell.get_view(0).input.focus_ring_id, 0);
 }
 
-// Catches a Tab on a View whose job is out that looks for the next field in the frame before that job, so the focus lands on a field the job took off the screen.
+// Catches a Tab on a View whose job is out that looks for the next field in the frame before that job, so the
+// focus lands on a field the job took off the screen.
 #[test]
 fn a_tab_on_a_view_whose_job_is_out_looks_for_the_next_field_in_the_frame_of_that_job() {
     let files = GuestFiles::write("tab_in_flight", 1);
@@ -7578,7 +7213,9 @@ fn a_tab_on_a_view_whose_job_is_out_looks_for_the_next_field_in_the_frame_of_tha
     assert!(shell.get_view(0).input.field_edit.is_none());
 }
 
-// Catches a focus request of a job that drops the field with focus, which the shell refuses because the dropped field looks like unsent input, and a request that takes the focus from a user who typed or left the field while that job was out.
+// Catches a focus request of a job that drops the field with focus, which the shell refuses because the
+// dropped field looks like unsent input, and a request that takes the focus from a user who typed or left the
+// field while that job was out.
 #[test]
 fn a_guest_that_drops_the_field_with_focus_hands_the_focus_to_the_field_it_requests() {
     let files = GuestFiles::write("form_steps", 1);
@@ -7602,12 +7239,7 @@ fn a_guest_that_drops_the_field_with_focus_hands_the_focus_to_the_field_it_reque
         }
         assert!(wait_for_arrivals(&mut shell));
         buffers.draw(&mut shell);
-        let focused = shell
-            .get_view(0)
-            .input
-            .field_edit
-            .as_ref()
-            .map(|field| field.id);
+        let focused = shell.get_view(0).input.field_edit.as_ref().map(|field| field.id);
         assert_eq!(focused, meanwhile.is_none().then_some(NEXT_STEP_FIELD));
     }
 }
@@ -7631,7 +7263,9 @@ fn an_engine_switch_on_a_view_whose_job_is_out_runs_the_next_frame_on_the_other_
     assert_ne!(read_uses_jit(&shell), used_jit);
 }
 
-// Catches a View whose last job ran past the deadline that a frame still waits for or whose redraw still waits for its frame to be solved, so a slow animating guest costs the shell a deadline in every frame or runs every second frame, and a View that stays on that path after its count of fast jobs.
+// Catches a View whose last job ran past the deadline that a frame still waits for or whose redraw still waits
+// for its frame to be solved, so a slow animating guest costs the shell a deadline in every frame or runs
+// every second frame, and a View that stays on that path after its count of fast jobs.
 #[test]
 fn a_redraw_guest_past_the_deadline_sends_a_job_each_frame_with_no_wait_until_its_jobs_turn_fast() {
     let files = GuestFiles::write("pipelining", 1);
@@ -7706,7 +7340,8 @@ fn an_animating_view_past_the_deadline_hands_the_decodes_of_its_pictures() {
     }
 }
 
-// Catches a hover on a View whose last job ran past the deadline that the frame waits for after the solve, so a scroll of a slow guest under a still pointer costs the shell a deadline in every frame.
+// Catches a hover on a View whose last job ran past the deadline that the frame waits for after the solve, so a
+// scroll of a slow guest under a still pointer costs the shell a deadline in every frame.
 #[test]
 fn a_hover_that_a_scroll_brings_to_a_view_past_the_deadline_leaves_with_no_wait() {
     let files = GuestFiles::write("hover_past_deadline", 1);
@@ -7732,7 +7367,8 @@ fn a_hover_that_a_scroll_brings_to_a_view_past_the_deadline_leaves_with_no_wait(
     assert!(shell.get_view(0).is_in_flight());
 }
 
-// Catches pictures placed before the second solve of a frame, which that solve then overwrites with primitives that draw nothing, so every picture of the pane blinks off for one frame.
+// Catches pictures placed before the second solve of a frame, which that solve then overwrites with primitives
+// that draw nothing, so every picture of the pane blinks off for one frame.
 #[test]
 fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_that_frame() {
     let files = GuestFiles::write("hover_picture", 1);
@@ -7740,10 +7376,7 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     let view = shell.get_view_mut(0);
-    let [picture, pane] = [
-        find_thumbnail_rect(view),
-        view.get_solver().get_node_rect(0),
-    ];
+    let [picture, pane] = [find_thumbnail_rect(view), view.get_solver().get_node_rect(0)];
     view.scroll_root_by(pane.y + pane.h - picture.y - picture.h - HOVER_SCROLL_PX);
     assert!(view.scroll_root_by(HOVER_SCROLL_PX));
     buffers.draw(&mut shell);
@@ -7768,7 +7401,8 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
     );
 }
 
-// Catches an opening frame whose time marks the View slow, so a guest with a heavy init skips the wait of the frame on its first input, and an engine switch that keeps the mark the guest earned on the other engine.
+// Catches an opening frame whose time marks the View slow, so a guest with a heavy init skips the wait of the
+// frame on its first input, and an engine switch that keeps the mark the guest earned on the other engine.
 #[test]
 fn an_opening_frame_never_marks_a_view_slow_and_an_engine_switch_clears_the_mark() {
     let files = GuestFiles::write("opening_mark", 1);
@@ -7786,7 +7420,8 @@ fn an_opening_frame_never_marks_a_view_slow_and_an_engine_switch_clears_the_mark
     assert!(!shell.get_view(0).renders_past_deadline());
 }
 
-// Catches an engine switch whose opening frame counts toward the throttle, so a guest that runs near its instruction limit is throttled by the switch itself.
+// Catches an engine switch whose opening frame counts toward the throttle, so a guest that runs near its
+// instruction limit is throttled by the switch itself.
 #[test]
 fn an_engine_switch_never_counts_its_opening_frame_toward_the_throttle() {
     let files = GuestFiles::write("engine_throttle", 1);
@@ -7804,7 +7439,8 @@ fn an_engine_switch_never_counts_its_opening_frame_toward_the_throttle() {
     assert!(shell.get_view(0).is_running());
 }
 
-// Catches a Reload that waits for its opening frame inside the handler, which freezes the shell for the whole init of a heavy guest.
+// Catches a Reload that waits for its opening frame inside the handler, which freezes the shell for the whole
+// init of a heavy guest.
 #[test]
 fn a_reload_leaves_its_handler_at_once_and_the_next_frame_draws_the_new_content() {
     let files = GuestFiles::write("fast_reload", 1);
@@ -7816,7 +7452,10 @@ fn a_reload_leaves_its_handler_at_once_and_the_next_frame_draws_the_new_content(
     assert!(!view.is_in_flight() && view.count_elements() > 0);
 }
 
-// Catches a frame after a handler that neither waits for the opening frame the handler sent nor arms the deadline for it, which leaves even a fast guest blank for a frame, and a frame with no such handler before it that waits for it again, so an init past the deadline costs the shell a deadline in every frame until it ends.
+// Catches a frame after a handler that neither waits for the opening frame the handler sent nor arms the
+// deadline for it, which leaves even a fast guest blank for a frame, and a frame with no such handler before
+// it that waits for it again, so an init past the deadline costs the shell a deadline in every frame
+// until it ends.
 #[test]
 fn an_opening_frame_out_past_the_deadline_holds_up_one_frame_after_its_handler() {
     let files = GuestFiles::write("opening_once", 1);
@@ -7841,7 +7480,9 @@ fn an_opening_frame_out_past_the_deadline_holds_up_one_frame_after_its_handler()
     assert!(shell.get_view(0).is_opening());
 }
 
-// Catches a startup measure that stops before the frame of a remote guest is drawn, because the View left Loading while its opening frame is still out, and one that never stops for a guest whose frame has no elements.
+// Catches a startup measure that stops before the frame of a remote guest is drawn, because the View left
+// Loading while its opening frame is still out, and one that never stops for a guest whose frame
+// has no elements.
 #[test]
 fn a_remote_guest_counts_as_loading_until_its_opening_frame_is_adopted_even_with_no_elements() {
     let files = GuestFiles::write("remote_opening", 1);
@@ -7858,7 +7499,13 @@ fn a_remote_guest_counts_as_loading_until_its_opening_frame_is_adopted_even_with
     assert_eq!(shell.get_view(0).count_elements(), 0);
 }
 
-// Catches a deadline taken from a frame that adopted no job, which hands a guest with a heavy solve the long deadline of the cheap frame between its adoptions so that it runs every second frame, a rest of the frame that leaves out the time of the GPU, a rest that fits the period with a deadline short of the end of the period, a rest that leaves the guest less than the floor before the next refresh or runs past a whole period with a deadline that ends before a refresh the guest can reach, and a deadline of an animating View that reaches past the next refresh, which keeps its job in front of the solve at half the rate of the screen.
+// Catches a deadline taken from a frame that adopted no job, which hands a guest with a heavy solve the long
+// deadline of the cheap frame between its adoptions so that it runs every second frame, a rest of the frame
+// that leaves out the time of the GPU, a rest that fits the period with a deadline short of the end of the
+// period, a rest that leaves the guest less than the floor before the next refresh or runs past a whole
+// period with a deadline that ends before a refresh the guest can reach, and a deadline of an animating View
+// that reaches past the next refresh, which keeps its job in front of the solve at half the rate
+// of the screen.
 #[test]
 fn the_deadlines_come_from_the_last_frame_that_adopted_a_job_and_end_at_the_first_refresh_past_the_floor_and_at_the_next_refresh()
  {
@@ -7867,19 +7514,18 @@ fn the_deadlines_come_from_the_last_frame_that_adopted_a_job_and_end_at_the_firs
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     shell.set_render_deadlines(Some(MIN_RENDER_DEADLINE));
-    let mut finish_frame =
-        |shell: &mut Shell, adopts: bool, frame_us: f64, gpu_us: f64, period_us: u64| {
-            if adopts {
-                shell.get_view_mut(0).input.pending_click = Some(0);
-                buffers.draw_past_deadline(shell);
-                assert!(wait_for_arrivals(shell));
-            }
-            buffers.draw(shell);
-            shell.deadline_wait_us = 0.0;
-            let refresh_period = Duration::from_micros(period_us);
-            shell.update_render_deadlines(frame_us, gpu_us, refresh_period);
-            shell.render_deadlines
-        };
+    let mut finish_frame = |shell: &mut Shell, adopts: bool, frame_us: f64, gpu_us: f64, period_us: u64| {
+        if adopts {
+            shell.get_view_mut(0).input.pending_click = Some(0);
+            buffers.draw_past_deadline(shell);
+            assert!(wait_for_arrivals(shell));
+        }
+        buffers.draw(shell);
+        shell.deadline_wait_us = 0.0;
+        let refresh_period = Duration::from_micros(period_us);
+        shell.update_render_deadlines(frame_us, gpu_us, refresh_period);
+        shell.render_deadlines
+    };
     let deadlines = |frame_us: u64, refresh_us: u64| {
         Some(RenderDeadlines {
             frame: Duration::from_micros(frame_us),
@@ -7902,7 +7548,8 @@ fn the_deadlines_come_from_the_last_frame_that_adopted_a_job_and_end_at_the_firs
     assert_eq!(past_period, deadlines(4 * 6_944 - 20_000 - 1_000, 0));
 }
 
-// Catches a rest of the frame that keeps the time the frame waited for jobs, so a frame that waited to its deadline hands the next frame a deadline shortened by that wait.
+// Catches a rest of the frame that keeps the time the frame waited for jobs, so a frame that waited to its
+// deadline hands the next frame a deadline shortened by that wait.
 #[test]
 fn a_frame_that_waits_to_its_deadline_leaves_the_wait_out_of_the_next_deadline() {
     let files = GuestFiles::write("deadline_wait", 2);
@@ -7973,13 +7620,7 @@ fn a_split_tab_lists_every_view_inside_its_label() {
     let mut shell = Shell::new(open_remote_guest(&verified));
     shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    shell.load_into_view(
-        1,
-        Ok(open_remote_guest(unverified)),
-        HistoryWrite::Push,
-        1280,
-        800,
-    );
+    shell.load_into_view(1, Ok(open_remote_guest(unverified)), HistoryWrite::Push, 1280, 800);
     let mut buffers = FrameBuffers::new();
     let frame = buffers.draw(&mut shell);
     let serial = shell.tabs[0].serial;
@@ -8001,10 +7642,7 @@ fn a_split_tab_lists_every_view_inside_its_label() {
     let rect = solver.get_node_rect(label);
     let [left, right] = [rect.x, rect.x + rect.w].map(|x| x as f32);
     let [top, bottom] = [rect.y, rect.y + rect.h].map(|y| y as f32);
-    let glyphs = filter_primitives(
-        &buffers.primitives[..frame.primitive_count],
-        PRIM_KIND_GLYPH_GRAY,
-    );
+    let glyphs = filter_primitives(&buffers.primitives[..frame.primitive_count], PRIM_KIND_GLYPH_GRAY);
     let label_glyphs: Vec<_> = (glyphs.into_iter())
         .filter(|glyph| (left..right).contains(&glyph.pos[0]))
         .filter(|glyph| (top..bottom).contains(&glyph.pos[1]))
@@ -8018,8 +7656,7 @@ fn a_split_tab_lists_every_view_inside_its_label() {
 // Catches a tab or a bar that shows the dots of another key, two apps of one key with other dots, and dots on a page of
 // the Host
 #[test]
-fn the_tab_and_the_bar_of_a_file_and_of_a_remote_app_show_the_dots_of_their_key_and_a_host_page_none()
- {
+fn the_tab_and_the_bar_of_a_file_and_of_a_remote_app_show_the_dots_of_their_key_and_a_host_page_none() {
     let files = GuestFiles::write("key_dots", 1);
     let (mut shell, _loads) = open_idle_shell(None);
     shell.settings.values.always_shows_address_bar = true;
@@ -8051,19 +7688,12 @@ fn the_tab_and_the_bar_of_a_file_and_of_a_remote_app_show_the_dots_of_their_key_
 // of a tab
 #[test]
 fn an_inactive_tab_at_its_minimum_holds_the_widest_capital_beside_its_dots() {
-    let label_w = i32::from(calculate_tab_label_width(
-        INACTIVE_TAB_MIN_WIDTH,
-        false,
-        true,
-    ));
+    let label_w = i32::from(calculate_tab_label_width(INACTIVE_TAB_MIN_WIDTH, false, true));
     let mut fonts = HostFonts::new();
     let advances: Vec<(char, i32)> = ('A'..='Z')
         .map(|letter| {
             let text = letter.to_string();
-            (
-                letter,
-                measure_text_width(&mut fonts.metrics, &text, TAB_FONT_SIZE),
-            )
+            (letter, measure_text_width(&mut fonts.metrics, &text, TAB_FONT_SIZE))
         })
         .collect();
     let widest = advances.iter().map(|&(_, width)| width).max().unwrap();
@@ -8168,8 +7798,7 @@ fn a_tab_of_two_keys_shows_the_dots_of_the_view_in_focus() {
 
 // Catches a popover of a local file that leaves out a host saved with its key, or that writes the store it reads
 #[test]
-fn a_press_on_the_dots_of_a_file_opens_its_popover_with_the_same_key_and_leaves_the_store_file_as_it_was()
- {
+fn a_press_on_the_dots_of_a_file_opens_its_popover_with_the_same_key_and_leaves_the_store_file_as_it_was() {
     let dir = TempDir::create("shell-same-key");
     let files = GuestFiles::write("key_popover_store", 1);
     let (mut shell, _loads) = open_idle_shell(Some(&dir));
@@ -8234,11 +7863,7 @@ fn the_lines_of_the_same_key_take_the_singular_for_one_and_the_plural_for_more()
             other_apps,
         };
         let lines = format_same_key(&same_key);
-        assert_eq!(
-            lines.each_ref().map(Option::as_deref),
-            expected,
-            "{same_key:?}"
-        );
+        assert_eq!(lines.each_ref().map(Option::as_deref), expected, "{same_key:?}");
     }
 }
 
@@ -8274,12 +7899,7 @@ fn esc_with_the_pointer_back_in_the_bar_closes_the_popover_and_keeps_the_bar() {
     press_key_dots(&mut shell, &mut buffers, 0);
     buffers.draw(&mut shell);
     let panel = find_shell_rect(&shell, KEY_PANEL).expect("the popover is open");
-    move_pointer(
-        &mut shell,
-        &mut buffers,
-        panel.x + 10,
-        panel.y + panel.h / 2,
-    );
+    move_pointer(&mut shell, &mut buffers, panel.x + 10, panel.y + panel.h / 2);
     move_pointer(&mut shell, &mut buffers, 300, top + 10);
     assert!(shell.apply_escape());
     assert!(shell.open_popover.is_none());
@@ -8382,16 +8002,10 @@ fn copy_key_returns_the_key_and_a_press_on_its_button_or_the_panel_keeps_the_pop
         button.x + button.w / 2,
         button.y + button.h / 2,
     );
-    assert_eq!(
-        take_copied_text(),
-        Some(nak_pack::format_pubkey_hex(&publisher))
-    );
+    assert_eq!(take_copied_text(), Some(nak_pack::format_pubkey_hex(&publisher)));
     assert!(matches!(
         shell.open_popover,
-        Some(ShellPopover::Key {
-            is_copied: true,
-            ..
-        })
+        Some(ShellPopover::Key { is_copied: true, .. })
     ));
     buffers.draw(&mut shell);
     assert!(find_shell_rect(&shell, COPY_KEY).is_none());
@@ -8426,10 +8040,7 @@ fn the_key_popover_stays_inside_a_narrow_window_and_inside_the_window_from_the_l
             let is_inside = is_inside && rect.x + rect.w <= window_w && rect.y + rect.h <= window_h;
             assert!(is_inside, "{rect:?}");
             let is_text = !solver.get_element_text(index).is_empty();
-            assert!(
-                !is_text || !has_cut_line(solver, index, metrics),
-                "{rect:?}"
-            );
+            assert!(!is_text || !has_cut_line(solver, index, metrics), "{rect:?}");
         }
     };
     let (mut shell, _loads) = open_idle_shell(None);
@@ -8474,10 +8085,10 @@ fn the_key_popover_stays_inside_a_narrow_window_and_inside_the_window_from_the_l
     assert_inside(&mut shell, [1280, 800]);
 }
 
-// Catches a nak load that opens no bar, a bar that stays past its deadline or after a click in its pane, a bar that closes under the pointer, and a Reload with the same key that opens the bar again.
+// Catches a nak load that opens no bar, a bar that stays past its deadline or after a click in its pane, a bar
+// that closes under the pointer, and a Reload with the same key that opens the bar again.
 #[test]
-fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_stays_under_the_pointer()
- {
+fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_stays_under_the_pointer() {
     let t0 = Instant::now();
     let t1 = t0 + BAR_REVEAL_DURATION;
     let fetch_body = || FetchedBody {
@@ -8501,11 +8112,7 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
     let open_loaded_remote = || {
         let remote = RemoteAddress::parse("nak://127.0.0.1:1/bar").unwrap();
         let mut view = View::open_remote(remote, &build_idle_client(), &mut build_memory_pins());
-        view.finish_load(
-            Ok(Fetched::App(fetch_body())),
-            &mut build_memory_pins(),
-            false,
-        );
+        view.finish_load(Ok(Fetched::App(fetch_body())), &mut build_memory_pins(), false);
         view
     };
     let wait_for_opening_frame = |shell: &mut Shell| {
@@ -8542,18 +8149,15 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
 
     shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
     shell.reload_view(0, 1280, 800);
-    shell.get_view_mut(0).finish_load(
-        Ok(Fetched::App(fetch_body())),
-        &mut build_memory_pins(),
-        false,
-    );
+    shell
+        .get_view_mut(0)
+        .finish_load(Ok(Fetched::App(fetch_body())), &mut build_memory_pins(), false);
     shell.advance_deadlines(t1);
     assert_eq!(shell.get_next_deadline(), None);
 }
 
 #[test]
-fn dragging_the_scroll_thumb_scrolls_its_pane_a_press_below_it_centers_it_and_the_wheel_scrolls_over_it()
- {
+fn dragging_the_scroll_thumb_scrolls_its_pane_a_press_below_it_centers_it_and_the_wheel_scrolls_over_it() {
     let mut buffers = FrameBuffers::new();
     let mut home = Shell::new(View::from_page(HostPage::Home));
     home.render_opening_frame(1280, 800);
@@ -8599,10 +8203,7 @@ fn dragging_the_scroll_thumb_scrolls_its_pane_a_press_below_it_centers_it_and_th
     press_left(&mut shell);
     let centered = read_scroll_thumb(&shell, 0);
     let center_y = rect.min_y + centered.offset + centered.length / 2;
-    assert!(
-        (center_y - press_y).abs() <= 1,
-        "{center_y} against {press_y}"
-    );
+    assert!((center_y - press_y).abs() <= 1, "{center_y} against {press_y}");
     assert!(release_left(&mut shell));
 
     let scroll_y = shell.get_view(0).read_root_scroll();
@@ -8616,12 +8217,7 @@ fn the_divider_wins_where_it_meets_a_scrollbar_and_each_scrollbar_scrolls_its_ow
     let mut shell = open_licenses_panes(1);
     buffers.draw(&mut shell);
     let left = shell.calculate_view_rects()[0];
-    assert_eq!(
-        shell
-            .shell_solver
-            .hit_test(left.max_x - 2, left.min_y + 200),
-        DIVIDER_X
-    );
+    assert_eq!(shell.shell_solver.hit_test(left.max_x - 2, left.min_y + 200), DIVIDER_X);
 
     let band_x = f64::from(left.max_x - i32::from(SCROLLBAR_BAND_PX) + 2);
     let thumb = read_scroll_thumb(&shell, 0);
@@ -8629,10 +8225,7 @@ fn the_divider_wins_where_it_meets_a_scrollbar_and_each_scrollbar_scrolls_its_ow
     shell.record_pointer(PhysicalPosition::new(band_x, f64::from(grab_y)));
     buffers.draw(&mut shell);
     press_left(&mut shell);
-    shell.record_pointer(PhysicalPosition::new(
-        band_x,
-        f64::from(grab_y + THUMB_DRAG_PX),
-    ));
+    shell.record_pointer(PhysicalPosition::new(band_x, f64::from(grab_y + THUMB_DRAG_PX)));
     assert!(shell.get_view(0).read_root_scroll() > 0);
     assert_eq!(shell.get_view(1).read_root_scroll(), 0);
 }
@@ -8641,10 +8234,7 @@ fn the_divider_wins_where_it_meets_a_scrollbar_and_each_scrollbar_scrolls_its_ow
 fn a_running_drag_leaves_the_divider_and_the_scroll_thumbs_it_crosses_at_rest() {
     let read_divider_color = |shell: &Shell| {
         let elements = shell.shell_solver.elements();
-        let band = elements
-            .iter()
-            .position(|element| element.id == DIVIDER_X)
-            .unwrap();
+        let band = elements.iter().position(|element| element.id == DIVIDER_X).unwrap();
         elements[band + 1].bg_color
     };
     let read_thumb_width = |shell: &Shell, buffers: &FrameBuffers, index: usize| {
@@ -8665,10 +8255,7 @@ fn a_running_drag_leaves_the_divider_and_the_scroll_thumbs_it_crosses_at_rest() 
     buffers.draw(&mut shell);
     assert_eq!(shell.shell_hot_id, DIVIDER_X);
     assert_eq!(read_divider_color(&shell), Theme::MOCHA.border);
-    assert_eq!(
-        read_thumb_width(&shell, &buffers, 0),
-        SCROLLBAR_HOT_THUMB_PX
-    );
+    assert_eq!(read_thumb_width(&shell, &buffers, 0), SCROLLBAR_HOT_THUMB_PX);
     assert!(release_left(&mut shell));
 
     shell.record_pointer(PhysicalPosition::new(f64::from(left.max_x), grab_y));
@@ -8703,10 +8290,7 @@ fn the_point_where_two_dividers_of_three_views_meet_moves_both_cuts() {
         assert_eq!(shell.pick_cursor_icon(false), CursorIcon::Move);
         press_left(&mut shell);
         let pointer = [cut_x + 60, cut_y + 40];
-        shell.record_pointer(PhysicalPosition::new(
-            f64::from(pointer[0]),
-            f64::from(pointer[1]),
-        ));
+        shell.record_pointer(PhysicalPosition::new(f64::from(pointer[0]), f64::from(pointer[1])));
         assert_eq!(read_cut(&shell), pointer);
         assert!(release_left(&mut shell));
         shell.clicks = None;
@@ -8715,16 +8299,14 @@ fn the_point_where_two_dividers_of_three_views_meet_moves_both_cuts() {
     }
 }
 
-// Catches a cross that loses the hit test to a band, a cross that highlights one line, a drag that moves one cut, and a clamped axis that stops the other.
+// Catches a cross that loses the hit test to a band, a cross that highlights one line, a drag that moves one
+// cut, and a clamped axis that stops the other.
 #[test]
 fn the_cross_where_the_dividers_meet_moves_both_cuts() {
     let read_line_colors = |shell: &Shell| {
         let elements = shell.shell_solver.elements();
         [DIVIDER_X, DIVIDER_Y].map(|band_id| {
-            let band = elements
-                .iter()
-                .position(|element| element.id == band_id)
-                .unwrap();
+            let band = elements.iter().position(|element| element.id == band_id).unwrap();
             elements[band + 1].bg_color
         })
     };
@@ -8752,16 +8334,10 @@ fn the_cross_where_the_dividers_meet_moves_both_cuts() {
 
     press_left(&mut shell);
     let pointer = [cut_x + 100, cut_y + 50];
-    shell.record_pointer(PhysicalPosition::new(
-        f64::from(pointer[0]),
-        f64::from(pointer[1]),
-    ));
+    shell.record_pointer(PhysicalPosition::new(f64::from(pointer[0]), f64::from(pointer[1])));
     assert_eq!(read_cut(&shell), pointer);
     let body = shell.body_rect;
-    shell.record_pointer(PhysicalPosition::new(
-        f64::from(body.max_x),
-        f64::from(cut_y + 60),
-    ));
+    shell.record_pointer(PhysicalPosition::new(f64::from(body.max_x), f64::from(cut_y + 60)));
     let [clamped_x, moved_y] = read_cut(&shell);
     assert!(clamped_x < body.max_x, "{clamped_x}");
     assert_eq!(moved_y, cut_y + 60);
@@ -8772,7 +8348,9 @@ fn the_cross_where_the_dividers_meet_moves_both_cuts() {
     assert_eq!(read_line_colors(&shell), [Theme::MOCHA.border; 2]);
 }
 
-// Catches a held resize key that walks the divider at the 30 Hz of the OS repeat, a filter that drops a quick second press, a letter key that steps against its arrow, and an Alt+Shift+0 or a double click on the band that leaves the cut where the keys moved it.
+// Catches a held resize key that walks the divider at the 30 Hz of the OS repeat, a filter that drops a
+// quick second press, a letter key that steps against its arrow, and an Alt+Shift+0 or a double click on
+// the band that leaves the cut where the keys moved it.
 #[test]
 fn a_held_resize_key_steps_once_per_120_ms_every_press_steps_and_a_reset_centers_the_cut() {
     let start = Instant::now();
@@ -8803,18 +8381,12 @@ fn a_held_resize_key_steps_once_per_120_ms_every_press_steps_and_a_reset_centers
             (KeyCode::KeyD, true, 240),
         ],
     );
-    assert_eq!(
-        moved,
-        [true, true, false, false, false, true, false].map(Some)
-    );
+    assert_eq!(moved, [true, true, false, false, false, true, false].map(Some));
     let stepped = read_cut(&shell);
     assert!(stepped > centered);
     apply_keys(&mut shell, &[(KeyCode::KeyA, false, 300)]);
     assert!((centered..stepped).contains(&read_cut(&shell)));
-    assert_eq!(
-        apply_keys(&mut shell, &[(KeyCode::Digit0, false, 400)]),
-        [Some(true)]
-    );
+    assert_eq!(apply_keys(&mut shell, &[(KeyCode::Digit0, false, 400)]), [Some(true)]);
     assert_eq!(read_cut(&shell), centered);
 
     apply_keys(&mut shell, &[(KeyCode::ArrowRight, false, 500)]);
@@ -8878,17 +8450,13 @@ fn a_new_display_scale_reaches_the_chrome_and_every_view_at_its_zoom() {
     assert!(shell.zoom_view(0, 150));
     assert!(shell.set_scale(1250));
     let scales = [0, 1].map(|index| shell.get_view(index).scale_permille());
-    assert_eq!(
-        [scales[0], scales[1], shell.scale_permille()],
-        [1875, 1250, 1250]
-    );
+    assert_eq!([scales[0], scales[1], shell.scale_permille()], [1875, 1250, 1250]);
 }
 
 // Catches a zoom that a reload, an address opened in the pane or a file dropped on it drops, and a new tab or pane that opens
 // at the zoom of another pane.
 #[test]
-fn a_pane_keeps_its_zoom_through_a_reload_an_address_and_a_dropped_file_and_new_panes_open_at_the_default()
- {
+fn a_pane_keeps_its_zoom_through_a_reload_an_address_and_a_dropped_file_and_new_panes_open_at_the_default() {
     let files = GuestFiles::write("zoom_kept", 2);
     let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
@@ -8906,10 +8474,7 @@ fn a_pane_keeps_its_zoom_through_a_reload_an_address_and_a_dropped_file_and_new_
         is_dragging: false,
     };
     shell.open_address(1280, 800);
-    assert_eq!(
-        shell.get_view(0).get_address(),
-        HostPage::Licenses.get_address()
-    );
+    assert_eq!(shell.get_view(0).get_address(), HostPage::Licenses.get_address());
     assert_eq!(read_zoom(shell.get_view(0)), zoomed);
 
     buffers.draw(&mut shell);
@@ -8926,10 +8491,7 @@ fn a_pane_keeps_its_zoom_through_a_reload_an_address_and_a_dropped_file_and_new_
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
     assert_eq!(read_zoom(shell.get_view(1)), (None, DEFAULT_SCALE_PERMILLE));
     shell.apply_shell_action(NEW_TAB, 1280, 800);
-    assert_eq!(
-        read_zoom(shell.get_active_view()),
-        (None, DEFAULT_SCALE_PERMILLE)
-    );
+    assert_eq!(read_zoom(shell.get_active_view()), (None, DEFAULT_SCALE_PERMILLE));
 }
 
 // Catches a default zoom of the settings file that the first View misses until the settings page changes it, and a View at
@@ -8949,12 +8511,12 @@ fn the_first_view_opens_at_the_default_zoom_of_the_settings_file_with_no_badge()
     assert!(find_shell_rect(&shell, item_id(ZOOM_RESET_ID_NAME, 0)).is_none());
 }
 
-// Catches a zoom key that only one layout or only the main block of keys reaches, a = that zooms out from the key of a Czech
-// layout it sits on, an Insert of the numpad that resets the zoom, a key that steps another pane than the active one, a Ctrl wheel that zooms the active pane in place of the pane under the pointer or scrolls it as well, fractions of a
-// touchpad that are lost, and a fraction that stays after Ctrl goes up.
+// Catches a zoom key that only one layout or only the main block of keys reaches, a = that zooms out from the
+// key of a Czech layout it sits on, an Insert of the numpad that resets the zoom, a key that steps another
+// pane than the active one, a Ctrl wheel that zooms the active pane in place of the pane under the pointer or
+// scrolls it as well, fractions of a touchpad that are lost, and a fraction that stays after Ctrl goes up.
 #[test]
-fn ctrl_with_the_zoom_keys_steps_the_active_pane_and_ctrl_with_the_wheel_the_pane_under_the_pointer()
- {
+fn ctrl_with_the_zoom_keys_steps_the_active_pane_and_ctrl_with_the_wheel_the_pane_under_the_pointer() {
     let mut shell = open_licenses_panes(1);
     shell.activate_view(1);
     let mut buffers = FrameBuffers::new();
@@ -9061,17 +8623,9 @@ fn the_badge_shows_only_on_a_zoomed_pane_and_its_click_resets_that_pane() {
         .unwrap();
     assert_eq!(shell.shell_solver.get_element_text(index), "125%");
 
-    click_at(
-        &mut shell,
-        &mut buffers,
-        badge.x + badge.w / 2,
-        badge.y + badge.h / 2,
-    );
+    click_at(&mut shell, &mut buffers, badge.x + badge.w / 2, badge.y + badge.h / 2);
     let view = shell.get_view(1);
-    assert_eq!(
-        (view.zoom_pct(), view.scale_permille()),
-        (None, DEFAULT_SCALE_PERMILLE)
-    );
+    assert_eq!((view.zoom_pct(), view.scale_permille()), (None, DEFAULT_SCALE_PERMILLE));
     assert_eq!(shell.get_tab().active_view, 0);
     buffers.draw(&mut shell);
     assert!(find_shell_rect(&shell, reset_ids[1]).is_none());
@@ -9121,8 +8675,7 @@ fn a_zoom_step_shows_a_hidden_bar_until_its_deadline_and_the_wheel_over_that_bar
 // Catches a default zoom that moves a pane zoomed with Ctrl or leaves the other panes behind, an interface zoom that reaches the
 // pages, and a bar that keeps its height or a body that keeps its top at another interface zoom.
 #[test]
-fn the_default_zoom_moves_every_pane_but_a_zoomed_one_and_the_interface_zoom_moves_the_chrome_alone()
- {
+fn the_default_zoom_moves_every_pane_but_a_zoomed_one_and_the_interface_zoom_moves_the_chrome_alone() {
     let dir = TempDir::create("shell-zoom-settings");
     let mut shell = open_licenses_panes(2);
     shell.set_settings(read_temp_settings(&dir, Settings::default()));
@@ -9136,11 +8689,7 @@ fn the_default_zoom_moves_every_pane_but_a_zoomed_one_and_the_interface_zoom_mov
         buffers.draw(&mut shell);
         let default_scale = compose_scale(DEFAULT_SCALE_PERMILLE, default_zoom_pct);
         let at = format!("default zoom {default_zoom_pct}");
-        assert_eq!(
-            read_scales(&shell),
-            [default_scale, 1250, default_scale],
-            "{at}"
-        );
+        assert_eq!(read_scales(&shell), [default_scale, 1250, default_scale], "{at}");
         assert_eq!(shell.get_view(1).zoom_pct(), Some(125), "{at}");
         let badge = find_shell_rect(&shell, item_id(ZOOM_RESET_ID_NAME, 1));
         assert!(badge.is_some(), "{at}");
@@ -9173,8 +8722,7 @@ fn the_wheel_the_arrows_and_the_autoscroll_move_the_page_alike_at_every_interfac
         shell.rebuild_from_settings();
         let mut buffers = FrameBuffers::new();
         buffers.draw(&mut shell);
-        let notch_px =
-            shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar(VERTICAL).unwrap(), 1.0);
+        let notch_px = shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar(VERTICAL).unwrap(), 1.0);
         assert!(shell.apply_scroll_key(&Key::Named(ArrowDown), Instant::now()));
         let arrow_px = shell.get_view(0).read_root_scroll();
         let origin = [640, 400];
@@ -9312,8 +8860,7 @@ fn notches_on_a_list_and_on_the_page_glide_to_the_pixel_the_same_notches_reach_a
         let frame = Duration::from_secs(1) / hz;
         let mut buffers = FrameBuffers::new();
         let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
-        let [mut gliding, mut stepped] =
-            [0, 1].map(|_| open_list_page(&files, &elements, &mut buffers));
+        let [mut gliding, mut stepped] = [0, 1].map(|_| open_list_page(&files, &elements, &mut buffers));
         gliding.settings.values.scroll = SMOOTH_SCROLL;
         let list = find_list_rect(&gliding);
         let mut at = Instant::now();
@@ -9334,12 +8881,7 @@ fn notches_on_a_list_and_on_the_page_glide_to_the_pixel_the_same_notches_reach_a
                 }
             }
         }
-        let read = |shell: &Shell| {
-            [
-                read_list_offset(shell),
-                shell.get_view(0).read_root_scroll(),
-            ]
-        };
+        let read = |shell: &Shell| [read_list_offset(shell), shell.get_view(0).read_root_scroll()];
         assert!(read(&stepped).iter().all(|&offset| offset > 0), "{hz} Hz");
         assert_eq!(read(&gliding), read(&stepped), "{hz} Hz");
     }
@@ -9366,8 +8908,7 @@ fn the_thumb_and_the_track_of_a_list_drag_jump_and_step_it_on_each_axis() {
         let mut shell = open_list_page(&files, &elements, &mut buffers);
         let list = find_list_rect(&shell);
         let [start, length] = [[list.x, list.w], [list.y, list.h]][axis];
-        let band_middle =
-            [list.y + list.h, list.x + list.w][axis] - i32::from(SCROLLBAR_BAND_PX / 2);
+        let band_middle = [list.y + list.h, list.x + list.w][axis] - i32::from(SCROLLBAR_BAND_PX / 2);
         let point_at = |shell: &mut Shell, buffers: &mut FrameBuffers, along: i32| {
             let [x, y] = if axis == HORIZONTAL {
                 [along, band_middle]
@@ -9385,11 +8926,7 @@ fn the_thumb_and_the_track_of_a_list_drag_jump_and_step_it_on_each_axis() {
         point_at(&mut shell, &mut buffers, start + thumb.length / 2);
         assert_eq!(shell.find_pointer_bar(0), Some(bar), "{name}");
         press_left(&mut shell);
-        point_at(
-            &mut shell,
-            &mut buffers,
-            start + thumb.length / 2 + THUMB_DRAG_PX,
-        );
+        point_at(&mut shell, &mut buffers, start + thumb.length / 2 + THUMB_DRAG_PX);
         let max = shell.get_view(0).calculate_max_scroll(bar);
         let track = length - thumb.length;
         let dragged = on_axis(THUMB_DRAG_PX * max / track);
@@ -9440,12 +8977,7 @@ fn where_the_band_of_a_list_meets_the_band_of_the_page_the_page_wins() {
     let list = find_list_rect(&shell);
     let rect = shell.calculate_view_rects()[0];
     assert_eq!(list.x + list.w, rect.max_x);
-    move_pointer(
-        &mut shell,
-        &mut buffers,
-        rect.max_x - 3,
-        list.y + list.h / 2,
-    );
+    move_pointer(&mut shell, &mut buffers, rect.max_x - 3, list.y + list.h / 2);
     let root = shell.get_view(0).find_root_bar(VERTICAL);
     assert_eq!(shell.find_pointer_bar(0), root);
 }
@@ -9462,20 +8994,14 @@ fn the_pointer_on_the_band_of_a_list_widens_its_thumb_and_takes_the_hover_from_t
     let list = find_list_rect(&shell);
     move_pointer(&mut shell, &mut buffers, list.x + list.w - 20, list.y + 10);
     assert_eq!(shell.get_view(0).get_solved_hot_index(), Some(3));
-    let thin = find_painted_thumb(
-        &buffers,
-        ClipRect::from_viewport(list.x, list.y, list.w, list.h),
-    );
+    let thin = find_painted_thumb(&buffers, ClipRect::from_viewport(list.x, list.y, list.w, list.h));
     assert_eq!(thin.size[0] as u16, SCROLLBAR_THUMB_PX);
     assert!(shell.record_pointer(PhysicalPosition::new(
         f64::from(list.x + list.w - 3),
         f64::from(list.y + 10)
     )));
     buffers.draw(&mut shell);
-    let wide = find_painted_thumb(
-        &buffers,
-        ClipRect::from_viewport(list.x, list.y, list.w, list.h),
-    );
+    let wide = find_painted_thumb(&buffers, ClipRect::from_viewport(list.x, list.y, list.w, list.h));
     assert_eq!(wide.size[0] as u16, SCROLLBAR_HOT_THUMB_PX);
     assert_eq!(shell.get_view(0).get_solved_hot_index(), None);
     assert_eq!(
@@ -9534,22 +9060,13 @@ fn a_key_that_scrolls_the_band_of_a_list_away_from_the_pointer_narrows_its_thumb
     let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
     let mut shell = open_list_page(&files, &elements, &mut buffers);
     let list = find_list_rect(&shell);
-    move_pointer(
-        &mut shell,
-        &mut buffers,
-        list.x + list.w - 3,
-        list.y + list.h - 5,
-    );
+    move_pointer(&mut shell, &mut buffers, list.x + list.w - 3, list.y + list.h - 5);
     assert_eq!(shell.get_view(0).input.scrolls.active_bar, Some(LIST_BAR));
     assert!(shell.apply_scroll_key(&Key::Named(PageDown), Instant::now()));
     buffers.draw(&mut shell);
     assert_eq!(shell.get_view(0).input.scrolls.active_bar, None);
     let thumbs = collect_thumbs(&buffers.primitives, find_list_rect(&shell));
-    assert!(
-        thumbs
-            .iter()
-            .all(|thumb| thumb.size[0] as u16 == SCROLLBAR_THUMB_PX)
-    );
+    assert!(thumbs.iter().all(|thumb| thumb.size[0] as u16 == SCROLLBAR_THUMB_PX));
     assert!(!shell.has_hover_changed(shell.find_shell_hot_id()));
 }
 
@@ -9563,11 +9080,7 @@ fn a_band_that_a_key_brings_under_the_pointer_hovers_no_row_under_it() {
     for row in &mut elements[3..3 + LIST_ROWS] {
         row.id = LIST_ROW;
     }
-    fs::write(
-        &files.paths[0],
-        build_hovering_frame_image(&elements, LIST_TEXT),
-    )
-    .unwrap();
+    fs::write(&files.paths[0], build_hovering_frame_image(&elements, LIST_TEXT)).unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     buffers.draw(&mut shell);
@@ -9650,11 +9163,7 @@ fn the_middle_autoscroll_moves_the_list_under_the_pointer_and_ends_once_the_list
     assert_eq!(shell.get_view(0).read_root_scroll(), 0);
 
     let without_list = build_list_frame(LIST_ROWS, false, LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
-    fs::write(
-        &files.paths[1],
-        build_static_frame_image(&without_list, LIST_TEXT),
-    )
-    .unwrap();
+    fs::write(&files.paths[1], build_static_frame_image(&without_list, LIST_TEXT)).unwrap();
     shell.load_into_view(
         0,
         View::open_file(&files.paths[1], ROOT_ROUTE),
@@ -9665,10 +9174,7 @@ fn the_middle_autoscroll_moves_the_list_under_the_pointer_and_ends_once_the_list
     buffers.draw(&mut shell);
     let view = shell.get_view(0);
     assert!(view.calculate_max_scroll(view.find_root_bar(VERTICAL).unwrap()) > 0);
-    assert!(!matches!(
-        shell.mode,
-        Mode::Dragging(Drag::Autoscroll { .. })
-    ));
+    assert!(!matches!(shell.mode, Mode::Dragging(Drag::Autoscroll { .. })));
 }
 
 // Catches a selection past the bottom edge of a list that scrolls the page and leaves the list where it was.
@@ -9706,10 +9212,7 @@ fn a_tab_that_hides_takes_the_glides_of_a_list_and_of_the_page_to_their_destinat
     move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), now));
     move_pointer(&mut shell, &mut buffers, list.x + 100, list.y - 50);
-    assert!(shell.scroll(
-        MouseScrollDelta::LineDelta(0.0, -1.0),
-        now + WHEEL_LATCH * 2
-    ));
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), now + WHEEL_LATCH * 2));
     let view = shell.get_view(0);
     let destinations = [
         view.input.scrolls.calculate_glide_destination(LIST_BAR),
@@ -9720,10 +9223,7 @@ fn a_tab_that_hides_takes_the_glides_of_a_list_and_of_the_page_to_their_destinat
     shell.select_tab(0);
     assert!(!shell.has_active_glide());
     let view = shell.get_view(0);
-    assert_eq!(
-        [read_list_offset(&shell), view.read_root_scroll()],
-        destinations
-    );
+    assert_eq!([read_list_offset(&shell), view.read_root_scroll()], destinations);
 }
 
 // Catches a root with no `scroll_y` that scrolls a tall content, and a guest that loses the wheel to a page that cannot move.
@@ -9764,15 +9264,8 @@ fn a_press_in_about_licenses_and_a_toggle_in_about_settings_keep_the_scroll() {
     shell.render_opening_frame(1280, 600);
     buffers.draw_at(&mut shell, 1280, 600);
     let view = shell.get_view(0);
-    let toggle = find_settings_button(
-        view,
-        &shell.settings.values,
-        SettingsAction::ToggleWheelZoom,
-    )
-    .unwrap();
-    let rect = view
-        .get_solver()
-        .get_node_rect(find_view_element(view, toggle));
+    let toggle = find_settings_button(view, &shell.settings.values, SettingsAction::ToggleWheelZoom).unwrap();
+    let rect = view.get_solver().get_node_rect(find_view_element(view, toggle));
     let offset = rect.y - shell.calculate_view_rects()[0].min_y - 100;
     shell.get_view_mut(0).scroll_root_to(offset);
     buffers.draw_at(&mut shell, 1280, 600);
@@ -9839,12 +9332,7 @@ fn the_close_button_over_a_scrolled_pane_closes_it_and_a_band_clears_the_hover()
     buffers.draw(&mut shell);
     let close = item_id(VIEW_CLOSE_ID_NAME, 0);
     let rect = find_shell_rect(&shell, close).unwrap();
-    move_pointer(
-        &mut shell,
-        &mut buffers,
-        rect.x + rect.w / 2,
-        rect.y + rect.h / 2,
-    );
+    move_pointer(&mut shell, &mut buffers, rect.x + rect.w / 2, rect.y + rect.h / 2);
     press_left(&mut shell);
     release_left(&mut shell);
     assert_eq!(shell.get_tab().views.len(), 1);
@@ -9984,8 +9472,7 @@ fn a_wheel_on_x_over_a_focused_text_area_moves_its_list_and_leaves_the_text_area
 // Catches page keys and arrows up and down that move a list that scrolls only on x after a press in it, side arrows that move
 // the page or step by another length, and a side arrow at the end of the list that a key of the guest never gets.
 #[test]
-fn after_a_press_in_a_list_that_scrolls_on_x_the_page_keys_move_the_page_and_the_side_arrows_the_list()
- {
+fn after_a_press_in_a_list_that_scrolls_on_x_the_page_keys_move_the_page_and_the_side_arrows_the_list() {
     let files = GuestFiles::write("list_keys_x", 1);
     let mut buffers = FrameBuffers::new();
     let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X);
@@ -10057,22 +9544,14 @@ fn the_bottom_band_widens_its_own_thumb_and_the_corner_belongs_to_the_page() {
         let thumb = (thumbs.iter()).find(|thumb| (thumb.size[0] > thumb.size[1]) == is_bottom);
         read_thickness(thumb.expect("both thumbs are drawn"))
     });
-    assert_eq!(
-        [bottom, right],
-        [SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX]
-    );
+    assert_eq!([bottom, right], [SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX]);
     assert!(shell.record_pointer(PhysicalPosition::new(
         f64::from(list.x + list.w - 3),
         f64::from(list.y + 20)
     )));
     assert_eq!(shell.find_pointer_bar(0), Some(LIST_BAR));
     buffers.draw(&mut shell);
-    move_pointer(
-        &mut shell,
-        &mut buffers,
-        list.x + list.w - 3,
-        list.y + list.h - 3,
-    );
+    move_pointer(&mut shell, &mut buffers, list.x + list.w - 3, list.y + list.h - 3);
     assert_eq!(shell.find_pointer_bar(0), None);
     assert_eq!(shell.find_pointer_view(0), Some(0));
 }
@@ -10086,11 +9565,7 @@ fn the_divider_wins_over_the_bottom_band_of_the_pane_above_it() {
     let mut elements = build_list_page(LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
     let last = elements.len() - 1;
     elements[last].width = 3000;
-    fs::write(
-        &files.paths[0],
-        build_static_frame_image(&elements, LIST_TEXT),
-    )
-    .unwrap();
+    fs::write(&files.paths[0], build_static_frame_image(&elements, LIST_TEXT)).unwrap();
     shell.load_into_view(
         0,
         View::open_file(&files.paths[0], ROOT_ROUTE),
@@ -10122,12 +9597,7 @@ fn a_selection_past_the_bottom_right_of_a_wide_list_moves_the_list_on_x_and_the_
     let rect = shell.calculate_view_rects()[0];
     move_pointer(&mut shell, &mut buffers, list.x + 4, list.y + 10);
     press_left(&mut shell);
-    move_pointer(
-        &mut shell,
-        &mut buffers,
-        list.x + list.w + 30,
-        rect.max_y + 30,
-    );
+    move_pointer(&mut shell, &mut buffers, list.x + list.w + 30, rect.max_y + 30);
     let mut at = Instant::now();
     for _ in 0..3 {
         at += MAX_AUTO_SCROLL_STEP;
@@ -10143,8 +9613,7 @@ fn a_selection_past_the_bottom_right_of_a_wide_list_moves_the_list_on_x_and_the_
 // Catches a list that scrolls only on y with rows wider than its box that a wheel on x, a middle press moved sideways or a
 // selection past its right edge moves sideways.
 #[test]
-fn a_list_that_scrolls_only_on_y_stays_at_0_on_x_under_a_wheel_an_autoscroll_and_a_selection_on_x()
-{
+fn a_list_that_scrolls_only_on_y_stays_at_0_on_x_under_a_wheel_an_autoscroll_and_a_selection_on_x() {
     let files = GuestFiles::write("list_y_only", 1);
     let mut buffers = FrameBuffers::new();
     let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
@@ -10186,11 +9655,7 @@ fn a_latched_list_takes_both_axes_of_every_event_and_a_latched_carousel_holds_th
     let start = Instant::now();
     let at = |ms: u64| start + Duration::from_millis(ms);
     for (step, ms) in [0, 20, 40, 60].into_iter().enumerate() {
-        let delta = if step % 2 == 0 {
-            [0.0, -0.5]
-        } else {
-            [-0.5, 0.0]
-        };
+        let delta = if step % 2 == 0 { [0.0, -0.5] } else { [-0.5, 0.0] };
         shell.scroll(MouseScrollDelta::LineDelta(delta[0], delta[1]), at(ms));
     }
     let [list_x, list_y] = read_list_offsets(&shell);
@@ -10325,10 +9790,7 @@ fn a_reload_or_a_load_ends_the_drag_in_the_page_it_replaces() {
     let list = find_list_rect(&shell);
     move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 100);
     assert!(shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
-    assert!(matches!(
-        shell.mode,
-        Mode::Dragging(Drag::Autoscroll { .. })
-    ));
+    assert!(matches!(shell.mode, Mode::Dragging(Drag::Autoscroll { .. })));
     shell.reload_view(0, 1280, 800);
     assert!(matches!(shell.mode, Mode::Idle));
 
@@ -10337,13 +9799,7 @@ fn a_reload_or_a_load_ends_the_drag_in_the_page_it_replaces() {
     move_pointer(&mut shell, &mut buffers, band_x, list.y + 10);
     press_left(&mut shell);
     assert!(matches!(shell.mode, Mode::Dragging(Drag::Scrollbar { .. })));
-    shell.load_into_view(
-        0,
-        Ok(View::from_page(HostPage::Home)),
-        HistoryWrite::Push,
-        1280,
-        800,
-    );
+    shell.load_into_view(0, Ok(View::from_page(HostPage::Home)), HistoryWrite::Push, 1280, 800);
     assert!(matches!(shell.mode, Mode::Idle));
 }
 
@@ -10475,10 +9931,7 @@ fn a_pick_in_a_dropdown_gives_the_focus_back_to_its_trigger_and_esc_keeps_a_focu
     buffers.draw(&mut shell);
     assert!(!is_open(&shell));
     let input = &shell.get_view(0).input;
-    assert_eq!(
-        [input.keyboard_focus, input.focus_ring_id],
-        [SHOWCASE_ACTIONS; 2]
-    );
+    assert_eq!([input.keyboard_focus, input.focus_ring_id], [SHOWCASE_ACTIONS; 2]);
 
     click_view_element_at(&mut shell, &mut buffers, SHOWCASE_ACTIONS, size);
     buffers.draw(&mut shell);
@@ -10528,9 +9981,7 @@ fn a_right_press_on_an_item_of_an_open_dropdown_opens_no_context_menu() {
     buffers.draw(&mut shell);
     let view = shell.get_view(0);
     let item = item_id(SHOWCASE_ACTION_ID_NAME, 0);
-    let rect = view
-        .get_solver()
-        .get_node_rect(find_view_element(view, item));
+    let rect = view.get_solver().get_node_rect(find_view_element(view, item));
     move_pointer(&mut shell, &mut buffers, rect.x + 5, rect.y + rect.h / 2);
     shell.apply_mouse_button(MouseButton::Right, true, Instant::now(), 1280, 800);
     buffers.draw(&mut shell);
@@ -10578,8 +10029,7 @@ fn a_press_that_switches_the_tabs_keeps_the_tooltip_of_the_pressed_tab_quiet() {
 // Catches a tooltip that runs the guest, shows before its delay or never, waits again for the next trigger while one shows,
 // or stays after a press.
 #[test]
-fn a_tooltip_of_the_showcase_shows_after_its_delay_switches_at_once_and_hides_on_a_press_with_no_render()
- {
+fn a_tooltip_of_the_showcase_shows_after_its_delay_switches_at_once_and_hides_on_a_press_with_no_render() {
     let files = GuestFiles::write("tooltip", 1);
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
@@ -10616,14 +10066,12 @@ fn a_tooltip_of_the_showcase_shows_after_its_delay_switches_at_once_and_hides_on
 // Catches a right press that hands the guest the hover of no solve after a new frame, and a context menu away from the
 // pointer.
 #[test]
-fn a_right_press_on_the_showcase_opens_its_context_menu_at_the_pointer_with_the_hover_of_the_new_frame()
- {
+fn a_right_press_on_the_showcase_opens_its_context_menu_at_the_pointer_with_the_hover_of_the_new_frame() {
     let files = GuestFiles::write("context_menu", 1);
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let [x, y] =
-        bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_ACTIONS, [1280, 800]);
+    let [x, y] = bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_ACTIONS, [1280, 800]);
     move_pointer(&mut shell, &mut buffers, x, y);
     let view_rect = shell.calculate_view_rects()[0];
     shell.render_view(0, view_rect, true);
@@ -10632,8 +10080,7 @@ fn a_right_press_on_the_showcase_opens_its_context_menu_at_the_pointer_with_the_
     buffers.draw(&mut shell);
     assert_eq!(shell.get_view(0).input.hover_ids[0], SHOWCASE_ACTIONS);
     shell.apply_mouse_button(MouseButton::Right, false, Instant::now(), 1280, 800);
-    let [x, y] =
-        bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_CONTEXT_AREA, [1280, 800]);
+    let [x, y] = bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_CONTEXT_AREA, [1280, 800]);
     move_pointer(&mut shell, &mut buffers, x, y);
     shell.apply_mouse_button(MouseButton::Right, true, Instant::now(), 1280, 800);
     buffers.draw(&mut shell);
@@ -10675,30 +10122,18 @@ fn the_new_tab_button_names_its_shortcut_and_a_cut_title_shows_its_whole_text_in
             .find(|&index| solver.get_element_text(index) == title)
             .unwrap()
     };
-    let rect = shell
-        .get_view(0)
-        .get_solver()
-        .get_node_rect(find_title(&shell));
+    let rect = shell.get_view(0).get_solver().get_node_rect(find_title(&shell));
     let page = shell.get_view(0).get_solver().get_node_rect(0);
-    let bar = shell
-        .get_view(0)
-        .find_root_bar(VERTICAL)
-        .expect("the page scrolls");
-    shell
-        .get_view_mut(0)
-        .scroll_by(bar, page.y + page.h / 2 - rect.y);
+    let bar = shell.get_view(0).find_root_bar(VERTICAL).expect("the page scrolls");
+    shell.get_view_mut(0).scroll_by(bar, page.y + page.h / 2 - rect.y);
     buffers.draw(&mut shell);
-    let rect = shell
-        .get_view(0)
-        .get_solver()
-        .get_node_rect(find_title(&shell));
+    let rect = shell.get_view(0).get_solver().get_node_rect(find_title(&shell));
     move_pointer(&mut shell, &mut buffers, rect.x + 5, rect.y + 5);
     assert!(shell.advance_deadlines(Instant::now() + TOOLTIP_DELAY));
     buffers.draw(&mut shell);
     let solver = &shell.shell_solver;
-    let shown = (0..solver.elements().len()).find(|&index| {
-        solver.get_element_text(index) == title && !solver.get_node_clip(index).is_empty()
-    });
+    let shown = (0..solver.elements().len())
+        .find(|&index| solver.get_element_text(index) == title && !solver.get_node_clip(index).is_empty());
     let shown = shown.expect("the shell shows the whole title");
     let tip = solver.get_node_rect(shown);
     assert_eq!(tip.y + 4, rect.y);
@@ -10780,17 +10215,12 @@ fn the_glyphs_baked_before_the_window_opens_leave_the_first_draw_nothing_to_rast
 fn views_past_the_bake_budget_take_one_glyph_a_frame_and_the_shell_takes_all_of_its_own() {
     let draw_glyphs = |shell: &mut Shell, buffers: &mut FrameBuffers| {
         let frame = buffers.draw(shell);
-        let glyphs = filter_primitives(
-            &buffers.primitives[..frame.primitive_count],
-            PRIM_KIND_GLYPH_GRAY,
-        );
+        let glyphs = filter_primitives(&buffers.primitives[..frame.primitive_count], PRIM_KIND_GLYPH_GRAY);
         let view_rect = shell.calculate_view_rects()[0];
         let (view, chrome): (Vec<&GpuPrimitive>, Vec<_>) = glyphs
             .into_iter()
             .partition(|glyph| view_rect.contains(glyph.pos[0] as i32, glyph.pos[1] as i32));
-        let offsets: HashSet<u32> = (view.iter())
-            .map(|glyph| glyph.kind_and_offset & 0x00FF_FFFF)
-            .collect();
+        let offsets: HashSet<u32> = (view.iter()).map(|glyph| glyph.kind_and_offset & 0x00FF_FFFF).collect();
         (offsets.len(), chrome.len())
     };
     let open_home = |budget| {
@@ -10814,18 +10244,12 @@ fn views_past_the_bake_budget_take_one_glyph_a_frame_and_the_shell_takes_all_of_
     let mut frames = 1;
     while shell.fonts.glyphs.has_missing_glyphs() {
         assert!(shell.has_redraw_request());
-        assert!(
-            frames < baked,
-            "the glyphs of the View take more than {baked} frames"
-        );
+        assert!(frames < baked, "the glyphs of the View take more than {baked} frames");
         let (_, frame_chrome_glyphs) = draw_glyphs(&mut shell, &mut buffers);
         assert_eq!(frame_chrome_glyphs, chrome_glyphs);
         frames += 1;
     }
-    assert_eq!(
-        draw_glyphs(&mut shell, &mut buffers),
-        (view_glyphs, chrome_glyphs)
-    );
+    assert_eq!(draw_glyphs(&mut shell, &mut buffers), (view_glyphs, chrome_glyphs));
 }
 
 // Catches an opening bake that asks the system for a font, which costs the first frame of a window with Greek or Latin text
@@ -10870,11 +10294,7 @@ fn measure_shell_frame_with_eight_tabs_and_four_panes() {
 #[test]
 #[ignore]
 fn measure_shell_frame_with_eight_tabs_and_four_panes_at_1250() {
-    measure_shell_frame(
-        "shell frame at 1250, 8 tabs and 4 panes, 1600x1000",
-        1250,
-        [1600, 1000],
-    );
+    measure_shell_frame("shell frame at 1250, 8 tabs and 4 panes, 1600x1000", 1250, [1600, 1000]);
 }
 
 #[test]
@@ -10938,14 +10358,8 @@ fn a_catalog_of_0_apps_pins_its_host_on_a_first_visit_without_a_floor() {
     shell.pins.wait_for_writes();
     let mut reread = open_store(&dir);
     let pin = reread.check_load(&remote).unwrap();
-    assert_eq!(
-        pin.and_then(|pin| pin.host).map(|pin| pin.genesis),
-        Some(key.genesis)
-    );
-    assert_eq!(
-        reread.find_same_key(&key.genesis, Some(&remote), None),
-        None
-    );
+    assert_eq!(pin.and_then(|pin| pin.host).map(|pin| pin.genesis), Some(key.genesis));
+    assert_eq!(reread.find_same_key(&key.genesis, Some(&remote), None), None);
     assert_eq!(count_catalog_links(shell.get_view(0)), 0);
 }
 
@@ -10975,8 +10389,7 @@ fn a_catalog_shows_the_key_of_its_connection_and_its_popover_counts_every_app_of
 
 // Catches a row that opens another address than its app with the link key, or whose address preview shows another
 #[test]
-fn a_press_and_release_on_a_row_loads_its_app_with_the_link_key_and_its_preview_shows_that_address()
-{
+fn a_press_and_release_on_a_row_loads_its_app_with_the_link_key_and_its_preview_shows_that_address() {
     let (shell, answered) = open_answered_shell();
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
     let hex = nak_pack::format_pubkey_hex(&publisher);
@@ -11033,10 +10446,7 @@ fn the_filter_of_a_catalog_takes_the_keys_of_a_field_and_filters_its_rows() {
     shell.apply_ime(&Ime::Commit("app0002".to_owned()));
     assert!(shell.apply_field_key(&Key::Named(NamedKey::Enter), false));
     let field = shell.get_view(0).input.field_edit.as_ref().unwrap();
-    assert_eq!(
-        field.pending_flags, 0,
-        "Enter in the filter does not submit"
-    );
+    assert_eq!(field.pending_flags, 0, "Enter in the filter does not submit");
     shell.move_keyboard_focus(false);
     let view = shell.get_view(0);
     assert!(view.input.field_edit.is_none() && view.input.departed_edits.is_empty());
@@ -11057,10 +10467,7 @@ fn end_in_a_long_catalog_draws_its_last_rows_in_the_frame_of_the_key() {
     assert!(shell.apply_scroll_key(&Key::Named(End), Instant::now()));
     buffers.draw(&mut shell);
     let view = shell.get_view(0);
-    assert_eq!(
-        view.get_solver().count_solved_nodes(),
-        view.count_elements()
-    );
+    assert_eq!(view.get_solver().count_solved_nodes(), view.count_elements());
     let last = find_view_element(view, id("app19999"));
     let rect = view.get_solver().get_node_rect(last);
     let view_rect = shell.calculate_view_rects()[0];
@@ -11096,11 +10503,7 @@ fn the_search_app_field_saves_its_text_when_it_loses_the_focus_and_keeps_a_refus
     let (mut shell, mut buffers) = open_settings_shell(&dir);
     type_search_url(&mut shell, &mut buffers, SEARCH_ENGINE);
     buffers.draw(&mut shell);
-    let scroll_by_page = find_settings_button(
-        shell.get_view(0),
-        &shell.settings.values,
-        SettingsAction::ScrollByPage,
-    );
+    let scroll_by_page = find_settings_button(shell.get_view(0), &shell.settings.values, SettingsAction::ScrollByPage);
     press_view_element(&mut shell, scroll_by_page.unwrap());
     assert!(shell.get_view(0).input.field_edit.is_none());
     let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
@@ -11134,12 +10537,7 @@ fn the_search_app_field_saves_its_text_when_it_loses_the_focus_and_keeps_a_refus
         type_search_url(&mut shell, &mut buffers, SEARCH_ENGINE);
         leave(&mut shell, &mut buffers);
         assert!(shell.settings.search_draft.is_none(), "{name}");
-        let saved = shell
-            .settings
-            .values
-            .search_url
-            .as_ref()
-            .map(ToString::to_string);
+        let saved = shell.settings.values.search_url.as_ref().map(ToString::to_string);
         assert_eq!(saved.as_deref(), Some(SEARCH_ENGINE), "{name}");
     }
 
@@ -11155,10 +10553,7 @@ fn the_search_app_field_saves_its_text_when_it_loses_the_focus_and_keeps_a_refus
         .and_then(|draft| draft.refusal.clone());
     let refusal = refusal.expect("an address of the web is refused");
     assert!(has_view_text(shell.get_view(0), &refusal));
-    assert_eq!(
-        read_view_text(&shell, SEARCH_URL_FIELD),
-        "https://find.example/s"
-    );
+    assert_eq!(read_view_text(&shell, SEARCH_URL_FIELD), "https://find.example/s");
     assert!(!dir.path.join("settings.cfg").exists());
 }
 
@@ -11252,11 +10647,7 @@ fn the_network_panel_of_a_catalog_shows_its_address_without_the_key_and_the_stat
     let rows = &texts[network..];
     let address = rows.iter().position(|&text| text == "address");
     let without_key = RemoteAddress::parse(&root).unwrap().format_without_key();
-    assert_eq!(
-        address.map(|at| rows[at + 1]),
-        Some(&*without_key),
-        "{rows:?}"
-    );
+    assert_eq!(address.map(|at| rows[at + 1]), Some(&*without_key), "{rows:?}");
     assert!(!rows.iter().any(|text| text.contains(&hex)), "{rows:?}");
     let key = rows.iter().position(|&text| text == "key");
     assert_eq!(key.map(|at| rows[at + 1]), Some(&*status), "{rows:?}");
@@ -11272,10 +10663,7 @@ fn a_draft_settled_in_a_frame_leaves_the_pages_of_the_host_solved_in_that_frame(
     buffers.draw(&mut shell);
     assert!(shell.settings.search_draft.is_none());
     let view = shell.get_active_view();
-    assert_eq!(
-        view.get_solver().count_solved_nodes(),
-        view.count_elements()
-    );
+    assert_eq!(view.get_solver().count_solved_nodes(), view.count_elements());
 }
 
 // Catches a change of a setting that builds an open catalog again, which does not read a setting and loses its solve
@@ -11431,12 +10819,7 @@ fn open_licenses_under_pointer(buffers: &mut FrameBuffers) -> Shell {
     shell
 }
 
-fn step_glide_frame(
-    shell: &mut Shell,
-    buffers: &mut FrameBuffers,
-    at: &mut Instant,
-    frame: Duration,
-) {
+fn step_glide_frame(shell: &mut Shell, buffers: &mut FrameBuffers, at: &mut Instant, frame: Duration) {
     *at += frame;
     shell.step_scroll_glides(*at);
     buffers.draw(shell);
@@ -11476,11 +10859,7 @@ fn open_workspace_guest(files: &GuestFiles, name: &str) -> Shell {
 }
 
 fn open_banded_guest(files: &GuestFiles, cuts: [u16; 2]) -> Shell {
-    fs::write(
-        &files.paths[0],
-        build_banded_frame_image(&[build_root()], cuts),
-    )
-    .unwrap();
+    fs::write(&files.paths[0], build_banded_frame_image(&[build_root()], cuts)).unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.fonts = HostFonts::with_empty_system();
     let [window_w, window_h] = BANDED_WINDOW;
@@ -11532,11 +10911,7 @@ fn open_waking_guest(files: &GuestFiles, wake_at_us: u64) -> Shell {
     shell
 }
 
-fn open_timed_redraw_guest(
-    files: &GuestFiles,
-    output_flags: u32,
-    buffers: &mut FrameBuffers,
-) -> Shell {
+fn open_timed_redraw_guest(files: &GuestFiles, output_flags: u32, buffers: &mut FrameBuffers) -> Shell {
     let image = build_timed_redraw_image(output_flags, REDRAW_AT_US);
     fs::write(&files.paths[0], image).unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
@@ -11690,12 +11065,7 @@ fn click_view_element(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64) {
     click_view_element_at(shell, buffers, id, [1280, 800]);
 }
 
-fn click_view_element_at(
-    shell: &mut Shell,
-    buffers: &mut FrameBuffers,
-    id: u64,
-    [window_w, window_h]: [u32; 2],
-) {
+fn click_view_element_at(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64, [window_w, window_h]: [u32; 2]) {
     let [x, y] = bring_view_element_into_view(shell, buffers, id, [window_w, window_h]);
     let view = shell.get_view(0);
     assert_eq!(view.hit_test(x, y), id);
@@ -11724,21 +11094,13 @@ fn bring_view_element_into_view(
     }
     let page = view.get_solver().get_node_rect(0);
     let bar = view.find_root_bar(VERTICAL).expect("the page scrolls");
-    shell
-        .get_view_mut(0)
-        .scroll_by(bar, page.y + page.h / 2 - y);
+    shell.get_view_mut(0).scroll_by(bar, page.y + page.h / 2 - y);
     buffers.draw_at(shell, window_w, window_h);
     find_center(shell)
 }
 
 fn apply_key(shell: &mut Shell, code: KeyCode, is_pressed: bool) -> bool {
-    shell.apply_captured_key(
-        PhysicalKey::Code(code),
-        &Key::Dead(None),
-        None,
-        is_pressed,
-        false,
-    )
+    shell.apply_captured_key(PhysicalKey::Code(code), &Key::Dead(None), None, is_pressed, false)
 }
 
 fn scancode_bits(scancodes: &[u8]) -> [u64; 4] {
@@ -11753,14 +11115,7 @@ fn read_pointer_moves(shell: &Shell) -> Vec<[i32; 4]> {
     (shell.get_view(0).read_guest_events().iter())
         .filter_map(|sent: &SentEvent| sent.event.pointer())
         .filter(|pointer| pointer.action == POINTER_ACTION_MOVE)
-        .map(|pointer| {
-            [
-                pointer.x_subpx,
-                pointer.y_subpx,
-                pointer.delta_x,
-                pointer.delta_y,
-            ]
-        })
+        .map(|pointer| [pointer.x_subpx, pointer.y_subpx, pointer.delta_x, pointer.delta_y])
         .collect()
 }
 
@@ -11780,8 +11135,7 @@ fn read_field_edit(shell: &Shell) -> &TextEdit {
 
 fn read_view_text(shell: &Shell, id: u64) -> &str {
     let view = shell.get_view(0);
-    view.get_solver()
-        .get_element_text(find_view_element(view, id))
+    view.get_solver().get_element_text(find_view_element(view, id))
 }
 
 fn read_frame_motion(shell: &Shell) -> [i16; 2] {
@@ -11806,10 +11160,7 @@ fn read_shown_input(view: &View) -> ShownInput {
     let text = solver.collect_selected_text(selection).unwrap();
     let words: Vec<&str> = text.split(' ').collect();
     let read_hex = |word: &str| u64::from_str_radix(word.trim_start_matches("0x"), 16).unwrap();
-    assert_eq!(
-        [words[0], words[2], words[5]],
-        ["input_flags", "scancodes", "buttons"]
-    );
+    assert_eq!([words[0], words[2], words[5]], ["input_flags", "scancodes", "buttons"]);
     ShownInput {
         input_flags: read_hex(words[1]) as u32,
         scancodes: [read_hex(words[3]), read_hex(words[4])],
@@ -11836,11 +11187,7 @@ fn is_dashboard_view_full(view: &View, is_masonry: bool) -> bool {
         .filter(|(_, elem)| item_index(elem.id, DASHBOARD_OPEN_ID_NAME).is_some())
         .map(|(index, _)| {
             let panel = parent_of(parent_of(index));
-            let lane = if is_masonry {
-                parent_of(parent_of(panel))
-            } else {
-                0
-            };
+            let lane = if is_masonry { parent_of(parent_of(panel)) } else { 0 };
             let rect = solver.get_node_rect(panel);
             (lane, [rect.y, rect.y + rect.h])
         })
@@ -11877,8 +11224,7 @@ fn is_virtual_list_full(view: &View) -> bool {
     let list = find_view_element(view, SHOWCASE_VIRTUAL_LIST);
     let rows: Vec<NodeRect> = (solver.elements().iter().enumerate())
         .filter(|(_, elem)| {
-            elem.parent_idx as usize == list
-                && item_index(elem.id, SHOWCASE_VIRTUAL_ROW_ID_NAME).is_some()
+            elem.parent_idx as usize == list && item_index(elem.id, SHOWCASE_VIRTUAL_ROW_ID_NAME).is_some()
         })
         .map(|(index, _)| solver.get_node_rect(index))
         .collect();
@@ -11908,17 +11254,12 @@ fn has_view_text(view: &View, text: &str) -> bool {
 fn find_shown_view_tip(shell: &Shell) -> Option<String> {
     let solver = shell.get_view(0).get_solver();
     (0..solver.elements().len().min(solver.count_solved_nodes()))
-        .find(|&index| {
-            solver.elements()[index].role == ROLE_TOOLTIP && !solver.get_node_clip(index).is_empty()
-        })
+        .find(|&index| solver.elements()[index].role == ROLE_TOOLTIP && !solver.get_node_clip(index).is_empty())
         .map(|index| solver.get_element_text(index).to_owned())
 }
 
 fn has_view_element(view: &View, id: u64) -> bool {
-    view.get_solver()
-        .elements()
-        .iter()
-        .any(|element| element.id == id)
+    view.get_solver().elements().iter().any(|element| element.id == id)
 }
 
 fn read_progress_permille(view: &View) -> u16 {
@@ -11926,9 +11267,7 @@ fn read_progress_permille(view: &View) -> u16 {
     let progress = find_view_element(view, SHOWCASE_PROGRESS);
     let parent_of = |element: &UiElement| elements[element.parent_idx as usize].parent_idx as usize;
     (elements.iter())
-        .find(|&element| {
-            (element.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0 && parent_of(element) == progress
-        })
+        .find(|&element| (element.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0 && parent_of(element) == progress)
         .expect("the showcase shows its progress bar")
         .width
 }
@@ -11960,9 +11299,7 @@ fn read_scroll_thumb(shell: &Shell, index: usize) -> ScrollThumb {
 
 fn collect_shell_dots(shell: &Shell, id: u64) -> Vec<u32> {
     let index = find_shell_index(shell, id);
-    index.map_or_else(Vec::new, |index| {
-        collect_dot_colors(&shell.shell_solver, index)
-    })
+    index.map_or_else(Vec::new, |index| collect_dot_colors(&shell.shell_solver, index))
 }
 
 fn collect_tab_dots(shell: &Shell, index: usize) -> Vec<u32> {
@@ -11971,9 +11308,7 @@ fn collect_tab_dots(shell: &Shell, index: usize) -> Vec<u32> {
 
 fn pack_guest(name: &str, signing_key: &[u8; 32]) -> Vec<u8> {
     build_guests();
-    nak_pack::pack(&read_guest_elf(name), signing_key)
-        .unwrap()
-        .image
+    nak_pack::pack(&read_guest_elf(name), signing_key).unwrap().image
 }
 
 fn open_remote_app(shell: &mut Shell, image: Vec<u8>, signing_key: &[u8; 32]) -> View {
@@ -12105,12 +11440,7 @@ fn build_list_page(root_flags: u32, list_flags: u32) -> Vec<UiElement> {
 
 // Opens the list page with a root of `root_flags`, a list of `list_flags` and a text area of `FIELD_LINES` in its first row,
 // focused with the caret at its end
-fn open_focused_text_area(
-    files: &GuestFiles,
-    buffers: &mut FrameBuffers,
-    root_flags: u32,
-    list_flags: u32,
-) -> Shell {
+fn open_focused_text_area(files: &GuestFiles, buffers: &mut FrameBuffers, root_flags: u32, list_flags: u32) -> Shell {
     let mut elements = build_list_page(root_flags, list_flags);
     elements[3] = UiElement {
         id: LIST_FIELD,
@@ -12134,11 +11464,7 @@ fn open_focused_text_area(
 }
 
 fn open_list_page(files: &GuestFiles, elements: &[UiElement], buffers: &mut FrameBuffers) -> Shell {
-    fs::write(
-        &files.paths[0],
-        build_static_frame_image(elements, LIST_TEXT),
-    )
-    .unwrap();
+    fs::write(&files.paths[0], build_static_frame_image(elements, LIST_TEXT)).unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     buffers.draw(&mut shell);
@@ -12172,11 +11498,7 @@ fn build_wide_list_page(root_flags: u32, list_flags: u32) -> Vec<UiElement> {
 }
 
 fn scroll_list_to(shell: &mut Shell, buffers: &mut FrameBuffers, offset: i32) {
-    shell
-        .get_view_mut(0)
-        .input
-        .scrolls
-        .scroll_to(LIST_BAR, offset);
+    shell.get_view_mut(0).input.scrolls.scroll_to(LIST_BAR, offset);
     buffers.draw(shell);
 }
 
@@ -12196,14 +11518,8 @@ fn the_margin_pictures_of_the_views_enter_one_of_each_view_in_turn_from_the_acti
         });
         placed
     };
-    assert_eq!(
-        read_turns(0),
-        [[0, 0], [1, 0], [2, 0], [0, 1], [2, 1], [0, 2]]
-    );
-    assert_eq!(
-        read_turns(1),
-        [[1, 0], [2, 0], [0, 0], [2, 1], [0, 1], [0, 2]]
-    );
+    assert_eq!(read_turns(0), [[0, 0], [1, 0], [2, 0], [0, 1], [2, 1], [0, 2]]);
+    assert_eq!(read_turns(1), [[1, 0], [2, 0], [0, 0], [2, 1], [0, 1], [0, 2]]);
 }
 
 // Catches a Shell that leaves the count of its Views out of the table, so two panes each draw the whole drawn limit.
@@ -12241,9 +11557,7 @@ fn the_images_of_a_view_that_ends_leave_the_table_at_the_next_frame() {
 #[test]
 fn a_due_picture_retry_leaves_no_past_deadline_and_stops_no_fetch() {
     let (view, sent) = open_path_picture_view(&["/a.png", "/b.png"]);
-    let tickets: Vec<u64> = (sent.collect().pictures.iter())
-        .map(|&(ticket, _)| ticket)
-        .collect();
+    let tickets: Vec<u64> = (sent.collect().pictures.iter()).map(|&(ticket, _)| ticket).collect();
     let mut shell = Shell::new(view);
     let view = shell.get_view_mut(0);
     assert!(view.finish_picture_prefix(tickets[1], PNG));
@@ -12264,9 +11578,7 @@ fn a_due_picture_retry_leaves_no_past_deadline_and_stops_no_fetch() {
 #[test]
 fn a_view_keeps_the_headers_past_the_bound_of_the_queue_and_hands_them_once_it_has_room() {
     let (view, sent) = open_path_picture_view(&["/a.png", "/b.png", "/c.png"]);
-    let tickets: Vec<u64> = (sent.collect().pictures.iter())
-        .map(|&(ticket, _)| ticket)
-        .collect();
+    let tickets: Vec<u64> = (sent.collect().pictures.iter()).map(|&(ticket, _)| ticket).collect();
     assert_eq!(tickets.len(), 3);
     let serial = view.serial();
     let mut shell = Shell::new(view);
@@ -12306,12 +11618,12 @@ fn a_decode_reaches_only_the_view_of_its_serial() {
             generation,
             ..picture.id
         },
-        result: DecodeResult::Levels((decode_levels(PNG, parse_header(PNG).unwrap(), 0)).map(
-            |levels| DecodedLevels {
+        result: DecodeResult::Levels(
+            (decode_levels(PNG, parse_header(PNG).unwrap(), 0)).map(|levels| DecodedLevels {
                 budget_guard: Some(Box::new(Arc::clone(&counted))),
                 ..levels
-            },
-        )),
+            }),
+        ),
     };
     let generation = picture.id.generation;
     assert!(!shell.deliver_decode(reply(serial + 1, generation)));
@@ -12372,9 +11684,7 @@ fn the_redraw_times_of_the_tab_hold_the_end_of_a_hold() {
 fn a_key_after_a_stop_or_a_failed_reload_leaves_the_held_guest_alone() {
     let files = GuestFiles::write("held_stop", 1);
     let mut shell = open_holding_shell(&files);
-    shell
-        .get_view_mut(0)
-        .replace_guest_instance(&build_panic_image());
+    shell.get_view_mut(0).replace_guest_instance(&build_panic_image());
     let view_rect = shell.calculate_view_rects()[0];
     shell.render_view(0, view_rect, false);
     assert!(!shell.get_view(0).is_running());
@@ -12399,16 +11709,11 @@ fn a_key_that_waits_for_the_answer_of_a_hold_acts_on_the_solved_new_frame() {
     let view_rect = shell.calculate_view_rects()[0];
     let context = shell.build_frame_context(0, view_rect, false, 0);
     let job = shell.dispatch_view_job(0, context, false);
-    shell
-        .workers
-        .send_job(job.expect("a guest View hands out a job"));
+    shell.workers.send_job(job.expect("a guest View hands out a job"));
     assert!(shell.ready_view_for_key(0, &Key::Named(NamedKey::ArrowRight)));
     let view = shell.get_view(0);
     assert_eq!(view.get_title(), "Answered");
-    assert_eq!(
-        view.get_solver().count_solved_nodes(),
-        view.count_elements()
-    );
+    assert_eq!(view.get_solver().count_solved_nodes(), view.count_elements());
 }
 
 // Catches adopting a held frame setting `has_adopted_job` when the on-screen frame stayed unchanged
@@ -12474,11 +11779,7 @@ fn a_frame_that_scrolls_an_element_into_sight_reaches_the_screen_with_its_reques
     let mut shell = Shell::new(view);
     shell.render_opening_frame(1280, 800);
     let ticket = sent.collect().calls[0].0;
-    assert!(
-        shell
-            .get_view_mut(0)
-            .finish_call(ticket, CallResult::default())
-    );
+    assert!(shell.get_view_mut(0).finish_call(ticket, CallResult::default()));
     shell.get_view_mut(0).replace_guest_instance(&held);
     shell.get_view_mut(0).input.scrolls.clear_target();
     let view_rect = shell.calculate_view_rects()[0];
@@ -12528,10 +11829,7 @@ fn a_hidden_frame_pays_for_the_bytes_it_copies() {
     shell.advance_deadlines(Instant::now());
     wait_for_arrivals(&mut shell);
     let left = shell.hidden_budgets[&pubkey].instructions;
-    assert!(
-        left <= HIDDEN_BUDGET_INSTRUCTIONS - i64::from(SEND_LEN / 4),
-        "{left}"
-    );
+    assert!(left <= HIDDEN_BUDGET_INSTRUCTIONS - i64::from(SEND_LEN / 4), "{left}");
 }
 
 // Catches a frame of a timer or an answer that starts a hold while the person did nothing, a key the input region took
@@ -12579,11 +11877,7 @@ fn open_failed_load(shell: &mut Shell, loads: &Receiver<LoadResult>) {
     let mut view = View::open_remote(parse_public_remote(), &shell.net, &mut shell.pins);
     loads.try_recv().expect("the load leaves");
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
-    view.finish_load(
-        Ok(build_fetched_app(publisher, "app")),
-        &mut shell.pins,
-        false,
-    );
+    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut shell.pins, false);
     shell.tabs[0].views[0] = view;
     shell.render_opening_frame(1280, 800);
 }
@@ -12771,17 +12065,11 @@ fn read_file_route(shell: &Shell) -> &str {
 }
 
 fn follow_file_route(shell: &mut Shell, route: &str) {
-    let GuestAddress::File { path, .. } = shell.get_view(0).get_guest().unwrap().address().clone()
-    else {
+    let GuestAddress::File { path, .. } = shell.get_view(0).get_guest().unwrap().address().clone() else {
         panic!("the guest is a local file");
     };
     let route = route.to_owned();
-    shell.navigate(
-        0,
-        Navigation::Follow(GuestAddress::File { path, route }),
-        1280,
-        800,
-    );
+    shell.navigate(0, Navigation::Follow(GuestAddress::File { path, route }), 1280, 800);
 }
 
 fn open_catalog_shell(mut shell: Shell, view: View) -> (Shell, FrameBuffers) {
@@ -12829,11 +12117,7 @@ fn shows_placeholder(view: &View, id: u64) -> bool {
 // Opens a Shell with a visible text-field frame and an active hold whose held frame requests focus on that field
 fn open_holding_shell(files: &GuestFiles) -> Shell {
     let frame = build_held_field_frame();
-    fs::write(
-        &files.paths[0],
-        build_waking_frame_image(&frame, "Shown", 1),
-    )
-    .unwrap();
+    fs::write(&files.paths[0], build_waking_frame_image(&frame, "Shown", 1)).unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.render_opening_frame(1280, 800);
     let held = build_holding_frame_image(&frame, "Held", 0, HELD_FIELD);

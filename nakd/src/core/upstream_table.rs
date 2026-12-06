@@ -53,11 +53,7 @@ impl UpstreamTable {
         slot: UpstreamSlot,
         now: Instant,
     ) -> UpstreamHandle {
-        let UpstreamStart {
-            call,
-            body,
-            mut guard,
-        } = start;
+        let UpstreamStart { call, body, mut guard } = start;
         guard.pass_gate();
         self.insert(UpstreamConn {
             upstream: call.upstream,
@@ -127,11 +123,7 @@ impl UpstreamTable {
     }
 
     pub(super) fn has_dropped(&self) -> bool {
-        !self
-            .dropped
-            .lock()
-            .expect("upstream reports poisoned")
-            .is_empty()
+        !self.dropped.lock().expect("upstream reports poisoned").is_empty()
     }
 
     pub(super) fn defer_stop(&mut self, id: UpstreamId, code: VarInt, now: Instant) -> bool {
@@ -194,12 +186,7 @@ impl UpstreamTable {
 
     pub(super) fn sync_deadline(&mut self, id: UpstreamId) {
         if let Some(conn) = self.conns.get_mut(&id) {
-            update_timer(
-                &mut self.deadlines,
-                &mut conn.armed_deadline,
-                conn.deadline,
-                id,
-            );
+            update_timer(&mut self.deadlines, &mut conn.armed_deadline, conn.deadline, id);
         }
     }
 
@@ -375,9 +362,6 @@ pub(super) struct UpstreamHandle {
 
 impl Drop for UpstreamHandle {
     fn drop(&mut self) {
-        self.dropped
-            .lock()
-            .expect("upstream reports poisoned")
-            .push(self.id);
+        self.dropped.lock().expect("upstream reports poisoned").push(self.id);
     }
 }

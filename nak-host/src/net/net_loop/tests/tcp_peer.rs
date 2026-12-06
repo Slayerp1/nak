@@ -5,9 +5,7 @@ use bytes::Bytes;
 use rustls::ServerConnection;
 
 use nak_abi::nak_file::NakHeader;
-use nak_abi::wire::{
-    FLIGHT1_HAS_ROUTE_PAYLOAD, FLIGHT1_NAK_FOLLOWS, Flight1ResponseHeader, ResponseHeader,
-};
+use nak_abi::wire::{FLIGHT1_HAS_ROUTE_PAYLOAD, FLIGHT1_NAK_FOLLOWS, Flight1ResponseHeader, ResponseHeader};
 use nak_transport::MuxEvent;
 
 use super::*;
@@ -80,10 +78,7 @@ impl TcpPeer {
         (self.sessions.iter())
             .flat_map(|session| {
                 let mux = session.link.mux();
-                session
-                    .held
-                    .iter()
-                    .map(|request| mux.queued_send_len(request.stream))
+                session.held.iter().map(|request| mux.queued_send_len(request.stream))
             })
             .sum()
     }
@@ -243,10 +238,7 @@ impl ClientRig {
     pub(super) fn try_turn(&mut self) -> bool {
         self.tcp.serve();
         let mut events = Events::with_capacity(EVENT_CAPACITY);
-        self.net_loop
-            .poll
-            .poll(&mut events, Some(Duration::ZERO))
-            .unwrap();
+        self.net_loop.poll.poll(&mut events, Some(Duration::ZERO)).unwrap();
         let is_running = self.net_loop.run_turn(&events, self.now, TURN_BUDGET);
         self.collect_results();
         is_running
@@ -257,10 +249,7 @@ impl ClientRig {
         let mut events = Events::with_capacity(EVENT_CAPACITY);
         for _ in 0..WAIT_TURNS {
             self.tcp.serve();
-            self.net_loop
-                .poll
-                .poll(&mut events, Some(POLL_WAIT))
-                .unwrap();
+            self.net_loop.poll.poll(&mut events, Some(POLL_WAIT)).unwrap();
             let is_running = self.net_loop.run_turn(&events, self.now, TURN_BUDGET);
             self.collect_results();
             if !is_running {
@@ -282,10 +271,7 @@ impl ClientRig {
             if is_done(self) {
                 return;
             }
-            self.net_loop
-                .poll
-                .poll(&mut events, Some(POLL_WAIT))
-                .unwrap();
+            self.net_loop.poll.poll(&mut events, Some(POLL_WAIT)).unwrap();
             assert!(self.net_loop.run_turn(&events, self.now, TURN_BUDGET));
             self.collect_results();
         }
@@ -313,9 +299,7 @@ impl ClientRig {
 
     pub(super) fn live_transports(&self) -> Option<(Transport, Option<Transport>)> {
         match &self.net_loop.origins.values().next()?.phase {
-            Phase::Live { main, side } => {
-                Some((main.transport(), side.as_ref().map(Conn::transport)))
-            }
+            Phase::Live { main, side } => Some((main.transport(), side.as_ref().map(Conn::transport))),
             Phase::Resolving | Phase::Racing(_) => None,
         }
     }
@@ -370,12 +354,7 @@ impl TcpSession {
         let mut buffer = vec![0; TCP_READ_BUFFER_SIZE];
         let mut events = Vec::new();
         while let Ok(len) = self.socket.read(&mut buffer) {
-            if len == 0
-                || self
-                    .link
-                    .feed_tls(&buffer[..len], Instant::now(), &mut events)
-                    .is_err()
-            {
+            if len == 0 || self.link.feed_tls(&buffer[..len], Instant::now(), &mut events).is_err() {
                 break;
             }
         }

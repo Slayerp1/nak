@@ -70,12 +70,7 @@ fn a_step_across_windows_moves_up_once_for_an_asserted_first_window_and_down_for
     assert_eq!(clock.pass_below(), usize::MAX);
     let state = clock.state.lock().unwrap();
     assert_eq!(
-        (
-            state.window,
-            state.asserted_window,
-            state.limit,
-            state.demand
-        ),
+        (state.window, state.asserted_window, state.limit, state.demand),
         (window + 12, 0, usize::MAX, 0),
         "a stopped clock keeps its window and clears the asks"
     );
@@ -238,12 +233,7 @@ fn a_level_4_scope_under_pass_below_lends_no_level_beside_a_scope_at_level_1() {
     let server_used = server.pass_below() - 1;
     assert_eq!(server.active_level(server_used), 0);
     assert_eq!(address.active_level(0), 1);
-    assert_eq!(
-        server
-            .active_level(server_used)
-            .max(address.active_level(0)),
-        1
-    );
+    assert_eq!(server.active_level(server_used).max(address.active_level(0)), 1);
 }
 
 /// A clock started in `FIRST_WINDOW` and asserted with `SMALL_ASK` in every window up to `level`, so it reads

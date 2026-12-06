@@ -8,13 +8,10 @@ use crate::sandbox::GuestArena;
 use nak_abi::element::DISABLED_ID;
 use nak_abi::frame::FrameContext;
 use nak_abi::queue::{
-    OP_ACTION, OP_CANCEL, OP_NAVIGATE_ROUTE, OP_QUERY, OP_SCROLL_INTO_VIEW, OP_STREAM_OPEN,
-    OP_STREAM_READ, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY, SQE_REPLACE_ROUTE,
-    SQE_SCROLL_START, Sqe,
+    OP_ACTION, OP_CANCEL, OP_NAVIGATE_ROUTE, OP_QUERY, OP_SCROLL_INTO_VIEW, OP_STREAM_OPEN, OP_STREAM_READ,
+    SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe,
 };
-use nak_abi::wire::{
-    MAX_ROUTE_LEN, MAX_SQE_META_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME,
-};
+use nak_abi::wire::{MAX_ROUTE_LEN, MAX_SQE_META_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
 
 const REFUSED_ROUTE_LENS: [u32; 2] = [0, MAX_ROUTE_LEN as u32 + 1];
 
@@ -52,11 +49,7 @@ impl SqeList {
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = SqeEntry<'_>> {
-        let Self {
-            sqes,
-            bytes,
-            bodies,
-        } = self;
+        let Self { sqes, bytes, bodies } = self;
         let mut start = 0;
         let bytes = &bytes[..];
         (sqes.iter().zip(bodies.iter_mut())).map(move |(sqe, body)| {
@@ -112,10 +105,7 @@ fn read_sqe_list(
     let [sqe_offset, sqe_count] = [ctx.sqe_offset, u32::from(ctx.sqe_count)];
     if sqe_count == 0 || !arena.read_sqes(sqe_offset, sqe_count, readable_tail, &mut list.sqes) {
         cold_path();
-        return Err(LayoutError::InvalidSqeList {
-            sqe_offset,
-            sqe_count,
-        });
+        return Err(LayoutError::InvalidSqeList { sqe_offset, sqe_count });
     }
     let mut sent_bytes = 0u64;
     for (index, sqe) in list.sqes.iter().enumerate() {
@@ -179,11 +169,10 @@ fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
         return None;
     }
     let is_navigation = sqe.op == OP_NAVIGATE_ROUTE;
-    let is_refused_route =
-        is_navigation && sqe.path_ptr == 0 && REFUSED_ROUTE_LENS.contains(&sqe.path_len);
+    let is_refused_route = is_navigation && sqe.path_ptr == 0 && REFUSED_ROUTE_LENS.contains(&sqe.path_len);
     let first_read = usize::from(is_refused_route);
-    let are_readable = (ranges[first_read..3].iter())
-        .all(|&(ptr, len)| len == 0 || arena.is_readable(ptr, len, readable_tail));
+    let are_readable =
+        (ranges[first_read..3].iter()).all(|&(ptr, len)| len == 0 || arena.is_readable(ptr, len, readable_tail));
     let (recv_ptr, recv_len) = ranges[3];
     if !are_readable || (recv_len != 0 && !arena.is_heap(recv_ptr, recv_len)) {
         return None;
@@ -203,9 +192,7 @@ fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
             let fits_recv = sqe.recv_len <= MAX_SQE_RECV_LEN;
             is_open && has_path && fits_meta && fits_recv && sqe.flags & !SQE_QUIC_ONLY == 0
         }
-        OP_STREAM_OPEN => {
-            is_open && has_path && fits_meta && has_recv && sqe.flags & !SQE_QUIC_ONLY == 0
-        }
+        OP_STREAM_OPEN => is_open && has_path && fits_meta && has_recv && sqe.flags & !SQE_QUIC_ONLY == 0,
         OP_STREAM_READ => {
             let reads_only = [sqe.path_len, sqe.meta_len, sqe.send_len] == [0; 3];
             let is_plain = sqe.flags == 0 && sqe.timeout_ms == 0;
@@ -229,12 +216,7 @@ fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
         _ => false,
     };
     let path_len = if is_refused_route { 0 } else { sqe.path_len };
-    fits_op.then(|| {
-        [path_len, sqe.meta_len, sqe.send_len]
-            .map(u64::from)
-            .iter()
-            .sum()
-    })
+    fits_op.then(|| [path_len, sqe.meta_len, sqe.send_len].map(u64::from).iter().sum())
 }
 
 #[cfg(test)]

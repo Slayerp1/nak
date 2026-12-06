@@ -14,13 +14,11 @@ const MAX_VIEW_BYTES: u64 = 80 * 1024 * 1024;
 pub(super) const HELD_PAST_BUDGET: &str = "GuestNet holds more bytes than its budget";
 pub(super) const VIEW_PAST_CEILING: &str = "GuestNet holds more than the 80 MiB of a View";
 pub(super) const TEXT_OF_OTHER_BYTES: &str = "a Payload gave text that its bytes do not hold";
-pub(super) const ANSWER_CHANGED_ALONE: &str =
-    "a handle changed its answer without a completion that carries one";
+pub(super) const ANSWER_CHANGED_ALONE: &str = "a handle changed its answer without a completion that carries one";
 pub(super) const REFUSED_WHILE_IDLE: &str = "an Action refused a send while is_pending was false";
 pub(super) const WORK_WITHOUT_WAKE: &str = "a guest with work for the next frame asked no wake";
 pub(super) const UNREAD_RESULT_RECLAIMED: &str = "an unread Action result was reclaimed";
-pub(super) const RAISED_STREAM_STAYED_SHUT: &str =
-    "a Stream raised by reserve after Oversized did not open again";
+pub(super) const RAISED_STREAM_STAYED_SHUT: &str = "a Stream raised by reserve after Oversized did not open again";
 pub(super) const CANCEL_BY_TIMING: &str = "a cancelled read kept or dropped its result by timing";
 pub(super) const STREAM_OPEN_REFUSED: &str = "an honest Stream::open was refused with TooManyOps";
 
@@ -75,16 +73,10 @@ pub(super) fn check_held_bytes(net: &GuestNet) {
 }
 
 pub(super) fn check_send_refusal(action: &Action, was_pending: bool, has_sent: bool) {
-    assert!(
-        has_sent || was_pending || action.is_pending(),
-        "{REFUSED_WHILE_IDLE}"
-    );
+    assert!(has_sent || was_pending || action.is_pending(), "{REFUSED_WHILE_IDLE}");
 }
 
 pub(super) fn check_wake(output: &FrameOutput) {
     let asks_redraw = output.output_flags & FRAME_OUTPUT_REQUEST_REDRAW != 0;
-    assert!(
-        asks_redraw && output.wake_at_us != 0,
-        "{WORK_WITHOUT_WAKE}, {output:?}"
-    );
+    assert!(asks_redraw && output.wake_at_us != 0, "{WORK_WITHOUT_WAKE}, {output:?}");
 }

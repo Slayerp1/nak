@@ -146,11 +146,7 @@ const fn to_srgb_byte(linear: f64) -> u8 {
     while step < ROOT_STEPS {
         let power = calculate_power(root, 11);
         let next = (11.0 * root + linear / power) / 12.0;
-        let change = if next > root {
-            next - root
-        } else {
-            root - next
-        };
+        let change = if next > root { next - root } else { root - next };
         root = next;
         if change < ROOT_TOLERANCE {
             break;
@@ -209,18 +205,12 @@ mod tests {
             (oklch!(0.452_014, 0.313_214, 264.052), rgb(0, 0, 255)),
             (oklch!(0.6, 0.0, 0.0), rgb(128, 128, 128)),
             (oklch!(0.627_955, 0.257_683, 389.233_9), rgb(255, 0, 0)),
-            (
-                oklcha!(0.627_955, 0.257_683, -330.766_1, 0.5),
-                rgba(255, 0, 0, 128),
-            ),
+            (oklcha!(0.627_955, 0.257_683, -330.766_1, 0.5), rgba(255, 0, 0, 128)),
         ];
         for (index, (color, expected)) in cases.into_iter().enumerate() {
             for shift in [24, 16, 8, 0] {
                 let [got, want] = [color, expected].map(|rgba| (rgba >> shift & 0xFF) as i32);
-                assert!(
-                    (got - want).abs() <= 1,
-                    "case {index} channel {shift}: {got} {want}"
-                );
+                assert!((got - want).abs() <= 1, "case {index} channel {shift}: {got} {want}");
             }
         }
     }

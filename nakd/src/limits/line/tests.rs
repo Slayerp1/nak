@@ -53,8 +53,7 @@ fn a_tie_on_finish_goes_to_the_smaller_seq() {
 }
 
 #[test]
-fn an_address_that_enters_after_255_small_asks_passed_beside_a_waiting_16_mib_starts_at_its_start()
-{
+fn an_address_that_enters_after_255_small_asks_passed_beside_a_waiting_16_mib_starts_at_its_start() {
     let mut line = GateLine::new(MODEL_TRACKED_IPS);
     line.enter(IpKey::V4(1), SMALL, "granted");
     line.enter(IpKey::V4(1), LARGE, "large");
@@ -116,8 +115,7 @@ fn a_removal_keeps_last_finish_and_sets_the_flag_when_the_head_changes() {
 }
 
 #[test]
-fn a_removal_of_the_asks_of_one_worker_at_an_address_keeps_the_ask_of_another_worker_there_and_tags_it_as_the_front()
- {
+fn a_removal_of_the_asks_of_one_worker_at_an_address_keeps_the_ask_of_another_worker_there_and_tags_it_as_the_front() {
     let mut line = GateLine::new(MODEL_TRACKED_IPS);
     let shared = IpKey::V4(1);
     line.enter(shared, SMALL, (0, "older"));
@@ -130,25 +128,15 @@ fn a_removal_of_the_asks_of_one_worker_at_an_address_keeps_the_ask_of_another_wo
     assert_eq!(removed, [(0, "older"), (0, "younger")]);
     assert_eq!(line.len(), 2);
     let entry = &line.entries[&shared];
-    assert_eq!(
-        (entry.last_finish, entry.start, entry.finish),
-        (0, 0, SMALL as u64)
-    );
+    assert_eq!((entry.last_finish, entry.start, entry.finish), (0, 0, SMALL as u64));
     let head = line.head().unwrap();
     assert_eq!((head.key, head.seq), (shared, kept));
-    assert!(
-        line.remove_asks(shared, |&(worker, _)| worker == 0)
-            .is_empty()
-    );
-    assert_eq!(
-        collect_passes(&mut line),
-        [(1, "other worker"), (0, "third address")]
-    );
+    assert!(line.remove_asks(shared, |&(worker, _)| worker == 0).is_empty());
+    assert_eq!(collect_passes(&mut line), [(1, "other worker"), (0, "third address")]);
 }
 
 #[test]
-fn a_full_map_loses_its_idle_entry_with_the_smallest_last_finish_to_a_new_address_which_starts_at_it()
- {
+fn a_full_map_loses_its_idle_entry_with_the_smallest_last_finish_to_a_new_address_which_starts_at_it() {
     let mut line = GateLine::new(3);
     line.enter(IpKey::V4(1), 1000, 1);
     line.enter(IpKey::V4(2), 10, 2);
@@ -157,10 +145,7 @@ fn a_full_map_loses_its_idle_entry_with_the_smallest_last_finish_to_a_new_addres
     assert_eq!(line.entry_count(), 3);
 
     line.enter(IpKey::V4(4), 30, 4);
-    assert_eq!(
-        collect_keys(&line),
-        [IpKey::V4(1), IpKey::V4(3), IpKey::V4(4)]
-    );
+    assert_eq!(collect_keys(&line), [IpKey::V4(1), IpKey::V4(3), IpKey::V4(4)]);
     assert_eq!(line.forgotten_finish, 10);
     assert_eq!(line.entries[&IpKey::V4(4)].start, 10);
 
@@ -174,8 +159,7 @@ fn a_full_map_loses_its_idle_entry_with_the_smallest_last_finish_to_a_new_addres
 }
 
 #[test]
-fn a_heavy_idle_address_stays_remembered_while_lighter_ones_leave_and_returns_at_its_own_last_finish()
- {
+fn a_heavy_idle_address_stays_remembered_while_lighter_ones_leave_and_returns_at_its_own_last_finish() {
     let (waiting, heavy) = (IpKey::V4(1), IpKey::V4(2));
     let mut line = GateLine::new(3);
     line.enter(waiting, 4 * LARGE, 1);
@@ -213,13 +197,7 @@ fn addresses_with_waiting_asks_pass_the_bound_and_the_map_returns_within_it_as_t
         line.enter(IpKey::V4(address), 10, address);
     }
     assert_eq!(line.entry_count(), 6);
-    let survivors: [&[u32]; 5] = [
-        &[1, 3, 4, 5, 6],
-        &[1, 4, 5, 6],
-        &[1, 5, 6],
-        &[1, 5, 6],
-        &[1, 5, 6],
-    ];
+    let survivors: [&[u32]; 5] = [&[1, 3, 4, 5, 6], &[1, 4, 5, 6], &[1, 5, 6], &[1, 5, 6], &[1, 5, 6]];
     for (address, expected) in (2..7).zip(survivors) {
         assert_eq!(line.pass_head(), Some(address));
         let expected: Vec<IpKey> = expected.iter().map(|&key| IpKey::V4(key)).collect();
@@ -229,8 +207,7 @@ fn addresses_with_waiting_asks_pass_the_bound_and_the_map_returns_within_it_as_t
 }
 
 #[test]
-fn behind_a_waiting_ask_of_16_mib_with_the_map_full_two_addresses_that_ask_64_kib_in_turn_let_it_pass()
- {
+fn behind_a_waiting_ask_of_16_mib_with_the_map_full_two_addresses_that_ask_64_kib_in_turn_let_it_pass() {
     let max_entries = 16;
     let mut line = GateLine::new(max_entries);
     line.enter(IpKey::V4(1), LARGE, "large");
@@ -254,8 +231,7 @@ fn behind_a_waiting_ask_of_16_mib_with_the_map_full_two_addresses_that_ask_64_ki
 }
 
 #[test]
-fn an_empty_line_clears_its_map_its_sets_its_clock_and_its_forgotten_finish_and_keeps_counting_seq()
-{
+fn an_empty_line_clears_its_map_its_sets_its_clock_and_its_forgotten_finish_and_keeps_counting_seq() {
     let mut line = GateLine::new(2);
     line.enter(IpKey::V4(1), SMALL, 1);
     line.enter(IpKey::V4(1), SMALL, 1);
@@ -277,8 +253,7 @@ fn an_empty_line_clears_its_map_its_sets_its_clock_and_its_forgotten_finish_and_
 }
 
 #[test]
-fn the_model_of_one_thread_serves_the_canary_at_once_and_the_ask_of_16_mib_within_the_waits_of_its_table()
- {
+fn the_model_of_one_thread_serves_the_canary_at_once_and_the_ask_of_16_mib_within_the_waits_of_its_table() {
     assert_waits(
         ModelRow {
             large_stallers: 16,
@@ -353,10 +328,7 @@ fn the_model_of_one_thread_serves_the_canary_at_once_and_the_ask_of_16_mib_withi
         busy_rate: 10,
         ..MODEL_ROW
     });
-    assert_eq!(
-        (calm.busy_served, calm.busy_left, calm.busy_longest_wait),
-        (610, 0, 0)
-    );
+    assert_eq!((calm.busy_served, calm.busy_left, calm.busy_longest_wait), (610, 0, 0));
 }
 
 fn collect_passes<T>(line: &mut GateLine<T>) -> Vec<T> {
@@ -389,11 +361,7 @@ fn assert_waits(row: ModelRow, large_longest_wait: u64) {
     let outcome = run_model(row);
     assert_eq!(outcome.canary_unserved, 0, "{row:?}");
     assert_eq!(outcome.canary_longest_wait, Some(0), "{row:?}");
-    assert_eq!(
-        outcome.large_longest_wait,
-        Some(large_longest_wait),
-        "{row:?}"
-    );
+    assert_eq!(outcome.large_longest_wait, Some(large_longest_wait), "{row:?}");
 }
 
 fn run_model(row: ModelRow) -> ModelOutcome {
@@ -406,9 +374,7 @@ fn run_model(row: ModelRow) -> ModelOutcome {
         used: 0,
         wave: 0,
     };
-    let mut stallers: Vec<usize> = (0..row.large_stallers)
-        .map(|_| server.add(LARGE, true))
-        .collect();
+    let mut stallers: Vec<usize> = (0..row.large_stallers).map(|_| server.add(LARGE, true)).collect();
     stallers.extend((0..row.small_stallers).map(|_| server.add(SMALL, true)));
     let burner = server.add(SMALL, false);
     let busy = server.add(SMALL, false);
@@ -451,18 +417,10 @@ fn run_model(row: ModelRow) -> ModelOutcome {
         .flat_map(|&index| server.addresses[index].waits.iter().copied());
     ModelOutcome {
         canary_longest_wait: canary_waits.max(),
-        canary_unserved: canaries
-            .iter()
-            .map(|&index| server.addresses[index].asked.len())
-            .sum(),
+        canary_unserved: canaries.iter().map(|&index| server.addresses[index].asked.len()).sum(),
         large_longest_wait: server.addresses[honest].waits.iter().copied().max(),
         busy_served: server.addresses[busy].waits.len(),
-        busy_longest_wait: server.addresses[busy]
-            .waits
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(0),
+        busy_longest_wait: server.addresses[busy].waits.iter().copied().max().unwrap_or(0),
         busy_left: server.addresses[busy].asked.len(),
     }
 }
@@ -517,8 +475,7 @@ impl ModelServer {
             return false;
         }
         address.asked.push_back(self.wave);
-        self.line
-            .enter(IpKey::V4(index as u32), address.need, index);
+        self.line.enter(IpKey::V4(index as u32), address.need, index);
         true
     }
 

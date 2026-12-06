@@ -46,8 +46,7 @@ fn a_loop_with_a_wait_flag_takes_every_completion_of_two_senders_and_does_not_sl
         let receiver = CompletionReceiver::new(rx, is_waiting.clone());
         let senders: Vec<_> = (0..SENDERS)
             .map(|stream_id| {
-                let sender =
-                    CompletionSender::with_wait_flag(tx.clone(), waker.clone(), is_waiting.clone());
+                let sender = CompletionSender::with_wait_flag(tx.clone(), waker.clone(), is_waiting.clone());
                 loom::thread::spawn(move || sender.send(build_ready_completion(stream_id)))
             })
             .collect();

@@ -87,11 +87,7 @@ pub fn decode_pubkey_hex(text: &str) -> Result<[u8; 32], PubkeyHexError> {
 }
 
 pub(crate) const fn encode_hex_nibble(nibble: u8) -> u8 {
-    if nibble < 10 {
-        b'0' + nibble
-    } else {
-        b'a' + nibble - 10
-    }
+    if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 }
 }
 
 const _: () = assert!(cfg!(target_endian = "little"));

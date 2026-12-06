@@ -9,25 +9,16 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use nak_abi::queue::CQE_OUTCOME_OK;
-use nak_abi::wire::{
-    CONTENT_BYTES, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, WIRE_OP_ACTION, WIRE_OP_QUERY,
-};
+use nak_abi::wire::{CONTENT_BYTES, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, WIRE_OP_ACTION, WIRE_OP_QUERY};
 use nakd::{Reply, Router, ServerLimits};
 
 use super::net_loop::{BUSY_RETRIES, LOWEST_BUSY_TOKEN_HALVES};
-use super::test_support::{
-    DelayProxy, LocalServer, connect_client, create_folder, wait_for_result,
-};
-use super::{
-    CallRequest, CallResult, Fetched, LoadPayload, LoadResult, NetClient, RemoteAddress, Transports,
-};
+use super::test_support::{DelayProxy, LocalServer, connect_client, create_folder, wait_for_result};
+use super::{CallRequest, CallResult, Fetched, LoadPayload, LoadResult, NetClient, RemoteAddress, Transports};
 use crate::measure::{measure, measure_timed_batch};
 use crate::sandbox::test_support::{NOP, TEST_KEY, add_prefetch_record, sign_code};
 
-const TRANSPORTS: [(&str, Transports); 2] = [
-    ("QUIC", Transports::QUIC_ONLY),
-    ("TCP", Transports::TCP_ONLY),
-];
+const TRANSPORTS: [(&str, Transports); 2] = [("QUIC", Transports::QUIC_ONLY), ("TCP", Transports::TCP_ONLY)];
 #[rustfmt::skip]
 const OPEN_CONNECTION_IMAGES: [ImageRow; 3] = [
     ImageRow { label: "1 KiB",  code_words: 256,         loads: 200 },
@@ -66,19 +57,13 @@ const ROUTE_TIMEOUT: Duration = Duration::from_secs(10);
 fn measure_net_loads_on_an_open_connection() {
     for row in OPEN_CONNECTION_IMAGES {
         let image = sign_code(&vec![NOP; row.code_words]);
-        let folder = create_folder(
-            &format!("measure-{}", row.code_words),
-            &[("index.nak", &image)],
-        );
+        let folder = create_folder(&format!("measure-{}", row.code_words), &[("index.nak", &image)]);
         let server = LocalServer::start(&folder.path, &TEST_KEY);
         let remote = server.parse_link("/");
         for (transport, transports) in TRANSPORTS {
             let (net, loads) = connect_client(transports);
             let mut ticket = 0;
-            let name = format!(
-                "net load of a {} image on an open connection, {transport}",
-                row.label
-            );
+            let name = format!("net load of a {} image on an open connection, {transport}", row.label);
             measure(&name, "load", || {
                 for _ in 0..row.loads {
                     ticket += 1;
@@ -286,10 +271,7 @@ fn measure_net_an_action_of_16_mib_at_a_round_trip_of_120_ms() {
 #[ignore]
 fn measure_net_route_prefetch_at_a_round_trip_of_120_ms() {
     let plain = sign_code(&vec![NOP; SMALL_CODE_WORDS]);
-    let images = [
-        ("with the record", add_prefetch_record(&plain)),
-        ("without it", plain),
-    ];
+    let images = [("with the record", add_prefetch_record(&plain)), ("without it", plain)];
     let modes = [
         ("QUIC", Transports::QUIC_ONLY, false),
         ("QUIC resumed in 0-RTT", Transports::QUIC_ONLY, true),
@@ -297,13 +279,8 @@ fn measure_net_route_prefetch_at_a_round_trip_of_120_ms() {
     ];
     for (label, image) in images {
         let has_record = label == "with the record";
-        let folder = create_folder(
-            &format!("measure-prefetch-{has_record}"),
-            &[("index.nak", &image)],
-        );
-        let router = Router::new().query("/items", |_| {
-            Ok(Reply::bytes(Bytes::from(vec![7; ROUTE_REPLY_BYTES])))
-        });
+        let folder = create_folder(&format!("measure-prefetch-{has_record}"), &[("index.nak", &image)]);
+        let router = Router::new().query("/items", |_| Ok(Reply::bytes(Bytes::from(vec![7; ROUTE_REPLY_BYTES]))));
         let limits = build_loopback_limits();
         let server = LocalServer::start_with_router(&folder.path, &TEST_KEY, limits, router);
         let path = DelayedPath::open(&server);
@@ -312,9 +289,7 @@ fn measure_net_route_prefetch_at_a_round_trip_of_120_ms() {
             let (net, loads) = connect_client(transports);
             let mut ticket = 1;
             load_with_route(&net, &loads, &link, ticket, has_record);
-            let name = format!(
-                "net load and query of the route at a round trip of 120 ms, {label}, {transport}"
-            );
+            let name = format!("net load and query of the route at a round trip of 120 ms, {label}, {transport}");
             measure_timed_batch(&name, "load", ROUTE_PAIRS as u64, |samples| {
                 (0..samples)
                     .map(|_| {
@@ -415,13 +390,7 @@ fn measure_net_picture_fetches_by_count_and_byte_budget() {
 }
 
 /// Loads `remote` once, checks that the image of `len` bytes arrived, and returns whether its request left in 0-RTT.
-fn load(
-    net: &NetClient,
-    loads: &Receiver<LoadResult>,
-    remote: &RemoteAddress,
-    ticket: u64,
-    len: usize,
-) -> bool {
+fn load(net: &NetClient, loads: &Receiver<LoadResult>, remote: &RemoteAddress, ticket: u64, len: usize) -> bool {
     net.load(remote, None, ticket);
     let (received, payload) = wait_for_result(loads);
     assert_eq!(received, ticket);
@@ -462,10 +431,7 @@ fn load_with_route(
     let LoadPayload::Call(result) = payload else {
         panic!("the query of the route ends with the result of a call");
     };
-    assert_eq!(
-        (result.outcome, result.body.len()),
-        (CQE_OUTCOME_OK, ROUTE_REPLY_BYTES)
-    );
+    assert_eq!((result.outcome, result.body.len()), (CQE_OUTCOME_OK, ROUTE_REPLY_BYTES));
 }
 
 fn send_route_query(net: &NetClient, remote: &RemoteAddress, call_ticket: u64) {

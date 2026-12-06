@@ -142,14 +142,8 @@ pub fn watch_settings(bus_path: &Path, uid: u32, on_change: impl Fn()) -> io::Re
 
 /// Asks the OpenURI portal over the session bus at `bus_path` to open `url` in the handler the person chose, without the
 /// chooser of apps, and waits for the Response of the request. A cancel by the person counts as done.
-pub fn open_uri(
-    bus_path: &Path,
-    uid: u32,
-    url: &str,
-    activation_token: Option<&str>,
-) -> Result<(), OpenUriError> {
-    let unavailable =
-        |error: io::Error| OpenUriError::Unavailable(format!("the portal is unavailable, {error}"));
+pub fn open_uri(bus_path: &Path, uid: u32, url: &str, activation_token: Option<&str>) -> Result<(), OpenUriError> {
+    let unavailable = |error: io::Error| OpenUriError::Unavailable(format!("the portal is unavailable, {error}"));
     let mut bus = dbus::connect(bus_path, uid, CALL_TIMEOUT).map_err(unavailable)?;
     let unique_name = read_unique_name(&mut bus).map_err(unavailable)?;
     let handle_token = format!(
@@ -170,8 +164,7 @@ pub fn open_uri(
     bus.write_all(&calls).map_err(unavailable)?;
     // @INVARIANT Once OpenURI is written the portal may have started a handler, so every error from here on is a failure
     // that is reported, and a launcher does not open the address a second time
-    let failed =
-        |error: io::Error| OpenUriError::Failed(format!("the portal did not open {url}, {error}"));
+    let failed = |error: io::Error| OpenUriError::Failed(format!("the portal did not open {url}, {error}"));
     let mut early_code = None;
     let mut handle = None;
     for _ in 0..MAX_SETUP_MESSAGES {
@@ -242,10 +235,7 @@ fn calculate_env_flags(settings: &[Option<u32>; WATCHED.len()]) -> u16 {
 
 // A reply to the ReadOne calls that start at first_serial, as the index of its setting in WATCHED and the number in its
 // variant, and an error with no number, since a portal without the key answers NotFound
-fn read_setting_reply(
-    message: &[u8],
-    first_serial: u32,
-) -> io::Result<Option<(usize, Option<u32>)>> {
+fn read_setting_reply(message: &[u8], first_serial: u32) -> io::Result<Option<(usize, Option<u32>)>> {
     let header = dbus::parse_header(message)?;
     let index = (header.reply_serial)
         .and_then(|serial| serial.checked_sub(first_serial))
@@ -255,10 +245,7 @@ fn read_setting_reply(
         return Ok(None);
     };
     match header.kind {
-        METHOD_RETURN => Ok(Some((
-            index,
-            dbus::read_variant_number(message, header.body_at)?,
-        ))),
+        METHOD_RETURN => Ok(Some((index, dbus::read_variant_number(message, header.body_at)?))),
         ERROR => Ok(Some((index, None))),
         _ => Ok(None),
     }
@@ -272,12 +259,9 @@ fn read_setting_changed(message: &[u8]) -> io::Result<Option<(usize, u32)>> {
     }
     let (namespace, key_at) = dbus::read_text(message, header.body_at)?;
     let (key, value_at) = dbus::read_text(message, key_at)?;
-    let Some(index) = WATCHED
-        .iter()
-        .position(|&(watched_namespace, watched_key)| {
-            namespace == watched_namespace.as_bytes() && key == watched_key.as_bytes()
-        })
-    else {
+    let Some(index) = WATCHED.iter().position(|&(watched_namespace, watched_key)| {
+        namespace == watched_namespace.as_bytes() && key == watched_key.as_bytes()
+    }) else {
         return Ok(None);
     };
     Ok(dbus::read_variant_number(message, value_at)?.map(|value| (index, value)))
@@ -307,9 +291,7 @@ fn format_request_path(unique_name: &str, handle_token: &str) -> String {
 }
 
 fn build_response_match(serial: u32, path: &str) -> Vec<u8> {
-    let rule = format!(
-        "type='signal',interface='org.freedesktop.portal.Request',member='{RESPONSE}',path='{path}'"
-    );
+    let rule = format!("type='signal',interface='org.freedesktop.portal.Request',member='{RESPONSE}',path='{path}'");
     dbus::build_call(
         serial,
         dbus::BUS_NAME,
@@ -356,9 +338,8 @@ fn write_text_entry(body: &mut Vec<u8>, key: &str, value: &str) {
 
 fn read_response_code(message: &[u8], handle: &str) -> io::Result<Option<u32>> {
     let header = dbus::parse_header(message)?;
-    let is_response = header.kind == SIGNAL
-        && header.member.as_deref() == Some(RESPONSE)
-        && header.path.as_deref() == Some(handle);
+    let is_response =
+        header.kind == SIGNAL && header.member.as_deref() == Some(RESPONSE) && header.path.as_deref() == Some(handle);
     if !is_response {
         return Ok(None);
     }
@@ -431,13 +412,11 @@ mod tests {
     #[test]
     fn a_portal_reply_and_signal_give_their_setting_and_a_damaged_one_never_panics() {
         assert_eq!(
-            read_setting_reply(READ_ONE_REPLY, RECORDED_REPLY_SERIAL)
-                .expect("the reply the portal sent"),
+            read_setting_reply(READ_ONE_REPLY, RECORDED_REPLY_SERIAL).expect("the reply the portal sent"),
             Some((COLOR_SCHEME, Some(PREFER_DARK)))
         );
         assert_eq!(
-            read_setting_reply(READ_ONE_REPLY, RECORDED_REPLY_SERIAL + 1)
-                .expect("the reply the portal sent"),
+            read_setting_reply(READ_ONE_REPLY, RECORDED_REPLY_SERIAL + 1).expect("the reply the portal sent"),
             None
         );
         assert_eq!(
@@ -511,15 +490,8 @@ mod tests {
                 entries.push((String::from_utf8_lossy(key).into_owned(), value));
                 entry_at = entry_at.next_multiple_of(8);
             }
-            let expected = [
-                ("handle_token", "nak_7"),
-                ("ask", "0"),
-                ("activation_token", "token-1"),
-            ];
-            assert_eq!(
-                entries,
-                expected.map(|(key, value)| (key.to_owned(), value.to_owned()))
-            );
+            let expected = [("handle_token", "nak_7"), ("ask", "0"), ("activation_token", "token-1")];
+            assert_eq!(entries, expected.map(|(key, value)| (key.to_owned(), value.to_owned())));
         }
 
         let path = format_request_path(":1.42", "nak_3");
@@ -539,16 +511,10 @@ mod tests {
             message
         };
         for code in [RESPONSE_SUCCESS, RESPONSE_CANCELLED, 2] {
-            assert_eq!(
-                read_response_code(&response(&path, code), &path).unwrap(),
-                Some(code)
-            );
+            assert_eq!(read_response_code(&response(&path, code), &path).unwrap(), Some(code));
         }
         let other = format_request_path(":1.42", "nak_4");
-        assert_eq!(
-            read_response_code(&response(&other, 0), &path).unwrap(),
-            None
-        );
+        assert_eq!(read_response_code(&response(&other, 0), &path).unwrap(), None);
     }
 
     // Catches a read of the bus past its timeout that reaches the Console as a busy resource.

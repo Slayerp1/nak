@@ -1,10 +1,7 @@
-use super::{
-    HOST_HIDDEN, LayoutSolver, MAX_PX, is_hover_layer, is_overlay, is_sticky, is_top_layer,
-};
+use super::{HOST_HIDDEN, LayoutSolver, MAX_PX, is_hover_layer, is_overlay, is_sticky, is_top_layer};
 use crate::scroll::{HORIZONTAL, SCROLL_AXIS_BITS, VERTICAL};
 use nak_abi::element::{
-    ANCHOR_BLOCK_END, ANCHOR_INLINE_END, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y,
-    UiElement,
+    ANCHOR_BLOCK_END, ANCHOR_INLINE_END, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, UiElement,
 };
 
 const STICKY_AXIS_BITS: [u32; 2] = [
@@ -65,8 +62,7 @@ impl LayoutSolver {
             }
             let rect = self.get_node_rect(sticky_index);
             let span = [[rect.x, rect.w], [rect.y, rect.h]][other];
-            let overlaps =
-                span[0] < target_span[0] + target_span[1] && target_span[0] < span[0] + span[1];
+            let overlaps = span[0] < target_span[0] + target_span[1] && target_span[0] < span[0] + span[1];
             if !overlaps {
                 continue;
             }
@@ -87,11 +83,7 @@ impl LayoutSolver {
     #[inline(never)]
     pub(super) fn find_sticky_scrollers(&mut self) {
         let elements = self.frame.elements();
-        let last = self
-            .frame
-            .stickies
-            .last()
-            .map_or(0, |node| node.index as usize);
+        let last = self.frame.stickies.last().map_or(0, |node| node.index as usize);
         let nearest = &mut self.sticky_walk_indices;
         nearest.clear();
         nearest.resize(2 * (last + 1), 0);
@@ -99,12 +91,11 @@ impl LayoutSolver {
             let parent = elements[index].parent_idx as usize;
             let p_flags = elements[parent].layout_flags;
             for axis in [HORIZONTAL, VERTICAL] {
-                nearest[2 * index + axis] =
-                    if (p_flags & SCROLL_AXIS_BITS[axis]) != 0 || is_top_layer(p_flags) {
-                        parent as u32
-                    } else {
-                        nearest[2 * parent + axis]
-                    };
+                nearest[2 * index + axis] = if (p_flags & SCROLL_AXIS_BITS[axis]) != 0 || is_top_layer(p_flags) {
+                    parent as u32
+                } else {
+                    nearest[2 * parent + axis]
+                };
             }
         }
         for node in &mut self.frame.stickies {
@@ -228,8 +219,7 @@ impl LayoutSolver {
     // draws over the box and leaves the children where the padding puts them, and a sticky child starts there too
     fn calculate_sticky_port(&self, scroller: usize) -> [i32; 4] {
         let node = &self.scratch[scroller];
-        let [pad_top, pad_right, pad_bottom, pad_left] =
-            self.frame.elements()[scroller].padding.map(i32::from);
+        let [pad_top, pad_right, pad_bottom, pad_left] = self.frame.elements()[scroller].padding.map(i32::from);
         let [left, top] = [node.x + pad_left, node.y + pad_top];
         [
             left,

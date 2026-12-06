@@ -9,8 +9,7 @@ use nak_abi::wire::{CatalogEntry, parse_catalog};
 use nak_transport::verify_signed_manifest;
 
 use super::{
-    CatalogApp, Fetched, FetchedCatalog, LoadError, LoadPayload, LoadResult, PublisherChain,
-    WakeProxy, notify,
+    CatalogApp, Fetched, FetchedCatalog, LoadError, LoadPayload, LoadResult, PublisherChain, WakeProxy, notify,
 };
 
 const THREAD_NAME: &str = "nak-catalog";
@@ -29,8 +28,8 @@ pub(super) fn spawn_catalog_check(
     thread::Builder::new()
         .name(THREAD_NAME.to_owned())
         .spawn(move || {
-            let outcome = verify_catalog(&body, &publisher.id)
-                .map(|apps| Fetched::Catalog(FetchedCatalog { apps, publisher }));
+            let outcome =
+                verify_catalog(&body, &publisher.id).map(|apps| Fetched::Catalog(FetchedCatalog { apps, publisher }));
             let payload = LoadPayload::Load(outcome);
             notify(&results, &wake, LoadResult { ticket, payload });
         })
@@ -38,10 +37,7 @@ pub(super) fn spawn_catalog_check(
         .map_err(|error| LoadError::Io(error.to_string()))
 }
 
-fn verify_catalog(
-    body: &[u8],
-    publisher: &PublisherIdentity,
-) -> Result<Vec<CatalogApp>, LoadError> {
+fn verify_catalog(body: &[u8], publisher: &PublisherIdentity) -> Result<Vec<CatalogApp>, LoadError> {
     let refuse = |reason: String| LoadError::Protocol(format!("app catalog {reason}"));
     let catalog = parse_catalog(body).map_err(|error| refuse(format!("is invalid: {error:?}")))?;
     let mut apps = Vec::new();
@@ -51,18 +47,8 @@ fn verify_catalog(
             return Err(refuse("lists an app without a slug".to_owned()));
         }
         // @SECURITY A row shows a title and a description under a signature of the publisher that the connection proved
-        let identity = verify_signed_manifest(
-            &entry.header,
-            &entry.payload_hash,
-            entry.trailing_tlv,
-            entry.key_chain,
-        )
-        .map_err(|error| {
-            refuse(format!(
-                "entry {} fails its signature: {error:?}",
-                entry.slug
-            ))
-        })?;
+        let identity = verify_signed_manifest(&entry.header, &entry.payload_hash, entry.trailing_tlv, entry.key_chain)
+            .map_err(|error| refuse(format!("entry {} fails its signature: {error:?}", entry.slug)))?;
         if identity != *publisher {
             return Err(refuse(format!(
                 "entry {} is signed by another key than the server",

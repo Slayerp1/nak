@@ -34,16 +34,8 @@ pub(crate) fn play_job(data: &[u8]) {
             slug: "hello".to_owned(),
         },
         _ => {
-            let wire_op = if mode & 1 == 0 {
-                WIRE_OP_QUERY
-            } else {
-                WIRE_OP_ACTION
-            };
-            let flags = if mode & 16 == 0 {
-                0
-            } else {
-                SQE_DROP_ERROR_BODY
-            };
+            let wire_op = if mode & 1 == 0 { WIRE_OP_QUERY } else { WIRE_OP_ACTION };
+            let flags = if mode & 16 == 0 { 0 } else { SQE_DROP_ERROR_BODY };
             JobKind::from_request(Box::new(build_fuzz_request(wire_op, flags, recv_len)))
         }
     };
@@ -55,8 +47,7 @@ pub(crate) fn play_job(data: &[u8]) {
     let stream = StreamKey::Tcp(1);
     job.mark_sent(Sent { stream, is_early }, 10, Instant::now());
     let step = usize::from(chunk_seed % MAX_PIECE_LEN) + 1;
-    let is_valid_text =
-        (reply.get(RESPONSE_SIZE..)).is_some_and(|body| str::from_utf8(body).is_ok());
+    let is_valid_text = (reply.get(RESPONSE_SIZE..)).is_some_and(|body| str::from_utf8(body).is_ok());
     let mut fed = 0;
     for chunk in reply.chunks(step) {
         fed += chunk.len();

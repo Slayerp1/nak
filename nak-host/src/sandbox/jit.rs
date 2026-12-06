@@ -1,5 +1,7 @@
-//! Single pass `x86_64` JIT compiler that translates guest `.text` ahead of execution when a `NakInstance` is created.
-//! Isolates executable code from its read only instruction table behind a guard page, charges fuel per basic block, claims only memory faults inside the Arena reservation, and hands every exit to the interpreter at the exact guest `pc`.
+//! Single pass `x86_64` JIT compiler that translates guest `.text` ahead of execution when a `NakInstance` is
+//! created. Isolates executable code from its read only instruction table behind a guard page, charges fuel per
+//! basic block, claims only memory faults inside the Arena reservation, and hands every exit to the interpreter
+//! at the exact guest `pc`.
 
 use core::arch::naked_asm;
 use core::cell::Cell;
@@ -13,9 +15,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::interpreter::{
-    Cpu, OP_AUIPC, OP_BRANCH, OP_IMM, OP_JAL, OP_JALR, OP_LOAD, OP_LUI, OP_MISC_MEM, OP_REG,
-    OP_STORE, decode_opcode, find_target_index, funct3, funct7, imm_b, imm_i, imm_j, imm_s, imm_u,
-    rd, rs1, rs2,
+    Cpu, OP_AUIPC, OP_BRANCH, OP_IMM, OP_JAL, OP_JALR, OP_LOAD, OP_LUI, OP_MISC_MEM, OP_REG, OP_STORE, decode_opcode,
+    find_target_index, funct3, funct7, imm_b, imm_i, imm_j, imm_s, imm_u, rd, rs1, rs2,
 };
 use super::os::{self, native_code};
 use super::{CRASH_DIR, GuestFault, MmuSandbox, SandboxTrap, TOTAL_RESERVE_BYTES, VerifiedNak};
@@ -26,7 +27,8 @@ use x86_64::{Encoder, GuestRegister, HostRegister, PINNED_COUNT};
 
 mod x86_64;
 
-// @INVARIANT Every normal exit writes `eax` last, and a 32 bit write clears the upper half of `rax`, so the all ones value comes only from the fault handler
+// @INVARIANT Every normal exit writes `eax` last, and a 32 bit write clears the upper half of `rax`, so the all
+// ones value comes only from the fault handler
 pub(super) const FAULT_EXIT_PC: u64 = u64::MAX;
 const REGISTER_BLOCK_BYTES: usize = 128;
 const PAGE_BYTES: usize = OS_PAGE_SIZE as usize;
@@ -63,7 +65,9 @@ pub(super) struct NativeCode {
     signature    : [u8; 64],
 }
 
-// @SAFETY The code region behind `base` is owned by this value and by no other pointer, and a run sets `NATIVE_RUN` and reads `FAULT_ADDRESS` on the thread that calls it, so a move to another thread hands over the code with its fault state
+// @SAFETY The code region behind `base` is owned by this value and by no other pointer, and a run sets
+// `NATIVE_RUN` and reads `FAULT_ADDRESS` on the thread that calls it, so a move to another thread hands
+// over the code with its fault state
 unsafe impl Send for NativeCode {}
 
 impl NativeCode {
@@ -75,12 +79,7 @@ impl NativeCode {
         self.pinned_mask
     }
 
-    pub(super) fn rebuild(
-        &self,
-        words: &[u32],
-        entry_pc: u32,
-        ranking: &[usize],
-    ) -> io::Result<Self> {
+    pub(super) fn rebuild(&self, words: &[u32], entry_pc: u32, ranking: &[usize]) -> io::Result<Self> {
         Self::build_from_words(words, entry_pc, self.signature, ranking, self.static_ranks)
     }
 
@@ -90,13 +89,7 @@ impl NativeCode {
         ranking
     }
 
-    pub(super) fn call(
-        &self,
-        cpu: &mut Cpu,
-        mem: &mut MmuSandbox,
-        a0: u32,
-        fuel: u32,
-    ) -> Result<u32, GuestFault> {
+    pub(super) fn call(&self, cpu: &mut Cpu, mem: &mut MmuSandbox, a0: u32, fuel: u32) -> Result<u32, GuestFault> {
         cpu.reset_registers(mem, a0);
         let mut native_fuel = i64::from(fuel);
         let exit = self.run(&mut cpu.regs, &mut native_fuel, mem);
@@ -147,12 +140,7 @@ impl NativeCode {
             let mut native_fuel = i64::from(budget) - i64::from(entry.count);
             // @SECURITY `entry.code_offset` comes from the read-only jump table after checking
             // that `pc` is aligned inside `.text`, keeping mid-frame re-entry inside translated code
-            let exit = self.run_at(
-                &mut cpu.regs,
-                &mut native_fuel,
-                mem,
-                entry.code_offset as usize,
-            );
+            let exit = self.run_at(&mut cpu.regs, &mut native_fuel, mem, entry.code_offset as usize);
             if exit.pc == FAULT_EXIT_PC {
                 let adjusted_fuel = native_fuel + i64::from(frame_remaining - budget);
                 return self.recover_from_fault(cpu, mem, exit.fault_ip, adjusted_fuel, fuel);
@@ -210,9 +198,7 @@ impl NativeCode {
         static_ranks: [u8; 32],
     ) -> io::Result<Self> {
         if !native_code::install_fault_handler() {
-            return Err(io::Error::other(
-                "the native code fault handler is not installed",
-            ));
+            return Err(io::Error::other("the native code fault handler is not installed"));
         }
         let pinned_mask = calculate_pinned_mask(ranking);
         let entry = (entry_pc - ARENA_CODE_OFFSET) / 4;
@@ -239,7 +225,8 @@ impl NativeCode {
             static_ranks,
             signature,
         };
-        // @SAFETY Code and table stay inside the reservation just made, the code below `code_bytes` and the table from `table_offset`, with the guard page between them left reserved
+        // @SAFETY Code and table stay inside the reservation just made, the code below `code_bytes` and the table
+        // from `table_offset`, with the guard page between them left reserved
         unsafe {
             let base = native.base.as_ptr();
             os::commit_rw(base, code_bytes)?;
@@ -257,13 +244,7 @@ impl NativeCode {
         self.run_at(regs, fuel, mem, self.entry_offset)
     }
 
-    fn run_at(
-        &self,
-        regs: &mut [u32; 32],
-        fuel: &mut i64,
-        mem: &mut MmuSandbox,
-        target_offset: usize,
-    ) -> NativeExit {
+    fn run_at(&self, regs: &mut [u32; 32], fuel: &mut i64, mem: &mut MmuSandbox, target_offset: usize) -> NativeExit {
         let code_start = self.base.as_ptr().addr();
         NATIVE_RUN.set(Some(NativeRun {
             code_start,
@@ -271,8 +252,10 @@ impl NativeCode {
             reservation_start: mem.alloc_base.as_ptr().addr(),
             epilogue: code_start + self.epilogue,
         }));
-        // @SAFETY The region holds code that touches only the register block and the reservation of `mem`, and a fault in it returns through the epilogue while `NATIVE_RUN` is set
-        // @SAFETY `target_offset` is `entry_offset`, whose block charges its own fuel, or the `code_offset` of an instruction of the table whose `count` the caller has taken from `fuel`
+        // @SAFETY The region holds code that touches only the register block and the reservation of `mem`, and a
+        // fault in it returns through the epilogue while `NATIVE_RUN` is set
+        // @SAFETY `target_offset` is `entry_offset`, whose block charges its own fuel, or the `code_offset` of an
+        // instruction of the table whose `count` the caller has taken from `fuel`
         let exit = unsafe {
             enter_native_code(
                 regs,
@@ -286,7 +269,8 @@ impl NativeCode {
         exit
     }
 
-    // @INVARIANT Every exit has charged the whole block of `pc`, so adding back the instructions from `pc` to the block end gives the fuel left before `pc`
+    // @INVARIANT Every exit has charged the whole block of `pc`, so adding back the instructions from `pc` to the
+    // block end gives the fuel left before `pc`
     fn calculate_fuel_left(&self, pc: u32, native_fuel: i64) -> u32 {
         let count = self.get_table()[((pc - ARENA_CODE_OFFSET) / 4) as usize].count;
         u32::try_from(native_fuel + i64::from(count))
@@ -310,13 +294,7 @@ impl NativeCode {
                 return result;
             }
         }
-        abort_with_report(&self.format_crash_report(
-            mem,
-            cpu,
-            &regs_at_fault,
-            fault_ip,
-            native_fuel,
-        ))
+        abort_with_report(&self.format_crash_report(mem, cpu, &regs_at_fault, fault_ip, native_fuel))
     }
 
     fn format_crash_report(
@@ -338,9 +316,7 @@ impl NativeCode {
             .saturating_sub(REPORTED_CODE_BYTES / 2)
             .min(self.code_bytes - REPORTED_CODE_BYTES);
         // @SAFETY The window lies inside the committed code pages, which stay readable for the life of `self`
-        let code = unsafe {
-            core::slice::from_raw_parts(self.base.as_ptr().add(start), REPORTED_CODE_BYTES)
-        };
+        let code = unsafe { core::slice::from_raw_parts(self.base.as_ptr().add(start), REPORTED_CODE_BYTES) };
         let mut lines = vec![
             format!("nak {}", env!("CARGO_PKG_VERSION")),
             format!("os {} {}", env::consts::OS, env::consts::ARCH),
@@ -349,14 +325,8 @@ impl NativeCode {
                 "guest signature {}",
                 format_hex(&self.signature[..REPORTED_SIGNATURE_BYTES])
             ),
-            format!(
-                "pc {}",
-                pc.map_or("unknown".into(), |pc| format!("{pc:#010x}"))
-            ),
-            format!(
-                "word {}",
-                word.map_or("unknown".into(), |word| format!("{word:#010x}"))
-            ),
+            format!("pc {}", pc.map_or("unknown".into(), |pc| format!("{pc:#010x}"))),
+            format!("word {}", word.map_or("unknown".into(), |word| format!("{word:#010x}"))),
             format!(
                 "fault address {sign}{:#x} from the Arena base",
                 fault_offset.unsigned_abs()
@@ -370,11 +340,7 @@ impl NativeCode {
                 .zip(code.chunks(16))
                 .map(|(at, row)| format!("{at:#x} {}", format_hex(row))),
         );
-        lines.extend(
-            (0..)
-                .zip(regs_at_fault)
-                .map(|(x, value)| format!("x{x} {value:#010x}")),
-        );
+        lines.extend((0..).zip(regs_at_fault).map(|(x, value)| format!("x{x} {value:#010x}")));
         lines.join("\n")
     }
 
@@ -386,13 +352,9 @@ impl NativeCode {
     }
 
     fn get_table(&self) -> &[TableEntry] {
-        // @SAFETY `new` committed `table_len` entries at the page aligned `table_offset` and sealed them read only for the life of `self`
-        unsafe {
-            core::slice::from_raw_parts(
-                self.base.as_ptr().add(self.table_offset).cast(),
-                self.table_len,
-            )
-        }
+        // @SAFETY `new` committed `table_len` entries at the page aligned `table_offset` and sealed them read only
+        // for the life of `self`
+        unsafe { core::slice::from_raw_parts(self.base.as_ptr().add(self.table_offset).cast(), self.table_len) }
     }
 }
 
@@ -400,15 +362,12 @@ impl Drop for NativeCode {
     fn drop(&mut self) {
         // @SAFETY `base` and `len` are exactly the reservation of `new`, released once here
         let released = unsafe { os::release(self.base.as_ptr(), self.len) };
-        debug_assert!(
-            released,
-            "native code release failed: {}",
-            io::Error::last_os_error()
-        );
+        debug_assert!(released, "native code release failed: {}", io::Error::last_os_error());
     }
 }
 
-// @SECURITY A fault belongs to the guest only while `NATIVE_RUN` is set, with the instruction pointer inside the code region and the address inside the Arena reservation
+// @SECURITY A fault belongs to the guest only while `NATIVE_RUN` is set, with the instruction pointer inside the code
+// region and the address inside the Arena reservation
 // @SECURITY Every other fault goes to the next handler, so a host bug stays a crash of the host
 pub(super) fn claim_fault(ip: usize, addr: usize) -> Option<usize> {
     let run = NATIVE_RUN.get()?;
@@ -547,7 +506,8 @@ impl Translator {
             self.charges.push(Fixup { at, index });
             self.jump_to_exit_if(x86_64::LESS, index);
         }
-        // @INVARIANT Entries are pushed in pc order at growing positions, so `code_offset` never decreases and `partition_point` finds the instruction of a fault
+        // @INVARIANT Entries are pushed in pc order at growing positions, so `code_offset` never decreases and
+        // `partition_point` finds the instruction of a fault
         self.entries.push(TableEntry {
             code_offset: self.encoder.get_position() as u32,
             count: 0,
@@ -577,7 +537,8 @@ impl Translator {
         true
     }
 
-    // @INVARIANT The jalr of a joined pair still gets its code right after the jump, where a jalr from elsewhere lands through the table, so the entries stay in pc order
+    // @INVARIANT The jalr of a joined pair still gets its code right after the jump, where a jalr from elsewhere
+    // lands through the table, so the entries stay in pc order
     fn lower_auipc(&mut self, words: &[u32], index: u32, pc: u32) {
         let auipc = words[index as usize];
         let value = pc.wrapping_add(imm_u(auipc));
@@ -605,12 +566,10 @@ impl Translator {
         if funct3(insn) != 0 {
             return false;
         }
-        self.encoder
-            .copy(x86_64::ACCUMULATOR, self.registers[rs1(insn)]);
+        self.encoder.copy(x86_64::ACCUMULATOR, self.registers[rs1(insn)]);
         self.encoder
             .combine_immediate(x86_64::ACCUMULATOR, x86_64::ADD, imm_i(insn));
-        self.encoder
-            .combine_immediate(x86_64::ACCUMULATOR, x86_64::AND, !1);
+        self.encoder.combine_immediate(x86_64::ACCUMULATOR, x86_64::AND, !1);
         for at in self.encoder.check_jump_target(4 * self.code_len) {
             self.exits.push(Fixup { at, index });
         }
@@ -632,8 +591,7 @@ impl Translator {
             _ => return false,
         };
         let left = self.encoder.copy_unless_pinned(self.registers[rs1(insn)]);
-        self.encoder
-            .combine(left, x86_64::COMPARE, self.registers[rs2(insn)]);
+        self.encoder.combine(left, x86_64::COMPARE, self.registers[rs2(insn)]);
         match find_target_index(pc.wrapping_add(imm_b(insn)), self.code_len) {
             Some(target) => {
                 let at = self.encoder.jump_if(condition);
@@ -652,7 +610,8 @@ impl Translator {
             _ => return false,
         };
         let base = self.registers[rs1(insn)];
-        // @INVARIANT A faulting load writes no register, so a pinned rd keeps the value the interpreter sees before the instruction
+        // @INVARIANT A faulting load writes no register, so a pinned rd keeps the value the interpreter
+        // sees before the instruction
         let target = self.registers[rd(insn)].get_host();
         self.encoder.load(
             target.unwrap_or(x86_64::ACCUMULATOR),
@@ -728,9 +687,7 @@ impl Translator {
             (0x20, 0) => self.combine_in_place(insn, false, |encoder, target, operand| {
                 encoder.combine(target, x86_64::SUB, operand)
             }),
-            (0x00, 1) => self.compute(insn, |encoder| {
-                encoder.shift_by_register(x86_64::SHIFT_LEFT, source)
-            }),
+            (0x00, 1) => self.compute(insn, |encoder| encoder.shift_by_register(x86_64::SHIFT_LEFT, source)),
             (0x00, 2) => self.compute(insn, |encoder| {
                 encoder.combine(x86_64::ACCUMULATOR, x86_64::COMPARE, source);
                 encoder.set_if(x86_64::LESS);
@@ -742,9 +699,7 @@ impl Translator {
             (0x00, 4) => self.combine_in_place(insn, true, |encoder, target, operand| {
                 encoder.combine(target, x86_64::XOR, operand)
             }),
-            (0x00, 5) => self.compute(insn, |encoder| {
-                encoder.shift_by_register(x86_64::SHIFT_RIGHT, source)
-            }),
+            (0x00, 5) => self.compute(insn, |encoder| encoder.shift_by_register(x86_64::SHIFT_RIGHT, source)),
             (0x20, 5) => self.compute(insn, |encoder| {
                 encoder.shift_by_register(x86_64::SHIFT_RIGHT_ARITHMETIC, source);
             }),
@@ -754,9 +709,9 @@ impl Translator {
             (0x00, 7) => self.combine_in_place(insn, true, |encoder, target, operand| {
                 encoder.combine(target, x86_64::AND, operand)
             }),
-            (0x01, 0) => self.combine_in_place(insn, true, |encoder, target, operand| {
-                encoder.multiply(target, operand)
-            }),
+            (0x01, 0) => {
+                self.combine_in_place(insn, true, |encoder, target, operand| encoder.multiply(target, operand))
+            }
             (0x01, funct3) => self.compute(insn, |encoder| lower_m(encoder, funct3, source)),
             _ => return false,
         }
@@ -765,8 +720,7 @@ impl Translator {
 
     fn compute(&mut self, insn: u32, operation: impl FnOnce(&mut Encoder)) {
         if rd(insn) != 0 {
-            self.encoder
-                .copy(x86_64::ACCUMULATOR, self.registers[rs1(insn)]);
+            self.encoder.copy(x86_64::ACCUMULATOR, self.registers[rs1(insn)]);
             operation(&mut self.encoder);
             self.encoder.copy_from_accumulator(self.registers[rd(insn)]);
         }
@@ -785,7 +739,8 @@ impl Translator {
         }
     }
 
-    // @INVARIANT Copying rs1 into a pinned rd that is also rs2 would destroy rs2 before the operation reads it, so that shape takes rs1 as the operand of a commutative operation and goes through eax for sub
+    // @INVARIANT Copying rs1 into a pinned rd that is also rs2 would destroy rs2 before the operation reads it, so
+    // that shape takes rs1 as the operand of a commutative operation and goes through eax for sub
     fn combine_in_place(
         &mut self,
         insn: u32,
@@ -796,12 +751,10 @@ impl Translator {
         let [first, second] = [rs1, rs2].map(|x| self.registers[x]);
         let is_rs2_overwritten = rd == rs2 && rd != rs1;
         match self.registers[rd].get_host() {
-            Some(host) if is_rs2_overwritten && is_commutative => {
-                operation(&mut self.encoder, host, first)
+            Some(host) if is_rs2_overwritten && is_commutative => operation(&mut self.encoder, host, first),
+            Some(_) if is_rs2_overwritten => {
+                self.compute(insn, |encoder| operation(encoder, x86_64::ACCUMULATOR, second))
             }
-            Some(_) if is_rs2_overwritten => self.compute(insn, |encoder| {
-                operation(encoder, x86_64::ACCUMULATOR, second)
-            }),
             _ => self.compute_in_place(insn, |encoder, target| operation(encoder, target, second)),
         }
     }
@@ -848,14 +801,12 @@ impl Translator {
             if exit.index != stub_index {
                 stub_index = exit.index;
                 stub = self.encoder.get_position();
-                self.encoder
-                    .exit_at(ARENA_CODE_OFFSET + 4 * exit.index, self.epilogue);
+                self.encoder.exit_at(ARENA_CODE_OFFSET + 4 * exit.index, self.epilogue);
             }
             self.encoder.patch_relative(exit.at, stub);
         }
         for jump in &self.jumps {
-            self.encoder
-                .patch_relative(jump.at, self.labels[jump.index as usize]);
+            self.encoder.patch_relative(jump.at, self.labels[jump.index as usize]);
         }
         for charge in &self.charges {
             self.encoder
@@ -959,7 +910,8 @@ fn calculate_loop_weights(words: &[u32]) -> Vec<u64> {
         if insn & FRAME_SETUP_MASK == FRAME_SETUP {
             frames_end = index + 1;
         }
-        // @PERF With linker relaxation a tail call is a jal x0 back over the addi sp, sp, -N that sets up the frame of an earlier function
+        // @PERF With linker relaxation a tail call is a jal x0 back over the addi sp, sp, -N that sets up the
+        // frame of an earlier function
         let is_tail_call = |start: u32| decode_opcode(insn) == OP_JAL && start < frames_end;
         let start = find_loop_start(insn, index, code_len).filter(|&start| !is_tail_call(start));
         if let Some(start) = start {
@@ -1016,9 +968,7 @@ fn read_cpu_name() -> String {
         })
         .flat_map(u32::to_le_bytes)
         .collect();
-    String::from_utf8_lossy(&bytes)
-        .trim_matches(['\0', ' '])
-        .to_owned()
+    String::from_utf8_lossy(&bytes).trim_matches(['\0', ' ']).to_owned()
 }
 
 fn abort_with_report(report: &str) -> ! {
@@ -1044,12 +994,11 @@ fn abort_with_report(report: &str) -> ! {
 
 fn write_report(dir: &Path, file_name: &str, report: &str) -> Result<PathBuf, String> {
     let path = dir.join(file_name);
-    // @SECURITY The name is predictable inside a shared temp folder, so the report never follows a planted symlink or replaces a file
+    // @SECURITY The name is predictable inside a shared temp folder, so the report never follows a planted
+    // symlink or replaces a file
     restrict_dir_to_owner(DirBuilder::new().recursive(true))
         .create(dir)
-        .and_then(|()| {
-            restrict_file_to_owner(OpenOptions::new().write(true).create_new(true)).open(&path)
-        })
+        .and_then(|()| restrict_file_to_owner(OpenOptions::new().write(true).create_new(true)).open(&path))
         .and_then(|mut file| file.write_all(report.as_bytes()))
         .map_err(|error| format!("could not write the report to {}: {error}", path.display()))?;
     Ok(path)
@@ -1142,8 +1091,7 @@ mod tests {
     const SPECIAL_IMMEDIATES: [i32; 5] = [0, 1, -1, 2047, -2048];
     const PAIRED_AUIPC_IMMEDIATES: [u32; 4] = [0, 0, 1, 0xF_FFFF];
     const R_OPERATIONS: [Op; 18] = [
-        ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND, MUL, MULH, MULHSU, MULHU, DIV, DIVU, REM,
-        REMU,
+        ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND, MUL, MULH, MULHSU, MULHU, DIV, DIVU, REM, REMU,
     ];
     const I_OPERATIONS: [Op; 6] = [ADDI, SLTI, SLTIU, XORI, ORI, ANDI];
     const LOADS: [Op; 5] = [LB, LH, LW, LBU, LHU];
@@ -1193,14 +1141,9 @@ mod tests {
         };
         assert_eq!(
             run_program(&[NOP], 1).result,
-            fault(SandboxTrap::OutOfFuel {
-                instruction_limit: 1
-            })
+            fault(SandboxTrap::OutOfFuel { instruction_limit: 1 })
         );
-        assert_eq!(
-            run_program(&[NOP], 2).result,
-            fault(SandboxTrap::GuestPanic)
-        );
+        assert_eq!(run_program(&[NOP], 2).result, fault(SandboxTrap::GuestPanic));
     }
 
     #[test]
@@ -1211,15 +1154,13 @@ mod tests {
         }
     }
 
-    // Catches a weight that grows with every jump back around an instruction, which hands the pinned registers to a cold block that jumps back into a loop.
+    // Catches a weight that grows with every jump back around an instruction, which hands the pinned registers to a
+    // cold block that jumps back into a loop.
     #[test]
     fn an_instruction_inside_any_count_of_loops_weighs_the_same() {
         let words = [NOP, NOP, j(ZERO, -8), j(ZERO, -12), NOP];
         let inside = LOOP_WEIGHT;
-        assert_eq!(
-            calculate_loop_weights(&words),
-            [inside, inside, inside, inside, 1]
-        );
+        assert_eq!(calculate_loop_weights(&words), [inside, inside, inside, inside, 1]);
     }
 
     #[test]
@@ -1250,16 +1191,9 @@ mod tests {
     #[ignore]
     fn random_programs_agree_with_the_interpreter_for_the_whole_endurance_run() {
         let seconds = env::var(ENDURANCE_SECONDS_VARIABLE)
-            .map_or(DEFAULT_ENDURANCE_SECONDS, |value| {
-                value.parse().expect("whole seconds")
-            });
+            .map_or(DEFAULT_ENDURANCE_SECONDS, |value| value.parse().expect("whole seconds"));
         let first_seed = env::var(ENDURANCE_SEED_VARIABLE).map_or_else(
-            |_| {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos() as u64
-            },
+            |_| SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64,
             |value| value.parse().expect("a u64 seed"),
         );
         println!("endurance run from seed {first_seed} for {seconds} s");
@@ -1285,8 +1219,7 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_and_showcase_run_the_same_instructions_and_write_the_same_frame_arena_on_both_engines()
-     {
+    fn dashboard_and_showcase_run_the_same_instructions_and_write_the_same_frame_arena_on_both_engines() {
         build_guests();
         for name in ["dashboard", "showcase"] {
             let packed = nak_pack::pack(&read_guest_elf(name), &TEST_KEY).unwrap();
@@ -1414,11 +1347,7 @@ mod tests {
         let ranking = random.shuffle_registers();
         let native = NativeCode::build(&nak, move |_| ranking).unwrap();
         let mut native_fuel = i64::from(FUEL_CEILING);
-        let exit = native.run(
-            &mut [0; 32],
-            &mut native_fuel,
-            &mut MmuSandbox::new(&nak).unwrap(),
-        );
+        let exit = native.run(&mut [0; 32], &mut native_fuel, &mut MmuSandbox::new(&nak).unwrap());
         let index = match exit.pc {
             FAULT_EXIT_PC => native.find_fault_index(exit.fault_ip).unwrap(),
             pc => (pc as usize - ARENA_CODE_OFFSET as usize) / 4,
@@ -1438,17 +1367,14 @@ mod tests {
             )
         });
         let executed = (executed as u32).min(FUEL_CEILING);
-        let random_fuels: Vec<u32> = (0..RANDOM_FUELS)
-            .map(|_| random.draw_below(executed + 1))
-            .collect();
+        let random_fuels: Vec<u32> = (0..RANDOM_FUELS).map(|_| random.draw_below(executed + 1)).collect();
         let mut instructions = 0;
         for fuel in [0, 1, executed - 1, executed, FUEL_CEILING]
             .into_iter()
             .chain(random_fuels)
         {
             assert_eq!(
-                run_engine(&nak, fuel, |cpu, mem, a0, fuel| native
-                    .call(cpu, mem, a0, fuel)),
+                run_engine(&nak, fuel, |cpu, mem, a0, fuel| native.call(cpu, mem, a0, fuel)),
                 run_engine(&nak, fuel, Cpu::call),
                 "seed {seed} with fuel {fuel}"
             );
@@ -1460,8 +1386,7 @@ mod tests {
     fn generate_program(random: &mut Random) -> Vec<u32> {
         let len = PROLOGUE_WORDS + 4 + random.draw_below(MAX_BODY_WORDS - 4) + 1;
         let mut words = Vec::with_capacity(len as usize);
-        let l =
-            SectionLayout::from_header(&test_header(4 * len, RODATA_BYTES, DATA_BYTES)).unwrap();
+        let l = SectionLayout::from_header(&test_header(4 * len, RODATA_BYTES, DATA_BYTES)).unwrap();
         words.extend(li(GP, l.rodata_offset + RODATA_BYTES));
         words.extend(li(TP, l.data_offset + DATA_BYTES));
         for _ in 2..PROLOGUE_REGISTERS {
@@ -1511,10 +1436,7 @@ mod tests {
                     random.draw_register(),
                     draw_jump_offset(random, index, len),
                 )),
-                17 => words.push(j(
-                    random.pick(&[ZERO, RA, T0]),
-                    draw_jump_offset(random, index, len),
-                )),
+                17 => words.push(j(random.pick(&[ZERO, RA, T0]), draw_jump_offset(random, index, len))),
                 18 if words.len() + 2 < len as usize => {
                     let base = T0 + random.draw_below(5) as usize;
                     let target = random.draw_below(len + 2) as i32 - 1;
@@ -1547,10 +1469,7 @@ mod tests {
         }
     }
 
-    fn generate_access(
-        random: &mut Random,
-        build: impl FnOnce(&mut Random, usize, i32) -> u32,
-    ) -> u32 {
+    fn generate_access(random: &mut Random, build: impl FnOnce(&mut Random, usize, i32) -> u32) -> u32 {
         match random.draw_below(20) {
             0..=6 => {
                 let offset = -1 - random.draw_below(2048) as i32;
@@ -1607,12 +1526,7 @@ mod tests {
             let actual = translated.run_render(ctx, &[]);
             assert_eq!(actual, expected, "call {call}");
             assert!(
-                is_same_section(
-                    &interpreted,
-                    &translated,
-                    l.frame_arena_offset,
-                    l.frame_arena_size
-                ),
+                is_same_section(&interpreted, &translated, l.frame_arena_offset, l.frame_arena_size),
                 "call {call} leaves a different Frame Arena"
             );
         }
@@ -1622,12 +1536,7 @@ mod tests {
             l.data_offset,
             l.data_bss_size
         ));
-        assert!(is_same_section(
-            &interpreted,
-            &translated,
-            l.heap_offset,
-            l.heap_size
-        ));
+        assert!(is_same_section(&interpreted, &translated, l.heap_offset, l.heap_size));
     }
 
     fn compare_sliced_calls(nak: &VerifiedNak<'_>, native: &NativeCode, fuel: u32, slices: &[u32]) {
@@ -1638,18 +1547,10 @@ mod tests {
                     let mut taken = 0;
                     let actual = run_engine(nak, fuel, |cpu, mem, a0, fuel| {
                         let mut slice_remaining = carried;
-                        native.call_sampled(
-                            cpu,
-                            mem,
-                            a0,
-                            fuel,
-                            slice,
-                            &mut slice_remaining,
-                            |_, _, _| {
-                                taken += 1;
-                                taken <= stop_after
-                            },
-                        )
+                        native.call_sampled(cpu, mem, a0, fuel, slice, &mut slice_remaining, |_, _, _| {
+                            taken += 1;
+                            taken <= stop_after
+                        })
                     });
                     assert_eq!(
                         actual, expected,

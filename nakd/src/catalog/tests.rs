@@ -44,32 +44,16 @@ fn the_catalog_of_a_folder_lists_the_root_app_first_and_the_slugs_in_order() {
     for (entry, stem) in entries.iter().zip(["index", "alpha", "zeta"]) {
         let image = &images.iter().find(|(name, _)| *name == stem).unwrap().1;
         let payload = &image[size_of::<NakHeader>()..size_of::<NakHeader>() + 4];
-        assert_eq!(
-            entry.payload_hash,
-            <[u8; 32]>::from(Sha256::digest(payload)),
-            "{stem}"
-        );
+        assert_eq!(entry.payload_hash, <[u8; 32]>::from(Sha256::digest(payload)), "{stem}");
         assert_eq!(entry.image_size() as usize, image.len(), "{stem}");
     }
     assert_eq!(entries[0].title, Some("Home"));
     let expected_notices = if cfg!(unix) { 3 } else { 2 };
     assert_eq!(notices.len(), expected_notices, "{notices:?}");
-    assert!(
-        notices
-            .iter()
-            .any(|notice| notice.starts_with("Skipped broken.nak"))
-    );
-    assert!(
-        notices
-            .iter()
-            .any(|notice| notice.starts_with("Skipped Upper.nak"))
-    );
+    assert!(notices.iter().any(|notice| notice.starts_with("Skipped broken.nak")));
+    assert!(notices.iter().any(|notice| notice.starts_with("Skipped Upper.nak")));
     #[cfg(unix)]
-    assert!(
-        notices
-            .iter()
-            .any(|notice| notice.starts_with("Skipped aux.nak"))
-    );
+    assert!(notices.iter().any(|notice| notice.starts_with("Skipped aux.nak")));
 }
 
 #[test]
@@ -81,8 +65,7 @@ fn a_path_opens_the_app_of_its_first_segment_then_the_root_app() {
     }
     with_root.write("index.nak", &build_image(&PUBLISHER_KEY, None));
     let publisher = PublisherIdentity::unrotated(derive_pubkey(&PUBLISHER_KEY));
-    let load =
-        |dir: &TempDir| Catalog::load_folder(dir.path(), &publisher, &mut Vec::new()).unwrap();
+    let load = |dir: &TempDir| Catalog::load_folder(dir.path(), &publisher, &mut Vec::new()).unwrap();
     let (rooted, bare) = (load(&with_root), load(&without_root));
     let read = |catalog: &Catalog, path: &str| match catalog.route(path) {
         Route::App(app) => format!("app {:?}", app.slug),
@@ -111,10 +94,7 @@ fn a_symbol_table_of_another_build_stays_out_of_the_catalog() {
     dir.write("index.nak", &image);
     dir.write("index.sym", &build_symbols(&image));
     dir.write("stale.nak", &build_image(&PUBLISHER_KEY, Some("stale")));
-    dir.write(
-        "stale.sym",
-        &build_symbols(&build_image(&PUBLISHER_KEY, Some("Other"))),
-    );
+    dir.write("stale.sym", &build_symbols(&build_image(&PUBLISHER_KEY, Some("Other"))));
     let mut notices = Vec::new();
     let catalog = Catalog::load_folder(
         dir.path(),
@@ -128,9 +108,7 @@ fn a_symbol_table_of_another_build_stays_out_of_the_catalog() {
     );
     assert!(catalog.find_app(b"stale").unwrap().symbols.is_none());
     assert!(
-        notices
-            .iter()
-            .any(|notice| notice.starts_with("Skipped stale.sym")),
+        notices.iter().any(|notice| notice.starts_with("Skipped stale.sym")),
         "{notices:?}"
     );
 }

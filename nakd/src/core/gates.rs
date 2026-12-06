@@ -11,8 +11,8 @@ use std::time::Instant;
 use nak_abi::wire::TRANSPORT_ERR_BUSY;
 
 use crate::limits::{
-    BusyReason, IpCounters, IpKey, LineTicket, MemoryGuard, OpenFileGuard, PeerGuard, Refusal,
-    RouterJobSlot, SharedLimits, SocketAcquire, UPSTREAM_TIMEOUT, UpstreamSlot,
+    BusyReason, IpCounters, IpKey, LineTicket, MemoryGuard, OpenFileGuard, PeerGuard, Refusal, RouterJobSlot,
+    SharedLimits, SocketAcquire, UPSTREAM_TIMEOUT, UpstreamSlot,
 };
 use crate::router::{RouteBound, RouterStart};
 use crate::static_files::DiskRequest;
@@ -30,13 +30,7 @@ pub(crate) enum Gate {
 }
 
 impl Gate {
-    pub(crate) const ALL: [Self; GATE_COUNT] = [
-        Self::Read,
-        Self::Open,
-        Self::Start,
-        Self::Upstream,
-        Self::Body,
-    ];
+    pub(crate) const ALL: [Self; GATE_COUNT] = [Self::Read, Self::Open, Self::Start, Self::Upstream, Self::Body];
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
@@ -128,11 +122,7 @@ impl PeerGates {
                 Ok(pass) => return Ok(pass),
                 Err(refusal) => refusal,
             }
-        } else if ip.is_some_and(|ip| {
-            !jobs
-                .shared
-                .has_ip_room(gate, test.read_need(), ip, Ordering::Relaxed)
-        }) {
+        } else if ip.is_some_and(|ip| !jobs.shared.has_ip_room(gate, test.read_need(), ip, Ordering::Relaxed)) {
             Refusal::Address
         } else {
             Refusal::Server
@@ -160,14 +150,10 @@ impl PeerGates {
                 false
             }
             Some(Start::Router(start)) => {
-                self.start_job(
-                    exchanges, guard, target, stream_id, start, peer_ip, jobs, now,
-                );
+                self.start_job(exchanges, guard, target, stream_id, start, peer_ip, jobs, now);
                 false
             }
-            Some(Start::Upstream(start)) => {
-                self.start_upstream(exchanges, guard, target, stream_id, start, jobs, now)
-            }
+            Some(Start::Upstream(start)) => self.start_upstream(exchanges, guard, target, stream_id, start, jobs, now),
             None => true,
         }
     }
@@ -288,8 +274,7 @@ impl PeerGates {
         });
         match arrival {
             Ok(Some(slot)) => {
-                exchange.body_flow =
-                    BodyFlow::Upstream(jobs.upstreams.open(*start, target, slot, now));
+                exchange.body_flow = BodyFlow::Upstream(jobs.upstreams.open(*start, target, slot, now));
                 false
             }
             Ok(None) => {
@@ -319,15 +304,11 @@ pub(super) fn try_pass(
     match test {
         AskTest::Read => shared.passes_memory_gates(ip).map(|()| GatePass::Read),
         AskTest::Open => shared.try_acquire_file(ip).map(GatePass::File),
-        AskTest::Start(bound) => shared
-            .try_acquire_router_job(ip, bound.bytes())
-            .map(GatePass::Job),
-        AskTest::Upstream { is_stream } => {
-            acquire_socket(shared, ip, *is_stream).map(|slot| match slot {
-                Some(slot) => GatePass::Socket(slot),
-                None => GatePass::StreamShareFull,
-            })
-        }
+        AskTest::Start(bound) => shared.try_acquire_router_job(ip, bound.bytes()).map(GatePass::Job),
+        AskTest::Upstream { is_stream } => acquire_socket(shared, ip, *is_stream).map(|slot| match slot {
+            Some(slot) => GatePass::Socket(slot),
+            None => GatePass::StreamShareFull,
+        }),
         AskTest::Body { need } => shared.try_reserve_body(ip, *need).map(GatePass::Body),
     }
 }

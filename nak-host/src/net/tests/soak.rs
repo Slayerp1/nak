@@ -39,8 +39,7 @@ fn a_soak_over_loopback_ends_every_request_once_and_runs_every_action_at_most_on
     let runs = Arc::new(Mutex::new(HashMap::<Bytes, u32>::new()));
     let started_orphans = Arc::new(AtomicUsize::new(0));
     let router = build_router(&runs, &started_orphans);
-    let server =
-        LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
+    let server = LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
     let remote = server.parse_link("/");
     let mut seed = SEED;
     let mut next_ticket = 1;
@@ -161,10 +160,7 @@ impl Soak {
         waiting.sort_unstable();
         let ticket = waiting[self.draw(waiting.len() as u64) as usize];
         self.net.cancel(ticket);
-        self.tickets
-            .get_mut(&ticket)
-            .expect("listed above")
-            .is_stopped = true;
+        self.tickets.get_mut(&ticket).expect("listed above").is_stopped = true;
     }
 
     fn drop_instance(&mut self) {
@@ -181,9 +177,8 @@ impl Soak {
         };
         let rest: Vec<LoadResult> = self.loads.try_iter().collect();
         for result in [first].into_iter().chain(rest) {
-            let kept = (self.tickets.get_mut(&result.ticket)).unwrap_or_else(|| {
-                panic!("a result of ticket {} that was not sent", result.ticket)
-            });
+            let kept = (self.tickets.get_mut(&result.ticket))
+                .unwrap_or_else(|| panic!("a result of ticket {} that was not sent", result.ticket));
             let LoadPayload::Call(call) = result.payload else {
                 panic!("a call ends with the result of a call");
             };
@@ -220,21 +215,14 @@ struct Ticket {
     endings: u32,
 }
 
-fn build_router(
-    runs: &Arc<Mutex<HashMap<Bytes, u32>>>,
-    started_orphans: &Arc<AtomicUsize>,
-) -> Router {
+fn build_router(runs: &Arc<Mutex<HashMap<Bytes, u32>>>, started_orphans: &Arc<AtomicUsize>) -> Router {
     let counted = Arc::clone(runs);
     let counted_orphans = Arc::clone(runs);
     let started = Arc::clone(started_orphans);
     Router::new()
         .query("/q", |request| Ok(Reply::bytes(request.body().clone())))
         .action("/a", move |request| {
-            *counted
-                .lock()
-                .unwrap()
-                .entry(request.body().clone())
-                .or_default() += 1;
+            *counted.lock().unwrap().entry(request.body().clone()).or_default() += 1;
             Ok(Reply::bytes(Bytes::new()))
         })
         .action("/orphan", move |request| {
@@ -266,12 +254,7 @@ fn build_router(
 
 // Sends actions that the server holds, drops their instance so they stay as orphans, and drops the client, whose network
 // thread stops once the orphans are answered
-fn stop_with_orphans(
-    net: NetClient,
-    remote: &RemoteAddress,
-    tickets: Range<u64>,
-    started_orphans: &AtomicUsize,
-) {
+fn stop_with_orphans(net: NetClient, remote: &RemoteAddress, tickets: Range<u64>, started_orphans: &AtomicUsize) {
     for ticket in tickets {
         let request = CallRequest {
             wire_op: WIRE_OP_ACTION,
@@ -290,10 +273,7 @@ fn stop_with_orphans(
     }
     let ends_at = Instant::now() + STOP_WAIT;
     while started_orphans.load(Ordering::SeqCst) < ORPHANS as usize {
-        assert!(
-            Instant::now() < ends_at,
-            "the orphan actions did not reach the server"
-        );
+        assert!(Instant::now() < ends_at, "the orphan actions did not reach the server");
         thread::yield_now();
     }
     net.drop_instance(ORPHAN_INSTANCE);

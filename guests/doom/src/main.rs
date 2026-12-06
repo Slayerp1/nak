@@ -7,9 +7,8 @@ use core::mem;
 use core::slice;
 
 use nak_sdk::{
-    EVENT_KEY_DOWN, FRAME_INPUT_HAS_CAPTURE, Frame, MB, POINTER_BUTTON_PRIMARY,
-    POINTER_BUTTON_SECONDARY, SUBPX_PER_UNIT, Style, Tone, Ui, Variant, WHEEL_UNIT_PIXEL, id, key,
-    nak_main,
+    EVENT_KEY_DOWN, FRAME_INPUT_HAS_CAPTURE, Frame, MB, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY,
+    SUBPX_PER_UNIT, Style, Tone, Ui, Variant, WHEEL_UNIT_PIXEL, id, key, nak_main,
 };
 
 mod libc;
@@ -242,10 +241,7 @@ pub extern "C" fn DG_SetWindowTitle(_title: *const c_char) {}
 #[unsafe(no_mangle)]
 pub extern "C" fn DG_GetTicksMs() -> u32 {
     let clock = unsafe { &*CLOCK.as_ptr() };
-    clock
-        .now_ms
-        .wrapping_add(clock.slept_ms)
-        .wrapping_add(CLOCK_BASE_MS)
+    clock.now_ms.wrapping_add(clock.slept_ms).wrapping_add(CLOCK_BASE_MS)
 }
 
 #[unsafe(no_mangle)]
@@ -313,8 +309,7 @@ fn render(frame: &Frame, ui: &mut Ui) {
         }
     }
     let drawn_frames = unsafe { (*SCREEN.as_ptr()).drawn_frames };
-    game.draw_rate
-        .record_frames(frame.timestamp_us(), drawn_frames);
+    game.draw_rate.record_frames(frame.timestamp_us(), drawn_frames);
     write_page(frame, ui, game);
     if game.stop.is_none() {
         if game.timedemo.is_some() || game.owes_display || game.wheel.is_pending() {
@@ -340,7 +335,8 @@ unsafe fn advance_game(game: &mut Game, frame: &Frame) -> Option<()> {
         let has_capture = frame.input_flags() & FRAME_INPUT_HAS_CAPTURE != 0;
         let motion_x = read_input(game, frame, is_naming_save, has_capture);
         let held = calculate_held_buttons(game, frame, has_capture);
-        // @INVARIANT While a save is named the buttons keep only Enter, Esc and Backspace, and the restricted value is the one kept, so a W held at the start sends its keyup and the end sends no keyup without its keydown
+        // @INVARIANT While a save is named the buttons keep only Enter, Esc and Backspace, and the restricted value is
+        // the one kept, so a W held at the start sends its keyup and the end sends no keyup without its keydown
         let buttons = if is_naming_save {
             held & SAVE_NAMING_BUTTONS
         } else {
@@ -386,7 +382,8 @@ unsafe fn advance_game(game: &mut Game, frame: &Frame) -> Option<()> {
             return run_doom(I_FinishUpdate);
         }
         run_doom(I_StartFrame)?;
-        // @INVARIANT G_Responder assigns the mouse motion, so the motion of every call since the last tic reaches DOOM as one event, and angleturn is a short that the limit keeps from wrapping
+        // @INVARIANT G_Responder assigns the mouse motion, so the motion of every call since the last tic
+        // reaches DOOM as one event, and angleturn is a short that the limit keeps from wrapping
         if gamestate == GS_LEVEL && menuactive == 0 {
             let turn = motion_x / MOUSE_TURN_DENOMINATOR;
             game.motion_x = motion_x % MOUSE_TURN_DENOMINATOR;
@@ -402,14 +399,16 @@ unsafe fn advance_game(game: &mut Game, frame: &Frame) -> Option<()> {
         }
         mem::swap(&mut game.due_keyups, &mut game.pending_keyups);
         run_doom(TryRunTics)?;
-        // A demo that ran to its end sets advancedemo, and the next RunTic would clear the deferred demo and show the next page, so a running Timedemo takes the advance back and replays the first demo until Stop
+        // A demo that ran to its end sets advancedemo, and the next RunTic would clear the deferred demo and show the
+        // next page, so a running Timedemo takes the advance back and replays the first demo until Stop
         if demoplayback == 0 && advancedemo != 0 && game.timedemo.is_some() {
             advancedemo = 0;
             G_DeferedPlayDemo(FIRST_DEMO.as_ptr().cast_mut());
         } else if demoplayback == 0 {
             end_timedemo(game, frame.timestamp_us());
         }
-        // A tic that opened a file saved, loaded or listed the saved games, and its drawing waits for the next render so the two costs never share one fuel budget
+        // A tic that opened a file saved, loaded or listed the saved games, and its drawing waits for the
+        // next render so the two costs never share one fuel budget
         if libc::take_file_opened() {
             precache = 1;
             game.owes_display = true;
@@ -431,7 +430,8 @@ unsafe fn draw_tic(game: &mut Game) -> Option<()> {
             }
             return run_doom(D_Display);
         }
-        // With wipegamestate already equal to gamestate D_Display draws the new scene without a wipe, and the held picture keeps the old scene on screen until the melt starts in the next tic
+        // With wipegamestate already equal to gamestate D_Display draws the new scene without a wipe, and the held
+        // picture keeps the old scene on screen until the melt starts in the next tic
         run_doom(nak_doom_start_wipe)?;
         wipegamestate = gamestate;
         (*SCREEN.as_ptr()).holds_picture = true;
@@ -443,7 +443,8 @@ unsafe fn draw_tic(game: &mut Game) -> Option<()> {
     }
 }
 
-// singletics makes TryRunTics build and run one tic in every call whatever the clock reads, and after the run NetUpdate builds at most three tics for the time the run took, so the run never moves the clock of DOOM
+// singletics makes TryRunTics build and run one tic in every call whatever the clock reads, and after the run
+// NetUpdate builds at most three tics for the time the run took, so the run never moves the clock of DOOM
 unsafe fn switch_timedemo(game: &mut Game, now_us: u64) {
     if game.timedemo.is_some() {
         unsafe { end_timedemo(game, now_us) };
@@ -540,14 +541,8 @@ unsafe fn queue_typed_keys(game: &mut Game, typed: &str) {
     let keys = unsafe { &mut *KEYS.as_ptr() };
     let typed = typed.bytes().filter(u8::is_ascii);
     for key in typed.map(|byte| byte.to_ascii_lowercase()) {
-        keys.push(KeyEvent {
-            key,
-            is_pressed: true,
-        });
-        game.pending_keyups.push(KeyEvent {
-            key,
-            is_pressed: false,
-        });
+        keys.push(KeyEvent { key, is_pressed: true });
+        game.pending_keyups.push(KeyEvent { key, is_pressed: false });
     }
 }
 
@@ -584,11 +579,7 @@ fn write_page(frame: &Frame, ui: &mut Ui, game: &Game) {
     ui.container(page, |ui| {
         match game.stop {
             None => {
-                let picture = Style::new()
-                    .w(picture_w)
-                    .h(picture_h)
-                    .fit_fill()
-                    .pixelated();
+                let picture = Style::new().w(picture_w).h(picture_h).fit_fill().pixelated();
                 let pixels = unsafe { &(*SCREEN.as_ptr()).pixels };
                 ui.pixels(picture, pixels, SCREEN_WIDTH, SCREEN_HEIGHT);
             }
@@ -623,9 +614,7 @@ fn write_stop_card(ui: &mut Ui, stop: Stop, width: u16, height: u16) {
             }
             Stop::Error => {
                 ui.text(line.font_size(CARD_TITLE_FONT_SIZE), ERROR_TITLE);
-                let message = line
-                    .font_size(CARD_MESSAGE_FONT_SIZE)
-                    .text_color(theme.text_muted);
+                let message = line.font_size(CARD_MESSAGE_FONT_SIZE).text_color(theme.text_muted);
                 ui.text(message, libc::get_stop_message());
             }
         }
@@ -669,22 +658,13 @@ fn write_hud(frame: &Frame, ui: &mut Ui, hud: &HudForm, width: u16, game: &Game)
         if !is_player_game {
             write_timedemo_controls(ui, hud, game);
         }
-        let counter = Style::new()
-            .font_size(hud.counter_font_size)
-            .text_color(theme.primary);
+        let counter = Style::new().font_size(hud.counter_font_size).text_color(theme.primary);
         let draws_per_second = game.draw_rate.draws_per_second;
         ui.text(counter, ("DOOM ", draws_per_second, " fps"));
     });
 }
 
-fn write_level_stats(
-    ui: &mut Ui,
-    hud: &HudForm,
-    text: Style,
-    spacer: Style,
-    stats: &DoomHud,
-    level_title: &str,
-) {
+fn write_level_stats(ui: &mut Ui, hud: &HudForm, text: Style, spacer: Style, stats: &DoomHud, level_title: &str) {
     if hud.shows_title {
         ui.text(text, level_title);
     }
@@ -702,9 +682,7 @@ fn write_level_stats(
 }
 
 fn read_level_title(stats: &DoomHud) -> &'static str {
-    unsafe { CStr::from_ptr(stats.title) }
-        .to_str()
-        .unwrap_or_default()
+    unsafe { CStr::from_ptr(stats.title) }.to_str().unwrap_or_default()
 }
 
 fn write_count_badge(ui: &mut Ui, hud: &HudForm, label: &str, count: c_int, total: c_int) {
@@ -746,7 +724,8 @@ fn style_hud_badge(ui: &Ui, hud: &HudForm, tone: Tone) -> Style {
 
 struct Global<T>(UnsafeCell<T>);
 
-// @SAFETY The guest runs on one thread. A reference from as_ptr lives either between two calls into the C code or inside one DG_ callback, so no two of them overlap
+// @SAFETY The guest runs on one thread. A reference from as_ptr lives either between two calls into the C code or
+// inside one DG_ callback, so no two of them overlap
 unsafe impl<T> Sync for Global<T> {}
 
 impl<T> Global<T> {

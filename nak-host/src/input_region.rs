@@ -8,10 +8,9 @@ use std::mem;
 use crate::view::GuestNet;
 use nak_abi::ABI_VERSION;
 use nak_abi::event::{
-    DismissedEvent, EVENT_DISMISSED, EVENT_ENVIRONMENT, EVENT_KEY_DOWN, EVENT_KEY_UP,
-    EVENT_POINTER, EVENT_TEXT_COMMITTED, EVENT_WHEEL, EnvironmentEvent, InputEvent, KeyEvent,
-    POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP, PointerEvent, TextCommittedEvent,
-    WheelEvent,
+    DismissedEvent, EVENT_DISMISSED, EVENT_ENVIRONMENT, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_POINTER,
+    EVENT_TEXT_COMMITTED, EVENT_WHEEL, EnvironmentEvent, InputEvent, KeyEvent, POINTER_ACTION_DOWN,
+    POINTER_ACTION_MOVE, POINTER_ACTION_UP, PointerEvent, TextCommittedEvent, WheelEvent,
 };
 use nak_abi::frame::{FrameContext, HOST_INPUT_ALIGN, TextSplice, WatchEntry};
 use nak_abi::queue::Cqe;
@@ -57,13 +56,7 @@ pub struct InputQueue {
 impl InputQueue {
     /// Queues a press of the key at `scancode` and marks it held, or a repeat of a key this View holds, and returns whether
     /// it queued one.
-    pub fn press_key(
-        &mut self,
-        scancode: u8,
-        logical_key: u32,
-        is_repeat: bool,
-        modifiers: u16,
-    ) -> bool {
+    pub fn press_key(&mut self, scancode: u8, logical_key: u32, is_repeat: bool, modifiers: u16) -> bool {
         let word = &mut self.scancodes_down[usize::from(scancode / 64)];
         let bit = 1 << (scancode % 64);
         if is_repeat && *word & bit == 0 {
@@ -76,13 +69,7 @@ impl InputQueue {
             logical_key,
             ..KeyEvent::default()
         };
-        self.push(
-            EVENT_KEY_DOWN,
-            modifiers,
-            bytemuck::cast(key),
-            String::new(),
-            true,
-        );
+        self.push(EVENT_KEY_DOWN, modifiers, bytemuck::cast(key), String::new(), true);
         true
     }
 
@@ -157,17 +144,13 @@ impl InputQueue {
     /// Puts the environment ahead of every queued event, for the first frame of a guest, and drops an environment that
     /// waits.
     pub fn push_environment_first(&mut self, environment: &HostEnvironment) {
-        self.events
-            .retain(|queued| queued.event.kind != EVENT_ENVIRONMENT);
+        self.events.retain(|queued| queued.event.kind != EVENT_ENVIRONMENT);
         self.events.push_front(build_environment_event(environment));
     }
 
     /// Puts one waking `EVENT_DISMISSED` for each id ahead of every queued event, in the order of `ids`, so the events of
     /// the top layers a press closed never wait behind the events of that press.
-    pub fn push_dismissed(
-        &mut self,
-        ids: impl IntoIterator<Item = u64, IntoIter: DoubleEndedIterator>,
-    ) {
+    pub fn push_dismissed(&mut self, ids: impl IntoIterator<Item = u64, IntoIter: DoubleEndedIterator>) {
         for id in ids.into_iter().rev() {
             let payload = DismissedEvent {
                 id_low: id as u32,
@@ -190,8 +173,7 @@ impl InputQueue {
     // @INVARIANT A queue holds one environment at most, so a guest that runs rarely reads only the latest one
     pub fn push_environment(&mut self, environment: &HostEnvironment) {
         let queued = build_environment_event(environment);
-        let waiting =
-            (self.events.iter_mut()).find(|waiting| waiting.event.kind == EVENT_ENVIRONMENT);
+        let waiting = (self.events.iter_mut()).find(|waiting| waiting.event.kind == EVENT_ENVIRONMENT);
         match waiting {
             Some(waiting) => *waiting = queued,
             None => self.events.push_back(queued),
@@ -208,13 +190,7 @@ impl InputQueue {
             scancode: scancode.into(),
             ..KeyEvent::default()
         };
-        self.push(
-            EVENT_KEY_UP,
-            modifiers,
-            bytemuck::cast(key),
-            String::new(),
-            true,
-        );
+        self.push(EVENT_KEY_UP, modifiers, bytemuck::cast(key), String::new(), true);
     }
 
     fn push(&mut self, kind: u16, modifiers: u16, payload: [u32; 7], text: String, wakes: bool) {
@@ -234,8 +210,7 @@ impl InputQueue {
 /// route of `route_len` bytes, so `MIN_EVENT_ROOM` bytes stay for the events.
 pub fn calculate_max_inserted(budget: u32, watch_count: usize, route_len: usize) -> usize {
     let route_bytes = (route_len as u32).next_multiple_of(HOST_INPUT_ALIGN);
-    let taken =
-        SPLICE_BYTES + WATCH_ENTRY_BYTES * watch_count as u32 + route_bytes + MIN_EVENT_ROOM;
+    let taken = SPLICE_BYTES + WATCH_ENTRY_BYTES * watch_count as u32 + route_bytes + MIN_EVENT_ROOM;
     let room = budget.saturating_sub(taken);
     (room & !(HOST_INPUT_ALIGN - 1)) as usize
 }
@@ -356,11 +331,7 @@ pub fn write_input_region(
         input_base + splice_bytes + watch_bytes
     };
     context.route_len = route.len() as u32;
-    context.cqe_offset = if cqe_count == 0 {
-        0
-    } else {
-        input_base + fixed_bytes
-    };
+    context.cqe_offset = if cqe_count == 0 { 0 } else { input_base + fixed_bytes };
     context.cqe_count = cqe_count;
     context.events_offset = if events.is_empty() { 0 } else { events_offset };
     context.events_count = events.len() as u32;
@@ -385,9 +356,9 @@ fn count_drained_completions(completions: &VecDeque<Completion>, max_count: usiz
 fn is_key_or_button(event: &InputEvent) -> bool {
     match event.kind {
         EVENT_KEY_DOWN | EVENT_KEY_UP => true,
-        EVENT_POINTER => event.pointer().is_some_and(|pointer| {
-            matches!(pointer.action, POINTER_ACTION_DOWN | POINTER_ACTION_UP)
-        }),
+        EVENT_POINTER => event
+            .pointer()
+            .is_some_and(|pointer| matches!(pointer.action, POINTER_ACTION_DOWN | POINTER_ACTION_UP)),
         _ => false,
     }
 }
@@ -456,10 +427,7 @@ mod tests {
             .map(|queued| queued.event.pointer().unwrap())
             .map(|pointer| [pointer.x_subpx, pointer.delta_x, i32::from(pointer.action)])
             .collect();
-        assert_eq!(
-            pointers,
-            [[5, i32::MAX, 0], [1, 1, 0], [0, 0, 1], [2, 2, 0]]
-        );
+        assert_eq!(pointers, [[5, i32::MAX, 0], [1, 1, 0], [0, 0, 1], [2, 2, 0]]);
         assert!(queue.has_waking_events());
     }
 
@@ -477,9 +445,7 @@ mod tests {
             .collect();
         assert_eq!(first, [Some(0x1_0000_0002), Some(3)]);
         assert_eq!(queue.events[2].event.kind, EVENT_KEY_DOWN);
-        queue
-            .events
-            .retain(|queued| queued.event.kind == EVENT_DISMISSED);
+        queue.events.retain(|queued| queued.event.kind == EVENT_DISMISSED);
         assert!(queue.has_waking_events());
     }
 
@@ -497,11 +463,7 @@ mod tests {
         assert!(queue.release_all_keys(0));
         assert!(!queue.release_all_keys(0));
         assert_eq!(queue.scancodes_down, [0; 4]);
-        let kinds: Vec<_> = queue
-            .events
-            .iter()
-            .map(|queued| queued.event.kind)
-            .collect();
+        let kinds: Vec<_> = queue.events.iter().map(|queued| queued.event.kind).collect();
         assert_eq!(kinds[2..], [EVENT_KEY_UP, EVENT_KEY_UP]);
         queue.events.clear();
         queue.push_pointer(PointerEvent::default(), 0, false);
@@ -583,10 +545,7 @@ mod tests {
         let mut context = FrameContext::default();
         let mut out = Vec::new();
         let route = "/r";
-        let write = |net: &mut GuestNet,
-                     queue: &mut InputQueue,
-                     context: &mut FrameContext,
-                     out: &mut Vec<u8>| {
+        let write = |net: &mut GuestNet, queue: &mut InputQueue, context: &mut FrameContext, out: &mut Vec<u8>| {
             write_input_region(
                 None,
                 &[],
@@ -615,10 +574,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let first = written(&context, &out);
-        assert_eq!(
-            first,
-            (1..=u64::from(context.cqe_count)).collect::<Vec<_>>()
-        );
+        assert_eq!(first, (1..=u64::from(context.cqe_count)).collect::<Vec<_>>());
         write(&mut net, &mut queue, &mut context, &mut out);
         let second = written(&context, &out);
         assert_eq!(second[0], first.len() as u64 + 1);
@@ -633,8 +589,7 @@ mod tests {
     // region where the guest reads addresses, an event that fits without room for its text, and a long text cut inside a
     // character or dropped where its rest should wait for the next frame.
     #[test]
-    fn the_region_holds_the_splice_the_watches_the_route_then_the_events_that_fit_then_their_texts()
-    {
+    fn the_region_holds_the_splice_the_watches_the_route_then_the_events_that_fit_then_their_texts() {
         let mut queue = InputQueue::default();
         queue.push_text("ab", 0);
         let long_text = "αβγδεζηθικλμνξοπρστυφχψω".repeat(4);

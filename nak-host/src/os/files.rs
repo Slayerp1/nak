@@ -24,10 +24,8 @@ pub fn open_external_url(
 ) -> Result<(), String> {
     // @SECURITY The verb open of the shell also runs programs and opens paths, so only an address of the two schemes in
     // printable ASCII reaches it
-    let is_address = [WEB_SCHEME, MAIL_SCHEME]
-        .iter()
-        .any(|scheme| url.starts_with(scheme))
-        && url.bytes().all(is_printable_ascii);
+    let is_address =
+        [WEB_SCHEME, MAIL_SCHEME].iter().any(|scheme| url.starts_with(scheme)) && url.bytes().all(is_printable_ascii);
     if !is_address {
         return Err(format!(
             "cannot open {url:?}, which is not an address of the web or of mail"
@@ -57,12 +55,7 @@ enum LauncherOutcome {
 // launcher that did not start or that lacked a tool lets the next one try, since any other end may follow a handler that
 // already opened a window
 #[cfg(any(target_os = "linux", test))]
-fn judge_launcher(
-    launcher: &str,
-    url: &str,
-    outcome: LauncherOutcome,
-    is_last: bool,
-) -> Option<Result<(), String>> {
+fn judge_launcher(launcher: &str, url: &str, outcome: LauncherOutcome, is_last: bool) -> Option<Result<(), String>> {
     let error = match outcome {
         LauncherOutcome::Exited(0) => return Some(Ok(())),
         LauncherOutcome::NotStarted(_) | LauncherOutcome::Exited(MISSING_TOOL_EXIT) if !is_last => {
@@ -88,8 +81,8 @@ mod os {
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
     };
     use windows_sys::Win32::UI::Shell::{
-        SEE_MASK_FLAG_LOG_USAGE, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
-        ShellExecuteExW, ShellExecuteW,
+        SEE_MASK_FLAG_LOG_USAGE, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+        ShellExecuteW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -225,9 +218,7 @@ mod os {
         let mut opener = Command::new(FILE_OPENER)
             .arg(path)
             .spawn()
-            .map_err(|error| {
-                format!("cannot open {} with {FILE_OPENER}: {error}", path.display())
-            })?;
+            .map_err(|error| format!("cannot open {} with {FILE_OPENER}: {error}", path.display()))?;
         thread::spawn(move || opener.wait());
         Ok(())
     }
@@ -272,19 +263,14 @@ mod os {
                 command.env(ACTIVATION_TOKEN_VARIABLE, token);
             }
             let outcome = match command.status() {
-                Ok(status) => status
-                    .code()
-                    .map_or(LauncherOutcome::Signaled, LauncherOutcome::Exited),
+                Ok(status) => status.code().map_or(LauncherOutcome::Signaled, LauncherOutcome::Exited),
                 Err(error) => LauncherOutcome::NotStarted(error.to_string()),
             };
-            if let Some(result) = judge_launcher(launcher, url, outcome, at + 1 == launchers.len())
-            {
+            if let Some(result) = judge_launcher(launcher, url, outcome, at + 1 == launchers.len()) {
                 return result;
             }
         }
-        Err(format!(
-            "cannot open {url}, a launcher of the desktop is missing"
-        ))
+        Err(format!("cannot open {url}, a launcher of the desktop is missing"))
     }
 }
 

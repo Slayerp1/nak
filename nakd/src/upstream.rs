@@ -10,8 +10,7 @@ use std::path::{Path, PathBuf};
 use bytes::{BufMut, Bytes, BytesMut};
 
 use nak_abi::wire::{
-    MAX_ROUTE_LEN, NAK1_WIRE_VERSION, RequestHeader, ResponseHeader, WireError, is_valid_slug,
-    validate_response_header,
+    MAX_ROUTE_LEN, NAK1_WIRE_VERSION, RequestHeader, ResponseHeader, WireError, is_valid_slug, validate_response_header,
 };
 
 use crate::catalog::Catalog;
@@ -26,8 +25,7 @@ const META_PAIR_PREFIX_SIZE: usize = 2 * size_of::<u16>();
 const CLIENT_IP_KEY: &[u8] = b"nak-client-ip";
 const EARLY_DATA_KEY: &[u8] = b"nak-early-data";
 const UNIX_SCHEME: &str = "unix:";
-const ADDRESS_FORMS: &str =
-    "an IP address with a port (127.0.0.1:9001 or [::1]:9001) or unix:/absolute/path";
+const ADDRESS_FORMS: &str = "an IP address with a port (127.0.0.1:9001 or [::1]:9001) or unix:/absolute/path";
 
 #[derive(Default)]
 pub(crate) struct Upstreams {
@@ -99,11 +97,7 @@ impl Upstreams {
     }
 
     pub(crate) fn check_mounts(&self, router: &Router) -> Result<(), String> {
-        match self
-            .entries
-            .iter()
-            .find(|upstream| router.has_mount(&upstream.slug))
-        {
+        match self.entries.iter().find(|upstream| router.has_mount(&upstream.slug)) {
             Some(upstream) => Err(format!(
                 "{} has a Router mount and an --upstream, and an app has one of them",
                 format_app(&upstream.slug)
@@ -316,9 +310,7 @@ impl ResponseReader {
     }
 
     pub(crate) fn is_body_done(&self) -> bool {
-        self.has_head()
-            && self.body_len_hint != u32::MAX
-            && self.received == self.body_len_hint as usize
+        self.has_head() && self.body_len_hint != u32::MAX && self.received == self.body_len_hint as usize
     }
 
     pub(crate) fn ends_on_eof(&self) -> bool {
@@ -380,10 +372,7 @@ impl Upstream {
     fn matches(&self, route: &str) -> bool {
         match &self.prefix {
             Some(prefix) => is_under_prefix(prefix, route),
-            None => !self
-                .statics
-                .iter()
-                .any(|prefix| is_under_prefix(prefix, route)),
+            None => !self.statics.iter().any(|prefix| is_under_prefix(prefix, route)),
         }
     }
 }
@@ -419,9 +408,7 @@ fn parse_upstream(text: &str) -> Result<Upstream, String> {
     if let Some(prefix) = prefix
         && let Err(reason) = check_prefix(prefix)
     {
-        return Err(format!(
-            "--upstream '{text}' has the prefix '{prefix}', which {reason}"
-        ));
+        return Err(format!("--upstream '{text}' has the prefix '{prefix}', which {reason}"));
     }
     Ok(Upstream {
         slug: slug.into(),
@@ -450,9 +437,7 @@ fn parse_static(text: &str) -> Result<(&str, &str), String> {
         ));
     }
     if let Err(reason) = check_prefix(prefix) {
-        return Err(format!(
-            "--static '{text}' has the prefix '{prefix}', which {reason}"
-        ));
+        return Err(format!("--static '{text}' has the prefix '{prefix}', which {reason}"));
     }
     if !prefix[1..].split('/').all(is_safe_segment) {
         return Err(format!(

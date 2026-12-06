@@ -9,9 +9,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nak_abi::delegation::{
-    DelegationSan, MAX_DELEGATION_CERT_LEN, MAX_DELEGATION_SANS, NO_EXPIRATION_SECS,
-};
+use nak_abi::delegation::{DelegationSan, MAX_DELEGATION_CERT_LEN, MAX_DELEGATION_SANS, NO_EXPIRATION_SECS};
 use nak_abi::rotation::{PublisherIdentity, has_chain_key};
 use nak_abi::wire::{DEFAULT_DEV_PORT, DEFAULT_PORT};
 use nak_pack::{
@@ -37,7 +35,8 @@ const LOOPBACK_SANS: [DelegationSan<'static>; 3] = [
     DelegationSan::Ipv4([127, 0, 0, 1]),
     DelegationSan::Ipv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
 ];
-const DELEGATE_COMMAND: &str = "nak-pack delegate --key <publisher.key> --server-key <server.key> --san <name> --out <cert.der>";
+const DELEGATE_COMMAND: &str =
+    "nak-pack delegate --key <publisher.key> --server-key <server.key> --san <name> --out <cert.der>";
 const BASE_SESSION_TICKETS: usize = 16_384;
 const BASE_TOKEN_USES: u64 = 200_000;
 const BASE_OPEN_FILES: usize = 1024;
@@ -177,19 +176,13 @@ impl Site {
         };
         let is_dev = match options.keys {
             KeyFiles::Publisher(_) => true,
-            KeyFiles::Delegation { .. } => options
-                .binds
-                .iter()
-                .all(|ip| ip.to_canonical().is_loopback()),
+            KeyFiles::Delegation { .. } => options.binds.iter().all(|ip| ip.to_canonical().is_loopback()),
         };
-        let port = options.port.unwrap_or(if is_dev {
-            DEFAULT_DEV_PORT
-        } else {
-            DEFAULT_PORT
-        });
+        let port = options
+            .port
+            .unwrap_or(if is_dev { DEFAULT_DEV_PORT } else { DEFAULT_PORT });
         let target = &options.target;
-        let metadata = fs::metadata(target)
-            .map_err(|error| format!("cannot read {}: {error}", target.display()))?;
+        let metadata = fs::metadata(target).map_err(|error| format!("cannot read {}: {error}", target.display()))?;
         let files_dir = if metadata.is_dir() {
             target.clone()
         } else {
@@ -207,11 +200,7 @@ impl Site {
         let mut notices = Vec::new();
         let (cert_der, server_seed) = match &options.keys {
             KeyFiles::Publisher(key_path) => {
-                if let Some(&public) = options
-                    .binds
-                    .iter()
-                    .find(|&&ip| !is_local_network_address(ip))
-                {
+                if let Some(&public) = options.binds.iter().find(|&&ip| !is_local_network_address(ip)) {
                     return Err(format!(
                         "--key is only allowed on loopback or LAN binds, and {public} is a wildcard or public address. \
                          For local testing, bind a specific LAN IP (--bind 192.168.x.y --key dev.key). \
@@ -228,8 +217,7 @@ impl Site {
                 }
                 let server_seed = generate_key();
                 let sans = build_dev_sans(&options.binds)?;
-                let serial =
-                    u64::from_le_bytes(generate_key()[..8].try_into().expect("8 bytes")) | 1;
+                let serial = u64::from_le_bytes(generate_key()[..8].try_into().expect("8 bytes")) | 1;
                 let cert = build_delegation_with_chain(
                     &publisher_key.seed,
                     serial,
@@ -257,8 +245,7 @@ impl Site {
         let VerifiedDelegation {
             delegation,
             identity: publisher,
-        } = verify_delegation(&cert_der, now_secs)
-            .map_err(|error| describe_delegation_error(error, &options.keys))?;
+        } = verify_delegation(&cert_der, now_secs).map_err(|error| describe_delegation_error(error, &options.keys))?;
         let is_publisher_key = match delegation.key_chain {
             Some(chain) => has_chain_key(chain, &delegation.server_pubkey),
             None => delegation.server_pubkey == delegation.publisher_pubkey,
@@ -270,10 +257,7 @@ impl Site {
             );
         }
         if derive_pubkey(&server_seed) != delegation.server_pubkey {
-            return Err(
-                "--server-key does not match the public key in the delegation certificate"
-                    .to_owned(),
-            );
+            return Err("--server-key does not match the public key in the delegation certificate".to_owned());
         }
         if now_secs >= first_expiry_warning_secs(delegation.not_after) {
             notices.push(format_expiry_warning(delegation.not_after, now_secs));
@@ -295,8 +279,7 @@ impl Site {
             Catalog::load_file(target, &publisher, &mut notices)?
         };
         let single_file = (!metadata.is_dir()).then_some(target.as_path());
-        let upstreams =
-            Upstreams::parse(&options.upstreams, &options.statics, &catalog, single_file)?;
+        let upstreams = Upstreams::parse(&options.upstreams, &options.statics, &catalog, single_file)?;
         if options.limits.max_upstream_sockets.is_some() && upstreams.count_addresses() == 0 {
             return Err("--max-upstream-sockets needs at least one --upstream".to_owned());
         }
@@ -399,8 +382,7 @@ impl ServerSizing {
         upstream_addresses: usize,
     ) -> Result<Self, String> {
         let memory_scale = (limits.max_memory_bytes / (DEFAULT_MAX_MEMORY_MIB << 20)).max(1);
-        let wanted_files =
-            (limits.max_connections / CONNECTIONS_PER_OPEN_FILE).max(BASE_OPEN_FILES);
+        let wanted_files = (limits.max_connections / CONNECTIONS_PER_OPEN_FILE).max(BASE_OPEN_FILES);
         let idle_upstream_sockets = if upstream_addresses > 0 {
             (IDLE_UPSTREAM_SOCKETS / io_workers.max(1)).max(MIN_IDLE_UPSTREAM_SOCKETS)
         } else {
@@ -410,9 +392,7 @@ impl ServerSizing {
             .saturating_mul(io_workers)
             .saturating_mul(idle_upstream_sockets);
         let fixed_fds = SPARE_FDS
-            .saturating_add(
-                io_workers.saturating_mul(FDS_PER_IO_WORKER + FDS_PER_BIND * bind_count),
-            )
+            .saturating_add(io_workers.saturating_mul(FDS_PER_IO_WORKER + FDS_PER_BIND * bind_count))
             .saturating_add(idle_fds);
         let wanted_sockets = if upstream_addresses > 0 {
             limits
@@ -560,8 +540,7 @@ fn format_utc(secs: u64) -> String {
     let shifted = days + 719_468;
     let era = shifted.div_euclid(146_097);
     let day_of_era = shifted.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let month_index = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * month_index + 2) / 5 + 1;
@@ -636,8 +615,7 @@ fn describe_delegation_error(error: DelegationCheckError, keys: &KeyFiles) -> St
 }
 
 fn read_key(path: &Path) -> Result<[u8; KEY_SIZE], String> {
-    let bytes =
-        fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let bytes = fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     bytes.as_slice().try_into().map_err(|_| {
         format!(
             "invalid key {}: expected {KEY_SIZE} bytes, got {}",
@@ -648,15 +626,12 @@ fn read_key(path: &Path) -> Result<[u8; KEY_SIZE], String> {
 }
 
 fn read_publisher_key(path: &Path) -> Result<PublisherKeyFile, String> {
-    let bytes =
-        fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    parse_publisher_key_file(&bytes)
-        .map_err(|reason| format!("invalid key {}: {reason}", path.display()))
+    let bytes = fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    parse_publisher_key_file(&bytes).map_err(|reason| format!("invalid key {}: {reason}", path.display()))
 }
 
 fn read_delegation(path: &Path) -> Result<Vec<u8>, String> {
-    let bytes =
-        fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let bytes = fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     if bytes.len() > MAX_DELEGATION_CERT_LEN {
         return Err(format!(
             "delegation {} is {} bytes (maximum {MAX_DELEGATION_CERT_LEN} bytes)",
@@ -676,9 +651,7 @@ fn is_inside(path: &Path, dir: &Path) -> bool {
 }
 
 fn fit_open_file_limit(limit: u64, fixed_fds: usize, wanted: FdCounts) -> Result<FdCounts, String> {
-    let room = usize::try_from(limit)
-        .unwrap_or(usize::MAX)
-        .saturating_sub(fixed_fds);
+    let room = usize::try_from(limit).unwrap_or(usize::MAX).saturating_sub(fixed_fds);
     let total = wanted
         .tcp_connections
         .saturating_add(wanted.open_files)
@@ -706,8 +679,7 @@ fn fit_open_file_limit(limit: u64, fixed_fds: usize, wanted: FdCounts) -> Result
     let min_tcp = MIN_TCP_CONNECTIONS.min(wanted.tcp_connections);
     let scale = |count: usize| (count as u128 * room as u128 / total as u128) as usize;
     let open_files = scale(wanted.open_files).clamp(MIN_OPEN_FILES, room - min_tcp - min_sockets);
-    let upstream_sockets =
-        scale(wanted.upstream_sockets).clamp(min_sockets, room - min_tcp - open_files);
+    let upstream_sockets = scale(wanted.upstream_sockets).clamp(min_sockets, room - min_tcp - open_files);
     Ok(FdCounts {
         tcp_connections: (room - open_files - upstream_sockets).min(wanted.tcp_connections),
         open_files,

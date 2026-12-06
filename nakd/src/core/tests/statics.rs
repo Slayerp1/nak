@@ -9,8 +9,7 @@ const HELLO_UPSTREAM: &str = "hello=127.0.0.1:9001";
 // Catches a prefix whose requests still go to the upstream, a file under it that the folder hidden by the upstream
 // refuses, and a path of the app outside the prefix that is read from disk
 #[test]
-fn a_static_prefix_beside_an_upstream_serves_its_files_and_the_rest_of_the_app_goes_to_the_upstream()
- {
+fn a_static_prefix_beside_an_upstream_serves_its_files_and_the_rest_of_the_app_goes_to_the_upstream() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut harness = Harness::with_statics(&[HELLO_UPSTREAM], &["hello:/photos"]);
         std::fs::create_dir_all(harness.dir.path().join("hello/photos")).unwrap();
@@ -69,10 +68,7 @@ fn a_path_under_the_prefix_that_leaves_its_folder_through_dot_dot_or_a_link_answ
     std::fs::create_dir_all(dir.join("hello/private")).unwrap();
     harness.dir.write("hello/secret.txt", b"secret");
     harness.dir.write("hello/private/notes.txt", b"notes");
-    link_folder(
-        &dir.join("hello").join("photos").join("up"),
-        &dir.join("hello"),
-    );
+    link_folder(&dir.join("hello").join("photos").join("up"), &dir.join("hello"));
     link_folder(
         &dir.join("hello").join("photos").join("side"),
         &dir.join("hello").join("private"),

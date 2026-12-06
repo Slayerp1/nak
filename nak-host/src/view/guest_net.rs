@@ -11,23 +11,21 @@ use crate::console::ConsoleLog;
 use crate::input_region::Completion;
 use crate::layout::SqeEntry;
 use crate::net::{
-    CallRequest, CallResult, DEFAULT_CALL_TIMEOUT_MS, MAX_UTF8_LEN, NetClient, RemoteAddress,
-    RouteClaim, find_whole_len,
+    CallRequest, CallResult, DEFAULT_CALL_TIMEOUT_MS, MAX_UTF8_LEN, NetClient, RemoteAddress, RouteClaim,
+    find_whole_len,
 };
 use crate::pins::PinExpectation;
 use nak_abi::queue::{
-    CQE_0RTT_USED, CQE_DEGRADED, CQE_MORE, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_CANCELLED,
-    CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, Cqe, MAX_IN_FLIGHT_OPS, MAX_OPEN_STREAMS,
-    MAX_TIMEOUT_MS, MAX_WAITING_CQES, OP_ACTION, OP_CANCEL, OP_QUERY, OP_STREAM_OPEN,
-    OP_STREAM_READ, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY, Sqe,
+    CQE_0RTT_USED, CQE_DEGRADED, CQE_MORE, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_TRANSPORT_ERROR,
+    CQE_UTF8, Cqe, MAX_IN_FLIGHT_OPS, MAX_OPEN_STREAMS, MAX_TIMEOUT_MS, MAX_WAITING_CQES, OP_ACTION, OP_CANCEL,
+    OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY, Sqe,
 };
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::route::split_route;
 use nak_abi::wire::{
-    CONTENT_UTF8, MAX_HELD_SEND_BYTES, MAX_RESPONSE_LEN, MAX_SQE_META_PAIRS, MAX_SQE_RECV_LEN,
-    MAX_STREAM_CHUNK_LEN, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG,
-    TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR,
-    TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS, WIRE_OP_ACTION, WIRE_OP_QUERY,
+    CONTENT_UTF8, MAX_HELD_SEND_BYTES, MAX_RESPONSE_LEN, MAX_SQE_META_PAIRS, MAX_SQE_RECV_LEN, MAX_STREAM_CHUNK_LEN,
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_OVERSIZED,
+    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS, WIRE_OP_ACTION, WIRE_OP_QUERY,
     WIRE_OP_STREAM, validate_meta_bytes,
 };
 
@@ -233,11 +231,7 @@ impl GuestNet {
         };
         let path = String::from_utf8_lossy(entry.path);
         if let Some(code) = refusal {
-            let request_id = if is_request {
-                log.push(sqe.op, &path)
-            } else {
-                0
-            };
+            let request_id = if is_request { log.push(sqe.op, &path) } else { 0 };
             let answer = Answer {
                 user_data: sqe.user_data,
                 op: sqe.op,
@@ -251,8 +245,7 @@ impl GuestNet {
         }
         let held_send = calculate_send_bytes(&entry);
         let route = cut_fragment(&path);
-        let asks_route =
-            may_claim && sqe.op == OP_QUERY && entry.meta.is_empty() && entry.body.is_empty();
+        let asks_route = may_claim && sqe.op == OP_QUERY && entry.meta.is_empty() && entry.body.is_empty();
         if asks_route && self.hinted_route.as_deref() == Some(route) {
             self.hinted_route = None;
             console.push_host(&format!(
@@ -260,9 +253,7 @@ impl GuestNet {
             ));
         }
         // A reply that came over TCP or in 0-RTT against the flags of the op stops, and the op goes the usual way
-        let payload = if asks_route
-            && (self.route_payload.as_ref()).is_some_and(|payload| payload.route == route)
-        {
+        let payload = if asks_route && (self.route_payload.as_ref()).is_some_and(|payload| payload.route == route) {
             let payload = self.route_payload.take().expect("checked above");
             let waiting_recv: u64 = (self.ops.iter())
                 .filter(|op| op.op != OP_STREAM_OPEN && op.waiting.is_some())
@@ -277,10 +268,8 @@ impl GuestNet {
         let Some(origin) = &self.origin else {
             unreachable!("a call without an origin was answered above");
         };
-        let ticket = (payload.as_ref()).map_or_else(
-            || NEXT_TICKET.fetch_add(1, Ordering::Relaxed),
-            |payload| payload.ticket,
-        );
+        let ticket =
+            (payload.as_ref()).map_or_else(|| NEXT_TICKET.fetch_add(1, Ordering::Relaxed), |payload| payload.ticket);
         let wire_path = Bytes::copy_from_slice(route.as_bytes());
         let timeout_ms = match sqe.timeout_ms {
             0 => DEFAULT_CALL_TIMEOUT_MS,
@@ -417,11 +406,7 @@ impl GuestNet {
             payload.result = Some(result);
             return true;
         }
-        if let Some(at) = self
-            .streams
-            .iter()
-            .position(|stream| stream.ticket == ticket)
-        {
+        if let Some(at) = self.streams.iter().position(|stream| stream.ticket == ticket) {
             self.streams[at].waiting.push_back(result);
             if self.streams[at].read.is_some() {
                 self.complete_read(at, log);
@@ -448,20 +433,13 @@ impl GuestNet {
         self.in_flight_writeback = 0;
     }
 
-    fn complete_call(
-        &mut self,
-        op: OpenOp,
-        result: CallResult,
-        log: &mut RequestLog,
-        console: &mut ConsoleLog,
-    ) {
+    fn complete_call(&mut self, op: OpenOp, result: CallResult, log: &mut RequestLog, console: &mut ConsoleLog) {
         let mut result = result;
         if result.body.len() > op.recv_len as usize {
             result = CallResult::fail(TRANSPORT_ERR_PROTOCOL_ERROR);
         }
         let hint = result.body_len_hint;
-        let is_oversized =
-            result.outcome == CQE_OUTCOME_TRANSPORT_ERROR && result.code == TRANSPORT_ERR_OVERSIZED;
+        let is_oversized = result.outcome == CQE_OUTCOME_TRANSPORT_ERROR && result.code == TRANSPORT_ERR_OVERSIZED;
         let fits_hint = hint > op.recv_len && hint <= MAX_SQE_RECV_LEN;
         if op.op == OP_QUERY && is_oversized && fits_hint && !self.has_told_oversized {
             self.has_told_oversized = true;
@@ -546,19 +524,13 @@ impl GuestNet {
             handle: 0,
             stream_handle: 0,
         };
-        let Some(at) = self
-            .streams
-            .iter()
-            .position(|stream| stream.handle == sqe.handle)
-        else {
+        let Some(at) = self.streams.iter().position(|stream| stream.handle == sqe.handle) else {
             self.push_completion(answer, CallResult::fail(TRANSPORT_ERR_INVALID_ARG), log);
             return Ok(());
         };
         let has_waiting_chunk = (self.completions.iter()).any(|completion| {
             let cqe = &completion.cqe;
-            completion.from_stream
-                && cqe.handle == sqe.handle
-                && cqe.outcome != CQE_OUTCOME_CANCELLED
+            completion.from_stream && cqe.handle == sqe.handle && cqe.outcome != CQE_OUTCOME_CANCELLED
         });
         if self.streams[at].read.is_some() || has_waiting_chunk {
             return Err(RequestError::SecondRead(sqe.handle));
@@ -598,12 +570,8 @@ impl GuestNet {
             self.push_completion(op.answer(), build_cancelled(0), log);
             return;
         }
-        let reading = (self.streams.iter_mut()).find(|stream| {
-            stream
-                .read
-                .as_ref()
-                .is_some_and(|read| read.user_data == user_data)
-        });
+        let reading = (self.streams.iter_mut())
+            .find(|stream| stream.read.as_ref().is_some_and(|read| read.user_data == user_data));
         if let Some(stream) = reading {
             let read = stream.read.take().expect("found by its read");
             let answer = Answer {
@@ -648,11 +616,7 @@ impl GuestNet {
             completion.stream_handle = 0;
             let request_id = completion.request_id;
             log.drop_bytes(request_id, cqe.bytes_written);
-            match self
-                .streams
-                .iter_mut()
-                .find(|stream| stream.handle == handle)
-            {
+            match self.streams.iter_mut().find(|stream| stream.handle == handle) {
                 Some(stream) => stream.waiting.push_front(restored),
                 None => self.streams.push(OpenStream {
                     handle,
@@ -685,11 +649,7 @@ impl GuestNet {
     }
 
     fn close_stream(&mut self, handle: u32, log: &mut RequestLog) {
-        let Some(at) = self
-            .streams
-            .iter()
-            .position(|stream| stream.handle == handle)
-        else {
+        let Some(at) = self.streams.iter().position(|stream| stream.handle == handle) else {
             return;
         };
         let stream = self.streams.remove(at);
@@ -763,15 +723,14 @@ impl GuestNet {
         if self.origin.is_none() {
             return Some(TRANSPORT_ERR_NO_NETWORK_ORIGIN);
         }
-        let opens_past_limit =
-            entry.sqe.op == OP_STREAM_OPEN && self.count_open_streams() >= MAX_OPEN_STREAMS;
+        let opens_past_limit = entry.sqe.op == OP_STREAM_OPEN && self.count_open_streams() >= MAX_OPEN_STREAMS;
         if self.count_in_flight() >= MAX_IN_FLIGHT_OPS || opens_past_limit {
             return Some(TRANSPORT_ERR_TOO_MANY_OPS);
         }
         let send_bytes = calculate_send_bytes(entry);
         let held_send = self.calculate_held_send();
-        let opens_past_held = entry.sqe.op == OP_STREAM_OPEN
-            && held_send + self.calculate_held_recv() + send_bytes > MAX_HELD_BYTES;
+        let opens_past_held =
+            entry.sqe.op == OP_STREAM_OPEN && held_send + self.calculate_held_recv() + send_bytes > MAX_HELD_BYTES;
         if held_send + send_bytes > u64::from(MAX_HELD_SEND_BYTES) || opens_past_held {
             return Some(TRANSPORT_ERR_BUSY);
         }
@@ -797,12 +756,7 @@ impl GuestNet {
     }
 
     fn count_in_flight(&self) -> usize {
-        self.ops.len()
-            + self
-                .streams
-                .iter()
-                .filter(|stream| stream.read.is_some())
-                .count()
+        self.ops.len() + self.streams.iter().filter(|stream| stream.read.is_some()).count()
     }
 
     fn count_open_streams(&self) -> usize {
@@ -811,15 +765,9 @@ impl GuestNet {
 
     fn is_open(&self, user_data: u64) -> bool {
         self.ops.iter().any(|op| op.user_data == user_data)
-            || (self.streams.iter()).any(|stream| {
-                stream
-                    .read
-                    .as_ref()
-                    .is_some_and(|read| read.user_data == user_data)
-            })
+            || (self.streams.iter()).any(|stream| stream.read.as_ref().is_some_and(|read| read.user_data == user_data))
             || (self.completions.iter()).any(|completion| {
-                completion.cqe.user_data == user_data
-                    && completion.cqe.outcome != CQE_OUTCOME_CANCELLED
+                completion.cqe.user_data == user_data && completion.cqe.outcome != CQE_OUTCOME_CANCELLED
             })
     }
 
@@ -835,16 +783,10 @@ impl GuestNet {
             let other = u64::from(other_ptr);
             other_len > 0 && start < other + other_len && other < end
         };
-        self.ops
-            .iter()
-            .any(|op| overlaps(op.recv_ptr, u64::from(op.recv_len)))
-            || (self
-                .streams
-                .iter()
-                .filter_map(|stream| stream.read.as_ref()))
-            .any(|read| overlaps(read.recv_ptr, u64::from(read.recv_len)))
-            || (self.completions.iter())
-                .any(|completion| overlaps(completion.recv_ptr, completion.body.len() as u64))
+        self.ops.iter().any(|op| overlaps(op.recv_ptr, u64::from(op.recv_len)))
+            || (self.streams.iter().filter_map(|stream| stream.read.as_ref()))
+                .any(|read| overlaps(read.recv_ptr, u64::from(read.recv_len)))
+            || (self.completions.iter()).any(|completion| overlaps(completion.recv_ptr, completion.body.len() as u64))
     }
 }
 
@@ -894,8 +836,7 @@ impl RoutePayload {
     }
 
     fn fits_flags(&self, flags: u16) -> bool {
-        !(flags & SQE_QUIC_ONLY != 0 && self.was_tcp)
-            && !(flags & SQE_NO_0RTT != 0 && self.sent_early)
+        !(flags & SQE_QUIC_ONLY != 0 && self.was_tcp) && !(flags & SQE_NO_0RTT != 0 && self.sent_early)
     }
 
     fn claim(mut self) -> u64 {
@@ -1201,12 +1142,7 @@ impl RequestLog {
             self.update(id, &completion);
         }
         self.push_picture_failure(&path, CQE_OUTCOME_TRANSPORT_ERROR, u32::MAX, 0);
-        self.push_picture_failure(
-            &path,
-            nak_abi::queue::CQE_OUTCOME_OK,
-            0,
-            u64::from(u32::MAX),
-        );
+        self.push_picture_failure(&path, nak_abi::queue::CQE_OUTCOME_OK, 0, u64::from(u32::MAX));
         let id = self.push(OP_STREAM_OPEN, &path);
         let chunk = Cqe {
             flags: CQE_MORE,

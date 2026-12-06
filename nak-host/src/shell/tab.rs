@@ -164,13 +164,7 @@ impl Tab {
         }
     }
 
-    pub(super) fn move_divider(
-        &mut self,
-        slot: usize,
-        area: ClipRect,
-        pointer: [i32; 2],
-        scale_permille: u16,
-    ) -> bool {
+    pub(super) fn move_divider(&mut self, slot: usize, area: ClipRect, pointer: [i32; 2], scale_permille: u16) -> bool {
         let [pointer_x, pointer_y] = pointer;
         let min_pane_px = to_device_px(MIN_PANE_PX as u32, scale_permille) as i32;
         let span_x = [area.min_x, area.max_x];
@@ -198,12 +192,7 @@ impl Tab {
         divider.is_some_and(|divider| mem::replace(target, divider) != divider)
     }
 
-    pub(super) fn step_divider(
-        &mut self,
-        area: ClipRect,
-        direction: [i32; 2],
-        scale_permille: u16,
-    ) -> bool {
+    pub(super) fn step_divider(&mut self, area: ClipRect, direction: [i32; 2], scale_permille: u16) -> bool {
         let [direction_x, direction_y] = direction;
         let slot = if direction_y != 0 {
             1
@@ -217,10 +206,7 @@ impl Tab {
         };
         let step_x = calculate_cut(0, area.max_x - area.min_x, DIVIDER_STEP);
         let step_y = calculate_cut(0, area.max_y - area.min_y, DIVIDER_STEP);
-        let target = [
-            line.min_x + direction_x * step_x,
-            line.min_y + direction_y * step_y,
-        ];
+        let target = [line.min_x + direction_x * step_x, line.min_y + direction_y * step_y];
         self.move_divider(slot, area, target, scale_permille)
     }
 
@@ -310,12 +296,7 @@ fn calculate_cut(start: i32, end: i32, divider: u16) -> i32 {
 
 // @INVARIANT The fraction rounds up because calculate_cut floors, so the cut lands on the pointer and a clamped pane keeps
 // min_pane_px
-fn calculate_divider(
-    span: [i32; 2],
-    room: [i32; 2],
-    position: i32,
-    min_pane_px: i32,
-) -> Option<u16> {
+fn calculate_divider(span: [i32; 2], room: [i32; 2], position: i32, min_pane_px: i32) -> Option<u16> {
     let [start, end] = span;
     let [low, high] = room;
     if high - low < 2 * min_pane_px {
@@ -339,17 +320,16 @@ mod tests {
     use super::*;
     use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 
-    // Catches panes that overlap, leave a gap or spill past the body below the 36 px bar for any count of Views and any layout of three, and a divider that runs over a pane, stops short of a pane edge or meets the other in a cross outside the grid.
+    // Catches panes that overlap, leave a gap or spill past the body below the 36 px bar for any count of Views and
+    // any layout of three, and a divider that runs over a pane, stops short of a pane edge or meets the other in a
+    // cross outside the grid.
     #[test]
     fn every_layout_tiles_the_body_and_its_dividers_cover_exactly_the_inner_pane_edges() {
         let body = ClipRect::from_viewport(0, 36, 1280, 800 - 36);
-        let overlaps = |a: ClipRect, b: ClipRect| {
-            a.min_x < b.max_x && b.min_x < a.max_x && a.min_y < b.max_y && b.min_y < a.max_y
-        };
-        let calculate_area =
-            |rect: ClipRect| i64::from(rect.get_width()) * i64::from(rect.get_height());
-        let calculate_perimeter =
-            |rect: ClipRect| 2 * (i64::from(rect.get_width()) + i64::from(rect.get_height()));
+        let overlaps =
+            |a: ClipRect, b: ClipRect| a.min_x < b.max_x && b.min_x < a.max_x && a.min_y < b.max_y && b.min_y < a.max_y;
+        let calculate_area = |rect: ClipRect| i64::from(rect.get_width()) * i64::from(rect.get_height());
+        let calculate_perimeter = |rect: ClipRect| 2 * (i64::from(rect.get_width()) + i64::from(rect.get_height()));
         let mut tab = Tab::new(0, View::from_page(HostPage::Home));
         for count in 1..=MAX_VIEWS {
             while tab.views.len() < count {
@@ -363,11 +343,7 @@ mod tests {
                     let panes = &rects[..count];
                     for (index, &pane) in panes.iter().enumerate() {
                         assert_eq!(pane.intersect(body), pane);
-                        assert!(
-                            panes[index + 1..]
-                                .iter()
-                                .all(|&other| !overlaps(pane, other))
-                        );
+                        assert!(panes[index + 1..].iter().all(|&other| !overlaps(pane, other)));
                     }
                     let covered: i64 = panes.iter().map(|&pane| calculate_area(pane)).sum();
                     assert_eq!(covered, calculate_area(body), "{count} views");
@@ -375,25 +351,23 @@ mod tests {
                     let dividers = tab.calculate_dividers(body);
                     let lines: Vec<ClipRect> = dividers[..3].iter().flatten().copied().collect();
                     assert_eq!(lines.len(), (count - 1).min(2));
-                    let has_meeting_point = count == MAX_VIEWS
-                        || (count == 3 && !matches!(three_split, ThreeSplit::ThreeColumns));
+                    let has_meeting_point =
+                        count == MAX_VIEWS || (count == 3 && !matches!(three_split, ThreeSplit::ThreeColumns));
                     assert_eq!(dividers[3].is_some(), has_meeting_point);
                     for &line in &lines {
                         assert!(panes.iter().all(|&pane| !overlaps(line, pane)), "{line:?}");
                     }
                     let perimeters: i64 = panes.iter().map(|&pane| calculate_perimeter(pane)).sum();
                     let drawn: i64 = lines.iter().map(|&line| calculate_perimeter(line)).sum();
-                    assert_eq!(
-                        drawn,
-                        perimeters - calculate_perimeter(body),
-                        "{count} views"
-                    );
+                    assert_eq!(drawn, perimeters - calculate_perimeter(body), "{count} views");
                 }
             }
         }
     }
 
-    // Catches a step of Ctrl+. that crosses the body against the clock in a layout of three or four Views, as from the top right pane to the bottom left one, a walk that skips a View or stops on one twice, and a Ctrl+, that is no way back.
+    // Catches a step of Ctrl+. that crosses the body against the clock in a layout of three or four Views, as from
+    // the top right pane to the bottom left one, a walk that skips a View or stops on one twice, and a Ctrl+, that
+    // is no way back.
     #[test]
     fn the_next_view_goes_around_the_body_like_a_clock_and_the_previous_one_goes_back() {
         let body = ClipRect::from_viewport(0, 36, 1280, 800 - 36);
@@ -438,7 +412,8 @@ mod tests {
         }
     }
 
-    // Catches a drag or a step of either cut of ThreeColumns that leaves a column narrower than 160 px, a step from View 2 that moves the left cut, and a reset that leaves the columns where they were moved.
+    // Catches a drag or a step of either cut of ThreeColumns that leaves a column narrower than 160 px, a step from
+    // View 2 that moves the left cut, and a reset that leaves the columns where they were moved.
     #[test]
     fn three_columns_keep_every_column_at_least_160_px_under_drags_steps_and_a_reset() {
         let body = ClipRect::from_viewport(0, 36, 1280, 800 - 36);
@@ -463,16 +438,10 @@ mod tests {
         assert_eq!(read_widths(&tab)[..2], [MIN_PANE_PX; 2]);
         tab.active_view = 2;
         step_right(&mut tab);
-        assert_eq!(
-            read_widths(&tab),
-            [MIN_PANE_PX, 1280 - 2 * MIN_PANE_PX, MIN_PANE_PX]
-        );
+        assert_eq!(read_widths(&tab), [MIN_PANE_PX, 1280 - 2 * MIN_PANE_PX, MIN_PANE_PX]);
         tab.active_view = 0;
         step_right(&mut tab);
-        assert_eq!(
-            read_widths(&tab),
-            [1280 - 2 * MIN_PANE_PX, MIN_PANE_PX, MIN_PANE_PX]
-        );
+        assert_eq!(read_widths(&tab), [1280 - 2 * MIN_PANE_PX, MIN_PANE_PX, MIN_PANE_PX]);
 
         assert!(tab.reset_dividers());
         assert_eq!(tab.calculate_pane_rects(body), centered);

@@ -13,11 +13,7 @@ impl VulkanBase {
         extent: vk::Extent2D,
         fill: impl FnMut(FrameSlot<'_>) -> usize,
     ) -> Result<Vec<u8>, RendererError> {
-        let limits = unsafe {
-            self.instance
-                .get_physical_device_properties(self.physical_device)
-        }
-        .limits;
+        let limits = unsafe { self.instance.get_physical_device_properties(self.physical_device) }.limits;
         let max_side = limits.max_image_dimension2_d;
         if extent.width > max_side || extent.height > max_side {
             return Err(RendererError::ImageTooLarge { max_side });
@@ -64,28 +60,21 @@ impl VulkanBase {
                 depth: 1,
             });
         let command_buffer = self.command_buffers[slot];
-        // @SAFETY The queue is idle before this submit and the wait below drains it, so the command buffer, the ring slot and the readback buffer are free on both ends
+        // @SAFETY The queue is idle before this submit and the wait below drains it, so the command buffer, the ring
+        // slot and the readback buffer are free on both ends
         unsafe {
             self.device
                 .begin_command_buffer(
                     command_buffer,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(fail_in("vkBeginCommandBuffer"))?;
-            self.images
-                .record_uploads(&self.device, command_buffer, slot);
+            self.images.record_uploads(&self.device, command_buffer, slot);
             self.device.cmd_pipeline_barrier2(
                 command_buffer,
                 &vk::DependencyInfo::default().image_memory_barriers(&to_attachment),
             );
-            self.record_draw(
-                command_buffer,
-                target.view,
-                extent,
-                slot,
-                primitive_count as u32,
-            );
+            self.record_draw(command_buffer, target.view, extent, slot, primitive_count as u32);
             self.device.cmd_pipeline_barrier2(
                 command_buffer,
                 &vk::DependencyInfo::default().image_memory_barriers(&to_transfer),
@@ -107,8 +96,7 @@ impl VulkanBase {
         }
         self.submit_and_wait(command_buffer)?;
         // @SAFETY The queue wait above finished the copy and the host barrier into this coherent mapping of readback.size bytes
-        let pixels =
-            unsafe { slice::from_raw_parts(readback.mapped.as_ptr(), readback.size) }.to_vec();
+        let pixels = unsafe { slice::from_raw_parts(readback.mapped.as_ptr(), readback.size) }.to_vec();
         unsafe {
             readback.destroy(&self.device);
             target.destroy(&self.device);
@@ -136,8 +124,7 @@ impl VulkanBase {
     }
 
     fn submit_and_wait(&mut self, command_buffer: vk::CommandBuffer) -> Result<(), RendererError> {
-        let command_buffers =
-            [vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer)];
+        let command_buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer)];
         let signals = [self.build_timeline_signal()];
         let submit = vk::SubmitInfo2::default()
             .command_buffer_infos(&command_buffers)
@@ -156,10 +143,7 @@ impl VulkanBase {
         self.destroy_retired_resources()
     }
 
-    fn create_offscreen_target(
-        &self,
-        extent: vk::Extent2D,
-    ) -> Result<OffscreenTarget, RendererError> {
+    fn create_offscreen_target(&self, extent: vk::Extent2D) -> Result<OffscreenTarget, RendererError> {
         let image_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(self.pipeline_format)
@@ -175,8 +159,7 @@ impl VulkanBase {
             .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
-        let image = unsafe { self.device.create_image(&image_info, None) }
-            .map_err(fail_in("vkCreateImage"))?;
+        let image = unsafe { self.device.create_image(&image_info, None) }.map_err(fail_in("vkCreateImage"))?;
         let requirements = unsafe { self.device.get_image_memory_requirements(image) };
         let memory_properties = unsafe {
             self.instance
@@ -188,16 +171,11 @@ impl VulkanBase {
                 &memory_properties,
                 requirements.memory_type_bits,
             ));
-        let memory = unsafe { self.device.allocate_memory(&allocate_info, None) }
-            .map_err(fail_in("vkAllocateMemory"))?;
-        unsafe { self.device.bind_image_memory(image, memory, 0) }
-            .map_err(fail_in("vkBindImageMemory"))?;
+        let memory =
+            unsafe { self.device.allocate_memory(&allocate_info, None) }.map_err(fail_in("vkAllocateMemory"))?;
+        unsafe { self.device.bind_image_memory(image, memory, 0) }.map_err(fail_in("vkBindImageMemory"))?;
         let view = create_image_view(&self.device, image, self.pipeline_format, 1)?;
-        Ok(OffscreenTarget {
-            image,
-            memory,
-            view,
-        })
+        Ok(OffscreenTarget { image, memory, view })
     }
 }
 
@@ -209,10 +187,7 @@ fn build_color_range() -> vk::ImageSubresourceRange {
 }
 
 // @PERF The NVIDIA Linux driver lists system memory as the first type an image allows, and a draw into it takes 13 times longer
-pub(super) fn choose_image_memory_type(
-    memory_properties: &vk::PhysicalDeviceMemoryProperties,
-    type_bits: u32,
-) -> u32 {
+pub(super) fn choose_image_memory_type(memory_properties: &vk::PhysicalDeviceMemoryProperties, type_bits: u32) -> u32 {
     find_memory_type(
         memory_properties,
         type_bits,
@@ -306,8 +281,7 @@ pub(crate) mod test_support {
                 self.instance
                     .get_physical_device_memory_properties(self.physical_device)
             };
-            let types =
-                &mut memory_properties.memory_types[..memory_properties.memory_type_count as usize];
+            let types = &mut memory_properties.memory_types[..memory_properties.memory_type_count as usize];
             for memory_type in types.iter_mut() {
                 if memory_type
                     .property_flags
@@ -316,8 +290,7 @@ pub(crate) mod test_support {
                     memory_type.property_flags &= !vk::MemoryPropertyFlags::HOST_VISIBLE;
                 }
             }
-            let host =
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
             if !types
                 .iter()
                 .any(|memory_type| memory_type.property_flags.contains(host))
@@ -326,8 +299,7 @@ pub(crate) mod test_support {
             }
             let ring = create_mapped_buffer(&self.device, &memory_properties, self.ring.size)?;
             let atlas = create_mapped_buffer(&self.device, &memory_properties, self.atlas.size)?;
-            unsafe { self.device.queue_wait_idle(self.queue) }
-                .map_err(fail_in("vkQueueWaitIdle"))?;
+            unsafe { self.device.queue_wait_idle(self.queue) }.map_err(fail_in("vkQueueWaitIdle"))?;
             // @SAFETY The queue is idle, so no draw reads the old buffers, and the new ones have the sizes of the old
             unsafe {
                 self.ring.destroy(&self.device);
@@ -355,8 +327,8 @@ pub(crate) mod test_support {
             let query_info = vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::TIMESTAMP)
                 .query_count(query_count);
-            let pool = unsafe { self.device.create_query_pool(&query_info, None) }
-                .map_err(fail_in("vkCreateQueryPool"))?;
+            let pool =
+                unsafe { self.device.create_query_pool(&query_info, None) }.map_err(fail_in("vkCreateQueryPool"))?;
 
             let to_attachment = [target.build_attachment_barrier()];
             let between_draws = [vk::MemoryBarrier2::default()
@@ -365,19 +337,17 @@ pub(crate) mod test_support {
                 .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
                 .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)];
             let command_buffer = self.command_buffers[slot];
-            // @SAFETY The queue is idle before this submit and the wait below drains it, so the command buffer, the ring slot and the query pool are free on both ends
+            // @SAFETY The queue is idle before this submit and the wait below drains it, so the command buffer, the
+            // ring slot and the query pool are free on both ends
             unsafe {
                 self.device
                     .begin_command_buffer(
                         command_buffer,
-                        &vk::CommandBufferBeginInfo::default()
-                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                        &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                     )
                     .map_err(fail_in("vkBeginCommandBuffer"))?;
-                self.images
-                    .record_uploads(&self.device, command_buffer, slot);
-                self.device
-                    .cmd_reset_query_pool(command_buffer, pool, 0, query_count);
+                self.images.record_uploads(&self.device, command_buffer, slot);
+                self.device.cmd_reset_query_pool(command_buffer, pool, 0, query_count);
                 self.device.cmd_pipeline_barrier2(
                     command_buffer,
                     &vk::DependencyInfo::default().image_memory_barriers(&to_attachment),
@@ -389,13 +359,7 @@ pub(crate) mod test_support {
                         pool,
                         draw * 2,
                     );
-                    self.record_draw(
-                        command_buffer,
-                        target.view,
-                        extent,
-                        slot,
-                        primitive_count as u32,
-                    );
+                    self.record_draw(command_buffer, target.view, extent, slot, primitive_count as u32);
                     self.device.cmd_write_timestamp2(
                         command_buffer,
                         vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
@@ -414,12 +378,8 @@ pub(crate) mod test_support {
             self.submit_and_wait(command_buffer)?;
             let mut ticks = vec![0u64; query_count as usize];
             unsafe {
-                self.device.get_query_pool_results(
-                    pool,
-                    0,
-                    &mut ticks,
-                    vk::QueryResultFlags::TYPE_64,
-                )
+                self.device
+                    .get_query_pool_results(pool, 0, &mut ticks, vk::QueryResultFlags::TYPE_64)
             }
             .map_err(fail_in("vkGetQueryPoolResults"))?;
             unsafe {
@@ -431,9 +391,7 @@ pub(crate) mod test_support {
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|[start, end]| {
-                    Duration::from_nanos((end.saturating_sub(*start) as f64 * period_ns) as u64)
-                })
+                .map(|[start, end]| Duration::from_nanos((end.saturating_sub(*start) as f64 * period_ns) as u64))
                 .collect())
         }
     }
@@ -445,9 +403,7 @@ mod tests {
 
     use super::choose_image_memory_type;
 
-    fn build_memory_properties(
-        types: &[vk::MemoryPropertyFlags],
-    ) -> vk::PhysicalDeviceMemoryProperties {
+    fn build_memory_properties(types: &[vk::MemoryPropertyFlags]) -> vk::PhysicalDeviceMemoryProperties {
         let mut memory_properties = vk::PhysicalDeviceMemoryProperties {
             memory_type_count: types.len() as u32,
             ..Default::default()
@@ -458,7 +414,8 @@ mod tests {
         memory_properties
     }
 
-    // Catches an offscreen image placed in system memory on the NVIDIA Linux driver, which lists that type first and makes the measured draw 13 times slower
+    // Catches an offscreen image placed in system memory on the NVIDIA Linux driver, which lists that type first
+    // and makes the measured draw 13 times slower
     #[test]
     fn an_image_goes_to_the_first_allowed_device_local_type() {
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;

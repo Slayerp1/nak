@@ -10,12 +10,10 @@ use nak_transport::{FALLBACK_DELAY, KEEP_ALIVE_INTERVAL, Transport};
 
 const ANTI_STARVATION: &str = "anti-starvation: a Load waits behind guest calls";
 pub(super) const AT_MOST_ONCE: &str = "at-most-once: a handler ran twice";
-const BUSY_CONNECTION_PROBE: &str =
-    "busy-connection probe: a busy connection was retired by the idle probe";
+const BUSY_CONNECTION_PROBE: &str = "busy-connection probe: a busy connection was retired by the idle probe";
 const EXPIRY_DRAIN: &str = "expiry drain: an expired connection was held by a slow call";
 const ORPHAN_SHARE: &str = "orphan cap: orphan actions held the guest share of a connection";
-pub(super) const EARLY_DATA_CLEANUP: &str =
-    "0-RTT reject cleanup: a rejected 0-RTT left bytes or demands behind";
+pub(super) const EARLY_DATA_CLEANUP: &str = "0-RTT reject cleanup: a rejected 0-RTT left bytes or demands behind";
 pub(super) const SLUG: &str = "app";
 const LOAD_WAIT: Duration = Duration::from_secs(30);
 const SLOW_CALL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -73,32 +71,23 @@ fn a_load_and_a_symbol_fetch_retry_a_busy_reset_after_another_view_spent_the_bus
     };
     sim.server().answer_unscripted(busy);
     for ticket in 1..=BUSY_STORM_CALLS {
-        let mut request = build_call(
-            &sim,
-            WIRE_OP_QUERY,
-            &format!("/storm/{ticket}"),
-            CALL_TIMEOUT,
-        );
+        let mut request = build_call(&sim, WIRE_OP_QUERY, &format!("/storm/{ticket}"), CALL_TIMEOUT);
         request.instance = 2;
         sim.client().call(sim.remote(), None, request, ticket);
     }
     sim.advance(BUSY_STORM_WAIT);
     let storm = sim.take_results();
     assert_eq!(storm.len(), BUSY_STORM_CALLS as usize);
-    let reset_then_ok =
-        |answer: &[u8]| [Answer::BusyReset { after_head: false }, Answer::ok(answer)];
+    let reset_then_ok = |answer: &[u8]| [Answer::BusyReset { after_head: false }, Answer::ok(answer)];
     sim.server().script("/", reset_then_ok(IMAGE));
-    sim.server()
-        .script(&format!("symbols/{SLUG}"), reset_then_ok(TABLE));
+    sim.server().script(&format!("symbols/{SLUG}"), reset_then_ok(TABLE));
     let (load, symbols) = (BUSY_STORM_CALLS + 1, BUSY_STORM_CALLS + 2);
     sim.client().load(sim.remote(), None, load);
-    sim.client()
-        .fetch_symbols(sim.remote(), None, SLUG, symbols);
+    sim.client().fetch_symbols(sim.remote(), None, SLUG, symbols);
     sim.advance(LOAD_WAIT);
     let results = sim.take_results();
-    let has_table = (results.iter()).any(|result| {
-        result.ticket == symbols && matches!(result.payload, LoadPayload::Symbol(Some(_)))
-    });
+    let has_table = (results.iter())
+        .any(|result| result.ticket == symbols && matches!(result.payload, LoadPayload::Symbol(Some(_))));
     let has_loaded = has_loaded(&results, load);
     check_oracle(&mut sim, has_loaded && has_table, ANTI_STARVATION);
 }
@@ -194,8 +183,7 @@ fn a_call_of_another_view_goes_out_beside_the_orphan_actions_of_a_dropped_view()
     sim.advance(ANSWER_WAIT);
     let results = sim.take_results();
     let has_answer = (results.iter()).any(|result| {
-        result.ticket == ticket
-            && matches!(&result.payload, LoadPayload::Call(call) if call.body == b"items")
+        result.ticket == ticket && matches!(&result.payload, LoadPayload::Call(call) if call.body == b"items")
     });
     check_oracle(&mut sim, has_answer, ORPHAN_SHARE);
 }
@@ -348,11 +336,9 @@ pub(super) fn check_oracle(sim: &mut SimNet, holds: bool, message: &str) {
 }
 
 fn has_loaded(results: &[LoadResult], ticket: u64) -> bool {
-    (results.iter())
-        .any(|result| result.ticket == ticket && matches!(result.payload, LoadPayload::Load(Ok(_))))
+    (results.iter()).any(|result| result.ticket == ticket && matches!(result.payload, LoadPayload::Load(Ok(_))))
 }
 
 fn is_stream_chunk(result: &LoadResult, ticket: u64) -> bool {
-    result.ticket == ticket
-        && matches!(&result.payload, LoadPayload::Call(call) if call.flags & CQE_MORE != 0)
+    result.ticket == ticket && matches!(&result.payload, LoadPayload::Call(call) if call.flags & CQE_MORE != 0)
 }

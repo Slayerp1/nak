@@ -3,20 +3,17 @@ use std::sync::Arc;
 
 use bytes::BytesMut;
 use quinn_proto::{
-    ApplicationClose, ConnectionClose, DatagramEvent, EndpointConfig, TransportError,
-    TransportErrorCode,
+    ApplicationClose, ConnectionClose, DatagramEvent, EndpointConfig, TransportError, TransportErrorCode,
 };
 
 use nak_abi::delegation::DelegationSan;
 use nak_abi::wire::{
-    CLIENT_MAX_STREAM_WINDOW, ERR_BUSY, ERR_CANCELLED, Flight1RequestHeader, MAX_ROUTE_LEN,
-    MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_LEN,
-    MUX_INITIAL_REQ_STREAM_CREDIT, WIRE_OP_ACTION, WIRE_OP_QUERY, WIRE_OP_STREAM,
+    CLIENT_MAX_STREAM_WINDOW, ERR_BUSY, ERR_CANCELLED, Flight1RequestHeader, MAX_ROUTE_LEN, MAX_SQE_RECV_LEN,
+    MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_LEN, MUX_INITIAL_REQ_STREAM_CREDIT, WIRE_OP_ACTION, WIRE_OP_QUERY,
+    WIRE_OP_STREAM,
 };
 use nak_pack::{build_delegation, derive_pubkey};
-use nak_transport::{
-    Clock, ServerSessionStore, SystemClock, build_client_quic_config, build_server_quic_config,
-};
+use nak_transport::{Clock, ServerSessionStore, SystemClock, build_client_quic_config, build_server_quic_config};
 
 use super::*;
 use crate::net::CallRequest;
@@ -47,16 +44,10 @@ fn a_local_unknown_ca_reads_as_another_key_and_every_other_alert_as_a_tls_failur
     };
     let tls = |alert: &str| AttemptError::Tls(alert.to_owned());
     let rows = [
-        (
-            local(AlertDescription::UnknownCA),
-            AttemptError::KeyMismatch,
-        ),
+        (local(AlertDescription::UnknownCA), AttemptError::KeyMismatch),
         (peer(AlertDescription::UnknownCA), tls("UnknownCA")),
         (local(AlertDescription::DecryptError), tls("DecryptError")),
-        (
-            peer(AlertDescription::CertificateExpired),
-            tls("CertificateExpired"),
-        ),
+        (peer(AlertDescription::CertificateExpired), tls("CertificateExpired")),
     ];
     for (error, expected) in rows {
         assert_eq!(classify_quic_error(&error), expected, "{error}");
@@ -92,10 +83,7 @@ fn a_local_unknown_ca_reads_as_another_key_and_every_other_alert_as_a_tls_failur
             rustls::Error::AlertReceived(AlertDescription::NoApplicationProtocol),
             tls("NoApplicationProtocol"),
         ),
-        (
-            rustls::Error::NoApplicationProtocol,
-            tls("NoApplicationProtocol"),
-        ),
+        (rustls::Error::NoApplicationProtocol, tls("NoApplicationProtocol")),
     ];
     for (error, expected) in tls_rows {
         assert_eq!(classify_tls_error(&error), expected, "{error}");
@@ -132,10 +120,7 @@ fn the_tail_of_a_request_past_its_stream_window_waits_and_an_abandoned_tail_rese
 #[test]
 fn a_quic_stream_at_a_demand_of_0_keeps_the_server_within_its_window_and_a_demand_reads_at_once() {
     let mut pair = QuicPair::connect();
-    let stream = pair
-        .client
-        .open(b"head".to_vec(), Bytes::new(), 0, 0)
-        .unwrap();
+    let stream = pair.client.open(b"head".to_vec(), Bytes::new(), 0, 0).unwrap();
     assert!(pair.client.set_read_demand(stream, 0).is_empty());
     pair.pump();
     let StreamKey::Quic(id) = stream else {
@@ -226,10 +211,7 @@ fn a_quic_client_buffers_uploads_past_the_default_send_window_of_quinn_in_one_fl
 #[test]
 fn a_quic_stream_at_a_demand_of_0_reads_a_reset_and_no_bytes() {
     let mut pair = QuicPair::connect();
-    let stream = pair
-        .client
-        .open(b"head".to_vec(), Bytes::new(), 0, 0)
-        .unwrap();
+    let stream = pair.client.open(b"head".to_vec(), Bytes::new(), 0, 0).unwrap();
     assert!(pair.client.set_read_demand(stream, 0).is_empty());
     pair.pump();
     let StreamKey::Quic(id) = stream else {
@@ -242,10 +224,7 @@ fn a_quic_stream_at_a_demand_of_0_reads_a_reset_and_no_bytes() {
     assert!(pair.signals.is_empty());
     assert!(pair.client.set_read_demand(stream, 0).is_empty());
     let (_, server) = pair.server.as_mut().unwrap();
-    server
-        .send_stream(id)
-        .reset(VarInt::from_u32(ERR_BUSY))
-        .unwrap();
+    server.send_stream(id).reset(VarInt::from_u32(ERR_BUSY)).unwrap();
     pair.signals.clear();
     pair.pump();
     let codes: Vec<u64> = (pair.signals.iter())
@@ -264,9 +243,7 @@ fn a_quic_call_read_as_its_answer_comes_keeps_the_window_of_its_open() {
     let mut pair = QuicPair::connect();
     let mut job = build_call_job(WIRE_OP_QUERY, 1 << 20);
     let window = job.calculate_quic_window();
-    let stream = (pair.client)
-        .open(b"head".to_vec(), Bytes::new(), 0, window)
-        .unwrap();
+    let stream = (pair.client).open(b"head".to_vec(), Bytes::new(), 0, window).unwrap();
     let StreamKey::Quic(id) = stream else {
         unreachable!("a QUIC connection opens QUIC streams");
     };
@@ -357,8 +334,7 @@ fn a_quic_stream_and_a_held_picture_keep_their_window_while_their_reader_waits()
 // calls of 16 MiB, 117 smaller calls, 32 streams and 15 held pictures at the 512 KiB of the transport parameters, and
 // one picture at `CLIENT_MAX_STREAM_WINDOW`
 #[test]
-fn the_windows_a_quic_client_opens_for_one_view_behind_a_server_that_holds_back_every_answer_add_up_to_194_mib()
- {
+fn the_windows_a_quic_client_opens_for_one_view_behind_a_server_that_holds_back_every_answer_add_up_to_194_mib() {
     let mut pair = QuicPair::connect();
     let jobs = [
         build_call_job(WIRE_OP_QUERY, MAX_SQE_RECV_LEN),
@@ -368,8 +344,7 @@ fn the_windows_a_quic_client_opens_for_one_view_behind_a_server_that_holds_back_
         build_picture_job(),
     ];
     let streams = jobs.each_ref().map(|job| open_job(&mut pair, job));
-    pair.client
-        .consume(streams[4], 0, CLIENT_MAX_STREAM_WINDOW, pair.now);
+    pair.client.consume(streams[4], 0, CLIENT_MAX_STREAM_WINDOW, pair.now);
     pair.pump();
     let (_, server) = pair.server.as_mut().unwrap();
     server.set_send_window(u64::from(2 * CLIENT_MAX_STREAM_WINDOW));
@@ -419,8 +394,7 @@ impl QuicPair {
         )
         .unwrap();
         let sessions = Arc::new(ServerSessionStore::new(not_after, 1024, clock.clone()));
-        let server_config =
-            build_server_quic_config(cert, &SERVER_KEY, sessions, 1000, clock.clone()).unwrap();
+        let server_config = build_server_quic_config(cert, &SERVER_KEY, sessions, 1000, clock.clone()).unwrap();
         let config = Arc::new(EndpointConfig::default());
         let server_endpoint = Endpoint::new(config.clone(), Some(server_config), true, None);
         let mut client_endpoint = Endpoint::new(config, None, true, None);
@@ -460,9 +434,9 @@ impl QuicPair {
                 let datagram = BytesMut::from(&buffer[..transmit.size]);
                 buffer.clear();
                 has_moved = true;
-                let event =
-                    self.server_endpoint
-                        .handle(now, CLIENT, None, None, datagram, &mut Vec::new());
+                let event = self
+                    .server_endpoint
+                    .handle(now, CLIENT, None, None, datagram, &mut Vec::new());
                 match event {
                     Some(DatagramEvent::NewConnection(incoming)) => {
                         let accepted = self
@@ -495,14 +469,9 @@ impl QuicPair {
                     let datagram = BytesMut::from(&buffer[..transmit.size]);
                     buffer.clear();
                     has_moved = true;
-                    let event = self.client_endpoint.handle(
-                        now,
-                        SERVER,
-                        None,
-                        None,
-                        datagram,
-                        &mut Vec::new(),
-                    );
+                    let event = self
+                        .client_endpoint
+                        .handle(now, SERVER, None, None, datagram, &mut Vec::new());
                     if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
                         quic.connection.handle_event(event);
                     }
@@ -563,12 +532,7 @@ fn read_server_streams(server: &mut Connection, received: &mut HashMap<StreamId,
 
 fn build_call_job(wire_op: u8, recv_len: u32) -> Job {
     let request = build_call(wire_op, recv_len);
-    Job::new(
-        1,
-        JobKind::from_request(Box::new(request)),
-        "/",
-        Instant::now(),
-    )
+    Job::new(1, JobKind::from_request(Box::new(request)), "/", Instant::now())
 }
 
 fn build_picture_job() -> Job {
@@ -595,12 +559,7 @@ fn build_call(wire_op: u8, recv_len: u32) -> CallRequest {
 /// Opens the stream of `job` as the net loop does, with its window at open and its reads.
 fn open_job(pair: &mut QuicPair, job: &Job) -> StreamKey {
     let stream = (pair.client)
-        .open(
-            b"head".to_vec(),
-            Bytes::new(),
-            0,
-            job.calculate_quic_window(),
-        )
+        .open(b"head".to_vec(), Bytes::new(), 0, job.calculate_quic_window())
         .unwrap();
     job.start_reads(&mut pair.client, stream, pair.now);
     stream

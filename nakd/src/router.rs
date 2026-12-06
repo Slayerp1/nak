@@ -18,9 +18,8 @@ use bytes::Bytes;
 
 use nak_abi::route::{decode_percent, split_query_params};
 use nak_abi::wire::{
-    CONTENT_BYTES, CONTENT_UTF8, MAX_SQE_RECV_LEN, OUTCOME_APP_ERROR, OUTCOME_OK,
-    OUTCOME_RETRY_1RTT, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR,
-    TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
+    CONTENT_BYTES, CONTENT_UTF8, MAX_SQE_RECV_LEN, OUTCOME_APP_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT,
+    TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
 };
 
 use crate::catalog::Catalog;
@@ -71,11 +70,7 @@ impl Router {
         pattern: &str,
         handler: impl Fn(&Request) -> Result<Reply, AppError> + Send + Sync + 'static,
     ) -> Self {
-        self.add_route(
-            CallOp::Query,
-            pattern,
-            RouteHandler::Unary(Arc::new(handler)),
-        )
+        self.add_route(CallOp::Query, pattern, RouteHandler::Unary(Arc::new(handler)))
     }
 
     /// Adds an `ACTION` route. Its handler starts once the last byte of the request body has arrived.
@@ -84,11 +79,7 @@ impl Router {
         pattern: &str,
         handler: impl Fn(&Request) -> Result<Reply, AppError> + Send + Sync + 'static,
     ) -> Self {
-        self.add_route(
-            CallOp::Action,
-            pattern,
-            RouteHandler::Unary(Arc::new(handler)),
-        )
+        self.add_route(CallOp::Action, pattern, RouteHandler::Unary(Arc::new(handler)))
     }
 
     /// Adds a `STREAM` route that answers with `content_type`. Its handler gets the `StreamWriter` of the stream, and
@@ -140,11 +131,7 @@ impl Router {
             .unwrap_or(parallelism.clamp(MIN_ROUTER_WORKERS, MAX_ROUTER_WORKERS))
     }
 
-    pub(crate) fn check(
-        &self,
-        catalog: &Catalog,
-        single_file: Option<&Path>,
-    ) -> Result<(), String> {
+    pub(crate) fn check(&self, catalog: &Catalog, single_file: Option<&Path>) -> Result<(), String> {
         if let Some(error) = self.errors.first() {
             return Err(error.clone());
         }
@@ -152,16 +139,11 @@ impl Router {
             return Err(".router_workers(n) needs at least 1 router thread".to_owned());
         }
         if !self.routes.is_empty() && catalog.find_app(b"").is_none() {
-            return Err(
-                "the routes of the root app need index.nak in the served folder".to_owned(),
-            );
+            return Err("the routes of the root app need index.nak in the served folder".to_owned());
         }
         for (index, (slug, app)) in self.apps.iter().enumerate() {
             if slug.is_empty() {
-                return Err(
-                    ".app(\"\", ..) names the root app, whose routes go on the top Router"
-                        .to_owned(),
-                );
+                return Err(".app(\"\", ..) names the root app, whose routes go on the top Router".to_owned());
             }
             if self.apps[..index].iter().any(|(other, _)| other == slug) {
                 return Err(format!("the app '{slug}' is mounted twice"));
@@ -180,8 +162,7 @@ impl Router {
                 ));
             }
             if catalog.find_app(slug.as_bytes()).is_none() {
-                let mut error =
-                    format!("the routes of the app '{slug}' need {slug}.nak in the served folder");
+                let mut error = format!("the routes of the app '{slug}' need {slug}.nak in the served folder");
                 if let Some(file) = single_file {
                     let _ = write!(error, ", and {} is served as the root app", file.display());
                 }
@@ -478,9 +459,7 @@ impl RouterJob {
     /// Takes the job on a router thread, or drops it with its memory and its job slot when the I/O thread cancelled it
     /// while it was queued, so its handler does not run.
     pub(crate) fn start(self) -> Option<StartedJob> {
-        self.lease
-            .try_move(JOB_QUEUED, JOB_RUNNING)
-            .then_some(StartedJob(self))
+        self.lease.try_move(JOB_QUEUED, JOB_RUNNING).then_some(StartedJob(self))
     }
 }
 
@@ -494,12 +473,10 @@ impl StartedJob {
     pub(crate) fn run(self, now: Instant, ready: &CompletionSender) -> Completion {
         let Self(mut job) = self;
         let ran = match &job.handler {
-            RouteHandler::Unary(handler) => run_handler(|| handler(&job.request))
-                .map(|result| build_outcome(result, job.request.is_0rtt())),
-            RouteHandler::Stream {
-                content_type,
-                handler,
-            } => {
+            RouteHandler::Unary(handler) => {
+                run_handler(|| handler(&job.request)).map(|result| build_outcome(result, job.request.is_0rtt()))
+            }
+            RouteHandler::Stream { content_type, handler } => {
                 let (writer, feed) = open_stream(job.guard.split_off(0), job.target, ready.clone());
                 run_handler(|| handler(&job.request, writer)).map(|result| match result {
                     Ok(()) => BodyOutcome::Stream {
@@ -536,11 +513,7 @@ impl StartedJob {
         drop(request);
         drop(guard);
         drop(slot);
-        Completion::Router {
-            target,
-            outcome,
-            reply,
-        }
+        Completion::Router { target, outcome, reply }
     }
 }
 
@@ -684,9 +657,7 @@ struct PathPart<'a> {
 
 fn parse_pattern(pattern: &str) -> Result<Vec<Segment>, String> {
     let Some(rest) = pattern.strip_prefix('/') else {
-        return Err(format!(
-            "the route pattern '{pattern}' does not start with '/'"
-        ));
+        return Err(format!("the route pattern '{pattern}' does not start with '/'"));
     };
     if rest.is_empty() {
         return Ok(Vec::new());
@@ -695,9 +666,7 @@ fn parse_pattern(pattern: &str) -> Result<Vec<Segment>, String> {
     let mut segments = Vec::with_capacity(parts.len());
     for (index, part) in parts.iter().enumerate() {
         if matches!(*part, "" | ":" | "*") {
-            return Err(format!(
-                "the route pattern '{pattern}' has an empty segment"
-            ));
+            return Err(format!("the route pattern '{pattern}' has an empty segment"));
         }
         let segment = if let Some(name) = part.strip_prefix(':') {
             Segment::Param(name.into())
@@ -748,11 +717,7 @@ fn run_handler<T>(call: impl FnOnce() -> T) -> Result<T, String> {
     RUNS_HANDLER.set(true);
     let result = panic::catch_unwind(AssertUnwindSafe(call));
     RUNS_HANDLER.set(false);
-    result.map_err(|_| {
-        HANDLER_PANIC
-            .take()
-            .unwrap_or_else(|| "a handler panicked".to_owned())
-    })
+    result.map_err(|_| HANDLER_PANIC.take().unwrap_or_else(|| "a handler panicked".to_owned()))
 }
 
 fn build_outcome(result: Result<Reply, AppError>, is_0rtt: bool) -> BodyOutcome {
@@ -764,12 +729,7 @@ fn build_outcome(result: Result<Reply, AppError>, is_0rtt: bool) -> BodyOutcome 
             (OUTCOME_RETRY_1RTT, 0, 0, Bytes::new())
         }
         Ok(reply) => (OUTCOME_OK, reply.content_type, reply.code, reply.body),
-        Err(error) => (
-            OUTCOME_APP_ERROR,
-            error.content_type,
-            error.code,
-            error.body,
-        ),
+        Err(error) => (OUTCOME_APP_ERROR, error.content_type, error.code, error.body),
     };
     if body.len() > MAX_SQE_RECV_LEN as usize {
         return BodyOutcome::Failed(TRANSPORT_ERR_OVERSIZED);

@@ -23,8 +23,7 @@ fn the_reply_of_the_route_reaches_the_main_thread_with_the_ticket_of_the_load_on
     let folder = create_folder("prefetch-reply", &[("index.nak", &image)]);
     let calls = Arc::new(AtomicUsize::new(0));
     let router = Router::new().query("/items", count_calls(&calls, Bytes::from_static(b"items")));
-    let server =
-        LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
+    let server = LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
     let remote = server.parse_link("/items?page=2#top");
     for (ticket, transports) in [(1, Transports::QUIC_ONLY), (2, Transports::TCP_ONLY)] {
         calls.store(0, Ordering::SeqCst);
@@ -33,10 +32,7 @@ fn the_reply_of_the_route_reaches_the_main_thread_with_the_ticket_of_the_load_on
         assert!(fetched.has_route_payload, "{transports:?}");
         assert_eq!(fetched.was_tcp, transports == Transports::TCP_ONLY);
         let result = wait_for_call(&loads, ticket);
-        assert_eq!(
-            (result.outcome, &result.body[..]),
-            (CQE_OUTCOME_OK, &b"items"[..])
-        );
+        assert_eq!((result.outcome, &result.body[..]), (CQE_OUTCOME_OK, &b"items"[..]));
         assert_eq!(calls.load(Ordering::SeqCst), 1, "{transports:?}");
     }
 }
@@ -48,13 +44,9 @@ fn a_reply_of_1_mib_to_a_guest_that_reserves_2_mib_arrives_in_one_run_of_the_han
     let image = add_prefetch_record(&counted_loop_image(1));
     let folder = create_folder("prefetch-big", &[("index.nak", &image)]);
     let calls = Arc::new(AtomicUsize::new(0));
-    let big: Bytes = (0..BIG_REPLY_LEN)
-        .map(|at| at as u8)
-        .collect::<Vec<_>>()
-        .into();
+    let big: Bytes = (0..BIG_REPLY_LEN).map(|at| at as u8).collect::<Vec<_>>().into();
     let router = Router::new().query("/big", count_calls(&calls, big.clone()));
-    let server =
-        LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
+    let server = LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
     let remote = server.parse_link("/big");
     for (ticket, transports) in [(1, Transports::QUIC_ONLY), (2, Transports::TCP_ONLY)] {
         calls.store(0, Ordering::SeqCst);
@@ -91,8 +83,7 @@ fn a_retry_of_the_route_in_0rtt_sends_one_query_on_1rtt_and_keeps_the_image() {
             })
         }
     });
-    let server =
-        LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
+    let server = LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
     let remote = server.parse_link("/me");
     let (net, loads) = connect_client(Transports::QUIC_ONLY);
     assert!(!load_app(&net, &loads, &remote, 1).sent_early);
@@ -116,12 +107,7 @@ fn count_calls(
     }
 }
 
-fn load_app(
-    net: &NetClient,
-    loads: &Receiver<LoadResult>,
-    remote: &RemoteAddress,
-    ticket: u64,
-) -> FetchedBody {
+fn load_app(net: &NetClient, loads: &Receiver<LoadResult>, remote: &RemoteAddress, ticket: u64) -> FetchedBody {
     net.load(remote, None, ticket);
     let (received, payload) = wait_for_result(loads);
     assert_eq!(received, ticket);

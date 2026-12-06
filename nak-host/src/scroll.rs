@@ -39,7 +39,8 @@ const SETTLED_SPEED_PX_PER_S: f64 = GLIDE_ANGULAR_FREQUENCY * SETTLED_DISTANCE_P
 // solver that one of them placed never skips the place of the other
 static NEXT_SCROLL_EPOCH: AtomicU64 = AtomicU64::new(1);
 
-/// The glide of one scroll position inside `[0, max_scroll]`, a critically damped spring toward its destination. A positive delta moves toward the top, the way a wheel notch away from the user does.
+/// The glide of one scroll position inside `[0, max_scroll]`, a critically damped spring toward its destination. A
+/// positive delta moves toward the top, the way a wheel notch away from the user does.
 #[derive(Default)]
 pub struct Glide {
     remaining_px: f64,
@@ -48,18 +49,20 @@ pub struct Glide {
 }
 
 impl Glide {
-    /// Adds `delta_px` to the distance left while the destination can move that way, and keeps the velocity, so quick notches build up speed with no stop between them.
+    /// Adds `delta_px` to the distance left while the destination can move that way, and keeps the velocity, so quick
+    /// notches build up speed with no stop between them.
     pub fn add(&mut self, delta_px: i32, scroll: i32, max_scroll: i32) -> bool {
         let destination = self.calculate_destination(scroll);
-        let can_move =
-            (delta_px > 0 && destination > 0) || (delta_px < 0 && destination < max_scroll);
+        let can_move = (delta_px > 0 && destination > 0) || (delta_px < 0 && destination < max_scroll);
         if can_move {
             self.remaining_px += f64::from(delta_px);
         }
         can_move
     }
 
-    /// Moves `scroll` by the whole pixels the spring covers in `elapsed`. At an end of `[0, max_scroll]` the glide ends once its destination lies at or past that end, so a notch back from the end moves at once, and a step the end cuts short gives its pixels back to a glide that heads away from it.
+    /// Moves `scroll` by the whole pixels the spring covers in `elapsed`. At an end of `[0, max_scroll]` the glide
+    /// ends once its destination lies at or past that end, so a notch back from the end moves at once, and a step
+    /// the end cuts short gives its pixels back to a glide that heads away from it.
     pub fn step(&mut self, elapsed: Duration, scroll: &mut i32, max_scroll: i32) {
         if !self.is_active() {
             return;
@@ -73,8 +76,7 @@ impl Glide {
             self.velocity = 0.0;
         }
         let destination = self.calculate_destination(target);
-        if (target == 0 && destination <= 0) || (target == max_scroll && destination >= max_scroll)
-        {
+        if (target == 0 && destination <= 0) || (target == max_scroll && destination >= max_scroll) {
             *self = Self::default();
         }
     }
@@ -98,7 +100,8 @@ impl Glide {
         (self.remaining_px + self.carry_px).round() as i32
     }
 
-    // @INVARIANT The pixels handed out plus the carry and the distance left always add up to the notches added, so a glide lands on the same pixel as the same notches with no glide at any refresh rate
+    // @INVARIANT The pixels handed out plus the carry and the distance left always add up to the notches added, so
+    // a glide lands on the same pixel as the same notches with no glide at any refresh rate
     fn advance(&mut self, dt: f64) -> i32 {
         let omega = GLIDE_ANGULAR_FREQUENCY;
         let [r0, v0] = [self.remaining_px, self.velocity];
@@ -126,10 +129,7 @@ pub fn calculate_glide_start(offset: i32, destination: i32, box_length: i32, gli
     } else {
         0
     };
-    offset.clamp(
-        destination.saturating_sub(reach),
-        destination.saturating_add(reach),
-    )
+    offset.clamp(destination.saturating_sub(reach), destination.saturating_add(reach))
 }
 
 /// One scrollbar of a View, the scroll container named by its key and the axis of the bar.
@@ -174,16 +174,8 @@ impl ScrollTarget {
         }
         let item = (name.iter().rposition(|&byte| byte == b'-'))
             .filter(|&dash| dash > 0)
-            .and_then(|dash| {
-                Some(item_id(
-                    &name[..dash],
-                    parse_canonical_u32(&name[dash + 1..])?,
-                ))
-            });
-        Self::Fragment {
-            plain: id(name),
-            item,
-        }
+            .and_then(|dash| Some(item_id(&name[..dash], parse_canonical_u32(&name[dash + 1..])?)));
+        Self::Fragment { plain: id(name), item }
     }
 }
 
@@ -209,10 +201,7 @@ impl SavedScroll {
             });
             match at {
                 Some(at) => self.offsets[at].offset = offset,
-                None => self.offsets.push(ScrollOffset {
-                    id: pair.id,
-                    offset,
-                }),
+                None => self.offsets.push(ScrollOffset { id: pair.id, offset }),
             }
             if pair.offset[VERTICAL] != LANDED_AXIS {
                 self.stuck_ids.retain(|&id| id != pair.id);
@@ -297,9 +286,7 @@ impl ScrollStates {
 
     /// The anchor the last solve that wrote its states back chose for the container `id`, gone after a `scroll_to` moved it.
     pub fn find_anchor(&self, id: u64) -> Anchor {
-        self.by_id
-            .get(&id)
-            .map_or(Anchor::default(), |state| state.anchor)
+        self.by_id.get(&id).map_or(Anchor::default(), |state| state.anchor)
     }
 
     /// The anchor of the container `id` while its offset on y is the one the anchor was chosen at, so a place keeps it as
@@ -311,9 +298,7 @@ impl ScrollStates {
     }
 
     pub fn find_max(&self, bar: Scrollbar) -> i32 {
-        self.by_id
-            .get(&bar.id)
-            .map_or(0, |state| state.max[bar.axis])
+        self.by_id.get(&bar.id).map_or(0, |state| state.max[bar.axis])
     }
 
     /// Whether the vertical scroll of the container `id` keeps to the bottom of its content, as it does before its first
@@ -338,9 +323,7 @@ impl ScrollStates {
             return false;
         };
         let offset = state.offset[bar.axis];
-        state.offset[bar.axis] = offset
-            .saturating_sub(delta_px)
-            .clamp(0, state.max[bar.axis]);
+        state.offset[bar.axis] = offset.saturating_sub(delta_px).clamp(0, state.max[bar.axis]);
         let has_moved = state.offset[bar.axis] != offset;
         if has_moved && bar.axis == VERTICAL {
             state.seeks_end = false;
@@ -407,9 +390,7 @@ impl ScrollStates {
 
     /// Remaining glide distance in device pixels per axis for container `id` (positive when gliding toward `0`).
     pub fn calculate_pending_glide_px(&self, id: u64) -> [i32; 2] {
-        (self.by_id.get(&id)).map_or([0; 2], |state| {
-            state.glides.each_ref().map(Glide::calculate_pending_px)
-        })
+        (self.by_id.get(&id)).map_or([0; 2], |state| state.glides.each_ref().map(Glide::calculate_pending_px))
     }
 
     /// Adds `delta_px` of a touchpad or an autoscroll to the fraction `bar` keeps, and returns the whole pixels. A text area
@@ -535,9 +516,7 @@ impl ScrollStates {
             })
             .collect();
         let stuck_ids = (self.kept_ids.iter().copied())
-            .filter(|id| {
-                (self.by_id.get(id)).is_some_and(|state| state.sticks_to_bottom && state.is_stuck)
-            })
+            .filter(|id| (self.by_id.get(id)).is_some_and(|state| state.sticks_to_bottom && state.is_stuck))
             .collect();
         SavedScroll {
             scale_permille,
@@ -578,9 +557,7 @@ impl ScrollStates {
     pub fn rescale(&mut self, from: u16, to: u16) {
         self.finish_glides();
         for state in self.by_id.values_mut() {
-            state.offset = state
-                .offset
-                .map(|offset| rescale_device_px(offset, from, to));
+            state.offset = state.offset.map(|offset| rescale_device_px(offset, from, to));
             state.max = state.max.map(|max| rescale_device_px(max, from, to));
             state.anchor.content_y = rescale_device_px(state.anchor.content_y, from, to);
             state.anchored_offset = rescale_device_px(state.anchored_offset, from, to);
@@ -726,10 +703,7 @@ fn parse_canonical_u32(digits: &[u8]) -> Option<u32> {
 #[cfg(test)]
 impl Scrollbar {
     pub const fn horizontal(id: u64) -> Self {
-        Self {
-            id,
-            axis: HORIZONTAL,
-        }
+        Self { id, axis: HORIZONTAL }
     }
 
     pub const fn vertical(id: u64) -> Self {

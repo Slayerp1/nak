@@ -5,8 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::guest_net::{GuestNet, RequestLog, is_valid_request_path};
 use crate::encoded_images::{
-    BrokenImage, EncodedId, EncodedSource, IMAGE_CLOCK, ImageHeader, MAX_UNSEEN_ENTRIES,
-    PrefixSize, read_prefix_size,
+    BrokenImage, EncodedId, EncodedSource, IMAGE_CLOCK, ImageHeader, MAX_UNSEEN_ENTRIES, PrefixSize, read_prefix_size,
 };
 use crate::layout::{InvalidTarget, LayoutSolver};
 use crate::net::CallResult;
@@ -19,11 +18,7 @@ use nak_abi::wire::{
 pub(crate) const MAX_PICTURE_FETCHES: usize = 16;
 const MAX_PATH_COPY_BYTES: usize = MAX_RESPONSE_LEN as usize;
 const PATH_GENERATION: u64 = 1 << 63;
-const RETRY_WAITS: [Duration; 3] = [
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-];
+const RETRY_WAITS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
 const REFUSALS: usize = 3;
 const BROKEN_SLOT: (EncodedId, u32) = (
     EncodedId {
@@ -143,8 +138,7 @@ impl PathImages {
             if self.tickets.len() >= MAX_PICTURE_FETCHES {
                 return;
             }
-            let is_file_gone =
-                (self.entries.get(&id.generation)).is_some_and(|entry| entry.bytes.is_none());
+            let is_file_gone = (self.entries.get(&id.generation)).is_some_and(|entry| entry.bytes.is_none());
             if is_file_gone {
                 self.start_fetch(id.generation, net, now);
             }
@@ -153,27 +147,15 @@ impl PathImages {
 
     /// Completes an in-flight picture fetch, scheduling retries after 1 s, 2 s, and 4 s for transient transport errors
     /// (`Busy`, timeout, reset, or connect failure) and marking permanent failures broken with a DevTools row.
-    pub(crate) fn finish(
-        &mut self,
-        ticket: u64,
-        result: CallResult,
-        log: &mut RequestLog,
-        now: Instant,
-    ) -> bool {
+    pub(crate) fn finish(&mut self, ticket: u64, result: CallResult, log: &mut RequestLog, now: Instant) -> bool {
         let Some(generation) = self.end_fetch(ticket) else {
             return false;
         };
-        let entry = self
-            .entries
-            .get_mut(&generation)
-            .expect("a ticket names its entry");
+        let entry = self.entries.get_mut(&generation).expect("a ticket names its entry");
         if result.outcome == CQE_OUTCOME_OK {
             entry.failures = 0;
             let bytes = Arc::new(result.body);
-            let old_len = entry
-                .bytes
-                .replace(Arc::clone(&bytes))
-                .map_or(0, |old| old.len());
+            let old_len = entry.bytes.replace(Arc::clone(&bytes)).map_or(0, |old| old.len());
             self.copied_bytes = self.copied_bytes - old_len + bytes.len();
             entry.is_header_current = false;
             let mut rebinds = false;
@@ -217,22 +199,13 @@ impl PathImages {
 
     /// Reads the size of a picture from the leading bytes its fetch received so far, and returns whether its size changed.
     /// A prefix the header walk refuses stops the fetch and makes the picture broken.
-    pub(crate) fn take_prefix(
-        &mut self,
-        ticket: u64,
-        prefix: &[u8],
-        net: &GuestNet,
-        log: &mut RequestLog,
-    ) -> bool {
+    pub(crate) fn take_prefix(&mut self, ticket: u64, prefix: &[u8], net: &GuestNet, log: &mut RequestLog) -> bool {
         let Some(&generation) = self.tickets.get(&ticket) else {
             return false;
         };
         match read_prefix_size(prefix) {
             PrefixSize::Size(size_word) => {
-                let entry = self
-                    .entries
-                    .get_mut(&generation)
-                    .expect("a ticket names its entry");
+                let entry = self.entries.get_mut(&generation).expect("a ticket names its entry");
                 mem::replace(&mut entry.size_word, size_word) != size_word
             }
             PrefixSize::Refused(broken) => {
@@ -351,11 +324,7 @@ impl PathImages {
 
     /// Evicts cached file copies past `copy_budget`, dropping unseen entries (oldest first) before seen entries outside
     /// `kept_path_slots`, while keeping any copy with a pending decode.
-    pub(crate) fn drop_copies(
-        &mut self,
-        solver: &LayoutSolver,
-        decode_ids: impl Iterator<Item = EncodedId>,
-    ) {
+    pub(crate) fn drop_copies(&mut self, solver: &LayoutSolver, decode_ids: impl Iterator<Item = EncodedId>) {
         if self.copied_bytes <= self.copy_budget {
             return;
         }
@@ -389,12 +358,7 @@ impl PathImages {
         mem::take(&mut self.dead_generations)
     }
 
-    fn find_slot(
-        &mut self,
-        path: &str,
-        has_origin: bool,
-        log: &mut RequestLog,
-    ) -> ((EncodedId, u32), bool) {
+    fn find_slot(&mut self, path: &str, has_origin: bool, log: &mut RequestLog) -> ((EncodedId, u32), bool) {
         let bind = self.bind;
         // A path whose fragment fails the check takes a separate entry under its whole text, so it breaks neither the
         // file of its path nor lets its fragment through
@@ -406,18 +370,13 @@ impl PathImages {
             Some(&generation) => generation,
             None => self.insert_entry(key, has_origin, log),
         };
-        let entry = self
-            .entries
-            .get_mut(&generation)
-            .expect("a path names its entry");
+        let entry = self.entries.get_mut(&generation).expect("a path names its entry");
         let is_new = entry.last_bind != bind;
         entry.last_bind = bind;
         entry.unseen_since = None;
         let slot = match entry.fetch {
             Fetch::Broken => BROKEN_SLOT,
-            Fetch::Idle | Fetch::InFlight { .. } | Fetch::Retry { .. } => {
-                (build_id(generation), entry.size_word)
-            }
+            Fetch::Idle | Fetch::InFlight { .. } | Fetch::Retry { .. } => (build_id(generation), entry.size_word),
         };
         (slot, is_new)
     }
@@ -444,11 +403,7 @@ impl PathImages {
                 header: None,
                 is_header_current: false,
                 bytes: None,
-                fetch: if refusal.is_some() {
-                    Fetch::Broken
-                } else {
-                    Fetch::Idle
-                },
+                fetch: if refusal.is_some() { Fetch::Broken } else { Fetch::Idle },
                 failures: 0,
                 last_bind: 0,
                 unseen_since: None,
@@ -462,21 +417,12 @@ impl PathImages {
         let logged = &mut self.logged_refusals[refusal as usize];
         if !mem::replace(logged, true) {
             let text = refusal.to_string();
-            log.push_picture_failure(
-                &text,
-                CQE_OUTCOME_TRANSPORT_ERROR,
-                TRANSPORT_ERR_INVALID_ARG,
-                0,
-            );
+            log.push_picture_failure(&text, CQE_OUTCOME_TRANSPORT_ERROR, TRANSPORT_ERR_INVALID_ARG, 0);
         }
     }
 
     fn start_fetch(&mut self, generation: u64, net: &mut GuestNet, now: Instant) {
-        let Some(entry) = self
-            .entries
-            .get_mut(&generation)
-            .filter(|entry| entry.bytes.is_none())
-        else {
+        let Some(entry) = self.entries.get_mut(&generation).filter(|entry| entry.bytes.is_none()) else {
             return;
         };
         let is_due = match entry.fetch {
@@ -565,10 +511,7 @@ impl PathImages {
             }
         }
         unseen.sort_unstable();
-        let expired = unseen
-            .iter()
-            .take_while(|(last_bind, _)| *last_bind == 0)
-            .count();
+        let expired = unseen.iter().take_while(|(last_bind, _)| *last_bind == 0).count();
         let dropped = expired.max(unseen.len().saturating_sub(MAX_UNSEEN_ENTRIES));
         for &(_, generation) in &unseen[..dropped] {
             self.remove_entry(generation, net);
@@ -576,10 +519,7 @@ impl PathImages {
     }
 
     fn remove_entry(&mut self, generation: u64, net: Option<&GuestNet>) {
-        let entry = self
-            .entries
-            .remove(&generation)
-            .expect("a dropped entry is held");
+        let entry = self.entries.remove(&generation).expect("a dropped entry is held");
         self.generations.remove(&entry.path);
         self.copied_bytes -= entry.bytes.map_or(0, |bytes| bytes.len());
         if let Fetch::InFlight { ticket } = entry.fetch {

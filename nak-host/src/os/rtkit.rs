@@ -48,10 +48,7 @@ pub fn raise_thread(bus_path: &Path, uid: u32, tid: u64, nice: i32) -> io::Resul
             _ => {}
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "no reply from rtkit",
-    ))
+    Err(io::Error::new(io::ErrorKind::InvalidData, "no reply from rtkit"))
 }
 
 #[cfg(test)]
@@ -72,14 +69,12 @@ mod tests {
     fn rtkit_lowers_the_nice_of_a_thread_and_refuses_one_below_its_floor() {
         thread::spawn(|| {
             let bus = find_system_bus().expect("a system bus address");
-            let uid = fs::metadata("/proc/self")
-                .expect("the process folder")
-                .uid();
+            let uid = fs::metadata("/proc/self").expect("the process folder").uid();
             let tid = read_thread_id();
             raise_thread(&bus, uid, tid, RAISED_NICE).expect("rtkit raises the thread");
             assert_eq!(read_thread_nice(), RAISED_NICE);
-            let refused = raise_thread(&bus, uid, tid, BELOW_RTKIT_FLOOR)
-                .expect_err("rtkit refuses a nice below its floor");
+            let refused =
+                raise_thread(&bus, uid, tid, BELOW_RTKIT_FLOOR).expect_err("rtkit refuses a nice below its floor");
             assert!(!refused.to_string().is_empty());
         })
         .join()
@@ -89,8 +84,7 @@ mod tests {
     fn read_thread_id() -> u64 {
         let link = fs::read_link("/proc/thread-self").expect("the thread folder");
         let tid = link.file_name().and_then(|name| name.to_str());
-        tid.and_then(|tid| tid.parse().ok())
-            .expect("a numeric thread id")
+        tid.and_then(|tid| tid.parse().ok()).expect("a numeric thread id")
     }
 
     fn read_thread_nice() -> i32 {

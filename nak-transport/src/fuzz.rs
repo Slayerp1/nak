@@ -4,15 +4,13 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use nak_abi::delegation::{
-    DelegationParams, DelegationSan, MAX_DELEGATION_CERT_LEN, MAX_DELEGATION_SANS,
-    MAX_DELEGATION_TBS_LEN, MAX_DNS_NAME_LEN, encode_delegation_cert, encode_delegation_tbs,
-    parse_delegation_cert, validate_dns_name,
+    DelegationParams, DelegationSan, MAX_DELEGATION_CERT_LEN, MAX_DELEGATION_SANS, MAX_DELEGATION_TBS_LEN,
+    MAX_DNS_NAME_LEN, encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert, validate_dns_name,
 };
 use nak_abi::wire::{
-    MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MUX_INITIAL_REQ_STREAM_CREDIT,
-    MUX_KIND_CREDIT, MUX_KIND_DATA, MUX_KIND_FIN, MUX_KIND_HEADERS, MUX_KIND_PING, MUX_KIND_PONG,
-    MUX_KIND_RESET, MUX_KIND_STOP, MUX_MAX_DATA_PAYLOAD, MUX_MAX_REQ_STREAM_CREDIT,
-    MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS, MuxFrameHeader,
+    MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MUX_INITIAL_REQ_STREAM_CREDIT, MUX_KIND_CREDIT,
+    MUX_KIND_DATA, MUX_KIND_FIN, MUX_KIND_HEADERS, MUX_KIND_PING, MUX_KIND_PONG, MUX_KIND_RESET, MUX_KIND_STOP,
+    MUX_MAX_DATA_PAYLOAD, MUX_MAX_REQ_STREAM_CREDIT, MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS, MuxFrameHeader,
 };
 
 use crate::{MIN_WRITE_ROOM, MuxEvent, MuxRole, TcpMux, verify_delegation};
@@ -78,8 +76,7 @@ pub fn play_mux(data: &[u8]) {
     let mut admitted: HashSet<u32> = HashSet::new();
     let mut finished: HashSet<u32> = HashSet::new();
     let mut out = vec![0; MIN_WRITE_ROOM + 1024];
-    let max_buffered =
-        size_of::<MuxFrameHeader>() + MAX_REQUEST_HEADERS_BYTES.max(MUX_MAX_DATA_PAYLOAD) as usize;
+    let max_buffered = size_of::<MuxFrameHeader>() + MAX_REQUEST_HEADERS_BYTES.max(MUX_MAX_DATA_PAYLOAD) as usize;
     while let Some(op) = input.take_byte() {
         let fed = match op % 12 {
             0 => {
@@ -89,8 +86,8 @@ pub fn play_mux(data: &[u8]) {
             1 => {
                 let stream_id = input.pick_stream(&known);
                 let kind = input.take_byte().unwrap_or(0) & 0x7;
-                let field = u32::from(input.take_u16().unwrap_or(0))
-                    | (u32::from(input.take_byte().unwrap_or(0) & 0x3) << 16);
+                let field =
+                    u32::from(input.take_u16().unwrap_or(0)) | (u32::from(input.take_byte().unwrap_or(0) & 0x3) << 16);
                 let mut frame = MuxFrameHeader::new(stream_id, kind, field)
                     .unwrap()
                     .to_le_bytes()
@@ -213,16 +210,11 @@ pub fn play_mux(data: &[u8]) {
         assert!(mux.active_streams() <= MUX_MAX_STREAMS);
         for (stream_id, &held) in &unread {
             let stream_cap = match role {
-                MuxRole::Server if admitted.contains(stream_id) => {
-                    u64::from(MUX_MAX_REQ_STREAM_CREDIT)
-                }
+                MuxRole::Server if admitted.contains(stream_id) => u64::from(MUX_MAX_REQ_STREAM_CREDIT),
                 MuxRole::Server => u64::from(MUX_INITIAL_REQ_STREAM_CREDIT),
                 MuxRole::Client => u64::from(MUX_MAX_RESP_STREAM_CREDIT),
             };
-            assert!(
-                held <= stream_cap,
-                "stream {stream_id} holds {held} unread bytes"
-            );
+            assert!(held <= stream_cap, "stream {stream_id} holds {held} unread bytes");
         }
         if role == MuxRole::Server {
             let total: u64 = unread.values().sum();
@@ -272,11 +264,7 @@ pub fn play_mux_pair(data: &[u8]) {
                 if flow.fin {
                     continue;
                 }
-                let len = if op % 11 == 1 {
-                    usize::from(next()) * 512
-                } else {
-                    0
-                };
+                let len = if op % 11 == 1 { usize::from(next()) * 512 } else { 0 };
                 let fin = op % 11 == 2 || next() & 1 == 1;
                 let bytes = build_pattern(stream_id, flow.data.len(), len);
                 flow.data.extend_from_slice(&bytes);
@@ -377,18 +365,9 @@ pub fn play_mux_pair(data: &[u8]) {
     }
     let empty = Flow::default();
     for (stream_id, sent) in &requests {
-        let got = exchanges
-            .get(stream_id)
-            .map_or(&empty, |exchange| &exchange.got);
-        assert_eq!(
-            got.headers, sent.headers,
-            "request headers of stream {stream_id}"
-        );
-        assert_eq!(
-            got.data.len(),
-            sent.data.len(),
-            "request bytes of stream {stream_id}"
-        );
+        let got = exchanges.get(stream_id).map_or(&empty, |exchange| &exchange.got);
+        assert_eq!(got.headers, sent.headers, "request headers of stream {stream_id}");
+        assert_eq!(got.data.len(), sent.data.len(), "request bytes of stream {stream_id}");
         assert!(got.data == sent.data, "request bytes of stream {stream_id}");
         assert_eq!(got.fin, sent.fin, "request FIN of stream {stream_id}");
     }
@@ -403,14 +382,8 @@ pub fn play_mux_pair(data: &[u8]) {
             exchange.sent.data.len(),
             "response bytes of stream {stream_id}"
         );
-        assert!(
-            got.data == exchange.sent.data,
-            "response bytes of stream {stream_id}"
-        );
-        assert_eq!(
-            got.fin, exchange.sent.fin,
-            "response FIN of stream {stream_id}"
-        );
+        assert!(got.data == exchange.sent.data, "response bytes of stream {stream_id}");
+        assert_eq!(got.fin, exchange.sent.fin, "response FIN of stream {stream_id}");
     }
 }
 
@@ -515,9 +488,7 @@ fn take_server_events(exchanges: &mut BTreeMap<u32, ServerExchange>, events: Vec
                 exchange.got.headers.push(payload);
             }
             MuxEvent::Data { stream_id, payload } => {
-                let exchange = exchanges
-                    .get_mut(&stream_id)
-                    .expect("data on an open stream");
+                let exchange = exchanges.get_mut(&stream_id).expect("data on an open stream");
                 exchange.unread += payload.len() as u32;
                 exchange.got.data.extend_from_slice(&payload);
             }
@@ -527,27 +498,15 @@ fn take_server_events(exchanges: &mut BTreeMap<u32, ServerExchange>, events: Vec
     }
 }
 
-fn take_client_events(
-    responses: &mut HashMap<u32, Flow>,
-    unread: &mut HashMap<u32, u32>,
-    events: Vec<MuxEvent>,
-) {
+fn take_client_events(responses: &mut HashMap<u32, Flow>, unread: &mut HashMap<u32, u32>, events: Vec<MuxEvent>) {
     for event in events {
         match event {
             MuxEvent::Headers { stream_id, payload } => {
-                responses
-                    .entry(stream_id)
-                    .or_default()
-                    .headers
-                    .push(payload);
+                responses.entry(stream_id).or_default().headers.push(payload);
             }
             MuxEvent::Data { stream_id, payload } => {
                 *unread.entry(stream_id).or_default() += payload.len() as u32;
-                responses
-                    .entry(stream_id)
-                    .or_default()
-                    .data
-                    .extend_from_slice(&payload);
+                responses.entry(stream_id).or_default().data.extend_from_slice(&payload);
             }
             MuxEvent::Fin { stream_id } => responses.entry(stream_id).or_default().fin = true,
             other => panic!("the client sees {other:?} from an honest server"),
@@ -555,11 +514,7 @@ fn take_client_events(
     }
 }
 
-fn consume_server_reads(
-    server: &mut TcpMux,
-    exchanges: &mut BTreeMap<u32, ServerExchange>,
-    now: Instant,
-) {
+fn consume_server_reads(server: &mut TcpMux, exchanges: &mut BTreeMap<u32, ServerExchange>, now: Instant) {
     for (&stream_id, exchange) in exchanges.iter_mut() {
         let count = std::mem::take(&mut exchange.unread);
         let window = if exchange.is_admitted {
@@ -573,13 +528,7 @@ fn consume_server_reads(
 
 fn consume_client_reads(client: &mut TcpMux, unread: &mut HashMap<u32, u32>, now: Instant) {
     for (&stream_id, count) in unread.iter_mut() {
-        client.on_bytes_consumed(
-            stream_id,
-            std::mem::take(count),
-            MUX_MAX_RESP_STREAM_CREDIT,
-            false,
-            now,
-        );
+        client.on_bytes_consumed(stream_id, std::mem::take(count), MUX_MAX_RESP_STREAM_CREDIT, false, now);
     }
 }
 

@@ -35,8 +35,9 @@ use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
 use crate::os::files::open_external_url;
 use crate::pages::{
-    HostPage, KEYBOARD_SHORTCUTS, OPEN_KEYBOARD_SHORTCUTS, PinFailureAction, SEARCH_ENGINE_ROW, find_pin_failure_action,
-    find_settings_action, find_zoom_at_pointer, find_zoom_slider_key, is_search_url_field, is_selected_setting,
+    HostPage, KEYBOARD_SHORTCUTS, OPEN_KEYBOARD_SHORTCUTS, PinFailureAction, SEARCH_ENGINE_ROW,
+    find_pin_failure_action, find_settings_action, find_zoom_at_pointer, find_zoom_slider_key, is_search_url_field,
+    is_selected_setting,
 };
 use crate::pins::{PinStore, PinStoreError, SameKey};
 use crate::renderer::{FrameSlot, ImageTable, RING_SLOT_PRIMITIVES};
@@ -267,6 +268,7 @@ pub struct Shell {
     waits_hidden_title     : bool,
     view_bake_budget       : Option<Duration>,
     has_deferred_pictures  : bool,
+    has_presented          : bool,
 }
 
 impl Shell {
@@ -343,6 +345,7 @@ impl Shell {
             waits_hidden_title: false,
             view_bake_budget: None,
             has_deferred_pictures: false,
+            has_presented: false,
         }
     }
 
@@ -442,11 +445,19 @@ impl Shell {
         self.frame_log.take()
     }
 
+    /// The home page reads the registration from the first present on, so the cold start does not wait on the registry.
+    pub fn finish_first_present(&mut self) -> bool {
+        self.has_presented = true;
+        self.refresh_settings()
+    }
+
     pub fn refresh_settings(&mut self) -> bool {
-        let has_settings_page = (self.tabs.iter()).any(|tab| tab.views.iter().any(View::is_settings_page));
+        let views = || self.tabs.iter().flat_map(|tab| &tab.views);
+        let has_settings_page = views().any(View::is_settings_page);
+        let shows_registration = has_settings_page || (self.has_presented && views().any(View::is_home_page));
         let has_read_file = self.settings.read_changed_file();
         let has_new_reports = has_settings_page && self.settings.scan_crash_reports();
-        let has_new_registration = has_settings_page && self.settings.refresh_registration();
+        let has_new_registration = shows_registration && self.settings.refresh_registration();
         let has_changed = has_read_file || has_new_reports || has_new_registration;
         if has_changed {
             self.rebuild_from_settings();
@@ -1792,6 +1803,8 @@ impl Shell {
         self.get_view_mut(index).set_scale(view_scale);
         if self.get_view(index).is_settings_page() {
             self.settings.scan_crash_reports();
+            self.settings.refresh_registration();
+        } else if self.has_presented && self.get_view(index).is_home_page() {
             self.settings.refresh_registration();
         }
         self.body_rect = calculate_body_rect(window_w, window_h, self.scale_permille());
@@ -3252,7 +3265,7 @@ impl Shell {
                 self.build_pages();
                 return;
             }
-            if self.get_view(index).is_settings_page()
+            if self.get_view(index).reads_settings()
                 && let Some(action) = find_settings_action(clicked_id, &self.settings.values)
             {
                 // A press on another control takes the focus from the field of the search app, which saves its draft
@@ -4585,11 +4598,14 @@ impl Shell {
         if view.get_solver().find_focusable_index(id).is_none() {
             return false;
         }
+        if view.reads_settings()
+            && let Some(action) = find_settings_action(id, &self.settings.values)
+        {
+            self.settings.apply_action(action);
+            self.rebuild_from_settings();
+            return true;
+        }
         if view.is_settings_page() {
-            if let Some(action) = find_settings_action(id, &self.settings.values) {
-                self.settings.apply_action(action);
-                self.rebuild_from_settings();
-            }
             return true;
         }
         if view.find_pin_failure().is_some() {

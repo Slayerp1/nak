@@ -578,6 +578,9 @@ impl App {
         }
         if self.frames_presented == 1 {
             self.timer.mark("first_present");
+            if !self.measure_startup && self.shell.finish_first_present() {
+                self.request_redraw();
+            }
         }
         if let Some(run) = &mut self.resize_run {
             run.record_presented(frame_size);

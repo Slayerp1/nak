@@ -1458,7 +1458,12 @@ fn the_home_page_does_not_load_until_a_card_opens_its_app_with_the_key_of_the_li
     assert!(loads.left.try_recv().is_err());
     click_view_element(&mut shell, &mut buffers, id("studio"));
     loads.answer(&mut shell, Err(LoadError::Connect(String::new())));
-    let remote = &shell.get_view(0).load_banner().expect("the load of the card failed").request.remote;
+    let remote = &shell
+        .get_view(0)
+        .load_banner()
+        .expect("the load of the card failed")
+        .request
+        .remote;
     assert_eq!(remote.format_without_key(), "nak://nak-labs.org/studio");
     assert!(remote.key().is_some());
 }

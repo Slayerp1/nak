@@ -4,15 +4,23 @@
 //! so `parse_options` takes it as the one address of the launch.
 
 use std::env;
+use std::path::Path;
 
 pub use os::{read_registration, register, unregister};
 
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
+const EXEC_KEY: &str = "Exec=";
+const QUOTE: char = '"';
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum Registration {
     #[default]
     NotRegistered,
     RegisteredToThisNak,
     RegisteredToAnotherPath,
+    /// The entries open a nak at `exe`, a file that is not there anymore.
+    RegisteredToMissingFile {
+        exe: String,
+    },
 }
 
 fn read_exe_path() -> Result<String, String> {
@@ -20,6 +28,35 @@ fn read_exe_path() -> Result<String, String> {
     exe.into_os_string()
         .into_string()
         .map_err(|exe| format!("the path {} is not valid Unicode", exe.to_string_lossy()))
+}
+
+// An open command written by `register` starts with the quoted path of the exe, alone in the registry and on the Exec
+// line of a desktop entry
+fn find_quoted_exe(text: &str) -> Option<&str> {
+    let command = (text.lines())
+        .find_map(|line| line.strip_prefix(EXEC_KEY))
+        .unwrap_or(text);
+    let quoted = command.strip_prefix(QUOTE)?;
+    let end = quoted.find(QUOTE)?;
+    Some(&quoted[..end]).filter(|exe| !exe.is_empty())
+}
+
+fn classify_registration<const N: usize>(
+    found: &[Option<String>; N],
+    expected: &[&str; N],
+    nak_entries: usize,
+    ignores_case: bool,
+    is_file: impl Fn(&Path) -> bool,
+) -> Registration {
+    let registration = compare_registration(found, expected, nak_entries, ignores_case);
+    if registration != Registration::RegisteredToAnotherPath {
+        return registration;
+    }
+    let exe = (found[..nak_entries].iter().flatten()).find_map(|text| find_quoted_exe(text));
+    match exe {
+        Some(exe) if !is_file(Path::new(exe)) => Registration::RegisteredToMissingFile { exe: exe.to_owned() },
+        _ => registration,
+    }
 }
 
 fn compare_registration<const N: usize>(
@@ -58,7 +95,7 @@ mod os {
     };
     use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify};
 
-    use super::{Registration, compare_registration, read_exe_path};
+    use super::{Registration, classify_registration, read_exe_path};
 
     const IGNORES_PATH_CASE: bool = true;
     // Explorer also writes the Applications key of the exe at an Open With choice, so that entry comes last and only
@@ -90,7 +127,7 @@ mod os {
         ];
         let command = format_open_command(&exe);
         let expected = [command.as_str(), &command, FILE_TYPE_NAME, &command];
-        compare_registration(&found, &expected, NAK_ENTRIES, IGNORES_PATH_CASE)
+        classify_registration(&found, &expected, NAK_ENTRIES, IGNORES_PATH_CASE, Path::is_file)
     }
 
     pub fn register() -> Result<(), String> {
@@ -246,7 +283,7 @@ mod os {
     use std::path::Path;
     use std::process::Command;
 
-    use super::{Registration, compare_registration, read_exe_path};
+    use super::{Registration, classify_registration, read_exe_path};
     use crate::os::files::find_data_home;
 
     macro_rules! hicolor_icon {
@@ -320,7 +357,7 @@ mod os {
         let file_entry = format_desktop_entry(&exe, FILE_FIELD_CODE, FILE_MIME_TYPE);
         let link_entry = format_desktop_entry(&exe, LINK_FIELD_CODE, LINK_MIME_TYPE);
         let expected = [file_entry.as_str(), &link_entry, MIME_PACKAGE];
-        compare_registration(&found, &expected, found.len(), IGNORES_PATH_CASE)
+        classify_registration(&found, &expected, found.len(), IGNORES_PATH_CASE, Path::is_file)
     }
 
     // A file manager fills %u with a file URI and %f with a path, so files and links get one entry each
@@ -455,6 +492,44 @@ mod tests {
         );
         assert_eq!(
             compare_registration(&made_by_explorer, &expected, 2, true),
+            Registration::RegisteredToAnotherPath
+        );
+    }
+
+    // Catches a registration to a deleted exe that reads as another copy of nak, one to an exe that is there that reads
+    // as missing, a missing exe found in a registry command or on the Exec line of a desktop entry, and a command of
+    // another program without the quotes of `register` that reads as missing
+    #[test]
+    fn a_registration_whose_exe_is_gone_names_that_exe_and_one_whose_exe_is_there_stays_another_path() {
+        let expected = ["\"C:\\nak\\nak.exe\" -- \"%1\"", "nak.file"];
+        let moved = [
+            Some("\"D:\\old\\nak.exe\" -- \"%1\"".to_owned()),
+            Some("nak.file".to_owned()),
+        ];
+        let missing = Registration::RegisteredToMissingFile {
+            exe: "D:\\old\\nak.exe".to_owned(),
+        };
+        assert_eq!(classify_registration(&moved, &expected, 2, true, |_| false), missing);
+        assert_eq!(
+            classify_registration(&moved, &expected, 2, true, |exe| exe == Path::new("D:\\old\\nak.exe")),
+            Registration::RegisteredToAnotherPath
+        );
+        let this_nak = [Some(expected[0].to_owned()), Some(expected[1].to_owned())];
+        assert_eq!(
+            classify_registration(&this_nak, &expected, 2, true, |_| false),
+            Registration::RegisteredToThisNak
+        );
+        let entry = "[Desktop Entry]\nType=Application\nName=NAK\nExec=\"/home/zoe/old/nak\" -- %f\nNoDisplay=true\n";
+        let desktop_expected = ["[Desktop Entry]\nExec=\"/home/zoe/nak\" -- %f\n"];
+        assert_eq!(
+            classify_registration(&[Some(entry.to_owned())], &desktop_expected, 1, false, |_| false),
+            Registration::RegisteredToMissingFile {
+                exe: "/home/zoe/old/nak".to_owned()
+            }
+        );
+        let unquoted = [Some("D:\\other\\app.exe %1".to_owned()), None];
+        assert_eq!(
+            classify_registration(&unquoted, &expected, 2, true, |_| false),
             Registration::RegisteredToAnotherPath
         );
     }

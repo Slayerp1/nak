@@ -286,7 +286,7 @@ impl HostPage {
 
     pub fn build(self, ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState, metrics: &mut impl FontMetrics) {
         match self {
-            Self::Home => build_home(ui),
+            Self::Home => build_home(ui, settings),
             Self::Licenses => build_licenses(ui),
             Self::Settings => build_settings(ui, settings, metrics),
         }
@@ -755,7 +755,7 @@ fn write_buttons(ui: &mut Ui<&mut LayoutSolver>, buttons: &[(u64, &str)]) {
     });
 }
 
-fn build_home(ui: &mut Ui<&mut LayoutSolver>) {
+fn build_home(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
     let theme = ui.theme;
     let page = Style::new()
         .scroll_y()
@@ -777,6 +777,13 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>) {
     ui.container(page, |ui| {
         ui.container(frame, |ui| {
             ui.container(column, |ui| {
+                if let Registration::RegisteredToMissingFile { exe } = &settings.registration {
+                    let warning =
+                        format!(".nak files and nak:// links are registered to {exe}, and that file no longer exists.");
+                    ui.banner(Tone::Warning, warning.as_str(), |ui| {
+                        write_buttons(ui, &[(REGISTER, "Register"), (UNREGISTER, "Unregister")]);
+                    });
+                }
                 write_home_header(ui);
                 write_home_apps(ui);
                 let all_apps = Style::new().row().center_cross().gap(CONTROL_GAP);
@@ -1279,8 +1286,8 @@ fn write_search_url_setting(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyle
 
 fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {
     write_section(ui, "System", |ui| {
-        let registration = settings.registration;
-        let is_registered_here = registration == Registration::RegisteredToThisNak;
+        let registration = &settings.registration;
+        let is_registered_here = *registration == Registration::RegisteredToThisNak;
         let registration_note = match registration {
             Registration::RegisteredToThisNak => env::current_exe().map_or_else(
                 |_| "This copy of nak opens them now".to_owned(),
@@ -1288,6 +1295,7 @@ fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, 
             ),
             Registration::NotRegistered => "No program opens them now".to_owned(),
             Registration::RegisteredToAnotherPath => "Another copy of nak opens them now".to_owned(),
+            Registration::RegisteredToMissingFile { exe } => format!("Registered to {exe}, which no longer exists"),
         };
         let registration_label = "Open .nak files and nak:// links with this copy of nak";
         let notes = [registration_note.as_str()];
@@ -1645,6 +1653,39 @@ mod tests {
         }
     }
 
+    // Catches a home page without the warning when the registered exe is gone, a warning shown for another copy of nak
+    // or for no registration, and a warning whose buttons do not register or unregister
+    #[test]
+    fn the_home_page_warns_with_register_and_unregister_only_while_the_registered_exe_is_gone() {
+        let collect_home = |registration: Registration| {
+            let mut settings = SettingsState::default();
+            settings.registration = registration;
+            let mut solver = LayoutSolver::new();
+            let mut ui = solver.begin_host_frame(0);
+            HostPage::Home.build(&mut ui, &settings, &mut DeterministicAtlas::default());
+            let actions: Vec<SettingsAction> = (solver.elements().iter())
+                .filter_map(|element| find_settings_action(element.id, &settings.values))
+                .collect();
+            let texts: Vec<String> = (0..solver.elements().len())
+                .map(|index| solver.get_element_text(index).to_owned())
+                .collect();
+            (actions, texts)
+        };
+        let exe = "D:\\old\\nak.exe";
+        let (actions, texts) = collect_home(Registration::RegisteredToMissingFile { exe: exe.to_owned() });
+        assert_eq!(actions, [SettingsAction::Register, SettingsAction::Unregister]);
+        assert_eq!(texts.iter().filter(|text| text.contains(exe)).count(), 1);
+        for registration in [
+            Registration::NotRegistered,
+            Registration::RegisteredToThisNak,
+            Registration::RegisteredToAnotherPath,
+        ] {
+            let (actions, texts) = collect_home(registration);
+            assert!(actions.is_empty());
+            assert!(!texts.iter().any(|text| text.contains("no longer exists")));
+        }
+    }
+
     // Catches a settings button that keeps its action while the action can change nothing, a disabled button the
     // page repaints over the disabled look of style_button or gives a record, and a press on a disabled button
     // that lands on an id with an action
@@ -1717,10 +1758,17 @@ mod tests {
         assert_eq!(collect_actions(&settings), expected);
         assert_disabled_buttons(&settings, &[Variant::Ghost, Variant::Secondary]);
 
-        settings.registration = Registration::RegisteredToAnotherPath;
-        let actions = collect_actions(&settings);
-        assert!(actions.contains(&SettingsAction::Register));
-        assert!(!actions.contains(&SettingsAction::Unregister));
+        for registration in [
+            Registration::RegisteredToAnotherPath,
+            Registration::RegisteredToMissingFile {
+                exe: "D:\\old\\nak.exe".to_owned(),
+            },
+        ] {
+            settings.registration = registration;
+            let actions = collect_actions(&settings);
+            assert!(actions.contains(&SettingsAction::Register));
+            assert!(!actions.contains(&SettingsAction::Unregister));
+        }
 
         let dir = TempDir::create("pages-settings-reset");
         fs::write(dir.path.join("settings.cfg"), "address_bar=always\n").unwrap();

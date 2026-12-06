@@ -5352,7 +5352,13 @@ fn open_routed_guest() -> View {
 fn measure_home_h() -> i32 {
     let mut view = View::from_page(HostPage::Home);
     view.render(FrameContext::default(), &mut FrameTimings::default());
-    view.solve(ClipRect::from_viewport(0, 72, 1280, 200), -1, -1, &mut HostFonts::new(), &mut []);
+    view.solve(
+        ClipRect::from_viewport(0, 72, 1280, 200),
+        -1,
+        -1,
+        &mut HostFonts::new(),
+        &mut [],
+    );
     view.get_solver().calculate_root_content_h()
 }
 

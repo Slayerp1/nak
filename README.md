@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="nak-host/assets/nak-protocol.svg" width="122" height="48" align="middle" alt="nak:// protocol" />
+  <img src=".github/assets/nak-protocol.svg" width="125" height="48" align="middle" alt="nak:// protocol" />
   &nbsp;&nbsp;&nbsp;&nbsp;
   <img src="nak-host/assets/nak.svg" width="96" height="96" align="middle" alt="NAK logo" />
   &nbsp;&nbsp;&nbsp;&nbsp;
@@ -12,7 +12,7 @@
   A <strong>Networked Application Platform</strong>: native desktop client, binary protocol (<code>nak://</code>), and tiny signed apps (<code>.nak</code>).
 </p>
 
-A NAK server delivers kilobyte-sized apps that the client verifies, sandboxes, lays out, and renders straight on your GPU, replacing megabytes of browser HTML, CSS, and JavaScript. You get the responsive layout model and interactive UI feel you expect from modern web apps, running at native performance.
+A NAK server delivers kilobyte-sized apps that the client verifies, sandboxes, lays out, and renders straight on your GPU, replacing megabytes of browser HTML, CSS, and JavaScript. You get the zero-install and platform-independent delivery, responsive layout and interactive UI feel you expect from modern web apps, running at native performance.
 
 ## Table of Contents
 

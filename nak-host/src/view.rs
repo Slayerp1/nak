@@ -2713,6 +2713,12 @@ impl View {
         let created = create_instance(&fetched.body, Some(&fetched.publisher))?;
         let prefetches_route = created.prefetches_route;
         let key_status = pins.record_load(&remote, &fetched.body)?;
+        if let Some(link) = link
+            && !fetched.load.is_cached
+        {
+            link.net
+                .keep_image(&remote, &fetched.load.slug, fetched.publisher.genesis, &fetched.body);
+        }
         let FetchedBody {
             body, load, publisher, ..
         } = fetched;
@@ -2816,6 +2822,10 @@ impl View {
                     Ok(key_status) => key_status,
                     Err(error) => return self.fail_pending_load(request, error),
                 };
+                if !body.load.is_cached {
+                    link.net
+                        .keep_image(remote, &body.load.slug, body.publisher.genesis, &body.body);
+                }
                 if let ViewSource::Guest(guest) = &mut self.source {
                     guest.key.status = key_status;
                     guest.rtt_us = body.load.rtt_us;
@@ -3627,6 +3637,10 @@ impl Guest {
 
     pub fn rx_bytes(&self) -> Option<usize> {
         self.remote_load.as_ref().map(|load| load.rx_bytes)
+    }
+
+    pub fn is_image_cached(&self) -> bool {
+        self.remote_load.as_ref().is_some_and(|load| load.is_cached)
     }
 
     pub fn slug(&self) -> &str {

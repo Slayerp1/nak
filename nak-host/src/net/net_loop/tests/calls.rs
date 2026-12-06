@@ -311,7 +311,7 @@ fn a_call_of_another_key_ends_with_connect_failed_and_leaves_the_connection_and_
     let remote = RemoteAddress::parse(&format!("nak://127.0.0.1:{port}/?nak-key={key}")).unwrap();
     let other = build_call_job(2, WIRE_OP_QUERY, 1, started).kind;
     let pin = Some(build_pin(OTHER_KEY));
-    rig.net_loop.start_job(2, &remote, pin, other, rig.now);
+    rig.net_loop.start_job(2, &remote, pin, other, None, rig.now);
     rig.run_until(|rig| rig.calls.len() == 1);
     let (ticket, ended) = &rig.calls[0];
     assert_eq!(
@@ -331,8 +331,8 @@ fn an_action_of_an_instance_dropped_before_its_first_turn_does_not_go_out() {
     let remote = format_peer_remote(rig.tcp.address);
     let action = build_call_job(1, WIRE_OP_ACTION, 1, rig.now).kind;
     let query = build_call_job(2, WIRE_OP_QUERY, 2, rig.now).kind;
-    rig.net_loop.start_job(1, &remote, None, action, rig.now);
-    rig.net_loop.start_job(2, &remote, None, query, rig.now);
+    rig.net_loop.start_job(1, &remote, None, action, None, rig.now);
+    rig.net_loop.start_job(2, &remote, None, query, None, rig.now);
     rig.net_loop.drop_instance(1, rig.now);
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     let tickets: Vec<_> = rig.find_origin().jobs.iter().map(|job| job.ticket).collect();
@@ -379,7 +379,7 @@ fn a_call_carries_the_round_trip_of_the_connect_of_its_connection() {
     let mut rig = ClientRig::start(started);
     let remote = format_peer_remote(rig.tcp.address);
     let call = build_call_job(1, WIRE_OP_QUERY, 1, started).kind;
-    rig.net_loop.start_job(1, &remote, None, call, started);
+    rig.net_loop.start_job(1, &remote, None, call, None, started);
     rig.run_until(|rig| {
         let origin = rig.net_loop.origins.values().next().unwrap();
         matches!(origin.phase, Phase::Racing(_))
@@ -398,8 +398,8 @@ fn a_load_without_a_pin_does_not_open_a_call_to_a_connection_of_another_key() {
     let remote = format_peer_remote(rig.tcp.address);
     let call = build_call_job(1, WIRE_OP_QUERY, 1, rig.now).kind;
     let pin = Some(build_pin(OTHER_KEY));
-    rig.net_loop.start_job(1, &remote, pin, call, rig.now);
-    rig.net_loop.start_job(2, &remote, None, JobKind::Load, rig.now);
+    rig.net_loop.start_job(1, &remote, pin, call, None, rig.now);
+    rig.net_loop.start_job(2, &remote, None, JobKind::Load, None, rig.now);
     rig.run_until(|rig| rig.calls.len() == 1 && rig.tcp.held_len() == 1);
     assert_eq!(rig.calls[0].1.code, TRANSPORT_ERR_CONNECT_FAILED);
     assert_eq!(rig.tcp.collect_held_payloads().len(), 1);
@@ -414,7 +414,7 @@ fn a_passed_retry_time_of_a_job_that_waits_for_its_origin_leaves_the_next_deadli
     let mut rig = ClientRig::start(now);
     let remote = format_peer_remote(rig.tcp.address);
     let call = build_call_job(1, WIRE_OP_QUERY, 1, now).kind;
-    rig.net_loop.start_job(1, &remote, None, call, now);
+    rig.net_loop.start_job(1, &remote, None, call, None, now);
     let deadline = rig.find_job(1).deadline;
     let origin = rig.find_origin();
     origin.phase = Phase::Resolving;

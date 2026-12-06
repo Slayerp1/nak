@@ -177,7 +177,7 @@ fn a_stream_of_another_key_ends_with_connect_failed_and_leaves_the_connection_an
     let remote = RemoteAddress::parse(&format!("nak://127.0.0.1:{port}/?nak-key={key}")).unwrap();
     let other = build_stream_job(2, 64, started).kind;
     let pin = Some(build_pin(OTHER_KEY));
-    rig.net_loop.start_job(2, &remote, pin, other, rig.now);
+    rig.net_loop.start_job(2, &remote, pin, other, None, rig.now);
     rig.run_until(|rig| rig.calls.len() == 1);
     assert_eq!((rig.calls[0].0, rig.calls[0].1.code), (2, TRANSPORT_ERR_CONNECT_FAILED));
     assert_eq!(rig.tcp.held_len(), 1);
@@ -204,7 +204,7 @@ fn a_stream_of_another_key_on_a_crowded_connection_ends_with_connect_failed() {
     let remote = RemoteAddress::parse(&format!("nak://127.0.0.1:{port}/?nak-key={key}")).unwrap();
     let other = build_stream_job(200, 64, started).kind;
     rig.net_loop
-        .start_job(200, &remote, Some(build_pin(OTHER_KEY)), other, rig.now);
+        .start_job(200, &remote, Some(build_pin(OTHER_KEY)), other, None, rig.now);
     rig.run_until(|rig| !rig.calls.is_empty());
     assert_eq!(rig.collect_ended_calls(), [(200, TRANSPORT_ERR_CONNECT_FAILED)]);
 }

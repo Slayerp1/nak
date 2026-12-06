@@ -10,12 +10,14 @@ use bytes::Bytes;
 
 use nak_abi::queue::CQE_OUTCOME_OK;
 use nak_abi::wire::{CONTENT_BYTES, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, WIRE_OP_ACTION, WIRE_OP_QUERY};
+use nak_pack::derive_pubkey;
 use nakd::{Reply, Router, ServerLimits};
 
 use super::net_loop::{BUSY_RETRIES, LOWEST_BUSY_TOKEN_HALVES};
 use super::test_support::{DelayProxy, LocalServer, connect_client, create_folder, wait_for_result};
 use super::{CallRequest, CallResult, Fetched, LoadPayload, LoadResult, NetClient, RemoteAddress, Transports};
 use crate::measure::{measure, measure_timed_batch};
+use crate::pipeline::read_guest_elf;
 use crate::sandbox::test_support::{NOP, TEST_KEY, add_prefetch_record, sign_code};
 
 const TRANSPORTS: [(&str, Transports); 2] = [("QUIC", Transports::QUIC_ONLY), ("TCP", Transports::TCP_ONLY)];
@@ -51,6 +53,8 @@ const UPLOAD_WAIT: Duration = Duration::from_secs(90);
 const ROUTE_PAIRS: usize = 5;
 const ROUTE_REPLY_BYTES: usize = 4096;
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(10);
+const CACHED_LOADS: usize = 5;
+const DOOM_IMAGE_BYTES: usize = 4_635_722;
 
 #[test]
 #[ignore]
@@ -100,7 +104,7 @@ fn measure_net_first_load_on_a_new_connection() {
                         .collect();
                     let started = Instant::now();
                     for (net, loads) in &clients {
-                        assert!(!load(net, loads, &remote, 2, image.len()));
+                        assert!(!load(net, loads, &remote, 2, image.len()).is_early);
                     }
                     started.elapsed()
                 })
@@ -128,7 +132,7 @@ fn measure_net_first_load_resumed_with_0rtt() {
                     net.close_connections();
                     ticket += 1;
                     let started = Instant::now();
-                    let is_early = load(&net, &loads, &remote, ticket, image.len());
+                    let is_early = load(&net, &loads, &remote, ticket, image.len()).is_early;
                     elapsed += started.elapsed();
                     assert!(is_early, "load {ticket} sends in 1-RTT");
                     // @INVARIANT The server sends the next ticket after the Finished of the client, which can arrive
@@ -316,6 +320,65 @@ fn measure_net_route_prefetch_at_a_round_trip_of_120_ms() {
     }
 }
 
+// Times full vs. cached loads at a 120 ms round trip. Uses a synthetic `doom.nak`-sized image signed by `TEST_KEY`,
+// since `nakd` refuses images signed by another publisher.
+#[test]
+#[ignore]
+fn measure_net_cached_load_at_a_round_trip_of_120_ms() {
+    let hello = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).unwrap().image;
+    let large = sign_code(&vec![NOP; DOOM_IMAGE_BYTES / size_of::<u32>()]);
+    let images = [("hello.nak", hello), ("an image of the size of doom.nak", large)];
+    let modes = [
+        ("QUIC", Transports::QUIC_ONLY, false),
+        ("QUIC resumed in 0-RTT", Transports::QUIC_ONLY, true),
+        ("TCP", Transports::TCP_ONLY, false),
+    ];
+    for (label, image) in images {
+        let folder = create_folder(&format!("measure-cached-{}", image.len()), &[("index.nak", &image)]);
+        let server = LocalServer::start_with_limits(&folder.path, &TEST_KEY, build_loopback_limits());
+        let path = DelayedPath::open(&server);
+        for (transport, transports, is_resumed) in modes {
+            for is_cached in [false, true] {
+                let (net, loads) = connect_client(transports);
+                let mut ticket = 1;
+                load(&net, &loads, &path.link, ticket, image.len());
+                if is_cached {
+                    net.keep_image(&path.link, "", derive_pubkey(&TEST_KEY), &image);
+                }
+                let source = if is_cached { "from the cache" } else { "whole" };
+                let name = format!(
+                    "net load of {label} of {} bytes at a round trip of 120 ms, {source}, {transport}",
+                    image.len()
+                );
+                measure_timed_batch(&name, "load", CACHED_LOADS as u64, |samples| {
+                    (0..samples)
+                        .map(|_| {
+                            let mut elapsed = Duration::ZERO;
+                            for _ in 0..CACHED_LOADS {
+                                if is_resumed {
+                                    net.close_connections();
+                                }
+                                ticket += 2;
+                                let started = Instant::now();
+                                let loaded = load(&net, &loads, &path.link, ticket, image.len());
+                                elapsed += started.elapsed();
+                                assert_eq!(loaded.is_cached, is_cached, "{name}");
+                                assert_eq!(loaded.is_early, is_resumed, "{name}");
+                                // @INVARIANT The server sends the next ticket after the Finished of the client, so a load
+                                // on the open connection waits for it before the next sample resumes
+                                if is_resumed {
+                                    load(&net, &loads, &path.link, ticket + 1, image.len());
+                                }
+                            }
+                            elapsed
+                        })
+                        .collect()
+                });
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore]
 fn measure_net_picture_fetches_by_count_and_byte_budget() {
@@ -389,8 +452,8 @@ fn measure_net_picture_fetches_by_count_and_byte_budget() {
     }
 }
 
-/// Loads `remote` once, checks that the image of `len` bytes arrived, and returns whether its request left in 0-RTT.
-fn load(net: &NetClient, loads: &Receiver<LoadResult>, remote: &RemoteAddress, ticket: u64, len: usize) -> bool {
+/// Loads `remote` once and checks that the image of `len` bytes arrived.
+fn load(net: &NetClient, loads: &Receiver<LoadResult>, remote: &RemoteAddress, ticket: u64, len: usize) -> Loaded {
     net.load(remote, None, ticket);
     let (received, payload) = wait_for_result(loads);
     assert_eq!(received, ticket);
@@ -403,7 +466,10 @@ fn load(net: &NetClient, loads: &Receiver<LoadResult>, remote: &RemoteAddress, t
         }
     };
     assert_eq!(fetched.body.len(), len);
-    fetched.sent_early
+    Loaded {
+        is_early: fetched.sent_early,
+        is_cached: fetched.load.is_cached,
+    }
 }
 
 /// Loads `remote` and waits for the reply of its route, which comes with the ticket of the load for the app with the
@@ -652,4 +718,9 @@ struct ImageRow {
     label: &'static str,
     code_words: usize,
     loads: usize,
+}
+
+struct Loaded {
+    is_early: bool,
+    is_cached: bool,
 }

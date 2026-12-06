@@ -12,6 +12,8 @@ use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_IMAGE};
 use crate::input_region::{InputQueue, calculate_max_inserted, write_input_region};
 use crate::layout::tests::{HostFrame, TestArena, build_host_frame, scroll_root};
 use crate::layout::{CapturedFrame, ClipRect, LayoutSolver, SqeList};
+use crate::net::RemoteAddress;
+use crate::net::test_support::build_idle_client;
 use crate::os::startup::StartupTimer;
 use crate::pins::KeyStatus;
 use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
@@ -39,6 +41,8 @@ const ROOT_ROUTE: &str = "/";
 const DEFAULT_SAMPLES: usize = 10;
 const MEASURED_HELLO_VERIFICATIONS: u64 = 100;
 const MEASURED_LARGE_VERIFICATIONS: u64 = 10;
+const CACHE_ADDRESS: &str = "nak://127.0.0.1:9/";
+const MEASURED_CACHE_KEEPS: u64 = 10;
 const LARGE_RODATA_BYTES: u32 = 4 * 1024 * 1024;
 const LARGE_DATA_BYTES: u32 = 200 * 1024;
 const DASHBOARD_CARDS: u64 = 10_000;
@@ -764,6 +768,27 @@ fn measure_verify_nak_doom() {
         }
         MEASURED_LARGE_VERIFICATIONS
     });
+}
+
+#[test]
+#[ignore]
+fn measure_image_cache_keep() {
+    let showcase = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap().image;
+    let images = [("showcase.nak", Some(showcase)), ("doom.nak", read_doom_image())];
+    let net = build_idle_client();
+    let remote = RemoteAddress::parse(CACHE_ADDRESS).unwrap();
+    for (file, image) in images {
+        let Some(image) = image else {
+            continue;
+        };
+        let name = format!("image cache keep, {file} of {} bytes", image.len());
+        measure(&name, "keep", || {
+            for _ in 0..MEASURED_CACHE_KEEPS {
+                net.keep_image(&remote, "", [0; 32], black_box(&image));
+            }
+            MEASURED_CACHE_KEEPS
+        });
+    }
 }
 
 #[test]

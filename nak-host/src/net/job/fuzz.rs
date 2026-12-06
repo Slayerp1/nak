@@ -4,7 +4,7 @@ use nak_abi::nak_file::MAX_IMAGE_SIZE;
 use nak_abi::queue::SQE_DROP_ERROR_BODY;
 use nak_abi::wire::{MAX_CATALOG_SIZE, WIRE_OP_QUERY};
 
-use crate::net::{MAX_UTF8_LEN, find_whole_len};
+use crate::net::{MAX_UTF8_LEN, RemoteAddress, find_whole_len};
 
 use super::*;
 
@@ -44,6 +44,10 @@ pub(crate) fn play_job(data: &[u8]) {
     let route = if mode & 4 == 0 { "/hello" } else { ROOT_PATH };
     let now = Instant::now();
     let mut job = Job::new(1, kind, route, now);
+    let has_cached_image = is_load && mode & 16 != 0;
+    if has_cached_image {
+        job.cached_image = Some(build_fuzz_cached_image());
+    }
     let stream = StreamKey::Tcp(1);
     job.mark_sent(Sent { stream, is_early }, 10, Instant::now());
     let step = usize::from(chunk_seed % MAX_PIECE_LEN) + 1;
@@ -71,10 +75,12 @@ pub(crate) fn play_job(data: &[u8]) {
                 assert!(is_call);
                 return;
             }
-            JobProgress::Done(Reply::Image { body, slug, .. }) => {
+            JobProgress::Done(Reply::Image { body, slug, route }) => {
                 assert!(is_valid_slug(slug.as_bytes()));
                 assert!(body.len() as u64 <= MAX_IMAGE_SIZE);
-                assert_eq!(FLIGHT1_RESPONSE_SIZE + slug.len() + body.len(), fed);
+                assert!(has_cached_image || !body.is_empty());
+                let route_len = route.map_or(0, |route| route.len());
+                assert_eq!(FLIGHT1_RESPONSE_SIZE + slug.len() + body.len() + route_len, fed);
                 return;
             }
             JobProgress::Done(Reply::Catalog { body }) => {
@@ -106,6 +112,18 @@ pub(crate) fn play_job(data: &[u8]) {
         JobProgress::Done(Reply::Call { result, .. }) => check_call_result(&result, recv_len, fed),
         _ => panic!("a reply cut short ends as truncated"),
     }
+}
+
+fn build_fuzz_cached_image() -> Arc<CachedImage> {
+    let remote = RemoteAddress::parse("nak://127.0.0.1/").expect("an IP literal parses");
+    Arc::new(CachedImage {
+        host: remote.host().clone(),
+        port: remote.port(),
+        slug: "hello".to_owned(),
+        genesis: [0; 32],
+        sha256: [0; 32],
+        image: Arc::from(&[][..]),
+    })
 }
 
 fn build_fuzz_request(wire_op: u8, flags: u16, recv_len: u32) -> CallRequest {

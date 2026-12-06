@@ -1,6 +1,7 @@
 //! Per-ticket in-flight request state for app loads, catalogs, symbol tables, and guest calls, with incremental
 //! response parsing. Validates the response header and any slug before reading payload bytes.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -22,6 +23,7 @@ use nak_abi::wire::{
 use nak_transport::Transport;
 
 use super::connection::{Conn, StreamKey};
+use super::image_cache::CachedImage;
 use super::{CallRequest, CallResult, DEFAULT_CALL_TIMEOUT_MS, LoadError, MAX_UTF8_LEN, RouteClaim, find_whole_len};
 use crate::pins::PinExpectation;
 
@@ -119,6 +121,8 @@ pub(super) struct Job {
     pub(super) rtt_us         : u64,
     /// True for the query of the route that came behind its image, until a guest claims it.
     pub(super) is_prefetch    : bool,
+    /// Cached image whose hash this load sends, retained until the response settles so cache eviction cannot drop its bytes.
+    pub(super) cached_image   : Option<Arc<CachedImage>>,
     pub(super) kind           : JobKind,
     route       : String,
     head        : Vec<u8>,
@@ -151,6 +155,7 @@ impl Job {
             last_transport: None,
             rtt_us: 0,
             is_prefetch: false,
+            cached_image: None,
             kind,
             route: route.to_owned(),
             head: Vec::new(),
@@ -171,7 +176,7 @@ impl Job {
                     flags,
                     path_len: self.route.len() as u16,
                     reserved: 0,
-                    cached_nak_sha256: [0; 32],
+                    cached_nak_sha256: self.cached_image.as_ref().map_or([0; 32], |cached| cached.sha256),
                 };
                 [&header.to_le_bytes()[..], self.route.as_bytes()].concat()
             }
@@ -644,7 +649,7 @@ impl Job {
             let step = match &self.kind {
                 JobKind::Load => {
                     let is_root = split_route(&self.route).path == ROOT_PATH;
-                    read_load_head(&self.head, may_retry, is_root)
+                    read_load_head(&self.head, may_retry, is_root, self.cached_image.is_some())
                 }
                 JobKind::Symbols { .. } => read_symbols_head(&self.head, may_retry),
                 JobKind::Query(call) | JobKind::Action(call) | JobKind::Stream(call) => {
@@ -973,7 +978,7 @@ impl ReadGrowth {
 }
 
 // `nakd` answers a catalog only for the path `/`, so a catalog for any other path fails before its body is read
-fn read_load_head(head: &[u8], may_retry: bool, is_root: bool) -> HeadStep {
+fn read_load_head(head: &[u8], may_retry: bool, is_root: bool, has_cached_image: bool) -> HeadStep {
     let Some(header) = head.first_chunk::<FLIGHT1_RESPONSE_SIZE>() else {
         return HeadStep::Waiting;
     };
@@ -983,6 +988,7 @@ fn read_load_head(head: &[u8], may_retry: bool, is_root: bool) -> HeadStep {
     }
     match header.status {
         FLIGHT1_NAK_FOLLOWS => {}
+        FLIGHT1_NAK_UP_TO_DATE if has_cached_image => {}
         FLIGHT1_CATALOG_FOLLOWS if is_root => {
             let len = header.nak_len as usize;
             return Body::reserve(FLIGHT1_RESPONSE_SIZE, len, BodyKind::Catalog);

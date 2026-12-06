@@ -4,13 +4,14 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use quinn_proto::{Connection, ReadError, StreamId, VarInt, WriteError};
+use sha2::{Digest, Sha256};
 
 use nak_abi::nak_file::NakHeader;
 use nak_abi::wire::{
-    CONTENT_BYTES, CONTENT_UTF8, ERR_BUSY, FLIGHT1_HAS_ROUTE_PAYLOAD, FLIGHT1_NAK_FOLLOWS, FLIGHT1_NOT_FOUND,
-    Flight1RequestHeader, Flight1ResponseHeader, OUTCOME_APP_ERROR, OUTCOME_GATEWAY_ERROR, OUTCOME_OK, RequestHeader,
-    ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_REQUEST_TOO_LARGE, WIRE_OP_FETCH_SYM, WIRE_OP_OPEN_APP,
-    WIRE_OP_STREAM,
+    CONTENT_BYTES, CONTENT_UTF8, ERR_BUSY, FLIGHT1_HAS_ROUTE_PAYLOAD, FLIGHT1_NAK_FOLLOWS, FLIGHT1_NAK_UP_TO_DATE,
+    FLIGHT1_NOT_FOUND, Flight1RequestHeader, Flight1ResponseHeader, OUTCOME_APP_ERROR, OUTCOME_GATEWAY_ERROR,
+    OUTCOME_OK, RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_REQUEST_TOO_LARGE, WIRE_OP_FETCH_SYM,
+    WIRE_OP_OPEN_APP, WIRE_OP_STREAM,
 };
 use nak_transport::TcpMux;
 
@@ -153,36 +154,31 @@ impl Request {
     /// Turns `answer` into the bytes of the answer and its ending, which the next writes send.
     pub(super) fn start(&mut self, answer: &Answer) {
         let kind = self.head.as_ref().map_or(RequestKind::Call, |head| head.kind);
+        let cached_sha256 = self.head.as_ref().map_or([0; 32], |head| head.cached_sha256);
         let ok_head = || build_ok_head(kind, &[], false);
         let (head, body, split, ending) = match answer {
             Answer::Hold => {
                 self.state = RequestState::Held;
                 return;
             }
-            Answer::Ok { body, split, is_sized } => (
-                build_ok_head(kind, body, *is_sized),
-                pad_image(kind, body),
-                *split,
-                Ending::Fin,
-            ),
+            Answer::Ok { body, split, .. } if kind == RequestKind::Load => {
+                let (head, image) = build_image_answer(body, 0, &cached_sha256);
+                (head, image, *split, Ending::Fin)
+            }
+            Answer::Ok { body, split, is_sized } => {
+                (build_ok_head(kind, body, *is_sized), body.clone(), *split, Ending::Fin)
+            }
             Answer::AppAndRoute {
                 image,
                 route,
                 split,
                 is_sized,
             } => {
-                let padded = pad_image(RequestKind::Load, image);
-                let header = Flight1ResponseHeader {
-                    status: FLIGHT1_NAK_FOLLOWS,
-                    flags: FLIGHT1_HAS_ROUTE_PAYLOAD,
-                    slug_len: SLUG.len() as u16,
-                    nak_len: padded.len() as u32,
-                };
-                let head = [&header.to_le_bytes()[..], SLUG.as_bytes()].concat();
+                let (head, image) = build_image_answer(image, FLIGHT1_HAS_ROUTE_PAYLOAD, &cached_sha256);
                 let hint = if *is_sized { route.len() as u32 } else { u32::MAX };
                 let route_head = build_head(OUTCOME_OK, 0, hint, route);
-                let mut body = Vec::with_capacity(padded.len() + route_head.len() + route.len());
-                body.extend_from_slice(&padded);
+                let mut body = Vec::with_capacity(image.len() + route_head.len() + route.len());
+                body.extend_from_slice(&image);
                 body.extend_from_slice(&route_head);
                 body.extend_from_slice(route);
                 (head, body, *split, Ending::Fin)
@@ -372,6 +368,7 @@ struct RequestHead {
     kind: RequestKind,
     /// The bytes of the head and of the body together.
     len: usize,
+    cached_sha256: [u8; 32],
 }
 
 fn parse_request_head(bytes: &[u8]) -> Option<RequestHead> {
@@ -384,7 +381,13 @@ fn parse_request_head(bytes: &[u8]) -> Option<RequestHead> {
         let len = FLIGHT1_REQUEST_LEN + usize::from(header.path_len);
         let name = read_text(FLIGHT1_REQUEST_LEN..len)?;
         let kind = RequestKind::Load;
-        return Some(RequestHead { name, kind, len });
+        let cached_sha256 = header.cached_nak_sha256;
+        return Some(RequestHead {
+            name,
+            kind,
+            len,
+            cached_sha256,
+        });
     }
     let header = RequestHeader::from_le_bytes(bytes.first_chunk()?);
     let slug_end = REQUEST_HEAD_LEN + usize::from(header.slug_len);
@@ -400,27 +403,43 @@ fn parse_request_head(bytes: &[u8]) -> Option<RequestHead> {
         _ => (read_text(slug_end..path_end)?, RequestKind::Call),
     };
     let len = meta_end + header.body_len as usize;
-    Some(RequestHead { name, kind, len })
+    Some(RequestHead {
+        name,
+        kind,
+        len,
+        cached_sha256: [0; 32],
+    })
 }
 
 /// The `OK` head of an answer of `body`, a Flight 1 head of an image for a load.
 fn build_ok_head(kind: RequestKind, body: &[u8], is_sized: bool) -> Vec<u8> {
     match kind {
-        RequestKind::Load => {
-            let header = Flight1ResponseHeader {
-                status: FLIGHT1_NAK_FOLLOWS,
-                flags: 0,
-                slug_len: SLUG.len() as u16,
-                nak_len: body.len().max(size_of::<NakHeader>()) as u32,
-            };
-            [&header.to_le_bytes()[..], SLUG.as_bytes()].concat()
-        }
+        RequestKind::Load => build_flight1_head(FLIGHT1_NAK_FOLLOWS, 0, body.len().max(size_of::<NakHeader>())),
         RequestKind::Symbols => build_head(OUTCOME_OK, 0, body.len() as u32, body),
         RequestKind::Call | RequestKind::Stream => {
             let hint = if is_sized { body.len() as u32 } else { u32::MAX };
             build_head(OUTCOME_OK, 0, hint, body)
         }
     }
+}
+
+fn build_image_answer(image: &[u8], flags: u8, cached_sha256: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
+    let padded = pad_image(image);
+    let (status, body) = match *cached_sha256 == <[u8; 32]>::from(Sha256::digest(&padded)) {
+        true => (FLIGHT1_NAK_UP_TO_DATE, Vec::new()),
+        false => (FLIGHT1_NAK_FOLLOWS, padded),
+    };
+    (build_flight1_head(status, flags, body.len()), body)
+}
+
+fn build_flight1_head(status: u8, flags: u8, nak_len: usize) -> Vec<u8> {
+    let header = Flight1ResponseHeader {
+        status,
+        flags,
+        slug_len: SLUG.len() as u16,
+        nak_len: nak_len as u32,
+    };
+    [&header.to_le_bytes()[..], SLUG.as_bytes()].concat()
 }
 
 fn build_head(outcome: u8, code: u32, body_len_hint: u32, body: &[u8]) -> Vec<u8> {
@@ -444,10 +463,8 @@ fn build_not_found() -> Vec<u8> {
 }
 
 /// The body of an image is at least as long as a `NakHeader`, which the Flight 1 head of a load requires.
-fn pad_image(kind: RequestKind, body: &[u8]) -> Vec<u8> {
-    let mut image = body.to_vec();
-    if kind == RequestKind::Load {
-        image.resize(body.len().max(size_of::<NakHeader>()), 0);
-    }
-    image
+fn pad_image(image: &[u8]) -> Vec<u8> {
+    let mut padded = image.to_vec();
+    padded.resize(image.len().max(size_of::<NakHeader>()), 0);
+    padded
 }

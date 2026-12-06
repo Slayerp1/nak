@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::sync::mpsc::{self, SendError, Sender};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::pins::{HostPin, PinExpectation, PinStoreError};
 use crate::sandbox::NakVerifyError;
+use image_cache::ImageCache;
 use job::{JobKind, PictureFetch};
 use nak_abi::nak_file::MAX_IMAGE_SIZE;
 use nak_abi::queue::CQE_OUTCOME_TRANSPORT_ERROR;
@@ -32,6 +33,8 @@ pub use address::{Host, RemoteAddress, format_host_with_port, is_nak_address, is
 #[cfg(test)]
 pub(crate) use connection::MemorySocket;
 #[cfg(test)]
+pub(crate) use image_cache::MAX_IMAGES;
+#[cfg(test)]
 pub(crate) use job::PICTURE_BYTES_BUDGET;
 #[cfg(test)]
 pub(crate) use net_loop::{NetLoop, PictureProbe};
@@ -40,6 +43,7 @@ pub(crate) use utf8::{MAX_UTF8_LEN, find_whole_len};
 mod address;
 mod catalog;
 mod connection;
+mod image_cache;
 mod job;
 #[cfg(test)]
 mod measure;
@@ -65,12 +69,14 @@ pub struct LoadTimings {
 #[rustfmt::skip]
 #[derive(Clone, Debug)]
 pub struct RemoteLoad {
-    pub slug     : String,
-    pub tx_bytes : usize,
-    pub rx_bytes : usize,
-    pub timings  : LoadTimings,
+    pub slug      : String,
+    pub tx_bytes  : usize,
+    pub rx_bytes  : usize,
+    pub timings   : LoadTimings,
     /// Connection round-trip time in microseconds, or `0` when unknown.
-    pub rtt_us   : u64,
+    pub rtt_us    : u64,
+    /// True when the server answered `NakUpToDate` and the image came from the client cache.
+    pub is_cached : bool,
 }
 
 /// Validated `QUERY`, `ACTION`, or `STREAM` request with Host-owned payload slices and `Sqe` limits.
@@ -377,12 +383,14 @@ impl Transports {
 }
 
 /// Shared handle to the background network thread, which stops when the last clone drops.
+#[rustfmt::skip]
 #[derive(Clone)]
 pub struct NetClient {
-    results: Sender<LoadResult>,
-    wake: WakeProxy,
-    transports: Transports,
-    worker: Arc<OnceLock<Option<Worker>>>,
+    results    : Sender<LoadResult>,
+    wake       : WakeProxy,
+    transports : Transports,
+    worker     : Arc<OnceLock<Option<Worker>>>,
+    images     : Arc<Mutex<ImageCache>>,
 }
 
 impl NetClient {
@@ -392,16 +400,28 @@ impl NetClient {
             wake,
             transports: Transports::BOTH,
             worker: Arc::new(OnceLock::new()),
+            images: Arc::default(),
         }
     }
 
     pub fn load(&self, remote: &RemoteAddress, pin: Option<PinExpectation>, ticket: u64) {
+        // @SECURITY Prevent a pinned load from sending the hash of another publisher's cached image at the same host and port
+        let genesis_keys = [
+            remote.key().copied(),
+            pin.and_then(|pin| pin.host).map(|host| host.genesis),
+        ];
+        let cached_image = (self.lock_images()).find(remote.host(), remote.port(), remote.route(), &genesis_keys);
         self.send(Command::Load {
             ticket,
             remote: remote.clone(),
             pin,
             kind: JobKind::Load,
+            cached_image,
         });
+    }
+
+    pub fn keep_image(&self, remote: &RemoteAddress, slug: &str, genesis: [u8; 32], image: &[u8]) {
+        (self.lock_images()).keep(remote.host(), remote.port(), remote.route(), slug, genesis, image);
     }
 
     pub fn fetch_symbols(&self, remote: &RemoteAddress, pin: Option<PinExpectation>, slug: &str, ticket: u64) {
@@ -410,6 +430,7 @@ impl NetClient {
             remote: remote.clone(),
             pin,
             kind: JobKind::Symbols { slug: slug.to_owned() },
+            cached_image: None,
         });
     }
 
@@ -427,6 +448,7 @@ impl NetClient {
             remote: remote.clone(),
             pin,
             kind: JobKind::Picture(Box::new(PictureFetch::new(request))),
+            cached_image: None,
         });
     }
 
@@ -459,6 +481,10 @@ impl NetClient {
     /// open briefly until its response header arrives so the server handler is not aborted.
     pub fn drop_instance(&self, instance: u64) {
         self.send_if_running(Command::DropInstance { instance });
+    }
+
+    fn lock_images(&self) -> MutexGuard<'_, ImageCache> {
+        self.images.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn send_if_running(&self, command: Command) {
@@ -504,6 +530,7 @@ impl NetClient {
             wake,
             transports,
             worker: Arc::new(OnceLock::new()),
+            images: Arc::default(),
         }
     }
 
@@ -529,6 +556,7 @@ impl NetClient {
             wake: WakeProxy::default(),
             transports,
             worker: Arc::new(OnceLock::from(Some(worker))),
+            images: Arc::default(),
         };
         (client, net_loop)
     }

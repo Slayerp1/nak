@@ -8181,6 +8181,7 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
                 total_us: 0.0,
             },
             rtt_us: 0,
+            is_cached: false,
         },
     };
     let open_loaded_remote = || {

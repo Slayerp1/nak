@@ -23,11 +23,13 @@ const DEVICE_NAMES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"
 const NUMBERED_DEVICE_PREFIXES: [&str; 2] = ["COM", "LPT"];
 const DEVICE_NUMBERS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"];
 
+#[rustfmt::skip]
 pub(crate) struct App {
-    pub(crate) slug: String,
-    pub(crate) image: Bytes,
-    pub(crate) symbols: Option<Bytes>,
-    pub(crate) prefetches_route: bool,
+    pub(crate) slug             : String,
+    pub(crate) image            : Bytes,
+    pub(crate) sha256           : [u8; 32],
+    pub(crate) symbols          : Option<Bytes>,
+    pub(crate) prefetches_route : bool,
 }
 
 pub(crate) enum Route<'a> {
@@ -244,6 +246,7 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
         ));
     }
     let image = fs::read(path).map_err(|error| error.to_string())?;
+    let sha256: [u8; 32] = Sha256::digest(&image).into();
     let envelope = parse_nak_envelope(&image).map_err(|error| format!("{error:?}"))?;
     let payload_hash: [u8; 32] = Sha256::digest(envelope.payload).into();
     let identity = verify_signed_manifest(
@@ -279,6 +282,7 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
         app: App {
             slug: slug.to_owned(),
             image: image.into(),
+            sha256,
             symbols,
             prefetches_route,
         },

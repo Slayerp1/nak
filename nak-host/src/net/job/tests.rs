@@ -1,8 +1,10 @@
 use quinn_proto::{Dir, Side, StreamId};
 
+use nak_abi::nak_file::NakHeader;
 use nak_abi::wire::{OUTCOME_APP_ERROR, WIRE_OP_QUERY};
 
 use super::*;
+use crate::net::RemoteAddress;
 
 #[test]
 fn a_retry_answers_a_0rtt_request_once_and_fails_a_1rtt_request() {
@@ -137,6 +139,67 @@ fn an_image_with_the_reply_of_its_route_hands_the_bytes_past_it_to_the_query_of_
     }
 }
 
+// Catches a load that sends a zero hash beside its cached image or refuses `NakUpToDate`, bytes past the empty image
+// without the flag of the route, and a reply of the route that misses its query at a cut of the reads
+#[test]
+fn a_load_with_a_cached_image_sends_its_hash_and_reads_nak_up_to_date_as_an_image_of_0_bytes() {
+    let cached = Arc::new(CachedImage {
+        host: RemoteAddress::parse("nak://127.0.0.1:9/").unwrap().host().clone(),
+        port: 9,
+        slug: "hello".to_owned(),
+        genesis: [0; 32],
+        sha256: [5; 32],
+        image: Arc::from(&b"image"[..]),
+    });
+    let start = || {
+        let mut job = start_job_at("/hello/items");
+        job.cached_image = Some(Arc::clone(&cached));
+        job
+    };
+    let request = start().build_request_head(false);
+    let header = Flight1RequestHeader::from_le_bytes(request.first_chunk().unwrap());
+    assert_eq!(header.cached_nak_sha256, [5; 32]);
+    let up_to_date = build_head(FLIGHT1_NAK_UP_TO_DATE, 0, b"hello", 0);
+    assert!(matches!(
+        start().take(&up_to_date, Instant::now()),
+        JobProgress::Done(Reply::Image { ref body, ref slug, route: None }) if body.is_empty() && slug == "hello"
+    ));
+    assert!(matches!(
+        start().take(&[up_to_date, vec![0]].concat(), Instant::now()),
+        JobProgress::Failed(LoadError::Protocol(_))
+    ));
+    let head = ResponseHeader {
+        outcome: OUTCOME_OK,
+        body_len_hint: 4,
+        ..ResponseHeader::default()
+    };
+    let flags = FLIGHT1_HAS_ROUTE_PAYLOAD;
+    let full = [
+        build_head(FLIGHT1_NAK_UP_TO_DATE, flags, b"hello", 0),
+        head.to_le_bytes().to_vec(),
+        b"page".to_vec(),
+    ]
+    .concat();
+    for step in [1, 7, 13, full.len()] {
+        let mut job = start();
+        let mut answer = None;
+        for chunk in full.chunks(step) {
+            let progress = match job.take(chunk, Instant::now()) {
+                JobProgress::Done(Reply::Image { body, slug, route }) => {
+                    assert!(body.is_empty(), "{step}");
+                    job.start_route_query(slug, None, Instant::now());
+                    job.take(&route.expect("the image carries its route"), Instant::now())
+                }
+                progress => progress,
+            };
+            if let JobProgress::Done(Reply::Call { result, .. }) = progress {
+                answer = Some(result.body);
+            }
+        }
+        assert_eq!(answer.as_deref(), Some(&b"page"[..]), "{step}");
+    }
+}
+
 // Catches a reply of a route that reads past one chunk before its claim or opens a QUIC stream past it, an unclaimed
 // reply that reserves its announced length, a claim that keeps that window, and a claim that reads a body its head
 // announced past the `recv_len` of the guest
@@ -262,6 +325,26 @@ fn the_fuzz_target_plays_a_stream_of_invalid_text() {
     };
     let input = [&[0b10_1000, 64][..], &header.to_le_bytes(), &[0xE2, 0x82, 0xE2]].concat();
     fuzz::play_job(&input);
+}
+
+// Catches a fuzz target that ignores trailing route-reply bytes arriving in the same chunk as the end of a full or
+// `NakUpToDate` image
+#[test]
+fn the_fuzz_target_plays_an_image_with_the_reply_of_its_route_behind_it() {
+    let head = ResponseHeader {
+        outcome: OUTCOME_OK,
+        body_len_hint: 4,
+        ..ResponseHeader::default()
+    };
+    let route_reply = [&head.to_le_bytes()[..], b"page"].concat();
+    let image = vec![7; size_of::<NakHeader>()];
+    let flags = FLIGHT1_HAS_ROUTE_PAYLOAD;
+    let whole = build_head(FLIGHT1_NAK_FOLLOWS, flags, b"hello", image.len() as u32);
+    let cached = build_head(FLIGHT1_NAK_UP_TO_DATE, flags, b"hello", 0);
+    let rows = [(0, [whole, image].concat()), (16, cached)];
+    for (mode, image_reply) in rows {
+        fuzz::play_job(&[&[mode, 255][..], &image_reply, &route_reply].concat());
+    }
 }
 
 // Catches an answer of an open that is not `OK` and reads past one chunk, up to the 16 MiB of its `recv_len`

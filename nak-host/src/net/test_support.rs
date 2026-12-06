@@ -63,6 +63,13 @@ impl SentCommands {
         pin
     }
 
+    pub(crate) fn take_cached_sha256(&self) -> Option<[u8; 32]> {
+        let Ok(Command::Load { cached_image, .. }) = self.commands.try_recv() else {
+            panic!("the client sent a load");
+        };
+        cached_image.map(|cached| cached.sha256)
+    }
+
     /// The tickets of the cancels the client sent since the last read.
     pub(crate) fn collect_cancels(&self) -> Vec<u64> {
         self.collect().cancels
@@ -280,6 +287,7 @@ pub(crate) fn build_recording_client() -> (NetClient, SentCommands) {
             waker,
             thread: None,
         }))),
+        images: Arc::default(),
     };
     let sent = SentCommands {
         commands: received,

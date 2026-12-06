@@ -1613,6 +1613,7 @@ fn build_unary_ok(body: &[u8]) -> Vec<u8> {
     [&header.to_le_bytes()[..], body].concat()
 }
 
+mod cached;
 mod heap;
 mod hostile;
 mod lines;

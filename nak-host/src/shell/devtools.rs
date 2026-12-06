@@ -619,14 +619,15 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
         write_row(ui, "TX / RX", format_args!("{tx} B / {rx} B"));
     }
     let image_kb = (guest.get_image_len() as u64).div_ceil(1024);
+    let cached = if guest.is_image_cached() { ", cached" } else { "" };
     match guest.broken_images() {
-        0 => write_row(ui, "image", format_args!("{image_kb} KB")),
+        0 => write_row(ui, "image", format_args!("{image_kb} KB{cached}")),
         broken => {
             let label = if broken == 1 { "broken image" } else { "broken images" };
             write_colored_row(
                 ui,
                 "image",
-                format_args!("{image_kb} KB, {broken} {label}"),
+                format_args!("{image_kb} KB{cached}, {broken} {label}"),
                 ui.theme.danger,
             );
         }
@@ -936,6 +937,7 @@ mod tests {
             rx_bytes: 16 << 20,
             timings: slowest,
             rtt_us: 250_000,
+            is_cached: false,
         };
         let guests = [
             (GuestAddress::file(PathBuf::from("guests/hello.nak")), None),

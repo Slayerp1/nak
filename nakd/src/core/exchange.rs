@@ -15,12 +15,12 @@ use quinn_proto::VarInt;
 use nak_abi::route::{RouteParts, split_route, strip_slug};
 use nak_abi::wire::{
     CONTENT_BYTES, CONTENT_UTF8, ERR_CANCELLED, FLIGHT1_CATALOG_FOLLOWS, FLIGHT1_HAS_ROUTE_PAYLOAD,
-    FLIGHT1_NAK_FOLLOWS, FLIGHT1_NOT_FOUND, Flight1RequestHeader, Flight1ResponseHeader, MAX_REQUEST_HEADERS_BYTES,
-    MAX_SQE_META_PAIRS, MUX_INITIAL_REQ_STREAM_CREDIT, OUTCOME_GATEWAY_ERROR, OUTCOME_OK, REQ_FLAG_0RTT, RequestHeader,
-    ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND,
-    TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_TIMEOUT, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS,
-    WIRE_OP_OPEN_APP, WIRE_OP_QUERY, is_valid_slug, validate_flight1_request_header, validate_meta_bytes,
-    validate_request_header,
+    FLIGHT1_NAK_FOLLOWS, FLIGHT1_NAK_UP_TO_DATE, FLIGHT1_NOT_FOUND, Flight1RequestHeader, Flight1ResponseHeader,
+    MAX_REQUEST_HEADERS_BYTES, MAX_SQE_META_PAIRS, MUX_INITIAL_REQ_STREAM_CREDIT, OUTCOME_GATEWAY_ERROR, OUTCOME_OK,
+    REQ_FLAG_0RTT, RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG,
+    TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_TIMEOUT, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM,
+    WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY, is_valid_slug, validate_flight1_request_header,
+    validate_meta_bytes, validate_request_header,
 };
 
 use crate::catalog::Route;
@@ -1101,9 +1101,15 @@ struct Request<'a> {
 }
 
 enum Op<'a> {
-    OpenApp { path: &'a str, is_0rtt: bool },
+    OpenApp {
+        path: &'a str,
+        is_0rtt: bool,
+        cached_sha256: [u8; 32],
+    },
     ListApps,
-    FetchSym { slug: &'a [u8] },
+    FetchSym {
+        slug: &'a [u8],
+    },
     Call(Call<'a>),
     InvalidMeta,
 }
@@ -1160,6 +1166,7 @@ fn parse_request(bytes: &[u8], is_early: bool, is_tcp: bool) -> Result<Option<Re
             op: Op::OpenApp {
                 path: read_path(path)?,
                 is_0rtt: header.flags & REQ_FLAG_0RTT != 0,
+                cached_sha256: header.cached_nak_sha256,
             },
         }));
     }
@@ -1236,7 +1243,11 @@ fn read_path(bytes: &[u8]) -> Result<&str, Violation> {
 fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
     let catalog = &backends.catalog;
     match op {
-        Op::OpenApp { path, is_0rtt } => match catalog.route(path) {
+        Op::OpenApp {
+            path,
+            is_0rtt,
+            cached_sha256,
+        } => match catalog.route(path) {
             Route::App(app) => {
                 let destination = (app.prefetches_route)
                     .then(|| find_route_destination(path, &app.slug, *is_0rtt, backends, peer_ip))
@@ -1245,10 +1256,13 @@ fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
                     Some(_) => FLIGHT1_HAS_ROUTE_PAYLOAD,
                     None => 0,
                 };
-                let image = Response::flight1(FLIGHT1_NAK_FOLLOWS, flags, &app.slug, app.image.clone());
+                let lead = match *cached_sha256 == app.sha256 {
+                    true => Response::flight1(FLIGHT1_NAK_UP_TO_DATE, flags, &app.slug, Bytes::new()),
+                    false => Response::flight1(FLIGHT1_NAK_FOLLOWS, flags, &app.slug, app.image.clone()),
+                };
                 match destination {
-                    Some(destination) => Answer::ImageAndRoute(image, destination),
-                    None => Answer::Immediate(image),
+                    Some(destination) => Answer::ImageAndRoute(lead, destination),
+                    None => Answer::Immediate(lead),
                 }
             }
             Route::Catalog => Answer::Immediate(Response::flight1(

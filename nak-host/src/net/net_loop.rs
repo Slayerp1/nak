@@ -36,6 +36,7 @@ use super::connection::MemorySocket;
 use super::connection::{
     AttemptError, Conn, HANDSHAKE_TIMEOUT, Link, QuicConn, Signal, StreamKey, TcpConn, UdpEndpoint,
 };
+use super::image_cache::CachedImage;
 use super::job::{Job, JobKind, JobProgress, LOAD_TIMEOUT, PICTURE_BYTES_BUDGET, Reply, SEND_TIERS, Sent};
 use super::{
     CallRequest, CallResult, Fetched, FetchedBody, KeySource, LoadError, LoadPayload, LoadResult, LoadTimings,
@@ -87,6 +88,7 @@ pub(super) enum Command {
         remote: RemoteAddress,
         pin: Option<PinExpectation>,
         kind: JobKind,
+        cached_image: Option<Arc<CachedImage>>,
     },
     Call {
         ticket: u64,
@@ -257,13 +259,14 @@ impl NetLoop {
                     remote,
                     pin,
                     kind,
-                }) => self.start_job(ticket, &remote, pin, kind, now),
+                    cached_image,
+                }) => self.start_job(ticket, &remote, pin, kind, cached_image, now),
                 Ok(Command::Call {
                     ticket,
                     remote,
                     pin,
                     request,
-                }) => self.start_job(ticket, &remote, pin, JobKind::from_request(request), now),
+                }) => self.start_job(ticket, &remote, pin, JobKind::from_request(request), None, now),
                 Ok(Command::ClaimRoute { ticket, claim }) => self.claim_route(ticket, claim, now),
                 Ok(Command::Cancel { ticket }) => self.cancel_job(ticket),
                 Ok(Command::ReadStream { ticket, max_len }) => {
@@ -291,6 +294,7 @@ impl NetLoop {
         remote: &RemoteAddress,
         pin: Option<PinExpectation>,
         kind: JobKind,
+        cached_image: Option<Arc<CachedImage>>,
         now: Instant,
     ) {
         let key = OriginKey {
@@ -300,6 +304,7 @@ impl NetLoop {
         };
         let mut job = Job::new(ticket, kind, remote.route(), now);
         job.pin = pin;
+        job.cached_image = cached_image;
         let is_call = job.is_guest_request();
         let origin_pin = if is_call { None } else { pin };
         let is_other = origin_pin.is_some_and(|pin| self.has_other_identity(&key, &pin));
@@ -1527,14 +1532,18 @@ fn find_admitted_picture(jobs: &[Job], transport: Transport) -> Option<usize> {
     None
 }
 
+/// An empty body comes only from `NakUpToDate`, since the image of `FLIGHT1_NAK_FOLLOWS` holds at least its header.
 fn build_image_payload(
-    job: &Job,
+    job: &mut Job,
     conn: &Conn,
     body: Vec<u8>,
     slug: String,
     has_route_payload: bool,
     now: Instant,
 ) -> LoadPayload {
+    let cached_image = job.cached_image.take().filter(|_| body.is_empty());
+    let is_cached = cached_image.is_some();
+    let body = cached_image.map_or(body, |cached| cached.image.to_vec());
     LoadPayload::Load(Ok(Fetched::App(FetchedBody {
         body,
         publisher: read_shown_identity(conn),
@@ -1551,6 +1560,7 @@ fn build_image_payload(
                 total_us: calculate_us(job.started, now),
             },
             rtt_us: job.rtt_us,
+            is_cached,
         },
     })))
 }
@@ -2016,13 +2026,13 @@ impl Origin {
             }
             JobProgress::Done(reply) => {
                 conn.abandon(stream, reply.stop_code());
-                let job = self.jobs.remove(index);
+                let mut job = self.jobs.remove(index);
                 if reply.is_answer() && job.uses_busy_bucket() {
                     let returned = if job.busy_retries > 0 { BUSY_TOKEN_HALVES } else { 0 };
                     self.busy_tokens = (self.busy_tokens + BUSY_ANSWER_HALVES + returned).min(BUSY_BUCKET_HALVES);
                 }
                 let payload = match reply {
-                    Reply::Image { body, slug, .. } => build_image_payload(&job, conn, body, slug, false, now),
+                    Reply::Image { body, slug, .. } => build_image_payload(&mut job, conn, body, slug, false, now),
                     Reply::Catalog { body } => {
                         let publisher = copy_shown_chain(conn);
                         match spawn_catalog_check(job.ticket, body, publisher, results, wake) {

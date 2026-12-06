@@ -187,6 +187,7 @@ pub(crate) fn build_fetched_image(body: Vec<u8>, publisher: PublisherIdentity, s
                 total_us: 0.0,
             },
             rtt_us: 0,
+            is_cached: false,
         },
     }
 }
@@ -5302,4 +5303,5 @@ fn move_routed_guest(view: &mut View, route: &str, write: HistoryWrite) {
     view.change_route(GuestAddress::Remote(remote), write);
 }
 
+mod image_cache;
 mod route_prefetch;

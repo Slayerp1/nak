@@ -3,7 +3,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::{Answer, SimNet};
-use crate::net::{CallRequest, Fetched, LoadPayload, LoadResult, RouteClaim};
+use crate::net::{CallRequest, Fetched, FetchedBody, LoadPayload, LoadResult, MAX_IMAGES, RemoteAddress, RouteClaim};
 use nak_abi::queue::{CQE_MORE, CQE_OUTCOME_OK};
 use nak_abi::wire::{TRANSPORT_ERR_BUSY, WIRE_OP_ACTION, WIRE_OP_QUERY, WIRE_OP_STREAM};
 use nak_transport::{FALLBACK_DELAY, KEEP_ALIVE_INTERVAL, Transport};
@@ -300,6 +300,90 @@ fn a_claimed_route_reply_finishes_across_flow_control_boundaries_on_quic_and_tcp
     }
 }
 
+// Catches a second load that sends a zero hash, an answer of `NakUpToDate` whose bytes or mark are lost, an entry
+// evicted between the send and the answer that takes its bytes with it, and a changed image read from the cache
+#[test]
+fn a_second_load_sends_the_hash_of_its_cached_image_and_takes_its_bytes_on_nak_up_to_date_on_quic_and_tcp() {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut sim = SimNet::new(1, transport);
+        let answers = [IMAGE, IMAGE, TABLE, IMAGE].map(Answer::ok);
+        sim.server().script("/", answers);
+        let first = load_app(&mut sim, 1);
+        assert!(!first.load.is_cached, "{transport:?}");
+        sim.client()
+            .keep_image(sim.remote(), "", first.publisher.genesis, &first.body);
+        let cached = load_app(&mut sim, 2);
+        assert!(cached.load.is_cached, "{transport:?}");
+        assert_eq!(cached.body, first.body, "{transport:?}");
+        assert!(cached.load.rx_bytes < first.body.len(), "{transport:?}");
+        let changed = load_app(&mut sim, 3);
+        assert!(!changed.load.is_cached, "{transport:?}");
+        assert_eq!(&changed.body[..TABLE.len()], TABLE, "{transport:?}");
+        sim.client().load(sim.remote(), None, 4);
+        let other = RemoteAddress::parse("nak://127.0.0.1:1/").unwrap();
+        for at in 0..MAX_IMAGES {
+            sim.client().keep_image(&other, &format!("s{at}"), [0; 32], IMAGE);
+        }
+        sim.settle();
+        let evicted = take_app(&mut sim, 4);
+        assert!(evicted.load.is_cached, "{transport:?}");
+        assert_eq!(evicted.body, first.body, "{transport:?}");
+    }
+}
+
+// Catches a `NakUpToDate` with the flag of the route whose reply does not reach the claim of the guest
+#[test]
+fn nak_up_to_date_with_the_reply_of_the_route_hands_the_reply_to_its_claim_on_quic_and_tcp() {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut sim = SimNet::new(1, transport);
+        let answer = Answer::AppAndRoute {
+            image: IMAGE.to_vec(),
+            route: b"page".to_vec(),
+            split: 64 * 1024,
+            is_sized: true,
+        };
+        sim.server().script("/", [Answer::ok(IMAGE), answer]);
+        let first = load_app(&mut sim, 1);
+        sim.client()
+            .keep_image(sim.remote(), "", first.publisher.genesis, &first.body);
+        sim.client().load(sim.remote(), None, 2);
+        sim.settle();
+        let mut cached = None;
+        let mut reply = None;
+        for result in sim.take_results() {
+            match result.payload {
+                LoadPayload::Load(Ok(Fetched::App(app))) if result.ticket == 2 => cached = Some(app),
+                LoadPayload::Call(call) if result.ticket == 2 => reply = Some(call),
+                _ => {}
+            }
+        }
+        let cached = cached.unwrap_or_else(|| panic!("{transport:?} the second load fetches the app"));
+        assert!(cached.load.is_cached && cached.has_route_payload, "{transport:?}");
+        assert_eq!(cached.body, first.body, "{transport:?}");
+        if reply.is_none() {
+            let claim = RouteClaim {
+                instance: 1,
+                flags: 0,
+                recv_len: 4,
+                timeout: CALL_TIMEOUT,
+                deadline: sim.now() + CALL_TIMEOUT,
+            };
+            sim.client().claim_route(2, claim);
+            sim.advance(CALL_TIMEOUT);
+            reply = (sim.take_results().into_iter()).find_map(|result| match result.payload {
+                LoadPayload::Call(call) if result.ticket == 2 => Some(call),
+                _ => None,
+            });
+        }
+        let reply = reply.unwrap_or_else(|| panic!("{transport:?} the claim gets the reply of the route"));
+        assert_eq!(
+            (reply.outcome, &reply.body[..]),
+            (CQE_OUTCOME_OK, &b"page"[..]),
+            "{transport:?}"
+        );
+    }
+}
+
 /// A guest request of `wire_op` to `path` of the instance 1, with a deadline `timeout` from now.
 pub(super) fn build_call(sim: &SimNet, wire_op: u8, path: &str, timeout: Duration) -> CallRequest {
     let recv_len = if wire_op == WIRE_OP_STREAM {
@@ -337,6 +421,20 @@ pub(super) fn check_oracle(sim: &mut SimNet, holds: bool, message: &str) {
 
 fn has_loaded(results: &[LoadResult], ticket: u64) -> bool {
     (results.iter()).any(|result| result.ticket == ticket && matches!(result.payload, LoadPayload::Load(Ok(_))))
+}
+
+fn load_app(sim: &mut SimNet, ticket: u64) -> FetchedBody {
+    sim.client().load(sim.remote(), None, ticket);
+    sim.settle();
+    take_app(sim, ticket)
+}
+
+fn take_app(sim: &mut SimNet, ticket: u64) -> FetchedBody {
+    let app = (sim.take_results().into_iter()).find_map(|result| match result.payload {
+        LoadPayload::Load(Ok(Fetched::App(app))) if result.ticket == ticket => Some(app),
+        _ => None,
+    });
+    app.unwrap_or_else(|| panic!("the load {ticket} fetches an app"))
 }
 
 fn is_stream_chunk(result: &LoadResult, ticket: u64) -> bool {

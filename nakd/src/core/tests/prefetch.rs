@@ -100,7 +100,7 @@ fn the_flag_stays_off_for_an_app_without_the_record_and_for_a_route_that_a_backe
             let mut client = Client::connect(&mut harness, transport);
             let key = open_app(&mut harness, &mut client, path, 0);
             let slug = if name.starts_with("an app") { "hello" } else { "shop" };
-            let lead = [build_head(0, slug, image), image.to_vec()].concat();
+            let lead = [build_head(FLIGHT1_NAK_FOLLOWS, 0, slug, image), image.to_vec()].concat();
             assert_eq!(client.read(&mut harness, key), Seen::Done(lead), "{transport:?} {name}");
         }
     }
@@ -186,7 +186,7 @@ fn a_stop_with_prefetch_unused_cancels_a_queued_route_job_and_takes_a_parked_one
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-fn build_shop_harness(router: Router, upstreams: &[&str], code_len: usize) -> (Harness, Vec<u8>) {
+pub(super) fn build_shop_harness(router: Router, upstreams: &[&str], code_len: usize) -> (Harness, Vec<u8>) {
     let dir = TempDir::create("prefetch");
     let index = build_image(&PUBLISHER_KEY, None);
     let shop = build_prefetch_image(&PUBLISHER_KEY, "shop", code_len);
@@ -207,8 +207,7 @@ fn build_shop_harness(router: Router, upstreams: &[&str], code_len: usize) -> (H
     (harness, shop)
 }
 
-fn open_app(harness: &mut Harness, client: &mut Client, path: &[u8], flags: u16) -> Key {
-    let request = build_open(path, flags);
+pub(super) fn send_flight1(harness: &mut Harness, client: &mut Client, request: Vec<u8>) -> Key {
     match &mut client.link {
         Link::Quic(quic) => Key::Quic(harness.send_quic(quic, &request, true)),
         Link::Tcp(tcp, events) => {
@@ -220,9 +219,9 @@ fn open_app(harness: &mut Harness, client: &mut Client, path: &[u8], flags: u16)
     }
 }
 
-fn build_head(flags: u8, slug: &str, image: &[u8]) -> Vec<u8> {
+pub(super) fn build_head(status: u8, flags: u8, slug: &str, image: &[u8]) -> Vec<u8> {
     let header = Flight1ResponseHeader {
-        status: FLIGHT1_NAK_FOLLOWS,
+        status,
         flags,
         slug_len: slug.len() as u16,
         nak_len: image.len() as u32,
@@ -230,6 +229,10 @@ fn build_head(flags: u8, slug: &str, image: &[u8]) -> Vec<u8> {
     [&header.to_le_bytes()[..], slug.as_bytes()].concat()
 }
 
+fn open_app(harness: &mut Harness, client: &mut Client, path: &[u8], flags: u16) -> Key {
+    send_flight1(harness, client, build_open(path, flags))
+}
+
 fn build_lead(flags: u8, image: &[u8]) -> Vec<u8> {
-    [build_head(flags, "shop", image), image.to_vec()].concat()
+    [build_head(FLIGHT1_NAK_FOLLOWS, flags, "shop", image), image.to_vec()].concat()
 }

@@ -114,13 +114,17 @@ pub(crate) fn build_symbols(image: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn build_open(path: &[u8], flags: u16) -> Vec<u8> {
+    build_cached_open(path, flags, [0; 32])
+}
+
+pub(crate) fn build_cached_open(path: &[u8], flags: u16, cached_nak_sha256: [u8; 32]) -> Vec<u8> {
     let header = Flight1RequestHeader {
         wire_version: NAK1_WIRE_VERSION,
         wire_op: WIRE_OP_OPEN_APP,
         flags,
         path_len: path.len() as u16,
         reserved: 0,
-        cached_nak_sha256: [0; 32],
+        cached_nak_sha256,
     };
     [&header.to_le_bytes()[..], path].concat()
 }

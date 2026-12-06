@@ -2186,6 +2186,50 @@ fn a_served_guest_with_the_record_takes_the_reply_of_its_route_that_came_with_th
     }
 }
 
+// Catches a second load of a served app that does not send the hash of the first, a `NakUpToDate` that reaches the View
+// without the image, and a first frame of the cached image that differs from the first frame of the full one
+#[test]
+fn a_second_load_of_a_served_app_takes_its_image_from_the_cache_and_draws_the_same_first_frame() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("requests"), &TEST_KEY).expect("pack requests");
+    let dir = TempDir::create("pipeline-cached");
+    fs::write(dir.path.join("index.nak"), &packed.image).expect("write index.nak");
+    let server = LocalServer::start(&dir.path, &TEST_KEY);
+    let viewport = FrameContext {
+        viewport_w: 640,
+        viewport_h: 480,
+        ..FrameContext::default()
+    };
+    for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
+        let (net, loads) = connect_client(transports);
+        let mut pins = build_memory_pins();
+        let mut frames = Vec::new();
+        for is_second in [false, true] {
+            let mut view = View::open_remote(server.parse_link("/"), &net, &mut pins);
+            // @ORDERING The calls of the first View can answer after its drop, ahead of the second load
+            let outcome = loop {
+                if let (_, LoadPayload::Load(outcome)) = wait_for_result(&loads) {
+                    break outcome;
+                }
+            };
+            view.finish_load(outcome, &mut pins, false);
+            let guest = view.get_guest().expect("the image loads");
+            assert_eq!(guest.is_image_cached(), is_second, "{transports:?}");
+            assert_eq!(guest.get_image_len(), packed.image.len(), "{transports:?}");
+            let rx_bytes = guest.rx_bytes().unwrap();
+            assert_eq!(rx_bytes < packed.image.len(), is_second, "{transports:?}");
+            view.render(viewport, &mut FrameTimings::default());
+            let solver = view.get_solver();
+            let texts: Vec<String> = (0..solver.elements().len())
+                .map(|index| solver.get_element_text(index).to_owned())
+                .collect();
+            frames.push(texts);
+        }
+        assert!(!frames[0].is_empty(), "{transports:?}");
+        assert_eq!(frames[0], frames[1], "{transports:?}");
+    }
+}
+
 // Catches a screenshot of an app with the record that draws its page before the reply of its route that came with it
 #[test]
 fn pipeline_c_a_screenshot_of_a_served_app_with_the_record_draws_the_reply_of_its_route() {

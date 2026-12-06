@@ -12,6 +12,7 @@ use super::ui::{BAR_PADDING_X, KEY_PANEL, VIEW_BAR, format_same_key};
 use super::*;
 use crate::console::LineKind;
 use crate::data_dir::tests::TempDir;
+use crate::data_dir::{find_data_dir, find_home_data_dir, find_move_target, find_portable_dir};
 use crate::encoded_images::tests::PNG;
 use crate::encoded_images::{DecodedLevels, EncodedId, decode_levels, parse_header};
 use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
@@ -49,7 +50,7 @@ use crate::scroll::{
     ScrollTarget, ScrollThumb, THUMB_HOT_FILL, THUMB_REST_FILL,
 };
 use crate::settings::tests::read_temp_settings;
-use crate::settings::{Settings, SettingsAction};
+use crate::settings::{Settings, SettingsAction, SettingsState};
 use crate::tooltip::TOOLTIP_DELAY;
 use crate::view::tests::{
     PUBLIC_ADDRESS, SentEvent, build_catalog_apps, build_fetched_app, build_fetched_body, build_fetched_image,
@@ -1466,6 +1467,40 @@ fn the_home_page_does_not_load_until_a_card_opens_its_app_with_the_key_of_the_li
         .remote;
     assert_eq!(remote.format_without_key(), "nak://nak-labs.org/studio");
     assert!(remote.key().is_some());
+}
+
+// Catches a move that leaves behind the keys the store still had to write, a store that keeps writing into the old
+// folder, and a nak-data folder that a late write of the old store makes again beside the program
+#[test]
+fn a_move_of_the_data_folder_from_settings_takes_the_keys_the_store_still_had_to_write() {
+    let root = TempDir::create("shell-move-data");
+    let program = root.path.join("program");
+    let home = root.path.join("home");
+    let portable = find_portable_dir(&program);
+    fs::create_dir_all(&portable).unwrap();
+    let find = || find_data_dir(None, None, Some(&program), Some(&home)).unwrap();
+    let mut settings = SettingsState::read(Settings::default(), Some(find()));
+    settings.move_target = find_move_target(&find(), Some(&program), Some(&home));
+    let mut shell = Shell::new(View::from_page(HostPage::Settings));
+    let (results, _) = mpsc::channel();
+    shell.net = NetClient::idle(results, shell.clone_wake());
+    shell.set_settings(settings);
+    let remotes = ["nak://example.org/", "nak://example.com/"].map(|text| RemoteAddress::parse(text).unwrap());
+    for remote in &remotes {
+        let identity = PublisherChain::from_chain(KEY_A, None);
+        assert_eq!(shell.pins.record_host(remote, &identity), Ok(KeyStatus::FirstVisit));
+    }
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, id("settings_move_data_dir"));
+    let home_data = find_home_data_dir(&home);
+    assert!(!portable.exists());
+    assert_eq!(shell.pins.dir(), Some(home_data.as_path()));
+    let mut moved = PinStore::new(Some(home_data), shell.clone_wake());
+    for remote in &remotes {
+        assert_eq!(moved.read_key_status(remote), KeyStatus::Pinned);
+    }
 }
 
 // Catches a Settings link on the home page that opens the settings at their top, in another tab, or without a way back to

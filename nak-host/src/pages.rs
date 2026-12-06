@@ -7,6 +7,7 @@ use crate::layout::{ClipRect, FontMetrics, LayoutSolver, measure_text_width};
 use crate::net::{CatalogApp, KeySource, LoadError, RemoteAddress};
 use crate::os::associations::Registration;
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
+use crate::os::install::Installation;
 use crate::pins::{HostPin, PinStoreError, PublisherKey, format_pinned_date};
 use crate::scale::{ZOOM_STEPS, find_nearest_zoom_step};
 use crate::scroll::WheelStep;
@@ -151,10 +152,25 @@ const TAB_DOTS_INFO: u64 = id("settings_tab_dots_info");
 const SEARCH_URL_INFO: u64 = id("settings_default_search_url_info");
 const REGISTER: u64 = id("settings_register");
 const UNREGISTER: u64 = id("settings_unregister");
+const INSTALL: u64 = id("settings_install");
+const MOVE_DATA_DIR: u64 = id("settings_move_data_dir");
 const OPEN_LATEST_CRASH_REPORT: u64 = id("settings_open_latest_crash_report");
 const OPEN_CRASH_REPORTS: u64 = id("settings_open_crash_reports");
 const OPEN_DATA_DIR: u64 = id("settings_open_data_dir");
 const RESET_TO_DEFAULTS: u64 = id("settings_reset_to_defaults");
+#[cfg(windows)]
+const INSTALL_NOTE: &str = "Adds a Start Menu shortcut, and the installed copy opens .nak files and nak:// links";
+#[cfg(target_os = "linux")]
+const INSTALL_NOTE: &str =
+    "Adds nak to the applications menu, and the installed copy opens .nak files and nak:// links";
+#[cfg(windows)]
+const UNINSTALL_NOTE: &str = "Remove it from Installed apps in the Settings of Windows";
+#[cfg(target_os = "linux")]
+const UNINSTALL_NOTE: &str = "Remove it with nak --uninstall";
+#[cfg(windows)]
+const MOVE_BESIDE_PROGRAM_LABEL: &str = "Move next to nak.exe";
+#[cfg(target_os = "linux")]
+const MOVE_BESIDE_PROGRAM_LABEL: &str = "Move next to nak";
 const PIN_LEAVE: u64 = id("pin_failure_leave");
 const PIN_RELOAD: u64 = id("pin_failure_reload");
 const PIN_TRUST_NEW_KEY: u64 = id("pin_failure_trust_new_key");
@@ -598,6 +614,8 @@ pub fn find_settings_action(id: u64, values: &Settings) -> Option<SettingsAction
         TAB_DOTS_TOGGLE => SettingsAction::ToggleTabDots,
         REGISTER => SettingsAction::Register,
         UNREGISTER => SettingsAction::Unregister,
+        INSTALL => SettingsAction::Install,
+        MOVE_DATA_DIR => SettingsAction::MoveDataDir,
         OPEN_LATEST_CRASH_REPORT => SettingsAction::OpenLatestCrashReport,
         OPEN_CRASH_REPORTS => SettingsAction::OpenCrashReports,
         OPEN_DATA_DIR => SettingsAction::OpenDataDir,
@@ -1286,6 +1304,9 @@ fn write_search_url_setting(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyle
 
 fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {
     write_section(ui, "System", |ui| {
+        if write_install_setting(ui, styles, &settings.installation) {
+            write_separator(ui);
+        }
         let registration = &settings.registration;
         let is_registered_here = *registration == Registration::RegisteredToThisNak;
         let registration_note = match registration {
@@ -1319,6 +1340,14 @@ fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, 
                 let notes = [path.as_str(), data_dir.source];
                 write_setting(ui, styles, "Data folder", &notes, |ui| {
                     write_button(ui, OPEN_DATA_DIR, "Open folder", true);
+                    if settings.move_target.is_some() {
+                        let label = if data_dir.is_portable() {
+                            "Move to this computer"
+                        } else {
+                            MOVE_BESIDE_PROGRAM_LABEL
+                        };
+                        write_button(ui, MOVE_DATA_DIR, label, true);
+                    }
                 });
             }
             None => {
@@ -1341,6 +1370,34 @@ fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, 
             write_button(ui, RESET_TO_DEFAULTS, "Reset", has_keys);
         });
     });
+}
+
+// Returns whether the row is on the page, which a system without the folder of the installed copy leaves out
+fn write_install_setting(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, installation: &Installation) -> bool {
+    let (exe, can_install) = match installation {
+        Installation::Unavailable => return false,
+        Installation::NotInstalled { exe } | Installation::AnotherCopy { exe } => (exe, true),
+        Installation::ThisCopy { exe } => (exe, false),
+    };
+    let dir = exe.parent().unwrap_or(exe).display().to_string();
+    let notes = match installation {
+        Installation::ThisCopy { .. } => [format!("This copy runs from {dir}"), UNINSTALL_NOTE.to_owned()],
+        Installation::AnotherCopy { .. } => [
+            format!("A copy is installed in {dir}"),
+            "Install replaces that copy with this one".to_owned(),
+        ],
+        _ => [
+            format!("Copies nak to {dir}. No admin rights needed."),
+            INSTALL_NOTE.to_owned(),
+        ],
+    };
+    let notes = notes.each_ref().map(String::as_str);
+    write_setting(ui, styles, "Install nak on this computer", &notes, |ui| {
+        if can_install {
+            write_button(ui, INSTALL, "Install", true);
+        }
+    });
+    true
 }
 
 // A section and each of its rows take the id of their title, the place a button that sends the person to one setting
@@ -1557,11 +1614,11 @@ fn format_size(size: u32) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::*;
-    use crate::data_dir::DataDir;
     use crate::data_dir::tests::TempDir;
+    use crate::data_dir::{DataDir, find_data_dir, find_move_target};
     use crate::glyphs::HostFonts;
     use crate::layout::tests::{DeterministicAtlas, DeterministicFonts, collect_dot_colors, find_element};
     use crate::layout::{ClipRect, NodeRect};
@@ -1651,6 +1708,56 @@ mod tests {
         for row in rows {
             assert_eq!(row, [action_start, cell_w, i32::from(COLUMN_GAP)]);
         }
+    }
+
+    // Catches an Install button on the installed copy or on a system without the folder of the installed copy, a row
+    // that does not name that folder, a move button for a folder named by --data-dir, and a move button that names the
+    // other direction
+    #[test]
+    fn the_install_row_and_the_move_button_show_only_where_they_can_act() {
+        let collect = |settings: &SettingsState| {
+            let mut solver = LayoutSolver::new();
+            let mut ui = solver.begin_host_frame(0);
+            HostPage::Settings.build(&mut ui, settings, &mut DeterministicAtlas::default());
+            let actions: Vec<SettingsAction> = (solver.elements().iter())
+                .filter_map(|element| find_settings_action(element.id, &settings.values))
+                .filter(|action| matches!(action, SettingsAction::Install | SettingsAction::MoveDataDir))
+                .collect();
+            let texts: Vec<String> = (0..solver.elements().len())
+                .map(|index| solver.get_element_text(index).to_owned())
+                .collect();
+            (actions, texts)
+        };
+        let exe = PathBuf::from("programs").join("nak").join("nak.exe");
+        let dir = exe.parent().unwrap().display().to_string();
+        let mut settings = SettingsState::default();
+        assert_eq!(collect(&settings).0, []);
+        for (installation, can_install) in [
+            (Installation::NotInstalled { exe: exe.clone() }, true),
+            (Installation::AnotherCopy { exe: exe.clone() }, true),
+            (Installation::ThisCopy { exe: exe.clone() }, false),
+        ] {
+            settings.installation = installation;
+            let (actions, texts) = collect(&settings);
+            assert_eq!(actions.contains(&SettingsAction::Install), can_install);
+            assert!(texts.iter().any(|text| text.contains(&dir)));
+        }
+
+        let default_dir = || find_data_dir(None, None, None, Some(Path::new("home"))).unwrap();
+        let portable_dir = || find_move_target(&default_dir(), Some(Path::new("program")), None).unwrap();
+        for (data_dir, move_target, label) in [
+            (default_dir(), portable_dir(), MOVE_BESIDE_PROGRAM_LABEL),
+            (portable_dir(), default_dir(), "Move to this computer"),
+        ] {
+            settings.data_dir = Some(data_dir);
+            settings.move_target = Some(move_target);
+            let (actions, texts) = collect(&settings);
+            assert!(actions.contains(&SettingsAction::MoveDataDir));
+            assert!(texts.iter().any(|text| text == label));
+        }
+        settings.data_dir = find_data_dir(Some(Path::new("profile")), None, None, None);
+        settings.move_target = None;
+        assert!(!collect(&settings).0.contains(&SettingsAction::MoveDataDir));
     }
 
     // Catches a home page without the warning when the registered exe is gone, a warning shown for another copy of nak

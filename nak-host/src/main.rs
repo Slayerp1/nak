@@ -49,9 +49,10 @@ use nak_abi::RELEASE_DATE;
 use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 use winit::event_loop::EventLoop;
 
-use crate::data_dir::{CRASHES_DIR_NAME, DATA_DIR_VARIABLE, DataDir, find_data_dir};
+use crate::data_dir::{CRASHES_DIR_NAME, DATA_DIR_VARIABLE, DataDir, find_data_dir, find_move_target};
 use crate::frame_log::format_frame_log;
 use crate::net::{NetClient, WakeProxy};
+use crate::os::install::{InstallChoices, Installation, read_installation};
 use crate::os::startup::StartupTimer;
 use crate::pages::HostPage;
 use crate::pins::PinStore;
@@ -89,7 +90,7 @@ const WINDOW_FLAGS: [FlagId; 4] = [
     FlagId::MeasureResize,
 ];
 #[rustfmt::skip]
-const FLAGS: [Flag; 15] = [
+const FLAGS: [Flag; 17] = [
     Flag { id: FlagId::DataDir,        name: "--data-dir",        short_name: None,       placeholder: Some("<path>"),   section: "OPTIONS",     is_experimental: false, description: "keep settings and data here (or NAK_DATA_DIR)" },
     Flag { id: FlagId::Help,           name: "--help",            short_name: Some("-h"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print this help" },
     Flag { id: FlagId::Screenshot,     name: "--screenshot",      short_name: None,       placeholder: Some("<png>"),    section: "OPTIONS",     is_experimental: false, description: "write the first frame to <png>, then exit" },
@@ -98,6 +99,8 @@ const FLAGS: [Flag; 15] = [
     Flag { id: FlagId::Version,        name: "--version",         short_name: Some("-V"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print the version" },
     Flag { id: FlagId::Register,       name: "--register",        short_name: None,       placeholder: None,             section: "SYSTEM",      is_experimental: false, description: "open .nak files and nak:// links with this nak" },
     Flag { id: FlagId::Unregister,     name: "--unregister",      short_name: None,       placeholder: None,             section: "SYSTEM",      is_experimental: false, description: "undo --register" },
+    Flag { id: FlagId::Install,        name: "--install",         short_name: None,       placeholder: None,             section: "SYSTEM",      is_experimental: false, description: "install for this user with a shortcut and --register" },
+    Flag { id: FlagId::Uninstall,      name: "--uninstall",       short_name: None,       placeholder: None,             section: "SYSTEM",      is_experimental: false, description: "undo --install, the data folder stays" },
     Flag { id: FlagId::Gpu,            name: "--gpu",             short_name: None,       placeholder: Some("<name>"),   section: "DIAGNOSTICS", is_experimental: false, description: "use the GPU whose name contains this text" },
     Flag { id: FlagId::Present,        name: "--present",         short_name: None,       placeholder: Some("<mode>"),   section: "DIAGNOSTICS", is_experimental: false, description: "fifo, mailbox or immediate, automatic by default" },
     Flag { id: FlagId::Engine,         name: "--engine",          short_name: None,       placeholder: Some("<engine>"), section: "DIAGNOSTICS", is_experimental: false, description: "jit or interpreter, jit by default" },
@@ -121,6 +124,11 @@ fn main() -> ExitCode {
         }
         Ok(Action::Register) => os::associations::register(),
         Ok(Action::Unregister) => os::associations::unregister(),
+        Ok(Action::Install) => os::install::install(InstallChoices {
+            adds_shortcut: true,
+            registers: true,
+        }),
+        Ok(Action::Uninstall) => os::install::uninstall(),
         Ok(Action::Open(options)) => {
             // @SAFETY No other thread exists yet, so the environment writes inside prepare race no reader
             let has_display_filter = unsafe { os::startup::prepare(options.name_of_gpu.is_none()) };
@@ -195,8 +203,17 @@ fn run(mut options: Options, has_display_filter: bool, mut timer: StartupTimer) 
         }
     };
     let data_dir = resolved_dir.unwrap_or_else(|| resolve_data_dir(options.data_dir.as_deref()));
+    let move_target = (data_dir.as_ref()).and_then(|dir| {
+        let exe = env::current_exe().ok();
+        let data_home = os::files::find_data_home().ok();
+        // An uninstall removes the folder of the installed copy, so its data does not move there
+        let is_installed = matches!(read_installation(), Installation::ThisCopy { .. });
+        let exe_dir = exe.as_deref().and_then(Path::parent).filter(|_| !is_installed);
+        find_move_target(dir, exe_dir, data_home.as_deref())
+    });
     let mut settings = read_settings(data_dir);
-    settings.reads_os_registration = true;
+    settings.uses_system = true;
+    settings.move_target = move_target;
     shell.set_settings(settings);
     shell.install_wake(event_loop.create_proxy());
     if options.frame_log.is_some() {
@@ -328,6 +345,8 @@ enum Action {
     PrintVersion,
     Register,
     Unregister,
+    Install,
+    Uninstall,
 }
 
 enum UsageError {
@@ -343,7 +362,7 @@ enum UsageError {
     },
     SecondAddress(OsString),
     RepeatedFlag(&'static str),
-    RegistrationWithArguments(&'static str),
+    SystemFlagWithArguments(&'static str),
     UnsafeAddress(OsString),
     SizeWithoutScreenshot,
     WindowFlagWithScreenshot(&'static str),
@@ -367,7 +386,7 @@ impl fmt::Display for UsageError {
             } => write!(f, "{name_of_flag} takes {choices}, got '{}'", value.display()),
             Self::SecondAddress(arg) => write!(f, "nak opens one address, and '{}' starts a second", arg.display()),
             Self::RepeatedFlag(name_of_flag) => write!(f, "{name_of_flag} is given twice"),
-            Self::RegistrationWithArguments(name_of_flag) => {
+            Self::SystemFlagWithArguments(name_of_flag) => {
                 write!(f, "{name_of_flag} takes no other arguments")
             }
             Self::UnsafeAddress(arg) => {
@@ -388,6 +407,8 @@ enum FlagId {
     Version,
     Register,
     Unregister,
+    Install,
+    Uninstall,
     Gpu,
     Present,
     Engine,
@@ -508,8 +529,10 @@ fn apply_flag(
         FlagId::Version => return Ok(Some(Action::PrintVersion)),
         FlagId::Register if is_alone => return Ok(Some(Action::Register)),
         FlagId::Unregister if is_alone => return Ok(Some(Action::Unregister)),
-        FlagId::Register | FlagId::Unregister => {
-            return Err(UsageError::RegistrationWithArguments(flag.name));
+        FlagId::Install if is_alone => return Ok(Some(Action::Install)),
+        FlagId::Uninstall if is_alone => return Ok(Some(Action::Uninstall)),
+        FlagId::Register | FlagId::Unregister | FlagId::Install | FlagId::Uninstall => {
+            return Err(UsageError::SystemFlagWithArguments(flag.name));
         }
         FlagId::DataDir => options.data_dir = Some(PathBuf::from(value?)),
         FlagId::Gpu => options.name_of_gpu = Some(value?.to_string_lossy().into_owned()),
@@ -679,10 +702,12 @@ fn format_flag_row(flag: &Flag, width: usize, has_colors: bool) -> String {
 
 fn format_usage(has_colors: bool) -> String {
     format!(
-        "{heading}\n  {ADDRESS_USAGE}\n  nak {register} | {unregister}\n",
+        "{heading}\n  {ADDRESS_USAGE}\n  nak {register} | {unregister} | {install} | {uninstall}\n",
         heading = paint("USAGE", HEADING_STYLE, has_colors),
         register = paint("--register", FLAG_STYLE, has_colors),
         unregister = paint("--unregister", FLAG_STYLE, has_colors),
+        install = paint("--install", FLAG_STYLE, has_colors),
+        uninstall = paint("--uninstall", FLAG_STYLE, has_colors),
     )
 }
 
@@ -888,14 +913,19 @@ mod tests {
     }
 
     #[test]
-    fn register_and_unregister_act_only_when_alone() {
+    fn the_system_flags_act_only_when_alone() {
         assert!(matches!(parse(&["--register"]), Ok(Action::Register)));
         assert!(matches!(parse(&["--unregister"]), Ok(Action::Unregister)));
-        assert!(matches!(
-            parse(&["hello.nak", "--register"]),
-            Err(UsageError::RegistrationWithArguments("--register"))
-        ));
+        assert!(matches!(parse(&["--install"]), Ok(Action::Install)));
+        assert!(matches!(parse(&["--uninstall"]), Ok(Action::Uninstall)));
+        for name_of_flag in ["--register", "--unregister", "--install", "--uninstall"] {
+            assert!(matches!(
+                parse(&["hello.nak", name_of_flag]),
+                Err(UsageError::SystemFlagWithArguments(name)) if name == name_of_flag
+            ));
+        }
         assert!(matches!(parse(&["--", "--register"]), Ok(Action::Open(_))));
+        assert!(matches!(parse(&["--", "--install"]), Ok(Action::Open(_))));
     }
 
     #[test]

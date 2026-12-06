@@ -19,7 +19,7 @@ use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::CursorIcon;
 
-use crate::data_dir::DataDir;
+use crate::data_dir::{CRASHES_DIR_NAME, DataDir};
 use crate::frame_log::{FrameRecord, RESERVED_FRAMES};
 use crate::glyphs::HostFonts;
 use crate::gpu_primitive::GpuPrimitive;
@@ -41,6 +41,7 @@ use crate::pages::{
 };
 use crate::pins::{PinStore, PinStoreError, SameKey};
 use crate::renderer::{FrameSlot, ImageTable, RING_SLOT_PRIMITIVES};
+use crate::sandbox;
 use crate::scale::{
     compose_scale, find_zoom_step, resolve_scale_permille, to_device_font_size, to_device_px, to_logical_size,
     to_logical_subpx,
@@ -428,13 +429,9 @@ impl Shell {
         has_shown_timer
     }
 
-    /// A new data folder gets a new store of saved keys, so the keys of the old folder do not reach it.
     pub fn set_settings(&mut self, settings: SettingsState) {
-        let dir = settings.data_dir.as_ref().map(|dir| dir.path.as_path());
-        if dir != self.pins.dir() {
-            self.pins = PinStore::new(dir.map(Path::to_path_buf), Arc::clone(&self.wake));
-        }
         self.settings = settings;
+        self.follow_data_dir();
     }
 
     pub fn start_frame_log(&mut self) {
@@ -457,8 +454,8 @@ impl Shell {
         let shows_registration = has_settings_page || (self.has_presented && views().any(View::is_home_page));
         let has_read_file = self.settings.read_changed_file();
         let has_new_reports = has_settings_page && self.settings.scan_crash_reports();
-        let has_new_registration = shows_registration && self.settings.refresh_registration();
-        let has_changed = has_read_file || has_new_reports || has_new_registration;
+        let has_new_system_state = shows_registration && self.settings.refresh_system();
+        let has_changed = has_read_file || has_new_reports || has_new_system_state;
         if has_changed {
             self.rebuild_from_settings();
         }
@@ -1803,9 +1800,9 @@ impl Shell {
         self.get_view_mut(index).set_scale(view_scale);
         if self.get_view(index).is_settings_page() {
             self.settings.scan_crash_reports();
-            self.settings.refresh_registration();
+            self.settings.refresh_system();
         } else if self.has_presented && self.get_view(index).is_home_page() {
-            self.settings.refresh_registration();
+            self.settings.refresh_system();
         }
         self.body_rect = calculate_body_rect(window_w, window_h, self.scale_permille());
         let view_rect = self.calculate_view_rects()[index];
@@ -3277,8 +3274,7 @@ impl Shell {
                 self.get_view_mut(index).input.pressed_id = clicked_id;
                 let focus_id = self.find_press_focus(index, clicked_id);
                 self.get_view_mut(index).set_keyboard_focus(focus_id);
-                self.settings.apply_action(action);
-                self.rebuild_from_settings();
+                self.apply_settings_action(action);
                 return;
             }
             if clicked_id == OPEN_KEYBOARD_SHORTCUTS && self.get_view(index).is_home_page() {
@@ -4029,6 +4025,30 @@ impl Shell {
         }
     }
 
+    // The store of saved keys writes what it holds before a move, so a late write does not land in the old folder and
+    // make a nak-data folder there again
+    fn apply_settings_action(&mut self, action: SettingsAction) {
+        if matches!(action, SettingsAction::MoveDataDir | SettingsAction::Install) {
+            self.pins = PinStore::new(None, Arc::clone(&self.wake));
+        }
+        self.settings.apply_action(action);
+        self.follow_data_dir();
+        self.rebuild_from_settings();
+    }
+
+    // A new data folder gets a new store of saved keys, so the keys of the old folder do not reach it, and the crash
+    // reports go to the new folder
+    fn follow_data_dir(&mut self) {
+        let dir = self.settings.data_dir.as_ref().map(|dir| dir.path.as_path());
+        if dir == self.pins.dir() {
+            return;
+        }
+        self.pins = PinStore::new(dir.map(Path::to_path_buf), Arc::clone(&self.wake));
+        if let Some(dir) = dir {
+            sandbox::set_crash_dir(dir.join(CRASHES_DIR_NAME));
+        }
+    }
+
     // @INVARIANT A change of the address bar setting moves the views and their bars, so the reveal of an old
     // bar is dropped and the shell solves again before the next frame looks for the view under the pointer
     fn rebuild_from_settings(&mut self) {
@@ -4601,8 +4621,7 @@ impl Shell {
         if view.reads_settings()
             && let Some(action) = find_settings_action(id, &self.settings.values)
         {
-            self.settings.apply_action(action);
-            self.rebuild_from_settings();
+            self.apply_settings_action(action);
             return true;
         }
         if view.is_settings_page() {

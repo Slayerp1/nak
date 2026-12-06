@@ -9,9 +9,12 @@ pub mod desktop;
 pub mod environment;
 pub mod files;
 pub mod fonts;
+pub mod install;
 pub mod pacer;
 #[cfg(target_os = "linux")]
 mod portal;
+#[cfg(windows)]
+mod registry;
 #[cfg(target_os = "linux")]
 mod rtkit;
 pub mod socket;

@@ -7,13 +7,14 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use crate::data_dir::{
-    CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX, CRASHES_DIR_NAME, DataDir, FileStamp, create_data_dir, format_file_error,
-    update_atomically,
+    CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX, CRASHES_DIR_NAME, DataDir, FileStamp, copy_data_dir, create_data_dir,
+    format_file_error, set_data_dir_aside, update_atomically,
 };
 use crate::net::RemoteAddress;
 use crate::os::associations::{Registration, read_registration, register, unregister};
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::os::files::open_in_shell;
+use crate::os::install::{InstallChoices, Installation, install, read_installation};
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, find_nearest_zoom_step};
 use crate::scroll::{ScrollPreferences, WheelStep};
 
@@ -128,6 +129,8 @@ pub enum SettingsAction {
     ToggleTabDots,
     Register,
     Unregister,
+    Install,
+    MoveDataDir,
     OpenLatestCrashReport,
     OpenCrashReports,
     OpenDataDir,
@@ -143,21 +146,24 @@ pub struct SearchDraft {
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct SettingsState {
-    pub values                : Settings,
-    pub data_dir              : Option<DataDir>,
-    pub crashes               : Option<CrashReports>,
-    pub registration          : Registration,
-    pub reads_os_registration : bool,
+    pub values          : Settings,
+    pub data_dir        : Option<DataDir>,
+    pub crashes         : Option<CrashReports>,
+    pub registration    : Registration,
+    pub installation    : Installation,
+    /// Whether the state reads and changes the registration and the installation of nak on the system.
+    pub uses_system     : bool,
+    pub move_target     : Option<DataDir>,
     /// The error of the last write of the saved keys, which a later write that passes clears.
-    pub pin_store_error       : Option<String>,
+    pub pin_store_error : Option<String>,
     /// The zoom a drag on a zoom slider of the settings page shows until the release applies it.
-    pub dragged_zoom          : Option<SettingsAction>,
-    pub search_draft          : Option<SearchDraft>,
-    os_defaults               : Settings,
-    seen_file                 : SeenFile,
-    text                      : String,
-    error                     : Option<String>,
-    invalid_values            : Option<String>,
+    pub dragged_zoom    : Option<SettingsAction>,
+    pub search_draft    : Option<SearchDraft>,
+    os_defaults    : Settings,
+    seen_file      : SeenFile,
+    text           : String,
+    error          : Option<String>,
+    invalid_values : Option<String>,
 }
 
 impl SettingsState {
@@ -216,6 +222,17 @@ impl SettingsState {
             }
             SettingsAction::Register => self.change_registration(register),
             SettingsAction::Unregister => self.change_registration(unregister),
+            SettingsAction::Install => {
+                if self.uses_system {
+                    let choices = InstallChoices {
+                        adds_shortcut: true,
+                        registers: true,
+                    };
+                    self.error = install(choices).err();
+                    self.refresh_system();
+                }
+            }
+            SettingsAction::MoveDataDir => self.move_data_dir(),
             SettingsAction::OpenLatestCrashReport => {
                 if let Some(crashes) = &self.crashes {
                     self.error = open_in_shell(&crashes.latest).err();
@@ -273,13 +290,15 @@ impl SettingsState {
         has_changed
     }
 
-    pub fn refresh_registration(&mut self) -> bool {
-        if !self.reads_os_registration {
+    pub fn refresh_system(&mut self) -> bool {
+        if !self.uses_system {
             return false;
         }
         let registration = read_registration();
-        let has_changed = registration != self.registration;
+        let installation = read_installation();
+        let has_changed = registration != self.registration || installation != self.installation;
         self.registration = registration;
+        self.installation = installation;
         has_changed
     }
 
@@ -356,9 +375,51 @@ impl SettingsState {
     }
 
     fn change_registration(&mut self, change: fn() -> Result<(), String>) {
-        if self.reads_os_registration {
+        if self.uses_system {
             self.error = change().err();
-            self.refresh_registration();
+            self.refresh_system();
+        }
+    }
+
+    // The nak-data folder beside the program goes once its data is on the computer, since nak would find it first at the
+    // next start. A copy into a nak-data folder leaves the folder of the computer to the other copies of nak.
+    fn move_data_dir(&mut self) {
+        let (Some(from), Some(to)) = (self.data_dir.take(), self.move_target.take()) else {
+            return;
+        };
+        // A copy that stops halfway into a new nak-data folder would be the folder the next start finds first
+        let is_new_target = !to.path.exists();
+        let moved = if from.path.exists() {
+            copy_data_dir(&from.path, &to.path).and_then(|()| {
+                if from.is_portable() {
+                    set_data_dir_aside(&from.path).map(Some)
+                } else {
+                    Ok(None)
+                }
+            })
+        } else {
+            create_data_dir(&to.path).map(|()| None)
+        };
+        let old = match moved {
+            Ok(old) => old,
+            Err(error) => {
+                if is_new_target {
+                    let _ = fs::remove_dir_all(&to.path);
+                }
+                self.data_dir = Some(from);
+                self.move_target = Some(to);
+                self.error = Some(error);
+                return;
+            }
+        };
+        self.data_dir = Some(to);
+        self.move_target = Some(from);
+        self.error = self.read_file().err();
+        self.scan_crash_reports();
+        if let Some(old) = old
+            && let Err(error) = fs::remove_dir_all(&old)
+        {
+            self.error.get_or_insert(format_file_error("remove", &old, &error));
         }
     }
 
@@ -559,6 +620,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::data_dir::tests::TempDir;
+    use crate::data_dir::{find_data_dir, find_home_data_dir, find_move_target, find_portable_dir};
 
     const OS_DEFAULTS: Settings = Settings {
         scroll: ScrollPreferences {
@@ -942,5 +1004,61 @@ pub(crate) mod tests {
             state.get_banner().unwrap(),
             "Invalid value in settings.cfg, default used for close_last_view=sometimes, address_bar=maybe, symbol_fetch=never"
         );
+    }
+
+    // Catches a move that leaves the nak-data folder beside the program, where the next start would find it first, a
+    // move back that takes the data from the computer, a window that keeps writing to the old folder, and a failed copy
+    // that changes the folder of the window
+    #[test]
+    fn a_move_of_the_data_folder_carries_the_settings_and_the_window_writes_where_they_went() {
+        let root = TempDir::create("settings-move");
+        let program = root.path.join("program");
+        let home = root.path.join("home");
+        let portable = find_portable_dir(&program);
+        let home_data = find_home_data_dir(&home);
+        fs::create_dir_all(&portable).unwrap();
+        fs::write(portable.join(SETTINGS_FILE_NAME), "address_bar=always\n").unwrap();
+        let find = || find_data_dir(None, None, Some(&program), Some(&home)).unwrap();
+        let mut state = SettingsState::read(OS_DEFAULTS, Some(find()));
+        state.move_target = find_move_target(&find(), Some(&program), Some(&home));
+        fs::create_dir_all(&home).unwrap();
+        fs::write(&home_data, "a file where the folder goes").unwrap();
+        state.apply_action(SettingsAction::MoveDataDir);
+        assert!(state.get_banner().is_some());
+        assert_eq!(state.data_dir.as_ref().unwrap().path, portable);
+        assert!(portable.join(SETTINGS_FILE_NAME).is_file());
+
+        fs::remove_file(&home_data).unwrap();
+        state.apply_action(SettingsAction::MoveDataDir);
+        assert!(state.get_banner().is_none());
+        assert!(!portable.exists());
+        assert_eq!(find().path, home_data);
+        assert_eq!(state.data_dir.as_ref().unwrap().path, home_data);
+        assert!(state.values.always_shows_address_bar);
+        state.apply_action(SettingsAction::ToggleTabDots);
+        let written = "address_bar=always\ntab_dots=off\n";
+        assert_eq!(fs::read_to_string(home_data.join(SETTINGS_FILE_NAME)).unwrap(), written);
+
+        state.apply_action(SettingsAction::MoveDataDir);
+        assert_eq!(find().path, portable);
+        assert_eq!(fs::read_to_string(portable.join(SETTINGS_FILE_NAME)).unwrap(), written);
+        assert!(home_data.join(SETTINGS_FILE_NAME).is_file());
+        assert_eq!(state.move_target.as_ref().unwrap().path, home_data);
+    }
+
+    #[test]
+    fn a_move_from_a_folder_of_the_computer_that_is_not_there_yet_makes_the_nak_data_folder() {
+        let root = TempDir::create("settings-move-unwritten");
+        let program = root.path.join("program");
+        let home = root.path.join("home");
+        let find = || find_data_dir(None, None, Some(&program), Some(&home)).unwrap();
+        let mut state = SettingsState::read(OS_DEFAULTS, Some(find()));
+        state.move_target = find_move_target(&find(), Some(&program), Some(&home));
+        state.apply_action(SettingsAction::MoveDataDir);
+        assert!(state.get_banner().is_none());
+        let portable = find_portable_dir(&program);
+        assert!(portable.is_dir());
+        assert_eq!(state.data_dir.as_ref().unwrap().path, portable);
+        assert_eq!(find().path, portable);
     }
 }

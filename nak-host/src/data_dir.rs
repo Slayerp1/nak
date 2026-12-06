@@ -23,12 +23,19 @@ const PORTABLE_DIR_NAME: &str = "nak-data";
 const DATA_HOME_DIR_NAME: &str = "nak";
 const LOCK_EXTENSION: &str = "lock";
 const TEMPORARY_EXTENSION: &str = "tmp";
+const OLD_SUFFIX: &str = ".old";
 const RENAME_RETRIES: u32 = 3;
 const RENAME_RETRY_WAIT: Duration = Duration::from_millis(20);
 
 pub struct DataDir {
     pub path: PathBuf,
     pub source: &'static str,
+}
+
+impl DataDir {
+    pub fn is_portable(&self) -> bool {
+        self.source == PORTABLE_SOURCE
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,7 +65,7 @@ pub fn find_data_dir(
     if let Some(value) = variable.filter(|value| !value.is_empty()) {
         return build_named_dir(Path::new(value), VARIABLE_SOURCE);
     }
-    let portable = exe_dir.map(|dir| dir.join(PORTABLE_DIR_NAME));
+    let portable = exe_dir.map(find_portable_dir);
     if let Some(path) = portable.filter(|path| path.is_dir()) {
         return Some(DataDir {
             path,
@@ -66,9 +73,66 @@ pub fn find_data_dir(
         });
     }
     data_home.map(|home| DataDir {
-        path: home.join(DATA_HOME_DIR_NAME),
+        path: find_home_data_dir(home),
         source: DEFAULT_SOURCE,
     })
+}
+
+/// The folder a move of `data_dir` goes to, the default folder of the computer for the `nak-data` folder beside the
+/// program and that `nak-data` folder for the default one. A folder named by `--data-dir` or `NAK_DATA_DIR` does not
+/// move.
+pub fn find_move_target(data_dir: &DataDir, exe_dir: Option<&Path>, data_home: Option<&Path>) -> Option<DataDir> {
+    match data_dir.source {
+        PORTABLE_SOURCE => data_home.map(|home| DataDir {
+            path: find_home_data_dir(home),
+            source: DEFAULT_SOURCE,
+        }),
+        DEFAULT_SOURCE => exe_dir.map(|dir| DataDir {
+            path: find_portable_dir(dir),
+            source: PORTABLE_SOURCE,
+        }),
+        _ => None,
+    }
+}
+
+pub fn find_portable_dir(exe_dir: &Path) -> PathBuf {
+    exe_dir.join(PORTABLE_DIR_NAME)
+}
+
+pub fn find_home_data_dir(data_home: &Path) -> PathBuf {
+    data_home.join(DATA_HOME_DIR_NAME)
+}
+
+/// A folder that is not there, or that holds lock files and temporary files only, holds no data.
+pub fn is_unused_data_dir(dir: &Path) -> bool {
+    match fs::read_dir(dir) {
+        Ok(entries) => entries.flatten().all(|entry| is_working_file(&entry.file_name())),
+        Err(error) => error.kind() == ErrorKind::NotFound,
+    }
+}
+
+/// Copies the files and folders of `from` into `to`, past the lock files and temporary files, and replaces a file of
+/// the same name in `to`.
+pub fn copy_data_dir(from: &Path, to: &Path) -> Result<(), String> {
+    create_data_dir(to)?;
+    let entries = fs::read_dir(from).map_err(|error| format_file_error("read", from, &error))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format_file_error("read", from, &error))?;
+        let name = entry.file_name();
+        if is_working_file(&name) {
+            continue;
+        }
+        let [source, target] = [from, to].map(|dir| dir.join(&name));
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format_file_error("read", &source, &error))?;
+        if file_type.is_dir() {
+            copy_data_dir(&source, &target)?;
+        } else {
+            fs::copy(&source, &target).map_err(|error| format_file_error("copy", &source, &error))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn update_atomically(
@@ -107,6 +171,17 @@ pub fn rename_under_lock(
     rename_with_retries(&path, &dir.join(name)).map_err(|error| format_file_error("rename", &path, &error))
 }
 
+/// Renames the folder to its name with `.old` at the end and returns that path, which the caller deletes. Windows
+/// refuses the rename while another nak holds one of its files open, so the folder is not half removed.
+pub fn set_data_dir_aside(dir: &Path) -> Result<PathBuf, String> {
+    let mut old = dir.as_os_str().to_owned();
+    old.push(OLD_SUFFIX);
+    let old = PathBuf::from(old);
+    let _ = fs::remove_dir_all(&old);
+    fs::rename(dir, &old).map_err(|error| format_file_error("remove", dir, &error))?;
+    Ok(old)
+}
+
 pub fn create_data_dir(dir: &Path) -> Result<(), String> {
     restrict_dir_to_owner(DirBuilder::new().recursive(true))
         .create(dir)
@@ -126,6 +201,11 @@ pub(crate) fn lock_file(dir: &Path, file_name: &str) -> Result<File, String> {
     lock.lock()
         .map_err(|error| format_file_error("lock", &lock_path, &error))?;
     Ok(lock)
+}
+
+fn is_working_file(name: &OsStr) -> bool {
+    let extension = Path::new(name).extension();
+    extension.is_some_and(|extension| extension == LOCK_EXTENSION || extension == TEMPORARY_EXTENSION)
 }
 
 fn build_named_dir(path: &Path, source: &'static str) -> Option<DataDir> {
@@ -220,6 +300,65 @@ pub(crate) mod tests {
         assert_eq!(found.source, PORTABLE_SOURCE);
         assert_eq!(find(Some(&flag), empty).path, flag);
         assert!(find_data_dir(None, Some(empty), None, None).is_none());
+    }
+
+    // Catches a move that leaves a folder named by --data-dir, a move of the nak-data folder that does not go to the
+    // computer, and a move of the default folder that does not go beside the program
+    #[test]
+    fn the_nak_data_folder_and_the_default_folder_move_to_each_other_and_a_named_folder_stays() {
+        let exe = Path::new("program");
+        let home = Path::new("home");
+        let portable = DataDir {
+            path: find_portable_dir(exe),
+            source: PORTABLE_SOURCE,
+        };
+        let target = find_move_target(&portable, Some(exe), Some(home)).unwrap();
+        assert_eq!(
+            (target.path.as_path(), target.source),
+            (home.join("nak").as_path(), DEFAULT_SOURCE)
+        );
+        let target = find_move_target(&target, Some(exe), Some(home)).unwrap();
+        assert_eq!((target.path, target.source), (portable.path, PORTABLE_SOURCE));
+        for source in [FLAG_SOURCE, VARIABLE_SOURCE] {
+            let named = DataDir {
+                path: PathBuf::from("profile"),
+                source,
+            };
+            assert!(find_move_target(&named, Some(exe), Some(home)).is_none());
+        }
+    }
+
+    // Catches a copy that leaves a nested folder behind, that copies the lock and temporary files of a running nak, or
+    // that keeps the old bytes of a file the target already had, and a folder with data that reads as unused
+    #[test]
+    fn a_copy_of_a_data_folder_takes_every_file_and_folder_past_the_lock_and_temporary_files() {
+        let root = TempDir::create("data-dir-copy");
+        let [from, to] = ["from", "to"].map(|name| root.path.join(name));
+        assert!(is_unused_data_dir(&from));
+        fs::create_dir_all(from.join("crashes")).unwrap();
+        for (name, bytes) in [
+            ("settings.cfg", "address_bar=always\n"),
+            ("settings.cfg.lock", ""),
+            ("known_origins.bin.tmp", "half"),
+            ("crashes/nak-crash-1-1.txt", "report"),
+        ] {
+            fs::write(from.join(name), bytes).unwrap();
+        }
+        fs::create_dir_all(&to).unwrap();
+        fs::write(to.join("settings.cfg.lock"), "").unwrap();
+        assert!(is_unused_data_dir(&to));
+        fs::write(to.join("settings.cfg"), "tab_dots=off\n").unwrap();
+        assert!(!is_unused_data_dir(&to));
+        copy_data_dir(&from, &to).unwrap();
+        assert_eq!(read_file_names(&to), ["crashes", "settings.cfg", "settings.cfg.lock"]);
+        assert_eq!(
+            fs::read_to_string(to.join("settings.cfg")).unwrap(),
+            "address_bar=always\n"
+        );
+        assert_eq!(
+            fs::read_to_string(to.join("crashes/nak-crash-1-1.txt")).unwrap(),
+            "report"
+        );
     }
 
     #[test]

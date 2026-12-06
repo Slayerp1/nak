@@ -11,7 +11,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::io;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
 
 use sha2::{Digest, Sha256};
 
@@ -65,7 +65,7 @@ pub const MAX_FRAME_INSTRUCTIONS: u32 = 35_000_000;
 pub const MAX_FIRST_FRAME_INSTRUCTIONS: u32 = 160_000_000;
 
 static IS_INTERPRETER_REQUESTED: AtomicBool = AtomicBool::new(false);
-static CRASH_DIR: OnceLock<PathBuf> = OnceLock::new();
+static CRASH_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Load-time rejection reasons for an untrusted `.nak` image.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,7 +121,7 @@ pub fn request_interpreter() {
 }
 
 pub fn set_crash_dir(dir: PathBuf) {
-    let _ = CRASH_DIR.set(dir);
+    *CRASH_DIR.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
 }
 
 /// Runtime guest faults; each one terminates only the offending view.

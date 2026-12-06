@@ -977,9 +977,10 @@ fn abort_with_report(report: &str) -> ! {
         .map_or(0, |since| since.as_secs());
     let process_id = std::process::id();
     let file_name = format!("{CRASH_REPORT_PREFIX}{seconds}-{process_id}{CRASH_REPORT_SUFFIX}");
-    let written = CRASH_DIR
-        .get()
-        .and_then(|dir| write_report(dir, &file_name, report).ok())
+    // A crash while the folder is set again writes to the temporary folder, so the report does not wait on the lock
+    let crash_dir = CRASH_DIR.try_lock().ok().and_then(|dir| dir.clone());
+    let written = crash_dir
+        .and_then(|dir| write_report(&dir, &file_name, report).ok())
         .map_or_else(|| write_report(&env::temp_dir(), &file_name, report), Ok);
     let message = match written {
         Ok(path) => format!(

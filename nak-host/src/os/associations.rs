@@ -1,12 +1,15 @@
 //! Registers nak for the current user as the opener of `.nak` files and nak links, and reads back whether those entries
 //! open this nak, in the Windows registry under HKEY_CURRENT_USER and in XDG desktop entries with hicolor icons on
 //! Linux, with no administrator rights. Every open command it writes puts the file or link after a `--` sentinel,
-//! so `parse_options` takes it as the one address of the launch.
+//! so `parse_options` takes it as the one address of the launch. On Linux the entry of the applications menu of an
+//! installed nak lives here too, since it shares the icons of the registration.
 
 use std::env;
 use std::path::Path;
 
-pub use os::{read_registration, register, unregister};
+pub use os::{read_registration_of, register_exe, unregister_exe};
+#[cfg(target_os = "linux")]
+pub use os::{remove_menu_entry, write_menu_entry};
 
 const EXEC_KEY: &str = "Exec=";
 const QUOTE: char = '"';
@@ -21,6 +24,18 @@ pub enum Registration {
     RegisteredToMissingFile {
         exe: String,
     },
+}
+
+pub fn read_registration() -> Registration {
+    read_registration_of(&read_exe_path().unwrap_or_default())
+}
+
+pub fn register() -> Result<(), String> {
+    register_exe(&read_exe_path()?)
+}
+
+pub fn unregister() -> Result<(), String> {
+    unregister_exe(&read_exe_path().unwrap_or_default())
 }
 
 fn read_exe_path() -> Result<String, String> {
@@ -89,13 +104,10 @@ mod os {
     use std::path::Path;
     use std::ptr;
 
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
-    use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
-    };
     use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify};
 
-    use super::{Registration, classify_registration, read_exe_path};
+    use super::{Registration, classify_registration};
+    use crate::os::registry::{DEFAULT_VALUE_NAME, delete_key, read_value, write_value};
 
     const IGNORES_PATH_CASE: bool = true;
     // Explorer also writes the Applications key of the exe at an Open With choice, so that entry comes last and only
@@ -111,61 +123,49 @@ mod os {
     const FRIENDLY_APP_VALUE_NAME: &str = "FriendlyAppName";
     const SCHEME_DESCRIPTION: &str = "URL:nak";
     const URL_PROTOCOL_VALUE_NAME: &str = "URL Protocol";
-    const DEFAULT_VALUE_NAME: &str = "";
     const APP_ICON_INDEX: u32 = 0;
     const FILE_ICON_INDEX: u32 = 1;
     const OPEN_COMMAND_KEY: &str = "shell\\open\\command";
 
-    pub fn read_registration() -> Registration {
-        let exe = read_exe_path().unwrap_or_default();
-        let read_command = |key: &str| read_value(&format!("{key}\\{OPEN_COMMAND_KEY}"));
+    pub fn read_registration_of(exe: &str) -> Registration {
+        let read_command = |key: &str| read_value(&format!("{key}\\{OPEN_COMMAND_KEY}"), DEFAULT_VALUE_NAME);
         let found = [
             read_command(FILE_TYPE_KEY),
             read_command(SCHEME_KEY),
-            read_value(EXTENSION_KEY),
-            build_application_key(&exe).and_then(|key| read_command(&key)),
+            read_value(EXTENSION_KEY, DEFAULT_VALUE_NAME),
+            build_application_key(exe).and_then(|key| read_command(&key)),
         ];
-        let command = format_open_command(&exe);
+        let command = format_open_command(exe);
         let expected = [command.as_str(), &command, FILE_TYPE_NAME, &command];
         classify_registration(&found, &expected, NAK_ENTRIES, IGNORES_PATH_CASE, Path::is_file)
     }
 
-    pub fn register() -> Result<(), String> {
-        let exe = read_exe_path()?;
+    pub fn register_exe(exe: &str) -> Result<(), String> {
         write_value(EXTENSION_KEY, DEFAULT_VALUE_NAME, FILE_TYPE_NAME)?;
         write_value(&format!("{EXTENSION_KEY}\\OpenWithProgids"), FILE_TYPE_NAME, "")?;
         write_value(FILE_TYPE_KEY, DEFAULT_VALUE_NAME, FILE_TYPE_DESCRIPTION)?;
-        write_opener(FILE_TYPE_KEY, &exe, FILE_ICON_INDEX)?;
+        write_opener(FILE_TYPE_KEY, exe, FILE_ICON_INDEX)?;
         // Explorer pins UserChoice to Applications\nak.exe when the user first picked nak.exe in Open With, so that
         // key gets the file icon and sentinel too
-        if let Some(application_key) = build_application_key(&exe) {
+        if let Some(application_key) = build_application_key(exe) {
             write_value(&application_key, FRIENDLY_APP_VALUE_NAME, APP_NAME)?;
-            write_opener(&application_key, &exe, FILE_ICON_INDEX)?;
+            write_opener(&application_key, exe, FILE_ICON_INDEX)?;
         }
         write_value(SCHEME_KEY, DEFAULT_VALUE_NAME, SCHEME_DESCRIPTION)?;
         write_value(SCHEME_KEY, URL_PROTOCOL_VALUE_NAME, "")?;
-        write_opener(SCHEME_KEY, &exe, APP_ICON_INDEX)?;
+        write_opener(SCHEME_KEY, exe, APP_ICON_INDEX)?;
         notify_shell();
         Ok(())
     }
 
-    pub fn unregister() -> Result<(), String> {
-        let application_key = read_exe_path().ok().and_then(|exe| build_application_key(&exe));
+    pub fn unregister_exe(exe: &str) -> Result<(), String> {
+        let application_key = build_application_key(exe);
         let mut has_removed = false;
         for key in [EXTENSION_KEY, FILE_TYPE_KEY, SCHEME_KEY]
             .into_iter()
             .chain(application_key.as_deref())
         {
-            let wide_key = encode_wide(key);
-            // @SAFETY The key name is a NUL terminated UTF 16 buffer that outlives the call
-            let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide_key.as_ptr()) };
-            match status {
-                ERROR_SUCCESS => has_removed = true,
-                ERROR_FILE_NOT_FOUND => {}
-                _ => {
-                    return Err(format!("cannot delete HKEY_CURRENT_USER\\{key} (error {status})"));
-                }
-            }
+            has_removed |= delete_key(key)?;
         }
         if has_removed {
             notify_shell();
@@ -192,73 +192,6 @@ mod os {
         format!("\"{exe}\" -- \"%1\"")
     }
 
-    // A value that is there and cannot be read counts as found, so it shows as another registration
-    fn read_value(key: &str) -> Option<String> {
-        let wide_key = encode_wide(key);
-        let wide_name = encode_wide(DEFAULT_VALUE_NAME);
-        let mut data_bytes = 0u32;
-        // @SAFETY The key and name are NUL terminated UTF 16 buffers that outlive the call, and a null data pointer
-        // asks only for the byte count
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                wide_key.as_ptr(),
-                wide_name.as_ptr(),
-                RRF_RT_REG_SZ,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut data_bytes,
-            )
-        };
-        match status {
-            ERROR_SUCCESS => {}
-            ERROR_FILE_NOT_FOUND => return None,
-            _ => return Some(String::new()),
-        }
-        let mut data = vec![0u16; (data_bytes as usize).div_ceil(size_of::<u16>())];
-        // @SAFETY The data buffer holds at least data_bytes bytes and outlives the call, and the call writes no more
-        // than the count it is given
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                wide_key.as_ptr(),
-                wide_name.as_ptr(),
-                RRF_RT_REG_SZ,
-                ptr::null_mut(),
-                data.as_mut_ptr().cast(),
-                &mut data_bytes,
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return Some(String::new());
-        }
-        let len = data.iter().position(|&unit| unit == 0).unwrap_or(data.len());
-        Some(String::from_utf16_lossy(&data[..len]))
-    }
-
-    fn write_value(key: &str, name: &str, data: &str) -> Result<(), String> {
-        let wide_key = encode_wide(key);
-        let wide_name = encode_wide(name);
-        let wide_data = encode_wide(data);
-        let data_bytes = (wide_data.len() * size_of::<u16>()) as u32;
-        // @SAFETY The key, name and data are NUL terminated UTF 16 buffers that outlive the call, and the byte count is
-        // the length of the data buffer
-        let status = unsafe {
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                wide_key.as_ptr(),
-                wide_name.as_ptr(),
-                REG_SZ,
-                wide_data.as_ptr().cast(),
-                data_bytes,
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return Err(format!("cannot write HKEY_CURRENT_USER\\{key} (error {status})"));
-        }
-        Ok(())
-    }
-
     fn notify_shell() {
         // @SAFETY SHCNE_ASSOCCHANGED names no item, so both item pointers are null
         unsafe {
@@ -270,20 +203,16 @@ mod os {
             )
         };
     }
-
-    fn encode_wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain([0]).collect()
-    }
 }
 
 #[cfg(target_os = "linux")]
 mod os {
     use std::fs;
     use std::io::ErrorKind;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use super::{Registration, classify_registration, read_exe_path};
+    use super::{Registration, classify_registration};
     use crate::os::files::find_data_home;
 
     macro_rules! hicolor_icon {
@@ -317,8 +246,10 @@ mod os {
         hicolor_icon!("256x256/apps/nak.png"),
         hicolor_icon!("256x256/mimetypes/application-x-nak.png"),
     ];
+    const APP_ICONS_DIR: &str = "/apps/";
     const FILE_ENTRY_NAME: &str = "nak.desktop";
     const LINK_ENTRY_NAME: &str = "nak-link.desktop";
+    const MENU_ENTRY_NAME: &str = "nak-menu.desktop";
     const MIME_PACKAGE_NAME: &str = "nak.xml";
     const FILE_MIME_TYPE: &str = "application/x-nak";
     const LINK_MIME_TYPE: &str = "x-scheme-handler/nak";
@@ -337,11 +268,10 @@ mod os {
 
     // A file that is there and cannot be read counts as found, and the MIME package names no path of nak, so only its
     // presence is compared
-    pub fn read_registration() -> Registration {
+    pub fn read_registration_of(exe: &str) -> Registration {
         let Ok(data_home) = find_data_home() else {
             return Registration::NotRegistered;
         };
-        let exe = read_exe_path().unwrap_or_default();
         let applications = data_home.join(APPLICATIONS_DIR);
         let read_text = |path: &Path| match fs::read_to_string(path) {
             Ok(text) => Some(text),
@@ -354,26 +284,20 @@ mod os {
             read_text(&applications.join(LINK_ENTRY_NAME)),
             read_text(&mime_package).map(|_| MIME_PACKAGE.to_owned()),
         ];
-        let file_entry = format_desktop_entry(&exe, FILE_FIELD_CODE, FILE_MIME_TYPE);
-        let link_entry = format_desktop_entry(&exe, LINK_FIELD_CODE, LINK_MIME_TYPE);
+        let file_entry = format_desktop_entry(exe, FILE_FIELD_CODE, FILE_MIME_TYPE);
+        let link_entry = format_desktop_entry(exe, LINK_FIELD_CODE, LINK_MIME_TYPE);
         let expected = [file_entry.as_str(), &link_entry, MIME_PACKAGE];
         classify_registration(&found, &expected, found.len(), IGNORES_PATH_CASE, Path::is_file)
     }
 
     // A file manager fills %u with a file URI and %f with a path, so files and links get one entry each
-    pub fn register() -> Result<(), String> {
-        let exe = read_exe_path()?;
-        let is_reserved = |character: char| character.is_control() || EXEC_RESERVED_CHARACTERS.contains(&character);
-        if exe.contains(is_reserved) {
-            return Err(format!(
-                "cannot register {exe}, a path with a quote, backquote, dollar, backslash, percent sign or control character"
-            ));
-        }
+    pub fn register_exe(exe: &str) -> Result<(), String> {
+        check_exec_path(exe)?;
         let data_home = find_data_home()?;
         let applications = data_home.join(APPLICATIONS_DIR);
-        let file_entry = format_desktop_entry(&exe, FILE_FIELD_CODE, FILE_MIME_TYPE);
+        let file_entry = format_desktop_entry(exe, FILE_FIELD_CODE, FILE_MIME_TYPE);
         write_file(&applications.join(FILE_ENTRY_NAME), file_entry)?;
-        let link_entry = format_desktop_entry(&exe, LINK_FIELD_CODE, LINK_MIME_TYPE);
+        let link_entry = format_desktop_entry(exe, LINK_FIELD_CODE, LINK_MIME_TYPE);
         write_file(&applications.join(LINK_ENTRY_NAME), link_entry)?;
         let mime_package = data_home.join(MIME_PACKAGES_DIR).join(MIME_PACKAGE_NAME);
         write_file(&mime_package, MIME_PACKAGE)?;
@@ -384,9 +308,11 @@ mod os {
         update_databases(&data_home)
     }
 
-    pub fn unregister() -> Result<(), String> {
+    // The icon of the app stays while the entry of the menu shows it
+    pub fn unregister_exe(_exe: &str) -> Result<(), String> {
         let data_home = find_data_home()?;
         let applications = data_home.join(APPLICATIONS_DIR);
+        let keeps_app_icons = applications.join(MENU_ENTRY_NAME).exists();
         let icons = data_home.join(ICONS_DIR);
         let files = [
             applications.join(FILE_ENTRY_NAME),
@@ -394,7 +320,63 @@ mod os {
             data_home.join(MIME_PACKAGES_DIR).join(MIME_PACKAGE_NAME),
         ]
         .into_iter()
-        .chain(HICOLOR_ICONS.map(|(name, _)| icons.join(name)));
+        .chain(
+            (HICOLOR_ICONS.iter())
+                .filter(|(name, _)| !keeps_app_icons || !name.contains(APP_ICONS_DIR))
+                .map(|(name, _)| icons.join(name)),
+        );
+        if remove_files(files)? {
+            update_databases(&data_home)?;
+        }
+        Ok(())
+    }
+
+    pub fn write_menu_entry(exe: &str) -> Result<(), String> {
+        check_exec_path(exe)?;
+        let data_home = find_data_home()?;
+        let entry = format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=NAK\n\
+             Exec=\"{exe}\"\n\
+             Icon=nak\n\
+             Categories=Network;\n"
+        );
+        write_file(&data_home.join(APPLICATIONS_DIR).join(MENU_ENTRY_NAME), entry)?;
+        let icons = data_home.join(ICONS_DIR);
+        for (name, png) in HICOLOR_ICONS.iter().filter(|(name, _)| name.contains(APP_ICONS_DIR)) {
+            write_file(&icons.join(name), png)?;
+        }
+        update_menu_databases(&data_home)
+    }
+
+    // The icon of the app stays while the registration shows it
+    pub fn remove_menu_entry() -> Result<(), String> {
+        let data_home = find_data_home()?;
+        let applications = data_home.join(APPLICATIONS_DIR);
+        let keeps_app_icons = applications.join(FILE_ENTRY_NAME).exists();
+        let icons = data_home.join(ICONS_DIR);
+        let app_icons = (HICOLOR_ICONS.iter())
+            .filter(|(name, _)| !keeps_app_icons && name.contains(APP_ICONS_DIR))
+            .map(|(name, _)| icons.join(name));
+        if remove_files([applications.join(MENU_ENTRY_NAME)].into_iter().chain(app_icons))? {
+            update_menu_databases(&data_home)?;
+        }
+        Ok(())
+    }
+
+    fn check_exec_path(exe: &str) -> Result<(), String> {
+        let is_reserved = |character: char| character.is_control() || EXEC_RESERVED_CHARACTERS.contains(&character);
+        if exe.contains(is_reserved) {
+            return Err(format!(
+                "a desktop entry cannot carry {exe}, a path with a quote, backquote, dollar, backslash, percent sign or control character"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns whether a file was there.
+    fn remove_files(files: impl Iterator<Item = PathBuf>) -> Result<bool, String> {
         let mut has_removed = false;
         for path in files {
             match fs::remove_file(&path) {
@@ -403,10 +385,7 @@ mod os {
                 Err(error) => return Err(format!("cannot remove {}: {error}", path.display())),
             }
         }
-        if has_removed {
-            update_databases(&data_home)?;
-        }
-        Ok(())
+        Ok(has_removed)
     }
 
     fn format_desktop_entry(exe: &str, field_code: &str, mime_type: &str) -> String {
@@ -430,6 +409,11 @@ mod os {
 
     fn update_databases(data_home: &Path) -> Result<(), String> {
         run_database_update("update-mime-database", &[], &data_home.join(MIME_DIR))?;
+        update_menu_databases(data_home)
+    }
+
+    // update-mime-database fails on a folder without mime/packages, which the entry of the menu does not write
+    fn update_menu_databases(data_home: &Path) -> Result<(), String> {
         run_database_update("update-desktop-database", &[], &data_home.join(APPLICATIONS_DIR))?;
         let icons = data_home.join(ICONS_DIR);
         if icons.join(ICON_CACHE_NAME).exists() {

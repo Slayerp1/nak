@@ -76,7 +76,7 @@ pub const ROOT_ROUTE: &str = "/";
 const LOADING_STATUS: &str = "Loading";
 const NOT_LOADED_STATUS: &str = "Not loaded";
 pub(crate) const NO_POINTER: i16 = -1;
-const US_PER_SECOND: u64 = 1_000_000;
+pub(crate) const US_PER_SECOND: u64 = 1_000_000;
 const MIN_HOLD_US: u64 = 100_000;
 const HOLD_MARGIN_US: u64 = 40_000;
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
@@ -528,16 +528,25 @@ impl View {
         self.can_render_hidden() && !self.guest_sees_hidden
     }
 
-    /// Next whole-second Host timestamp at which a hidden View wakes for `wake_at_us` or queued completions (strictly
-    /// after `last_hidden_run_us`), or `None` when neither is pending.
-    // Queued completions wake at the next whole-second boundary even if `wake_at_us` is scheduled further in the future
-    pub fn calculate_hidden_wake_us(&self) -> Option<u64> {
-        let has_completions = self.has_unsent_completions();
-        let has_timer = self.can_render_hidden() && self.guest_sees_hidden && (self.wake_at_us != 0 || has_completions);
-        has_timer.then(|| {
-            let wake_at_us = if has_completions { 0 } else { self.wake_at_us };
-            let earliest_us = wake_at_us.max(self.last_hidden_run_us.saturating_add(1));
-            earliest_us.div_ceil(US_PER_SECOND).saturating_mul(US_PER_SECOND)
+    /// Returns the Host timestamp at which a hidden View is due to render, or `None` if no hidden frame is pending. The
+    /// first hidden frame after hiding is due immediately. Queued completions are due at `refilled_us` (when the publisher
+    /// key's budget refills to zero), even if `wake_at_us` is further ahead. Otherwise, `wake_at_us` is due at the next
+    /// whole second at or after `wake_at_us` and strictly after `last_hidden_run_us`, or at `refilled_us` if later.
+    // @INVARIANT A timer waits for the budget after its whole second, so it goes out in the same pass as the completions
+    // of its key and a stream of another View of the key does not push it to a later second each time
+    pub fn calculate_hidden_due_us(&self, refilled_us: u64) -> Option<u64> {
+        if self.needs_first_hidden_frame() {
+            return Some(0);
+        }
+        if !self.can_render_hidden() || !self.guest_sees_hidden {
+            return None;
+        }
+        if self.has_unsent_completions() {
+            return Some(refilled_us);
+        }
+        (self.wake_at_us != 0).then(|| {
+            let earliest_us = self.wake_at_us.max(self.last_hidden_run_us.saturating_add(1));
+            (earliest_us.div_ceil(US_PER_SECOND).saturating_mul(US_PER_SECOND)).max(refilled_us)
         })
     }
 
@@ -3689,7 +3698,6 @@ impl Guest {
             route_count: None,
             has_push_activation: false,
             completion_writes: Vec::new(),
-            written_bytes: 0,
         }
     }
 }
@@ -3718,7 +3726,6 @@ pub struct RenderJob {
     has_push_activation : bool,
     /// Drained completions with non-empty bodies to copy into the guest heap before `render()`.
     completion_writes   : Vec<Completion>,
-    written_bytes       : u64,
 }
 
 impl RenderJob {
@@ -3729,6 +3736,11 @@ impl RenderJob {
     /// Whether this is a frame of a hidden View, which runs no Pass 0 and leaves `frame` as it was.
     pub fn is_hidden(&self) -> bool {
         self.is_hidden
+    }
+
+    /// Elapsed microseconds for this job, using worker thread CPU time for hidden jobs when supported by the OS.
+    pub fn cost_us(&self) -> f64 {
+        self.cost_us
     }
 
     /// The instructions the guest ran, the whole limit for a frame that ran out of them.
@@ -3753,6 +3765,7 @@ impl RenderJob {
 
     pub fn run(&mut self) {
         let started = Instant::now();
+        let thread_started_us = if self.is_hidden { read_thread_cpu_us() } else { None };
         self.result = match self.store_completion_bodies() {
             Ok(()) => self.instance.run_render(self.context, &self.input),
             Err(fault) => Err(fault),
@@ -3788,20 +3801,14 @@ impl RenderJob {
             }
             self.pass0_us = calculate_elapsed_us(pass0_started);
         }
-        self.cost_us = self.guest_us + self.pass0_us;
-    }
-
-    /// The bytes the frame copied between the guest and the Host, the bodies written into its heap, its requests and its
-    /// title, which a hidden frame pays for beside its instructions.
-    pub fn count_copied_bytes(&self) -> u64 {
-        self.written_bytes + self.sqes.count_bytes() + self.hidden_title.len() as u64
+        let thread_spent_us = thread_started_us.and_then(|started_us| Some(read_thread_cpu_us()? - started_us));
+        self.cost_us = thread_spent_us.unwrap_or(self.guest_us + self.pass0_us);
     }
 
     // Drain each `Completion` buffer immediately after copying to avoid holding duplicate copies across `render()`
     fn store_completion_bodies(&mut self) -> Result<(), GuestFault> {
         for write in self.completion_writes.drain(..) {
             self.instance.store_heap_bytes(write.recv_ptr, &write.body)?;
-            self.written_bytes += write.body.len() as u64;
         }
         Ok(())
     }

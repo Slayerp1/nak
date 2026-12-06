@@ -56,7 +56,7 @@ use crate::view::tests::{
     open_catalog_view, open_path_picture_view, open_picture_view, open_rodata_picture_view, parse_public_remote,
     parse_public_remote_with_key,
 };
-use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
+use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, US_PER_SECOND, calculate_hot_frame_instructions};
 use decode_threads::{DecodeReply, DecodeResult};
 use nak_abi::element::{
     A11Y_DISABLED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, CONTAINER_COL, CONTAINER_ROW, EXT_LINK, EXT_MORE,
@@ -74,9 +74,9 @@ use nak_abi::frame::{
     FRAME_OUTPUT_WANTS_CAPTURE,
 };
 use nak_abi::key;
-use nak_abi::queue::{OP_ACTION, OP_QUERY, OP_SCROLL_INTO_VIEW, Sqe};
+use nak_abi::queue::{OP_QUERY, OP_SCROLL_INTO_VIEW, Sqe};
 use nak_abi::rotation::PublisherIdentity;
-use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_TIMEOUT};
+use nak_abi::wire::{TRANSPORT_ERR_BUSY, TRANSPORT_ERR_TIMEOUT};
 use nak_ui::{CLOSABLE_TAB_MIN_WIDTH, INACTIVE_TAB_MIN_WIDTH, TAB_FONT_SIZE, Theme, calculate_tab_label_width};
 use winit::event::MouseButton;
 use winit::keyboard::NamedKey::{ArrowDown, ArrowUp, End, Home, PageDown, Space};
@@ -645,6 +645,28 @@ fn the_answer_of_a_call_asks_for_a_paced_draw_and_a_hidden_view_asks_for_none() 
         assert_eq!(shell.apply_loads(1280, 800), applied);
     }
     fs::remove_dir_all(&directory).unwrap();
+}
+
+// Catches an answer to a hidden View that waits for a later pass of the event loop, which Windows does not run while it
+// moves or resizes the window
+#[test]
+fn an_answer_to_a_hidden_view_sends_its_hidden_frame_from_the_loads() {
+    let files = GuestFiles::write("hidden_answer", 1);
+    let mut shell = open_waking_guest(&files, 600 * US_PER_SECOND);
+    let (client, sent) = build_recording_client();
+    shell.tabs[0].views[0].attach_test_origin(client);
+    shell.tabs[0].views[0].apply_test_requests(&[build_request(OP_QUERY, 5)]);
+    let (answers, held) = mpsc::channel();
+    shell.loads = held;
+    shell.apply_shell_action(NEW_TAB, 1280, 800);
+    shell.advance_deadlines(Instant::now());
+    wait_for_arrivals(&mut shell);
+    assert!(!shell.tabs[0].views[0].is_in_flight());
+    let ticket = sent.collect().calls[0].0;
+    let payload = LoadPayload::Call(CallResult::default());
+    answers.send(LoadResult { ticket, payload }).unwrap();
+    shell.apply_loads(1280, 800);
+    assert!(shell.tabs[0].views[0].is_in_flight());
 }
 
 // Catches a pointer that leaves the window from an element without id while the Elements tab shows its pane, which
@@ -5701,7 +5723,7 @@ fn the_clock_guest_names_its_hidden_tab_with_the_time_and_keeps_its_timer() {
     let hidden = &shell.tabs[0].views[0];
     assert_eq!(hidden.read_guest_frame_context().input_flags, FRAME_INPUT_HIDDEN);
     assert!(is_time(&hidden.get_title()));
-    assert!(hidden.calculate_hidden_wake_us().is_some());
+    assert!(hidden.calculate_hidden_due_us(0).is_some());
     assert!(shell.get_next_deadline().is_some());
 }
 
@@ -5793,23 +5815,29 @@ fn a_hidden_window_or_tab_leaves_the_keys_of_the_active_guest_and_runs_no_hover(
     assert_eq!(context.input_flags & FRAME_INPUT_HIDDEN, FRAME_INPUT_HIDDEN);
 }
 
-// Catches a spent budget that drops a timer or runs it early, a first hidden frame that waits for the budget, a hidden frame
-// the budget never charges, and a refill past the whole budget.
+// Catches a spent budget that drops a hidden wake or runs it early, a waiting completion held to the whole second, a first
+// hidden frame that waits for the budget, a hidden frame the budget does not charge, a wake charged under its floor, a debt
+// past 30 s that outlasts the idle timeout of a stream, a refill past the whole budget, and a key back from the floor of
+// its debt with half a budget after a long rest.
 #[test]
-fn a_spent_budget_holds_a_hidden_timer_back_and_never_the_first_hidden_frame() {
+fn a_spent_budget_holds_hidden_wakes_back_and_lets_the_first_hidden_frame_through() {
     let mut budget = HiddenBudget::new(0);
-    budget.charge(60_000_000, 0);
-    assert_eq!(budget.calculate_refilled_us(), 12_000_000);
-    budget.charge(0, 12_000_000);
-    assert_eq!(budget.instructions, 0);
-    budget.charge(0, 240_000_000);
-    assert_eq!(budget.instructions, HIDDEN_BUDGET_INSTRUCTIONS);
+    budget.charge(1.0, 0);
+    budget.charge(1.0, 240_000_000);
+    assert_eq!(budget.budget_us, HIDDEN_BUDGET_US - MIN_HIDDEN_WAKE_CHARGE_US);
+    budget.charge(f64::MAX, 240_000_000);
+    assert_eq!(budget.calculate_refilled_us(), 270_000_000);
+    budget.charge(0.0, 270_000_000);
+    assert_eq!(budget.budget_us, -MIN_HIDDEN_WAKE_CHARGE_US);
+    budget.charge(f64::MAX, 270_000_000);
+    budget.charge(0.0, 870_000_000);
+    assert_eq!(budget.budget_us, HIDDEN_BUDGET_US - MIN_HIDDEN_WAKE_CHARGE_US);
 
     let files = GuestFiles::write("hidden_budget", 1);
     let mut shell = open_waking_guest(&files, REDRAW_AT_US);
     let pubkey = shell.get_view(0).publisher_key().unwrap().genesis;
     let spent = HiddenBudget {
-        instructions: -HIDDEN_BUDGET_INSTRUCTIONS,
+        budget_us: -MAX_HIDDEN_DEBT_US / 2,
         updated_us: 0,
     };
     shell.hidden_budgets.insert(pubkey, spent);
@@ -5817,12 +5845,58 @@ fn a_spent_budget_holds_a_hidden_timer_back_and_never_the_first_hidden_frame() {
     shell.advance_deadlines(Instant::now());
     assert!(shell.tabs[0].views[0].is_in_flight());
     wait_for_arrivals(&mut shell);
-    let refilled_us = shell.hidden_budgets[&pubkey].calculate_refilled_us();
-    assert!((60_000_001..61_000_000).contains(&refilled_us));
-    let due_us = shell.calculate_hidden_due_us(&shell.tabs[0].views[0]);
-    assert_eq!(due_us, Some(61_000_000));
-    let wake = shell.started + Duration::from_secs(61);
+    let budget = &shell.hidden_budgets[&pubkey];
+    let refilled_us = budget.calculate_refilled_us();
+    let added_wait_us = refilled_us - 15_000_000;
+    assert!(added_wait_us >= 60 * MIN_HIDDEN_WAKE_CHARGE_US as u64, "{refilled_us}");
+    assert!(refilled_us <= budget.updated_us + 30_000_000, "{refilled_us}");
+    assert_eq!(
+        shell.calculate_hidden_due_us(&shell.tabs[0].views[0]),
+        Some(refilled_us)
+    );
+    let wake = shell.started + Duration::from_millis(refilled_us.div_ceil(1000));
     assert_eq!(shell.get_next_deadline(), Some(wake));
+    shell.tabs[0].views[0].apply_test_requests(&[build_request(OP_QUERY, 1)]);
+    let due_us = shell.calculate_hidden_due_us(&shell.tabs[0].views[0]);
+    assert_eq!(due_us, Some(refilled_us));
+}
+
+// Catches a hidden tab whose title follows each message of its stream with a frame of the window each time, and a change
+// of a title held back past the next second
+#[test]
+fn a_hidden_title_asks_for_one_frame_of_the_window_a_second() {
+    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    let now = Instant::now();
+    assert!(shell.take_hidden_title_draw(now));
+    assert!(!shell.take_hidden_title_draw(now + Duration::from_millis(500)));
+    let draw_at = now + HIDDEN_TITLE_DRAW_INTERVAL;
+    assert_eq!(shell.get_next_deadline(), Some(draw_at));
+    assert!(!shell.advance_deadlines(draw_at - Duration::from_millis(1)));
+    assert!(shell.advance_deadlines(draw_at));
+    assert_eq!(shell.get_next_deadline(), None);
+}
+
+// Catches a hidden wake that falls between two milliseconds of the clock of the Shell, which the event loop reaches before
+// that clock does and then repeats without a pause until the next millisecond
+#[test]
+fn a_hidden_wake_between_two_milliseconds_waits_for_the_later_one() {
+    let files = GuestFiles::write("hidden_millisecond", 1);
+    let mut shell = open_waking_guest(&files, 600 * US_PER_SECOND);
+    let pubkey = shell.get_view(0).publisher_key().unwrap().genesis;
+    shell.apply_shell_action(NEW_TAB, 1280, 800);
+    shell.advance_deadlines(Instant::now());
+    wait_for_arrivals(&mut shell);
+    let spent = HiddenBudget {
+        budget_us: -1,
+        updated_us: 0,
+    };
+    shell.hidden_budgets.insert(pubkey, spent);
+    shell.tabs[0].views[0].apply_test_requests(&[build_request(OP_QUERY, 1)]);
+    assert_eq!(shell.calculate_hidden_due_us(&shell.tabs[0].views[0]), Some(60));
+    assert_eq!(
+        shell.get_next_deadline(),
+        Some(shell.started + Duration::from_millis(1))
+    );
 }
 
 // Catches a waiting completion that a shown View does not count as input
@@ -11798,38 +11872,6 @@ fn a_frame_that_scrolls_an_element_into_sight_reaches_the_screen_with_its_reques
     assert_eq!(sent.collect().calls.len(), 1);
     assert_eq!(view.get_guest().unwrap().requests().rows().len(), 2);
     fs::remove_dir_all(&directory).unwrap();
-}
-
-// Catches a hidden frame that copies 16 MiB out of the guest and pays only for its instructions, so a background tab moves
-// a gigabyte a minute on the budget of a few frames
-#[test]
-fn a_hidden_frame_pays_for_the_bytes_it_copies() {
-    use crate::sandbox::test_support::set_heap_size;
-
-    const SEND_LEN: u32 = MAX_SQE_SEND_BYTES_PER_FRAME - 2;
-    let mut image = build_requesting_frame_image(b"/a", |path, heap| {
-        vec![Sqe {
-            path_ptr: path,
-            path_len: 2,
-            send_ptr: heap,
-            send_len: SEND_LEN,
-            recv_ptr: 0,
-            recv_len: 0,
-            ..build_request(OP_ACTION, 1)
-        }]
-    });
-    set_heap_size(&mut image, 2 * SEND_LEN);
-    let files = GuestFiles::write("hidden_copy", 1);
-    fs::write(&files.paths[0], &image).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
-    shell.render_opening_frame(1280, 800);
-    assert!(shell.get_view(0).is_running());
-    let pubkey = shell.get_view(0).publisher_key().unwrap().genesis;
-    shell.apply_shell_action(NEW_TAB, 1280, 800);
-    shell.advance_deadlines(Instant::now());
-    wait_for_arrivals(&mut shell);
-    let left = shell.hidden_budgets[&pubkey].instructions;
-    assert!(left <= HIDDEN_BUDGET_INSTRUCTIONS - i64::from(SEND_LEN / 4), "{left}");
 }
 
 // Catches a frame of a timer or an answer that starts a hold while the person did nothing, a key the input region took

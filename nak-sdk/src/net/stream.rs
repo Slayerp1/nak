@@ -135,8 +135,9 @@ impl Stream {
     /// ([`TransportError::ResetOrTruncated`]), or declares a message larger than the buffer allows
     /// ([`TransportError::Oversized`], which closes the stream until [`Stream::reserve`] raises the buffer). Each message
     /// validates UTF-8 for [`Payload::text`] and stays valid through the end of the current `render` frame. Visible Views
-    /// may take one message per frame because each message schedules a follow-up frame until `next_msg` returns `None`,
-    /// whereas a hidden View renders at most once per second and should drain faster feeds in a `while let` loop.
+    /// may take one message per frame because each message schedules a follow-up frame until `next_msg` returns `None`. A
+    /// hidden View wakes immediately for completions while its background CPU budget allows, so draining fast feeds in a
+    /// `while let` loop avoids burning one wake per message.
     pub fn next_msg(&mut self, ui: &mut Ui) -> Option<Result<Payload<'_>, NetError>> {
         if self.options & (OPTION_NO_SLOT | OPTION_NO_SLOT_TAKEN) == OPTION_NO_SLOT {
             self.options |= OPTION_NO_SLOT_TAKEN;

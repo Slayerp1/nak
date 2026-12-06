@@ -208,12 +208,12 @@ pub struct FrameContext {
     /// `FrameContext` still runs `render()` earlier, and the time written in that frame replaces this one. A hidden View
     /// never wakes for it.
     pub redraw_at_us       : u64,
-    /// 0 asks for no timer. Any other value asks the Host to call `render()` again once `timestamp_us` has reached it,
-    /// also while the View is hidden. A visible View wakes at the earlier of this time and `redraw_at_us`. A hidden View
-    /// wakes at the first whole second of the Host clock at or after this time, at most once a second, and the wake waits
-    /// while the hidden frames of the guests signed with its key ran past 50,000,000 instructions a minute. A change of
-    /// the clock of the computer and a resume from sleep wake every View with a timer. The time written in the next frame
-    /// replaces this one.
+    /// `0` disables the timer. Any non-zero value asks the Host to call `render()` again once `timestamp_us` reaches it,
+    /// including while the View is hidden. A visible View wakes at the earlier of `wake_at_us` and `redraw_at_us`. A hidden
+    /// View wakes at the first whole second of the Host clock at or after `wake_at_us` (at most once per second), delayed if
+    /// hidden frames from guests signed with the same publisher key have exceeded their background CPU budget. Network
+    /// completions wake a hidden View immediately under the same budget. System clock changes and resume from sleep wake
+    /// every View with a pending timer. The value written in the next frame replaces this one.
     pub wake_at_us         : u64,
     /// The id of an element of this frame that takes the focus and asks for it, or 0. The Host moves the focus to it in
     /// the active View when neither the address bar nor the capture holds the keys, and refuses an element behind an

@@ -34,13 +34,6 @@ impl SqeList {
         self.sqes.iter().any(|sqe| sqe.op == OP_SCROLL_INTO_VIEW)
     }
 
-    /// The bytes Pass 0 copied out of the guest for these submissions, the table, the paths, the meta and the bodies.
-    pub fn count_bytes(&self) -> u64 {
-        let table = size_of_val(self.sqes.as_slice());
-        let bodies: usize = self.bodies.iter().map(Vec::len).sum();
-        (table + self.bytes.len() + bodies) as u64
-    }
-
     /// Clears all submissions and payload slices while retaining allocated capacity.
     pub fn clear(&mut self) {
         self.sqes.clear();

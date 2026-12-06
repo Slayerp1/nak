@@ -125,9 +125,12 @@ const RENDER_DEADLINE_MARGIN: Duration = Duration::from_millis(1);
 const INLINE_REPLACE_RATIO: f64 = 1.5;
 /// Maximum completion writeback bytes an awaited job copies on the main thread before it goes to a worker.
 const MAX_INLINE_WRITEBACK_BYTES: usize = 1024 * 1024;
-const HIDDEN_BUDGET_INSTRUCTIONS: i64 = 50_000_000;
+const HIDDEN_BUDGET_US: i64 = 1_000_000;
 const HIDDEN_BUDGET_REFILL_US: u64 = 60_000_000;
-const US_PER_SECOND: u64 = 1_000_000;
+const MIN_HIDDEN_WAKE_CHARGE_US: i64 = 250;
+const MAX_HIDDEN_DEBT_US: i64 = HIDDEN_BUDGET_US / 2;
+const MAX_HIDDEN_REFILL_US: u64 = HIDDEN_BUDGET_REFILL_US * 3 / 2;
+const HIDDEN_TITLE_DRAW_INTERVAL: Duration = Duration::from_secs(1);
 const UTC_OFFSET_READ_INTERVAL: Duration = Duration::from_secs(1);
 const APP_NAME: &str = "NAK";
 const SELECT_VIEW_ID_NAME: &str = "select_view";
@@ -162,6 +165,44 @@ pub enum AppliedLoads {
     Unchanged,
     CallAnswers,
     Change,
+}
+
+/// Microsecond CPU budget shared by hidden frames of guests under one publisher key, refilling at one full budget per
+/// minute. Charges may drive the balance negative down to `-MAX_HIDDEN_DEBT_US`, delaying the next wake until it
+/// refills back to zero.
+pub(crate) struct HiddenBudget {
+    budget_us: i64,
+    updated_us: u64,
+}
+
+impl HiddenBudget {
+    pub(crate) fn new(now_us: u64) -> Self {
+        Self {
+            budget_us: HIDDEN_BUDGET_US,
+            updated_us: now_us,
+        }
+    }
+
+    // @INVARIANT A refill counts the time from the floor of the debt to a full budget at most, so the product stays far
+    // inside i64 for any reading of the clock
+    // @INVARIANT The debt stops at half a budget, so a wake waits 30 s at most after a charge and an open stream of the
+    // guest is read again before nakd resets it for its IDLE_TIMEOUT of 60 s
+    pub(crate) fn charge(&mut self, spent_us: f64, now_us: u64) -> i64 {
+        let elapsed_us = now_us.saturating_sub(self.updated_us).min(MAX_HIDDEN_REFILL_US);
+        let refill = elapsed_us as i64 * HIDDEN_BUDGET_US / HIDDEN_BUDGET_REFILL_US as i64;
+        let refilled = (self.budget_us + refill).min(HIDDEN_BUDGET_US);
+        let spent_us = (spent_us.ceil() as i64).clamp(MIN_HIDDEN_WAKE_CHARGE_US, HIDDEN_BUDGET_US + MAX_HIDDEN_DEBT_US);
+        self.budget_us = (refilled - spent_us).max(-MAX_HIDDEN_DEBT_US);
+        self.updated_us = now_us;
+        spent_us
+    }
+
+    // The time the budget is back at 0
+    pub(crate) fn calculate_refilled_us(&self) -> u64 {
+        let missing_us = self.budget_us.min(0).unsigned_abs();
+        let wait_us = (missing_us * HIDDEN_BUDGET_REFILL_US).div_ceil(HIDDEN_BUDGET_US as u64);
+        self.updated_us.saturating_add(wait_us)
+    }
 }
 
 #[rustfmt::skip]
@@ -220,6 +261,8 @@ pub struct Shell {
     utc_offset_read_at     : Option<Instant>,
     is_window_hidden       : bool,
     hidden_budgets         : HashMap<[u8; 32], HiddenBudget>,
+    hidden_title_drawn_at  : Option<Instant>,
+    waits_hidden_title     : bool,
     view_bake_budget       : Option<Duration>,
     has_deferred_pictures  : bool,
 }
@@ -294,6 +337,8 @@ impl Shell {
             utc_offset_read_at: None,
             is_window_hidden: false,
             hidden_budgets: HashMap::new(),
+            hidden_title_drawn_at: None,
+            waits_hidden_title: false,
             view_bake_budget: None,
             has_deferred_pictures: false,
         }
@@ -429,6 +474,7 @@ impl Shell {
     pub fn apply_loads(&mut self, window_w: u32, window_h: u32) -> AppliedLoads {
         let mut applied = false;
         let mut has_call_answer = false;
+        let mut has_hidden_answer = false;
         while let Ok(result) = self.loads.try_recv() {
             for tab_index in 0..self.tabs.len() {
                 let views = &mut self.tabs[tab_index].views;
@@ -461,6 +507,7 @@ impl Shell {
                         let view = &mut views[view_index];
                         view.finish_call(result.ticket, call);
                         has_call_answer |= !view.is_hidden();
+                        has_hidden_answer |= view.is_hidden();
                         self.send_staged_frame(tab_index, view_index);
                         break;
                     }
@@ -488,6 +535,11 @@ impl Shell {
             applied = true;
         }
         self.sync_visibility();
+        // winit does not call about_to_wait while Windows runs the modal loop of a move or a resize of the window, so the
+        // hidden frame that an answer makes due goes from here
+        if has_hidden_answer && self.dispatch_hidden_renders() {
+            applied |= !self.is_window_hidden;
+        }
         if applied {
             AppliedLoads::Change
         } else if has_call_answer {
@@ -1218,6 +1270,7 @@ impl Shell {
         }
         let has_woken_picture = self.wake_picture_retries(now);
         let has_shown_arrival = self.exchange_worker_jobs();
+        let has_hidden_title = self.waits_hidden_title && self.take_hidden_title_draw(now);
         let tips_shown = self.advance_tooltips(now);
         let mut bar_closed = false;
         for index in 0..self.get_tab().views.len() {
@@ -1241,6 +1294,7 @@ impl Shell {
             || bar_closed
             || redraw_passed
             || has_shown_arrival
+            || has_hidden_title
             || tips_shown
             || has_expired_call
             || has_woken_picture
@@ -1268,7 +1322,7 @@ impl Shell {
         let hidden_wakes = (self.tabs.iter())
             .flat_map(|tab| &tab.views)
             .filter_map(|view| self.calculate_hidden_due_us(view))
-            .filter_map(|due_us| self.started.checked_add(Duration::from_micros(due_us)));
+            .filter_map(|due_us| self.started.checked_add(Duration::from_millis(due_us.div_ceil(1000))));
         let tip_deadlines = (self.get_tab().views.iter())
             .filter_map(|view| view.input.tips.get_deadline())
             .chain(self.shell_tips.get_deadline());
@@ -1279,6 +1333,9 @@ impl Shell {
         let commits = (self.get_tab().views.iter())
             .filter_map(View::find_commit_at_us)
             .filter_map(|at_us| self.started.checked_add(Duration::from_millis(at_us.div_ceil(1000))));
+        let hidden_title_draw = (self.hidden_title_drawn_at)
+            .filter(|_| self.waits_hidden_title)
+            .map(|drawn_at| drawn_at + HIDDEN_TITLE_DRAW_INTERVAL);
         escape_deadline
             .into_iter()
             .chain(track_step)
@@ -1289,6 +1346,7 @@ impl Shell {
             .chain(call_deadlines)
             .chain(picture_retries)
             .chain(commits)
+            .chain(hidden_title_draw)
             .min()
     }
 
@@ -1975,7 +2033,20 @@ impl Shell {
             view.keep_returned_job(job);
             return true;
         }
-        self.adopt_hidden_arrival(tab_index, index, job) && !self.is_window_hidden
+        self.adopt_hidden_arrival(tab_index, index, job)
+            && !self.is_window_hidden
+            && self.take_hidden_title_draw(Instant::now())
+    }
+
+    // @PERF A hidden tab whose title follows every message of its stream asks for one frame of the window a second at most,
+    // the rate it had when hidden Views woke once a second
+    fn take_hidden_title_draw(&mut self, now: Instant) -> bool {
+        let is_due = (self.hidden_title_drawn_at).is_none_or(|drawn_at| now >= drawn_at + HIDDEN_TITLE_DRAW_INTERVAL);
+        if is_due {
+            self.hidden_title_drawn_at = Some(now);
+        }
+        self.waits_hidden_title = !is_due;
+        is_due
     }
 
     // App2 runs its frames at the size and the scale of the pane, without the pointer, the hover, the press and the
@@ -2038,20 +2109,19 @@ impl Shell {
         view.get_title() != title
     }
 
-    // @INVARIANT A hidden frame charges the budget of the key of its guest, the first one after a hide too, so a guest that
-    // ignores `FRAME_INPUT_HIDDEN` slows its own wakes and does not slow the frames of the window. Four bytes it copied in
-    // or out cost one instruction, so a hidden upload of 16 MiB in one frame pays for its copy
+    // @INVARIANT A hidden frame charges the budget of the key of its guest with the time of its job, the first one after a
+    // hide too, so a guest that ignores `FRAME_INPUT_HIDDEN` slows its own wakes and does not slow the frames of the window.
+    // The time covers the bodies copied into the heap and the requests copied out, so a hidden upload pays for its copy
     fn adopt_hidden_job(&mut self, tab_index: usize, index: usize, job: RenderJob) -> bool {
         let now_us = self.calculate_clock_us(Instant::now());
-        let copied_cost = u32::try_from(job.count_copied_bytes() / 4).unwrap_or(u32::MAX);
-        let spent = job.calculate_fuel().instructions.saturating_add(copied_cost);
+        let spent_us = job.cost_us();
         let view = &mut self.tabs[tab_index].views[index];
         let has_new_title = view.adopt_hidden_render(job, now_us);
         view.request_fault_symbol(&self.net, &mut self.pins);
         if let Some(key) = view.publisher_key() {
             (self.hidden_budgets.entry(key.genesis))
                 .or_insert_with(|| HiddenBudget::new(now_us))
-                .charge(spent, now_us);
+                .charge(spent_us, now_us);
         }
         has_new_title
     }
@@ -2081,17 +2151,9 @@ impl Shell {
         has_new_offset
     }
 
-    // The time a hidden View is due, at once for the first hidden frame after a hide, and for the timer of its guest the
-    // whole second it asked for, held back to the whole second after the budget of the key of its guest is back at 0
     fn calculate_hidden_due_us(&self, view: &View) -> Option<u64> {
-        if view.needs_first_hidden_frame() {
-            return Some(0);
-        }
-        let wake_us = view.calculate_hidden_wake_us()?;
         let budget = (view.publisher_key()).and_then(|key| self.hidden_budgets.get(&key.genesis));
-        let refilled_us = budget.map_or(0, HiddenBudget::calculate_refilled_us);
-        let due_us = wake_us.max(refilled_us).div_ceil(US_PER_SECOND);
-        Some(due_us.saturating_mul(US_PER_SECOND))
+        view.calculate_hidden_due_us(budget.map_or(0, HiddenBudget::calculate_refilled_us))
     }
 
     // @INVARIANT A View hides when its tab leaves the screen or the window hides, and the guests let go of their keys and
@@ -5572,38 +5634,6 @@ struct InlineJob {
 struct ViewDispatch {
     is_awaited: bool,
     defers_render: bool,
-}
-
-/// The instructions the hidden frames of the guests of one key may run, refilled at a whole budget a minute. A charge can
-/// take it below 0, and the next wake then waits until it is back at 0.
-struct HiddenBudget {
-    instructions: i64,
-    updated_us: u64,
-}
-
-impl HiddenBudget {
-    fn new(now_us: u64) -> Self {
-        Self {
-            instructions: HIDDEN_BUDGET_INSTRUCTIONS,
-            updated_us: now_us,
-        }
-    }
-
-    // @INVARIANT A refill counts one full minute at most, so the product stays far inside i64 for any reading of the clock
-    fn charge(&mut self, spent: u32, now_us: u64) {
-        let elapsed_us = now_us.saturating_sub(self.updated_us).min(HIDDEN_BUDGET_REFILL_US);
-        let refill = elapsed_us as i64 * HIDDEN_BUDGET_INSTRUCTIONS / HIDDEN_BUDGET_REFILL_US as i64;
-        let refilled = (self.instructions + refill).min(HIDDEN_BUDGET_INSTRUCTIONS);
-        self.instructions = refilled - i64::from(spent);
-        self.updated_us = now_us;
-    }
-
-    // The time the budget is back at 0
-    fn calculate_refilled_us(&self) -> u64 {
-        let missing = self.instructions.min(0).unsigned_abs();
-        let wait_us = (missing.saturating_mul(HIDDEN_BUDGET_REFILL_US)).div_ceil(HIDDEN_BUDGET_INSTRUCTIONS as u64);
-        self.updated_us.saturating_add(wait_us)
-    }
 }
 
 fn find_pointer_button(button: MouseButton) -> Option<(u8, u8)> {

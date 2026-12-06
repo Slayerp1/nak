@@ -258,6 +258,18 @@ pub(crate) fn read_pod_array<T: Pod>(bytes: &[u8]) -> Vec<T> {
         .collect()
 }
 
+pub(crate) fn build_hidden_job() -> RenderJob {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let mut view = open_image(build_static_frame_image(&[root], ""));
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.set_hidden(true);
+    view.dispatch_hidden_render(0, 0)
+        .expect("a hidden View of a running guest hands out its job")
+}
+
 impl View {
     /// Scrolls the root to `offset` inside the range of its last solve, as a drag of its thumb would.
     pub(crate) fn scroll_root_to(&mut self, offset: i32) {
@@ -1355,9 +1367,9 @@ fn a_cancel_turns_one_waiting_completion_and_an_open_user_data_sent_again_stops_
 }
 
 // Catches a waiting completion that leaves a shown View asleep, and a hidden View that holds it back to a timer of its guest
-// set a minute ahead or wakes for it before the whole second after its last hidden frame
+// set a minute ahead or to the whole second after its last hidden frame
 #[test]
-fn a_waiting_completion_wakes_a_shown_view_and_a_hidden_view_at_the_next_whole_second() {
+fn a_waiting_completion_wakes_a_shown_view_and_a_hidden_view_at_once() {
     let root = UiElement {
         parent_idx: u32::MAX,
         ..UiElement::default()
@@ -1374,22 +1386,20 @@ fn a_waiting_completion_wakes_a_shown_view_and_a_hidden_view_at_the_next_whole_s
     job.run();
     view.adopt_hidden_render(job, HIDDEN_RUN_US);
     assert!(!view.has_unsent_completions());
-    assert_eq!(view.calculate_hidden_wake_us(), Some(far_wake_us));
+    assert_eq!(view.calculate_hidden_due_us(0), Some(far_wake_us));
     view.apply_sqes(&mut build_sqe_list(&[build_request(OP_QUERY, 2)]), false, false);
-    let next_second_us = HIDDEN_RUN_US.next_multiple_of(US_PER_SECOND);
-    assert_eq!(view.calculate_hidden_wake_us(), Some(next_second_us));
+    assert_eq!(view.calculate_hidden_due_us(0), Some(0));
 }
 
 // Catches a chunk of a stream that leaves a hidden View asleep while a read of its guest waits for it, and a chunk with no
 // read out that wakes the View before its guest asks for one
 #[test]
-fn a_chunk_with_a_read_out_wakes_a_hidden_view_at_the_next_whole_second_and_one_without_leaves_it_asleep() {
+fn a_chunk_with_a_read_out_wakes_a_hidden_view_at_once_and_one_without_leaves_it_asleep() {
     let root = UiElement {
         parent_idx: u32::MAX,
         ..UiElement::default()
     };
     let far_wake_us = 60 * US_PER_SECOND + FIRST_WAKE_US;
-    let next_second_us = HIDDEN_RUN_US.next_multiple_of(US_PER_SECOND);
     let build_chunk = |len| CallResult {
         outcome: CQE_OUTCOME_OK,
         flags: CQE_MORE,
@@ -1417,10 +1427,10 @@ fn a_chunk_with_a_read_out_wakes_a_hidden_view_at_the_next_whole_second_and_one_
             };
             view.apply_test_requests(&[read]);
         }
-        assert_eq!(view.calculate_hidden_wake_us(), Some(far_wake_us), "{has_read}");
+        assert_eq!(view.calculate_hidden_due_us(0), Some(far_wake_us), "{has_read}");
         assert!(view.finish_call(ticket, build_chunk(8)), "{has_read}");
-        let expected = if has_read { next_second_us } else { far_wake_us };
-        assert_eq!(view.calculate_hidden_wake_us(), Some(expected), "{has_read}");
+        let expected = if has_read { 0 } else { far_wake_us };
+        assert_eq!(view.calculate_hidden_due_us(0), Some(expected), "{has_read}");
     }
 }
 
@@ -3072,7 +3082,7 @@ fn a_hidden_frame_applies_only_the_title_and_the_timer_of_the_guest() {
         };
         assert_eq!(matches!(error, ViewError::Guest(_)), is_guest_fault);
         assert!(is_guest_fault || *error == ViewError::Layout(LayoutError::InvalidFrameOutput));
-        assert!(view.calculate_hidden_wake_us().is_none());
+        assert!(view.calculate_hidden_due_us(0).is_none());
         assert_eq!(view.focused_id(), 0);
     }
 }
@@ -3112,8 +3122,8 @@ fn a_frame_valid_only_at_a_false_viewport_fails_on_screen_and_hidden() {
 }
 
 // Catches a timer that counts as an animation, a wake asked for at once that runs unpaced, one a View on screen never wakes
-// for, a hidden timer that runs twice in one
-// second or wakes off a whole second, and a View shown again that never sends its shown frame.
+// for, a hidden timer that runs twice in one second or wakes off a whole second, a timer that a budget back at 0 between
+// two whole seconds holds to the later one, and a View shown again that does not send its shown frame.
 #[test]
 fn a_timer_wakes_a_view_on_screen_at_its_time_and_a_hidden_one_at_its_next_whole_second() {
     let root = UiElement {
@@ -3124,7 +3134,7 @@ fn a_timer_wakes_a_view_on_screen_at_its_time_and_a_hidden_one_at_its_next_whole
     view.render(FrameContext::default(), &mut FrameTimings::default());
     assert!(!view.is_animating());
     assert!(!view.is_redraw_due(FIRST_WAKE_US - 1) && view.is_redraw_due(FIRST_WAKE_US));
-    assert_eq!(view.calculate_hidden_wake_us(), None);
+    assert_eq!(view.calculate_hidden_due_us(0), None);
     let late = FrameContext {
         timestamp_us: FIRST_WAKE_US,
         ..FrameContext::default()
@@ -3138,14 +3148,15 @@ fn a_timer_wakes_a_view_on_screen_at_its_time_and_a_hidden_one_at_its_next_whole
     let mut job = view.dispatch_hidden_render(HIDDEN_RUN_US, 0).unwrap();
     job.run();
     view.adopt_hidden_render(job, HIDDEN_RUN_US);
-    assert_eq!(view.calculate_hidden_wake_us(), Some(3_000_000));
+    assert_eq!(view.calculate_hidden_due_us(0), Some(3_000_000));
     view.wake_at_us = HIDDEN_WAKE_US;
-    assert_eq!(view.calculate_hidden_wake_us(), Some(8_000_000));
+    assert_eq!(view.calculate_hidden_due_us(0), Some(8_000_000));
+    assert_eq!(view.calculate_hidden_due_us(8_500_000), Some(8_500_000));
     view.last_hidden_run_us = 3_000_000;
     view.wake_at_us = 3_000_000;
-    assert_eq!(view.calculate_hidden_wake_us(), Some(4_000_000));
+    assert_eq!(view.calculate_hidden_due_us(0), Some(4_000_000));
     view.wake_at_us = 0;
-    assert_eq!(view.calculate_hidden_wake_us(), None);
+    assert_eq!(view.calculate_hidden_due_us(0), None);
 
     view.set_hidden(false);
     assert!(view.needs_shown_frame());

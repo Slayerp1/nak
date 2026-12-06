@@ -45,6 +45,7 @@ use crate::sandbox::{
 use crate::screenshot::{PageSize, wait_for_load, write_screenshot};
 use crate::scroll::{HORIZONTAL, ScrollStates, VERTICAL};
 use crate::settings::SettingsState;
+use crate::shell::HiddenBudget;
 use crate::view::history::HistoryWrite;
 use crate::view::image_decodes::ImageDecodes;
 use crate::view::tests::{build_picture_file, open_path_picture_view};
@@ -92,6 +93,7 @@ const HIDDEN_STREAM_VIEWS: usize = 3;
 const HIDDEN_STREAM_SECONDS: u32 = 8;
 const HIDDEN_STREAM_MSGS: u32 = 500;
 const HIDDEN_STREAM_PERIOD: Duration = Duration::from_millis(20);
+const HIDDEN_STREAM_LINK_VARIABLE: &str = "NAK_HIDDEN_STREAM_LINK";
 const HEADER_BYTES: usize = size_of::<NakHeader>();
 const E_SHOFF: usize = 32;
 const E_SHNUM: usize = 48;
@@ -534,6 +536,12 @@ struct InkPixel {
     x: i32,
     y: i32,
     coverage: u8,
+}
+
+struct HiddenRender {
+    cost_us: f64,
+    charged_us: i64,
+    instructions: u32,
 }
 
 fn rasterize_glyph(glyph: &GpuPrimitive, glyph_pages: &[u8]) -> Vec<InkPixel> {
@@ -2214,35 +2222,43 @@ fn pipeline_c_a_screenshot_of_a_served_app_with_the_record_draws_the_reply_of_it
     assert!(texts.contains(&"page 7"), "{texts:?}");
 }
 
-// Runs the requests guest in three hidden Views against a router that sends a message every 20 ms, renders a View only when
-// its wake rule is due, and prints the renders and the instructions of one hidden render against the 833,000 that the budget
-// of a key gives one View and the 277,000 it gives each of three
+// Runs three hidden Views of one key, the requests guest against a router that sends a message every 20 ms or the app at
+// the link in NAK_HIDDEN_STREAM_LINK, renders a View when its wake rule and the budget of the key make it due, and prints
+// the wakes a second with the microseconds and the instructions of one hidden render
 #[test]
 #[ignore]
 fn measure_hidden_views_with_a_stream() {
-    build_guests();
-    let packed = nak_pack::pack(&read_guest_elf("requests"), &TEST_KEY).expect("pack requests");
+    let served_link = env::var(HIDDEN_STREAM_LINK_VARIABLE).ok();
     let dir = TempDir::create("measure-hidden-streams");
-    fs::write(dir.path.join("index.nak"), &packed.image).expect("write index.nak");
-    let router = nakd::Router::new()
-        .query("/items/1", |_| Ok(nakd::Reply::text("page 1")))
-        .query("/items/2", |_| Ok(nakd::Reply::text("page 2")))
-        .query("/big", |_| Ok(nakd::Reply::text("big")))
-        .action("/save", |request| Ok(nakd::Reply::bytes(request.body().clone())))
-        .stream("/feed", CONTENT_UTF8, |_, writer| {
-            thread::spawn(move || {
-                for at in 0..HIDDEN_STREAM_MSGS {
-                    if writer.is_closed() {
-                        return;
+    let server = served_link.is_none().then(|| {
+        build_guests();
+        let packed = nak_pack::pack(&read_guest_elf("requests"), &TEST_KEY).expect("pack requests");
+        fs::write(dir.path.join("index.nak"), &packed.image).expect("write index.nak");
+        let router = nakd::Router::new()
+            .query("/items/1", |_| Ok(nakd::Reply::text("page 1")))
+            .query("/items/2", |_| Ok(nakd::Reply::text("page 2")))
+            .query("/big", |_| Ok(nakd::Reply::text("big")))
+            .action("/save", |request| Ok(nakd::Reply::bytes(request.body().clone())))
+            .stream("/feed", CONTENT_UTF8, |_, writer| {
+                thread::spawn(move || {
+                    for at in 0..HIDDEN_STREAM_MSGS {
+                        if writer.is_closed() {
+                            return;
+                        }
+                        let _ = writer.try_send_msg(format!("tick {at:05}"));
+                        thread::sleep(HIDDEN_STREAM_PERIOD);
                     }
-                    let _ = writer.try_send_msg(format!("tick {at:05}"));
-                    thread::sleep(HIDDEN_STREAM_PERIOD);
-                }
+                });
+                Ok(())
             });
-            Ok(())
-        });
-    let limits = nakd::ServerLimits::default();
-    let server = LocalServer::start_with_router(&dir.path, &TEST_KEY, limits, router);
+        let limits = nakd::ServerLimits::default();
+        LocalServer::start_with_router(&dir.path, &TEST_KEY, limits, router)
+    });
+    let link = match (&server, &served_link) {
+        (Some(server), _) => server.parse_link("/"),
+        (None, Some(link)) => RemoteAddress::parse(link).expect("a nak link in NAK_HIDDEN_STREAM_LINK"),
+        (None, None) => unreachable!("a served link or a local server"),
+    };
     let (net, loads) = connect_client(Transports::QUIC_ONLY);
     let mut pins = build_memory_pins();
     let viewport = FrameContext {
@@ -2251,29 +2267,70 @@ fn measure_hidden_views_with_a_stream() {
         ..FrameContext::default()
     };
     let mut views: Vec<View> = (0..HIDDEN_STREAM_VIEWS)
-        .map(|_| View::open_remote(server.parse_link("/"), &net, &mut pins))
+        .map(|_| View::open_remote(link.clone(), &net, &mut pins))
         .collect();
     let mut loaded = 0;
     while loaded < views.len() {
         let (ticket, payload) = wait_for_result(&loads);
-        let view = (views.iter_mut())
-            .find(|view| view.holds_load_ticket(ticket))
-            .expect("a View holds the ticket");
-        let LoadPayload::Load(outcome) = payload else {
-            panic!("the network thread reports an image");
+        let Some(view) = views.iter_mut().find(|view| view.holds_load_ticket(ticket)) else {
+            continue;
         };
-        assert!(view.finish_load(outcome, &mut pins, false));
-        loaded += 1;
+        match payload {
+            LoadPayload::Load(outcome) => {
+                assert!(view.finish_load(outcome, &mut pins, false));
+                loaded += 1;
+            }
+            LoadPayload::Call(call) => {
+                view.finish_call(ticket, call);
+            }
+            LoadPayload::Symbol(_) | LoadPayload::PicturePrefix(_) => {}
+        }
     }
     for view in &mut views {
         view.render(viewport, &mut FrameTimings::default());
         view.set_hidden(true);
     }
     let started = Instant::now();
-    let mut counts = vec![Vec::new(); views.len()];
-    for _ in 0..HIDDEN_STREAM_SECONDS {
-        thread::sleep(Duration::from_secs(1));
-        for result in loads.try_iter() {
+    let end_us = u64::from(HIDDEN_STREAM_SECONDS) * 1_000_000;
+    let mut budget = HiddenBudget::new(0);
+    let mut renders: Vec<Vec<HiddenRender>> = (0..views.len()).map(|_| Vec::new()).collect();
+    loop {
+        let now_us = started.elapsed().as_micros() as u64;
+        if now_us >= end_us {
+            break;
+        }
+        let refilled_us = budget.calculate_refilled_us();
+        for (view, renders) in views.iter_mut().zip(&mut renders) {
+            if view
+                .calculate_hidden_due_us(refilled_us)
+                .is_none_or(|due_us| due_us > now_us)
+            {
+                continue;
+            }
+            let Some(mut job) = view.dispatch_hidden_render(now_us, 0) else {
+                continue;
+            };
+            job.run();
+            let cost_us = job.cost_us();
+            renders.push(HiddenRender {
+                cost_us,
+                charged_us: budget.charge(cost_us, now_us),
+                instructions: job.calculate_fuel().instructions,
+            });
+            view.adopt_hidden_render(job, now_us);
+        }
+        let refilled_us = budget.calculate_refilled_us();
+        let due_us = (views.iter())
+            .filter_map(|view| view.calculate_hidden_due_us(refilled_us))
+            .min();
+        let wait_us = due_us
+            .unwrap_or(end_us)
+            .min(end_us)
+            .saturating_sub(started.elapsed().as_micros() as u64);
+        let Ok(first) = loads.recv_timeout(Duration::from_micros(wait_us)) else {
+            continue;
+        };
+        for result in iter::once(first).chain(loads.try_iter()) {
             let LoadPayload::Call(call) = result.payload else {
                 continue;
             };
@@ -2281,38 +2338,43 @@ fn measure_hidden_views_with_a_stream() {
                 view.finish_call(result.ticket, call);
             }
         }
-        let now_us = started.elapsed().as_micros() as u64;
-        for (view, counts) in views.iter_mut().zip(&mut counts) {
-            let is_due = view.needs_first_hidden_frame()
-                || (view.calculate_hidden_wake_us()).is_some_and(|wake_us| wake_us <= now_us);
-            if !is_due {
-                continue;
-            }
-            let Some(mut job) = view.dispatch_hidden_render(now_us, 0) else {
-                continue;
-            };
-            job.run();
-            counts.push(job.calculate_fuel().instructions);
-            view.adopt_hidden_render(job, now_us);
-        }
     }
-    let mut all: Vec<u32> = counts.iter().flatten().copied().collect();
-    all.sort_unstable();
-    let renders: Vec<usize> = counts.iter().map(Vec::len).collect();
-    println!(
-        "{HIDDEN_STREAM_VIEWS} hidden Views of the requests guest, a message every {} ms, a render when the wake rule is due over {HIDDEN_STREAM_SECONDS} s",
-        HIDDEN_STREAM_PERIOD.as_millis()
+    let counts: Vec<usize> = renders.iter().map(Vec::len).collect();
+    assert!(
+        counts.iter().any(|&count| count > 0),
+        "the hidden Views did not render once in {HIDDEN_STREAM_SECONDS} s"
     );
-    println!("  hidden renders of each View {renders:?}");
+    let mut costs_us: Vec<f64> = renders.iter().flatten().map(|render| render.cost_us).collect();
+    costs_us.sort_unstable_by(f64::total_cmp);
+    let mut instructions: Vec<u32> = renders.iter().flatten().map(|render| render.instructions).collect();
+    instructions.sort_unstable();
+    let charged_us: i64 = renders.iter().flatten().map(|render| render.charged_us).sum();
+    let app = served_link
+        .as_deref()
+        .unwrap_or("the requests guest, a message every 20 ms");
+    println!("{HIDDEN_STREAM_VIEWS} hidden Views of {app}, a render when it is due over {HIDDEN_STREAM_SECONDS} s");
     println!(
-        "  instructions of one hidden render: min {}, median {}, max {} (budget 833,000 for one View, 277,000 for each of three)",
-        all[0],
-        all[all.len() / 2],
-        all[all.len() - 1]
+        "  hidden renders of each View {counts:?}, {:.1} a second in all",
+        costs_us.len() as f64 / f64::from(HIDDEN_STREAM_SECONDS)
     );
-    println!("  instructions of each View, render by render {counts:?}");
-    assert!(renders.iter().all(|&count| count > 1), "{renders:?}");
-    assert!(all[all.len() - 1] < 277_000, "{all:?}");
+    println!(
+        "  microseconds of one hidden render: min {:.1}, median {:.1}, max {:.1}, {charged_us} charged to the key in all",
+        costs_us[0],
+        costs_us[costs_us.len() / 2],
+        costs_us[costs_us.len() - 1]
+    );
+    println!(
+        "  instructions of one hidden render: min {}, median {}, max {}",
+        instructions[0],
+        instructions[instructions.len() / 2],
+        instructions[instructions.len() - 1]
+    );
+    if server.is_some() {
+        assert!(
+            counts.iter().all(|&count| count > HIDDEN_STREAM_SECONDS as usize),
+            "{counts:?}"
+        );
+    }
     drop(views);
     drop(server);
 }

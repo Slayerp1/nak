@@ -12,6 +12,7 @@ use crate::net::WakeProxy;
 use crate::view::RenderJob;
 
 const MAX_WORKERS: usize = 4;
+const MAX_HIDDEN_RUNNING: usize = MAX_WORKERS - 1;
 
 #[rustfmt::skip]
 pub struct RenderWorkers {
@@ -35,6 +36,7 @@ impl RenderWorkers {
             queue: Arc::new(Mutex::new(JobQueue {
                 live_jobs: VecDeque::new(),
                 hidden_jobs: VecDeque::new(),
+                hidden_running: 0,
                 is_closed: false,
             })),
             job_ready: Arc::new(Condvar::new()),
@@ -144,21 +146,34 @@ impl Drop for RenderWorkers {
     }
 }
 
-// @INVARIANT A worker takes a job of a hidden View only while no job of a View on screen waits, so a timer of a background
-// tab never delays a frame
+// @INVARIANT A worker takes a job of a hidden View only while no job of a View on screen waits, and MAX_WORKERS - 1 hidden
+// jobs run at most, so a worker stays free for a frame on screen while background tabs answer their streams
 struct JobQueue {
     live_jobs: VecDeque<RenderJob>,
     hidden_jobs: VecDeque<RenderJob>,
+    hidden_running: usize,
     is_closed: bool,
 }
 
 impl JobQueue {
-    fn is_empty(&self) -> bool {
-        self.live_jobs.is_empty() && self.hidden_jobs.is_empty()
+    fn has_ready_job(&self) -> bool {
+        !self.live_jobs.is_empty() || (!self.hidden_jobs.is_empty() && self.hidden_running < MAX_HIDDEN_RUNNING)
     }
 
     fn pop_front(&mut self) -> Option<RenderJob> {
-        self.live_jobs.pop_front().or_else(|| self.hidden_jobs.pop_front())
+        if let Some(job) = self.live_jobs.pop_front() {
+            return Some(job);
+        }
+        if self.hidden_running == MAX_HIDDEN_RUNNING {
+            return None;
+        }
+        let job = self.hidden_jobs.pop_front()?;
+        self.hidden_running += 1;
+        Some(job)
+    }
+
+    fn finish_hidden_job(&mut self) {
+        self.hidden_running -= 1;
     }
 }
 
@@ -180,6 +195,14 @@ fn run_worker(queue: &Mutex<JobQueue>, job_ready: &Condvar, replies: &Sender<Wor
                 return;
             };
             job.run();
+            if job.is_hidden() {
+                let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                queue.finish_hidden_job();
+                if queue.has_ready_job() {
+                    drop(queue);
+                    job_ready.notify_one();
+                }
+            }
             if replies.send(WorkerReply::Rendered(job)).is_err() {
                 return;
             }
@@ -196,7 +219,7 @@ fn run_worker(queue: &Mutex<JobQueue>, job_ready: &Condvar, replies: &Sender<Wor
 fn take_next_job(queue: &Mutex<JobQueue>, job_ready: &Condvar) -> Option<RenderJob> {
     let queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
     job_ready
-        .wait_while(queue, |queue| queue.is_empty() && !queue.is_closed)
+        .wait_while(queue, |queue| !queue.has_ready_job() && !queue.is_closed)
         .unwrap_or_else(PoisonError::into_inner)
         .pop_front()
 }
@@ -244,6 +267,7 @@ impl RenderWorkers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view::tests::build_hidden_job;
 
     const LATER_DEADLINE: Duration = Duration::from_millis(50);
 
@@ -259,5 +283,26 @@ mod tests {
         workers.arm_deadline(Some(LATER_DEADLINE));
         assert!(workers.receive_job(true).is_none());
         assert!(armed.elapsed() >= LATER_DEADLINE);
+    }
+
+    // Catches hidden jobs that take every worker, so a frame on screen waits behind background tabs that answer their
+    // streams, a job on screen held back by the cap of the hidden ones, and a worker that does not take the next hidden
+    // job once one of them ends
+    #[test]
+    fn hidden_jobs_leave_one_worker_free_and_take_it_back_as_one_ends() {
+        let mut queue = JobQueue {
+            live_jobs: VecDeque::new(),
+            hidden_jobs: (0..MAX_WORKERS).map(|_| build_hidden_job()).collect(),
+            hidden_running: 0,
+            is_closed: false,
+        };
+        for _ in 0..MAX_HIDDEN_RUNNING {
+            assert!(queue.pop_front().is_some());
+        }
+        assert!(!queue.has_ready_job() && queue.pop_front().is_none());
+        queue.live_jobs.push_back(build_hidden_job());
+        assert!(queue.has_ready_job() && queue.pop_front().is_some());
+        queue.finish_hidden_job();
+        assert!(queue.has_ready_job() && queue.pop_front().is_some());
     }
 }

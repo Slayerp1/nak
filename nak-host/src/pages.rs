@@ -2,6 +2,7 @@
 
 use std::env;
 
+use crate::glyphs::DISCORD_ICON_TEXT;
 use crate::layout::{ClipRect, FontMetrics, LayoutSolver, measure_text_width};
 use crate::net::{CatalogApp, KeySource, LoadError, RemoteAddress};
 use crate::os::associations::Registration;
@@ -10,7 +11,7 @@ use crate::pins::{HostPin, PinStoreError, PublisherKey, format_pinned_date};
 use crate::scale::{ZOOM_STEPS, find_nearest_zoom_step};
 use crate::scroll::WheelStep;
 use crate::settings::{CloseLastView, Settings, SettingsAction, SettingsState};
-use nak_abi::element::DISABLED_ID;
+use nak_abi::element::{DISABLED_ID, FONT_BOLD, FONT_MONO};
 use nak_abi::event::KeyEvent;
 use nak_abi::frame::WatchEntry;
 use nak_abi::route::decode_percent;
@@ -22,6 +23,8 @@ use nak_ui::{
 
 pub const ABOUT_SCHEME: &str = "about:";
 pub const SEARCH_ENGINE_ROW: u64 = id(SEARCH_ENGINE_LABEL);
+pub const KEYBOARD_SHORTCUTS: u64 = id(KEYBOARD_SHORTCUTS_TITLE);
+pub const OPEN_KEYBOARD_SHORTCUTS: u64 = id("home_open_keyboard_shortcuts");
 const HOME_ADDRESS: &str = "about:home";
 const LICENSES_ADDRESS: &str = "about:licenses";
 const SETTINGS_ADDRESS: &str = "about:settings";
@@ -29,12 +32,9 @@ const PAGES: [HostPage; 3] = [HostPage::Home, HostPage::Licenses, HostPage::Sett
 const INTER_LICENSE: &str = include_str!("../fonts/Inter-LICENSE");
 const CASCADIA_LICENSE: &str = include_str!("../fonts/CascadiaCode-LICENSE");
 const PAGE_PADDING: u16 = 24;
-const PAGE_GAP: u16 = 36;
 const HEADER_GAP: u16 = 8;
 const ROW_GAP: u16 = 8;
 const COLUMN_GAP: u16 = 16;
-const GROUP_WIDTH: u16 = 448;
-const GROUP_GAP: u16 = 16;
 const LICENSE_GAP: u16 = 12;
 const SETTINGS_PADDING_Y: u16 = 40;
 const SETTINGS_MAX_WIDTH: u16 = 720;
@@ -55,7 +55,6 @@ const STEP_BUTTON_WIDTH: u16 = 40;
 const STEP_BUTTON_HEIGHT: u16 = 38;
 const STEP_VALUE_WIDTH: u16 = 64;
 const ZOOM_SLIDER_GAP: u16 = 12;
-const NAME_FONT_PX: u16 = 24;
 const TITLE_FONT_PX: u16 = 28;
 const HEADING_FONT_PX: u16 = 20;
 const LABEL_FONT_PX: u16 = 18;
@@ -86,6 +85,49 @@ const KEY_DOT_COLORS: [u32; 16] = [
     0xA9A9_A9FF,
 ];
 const TAB_DOTS_ON_COLORS: [u32; 3] = [KEY_DOT_COLORS[0], KEY_DOT_COLORS[4], KEY_DOT_COLORS[8]];
+const HOME_TRACK_FLOOR: u16 = 720;
+const HOME_TRACK_CEIL: u16 = 1920;
+const HOME_PAD_X: [u16; 2] = [20, 500];
+const HOME_PAD_Y: [u16; 2] = [28, 96];
+const HOME_MAX_WIDTH: u16 = 920;
+const HOME_GAP: [u16; 2] = [20, 36];
+const HOME_NAME_PX: [u16; 2] = [32, 52];
+const HOME_TEXT_PX: [u16; 2] = [16, 20];
+const HOME_SMALL_PX: [u16; 2] = [14, 17];
+const HOME_CARD_TITLE_PX: [u16; 2] = [16, 22];
+const HOME_CARD_PAD: [u16; 2] = [14, 26];
+const HOME_CARD_GAP: [u16; 2] = [10, 18];
+const HOME_CARD_MIN_WIDTH: u16 = 220;
+const HOME_TEXT_MAX_WIDTH: u16 = 640;
+const HOME_TAG_PADDING_X: u16 = 6;
+const HOME_TAG_RADIUS: u16 = 4;
+const HOME_PILL_PADDING_X: u16 = 14;
+const HOME_PILL_PADDING_Y: u16 = 8;
+const HOME_HINT_FONT_PX: u16 = 16;
+const HOME_WELCOME: &str = "Welcome to nak. The apps below run on our server, and each one shows a different side of what an app on nak can do.";
+const LABS_ORIGIN: &str = "nak://nak-labs.org/";
+const LABS_KEY: &str = "06689a309e29da4e78d585921ef19cd0139798014bd520c10b8c324a2aafd9b8";
+#[rustfmt::skip]
+const CURATED_APPS: [CuratedApp; 3] = [
+    CuratedApp { slug: "studio",   title: "Studio",   is_full_stack: true,  description: "A shared control studio for a live stream, edited live by everyone who opens it." },
+    CuratedApp { slug: "gallery",  title: "Gallery",  is_full_stack: true,  description: "Photos with tags, live comments and reactions." },
+    CuratedApp { slug: "showcase", title: "Showcase", is_full_stack: false, description: "Controls, layout, canvas, text and scrolling, the widgets of nak-ui in one app." },
+];
+const DOOM_SLUG: &str = "doom";
+const DOOM_DESCRIPTION: &str = "The 1993 shooter, running inside the sandbox of nak.";
+const DOOM_SOURCE_URL: &str = "https://github.com/nak-labs/doomgeneric";
+const DISCORD_URL: &str = "";
+#[rustfmt::skip]
+const COMMUNITY_LINKS: [(&str, &str, &str); 3] = [
+    (DISCORD_ICON_TEXT,         "Discord",      DISCORD_URL),
+    (icon_text(icon::LIST),     "awesome-naks", "https://github.com/nak-labs/awesome-naks"),
+    (icon_text(icon::TEMPLATE), "App template", "https://github.com/nak-labs/nak-app-template"),
+];
+const KEYBOARD_SHORTCUTS_TITLE: &str = "Keyboard shortcuts";
+const SHORTCUT_FONT_PX: u16 = 16;
+const KEY_CAP_PADDING_X: u16 = 8;
+const KEY_CAP_PADDING_Y: u16 = 2;
+const KEY_CAP_RADIUS: u16 = 6;
 const TRACK_SHORTCUT: &str = "Shift+click scrollbar";
 const SCROLL_BY_PAGE_TOWARD_POINTER: &str = "Scroll one page toward click";
 const JUMP_TO_CLICKED_SPOT_LABEL: &str = "Jump to clicked spot";
@@ -244,9 +286,9 @@ impl HostPage {
 
     pub fn build(self, ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState, metrics: &mut impl FontMetrics) {
         match self {
-            Self::Home => build_home(ui, settings.values.scroll.track_pages, metrics),
+            Self::Home => build_home(ui),
             Self::Licenses => build_licenses(ui),
-            Self::Settings => build_settings(ui, settings),
+            Self::Settings => build_settings(ui, settings, metrics),
         }
     }
 }
@@ -637,6 +679,13 @@ struct ShortcutGroup {
     shortcuts: &'static [(&'static str, &'static str)],
 }
 
+struct CuratedApp {
+    slug: &'static str,
+    title: &'static str,
+    description: &'static str,
+    is_full_stack: bool,
+}
+
 struct Choice {
     id: u64,
     label: &'static str,
@@ -706,60 +755,236 @@ fn write_buttons(ui: &mut Ui<&mut LayoutSolver>, buttons: &[(u64, &str)]) {
     });
 }
 
-fn build_home(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool, metrics: &mut impl FontMetrics) {
+fn build_home(ui: &mut Ui<&mut LayoutSolver>) {
     let theme = ui.theme;
     let page = Style::new()
         .scroll_y()
         .center_main()
         .center_cross()
-        .pad(PAGE_PADDING)
-        .gap(PAGE_GAP)
-        .bg(theme.surface);
+        .bg(theme.surface)
+        .cq_track(HOME_TRACK_FLOOR, HOME_TRACK_CEIL);
+    let frame = Style::new()
+        .expand_w()
+        .center_cross()
+        .cq_pad_xy(HOME_PAD_X, HOME_PAD_Y)
+        .cq_linear();
+    let column = Style::new()
+        .expand_w()
+        .max_w(HOME_MAX_WIDTH)
+        .center_cross()
+        .cq_gap(HOME_GAP[0], HOME_GAP[1])
+        .cq_linear();
     ui.container(page, |ui| {
-        let header = Style::new().center_cross().gap(HEADER_GAP);
-        ui.container(header, |ui| {
-            let name = Style::new().font_size(NAME_FONT_PX);
-            ui.text(name, "nak");
-            let version = Style::new();
-            let number = env!("CARGO_PKG_VERSION");
-            match RELEASE_DATE {
-                Some(date) => ui.text(version, format_args!("version {number} ({date})")),
-                None => ui.text(version, format_args!("version {number}")),
-            };
-            let invite = Style::new();
-            ui.text(
-                invite,
-                "Drop a .nak file on this window or type its path in the address bar",
-            );
+        ui.container(frame, |ui| {
+            ui.container(column, |ui| {
+                write_home_header(ui);
+                write_home_apps(ui);
+                let all_apps = Style::new().row().center_cross().gap(CONTROL_GAP);
+                let all_apps = ui.style_link_to(id("home.all_apps"), all_apps, LABS_ORIGIN);
+                ui.container(all_apps, |ui| {
+                    let link = (Style::new().text_color(ui.theme.primary))
+                        .cq_font_size(HOME_TEXT_PX[0], HOME_TEXT_PX[1])
+                        .cq_linear();
+                    ui.text(link, "See every new app on nak-labs.org");
+                    ui.text(link, icon_text(icon::EXTERNAL_LINK));
+                });
+                write_separator(ui);
+                write_home_community(ui);
+                write_home_hints(ui);
+            });
         });
-        write_shortcuts(ui, track_pages, metrics);
     });
 }
 
-fn write_shortcuts(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool, metrics: &mut impl FontMetrics) {
+fn write_home_header(ui: &mut Ui<&mut LayoutSolver>) {
+    ui.container(Style::new().center_cross().gap(HEADER_GAP), |ui| {
+        let name = Style::new()
+            .bold()
+            .cq_font_size(HOME_NAME_PX[0], HOME_NAME_PX[1])
+            .cq_linear();
+        ui.text(name, "NAK");
+        let version = Style::new()
+            .cq_font_size(HOME_SMALL_PX[0], HOME_SMALL_PX[1])
+            .cq_linear();
+        let number = env!("CARGO_PKG_VERSION");
+        match RELEASE_DATE {
+            Some(date) => ui.text(version, format_args!("version {number} ({date})")),
+            None => ui.text(version, format_args!("version {number}")),
+        };
+    });
+    let welcome = (Style::new().wrap().max_w(HOME_TEXT_MAX_WIDTH))
+        .cq_font_size(HOME_TEXT_PX[0], HOME_TEXT_PX[1])
+        .cq_linear();
+    ui.text(welcome, HOME_WELCOME);
+}
+
+// The cards share one column width and a narrow pane wraps them, while DOOM has no `min_w` and takes a whole line
+fn write_home_apps(ui: &mut Ui<&mut LayoutSolver>) {
     let theme = ui.theme;
-    let title_style = Style::new().font_size(HEADING_FONT_PX).text_color(theme.primary);
-    let key_style = Style::new().w(measure_widest_key(metrics)).font_size(HEADING_FONT_PX);
-    let value_style = ui.style_text_muted();
-    let pairs = Style::new().row().wrap().center_main().gap(GROUP_GAP);
-    ui.container(pairs, |ui| {
-        for pair in SHORTCUT_GROUPS.chunks(2) {
-            ui.container(pairs, |ui| {
-                for group in pair {
-                    ui.container(Style::new().w(GROUP_WIDTH).gap(ROW_GAP), |ui| {
-                        ui.text(title_style, group.title);
-                        for &(key, value) in group.shortcuts {
-                            let value = if key == TRACK_SHORTCUT && track_pages {
-                                JUMP_TO_CLICKED_SPOT_LABEL
-                            } else {
-                                value
-                            };
-                            let row = Style::new().row().center_cross().gap(COLUMN_GAP);
-                            ui.container(row, |ui| {
-                                ui.text(key_style, key);
-                                ui.text(value_style, value);
+    let card = Style::new()
+        .expand_w()
+        .radius(CATALOG_ROW_RADIUS)
+        .bg(theme.card)
+        .border(theme.surface_hover, 1)
+        .hover(Paint::new().bg(theme.surface_hover))
+        .active(Paint::new().bg(theme.surface_active))
+        .cq_pad(HOME_CARD_PAD[0], HOME_CARD_PAD[1])
+        .cq_gap(HOME_CARD_GAP[0], HOME_CARD_GAP[1])
+        .cq_linear();
+    let title = Style::new()
+        .bold()
+        .text_color(theme.primary)
+        .cq_font_size(HOME_CARD_TITLE_PX[0], HOME_CARD_TITLE_PX[1])
+        .cq_linear();
+    let description = (Style::new().wrap().expand_w())
+        .cq_font_size(HOME_SMALL_PX[0], HOME_SMALL_PX[1])
+        .cq_linear();
+    let tag = Style::new()
+        .pad_xy(HOME_TAG_PADDING_X, 0)
+        .radius(HOME_TAG_RADIUS)
+        .border(theme.border, 1)
+        .font_size(DETAIL_FONT_PX);
+    let chevron = (Style::new().text_color(theme.text_muted))
+        .cq_font_size(HOME_CARD_TITLE_PX[0], HOME_CARD_TITLE_PX[1])
+        .cq_linear();
+    let head = Style::new().row().expand_w().center_cross().gap(CONTROL_GAP);
+    let write_head = |ui: &mut Ui<&mut LayoutSolver>, name: &str, is_full_stack: bool| {
+        ui.container(head, |ui| {
+            ui.text(title, name);
+            if is_full_stack {
+                ui.text(tag, "full stack");
+            }
+            ui.element(Style::new().expand_w());
+            ui.text(chevron, icon_text(icon::CHEVRON_RIGHT));
+        });
+    };
+    let mut target = String::new();
+    let grid = Style::new()
+        .wrap_columns()
+        .expand_w()
+        .cq_gap(HOME_CARD_GAP[0], HOME_CARD_GAP[1])
+        .cq_linear();
+    ui.container(grid, |ui| {
+        for app in &CURATED_APPS {
+            format_labs_address(&mut target, app.slug);
+            let style = ui.style_link_to(id(app.slug), card.min_w(HOME_CARD_MIN_WIDTH).expand_h(), &target);
+            ui.container(style, |ui| {
+                write_head(ui, app.title, app.is_full_stack);
+                ui.text(description, app.description);
+            });
+        }
+        format_labs_address(&mut target, DOOM_SLUG);
+        let doom = ui.style_link_to(id(DOOM_SLUG), card, &target);
+        ui.container(doom, |ui| {
+            write_head(ui, "DOOM", false);
+            ui.text(description, DOOM_DESCRIPTION);
+            let license = Style::new().row().wrap().center_cross();
+            ui.container(license, |ui| {
+                ui.text(Style::new(), "GPL-2.0 · ");
+                ui.link_to(id("home.doom_source"), "Source code", DOOM_SOURCE_URL);
+                ui.text(Style::new(), " · Shareware game data by id Software");
+            });
+        });
+    });
+}
+
+fn write_home_community(ui: &mut Ui<&mut LayoutSolver>) {
+    let theme = ui.theme;
+    let pill = Style::new()
+        .row()
+        .center_cross()
+        .gap(CONTROL_GAP)
+        .pad_xy(HOME_PILL_PADDING_X, HOME_PILL_PADDING_Y)
+        .radius(CATALOG_ROW_RADIUS)
+        .border(theme.surface_hover, 1)
+        .hover(Paint::new().bg(theme.surface_hover))
+        .active(Paint::new().bg(theme.surface_active));
+    let label = (Style::new().text_color(theme.primary))
+        .cq_font_size(HOME_SMALL_PX[0], HOME_SMALL_PX[1])
+        .cq_linear();
+    let line = Style::new().cq_font_size(HOME_TEXT_PX[0], HOME_TEXT_PX[1]).cq_linear();
+    let pills = Style::new().row().wrap().center_main().gap(CONTROL_GAP);
+    let block = Style::new()
+        .center_cross()
+        .cq_gap(HOME_CARD_GAP[0], HOME_CARD_GAP[1])
+        .cq_linear();
+    ui.container(block, |ui| {
+        ui.text(line, "We can't wait to see what you build. Join us!");
+        ui.container(pills, |ui| {
+            for (mark, name, url) in COMMUNITY_LINKS {
+                let style = ui.style_link_to(id(name), pill, url);
+                ui.container(style, |ui| {
+                    ui.text(label, mark);
+                    ui.text(label, name);
+                });
+            }
+        });
+    });
+}
+
+fn write_home_hints(ui: &mut Ui<&mut LayoutSolver>) {
+    let hint = Style::new().italic().font_size(HOME_HINT_FONT_PX);
+    ui.container(Style::new().center_cross().gap(LABEL_GAP), |ui| {
+        ui.container(Style::new().row().wrap().center_main(), |ui| {
+            ui.text(hint, "Keyboard shortcuts are in ");
+            let settings = ui
+                .style_link(OPEN_KEYBOARD_SHORTCUTS)
+                .italic()
+                .font_size(HOME_HINT_FONT_PX);
+            ui.text(settings, "Settings");
+            ui.text(hint, ", or use the menu at the top left");
+        });
+        ui.text(
+            hint,
+            "Drop a .nak file here or type its path (nak:// URL or filesystem path)",
+        );
+    });
+}
+
+fn format_labs_address(target: &mut String, slug: &str) {
+    target.clear();
+    target.extend([LABS_ORIGIN, slug, "?nak-key=", LABS_KEY]);
+}
+
+// The group, the key and its action each take another style, and the cell of every key is as wide as the widest key cap,
+// so every action starts at one place
+fn write_keyboard_shortcuts(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool, metrics: &mut impl FontMetrics) {
+    let theme = ui.theme;
+    let cell = Style::new().w(measure_widest_key(metrics) + 2 * KEY_CAP_PADDING_X);
+    let cap = Style::new()
+        .pad_xy(KEY_CAP_PADDING_X, KEY_CAP_PADDING_Y)
+        .radius(KEY_CAP_RADIUS)
+        .bg(theme.surface_hover);
+    let key_style = Style::new().mono().bold().font_size(SHORTCUT_FONT_PX);
+    let joiner_style = Style::new().mono().font_size(SHORTCUT_FONT_PX);
+    let action_style = Style::new().wrap().expand_w().font_size(SHORTCUT_FONT_PX);
+    let group_title = Style::new().bold().font_size(LABEL_FONT_PX).text_color(theme.primary);
+    let group_style = Style::new()
+        .expand_w()
+        .pad_xy(SETTING_PADDING_X, SETTING_PADDING_Y)
+        .gap(ROW_GAP);
+    write_section(ui, KEYBOARD_SHORTCUTS_TITLE, |ui| {
+        for (at, group) in SHORTCUT_GROUPS.iter().enumerate() {
+            if at > 0 {
+                write_separator(ui);
+            }
+            ui.container(group_style, |ui| {
+                ui.text(group_title, group.title);
+                for &(key, action) in group.shortcuts {
+                    let action = if key == TRACK_SHORTCUT && track_pages {
+                        JUMP_TO_CLICKED_SPOT_LABEL
+                    } else {
+                        action
+                    };
+                    ui.container(Style::new().row().expand_w().center_cross().gap(COLUMN_GAP), |ui| {
+                        ui.container(cell, |ui| {
+                            ui.container(cap.row(), |ui| {
+                                for (part, is_key) in split_shortcut(key) {
+                                    ui.text(if is_key { key_style } else { joiner_style }, part);
+                                }
                             });
-                        }
+                        });
+                        ui.text(action_style, action);
                     });
                 }
             });
@@ -768,12 +993,42 @@ fn write_shortcuts(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool, metrics: &
 }
 
 fn measure_widest_key(metrics: &mut impl FontMetrics) -> u16 {
-    let widest = (SHORTCUT_GROUPS.iter())
-        .flat_map(|group| group.shortcuts)
-        .map(|&(key, _)| measure_text_width(metrics, key, HEADING_FONT_PX))
-        .max()
-        .unwrap_or(0);
+    let mut widest = 0;
+    for &(key, _) in SHORTCUT_GROUPS.iter().flat_map(|group| group.shortcuts) {
+        let width = (split_shortcut(key).into_iter())
+            .map(|(part, is_key)| {
+                let face = if is_key { FONT_MONO | FONT_BOLD } else { FONT_MONO };
+                measure_text_width(metrics, part, SHORTCUT_FONT_PX | face)
+            })
+            .sum::<i32>();
+        widest = widest.max(width);
+    }
     widest.clamp(0, i32::from(u16::MAX)) as u16
+}
+
+// A `+` after a key, a `/` and ` or ` join two keys, and a `+` right after a joiner is the key `+` itself, as in `Ctrl++`
+fn split_shortcut(shortcut: &str) -> Vec<(&str, bool)> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut at = 0;
+    while at < shortcut.len() {
+        let joiner = ["+", "/", " or "]
+            .into_iter()
+            .find(|joiner| shortcut[at..].starts_with(joiner));
+        match joiner {
+            Some(joiner) if at > start => {
+                parts.push((&shortcut[start..at], true));
+                parts.push((joiner, false));
+                at += joiner.len();
+                start = at;
+            }
+            _ => at += shortcut[at..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    if start < shortcut.len() {
+        parts.push((&shortcut[start..], true));
+    }
+    parts
 }
 
 fn build_licenses(ui: &mut Ui<&mut LayoutSolver>) {
@@ -793,7 +1048,7 @@ fn build_licenses(ui: &mut Ui<&mut LayoutSolver>) {
     });
 }
 
-fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
+fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState, metrics: &mut impl FontMetrics) {
     let theme = ui.theme;
     let page = Style::new()
         .scroll_y()
@@ -817,6 +1072,7 @@ fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
             write_tab_settings(ui, styles, settings);
             write_guest_settings(ui, styles, settings);
             write_system_settings(ui, styles, settings);
+            write_keyboard_shortcuts(ui, settings.values.scroll.track_pages, metrics);
         });
     });
 }
@@ -1338,91 +1594,54 @@ mod tests {
         }
     }
 
+    // Catches a column of key caps wider or narrower than the widest cap, which moves the action off one gap after it,
+    // a cap wider than its column, an action that starts at another place in one group than in another, and a key split
+    // so that a joiner stays bold or the key `+` of `Ctrl++` turns into a joiner.
     #[test]
-    fn the_shortcut_groups_land_in_four_two_or_one_columns_with_every_line_centered() {
-        let pair_w = i32::from(2 * GROUP_WIDTH + GROUP_GAP);
-        let all_w = 2 * pair_w + i32::from(GROUP_GAP);
-        let padding = i32::from(PAGE_PADDING);
-        let cases: [(i32, &[usize]); 3] = [(all_w + 100, &[4]), (pair_w, &[2, 2]), (pair_w - 1, &[1, 1, 1, 1])];
-        let mut solver = LayoutSolver::new();
-        for (inner_w, shape) in cases {
-            let mut ui = solver.begin_host_frame(0);
-            HostPage::Home.build(&mut ui, &SettingsState::default(), &mut DeterministicAtlas::default());
-            let viewport = ClipRect::from_viewport(0, 0, inner_w + 2 * padding, 2000);
-            solver.solve(
-                viewport,
-                &crate::scroll::ScrollStates::default(),
-                -1,
-                -1,
-                0,
-                None,
-                None,
-                &mut DeterministicFonts::default(),
-                &mut [],
-            );
-            let elements = solver.elements();
-            let outer = (elements.iter())
-                .position(|element| element.layout_flags & CONTAINER_MODE_MASK == CONTAINER_WRAP_GREEDY)
-                .unwrap();
-            let groups: Vec<NodeRect> = (outer..elements.len())
-                .filter(|&index| {
-                    let parent = elements[index].parent_idx as usize;
-                    parent > outer && elements[parent].parent_idx as usize == outer
-                })
-                .map(|index| solver.get_node_rect(index))
-                .collect();
-            assert_eq!(solver.get_node_rect(outer).w, inner_w.min(all_w));
-            let lines: Vec<&[NodeRect]> = groups.chunk_by(|a, b| a.y == b.y).collect();
-            let found: Vec<usize> = lines.iter().map(|line| line.len()).collect();
-            assert_eq!(found, shape, "inner width {inner_w}");
-            for line in lines {
-                let last = line[line.len() - 1];
-                let left = line[0].x - padding;
-                let right = padding + inner_w - (last.x + last.w);
-                assert!(left.abs_diff(right) <= 1, "inner width {inner_w}");
-            }
-        }
-    }
-
-    // Catches a column of keys wider than the widest key, which leaves a gap past COLUMN_GAP, and a label that starts at
-    // another place in one section than in another.
-    #[test]
-    fn every_shortcut_label_starts_one_gap_after_the_widest_key_in_every_section() {
+    fn every_shortcut_action_starts_one_gap_after_the_widest_key_cap_in_every_group() {
+        assert_eq!(
+            split_shortcut("Ctrl++ or Ctrl+-"),
+            [
+                ("Ctrl", true),
+                ("+", false),
+                ("+", true),
+                (" or ", false),
+                ("Ctrl", true),
+                ("+", false),
+                ("-", true)
+            ]
+        );
+        assert_eq!(
+            split_shortcut("PgUp/PgDn"),
+            [("PgUp", true), ("/", false), ("PgDn", true)]
+        );
         let mut fonts = DeterministicFonts::default();
-        let widest_key = (SHORTCUT_GROUPS.iter())
-            .flat_map(|group| group.shortcuts)
-            .map(|&(key, _)| measure_text_width(&mut fonts.metrics, key, HEADING_FONT_PX))
-            .max()
-            .unwrap();
+        let cell_w = i32::from(measure_widest_key(&mut fonts.metrics)) + 2 * i32::from(KEY_CAP_PADDING_X);
         let mut solver = LayoutSolver::new();
         let mut ui = solver.begin_host_frame(0);
-        HostPage::Home.build(&mut ui, &SettingsState::default(), &mut fonts.metrics);
-        let viewport = ClipRect::from_viewport(0, 0, 4000, 2000);
+        HostPage::Settings.build(&mut ui, &SettingsState::default(), &mut fonts.metrics);
+        let viewport = ClipRect::from_viewport(0, 0, 1280, 8000);
         let scrolls = crate::scroll::ScrollStates::default();
         solver.solve(viewport, &scrolls, -1, -1, 0, None, None, &mut fonts, &mut []);
+        let section = (solver.elements().iter())
+            .position(|element| element.id == KEYBOARD_SHORTCUTS)
+            .unwrap();
         let elements = solver.elements();
-        let find_children = |parent: usize| -> Vec<usize> {
-            (parent + 1..elements.len())
-                .filter(|&index| elements[index].parent_idx as usize == parent)
-                .collect()
-        };
-        let group_w = i32::from(GROUP_WIDTH);
-        let rows: Vec<[i32; 2]> = (1..elements.len())
-            .filter(|&index| solver.get_node_rect(elements[index].parent_idx as usize).w == group_w)
-            .filter_map(|index| match find_children(index)[..] {
-                [key, label] => {
-                    let group = solver.get_node_rect(elements[index].parent_idx as usize);
-                    let [key, label] = [key, label].map(|child| solver.get_node_rect(child));
-                    Some([label.x - group.x, label.x - (key.x + widest_key)])
-                }
-                _ => None,
+        let rows: Vec<[i32; 3]> = (SHORTCUT_GROUPS.iter())
+            .flat_map(|group| group.shortcuts)
+            .map(|&(key, action)| {
+                let at = (section..elements.len())
+                    .find(|&index| solver.get_element_text(index) == action)
+                    .unwrap();
+                let cell = elements[at].parent_idx as usize + 1;
+                let [cap, cell, action] = [cell + 1, cell, at].map(|index| solver.get_node_rect(index));
+                assert!(cap.w <= cell.w, "the cap of {key} is wider than its column");
+                [action.x, cell.w, action.x - (cell.x + cell.w)]
             })
             .collect();
-        let count: usize = SHORTCUT_GROUPS.iter().map(|group| group.shortcuts.len()).sum();
-        assert_eq!(rows.len(), count);
-        let label_start = rows[0][0];
-        for [start, gap] in rows {
-            assert_eq!([start, gap], [label_start, i32::from(COLUMN_GAP)]);
+        let action_start = rows[0][0];
+        for row in rows {
+            assert_eq!(row, [action_start, cell_w, i32::from(COLUMN_GAP)]);
         }
     }
 

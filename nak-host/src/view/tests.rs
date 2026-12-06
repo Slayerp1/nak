@@ -908,7 +908,7 @@ fn the_scroll_of_a_page_stops_at_its_content() {
         view.scroll_by(bar, -1_000_000);
         view.input.scrolls.find_offset(bar.id)[VERTICAL]
     };
-    assert_eq!(scroll_to_end(HostPage::Home, 728), 0);
+    assert_eq!(scroll_to_end(HostPage::Home, measure_home_h()), 0);
     let licenses_end = scroll_to_end(HostPage::Licenses, 300);
     let mut licenses = View::from_page(HostPage::Licenses);
     licenses.render(FrameContext::default(), &mut timings);
@@ -930,7 +930,7 @@ fn the_scroll_thumb_spans_the_pane_keeps_its_minimum_and_moves_the_content_by_it
         view.solve(view_rect, -1, -1, &mut HostFonts::new(), &mut []);
         view
     };
-    let home = open_page(HostPage::Home, 728);
+    let home = open_page(HostPage::Home, measure_home_h());
     assert_eq!(home.calculate_scroll_thumb(home.find_root_bar(VERTICAL).unwrap()), None);
 
     let mut licenses = open_page(HostPage::Licenses, LICENSES_VIEW_H);
@@ -5348,6 +5348,14 @@ fn open_routed_guest() -> View {
 }
 
 // Solves the catalog and writes the rows its view came near, as the frame of the Shell does
+// The height of the content of the home page in a pane 1280 wide, so a pane of that height holds the page whatever it shows
+fn measure_home_h() -> i32 {
+    let mut view = View::from_page(HostPage::Home);
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.solve(ClipRect::from_viewport(0, 72, 1280, 200), -1, -1, &mut HostFonts::new(), &mut []);
+    view.get_solver().calculate_root_content_h()
+}
+
 fn solve_catalog(view: &mut View, fonts: &mut HostFonts) {
     view.solve(CATALOG_VIEW, -1, -1, fonts, &mut []);
     if view.move_catalog_rows() {

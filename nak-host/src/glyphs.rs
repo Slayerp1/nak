@@ -28,7 +28,6 @@ pub const GLYPH_PAGE_BYTES: u32 = 4 * 1024 * 1024;
 pub const GLYPH_PAGES_BYTES: usize = 2 * GLYPH_PAGE_BYTES as usize;
 /// The logo of Discord, an icon of the pages of the Host that `nak_abi::icon` leaves out, after the last icon there.
 pub const DISCORD_ICON: char = '\u{E019}';
-/// `DISCORD_ICON` as a text.
 pub const DISCORD_ICON_TEXT: &str = "\u{E019}";
 #[rustfmt::skip]
 const FONT_FILES: [&[u8]; FONT_FILE_COUNT] = [

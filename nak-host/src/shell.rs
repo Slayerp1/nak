@@ -35,8 +35,8 @@ use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
 use crate::os::files::open_external_url;
 use crate::pages::{
-    HostPage, PinFailureAction, SEARCH_ENGINE_ROW, find_pin_failure_action, find_settings_action, find_zoom_at_pointer,
-    find_zoom_slider_key, is_search_url_field, is_selected_setting,
+    HostPage, KEYBOARD_SHORTCUTS, OPEN_KEYBOARD_SHORTCUTS, PinFailureAction, SEARCH_ENGINE_ROW, find_pin_failure_action,
+    find_settings_action, find_zoom_at_pointer, find_zoom_slider_key, is_search_url_field, is_selected_setting,
 };
 use crate::pins::{PinStore, PinStoreError, SameKey};
 use crate::renderer::{FrameSlot, ImageTable, RING_SLOT_PRIMITIVES};
@@ -3266,6 +3266,11 @@ impl Shell {
                 self.get_view_mut(index).set_keyboard_focus(focus_id);
                 self.settings.apply_action(action);
                 self.rebuild_from_settings();
+                return;
+            }
+            if clicked_id == OPEN_KEYBOARD_SHORTCUTS && self.get_view(index).is_home_page() {
+                let settings = View::from_page_at(HostPage::Settings, KEYBOARD_SHORTCUTS);
+                self.load_into_view(index, Ok(settings), HistoryWrite::Push, window_w, window_h);
                 return;
             }
             if self.get_view(index).find_pin_failure().is_some()

@@ -1447,6 +1447,42 @@ fn a_search_without_a_search_app_offers_the_settings_without_opening_a_tab() {
     assert!(shell.tabs[0].open_error.is_none());
 }
 
+// Catches a home page that loads anything before a click, and a card of an app that opens its app without the key of the
+// link or at another address
+#[test]
+fn the_home_page_does_not_load_until_a_card_opens_its_app_with_the_key_of_the_link() {
+    let (mut shell, loads) = open_answered_shell();
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    assert!(loads.left.try_recv().is_err());
+    click_view_element(&mut shell, &mut buffers, id("studio"));
+    loads.answer(&mut shell, Err(LoadError::Connect(String::new())));
+    let remote = &shell.get_view(0).load_banner().expect("the load of the card failed").request.remote;
+    assert_eq!(remote.format_without_key(), "nak://nak-labs.org/studio");
+    assert!(remote.key().is_some());
+}
+
+// Catches a Settings link on the home page that opens the settings at their top, in another tab, or without a way back to
+// the home page
+#[test]
+fn the_settings_link_of_the_home_page_opens_the_settings_at_the_keyboard_shortcuts() {
+    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, OPEN_KEYBOARD_SHORTCUTS);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.tabs.len(), 1);
+    let page = shell.get_view(0);
+    assert!(page.is_settings_page());
+    assert!(page.can_step(-1));
+    let section = (page.get_solver()).get_node_rect(find_view_element(page, KEYBOARD_SHORTCUTS));
+    let pane = shell.get_tab().calculate_pane_rects(shell.body_rect)[0];
+    let top_half = pane.min_y..pane.min_y + i32::from(pane.get_height()) / 2;
+    assert!(top_half.contains(&section.y), "section at {}", section.y);
+}
+
 // Catches a search that drops the key of the search app or sends its text unescaped, an empty text that loads a file named
 // .nak, and a local file that Enter on its own address loads at another place or refuses
 #[test]
@@ -2159,14 +2195,16 @@ fn a_drag_selects_page_text_or_a_devtools_row_and_each_press_clears_the_other() 
         frame: 1,
     };
     shell.render_frame(&mut slot);
-    let find_text_rect = |solver: &LayoutSolver, after: usize| {
+    let find_text_index = |solver: &LayoutSolver, after: usize| {
         let elements = solver.elements();
-        let index = (after..elements.len())
+        (after..elements.len())
             .find(|&index| elements[index].text_len > 0 && elements[index].id == 0)
-            .unwrap();
-        solver.get_node_rect(index)
+            .unwrap()
     };
-    let page_text = find_text_rect(shell.get_view(0).get_solver(), 0);
+    let find_text_rect = |solver: &LayoutSolver, after: usize| solver.get_node_rect(find_text_index(solver, after));
+    let page_solver = shell.get_view(0).get_solver();
+    let page_text = find_text_rect(page_solver, 0);
+    let page_words = page_solver.get_element_text(find_text_index(page_solver, 0)).to_owned();
     let network_tab = DevToolsTab::Network.get_id();
     let elements = shell.shell_solver.elements();
     let after_tabs = elements.iter().position(|element| element.id == network_tab);
@@ -2189,7 +2227,7 @@ fn a_drag_selects_page_text_or_a_devtools_row_and_each_press_clears_the_other() 
     let view = shell.get_view(0);
     let page_selection = view.input.selection.unwrap();
     let selected_page_text = view.get_solver().collect_selected_text(page_selection);
-    assert_eq!(selected_page_text.as_deref(), Some("nak"));
+    assert_eq!(selected_page_text.as_deref(), Some(page_words.as_str()));
     let performance_tab = DevToolsTab::Performance.get_id();
     let elements = shell.shell_solver.elements();
     let tab_button = elements.iter().position(|element| element.id == performance_tab);
@@ -2661,7 +2699,7 @@ fn with_track_pages_a_plain_press_steps_a_page_and_a_shift_press_jumps() {
 #[test]
 fn a_settings_button_writes_the_file_and_rebuilds_the_pages_of_every_tab() {
     let dir = TempDir::create("shell-settings-click");
-    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    let mut shell = Shell::new(View::from_page(HostPage::Settings));
     shell.set_settings(read_temp_settings(&dir, Settings::default()));
     shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(OPEN_SETTINGS, 1280, 800);
@@ -2676,8 +2714,8 @@ fn a_settings_button_writes_the_file_and_rebuilds_the_pages_of_every_tab() {
     let settings_page = shell.get_view(0);
     assert!(find_settings_button(settings_page, &shell.settings.values, SettingsAction::ScrollByPage,).is_none());
     assert!(find_settings_button(settings_page, &shell.settings.values, SettingsAction::JumpToClickedSpot,).is_some());
-    let home = shell.tabs[0].views[0].get_solver();
-    assert!((0..home.elements().len()).any(|index| home.get_element_text(index) == "Jump to clicked spot"));
+    let first = shell.tabs[0].views[0].get_solver();
+    assert!((0..first.elements().len()).any(|index| first.get_element_text(index) == "Jump to clicked spot"));
 }
 
 #[test]
@@ -3146,7 +3184,7 @@ fn the_address_keeps_its_scroll_when_the_caret_moves_inside_it_and_shows_the_tex
     let on_field = [field.x + field.w / 2, field.y + field.h / 2].map(f64::from);
     shell.record_pointer(PhysicalPosition::new(on_field[0], on_field[1]));
     assert_eq!(buffers.draw(&mut shell).cursor, CursorIcon::Text);
-    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+    shell.record_pointer(find_view_margin(&shell));
     assert_eq!(buffers.draw(&mut shell).cursor, CursorIcon::Default);
 }
 
@@ -4659,8 +4697,8 @@ fn a_middle_click_on_a_tab_closes_that_tab_and_on_a_view_closes_nothing() {
 
     shell.close_address_edit();
     frame.draw(&mut shell);
-    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
-    assert!(!shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
+    shell.record_pointer(find_view_margin(&shell));
+    shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800);
     assert_eq!(shell.tabs.len(), 2);
 }
 
@@ -8278,6 +8316,9 @@ fn dragging_the_scroll_thumb_scrolls_its_pane_a_press_below_it_centers_it_and_th
     let mut home = Shell::new(View::from_page(HostPage::Home));
     home.render_opening_frame(1280, 800);
     buffers.draw(&mut home);
+    let content_h = home.get_view(0).get_solver().calculate_root_content_h();
+    let fitting_h = u32::try_from(content_h).unwrap() + 800;
+    buffers.draw_at(&mut home, 1280, fitting_h);
     let home_rect = home.calculate_view_rects()[0];
     let home_band = [home_rect.max_x - 2, home_rect.min_y + 200].map(f64::from);
     home.record_pointer(PhysicalPosition::new(home_band[0], home_band[1]));
@@ -11351,6 +11392,13 @@ fn is_virtual_list_full(view: &View) -> bool {
         return false;
     };
     first.y <= rect.y + border && last.y + last.h >= rect.y + rect.h - border
+}
+
+// A point in the left padding of the home page, which stays clear of text and controls at every width of the pane
+fn find_view_margin(shell: &Shell) -> PhysicalPosition<f64> {
+    let rect = shell.calculate_view_rects()[0];
+    let y = rect.min_y + i32::from(rect.get_height()) / 2;
+    PhysicalPosition::new(f64::from(rect.min_x + 2), f64::from(y))
 }
 
 fn find_view_element(view: &View, id: u64) -> usize {

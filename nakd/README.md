@@ -140,6 +140,7 @@ Write one 12-byte little-endian `ResponseHeader` (Python `struct` format `"<BBHI
   * Write raw payload batches for `Stream::next_chunk`.
   * Prefix each message with its 4-byte little-endian length (`struct.pack("<I", len(msg)) + msg`) for `Stream::next_msg`.
   * Close the socket write half (EOF) to end the stream cleanly.
+  * Backpressure flows from the client through `nakd` to the upstream socket, so a stalled viewer stops draining its TCP connection. Fan-out backends should avoid holding a shared lock across blocking socket writes and should set a write timeout or drop slow subscribers.
 
 ## 5. Connection Reuse, Timeouts, and Socket Close Rules
 

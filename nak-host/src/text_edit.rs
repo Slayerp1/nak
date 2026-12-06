@@ -191,8 +191,14 @@ impl TextEdit {
                 self.unit = TextUnit::Char;
             }
         } else if self.text != text {
+            let after = &self.text[self.caret..];
+            let prefix = common_char_prefix(&self.text[..self.caret], text);
+            self.caret = if !after.is_empty() && text[prefix..].ends_with(after) {
+                text.len() - after.len()
+            } else {
+                text.floor_char_boundary(self.caret)
+            };
             self.text.replace_range(.., text);
-            self.caret = text.floor_char_boundary(self.caret);
             self.anchor = self.anchor.map(|anchor| text.floor_char_boundary(anchor));
             self.unit = TextUnit::Char;
             self.history = History::default();
@@ -670,9 +676,64 @@ fn find_next_word_start(text: &str, index: usize) -> usize {
     index + word_end + separators
 }
 
+fn common_char_prefix(a: &str, b: &str) -> usize {
+    let mut prefix = 0;
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca != cb {
+            break;
+        }
+        prefix += ca.len_utf8();
+    }
+    prefix
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_keeps_caret_before_unchanged_tail_when_guest_filters_input() {
+        let mut edit = TextEdit::new("1234", 32, false, false);
+        edit.anchor = None;
+        edit.caret = 2;
+        edit.insert("a");
+        assert_eq!(edit.text, "12a34");
+        assert_eq!(edit.caret, 3);
+        edit.sync("1234", 32, false, false, false);
+        assert_eq!(edit.text, "1234");
+        assert_eq!(edit.caret, 2);
+
+        let mut dup = TextEdit::new("1111", 32, false, false);
+        dup.anchor = None;
+        dup.caret = 2;
+        dup.insert("a9b");
+        assert_eq!(dup.text, "11a9b11");
+        assert_eq!(dup.caret, 5);
+        dup.sync("11911", 32, false, false, false);
+        assert_eq!(dup.text, "11911");
+        assert_eq!(dup.caret, 3);
+
+        let mut start = TextEdit::new("12", 32, false, false);
+        start.anchor = None;
+        start.caret = 0;
+        start.insert("a");
+        start.sync("12", 32, false, false, false);
+        assert_eq!(start.caret, 0);
+
+        let mut end = TextEdit::new("12", 32, false, false);
+        end.anchor = None;
+        end.caret = 2;
+        end.insert("a");
+        end.sync("12", 32, false, false, false);
+        assert_eq!(end.caret, 2);
+
+        let mut greek = TextEdit::new("αβγ", 32, false, false);
+        greek.anchor = None;
+        greek.caret = "α".len();
+        greek.insert("x");
+        greek.sync("αβγ", 32, false, false, false);
+        assert_eq!(greek.caret, "α".len());
+    }
 
     // Catches a caret or word jump that lands inside a multi-byte character and panics on the slice.
     #[test]

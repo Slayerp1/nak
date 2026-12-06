@@ -397,9 +397,10 @@ pub const CQ_LERP_LENGTH_FLAGS: u8 = CQ_LERP_PADDING
     | CQ_LERP_HEIGHT;
 /// The bit of word 3 of an `EXT_CQ_LERP` block where its flags start.
 pub const CQ_LERP_FLAGS_SHIFT: u32 = 24;
-/// Marks a 2-word `i32` offset block (`x`, `y`) on an overlay, top layer, or sticky element after any `EXT_CQ_LERP`
-/// block. Offsets shift overlays from their anchor, shift top layers from their anchor side, and inset sticky elements
-/// from the edge they stick to. Values are in logical pixels (up to `±MAX_OFFSET_PX`), or in thousandths (up to
+/// Marks a 2-word `i32` offset block (`x`, `y`) after any `EXT_CQ_LERP` block. Offsets shift overlays from their
+/// anchor, shift top layers from their anchor side, inset sticky elements from the edge they stick to, and shift
+/// normal-flow children (and their subtrees) without moving siblings or scroll bounds. Pass 0 rejects `EXT_OFFSET` on
+/// the root element. Values are in logical pixels (up to `±MAX_OFFSET_PX`), or in thousandths (up to
 /// `±MAX_OFFSET_PERMILLE`) when `EXT_OFFSET_X_PERMILLE` or `EXT_OFFSET_Y_PERMILLE` is set. Ext-record deduplication
 /// skips records that contain an offset block.
 pub const EXT_OFFSET: u32 = 1 << 16;
@@ -500,11 +501,11 @@ pub const MAX_CURSOR: u8 = CURSOR_NOT_ALLOWED;
 pub const EXT_BORDER_SIDES_SHIFT: u32 = 25;
 /// Four-bit mask selecting drawn `BORDER_*` sides in an ext record mask word.
 pub const EXT_BORDER_SIDES_MASK: u32 = 0xF << EXT_BORDER_SIDES_SHIFT;
-/// Interprets the `x` offset in thousandths of the parent's inner width (overlays and top layers) or the sticky
-/// scroll ancestor's content-box width (sticky elements).
+/// Interprets the `x` offset in thousandths of the parent's inner width (overlays and top layers), the sticky scroll
+/// ancestor's content-box width (sticky elements), or the element's own solved width (normal-flow children).
 pub const EXT_OFFSET_X_PERMILLE: u32 = 1 << 29;
-/// Interprets the `y` offset in thousandths of the parent's inner height (overlays and top layers) or the sticky
-/// scroll ancestor's content-box height (sticky elements).
+/// Interprets the `y` offset in thousandths of the parent's inner height (overlays and top layers), the sticky scroll
+/// ancestor's content-box height (sticky elements), or the element's own solved height (normal-flow children).
 pub const EXT_OFFSET_Y_PERMILLE: u32 = 1 << 30;
 /// Set in the mask word of an ext record when a second mask word, `mask2`, follows the blocks the mask word names, and
 /// the blocks `mask2` names follow it in the order of their bits. A `mask2` of 0 or with a bit outside `EXT_MORE_BITS`
@@ -529,7 +530,7 @@ pub const BORDER_LEFT: u8 = 1 << 3;
 /// Maximum absolute pixel offset allowed in an `EXT_OFFSET` block.
 pub const MAX_OFFSET_PX: i32 = 1 << 29;
 /// Maximum absolute permille offset allowed in an `EXT_OFFSET` block (10x the reference dimension: parent inner box for
-/// overlays and top layers, or sticky scroll ancestor content box for sticky elements).
+/// overlays and top layers, sticky scroll ancestor content box for sticky elements, or own solved size for flow children).
 pub const MAX_OFFSET_PERMILLE: i32 = 10_000;
 /// The largest `view_w` and `view_h` of an `EXT_SIZING` block, the whole width or height of the View.
 pub const MAX_VIEW_PERMILLE: u16 = 1000;

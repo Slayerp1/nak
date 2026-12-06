@@ -1839,7 +1839,11 @@ fn build_pass0_rows() -> Vec<HostileImage> {
                 flags: TEXT_INPUT_LEAF | LAYOUT_SCROLL_Y,
             }),
         ),
-        ext("offset on an element in the flow", table, 3, &shifted, 1),
+        HostileImage::new(
+            "offset on the root",
+            ext_image(table, 3, &shifted, &[UiElement { ext_idx: 1, ..root }]),
+            ViewError::Layout(LayoutError::InvalidElementExt { index: 0 }),
+        ),
         ext(
             "thousandths with no offset",
             table,

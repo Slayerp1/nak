@@ -948,6 +948,7 @@ pub struct CapturedFrame {
     awaits_cq_nodes    : bool,
     has_cursor_hints   : bool,
     has_fit_content    : bool,
+    has_flow_offsets   : bool,
     has_cut_tips       : bool,
     links              : Vec<FrameLink>,
     optionals          : Vec<u32>,
@@ -1073,6 +1074,16 @@ impl CapturedFrame {
         result
     }
 
+    fn has_flow_offset(&self, index: usize) -> bool {
+        if !self.has_flow_offsets || index == 0 {
+            return false;
+        }
+        let elem = &self.elements()[index];
+        (elem.layout_flags & (PLACEMENT_MASK | HOST_HIDDEN)) == 0
+            && elem.ext_idx != 0
+            && (self.ext_words[elem.ext_idx as usize - 1] & EXT_OFFSET) != 0
+    }
+
     fn clear(&mut self) {
         self.elements.clear();
         self.logical_elements.clear();
@@ -1109,6 +1120,7 @@ impl CapturedFrame {
         self.awaits_cq_nodes = false;
         self.has_cursor_hints = false;
         self.has_fit_content = false;
+        self.has_flow_offsets = false;
         self.has_cut_tips = false;
         self.optionals.clear();
         self.links.clear();
@@ -1227,6 +1239,7 @@ impl CapturedFrame {
             awaits_cq_nodes: false,
             has_cursor_hints: false,
             has_fit_content: false,
+            has_flow_offsets: false,
         };
         let read = arena.read_elements(
             ctx.element_count,
@@ -1239,6 +1252,7 @@ impl CapturedFrame {
         self.awaits_cq_nodes = visitor.awaits_cq_nodes;
         self.has_cursor_hints = visitor.has_cursor_hints;
         self.has_fit_content = visitor.has_fit_content;
+        self.has_flow_offsets = visitor.has_flow_offsets;
         match read {
             ElementsRead::Overlap => {
                 cold_path();
@@ -4956,6 +4970,10 @@ impl LayoutSolver {
             }
         };
 
+        if self.frame.has_flow_offset(i) {
+            self.apply_flow_offset(i);
+        }
+
         let UiElement {
             padding: [pad_top, _, _, pad_left],
             shadow_blur,
@@ -5604,6 +5622,17 @@ impl LayoutSolver {
             let at = i64::from(position[axis]) + offset[axis];
             at.clamp(-2 * i64::from(MAX_PX), MAX_PX.into()) as i32
         })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_flow_offset(&mut self, index: usize) {
+        let LayoutNodeScratch { x, y, w, h, .. } = self.scratch[index];
+        let offset = self.read_offset_block(index, [w, h]);
+        self.scratch[index].x =
+            (i64::from(x) + offset[0]).clamp(-2 * i64::from(MAX_PX), MAX_PX.into()) as i32;
+        self.scratch[index].y =
+            (i64::from(y) + offset[1]).clamp(-2 * i64::from(MAX_PX), MAX_PX.into()) as i32;
     }
 
     fn read_offset_block(&self, index: usize, base: [i32; 2]) -> [i64; 2] {
@@ -6376,6 +6405,7 @@ impl ElementSink for &mut LayoutSolver {
         let mask = record.first().copied().unwrap_or(0);
         self.frame.awaits_cq_nodes |= (mask & EXT_CQ_LERP) != 0;
         self.frame.has_cursor_hints |= (mask & EXT_CURSOR_MASK) != 0;
+        self.frame.has_flow_offsets |= (mask & EXT_OFFSET) != 0;
         let ext_idx = (self.frame.ext_words.len() - record.len()) as u32 + 1;
         self.frame.ext_index.insert(record, ext_idx);
         ext_idx
@@ -7076,6 +7106,7 @@ struct Pass0Visitor<'a> {
     awaits_cq_nodes    : bool,
     has_cursor_hints   : bool,
     has_fit_content    : bool,
+    has_flow_offsets   : bool,
 }
 
 impl ElementVisitor for Pass0Visitor<'_> {
@@ -7117,11 +7148,12 @@ impl ElementVisitor for Pass0Visitor<'_> {
                 return Err(LayoutError::InvalidElementExt { index });
             };
             let mask = record.mask;
-            // @SECURITY An offset moves an overlay or holds a sticky element inside its edge, so an element in the flow with an
-            // offset fails the frame
             if (mask & EXT_OFFSET) != 0 && (elem.layout_flags & PLACEMENT_MASK) == 0 {
-                cold_path();
-                return Err(LayoutError::InvalidElementExt { index });
+                if index == 0 {
+                    cold_path();
+                    return Err(LayoutError::InvalidElementExt { index });
+                }
+                self.has_flow_offsets = true;
             }
             // @PERF A record with a lengths block, a cursor hint, a virtual block or an image block is checked inside the
             // branch of the sizing block, so a record with paints only passes one test here, as it did before the lengths

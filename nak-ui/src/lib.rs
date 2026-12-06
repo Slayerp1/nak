@@ -845,6 +845,22 @@ impl<S: ElementSink> Ui<S> {
         self.current_parent = parent;
     }
 
+    /// Writes a standalone `icon::*` glyph (`ICON_FONT_SIZE` pixels, `theme.text_muted`, brightening to `theme.text` on
+    /// hover) with a Host-managed tooltip carrying `text`. Unlike [`Ui::icon_button`], it draws no button box or
+    /// pointer cursor and takes neither clicks nor keyboard focus. Any character outside `icon::*` writes an empty
+    /// anchor.
+    pub fn icon_tooltip(&mut self, icon: char, text: impl TextSource) {
+        let theme = self.theme;
+        let style = Style::new()
+            .font_size(ICON_FONT_SIZE)
+            .text_color(theme.text_muted)
+            .no_select()
+            .takes_pointer()
+            .hover(Paint::new().text_color(theme.text));
+        self.text(style, icon_text(icon));
+        self.tooltip(text);
+    }
+
     /// Emits a top-layer panel (`id`) anchored 4 pixels below the preceding sibling (or parent container if called first,
     /// matching `tooltip`), aligned to its start edge, and populates it with `children`. The Host automatically flips it
     /// above or clamps it inside the View when space is tight, and emits `EVENT_DISMISSED` for `id` on an outside press
@@ -2972,19 +2988,21 @@ impl Style {
         self.to_ext().grow_h(weight)
     }
 
-    /// Offsets an overlay or top layer by `x` logical pixels right and `y` pixels down from its anchor position (negative
-    /// values move left or up). When a top layer flips to the opposite side, the offset along the flipped axis is negated.
-    /// On a sticky element, `x` and `y` inset it from the edges it sticks to (so `offset(0, 12)` with `anchor_bottom`
-    /// pins it 12 pixels above the bottom).
+    /// Offsets an element by `x` logical pixels right and `y` pixels down (negative values move left or up). On an
+    /// overlay or top layer, the offset is relative to its anchor position (flipping a top layer negates the flipped
+    /// axis). On a sticky element, `x` and `y` inset it from the edges it sticks to (so `offset(0, 12)` with
+    /// `anchor_bottom` pins it 12 pixels above the bottom). On a normal-flow child, the offset shifts the placed box
+    /// and its subtree without moving siblings or scroll bounds.
     ///
-    /// Pass 0 rejects offsets on normal flow elements or values outside `±(1 << 29)` pixels (`InvalidElementExt`).
+    /// Pass 0 rejects offsets on the root element or values outside `±(1 << 29)` pixels (`InvalidElementExt`).
     pub const fn offset(self, x: i32, y: i32) -> Style<Ext> {
         self.to_ext().offset(x, y)
     }
 
-    /// Offsets an overlay or top layer by `x` thousandths of its parent's inner width and `y` thousandths of its parent's
-    /// inner height (`-10_000..=10_000`). On a sticky element, thousandths are relative to the sticky scroll container's
-    /// content box. Flipping a top layer negates the offset along the flipped axis.
+    /// Offsets an element by `x` and `y` thousandths (`-10_000..=10_000`). On an overlay or top layer, thousandths are
+    /// relative to the parent's inner size. On a sticky element, thousandths are relative to the sticky scroll
+    /// container's content box. On a normal-flow child, thousandths are relative to the element's own solved width and
+    /// height (like CSS `transform: translate(%)`), shifting its placed box and subtree without moving siblings.
     pub const fn offset_permille(self, x: i32, y: i32) -> Style<Ext> {
         self.to_ext().offset_permille(x, y)
     }
@@ -4260,7 +4278,7 @@ pub const fn slider_permille_from_key(current: u16, event: &KeyEvent) -> Option<
 
 /// The records of the ext table of one frame by a hash of their words, so the search for an equal record compares only
 /// the records whose hash lands on the same slots, at any size of the table. A sink keeps one and calls `clear` when a
-/// frame starts. A record with `EXT_OFFSET` moves one overlay or holds one sticky element, a record with
+/// frame starts. A record with `EXT_OFFSET` moves one element or holds one sticky element, a record with
 /// `EXT_VIRTUAL_LIST` holds a window that changes in every frame that moves it, and a record with `EXT_MORE` holds the
 /// copied target of one link, so the index skips each of them and a sink writes them again for every element.
 pub struct ExtIndex {
@@ -4877,11 +4895,14 @@ mod tests {
         fn mark_root(&mut self, _: u32) {}
     }
 
+    #[rustfmt::skip]
     struct TableSink {
-        table: [u32; 21],
-        len: usize,
-        requests: u32,
-        last_request: Sqe,
+        table        : [u32; 21],
+        len          : usize,
+        requests     : u32,
+        last_request : Sqe,
+        elements     : [UiElement; 8],
+        elem_count   : usize,
     }
 
     impl TableSink {
@@ -4891,6 +4912,8 @@ mod tests {
                 len: 0,
                 requests: 0,
                 last_request: Sqe::default(),
+                elements: [UiElement::default(); 8],
+                elem_count: 0,
             }
         }
     }
@@ -4898,12 +4921,19 @@ mod tests {
     impl ElementSink for TableSink {
         type Key = ();
 
-        fn write_element(&mut self, _: UiElement) -> bool {
+        fn write_element(&mut self, elem: UiElement) -> bool {
+            if self.elem_count < self.elements.len() {
+                self.elements[self.elem_count] = elem;
+            }
+            self.elem_count += 1;
             true
         }
 
-        fn read_element_link(&self, _: u32, _: u32) -> (u32, u32) {
-            (u32::MAX, 0)
+        fn read_element_link(&self, index: u32, _: u32) -> (u32, u32) {
+            self.elements
+                .get(index as usize)
+                .filter(|_| (index as usize) < self.elem_count)
+                .map_or((u32::MAX, 0), |elem| (elem.parent_idx, elem.layout_flags))
         }
 
         fn write_text(&mut self, _: &mut UiElement, _: &str) -> bool {
@@ -5531,6 +5561,30 @@ mod tests {
             assert_eq!([chars.next(), chars.next()], [Some(ch), None]);
         }
         assert_eq!(icon_text('a'), "");
+    }
+
+    #[test]
+    fn icon_tooltip_emits_passive_icon_anchor_with_hover_tooltip() {
+        let frame = FrameContext::default();
+        let mut ui = Ui::new(TableSink::new(), &frame);
+        ui.container(Style::new(), |ui| {
+            ui.icon_tooltip(icon::INFO, "Explains the bot.");
+        });
+        assert!(!ui.has_overflowed());
+        assert_eq!(ui.sink.elem_count, 3);
+        let anchor = &ui.sink.elements[1];
+        let tip = &ui.sink.elements[2];
+        assert_eq!(anchor.id, 0);
+        assert_eq!(anchor.font_size, ICON_FONT_SIZE);
+        assert_ne!(anchor.a11y_flags & A11Y_TAKES_POINTER, 0);
+        assert_ne!(anchor.layout_flags & LAYOUT_NO_SELECT, 0);
+        assert_ne!(anchor.ext_idx, 0);
+        assert_eq!(
+            ui.sink.table[anchor.ext_idx as usize - 1] & EXT_CURSOR_MASK,
+            0
+        );
+        assert_eq!(tip.parent_idx, 1);
+        assert_eq!(tip.role, ROLE_TOOLTIP);
     }
 
     // Catches an index that a guest keeps in `.data`, which happens once a field of the `new` of `ExtIndex` is other than 0

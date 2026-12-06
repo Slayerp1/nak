@@ -182,7 +182,7 @@ Window resizes, wheel scrolling, and regular mouse movement do **not** run your 
 
 ### Popups, tooltips, and controls
 
-- **Tooltips and truncation:** Call `ui.tooltip("Save")` after a widget (or first inside a container) for Host-managed hover/focus tooltips with zero guest renders. `ellipsis()` truncates overflowing text with `…`, and `tooltip_when_cut()` adds an automatic tooltip whenever text is truncated.
+- **Tooltips and truncation:** Call `ui.tooltip("Save")` after a widget (or first inside a container) for Host-managed hover/focus tooltips with zero guest renders, or `ui.icon_tooltip(icon::INFO, "...")` for a standalone info icon with an attached tooltip. `ellipsis()` truncates overflowing text with `…`, and `tooltip_when_cut()` adds an automatic tooltip whenever text is truncated.
 - **Popovers, menus, and modals:** `ui.popover`, `ui.dropdown`, `ui.select`, `ui.context_menu`, and `ui.modal` render in the top layer with automatic flipping, clamping, arrow-key navigation, and dismissal via outside click or `Esc` (`frame.dismissed(ID)`). See the `Popups` card in [`showcase`](showcase/src/main.rs).
 - **Built-in controls:** `ui.button`, `ui.button_state` (`Busy`/`Success`), `ui.checkbox`, `ui.toggle`, `ui.radio`, `ui.choice`, `ui.disclosure`, `ui.link`, `ui.slider` (with `frame.update_slider`), `ui.slider_steps` (a list of numbers with `.labels(&[..])`, with `frame.update_slider_steps`), and `ui.text_field` / `ui.text_area` (with `.password()` masking and built-in `Ctrl+Z` / `Ctrl+Y` undo/redo). See [`showcase`](showcase/src/main.rs).
 - **Cursors and drag handles:** `cursor(Cursor::...)` sets the hover cursor, and `draggable()` captures pointer moves, releases, and cancels without triggering text selection. `ui.resize_edge_x`, `resize_edge_y`, and `resize_corner` provide ready-made resize grips (see [`fluid`](fluid/src/main.rs)).
@@ -218,7 +218,7 @@ Window resizes, wheel scrolling, and regular mouse movement do **not** run your 
 
 ### Timers, raw input, and titles
 
-- **Animations:** Call `ui.request_redraw()` each frame while animating, and drive motion from `frame.timestamp_us()`.
+- **Animations:** Call `ui.request_redraw()` each frame while animating, and drive motion from `frame.timestamp_us()`. Use `Style::offset(dx, dy)` or `offset_permille(dx, dy)` to shake or slide an element and its subtree without moving siblings.
 - **Scheduled wakes:** Call `ui.request_redraw_at(ts)` for a one-shot frame while the tab is visible, or `ui.request_wake_at(ts)` to keep ticking even while the tab is hidden (check `frame.is_hidden()` to skip building UI while hidden, as in [`clock`](clock/src/main.rs)).
 - **Game / canvas input:** Call `ui.request_capture()` to lock and capture keyboard and mouse input on a click in the pane (or on `Enter` when no control or text field is focused), then read events via `frame.events()` and check held keys with `frame.is_scancode_down(key::W)`.
 - **Dynamic titles:** Call `ui.title("Inbox (3)")` (or `ui.title_copy(&buf)`) to change the tab and window title for the current frame, overriding the default title set in `nak_main!`.

@@ -143,7 +143,10 @@ impl LayoutSolver {
             position += 1;
             let rect = self.read_box(index);
             let flags = elem.layout_flags;
-            if (flags & PLACEMENT_MASK) != 0 || !meets_port(rect, port) {
+            if (flags & PLACEMENT_MASK) != 0
+                || self.frame.has_flow_offset(index)
+                || !meets_port(rect, port)
+            {
                 position = skip_visible_subtree(elements, visible, position, index);
                 continue;
             }
@@ -170,7 +173,10 @@ impl LayoutSolver {
             let elem = &elements[index];
             let rect = self.read_box(index);
             let flags = elem.layout_flags;
-            if (flags & PLACEMENT_MASK) != 0 || !meets_port(rect, port) {
+            if (flags & PLACEMENT_MASK) != 0
+                || self.frame.has_flow_offset(index)
+                || !meets_port(rect, port)
+            {
                 index = self.find_next_in_walk(index, false, bound);
                 continue;
             }
@@ -225,10 +231,16 @@ impl LayoutSolver {
         let mut index = container + 1;
         while index < elements.len() && elements[index].parent_idx as usize >= container {
             let flags = elements[index].layout_flags;
-            if (flags & (PLACEMENT_MASK | HOST_HIDDEN)) == 0 && elements[index].id == anchor.id {
+            let has_flow_offset = self.frame.has_flow_offset(index);
+            if (flags & (PLACEMENT_MASK | HOST_HIDDEN)) == 0
+                && !has_flow_offset
+                && elements[index].id == anchor.id
+            {
                 return Some(index);
             }
-            index = if (flags & (PLACEMENT_MASK | LAYOUT_SCROLL_Y | HOST_HIDDEN)) != 0 {
+            index = if (flags & (PLACEMENT_MASK | LAYOUT_SCROLL_Y | HOST_HIDDEN)) != 0
+                || has_flow_offset
+            {
                 find_subtree_end(elements, index)
             } else {
                 index + 1
@@ -241,12 +253,15 @@ impl LayoutSolver {
         let elements = self.frame.elements();
         if index <= container
             || (elements[index].layout_flags & (PLACEMENT_MASK | HOST_HIDDEN)) != 0
+            || self.frame.has_flow_offset(index)
         {
             return false;
         }
         let mut at = elements[index].parent_idx as usize;
         while at > container {
-            if (elements[at].layout_flags & (PLACEMENT_MASK | LAYOUT_SCROLL_Y)) != 0 {
+            if (elements[at].layout_flags & (PLACEMENT_MASK | LAYOUT_SCROLL_Y)) != 0
+                || self.frame.has_flow_offset(at)
+            {
                 return false;
             }
             at = elements[at].parent_idx as usize;

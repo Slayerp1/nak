@@ -15647,3 +15647,116 @@ fn a_status_label_hides_in_a_capped_row_that_an_outer_walk_rolled_back() {
     assert!(solver.get_node_clip(label).is_empty());
     assert_resized_solve_matches_a_new_solver(write, &[900, 350, 600], 350);
 }
+
+#[test]
+fn flow_offset_shifts_box_and_subtree_without_moving_siblings_or_double_offsetting_overlays() {
+    const SHIFTED: u64 = id("flow_shifted");
+    const CHILD: u64 = id("flow_child");
+    const SIBLING: u64 = id("flow_sibling");
+    const PERMILLE: u64 = id("flow_permille");
+    const OVERLAY: u64 = id("flow_overlay");
+
+    let write = |solver: &mut LayoutSolver| {
+        solver
+            .begin_host_frame(0)
+            .container(Style::new().col(), |ui| {
+                ui.container(Style::new().w(100).h(40).offset(10, -4).id(SHIFTED), |ui| {
+                    ui.element(Style::new().w(20).h(10).id(CHILD));
+                });
+                ui.element(Style::new().w(100).h(30).id(SIBLING));
+                ui.element(
+                    Style::new()
+                        .w(80)
+                        .h(40)
+                        .offset_permille(500, -250)
+                        .id(PERMILLE),
+                );
+                ui.element(Style::new().overlay().w(20).h(20).offset(7, 9).id(OVERLAY));
+            });
+    };
+
+    let mut solver = LayoutSolver::new();
+    write(&mut solver);
+    solve_at(&mut solver, 400, 300);
+
+    let rect_of = |solver: &LayoutSolver, target: u64| {
+        let n = solver.scratch[find_element(solver, target)];
+        [n.x, n.y, n.w, n.h]
+    };
+
+    assert_eq!(rect_of(&solver, SHIFTED), [10, -4, 100, 40]);
+    assert_eq!(rect_of(&solver, CHILD), [10, -4, 20, 10]);
+    assert_eq!(rect_of(&solver, SIBLING), [0, 40, 100, 30]);
+    assert_eq!(rect_of(&solver, PERMILLE), [40, 60, 80, 40]);
+    assert_eq!(rect_of(&solver, OVERLAY), [7, 9, 20, 20]);
+    assert_resized_solve_matches_a_new_solver(write, &[400, 250, 500], 300);
+
+    let mut arena = TestArena::new();
+    arena.write_ext_table(&[EXT_OFFSET, 10, 0]);
+    let used = FRAME_ELEMENTS_OFFSET + 2 * size_of::<UiElement>() as u32;
+    let bad_root = UiElement {
+        parent_idx: u32::MAX,
+        ext_idx: 1,
+        ..Default::default()
+    };
+    let ok_root = UiElement {
+        parent_idx: u32::MAX,
+        ..Default::default()
+    };
+    let ok_child = UiElement {
+        parent_idx: 0,
+        ext_idx: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        arena.capture(&mut solver, &[bad_root], used),
+        Err(LayoutError::InvalidElementExt { index: 0 })
+    );
+    assert_eq!(
+        arena.capture(&mut solver, &[ok_root, ok_child], used),
+        Ok(())
+    );
+    assert!(solver.frame.has_flow_offsets);
+}
+
+#[test]
+fn flow_offset_subtree_is_skipped_by_scroll_anchoring_even_after_starting_to_move() {
+    const LIST: u64 = id("shake_list");
+    const ROW_0: u64 = id("shake_row_0");
+    const ROW_1: u64 = id("shake_row_1");
+    const ROW_2: u64 = id("shake_row_2");
+
+    let write = |solver: &mut LayoutSolver, dy: i32| {
+        solver.begin_host_frame(0).container(
+            Style::new().col().w(200).h(120).scroll_y().id(LIST),
+            |ui| {
+                ui.element(Style::new().w(180).h(40).id(ROW_0));
+                let row1 = if dy == 0 {
+                    Style::new().col().w(180).h(40).id(ROW_1).to_ext()
+                } else {
+                    Style::new().col().w(180).h(40).offset(0, dy).id(ROW_1)
+                };
+                ui.container(row1, |ui| {
+                    ui.text_field_copy(Style::new().w(120).h(24).id(FIELD), "12");
+                });
+                ui.element(Style::new().w(180).h(40).id(ROW_2));
+                for k in 0..8 {
+                    ui.element(Style::new().w(180).h(40).id(item_id("shake_tail", k)));
+                }
+            },
+        );
+    };
+
+    let mut solver = LayoutSolver::new();
+    let mut scrolls = ScrollStates::default();
+    write(&mut solver, 0);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert!(scrolls.scroll_to(Scrollbar::vertical(LIST), 40));
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert_eq!(find_anchor(&solver, LIST).id, ROW_1);
+
+    write(&mut solver, 6);
+    solve_and_keep(&mut solver, &mut scrolls, Some(FOCUS_AT_START));
+    assert_eq!(scrolls.find_offset(LIST), [0, 40]);
+    assert_eq!(find_anchor(&solver, LIST).id, ROW_2);
+}

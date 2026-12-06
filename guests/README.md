@@ -30,6 +30,8 @@ Each learning example is a single short Rust file designed to be read from top t
 - [`fluid`](fluid/src/main.rs): fluid lengths on panes you resize with drag handles, a sidebar, and nested tracks.
 - [`responsive`](responsive/src/main.rs): one page that adapts with layout modes, fluid lengths and viewport ranges.
 
+Two full-stack networked apps with their server backends live in [`../guests-fullstack/`](../guests-fullstack): [`studio`](../guests-fullstack/studio/README.md) (shared live stream studio with a Rust server embedding `nakd::Router`) and [`gallery`](../guests-fullstack/gallery/README.md) (photo gallery with live comments and reactions over a Python 3 `nakd --upstream` backend).
+
 The workspace also includes [`dashboard`](dashboard/src/main.rs) (large scrollable layout benchmark), [`doom`](doom) (a C port of DOOM running in the same sandbox), and fault/stress tests ([`stress`](stress/src/main.rs), [`hang`](hang/src/main.rs)). [`plain_rust`](plain_rust/src/bin) writes the same cards inline and through plain helpers, as two binaries for a gate test. [`pictures`](pictures/src/bin) draws 500 pictures by path and by bytes, as two binaries for a measure row. [`requests`](requests/src/main.rs) reads two queries and a stream of messages and sends one action for a test against a `nakd` router.
 
 ## Creating an App

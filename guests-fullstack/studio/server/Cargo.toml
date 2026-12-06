@@ -1,0 +1,19 @@
+[package]
+name = "studio-server"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[[bin]]
+name = "studio-server"
+path = "src/main.rs"
+
+[dependencies]
+nakd = { path = "../../../nakd" }
+
+[profile.release]
+opt-level = 3
+panic = "unwind"
+
+[workspace]

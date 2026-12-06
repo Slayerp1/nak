@@ -115,6 +115,7 @@ cargo doc --no-deps -p nak-sdk -p nak-ui -p nak-abi -p nakd --open
 | [`nak-ui`](./nak-ui) | Immediate-mode UI builder and widgets shared by apps and the client shell. |
 | [`nak-abi`](./nak-abi) | Shared binary format, `nak/1` wire contract, and delegation types between host, daemon, and apps. |
 | [`guests`](./guests) | Separate Cargo workspace of example apps (`hello`, `counter`, `form`, `animation`, `clock`, `keys`, `showcase`, `fluid`, `responsive`, `requests`, `pictures`, `plain_rust`, `dashboard`, `doom`, and stress tests). |
+| [`guests-fullstack`](./guests-fullstack) | Standalone full-stack networked apps with their server backends ([`studio`](./guests-fullstack/studio) on `nakd::Router` and [`gallery`](./guests-fullstack/gallery) on `nakd --upstream`). |
 
 ## Compatibility
 

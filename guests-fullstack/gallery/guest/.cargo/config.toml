@@ -1,0 +1,12 @@
+[build]
+target = "riscv32im-unknown-none-elf"
+
+[target.riscv32im-unknown-none-elf]
+rustflags = [
+    "-C", "link-arg=-Tlink.x",
+    "-C", "llvm-args=-max-store-memset=16",
+    "-C", "llvm-args=-max-store-memcpy=16",
+    # Uncomment for high-element-count apps with tight hot loops (thousands of elements per frame).
+    # Keeps plain `&mut Ui` helpers inlined in registers, at the cost of ~30% larger `.nak` binaries.
+    # "-C", "llvm-args=-inline-threshold=2000",
+]

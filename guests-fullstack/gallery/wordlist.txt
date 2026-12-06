@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Word list of the gallery comment filter. The backend and the guest both read this file.
+# A line under [words] is a blocked word. A trailing * blocks every word that starts with it.
+# A line under [tlds] is a top-level domain, so a token like example.com counts as a link.
+# Lines starting with # and empty lines are skipped.
+# Add your own words under [words] on deployment.
+
+[words]
+badword*
+forbiddenword*
+meanie*
+naughty*
+poopyhead*
+verybadword*
+
+[tlds]
+ai
+app
+biz
+ca
+cn
+co
+com
+de
+dev
+es
+eu
+fr
+gg
+gov
+gr
+info
+io
+it
+jp
+ly
+me
+net
+nl
+org
+ru
+shop
+site
+tv
+uk
+us
+xyz

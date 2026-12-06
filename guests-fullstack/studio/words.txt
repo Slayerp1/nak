@@ -1,0 +1,13 @@
+# Word list of the shared stream studio text filter.
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# One word per line, lower case. A line ending in * matches every word that starts with it.
+# The filter maps look-alike characters (0 to o, 1 to i, 3 to e, 4 to a, 5 to s, 7 to t, @ to a, $ to s)
+# and stretched letters (baaad) before it compares, and joins spaced single letters (b a d).
+# Add your own words on deployment.
+badword*
+forbiddenword*
+meanie*
+naughty*
+poopyhead*
+verybadword*

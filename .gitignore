@@ -1,6 +1,12 @@
 /target
 /guests/target
 /guests/doom/target
+/guests-fullstack/studio/guest/target
+/guests-fullstack/studio/server/target
+/guests-fullstack/studio/state
+/guests-fullstack/gallery/guest/target
+/guests-fullstack/gallery/data
+/guests-fullstack/gallery/site
 /fuzz/target
 /fuzz/artifacts
 /fuzz/corpus

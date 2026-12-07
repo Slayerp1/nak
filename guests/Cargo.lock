@@ -44,6 +44,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "crash"
+version = "0.1.0"
+dependencies = [
+ "nak-sdk",
+]
+
+[[package]]
 name = "dashboard"
 version = "0.1.0"
 dependencies = [

@@ -248,6 +248,7 @@ pub struct Shell {
     pins                   : PinStore,
     loads                  : Receiver<LoadResult>,
     pending_external       : Option<PendingExternal>,
+    held_address           : Option<RemoteAddress>,
     external_sender        : Sender<ExternalFailure>,
     external_failures      : Receiver<ExternalFailure>,
     shown_address_preview  : Option<AddressPreview>,
@@ -325,6 +326,7 @@ impl Shell {
             pins: PinStore::new(None, Arc::clone(&wake)),
             loads,
             pending_external: None,
+            held_address: None,
             external_sender,
             external_failures,
             shown_address_preview: None,
@@ -432,6 +434,10 @@ impl Shell {
     pub fn set_settings(&mut self, settings: SettingsState) {
         self.settings = settings;
         self.follow_data_dir();
+    }
+
+    pub fn hold_address(&mut self, remote: RemoteAddress) {
+        self.held_address = Some(remote);
     }
 
     pub fn start_frame_log(&mut self) {
@@ -3274,7 +3280,7 @@ impl Shell {
                 self.get_view_mut(index).input.pressed_id = clicked_id;
                 let focus_id = self.find_press_focus(index, clicked_id);
                 self.get_view_mut(index).set_keyboard_focus(focus_id);
-                self.apply_settings_action(action);
+                self.apply_settings_action(index, action, window_w, window_h);
                 return;
             }
             if clicked_id == OPEN_KEYBOARD_SHORTCUTS && self.get_view(index).is_home_page() {
@@ -4027,7 +4033,7 @@ impl Shell {
 
     // The store of saved keys writes what it holds before a move, so a late write does not land in the old folder and
     // make a nak-data folder there again
-    fn apply_settings_action(&mut self, action: SettingsAction) {
+    fn apply_settings_action(&mut self, index: usize, action: SettingsAction, window_w: u32, window_h: u32) {
         let needs_store_written_first = matches!(
             action,
             SettingsAction::MoveDataDir
@@ -4041,6 +4047,12 @@ impl Shell {
         self.settings.apply_action(action);
         self.follow_data_dir();
         self.rebuild_from_settings();
+        if self.settings.held_data_dir.is_none()
+            && let Some(remote) = self.held_address.take()
+        {
+            let address = ViewAddress::Guest(GuestAddress::Remote(remote)).into();
+            self.load_address(index, address, HistoryWrite::Replace, false, window_w, window_h);
+        }
     }
 
     // A new data folder gets a new store of saved keys, so the keys of the old folder do not reach it, and the crash
@@ -4629,7 +4641,7 @@ impl Shell {
         if view.reads_settings()
             && let Some(action) = find_settings_action(id, &self.settings.values)
         {
-            self.apply_settings_action(action);
+            self.apply_settings_action(index, action, window_w, window_h);
             return true;
         }
         if view.is_settings_page() {

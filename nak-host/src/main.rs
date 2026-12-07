@@ -49,7 +49,10 @@ use nak_abi::RELEASE_DATE;
 use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 use winit::event_loop::EventLoop;
 
-use crate::data_dir::{CRASHES_DIR_NAME, DATA_DIR_VARIABLE, DataDir, find_data_dir, find_move_target};
+use crate::data_dir::{
+    CRASHES_DIR_NAME, DATA_DIR_VARIABLE, DataDir, DataDirSignals, find_data_dir, find_move_target,
+    read_data_dir_signals,
+};
 use crate::frame_log::format_frame_log;
 use crate::net::{NetClient, WakeProxy};
 use crate::os::install::{InstallChoices, Installation, find_installed_exe, read_installation};
@@ -59,7 +62,7 @@ use crate::pins::PinStore;
 use crate::renderer::{RendererError, VulkanBase};
 use crate::scale::{MAX_SCALE_PERMILLE, MIN_SCALE_PERMILLE};
 use crate::screenshot::{DEFAULT_PAGE_SIZE, PageSize, wait_for_load, write_screenshot};
-use crate::settings::{FirstRun, Settings, SettingsState, write_first_run_answer};
+use crate::settings::{FirstRun, HeldDataDir, Settings, SettingsState, write_first_run_answer};
 use crate::shell::Shell;
 use crate::typed_address::{make_absolute, parse_command_line_address};
 use crate::view::history::ViewAddress;
@@ -127,11 +130,15 @@ fn main() -> ExitCode {
             answer_first_run_for(exe.as_deref().and_then(Path::parent))
         }),
         Ok(Action::Unregister) => os::associations::unregister(),
-        Ok(Action::Install) => os::install::install(InstallChoices {
-            adds_shortcut: true,
-            registers: true,
-        })
-        .and_then(|()| answer_first_run_for(None)),
+        Ok(Action::Install) => {
+            let choices = InstallChoices {
+                adds_shortcut: true,
+                registers: true,
+            };
+            let portable = resolve_data_dir(None).filter(|dir| dir.is_portable() && find_held_signals(dir).is_none());
+            let portable = portable.as_ref().map(|dir| dir.path.as_path());
+            os::install::install(choices, portable).and_then(|()| answer_first_run_for(None))
+        }
         Ok(Action::Uninstall) => os::install::uninstall(),
         Ok(Action::Open(options)) => {
             // @SAFETY No other thread exists yet, so the environment writes inside prepare race no reader
@@ -172,13 +179,23 @@ fn run(mut options: Options, has_display_filter: bool, mut timer: StartupTimer) 
     if let Some(png_path) = &options.screenshot {
         return run_screenshot(&options, address, png_path, has_display_filter, timer);
     }
-    let (mut shell, resolved_dir) = match address {
-        None => (Shell::new(View::from_page(HostPage::Home)), None),
-        Some(ViewAddress::Page(page)) => (Shell::new(View::from_page(page)), None),
-        Some(ViewAddress::Guest(GuestAddress::File { path, .. })) => (Shell::new(open_guest(&path, &mut timer)?), None),
+    // A nak:// address loads against the saved keys at once, so only its folder is decided before the Vulkan worker starts
+    let mut early_dir = None;
+    let mut shell = match address {
+        None => Shell::new(View::from_page(HostPage::Home)),
+        Some(ViewAddress::Page(page)) => Shell::new(View::from_page(page)),
+        Some(ViewAddress::Guest(GuestAddress::File { path, .. })) => Shell::new(open_guest(&path, &mut timer)?),
         Some(ViewAddress::Guest(GuestAddress::Remote(remote))) => {
-            let data_dir = resolve_data_dir(options.data_dir.as_deref());
-            (Shell::open_remote(remote, data_dir.as_ref()), Some(data_dir))
+            let window_dir = resolve_window_data_dir(options.data_dir.as_deref());
+            let shell = if window_dir.held.is_some() {
+                let mut shell = Shell::new(View::from_page(HostPage::Home));
+                shell.hold_address(remote);
+                shell
+            } else {
+                Shell::open_remote(remote, window_dir.data_dir.as_ref())
+            };
+            early_dir = Some(window_dir);
+            shell
         }
     };
 
@@ -206,25 +223,32 @@ fn run(mut options: Options, has_display_filter: bool, mut timer: StartupTimer) 
             return Err(format!("cannot open the event loop: {error}"));
         }
     };
-    let data_dir = resolved_dir.unwrap_or_else(|| resolve_data_dir(options.data_dir.as_deref()));
+    let WindowDataDir { data_dir, held } =
+        early_dir.unwrap_or_else(|| resolve_window_data_dir(options.data_dir.as_deref()));
     let exe = env::current_exe().ok();
     let data_home = os::files::find_data_home().ok();
     let is_installed = matches!(read_installation(), Installation::ThisCopy { .. });
     // An uninstall removes the folder of the installed copy, so its data does not move there
     let exe_dir = exe.as_deref().and_then(Path::parent).filter(|_| !is_installed);
-    let move_target = (data_dir.as_ref()).and_then(|dir| find_move_target(dir, exe_dir, data_home.as_deref()));
+    let find_target = |dir: &DataDir| find_move_target(dir, exe_dir, data_home.as_deref());
+    let move_target = data_dir.as_ref().and_then(find_target);
     let mut settings = read_settings(data_dir);
     settings.uses_system = true;
     settings.move_target = move_target;
     // The installed copy is the answer, and a run that measures itself stays comparable with the runs before the question
     let measures = options.measure_startup || options.measure_resize;
-    if !is_installed && !measures && !settings.is_first_run_answered() {
-        let is_named = (settings.data_dir.as_ref()).map(DataDir::is_named);
-        settings.first_run = is_named.and_then(|is_named| {
-            let install_dir = find_installed_exe().ok()?.parent()?.to_path_buf();
-            let install_data_dir = find_install_data_dir(data_home.as_deref())?;
-            Some(FirstRun::new(install_dir, install_data_dir, is_named))
-        });
+    let offer_first_run = |data_dir: Option<&DataDir>| {
+        let is_named = data_dir.filter(|_| !is_installed && !measures)?.is_named();
+        let install_dir = find_installed_exe().ok()?.parent()?.to_path_buf();
+        let install_data_dir = find_install_data_dir(data_home.as_deref())?;
+        Some(FirstRun::new(install_dir, install_data_dir, is_named))
+    };
+    if let Some(mut held) = held {
+        held.first_run = offer_first_run(Some(&held.data_dir));
+        held.move_target = find_target(&held.data_dir);
+        settings.held_data_dir = Some(held);
+    } else if !settings.is_first_run_answered() {
+        settings.first_run = offer_first_run(settings.data_dir.as_ref());
     }
     shell.set_settings(settings);
     shell.install_wake(event_loop.create_proxy());
@@ -258,7 +282,7 @@ fn run_screenshot(
 ) -> Result<(), String> {
     let (load_sender, loads) = mpsc::channel();
     let net = NetClient::new(load_sender, WakeProxy::default());
-    let data_dir = resolve_data_dir(options.data_dir.as_deref());
+    let WindowDataDir { data_dir, .. } = resolve_window_data_dir(options.data_dir.as_deref());
     let dir = data_dir.as_ref().map(|dir| dir.path.clone());
     let mut pins = PinStore::new(dir, WakeProxy::default());
     let mut view = match address {
@@ -301,16 +325,37 @@ fn create_vulkan_base(
 fn resolve_data_dir(flag: Option<&Path>) -> Option<DataDir> {
     let exe = env::current_exe().ok();
     let data_home = os::files::find_data_home().ok();
-    let data_dir = find_data_dir(
+    find_data_dir(
         flag,
         env::var_os(DATA_DIR_VARIABLE).as_deref(),
         exe.as_deref().and_then(Path::parent),
         data_home.as_deref(),
-    );
+    )
+}
+
+// A nak-data folder this person did not make here reaches none of the settings, the saved keys and the crash reports
+// before the answer
+fn resolve_window_data_dir(flag: Option<&Path>) -> WindowDataDir {
+    let data_dir = resolve_data_dir(flag);
+    if let Some(signals) = data_dir.as_ref().and_then(find_held_signals) {
+        let held = data_dir.map(|data_dir| HeldDataDir {
+            data_dir,
+            signals,
+            move_target: None,
+            first_run: None,
+        });
+        return WindowDataDir { data_dir: None, held };
+    }
     if let Some(data_dir) = &data_dir {
         sandbox::set_crash_dir(data_dir.path.join(CRASHES_DIR_NAME));
     }
-    data_dir
+    WindowDataDir { data_dir, held: None }
+}
+
+// A folder named by --data-dir or NAK_DATA_DIR, and the default folder of the computer, are the choice of this person
+fn find_held_signals(data_dir: &DataDir) -> Option<DataDirSignals> {
+    let signals = data_dir.is_portable().then(|| read_data_dir_signals(&data_dir.path))?;
+    signals.raises_question().then_some(signals)
 }
 
 fn find_install_data_dir(data_home: Option<&Path>) -> Option<PathBuf> {
@@ -361,6 +406,11 @@ struct Options {
     screenshot       : Option<PathBuf>,
     page_size        : Option<PageSize>,
     scale_permille   : Option<u16>,
+}
+
+struct WindowDataDir {
+    data_dir: Option<DataDir>,
+    held: Option<HeldDataDir>,
 }
 
 enum Action {

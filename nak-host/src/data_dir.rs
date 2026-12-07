@@ -2,6 +2,7 @@
 //! atomic rename, and a reader always meets a whole file.
 #![forbid(unsafe_code)]
 
+use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Write};
@@ -9,7 +10,9 @@ use std::path::{self, Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use crate::os::files::{restrict_dir_to_owner, restrict_file_to_owner};
+use crate::os::files::{
+    FolderOwner, find_downloads_dir, find_marked_files, read_dir_owner, restrict_dir_to_owner, restrict_file_to_owner,
+};
 
 pub const DATA_DIR_VARIABLE: &str = "NAK_DATA_DIR";
 pub const CRASHES_DIR_NAME: &str = "crashes";
@@ -39,6 +42,30 @@ impl DataDir {
 
     pub fn is_named(&self) -> bool {
         self.source == FLAG_SOURCE || self.source == VARIABLE_SOURCE
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DownloadPlace {
+    Downloads,
+    Temporary,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataDirSignals {
+    pub owner: FolderOwner,
+    pub has_mark_of_web: bool,
+    pub place: Option<DownloadPlace>,
+}
+
+impl DataDirSignals {
+    pub fn raises_question(&self) -> bool {
+        self.asks_at_every_start() || self.has_mark_of_web
+    }
+
+    /// Only the Mark of the Web goes with the answer `Use this folder`.
+    pub fn asks_at_every_start(&self) -> bool {
+        matches!(self.owner, FolderOwner::OtherAccount(_)) || self.place.is_some()
     }
 }
 
@@ -113,6 +140,25 @@ pub fn is_unused_data_dir(dir: &Path) -> bool {
         Ok(entries) => entries.flatten().all(|entry| is_working_file(&entry.file_name())),
         Err(error) => error.kind() == ErrorKind::NotFound,
     }
+}
+
+pub fn read_data_dir_signals(dir: &Path) -> DataDirSignals {
+    DataDirSignals {
+        owner: read_dir_owner(dir),
+        has_mark_of_web: !find_marked_files(dir).is_empty(),
+        place: find_download_place(dir, find_downloads_dir().as_deref(), &env::temp_dir()),
+    }
+}
+
+/// Returns the first error after trying every file.
+pub fn remove_mark_of_web(dir: &Path) -> Result<(), String> {
+    let mut first_error = None;
+    for stream in find_marked_files(dir) {
+        if let Err(error) = fs::remove_file(&stream) {
+            first_error.get_or_insert_with(|| format_file_error("remove", &stream, &error));
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 /// Copies the files and folders of `from` into `to`, past the lock files and temporary files, and replaces a file of
@@ -205,6 +251,20 @@ pub(crate) fn lock_file(dir: &Path, file_name: &str) -> Result<File, String> {
     lock.lock()
         .map_err(|error| format_file_error("lock", &lock_path, &error))?;
     Ok(lock)
+}
+
+fn find_download_place(dir: &Path, downloads_dir: Option<&Path>, temporary_dir: &Path) -> Option<DownloadPlace> {
+    // A temporary folder can come as a short 8.3 name, which only the full path of both sides compares
+    let dir = canonicalize_or_keep(dir);
+    if downloads_dir.is_some_and(|downloads| dir.starts_with(canonicalize_or_keep(downloads))) {
+        return Some(DownloadPlace::Downloads);
+    }
+    dir.starts_with(canonicalize_or_keep(temporary_dir))
+        .then_some(DownloadPlace::Temporary)
+}
+
+fn canonicalize_or_keep(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn is_working_file(name: &OsStr) -> bool {
@@ -363,6 +423,89 @@ pub(crate) mod tests {
             fs::read_to_string(to.join("crashes/nak-crash-1-1.txt")).unwrap(),
             "report"
         );
+    }
+
+    // Catches a row of the table of the plan that asks when it should open, or the reverse
+    #[test]
+    fn another_account_a_download_and_a_folder_of_downloads_raise_the_question() {
+        let signals = |owner, has_mark_of_web, place| DataDirSignals {
+            owner,
+            has_mark_of_web,
+            place,
+        };
+        let other = || FolderOwner::OtherAccount("PC\\maria".to_owned());
+        let rows = vec![
+            (1, signals(FolderOwner::Person, false, None), false, false),
+            (2, signals(FolderOwner::Unreadable, false, None), false, false),
+            (3, signals(FolderOwner::UnknownAccount, false, None), false, false),
+            (4, signals(other(), false, None), true, true),
+            (6, signals(FolderOwner::Person, true, None), true, false),
+            (
+                7,
+                signals(FolderOwner::Person, false, Some(DownloadPlace::Downloads)),
+                true,
+                true,
+            ),
+            (
+                8,
+                signals(FolderOwner::Person, false, Some(DownloadPlace::Temporary)),
+                true,
+                true,
+            ),
+            (9, signals(other(), false, None), true, true),
+            (10, signals(FolderOwner::Person, false, None), false, false),
+        ];
+        #[cfg(windows)]
+        let rows = [
+            rows,
+            vec![(5, signals(FolderOwner::Administrators, false, None), false, false)],
+        ]
+        .concat();
+        for (row, signals, asks, asks_again) in rows {
+            assert_eq!(signals.raises_question(), asks, "row {row}");
+            assert_eq!(signals.asks_at_every_start(), asks_again, "row {row}");
+        }
+    }
+
+    #[test]
+    fn a_folder_inside_downloads_or_the_temporary_folder_is_a_place_of_downloads() {
+        let root = TempDir::create("data-dir-place");
+        let [downloads, temporary, home] = ["downloads", "temporary", "home"].map(|name| root.path.join(name));
+        let nested = downloads.join("nak").join("nak-data");
+        for dir in [&nested, &temporary.join("nak-data"), &home.join("nak-data")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let find = |dir: &Path, downloads: Option<&Path>| find_download_place(dir, downloads, &temporary);
+        assert_eq!(find(&nested, Some(&downloads)), Some(DownloadPlace::Downloads));
+        assert_eq!(
+            find(&temporary.join("nak-data"), Some(&downloads)),
+            Some(DownloadPlace::Temporary)
+        );
+        assert_eq!(find(&home.join("nak-data"), Some(&downloads)), None);
+        assert_eq!(find(&nested, None), None);
+    }
+
+    // Catches a read of the settings file only and a walk that skips subfolders
+    #[cfg(windows)]
+    #[test]
+    fn the_mark_of_the_web_on_any_file_of_the_folder_is_found_and_removed() {
+        let root = TempDir::create("data-dir-mark");
+        for marked in ["settings.cfg", "pins/known_origins.bin"] {
+            let dir = root.path.join(marked.replace(['/', '.'], "-"));
+            fs::create_dir_all(dir.join("pins")).unwrap();
+            fs::write(dir.join("crashes.txt"), "report").unwrap();
+            assert!(find_marked_files(&dir).is_empty());
+            fs::write(dir.join(marked), "data").unwrap();
+            fs::write(
+                format!("{}:Zone.Identifier", dir.join(marked).display()),
+                "[ZoneTransfer]",
+            )
+            .unwrap();
+            assert_eq!(find_marked_files(&dir).len(), 1, "{marked}");
+            remove_mark_of_web(&dir).unwrap();
+            assert!(find_marked_files(&dir).is_empty(), "{marked}");
+            assert_eq!(fs::read_to_string(dir.join(marked)).unwrap(), "data");
+        }
     }
 
     #[test]

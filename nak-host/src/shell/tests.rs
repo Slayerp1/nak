@@ -12,7 +12,7 @@ use super::ui::{BAR_PADDING_X, KEY_PANEL, VIEW_BAR, format_same_key};
 use super::*;
 use crate::console::LineKind;
 use crate::data_dir::tests::TempDir;
-use crate::data_dir::{find_data_dir, find_home_data_dir, find_move_target, find_portable_dir};
+use crate::data_dir::{DataDirSignals, find_data_dir, find_home_data_dir, find_move_target, find_portable_dir};
 use crate::encoded_images::tests::PNG;
 use crate::encoded_images::{DecodedLevels, EncodedId, decode_levels, parse_header};
 use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
@@ -27,7 +27,7 @@ use crate::measure::measure;
 use crate::net::test_support::{LocalServer, build_idle_client, build_recording_client};
 use crate::net::{CallResult, Fetched, FetchedBody, LoadError, LoadTimings, PublisherChain, RemoteLoad};
 use crate::os::clipboard::take_copied_text;
-use crate::os::files::take_opened_urls;
+use crate::os::files::{FolderOwner, take_opened_urls};
 use crate::pages::pick_key_colors;
 use crate::pins::tests::{KEY_A, PINNED_SECS, build_memory_pins, build_test_image, open_store, record};
 use crate::pins::{KeyStatus, PINS_FILE_NAME, SameKey};
@@ -50,7 +50,7 @@ use crate::scroll::{
     ScrollTarget, ScrollThumb, THUMB_HOT_FILL, THUMB_REST_FILL,
 };
 use crate::settings::tests::read_temp_settings;
-use crate::settings::{FirstRun, Settings, SettingsAction, SettingsState};
+use crate::settings::{FirstRun, HeldDataDir, Settings, SettingsAction, SettingsState};
 use crate::tooltip::TOOLTIP_DELAY;
 use crate::view::tests::{
     PUBLIC_ADDRESS, SentEvent, build_catalog_apps, build_fetched_app, build_fetched_body, build_fetched_image,
@@ -1543,6 +1543,37 @@ fn a_click_on_use_portable_closes_the_question_and_the_window_follows_the_nak_da
     assert!(shell.settings.first_run.is_none());
     assert!(!has_view_element(shell.get_view(0), backdrop));
     assert_eq!(shell.pins.dir(), Some(find_portable_dir(&program).as_path()));
+}
+
+// Catches a held address that loads before the answer or not after it, and a Start clean that takes the folder
+#[test]
+fn the_address_of_the_command_line_waits_for_the_answer_about_a_held_nak_data_folder() {
+    let root = TempDir::create("shell-held");
+    let program = root.path.join("program");
+    let portable = find_portable_dir(&program);
+    fs::create_dir_all(&portable).unwrap();
+    let planted = "default_search_url=nak://find.example/s\n";
+    fs::write(portable.join("settings.cfg"), planted).unwrap();
+    for (answer, folder) in [
+        ("held_data_dir_use", Some(portable.as_path())),
+        ("held_data_dir_start_clean", None),
+    ] {
+        let mut shell = open_held_data_dir(&program, &root.path.join("home"));
+        shell.render_opening_frame(1280, 800);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        assert!(!shell.get_view(0).has_pending_load(), "{answer}");
+        click_view_element(&mut shell, &mut buffers, id(answer));
+        buffers.draw(&mut shell);
+        assert!(shell.settings.held_data_dir.is_none(), "{answer}");
+        assert!(!has_view_element(shell.get_view(0), id("held_data_dir")), "{answer}");
+        assert_eq!(shell.pins.dir(), folder, "{answer}");
+        let data_dir = shell.settings.data_dir.as_ref().map(|data_dir| data_dir.path.as_path());
+        assert_eq!(data_dir, folder, "{answer}");
+        assert!(shell.get_view(0).has_pending_load(), "{answer}");
+        assert_eq!(shell.resolve_bar_text("?rust").is_ok(), folder.is_some(), "{answer}");
+    }
+    assert_eq!(fs::read_to_string(portable.join("settings.cfg")).unwrap(), planted);
 }
 
 // Catches a question whose buttons a short View hides below its edge, and a wheel that scrolls the home page under it
@@ -12423,6 +12454,28 @@ fn open_first_run(program: &Path, home: &Path) -> Shell {
     let (results, _) = mpsc::channel();
     shell.net = NetClient::idle(results, shell.clone_wake());
     shell.set_settings(settings);
+    shell
+}
+
+fn open_held_data_dir(program: &Path, home: &Path) -> Shell {
+    let data_dir = find_data_dir(None, None, Some(program), Some(home)).unwrap();
+    let mut settings = SettingsState::read(Settings::default(), None);
+    settings.held_data_dir = Some(HeldDataDir {
+        move_target: find_move_target(&data_dir, Some(program), Some(home)),
+        data_dir,
+        signals: DataDirSignals {
+            owner: FolderOwner::Person,
+            has_mark_of_web: true,
+            place: None,
+        },
+        first_run: None,
+    });
+    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    let (results, _) = mpsc::channel();
+    shell.net = NetClient::idle(results, shell.clone_wake());
+    shell.set_settings(settings);
+    let remote = RemoteAddress::parse("nak://127.0.0.1:1/hello").unwrap();
+    shell.hold_address(remote);
     shell
 }
 

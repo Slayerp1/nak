@@ -8,8 +8,8 @@ use std::mem;
 use std::path::{Path, PathBuf};
 
 use crate::data_dir::{
-    CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX, CRASHES_DIR_NAME, DataDir, FileStamp, copy_data_dir, create_data_dir,
-    format_file_error, is_unused_data_dir, set_data_dir_aside, update_atomically,
+    CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX, CRASHES_DIR_NAME, DataDir, DataDirSignals, FileStamp, copy_data_dir,
+    create_data_dir, format_file_error, is_unused_data_dir, remove_mark_of_web, set_data_dir_aside, update_atomically,
 };
 use crate::net::RemoteAddress;
 use crate::os::associations::{Registration, read_registration, register, unregister};
@@ -145,6 +145,8 @@ pub enum SettingsAction {
     TogglePortableRegisters,
     ChooseInstall,
     ChoosePortable,
+    UseHeldDataDir,
+    StartClean,
     OpenLatestCrashReport,
     OpenCrashReports,
     OpenDataDir,
@@ -193,6 +195,13 @@ impl FirstRun {
     }
 }
 
+pub struct HeldDataDir {
+    pub data_dir: DataDir,
+    pub signals: DataDirSignals,
+    pub move_target: Option<DataDir>,
+    pub first_run: Option<FirstRun>,
+}
+
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct SettingsState {
@@ -210,6 +219,7 @@ pub struct SettingsState {
     pub dragged_zoom    : Option<SettingsAction>,
     pub search_draft    : Option<SearchDraft>,
     pub first_run       : Option<FirstRun>,
+    pub held_data_dir   : Option<HeldDataDir>,
     os_defaults    : Settings,
     seen_file      : SeenFile,
     text           : String,
@@ -279,7 +289,7 @@ impl SettingsState {
                         adds_shortcut: true,
                         registers: true,
                     };
-                    self.error = install(choices).err();
+                    self.error = install(choices, self.find_portable_path()).err();
                     self.refresh_system();
                 }
             }
@@ -294,6 +304,8 @@ impl SettingsState {
             }
             SettingsAction::ChooseInstall => self.choose_install(),
             SettingsAction::ChoosePortable => self.choose_portable(),
+            SettingsAction::UseHeldDataDir => self.use_held_data_dir(),
+            SettingsAction::StartClean => self.held_data_dir = None,
             SettingsAction::OpenLatestCrashReport => {
                 if let Some(crashes) = &self.crashes {
                     self.error = open_in_shell(&crashes.latest).err();
@@ -506,7 +518,7 @@ impl SettingsState {
         };
         let mut installed = Ok(());
         if self.uses_system {
-            installed = install(choices);
+            installed = install(choices, self.find_portable_path());
             self.refresh_system();
         }
         match installed.and_then(|()| write_first_run_answer(&dir)) {
@@ -593,6 +605,21 @@ impl SettingsState {
         }
     }
 
+    // A mark that stays, on a volume that refuses the removal, asks again at the next start and keeps the folder in use now
+    fn use_held_data_dir(&mut self) {
+        let Some(held) = self.held_data_dir.take() else {
+            return;
+        };
+        let removed = remove_mark_of_web(&held.data_dir.path);
+        self.data_dir = Some(held.data_dir);
+        self.move_target = held.move_target;
+        self.error = self.read_file().err().or(removed.err());
+        self.scan_crash_reports();
+        if !self.is_first_run_answered() {
+            self.first_run = held.first_run;
+        }
+    }
+
     fn set_text(&mut self, text: String) {
         self.values = self.os_defaults.clone();
         self.invalid_values = apply_known_keys(&mut self.values, &split_lines(&text));
@@ -602,6 +629,12 @@ impl SettingsState {
     fn find_crashes_dir(&self) -> Option<PathBuf> {
         let data_dir = self.data_dir.as_ref()?;
         Some(data_dir.path.join(CRASHES_DIR_NAME))
+    }
+
+    // A held nak-data folder and one left after Start clean are not the folder of this window, so Install leaves them
+    fn find_portable_path(&self) -> Option<&Path> {
+        let data_dir = self.data_dir.as_ref().filter(|data_dir| data_dir.is_portable())?;
+        Some(&data_dir.path)
     }
 }
 
@@ -804,6 +837,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::data_dir::tests::TempDir;
     use crate::data_dir::{find_data_dir, find_home_data_dir, find_move_target, find_portable_dir};
+    use crate::os::files::FolderOwner;
 
     const OS_DEFAULTS: Settings = Settings {
         scroll: ScrollPreferences {
@@ -1422,5 +1456,89 @@ pub(crate) mod tests {
         assert!(second.first_run.is_some());
         assert!(second.read_changed_file());
         assert!(second.first_run.is_none());
+    }
+
+    fn hold_data_dir(program: &Path, home: &Path, has_mark_of_web: bool) -> SettingsState {
+        let data_dir = find_data_dir(None, None, Some(program), Some(home)).unwrap();
+        assert!(data_dir.is_portable());
+        let mut state = SettingsState::read(OS_DEFAULTS, None);
+        let install_dir = PathBuf::from("programs").join("nak");
+        state.held_data_dir = Some(HeldDataDir {
+            move_target: find_move_target(&data_dir, Some(program), Some(home)),
+            data_dir,
+            signals: DataDirSignals {
+                owner: FolderOwner::Person,
+                has_mark_of_web,
+                place: None,
+            },
+            first_run: Some(FirstRun::new(install_dir, find_home_data_dir(home), false)),
+        });
+        state
+    }
+
+    fn write_planted_folder(program: &Path) -> PathBuf {
+        let portable = find_portable_dir(program);
+        fs::create_dir_all(portable.join("crashes")).unwrap();
+        fs::write(
+            portable.join(SETTINGS_FILE_NAME),
+            "tab_dots=off\ndefault_search_url=nak://find.example/s\n",
+        )
+        .unwrap();
+        fs::write(portable.join("crashes").join("nak-crash-1-1.txt"), "report").unwrap();
+        portable
+    }
+
+    // Catches an answer that leaves the folder out, a first start not asked after it, and a mark left in a subfolder
+    #[test]
+    fn use_this_folder_gives_the_held_folder_to_the_window_and_asks_the_first_start_after() {
+        let root = TempDir::create("held-use");
+        let program = root.path.join("program");
+        let home = root.path.join("home");
+        let portable = write_planted_folder(&program);
+        let marked = [
+            portable.join(SETTINGS_FILE_NAME),
+            portable.join("crashes").join("nak-crash-1-1.txt"),
+        ]
+        .map(|file| PathBuf::from(format!("{}:Zone.Identifier", file.display())));
+        if cfg!(windows) {
+            for stream in &marked {
+                fs::write(stream, "[ZoneTransfer]").unwrap();
+            }
+        }
+        let mut state = hold_data_dir(&program, &home, cfg!(windows));
+        state.apply_action(SettingsAction::UseHeldDataDir);
+        assert!(state.held_data_dir.is_none());
+        assert_eq!(state.data_dir.as_ref().unwrap().path, portable);
+        assert_eq!(state.move_target.as_ref().unwrap().path, find_home_data_dir(&home));
+        assert!(!state.values.shows_tab_dots);
+        assert!(state.values.search_url.is_some());
+        assert!(state.first_run.is_some());
+        assert_eq!(state.find_portable_path(), Some(portable.as_path()));
+        assert!(state.get_banner().is_none());
+        if cfg!(windows) {
+            assert!(marked.iter().all(|stream| !stream.exists()));
+        }
+    }
+
+    // Catches a planted search address after Start clean, a change written into the folder, and an Install that takes it
+    #[test]
+    fn start_clean_keeps_the_defaults_in_memory_and_leaves_the_held_folder_as_it_is() {
+        let root = TempDir::create("held-clean");
+        let program = root.path.join("program");
+        let home = root.path.join("home");
+        let portable = write_planted_folder(&program);
+        let before = fs::read(portable.join(SETTINGS_FILE_NAME)).unwrap();
+        let mut state = hold_data_dir(&program, &home, false);
+        state.apply_action(SettingsAction::StartClean);
+        assert!(state.find_portable_path().is_none());
+        assert!(state.held_data_dir.is_none());
+        assert!(state.data_dir.is_none());
+        assert!(state.first_run.is_none());
+        state.apply_action(SettingsAction::ToggleTabDots);
+        assert!(!state.values.shows_tab_dots);
+        assert!(state.values.search_url.is_none());
+        assert_eq!(state.get_banner(), Some(NO_DATA_DIR_ERROR));
+        assert_eq!(fs::read(portable.join(SETTINGS_FILE_NAME)).unwrap(), before);
+        assert!(!home.exists());
     }
 }

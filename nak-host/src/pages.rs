@@ -2,16 +2,20 @@
 
 use std::env;
 
+use crate::data_dir::{DataDirSignals, DownloadPlace};
 use crate::glyphs::DISCORD_ICON_TEXT;
 use crate::layout::{ClipRect, FontMetrics, LayoutSolver, measure_text_width};
 use crate::net::{CatalogApp, KeySource, LoadError, RemoteAddress};
 use crate::os::associations::Registration;
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
+use crate::os::files::FolderOwner;
 use crate::os::install::Installation;
 use crate::pins::{HostPin, PinStoreError, PublisherKey, format_pinned_date};
 use crate::scale::{ZOOM_STEPS, find_nearest_zoom_step};
 use crate::scroll::WheelStep;
-use crate::settings::{CloseLastView, FirstRun, SAVES_BESIDE_EXE_LABEL, Settings, SettingsAction, SettingsState};
+use crate::settings::{
+    CloseLastView, FirstRun, HeldDataDir, SAVES_BESIDE_EXE_LABEL, Settings, SettingsAction, SettingsState,
+};
 use nak_abi::element::{DISABLED_ID, FONT_BOLD, FONT_MONO};
 use nak_abi::event::KeyEvent;
 use nak_abi::frame::WatchEntry;
@@ -178,14 +182,17 @@ const FIRST_RUN_SAVES_BESIDE_EXE: u64 = id("first_run_saves_beside_exe");
 const FIRST_RUN_PORTABLE_REGISTERS: u64 = id("first_run_portable_registers");
 const FIRST_RUN_INSTALL: u64 = id("first_run_install");
 const FIRST_RUN_PORTABLE: u64 = id("first_run_portable");
-const FIRST_RUN_WIDTH: u16 = 2 * (MODAL_PADDING + FIRST_RUN_PADDING + FIRST_RUN_CARD_WIDTH) + FIRST_RUN_GAP;
+const HELD_DATA_DIR_BACKDROP: u64 = id("held_data_dir");
+const HELD_DATA_DIR_USE: u64 = id("held_data_dir_use");
+const HELD_DATA_DIR_START_CLEAN: u64 = id("held_data_dir_start_clean");
+const QUESTION_WIDTH: u16 = 2 * (MODAL_PADDING + QUESTION_PADDING + QUESTION_CARD_WIDTH) + QUESTION_GAP;
 /// The padding `ui.modal` gives its panel.
 const MODAL_PADDING: u16 = 16;
-const FIRST_RUN_PADDING: u16 = 12;
-const FIRST_RUN_CARD_WIDTH: u16 = 460;
-const FIRST_RUN_CARD_PADDING: u16 = 20;
-const FIRST_RUN_GAP: u16 = 20;
-const FIRST_RUN_TEXT_PX: u16 = 16;
+const QUESTION_PADDING: u16 = 12;
+const QUESTION_CARD_WIDTH: u16 = 460;
+const QUESTION_CARD_PADDING: u16 = 20;
+const QUESTION_GAP: u16 = 20;
+const QUESTION_TEXT_PX: u16 = 16;
 const FIRST_RUN_NOTE_INDENT: u16 = TOGGLE_WIDTH + CONTROL_GAP;
 #[cfg(windows)]
 const PROGRAM_NAME: &str = "nak.exe";
@@ -646,6 +653,8 @@ pub fn find_settings_action(id: u64, values: &Settings) -> Option<SettingsAction
         FIRST_RUN_PORTABLE_REGISTERS => SettingsAction::TogglePortableRegisters,
         FIRST_RUN_INSTALL => SettingsAction::ChooseInstall,
         FIRST_RUN_PORTABLE => SettingsAction::ChoosePortable,
+        HELD_DATA_DIR_USE => SettingsAction::UseHeldDataDir,
+        HELD_DATA_DIR_START_CLEAN => SettingsAction::StartClean,
         OPEN_LATEST_CRASH_REPORT => SettingsAction::OpenLatestCrashReport,
         OPEN_CRASH_REPORTS => SettingsAction::OpenCrashReports,
         OPEN_DATA_DIR => SettingsAction::OpenDataDir,
@@ -738,6 +747,12 @@ struct Choice {
     id: u64,
     label: &'static str,
     is_selected: bool,
+}
+
+#[derive(Copy, Clone)]
+struct QuestionStyles {
+    text: Style,
+    muted: Style,
 }
 
 #[derive(Copy, Clone)]
@@ -848,37 +863,67 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
                 write_home_hints(ui);
             });
         });
-        if let Some(first_run) = &settings.first_run {
+        if let Some(held) = &settings.held_data_dir {
+            write_held_data_dir(ui, held);
+        } else if let Some(first_run) = &settings.first_run {
             write_first_run(ui, first_run);
         }
     });
 }
 
-// The question closes only with an answer, so a press on the backdrop and Esc leave it open
-fn write_first_run(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun) {
-    ui.modal(FIRST_RUN_BACKDROP, FIRST_RUN_WIDTH, |ui| {
-        let muted = Style::new()
-            .wrap()
-            .font_size(DETAIL_FONT_PX)
-            .text_color(ui.theme.text_muted);
-        let body = Style::new().expand_w().pad(FIRST_RUN_PADDING).gap(FIRST_RUN_GAP);
+// A question closes only with an answer, so a press on the backdrop and Esc leave it open
+fn write_question(
+    ui: &mut Ui<&mut LayoutSolver>,
+    backdrop: u64,
+    title: &str,
+    write_subtitle: impl FnOnce(&mut Ui<&mut LayoutSolver>, QuestionStyles),
+    write_body: impl FnOnce(&mut Ui<&mut LayoutSolver>, QuestionStyles),
+) {
+    ui.modal(backdrop, QUESTION_WIDTH, |ui| {
+        let styles = QuestionStyles {
+            text: Style::new().wrap().font_size(QUESTION_TEXT_PX),
+            muted: (Style::new().wrap())
+                .font_size(DETAIL_FONT_PX)
+                .text_color(ui.theme.text_muted),
+        };
+        let body = Style::new().expand_w().pad(QUESTION_PADDING).gap(QUESTION_GAP);
         ui.container(body, |ui| {
             ui.container(Style::new().gap(HEADER_GAP), |ui| {
-                ui.text(Style::new().bold().font_size(TITLE_FONT_PX), "Welcome to nak");
-                let intro = Style::new().wrap().font_size(FIRST_RUN_TEXT_PX);
-                ui.text(intro, "Choose how nak runs on this computer.");
+                ui.text(Style::new().bold().font_size(TITLE_FONT_PX), title);
+                write_subtitle(ui, styles);
             });
-            if let Some(error) = &first_run.error {
-                ui.banner(Tone::Danger, error.as_str(), |_| {});
-            }
-            ui.container(Style::new().row().gap(FIRST_RUN_GAP), |ui| {
-                write_first_run_portable(ui, first_run, muted);
-                write_first_run_install(ui, first_run, muted);
-            });
-            let footer = Style::new().expand_w().center_cross();
-            ui.container(footer, |ui| {
-                ui.text(muted, "You can change all of this later in Settings.");
-            });
+            write_body(ui, styles);
+        });
+    });
+}
+
+fn write_question_notes<T: AsRef<str>>(
+    ui: &mut Ui<&mut LayoutSolver>,
+    muted: Style,
+    notes: impl IntoIterator<Item = T>,
+) {
+    ui.container(Style::new().gap(LABEL_GAP), |ui| {
+        for note in notes {
+            ui.text(muted, note.as_ref());
+        }
+    });
+}
+
+fn write_first_run(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun) {
+    let write_intro = |ui: &mut Ui<&mut LayoutSolver>, styles: QuestionStyles| {
+        ui.text(styles.text, "Choose how nak runs on this computer.");
+    };
+    write_question(ui, FIRST_RUN_BACKDROP, "Welcome to nak", write_intro, |ui, styles| {
+        if let Some(error) = &first_run.error {
+            ui.banner(Tone::Danger, error.as_str(), |_| {});
+        }
+        ui.container(Style::new().row().gap(QUESTION_GAP), |ui| {
+            write_first_run_portable(ui, first_run, styles.muted);
+            write_first_run_install(ui, first_run, styles.muted);
+        });
+        let footer = Style::new().expand_w().center_cross();
+        ui.container(footer, |ui| {
+            ui.text(styles.muted, "You can change all of this later in Settings.");
         });
     });
 }
@@ -887,7 +932,7 @@ fn write_first_run_install(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun,
     let install_dir = first_run.install_dir.display();
     let summary = format!("Copies {PROGRAM_NAME} to {install_dir}.");
     let button = (FIRST_RUN_INSTALL, "Install", Variant::Primary);
-    write_first_run_card(ui, "Install", &summary, button, |ui| {
+    write_question_card(ui, "Install", &summary, button, |ui| {
         let shortcut = first_run.adds_shortcut;
         write_first_run_toggle(ui, muted, FIRST_RUN_INSTALL_SHORTCUT, SHORTCUT_LABEL, shortcut, &[]);
         let label = "Open .nak files and nak:// links with nak";
@@ -901,7 +946,7 @@ fn write_first_run_install(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun,
 fn write_first_run_portable(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun, muted: Style) {
     let summary = format!("Runs {PROGRAM_NAME} from its current folder.");
     let button = (FIRST_RUN_PORTABLE, "Use portable", Variant::Secondary);
-    write_first_run_card(ui, "Portable", &summary, button, |ui| {
+    write_question_card(ui, "Portable", &summary, button, |ui| {
         if let Some(saves_beside_exe) = first_run.saves_beside_exe {
             let home = first_run.install_data_dir.display();
             let notes = [
@@ -921,7 +966,7 @@ fn write_first_run_portable(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun
     });
 }
 
-fn write_first_run_card(
+fn write_question_card(
     ui: &mut Ui<&mut LayoutSolver>,
     title: &str,
     summary: &str,
@@ -930,17 +975,17 @@ fn write_first_run_card(
 ) {
     let theme = ui.theme;
     let card = Style::new()
-        .w(FIRST_RUN_CARD_WIDTH)
+        .w(QUESTION_CARD_WIDTH)
         .expand_h()
-        .pad(FIRST_RUN_CARD_PADDING)
-        .gap(FIRST_RUN_GAP)
+        .pad(QUESTION_CARD_PADDING)
+        .gap(QUESTION_GAP)
         .radius(CARD_RADIUS)
         .bg(theme.card)
         .border(theme.surface_hover, 1);
     ui.container(card, |ui| {
         ui.container(Style::new().gap(HEADER_GAP), |ui| {
             ui.text(Style::new().bold().font_size(HEADING_FONT_PX), title);
-            ui.text(Style::new().wrap().font_size(FIRST_RUN_TEXT_PX), summary);
+            ui.text(Style::new().wrap().font_size(QUESTION_TEXT_PX), summary);
         });
         options(ui);
         ui.element(Style::new().expand_h());
@@ -960,23 +1005,87 @@ fn write_first_run_toggle(
         // The label sits outside the switch so it can be bold, and takes the press of the switch
         let row = Style::new()
             .row()
-            .w(FIRST_RUN_CARD_WIDTH - 2 * FIRST_RUN_CARD_PADDING)
+            .w(QUESTION_CARD_WIDTH - 2 * QUESTION_CARD_PADDING)
             .center_cross()
             .gap(CONTROL_GAP)
             .id(id)
             .takes_pointer();
         ui.container(row, |ui| {
             ui.toggle(id, "", on);
-            ui.text(
-                Style::new().wrap().expand_w().bold().font_size(FIRST_RUN_TEXT_PX),
-                label,
-            );
+            ui.text(Style::new().wrap().expand_w().bold().font_size(QUESTION_TEXT_PX), label);
         });
         let note_style = note_style.pad_left(FIRST_RUN_NOTE_INDENT);
         for note in notes {
             ui.text(note_style, note.as_str());
         }
     });
+}
+
+fn write_held_data_dir(ui: &mut Ui<&mut LayoutSolver>, held: &HeldDataDir) {
+    let write_path = |ui: &mut Ui<&mut LayoutSolver>, styles: QuestionStyles| {
+        let path = held.data_dir.path.display();
+        ui.text(styles.text.mono(), format_args!("{path}"));
+    };
+    let title = "Use this nak-data folder?";
+    write_question(ui, HELD_DATA_DIR_BACKDROP, title, write_path, |ui, styles| {
+        write_question_notes(ui, styles.text, format_hold_reasons(&held.signals));
+        let warning = "A folder that someone else prepared can send your searches to their site, and can bring saved \
+                       keys that you did not check.";
+        ui.text(styles.text, warning);
+        ui.container(Style::new().row().gap(QUESTION_GAP), |ui| {
+            let button = (HELD_DATA_DIR_START_CLEAN, "Start clean", Variant::Secondary);
+            let summary = "nak runs with the default settings and does not save changes.";
+            write_question_card(ui, "Start clean", summary, button, |ui| {
+                let notes = ["The folder stays as it is.", "nak asks again at the next start."];
+                write_question_notes(ui, styles.muted, notes);
+            });
+            let button = (HELD_DATA_DIR_USE, "Use this folder", Variant::Primary);
+            let summary = "nak uses the settings and the saved keys in this folder.";
+            write_question_card(ui, "Use this folder", summary, button, |ui| {
+                write_question_notes(ui, styles.muted, format_use_notes(&held.signals));
+            });
+        });
+    });
+}
+
+fn format_hold_reasons(signals: &DataDirSignals) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if let FolderOwner::OtherAccount(name) = &signals.owner {
+        reasons.push(format!("It belongs to “{name}”, another account of this computer."));
+    }
+    if signals.has_mark_of_web {
+        reasons.push("Its files came from a download.".to_owned());
+    }
+    match signals.place {
+        Some(DownloadPlace::Downloads) => reasons.push("It is in your Downloads folder.".to_owned()),
+        Some(DownloadPlace::Temporary) => reasons.push("It is in a temporary folder.".to_owned()),
+        None => {}
+    }
+    reasons
+}
+
+fn format_use_notes(signals: &DataDirSignals) -> Vec<String> {
+    if !signals.asks_at_every_start() {
+        return vec!["nak removes the download mark from its files and does not ask again.".to_owned()];
+    }
+    let mut notes = Vec::new();
+    if let FolderOwner::OtherAccount(name) = &signals.owner {
+        notes.push(format!(
+            "nak asks again at every start while the folder belongs to “{name}”."
+        ));
+    }
+    let place = match signals.place {
+        Some(DownloadPlace::Downloads) => Some("Downloads"),
+        Some(DownloadPlace::Temporary) => Some("the temporary folder"),
+        None => None,
+    };
+    if let Some(place) = place {
+        notes.push(format!("nak asks again at every start while the folder is in {place}."));
+        notes.push(format!(
+            "Move {PROGRAM_NAME} and its nak-data folder out of {place} to end the question."
+        ));
+    }
+    notes
 }
 
 fn write_home_header(ui: &mut Ui<&mut LayoutSolver>) {
@@ -1922,22 +2031,13 @@ mod tests {
     // or for no registration, and a warning whose buttons do not register or unregister
     #[test]
     fn the_home_page_warns_with_register_and_unregister_only_while_the_registered_exe_is_gone() {
-        let collect_home = |registration: Registration| {
+        let collect_registered = |registration: Registration| {
             let mut settings = SettingsState::default();
             settings.registration = registration;
-            let mut solver = LayoutSolver::new();
-            let mut ui = solver.begin_host_frame(0);
-            HostPage::Home.build(&mut ui, &settings, &mut DeterministicAtlas::default());
-            let actions: Vec<SettingsAction> = (solver.elements().iter())
-                .filter_map(|element| find_settings_action(element.id, &settings.values))
-                .collect();
-            let texts: Vec<String> = (0..solver.elements().len())
-                .map(|index| solver.get_element_text(index).to_owned())
-                .collect();
-            (actions, texts)
+            collect_home(&settings)
         };
         let exe = "D:\\old\\nak.exe";
-        let (actions, texts) = collect_home(Registration::RegisteredToMissingFile { exe: exe.to_owned() });
+        let (actions, texts) = collect_registered(Registration::RegisteredToMissingFile { exe: exe.to_owned() });
         assert_eq!(actions, [SettingsAction::Register, SettingsAction::Unregister]);
         assert_eq!(texts.iter().filter(|text| text.contains(exe)).count(), 1);
         for registration in [
@@ -1945,7 +2045,7 @@ mod tests {
             Registration::RegisteredToThisNak,
             Registration::RegisteredToAnotherPath,
         ] {
-            let (actions, texts) = collect_home(registration);
+            let (actions, texts) = collect_registered(registration);
             assert!(actions.is_empty());
             assert!(!texts.iter().any(|text| text.contains("no longer exists")));
         }
@@ -1954,19 +2054,6 @@ mod tests {
     // Catches a missing answer or switch, the nak-data switch beside a named folder, and a hidden error
     #[test]
     fn the_first_start_asks_on_the_home_page_with_the_switches_of_each_answer() {
-        let collect_home = |settings: &SettingsState| {
-            let mut solver = LayoutSolver::new();
-            let mut ui = solver.begin_host_frame(0);
-            HostPage::Home.build(&mut ui, settings, &mut DeterministicAtlas::default());
-            let mut actions: Vec<SettingsAction> = (solver.elements().iter())
-                .filter_map(|element| find_settings_action(element.id, &settings.values))
-                .collect();
-            actions.dedup();
-            let texts: Vec<String> = (0..solver.elements().len())
-                .map(|index| solver.get_element_text(index).to_owned())
-                .collect();
-            (actions, texts)
-        };
         let install_dir = PathBuf::from("programs").join("nak");
         let install_data_dir = PathBuf::from("home").join("nak");
         let mut settings = SettingsState::default();
@@ -1995,6 +2082,39 @@ mod tests {
         assert!(!actions.contains(&SettingsAction::ToggleSavesBesideExe));
         assert!(actions.contains(&SettingsAction::ChoosePortable));
         assert!(texts.iter().any(|text| text == "cannot create the folder"));
+    }
+
+    // Catches a first-run question drawn over it, and a reason or a note of the signals that the page leaves out
+    #[test]
+    fn a_held_nak_data_folder_asks_before_the_first_start_with_its_path_and_its_reasons() {
+        let path = std::path::absolute(PathBuf::from("Downloads").join("nak").join("nak-data")).unwrap();
+        let mut settings = SettingsState::default();
+        let install_dir = PathBuf::from("programs").join("nak");
+        settings.first_run = Some(FirstRun::new(install_dir, PathBuf::from("home"), false));
+        let owners = [FolderOwner::Person, FolderOwner::OtherAccount("PC\\maria".to_owned())];
+        for owner in owners {
+            for place in [None, Some(DownloadPlace::Downloads), Some(DownloadPlace::Temporary)] {
+                let signals = DataDirSignals {
+                    owner: owner.clone(),
+                    has_mark_of_web: true,
+                    place,
+                };
+                let lines = [format_hold_reasons(&signals), format_use_notes(&signals)].concat();
+                settings.held_data_dir = Some(HeldDataDir {
+                    data_dir: crate::data_dir::find_data_dir(Some(&path), None, None, None).unwrap(),
+                    signals,
+                    move_target: None,
+                    first_run: None,
+                });
+                let (mut actions, texts) = collect_home(&settings);
+                actions.sort_by_key(|action| format!("{action:?}"));
+                assert_eq!(actions, [SettingsAction::StartClean, SettingsAction::UseHeldDataDir]);
+                assert!(texts.contains(&path.display().to_string()));
+                for line in lines {
+                    assert!(texts.contains(&line), "{line}");
+                }
+            }
+        }
     }
 
     // Catches a settings button that keeps its action while the action can change nothing, a disabled button the
@@ -2347,6 +2467,20 @@ mod tests {
         chosen : NodeRect,
         marks  : Vec<NodeRect>,
         labels : Vec<NodeRect>,
+    }
+
+    fn collect_home(settings: &SettingsState) -> (Vec<SettingsAction>, Vec<String>) {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0);
+        HostPage::Home.build(&mut ui, settings, &mut DeterministicAtlas::default());
+        let mut actions: Vec<SettingsAction> = (solver.elements().iter())
+            .filter_map(|element| find_settings_action(element.id, &settings.values))
+            .collect();
+        actions.dedup();
+        let texts: Vec<String> = (0..solver.elements().len())
+            .map(|index| solver.get_element_text(index).to_owned())
+            .collect();
+        (actions, texts)
     }
 
     // The Page zoom slider sits in a row under the text of its setting, whose title ends with the zoom it shows

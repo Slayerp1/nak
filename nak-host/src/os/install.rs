@@ -7,7 +7,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::data_dir::{copy_data_dir, find_home_data_dir, find_portable_dir, is_unused_data_dir};
+use crate::data_dir::{copy_data_dir, find_home_data_dir, is_unused_data_dir};
 use crate::os::associations::{self, Registration};
 use crate::os::files::find_data_home;
 
@@ -51,9 +51,9 @@ pub fn read_installation() -> Installation {
 }
 
 /// The window that installs keeps running from where it started, and the shortcut and the links open the installed copy
-/// from then on. The `nak-data` folder beside this exe is copied to the data folder of the computer when that folder
-/// holds no data yet.
-pub fn install(choices: InstallChoices) -> Result<(), String> {
+/// from then on. `portable`, the `nak-data` folder this nak uses, is copied to the data folder of the computer when that
+/// folder holds no data yet.
+pub fn install(choices: InstallChoices, portable: Option<&Path>) -> Result<(), String> {
     let exe = env::current_exe().map_err(|error| format!("cannot read the path of nak: {error}"))?;
     let installed = find_installed_exe()?;
     if !matches!(read_installation(), Installation::ThisCopy { .. }) {
@@ -69,9 +69,8 @@ pub fn install(choices: InstallChoices) -> Result<(), String> {
     if choices.registers {
         associations::register_exe(installed_text)?;
     }
-    let portable = exe.parent().map(find_portable_dir).filter(|dir| dir.is_dir());
     match portable {
-        Some(portable) => copy_portable_data(&portable, &find_home_data_dir(&find_data_home()?)),
+        Some(portable) => copy_portable_data(portable, &find_home_data_dir(&find_data_home()?)),
         None => Ok(()),
     }
 }

@@ -1,18 +1,34 @@
 //! Host operating system boundary for the folder of user data, the file manager and the handlers of addresses.
-//! Finds the data home of the platform, restricts the data folder and its files to the owner on Linux, hands a file or
-//! folder to the file manager, and opens an address of the web or of mail in the handler of the system.
+//! Finds the data home and the downloads folder of the platform, reads the account that owns a folder, restricts the data
+//! folder and its files to the owner on Linux, hands a file or folder to the file manager, and opens an address of the
+//! web or of mail in the handler of the system.
 
 use std::thread;
 
 use crate::link::external::{MAIL_SCHEME, WEB_SCHEME, is_printable_ascii};
 
-pub use os::{find_data_home, open_in_shell, restrict_dir_to_owner, restrict_file_to_owner};
+pub use os::{
+    find_data_home, find_downloads_dir, find_marked_files, open_in_shell, read_dir_owner, restrict_dir_to_owner,
+    restrict_file_to_owner,
+};
 #[cfg(test)]
 pub use test_opener::take_opened_urls;
 
 const OPENER_THREAD_NAME: &str = "nak-opener";
 #[cfg(any(target_os = "linux", test))]
 const MISSING_TOOL_EXIT: i32 = 3;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FolderOwner {
+    Person,
+    /// `BUILTIN\Administrators`, which owns what an elevated nak creates.
+    #[cfg(windows)]
+    Administrators,
+    OtherAccount(String),
+    UnknownAccount,
+    /// The read failed.
+    Unreadable,
+}
 
 /// Opens `url` in the handler of the system on a separate thread, which calls `done` with the result of the open. A text
 /// that is not an address of the web or of mail in printable ASCII, and a thread that fails to start, return an error
@@ -71,30 +87,100 @@ fn judge_launcher(launcher: &str, url: &str, outcome: LauncherOutcome, is_last: 
 #[cfg(windows)]
 mod os {
     use std::env;
-    use std::fs::{DirBuilder, OpenOptions};
+    use std::ffi::OsString;
+    use std::fs::{self, DirBuilder, OpenOptions};
     use std::io;
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
-    use std::ptr;
+    use std::{ptr, slice};
 
-    use windows_sys::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        EqualSid, GetLengthSid, GetTokenInformation, IsWellKnownSid, LookupAccountSidW, OWNER_SECURITY_INFORMATION,
+        PSID, SidTypeUser, TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid,
     };
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::Win32::UI::Shell::{
-        SEE_MASK_FLAG_LOG_USAGE, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
-        ShellExecuteW,
+        FOLDERID_Downloads, SEE_MASK_FLAG_LOG_USAGE, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+        SHGetKnownFolderPath, ShellExecuteExW, ShellExecuteW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    use super::FolderOwner;
 
     const DATA_HOME_VARIABLE: &str = "LOCALAPPDATA";
     const SHELL_OPEN_OPERATION: &str = "open";
     const SHELL_EXECUTE_ERROR_LIMIT: usize = 32;
+    const ACCOUNT_NAME_CAPACITY: usize = 256;
+    // TOKEN_USER and a SID of the largest size, 68 bytes, fit in 16 words of 8 bytes
+    const TOKEN_USER_BUFFER_WORDS: usize = 16;
+    // Explorer writes this stream on every file it extracts from a downloaded zip
+    const MARK_OF_WEB_STREAM: &str = ":Zone.Identifier";
+
+    /// A SID copied out of the memory of the call that returned it, in words so its pointer has the alignment of a SID.
+    pub(in super::super) struct Sid {
+        words: Vec<u32>,
+    }
+
+    impl Sid {
+        /// # Safety
+        ///
+        /// `sid` points at a valid SID.
+        unsafe fn copy_from(sid: PSID) -> Self {
+            // @SAFETY The caller passes a valid SID, whose length GetLengthSid reads from its header
+            let len = unsafe { GetLengthSid(sid) } as usize;
+            let mut words = vec![0; len.div_ceil(size_of::<u32>())];
+            // @SAFETY The SID holds len bytes and the words hold at least len bytes, and the two do not overlap
+            unsafe { ptr::copy_nonoverlapping(sid.cast::<u8>(), words.as_mut_ptr().cast::<u8>(), len) };
+            Self { words }
+        }
+
+        fn as_psid(&self) -> PSID {
+            self.words.as_ptr().cast_mut().cast()
+        }
+    }
 
     pub fn find_data_home() -> Result<PathBuf, String> {
         env::var_os(DATA_HOME_VARIABLE)
             .map(PathBuf::from)
             .filter(|dir| dir.is_absolute())
             .ok_or_else(|| format!("{DATA_HOME_VARIABLE} is not set"))
+    }
+
+    pub fn find_downloads_dir() -> Option<PathBuf> {
+        let mut path = ptr::null_mut();
+        // @SAFETY The folder id outlives the call, a null token names the user of the process, and the path the call
+        // allocates is freed below whatever the result
+        let result = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, 0, ptr::null_mut(), &mut path) };
+        let dir = (result >= 0 && !path.is_null()).then(|| {
+            // @SAFETY A call that passed wrote a path that ends in a null, and the length stops before that null
+            let wide = unsafe {
+                let len = (0..).take_while(|&at| *path.add(at) != 0).count();
+                slice::from_raw_parts(path, len)
+            };
+            PathBuf::from(OsString::from_wide(wide))
+        });
+        // @SAFETY The call above allocated the path, and a null pointer is accepted
+        unsafe { CoTaskMemFree(path.cast()) };
+        dir
+    }
+
+    pub fn read_dir_owner(dir: &Path) -> FolderOwner {
+        match (read_owner_sid(dir), read_user_sid()) {
+            (Some(owner), Some(user)) => classify_owner(&owner, &user),
+            _ => FolderOwner::Unreadable,
+        }
+    }
+
+    /// The streams of the Mark of the Web on the files of `dir` and of its subfolders.
+    pub fn find_marked_files(dir: &Path) -> Vec<PathBuf> {
+        let mut streams = Vec::new();
+        collect_marked_files(dir, &mut streams);
+        streams
     }
 
     pub fn restrict_file_to_owner(options: &mut OpenOptions) -> &mut OpenOptions {
@@ -124,6 +210,42 @@ mod os {
         }
         let error = io::Error::last_os_error();
         Err(format!("cannot open {}: {error}", path.display()))
+    }
+
+    pub(in super::super) fn classify_owner(owner: &Sid, user: &Sid) -> FolderOwner {
+        // @SAFETY Both SIDs are valid copies that outlive the calls
+        if unsafe { EqualSid(owner.as_psid(), user.as_psid()) } != 0 {
+            return FolderOwner::Person;
+        }
+        // @SAFETY The SID is a valid copy that outlives the call
+        if unsafe { IsWellKnownSid(owner.as_psid(), WinBuiltinAdministratorsSid) } != 0 {
+            return FolderOwner::Administrators;
+        }
+        find_account_name(owner).map_or(FolderOwner::UnknownAccount, FolderOwner::OtherAccount)
+    }
+
+    pub(in super::super) fn read_user_sid() -> Option<Sid> {
+        let mut token = ptr::null_mut();
+        // @SAFETY The pseudo handle of the process needs no closing, and the token handle is closed below
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return None;
+        }
+        let mut buffer = [0u64; TOKEN_USER_BUFFER_WORDS];
+        let mut len = 0;
+        // @SAFETY The buffer holds the size given and has the alignment of TOKEN_USER
+        let is_read = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                size_of_val(&buffer) as u32,
+                &mut len,
+            )
+        } != 0;
+        // @SAFETY OpenProcessToken opened the handle above, and it is closed once
+        unsafe { CloseHandle(token) };
+        // @SAFETY A call that passed wrote a TOKEN_USER whose SID points inside the buffer
+        is_read.then(|| unsafe { Sid::copy_from((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid) })
     }
 
     // A handler can take long to start, and the Outlook of the Store held the calling thread for 398 ms on a mailto. So the
@@ -169,41 +291,166 @@ mod os {
         }
     }
 
+    fn read_owner_sid(dir: &Path) -> Option<Sid> {
+        let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let mut owner = ptr::null_mut();
+        let mut descriptor = ptr::null_mut();
+        // @SAFETY The path ends in a null, the owner points inside the descriptor, and the descriptor is freed below
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        // @SAFETY A call that passed wrote an owner that is null or a valid SID inside the descriptor
+        let sid = (!owner.is_null()).then(|| unsafe { Sid::copy_from(owner) });
+        // @SAFETY The call above allocated the descriptor with LocalAlloc, and the copy no longer points into it
+        unsafe { LocalFree(descriptor) };
+        sid
+    }
+
+    // A volume without owners, as FAT32, exFAT and CDFS, gives Everyone as the owner, and SYSTEM owns what a service
+    // makes, so only a user account counts as another person. Every failure reads as an account this computer does not
+    // know.
+    fn find_account_name(sid: &Sid) -> Option<String> {
+        let mut name = [0u16; ACCOUNT_NAME_CAPACITY];
+        let mut domain = [0u16; ACCOUNT_NAME_CAPACITY];
+        let [mut name_len, mut domain_len] = [ACCOUNT_NAME_CAPACITY as u32; 2];
+        let mut kind = 0;
+        // @SAFETY The SID is a valid copy, and each buffer holds the number of characters given with it
+        let is_found = unsafe {
+            LookupAccountSidW(
+                ptr::null(),
+                sid.as_psid(),
+                name.as_mut_ptr(),
+                &mut name_len,
+                domain.as_mut_ptr(),
+                &mut domain_len,
+                &mut kind,
+            )
+        } != 0;
+        if !is_found || kind != SidTypeUser {
+            return None;
+        }
+        let [name, domain] = [(&name, name_len), (&domain, domain_len)]
+            .map(|(text, len)| String::from_utf16_lossy(&text[..len as usize]));
+        Some(if domain.is_empty() {
+            name
+        } else {
+            format!("{domain}\\{name}")
+        })
+    }
+
+    // A link to a folder reads as a file here, so the walk does not follow it
+    fn collect_marked_files(dir: &Path, streams: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(file_type) if file_type.is_dir() => collect_marked_files(&path, streams),
+                Ok(_) => {
+                    let mut stream = path.into_os_string();
+                    stream.push(MARK_OF_WEB_STREAM);
+                    let stream = PathBuf::from(stream);
+                    if fs::symlink_metadata(&stream).is_ok() {
+                        streams.push(stream);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
     fn encode_wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain([0]).collect()
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn parse_sid(text: &str) -> Sid {
+        use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+
+        let text = encode_wide(text);
+        let mut sid = ptr::null_mut();
+        // @SAFETY The text ends in a null, and the SID the call allocates is freed below
+        assert_ne!(unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) }, 0);
+        // @SAFETY A call that passed wrote a valid SID
+        let copy = unsafe { Sid::copy_from(sid) };
+        // @SAFETY The call above allocated the SID with LocalAlloc
+        unsafe { LocalFree(sid) };
+        copy
     }
 }
 
 #[cfg(target_os = "linux")]
 mod os {
-    use std::env;
-    use std::fs::{DirBuilder, OpenOptions};
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::ffi::CStr;
+    use std::fs::{self, DirBuilder, OpenOptions};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::thread;
+    use std::{env, mem, ptr, thread};
 
-    use super::{LauncherOutcome, judge_launcher};
+    use super::{FolderOwner, LauncherOutcome, judge_launcher};
     use crate::link::external::MAIL_SCHEME;
     use crate::os::portal::{self, OpenUriError};
 
     const OWNER_FILE_MODE: u32 = 0o600;
     const OWNER_DIR_MODE: u32 = 0o700;
     const DATA_HOME_IN_HOME: &str = ".local/share";
+    const CONFIG_HOME_IN_HOME: &str = ".config";
+    const DOWNLOADS_IN_HOME: &str = "Downloads";
+    const USER_DIRS_FILE: &str = "user-dirs.dirs";
+    const DOWNLOAD_DIR_VARIABLE: &str = "XDG_DOWNLOAD_DIR";
+    const HOME_IN_USER_DIRS: &str = "$HOME";
+    const PASSWD_BUFFER_LEN: usize = 16384;
     const FILE_OPENER: &str = "xdg-open";
     const MAIL_LAUNCHER: &str = "xdg-email";
     const ACTIVATION_TOKEN_VARIABLE: &str = "XDG_ACTIVATION_TOKEN";
 
     pub fn find_data_home() -> Result<PathBuf, String> {
-        let xdg_data_home = env::var_os("XDG_DATA_HOME").map(PathBuf::from);
-        if let Some(dir) = xdg_data_home.filter(|dir| dir.is_absolute()) {
+        if let Some(dir) = read_absolute_variable("XDG_DATA_HOME") {
             return Ok(dir);
         }
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|dir| dir.is_absolute())
-            .ok_or("HOME is not set")?;
+        let home = read_absolute_variable("HOME").ok_or("HOME is not set")?;
         Ok(home.join(DATA_HOME_IN_HOME))
+    }
+
+    pub fn find_downloads_dir() -> Option<PathBuf> {
+        let home = read_absolute_variable("HOME")?;
+        let dir = read_absolute_variable(DOWNLOAD_DIR_VARIABLE).unwrap_or_else(|| {
+            let config = read_absolute_variable("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(CONFIG_HOME_IN_HOME));
+            let named = fs::read_to_string(config.join(USER_DIRS_FILE))
+                .ok()
+                .and_then(|text| parse_downloads_dir(&text, &home));
+            named.unwrap_or_else(|| home.join(DOWNLOADS_IN_HOME))
+        });
+        // xdg-user-dirs names the home folder for a folder that is turned off, and a whole home is no place of downloads
+        Some(dir).filter(|dir| *dir != home)
+    }
+
+    /// NTFS on Windows keeps the Mark of the Web, and on Linux a name with `:Zone.Identifier` is an ordinary file.
+    pub fn find_marked_files(_dir: &Path) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    pub fn read_dir_owner(dir: &Path) -> FolderOwner {
+        let Ok(metadata) = fs::metadata(dir) else {
+            return FolderOwner::Unreadable;
+        };
+        // @SAFETY geteuid does not take an argument and cannot fail
+        let user = unsafe { libc::geteuid() };
+        classify_owner(metadata.uid(), user)
     }
 
     pub fn restrict_file_to_owner(options: &mut OpenOptions) -> &mut OpenOptions {
@@ -221,6 +468,25 @@ mod os {
             .map_err(|error| format!("cannot open {} with {FILE_OPENER}: {error}", path.display()))?;
         thread::spawn(move || opener.wait());
         Ok(())
+    }
+
+    pub(in super::super) fn classify_owner(owner: u32, user: u32) -> FolderOwner {
+        if owner == user {
+            return FolderOwner::Person;
+        }
+        find_account_name(owner).map_or(FolderOwner::UnknownAccount, FolderOwner::OtherAccount)
+    }
+
+    pub(in super::super) fn parse_downloads_dir(text: &str, home: &Path) -> Option<PathBuf> {
+        let value = text.lines().find_map(|line| {
+            let value = line.trim().strip_prefix(DOWNLOAD_DIR_VARIABLE)?;
+            value.strip_prefix('=')
+        })?;
+        let value = value.trim().trim_matches('"');
+        match value.strip_prefix(HOME_IN_USER_DIRS) {
+            Some(rest) => Some(home.join(rest.trim_start_matches('/'))),
+            None => Some(PathBuf::from(value)).filter(|dir| dir.is_absolute()),
+        }
     }
 
     // The bus path and the uid are read on the calling thread, since the Vulkan worker can remove a variable while the
@@ -271,6 +537,25 @@ mod os {
             }
         }
         Err(format!("cannot open {url}, a launcher of the desktop is missing"))
+    }
+
+    fn read_absolute_variable(name: &str) -> Option<PathBuf> {
+        env::var_os(name).map(PathBuf::from).filter(|dir| dir.is_absolute())
+    }
+
+    fn find_account_name(uid: u32) -> Option<String> {
+        let mut buffer = vec![0; PASSWD_BUFFER_LEN];
+        // @SAFETY A passwd of null pointers and zero numbers is valid, and the call below fills it
+        let mut entry: libc::passwd = unsafe { mem::zeroed() };
+        let mut found = ptr::null_mut();
+        // @SAFETY The entry and the buffer outlive the call, the length is the length of the buffer, and the call writes the
+        // strings of the entry into that buffer
+        let status = unsafe { libc::getpwuid_r(uid, &mut entry, buffer.as_mut_ptr(), buffer.len(), &mut found) };
+        if status != 0 || found.is_null() {
+            return None;
+        }
+        // @SAFETY A call that found the account wrote a name that ends in a null inside the buffer
+        Some(unsafe { CStr::from_ptr(entry.pw_name) }.to_string_lossy().into_owned())
     }
 }
 

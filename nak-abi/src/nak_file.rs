@@ -484,20 +484,31 @@ impl SectionLayout {
     }
 }
 
-/// Whether `ch` is a character a title or a description of an app never holds. These are the C0 and C1 controls,
-/// DEL, the BiDi controls, the line and paragraph separators and the three Private Use ranges, where the `icon::*`
-/// characters of the Host lie.
+/// Whether `ch` is a character a title or a description of an app does not hold. These are the C0 and C1 controls,
+/// DEL, the BiDi controls, the line and paragraph separators, the characters that draw no mark (the soft hyphen, the
+/// Hangul fillers, the Mongolian vowel separator, the zero width space, the word joiner, the invisible operators and the
+/// byte order mark) and the three Private Use ranges, where the `icon::*` characters of the Host lie. The zero width
+/// joiner and non-joiner and the tag characters stay, since emoji sequences and scripts such as Persian need them, and
+/// a check of confusable text that needs the font belongs to the display of the text.
 pub const fn is_forbidden_metadata_char(ch: char) -> bool {
     matches!(
         ch,
         '\u{0000}'..='\u{001F}'
             | '\u{007F}'
             | '\u{0080}'..='\u{009F}'
+            | '\u{00AD}'
             | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{180E}'
+            | '\u{200B}'
             | '\u{200E}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
             | '\u{2028}'..='\u{2029}'
+            | '\u{3164}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
             | '\u{E000}'..='\u{F8FF}'
             | '\u{F0000}'..='\u{FFFFD}'
             | '\u{100000}'..='\u{10FFFD}'
@@ -822,3 +833,6 @@ const _: () = {
     assert!(MAX_IMAGE_SIZE <= u32::MAX as u64);
     assert!(MAX_SYM_SIZE <= u32::MAX as u64);
 };
+
+#[cfg(test)]
+mod tests;

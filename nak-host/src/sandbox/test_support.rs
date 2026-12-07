@@ -338,7 +338,7 @@ pub(crate) fn build_field_steps_image(rows: [[u64; 3]; 2]) -> Vec<u8> {
             i(LW, T2, T1, row + 4),
             s(SW, A0, T2, field(offset_of!(UiElement, id)) + 4),
             i(ADDI, T2, ZERO, -1),
-            s(SW, A0, T2, field(offset_of!(UiElement, parent_idx))),
+            s(SW, A0, T2, field(offset_of!(UiElement, parent_index))),
             flags_upper,
             flags_lower,
             s(SW, A0, T3, field(offset_of!(UiElement, layout_flags))),
@@ -411,7 +411,7 @@ pub(crate) fn build_ext_frame_image(elements: &[UiElement], ext: &[u32], paths: 
     let layout = SectionLayout::from_header(&header).unwrap();
     let paths_at = layout.rodata_offset + size_of_val(ext) as u32;
     let frame: Vec<UiElement> = (elements.iter())
-        .map(|&element| match element.ext_idx {
+        .map(|&element| match element.ext_index {
             0 => element,
             _ => UiElement {
                 text_offset: paths_at + element.text_offset,
@@ -513,15 +513,18 @@ pub(crate) fn build_ranged_frame_image(elements: &[UiElement], valid_ranges: [[u
     build_storing_frame_image(elements, "", "", &stores, &[], &[])
 }
 
-/// The guest of `build_static_frame_image` that writes `viewport_w` over the width the Host wrote for it, 0 over the
-/// height, and is valid for the widths of `valid_w`.
+/// The guest of `build_static_frame_image` that writes `viewport_width` over the width the Host wrote for it, 0 over
+/// the height, and is valid for the widths of `valid_w`.
 pub(crate) fn build_false_viewport_frame_image(
     elements: &[UiElement],
-    viewport_w: u16,
+    viewport_width: u16,
     [min, end]: [u16; 2],
 ) -> Vec<u8> {
     let stores = [
-        (u32::from(viewport_w), offset_of!(FrameContext, viewport_w) as i32),
+        (
+            u32::from(viewport_width),
+            offset_of!(FrameContext, viewport_width) as i32,
+        ),
         (
             u32::from(min) | u32::from(end) << 16,
             offset_of!(FrameContext, valid_w_min) as i32,
@@ -535,12 +538,12 @@ pub(crate) fn build_false_viewport_frame_image(
 pub(crate) fn build_banded_frame_image(elements: &[UiElement], cuts: [u16; 2]) -> Vec<u8> {
     let axes = [
         (
-            offset_of!(FrameContext, viewport_w),
+            offset_of!(FrameContext, viewport_width),
             offset_of!(FrameContext, valid_w_min),
             offset_of!(FrameContext, valid_w_end),
         ),
         (
-            offset_of!(FrameContext, viewport_h),
+            offset_of!(FrameContext, viewport_height),
             offset_of!(FrameContext, valid_h_min),
             offset_of!(FrameContext, valid_h_end),
         ),
@@ -577,7 +580,7 @@ pub(crate) fn build_flagged_requesting_frame_image(
 ) -> Vec<u8> {
     let table_start = paths.len().next_multiple_of(align_of::<Sqe>());
     let count = sqes(0, 0).len();
-    let parent = (FRAME_ELEMENTS_OFFSET as usize + offset_of!(UiElement, parent_idx)) as i32;
+    let parent = (FRAME_ELEMENTS_OFFSET as usize + offset_of!(UiElement, parent_index)) as i32;
     let assemble = |table_at: u32| {
         let [upper, lower] = li(T2, table_at);
         let [flags_upper, flags_lower] = li(T2, output_flags);
@@ -754,7 +757,7 @@ pub(super) fn run_engine(
     }
     GuestRun {
         result,
-        regs: cpu.regs,
+        registers: cpu.registers,
         memory: memory.finish(),
     }
 }
@@ -816,7 +819,7 @@ pub(crate) const fn ret() -> u32 {
 #[derive(Debug, PartialEq)]
 pub(super) struct GuestRun {
     pub(super) result: Result<u32, GuestFault>,
-    pub(super) regs: [u32; 32],
+    pub(super) registers: [u32; 32],
     memory: u64,
 }
 

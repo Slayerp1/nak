@@ -277,15 +277,15 @@ impl MemoryRules {
 
 /// The rule of the gates on one scope. The waiting requests count in `used`, and the gate leaves room for them up to
 /// half of `cap`, so a closed gate means that half of the cap or more is memory past the gates.
-pub(crate) fn gate_passes(used: usize, waiting: usize, cap: usize) -> bool {
+pub(crate) fn is_gate_open(used: usize, waiting: usize, cap: usize) -> bool {
     calculate_gated(used, waiting, cap) < cap
 }
 
 /// The pass of a router job on one scope, which reserves the reply bound of its route. A bound of half the scope or
 /// more passes on the plain gate while the scope does not run a job, so a cap under two of the largest replies runs one.
 pub(crate) fn job_passes(used: usize, waiting: usize, cap: usize, bound: usize, is_idle: bool) -> bool {
-    gate_passes(used, waiting, cap)
-        && (gate_passes(used.saturating_add(bound), waiting, cap) || (bound >= cap / 2 && is_idle))
+    is_gate_open(used, waiting, cap)
+        && (is_gate_open(used.saturating_add(bound), waiting, cap) || (bound >= cap / 2 && is_idle))
 }
 
 pub(crate) fn fits_router_reserved(reserved: usize, bound: usize, cap: usize) -> bool {
@@ -1648,7 +1648,7 @@ impl SharedLimits {
                 Gate::Start => demand.min(rules.cap / 2),
                 _ => demand,
             };
-            if passes && gate_passes(used.saturating_add(demand), waiting, rules.cap) {
+            if passes && is_gate_open(used.saturating_add(demand), waiting, rules.cap) {
                 return;
             }
             let limit = rules.cap.saturating_add(waiting.saturating_sub(rules.cap / 2));
@@ -1715,7 +1715,7 @@ impl SharedLimits {
         let used = ip.memory.load(order);
         let waiting = ip.waiting.load(order);
         match gate {
-            Gate::Read | Gate::Open | Gate::Upstream => gate_passes(used, waiting, rules.ip_cap),
+            Gate::Read | Gate::Open | Gate::Upstream => is_gate_open(used, waiting, rules.ip_cap),
             Gate::Start if need < rules.ip_cap / 2 && ip.idle_waiters.load(order) > 0 => false,
             Gate::Start => {
                 let is_idle = ip.router_jobs.load(order) == 0;
@@ -1752,7 +1752,7 @@ impl SharedLimits {
         let used = self.memory_used.load(order);
         let waiting = self.waiting_request_bytes.load(order);
         match gate {
-            Gate::Read | Gate::Open | Gate::Upstream => gate_passes(used, waiting, rules.cap),
+            Gate::Read | Gate::Open | Gate::Upstream => is_gate_open(used, waiting, rules.cap),
             Gate::Start => {
                 let is_idle = self.router_reserved_bytes.load(order) == 0;
                 job_passes(used, waiting, rules.cap, need, is_idle)

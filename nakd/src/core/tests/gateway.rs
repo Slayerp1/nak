@@ -211,7 +211,7 @@ fn a_stream_holds_its_writer_to_its_queue_while_the_gateway_does_not_read_and_en
         pushed.extend(bytes);
     }
     assert_eq!(pushed, vec![9u8; RESPONSE_CHUNK_SIZE * (STREAM_QUEUE_CHUNKS + 1)]);
-    assert_eq!(writer.try_send_msg(&b"end"[..]), Ok(()));
+    assert_eq!(writer.try_send_message(&b"end"[..]), Ok(()));
     drop(writer);
     let (tail, state) = harness.read(id, usize::MAX);
     assert_eq!((tail, state), (b"\x03\x00\x00\x00end".to_vec(), Flush::Closed));

@@ -534,7 +534,7 @@ fn run_read_gate(transport: Transport, size: usize, stop: Stop) -> Option<isize>
     let Some(Job::Disk(open)) = harness.core.poll_job() else {
         panic!("the query opens its file");
     };
-    let completion = open.execute(&harness.static_dir);
+    let completion = open.execute(&harness.static_files);
     let filler = fill_memory_of_another_ip(&harness, 0);
     harness.core.handle_completion(completion, harness.now);
     link.pump(&mut harness, stream);

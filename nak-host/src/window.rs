@@ -469,7 +469,7 @@ impl App {
             }
         };
         let input = self.waiting_input.take();
-        let frame_size = PhysicalSize::new(slot.viewport_w, slot.viewport_h);
+        let frame_size = PhysicalSize::new(slot.viewport_width, slot.viewport_height);
         let frame = self.shell.render_frame(&mut slot);
         if frame.exit_requested {
             event_loop.exit();

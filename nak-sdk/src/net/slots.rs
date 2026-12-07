@@ -38,8 +38,8 @@ pub(super) const OPTION_NO_BLOCK: u16 = 1 << 13;
 pub(super) const OPTION_NO_SLOT_TAKEN: u16 = 1 << 14;
 pub(super) const OPTION_NO_SLOT: u16 = 1 << 15;
 pub(super) const SUCCESS_US: u64 = 1_500_000;
-/// Per-frame outgoing byte cap for calls, reserving `MAX_ROUTE_BYTES` and the text of the log lines, so a `navigate` and
-/// the lines of the same frame always fit.
+/// Per-frame outgoing byte cap for calls, reserving `MAX_ROUTE_BYTES` and the text of the log lines, so a `navigate`
+/// and the lines of the same frame always fit.
 pub(super) const MAX_FRAME_SEND_BYTES: u32 =
     MAX_SQE_SEND_BYTES_PER_FRAME - MAX_ROUTE_BYTES as u32 - MAX_LOG_BYTES_PER_FRAME;
 pub(super) const SLOT_COUNT: usize = 256;
@@ -70,7 +70,7 @@ static mut SLOT_HIGH_WATER: u16 = 0;
 static mut NEEDS_SLOT_PASS: bool = false;
 
 /// Per-handle state, active `user_data`, heap receive block, and held answer (`time_us` stores send time while in
-/// flight and completion time once ended, and `read_pos` the read position of `Stream::next_msg` in `block`).
+/// flight and completion time once ended, and `read_pos` the read position of `Stream::next_message` in `block`).
 #[rustfmt::skip]
 #[derive(Clone, Copy)]
 pub(super) struct Slot {
@@ -424,12 +424,12 @@ pub(super) fn drain(cqes: &[Cqe], now: u64) {
 
 // Runs ahead of `render`, returning deferred blocks to `BINS`, draining `Cqe`s first so completed ops skip dead cancels,
 // and running the slot pass when a slot asked for it in the frame before
-unsafe fn start_frame(ctx: *mut FrameContext) {
+unsafe fn start_frame(context: *mut FrameContext) {
     // @SAFETY `run_frame` passes this frame's `FrameContext`, whose `Cqe` slice lies in the Host input region
     let (cqes, now) = unsafe {
         (
-            read_input_slice::<Cqe>((*ctx).cqe_offset, (*ctx).cqe_count),
-            (*ctx).timestamp_us,
+            read_input_slice::<Cqe>((*context).cqe_offset, (*context).cqe_count),
+            (*context).timestamp_us,
         )
     };
     free_deferred_blocks();

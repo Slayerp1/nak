@@ -63,7 +63,7 @@ fn a_writer_dropped_with_queued_chunks_ends_on_its_last_chunk_and_a_dropped_feed
 {
     let mut bench = QueueBench::new();
     let (writer, feed) = bench.open();
-    assert_eq!(writer.try_send_msg(&b"hi"[..]), Ok(()));
+    assert_eq!(writer.try_send_message(&b"hi"[..]), Ok(()));
     drop(writer);
     assert_eq!(bench.count_ready(), 0);
     assert_eq!(take(&feed), (b"\x02\x00\x00\x00hi".to_vec(), true));
@@ -82,11 +82,11 @@ fn a_writer_dropped_with_queued_chunks_ends_on_its_last_chunk_and_a_dropped_feed
 #[test]
 fn a_queue_full_of_one_byte_chunks_or_empty_messages_holds_a_few_items_and_frees_its_tail_on_the_drain() {
     let mut bench = QueueBench::new();
-    for is_msg in [false, true] {
+    for is_message in [false, true] {
         let (writer, feed) = bench.open();
         let push = || {
-            if is_msg {
-                writer.try_send_msg(Bytes::new())
+            if is_message {
+                writer.try_send_message(Bytes::new())
             } else {
                 writer.try_send_chunk(&b"x"[..])
             }
@@ -114,7 +114,7 @@ fn a_message_of_the_copy_limit_reaches_the_feed_as_the_allocation_the_hub_pushed
     let (writer, feed) = bench.open();
     let payload = Bytes::from(vec![9u8; COPY_LIMIT]);
     let pointer = payload.as_ptr();
-    assert_eq!(writer.try_send_msg(payload), Ok(()));
+    assert_eq!(writer.try_send_message(payload), Ok(()));
     let prefix = feed.take_chunk().unwrap();
     assert_eq!(&prefix.bytes[..], &(COPY_LIMIT as u32).to_le_bytes()[..]);
     let body = feed.take_chunk().unwrap();

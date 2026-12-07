@@ -262,7 +262,7 @@ pub(crate) fn read_pod_array<T: Pod>(bytes: &[u8]) -> Vec<T> {
 
 pub(crate) fn build_hidden_job() -> RenderJob {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let mut view = open_image(build_static_frame_image(&[root], ""));
@@ -823,7 +823,7 @@ fn an_inline_job_leaves_the_spare_frame_unwritten_and_a_worker_job_leaves_the_la
 #[test]
 fn a_guest_titles_its_view_over_its_manifest_and_an_empty_title_shows_the_name_of_its_file() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let titled = build_static_frame_image(&[root], "E1M1\u{202E}: Hangar");
@@ -860,7 +860,7 @@ fn a_guest_titles_its_view_over_its_manifest_and_an_empty_title_shows_the_name_o
 #[test]
 fn the_label_of_a_view_on_stderr_is_its_manifest_title_its_file_or_its_slug() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let titled = build_static_frame_image(&[root], "E1M1: Hangar");
@@ -1197,16 +1197,16 @@ fn a_completion_body_lands_in_the_heap_in_the_frame_its_cqe_reaches_the_guest() 
     assert_eq!(net.held_bytes(), [2, 64]);
 }
 
-// Catches an instance that ends without `CancelInstance`, which leaves its calls on the network thread, and an end that sends it
-// twice
+// Catches an instance that ends without `CancelInstance`, which leaves its calls on the network thread, and an end that
+// sends it twice
 #[test]
 fn each_end_of_an_instance_sends_one_cancel_instance() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let orphan = UiElement {
-        parent_idx: 7,
+        parent_index: 7,
         ..UiElement::default()
     };
     let start = |image: Vec<u8>| {
@@ -1397,7 +1397,8 @@ fn an_upload_a_hidden_frame_submitted_leaves_no_body_on_the_view_after_its_adopt
     assert!(view.sqes.is_empty());
 }
 
-// Catches dropping a remote guest that has not dispatched any calls sending `CancelInstance` and spawning the network thread
+// Catches dropping a remote guest that has not dispatched any calls sending `CancelInstance` and spawning the network
+// thread
 #[test]
 fn a_remote_guest_that_sent_no_call_sends_no_cancel_instance_at_its_end() {
     let mut view = open_image(build_panic_image());
@@ -1454,7 +1455,7 @@ fn a_cancel_turns_one_waiting_completion_and_an_open_user_data_sent_again_stops_
 #[test]
 fn a_waiting_completion_wakes_a_shown_view_and_a_hidden_view_at_once() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let far_wake_us = 60 * US_PER_SECOND + FIRST_WAKE_US;
@@ -1479,7 +1480,7 @@ fn a_waiting_completion_wakes_a_shown_view_and_a_hidden_view_at_once() {
 #[test]
 fn a_chunk_with_a_read_out_wakes_a_hidden_view_at_once_and_one_without_leaves_it_asleep() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let far_wake_us = 60 * US_PER_SECOND + FIRST_WAKE_US;
@@ -2736,8 +2737,8 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     let mut view = View::open_file(&path, ROOT_ROUTE).unwrap();
     let mut fonts = HostFonts::with_empty_system();
     let viewport = FrameContext {
-        viewport_w: CACHE_VIEW_W,
-        viewport_h: CACHE_VIEW_H,
+        viewport_width: CACHE_VIEW_W,
+        viewport_height: CACHE_VIEW_H,
         ..FrameContext::default()
     };
     let wide = ClipRect::from_viewport(0, 0, CACHE_VIEW_W.into(), CACHE_VIEW_H.into());
@@ -2813,8 +2814,8 @@ fn a_picture_uploads_once_and_the_idle_frames_draw_it_from_its_image() {
     let mut view = open_showcase("nak-solve-images");
     let mut fonts = HostFonts::with_empty_system();
     let viewport = FrameContext {
-        viewport_w: CACHE_VIEW_W,
-        viewport_h: CACHE_VIEW_H,
+        viewport_width: CACHE_VIEW_W,
+        viewport_height: CACHE_VIEW_H,
         ..FrameContext::default()
     };
     let wide = ClipRect::from_viewport(0, 0, CACHE_VIEW_W.into(), CACHE_VIEW_H.into());
@@ -2867,8 +2868,8 @@ fn a_pointer_copies_inside_one_hot_element_and_emits_the_paint_of_the_next_one()
     let mut view = open_showcase("nak-solve-pointer");
     let mut fonts = HostFonts::with_empty_system();
     let viewport = FrameContext {
-        viewport_w: CACHE_VIEW_W,
-        viewport_h: CACHE_VIEW_H,
+        viewport_width: CACHE_VIEW_W,
+        viewport_height: CACHE_VIEW_H,
         ..FrameContext::default()
     };
     let wide = ClipRect::from_viewport(0, 0, CACHE_VIEW_W.into(), CACHE_VIEW_H.into());
@@ -2982,12 +2983,12 @@ fn the_splice_of_an_edit_starts_and_ends_on_character_boundaries_and_goes_in_par
     let buffer = arena.layout.data_offset;
     let mut solver = LayoutSolver::new();
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let field = |flags| UiElement {
         id: SPLICE_FIELD,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: TEXT_INPUT_LEAF | flags,
         text_offset: buffer,
         text_len: SPLICE_CAPACITY as u32,
@@ -3067,23 +3068,23 @@ fn a_view_that_stops_running_or_fails_its_reload_loses_the_ring() {
 #[test]
 fn a_field_that_a_resize_hides_loses_the_focus() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let row = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: CONTAINER_ROW,
         ..UiElement::default()
     };
     let block = UiElement {
-        parent_idx: 1,
+        parent_index: 1,
         width: 300,
         height: 20,
         ..UiElement::default()
     };
     let field = UiElement {
         id: SPLICE_FIELD,
-        parent_idx: 1,
+        parent_index: 1,
         layout_flags: TEXT_INPUT_LEAF | LAYOUT_OPTIONAL,
         width: 100,
         height: 20,
@@ -3107,12 +3108,12 @@ fn a_field_that_a_resize_hides_loses_the_focus() {
 #[test]
 fn a_hidden_frame_applies_only_the_title_and_the_timer_of_the_guest() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let field = UiElement {
         id: SPLICE_FIELD,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: TEXT_INPUT_LEAF,
         ..UiElement::default()
     };
@@ -3142,7 +3143,7 @@ fn a_hidden_frame_applies_only_the_title_and_the_timer_of_the_guest() {
     assert_eq!(pending_flags, FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED);
     let context = view.read_guest_frame_context();
     assert_eq!(context.input_flags, FRAME_INPUT_HIDDEN);
-    assert_eq!([context.mouse_x, context.mouse_y], [-1, -1]);
+    assert_eq!([context.pointer_x, context.pointer_y], [-1, -1]);
     assert_eq!([context.hover_ids[0], context.clicked_id], [0, 0]);
     assert_eq!(context.focused_id, SPLICE_FIELD);
     assert_eq!(context.wall_clock_ms, WALL_CLOCK_MS);
@@ -3173,13 +3174,13 @@ fn a_hidden_frame_applies_only_the_title_and_the_timer_of_the_guest() {
 #[test]
 fn a_frame_valid_only_at_a_false_viewport_fails_on_screen_and_hidden() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let image = build_false_viewport_frame_image(&[root], 700, [600, 900]);
     let context = FrameContext {
-        viewport_w: 1000,
-        viewport_h: 500,
+        viewport_width: 1000,
+        viewport_height: 500,
         ..FrameContext::default()
     };
     let expected = ViewError::Layout(LayoutError::ViewportOutsideValidRange {
@@ -3208,7 +3209,7 @@ fn a_frame_valid_only_at_a_false_viewport_fails_on_screen_and_hidden() {
 #[test]
 fn a_timer_wakes_a_view_on_screen_at_its_time_and_a_hidden_one_at_its_next_whole_second() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let mut view = open_image(build_waking_frame_image(&[root], "", FIRST_WAKE_US));
@@ -3616,7 +3617,7 @@ fn the_focus_scrolls_a_list_and_its_page_until_the_element_is_in_sight() {
         ..elements[row]
     };
     let cell = |width: u16| UiElement {
-        parent_idx: row as u32,
+        parent_index: row as u32,
         width,
         height: 40,
         ..UiElement::default()
@@ -3696,8 +3697,8 @@ fn the_guest_takes_the_wheel_only_where_no_container_around_the_pointer_scrolls(
         let elements = build_list_frame(SCROLLED_ROWS, true, root_flags, LAYOUT_SCROLL_Y);
         let mut view = open_image(build_static_frame_image(&elements, ""));
         let context = FrameContext {
-            viewport_w: 800,
-            viewport_h: 600,
+            viewport_width: 800,
+            viewport_height: 600,
             ..FrameContext::default()
         };
         view.render(context, &mut FrameTimings::default());
@@ -3777,8 +3778,8 @@ fn every_kept_solve_of_a_scrolled_list_matches_a_full_solve() {
     let mut view = open_image(build_static_frame_image(&elements, ""));
     let mut fonts = HostFonts::with_empty_system();
     let context = FrameContext {
-        viewport_w: CACHE_VIEW_W,
-        viewport_h: CACHE_VIEW_H,
+        viewport_width: CACHE_VIEW_W,
+        viewport_height: CACHE_VIEW_H,
         ..FrameContext::default()
     };
     view.render(context, &mut FrameTimings::default());
@@ -3932,8 +3933,8 @@ fn a_screenshot_decodes_a_picture_that_a_broken_body_brings_into_the_page() {
 fn the_showcase_gallery_reads_its_nine_pictures_without_a_broken_one_and_turns_the_exif_photo() {
     let mut view = open_showcase("nak-gallery");
     let context = FrameContext {
-        viewport_w: CACHE_VIEW_W,
-        viewport_h: CACHE_VIEW_H,
+        viewport_width: CACHE_VIEW_W,
+        viewport_height: CACHE_VIEW_H,
         ..FrameContext::default()
     };
     view.render(context, &mut FrameTimings::default());
@@ -4155,7 +4156,7 @@ pub(crate) fn open_path_picture_view(paths: &[&str]) -> (View, SentCommands) {
     let mut offset = 0;
     for path in paths {
         elements.push(UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             width: 40,
             height: 20,
             ..build_path_picture(offset, path.as_bytes())
@@ -4205,12 +4206,12 @@ pub(crate) fn open_rodata_picture_view(bytes: &[u8]) -> View {
 fn build_picture_frame(bytes: &[u8]) -> [UiElement; 2] {
     [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             layout_flags: CONTAINER_COL,
             ..UiElement::default()
         },
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: PIXELS_LEAF,
             text_offset: DATA_PICTURE,
             text_len: bytes.len() as u32,
@@ -4221,8 +4222,8 @@ fn build_picture_frame(bytes: &[u8]) -> [UiElement; 2] {
 
 fn build_picture_context() -> FrameContext {
     FrameContext {
-        viewport_w: 400,
-        viewport_h: 300,
+        viewport_width: 400,
+        viewport_height: 300,
         ..FrameContext::default()
     }
 }
@@ -4267,7 +4268,7 @@ fn build_route_list(route: &[u8], flags: u16) -> SqeList {
 // A guest of a local file, whose calls complete at once without an origin
 fn open_file_guest() -> View {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     open_image(build_waking_frame_image(&[root], "", 0))
@@ -4325,11 +4326,11 @@ fn set_guest_rtt(view: &mut View, rtt_us: u64) {
 
 fn build_scaled_card() -> [UiElement; 2] {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let card = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         width: 100,
         height: 21,
         ..UiElement::default()
@@ -4390,14 +4391,14 @@ fn solve_and_compare(
         hot_index: None,
         is_pressed: false,
         focus_ring_id: view.input.focus_ring_id,
-        shown_tip: None,
+        shown_tooltip: None,
         atlas_epoch: fonts.glyphs.epoch(),
         scale_permille: view.scale_permille(),
     };
     let mut staging = vec![0u8; SOLVE_STAGING_BYTES];
     let mut primitives = vec![GpuPrimitive::default(); capacity];
-    let [mouse_x, mouse_y] = pointer;
-    let solved = view.solve(view_rect, mouse_x, mouse_y, fonts, &mut primitives);
+    let [pointer_x, pointer_y] = pointer;
+    let solved = view.solve(view_rect, pointer_x, pointer_y, fonts, &mut primitives);
     let dropped = view.place_images(&mut build_image_table(), &mut staging, &mut primitives);
     let cached_nodes = collect_solved_nodes(&view.solver);
     let mut full_staging = vec![0u8; SOLVE_STAGING_BYTES];
@@ -4575,10 +4576,10 @@ fn press_showcase(view: &mut View, clicked_id: u64) {
 }
 
 fn build_gallery_context() -> FrameContext {
-    let [viewport_w, viewport_h] = GALLERY_VIEW;
+    let [viewport_width, viewport_height] = GALLERY_VIEW;
     FrameContext {
-        viewport_w,
-        viewport_h,
+        viewport_width,
+        viewport_height,
         ..FrameContext::default()
     }
 }
@@ -4676,8 +4677,8 @@ fn finish_remote_load(view: &mut View, loads: &Receiver<LoadResult>) {
 
 fn render_page(view: &mut View, wall_clock_ms: u64) {
     let context = FrameContext {
-        viewport_w: CACHE_VIEW_W,
-        viewport_h: CACHE_VIEW_H,
+        viewport_width: CACHE_VIEW_W,
+        viewport_height: CACHE_VIEW_H,
         wall_clock_ms,
         ..FrameContext::default()
     };
@@ -4889,7 +4890,7 @@ fn a_change_of_the_filter_finds_its_matches_once_and_shows_them_from_the_top() {
 #[test]
 fn a_held_frame_keeps_the_frame_on_screen_for_the_clamp_of_the_round_trip_once_per_ask() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let shown = build_static_frame_image(&[root], "Shown");
@@ -4926,7 +4927,7 @@ fn a_held_frame_keeps_the_frame_on_screen_for_the_clamp_of_the_round_trip_once_p
 #[test]
 fn a_held_frame_applies_its_route_calls_and_timer_at_once_and_its_scrolls_with_the_next_frame_on_screen() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let shown = build_static_frame_image(&[root], "Shown");
@@ -4971,12 +4972,12 @@ fn a_held_frame_applies_its_route_calls_and_timer_at_once_and_its_scrolls_with_t
 #[test]
 fn the_focus_request_of_a_held_frame_lands_with_the_next_frame_on_screen_unless_the_focus_moved() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let field = UiElement {
         id: SPLICE_FIELD,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: TEXT_INPUT_LEAF,
         ..UiElement::default()
     };
@@ -5002,12 +5003,12 @@ fn the_focus_request_of_a_held_frame_lands_with_the_next_frame_on_screen_unless_
 #[test]
 fn a_frame_with_a_text_edit_a_submit_an_opening_frame_or_a_hidden_view_reaches_the_solver() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let field = UiElement {
         id: SPLICE_FIELD,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: TEXT_INPUT_LEAF,
         ..UiElement::default()
     };
@@ -5048,7 +5049,7 @@ fn a_frame_with_a_text_edit_a_submit_an_opening_frame_or_a_hidden_view_reaches_t
         }
         let context = FrameContext {
             timestamp_us: HOLD_AT_US + 1,
-            viewport_w: if case == "resize" { 1000 } else { 0 },
+            viewport_width: if case == "resize" { 1000 } else { 0 },
             ..FrameContext::default()
         };
         run_holding_context(&mut view, context, case == "opening", None);
@@ -5101,12 +5102,12 @@ fn an_inline_held_frame_keeps_the_solve_of_the_frame_on_screen() {
 #[test]
 fn a_replace_of_the_route_keeps_what_a_held_frame_asked_for() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let field = UiElement {
         id: SPLICE_FIELD,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: TEXT_INPUT_LEAF,
         ..UiElement::default()
     };
@@ -5138,12 +5139,12 @@ fn a_replace_of_the_route_keeps_what_a_held_frame_asked_for() {
 #[test]
 fn a_throttle_during_a_hold_drops_what_the_held_frame_asked_for() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let field = UiElement {
         id: SPLICE_FIELD,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: TEXT_INPUT_LEAF,
         ..UiElement::default()
     };
@@ -5193,12 +5194,12 @@ fn a_throttle_during_a_hold_drops_what_the_held_frame_asked_for() {
 #[test]
 fn a_route_change_starts_the_hold_again_and_drops_what_the_old_page_asked_for() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let field = UiElement {
         id: SPLICE_FIELD,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: TEXT_INPUT_LEAF,
         ..UiElement::default()
     };
@@ -5254,7 +5255,7 @@ fn a_route_change_starts_the_hold_again_and_drops_what_the_old_page_asked_for() 
 #[test]
 fn a_navigation_to_a_new_path_on_screen_drops_the_scroll_a_held_frame_asked_for() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let mut view = open_image(build_static_frame_image(&[root], "Shown"));
@@ -5324,7 +5325,7 @@ fn a_held_frame_that_fails_its_check_counts_no_broken_picture_by_path() {
 #[test]
 fn a_held_frame_that_fails_its_check_leaves_an_empty_pane() {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let mut view = open_image(build_static_frame_image(&[root], "Shown"));

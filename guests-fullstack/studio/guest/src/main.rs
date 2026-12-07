@@ -7,13 +7,13 @@
 mod proto;
 
 use nak_sdk::net::{Action, NetError, Query, Stream, TransportError};
-use nak_sdk::{Frame, MB, Style, TextBuffer, Ui, icon, item_id, nak_main, with_alpha};
+use nak_sdk::{Frame, MIB, Style, TextBuffer, Ui, icon, item_id, nak_main, with_alpha};
 
 use crate::proto::{
-    COMPUTED_COLUMN_COUNT, COMPUTED_COLUMN_NAMES, EDIT_COLUMN_NAMES, LIVE_PATH, MSG_BOT_REFUSED, MSG_COMPUTED,
-    MSG_PHASE, MSG_SNAPSHOT, MSG_VALUE, MSG_VISITORS, PHASE_ANGRY, PHASE_CALM, PHASE_CHAOS, PHASE_NAMES, ROW_COUNT,
-    Reader, SLIDER_COUNT, SLIDER_NAMES, SLOT_COUNT, Slot, TEXT_COUNT, TEXT_NAMES, TOGGLE_COUNT, TOGGLE_NAMES,
-    WRITE_PATH, format_clock,
+    COMPUTED_COLUMN_COUNT, COMPUTED_COLUMN_NAMES, EDIT_COLUMN_NAMES, LIVE_PATH, MESSAGE_BOT_REFUSED, MESSAGE_COMPUTED,
+    MESSAGE_PHASE, MESSAGE_SNAPSHOT, MESSAGE_VALUE, MESSAGE_VISITORS, PHASE_ANGRY, PHASE_CALM, PHASE_CHAOS,
+    PHASE_NAMES, ROW_COUNT, Reader, SLIDER_COUNT, SLIDER_NAMES, SLOT_COUNT, Slot, TEXT_COUNT, TEXT_NAMES, TOGGLE_COUNT,
+    TOGGLE_NAMES, WRITE_PATH, format_clock,
 };
 
 const SLIDER_ID_NAME: &str = "slider";
@@ -181,17 +181,17 @@ impl View {
     fn apply_message(&mut self, bytes: &[u8], now: u64) {
         let mut reader = Reader::new(bytes);
         match reader.read_u8() {
-            Some(MSG_SNAPSHOT) => self.apply_snapshot(&mut reader, now),
-            Some(MSG_VALUE) => {
+            Some(MESSAGE_SNAPSHOT) => self.apply_snapshot(&mut reader, now),
+            Some(MESSAGE_VALUE) => {
                 if let Some(slot) = reader.read_u8() {
                     let value = reader.read_rest();
                     self.apply_value(slot, value, now);
                 }
             }
-            Some(MSG_COMPUTED) => self.read_computed(&mut reader, now),
-            Some(MSG_VISITORS) => self.visitors = reader.read_u16().unwrap_or(self.visitors),
-            Some(MSG_PHASE) => self.read_phase(&mut reader, now),
-            Some(MSG_BOT_REFUSED) => {
+            Some(MESSAGE_COMPUTED) => self.read_computed(&mut reader, now),
+            Some(MESSAGE_VISITORS) => self.visitors = reader.read_u16().unwrap_or(self.visitors),
+            Some(MESSAGE_PHASE) => self.read_phase(&mut reader, now),
+            Some(MESSAGE_BOT_REFUSED) => {
                 if let Some(slot) = reader.read_u8() {
                     let text = core::str::from_utf8(reader.read_rest()).unwrap_or("");
                     self.bot_slot = slot;
@@ -663,7 +663,7 @@ fn keep_live(ui: &mut Ui, app: &mut App, now: u64) {
         app.retry_at = 0;
     }
     app.live.open(ui, LIVE_PATH);
-    while let Some(message) = app.live.next_msg(ui) {
+    while let Some(message) = app.live.next_message(ui) {
         match message {
             Ok(payload) => {
                 app.has_live = true;
@@ -1141,6 +1141,6 @@ nak_main!(
     },
     title = "Studio",
     description = "A shared control studio for a live stream, edited live by everyone who opens it.",
-    heap_size = 2 * MB,
+    heap_size = 2 * MIB,
     prefetch_route = true,
 );

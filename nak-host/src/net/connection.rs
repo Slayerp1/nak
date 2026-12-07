@@ -29,8 +29,8 @@ use super::{LoadError, PublisherChain};
 
 pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_RTTS: u32 = 8;
-/// The smallest stream window past `MAX_STREAM_CHUNK_BYTES` whose `MAX_STREAM_DATA` `quinn-proto` sends at once, since it
-/// sends one only for a raise of an eighth of the new window.
+/// The smallest stream window past `MAX_STREAM_CHUNK_BYTES` whose `MAX_STREAM_DATA` `quinn-proto` sends at once, since
+/// it sends one only for a raise of an eighth of the new window.
 const MIN_RAISED_STREAM_WINDOW: u32 = MAX_STREAM_CHUNK_BYTES + MAX_STREAM_CHUNK_BYTES / 7;
 const CRYPTO_ERROR_CODES: RangeInclusive<u64> = 0x100..=0x1FF;
 

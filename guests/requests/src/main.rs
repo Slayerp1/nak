@@ -42,9 +42,9 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
         app.taken += 1;
     }
     app.feed.open(ui, "/feed");
-    while let Some(Ok(msg)) = app.feed.next_msg(ui) {
+    while let Some(Ok(message)) = app.feed.next_message(ui) {
         app.msgs += 1;
-        let text = msg.text().unwrap_or("?").as_bytes();
+        let text = message.text().unwrap_or("?").as_bytes();
         let len = text.len().min(FED_BYTES - app.fed_len);
         app.fed[app.fed_len..app.fed_len + len].copy_from_slice(&text[..len]);
         app.fed_len += len;

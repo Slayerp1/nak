@@ -20,7 +20,7 @@ use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::{Completion, HostEnvironment, InputQueue, calculate_max_inserted, write_input_region};
 use crate::layout::{
     CapturedFrame, CaretTarget, ClipRect, FocusedField, FontMetrics, HeaderOutput, LayoutError, LayoutSolveResult,
-    LayoutSolver, ScrollContainer, SqeList, TargetSolve, TextSelection, TipTrigger, capture_header_output,
+    LayoutSolver, ScrollContainer, SqeList, TargetSolve, TextSelection, TooltipTrigger, capture_header_output,
     capture_panic_lines,
 };
 use crate::link::{escape_target, resolve_route};
@@ -40,7 +40,7 @@ use crate::scroll::{
 use crate::settings::SettingsState;
 use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};
 use crate::text_edit::{TextEdit, TextUnit};
-use crate::tooltip::TipState;
+use crate::tooltip::TooltipState;
 use crate::typed_address::TypedAddress;
 use guest_net::RequestError;
 use history::{History, HistoryEntry, HistoryWrite, ViewAddress};
@@ -154,7 +154,7 @@ pub struct InputState {
     pub has_push_activation : bool,
     pub pressed_id          : u64,
     /// When the tooltips of the frame show, with no `render()`.
-    pub tips                : TipState,
+    pub tooltips            : TooltipState,
     /// The anchor of the top layer of the placement 5 that holds the focus, which takes the focus when the guest closes
     /// that layer, or 0.
     pub focus_anchor_id     : u64,
@@ -557,8 +557,8 @@ impl View {
     }
 
     // @INVARIANT Input capture requires both the on-screen frame and the guest's latest frame to set
-    // `FRAME_OUTPUT_REQUEST_CAPTURE`, so a held frame that drops capture releases immediately without entering a capture
-    // requested only by an unpresented held frame
+    // `FRAME_OUTPUT_REQUEST_CAPTURE`, so a held frame that drops capture releases immediately without entering a
+    // capture requested only by an unpresented held frame
     pub fn wants_capture(&self) -> bool {
         let flags = self.output_flags & self.solver.output_flags();
         self.is_running() && flags & FRAME_OUTPUT_REQUEST_CAPTURE != 0
@@ -790,25 +790,25 @@ impl View {
         self.solver.elements().len()
     }
 
-    pub fn hit_test(&self, mouse_x: i32, mouse_y: i32) -> u64 {
-        self.solver.hit_test(mouse_x, mouse_y)
+    pub fn hit_test(&self, pointer_x: i32, pointer_y: i32) -> u64 {
+        self.solver.hit_test(pointer_x, pointer_y)
     }
 
-    pub fn find_hot_index(&self, mouse_x: i32, mouse_y: i32) -> Option<u32> {
-        let hot_index = self.solver.find_hot_index(mouse_x, mouse_y);
+    pub fn find_hot_index(&self, pointer_x: i32, pointer_y: i32) -> Option<u32> {
+        let hot_index = self.solver.find_hot_index(pointer_x, pointer_y);
         hot_index.map(|index| index as u32)
     }
 
-    pub fn find_hover_ids(&self, mouse_x: i32, mouse_y: i32) -> [u64; FRAME_HOVER_IDS] {
-        self.solver.find_hover_ids(mouse_x, mouse_y)
+    pub fn find_hover_ids(&self, pointer_x: i32, pointer_y: i32) -> [u64; FRAME_HOVER_IDS] {
+        self.solver.find_hover_ids(pointer_x, pointer_y)
     }
 
-    pub fn find_cursor_at(&self, mouse_x: i32, mouse_y: i32) -> u8 {
-        self.solver.find_cursor_at(mouse_x, mouse_y)
+    pub fn find_cursor_at(&self, pointer_x: i32, pointer_y: i32) -> u8 {
+        self.solver.find_cursor_at(pointer_x, pointer_y)
     }
 
-    pub fn is_drag_capture_at(&self, mouse_x: i32, mouse_y: i32) -> bool {
-        self.solver.is_drag_capture_at(mouse_x, mouse_y)
+    pub fn is_drag_capture_at(&self, pointer_x: i32, pointer_y: i32) -> bool {
+        self.solver.is_drag_capture_at(pointer_x, pointer_y)
     }
 
     /// The hot element of the last solve, the one the pane is painted with.
@@ -937,11 +937,11 @@ impl View {
         self.guest().is_some() && self.is_running()
     }
 
-    /// Whether a wheel on `axis` at `mouse_x` and `mouse_y` inside the View reaches the guest, because no scroll container
-    /// around the element under the pointer and no focused text area under it can scroll on that axis.
-    pub fn passes_wheel_to_guest(&self, mouse_x: i32, mouse_y: i32, axis: usize) -> bool {
-        let has_field = self.find_wheel_field(mouse_x, mouse_y, axis).is_some();
-        let ids = self.collect_pointer_scroll_ids(mouse_x, mouse_y);
+    /// Whether a wheel on `axis` at `pointer_x` and `pointer_y` inside the View reaches the guest, because no scroll
+    /// container around the element under the pointer and no focused text area under it can scroll on that axis.
+    pub fn passes_wheel_to_guest(&self, pointer_x: i32, pointer_y: i32, axis: usize) -> bool {
+        let has_field = self.find_wheel_field(pointer_x, pointer_y, axis).is_some();
+        let ids = self.collect_pointer_scroll_ids(pointer_x, pointer_y);
         let can_scroll = (ids.into_iter()).any(|id| self.calculate_max_scroll(Scrollbar { id, axis }) > 0);
         self.accepts_guest_input() && !can_scroll && !has_field
     }
@@ -952,29 +952,29 @@ impl View {
         let elements = self.solver.elements();
         let mut ids = Vec::new();
         let mut at = index;
-        while let Some(elem) = elements.get(at) {
-            if (elem.layout_flags & SCROLL_BITS) != 0 {
-                ids.push(elem.id);
+        while let Some(element) = elements.get(at) {
+            if (element.layout_flags & SCROLL_BITS) != 0 {
+                ids.push(element.id);
             }
             if at == 0 {
                 break;
             }
-            at = elem.parent_idx as usize;
+            at = element.parent_index as usize;
         }
         ids
     }
 
     /// The ids of the scroll containers around the element under the pointer, the innermost first.
-    pub fn collect_pointer_scroll_ids(&self, mouse_x: i32, mouse_y: i32) -> Vec<u64> {
-        let index = self.solver.hit_test_index(mouse_x, mouse_y);
+    pub fn collect_pointer_scroll_ids(&self, pointer_x: i32, pointer_y: i32) -> Vec<u64> {
+        let index = self.solver.hit_test_index(pointer_x, pointer_y);
         index.map_or_else(Vec::new, |index| self.collect_scroll_ids(index))
     }
 
     /// Whether the wheel target `id` is still under the pointer, the text area with focus under it or a scroll container
     /// around the element under it.
-    pub fn is_wheel_target_at(&self, mouse_x: i32, mouse_y: i32, id: u64) -> bool {
-        self.find_hot_text_area(mouse_x, mouse_y) == Some(id)
-            || self.collect_pointer_scroll_ids(mouse_x, mouse_y).contains(&id)
+    pub fn is_wheel_target_at(&self, pointer_x: i32, pointer_y: i32, id: u64) -> bool {
+        self.find_hot_text_area(pointer_x, pointer_y) == Some(id)
+            || self.collect_pointer_scroll_ids(pointer_x, pointer_y).contains(&id)
     }
 
     /// Whether the wheel target `id`, the text area with focus or a scroll container of the last solve, scrolls on `axis`.
@@ -1025,8 +1025,8 @@ impl View {
     }
 
     /// The scrollbar whose band lies under the pointer in the last solve, as `LayoutSolver::find_scrollbar_at` finds it.
-    pub fn find_scrollbar_at(&self, mouse_x: i32, mouse_y: i32) -> Option<Scrollbar> {
-        (self.solver).find_scrollbar_at(mouse_x, mouse_y, &self.input.scrolls)
+    pub fn find_scrollbar_at(&self, pointer_x: i32, pointer_y: i32) -> Option<Scrollbar> {
+        (self.solver).find_scrollbar_at(pointer_x, pointer_y, &self.input.scrolls)
     }
 
     /// Puts the environment of the user ahead of any event, for the opening frame of a new guest.
@@ -1126,16 +1126,16 @@ impl View {
     /// pointer from the innermost out.
     pub fn collect_wheel_targets(
         &self,
-        mouse_x: i32,
-        mouse_y: i32,
+        pointer_x: i32,
+        pointer_y: i32,
         bar: Option<Scrollbar>,
         axis: usize,
     ) -> Vec<Scrollbar> {
         let mut targets: Vec<Scrollbar> = bar.filter(|bar| bar.axis == axis).into_iter().collect();
-        if let Some(id) = self.find_wheel_field(mouse_x, mouse_y, axis) {
+        if let Some(id) = self.find_wheel_field(pointer_x, pointer_y, axis) {
             targets.push(Scrollbar { id, axis });
         }
-        for id in self.collect_pointer_scroll_ids(mouse_x, mouse_y) {
+        for id in self.collect_pointer_scroll_ids(pointer_x, pointer_y) {
             let chained = Scrollbar { id, axis };
             if !targets.contains(&chained) {
                 targets.push(chained);
@@ -1175,7 +1175,7 @@ impl View {
         (0..2).any(|axis| (speed < 0.0 && scroll[axis] > 0) || (speed > 0.0 && scroll[axis] < max_scroll[axis]))
     }
 
-    pub fn calculate_field_overshoot(&self, mouse_x: i32, mouse_y: i32) -> i32 {
+    pub fn calculate_field_overshoot(&self, pointer_x: i32, pointer_y: i32) -> i32 {
         let solver = &self.solver;
         let field = self.input.field_edit.as_ref();
         let input = field
@@ -1184,9 +1184,9 @@ impl View {
         input.map_or(0, |input| {
             let clip = solver.node_clip(input.index);
             let [at, min, max] = if input.is_multiline {
-                [mouse_y, clip.min_y, clip.max_y]
+                [pointer_y, clip.min_y, clip.max_y]
             } else {
-                [mouse_x, clip.min_x, clip.max_x]
+                [pointer_x, clip.min_x, clip.max_x]
             };
             (at - (max - 1)).max(0) - (min - at).max(0)
         })
@@ -1194,12 +1194,12 @@ impl View {
 
     pub fn place_field_caret(
         &mut self,
-        mouse_x: i32,
-        mouse_y: i32,
+        pointer_x: i32,
+        pointer_y: i32,
         pressed_unit: Option<TextUnit>,
         metrics: &mut TextMetrics,
     ) -> bool {
-        let is_past_edge = self.calculate_field_overshoot(mouse_x, mouse_y) != 0;
+        let is_past_edge = self.calculate_field_overshoot(pointer_x, pointer_y) != 0;
         let Some(field) = &mut self.input.field_edit else {
             return false;
         };
@@ -1207,7 +1207,7 @@ impl View {
         let picks_glyph_cell = unit != TextUnit::Char;
         let byte = self
             .solver
-            .hit_test_input_byte(field.id, mouse_x, mouse_y, picks_glyph_cell, metrics);
+            .hit_test_input_byte(field.id, pointer_x, pointer_y, picks_glyph_cell, metrics);
         if let Some(byte) = byte {
             field.edit.place_caret_by_unit(byte, pressed_unit);
             if is_past_edge {
@@ -1229,7 +1229,7 @@ impl View {
         let focused_id = self.focused_id();
         let untold_route_change = self.find_untold_route_change();
         let is_running = self.is_running();
-        let leaves_valid_range = self.is_outside_valid_range(|| [context.viewport_w, context.viewport_h]);
+        let leaves_valid_range = self.is_outside_valid_range(|| [context.viewport_width, context.viewport_height]);
         let guest = match &mut self.source {
             ViewSource::Guest(guest) => guest,
             ViewSource::Page(_) | ViewSource::Catalog(_) => {
@@ -1278,7 +1278,7 @@ impl View {
         } else if has_rendered && mem::take(&mut self.guest_sees_hidden) {
             context.input_flags |= FRAME_INPUT_SHOWN;
         }
-        self.sent_viewport = [context.viewport_w, context.viewport_h];
+        self.sent_viewport = [context.viewport_width, context.viewport_height];
         self.sent_scale = context.scale_permille;
         // Frame 0 reads the initial route directly without `FRAME_INPUT_ROUTE_CHANGED`, while a post-render `is_opening`
         // dispatch (such as a DevTools engine toggle) still reports any pending route change
@@ -1388,11 +1388,11 @@ impl View {
             0
         };
         let context = FrameContext {
-            viewport_w: self.sent_viewport[0],
-            viewport_h: self.sent_viewport[1],
+            viewport_width: self.sent_viewport[0],
+            viewport_height: self.sent_viewport[1],
             scale_permille: self.sent_scale,
-            mouse_x: NO_POINTER,
-            mouse_y: NO_POINTER,
+            pointer_x: NO_POINTER,
+            pointer_y: NO_POINTER,
             focused_id: self.input.sent_focused_id,
             timestamp_us,
             input_flags: FRAME_INPUT_HIDDEN | route_flag,
@@ -1687,8 +1687,8 @@ impl View {
     pub fn solve(
         &mut self,
         view_rect: ClipRect,
-        mouse_x: i32,
-        mouse_y: i32,
+        pointer_x: i32,
+        pointer_y: i32,
         fonts: &mut HostFonts,
         out_primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
@@ -1707,7 +1707,7 @@ impl View {
             self.solve_cache.forget();
         }
         let scrolls = &self.input.scrolls;
-        let target = self.solver.find_pointer_target(mouse_x, mouse_y, scrolls);
+        let target = self.solver.find_pointer_target(pointer_x, pointer_y, scrolls);
         let hot_index = target.hot_index;
         let hot_id = hot_index.map_or(0, |index| self.solver.elements()[index].id);
         let key = SolveKey {
@@ -1721,11 +1721,11 @@ impl View {
             is_pressed: self.is_pressed(hot_id),
             focus_ring_id: self.input.focus_ring_id,
             // The shell draws the tooltip of a cut text, so it changes no primitive of the View
-            shown_tip: (self.input.tips.shown()).filter(|trigger| !trigger.is_cut_text),
+            shown_tooltip: (self.input.tooltips.shown()).filter(|trigger| !trigger.is_cut_text),
             atlas_epoch: fonts.glyphs.epoch(),
             scale_permille: self.scale_permille(),
         };
-        let pointer = [mouse_x, mouse_y];
+        let pointer = [pointer_x, pointer_y];
         let idle_frames = self.solve_cache.count_idle_frames(key, out_primitives.len());
         let mut active_bar = key.active_bar;
         let is_copied = idle_frames >= COPY_IDLE_FRAMES;
@@ -3345,19 +3345,19 @@ impl View {
     fn run_solver(
         &mut self,
         key: SolveKey,
-        [mouse_x, mouse_y]: [i32; 2],
+        [pointer_x, pointer_y]: [i32; 2],
         fonts: &mut HostFonts,
         out_primitives: &mut [GpuPrimitive],
     ) -> TargetSolve {
         if let Some(field) = &self.input.field_edit {
             self.solver.set_preedit(field.edit.preedit());
         }
-        self.solver.set_shown_tip(key.shown_tip);
+        self.solver.set_shown_tooltip(key.shown_tooltip);
         let TargetSolve { mut solved, target } = self.solver.solve_with_target(
             key.view_rect,
             &self.input.scrolls,
-            mouse_x,
-            mouse_y,
+            pointer_x,
+            pointer_y,
             self.input.pressed_id,
             key.selection,
             key.focused_field,
@@ -3498,13 +3498,14 @@ impl View {
     }
 
     // The focused text area under the pointer when the wheel scrolls it on `axis`, which for a text area is y
-    fn find_wheel_field(&self, mouse_x: i32, mouse_y: i32, axis: usize) -> Option<u64> {
-        self.find_hot_text_area(mouse_x, mouse_y).filter(|_| axis == VERTICAL)
+    fn find_wheel_field(&self, pointer_x: i32, pointer_y: i32, axis: usize) -> Option<u64> {
+        self.find_hot_text_area(pointer_x, pointer_y)
+            .filter(|_| axis == VERTICAL)
     }
 
     // The text area with focus when it lies under the pointer
-    fn find_hot_text_area(&self, mouse_x: i32, mouse_y: i32) -> Option<u64> {
-        let hot_id = self.solver.hit_test(mouse_x, mouse_y);
+    fn find_hot_text_area(&self, pointer_x: i32, pointer_y: i32) -> Option<u64> {
+        let hot_id = self.solver.hit_test(pointer_x, pointer_y);
         let field = self.input.field_edit.as_ref();
         let field = field.filter(|field| field.id == hot_id && field.edit.is_multiline());
         field.map(|field| field.id)
@@ -3815,7 +3816,7 @@ impl RenderJob {
             // The viewport and the scale come from the context the Host keeps. The copy in the Frame Arena is the guest's,
             // so a viewport read there would pass a range that leaves out the real one, and a scale read there would send
             // the conversion of every frame to the main thread
-            let viewport = [self.context.viewport_w, self.context.viewport_h];
+            let viewport = [self.context.viewport_width, self.context.viewport_height];
             self.is_held = self.may_hold && arena.read_frame_context().output_flags & FRAME_OUTPUT_HOLD != 0;
             if self.is_hidden || self.is_held {
                 self.pass0 = capture_header_output(&arena, viewport, &mut self.hidden_title, &mut self.sqes)
@@ -3914,7 +3915,7 @@ struct SolveKey {
     hot_index             : Option<u32>,
     is_pressed            : bool,
     focus_ring_id         : u64,
-    shown_tip             : Option<TipTrigger>,
+    shown_tooltip         : Option<TooltipTrigger>,
     atlas_epoch           : u32,
     scale_permille        : u16,
 }

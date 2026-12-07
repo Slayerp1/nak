@@ -2,7 +2,7 @@
 #![no_main]
 
 use nak_sdk::{
-    Frame, MB, Style, TextBuffer, Tone, Ui, Variant, WatchEntry, heap_alloc_slice, id, item_id, item_index, nak_main,
+    Frame, MIB, Style, TextBuffer, Tone, Ui, Variant, WatchEntry, heap_alloc_slice, id, item_id, item_index, nak_main,
 };
 
 const DEFAULT_CARD_COUNT: u32 = 10_000;
@@ -131,7 +131,7 @@ impl MasonryLayout {
             let Some(index) = item_index(entry.id, CARD_ID_NAME).filter(|&i| i < card_count) else {
                 continue;
             };
-            let h = entry.h.min(u32::from(u16::MAX)) as u16;
+            let h = entry.height.min(u32::from(u16::MAX)) as u16;
             if self.heights[index as usize] != h {
                 self.heights[index as usize] = h;
                 self.needs_layout = true;
@@ -189,7 +189,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
         ui.request_redraw();
     }
     let viewport = match board {
-        None if app.is_virtual => [ui.viewport_w().every_px(), ui.viewport_h().every_px()],
+        None if app.is_virtual => [ui.viewport_width().every_px(), ui.viewport_height().every_px()],
         _ => [0; 2],
     };
     if app.is_virtual {
@@ -318,15 +318,20 @@ fn write_bar(ui: &mut Ui, app: &mut App) {
     });
 }
 
-fn prepare_virtual_board(app: &mut App, frame: &Frame, [viewport_w, viewport_h]: [u16; 2], board: Option<&WatchEntry>) {
-    let page_w = u32::from(viewport_w).saturating_sub(2 * u32::from(PAGE_PADDING));
-    let width = board.map_or(page_w, |entry| entry.w);
+fn prepare_virtual_board(
+    app: &mut App,
+    frame: &Frame,
+    [viewport_width, viewport_height]: [u16; 2],
+    board: Option<&WatchEntry>,
+) {
+    let page_w = u32::from(viewport_width).saturating_sub(2 * u32::from(PAGE_PADDING));
+    let width = board.map_or(page_w, |entry| entry.width);
     match app.layout {
         Layout::Grid => {
             let cols = ((width + u32::from(BOARD_GAP)) / CARD_STRIDE).max(1);
             let rows = app.card_count.div_ceil(cols);
             let old_cols = if app.grid_cols == 0 { cols } else { app.grid_cols };
-            let view_h = u32::from(viewport_h);
+            let view_h = u32::from(viewport_height);
             let range = calculate_grid_rows(board, app.grid_rows, rows, old_cols, cols, view_h);
             app.grid_rows = range;
             app.grid_cols = cols;
@@ -356,7 +361,7 @@ fn calculate_grid_rows(
         return [0, (2 * view_h).div_ceil(GRID_ROW_STRIDE).clamp(1, rows)];
     };
     let written = end.saturating_sub(first);
-    let row_h = (entry.rendered_h.checked_div(written)).map_or(GRID_ROW_STRIDE, |h| h.max(1));
+    let row_h = (entry.rendered_height.checked_div(written)).map_or(GRID_ROW_STRIDE, |h| h.max(1));
     let row_anchor = item_index(entry.anchor_id, ROW_ID_NAME).map(|row| row * old_cols);
     let open_anchor = item_index(entry.anchor_id, OPEN_ID_NAME);
     let anchor = (row_anchor.or(open_anchor))
@@ -372,7 +377,7 @@ fn calculate_grid_rows(
             (row, top - i64::from(scroll_y), 0)
         }
     };
-    let h = i64::from(entry.h);
+    let h = i64::from(entry.height);
     let above = (h + anchor_offset).max(0) as u32;
     let below = (2 * h - anchor_offset).max(h) as u32 + row_below_anchor;
     let first = anchor.saturating_sub(above.div_ceil(row_h));
@@ -405,7 +410,7 @@ fn write_virtual_masonry(ui: &mut Ui, app: &App, board: Option<&WatchEntry>, fir
     let card_count = app.card_count;
     let lane_count = masonry.lane_count as usize;
     let (view_top, view_h) = board.map_or((0, i64::from(first_view_h)), |entry| {
-        (i64::from(entry.scroll_y), i64::from(entry.h))
+        (i64::from(entry.scroll_y), i64::from(entry.height))
     });
     let mut top = (view_top - view_h).max(0) as u32;
     let mut bottom = (view_top + 2 * view_h).max(0) as u32;
@@ -476,7 +481,7 @@ fn write_virtual_masonry(ui: &mut Ui, app: &App, board: Option<&WatchEntry>, fir
 
 fn write_card(ui: &mut Ui, index: u32, step: u32, masonry: bool) {
     let theme = ui.theme;
-    let slot_idx = (index as usize) % TITLES.len();
+    let slot_index = (index as usize) % TITLES.len();
     let seed = index.wrapping_add(step);
     let value = seed.wrapping_mul(7919) % 100_000;
     let permille = (seed.wrapping_mul(37) % 1001) as u16;
@@ -491,11 +496,11 @@ fn write_card(ui: &mut Ui, index: u32, step: u32, masonry: bool) {
     let delta_color = if rising { theme.success } else { theme.danger };
     let panel = ui.style_panel().w(CARD_WIDTH).pad(CARD_PADDING).gap(8);
     let panel = if masonry { panel.expand_w() } else { panel };
-    let note = NOTES[slot_idx];
+    let note = NOTES[slot_index];
     ui.container(panel, |ui| {
         ui.row(Style::new().expand_w().center_cross().gap(8), |ui| {
             let title = Style::new().wrap().expand_w();
-            ui.text(title, TITLES[slot_idx]);
+            ui.text(title, TITLES[slot_index]);
             ui.text(ui.style_badge(status.tone), status.label);
         });
         let value_style = Style::new().font_size(24);
@@ -553,6 +558,6 @@ nak_main!(
             needs_layout: true,
         },
     },
-    frame_arena_size = 16 * MB,
+    frame_arena_size = 16 * MIB,
     title = "Dashboard"
 );

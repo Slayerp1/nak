@@ -176,8 +176,8 @@ fn a_new_handle_takes_an_idle_action_ahead_of_an_untaken_result() {
     );
 }
 
-// C10. Catches a stream that ended with `Oversized` and stays ended after `set_buffer_bytes` raised its buffer, which the rustdoc
-// of `next_msg` promises opens it again
+// C10. Catches a stream that ended with `Oversized` and stays ended after `set_buffer_bytes` raised its buffer, which
+// the rustdoc of `next_message` promises opens it again
 #[test]
 fn a_stream_raised_by_set_buffer_bytes_after_oversized_opens_again() {
     let _statics = lock_sdk_statics();
@@ -190,7 +190,7 @@ fn a_stream_raised_by_set_buffer_bytes_after_oversized_opens_again() {
     guest.complete_call(open[0], stream_head());
     guest.run_frame(now, 2 * FRAME_US, |ui| {
         stream.open(ui, "/feed");
-        assert!(stream.next_msg(ui).is_none());
+        assert!(stream.next_message(ui).is_none());
     });
     let mut message = 100_000u32.to_le_bytes().to_vec();
     message.extend_from_slice(b"head of a long message");
@@ -198,7 +198,7 @@ fn a_stream_raised_by_set_buffer_bytes_after_oversized_opens_again() {
     let mut ended = None;
     guest.run_frame(now, 3 * FRAME_US, |ui| {
         stream.open(ui, "/feed");
-        ended = stream.next_msg(ui).map(|msg| msg.map(|_| ()));
+        ended = stream.next_message(ui).map(|message| message.map(|_| ()));
     });
     assert_eq!(ended, Some(Err(NetError::Transport(TransportError::Oversized))));
     net.take_sent();

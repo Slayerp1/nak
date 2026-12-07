@@ -10,7 +10,8 @@ pub const MAX_DNS_NAME_BYTES: usize = 253;
 /// Maximum `tbsCertificate` byte length, sized to hold eight max-length DNS SANs and a key chain of
 /// `MAX_KEY_ROTATIONS` links in its extension.
 pub const MAX_DELEGATION_TBS_BYTES: usize = 2656 + MAX_KEY_CHAIN_BYTES;
-/// Maximum DER byte length of a signed delegation certificate, covering `MAX_DELEGATION_TBS_BYTES` and signature wrapper.
+/// Maximum DER byte length of a signed delegation certificate, covering `MAX_DELEGATION_TBS_BYTES` and signature
+/// wrapper.
 pub const MAX_DELEGATION_CERT_BYTES: usize = MAX_DELEGATION_TBS_BYTES + 128;
 /// UTF-8 issuer Common Name embedded in every delegation certificate.
 // @SECURITY Distinct issuer CN separates delegations from `.nak` signatures (`SIG_DOMAIN`) under the same publisher key

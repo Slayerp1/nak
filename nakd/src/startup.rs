@@ -13,7 +13,7 @@ use nak_abi::delegation::{DelegationSan, MAX_DELEGATION_CERT_BYTES, MAX_DELEGATI
 use nak_abi::rotation::{PublisherIdentity, has_chain_key};
 use nak_abi::wire::{DEFAULT_DEV_PORT, DEFAULT_PORT};
 use nak_pack::{
-    PublisherKeyFile, build_delegation_with_chain, derive_pubkey, format_pubkey_hex, generate_key,
+    PublisherKeyFile, build_delegation_with_chain, derive_pubkey, format_pubkey_hex, generate_seed,
     parse_publisher_key_file,
 };
 use nak_transport::{DelegationCheckError, VerifiedDelegation, verify_delegation};
@@ -21,7 +21,7 @@ use nak_transport::{DelegationCheckError, VerifiedDelegation, verify_delegation}
 use crate::catalog::{Catalog, read_single_file_stem};
 use crate::limits::MIN_IP_MEMORY;
 use crate::os::raise_open_file_limit;
-use crate::static_files::StaticDir;
+use crate::static_files::StaticFiles;
 use crate::upstream::Upstreams;
 
 pub(crate) const DEFAULT_MAX_MEMORY_MIB: usize = 512;
@@ -226,7 +226,7 @@ impl BackendOptions {
 #[rustfmt::skip]
 pub struct Site {
     pub(crate) catalog      : Arc<Catalog>,
-    pub(crate) static_dir   : Arc<StaticDir>,
+    pub(crate) static_files : Arc<StaticFiles>,
     pub(crate) cert_der     : Vec<u8>,
     pub(crate) server_seed  : [u8; KEY_SIZE],
     pub(crate) not_after    : u64,
@@ -260,14 +260,14 @@ impl Site {
             .unwrap_or(if is_dev { DEFAULT_DEV_PORT } else { DEFAULT_PORT });
         let target = &options.target;
         let metadata = fs::metadata(target).map_err(|error| format!("cannot read {}: {error}", target.display()))?;
-        let files_dir = if metadata.is_dir() {
+        let files_folder = if metadata.is_dir() {
             target.clone()
         } else {
             let stem = read_single_file_stem(target)?;
             target.with_file_name(stem)
         };
-        let abs_files_dir = std::path::absolute(&files_dir)
-            .map_err(|error| format!("cannot resolve {}: {error}", files_dir.display()))?;
+        let abs_files_folder = std::path::absolute(&files_folder)
+            .map_err(|error| format!("cannot resolve {}: {error}", files_folder.display()))?;
         let secret_key_path = match &options.keys {
             KeyFiles::Publisher(key_path) => key_path,
             KeyFiles::Delegation { server_key, .. } => server_key,
@@ -286,15 +286,15 @@ impl Site {
                     ));
                 }
                 let publisher_key = read_publisher_key(key_path)?;
-                if is_inside(key_path, &files_dir) {
+                if is_inside(key_path, &files_folder) {
                     notices.push(format!(
                         "warning: --key {} is inside the served folder (excluded from the served files, move it outside to be safe)",
                         key_path.display()
                     ));
                 }
-                let server_seed = generate_key();
+                let server_seed = generate_seed();
                 let sans = build_dev_sans(&options.binds)?;
-                let serial = u64::from_le_bytes(generate_key()[..8].try_into().expect("8 bytes")) | 1;
+                let serial = u64::from_le_bytes(generate_seed()[..8].try_into().expect("8 bytes")) | 1;
                 let cert = build_delegation_with_chain(
                     &publisher_key.seed,
                     serial,
@@ -310,7 +310,7 @@ impl Site {
             KeyFiles::Delegation { cert, server_key } => {
                 let cert_der = read_delegation(cert)?;
                 let server_seed = read_key(server_key)?;
-                if is_inside(server_key, &files_dir) {
+                if is_inside(server_key, &files_folder) {
                     return Err(format!(
                         "--server-key {} is inside the served folder, where every file is public",
                         server_key.display()
@@ -360,17 +360,17 @@ impl Site {
         if options.limits.max_upstream_sockets.is_some() && upstreams.count_addresses() == 0 {
             return Err("--max-upstream-sockets needs at least one --upstream".to_owned());
         }
-        let hidden_folders = upstreams.collect_hidden_folders(&abs_files_dir);
-        let static_folders = upstreams.collect_static_folders(&abs_files_dir);
-        let static_dir = Arc::new(StaticDir::new(
-            abs_files_dir,
+        let hidden_folders = upstreams.collect_hidden_folders(&abs_files_folder);
+        let static_folders = upstreams.collect_static_folders(&abs_files_folder);
+        let static_files = Arc::new(StaticFiles::new(
+            abs_files_folder,
             abs_secret_key,
             hidden_folders,
             static_folders,
         ));
         Ok(Self {
             catalog: Arc::new(catalog),
-            static_dir,
+            static_files,
             cert_der,
             server_seed,
             not_after,

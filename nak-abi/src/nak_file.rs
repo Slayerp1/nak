@@ -55,7 +55,8 @@ pub const MANIFEST_PREFETCH_ROUTE: u32 = 1 << 0;
 pub const NAK_FILE_SUFFIX: &str = ".nak";
 /// Suffix of the symbol table beside an image.
 pub const SYM_FILE_SUFFIX: &str = ".sym";
-/// First line of a symbol table, followed by the first `SYM_TAG_BYTES` of the image's `NakHeader::signature` in lowercase hex.
+/// First line of a symbol table, followed by the first `SYM_TAG_BYTES` of the image's `NakHeader::signature` in
+/// lowercase hex.
 pub const SYM_TAG_PREFIX: &str = "sig ";
 /// Leading byte count (`16`) of `NakHeader` signature encoded as lowercase hex on a `.sym` tag line.
 pub const SYM_TAG_BYTES: usize = 16;
@@ -128,7 +129,8 @@ pub struct NakManifestSection {
     pub permissions      : u32,
     /// Guest call stack size in bytes (16 KB multiple up to `MAX_STACK_BYTES`).
     pub stack_size       : u32,
-    /// Guest Ephemeral Frame Arena size in bytes (16 KB multiple up to `MAX_FRAME_ARENA_BYTES`, at least `MIN_FRAME_ARENA_BYTES`).
+    /// Guest Ephemeral Frame Arena size in bytes (16 KB multiple up to `MAX_FRAME_ARENA_BYTES`, at least
+    /// `MIN_FRAME_ARENA_BYTES`).
     pub frame_arena_size : u32,
     /// Guest Persistent App Heap size in bytes (0 or 16 KB multiple up to `MAX_HEAP_BYTES`).
     pub heap_size        : u32,
@@ -293,7 +295,8 @@ pub enum HeaderError {
     InvalidEntryOffset(u32),
     /// `stack_size` fell outside `OS_PAGE_BYTES..=MAX_STACK_BYTES` or was misaligned to `OS_PAGE_BYTES`.
     InvalidStackSize(u32),
-    /// `frame_arena_size` fell outside `MIN_FRAME_ARENA_BYTES..=MAX_FRAME_ARENA_BYTES` or was misaligned to `OS_PAGE_BYTES`.
+    /// `frame_arena_size` fell outside `MIN_FRAME_ARENA_BYTES..=MAX_FRAME_ARENA_BYTES` or was misaligned to
+    /// `OS_PAGE_BYTES`.
     InvalidFrameArenaSize(u32),
     /// `heap_size` exceeded `MAX_HEAP_BYTES` or was misaligned to `OS_PAGE_BYTES`.
     InvalidHeapSize(u32),
@@ -612,7 +615,8 @@ pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError
     })
 }
 
-/// Parses and validates strictly ascending trailing TLV records up to `MAX_TRAILING_TLV_BYTES`, returning extracted metadata.
+/// Parses and validates strictly ascending trailing TLV records up to `MAX_TRAILING_TLV_BYTES`, returning extracted
+/// metadata.
 pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, EnvelopeError> {
     if trailing_tlv.len() > MAX_TRAILING_TLV_BYTES {
         return Err(EnvelopeError::TrailingTlvTooLarge(trailing_tlv.len()));

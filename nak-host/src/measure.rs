@@ -191,8 +191,8 @@ fn load_guest(name: &str) -> NakInstance {
 
 fn build_view_context() -> FrameContext {
     FrameContext {
-        viewport_w: VIEWPORT[0],
-        viewport_h: VIEWPORT[1],
+        viewport_width: VIEWPORT[0],
+        viewport_height: VIEWPORT[1],
         ..FrameContext::default()
     }
 }
@@ -282,7 +282,7 @@ fn measure_fresh_solve(
     let mut fonts = HostFonts::new();
     let view_rect = ClipRect::from_viewport(0, 0, view_w, VIEW_H);
     let elements = solver.elements().len();
-    let [mouse_x, mouse_y] = pointer;
+    let [pointer_x, pointer_y] = pointer;
     solver.solve(
         view_rect,
         &ScrollStates::default(),
@@ -302,8 +302,8 @@ fn measure_fresh_solve(
         solver.solve(
             view_rect,
             &scrolls,
-            mouse_x,
-            mouse_y,
+            pointer_x,
+            pointer_y,
             0,
             None,
             None,
@@ -332,12 +332,12 @@ fn measure_dashboard_solve_again(name: &str, view_widths: [i32; 2], scroll_share
     let top = ScrollStates::default();
     let mut solve = |solver: &mut LayoutSolver, state: usize, scrolls: &ScrollStates| {
         let view_rect = ClipRect::from_viewport(0, 0, view_widths[state], VIEW_H);
-        let [mouse_x, mouse_y] = pointers[state];
+        let [pointer_x, pointer_y] = pointers[state];
         solver.solve(
             view_rect,
             scrolls,
-            mouse_x,
-            mouse_y,
+            pointer_x,
+            pointer_y,
             0,
             None,
             None,
@@ -413,7 +413,7 @@ fn open_dashboard_view() -> View {
 // A page that scrolls with `SCROLL_LISTS` lists of `ROWS_PER_LIST` rows, each list a scroll container with its own id
 fn build_scroll_lists() -> Vec<UiElement> {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
         ..UiElement::default()
     };
@@ -422,14 +422,14 @@ fn build_scroll_lists() -> Vec<UiElement> {
         let list_index = elements.len() as u32;
         elements.push(UiElement {
             id: item_id(LIST_ID_NAME, at),
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
             width: LIST_W,
             height: LIST_BOX_H,
             ..UiElement::default()
         });
         let row = UiElement {
-            parent_idx: list_index,
+            parent_index: list_index,
             width: LIST_W,
             height: LIST_ROW_H,
             bg_color: LIST_ROW_BG,
@@ -443,13 +443,13 @@ fn build_scroll_lists() -> Vec<UiElement> {
 // A page with a table that scrolls on x, of fit rows of fixed cells wider than the View
 fn build_scroll_table() -> Vec<UiElement> {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
         ..UiElement::default()
     };
     let table = UiElement {
         id: item_id(TABLE_ID_NAME, 0),
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: CONTAINER_COL | LAYOUT_SCROLL_X,
         ..UiElement::default()
     };
@@ -457,12 +457,12 @@ fn build_scroll_table() -> Vec<UiElement> {
     for _ in 0..TABLE_ROWS {
         let row_index = elements.len() as u32;
         elements.push(UiElement {
-            parent_idx: 1,
+            parent_index: 1,
             layout_flags: CONTAINER_ROW,
             ..UiElement::default()
         });
         let cell = UiElement {
-            parent_idx: row_index,
+            parent_index: row_index,
             width: TABLE_CELL_W,
             height: TABLE_CELL_H,
             bg_color: LIST_ROW_BG,
@@ -486,19 +486,19 @@ fn build_sticky_scroll_table() -> Vec<UiElement> {
 // A page that scrolls with a block above and below a list of `LONG_LIST_ROWS` rows with ids, from the row `first_row` on
 fn build_long_list_page(first_row: usize) -> Vec<UiElement> {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
         ..UiElement::default()
     };
     let block = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         width: LIST_W,
         height: PAGE_BLOCK_H,
         ..UiElement::default()
     };
     let list = UiElement {
         id: item_id(LONG_LIST_ID_NAME, 0),
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
         width: LIST_W,
         height: LONG_LIST_BOX_H,
@@ -508,7 +508,7 @@ fn build_long_list_page(first_row: usize) -> Vec<UiElement> {
     for row in first_row..LONG_LIST_ROWS {
         elements.push(UiElement {
             id: item_id(LONG_LIST_ROW_ID_NAME, row as u32),
-            parent_idx: 2,
+            parent_index: 2,
             width: LIST_W,
             height: LIST_ROW_H,
             bg_color: LIST_ROW_BG,
@@ -1335,7 +1335,7 @@ fn measure_dashboard_solve_cache() {
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let mut fonts = HostFonts::new();
     let mut solve =
-        |view: &mut View, view_rect, mouse_x| view.solve(view_rect, mouse_x, -1, &mut fonts, &mut primitives);
+        |view: &mut View, view_rect, pointer_x| view.solve(view_rect, pointer_x, -1, &mut fonts, &mut primitives);
     let solved = solve(&mut view, view_rect, -1);
     println!(
         "dashboard solve cache: {elements} elements, {} primitives kept, {} bytes",
@@ -1367,8 +1367,8 @@ fn measure_dashboard_solve_cache() {
     });
     measure("dashboard View::solve, pointer moves", "element", || {
         for frame in 0..MEASURED_DASHBOARD_FRAMES {
-            let mouse_x = if frame % 2 == 0 { OTHER_NO_POINTER } else { -1 };
-            black_box(solve(&mut view, view_rect, mouse_x));
+            let pointer_x = if frame % 2 == 0 { OTHER_NO_POINTER } else { -1 };
+            black_box(solve(&mut view, view_rect, pointer_x));
         }
         MEASURED_DASHBOARD_FRAMES * elements
     });
@@ -1392,8 +1392,8 @@ fn measure_doom_timedemo() {
         for call in 0..=click + 5_000 {
             let hover_id = if call == 300 || call == click { timedemo } else { 0 };
             let context = FrameContext {
-                viewport_w: 1030,
-                viewport_h: 700,
+                viewport_width: 1030,
+                viewport_height: 700,
                 timestamp_us: 1_000_000 + call * 4_000,
                 hover_ids: [hover_id, 0, 0, 0, 0, 0],
                 clicked_id: if call == click { timedemo } else { 0 },
@@ -1457,8 +1457,8 @@ fn measure_showcase_canvas_place_images() {
     );
     view.set_scale(CANVAS_SCALE_PERMILLE);
     let context = FrameContext {
-        viewport_w: CANVAS_VIEWPORT[0],
-        viewport_h: CANVAS_VIEWPORT[1],
+        viewport_width: CANVAS_VIEWPORT[0],
+        viewport_height: CANVAS_VIEWPORT[1],
         scale_permille: CANVAS_SCALE_PERMILLE,
         ..FrameContext::default()
     };

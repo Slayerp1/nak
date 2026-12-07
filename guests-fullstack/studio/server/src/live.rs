@@ -10,8 +10,8 @@ use nakd::{AppError, Bytes, CONTENT_UTF8, SendError, StreamWriter};
 use crate::filter::Filter;
 use crate::limits::WriteBuckets;
 use crate::proto::{
-    CODE_BAD_REQUEST, CODE_RATE_LIMITED, CODE_REFUSED, MSG_BOT_REFUSED, MSG_COMPUTED, MSG_PHASE, MSG_SNAPSHOT,
-    MSG_VALUE, MSG_VISITORS, PHASE_CALM, Reader,
+    CODE_BAD_REQUEST, CODE_RATE_LIMITED, CODE_REFUSED, MESSAGE_BOT_REFUSED, MESSAGE_COMPUTED, MESSAGE_PHASE,
+    MESSAGE_SNAPSHOT, MESSAGE_VALUE, MESSAGE_VISITORS, PHASE_CALM, Reader,
 };
 use crate::studio::Studio;
 
@@ -62,7 +62,7 @@ impl Live {
         }
         let snapshot = inner.create_snapshot();
         writer
-            .try_send_msg(snapshot)
+            .try_send_message(snapshot)
             .map_err(|_| refusal(CODE_RATE_LIMITED, "The server is busy, try again"))?;
         inner.visitors.push(Visitor { writer, ip });
         inner.broadcast_visitors();
@@ -85,9 +85,9 @@ impl Live {
     pub(crate) fn write_from_bot(&self, slot: u8, payload: &[u8]) {
         let mut inner = self.inner.lock().unwrap();
         if let Err(reason) = inner.apply(slot, payload, &self.filter) {
-            let mut msg = vec![MSG_BOT_REFUSED, slot];
-            msg.extend_from_slice(reason.as_bytes());
-            inner.broadcast(msg);
+            let mut message = vec![MESSAGE_BOT_REFUSED, slot];
+            message.extend_from_slice(reason.as_bytes());
+            inner.broadcast(message);
         }
     }
 
@@ -99,8 +99,8 @@ impl Live {
         let mut inner = self.inner.lock().unwrap();
         inner.phase = phase;
         inner.phase_ends = ends;
-        let msg = inner.create_phase_message();
-        inner.broadcast(msg);
+        let message = inner.create_phase_message();
+        inner.broadcast(message);
     }
 
     pub(crate) fn sweep(&self) {
@@ -180,19 +180,19 @@ impl Inner {
     fn apply(&mut self, slot: u8, payload: &[u8], filter: &Filter) -> Result<(), String> {
         let change = self.studio.apply(slot, payload, filter)?;
         self.is_dirty = true;
-        let mut msg = vec![MSG_VALUE];
-        msg.extend_from_slice(&change.value);
-        self.broadcast(msg);
+        let mut message = vec![MESSAGE_VALUE];
+        message.extend_from_slice(&change.value);
+        self.broadcast(message);
         if change.changes_computed {
-            let mut msg = vec![MSG_COMPUTED];
-            self.studio.encode_computed(&mut msg);
-            self.broadcast(msg);
+            let mut message = vec![MESSAGE_COMPUTED];
+            self.studio.encode_computed(&mut message);
+            self.broadcast(message);
         }
         Ok(())
     }
 
     fn create_snapshot(&self) -> Vec<u8> {
-        let mut out = vec![MSG_SNAPSHOT];
+        let mut out = vec![MESSAGE_SNAPSHOT];
         out.extend_from_slice(&(self.visitors.len() as u16).to_le_bytes());
         out.extend_from_slice(&self.create_phase_message()[1..]);
         self.studio.encode_slots(&mut out);
@@ -204,22 +204,22 @@ impl Inner {
         let left = self.phase_ends.map_or(0, |ends| {
             ends.saturating_duration_since(Instant::now()).as_millis() as u32
         });
-        let mut msg = vec![MSG_PHASE, self.phase];
-        msg.extend_from_slice(&left.to_le_bytes());
-        msg
+        let mut message = vec![MESSAGE_PHASE, self.phase];
+        message.extend_from_slice(&left.to_le_bytes());
+        message
     }
 
     fn broadcast_visitors(&mut self) {
-        let mut msg = vec![MSG_VISITORS];
-        msg.extend_from_slice(&(self.visitors.len() as u16).to_le_bytes());
-        self.broadcast(msg);
+        let mut message = vec![MESSAGE_VISITORS];
+        message.extend_from_slice(&(self.visitors.len() as u16).to_le_bytes());
+        self.broadcast(message);
     }
 
-    fn broadcast(&mut self, msg: Vec<u8>) {
-        let msg = Bytes::from(msg);
+    fn broadcast(&mut self, message: Vec<u8>) {
+        let message = Bytes::from(message);
         let before = self.visitors.len();
         self.visitors
-            .retain(|visitor| !matches!(visitor.writer.try_send_msg(msg.clone()), Err(SendError::Closed)));
+            .retain(|visitor| !matches!(visitor.writer.try_send_message(message.clone()), Err(SendError::Closed)));
         if self.visitors.len() != before {
             self.broadcast_visitors();
         }

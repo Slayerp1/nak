@@ -700,7 +700,7 @@ fn a_chat_stream_that_gets_a_message_15_ms_before_a_look_of_level_2_keeps_its_st
         );
         let boundary = harness.core.shared().started() + WINDOW_LEN * 3;
         harness.now = boundary - Duration::from_millis(15);
-        writers.lock().unwrap()[0].try_send_msg(vec![9u8; 20]).unwrap();
+        writers.lock().unwrap()[0].try_send_message(vec![9u8; 20]).unwrap();
         harness.drain_jobs();
 
         tick(&mut harness, 3);
@@ -1892,7 +1892,7 @@ fn run_next_disk_job(harness: &mut Harness) {
     let Some(Job::Disk(request)) = harness.core.poll_job() else {
         panic!("a disk job waits");
     };
-    let completion = request.execute(&harness.static_dir);
+    let completion = request.execute(&harness.static_files);
     harness.core.handle_completion(completion, harness.now);
 }
 

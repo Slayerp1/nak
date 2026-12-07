@@ -99,9 +99,9 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
             ),
         );
         ui.label(format_args!(
-            "mouse_x {} mouse_y {} motion {} {} wheel {}",
-            frame.mouse_x(),
-            frame.mouse_y(),
+            "pointer_x {} pointer_y {} motion {} {} wheel {}",
+            frame.pointer_x(),
+            frame.pointer_y(),
             app.motion[0],
             app.motion[1],
             app.wheel

@@ -20,18 +20,18 @@ use crate::{SinkKey, Ui};
 
 const DEFAULT_STREAM_BYTES: u32 = 64 * 1024;
 const MIN_STREAM_BYTES: u32 = 1024;
-const MSG_PREFIX_LEN: u32 = size_of::<u32>() as u32;
+const MESSAGE_PREFIX_LEN: u32 = size_of::<u32>() as u32;
 
 /// Declarative server stream handle stored in the `App` state of `nak_main!`. Call [`Stream::open`] in every `render`
 /// that displays the stream, and read incoming data with [`Stream::next_chunk`] for raw byte chunks or
-/// [`Stream::next_msg`] for length-prefixed messages sent via `nakd`'s `StreamWriter::try_send_msg`. At most one read
-/// stays in flight at a time and the next read is queued once buffered data is consumed, so a stream pauses on the
-/// server while the app stops reading it.
+/// [`Stream::next_message`] for length-prefixed messages sent via `nakd`'s `StreamWriter::try_send_message`. At most
+/// one read stays in flight at a time and the next read is queued once buffered data is consumed, so a stream pauses on
+/// the server while the app stops reading it.
 ///
 /// Once a stream ends or fails, it opens again only when the request changes or after [`Stream::reconnect`] or
 /// [`Stream::close`] is called ahead of `open`. Each `Stream` allocates a 64 KiB heap buffer on first open (or the size
-/// configured with [`Stream::set_buffer_bytes`]). When all 256 handle slots are taken or the heap has no room for that buffer,
-/// [`Stream::error`] gives [`TransportError::OutOfMemory`] until [`Stream::reconnect`] or [`Stream::close`].
+/// configured with [`Stream::set_buffer_bytes`]). When all 256 handle slots are taken or the heap has no room for that
+/// buffer, [`Stream::error`] gives [`TransportError::OutOfMemory`] until [`Stream::reconnect`] or [`Stream::close`].
 pub struct Stream {
     slot: u16,
     options: u16,
@@ -84,8 +84,8 @@ impl Stream {
     }
 
     /// Sets the target buffer size between 1 KiB and 16 MiB (default 64 KiB), applied when the next stream opens. Each
-    /// [`Stream::next_chunk`] call yields up to the buffer size (capped at 512 KiB), and [`Stream::next_msg`] accepts
-    /// messages up to the buffer size minus their 4-byte length prefix. A stream that ended with
+    /// [`Stream::next_chunk`] call yields up to the buffer size (capped at 512 KiB), and [`Stream::next_message`]
+    /// accepts messages up to the buffer size minus their 4-byte length prefix. A stream that ended with
     /// [`TransportError::Oversized`] opens again on the next [`Stream::open`] when the new size is larger.
     pub fn set_buffer_bytes(&mut self, bytes: u32) {
         let class = find_class(bytes.clamp(MIN_STREAM_BYTES, MAX_SQE_RECV_BYTES)).unwrap_or(0);
@@ -104,7 +104,7 @@ impl Stream {
     }
 
     /// Yields the latest arrived byte chunk once and queues the next chunk read in the same frame, pausing the stream
-    /// while chunks go unread. When called after [`Stream::next_msg`], returns the remaining unread bytes with
+    /// while chunks go unread. When called after [`Stream::next_message`], returns the remaining unread bytes with
     /// [`Payload::text`] set to `None`. The returned slice stays valid through the end of the current `render` frame.
     pub fn next_chunk(&mut self, ui: &mut Ui) -> Option<Payload<'_>> {
         let index = self.find()?;
@@ -133,19 +133,19 @@ impl Stream {
     /// Yields the next length-prefixed message once (reassembled across chunks) and queues another read once buffered
     /// messages are consumed. Returns `Some(Err(error))` once when the stream fails, ends mid-message
     /// ([`TransportError::ResetOrTruncated`]), or declares a message larger than the buffer allows
-    /// ([`TransportError::Oversized`], which closes the stream until [`Stream::set_buffer_bytes`] raises the buffer). Each message
-    /// validates UTF-8 for [`Payload::text`] and stays valid through the end of the current `render` frame. Visible Views
-    /// may take one message per frame because each message schedules a follow-up frame until `next_msg` returns `None`. A
-    /// hidden View wakes immediately for completions while its background CPU budget allows, so draining fast feeds in a
-    /// `while let` loop avoids burning one wake per message.
-    pub fn next_msg(&mut self, ui: &mut Ui) -> Option<Result<Payload<'_>, NetError>> {
+    /// ([`TransportError::Oversized`], which closes the stream until [`Stream::set_buffer_bytes`] raises the buffer).
+    /// Each message validates UTF-8 for [`Payload::text`] and stays valid through the end of the current `render`
+    /// frame. Visible Views may take one message per frame because each message schedules a follow-up frame until
+    /// `next_message` returns `None`. A hidden View wakes immediately for completions while its background CPU budget
+    /// allows, so draining fast feeds in a `while let` loop avoids burning one wake per message.
+    pub fn next_message(&mut self, ui: &mut Ui) -> Option<Result<Payload<'_>, NetError>> {
         if self.options & (OPTION_NO_SLOT | OPTION_NO_SLOT_TAKEN) == OPTION_NO_SLOT {
             self.options |= OPTION_NO_SLOT_TAKEN;
             return Some(Err(NetError::Transport(TransportError::OutOfMemory)));
         }
         let index = self.find()?;
         let mut slot = read_slot(index);
-        take_msg(ui, index, &mut slot)
+        take_message(ui, index, &mut slot)
     }
 
     /// Returns `true` from [`Stream::open`] until the server response header arrives, including while waiting for frame
@@ -171,9 +171,9 @@ impl Stream {
             })
     }
 
-    /// Returns the [`NetError`] that ended the stream, or `None` while connecting, open, or cleanly ended. A stream that
-    /// ends mid-message reports [`TransportError::ResetOrTruncated`] once [`Stream::next_msg`] reaches the truncated tail
-    /// ([`Stream::is_ended`] stays `false` until then). When all 256 handle slots are occupied, returns
+    /// Returns the [`NetError`] that ended the stream, or `None` while connecting, open, or cleanly ended. A stream
+    /// that ends mid-message reports [`TransportError::ResetOrTruncated`] once [`Stream::next_message`] reaches the
+    /// truncated tail ([`Stream::is_ended`] stays `false` until then). When all 256 handle slots are occupied, returns
     /// [`TransportError::OutOfMemory`] until [`Stream::reconnect`] or [`Stream::close`] is called.
     pub fn error(&self) -> Option<NetError> {
         if self.options & OPTION_NO_SLOT != 0 {
@@ -183,7 +183,7 @@ impl Stream {
     }
 
     /// Returns the [`Payload`] sent with a [`NetError::App`] response to [`Stream::open`], matching [`super::Query`].
-    /// [`Stream::next_chunk`] and [`Stream::next_msg`] omit error payloads from stream data.
+    /// [`Stream::next_chunk`] and [`Stream::next_message`] omit error payloads from stream data.
     pub fn error_body(&self) -> Option<Payload<'_>> {
         let slot = read_slot(self.find()?);
         (slot.state == STATE_ENDED).then(|| read_payload(&slot, HOLDS_ERROR_BODY))?
@@ -320,30 +320,30 @@ impl Drop for Stream {
     }
 }
 
-fn take_msg<'a>(ui: &mut Ui, index: usize, slot: &mut Slot) -> Option<Result<Payload<'a>, NetError>> {
+fn take_message<'a>(ui: &mut Ui, index: usize, slot: &mut Slot) -> Option<Result<Payload<'a>, NetError>> {
     let at = slot.read_pos;
     let ready = if slot.payload.holds() == HOLDS_ERROR_BODY {
         0
     } else {
         slot.payload.len() - at
     };
-    if ready >= MSG_PREFIX_LEN {
-        let prefix = slot.payload.read_bytes(slot.block, at, MSG_PREFIX_LEN, false).bytes;
+    if ready >= MESSAGE_PREFIX_LEN {
+        let prefix = slot.payload.read_bytes(slot.block, at, MESSAGE_PREFIX_LEN, false).bytes;
         let len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
-        if len > calculate_class_size(usize::from(slot.class)) - MSG_PREFIX_LEN {
+        if len > calculate_class_size(usize::from(slot.class)) - MESSAGE_PREFIX_LEN {
             cancel_op(slot);
             end_locally(slot, TRANSPORT_ERR_OVERSIZED);
             slot.marks |= MARK_TAKEN;
             write_slot(index, *slot);
             return Some(Err(NetError::Transport(TransportError::Oversized)));
         }
-        if len <= ready - MSG_PREFIX_LEN {
-            slot.read_pos = at + MSG_PREFIX_LEN + len;
+        if len <= ready - MESSAGE_PREFIX_LEN {
+            slot.read_pos = at + MESSAGE_PREFIX_LEN + len;
             mark_for_slot_pass(slot, MARK_DRAINING);
             write_slot(index, *slot);
-            let msg = slot.payload.read_bytes(slot.block, at + MSG_PREFIX_LEN, len, false);
-            let is_utf8 = core::str::from_utf8(msg.bytes).is_ok();
-            return Some(Ok(Payload { is_utf8, ..msg }));
+            let message = slot.payload.read_bytes(slot.block, at + MESSAGE_PREFIX_LEN, len, false);
+            let is_utf8 = core::str::from_utf8(message.bytes).is_ok();
+            return Some(Ok(Payload { is_utf8, ..message }));
         }
     }
     slot.marks &= !MARK_DRAINING;

@@ -30,9 +30,9 @@ pub const DEFAULT_SCALE_PERMILLE: u16 = 1000;
 /// Set while a part of the box is inside the View after the clips of its ancestors.
 pub const WATCH_FLAG_VISIBLE: u32 = 1 << 0;
 
-/// Set by the Host in `FrameContext::input_flags` while the View has the keys and the mouse, with or without a button held.
-/// The pointer is locked and hidden then, `FrameContext::mouse_x` and `mouse_y` hold the point where it was locked, and its
-/// motion arrives in the `delta_x` and `delta_y` of `EVENT_POINTER`.
+/// Set by the Host in `FrameContext::input_flags` while the View has the keys and the mouse, with or without a button
+/// held. The pointer is locked and hidden then, `FrameContext::pointer_x` and `pointer_y` hold the point where it was
+/// locked, and its motion arrives in the `delta_x` and `delta_y` of `EVENT_POINTER`.
 pub const FRAME_INPUT_HAS_CAPTURE: u32 = 1 << 0;
 /// Set by the Host in `FrameContext::input_flags` when the user edited the text of the field `TextSplice::field_id` since the
 /// previous `render()`. The `TextSplice` of the edit starts the input region, and `FRAME_INPUT_TEXT_SUBMITTED` is never set
@@ -117,24 +117,24 @@ pub const FRAME_OUTPUT_ACTIVE_BITS: u32 = FRAME_OUTPUT_ARENA_OVERFLOW
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct FrameContext {
-    /// Page area width in logical pixels when this frame was built, the widest box whose device pixels fit the View.
-    /// A guest reads it through `Ui::viewport_w`, which records the range, so a frame that branches on it renders again
-    /// only when the width crosses a value it was compared with.
-    pub viewport_w         : u16,
-    /// Like `viewport_w`, the height.
-    pub viewport_h         : u16,
+    /// Page area width in logical pixels when this frame was built, the widest box whose device pixels fit the View. A
+    /// guest reads it through `Ui::viewport_width`, which records the range, so a frame that branches on it renders
+    /// again only when the width crosses a value it was compared with.
+    pub viewport_width     : u16,
+    /// Like `viewport_width`, the height.
+    pub viewport_height    : u16,
     /// The device pixels per logical pixel, in thousandths, 1250 on a display at 125 %. A guest writes the lengths of a
-    /// `UiElement` and reads sizes and positions in logical pixels, apart from `WatchEntry::dev_inner_w` and
-    /// `dev_inner_h`.
+    /// `UiElement` and reads sizes and positions in logical pixels, apart from `WatchEntry::dev_inner_width` and
+    /// `dev_inner_height`.
     pub scale_permille     : u16,
     /// The `key::MOD_*` keys held when the Host built this frame.
     pub modifiers          : u16,
     /// The logical pixel of the pointer relative to the View, rounded down, or -1 outside it. During the drag of an
     /// `EXT_DRAG_CAPTURE` element it follows the pointer past the edges of the View, where it can be negative. With
     /// `FRAME_INPUT_HAS_CAPTURE` set, the point where the pointer was locked.
-    pub mouse_x            : i16,
-    /// Like `mouse_x`, on the vertical axis.
-    pub mouse_y            : i16,
+    pub pointer_x          : i16,
+    /// Like `pointer_x`, on the vertical axis.
+    pub pointer_y          : i16,
     /// The `FRAME_INPUT_*` bits.
     pub input_flags        : u32,
     /// The `id` of the pointer target held down by the primary button when the Host built this frame, or 0 when that
@@ -195,11 +195,11 @@ pub struct FrameContext {
     /// The smallest viewport width in logical px at which this frame stays valid. The frame is valid for the widths from
     /// `valid_w_min` up to `valid_w_end`, the end left out, and both 0 mean a frame that read no width. The Host runs
     /// `render()` before its next solve once the width leaves the range, and Pass 0 refuses a frame whose range leaves
-    /// out the width it was built at. `nak-sdk` fills the range from `Ui::viewport_w`.
+    /// out the width it was built at. `nak-sdk` fills the range from `Ui::viewport_width`.
     pub valid_w_min        : u16,
     /// The end of the range of `valid_w_min`, left out of it, or 0 for no upper bound.
     pub valid_w_end        : u16,
-    /// Like `valid_w_min`, the heights, filled from `Ui::viewport_h`.
+    /// Like `valid_w_min`, the heights, filled from `Ui::viewport_height`.
     pub valid_h_min        : u16,
     /// Like `valid_w_end`, the heights.
     pub valid_h_end        : u16,
@@ -286,29 +286,29 @@ pub struct TextSplice {
     pub inserted_len : u32,
 }
 
-/// The box inside the padding of an element with a `WATCH` after the last layout of the Host, in the logical pixels of the
-/// View where `PointerEvent::x_subpx / 16` lies, after the scrolls of every scroll container around the element. A container
-/// with `LAYOUT_SCROLL_Y` has the height of its content in `content_h` and its scroll in `scroll_y`, and a container with
-/// `LAYOUT_SCROLL_X` has the width of its content in `content_w` and its scroll in `scroll_x`. On an axis without its bit
-/// an element has the content equal to its box and a scroll of 0. In a container with `LAYOUT_SCROLL_Y`, `anchor_id` names
-/// the element the Host keeps in place when the content above it changes, chosen as CSS Scroll Anchoring chooses it.
-/// `anchor_offset` is the distance of that element below the top of the box inside the padding. Both are 0 at a scroll of
-/// 0 and when no element with an id meets the scrollport. `rendered_h` is 0 on an element without an `EXT_VIRTUAL_LIST`
-/// block.
+/// The box inside the padding of an element with a `WATCH` after the last layout of the Host, in the logical pixels of
+/// the View where `PointerEvent::x_subpx / 16` lies, after the scrolls of every scroll container around the element. A
+/// container with `LAYOUT_SCROLL_Y` has the height of its content in `content_height` and its scroll in `scroll_y`, and
+/// a container with `LAYOUT_SCROLL_X` has the width of its content in `content_width` and its scroll in `scroll_x`. On
+/// an axis without its bit an element has the content equal to its box and a scroll of 0. In a container with
+/// `LAYOUT_SCROLL_Y`, `anchor_id` names the element the Host keeps in place when the content above it changes, chosen
+/// as CSS Scroll Anchoring chooses it. `anchor_offset` is the distance of that element below the top of the box inside
+/// the padding. Both are 0 at a scroll of 0 and when no element with an id meets the scrollport. `rendered_height` is 0
+/// on an element without an `EXT_VIRTUAL_LIST` block.
 ///
-/// The entry of an element with an `EXT_VIRTUAL_LIST` block reads as the entry of a list that scrolls itself. `scroll_y` is
-/// the top of the view below the top of the list inside its padding, negative while the list starts below the top of the
-/// view. `h` is the height of the view and `dev_inner_h` its device pixels. `content_h` is the inner height of the list,
-/// `above_h + rows + below_h`, and `rendered_h` the height of the written rows. `anchor_id` and `anchor_offset` are the
-/// anchor of the scroll container of the view when it lies inside the list, its offset measured from the top of the view,
-/// and 0 otherwise. `x`, `y` and `w` stay the box. The list fills the width of its parent, or its `max_w`, so a new range
-/// of rows leaves `w` as it was.
+/// The entry of an element with an `EXT_VIRTUAL_LIST` block reads as the entry of a list that scrolls itself.
+/// `scroll_y` is the top of the view below the top of the list inside its padding, negative while the list starts below
+/// the top of the view. `height` is the height of the view and `dev_inner_height` its device pixels. `content_height`
+/// is the inner height of the list, `above_h + rows + below_h`, and `rendered_height` the height of the written rows.
+/// `anchor_id` and `anchor_offset` are the anchor of the scroll container of the view when it lies inside the list, its
+/// offset measured from the top of the view, and 0 otherwise. `x`, `y` and `width` stay the box. The list fills the
+/// width of its parent, or its `max_w`, so a new range of rows leaves `width` as it was.
 ///
-/// Such a guest writes its rows around the row of `anchor_id`, `(h + anchor_offset).max(0)` of height above it and
-/// `(2 * h - anchor_offset).max(h)` from it down, counted by `rendered_h` over the rows of its last frame. With an
-/// `anchor_id` of 0 or of no row it starts at the row its estimate puts at `scroll_y.max(0)`, at most the last row. It ends
-/// the range at the count of rows, and counts by its estimate when its last frame wrote no row. Its `above_h` and
-/// `below_h` are the rows it leaves out at each end times the estimate of a row and its gap.
+/// Such a guest writes its rows around the row of `anchor_id`, `(height + anchor_offset).max(0)` of height above it and
+/// `(2 * height - anchor_offset).max(height)` from it down, counted by `rendered_height` over the rows of its last
+/// frame. With an `anchor_id` of 0 or of no row it starts at the row its estimate puts at `scroll_y.max(0)`, at most
+/// the last row. It ends the range at the count of rows, and counts by its estimate when its last frame wrote no row.
+/// Its `above_h` and `below_h` are the rows it leaves out at each end times the estimate of a row and its gap.
 ///
 /// `w` and `h` are the largest logical sizes whose device pixels fit the box, so a child of that size never overflows it.
 /// `x`, `y` and the scrolls round up, and `content_w` and `content_h` are `w` and `h` plus the overflow of the content
@@ -322,35 +322,35 @@ pub struct TextSplice {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct WatchEntry {
     /// Unique watched element `id` from `UiElement`.
-    pub id            : u64,
+    pub id               : u64,
     /// Scroll-anchoring target element `id` in a `LAYOUT_SCROLL_Y` container, or `0`.
-    pub anchor_id     : u64,
+    pub anchor_id        : u64,
     /// Content-box left coordinate in View logical pixels after ancestor scroll offsets.
-    pub x             : i32,
+    pub x                : i32,
     /// Content-box top coordinate in View logical pixels after ancestor scroll offsets.
-    pub y             : i32,
+    pub y                : i32,
     /// Content-box width in logical pixels that fits inside its device-pixel box.
-    pub w             : u32,
+    pub width            : u32,
     /// Content-box height in logical pixels (or scrollport height for `EXT_VIRTUAL_LIST`).
-    pub h             : u32,
+    pub height           : u32,
     /// Total scrollable content width in logical pixels (equals `w` without `LAYOUT_SCROLL_X`).
-    pub content_w     : u32,
+    pub content_width    : u32,
     /// Total scrollable content height in logical pixels (equals `h` without `LAYOUT_SCROLL_Y`).
-    pub content_h     : u32,
+    pub content_height   : u32,
     /// Current horizontal scroll offset in logical pixels (`0` without `LAYOUT_SCROLL_X`).
-    pub scroll_x      : i32,
+    pub scroll_x         : i32,
     /// Current vertical scroll offset in logical pixels (or list offset for `EXT_VIRTUAL_LIST`).
-    pub scroll_y      : i32,
+    pub scroll_y         : i32,
     /// Distance in logical pixels of `anchor_id` below the scrollport content top (`0` when unanchored).
-    pub anchor_offset : i32,
+    pub anchor_offset    : i32,
     /// Height in logical pixels of written virtual-list rows (`0` without `EXT_VIRTUAL_LIST`).
-    pub rendered_h    : u32,
+    pub rendered_height  : u32,
     /// Content-box width in physical device pixels.
-    pub dev_inner_w   : u16,
+    pub dev_inner_width  : u16,
     /// Content-box height in physical device pixels.
-    pub dev_inner_h   : u16,
+    pub dev_inner_height : u16,
     /// Watch status bitmask (`WATCH_FLAG_VISIBLE`).
-    pub flags         : u32,
+    pub flags            : u32,
 }
 
 /// The most elements a frame watches in a Frame Arena of `frame_arena_size` bytes, so their entries take at most half of the
@@ -374,12 +374,12 @@ const _: () = {
     assert!(align_of::<FrameContext>() == CPU_CACHE_LINE_SIZE);
     assert!(FRAME_CONTEXT_BYTES as usize == size_of::<FrameContext>());
     assert!(FRAME_ELEMENTS_OFFSET == FRAME_CONTEXT_BYTES);
-    assert!(offset_of!(FrameContext, viewport_w) == 0);
-    assert!(offset_of!(FrameContext, viewport_h) == 2);
+    assert!(offset_of!(FrameContext, viewport_width) == 0);
+    assert!(offset_of!(FrameContext, viewport_height) == 2);
     assert!(offset_of!(FrameContext, scale_permille) == 4);
     assert!(offset_of!(FrameContext, modifiers) == 6);
-    assert!(offset_of!(FrameContext, mouse_x) == 8);
-    assert!(offset_of!(FrameContext, mouse_y) == 10);
+    assert!(offset_of!(FrameContext, pointer_x) == 8);
+    assert!(offset_of!(FrameContext, pointer_y) == 10);
     assert!(offset_of!(FrameContext, input_flags) == 12);
     assert!(offset_of!(FrameContext, pressed_id) == 16);
     assert!(offset_of!(FrameContext, clicked_id) == 24);
@@ -428,12 +428,12 @@ const _: () = {
     assert!(offset_of!(WatchEntry, id) == 0);
     assert!(offset_of!(WatchEntry, anchor_id) == 8);
     assert!(offset_of!(WatchEntry, x) == 16 && offset_of!(WatchEntry, y) == 20);
-    assert!(offset_of!(WatchEntry, w) == 24 && offset_of!(WatchEntry, h) == 28);
-    assert!(offset_of!(WatchEntry, content_w) == 32 && offset_of!(WatchEntry, content_h) == 36);
+    assert!(offset_of!(WatchEntry, width) == 24 && offset_of!(WatchEntry, height) == 28);
+    assert!(offset_of!(WatchEntry, content_width) == 32 && offset_of!(WatchEntry, content_height) == 36);
     assert!(offset_of!(WatchEntry, scroll_x) == 40 && offset_of!(WatchEntry, scroll_y) == 44);
     assert!(offset_of!(WatchEntry, anchor_offset) == 48);
-    assert!(offset_of!(WatchEntry, rendered_h) == 52);
-    assert!(offset_of!(WatchEntry, dev_inner_w) == 56 && offset_of!(WatchEntry, dev_inner_h) == 58);
+    assert!(offset_of!(WatchEntry, rendered_height) == 52);
+    assert!(offset_of!(WatchEntry, dev_inner_width) == 56 && offset_of!(WatchEntry, dev_inner_height) == 58);
     assert!(offset_of!(WatchEntry, flags) == 60);
     assert!(max_watch_entries(MIN_FRAME_ARENA_BYTES) == 128);
 

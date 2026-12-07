@@ -350,15 +350,15 @@ impl Job {
     }
 
     /// Returns `true` when the request has not retried and satisfies `validate_header_fields` for `0-RTT` early data.
-    pub(super) fn can_go_early(&self) -> bool {
+    pub(super) fn can_send_early(&self) -> bool {
         if self.has_retried || self.busy_retries > 0 {
             return false;
         }
         match &self.kind {
             JobKind::Load | JobKind::Symbols { .. } => true,
             JobKind::Action(_) | JobKind::Stream(_) => false,
-            JobKind::Query(call) => can_query_go_early(call),
-            JobKind::Picture(picture) => can_query_go_early(&picture.call),
+            JobKind::Query(call) => can_send_early(call),
+            JobKind::Picture(picture) => can_send_early(&picture.call),
         }
     }
 
@@ -1191,7 +1191,7 @@ fn build_call_head(call: &CallRequest, flags: u16) -> Vec<u8> {
     [&header[..], call.slug.as_bytes(), &call.path, &call.meta].concat()
 }
 
-fn can_query_go_early(call: &CallRequest) -> bool {
+fn can_send_early(call: &CallRequest) -> bool {
     let len = REQUEST_SIZE + call.slug.len() + call.path.len() + call.body.len();
     call.meta.is_empty() && call.flags & SQE_NO_0RTT == 0 && len <= MAX_0RTT_REPLAY_BYTES
 }

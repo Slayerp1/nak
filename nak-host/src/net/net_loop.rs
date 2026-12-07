@@ -26,7 +26,7 @@ use nak_abi::wire::{
 use nak_transport::{
     Clock, ConnectRacer, FALLBACK_DELAY, RacerAction, SystemClock, TLS_MUX_SCRATCH_SIZE, TlsMux, Transport,
     UDP_RECV_BATCH_SIZE, UDP_RECV_BUFFER_SIZE, UdpPort, UdpRecvOutcome, build_client_quic_config,
-    build_client_tls_config, event_runs_read, event_runs_write,
+    build_client_tls_config, is_read_event, is_write_event,
 };
 
 use super::address::{Host, RemoteAddress, filter_resolved};
@@ -228,8 +228,8 @@ impl NetLoop {
             }
         }
         for event in events.iter() {
-            let runs_read = event_runs_read(event);
-            let runs_write = event_runs_write(event);
+            let runs_read = is_read_event(event);
+            let runs_write = is_write_event(event);
             match event.token() {
                 WAKER => {}
                 token if UDP_TOKENS.contains(&token) => {
@@ -1708,7 +1708,8 @@ impl Origin {
                                 .is_some_and(|shown| pin.find_conflict(shown, KeySource::Server).is_none())
                     }
                 };
-                if is_waiting || !is_key_shown || (is_early && !job.can_go_early()) || (is_tcp && job.is_quic_only()) {
+                if is_waiting || !is_key_shown || (is_early && !job.can_send_early()) || (is_tcp && job.is_quic_only())
+                {
                     continue;
                 }
                 let head = job.build_request_head(is_early);

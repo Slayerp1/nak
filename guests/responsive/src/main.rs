@@ -73,14 +73,14 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     // === Step 2. Query viewport ranges and emit the UI tree ===
     // Level 3. Each comparison narrows the widths this frame holds for. Compare in every frame, since a result kept in
     // App records no width and the Host would never run render to update it.
-    let has_sidebar = ui.viewport_w().at_least(SIDEBAR_W + CONTENT_MIN_W);
-    let has_inline_nav = !has_sidebar && ui.viewport_w().at_least(BAR_NAV_W);
+    let has_sidebar = ui.viewport_width().at_least(SIDEBAR_W + CONTENT_MIN_W);
+    let has_inline_nav = !has_sidebar && ui.viewport_width().at_least(BAR_NAV_W);
     if has_sidebar || has_inline_nav {
         app.menu_open = false;
     }
     let viewport = app
         .every_px
-        .then(|| [ui.viewport_w().every_px(), ui.viewport_h().every_px()]);
+        .then(|| [ui.viewport_width().every_px(), ui.viewport_height().every_px()]);
     ui.container(ui.style_page(), |ui| {
         write_bar(ui, app, has_sidebar, has_inline_nav);
         write_frame_strip(ui, app, has_sidebar, has_inline_nav, viewport);

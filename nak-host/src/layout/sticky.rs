@@ -31,7 +31,7 @@ impl LayoutSolver {
         let mut ancestors = Vec::new();
         let mut at = index;
         while at != 0 {
-            at = elements[at].parent_idx as usize;
+            at = elements[at].parent_index as usize;
             ancestors.push(at as u32);
         }
         ancestors.reverse();
@@ -49,7 +49,7 @@ impl LayoutSolver {
         for sticky in &self.frame.stickies {
             let sticky_index = sticky.index as usize;
             let flags = elements[sticky_index].layout_flags;
-            let parent = elements[sticky_index].parent_idx;
+            let parent = elements[sticky_index].parent_index;
             if sticky_index >= count
                 || (flags & HOST_HIDDEN) != 0
                 || sticky.scrollers[axis] as usize != container
@@ -88,7 +88,7 @@ impl LayoutSolver {
         nearest.clear();
         nearest.resize(2 * (last + 1), 0);
         for index in 1..=last {
-            let parent = elements[index].parent_idx as usize;
+            let parent = elements[index].parent_index as usize;
             let p_flags = elements[parent].layout_flags;
             for axis in [HORIZONTAL, VERTICAL] {
                 nearest[2 * index + axis] = if (p_flags & SCROLL_AXIS_BITS[axis]) != 0 || is_top_layer(p_flags) {
@@ -126,7 +126,7 @@ impl LayoutSolver {
         scratch.clear();
         scratch.resize(count, count as u32);
         for position in 0..count {
-            let parent = elements[visible[position] as usize].parent_idx;
+            let parent = elements[visible[position] as usize].parent_index;
             while scratch.len() > count {
                 let open = scratch[scratch.len() - 1] as usize;
                 if visible[open] <= parent {
@@ -230,16 +230,16 @@ impl LayoutSolver {
     }
 
     fn calculate_sticky_bounds(&self, parent: usize, axis: usize) -> [i64; 2] {
-        let elem = &self.frame.elements()[parent];
+        let element = &self.frame.elements()[parent];
         let node = &self.scratch[parent];
         let [pad_start, pad_end] = if axis == VERTICAL {
-            [elem.padding[0], elem.padding[2]]
+            [element.padding[0], element.padding[2]]
         } else {
-            [elem.padding[3], elem.padding[1]]
+            [element.padding[3], element.padding[1]]
         }
         .map(i64::from);
         let box_start = i64::from([node.x, node.y][axis]);
-        if (elem.layout_flags & SCROLL_AXIS_BITS[axis]) != 0
+        if (element.layout_flags & SCROLL_AXIS_BITS[axis]) != 0
             && let Some(at) = self.frame.find_scroll_record(parent)
         {
             let record = &self.frame.scroll_containers[at];

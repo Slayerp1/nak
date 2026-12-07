@@ -17,7 +17,7 @@ use ed25519_dalek::VerifyingKey;
 use nak_abi::delegation::{DelegationSan, MAX_DELEGATION_SANS, NO_EXPIRATION_SECS, validate_dns_name};
 use nak_abi::rotation::has_chain_key;
 use nak_pack::{
-    PackOptions, PublisherKeyFile, build_delegation_with_chain, derive_pubkey, format_pubkey_hex, generate_key,
+    PackOptions, PublisherKeyFile, build_delegation_with_chain, derive_pubkey, format_pubkey_hex, generate_seed,
     pack_with_options, parse_pubkey_hex, parse_publisher_key_file, rotate_key,
 };
 
@@ -87,7 +87,7 @@ fn main() -> ExitCode {
 }
 
 fn write_key(path: &Path) -> Result<String, String> {
-    let key = generate_key();
+    let key = generate_seed();
     write_key_file(path, &key)?;
     Ok(format!(
         "wrote 32-byte key to {}, public key {}",
@@ -98,7 +98,7 @@ fn write_key(path: &Path) -> Result<String, String> {
 
 fn write_rotate(key_path: &Path, out_path: &Path) -> Result<String, String> {
     let current = read_publisher_key(key_path)?;
-    let new_seed = generate_key();
+    let new_seed = generate_seed();
     let file = rotate_key(&current, &new_seed).map_err(|e| format!("cannot rotate {}: {e}", key_path.display()))?;
     write_key_file(out_path, &file)?;
     Ok(format!(

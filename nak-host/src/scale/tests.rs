@@ -21,9 +21,9 @@ const SCALES: [u16; 14] = [
 fn an_element_converts_to_the_same_device_pixels_as_field_by_field() {
     for scale_permille in SCALES {
         for px in 0..=u16::MAX {
-            let elem = UiElement {
+            let element = UiElement {
                 id: 0x0123_4567_89AB_CDEF,
-                parent_idx: 7,
+                parent_index: 7,
                 layout_flags: if px % 3 == 0 { LAYOUT_WIDTH_PERMILLE } else { 0 },
                 text_offset: 9,
                 text_len: 11,
@@ -38,14 +38,14 @@ fn an_element_converts_to_the_same_device_pixels_as_field_by_field() {
                 corner_radius: px.wrapping_mul(7),
                 border_width: px as u8,
                 shadow_blur: (px >> 8) as u8,
-                ext_idx: 0xDEAD_BEEF,
+                ext_index: 0xDEAD_BEEF,
                 role: 3,
                 dir_and_level: 5,
                 a11y_flags: 0xF00F,
             };
             assert_eq!(
-                scale_element(&elem, scale_permille),
-                scale_element_by_field(&elem, scale_permille),
+                scale_element(&element, scale_permille),
+                scale_element_by_field(&element, scale_permille),
                 "{px} at {scale_permille}"
             );
         }

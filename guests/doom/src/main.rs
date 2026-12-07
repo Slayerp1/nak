@@ -7,7 +7,7 @@ use core::mem;
 use core::slice;
 
 use nak_sdk::{
-    EVENT_KEY_DOWN, FRAME_INPUT_HAS_CAPTURE, Frame, MB, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY,
+    EVENT_KEY_DOWN, FRAME_INPUT_HAS_CAPTURE, Frame, MIB, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY,
     SUBPX_PER_UNIT, Style, Tone, Ui, Variant, WHEEL_UNIT_PIXEL, id, key, nak_main,
 };
 
@@ -560,7 +560,7 @@ unsafe fn queue_button_changes(previous: u32, current: u32) {
 }
 
 fn write_page(frame: &Frame, ui: &mut Ui, game: &Game) {
-    let viewport = [ui.viewport_w().every_px(), ui.viewport_h().every_px()];
+    let viewport = [ui.viewport_width().every_px(), ui.viewport_height().every_px()];
     let hud = if calculate_picture_width(viewport, &FULL_HUD) >= FULL_HUD_MIN_WIDTH {
         &FULL_HUD
     } else {
@@ -589,9 +589,9 @@ fn write_page(frame: &Frame, ui: &mut Ui, game: &Game) {
     });
 }
 
-fn calculate_picture_width([viewport_w, viewport_h]: [u16; 2], hud: &HudForm) -> u32 {
-    let picture_h = u32::from(viewport_h.saturating_sub(hud.height + HUD_GAP));
-    u32::from(viewport_w)
+fn calculate_picture_width([viewport_width, viewport_height]: [u16; 2], hud: &HudForm) -> u32 {
+    let picture_h = u32::from(viewport_height.saturating_sub(hud.height + HUD_GAP));
+    u32::from(viewport_width)
         .min(picture_h * u32::from(SCREEN_WIDTH) / u32::from(SCREEN_HEIGHT))
         .max(MIN_PICTURE_WIDTH)
 }
@@ -927,4 +927,4 @@ struct DoomHud {
     level_tics    : c_int,
 }
 
-nak_main!(render, heap_size = 10 * MB, title = "DOOM");
+nak_main!(render, heap_size = 10 * MIB, title = "DOOM");

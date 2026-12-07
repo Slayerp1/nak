@@ -42,7 +42,7 @@ impl LayoutSolver {
         let lengths = [rect.w, rect.h].map(i64::from);
         let mut at = index;
         while at != 0 && !is_top_layer(elements[at].layout_flags) {
-            at = elements[at].parent_idx as usize;
+            at = elements[at].parent_index as usize;
             if (elements[at].layout_flags & SCROLL_BITS) == 0 {
                 continue;
             }
@@ -268,7 +268,7 @@ impl LayoutSolver {
             if at == 0 {
                 return false;
             }
-            at = elements[at].parent_idx as usize;
+            at = elements[at].parent_index as usize;
         }
     }
 }

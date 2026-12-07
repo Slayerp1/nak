@@ -90,14 +90,14 @@ pub fn write_screenshot(
         .to_device(scale_permille)
         .ok_or_else(|| format!("the page of {width}x{height} passes 65535 device pixels on a side at this scale"))?;
     view.set_scale(scale_permille);
-    let [viewport_w, viewport_h] =
+    let [viewport_width, viewport_height] =
         [size.width, size.height].map(|side| to_logical_size(side.into(), scale_permille).min(u16::MAX.into()) as u16);
     let context = FrameContext {
-        viewport_w,
-        viewport_h,
+        viewport_width,
+        viewport_height,
         scale_permille,
-        mouse_x: NO_POINTER,
-        mouse_y: NO_POINTER,
+        pointer_x: NO_POINTER,
+        pointer_y: NO_POINTER,
         ..FrameContext::default()
     };
     let mut timings = FrameTimings::default();

@@ -2671,9 +2671,9 @@ impl QuicPeer {
         let mut outcome = Ok(());
         let mut send_reset = None;
         loop {
-            // @SECURITY A read stops at the end of the head, so a body byte leaves `quinn-proto` only after `feed_bytes`
-            // reserved the body, and a body without room parks on both transports alike. A stream with a parked body is
-            // not read until its promotion, since `Readable` fires for each later frame and a read there
+            // @SECURITY A read stops at the end of the head, so a body byte leaves `quinn-proto` only after
+            // `feed_bytes` reserved the body, and a body without room parks on both transports alike. A stream with a
+            // parked body is not read until its promotion, since `Readable` fires for each later frame and a read there
             // would take the body without a reservation and return its credit
             match chunks.next(exchange.calculate_read_limit()) {
                 Ok(Some(chunk)) => {

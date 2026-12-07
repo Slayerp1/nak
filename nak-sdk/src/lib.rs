@@ -75,8 +75,8 @@ pub mod net;
 #[doc(hidden)]
 pub mod host_sim;
 
-/// One mebibyte in bytes (`1024 * 1024`), for sizing regions in `nak_main!` such as `frame_arena_size = 4 * MB`.
-pub const MB: u32 = 1024 * 1024;
+/// One mebibyte in bytes (`1024 * 1024`), for sizing regions in `nak_main!` such as `frame_arena_size = 4 * MIB`.
+pub const MIB: u32 = 1024 * 1024;
 const ELEMENT_BYTES: u32 = size_of::<UiElement>() as u32;
 const EXT_WORD_BYTES: u32 = size_of::<u32>() as u32;
 const FIRST_EXT_WORDS: u32 = 32;
@@ -153,7 +153,7 @@ impl ElementSink for ArenaSink {
         // alongside the guest `-max-store-memset=16` flag
         unsafe {
             (&raw mut (*slot).id).write(element.id);
-            (&raw mut (*slot).parent_idx).write(element.parent_idx);
+            (&raw mut (*slot).parent_index).write(element.parent_index);
             (&raw mut (*slot).layout_flags).write(element.layout_flags);
             (&raw mut (*slot).text_offset).write(element.text_offset);
             (&raw mut (*slot).text_len).write(element.text_len);
@@ -166,7 +166,7 @@ impl ElementSink for ArenaSink {
             (&raw mut (*slot).border_color).write(element.border_color);
             (&raw mut (*slot).text_color).write(element.text_color);
             slot.cast::<u32>().add(STYLE_TAIL_WORD).write(tail_style);
-            (&raw mut (*slot).ext_idx).write(element.ext_idx);
+            (&raw mut (*slot).ext_index).write(element.ext_index);
             slot.cast::<u32>().add(A11Y_TAIL_WORD).write(tail_a11y);
         }
         self.low += ELEMENT_BYTES;
@@ -180,7 +180,7 @@ impl ElementSink for ArenaSink {
         // @SAFETY The slot of an element written in this frame lies below `low` inside the committed Frame Arena
         unsafe {
             (
-                (&raw const (*slot).parent_idx).read(),
+                (&raw const (*slot).parent_index).read(),
                 (&raw const (*slot).layout_flags).read(),
             )
         }
@@ -300,7 +300,7 @@ impl ElementSink for ArenaSink {
 
     // @PERF Inlined so per-element paint lookups inside guest loops check ext_len in registers
     #[inline(always)]
-    fn find_ext_idx(&self, record: &[u32]) -> u32 {
+    fn find_ext_index(&self, record: &[u32]) -> u32 {
         if self.ext_len == 0 {
             return 0;
         }
@@ -312,9 +312,9 @@ impl ElementSink for ArenaSink {
     #[inline(always)]
     fn write_ext(&mut self, record: &[u32]) -> u32 {
         let mut sink = self.duplicate();
-        let ext_idx = sink.write_ext_record(record);
+        let ext_index = sink.write_ext_record(record);
         *self = sink;
-        ext_idx
+        ext_index
     }
 
     fn read_text_splice(&self) -> Option<TextSpliceInput<'_>> {
@@ -331,7 +331,7 @@ impl ElementSink for ArenaSink {
         let first = locate(self.low - element_count * ELEMENT_BYTES).cast::<UiElement>();
         // @SAFETY into_sink calls mark_root only when element_count is at least 1, so element 0 was
         // already written at low minus element_count times ELEMENT_BYTES inside the Frame Arena
-        unsafe { (&raw mut (*first).parent_idx).write(u32::MAX) };
+        unsafe { (&raw mut (*first).parent_index).write(u32::MAX) };
     }
 }
 
@@ -349,9 +349,9 @@ impl ArenaSink {
         if count_ext_record_words(record) != Some(record.len()) {
             return 0;
         }
-        let ext_idx = EXT_INDEX.find(self.ext_table(), record);
-        if ext_idx != 0 {
-            return ext_idx;
+        let ext_index = EXT_INDEX.find(self.ext_table(), record);
+        if ext_index != 0 {
+            return ext_index;
         }
         let len = self.ext_len + record.len() as u32;
         if len > self.ext_capacity && !self.grow_ext_table() {
@@ -363,10 +363,10 @@ impl ArenaSink {
             let end = locate(self.ext_start).cast::<u32>().add(self.ext_len as usize);
             ptr::copy_nonoverlapping(record.as_ptr(), end, record.len());
         }
-        let ext_idx = self.ext_len + 1;
-        EXT_INDEX.insert(record, ext_idx);
+        let ext_index = self.ext_len + 1;
+        EXT_INDEX.insert(record, ext_index);
         self.ext_len = len;
-        ext_idx
+        ext_index
     }
 
     #[inline]
@@ -455,7 +455,7 @@ impl ArenaSink {
         (self.high - self.low).saturating_sub(ELEMENT_BYTES)
     }
 
-    // @INVARIANT ext_idx is 1-based from ext_start, so copying into a larger downward block keeps
+    // @INVARIANT ext_index is 1-based from ext_start, so copying into a larger downward block keeps
     // every previously issued index valid while leaving the old block inside frame_bytes_used
     fn grow_ext_table(&mut self) -> bool {
         let capacity = match self.ext_capacity {
@@ -610,10 +610,10 @@ impl<const N: usize> Default for TextBuffer<N> {
     }
 }
 
-/// What happened since the previous `render()`, as the Host wrote it for this frame. Reading `Frame` costs no extra wake.
-/// Viewport size and hover queries live on `Ui` (`Ui::viewport_w`, `Ui::viewport_h`, `Ui::is_hovered`) because asking them
-/// tells the Host when to run `render()` again.
-/// A pixel canvas takes its size in device pixels from `WatchEntry::dev_inner_w` and `dev_inner_h`.
+/// What happened since the previous `render()`, as the Host wrote it for this frame. Reading `Frame` costs no extra
+/// wake. Viewport size and hover queries live on `Ui` (`Ui::viewport_width`, `Ui::viewport_height`, `Ui::is_hovered`)
+/// because asking them tells the Host when to run `render()` again. A pixel canvas takes its size in device pixels from
+/// `WatchEntry::dev_inner_width` and `dev_inner_height`.
 ///
 /// Only `nak_main!` hands one out, borrowed for one call of `render`, so `events`, `watches`, `find_watch`,
 /// `read_input_text`, `submitted_id`, and `sync_text` read the input region the Host wrote for that frame.
@@ -835,14 +835,14 @@ impl Frame {
     /// can be negative. Under `FRAME_INPUT_HAS_CAPTURE` it is the point where the pointer was locked, and the motion
     /// arrives in `PointerEvent`.
     #[inline]
-    pub fn mouse_x(&self) -> i16 {
-        self.0.mouse_x
+    pub fn pointer_x(&self) -> i16 {
+        self.0.pointer_x
     }
 
-    /// Like `mouse_x`, on the vertical axis.
+    /// Like `pointer_x`, on the vertical axis.
     #[inline]
-    pub fn mouse_y(&self) -> i16 {
-        self.0.mouse_y
+    pub fn pointer_y(&self) -> i16 {
+        self.0.pointer_y
     }
 
     fn read_slider_input(&self, id: u64) -> SliderInput<'_> {
@@ -856,13 +856,13 @@ impl Frame {
     }
 }
 
-/// `ctx` points at the `FrameContext` at `frame_arena_offset`, called once per frame by the Host.
+/// `context` points at the `FrameContext` at `frame_arena_offset`, called once per frame by the Host.
 #[doc(hidden)]
-pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&Frame, &mut Ui)) {
+pub unsafe fn run_frame(context: *mut FrameContext, render: impl FnOnce(&Frame, &mut Ui)) {
     EXT_INDEX.clear();
-    // @SAFETY the caller guarantees ctx points at the FrameContext inside the committed Frame Arena. `render` borrows a
-    // copy, since the panic handler writes the list of the frame through ctx while `render` still runs
-    let frame = &Frame(unsafe { ctx.read() });
+    // @SAFETY the caller guarantees context points at the FrameContext inside the committed Frame Arena. `render`
+    // borrows a copy, since the panic handler writes the list of the frame through context while `render` still runs
+    let frame = &Frame(unsafe { context.read() });
     HEAP_OFFSET.store(frame.0.heap_offset, Ordering::Relaxed);
     HEAP_SIZE.store(frame.0.heap_size, Ordering::Relaxed);
     let frame_gen = next_frame_gen(FRAME_GEN.load(Ordering::Relaxed));
@@ -880,11 +880,11 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&Frame, &mut
     };
     // @SAFETY A guest runs on one thread, and only the handles of `net` read the time and write the hook
     unsafe {
-        (&raw mut log::FRAME_CONTEXT).write(ctx);
+        (&raw mut log::FRAME_CONTEXT).write(context);
         (&raw mut net::FRAME_US).write(frame.0.timestamp_us);
         if let Some(start_frame) = (&raw const net::START_FRAME).read() {
-            // @SAFETY ctx is the FrameContext of this frame, and `render` borrows a copy of it
-            start_frame(ctx);
+            // @SAFETY context is the FrameContext of this frame, and `render` borrows a copy of it
+            start_frame(context);
         }
     }
     let mut ui = Ui::new(sink, &frame.0);
@@ -917,27 +917,27 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&Frame, &mut
     let [title_offset, title_len] = ui.requested_title();
     let [[valid_w_min, valid_w_end], [valid_h_min, valid_h_end]] = ui.valid_ranges();
     let sink = ui.into_sink();
-    // @SAFETY ctx is the FrameContext of this frame, and `render` borrowed a copy of it
+    // @SAFETY context is the FrameContext of this frame, and `render` borrowed a copy of it
     unsafe {
-        (*ctx).output_flags = output_flags;
-        (*ctx).element_count = element_count;
-        (*ctx).frame_bytes_used = usable_end - sink.high;
-        (*ctx).redraw_at_us = redraw_at_us;
-        (*ctx).wake_at_us = wake_at_us;
-        (*ctx).ext_offset = sink.ext_start;
-        (*ctx).ext_count = sink.ext_len;
-        (*ctx).requested_focus_id = requested_focus;
-        (*ctx).title_offset = title_offset;
-        (*ctx).title_len = title_len.min(u32::from(u16::MAX)) as u16;
-        (*ctx).valid_w_min = valid_w_min;
-        (*ctx).valid_w_end = valid_w_end;
-        (*ctx).valid_h_min = valid_h_min;
-        (*ctx).valid_h_end = valid_h_end;
+        (*context).output_flags = output_flags;
+        (*context).element_count = element_count;
+        (*context).frame_bytes_used = usable_end - sink.high;
+        (*context).redraw_at_us = redraw_at_us;
+        (*context).wake_at_us = wake_at_us;
+        (*context).ext_offset = sink.ext_start;
+        (*context).ext_count = sink.ext_len;
+        (*context).requested_focus_id = requested_focus;
+        (*context).title_offset = title_offset;
+        (*context).title_len = title_len.min(u32::from(u16::MAX)) as u16;
+        (*context).valid_w_min = valid_w_min;
+        (*context).valid_w_end = valid_w_end;
+        (*context).valid_h_min = valid_h_min;
+        (*context).valid_h_end = valid_h_end;
     }
     // @SAFETY A guest runs on one thread, and only `net::submit` writes the hook
     if let Some(finish_frame) = unsafe { (&raw const net::FINISH_FRAME).read() } {
-        // @SAFETY ctx is the FrameContext of this frame, and `render` borrowed a copy of it
-        unsafe { finish_frame(ctx) };
+        // @SAFETY context is the FrameContext of this frame, and `render` borrowed a copy of it
+        unsafe { finish_frame(context) };
     }
 }
 
@@ -1041,14 +1041,14 @@ macro_rules! nak_main {
     ($render:path, state: $state:ty = $init:expr $(, $field:ident = $value:expr)* $(,)?) => {
         #[allow(unsafe_code)]
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn nak_render(ctx: *mut $crate::FrameContext) {
+        pub unsafe extern "C" fn nak_render(context: *mut $crate::FrameContext) {
             static mut NAK_STATE: $state = $init;
             // @SAFETY the guest runs single-threaded and safe code cannot call the unsafe
             // nak_render, making this the sole reference to NAK_STATE while render executes
             let state = unsafe { &mut *(&raw mut NAK_STATE) };
             // @SAFETY the Host calls nak_render once per frame with a0 pointing at the
             // FrameContext at frame_arena_offset
-            unsafe { $crate::run_frame(ctx, |frame, ui| $render(frame, ui, state)) }
+            unsafe { $crate::run_frame(context, |frame, ui| $render(frame, ui, state)) }
         }
 
         $crate::nak_main!(@runtime $($field = $value),*);
@@ -1056,10 +1056,10 @@ macro_rules! nak_main {
     ($render:path $(, $field:ident = $value:expr)* $(,)?) => {
         #[allow(unsafe_code)]
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn nak_render(ctx: *mut $crate::FrameContext) {
+        pub unsafe extern "C" fn nak_render(context: *mut $crate::FrameContext) {
             // @SAFETY the Host calls nak_render once per frame with a0 pointing at the
             // FrameContext at frame_arena_offset
-            unsafe { $crate::run_frame(ctx, $render) }
+            unsafe { $crate::run_frame(context, $render) }
         }
 
         $crate::nak_main!(@runtime $($field = $value),*);
@@ -1275,39 +1275,44 @@ mod tests {
     // never reaches the FrameContext the Host reads.
     #[test]
     fn a_frame_hands_the_host_the_earliest_nonzero_redraw_time_it_asked_for() {
-        let mut ctx = FrameContext::default();
+        let mut context = FrameContext::default();
         let _statics = lock_statics();
-        // @SAFETY ctx is a live FrameContext and the frame writes no element and no text, so the
+        // @SAFETY context is a live FrameContext and the frame writes no element and no text, so the
         // sink never touches an address of the Frame Arena
         unsafe {
-            run_frame(&mut ctx, |_, ui| {
+            run_frame(&mut context, |_, ui| {
                 ui.request_redraw_at(LATER_REDRAW_US);
                 ui.request_redraw_at(EARLIEST_REDRAW_US);
                 ui.request_redraw_at(0);
                 ui.request_redraw_at(LATER_REDRAW_US);
             });
         }
-        assert_eq!(ctx.redraw_at_us, EARLIEST_REDRAW_US);
+        assert_eq!(context.redraw_at_us, EARLIEST_REDRAW_US);
     }
 
     // Catches ranges written to the wrong axis or never reaching the FrameContext the Host reads.
     #[test]
     fn a_frame_hands_the_host_the_viewport_widths_it_stays_valid_at() {
-        let mut ctx = FrameContext {
-            viewport_w: 700,
-            viewport_h: 500,
+        let mut context = FrameContext {
+            viewport_width: 700,
+            viewport_height: 500,
             ..FrameContext::default()
         };
         let _statics = lock_statics();
-        // @SAFETY ctx is a live FrameContext and the frame writes no element and no text, so the
+        // @SAFETY context is a live FrameContext and the frame writes no element and no text, so the
         // sink never touches an address of the Frame Arena
         unsafe {
-            run_frame(&mut ctx, |_, ui| {
-                ui.viewport_w().below(600);
-                ui.viewport_w().below(900);
+            run_frame(&mut context, |_, ui| {
+                ui.viewport_width().below(600);
+                ui.viewport_width().below(900);
             });
         }
-        let ranges = [ctx.valid_w_min, ctx.valid_w_end, ctx.valid_h_min, ctx.valid_h_end];
+        let ranges = [
+            context.valid_w_min,
+            context.valid_w_end,
+            context.valid_h_min,
+            context.valid_h_end,
+        ];
         assert_eq!(ranges, [600, 900, 0, 0]);
     }
 
@@ -1315,18 +1320,18 @@ mod tests {
     // and one that never reaches the FrameContext the Host reads.
     #[test]
     fn a_frame_hands_the_host_the_earliest_nonzero_wake_time_apart_from_its_redraw_time() {
-        let mut ctx = FrameContext::default();
+        let mut context = FrameContext::default();
         let _statics = lock_statics();
-        // @SAFETY ctx is a live FrameContext and the frame writes no element and no text, so the
+        // @SAFETY context is a live FrameContext and the frame writes no element and no text, so the
         // sink never touches an address of the Frame Arena
         unsafe {
-            run_frame(&mut ctx, |_, ui| {
+            run_frame(&mut context, |_, ui| {
                 ui.request_wake_at(LATER_REDRAW_US);
                 ui.request_wake_at(EARLIEST_REDRAW_US);
                 ui.request_wake_at(0);
             });
         }
-        assert_eq!([ctx.wake_at_us, ctx.redraw_at_us], [EARLIEST_REDRAW_US, 0]);
+        assert_eq!([context.wake_at_us, context.redraw_at_us], [EARLIEST_REDRAW_US, 0]);
     }
 
     // Catches a splice applied to a buffer that changed under it, one cut inside a character or past the capacity, one applied
@@ -1385,7 +1390,7 @@ mod tests {
         const B: u64 = 2;
         const OTHER: u64 = 3;
         let watch = WatchEntry {
-            w: 1000,
+            width: 1000,
             ..WatchEntry::default()
         };
         let pointer = |action: u8, button: u8, buttons: u8, x: i32| InputEvent {
@@ -1451,7 +1456,7 @@ mod tests {
         const ZOOM: u64 = 1;
         const VALUES: [u16; 4] = [50, 60, 100, 200];
         let watch = WatchEntry {
-            w: 300,
+            width: 300,
             ..WatchEntry::default()
         };
         let pointer = |action: u8, button: u8, buttons: u8, x: i32| InputEvent {

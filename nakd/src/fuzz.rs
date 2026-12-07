@@ -16,7 +16,7 @@ use crate::core::{Completion, CompletionSender, Job, LinkState, ServerConfigs, S
 use crate::limits::CounterSnapshot;
 use crate::router::{Reply, Router, install_panic_hook};
 use crate::startup::{BackendOptions, KeyFiles, ServeOptions, ServerLimits, Site};
-use crate::static_files::StaticDir;
+use crate::static_files::StaticFiles;
 use crate::test_support::{
     LoopSocket, PUBLISHER_KEY, TempDir, build_image, build_symbols, build_test_backend, build_test_sizing,
     flush_ready_links,
@@ -235,28 +235,28 @@ impl Default for GatewayCore {
 
 #[rustfmt::skip]
 struct CoreRun {
-    configs    : ServerConfigs,
-    static_dir : Option<Arc<StaticDir>>,
-    core       : ServerCore,
-    now        : Instant,
-    ready      : CompletionSender,
-    ready_rx   : Receiver<Completion>,
-    _poll      : Poll,
+    configs      : ServerConfigs,
+    static_files : Option<Arc<StaticFiles>>,
+    core         : ServerCore,
+    now          : Instant,
+    ready        : CompletionSender,
+    ready_rx     : Receiver<Completion>,
+    _poll        : Poll,
 }
 
 impl CoreRun {
     fn new(site: &Site, configs: ServerConfigs) -> Self {
-        Self::from_configs(configs, site.catalog.clone(), Some(site.static_dir.clone()))
+        Self::from_configs(configs, site.catalog.clone(), Some(site.static_files.clone()))
     }
 
-    fn from_configs(configs: ServerConfigs, catalog: Arc<Catalog>, static_dir: Option<Arc<StaticDir>>) -> Self {
+    fn from_configs(configs: ServerConfigs, catalog: Arc<Catalog>, static_files: Option<Arc<StaticFiles>>) -> Self {
         let core = ServerCore::new(catalog, &configs, 0, true);
         let poll = Poll::new().unwrap();
         let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
         let (ready_tx, ready_rx) = mpsc::channel();
         Self {
             configs,
-            static_dir,
+            static_files,
             core,
             now: Instant::now(),
             ready: CompletionSender::new(ready_tx, waker),
@@ -330,7 +330,7 @@ impl CoreRun {
         loop {
             let completion = match self.core.poll_job() {
                 Some(Job::Disk(request)) => {
-                    Some(request.execute(self.static_dir.as_ref().expect("a disk job without a folder")))
+                    Some(request.execute(self.static_files.as_ref().expect("a disk job without a folder")))
                 }
                 Some(Job::Router(job)) => job.start().map(|job| job.run(self.now, &self.ready)),
                 None => match self.ready_rx.try_recv() {

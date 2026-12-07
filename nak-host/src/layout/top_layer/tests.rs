@@ -21,13 +21,13 @@ const MODAL_BACKDROP: u64 = id("modal_backdrop");
 const MODAL_BUTTON: u64 = id("modal_button");
 const NO_POINTER: [i32; 2] = [-1, -1];
 
-fn solve(solver: &mut LayoutSolver, [mouse_x, mouse_y]: [i32; 2]) -> Vec<GpuPrimitive> {
+fn solve(solver: &mut LayoutSolver, [pointer_x, pointer_y]: [i32; 2]) -> Vec<GpuPrimitive> {
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solver.solve(
         VIEW,
         &ScrollStates::default(),
-        mouse_x,
-        mouse_y,
+        pointer_x,
+        pointer_y,
         0,
         None,
         None,
@@ -84,9 +84,9 @@ fn write_modal_with_dropdown(ui: &mut Ui<&mut LayoutSolver>) {
     });
 }
 
-fn show_tip_of(solver: &mut LayoutSolver, id: u64) {
+fn show_tooltip_of(solver: &mut LayoutSolver, id: u64) {
     let index = find_element(solver, id) as u32;
-    solver.set_shown_tip(Some(TipTrigger {
+    solver.set_shown_tooltip(Some(TooltipTrigger {
         index,
         id,
         is_cut_text: false,
@@ -228,7 +228,7 @@ fn a_layer_hides_with_an_anchor_out_of_sight_and_a_hover_layer_shows_only_with_i
     assert!(!solver.node_clip(find_element(&solver, INNER_LAYER)).is_empty());
     assert!(!prims.iter().any(|prim| prim.bg_color == 0x2222_22FF));
 
-    show_tip_of(&mut solver, PAGE_BOX);
+    show_tooltip_of(&mut solver, PAGE_BOX);
     let prims = solve(&mut solver, NO_POINTER);
     assert!(prims.iter().any(|prim| prim.bg_color == 0x2222_22FF));
     assert!(prims.iter().any(|prim| prim.bg_color == 0x1111_11FF));
@@ -308,7 +308,7 @@ fn a_layer_takes_no_cursor_of_its_anchor_and_a_tooltip_lets_presses_through() {
             ui.element(Style::new().hover_layer().w(100).h(50).bg(0x2222_22FF));
         });
     });
-    show_tip_of(&mut solver, PAGE_BOX);
+    show_tooltip_of(&mut solver, PAGE_BOX);
     let prims = solve(&mut solver, NO_POINTER);
     assert!(prims.iter().any(|prim| prim.bg_color == 0x2222_22FF));
     assert_eq!(solver.hit_test(210, 90), item_id(ITEM_ID_NAME, 0));
@@ -357,13 +357,13 @@ fn a_press_closes_the_layers_that_do_not_hold_it_and_reaches_the_page_unless_it_
     assert_eq!(press(&solver, [130, 80]), (vec![], true));
 
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL,
         ..UiElement::default()
     };
     let anchor = UiElement {
         id: ANCHOR,
-        parent_idx: 0,
+        parent_index: 0,
         width: 40,
         height: 20,
         a11y_flags: A11Y_TAKES_POINTER,
@@ -371,14 +371,14 @@ fn a_press_closes_the_layers_that_do_not_hold_it_and_reaches_the_page_unless_it_
     };
     let modal = UiElement {
         id: LAYER,
-        parent_idx: 1,
+        parent_index: 1,
         layout_flags: PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT,
         width: 150,
         height: 100,
         ..UiElement::default()
     };
     let dialog = UiElement {
-        parent_idx: 2,
+        parent_index: 2,
         width: 60,
         height: 20,
         role: ROLE_DIALOG,
@@ -387,7 +387,7 @@ fn a_press_closes_the_layers_that_do_not_hold_it_and_reaches_the_page_unless_it_
     };
     let page = UiElement {
         id: PAGE_BOX,
-        parent_idx: 0,
+        parent_index: 0,
         width: 400,
         height: 50,
         a11y_flags: A11Y_TAKES_POINTER,
@@ -399,15 +399,15 @@ fn a_press_closes_the_layers_that_do_not_hold_it_and_reaches_the_page_unless_it_
     assert_eq!(press(&solver, [300, 30]), (vec![], false));
     assert_eq!(press(&solver, [10, 30]), (vec![], true));
 
-    let modal_layer = |id: u64, parent_idx: u32, side: u32| UiElement {
+    let modal_layer = |id: u64, parent_index: u32, side: u32| UiElement {
         id,
-        parent_idx,
+        parent_index,
         layout_flags: PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT | side,
         width: 150,
         height: 100,
         ..UiElement::default()
     };
-    let dialog_of = |parent_idx: u32| UiElement { parent_idx, ..dialog };
+    let dialog_of = |parent_index: u32| UiElement { parent_index, ..dialog };
     let elements = [
         root,
         anchor,
@@ -514,16 +514,16 @@ fn the_trigger_of_a_tooltip_is_its_anchor_under_the_pointer_or_on_the_tooltip_an
         [rect.x + 5, rect.y + 5]
     };
     let mut trigger = |solver: &LayoutSolver, [x, y]: [i32; 2]| {
-        let trigger = solver.find_tip_trigger(x, y, &mut fonts.metrics);
+        let trigger = solver.find_tooltip_trigger(x, y, &mut fonts.metrics);
         trigger.map(|trigger| (trigger.index as usize, trigger.is_cut_text))
     };
     assert_eq!(trigger(&solver, [5, 5]), Some((anchor, false)));
     assert_eq!(trigger(&solver, at(&solver, cut)), Some((cut, true)));
     assert_eq!(trigger(&solver, at(&solver, fits)), None);
-    show_tip_of(&mut solver, ANCHOR);
+    show_tooltip_of(&mut solver, ANCHOR);
     solve(&mut solver, NO_POINTER);
     assert_eq!(trigger(&solver, at(&solver, anchor + 1)), Some((anchor, false)));
-    let cut_trigger = TipTrigger {
+    let cut_trigger = TooltipTrigger {
         index: cut as u32,
         id: 0,
         is_cut_text: true,
@@ -532,7 +532,7 @@ fn the_trigger_of_a_tooltip_is_its_anchor_under_the_pointer_or_on_the_tooltip_an
     let whole = (solver.find_cut_text(cut_trigger, metrics)).map(|cut_text| cut_text.text);
     assert_eq!(whole, Some("a text much longer than sixty pixels"));
 
-    solver.set_shown_tip(None);
+    solver.set_shown_tooltip(None);
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().gap(10), |ui| {
         ui.button(ANCHOR, "Menu", Variant::Ghost);
@@ -551,7 +551,7 @@ fn the_trigger_of_a_tooltip_is_its_anchor_under_the_pointer_or_on_the_tooltip_an
         .collect();
     let second = trigger(&solver, at(&solver, disabled[1]));
     assert_eq!(second, Some((disabled[1], false)));
-    solver.set_shown_tip(Some(TipTrigger {
+    solver.set_shown_tooltip(Some(TooltipTrigger {
         index: disabled[1] as u32,
         id: 0,
         is_cut_text: false,
@@ -576,16 +576,16 @@ fn a_control_with_an_open_menu_gives_no_tooltip() {
         solve(&mut solver, NO_POINTER);
         let mut has_trigger_at = |index: usize| {
             let rect = solver.node_rect(index);
-            let trigger = solver.find_tip_trigger(rect.x + 5, rect.y + 5, &mut fonts.metrics);
+            let trigger = solver.find_tooltip_trigger(rect.x + 5, rect.y + 5, &mut fonts.metrics);
             trigger.is_some()
         };
         let select = find_element(&solver, ANCHOR);
-        let has_tips = [
+        let has_tooltips = [
             has_trigger_at(select),
             has_trigger_at(select + 1),
-            solver.find_focus_tip_trigger(ANCHOR).is_some(),
+            solver.find_focus_tooltip_trigger(ANCHOR).is_some(),
         ];
-        assert_eq!(has_tips, [!is_open; 3]);
+        assert_eq!(has_tooltips, [!is_open; 3]);
     }
 }
 
@@ -609,7 +609,7 @@ fn a_named_child_with_a_tooltip_inside_a_control_with_an_open_menu_does_not_show
         });
         solve(&mut solver, NO_POINTER);
         let label = rect_of(&solver, LABEL);
-        let trigger = solver.find_tip_trigger(label.x + 5, label.y + 5, &mut fonts.metrics);
+        let trigger = solver.find_tooltip_trigger(label.x + 5, label.y + 5, &mut fonts.metrics);
         assert_eq!(trigger.is_some(), !is_open, "open {is_open}");
     }
 }
@@ -630,7 +630,7 @@ fn a_cut_menu_item_centers_its_label_and_its_tooltip_starts_at_its_first_line() 
     solve(&mut solver, NO_POINTER);
     let index = find_element(&solver, item);
     let rect = solver.node_rect(index);
-    let trigger = TipTrigger {
+    let trigger = TooltipTrigger {
         index: index as u32,
         id: item,
         is_cut_text: true,
@@ -685,7 +685,7 @@ fn layer_builders_attach_to_the_last_widget_written_at_their_level() {
         });
     });
     let elements = solver.elements();
-    let parent_of = |index: usize| elements[index].parent_idx as usize;
+    let parent_of = |index: usize| elements[index].parent_index as usize;
     let tooltip_parents: Vec<usize> = (0..elements.len())
         .filter(|&index| elements[index].role == ROLE_TOOLTIP)
         .map(parent_of)

@@ -293,7 +293,7 @@ fn a_hub_thread_pushes_into_an_open_stream_of_a_real_server_and_its_dropped_writ
 
     let writer = hub_rx.recv().unwrap();
     assert_eq!(writer.try_send_chunk(&b"ab"[..]), Ok(()));
-    assert_eq!(writer.try_send_msg(&b"c"[..]), Ok(()));
+    assert_eq!(writer.try_send_message(&b"c"[..]), Ok(()));
     drop(writer);
     assert_eq!(client.read_reply(stream, usize::MAX), b"ab\x01\x00\x00\x00c");
 }
@@ -408,7 +408,7 @@ fn a_router_behind_a_real_nakd_upstream_answers_its_query_action_and_stream_with
         u32::MAX
     );
     let writer = hub_rx.recv().unwrap();
-    assert_eq!(writer.try_send_msg(&b"hi"[..]), Ok(()));
+    assert_eq!(writer.try_send_message(&b"hi"[..]), Ok(()));
     drop(writer);
     assert_eq!(client.read_reply(stream, usize::MAX), b"\x02\x00\x00\x00hi");
 }
@@ -1216,7 +1216,7 @@ fn start_test_loop(name: &str, upstreams: Vec<String>) -> (TempDir, TempDir, IoL
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), sockets.port);
     let poll = Poll::new().unwrap();
     let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
-    let disk_pool = start_disk_pool(site.static_dir.clone(), sizing.disk_workers).unwrap();
+    let disk_pool = start_disk_pool(site.static_files.clone(), sizing.disk_workers).unwrap();
     let router_pool = start_router_pool(0).unwrap();
     let io_loop = IoLoop::new(
         poll,
@@ -1374,7 +1374,7 @@ impl PoolBench {
             assert!(!events.is_empty(), "the event of {token:?} arrives");
             if events
                 .iter()
-                .any(|event| event.token() == token && event_runs_read(event))
+                .any(|event| event.token() == token && is_read_event(event))
             {
                 return;
             }

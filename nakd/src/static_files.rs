@@ -1,4 +1,4 @@
-//! Static asset resolver and chunked file reader for `StaticDir` `QUERY` jobs on local storage.
+//! Static asset resolver and chunked file reader for `StaticFiles` `QUERY` jobs on local storage.
 //! Enforces canonical containment inside each app's asset root and reads regular files off `mio` threads.
 #![forbid(unsafe_code)]
 
@@ -74,10 +74,10 @@ pub(crate) enum DiskRequest {
 }
 
 impl DiskRequest {
-    pub(crate) fn execute(self, static_dir: &StaticDir) -> Completion {
+    pub(crate) fn execute(self, static_files: &StaticFiles) -> Completion {
         match self {
             Self::Open { target, head, guard } => {
-                let outcome = match static_dir.open_and_read_first(&head.slug, &head.route, guard) {
+                let outcome = match static_files.open_and_read_first(&head.slug, &head.route, guard) {
                     Ok(opened) => BodyOutcome::Head {
                         outcome: OUTCOME_OK,
                         content_type: CONTENT_BYTES,
@@ -107,20 +107,20 @@ pub(crate) struct StaticFolder {
 }
 
 #[rustfmt::skip]
-pub(crate) struct StaticDir {
+pub(crate) struct StaticFiles {
     pub(crate) max_file_len : u32,
-    files_dir               : PathBuf,
-    excluded_key            : PathBuf,
-    hidden_folders          : Vec<PathBuf>,
-    static_folders          : Vec<StaticFolder>,
-    startup_canon_key       : Option<PathBuf>,
+    files_folder      : PathBuf,
+    excluded_key      : PathBuf,
+    hidden_folders    : Vec<PathBuf>,
+    static_folders    : Vec<StaticFolder>,
+    startup_canon_key : Option<PathBuf>,
     #[cfg(unix)]
-    startup_key_inode       : Option<(u64, u64)>,
+    startup_key_inode : Option<(u64, u64)>,
 }
 
-impl StaticDir {
+impl StaticFiles {
     pub(crate) fn new(
-        files_dir: PathBuf,
+        files_folder: PathBuf,
         excluded_key: PathBuf,
         hidden_folders: Vec<PathBuf>,
         static_folders: Vec<StaticFolder>,
@@ -130,7 +130,7 @@ impl StaticDir {
         let startup_key_inode = fs::metadata(&excluded_key).ok().map(|meta| (meta.dev(), meta.ino()));
         Self {
             max_file_len: MAX_RESPONSE_BYTES,
-            files_dir,
+            files_folder,
             excluded_key,
             hidden_folders,
             static_folders,
@@ -149,14 +149,14 @@ impl StaticDir {
         let raw_path = route.split_once('?').map_or(route, |(path, _)| path);
         let rel_sub = validate_raw_relative_path(raw_path)?;
         let app_root = if slug.is_empty() {
-            self.files_dir.clone()
+            self.files_folder.clone()
         } else {
-            self.files_dir.join(slug)
+            self.files_folder.join(slug)
         };
         let candidate = app_root.join(&rel_sub);
 
         // Layer 2 resolves 8.3 short names, case, trailing Win32 characters, and symlinks
-        let canon_base = fs::canonicalize(&self.files_dir).map_err(|_| StaticOpenError::NotFound)?;
+        let canon_base = fs::canonicalize(&self.files_folder).map_err(|_| StaticOpenError::NotFound)?;
         let canon_file = fs::canonicalize(&candidate).map_err(|_| StaticOpenError::NotFound)?;
 
         // @SECURITY Layer 3 checks containment against `canon_base` first so `<dir>/<slug>` symlinks cannot escape
@@ -399,11 +399,11 @@ fn read_full_chunk(file: &mut File, target: usize) -> io::Result<Bytes> {
 }
 
 #[cfg(test)]
-impl StaticDir {
+impl StaticFiles {
     pub(crate) fn with_max_file_len(&self, max_file_len: u32) -> Self {
         Self {
             max_file_len,
-            files_dir: self.files_dir.clone(),
+            files_folder: self.files_folder.clone(),
             excluded_key: self.excluded_key.clone(),
             hidden_folders: self.hidden_folders.clone(),
             static_folders: self.static_folders.clone(),

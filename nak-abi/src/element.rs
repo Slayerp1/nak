@@ -156,12 +156,12 @@ pub const WATCH_SHIFT: u32 = 22;
 pub const WATCH_MASK: u32 = 3 << WATCH_SHIFT;
 /// Disables `WatchEntry` reporting for this element (watch value `0`).
 pub const WATCH_NONE: u32 = 0;
-/// Hands the guest the `WatchEntry` of the element in every frame, and runs `render()` when its `w`, `h`, `dev_inner_w`,
-/// `dev_inner_h` or `WATCH_FLAG_VISIBLE` changes or the element first gets one. The id of the element is unique in the
-/// frame and neither 0 nor `DISABLED_ID`.
+/// Hands the guest the `WatchEntry` of the element in every frame, and runs `render()` when its `width`, `height`,
+/// `dev_inner_width`, `dev_inner_height` or `WATCH_FLAG_VISIBLE` changes or the element first gets one. The id of the
+/// element is unique in the frame and neither 0 nor `DISABLED_ID`.
 pub const WATCH_SIZE_AND_VISIBILITY: u32 = 1;
-/// Like `WATCH_SIZE_AND_VISIBILITY`, and also runs `render()` when the scroll, the content size, the anchor or `rendered_h`
-/// changes.
+/// Like `WATCH_SIZE_AND_VISIBILITY`, and also runs `render()` when the scroll, the content size, the anchor or
+/// `rendered_height` changes.
 pub const WATCH_SCROLL: u32 = 2;
 /// Bit shift of the 2-bit leaf kind field in `layout_flags` of `UiElement`.
 pub const LEAF_KIND_SHIFT: u32 = 24;
@@ -310,14 +310,15 @@ pub const A11Y_LIVE: u16 = 1 << 8;
 pub const A11Y_BUSY: u16 = 1 << 9;
 /// Shows the full text in a Host tooltip whenever `FONT_ELLIPSIS` truncates it with `…`, and shows nothing while the
 /// text fits.
-pub const A11Y_TIP_WHEN_CUT: u16 = 1 << 10;
+pub const A11Y_TOOLTIP_WHEN_CUT: u16 = 1 << 10;
 /// Marks the element as a target of the pointer (`1 << 11`). It takes hover and presses and hides the elements painted
 /// beneath it from the pointer, with or without an `id`. `LEAF_TEXT_INPUT` and `PLACEMENT_TOP_LAYER` take the pointer by
 /// their kind without this bit.
 pub const A11Y_TAKES_POINTER: u16 = 1 << 11;
 /// The `A11Y_*` bits, and every other bit of `UiElement::a11y_flags` is 0.
 pub const A11Y_KNOWN_BITS: u16 = (1 << 12) - 1;
-/// The most `u32` words an ext table at `FrameContext::ext_offset` holds, which is also the largest `UiElement::ext_idx`.
+/// The most `u32` words an ext table at `FrameContext::ext_offset` holds, which is also the largest
+/// `UiElement::ext_index`.
 pub const MAX_EXT_WORDS: u32 = MAX_FRAME_ARENA_BYTES / 4;
 /// Set in the mask word of an ext record when a 4-word hover paint block follows the mask. The paint lights when the
 /// element takes the pointer and is hovered, or when the nearest ancestor that takes the pointer is hovered.
@@ -454,9 +455,9 @@ pub const IMAGE_PIXELATED: u32 = 1 << 3;
 pub const IMAGE_SOURCE_SHIFT: u32 = 4;
 /// Two-bit mask of the source field in word 1 of an `EXT_IMAGE` block.
 pub const IMAGE_SOURCE_MASK: u32 = 3 << IMAGE_SOURCE_SHIFT;
-/// Image source whose `text_offset` and `text_len` name a UTF-8 path on the View's origin starting with `/`.
-/// The Host fetches the file at that path. A path that is empty, exceeds `MAX_ROUTE_BYTES` (4096 bytes), or is not valid
-/// UTF-8 draws the broken image, while a slice on the call stack or outside the guest's readable sections fails Pass 0.
+/// Image source whose `text_offset` and `text_len` name a UTF-8 path on the View's origin starting with `/`. The Host
+/// fetches the file at that path. A path that is empty, exceeds `MAX_ROUTE_BYTES` (4096 bytes), or is not valid UTF-8
+/// draws the broken image, while a slice on the call stack or outside the guest's readable sections fails Pass 0.
 pub const IMAGE_SOURCE_PATH: u32 = 1;
 /// Bit shift of the 8-bit `255 - opacity` byte in word 1 of an `EXT_IMAGE` block.
 pub const IMAGE_TRANSPARENCY_SHIFT: u32 = 8;
@@ -619,8 +620,8 @@ static EXT_LAYOUT_WORDS: [u8; EXT_LAYOUT_SETS] = {
 // registers of the CPU and stores it from there into a snapshot whose elements each start a cache line. Split into Hot
 // (`0..40B`, Passes 0..3), Cold (`40..56B`, Pass 4) and the extension (`56..64B`, Pass 0, the sizing and placing of
 // Passes 1 to 3, the paints of Pass 4 and the focus walk).
-// @INVARIANT For every element at index `i > 0`, `parent_idx < i` (topological DAG order).
-// The root element (`i == 0`) uses `parent_idx == u32::MAX`.
+// @INVARIANT For every element at index `i > 0`, `parent_index < i` (topological DAG order).
+// The root element (`i == 0`) uses `parent_index == u32::MAX`.
 #[rustfmt::skip]
 #[repr(C, align(8))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
@@ -628,8 +629,8 @@ pub struct UiElement {
     /// Element name for events, focus, scroll state, watches, and `#fragment` targets (`0` unnamed, `DISABLED_ID` disabled).
     /// An `id` other than `DISABLED_ID` does not take the pointer without `A11Y_TAKES_POINTER`.
     pub id            : u64,
-    /// Index of the parent `UiElement` (`< self_idx`), or `0xFFFF_FFFF` on the root element `0`.
-    pub parent_idx    : u32,
+    /// Index of the parent `UiElement` (`< self_index`), or `0xFFFF_FFFF` on the root element `0`.
+    pub parent_index  : u32,
     /// Packed container mode, alignments, placement, scroll, watch, leaf kind, and layout bit flags.
     pub layout_flags  : u32,
     /// Guest address of UTF-8 text, `LEAF_TEXT_INPUT` header+buffer, or `LEAF_PIXELS` image bytes (`0` when empty).
@@ -659,8 +660,9 @@ pub struct UiElement {
     pub border_width  : u8,
     /// Drop shadow blur radius in logical pixels (`0` disables the shadow).
     pub shadow_blur   : u8,
-    /// 0 names no ext record, and `1..=MAX_EXT_WORDS` names the record that starts at word `ext_idx - 1` of the ext table.
-    pub ext_idx       : u32,
+    /// 0 names no ext record, and `1..=MAX_EXT_WORDS` names the record that starts at word `ext_index - 1` of the ext
+    /// table.
+    pub ext_index     : u32,
     /// Semantic accessibility role (`ROLE_NONE..=MAX_ROLE`).
     pub role          : u8,
     /// The `DIR_*` direction in bits 0 and 1 and the heading level from `HEADING_LEVEL_SHIFT`.
@@ -797,7 +799,7 @@ const _: () = {
     assert!(size_of::<UiElement>() == CPU_CACHE_LINE_SIZE);
     assert!(align_of::<UiElement>() == 8);
     assert!(offset_of!(UiElement, id) == 0);
-    assert!(offset_of!(UiElement, parent_idx) == 8);
+    assert!(offset_of!(UiElement, parent_index) == 8);
     assert!(offset_of!(UiElement, layout_flags) == 12);
     assert!(offset_of!(UiElement, text_offset) == 16);
     assert!(offset_of!(UiElement, text_len) == 20);
@@ -812,7 +814,7 @@ const _: () = {
     assert!(offset_of!(UiElement, corner_radius) == 52);
     assert!(offset_of!(UiElement, border_width) == 54);
     assert!(offset_of!(UiElement, shadow_blur) == 55);
-    assert!(offset_of!(UiElement, ext_idx) == 56);
+    assert!(offset_of!(UiElement, ext_index) == 56);
     assert!(offset_of!(UiElement, role) == 60);
     assert!(offset_of!(UiElement, dir_and_level) == 61);
     assert!(offset_of!(UiElement, a11y_flags) == 62);

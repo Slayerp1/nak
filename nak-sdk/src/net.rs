@@ -22,13 +22,13 @@
 //! returns `true`.
 //!
 //! Each active handle allocates a 32 KiB receive buffer from the persistent heap on its first request (or the size set
-//! by `set_buffer_bytes`), and up to 256 handles can hold slots at once. Because `nak_main!` defaults `heap_size` to 1 MB
-//! (enough for roughly 30 default 32 KiB buffers), apps keeping more handles raise `heap_size` in `nak_main!`. Answers
-//! exceeding a `Query`'s buffer succeed automatically on a second round trip at the server's reported size, which
-//! [`Query::set_buffer_bytes`] avoids.
+//! by `set_buffer_bytes`), and up to 256 handles can hold slots at once. Because `nak_main!` defaults `heap_size` to 1
+//! MB (enough for roughly 30 default 32 KiB buffers), apps keeping more handles raise `heap_size` in `nak_main!`.
+//! Answers exceeding a `Query`'s buffer succeed automatically on a second round trip at the server's reported size,
+//! which [`Query::set_buffer_bytes`] avoids.
 //!
 //! [`Stream`] subscribes to a server-pushed stream from a `nakd` `Router` handler or an `--upstream` backend. Call
-//! [`Stream::open`] in every `render` that displays the stream and read incoming data with [`Stream::next_msg`] (or
+//! [`Stream::open`] in every `render` that displays the stream and read incoming data with [`Stream::next_message`] (or
 //! [`Stream::next_chunk`] for raw byte chunks), and the Host runs `render` again as new data arrives. Each `Stream`
 //! allocates a 64 KiB buffer, which [`Stream::set_buffer_bytes`] raises for larger messages.
 //!
@@ -175,27 +175,27 @@ fn withdraw(op: u16) {
 
 // Publishes this frame's `Sqe` slice and its hold, redraw and wake requests in `FrameContext` for Host Pass 0 and resets
 // `SQE_LEN` for the next frame while leaving `SQE_BUF` intact through Pass 0
-unsafe fn write_sqe_list(ctx: *mut FrameContext) {
+unsafe fn write_sqe_list(context: *mut FrameContext) {
     crate::log::finish_frame();
     // @SAFETY `run_frame` passes the FrameContext of the frame after `render` returned, and a guest runs on one thread
     unsafe {
         if slots::take_hold_request() {
-            (*ctx).output_flags |= FRAME_OUTPUT_HOLD;
+            (*context).output_flags |= FRAME_OUTPUT_HOLD;
         }
         if slots::check_followup_frame() {
-            (*ctx).output_flags |= FRAME_OUTPUT_REQUEST_REDRAW;
-            let wake_at_us = (*ctx).timestamp_us + 1;
-            if (*ctx).wake_at_us == 0 || wake_at_us < (*ctx).wake_at_us {
-                (*ctx).wake_at_us = wake_at_us;
+            (*context).output_flags |= FRAME_OUTPUT_REQUEST_REDRAW;
+            let wake_at_us = (*context).timestamp_us + 1;
+            if (*context).wake_at_us == 0 || wake_at_us < (*context).wake_at_us {
+                (*context).wake_at_us = wake_at_us;
             }
         }
         let len = (&raw const SQE_LEN).read();
-        (*ctx).sqe_offset = if len == 0 {
+        (*context).sqe_offset = if len == 0 {
             0
         } else {
             (&raw const SQE_BUF).addr() as u32
         };
-        (*ctx).sqe_count = len as u16;
+        (*context).sqe_count = len as u16;
         (&raw mut SQE_LEN).write(0);
     }
 }

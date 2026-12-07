@@ -32,12 +32,12 @@ pub(crate) const UNIMP: u32 = 0xC000_1073;
 /// `rv32im` interpreter state for one guest; memory is passed in separately for split borrows.
 #[rustfmt::skip]
 pub(super) struct Cpu {
-    pub(super) regs : [u32; 32],
-    pc              : u32,
+    pub(super) registers : [u32; 32],
+    pc        : u32,
     /// Instruction words padded with `0x0000_0000` to `(code_len + 1).next_power_of_two()`.
-    pub(super) code : Box<[u32]>,
-    code_len        : u32,
-    code_mask       : usize,
+    pub(super) code      : Box<[u32]>,
+    code_len  : u32,
+    code_mask : usize,
 }
 
 impl Cpu {
@@ -56,7 +56,7 @@ impl Cpu {
             *dst = u32::from_le_bytes(*src);
         }
         Self {
-            regs: [0; 32],
+            registers: [0; 32],
             pc: 0,
             code_len: words.len() as u32,
             code_mask: code.len() - 1,
@@ -105,10 +105,10 @@ impl Cpu {
     }
 
     pub(super) fn reset_registers(&mut self, mem: &MmuSandbox, a0: u32) {
-        self.regs = [0; 32];
-        self.regs[RA] = RETURN_SENTINEL_PC;
-        self.regs[SP] = mem.layout.stack_top;
-        self.regs[A0] = a0;
+        self.registers = [0; 32];
+        self.registers[RA] = RETURN_SENTINEL_PC;
+        self.registers[SP] = mem.layout.stack_top;
+        self.registers[A0] = a0;
     }
 
     #[inline(always)]
@@ -120,11 +120,11 @@ impl Cpu {
         let insn = self.code[(pc.wrapping_sub(ARENA_CODE_OFFSET) >> 2) as usize & self.code_mask];
         let next = pc.wrapping_add(4);
         match decode_opcode(insn) {
-            OP_LUI => self.write_reg(rd(insn), imm_u(insn)),
-            OP_AUIPC => self.write_reg(rd(insn), pc.wrapping_add(imm_u(insn))),
+            OP_LUI => self.write_register(rd(insn), imm_u(insn)),
+            OP_AUIPC => self.write_register(rd(insn), pc.wrapping_add(imm_u(insn))),
             OP_JAL => {
                 let target = self.checked_target(pc.wrapping_add(imm_j(insn)))?;
-                self.write_reg(rd(insn), next);
+                self.write_register(rd(insn), next);
                 return Ok(Flow::Next(target));
             }
             OP_JALR => return self.exec_jalr(insn, next),
@@ -136,7 +136,7 @@ impl Cpu {
             OP_MISC_MEM if funct3(insn) == 0 => {}
             OP_SYSTEM => {
                 return Err(match insn {
-                    ECALL => SandboxTrap::UnsupportedSyscall(self.regs[A7]),
+                    ECALL => SandboxTrap::UnsupportedSyscall(self.registers[A7]),
                     EBREAK | UNIMP => SandboxTrap::GuestPanic,
                     _ => SandboxTrap::IllegalInstruction(insn),
                 });
@@ -148,9 +148,9 @@ impl Cpu {
     }
 
     #[inline(always)]
-    fn write_reg(&mut self, rd: usize, val: u32) {
+    fn write_register(&mut self, rd: usize, value: u32) {
         if rd != 0 {
-            self.regs[rd] = val;
+            self.registers[rd] = value;
         }
     }
 
@@ -171,18 +171,18 @@ impl Cpu {
         }
         // @INVARIANT The target is read from `rs1` before `rd` is written, because the canonical far call
         // (`auipc ra, hi` then `jalr ra, ra, lo`) uses the same register for both.
-        let target = self.regs[rs1(insn)].wrapping_add(imm_i(insn)) & !1;
+        let target = self.registers[rs1(insn)].wrapping_add(imm_i(insn)) & !1;
         if target == RETURN_SENTINEL_PC {
             return Ok(Flow::Return);
         }
         let target = self.checked_target(target)?;
-        self.write_reg(rd(insn), next);
+        self.write_register(rd(insn), next);
         Ok(Flow::Next(target))
     }
 
     #[inline(always)]
     fn exec_branch(&self, insn: u32, pc: u32, next: u32) -> Result<Flow, SandboxTrap> {
-        let (a, b) = (self.regs[rs1(insn)], self.regs[rs2(insn)]);
+        let (a, b) = (self.registers[rs1(insn)], self.registers[rs2(insn)]);
         let taken = match funct3(insn) {
             0 => a == b,
             1 => a != b,
@@ -201,38 +201,38 @@ impl Cpu {
 
     #[inline(always)]
     fn exec_load(&mut self, mem: &MmuSandbox, insn: u32) -> Result<(), SandboxTrap> {
-        let addr = self.regs[rs1(insn)].wrapping_add(imm_i(insn));
-        let val = match funct3(insn) {
-            0 => i8::from_le_bytes(mem.load(addr)?) as u32,
-            1 => i16::from_le_bytes(mem.load(addr)?) as u32,
-            2 => u32::from_le_bytes(mem.load(addr)?),
-            4 => u8::from_le_bytes(mem.load(addr)?) as u32,
-            5 => u16::from_le_bytes(mem.load(addr)?) as u32,
+        let address = self.registers[rs1(insn)].wrapping_add(imm_i(insn));
+        let value = match funct3(insn) {
+            0 => i8::from_le_bytes(mem.load(address)?) as u32,
+            1 => i16::from_le_bytes(mem.load(address)?) as u32,
+            2 => u32::from_le_bytes(mem.load(address)?),
+            4 => u8::from_le_bytes(mem.load(address)?) as u32,
+            5 => u16::from_le_bytes(mem.load(address)?) as u32,
             _ => return Err(SandboxTrap::IllegalInstruction(insn)),
         };
-        self.write_reg(rd(insn), val);
+        self.write_register(rd(insn), value);
         Ok(())
     }
 
     #[inline(always)]
     fn exec_store(&self, mem: &mut MmuSandbox, insn: u32) -> Result<(), SandboxTrap> {
-        let addr = self.regs[rs1(insn)].wrapping_add(imm_s(insn));
-        let val = self.regs[rs2(insn)];
+        let address = self.registers[rs1(insn)].wrapping_add(imm_s(insn));
+        let value = self.registers[rs2(insn)];
         match funct3(insn) {
-            0 => mem.store(addr, [val as u8]),
-            1 => mem.store(addr, (val as u16).to_le_bytes()),
-            2 => mem.store(addr, val.to_le_bytes()),
+            0 => mem.store(address, [value as u8]),
+            1 => mem.store(address, (value as u16).to_le_bytes()),
+            2 => mem.store(address, value.to_le_bytes()),
             _ => Err(SandboxTrap::IllegalInstruction(insn)),
         }
     }
 
     #[inline(always)]
     fn exec_op_imm(&mut self, insn: u32) -> Result<(), SandboxTrap> {
-        let a = self.regs[rs1(insn)];
+        let a = self.registers[rs1(insn)];
         let imm = imm_i(insn);
         let shamt = imm & 31;
         // Shifts: `funct7` covers `imm[11:5]`, so a set `shamt[5]` (RV64 only) is illegal here.
-        let val = match (funct3(insn), funct7(insn)) {
+        let value = match (funct3(insn), funct7(insn)) {
             (0, _) => a.wrapping_add(imm),
             (2, _) => ((a as i32) < (imm as i32)) as u32,
             (3, _) => (a < imm) as u32,
@@ -244,14 +244,14 @@ impl Cpu {
             (5, 0x20) => ((a as i32) >> shamt) as u32,
             _ => return Err(SandboxTrap::IllegalInstruction(insn)),
         };
-        self.write_reg(rd(insn), val);
+        self.write_register(rd(insn), value);
         Ok(())
     }
 
     #[inline(always)]
     fn exec_op(&mut self, insn: u32) -> Result<(), SandboxTrap> {
-        let (a, b) = (self.regs[rs1(insn)], self.regs[rs2(insn)]);
-        let val = match (funct7(insn), funct3(insn)) {
+        let (a, b) = (self.registers[rs1(insn)], self.registers[rs2(insn)]);
+        let value = match (funct7(insn), funct3(insn)) {
             (0x00, 0) => a.wrapping_add(b),
             (0x20, 0) => a.wrapping_sub(b),
             (0x00, 1) => a << (b & 31),
@@ -265,7 +265,7 @@ impl Cpu {
             (0x01, f3) => exec_m(f3, a, b),
             _ => return Err(SandboxTrap::IllegalInstruction(insn)),
         };
-        self.write_reg(rd(insn), val);
+        self.write_register(rd(insn), value);
         Ok(())
     }
 }
@@ -509,7 +509,7 @@ mod tests {
             ret(),
         ];
         let len = p1.len() as u32;
-        let GuestRun { result, regs, .. } = run_program(&p1, len);
+        let GuestRun { result, registers, .. } = run_program(&p1, len);
         assert_eq!(result, Ok(len), "fuel == instruction count must suffice");
         let expected = [
             (A0, 0x8000_0000, "i32::MIN / -1"),
@@ -533,8 +533,8 @@ mod tests {
             (S11, 1, "SLT is signed"),
             (T4, 0, "SLTU is unsigned"),
         ];
-        for (reg, value, name) in expected {
-            assert_eq!(regs[reg], value, "{name}");
+        for (register, value, name) in expected {
+            assert_eq!(registers[register], value, "{name}");
         }
         assert_eq!(
             run_program(&p1, len - 1).result,
@@ -588,7 +588,7 @@ mod tests {
             ret(),
         ];
         let len = p1b.len() as u32;
-        let GuestRun { result, regs, .. } = run_program(&p1b, len);
+        let GuestRun { result, registers, .. } = run_program(&p1b, len);
         assert_eq!(result, Ok(len - 2), "BLT and BGEU skip their markers");
         let expected = [
             (A0, 2, "SLL masks the shift amount to 5 bits"),
@@ -612,8 +612,8 @@ mod tests {
             (T4, 3, "REMU is unsigned"),
             (S0, 6, "BLT/BGE are signed, BLTU/BGEU unsigned"),
         ];
-        for (reg, value, name) in expected {
-            assert_eq!(regs[reg], value, "{name}");
+        for (register, value, name) in expected {
+            assert_eq!(registers[register], value, "{name}");
         }
 
         // `jalr ra, ra, 12` must read `ra` before writing it: the wrong order jumps to 0x1018.
@@ -625,9 +625,9 @@ mod tests {
             i(ADDI, A0, RA, 0),
             i(JALR, ZERO, S0, 0),
         ];
-        let GuestRun { result, regs, .. } = run_program(&p2, 100);
+        let GuestRun { result, registers, .. } = run_program(&p2, 100);
         assert_eq!(result, Ok(5), "the UNIMP word is jumped over");
-        assert_eq!(regs[A0], pc(3), "link register of jalr ra, ra, 12");
+        assert_eq!(registers[A0], pc(3), "link register of jalr ra, ra, 12");
     }
 
     #[test]
@@ -657,19 +657,19 @@ mod tests {
                             "{}: the JIT ended with {:?} at TESTNUM {} and the interpreter with {:?} at TESTNUM {}",
                             path.display(),
                             jit.result,
-                            jit.regs[TESTNUM],
+                            jit.registers[TESTNUM],
                             interpreted.result,
-                            interpreted.regs[TESTNUM],
+                            interpreted.registers[TESTNUM],
                         ));
                     }
                 }
-                (interpreted.result.is_err() || interpreted.regs[A0] != 0).then(|| {
+                (interpreted.result.is_err() || interpreted.registers[A0] != 0).then(|| {
                     format!(
                         "{}: {:?} with a0 {} at TESTNUM {}",
                         path.display(),
                         interpreted.result,
-                        interpreted.regs[A0],
-                        interpreted.regs[TESTNUM],
+                        interpreted.registers[A0],
+                        interpreted.registers[TESTNUM],
                     )
                 })
             })

@@ -97,14 +97,14 @@ pub fn to_device_font_size(font_size: u16, scale_permille: u16) -> u16 {
 }
 
 #[inline(always)]
-pub fn scale_element(elem: &UiElement, scale_permille: u16) -> UiElement {
+pub fn scale_element(element: &UiElement, scale_permille: u16) -> UiElement {
     #[cfg(target_arch = "x86_64")]
     {
-        scale_element_sse2(elem, scale_permille)
+        scale_element_sse2(element, scale_permille)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        scale_element_by_field(elem, scale_permille)
+        scale_element_by_field(element, scale_permille)
     }
 }
 
@@ -164,7 +164,7 @@ pub fn to_logical_subpx(device_px: i64, scale_permille: u16) -> i64 {
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn scale_element_sse2(elem: &UiElement, scale_permille: u16) -> UiElement {
+fn scale_element_sse2(element: &UiElement, scale_permille: u16) -> UiElement {
     // The rounded factor adds under 2^-10 of a pixel to a `u16`, so one multiply gives the floor of `to_device_px`
     let factor = (u64::from(scale_permille) << FACTOR_SHIFT).div_ceil(DEFAULT_SCALE_PERMILLE.into());
     let to_px = |px: u32| ((u64::from(px) * factor) >> FACTOR_SHIFT) as u32;
@@ -173,19 +173,19 @@ fn scale_element_sse2(elem: &UiElement, scale_permille: u16) -> UiElement {
         let device_px = if px != 0 && device_px == 0 { 1 } else { device_px };
         device_px.min(u8::MAX.into()) as u8
     };
-    let keeps_width = (elem.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0;
-    let font_px = resolve_font_size(elem.font_size) & FONT_PX_MASK;
+    let keeps_width = (element.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0;
+    let font_px = resolve_font_size(element.font_size) & FONT_PX_MASK;
     let font_px = to_px(font_px.into()).clamp(1, FONT_PX_MASK.into()) as u16;
-    let font_size = (elem.font_size & !FONT_PX_MASK) | font_px;
-    let bytes: &[u8; size_of::<UiElement>()] = bytemuck::cast_ref(elem);
+    let font_size = (element.font_size & !FONT_PX_MASK) | font_px;
+    let bytes: &[u8; size_of::<UiElement>()] = bytemuck::cast_ref(element);
     let lengths: [u8; LENGTHS_END - LENGTHS_START] = bytes[LENGTHS_START..LENGTHS_END].try_into().unwrap();
     let lengths = scale_lengths(lengths, scale_permille, keeps_width, font_size);
-    let mut scaled = *elem;
+    let mut scaled = *element;
     let bytes: &mut [u8; size_of::<UiElement>()] = bytemuck::cast_mut(&mut scaled);
     bytes[LENGTHS_START..LENGTHS_END].copy_from_slice(&lengths);
-    scaled.corner_radius = to_px(elem.corner_radius.into()).min(u16::MAX.into()) as u16;
-    scaled.border_width = to_line(elem.border_width);
-    scaled.shadow_blur = to_line(elem.shadow_blur);
+    scaled.corner_radius = to_px(element.corner_radius.into()).min(u16::MAX.into()) as u16;
+    scaled.border_width = to_line(element.border_width);
+    scaled.shadow_blur = to_line(element.shadow_blur);
     scaled
 }
 
@@ -229,25 +229,25 @@ fn scale_lengths(
 }
 
 #[cfg(any(test, not(target_arch = "x86_64")))]
-fn scale_element_by_field(elem: &UiElement, scale_permille: u16) -> UiElement {
+fn scale_element_by_field(element: &UiElement, scale_permille: u16) -> UiElement {
     let to_length = |px: u16| to_device_px(px.into(), scale_permille).min(u16::MAX.into()) as u16;
     let to_size = |px: u16| to_device_size(px.into(), scale_permille).min(u16::MAX.into()) as u16;
     let to_line = |px: u8| to_device_size(px.into(), scale_permille).min(u8::MAX.into()) as u8;
-    let width = if (elem.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0 {
-        elem.width
+    let width = if (element.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0 {
+        element.width
     } else {
-        to_size(elem.width)
+        to_size(element.width)
     };
     UiElement {
         width,
-        height: to_size(elem.height),
-        padding: elem.padding.map(to_length),
-        font_size: to_device_font_size(elem.font_size, scale_permille),
-        gap: to_length(elem.gap),
-        corner_radius: to_length(elem.corner_radius),
-        border_width: to_line(elem.border_width),
-        shadow_blur: to_line(elem.shadow_blur),
-        ..*elem
+        height: to_size(element.height),
+        padding: element.padding.map(to_length),
+        font_size: to_device_font_size(element.font_size, scale_permille),
+        gap: to_length(element.gap),
+        corner_radius: to_length(element.corner_radius),
+        border_width: to_line(element.border_width),
+        shadow_blur: to_line(element.shadow_blur),
+        ..*element
     }
 }
 

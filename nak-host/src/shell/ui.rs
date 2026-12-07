@@ -79,9 +79,9 @@ const WARNING_DOT_PX: u16 = 8;
 const BAR_DOT_INSET: u16 = 4;
 const AUTOSCROLL_RING_PX: u16 = 22;
 const AUTOSCROLL_DOT_PX: u16 = 4;
-const CUT_TIP_PADDING_X: u16 = 6;
-const CUT_TIP_PADDING_Y: u16 = 4;
-const CUT_TIP_RADIUS: u16 = 6;
+const CUT_TOOLTIP_PADDING_X: u16 = 6;
+const CUT_TOOLTIP_PADDING_Y: u16 = 4;
+const CUT_TOOLTIP_RADIUS: u16 = 6;
 // A host of 253 bytes would push the other buttons of a banner out of a narrow pane
 const SEARCH_BUTTON_MAX_WIDTH: u16 = 320;
 const CAPTURE_HINT: &str = "Hold Esc to release the mouse";
@@ -129,7 +129,7 @@ pub(super) fn write_window_bar(
     has_settings_warning: bool,
     menu_visible: bool,
     shows_tab_dots: bool,
-    tips: &mut BarTips,
+    tooltips: &mut BarTips,
     scale_permille: u16,
 ) {
     let capture_hint_w = has_capture.then(|| {
@@ -145,7 +145,7 @@ pub(super) fn write_window_bar(
         ui.container(Style::new(), |ui| {
             let anchor = ui.element_count();
             ui.icon_button(MENU, icon::MENU, Variant::Ghost);
-            write_tip(ui, tips, anchor, MENU, || "Menu".into());
+            write_tooltip(ui, tooltips, anchor, MENU, || "Menu".into());
             if menu_visible {
                 write_menu(ui, has_settings_warning);
             }
@@ -172,13 +172,13 @@ pub(super) fn write_window_bar(
                     is_active,
                     dot_colors,
                 );
-                write_tip(ui, tips, anchor, tab_id, || format_tab_tip(tab));
+                write_tooltip(ui, tooltips, anchor, tab_id, || format_tab_tooltip(tab));
             }
         });
         let anchor = ui.element_count();
         ui.icon_button(NEW_TAB, icon::PLUS, Variant::Ghost);
-        write_tip(ui, tips, anchor, NEW_TAB, || {
-            format_action_tip("New tab", ShellAction::NewTab)
+        write_tooltip(ui, tooltips, anchor, NEW_TAB, || {
+            format_action_tooltip("New tab", ShellAction::NewTab)
         });
         ui.spacer();
         if has_capture {
@@ -191,8 +191,8 @@ pub(super) fn write_window_bar(
             icon::NEW_VIEW,
             Variant::Ghost,
         );
-        write_tip(ui, tips, anchor, NEW_VIEW, || {
-            format_action_tip("New view", ShellAction::NewView)
+        write_tooltip(ui, tooltips, anchor, NEW_VIEW, || {
+            format_action_tooltip("New view", ShellAction::NewView)
         });
         let has_layouts = (2..MAX_VIEWS).contains(&view_count);
         let anchor = ui.element_count();
@@ -201,13 +201,13 @@ pub(super) fn write_window_bar(
             icon::SPLIT,
             Variant::Ghost,
         );
-        write_tip(ui, tips, anchor, SPLIT, || {
-            format_action_tip("Next split", ShellAction::Split)
+        write_tooltip(ui, tooltips, anchor, SPLIT, || {
+            format_action_tooltip("Next split", ShellAction::Split)
         });
         let anchor = ui.element_count();
         ui.icon_button(DEVTOOLS, icon::DEVTOOLS, Variant::Ghost);
-        write_tip(ui, tips, anchor, DEVTOOLS, || {
-            format_action_tip("DevTools", ShellAction::DevTools)
+        write_tooltip(ui, tooltips, anchor, DEVTOOLS, || {
+            format_action_tooltip("DevTools", ShellAction::DevTools)
         });
     });
 }
@@ -220,7 +220,7 @@ pub(super) fn write_cells(
     revealed_view: Option<usize>,
     always_shows_address_bar: bool,
     key_popover: Option<(&ShellPopover, usize)>,
-    tips: &mut BarTips,
+    tooltips: &mut BarTips,
 ) {
     ui.element(Style::new().expand_w().expand_h());
     for (index, &rect) in rects.iter().enumerate().take(tab.views.len()) {
@@ -238,7 +238,7 @@ pub(super) fn write_cells(
             is_revealed,
             always_shows_address_bar,
             popover,
-            tips,
+            tooltips,
         );
     }
 }
@@ -324,16 +324,16 @@ pub(super) fn write_viewport_size(ui: &mut Ui<&mut LayoutSolver>, size: &Viewpor
     write_corner_box(ui, size.rect, &size.text, color, scale_permille);
 }
 
-// Writes the whole text of `tip` in place over its cut text, a panel in the top layer whose text starts where the cut text
-// starts, and returns the index of its anchor, which the shell solver shows the tooltip of
-pub(super) fn write_cut_tip(ui: &mut Ui<&mut LayoutSolver>, tip: &CutTip, scale_permille: u16) -> u32 {
+// Writes the whole text of `tooltip` in place over its cut text, a panel in the top layer whose text starts where the
+// cut text starts, and returns the index of its anchor, which the shell solver shows the tooltip of
+pub(super) fn write_cut_tooltip(ui: &mut Ui<&mut LayoutSolver>, tooltip: &CutTip, scale_permille: u16) -> u32 {
     let theme = ui.theme;
-    let [pad_x, pad_y] = [CUT_TIP_PADDING_X, CUT_TIP_PADDING_Y].map(|px| to_device(px, scale_permille));
+    let [pad_x, pad_y] = [CUT_TOOLTIP_PADDING_X, CUT_TOOLTIP_PADDING_Y].map(|px| to_device(px, scale_permille));
     let anchor = ClipRect::from_viewport(
-        tip.inner.min_x - i32::from(pad_x),
-        tip.inner.min_y - i32::from(pad_y),
-        tip.inner.width().saturating_add(2 * pad_x).into(),
-        tip.inner.height().saturating_add(2 * pad_y).into(),
+        tooltip.inner.min_x - i32::from(pad_x),
+        tooltip.inner.min_y - i32::from(pad_y),
+        tooltip.inner.width().saturating_add(2 * pad_x).into(),
+        tooltip.inner.height().saturating_add(2 * pad_y).into(),
     );
     let index = ui.element_count();
     let place = Style::new()
@@ -348,21 +348,21 @@ pub(super) fn write_cut_tip(ui: &mut Ui<&mut LayoutSolver>, tip: &CutTip, scale_
             .layer_inside()
             .no_select()
             .pad_xy(pad_x, pad_y)
-            .radius(to_device(CUT_TIP_RADIUS, scale_permille))
-            .font_size(tip.font_size & FONT_PX_MASK)
-            .when((tip.font_size & FONT_BOLD) != 0, Style::bold)
-            .when((tip.font_size & FONT_ITALIC) != 0, Style::italic)
-            .when((tip.font_size & FONT_MONO) != 0, Style::mono)
+            .radius(to_device(CUT_TOOLTIP_RADIUS, scale_permille))
+            .font_size(tooltip.font_size & FONT_PX_MASK)
+            .when((tooltip.font_size & FONT_BOLD) != 0, Style::bold)
+            .when((tooltip.font_size & FONT_ITALIC) != 0, Style::italic)
+            .when((tooltip.font_size & FONT_MONO) != 0, Style::mono)
             .bg(theme.surface)
             .border(theme.border, border)
             .text_color(theme.text)
-            .when(tip.wraps, |panel| panel.wrap().expand_w());
-        ui.device_px_text(panel, &tip.text);
+            .when(tooltip.wraps, |panel| panel.wrap().expand_w());
+        ui.device_px_text(panel, &tooltip.text);
     });
     index
 }
 
-pub(super) fn write_autoscroll_ring(ui: &mut Ui<&mut LayoutSolver>, origin: [i16; 2], scale_permille: u16) {
+pub(super) fn write_auto_scroll_ring(ui: &mut Ui<&mut LayoutSolver>, origin: [i16; 2], scale_permille: u16) {
     let color = ui.theme.text;
     let ring = Style::new()
         .center_main()
@@ -475,7 +475,7 @@ fn format_tab_title(tab: &Tab) -> Cow<'_, str> {
 }
 
 // The title of each View of the tab on its line, a remote View with the state of its key
-fn format_tab_tip(tab: &Tab) -> String {
+fn format_tab_tooltip(tab: &Tab) -> String {
     let lines: Vec<String> = (tab.views.iter())
         .map(|view| {
             let title = view.format_title();
@@ -490,14 +490,20 @@ fn format_tab_tip(tab: &Tab) -> String {
 
 // Keeps the element `anchor` as the anchor of the tooltip `id`, and writes the tooltip with the text of `text` on the last
 // element at the level while the shell shows it
-fn write_tip(ui: &mut Ui<&mut LayoutSolver>, tips: &mut BarTips, anchor: u32, id: u64, text: impl FnOnce() -> String) {
-    tips.anchors.push(BarTip { index: anchor, id });
-    if tips.shown_id == Some(id) {
+fn write_tooltip(
+    ui: &mut Ui<&mut LayoutSolver>,
+    tooltips: &mut BarTips,
+    anchor: u32,
+    id: u64,
+    text: impl FnOnce() -> String,
+) {
+    tooltips.anchors.push(BarTip { index: anchor, id });
+    if tooltips.shown_id == Some(id) {
         ui.tooltip(&text());
     }
 }
 
-fn format_action_tip(action: &str, shortcut: ShellAction) -> String {
+fn format_action_tooltip(action: &str, shortcut: ShellAction) -> String {
     match find_shortcut_label(shortcut) {
         Some(keys) => format!("{action} ({keys})"),
         None => action.to_owned(),
@@ -513,7 +519,7 @@ fn write_cell(
     is_revealed: bool,
     always_shows_address_bar: bool,
     popover: Option<&ShellPopover>,
-    tips: &mut BarTips,
+    tooltips: &mut BarTips,
 ) {
     let view = &tab.views[index];
     let banner = view.build_banner();
@@ -536,7 +542,7 @@ fn write_cell(
     ui.device_px_container(cell, |ui| {
         if shows_bar {
             let is_closable = tab.views.len() > 1;
-            write_view_bar(ui, index, view, edited, is_closable, popover, tips);
+            write_view_bar(ui, index, view, edited, is_closable, popover, tooltips);
         }
         if !has_banners {
             return;
@@ -599,7 +605,7 @@ fn write_view_bar(
     edited: Option<&str>,
     is_closable: bool,
     popover: Option<&ShellPopover>,
-    tips: &mut BarTips,
+    tooltips: &mut BarTips,
 ) {
     let theme = ui.theme;
     let bar = BAR_STYLE.bg(theme.bg).id(VIEW_BAR).takes_pointer();
@@ -616,17 +622,17 @@ fn write_view_bar(
             ),
         ];
         for (name, delta, glyph, label, action) in steps {
-            let tip = item_id(name, index as u32);
-            let step = if view.can_step(delta) { tip } else { DISABLED_ID };
+            let tooltip = item_id(name, index as u32);
+            let step = if view.can_step(delta) { tooltip } else { DISABLED_ID };
             let anchor = ui.element_count();
             ui.icon_button(step, glyph, Variant::Ghost);
-            write_tip(ui, tips, anchor, tip, || format_action_tip(label, action));
+            write_tooltip(ui, tooltips, anchor, tooltip, || format_action_tooltip(label, action));
         }
         let reload = item_id(BAR_RELOAD_ID_NAME, index as u32);
         let anchor = ui.element_count();
         ui.icon_button(reload, icon::RELOAD, Variant::Ghost);
-        write_tip(ui, tips, anchor, reload, || {
-            format_action_tip("Reload", ShellAction::Reload)
+        write_tooltip(ui, tooltips, anchor, reload, || {
+            format_action_tooltip("Reload", ShellAction::Reload)
         });
         let field = ui.style_text_field(item_id(ADDRESS_ID_NAME, index as u32));
         let field = if edited.is_some() {
@@ -661,14 +667,14 @@ fn write_view_bar(
             let reset = item_id(ZOOM_RESET_ID_NAME, index as u32);
             let anchor = ui.element_count();
             ui.button(reset, format_args!("{zoom_pct}%"), Variant::Ghost);
-            write_tip(ui, tips, anchor, reset, || "Reset zoom".into());
+            write_tooltip(ui, tooltips, anchor, reset, || "Reset zoom".into());
         }
         if is_closable {
             let close = item_id(VIEW_CLOSE_ID_NAME, index as u32);
             let anchor = ui.element_count();
             ui.icon_button(close, icon::CLOSE, Variant::Ghost);
-            write_tip(ui, tips, anchor, close, || {
-                format_action_tip("Close view", ShellAction::CloseView)
+            write_tooltip(ui, tooltips, anchor, close, || {
+                format_action_tooltip("Close view", ShellAction::CloseView)
             });
         }
     });

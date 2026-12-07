@@ -25,9 +25,9 @@ fn ids_keep_the_values_guests_were_built_with() {
 // Catches an item_index that reads an index out of an item of another list, a plain id, 0 or DISABLED_ID
 #[test]
 fn item_index_reads_back_only_the_index_of_an_item_of_its_list() {
-    for idx in [0, 1, u32::MAX] {
-        assert_eq!(item_index(item_id(LIST, idx), LIST), Some(idx));
-        assert_eq!(item_index(item_id(OTHER_LIST, idx), LIST), None);
+    for index in [0, 1, u32::MAX] {
+        assert_eq!(item_index(item_id(LIST, index), LIST), Some(index));
+        assert_eq!(item_index(item_id(OTHER_LIST, index), LIST), None);
     }
     let others = [0, DISABLED_ID, id(LIST), child_id(item_id(LIST, 0), 1)];
     for other in others {

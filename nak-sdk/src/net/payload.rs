@@ -23,11 +23,11 @@ impl<'a> Payload<'a> {
         self.bytes
     }
 
-    /// Body as `&str` when the Host verified valid UTF-8 on arrival or [`super::Stream::next_msg`] verified the message,
-    /// or `None` otherwise.
+    /// Body as `&str` when the Host verified valid UTF-8 on arrival or [`super::Stream::next_message`] verified the
+    /// message, or `None` otherwise.
     pub fn text(&self) -> Option<&'a str> {
-        // @SAFETY the Host sets `CQE_UTF8` and `Stream::next_msg` sets `is_utf8` only after validating the body bytes,
-        // which stay immutable through the end of the frame
+        // @SAFETY the Host sets `CQE_UTF8` and `Stream::next_message` sets `is_utf8` only after validating the body
+        // bytes, which stay immutable through the end of the frame
         self.is_utf8
             .then(|| unsafe { core::str::from_utf8_unchecked(self.bytes) })
     }

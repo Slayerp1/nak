@@ -22,8 +22,8 @@ pub const MAX_TIMEOUT_MS: u32 = 120_000;
 pub const OP_QUERY: u16 = 1;
 /// State-changing request to the app's origin server, sent at most once without automatic retry.
 pub const OP_ACTION: u16 = 2;
-/// Opens a server-to-guest stream and completes once at its response header (returning at most `wire::MAX_STREAM_CHUNK_BYTES`
-/// initial or error payload bytes).
+/// Opens a server-to-guest stream and completes once at its response header (returning at most
+/// `wire::MAX_STREAM_CHUNK_BYTES` initial or error payload bytes).
 pub const OP_STREAM_OPEN: u16 = 3;
 /// Reads the next chunk (up to `wire::MAX_STREAM_CHUNK_BYTES` bytes) from the open stream in `Sqe::handle`.
 pub const OP_STREAM_READ: u16 = 4;

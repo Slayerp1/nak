@@ -12,8 +12,8 @@
 //! its child.
 //! Layout runs on the Host after `render` returns, so guests never query sizes or coordinates
 //! during tree emission. Viewport changes (window resize, zoom, pane divider drags) wake the guest
-//! only when the viewport crosses a threshold compared on the previous frame (`Ui::viewport_w`,
-//! `Ui::viewport_h`), and watched elements wake the guest after a solve changes their box.
+//! only when the viewport crosses a threshold compared on the previous frame (`Ui::viewport_width`,
+//! `Ui::viewport_height`), and watched elements wake the guest after a solve changes their box.
 //!
 //! Containers scroll vertically only with `Style::scroll_y` and horizontally only with
 //! `Style::scroll_x` (including the root), clipping overflow on non-scrolling axes (text inputs
@@ -35,7 +35,7 @@
 //!    `Style::optional`, and min/max size bounds.
 //! 2. **Fluid lengths (Host-only, zero guest CPU):** `Style::cq_track` and `cq_*` lengths scale
 //!    paddings, gaps, font sizes, and dimensions with container width.
-//! 3. **Structural breakpoints (Guest):** compare `Ui::viewport_w` or `Ui::viewport_h` against
+//! 3. **Structural breakpoints (Guest):** compare `Ui::viewport_width` or `Ui::viewport_height` against
 //!    logical pixel thresholds on every frame. The Host runs `render` again only when the viewport
 //!    crosses a compared threshold.
 //!
@@ -86,8 +86,8 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use nak_abi::element::{
-    A11Y_BUSY, A11Y_EXPANDED, A11Y_MODAL, A11Y_PASSWORD, A11Y_SELECTED, A11Y_TAKES_POINTER, A11Y_TIP_WHEN_CUT,
-    A11Y_TOGGLED, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ALIGN_START, ANCHOR_BLOCK_END,
+    A11Y_BUSY, A11Y_EXPANDED, A11Y_MODAL, A11Y_PASSWORD, A11Y_SELECTED, A11Y_TAKES_POINTER, A11Y_TOGGLED,
+    A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ALIGN_START, ANCHOR_BLOCK_END,
     ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP,
     CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY,
     CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT,
@@ -340,10 +340,10 @@ impl<S: ElementSink> Ui<S> {
             disabled_cursor_ext: 0,
             tooltip_ext: 0,
             path_record: PathRecord {
-                style_ext_idx: u32::MAX,
-                ext_idx: 0,
+                style_ext_index: u32::MAX,
+                ext_index: 0,
             },
-            viewport: [frame.viewport_w, frame.viewport_h],
+            viewport: [frame.viewport_width, frame.viewport_height],
             valid_ranges: [ValidRange {
                 min: 0,
                 end: UNBOUNDED_END,
@@ -420,27 +420,26 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element);
     }
 
-    /// Emits a picture. `pixels` holds `width * height` premultiplied `[R, G, B, A]` pixels in rows, and the element takes
-    /// that size in logical pixels. With one of `w` and `h` set, the other side follows the aspect of the pixels, as on an
-    /// `<img>` of HTML. The picture takes the largest size of its aspect inside the content box, over the `bg` of the
-    /// style, and `Style::fit_cover`, `fit_fill`, `fit_scale_down` and `fit_none` pick another fit. `Style::pixelated`
-    /// samples the nearest pixel, and `Style::opacity` draws the picture with its background, border and shadow
-    /// translucent. A style with one of these on an element that is no picture fails the frame with `InvalidElementExt`.
-    /// Premultiplied means each color channel is already multiplied by the alpha, unlike the straight alpha of a `Style`
-    /// color, and `to_pixel` turns a `Style` color into a pixel.
-    /// In a guest the slice is written as its address and has to live until `render()` returns, so it lives in
-    /// `.rodata`, `.data`, `.bss` or the heap, because the Host reads no slice on the stack.
-    /// A slice of another length, or one of `width` and `height` at 0 with the other above 0, fails the frame with
-    /// `InvalidPixels`, and both at 0 read the slice as the file of `image_bytes`. The pixels of all the pictures of one
-    /// frame add up to at most 16 MB, and more fails the frame with `PixelScratchOverflow`.
-    /// The Host copies the pixels when `render()` returns and draws that copy until the next `render()`, so a buffer
-    /// changed in place shows the change from the next frame on.
-    /// The Host keeps each picture in an image on the GPU and uploads it again only after a `render()`. A picture wider
-    /// or taller than the largest image of the GPU stays undrawn and adds one to the `dropped` row of DevTools. Every GPU
-    /// takes at least 4,096 pixels a side, and desktop GPUs 16,384 or more. A pane shows up to 4,096 pictures at once, and
-    /// of the new pictures of one frame it shows the first 256 in that frame and the others in the frames after it.
-    /// A canvas painted in device pixels sets a size or an expand on its box, `Style::fit_fill` and `Style::pixelated`,
-    /// and takes its buffer size from the `dev_inner_w` and `dev_inner_h` of its `WatchEntry`, because a box sized by its
+    /// Emits a picture. `pixels` holds `width * height` premultiplied `[R, G, B, A]` pixels in rows, and the element
+    /// takes that size in logical pixels. With one of `w` and `h` set, the other side follows the aspect of the pixels,
+    /// as on an `<img>` of HTML. The picture takes the largest size of its aspect inside the content box, over the `bg`
+    /// of the style, and `Style::fit_cover`, `fit_fill`, `fit_scale_down` and `fit_none` pick another fit.
+    /// `Style::pixelated` samples the nearest pixel, and `Style::opacity` draws the picture with its background, border
+    /// and shadow translucent. A style with one of these on an element that is no picture fails the frame with
+    /// `InvalidElementExt`. Premultiplied means each color channel is already multiplied by the alpha, unlike the
+    /// straight alpha of a `Style` color, and `to_pixel` turns a `Style` color into a pixel. In a guest the slice is
+    /// written as its address and has to live until `render()` returns, so it lives in `.rodata`, `.data`, `.bss` or
+    /// the heap, because the Host reads no slice on the stack. A slice of another length, or one of `width` and
+    /// `height` at 0 with the other above 0, fails the frame with `InvalidPixels`, and both at 0 read the slice as the
+    /// file of `image_bytes`. The pixels of all the pictures of one frame add up to at most 16 MB, and more fails the
+    /// frame with `PixelScratchOverflow`. The Host copies the pixels when `render()` returns and draws that copy until
+    /// the next `render()`, so a buffer changed in place shows the change from the next frame on. The Host keeps each
+    /// picture in an image on the GPU and uploads it again only after a `render()`. A picture wider or taller than the
+    /// largest image of the GPU stays undrawn and adds one to the `dropped` row of DevTools. Every GPU takes at least
+    /// 4,096 pixels a side, and desktop GPUs 16,384 or more. A pane shows up to 4,096 pictures at once, and of the new
+    /// pictures of one frame it shows the first 256 in that frame and the others in the frames after it. A canvas
+    /// painted in device pixels sets a size or an expand on its box, `Style::fit_fill` and `Style::pixelated`, and
+    /// takes its buffer size from the `dev_inner_w` and `dev_inner_h` of its `WatchEntry`, because a box sized by its
     /// buffer would grow with each frame.
     pub fn pixels(&mut self, style: impl Into<Style<Ext>>, pixels: &[[u8; 4]], width: u16, height: u16) {
         let mut style = style.into();
@@ -451,7 +450,7 @@ impl<S: ElementSink> Ui<S> {
         element.role = ROLE_IMAGE;
         // A paint or a bound with no room leaves its element in the frame, and a picture with no record fails Pass 0, so a
         // sized picture whose record found no room ends the frame
-        self.overflow |= element.ext_idx == 0 && image_size != 0;
+        self.overflow |= element.ext_index == 0 && image_size != 0;
         if !self.overflow && !self.sink.borrow_picture(&mut element, pixels.as_flattened()) {
             self.overflow = true;
         }
@@ -508,7 +507,7 @@ impl<S: ElementSink> Ui<S> {
         element.layout_flags = with_leaf_kind(element.layout_flags, LEAF_PIXELS);
         element.role = ROLE_IMAGE;
         // A leaf whose record did not find room reads as an encoded file made of the bytes of its path, so it ends the frame
-        self.overflow |= element.ext_idx == 0;
+        self.overflow |= element.ext_index == 0;
         if !self.overflow && !path.write_into(&mut self.sink, &mut element) {
             self.overflow = true;
         }
@@ -522,7 +521,7 @@ impl<S: ElementSink> Ui<S> {
     #[inline(always)]
     pub fn bake(&mut self, style: Style<Ext>) -> Style {
         let Style { element, ext } = style;
-        let base_ext_idx = element.ext_idx;
+        let base_ext_index = element.ext_index;
         let has_more_than_paints = (ext.min_w | ext.max_w | ext.min_h | ext.max_h | ext.line_gap_plus_one | ext.grow)
             != 0
             || (ext.view[0] | ext.view[1]) != 0
@@ -534,25 +533,25 @@ impl<S: ElementSink> Ui<S> {
         if !has_more_than_paints && ext.hover.is_none() && ext.active.is_none() {
             return Style { element, ext: () };
         }
-        let ext_idx = if base_ext_idx == 0 && !has_more_than_paints {
+        let ext_index = if base_ext_index == 0 && !has_more_than_paints {
             let hover = ext.hover.unwrap_or(Paint::NONE);
             let active = ext.active.unwrap_or(Paint::NONE);
             self.write_paint(hover, active, true)
         } else {
-            let merged = merge_ext_record(self.sink.ext_table(), base_ext_idx, ext);
+            let merged = merge_ext_record(self.sink.ext_table(), base_ext_index, ext);
             match merged.words.get(..merged.len) {
                 Some(record) if !record.is_empty() && !self.overflow => {
-                    let ext_idx = self.sink.write_ext(record);
-                    if ext_idx == 0 {
+                    let ext_index = self.sink.write_ext(record);
+                    if ext_index == 0 {
                         core::hint::cold_path();
                         self.overflow |= (record[0] & EXT_MORE) != 0;
                     }
-                    ext_idx
+                    ext_index
                 }
                 _ => 0,
             }
         };
-        Style { element, ext: () }.ext(ext_idx)
+        Style { element, ext: () }.ext(ext_index)
     }
 
     /// Emits a button `BUTTON_HEIGHT` pixels tall with `label` at `BUTTON_FONT_SIZE` pixels in the colors of
@@ -570,8 +569,8 @@ impl<S: ElementSink> Ui<S> {
         self.text(style, icon_text(icon));
     }
 
-    /// Emits `Ui::button` in `state`. A `ButtonState::Ready` button is `Ui::button` as it is. A busy or a successful button
-    /// keeps the size of the ready one, does not take a press or the focus, and shows the plain arrow.
+    /// Emits `Ui::button` in `state`. A `ButtonState::Ready` button is `Ui::button` as it is. A busy or a successful
+    /// button keeps the size of the ready one, does not take a press or the focus, and shows the plain arrow.
     pub fn button_with_state(&mut self, id: u64, label: impl TextSource, variant: Variant, state: ButtonState) {
         if state == ButtonState::Ready {
             self.button(id, label, variant);
@@ -591,10 +590,10 @@ impl<S: ElementSink> Ui<S> {
         self.emit_state_button(to_icon_button(BUTTON_STYLE), label, variant, state);
     }
 
-    /// Emits a tab of the Host window bar `width` pixels wide with `id`. With `dot_colors`, draws three 6 pixel dots in a
-    /// triangle before `label` from 31 pixels wide, or from 55 when `active`. Draws `label` in the width
-    /// `calculate_tab_label_width` leaves when above 0, cut with `…` when wider. Adds a close button with `close_id` when
-    /// `active` is `true` or `width` is 80 pixels or more.
+    /// Emits a tab of the Host window bar `width` pixels wide with `id`. With `dot_colors`, draws three 6 pixel dots in
+    /// a triangle before `label` from 31 pixels wide, or from 55 when `active`. Draws `label` in the width
+    /// `calculate_tab_label_width` leaves when above 0, cut with `…` when wider. Adds a close button with `close_id`
+    /// when `active` is `true` or `width` is 80 pixels or more.
     pub fn tab(&mut self, id: u64, close_id: u64, label: &str, width: u16, active: bool, dot_colors: Option<[u32; 3]>) {
         let theme = self.theme;
         let tab = BUTTON_STYLE
@@ -938,46 +937,46 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
-    /// Emits a switch, on when `on`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips
-    /// its state when `frame.clicked_id() == id`. Passing `DISABLED_ID` as `id` emits a disabled toggle.
-    /// The switch is `TOGGLE_WIDTH` by `TOGGLE_HEIGHT` pixels, and an empty `label` emits the switch without a label beside it.
-    /// Over an enabled toggle the Host shows the `Pointer` and paints the switch in its hover color, and in its pressed color
-    /// while the row is pressed.
+    /// Emits a switch, on when `on`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest
+    /// flips its state when `frame.clicked_id() == id`. Passing `DISABLED_ID` as `id` emits a disabled toggle. The
+    /// switch is `TOGGLE_WIDTH` by `TOGGLE_HEIGHT` pixels, and an empty `label` emits the switch without a label beside
+    /// it. Over an enabled toggle the Host shows the `Pointer` and paints the switch in its hover color, and in its
+    /// pressed color while the row is pressed.
     pub fn toggle(&mut self, id: u64, label: impl TextSource, on: bool) {
         let label = self.write_label(label);
         self.emit_toggle(id, label, on);
     }
 
-    /// Emits a box `CHECKBOX_SIZE` pixels square, filled and with a check mark when `checked`, with `label` to its right. A
-    /// press anywhere on the row clicks `id`, and the guest flips its state when `frame.clicked_id() == id`. Passing
-    /// `DISABLED_ID` as `id` emits a disabled checkbox.
-    /// The box takes the colors and the hover of the switch of `toggle`, and an empty `label` emits the box without a label
-    /// beside it.
+    /// Emits a box `CHECKBOX_SIZE` pixels square, filled and with a check mark when `checked`, with `label` to its
+    /// right. A press anywhere on the row clicks `id`, and the guest flips its state when `frame.clicked_id() == id`.
+    /// Passing `DISABLED_ID` as `id` emits a disabled checkbox. The box takes the colors and the hover of the switch of
+    /// `toggle`, and an empty `label` emits the box without a label beside it.
     pub fn checkbox(&mut self, id: u64, label: impl TextSource, checked: bool) {
         let label = self.write_label(label);
         self.emit_checkbox(id, label, checked);
     }
 
     /// Emits one choice of a choice group (`ROLE_RADIO`, `A11Y_TOGGLED` when `selected`), in the primary colors when
-    /// `selected` and as a ghost button otherwise. Passing `DISABLED_ID` as `id` emits a disabled choice. Put the choices
-    /// inside a container with `style_choice_group` or `Style::radio_group` so `Tab` stops once on the group and the arrow
-    /// keys move and select.
+    /// `selected` and as a ghost button otherwise. Passing `DISABLED_ID` as `id` emits a disabled choice. Put the
+    /// choices inside a container with `style_choice_group` or `Style::radio_group` so `Tab` stops once on the group
+    /// and the arrow keys move and select.
     #[inline]
     pub fn choice(&mut self, id: u64, label: impl TextSource, selected: bool) {
         let style = self.style_choice(id, selected);
         self.text(style, label);
     }
 
-    /// Emits a round box with a dot when `selected` and `label` to its right, in the colors of `checkbox`, that clicks `id`.
-    /// The radios of one choice go inside `Style::radio_group`, where `Tab` stops once and the arrows move and select.
+    /// Emits a round box with a dot when `selected` and `label` to its right, in the colors of `checkbox`, that clicks
+    /// `id`. The radios of one choice go inside `Style::radio_group`, where `Tab` stops once and the arrows move and
+    /// select.
     pub fn radio(&mut self, id: u64, label: impl TextSource, selected: bool) {
         let label = self.write_label(label);
         self.emit_radio(id, label, selected);
     }
 
-    /// Emits a slider `SLIDER_HEIGHT` pixels tall as wide as its parent, its thumb at `permille` thousandths, 1000 at most.
-    /// With the focus its keys reach the guest, and `slider_permille_from_key` and `slider_permille_from_pointer` turn the keys
-    /// and a drag into the new `permille`.
+    /// Emits a slider `SLIDER_HEIGHT` pixels tall as wide as its parent, its thumb at `permille` thousandths, 1000 at
+    /// most. With the focus its keys reach the guest, and `slider_permille_from_key` and `slider_permille_from_pointer`
+    /// turn the keys and a drag into the new `permille`.
     pub fn slider(&mut self, id: u64, permille: u16) {
         let permille = if permille > PERMILLE_MAX {
             PERMILLE_MAX
@@ -987,12 +986,13 @@ impl<S: ElementSink> Ui<S> {
         self.emit_slider(id, permille, iter::empty());
     }
 
-    /// Emits a slider through the numbers of `values`, its thumb on the one at `index`, and returns a `SliderSteps` that
-    /// emits it once it is dropped, so `.evenly()`, `.suffix("%")`, `.labels(&[..])` and `.no_label()` follow on the same
-    /// line. Each step sits at the place of its value between the smallest and the largest, with a mark across the track,
-    /// and the chosen value is written right of the track in a box as wide as the widest label of the list. With the
-    /// focus its keys reach the guest. `frame.update_slider_steps` of `nak-sdk` turns the keys and a drag into the new
-    /// `index`, over `slider_step_from_key` and `slider_step_from_pointer`. An empty `values` emits an empty slider.
+    /// Emits a slider through the numbers of `values`, its thumb on the one at `index`, and returns a `SliderSteps`
+    /// that emits it once it is dropped, so `.evenly()`, `.suffix("%")`, `.labels(&[..])` and `.no_label()` follow on
+    /// the same line. Each step sits at the place of its value between the smallest and the largest, with a mark across
+    /// the track, and the chosen value is written right of the track in a box as wide as the widest label of the list.
+    /// With the focus its keys reach the guest. `frame.update_slider_steps` of `nak-sdk` turns the keys and a drag into
+    /// the new `index`, over `slider_step_from_key` and `slider_step_from_pointer`. An empty `values` emits an empty
+    /// slider.
     pub fn slider_steps<'a, T: Copy + Into<i32>>(
         &'a mut self,
         id: u64,
@@ -1011,8 +1011,8 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
-    /// Emits a ghost header with a chevron and `label` that clicks `id`, and under it what `body` emits when `expanded`, in
-    /// one column, as `<details>` holds `<summary>` and its content.
+    /// Emits a ghost header with a chevron and `label` that clicks `id`, and under it what `body` emits when
+    /// `expanded`, in one column, as `<details>` holds `<summary>` and its content.
     pub fn disclosure(&mut self, id: u64, label: impl TextSource, expanded: bool, body: impl FnOnce(&mut Self)) {
         let label = self.write_label(label);
         let (chevron, a11y_flags) = if expanded {
@@ -1191,8 +1191,8 @@ impl<S: ElementSink> Ui<S> {
             Variant::Secondary | Variant::Ghost => SURFACE_PAINT,
         };
         let hover = Paint::new().bg(hover_bg);
-        let ext_idx = self.declare_component_paint(slot, hover, Paint::new().bg(active_bg));
-        let style = BUTTON_STYLE.control_id(id).bg(rest_bg).ext(ext_idx);
+        let ext_index = self.declare_component_paint(slot, hover, Paint::new().bg(active_bg));
+        let style = BUTTON_STYLE.control_id(id).bg(rest_bg).ext(ext_index);
         match variant {
             Variant::Primary => style.text_color(theme.on_primary),
             Variant::Secondary => style.text_color(theme.text).border(theme.border, 1),
@@ -1283,8 +1283,8 @@ impl<S: ElementSink> Ui<S> {
         }
         let hover = Paint::new().text_color(theme.primary_hover);
         let active = Paint::new().text_color(theme.primary_active);
-        let ext_idx = self.declare_component_paint(LINK_PAINT, hover, active);
-        style.text_color(theme.primary).ext(ext_idx)
+        let ext_index = self.declare_component_paint(LINK_PAINT, hover, active);
+        style.text_color(theme.primary).ext(ext_index)
     }
 
     /// Gives `style` the id, the role and the pointer of a link that opens `target`, for a card or a row. A target that
@@ -1312,7 +1312,7 @@ impl<S: ElementSink> Ui<S> {
         // every component cost about 500 instructions more for each link of the showcase
         let mut words = [0; MAX_EXT_RECORD_WORDS];
         let mut len = 1;
-        if let Some(base) = (style.element.ext_idx as usize)
+        if let Some(base) = (style.element.ext_index as usize)
             .checked_sub(1)
             .and_then(|start| self.sink.ext_table().get(start..))
             && let Some(first) = base.first().map(|&mask| count_first_mask_words(mask))
@@ -1324,13 +1324,13 @@ impl<S: ElementSink> Ui<S> {
         let pointer = u32::from(CURSOR_POINTER) << EXT_CURSOR_SHIFT;
         words[0] = (words[0] & !EXT_CURSOR_MASK) | pointer;
         let len = append_link_block(&mut words, len, link);
-        let ext_idx = if self.overflow {
+        let ext_index = if self.overflow {
             0
         } else {
             self.sink.write_ext(&words[..len])
         };
-        self.overflow |= ext_idx == 0;
-        style.ext(ext_idx)
+        self.overflow |= ext_index == 0;
+        style.ext(ext_index)
     }
 
     /// A field fills the width of its row and takes no width from its text, and its text sits on one line centered in its height.
@@ -1371,16 +1371,16 @@ impl<S: ElementSink> Ui<S> {
     /// was compared with. A frame whose output depends on the width reads it in every frame, since a copy kept in the
     /// `App` from an earlier frame records no range.
     #[inline]
-    pub fn viewport_w(&mut self) -> ViewportSize<'_> {
+    pub fn viewport_width(&mut self) -> ViewportSize<'_> {
         ViewportSize {
             size: self.viewport[0],
             range: &mut self.valid_ranges[0],
         }
     }
 
-    /// Like `viewport_w`, the height.
+    /// Like `viewport_width`, the height.
     #[inline]
-    pub fn viewport_h(&mut self) -> ViewportSize<'_> {
+    pub fn viewport_height(&mut self) -> ViewportSize<'_> {
         ViewportSize {
             size: self.viewport[1],
             range: &mut self.valid_ranges[1],
@@ -1642,7 +1642,7 @@ impl<S: ElementSink> Ui<S> {
                 .pad(3)
                 .radius(TOGGLE_HEIGHT / 2)
                 .bg(paint.fill)
-                .ext(paint.ext_idx);
+                .ext(paint.ext_index);
             ui.container(track, |ui| {
                 let knob = Style::new()
                     .overlay()
@@ -1670,7 +1670,7 @@ impl<S: ElementSink> Ui<S> {
                 .h(CHECKBOX_SIZE)
                 .radius(CHECKBOX_RADIUS)
                 .bg(paint.fill)
-                .ext(paint.ext_idx);
+                .ext(paint.ext_index);
             ui.container(check_box, |ui| {
                 if checked {
                     let mark = Style::new().font_size(CHECK_MARK_FONT_SIZE).text_color(paint.mark);
@@ -1686,15 +1686,15 @@ impl<S: ElementSink> Ui<S> {
     #[inline(always)]
     fn declare_switch_paint(&mut self, id: u64, on: bool) -> SwitchPaint {
         let theme = self.theme;
-        let (row_id, row_ext_idx, ext_idx, [fill, mark, label]) = if id == DISABLED_ID {
-            let cursor_ext_idx = self.declare_disabled_cursor();
-            (DISABLED_ID, cursor_ext_idx, 0, pick_disabled_toggle_colors(theme, on))
+        let (row_id, row_ext_index, ext_index, [fill, mark, label]) = if id == DISABLED_ID {
+            let cursor_ext_index = self.declare_disabled_cursor();
+            (DISABLED_ID, cursor_ext_index, 0, pick_disabled_toggle_colors(theme, on))
         } else {
             let [fill, mark, hover_bg, active_bg] = pick_toggle_colors(theme, on);
             let slot = if on { TOGGLE_ON_PAINT } else { TOGGLE_OFF_PAINT };
             let hover = Paint::new().bg(hover_bg);
-            let ext_idx = self.declare_component_paint(slot, hover, Paint::new().bg(active_bg));
-            (id, 0, ext_idx, [fill, mark, theme.text])
+            let ext_index = self.declare_component_paint(slot, hover, Paint::new().bg(active_bg));
+            (id, 0, ext_index, [fill, mark, theme.text])
         };
         let toggled = if on { A11Y_TOGGLED } else { 0 };
         let row = Style::new()
@@ -1703,11 +1703,11 @@ impl<S: ElementSink> Ui<S> {
             .gap(8)
             .no_select()
             .control_id(row_id)
-            .ext(row_ext_idx)
+            .ext(row_ext_index)
             .a11y(toggled);
         SwitchPaint {
             row,
-            ext_idx,
+            ext_index,
             fill,
             mark,
             label,
@@ -1725,7 +1725,7 @@ impl<S: ElementSink> Ui<S> {
                 .h(RADIO_SIZE)
                 .radius(RADIO_SIZE / 2)
                 .bg(paint.fill)
-                .ext(paint.ext_idx);
+                .ext(paint.ext_index);
             ui.container(circle, |ui| {
                 if selected {
                     let dot = Style::new()
@@ -1852,7 +1852,7 @@ impl<S: ElementSink> Ui<S> {
     fn declare_tooltip_bounds(&mut self) -> u32 {
         if self.tooltip_ext == 0 && !self.overflow {
             core::hint::cold_path();
-            self.tooltip_ext = self.bake(Style::new().max_w(TOOLTIP_MAX_WIDTH)).element.ext_idx;
+            self.tooltip_ext = self.bake(Style::new().max_w(TOOLTIP_MAX_WIDTH)).element.ext_index;
         }
         self.tooltip_ext
     }
@@ -1912,7 +1912,7 @@ impl<S: ElementSink> Ui<S> {
         let style = style.into_style(self);
         // @PERF Every element takes `current_parent` directly and `into_sink` marks element 0 as root once at frame end
         UiElement {
-            parent_idx: self.current_parent,
+            parent_index: self.current_parent,
             ..style.element
         }
     }
@@ -1937,9 +1937,9 @@ impl<S: ElementSink> Ui<S> {
     #[inline(always)]
     fn declare_component_paint(&mut self, slot: usize, hover: Paint, active: Paint) -> u32 {
         let has_theme = core::ptr::eq(self.theme, self.painted_theme);
-        let ext_idx = self.component_paints[slot];
-        if has_theme && ext_idx != 0 {
-            return ext_idx;
+        let ext_index = self.component_paints[slot];
+        if has_theme && ext_index != 0 {
+            return ext_index;
         }
         // @PERF The reset for another theme sits in this cold branch, because ahead of the hit test it cost 12
         // instructions on every button of the dashboard
@@ -1948,9 +1948,9 @@ impl<S: ElementSink> Ui<S> {
             self.painted_theme = self.theme;
             self.component_paints = [0; COMPONENT_PAINTS];
         }
-        let ext_idx = self.write_paint(hover, active, false);
-        self.component_paints[slot] = ext_idx;
-        ext_idx
+        let ext_index = self.write_paint(hover, active, false);
+        self.component_paints[slot] = ext_index;
+        ext_index
     }
 
     // @PERF Joins its caller and reaches the sink with no call that takes the Ui, because a call with the Ui inside a
@@ -1975,9 +1975,9 @@ impl<S: ElementSink> Ui<S> {
         };
         let record = &record[..len];
         if finds_inline {
-            let ext_idx = self.sink.find_ext_idx(record);
-            if ext_idx != 0 {
-                return ext_idx;
+            let ext_index = self.sink.find_ext_index(record);
+            if ext_index != 0 {
+                return ext_index;
             }
             core::hint::cold_path();
         }
@@ -1992,12 +1992,12 @@ impl<S: ElementSink> Ui<S> {
         core::hint::cold_path();
         let source = IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT;
         let merged = style.to_ext().with_image_mode(source, IMAGE_SOURCE_MASK);
-        let ext_idx = self.bake(merged).element.ext_idx;
+        let ext_index = self.bake(merged).element.ext_index;
         self.path_record = PathRecord {
-            style_ext_idx: style.element.ext_idx,
-            ext_idx,
+            style_ext_index: style.element.ext_index,
+            ext_index,
         };
-        ext_idx
+        ext_index
     }
 
     #[inline]
@@ -2021,7 +2021,7 @@ pub trait ElementSink {
     /// Writes `element` after the elements written before it.
     fn write_element(&mut self, element: UiElement) -> bool;
 
-    /// Returns `(parent_idx, layout_flags)` for element `index` among the `count` elements emitted so far.
+    /// Returns `(parent_index, layout_flags)` for element `index` among the `count` elements emitted so far.
     fn read_element_link(&self, index: u32, count: u32) -> (u32, u32);
 
     /// Points `element` at `text` where it lies.
@@ -2054,10 +2054,10 @@ pub trait ElementSink {
     /// The words of the ext table of the frame, whole records one after another.
     fn ext_table(&self) -> &[u32];
 
-    /// Returns the `ext_idx` of an existing ext-table record equal to `record`, or `0` if none matches.
-    fn find_ext_idx(&self, record: &[u32]) -> u32;
+    /// Returns the `ext_index` of an existing ext-table record equal to `record`, or `0` if none matches.
+    fn find_ext_index(&self, record: &[u32]) -> u32;
 
-    /// Writes an ext record into the ext table, or finds an equal one there, and returns its `ext_idx`, or 0 when the
+    /// Writes an ext record into the ext table, or finds an equal one there, and returns its `ext_index`, or 0 when the
     /// record found no room.
     fn write_ext(&mut self, record: &[u32]) -> u32;
 
@@ -2273,7 +2273,7 @@ impl Style {
         Self {
             element: UiElement {
                 id: 0,
-                parent_idx: 0,
+                parent_index: 0,
                 layout_flags: 0,
                 text_offset: 0,
                 text_len: 0,
@@ -2288,7 +2288,7 @@ impl Style {
                 corner_radius: 0,
                 border_width: 0,
                 shadow_blur: 0,
-                ext_idx: 0,
+                ext_index: 0,
                 role: 0,
                 dir_and_level: 0,
                 a11y_flags: 0,
@@ -2740,11 +2740,11 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Enables `ellipsis` and shows the full text in a Host tooltip whenever `…` truncates it (`A11Y_TIP_WHEN_CUT`).
-    /// Shows nothing while the text fits, with zero guest `render()` calls.
+    /// Enables `ellipsis` and shows the full text in a Host tooltip whenever `…` truncates it
+    /// (`A11Y_TOOLTIP_WHEN_CUT`). Shows nothing while the text fits, with zero guest `render()` calls.
     pub const fn tooltip_when_cut(mut self) -> Self {
         self.element.font_size |= FONT_ELLIPSIS;
-        self.element.a11y_flags |= A11Y_TIP_WHEN_CUT;
+        self.element.a11y_flags |= A11Y_TOOLTIP_WHEN_CUT;
         self
     }
 
@@ -2768,7 +2768,7 @@ impl<E: Copy> Style<E> {
     /// `Ui`. Text in a color with alpha 0 is not drawn.
     pub const fn text_color(mut self, rgba: u32) -> Self {
         self.element.text_color = rgba;
-        self.element.parent_idx = TEXT_COLOR_SET;
+        self.element.parent_index = TEXT_COLOR_SET;
         self
     }
 
@@ -3172,8 +3172,8 @@ impl Style {
         }
     }
 
-    const fn ext(mut self, ext_idx: u32) -> Self {
-        self.element.ext_idx = ext_idx;
+    const fn ext(mut self, ext_index: u32) -> Self {
+        self.element.ext_index = ext_index;
         self
     }
 
@@ -3201,7 +3201,7 @@ impl Style {
     }
 
     const fn has_text_color(&self) -> bool {
-        self.element.parent_idx == TEXT_COLOR_SET
+        self.element.parent_index == TEXT_COLOR_SET
     }
 }
 
@@ -3648,8 +3648,9 @@ impl IntoStyle for Style<Ext> {
     }
 }
 
-/// One size of the viewport as `Ui::viewport_w` or `Ui::viewport_h` returns it. Each comparison narrows the range of sizes
-/// at which the frame stays valid, and the Host runs `render()` again once the viewport leaves that range.
+/// One size of the viewport as `Ui::viewport_width` or `Ui::viewport_height` returns it. Each comparison narrows the
+/// range of sizes at which the frame stays valid, and the Host runs `render()` again once the viewport leaves that
+/// range.
 pub struct ViewportSize<'a> {
     size: u16,
     range: &'a mut ValidRange,
@@ -3805,9 +3806,9 @@ pub struct VirtualList {
     /// Total number of rows in the list.
     pub total: u32,
     /// Estimated height of one row plus its gap, in logical pixels (`0` is treated as `1`).
-    pub row_h: u32,
+    pub row_height: u32,
     /// Initial viewport height (in logical pixels) used to size the first frame before a `WatchEntry` arrives.
-    pub view_h: u32,
+    pub view_height: u32,
     /// Prefix passed to `item_id` for each row, allowing `VirtualRows::update` to map `WatchEntry::anchor_id` back to a
     /// row index.
     pub row_id_name: &'static str,
@@ -3836,13 +3837,13 @@ impl VirtualList {
 #[derive(Copy, Clone, Default)]
 pub struct VirtualRows {
     /// First row index emitted on this frame.
-    pub first   : u32,
+    pub first        : u32,
     /// Exclusive end row index emitted on this frame.
-    pub end     : u32,
+    pub end          : u32,
     /// Estimated logical height of unrendered rows above `first`.
-    pub above_h : u32,
+    pub above_height : u32,
     /// Estimated logical height of unrendered rows from `end` onward.
-    pub below_h : u32,
+    pub below_height : u32,
     view_h : u32,
 }
 
@@ -3852,8 +3853,8 @@ impl VirtualRows {
         Self {
             first: 0,
             end: 0,
-            above_h: 0,
-            below_h: 0,
+            above_height: 0,
+            below_height: 0,
             view_h: 0,
         }
     }
@@ -3864,14 +3865,14 @@ impl VirtualRows {
     /// `anchor_id` (one viewport above plus `anchor_offset`, two viewports below) using the previous frame's average
     /// rendered row height. If `anchor_id` does not match a row, estimates the starting row from `scroll_y`.
     pub fn update(&mut self, watch: Option<&WatchEntry>, list: &VirtualList) {
-        let row_h = list.row_h.max(1);
+        let row_h = list.row_height.max(1);
         let total = list.total;
-        let view_h = watch.map_or(list.view_h, |entry| entry.h);
+        let view_h = watch.map_or(list.view_height, |entry| entry.height);
         let [first, end] = match watch {
-            None => [0, list.view_h.div_ceil(row_h).min(total)],
+            None => [0, list.view_height.div_ceil(row_h).min(total)],
             Some(entry) => {
                 let written = self.end.saturating_sub(self.first);
-                let rendered_row_h = match entry.rendered_h.checked_div(written) {
+                let rendered_row_h = match entry.rendered_height.checked_div(written) {
                     Some(h) if h > 0 => h,
                     _ => row_h,
                 };
@@ -3884,7 +3885,7 @@ impl VirtualRows {
                         (row, top - i64::from(scroll_y))
                     }
                 };
-                let h = i64::from(entry.h);
+                let h = i64::from(entry.height);
                 let most = i64::from(u32::MAX);
                 let above = (h + anchor_offset).clamp(0, most) as u32;
                 let below = (2 * h - anchor_offset).clamp(h, most) as u32;
@@ -3904,8 +3905,12 @@ impl VirtualRows {
         if row >= list.total {
             return;
         }
-        let row_h = list.row_h.max(1);
-        let view_h = if self.view_h == 0 { list.view_h } else { self.view_h };
+        let row_h = list.row_height.max(1);
+        let view_h = if self.view_h == 0 {
+            list.view_height
+        } else {
+            self.view_h
+        };
         let above = (view_h.saturating_mul(4)).div_ceil(row_h);
         let below = (view_h.saturating_mul(4)).div_ceil(row_h).max(1);
         let end = row.saturating_add(below).min(list.total);
@@ -3920,12 +3925,12 @@ impl VirtualRows {
     }
 
     fn write_window(&mut self, list: &VirtualList, first: u32, end: u32, view_h: u32) {
-        let row_h = list.row_h.max(1);
+        let row_h = list.row_height.max(1);
         *self = Self {
             first,
             end,
-            above_h: first.saturating_mul(row_h),
-            below_h: (list.total - end).saturating_mul(row_h),
+            above_height: first.saturating_mul(row_h),
+            below_height: (list.total - end).saturating_mul(row_h),
             view_h,
         };
     }
@@ -4053,19 +4058,19 @@ pub const fn id(name: &str) -> u64 {
     nak_abi::id::id(name.as_bytes())
 }
 
-/// The id of item `idx` of the list `name`, with the tag of `name` in the upper 32 bits and `idx` in the lower 32 bits.
-/// The tag is the XOR of the two halves of FNV-1a 64 of `name` with bit 31 set, and `0xFFFF_FFFF` becomes `0xFFFF_FFFE`
-/// so that an item does not equal `DISABLED_ID`. Two names with the same tag share their ids, about one pair in two
-/// billion. Ids are global within a frame. Two pointer targets with the same id share the click, `is_hovered` and the
-/// pressed state, and the Host paints a declared hover on the one under the pointer. A route whose fragment is
-/// `#name-42` scrolls to the first shown element with `item_id(name, 42)`.
+/// The id of item `index` of the list `name`, with the tag of `name` in the upper 32 bits and `index` in the lower 32
+/// bits. The tag is the XOR of the two halves of FNV-1a 64 of `name` with bit 31 set, and `0xFFFF_FFFF` becomes
+/// `0xFFFF_FFFE` so that an item does not equal `DISABLED_ID`. Two names with the same tag share their ids, about one
+/// pair in two billion. Ids are global within a frame. Two pointer targets with the same id share the click,
+/// `is_hovered` and the pressed state, and the Host paints a declared hover on the one under the pointer. A route whose
+/// fragment is `#name-42` scrolls to the first shown element with `item_id(name, 42)`.
 #[inline]
-pub const fn item_id(name: &str, idx: u32) -> u64 {
-    nak_abi::id::item_id(name.as_bytes(), idx)
+pub const fn item_id(name: &str, index: u32) -> u64 {
+    nak_abi::id::item_id(name.as_bytes(), index)
 }
 
-/// The `idx` of `item_id(name, idx)` when `id` is that id, and `None` for any other id, 0 and `DISABLED_ID` included. It reads
-/// the item of a `clicked_id` and the row of the `anchor_id` a virtual list keeps in place.
+/// The `index` of `item_id(name, index)` when `id` is that id, and `None` for any other id, 0 and `DISABLED_ID`
+/// included. It reads the item of a `clicked_id` and the row of the `anchor_id` a virtual list keeps in place.
 #[inline]
 pub const fn item_index(id: u64, name: &str) -> Option<u32> {
     nak_abi::id::item_index(id, name.as_bytes())
@@ -4140,29 +4145,29 @@ pub const fn icon_text(ch: char) -> &'static str {
     }
 }
 
-/// The thousandths of a `Ui::slider` under the pointer at `mouse_x` logical pixels, from the `WatchEntry` of the slider,
-/// whose box runs from the center of the thumb at 0 to its center at 1000.
-pub const fn slider_permille_from_pointer(mouse_x: i32, watch: &WatchEntry) -> u16 {
-    let offset = mouse_x as i64 - watch.x as i64;
-    if watch.w == 0 || offset <= 0 {
+/// The thousandths of a `Ui::slider` under the pointer at `pointer_x` logical pixels, from the `WatchEntry` of the
+/// slider, whose box runs from the center of the thumb at 0 to its center at 1000.
+pub const fn slider_permille_from_pointer(pointer_x: i32, watch: &WatchEntry) -> u16 {
+    let offset = pointer_x as i64 - watch.x as i64;
+    if watch.width == 0 || offset <= 0 {
         return 0;
     }
-    if offset >= watch.w as i64 {
+    if offset >= watch.width as i64 {
         return PERMILLE_MAX;
     }
-    calculate_permille(offset as u32, watch.w)
+    calculate_permille(offset as u32, watch.width)
 }
 
-/// The index in `values` of the step of a `slider_steps` nearest the pointer at `mouse_x` logical pixels, from the
+/// The index in `values` of the step of a `slider_steps` nearest the pointer at `pointer_x` logical pixels, from the
 /// `WatchEntry` of the slider, the first of two steps at the same distance. `evenly` is `true` for a slider written with
 /// `.evenly()`.
 pub fn slider_step_from_pointer<T: Copy + Into<i32>>(
-    mouse_x: i32,
+    pointer_x: i32,
     watch: &WatchEntry,
     values: &[T],
     evenly: bool,
 ) -> usize {
-    let permille = slider_permille_from_pointer(mouse_x, watch);
+    let permille = slider_permille_from_pointer(pointer_x, watch);
     (calculate_step_places(values, evenly).enumerate())
         .min_by_key(|&(_, place)| place.abs_diff(permille))
         .map_or(0, |(index, _)| index)
@@ -4239,7 +4244,7 @@ impl ExtIndex {
         }
     }
 
-    /// The `ext_idx` of the record of `table` equal to `record`, or 0 when the index holds none. A search that finds
+    /// The `ext_index` of the record of `table` equal to `record`, or 0 when the index holds none. A search that finds
     /// none keeps the slot where it stopped for the `insert` that follows it.
     #[inline(always)]
     pub fn find(&self, table: &[u32], record: &[u32]) -> u32 {
@@ -4254,27 +4259,27 @@ impl ExtIndex {
                 self.free_slot.store(slot, Ordering::Relaxed);
                 return 0;
             }
-            let ext_idx = entry & EXT_INDEX_IDX_MASK;
-            if is_ext_record_at(table, ext_idx, record) {
-                return ext_idx;
+            let ext_index = entry & EXT_INDEX_IDX_MASK;
+            if is_ext_record_at(table, ext_index, record) {
+                return ext_index;
             }
             slot = (slot + 1) & (EXT_INDEX_SLOTS as u32 - 1);
         }
     }
 
-    /// Adds `record`, written at `ext_idx` right after `find` did not find an equal one, into the slot where that search
-    /// stopped, while the frame holds fewer than `MAX_EXT_INDEX_RECORDS`.
+    /// Adds `record`, written at `ext_index` right after `find` did not find an equal one, into the slot where that
+    /// search stopped, while the frame holds fewer than `MAX_EXT_INDEX_RECORDS`.
     // @PERF Takes the slot of the search, because a hash of the record here as well cost a frame of the dashboard with a
     // few records about 200 instructions
     #[inline]
-    pub fn insert(&self, record: &[u32], ext_idx: u32) {
+    pub fn insert(&self, record: &[u32], ext_index: u32) {
         let records = self.records.load(Ordering::Relaxed);
-        if is_unique_ext_record(record) || records as usize == MAX_EXT_INDEX_RECORDS || ext_idx > EXT_INDEX_IDX_MASK {
+        if is_unique_ext_record(record) || records as usize == MAX_EXT_INDEX_RECORDS || ext_index > EXT_INDEX_IDX_MASK {
             return;
         }
         let frame = self.previous_frame.load(Ordering::Relaxed) + 1;
         let slot = self.free_slot.load(Ordering::Relaxed) as usize & (EXT_INDEX_SLOTS - 1);
-        self.slots[slot].store(frame << EXT_INDEX_IDX_BITS | ext_idx, Ordering::Relaxed);
+        self.slots[slot].store(frame << EXT_INDEX_IDX_BITS | ext_index, Ordering::Relaxed);
         self.records.store(records + 1, Ordering::Relaxed);
     }
 
@@ -4308,8 +4313,8 @@ fn is_unique_ext_record(record: &[u32]) -> bool {
 
 // @PERF Compares word by word, because the equality of two slices of u32 can become a memcmp call on rv32im
 #[inline(always)]
-fn is_ext_record_at(table: &[u32], ext_idx: u32, record: &[u32]) -> bool {
-    let Some(start) = (ext_idx as usize).checked_sub(1) else {
+fn is_ext_record_at(table: &[u32], ext_index: u32, record: &[u32]) -> bool {
+    let Some(start) = (ext_index as usize).checked_sub(1) else {
         return false;
     };
     table
@@ -4343,19 +4348,20 @@ struct ValidRange {
 #[rustfmt::skip]
 #[derive(Copy, Clone)]
 struct SwitchPaint {
-    row     : Style,
-    ext_idx : u32,
-    fill    : u32,
-    mark    : u32,
-    label   : u32,
+    row       : Style,
+    ext_index : u32,
+    fill      : u32,
+    mark      : u32,
+    label     : u32,
 }
 
-/// The record of the last style a picture by path took in a frame, as the `ext_idx` of the style and of its record with the
-/// source. A `style_ext_idx` of `u32::MAX` matches no style, and an `ext_idx` of 0 is a record that found no room.
+/// The record of the last style a picture by path took in a frame, as the `ext_index` of the style and of its record
+/// with the source. A `style_ext_index` of `u32::MAX` matches no style, and an `ext_index` of 0 is a record that found
+/// no room.
 #[derive(Copy, Clone)]
 struct PathRecord {
-    style_ext_idx: u32,
-    ext_idx: u32,
+    style_ext_index: u32,
+    ext_index: u32,
 }
 
 /// The record a `Style<Ext>` names once merged with the record of its base, with a `len` of 0 when no component is left.
@@ -4368,10 +4374,10 @@ struct MergedRecord {
 // sink inside a loop of the guest keeps their fields in memory for every element of that loop
 #[cold]
 #[inline(never)]
-fn merge_ext_record(table: &[u32], base_ext_idx: u32, ext: Ext) -> MergedRecord {
-    let base: &[u32] = match base_ext_idx {
+fn merge_ext_record(table: &[u32], base_ext_index: u32, ext: Ext) -> MergedRecord {
+    let base: &[u32] = match base_ext_index {
         0 => &[],
-        ext_idx => table.get(ext_idx as usize - 1..).unwrap_or_default(),
+        ext_index => table.get(ext_index as usize - 1..).unwrap_or_default(),
     };
     let base_mask = base.first().copied().unwrap_or(0);
     // The blocks of a record follow the order of their bits, so each one starts after the blocks of the bits below it
@@ -4722,13 +4728,16 @@ mod sealed {
     impl IntoStyle for Style {
         #[inline(always)]
         fn into_path_style<S: ElementSink>(self, ui: &mut Ui<S>) -> Style {
-            let PathRecord { style_ext_idx, ext_idx } = ui.path_record;
-            let ext_idx = if style_ext_idx == self.element.ext_idx {
-                ext_idx
+            let PathRecord {
+                style_ext_index,
+                ext_index,
+            } = ui.path_record;
+            let ext_index = if style_ext_index == self.element.ext_index {
+                ext_index
             } else {
                 ui.write_path_record(self)
             };
-            self.ext(ext_idx)
+            self.ext(ext_index)
         }
     }
 
@@ -4780,7 +4789,7 @@ mod tests {
             &[]
         }
 
-        fn find_ext_idx(&self, _: &[u32]) -> u32 {
+        fn find_ext_index(&self, _: &[u32]) -> u32 {
             0
         }
 
@@ -4793,12 +4802,12 @@ mod tests {
 
     #[rustfmt::skip]
     struct TableSink {
-        table        : [u32; 21],
-        len          : usize,
-        requests     : u32,
-        last_request : Sqe,
-        elements     : [UiElement; 8],
-        elem_count   : usize,
+        table         : [u32; 21],
+        len           : usize,
+        requests      : u32,
+        last_request  : Sqe,
+        elements      : [UiElement; 8],
+        element_count : usize,
     }
 
     impl TableSink {
@@ -4809,7 +4818,7 @@ mod tests {
                 requests: 0,
                 last_request: Sqe::default(),
                 elements: [UiElement::default(); 8],
-                elem_count: 0,
+                element_count: 0,
             }
         }
     }
@@ -4817,19 +4826,19 @@ mod tests {
     impl ElementSink for TableSink {
         type Key = ();
 
-        fn write_element(&mut self, elem: UiElement) -> bool {
-            if self.elem_count < self.elements.len() {
-                self.elements[self.elem_count] = elem;
+        fn write_element(&mut self, element: UiElement) -> bool {
+            if self.element_count < self.elements.len() {
+                self.elements[self.element_count] = element;
             }
-            self.elem_count += 1;
+            self.element_count += 1;
             true
         }
 
         fn read_element_link(&self, index: u32, _: u32) -> (u32, u32) {
             self.elements
                 .get(index as usize)
-                .filter(|_| (index as usize) < self.elem_count)
-                .map_or((u32::MAX, 0), |elem| (elem.parent_idx, elem.layout_flags))
+                .filter(|_| (index as usize) < self.element_count)
+                .map_or((u32::MAX, 0), |element| (element.parent_index, element.layout_flags))
         }
 
         fn borrow_text(&mut self, _: &mut UiElement, _: &str) -> bool {
@@ -4852,7 +4861,7 @@ mod tests {
             &self.table[..self.len]
         }
 
-        fn find_ext_idx(&self, _: &[u32]) -> u32 {
+        fn find_ext_index(&self, _: &[u32]) -> u32 {
             0
         }
 
@@ -4944,7 +4953,7 @@ mod tests {
     fn viewport_queries_give_the_range_the_frame_stays_valid_in() {
         fn is_compact(ui: &mut Ui<NullSink>, was_compact: bool) -> bool {
             let cut = if was_compact { 650 } else { 600 };
-            ui.viewport_w().below(cut)
+            ui.viewport_width().below(cut)
         }
         let rows = [
             ViewportRow {
@@ -4957,56 +4966,56 @@ mod tests {
             ViewportRow {
                 name: "below 600 at 500",
                 viewport: [500, 500],
-                ask: |ui| ui.viewport_w().below(600),
+                ask: |ui| ui.viewport_width().below(600),
                 answer: true,
                 valid_ranges: [[0, 600], [0, 0]],
             },
             ViewportRow {
                 name: "below 600 at 700",
                 viewport: [700, 500],
-                ask: |ui| ui.viewport_w().below(600),
+                ask: |ui| ui.viewport_width().below(600),
                 answer: false,
                 valid_ranges: [[600, 0], [0, 0]],
             },
             ViewportRow {
                 name: "below 600 and below 900 at 700",
                 viewport: [700, 500],
-                ask: |ui| ui.viewport_w().below(600) | ui.viewport_w().below(900),
+                ask: |ui| ui.viewport_width().below(600) | ui.viewport_width().below(900),
                 answer: true,
                 valid_ranges: [[600, 900], [0, 0]],
             },
             ViewportRow {
                 name: "at least 600 at 700",
                 viewport: [700, 500],
-                ask: |ui| ui.viewport_w().at_least(600),
+                ask: |ui| ui.viewport_width().at_least(600),
                 answer: true,
                 valid_ranges: [[600, 0], [0, 0]],
             },
             ViewportRow {
                 name: "every px at 700",
                 viewport: [700, 500],
-                ask: |ui| ui.viewport_w().every_px() == 700,
+                ask: |ui| ui.viewport_width().every_px() == 700,
                 answer: true,
                 valid_ranges: [[700, 701], [0, 0]],
             },
             ViewportRow {
                 name: "every px at 65535",
                 viewport: [u16::MAX, 500],
-                ask: |ui| ui.viewport_w().every_px() == u16::MAX,
+                ask: |ui| ui.viewport_width().every_px() == u16::MAX,
                 answer: true,
                 valid_ranges: [[u16::MAX, 0], [0, 0]],
             },
             ViewportRow {
                 name: "below 0",
                 viewport: [0, 0],
-                ask: |ui| ui.viewport_w().below(0),
+                ask: |ui| ui.viewport_width().below(0),
                 answer: false,
                 valid_ranges: [[0, 0], [0, 0]],
             },
             ViewportRow {
                 name: "both axes",
                 viewport: [700, 500],
-                ask: |ui| ui.viewport_w().below(800) & ui.viewport_h().at_least(400),
+                ask: |ui| ui.viewport_width().below(800) & ui.viewport_height().at_least(400),
                 answer: true,
                 valid_ranges: [[0, 800], [400, 0]],
             },
@@ -5034,8 +5043,8 @@ mod tests {
         ];
         for row in rows {
             let frame = FrameContext {
-                viewport_w: row.viewport[0],
-                viewport_h: row.viewport[1],
+                viewport_width: row.viewport[0],
+                viewport_height: row.viewport[1],
                 ..FrameContext::default()
             };
             let mut ui = Ui::new(NullSink, &frame);
@@ -5080,15 +5089,15 @@ mod tests {
     fn virtual_rows_stay_inside_the_list_and_keep_its_height() {
         const LIST: VirtualList = VirtualList {
             total: 100_000,
-            row_h: 40,
-            view_h: 600,
+            row_height: 40,
+            view_height: 600,
             row_id_name: "row",
         };
         let entry = |anchor_row: Option<u32>, scroll_y: i32| WatchEntry {
             anchor_id: anchor_row.map_or(0, |row| LIST.row_id(row)),
-            h: 300,
+            height: 300,
             scroll_y,
-            rendered_h: 15 * 40,
+            rendered_height: 15 * 40,
             ..WatchEntry::default()
         };
         let mut rows = VirtualRows::new();
@@ -5103,26 +5112,29 @@ mod tests {
         ] {
             rows.update(Some(&watch), &LIST);
             assert!(rows.first < rows.end && rows.end <= LIST.total);
-            let written_h = (rows.end - rows.first) * LIST.row_h;
-            assert_eq!(rows.above_h + written_h + rows.below_h, LIST.total * LIST.row_h);
+            let written_h = (rows.end - rows.first) * LIST.row_height;
+            assert_eq!(
+                rows.above_height + written_h + rows.below_height,
+                LIST.total * LIST.row_height
+            );
             match first_or_last {
-                Some(0) => assert_eq!(rows.above_h, 0),
-                Some(_) => assert_eq!(rows.below_h, 0),
-                None => assert!(rows.above_h > 0 && rows.below_h > 0),
+                Some(0) => assert_eq!(rows.above_height, 0),
+                Some(_) => assert_eq!(rows.below_height, 0),
+                None => assert!(rows.above_height > 0 && rows.below_height > 0),
             }
         }
         let collapsed = WatchEntry {
-            rendered_h: 0,
+            rendered_height: 0,
             ..entry(Some(50_000), 0)
         };
         rows.update(Some(&collapsed), &LIST);
-        assert!(rows.end - rows.first <= (3 * 300u32).div_ceil(LIST.row_h) + 1);
-        let unsized_rows = VirtualList { row_h: 0, ..LIST };
+        assert!(rows.end - rows.first <= (3 * 300u32).div_ceil(LIST.row_height) + 1);
+        let unsized_rows = VirtualList { row_height: 0, ..LIST };
         rows.update(Some(&entry(Some(50_000), 0)), &unsized_rows);
         assert!(rows.first < rows.end && rows.end <= LIST.total);
         let empty = VirtualList { total: 0, ..LIST };
         rows.update(Some(&entry(None, 500)), &empty);
-        assert_eq!([rows.first, rows.end, rows.above_h, rows.below_h], [0; 4]);
+        assert_eq!([rows.first, rows.end, rows.above_height, rows.below_height], [0; 4]);
     }
 
     // Catches a scroll request sent for an id the Host refuses, a request that loses its id or its alignment, a row past the
@@ -5132,8 +5144,8 @@ mod tests {
     fn scroll_to_row_writes_the_rows_around_a_far_row_and_asks_to_scroll_to_it() {
         const LIST: VirtualList = VirtualList {
             total: 100_000,
-            row_h: 40,
-            view_h: 600,
+            row_height: 40,
+            view_height: 600,
             row_id_name: "row",
         };
         let mut ui = Ui::new(TableSink::new(), &FrameContext::default());
@@ -5142,7 +5154,7 @@ mod tests {
         assert_eq!(ui.sink.requests, 0);
         let mut rows = VirtualRows::new();
         let watch = WatchEntry {
-            h: 300,
+            height: 300,
             ..WatchEntry::default()
         };
         rows.update(Some(&watch), &LIST);
@@ -5156,9 +5168,12 @@ mod tests {
             rows.scroll_to_row(&mut ui, &LIST, row, align);
             assert!(rows.range().contains(&row));
             let h = 300;
-            assert!(rows.first == 0 || (row - rows.first) * LIST.row_h >= 3 * h - LIST.row_h + h / 2);
-            let written_h = (rows.end - rows.first) * LIST.row_h;
-            assert_eq!(rows.above_h + written_h + rows.below_h, LIST.total * LIST.row_h);
+            assert!(rows.first == 0 || (row - rows.first) * LIST.row_height >= 3 * h - LIST.row_height + h / 2);
+            let written_h = (rows.end - rows.first) * LIST.row_height;
+            assert_eq!(
+                rows.above_height + written_h + rows.below_height,
+                LIST.total * LIST.row_height
+            );
             let request = ui.sink.last_request;
             assert_eq!(
                 (request.op, request.user_data, request.flags),
@@ -5231,7 +5246,7 @@ mod tests {
         assert_eq!(slider_permille_from_key(500, &letter), None);
         let watch = WatchEntry {
             x: 100,
-            w: 200,
+            width: 200,
             ..WatchEntry::default()
         };
         let pointer = |x: i32| slider_permille_from_pointer(x, &watch);
@@ -5242,7 +5257,7 @@ mod tests {
         let empty = WatchEntry::default();
         assert_eq!(slider_permille_from_pointer(40, &empty), 0);
         let wide = WatchEntry {
-            w: 5_000_000,
+            width: 5_000_000,
             ..WatchEntry::default()
         };
         assert_eq!(slider_permille_from_pointer(2_500_000, &wide), 500);
@@ -5269,7 +5284,7 @@ mod tests {
 
         let watch = WatchEntry {
             x: 100,
-            w: 1000,
+            width: 1000,
             ..WatchEntry::default()
         };
         let pick = |x: i32, evenly: bool| slider_step_from_pointer(x, &watch, &ZOOM, evenly);
@@ -5312,10 +5327,10 @@ mod tests {
                 return found;
             }
             table[*len..*len + record.len()].copy_from_slice(record);
-            let ext_idx = *len as u32 + 1;
+            let ext_index = *len as u32 + 1;
             *len += record.len();
-            index.insert(record, ext_idx);
-            ext_idx
+            index.insert(record, ext_index);
+            ext_index
         };
         let paint = |color: usize| {
             [
@@ -5330,12 +5345,12 @@ mod tests {
         let mut table = [0; 4096];
         let mut len = 0;
         let mut written = [0; COLORS];
-        for (color, ext_idx) in written.iter_mut().enumerate() {
-            *ext_idx = write(&index, &mut table, &mut len, &paint(color));
+        for (color, ext_index) in written.iter_mut().enumerate() {
+            *ext_index = write(&index, &mut table, &mut len, &paint(color));
         }
         assert!(index.is_full());
-        for (color, &ext_idx) in written.iter().enumerate() {
-            let expected = if color < MAX_EXT_INDEX_RECORDS { ext_idx } else { 0 };
+        for (color, &ext_index) in written.iter().enumerate() {
+            let expected = if color < MAX_EXT_INDEX_RECORDS { ext_index } else { 0 };
             assert_eq!(index.find(&table[..len], &paint(color)), expected);
         }
         let link = [EXT_MORE, EXT_LINK, 8, 4];
@@ -5417,17 +5432,17 @@ mod tests {
             ui.icon_tooltip(icon::INFO, "Explains the bot.");
         });
         assert!(!ui.has_overflowed());
-        assert_eq!(ui.sink.elem_count, 3);
+        assert_eq!(ui.sink.element_count, 3);
         let anchor = &ui.sink.elements[1];
-        let tip = &ui.sink.elements[2];
+        let tooltip = &ui.sink.elements[2];
         assert_eq!(anchor.id, 0);
         assert_eq!(anchor.font_size, ICON_FONT_SIZE);
         assert_ne!(anchor.a11y_flags & A11Y_TAKES_POINTER, 0);
         assert_ne!(anchor.layout_flags & LAYOUT_NO_SELECT, 0);
-        assert_ne!(anchor.ext_idx, 0);
-        assert_eq!(ui.sink.table[anchor.ext_idx as usize - 1] & EXT_CURSOR_MASK, 0);
-        assert_eq!(tip.parent_idx, 1);
-        assert_eq!(tip.role, ROLE_TOOLTIP);
+        assert_ne!(anchor.ext_index, 0);
+        assert_eq!(ui.sink.table[anchor.ext_index as usize - 1] & EXT_CURSOR_MASK, 0);
+        assert_eq!(tooltip.parent_index, 1);
+        assert_eq!(tooltip.role, ROLE_TOOLTIP);
     }
 
     // Catches an index that a guest keeps in `.data`, which happens once a field of the `new` of `ExtIndex` is other than 0

@@ -477,7 +477,7 @@ impl CatalogPage {
         let mut target = String::new();
         let list = Style::new()
             .expand_w()
-            .virtual_list(self.rows.above_h, self.rows.below_h);
+            .virtual_list(self.rows.above_height, self.rows.below_height);
         ui.container(list, |ui| {
             for &at in &self.matches[self.rows.first as usize..self.rows.end as usize] {
                 let app = &self.apps[at as usize];
@@ -501,8 +501,8 @@ impl CatalogPage {
     fn list(&self) -> VirtualList {
         VirtualList {
             total: self.matches.len() as u32,
-            row_h: u32::from(CATALOG_ROW_HEIGHT),
-            view_h: CATALOG_FIRST_VIEW_H,
+            row_height: u32::from(CATALOG_ROW_HEIGHT),
+            view_height: CATALOG_FIRST_VIEW_H,
             row_id_name: CATALOG_ROW_ID_NAME,
         }
     }
@@ -524,7 +524,7 @@ impl CatalogPage {
         };
         let entry = WatchEntry {
             scroll_y: (row as u32).saturating_mul(u32::from(CATALOG_ROW_HEIGHT)) as i32,
-            h: CATALOG_FIRST_VIEW_H,
+            height: CATALOG_FIRST_VIEW_H,
             ..WatchEntry::default()
         };
         self.rows.update(Some(&entry), &self.list());
@@ -717,14 +717,14 @@ pub fn is_selected_setting(action: SettingsAction, values: &Settings) -> bool {
     }
 }
 
-/// `mouse_x` and `track`, the box of the slider inside its padding, are in device pixels.
-pub fn find_zoom_at_pointer(id: u64, mouse_x: i32, track: ClipRect) -> Option<SettingsAction> {
+/// `pointer_x` and `track`, the box of the slider inside its padding, are in device pixels.
+pub fn find_zoom_at_pointer(id: u64, pointer_x: i32, track: ClipRect) -> Option<SettingsAction> {
     let watch = WatchEntry {
         x: track.min_x,
-        w: u32::try_from(track.max_x - track.min_x).unwrap_or(0),
+        width: u32::try_from(track.max_x - track.min_x).unwrap_or(0),
         ..WatchEntry::default()
     };
-    let index = slider_step_from_pointer(mouse_x, &watch, &ZOOM_STEPS, false);
+    let index = slider_step_from_pointer(pointer_x, &watch, &ZOOM_STEPS, false);
     build_zoom_action(id, ZOOM_STEPS[index])
 }
 
@@ -2017,7 +2017,7 @@ mod tests {
                 let at = (0..elements.len())
                     .find(|&index| solver.element_text(index) == action)
                     .unwrap();
-                let cell = elements[at].parent_idx as usize + 1;
+                let cell = elements[at].parent_index as usize + 1;
                 let [cap, cell, action] = [cell + 1, cell, at].map(|index| solver.node_rect(index));
                 assert!(cap.w <= cell.w, "the cap of {key} is wider than its column");
                 [action.x, cell.w, action.x - (cell.x + cell.w)]
@@ -2369,7 +2369,7 @@ mod tests {
         };
         let span = i32::from(ZOOM_STEPS[last] - ZOOM_STEPS[0]);
         let find_step_x = |step: usize| 100 + 1500 * i32::from(ZOOM_STEPS[step] - ZOOM_STEPS[0]) / span;
-        let drag = |id: u64, mouse_x: i32| find_zoom_at_pointer(id, mouse_x, track);
+        let drag = |id: u64, pointer_x: i32| find_zoom_at_pointer(id, pointer_x, track);
         assert_eq!(
             drag(DEFAULT_ZOOM_SLIDER, find_step_x(7) + 2),
             Some(SettingsAction::SetDefaultZoom(ZOOM_STEPS[7]))
@@ -2497,7 +2497,7 @@ mod tests {
             let elements = solver.elements();
             let collect_inside = |row: usize| -> Vec<usize> {
                 (row + 1..elements.len())
-                    .take_while(|&index| elements[index].parent_idx as usize >= row)
+                    .take_while(|&index| elements[index].parent_index as usize >= row)
                     .collect()
             };
             let bare: Vec<usize> = (0..elements.len())
@@ -2577,7 +2577,7 @@ mod tests {
     fn solve_zoom_slider(settings: &SettingsState, pane_w: i32) -> SolvedZoomSlider {
         let solver = solve_settings_page(settings, pane_w);
         let elements = solver.elements();
-        let find_parent = |index: usize| elements[index].parent_idx as usize;
+        let find_parent = |index: usize| elements[index].parent_index as usize;
         let collect_children = |parent: usize| -> Vec<usize> {
             (parent + 1..elements.len())
                 .filter(|&index| find_parent(index) == parent)
@@ -2643,7 +2643,7 @@ mod tests {
         let is_inside = |index: usize, ancestor: usize| {
             let mut parent = index;
             while parent > ancestor {
-                parent = elements[parent].parent_idx as usize;
+                parent = elements[parent].parent_index as usize;
             }
             parent == ancestor
         };
@@ -2652,10 +2652,10 @@ mod tests {
         (0..elements.len())
             .filter(|&index| elements[index].layout_flags & lines_mask == lines_flags)
             .map(|lines| {
-                let row = elements[lines].parent_idx as usize;
-                let card = elements[row].parent_idx as usize;
+                let row = elements[lines].parent_index as usize;
+                let card = elements[row].parent_index as usize;
                 let children: Vec<usize> = (lines + 1..elements.len())
-                    .filter(|&index| elements[index].parent_idx as usize == lines)
+                    .filter(|&index| elements[index].parent_index as usize == lines)
                     .collect();
                 SolvedSetting {
                     card: solver.node_rect(card),
@@ -2687,7 +2687,7 @@ mod tests {
             .filter(|&index| elements[index].id != 0 && elements[index].text_len > 0)
             .collect();
         assert_eq!(choices.len(), 3);
-        let group = elements[choices[0]].parent_idx as usize;
+        let group = elements[choices[0]].parent_index as usize;
         SolvedChoiceGroup {
             group: solver.node_rect(group),
             choices: choices.iter().map(|&index| solver.node_rect(index)).collect(),
@@ -2748,7 +2748,7 @@ mod tests {
             let setting = &solved[find_setting_index(&solver, &solved, TAB_DOTS_TOGGLE)];
             let info = find_element(&solver, TAB_DOTS_INFO);
             assert!(setting.descendants.contains(&info));
-            let title = solver.elements()[info].parent_idx as usize;
+            let title = solver.elements()[info].parent_index as usize;
             let muted = solver.elements()[info].text_color;
             let expected = if is_on { TAB_DOTS_ON_COLORS } else { [muted; 3] };
             assert_eq!(collect_dot_colors(&solver, title), expected, "{is_on}");

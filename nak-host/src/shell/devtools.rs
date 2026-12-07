@@ -508,10 +508,10 @@ fn write_elements_rows(
         "element",
         format_args!("{} in pane {}", inspected.element_index, inspected.view_index),
     );
-    if element.parent_idx == u32::MAX {
+    if element.parent_index == u32::MAX {
         write_row(ui, "parent", "none, the root");
     } else {
-        write_row(ui, "parent", element.parent_idx);
+        write_row(ui, "parent", element.parent_index);
     }
     let pane = solver.solved_view_rect();
     let [x, y] = [rect.x - pane.min_x, rect.y - pane.min_y].map(|px| to_logical_offset(px.into(), scale_permille));
@@ -1012,7 +1012,7 @@ mod tests {
             assert_tabs_fit(guest);
         }
         let root = UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             ..UiElement::default()
         };
         let longest_ranges = [[u16::MAX - 1, u16::MAX]; 2];
@@ -1021,8 +1021,8 @@ mod tests {
         let address = GuestAddress::file(PathBuf::from("ranged.nak"));
         let mut ranged = View::new(address, image, instance, None, 12.3, None, KeyStatus::File);
         let at_the_ranges = FrameContext {
-            viewport_w: u16::MAX - 1,
-            viewport_h: u16::MAX - 1,
+            viewport_width: u16::MAX - 1,
+            viewport_height: u16::MAX - 1,
             ..FrameContext::default()
         };
         ranged.render(at_the_ranges, &mut FrameTimings::default());
@@ -1166,7 +1166,7 @@ mod tests {
             let first_part = (solver.elements().iter())
                 .position(|element| element.layout_flags & LAYOUT_WIDTH_PERMILLE != 0)
                 .expect("the Memory tab of a guest has a frame gauge");
-            let gauge = solver.elements()[first_part].parent_idx as usize;
+            let gauge = solver.elements()[first_part].parent_index as usize;
             let bar = solver.node_rect(gauge);
             assert_eq!(bar.w, panel.w - 2 * padding, "window {window_w}");
             let parts_w: i32 = (first_part..first_part + 3).map(|part| solver.node_rect(part).w).sum();
@@ -1191,11 +1191,11 @@ mod tests {
     {
         let rest = ScrollStates::default();
         let root = UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             ..UiElement::default()
         };
         let card = UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             width: 200,
             height: 40,
             padding: [8; 4],

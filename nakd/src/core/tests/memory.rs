@@ -10,7 +10,7 @@ use super::streams::read_tcp_stream;
 use super::upstreams::{Client, Key, Link, Seen};
 use super::*;
 use crate::limits::{
-    HEADER_TIMEOUT, MemoryRules, REJECTION_SUMMARY_INTERVAL, fits_router_reserved, gate_passes, job_passes,
+    HEADER_TIMEOUT, MemoryRules, REJECTION_SUMMARY_INTERVAL, fits_router_reserved, is_gate_open, job_passes,
 };
 use crate::router::{Reply as RouteReply, RouteBound};
 use crate::test_support::NOW;
@@ -95,7 +95,7 @@ fn a_walk_of_every_state_finds_a_passing_request_a_bounded_peak_and_no_refused_h
                     if stuck_without_alone_arm == 0 {
                         let without_alone_arm = RequestWalk {
                             pass: |used, waiting, cap, bound, _| {
-                                gate_passes(used, waiting, cap) && gate_passes(used + bound, waiting, cap)
+                                is_gate_open(used, waiting, cap) && is_gate_open(used + bound, waiting, cap)
                             },
                             ..walk
                         };
@@ -451,7 +451,7 @@ fn a_body_that_the_share_of_its_ip_or_the_cap_refuses_does_not_move_a_counter_or
     let mut others = shared.admit_tcp(IpKey::V4(3), now).unwrap();
     others.sync_memory(rules.cap - body_len - rules.ip_cap, 0);
     let second = shared.admit_tcp(IpKey::V4(2), now).unwrap();
-    assert!(!gate_passes(full.ip_counters().unwrap().memory(), 0, rules.ip_cap));
+    assert!(!is_gate_open(full.ip_counters().unwrap().memory(), 0, rules.ip_cap));
     assert!(shared.try_acquire_router_job(None, body_len).is_err());
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
     shared.arm_address_wait(full.ip_counters().unwrap(), 0);
@@ -1619,7 +1619,7 @@ impl FileWalk {
                 FilePhase::Absent | FilePhase::Done => {}
             }
         }
-        let gate_open = gate_passes(used, waiting, self.cap);
+        let gate_open = is_gate_open(used, waiting, self.cap);
         let reads_next = if self.reads_whole_counter {
             used < self.cap
         } else {
@@ -1752,7 +1752,7 @@ impl SocketWalk {
                 SocketPhase::Absent | SocketPhase::Done => {}
             }
         }
-        let gate_open = gate_passes(used, waiting, self.rules.cap) && gate_passes(used, waiting, self.rules.ip_cap);
+        let gate_open = is_gate_open(used, waiting, self.rules.cap) && is_gate_open(used, waiting, self.rules.ip_cap);
         let mut moves = Vec::new();
         let mut arrivals = Vec::new();
         for (index, &phase) in state.iter().enumerate() {

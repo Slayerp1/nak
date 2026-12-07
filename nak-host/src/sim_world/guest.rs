@@ -120,20 +120,20 @@ impl SdkGuest {
             host_input_bytes,
             ..context
         };
-        let ctx_at = self.layout.frame_arena_offset as usize;
+        let context_at = self.layout.frame_arena_offset as usize;
         let input_at = (arena_end - host_input_bytes) as usize;
         let memory = bytes_mut(&mut self.memory);
-        memory[ctx_at..ctx_at + size_of::<FrameContext>()].copy_from_slice(bytemuck::bytes_of(&context));
+        memory[context_at..context_at + size_of::<FrameContext>()].copy_from_slice(bytemuck::bytes_of(&context));
         memory[input_at..input_at + self.input.len()].copy_from_slice(&self.input);
         let base = memory.as_mut_ptr();
         nak_sdk::host_sim::set_guest_memory(base.expose_provenance());
-        let ctx = base.wrapping_add(ctx_at).cast::<FrameContext>();
-        // @SAFETY ctx points at the FrameContext written above inside the buffer of guest memory, which lives across the
-        // call, and the lock of SimWorld keeps every other user of the statics of the SDK out
-        unsafe { nak_sdk::run_frame(ctx, |_, ui| render(ui)) };
+        let context_ptr = base.wrapping_add(context_at).cast::<FrameContext>();
+        // @SAFETY context_ptr points at the FrameContext written above inside the buffer of guest memory, which lives
+        // across the call, and the lock of SimWorld keeps every other user of the statics of the SDK out
+        unsafe { nak_sdk::run_frame(context_ptr, |_, ui| render(ui)) };
         let memory = bytes_mut(&mut self.memory);
         let mut context: FrameContext =
-            bytemuck::pod_read_unaligned(&memory[ctx_at..ctx_at + size_of::<FrameContext>()]);
+            bytemuck::pod_read_unaligned(&memory[context_at..context_at + size_of::<FrameContext>()]);
         let mut published = [Sqe::default(); MAX_SQES as usize];
         let count = nak_sdk::host_sim::copy_sqe_list(context.sqe_count, &mut published);
         if count > 0 {

@@ -197,8 +197,8 @@ impl TcpMux {
     }
 
     /// Pauses or resumes server request `CREDIT` replenishment while global memory is over cap. A resume returns the
-    /// connection credit, and the stream credit waits for `handle_bytes_consumed`, since the owner of a stream knows its
-    /// window.
+    /// connection credit, and the stream credit waits for `handle_bytes_consumed`, since the owner of a stream knows
+    /// its window.
     pub fn set_credit_paused(&mut self, is_paused: bool) {
         if self.role != MuxRole::Server || self.conn_credit.is_paused == is_paused {
             return;

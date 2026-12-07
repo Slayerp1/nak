@@ -112,11 +112,11 @@ impl Upstreams {
 
     /// Builds the folders hidden by configured upstreams, `<dir>/<slug>/<prefix>` for prefixed entries and
     /// `<dir>/<slug>` for unprefixed entries on slugs other than the root app.
-    pub(crate) fn collect_hidden_folders(&self, files_dir: &Path) -> Vec<PathBuf> {
+    pub(crate) fn collect_hidden_folders(&self, files_folder: &Path) -> Vec<PathBuf> {
         self.entries
             .iter()
             .filter_map(|upstream| {
-                let mut path = files_dir.to_owned();
+                let mut path = files_folder.to_owned();
                 if !upstream.slug.is_empty() {
                     path.push(upstream.slug.as_ref());
                 }
@@ -139,10 +139,10 @@ impl Upstreams {
             .collect()
     }
 
-    pub(crate) fn collect_static_folders(&self, files_dir: &Path) -> Vec<StaticFolder> {
+    pub(crate) fn collect_static_folders(&self, files_folder: &Path) -> Vec<StaticFolder> {
         let mut folders = Vec::new();
         for upstream in &self.entries {
-            let mut app_folder = files_dir.to_owned();
+            let mut app_folder = files_folder.to_owned();
             if !upstream.slug.is_empty() {
                 app_folder.push(upstream.slug.as_ref());
             }

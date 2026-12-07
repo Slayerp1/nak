@@ -113,20 +113,20 @@ impl LayoutSolver {
     /// The scrollbar whose band lies under the pointer in the last placement, of a visible container with a thumb whose
     /// subtree holds the top element under the pointer, so an overlay painted later hides the band. The outermost wins, since
     /// it paints last. The square where the bands of a container with both bars meet belongs to no band.
-    pub fn find_scrollbar_at(&self, mouse_x: i32, mouse_y: i32, scrolls: &ScrollStates) -> Option<Scrollbar> {
+    pub fn find_scrollbar_at(&self, pointer_x: i32, pointer_y: i32, scrolls: &ScrollStates) -> Option<Scrollbar> {
         if !scrolls.draws_scrollbars || self.frame.scroll_containers.is_empty() {
             return None;
         }
-        let top = self.hit_test_index(mouse_x, mouse_y)?;
-        self.find_scrollbar_around(top, mouse_x, mouse_y, scrolls)
+        let top = self.hit_test_index(pointer_x, pointer_y)?;
+        self.find_scrollbar_around(top, pointer_x, pointer_y, scrolls)
     }
 
     /// What the pointer takes in the next solve on the boxes of the last placement, the bar under it when `scrolls` lets it
     /// take one, and else the top element under it that takes the pointer.
-    pub fn find_pointer_target(&self, mouse_x: i32, mouse_y: i32, scrolls: &ScrollStates) -> PointerTarget {
+    pub fn find_pointer_target(&self, pointer_x: i32, pointer_y: i32, scrolls: &ScrollStates) -> PointerTarget {
         let takes_bar = scrolls.hovers_bars && scrolls.draws_scrollbars && !self.frame.scroll_containers.is_empty();
         if !takes_bar {
-            let hot_index = self.find_hot_index(mouse_x, mouse_y);
+            let hot_index = self.find_hot_index(pointer_x, pointer_y);
             return PointerTarget { bar: None, hot_index };
         }
         // @PERF One walk of the visible elements from the top finds the top element and the hot element, so a solve with the
@@ -137,7 +137,7 @@ impl LayoutSolver {
         let mut hot_index = None;
         for &index in self.paint_indices().iter().rev() {
             let index = index as usize;
-            if solved_nodes[index].clip_rect.contains(mouse_x, mouse_y) {
+            if solved_nodes[index].clip_rect.contains(pointer_x, pointer_y) {
                 top = top.or(Some(index));
                 if takes_pointer(&elements[index]) {
                     hot_index = Some(index);
@@ -145,7 +145,7 @@ impl LayoutSolver {
                 }
             }
         }
-        let bar = top.and_then(|top| self.find_scrollbar_around(top, mouse_x, mouse_y, scrolls));
+        let bar = top.and_then(|top| self.find_scrollbar_around(top, pointer_x, pointer_y, scrolls));
         PointerTarget {
             bar,
             hot_index: hot_index.filter(|_| bar.is_none()),
@@ -228,7 +228,7 @@ impl CapturedFrame {
         let UiElement {
             id,
             layout_flags: flags,
-            parent_idx,
+            parent_index,
             ..
         } = *element;
         let index = self.elements.len() as u32;
@@ -249,9 +249,9 @@ impl CapturedFrame {
         if is_top_layer(flags) && index != 0 {
             let is_hover = is_hover_layer(flags);
             self.top_layers
-                .push(TopLayer::new(index as usize, parent_idx, is_hover));
+                .push(TopLayer::new(index as usize, parent_index, is_hover));
             if is_hover {
-                self.insert_hover_anchor(parent_idx);
+                self.insert_hover_anchor(parent_index);
             }
         } else if is_sticky(flags) && index != 0 {
             self.stickies.push(StickyNode {
@@ -263,12 +263,12 @@ impl CapturedFrame {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn record_virtual_list(&mut self, parent_idx: u32, ext_idx: usize) {
-        let mask = self.ext_words[ext_idx - 1];
-        let block = ext_idx - 1 + count_ext_words_before(mask, EXT_VIRTUAL_LIST);
+    pub(super) fn record_virtual_list(&mut self, parent_index: u32, ext_index: usize) {
+        let mask = self.ext_words[ext_index - 1];
+        let block = ext_index - 1 + count_ext_words_before(mask, EXT_VIRTUAL_LIST);
         self.virtual_lists.push(VirtualList {
             index: self.elements.len() as u32,
-            scroller: find_list_scroller(self.elements(), parent_idx),
+            scroller: find_list_scroller(self.elements(), parent_index),
             above_h: self.ext_words[block],
             below_h: self.ext_words[block + 1],
             ..VirtualList::default()
@@ -280,8 +280,8 @@ impl CapturedFrame {
     pub(super) fn assign_list_scrollers(&mut self) {
         let elements: &[UiElement] = bytemuck::cast_slice(&self.elements);
         for list in &mut self.virtual_lists {
-            let parent_idx = elements[list.index as usize].parent_idx;
-            list.scroller = find_list_scroller(elements, parent_idx);
+            let parent_index = elements[list.index as usize].parent_index;
+            list.scroller = find_list_scroller(elements, parent_index);
         }
     }
 
@@ -315,11 +315,11 @@ impl LayoutSolver {
     // The left, top, right and bottom edges of the box of `index` in the last placement inside each side its border draws at
     // rest, where no side set draws all four, the padding box of CSS that a scroll container scrolls in
     pub(super) fn calculate_scrollport(&self, index: usize) -> [i32; 4] {
-        let elem = &self.frame.elements()[index];
-        let border_sides = read_border_sides(&self.frame.ext_words, elem);
+        let element = &self.frame.elements()[index];
+        let border_sides = read_border_sides(&self.frame.ext_words, element);
         let inset = |side: u8| {
             if border_sides == 0 || (border_sides & side) != 0 {
-                i32::from(elem.border_width)
+                i32::from(element.border_width)
             } else {
                 0
             }
@@ -347,12 +347,12 @@ impl LayoutSolver {
         h: i64,
         metrics: &mut impl FontMetrics,
     ) -> i64 {
-        let elem = self.frame.elements()[index];
-        let flags = elem.layout_flags;
-        let bounds = read_size_bounds(&self.frame.ext_words, &elem);
-        let h = if is_pixels(flags) && elem.height == 0 {
+        let element = self.frame.elements()[index];
+        let flags = element.layout_flags;
+        let bounds = read_size_bounds(&self.frame.ext_words, &element);
+        let h = if is_pixels(flags) && element.height == 0 {
             let inner_w = i64::from(self.scratch[index].inner_w);
-            let pad_v = i64::from(elem.padding[0]) + i64::from(elem.padding[2]);
+            let pad_v = i64::from(element.padding[0]) + i64::from(element.padding[2]);
             self.frame.read_image_size(index).calculate_side(inner_w, 0) + pad_v
         } else {
             h
@@ -364,8 +364,8 @@ impl LayoutSolver {
             return bounds.cut_height(h);
         }
         let scrolls_y = (flags & LAYOUT_SCROLL_Y) != 0;
-        let content_h = if scrolls_y && elem.height > 0 {
-            self.measure_content_height::<ALIGNS_BASELINES, HAS_CQ>(index, &elem, true, metrics)
+        let content_h = if scrolls_y && element.height > 0 {
+            self.measure_content_height::<ALIGNS_BASELINES, HAS_CQ>(index, &element, true, metrics)
         } else {
             h
         };
@@ -377,7 +377,7 @@ impl LayoutSolver {
         if let Some(at) = self.frame.find_scroll_record(index) {
             self.frame.scroll_containers[at].content = [content_w, content_h].map(clamp_to_px);
         }
-        if !scrolls_y || elem.height > 0 {
+        if !scrolls_y || element.height > 0 {
             bounds.cut_height(h)
         } else if (flags & LAYOUT_EXPAND_H) != 0 && index != 0 && self.has_given_height(index) {
             bounds.min_h
@@ -394,9 +394,9 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     pub(super) fn calculate_overflowing_width(&self, index: usize, p_inner_w: i64) -> i64 {
-        let elem = &self.frame.elements()[index];
-        let p_flags = self.frame.elements()[elem.parent_idx as usize].layout_flags;
-        if is_overlay(elem.layout_flags) || (p_flags & LAYOUT_SCROLL_X) == 0 {
+        let element = &self.frame.elements()[index];
+        let p_flags = self.frame.elements()[element.parent_index as usize].layout_flags;
+        if is_overlay(element.layout_flags) || (p_flags & LAYOUT_SCROLL_X) == 0 {
             return p_inner_w;
         }
         i64::from(self.min_widths[index].min_w).max(p_inner_w)
@@ -410,14 +410,14 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     pub(super) fn cut_min_width(&self, index: usize, min_w: i64) -> i64 {
-        let elem = &self.frame.elements()[index];
-        let flags = elem.layout_flags;
+        let element = &self.frame.elements()[index];
+        let flags = element.layout_flags;
         if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
             return min_w;
         }
         let pref_w = i64::from(self.intrinsic[index].pref_w);
-        let bounds = read_size_bounds(&self.frame.ext_words, elem);
-        if (flags & LAYOUT_SCROLL_X) != 0 && elem.width == 0 {
+        let bounds = read_size_bounds(&self.frame.ext_words, element);
+        if (flags & LAYOUT_SCROLL_X) != 0 && element.width == 0 {
             return bounds.min_w.min(pref_w);
         }
         bounds.cut_width(min_w).min(pref_w)
@@ -460,19 +460,19 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     pub(super) fn shrink_scroll_panes(&mut self, column: usize) {
-        let elem = self.frame.elements()[column];
+        let element = self.frame.elements()[column];
         let child_count = self.intrinsic[column].child_count;
-        let gaps = i64::from(child_count.saturating_sub(1)) * i64::from(elem.gap);
+        let gaps = i64::from(child_count.saturating_sub(1)) * i64::from(element.gap);
         let used_h = i64::from(self.scratch[column].used_child_h);
         let mut overflow = used_h + gaps - i64::from(self.scratch[column].inner_h);
         let first = self.intrinsic[column].first_child as usize;
         let read_room = |solver: &Self, child: usize| {
-            let elem = &solver.frame.elements()[child];
-            let flags = elem.layout_flags;
+            let element = &solver.frame.elements()[child];
+            let flags = element.layout_flags;
             let pane_bits = LAYOUT_EXPAND_H | LAYOUT_SCROLL_Y;
-            let is_pane = (flags & pane_bits) == pane_bits && elem.height == 0 && !is_overlay(flags);
+            let is_pane = (flags & pane_bits) == pane_bits && element.height == 0 && !is_overlay(flags);
             let h = i64::from(solver.scratch[child].h);
-            let min_h = read_size_bounds(&solver.frame.ext_words, elem).min_h;
+            let min_h = read_size_bounds(&solver.frame.ext_words, element).min_h;
             (is_pane && h > min_h).then_some((h, min_h))
         };
         let mut shrunk = 0;
@@ -535,22 +535,22 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     pub(super) fn calculate_stretched_height(&mut self, index: usize, h: i64) -> i64 {
-        let elem = self.frame.elements()[index];
-        let parent = elem.parent_idx as usize;
-        let is_pane = (elem.layout_flags & LAYOUT_SCROLL_Y) != 0 && elem.height == 0;
-        if is_top_layer(elem.layout_flags) {
+        let element = self.frame.elements()[index];
+        let parent = element.parent_index as usize;
+        let is_pane = (element.layout_flags & LAYOUT_SCROLL_Y) != 0 && element.height == 0;
+        if is_top_layer(element.layout_flags) {
             // A top layer that expands takes the height of the border box of its anchor
             let anchor_h = i64::from(self.scratch[parent].h);
             let h = if is_pane { anchor_h } else { h.max(anchor_h) };
-            return read_size_bounds(&self.frame.ext_words, &elem).cut_height(h);
+            return read_size_bounds(&self.frame.ext_words, &element).cut_height(h);
         }
         let h = if is_pane {
             i64::from(self.scratch[parent].inner_h)
         } else {
             h
         };
-        let h = read_size_bounds(&self.frame.ext_words, &elem).cut_height(h);
-        if is_pane && !is_overlay(elem.layout_flags) {
+        let h = read_size_bounds(&self.frame.ext_words, &element).cut_height(h);
+        if is_pane && !is_overlay(element.layout_flags) {
             self.write_row_content_height(parent, index, h);
         }
         h
@@ -611,17 +611,17 @@ impl LayoutSolver {
     // content that scrolls passes under it as in CSS, and a hover or a press paints it there too
     #[cold]
     #[inline(never)]
-    pub(super) fn open_scroll_container(&mut self, index: usize, elem: &mut UiElement) -> u32 {
+    pub(super) fn open_scroll_container(&mut self, index: usize, element: &mut UiElement) -> u32 {
         let record = self.frame.find_scroll_record(index).unwrap_or_default();
         self.open_scrolls.push(OpenScroll {
             index: index as u32,
             record,
-            border_color: elem.border_color,
-            border_width: elem.border_width,
-            border_sides: read_border_sides(&self.frame.ext_words, elem),
-            corner_radius: elem.corner_radius,
+            border_color: element.border_color,
+            border_width: element.border_width,
+            border_sides: read_border_sides(&self.frame.ext_words, element),
+            corner_radius: element.corner_radius,
         });
-        elem.border_width = 0;
+        element.border_width = 0;
         index as u32
     }
 
@@ -661,7 +661,7 @@ impl LayoutSolver {
     ) {
         let index = open.index as usize;
         let node = self.scratch[index];
-        let elem = &self.frame.elements()[index];
+        let element = &self.frame.elements()[index];
         let mut write = |primitive: GpuPrimitive| {
             if *written == out_primitives.len() {
                 *dropped += 1;
@@ -671,10 +671,10 @@ impl LayoutSolver {
             }
         };
         if open.border_width > 0 && (open.border_color & 0xFF) != 0 {
-            let parent_clip = if index == 0 || is_top_layer(elem.layout_flags) {
+            let parent_clip = if index == 0 || is_top_layer(element.layout_flags) {
                 view_rect
             } else {
-                self.calculate_content_clip(elem.parent_idx as usize)
+                self.calculate_content_clip(element.parent_index as usize)
             };
             let border = UiElement {
                 border_color: open.border_color,
@@ -697,7 +697,7 @@ impl LayoutSolver {
         let Some(record) = self.frame.scroll_containers.get(open.record) else {
             return;
         };
-        if !scrolls.draws_scrollbars || (elem.layout_flags & LAYOUT_HIDE_SCROLLBAR) != 0 {
+        if !scrolls.draws_scrollbars || (element.layout_flags & LAYOUT_HIDE_SCROLLBAR) != 0 {
             return;
         }
         let chrome_scale = scrolls.chrome_scale_permille;
@@ -743,8 +743,8 @@ impl LayoutSolver {
     // side with their gaps, the widest flow child of any other mode, or its text when the text does not wrap. A line of a
     // wrap or a stack with more than one child never passes the inner width, so the widest child holds their content too
     fn measure_content_width(&self, index: usize, metrics: &mut impl FontMetrics) -> i64 {
-        let elem = &self.frame.elements()[index];
-        let flags = elem.layout_flags;
+        let element = &self.frame.elements()[index];
+        let flags = element.layout_flags;
         let is_row = container_mode(flags) == CONTAINER_ROW;
         let node = self.intrinsic[index];
         let mut children_w = 0i64;
@@ -755,15 +755,15 @@ impl LayoutSolver {
             child = self.intrinsic[child].next_sibling as usize;
         }
         if is_row {
-            children_w += i64::from(node.child_count.saturating_sub(1)) * i64::from(elem.gap);
+            children_w += i64::from(node.child_count.saturating_sub(1)) * i64::from(element.gap);
         }
-        let text_w = if elem.text_len > 0 && (flags & LAYOUT_TEXT_WRAP) == 0 {
+        let text_w = if element.text_len > 0 && (flags & LAYOUT_TEXT_WRAP) == 0 {
             let size = self.find_text_size(index, metrics);
             i64::from(measure_unwrapped_text(size, self.element_text(index), true).w)
         } else {
             0
         };
-        let pad_h = i64::from(elem.padding[1]) + i64::from(elem.padding[3]);
+        let pad_h = i64::from(element.padding[1]) + i64::from(element.padding[3]);
         (children_w.max(text_w) + pad_h).max(self.scratch[index].w.into())
     }
 
@@ -772,8 +772,8 @@ impl LayoutSolver {
     fn find_scrollbar_around(
         &self,
         top: usize,
-        mouse_x: i32,
-        mouse_y: i32,
+        pointer_x: i32,
+        pointer_y: i32,
         scrolls: &ScrollStates,
     ) -> Option<Scrollbar> {
         let chrome_scale = scrolls.chrome_scale_permille;
@@ -781,15 +781,15 @@ impl LayoutSolver {
         let mut at = top;
         let mut outermost = None;
         loop {
-            let elem = &elements[at];
-            if (elem.layout_flags & SCROLL_BITS) != 0
+            let element = &elements[at];
+            if (element.layout_flags & SCROLL_BITS) != 0
                 && let Some(record) = self.frame.find_scroll_record(at)
             {
                 let record = &self.frame.scroll_containers[record];
                 let axis = [HORIZONTAL, VERTICAL].into_iter().find(|&axis| {
                     let band = self.calculate_scroll_band(at, axis, chrome_scale);
                     let offset = record.offset[axis];
-                    band.intersect(self.node_clip(at)).contains(mouse_x, mouse_y)
+                    band.intersect(self.node_clip(at)).contains(pointer_x, pointer_y)
                         && (self.calculate_record_thumb(record, axis, offset, chrome_scale)).is_some()
                 });
                 if let Some(axis) = axis {
@@ -797,10 +797,10 @@ impl LayoutSolver {
                 }
             }
             // A top layer that takes the press hides the bars of the page under it, and a tooltip lets the press through
-            if at == 0 || (is_top_layer(elem.layout_flags) && !is_hover_layer(elem.layout_flags)) {
+            if at == 0 || (is_top_layer(element.layout_flags) && !is_hover_layer(element.layout_flags)) {
                 return outermost;
             }
-            at = elem.parent_idx as usize;
+            at = element.parent_index as usize;
         }
     }
 
@@ -847,18 +847,18 @@ impl LayoutSolver {
         let elements = self.frame.elements();
         let mut at = index;
         loop {
-            let elem = &elements[at];
-            if at == 0 || elem.height > 0 {
+            let element = &elements[at];
+            if at == 0 || element.height > 0 {
                 return true;
             }
-            let flags = elem.layout_flags;
+            let flags = element.layout_flags;
             if (flags & LAYOUT_EXPAND_H) == 0 {
                 return false;
             }
             if is_overlay(flags) {
                 return true;
             }
-            let parent = elem.parent_idx as usize;
+            let parent = element.parent_index as usize;
             if !hands_height_left(elements[parent].layout_flags) {
                 return false;
             }
@@ -896,10 +896,10 @@ pub(super) struct OpenScroll {
     corner_radius : u16,
 }
 
-fn find_list_scroller(elements: &[UiElement], parent_idx: u32) -> u32 {
-    let mut at = parent_idx;
+fn find_list_scroller(elements: &[UiElement], parent_index: u32) -> u32 {
+    let mut at = parent_index;
     while at != 0 && (elements[at as usize].layout_flags & LAYOUT_SCROLL_Y) == 0 {
-        at = elements[at as usize].parent_idx;
+        at = elements[at as usize].parent_index;
     }
     at
 }

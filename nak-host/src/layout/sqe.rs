@@ -67,31 +67,32 @@ pub struct SqeEntry<'a> {
     pub body: &'a mut Vec<u8>,
 }
 
-/// Captures and validates the frame's `Sqe` submissions from `ctx` into `list`. Requires `sqe_offset == 0` when empty.
+/// Captures and validates the frame's `Sqe` submissions from `context` into `list`. Requires `sqe_offset == 0` when
+/// empty.
 // @PERF Keep the zero-SQE fast path to a single inline check while outlining table copy and validation
 #[inline]
 pub(crate) fn capture_sqes(
     arena: &GuestArena,
-    ctx: &FrameContext,
+    context: &FrameContext,
     readable_tail: u32,
     list: &mut SqeList,
 ) -> Result<(), LayoutError> {
     list.clear();
-    if ctx.sqe_count == 0 && ctx.sqe_offset == 0 {
+    if context.sqe_count == 0 && context.sqe_offset == 0 {
         return Ok(());
     }
-    read_sqe_list(arena, ctx, readable_tail, list).inspect_err(|_| list.clear())
+    read_sqe_list(arena, context, readable_tail, list).inspect_err(|_| list.clear())
 }
 
 /// Captures the valid log lines of a frame that stopped with `GuestPanic` into `list` and skips every other entry, since
 /// the panic may have cut any of them short. The list and its lines may lie in the sections a frame reads, the tail of
 /// the Frame Arena the guest named in `frame_bytes_used` included.
 #[cold]
-pub(crate) fn capture_panic_lines(arena: &GuestArena, ctx: &FrameContext, list: &mut SqeList) {
+pub(crate) fn capture_panic_lines(arena: &GuestArena, context: &FrameContext, list: &mut SqeList) {
     list.clear();
-    let readable_tail = arena.calculate_readable_tail(ctx.frame_bytes_used);
-    let count = u32::from(ctx.sqe_count);
-    if count == 0 || !arena.read_sqes(ctx.sqe_offset, count, readable_tail, &mut list.sqes) {
+    let readable_tail = arena.calculate_readable_tail(context.frame_bytes_used);
+    let count = u32::from(context.sqe_count);
+    if count == 0 || !arena.read_sqes(context.sqe_offset, count, readable_tail, &mut list.sqes) {
         list.clear();
         return;
     }
@@ -120,11 +121,11 @@ fn is_log_op(op: u16) -> bool {
 #[inline(never)]
 fn read_sqe_list(
     arena: &GuestArena,
-    ctx: &FrameContext,
+    context: &FrameContext,
     readable_tail: u32,
     list: &mut SqeList,
 ) -> Result<(), LayoutError> {
-    let [sqe_offset, sqe_count] = [ctx.sqe_offset, u32::from(ctx.sqe_count)];
+    let [sqe_offset, sqe_count] = [context.sqe_offset, u32::from(context.sqe_count)];
     if sqe_count == 0 || !arena.read_sqes(sqe_offset, sqe_count, readable_tail, &mut list.sqes) {
         cold_path();
         return Err(LayoutError::InvalidSqeList { sqe_offset, sqe_count });

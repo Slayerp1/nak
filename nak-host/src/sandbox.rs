@@ -143,7 +143,7 @@ pub fn set_crash_dir(dir: PathBuf) {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SandboxTrap {
     MemoryAccessViolation {
-        addr: u32,
+        address: u32,
         size: u32,
         is_write: bool,
     },
@@ -161,9 +161,13 @@ pub enum SandboxTrap {
 impl fmt::Display for SandboxTrap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MemoryAccessViolation { addr, size, is_write } => write!(
+            Self::MemoryAccessViolation {
+                address,
+                size,
+                is_write,
+            } => write!(
                 f,
-                "MemoryAccessViolation {{ addr: 0x{addr:08x}, size: 0x{size:08x}, is_write: {is_write} }}"
+                "MemoryAccessViolation {{ address: 0x{address:08x}, size: 0x{size:08x}, is_write: {is_write} }}"
             ),
             Self::InvalidCodeTarget(target) => write!(f, "InvalidCodeTarget(0x{target:08x})"),
             Self::OutOfFuel { .. } => f.write_str("OutOfFuel"),
@@ -257,7 +261,7 @@ impl NakInstance {
             self.mem.store_bytes(offset, bytes)
         } else {
             Err(SandboxTrap::MemoryAccessViolation {
-                addr: offset,
+                address: offset,
                 size,
                 is_write: true,
             })
@@ -280,7 +284,7 @@ impl NakInstance {
     /// The first call runs under `MAX_FIRST_FRAME_INSTRUCTIONS` and every later call under `MAX_FRAME_INSTRUCTIONS`.
     /// `input` is the input region, which ends at `calculate_arena_end`, at most `calculate_input_budget` bytes and a
     /// multiple of `HOST_INPUT_ALIGN`.
-    pub fn run_render(&mut self, ctx: FrameContext, input: &[u8]) -> Result<RenderFuel, GuestFault> {
+    pub fn run_render(&mut self, context: FrameContext, input: &[u8]) -> Result<RenderFuel, GuestFault> {
         if let Some(fault) = self.fault {
             cold_path();
             return Err(fault);
@@ -294,39 +298,39 @@ impl NakInstance {
         // @SECURITY Only the input fields of the caller pass and the Host's layout fills the section fields, so line 2
         // and every reserved field reach the guest as 0 and an old FrameContext passed again hands no stale output to
         // a guest that does not write it
-        let ctx = FrameContext {
-            viewport_w: ctx.viewport_w,
-            viewport_h: ctx.viewport_h,
-            scale_permille: resolve_scale_permille(ctx.scale_permille),
-            modifiers: ctx.modifiers,
-            mouse_x: ctx.mouse_x,
-            mouse_y: ctx.mouse_y,
-            input_flags: ctx.input_flags,
-            pressed_id: ctx.pressed_id,
-            clicked_id: ctx.clicked_id,
-            focused_id: ctx.focused_id,
-            timestamp_us: ctx.timestamp_us,
+        let context = FrameContext {
+            viewport_width: context.viewport_width,
+            viewport_height: context.viewport_height,
+            scale_permille: resolve_scale_permille(context.scale_permille),
+            modifiers: context.modifiers,
+            pointer_x: context.pointer_x,
+            pointer_y: context.pointer_y,
+            input_flags: context.input_flags,
+            pressed_id: context.pressed_id,
+            clicked_id: context.clicked_id,
+            focused_id: context.focused_id,
+            timestamp_us: context.timestamp_us,
             frame_arena_offset: l.frame_arena_offset,
             frame_arena_size: l.frame_arena_size,
             heap_offset: l.heap_offset,
             heap_size: l.heap_size,
-            hover_ids: ctx.hover_ids,
-            route_offset: ctx.route_offset,
-            route_len: ctx.route_len,
-            events_offset: ctx.events_offset,
-            events_count: ctx.events_count,
-            watch_offset: ctx.watch_offset,
-            watch_count: ctx.watch_count,
-            cqe_offset: ctx.cqe_offset,
-            cqe_count: ctx.cqe_count,
-            scancodes_down: ctx.scancodes_down,
-            wall_clock_ms: ctx.wall_clock_ms,
+            hover_ids: context.hover_ids,
+            route_offset: context.route_offset,
+            route_len: context.route_len,
+            events_offset: context.events_offset,
+            events_count: context.events_count,
+            watch_offset: context.watch_offset,
+            watch_count: context.watch_count,
+            cqe_offset: context.cqe_offset,
+            cqe_count: context.cqe_count,
+            scancodes_down: context.scancodes_down,
+            wall_clock_ms: context.wall_clock_ms,
             host_input_bytes,
             ..FrameContext::default()
         };
-        let ctx_bytes = bytemuck::cast::<FrameContext, [u8; size_of::<FrameContext>()]>(ctx);
+        let context_bytes = bytemuck::cast::<FrameContext, [u8; size_of::<FrameContext>()]>(context);
         self.mem
-            .store(l.frame_arena_offset, ctx_bytes)
+            .store(l.frame_arena_offset, context_bytes)
             .and_then(|()| {
                 self.mem
                     .store_bytes(self.calculate_arena_end() - host_input_bytes, input)
@@ -512,24 +516,24 @@ impl MmuSandbox {
     }
 
     #[inline(always)]
-    fn load<const N: usize>(&self, addr: u32) -> Result<[u8; N], SandboxTrap> {
-        let ptr = self.check(addr, N as u32, false)?;
+    fn load<const N: usize>(&self, address: u32) -> Result<[u8; N], SandboxTrap> {
+        let ptr = self.check(address, N as u32, false)?;
         // @SAFETY `check` proved all `N` bytes are committed and readable. An array of `N` bytes has alignment 1,
         // so the unaligned addresses `rv32im` allows (and LLVM emits) are sound on the Host.
         Ok(unsafe { ptr.cast::<[u8; N]>().read() })
     }
 
     #[inline(always)]
-    fn store<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) -> Result<(), SandboxTrap> {
-        let ptr = self.check(addr, N as u32, true)?;
+    fn store<const N: usize>(&mut self, address: u32, bytes: [u8; N]) -> Result<(), SandboxTrap> {
+        let ptr = self.check(address, N as u32, true)?;
         // @SAFETY `check` proved all `N` bytes are committed and writable, with alignment 1 as in `load`.
         unsafe { ptr.cast::<[u8; N]>().write(bytes) };
         Ok(())
     }
 
-    fn store_bytes(&mut self, addr: u32, bytes: &[u8]) -> Result<(), SandboxTrap> {
+    fn store_bytes(&mut self, address: u32, bytes: &[u8]) -> Result<(), SandboxTrap> {
         let size = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        let ptr = self.check(addr, size, true)?;
+        let ptr = self.check(address, size, true)?;
         // @SAFETY `check` proved all `size` bytes are committed and writable, and `bytes` lives in Host memory outside the Arena
         unsafe { ptr.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
         Ok(())
@@ -549,36 +553,40 @@ impl MmuSandbox {
         let len = len as usize;
         // @SAFETY The caller guarantees the range lies inside the reservation, and `init` fits in it.
         unsafe {
-            let addr = self.arena_base.as_ptr().add(offset as usize);
-            os::commit_rw(addr, len)?;
-            core::ptr::copy_nonoverlapping(init.as_ptr(), addr, init.len());
+            let address = self.arena_base.as_ptr().add(offset as usize);
+            os::commit_rw(address, len)?;
+            core::ptr::copy_nonoverlapping(init.as_ptr(), address, init.len());
             if read_only {
-                os::protect_readonly(addr, len)?;
+                os::protect_readonly(address, len)?;
             }
         }
         Ok(())
     }
 
-    /// Layer 1 software check. `[addr, addr + size)` must lie entirely inside ONE section, with
+    /// Layer 1 software check. `[address, address + size)` must lie entirely inside ONE section, with
     /// `.rodata` and `.data + .bss` rounded up to whole pages as committed, before any host pointer is formed.
     #[inline(always)]
-    fn check(&self, addr: u32, size: u32, is_write: bool) -> Result<*mut u8, SandboxTrap> {
+    fn check(&self, address: u32, size: u32, is_write: bool) -> Result<*mut u8, SandboxTrap> {
         let l = &self.layout;
         let data_bss_pages = l.data_bss_size.next_multiple_of(OS_PAGE_BYTES);
         let rodata_pages = l.rodata_size.next_multiple_of(OS_PAGE_BYTES);
         // @PERF Stack first, because compiled guests hit spills and locals far more than any other section.
-        let allowed = is_inside(addr, size, l.stack_offset, l.stack_top - l.stack_offset)
-            || is_inside(addr, size, l.data_offset, data_bss_pages)
-            || is_inside(addr, size, l.frame_arena_offset, l.frame_arena_size)
-            || is_inside(addr, size, l.heap_offset, l.heap_size)
-            || (!is_write && is_inside(addr, size, l.rodata_offset, rodata_pages));
+        let allowed = is_inside(address, size, l.stack_offset, l.stack_top - l.stack_offset)
+            || is_inside(address, size, l.data_offset, data_bss_pages)
+            || is_inside(address, size, l.frame_arena_offset, l.frame_arena_size)
+            || is_inside(address, size, l.heap_offset, l.heap_size)
+            || (!is_write && is_inside(address, size, l.rodata_offset, rodata_pages));
         if !allowed {
             cold_path();
-            return Err(SandboxTrap::MemoryAccessViolation { addr, size, is_write });
+            return Err(SandboxTrap::MemoryAccessViolation {
+                address,
+                size,
+                is_write,
+            });
         }
-        // @SAFETY `addr` lies inside a committed section below `STACK_TOP`, so the pointer stays inside the reservation
-        // of `TOTAL_RESERVE_BYTES`.
-        Ok(unsafe { self.arena_base.as_ptr().add(addr as usize) })
+        // @SAFETY `address` lies inside a committed section below `STACK_TOP`, so the pointer stays inside the
+        // reservation of `TOTAL_RESERVE_BYTES`.
+        Ok(unsafe { self.arena_base.as_ptr().add(address as usize) })
     }
 }
 
@@ -604,16 +612,16 @@ pub struct GuestArena<'a> {
 
 impl<'a> GuestArena<'a> {
     pub fn read_frame_context(&self) -> FrameContext {
-        let mut ctx = MaybeUninit::<FrameContext>::uninit();
+        let mut context = MaybeUninit::<FrameContext>::uninit();
         // @SAFETY The Frame Arena is committed and starts with the `FRAME_CONTEXT_BYTES` bytes of the FrameContext, and
         // any bytes make a valid `FrameContext`.
         unsafe {
             copy_from_guest(
-                ctx.as_mut_ptr().cast(),
+                context.as_mut_ptr().cast(),
                 self.locate(self.layout.frame_arena_offset),
                 size_of::<FrameContext>(),
             );
-            ctx.assume_init()
+            context.assume_init()
         }
     }
 
@@ -639,7 +647,7 @@ impl<'a> GuestArena<'a> {
         visitor.start(count);
         let first = self.locate(self.layout.frame_arena_offset + FRAME_ELEMENTS_OFFSET);
         // @SECURITY One load of each element, which the check reads in its registers and the visitor in the snapshot, so a
-        // guest sharing the Frame Arena cannot change a value between its check and its use, or `parent_idx` and
+        // guest sharing the Frame Arena cannot change a value between its check and its use, or `parent_index` and
         // `text_len` between Pass 0 and Pass 4.
         // @SAFETY `frame_fits` proved every element lies inside the committed Frame Arena, and `out` has room for `count`
         // elements.
@@ -876,8 +884,8 @@ impl ElementCheck {
         }
     }
 
-    pub fn passes(&self, elem: &UiElement) -> bool {
-        let bytes = bytemuck::bytes_of(elem);
+    pub fn passes(&self, element: &UiElement) -> bool {
+        let bytes = bytemuck::bytes_of(element);
         (0..size_of::<UiElement>()).all(|at| {
             (bytes[at] & self.refused_bits[at]) == 0 && (bytes[at] & self.ordered_fields[at]) <= self.highest_values[at]
         })
@@ -893,7 +901,7 @@ pub trait ElementVisitor {
     fn start(&mut self, count: usize);
 
     /// Checks and copies what the element at `index` points at, and may change the element in the snapshot.
-    fn visit(&mut self, arena: &GuestArena, index: usize, elem: &mut UiElement) -> Result<(), Self::Error>;
+    fn visit(&mut self, arena: &GuestArena, index: usize, element: &mut UiElement) -> Result<(), Self::Error>;
 }
 
 /// What `GuestArena::read_elements` did with the elements of a frame.
@@ -923,9 +931,9 @@ fn append_from_guest(src: *const u8, len: usize, max_out: usize, out: &mut Vec<u
 }
 
 #[inline(always)]
-fn is_inside(addr: u32, size: u32, section_offset: u32, section_len: u32) -> bool {
+fn is_inside(address: u32, size: u32, section_offset: u32, section_len: u32) -> bool {
     // @SECURITY `u64` math, so `0xFFFF_FFFE + 4` cannot wrap back into a valid section.
-    let start = addr as u64;
+    let start = address as u64;
     let end = start + size as u64;
     start >= section_offset as u64 && end <= (section_offset as u64) + (section_len as u64)
 }
@@ -1863,9 +1871,9 @@ mod os {
         NonNull::new(ptr.cast()).ok_or_else(io::Error::last_os_error)
     }
 
-    pub(super) unsafe fn commit_rw(addr: *mut u8, len: usize) -> io::Result<()> {
-        // @SAFETY The caller guarantees `[addr, addr + len)` is inside our own reservation.
-        let ptr = unsafe { VirtualAlloc(addr.cast(), len, MEM_COMMIT, PAGE_READWRITE) };
+    pub(super) unsafe fn commit_rw(address: *mut u8, len: usize) -> io::Result<()> {
+        // @SAFETY The caller guarantees `[address, address + len)` is inside our own reservation.
+        let ptr = unsafe { VirtualAlloc(address.cast(), len, MEM_COMMIT, PAGE_READWRITE) };
         if ptr.is_null() {
             Err(io::Error::last_os_error())
         } else {
@@ -1873,10 +1881,10 @@ mod os {
         }
     }
 
-    pub(super) unsafe fn protect_readonly(addr: *mut u8, len: usize) -> io::Result<()> {
+    pub(super) unsafe fn protect_readonly(address: *mut u8, len: usize) -> io::Result<()> {
         let mut old = 0;
-        // @SAFETY The caller guarantees `[addr, addr + len)` is committed inside our reservation.
-        let ok = unsafe { VirtualProtect(addr.cast(), len, PAGE_READONLY, &mut old) };
+        // @SAFETY The caller guarantees `[address, address + len)` is committed inside our reservation.
+        let ok = unsafe { VirtualProtect(address.cast(), len, PAGE_READONLY, &mut old) };
         if ok == 0 {
             Err(io::Error::last_os_error())
         } else {
@@ -1906,11 +1914,11 @@ mod os {
 
         static FAULT_HANDLER_INSTALLED: OnceLock<bool> = OnceLock::new();
 
-        pub(in crate::sandbox) unsafe fn protect_executable(addr: *mut u8, len: usize) -> io::Result<()> {
+        pub(in crate::sandbox) unsafe fn protect_executable(address: *mut u8, len: usize) -> io::Result<()> {
             let mut old = 0;
-            // @SAFETY Caller guarantees `[addr, addr + len)` is committed inside our reservation
-            let is_executable = unsafe { VirtualProtect(addr.cast(), len, PAGE_EXECUTE_READ, &mut old) } != 0;
-            if is_executable && unsafe { FlushInstructionCache(GetCurrentProcess(), addr.cast(), len) } != 0 {
+            // @SAFETY Caller guarantees `[address, address + len)` is committed inside our reservation
+            let is_executable = unsafe { VirtualProtect(address.cast(), len, PAGE_EXECUTE_READ, &mut old) } != 0;
+            if is_executable && unsafe { FlushInstructionCache(GetCurrentProcess(), address.cast(), len) } != 0 {
                 Ok(())
             } else {
                 Err(io::Error::last_os_error())
@@ -1985,19 +1993,19 @@ mod os {
         NonNull::new(ptr.cast()).ok_or_else(io::Error::last_os_error)
     }
 
-    pub(super) unsafe fn commit_rw(addr: *mut u8, len: usize) -> io::Result<()> {
-        // @SAFETY The caller guarantees `[addr, addr + len)` is page-aligned inside our own mapping.
-        unsafe { protect(addr, len, libc::PROT_READ | libc::PROT_WRITE) }
+    pub(super) unsafe fn commit_rw(address: *mut u8, len: usize) -> io::Result<()> {
+        // @SAFETY The caller guarantees `[address, address + len)` is page-aligned inside our own mapping.
+        unsafe { protect(address, len, libc::PROT_READ | libc::PROT_WRITE) }
     }
 
-    pub(super) unsafe fn protect_readonly(addr: *mut u8, len: usize) -> io::Result<()> {
-        // @SAFETY The caller guarantees `[addr, addr + len)` is page-aligned inside our own mapping.
-        unsafe { protect(addr, len, libc::PROT_READ) }
+    pub(super) unsafe fn protect_readonly(address: *mut u8, len: usize) -> io::Result<()> {
+        // @SAFETY The caller guarantees `[address, address + len)` is page-aligned inside our own mapping.
+        unsafe { protect(address, len, libc::PROT_READ) }
     }
 
-    unsafe fn protect(addr: *mut u8, len: usize, prot: libc::c_int) -> io::Result<()> {
-        // @SAFETY The caller guarantees `[addr, addr + len)` is page-aligned inside our own mapping.
-        let rc = unsafe { libc::mprotect(addr.cast(), len, prot) };
+    unsafe fn protect(address: *mut u8, len: usize, prot: libc::c_int) -> io::Result<()> {
+        // @SAFETY The caller guarantees `[address, address + len)` is page-aligned inside our own mapping.
+        let rc = unsafe { libc::mprotect(address.cast(), len, prot) };
         if rc == 0 {
             Ok(())
         } else {
@@ -2025,9 +2033,9 @@ mod os {
 
         static PREVIOUS_SEGV_ACTION: OnceLock<Option<libc::sigaction>> = OnceLock::new();
 
-        pub(in crate::sandbox) unsafe fn protect_executable(addr: *mut u8, len: usize) -> io::Result<()> {
-            // @SAFETY Caller guarantees `[addr, addr + len)` is page aligned inside our mapping
-            unsafe { super::protect(addr, len, libc::PROT_READ | libc::PROT_EXEC) }
+        pub(in crate::sandbox) unsafe fn protect_executable(address: *mut u8, len: usize) -> io::Result<()> {
+            // @SAFETY Caller guarantees `[address, address + len)` is page aligned inside our mapping
+            unsafe { super::protect(address, len, libc::PROT_READ | libc::PROT_EXEC) }
         }
 
         pub(in crate::sandbox) fn install_fault_handler() -> bool {
@@ -2051,11 +2059,11 @@ mod os {
             context: *mut libc::c_void,
         ) {
             // @SAFETY With `SA_SIGINFO` the kernel passes a siginfo_t and a ucontext_t that stay valid until the handler returns
-            let (code, addr) = unsafe { ((*info).si_code, (*info).si_addr().addr()) };
+            let (code, address) = unsafe { ((*info).si_code, (*info).si_addr().addr()) };
             let gregs = unsafe { &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs };
             let ip = gregs[libc::REG_RIP as usize] as usize;
             if matches!(code, SEGV_MAPERR | SEGV_ACCERR)
-                && let Some(epilogue) = claim_fault(ip, addr)
+                && let Some(epilogue) = claim_fault(ip, address)
             {
                 gregs[libc::REG_RAX as usize] = FAULT_EXIT_PC as libc::greg_t;
                 gregs[libc::REG_RDX as usize] = ip as libc::greg_t;
@@ -2086,10 +2094,10 @@ mod os {
     }
 
     #[cfg(test)]
-    pub(super) fn query(addr: *const u8) -> super::Protection {
+    pub(super) fn query(address: *const u8) -> super::Protection {
         use super::Protection;
 
-        let addr = addr as usize;
+        let address = address as usize;
         let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
         for line in maps.lines() {
             let mut fields = line.split_whitespace();
@@ -2101,7 +2109,7 @@ mod os {
             };
             let lo = usize::from_str_radix(lo, 16).expect("maps start");
             let hi = usize::from_str_radix(hi, 16).expect("maps end");
-            if (lo..hi).contains(&addr) {
+            if (lo..hi).contains(&address) {
                 return match &perms[..3] {
                     "---" => Protection::NoAccess,
                     "r--" => Protection::ReadOnly,
@@ -2213,8 +2221,13 @@ mod tests {
         assert_eq!(mem.load::<4>(l.rodata_offset + OS_PAGE_BYTES - 4), Ok([0; 4]));
         assert_eq!(mem.store(l.data_offset + OS_PAGE_BYTES - 4, [0; 4]), Ok(()));
 
-        let mav =
-            |addr: u32, size: u32, is_write: bool| Some(SandboxTrap::MemoryAccessViolation { addr, size, is_write });
+        let mav = |address: u32, size: u32, is_write: bool| {
+            Some(SandboxTrap::MemoryAccessViolation {
+                address,
+                size,
+                is_write,
+            })
+        };
         let rodata_tail = l.rodata_offset + OS_PAGE_BYTES - 2;
         let bss_tail = l.data_offset + OS_PAGE_BYTES - 2;
         let below_stack = l.stack_offset - 4;
@@ -2302,13 +2315,13 @@ mod tests {
 
         let templates = [
             UiElement {
-                parent_idx: u32::MAX,
+                parent_index: u32::MAX,
                 layout_flags: CONTAINER_COL,
                 bg_color: 0x1111_1BFF,
                 ..Default::default()
             },
             UiElement {
-                parent_idx: 0,
+                parent_index: 0,
                 text_offset: l.rodata_offset,
                 text_len: text.len() as u32,
                 font_size: 10,
@@ -2352,12 +2365,12 @@ mod tests {
         assert_eq!(
             arena.read_frame_context(),
             FrameContext {
-                viewport_w: u16::MAX,
-                viewport_h: u16::MAX,
+                viewport_width: u16::MAX,
+                viewport_height: u16::MAX,
                 scale_permille: u16::MAX,
                 modifiers: u16::MAX,
-                mouse_x: -1,
-                mouse_y: -1,
+                pointer_x: -1,
+                pointer_y: -1,
                 input_flags: u32::MAX,
                 pressed_id: u64::MAX,
                 clicked_id: u64::MAX,
@@ -2387,7 +2400,7 @@ mod tests {
         solver
             .capture_and_validate_pass0(
                 &arena,
-                [stale.viewport_w, stale.viewport_h],
+                [stale.viewport_width, stale.viewport_height],
                 &mut EncodedImages::default(),
             )
             .unwrap();
@@ -2440,8 +2453,8 @@ mod tests {
                 self.0.reserve(count);
             }
 
-            fn visit(&mut self, _: &GuestArena, _: usize, elem: &mut UiElement) -> Result<(), ()> {
-                self.0.push(*elem);
+            fn visit(&mut self, _: &GuestArena, _: usize, element: &mut UiElement) -> Result<(), ()> {
+                self.0.push(*element);
                 Ok(())
             }
         }

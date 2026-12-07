@@ -26,7 +26,7 @@ use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::HostEnvironment;
 use crate::layout::{
     ClipRect, FocusedField, FontMetrics, GroupStep, InvalidTarget, LayoutSolveResult, LayoutSolver, OpenLayer,
-    PressDismissals, SizeMetrics, TextPos, TextSelection, TipTrigger, measure_text_width,
+    PressDismissals, SizeMetrics, TextPos, TextSelection, TooltipTrigger, measure_text_width,
 };
 use crate::link::address_preview::AddressParts;
 use crate::link::{ResolvedTarget, escape_target, resolve_target};
@@ -48,7 +48,7 @@ use crate::scale::{
 use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL, WheelStep};
 use crate::settings::{CloseLastView, SearchDraft, SettingsAction, SettingsState};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
-use crate::tooltip::TipState;
+use crate::tooltip::TooltipState;
 use crate::typed_address::{BarTarget, TypedAddress, make_absolute, parse_bar_text};
 use crate::view::history::{HistoryWrite, Navigation, ViewAddress};
 use crate::view::{
@@ -84,8 +84,8 @@ use ui::{
     DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS, KEY_ID_NAME, KEY_PANEL, MENU,
     MENU_DEVTOOLS, NEW_TAB, NEW_VIEW, OPEN_LICENSES, OPEN_SEARCH_SETTINGS, OPEN_SETTINGS, OPEN_SHORTCUTS,
     RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, RETRY_LOAD_ID_NAME, SEARCH_ID_NAME, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME,
-    VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME, write_active_border, write_address_preview, write_autoscroll_ring,
-    write_cells, write_cut_tip, write_dividers, write_viewport_size, write_window_bar,
+    VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME, write_active_border, write_address_preview, write_auto_scroll_ring,
+    write_cells, write_cut_tooltip, write_dividers, write_viewport_size, write_window_bar,
 };
 use workers::RenderWorkers;
 
@@ -222,9 +222,9 @@ pub struct Shell {
     revealed_view          : Option<usize>,
     exit_requested         : bool,
     open_popover           : Option<ShellPopover>,
-    shell_tips             : TipState,
-    cut_tip_anchor         : Option<u32>,
-    bar_tips               : Vec<BarTip>,
+    shell_tooltips         : TooltipState,
+    cut_tooltip_anchor     : Option<u32>,
+    bar_tooltips           : Vec<BarTip>,
     devtools               : DevTools,
     started                : Instant,
     shell_hot_id           : u64,
@@ -285,8 +285,8 @@ impl Shell {
             display_scale_permille: DEFAULT_SCALE_PERMILLE,
             fonts: HostFonts::new(),
             input: WindowInput {
-                mouse_x: NO_POINTER,
-                mouse_y: NO_POINTER,
+                pointer_x: NO_POINTER,
+                pointer_y: NO_POINTER,
                 pressed_shell_id: 0,
                 pending_shell_change: false,
                 pending_drop: false,
@@ -300,9 +300,9 @@ impl Shell {
             revealed_view: None,
             exit_requested: false,
             open_popover: None,
-            shell_tips: TipState::default(),
-            cut_tip_anchor: None,
-            bar_tips: Vec::new(),
+            shell_tooltips: TooltipState::default(),
+            cut_tooltip_anchor: None,
+            bar_tooltips: Vec::new(),
             devtools: DevTools::new(),
             started: Instant::now(),
             shell_hot_id: 0,
@@ -702,13 +702,13 @@ impl Shell {
             now.duration_since(previous).min(MAX_AUTO_SCROLL_STEP)
         });
         self.auto_scrolled_at = Some(now);
-        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
         let metrics = &mut self.fonts.metrics;
         let Some(view) = self.tabs[self.active].views.get_mut(velocity.view_index) else {
             return;
         };
         if velocity.scrolls_field {
-            view.place_field_caret(mouse_x, mouse_y, None, metrics);
+            view.place_field_caret(pointer_x, pointer_y, None, metrics);
         }
         for AxisVelocity { bar, speed } in velocity.axes.into_iter().flatten() {
             let scrolls = &mut view.input.scrolls;
@@ -777,8 +777,8 @@ impl Shell {
             self.input.has_left_window = false;
             self.record_pointer_left();
         }
-        let window_w = slot.viewport_w;
-        let window_h = slot.viewport_h;
+        let window_w = slot.viewport_width;
+        let window_h = slot.viewport_height;
         self.input.pending_drop = false;
         self.body_rect = calculate_body_rect(window_w, window_h, self.scale_permille());
         self.has_drawn_frame = true;
@@ -881,7 +881,7 @@ impl Shell {
         let views = || self.tabs.iter().flat_map(|tab| &tab.views);
         (slot.images).retire_ended_views(|view_serial| views().any(|view| view.serial() == view_serial));
         self.release_lost_capture();
-        self.end_lost_autoscroll();
+        self.end_lost_auto_scroll();
         if let Mode::Dragging(Drag::Guest { view_index, .. } | Drag::ZoomSlider { view_index, .. }) = self.mode
             && view_index >= self.tab().views.len()
         {
@@ -954,18 +954,18 @@ impl Shell {
 
     pub fn record_pointer(&mut self, position: PhysicalPosition<f64>) -> bool {
         // Wayland and X11 send a fraction, and a pointer a fraction left of the window lies on the pixel before it
-        let mouse_x = position.x.floor().clamp(i16::MIN.into(), i16::MAX.into()) as i16;
-        let mouse_y = position.y.floor().clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+        let pointer_x = position.x.floor().clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+        let pointer_y = position.y.floor().clamp(i16::MIN.into(), i16::MAX.into()) as i16;
         self.input.has_left_window = false;
         if let Mode::Captured(capture) = &mut self.mode {
-            capture.hidden_pointer = [mouse_x, mouse_y];
+            capture.hidden_pointer = [pointer_x, pointer_y];
             return false;
         }
-        if [mouse_x, mouse_y] == [self.input.mouse_x, self.input.mouse_y] {
+        if [pointer_x, pointer_y] == [self.input.pointer_x, self.input.pointer_y] {
             return false;
         }
-        self.input.mouse_x = mouse_x;
-        self.input.mouse_y = mouse_y;
+        self.input.pointer_x = pointer_x;
+        self.input.pointer_y = pointer_y;
         self.send_pointer_drag();
         match self.mode {
             Mode::Dragging(Drag::Divider(divider)) => return self.move_divider(divider),
@@ -984,7 +984,7 @@ impl Shell {
                 let near_px = self.to_display_px(MULTI_CLICK_DISTANCE_PX);
                 let is_past_click = self
                     .clicks
-                    .is_none_or(|clicks| !clicks.is_near([mouse_x, mouse_y], near_px));
+                    .is_none_or(|clicks| !clicks.is_near([pointer_x, pointer_y], near_px));
                 if let Mode::Dragging(Drag::Text { has_moved, .. }) = &mut self.mode {
                     *has_moved |= is_past_click;
                 }
@@ -992,11 +992,11 @@ impl Shell {
                 let shell_hot_id = self.find_shell_hot_id();
                 return selected || self.has_auto_scroll_room() || self.has_hover_changed(shell_hot_id);
             }
-            Mode::Dragging(Drag::Autoscroll { origin, .. }) => {
+            Mode::Dragging(Drag::AutoScroll { origin, .. }) => {
                 let deadzone_px = self.to_device(AUTOSCROLL_DEADZONE_PX);
-                let is_past_deadzone = (origin.iter().zip([mouse_x, mouse_y]))
+                let is_past_deadzone = (origin.iter().zip([pointer_x, pointer_y]))
                     .any(|(&from, to)| i32::from(from.abs_diff(to)) > deadzone_px);
-                if let Mode::Dragging(Drag::Autoscroll {
+                if let Mode::Dragging(Drag::AutoScroll {
                     moved_past_deadzone, ..
                 }) = &mut self.mode
                 {
@@ -1006,8 +1006,8 @@ impl Shell {
             }
             Mode::Dragging(Drag::Field { view_index }) => {
                 let (view, fonts) = self.view_with_fonts(view_index);
-                let [mouse_x, mouse_y] = [mouse_x, mouse_y].map(i32::from);
-                return view.place_field_caret(mouse_x, mouse_y, None, &mut fonts.metrics);
+                let [pointer_x, pointer_y] = [pointer_x, pointer_y].map(i32::from);
+                return view.place_field_caret(pointer_x, pointer_y, None, &mut fonts.metrics);
             }
             Mode::Dragging(Drag::Guest { .. }) => return true,
             Mode::Dragging(Drag::ZoomSlider { view_index, id }) => {
@@ -1019,8 +1019,8 @@ impl Shell {
         let reveal_changed = self.update_bar_reveal();
         let shell_hot_id = self.find_shell_hot_id();
         let hover_changed = self.has_hover_changed(shell_hot_id);
-        let tips_changed = self.track_tooltips(Instant::now(), shell_hot_id);
-        self.update_inspected_element() || hover_changed || reveal_changed || tips_changed
+        let tooltips_changed = self.track_tooltips(Instant::now(), shell_hot_id);
+        self.update_inspected_element() || hover_changed || reveal_changed || tooltips_changed
     }
 
     pub fn record_pointer_left(&mut self) -> bool {
@@ -1035,12 +1035,12 @@ impl Shell {
             }
             _ => {}
         }
-        self.input.mouse_x = NO_POINTER;
-        self.input.mouse_y = NO_POINTER;
+        self.input.pointer_x = NO_POINTER;
+        self.input.pointer_y = NO_POINTER;
         let bar_closed = self.revealed_view.take().is_some();
         let shell_hot_id = self.find_shell_hot_id();
-        let tips_changed = self.track_tooltips(Instant::now(), shell_hot_id);
-        self.has_hover_changed(shell_hot_id) || bar_closed || tips_changed
+        let tooltips_changed = self.track_tooltips(Instant::now(), shell_hot_id);
+        self.has_hover_changed(shell_hot_id) || bar_closed || tooltips_changed
     }
 
     /// Sends the raw motion of the mouse to the captured guest, and asks for a frame only when its queue was empty.
@@ -1075,19 +1075,19 @@ impl Shell {
         if let Some(index) = capture_index {
             return self.send_pointer_button(index, button, is_pressed);
         }
-        let tips_hid = is_pressed && self.silence_tooltips();
+        let tooltips_hid = is_pressed && self.silence_tooltips();
         if !is_pressed {
             self.release_guest_button(button);
         }
-        // @INVARIANT A left release drops every pressed id before a drag can take the release, so an autoscroll
+        // @INVARIANT A left release drops every pressed id before a drag can take the release, so an auto_scroll
         // that began under a held button leaves no element painted as pressed
         let was_pressed = button == MouseButton::Left && !is_pressed && self.release_pressed_ids();
-        if let Mode::Dragging(Drag::Autoscroll {
+        if let Mode::Dragging(Drag::AutoScroll {
             moved_past_deadzone, ..
         }) = self.mode
         {
             let ends = is_pressed || (button == MouseButton::Middle && moved_past_deadzone);
-            return (ends && self.end_autoscroll()) || was_pressed;
+            return (ends && self.end_auto_scroll()) || was_pressed;
         }
         if is_pressed && button != MouseButton::Left {
             self.clicks = None;
@@ -1110,7 +1110,7 @@ impl Shell {
                 let dismissed = self.dismiss_on_press(self.find_shell_hot_id());
                 let acted = self.close_tab_under_pointer(window_w, window_h)
                     || self.press_link(button)
-                    || self.start_autoscroll();
+                    || self.start_auto_scroll();
                 acted || dismissed
             }
             (MouseButton::Middle, false) => self.release_link(button, window_w, window_h),
@@ -1145,14 +1145,14 @@ impl Shell {
             }
             _ => false,
         };
-        changed || tips_hid
+        changed || tooltips_hid
     }
 
     pub fn apply_focus_loss(&mut self) -> bool {
         self.clicks = None;
         self.wheel_latch = None;
-        let tips_hid = self.silence_tooltips();
-        let was_pressed = self.release_pressed_ids() || tips_hid;
+        let tooltips_hid = self.silence_tooltips();
+        let was_pressed = self.release_pressed_ids() || tooltips_hid;
         // Cancel guest pointer buttons before ending Drag::Guest so POINTER_ACTION_CANCEL wakes the guest
         let released_keys = self.release_guest_input();
         let ended_drag = self.end_drag();
@@ -1172,14 +1172,14 @@ impl Shell {
         if let Some(index) = self.capture().map(|capture| capture.view_index) {
             return self.send_wheel(index, delta);
         }
-        if self.end_autoscroll() {
+        if self.end_auto_scroll() {
             return true;
         }
-        let tips_hid = self.silence_tooltips();
-        if tips_hid {
+        let tooltips_hid = self.silence_tooltips();
+        if tooltips_hid {
             self.input.pending_shell_change = true;
         }
-        self.route_wheel(delta, now) || tips_hid
+        self.route_wheel(delta, now) || tooltips_hid
     }
 
     pub fn apply_key_press(&mut self, event: &KeyEvent, window_w: u32, window_h: u32) -> bool {
@@ -1201,19 +1201,19 @@ impl Shell {
                     || released;
             }
         }
-        if event.logical_key == Key::Named(NamedKey::Escape) && self.end_autoscroll() {
+        if event.logical_key == Key::Named(NamedKey::Escape) && self.end_auto_scroll() {
             return true;
         }
         // @INVARIANT A key hides a shown tooltip, and Esc that hid one the last solve drew goes no further, as WCAG 1.4.13 asks
-        let was_tip_drawn = self.is_tip_drawn();
-        let tips_hid = !is_modifier_key(&event.logical_key) && self.silence_tooltips();
-        if tips_hid {
+        let was_tooltip_drawn = self.is_tooltip_drawn();
+        let tooltips_hid = !is_modifier_key(&event.logical_key) && self.silence_tooltips();
+        if tooltips_hid {
             self.input.pending_shell_change = true;
-            if was_tip_drawn && event.logical_key == Key::Named(NamedKey::Escape) {
+            if was_tooltip_drawn && event.logical_key == Key::Named(NamedKey::Escape) {
                 return true;
             }
         }
-        self.route_key_press(event, [window_w, window_h], ends_capture) || tips_hid || ends_capture
+        self.route_key_press(event, [window_w, window_h], ends_capture) || tooltips_hid || ends_capture
     }
 
     pub fn apply_key_release(&mut self, event: &KeyEvent) -> bool {
@@ -1288,7 +1288,7 @@ impl Shell {
         let has_woken_picture = self.wake_picture_retries(now);
         let has_shown_arrival = self.exchange_worker_jobs();
         let has_hidden_title = self.waits_hidden_title && self.take_hidden_title_draw(now);
-        let tips_shown = self.advance_tooltips(now);
+        let tooltips_shown = self.advance_tooltips(now);
         let mut bar_closed = false;
         for index in 0..self.tab().views.len() {
             let is_pointer_in_bar = self.is_pointer_in_bar(index);
@@ -1312,7 +1312,7 @@ impl Shell {
             || redraw_passed
             || has_shown_arrival
             || has_hidden_title
-            || tips_shown
+            || tooltips_shown
             || has_expired_call
             || has_woken_picture
             || has_commit
@@ -1340,9 +1340,9 @@ impl Shell {
             .flat_map(|tab| &tab.views)
             .filter_map(|view| self.calculate_hidden_due_us(view))
             .filter_map(|due_us| self.started.checked_add(Duration::from_millis(due_us.div_ceil(1000))));
-        let tip_deadlines = (self.tab().views.iter())
-            .filter_map(|view| view.input.tips.deadline())
-            .chain(self.shell_tips.deadline());
+        let tooltip_deadlines = (self.tab().views.iter())
+            .filter_map(|view| view.input.tooltips.deadline())
+            .chain(self.shell_tooltips.deadline());
         let call_deadlines = (self.tabs.iter())
             .flat_map(|tab| &tab.views)
             .filter_map(View::find_waiting_call_deadline);
@@ -1359,7 +1359,7 @@ impl Shell {
             .chain(bar_deadlines)
             .chain(redraw_wakes)
             .chain(hidden_wakes)
-            .chain(tip_deadlines)
+            .chain(tooltip_deadlines)
             .chain(call_deadlines)
             .chain(picture_retries)
             .chain(commits)
@@ -1375,9 +1375,9 @@ impl Shell {
         self.revealed_view = None;
         self.body_rect = calculate_body_rect(window_w, window_h, self.scale_permille());
         let body_rect = self.body_rect;
-        let mouse_x = i32::from(self.input.mouse_x);
-        let mouse_y = i32::from(self.input.mouse_y);
-        if (0..body_rect.min_y).contains(&mouse_y) {
+        let pointer_x = i32::from(self.input.pointer_x);
+        let pointer_y = i32::from(self.input.pointer_y);
+        if (0..body_rect.min_y).contains(&pointer_y) {
             self.open_tab(View::open_file(path, ROOT_ROUTE), window_w, window_h);
             return;
         }
@@ -1387,7 +1387,9 @@ impl Shell {
         }
         let tab = self.tab_mut();
         let index = if is_first_file {
-            let index = tab.find_view_at(body_rect, mouse_x, mouse_y).unwrap_or(tab.active_view);
+            let index = tab
+                .find_view_at(body_rect, pointer_x, pointer_y)
+                .unwrap_or(tab.active_view);
             tab.active_view = index;
             index
         } else if let Some(index) = tab.views.iter().position(View::is_home_page) {
@@ -1597,7 +1599,7 @@ impl Shell {
         let Some(index) = self.find_input_view(shell_hot_id) else {
             return false;
         };
-        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
         let parts = read_wheel_parts(turned);
         let axis = if parts[HORIZONTAL].abs() > parts[VERTICAL].abs() {
             HORIZONTAL
@@ -1615,8 +1617,8 @@ impl Shell {
         let latched = (self.wheel_latch)
             .filter(|latch| latch.view_index == index && now < latch.until)
             .map(|latch| latch.id)
-            .filter(|&id| view.is_wheel_target_at(mouse_x, mouse_y, id));
-        if latched.is_none() && pointer_bar.is_none() && view.passes_wheel_to_guest(mouse_x, mouse_y, axis) {
+            .filter(|&id| view.is_wheel_target_at(pointer_x, pointer_y, id));
+        if latched.is_none() && pointer_bar.is_none() && view.passes_wheel_to_guest(pointer_x, pointer_y, axis) {
             return self.send_wheel(index, delta);
         }
         let targets = match latched {
@@ -1624,7 +1626,7 @@ impl Shell {
                 .then_some(Scrollbar { id, axis })
                 .into_iter()
                 .collect(),
-            None => view.collect_wheel_targets(mouse_x, mouse_y, pointer_bar, axis),
+            None => view.collect_wheel_targets(pointer_x, pointer_y, pointer_bar, axis),
         };
         let is_notch = match turned {
             MouseScrollDelta::LineDelta(x, y) => {
@@ -2080,13 +2082,13 @@ impl Shell {
         };
         let view_rect = self.calculate_view_rect(pane, staged);
         let scale_permille = self.view(index).scale_permille();
-        let [viewport_w, viewport_h] = calculate_logical_viewport(view_rect, scale_permille);
+        let [viewport_width, viewport_height] = calculate_logical_viewport(view_rect, scale_permille);
         let context = FrameContext {
-            viewport_w,
-            viewport_h,
+            viewport_width,
+            viewport_height,
             scale_permille,
-            mouse_x: NO_POINTER,
-            mouse_y: NO_POINTER,
+            pointer_x: NO_POINTER,
+            pointer_y: NO_POINTER,
             timestamp_us: self.calculate_clock_us(Instant::now()),
             wall_clock_ms: read_wall_clock_ms(),
             ..FrameContext::default()
@@ -2445,7 +2447,7 @@ impl Shell {
                     scrolls_field: true,
                 }
             }
-            Mode::Dragging(Drag::Autoscroll {
+            Mode::Dragging(Drag::AutoScroll {
                 view_index,
                 bars,
                 origin,
@@ -2470,9 +2472,9 @@ impl Shell {
     }
 
     fn calculate_field_scroll_speed(&self, index: usize) -> f64 {
-        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
         let view = self.tab().views.get(index);
-        let overshoot = view.map_or(0, |view| view.calculate_field_overshoot(mouse_x, mouse_y));
+        let overshoot = view.map_or(0, |view| view.calculate_field_overshoot(pointer_x, pointer_y));
         f64::from(overshoot) * EDGE_SCROLL_SPEED_PER_PX
     }
 
@@ -2481,7 +2483,7 @@ impl Shell {
     // pointer on it
     fn calculate_middle_scroll_speed(&self, origin: [i16; 2]) -> [f64; 2] {
         let scale = f64::from(self.display_scale_permille) / f64::from(DEFAULT_SCALE_PERMILLE);
-        let pointer = [self.input.mouse_x, self.input.mouse_y];
+        let pointer = [self.input.pointer_x, self.input.pointer_y];
         let deadzone_px = self.to_device(AUTOSCROLL_DEADZONE_PX);
         [HORIZONTAL, VERTICAL].map(|axis| {
             let distance = i32::from(pointer[axis]) - i32::from(origin[axis]);
@@ -2601,7 +2603,7 @@ impl Shell {
     fn find_edge_scroll(&self, view_index: usize, start_index: usize) -> Option<ScrollVelocity> {
         let view = self.tab().views.get(view_index)?;
         let solver = view.solver();
-        let pointer = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let pointer = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
         let belt = self.to_display_px(EDGE_SCROLL_BELT_PX);
         let start_index = start_index.min(solver.count_solved_nodes().checked_sub(1)?);
         let ids = view.collect_scroll_ids(start_index);
@@ -2761,8 +2763,8 @@ impl Shell {
         primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
         let hovers_bars = self.can_hover_bar(index);
-        let [mouse_x, mouse_y] = if has_pointer || hovers_bars {
-            [self.input.mouse_x, self.input.mouse_y]
+        let [pointer_x, pointer_y] = if has_pointer || hovers_bars {
+            [self.input.pointer_x, self.input.pointer_y]
         } else {
             [NO_POINTER, NO_POINTER]
         };
@@ -2774,8 +2776,8 @@ impl Shell {
         view.input.scrolls.hovers_bars = hovers_bars;
         view.input.scrolls.chrome_scale_permille = chrome_scale_permille;
         view.input.scrolls.is_smooth = is_smooth;
-        let [mouse_x, mouse_y] = [mouse_x, mouse_y].map(i32::from);
-        view.solve(view_rect, mouse_x, mouse_y, fonts, primitives)
+        let [pointer_x, pointer_y] = [pointer_x, pointer_y].map(i32::from);
+        view.solve(view_rect, pointer_x, pointer_y, fonts, primitives)
     }
 
     // @INVARIANT A job adopted outside the frame loop leaves no solved node until the next solve, so a click, a
@@ -2790,7 +2792,7 @@ impl Shell {
     }
 
     fn solve_shell_hit_test(&mut self, window_w: u32, window_h: u32) -> f64 {
-        if self.input.mouse_x < 0 || self.input.mouse_y < 0 {
+        if self.input.pointer_x < 0 || self.input.pointer_y < 0 {
             return 0.0;
         }
         let hit_test_started = Instant::now();
@@ -2804,24 +2806,24 @@ impl Shell {
         if let Mode::EditingAddress { edit, .. } = &self.mode {
             self.shell_solver.set_preedit(edit.preedit());
         }
-        let cut_tip = (self.cut_tip_anchor).map(|index| TipTrigger {
+        let cut_tooltip = (self.cut_tooltip_anchor).map(|index| TooltipTrigger {
             index,
             id: 0,
             is_cut_text: false,
         });
         // The shell names a tooltip of a bar by the id of its button, and the solver by the element of this frame
-        let bar_tip = (self.shell_tips.shown())
-            .and_then(|shown| self.bar_tips.iter().find(|tip| tip.id == shown.id))
-            .map(|tip| {
-                let id = self.shell_solver.elements()[tip.index as usize].id;
-                TipTrigger::of_anchor(tip.index as usize, id)
+        let bar_tooltip = (self.shell_tooltips.shown())
+            .and_then(|shown| self.bar_tooltips.iter().find(|tooltip| tooltip.id == shown.id))
+            .map(|tooltip| {
+                let id = self.shell_solver.elements()[tooltip.index as usize].id;
+                TooltipTrigger::of_anchor(tooltip.index as usize, id)
             });
-        (self.shell_solver).set_shown_tip(cut_tip.or(bar_tip));
+        (self.shell_solver).set_shown_tooltip(cut_tooltip.or(bar_tooltip));
         let solved = self.shell_solver.solve(
             ClipRect::from_viewport(0, 0, clamp_to_i32(window_w), clamp_to_i32(window_h)),
             &ScrollStates::default(),
-            self.input.mouse_x.into(),
-            self.input.mouse_y.into(),
+            self.input.pointer_x.into(),
+            self.input.pointer_y.into(),
             self.input.pressed_shell_id,
             self.shell_selection,
             focused_address,
@@ -2844,7 +2846,7 @@ impl Shell {
         }
         let scale_permille = self.scale_permille();
         let view_rects = self.calculate_view_rects();
-        let cut_tip = self.find_cut_tip(&view_rects);
+        let cut_tooltip = self.find_cut_tooltip(&view_rects);
         let pointer_view = self.find_pointer_view(self.shell_hot_id);
         self.shown_address_preview = self.find_address_preview(&view_rects, pointer_view);
         let viewport_size = self
@@ -2875,22 +2877,22 @@ impl Shell {
         let has_capture = self.has_capture();
         let menu_visible = matches!(self.open_popover, Some(ShellPopover::Menu));
         let popover = self.open_popover.as_ref();
-        let mut tips = BarTips {
-            shown_id: self.shell_tips.shown().map(|tip| tip.id),
-            anchors: mem::take(&mut self.bar_tips),
+        let mut tooltips = BarTips {
+            shown_id: self.shell_tooltips.shown().map(|tooltip| tooltip.id),
+            anchors: mem::take(&mut self.bar_tooltips),
         };
-        tips.anchors.clear();
+        tooltips.anchors.clear();
         let devtools = &self.devtools;
         let inspected = self
             .find_inspected_element()
             .filter(|_| devtools.is_showing(DevToolsTab::Elements));
-        let autoscroll_origin = match self.mode {
-            Mode::Dragging(Drag::Autoscroll { origin, .. }) => Some(origin),
+        let auto_scroll_origin = match self.mode {
+            Mode::Dragging(Drag::AutoScroll { origin, .. }) => Some(origin),
             _ => None,
         };
 
-        let cut_tip_anchor = &mut self.cut_tip_anchor;
-        *cut_tip_anchor = None;
+        let cut_tooltip_anchor = &mut self.cut_tooltip_anchor;
+        *cut_tooltip_anchor = None;
         let metrics = &mut self.fonts.metrics;
         let mut ui = self.shell_solver.begin_host_frame(self.shell_hot_id);
         ui.container(Style::new(), |ui| {
@@ -2904,7 +2906,7 @@ impl Shell {
                 has_settings_warning,
                 menu_visible,
                 shows_tab_dots,
-                &mut tips,
+                &mut tooltips,
                 scale_permille,
             );
             write_cells(
@@ -2915,7 +2917,7 @@ impl Shell {
                 revealed_view,
                 always_shows_address_bar,
                 popover.zip(key_popover_view),
-                &mut tips,
+                &mut tooltips,
             );
             let dividers = tab.calculate_dividers(body_rect);
             write_dividers(ui, dividers, highlighted_divider, scale_permille);
@@ -2947,23 +2949,23 @@ impl Shell {
             if let Some(size) = &viewport_size {
                 write_viewport_size(ui, size, scale_permille);
             }
-            if let Some(origin) = autoscroll_origin {
-                write_autoscroll_ring(ui, origin, scale_permille);
+            if let Some(origin) = auto_scroll_origin {
+                write_auto_scroll_ring(ui, origin, scale_permille);
             }
-            if let Some(tip) = &cut_tip {
-                *cut_tip_anchor = Some(write_cut_tip(ui, tip, scale_permille));
+            if let Some(tooltip) = &cut_tooltip {
+                *cut_tooltip_anchor = Some(write_cut_tooltip(ui, tooltip, scale_permille));
             }
         });
-        let anchors = tips.anchors.iter().map(|tip| tip.index);
-        self.shell_solver.add_tip_anchors(anchors);
-        self.bar_tips = tips.anchors;
+        let anchors = tooltips.anchors.iter().map(|tooltip| tooltip.index);
+        self.shell_solver.add_tooltip_anchors(anchors);
+        self.bar_tooltips = tooltips.anchors;
     }
 
     // The whole text of the cut text whose tooltip a View of the active tab shows, checked on the last solve of that View
-    fn find_cut_tip(&mut self, view_rects: &[ClipRect; 4]) -> Option<CutTip> {
-        let index =
-            (self.tab().views.iter()).position(|view| view.input.tips.shown().is_some_and(|tip| tip.is_cut_text))?;
-        let trigger = self.view(index).input.tips.shown()?;
+    fn find_cut_tooltip(&mut self, view_rects: &[ClipRect; 4]) -> Option<CutTip> {
+        let index = (self.tab().views.iter())
+            .position(|view| view.input.tooltips.shown().is_some_and(|tooltip| tooltip.is_cut_text))?;
+        let trigger = self.view(index).input.tooltips.shown()?;
         let (view, fonts) = self.view_with_fonts(index);
         let cut = (view.solver()).find_cut_text(trigger, &mut fonts.metrics)?;
         let inner = cut.inner.intersect(view_rects[index]);
@@ -3029,8 +3031,8 @@ impl Shell {
         };
         let w = (measure_text_width(metrics, &text, font_size) + 2 * pad_x).min(max_w);
         let left_rect = ClipRect::from_viewport(view_rect.min_x, view_rect.max_y - h, w, h);
-        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-        let is_right = left_rect.contains(mouse_x, mouse_y);
+        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
+        let is_right = left_rect.contains(pointer_x, pointer_y);
         let rect = if is_right {
             ClipRect::from_viewport(view_rect.max_x - w, left_rect.min_y, w, h)
         } else {
@@ -3075,7 +3077,7 @@ impl Shell {
 
     fn reload_view(&mut self, index: usize, window_w: u32, window_h: u32) {
         self.cancel_pointer_buttons();
-        self.view_mut(index).input.tips.clear();
+        self.view_mut(index).input.tooltips.clear();
         if index == self.tab().active_view {
             self.close_address_edit();
         }
@@ -3164,7 +3166,7 @@ impl Shell {
     }
 
     fn record_click(&mut self, now: Instant) -> TextUnit {
-        let position = [self.input.mouse_x, self.input.mouse_y];
+        let position = [self.input.pointer_x, self.input.pointer_y];
         let near_px = self.to_display_px(MULTI_CLICK_DISTANCE_PX);
         let unit = match self.clicks {
             Some(clicks)
@@ -3238,11 +3240,11 @@ impl Shell {
                 return;
             }
             self.solve_view_hit_test(index);
-            let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+            let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
             let view = self.view_mut(index);
-            let ids = view.collect_pointer_scroll_ids(mouse_x, mouse_y);
+            let ids = view.collect_pointer_scroll_ids(pointer_x, pointer_y);
             view.input.key_scroll_id = ids.first().copied();
-            let clicked_id = self.view(index).hit_test(mouse_x, mouse_y);
+            let clicked_id = self.view(index).hit_test(pointer_x, pointer_y);
             // A disabled control takes the press once the View is active, so no click, no pressed paint, no
             // change of focus and no new selection follow, as for a press that only closes top layers or
             // that a modal layer takes
@@ -3305,12 +3307,12 @@ impl Shell {
                 return;
             }
             let view = self.view(index);
-            let presses_link = (view.find_hot_index(mouse_x, mouse_y))
+            let presses_link = (view.find_hot_index(pointer_x, pointer_y))
                 .is_some_and(|hot| view.solver().elements()[hot as usize].role == ROLE_LINK);
             let drag_cursor = self
                 .view(index)
-                .is_drag_capture_at(mouse_x, mouse_y)
-                .then(|| self.find_drag_cursor(index, mouse_x, mouse_y));
+                .is_drag_capture_at(pointer_x, pointer_y)
+                .then(|| self.find_drag_cursor(index, pointer_x, pointer_y));
             let view = self.view_mut(index);
             view.input.pending_click = Some(clicked_id);
             view.input.pressed_id = clicked_id;
@@ -3350,7 +3352,7 @@ impl Shell {
             }
             let pressed_unit = (!self.modifiers.shift_key()).then_some(unit);
             let (view, fonts) = self.view_with_fonts(index);
-            if view.place_field_caret(mouse_x, mouse_y, pressed_unit, &mut fonts.metrics) {
+            if view.place_field_caret(pointer_x, pointer_y, pressed_unit, &mut fonts.metrics) {
                 self.mode = Mode::Dragging(Drag::Field { view_index: index });
                 return;
             }
@@ -3360,7 +3362,7 @@ impl Shell {
 
     fn capture_view(&mut self, index: usize) {
         self.blur_view(index);
-        let hidden_pointer = [self.input.mouse_x, self.input.mouse_y];
+        let hidden_pointer = [self.input.pointer_x, self.input.pointer_y];
         self.record_pointer_left();
         self.mode = Mode::Captured(Capture::new(index, hidden_pointer));
     }
@@ -3385,26 +3387,26 @@ impl Shell {
         true
     }
 
-    fn start_autoscroll(&mut self) -> bool {
+    fn start_auto_scroll(&mut self) -> bool {
         let Some(index) = self.find_pointer_view(self.find_shell_hot_id()) else {
             return false;
         };
         let is_free = matches!(self.mode, Mode::Idle | Mode::EditingAddress { .. });
-        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
         let view = self.view(index);
         // The middle press takes the innermost container with room on either axis, and moves it on every axis it has room on
         let has_room = |bar: &Scrollbar| view.calculate_max_scroll(*bar) > 0;
-        let ids = view.collect_pointer_scroll_ids(mouse_x, mouse_y);
+        let ids = view.collect_pointer_scroll_ids(pointer_x, pointer_y);
         let bars = (ids.into_iter())
             .map(|id| [HORIZONTAL, VERTICAL].map(|axis| Some(Scrollbar { id, axis }).filter(has_room)))
             .find(|bars| bars.iter().any(Option::is_some));
         let Some(bars) = bars.filter(|_| is_free) else {
             return false;
         };
-        self.mode = Mode::Dragging(Drag::Autoscroll {
+        self.mode = Mode::Dragging(Drag::AutoScroll {
             view_index: index,
             bars,
-            origin: [self.input.mouse_x, self.input.mouse_y],
+            origin: [self.input.pointer_x, self.input.pointer_y],
             moved_past_deadzone: false,
         });
         let scrolls = &mut self.view_mut(index).input.scrolls;
@@ -3414,17 +3416,17 @@ impl Shell {
         true
     }
 
-    fn end_autoscroll(&mut self) -> bool {
-        let is_autoscroll = matches!(self.mode, Mode::Dragging(Drag::Autoscroll { .. }));
-        if is_autoscroll {
+    fn end_auto_scroll(&mut self) -> bool {
+        let is_auto_scroll = matches!(self.mode, Mode::Dragging(Drag::AutoScroll { .. }));
+        if is_auto_scroll {
             self.mode = Mode::Idle;
         }
-        is_autoscroll
+        is_auto_scroll
     }
 
-    // The autoscroll ends once its container leaves the frame or has no room left on the axes it moves
-    fn end_lost_autoscroll(&mut self) {
-        if let Mode::Dragging(Drag::Autoscroll { view_index, bars, .. }) = self.mode
+    // The auto_scroll ends once its container leaves the frame or has no room left on the axes it moves
+    fn end_lost_auto_scroll(&mut self) {
+        if let Mode::Dragging(Drag::AutoScroll { view_index, bars, .. }) = self.mode
             && !self
                 .tab()
                 .views
@@ -3455,7 +3457,7 @@ impl Shell {
     fn find_dragged_zoom(&self, index: usize, id: u64) -> Option<SettingsAction> {
         let solver = self.view(index).solver();
         let track = solver.calculate_content_rect(solver.find_focusable_index(id)?);
-        find_zoom_at_pointer(id, self.input.mouse_x.into(), track)
+        find_zoom_at_pointer(id, self.input.pointer_x.into(), track)
     }
 
     fn move_zoom_slider(&mut self, view_index: usize, id: u64) -> bool {
@@ -3527,7 +3529,7 @@ impl Shell {
 
     fn move_divider(&mut self, divider: u64) -> bool {
         let body = self.body_rect;
-        let pointer = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let pointer = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
         let scale_permille = self.scale_permille();
         let tab = self.tab_mut();
         if divider == DIVIDER_CROSS {
@@ -3568,7 +3570,7 @@ impl Shell {
         let (Some(thumb), Some(band)) = (view.calculate_scroll_thumb(bar), view.calculate_scroll_band(bar)) else {
             return;
         };
-        let start_pointer = i32::from([self.input.mouse_x, self.input.mouse_y][bar.axis]);
+        let start_pointer = i32::from([self.input.pointer_x, self.input.pointer_y][bar.axis]);
         let pointer = start_pointer - band.span(bar.axis)[0];
         let is_on_thumb = (thumb.offset..thumb.offset + thumb.length).contains(&pointer);
         let steps_pages = self.settings.values.scroll.track_pages ^ self.modifiers.shift_key();
@@ -3600,7 +3602,7 @@ impl Shell {
     }
 
     fn step_scrollbar_track(&mut self, view_index: usize, bar: Scrollbar, now: Instant) -> bool {
-        let pointer = i32::from([self.input.mouse_x, self.input.mouse_y][bar.axis]);
+        let pointer = i32::from([self.input.pointer_x, self.input.pointer_y][bar.axis]);
         let glides = self.settings.values.scroll.is_smooth;
         if glides {
             self.start_glide_clock(now);
@@ -3629,7 +3631,7 @@ impl Shell {
     }
 
     fn move_scroll_thumb(&mut self, view_index: usize, bar: Scrollbar, start_pointer: i32, start_offset: i32) -> bool {
-        let shift_px = i32::from([self.input.mouse_x, self.input.mouse_y][bar.axis]) - start_pointer;
+        let shift_px = i32::from([self.input.pointer_x, self.input.pointer_y][bar.axis]) - start_pointer;
         let view = self.tab_mut().views.get_mut(view_index);
         view.is_some_and(|view| view.drag_scroll_thumb(bar, start_offset, shift_px))
     }
@@ -3775,9 +3777,9 @@ impl Shell {
     }
 
     fn find_link_press(&self, index: usize, button: MouseButton) -> Option<LinkPress> {
-        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
         let solver = self.view(index).solver();
-        let (hot, target) = solver.find_link_at(mouse_x, mouse_y)?;
+        let (hot, target) = solver.find_link_at(pointer_x, pointer_y)?;
         Some(LinkPress {
             view_index: index,
             id: solver.elements()[hot].id,
@@ -3791,9 +3793,9 @@ impl Shell {
             return false;
         };
         self.solve_view_hit_test(index);
-        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
         let solver = self.view(index).solver();
-        let hot_index = solver.find_hot_index(mouse_x, mouse_y);
+        let hot_index = solver.find_hot_index(pointer_x, pointer_y);
         if !solver.find_press_dismissals(hot_index).delivers {
             return false;
         }
@@ -4143,8 +4145,8 @@ impl Shell {
         if over_page.is_some() || self.open_popover.is_some() || matches!(self.mode, Mode::Dragging(_)) {
             return over_page;
         }
-        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-        let index = (self.tab()).find_view_at(self.body_rect, mouse_x, mouse_y)?;
+        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
+        let index = (self.tab()).find_view_at(self.body_rect, pointer_x, pointer_y)?;
         self.is_pointer_in_bar(index).then_some(index)
     }
 
@@ -4202,10 +4204,10 @@ impl Shell {
         self.release_guest_input();
         self.wheel_latch = None;
         // The shell keeps the trigger a press made quiet, as the tab under the pointer that switched the tabs
-        self.shell_tips.silence();
+        self.shell_tooltips.silence();
         for view in &mut self.tab_mut().views {
             view.finish_glides();
-            view.input.tips.clear();
+            view.input.tooltips.clear();
         }
         if let Mode::EditingAddress { edit, .. } = mem::replace(&mut self.mode, Mode::Idle) {
             self.tab_mut().address_draft = Some(edit);
@@ -4486,16 +4488,16 @@ impl Shell {
     // The tooltip of the element the keys moved the focus to starts its delay, as the pointer that comes onto it does
     fn track_focus_tooltip(&mut self, index: usize, id: u64) {
         let view = self.view(index);
-        let trigger = view.solver().find_focus_tip_trigger(id);
-        self.view_mut(index).input.tips.track(trigger, Instant::now());
+        let trigger = view.solver().find_focus_tooltip_trigger(id);
+        self.view_mut(index).input.tooltips.track(trigger, Instant::now());
     }
 
     // Closes the top layers of the View `index` that a press at the pointer closes, and returns whether the press reaches
     // the element under it. A field or a focus inside a closed layer leaves it first, so its edit goes out with the close
     fn dismiss_layers_on_press(&mut self, index: usize) -> bool {
-        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
         let solver = self.view(index).solver();
-        let hot_index = solver.find_hot_index(mouse_x, mouse_y);
+        let hot_index = solver.find_hot_index(pointer_x, pointer_y);
         let PressDismissals { layers, delivers } = solver.find_press_dismissals(hot_index);
         if !layers.is_empty() {
             self.leave_closed_layers(index, &layers);
@@ -4541,7 +4543,7 @@ impl Shell {
         let view = self.view(index);
         let solver = view.solver();
         let field_id = view.input.field_edit.as_ref().map_or(0, |field| field.id);
-        let holds = |id: u64| id != 0 && solver.layers_hold(layers, id);
+        let holds = |id: u64| id != 0 && solver.has_element_in_layers(layers, id);
         let leaves_field = holds(field_id);
         let leaves_focus = holds(view.input.keyboard_focus);
         if leaves_field {
@@ -4556,58 +4558,62 @@ impl Shell {
     }
 
     // Whether the last solve of the shell or of a View of the active tab drew a tooltip
-    fn is_tip_drawn(&self) -> bool {
-        self.cut_tip_anchor.is_some()
-            || self.shell_solver.has_shown_tip()
-            || (self.tab().views.iter()).any(|view| view.solver().has_shown_tip())
+    fn is_tooltip_drawn(&self) -> bool {
+        self.cut_tooltip_anchor.is_some()
+            || self.shell_solver.has_shown_tooltip()
+            || (self.tab().views.iter()).any(|view| view.solver().has_shown_tooltip())
     }
 
     // Takes the triggers under the pointer for the tooltips of the shell and of the View under it. The in-place tooltip of a
     // cut text lies in the frame of the shell and belongs to the View, so it is no trigger of the shell
     fn track_tooltips(&mut self, now: Instant, shell_hot_id: u64) -> bool {
-        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-        let has_pointer = mouse_x >= 0 && mouse_y >= 0 && !matches!(self.mode, Mode::Captured(_) | Mode::Dragging(_));
-        let cut_tip_anchor = self.cut_tip_anchor;
+        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
+        let has_pointer =
+            pointer_x >= 0 && pointer_y >= 0 && !matches!(self.mode, Mode::Captured(_) | Mode::Dragging(_));
+        let cut_tooltip_anchor = self.cut_tooltip_anchor;
         let found = if has_pointer {
-            (self.shell_solver).find_tip_trigger(mouse_x, mouse_y, &mut self.fonts.metrics)
+            (self.shell_solver).find_tooltip_trigger(pointer_x, pointer_y, &mut self.fonts.metrics)
         } else {
             None
         };
         // The pointer on the whole text of a cut text keeps its tooltip, the part past the cut text included
-        let is_on_cut_tip = found.is_some_and(|trigger| Some(trigger.index) == cut_tip_anchor);
-        let shell_trigger = found.filter(|_| !is_on_cut_tip).and_then(|trigger| {
-            let tip = self.bar_tips.iter().find(|tip| tip.index == trigger.index)?;
-            Some(TipTrigger {
-                index: tip.index,
-                id: tip.id,
+        let is_on_cut_tooltip = found.is_some_and(|trigger| Some(trigger.index) == cut_tooltip_anchor);
+        let shell_trigger = found.filter(|_| !is_on_cut_tooltip).and_then(|trigger| {
+            let tooltip = self
+                .bar_tooltips
+                .iter()
+                .find(|tooltip| tooltip.index == trigger.index)?;
+            Some(TooltipTrigger {
+                index: tooltip.index,
+                id: tooltip.id,
                 is_cut_text: false,
             })
         });
-        let pointer_view = if has_pointer && shell_trigger.is_none() && !is_on_cut_tip {
+        let pointer_view = if has_pointer && shell_trigger.is_none() && !is_on_cut_tooltip {
             self.find_pointer_view(shell_hot_id)
         } else {
             None
         };
-        let mut changed = self.shell_tips.track(shell_trigger, now);
+        let mut changed = self.shell_tooltips.track(shell_trigger, now);
         for index in 0..self.tab().views.len() {
-            let shown = self.view(index).input.tips.shown();
-            let trigger = if is_on_cut_tip {
+            let shown = self.view(index).input.tooltips.shown();
+            let trigger = if is_on_cut_tooltip {
                 shown.filter(|trigger| trigger.is_cut_text)
             } else if pointer_view == Some(index) {
                 let (view, fonts) = self.view_with_fonts(index);
-                (view.solver()).find_tip_trigger(mouse_x, mouse_y, &mut fonts.metrics)
+                (view.solver()).find_tooltip_trigger(pointer_x, pointer_y, &mut fonts.metrics)
             } else {
                 None
             };
-            changed |= self.view_mut(index).input.tips.track(trigger, now);
+            changed |= self.view_mut(index).input.tooltips.track(trigger, now);
         }
         changed
     }
 
     fn advance_tooltips(&mut self, now: Instant) -> bool {
-        let mut changed = self.shell_tips.advance(now);
+        let mut changed = self.shell_tooltips.advance(now);
         for view in &mut self.tab_mut().views {
-            changed |= view.input.tips.advance(now);
+            changed |= view.input.tooltips.advance(now);
         }
         if changed {
             self.input.pending_shell_change = true;
@@ -4616,9 +4622,9 @@ impl Shell {
     }
 
     fn silence_tooltips(&mut self) -> bool {
-        let mut changed = self.shell_tips.silence();
+        let mut changed = self.shell_tooltips.silence();
         for view in &mut self.tab_mut().views {
-            changed |= view.input.tips.silence();
+            changed |= view.input.tooltips.silence();
         }
         changed
     }
@@ -4791,8 +4797,8 @@ impl Shell {
         let unit = pressed_unit.unwrap_or(edit.selection_unit());
         let Some(byte) = self.shell_solver.hit_test_input_byte(
             address,
-            self.input.mouse_x.into(),
-            self.input.mouse_y.into(),
+            self.input.pointer_x.into(),
+            self.input.pointer_y.into(),
             unit != TextUnit::Char,
             &mut self.fonts.metrics,
         ) else {
@@ -4815,13 +4821,13 @@ impl Shell {
             },
             None => &self.shell_solver,
         };
-        let mouse_x = i32::from(self.input.mouse_x);
-        let mouse_y = i32::from(self.input.mouse_y);
+        let pointer_x = i32::from(self.input.pointer_x);
+        let pointer_y = i32::from(self.input.pointer_y);
         let extends_selection = origin.is_some();
         let picks_glyph_cell = unit != TextUnit::Char;
         let Some(hit) = solver.hit_test_text_pos(
-            mouse_x,
-            mouse_y,
+            pointer_x,
+            pointer_y,
             extends_selection,
             picks_glyph_cell,
             &mut self.fonts.metrics,
@@ -4944,18 +4950,18 @@ impl Shell {
         if self.open_popover.is_some() {
             return None;
         }
-        let mouse_x = i32::from(self.input.mouse_x);
-        let mouse_y = i32::from(self.input.mouse_y);
+        let pointer_x = i32::from(self.input.pointer_x);
+        let pointer_y = i32::from(self.input.pointer_y);
         let tab = self.tab();
         let panes = tab.calculate_pane_rects(self.body_rect);
-        let index = if (0..self.body_rect.min_y).contains(&mouse_y) {
+        let index = if (0..self.body_rect.min_y).contains(&pointer_y) {
             panes
                 .iter()
                 .take(tab.views.len())
-                .position(|pane| pane.min_y == self.body_rect.min_y && (pane.min_x..pane.max_x).contains(&mouse_x))?
+                .position(|pane| pane.min_y == self.body_rect.min_y && (pane.min_x..pane.max_x).contains(&pointer_x))?
         } else {
             let index = self.find_pointer_view(self.find_shell_hot_id())?;
-            if mouse_y >= panes[index].min_y + self.to_device(REVEAL_ZONE_PX) {
+            if pointer_y >= panes[index].min_y + self.to_device(REVEAL_ZONE_PX) {
                 return None;
             }
             index
@@ -5031,9 +5037,9 @@ impl Shell {
                 None => return false,
             },
         };
-        let [mouse_x, mouse_y] = [self.input.mouse_x.into(), self.input.mouse_y.into()];
+        let [pointer_x, pointer_y] = [self.input.pointer_x.into(), self.input.pointer_y.into()];
         shell_clicked_id == anchor
-            || (self.shell_solver.find_hot_index(mouse_x, mouse_y))
+            || (self.shell_solver.find_hot_index(pointer_x, pointer_y))
                 .is_some_and(|index| self.shell_solver.find_layer_anchor_id(index) == anchor)
     }
 
@@ -5045,16 +5051,16 @@ impl Shell {
             max_y: pane.min_y + self.to_device(BAR_HEIGHT),
             ..pane
         };
-        bar.contains(self.input.mouse_x.into(), self.input.mouse_y.into())
+        bar.contains(self.input.pointer_x.into(), self.input.pointer_y.into())
     }
 
     fn has_hover_changed(&self, shell_hot_id: u64) -> bool {
         let pointer_view = self.find_pointer_view(shell_hot_id);
-        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
         // The address preview moves to the right while the pointer is inside its box at the left, and the pointer
         // can enter that box over the same element, so the frame is asked on that crossing too
         let has_preview_side_changed = (self.shown_address_preview.as_ref())
-            .is_some_and(|preview| preview.left_rect.contains(mouse_x, mouse_y) != preview.is_right);
+            .is_some_and(|preview| preview.left_rect.contains(pointer_x, pointer_y) != preview.is_right);
         has_preview_side_changed
             || shell_hot_id != self.shell_hot_id
             || pointer_view != self.pointer_view
@@ -5067,26 +5073,28 @@ impl Shell {
                 // @INVARIANT A frame is asked when the element under the pointer is no longer the one the
                 // pane was painted with, whatever the guest was last told
                 let hot_index = (pointer_view == Some(index))
-                    .then(|| view.find_hot_index(self.input.mouse_x.into(), self.input.mouse_y.into()))
+                    .then(|| view.find_hot_index(self.input.pointer_x.into(), self.input.pointer_y.into()))
                     .flatten();
                 hot_index != view.solved_hot_index()
             })
     }
 
     fn find_hot_cursor(&self, shell_hot_id: u64, pointer_view: Option<usize>) -> u8 {
-        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-        let shell_cursor = self.shell_solver.find_cursor_at(mouse_x, mouse_y);
+        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
+        let shell_cursor = self.shell_solver.find_cursor_at(pointer_x, pointer_y);
         if shell_cursor != CURSOR_AUTO {
             return shell_cursor;
         }
         if shell_hot_id != 0 {
             return CURSOR_AUTO;
         }
-        pointer_view.map_or(CURSOR_AUTO, |index| self.view(index).find_cursor_at(mouse_x, mouse_y))
+        pointer_view.map_or(CURSOR_AUTO, |index| {
+            self.view(index).find_cursor_at(pointer_x, pointer_y)
+        })
     }
 
-    fn find_drag_cursor(&self, index: usize, mouse_x: i32, mouse_y: i32) -> CursorIcon {
-        match self.view(index).find_cursor_at(mouse_x, mouse_y) {
+    fn find_drag_cursor(&self, index: usize, pointer_x: i32, pointer_y: i32) -> CursorIcon {
+        match self.view(index).find_cursor_at(pointer_x, pointer_y) {
             CURSOR_AUTO => self.shown_cursor,
             cursor => map_cursor_icon(cursor),
         }
@@ -5094,7 +5102,7 @@ impl Shell {
 
     fn find_shell_hot_id(&self) -> u64 {
         self.shell_solver
-            .hit_test(self.input.mouse_x.into(), self.input.mouse_y.into())
+            .hit_test(self.input.pointer_x.into(), self.input.pointer_y.into())
     }
 
     fn find_pointer_view(&self, shell_hot_id: u64) -> Option<usize> {
@@ -5105,19 +5113,19 @@ impl Shell {
             || matches!(
                 self.mode,
                 Mode::Dragging(
-                    Drag::Divider(_) | Drag::Scrollbar { .. } | Drag::ScrollbarTrack { .. } | Drag::Autoscroll { .. }
+                    Drag::Divider(_) | Drag::Scrollbar { .. } | Drag::ScrollbarTrack { .. } | Drag::AutoScroll { .. }
                 )
             )
         {
             return None;
         }
         let index = self.find_view_under_pointer()?;
-        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
         let view = self.view(index);
         // @INVARIANT A View with no solve, after a new frame or a page built again, keeps the bar of its last solve, so the
         // guest never hovers the element under a bar before the solve finds the bar
         let is_on_bar = if view.solver().count_solved_nodes() > 0 {
-            view.find_scrollbar_at(mouse_x, mouse_y).is_some()
+            view.find_scrollbar_at(pointer_x, pointer_y).is_some()
         } else {
             view.input.scrolls.active_bar.is_some()
         };
@@ -5131,7 +5139,7 @@ impl Shell {
 
     fn find_view_under_pointer(&self) -> Option<usize> {
         self.tab()
-            .find_view_at(self.body_rect, self.input.mouse_x.into(), self.input.mouse_y.into())
+            .find_view_at(self.body_rect, self.input.pointer_x.into(), self.input.pointer_y.into())
     }
 
     // The bar, the banners, the dividers, the DevTools and the menu lie over the page, so a pointer on them reaches no band,
@@ -5141,8 +5149,8 @@ impl Shell {
             return None;
         }
         let index = self.find_view_under_pointer()?;
-        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-        self.view(index).find_scrollbar_at(mouse_x, mouse_y)
+        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
+        self.view(index).find_scrollbar_at(pointer_x, pointer_y)
     }
 
     // The scrollbar of the View `index` to draw wide on the boxes of its last solve, the one a drag holds or the one under
@@ -5186,7 +5194,7 @@ impl Shell {
             return [0; FRAME_HOVER_IDS];
         }
         self.view(index)
-            .find_hover_ids(self.input.mouse_x.into(), self.input.mouse_y.into())
+            .find_hover_ids(self.input.pointer_x.into(), self.input.pointer_y.into())
     }
 
     fn update_inspected_element(&mut self) -> bool {
@@ -5199,7 +5207,7 @@ impl Shell {
         let element_index = self
             .view(view_index)
             .solver()
-            .hit_test_index(self.input.mouse_x.into(), self.input.mouse_y.into());
+            .hit_test_index(self.input.pointer_x.into(), self.input.pointer_y.into());
         let found = element_index.map(|element_index| InspectedElement {
             serial: self.tab().serial,
             view_index,
@@ -5233,9 +5241,9 @@ impl Shell {
             Mode::Dragging(Drag::Scrollbar { .. } | Drag::ScrollbarTrack { .. } | Drag::ZoomSlider { .. }) => {
                 return CursorIcon::Default;
             }
-            Mode::Dragging(Drag::Autoscroll { bars, origin, .. }) => {
+            Mode::Dragging(Drag::AutoScroll { bars, origin, .. }) => {
                 let speed = self.calculate_middle_scroll_speed(origin);
-                return pick_autoscroll_cursor(bars, speed);
+                return pick_auto_scroll_cursor(bars, speed);
             }
             _ => self.shell_hot_id,
         };
@@ -5251,22 +5259,22 @@ impl Shell {
     }
 
     fn is_text_input_under_pointer(&self) -> bool {
-        let mouse_x = i32::from(self.input.mouse_x);
-        let mouse_y = i32::from(self.input.mouse_y);
-        self.shell_solver.is_text_input_at(mouse_x, mouse_y)
+        let pointer_x = i32::from(self.input.pointer_x);
+        let pointer_y = i32::from(self.input.pointer_y);
+        self.shell_solver.is_text_input_at(pointer_x, pointer_y)
             || self
                 .find_pointer_view(self.shell_hot_id)
-                .is_some_and(|index| self.view(index).solver().is_text_input_at(mouse_x, mouse_y))
+                .is_some_and(|index| self.view(index).solver().is_text_input_at(pointer_x, pointer_y))
     }
 
     fn release_capture(&mut self) -> bool {
         let Some(capture) = self.capture() else {
             return false;
         };
-        let [mouse_x, mouse_y] = capture.hidden_pointer.map(f64::from);
+        let [pointer_x, pointer_y] = capture.hidden_pointer.map(f64::from);
         self.release_guest_input();
         self.mode = Mode::Idle;
-        self.record_pointer(PhysicalPosition::new(mouse_x, mouse_y));
+        self.record_pointer(PhysicalPosition::new(pointer_x, pointer_y));
         true
     }
 
@@ -5433,7 +5441,7 @@ impl Shell {
         let wakes = capture.is_some() || is_guest_drag || action == POINTER_ACTION_DOWN;
         let [x, y] = match capture {
             Some(capture) => capture.hidden_pointer,
-            None => [self.input.mouse_x, self.input.mouse_y],
+            None => [self.input.pointer_x, self.input.pointer_y],
         };
         let scale_permille = self.view(index).scale_permille();
         let [x_subpx, y_subpx] = [(x, rect.min_x), (y, rect.min_y)].map(|(pointer, edge)| {
@@ -5484,22 +5492,22 @@ impl Shell {
         let scale_permille = view.scale_permille();
         let pointer = match self.find_view_capture(index) {
             Some(capture) => Some(capture.hidden_pointer),
-            None => has_pointer.then_some([self.input.mouse_x, self.input.mouse_y]),
+            None => has_pointer.then_some([self.input.pointer_x, self.input.pointer_y]),
         };
-        let [mouse_x, mouse_y] = pointer.map_or([NO_POINTER, NO_POINTER], |[x, y]| {
+        let [pointer_x, pointer_y] = pointer.map_or([NO_POINTER, NO_POINTER], |[x, y]| {
             [(x, view_rect.min_x), (y, view_rect.min_y)].map(|(pointer, edge)| {
                 let subpx = to_logical_subpx(i64::from(pointer) - i64::from(edge), scale_permille);
                 let px = subpx.div_euclid(SUBPX_PER_UNIT.into());
                 px.clamp(i16::MIN.into(), i16::MAX.into()) as i16
             })
         });
-        let [viewport_w, viewport_h] = calculate_logical_viewport(view_rect, scale_permille);
+        let [viewport_width, viewport_height] = calculate_logical_viewport(view_rect, scale_permille);
         FrameContext {
-            viewport_w,
-            viewport_h,
+            viewport_width,
+            viewport_height,
             scale_permille,
-            mouse_x,
-            mouse_y,
+            pointer_x,
+            pointer_y,
             pressed_id: view.input.pressed_id,
             hover_ids: view.input.hover_ids,
             clicked_id,
@@ -5565,7 +5573,7 @@ enum Drag {
         view_index: usize,
         id: u64,
     },
-    Autoscroll {
+    AutoScroll {
         view_index: usize,
         bars: [Option<Scrollbar>; 2],
         origin: [i16; 2],
@@ -5592,8 +5600,8 @@ fn turn_wheel_sideways(delta: MouseScrollDelta) -> MouseScrollDelta {
     }
 }
 
-// The cursor of an autoscroll points where the container moves on the axes of `bars`, and at rest shows those axes
-fn pick_autoscroll_cursor(bars: [Option<Scrollbar>; 2], speed: [f64; 2]) -> CursorIcon {
+// The cursor of an auto_scroll points where the container moves on the axes of `bars`, and at rest shows those axes
+fn pick_auto_scroll_cursor(bars: [Option<Scrollbar>; 2], speed: [f64; 2]) -> CursorIcon {
     let sign = |axis: usize| match bars[axis] {
         Some(_) if speed[axis] < 0.0 => -1,
         Some(_) if speed[axis] > 0.0 => 1,
@@ -5653,7 +5661,7 @@ impl ClickSeries {
     }
 }
 
-// The speed of an autoscroll on each axis it moves, with the container it moves there, or the text input with focus
+// The speed of an auto_scroll on each axis it moves, with the container it moves there, or the text input with focus
 #[derive(Copy, Clone)]
 struct ScrollVelocity {
     view_index: usize,
@@ -5661,7 +5669,7 @@ struct ScrollVelocity {
     scrolls_field: bool,
 }
 
-// The bar an autoscroll moves on one axis, and its speed there in device pixels a second
+// The bar an auto_scroll moves on one axis, and its speed there in device pixels a second
 #[derive(Copy, Clone)]
 struct AxisVelocity {
     bar: Scrollbar,
@@ -5678,8 +5686,8 @@ struct WheelLatch {
 
 #[rustfmt::skip]
 struct WindowInput {
-    mouse_x              : i16,
-    mouse_y              : i16,
+    pointer_x            : i16,
+    pointer_y            : i16,
     pressed_shell_id     : u64,
     pending_shell_change : bool,
     pending_drop         : bool,

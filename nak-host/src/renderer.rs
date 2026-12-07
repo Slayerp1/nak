@@ -150,13 +150,13 @@ pub enum FrameStart<'a> {
 
 #[rustfmt::skip]
 pub struct FrameSlot<'a> {
-    pub primitives  : &'a mut [GpuPrimitive],
-    pub glyph_pages : &'a mut [u8],
-    pub images      : &'a mut ImageTable,
-    pub staging     : &'a mut [u8],
-    pub viewport_w  : u32,
-    pub viewport_h  : u32,
-    pub frame       : u64,
+    pub primitives      : &'a mut [GpuPrimitive],
+    pub glyph_pages     : &'a mut [u8],
+    pub images          : &'a mut ImageTable,
+    pub staging         : &'a mut [u8],
+    pub viewport_width  : u32,
+    pub viewport_height : u32,
+    pub frame           : u64,
 }
 
 #[rustfmt::skip]
@@ -420,8 +420,8 @@ impl VulkanBase {
             glyph_pages,
             images: table,
             staging: open_staging_slot(staging, slot),
-            viewport_w: extent.width,
-            viewport_h: extent.height,
+            viewport_width: extent.width,
+            viewport_height: extent.height,
             frame,
         }
     }

@@ -264,14 +264,14 @@ fn a_picture_in_the_decode_margin_decodes_and_uploads_before_it_shows_and_draws_
         let build_frame = |scroller_height: u16| {
             let scroller = UiElement {
                 id: 1,
-                parent_idx: 0,
+                parent_index: 0,
                 layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
                 width: 40,
                 height: scroller_height,
                 ..UiElement::default()
             };
             let picture = |start| UiElement {
-                parent_idx: 1,
+                parent_index: 1,
                 width: 40,
                 height: 40,
                 ..build_encoded_picture(start, PNG)
@@ -384,15 +384,15 @@ fn twenty_keys_of_a_picture_of_11585_by_11585_ask_for_levels_whose_chains_stay_u
     let record = build_image_record(0, 0, IMAGE_FIT_NONE);
     frames.frame_bytes_used = frames.arena.write_ext_table(&record);
     let row = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: CONTAINER_ROW,
         ..UiElement::default()
     };
     let keys = (0..20).map(|longer| UiElement {
-        parent_idx: 1,
+        parent_index: 1,
         width: 20,
         height: 20,
-        ext_idx: 1,
+        ext_index: 1,
         text_len: huge.len() as u32 + longer,
         ..build_encoded_picture(heap, &huge)
     });

@@ -231,11 +231,11 @@ impl UdpPort {
     }
 }
 
-pub fn event_runs_read(event: &Event) -> bool {
+pub fn is_read_event(event: &Event) -> bool {
     event.is_readable() || event.is_read_closed() || event.is_error()
 }
 
-pub fn event_runs_write(event: &Event) -> bool {
+pub fn is_write_event(event: &Event) -> bool {
     event.is_writable() || event.is_write_closed() || event.is_error()
 }
 

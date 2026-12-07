@@ -245,8 +245,8 @@ impl RecordFramer {
         let mut completed_record = false;
         while !bytes.is_empty() {
             if (self.header_len as usize) < TLS_RECORD_HEADER_SIZE {
-                let idx = self.header_len as usize;
-                self.header[idx] = bytes[0];
+                let index = self.header_len as usize;
+                self.header[index] = bytes[0];
                 self.header_len += 1;
                 bytes = &bytes[1..];
                 if (self.header_len as usize) == TLS_RECORD_HEADER_SIZE {

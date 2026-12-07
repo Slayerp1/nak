@@ -76,8 +76,8 @@ pub fn write_args(op: u16, args: fmt::Arguments<'_>) {
 #[doc(hidden)]
 pub fn write_panic() {
     // @SAFETY A guest runs on one thread, and the panic handler stops the frame after this returns
-    let ctx = unsafe { (&raw const FRAME_CONTEXT).read() };
-    if ctx.is_null() {
+    let context = unsafe { (&raw const FRAME_CONTEXT).read() };
+    if context.is_null() {
         return;
     }
     let panic_line = Sqe {
@@ -86,8 +86,8 @@ pub fn write_panic() {
         path_len: PANIC_LINE.len() as u32,
         ..Sqe::default()
     };
-    // @SAFETY A guest runs on one thread, `ctx` is the FrameContext `run_frame` stored for this frame, which `render`
-    // does not borrow, and the hook of `net` writes inside `SQE_BUF`
+    // @SAFETY A guest runs on one thread, `context` is the FrameContext `run_frame` stored for this frame, which
+    // `render` does not borrow, and the hook of `net` writes inside `SQE_BUF`
     unsafe {
         let [sqe_offset, sqe_count] = match (&raw const net::PANIC_SUBMIT).read() {
             Some(submit_panic_lines) => match take_dropped_note() {
@@ -99,8 +99,8 @@ pub fn write_panic() {
                 [(&raw const PANIC_SQE).addr() as u32, 1]
             }
         };
-        (*ctx).sqe_offset = sqe_offset;
-        (*ctx).sqe_count = sqe_count as u16;
+        (*context).sqe_offset = sqe_offset;
+        (*context).sqe_count = sqe_count as u16;
     }
 }
 

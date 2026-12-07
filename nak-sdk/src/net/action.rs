@@ -124,8 +124,8 @@ impl Action {
         (slot.state == STATE_ENDED).then(|| read_payload(&slot, HOLDS_ERROR_BODY))?
     }
 
-    /// Computes the [`ButtonState`] for `Ui::button_with_state` (`Busy` after 150 ms in flight, `Success` for 1.5 s after
-    /// an `Ok` response, and `Ready` otherwise) and schedules each timed transition on `ui`.
+    /// Computes the [`ButtonState`] for `Ui::button_with_state` (`Busy` after 150 ms in flight, `Success` for 1.5 s
+    /// after an `Ok` response, and `Ready` otherwise) and schedules each timed transition on `ui`.
     pub fn button_state(&self, ui: &mut Ui) -> ButtonState {
         let Some(index) = self.find() else {
             return ButtonState::Ready;

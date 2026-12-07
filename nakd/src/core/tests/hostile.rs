@@ -179,8 +179,8 @@ fn catalog_responses_count_only_their_packet_records_while_static_chunks_count_i
         if batch == 1 {
             harness.now += HANDSHAKE_WINDOW;
         }
-        for idx in 0..32u16 {
-            let port = 52_810 + batch * 32 + idx;
+        for index in 0..32u16 {
+            let port = 52_810 + batch * 32 + index;
             let mut client = harness.connect_tcp_at(SocketAddr::new(attacker_ip, port)).unwrap();
             for _ in 0..MUX_MAX_STREAMS {
                 client.link.mux_mut().open_stream(open_large.clone(), 0, true).unwrap();
@@ -668,11 +668,11 @@ fn handshake_5s_and_slowloris_10s_header_timeouts_close_stalled_quic_and_tcp_con
 
     for step_secs in [4u64, 8] {
         slow_harness.now = start + Duration::from_secs(step_secs);
-        let idx = step_secs as usize / 4;
+        let index = step_secs as usize / 4;
         slow_quic
             .connection
             .send_stream(stream)
-            .write(&full_open[idx..idx + 1])
+            .write(&full_open[index..index + 1])
             .unwrap();
         slow_harness.pump_quic(&mut slow_quic);
         slow_harness.core.handle_timeout(slow_harness.now);
@@ -716,23 +716,24 @@ fn handshake_5s_and_slowloris_10s_header_timeouts_close_stalled_quic_and_tcp_con
     for step_secs in [4u64, 8] {
         let tick = tcp_start + Duration::from_secs(step_secs);
         slow_harness.now = tick;
-        let idx = step_secs as usize / 4;
-        slow_tcp_exchange
-            .link
-            .mux_mut()
-            .send_data(mux_stream, Bytes::copy_from_slice(&full_open[idx..idx + 1]), false);
+        let index = step_secs as usize / 4;
+        slow_tcp_exchange.link.mux_mut().send_data(
+            mux_stream,
+            Bytes::copy_from_slice(&full_open[index..index + 1]),
+            false,
+        );
         slow_harness.pump_tcp(&mut slow_tcp_exchange);
 
         push_raw_tls(
             &mut slow_harness.core,
             slow_frame_id,
             &mut slow_frame_tls,
-            &raw_mux_header[idx..idx + 1],
+            &raw_mux_header[index..index + 1],
             tick,
         );
         slow_harness
             .core
-            .handle_link_bytes(slow_record_id, &raw_tls_record[idx..idx + 1], tick);
+            .handle_link_bytes(slow_record_id, &raw_tls_record[index..index + 1], tick);
 
         slow_harness.core.handle_timeout(tick);
         assert!(slow_harness.core.links.contains_key(&slow_tcp_exchange.id));
@@ -888,7 +889,7 @@ fn the_first_summary_prints_at_once_a_rollup_after_60s_and_the_first_one_after_a
 }
 
 #[test]
-fn static_dir_four_layer_path_and_key_hardening_rejects_traversal_devices_symlinks_keys_and_oversized_files() {
+fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_symlinks_keys_and_oversized_files() {
     let dir = TempDir::create("static-hardening");
     let outside = TempDir::create("static-outside");
     outside.write("secret.txt", b"outside-root");
@@ -953,12 +954,12 @@ fn static_dir_four_layer_path_and_key_hardening_rejects_traversal_devices_symlin
     };
     let keys_unused = TempDir::create("static-hardening-unused");
     let mut harness = Harness::from_options(dir, keys_unused, &options, index, Router::new());
-    assert_eq!(harness.static_dir.max_file_len, MAX_RESPONSE_BYTES);
-    harness.static_dir = Arc::new(harness.static_dir.with_max_file_len(TEST_STATIC_CAP));
+    assert_eq!(harness.static_files.max_file_len, MAX_RESPONSE_BYTES);
+    harness.static_files = Arc::new(harness.static_files.with_max_file_len(TEST_STATIC_CAP));
 
     let guard_ok = harness.core.shared().try_acquire_file(None).unwrap();
     let exact = harness
-        .static_dir
+        .static_files
         .open_and_read_first("", "/boundary.bin", guard_ok)
         .unwrap();
     assert_eq!(exact.total_len, TEST_STATIC_CAP);
@@ -1114,7 +1115,7 @@ fn static_dir_four_layer_path_and_key_hardening_rejects_traversal_devices_symlin
         let unlinked_guard = harness.core.shared().try_acquire_file(None).unwrap();
         assert_eq!(
             symlink_key_site
-                .static_dir
+                .static_files
                 .open_and_read_first("", "/seed.bin", unlinked_guard)
                 .err(),
             Some(StaticOpenError::NotFound)
@@ -1142,7 +1143,7 @@ fn static_dir_four_layer_path_and_key_hardening_rejects_traversal_devices_symlin
         );
     }
 
-    // Production StaticDir excludes the server seed while keeping the delegation certificate public
+    // Production StaticFiles excludes the server seed while keeping the delegation certificate public
     let prod_dir = TempDir::create("static-prod-keys");
     prod_dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
     let cert_bytes = build_delegation(
@@ -1173,7 +1174,7 @@ fn static_dir_four_layer_path_and_key_hardening_rejects_traversal_devices_symlin
     let prod_guard = harness.core.shared().try_acquire_file(None).unwrap();
     assert!(
         prod_site
-            .static_dir
+            .static_files
             .open_and_read_first("", "/delegation.der", prod_guard)
             .is_ok()
     );
@@ -1198,7 +1199,7 @@ fn static_dir_four_layer_path_and_key_hardening_rejects_traversal_devices_symlin
             let g = harness.core.shared().try_acquire_file(None).unwrap();
             assert_eq!(
                 prod_site
-                    .static_dir
+                    .static_files
                     .open_and_read_first("", "/server_hard.bin", g)
                     .err(),
                 Some(StaticOpenError::NotFound)
@@ -1638,13 +1639,13 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
     // Seven additional IPs fill the remaining 896 slots (total 1024), pausing an honest 9th IP behind hog_b
     let mut other_hogs = Vec::with_capacity(7);
     let mut first_other_sid = 0u32;
-    for idx in 0..7u8 {
+    for index in 0..7u8 {
         let mut client = harness
-            .connect_tcp_at(ipv4_client(81 + idx, 58_210 + u16::from(idx)))
+            .connect_tcp_at(ipv4_client(81 + index, 58_210 + u16::from(index)))
             .unwrap();
         for stream_num in 0..MUX_MAX_STREAMS {
             let sid = client.link.mux_mut().open_stream(query_big.clone(), 0, true).unwrap();
-            if idx == 0 && stream_num == 0 {
+            if index == 0 && stream_num == 0 {
                 first_other_sid = sid;
             }
         }
@@ -1665,15 +1666,15 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
     assert!(harness.pump_tcp(&mut waiting_honest).is_empty());
 
     // 160 transient TCP connections churning while open_files == 1024 compact JobQueues paused_opens
-    for conn_idx in 0..160u16 {
+    for conn_index in 0..160u16 {
         let addr = SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(
                 10,
                 40,
-                (conn_idx / 200) as u8,
-                (conn_idx % 200 + 1) as u8,
+                (conn_index / 200) as u8,
+                (conn_index % 200 + 1) as u8,
             )),
-            58_400 + conn_idx,
+            58_400 + conn_index,
         );
         let mut transient = harness.connect_tcp_at(addr).unwrap();
         transient
@@ -1736,8 +1737,8 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
     let mut hog_waiter = harness.connect_quic_at(quic_cfg.clone(), SocketAddr::new(mem_hog_ip, 58_599));
     let query_three_mb = build_request(WIRE_OP_QUERY, b"", b"/three_mb.bin", b"", 0);
     let mut mem_hogs = Vec::with_capacity(9);
-    for idx in 0..9u16 {
-        let mut client = harness.connect_quic_at(quic_cfg.clone(), SocketAddr::new(mem_hog_ip, 58_600 + idx));
+    for index in 0..9u16 {
+        let mut client = harness.connect_quic_at(quic_cfg.clone(), SocketAddr::new(mem_hog_ip, 58_600 + index));
         for _ in 0..4 {
             client.write(&query_three_mb, true);
         }
@@ -1793,8 +1794,8 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
     let early_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 130));
     let early_cfg_a = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
     let early_cfg_b = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
-    for (idx, cfg) in [early_cfg_a.clone(), early_cfg_b.clone()].into_iter().enumerate() {
-        let mut warm = harness.connect_quic_at(cfg, SocketAddr::new(early_ip, 58_710 + idx as u16));
+    for (index, cfg) in [early_cfg_a.clone(), early_cfg_b.clone()].into_iter().enumerate() {
+        let mut warm = harness.connect_quic_at(cfg, SocketAddr::new(early_ip, 58_710 + index as u16));
         warm.connection.close(harness.now, VarInt::from_u32(0), Bytes::new());
         harness.pump_quic(&mut warm);
     }
@@ -1824,9 +1825,9 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
         ..ServerLimits::default()
     });
     let mut banked_configs = Vec::with_capacity(4);
-    for idx in 0..4u16 {
+    for index in 0..4u16 {
         let cfg = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
-        let mut warm = quarter_harness.connect_quic_at(cfg.clone(), ipv4_client(140, 58_750 + idx));
+        let mut warm = quarter_harness.connect_quic_at(cfg.clone(), ipv4_client(140, 58_750 + index));
         warm.connection
             .close(quarter_harness.now, VarInt::from_u32(0), Bytes::new());
         quarter_harness.pump_quic(&mut warm);
@@ -1839,8 +1840,8 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
     assert_eq!(quarter_harness.core.shared().active_connections(), 0);
 
     let mut banked_clients = Vec::with_capacity(4);
-    for (idx, cfg) in banked_configs.into_iter().enumerate() {
-        let mut client = quarter_harness.start_quic_at(cfg, ipv4_client(140, 58_760 + idx as u16));
+    for (index, cfg) in banked_configs.into_iter().enumerate() {
+        let mut client = quarter_harness.start_quic_at(cfg, ipv4_client(140, 58_760 + index as u16));
         send_client_flight(&mut quarter_harness.core, &mut client, quarter_harness.now);
         let _ = drain_server_flight(&mut quarter_harness.core, quarter_harness.now);
         banked_clients.push(client);
@@ -1994,7 +1995,7 @@ fn paused_reads_dispatch_ahead_of_paused_opens_when_memory_recovers() {
 
     blocker_tcp.link.mux_mut().stop_recv(block_b, ERR_CANCELLED);
     mem_harness.pump_tcp(&mut blocker_tcp);
-    let first_done = first_job.execute(&mem_harness.static_dir);
+    let first_done = first_job.execute(&mem_harness.static_files);
     mem_harness.core.handle_completion(first_done, mem_harness.now);
 
     mem_harness.hold_jobs = false;
@@ -2141,10 +2142,10 @@ fn endpoint_reply_queue_caps_at_512_and_alternates_fairly_with_ready_connections
     let mut live = harness.connect_quic_at(config.clone(), ipv4_client(210, 59_000));
 
     let mut half_open = Vec::with_capacity(RETRY_THRESHOLD);
-    for idx in 0..RETRY_THRESHOLD {
+    for index in 0..RETRY_THRESHOLD {
         let addr = SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(10, 90, (idx / 200) as u8, (idx % 200 + 1) as u8)),
-            59_100 + idx as u16,
+            IpAddr::V4(Ipv4Addr::new(10, 90, (index / 200) as u8, (index % 200 + 1) as u8)),
+            59_100 + index as u16,
         );
         let mut cold = harness.start_quic_at(config.clone(), addr);
         send_client_flight(&mut harness.core, &mut cold, harness.now);
@@ -2156,10 +2157,10 @@ fn endpoint_reply_queue_caps_at_512_and_alternates_fairly_with_ready_connections
     // Queue a multi-packet response on live alongside 600 unvalidated Initials that trigger Retry
     live.write(&build_open(b"/large", 0), true);
     send_client_flight(&mut harness.core, &mut live, harness.now);
-    for idx in 0..600u16 {
+    for index in 0..600u16 {
         let addr = SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(10, 91, (idx / 200) as u8, (idx % 200 + 1) as u8)),
-            59_300 + idx,
+            IpAddr::V4(Ipv4Addr::new(10, 91, (index / 200) as u8, (index % 200 + 1) as u8)),
+            59_300 + index,
         );
         let mut flood = harness.start_quic_at(config.clone(), addr);
         send_client_flight(&mut harness.core, &mut flood, harness.now);

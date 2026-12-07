@@ -31,7 +31,7 @@ use super::*;
 use crate::limits::{CounterSnapshot, UpstreamSlot};
 use crate::router::install_panic_hook;
 use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
-use crate::static_files::{STATIC_CHUNK_SIZE, StaticDir};
+use crate::static_files::{STATIC_CHUNK_SIZE, StaticFiles};
 use crate::test_support::{
     PUBLISHER_KEY, TEST_IO_WORKERS, TempDir, build_image, build_large_image, build_open, build_request, build_symbols,
     build_test_sizing, build_test_sizing_for, mark_early,
@@ -825,7 +825,7 @@ fn stale_disk_completion_after_quic_handle_reuse_does_not_corrupt_new_connection
 }
 
 #[test]
-fn static_dir_serves_multi_chunk_empty_early_data_and_single_file_assets_while_isolating_roots() {
+fn static_files_serve_multi_chunk_empty_early_data_and_single_file_assets_while_isolating_roots() {
     let banner: Vec<u8> = (0..(200 * 1024)).map(|i| (i * 7 + 3) as u8).collect();
     let clip: Vec<u8> = (0..(150 * 1024)).map(|i| (i * 11 + 5) as u8).collect();
 
@@ -1014,19 +1014,19 @@ enum Reply {
 
 #[rustfmt::skip]
 struct Harness {
-    dir        : TempDir,
-    _keys      : TempDir,
-    configs    : ServerConfigs,
-    static_dir : Arc<StaticDir>,
-    core       : ServerCore,
-    catalog    : Arc<Catalog>,
-    index      : Vec<u8>,
-    now        : Instant,
-    hold_jobs  : bool,
-    bridge     : Option<Box<parity::GatewayBridge>>,
-    ready      : CompletionSender,
-    ready_rx   : Receiver<Completion>,
-    _poll      : Poll,
+    dir          : TempDir,
+    _keys        : TempDir,
+    configs      : ServerConfigs,
+    static_files : Arc<StaticFiles>,
+    core         : ServerCore,
+    catalog      : Arc<Catalog>,
+    index        : Vec<u8>,
+    now          : Instant,
+    hold_jobs    : bool,
+    bridge       : Option<Box<parity::GatewayBridge>>,
+    ready        : CompletionSender,
+    ready_rx     : Receiver<Completion>,
+    _poll        : Poll,
 }
 
 impl Harness {
@@ -1119,7 +1119,7 @@ impl Harness {
             dir,
             _keys: keys,
             configs,
-            static_dir: site.static_dir.clone(),
+            static_files: site.static_files.clone(),
             catalog: site.catalog.clone(),
             core,
             index,
@@ -1142,7 +1142,7 @@ impl Harness {
         let mut ran = false;
         loop {
             let completion = match self.core.poll_job() {
-                Some(Job::Disk(request)) => Some(request.execute(&self.static_dir)),
+                Some(Job::Disk(request)) => Some(request.execute(&self.static_files)),
                 Some(Job::Router(job)) => job.start().map(|job| job.run(self.now, &self.ready)),
                 None => match self.ready_rx.try_recv() {
                     Ok(completion) => Some(completion),

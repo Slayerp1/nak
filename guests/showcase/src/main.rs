@@ -358,8 +358,8 @@ const VIRTUAL_CARD_W: u16 = 260;
 const VIRTUAL_LIST_H: u16 = 300;
 const LONG_LIST: VirtualList = VirtualList {
     total: 100_000,
-    row_h: 40,
-    view_h: 2 * VIRTUAL_LIST_H as u32,
+    row_height: 40,
+    view_height: 2 * VIRTUAL_LIST_H as u32,
     row_id_name: "row",
 };
 
@@ -445,8 +445,8 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     }
     // One row from BAR_ONE_ROW_W, the sections on a second row down to BAR_TWO_ROWS_W, and a menu button below it.
     // Widening past BAR_TWO_ROWS_W closes the menu, since its sections are on the bar again.
-    let is_one_row = ui.viewport_w().at_least(BAR_ONE_ROW_W);
-    let is_two_rows = !is_one_row && ui.viewport_w().at_least(BAR_TWO_ROWS_W);
+    let is_one_row = ui.viewport_width().at_least(BAR_ONE_ROW_W);
+    let is_two_rows = !is_one_row && ui.viewport_width().at_least(BAR_TWO_ROWS_W);
     if is_one_row || is_two_rows {
         app.menu_open = false;
     }
@@ -538,8 +538,8 @@ fn open_context_menu(frame: &Frame, app: &mut App) {
     };
     for pointer in frame.events().iter().filter_map(|event| event.pointer()) {
         let point = [pointer.x_subpx, pointer.y_subpx].map(|subpx| subpx / SUBPX_PER_UNIT);
-        let is_inside = (area.x..area.x + area.w as i32).contains(&point[0])
-            && (area.y..area.y + area.h as i32).contains(&point[1]);
+        let is_inside = (area.x..area.x + area.width as i32).contains(&point[0])
+            && (area.y..area.y + area.height as i32).contains(&point[1]);
         if pointer.action == POINTER_ACTION_DOWN
             && pointer.button == POINTER_BUTTON_SECONDARY.trailing_zeros() as u8 + 1
             && is_inside
@@ -1209,11 +1209,11 @@ fn write_captioned(ui: &mut Ui, caption: &str, write_picture: impl FnOnce(&mut U
 }
 
 fn write_canvas(frame: &Frame, ui: &mut Ui, app: &mut App) {
-    let [view_w, view_h] = [ui.viewport_w().every_px(), ui.viewport_h().every_px()].map(u32::from);
+    let [view_w, view_h] = [ui.viewport_width().every_px(), ui.viewport_height().every_px()].map(u32::from);
     let size = frame.find_watch(CANVAS).map_or([1, 1], |entry| {
         [
-            entry.dev_inner_w.clamp(1, MAX_CANVAS_BUFFER_WIDTH),
-            entry.dev_inner_h.clamp(1, MAX_CANVAS_BUFFER_HEIGHT),
+            entry.dev_inner_width.clamp(1, MAX_CANVAS_BUFFER_WIDTH),
+            entry.dev_inner_height.clamp(1, MAX_CANVAS_BUFFER_HEIGHT),
         ]
     });
     if size != app.canvas_size {
@@ -1359,7 +1359,7 @@ fn write_scroll(ui: &mut Ui, app: &App) {
             let scroll_box = Style::new().expand_w().h(VIRTUAL_LIST_H).scroll_y();
             let scroll_box = scroll_box.bg(theme.bg).border(theme.border, 1);
             ui.container(scroll_box.id(VIRTUAL_BOX), |ui| {
-                let list = Style::new().virtual_list(rows.above_h, rows.below_h);
+                let list = Style::new().virtual_list(rows.above_height, rows.below_height);
                 ui.container(list.id(VIRTUAL_LIST), |ui| {
                     for number in rows.range() {
                         write_virtual_row(ui, row, number);

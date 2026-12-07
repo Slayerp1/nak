@@ -40,7 +40,7 @@ fn main() -> ExitCode {
             Ok(Reply::bytes(req.body().clone()))
         })
         .stream("/events", CONTENT_UTF8, move |_req, writer: StreamWriter| {
-            let _ = writer.try_send_msg("ready");
+            let _ = writer.try_send_message("ready");
             // Keep the writer alive to push later from any thread (dropping it sends FIN).
             subs.lock().unwrap().push(writer);
             Ok(())
@@ -53,7 +53,7 @@ fn main() -> ExitCode {
 
 * **Mounting and fallthrough:** Routes on the top `Router` serve `index.nak` (or a single `.nak` file target), while `.app("notes", sub)` mounts routes for `notes.nak` on the top `Router` only. Unmatched `QUERY` calls fall through to static files inside the served folder, while unmatched `ACTION` and `STREAM` calls answer `NotFound`. `ui.image_path` sends a `QUERY` that a matching `.query` route can answer (capped at `16 MiB` by `Reply`, against `512 MiB` from static files or an upstream).
 * **Route patterns and `Request`:** Patterns support static segments, named `:param` segments, and a trailing `/*rest` segment. Matching ranks static segments over named ones over `*rest`, with ties going to the route added first. Handlers inspect `Request` via `path()`, `param(name)`, `query_param(name)`, `peer_ip()`, `meta_get(key)`, `body()`, `content_type()`, and `is_0rtt()`, and answer with `Reply::text`, `Reply::bytes`, `Reply::new`, `Reply::with_code`, or `Reply::retry_1rtt()`. Call `.router_workers(n)` on the top `Router` to override the default router thread count (`available_parallelism` clamped to `2..=16`).
-* **Streams:** `StreamWriter` is `Send + Sync`, so a shared hub can store writers and push from any thread with `try_send_msg` (for `Stream::next_msg`) or `try_send_chunk` (for `Stream::next_chunk`). Dropping a `StreamWriter` finishes the stream with `FIN` once queued bytes drain. `SendError::Full` means the per-stream `512 KiB` queue is full, `SendError::Busy` means server memory is at its cap, `SendError::Oversized` means the item exceeds `512 KiB` (including the 4-byte length prefix for messages), and `SendError::Closed` (or `writer.is_closed()`) means the client disconnected or cancelled the stream.
+* **Streams:** `StreamWriter` is `Send + Sync`, so a shared hub can store writers and push from any thread with `try_send_message` (for `Stream::next_message`) or `try_send_chunk` (for `Stream::next_chunk`). Dropping a `StreamWriter` finishes the stream with `FIN` once queued bytes drain. `SendError::Full` means the per-stream `512 KiB` queue is full, `SendError::Busy` means server memory is at its cap, `SendError::Oversized` means the item exceeds `512 KiB` (including the 4-byte length prefix for messages), and `SendError::Closed` (or `writer.is_closed()`) means the client disconnected or cancelled the stream.
 
 Run your binary with the flags of `nakd`, such as `--key dev.key <dir>` (or `--key dev.key app.nak`).
 
@@ -167,7 +167,7 @@ Write one 12-byte little-endian `ResponseHeader` (Python `struct` format `"<BBHI
 * Unknown-length unary replies (`body_len_hint == 0xFFFF_FFFF`) write up to `512 MiB` and close the write half (EOF) to finish. Prefer a finite `body_len_hint` on `QUERY` to keep the socket pooled and let `Query` auto-resize past `32 KiB`.
 * Server-pushed streams (`WIRE_OP_STREAM` with `OUTCOME_OK` and `body_len_hint == 0xFFFF_FFFF`) lift the `512 MiB` cap and `60 s` timer:
   * Write raw payload batches for `Stream::next_chunk`.
-  * Prefix each message with its 4-byte little-endian length (`struct.pack("<I", len(msg)) + msg`) for `Stream::next_msg`.
+  * Prefix each message with its 4-byte little-endian length (`struct.pack("<I", len(message)) + message`) for `Stream::next_message`.
   * Close the socket write half (EOF) to end the stream cleanly.
   * Backpressure flows from the client through `nakd` to the upstream socket, so a stalled viewer stops draining its TCP connection. Fan-out backends should avoid holding a shared lock across blocking socket writes and should set a write timeout or drop slow subscribers.
 

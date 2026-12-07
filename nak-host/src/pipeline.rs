@@ -91,7 +91,7 @@ const GUEST_ELF_DIR_VARIABLE: &str = "NAK_GUEST_ELF_DIR";
 const BIG_ANSWER_BYTES: usize = 40_000;
 const HIDDEN_STREAM_VIEWS: usize = 3;
 const HIDDEN_STREAM_SECONDS: u32 = 8;
-const HIDDEN_STREAM_MSGS: u32 = 500;
+const HIDDEN_STREAM_MESSAGES: u32 = 500;
 const HIDDEN_STREAM_PERIOD: Duration = Duration::from_millis(20);
 const HIDDEN_STREAM_LINK_VARIABLE: &str = "NAK_HIDDEN_STREAM_LINK";
 const HEADER_BYTES: usize = size_of::<NakHeader>();
@@ -472,15 +472,22 @@ fn create_interpreted_instance(name: &str) -> NakInstance {
     instance
 }
 
-fn count_instructions(instance: &mut NakInstance, ctx: FrameContext) -> u32 {
-    instance.run_render(ctx, &[]).expect("the frame renders").instructions
+fn count_instructions(instance: &mut NakInstance, context: FrameContext) -> u32 {
+    instance
+        .run_render(context, &[])
+        .expect("the frame renders")
+        .instructions
 }
 
-fn render_frame(instance: &mut NakInstance, solver: &mut LayoutSolver, ctx: FrameContext) -> FrameContext {
-    instance.run_render(ctx, &[]).expect("the frame renders");
+fn render_frame(instance: &mut NakInstance, solver: &mut LayoutSolver, context: FrameContext) -> FrameContext {
+    instance.run_render(context, &[]).expect("the frame renders");
     let view = instance.view();
     solver
-        .capture_and_validate_pass0(&view, [ctx.viewport_w, ctx.viewport_h], &mut EncodedImages::default())
+        .capture_and_validate_pass0(
+            &view,
+            [context.viewport_width, context.viewport_height],
+            &mut EncodedImages::default(),
+        )
         .expect("the frame passes Pass 0");
     view.read_frame_context()
 }
@@ -627,7 +634,7 @@ fn find_element_by_text(instance: &NakInstance, solver: &LayoutSolver, text: &st
 fn find_modal_backdrop(solver: &LayoutSolver) -> Option<usize> {
     let elements = solver.elements();
     (1..elements.len())
-        .filter(|&index| elements[index].parent_idx == 0)
+        .filter(|&index| elements[index].parent_index == 0)
         .nth(1)
 }
 
@@ -923,12 +930,12 @@ fn build_execution_rows() -> Vec<HostileImage> {
     let mut header = test_header(12, 4, 4);
     header.heap_size = OS_PAGE_BYTES;
     let l = SectionLayout::from_header(&header).expect("a valid layout");
-    let access = |name: &str, addr: u32, word: u32, is_write: bool| {
-        let [upper, lower] = li(T0, addr);
+    let access = |name: &str, address: u32, word: u32, is_write: bool| {
+        let [upper, lower] = li(T0, address);
         let code = [upper, lower, word].map(u32::to_le_bytes);
         let image = signed_image(header, &[code.as_flattened(), &[0; 8]].concat());
         let trap = MemoryAccessViolation {
-            addr,
+            address,
             size: 4,
             is_write,
         };
@@ -977,12 +984,12 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         signed_image(header, &[code.as_flattened(), frame, &data].concat())
     };
     let frame = |elements: &[UiElement], frame_bytes_used: u32| {
-        let ctx = FrameContext {
+        let context = FrameContext {
             element_count: elements.len() as u32,
             frame_bytes_used,
             ..FrameContext::default()
         };
-        build_frame(ctx, elements)
+        build_frame(context, elements)
     };
     let row = |name: &str, elements: &[UiElement], frame_bytes_used: u32, error| {
         let image = image(&frame(elements, frame_bytes_used), [0; PASS0_DATA_BYTES]);
@@ -990,11 +997,11 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     };
     let frame_end = l.frame_arena_offset + l.frame_arena_size;
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let child = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         ..UiElement::default()
     };
     let text = |text_offset: u32, text_len: u32| UiElement {
@@ -1059,24 +1066,24 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         row(name, &[element], 0, error)
     };
     let titled = |name: &str, title_offset: u32, title_len: u16, data, error| {
-        let ctx = FrameContext {
+        let context = FrameContext {
             element_count: 1,
             title_offset,
             title_len,
             ..FrameContext::default()
         };
-        let image = image(&build_frame(ctx, &[root]), data);
+        let image = image(&build_frame(context, &[root]), data);
         HostileImage::new(name, image, ViewError::Layout(error))
     };
-    let ranged = |name: &str, viewport_w: u16, [valid_w_min, valid_w_end]: [u16; 2]| {
-        let ctx = FrameContext {
+    let ranged = |name: &str, viewport_width: u16, [valid_w_min, valid_w_end]: [u16; 2]| {
+        let context = FrameContext {
             element_count: 1,
-            viewport_w,
+            viewport_width,
             valid_w_min,
             valid_w_end,
             ..FrameContext::default()
         };
-        let image = image(&build_frame(ctx, &[root]), [0; PASS0_DATA_BYTES]);
+        let image = image(&build_frame(context, &[root]), [0; PASS0_DATA_BYTES]);
         let error = LayoutError::ViewportOutsideValidRange {
             axis: 0,
             min: valid_w_min,
@@ -1086,11 +1093,11 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         HostileImage::new(name, image, ViewError::Layout(error))
     };
     let overlap = |name: &str, element_count: u32| {
-        let ctx = FrameContext {
+        let context = FrameContext {
             element_count,
             ..FrameContext::default()
         };
-        let image = image(&build_frame(ctx, &[]), [0; PASS0_DATA_BYTES]);
+        let image = image(&build_frame(context, &[]), [0; PASS0_DATA_BYTES]);
         let error = LayoutError::FrameArenaOverlap {
             element_count,
             frame_bytes_used: 0,
@@ -1099,20 +1106,20 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     };
     let tail = l.frame_arena_size / 2;
     let mut aliases = vec![text(frame_end - tail, tail); (MAX_FRAME_ARENA_BYTES / tail + 1) as usize];
-    aliases[1..].iter_mut().for_each(|alias| alias.parent_idx = 0);
+    aliases[1..].iter_mut().for_each(|alias| alias.parent_index = 0);
     let pixel_bytes = 64 * 64 * 4;
     let mut pictures = vec![
         UiElement {
-            ext_idx: 1,
+            ext_index: 1,
             ..rgba(l.rodata_offset, pixel_bytes)
         };
         (MAX_FRAME_ARENA_BYTES / pixel_bytes + 1) as usize
     ];
-    pictures[1..].iter_mut().for_each(|picture| picture.parent_idx = 0);
+    pictures[1..].iter_mut().for_each(|picture| picture.parent_index = 0);
     let encoded_bytes = 64 * 1024;
     let encoded_pictures: Vec<_> = (0..MAX_ENCODED_BYTES as u32 / encoded_bytes + 2)
         .map(|index| UiElement {
-            parent_idx: index.checked_sub(1).map_or(u32::MAX, |_| 0),
+            parent_index: index.checked_sub(1).map_or(u32::MAX, |_| 0),
             ..rgba(frame_end - encoded_bytes, encoded_bytes - index)
         })
         .collect();
@@ -1123,7 +1130,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     let split_texts = [
         text(l.data_offset + 32, 1),
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             ..text(l.data_offset + 33, 1)
         },
     ];
@@ -1133,11 +1140,17 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         row("root with a parent", &[child], 0, LayoutError::InvalidRootParent(0)),
         row(
             "child that names itself as parent",
-            &[root, UiElement { parent_idx: 1, ..child }],
+            &[
+                root,
+                UiElement {
+                    parent_index: 1,
+                    ..child
+                },
+            ],
             0,
             LayoutError::InvalidParentIdx {
                 index: 1,
-                parent_idx: 1,
+                parent_index: 1,
             },
         ),
         flags("container mode the Host does not lay out", CONTAINER_WRAP_COLUMNS + 1),
@@ -1422,22 +1435,22 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     let ext_bytes = (MAX_EXT_RECORD_WORDS * size_of::<u32>()) as u32;
     let table = frame_end - ext_bytes;
     let ext_image = |ext_offset: u32, ext_count: u32, record: &[u32], elements: &[UiElement]| {
-        let ctx = FrameContext {
+        let context = FrameContext {
             element_count: elements.len() as u32,
             frame_bytes_used: ext_bytes,
             ext_offset,
             ext_count,
             ..FrameContext::default()
         };
-        let mut frame = build_frame(ctx, elements);
+        let mut frame = build_frame(context, elements);
         let start = (table - l.frame_arena_offset) as usize;
         let record: &[u8] = bytemuck::cast_slice(record);
         frame[start..start + record.len()].copy_from_slice(record);
         image(&frame, [0; PASS0_DATA_BYTES])
     };
-    let ext = |name: &str, ext_offset: u32, ext_count: u32, record: &[u32], ext_idx: u32| {
+    let ext = |name: &str, ext_offset: u32, ext_count: u32, record: &[u32], ext_index: u32| {
         let error = LayoutError::InvalidElementExt { index: 2 };
-        let painted = UiElement { ext_idx, ..child };
+        let painted = UiElement { ext_index, ..child };
         let image = ext_image(ext_offset, ext_count, record, &[root, child, painted]);
         HostileImage::new(name, image, ViewError::Layout(error))
     };
@@ -1445,7 +1458,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         let error = LayoutError::InvalidElementExt { index: 2 };
         let overlay = UiElement {
             layout_flags: OVERLAY,
-            ext_idx: 1,
+            ext_index: 1,
             ..child
         };
         let image = ext_image(table, record.len() as u32, record, &[root, child, overlay]);
@@ -1483,7 +1496,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     let column = UiElement {
         id: 7,
         text_offset: l.data_offset,
-        ext_idx: 1,
+        ext_index: 1,
         ..child
     };
     let virtual_block = |words: [u32; 2]| [EXT_VIRTUAL_LIST, words[0], words[1]];
@@ -1502,7 +1515,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     let virtual_px_past = MAX_VIRTUAL_PX + 1;
     let picture = |name: &str, len: u32, src_w: u32, src_h: u32| {
         let element = UiElement {
-            ext_idx: 1,
+            ext_index: 1,
             ..rgba(l.rodata_offset, len)
         };
         let image = ext_image(table, 5, &build_image_record(src_w, src_h, 0), &[element]);
@@ -1511,7 +1524,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     };
     let picture_ext = |name: &str, record: &[u32]| {
         let element = UiElement {
-            ext_idx: 1,
+            ext_index: 1,
             ..rgba(l.rodata_offset, 4)
         };
         let image = ext_image(table, record.len() as u32, record, &[element]);
@@ -1525,7 +1538,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             ext_offset,
             ext_count,
             &[hover],
-            &[root, child, UiElement { ext_idx: 1, ..child }],
+            &[root, child, UiElement { ext_index: 1, ..child }],
         );
         HostileImage::new(name, image, ViewError::Layout(error))
     };
@@ -1565,7 +1578,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
                 5,
                 &build_image_record(0, 0, IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT),
                 &[UiElement {
-                    ext_idx: 1,
+                    ext_index: 1,
                     ..rgba(l.stack_offset, 4)
                 }],
             ),
@@ -1590,7 +1603,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             &build_image_record(1, 1, 0),
             1,
         ),
-        ext("ext_idx past the table", table, 5, &[hover], 6),
+        ext("ext_index past the table", table, 5, &[hover], 6),
         ext("unknown bit in an ext mask2", table, 2, &[EXT_MORE, unknown_more], 1),
         ext("ext mask2 of 0", table, 2, &[EXT_MORE, 0], 1),
         ext(
@@ -1606,7 +1619,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
                 table,
                 4,
                 &[EXT_MORE, EXT_LINK, l.stack_offset, 4],
-                &[root, child, UiElement { ext_idx: 1, ..child }],
+                &[root, child, UiElement { ext_index: 1, ..child }],
             ),
             ViewError::Layout(LayoutError::LinkSliceOutOfBounds {
                 index: 2,
@@ -1653,7 +1666,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
                     child,
                     UiElement {
                         layout_flags: TEXT_INPUT_LEAF | LAYOUT_SCROLL_Y,
-                        ext_idx: 1,
+                        ext_index: 1,
                         ..child
                     },
                 ],
@@ -1665,7 +1678,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         ),
         HostileImage::new(
             "offset on the root",
-            ext_image(table, 3, &shifted, &[UiElement { ext_idx: 1, ..root }]),
+            ext_image(table, 3, &shifted, &[UiElement { ext_index: 1, ..root }]),
             ViewError::Layout(LayoutError::InvalidElementExt { index: 0 }),
         ),
         ext(
@@ -1767,7 +1780,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         ),
         virtual_frame(
             "virtual list on the root",
-            &[UiElement { ext_idx: 1, ..root }, child, child],
+            &[UiElement { ext_index: 1, ..root }, child, child],
             &virtual_block([0; 2]),
             LayoutError::InvalidElementExt { index: 0 },
         ),
@@ -1828,10 +1841,10 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     rows
 }
 
-fn build_frame(ctx: FrameContext, elements: &[UiElement]) -> Vec<u8> {
+fn build_frame(context: FrameContext, elements: &[UiElement]) -> Vec<u8> {
     let mut frame = vec![0; PASS0_FRAME_ARENA_SIZE as usize];
     let elements: &[u8] = bytemuck::cast_slice(elements);
-    frame[..FRAME_ELEMENTS_OFFSET as usize].copy_from_slice(bytemuck::bytes_of(&ctx));
+    frame[..FRAME_ELEMENTS_OFFSET as usize].copy_from_slice(bytemuck::bytes_of(&context));
     frame[FRAME_ELEMENTS_OFFSET as usize..][..elements.len()].copy_from_slice(elements);
     frame
 }
@@ -1901,8 +1914,8 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
     let mut instance = NakInstance::new(&verified).expect("create the sandbox");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
-        viewport_w: 800,
-        viewport_h: 600,
+        viewport_width: 800,
+        viewport_height: 600,
         ..FrameContext::default()
     };
 
@@ -2045,8 +2058,8 @@ fn hello_served_by_nakd_loads_verified_over_quic_and_tcp_and_lays_out_its_frame(
     }
     let mut view = loaded.expect("each transport loads hello");
     let viewport = FrameContext {
-        viewport_w: 800,
-        viewport_h: 600,
+        viewport_width: 800,
+        viewport_height: 600,
         ..FrameContext::default()
     };
     view.render(viewport, &mut FrameTimings::default());
@@ -2088,7 +2101,7 @@ fn a_served_guest_reads_its_queries_its_stream_and_sends_its_action_through_nakd
         })
         .stream("/feed", CONTENT_UTF8, |_, writer| {
             for at in 1..=5 {
-                writer.try_send_msg(format!("m{at}")).unwrap();
+                writer.try_send_message(format!("m{at}")).unwrap();
             }
             Ok(())
         });
@@ -2104,8 +2117,8 @@ fn a_served_guest_reads_its_queries_its_stream_and_sends_its_action_through_nakd
     };
     assert!(view.complete_load(outcome, &mut pins, false));
     let viewport = FrameContext {
-        viewport_w: 640,
-        viewport_h: 480,
+        viewport_width: 640,
+        viewport_height: 480,
         ..FrameContext::default()
     };
     let has_text = |view: &View, text: &str| {
@@ -2175,8 +2188,8 @@ fn a_served_guest_with_the_record_takes_the_reply_of_its_route_that_came_with_th
         assert!(fetched.has_route_payload, "{transports:?}");
         assert!(view.complete_load(Ok(Fetched::App(fetched)), &mut pins, false));
         let viewport = FrameContext {
-            viewport_w: 640,
-            viewport_h: 480,
+            viewport_width: 640,
+            viewport_height: 480,
             ..FrameContext::default()
         };
         let has_text = |view: &View, text: &str| {
@@ -2215,8 +2228,8 @@ fn a_second_load_of_a_served_app_takes_its_image_from_the_cache_and_draws_the_sa
     fs::write(dir.path.join("index.nak"), &packed.image).expect("write index.nak");
     let server = LocalServer::start(&dir.path, &TEST_KEY);
     let viewport = FrameContext {
-        viewport_w: 640,
-        viewport_h: 480,
+        viewport_width: 640,
+        viewport_height: 480,
         ..FrameContext::default()
     };
     for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
@@ -2304,11 +2317,11 @@ fn measure_hidden_views_with_a_stream() {
             .action("/save", |request| Ok(nakd::Reply::bytes(request.body().clone())))
             .stream("/feed", CONTENT_UTF8, |_, writer| {
                 thread::spawn(move || {
-                    for at in 0..HIDDEN_STREAM_MSGS {
+                    for at in 0..HIDDEN_STREAM_MESSAGES {
                         if writer.is_closed() {
                             return;
                         }
-                        let _ = writer.try_send_msg(format!("tick {at:05}"));
+                        let _ = writer.try_send_message(format!("tick {at:05}"));
                         thread::sleep(HIDDEN_STREAM_PERIOD);
                     }
                 });
@@ -2325,8 +2338,8 @@ fn measure_hidden_views_with_a_stream() {
     let (net, loads) = connect_client(Transports::QUIC_ONLY);
     let mut pins = build_memory_pins();
     let viewport = FrameContext {
-        viewport_w: 640,
-        viewport_h: 480,
+        viewport_width: 640,
+        viewport_height: 480,
         ..FrameContext::default()
     };
     let mut views: Vec<View> = (0..HIDDEN_STREAM_VIEWS)
@@ -2454,8 +2467,8 @@ fn showcase_served_by_nakd_opens_the_tab_of_its_route_and_its_link_keeps_the_ins
     let (net, loads) = connect_client(Transports::TCP_ONLY);
     let mut pins = build_memory_pins();
     let viewport = FrameContext {
-        viewport_w: 1280,
-        viewport_h: 800,
+        viewport_width: 1280,
+        viewport_height: 800,
         ..FrameContext::default()
     };
     let finish = |view: &mut View, pins: &mut PinStore| {
@@ -2532,8 +2545,8 @@ fn showcase_served_by_nakd_at_a_fragment_draws_that_section_under_its_bar_in_its
     };
     assert!(view.complete_load(outcome, &mut pins, false));
     let viewport = FrameContext {
-        viewport_w: 1280,
-        viewport_h: 800,
+        viewport_width: 1280,
+        viewport_height: 800,
         ..FrameContext::default()
     };
     view.render(viewport, &mut FrameTimings::default());
@@ -2717,8 +2730,8 @@ fn stress_guest_overflows_cleanly_keeps_its_heap_counter_and_its_elements_when_p
     let mut instance = NakInstance::new(&verified).expect("create the sandbox");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
-        viewport_w: 800,
-        viewport_h: 600,
+        viewport_width: 800,
+        viewport_height: 600,
         ..FrameContext::default()
     };
 
@@ -2792,10 +2805,10 @@ fn stress_guest_overflows_cleanly_keeps_its_heap_counter_and_its_elements_when_p
         .collect();
     let colors: Vec<[u32; 3]> = solver.elements()[1 + STRESS_PAINT_FILLER_NODES..]
         .iter()
-        .map(|element| match element.ext_idx as usize {
+        .map(|element| match element.ext_index as usize {
             0 => [0; 3],
-            ext_idx => {
-                let record = &words[ext_idx - 1..][..record_words];
+            ext_index => {
+                let record = &words[ext_index - 1..][..record_words];
                 [record[1], record[8], record[9]]
             }
         })
@@ -2822,8 +2835,8 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     let mut instance = create_guest_instance("dashboard");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
-        viewport_w: DASHBOARD_VIEW_W,
-        viewport_h: DASHBOARD_VIEW_H,
+        viewport_width: DASHBOARD_VIEW_W,
+        viewport_height: DASHBOARD_VIEW_H,
         ..FrameContext::default()
     };
 
@@ -2838,43 +2851,43 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     solver
         .capture_and_validate_pass0(
             &instance.view(),
-            [viewport.viewport_w, viewport.viewport_h],
+            [viewport.viewport_width, viewport.viewport_height],
             &mut EncodedImages::default(),
         )
         .expect("the frame passes Pass 0");
-    let count_idx = solver
+    let count_index = solver
         .elements()
         .iter()
         .position(|element| element.layout_flags & LEAF_KIND_MASK == TEXT_INPUT_LEAF)
         .expect("the dashboard bar has a count field");
-    let count_elem = solver.elements()[count_idx];
-    let count_text_offset = count_elem.text_offset + TEXT_INPUT_HEADER_BYTES as u32;
+    let count_element = solver.elements()[count_index];
+    let count_text_offset = count_element.text_offset + TEXT_INPUT_HEADER_BYTES as u32;
     let count_bytes = instance
         .view()
-        .slice(count_text_offset, count_elem.text_len, 0)
+        .slice(count_text_offset, count_element.text_len, 0)
         .expect("the count field slice is readable");
     assert_eq!(count_bytes, b"10000");
-    assert_eq!(read_element_text(&instance, &solver, count_idx + 1), "cards");
+    assert_eq!(read_element_text(&instance, &solver, count_index + 1), "cards");
     let bar = find_sticky_bar(solver.elements());
     let bar_row = bar + 2;
-    let clicks_idx = solver
+    let clicks_index = solver
         .elements()
         .iter()
-        .rposition(|element| element.parent_idx as usize == bar_row)
+        .rposition(|element| element.parent_index as usize == bar_row)
         .expect("the bar row has children");
-    assert_eq!(read_element_text(&instance, &solver, clicks_idx), "clicks: 0");
+    assert_eq!(read_element_text(&instance, &solver, clicks_index), "clicks: 0");
     let elements = solver.elements();
     let records: BTreeSet<u32> = elements
         .iter()
-        .map(|element| element.ext_idx)
-        .filter(|&ext_idx| ext_idx != 0)
+        .map(|element| element.ext_index)
+        .filter(|&ext_index| ext_index != 0)
         .collect();
     let ext_count = instance.view().read_frame_context().ext_count;
     assert_eq!((records.len(), ext_count), (4, 32));
     let grid = elements
         .iter()
         .position(|element| {
-            element.parent_idx == elements[bar].parent_idx
+            element.parent_index == elements[bar].parent_index
                 && matches!(
                     element.layout_flags & CONTAINER_MODE_MASK,
                     CONTAINER_WRAP_GREEDY | CONTAINER_WRAP_MASONRY
@@ -2883,7 +2896,7 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         .expect("the dashboard lays its cards out in a wrapping grid");
     let mut is_in_grid = vec![false; elements.len()];
     for index in grid + 1..elements.len() {
-        let parent = elements[index].parent_idx as usize;
+        let parent = elements[index].parent_index as usize;
         is_in_grid[index] = parent == grid || is_in_grid[parent];
     }
     assert_eq!(
@@ -2891,7 +2904,7 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         DASHBOARD_CARD_ELEMENTS * DASHBOARD_CARDS + DASHBOARD_CARDS_WITH_NOTE
     );
     let panels: Vec<usize> = (grid + 1..elements.len())
-        .filter(|&index| elements[index].parent_idx as usize == grid)
+        .filter(|&index| elements[index].parent_index as usize == grid)
         .collect();
     assert_eq!(panels.len(), DASHBOARD_CARDS);
     let mut digit_counts = BTreeSet::new();
@@ -2939,15 +2952,15 @@ fn dashboard_at_its_card_limit_writes_every_card_inside_the_frame_arena() {
     let mut instance = create_guest_instance("dashboard");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
-        viewport_w: DASHBOARD_VIEW_W,
-        viewport_h: DASHBOARD_VIEW_H,
+        viewport_width: DASHBOARD_VIEW_W,
+        viewport_height: DASHBOARD_VIEW_H,
         ..FrameContext::default()
     };
     instance.run_render(viewport, &[]).unwrap();
     solver
         .capture_and_validate_pass0(
             &instance.view(),
-            [viewport.viewport_w, viewport.viewport_h],
+            [viewport.viewport_width, viewport.viewport_height],
             &mut EncodedImages::default(),
         )
         .unwrap();
@@ -2987,7 +3000,7 @@ fn dashboard_at_its_card_limit_writes_every_card_inside_the_frame_arena() {
     solver
         .capture_and_validate_pass0(
             &instance.view(),
-            [viewport.viewport_w, viewport.viewport_h],
+            [viewport.viewport_width, viewport.viewport_height],
             &mut EncodedImages::default(),
         )
         .unwrap();
@@ -3005,8 +3018,8 @@ fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewp
     let mut instance = create_guest_instance("showcase");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
-        viewport_w: SHOWCASE_VIEW_W,
-        viewport_h: SHOWCASE_VIEW_H,
+        viewport_width: SHOWCASE_VIEW_W,
+        viewport_height: SHOWCASE_VIEW_H,
         ..FrameContext::default()
     };
     let [view_w, view_h] = [SHOWCASE_VIEW_W, SHOWCASE_VIEW_H].map(i32::from);
@@ -3078,8 +3091,8 @@ fn showcase_bar_and_table_headers_stay_in_view_at_any_scroll() {
     let mut instance = create_guest_instance("showcase");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
-        viewport_w: SHOWCASE_VIEW_W,
-        viewport_h: SHOWCASE_VIEW_H,
+        viewport_width: SHOWCASE_VIEW_W,
+        viewport_height: SHOWCASE_VIEW_H,
         ..FrameContext::default()
     };
     let view_rect = ClipRect::from_viewport(0, 0, i32::from(SHOWCASE_VIEW_W), i32::from(SHOWCASE_VIEW_H));
@@ -3129,8 +3142,8 @@ fn showcase_bar_takes_the_pointer_from_a_control_that_scrolled_under_it() {
     let mut instance = create_guest_instance("showcase");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
-        viewport_w: SHOWCASE_VIEW_W,
-        viewport_h: SHOWCASE_TALL_VIEW_H,
+        viewport_width: SHOWCASE_VIEW_W,
+        viewport_height: SHOWCASE_TALL_VIEW_H,
         timestamp_us: SHOWCASE_START_US,
         ..FrameContext::default()
     };
@@ -3169,8 +3182,8 @@ fn showcase_animation_steps_with_the_clock_caps_a_long_gap_and_stops_where_it_wa
     let mut instance = create_guest_instance("showcase");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
-        viewport_w: SHOWCASE_VIEW_W,
-        viewport_h: SHOWCASE_TALL_VIEW_H,
+        viewport_width: SHOWCASE_VIEW_W,
+        viewport_height: SHOWCASE_TALL_VIEW_H,
         timestamp_us: SHOWCASE_START_US,
         ..FrameContext::default()
     };
@@ -3229,8 +3242,8 @@ fn hello_text_rasterized_from_the_glyph_cache_sits_on_its_baseline_and_inks_ever
     let mut instance = create_guest_instance("hello");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
-        viewport_w: 800,
-        viewport_h: 600,
+        viewport_width: 800,
+        viewport_height: 600,
         ..FrameContext::default()
     };
     render_frame(&mut instance, &mut solver, viewport);
@@ -3295,8 +3308,8 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
     let mut instance = create_guest_instance("hello");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
-        viewport_w: VIEW_W,
-        viewport_h: VIEW_H,
+        viewport_width: VIEW_W,
+        viewport_height: VIEW_H,
         ..FrameContext::default()
     };
     render_frame(&mut instance, &mut solver, viewport);
@@ -3608,19 +3621,19 @@ fn pipeline_c_each_picture_lights_the_pixels_of_its_fit_over_its_background() {
     arena.write_words(none_pixels, &[texel; 20 * 10]);
     arena.write_words(transparent_pixel, &[0, texel, texel, 0]);
     let picture = |offset: u32, len: u32, record: u32, [width, height]: [u16; 2], bg_color| UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: PIXELS_LEAF,
         text_offset: offset,
         text_len: len,
         width,
         height,
         bg_color,
-        ext_idx: record * 5 + 1,
+        ext_index: record * 5 + 1,
         ..UiElement::default()
     };
     let elements = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             padding: [10; 4],
             gap: 10,
             bg_color: FIT_ROOT_BG,
@@ -4002,14 +4015,14 @@ fn pipeline_c_a_failed_block_allocation_asks_again_for_the_smallest_block_that_h
     };
     let mut frames = GpuPictureFrames::new(&[BLOCK_PICTURE_SIDE; 3]);
     let row = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: CONTAINER_ROW,
         ..UiElement::default()
     };
-    let [first, second, third] = [(0, 1), (1, 1), (2, 4)].map(|(index, parent_idx)| {
+    let [first, second, third] = [(0, 1), (1, 1), (2, 4)].map(|(index, parent_index)| {
         let [width, height] = BLOCK_PICTURE_BOX;
         UiElement {
-            parent_idx,
+            parent_index,
             width,
             height,
             ..frames.build_picture(index)
@@ -4063,7 +4076,7 @@ fn pipeline_c_the_memory_blocks_of_the_images_that_left_go_back_to_the_driver_pa
     let mut elements = vec![build_column_root()];
     for row in 0..2 {
         elements.push(UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: CONTAINER_ROW,
             ..UiElement::default()
         });
@@ -4071,7 +4084,7 @@ fn pipeline_c_the_memory_blocks_of_the_images_that_left_go_back_to_the_driver_pa
         for &start in &starts[row * 2..row * 2 + 2] {
             arena.write_bytes(start, &opaque);
             elements.push(UiElement {
-                parent_idx: row_index,
+                parent_index: row_index,
                 width: side[0] / 2,
                 height: side[1] / 2,
                 ..build_encoded_picture(start, &opaque)
@@ -4147,7 +4160,7 @@ fn pipeline_c_a_screenshot_draws_a_rodata_picture_and_a_data_picture_in_its_firs
         return;
     };
     let picture = |text_offset, bytes: &[u8]| UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: PIXELS_LEAF,
         text_offset,
         text_len: bytes.len() as u32,
@@ -4289,7 +4302,7 @@ fn pipeline_c_a_screenshot_at_a_scale_holds_the_device_pixels_of_its_page() {
     fs::remove_dir_all(&dir).unwrap();
     assert_eq!([info.width, info.height], [1603, 1000]);
     assert_eq!(
-        [context.viewport_w, context.viewport_h, context.scale_permille],
+        [context.viewport_width, context.viewport_height, context.scale_permille],
         [1283, 800, 1250]
     );
     assert!(refused.is_err() && !has_wide_png);
@@ -4384,28 +4397,28 @@ fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_th
 // of the showcase, whose frame grows with each card it gets
 #[test]
 fn dashboard_and_showcase_frames_stay_under_their_instruction_ceilings() {
-    let ctx = FrameContext {
-        viewport_w: 1280,
-        viewport_h: 800,
+    let context = FrameContext {
+        viewport_width: 1280,
+        viewport_height: 800,
         scale_permille: DEFAULT_SCALE_PERMILLE,
         ..FrameContext::default()
     };
     let mut dashboard = create_interpreted_instance("dashboard");
-    let plain = count_instructions(&mut dashboard, ctx);
+    let plain = count_instructions(&mut dashboard, context);
     let virtual_click = FrameContext {
         clicked_id: nak_ui::id("virtual"),
-        ..ctx
+        ..context
     };
     count_instructions(&mut dashboard, virtual_click);
-    let virtual_grid = count_instructions(&mut dashboard, ctx);
+    let virtual_grid = count_instructions(&mut dashboard, context);
     let masonry_click = FrameContext {
         clicked_id: nak_ui::id("masonry"),
-        ..ctx
+        ..context
     };
     count_instructions(&mut dashboard, masonry_click);
-    let virtual_masonry = count_instructions(&mut dashboard, ctx);
+    let virtual_masonry = count_instructions(&mut dashboard, context);
     let mut showcase = create_interpreted_instance("showcase");
-    let per_element = count_instructions(&mut showcase, ctx) / showcase.view().read_frame_context().element_count;
+    let per_element = count_instructions(&mut showcase, context) / showcase.view().read_frame_context().element_count;
     assert!(
         per_element <= SHOWCASE_ELEMENT_INSTRUCTION_CEILING,
         "the showcase frame ran {per_element} instructions per element, over its ceiling of {SHOWCASE_ELEMENT_INSTRUCTION_CEILING}"
@@ -4426,20 +4439,20 @@ fn dashboard_and_showcase_frames_stay_under_their_instruction_ceilings() {
 // `Ui` on the stack. The two versions are two binaries, so one of them cannot slow the other down
 #[test]
 fn plain_rust_helpers_cost_at_most_five_percent_over_the_same_cards_written_inline() {
-    let ctx = FrameContext {
-        viewport_w: 1280,
-        viewport_h: 800,
+    let context = FrameContext {
+        viewport_width: 1280,
+        viewport_height: 800,
         scale_permille: DEFAULT_SCALE_PERMILLE,
         ..FrameContext::default()
     };
     let [inline, helpers] = ["plain_rust_inline", "plain_rust_helpers"].map(|name| {
         let mut instance = create_interpreted_instance(name);
         let mut solver = LayoutSolver::new();
-        let instructions = count_instructions(&mut instance, ctx);
+        let instructions = count_instructions(&mut instance, context);
         solver
             .capture_and_validate_pass0(
                 &instance.view(),
-                [ctx.viewport_w, ctx.viewport_h],
+                [context.viewport_width, context.viewport_height],
                 &mut EncodedImages::default(),
             )
             .expect("the frame passes Pass 0");
@@ -4471,13 +4484,13 @@ fn the_two_binaries_of_one_guest_crate_carry_two_app_ids() {
 fn a_showcase_banner_reaches_pass0_with_its_radius_border_and_shadow() {
     let mut instance = create_guest_instance("showcase");
     let mut solver = LayoutSolver::new();
-    let ctx = FrameContext {
-        viewport_w: SHOWCASE_VIEW_W,
-        viewport_h: SHOWCASE_VIEW_H,
+    let context = FrameContext {
+        viewport_width: SHOWCASE_VIEW_W,
+        viewport_height: SHOWCASE_VIEW_H,
         clicked_id: nak_ui::id("warning_toggle"),
         ..FrameContext::default()
     };
-    render_frame(&mut instance, &mut solver, ctx);
+    render_frame(&mut instance, &mut solver, context);
     let banner = solver.elements()[find_element(&solver, SHOWCASE_BANNER_ID)];
     let style = [
         banner.corner_radius,

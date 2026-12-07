@@ -22,7 +22,7 @@ fn a_stream_opens_with_the_chunks_its_handler_pushed_and_an_error_answers_withou
     let router = Router::new()
         .stream("/feed", CONTENT_UTF8, move |_, writer| {
             let _ = writer.try_send_chunk(&b"one"[..]);
-            let _ = writer.try_send_msg(&b"two"[..]);
+            let _ = writer.try_send_message(&b"two"[..]);
             feed_hub.lock().unwrap().push(writer);
             Ok(())
         })
@@ -49,7 +49,7 @@ fn a_stream_opens_with_the_chunks_its_handler_pushed_and_an_error_answers_withou
     harness.pump_quic(&mut client);
     let mut received = Vec::new();
     assert!(!client.drain_available(stream, &mut received));
-    let expected = [build_stream_head(CONTENT_UTF8), b"one".to_vec(), build_msg(b"two")].concat();
+    let expected = [build_stream_head(CONTENT_UTF8), b"one".to_vec(), build_message(b"two")].concat();
     assert_eq!(received, expected);
 
     harness.hold_jobs = false;
@@ -73,7 +73,10 @@ fn a_writer_refuses_an_oversized_message_and_a_full_queue_and_takes_a_chunk_of_z
     harness.hold_jobs = true;
 
     let message = Bytes::from(vec![1u8; QUEUE_SIZE]);
-    assert_eq!(writer.try_send_msg(message.clone()), Err(SendError::Oversized(message)));
+    assert_eq!(
+        writer.try_send_message(message.clone()),
+        Err(SendError::Oversized(message))
+    );
     assert_eq!(writer.try_send_chunk(Bytes::new()), Ok(()));
     assert!(harness.ready_rx.try_recv().is_err());
     assert_eq!(writer.try_send_chunk(vec![2u8; QUEUE_SIZE]), Ok(()));
@@ -485,7 +488,7 @@ fn build_stream_head(content_type: u16) -> Vec<u8> {
     .to_vec()
 }
 
-fn build_msg(payload: &[u8]) -> Vec<u8> {
+fn build_message(payload: &[u8]) -> Vec<u8> {
     [&(payload.len() as u32).to_le_bytes()[..], payload].concat()
 }
 

@@ -317,8 +317,8 @@ fn four_panes_and_the_shell_share_the_ring_slot_and_every_pane_draws_inside_its_
             glyph_pages: &mut glyph_pages,
             images: &mut images,
             staging: &mut staging,
-            viewport_w: 1280,
-            viewport_h: 800,
+            viewport_width: 1280,
+            viewport_height: 800,
             frame,
         };
         shell.render_frame(&mut slot)
@@ -692,8 +692,8 @@ fn leaving_the_window_from_an_inspected_pane_draws_a_frame() {
         glyph_pages: &mut glyph_pages,
         images: &mut images,
         staging: &mut staging,
-        viewport_w: 1280,
-        viewport_h: 800,
+        viewport_width: 1280,
+        viewport_height: 800,
         frame: 1,
     };
     shell.render_frame(&mut slot);
@@ -1071,7 +1071,7 @@ fn the_wheel_scrolls_a_failure_page_in_a_short_view_and_a_press_on_leave_loads_t
     let leave = find_pin_failure_button(view, PinFailureAction::Leave).unwrap();
     let solver = view.solver();
     let index = find_view_element(view, leave);
-    let column = solver.elements()[solver.elements()[index].parent_idx as usize].parent_idx;
+    let column = solver.elements()[solver.elements()[index].parent_index as usize].parent_index;
     let column = solver.node_rect(column as usize);
     let button = solver.node_rect(index);
     let page_y = solver.node_rect(0).y;
@@ -1096,16 +1096,16 @@ fn the_wheel_scrolls_a_failure_page_in_a_short_view_and_a_press_on_leave_loads_t
 // Catches a load from a page that drops the page before its answer, a load that does not keep an entry, a Back to an entry of
 // the running app that loads it again or starts a new instance, a Back to a page that keeps the guest, and a Forward that
 // skips the load of the app, a bar that auto-hide keeps hidden while a load is pending, and two disabled buttons that
-// share one tip.
+// share one tooltip.
 #[test]
 fn back_to_an_entry_of_the_running_app_changes_its_route_and_back_to_a_page_loads_it() {
     let (mut shell, loads) = open_answered_shell();
     shell.render_opening_frame(1280, 800);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let tips: Vec<u64> = shell.bar_tips.iter().map(|tip| tip.id).collect();
-    assert!(tips.contains(&item_id(BAR_BACK_ID_NAME, 0)));
-    assert!(tips.contains(&item_id(BAR_FORWARD_ID_NAME, 0)));
+    let tooltips: Vec<u64> = shell.bar_tooltips.iter().map(|tooltip| tooltip.id).collect();
+    assert!(tooltips.contains(&item_id(BAR_BACK_ID_NAME, 0)));
+    assert!(tooltips.contains(&item_id(BAR_FORWARD_ID_NAME, 0)));
     open_through_bar(&mut shell, "nak://example.org/app");
     assert!(shell.view(0).is_home_page() && shell.view(0).has_pending_load());
     assert!(loads.answer(&mut shell, Ok("app")));
@@ -1913,9 +1913,9 @@ fn a_host_link_follows_on_a_release_over_it_and_a_guest_link_keeps_its_press() {
     assert!(shell.view(0).input.selection.is_none());
 }
 
-// Catches a middle press over a link that starts the autoscroll, a middle release that opens the target in front of the
-// tab or in its place, a left release after a middle press that follows the link, and a button inside a card link that
-// loses its press to the card.
+// Catches a middle press over a link that starts the auto_scroll, a middle release that opens the target in front of
+// the tab or in its place, a left release after a middle press that follows the link, and a button inside a card link
+// that loses its press to the card.
 #[test]
 fn a_middle_click_on_a_link_opens_it_in_a_background_tab_and_a_button_inside_a_card_keeps_its_press() {
     let files = GuestFiles::write("middle_links", 1);
@@ -1924,7 +1924,7 @@ fn a_middle_click_on_a_link_opens_it_in_a_background_tab_and_a_button_inside_a_c
     buffers.draw(&mut shell);
 
     press_link_element(&mut shell, &mut buffers, HOST_LINK, MouseButton::Middle);
-    assert!(!matches!(shell.mode, Mode::Dragging(Drag::Autoscroll { .. })));
+    assert!(!matches!(shell.mode, Mode::Dragging(Drag::AutoScroll { .. })));
     shell.apply_mouse_button(MouseButton::Left, false, Instant::now(), 1280, 800);
     assert_eq!(read_file_route(&shell), "/");
     shell.apply_mouse_button(MouseButton::Middle, false, Instant::now(), 1280, 800);
@@ -1946,7 +1946,7 @@ fn esc_back_to_a_link_the_guest_focused_keeps_enter_from_following_it() {
     let files = GuestFiles::write("layer_link", 1);
     let layer = UiElement {
         id: id("layer"),
-        parent_idx: 4,
+        parent_index: 4,
         layout_flags: PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT | LAYER_ALIGN_INSIDE,
         width: 40,
         height: 40,
@@ -1954,7 +1954,7 @@ fn esc_back_to_a_link_the_guest_focused_keeps_enter_from_following_it() {
     };
     let inside = UiElement {
         id: id("inside"),
-        parent_idx: 6,
+        parent_index: 6,
         role: ROLE_BUTTON,
         width: 20,
         height: 20,
@@ -1978,7 +1978,7 @@ fn a_middle_click_on_a_link_behind_a_modal_opens_nothing() {
     let files = GuestFiles::write("modal_link", 1);
     let modal = UiElement {
         id: id("modal"),
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT | LAYER_ALIGN_INSIDE,
         width: 40,
         height: 40,
@@ -2115,10 +2115,10 @@ fn the_address_preview_shows_the_target_of_the_link_under_the_pointer_or_the_foc
     assert!(shell.shown_address_preview.is_none());
     shell.mode = Mode::Idle;
     let body_rect = shell.body_rect;
-    let mouse_y = i32::from(shell.input.mouse_y);
+    let pointer_y = i32::from(shell.input.pointer_y);
     shell.body_rect = ClipRect {
-        min_y: mouse_y - 5,
-        max_y: mouse_y + 5,
+        min_y: pointer_y - 5,
+        max_y: pointer_y + 5,
         ..body_rect
     };
     shell.build_shell_ui(1280);
@@ -2157,7 +2157,7 @@ fn the_address_preview_shows_the_target_of_the_link_under_the_pointer_or_the_foc
 
     let modal = UiElement {
         id: id("modal"),
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT | LAYER_ALIGN_INSIDE,
         width: 40,
         height: 40,
@@ -2168,9 +2168,9 @@ fn the_address_preview_shows_the_target_of_the_link_under_the_pointer_or_the_foc
     // An empty target leaves the texts of the links without width, so that row points at a card link of a fixed size
     let sized_card = UiElement {
         id: id("sized_card"),
-        parent_idx: 0,
+        parent_index: 0,
         role: ROLE_LINK,
-        ext_idx: 1,
+        ext_index: 1,
         width: 120,
         height: 40,
         a11y_flags: A11Y_TAKES_POINTER,
@@ -2236,7 +2236,7 @@ fn a_named_child_of_a_card_link_shows_its_address_and_opens_its_target() {
     let files = GuestFiles::write("named_card_child", 1);
     let label = UiElement {
         id: CARD_LABEL,
-        parent_idx: 4,
+        parent_index: 4,
         text_len: LINK_TARGET.len() as u32,
         ..UiElement::default()
     };
@@ -2350,8 +2350,8 @@ fn a_drag_selects_page_text_or_a_devtools_row_and_each_press_clears_the_other() 
         glyph_pages: &mut glyph_pages,
         images: &mut images,
         staging: &mut staging,
-        viewport_w: 1280,
-        viewport_h: 800,
+        viewport_width: 1280,
+        viewport_height: 800,
         frame: 1,
     };
     shell.render_frame(&mut slot);
@@ -2603,10 +2603,10 @@ fn a_text_drag_into_the_bottom_belt_scrolls_to_the_end_and_selects_the_last_line
     assert!(copied.trim_end().ends_with(&last_line), "{copied}");
 }
 
-// Catches a middle press that starts no autoscroll on a scrollable pane, a release inside the dead zone that ends
+// Catches a middle press that starts no auto_scroll on a scrollable pane, a release inside the dead zone that ends
 // it, a pointer past the dead zone that scrolls nothing or keeps the cursor of the dead zone, a left press that
 // ends it and still clicks the page or starts a selection, and a pointer that left the window during a sticky
-// autoscroll and still hovers the page once it ends.
+// auto_scroll and still hovers the page once it ends.
 #[test]
 fn a_middle_press_scrolls_its_pane_past_the_dead_zone_until_the_next_press() {
     let mut shell = open_licenses_panes(0);
@@ -2639,7 +2639,7 @@ fn a_middle_press_scrolls_its_pane_past_the_dead_zone_until_the_next_press() {
     shell.record_pointer_left();
     shell.apply_focus_loss();
     buffers.draw(&mut shell);
-    assert_eq!([shell.input.mouse_x, shell.input.mouse_y], [NO_POINTER; 2]);
+    assert_eq!([shell.input.pointer_x, shell.input.pointer_y], [NO_POINTER; 2]);
 }
 
 // Catches a glide that loses or adds pixels against the same notches with no glide, one that jumps a whole notch
@@ -3136,12 +3136,12 @@ fn three_files_dropped_on_a_single_guest_open_one_view_each() {
 #[test]
 fn one_file_dropped_on_a_columns_pane_goes_into_the_pane_under_the_pointer() {
     let files = GuestFiles::write("columns_one", 2);
-    for (mouse_x, expected, active_view) in [
+    for (pointer_x, expected, active_view) in [
         (300.0, [files.address(1), HostPage::Home.address()], 0),
         (900.0, [files.address(0), files.address(1)], 1),
     ] {
         let mut shell = open_guest_beside_home(&files);
-        drop_files(&mut shell, mouse_x, 400.0, &files.paths[1..]);
+        drop_files(&mut shell, pointer_x, 400.0, &files.paths[1..]);
         assert_eq!(collect_addresses(&shell), expected);
         assert_eq!(shell.tab().active_view, active_view);
     }
@@ -3457,7 +3457,7 @@ fn a_guest_that_watches_its_root_renders_once_in_the_frame_after_a_resize() {
     let files = GuestFiles::write("root_watch", 1);
     let root = UiElement {
         id: 7,
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT,
         ..UiElement::default()
     };
@@ -3550,7 +3550,7 @@ fn every_section_in_the_showcase_menu_is_as_wide_as_the_menu() {
         .map(|(index, _)| solver.node_rect(index))
         .collect();
     assert!(rows.len() > 1);
-    let parent = |id: u64| solver.elements()[find_view_element(shell.view(0), id)].parent_idx;
+    let parent = |id: u64| solver.elements()[find_view_element(shell.view(0), id)].parent_index;
     let first = shell.view(0).find_showcase_section("Canvas");
     let column = solver.node_rect(parent(first) as usize);
     for row in rows {
@@ -3677,7 +3677,8 @@ fn a_divider_moved_across_the_cut_of_one_pane_renders_that_pane_alone() {
     for _ in 0..3 {
         buffers.draw(&mut shell);
     }
-    let read_sent_widths = |shell: &Shell| [0, 1].map(|index| shell.view(index).read_guest_frame_context().viewport_w);
+    let read_sent_widths =
+        |shell: &Shell| [0, 1].map(|index| shell.view(index).read_guest_frame_context().viewport_width);
     let [left, right] = read_sent_widths(&shell);
     assert!(left >= 600 && right >= 600, "{left} {right}");
 
@@ -3752,7 +3753,7 @@ fn the_showcase_scroll_section_holds_eight_containers_that_each_scroll() {
         assert_eq!(max.map(|max| max > 0), scrolls, "{name} scrolls on x and y");
     }
     let card_list = find_record("card_list").index as usize;
-    let card = solver.elements()[card_list].parent_idx as usize;
+    let card = solver.elements()[card_list].parent_index as usize;
     assert_eq!(solver.node_rect(card).h, 320);
 }
 
@@ -3920,7 +3921,7 @@ fn the_showcase_chat_keeps_its_message_on_screen_in_place_when_older_messages_lo
 fn a_guest_at_a_scale_reads_its_viewport_its_pointer_and_its_wheel_in_logical_pixels() {
     let files = GuestFiles::write("scaled_input", 1);
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     fs::write(&files.paths[0], build_static_frame_image(&[root], "")).unwrap();
@@ -3944,9 +3945,12 @@ fn a_guest_at_a_scale_reads_its_viewport_its_pointer_and_its_wheel_in_logical_pi
     let view = shell.view(0);
     let context = view.read_guest_frame_context();
     let viewport = [rect.width(), rect.height()].map(|side| to_logical_size(side.into(), 1250));
-    assert_eq!([context.viewport_w, context.viewport_h].map(i64::from), viewport);
+    assert_eq!(
+        [context.viewport_width, context.viewport_height].map(i64::from),
+        viewport
+    );
     assert_eq!(context.scale_permille, 1250);
-    assert_eq!([context.mouse_x, context.mouse_y], [80, 162]);
+    assert_eq!([context.pointer_x, context.pointer_y], [80, 162]);
     let events = view.read_guest_events();
     let press = (events.iter())
         .find_map(|sent| {
@@ -3963,7 +3967,7 @@ fn a_guest_at_a_scale_reads_its_viewport_its_pointer_and_its_wheel_in_logical_pi
     let [line, pixel] = [WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL].map(i32::from);
     assert_eq!(wheels, [[-13, pixel], [13, pixel], [32, line]]);
     shell.record_pointer(PhysicalPosition::new(-0.4, 300.0));
-    assert_eq!(shell.input.mouse_x, -1);
+    assert_eq!(shell.input.pointer_x, -1);
 }
 
 // Catches a canvas whose buffer stops at the logical height of its box, which the shader then stretches over the device
@@ -4038,7 +4042,7 @@ fn the_pane_the_divider_and_the_thumb_at_1250_lie_on_their_device_rects_and_a_pr
     let to_clip = |rect: NodeRect| ClipRect::from_viewport(rect.x, rect.y, rect.w, rect.h);
     let find_index = |id: u64| (solver.elements().iter()).position(|element| element.id == id).unwrap();
     let panes = shell.tab().calculate_pane_rects(shell.body_rect);
-    let cell = solver.elements()[find_index(VIEW_BAR)].parent_idx as usize;
+    let cell = solver.elements()[find_index(VIEW_BAR)].parent_index as usize;
     assert_eq!(to_clip(solver.node_rect(cell)), panes[0]);
     let line = shell.tab().calculate_dividers(shell.body_rect)[0].unwrap();
     let band = ClipRect::from_viewport(line.min_x - 5, line.min_y, 10, line.height().into());
@@ -4106,9 +4110,9 @@ fn a_scale_change_keeps_every_scroll_in_place_ends_the_glides_and_reaches_the_vi
     assert_eq!(shell.view(1).scale_permille(), 2000);
 }
 
-// Catches a reveal zone of the bar, a bar that holds the pointer, a distance of a double click, a dead zone of the middle
-// button or a belt of the edge scroll left in device pixels, which reach half as far at 2000, and an autoscroll or an edge
-// scroll that runs faster in logical pixels at a larger scale.
+// Catches a reveal zone of the bar, a bar that holds the pointer, a distance of a double click, a dead zone of the
+// middle button or a belt of the edge scroll left in device pixels, which reach half as far at 2000, and an auto_scroll
+// or an edge scroll that runs faster in logical pixels at a larger scale.
 #[test]
 fn the_bar_the_double_click_and_the_scroll_speeds_match_in_logical_pixels_at_1000_and_2000() {
     let read_reach = |scale_permille: u16| {
@@ -4148,19 +4152,19 @@ fn the_bar_the_double_click_and_the_scroll_speeds_match_in_logical_pixels_at_100
         assert!(press_middle(&mut shell, true));
         point_at(&mut shell, x, 310);
         press_middle(&mut shell, false);
-        let keeps_autoscroll = matches!(shell.mode, Mode::Dragging(Drag::Autoscroll { .. }));
+        let keeps_auto_scroll = matches!(shell.mode, Mode::Dragging(Drag::AutoScroll { .. }));
         point_at(&mut shell, x, 340);
         let origin = [x as i16, (pane.min_y + to_device_px(300, scale_permille) as i32) as i16];
         let scale = f64::from(scale_permille) / 1000.0;
         let middle_speed = shell.calculate_middle_scroll_speed(origin)[VERTICAL] / scale;
-        shell.end_autoscroll();
-        shell.input.mouse_y = (pane.max_y - to_device_px(10, scale_permille) as i32) as i16;
+        shell.end_auto_scroll();
+        shell.input.pointer_y = (pane.max_y - to_device_px(10, scale_permille) as i32) as i16;
         let edge_speed = shell
             .find_edge_scroll(0, 0)
             .and_then(|velocity| velocity.axes[VERTICAL])
             .map_or(0.0, |axis| axis.speed)
             / scale;
-        ([reveals, holds, closes, keeps_autoscroll], middle_speed, edge_speed)
+        ([reveals, holds, closes, keeps_auto_scroll], middle_speed, edge_speed)
     };
     let at_1000 = read_reach(1000);
     assert_eq!(at_1000.0, [true; 4]);
@@ -4217,8 +4221,8 @@ fn a_showcase_text_area_dragged_past_its_edge_scrolls_as_fast_in_logical_pixels_
     let read_speed = |shell: &mut Shell, below: i32| {
         let view = shell.view(0);
         let clip = (view.solver()).node_clip(find_view_element(view, NOTES));
-        shell.input.mouse_x = (clip.min_x + 1) as i16;
-        shell.input.mouse_y = (clip.max_y - 1 + below) as i16;
+        shell.input.pointer_x = (clip.min_x + 1) as i16;
+        shell.input.pointer_y = (clip.max_y - 1 + below) as i16;
         shell.calculate_field_scroll_speed(0)
     };
     shell.apply_ime(&Ime::Commit("line\n".repeat(40)));
@@ -4519,14 +4523,14 @@ fn a_named_child_of_a_card_in_a_scrolled_page_clicks_the_card_and_keeps_its_hove
     let files = GuestFiles::write("named_child_click", 1);
     let frame = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
             padding: [200, 8, 8, 8],
             ..UiElement::default()
         },
         UiElement {
             id: CARD,
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: CONTAINER_COL,
             padding: [20; 4],
             a11y_flags: A11Y_TAKES_POINTER,
@@ -4534,13 +4538,13 @@ fn a_named_child_of_a_card_in_a_scrolled_page_clicks_the_card_and_keeps_its_hove
         },
         UiElement {
             id: CARD_LABEL,
-            parent_idx: 1,
+            parent_index: 1,
             width: 100,
             height: 30,
             ..UiElement::default()
         },
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             width: 10,
             height: 2000,
             ..UiElement::default()
@@ -4802,8 +4806,8 @@ fn the_window_bar_reveals_only_the_top_row_of_a_grid() {
     let mut shell = open_licenses_panes(3);
     let mut frame = FrameBuffers::new();
     frame.draw(&mut shell);
-    for (mouse_x, top_pane) in [(300.0, 0), (900.0, 1)] {
-        shell.record_pointer(PhysicalPosition::new(mouse_x, 10.0));
+    for (pointer_x, top_pane) in [(300.0, 0), (900.0, 1)] {
+        shell.record_pointer(PhysicalPosition::new(pointer_x, 10.0));
         assert_eq!(shell.revealed_view, Some(top_pane));
     }
 }
@@ -5525,7 +5529,7 @@ fn a_pointer_that_moves_inside_an_element_of_a_stopped_pane_asks_for_no_frame() 
 // Catches a press that paints no active state, an active paint kept after a drag off the pressed button, a
 // release or a focus loss that keeps the pressed id or asks for no frame, a release that renders the guest
 // again, the same on a button of the chrome, a release with nothing pressed that asks for a frame, and a left
-// release under a middle autoscroll that keeps the pressed id.
+// release under a middle auto_scroll that keeps the pressed id.
 #[test]
 fn a_press_paints_its_button_until_the_release_which_repaints_it_with_no_render_of_the_guest() {
     let files = GuestFiles::write("pressed_paint", 1);
@@ -5591,7 +5595,7 @@ fn a_text_drag_that_leaves_the_hover_card_past_its_text_repaints_the_card_at_res
     buffers.draw(&mut shell);
     let view = shell.view(0);
     let button = find_view_element(view, id("card_button"));
-    let card = view.solver().elements()[button].parent_idx as usize;
+    let card = view.solver().elements()[button].parent_index as usize;
     let [card, line] = [card, card + 1].map(|index| view.solver().node_rect(index));
     let y = f64::from(line.y + line.h / 2);
     let mut draw_card = |shell: &mut Shell| {
@@ -5874,7 +5878,7 @@ fn a_hidden_tab_takes_the_job_of_an_animating_view_on_arrival() {
     assert!(!hidden.is_in_flight());
     let context = hidden.read_guest_frame_context();
     assert_ne!(context.input_flags & FRAME_INPUT_HIDDEN, 0);
-    assert_eq!([context.mouse_x, context.mouse_y], [-1, -1]);
+    assert_eq!([context.pointer_x, context.pointer_y], [-1, -1]);
     let first_tab = item_id(TAB_ID_NAME, shell.tabs[0].serial);
     shell.apply_shell_action(first_tab, 1280, 800);
     buffers.draw(&mut shell);
@@ -5994,7 +5998,7 @@ fn a_hidden_window_or_tab_leaves_the_keys_of_the_active_guest_and_runs_no_hover(
     let files = GuestFiles::write("background_load", 2);
     let root = UiElement {
         id: CARD,
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: LAYOUT_EXPAND_W | LAYOUT_EXPAND_H,
         ..UiElement::default()
     };
@@ -6134,7 +6138,7 @@ fn input_the_guest_receives_sets_the_push_activation_and_a_navigation_of_the_hos
     let files = GuestFiles::write("push_activation", 1);
     let field = UiElement {
         id: STATIC_FIELD,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: TEXT_INPUT_LEAF,
         width: 200,
         height: 32,
@@ -6241,13 +6245,13 @@ fn a_frame_whose_requests_stop_the_view_does_not_move_the_focus() {
     let files = GuestFiles::write("stopped_focus", 1);
     let frame = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             layout_flags: CONTAINER_COL,
             ..UiElement::default()
         },
         UiElement {
             id: NAVIGATING_BUTTON,
-            parent_idx: 0,
+            parent_index: 0,
             role: ROLE_BUTTON,
             width: 100,
             height: 32,
@@ -6993,7 +6997,7 @@ fn a_zoom_slider_of_the_settings_page_shows_its_drag_and_applies_it_on_release_a
         let slider = find_view_element(view, page_zoom);
         let elements = view.solver().elements();
         let thumb = (elements.iter())
-            .rposition(|element| element.parent_idx as usize == slider)
+            .rposition(|element| element.parent_index as usize == slider)
             .unwrap();
         let rect = view.solver().node_rect(thumb);
         rect.x + rect.w / 2
@@ -7071,9 +7075,9 @@ fn a_zoom_slider_of_the_settings_page_shows_its_drag_and_applies_it_on_release_a
 fn radio_group_arrows_move_focus_and_click_without_scrolling_the_page() {
     let files = GuestFiles::write("shell_radio_group", 1);
     let mut buffers = FrameBuffers::new();
-    let elem = |id, parent_idx, role, a11y_flags, height| UiElement {
+    let element = |id, parent_index, role, a11y_flags, height| UiElement {
         id,
-        parent_idx,
+        parent_index,
         role,
         a11y_flags,
         width: 120,
@@ -7082,31 +7086,31 @@ fn radio_group_arrows_move_focus_and_click_without_scrolling_the_page() {
     };
     let elements = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
             width: 800,
             height: 600,
             ..Default::default()
         },
-        elem(10, 0, ROLE_RADIO_GROUP, 0, 120),
+        element(10, 0, ROLE_RADIO_GROUP, 0, 120),
         UiElement {
-            parent_idx: 1,
+            parent_index: 1,
             layout_flags: CONTAINER_ROW,
             width: 600,
             height: 40,
             ..Default::default()
         },
-        elem(11, 2, ROLE_RADIO, A11Y_TOGGLED, 30),
-        elem(0, 2, 0, 0, 10),
-        elem(12, 2, ROLE_RADIO, 0, 30),
-        elem(13, 2, ROLE_RADIO, A11Y_DISABLED, 30),
-        elem(14, 1, ROLE_RADIO, 0, 30),
-        elem(20, 0, ROLE_RADIO_GROUP, 0, 40),
-        elem(21, 8, ROLE_RADIO, A11Y_TOGGLED, 30),
-        elem(25, 0, ROLE_RADIO_GROUP, 0, 40),
-        elem(26, 10, ROLE_RADIO, 0, 30),
-        elem(30, 0, ROLE_BUTTON, 0, 30),
-        elem(0, 0, 0, 0, 2000),
+        element(11, 2, ROLE_RADIO, A11Y_TOGGLED, 30),
+        element(0, 2, 0, 0, 10),
+        element(12, 2, ROLE_RADIO, 0, 30),
+        element(13, 2, ROLE_RADIO, A11Y_DISABLED, 30),
+        element(14, 1, ROLE_RADIO, 0, 30),
+        element(20, 0, ROLE_RADIO_GROUP, 0, 40),
+        element(21, 8, ROLE_RADIO, A11Y_TOGGLED, 30),
+        element(25, 0, ROLE_RADIO_GROUP, 0, 40),
+        element(26, 10, ROLE_RADIO, 0, 30),
+        element(30, 0, ROLE_BUTTON, 0, 30),
+        element(0, 0, 0, 0, 2000),
     ];
     let mut shell = open_list_page(&files, &elements, &mut buffers);
     assert!(shell.view(0).calculate_root_max_scroll() > 0);
@@ -7323,41 +7327,41 @@ fn slider_keys_reach_the_guest_ahead_of_page_scroll() {
     let slider_id = 42;
     let elements = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             layout_flags: CONTAINER_COL | LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y,
             width: 800,
             height: 600,
             ..Default::default()
         },
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             width: 2400,
             height: 400,
             ..Default::default()
         },
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: CONTAINER_ROW,
             width: 2400,
             height: 40,
             ..Default::default()
         },
         UiElement {
-            parent_idx: 2,
+            parent_index: 2,
             width: 400,
             height: 24,
             ..Default::default()
         },
         UiElement {
             id: slider_id,
-            parent_idx: 2,
+            parent_index: 2,
             role: ROLE_SLIDER,
             width: 240,
             height: 24,
             ..Default::default()
         },
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             width: 2400,
             height: 2000,
             ..Default::default()
@@ -7592,12 +7596,12 @@ fn a_redraw_guest_past_the_deadline_sends_a_job_each_frame_with_no_wait_until_it
 fn an_animating_view_past_the_deadline_hands_the_decodes_of_its_pictures() {
     let files = GuestFiles::write("animated_decode", 1);
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL,
         ..UiElement::default()
     };
     let picture = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: PIXELS_LEAF,
         text_offset: DATA_PICTURE,
         text_len: PNG.len() as u32,
@@ -8009,7 +8013,7 @@ fn the_active_tab_keeps_its_close_button_width_and_the_others_their_minimum() {
             .map(|tab| find_shell_rect(&shell, item_id(TAB_ID_NAME, tab.serial)).unwrap())
             .collect();
         let tab = find_shell_index(&shell, item_id(TAB_ID_NAME, shell.tabs[0].serial)).unwrap();
-        let strip_index = shell.shell_solver.elements()[tab].parent_idx as usize;
+        let strip_index = shell.shell_solver.elements()[tab].parent_index as usize;
         let strip = shell.shell_solver.node_rect(strip_index);
         let others: Vec<i32> = (rects.iter().enumerate())
             .filter(|&(index, _)| index != active)
@@ -8998,15 +9002,15 @@ fn the_default_zoom_moves_every_pane_but_a_zoomed_one_and_the_interface_zoom_mov
     assert_eq!(read_scales(&shell), [1500, 1250, 1500]);
 }
 
-// Catches a wheel notch, an arrow step, an autoscroll or the scroll of a selection at the edge of its pane that moves the page
-// by the interface zoom, which at 200 % doubles every turn of the wheel on the page.
+// Catches a wheel notch, an arrow step, an auto_scroll or the scroll of a selection at the edge of its pane that moves
+// the page by the interface zoom, which at 200 % doubles every turn of the wheel on the page.
 #[test]
-fn the_wheel_the_arrows_and_the_autoscroll_move_the_page_alike_at_every_interface_zoom() {
+fn the_wheel_the_arrows_and_the_auto_scroll_move_the_page_alike_at_every_interface_zoom() {
     #[derive(Debug, PartialEq)]
     struct PageMoves {
         notch_px: f64,
         arrow_px: i32,
-        autoscroll_speed: f64,
+        auto_scroll_speed: f64,
         edge_scroll_speed: f64,
     }
     let read_moves = |ui_zoom_pct: u16| {
@@ -9020,13 +9024,13 @@ fn the_wheel_the_arrows_and_the_autoscroll_move_the_page_alike_at_every_interfac
         let arrow_px = shell.view(0).read_root_scroll();
         let origin = [640, 400];
         let past_deadzone = 400 + shell.to_device(AUTOSCROLL_DEADZONE_PX) + 40;
-        shell.input.mouse_y = past_deadzone as i16;
-        let autoscroll_speed = shell.calculate_middle_scroll_speed(origin)[VERTICAL];
-        shell.input.mouse_y = (shell.calculate_view_rects()[0].max_y - 10) as i16;
+        shell.input.pointer_y = past_deadzone as i16;
+        let auto_scroll_speed = shell.calculate_middle_scroll_speed(origin)[VERTICAL];
+        shell.input.pointer_y = (shell.calculate_view_rects()[0].max_y - 10) as i16;
         PageMoves {
             notch_px,
             arrow_px,
-            autoscroll_speed,
+            auto_scroll_speed,
             edge_scroll_speed: shell
                 .find_edge_scroll(0, 0)
                 .and_then(|velocity| velocity.axes[VERTICAL])
@@ -9035,7 +9039,7 @@ fn the_wheel_the_arrows_and_the_autoscroll_move_the_page_alike_at_every_interfac
     };
     let at_100 = read_moves(100);
     assert!(at_100.notch_px > 0.0 && at_100.arrow_px > 0);
-    assert!(at_100.autoscroll_speed > 0.0 && at_100.edge_scroll_speed > 0.0);
+    assert!(at_100.auto_scroll_speed > 0.0 && at_100.edge_scroll_speed > 0.0);
     assert_eq!(read_moves(200), at_100);
 }
 
@@ -9045,12 +9049,12 @@ fn the_wheel_the_arrows_and_the_autoscroll_move_the_page_alike_at_every_interfac
 fn the_thumb_keeps_its_least_length_at_every_zoom_of_its_view() {
     let files = GuestFiles::write("zoom_thumb", 1);
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
         ..UiElement::default()
     };
     let tall = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         height: 60_000,
         ..UiElement::default()
     };
@@ -9437,11 +9441,11 @@ fn a_page_down_held_near_the_end_of_a_gliding_list_passes_to_the_page() {
     assert_eq!(shell.view(0).read_root_scroll(), page_destination);
 }
 
-// Catches a middle press that scrolls the page over a list with room, and an autoscroll that runs on once the list left the
-// frame.
+// Catches a middle press that scrolls the page over a list with room, and an auto_scroll that runs on once the list
+// left the frame.
 #[test]
-fn the_middle_autoscroll_moves_the_list_under_the_pointer_and_ends_once_the_list_goes() {
-    let files = GuestFiles::write("list_autoscroll", 2);
+fn the_middle_auto_scroll_moves_the_list_under_the_pointer_and_ends_once_the_list_goes() {
+    let files = GuestFiles::write("list_auto_scroll", 2);
     let mut buffers = FrameBuffers::new();
     let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
     let mut shell = open_list_page(&files, &elements, &mut buffers);
@@ -9449,7 +9453,7 @@ fn the_middle_autoscroll_moves_the_list_under_the_pointer_and_ends_once_the_list
     move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 50);
     let now = Instant::now();
     assert!(shell.apply_mouse_button(MouseButton::Middle, true, now, 1280, 800));
-    shell.input.mouse_y += 100;
+    shell.input.pointer_y += 100;
     shell.step_auto_scroll(now);
     shell.step_auto_scroll(now + MAX_AUTO_SCROLL_STEP);
     assert!(read_list_offset(&shell) > 0);
@@ -9467,7 +9471,7 @@ fn the_middle_autoscroll_moves_the_list_under_the_pointer_and_ends_once_the_list
     buffers.draw(&mut shell);
     let view = shell.view(0);
     assert!(view.calculate_max_scroll(view.find_root_bar(VERTICAL).unwrap()) > 0);
-    assert!(!matches!(shell.mode, Mode::Dragging(Drag::Autoscroll { .. })));
+    assert!(!matches!(shell.mode, Mode::Dragging(Drag::AutoScroll { .. })));
 }
 
 // Catches a selection past the bottom edge of a list that scrolls the page and leaves the list where it was.
@@ -9902,7 +9906,7 @@ fn a_selection_past_the_bottom_right_of_a_wide_list_moves_the_list_on_x_and_the_
 // Catches a list that scrolls only on y with rows wider than its box that a wheel on x, a middle press moved sideways or a
 // selection past its right edge moves sideways.
 #[test]
-fn a_list_that_scrolls_only_on_y_stays_at_0_on_x_under_a_wheel_an_autoscroll_and_a_selection_on_x() {
+fn a_list_that_scrolls_only_on_y_stays_at_0_on_x_under_a_wheel_an_auto_scroll_and_a_selection_on_x() {
     let files = GuestFiles::write("list_y_only", 1);
     let mut buffers = FrameBuffers::new();
     let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
@@ -9913,11 +9917,11 @@ fn a_list_that_scrolls_only_on_y_stays_at_0_on_x_under_a_wheel_an_autoscroll_and
     assert_eq!(read_list_offsets(&shell), [0, 0]);
     let now = Instant::now();
     assert!(shell.apply_mouse_button(MouseButton::Middle, true, now, 1280, 800));
-    shell.input.mouse_x += 100;
+    shell.input.pointer_x += 100;
     shell.step_auto_scroll(now);
     shell.step_auto_scroll(now + MAX_AUTO_SCROLL_STEP);
     assert_eq!(read_list_offsets(&shell), [0, 0]);
-    shell.end_autoscroll();
+    shell.end_auto_scroll();
     move_pointer(&mut shell, &mut buffers, list.x + 4, list.y + 10);
     press_left(&mut shell);
     move_pointer(&mut shell, &mut buffers, list.x + list.w + 30, list.y + 150);
@@ -10068,8 +10072,8 @@ fn a_swipe_in_pixels_moves_a_list_on_both_axes_sideways_and_sideways_with_shift(
     assert_eq!(read_list_offsets(&shell), [52, 30]);
 }
 
-// Catches an autoscroll that goes on in the page a reload brings, and a drag of a thumb that goes on in the page a load
-// brings.
+// Catches an auto_scroll that goes on in the page a reload brings, and a drag of a thumb that goes on in the page a
+// load brings.
 #[test]
 fn a_reload_or_a_load_ends_the_drag_in_the_page_it_replaces() {
     let files = GuestFiles::write("list_drag_reload", 1);
@@ -10079,7 +10083,7 @@ fn a_reload_or_a_load_ends_the_drag_in_the_page_it_replaces() {
     let list = find_list_rect(&shell);
     move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 100);
     assert!(shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
-    assert!(matches!(shell.mode, Mode::Dragging(Drag::Autoscroll { .. })));
+    assert!(matches!(shell.mode, Mode::Dragging(Drag::AutoScroll { .. })));
     shell.reload_view(0, 1280, 800);
     assert!(matches!(shell.mode, Mode::Idle));
 
@@ -10112,7 +10116,7 @@ fn a_new_tab_drops_the_latch_of_the_wheel() {
 // scrolls on both axes with content that fits on x whose cursor shows a move on x.
 #[test]
 fn a_middle_press_moves_one_list_on_every_axis_with_room_and_its_cursor_points_that_way() {
-    let files = GuestFiles::write("list_autoscroll_xy", 1);
+    let files = GuestFiles::write("list_auto_scroll_xy", 1);
     let mut buffers = FrameBuffers::new();
     let elements = build_wide_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y);
     let mut shell = open_list_page(&files, &elements, &mut buffers);
@@ -10121,23 +10125,23 @@ fn a_middle_press_moves_one_list_on_every_axis_with_room_and_its_cursor_points_t
     let now = Instant::now();
     assert!(shell.apply_mouse_button(MouseButton::Middle, true, now, 1280, 800));
     assert_eq!(shell.pick_cursor_icon(false), CursorIcon::AllScroll);
-    shell.input.mouse_x += 100;
-    shell.input.mouse_y += 100;
+    shell.input.pointer_x += 100;
+    shell.input.pointer_y += 100;
     assert_eq!(shell.pick_cursor_icon(false), CursorIcon::SeResize);
     shell.step_auto_scroll(now);
     shell.step_auto_scroll(now + MAX_AUTO_SCROLL_STEP);
     let [list_x, list_y] = read_list_offsets(&shell);
     assert!(list_x > 0 && list_y > 0);
     assert_eq!(shell.view(0).read_root_scroll(), 0);
-    shell.end_autoscroll();
+    shell.end_auto_scroll();
 
     let elements = build_wide_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X);
     let mut shell = open_list_page(&files, &elements, &mut buffers);
     move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 100);
     assert!(shell.apply_mouse_button(MouseButton::Middle, true, now, 1280, 800));
-    shell.input.mouse_y += 100;
+    shell.input.pointer_y += 100;
     assert_eq!(shell.pick_cursor_icon(false), CursorIcon::EwResize);
-    shell.end_autoscroll();
+    shell.end_auto_scroll();
 
     let mut elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y);
     for row in &mut elements[3..3 + LIST_ROWS] {
@@ -10147,8 +10151,8 @@ fn a_middle_press_moves_one_list_on_every_axis_with_room_and_its_cursor_points_t
     move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 100);
     assert!(shell.apply_mouse_button(MouseButton::Middle, true, now, 1280, 800));
     assert_eq!(shell.pick_cursor_icon(false), CursorIcon::NsResize);
-    shell.input.mouse_x += 100;
-    shell.input.mouse_y += 100;
+    shell.input.pointer_x += 100;
+    shell.input.pointer_y += 100;
     assert_eq!(shell.pick_cursor_icon(false), CursorIcon::SResize);
     shell.step_auto_scroll(now);
     shell.step_auto_scroll(now + MAX_AUTO_SCROLL_STEP);
@@ -10312,7 +10316,7 @@ fn a_press_that_switches_the_tabs_keeps_the_tooltip_of_the_pressed_tab_quiet() {
     move_pointer(&mut shell, &mut buffers, x + 1, y);
     shell.advance_deadlines(Instant::now() + TOOLTIP_DELAY);
     buffers.draw(&mut shell);
-    assert_eq!(shell.shell_tips.shown(), None);
+    assert_eq!(shell.shell_tooltips.shown(), None);
 }
 
 // Catches a tooltip that runs the guest, shows before its delay or never, waits again for the next trigger while one shows,
@@ -10326,28 +10330,28 @@ fn a_tooltip_of_the_showcase_shows_after_its_delay_switches_at_once_and_hides_on
     let size = [1280, 800];
     let [x, y] = bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_HELP, size);
     move_pointer(&mut shell, &mut buffers, x, y);
-    assert_eq!(find_shown_view_tip(&shell), None);
+    assert_eq!(find_shown_view_tooltip(&shell), None);
     shell.devtools.timings.guest_fuel.instructions = 0;
     assert!(shell.advance_deadlines(Instant::now() + TOOLTIP_DELAY));
     buffers.draw(&mut shell);
-    let help_tip = "Appears after a brief hover delay with zero guest renders";
-    assert_eq!(find_shown_view_tip(&shell).as_deref(), Some(help_tip));
+    let help_tooltip = "Appears after a brief hover delay with zero guest renders";
+    assert_eq!(find_shown_view_tooltip(&shell).as_deref(), Some(help_tooltip));
     let view = shell.view(0);
     let select = view.solver().node_rect(find_view_element(view, SHOWCASE_VIEW_SELECT));
     move_pointer(&mut shell, &mut buffers, select.x + 5, select.y + 5);
-    assert_eq!(find_shown_view_tip(&shell).as_deref(), Some("List layout"));
+    assert_eq!(find_shown_view_tooltip(&shell).as_deref(), Some("List layout"));
     assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
     let still = winit::event::MouseScrollDelta::LineDelta(0.0, 0.0);
     assert!(shell.scroll(still, Instant::now()));
     buffers.draw(&mut shell);
-    assert_eq!(find_shown_view_tip(&shell), None);
+    assert_eq!(find_shown_view_tooltip(&shell), None);
     move_pointer(&mut shell, &mut buffers, x, y);
     assert!(shell.advance_deadlines(Instant::now() + TOOLTIP_DELAY));
     buffers.draw(&mut shell);
-    assert_eq!(find_shown_view_tip(&shell).as_deref(), Some(help_tip));
+    assert_eq!(find_shown_view_tooltip(&shell).as_deref(), Some(help_tooltip));
     shell.apply_mouse_button(MouseButton::Left, true, Instant::now(), 1280, 800);
     buffers.draw(&mut shell);
-    assert_eq!(find_shown_view_tip(&shell), None);
+    assert_eq!(find_shown_view_tooltip(&shell), None);
 }
 
 // Catches a right press that hands the guest the hover of no solve after a new frame, and a context menu away from the
@@ -10385,19 +10389,19 @@ fn the_new_tab_button_names_its_shortcut_and_a_cut_title_shows_its_whole_text_in
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let collect_tips = |shell: &Shell| -> Vec<String> {
+    let collect_tooltips = |shell: &Shell| -> Vec<String> {
         let solver = &shell.shell_solver;
         (0..solver.elements().len())
             .filter(|&index| solver.elements()[index].role == ROLE_TOOLTIP)
             .map(|index| solver.element_text(index).to_owned())
             .collect()
     };
-    assert!(collect_tips(&shell).is_empty());
+    assert!(collect_tooltips(&shell).is_empty());
     let new_tab = find_shell_rect(&shell, NEW_TAB).unwrap();
     move_pointer(&mut shell, &mut buffers, new_tab.x + 2, new_tab.y + 2);
     assert!(shell.advance_deadlines(Instant::now() + TOOLTIP_DELAY));
     buffers.draw(&mut shell);
-    assert!(collect_tips(&shell).contains(&"New tab (Ctrl+T)".to_owned()));
+    assert!(collect_tooltips(&shell).contains(&"New tab (Ctrl+T)".to_owned()));
     move_pointer(&mut shell, &mut buffers, 1, 1);
 
     let title = "A title longer than its card";
@@ -10420,9 +10424,9 @@ fn the_new_tab_button_names_its_shortcut_and_a_cut_title_shows_its_whole_text_in
     let shown = (0..solver.elements().len())
         .find(|&index| solver.element_text(index) == title && !solver.node_clip(index).is_empty());
     let shown = shown.expect("the shell shows the whole title");
-    let tip = solver.node_rect(shown);
-    assert_eq!(tip.y + 4, rect.y);
-    let overhang = [tip.x + tip.w - 3, tip.y + tip.h / 2];
+    let tooltip = solver.node_rect(shown);
+    assert_eq!(tooltip.y + 4, rect.y);
+    let overhang = [tooltip.x + tooltip.w - 3, tooltip.y + tooltip.h / 2];
     assert!(overhang[0] > rect.x + rect.w);
     move_pointer(&mut shell, &mut buffers, overhang[0], overhang[1]);
     let solver = &shell.shell_solver;
@@ -10986,7 +10990,7 @@ impl FrameBuffers {
         self.draw_at(shell, 1280, 800)
     }
 
-    fn draw_at(&mut self, shell: &mut Shell, viewport_w: u32, viewport_h: u32) -> ShellFrame {
+    fn draw_at(&mut self, shell: &mut Shell, viewport_width: u32, viewport_height: u32) -> ShellFrame {
         self.frame += 1;
         if let Some(slot_bytes) = self.images.calculate_staging_growth(self.staging.len()) {
             self.staging = vec![0u8; slot_bytes];
@@ -10997,8 +11001,8 @@ impl FrameBuffers {
             glyph_pages: &mut self.glyph_pages,
             images: &mut self.images,
             staging: &mut self.staging,
-            viewport_w,
-            viewport_h,
+            viewport_width,
+            viewport_height,
             frame: self.frame,
         };
         let frame = shell.render_frame(&mut slot);
@@ -11115,8 +11119,8 @@ fn glide_to_rest(shell: &mut Shell, buffers: &mut FrameBuffers, at: &mut Instant
     }
 }
 
-fn drop_files(shell: &mut Shell, mouse_x: f64, mouse_y: f64, paths: &[PathBuf]) {
-    shell.record_pointer(PhysicalPosition::new(mouse_x, mouse_y));
+fn drop_files(shell: &mut Shell, pointer_x: f64, pointer_y: f64, paths: &[PathBuf]) {
+    shell.record_pointer(PhysicalPosition::new(pointer_x, pointer_y));
     for path in paths {
         shell.open_dropped_file(path, 1280, 800);
     }
@@ -11150,7 +11154,7 @@ fn open_banded_guest(files: &GuestFiles, cuts: [u16; 2]) -> Shell {
 
 fn build_root() -> UiElement {
     UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     }
 }
@@ -11160,17 +11164,17 @@ fn build_picture_page_image() -> Vec<u8> {
     let bytes = u32::from(width) * u32::from(height) * 4;
     let frame = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             layout_flags: CONTAINER_COL,
             ..UiElement::default()
         },
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: PIXELS_LEAF,
             width,
             height,
             text_len: bytes,
-            ext_idx: 1,
+            ext_index: 1,
             ..UiElement::default()
         },
     ];
@@ -11181,7 +11185,7 @@ fn build_picture_page_image() -> Vec<u8> {
 
 fn open_waking_guest(files: &GuestFiles, wake_at_us: u64) -> Shell {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..UiElement::default()
     };
     let image = build_waking_frame_image(&[root], "Clock", wake_at_us);
@@ -11204,14 +11208,14 @@ fn open_timed_redraw_guest(files: &GuestFiles, output_flags: u32, buffers: &mut 
 
 fn open_disabled_card(files: &GuestFiles) -> Shell {
     let block = UiElement {
-        parent_idx: 1,
+        parent_index: 1,
         width: 80,
         height: 32,
         ..UiElement::default()
     };
     let frame = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             layout_flags: CONTAINER_COL,
             padding: [100, 8, 8, 8],
             gap: 8,
@@ -11219,7 +11223,7 @@ fn open_disabled_card(files: &GuestFiles) -> Shell {
         },
         UiElement {
             id: CARD,
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: CONTAINER_ROW,
             padding: [8; 4],
             gap: 8,
@@ -11233,7 +11237,7 @@ fn open_disabled_card(files: &GuestFiles) -> Shell {
         block,
         UiElement {
             id: STATIC_FIELD,
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: TEXT_INPUT_LEAF,
             width: 200,
             ..block
@@ -11287,7 +11291,7 @@ fn collect_selectable_texts(solver: &LayoutSolver) -> Vec<String> {
     for (index, element) in elements.iter().enumerate() {
         let flags = element.layout_flags;
         let leaf = flags & LEAF_KIND_MASK;
-        let in_skipped = skips.get(element.parent_idx as usize) == Some(&true);
+        let in_skipped = skips.get(element.parent_index as usize) == Some(&true);
         skips[index] = in_skipped || (flags & LAYOUT_NO_SELECT) != 0 || leaf == TEXT_INPUT_LEAF;
         if !skips[index] && leaf != PIXELS_LEAF && element.text_len > 0 {
             texts.push(solver.element_text(index).to_owned());
@@ -11417,7 +11421,7 @@ fn read_view_text(shell: &Shell, id: u64) -> &str {
 
 fn read_frame_motion(shell: &Shell) -> [i16; 2] {
     let context = shell.view(0).read_guest_frame_context();
-    [context.mouse_x, context.mouse_y]
+    [context.pointer_x, context.pointer_y]
 }
 
 fn read_shown_input(view: &View) -> ShownInput {
@@ -11459,9 +11463,9 @@ fn is_dashboard_view_full(view: &View, is_masonry: bool) -> bool {
     let bar = solver.node_rect(find_sticky_bar(solver.elements()));
     let root = solver.node_rect(0);
     let [top, bottom] = [bar.y + bar.h, root.y + root.h];
-    let parent_of = |index: usize| elements[index].parent_idx as usize;
+    let parent_of = |index: usize| elements[index].parent_index as usize;
     let mut spans: Vec<(usize, [i32; 2])> = (elements.iter().enumerate())
-        .filter(|(_, elem)| item_index(elem.id, DASHBOARD_OPEN_ID_NAME).is_some())
+        .filter(|(_, element)| item_index(element.id, DASHBOARD_OPEN_ID_NAME).is_some())
         .map(|(index, _)| {
             let panel = parent_of(parent_of(index));
             let lane = if is_masonry { parent_of(parent_of(panel)) } else { 0 };
@@ -11490,8 +11494,8 @@ fn read_open_tops(view: &View) -> HashMap<u64, i32> {
     let solver = view.solver();
     let root = solver.node_rect(0);
     (solver.elements().iter().enumerate())
-        .filter(|(_, elem)| item_index(elem.id, DASHBOARD_OPEN_ID_NAME).is_some())
-        .map(|(index, elem)| (elem.id, solver.node_rect(index).y))
+        .filter(|(_, element)| item_index(element.id, DASHBOARD_OPEN_ID_NAME).is_some())
+        .map(|(index, element)| (element.id, solver.node_rect(index).y))
         .filter(|&(_, top)| top >= root.y && top < root.y + root.h)
         .collect()
 }
@@ -11500,8 +11504,8 @@ fn is_virtual_list_full(view: &View) -> bool {
     let solver = view.solver();
     let list = find_view_element(view, SHOWCASE_VIRTUAL_LIST);
     let rows: Vec<NodeRect> = (solver.elements().iter().enumerate())
-        .filter(|(_, elem)| {
-            elem.parent_idx as usize == list && item_index(elem.id, SHOWCASE_VIRTUAL_ROW_ID_NAME).is_some()
+        .filter(|(_, element)| {
+            element.parent_index as usize == list && item_index(element.id, SHOWCASE_VIRTUAL_ROW_ID_NAME).is_some()
         })
         .map(|(index, _)| solver.node_rect(index))
         .collect();
@@ -11535,7 +11539,7 @@ fn has_view_text(view: &View, text: &str) -> bool {
 }
 
 // The text of the tooltip of the View the last solve shows
-fn find_shown_view_tip(shell: &Shell) -> Option<String> {
+fn find_shown_view_tooltip(shell: &Shell) -> Option<String> {
     let solver = shell.view(0).solver();
     (0..solver.elements().len().min(solver.count_solved_nodes()))
         .find(|&index| solver.elements()[index].role == ROLE_TOOLTIP && !solver.node_clip(index).is_empty())
@@ -11549,7 +11553,7 @@ fn has_view_element(view: &View, id: u64) -> bool {
 fn read_progress_permille(view: &View) -> u16 {
     let elements = view.solver().elements();
     let progress = find_view_element(view, SHOWCASE_PROGRESS);
-    let parent_of = |element: &UiElement| elements[element.parent_idx as usize].parent_idx as usize;
+    let parent_of = |element: &UiElement| elements[element.parent_index as usize].parent_index as usize;
     (elements.iter())
         .find(|&element| (element.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0 && parent_of(element) == progress)
         .expect("the showcase shows its progress bar")
@@ -12220,19 +12224,19 @@ fn open_link_guest_to(
     focus_id: u64,
     layers: &[UiElement],
 ) -> Shell {
-    let text = |id, role, parent_idx, ext_idx| UiElement {
+    let text = |id, role, parent_index, ext_index| UiElement {
         id,
-        parent_idx,
+        parent_index,
         role,
         text_len: target.len() as u32,
-        ext_idx,
+        ext_index,
         a11y_flags: A11Y_TAKES_POINTER,
         ..UiElement::default()
     };
     // The padding keeps the links below the zone at the top of the View that reveals its bar
     let frame = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             layout_flags: CONTAINER_COL,
             padding: [200, 0, 0, 200],
             ..UiElement::default()
@@ -12242,10 +12246,10 @@ fn open_link_guest_to(
         text(GUEST_LINK, ROLE_LINK, 0, 0),
         UiElement {
             id: CARD_LINK,
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: CONTAINER_COL,
             role: ROLE_LINK,
-            ext_idx: 1,
+            ext_index: 1,
             a11y_flags: A11Y_TAKES_POINTER,
             ..UiElement::default()
         },
@@ -12288,14 +12292,14 @@ fn press_link_element(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64, bu
 fn open_navigating_input_guest(files: &GuestFiles) -> Shell {
     let frame = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             layout_flags: CONTAINER_COL,
             padding: [200, 0, 0, 200],
             ..UiElement::default()
         },
         UiElement {
             id: NAVIGATING_FIELD,
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: TEXT_INPUT_LEAF,
             width: 200,
             height: 32,
@@ -12303,7 +12307,7 @@ fn open_navigating_input_guest(files: &GuestFiles) -> Shell {
         },
         UiElement {
             id: NAVIGATING_BUTTON,
-            parent_idx: 0,
+            parent_index: 0,
             role: ROLE_BUTTON,
             width: 100,
             height: 32,
@@ -12379,7 +12383,7 @@ fn read_field_edit_id(shell: &Shell) -> Option<u64> {
 fn shows_placeholder(view: &View, id: u64) -> bool {
     let index = find_view_element(view, id);
     let elements = view.solver().elements();
-    (elements.get(index + 1)).is_some_and(|next| next.parent_idx == index as u32)
+    (elements.get(index + 1)).is_some_and(|next| next.parent_index == index as u32)
 }
 
 // Opens a Shell with a visible text-field frame and an active hold whose held frame requests focus on that field
@@ -12402,14 +12406,14 @@ fn open_holding_shell(files: &GuestFiles) -> Shell {
 
 fn build_held_field_frame() -> [UiElement; 2] {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         width: 400,
         height: 300,
         ..UiElement::default()
     };
     let field = UiElement {
         id: HELD_FIELD,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: TEXT_INPUT_LEAF,
         width: 200,
         height: 30,

@@ -93,7 +93,7 @@ impl LayoutSolver {
         let container = record.index as usize;
         let port = self.calculate_scrollport(container);
         self.find_anchored_element(container, anchor)
-            .filter(|&index| meets_port(self.read_box(index), port))
+            .filter(|&index| overlaps_port(self.read_box(index), port))
     }
 
     // The text input with focus comes first, as in Chromium. The walk runs over the visible elements while no outer clip
@@ -108,7 +108,7 @@ impl LayoutSolver {
             id != 0
                 && id != DISABLED_ID
                 && self.is_walked_by(container, index)
-                && meets_port(self.read_box(index), port)
+                && overlaps_port(self.read_box(index), port)
         };
         let index = if let Some(index) = field_index.filter(|&index| is_focused_anchor(index)) {
             Some(index)
@@ -133,18 +133,18 @@ impl LayoutSolver {
         let mut fallback = None;
         while let Some(&index) = visible.get(position) {
             let index = index as usize;
-            let elem = &elements[index];
-            if (elem.parent_idx as usize) < bound {
+            let element = &elements[index];
+            if (element.parent_index as usize) < bound {
                 break;
             }
             position += 1;
             let rect = self.read_box(index);
-            let flags = elem.layout_flags;
-            if (flags & PLACEMENT_MASK) != 0 || self.frame.has_flow_offset(index) || !meets_port(rect, port) {
+            let flags = element.layout_flags;
+            if (flags & PLACEMENT_MASK) != 0 || self.frame.has_flow_offset(index) || !overlaps_port(rect, port) {
                 position = skip_visible_subtree(elements, visible, position, index);
                 continue;
             }
-            if elem.id != 0 && elem.id != DISABLED_ID {
+            if element.id != 0 && element.id != DISABLED_ID {
                 if lies_inside_port(rect, port) {
                     return Some(index);
                 }
@@ -164,14 +164,14 @@ impl LayoutSolver {
         let mut fallback = None;
         let mut index = self.intrinsic[container].first_child as usize;
         while index != 0 {
-            let elem = &elements[index];
+            let element = &elements[index];
             let rect = self.read_box(index);
-            let flags = elem.layout_flags;
-            if (flags & PLACEMENT_MASK) != 0 || self.frame.has_flow_offset(index) || !meets_port(rect, port) {
+            let flags = element.layout_flags;
+            if (flags & PLACEMENT_MASK) != 0 || self.frame.has_flow_offset(index) || !overlaps_port(rect, port) {
                 index = self.find_next_in_walk(index, false, bound);
                 continue;
             }
-            if elem.id != 0 && elem.id != DISABLED_ID {
+            if element.id != 0 && element.id != DISABLED_ID {
                 if lies_inside_port(rect, port) {
                     return Some(index);
                 }
@@ -194,7 +194,7 @@ impl LayoutSolver {
             if sibling != 0 {
                 return sibling;
             }
-            at = self.frame.elements()[at].parent_idx as usize;
+            at = self.frame.elements()[at].parent_index as usize;
         }
         0
     }
@@ -212,11 +212,11 @@ impl LayoutSolver {
     fn find_anchored_element(&self, container: usize, anchor: Anchor) -> Option<usize> {
         let elements = self.frame.elements();
         let stored = anchor.index as usize;
-        if elements.get(stored).is_some_and(|elem| elem.id == anchor.id) && self.is_walked_by(container, stored) {
+        if elements.get(stored).is_some_and(|element| element.id == anchor.id) && self.is_walked_by(container, stored) {
             return Some(stored);
         }
         let mut index = container + 1;
-        while index < elements.len() && elements[index].parent_idx as usize >= container {
+        while index < elements.len() && elements[index].parent_index as usize >= container {
             let flags = elements[index].layout_flags;
             let has_flow_offset = self.frame.has_flow_offset(index);
             if (flags & (PLACEMENT_MASK | HOST_HIDDEN)) == 0 && !has_flow_offset && elements[index].id == anchor.id {
@@ -239,12 +239,12 @@ impl LayoutSolver {
         {
             return false;
         }
-        let mut at = elements[index].parent_idx as usize;
+        let mut at = elements[index].parent_index as usize;
         while at > container {
             if (elements[at].layout_flags & (PLACEMENT_MASK | LAYOUT_SCROLL_Y)) != 0 || self.frame.has_flow_offset(at) {
                 return false;
             }
-            at = elements[at].parent_idx as usize;
+            at = elements[at].parent_index as usize;
         }
         at == container
     }
@@ -261,7 +261,7 @@ impl LayoutSolver {
     }
 }
 
-fn meets_port(rect: [i64; 4], [left, top, right, bottom]: [i32; 4]) -> bool {
+fn overlaps_port(rect: [i64; 4], [left, top, right, bottom]: [i32; 4]) -> bool {
     let [port_left, port_top, port_right, port_bottom] = [left, top, right, bottom].map(i64::from);
     rect[0] < port_right && rect[2] > port_left && rect[1] < port_bottom && rect[3] > port_top
 }
@@ -273,14 +273,14 @@ fn lies_inside_port(rect: [i64; 4], [left, top, right, bottom]: [i32; 4]) -> boo
 
 pub(super) fn find_subtree_end(elements: &[UiElement], index: usize) -> usize {
     (index + 1..elements.len())
-        .find(|&at| (elements[at].parent_idx as usize) < index)
+        .find(|&at| (elements[at].parent_index as usize) < index)
         .unwrap_or(elements.len())
 }
 
 fn skip_visible_subtree(elements: &[UiElement], visible: &[u32], mut position: usize, index: usize) -> usize {
     while visible
         .get(position)
-        .is_some_and(|&next| elements[next as usize].parent_idx as usize >= index)
+        .is_some_and(|&next| elements[next as usize].parent_index as usize >= index)
     {
         position += 1;
     }

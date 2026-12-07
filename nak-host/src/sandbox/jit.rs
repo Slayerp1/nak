@@ -92,7 +92,7 @@ impl NativeCode {
     pub(super) fn call(&self, cpu: &mut Cpu, mem: &mut MmuSandbox, a0: u32, fuel: u32) -> Result<u32, GuestFault> {
         cpu.reset_registers(mem, a0);
         let mut native_fuel = i64::from(fuel);
-        let exit = self.run(&mut cpu.regs, &mut native_fuel, mem);
+        let exit = self.run(&mut cpu.registers, &mut native_fuel, mem);
         if exit.pc == FAULT_EXIT_PC {
             return self.recover_from_fault(cpu, mem, exit.fault_ip, native_fuel, fuel);
         }
@@ -140,7 +140,7 @@ impl NativeCode {
             let mut native_fuel = i64::from(budget) - i64::from(entry.count);
             // @SECURITY `entry.code_offset` comes from the read-only jump table after checking
             // that `pc` is aligned inside `.text`, keeping mid-frame re-entry inside translated code
-            let exit = self.run_at(&mut cpu.regs, &mut native_fuel, mem, entry.code_offset as usize);
+            let exit = self.run_at(&mut cpu.registers, &mut native_fuel, mem, entry.code_offset as usize);
             if exit.pc == FAULT_EXIT_PC {
                 let adjusted_fuel = native_fuel + i64::from(frame_remaining - budget);
                 return self.recover_from_fault(cpu, mem, exit.fault_ip, adjusted_fuel, fuel);
@@ -240,11 +240,17 @@ impl NativeCode {
         Ok(native)
     }
 
-    fn run(&self, regs: &mut [u32; 32], fuel: &mut i64, mem: &mut MmuSandbox) -> NativeExit {
-        self.run_at(regs, fuel, mem, self.entry_offset)
+    fn run(&self, registers: &mut [u32; 32], fuel: &mut i64, mem: &mut MmuSandbox) -> NativeExit {
+        self.run_at(registers, fuel, mem, self.entry_offset)
     }
 
-    fn run_at(&self, regs: &mut [u32; 32], fuel: &mut i64, mem: &mut MmuSandbox, target_offset: usize) -> NativeExit {
+    fn run_at(
+        &self,
+        registers: &mut [u32; 32],
+        fuel: &mut i64,
+        mem: &mut MmuSandbox,
+        target_offset: usize,
+    ) -> NativeExit {
         let code_start = self.base.as_ptr().addr();
         NATIVE_RUN.set(Some(NativeRun {
             code_start,
@@ -258,7 +264,7 @@ impl NativeCode {
         // instruction of the table whose `count` the caller has taken from `fuel`
         let exit = unsafe {
             enter_native_code(
-                regs,
+                registers,
                 fuel,
                 mem.arena_base.as_ptr(),
                 self.base.as_ptr(),
@@ -285,7 +291,7 @@ impl NativeCode {
         native_fuel: i64,
         fuel: u32,
     ) -> Result<u32, GuestFault> {
-        let regs_at_fault = cpu.regs;
+        let registers_at_fault = cpu.registers;
         if let Some(index) = self.find_fault_index(fault_ip) {
             let pc = ARENA_CODE_OFFSET + 4 * index as u32;
             let result = cpu.resume(mem, pc, 1, fuel);
@@ -294,14 +300,14 @@ impl NativeCode {
                 return result;
             }
         }
-        abort_with_report(&self.format_crash_report(mem, cpu, &regs_at_fault, fault_ip, native_fuel))
+        abort_with_report(&self.format_crash_report(mem, cpu, &registers_at_fault, fault_ip, native_fuel))
     }
 
     fn format_crash_report(
         &self,
         mem: &MmuSandbox,
         cpu: &Cpu,
-        regs_at_fault: &[u32; 32],
+        registers_at_fault: &[u32; 32],
         fault_ip: u64,
         native_fuel: i64,
     ) -> String {
@@ -340,7 +346,11 @@ impl NativeCode {
                 .zip(code.chunks(16))
                 .map(|(at, row)| format!("{at:#x} {}", format_hex(row))),
         );
-        lines.extend((0..).zip(regs_at_fault).map(|(x, value)| format!("x{x} {value:#010x}")));
+        lines.extend(
+            (0..)
+                .zip(registers_at_fault)
+                .map(|(x, value)| format!("x{x} {value:#010x}")),
+        );
         lines.join("\n")
     }
 
@@ -369,13 +379,13 @@ impl Drop for NativeCode {
 // @SECURITY A fault belongs to the guest only while `NATIVE_RUN` is set, with the instruction pointer inside the code
 // region and the address inside the Arena reservation
 // @SECURITY Every other fault goes to the next handler, so a host bug stays a crash of the host
-pub(super) fn claim_fault(ip: usize, addr: usize) -> Option<usize> {
+pub(super) fn claim_fault(ip: usize, address: usize) -> Option<usize> {
     let run = NATIVE_RUN.get()?;
     let is_native_access = ip.wrapping_sub(run.code_start) < run.code_bytes
-        && addr.wrapping_sub(run.reservation_start) < TOTAL_RESERVE_BYTES;
+        && address.wrapping_sub(run.reservation_start) < TOTAL_RESERVE_BYTES;
     is_native_access.then(|| {
         NATIVE_RUN.set(None);
-        FAULT_ADDRESS.set(addr);
+        FAULT_ADDRESS.set(address);
         run.epilogue
     })
 }
@@ -1014,7 +1024,7 @@ fn format_hex(bytes: &[u8]) -> String {
 // and register pointers above the register block. Adding a push here shifts these offsets and breaks every exit.
 #[unsafe(naked)]
 unsafe extern "sysv64" fn enter_native_code(
-    regs: *mut [u32; 32],
+    registers: *mut [u32; 32],
     fuel: *mut i64,
     arena: *mut u8,
     prologue: *const u8,
@@ -1225,8 +1235,8 @@ mod tests {
         for name in ["dashboard", "showcase"] {
             let packed = nak_pack::pack(&read_guest_elf(name), &TEST_KEY).unwrap();
             let contexts = (0..GUEST_CALLS).map(|call| FrameContext {
-                viewport_w: GUEST_VIEW_W,
-                viewport_h: GUEST_VIEW_H,
+                viewport_width: GUEST_VIEW_W,
+                viewport_height: GUEST_VIEW_H,
                 timestamp_us: START_US + call * FRAME_US,
                 ..FrameContext::default()
             });
@@ -1521,10 +1531,10 @@ mod tests {
         assert!(translated.native.is_some());
         let l = interpreted.mem.layout;
         let mut random = Random { state: 0 };
-        for (call, ctx) in contexts.into_iter().enumerate() {
+        for (call, context) in contexts.into_iter().enumerate() {
             translated.sampler.pending_ranking = Some(random.shuffle_registers());
-            let expected = interpreted.run_render(ctx, &[]);
-            let actual = translated.run_render(ctx, &[]);
+            let expected = interpreted.run_render(context, &[]);
+            let actual = translated.run_render(context, &[]);
             assert_eq!(actual, expected, "call {call}");
             assert!(
                 is_same_section(&interpreted, &translated, l.frame_arena_offset, l.frame_arena_size),
@@ -1571,8 +1581,8 @@ mod tests {
 
     fn create_doom_context(call: u64, hot_id: u64, clicked_id: u64) -> FrameContext {
         FrameContext {
-            viewport_w: DOOM_VIEW_W,
-            viewport_h: DOOM_VIEW_H,
+            viewport_width: DOOM_VIEW_W,
+            viewport_height: DOOM_VIEW_H,
             timestamp_us: START_US + call * FRAME_US,
             hover_ids: [hot_id, 0, 0, 0, 0, 0],
             clicked_id,

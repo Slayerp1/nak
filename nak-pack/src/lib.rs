@@ -120,12 +120,12 @@ pub enum PackError {
 }
 
 /// The ELF must be linked with the `link.x` of `nak-sdk`, or the layout cross-check rejects it.
-pub fn pack(elf: &[u8], key: &[u8; 32]) -> Result<Packed, PackError> {
-    pack_with_options(elf, key, PackOptions::default())
+pub fn pack(elf: &[u8], seed: &[u8; 32]) -> Result<Packed, PackError> {
+    pack_with_options(elf, seed, PackOptions::default())
 }
 
 /// Packages and signs `elf`, applying any title or description overrides in `options`.
-pub fn pack_with_options(elf: &[u8], key: &[u8; 32], options: PackOptions<'_>) -> Result<Packed, PackError> {
+pub fn pack_with_options(elf: &[u8], seed: &[u8; 32], options: PackOptions<'_>) -> Result<Packed, PackError> {
     let guest = parse_elf32(elf)?;
     if guest.manifest.flags & !MANIFEST_PREFETCH_ROUTE != 0 {
         return Err(PackError::ManifestFlags(guest.manifest.flags));
@@ -145,7 +145,7 @@ pub fn pack_with_options(elf: &[u8], key: &[u8; 32], options: PackOptions<'_>) -
         }
         None => description,
     };
-    let signing_key = SigningKey::from_bytes(key);
+    let signing_key = SigningKey::from_bytes(seed);
     let pubkey = signing_key.verifying_key().to_bytes();
     if let Some(chain) = options.key_chain {
         validate_chain_signer(chain, &pubkey).map_err(PackError::InvalidKeyChain)?;
@@ -165,14 +165,14 @@ pub fn pack_with_options(elf: &[u8], key: &[u8; 32], options: PackOptions<'_>) -
 }
 
 /// Panics when the operating system random number generator fails.
-pub fn generate_key() -> [u8; 32] {
-    let mut key = [0; 32];
-    getrandom::fill(&mut key).expect("the operating system random number generator failed");
-    key
+pub fn generate_seed() -> [u8; 32] {
+    let mut seed = [0; 32];
+    getrandom::fill(&mut seed).expect("the operating system random number generator failed");
+    seed
 }
 
-pub fn derive_pubkey(key: &[u8; 32]) -> [u8; 32] {
-    SigningKey::from_bytes(key).verifying_key().to_bytes()
+pub fn derive_pubkey(seed: &[u8; 32]) -> [u8; 32] {
+    SigningKey::from_bytes(seed).verifying_key().to_bytes()
 }
 
 pub fn format_pubkey_hex(pubkey: &[u8; 32]) -> String {

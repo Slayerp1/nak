@@ -27,8 +27,7 @@ use mio::{Events, Interest, Poll, Registry, Token};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use nak_transport::{
-    Clock, SystemClock, UDP_RECV_BUFFER_SIZE, UdpPort, UdpRecvOutcome, event_runs_read, event_runs_write,
-    rearm_writable,
+    Clock, SystemClock, UDP_RECV_BUFFER_SIZE, UdpPort, UdpRecvOutcome, is_read_event, is_write_event, rearm_writable,
 };
 
 use crate::catalog::Catalog;
@@ -40,7 +39,7 @@ use crate::limits::SharedLimits;
 use crate::os::{raise_open_file_limit, set_allocator_thresholds};
 use crate::router::{Router, RouterJob, install_panic_hook};
 use crate::startup::{BackendOptions, ServerSizing, Site};
-use crate::static_files::{DiskRequest, StaticDir};
+use crate::static_files::{DiskRequest, StaticFiles};
 use crate::sync::thread::{self, JoinHandle};
 use crate::sync::{AtomicBool, AtomicUsize, Condvar, Mutex, PoolInstant, Waker, channel};
 use crate::upstream::{PAST_BODY_TEXT, UpstreamAddress, parse_listen_address};
@@ -127,7 +126,7 @@ impl Server {
                 ),
                 _ => format!("cannot bind port {}: {error}", site.port),
             })?;
-        let disk_pool = start_disk_pool(site.static_dir.clone(), sizing.disk_workers)?;
+        let disk_pool = start_disk_pool(site.static_files.clone(), sizing.disk_workers)?;
         let launch = Launch {
             worker_sockets,
             port,
@@ -916,8 +915,8 @@ impl IoLoop {
     fn run_turn(&mut self, events: &Events, now: Instant, read_budget: usize) {
         self.resume_paused(now);
         for event in events.iter() {
-            let runs_read = event_runs_read(event);
-            let runs_write = event_runs_write(event);
+            let runs_read = is_read_event(event);
+            let runs_write = is_write_event(event);
             match event.token() {
                 WAKER => self.core.resume_memory_paused(now),
                 Token(index) if index < FIRST_LISTENER => {
@@ -1528,9 +1527,9 @@ impl IoLoop {
     }
 }
 
-fn start_disk_pool(static_dir: Arc<StaticDir>, count: usize) -> Result<Arc<WorkerPool<DiskRequest>>, String> {
+fn start_disk_pool(static_files: Arc<StaticFiles>, count: usize) -> Result<Arc<WorkerPool<DiskRequest>>, String> {
     WorkerPool::start("disk", count, move |request: DiskRequest, _| {
-        Some(request.execute(&static_dir))
+        Some(request.execute(&static_files))
     })
 }
 

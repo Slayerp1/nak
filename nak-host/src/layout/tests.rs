@@ -140,8 +140,8 @@ const ABSENT_LIST: u64 = id("absent_list");
 const INTRO: u64 = id("intro");
 const COMMENT_ID_NAME: &str = "comment";
 const TWIN: u64 = id("twin");
-const TIP_ANCHOR: u64 = id("tip_anchor");
-const TIP_CHILD: u64 = id("tip_child");
+const TOOLTIP_ANCHOR: u64 = id("tooltip_anchor");
+const TOOLTIP_CHILD: u64 = id("tooltip_child");
 const TWO_AXIS_LIST: u64 = id("two_axis_list");
 const TWO_AXIS_ROW_ID_NAME: &str = "two_axis_row";
 const LEAD_ROW_ID_NAME: &str = "lead_row";
@@ -372,8 +372,8 @@ pub(crate) fn scroll_root(solver: &LayoutSolver, scroll_y: i32) -> ScrollStates 
 /// A page of a box, a list with `list_flags` of `rows` rows of 900 by 40 px in a box of 600 by 300 px with the id
 /// `SCROLLED_LIST` when `has_list` holds, and a box of 2000 px, under a root with `root_flags`.
 pub(crate) fn build_list_frame(rows: usize, has_list: bool, root_flags: u32, list_flags: u32) -> Vec<UiElement> {
-    let element = |parent_idx: u32, width: u16, height: u16| UiElement {
-        parent_idx,
+    let element = |parent_index: u32, width: u16, height: u16| UiElement {
+        parent_index,
         width,
         height,
         bg_color: 0x2020_20FF,
@@ -426,7 +426,7 @@ pub(crate) fn collect_dot_colors(solver: &LayoutSolver, root: usize) -> Vec<u32>
 pub(crate) fn collect_subtree(solver: &LayoutSolver, root: usize) -> Vec<usize> {
     let mut subtree = vec![root];
     for (index, element) in solver.elements().iter().enumerate().skip(root + 1) {
-        if subtree.contains(&(element.parent_idx as usize)) {
+        if subtree.contains(&(element.parent_index as usize)) {
             subtree.push(index);
         }
     }
@@ -507,7 +507,7 @@ impl TestArena {
 
     fn write_frame_header(&mut self, element_count: u32, frame_bytes_used: u32) {
         let [ext_offset, ext_count] = self.ext;
-        let ctx = FrameContext {
+        let context = FrameContext {
             element_count,
             frame_bytes_used,
             ext_offset,
@@ -518,7 +518,7 @@ impl TestArena {
         };
         let start = self.layout.frame_arena_offset as usize;
         let end = start + FRAME_ELEMENTS_OFFSET as usize;
-        self.as_bytes_mut()[start..end].copy_from_slice(bytemuck::bytes_of(&ctx));
+        self.as_bytes_mut()[start..end].copy_from_slice(bytemuck::bytes_of(&context));
     }
 
     pub(crate) fn capture(
@@ -604,11 +604,11 @@ fn measure_pixels_pass0(width: u32, height: u32) {
     let pixels = (frame_end - bytes) & !63;
     arena.as_bytes_mut()[pixels as usize..frame_end as usize].fill(0x5A);
     let picture = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: PIXELS_LEAF,
         text_offset: pixels,
         text_len: bytes,
-        ext_idx: 1,
+        ext_index: 1,
         ..UiElement::default()
     };
     let mut solver = LayoutSolver::new();
@@ -811,15 +811,15 @@ fn measure_card_board(board: Style, cards: &str) {
 fn build_card_list(cards: usize) -> Vec<UiElement> {
     let mut elements = Vec::with_capacity(cards + 1);
     elements.push(UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
         bg_color: 0x11111BFF,
         ..Default::default()
     });
-    for idx in 1..=cards {
+    for index in 1..=cards {
         elements.push(UiElement {
-            id: idx as u64,
-            parent_idx: 0,
+            id: index as u64,
+            parent_index: 0,
             layout_flags: LAYOUT_EXPAND_W,
             height: 80,
             bg_color: 0x1E1E2EFF,
@@ -1063,14 +1063,14 @@ fn collect_zoom_scales(others: &[u16]) -> Vec<u16> {
     scales
 }
 
-fn solve_painted(solver: &mut LayoutSolver, [mouse_x, mouse_y]: [i32; 2], pressed_id: u64) -> Vec<GpuPrimitive> {
+fn solve_painted(solver: &mut LayoutSolver, [pointer_x, pointer_y]: [i32; 2], pressed_id: u64) -> Vec<GpuPrimitive> {
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let viewport = ClipRect::from_viewport(0, 0, 400, 300);
     let solved = solver.solve(
         viewport,
         &ScrollStates::default(),
-        mouse_x,
-        mouse_y,
+        pointer_x,
+        pointer_y,
         pressed_id,
         None,
         None,
@@ -1104,14 +1104,14 @@ fn calculate_center(solver: &LayoutSolver, index: usize) -> [i32; 2] {
 
 pub(crate) fn find_element(solver: &LayoutSolver, id: u64) -> usize {
     let elements = solver.elements();
-    elements.iter().position(|elem| elem.id == id).unwrap()
+    elements.iter().position(|element| element.id == id).unwrap()
 }
 
 fn read_record(solver: &LayoutSolver, index: usize) -> &[u32] {
-    match solver.elements()[index].ext_idx as usize {
+    match solver.elements()[index].ext_index as usize {
         0 => &[],
-        ext_idx => {
-            let record = &solver.frame.ext_words[ext_idx - 1..];
+        ext_index => {
+            let record = &solver.frame.ext_words[ext_index - 1..];
             &record[..count_ext_record_words(record).unwrap()]
         }
     }
@@ -1119,12 +1119,12 @@ fn read_record(solver: &LayoutSolver, index: usize) -> &[u32] {
 
 fn find_text_hit(
     solver: &LayoutSolver,
-    [mouse_x, mouse_y]: [i32; 2],
+    [pointer_x, pointer_y]: [i32; 2],
     extends_selection: bool,
 ) -> Option<(&str, usize)> {
     let hit = solver.hit_test_text_pos(
-        mouse_x,
-        mouse_y,
+        pointer_x,
+        pointer_y,
         extends_selection,
         false,
         &mut DeterministicAtlas::default(),
@@ -1149,15 +1149,15 @@ fn assert_solves_like_a_new_solver(
         solve(&mut fresh, pointer, &mut fresh_prims)
     );
     assert_eq!(kept_prims, fresh_prims);
-    let [mouse_x, mouse_y] = pointer;
+    let [pointer_x, pointer_y] = pointer;
     let collect_state = |solver: &LayoutSolver| {
         let nodes = (0..solver.count_solved_nodes())
             .map(|index| (solver.node_rect(index), solver.node_clip(index)))
             .collect::<Vec<_>>();
         let field = (solver.field_scroll(), solver.field_max_scroll(), solver.caret_rect());
         let hit = (
-            solver.hit_test(mouse_x, mouse_y),
-            solver.hit_test_index(mouse_x, mouse_y),
+            solver.hit_test(pointer_x, pointer_y),
+            solver.hit_test_index(pointer_x, pointer_y),
         );
         (nodes, field, hit)
     };
@@ -1199,10 +1199,10 @@ pub(crate) fn build_host_frame(write: impl FnOnce(&mut Ui<&mut LayoutSolver>)) -
         arena.ext = [table, ext_words.len() as u32];
     }
     let elements: Vec<UiElement> = (host.elements().iter())
-        .map(|elem| UiElement {
-            layout_flags: elem.layout_flags & !(LAYOUT_HOST_SIZED | LAYOUT_HOST_VIRTUAL),
-            text_offset: elem.text_offset + layout.heap_offset,
-            ..*elem
+        .map(|element| UiElement {
+            layout_flags: element.layout_flags & !(LAYOUT_HOST_SIZED | LAYOUT_HOST_VIRTUAL),
+            text_offset: element.text_offset + layout.heap_offset,
+            ..*element
         })
         .collect();
     HostFrame {
@@ -1242,7 +1242,7 @@ fn a_hidden_or_held_frame_whose_bytes_reach_past_its_room_is_refused() {
     let mut arena = TestArena::new();
     let layout = arena.layout;
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..Default::default()
     };
     arena.capture(&mut LayoutSolver::new(), &[root], 0).unwrap();
@@ -1262,7 +1262,7 @@ fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_re
     let layout = arena.layout;
     let mut solver = LayoutSolver::new();
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..Default::default()
     };
     let context = layout.frame_arena_offset as usize;
@@ -1515,15 +1515,15 @@ fn pass0_and_a_hidden_frame_refuse_a_range_that_leaves_out_the_viewport_they_wer
     let context = arena.layout.frame_arena_offset as usize;
     let mut solver = LayoutSolver::new();
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..Default::default()
     };
     let mut title = String::new();
     let mut check = |ranges: [[u16; 2]; 2], viewport: [u16; 2], arena_viewport: [u16; 2]| {
         arena.capture(&mut solver, &[root], 0).unwrap();
         let fields = [
-            (offset_of!(FrameContext, viewport_w), arena_viewport[0]),
-            (offset_of!(FrameContext, viewport_h), arena_viewport[1]),
+            (offset_of!(FrameContext, viewport_width), arena_viewport[0]),
+            (offset_of!(FrameContext, viewport_height), arena_viewport[1]),
             (offset_of!(FrameContext, valid_w_min), ranges[0][0]),
             (offset_of!(FrameContext, valid_w_end), ranges[0][1]),
             (offset_of!(FrameContext, valid_h_min), ranges[1][0]),
@@ -1599,7 +1599,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     let record_bytes = arena.write_ext_table(&stretched);
     for pixels_offset in [layout.rodata_offset, layout.rodata_offset + 1] {
         let valid_rgba = [UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             layout_flags: PIXELS_LEAF,
             bg_color: PAINT_REST_BG,
             border_color: 0xCBA6F7FF,
@@ -1609,7 +1609,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
             text_len: 32,
             width: 320,
             height: 200,
-            ext_idx: 1,
+            ext_index: 1,
             ..Default::default()
         }];
         arena.capture(&mut solver, &valid_rgba, record_bytes).unwrap();
@@ -1652,7 +1652,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     arena.ext = [0, 0];
 
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..Default::default()
     };
     let text = |text_offset: u32, text_len: u32| UiElement {
@@ -1681,11 +1681,11 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     let record_bytes = arena.write_ext_table(&build_image_record(32, 32, 0));
     let picture = UiElement {
         layout_flags: PIXELS_LEAF,
-        ext_idx: 1,
+        ext_index: 1,
         ..text(layout.rodata_offset, pixel_bytes)
     };
     let mut pictures = vec![picture; (MAX_FRAME_ARENA_BYTES / pixel_bytes) as usize];
-    pictures[1..].iter_mut().for_each(|element| element.parent_idx = 0);
+    pictures[1..].iter_mut().for_each(|element| element.parent_index = 0);
     assert_eq!(
         arena.capture(&mut solver, &pictures, record_bytes),
         Ok(()),
@@ -1698,7 +1698,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     arena.write_text_input(layout.heap_offset + 16, 4, b"a\nb\r");
     let field = |id: u64, text_offset: u32, flags: u32| UiElement {
         id,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: TEXT_INPUT_LEAF | flags,
         ..text(text_offset, 8)
     };
@@ -1719,11 +1719,11 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     arena.write_words(table, &[hover_bg, PAINT_HOVER_BG, 0, 0, 0]);
     arena.ext = [table, 5];
     let plain = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         ..Default::default()
     };
     let mut painted = plain;
-    painted.ext_idx = 1;
+    painted.ext_index = 1;
     assert_eq!(
         arena.capture(&mut solver, &[root, plain, painted], frame_bytes_used),
         Ok(()),
@@ -1877,13 +1877,13 @@ fn pass0_keeps_the_fields_in_tree_order_and_drops_a_focus_request_for_anything_e
     let mut arena = TestArena::new();
     let mut elements = [1, 3, 2].map(|id| UiElement {
         id,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: TEXT_INPUT_LEAF,
         text_offset: arena.layout.data_offset,
         text_len: 4,
         ..Default::default()
     });
-    elements[0].parent_idx = u32::MAX;
+    elements[0].parent_index = u32::MAX;
     let mut solver = LayoutSolver::new();
     arena.capture(&mut solver, &elements, 0).unwrap();
     let steps = [false, true].map(|is_backward| solver.find_next_focus(1, is_backward));
@@ -1909,9 +1909,9 @@ fn pass0_keeps_the_fields_in_tree_order_and_drops_a_focus_request_for_anything_e
 fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
-    let element = |id, parent_idx, role, a11y_flags| UiElement {
+    let element = |id, parent_index, role, a11y_flags| UiElement {
         id,
-        parent_idx,
+        parent_index,
         role,
         a11y_flags,
         width: 40,
@@ -1992,9 +1992,9 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
 fn radio_groups_use_roving_tab_and_wrap_arrow_steps() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
-    let element = |id, parent_idx, role, a11y_flags| UiElement {
+    let element = |id, parent_index, role, a11y_flags| UiElement {
         id,
-        parent_idx,
+        parent_index,
         role,
         a11y_flags,
         width: 40,
@@ -2122,9 +2122,9 @@ fn radio_groups_use_roving_tab_and_wrap_arrow_steps() {
 fn the_focus_ring_keeps_to_the_edges_an_ancestor_cuts() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
-    let element = |id, parent_idx, layout_flags, role, [width, height]: [u16; 2]| UiElement {
+    let element = |id, parent_index, layout_flags, role, [width, height]: [u16; 2]| UiElement {
         id,
-        parent_idx,
+        parent_index,
         layout_flags,
         role,
         width,
@@ -2208,18 +2208,18 @@ fn pass0_names_the_first_text_that_is_not_utf8_by_itself() {
     arena.write_text_input(split_field_offset, 3, &[0xC3, b'\n', 0xA9]);
     arena.write_text_input(field_offset, 5, "x\r\né".as_bytes());
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..Default::default()
     };
     let text = |k: usize| UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         text_offset: layout.heap_offset + 16 * k as u32,
         text_len: pieces[k].len() as u32,
         ..Default::default()
     };
     let field = |text_offset: u32| UiElement {
         id: FIELD,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: TEXT_INPUT_LEAF,
         text_offset,
         text_len: 8,
@@ -2227,11 +2227,11 @@ fn pass0_names_the_first_text_that_is_not_utf8_by_itself() {
     };
     let record_bytes = arena.write_ext_table(&build_image_record(1, 1, 0));
     let picture = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: PIXELS_LEAF,
         text_offset: layout.rodata_offset,
         text_len: 4,
-        ext_idx: 1,
+        ext_index: 1,
         ..Default::default()
     };
     let mut solver = LayoutSolver::new();
@@ -2271,12 +2271,12 @@ fn pass0_lists_the_watched_elements_and_refuses_one_the_host_cannot_find_by_its_
     let mut solver = LayoutSolver::new();
     let watched = |id: u64, watch: u32| UiElement {
         id,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: watch << WATCH_SHIFT,
         ..Default::default()
     };
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..watched(ROW, WATCH_SIZE_AND_VISIBILITY)
     };
     let elements = [root, watched(0, WATCH_NONE), watched(CARD, WATCH_SCROLL)];
@@ -2347,7 +2347,7 @@ fn pass0_lists_the_watched_elements_and_refuses_one_the_host_cannot_find_by_its_
     arena.capture(&mut solver, &crowded, 0).unwrap();
     assert_eq!(solver.frame.watched.len(), limit as usize);
     let plain = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..Default::default()
     };
     arena.capture(&mut solver, &[plain], 0).unwrap();
@@ -2383,7 +2383,7 @@ fn pass0_cuts_a_long_title_on_a_character_and_leaves_out_what_a_title_never_hold
     ];
     let rodata = layout.rodata_offset;
     let root = [UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..Default::default()
     }];
     for (name, bytes, title) in accepted {
@@ -2416,14 +2416,14 @@ fn watched_boxes_hold_the_inner_box_inside_the_view_and_wake_the_guest_only_for_
     let mut solver = LayoutSolver::new();
     let root = UiElement {
         id: ROW,
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y | WATCH_SCROLL << WATCH_SHIFT,
         padding: [10, 20, 30, 40],
         ..Default::default()
     };
     let card = UiElement {
         id: CARD,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT,
         width: 100,
         height: 50,
@@ -2431,7 +2431,7 @@ fn watched_boxes_hold_the_inner_box_inside_the_view_and_wake_the_guest_only_for_
         ..Default::default()
     };
     let filler = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         height: 3000,
         ..Default::default()
     };
@@ -2458,13 +2458,13 @@ fn watched_boxes_hold_the_inner_box_inside_the_view_and_wake_the_guest_only_for_
         id: ROW,
         x: 40,
         y: 10,
-        w: 740,
-        h: 560,
-        content_w: 740,
-        content_h: 3050,
+        width: 740,
+        height: 560,
+        content_width: 740,
+        content_height: 3050,
         scroll_y: max_scroll_y,
-        dev_inner_w: 740,
-        dev_inner_h: 560,
+        dev_inner_width: 740,
+        dev_inner_height: 560,
         flags: WATCH_FLAG_VISIBLE,
         ..WatchEntry::default()
     };
@@ -2472,12 +2472,12 @@ fn watched_boxes_hold_the_inner_box_inside_the_view_and_wake_the_guest_only_for_
         id: CARD,
         x: 44,
         y: 10 + 1 - max_scroll_y,
-        w: 94,
-        h: 46,
-        content_w: 94,
-        content_h: 46,
-        dev_inner_w: 94,
-        dev_inner_h: 46,
+        width: 94,
+        height: 46,
+        content_width: 94,
+        content_height: 46,
+        dev_inner_width: 94,
+        dev_inner_height: 46,
         ..WatchEntry::default()
     };
     assert_eq!(entries, [root_entry, card_entry]);
@@ -2496,10 +2496,10 @@ fn watched_boxes_hold_the_inner_box_inside_the_view_and_wake_the_guest_only_for_
     });
     assert!(!solver.build_watch_entries(&quiet, &mut entries), "moves alone");
     let waking: [(&str, EditSent); 5] = [
-        ("a new size", |sent| sent[1].w += 1),
+        ("a new size", |sent| sent[1].width += 1),
         ("a box seen before", |sent| sent[1].flags = WATCH_FLAG_VISIBLE),
         ("a scroll of the root", |sent| sent[0].scroll_y -= 1),
-        ("a content of the root", |sent| sent[0].content_h += 1),
+        ("a content of the root", |sent| sent[0].content_height += 1),
         ("a new id", |sent| sent[1].id = OTHER_ROW),
     ];
     for (name, edit) in waking {
@@ -2517,12 +2517,12 @@ fn a_frame_with_more_than_32_watches_finds_the_last_entry_of_each_by_its_id() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..Default::default()
     };
     let cell = |k: u32| UiElement {
         id: item_id("cell", k),
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT,
         width: 100,
         height: 10,
@@ -2536,7 +2536,7 @@ fn a_frame_with_more_than_32_watches_finds_the_last_entry_of_each_by_its_id() {
     let mut sent = entries.clone();
     sent.reverse();
     assert!(!solver.build_watch_entries(&sent, &mut entries));
-    sent[5].h += 1;
+    sent[5].height += 1;
     assert!(solver.build_watch_entries(&sent, &mut entries));
 }
 
@@ -2547,7 +2547,7 @@ fn a_solve_wakes_a_watched_root_whose_box_a_resize_or_a_scale_changes() {
     let mut arena = TestArena::new();
     let watched_root = |layout_flags: u32, width: u16, height: u16| UiElement {
         id: ROW,
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL | layout_flags | WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT,
         width,
         height,
@@ -2555,7 +2555,7 @@ fn a_solve_wakes_a_watched_root_whose_box_a_resize_or_a_scale_changes() {
         ..Default::default()
     };
     let child = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         height: 40,
         ..Default::default()
     };
@@ -2605,13 +2605,13 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     arena.as_bytes_mut()[rodata..rodata + chars as usize].fill(b'a');
     let wide_text = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             layout_flags: CONTAINER_ROW,
             bg_color: 0x1111_1BFF,
             ..Default::default()
         },
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             text_offset: layout.rodata_offset,
             text_len: chars,
             font_size: FONT_PX_MASK,
@@ -2636,13 +2636,13 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     assert_eq!(prims[1].size[0] as i64, expected_w);
 
     let mut wide_row = vec![UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_ROW,
         bg_color: 0x1111_1BFF,
         ..Default::default()
     }];
     wide_row.extend((0..32_769).map(|_| UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         width: u16::MAX,
         height: 10,
         bg_color: 0x3132_44FF,
@@ -2666,21 +2666,21 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     );
 
     let mut nested_rows = vec![UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_ROW,
         ..Default::default()
     }];
     for row in (0..120).step_by(2) {
         for layout_flags in [LAYOUT_EXPAND_W, CONTAINER_ROW | LAYOUT_EXPAND_W] {
             nested_rows.push(UiElement {
-                parent_idx: row,
+                parent_index: row,
                 layout_flags,
                 ..Default::default()
             });
         }
     }
     nested_rows.push(UiElement {
-        parent_idx: 120,
+        parent_index: 120,
         width: u16::MAX,
         height: 10,
         ..Default::default()
@@ -2700,13 +2700,13 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     assert_eq!(solver.node_rect(0).w, 1000);
 
     let mut shrinking_row = vec![UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_ROW,
         gap: u16::MAX,
         ..Default::default()
     }];
     shrinking_row.extend((0..100_000).map(|_| UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: LAYOUT_TEXT_WRAP,
         text_offset: layout.rodata_offset,
         text_len: 8,
@@ -2864,7 +2864,7 @@ fn pass2_and_pass4_conserve_exact_pixels_across_main_and_cross_axes() {
 
     let elements = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             layout_flags: CONTAINER_ROW,
             padding: [10, 13, 10, 13],
             gap: 7,
@@ -2872,33 +2872,33 @@ fn pass2_and_pass4_conserve_exact_pixels_across_main_and_cross_axes() {
             ..Default::default()
         },
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             width: 100,
             layout_flags: LAYOUT_EXPAND_H,
             bg_color: 0x313244FF,
             ..Default::default()
         },
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: CONTAINER_COL | LAYOUT_EXPAND_W | LAYOUT_EXPAND_H,
             bg_color: 0x45475AFF,
             ..Default::default()
         },
         UiElement {
-            parent_idx: 2,
+            parent_index: 2,
             width: 80,
             height: 30,
             bg_color: 0x585B70FF,
             ..Default::default()
         },
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: LAYOUT_EXPAND_W | LAYOUT_EXPAND_H,
             bg_color: 0x313244FF,
             ..Default::default()
         },
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: LAYOUT_EXPAND_W | LAYOUT_EXPAND_H,
             bg_color: 0x313244FF,
             ..Default::default()
@@ -2930,8 +2930,8 @@ fn pass2_and_pass4_conserve_exact_pixels_across_main_and_cross_axes() {
     assert!(shares.iter().max().unwrap() - shares.iter().min().unwrap() <= 1);
 
     // Cross-axis expand law: all `LAYOUT_EXPAND_H` children take `inner_h = 600 - 20 = 580`.
-    for idx in [1, 2, 4, 5] {
-        assert_eq!(prims[idx].size[1] as i32, 580);
+    for index in [1, 2, 4, 5] {
+        assert_eq!(prims[index].size[1] as i32, 580);
     }
 }
 
@@ -2945,40 +2945,40 @@ fn zero_guest_cycle_resize_reflows_wrapped_rows_and_text() {
 
     let elements = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             layout_flags: CONTAINER_COL,
             bg_color: 0x11111BFF,
             ..Default::default()
         },
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: CONTAINER_WRAP_GREEDY | LAYOUT_TEXT_WRAP | LAYOUT_EXPAND_W | CENTER_CROSS,
             bg_color: 0x1E1E2EFF,
             ..Default::default()
         },
         UiElement {
-            parent_idx: 1,
+            parent_index: 1,
             width: 300,
             height: 20,
             bg_color: 0x313244FF,
             ..Default::default()
         },
         UiElement {
-            parent_idx: 1,
+            parent_index: 1,
             width: 200,
             height: 100,
             bg_color: 0x45475AFF,
             ..Default::default()
         },
         UiElement {
-            parent_idx: 1,
+            parent_index: 1,
             width: 300,
             height: 100,
             bg_color: 0x585B70FF,
             ..Default::default()
         },
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: LAYOUT_EXPAND_W,
             height: 40,
             bg_color: 0xCBA6F7FF,
@@ -3749,7 +3749,7 @@ fn a_host_frame_built_with_nak_ui_lands_in_the_solver_with_its_parents_texts_and
     });
     assert_eq!(ui.element_count(), 6);
 
-    let parents: Vec<u32> = solver.elements().iter().map(|element| element.parent_idx).collect();
+    let parents: Vec<u32> = solver.elements().iter().map(|element| element.parent_index).collect();
     assert_eq!(parents, [u32::MAX, 0, 1, 1, 0, 0]);
     let texts: Vec<&str> = (0..6).map(|index| solver.element_text(index)).collect();
     assert_eq!(texts, ["", "", "first", "second", "count 42", "Go"]);
@@ -4482,14 +4482,14 @@ fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_a
     });
     solve_painted(&mut solver, NO_POINTER, 0);
     let points = [1, 3, 5, 6, 7, 9, 10, 12].map(|index| calculate_center(&solver, index));
-    let found = points.map(|[mouse_x, mouse_y]| {
+    let found = points.map(|[pointer_x, pointer_y]| {
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let viewport = ClipRect::from_viewport(0, 0, 400, 300);
         let solved = solver.solve(
             viewport,
             &ScrollStates::default(),
-            mouse_x,
-            mouse_y,
+            pointer_x,
+            pointer_y,
             0,
             None,
             None,
@@ -4512,13 +4512,13 @@ fn a_pressed_paint_on_a_target_without_an_id_does_not_make_it_pressable_and_with
             ui.element(target.active(Paint::new().bg(PAINT_ACTIVE_BG)));
         });
         solve_painted(&mut solver, NO_POINTER, 0);
-        let [mouse_x, mouse_y] = calculate_center(&solver, 1);
+        let [pointer_x, pointer_y] = calculate_center(&solver, 1);
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let solved = solver.solve(
             ClipRect::from_viewport(0, 0, 400, 300),
             &ScrollStates::default(),
-            mouse_x,
-            mouse_y,
+            pointer_x,
+            pointer_y,
             0,
             None,
             None,
@@ -4558,7 +4558,7 @@ fn a_tab_draws_its_three_dots_only_where_they_fit_and_keeps_every_child_inside_i
         }
         let element = solver.elements()[tab];
         let children: Vec<usize> = (collect_subtree(&solver, tab).into_iter())
-            .filter(|&index| solver.elements()[index].parent_idx as usize == tab)
+            .filter(|&index| solver.elements()[index].parent_index as usize == tab)
             .collect();
         let children_w: i32 = (children.iter()).map(|&index| solver.node_rect(index).w).sum();
         let gaps_w = i32::from(element.gap) * (children.len() as i32 - 1);
@@ -4612,7 +4612,7 @@ fn an_element_that_does_not_take_the_pointer_lights_only_with_its_nearest_target
         ui.element(press_only);
     });
     assert_eq!(solver.frame.ext_words.len(), 10);
-    let [baked, found] = [2, 7].map(|index| solver.elements()[index].ext_idx);
+    let [baked, found] = [2, 7].map(|index| solver.elements()[index].ext_index);
     assert_eq!([baked, found], [6, 6]);
     let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
     let [track, other_track, ownerless, press_only] = rest[..] else {
@@ -4659,20 +4659,20 @@ fn a_picture_under_the_pointer_takes_its_hover_bg_and_border_and_keeps_its_buffe
     arena.ext = [table, record.len() as u32];
     let picture = UiElement {
         id: PICTURE,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: PIXELS_LEAF,
         text_offset: pixels,
         text_len: 16,
         width: 20,
         height: 20,
         bg_color: PAINT_REST_BG,
-        ext_idx: 1,
+        ext_index: 1,
         a11y_flags: A11Y_TAKES_POINTER,
         ..Default::default()
     };
     let elements = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             layout_flags: CONTAINER_COL,
             padding: [8; 4],
             ..Default::default()
@@ -4730,19 +4730,19 @@ fn each_fit_draws_its_picture_at_the_size_css_gives_it_and_a_natural_size_follow
     let picture = |fit: u32, [width, height]: [u16; 2]| {
         let record = fits.iter().position(|&each| each == fit).unwrap() as u32;
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: PIXELS_LEAF,
             text_offset: wide_pixels,
             text_len: wide_bytes,
             width,
             height,
-            ext_idx: record * 5 + 1,
+            ext_index: record * 5 + 1,
             ..UiElement::default()
         }
     };
     let elements = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             ..UiElement::default()
         },
         picture(IMAGE_FIT_CONTAIN, [200, 50]),
@@ -4757,7 +4757,7 @@ fn each_fit_draws_its_picture_at_the_size_css_gives_it_and_a_natural_size_follow
         UiElement {
             text_offset: tall_pixels,
             text_len: tall_bytes,
-            ext_idx: fits.len() as u32 * 5 + 1,
+            ext_index: fits.len() as u32 * 5 + 1,
             ..picture(IMAGE_FIT_COVER, [100, 100])
         },
     ];
@@ -5000,7 +5000,7 @@ fn an_encoded_picture_takes_the_size_in_its_header_on_the_first_frame_and_a_brok
         },
         UiElement {
             height: 8,
-            ext_idx: 1,
+            ext_index: 1,
             ..build_encoded_picture(starts[2], FILES[2])
         },
         build_encoded_picture(starts[3], FILES[3]),
@@ -5099,7 +5099,7 @@ fn the_store_drops_the_copies_a_frame_left_out_at_its_end_and_fails_a_frame_past
     let len = 7 << 19;
     let build_frame = |first: u32, count: u32| {
         let pictures = (first..first + count).map(|shorter| UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: PIXELS_LEAF,
             text_offset: start,
             text_len: len - shorter,
@@ -5153,16 +5153,16 @@ fn a_list_of_1000_encoded_pictures_has_its_final_layout_on_the_first_frame() {
 fn the_decode_margin_holds_the_pictures_within_one_size_of_their_scroll_container_nearest_first() {
     let mut arena = TestArena::new();
     let heap = arena.layout.heap_offset;
-    let container = |id: u64, parent_idx: u32, height: u16, flags: u32| UiElement {
+    let container = |id: u64, parent_index: u32, height: u16, flags: u32| UiElement {
         id,
-        parent_idx,
+        parent_index,
         layout_flags: CONTAINER_COL | flags,
         width: 40,
         height,
         ..UiElement::default()
     };
-    let picture = |index: u32, parent_idx: u32| UiElement {
-        parent_idx,
+    let picture = |index: u32, parent_index: u32| UiElement {
+        parent_index,
         width: 40,
         height: 40,
         ..build_encoded_picture(heap + index * 512, PNG)
@@ -5215,14 +5215,14 @@ fn the_decode_margin_of_a_carousel_in_a_page_holds_its_next_slide_and_leaves_the
     }
     let carousel = UiElement {
         id: 1,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: CONTAINER_ROW | LAYOUT_SCROLL_X,
         width: 400,
         height: 100,
         ..UiElement::default()
     };
     let slides = (0..3).map(|index| UiElement {
-        parent_idx: 1,
+        parent_index: 1,
         width: 400,
         height: 100,
         ..build_encoded_picture(heap + index * 512, PNG)
@@ -5244,28 +5244,28 @@ fn the_decode_margin_holds_a_picture_that_several_elements_show_at_the_nearest_o
     for index in 0..3 {
         arena.write_bytes(heap + index * 512, PNG);
     }
-    let shown = |index: u32, parent_idx: u32| UiElement {
-        parent_idx,
+    let shown = |index: u32, parent_index: u32| UiElement {
+        parent_index,
         width: 400,
         height: 50,
         ..build_encoded_picture(heap + index * 512, PNG)
     };
     let closed = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: CONTAINER_COL,
         width: 400,
         height: 50,
         ..UiElement::default()
     };
     let spacer = UiElement {
-        parent_idx: 1,
+        parent_index: 1,
         width: 400,
         height: 400,
         ..UiElement::default()
     };
     let list = UiElement {
         id: 2,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
         width: 400,
         height: 100,
@@ -5295,7 +5295,7 @@ fn the_decode_margin_of_a_list_in_a_fixed_shell_holds_the_rows_within_one_height
         arena.write_bytes(heap + index * 512, PNG);
     }
     let shell = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: CONTAINER_COL,
         width: 400,
         height: 100,
@@ -5303,14 +5303,14 @@ fn the_decode_margin_of_a_list_in_a_fixed_shell_holds_the_rows_within_one_height
     };
     let list = UiElement {
         id: 2,
-        parent_idx: 1,
+        parent_index: 1,
         layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
         width: 400,
         height: 100,
         ..UiElement::default()
     };
     let rows = (0..5).map(|index| UiElement {
-        parent_idx: 2,
+        parent_index: 2,
         width: 400,
         height: 50,
         ..build_encoded_picture(heap + index * 512, PNG)
@@ -5332,21 +5332,21 @@ fn the_decode_margin_leaves_out_a_container_five_screens_below() {
         ..build_column_root()
     };
     let spacer = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         width: 400,
         height: 5 * 300,
         ..UiElement::default()
     };
     let container = UiElement {
         id: 3,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
         width: 400,
         height: 100,
         ..UiElement::default()
     };
     let pictures = (0..2).map(|index| UiElement {
-        parent_idx: 2,
+        parent_index: 2,
         width: 400,
         height: 50,
         ..build_encoded_picture(heap + index * 512, PNG)
@@ -5368,21 +5368,21 @@ fn the_decode_margin_of_10000_pictures_under_10000_nested_containers_holds_the_r
         arena.write_bytes(rodata + index * len, PNG);
     }
     let nested = (1..count).map(|index| UiElement {
-        parent_idx: index - 1,
+        parent_index: index - 1,
         layout_flags: CONTAINER_COL,
         width: 400,
         ..UiElement::default()
     });
     let list = UiElement {
         id: 4,
-        parent_idx: count - 1,
+        parent_index: count - 1,
         layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
         width: 400,
         height: 100,
         ..UiElement::default()
     };
     let rows = (0..count).map(|index| UiElement {
-        parent_idx: count,
+        parent_index: count,
         width: 400,
         height: 10,
         ..build_encoded_picture(rodata + index * len, PNG)
@@ -5414,19 +5414,19 @@ fn the_decode_margin_of_one_picture_below_5000_elements_computes_the_clips_of_it
     let heap = arena.layout.heap_offset;
     arena.write_bytes(heap, PNG);
     let rows = (0..count).map(|_| UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         width: 400,
         height: 10,
         ..UiElement::default()
     });
-    let containers = [0, count + 1].map(|parent_idx| UiElement {
-        parent_idx,
+    let containers = [0, count + 1].map(|parent_index| UiElement {
+        parent_index,
         layout_flags: CONTAINER_COL,
         width: 400,
         ..UiElement::default()
     });
     let picture = UiElement {
-        parent_idx: count + 2,
+        parent_index: count + 2,
         width: 400,
         height: 50,
         ..build_encoded_picture(heap, PNG)
@@ -5473,7 +5473,7 @@ fn a_picture_without_a_record_takes_the_host_sizing_bit_and_a_guest_one_fails_th
         })
     );
     let unsupported = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: LAYOUT_HOST_VIRTUAL,
         ..UiElement::default()
     };
@@ -5489,7 +5489,7 @@ fn a_picture_without_a_record_takes_the_host_sizing_bit_and_a_guest_one_fails_th
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| ui.image_bytes(Style::new(), PNG));
     let host_picture = solver.elements()[1];
-    assert_eq!(host_picture.ext_idx, 0);
+    assert_eq!(host_picture.ext_index, 0);
     assert_ne!(host_picture.layout_flags & LAYOUT_HOST_SIZED, 0);
 }
 
@@ -5506,7 +5506,10 @@ fn a_picture_whose_visit_failed_keeps_the_guest_sizing_bit_in_the_first_error() 
     let scrolled = PIXELS_LEAF | LAYOUT_HOST_SIZED | LAYOUT_SCROLL_Y;
     let cases = [
         (
-            UiElement { ext_idx: 1, ..flagged },
+            UiElement {
+                ext_index: 1,
+                ..flagged
+            },
             LayoutError::UnsupportedLayoutFlags {
                 index: 1,
                 flags: PIXELS_LEAF | LAYOUT_HOST_SIZED,
@@ -5604,7 +5607,7 @@ fn a_failed_pass_0_drops_the_pictures_it_read() {
         .unwrap();
     assert_eq!(images.broken_count(), 1);
     let orphan = UiElement {
-        parent_idx: 5,
+        parent_index: 5,
         ..UiElement::default()
     };
     let failed = [build_column_root(), build_encoded_picture(rodata, PNG), orphan];
@@ -5689,21 +5692,21 @@ fn a_pending_path_slot_in_an_open_top_layer_below_its_anchor_is_wanted() {
     let rodata = arena.layout.rodata_offset;
     arena.write_bytes(rodata, b"/a");
     let anchor = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         width: 100,
         height: 20,
         ..UiElement::default()
     };
     let layer = UiElement {
         id: MENU_PANEL,
-        parent_idx: 1,
+        parent_index: 1,
         layout_flags: CONTAINER_COL | PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT,
         width: 100,
         height: 60,
         ..UiElement::default()
     };
     let picture = UiElement {
-        parent_idx: 2,
+        parent_index: 2,
         width: 40,
         height: 20,
         ..build_path_picture(rodata, b"/a")
@@ -5723,21 +5726,21 @@ fn a_pending_path_slot_in_a_hover_layer_is_wanted_only_while_its_tooltip_shows()
     arena.write_bytes(rodata, b"/a");
     let anchor = UiElement {
         id: CARD,
-        parent_idx: 0,
+        parent_index: 0,
         width: 100,
         height: 20,
         a11y_flags: A11Y_TAKES_POINTER,
         ..UiElement::default()
     };
     let layer = UiElement {
-        parent_idx: 1,
+        parent_index: 1,
         layout_flags: CONTAINER_COL | PLACEMENT_TOP_LAYER_HOVER << PLACEMENT_SHIFT,
         width: 100,
         height: 60,
         ..UiElement::default()
     };
     let picture = UiElement {
-        parent_idx: 2,
+        parent_index: 2,
         width: 40,
         height: 20,
         ..build_path_picture(rodata, b"/a")
@@ -5745,7 +5748,7 @@ fn a_pending_path_slot_in_a_hover_layer_is_wanted_only_while_its_tooltip_shows()
     let elements = [build_column_root(), anchor, layer, picture];
     let mut solver = capture_pending_paths(&mut arena, &elements);
     assert!(read_wanted_paths(&mut solver).is_empty());
-    solver.set_shown_tip(Some(TipTrigger {
+    solver.set_shown_tooltip(Some(TooltipTrigger {
         index: 1,
         id: CARD,
         is_cut_text: false,
@@ -5765,7 +5768,7 @@ fn a_pending_path_slot_a_compaction_hid_is_not_wanted() {
         ..build_column_root()
     };
     let wide = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         width: 380,
         height: 20,
         ..UiElement::default()
@@ -5794,12 +5797,12 @@ fn a_pending_path_slot_in_a_wrapper_that_fits_it_is_wanted() {
         ..build_column_root()
     };
     let wrapper = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: CONTAINER_ROW,
         ..UiElement::default()
     };
     let picture = UiElement {
-        parent_idx: 1,
+        parent_index: 1,
         ..build_path_picture(rodata, b"/a")
     };
     let mut solver = capture_pending_paths(&mut arena, &[row, wrapper, picture]);
@@ -5959,10 +5962,11 @@ fn image_bytes_does_not_write_a_record_for_a_plain_style_and_writes_one_for_a_ba
         ui.image_bytes(covered.h(8), PNG);
     });
     let elements = solver.elements();
-    assert_eq!([1, 2].map(|index| elements[index].ext_idx), [0, 0]);
-    assert_eq!(elements[3].ext_idx, elements[4].ext_idx);
+    assert_eq!([1, 2].map(|index| elements[index].ext_index), [0, 0]);
+    assert_eq!(elements[3].ext_index, elements[4].ext_index);
     assert_eq!(read_record(&solver, 3), [EXT_IMAGE, 0, IMAGE_FIT_COVER, 0, 0]);
-    let is_picture = |elem: &UiElement| (elem.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF && elem.role == ROLE_IMAGE;
+    let is_picture =
+        |element: &UiElement| (element.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF && element.role == ROLE_IMAGE;
     assert!(elements[1..].iter().all(is_picture));
 }
 
@@ -5993,7 +5997,8 @@ fn image_path_writes_its_source_into_the_image_block_and_points_the_leaf_at_the_
     });
     let expected = ["/a.png", "/photos/7.webp", "/c.png", "/a.png", "/b.png"];
     assert_eq!(paths, expected);
-    let is_picture = |elem: &UiElement| (elem.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF && elem.role == ROLE_IMAGE;
+    let is_picture =
+        |element: &UiElement| (element.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF && element.role == ROLE_IMAGE;
     assert!(elements[1..].iter().all(is_picture));
 }
 
@@ -6125,7 +6130,7 @@ fn read_margin(solver: &LayoutSolver) -> Vec<[u32; 2]> {
 
 pub(crate) fn build_column_root() -> UiElement {
     UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL,
         ..UiElement::default()
     }
@@ -6133,7 +6138,7 @@ pub(crate) fn build_column_root() -> UiElement {
 
 pub(crate) fn build_encoded_picture(text_offset: u32, bytes: &[u8]) -> UiElement {
     UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: PIXELS_LEAF,
         text_offset,
         text_len: bytes.len() as u32,
@@ -6144,7 +6149,7 @@ pub(crate) fn build_encoded_picture(text_offset: u32, bytes: &[u8]) -> UiElement
 // A picture whose record is `PATH_RECORD` at the start of the ext table
 pub(crate) fn build_path_picture(text_offset: u32, path: &[u8]) -> UiElement {
     UiElement {
-        ext_idx: 1,
+        ext_index: 1,
         ..build_encoded_picture(text_offset, path)
     }
 }
@@ -6176,20 +6181,20 @@ fn a_picture_reads_its_image_block_from_the_table_pass0_checked_at_every_scale()
     let frame_end = arena.layout.frame_arena_offset + arena.layout.frame_arena_size;
     let elements = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             ..UiElement::default()
         },
         UiElement {
-            parent_idx: 0,
-            ext_idx: 1,
+            parent_index: 0,
+            ext_index: 1,
             ..UiElement::default()
         },
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: PIXELS_LEAF,
             text_offset: frame_end - table_bytes - 4,
             text_len: 4,
-            ext_idx: 2,
+            ext_index: 2,
             ..UiElement::default()
         },
     ];
@@ -6230,12 +6235,12 @@ fn a_shadowed_picture_draws_its_shadow_first_and_its_box_until_its_image_is_plac
     let pixels = frame_end - table_bytes - 4;
     let elements = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             padding: [20; 4],
             ..UiElement::default()
         },
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: PIXELS_LEAF,
             text_offset: pixels,
             text_len: 4,
@@ -6244,7 +6249,7 @@ fn a_shadowed_picture_draws_its_shadow_first_and_its_box_until_its_image_is_plac
             bg_color: PAINT_REST_BG,
             corner_radius: 4,
             shadow_blur: 6,
-            ext_idx: 1,
+            ext_index: 1,
             ..UiElement::default()
         },
     ];
@@ -6345,7 +6350,7 @@ fn a_shadow_passes_the_containers_that_hold_its_box_whole_and_stops_at_its_scrol
         [primitive.clip_min_xy, primitive.clip_max_xy]
     };
     let clip_of_parent = |id: u64| {
-        let parent = solver.elements()[find_element(&solver, id)].parent_idx as usize;
+        let parent = solver.elements()[find_element(&solver, id)].parent_index as usize;
         let clip = solver.scratch[parent].clip_rect;
         [clip.pack_min(), clip.pack_max()]
     };
@@ -6519,7 +6524,10 @@ fn text_with_no_color_set_draws_in_the_text_color_of_the_current_theme() {
         ui.text(Style::new(), "other theme");
     });
     solve_painted(&mut solver, NO_POINTER, 0);
-    let colors: Vec<u32> = solver.elements()[1..].iter().map(|elem| elem.text_color).collect();
+    let colors: Vec<u32> = solver.elements()[1..]
+        .iter()
+        .map(|element| element.text_color)
+        .collect();
     let text = Theme::MOCHA.text;
     assert_eq!(
         colors,
@@ -6564,18 +6572,18 @@ fn a_component_with_disabled_id_is_disabled_in_the_faded_colors_of_its_state_at_
             .filter(|&index| is_wanted(&elements[index]))
             .collect()
     };
-    assert_eq!(collect_indices(|elem| elem.id == DISABLED_ID), [2, 4, 6, 11, 19]);
+    assert_eq!(collect_indices(|element| element.id == DISABLED_ID), [2, 4, 6, 11, 19]);
     assert_eq!(
-        collect_indices(|elem| elem.ext_idx != 0),
+        collect_indices(|element| element.ext_index != 0),
         [1, 2, 3, 4, 5, 6, 8, 11, 16, 19]
     );
     for disabled in [2, 4, 6, 11, 19] {
-        let ext_idx = elements[disabled].ext_idx as usize;
-        assert_eq!(solver.frame.ext_words[ext_idx - 1], NOT_ALLOWED_RECORD);
+        let ext_index = elements[disabled].ext_index as usize;
+        assert_eq!(solver.frame.ext_words[ext_index - 1], NOT_ALLOWED_RECORD);
     }
     let read_colors = |index: usize| {
-        let elem = elements[index];
-        [elem.bg_color, elem.text_color, elem.border_color]
+        let element = elements[index];
+        [element.bg_color, element.text_color, element.border_color]
     };
     let read_toggle_colors = |row: usize| {
         let [track, knob, label] = [row + 1, row + 2, row + 3].map(|index| elements[index]);
@@ -6633,7 +6641,7 @@ fn a_button_keeps_the_size_of_its_ready_state_while_busy_and_after_success() {
         solve_view(&mut solver, ClipRect::from_viewport(0, 0, 1000, 2000), 0);
         let elements = solver.elements();
         let buttons: Vec<usize> = (1..elements.len())
-            .filter(|&index| elements[index].parent_idx == 0)
+            .filter(|&index| elements[index].parent_index == 0)
             .collect();
         assert_eq!(buttons.len(), 3 * 2 * states.len());
         for variant in buttons.chunks(2 * states.len()) {
@@ -6682,7 +6690,7 @@ fn disabled_controls_show_not_allowed_and_busy_buttons_and_sliders_show_the_arro
     };
     let elements = solver.elements();
     let cursors: Vec<u8> = (2..elements.len())
-        .filter(|&index| elements[index].parent_idx == 1)
+        .filter(|&index| elements[index].parent_index == 1)
         .map(read_cursor)
         .collect();
     assert_eq!(
@@ -6748,14 +6756,14 @@ fn a_disclosure_holds_its_body_under_its_header_while_open_and_a_link_takes_the_
         let link = find_element(&solver, CARD_BUTTON);
         assert_eq!(elements[link].role, ROLE_LINK);
         assert_ne!(elements[link].font_size & FONT_UNDERLINE, 0);
-        let [mouse_x, mouse_y] = calculate_center(&solver, link);
+        let [pointer_x, pointer_y] = calculate_center(&solver, link);
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let viewport = ClipRect::from_viewport(0, 0, 400, 300);
         let solved = solver.solve(
             viewport,
             &ScrollStates::default(),
-            mouse_x,
-            mouse_y,
+            pointer_x,
+            pointer_y,
             0,
             None,
             None,
@@ -6865,9 +6873,9 @@ fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_besid
     });
     let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
     let [on_button, beside] = [2, 3].map(|index| calculate_center(&solver, index));
-    let [mouse_x, mouse_y] = on_button;
-    assert_eq!(solver.hit_test(mouse_x, mouse_y), DISABLED_ID);
-    assert_eq!(solver.find_hover_ids(mouse_x, mouse_y), [0; FRAME_HOVER_IDS]);
+    let [pointer_x, pointer_y] = on_button;
+    assert_eq!(solver.hit_test(pointer_x, pointer_y), DISABLED_ID);
+    assert_eq!(solver.find_hover_ids(pointer_x, pointer_y), [0; FRAME_HOVER_IDS]);
     let [card, button] = rest[..] else {
         panic!("two boxes, {rest:?}");
     };
@@ -6876,14 +6884,14 @@ fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_besid
         border_width_and_sides: 2,
         ..card
     };
-    let mut solve_at = |[mouse_x, mouse_y]: [i32; 2]| {
+    let mut solve_at = |[pointer_x, pointer_y]: [i32; 2]| {
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let viewport = ClipRect::from_viewport(0, 0, 400, 300);
         let solved = solver.solve(
             viewport,
             &ScrollStates::default(),
-            mouse_x,
-            mouse_y,
+            pointer_x,
+            pointer_y,
             0,
             None,
             None,
@@ -6919,8 +6927,8 @@ fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
     assert_eq!(elements[spacer_index].layout_flags, LAYOUT_EXPAND_W);
     let [bare, enabled, disabled] = [find_element(&solver, TOGGLE_OFF), find_element(&solver, TOGGLE_ON), 9];
     assert_eq!(elements[disabled].id, DISABLED_ID);
-    let ext_idx = elements[disabled].ext_idx as usize;
-    assert_eq!(solver.frame.ext_words[ext_idx - 1], NOT_ALLOWED_RECORD);
+    let ext_index = elements[disabled].ext_index as usize;
+    assert_eq!(solver.frame.ext_words[ext_index - 1], NOT_ALLOWED_RECORD);
     let fade = |color| with_alpha(color, DISABLED_ALPHA);
     let theme = Theme::MOCHA;
     assert_eq!(
@@ -7001,10 +7009,10 @@ fn icon_button_takes_its_variant_and_id_0_delegates_to_its_card_while_disabled_i
     });
     let theme = Theme::MOCHA;
     let icon_index = find_element(&solver, CARD_BUTTON);
-    let icon_elem = solver.elements()[icon_index];
-    assert_eq!(icon_elem.font_size, ICON_FONT_SIZE);
-    assert_eq!(icon_elem.bg_color, theme.surface);
-    assert_eq!(icon_elem.border_color, theme.border);
+    let icon_element = solver.elements()[icon_index];
+    assert_eq!(icon_element.font_size, ICON_FONT_SIZE);
+    assert_eq!(icon_element.bg_color, theme.surface);
+    assert_eq!(icon_element.border_color, theme.border);
     solve_painted(&mut solver, NO_POINTER, 0);
     let icon_rect = solver.node_rect(icon_index);
     let square = i32::from(BUTTON_HEIGHT);
@@ -7033,12 +7041,12 @@ fn a_disabled_container_hides_itself_and_the_card_past_it_from_the_hover_of_a_co
         });
     });
     let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
-    let [mouse_x, mouse_y] = calculate_center(&solver, 3);
-    assert_eq!(solver.hit_test(mouse_x, mouse_y), CARD_BUTTON);
+    let [pointer_x, pointer_y] = calculate_center(&solver, 3);
+    assert_eq!(solver.hit_test(pointer_x, pointer_y), CARD_BUTTON);
     let mut hover_ids = [0; FRAME_HOVER_IDS];
     hover_ids[0] = CARD_BUTTON;
-    assert_eq!(solver.find_hover_ids(mouse_x, mouse_y), hover_ids);
-    let lit_boxes = collect_boxes(&solve_painted(&mut solver, [mouse_x, mouse_y], 0));
+    assert_eq!(solver.find_hover_ids(pointer_x, pointer_y), hover_ids);
+    let lit_boxes = collect_boxes(&solve_painted(&mut solver, [pointer_x, pointer_y], 0));
     assert_eq!(lit_boxes.len(), rest.len());
     assert_eq!(lit_boxes[0], rest[0]);
     assert_ne!(lit_boxes.last(), rest.last());
@@ -7111,16 +7119,16 @@ fn a_target_without_an_id_over_a_named_target_takes_the_pointer_and_lights_its_o
     let [below, cover] = rest[..] else {
         panic!("two boxes, {rest:?}");
     };
-    let [mouse_x, mouse_y] = calculate_center(&solver, 2);
-    assert_eq!(solver.find_hot_index(mouse_x, mouse_y), Some(2));
-    assert_eq!(solver.hit_test(mouse_x, mouse_y), 0);
+    let [pointer_x, pointer_y] = calculate_center(&solver, 2);
+    assert_eq!(solver.find_hot_index(pointer_x, pointer_y), Some(2));
+    assert_eq!(solver.hit_test(pointer_x, pointer_y), 0);
     let lit_cover = GpuPrimitive {
         border_color: PAINT_BORDER,
         border_width_and_sides: 2,
         ..cover
     };
     assert_eq!(
-        collect_boxes(&solve_painted(&mut solver, [mouse_x, mouse_y], 0)),
+        collect_boxes(&solve_painted(&mut solver, [pointer_x, pointer_y], 0)),
         [below, lit_cover]
     );
 }
@@ -7159,13 +7167,13 @@ fn a_text_input_and_a_top_layer_take_the_pointer_by_their_kind_and_a_hover_layer
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL,
         ..UiElement::default()
     };
     let card = UiElement {
         id: CARD,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: CONTAINER_COL,
         width: 300,
         height: 200,
@@ -7175,7 +7183,7 @@ fn a_text_input_and_a_top_layer_take_the_pointer_by_their_kind_and_a_hover_layer
     };
     let layer = |id: u64, placement: u32| UiElement {
         id,
-        parent_idx: 1,
+        parent_index: 1,
         layout_flags: placement << PLACEMENT_SHIFT | LAYER_ALIGN_INSIDE,
         width: 40,
         height: 40,
@@ -7183,7 +7191,7 @@ fn a_text_input_and_a_top_layer_take_the_pointer_by_their_kind_and_a_hover_layer
     };
     let field = UiElement {
         id: FIELD,
-        parent_idx: 1,
+        parent_index: 1,
         layout_flags: TEXT_INPUT_LEAF,
         text_offset: arena.layout.data_offset,
         text_len: 4,
@@ -7201,15 +7209,15 @@ fn a_text_input_and_a_top_layer_take_the_pointer_by_their_kind_and_a_hover_layer
 
     let elements = [root, card, layer(MENU_PANEL, PLACEMENT_TOP_LAYER_HOVER), field];
     arena.capture(&mut solver, &elements, 0).unwrap();
-    solver.set_shown_tip(Some(TipTrigger {
+    solver.set_shown_tooltip(Some(TooltipTrigger {
         index: 1,
         id: CARD,
         is_cut_text: false,
     }));
     solve_in_view_at(&mut solver, &ScrollStates::default());
-    let on_tip = calculate_center(&solver, 2);
+    let on_tooltip = calculate_center(&solver, 2);
     assert!(!solver.node_clip(2).is_empty());
-    assert_eq!(solver.hit_test(on_tip[0], on_tip[1]), CARD);
+    assert_eq!(solver.hit_test(on_tooltip[0], on_tooltip[1]), CARD);
 }
 
 // Catches a builder that resets the parts set before it, a bound or a length written into the other half of its word or
@@ -7332,9 +7340,9 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
     assert_eq!(records, expected);
     let elements = solver.elements();
     assert_eq!(elements[1], elements[2]);
-    let [first, second, base, kept] = [3, 4, 5, 10].map(|index| elements[index].ext_idx);
+    let [first, second, base, kept] = [3, 4, 5, 10].map(|index| elements[index].ext_index);
     assert_eq!([first, kept], [second, base]);
-    let bare = [12, 13, 14].map(|index| elements[index].ext_idx);
+    let bare = [12, 13, 14].map(|index| elements[index].ext_index);
     assert_eq!(bare, [0; 3]);
     assert_eq!(elements[15].padding, [9, 7, 9, 7]);
     let sides = [5 | 3 << 16, 5 | 3 << 16, 0, flags(CQ_LERP_PADDING), 0, 0];
@@ -7366,9 +7374,9 @@ fn a_style_that_adds_nothing_keeps_its_record_and_a_name_merges_over_a_baked_rec
         ui.element(padding.cq_of(2));
     });
     let first_button = 1 + usize::from(bounds);
-    let button_ext_idx = solver.elements()[first_button].ext_idx;
+    let button_ext_index = solver.elements()[first_button].ext_index;
     let button_records = (first_button..first_button + buttons as usize)
-        .filter(|&index| solver.elements()[index].ext_idx != button_ext_idx)
+        .filter(|&index| solver.elements()[index].ext_index != button_ext_index)
         .count();
     assert_eq!(button_records, 0);
     let named = first_button + buttons as usize;
@@ -7393,9 +7401,9 @@ fn a_bound_after_a_link_finds_its_record_and_a_style_over_a_link_keeps_its_targe
     });
     let [first, second, bound, same_bound, card] =
         ["first", "second", "bound", "same_bound", "card"].map(|name| find_element(&solver, id(name)));
-    let ext_idx = |index: usize| solver.elements()[index].ext_idx;
-    assert_ne!(ext_idx(first), ext_idx(second));
-    assert_eq!(ext_idx(bound), ext_idx(same_bound));
+    let ext_index = |index: usize| solver.elements()[index].ext_index;
+    assert_ne!(ext_index(first), ext_index(second));
+    assert_eq!(ext_index(bound), ext_index(same_bound));
     let targets = [first, second, card].map(|index| solver.find_link(index));
     assert_eq!(targets, [Some(Ok("/a")), Some(Ok("/a")), Some(Ok("/b"))]);
     let card_record = read_record(&solver, card);
@@ -7431,8 +7439,8 @@ fn a_selection_across_links_copies_their_text() {
 }
 
 // Catches a link of the Host that loses its target, an invalid target that fails the frame where it keeps the View, a
-// target past `MAX_ROUTE_BYTES` from `nak-ui` taken as valid, and a link block on an element other than a link of the Host
-// kept as a link, a link that does not take the pointer among them.
+// target past `MAX_ROUTE_BYTES` from `nak-ui` taken as valid, and a link block on an element other than a link of the
+// Host kept as a link, a link that does not take the pointer among them.
 #[test]
 fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_failing_the_frame() {
     let mut arena = TestArena::new();
@@ -7444,15 +7452,15 @@ fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_faili
     let table_bytes = arena.write_ext_table(&table);
     let element = |id: u64, role: u8, record: u32| UiElement {
         id,
-        parent_idx: 0,
+        parent_index: 0,
         role,
-        ext_idx: 1 + 4 * record,
+        ext_index: 1 + 4 * record,
         a11y_flags: A11Y_TAKES_POINTER,
         ..UiElement::default()
     };
     let elements = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             ..UiElement::default()
         },
         element(1, ROLE_LINK, 0),
@@ -7504,14 +7512,14 @@ fn pass0_reads_only_the_range_of_another_element_and_counts_a_dropped_target_aga
     let links = MAX_FRAME_ARENA_BYTES / len + 1;
     let elements = |role: u8, count: u32| {
         let root = UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             ..UiElement::default()
         };
         let element = |index: u32| UiElement {
             id: u64::from(index) + 1,
-            parent_idx: 0,
+            parent_index: 0,
             role,
-            ext_idx: 1,
+            ext_index: 1,
             a11y_flags: A11Y_TAKES_POINTER,
             ..UiElement::default()
         };
@@ -7535,17 +7543,17 @@ fn a_scale_keeps_the_mask2_pass0_checked_and_a_device_box_copies_its_whole_recor
     let table_bytes = arena.write_ext_table(&table);
     let elements = [
         UiElement {
-            parent_idx: u32::MAX,
+            parent_index: u32::MAX,
             ..UiElement::default()
         },
         UiElement {
-            parent_idx: 0,
-            ext_idx: 1,
+            parent_index: 0,
+            ext_index: 1,
             ..UiElement::default()
         },
         UiElement {
-            parent_idx: 0,
-            ext_idx: 2,
+            parent_index: 0,
+            ext_index: 2,
             ..UiElement::default()
         },
     ];
@@ -7801,12 +7809,12 @@ fn a_frame_with_bounds_solved_after_another_frame_lays_out_like_a_new_solver() {
             build_bounded_tour,
             PRIMITIVE_CAPACITY,
             NO_POINTER,
-            |solver, [mouse_x, mouse_y], prims| {
+            |solver, [pointer_x, pointer_y], prims| {
                 solver.solve(
                     viewport,
                     &ScrollStates::default(),
-                    mouse_x,
-                    mouse_y,
+                    pointer_x,
+                    pointer_y,
                     0,
                     None,
                     None,
@@ -7831,19 +7839,19 @@ fn pass0_sets_the_sized_bit_from_the_record() {
     let sizing_record = [EXT_SIZING, 120 | 160 << 16, 30 | 40 << 16, 0, 0];
     arena.write_words(table, &[paint_record, sizing_record].concat());
     arena.ext = [table, 10];
-    let node = |ext_idx| {
-        let mut elem = UiElement {
-            parent_idx: 0,
+    let node = |ext_index| {
+        let mut element = UiElement {
+            parent_index: 0,
             width: 200,
             height: 20,
             bg_color: HOST_ROOT_BG,
             ..Default::default()
         };
-        elem.ext_idx = ext_idx;
-        elem
+        element.ext_index = ext_index;
+        element
     };
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL,
         ..Default::default()
     };
@@ -7882,17 +7890,17 @@ fn pass0_reports_the_first_refused_element_after_a_sized_one() {
     arena.write_words(table, &[EXT_SIZING, 120 | 160 << 16, 30 | 40 << 16, 0, 0]);
     arena.ext = [table, 5];
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL,
         ..Default::default()
     };
     let sized = UiElement {
-        parent_idx: 0,
-        ext_idx: 1,
+        parent_index: 0,
+        ext_index: 1,
         ..Default::default()
     };
     let refused = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         role: MAX_ROLE + 1,
         ..Default::default()
     };
@@ -8145,12 +8153,12 @@ fn each_line_of_a_wrap_row_with_an_uncapped_expanding_child_ends_at_its_edge_at_
     let mut ui = solver.begin_host_frame(0);
     write_wrap_row_of_every_kind(&mut ui, Style::new().row().wrap().pad(5).gap(6));
     let children = (1..solver.elements().len())
-        .filter(|&index| solver.elements()[index].parent_idx == 0)
+        .filter(|&index| solver.elements()[index].parent_index == 0)
         .collect::<Vec<_>>();
     let is_uncapped = |solver: &LayoutSolver, index: usize| {
-        let elem = &solver.elements()[index];
-        let is_expanding = (elem.layout_flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
-        is_expanding && read_size_bounds(&solver.frame.ext_words, elem).max_w == i64::MAX
+        let element = &solver.elements()[index];
+        let is_expanding = (element.layout_flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
+        is_expanding && read_size_bounds(&solver.frame.ext_words, element).max_w == i64::MAX
     };
     let mut filled_shared_lines = 0;
     for inner_w in 60..=700 {
@@ -8445,7 +8453,7 @@ fn an_offset_moves_an_overlay_from_where_its_anchors_put_it() {
     });
     assert_eq!(corners, [[40, 50], [40, 50], [175, 15], [110, 65], [40, 50], [40, 50]]);
     let elements = solver.elements();
-    assert_ne!(elements[1].ext_idx, elements[5].ext_idx);
+    assert_ne!(elements[1].ext_index, elements[5].ext_index);
     assert_eq!(read_record(&solver, 1), read_record(&solver, 5));
 }
 
@@ -8502,7 +8510,7 @@ fn a_picture_writes_its_image_block_last_and_its_style_wins_over_its_base_one_fi
     );
     assert_eq!(read_record(&solver, 4), [EXT_IMAGE, size, 0, 0, 0]);
     let elements = solver.elements();
-    assert_eq!(elements[4].ext_idx, elements[5].ext_idx);
+    assert_eq!(elements[4].ext_index, elements[5].ext_index);
 }
 
 // Catches a virtual list whose record drops its window, writes it before the track of its base, drops the track of its
@@ -8528,7 +8536,7 @@ fn a_virtual_list_writes_its_window_after_the_track_of_its_base() {
     );
     assert_eq!(read_record(&solver, 3), [EXT_VIRTUAL_LIST, 0, 0]);
     let elements = solver.elements();
-    assert_ne!(elements[3].ext_idx, elements[4].ext_idx);
+    assert_ne!(elements[3].ext_index, elements[4].ext_index);
     assert!((1..5).all(|index| (elements[index].layout_flags & mask) == flags));
 }
 
@@ -8575,14 +8583,14 @@ fn an_item_of_an_open_menu_hovers_the_item_and_the_menu_and_leaves_the_button_at
     });
     let rest = solve_painted(&mut solver, NO_POINTER, 0);
     let button_rect = solver.node_rect(find_element(&solver, MENU_BUTTON));
-    let [mouse_x, mouse_y] = calculate_center(&solver, find_element(&solver, MENU_ITEM));
-    assert_eq!(solver.hit_test(mouse_x, mouse_y), MENU_ITEM);
+    let [pointer_x, pointer_y] = calculate_center(&solver, find_element(&solver, MENU_ITEM));
+    assert_eq!(solver.hit_test(pointer_x, pointer_y), MENU_ITEM);
     assert_eq!(
-        solver.find_hover_ids(mouse_x, mouse_y),
+        solver.find_hover_ids(pointer_x, pointer_y),
         [MENU_ITEM, MENU_PANEL, 0, 0, 0, 0]
     );
     for pressed_id in [0, MENU_ITEM] {
-        let prims = solve_painted(&mut solver, [mouse_x, mouse_y], pressed_id);
+        let prims = solve_painted(&mut solver, [pointer_x, pointer_y], pressed_id);
         assert_eq!(find_box(&prims, button_rect), find_box(&rest, button_rect));
     }
 }
@@ -8676,13 +8684,13 @@ fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
             build_layout_tour,
             capacity,
             pointer,
-            |solver, [mouse_x, mouse_y], prims| {
+            |solver, [pointer_x, pointer_y], prims| {
                 let at = [0, 60, end].iter().position(|&y| y == scroll_y).unwrap();
                 solver.solve(
                     view_rect,
                     &scrolls[at],
-                    mouse_x,
-                    mouse_y,
+                    pointer_x,
+                    pointer_y,
                     pressed_id,
                     selection,
                     focused_field,
@@ -8721,8 +8729,8 @@ fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
 #[test]
 fn a_frame_that_replaces_one_with_as_many_elements_lays_out_like_it_does_in_a_new_solver() {
     let rest = ScrollStates::default();
-    let node = |parent_idx, layout_flags, width, height| UiElement {
-        parent_idx,
+    let node = |parent_index, layout_flags, width, height| UiElement {
+        parent_index,
         layout_flags,
         width,
         height,
@@ -8765,12 +8773,12 @@ fn a_frame_that_replaces_one_with_as_many_elements_lays_out_like_it_does_in_a_ne
         |solver| arena.capture(solver, &column_frame, 0).unwrap(),
         PRIMITIVE_CAPACITY,
         [-1, -1],
-        |solver, [mouse_x, mouse_y], prims| {
+        |solver, [pointer_x, pointer_y], prims| {
             solver.solve(
                 viewport,
                 &ScrollStates::default(),
-                mouse_x,
-                mouse_y,
+                pointer_x,
+                pointer_y,
                 0,
                 None,
                 None,
@@ -8814,14 +8822,14 @@ fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
             |solver| build_field_row(solver, "abc"),
             PRIMITIVE_CAPACITY,
             [-1, -1],
-            |solver, [mouse_x, mouse_y], prims| {
+            |solver, [pointer_x, pointer_y], prims| {
                 solver.set_preedit(preedit);
                 let focus = Some(focus_at(3));
                 solver.solve(
                     viewport,
                     &ScrollStates::default(),
-                    mouse_x,
-                    mouse_y,
+                    pointer_x,
+                    pointer_y,
                     0,
                     None,
                     focus,
@@ -9152,12 +9160,12 @@ fn pass0_draws_a_password_as_one_bullet_for_each_character_and_keeps_its_text_fo
     let mut solver = LayoutSolver::new();
     arena.write_text_input(layout.data_offset, 7, "aé b\nc".as_bytes());
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..Default::default()
     };
     let field = UiElement {
         id: FIELD,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: TEXT_INPUT_LEAF,
         a11y_flags: A11Y_PASSWORD,
         text_offset: layout.data_offset,
@@ -9214,13 +9222,13 @@ fn pass0_accepts_every_style_of_the_font_and_a_guest_row_lines_up_on_the_baselin
     let mut solver = LayoutSolver::new();
     let font_size = 16 | FONT_BOLD | FONT_ITALIC | FONT_MONO | FONT_UNDERLINE | FONT_STRIKETHROUGH | FONT_ELLIPSIS;
     let row = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_ROW | BASELINE_CROSS,
         font_size,
         ..Default::default()
     };
     let tall = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         width: 10,
         height: 30,
         ..Default::default()
@@ -9445,7 +9453,7 @@ fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_devic
         ui.container(Style::new().overlay().offset(-3, 0).w(4).h(4), |_| {});
     });
     assert_eq!(solver.elements().len(), 12);
-    assert_eq!(solver.elements()[6].ext_idx, solver.elements()[7].ext_idx);
+    assert_eq!(solver.elements()[6].ext_index, solver.elements()[7].ext_index);
     let cases = [
         (1250, [26, 26, 1, 3, 6, 1, 1], 17, [3, 6], [37, 12], 8, -4, (1, 10.0)),
         (500, [10, 10, 0, 1, 2, 1, 1], 7, [1, 2], [15, 5], 3, -2, (1, 4.0)),
@@ -9520,7 +9528,7 @@ fn a_device_box_of_the_host_keeps_what_it_wrote_beside_a_logical_box_that_shares
         });
     });
     let elements = solver.elements();
-    assert_eq!(elements[2].ext_idx, elements[4].ext_idx);
+    assert_eq!(elements[2].ext_index, elements[4].ext_index);
     solver.set_scale(1250);
     for (index, rect, painted) in [
         (2, [0, 0, 32, 20], (4, 8.0)),
@@ -9587,9 +9595,9 @@ fn the_caret_the_preedit_line_and_the_focus_ring_widen_with_the_scale() {
             "{scale_permille}"
         );
         solver.solve(viewport, &rest, -1, -1, 0, None, Some(focus), fonts, &mut []);
-        let elem = solver.frame.elements()[field];
-        let text_w = measure_text_width(&mut DeterministicAtlas::default(), "ab", elem.font_size);
-        let pad_w = i32::from(elem.padding[1]) + i32::from(elem.padding[3]);
+        let element = solver.frame.elements()[field];
+        let text_w = measure_text_width(&mut DeterministicAtlas::default(), "ab", element.font_size);
+        let pad_w = i32::from(element.padding[1]) + i32::from(element.padding[3]);
         assert_eq!(solver.node_rect(field).w, text_w + line_px + pad_w, "{scale_permille}");
         let rect = solver.node_rect(button);
         let ring = solver.build_focus_ring(button, viewport).unwrap();
@@ -9663,21 +9671,21 @@ fn a_sizing_block_over_the_mask_of_another_record_leaves_that_mask_as_pass0_read
     arena.write_words(table, &words);
     arena.ext = [table, words.len() as u32];
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL,
         ..UiElement::default()
     };
     let first = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         height: 4,
-        ext_idx: 1,
+        ext_index: 1,
         ..UiElement::default()
     };
     let second = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: LAYOUT_EXPAND_W,
         height: 4,
-        ext_idx: 2,
+        ext_index: 2,
         ..UiElement::default()
     };
     let mut solver = LayoutSolver::new();
@@ -9698,13 +9706,13 @@ fn a_sizing_block_over_the_mask_of_another_record_leaves_that_mask_as_pass0_read
 fn a_frame_converted_on_the_worker_converts_again_from_what_the_guest_wrote() {
     let mut arena = TestArena::new();
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL,
         padding: [5; 4],
         ..UiElement::default()
     };
     let card = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         width: 100,
         height: 21,
         ..UiElement::default()
@@ -9747,14 +9755,14 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
     let mut arena = TestArena::new();
     let watched_root = |watch: u32, padding: u16| UiElement {
         id: ROW,
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y | watch << WATCH_SHIFT,
         padding: [padding; 4],
         ..UiElement::default()
     };
     let card = UiElement {
         id: CARD,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT,
         width: 21,
         height: 21,
@@ -9770,11 +9778,11 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
         solver.set_scale(scale_permille);
         solve_at(&mut solver, 400, 0);
         solver.build_watch_entries(&[], &mut entries);
-        assert_eq!([entries[1].w, entries[1].h], [21, 21], "{scale_permille}");
+        assert_eq!([entries[1].width, entries[1].height], [21, 21], "{scale_permille}");
     }
 
     let filler = |height: u16| UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         height,
         ..UiElement::default()
     };
@@ -9789,7 +9797,10 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
                 solver.build_watch_entries(&[], &mut entries);
                 let root = entries[0];
                 let case = format!("{content_h} in {view_h} at {scale_permille}");
-                assert!(root.scroll_y as i64 + root.h as i64 >= root.content_h as i64, "{case}");
+                assert!(
+                    root.scroll_y as i64 + root.height as i64 >= root.content_height as i64,
+                    "{case}"
+                );
             }
         }
         arena
@@ -9798,15 +9809,19 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
         for device_w in 1..=300 {
             solve_view(&mut solver, ClipRect::from_viewport(0, 0, device_w, 50), 0);
             solver.build_watch_entries(&[], &mut entries);
-            let viewport_w = to_logical_size(device_w.into(), scale_permille);
-            assert_eq!(i64::from(entries[0].w), viewport_w, "{device_w} at {scale_permille}");
-            let child_w = to_device_size(entries[0].w, scale_permille);
-            let child_h = to_device_size(entries[0].h, scale_permille);
+            let viewport_width = to_logical_size(device_w.into(), scale_permille);
+            assert_eq!(
+                i64::from(entries[0].width),
+                viewport_width,
+                "{device_w} at {scale_permille}"
+            );
+            let child_w = to_device_size(entries[0].width, scale_permille);
+            let child_h = to_device_size(entries[0].height, scale_permille);
             assert!(
                 child_w <= device_w as u32 && child_h <= 50,
                 "{device_w} at {scale_permille}"
             );
-            let past_w = to_device_px(entries[0].w + 1, scale_permille);
+            let past_w = to_device_px(entries[0].width + 1, scale_permille);
             assert!(past_w > device_w as u32, "{device_w} at {scale_permille}");
         }
     }
@@ -9817,7 +9832,7 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
     solve_view(&mut solver, ClipRect::from_viewport(0, 0, 200, 300), 6);
     solver.build_watch_entries(&[], &mut entries);
     assert_eq!(entries[1].y, -4);
-    assert_eq!([entries[1].dev_inner_w, entries[1].dev_inner_h], [26, 26]);
+    assert_eq!([entries[1].dev_inner_width, entries[1].dev_inner_height], [26, 26]);
 
     arena
         .capture(&mut solver, &[watched_root(WATCH_SIZE_AND_VISIBILITY, 0)], 0)
@@ -9825,7 +9840,7 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
     solver.set_scale(500);
     solve_view(&mut solver, ClipRect::from_viewport(0, 0, 0, 50), 0);
     solver.build_watch_entries(&[], &mut entries);
-    assert_eq!(entries[0].w, 0);
+    assert_eq!(entries[0].width, 0);
 }
 
 // Catches a length that misses its floor below the floor of its track or its full size above the ceil, a floor in logical
@@ -9862,39 +9877,39 @@ fn each_length_runs_from_its_floor_to_its_full_size_at_every_scale_and_a_length_
         (elements[2], elements[3], solver.find_cq_progress(2))
     };
     for scale_permille in collect_zoom_scales(&[]) {
-        let (floor_elem, ..) = solve(scale_permille, 50, floor.to_ext());
-        let (full_elem, ..) = solve(scale_permille, 50, full.to_ext());
+        let (floor_element, ..) = solve(scale_permille, 50, floor.to_ext());
+        let (full_element, ..) = solve(scale_permille, 50, full.to_ext());
         for track_w in [50, 200, 1000] {
             let (child, sibling, progress) = solve(scale_permille, track_w, fluid);
             let progress = progress.expect("the child follows the track");
             let lerp = |floor: u16, full: u16| calculate_cq_length(floor.into(), full.into(), progress) as u16;
-            let font_px_26_6 = |elem: UiElement| u32::from(elem.font_size & FONT_PX_MASK) << 6;
-            let font_px_26_6 = calculate_cq_length(font_px_26_6(floor_elem), font_px_26_6(full_elem), progress);
+            let font_px_26_6 = |element: UiElement| u32::from(element.font_size & FONT_PX_MASK) << 6;
+            let font_px_26_6 = calculate_cq_length(font_px_26_6(floor_element), font_px_26_6(full_element), progress);
             let expected = match track_w {
-                50 => floor_elem,
-                1000 => full_elem,
+                50 => floor_element,
+                1000 => full_element,
                 _ => UiElement {
-                    width: lerp(floor_elem.width, full_elem.width),
-                    height: lerp(floor_elem.height, full_elem.height),
-                    padding: array::from_fn(|side| lerp(floor_elem.padding[side], full_elem.padding[side])),
-                    gap: lerp(floor_elem.gap, full_elem.gap),
+                    width: lerp(floor_element.width, full_element.width),
+                    height: lerp(floor_element.height, full_element.height),
+                    padding: array::from_fn(|side| lerp(floor_element.padding[side], full_element.padding[side])),
+                    gap: lerp(floor_element.gap, full_element.gap),
                     font_size: FONT_BOLD | ((font_px_26_6 + 32) >> 6) as u16,
-                    corner_radius: lerp(floor_elem.corner_radius, full_elem.corner_radius),
-                    shadow_blur: lerp(floor_elem.shadow_blur.into(), full_elem.shadow_blur.into()) as u8,
-                    ..full_elem
+                    corner_radius: lerp(floor_element.corner_radius, full_element.corner_radius),
+                    shadow_blur: lerp(floor_element.shadow_blur.into(), full_element.shadow_blur.into()) as u8,
+                    ..full_element
                 },
             };
             let at = format!("{scale_permille} {track_w}");
-            let ext_idx = child.ext_idx;
-            assert_eq!(child, UiElement { ext_idx, ..expected }, "{at}");
-            let ext_idx = sibling.ext_idx;
+            let ext_index = child.ext_index;
+            assert_eq!(child, UiElement { ext_index, ..expected }, "{at}");
+            let ext_index = sibling.ext_index;
             let gap = child.gap;
             assert_eq!(
                 sibling,
                 UiElement {
                     gap,
-                    ext_idx,
-                    ..full_elem
+                    ext_index,
+                    ..full_element
                 },
                 "{at}"
             );
@@ -10572,16 +10587,16 @@ fn elements_written_between_the_children_of_another_parent_find_the_tracks_above
     arena.write_words(table, &words);
     arena.ext = [table, words.len() as u32];
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL,
         ..UiElement::default()
     };
-    let element = |parent_idx, width, ext_idx| UiElement {
-        parent_idx,
+    let element = |parent_index, width, ext_index| UiElement {
+        parent_index,
         width,
         height: 4,
         layout_flags: CONTAINER_COL,
-        ext_idx,
+        ext_index,
         ..UiElement::default()
     };
     let [outer, inner] = [1, 4];
@@ -10640,7 +10655,7 @@ fn elements_that_share_a_record_take_the_progress_of_their_own_tracks() {
         });
     });
     solve_at(&mut solver, 400, 0);
-    assert_eq!(solver.elements()[2].ext_idx, solver.elements()[4].ext_idx);
+    assert_eq!(solver.elements()[2].ext_index, solver.elements()[4].ext_index);
     let progress = [2, 4].map(|index| solver.find_cq_progress(index));
     assert_eq!(progress, [Some(0), Some(CQ_PROGRESS_ONE)]);
 }
@@ -10683,16 +10698,16 @@ fn lengths_under_the_sizing_block_of_another_record_read_the_words_the_guest_wro
     arena.write_words(table, &words);
     arena.ext = [table, words.len() as u32];
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL,
-        ext_idx: 9,
+        ext_index: 9,
         ..UiElement::default()
     };
-    let element = |ext_idx, padding| UiElement {
-        parent_idx: 0,
+    let element = |ext_index, padding| UiElement {
+        parent_index: 0,
         height: 4,
         padding,
-        ext_idx,
+        ext_index,
         ..UiElement::default()
     };
     let elements = [root, element(1, [0; 4]), element(2, [40, 0, 40, 0])];
@@ -10750,7 +10765,7 @@ fn measure_pictures_in_five_fits_place_and_emit_at_two_scrolls() {
     arena.write_words(pixels, &[u32::MAX; 8 * 6]);
     let boxes = [[40, 40], [60, 30], [30, 60]];
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_WRAP_GREEDY | LAYOUT_SCROLL_Y,
         gap: 4,
         ..UiElement::default()
@@ -10758,14 +10773,14 @@ fn measure_pictures_in_five_fits_place_and_emit_at_two_scrolls() {
     let pictures = (0..1_000).map(|index| {
         let [width, height] = boxes[index % boxes.len()];
         UiElement {
-            parent_idx: 0,
+            parent_index: 0,
             layout_flags: PIXELS_LEAF,
             text_offset: pixels,
             text_len: 8 * 6 * 4,
             width,
             height,
             bg_color: PAINT_REST_BG,
-            ext_idx: (index % fits.len()) as u32 * 5 + 1,
+            ext_index: (index % fits.len()) as u32 * 5 + 1,
             ..UiElement::default()
         }
     });
@@ -10905,7 +10920,7 @@ fn measure_layout_solve_on_ten_thousand_fluid_cards_with_a_baked_max_w() {
     );
     let on_card = calculate_center(&solver, 1);
     let pointers = [("pointer outside", NO_POINTER), ("pointer on a card", on_card)];
-    for (pointer_name, [mouse_x, mouse_y]) in pointers {
+    for (pointer_name, [pointer_x, pointer_y]) in pointers {
         let name = format!("layout Passes 1..4, 10,000 fluid cards with a baked max_w, {pointer_name}");
         measure(&name, "element", || {
             for _ in 0..MEASURED_FRAMES {
@@ -10913,8 +10928,8 @@ fn measure_layout_solve_on_ten_thousand_fluid_cards_with_a_baked_max_w() {
                 solver.solve(
                     viewport,
                     &ScrollStates::default(),
-                    mouse_x,
-                    mouse_y,
+                    pointer_x,
+                    pointer_y,
                     0,
                     None,
                     None,
@@ -11512,9 +11527,9 @@ fn five_nested_containers_of_huge_content_scrolled_to_their_ends_on_each_axis_so
 // tree order would read past its end, and a paint order of a frame with a sticky element that drops such a child.
 #[test]
 fn a_child_after_the_subtree_of_its_scroll_container_closed_paints() {
-    let element = |parent_idx: u32, layout_flags: u32, id: u64, height: u16| UiElement {
+    let element = |parent_index: u32, layout_flags: u32, id: u64, height: u16| UiElement {
         id,
-        parent_idx,
+        parent_index,
         layout_flags,
         width: 100,
         height,
@@ -11564,7 +11579,10 @@ fn a_watched_list_reports_its_content_and_scroll_and_an_element_in_it_follows_bo
     let mut entries = Vec::new();
     solver.build_watch_entries(&[], &mut entries);
     let list = entries.iter().find(|entry| entry.id == SCROLLED_LIST).unwrap();
-    assert_eq!([list.content_w, list.w, list.content_h, list.h], [900, 600, 800, 300]);
+    assert_eq!(
+        [list.content_width, list.width, list.content_height, list.height],
+        [900, 600, 800, 300]
+    );
     assert_eq!([list.scroll_x, list.scroll_y], [25, 30]);
     let row = entries.iter().find(|entry| entry.id == ROW).unwrap();
     assert_eq!([row.x, row.y], [-25, 100 - 50 + 10 * 40 - 30]);
@@ -11631,13 +11649,13 @@ fn each_refusal_prints_its_sentence_and_a_valid_frame_keeps_its_scroll_records_i
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
         ..UiElement::default()
     };
     let list = |id: u64| UiElement {
         id,
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
         ..UiElement::default()
     };
@@ -11844,12 +11862,12 @@ fn a_root_that_scrolls_only_on_x_has_its_box_as_its_vertical_content() {
     let mut solver = LayoutSolver::new();
     let root = UiElement {
         id: ROW,
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         layout_flags: CONTAINER_COL | LAYOUT_SCROLL_X | WATCH_SCROLL << WATCH_SHIFT,
         ..UiElement::default()
     };
     let child = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         width: 1200,
         height: 3000,
         bg_color: PAINT_REST_BG,
@@ -11871,7 +11889,7 @@ fn a_root_that_scrolls_only_on_x_has_its_box_as_its_vertical_content() {
     let mut entries = Vec::new();
     solver.build_watch_entries(&[], &mut entries);
     let entry = entries[0];
-    assert_eq!([entry.content_w, entry.content_h], [1200, entry.h]);
+    assert_eq!([entry.content_width, entry.content_height], [1200, entry.height]);
     assert_eq!([entry.scroll_x, entry.scroll_y], [100, 0]);
 }
 
@@ -12472,9 +12490,9 @@ fn a_fragment_finds_the_first_shown_element_with_its_id() {
             ui.element(cell.id(item_id(COMMENT_ID_NAME, 42)));
             ui.element(cell.id(TWIN));
             ui.element(cell.id(TWIN));
-            ui.container(cell.id(TIP_ANCHOR), |ui| {
+            ui.container(cell.id(TOOLTIP_ANCHOR), |ui| {
                 let layer = Style::new().hover_layer().w(50).h(20);
-                ui.container(layer, |ui| ui.element(Style::new().w(10).h(10).id(TIP_CHILD)));
+                ui.container(layer, |ui| ui.element(Style::new().w(10).h(10).id(TOOLTIP_CHILD)));
             });
         });
     });
@@ -12484,7 +12502,7 @@ fn a_fragment_finds_the_first_shown_element_with_its_id() {
         ("intro", Some(find_element(&solver, INTRO))),
         ("comment-42", Some(find_element(&solver, item_id(COMMENT_ID_NAME, 42)))),
         ("twin", Some(first_twin)),
-        ("tip_child", None),
+        ("tooltip_child", None),
         ("missing", None),
     ] {
         assert_eq!(find_fragment_element(&solver, fragment), found, "{fragment}");
@@ -12891,8 +12909,8 @@ fn a_virtual_list_under_a_header_reads_the_view_of_the_page_from_its_own_top() {
     solver.build_watch_entries(&[], &mut entries);
     let entry = entries.iter().find(|entry| entry.id == VIRTUAL_LIST).unwrap();
     assert_eq!(entry.scroll_y, -150);
-    assert_eq!([entry.h, u32::from(entry.dev_inner_h)], [600, 600]);
-    assert_eq!([entry.content_h, entry.rendered_h], [800 + 4000, 800]);
+    assert_eq!([entry.height, u32::from(entry.dev_inner_height)], [600, 600]);
+    assert_eq!([entry.content_height, entry.rendered_height], [800 + 4000, 800]);
     assert_eq!(entry.anchor_id, item_id(VIRTUAL_ROW_ID_NAME, 0));
     assert_eq!(entry.anchor_offset, 150);
 }
@@ -12996,13 +13014,13 @@ fn pass0_refuses_a_virtual_list_on_a_text_and_blames_the_element_after_a_list() 
     arena.write_words(table, &[EXT_VIRTUAL_LIST, 0, 0]);
     arena.ext = [table, 3];
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..Default::default()
     };
     let list = UiElement {
         id: VIRTUAL_LIST,
-        parent_idx: 0,
-        ext_idx: 1,
+        parent_index: 0,
+        ext_index: 1,
         ..Default::default()
     };
     let text = UiElement {
@@ -13015,7 +13033,7 @@ fn pass0_refuses_a_virtual_list_on_a_text_and_blames_the_element_after_a_list() 
         Err(LayoutError::InvalidElementExt { index: 1 })
     );
     let refused = UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: LAYOUT_HOST_SIZED,
         ..Default::default()
     };
@@ -13237,7 +13255,7 @@ impl VirtualGuest {
 pub(crate) fn find_last_row_gap(solver: &LayoutSolver, count: u32) -> Option<i32> {
     let list = solver.node_rect(find_element(solver, VIRTUAL_LIST));
     let last = item_id(VIRTUAL_ROW_ID_NAME, count - 1);
-    let index = (solver.elements().iter()).position(|elem| elem.id == last)?;
+    let index = (solver.elements().iter()).position(|element| element.id == last)?;
     let row = solver.node_rect(index);
     Some(list.y + list.h - (row.y + row.h))
 }
@@ -13409,7 +13427,7 @@ fn write_kept_anchor_page(solver: &mut LayoutSolver, list: Style, rows: u32) {
 // The requests a frame on screen and a hidden frame read from `sqes` written at `table_at` and named with `count`
 fn read_sqe_table(arena: &mut TestArena, table_at: u32, sqes: &[Sqe], count: u16) -> [ReadRequests; 2] {
     let root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..Default::default()
     };
     arena.capture(&mut LayoutSolver::new(), &[root], 0).unwrap();
@@ -13550,7 +13568,7 @@ fn calculate_virtual_rows(entry: Option<&WatchEntry>, [first, end]: [u32; 2], co
         return [0, rows.min(count)];
     };
     let written = end.saturating_sub(first);
-    let row_h = (entry.rendered_h.checked_div(written)).map_or(VIRTUAL_ROW_ESTIMATE, |h| h.max(1));
+    let row_h = (entry.rendered_height.checked_div(written)).map_or(VIRTUAL_ROW_ESTIMATE, |h| h.max(1));
     let anchor = item_index(entry.anchor_id, VIRTUAL_ROW_ID_NAME).filter(|&row| row < count);
     let (anchor, anchor_offset) = match anchor {
         Some(row) => (row, i64::from(entry.anchor_offset)),
@@ -13561,7 +13579,7 @@ fn calculate_virtual_rows(entry: Option<&WatchEntry>, [first, end]: [u32; 2], co
             (row, top - i64::from(scroll_y))
         }
     };
-    let h = i64::from(entry.h);
+    let h = i64::from(entry.height);
     let above = (h + anchor_offset).max(0) as u32;
     let below = (2 * h - anchor_offset).max(h) as u32;
     let first = anchor.saturating_sub(above.div_ceil(row_h));
@@ -13677,11 +13695,11 @@ fn assert_resized_solve_matches_a_new_solver(write: impl Fn(&mut LayoutSolver), 
     for &width in earlier_widths {
         solve_at(&mut kept, width, 0);
     }
-    let solve = |solver: &mut LayoutSolver, [mouse_x, mouse_y]: [i32; 2], prims: &mut [GpuPrimitive]| {
+    let solve = |solver: &mut LayoutSolver, [pointer_x, pointer_y]: [i32; 2], prims: &mut [GpuPrimitive]| {
         let viewport = ClipRect::from_viewport(0, 0, view_w, 300);
         let fonts = &mut DeterministicFonts::default();
         let scrolls = ScrollStates::default();
-        solver.solve(viewport, &scrolls, mouse_x, mouse_y, 0, None, None, fonts, prims)
+        solver.solve(viewport, &scrolls, pointer_x, pointer_y, 0, None, None, fonts, prims)
     };
     assert_solves_like_a_new_solver(&mut kept, &write, PRIMITIVE_CAPACITY, [-1, -1], solve);
 }
@@ -13815,12 +13833,12 @@ fn write_nested_rows(solver: &mut LayoutSolver, levels: usize, is_blocked: bool)
     for _ in 0..levels {
         let row = sink.frame.elements.len() as u32;
         sink.write_element(UiElement {
-            parent_idx: parent,
+            parent_index: parent,
             layout_flags: CONTAINER_ROW,
             ..UiElement::default()
         });
         let mut text = UiElement {
-            parent_idx: row,
+            parent_index: row,
             font_size: 14 | FONT_ELLIPSIS,
             text_color: HOST_TEXT_COLOR,
             ..UiElement::default()
@@ -13831,12 +13849,12 @@ fn write_nested_rows(solver: &mut LayoutSolver, levels: usize, is_blocked: bool)
         if is_blocked {
             let column = sink.frame.elements.len() as u32;
             sink.write_element(UiElement {
-                parent_idx: row,
+                parent_index: row,
                 layout_flags: CONTAINER_COL,
                 ..UiElement::default()
             });
             sink.write_element(UiElement {
-                parent_idx: column,
+                parent_index: column,
                 width: 400,
                 height: 4,
                 ..UiElement::default()
@@ -13845,7 +13863,7 @@ fn write_nested_rows(solver: &mut LayoutSolver, levels: usize, is_blocked: bool)
         }
     }
     sink.write_element(UiElement {
-        parent_idx: parent,
+        parent_index: parent,
         layout_flags: LAYOUT_OPTIONAL,
         width: 50,
         height: 10,
@@ -13913,7 +13931,7 @@ fn pass0_refuses_an_optional_placed_expanding_shared_or_virtual_element() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
     let optional = |layout_flags: u32| UiElement {
-        parent_idx: 0,
+        parent_index: 0,
         layout_flags: layout_flags | LAYOUT_OPTIONAL,
         width: 40,
         ..UiElement::default()
@@ -13942,7 +13960,7 @@ fn pass0_refuses_an_optional_placed_expanding_shared_or_virtual_element() {
     let frame_bytes_used = arena.write_ext_table(&[EXT_VIRTUAL_LIST, 0, 0]);
     let list = UiElement {
         id: VIRTUAL_LIST,
-        ext_idx: 1,
+        ext_index: 1,
         ..optional(0)
     };
     assert_eq!(
@@ -14002,13 +14020,13 @@ fn a_hidden_subtree_does_not_take_the_focus_a_scroll_or_a_watch_or_draw_its_laye
     let mut solver = LayoutSolver::new();
     write_hidden_parts(&mut solver);
     let watched = (solver.elements().iter())
-        .position(|elem| elem.id == HIDDEN_WATCHED)
+        .position(|element| element.id == HIDDEN_WATCHED)
         .unwrap();
     let read_watch = |solver: &LayoutSolver| solver.build_watch_entry(watched, solver.place_key.unwrap());
     let visible = find_element(&solver, VISIBLE_BUTTON);
     solve_at(&mut solver, 700, 0);
     assert_eq!(solver.find_next_focus(0, false), Some(MODAL_BUTTON));
-    assert_ne!(read_watch(&solver).w, 0);
+    assert_ne!(read_watch(&solver).width, 0);
     for view_w in [250, 240] {
         solve_at(&mut solver, view_w, 0);
         assert_eq!(solver.find_next_focus(0, false), Some(VISIBLE_BUTTON));
@@ -14188,8 +14206,8 @@ fn pass0_refuses_a_weight_on_an_element_that_does_not_expand_on_its_axis() {
         let mut arena = TestArena::new();
         let frame_bytes_used = arena.write_ext_table(&[EXT_SIZING, 0, 0, word, 0]);
         let child = UiElement {
-            parent_idx: 0,
-            ext_idx: 1,
+            parent_index: 0,
+            ext_index: 1,
             layout_flags,
             ..UiElement::default()
         };
@@ -14538,7 +14556,7 @@ fn a_host_field_records_a_text_input_with_its_capacity_text_and_index() {
     assert_eq!(solver.frame.text_inputs.len(), 1);
     let next = solver.elements()[input.index + 1];
     assert_ne!(
-        next.parent_idx, input.index as u32,
+        next.parent_index, input.index as u32,
         "a field with a text does not hold a placeholder"
     );
 }
@@ -14610,17 +14628,17 @@ fn flow_offset_shifts_box_and_subtree_without_moving_siblings_or_double_offsetti
     arena.write_ext_table(&[EXT_OFFSET, 10, 0]);
     let used = FRAME_ELEMENTS_OFFSET + 2 * size_of::<UiElement>() as u32;
     let bad_root = UiElement {
-        parent_idx: u32::MAX,
-        ext_idx: 1,
+        parent_index: u32::MAX,
+        ext_index: 1,
         ..Default::default()
     };
     let ok_root = UiElement {
-        parent_idx: u32::MAX,
+        parent_index: u32::MAX,
         ..Default::default()
     };
     let ok_child = UiElement {
-        parent_idx: 0,
-        ext_idx: 1,
+        parent_index: 0,
+        ext_index: 1,
         ..Default::default()
     };
     assert_eq!(

@@ -16,7 +16,7 @@ use crate::core::{Completion, CompletionSender, ExchangeTarget, RESPONSE_CHUNK_S
 use crate::limits::MemoryGuard;
 
 const MAX_QUEUE_BYTES: usize = MAX_STREAM_CHUNK_BYTES as usize;
-const MSG_PREFIX_SIZE: usize = size_of::<u32>();
+const MESSAGE_PREFIX_SIZE: usize = size_of::<u32>();
 const COPY_LIMIT: usize = 4 * 1024;
 const MAX_TAIL_LEN: usize = RESPONSE_CHUNK_SIZE;
 
@@ -31,9 +31,9 @@ impl StreamWriter {
         self.0.push(chunk.into(), false)
     }
 
-    /// Queues `msg` behind its length as 4 bytes in little endian, so the client reads it back as one message.
-    pub fn try_send_msg(&self, msg: impl Into<Bytes>) -> Result<(), SendError> {
-        self.0.push(msg.into(), true)
+    /// Queues `message` behind its length as 4 bytes in little endian, so the client reads it back as one message.
+    pub fn try_send_message(&self, message: impl Into<Bytes>) -> Result<(), SendError> {
+        self.0.push(message.into(), true)
     }
 
     /// Reads `true` once the client stopped the stream or left, or the handler failed, so a hub learns of a closed
@@ -165,8 +165,8 @@ impl StreamQueue {
         self.ready.send(Completion::StreamReady(self.target));
     }
 
-    fn push(&self, payload: Bytes, is_msg: bool) -> Result<(), SendError> {
-        let len = payload.len() + if is_msg { MSG_PREFIX_SIZE } else { 0 };
+    fn push(&self, payload: Bytes, is_message: bool) -> Result<(), SendError> {
+        let len = payload.len() + if is_message { MESSAGE_PREFIX_SIZE } else { 0 };
         let mut state = self.lock();
         if state.is_cancelled {
             return Err(SendError::Closed);
@@ -184,7 +184,7 @@ impl StreamQueue {
             return Err(SendError::Busy(payload));
         }
         state.memory.grow(len);
-        if is_msg {
+        if is_message {
             state.append_tail(&(payload.len() as u32).to_le_bytes());
         }
         if payload.len() < COPY_LIMIT {

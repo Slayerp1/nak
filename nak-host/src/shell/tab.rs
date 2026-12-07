@@ -122,11 +122,11 @@ impl Tab {
         }
     }
 
-    pub(super) fn find_view_at(&self, area: ClipRect, mouse_x: i32, mouse_y: i32) -> Option<usize> {
+    pub(super) fn find_view_at(&self, area: ClipRect, pointer_x: i32, pointer_y: i32) -> Option<usize> {
         self.calculate_pane_rects(area)
             .iter()
             .take(self.views.len())
-            .position(|rect| rect.contains(mouse_x, mouse_y))
+            .position(|rect| rect.contains(pointer_x, pointer_y))
     }
 
     pub(super) fn add_view(&mut self) -> Option<usize> {

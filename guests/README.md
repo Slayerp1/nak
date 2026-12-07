@@ -113,8 +113,8 @@ nak_main!(
     state: App = App { clicks: 0 },
     title = "Counter",
     description = "Counts button clicks.",
-    frame_arena_size = 4 * MB,
-    heap_size = 8 * MB,
+    frame_arena_size = 4 * MIB,
+    heap_size = 8 * MIB,
     stack_size = 512 * 1024,
     app_version = 1,
     prefetch_route = false,
@@ -153,12 +153,12 @@ In NAK, you do not run a 60 FPS loop by default. Between events your app consume
 | Scrolling, scrollbars, sticky headers, text selection, typing & caret | **Host** | `Style::scroll_y`, `scroll_x`, `sticky_y`, `ui.text_field` | Only when text changes or a watched list nears its edge |
 | Cursor shape and pointer drag capture | **Host** | `Style::cursor(Cursor::...)`, `Style::draggable()` | On drag moves/release |
 | App state changes (clicks, Enter, focus, dismissals, keys, timers, watches) | **Guest** | Read `frame` (`clicked_id`, `pressed_id`, `submitted_id`, `focused_id`, `is_dismissed`, `events`, `find_watch`) | Once per event |
-| Structural UI changes on target hover or viewport width | **Guest** | Query `ui` (`ui.is_hovered(ID)`, `ui.viewport_w()`, `ui.viewport_h()`) | When hovered pointer target changes or viewport crosses a compared width |
+| Structural UI changes on target hover or viewport width | **Guest** | Query `ui` (`ui.is_hovered(ID)`, `ui.viewport_width()`, `ui.viewport_height()`) | When hovered pointer target changes or viewport crosses a compared width |
 
 The boundary between `frame` and `ui` follows one rule:
 
 - **`frame` (`&Frame`)** tells you what happened since the previous `render()`. Reading `frame` is free and does not cause extra wakes.
-- **`ui` (`&mut Ui`)** is what you draw and what you ask from the Host. Querying `ui.viewport_w()`, `ui.viewport_h()`, or `ui.is_hovered(ID)` tells the Host when to run `render()` again.
+- **`ui` (`&mut Ui`)** is what you draw and what you ask from the Host. Querying `ui.viewport_width()`, `ui.viewport_height()`, or `ui.is_hovered(ID)` tells the Host when to run `render()` again.
 
 ### The three steps inside `render()`
 
@@ -166,7 +166,7 @@ Every guest follows the same top-down flow so every widget in the frame sees the
 
 1. **Step 0 (optional, first frame only):** Check `if frame.is_first_frame()` to run one-time setup, such as initial defaults or heap allocations (see [First-frame initialization](#first-frame-initialization)).
 2. **Step 1 (read `frame`, update `app`):** Handle discrete events (`frame.clicked_id()`, `frame.pressed_id()`, `frame.submitted_id()`, `frame.focused_id()`, `frame.is_dismissed(ID)`), drain `frame.events()`, read `frame.find_watch(ID)`, and call `frame.sync_text(ID, &mut app.buf)` only if you read a text buffer before emitting its field during live typing.
-3. **Step 2 (emit into `ui`):** Emit the full UI tree from the updated `app` state, along with any `ui` queries or requests this frame needs (`ui.viewport_w()`, `ui.is_hovered(ID)`, `ui.title()`, `ui.request_redraw()`, `ui.request_focus()`, `ui.scroll_into_view()`).
+3. **Step 2 (emit into `ui`):** Emit the full UI tree from the updated `app` state, along with any `ui` queries or requests this frame needs (`ui.viewport_width()`, `ui.is_hovered(ID)`, `ui.title()`, `ui.request_redraw()`, `ui.request_focus()`, `ui.scroll_into_view()`).
 
 ### Event-driven immediate-mode UI
 
@@ -181,7 +181,7 @@ Every time `nak` invokes `render(frame, ui, app)`, your app emits its full UI tr
 - Scheduled redraws and timers (`request_redraw`, `request_redraw_at`, `request_wake_at`)
 - Watch notifications (`Style::watch_size_and_visibility()` / `Style::watch_scroll()`) and raw input capture (`ui.request_capture()`)
 - Pointer moves, releases, and cancels while a `Style::draggable()` handle is dragged
-- A resize that moves the viewport across a size your last frame compared with `ui.viewport_w()` or `ui.viewport_h()`
+- A resize that moves the viewport across a size your last frame compared with `ui.viewport_width()` or `ui.viewport_height()`
 
 Window resizes, wheel scrolling, and regular mouse movement do **not** run your app code unless you opt in. Instead, the client re-runs its native layout engine directly on your last frame.
 
@@ -192,7 +192,7 @@ Window resizes, wheel scrolling, and regular mouse movement do **not** run your 
 - **Responsive layout (3 levels):** See [`responsive`](responsive/src/main.rs) and the `Fluid` section of [`showcase`](showcase/src/main.rs):
   - **Level 1 (layout modes, Host-only):** `expand_w`, `grow_w`, `w_permille`, `min_w`/`max_w`, `wrap`, `wrap_columns`, `row_or_col`, `masonry`, and `optional` reflow content with zero guest code.
   - **Level 2 (fluid lengths, Host-only):** `cq_track(floor, ceil)` and `cq_*` scale paddings, gaps, fonts, and sizes across container widths (`cq_name`/`cq_of` for named tracks).
-  - **Level 3 (structural breakpoints, Guest):** Compare `ui.viewport_w()` / `ui.viewport_h()` (`below`, `at_least`, `every_px`) on every frame. The Host wakes `render` only when a threshold is crossed.
+  - **Level 3 (structural breakpoints, Guest):** Compare `ui.viewport_width()` / `ui.viewport_height()` (`below`, `at_least`, `every_px`) on every frame. The Host wakes `render` only when a threshold is crossed.
 - **Viewport-relative sizes:** `w_view_permille` and `h_view_permille` size boxes as thousandths of the viewport (like CSS `vw`/`dvh`), bounded by `min_*`/`max_*` with zero guest renders on resize.
 
 ### Scrolling, lists, and sticky
@@ -228,7 +228,7 @@ Window resizes, wheel scrolling, and regular mouse movement do **not** run your 
 - **Live typing:** Use `query.fetch_swr(ui, req)` when a search box, filter, or control updates the request frequently. It holds like `fetch` while no `Ok` `data()` has arrived, then keeps those results interactive on screen without holding while updated queries load.
 - **Buffer sizing:** Responses exceeding 32 KiB succeed automatically on a second round trip at the reported size, and `query.set_buffer_bytes(bytes)` avoids that extra round trip. DevTools logs the first oversized `Query` with the exact `Query::set_buffer_bytes` size in the `Console` tab.
 - **Mutations:** `action.send(ui, req("/save").content_type(CONTENT_JSON), body)` (or `send_borrowed` for static slices) returns `false` while an earlier request is in flight or waiting for frame capacity, and returns `true` both when queued and when it failed locally (such as `InvalidArg` or `OutOfMemory`, which then show up in `take_completed()` and `error()`). Inspect `action.is_pending()`, `action.error()`, and `action.reset()` (to cancel an in-flight action and clear its state). For live auto-save fields, keep a dirty flag for the latest value in `App`, poll `action.take_completed()` ahead of `send`, and clear the dirty flag once `send` returns `true`. Bind `let state = action.button_state(ui);` before calling `ui.button_with_state(..., state)` (avoiding two `&mut ui` borrows in one call) for automatic `Busy` (after 150 ms) and `Success` (for 1.5 s) states.
-- **Streams:** `nak_sdk::net::Stream` subscribes to server-pushed feeds such as live updates or chat. Call `stream.open(ui, "/feed")` on every `render` that displays the stream, and read incoming data with `stream.next_chunk(ui)` for raw byte chunks or `stream.next_msg(ui)` for messages sent via `nakd`'s `StreamWriter::try_send_msg` (or an `--upstream` backend). Each chunk or message is yielded once, and at most one read stays in flight so a stream pauses automatically on the server while the app stops reading it. Visible Views can either drain messages in a `while let` loop or take one message per frame. Hidden Views wake immediately for completions while their background CPU budget allows, so draining fast feeds in a `while let` loop avoids burning a separate wake per message. Inspect `stream.is_connecting()` while waiting for the open response, `stream.is_ended()` once the stream has failed or ended with all buffered bytes read (check it after draining `next_msg`/`next_chunk` so errors discovered mid-drain, such as `Oversized` or a truncated tail, schedule a reconnect in the same frame), `stream.error()` for any terminal error, and `stream.error_body()` for an application error payload returned on open. Call `stream.reconnect()` or `stream.close()` (or change the request) to open an ended stream again, and call `stream.set_buffer_bytes(bytes)` to raise the default 64 KiB buffer for messages larger than 64 KiB minus their 4-byte length prefix (up to 32 concurrent streams per View).
+- **Streams:** `nak_sdk::net::Stream` subscribes to server-pushed feeds such as live updates or chat. Call `stream.open(ui, "/feed")` on every `render` that displays the stream, and read incoming data with `stream.next_chunk(ui)` for raw byte chunks or `stream.next_message(ui)` for messages sent via `nakd`'s `StreamWriter::try_send_message` (or an `--upstream` backend). Each chunk or message is yielded once, and at most one read stays in flight so a stream pauses automatically on the server while the app stops reading it. Visible Views can either drain messages in a `while let` loop or take one message per frame. Hidden Views wake immediately for completions while their background CPU budget allows, so draining fast feeds in a `while let` loop avoids burning a separate wake per message. Inspect `stream.is_connecting()` while waiting for the open response, `stream.is_ended()` once the stream has failed or ended with all buffered bytes read (check it after draining `next_message`/`next_chunk` so errors discovered mid-drain, such as `Oversized` or a truncated tail, schedule a reconnect in the same frame), `stream.error()` for any terminal error, and `stream.error_body()` for an application error payload returned on open. Call `stream.reconnect()` or `stream.close()` (or change the request) to open an ended stream again, and call `stream.set_buffer_bytes(bytes)` to raise the default 64 KiB buffer for messages larger than 64 KiB minus their 4-byte length prefix (up to 32 concurrent streams per View).
 - **Request builder and limits:** `req(path)` supports `.param(key, value)`, `.meta(key, value)`, `.content_type(tag)`, `.timeout_ms(ms)`, `.no_0rtt()`, and `.quic_only()`, and `encode_percent(text)` percent-encodes dynamic path segments. `Query` and `Stream` carry no request body, `.content_type` applies to `Action::send` / `send_borrowed` only, and only `Query` is eligible for 0-RTT early data. Requests cap at 32 query parameters, 32 metadata pairs, 4096 bytes for the encoded route, 4096 packed bytes for metadata, and a 15 s default timeout (clamped to 120 s max).
 
 ### IDs, focus, and interaction
@@ -354,12 +354,12 @@ fn render(_frame: &Frame, ui: &mut Ui, app: &mut App) {
 nak_main!(render, state: App = App { pixels: &mut [] });
 ```
 
-To size a canvas dynamically to its laid-out box (as in [`showcase`](showcase/src/main.rs)), attach `Style::watch_size_and_visibility()` and read `dev_inner_w` / `dev_inner_h` (device pixels) from `frame.find_watch`. Size the backing `WIDTH * HEIGHT` buffer for the highest display scale you want to support, and combine `fit_fill()` with `pixelated()` so pixels map 1:1 to the box without blurring:
+To size a canvas dynamically to its laid-out box (as in [`showcase`](showcase/src/main.rs)), attach `Style::watch_size_and_visibility()` and read `dev_inner_width` / `dev_inner_height` (device pixels) from `frame.find_watch`. Size the backing `WIDTH * HEIGHT` buffer for the highest display scale you want to support, and combine `fit_fill()` with `pixelated()` so pixels map 1:1 to the box without blurring:
 
 ```rust
 let [w, h] = frame
     .find_watch(CANVAS)
-    .map_or([1, 1], |entry| [entry.dev_inner_w.clamp(1, WIDTH as u16), entry.dev_inner_h.clamp(1, HEIGHT as u16)]);
+    .map_or([1, 1], |entry| [entry.dev_inner_width.clamp(1, WIDTH as u16), entry.dev_inner_height.clamp(1, HEIGHT as u16)]);
 let canvas = Style::new().id(CANVAS).watch_size_and_visibility().expand_w().h(64).max_w(MAX_W).fit_fill().pixelated();
 ui.pixels(canvas, &app.pixels[..usize::from(w) * usize::from(h)], w, h);
 ```

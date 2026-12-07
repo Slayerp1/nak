@@ -180,9 +180,9 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     app.page.fetch_swr(ui, request);
     follow_live(frame, ui, app, photo);
 
-    let cards = if ui.viewport_w().at_least(TWO_COLUMNS_MIN_W) {
+    let cards = if ui.viewport_width().at_least(TWO_COLUMNS_MIN_W) {
         &TWO_COLUMN_CARDS
-    } else if ui.viewport_w().at_least(ONE_COLUMN_MIN_W) {
+    } else if ui.viewport_width().at_least(ONE_COLUMN_MIN_W) {
         &ONE_COLUMN_CARDS
     } else {
         &GRID_CARDS
@@ -330,7 +330,7 @@ fn follow_live(frame: &Frame, ui: &mut Ui, app: &mut App, photo: &str) {
         app.retry_at_us = 0;
     }
     app.live.open(ui, format_args!("/live/{photo}"));
-    while let Some(message) = app.live.next_msg(ui) {
+    while let Some(message) = app.live.next_message(ui) {
         let Ok(message) = message else { break };
         let bytes = message.bytes();
         let len = bytes.len().min(SNAPSHOT_BYTES);

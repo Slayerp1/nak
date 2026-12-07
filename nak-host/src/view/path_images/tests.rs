@@ -405,7 +405,7 @@ fn build_gallery(rows: &[&str]) -> LayoutSolver {
     for row in rows {
         let element = if row.is_empty() {
             UiElement {
-                parent_idx: 0,
+                parent_index: 0,
                 layout_flags: CONTAINER_COL,
                 ..UiElement::default()
             }

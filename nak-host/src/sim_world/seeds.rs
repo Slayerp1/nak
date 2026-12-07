@@ -1,7 +1,7 @@
 //! The random runs of the guest half. A seed picks the requests of an app of `nak_sdk` and the answers of a server at
 //! the edge of the network thread, and the properties of `oracles` hold after every frame. C6, C7, C10 and L2 lie past
-//! what a run reaches, a full list of `Sqe`s, 256 handles, a `set_buffer_bytes` after `Oversized` and a cancel of a read by its
-//! `user_data`, and their traces cover them.
+//! what a run reaches, a full list of `Sqe`s, 256 handles, a `set_buffer_bytes` after `Oversized` and a cancel of a
+//! read by its `user_data`, and their traces cover them.
 
 use std::array;
 use std::collections::{HashMap, VecDeque};
@@ -169,7 +169,7 @@ impl GuestWorld {
             }
             for (at, stream) in streams.iter_mut().enumerate() {
                 stream.open(ui, stream_paths[at].as_str());
-                while let Some(message) = stream.next_msg(ui) {
+                while let Some(message) = stream.next_message(ui) {
                     match message {
                         Ok(payload) => {
                             check_text(&payload);

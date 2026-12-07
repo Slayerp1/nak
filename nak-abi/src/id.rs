@@ -13,16 +13,17 @@ pub const fn id(name: &[u8]) -> u64 {
     replace_zero(hash_fnv1a_64(FNV64_OFFSET_BASIS, name) & ID_PLAIN_MASK)
 }
 
-/// The id of item `idx` of the list `name`, with the tag of `name` in the upper 32 bits and `idx` in the lower 32 bits.
-/// The tag is the XOR of the two halves of FNV-1a 64 of `name` with bit 31 set, and `0xFFFF_FFFF` becomes `0xFFFF_FFFE`
-/// so that an item does not equal `DISABLED_ID`. Two names with the same tag share their ids, about one pair in two
-/// billion.
+/// The id of item `index` of the list `name`, with the tag of `name` in the upper 32 bits and `index` in the lower 32
+/// bits. The tag is the XOR of the two halves of FNV-1a 64 of `name` with bit 31 set, and `0xFFFF_FFFF` becomes
+/// `0xFFFF_FFFE` so that an item does not equal `DISABLED_ID`. Two names with the same tag share their ids, about one
+/// pair in two billion.
 #[inline]
-pub const fn item_id(name: &[u8], idx: u32) -> u64 {
-    ((calculate_item_tag(name) as u64) << 32) | idx as u64
+pub const fn item_id(name: &[u8], index: u32) -> u64 {
+    ((calculate_item_tag(name) as u64) << 32) | index as u64
 }
 
-/// The `idx` of `item_id(name, idx)` when `id` is that id, and `None` for any other id, 0 and `DISABLED_ID` included.
+/// The `index` of `item_id(name, index)` when `id` is that id, and `None` for any other id, 0 and `DISABLED_ID`
+/// included.
 #[inline]
 pub const fn item_index(id: u64, name: &[u8]) -> Option<u32> {
     if (id >> 32) as u32 == calculate_item_tag(name) {

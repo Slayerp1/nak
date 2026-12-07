@@ -22,7 +22,7 @@ use super::os::{self, native_code};
 use super::{CRASH_DIR, GuestFault, MmuSandbox, SandboxTrap, TOTAL_RESERVE_BYTES, VerifiedNak};
 use crate::data_dir::{CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX};
 use crate::os::files::{restrict_dir_to_owner, restrict_file_to_owner};
-use nak_abi::nak_file::{ARENA_CODE_OFFSET, OS_PAGE_SIZE};
+use nak_abi::nak_file::{ARENA_CODE_OFFSET, OS_PAGE_BYTES};
 use x86_64::{Encoder, GuestRegister, HostRegister, PINNED_COUNT};
 
 mod x86_64;
@@ -31,7 +31,7 @@ mod x86_64;
 // ones value comes only from the fault handler
 pub(super) const FAULT_EXIT_PC: u64 = u64::MAX;
 const REGISTER_BLOCK_BYTES: usize = 128;
-const PAGE_BYTES: usize = OS_PAGE_SIZE as usize;
+const PAGE_BYTES: usize = OS_PAGE_BYTES as usize;
 const MAX_NATIVE_CODE_BYTES: usize = 1 << 30;
 const LOOP_WEIGHT: u64 = 10;
 const FRAME_SETUP_MASK: u32 = 0x800F_FFFF;

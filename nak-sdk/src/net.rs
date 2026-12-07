@@ -22,15 +22,15 @@
 //! returns `true`.
 //!
 //! Each active handle allocates a 32 KiB receive buffer from the persistent heap on its first request (or the size set
-//! by `reserve`), and up to 256 handles can hold slots at once. Because `nak_main!` defaults `heap_size` to 1 MB
+//! by `set_buffer_bytes`), and up to 256 handles can hold slots at once. Because `nak_main!` defaults `heap_size` to 1 MB
 //! (enough for roughly 30 default 32 KiB buffers), apps keeping more handles raise `heap_size` in `nak_main!`. Answers
 //! exceeding a `Query`'s buffer succeed automatically on a second round trip at the server's reported size, which
-//! [`Query::reserve`] avoids.
+//! [`Query::set_buffer_bytes`] avoids.
 //!
 //! [`Stream`] subscribes to a server-pushed stream from a `nakd` `Router` handler or an `--upstream` backend. Call
 //! [`Stream::open`] in every `render` that displays the stream and read incoming data with [`Stream::next_msg`] (or
 //! [`Stream::next_chunk`] for raw byte chunks), and the Host runs `render` again as new data arrives. Each `Stream`
-//! allocates a 64 KiB buffer, which [`Stream::reserve`] raises for larger messages.
+//! allocates a 64 KiB buffer, which [`Stream::set_buffer_bytes`] raises for larger messages.
 //!
 //! Guests that omit `Query`, `Action`, `Stream`, `navigate` and the lines of [`crate::log`] drop all request tables and
 //! frame hooks at link time.
@@ -40,14 +40,14 @@ use core::ptr;
 
 use nak_abi::frame::{FRAME_OUTPUT_HOLD, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext};
 use nak_abi::queue::{MAX_SQES, OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, Sqe};
-use nak_abi::wire::MAX_ROUTE_LEN;
+use nak_abi::wire::MAX_ROUTE_BYTES;
 
 pub use nak_abi::wire::{CONTENT_BYTES, CONTENT_JSON, CONTENT_POD, CONTENT_POSTCARD, CONTENT_UTF8};
 
 pub use action::Action;
 pub use payload::{NetError, Payload, TransportError};
 pub use query::Query;
-pub use request::{IntoRequest, PathSource, Request, encode, req};
+pub use request::{IntoRequest, PathSource, Request, encode_percent, req};
 pub use stream::Stream;
 
 mod action;
@@ -75,7 +75,7 @@ pub(crate) static mut FRAME_US: u64 = 0;
 // pointer without a reference to the static
 static mut SQE_BUF: [Sqe; MAX_SQES as usize] = unsafe { mem::zeroed() };
 static mut SQE_LEN: u32 = 0;
-static mut ROUTE_BUF: [u8; MAX_ROUTE_LEN] = [0; MAX_ROUTE_LEN];
+static mut ROUTE_BUF: [u8; MAX_ROUTE_BYTES] = [0; MAX_ROUTE_BYTES];
 
 /// Navigates the View to `route` (an in-app `/path`, `?query`, or `#fragment` such as `"/gallery"`, `"?tab=2"`, or
 /// `"#top"`), resolved relative to the current route like `Ui::link_to`. Pushes a new history entry when user input (a
@@ -141,12 +141,12 @@ pub(crate) fn count_log_places() -> u32 {
 }
 
 fn write_route(route: &str, flags: u16) {
-    if route.is_empty() || route.len() > MAX_ROUTE_LEN {
+    if route.is_empty() || route.len() > MAX_ROUTE_BYTES {
         withdraw(OP_NAVIGATE_ROUTE);
         return crate::log::warn_refused_route(route.len());
     }
     let buf = (&raw mut ROUTE_BUF).cast::<u8>();
-    // @SAFETY `route` holds at most `MAX_ROUTE_LEN` bytes, the size of `ROUTE_BUF`, a guest runs on one thread, and
+    // @SAFETY `route` holds at most `MAX_ROUTE_BYTES` bytes, the size of `ROUTE_BUF`, a guest runs on one thread, and
     // `route` cannot point into `ROUTE_BUF`, which a reference does not reach
     unsafe { ptr::copy_nonoverlapping(route.as_ptr(), buf, route.len()) };
     submit(Sqe {

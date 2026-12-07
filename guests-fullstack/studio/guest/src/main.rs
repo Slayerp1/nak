@@ -494,7 +494,7 @@ impl TextMeta {
     }
 
     fn reserve(&mut self) {
-        self.action.reserve(ACTION_BUFFER_BYTES);
+        self.action.set_buffer_bytes(ACTION_BUFFER_BYTES);
     }
 
     fn accepts_remote(&self) -> bool {
@@ -694,12 +694,12 @@ fn keep_live(ui: &mut Ui, app: &mut App, now: u64) {
 #[cold]
 #[inline(never)]
 fn init(app: &mut App) {
-    app.live.reserve(STREAM_BUFFER_BYTES);
+    app.live.set_buffer_bytes(STREAM_BUFFER_BYTES);
     for slider in app.view.sliders.iter_mut() {
-        slider.action.reserve(ACTION_BUFFER_BYTES);
+        slider.action.set_buffer_bytes(ACTION_BUFFER_BYTES);
     }
     for toggle in app.view.toggles.iter_mut() {
-        toggle.action.reserve(ACTION_BUFFER_BYTES);
+        toggle.action.set_buffer_bytes(ACTION_BUFFER_BYTES);
     }
     app.view.title.meta.reserve();
     app.view.playing.meta.reserve();

@@ -81,7 +81,7 @@ fn a_link_target_sorts_by_its_start_with_two_slashes_before_one() {
 
 #[test]
 fn a_route_check_refuses_length_characters_and_dot_or_empty_segments_of_the_path_only() {
-    let path = ["/", &"p".repeat(MAX_ROUTE_LEN - 7)].concat();
+    let path = ["/", &"p".repeat(MAX_ROUTE_BYTES - 7)].concat();
     let at_limit = RouteParts {
         path: &path,
         query: Some("qq"),

@@ -3,7 +3,7 @@ use std::time::Duration;
 use mio::{Events, Poll, Token, Waker};
 use quinn_proto::Dir;
 
-use nak_abi::wire::{MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
+use nak_abi::wire::{MAX_SQE_RECV_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME};
 
 use super::hostile::{drain_server_flight, feed_client_packets};
 use super::streams::read_tcp_stream;
@@ -238,7 +238,7 @@ fn a_head_of_start_wakes_its_thread_when_a_job_ends_and_when_memory_frees_past_t
         ..ServerLimits::default()
     });
     let cap = shared.rules().cap;
-    let bound = MAX_SQE_RECV_LEN as usize;
+    let bound = MAX_SQE_RECV_BYTES as usize;
     let mut jobs: Vec<_> = (0..2)
         .map(|_| shared.try_acquire_router_job(None, bound).unwrap())
         .collect();
@@ -333,7 +333,7 @@ fn a_job_of_16_mib_held_while_its_ip_runs_a_job_wakes_the_thread_on_the_mask_of_
         max_memory_bytes: 128 << 20,
         ..ServerLimits::default()
     });
-    let bound = MAX_SQE_RECV_LEN as usize;
+    let bound = MAX_SQE_RECV_BYTES as usize;
     let busy = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
     let mut held = shared
         .try_acquire_router_job(busy.ip_counters(), STATIC_CHUNK_SIZE)
@@ -355,7 +355,7 @@ fn a_job_of_16_mib_held_while_its_ip_runs_a_job_wakes_the_thread_on_the_mask_of_
 #[test]
 fn a_job_of_16_mib_that_the_memory_of_its_address_holds_wakes_the_thread_on_its_mask_when_its_address_frees_memory() {
     let (mut polls, shared) = build_shared_with_polls(ServerLimits::default());
-    let bound = MAX_SQE_RECV_LEN as usize;
+    let bound = MAX_SQE_RECV_BYTES as usize;
     let mut busy = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
     busy.sync_memory(shared.rules().ip_cap - bound + 1, 0);
     assert_eq!(
@@ -494,7 +494,7 @@ fn the_next_chunk_of_a_large_file_reads_while_waiting_opens_hold_the_counter_at_
                 .unwrap()
         })
         .collect();
-    let route = [b"/".as_slice(), &[b'w'; MAX_ROUTE_LEN - 1]].concat();
+    let route = [b"/".as_slice(), &[b'w'; MAX_ROUTE_BYTES - 1]].concat();
     let waiting: Vec<u32> = (0..24)
         .map(|_| {
             let request = build_request(WIRE_OP_QUERY, b"", &route, b"", 0);
@@ -506,7 +506,7 @@ fn the_next_chunk_of_a_large_file_reads_while_waiting_opens_hold_the_counter_at_
         })
         .collect();
     harness.push_tcp(&mut client);
-    assert!(harness.core.shared().waiting_request_bytes() >= 24 * (MAX_ROUTE_LEN - 1));
+    assert!(harness.core.shared().waiting_request_bytes() >= 24 * (MAX_ROUTE_BYTES - 1));
     assert!(harness.core.shared().is_over_memory_cap());
 
     let streams: Vec<u32> = downloads.iter().chain(&waiting).copied().collect();

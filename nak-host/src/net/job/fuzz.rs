@@ -1,8 +1,8 @@
 use bytes::Bytes;
 
-use nak_abi::nak_file::MAX_IMAGE_SIZE;
+use nak_abi::nak_file::MAX_IMAGE_BYTES;
 use nak_abi::queue::SQE_DROP_ERROR_BODY;
-use nak_abi::wire::{MAX_CATALOG_SIZE, WIRE_OP_QUERY};
+use nak_abi::wire::{MAX_CATALOG_BYTES, WIRE_OP_QUERY};
 
 use crate::net::{MAX_UTF8_LEN, RemoteAddress, find_whole_len};
 
@@ -77,7 +77,7 @@ pub(crate) fn play_job(data: &[u8]) {
             }
             JobProgress::Done(Reply::Image { body, slug, route }) => {
                 assert!(is_valid_slug(slug.as_bytes()));
-                assert!(body.len() as u64 <= MAX_IMAGE_SIZE);
+                assert!(body.len() as u64 <= MAX_IMAGE_BYTES);
                 assert!(has_cached_image || !body.is_empty());
                 let route_len = route.map_or(0, |route| route.len());
                 assert_eq!(FLIGHT1_RESPONSE_SIZE + slug.len() + body.len() + route_len, fed);
@@ -85,13 +85,13 @@ pub(crate) fn play_job(data: &[u8]) {
             }
             JobProgress::Done(Reply::Catalog { body }) => {
                 assert_eq!(route, ROOT_PATH);
-                assert!(body.len() <= MAX_CATALOG_SIZE);
+                assert!(body.len() <= MAX_CATALOG_BYTES);
                 assert_eq!(FLIGHT1_RESPONSE_SIZE + body.len(), fed);
                 return;
             }
             JobProgress::Done(Reply::Symbols(table)) => {
                 if let Some(table) = table {
-                    assert!(table.len() as u64 <= MAX_SYM_SIZE);
+                    assert!(table.len() as u64 <= MAX_SYM_BYTES);
                     assert_eq!(RESPONSE_SIZE + table.len(), fed);
                 }
                 return;

@@ -1,7 +1,7 @@
 //! Declarative [`Query`] handle that fetches and caches origin server responses across frames.
 
 use nak_abi::queue::{OP_QUERY, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY, Sqe};
-use nak_abi::wire::{MAX_SQE_RECV_LEN, TRANSPORT_ERR_OUT_OF_MEMORY};
+use nak_abi::wire::{MAX_SQE_RECV_BYTES, TRANSPORT_ERR_OUT_OF_MEMORY};
 
 use super::blocks::{calculate_class_size, find_class, fits_class};
 use super::payload::{NetError, Payload, TransportError};
@@ -80,9 +80,9 @@ impl Query {
 
     /// Sets the target receive buffer size between 1 KiB and 16 MiB (default 32 KiB). Answers exceeding the current
     /// buffer automatically resend once at the server's reported size (up to 16 MiB), and the grown buffer stays across
-    /// request changes until another `reserve` call resizes it on an idle fetch whose held data fits.
-    pub fn reserve(&mut self, bytes: u32) {
-        let class = find_class(bytes.clamp(MIN_QUERY_BYTES, MAX_SQE_RECV_LEN)).unwrap_or(0);
+    /// request changes until another `set_buffer_bytes` call resizes it on an idle fetch whose held data fits.
+    pub fn set_buffer_bytes(&mut self, bytes: u32) {
+        let class = find_class(bytes.clamp(MIN_QUERY_BYTES, MAX_SQE_RECV_BYTES)).unwrap_or(0);
         self.options = self.options & !OPTION_CLASS | OPTION_RESIZE | (class as u16 + 1);
     }
 

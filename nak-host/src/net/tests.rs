@@ -11,7 +11,7 @@ use rustls::{ServerConnection, StreamOwned};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use nak_abi::delegation::DelegationSan;
-use nak_abi::nak_file::{EnvelopeError, HeaderError, NakHeader, SYM_TAG_PREFIX, SYM_TAG_SIZE};
+use nak_abi::nak_file::{EnvelopeError, HeaderError, NakHeader, SYM_TAG_BYTES, SYM_TAG_PREFIX};
 use nak_abi::rotation::{MAX_KEY_ROTATIONS, PublisherIdentity};
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
 use nak_pack::{build_delegation, derive_pubkey};
@@ -206,7 +206,7 @@ fn localhost_resolves_on_a_lookup_thread_to_its_loopback_addresses_and_loads() {
 fn the_root_app_answers_the_symbol_table_beside_index_nak() {
     let image = counted_loop_image(1);
     let header: NakHeader = bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()]);
-    let tag: String = header.signature[..SYM_TAG_SIZE]
+    let tag: String = header.signature[..SYM_TAG_BYTES]
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();

@@ -12,7 +12,7 @@ use crate::sandbox::GuestArena;
 use crate::sandbox::test_support::test_header;
 use crate::view::{CallOrigin, GuestNet, RequestLog};
 use nak_abi::frame::{FrameContext, HOST_INPUT_ALIGN, MAX_HOST_INPUT_DIVISOR};
-use nak_abi::nak_file::{NakHeader, OS_PAGE_SIZE, SectionLayout};
+use nak_abi::nak_file::{NakHeader, OS_PAGE_BYTES, SectionLayout};
 use nak_abi::queue::{MAX_SQES, Sqe};
 
 pub(super) const SDK_SQE_REFUSED: &str = "an Sqe of the SDK failed Pass 0";
@@ -56,7 +56,7 @@ impl SdkGuest {
     pub(super) fn new(origin: Option<CallOrigin>) -> Self {
         let mut header = test_header(4, 0, DATA_BYTES);
         header.frame_arena_size = FRAME_ARENA_BYTES;
-        header.heap_size = HEAP_BYTES.next_multiple_of(OS_PAGE_SIZE);
+        header.heap_size = HEAP_BYTES.next_multiple_of(OS_PAGE_BYTES);
         let layout = SectionLayout::from_header(&header).expect("a valid header of SimWorld");
         let len = (layout.heap_offset + layout.heap_size) as usize;
         let memory = vec![CacheAlignedElement::default(); len.div_ceil(size_of::<CacheAlignedElement>())];

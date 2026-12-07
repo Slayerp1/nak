@@ -21,19 +21,19 @@ pub const NAK_MAGIC: [u8; 4] = [0x15, b'N', b'A', b'K'];
 pub const SIG_DOMAIN: &[u8; 7] = b"nak-v1\0";
 
 /// Leading `NakHeader` bytes covered by the signature (every field except `signature` itself).
-pub const SIGNED_HEADER_SIZE: usize = 96;
+pub const SIGNED_HEADER_BYTES: usize = 96;
 /// The bytes of the SHA-256 of the payload in the signed message.
-pub const PAYLOAD_HASH_SIZE: usize = 32;
+pub const PAYLOAD_HASH_BYTES: usize = 32;
 /// The bytes of the signed message in front of the trailing TLV.
-pub const SIGNED_PREFIX_SIZE: usize = SIG_DOMAIN.len() + SIGNED_HEADER_SIZE + PAYLOAD_HASH_SIZE;
+pub const SIGNED_PREFIX_BYTES: usize = SIG_DOMAIN.len() + SIGNED_HEADER_BYTES + PAYLOAD_HASH_BYTES;
 /// The most bytes of the title of an app, in `NakManifestSection::title` and in the `TLV_TAG_TITLE` record.
-pub const MAX_TITLE_SIZE: usize = 128;
+pub const MAX_TITLE_BYTES: usize = 128;
 /// The most bytes of the description of an app, in `NakManifestSection::description` and in the `TLV_TAG_DESCRIPTION` record.
-pub const MAX_DESCRIPTION_SIZE: usize = 512;
+pub const MAX_DESCRIPTION_BYTES: usize = 512;
 /// The most bytes of the signed TLV records after the payload of an image.
-pub const MAX_TRAILING_TLV_SIZE: usize = 64 * 1024;
+pub const MAX_TRAILING_TLV_BYTES: usize = 64 * 1024;
 /// The bytes in front of the value of a TLV record, a little endian `u16` tag and a little endian `u32` length.
-pub const TLV_HEADER_SIZE: usize = size_of::<u16>() + size_of::<u32>();
+pub const TLV_HEADER_BYTES: usize = size_of::<u16>() + size_of::<u32>();
 /// Set in the tag of a TLV record that a Host which does not know the tag must reject. A Host skips an unknown tag without it.
 pub const TLV_CRITICAL_BIT: u16 = 0x8000;
 /// The tag of the TLV record that holds the title of the app in UTF-8.
@@ -55,16 +55,16 @@ pub const MANIFEST_PREFETCH_ROUTE: u32 = 1 << 0;
 pub const NAK_FILE_SUFFIX: &str = ".nak";
 /// Suffix of the symbol table beside an image.
 pub const SYM_FILE_SUFFIX: &str = ".sym";
-/// First line of a symbol table, followed by the first `SYM_TAG_SIZE` of the image's `NakHeader::signature` in lowercase hex.
+/// First line of a symbol table, followed by the first `SYM_TAG_BYTES` of the image's `NakHeader::signature` in lowercase hex.
 pub const SYM_TAG_PREFIX: &str = "sig ";
 /// Leading byte count (`16`) of `NakHeader` signature encoded as lowercase hex on a `.sym` tag line.
-pub const SYM_TAG_SIZE: usize = 16;
+pub const SYM_TAG_BYTES: usize = 16;
 /// Allowed printable ASCII byte range (`0x21..=0x7E`) for symbol names inside a `.sym` file.
 pub const SYM_NAME_BYTE_RANGE: RangeInclusive<u8> = 0x21..=0x7E;
 
 /// Arena section page granularity (16 KB), a multiple of both 4 KB x86-64 pages and 16 KB ARM64 pages.
 /// Every section starts on a 16 KB boundary, and the stack, Frame Arena, and heap sizes are multiples of it.
-pub const OS_PAGE_SIZE: u32 = 16_384;
+pub const OS_PAGE_BYTES: u32 = 16_384;
 /// The alignment of `.data + .bss`, the Frame Arena and the heap, and the least unmapped gap in front of the
 /// Frame Arena and of the heap, so a Windows view at its 64 KB granularity maps each of the three by itself.
 pub const SHARED_SECTION_ALIGN: u32 = 65_536;
@@ -79,36 +79,36 @@ pub const ARENA_CODE_OFFSET: u32 = 0x0001_0000;
 // @SECURITY `[STACK_TOP .. 2^32)` stays unmapped, so `RETURN_SENTINEL_PC` and an address that wraps below 0 by a
 // 12-bit immediate trap in the JIT and in the interpreter alike.
 pub const STACK_TOP: u32 = 0xFFFE_0000;
-/// The lowest address a Call Stack of `MAX_STACK_SIZE` reaches.
-pub const STACK_REGION_OFFSET: u32 = STACK_TOP - MAX_STACK_SIZE;
+/// The lowest address a Call Stack of `MAX_STACK_BYTES` reaches.
+pub const STACK_REGION_OFFSET: u32 = STACK_TOP - MAX_STACK_BYTES;
 
 /// Default Call Stack size when `nak_main!` omits `stack_size`, 256 KB.
-pub const DEFAULT_STACK_SIZE: u32 = 256 * 1024;
+pub const DEFAULT_STACK_BYTES: u32 = 256 * 1024;
 /// Default Frame Arena size when `nak_main!` omits `frame_arena_size`, 1 MB.
-pub const DEFAULT_FRAME_ARENA_SIZE: u32 = 1024 * 1024;
+pub const DEFAULT_FRAME_ARENA_BYTES: u32 = 1024 * 1024;
 /// Default Persistent App Heap size when `nak_main!` omits `heap_size`, 1 MB.
-pub const DEFAULT_HEAP_SIZE: u32 = 1024 * 1024;
+pub const DEFAULT_HEAP_BYTES: u32 = 1024 * 1024;
 
 /// Protocol hard upper limit for `.text` + `.rodata` combined (16 MB).
-pub const MAX_CODE_RODATA_SIZE: u32 = 16 * 1024 * 1024;
+pub const MAX_CODE_RODATA_BYTES: u32 = 16 * 1024 * 1024;
 /// Protocol hard upper limit for `.data` + `.bss` combined (4 MB).
-pub const MAX_DATA_BSS_SIZE: u32 = 4 * 1024 * 1024;
+pub const MAX_DATA_BSS_BYTES: u32 = 4 * 1024 * 1024;
 /// Protocol hard upper limit for the Guest Call Stack (4 MB).
-pub const MAX_STACK_SIZE: u32 = 4 * 1024 * 1024;
+pub const MAX_STACK_BYTES: u32 = 4 * 1024 * 1024;
 /// Protocol lower limit for the Ephemeral Frame Arena (64 KB). The input region takes a quarter of it, which at this
-/// size holds the watches of `max_watch_entries`, a route of `MAX_ROUTE_LEN` bytes and the room of the events.
-pub const MIN_FRAME_ARENA_SIZE: u32 = 64 * 1024;
+/// size holds the watches of `max_watch_entries`, a route of `MAX_ROUTE_BYTES` bytes and the room of the events.
+pub const MIN_FRAME_ARENA_BYTES: u32 = 64 * 1024;
 /// Protocol hard upper limit for the Ephemeral Frame Arena (16 MB).
-pub const MAX_FRAME_ARENA_SIZE: u32 = 16 * 1024 * 1024;
+pub const MAX_FRAME_ARENA_BYTES: u32 = 16 * 1024 * 1024;
 /// Protocol hard upper limit for the Persistent App Heap (64 MB).
-pub const MAX_HEAP_SIZE: u32 = 64 * 1024 * 1024;
+pub const MAX_HEAP_BYTES: u32 = 64 * 1024 * 1024;
 /// Maximum valid `.nak` file size in bytes across header, code/rodata, data/bss, and trailing TLV caps.
-pub const MAX_IMAGE_SIZE: u64 = core::mem::size_of::<NakHeader>() as u64
-    + MAX_CODE_RODATA_SIZE as u64
-    + MAX_DATA_BSS_SIZE as u64
-    + MAX_TRAILING_TLV_SIZE as u64;
-/// Maximum valid `.sym` symbol table file size in bytes (matching `MAX_CODE_RODATA_SIZE`).
-pub const MAX_SYM_SIZE: u64 = MAX_CODE_RODATA_SIZE as u64;
+pub const MAX_IMAGE_BYTES: u64 = core::mem::size_of::<NakHeader>() as u64
+    + MAX_CODE_RODATA_BYTES as u64
+    + MAX_DATA_BSS_BYTES as u64
+    + MAX_TRAILING_TLV_BYTES as u64;
+/// Maximum valid `.sym` symbol table file size in bytes (matching `MAX_CODE_RODATA_BYTES`).
+pub const MAX_SYM_BYTES: u64 = MAX_CODE_RODATA_BYTES as u64;
 
 /// ABI version, app identity, runtime sizes, title and description that `nak_main!` places in the non-alloc
 /// `.nak_manifest` ELF section for `nak-pack`. The title and the description are UTF-8 padded with zero bytes, and an
@@ -126,18 +126,18 @@ pub struct NakManifestSection {
     pub app_version      : u32,
     /// Requested capability bitmask copied into `NakHeader` (must stay within `KNOWN_PERMISSIONS_MASK`).
     pub permissions      : u32,
-    /// Guest call stack size in bytes (16 KB multiple up to `MAX_STACK_SIZE`).
+    /// Guest call stack size in bytes (16 KB multiple up to `MAX_STACK_BYTES`).
     pub stack_size       : u32,
-    /// Guest Ephemeral Frame Arena size in bytes (16 KB multiple up to `MAX_FRAME_ARENA_SIZE`, at least `MIN_FRAME_ARENA_SIZE`).
+    /// Guest Ephemeral Frame Arena size in bytes (16 KB multiple up to `MAX_FRAME_ARENA_BYTES`, at least `MIN_FRAME_ARENA_BYTES`).
     pub frame_arena_size : u32,
-    /// Guest Persistent App Heap size in bytes (0 or 16 KB multiple up to `MAX_HEAP_SIZE`).
+    /// Guest Persistent App Heap size in bytes (0 or 16 KB multiple up to `MAX_HEAP_BYTES`).
     pub heap_size        : u32,
     /// The `MANIFEST_*` bits of the app (must stay within `MANIFEST_PREFETCH_ROUTE`).
     pub flags            : u32,
     /// UTF-8 application title padded with trailing zero bytes (all zero when unset).
-    pub title            : [u8; MAX_TITLE_SIZE],
+    pub title            : [u8; MAX_TITLE_BYTES],
     /// UTF-8 application description padded with trailing zero bytes (all zero when unset).
-    pub description      : [u8; MAX_DESCRIPTION_SIZE],
+    pub description      : [u8; MAX_DESCRIPTION_BYTES],
 }
 
 impl NakManifestSection {
@@ -149,12 +149,12 @@ impl NakManifestSection {
             app_id,
             app_version: 1,
             permissions: 0,
-            stack_size: DEFAULT_STACK_SIZE,
-            frame_arena_size: DEFAULT_FRAME_ARENA_SIZE,
-            heap_size: DEFAULT_HEAP_SIZE,
+            stack_size: DEFAULT_STACK_BYTES,
+            frame_arena_size: DEFAULT_FRAME_ARENA_BYTES,
+            heap_size: DEFAULT_HEAP_BYTES,
             flags: 0,
-            title: [0; MAX_TITLE_SIZE],
-            description: [0; MAX_DESCRIPTION_SIZE],
+            title: [0; MAX_TITLE_BYTES],
+            description: [0; MAX_DESCRIPTION_BYTES],
         }
     }
 
@@ -198,14 +198,14 @@ impl NakManifestSection {
         self
     }
 
-    /// Fails the build of the guest when `title` is empty, longer than `MAX_TITLE_SIZE` or holds a character that
+    /// Fails the build of the guest when `title` is empty, longer than `MAX_TITLE_BYTES` or holds a character that
     /// `is_forbidden_metadata_char` rejects.
     pub const fn title(mut self, title: &str) -> Self {
         write_padded_metadata(&mut self.title, title);
         self
     }
 
-    /// Fails the build of the guest when `description` is empty, longer than `MAX_DESCRIPTION_SIZE` or holds a
+    /// Fails the build of the guest when `description` is empty, longer than `MAX_DESCRIPTION_BYTES` or holds a
     /// character that `is_forbidden_metadata_char` rejects.
     pub const fn description(mut self, description: &str) -> Self {
         write_padded_metadata(&mut self.description, description);
@@ -219,7 +219,7 @@ impl NakManifestSection {
 pub enum MetadataTextError {
     /// Metadata string had zero bytes.
     Empty,
-    /// Metadata string exceeded `MAX_TITLE_SIZE` or `MAX_DESCRIPTION_SIZE` (carries byte length).
+    /// Metadata string exceeded `MAX_TITLE_BYTES` or `MAX_DESCRIPTION_BYTES` (carries byte length).
     TooLong(usize),
     /// Metadata bytes were invalid UTF-8.
     InvalidUtf8,
@@ -259,11 +259,11 @@ pub struct NakHeader {
     pub data_size        : u32,
     /// Byte length of zero-initialized `.bss` memory appended after `.data`.
     pub bss_size         : u32,
-    /// Guest call stack size in bytes (`OS_PAGE_SIZE..=MAX_STACK_SIZE`, page multiple).
+    /// Guest call stack size in bytes (`OS_PAGE_BYTES..=MAX_STACK_BYTES`, page multiple).
     pub stack_size       : u32,
-    /// Ephemeral Frame Arena size in bytes (`MIN_FRAME_ARENA_SIZE..=MAX_FRAME_ARENA_SIZE`, page multiple).
+    /// Ephemeral Frame Arena size in bytes (`MIN_FRAME_ARENA_BYTES..=MAX_FRAME_ARENA_BYTES`, page multiple).
     pub frame_arena_size : u32,
-    /// Persistent App Heap size in bytes (`0..=MAX_HEAP_SIZE`, page multiple).
+    /// Persistent App Heap size in bytes (`0..=MAX_HEAP_BYTES`, page multiple).
     pub heap_size        : u32,
     /// Ed25519 publisher public key that signs this image (at byte offset 64).
     pub pubkey           : [u8; 32],
@@ -283,19 +283,19 @@ pub enum HeaderError {
     UnsupportedFlags(u16),
     /// Header `app_version` equaled the reserved sentinel `0xFFFF_FFFF`.
     InvalidAppVersion(u32),
-    /// Combined `code_size + rodata_size` exceeded `MAX_CODE_RODATA_SIZE`.
+    /// Combined `code_size + rodata_size` exceeded `MAX_CODE_RODATA_BYTES`.
     CodeRodataTooLarge,
-    /// Combined `data_size + bss_size` exceeded `MAX_DATA_BSS_SIZE`.
+    /// Combined `data_size + bss_size` exceeded `MAX_DATA_BSS_BYTES`.
     DataBssTooLarge,
     /// `code_size` was below 4 bytes or misaligned to 4 bytes.
     InvalidCodeSize(u32),
     /// `entry_offset` reached or passed `code_size` or was misaligned to 4 bytes.
     InvalidEntryOffset(u32),
-    /// `stack_size` fell outside `OS_PAGE_SIZE..=MAX_STACK_SIZE` or was misaligned to `OS_PAGE_SIZE`.
+    /// `stack_size` fell outside `OS_PAGE_BYTES..=MAX_STACK_BYTES` or was misaligned to `OS_PAGE_BYTES`.
     InvalidStackSize(u32),
-    /// `frame_arena_size` fell outside `MIN_FRAME_ARENA_SIZE..=MAX_FRAME_ARENA_SIZE` or was misaligned to `OS_PAGE_SIZE`.
+    /// `frame_arena_size` fell outside `MIN_FRAME_ARENA_BYTES..=MAX_FRAME_ARENA_BYTES` or was misaligned to `OS_PAGE_BYTES`.
     InvalidFrameArenaSize(u32),
-    /// `heap_size` exceeded `MAX_HEAP_SIZE` or was misaligned to `OS_PAGE_SIZE`.
+    /// `heap_size` exceeded `MAX_HEAP_BYTES` or was misaligned to `OS_PAGE_BYTES`.
     InvalidHeapSize(u32),
 }
 
@@ -317,7 +317,7 @@ pub enum EnvelopeError {
         /// Actual input byte length.
         actual: u64,
     },
-    /// Trailing TLV slice exceeded `MAX_TRAILING_TLV_SIZE`.
+    /// Trailing TLV slice exceeded `MAX_TRAILING_TLV_BYTES`.
     TrailingTlvTooLarge(usize),
     /// A trailing TLV record was truncated mid-header or mid-value.
     MalformedTlv,
@@ -418,7 +418,7 @@ pub struct SectionLayout {
     pub stack_top          : u32,
     /// Guest virtual start address of the Ephemeral Frame Arena (64 KB aligned).
     pub frame_arena_offset : u32,
-    /// Ephemeral Frame Arena byte size (16 KB multiple of at least `MIN_FRAME_ARENA_SIZE`).
+    /// Ephemeral Frame Arena byte size (16 KB multiple of at least `MIN_FRAME_ARENA_BYTES`).
     pub frame_arena_size   : u32,
     /// Guest virtual start address of the Persistent App Heap (64 KB aligned).
     pub heap_offset        : u32,
@@ -443,10 +443,10 @@ impl SectionLayout {
         }
         // @SECURITY Sums in `u64` so `code_size = 0xFFFF_F000, rodata_size = 0x2000` cannot wrap
         // a `u32` addition below the cap.
-        if (h.code_size as u64) + (h.rodata_size as u64) > MAX_CODE_RODATA_SIZE as u64 {
+        if (h.code_size as u64) + (h.rodata_size as u64) > MAX_CODE_RODATA_BYTES as u64 {
             return Err(HeaderError::CodeRodataTooLarge);
         }
-        if (h.data_size as u64) + (h.bss_size as u64) > MAX_DATA_BSS_SIZE as u64 {
+        if (h.data_size as u64) + (h.bss_size as u64) > MAX_DATA_BSS_BYTES as u64 {
             return Err(HeaderError::DataBssTooLarge);
         }
         if h.code_size < 4 || h.code_size & 3 != 0 {
@@ -455,23 +455,23 @@ impl SectionLayout {
         if h.entry_offset >= h.code_size || h.entry_offset & 3 != 0 {
             return Err(HeaderError::InvalidEntryOffset(h.entry_offset));
         }
-        if !is_page_multiple_in(h.stack_size, OS_PAGE_SIZE, MAX_STACK_SIZE) {
+        if !is_page_multiple_in(h.stack_size, OS_PAGE_BYTES, MAX_STACK_BYTES) {
             return Err(HeaderError::InvalidStackSize(h.stack_size));
         }
-        if !is_page_multiple_in(h.frame_arena_size, MIN_FRAME_ARENA_SIZE, MAX_FRAME_ARENA_SIZE) {
+        if !is_page_multiple_in(h.frame_arena_size, MIN_FRAME_ARENA_BYTES, MAX_FRAME_ARENA_BYTES) {
             return Err(HeaderError::InvalidFrameArenaSize(h.frame_arena_size));
         }
-        if !is_page_multiple_in(h.heap_size, 0, MAX_HEAP_SIZE) {
+        if !is_page_multiple_in(h.heap_size, 0, MAX_HEAP_BYTES) {
             return Err(HeaderError::InvalidHeapSize(h.heap_size));
         }
 
         // @INVARIANT The caps above bound every offset below the stack under `2^27`, so this `u32` arithmetic cannot
         // overflow (proven at compile time by the worst-case header in the contract block).
-        let rodata_offset = align_up(ARENA_CODE_OFFSET + h.code_size, OS_PAGE_SIZE);
-        let rodata_end = rodata_offset + align_up(h.rodata_size, OS_PAGE_SIZE);
-        let data_offset = align_up(rodata_end + OS_PAGE_SIZE, SHARED_SECTION_ALIGN);
+        let rodata_offset = align_up(ARENA_CODE_OFFSET + h.code_size, OS_PAGE_BYTES);
+        let rodata_end = rodata_offset + align_up(h.rodata_size, OS_PAGE_BYTES);
+        let data_offset = align_up(rodata_end + OS_PAGE_BYTES, SHARED_SECTION_ALIGN);
         let data_bss_size = h.data_size + h.bss_size;
-        let data_bss_end = data_offset + align_up(data_bss_size, OS_PAGE_SIZE);
+        let data_bss_end = data_offset + align_up(data_bss_size, OS_PAGE_BYTES);
         let frame_arena_offset = align_up(data_bss_end + SHARED_SECTION_ALIGN, SHARED_SECTION_ALIGN);
         let frame_arena_end = frame_arena_offset + h.frame_arena_size;
         let heap_offset = align_up(frame_arena_end + SHARED_SECTION_ALIGN, SHARED_SECTION_ALIGN);
@@ -612,9 +612,9 @@ pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError
     })
 }
 
-/// Parses and validates strictly ascending trailing TLV records up to `MAX_TRAILING_TLV_SIZE`, returning extracted metadata.
+/// Parses and validates strictly ascending trailing TLV records up to `MAX_TRAILING_TLV_BYTES`, returning extracted metadata.
 pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, EnvelopeError> {
-    if trailing_tlv.len() > MAX_TRAILING_TLV_SIZE {
+    if trailing_tlv.len() > MAX_TRAILING_TLV_BYTES {
         return Err(EnvelopeError::TrailingTlvTooLarge(trailing_tlv.len()));
     }
     let mut metadata = TlvMetadata {
@@ -626,7 +626,7 @@ pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, Envelo
     let mut previous_tag = 0;
     let mut records = trailing_tlv;
     while !records.is_empty() {
-        let Some((record_header, rest)) = records.split_first_chunk::<TLV_HEADER_SIZE>() else {
+        let Some((record_header, rest)) = records.split_first_chunk::<TLV_HEADER_BYTES>() else {
             return Err(EnvelopeError::MalformedTlv);
         };
         let [tag_low, tag_high, len @ ..] = *record_header;
@@ -644,11 +644,11 @@ pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, Envelo
         previous_tag = tag;
         match tag {
             TLV_TAG_TITLE => {
-                let text = validate_metadata_str(value, MAX_TITLE_SIZE);
+                let text = validate_metadata_str(value, MAX_TITLE_BYTES);
                 metadata.title = Some(text.map_err(EnvelopeError::InvalidTitle)?);
             }
             TLV_TAG_DESCRIPTION => {
-                let text = validate_metadata_str(value, MAX_DESCRIPTION_SIZE);
+                let text = validate_metadata_str(value, MAX_DESCRIPTION_BYTES);
                 metadata.description = Some(text.map_err(EnvelopeError::InvalidDescription)?);
             }
             TLV_TAG_PREFETCH_ROUTE => {
@@ -679,12 +679,12 @@ pub fn strip_sym_tag<'a>(table: &'a [u8], signature: &[u8; 64]) -> Option<&'a [u
     };
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     let digits = line.strip_prefix(SYM_TAG_PREFIX.as_bytes())?;
-    let is_this_build = digits.len() == 2 * SYM_TAG_SIZE
+    let is_this_build = digits.len() == 2 * SYM_TAG_BYTES
         && digits
             .as_chunks::<2>()
             .0
             .iter()
-            .zip(&signature[..SYM_TAG_SIZE])
+            .zip(&signature[..SYM_TAG_BYTES])
             .all(|(pair, &byte)| *pair == [encode_hex_nibble(byte >> 4), encode_hex_nibble(byte & 0xF)]);
     is_this_build.then_some(body)
 }
@@ -694,7 +694,7 @@ const fn align_up(x: u32, alignment: u32) -> u32 {
 }
 
 const fn is_page_multiple_in(size: u32, min: u32, max: u32) -> bool {
-    size >= min && size <= max && size.is_multiple_of(OS_PAGE_SIZE)
+    size >= min && size <= max && size.is_multiple_of(OS_PAGE_BYTES)
 }
 
 /// The character that starts at `bytes[at]` and its length in bytes, in text that is already valid UTF-8.
@@ -752,7 +752,7 @@ const _: () = {
     assert!(offset_of!(NakHeader, frame_arena_size) == 56);
     assert!(offset_of!(NakHeader, heap_size) == 60);
     assert!(offset_of!(NakHeader, pubkey) == CPU_CACHE_LINE_SIZE);
-    assert!(offset_of!(NakHeader, signature) == SIGNED_HEADER_SIZE);
+    assert!(offset_of!(NakHeader, signature) == SIGNED_HEADER_BYTES);
 
     // NakManifestSection is the 684 byte ELF metadata section that nak-pack reads unaligned
     assert!(size_of::<NakManifestSection>() == 684);
@@ -767,10 +767,10 @@ const _: () = {
     assert!(offset_of!(NakManifestSection, flags) == 40);
     assert!(offset_of!(NakManifestSection, title) == 44);
     assert!(offset_of!(NakManifestSection, description) == 172);
-    assert!(SIGNED_PREFIX_SIZE == 135);
+    assert!(SIGNED_PREFIX_BYTES == 135);
 
     assert!(ARENA_CODE_OFFSET == SHARED_SECTION_ALIGN);
-    assert!(SHARED_SECTION_ALIGN.is_multiple_of(OS_PAGE_SIZE));
+    assert!(SHARED_SECTION_ALIGN.is_multiple_of(OS_PAGE_BYTES));
     assert!(STACK_TOP.is_multiple_of(SHARED_SECTION_ALIGN));
     assert!(STACK_REGION_OFFSET & 0xFFF == 0);
     assert!((u32::MAX - STACK_TOP) as usize + 1 == 128 * 1024);
@@ -779,10 +779,10 @@ const _: () = {
     // without `u32` overflow, keeps the sections below the stack under `2^27` and clear of the stack region, and
     // three edge headers keep an unmapped page between .rodata and .data and 64 KB in front of the Frame Arena and heap.
     const fn has_unmapped_gaps(l: &SectionLayout) -> bool {
-        let rodata_end = l.rodata_offset + align_up(l.rodata_size, OS_PAGE_SIZE);
-        let data_bss_end = l.data_offset + align_up(l.data_bss_size, OS_PAGE_SIZE);
+        let rodata_end = l.rodata_offset + align_up(l.rodata_size, OS_PAGE_BYTES);
+        let data_bss_end = l.data_offset + align_up(l.data_bss_size, OS_PAGE_BYTES);
         let frame_arena_end = l.frame_arena_offset + l.frame_arena_size;
-        l.data_offset >= rodata_end + OS_PAGE_SIZE
+        l.data_offset >= rodata_end + OS_PAGE_BYTES
             && l.frame_arena_offset >= data_bss_end + SHARED_SECTION_ALIGN
             && l.heap_offset >= frame_arena_end + SHARED_SECTION_ALIGN
             && l.stack_offset >= l.heap_offset + l.heap_size + SHARED_SECTION_ALIGN
@@ -799,24 +799,24 @@ const _: () = {
         rodata_size: 0,
         data_size: 0,
         bss_size: 0,
-        stack_size: OS_PAGE_SIZE,
-        frame_arena_size: MIN_FRAME_ARENA_SIZE,
-        heap_size: OS_PAGE_SIZE,
+        stack_size: OS_PAGE_BYTES,
+        frame_arena_size: MIN_FRAME_ARENA_BYTES,
+        heap_size: OS_PAGE_BYTES,
         pubkey: [0; 32],
         signature: [0; 64],
     };
     let max_header = NakHeader {
-        rodata_size: MAX_CODE_RODATA_SIZE - 4,
-        data_size: MAX_DATA_BSS_SIZE,
-        stack_size: MAX_STACK_SIZE,
-        frame_arena_size: MAX_FRAME_ARENA_SIZE,
-        heap_size: MAX_HEAP_SIZE,
+        rodata_size: MAX_CODE_RODATA_BYTES - 4,
+        data_size: MAX_DATA_BSS_BYTES,
+        stack_size: MAX_STACK_BYTES,
+        frame_arena_size: MAX_FRAME_ARENA_BYTES,
+        heap_size: MAX_HEAP_BYTES,
         ..base
     };
     match SectionLayout::from_header(&max_header) {
         Ok(l) => {
             assert!((l.heap_offset as u64) + (l.heap_size as u64) < (1 << 27));
-            assert!(l.heap_offset + MAX_HEAP_SIZE + SHARED_SECTION_ALIGN <= STACK_REGION_OFFSET);
+            assert!(l.heap_offset + MAX_HEAP_BYTES + SHARED_SECTION_ALIGN <= STACK_REGION_OFFSET);
             assert!(l.stack_offset == STACK_REGION_OFFSET);
             assert!(has_unmapped_gaps(&l));
         }
@@ -843,8 +843,8 @@ const _: () = {
         Err(_) => panic!("the edge header must pass validation"),
     }
 
-    assert!(MAX_IMAGE_SIZE <= u32::MAX as u64);
-    assert!(MAX_SYM_SIZE <= u32::MAX as u64);
+    assert!(MAX_IMAGE_BYTES <= u32::MAX as u64);
+    assert!(MAX_SYM_BYTES <= u32::MAX as u64);
 };
 
 #[cfg(test)]

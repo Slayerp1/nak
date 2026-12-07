@@ -1,11 +1,11 @@
-//! Request builder (`Request`, `req`, `encode`) and Frame Arena serialization for `Query` and `Action`.
+//! Request builder (`Request`, `req`, `encode_percent`) and Frame Arena serialization for `Query` and `Action`.
 
 use core::fmt::{self, Write};
 
 use nak_abi::queue::{MAX_TIMEOUT_MS, SQE_NO_0RTT, SQE_QUIC_ONLY};
 use nak_abi::route::write_percent_encoded;
 use nak_abi::wire::{
-    MAX_ROUTE_LEN, MAX_SQE_META_LEN, MAX_SQE_META_PAIRS, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_OUT_OF_MEMORY,
+    MAX_ROUTE_BYTES, MAX_SQE_META_BYTES, MAX_SQE_META_PAIRS, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_OUT_OF_MEMORY,
 };
 
 use crate::{ArenaSink, ArenaWriter, locate};
@@ -39,7 +39,7 @@ pub fn req<'a>(path: impl PathSource<'a>) -> Request<'a> {
 
 /// Percent-encodes `text` for safe interpolation as a single path segment in `format_args!` (encoding `'/'`, `'?'`,
 /// `'#'`, `'%'`, spaces, and non-ASCII bytes).
-pub fn encode(text: &str) -> impl fmt::Display + '_ {
+pub fn encode_percent(text: &str) -> impl fmt::Display + '_ {
     Encoded(text)
 }
 
@@ -123,7 +123,7 @@ impl<'a> Request<'a> {
             }
             meta_len += 4 + key.len() + value.len();
         }
-        if meta_len > MAX_SQE_META_LEN {
+        if meta_len > MAX_SQE_META_BYTES {
             return Err(WriteError::Invalid);
         }
         let mut writer = ArenaWriter {
@@ -133,7 +133,7 @@ impl<'a> Request<'a> {
         };
         self.write_path(&mut writer).map_err(|_| WriteError::Full)?;
         let path_len = writer.written;
-        if path_len == 0 || path_len as usize > MAX_ROUTE_LEN {
+        if path_len == 0 || path_len as usize > MAX_ROUTE_BYTES {
             return Err(WriteError::Invalid);
         }
         for (key, value) in &self.meta[..self.meta_count] {

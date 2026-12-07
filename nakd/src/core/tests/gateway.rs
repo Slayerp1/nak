@@ -3,7 +3,7 @@ use std::net::Ipv6Addr;
 use std::sync::Mutex;
 
 use nak_abi::wire::{
-    MAX_STREAM_CHUNK_LEN, MUX_INITIAL_REQ_STREAM_CREDIT, OUTCOME_APP_ERROR, OUTCOME_RETRY_1RTT,
+    MAX_STREAM_CHUNK_BYTES, MUX_INITIAL_REQ_STREAM_CREDIT, OUTCOME_APP_ERROR, OUTCOME_RETRY_1RTT,
     TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_STREAM,
 };
 
@@ -17,7 +17,7 @@ use crate::upstream::{ForwardedHead, encode_request};
 
 const CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
 const OTHER_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
-const STREAM_QUEUE_CHUNKS: usize = MAX_STREAM_CHUNK_LEN as usize / RESPONSE_CHUNK_SIZE;
+const STREAM_QUEUE_CHUNKS: usize = MAX_STREAM_CHUNK_BYTES as usize / RESPONSE_CHUNK_SIZE;
 const STALLED_REPLY: usize = 16 << 20;
 const STALLED_UPLOAD: usize = 8 << 20;
 const HONEST_UPLOAD: usize = 16 << 20;

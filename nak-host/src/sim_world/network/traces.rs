@@ -220,7 +220,7 @@ fn a_rejected_0rtt_leaves_no_request_bytes_or_read_allowance_of_its_early_stream
 }
 
 // Catches a Flight 1 prefetched route reply that stalls after filling UNCLAIMED_ROUTE_WINDOW when claimed with a
-// recv_len across the MAX_STREAM_CHUNK_LEN and 1 MiB boundaries on either QUIC or TCP
+// recv_len across the MAX_STREAM_CHUNK_BYTES and 1 MiB boundaries on either QUIC or TCP
 #[test]
 fn a_claimed_route_reply_finishes_across_flow_control_boundaries_on_quic_and_tcp() {
     const ROUTE_LENS: [usize; 6] = [0, 1024, 524_287, 524_289, 700_000, 1 << 20];

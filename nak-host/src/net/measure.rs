@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use nak_abi::queue::CQE_OUTCOME_OK;
-use nak_abi::wire::{CONTENT_BYTES, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, WIRE_OP_ACTION, WIRE_OP_QUERY};
+use nak_abi::wire::{CONTENT_BYTES, MAX_SQE_RECV_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME, WIRE_OP_ACTION, WIRE_OP_QUERY};
 use nak_pack::derive_pubkey;
 use nakd::{BackendOptions, Reply, Router, Server, ServerLimits};
 
@@ -635,7 +635,7 @@ fn build_picture_query(path: &str) -> CallRequest {
         meta: Vec::new(),
         body: Bytes::new(),
         content_type: CONTENT_BYTES,
-        recv_len: MAX_SQE_RECV_LEN,
+        recv_len: MAX_SQE_RECV_BYTES,
         timeout: PICTURE_TIMEOUT,
         deadline: Instant::now() + PICTURE_TIMEOUT,
     }

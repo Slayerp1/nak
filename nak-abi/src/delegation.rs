@@ -1,17 +1,17 @@
 //! Canonical DER encoder and parser for the X.509v3 leaf delegating a server TLS key under an offline publisher key.
 //! Parsing round-trips against the encoder so every valid delegation has one unique byte representation.
 
-use crate::rotation::{ChainError, MAX_KEY_CHAIN_SIZE, validate_chain_signer};
+use crate::rotation::{ChainError, MAX_KEY_CHAIN_BYTES, validate_chain_signer};
 
 /// Maximum Subject Alternative Name entries allowed in one delegation certificate.
 pub const MAX_DELEGATION_SANS: usize = 8;
 /// Maximum byte length of a DNS name in a delegation SAN (RFC 1035 limit).
-pub const MAX_DNS_NAME_LEN: usize = 253;
+pub const MAX_DNS_NAME_BYTES: usize = 253;
 /// Maximum `tbsCertificate` byte length, sized to hold eight max-length DNS SANs and a key chain of
 /// `MAX_KEY_ROTATIONS` links in its extension.
-pub const MAX_DELEGATION_TBS_LEN: usize = 2656 + MAX_KEY_CHAIN_SIZE;
-/// Maximum DER byte length of a signed delegation certificate, covering `MAX_DELEGATION_TBS_LEN` and signature wrapper.
-pub const MAX_DELEGATION_CERT_LEN: usize = MAX_DELEGATION_TBS_LEN + 128;
+pub const MAX_DELEGATION_TBS_BYTES: usize = 2656 + MAX_KEY_CHAIN_BYTES;
+/// Maximum DER byte length of a signed delegation certificate, covering `MAX_DELEGATION_TBS_BYTES` and signature wrapper.
+pub const MAX_DELEGATION_CERT_BYTES: usize = MAX_DELEGATION_TBS_BYTES + 128;
 /// UTF-8 issuer Common Name embedded in every delegation certificate.
 // @SECURITY Distinct issuer CN separates delegations from `.nak` signatures (`SIG_DOMAIN`) under the same publisher key
 pub const DELEGATION_ISSUER_CN: &[u8] = b"nak-delegation-v1";
@@ -185,7 +185,7 @@ pub enum DelegationError {
     SanCount(usize),
     /// DNS SAN failed lowercase LDH syntax, length bounds, or numeric final-label checks.
     InvalidDnsName,
-    /// Input or encoded `tbsCertificate` exceeded `MAX_DELEGATION_TBS_LEN` or `MAX_DELEGATION_CERT_LEN`.
+    /// Input or encoded `tbsCertificate` exceeded `MAX_DELEGATION_TBS_BYTES` or `MAX_DELEGATION_CERT_BYTES`.
     TooLong(usize),
     /// DER tags, minimal length encoding, fixed Ed25519 OIDs, or field boundaries failed parsing.
     Malformed,
@@ -195,13 +195,13 @@ pub enum DelegationError {
     InvalidKeyChain(ChainError),
 }
 
-/// Checks that `name` is a lowercase ASCII LDH DNS name within `MAX_DNS_NAME_LEN` bytes whose final label
+/// Checks that `name` is a lowercase ASCII LDH DNS name within `MAX_DNS_NAME_BYTES` bytes whose final label
 /// cannot parse as an IPv4 literal.
 // @SECURITY Reject all-digit or `0x`-prefixed final labels (such as `0177.0.0.1` or `127.1`) that some resolvers parse
 // as IPv4 literals
 pub fn validate_dns_name(name: &str) -> Result<(), DelegationError> {
     let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_DNS_NAME_LEN {
+    if bytes.is_empty() || bytes.len() > MAX_DNS_NAME_BYTES {
         return Err(DelegationError::InvalidDnsName);
     }
     let mut last_label: &[u8] = &[];
@@ -264,7 +264,7 @@ pub fn encode_delegation_tbs(params: &DelegationParams<'_>, out: &mut [u8]) -> R
         + ED25519_SPKI_PREFIX.len()
         + 32
         + calculate_tlv_size(calculate_tlv_size(extensions_len));
-    if calculate_tlv_size(tbs_len) > MAX_DELEGATION_TBS_LEN {
+    if calculate_tlv_size(tbs_len) > MAX_DELEGATION_TBS_BYTES {
         return Err(DelegationError::TooLong(calculate_tlv_size(tbs_len)));
     }
 
@@ -316,7 +316,7 @@ pub fn encode_delegation_cert(
     publisher_sig: &[u8; 64],
     out: &mut [u8],
 ) -> Result<usize, DelegationError> {
-    if tbs_der.len() > MAX_DELEGATION_TBS_LEN {
+    if tbs_der.len() > MAX_DELEGATION_TBS_BYTES {
         return Err(DelegationError::TooLong(tbs_der.len()));
     }
     if tbs_der.first() != Some(&TAG_SEQUENCE) {
@@ -336,7 +336,7 @@ pub fn encode_delegation_cert(
 /// Callers must verify `publisher_sig` over `tbs_der` with `publisher_pubkey` before trusting the result.
 // @SECURITY Re-encoding `tbsCertificate` rejects non-canonical lengths, duplicate or unknown extensions, and unexpected tags
 pub fn parse_delegation_cert(der: &[u8]) -> Result<ParsedDelegation<'_>, DelegationError> {
-    if der.len() > MAX_DELEGATION_CERT_LEN {
+    if der.len() > MAX_DELEGATION_CERT_BYTES {
         return Err(DelegationError::TooLong(der.len()));
     }
     let mut cert = DerReader { rest: der };
@@ -417,7 +417,7 @@ pub fn parse_delegation_cert(der: &[u8]) -> Result<ParsedDelegation<'_>, Delegat
         sans: parsed.sans(),
         key_chain,
     };
-    let mut canonical = [0; MAX_DELEGATION_TBS_LEN];
+    let mut canonical = [0; MAX_DELEGATION_TBS_BYTES];
     let canonical_len = encode_delegation_tbs(&params, &mut canonical)?;
     if canonical[..canonical_len] != *tbs.encoded {
         return Err(DelegationError::NotCanonical);
@@ -726,7 +726,7 @@ fn parse_san(element: DerElement<'_>) -> Result<DelegationSan<'_>, DelegationErr
 }
 
 const _: () = {
-    assert!(MAX_DELEGATION_CERT_LEN <= u16::MAX as usize);
+    assert!(MAX_DELEGATION_CERT_BYTES <= u16::MAX as usize);
     assert!(DELEGATION_ISSUER_CN.len() == 0x11);
 };
 

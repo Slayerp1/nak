@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use std::{iter, mem, slice};
 
 use ash::{Device, Instance, vk};
-use nak_abi::nak_file::MAX_FRAME_ARENA_SIZE;
+use nak_abi::nak_file::MAX_FRAME_ARENA_BYTES;
 
 use super::offscreen::choose_image_memory_type;
 use super::vulkan_setup::{MappedBuffer, create_image_view, create_staging_buffer, fail_in, find_memory_type};
@@ -24,7 +24,7 @@ pub const NEW_IMAGES_PER_FRAME: u32 = 256;
 pub(crate) const MAX_STALLED_FRAMES: u8 = 128;
 const STRIP_BYTES_PER_FRAME: usize = 16 << 20;
 const FIRST_STAGING_SLOT_BYTES: usize = 1024 * 1024;
-const MAX_STAGING_SLOT_BYTES: usize = MAX_VIEWS * MAX_FRAME_ARENA_SIZE as usize;
+const MAX_STAGING_SLOT_BYTES: usize = MAX_VIEWS * MAX_FRAME_ARENA_BYTES as usize;
 const MAX_IMAGE_SLOTS: u32 = 16_384;
 const MIN_COPY_ALIGNMENT: usize = 4;
 const FIRST_BLOCK_BYTES: u64 = 4 * 1024 * 1024;

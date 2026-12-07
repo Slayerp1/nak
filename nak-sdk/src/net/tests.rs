@@ -13,12 +13,13 @@ use std::vec::Vec;
 use nak_abi::frame::{FRAME_OUTPUT_HOLD, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, MAX_HOLD_US};
 use nak_abi::queue::{
     CQE_DEGRADED, CQE_MORE, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR,
-    CQE_UTF8, Cqe, MAX_LOG_LEN, OP_ACTION, OP_CANCEL, OP_LOG_ERROR, OP_LOG_INFO, OP_LOG_WARNING, OP_NAVIGATE_ROUTE,
+    CQE_UTF8, Cqe, MAX_LOG_BYTES, OP_ACTION, OP_CANCEL, OP_LOG_ERROR, OP_LOG_INFO, OP_LOG_WARNING, OP_NAVIGATE_ROUTE,
     OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY,
 };
 use nak_abi::wire::{
-    CONTENT_JSON, CONTENT_UTF8, MAX_ROUTE_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_LEN,
-    TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TOO_MANY_OPS,
+    CONTENT_JSON, CONTENT_UTF8, MAX_ROUTE_BYTES, MAX_SQE_RECV_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME,
+    MAX_STREAM_CHUNK_BYTES, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_RESET_OR_TRUNCATED,
+    TRANSPORT_ERR_TOO_MANY_OPS,
 };
 use nak_ui::ButtonState;
 
@@ -192,7 +193,7 @@ fn a_query_ends_with_too_many_ops_from_the_server() {
 }
 
 // Catches a second send that blanks the data of an invalidated `fetch`, a changed request that sends into the class of an
-// earlier `Oversized`, and a block that shrinks back to the default at a change without a new `reserve`
+// earlier `Oversized`, and a block that shrinks back to the default at a change without a new `set_buffer_bytes`
 #[test]
 fn a_query_keeps_its_data_through_a_second_send_and_its_block_across_changes() {
     let _guest = start_guest();
@@ -208,7 +209,7 @@ fn a_query_keeps_its_data_through_a_second_send_and_its_block_across_changes() {
     let changed = run(5, &[], |ui| query.fetch(ui, "/b")).sqes[0];
     assert_eq!((changed.recv_ptr, changed.recv_len), (resend.recv_ptr, resend.recv_len));
     run(6, &[answer(&changed, b"b")], |ui| query.fetch(ui, "/b"));
-    query.reserve(1024);
+    query.set_buffer_bytes(1024);
     let shrunk = run(7, &[], |ui| query.fetch(ui, "/c")).sqes[0];
     assert_eq!(shrunk.recv_len, 1024);
     let mut other = Query::new();
@@ -268,7 +269,7 @@ fn an_answer_read_in_a_frame_keeps_its_bytes_when_its_block_is_freed_in_that_fra
 fn an_answer_that_lands_on_a_block_with_a_waiting_cancel_empties_it() {
     let _guest = start_guest();
     let mut query = Query::new();
-    let too_long = String::from("/") + &"a".repeat(MAX_ROUTE_LEN);
+    let too_long = String::from("/") + &"a".repeat(MAX_ROUTE_BYTES);
     let a = run(0, &[], |ui| query.fetch_swr(ui, "/a")).sqes[0];
     let b = run(1, &[answer(&a, b"a")], |ui| query.fetch_swr(ui, "/b")).sqes[0];
     let failed = run(2, &[], |ui| {
@@ -311,7 +312,7 @@ fn calls_leave_two_places_of_the_list_for_the_view() {
 #[test]
 fn an_empty_or_overlong_route_takes_back_the_navigation_of_the_frame_and_logs_a_warning() {
     let _guest = start_guest();
-    let too_long = String::from("/") + &"a".repeat(MAX_ROUTE_LEN);
+    let too_long = String::from("/") + &"a".repeat(MAX_ROUTE_BYTES);
     for (index, route) in ["", too_long.as_str()].into_iter().enumerate() {
         let frame = run(index as u64, &[], |_| {
             crate::log::info("before");
@@ -323,7 +324,7 @@ fn an_empty_or_overlong_route_takes_back_the_navigation_of_the_frame_and_logs_a_
         assert_eq!(ops, [OP_LOG_INFO, OP_LOG_INFO, OP_LOG_WARNING]);
         assert_eq!(crate::log::read_line(&frame.sqes[1]), "after");
         let warning = format!(
-            "skipped a route of {} bytes, outside 1 to {MAX_ROUTE_LEN} bytes",
+            "skipped a route of {} bytes, outside 1 to {MAX_ROUTE_BYTES} bytes",
             route.len()
         );
         assert_eq!(crate::log::read_line(&frame.sqes[2]), warning);
@@ -331,11 +332,11 @@ fn an_empty_or_overlong_route_takes_back_the_navigation_of_the_frame_and_logs_a_
 }
 
 // Catches a line that a later line or a change of its source overwrites before the Host reads it, a long line cut inside
-// a character or past `MAX_LOG_LEN`, an empty line that takes a place, and a macro that loses its arguments
+// a character or past `MAX_LOG_BYTES`, an empty line that takes a place, and a macro that loses its arguments
 #[test]
 fn each_log_line_keeps_a_copy_of_its_text_cut_at_a_character_boundary() {
     let _guest = start_guest();
-    let long = "€".repeat(MAX_LOG_LEN / 2);
+    let long = "€".repeat(MAX_LOG_BYTES / 2);
     let frame = run(0, &[], |_| {
         let mut on_stack = *b"aaa";
         crate::log::info(core::str::from_utf8(&on_stack).unwrap());
@@ -347,7 +348,7 @@ fn each_log_line_keeps_a_copy_of_its_text_cut_at_a_character_boundary() {
     let lines: Vec<(u16, &str)> = (frame.sqes.iter())
         .map(|sqe| (sqe.op, crate::log::read_line(sqe)))
         .collect();
-    let cut = MAX_LOG_LEN / 3 * 3;
+    let cut = MAX_LOG_BYTES / 3 * 3;
     assert_eq!(
         lines,
         [
@@ -408,7 +409,7 @@ fn lines_past_the_limits_of_a_frame_end_in_one_warning_that_counts_them() {
         for _ in 0..33 {
             crate::log::warn(&line);
         }
-        navigate(&["/", &"y".repeat(MAX_ROUTE_LEN - 1)].concat());
+        navigate(&["/", &"y".repeat(MAX_ROUTE_BYTES - 1)].concat());
     });
     assert_eq!(full.sqes.len(), 1 + 32 + 1 + 1);
     assert_eq!(save.error(), None);
@@ -519,15 +520,15 @@ fn a_panic_adds_the_dropped_count_and_its_line_after_the_entries_of_the_frame() 
     assert_eq!(last, [tail[2], line]);
 }
 
-// Catches a smaller `reserve` lost while the data of `fetch_swr` does not fit it
+// Catches a smaller `set_buffer_bytes` lost while the data of `fetch_swr` does not fit it
 #[test]
-fn a_smaller_reserve_waits_until_the_data_fits_its_class() {
+fn a_smaller_buffer_size_waits_until_the_data_fits_its_class() {
     let _guest = start_guest();
     let mut query = Query::new();
-    query.reserve(40_000);
+    query.set_buffer_bytes(40_000);
     let a = run(0, &[], |ui| query.fetch_swr(ui, "/a")).sqes[0];
     run(1, &[answer(&a, &vec![b'x'; 40_000])], |ui| query.fetch_swr(ui, "/a"));
-    query.reserve(1024);
+    query.set_buffer_bytes(1024);
     let b = run(2, &[], |ui| query.fetch_swr(ui, "/b")).sqes[0];
     assert_eq!(b.recv_ptr, a.recv_ptr);
     run(3, &[answer(&b, b"0123456789")], |ui| query.fetch_swr(ui, "/b"));
@@ -653,11 +654,11 @@ fn a_moved_or_failed_block_keeps_its_bytes_to_the_end_of_the_frame() {
     .sqes;
     let answers = [answer(&first[0], b"kept"), app_error(&first[1], b"refused", 409)];
     run(1, &answers, |ui| kept.fetch_swr(ui, "/k"));
-    let too_long = String::from("/") + &"a".repeat(MAX_ROUTE_LEN);
+    let too_long = String::from("/") + &"a".repeat(MAX_ROUTE_BYTES);
     run(2, &[], |ui| {
         let data = find_raw(kept.data().unwrap().bytes());
         let refused = find_raw(save.error_body().unwrap().bytes());
-        kept.reserve(64 * 1024);
+        kept.set_buffer_bytes(64 * 1024);
         kept.fetch_swr(ui, "/k2");
         assert!(save.send(ui, too_long.as_str(), b"2"));
         one.fetch(ui, "/one");
@@ -735,7 +736,7 @@ fn an_action_reads_its_error_and_the_fields_of_its_answer() {
     assert_eq!(save.error(), Some(NetError::App(422)));
     assert_eq!(read_text(save.error_body()), Some("why"));
     assert!(save.is_degraded());
-    let too_long = String::from("/") + &"a".repeat(MAX_ROUTE_LEN);
+    let too_long = String::from("/") + &"a".repeat(MAX_ROUTE_BYTES);
     let failed = run(2, &[], |ui| assert!(save.send(ui, too_long.as_str(), b"2")));
     assert!(failed.asks_redraw);
     assert_eq!(save.error(), Some(NetError::Transport(TransportError::InvalidArg)));
@@ -770,7 +771,7 @@ fn an_action_reads_its_error_and_the_fields_of_its_answer() {
 #[test]
 fn a_spent_or_idle_action_gives_its_slot_to_a_new_handle() {
     let _guest = start_guest();
-    let too_long = String::from("/") + &"a".repeat(MAX_ROUTE_LEN);
+    let too_long = String::from("/") + &"a".repeat(MAX_ROUTE_BYTES);
     let mut failed: Vec<Action> = (0..slots::SLOT_COUNT - 1).map(|_| Action::new()).collect();
     let mut done = Action::new();
     let sent = run(0, &[], |ui| {
@@ -829,7 +830,7 @@ fn an_action_sends_one_request_at_a_time_and_gives_its_result_once() {
     );
     assert!(save.take_completed().is_none());
     let mut unread = Action::new();
-    unread.reserve(0);
+    unread.set_buffer_bytes(0);
     let more = run(2, &[], |ui| {
         assert!(save.send_borrowed(ui, request, find_borrowed(3)));
         assert!(unread.send(ui, request, b""));
@@ -855,10 +856,10 @@ fn a_request_writes_its_params_ahead_of_the_fragment_and_its_meta_after_the_path
     assert_eq!(read_guest(sqe.path_ptr, sqe.path_len), b"/find?x=1&q=a%20b%26c#top");
     assert_eq!(read_guest(sqe.meta_ptr, sqe.meta_len), b"\x04\x00\x02\x00langel");
     assert_eq!(sqe.timeout_ms, 500);
-    let encoded = std::format!("/users/{}", encode("ü /"));
+    let encoded = std::format!("/users/{}", encode_percent("ü /"));
     assert_eq!(encoded, "/users/%C3%BC%20%2F");
     let mut too_long = Query::new();
-    let path = String::from("/") + &"a".repeat(MAX_ROUTE_LEN);
+    let path = String::from("/") + &"a".repeat(MAX_ROUTE_BYTES);
     let frame = run(1, &[], |ui| {
         query.fetch(ui, req("/find").no_0rtt());
         too_long.fetch(ui, path.as_str());
@@ -1166,14 +1167,14 @@ fn next_chunk_writes_one_read_at_a_time_and_pauses_while_a_chunk_waits() {
     });
     assert!(stream.error().is_none());
     let mut wide = Stream::new();
-    wide.reserve(MIB);
+    wide.set_buffer_bytes(MIB);
     let open = run(6, &[], |ui| wide.open(ui, "/wide")).sqes[0];
-    assert_eq!(open.recv_len, MAX_STREAM_CHUNK_LEN);
+    assert_eq!(open.recv_len, MAX_STREAM_CHUNK_BYTES);
     let read = run(7, &[stream_bytes(&open, 6, b"w")], |ui| {
         assert_eq!(read_text(wide.next_chunk(ui)), Some("w"));
     })
     .sqes[0];
-    assert_eq!(read.recv_len, MAX_STREAM_CHUNK_LEN);
+    assert_eq!(read.recv_len, MAX_STREAM_CHUNK_BYTES);
 }
 
 // Catches a message lost at a chunk border, a message read past its length, a read written over bytes the block holds, a
@@ -1210,8 +1211,8 @@ fn next_msg_joins_messages_split_over_chunks_and_packed_in_one_chunk() {
 fn a_full_block_moves_the_rest_of_its_message_to_the_start_in_the_next_frame() {
     let _guest = start_guest();
     let [mut stream, mut chunked] = [(); 2].map(|()| Stream::new());
-    stream.reserve(1024);
-    chunked.reserve(1024);
+    stream.set_buffer_bytes(1024);
+    chunked.set_buffer_bytes(1024);
     let opens = run(0, &[], |ui| {
         stream.open(ui, "/m");
         chunked.open(ui, "/c");
@@ -1367,7 +1368,7 @@ fn the_send_bytes_of_an_open_stay_held_until_its_stream_ends() {
 fn a_read_that_waits_for_the_next_frame_asks_a_wake_for_a_hidden_view() {
     let _guest = start_guest();
     let [mut full, mut crowded] = [(); 2].map(|()| Stream::new());
-    full.reserve(1024);
+    full.set_buffer_bytes(1024);
     let opens = run(0, &[], |ui| {
         full.open(ui, "/f");
         crowded.open(ui, "/c");
@@ -1464,27 +1465,27 @@ fn next_chunk_after_next_msg_gives_only_the_bytes_left() {
     });
 }
 
-// Catches a `reserve` that a reconnect or a change of an open stream leaves on the old block, and a move that fails for
+// Catches a `set_buffer_bytes` that a reconnect or a change of an open stream leaves on the old block, and a move that fails for
 // memory and leaves the old stream open on the Host
 #[test]
-fn a_reserve_moves_the_block_of_an_open_stream_at_reconnect_or_a_change() {
+fn a_new_buffer_size_moves_the_block_of_an_open_stream_at_reconnect_or_a_change() {
     let _guest = start_guest();
     let mut stream = Stream::new();
     let open = run(0, &[], |ui| stream.open(ui, "/s")).sqes[0];
     run(1, &[stream_bytes(&open, 4, b"")], |ui| stream.open(ui, "/s"));
-    stream.reserve(1024);
+    stream.set_buffer_bytes(1024);
     stream.reconnect();
     let small = run(2, &[], |ui| stream.open(ui, "/s")).sqes;
     assert_eq!(small[0], close_of(4));
     assert_eq!((small[1].op, small[1].recv_len), (OP_STREAM_OPEN, 1024));
     assert_ne!(small[1].recv_ptr, open.recv_ptr);
     run(3, &[stream_bytes(&small[1], 5, b"")], |ui| stream.open(ui, "/s"));
-    stream.reserve(128 * 1024);
+    stream.set_buffer_bytes(128 * 1024);
     let large = run(4, &[], |ui| stream.open(ui, "/t")).sqes;
     assert_eq!(large[0], close_of(5));
     assert_eq!((large[1].op, large[1].recv_len), (OP_STREAM_OPEN, 128 * 1024));
     run(5, &[stream_bytes(&large[1], 6, b"")], |ui| stream.open(ui, "/t"));
-    stream.reserve(MAX_SQE_RECV_LEN);
+    stream.set_buffer_bytes(MAX_SQE_RECV_BYTES);
     stream.reconnect();
     let failed = run(6, &[], |ui| stream.open(ui, "/t")).sqes;
     assert_eq!(failed, [close_of(6)]);
@@ -1496,7 +1497,7 @@ fn a_reserve_moves_the_block_of_an_open_stream_at_reconnect_or_a_change() {
 #[test]
 fn a_stream_without_a_slot_gives_out_of_memory_until_close() {
     let _guest = start_guest();
-    let too_long = String::from("/") + &"a".repeat(MAX_ROUTE_LEN);
+    let too_long = String::from("/") + &"a".repeat(MAX_ROUTE_BYTES);
     let mut taken: Vec<Stream> = (0..slots::SLOT_COUNT).map(|_| Stream::new()).collect();
     let mut late = Stream::new();
     let out_of_memory = NetError::Transport(TransportError::OutOfMemory);

@@ -1,7 +1,7 @@
 //! Receive-buffer allocator over 57 size classes from 1 KiB to 16 MiB. Free blocks in each class form a singly linked
 //! list through their first 4 bytes, with [`Bins`] storing one head offset per class.
 
-use nak_abi::wire::MAX_SQE_RECV_LEN;
+use nak_abi::wire::MAX_SQE_RECV_BYTES;
 
 pub(super) const CLASS_COUNT: usize = 57;
 const MIN_CLASS_SHIFT: u32 = 10;
@@ -57,9 +57,9 @@ pub(super) const fn fits_class(block_class: usize, class: usize) -> bool {
     block_class >= class && block_class <= class + LOOKAHEAD_CLASSES
 }
 
-/// Smallest size class holding at least `len` bytes, or `None` when `len` exceeds `MAX_SQE_RECV_LEN`.
+/// Smallest size class holding at least `len` bytes, or `None` when `len` exceeds `MAX_SQE_RECV_BYTES`.
 pub(super) const fn find_class(len: u32) -> Option<usize> {
-    if len > MAX_SQE_RECV_LEN {
+    if len > MAX_SQE_RECV_BYTES {
         return None;
     }
     if len <= 1 << MIN_CLASS_SHIFT {

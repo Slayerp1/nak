@@ -72,8 +72,8 @@ use nak_abi::event::{
     POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
 };
 use nak_abi::frame::{
-    FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
-    FRAME_OUTPUT_WANTS_CAPTURE,
+    FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_CAPTURE,
+    FRAME_OUTPUT_REQUEST_REDRAW,
 };
 use nak_abi::key;
 use nak_abi::queue::{OP_QUERY, OP_SCROLL_INTO_VIEW, Sqe};
@@ -5452,7 +5452,7 @@ fn typed_text_reaches_a_captured_guest_whole_with_its_key() {
 #[test]
 fn the_capture_ends_once_its_guest_is_throttled() {
     let files = GuestFiles::write("capture_throttle", 1);
-    let output_flags = FRAME_OUTPUT_WANTS_CAPTURE | FRAME_OUTPUT_REQUEST_REDRAW;
+    let output_flags = FRAME_OUTPUT_REQUEST_CAPTURE | FRAME_OUTPUT_REQUEST_REDRAW;
     fs::write(
         &files.paths[0],
         counted_output_loop_image(HOT_LOOP_ITERATIONS, output_flags),
@@ -6325,7 +6325,7 @@ fn a_timer_on_screen_wakes_the_loop_and_leaves_the_present_unpaced() {
 #[test]
 fn the_input_of_a_captured_pane_while_its_job_is_out_reaches_its_next_job() {
     let files = GuestFiles::write("capture_in_flight", 1);
-    let wants_capture = counted_output_loop_image(1, FRAME_OUTPUT_WANTS_CAPTURE);
+    let wants_capture = counted_output_loop_image(1, FRAME_OUTPUT_REQUEST_CAPTURE);
     fs::write(&files.paths[0], wants_capture).unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     let mut buffers = FrameBuffers::new();
@@ -6351,7 +6351,7 @@ fn the_input_of_a_captured_pane_while_its_job_is_out_reaches_its_next_job() {
 #[test]
 fn a_job_out_during_a_close_or_a_reload_is_dropped_when_it_comes_back() {
     let files = GuestFiles::write("close_reload", 2);
-    let wants_capture = counted_output_loop_image(1, FRAME_OUTPUT_WANTS_CAPTURE);
+    let wants_capture = counted_output_loop_image(1, FRAME_OUTPUT_REQUEST_CAPTURE);
     for path in &files.paths {
         fs::write(path, &wants_capture).unwrap();
     }
@@ -6620,7 +6620,7 @@ fn a_paste_past_the_room_of_one_frame_reaches_the_guest_whole_over_several_frame
     let mut shell = open_workspace_guest(&files, "showcase");
     buffers.draw(&mut shell);
     assert!(shell.focus_field(0, NOTES));
-    let budget = (nak_abi::nak_file::DEFAULT_FRAME_ARENA_SIZE / nak_abi::frame::MAX_HOST_INPUT_DIVISOR) as usize;
+    let budget = (nak_abi::nak_file::DEFAULT_FRAME_ARENA_BYTES / nak_abi::frame::MAX_HOST_INPUT_DIVISOR) as usize;
     let pasted = "αβγ 0123456789\n".repeat(budget / 8);
     assert!(shell.edit_focused_text(|edit| {
         edit.paste(&pasted);
@@ -6640,7 +6640,7 @@ fn a_paste_past_the_room_of_one_frame_reaches_the_guest_whole_over_several_frame
 // the splice cut the rest of the paste away.
 #[test]
 fn every_edit_the_focus_leaves_during_a_long_paste_reaches_the_guest() {
-    let budget = (nak_abi::nak_file::DEFAULT_FRAME_ARENA_SIZE / nak_abi::frame::MAX_HOST_INPUT_DIVISOR) as usize;
+    let budget = (nak_abi::nak_file::DEFAULT_FRAME_ARENA_BYTES / nak_abi::frame::MAX_HOST_INPUT_DIVISOR) as usize;
     let pasted = "αβγ 0123456789\n".repeat(budget / 8);
     let [first, second] = [0, 1].map(|index| item_id(FIELD_ID_NAME, index));
     let draw_all = |shell: &mut Shell, buffers: &mut FrameBuffers| {
@@ -6689,7 +6689,7 @@ fn every_edit_the_focus_leaves_during_a_long_paste_reaches_the_guest() {
 // silently dropping the Enter the user pressed before focus moved away.
 #[test]
 fn a_departed_field_with_a_chunked_paste_still_delivers_its_enter() {
-    let budget = (nak_abi::nak_file::DEFAULT_FRAME_ARENA_SIZE / nak_abi::frame::MAX_HOST_INPUT_DIVISOR) as usize;
+    let budget = (nak_abi::nak_file::DEFAULT_FRAME_ARENA_BYTES / nak_abi::frame::MAX_HOST_INPUT_DIVISOR) as usize;
     let pasted = "a".repeat(budget * 3 + budget / 2);
     let first = item_id(FIELD_ID_NAME, 0);
     let text_flags = FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED;

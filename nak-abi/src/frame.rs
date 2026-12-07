@@ -7,11 +7,11 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::CPU_CACHE_LINE_SIZE;
 use crate::event::InputEvent;
-use crate::nak_file::MIN_FRAME_ARENA_SIZE;
+use crate::nak_file::MIN_FRAME_ARENA_BYTES;
 
 /// Size in bytes of the `FrameContext` header placed at the start of the Ephemeral Frame Arena
 /// (`[frame_arena_offset .. frame_arena_offset + 256]`, passed in `a0` to `render()`).
-pub const FRAME_CONTEXT_SIZE: u32 = 256;
+pub const FRAME_CONTEXT_BYTES: u32 = 256;
 
 /// Byte offset relative to `frame_arena_offset` where `UiElement[0]` starts, right after
 /// the four cache lines of `FrameContext`.
@@ -61,7 +61,7 @@ pub const FRAME_OUTPUT_ARENA_OVERFLOW: u32 = 1 << 0;
 pub const FRAME_OUTPUT_REQUEST_REDRAW: u32 = 1 << 1;
 /// Set in `FrameContext::output_flags` when a click inside the View, or an Enter while the View is active and no control
 /// or text field in it has the focus, gives the keys and the mouse to the guest.
-pub const FRAME_OUTPUT_WANTS_CAPTURE: u32 = 1 << 2;
+pub const FRAME_OUTPUT_REQUEST_CAPTURE: u32 = 1 << 2;
 /// Set in `FrameContext::output_flags` when the guest read the hover of an element in this frame, so the Host
 /// calls `render()` again when the element under the pointer changes. A guest that leaves it clear runs no code
 /// when the hover changes, and the Host paints its declared hover and pressed states by itself.
@@ -83,7 +83,7 @@ pub const FRAME_OUTPUT_UNSAVED_WORK: u32 = 1 << 5;
 /// The bits of `FrameContext::output_flags` this Host reads. Pass 0 refuses a frame that sets any other bit.
 pub const FRAME_OUTPUT_ACTIVE_BITS: u32 = FRAME_OUTPUT_ARENA_OVERFLOW
     | FRAME_OUTPUT_REQUEST_REDRAW
-    | FRAME_OUTPUT_WANTS_CAPTURE
+    | FRAME_OUTPUT_REQUEST_CAPTURE
     | FRAME_OUTPUT_HOVER_WAKE
     | FRAME_OUTPUT_HOLD;
 
@@ -155,7 +155,7 @@ pub struct FrameContext {
     /// The guest address of this `FrameContext` and the start of the Frame Arena.
     pub frame_arena_offset : u32,
     /// The bytes of the Frame Arena, the `frame_arena_size` of `nak_main!` rounded up to a 16 KB page, at least
-    /// `MIN_FRAME_ARENA_SIZE`.
+    /// `MIN_FRAME_ARENA_BYTES`.
     pub frame_arena_size   : u32,
     /// The guest address of the Persistent App Heap.
     pub heap_offset        : u32,
@@ -171,7 +171,7 @@ pub struct FrameContext {
     /// The guest address of the route of the View in the input region, after the `WatchEntry` array. The route is the
     /// UTF-8 path of the app after its slug, with its `?query` and `#fragment`, and starts with `/`.
     pub route_offset       : u32,
-    /// The bytes of the route at `route_offset`, 1 to `MAX_ROUTE_LEN`.
+    /// The bytes of the route at `route_offset`, 1 to `MAX_ROUTE_BYTES`.
     pub route_len          : u32,
     /// The guest address of the `InputEvent` array in the input region, oldest first.
     pub events_offset      : u32,
@@ -221,7 +221,7 @@ pub struct FrameContext {
     pub requested_focus_id : u64,
     /// Guest address of the UTF-8 View title (must reside in a valid text section, same as `UiElement::text_offset`),
     /// or `0` when `title_len` is `0` (Pass 0 rejects a non-zero offset with a zero length). The Host truncates to
-    /// `MAX_TITLE_SIZE` bytes on a UTF-8 boundary and strips `is_forbidden_metadata_char` codepoints.
+    /// `MAX_TITLE_BYTES` bytes on a UTF-8 boundary and strips `is_forbidden_metadata_char` codepoints.
     pub title_offset       : u32,
     /// The bytes of the title. 0 drops the title of the frame, and the View shows the title of its manifest.
     pub title_len          : u16,
@@ -372,8 +372,8 @@ const _: () = {
     // in line 2, every offset inside the 12-bit lw immediate
     assert!(size_of::<FrameContext>() == 4 * CPU_CACHE_LINE_SIZE);
     assert!(align_of::<FrameContext>() == CPU_CACHE_LINE_SIZE);
-    assert!(FRAME_CONTEXT_SIZE as usize == size_of::<FrameContext>());
-    assert!(FRAME_ELEMENTS_OFFSET == FRAME_CONTEXT_SIZE);
+    assert!(FRAME_CONTEXT_BYTES as usize == size_of::<FrameContext>());
+    assert!(FRAME_ELEMENTS_OFFSET == FRAME_CONTEXT_BYTES);
     assert!(offset_of!(FrameContext, viewport_w) == 0);
     assert!(offset_of!(FrameContext, viewport_h) == 2);
     assert!(offset_of!(FrameContext, scale_permille) == 4);
@@ -435,7 +435,7 @@ const _: () = {
     assert!(offset_of!(WatchEntry, rendered_h) == 52);
     assert!(offset_of!(WatchEntry, dev_inner_w) == 56 && offset_of!(WatchEntry, dev_inner_h) == 58);
     assert!(offset_of!(WatchEntry, flags) == 60);
-    assert!(max_watch_entries(MIN_FRAME_ARENA_SIZE) == 128);
+    assert!(max_watch_entries(MIN_FRAME_ARENA_BYTES) == 128);
 
     assert!(
         (size_of::<TextSplice>() as u32).is_multiple_of(HOST_INPUT_ALIGN)

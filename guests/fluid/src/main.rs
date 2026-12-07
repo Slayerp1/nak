@@ -132,7 +132,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
 
     // === Step 1. Read frame input and update app state ===
     apply_clicks(app, frame.clicked_id());
-    if frame.dismissed(DRAWER_BACKDROP) {
+    if frame.is_dismissed(DRAWER_BACKDROP) {
         app.drawer_open = false;
     }
     apply_drag(frame, app);

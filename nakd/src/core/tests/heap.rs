@@ -2,7 +2,7 @@ use std::io;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use nak_abi::wire::{MAX_STREAM_CHUNK_LEN, MUX_MAX_DATA_PAYLOAD, WIRE_OP_STREAM};
+use nak_abi::wire::{MAX_STREAM_CHUNK_BYTES, MUX_MAX_DATA_PAYLOAD, WIRE_OP_STREAM};
 use nak_transport::KEEP_ALIVE_INTERVAL;
 
 use super::hostile::{drain_closed_quic, drain_server_flight, send_client_flight};
@@ -17,7 +17,7 @@ use crate::stream::StreamWriter;
 /// The bytes by which the uncounted part of one point may differ between the two sizes of a path.
 const SLACK: usize = 4 * 1024;
 /// The stream window of the QUIC client of `nak-transport`.
-const QUIC_WINDOW: usize = MAX_STREAM_CHUNK_LEN as usize;
+const QUIC_WINDOW: usize = MAX_STREAM_CHUNK_BYTES as usize;
 const PER_CONNECTION_BOUND: usize = 512 * 1024;
 const PUSHES: usize = 16;
 
@@ -85,7 +85,7 @@ fn a_request_held_at_each_gate_leaves_an_uncounted_part_flat_in_its_size() {
         );
         assert_flat(
             &format!("open gate {transport:?}"),
-            [64, MAX_ROUTE_LEN - 1],
+            [64, MAX_ROUTE_BYTES - 1],
             1,
             |route_len, stop| run_open_gate(transport, route_len, stop),
         );
@@ -851,8 +851,8 @@ struct ConnectionCost {
 
 /// An action of the largest head and a body of four of the largest frames, to a route that the app `hello` lacks.
 fn build_warm_request() -> Vec<u8> {
-    let route = [b"/".as_slice(), &vec![b'w'; MAX_ROUTE_LEN - 1]].concat();
-    let meta = build_meta(b"warm", &vec![b'm'; MAX_SQE_META_LEN - 8]);
+    let route = [b"/".as_slice(), &vec![b'w'; MAX_ROUTE_BYTES - 1]].concat();
+    let meta = build_meta(b"warm", &vec![b'm'; MAX_SQE_META_BYTES - 8]);
     let body = vec![3u8; 4 * MUX_MAX_DATA_PAYLOAD as usize];
     let head = build_request(WIRE_OP_ACTION, b"hello", &route, &meta, body.len() as u32);
     [head, body].concat()

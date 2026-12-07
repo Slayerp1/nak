@@ -8,11 +8,11 @@ use crate::sandbox::GuestArena;
 use nak_abi::element::DISABLED_ID;
 use nak_abi::frame::FrameContext;
 use nak_abi::queue::{
-    MAX_LOG_LEN, OP_ACTION, OP_CANCEL, OP_LOG_ERROR, OP_LOG_INFO, OP_LOG_WARNING, OP_NAVIGATE_ROUTE, OP_QUERY,
+    MAX_LOG_BYTES, OP_ACTION, OP_CANCEL, OP_LOG_ERROR, OP_LOG_INFO, OP_LOG_WARNING, OP_NAVIGATE_ROUTE, OP_QUERY,
     OP_SCROLL_INTO_VIEW, OP_STREAM_OPEN, OP_STREAM_READ, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY,
     SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe,
 };
-use nak_abi::wire::{MAX_ROUTE_LEN, MAX_SQE_META_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
+use nak_abi::wire::{MAX_ROUTE_BYTES, MAX_SQE_META_BYTES, MAX_SQE_RECV_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME};
 
 /// Validated `Sqe` submissions for one frame in submission order. `bytes` packs `OP_NAVIGATE_ROUTE` paths along with
 /// `OP_QUERY`, `OP_ACTION`, and `OP_STREAM_OPEN` paths and metadata, while `bodies` stores each request body in a
@@ -194,9 +194,9 @@ fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
     if !are_readable || (recv_len != 0 && !arena.is_heap(recv_ptr, recv_len)) {
         return None;
     }
-    let has_path = (1..=MAX_ROUTE_LEN as u32).contains(&sqe.path_len);
-    let has_recv = (1..=MAX_SQE_RECV_LEN).contains(&sqe.recv_len);
-    let fits_meta = sqe.meta_len as usize <= MAX_SQE_META_LEN;
+    let has_path = (1..=MAX_ROUTE_BYTES as u32).contains(&sqe.path_len);
+    let has_recv = (1..=MAX_SQE_RECV_BYTES).contains(&sqe.recv_len);
+    let fits_meta = sqe.meta_len as usize <= MAX_SQE_META_BYTES;
     let is_open = sqe.user_data != 0 && sqe.handle == 0;
     let lens = [sqe.path_len, sqe.meta_len, sqe.send_len, sqe.recv_len];
     let moves_no_bytes = lens == [0; 4];
@@ -206,7 +206,7 @@ fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
             is_open && has_path && fits_meta && has_recv && sqe.flags & !flags == 0
         }
         OP_ACTION => {
-            let fits_recv = sqe.recv_len <= MAX_SQE_RECV_LEN;
+            let fits_recv = sqe.recv_len <= MAX_SQE_RECV_BYTES;
             is_open && has_path && fits_meta && fits_recv && sqe.flags & !SQE_QUIC_ONLY == 0
         }
         OP_STREAM_OPEN => is_open && has_path && fits_meta && has_recv && sqe.flags & !SQE_QUIC_ONLY == 0,
@@ -230,7 +230,7 @@ fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
             names_element && is_plain && sqe.flags & !SQE_SCROLL_START == 0
         }
         OP_LOG_INFO | OP_LOG_WARNING | OP_LOG_ERROR => {
-            let has_line = sqe.path_ptr != 0 && (1..=MAX_LOG_LEN as u32).contains(&sqe.path_len);
+            let has_line = sqe.path_ptr != 0 && (1..=MAX_LOG_BYTES as u32).contains(&sqe.path_len);
             let only_path = [sqe.meta_len, sqe.send_len, sqe.recv_len] == [0; 3];
             let is_plain = sqe.user_data == 0 && sqe.handle == 0 && sqe.timeout_ms == 0 && sqe.flags == 0;
             has_line && only_path && is_plain

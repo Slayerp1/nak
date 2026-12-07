@@ -4,7 +4,7 @@
 use core::fmt;
 
 use crate::nak_file::is_forbidden_metadata_char;
-use crate::wire::MAX_ROUTE_LEN;
+use crate::wire::MAX_ROUTE_BYTES;
 
 const NAK_SCHEME: &str = "nak:";
 const UNRESERVED_MARKS: &[u8] = b"-._~";
@@ -21,13 +21,13 @@ pub struct RouteParts<'a> {
 }
 
 impl RouteParts<'_> {
-    /// Refuses more than `MAX_ROUTE_LEN` bytes, whitespace or a character `is_forbidden_metadata_char` refuses, and a
+    /// Refuses more than `MAX_ROUTE_BYTES` bytes, whitespace or a character `is_forbidden_metadata_char` refuses, and a
     /// `.`, `..` or empty segment of the path, with `%2e` read as `.`. A `.`, a `..` or a `//` in the query or the
     /// fragment passes.
     pub fn check(&self) -> Result<(), RouteError> {
         let query_len = self.query.map_or(0, |query| query.len() + 1);
         let fragment_len = self.fragment.map_or(0, |fragment| fragment.len() + 1);
-        if self.path.len() + query_len + fragment_len > MAX_ROUTE_LEN {
+        if self.path.len() + query_len + fragment_len > MAX_ROUTE_BYTES {
             return Err(RouteError::TooLong);
         }
         let refused = [Some(self.path), self.query, self.fragment]
@@ -67,7 +67,7 @@ impl fmt::Display for RouteParts<'_> {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RouteError {
-    /// The path, the query and the fragment with their `?` and `#` pass `MAX_ROUTE_LEN` bytes.
+    /// The path, the query and the fragment with their `?` and `#` pass `MAX_ROUTE_BYTES` bytes.
     TooLong,
     /// The first whitespace character, or the first character `is_forbidden_metadata_char` refuses.
     Character(char),

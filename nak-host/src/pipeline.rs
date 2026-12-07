@@ -66,16 +66,16 @@ use nak_abi::element::{
     LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT,
     MAX_CURSOR, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_OFFSET_PX, MAX_ROLE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX,
     PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER,
-    TEXT_INPUT_HEADER_SIZE, UiElement, WATCH_MASK, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_first_mask_words,
+    TEXT_INPUT_HEADER_BYTES, UiElement, WATCH_MASK, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_first_mask_words,
 };
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_ARENA_OVERFLOW,
     FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, TextSplice,
 };
 use nak_abi::nak_file::{
-    ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, EnvelopeError, HeaderError, MAX_DESCRIPTION_SIZE,
-    MAX_FRAME_ARENA_SIZE, MAX_TITLE_SIZE, MAX_TRAILING_TLV_SIZE, MIN_FRAME_ARENA_SIZE, MetadataTextError, NakHeader,
-    NakManifestSection, OS_PAGE_SIZE, SectionLayout, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE,
+    ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_BYTES, EnvelopeError, HeaderError, MAX_DESCRIPTION_BYTES,
+    MAX_FRAME_ARENA_BYTES, MAX_TITLE_BYTES, MAX_TRAILING_TLV_BYTES, MIN_FRAME_ARENA_BYTES, MetadataTextError,
+    NakHeader, NakManifestSection, OS_PAGE_BYTES, SectionLayout, TLV_HEADER_BYTES, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE,
     parse_nak_envelope,
 };
 use nak_abi::queue::{CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, OP_STREAM_OPEN};
@@ -529,7 +529,7 @@ fn read_u16(elf: &[u8], at: usize) -> u16 {
 }
 
 fn round_to_page(size: u32) -> u32 {
-    size.next_multiple_of(OS_PAGE_SIZE)
+    size.next_multiple_of(OS_PAGE_BYTES)
 }
 
 struct InkPixel {
@@ -737,8 +737,10 @@ fn build_verify_rows() -> Vec<HostileImage> {
         ),
         HostileImage::new(
             "Frame Arena under 64 KB",
-            resigned(|h| h.frame_arena_size = MIN_FRAME_ARENA_SIZE - OS_PAGE_SIZE),
-            capped(HeaderError::InvalidFrameArenaSize(MIN_FRAME_ARENA_SIZE - OS_PAGE_SIZE)),
+            resigned(|h| h.frame_arena_size = MIN_FRAME_ARENA_BYTES - OS_PAGE_BYTES),
+            capped(HeaderError::InvalidFrameArenaSize(
+                MIN_FRAME_ARENA_BYTES - OS_PAGE_BYTES,
+            )),
         ),
         HostileImage::new(
             "heap off a page multiple",
@@ -768,19 +770,19 @@ fn build_tlv_rows(header: NakHeader, payload: &[u8]) -> Vec<HostileImage> {
     };
     let title = |text: &[u8]| build_tlv_record(TLV_TAG_TITLE, text);
     let bad_title = |name: &str, text: &[u8], error| trailed(name, &[&title(text)], EnvelopeError::InvalidTitle(error));
-    let oversized_len = MAX_TRAILING_TLV_SIZE + 1 - TLV_HEADER_SIZE;
+    let oversized_len = MAX_TRAILING_TLV_BYTES + 1 - TLV_HEADER_BYTES;
     let oversized = build_tlv_record(UNKNOWN_INFORMATIONAL_TAG, &vec![b'a'; oversized_len]);
     let mut cut = title(b"hello");
     cut.truncate(cut.len() - 1);
     let description = build_tlv_record(TLV_TAG_DESCRIPTION, b"words");
-    let long_description = vec![b'a'; MAX_DESCRIPTION_SIZE + 1];
-    let filler_len = MAX_TRAILING_TLV_SIZE - title(b"hello").len() - TLV_HEADER_SIZE;
+    let long_description = vec![b'a'; MAX_DESCRIPTION_BYTES + 1];
+    let filler_len = MAX_TRAILING_TLV_BYTES - title(b"hello").len() - TLV_HEADER_BYTES;
     let filler = build_tlv_record(UNKNOWN_INFORMATIONAL_TAG, &vec![b'l'; filler_len]);
     vec![
         trailed(
             "trailing TLV past 64 KB",
             &[&oversized],
-            EnvelopeError::TrailingTlvTooLarge(MAX_TRAILING_TLV_SIZE + 1),
+            EnvelopeError::TrailingTlvTooLarge(MAX_TRAILING_TLV_BYTES + 1),
         ),
         trailed("TLV record cut short", &[&cut], EnvelopeError::MalformedTlv),
         trailed(
@@ -833,7 +835,7 @@ fn build_tlv_rows(header: NakHeader, payload: &[u8]) -> Vec<HostileImage> {
         trailed(
             "description past 512 bytes",
             &[&build_tlv_record(TLV_TAG_DESCRIPTION, &long_description)],
-            EnvelopeError::InvalidDescription(MetadataTextError::TooLong(MAX_DESCRIPTION_SIZE + 1)),
+            EnvelopeError::InvalidDescription(MetadataTextError::TooLong(MAX_DESCRIPTION_BYTES + 1)),
         ),
         HostileImage::new(
             "unknown informational TLV tag that fills the 64 KB, skipped",
@@ -919,7 +921,7 @@ fn build_execution_rows() -> Vec<HostileImage> {
         run("endless loop", &[j(ZERO, 0)], stop(0, fuel)),
     ];
     let mut header = test_header(12, 4, 4);
-    header.heap_size = OS_PAGE_SIZE;
+    header.heap_size = OS_PAGE_BYTES;
     let l = SectionLayout::from_header(&header).expect("a valid layout");
     let access = |name: &str, addr: u32, word: u32, is_write: bool| {
         let [upper, lower] = li(T0, addr);
@@ -934,11 +936,11 @@ fn build_execution_rows() -> Vec<HostileImage> {
     };
     let load = |place: &str, addr: u32| access(&format!("load from the {place}"), addr, i(LW, T1, T0, 0), false);
     let frame_end = l.frame_arena_offset + l.frame_arena_size;
-    let bss_end = l.data_offset + l.data_bss_size.next_multiple_of(OS_PAGE_SIZE);
+    let bss_end = l.data_offset + l.data_bss_size.next_multiple_of(OS_PAGE_BYTES);
     rows.extend([
         access("store to .rodata", l.rodata_offset, s(SW, T0, ZERO, 0), true),
         load("Null Page", 0),
-        load("guard page after .rodata", l.data_offset - OS_PAGE_SIZE),
+        load("guard page after .rodata", l.data_offset - OS_PAGE_BYTES),
         load("guard page after .bss", bss_end),
         load("guard page after the Frame Arena", frame_end),
         load("end of the heap", l.heap_offset + l.heap_size),
@@ -1096,7 +1098,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         HostileImage::new(name, image, ViewError::Layout(error))
     };
     let tail = l.frame_arena_size / 2;
-    let mut aliases = vec![text(frame_end - tail, tail); (MAX_FRAME_ARENA_SIZE / tail + 1) as usize];
+    let mut aliases = vec![text(frame_end - tail, tail); (MAX_FRAME_ARENA_BYTES / tail + 1) as usize];
     aliases[1..].iter_mut().for_each(|alias| alias.parent_idx = 0);
     let pixel_bytes = 64 * 64 * 4;
     let mut pictures = vec![
@@ -1104,7 +1106,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             ext_idx: 1,
             ..rgba(l.rodata_offset, pixel_bytes)
         };
-        (MAX_FRAME_ARENA_SIZE / pixel_bytes + 1) as usize
+        (MAX_FRAME_ARENA_BYTES / pixel_bytes + 1) as usize
     ];
     pictures[1..].iter_mut().for_each(|picture| picture.parent_idx = 0);
     let encoded_bytes = 64 * 1024;
@@ -1339,12 +1341,12 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         ),
         titled(
             "title past .rodata",
-            l.rodata_offset + l.rodata_size - MAX_TITLE_SIZE as u32,
-            MAX_TITLE_SIZE as u16 + 1,
+            l.rodata_offset + l.rodata_size - MAX_TITLE_BYTES as u32,
+            MAX_TITLE_BYTES as u16 + 1,
             [0; PASS0_DATA_BYTES],
             LayoutError::TitleOutOfBounds {
-                offset: l.rodata_offset + l.rodata_size - MAX_TITLE_SIZE as u32,
-                len: MAX_TITLE_SIZE as u32 + 1,
+                offset: l.rodata_offset + l.rodata_size - MAX_TITLE_BYTES as u32,
+                len: MAX_TITLE_BYTES as u32 + 1,
             },
         ),
         titled(
@@ -2137,7 +2139,7 @@ fn a_served_guest_reads_its_queries_its_stream_and_sends_its_action_through_nakd
         .find(|row| row.path == "/items/1")
         .expect("the first query is logged");
     assert_eq!(first.outcome, CQE_OUTCOME_CANCELLED);
-    let told = (view.console().lines().iter()).any(|line| line.text.contains("Query::reserve(40000)"));
+    let told = (view.console().lines().iter()).any(|line| line.text.contains("Query::set_buffer_bytes(40000)"));
     assert!(told);
     assert_eq!(*saved.lock().unwrap(), [bytes::Bytes::from_static(b"hello")]);
     drop(server);
@@ -2710,7 +2712,7 @@ fn stress_guest_overflows_cleanly_keeps_its_heap_counter_and_its_elements_when_p
     let header: NakHeader = bytemuck::pod_read_unaligned(&packed.image[..HEADER_BYTES]);
     let manifest: NakManifestSection = bytemuck::pod_read_unaligned(read_section_bytes(&elf, ".nak_manifest"));
     assert_eq!(header.frame_arena_size, round_to_page(manifest.frame_arena_size));
-    assert_ne!(header.frame_arena_size, DEFAULT_FRAME_ARENA_SIZE);
+    assert_ne!(header.frame_arena_size, DEFAULT_FRAME_ARENA_BYTES);
     let layout = SectionLayout::from_header(&header).unwrap();
     let mut instance = NakInstance::new(&verified).expect("create the sandbox");
     let mut solver = LayoutSolver::new();
@@ -2846,7 +2848,7 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         .position(|element| element.layout_flags & LEAF_KIND_MASK == TEXT_INPUT_LEAF)
         .expect("the dashboard bar has a count field");
     let count_elem = solver.elements()[count_idx];
-    let count_text_offset = count_elem.text_offset + TEXT_INPUT_HEADER_SIZE as u32;
+    let count_text_offset = count_elem.text_offset + TEXT_INPUT_HEADER_BYTES as u32;
     let count_bytes = instance
         .view()
         .slice(count_text_offset, count_elem.text_len, 0)

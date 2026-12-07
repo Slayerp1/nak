@@ -12,8 +12,8 @@ use std::str;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use nak_abi::wire::{
-    MAX_ROUTE_LEN, META_PAIR_PREFIX_SIZE, MetaPairs, NAK_KEY_PREFIX, NAK1_WIRE_VERSION, RequestHeader, ResponseHeader,
-    WireError, is_valid_slug, validate_response_header,
+    MAX_ROUTE_BYTES, META_PAIR_PREFIX_BYTES, MetaPairs, NAK_KEY_PREFIX, NAK1_WIRE_VERSION, RequestHeader,
+    ResponseHeader, WireError, is_valid_slug, validate_response_header,
 };
 
 use crate::catalog::Catalog;
@@ -222,7 +222,7 @@ pub(crate) fn encode_request(head: &ForwardedHead<'_>) -> Bytes {
     let pairs = &pairs[..pair_count];
     let gateway_len: usize = pairs
         .iter()
-        .map(|(key, value)| META_PAIR_PREFIX_SIZE + key.len() + value.len())
+        .map(|(key, value)| META_PAIR_PREFIX_BYTES + key.len() + value.len())
         .sum();
     let meta_len = head.meta.len() + gateway_len;
     let header = RequestHeader {
@@ -511,7 +511,7 @@ fn check_prefix(prefix: &str) -> Result<(), &'static str> {
     let Some(rest) = prefix.strip_prefix('/') else {
         return Err("does not start with '/'");
     };
-    if prefix.len() > MAX_ROUTE_LEN {
+    if prefix.len() > MAX_ROUTE_BYTES {
         return Err("is longer than a route of 4096 bytes");
     }
     for segment in rest.split('/') {

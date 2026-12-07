@@ -86,7 +86,7 @@ fn a_guest_route_keeps_the_host_the_port_and_the_key_and_a_route_past_the_budget
     );
     assert!(!level.is_same_document(&remote));
     assert!(level.is_same_document(&remote.with_guest_route("doom", "/level?x=1").unwrap()));
-    let long = format!("/{}", "p".repeat(MAX_ROUTE_LEN));
+    let long = format!("/{}", "p".repeat(MAX_ROUTE_BYTES));
     assert!(remote.with_guest_route("doom", &long).is_err());
     let carried = format!("/level?x=1&nak-key={key}");
     assert!(remote.with_guest_route("doom", &carried).is_err());
@@ -105,7 +105,7 @@ fn a_search_adds_its_text_as_one_encoded_q_and_keeps_the_key_and_the_parameters_
     let bare = RemoteAddress::parse_search_engine("nak://find.example").unwrap();
     assert_eq!(bare.with_search_query("rust").unwrap().route(), "/?q=rust");
     assert_eq!(
-        engine.with_search_query(&"x".repeat(MAX_ROUTE_LEN)),
+        engine.with_search_query(&"x".repeat(MAX_ROUTE_BYTES)),
         Err(SEARCH_TOO_LONG.to_owned())
     );
     for refused in ["https://x", "nak://x/#f", "nak://x/?q=1", "nak://x/?a=1&q"] {
@@ -150,7 +150,7 @@ fn a_link_off_the_rules_of_the_host_the_port_the_key_or_the_route_does_not_parse
         "nak://host/a/../b".to_owned(),
         "nak://host/./doom".to_owned(),
         "nak://h/%2e/doom".to_owned(),
-        format!("nak://host/{}", "p".repeat(MAX_ROUTE_LEN)),
+        format!("nak://host/{}", "p".repeat(MAX_ROUTE_BYTES)),
         "http://host/hello".to_owned(),
     ];
     for link in rejected {

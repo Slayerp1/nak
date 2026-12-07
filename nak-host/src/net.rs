@@ -16,7 +16,7 @@ use crate::pins::{HostPin, PinExpectation, PinStoreError};
 use crate::sandbox::NakVerifyError;
 use image_cache::ImageCache;
 use job::{JobKind, PictureFetch};
-use nak_abi::nak_file::MAX_IMAGE_SIZE;
+use nak_abi::nak_file::MAX_IMAGE_BYTES;
 use nak_abi::queue::CQE_OUTCOME_TRANSPORT_ERROR;
 use nak_abi::rotation::{PublisherIdentity, read_chain_key, validate_chain_signer};
 use nak_abi::wire::{
@@ -308,7 +308,7 @@ impl fmt::Display for LoadError {
             Self::File(error) => write!(f, "failed to read file: {error}"),
             Self::TooLarge(size) => write!(
                 f,
-                "app image is {size} bytes, exceeding the {MAX_IMAGE_SIZE}-byte limit"
+                "app image is {size} bytes, exceeding the {MAX_IMAGE_BYTES}-byte limit"
             ),
             Self::Resolve(error) => write!(f, "failed to resolve host: {error}"),
             Self::Connect(error) => write!(f, "failed to connect to server: {error}"),

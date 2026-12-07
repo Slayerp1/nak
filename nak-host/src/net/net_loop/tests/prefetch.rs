@@ -32,7 +32,7 @@ fn a_reply_of_2_mib_waits_at_one_chunk_past_the_image_until_its_claim_reads_the_
         rig.turn();
     }
     let sent = BIG_REPLY_LEN - rig.tcp.count_queued_bytes();
-    let window = MAX_STREAM_CHUNK_LEN as usize + 1 + RESPONSE_HEAD_LEN;
+    let window = MAX_STREAM_CHUNK_BYTES as usize + 1 + RESPONSE_HEAD_LEN;
     assert!(sent <= window, "{sent} bytes of the reply left before its claim");
     assert!(rig.calls.is_empty());
     rig.net_loop.claim_route(1, build_claim(BIG_REPLY_LEN as u32), rig.now);

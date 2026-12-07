@@ -2,7 +2,7 @@ use std::env;
 use std::hint::black_box;
 use std::time::Duration;
 
-use nak_abi::wire::MAX_SQE_RECV_LEN;
+use nak_abi::wire::MAX_SQE_RECV_BYTES;
 
 use super::upstreams::UPSTREAM;
 use super::*;
@@ -16,7 +16,7 @@ const STATIC_FILE_LEN: usize = 64 * 1024;
 const STATIC_QUERIES: usize = 1_000;
 const ACTION_BODY_LEN: usize = 1 << 20;
 const ACTIONS: usize = 100;
-const LARGE_REPLY_LEN: usize = MAX_SQE_RECV_LEN as usize;
+const LARGE_REPLY_LEN: usize = MAX_SQE_RECV_BYTES as usize;
 const LARGE_REPLIES: usize = 10;
 const NEW_CONNECTIONS: usize = 1_000;
 const CLIENT_IPS: usize = 250;

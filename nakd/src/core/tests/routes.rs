@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use nak_abi::wire::{
-    MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, OUTCOME_APP_ERROR, TRANSPORT_ERR_OVERSIZED,
+    MAX_SQE_RECV_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME, OUTCOME_APP_ERROR, TRANSPORT_ERR_OVERSIZED,
     TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_STREAM,
 };
 
@@ -485,7 +485,7 @@ fn the_startup_refuses_a_router_that_the_folder_or_its_shape_cannot_serve() {
 
 #[test]
 fn a_reply_or_an_app_error_past_the_largest_body_answers_oversized_and_an_app_error_keeps_its_code() {
-    let too_large = MAX_SQE_RECV_LEN as usize + 1;
+    let too_large = MAX_SQE_RECV_BYTES as usize + 1;
     let router = Router::new()
         .query("/big", move |_| Ok(RouteReply::bytes(vec![0u8; too_large])))
         .query("/big-error", move |_| {
@@ -648,7 +648,7 @@ fn a_second_job_of_16_mib_waits_on_the_memory_of_its_ip() {
     let sizing = ServerSizing::calculate(&limits, 1, 2, 64, None, router.calculate_workers(64), 0).unwrap();
     let shared = SharedLimits::new(limits, &sizing, NOW + 3600, NOW);
     let peer = shared.admit_tcp(IpKey::V4(7), Instant::now()).unwrap();
-    let bound = MAX_SQE_RECV_LEN as usize;
+    let bound = MAX_SQE_RECV_BYTES as usize;
     let first = shared.try_acquire_router_job(peer.ip_counters(), bound);
     assert!(first.is_ok(), "the first job of an idle IP passes on its share");
     assert!(
@@ -661,7 +661,7 @@ fn a_second_job_of_16_mib_waits_on_the_memory_of_its_ip() {
 
 #[test]
 fn an_ip_that_does_not_read_runs_one_job_per_router_slot_and_the_next_ones_wait_at_the_gate_until_it_reads() {
-    let reply_len = MAX_SQE_RECV_LEN as usize;
+    let reply_len = MAX_SQE_RECV_BYTES as usize;
     let router = Router::new().query("/big", move |_| Ok(RouteReply::bytes(vec![7u8; reply_len])));
     let limits = ServerLimits {
         max_memory_bytes: 128 << 20,
@@ -742,7 +742,7 @@ fn an_ip_that_does_not_read_runs_one_job_per_router_slot_and_the_next_ones_wait_
 #[test]
 fn a_query_with_a_bound_of_half_the_cap_passes_alone_beside_an_upload_in_transit_and_a_16_mib_upload_passes_when_idle()
 {
-    let bound = MAX_SQE_RECV_LEN as usize;
+    let bound = MAX_SQE_RECV_BYTES as usize;
     let now = Instant::now();
     let limits = ServerLimits {
         max_memory_bytes: 30 << 20,
@@ -785,7 +785,7 @@ fn a_query_with_a_bound_of_half_the_cap_passes_alone_beside_an_upload_in_transit
 
 #[test]
 fn the_first_large_reply_of_a_route_passes_the_cap_by_its_excess_once_and_the_next_job_reserves_its_bucket() {
-    let reply_len = MAX_SQE_RECV_LEN as usize;
+    let reply_len = MAX_SQE_RECV_BYTES as usize;
     let router = Router::new().query("/big", move |_| Ok(RouteReply::bytes(vec![7u8; reply_len])));
     let limits = ServerLimits {
         max_memory_bytes: 64 << 20,
@@ -937,7 +937,7 @@ fn a_stream_route_frees_its_reservation_when_its_closure_returns_and_an_app_erro
 
 #[test]
 fn large_routes_reserve_half_of_the_cap_at_most_and_leave_the_other_half_to_transfers() {
-    let bound = MAX_SQE_RECV_LEN as usize;
+    let bound = MAX_SQE_RECV_BYTES as usize;
     let limits = ServerLimits {
         max_memory_bytes: 256 << 20,
         ..ServerLimits::default()
@@ -1090,7 +1090,7 @@ fn small_handlers_run_on_every_router_thread_at_once_beside_a_file_and_an_upload
 
         let reader = shared.admit_tcp(IpKey::V4(99), now).unwrap();
         assert!(shared.try_acquire_file(reader.ip_counters()).is_ok());
-        let upload = shared.try_reserve_body(reader.ip_counters(), 64 + MAX_SQE_RECV_LEN as usize);
+        let upload = shared.try_reserve_body(reader.ip_counters(), 64 + MAX_SQE_RECV_BYTES as usize);
         assert!(upload.is_ok());
     }
 }

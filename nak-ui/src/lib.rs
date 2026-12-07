@@ -119,7 +119,7 @@ use nak_abi::element::{
 use nak_abi::event::KeyEvent;
 use nak_abi::frame::{FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext, TextSplice, WatchEntry};
 use nak_abi::queue::{OP_SCROLL_INTO_VIEW, SQE_SCROLL_START, Sqe};
-use nak_abi::wire::MAX_ROUTE_LEN;
+use nak_abi::wire::MAX_ROUTE_BYTES;
 use nak_abi::{icon, key};
 
 pub use color::{__oklch_to_rgba, hex, rgb, rgba};
@@ -351,7 +351,7 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
-    /// Writes an element with `style`, runs `children`, and makes the elements they write its children.
+    /// Emits an element with `style`, runs `children`, and makes the elements they write its children.
     /// A container with `Style::scroll_y` scrolls its children vertically and one with `Style::scroll_x` horizontally, and a
     /// container cuts off the part of a child past its edges on an axis it does not scroll.
     #[inline]
@@ -372,7 +372,7 @@ impl<S: ElementSink> Ui<S> {
         self.container(style, children);
     }
 
-    /// Writes an element with no text and no children, such as a box, a line or a spacer.
+    /// Emits an element with no text and no children, such as a box, a line or a spacer.
     #[inline]
     pub fn element(&mut self, style: impl IntoStyle) {
         let element = self.build_element(style);
@@ -420,7 +420,7 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element);
     }
 
-    /// Writes a picture. `pixels` holds `width * height` premultiplied `[R, G, B, A]` pixels in rows, and the element takes
+    /// Emits a picture. `pixels` holds `width * height` premultiplied `[R, G, B, A]` pixels in rows, and the element takes
     /// that size in logical pixels. With one of `w` and `h` set, the other side follows the aspect of the pixels, as on an
     /// `<img>` of HTML. The picture takes the largest size of its aspect inside the content box, over the `bg` of the
     /// style, and `Style::fit_cover`, `fit_fill`, `fit_scale_down` and `fit_none` pick another fit. `Style::pixelated`
@@ -452,13 +452,13 @@ impl<S: ElementSink> Ui<S> {
         // A paint or a bound with no room leaves its element in the frame, and a picture with no record fails Pass 0, so a
         // sized picture whose record found no room ends the frame
         self.overflow |= element.ext_idx == 0 && image_size != 0;
-        if !self.overflow && !self.sink.write_picture(&mut element, pixels.as_flattened()) {
+        if !self.overflow && !self.sink.borrow_picture(&mut element, pixels.as_flattened()) {
             self.overflow = true;
         }
         self.emit(element);
     }
 
-    /// Writes a picture from the bytes of a PNG, JPEG or WebP file. The element takes the size the header of the file
+    /// Emits a picture from the bytes of a PNG, JPEG or WebP file. The element takes the size the header of the file
     /// gives, turned by its EXIF orientation, in logical pixels, and the fits, `Style::pixelated` and `Style::opacity`
     /// of `pixels` apply. A style without a fit, a sampler or an opacity does not add an image block, and a style
     /// baked with `bake` gives every picture of a loop one record.
@@ -473,7 +473,7 @@ impl<S: ElementSink> Ui<S> {
         let mut element = self.build_element(style);
         element.layout_flags = with_leaf_kind(element.layout_flags, LEAF_PIXELS);
         element.role = ROLE_IMAGE;
-        if !self.overflow && !self.sink.write_picture(&mut element, bytes) {
+        if !self.overflow && !self.sink.borrow_picture(&mut element, bytes) {
             self.overflow = true;
         }
         self.emit(element);
@@ -498,7 +498,7 @@ impl<S: ElementSink> Ui<S> {
     /// the heap across multiple `image_path` calls in one frame gives every leaf that buffer's final bytes. Paths in a
     /// frame count against its text budget.
     ///
-    /// A path that is empty, exceeds `MAX_ROUTE_LEN` (4096 bytes), is not valid UTF-8, or fails path syntax checks
+    /// A path that is empty, exceeds `MAX_ROUTE_BYTES` (4096 bytes), is not valid UTF-8, or fails path syntax checks
     /// draws the broken image (the style's `bg` in the box, natural size 0 by 0) with a row in the Network tab of
     /// DevTools, without failing the frame. The same applies when the View has no origin or the file cannot be fetched
     /// or decoded.
@@ -555,43 +555,43 @@ impl<S: ElementSink> Ui<S> {
         Style { element, ext: () }.ext(ext_idx)
     }
 
-    /// Writes a button `BUTTON_HEIGHT` pixels tall with `label` at `BUTTON_FONT_SIZE` pixels in the colors of
-    /// `variant`. Passing `DISABLED_ID` as `id` writes a disabled button. `label` is any `TextSource`, as in `text`.
+    /// Emits a button `BUTTON_HEIGHT` pixels tall with `label` at `BUTTON_FONT_SIZE` pixels in the colors of
+    /// `variant`. Passing `DISABLED_ID` as `id` emits a disabled button. `label` is any `TextSource`, as in `text`.
     pub fn button(&mut self, id: u64, label: impl TextSource, variant: Variant) {
         let style = self.style_button(id, variant);
         self.text(style, label);
     }
 
-    /// Writes a square button in the colors of `variant` with the `icon::*` character `icon` at `ICON_FONT_SIZE`
-    /// pixels. Any other character writes an empty button.
-    /// Passing `DISABLED_ID` as `id` writes a disabled button, as in `style_button`.
+    /// Emits a square button in the colors of `variant` with the `icon::*` character `icon` at `ICON_FONT_SIZE`
+    /// pixels. Any other character emits an empty button.
+    /// Passing `DISABLED_ID` as `id` emits a disabled button, as in `style_button`.
     pub fn icon_button(&mut self, id: u64, icon: char, variant: Variant) {
         let style = self.style_icon_button(id, variant);
         self.text(style, icon_text(icon));
     }
 
-    /// Writes `Ui::button` in `state`. A `ButtonState::Ready` button is `Ui::button` as it is. A busy or a successful button
+    /// Emits `Ui::button` in `state`. A `ButtonState::Ready` button is `Ui::button` as it is. A busy or a successful button
     /// keeps the size of the ready one, does not take a press or the focus, and shows the plain arrow.
-    pub fn button_state(&mut self, id: u64, label: impl TextSource, variant: Variant, state: ButtonState) {
+    pub fn button_with_state(&mut self, id: u64, label: impl TextSource, variant: Variant, state: ButtonState) {
         if state == ButtonState::Ready {
             self.button(id, label, variant);
             return;
         }
         let label = self.write_label(label);
-        self.write_state_button(BUTTON_STYLE, label, variant, state);
+        self.emit_state_button(BUTTON_STYLE, label, variant, state);
     }
 
-    /// Writes `Ui::icon_button` in `state`, as `button_state` writes `Ui::button`.
-    pub fn icon_button_state(&mut self, id: u64, icon: char, variant: Variant, state: ButtonState) {
+    /// Emits `Ui::icon_button` in `state`, as `button_with_state` emits `Ui::button`.
+    pub fn icon_button_with_state(&mut self, id: u64, icon: char, variant: Variant, state: ButtonState) {
         if state == ButtonState::Ready {
             self.icon_button(id, icon, variant);
             return;
         }
         let label = self.write_label(icon_text(icon));
-        self.write_state_button(to_icon_button(BUTTON_STYLE), label, variant, state);
+        self.emit_state_button(to_icon_button(BUTTON_STYLE), label, variant, state);
     }
 
-    /// Writes a tab of the Host window bar `width` pixels wide with `id`. With `dot_colors`, draws three 6 pixel dots in a
+    /// Emits a tab of the Host window bar `width` pixels wide with `id`. With `dot_colors`, draws three 6 pixel dots in a
     /// triangle before `label` from 31 pixels wide, or from 55 when `active`. Draws `label` in the width
     /// `calculate_tab_label_width` leaves when above 0, cut with `…` when wider. Adds a close button with `close_id` when
     /// `active` is `true` or `width` is 80 pixels or more.
@@ -674,7 +674,7 @@ impl<S: ElementSink> Ui<S> {
     /// `.data`, `.bss`, or the heap (stack buffers fail with `InvalidTextInput`). Without `wrap`, line breaks in `buffer`
     /// are stripped on display.
     pub fn text_input(&mut self, style: impl IntoStyle, buffer: &mut impl TextInputBuffer, placeholder: &str) {
-        self.write_text_input(style, buffer, placeholder);
+        self.emit_text_input(style, buffer, placeholder);
     }
 
     /// Host-only text input that stores a copy of `text` directly in the frame. Guests should use `text_field`.
@@ -696,19 +696,19 @@ impl<S: ElementSink> Ui<S> {
     {
         let mut style = style.into_style(self).text_input_leaf();
         style.element.text_color = self.pick_text_color(style.has_text_color(), style.element.text_color);
-        if !self.sink.write_text(&mut style.element, text) {
+        if !self.sink.borrow_text(&mut style.element, text) {
             self.overflow = true;
             return;
         }
         let index = self.count;
-        self.write_field_box(style, text.is_empty(), placeholder);
+        self.emit_field_box(style, text.is_empty(), placeholder);
         if self.count > index {
             self.sink.record_text_input(index, capacity);
         }
     }
 
-    /// Writes a container like `container` whose lengths, offset and paint are device pixels the Host took from a box it
-    /// solved, which the Host draws as written at every scale. The elements `children` writes are logical pixels.
+    /// Emits a container like `container` whose lengths, offset and paint are device pixels the Host took from a box it
+    /// solved, which the Host draws as written at every scale. The elements `children` emits are logical pixels.
     pub fn device_px_container(&mut self, style: impl IntoStyle, children: impl FnOnce(&mut Self))
     where
         S: HostSink,
@@ -735,25 +735,25 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
-    /// Writes a small rounded label in the color of `tone` over a faint fill of that color.
+    /// Emits a small rounded label in the color of `tone` over a faint fill of that color.
     /// A badge does not take a press. For one that does, pass `ui.style_badge(tone).id(id).takes_pointer()` to `ui.text`.
     pub fn badge(&mut self, label: impl TextSource, tone: Tone) {
         self.text(self.style_badge(tone), label);
     }
 
-    /// Writes a row as wide as its parent with `text` over a fill of the color of `tone`, a warning icon first for
-    /// `Tone::Warning` and `Tone::Danger`, and the elements `actions` writes at its end.
+    /// Emits a row as wide as its parent with `text` over a fill of the color of `tone`, a warning icon first for
+    /// `Tone::Warning` and `Tone::Danger`, and the elements `actions` emits at its end.
     pub fn banner(&mut self, tone: Tone, text: impl TextSource, actions: impl FnOnce(&mut Self)) {
         let message = self.write_label(text);
-        self.write_banner(tone, message, actions);
+        self.emit_banner(tone, message, actions);
     }
 
-    /// Writes a line one pixel tall in `Theme::border` across the width of a column.
+    /// Emits a line one pixel tall in `Theme::border` across the width of a column.
     pub fn separator(&mut self) {
         self.element(Style::new().expand_w().h(1).bg(self.theme.border));
     }
 
-    /// Writes an empty element that takes the free width of a row, pushing the siblings after it to the end of the row.
+    /// Emits an empty element that takes the free width of a row, pushing the siblings after it to the end of the row.
     pub fn spacer(&mut self) {
         self.element(Style::new().expand_w());
     }
@@ -820,9 +820,9 @@ impl<S: ElementSink> Ui<S> {
         self.current_parent = parent;
     }
 
-    /// Writes a standalone `icon::*` glyph (`ICON_FONT_SIZE` pixels, `theme.text_muted`, brightening to `theme.text` on
+    /// Emits a standalone `icon::*` glyph (`ICON_FONT_SIZE` pixels, `theme.text_muted`, brightening to `theme.text` on
     /// hover) with a Host-managed tooltip carrying `text`. Unlike [`Ui::icon_button`], it draws no button box or
-    /// pointer cursor and takes neither clicks nor keyboard focus. Any character outside `icon::*` writes an empty
+    /// pointer cursor and takes neither clicks nor keyboard focus. Any character outside `icon::*` emits an empty
     /// anchor.
     pub fn icon_tooltip(&mut self, icon: char, text: impl TextSource) {
         let theme = self.theme;
@@ -840,7 +840,7 @@ impl<S: ElementSink> Ui<S> {
     /// matching `tooltip`), aligned to its start edge, and populates it with `children`. The Host automatically flips it
     /// above or clamps it inside the View when space is tight, and emits `EVENT_DISMISSED` for `id` on an outside press
     /// or `Esc`. Clicking the anchor while open dismisses the popover without clicking the anchor, so opening on
-    /// `frame.clicked_id() == anchor` and closing on `frame.dismissed(id)` toggles it.
+    /// `frame.clicked_id() == anchor` and closing on `frame.is_dismissed(id)` toggles it.
     pub fn popover(&mut self, id: u64, children: impl FnOnce(&mut Self)) {
         let panel = self
             .style_panel()
@@ -849,14 +849,14 @@ impl<S: ElementSink> Ui<S> {
             .shadow(POPUP_SHADOW)
             .id(id)
             .offset(0, POPUP_GAP);
-        self.write_layer(panel, children);
+        self.emit_layer(panel, children);
     }
 
     /// Emits a `popover` menu (`ROLE_MENU`) holding a vertical column of `menu_item` elements that scrolls if clipped by
     /// the View. `ArrowUp`, `ArrowDown`, `Home`, and `End` move focus across its items.
     pub fn dropdown(&mut self, id: u64, children: impl FnOnce(&mut Self)) {
         let menu = self.style_menu(id).offset(0, POPUP_GAP);
-        self.write_layer(menu, children);
+        self.emit_layer(menu, children);
     }
 
     /// Emits a full-width menu item with `label` inside a `dropdown` or `context_menu`. Clicking it triggers `id`.
@@ -880,7 +880,7 @@ impl<S: ElementSink> Ui<S> {
     /// per label (`option_id(id, index)`, with `A11Y_SELECTED` on the active option).
     ///
     /// Open the list on `frame.clicked_id() == id`, update selection when an `option_id` is clicked, and close it on
-    /// `frame.dismissed(select_list_id(id))`. Label slices follow `text` lifetime rules (must outlive `render()`). A
+    /// `frame.is_dismissed(select_list_id(id))`. Label slices follow `text` lifetime rules (must outlive `render()`). A
     /// select with `DISABLED_ID` never opens.
     pub fn select(&mut self, id: u64, labels: &[&str], selected: usize, is_open: bool) {
         let theme = self.theme;
@@ -938,28 +938,28 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
-    /// Writes a switch, on when `on`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips
-    /// its state when `frame.clicked_id() == id`. Passing `DISABLED_ID` as `id` writes a disabled toggle.
-    /// The switch is `TOGGLE_WIDTH` by `TOGGLE_HEIGHT` pixels, and an empty `label` writes the switch with nothing beside it.
+    /// Emits a switch, on when `on`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips
+    /// its state when `frame.clicked_id() == id`. Passing `DISABLED_ID` as `id` emits a disabled toggle.
+    /// The switch is `TOGGLE_WIDTH` by `TOGGLE_HEIGHT` pixels, and an empty `label` emits the switch without a label beside it.
     /// Over an enabled toggle the Host shows the `Pointer` and paints the switch in its hover color, and in its pressed color
     /// while the row is pressed.
     pub fn toggle(&mut self, id: u64, label: impl TextSource, on: bool) {
         let label = self.write_label(label);
-        self.write_toggle(id, label, on);
+        self.emit_toggle(id, label, on);
     }
 
-    /// Writes a box `CHECKBOX_SIZE` pixels square, filled and with a check mark when `checked`, with `label` to its right. A
+    /// Emits a box `CHECKBOX_SIZE` pixels square, filled and with a check mark when `checked`, with `label` to its right. A
     /// press anywhere on the row clicks `id`, and the guest flips its state when `frame.clicked_id() == id`. Passing
-    /// `DISABLED_ID` as `id` writes a disabled checkbox.
-    /// The box takes the colors and the hover of the switch of `toggle`, and an empty `label` writes the box with nothing
+    /// `DISABLED_ID` as `id` emits a disabled checkbox.
+    /// The box takes the colors and the hover of the switch of `toggle`, and an empty `label` emits the box without a label
     /// beside it.
     pub fn checkbox(&mut self, id: u64, label: impl TextSource, checked: bool) {
         let label = self.write_label(label);
-        self.write_checkbox(id, label, checked);
+        self.emit_checkbox(id, label, checked);
     }
 
-    /// Writes one choice of a choice group (`ROLE_RADIO`, `A11Y_TOGGLED` when `selected`), in the primary colors when
-    /// `selected` and as a ghost button otherwise. Passing `DISABLED_ID` as `id` writes a disabled choice. Put the choices
+    /// Emits one choice of a choice group (`ROLE_RADIO`, `A11Y_TOGGLED` when `selected`), in the primary colors when
+    /// `selected` and as a ghost button otherwise. Passing `DISABLED_ID` as `id` emits a disabled choice. Put the choices
     /// inside a container with `style_choice_group` or `Style::radio_group` so `Tab` stops once on the group and the arrow
     /// keys move and select.
     #[inline]
@@ -968,14 +968,14 @@ impl<S: ElementSink> Ui<S> {
         self.text(style, label);
     }
 
-    /// Writes a round box with a dot when `selected` and `label` to its right, in the colors of `checkbox`, that clicks `id`.
+    /// Emits a round box with a dot when `selected` and `label` to its right, in the colors of `checkbox`, that clicks `id`.
     /// The radios of one choice go inside `Style::radio_group`, where `Tab` stops once and the arrows move and select.
     pub fn radio(&mut self, id: u64, label: impl TextSource, selected: bool) {
         let label = self.write_label(label);
-        self.write_radio(id, label, selected);
+        self.emit_radio(id, label, selected);
     }
 
-    /// Writes a slider `SLIDER_HEIGHT` pixels tall as wide as its parent, its thumb at `permille` thousandths, 1000 at most.
+    /// Emits a slider `SLIDER_HEIGHT` pixels tall as wide as its parent, its thumb at `permille` thousandths, 1000 at most.
     /// With the focus its keys reach the guest, and `slider_permille_from_key` and `slider_permille_from_pointer` turn the keys
     /// and a drag into the new `permille`.
     pub fn slider(&mut self, id: u64, permille: u16) {
@@ -984,15 +984,15 @@ impl<S: ElementSink> Ui<S> {
         } else {
             permille
         };
-        self.write_slider(id, permille, iter::empty());
+        self.emit_slider(id, permille, iter::empty());
     }
 
-    /// Writes a slider through the numbers of `values`, its thumb on the one at `index`, and returns a `SliderSteps` that
-    /// writes it once it is dropped, so `.evenly()`, `.suffix("%")`, `.labels(&[..])` and `.no_label()` follow on the same
+    /// Emits a slider through the numbers of `values`, its thumb on the one at `index`, and returns a `SliderSteps` that
+    /// emits it once it is dropped, so `.evenly()`, `.suffix("%")`, `.labels(&[..])` and `.no_label()` follow on the same
     /// line. Each step sits at the place of its value between the smallest and the largest, with a mark across the track,
     /// and the chosen value is written right of the track in a box as wide as the widest label of the list. With the
     /// focus its keys reach the guest. `frame.update_slider_steps` of `nak-sdk` turns the keys and a drag into the new
-    /// `index`, over `slider_step_from_key` and `slider_step_from_pointer`. An empty `values` writes an empty slider.
+    /// `index`, over `slider_step_from_key` and `slider_step_from_pointer`. An empty `values` emits an empty slider.
     pub fn slider_steps<'a, T: Copy + Into<i32>>(
         &'a mut self,
         id: u64,
@@ -1011,7 +1011,7 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
-    /// Writes a ghost header with a chevron and `label` that clicks `id`, and under it what `body` writes when `expanded`, in
+    /// Emits a ghost header with a chevron and `label` that clicks `id`, and under it what `body` emits when `expanded`, in
     /// one column, as `<details>` holds `<summary>` and its content.
     pub fn disclosure(&mut self, id: u64, label: impl TextSource, expanded: bool, body: impl FnOnce(&mut Self)) {
         let label = self.write_label(label);
@@ -1045,13 +1045,13 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
-    /// Writes `label` underlined in `Theme::primary` as a link that clicks `id`, with the `Pointer` under the pointer.
+    /// Emits `label` underlined in `Theme::primary` as a link that clicks `id`, with the `Pointer` under the pointer.
     pub fn link(&mut self, id: u64, label: impl TextSource) {
         let style = self.style_link(id);
         self.text(style, label);
     }
 
-    /// Writes `label` as `link` does, as a link that opens `target` the way `style_link_to` describes. Two links to one
+    /// Emits `label` as `link` does, as a link that opens `target` the way `style_link_to` describes. Two links to one
     /// target take two ids, so each is a Tab stop with its own hover.
     pub fn link_to(&mut self, id: u64, label: impl TextSource, target: &str) {
         let style = self.style_link(id);
@@ -1059,7 +1059,7 @@ impl<S: ElementSink> Ui<S> {
         self.text(style, label);
     }
 
-    /// Writes a bar 8 pixels tall filled in the color of `tone`.
+    /// Emits a bar 8 pixels tall filled in the color of `tone`.
     /// The track fills the width its parent gives it, and the fill takes `permille` thousandths of the track. A
     /// `permille` above 1000 fills the whole track.
     // @PERF Flat track and fill emissions avoid a container closure in tight guest loops
@@ -1085,7 +1085,7 @@ impl<S: ElementSink> Ui<S> {
         self.current_parent = parent;
     }
 
-    /// Writes a `14 px` wide vertical resize handle with `ColResize` cursor, pointer drag capture, and the default
+    /// Emits a `14 px` wide vertical resize handle with `ColResize` cursor, pointer drag capture, and the default
     /// two-line grip icon (`icon::RESIZE_X`), highlighted in `theme.primary` while hovered or pressed. Use
     /// `style_resize_edge_x` to supply a custom icon or child widget.
     pub fn resize_edge_x(&mut self, id: u64) {
@@ -1111,7 +1111,7 @@ impl<S: ElementSink> Ui<S> {
             .active(Paint::new().text_color(theme.primary))
     }
 
-    /// Writes a `14 px` tall horizontal resize handle with `RowResize` cursor, pointer drag capture, and the default
+    /// Emits a `14 px` tall horizontal resize handle with `RowResize` cursor, pointer drag capture, and the default
     /// two-line grip icon (`icon::RESIZE_Y`), highlighted in `theme.primary` while hovered or pressed. Use
     /// `style_resize_edge_y` to supply a custom icon or child widget.
     pub fn resize_edge_y(&mut self, id: u64) {
@@ -1138,7 +1138,7 @@ impl<S: ElementSink> Ui<S> {
             .active(Paint::new().text_color(theme.primary))
     }
 
-    /// Writes a `20x20` bottom-right overlay resize grip with `NwseResize` cursor, pointer drag capture, and the default
+    /// Emits a `20x20` bottom-right overlay resize grip with `NwseResize` cursor, pointer drag capture, and the default
     /// diagonal grip icon (`icon::RESIZE_CORNER`), highlighted in `theme.primary` while hovered or pressed. Use
     /// `style_resize_corner` to supply a custom icon or child widget.
     pub fn resize_corner(&mut self, id: u64) {
@@ -1298,8 +1298,8 @@ impl<S: ElementSink> Ui<S> {
         }
         let link = if target.is_empty() {
             [0, 0]
-        } else if target.len() > MAX_ROUTE_LEN {
-            [0, MAX_ROUTE_LEN as u32 + 1]
+        } else if target.len() > MAX_ROUTE_BYTES {
+            [0, MAX_ROUTE_BYTES as u32 + 1]
         } else {
             let mut copy = UiElement::default();
             if !self.sink.write_text_copy(&mut copy, target) {
@@ -1549,7 +1549,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     // Writes `style` as a child of the anchor `find_layer_anchor` finds and `children` inside it
-    fn write_layer(&mut self, style: impl IntoStyle, children: impl FnOnce(&mut Self)) {
+    fn emit_layer(&mut self, style: impl IntoStyle, children: impl FnOnce(&mut Self)) {
         let anchor = self.find_layer_anchor();
         let parent = mem::replace(&mut self.current_parent, anchor);
         self.container(style, children);
@@ -1606,7 +1606,7 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element);
     }
 
-    fn write_banner(&mut self, tone: Tone, message: WrittenText, actions: impl FnOnce(&mut Self)) {
+    fn emit_banner(&mut self, tone: Tone, message: WrittenText, actions: impl FnOnce(&mut Self)) {
         let theme = self.theme;
         let color = theme.tone_color(tone);
         let banner = Style::new()
@@ -1633,7 +1633,7 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
-    fn write_toggle(&mut self, id: u64, label: WrittenText, on: bool) {
+    fn emit_toggle(&mut self, id: u64, label: WrittenText, on: bool) {
         let paint = self.declare_switch_paint(id, on);
         self.container(paint.row.role(ROLE_SWITCH), |ui| {
             let track = Style::new()
@@ -1659,7 +1659,7 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
-    fn write_checkbox(&mut self, id: u64, label: WrittenText, checked: bool) {
+    fn emit_checkbox(&mut self, id: u64, label: WrittenText, checked: bool) {
         let paint = self.declare_switch_paint(id, checked);
         self.container(paint.row.role(ROLE_CHECKBOX), |ui| {
             let check_box = Style::new()
@@ -1714,7 +1714,7 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
-    fn write_radio(&mut self, id: u64, label: WrittenText, selected: bool) {
+    fn emit_radio(&mut self, id: u64, label: WrittenText, selected: bool) {
         let paint = self.declare_switch_paint(id, selected);
         self.container(paint.row.role(ROLE_RADIO), |ui| {
             let circle = Style::new()
@@ -1743,7 +1743,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     // The ready label stays in the flow drawn transparent, so the button keeps the size of the ready one
-    fn write_state_button(&mut self, base: Style, label: WrittenText, variant: Variant, state: ButtonState) {
+    fn emit_state_button(&mut self, base: Style, label: WrittenText, variant: Variant, state: ButtonState) {
         let theme = self.theme;
         let font_size = base.element.font_size;
         let button = base.id(DISABLED_ID);
@@ -1786,7 +1786,7 @@ impl<S: ElementSink> Ui<S> {
 
     // Each of `marks` is the place of a step in thousandths of the track, drawn over the track and under the fill and the
     // thumb, so the fill is an overlay written after them
-    fn write_slider(&mut self, id: u64, permille: u16, marks: impl Iterator<Item = u16>) {
+    fn emit_slider(&mut self, id: u64, permille: u16, marks: impl Iterator<Item = u16>) {
         let theme = self.theme;
         let base = Style::new()
             .row()
@@ -1882,16 +1882,16 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
-    fn write_text_input(&mut self, style: impl IntoStyle, buffer: &mut impl TextInputBuffer, placeholder: &str) {
+    fn emit_text_input(&mut self, style: impl IntoStyle, buffer: &mut impl TextInputBuffer, placeholder: &str) {
         let mut style = style.into_style(self).text_input_leaf();
         style.element.text_color = self.pick_text_color(style.has_text_color(), style.element.text_color);
         self.apply_text_splice(style.element.id, buffer);
         style.element.text_offset = buffer.address();
         style.element.text_len = buffer.capacity();
-        self.write_field_box(style, buffer.is_empty(), placeholder);
+        self.emit_field_box(style, buffer.is_empty(), placeholder);
     }
 
-    fn write_field_box(&mut self, style: Style, is_empty: bool, placeholder: &str) {
+    fn emit_field_box(&mut self, style: Style, is_empty: bool, placeholder: &str) {
         let shows_placeholder = is_empty && style.element.id != self.focused_id;
         let mut hint = Style::new()
             .overlay()
@@ -2025,11 +2025,11 @@ pub trait ElementSink {
     fn read_element_link(&self, index: u32, count: u32) -> (u32, u32);
 
     /// Points `element` at `text` where it lies.
-    fn write_text(&mut self, element: &mut UiElement, text: &str) -> bool;
+    fn borrow_text(&mut self, element: &mut UiElement, text: &str) -> bool;
 
     /// Points `element` at a copy of `text` that lasts until the frame ends.
     fn write_text_copy(&mut self, element: &mut UiElement, text: &str) -> bool {
-        self.write_text(element, text)
+        self.borrow_text(element, text)
     }
 
     /// Points `element` at the text of `args`, formatted into the sink.
@@ -2049,7 +2049,7 @@ pub trait ElementSink {
     }
 
     /// Points `element` at the bytes of a picture where they lie, its pixels or the file of an encoded image.
-    fn write_picture(&mut self, element: &mut UiElement, bytes: &[u8]) -> bool;
+    fn borrow_picture(&mut self, element: &mut UiElement, bytes: &[u8]) -> bool;
 
     /// The words of the ext table of the frame, whole records one after another.
     fn ext_table(&self) -> &[u32];
@@ -2122,7 +2122,7 @@ pub trait TextSource: sealed::TextSource {
 impl<T: AsRef<str> + ?Sized> TextSource for &T {
     fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
         let text = self.as_ref();
-        text.is_empty() || sink.write_text(element, text)
+        text.is_empty() || sink.borrow_text(element, text)
     }
 }
 
@@ -3730,14 +3730,14 @@ impl<'a, S: ElementSink, T: Copy + Into<i32>> SliderSteps<'a, S, T> {
         let shows_value = self.shows_value;
         let ui = &mut *self.ui;
         let Some(last) = values.len().checked_sub(1) else {
-            ui.write_slider(id, 0, iter::empty());
+            ui.emit_slider(id, 0, iter::empty());
             return;
         };
         let index = self.index.min(last);
         let permille = calculate_step_places(values, evenly).nth(index).unwrap_or(0);
         let marks = calculate_step_places(values, evenly);
         if labels.is_empty() && !shows_value {
-            ui.write_slider(id, permille, marks);
+            ui.emit_slider(id, permille, marks);
             return;
         }
         let text_color = if id == DISABLED_ID {
@@ -3749,7 +3749,7 @@ impl<'a, S: ElementSink, T: Copy + Into<i32>> SliderSteps<'a, S, T> {
         let row = row.when(labels.is_empty(), Style::center_cross);
         ui.container(row, |ui| {
             ui.container(Style::new().expand_w(), |ui| {
-                ui.write_slider(id, permille, marks);
+                ui.emit_slider(id, permille, marks);
                 if labels.is_empty() {
                     return;
                 }
@@ -4019,7 +4019,7 @@ pub enum Variant {
     Ghost,
 }
 
-/// What an action button of `Ui::button_state` and `Ui::icon_button_state` shows.
+/// What an action button of `Ui::button_with_state` and `Ui::icon_button_with_state` shows.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ButtonState {
     /// Waiting for a press, as `Ui::button` draws it.
@@ -4760,7 +4760,7 @@ mod tests {
             (u32::MAX, 0)
         }
 
-        fn write_text(&mut self, _: &mut UiElement, _: &str) -> bool {
+        fn borrow_text(&mut self, _: &mut UiElement, _: &str) -> bool {
             true
         }
 
@@ -4772,7 +4772,7 @@ mod tests {
             true
         }
 
-        fn write_picture(&mut self, _: &mut UiElement, _: &[u8]) -> bool {
+        fn borrow_picture(&mut self, _: &mut UiElement, _: &[u8]) -> bool {
             true
         }
 
@@ -4832,7 +4832,7 @@ mod tests {
                 .map_or((u32::MAX, 0), |elem| (elem.parent_idx, elem.layout_flags))
         }
 
-        fn write_text(&mut self, _: &mut UiElement, _: &str) -> bool {
+        fn borrow_text(&mut self, _: &mut UiElement, _: &str) -> bool {
             true
         }
 
@@ -4844,7 +4844,7 @@ mod tests {
             true
         }
 
-        fn write_picture(&mut self, _: &mut UiElement, _: &[u8]) -> bool {
+        fn borrow_picture(&mut self, _: &mut UiElement, _: &[u8]) -> bool {
             true
         }
 

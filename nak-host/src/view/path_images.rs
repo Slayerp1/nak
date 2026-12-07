@@ -11,12 +11,12 @@ use crate::layout::{InvalidTarget, LayoutSolver};
 use crate::net::CallResult;
 use nak_abi::queue::{CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR};
 use nak_abi::wire::{
-    MAX_RESPONSE_LEN, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_INVALID_ARG,
+    MAX_RESPONSE_BYTES, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_INVALID_ARG,
     TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
 };
 
 pub(crate) const MAX_PICTURE_FETCHES: usize = 16;
-const MAX_PATH_COPY_BYTES: usize = MAX_RESPONSE_LEN as usize;
+const MAX_PATH_COPY_BYTES: usize = MAX_RESPONSE_BYTES as usize;
 const PATH_GENERATION: u64 = 1 << 63;
 const RETRY_WAITS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
 const REFUSALS: usize = 3;

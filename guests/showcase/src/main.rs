@@ -511,19 +511,19 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
 }
 
 fn apply_dismissals(frame: &Frame, app: &mut App) {
-    if frame.dismissed(MENU_LIST) {
+    if frame.is_dismissed(MENU_LIST) {
         app.menu_open = false;
     }
-    if frame.dismissed(MODAL_BACKDROP) {
+    if frame.is_dismissed(MODAL_BACKDROP) {
         app.modal_open = false;
     }
-    if frame.dismissed(select_list_id(VIEW_SELECT)) {
+    if frame.is_dismissed(select_list_id(VIEW_SELECT)) {
         app.view_select_open = false;
     }
-    if frame.dismissed(ACTIONS_MENU) {
+    if frame.is_dismissed(ACTIONS_MENU) {
         app.actions_open = false;
     }
-    if frame.dismissed(CONTEXT_MENU) {
+    if frame.is_dismissed(CONTEXT_MENU) {
         app.context_point = None;
     }
 }
@@ -850,8 +850,8 @@ fn write_button_states(ui: &mut Ui, app: &App) {
         }
     });
     ui.row(Style::new().center_cross().gap(8), |ui| {
-        ui.button_state(SAVE, "Save", Variant::Primary, state);
-        ui.icon_button_state(SYNC, icon::RELOAD, Variant::Secondary, state);
+        ui.button_with_state(SAVE, "Save", Variant::Primary, state);
+        ui.icon_button_with_state(SYNC, icon::RELOAD, Variant::Secondary, state);
         ui.button(DISABLED_ID, "Disabled", Variant::Secondary);
     });
 }

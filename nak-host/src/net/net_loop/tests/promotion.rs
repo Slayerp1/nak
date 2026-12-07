@@ -7,7 +7,7 @@ use quinn_proto::{Connection, ConnectionHandle, Dir, Event, ServerConfig, Stream
 
 use nak_abi::queue::SQE_QUIC_ONLY;
 use nak_abi::wire::{
-    MAX_RESPONSE_LEN, OUTCOME_OK, ResponseHeader, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_QUIC_UNAVAILABLE,
+    MAX_RESPONSE_BYTES, OUTCOME_OK, ResponseHeader, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_QUIC_UNAVAILABLE,
     WIRE_OP_QUERY,
 };
 use nak_transport::{KEEP_ALIVE_INTERVAL, ServerSessionStore, build_server_quic_config};
@@ -928,7 +928,7 @@ fn build_picture_job(ticket: u64, now: Instant) -> Job {
         meta: Vec::new(),
         body: Bytes::new(),
         content_type: 0,
-        recv_len: MAX_RESPONSE_LEN,
+        recv_len: MAX_RESPONSE_BYTES,
         timeout: LOAD_TIMEOUT,
         deadline: now + LOAD_TIMEOUT,
     };

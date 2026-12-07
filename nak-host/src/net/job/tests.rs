@@ -134,7 +134,7 @@ fn an_image_with_the_reply_of_its_route_hands_the_bytes_past_it_to_the_query_of_
         };
         assert_eq!(
             (&call.slug[..], &call.path[..], call.recv_len),
-            ("hello", &b"/items/7?x=1"[..], MAX_SQE_RECV_LEN),
+            ("hello", &b"/items/7?x=1"[..], MAX_SQE_RECV_BYTES),
             "{step}"
         );
     }
@@ -220,10 +220,10 @@ fn the_query_of_a_route_reads_one_chunk_until_its_claim_and_then_the_window_of_t
         job.start_route_query(slug, None, Instant::now());
         job
     };
-    let unclaimed = RESPONSE_SIZE + MAX_STREAM_CHUNK_LEN as usize + 1;
+    let unclaimed = RESPONSE_SIZE + MAX_STREAM_CHUNK_BYTES as usize + 1;
     let mut job = start();
     assert_eq!(job.read_window(0, Instant::now()) as usize, unclaimed);
-    assert_eq!(job.calculate_quic_window(), MAX_STREAM_CHUNK_LEN);
+    assert_eq!(job.calculate_quic_window(), MAX_STREAM_CHUNK_BYTES);
     let head = ResponseHeader {
         outcome: OUTCOME_OK,
         body_len_hint: 3 << 20,
@@ -233,7 +233,7 @@ fn the_query_of_a_route_reads_one_chunk_until_its_claim_and_then_the_window_of_t
     assert!(matches!(job.take(&head, Instant::now()), JobProgress::Waiting));
     assert_eq!(job.read_window(0, Instant::now()) as usize, unclaimed - RESPONSE_SIZE);
     let reserved = |job: &Job| job.body.as_ref().map_or(0, |body| body.bytes.capacity());
-    assert!(reserved(&job) <= MAX_STREAM_CHUNK_LEN as usize);
+    assert!(reserved(&job) <= MAX_STREAM_CHUNK_BYTES as usize);
     let claim = |recv_len: u32| RouteClaim {
         instance: 9,
         flags: 0,
@@ -377,7 +377,7 @@ fn an_answer_of_an_open_past_one_chunk_ends_oversized() {
     );
     let header = ResponseHeader {
         outcome: OUTCOME_APP_ERROR,
-        body_len_hint: MAX_STREAM_CHUNK_LEN + 1,
+        body_len_hint: MAX_STREAM_CHUNK_BYTES + 1,
         ..ResponseHeader::default()
     };
     let JobProgress::Done(Reply::Call { result, .. }) = job.take(&header.to_le_bytes(), Instant::now()) else {
@@ -414,15 +414,15 @@ fn a_response_window_doubles_on_each_window_read_within_two_round_trips_up_to_64
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
     let due = Duration::from_millis(20);
-    let chunk = MAX_STREAM_CHUNK_LEN as usize;
+    let chunk = MAX_STREAM_CHUNK_BYTES as usize;
     let mut growth = ReadGrowth::new();
-    assert_eq!(growth.drain(chunk - 1, start, at(5), due), MAX_STREAM_CHUNK_LEN);
-    assert_eq!(growth.drain(1, start, at(19), due), 2 * MAX_STREAM_CHUNK_LEN);
+    assert_eq!(growth.drain(chunk - 1, start, at(5), due), MAX_STREAM_CHUNK_BYTES);
+    assert_eq!(growth.drain(1, start, at(19), due), 2 * MAX_STREAM_CHUNK_BYTES);
     // A window of 1 MiB read over 25 ms keeps its size and starts its next measure at 44 ms
-    assert_eq!(growth.drain(2 * chunk, start, at(44), due), 2 * MAX_STREAM_CHUNK_LEN);
-    assert_eq!(growth.drain(2 * chunk, start, at(64), due), 4 * MAX_STREAM_CHUNK_LEN);
+    assert_eq!(growth.drain(2 * chunk, start, at(44), due), 2 * MAX_STREAM_CHUNK_BYTES);
+    assert_eq!(growth.drain(2 * chunk, start, at(64), due), 4 * MAX_STREAM_CHUNK_BYTES);
     let mut ms = 64;
-    let mut window = 4 * MAX_STREAM_CHUNK_LEN;
+    let mut window = 4 * MAX_STREAM_CHUNK_BYTES;
     while window < CLIENT_MAX_STREAM_WINDOW {
         ms += 1;
         window = growth.drain(window as usize, start, at(ms), due);
@@ -441,17 +441,17 @@ fn a_load_doubles_its_window_on_a_round_trip_of_10_ms_at_least_and_stops_at_the_
     let start = Instant::now();
     let mut job = start_job();
     job.rtt_us = 1000;
-    let chunk = vec![0; MAX_STREAM_CHUNK_LEN as usize];
+    let chunk = vec![0; MAX_STREAM_CHUNK_BYTES as usize];
     let head = build_head(FLIGHT1_NAK_FOLLOWS, 0, b"hello", 3 * chunk.len() as u32);
     let mut read = |bytes: &[u8], ms| {
         let now = start + Duration::from_millis(ms);
         assert!(matches!(job.take(bytes, now), JobProgress::Waiting));
         job.read_window(bytes.len(), now)
     };
-    assert_eq!(read(&head, 0), MAX_STREAM_CHUNK_LEN);
+    assert_eq!(read(&head, 0), MAX_STREAM_CHUNK_BYTES);
     // 512 KiB read in 15 ms, past two round trips of 1 ms
-    assert_eq!(read(&chunk, 15), 2 * MAX_STREAM_CHUNK_LEN);
-    assert_eq!(read(&chunk, 16), MAX_STREAM_CHUNK_LEN + 1);
+    assert_eq!(read(&chunk, 15), 2 * MAX_STREAM_CHUNK_BYTES);
+    assert_eq!(read(&chunk, 16), MAX_STREAM_CHUNK_BYTES + 1);
     let mut call = start_call_job(WIRE_OP_QUERY, 1 << 20);
     let header = ResponseHeader {
         body_len_hint: u32::MAX,
@@ -475,12 +475,12 @@ fn a_tcp_load_whose_first_byte_comes_200_ms_after_its_send_doubles_a_window_read
     };
     job.mark_sent(sent, 0, start);
     job.rtt_us = 1000;
-    let chunk = vec![0; MAX_STREAM_CHUNK_LEN as usize];
+    let chunk = vec![0; MAX_STREAM_CHUNK_BYTES as usize];
     let head = build_head(FLIGHT1_NAK_FOLLOWS, 0, b"hello", 4 * chunk.len() as u32);
     assert!(matches!(job.take(&head, at(200)), JobProgress::Waiting));
-    assert_eq!(job.read_window(head.len(), at(200)), MAX_STREAM_CHUNK_LEN);
+    assert_eq!(job.read_window(head.len(), at(200)), MAX_STREAM_CHUNK_BYTES);
     assert!(matches!(job.take(&chunk, at(500)), JobProgress::Waiting));
-    assert_eq!(job.read_window(chunk.len(), at(500)), 2 * MAX_STREAM_CHUNK_LEN);
+    assert_eq!(job.read_window(chunk.len(), at(500)), 2 * MAX_STREAM_CHUNK_BYTES);
 }
 
 fn start_job() -> Job {

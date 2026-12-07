@@ -8,7 +8,7 @@ use std::mem;
 
 use nak_abi::delegation::validate_dns_name;
 use nak_abi::route::{decode_percent, write_percent_encoded};
-use nak_abi::wire::MAX_ROUTE_LEN;
+use nak_abi::wire::MAX_ROUTE_BYTES;
 
 use crate::net::parse_authority;
 
@@ -36,8 +36,10 @@ pub fn parse_external_target(target: &str) -> Result<String, String> {
     } else {
         return Err("has a scheme this Host does not open".to_owned());
     };
-    if url.len() > MAX_ROUTE_LEN {
-        return Err(format!("passes {MAX_ROUTE_LEN} bytes once its characters are escaped"));
+    if url.len() > MAX_ROUTE_BYTES {
+        return Err(format!(
+            "passes {MAX_ROUTE_BYTES} bytes once its characters are escaped"
+        ));
     }
     Ok(url)
 }

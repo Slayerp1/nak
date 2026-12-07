@@ -1,12 +1,12 @@
 use nak_abi::ABI_VERSION;
 use nak_abi::frame::FrameContext;
-use nak_abi::nak_file::{MIN_FRAME_ARENA_SIZE, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SectionLayout};
+use nak_abi::nak_file::{MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES, SectionLayout};
 use nak_abi::queue::{MAX_SQES, Sqe};
 use nak_abi::wire::MAX_SQE_SEND_BYTES_PER_FRAME;
 
 use super::*;
 
-const SECTION_BYTES: u32 = 4 * OS_PAGE_SIZE;
+const SECTION_BYTES: u32 = 4 * OS_PAGE_BYTES;
 const ARENA_ALIGN: usize = 64;
 
 /// The body of the `host_sqe` fuzz target. The input fills the readable sections of a guest and names a list of `Sqe`s
@@ -114,8 +114,8 @@ fn build_header() -> NakHeader {
         code_size: 4,
         rodata_size: SECTION_BYTES,
         data_size: SECTION_BYTES,
-        stack_size: OS_PAGE_SIZE,
-        frame_arena_size: MIN_FRAME_ARENA_SIZE,
+        stack_size: OS_PAGE_BYTES,
+        frame_arena_size: MIN_FRAME_ARENA_BYTES,
         heap_size: SECTION_BYTES,
         ..bytemuck::Zeroable::zeroed()
     }

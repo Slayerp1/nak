@@ -1,18 +1,18 @@
-use nak_abi::wire::{MAX_RESPONSE_LEN, OUTCOME_OK, is_valid_slug};
+use nak_abi::wire::{MAX_RESPONSE_BYTES, OUTCOME_OK, is_valid_slug};
 
 use super::{BodyStep, MAX_READ_LEN, RESPONSE_SIZE, ResponseReader, parse_upstream};
 
 const MAX_READS: usize = 100_000;
 
 /// A response that arrives in pieces of any size asks for 1 to `MAX_READ_LEN` bytes at each read, ends its body at the
-/// length of its hint, and a capped stream stops past `MAX_RESPONSE_LEN`.
+/// length of its hint, and a capped stream stops past `MAX_RESPONSE_BYTES`.
 pub fn play_upstream_response(data: &[u8]) {
     let Some((&mode, rest)) = data.split_first() else {
         return;
     };
     let is_stream = mode & 1 != 0;
     let mut input = rest.iter().copied();
-    let mut reader = ResponseReader::new(MAX_RESPONSE_LEN);
+    let mut reader = ResponseReader::new(MAX_RESPONSE_BYTES);
     let mut head_len = 0;
     let mut hint = 0;
     let mut is_capped = true;
@@ -59,7 +59,7 @@ pub fn play_upstream_response(data: &[u8]) {
                 received += taken as u64;
                 if hint == u32::MAX {
                     assert!(!is_end);
-                    assert!(!is_capped || received <= u64::from(MAX_RESPONSE_LEN));
+                    assert!(!is_capped || received <= u64::from(MAX_RESPONSE_BYTES));
                 } else {
                     assert!(received <= u64::from(hint));
                     assert_eq!(is_end, received == u64::from(hint));

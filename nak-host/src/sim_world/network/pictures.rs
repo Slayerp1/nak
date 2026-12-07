@@ -6,7 +6,7 @@ use super::{Answer, SimNet};
 use crate::net::{CallRequest, CallResult, LoadPayload, LoadResult, PICTURE_BYTES_BUDGET};
 use nak_abi::queue::{CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, SQE_DROP_ERROR_BODY};
 use nak_abi::wire::{
-    MAX_RESPONSE_LEN, MUX_FILE_INITIAL_CREDIT, ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_RESET_OR_TRUNCATED,
+    MAX_RESPONSE_BYTES, MUX_FILE_INITIAL_CREDIT, ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_RESET_OR_TRUNCATED,
     TRANSPORT_ERR_TIMEOUT, WIRE_OP_QUERY,
 };
 use nak_transport::Transport;
@@ -297,7 +297,7 @@ fn build_picture_request(sim: &SimNet, path: &str) -> CallRequest {
         meta: Vec::new(),
         body: Bytes::new(),
         content_type: 0,
-        recv_len: MAX_RESPONSE_LEN,
+        recv_len: MAX_RESPONSE_BYTES,
         timeout: PICTURE_TIMEOUT,
         deadline: sim.now() + PICTURE_TIMEOUT,
     }

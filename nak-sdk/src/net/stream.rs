@@ -2,7 +2,7 @@
 
 use nak_abi::queue::{CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, OP_STREAM_OPEN, OP_STREAM_READ, SQE_QUIC_ONLY, Sqe};
 use nak_abi::wire::{
-    MAX_SQE_RECV_LEN, MAX_STREAM_CHUNK_LEN, TRANSPORT_ERR_OUT_OF_MEMORY, TRANSPORT_ERR_OVERSIZED,
+    MAX_SQE_RECV_BYTES, MAX_STREAM_CHUNK_BYTES, TRANSPORT_ERR_OUT_OF_MEMORY, TRANSPORT_ERR_OVERSIZED,
     TRANSPORT_ERR_RESET_OR_TRUNCATED,
 };
 
@@ -30,7 +30,7 @@ const MSG_PREFIX_LEN: u32 = size_of::<u32>() as u32;
 ///
 /// Once a stream ends or fails, it opens again only when the request changes or after [`Stream::reconnect`] or
 /// [`Stream::close`] is called ahead of `open`. Each `Stream` allocates a 64 KiB heap buffer on first open (or the size
-/// configured with [`Stream::reserve`]). When all 256 handle slots are taken or the heap has no room for that buffer,
+/// configured with [`Stream::set_buffer_bytes`]). When all 256 handle slots are taken or the heap has no room for that buffer,
 /// [`Stream::error`] gives [`TransportError::OutOfMemory`] until [`Stream::reconnect`] or [`Stream::close`].
 pub struct Stream {
     slot: u16,
@@ -87,8 +87,8 @@ impl Stream {
     /// [`Stream::next_chunk`] call yields up to the buffer size (capped at 512 KiB), and [`Stream::next_msg`] accepts
     /// messages up to the buffer size minus their 4-byte length prefix. A stream that ended with
     /// [`TransportError::Oversized`] opens again on the next [`Stream::open`] when the new size is larger.
-    pub fn reserve(&mut self, bytes: u32) {
-        let class = find_class(bytes.clamp(MIN_STREAM_BYTES, MAX_SQE_RECV_LEN)).unwrap_or(0);
+    pub fn set_buffer_bytes(&mut self, bytes: u32) {
+        let class = find_class(bytes.clamp(MIN_STREAM_BYTES, MAX_SQE_RECV_BYTES)).unwrap_or(0);
         self.options = self.options & !OPTION_CLASS | OPTION_RESIZE | (class as u16 + 1);
         let Some(index) = self.find() else {
             return;
@@ -133,7 +133,7 @@ impl Stream {
     /// Yields the next length-prefixed message once (reassembled across chunks) and queues another read once buffered
     /// messages are consumed. Returns `Some(Err(error))` once when the stream fails, ends mid-message
     /// ([`TransportError::ResetOrTruncated`]), or declares a message larger than the buffer allows
-    /// ([`TransportError::Oversized`], which closes the stream until [`Stream::reserve`] raises the buffer). Each message
+    /// ([`TransportError::Oversized`], which closes the stream until [`Stream::set_buffer_bytes`] raises the buffer). Each message
     /// validates UTF-8 for [`Payload::text`] and stays valid through the end of the current `render` frame. Visible Views
     /// may take one message per frame because each message schedules a follow-up frame until `next_msg` returns `None`. A
     /// hidden View wakes immediately for completions while its background CPU budget allows, so draining fast feeds in a
@@ -283,7 +283,7 @@ impl Stream {
             meta_ptr: written.meta_ptr,
             meta_len: written.meta_len,
             recv_ptr: slot.block,
-            recv_len: calculate_class_size(usize::from(slot.class)).min(MAX_STREAM_CHUNK_LEN),
+            recv_len: calculate_class_size(usize::from(slot.class)).min(MAX_STREAM_CHUNK_BYTES),
             ..Sqe::default()
         };
         submit_op(index, &mut slot, sqe, bytes, now);
@@ -389,7 +389,7 @@ fn read_more(ui: &mut Ui, index: usize, slot: &mut Slot) {
         op: OP_STREAM_READ,
         handle: slot.handle,
         recv_ptr: slot.block + held,
-        recv_len: room.min(MAX_STREAM_CHUNK_LEN),
+        recv_len: room.min(MAX_STREAM_CHUNK_BYTES),
         ..Sqe::default()
     };
     submit_op(index, slot, sqe, 0, read_frame_us());

@@ -176,10 +176,10 @@ fn a_new_handle_takes_an_idle_action_ahead_of_an_untaken_result() {
     );
 }
 
-// C10. Catches a stream that ended with `Oversized` and stays ended after `reserve` raised its buffer, which the rustdoc
+// C10. Catches a stream that ended with `Oversized` and stays ended after `set_buffer_bytes` raised its buffer, which the rustdoc
 // of `next_msg` promises opens it again
 #[test]
-fn a_stream_raised_by_reserve_after_oversized_opens_again() {
+fn a_stream_raised_by_set_buffer_bytes_after_oversized_opens_again() {
     let _statics = lock_sdk_statics();
     let net = BoundaryNet::new();
     let mut guest = SdkGuest::new(Some(net.origin()));
@@ -202,7 +202,7 @@ fn a_stream_raised_by_reserve_after_oversized_opens_again() {
     });
     assert_eq!(ended, Some(Err(NetError::Transport(TransportError::Oversized))));
     net.take_sent();
-    stream.reserve(256 * 1024);
+    stream.set_buffer_bytes(256 * 1024);
     guest.run_frame(now, 4 * FRAME_US, |ui| stream.open(ui, "/feed"));
     let opens = net.take_call_tickets();
     assert!(!opens.is_empty(), "{RAISED_STREAM_STAYED_SHUT}");

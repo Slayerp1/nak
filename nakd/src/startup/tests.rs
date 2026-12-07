@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use nak_abi::delegation::{DelegationSan, parse_delegation_cert};
 use nak_abi::nak_file::NakHeader;
-use nak_abi::wire::MAX_SQE_RECV_LEN;
+use nak_abi::wire::MAX_SQE_RECV_BYTES;
 use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex};
 
 use super::*;
@@ -793,13 +793,13 @@ fn an_address_of_a_backend_at_1_of_1_runs_as_many_jobs_of_16_mib_as_the_server_w
         let peer = shared.admit_tcp(IpKey::V4(7), Instant::now()).unwrap();
         let held: Vec<_> = std::iter::from_fn(|| {
             shared
-                .try_acquire_router_job(peer.ip_counters(), MAX_SQE_RECV_LEN as usize)
+                .try_acquire_router_job(peer.ip_counters(), MAX_SQE_RECV_BYTES as usize)
                 .ok()
         })
         .collect();
         (shared.rules().ip_cap >> 20, held.len())
     });
-    let bound = MAX_SQE_RECV_LEN as usize;
+    let bound = MAX_SQE_RECV_BYTES as usize;
     let floor_jobs = MIN_IP_MEMORY / bound;
     let server_jobs = (64 << 20) / 2 / bound;
     assert_eq!(jobs, [(MIN_IP_MEMORY >> 20, floor_jobs), (64, server_jobs)]);

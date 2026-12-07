@@ -10,12 +10,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
 
-use nak_abi::wire::MAX_STREAM_CHUNK_LEN;
+use nak_abi::wire::MAX_STREAM_CHUNK_BYTES;
 
 use crate::core::{Completion, CompletionSender, ExchangeTarget, RESPONSE_CHUNK_SIZE};
 use crate::limits::MemoryGuard;
 
-const MAX_QUEUE_BYTES: usize = MAX_STREAM_CHUNK_LEN as usize;
+const MAX_QUEUE_BYTES: usize = MAX_STREAM_CHUNK_BYTES as usize;
 const MSG_PREFIX_SIZE: usize = size_of::<u32>();
 const COPY_LIMIT: usize = 4 * 1024;
 const MAX_TAIL_LEN: usize = RESPONSE_CHUNK_SIZE;

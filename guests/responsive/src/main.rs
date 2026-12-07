@@ -65,7 +65,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     app.renders += 1;
     // Sync filter before emitting so live filtering below sees the latest keystroke
     frame.sync_text(FILTER, &mut app.filter);
-    if frame.dismissed(MENU_LIST) {
+    if frame.is_dismissed(MENU_LIST) {
         app.menu_open = false;
     }
     apply_click(app, frame.clicked_id());

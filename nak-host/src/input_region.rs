@@ -14,7 +14,7 @@ use nak_abi::event::{
 };
 use nak_abi::frame::{FrameContext, HOST_INPUT_ALIGN, TextSplice, WatchEntry};
 use nak_abi::queue::Cqe;
-use nak_abi::wire::MAX_ROUTE_LEN;
+use nak_abi::wire::MAX_ROUTE_BYTES;
 use nak_ui::TextSpliceInput;
 
 const CQE_BYTES: u32 = size_of::<Cqe>() as u32;
@@ -236,7 +236,7 @@ pub fn write_input_region(
     out: &mut Vec<u8>,
 ) -> bool {
     out.clear();
-    debug_assert!(route.len() <= MAX_ROUTE_LEN, "the route fits its budget");
+    debug_assert!(route.len() <= MAX_ROUTE_BYTES, "the route fits its budget");
     let splice_bytes = splice.map_or(0, |input| calculate_splice_bytes(input.inserted.len()));
     let watch_bytes = WATCH_ENTRY_BYTES * watches.len() as u32;
     let route_bytes = (route.len() as u32).next_multiple_of(HOST_INPUT_ALIGN);
@@ -398,7 +398,7 @@ mod tests {
     use nak_abi::event::{POINTER_ACTION_DOWN, POINTER_BUTTON_PRIMARY};
     use nak_abi::frame::{MAX_HOST_INPUT_DIVISOR, max_watch_entries};
     use nak_abi::key;
-    use nak_abi::nak_file::MIN_FRAME_ARENA_SIZE;
+    use nak_abi::nak_file::MIN_FRAME_ARENA_BYTES;
 
     const ARENA_END: u32 = 0x0010_0000;
     const BUDGET: u32 = 256;
@@ -717,10 +717,10 @@ mod tests {
     // would hold back every event of a frame that pastes.
     #[test]
     fn the_largest_splice_on_the_smallest_arena_leaves_room_for_an_event_and_its_text() {
-        let budget = MIN_FRAME_ARENA_SIZE / MAX_HOST_INPUT_DIVISOR;
-        let watch_count = max_watch_entries(MIN_FRAME_ARENA_SIZE) as usize;
+        let budget = MIN_FRAME_ARENA_BYTES / MAX_HOST_INPUT_DIVISOR;
+        let watch_count = max_watch_entries(MIN_FRAME_ARENA_BYTES) as usize;
         let watches = vec![WatchEntry::default(); watch_count];
-        let route = ["/", &"r".repeat(MAX_ROUTE_LEN - 1)].concat();
+        let route = ["/", &"r".repeat(MAX_ROUTE_BYTES - 1)].concat();
         let max_inserted = calculate_max_inserted(budget, watch_count, route.len());
         let inserted = "p".repeat(max_inserted);
         let splice = TextSpliceInput {

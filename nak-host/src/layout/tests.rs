@@ -27,16 +27,17 @@ use nak_abi::element::{
     BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, EXT_IMAGE_BLOCK_WORDS, EXT_LINK,
     EXT_LINK_BLOCK_WORDS, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS,
     PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP,
-    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, TEXT_INPUT_HEADER_SIZE, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
+    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, TEXT_INPUT_HEADER_BYTES, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ACTIVE_BITS, max_watch_entries};
 use nak_abi::icon;
 use nak_abi::nak_file::{NakHeader, SectionLayout};
 use nak_abi::queue::{
-    MAX_LOG_LEN, OP_ACTION, OP_CANCEL, OP_LOG_ERROR, OP_LOG_WARNING, OP_NAVIGATE_ROUTE, OP_QUERY, OP_SCROLL_INTO_VIEW,
-    OP_STREAM_OPEN, OP_STREAM_READ, SQE_NO_0RTT, SQE_QUIC_ONLY, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe,
+    MAX_LOG_BYTES, OP_ACTION, OP_CANCEL, OP_LOG_ERROR, OP_LOG_WARNING, OP_NAVIGATE_ROUTE, OP_QUERY,
+    OP_SCROLL_INTO_VIEW, OP_STREAM_OPEN, OP_STREAM_READ, SQE_NO_0RTT, SQE_QUIC_ONLY, SQE_REPLACE_ROUTE,
+    SQE_SCROLL_START, Sqe,
 };
-use nak_abi::wire::{MAX_SQE_META_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
+use nak_abi::wire::{MAX_SQE_META_BYTES, MAX_SQE_RECV_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME};
 use nak_ui::{
     BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle,
     MAX_EXT_INDEX_RECORDS, Paint, ScrollAlign, Style, Theme, Tone, Variant, id, item_id, item_index,
@@ -576,7 +577,7 @@ impl TestArena {
 
     pub(crate) fn write_text_input(&mut self, offset: u32, len: u32, bytes: &[u8]) {
         let start = offset as usize;
-        let header_end = start + TEXT_INPUT_HEADER_SIZE;
+        let header_end = start + TEXT_INPUT_HEADER_BYTES;
         let memory = self.as_bytes_mut();
         memory[start..header_end].copy_from_slice(&len.to_le_bytes());
         memory[header_end..header_end + bytes.len()].copy_from_slice(bytes);
@@ -1416,11 +1417,11 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
         (0, |sqe| [sqe.recv_ptr, sqe.recv_len] = [0, 0]),
         (0, |sqe| {
             sqe.meta_ptr = sqe.path_ptr;
-            sqe.meta_len = MAX_SQE_META_LEN as u32 + 1;
+            sqe.meta_len = MAX_SQE_META_BYTES as u32 + 1;
         }),
         (1, |sqe| sqe.flags = SQE_NO_0RTT),
         (1, |sqe| sqe.content_type = 1),
-        (2, |sqe| sqe.recv_len = MAX_SQE_RECV_LEN + 1),
+        (2, |sqe| sqe.recv_len = MAX_SQE_RECV_BYTES + 1),
         (2, |sqe| sqe.handle = 1),
         (3, |sqe| sqe.handle = 0),
         (3, |sqe| sqe.flags = SQE_QUIC_ONLY),
@@ -1431,7 +1432,7 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
         (5, |sqe| sqe.user_data = 1),
         (5, |sqe| sqe.path_ptr = 0),
         (5, |sqe| [sqe.path_ptr, sqe.path_len] = [0, 0]),
-        (5, |sqe| sqe.path_len = MAX_ROUTE_LEN as u32 + 1),
+        (5, |sqe| sqe.path_len = MAX_ROUTE_BYTES as u32 + 1),
         (5, |sqe| sqe.path_ptr = 8),
         (5, |sqe| sqe.flags = SQE_SCROLL_START),
         (6, |sqe| sqe.user_data = DISABLED_ID),
@@ -1440,7 +1441,7 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
         (8, |sqe| sqe.flags = SQE_REPLACE_ROUTE),
         (8, |sqe| sqe.timeout_ms = 1),
         (8, |sqe| [sqe.path_ptr, sqe.path_len] = [0, 0]),
-        (8, |sqe| sqe.path_len = MAX_LOG_LEN as u32 + 1),
+        (8, |sqe| sqe.path_len = MAX_LOG_BYTES as u32 + 1),
     ];
     for (index, refuse) in refused {
         let mut sqes = valid;
@@ -1683,7 +1684,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         ext_idx: 1,
         ..text(layout.rodata_offset, pixel_bytes)
     };
-    let mut pictures = vec![picture; (MAX_FRAME_ARENA_SIZE / pixel_bytes) as usize];
+    let mut pictures = vec![picture; (MAX_FRAME_ARENA_BYTES / pixel_bytes) as usize];
     pictures[1..].iter_mut().for_each(|element| element.parent_idx = 0);
     assert_eq!(
         arena.capture(&mut solver, &pictures, record_bytes),
@@ -2362,7 +2363,7 @@ fn pass0_cuts_a_long_title_on_a_character_and_leaves_out_what_a_title_never_hold
     let mut solver = LayoutSolver::new();
     let long = |head: &str, tail: &[u8]| [head.as_bytes(), tail].concat();
     let cut_in_beta = long(&"a".repeat(127), "βcc".as_bytes());
-    let bad_after_cut = long(&"a".repeat(MAX_TITLE_SIZE), &[0xFF; 8]);
+    let bad_after_cut = long(&"a".repeat(MAX_TITLE_BYTES), &[0xFF; 8]);
     let bad_before_cut = long(&"a".repeat(10), &[0xFF; 150]);
     let accepted: [(&str, &[u8], &str); 6] = [
         ("a short title", b"E1M1: Hangar", "E1M1: Hangar"),
@@ -2376,7 +2377,7 @@ fn pass0_cuts_a_long_title_on_a_character_and_leaves_out_what_a_title_never_hold
         (
             "invalid bytes after the cut",
             &bad_after_cut,
-            &"a".repeat(MAX_TITLE_SIZE),
+            &"a".repeat(MAX_TITLE_BYTES),
         ),
         ("nothing a title holds", "\u{202E}\u{F0000}".as_bytes(), ""),
     ];
@@ -5835,13 +5836,13 @@ fn the_leaves_of_one_path_share_one_slot() {
 
 // Catches refused paths that fail the frame, which stops the View for everyone who sees a name a server hands out,
 // refused paths of one kind that take a slot each, the bytes of a path that is not UTF-8 left in the text, and a path
-// past `MAX_ROUTE_LEN` outside the memory of the guest that takes a slot.
+// past `MAX_ROUTE_BYTES` outside the memory of the guest that takes a slot.
 #[test]
 fn refused_paths_share_one_broken_slot_per_kind_without_failing_the_frame() {
     let mut arena = TestArena::new();
     let rodata = arena.layout.rodata_offset;
     let heap = arena.layout.heap_offset;
-    let too_long = vec![b'/'; MAX_ROUTE_LEN + 2];
+    let too_long = vec![b'/'; MAX_ROUTE_BYTES + 2];
     arena.write_bytes(heap, &too_long);
     arena.write_bytes(rodata, b"/\xFF.png");
     let table_bytes = arena.write_ext_table(&PATH_RECORD);
@@ -5884,8 +5885,8 @@ fn refused_paths_share_one_broken_slot_per_kind_without_failing_the_frame() {
 // leaf past `MAX_TEXT_BYTES`, and leaves of one path at one offset that copy its bytes each.
 #[test]
 fn copies_of_paths_that_leave_the_text_count_against_the_text_of_a_frame() {
-    let len = MAX_ROUTE_LEN as u32;
-    let leaves = (MAX_TEXT_BYTES / MAX_ROUTE_LEN) as u32 + 1;
+    let len = MAX_ROUTE_BYTES as u32;
+    let leaves = (MAX_TEXT_BYTES / MAX_ROUTE_BYTES) as u32 + 1;
     let path_bytes = leaves + len;
     let mut arena = TestArena::new();
     let table_bytes = arena.write_ext_table(&PATH_RECORD);
@@ -5909,7 +5910,7 @@ fn copies_of_paths_that_leave_the_text_count_against_the_text_of_a_frame() {
     }
     arena.capture(&mut solver, &build_frame(0), frame_bytes).unwrap();
     assert_eq!(solver.path_pictures().count(), 1);
-    assert_eq!(solver.frame.text_scratch.len(), MAX_ROUTE_LEN);
+    assert_eq!(solver.frame.text_scratch.len(), MAX_ROUTE_BYTES);
 }
 
 // Catches the paths of a failed frame kept for the Host to fetch, and a frame that reads the path of the frame before in
@@ -6624,8 +6625,8 @@ fn a_button_keeps_the_size_of_its_ready_state_while_busy_and_after_success() {
         ui.container(Style::new().col().gap(4), |ui| {
             for variant in [Variant::Primary, Variant::Secondary, Variant::Ghost] {
                 for state in states {
-                    ui.button_state(CARD_BUTTON, "Save changes", variant, state);
-                    ui.icon_button_state(CARD_BUTTON, icon::PLUS, variant, state);
+                    ui.button_with_state(CARD_BUTTON, "Save changes", variant, state);
+                    ui.icon_button_with_state(CARD_BUTTON, icon::PLUS, variant, state);
                 }
             }
         });
@@ -6669,8 +6670,8 @@ fn disabled_controls_show_not_allowed_and_busy_buttons_and_sliders_show_the_arro
             ui.slider(DISABLED_ID, 500);
             ui.disclosure(DISABLED_ID, "off", false, |_| {});
             ui.link(DISABLED_ID, "off");
-            ui.button_state(CARD_BUTTON, "busy", Variant::Primary, ButtonState::Busy);
-            ui.button_state(CARD_BUTTON, "done", Variant::Primary, ButtonState::Success);
+            ui.button_with_state(CARD_BUTTON, "busy", Variant::Primary, ButtonState::Busy);
+            ui.button_with_state(CARD_BUTTON, "done", Variant::Primary, ButtonState::Success);
         });
         ui.slider(SLIDER, 500);
     });
@@ -7430,7 +7431,7 @@ fn a_selection_across_links_copies_their_text() {
 }
 
 // Catches a link of the Host that loses its target, an invalid target that fails the frame where it keeps the View, a
-// target past `MAX_ROUTE_LEN` from `nak-ui` taken as valid, and a link block on an element other than a link of the Host
+// target past `MAX_ROUTE_BYTES` from `nak-ui` taken as valid, and a link block on an element other than a link of the Host
 // kept as a link, a link that does not take the pointer among them.
 #[test]
 fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_failing_the_frame() {
@@ -7438,7 +7439,7 @@ fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_faili
     let rodata = arena.layout.rodata_offset;
     arena.write_bytes(rodata, b"/gallery\xFF\xFE");
     let block = |offset: u32, len: u32| [EXT_MORE, EXT_LINK, offset, len];
-    let past = MAX_ROUTE_LEN as u32 + 1;
+    let past = MAX_ROUTE_BYTES as u32 + 1;
     let table = [block(rodata, 8), block(0, 0), block(0, past), block(rodata + 8, 2)].concat();
     let table_bytes = arena.write_ext_table(&table);
     let element = |id: u64, role: u8, record: u32| UiElement {
@@ -7486,7 +7487,7 @@ fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_faili
     );
 
     let mut ui = solver.begin_host_frame(0);
-    ui.link_to(id("long"), "Long", &"a".repeat(MAX_ROUTE_LEN + 1));
+    ui.link_to(id("long"), "Long", &"a".repeat(MAX_ROUTE_BYTES + 1));
     let long = find_element(&solver, id("long"));
     assert_eq!(solver.find_link(long), invalid(InvalidTarget::TooLong));
 }
@@ -7497,10 +7498,10 @@ fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_faili
 fn pass0_reads_only_the_range_of_another_element_and_counts_a_dropped_target_against_the_text_budget() {
     let mut arena = TestArena::new();
     let rodata = arena.layout.rodata_offset;
-    let len = MAX_ROUTE_LEN as u32;
-    arena.write_bytes(rodata, &[0xFF; MAX_ROUTE_LEN]);
+    let len = MAX_ROUTE_BYTES as u32;
+    arena.write_bytes(rodata, &[0xFF; MAX_ROUTE_BYTES]);
     let table_bytes = arena.write_ext_table(&[EXT_MORE, EXT_LINK, rodata, len]);
-    let links = MAX_FRAME_ARENA_SIZE / len + 1;
+    let links = MAX_FRAME_ARENA_BYTES / len + 1;
     let elements = |role: u8, count: u32| {
         let root = UiElement {
             parent_idx: u32::MAX,
@@ -13824,7 +13825,7 @@ fn write_nested_rows(solver: &mut LayoutSolver, levels: usize, is_blocked: bool)
             text_color: HOST_TEXT_COLOR,
             ..UiElement::default()
         };
-        sink.write_text(&mut text, "shrinkable");
+        sink.borrow_text(&mut text, "shrinkable");
         sink.write_element(text);
         parent = row;
         if is_blocked {

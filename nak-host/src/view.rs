@@ -48,9 +48,9 @@ use image_decodes::{DecodeRequest, ImageDecodes};
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_HIDDEN, FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_SHOWN,
     FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE,
-    FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, MAX_HOLD_US, TextSplice, WatchEntry,
+    FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, MAX_HOLD_US, TextSplice, WatchEntry,
 };
-use nak_abi::nak_file::{MAX_IMAGE_SIZE, NAK_FILE_SUFFIX, NakHeader};
+use nak_abi::nak_file::{MAX_IMAGE_BYTES, NAK_FILE_SUFFIX, NakHeader};
 use nak_abi::queue::{OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe};
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::route::split_route;
@@ -557,11 +557,11 @@ impl View {
     }
 
     // @INVARIANT Input capture requires both the on-screen frame and the guest's latest frame to set
-    // `FRAME_OUTPUT_WANTS_CAPTURE`, so a held frame that drops capture releases immediately without entering a capture
+    // `FRAME_OUTPUT_REQUEST_CAPTURE`, so a held frame that drops capture releases immediately without entering a capture
     // requested only by an unpresented held frame
     pub fn wants_capture(&self) -> bool {
         let flags = self.output_flags & self.solver.output_flags();
-        self.is_running() && flags & FRAME_OUTPUT_WANTS_CAPTURE != 0
+        self.is_running() && flags & FRAME_OUTPUT_REQUEST_CAPTURE != 0
     }
 
     /// Whether the last frame of the guest read a hover, so a change of the element under the pointer renders it again.
@@ -4124,10 +4124,10 @@ fn read_image_file(path: &Path) -> Result<Vec<u8>, LoadError> {
     let file = File::open(path).map_err(cannot_read)?;
     let mut image = Vec::new();
     (&file)
-        .take(MAX_IMAGE_SIZE + 1)
+        .take(MAX_IMAGE_BYTES + 1)
         .read_to_end(&mut image)
         .map_err(cannot_read)?;
-    if image.len() as u64 > MAX_IMAGE_SIZE {
+    if image.len() as u64 > MAX_IMAGE_BYTES {
         let size = file.metadata().map_err(cannot_read)?.len();
         return Err(LoadError::TooLarge(size));
     }

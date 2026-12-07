@@ -2,7 +2,7 @@ use bytemuck::Zeroable;
 use ed25519_dalek::{Signer, SigningKey};
 
 use nak_abi::nak_file::{TLV_TAG_KEY_CHAIN, parse_trailing_tlv};
-use nak_abi::rotation::{MAX_KEY_ROTATIONS, ROTATION_LINK_SIZE, format_rotation_message};
+use nak_abi::rotation::{MAX_KEY_ROTATIONS, ROTATION_LINK_BYTES, format_rotation_message};
 use nak_pack::{build_delegation_with_chain, derive_pubkey};
 
 use super::*;
@@ -65,9 +65,9 @@ fn a_key_chain_of_1_and_of_the_most_links_passes_and_every_broken_chain_fails() 
     let mut flipped = chain.clone();
     *flipped.last_mut().unwrap() ^= 1;
     let mut swapped = chain.clone();
-    let (first, second) = swapped[32..].split_at_mut(ROTATION_LINK_SIZE);
+    let (first, second) = swapped[32..].split_at_mut(ROTATION_LINK_BYTES);
     first.swap_with_slice(second);
-    let after_another_genesis = [&chain[32..64], &chain[32 + ROTATION_LINK_SIZE..]].concat();
+    let after_another_genesis = [&chain[32..64], &chain[32 + ROTATION_LINK_BYTES..]].concat();
     let repeated = build_chain(&[seeds[0], seeds[1], seeds[0]]);
     let too_many_links = build_chain(&seeds);
     let rows = [
@@ -168,13 +168,13 @@ fn build_key_chain_record(chain: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-fn build_signed_header(seed: &[u8; 32], trailing_tlv: &[u8]) -> (NakHeader, [u8; PAYLOAD_HASH_SIZE]) {
-    let payload_hash = [0x07; PAYLOAD_HASH_SIZE];
+fn build_signed_header(seed: &[u8; 32], trailing_tlv: &[u8]) -> (NakHeader, [u8; PAYLOAD_HASH_BYTES]) {
+    let payload_hash = [0x07; PAYLOAD_HASH_BYTES];
     let mut header = NakHeader::zeroed();
     header.pubkey = derive_pubkey(seed);
     let message = [
         SIG_DOMAIN.as_slice(),
-        &bytemuck::bytes_of(&header)[..SIGNED_HEADER_SIZE],
+        &bytemuck::bytes_of(&header)[..SIGNED_HEADER_BYTES],
         &payload_hash,
         trailing_tlv,
     ]

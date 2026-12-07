@@ -9,7 +9,7 @@ use quinn_proto::{
     BloomTokenLog, ClientConfig, IdleTimeout, ServerConfig, TokenLog, TokenReuseError, TransportConfig, VarInt,
 };
 
-use nak_abi::wire::{MAX_STREAM_CHUNK_LEN, MUX_INITIAL_REQ_STREAM_CREDIT, MUX_MAX_STREAMS};
+use nak_abi::wire::{MAX_STREAM_CHUNK_BYTES, MUX_INITIAL_REQ_STREAM_CREDIT, MUX_MAX_STREAMS};
 
 use crate::{Clock, IDLE_TIMEOUT, ServerSessionStore, build_client_quic_tls_config, build_server_quic_tls_config};
 
@@ -87,7 +87,7 @@ fn wrap_client_tls(tls: Arc<rustls::ClientConfig>) -> ClientConfig {
     transport
         // Keep the connection window open so an unread stream in one View cannot stall other Views on the same origin
         .receive_window(VarInt::MAX)
-        .stream_receive_window(VarInt::from_u32(MAX_STREAM_CHUNK_LEN))
+        .stream_receive_window(VarInt::from_u32(MAX_STREAM_CHUNK_BYTES))
         .send_window(CLIENT_SEND_WINDOW)
         .max_concurrent_bidi_streams(VarInt::from_u32(0))
         .max_concurrent_uni_streams(VarInt::from_u32(0))

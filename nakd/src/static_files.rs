@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use bytes::Bytes;
 
-use nak_abi::wire::{CONTENT_BYTES, MAX_RESPONSE_LEN, OUTCOME_OK, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED};
+use nak_abi::wire::{CONTENT_BYTES, MAX_RESPONSE_BYTES, OUTCOME_OK, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED};
 
 use crate::catalog::is_windows_device_name;
 use crate::core::{BodyOutcome, Completion, ExchangeTarget, RequestHead};
@@ -129,7 +129,7 @@ impl StaticDir {
         #[cfg(unix)]
         let startup_key_inode = fs::metadata(&excluded_key).ok().map(|meta| (meta.dev(), meta.ino()));
         Self {
-            max_file_len: MAX_RESPONSE_LEN,
+            max_file_len: MAX_RESPONSE_BYTES,
             files_dir,
             excluded_key,
             hidden_folders,

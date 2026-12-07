@@ -12,10 +12,10 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
 use nak_abi::nak_file::{
-    MAX_IMAGE_SIZE, MAX_SYM_SIZE, NAK_FILE_SUFFIX, NakHeader, SYM_FILE_SUFFIX, parse_nak_envelope, strip_sym_tag,
+    MAX_IMAGE_BYTES, MAX_SYM_BYTES, NAK_FILE_SUFFIX, NakHeader, SYM_FILE_SUFFIX, parse_nak_envelope, strip_sym_tag,
 };
 use nak_abi::rotation::PublisherIdentity;
-use nak_abi::wire::{MAX_CATALOG_SIZE, is_valid_slug};
+use nak_abi::wire::{MAX_CATALOG_BYTES, is_valid_slug};
 use nak_transport::{ManifestCheckError, verify_signed_manifest};
 
 const ROOT_STEM: &str = "index";
@@ -178,9 +178,9 @@ impl Catalog {
             body.extend_from_slice(app.app.slug.as_bytes());
             body.extend_from_slice(tlv);
         }
-        if body.len() > MAX_CATALOG_SIZE {
+        if body.len() > MAX_CATALOG_BYTES {
             return Err(format!(
-                "app catalog is {} bytes, exceeding the {MAX_CATALOG_SIZE}-byte limit",
+                "app catalog is {} bytes, exceeding the {MAX_CATALOG_BYTES}-byte limit",
                 body.len()
             ));
         }
@@ -241,9 +241,9 @@ struct LoadedApp {
 
 fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<LoadedApp, String> {
     let size = fs::metadata(path).map_err(|error| error.to_string())?.len();
-    if size > MAX_IMAGE_SIZE {
+    if size > MAX_IMAGE_BYTES {
         return Err(format!(
-            "file is {size} B, exceeding the {MAX_IMAGE_SIZE} B image limit"
+            "file is {size} B, exceeding the {MAX_IMAGE_BYTES} B image limit"
         ));
     }
     let image = fs::read(path).map_err(|error| error.to_string())?;
@@ -298,10 +298,10 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
 fn read_symbol_table(path: &Path, signature: &[u8; 64]) -> Result<Vec<u8>, String> {
     let mut table = Vec::new();
     File::open(path)
-        .and_then(|file| file.take(MAX_SYM_SIZE + 1).read_to_end(&mut table))
+        .and_then(|file| file.take(MAX_SYM_BYTES + 1).read_to_end(&mut table))
         .map_err(|error| error.to_string())?;
-    if table.len() as u64 > MAX_SYM_SIZE {
-        return Err(format!("exceeds the {MAX_SYM_SIZE} B symbol table limit"));
+    if table.len() as u64 > MAX_SYM_BYTES {
+        return Err(format!("exceeds the {MAX_SYM_BYTES} B symbol table limit"));
     }
     if strip_sym_tag(&table, signature).is_none() {
         return Err("missing or mismatched build signature tag".to_owned());

@@ -1,7 +1,7 @@
 //! Imperative [`Action`] handle that sends state-changing requests and delivers each completion once.
 
 use nak_abi::queue::{CQE_OUTCOME_OK, OP_ACTION, SQE_QUIC_ONLY, Sqe};
-use nak_abi::wire::{MAX_SQE_RECV_LEN, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_OUT_OF_MEMORY};
+use nak_abi::wire::{MAX_SQE_RECV_BYTES, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_OUT_OF_MEMORY};
 use nak_ui::ButtonState;
 
 use super::blocks::{calculate_class_size, find_class, fits_class};
@@ -62,9 +62,9 @@ impl Action {
 
     /// Sets the receive buffer size up to 16 MiB (default 32 KiB), or `0` to send without a receive buffer when the
     /// response body is ignored (`Action` does not automatically resend on `Oversized`).
-    pub fn reserve(&mut self, bytes: u32) {
+    pub fn set_buffer_bytes(&mut self, bytes: u32) {
         self.options &= !(OPTION_CLASS | OPTION_NO_BLOCK);
-        self.options |= match find_class(bytes.min(MAX_SQE_RECV_LEN)) {
+        self.options |= match find_class(bytes.min(MAX_SQE_RECV_BYTES)) {
             _ if bytes == 0 => OPTION_NO_BLOCK,
             Some(class) => class as u16 + 1,
             None => 0,
@@ -124,7 +124,7 @@ impl Action {
         (slot.state == STATE_ENDED).then(|| read_payload(&slot, HOLDS_ERROR_BODY))?
     }
 
-    /// Computes the [`ButtonState`] for `Ui::button_state` (`Busy` after 150 ms in flight, `Success` for 1.5 s after
+    /// Computes the [`ButtonState`] for `Ui::button_with_state` (`Busy` after 150 ms in flight, `Success` for 1.5 s after
     /// an `Ok` response, and `Ready` otherwise) and schedules each timed transition on `ui`.
     pub fn button_state(&self, ui: &mut Ui) -> ButtonState {
         let Some(index) = self.find() else {
@@ -214,7 +214,7 @@ impl Action {
             0
         } else if !copies {
             find_address(body.as_ptr())
-        } else if let Some(send_ptr) = sink.push_raw_down(body) {
+        } else if let Some(send_ptr) = sink.write_raw_down(body) {
             send_ptr
         } else {
             sink.rewind(high);

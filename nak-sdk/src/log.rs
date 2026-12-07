@@ -2,7 +2,7 @@
 //!
 //! [`info`], [`warn`] and [`error`] take a `&str`, and the [`info!`](crate::info), [`warn!`](crate::warn) and
 //! [`error!`](crate::error) macros take the arguments of `format!`. Each call copies its text, so the text may live on
-//! the stack. A frame holds up to 32 lines and 8 KB of text, a line holds up to `MAX_LOG_LEN` bytes and is cut at a
+//! the stack. A frame holds up to 32 lines and 8 KB of text, a line holds up to `MAX_LOG_BYTES` bytes and is cut at a
 //! character boundary past that, and an empty line is skipped. Lines past those limits are dropped, a log call made
 //! while the arguments of another one are formatted is dropped too, and the frame ends with a warning that counts them.
 //! The Host turns control, BiDi, separator, private-use, and invisible formatting characters into spaces.
@@ -15,10 +15,10 @@ use core::mem;
 use core::ptr;
 
 use nak_abi::frame::FrameContext;
-use nak_abi::queue::{MAX_LOG_LEN, Sqe};
+use nak_abi::queue::{MAX_LOG_BYTES, Sqe};
 #[doc(hidden)]
 pub use nak_abi::queue::{OP_LOG_ERROR, OP_LOG_INFO, OP_LOG_WARNING};
-use nak_abi::wire::MAX_ROUTE_LEN;
+use nak_abi::wire::MAX_ROUTE_BYTES;
 use nak_ui::U32_DIGITS;
 
 use crate::net;
@@ -121,7 +121,7 @@ pub(crate) fn warn_refused_route(len: usize) {
         line.push("skipped a route of ");
         line.push_u32(len as u32);
         line.push(" bytes, outside 1 to ");
-        line.push_u32(MAX_ROUTE_LEN as u32);
+        line.push_u32(MAX_ROUTE_BYTES as u32);
         line.push(" bytes");
     });
 }
@@ -149,7 +149,7 @@ fn write_line(op: u16, write: impl FnOnce(&mut LineWriter)) {
         let is_nested = (&raw const IS_WRITING).read();
         let has_place = !is_nested && lines < MAX_LOG_LINES && net::count_log_places() > 0;
         let cap = if has_place {
-            MAX_LOG_LEN.min(LOG_TEXT_LEN - used)
+            MAX_LOG_BYTES.min(LOG_TEXT_LEN - used)
         } else {
             0
         };
@@ -166,7 +166,7 @@ fn write_line(op: u16, write: impl FnOnce(&mut LineWriter)) {
         if has_place {
             (&raw mut IS_WRITING).write(false);
         }
-        if line.is_cut && cap < MAX_LOG_LEN {
+        if line.is_cut && cap < MAX_LOG_BYTES {
             (&raw mut LOG_DROPPED).write((&raw const LOG_DROPPED).read().saturating_add(1));
             net::arm_frame_hooks();
             return;

@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use nak_abi::delegation::DelegationSan;
 use nak_abi::wire::{
-    ERR_CANCELLED, MAX_RESPONSE_LEN, MAX_SLUG_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_LEN, MUX_KIND_CREDIT,
-    MUX_KIND_DATA, MUX_KIND_HEADERS, MUX_MAX_DATA_PAYLOAD, MUX_MAX_STREAMS, MuxFrameHeader, TRANSPORT_ERR_OVERSIZED,
-    WIRE_OP_STREAM,
+    ERR_CANCELLED, MAX_RESPONSE_BYTES, MAX_SLUG_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_BYTES,
+    MUX_KIND_CREDIT, MUX_KIND_DATA, MUX_KIND_HEADERS, MUX_MAX_DATA_PAYLOAD, MUX_MAX_STREAMS, MuxFrameHeader,
+    TRANSPORT_ERR_OVERSIZED, WIRE_OP_STREAM,
 };
 use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::MIN_SERVER_SEND_WINDOW;
@@ -80,11 +80,11 @@ fn cross_endpoint_zero_rtt_ticket_replay_is_rejected_on_the_second_core() {
 #[test]
 fn unread_128_stream_request_stall_stays_within_the_stream_windows_while_honest_clients_succeed() {
     // 128-stream 8,271-byte incomplete-header stall on QUIC and TCP holds one stream window per stream
-    let max_meta = build_meta(b"k", &vec![b'v'; MAX_SQE_META_LEN - 5]);
+    let max_meta = build_meta(b"k", &vec![b'v'; MAX_SQE_META_BYTES - 5]);
     let full_max_head = build_request(
         WIRE_OP_QUERY,
-        &[b's'; MAX_SLUG_LEN],
-        &[b'/'; MAX_ROUTE_LEN],
+        &[b's'; MAX_SLUG_BYTES],
+        &[b'/'; MAX_ROUTE_BYTES],
         &max_meta,
         0,
     );
@@ -375,8 +375,8 @@ fn global_memory_cap_pauses_the_tcp_credit_and_recovers_without_deadlock() {
     assert!(tcp_harness.core.shared().is_over_memory_cap());
 
     // A waiting TCP client opens the most streams of a connection with the largest heads while server credit is paused
-    let path = [b"/".as_slice(), &[b'p'; MAX_ROUTE_LEN - 1]].concat();
-    let meta = build_meta(b"k", &vec![b'v'; MAX_SQE_META_LEN - 5]);
+    let path = [b"/".as_slice(), &[b'p'; MAX_ROUTE_BYTES - 1]].concat();
+    let meta = build_meta(b"k", &vec![b'v'; MAX_SQE_META_BYTES - 5]);
     let big_req = build_request(WIRE_OP_QUERY, b"", &path, &meta, 0);
     let count = MUX_MAX_STREAMS;
     let waiter_streams: Vec<u32> = (0..count)
@@ -953,7 +953,7 @@ fn static_dir_four_layer_path_and_key_hardening_rejects_traversal_devices_symlin
     };
     let keys_unused = TempDir::create("static-hardening-unused");
     let mut harness = Harness::from_options(dir, keys_unused, &options, index, Router::new());
-    assert_eq!(harness.static_dir.max_file_len, MAX_RESPONSE_LEN);
+    assert_eq!(harness.static_dir.max_file_len, MAX_RESPONSE_BYTES);
     harness.static_dir = Arc::new(harness.static_dir.with_max_file_len(TEST_STATIC_CAP));
 
     let guard_ok = harness.core.shared().try_acquire_file(None).unwrap();
@@ -1453,12 +1453,12 @@ fn a_router_stream_stalled_past_its_queue_is_reset_busy_at_the_idle_timeout_and_
                 break;
             }
             assert!(
-                pushed <= 4 * MAX_STREAM_CHUNK_LEN as usize,
+                pushed <= 4 * MAX_STREAM_CHUNK_BYTES as usize,
                 "{transport:?} the client window does not fill"
             );
         }
         assert!(
-            pushed >= 2 * MAX_STREAM_CHUNK_LEN as usize,
+            pushed >= 2 * MAX_STREAM_CHUNK_BYTES as usize,
             "{transport:?} the window and the queue hold {pushed} bytes"
         );
         let count_open_exchanges = |harness: &Harness, client: &Client| match &client.link {
@@ -3011,7 +3011,7 @@ fn a_peer_that_stops_acknowledging_catalog_replies_past_2_mib_is_charged_their_p
         let records = (cwnd - MIN_SERVER_SEND_WINDOW as usize) / 1200 * 208;
 
         let step = if raises_with_stop {
-            MAX_STREAM_CHUNK_LEN as usize
+            MAX_STREAM_CHUNK_BYTES as usize
         } else {
             LARGE_IMAGE_CODE_LEN
         };

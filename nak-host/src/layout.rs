@@ -57,9 +57,9 @@ use nak_abi::frame::{
     is_in_valid_range, max_watch_entries,
 };
 use nak_abi::icon;
-use nak_abi::nak_file::{MAX_FRAME_ARENA_SIZE, MAX_TITLE_SIZE, is_forbidden_metadata_char};
+use nak_abi::nak_file::{MAX_FRAME_ARENA_BYTES, MAX_TITLE_BYTES, is_forbidden_metadata_char};
 use nak_abi::queue::MAX_SQES;
-use nak_abi::wire::{MAX_ROUTE_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
+use nak_abi::wire::{MAX_ROUTE_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME};
 use nak_ui::{ElementSink, ExtIndex, HostSink, SELECTION_COLOR, TextPart, Theme, Ui};
 use scroll::{CLOSES_ALL, OpenScroll};
 #[cfg(test)]
@@ -177,9 +177,9 @@ const EXT_COMPONENTS: u32 = EXT_HOVER_PAINT
     | EXT_BORDER_SIDES_MASK
     | EXT_MORE;
 const OFFSET_PERMILLE_BITS: u32 = EXT_OFFSET_X_PERMILLE | EXT_OFFSET_Y_PERMILLE;
-// @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of text, so a `.nak` that aliases
+// @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_BYTES` bytes of text, so a `.nak` that aliases
 // 10,000 elements onto one multi-MB string cannot turn Passes 1, 3 and 4 into gigabytes of glyph work.
-const MAX_TEXT_BYTES: usize = MAX_FRAME_ARENA_SIZE as usize;
+const MAX_TEXT_BYTES: usize = MAX_FRAME_ARENA_BYTES as usize;
 // The bound of every size and position the solver stores. Three of them and the paddings of an element add up inside
 // `i32`, and the page of 10,000 dashboard cards is 604,570 px
 const MAX_PX: i32 = 1 << 29;
@@ -210,11 +210,11 @@ const NO_SIZE_BOUNDS: SizeBounds = SizeBounds {
     max_h: i64::MAX,
 };
 const _: () = assert!(
-    (MAX_FRAME_ARENA_SIZE as i64) * (i32::MAX as i64) < i64::MAX / 4,
+    (MAX_FRAME_ARENA_BYTES as i64) * (i32::MAX as i64) < i64::MAX / 4,
     "the widest text a frame can hold stays far below i64::MAX in 26.6 units"
 );
 const _: () = assert!(
-    (MAX_FRAME_ARENA_SIZE as i64 / size_of::<UiElement>() as i64) * (i32::MAX as i64) < i64::MAX / 4,
+    (MAX_FRAME_ARENA_BYTES as i64 / size_of::<UiElement>() as i64) * (i32::MAX as i64) < i64::MAX / 4,
     "the stored sizes of all the elements a frame can hold add up far below i64::MAX"
 );
 const _: () = assert!(
@@ -550,7 +550,7 @@ impl fmt::Display for LayoutError {
             ),
             Self::PixelScratchOverflow => write!(
                 f,
-                "the pixels of the frame pass the limit of {MAX_FRAME_ARENA_SIZE} bytes"
+                "the pixels of the frame pass the limit of {MAX_FRAME_ARENA_BYTES} bytes"
             ),
             Self::EncodedImageOutOfBounds { index, offset, len } => write!(
                 f,
@@ -870,7 +870,7 @@ impl fmt::Display for InvalidTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => f.write_str("the target is empty"),
-            Self::TooLong => write!(f, "the target exceeds {MAX_ROUTE_LEN} bytes"),
+            Self::TooLong => write!(f, "the target exceeds {MAX_ROUTE_BYTES} bytes"),
             Self::NotUtf8 => f.write_str("the target is not valid UTF-8"),
         }
     }
@@ -6087,7 +6087,7 @@ impl ElementSink for &mut LayoutSolver {
         (elem.parent_idx, elem.layout_flags)
     }
 
-    fn write_text(&mut self, element: &mut UiElement, text: &str) -> bool {
+    fn borrow_text(&mut self, element: &mut UiElement, text: &str) -> bool {
         element.text_offset = self.frame.text_scratch.len() as u32;
         element.text_len = text.len() as u32;
         self.frame.text_scratch.push_str(text);
@@ -6121,7 +6121,7 @@ impl ElementSink for &mut LayoutSolver {
         true
     }
 
-    fn write_picture(&mut self, _element: &mut UiElement, _bytes: &[u8]) -> bool {
+    fn borrow_picture(&mut self, _element: &mut UiElement, _bytes: &[u8]) -> bool {
         true
     }
 
@@ -7198,8 +7198,8 @@ impl Pass0Visitor<'_> {
     }
 
     // @SECURITY A slice outside the memory of the guest fails the frame as the slice of a file does, while a path that is
-    // empty, past `MAX_ROUTE_LEN` or not UTF-8 takes the broken slot its kind shares, since a path is often built from what
-    // a server hands out. A path past `MAX_ROUTE_LEN` is checked without a copy, and a copy of a path the frame holds counts
+    // empty, past `MAX_ROUTE_BYTES` or not UTF-8 takes the broken slot its kind shares, since a path is often built from what
+    // a server hands out. A path past `MAX_ROUTE_BYTES` is checked without a copy, and a copy of a path the frame holds counts
     // as dropped, so a path or a link copies only while the kept text and the dropped copies stay under `MAX_TEXT_BYTES`
     #[cold]
     #[inline(never)]
@@ -7285,13 +7285,13 @@ impl Pass0Visitor<'_> {
             return Err(LayoutError::from_pixels_element(index, size_word, offset, len));
         }
         let start = self.rgba_scratch.len();
-        // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of pixels, so a `.nak` that
+        // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_BYTES` bytes of pixels, so a `.nak` that
         // aliases 10,000 elements onto one 4 MB buffer cannot turn Pass 0 into gigabytes of memcpy.
         let copied = arena.append_slice(
             offset,
             len,
             self.readable_tail,
-            MAX_FRAME_ARENA_SIZE as usize,
+            MAX_FRAME_ARENA_BYTES as usize,
             self.rgba_scratch,
         );
         match copied {
@@ -7439,7 +7439,7 @@ fn capture_title(
         cold_path();
         return Err(LayoutError::TitleOutOfBounds { offset, len });
     }
-    let mut bytes = [0; MAX_TITLE_SIZE];
+    let mut bytes = [0; MAX_TITLE_BYTES];
     let Some(copied) = arena.read_prefix(offset, len, readable_tail, &mut bytes) else {
         cold_path();
         return Err(LayoutError::TitleOutOfBounds { offset, len });
@@ -7603,7 +7603,7 @@ const fn takes_pointer(elem: &UiElement) -> bool {
 fn find_invalid_target_len(len: u32) -> Option<InvalidTarget> {
     match len {
         0 => Some(InvalidTarget::Empty),
-        len if len as usize > MAX_ROUTE_LEN => Some(InvalidTarget::TooLong),
+        len if len as usize > MAX_ROUTE_BYTES => Some(InvalidTarget::TooLong),
         _ => None,
     }
 }

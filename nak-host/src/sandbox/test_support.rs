@@ -21,7 +21,7 @@ use nak_abi::frame::{
     FRAME_OUTPUT_REQUEST_REDRAW, FrameContext,
 };
 use nak_abi::nak_file::{
-    MIN_FRAME_ARENA_SIZE, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SectionLayout,
+    MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES, SIG_DOMAIN, SIGNED_HEADER_BYTES, SectionLayout,
     TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE,
 };
 use nak_abi::queue::{OP_CANCEL, OP_LOG_ERROR, OP_LOG_INFO, OP_LOG_WARNING, OP_NAVIGATE_ROUTE, OP_QUERY, Sqe};
@@ -122,8 +122,8 @@ pub(crate) fn test_header(code_size: u32, rodata_size: u32, data_size: u32) -> N
         code_size,
         rodata_size,
         data_size,
-        stack_size: OS_PAGE_SIZE,
-        frame_arena_size: MIN_FRAME_ARENA_SIZE,
+        stack_size: OS_PAGE_BYTES,
+        frame_arena_size: MIN_FRAME_ARENA_BYTES,
         pubkey: SigningKey::from_bytes(&TEST_KEY).verifying_key().to_bytes(),
         ..bytemuck::Zeroable::zeroed()
     }
@@ -132,7 +132,7 @@ pub(crate) fn test_header(code_size: u32, rodata_size: u32, data_size: u32) -> N
 /// Sets `header.heap_size` on `image` and re-signs it.
 pub(crate) fn set_heap_size(image: &mut [u8], heap_size: u32) {
     let mut header: NakHeader = bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()]);
-    header.heap_size = heap_size.next_multiple_of(OS_PAGE_SIZE);
+    header.heap_size = heap_size.next_multiple_of(OS_PAGE_BYTES);
     image[..size_of::<NakHeader>()].copy_from_slice(bytemuck::bytes_of(&header));
     resign(image);
 }
@@ -151,13 +151,13 @@ pub(crate) fn resign_with(image: &mut [u8], key: &[u8; 32]) {
     let (payload, trailing_tlv) = rest.split_at(sections.min(rest.len() as u64) as usize);
     let message = [
         &SIG_DOMAIN[..],
-        &image[..SIGNED_HEADER_SIZE],
+        &image[..SIGNED_HEADER_BYTES],
         &Sha256::digest(payload)[..],
         trailing_tlv,
     ]
     .concat();
     let signature = SigningKey::from_bytes(key).sign(&message);
-    image[SIGNED_HEADER_SIZE..HEADER_BYTES].copy_from_slice(&signature.to_bytes());
+    image[SIGNED_HEADER_BYTES..HEADER_BYTES].copy_from_slice(&signature.to_bytes());
 }
 
 /// An empty description leaves its record out.
@@ -273,7 +273,7 @@ pub(crate) fn build_panic_lines_image(entries: &[(u16, &str)]) -> Vec<u8> {
         ]
     };
     let header = NakHeader {
-        heap_size: OS_PAGE_SIZE,
+        heap_size: OS_PAGE_BYTES,
         ..test_header((assemble(0).len() * 4) as u32, 0, data_size)
     };
     let layout = SectionLayout::from_header(&header).unwrap();
@@ -743,14 +743,14 @@ pub(super) fn run_engine(
     let (mut mem, mut cpu) = (MmuSandbox::new(nak).unwrap(), Cpu::new(nak));
     let l = mem.layout;
     let pages = [l.stack_offset, l.frame_arena_offset];
-    let pattern: Vec<u8> = (0..OS_PAGE_SIZE).map(|byte| (byte * 0x9D) as u8).collect();
+    let pattern: Vec<u8> = (0..OS_PAGE_BYTES).map(|byte| (byte * 0x9D) as u8).collect();
     for offset in pages {
         mem.store_bytes(offset, &pattern).unwrap();
     }
     let result = call_guest(&mut cpu, &mut mem, l.frame_arena_offset, fuel);
     let mut memory = DefaultHasher::new();
     for offset in pages.into_iter().chain([l.data_offset]) {
-        mem.load::<{ OS_PAGE_SIZE as usize }>(offset).ok().hash(&mut memory);
+        mem.load::<{ OS_PAGE_BYTES as usize }>(offset).ok().hash(&mut memory);
     }
     GuestRun {
         result,

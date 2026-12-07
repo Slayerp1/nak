@@ -4,16 +4,16 @@
 /// The most handovers one key chain holds.
 pub const MAX_KEY_ROTATIONS: usize = 128;
 /// The bytes of one link, the new public key followed by the Ed25519 signature of the key before it.
-pub const ROTATION_LINK_SIZE: usize = 32 + 64;
+pub const ROTATION_LINK_BYTES: usize = 32 + 64;
 /// The bytes of a key chain with one link.
-pub const MIN_KEY_CHAIN_SIZE: usize = 32 + ROTATION_LINK_SIZE;
+pub const MIN_KEY_CHAIN_BYTES: usize = 32 + ROTATION_LINK_BYTES;
 /// The bytes of a key chain with `MAX_KEY_ROTATIONS` links.
-pub const MAX_KEY_CHAIN_SIZE: usize = 32 + MAX_KEY_ROTATIONS * ROTATION_LINK_SIZE;
+pub const MAX_KEY_CHAIN_BYTES: usize = 32 + MAX_KEY_ROTATIONS * ROTATION_LINK_BYTES;
 /// The prefix of the message that the key before a link signs.
 // @SECURITY The domain keeps a link signature apart from the signatures of `.nak` images and delegations under one key
 pub const ROTATION_DOMAIN: &[u8] = b"nak-rotate-v1\0";
 /// The bytes of the message of one link, the domain, the genesis key, the index and the new public key.
-pub const ROTATION_MSG_SIZE: usize = ROTATION_DOMAIN.len() + 32 + 4 + 32;
+pub const ROTATION_MESSAGE_BYTES: usize = ROTATION_DOMAIN.len() + 32 + 4 + 32;
 
 /// The keys that name a publisher, its genesis key, the key that signs today and the count of handovers between them.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -56,8 +56,8 @@ pub enum ChainError {
 }
 
 /// Builds the message of link `index` (from 1), which key `index - 1` of the chain of `genesis` signs.
-pub fn format_rotation_message(genesis: &[u8; 32], index: u32, new_pubkey: &[u8; 32]) -> [u8; ROTATION_MSG_SIZE] {
-    let mut message = [0; ROTATION_MSG_SIZE];
+pub fn format_rotation_message(genesis: &[u8; 32], index: u32, new_pubkey: &[u8; 32]) -> [u8; ROTATION_MESSAGE_BYTES] {
+    let mut message = [0; ROTATION_MESSAGE_BYTES];
     let (domain, rest) = message.split_at_mut(ROTATION_DOMAIN.len());
     let (genesis_bytes, rest) = rest.split_at_mut(32);
     let (index_bytes, new_key) = rest.split_at_mut(4);
@@ -72,10 +72,10 @@ pub fn format_rotation_message(genesis: &[u8; 32], index: u32, new_pubkey: &[u8;
 /// It does not verify a signature.
 pub fn validate_chain_shape(chain: &[u8]) -> Result<([u8; 32], u16), ChainError> {
     let link_bytes = chain.len().wrapping_sub(32);
-    if chain.len() < MIN_KEY_CHAIN_SIZE || !link_bytes.is_multiple_of(ROTATION_LINK_SIZE) {
+    if chain.len() < MIN_KEY_CHAIN_BYTES || !link_bytes.is_multiple_of(ROTATION_LINK_BYTES) {
         return Err(ChainError::BadLength(chain.len()));
     }
-    let links = link_bytes / ROTATION_LINK_SIZE;
+    let links = link_bytes / ROTATION_LINK_BYTES;
     if links > MAX_KEY_ROTATIONS {
         return Err(ChainError::TooManyLinks(links));
     }
@@ -103,11 +103,11 @@ pub fn validate_chain_signer(chain: &[u8], active: &[u8; 32]) -> Result<([u8; 32
 /// `verify` gets the key before a link, the message of the link and its signature, so this crate stays without crypto.
 pub fn verify_key_chain<F>(chain: &[u8], active: &[u8; 32], mut verify: F) -> Result<PublisherIdentity, ChainError>
 where
-    F: FnMut(&[u8; 32], &[u8; ROTATION_MSG_SIZE], &[u8; 64]) -> Result<(), ChainError>,
+    F: FnMut(&[u8; 32], &[u8; ROTATION_MESSAGE_BYTES], &[u8; 64]) -> Result<(), ChainError>,
 {
     let (genesis, chain_len) = validate_chain_signer(chain, active)?;
     let mut signer = genesis;
-    for (link, index) in chain[32..].as_chunks::<ROTATION_LINK_SIZE>().0.iter().zip(1..) {
+    for (link, index) in chain[32..].as_chunks::<ROTATION_LINK_BYTES>().0.iter().zip(1..) {
         let (new_pubkey, signature) = link.split_first_chunk::<32>().expect("a link of 96 bytes");
         let signature = signature.first_chunk::<64>().expect("a link of 96 bytes");
         verify(
@@ -135,7 +135,7 @@ pub fn has_chain_key(chain: &[u8], key: &[u8; 32]) -> bool {
 pub fn read_chain_key(chain: &[u8], index: usize) -> Option<[u8; 32]> {
     let start = match index {
         0 => 0,
-        _ => (index - 1).checked_mul(ROTATION_LINK_SIZE)?.checked_add(32)?,
+        _ => (index - 1).checked_mul(ROTATION_LINK_BYTES)?.checked_add(32)?,
     };
     chain.get(start..)?.first_chunk::<32>().copied()
 }

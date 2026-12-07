@@ -8,7 +8,7 @@ use core::hint::cold_path;
 use bytemuck::{Pod, Zeroable};
 
 use crate::CPU_CACHE_LINE_SIZE;
-use crate::nak_file::MAX_FRAME_ARENA_SIZE;
+use crate::nak_file::MAX_FRAME_ARENA_BYTES;
 
 /// The `CONTAINER_*` values are numbered in the order Hosts implement them, so the modes one Host lays out run from 0 to
 /// its highest.
@@ -318,7 +318,7 @@ pub const A11Y_TAKES_POINTER: u16 = 1 << 11;
 /// The `A11Y_*` bits, and every other bit of `UiElement::a11y_flags` is 0.
 pub const A11Y_KNOWN_BITS: u16 = (1 << 12) - 1;
 /// The most `u32` words an ext table at `FrameContext::ext_offset` holds, which is also the largest `UiElement::ext_idx`.
-pub const MAX_EXT_WORDS: u32 = MAX_FRAME_ARENA_SIZE / 4;
+pub const MAX_EXT_WORDS: u32 = MAX_FRAME_ARENA_BYTES / 4;
 /// Set in the mask word of an ext record when a 4-word hover paint block follows the mask. The paint lights when the
 /// element takes the pointer and is hovered, or when the nearest ancestor that takes the pointer is hovered.
 pub const EXT_HOVER_PAINT: u32 = 1 << 0;
@@ -455,7 +455,7 @@ pub const IMAGE_SOURCE_SHIFT: u32 = 4;
 /// Two-bit mask of the source field in word 1 of an `EXT_IMAGE` block.
 pub const IMAGE_SOURCE_MASK: u32 = 3 << IMAGE_SOURCE_SHIFT;
 /// Image source whose `text_offset` and `text_len` name a UTF-8 path on the View's origin starting with `/`.
-/// The Host fetches the file at that path. A path that is empty, exceeds `MAX_ROUTE_LEN` (4096 bytes), or is not valid
+/// The Host fetches the file at that path. A path that is empty, exceeds `MAX_ROUTE_BYTES` (4096 bytes), or is not valid
 /// UTF-8 draws the broken image, while a slice on the call stack or outside the guest's readable sections fails Pass 0.
 pub const IMAGE_SOURCE_PATH: u32 = 1;
 /// Bit shift of the 8-bit `255 - opacity` byte in word 1 of an `EXT_IMAGE` block.
@@ -517,7 +517,7 @@ pub const EXT_MORE: u32 = 1 << 31;
 /// UTF-8 target, and word 1 holds its length in bytes in bits 0 to 15, with bits 16 to 31 reserved for link flags at 0.
 /// An element with the block, `ROLE_LINK`, `A11Y_TAKES_POINTER`, and an `id` other than 0 and `DISABLED_ID` is a link
 /// the Host follows. A target outside guest memory or a reserved bit fails Pass 0, and a target that is empty, past
-/// `MAX_ROUTE_LEN` or invalid UTF-8 keeps the View and marks the link invalid.
+/// `MAX_ROUTE_BYTES` or invalid UTF-8 keeps the View and marks the link invalid.
 pub const EXT_LINK: u32 = 1 << 0;
 /// The bits of `mask2` the Host knows.
 pub const EXT_MORE_BITS: u32 = EXT_LINK;
@@ -574,7 +574,7 @@ pub const EXT_LINK_BLOCK_WORDS: usize = 2;
 /// Maximum word count (`u32`) of a single ext record when every ext block is present.
 pub const MAX_EXT_RECORD_WORDS: usize = count_first_mask_words(EXT_MASK_BITS) + 1 + EXT_LINK_BLOCK_WORDS;
 /// Byte length of the leading `u32` current-length header preceding a `LEAF_TEXT_INPUT` buffer.
-pub const TEXT_INPUT_HEADER_SIZE: usize = size_of::<u32>();
+pub const TEXT_INPUT_HEADER_BYTES: usize = size_of::<u32>();
 
 /// Sentinel id for a disabled control or container. Passing `DISABLED_ID` to `button`, `icon_button`, `choice`,
 /// `toggle`, `checkbox`, `radio`, `slider`, `disclosure`, or `link` renders it disabled. It takes the pointer by its id,

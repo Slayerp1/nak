@@ -36,7 +36,7 @@ fn a_web_target_is_rebuilt_with_its_unsafe_bytes_escaped_and_its_bad_hosts_refus
     for target in refused {
         assert!(parse_external_target(target).is_err(), "{target}");
     }
-    let spaced = format!("https://example.org/{}", " ".repeat(MAX_ROUTE_LEN / 2));
+    let spaced = format!("https://example.org/{}", " ".repeat(MAX_ROUTE_BYTES / 2));
     assert!(parse_external_target(&spaced).is_err());
     assert_eq!(
         parse_external_target("https:example.org"),

@@ -4,15 +4,15 @@ use std::string::{String, ToString};
 use std::vec;
 
 use crate::nak_file::{
-    MAX_DESCRIPTION_SIZE, MAX_IMAGE_SIZE, MAX_TITLE_SIZE, NakHeader, SectionLayout, is_forbidden_metadata_char,
+    MAX_DESCRIPTION_BYTES, MAX_IMAGE_BYTES, MAX_TITLE_BYTES, NakHeader, SectionLayout, is_forbidden_metadata_char,
     parse_nak_envelope, parse_trailing_tlv, strip_sym_tag,
 };
-use crate::rotation::{MAX_KEY_CHAIN_SIZE, MIN_KEY_CHAIN_SIZE};
+use crate::rotation::{MAX_KEY_CHAIN_BYTES, MIN_KEY_CHAIN_BYTES};
 use crate::route::{RouteError, RouteParts, decode_percent, split_query_params, split_route, write_percent_encoded};
 use crate::wire::{
-    CatalogItem, Flight1RequestHeader, Flight1ResponseHeader, MAX_CATALOG_PEER_URL_LEN, MAX_REQUEST_HEADERS_BYTES,
-    MAX_RESPONSE_HEADERS_BYTES, MAX_RESPONSE_LEN, MAX_ROUTE_LEN, MAX_SLUG_LEN, MAX_SQE_META_LEN,
-    MAX_SQE_SEND_BYTES_PER_FRAME, MAX_UPSTREAM_META_LEN, MUX_MAX_FIELD, MuxFrameHeader, REQ_FLAG_0RTT, RequestHeader,
+    CatalogItem, Flight1RequestHeader, Flight1ResponseHeader, MAX_CATALOG_PEER_URL_BYTES, MAX_REQUEST_HEADERS_BYTES,
+    MAX_RESPONSE_BYTES, MAX_RESPONSE_HEADERS_BYTES, MAX_ROUTE_BYTES, MAX_SLUG_BYTES, MAX_SQE_META_BYTES,
+    MAX_SQE_SEND_BYTES_PER_FRAME, MAX_UPSTREAM_META_BYTES, MUX_MAX_FIELD, MuxFrameHeader, REQ_FLAG_0RTT, RequestHeader,
     ResponseHeader, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_QUERY, WIRE_OP_STREAM, is_valid_slug,
     parse_catalog, validate_flight1_request_header, validate_flight1_response_header, validate_meta_bytes,
     validate_request_header, validate_response_header, validate_upstream_request_header,
@@ -28,7 +28,7 @@ pub fn check_wire_headers(data: &[u8]) {
                 header.wire_op,
                 WIRE_OP_QUERY | WIRE_OP_ACTION | WIRE_OP_STREAM
             ));
-            assert!(usize::from(header.meta_len) <= MAX_UPSTREAM_META_LEN);
+            assert!(usize::from(header.meta_len) <= MAX_UPSTREAM_META_BYTES);
         }
         if validate_request_header(&header).is_ok() {
             let head_len = bytes.len()
@@ -36,8 +36,8 @@ pub fn check_wire_headers(data: &[u8]) {
                 + usize::from(header.path_len)
                 + usize::from(header.meta_len);
             assert!(head_len <= MAX_REQUEST_HEADERS_BYTES as usize);
-            assert!(usize::from(header.slug_len) <= MAX_SLUG_LEN);
-            assert!(usize::from(header.meta_len) <= MAX_SQE_META_LEN);
+            assert!(usize::from(header.slug_len) <= MAX_SLUG_BYTES);
+            assert!(usize::from(header.meta_len) <= MAX_SQE_META_BYTES);
             assert!(header.body_len <= MAX_SQE_SEND_BYTES_PER_FRAME);
             if header.flags & REQ_FLAG_0RTT != 0 {
                 assert!(matches!(
@@ -50,14 +50,14 @@ pub fn check_wire_headers(data: &[u8]) {
     if let Some(bytes) = data.first_chunk() {
         let header = ResponseHeader::from_le_bytes(bytes);
         if validate_response_header(&header).is_ok() {
-            assert!(header.body_len_hint == u32::MAX || header.body_len_hint <= MAX_RESPONSE_LEN);
+            assert!(header.body_len_hint == u32::MAX || header.body_len_hint <= MAX_RESPONSE_BYTES);
             assert_eq!(header.reserved, 0);
         }
     }
     if let Some(bytes) = data.first_chunk() {
         let header = Flight1RequestHeader::from_le_bytes(bytes);
         if validate_flight1_request_header(&header).is_ok() {
-            assert!((1..=MAX_ROUTE_LEN).contains(&usize::from(header.path_len)));
+            assert!((1..=MAX_ROUTE_BYTES).contains(&usize::from(header.path_len)));
             assert_ne!(header.client_abi_version, 0);
             assert!(bytes.len() + usize::from(header.path_len) <= MAX_REQUEST_HEADERS_BYTES as usize);
         }
@@ -65,7 +65,7 @@ pub fn check_wire_headers(data: &[u8]) {
     if let Some(bytes) = data.first_chunk() {
         let header = Flight1ResponseHeader::from_le_bytes(bytes);
         if validate_flight1_response_header(&header).is_ok() {
-            assert!(u64::from(header.nak_len) <= MAX_IMAGE_SIZE);
+            assert!(u64::from(header.nak_len) <= MAX_IMAGE_BYTES);
             assert!(bytes.len() + usize::from(header.slug_len) <= MAX_RESPONSE_HEADERS_BYTES as usize);
         }
         let frame = MuxFrameHeader::from_le_bytes(bytes);
@@ -165,12 +165,12 @@ pub fn check_catalog(data: &[u8]) {
             + u64::from(entry.header.data_size)
             + entry.trailing_tlv.len() as u64;
         assert_eq!(u64::from(entry.image_size()), image_len);
-        assert!(image_len <= MAX_IMAGE_SIZE);
+        assert!(image_len <= MAX_IMAGE_BYTES);
     }
     assert_eq!(apps, app_count);
     let mut peers = 0;
     for peer in view.peers() {
-        assert!(!peer.is_empty() && peer.len() <= MAX_CATALOG_PEER_URL_LEN);
+        assert!(!peer.is_empty() && peer.len() <= MAX_CATALOG_PEER_URL_BYTES);
         peers += 1;
     }
     assert_eq!(peers, peer_count);
@@ -187,21 +187,21 @@ pub fn check_envelope(data: &[u8]) {
             };
             let len = size_of::<NakHeader>() + envelope.payload.len() + envelope.trailing_tlv.len();
             assert_eq!(len, rest.len());
-            assert!(rest.len() as u64 <= MAX_IMAGE_SIZE);
+            assert!(rest.len() as u64 <= MAX_IMAGE_BYTES);
             assert_eq!(envelope.code.len(), envelope.header.code_size as usize);
             assert!(SectionLayout::from_header(&envelope.header).is_ok());
         }
         1 => {
             if let Ok(metadata) = parse_trailing_tlv(rest) {
                 if let Some(title) = metadata.title {
-                    assert!(title.len() <= MAX_TITLE_SIZE);
+                    assert!(title.len() <= MAX_TITLE_BYTES);
                     assert!(!title.chars().any(is_forbidden_metadata_char));
                 }
                 if let Some(description) = metadata.description {
-                    assert!(description.len() <= MAX_DESCRIPTION_SIZE);
+                    assert!(description.len() <= MAX_DESCRIPTION_BYTES);
                 }
                 if let Some(chain) = metadata.key_chain {
-                    assert!((MIN_KEY_CHAIN_SIZE..=MAX_KEY_CHAIN_SIZE).contains(&chain.len()));
+                    assert!((MIN_KEY_CHAIN_BYTES..=MAX_KEY_CHAIN_BYTES).contains(&chain.len()));
                 }
             }
             if let Some(bytes) = rest.get(..size_of::<NakHeader>()) {

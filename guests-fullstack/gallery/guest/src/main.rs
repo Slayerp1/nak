@@ -461,7 +461,7 @@ fn write_detail(ui: &mut Ui, selected: &str, detail: &str, route: &Route, parts:
         ui.row(Style::new().expand_w().center_cross().gap(8), |ui| {
             ui.text_field(COMMENT, parts.comment, "Write a comment and press Enter");
             let state = parts.post.button_state(ui);
-            ui.button_state(SEND, "Send", Variant::Primary, state);
+            ui.button_with_state(SEND, "Send", Variant::Primary, state);
         });
         if !parts.refusal.is_empty() {
             ui.banner(Tone::Danger, parts.refusal, |_| {});

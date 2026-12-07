@@ -68,7 +68,7 @@ enum Leg {
 
 #[derive(Copy, Clone, Debug)]
 enum Rule {
-    /// The client window of a QUIC stream holds `MAX_STREAM_CHUNK_LEN` bytes with the 12 bytes of the response head,
+    /// The client window of a QUIC stream holds `MAX_STREAM_CHUNK_BYTES` bytes with the 12 bytes of the response head,
     /// and the TCP credit holds `MUX_FILE_INITIAL_CREDIT` bytes after the head, which travels in `HEADERS`.
     ResponseWindow,
     /// TCP carries no early data, so the early flag on a TCP request breaks the framing and closes the connection.
@@ -1271,8 +1271,8 @@ fn build_scenarios() -> Vec<Scenario> {
         row.head_len = 10;
     }
 
-    let meta_at = build_meta(b"k", &vec![b'v'; MAX_SQE_META_LEN - 5]);
-    let meta_past = build_meta(b"k", &vec![b'v'; MAX_SQE_META_LEN - 4]);
+    let meta_at = build_meta(b"k", &vec![b'v'; MAX_SQE_META_BYTES - 5]);
+    let meta_past = build_meta(b"k", &vec![b'v'; MAX_SQE_META_BYTES - 4]);
     let upstream_ok: &[Act] = &[SendAll, Dial, WriteUp, FeedUp(Small), Read];
     let cap_of_1m = ServerLimits {
         max_memory_bytes: MIB1,

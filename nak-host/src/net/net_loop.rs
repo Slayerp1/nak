@@ -20,7 +20,7 @@ use rustls_pki_types::ServerName;
 
 use nak_abi::queue::{CQE_0RTT_USED, CQE_DEGRADED, CQE_MORE};
 use nak_abi::wire::{
-    ERR_BODY_IGNORED, ERR_BUSY, ERR_CANCELLED, ERR_PREFETCH_UNUSED, ERR_VIEW_CLOSED, MAX_STREAM_CHUNK_LEN,
+    ERR_BODY_IGNORED, ERR_BUSY, ERR_CANCELLED, ERR_PREFETCH_UNUSED, ERR_VIEW_CLOSED, MAX_STREAM_CHUNK_BYTES,
     MUX_MAX_STREAMS, TRANSPORT_ERR_OUT_OF_MEMORY, TRANSPORT_ERR_QUIC_UNAVAILABLE, TRANSPORT_ERR_TOO_MANY_OPS,
 };
 use nak_transport::{
@@ -2149,7 +2149,7 @@ impl Origin {
                 let returned = if job.busy_retries > 0 { BUSY_TOKEN_HALVES } else { 0 };
                 self.busy_tokens = (self.busy_tokens + BUSY_ANSWER_HALVES + returned).min(BUSY_BUCKET_HALVES);
             }
-            conn.consume(sent.stream, result.body.len(), MAX_STREAM_CHUNK_LEN, now);
+            conn.consume(sent.stream, result.body.len(), MAX_STREAM_CHUNK_BYTES, now);
             mark_call_result(job, &mut result);
             let has_more = result.flags & CQE_MORE != 0;
             let payload = LoadPayload::Call(result);

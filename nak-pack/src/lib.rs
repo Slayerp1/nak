@@ -10,19 +10,19 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use nak_abi::delegation::{
-    DelegationError, DelegationParams, DelegationSan, MAX_DELEGATION_CERT_LEN, MAX_DELEGATION_TBS_LEN,
+    DelegationError, DelegationParams, DelegationSan, MAX_DELEGATION_CERT_BYTES, MAX_DELEGATION_TBS_BYTES,
     encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert,
 };
 use nak_abi::nak_file::{
-    ARENA_CODE_OFFSET, HeaderError, KNOWN_PERMISSIONS_MASK, MANIFEST_PREFETCH_ROUTE, MAX_DESCRIPTION_SIZE,
-    MAX_TITLE_SIZE, MIN_FRAME_ARENA_SIZE, MetadataTextError, NAK_MAGIC, NakHeader, NakManifestSection, OS_PAGE_SIZE,
-    SIG_DOMAIN, SIGNED_HEADER_SIZE, SYM_NAME_BYTE_RANGE, SYM_TAG_PREFIX, SYM_TAG_SIZE, SectionLayout,
+    ARENA_CODE_OFFSET, HeaderError, KNOWN_PERMISSIONS_MASK, MANIFEST_PREFETCH_ROUTE, MAX_DESCRIPTION_BYTES,
+    MAX_TITLE_BYTES, MIN_FRAME_ARENA_BYTES, MetadataTextError, NAK_MAGIC, NakHeader, NakManifestSection, OS_PAGE_BYTES,
+    SIG_DOMAIN, SIGNED_HEADER_BYTES, SYM_NAME_BYTE_RANGE, SYM_TAG_BYTES, SYM_TAG_PREFIX, SectionLayout,
     TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE, parse_nak_envelope,
     read_padded_metadata, validate_metadata_str,
 };
 use nak_abi::rotation::{
-    ChainError, MAX_KEY_CHAIN_SIZE, MAX_KEY_ROTATIONS, MIN_KEY_CHAIN_SIZE, PublisherIdentity, format_rotation_message,
-    validate_chain_signer, verify_key_chain,
+    ChainError, MAX_KEY_CHAIN_BYTES, MAX_KEY_ROTATIONS, MIN_KEY_CHAIN_BYTES, PublisherIdentity,
+    format_rotation_message, validate_chain_signer, verify_key_chain,
 };
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
 
@@ -68,7 +68,7 @@ impl Packed {
     pub fn format_symbols(&self) -> String {
         let header = self.header();
         let mut text = String::from(SYM_TAG_PREFIX);
-        for byte in &header.signature[..SYM_TAG_SIZE] {
+        for byte in &header.signature[..SYM_TAG_BYTES] {
             write!(text, "{byte:02x}").expect("writing to a String");
         }
         text.push('\n');
@@ -136,12 +136,12 @@ pub fn pack_with_options(elf: &[u8], key: &[u8; 32], options: PackOptions<'_>) -
     let title = read_padded_metadata(&guest.manifest.title).map_err(PackError::InvalidTitle)?;
     let description = read_padded_metadata(&guest.manifest.description).map_err(PackError::InvalidDescription)?;
     let title = match options.title {
-        Some(text) => Some(validate_metadata_str(text.as_bytes(), MAX_TITLE_SIZE).map_err(PackError::InvalidTitle)?),
+        Some(text) => Some(validate_metadata_str(text.as_bytes(), MAX_TITLE_BYTES).map_err(PackError::InvalidTitle)?),
         None => title,
     };
     let description = match options.description {
         Some(text) => {
-            Some(validate_metadata_str(text.as_bytes(), MAX_DESCRIPTION_SIZE).map_err(PackError::InvalidDescription)?)
+            Some(validate_metadata_str(text.as_bytes(), MAX_DESCRIPTION_BYTES).map_err(PackError::InvalidDescription)?)
         }
         None => description,
     };
@@ -196,8 +196,8 @@ pub fn parse_pubkey_hex(text: &str) -> Result<[u8; 32], String> {
 pub fn parse_publisher_key_file(bytes: &[u8]) -> Result<PublisherKeyFile, String> {
     let length_error = || {
         format!(
-            "expected {SEED_SIZE} bytes, or {SEED_SIZE} bytes followed by a key chain of {MIN_KEY_CHAIN_SIZE} to \
-             {MAX_KEY_CHAIN_SIZE} bytes, got {}",
+            "expected {SEED_SIZE} bytes, or {SEED_SIZE} bytes followed by a key chain of {MIN_KEY_CHAIN_BYTES} to \
+             {MAX_KEY_CHAIN_BYTES} bytes, got {}",
             bytes.len()
         )
     };
@@ -265,10 +265,10 @@ pub fn build_delegation_with_chain(
         sans,
         key_chain,
     };
-    let mut tbs = [0; MAX_DELEGATION_TBS_LEN];
+    let mut tbs = [0; MAX_DELEGATION_TBS_BYTES];
     let tbs_len = encode_delegation_tbs(&params, &mut tbs)?;
     let signature = signing_key.sign(&tbs[..tbs_len]).to_bytes();
-    let mut cert = vec![0; MAX_DELEGATION_CERT_LEN];
+    let mut cert = vec![0; MAX_DELEGATION_CERT_BYTES];
     let cert_len = encode_delegation_cert(&tbs[..tbs_len], &signature, &mut cert)?;
     cert.truncate(cert_len);
     parse_delegation_cert(&cert)?;
@@ -474,7 +474,7 @@ fn build_header(guest: &GuestElf<'_>, pubkey: [u8; 32]) -> Result<NakHeader, Pac
         data_size,
         bss_size: guest.bss.map_or(0, |s| s.size),
         stack_size: round_up_to_page(m.stack_size),
-        frame_arena_size: round_up_to_page(m.frame_arena_size).max(MIN_FRAME_ARENA_SIZE),
+        frame_arena_size: round_up_to_page(m.frame_arena_size).max(MIN_FRAME_ARENA_BYTES),
         heap_size: round_up_to_page(m.heap_size),
         pubkey,
         signature: [0; 64],
@@ -522,13 +522,13 @@ fn sign_image(image: &mut [u8], key: &SigningKey) {
     let envelope = parse_nak_envelope(image).expect("an image nak-pack built parses");
     let message = [
         &SIG_DOMAIN[..],
-        &image[..SIGNED_HEADER_SIZE],
+        &image[..SIGNED_HEADER_BYTES],
         &Sha256::digest(envelope.payload)[..],
         envelope.trailing_tlv,
     ]
     .concat();
     let signature = key.sign(&message);
-    image[SIGNED_HEADER_SIZE..size_of::<NakHeader>()].copy_from_slice(&signature.to_bytes());
+    image[SIGNED_HEADER_BYTES..size_of::<NakHeader>()].copy_from_slice(&signature.to_bytes());
 }
 
 fn check_vma(section: &'static str, elf: u32, header: u32) -> Result<(), PackError> {
@@ -601,7 +601,7 @@ fn read_pod<T: Pod>(bytes: &[u8], offset: usize, what: &'static str) -> Result<T
 }
 
 fn round_up_to_page(size: u32) -> u32 {
-    size.checked_next_multiple_of(OS_PAGE_SIZE).unwrap_or(size)
+    size.checked_next_multiple_of(OS_PAGE_BYTES).unwrap_or(size)
 }
 
 fn verify_ed25519_chain(chain: &[u8], active: &[u8; 32]) -> Result<PublisherIdentity, ChainError> {
@@ -621,7 +621,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
-    use nak_abi::nak_file::{MAX_HEAP_SIZE, TLV_HEADER_SIZE};
+    use nak_abi::nak_file::{MAX_HEAP_BYTES, TLV_HEADER_BYTES};
 
     const TEST_KEY: [u8; 32] = [0x15; 32];
     const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
@@ -670,18 +670,18 @@ mod tests {
             (
                 ".rodata linked one page higher",
                 rodata + offset_of!(Elf32Shdr, sh_addr),
-                rodata_addr + OS_PAGE_SIZE,
+                rodata_addr + OS_PAGE_BYTES,
                 PackError::LayoutMismatch {
                     section: ".rodata",
-                    elf: rodata_addr + OS_PAGE_SIZE,
+                    elf: rodata_addr + OS_PAGE_BYTES,
                     header: rodata_addr,
                 },
             ),
             (
                 "heap above the cap",
                 manifest_bytes + offset_of!(NakManifestSection, heap_size),
-                MAX_HEAP_SIZE + OS_PAGE_SIZE,
-                PackError::Header(HeaderError::InvalidHeapSize(MAX_HEAP_SIZE + OS_PAGE_SIZE)),
+                MAX_HEAP_BYTES + OS_PAGE_BYTES,
+                PackError::Header(HeaderError::InvalidHeapSize(MAX_HEAP_BYTES + OS_PAGE_BYTES)),
             ),
             (
                 "a manifest built against a newer ABI",
@@ -752,10 +752,10 @@ mod tests {
             find_section_header(&elf, ".nak_manifest") + offset_of!(Elf32Shdr, sh_offset),
         );
         let arena_at = manifest as usize + offset_of!(NakManifestSection, frame_arena_size);
-        elf[arena_at..arena_at + 4].copy_from_slice(&OS_PAGE_SIZE.to_le_bytes());
+        elf[arena_at..arena_at + 4].copy_from_slice(&OS_PAGE_BYTES.to_le_bytes());
         let image = pack(&elf, &TEST_KEY).unwrap().image;
         let header = parse_nak_envelope(&image).unwrap().header;
-        assert_eq!(header.frame_arena_size, MIN_FRAME_ARENA_SIZE);
+        assert_eq!(header.frame_arena_size, MIN_FRAME_ARENA_BYTES);
     }
 
     // Verifies signed TLV emission for manifest and CLI title/description fields, plus NUL-padding and BiDi checks.
@@ -769,7 +769,7 @@ mod tests {
         );
         let title_at = manifest as usize + offset_of!(NakManifestSection, title);
         let description_at = manifest as usize + offset_of!(NakManifestSection, description);
-        elf[title_at..title_at + MAX_TITLE_SIZE].fill(0);
+        elf[title_at..title_at + MAX_TITLE_BYTES].fill(0);
         let mut titled = elf.clone();
         titled[title_at..title_at + 5].copy_from_slice(b"Hello");
         titled[description_at..description_at + 4].copy_from_slice(b"Demo");
@@ -787,7 +787,7 @@ mod tests {
             (None, 0),
             "an ELF without a title"
         );
-        let records = 2 * TLV_HEADER_SIZE + "Hello".len() + "Demo".len();
+        let records = 2 * TLV_HEADER_BYTES + "Hello".len() + "Demo".len();
         assert_eq!(
             read_back(&titled, PackOptions::default()),
             (Some(("Hello".to_owned(), "Demo".to_owned())), records),
@@ -797,7 +797,7 @@ mod tests {
             title: Some("Γεια"),
             ..PackOptions::default()
         };
-        let records = 2 * TLV_HEADER_SIZE + "Γεια".len() + "Demo".len();
+        let records = 2 * TLV_HEADER_BYTES + "Γεια".len() + "Demo".len();
         assert_eq!(
             read_back(&titled, options),
             (Some(("Γεια".to_owned(), "Demo".to_owned())), records),
@@ -872,9 +872,9 @@ mod tests {
             ..PackOptions::default()
         };
         let title_at = manifest as usize + offset_of!(NakManifestSection, title);
-        elf[title_at..title_at + MAX_TITLE_SIZE].fill(0);
+        elf[title_at..title_at + MAX_TITLE_BYTES].fill(0);
         elf[title_at..title_at + 5].copy_from_slice(b"Hello");
-        elf[description_at..description_at + MAX_DESCRIPTION_SIZE].fill(0);
+        elf[description_at..description_at + MAX_DESCRIPTION_BYTES].fill(0);
         elf[description_at..description_at + 4].copy_from_slice(b"Demo");
         let plain = pack_with_options(&elf, &rotated.seed, options).unwrap().image;
         assert!(!parse_nak_envelope(&plain).unwrap().prefetches_route);
@@ -883,10 +883,10 @@ mod tests {
         let image = pack_with_options(&elf, &rotated.seed, options).unwrap().image;
         let envelope = parse_nak_envelope(&image).unwrap();
         assert!(envelope.prefetches_route);
-        assert_eq!(image.len(), plain.len() + TLV_HEADER_SIZE);
+        assert_eq!(image.len(), plain.len() + TLV_HEADER_BYTES);
         let mut tags = Vec::new();
         let mut records = envelope.trailing_tlv;
-        while let Some((head, rest)) = records.split_first_chunk::<TLV_HEADER_SIZE>() {
+        while let Some((head, rest)) = records.split_first_chunk::<TLV_HEADER_BYTES>() {
             tags.push(u16::from_le_bytes([head[0], head[1]]));
             let len = u32::from_le_bytes([head[2], head[3], head[4], head[5]]) as usize;
             records = &rest[len..];

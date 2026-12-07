@@ -26,11 +26,11 @@ use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use nak_abi::element::{
-    MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, TEXT_INPUT_HEADER_SIZE, UiElement, count_ext_record_words,
+    MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, TEXT_INPUT_HEADER_BYTES, UiElement, count_ext_record_words,
 };
 use nak_abi::frame::{
-    FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
-    FRAME_OUTPUT_WANTS_CAPTURE,
+    FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_CAPTURE,
+    FRAME_OUTPUT_REQUEST_REDRAW,
 };
 use nak_abi::queue::Sqe;
 use nak_abi::route::{split_query_params, split_route};
@@ -50,8 +50,8 @@ pub use nak_abi::frame::{
     FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, TextSplice, WATCH_FLAG_VISIBLE, WatchEntry,
 };
 pub use nak_abi::nak_file::{
-    DEFAULT_FRAME_ARENA_SIZE, DEFAULT_HEAP_SIZE, DEFAULT_STACK_SIZE, MAX_FRAME_ARENA_SIZE, MAX_HEAP_SIZE,
-    MAX_STACK_SIZE,
+    DEFAULT_FRAME_ARENA_BYTES, DEFAULT_HEAP_BYTES, DEFAULT_STACK_BYTES, MAX_FRAME_ARENA_BYTES, MAX_HEAP_BYTES,
+    MAX_STACK_BYTES,
 };
 pub use nak_abi::route::decode_percent;
 pub use nak_abi::{icon, key};
@@ -187,7 +187,7 @@ impl ElementSink for ArenaSink {
     }
 
     #[inline]
-    fn write_text(&mut self, element: &mut UiElement, text: &str) -> bool {
+    fn borrow_text(&mut self, element: &mut UiElement, text: &str) -> bool {
         element.text_offset = text.as_ptr().addr() as u32;
         element.text_len = text.len() as u32;
         true
@@ -196,7 +196,7 @@ impl ElementSink for ArenaSink {
     #[inline]
     fn write_text_copy(&mut self, element: &mut UiElement, text: &str) -> bool {
         let end = self.high;
-        if !self.push_bytes_down(text) {
+        if !self.write_bytes_down(text) {
             return false;
         }
         element.text_offset = self.high;
@@ -234,17 +234,17 @@ impl ElementSink for ArenaSink {
         let end = self.high;
         for part in parts.iter().rev() {
             let pushed = match *part {
-                TextPart::Str(text) => self.push_bytes_down(text),
-                TextPart::U32(value) => self.push_digits_down(value),
+                TextPart::Str(text) => self.write_bytes_down(text),
+                TextPart::U32(value) => self.write_digits_down(value),
                 TextPart::Char(character) => {
                     let mut sink = self.duplicate();
-                    let pushed = sink.push_char_part_down(character);
+                    let pushed = sink.write_char_part_down(character);
                     *self = sink;
                     pushed
                 }
                 TextPart::I32(value) => {
                     let mut sink = self.duplicate();
-                    let pushed = sink.push_i32_down(value);
+                    let pushed = sink.write_i32_down(value);
                     *self = sink;
                     pushed
                 }
@@ -262,7 +262,7 @@ impl ElementSink for ArenaSink {
     #[inline]
     fn write_text_char(&mut self, element: &mut UiElement, character: char) -> bool {
         let end = self.high;
-        if !self.push_char_down(character) {
+        if !self.write_char_down(character) {
             return false;
         }
         element.text_offset = self.high;
@@ -273,7 +273,7 @@ impl ElementSink for ArenaSink {
     #[inline]
     fn write_text_u32(&mut self, element: &mut UiElement, value: u32) -> bool {
         let end = self.high;
-        if !self.push_digits_down(value) {
+        if !self.write_digits_down(value) {
             return false;
         }
         element.text_offset = self.high;
@@ -282,7 +282,7 @@ impl ElementSink for ArenaSink {
     }
 
     #[inline]
-    fn write_picture(&mut self, element: &mut UiElement, bytes: &[u8]) -> bool {
+    fn borrow_picture(&mut self, element: &mut UiElement, bytes: &[u8]) -> bool {
         element.text_offset = bytes.as_ptr().addr() as u32;
         element.text_len = bytes.len() as u32;
         true
@@ -370,7 +370,7 @@ impl ArenaSink {
     }
 
     #[inline]
-    fn push_bytes_down(&mut self, text: &str) -> bool {
+    fn write_bytes_down(&mut self, text: &str) -> bool {
         if text.len() > self.calculate_free_text_bytes() as usize {
             return false;
         }
@@ -381,7 +381,7 @@ impl ArenaSink {
         true
     }
 
-    fn push_raw_down(&mut self, bytes: &[u8]) -> Option<u32> {
+    fn write_raw_down(&mut self, bytes: &[u8]) -> Option<u32> {
         if bytes.len() > self.calculate_free_text_bytes() as usize {
             return None;
         }
@@ -396,16 +396,16 @@ impl ArenaSink {
         self.high = high;
     }
 
-    // @PERF Out-of-line like push_i32_down so mixed number and string tuples in write_text_parts
+    // @PERF Out-of-line like write_i32_down so mixed number and string tuples in write_text_parts
     // fold cleanly at call sites (115 instructions fewer per frame in showcase)
     #[inline(never)]
-    fn push_char_part_down(&mut self, character: char) -> bool {
-        self.push_char_down(character)
+    fn write_char_part_down(&mut self, character: char) -> bool {
+        self.write_char_down(character)
     }
 
     // @PERF Encodes UTF-8 by hand because copying a runtime length links memmove into the guest
     #[inline]
-    fn push_char_down(&mut self, character: char) -> bool {
+    fn write_char_down(&mut self, character: char) -> bool {
         let code = u32::from(character);
         let len = character.len_utf8() as u32;
         if self.calculate_free_text_bytes() < len {
@@ -429,12 +429,12 @@ impl ArenaSink {
     }
 
     #[inline(never)]
-    fn push_i32_down(&mut self, value: i32) -> bool {
-        self.push_digits_down(value.unsigned_abs()) && (value >= 0 || self.push_bytes_down("-"))
+    fn write_i32_down(&mut self, value: i32) -> bool {
+        self.write_digits_down(value.unsigned_abs()) && (value >= 0 || self.write_bytes_down("-"))
     }
 
     #[inline]
-    fn push_digits_down(&mut self, mut value: u32) -> bool {
+    fn write_digits_down(&mut self, mut value: u32) -> bool {
         if self.calculate_free_text_bytes() < U32_DIGITS as u32 {
             return false;
         }
@@ -503,7 +503,7 @@ impl<const N: usize> TextBuffer<N> {
     pub const fn new() -> Self {
         const {
             assert!(N > 0 && N <= u32::MAX as usize);
-            assert!(offset_of!(Self, bytes) == TEXT_INPUT_HEADER_SIZE);
+            assert!(offset_of!(Self, bytes) == TEXT_INPUT_HEADER_BYTES);
         }
         Self {
             len: 0,
@@ -637,7 +637,7 @@ impl Frame {
 
     /// Returns `true` if the Host dismissed top layer `id` since the previous `render()` (via an outside click or `Esc`).
     /// Guests that track open popovers, menus, or modals in `App` should clear that state when this returns `true`.
-    pub fn dismissed(&self, id: u64) -> bool {
+    pub fn is_dismissed(&self, id: u64) -> bool {
         (self.events().iter())
             .filter_map(InputEvent::dismissed)
             .any(|event| event.id() == id)
@@ -901,7 +901,7 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&Frame, &mut
         0
     };
     let capture = if ui.has_requested_capture() {
-        FRAME_OUTPUT_WANTS_CAPTURE
+        FRAME_OUTPUT_REQUEST_CAPTURE
     } else {
         0
     };

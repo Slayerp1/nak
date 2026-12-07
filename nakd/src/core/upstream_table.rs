@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use quinn_proto::VarInt;
 
-use nak_abi::wire::MAX_RESPONSE_LEN;
+use nak_abi::wire::MAX_RESPONSE_BYTES;
 
 use crate::limits::{HANDSHAKE_TIMEOUT, LineTicket, MemoryGuard, UPSTREAM_TIMEOUT, UpstreamSlot};
 use crate::upstream::ResponseReader;
@@ -26,7 +26,7 @@ pub(super) struct UpstreamTable {
     pub(super) ready            : VecDeque<UpstreamId>,
     pub(super) idle             : VecDeque<IdleReturn>,
     pub(super) deadlines        : BTreeSet<(Instant, UpstreamId)>,
-    /// The longest unary body of unknown length that an upstream relays, `MAX_RESPONSE_LEN` outside the tests.
+    /// The longest unary body of unknown length that an upstream relays, `MAX_RESPONSE_BYTES` outside the tests.
     pub(super) max_response_len : u32,
     dropped                     : Arc<Mutex<Vec<UpstreamId>>>,
 }
@@ -39,7 +39,7 @@ impl Default for UpstreamTable {
             ready: VecDeque::new(),
             idle: VecDeque::new(),
             deadlines: BTreeSet::new(),
-            max_response_len: MAX_RESPONSE_LEN,
+            max_response_len: MAX_RESPONSE_BYTES,
             dropped: Arc::default(),
         }
     }

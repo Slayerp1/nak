@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 
 use nak_abi::ABI_VERSION;
 use nak_abi::nak_file::{
-    MIN_FRAME_ARENA_SIZE, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SYM_TAG_PREFIX,
-    SYM_TAG_SIZE, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE,
+    MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES, SIG_DOMAIN, SIGNED_HEADER_BYTES, SYM_TAG_BYTES,
+    SYM_TAG_PREFIX, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE,
 };
 use nak_abi::wire::{Flight1RequestHeader, NAK1_WIRE_VERSION, REQ_FLAG_0RTT, RequestHeader, WIRE_OP_OPEN_APP};
 use nak_pack::{PublisherKeyFile, parse_publisher_key_file, rotate_key};
@@ -263,7 +263,7 @@ pub(crate) fn build_large_image(key: &[u8; 32], code_len: usize) -> Vec<u8> {
 
 pub(crate) fn build_symbols(image: &[u8]) -> Vec<u8> {
     let header: NakHeader = bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()]);
-    let tag: String = header.signature[..SYM_TAG_SIZE]
+    let tag: String = header.signature[..SYM_TAG_BYTES]
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
@@ -327,8 +327,8 @@ fn build_image_of_code(
         abi_version: ABI_VERSION,
         app_id,
         code_size: code.len() as u32,
-        stack_size: OS_PAGE_SIZE,
-        frame_arena_size: MIN_FRAME_ARENA_SIZE,
+        stack_size: OS_PAGE_BYTES,
+        frame_arena_size: MIN_FRAME_ARENA_BYTES,
         pubkey: signing_key.verifying_key().to_bytes(),
         ..bytemuck::Zeroable::zeroed()
     };
@@ -349,7 +349,7 @@ fn build_image_of_code(
     }
     let message = [
         &SIG_DOMAIN[..],
-        &bytemuck::bytes_of(&header)[..SIGNED_HEADER_SIZE],
+        &bytemuck::bytes_of(&header)[..SIGNED_HEADER_BYTES],
         &Sha256::digest(code),
         &tlv,
     ]

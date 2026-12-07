@@ -8,15 +8,15 @@ use ed25519_dalek::{Signature, VerifyingKey};
 
 use nak_abi::delegation::{DelegationError, ParsedDelegation, parse_delegation_cert};
 use nak_abi::nak_file::{
-    MAX_DESCRIPTION_SIZE, MAX_TITLE_SIZE, NakHeader, PAYLOAD_HASH_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
-    SIGNED_PREFIX_SIZE, TLV_HEADER_SIZE,
+    MAX_DESCRIPTION_BYTES, MAX_TITLE_BYTES, NakHeader, PAYLOAD_HASH_BYTES, SIG_DOMAIN, SIGNED_HEADER_BYTES,
+    SIGNED_PREFIX_BYTES, TLV_HEADER_BYTES,
 };
 use nak_abi::rotation::{ChainError, PublisherIdentity, verify_key_chain};
 
 const SIGNED_MESSAGE_STACK_SIZE: usize = 1024;
 
 const _: () = assert!(
-    SIGNED_PREFIX_SIZE + 2 * TLV_HEADER_SIZE + MAX_TITLE_SIZE + MAX_DESCRIPTION_SIZE <= SIGNED_MESSAGE_STACK_SIZE,
+    SIGNED_PREFIX_BYTES + 2 * TLV_HEADER_BYTES + MAX_TITLE_BYTES + MAX_DESCRIPTION_BYTES <= SIGNED_MESSAGE_STACK_SIZE,
     "the signed message of an app with the longest title and description fits the stack buffer"
 );
 
@@ -69,7 +69,7 @@ pub fn verify_delegation(der: &[u8], now_secs: u64) -> Result<VerifiedDelegation
 /// `key_chain` is the `TLV_TAG_KEY_CHAIN` record inside `trailing_tlv`, which the caller parsed.
 pub fn verify_signed_manifest(
     header: &NakHeader,
-    payload_hash: &[u8; PAYLOAD_HASH_SIZE],
+    payload_hash: &[u8; PAYLOAD_HASH_BYTES],
     trailing_tlv: &[u8],
     key_chain: Option<&[u8]>,
 ) -> Result<PublisherIdentity, ManifestCheckError> {
@@ -78,7 +78,7 @@ pub fn verify_signed_manifest(
     // @PERF Verify manifests with max-length titles and descriptions on the stack, allocating only for larger custom TLVs
     let mut on_stack = [0; SIGNED_MESSAGE_STACK_SIZE];
     let mut on_heap = Vec::new();
-    let message_len = SIGNED_PREFIX_SIZE + trailing_tlv.len();
+    let message_len = SIGNED_PREFIX_BYTES + trailing_tlv.len();
     let message = match on_stack.get_mut(..message_len) {
         Some(message) => message,
         None => {
@@ -88,10 +88,10 @@ pub fn verify_signed_manifest(
         }
     };
     let (domain, rest) = message.split_at_mut(SIG_DOMAIN.len());
-    let (signed_header, rest) = rest.split_at_mut(SIGNED_HEADER_SIZE);
-    let (hash, tlv) = rest.split_at_mut(PAYLOAD_HASH_SIZE);
+    let (signed_header, rest) = rest.split_at_mut(SIGNED_HEADER_BYTES);
+    let (hash, tlv) = rest.split_at_mut(PAYLOAD_HASH_BYTES);
     domain.copy_from_slice(SIG_DOMAIN);
-    signed_header.copy_from_slice(&bytemuck::bytes_of(header)[..SIGNED_HEADER_SIZE]);
+    signed_header.copy_from_slice(&bytemuck::bytes_of(header)[..SIGNED_HEADER_BYTES]);
     hash.copy_from_slice(payload_hash);
     tlv.copy_from_slice(trailing_tlv);
     key.verify_strict(message, &signature)

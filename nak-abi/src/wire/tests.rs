@@ -6,7 +6,7 @@ use std::vec::Vec;
 use super::*;
 use crate::ABI_VERSION;
 use crate::nak_file::{
-    MAX_TRAILING_TLV_SIZE, MIN_FRAME_ARENA_SIZE, NAK_MAGIC, OS_PAGE_SIZE, TLV_CRITICAL_BIT, TLV_TAG_DESCRIPTION,
+    MAX_TRAILING_TLV_BYTES, MIN_FRAME_ARENA_BYTES, NAK_MAGIC, OS_PAGE_BYTES, TLV_CRITICAL_BIT, TLV_TAG_DESCRIPTION,
     TLV_TAG_TITLE,
 };
 
@@ -81,7 +81,7 @@ fn a_catalog_keeps_only_the_slug_of_an_app_this_client_cannot_read() {
     flagged.flags = 1;
     let mut no_code = build_header();
     no_code.code_size = 0;
-    let long_record = vec![b'x'; MAX_TRAILING_TLV_SIZE];
+    let long_record = vec![b'x'; MAX_TRAILING_TLV_BYTES];
     let apps = [
         app("a", build_header(), &[(TLV_TAG_TITLE, b"Known")]),
         app("b", newer, &[]),
@@ -182,8 +182,8 @@ fn a_hostile_catalog_is_refused() {
         ("a byte past the end", trailing, CatalogError::TrailingBytes),
         (
             "past the size cap",
-            vec![0; MAX_CATALOG_SIZE + 1],
-            CatalogError::TooLarge(MAX_CATALOG_SIZE + 1),
+            vec![0; MAX_CATALOG_BYTES + 1],
+            CatalogError::TooLarge(MAX_CATALOG_BYTES + 1),
         ),
     ];
     for (name, bytes, expected) in rows {
@@ -417,7 +417,7 @@ fn the_header_validators_refuse_what_the_wire_does_not_allow() {
         (
             "a body of the largest response",
             ResponseHeader {
-                body_len_hint: MAX_RESPONSE_LEN,
+                body_len_hint: MAX_RESPONSE_BYTES,
                 ..ok
             },
             Ok(()),
@@ -425,10 +425,10 @@ fn the_header_validators_refuse_what_the_wire_does_not_allow() {
         (
             "a body past the largest response",
             ResponseHeader {
-                body_len_hint: MAX_RESPONSE_LEN + 1,
+                body_len_hint: MAX_RESPONSE_BYTES + 1,
                 ..ok
             },
-            Err(WireError::BodyLengthHint(MAX_RESPONSE_LEN + 1)),
+            Err(WireError::BodyLengthHint(MAX_RESPONSE_BYTES + 1)),
         ),
         (
             "a reserved byte",
@@ -496,10 +496,10 @@ fn the_header_validators_refuse_what_the_wire_does_not_allow() {
         (
             "an image past the cap",
             Flight1ResponseHeader {
-                nak_len: MAX_IMAGE_SIZE as u32 + 1,
+                nak_len: MAX_IMAGE_BYTES as u32 + 1,
                 ..follows
             },
-            Err(WireError::NakLength(MAX_IMAGE_SIZE as u32 + 1)),
+            Err(WireError::NakLength(MAX_IMAGE_BYTES as u32 + 1)),
         ),
         (
             "a slug past the cap",
@@ -547,10 +547,10 @@ fn the_header_validators_refuse_what_the_wire_does_not_allow() {
             "a catalog past the cap",
             Flight1ResponseHeader {
                 status: FLIGHT1_CATALOG_FOLLOWS,
-                nak_len: MAX_CATALOG_SIZE as u32 + 1,
+                nak_len: MAX_CATALOG_BYTES as u32 + 1,
                 ..not_found
             },
-            Err(WireError::NakLength(MAX_CATALOG_SIZE as u32 + 1)),
+            Err(WireError::NakLength(MAX_CATALOG_BYTES as u32 + 1)),
         ),
         (
             "a catalog with a route payload",
@@ -617,7 +617,7 @@ fn a_forwarded_head_holds_34_pairs_in_4352_bytes_of_metadata_past_the_limits_of_
     let pairs: Vec<(&[u8], &[u8])> = vec![(b"k", &value); MAX_UPSTREAM_META_PAIRS];
     let meta = build_meta(&pairs);
     assert_eq!((pairs.len(), meta.len()), (34, 4352), "the rows hold the two limits");
-    assert_eq!(meta.len(), MAX_UPSTREAM_META_LEN);
+    assert_eq!(meta.len(), MAX_UPSTREAM_META_BYTES);
     let forwarded = RequestHeader {
         wire_version: NAK1_WIRE_VERSION,
         wire_op: WIRE_OP_QUERY,
@@ -709,9 +709,9 @@ fn build_header() -> NakHeader {
         rodata_size: 0,
         data_size: 0,
         bss_size: 0,
-        stack_size: OS_PAGE_SIZE,
-        frame_arena_size: MIN_FRAME_ARENA_SIZE,
-        heap_size: OS_PAGE_SIZE,
+        stack_size: OS_PAGE_BYTES,
+        frame_arena_size: MIN_FRAME_ARENA_BYTES,
+        heap_size: OS_PAGE_BYTES,
         pubkey: [9; 32],
         signature: [0; 64],
     }

@@ -1,5 +1,5 @@
 use nak_abi::ABI_VERSION;
-use nak_abi::nak_file::{NakHeader, SIGNED_HEADER_SIZE};
+use nak_abi::nak_file::{NakHeader, SIGNED_HEADER_BYTES};
 use nak_pack::derive_pubkey;
 
 use super::*;
@@ -42,7 +42,7 @@ fn a_catalog_with_one_bad_entry_fails_the_whole_load() {
     let good = build_listed_image(&TEST_KEY, 1, "Chat", "");
     let foreign = build_listed_image(&OTHER_KEY, 2, "Other", "");
     let mut flipped = build_listed_image(&TEST_KEY, 3, "Flipped", "");
-    flipped[SIGNED_HEADER_SIZE] ^= 1;
+    flipped[SIGNED_HEADER_BYTES] ^= 1;
     let root = build_listed_image(&TEST_KEY, 4, "Root", "");
     let rotated = rotate_image(&build_listed_image(&TEST_KEY, 5, "Rotated", ""), &build_rotated_key(1));
     let bodies = [

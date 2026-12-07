@@ -19,9 +19,9 @@ use crate::layout::CacheAlignedElement;
 use crate::scale::resolve_scale_permille;
 use interpreter::Cpu;
 use nak_abi::ABI_VERSION;
-use nak_abi::element::{MAX_EXT_WORDS, TEXT_INPUT_HEADER_SIZE, UiElement};
+use nak_abi::element::{MAX_EXT_WORDS, TEXT_INPUT_HEADER_BYTES, UiElement};
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FrameContext, HOST_INPUT_ALIGN, MAX_HOST_INPUT_DIVISOR};
-use nak_abi::nak_file::{EnvelopeError, HeaderError, NakEnvelope, OS_PAGE_SIZE, SectionLayout, parse_nak_envelope};
+use nak_abi::nak_file::{EnvelopeError, HeaderError, NakEnvelope, OS_PAGE_BYTES, SectionLayout, parse_nak_envelope};
 use nak_abi::queue::{MAX_SQES, Sqe};
 use nak_abi::rotation::{ChainError, PublisherIdentity};
 use nak_transport::{ManifestCheckError, verify_signed_manifest};
@@ -484,13 +484,13 @@ impl MmuSandbox {
         unsafe {
             sandbox.commit_section(
                 l.rodata_offset,
-                l.rodata_size.next_multiple_of(OS_PAGE_SIZE),
+                l.rodata_size.next_multiple_of(OS_PAGE_BYTES),
                 image.envelope.rodata,
                 true,
             )?;
             sandbox.commit_section(
                 l.data_offset,
-                l.data_bss_size.next_multiple_of(OS_PAGE_SIZE),
+                l.data_bss_size.next_multiple_of(OS_PAGE_BYTES),
                 image.envelope.data,
                 false,
             )?;
@@ -564,8 +564,8 @@ impl MmuSandbox {
     #[inline(always)]
     fn check(&self, addr: u32, size: u32, is_write: bool) -> Result<*mut u8, SandboxTrap> {
         let l = &self.layout;
-        let data_bss_pages = l.data_bss_size.next_multiple_of(OS_PAGE_SIZE);
-        let rodata_pages = l.rodata_size.next_multiple_of(OS_PAGE_SIZE);
+        let data_bss_pages = l.data_bss_size.next_multiple_of(OS_PAGE_BYTES);
+        let rodata_pages = l.rodata_size.next_multiple_of(OS_PAGE_BYTES);
         // @PERF Stack first, because compiled guests hit spills and locals far more than any other section.
         let allowed = is_inside(addr, size, l.stack_offset, l.stack_top - l.stack_offset)
             || is_inside(addr, size, l.data_offset, data_bss_pages)
@@ -605,7 +605,7 @@ pub struct GuestArena<'a> {
 impl<'a> GuestArena<'a> {
     pub fn read_frame_context(&self) -> FrameContext {
         let mut ctx = MaybeUninit::<FrameContext>::uninit();
-        // @SAFETY The Frame Arena is committed and starts with the `FRAME_CONTEXT_SIZE` bytes of the FrameContext, and
+        // @SAFETY The Frame Arena is committed and starts with the `FRAME_CONTEXT_BYTES` bytes of the FrameContext, and
         // any bytes make a valid `FrameContext`.
         unsafe {
             copy_from_guest(
@@ -783,22 +783,22 @@ impl<'a> GuestArena<'a> {
         out: &mut Vec<u8>,
     ) -> Result<(), AppendError> {
         let field = capacity
-            .checked_add(TEXT_INPUT_HEADER_SIZE as u32)
+            .checked_add(TEXT_INPUT_HEADER_BYTES as u32)
             .filter(|_| (offset & 3) == 0 && capacity > 0)
             .and_then(|field_bytes| self.find_persistent(offset, field_bytes));
         let Some(field) = field else {
             cold_path();
             return Err(AppendError::InvalidRange);
         };
-        let mut header = [0; TEXT_INPUT_HEADER_SIZE];
+        let mut header = [0; TEXT_INPUT_HEADER_BYTES];
         // @SAFETY `find_persistent` proved the header and the `capacity` bytes after it lie inside one committed section
-        unsafe { copy_from_guest(header.as_mut_ptr(), field, TEXT_INPUT_HEADER_SIZE) };
+        unsafe { copy_from_guest(header.as_mut_ptr(), field, TEXT_INPUT_HEADER_BYTES) };
         let len = u32::from_le_bytes(header);
         if len > capacity {
             cold_path();
             return Err(AppendError::InvalidRange);
         }
-        append_from_guest(field.wrapping_add(TEXT_INPUT_HEADER_SIZE), len as usize, max_out, out)
+        append_from_guest(field.wrapping_add(TEXT_INPUT_HEADER_BYTES), len as usize, max_out, out)
     }
 
     pub(crate) fn frame_fits(&self, count: u32, frame_bytes_used: u32) -> bool {
@@ -2202,7 +2202,7 @@ mod tests {
 
         let mut header = test_header(4, 5, 4);
         header.bss_size = 4;
-        header.heap_size = OS_PAGE_SIZE;
+        header.heap_size = OS_PAGE_BYTES;
         let image = signed_image(header, &[&NOP[..], b"hello", &[1, 2, 3, 4]].concat());
         let mut mem = MmuSandbox::new(&verify_nak(&image).unwrap()).unwrap();
         let l = mem.layout;
@@ -2210,13 +2210,13 @@ mod tests {
 
         assert_eq!(mem.load::<4>(l.rodata_offset), Ok(*b"hell"));
         assert_eq!(mem.load::<8>(l.data_offset), Ok([1, 2, 3, 4, 0, 0, 0, 0]));
-        assert_eq!(mem.load::<4>(l.rodata_offset + OS_PAGE_SIZE - 4), Ok([0; 4]));
-        assert_eq!(mem.store(l.data_offset + OS_PAGE_SIZE - 4, [0; 4]), Ok(()));
+        assert_eq!(mem.load::<4>(l.rodata_offset + OS_PAGE_BYTES - 4), Ok([0; 4]));
+        assert_eq!(mem.store(l.data_offset + OS_PAGE_BYTES - 4, [0; 4]), Ok(()));
 
         let mav =
             |addr: u32, size: u32, is_write: bool| Some(SandboxTrap::MemoryAccessViolation { addr, size, is_write });
-        let rodata_tail = l.rodata_offset + OS_PAGE_SIZE - 2;
-        let bss_tail = l.data_offset + OS_PAGE_SIZE - 2;
+        let rodata_tail = l.rodata_offset + OS_PAGE_BYTES - 2;
+        let bss_tail = l.data_offset + OS_PAGE_BYTES - 2;
         let below_stack = l.stack_offset - 4;
         let straddle = frame_end - 2;
         let layer1 = [
@@ -2267,7 +2267,7 @@ mod tests {
         }
 
         use Protection::*;
-        let page = OS_PAGE_SIZE as i64;
+        let page = OS_PAGE_BYTES as i64;
         let layer2 = [
             (-(GUARD_BYTES as i64), NoAccess, "Lower Guard start"),
             (-1, NoAccess, "Lower Guard end"),

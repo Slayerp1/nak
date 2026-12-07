@@ -22,10 +22,10 @@ pub const MAX_TIMEOUT_MS: u32 = 120_000;
 pub const OP_QUERY: u16 = 1;
 /// State-changing request to the app's origin server, sent at most once without automatic retry.
 pub const OP_ACTION: u16 = 2;
-/// Opens a server-to-guest stream and completes once at its response header (returning at most `wire::MAX_STREAM_CHUNK_LEN`
+/// Opens a server-to-guest stream and completes once at its response header (returning at most `wire::MAX_STREAM_CHUNK_BYTES`
 /// initial or error payload bytes).
 pub const OP_STREAM_OPEN: u16 = 3;
-/// Reads the next chunk (up to `wire::MAX_STREAM_CHUNK_LEN` bytes) from the open stream in `Sqe::handle`.
+/// Reads the next chunk (up to `wire::MAX_STREAM_CHUNK_BYTES` bytes) from the open stream in `Sqe::handle`.
 pub const OP_STREAM_READ: u16 = 4;
 /// Cancels the in-flight request matching `Sqe::user_data`, or closes the stream in `Sqe::handle`.
 pub const OP_CANCEL: u16 = 5;
@@ -40,7 +40,7 @@ pub const OP_LOG_WARNING: u16 = 9;
 /// Like `OP_LOG_INFO`, as an error.
 pub const OP_LOG_ERROR: u16 = 10;
 /// The bytes of one line of `OP_LOG_INFO`, `OP_LOG_WARNING` or `OP_LOG_ERROR`.
-pub const MAX_LOG_LEN: usize = 1024;
+pub const MAX_LOG_BYTES: usize = 1024;
 
 /// Holds an `OP_QUERY` until the handshake finishes so it is excluded from `0-RTT` early data.
 pub const SQE_NO_0RTT: u16 = 1 << 0;
@@ -88,7 +88,7 @@ pub const CQE_OUTCOME_CANCELLED: u8 = 3;
 /// `0`. Each of those four ops completes once with a `Cqe` carrying its `user_data`. `OP_CANCEL` takes either `user_data`
 /// or `handle` (not both). `OP_NAVIGATE_ROUTE` takes a non-empty `path` and optional `SQE_REPLACE_ROUTE`.
 /// `OP_SCROLL_INTO_VIEW` takes an element id (other than `0` and `DISABLED_ID`) in `user_data` and optional
-/// `SQE_SCROLL_START`. The three log ops take a `path` of 1 to `MAX_LOG_LEN` bytes and leave every other field at 0.
+/// `SQE_SCROLL_START`. The three log ops take a `path` of 1 to `MAX_LOG_BYTES` bytes and leave every other field at 0.
 /// `OP_CANCEL`, `OP_NAVIGATE_ROUTE`, `OP_SCROLL_INTO_VIEW` and the log ops do not emit their own `Cqe`.
 ///
 /// After a `GuestPanic` the Host reads the log ops of the list at `FrameContext::sqe_offset` from the same sections as
@@ -111,11 +111,11 @@ pub struct Sqe {
     pub timeout_ms   : u32,
     /// Guest address of the UTF-8 request path, route or log line, or `0`.
     pub path_ptr     : u32,
-    /// Byte length of the path at `path_ptr`, at most `MAX_ROUTE_LEN`, and at most `MAX_LOG_LEN` for a log line.
+    /// Byte length of the path at `path_ptr`, at most `MAX_ROUTE_BYTES`, and at most `MAX_LOG_BYTES` for a log line.
     pub path_len     : u32,
     /// Guest address of the encoded metadata pairs, or `0`.
     pub meta_ptr     : u32,
-    /// Byte length of the metadata at `meta_ptr`, at most `MAX_SQE_META_LEN`.
+    /// Byte length of the metadata at `meta_ptr`, at most `MAX_SQE_META_BYTES`.
     pub meta_len     : u32,
     /// Guest address of the request body, or `0`.
     pub send_ptr     : u32,
@@ -124,7 +124,7 @@ pub struct Sqe {
     pub send_len     : u32,
     /// Guest heap address where the Host writes the response payload, or `0` when `recv_len` is `0`.
     pub recv_ptr     : u32,
-    /// Capacity in bytes at `recv_ptr`, at most `MAX_SQE_RECV_LEN`.
+    /// Capacity in bytes at `recv_ptr`, at most `MAX_SQE_RECV_BYTES`.
     pub recv_len     : u32,
     /// Request body `wire::CONTENT_*` tag up to `255` or a tag of the app from `256` when `send_len > 0`, or `0`.
     pub content_type : u16,

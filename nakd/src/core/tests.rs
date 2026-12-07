@@ -17,10 +17,10 @@ use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
 
 use nak_abi::wire::{
-    CONTENT_BYTES, CONTENT_UTF8, FLIGHT1_NAK_FOLLOWS, Flight1ResponseHeader, MAX_REQUEST_HEADERS_BYTES, MAX_ROUTE_LEN,
-    MAX_SQE_META_LEN, MUX_FILE_INITIAL_CREDIT, MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS, OUTCOME_GATEWAY_ERROR,
-    REQ_FLAG_0RTT, RequestHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND,
-    WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_QUERY,
+    CONTENT_BYTES, CONTENT_UTF8, FLIGHT1_NAK_FOLLOWS, Flight1ResponseHeader, MAX_REQUEST_HEADERS_BYTES,
+    MAX_ROUTE_BYTES, MAX_SQE_META_BYTES, MUX_FILE_INITIAL_CREDIT, MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS,
+    OUTCOME_GATEWAY_ERROR, REQ_FLAG_0RTT, RequestHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG,
+    TRANSPORT_ERR_NOT_FOUND, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_QUERY,
 };
 use nak_transport::{
     IDLE_TIMEOUT, MAX_TRANSMIT_SEGMENTS, MuxEvent, SystemClock, build_client_quic_config, build_client_tls_config,
@@ -204,8 +204,8 @@ fn a_tcp_client_without_alpn_is_refused_after_the_handshake() {
 fn the_most_streams_of_a_connection_with_the_largest_heads_get_their_answers() {
     let mut harness = Harness::new();
     let mut client = harness.connect_tcp();
-    let path = [b"/".as_slice(), &[b'p'; MAX_ROUTE_LEN - 1]].concat();
-    let meta = build_meta(b"k", &vec![b'v'; MAX_SQE_META_LEN - 5]);
+    let path = [b"/".as_slice(), &[b'p'; MAX_ROUTE_BYTES - 1]].concat();
+    let meta = build_meta(b"k", &vec![b'v'; MAX_SQE_META_BYTES - 5]);
     let request = build_request(WIRE_OP_QUERY, b"", &path, &meta, 0);
     let count = MUX_MAX_STREAMS;
     let streams: Vec<u32> = (0..count)

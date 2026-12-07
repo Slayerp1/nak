@@ -7,7 +7,7 @@ use mio::Poll;
 use quinn_proto::TransportConfig;
 
 use nak_abi::wire::{
-    ERR_BUSY, MAX_ROUTE_LEN, MAX_SQE_META_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, TRANSPORT_ERR_BUSY, WIRE_OP_STREAM,
+    ERR_BUSY, MAX_ROUTE_BYTES, MAX_SQE_META_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME, TRANSPORT_ERR_BUSY, WIRE_OP_STREAM,
 };
 
 use super::memory::{
@@ -585,8 +585,8 @@ fn one_hundred_twenty_uploads_with_a_head_of_8_kib_and_a_body_of_one_byte_on_one
         let shared = harness.core.shared().clone();
         let mut waiter = Client::connect_at(&mut harness, transport, ipv4_client(30, 50_000));
         let mut heads = Client::connect_at(&mut harness, transport, ipv4_client(20, 50_000));
-        let path = [b"/up?".as_slice(), &vec![b'h'; MAX_ROUTE_LEN - 4]].concat();
-        let meta = build_meta(b"warm", &vec![b'm'; MAX_SQE_META_LEN - 8]);
+        let path = [b"/up?".as_slice(), &vec![b'h'; MAX_ROUTE_BYTES - 4]].concat();
+        let meta = build_meta(b"warm", &vec![b'm'; MAX_SQE_META_BYTES - 8]);
         let head = build_request(WIRE_OP_ACTION, b"", &path, &meta, 1);
         assert!(head.len() > 8 << 10, "{transport:?}");
         let keys: Vec<Key> = (0..HEAD_UPLOADS)

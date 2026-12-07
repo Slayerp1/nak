@@ -127,7 +127,7 @@ Each request starts with a 16-byte little-endian `RequestHeader` (Python `struct
 | `4..6` | `content_type` | `u16` | The content type the client sent, a `CONTENT_*` of NAK in `0..=255` (`0` Bytes, `1` Utf8, `2` Pod, `3` Postcard, `4` Json) or an app-defined tag in `256..=65535` |
 | `6..8` | `slug_len` | `u16` | `0` (stripped before forwarding) |
 | `8..10` | `path_len` | `u16` | `1..=4096` |
-| `10..12` | `meta_len` | `u16` | `0..=4352` (`MAX_UPSTREAM_META_LEN`) |
+| `10..12` | `meta_len` | `u16` | `0..=4352` (`MAX_UPSTREAM_META_BYTES`) |
 | `12..16` | `body_len` | `u32` | `0..=16_777_216` (`16 MiB`, `0` on `WIRE_OP_QUERY`) |
 
 Three sections follow those 16 bytes back-to-back:

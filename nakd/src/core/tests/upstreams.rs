@@ -4,7 +4,7 @@ use std::time::Duration;
 use quinn_proto::{ClientConfig, ReadError};
 
 use nak_abi::wire::{
-    ERR_VIEW_CLOSED, MAX_RESPONSE_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, OUTCOME_APP_ERROR, OUTCOME_GATEWAY_ERROR,
+    ERR_VIEW_CLOSED, MAX_RESPONSE_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME, OUTCOME_APP_ERROR, OUTCOME_GATEWAY_ERROR,
     TRANSPORT_ERR_BUSY, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_TIMEOUT,
     TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_STREAM, validate_upstream_request_header,
 };
@@ -328,7 +328,7 @@ fn an_upstream_that_fails_before_or_after_its_head_answers_a_gateway_error_or_re
         } in &rows
         {
             let mut harness = Harness::with_upstreams(ServerLimits::default(), &[UPSTREAM]);
-            assert_eq!(harness.core.jobs.upstreams.max_response_len, MAX_RESPONSE_LEN);
+            assert_eq!(harness.core.jobs.upstreams.max_response_len, MAX_RESPONSE_BYTES);
             harness.core.jobs.upstreams.max_response_len = TEST_RESPONSE_CAP;
             let mut client = Client::connect(&mut harness, transport);
             let key = client.send(&mut harness, request);

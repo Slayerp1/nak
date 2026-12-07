@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use nak_abi::delegation::validate_dns_name;
 use nak_abi::route::{RouteError, RouteParts, split_route, strip_slug, write_app_route, write_percent_encoded};
-use nak_abi::wire::{DEFAULT_PORT, MAX_ROUTE_LEN};
+use nak_abi::wire::{DEFAULT_PORT, MAX_ROUTE_BYTES};
 use nak_abi::{PUBKEY_HEX_LEN, PubkeyHexError, decode_pubkey_hex, encode_pubkey_hex};
 
 const NAK_SCHEME: &str = "nak://";
@@ -427,7 +427,7 @@ fn holds_parameter(query: Option<&str>, name: &str) -> bool {
 fn format_route_error(error: RouteError, text: &str) -> String {
     match error {
         RouteError::TooLong => {
-            format!("the path, query and fragment of {text} pass the {MAX_ROUTE_LEN}-byte limit")
+            format!("the path, query and fragment of {text} pass the {MAX_ROUTE_BYTES}-byte limit")
         }
         RouteError::Character(ch) => {
             format!("{text} contains the character U+{:04X}", u32::from(ch))

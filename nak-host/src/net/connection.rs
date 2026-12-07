@@ -19,7 +19,7 @@ use quinn_proto::{
 use rustls::{AlertDescription, CertificateError};
 use rustls_pki_types::CertificateDer;
 
-use nak_abi::wire::MAX_STREAM_CHUNK_LEN;
+use nak_abi::wire::MAX_STREAM_CHUNK_BYTES;
 use nak_transport::{
     KEEP_ALIVE_INTERVAL, MuxEvent, PeerDelegationError, TcpMux, TlsMux, TlsMuxError, Transport, UdpPort,
     read_peer_delegation, rearm_writable,
@@ -29,9 +29,9 @@ use super::{LoadError, PublisherChain};
 
 pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_RTTS: u32 = 8;
-/// The smallest stream window past `MAX_STREAM_CHUNK_LEN` whose `MAX_STREAM_DATA` `quinn-proto` sends at once, since it
+/// The smallest stream window past `MAX_STREAM_CHUNK_BYTES` whose `MAX_STREAM_DATA` `quinn-proto` sends at once, since it
 /// sends one only for a raise of an eighth of the new window.
-const MIN_RAISED_STREAM_WINDOW: u32 = MAX_STREAM_CHUNK_LEN + MAX_STREAM_CHUNK_LEN / 7;
+const MIN_RAISED_STREAM_WINDOW: u32 = MAX_STREAM_CHUNK_BYTES + MAX_STREAM_CHUNK_BYTES / 7;
 const CRYPTO_ERROR_CODES: RangeInclusive<u64> = 0x100..=0x1FF;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,7 +164,7 @@ impl Conn {
     }
 
     /// Opens a request stream sending `head` followed by `body`. On TCP, `head` leaves as one `HEADERS` frame with
-    /// `response_credit` bytes of initial response body credit. On QUIC a `quic_window` past `MAX_STREAM_CHUNK_LEN`
+    /// `response_credit` bytes of initial response body credit. On QUIC a `quic_window` past `MAX_STREAM_CHUNK_BYTES`
     /// raises the stream window to at least `MIN_RAISED_STREAM_WINDOW` before the request leaves.
     pub(super) fn open(
         &mut self,
@@ -176,7 +176,7 @@ impl Conn {
         match &mut self.link {
             Link::Quic(quic) => {
                 let stream = quic.connection.streams().open(Dir::Bi)?;
-                if quic_window > MAX_STREAM_CHUNK_LEN {
+                if quic_window > MAX_STREAM_CHUNK_BYTES {
                     let window = quic_window.max(MIN_RAISED_STREAM_WINDOW);
                     let _ = (quic.connection.recv_stream(stream)).set_window(VarInt::from_u32(window));
                 }
@@ -223,7 +223,7 @@ impl Conn {
                 (tcp.link.mux_mut()).on_bytes_consumed(stream, 0, window, true, now);
             }
             (Link::Quic(quic), StreamKey::Quic(stream)) => {
-                let window = if window > MAX_STREAM_CHUNK_LEN {
+                let window = if window > MAX_STREAM_CHUNK_BYTES {
                     window.max(MIN_RAISED_STREAM_WINDOW)
                 } else {
                     window

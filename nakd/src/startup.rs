@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nak_abi::delegation::{DelegationSan, MAX_DELEGATION_CERT_LEN, MAX_DELEGATION_SANS, NO_EXPIRATION_SECS};
+use nak_abi::delegation::{DelegationSan, MAX_DELEGATION_CERT_BYTES, MAX_DELEGATION_SANS, NO_EXPIRATION_SECS};
 use nak_abi::rotation::{PublisherIdentity, has_chain_key};
 use nak_abi::wire::{DEFAULT_DEV_PORT, DEFAULT_PORT};
 use nak_pack::{
@@ -813,9 +813,9 @@ fn read_publisher_key(path: &Path) -> Result<PublisherKeyFile, String> {
 
 fn read_delegation(path: &Path) -> Result<Vec<u8>, String> {
     let bytes = fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    if bytes.len() > MAX_DELEGATION_CERT_LEN {
+    if bytes.len() > MAX_DELEGATION_CERT_BYTES {
         return Err(format!(
-            "delegation {} is {} bytes (maximum {MAX_DELEGATION_CERT_LEN} bytes)",
+            "delegation {} is {} bytes (maximum {MAX_DELEGATION_CERT_BYTES} bytes)",
             path.display(),
             bytes.len()
         ));

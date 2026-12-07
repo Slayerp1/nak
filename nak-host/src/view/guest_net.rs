@@ -23,10 +23,10 @@ use nak_abi::queue::{
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::route::split_route;
 use nak_abi::wire::{
-    CONTENT_UTF8, MAX_HELD_SEND_BYTES, MAX_RESPONSE_LEN, MAX_SQE_META_PAIRS, MAX_SQE_RECV_LEN, MAX_STREAM_CHUNK_LEN,
-    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_OVERSIZED,
-    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS, WIRE_OP_ACTION, WIRE_OP_QUERY,
-    WIRE_OP_STREAM, validate_meta_bytes,
+    CONTENT_UTF8, MAX_HELD_SEND_BYTES, MAX_RESPONSE_BYTES, MAX_SQE_META_PAIRS, MAX_SQE_RECV_BYTES,
+    MAX_STREAM_CHUNK_BYTES, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN,
+    TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS,
+    WIRE_OP_ACTION, WIRE_OP_QUERY, WIRE_OP_STREAM, validate_meta_bytes,
 };
 
 const MAX_HELD_BYTES: u64 = 48 * 1024 * 1024;
@@ -167,7 +167,7 @@ impl GuestNet {
             meta: Vec::new(),
             body: Bytes::new(),
             content_type: 0,
-            recv_len: MAX_RESPONSE_LEN,
+            recv_len: MAX_RESPONSE_BYTES,
             timeout: PICTURE_TIMEOUT,
             deadline: now + PICTURE_TIMEOUT,
         };
@@ -440,12 +440,12 @@ impl GuestNet {
         }
         let hint = result.body_len_hint;
         let is_oversized = result.outcome == CQE_OUTCOME_TRANSPORT_ERROR && result.code == TRANSPORT_ERR_OVERSIZED;
-        let fits_hint = hint > op.recv_len && hint <= MAX_SQE_RECV_LEN;
+        let fits_hint = hint > op.recv_len && hint <= MAX_SQE_RECV_BYTES;
         if op.op == OP_QUERY && is_oversized && fits_hint && !self.has_told_oversized {
             self.has_told_oversized = true;
             let path = String::from_utf8_lossy(&op.path);
             console.push_host(&format!(
-                "response from {path} was {hint} bytes (buffer held {} bytes), call Query::reserve({hint}) to avoid the extra round trip",
+                "response from {path} was {hint} bytes (buffer held {} bytes), call Query::set_buffer_bytes({hint}) to avoid the extra round trip",
                 op.recv_len
             ));
         }
@@ -473,7 +473,7 @@ impl GuestNet {
     fn complete_open(&mut self, op: OpenOp, result: CallResult, log: &mut RequestLog) {
         let mut result = result;
         let mut is_more = result.flags & CQE_MORE != 0;
-        let max_len = op.recv_len.min(MAX_STREAM_CHUNK_LEN);
+        let max_len = op.recv_len.min(MAX_STREAM_CHUNK_BYTES);
         if result.body.len() > max_len as usize {
             if is_more {
                 self.cancel_ticket(op.ticket);
@@ -553,7 +553,7 @@ impl GuestNet {
         if !stream.waiting.is_empty() {
             self.complete_read(at, log);
         } else if let Some(origin) = &self.origin {
-            let max_len = sqe.recv_len.min(MAX_STREAM_CHUNK_LEN);
+            let max_len = sqe.recv_len.min(MAX_STREAM_CHUNK_BYTES);
             origin.net.read_stream(stream.ticket, max_len);
         }
         Ok(())
@@ -1130,7 +1130,7 @@ impl RequestLog {
     /// Fills the log past capacity with worst-case path and status lengths for panel layout tests, the last row an open
     /// stream.
     pub fn fill_longest(&mut self) {
-        let path = format!("/{}", "w".repeat(nak_abi::wire::MAX_ROUTE_LEN - 1));
+        let path = format!("/{}", "w".repeat(nak_abi::wire::MAX_ROUTE_BYTES - 1));
         for _ in 0..=LOGGED_REQUESTS {
             let id = self.push(OP_ACTION, &path);
             let completion = Cqe {

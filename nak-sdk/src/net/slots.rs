@@ -7,7 +7,7 @@ use nak_abi::queue::{
     MAX_OPEN_STREAMS, MAX_SQES, OP_CANCEL, Sqe,
 };
 use nak_abi::wire::{
-    MAX_HELD_SEND_BYTES, MAX_ROUTE_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME, TRANSPORT_ERR_OVERSIZED,
+    MAX_HELD_SEND_BYTES, MAX_ROUTE_BYTES, MAX_SQE_RECV_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME, TRANSPORT_ERR_OVERSIZED,
 };
 
 use super::blocks::{Bins, Links, calculate_class_size, find_class};
@@ -38,10 +38,10 @@ pub(super) const OPTION_NO_BLOCK: u16 = 1 << 13;
 pub(super) const OPTION_NO_SLOT_TAKEN: u16 = 1 << 14;
 pub(super) const OPTION_NO_SLOT: u16 = 1 << 15;
 pub(super) const SUCCESS_US: u64 = 1_500_000;
-/// Per-frame outgoing byte cap for calls, reserving `MAX_ROUTE_LEN` and the text of the log lines, so a `navigate` and
+/// Per-frame outgoing byte cap for calls, reserving `MAX_ROUTE_BYTES` and the text of the log lines, so a `navigate` and
 /// the lines of the same frame always fit.
 pub(super) const MAX_FRAME_SEND_BYTES: u32 =
-    MAX_SQE_SEND_BYTES_PER_FRAME - MAX_ROUTE_LEN as u32 - MAX_LOG_BYTES_PER_FRAME;
+    MAX_SQE_SEND_BYTES_PER_FRAME - MAX_ROUTE_BYTES as u32 - MAX_LOG_BYTES_PER_FRAME;
 pub(super) const SLOT_COUNT: usize = 256;
 /// `SQE_BUF` entries reserved for the deduplicated `navigate` and `scroll_into_view` submissions of the View.
 pub(super) const RESERVED_VIEW_SQES: u32 = 2;
@@ -471,7 +471,7 @@ fn end_flight(slot: &mut Slot, cqe: &Cqe, now: u64) {
         return;
     }
     let hint = cqe.body_len_hint;
-    let fits_hint = hint > calculate_class_size(usize::from(slot.class)) && hint <= MAX_SQE_RECV_LEN;
+    let fits_hint = hint > calculate_class_size(usize::from(slot.class)) && hint <= MAX_SQE_RECV_BYTES;
     let is_oversized = cqe.outcome == CQE_OUTCOME_TRANSPORT_ERROR && cqe.code == TRANSPORT_ERR_OVERSIZED;
     if is_oversized && fits_hint && !second_send {
         slot.resend_class = find_class(hint).unwrap_or(0) as u8;

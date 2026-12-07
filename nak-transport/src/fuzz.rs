@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use nak_abi::delegation::{
-    DelegationParams, DelegationSan, MAX_DELEGATION_CERT_LEN, MAX_DELEGATION_SANS, MAX_DELEGATION_TBS_LEN,
-    MAX_DNS_NAME_LEN, encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert, validate_dns_name,
+    DelegationParams, DelegationSan, MAX_DELEGATION_CERT_BYTES, MAX_DELEGATION_SANS, MAX_DELEGATION_TBS_BYTES,
+    MAX_DNS_NAME_BYTES, encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert, validate_dns_name,
 };
 use nak_abi::wire::{
     MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MUX_INITIAL_REQ_STREAM_CREDIT, MUX_KIND_CREDIT,
@@ -26,7 +26,7 @@ pub fn check_delegation(data: &[u8]) {
     if let Ok(text) = core::str::from_utf8(data)
         && validate_dns_name(text).is_ok()
     {
-        assert!(!text.is_empty() && text.len() <= MAX_DNS_NAME_LEN);
+        assert!(!text.is_empty() && text.len() <= MAX_DNS_NAME_BYTES);
     }
     let Ok(parsed) = parse_delegation_cert(data) else {
         return;
@@ -40,10 +40,10 @@ pub fn check_delegation(data: &[u8]) {
         sans: parsed.sans(),
         key_chain: parsed.key_chain,
     };
-    let mut tbs = [0; MAX_DELEGATION_TBS_LEN];
+    let mut tbs = [0; MAX_DELEGATION_TBS_BYTES];
     let tbs_len = encode_delegation_tbs(&params, &mut tbs).expect("a parsed delegation encodes");
     assert_eq!(&tbs[..tbs_len], parsed.tbs_der);
-    let mut cert = [0; MAX_DELEGATION_CERT_LEN];
+    let mut cert = [0; MAX_DELEGATION_CERT_BYTES];
     let cert_len = encode_delegation_cert(&tbs[..tbs_len], &parsed.publisher_sig, &mut cert)
         .expect("a parsed certificate encodes");
     assert_eq!(&cert[..cert_len], data);

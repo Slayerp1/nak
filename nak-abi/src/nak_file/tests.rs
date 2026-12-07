@@ -30,7 +30,7 @@ fn metadata_refuses_ignorable_characters_and_keeps_the_ones_emoji_and_scripts_ne
     for ch in refused {
         let text = format!("a{ch}b");
         assert_eq!(
-            validate_metadata_str(text.as_bytes(), MAX_TITLE_SIZE),
+            validate_metadata_str(text.as_bytes(), MAX_TITLE_BYTES),
             Err(MetadataTextError::ForbiddenChar(ch)),
             "U+{:04X}",
             u32::from(ch)
@@ -46,6 +46,6 @@ fn metadata_refuses_ignorable_characters_and_keeps_the_ones_emoji_and_scripts_ne
         "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
     ];
     for text in kept {
-        assert_eq!(validate_metadata_str(text.as_bytes(), MAX_TITLE_SIZE), Ok(text));
+        assert_eq!(validate_metadata_str(text.as_bytes(), MAX_TITLE_BYTES), Ok(text));
     }
 }

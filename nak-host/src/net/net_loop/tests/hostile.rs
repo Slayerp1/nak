@@ -1,4 +1,4 @@
-use nak_abi::nak_file::MAX_IMAGE_SIZE;
+use nak_abi::nak_file::MAX_IMAGE_BYTES;
 use nak_abi::wire::MUX_MAX_STREAMS;
 
 use super::tcp_peer::{ClientRig, RESPONSE_HEAD_LEN, ResponsePart};
@@ -13,7 +13,7 @@ fn a_lying_length_with_a_trickling_body_ends_at_the_load_timeout_and_the_origin_
     let mut rig = start_live_rig(vec![Job::new(1, JobKind::Load, "/", started)], started);
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     rig.tcp.answer(ResponsePart::Head {
-        nak_len: MAX_IMAGE_SIZE as u32,
+        nak_len: MAX_IMAGE_BYTES as u32,
     });
     rig.run_until(|rig| rig.find_job(1).rx_bytes == RESPONSE_HEAD_LEN);
     for arrived in 1..=TRICKLE_BYTES {

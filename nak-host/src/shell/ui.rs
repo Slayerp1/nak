@@ -703,7 +703,7 @@ fn write_key_popover(
             } else {
                 ButtonState::Ready
             };
-            ui.button_state(COPY_KEY, "Copy key", Variant::Secondary, state);
+            ui.button_with_state(COPY_KEY, "Copy key", Variant::Secondary, state);
         });
     });
 }

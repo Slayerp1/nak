@@ -2,8 +2,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::wire::{
-    MAX_RESPONSE_LEN, MAX_SQE_META_PAIRS, MAX_UPSTREAM_META_LEN, MAX_UPSTREAM_META_PAIRS, OUTCOME_OK, WIRE_OP_QUERY,
-    WIRE_OP_STREAM, validate_meta_bytes, validate_upstream_request_header,
+    MAX_RESPONSE_BYTES, MAX_SQE_META_PAIRS, MAX_UPSTREAM_META_BYTES, MAX_UPSTREAM_META_PAIRS, OUTCOME_OK,
+    WIRE_OP_QUERY, WIRE_OP_STREAM, validate_meta_bytes, validate_upstream_request_header,
 };
 use nak_pack::derive_pubkey;
 
@@ -47,7 +47,7 @@ fn the_four_forms_of_the_flag_parse_with_their_address_forms() {
 
 #[test]
 fn a_spec_a_prefix_or_an_address_outside_the_forms_stops_the_startup() {
-    let long_prefix = format!("/{}", "p".repeat(MAX_ROUTE_LEN));
+    let long_prefix = format!("/{}", "p".repeat(MAX_ROUTE_BYTES));
     let long_spec = format!("{long_prefix}=127.0.0.1:9001");
     let rows: [(&str, &str); 28] = [
         ("=127.0.0.1:9001", "names neither an app nor a prefix"),
@@ -272,7 +272,7 @@ fn a_forwarded_head_carries_the_gateway_pairs_after_the_pairs_of_the_client() {
     });
     let meta = &bytes[REQUEST_SIZE + 1..];
     assert!(meta.len() - full_meta.len() <= 75, "{}", meta.len() - full_meta.len());
-    assert!(meta.len() <= MAX_UPSTREAM_META_LEN);
+    assert!(meta.len() <= MAX_UPSTREAM_META_BYTES);
     assert_eq!(
         validate_meta_bytes(meta, MAX_UPSTREAM_META_PAIRS, false),
         Ok(MAX_UPSTREAM_META_PAIRS)
@@ -291,7 +291,7 @@ fn a_response_reads_its_head_then_its_body_to_the_hint_or_the_cap() {
         }
         .to_le_bytes()
     };
-    let mut finite = ResponseReader::new(MAX_RESPONSE_LEN);
+    let mut finite = ResponseReader::new(MAX_RESPONSE_BYTES);
     assert_eq!(finite.read_len(), RESPONSE_SIZE);
     assert!(finite.take_head(&head(5)[..4]).is_none());
     assert_eq!(finite.read_len(), RESPONSE_SIZE - 4);
@@ -301,10 +301,10 @@ fn a_response_reads_its_head_then_its_body_to_the_hint_or_the_cap() {
     assert!(matches!(finite.take_body(3), BodyStep::PastEnd { len: 2 }));
     assert!(finite.is_body_done() && !finite.ends_on_eof());
 
-    let mut capped = ResponseReader::new(MAX_RESPONSE_LEN);
+    let mut capped = ResponseReader::new(MAX_RESPONSE_BYTES);
     assert!(matches!(capped.take_head(&head(u32::MAX)), Some(Ok(_))));
     assert_eq!(capped.read_len(), MAX_READ_LEN);
-    let cap = MAX_RESPONSE_LEN as usize;
+    let cap = MAX_RESPONSE_BYTES as usize;
     assert!(matches!(
         capped.take_body(cap - 1),
         BodyStep::Chunk { is_end: false, .. }
@@ -314,7 +314,7 @@ fn a_response_reads_its_head_then_its_body_to_the_hint_or_the_cap() {
     assert_eq!(capped.read_len(), 1);
     assert!(matches!(capped.take_body(1), BodyStep::PastCap));
 
-    let mut live = ResponseReader::new(MAX_RESPONSE_LEN);
+    let mut live = ResponseReader::new(MAX_RESPONSE_BYTES);
     assert!(matches!(live.take_head(&head(u32::MAX)), Some(Ok(_))));
     live.lift_cap();
     assert!(matches!(live.take_body(cap + 1), BodyStep::Chunk { .. }));
@@ -324,7 +324,7 @@ fn a_response_reads_its_head_then_its_body_to_the_hint_or_the_cap() {
     let mut reserved = head(0);
     reserved[1] = 1;
     assert!(matches!(
-        ResponseReader::new(MAX_RESPONSE_LEN).take_head(&reserved),
+        ResponseReader::new(MAX_RESPONSE_BYTES).take_head(&reserved),
         Some(Err(WireError::ReservedNotZero))
     ));
 }

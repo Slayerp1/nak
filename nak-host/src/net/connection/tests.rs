@@ -8,8 +8,8 @@ use quinn_proto::{
 
 use nak_abi::delegation::DelegationSan;
 use nak_abi::wire::{
-    CLIENT_MAX_STREAM_WINDOW, ERR_BUSY, ERR_CANCELLED, Flight1RequestHeader, MAX_ROUTE_LEN, MAX_SQE_RECV_LEN,
-    MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_LEN, MUX_INITIAL_REQ_STREAM_CREDIT, WIRE_OP_ACTION, WIRE_OP_QUERY,
+    CLIENT_MAX_STREAM_WINDOW, ERR_BUSY, ERR_CANCELLED, Flight1RequestHeader, MAX_ROUTE_BYTES, MAX_SQE_RECV_BYTES,
+    MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_BYTES, MUX_INITIAL_REQ_STREAM_CREDIT, WIRE_OP_ACTION, WIRE_OP_QUERY,
     WIRE_OP_STREAM,
 };
 use nak_pack::{build_delegation, derive_pubkey};
@@ -95,7 +95,7 @@ fn a_local_unknown_ca_reads_as_another_key_and_every_other_alert_as_a_tls_failur
 #[test]
 fn the_tail_of_a_request_past_its_stream_window_waits_and_an_abandoned_tail_resets_its_stream() {
     let mut pair = QuicPair::connect();
-    let head = vec![b'h'; size_of::<Flight1RequestHeader>() + MAX_ROUTE_LEN];
+    let head = vec![b'h'; size_of::<Flight1RequestHeader>() + MAX_ROUTE_BYTES];
     let body = Bytes::from(vec![b'b'; 2 * MUX_INITIAL_REQ_STREAM_CREDIT as usize]);
     let held = pair.client.open(head.clone(), body.clone(), 0, 0).unwrap();
     let beside = pair.client.open(head.clone(), Bytes::new(), 0, 0).unwrap();
@@ -135,7 +135,7 @@ fn a_quic_stream_at_a_demand_of_0_keeps_the_server_within_its_window_and_a_deman
         }
         pair.pump();
     }
-    assert_eq!(sent, MAX_STREAM_CHUNK_LEN as usize);
+    assert_eq!(sent, MAX_STREAM_CHUNK_BYTES as usize);
     let read: usize = (pair.client.set_read_demand(stream, 1000).iter())
         .map(|signal| match signal {
             Signal::Bytes { bytes, .. } => bytes.len(),
@@ -151,13 +151,13 @@ fn a_quic_stream_at_a_demand_of_0_keeps_the_server_within_its_window_and_a_deman
 #[test]
 fn a_quic_call_opens_with_the_window_of_its_whole_answer_and_a_smaller_one_keeps_the_default() {
     let mut pair = QuicPair::connect();
-    let largest_call = MAX_SQE_RECV_LEN + 1 + RESPONSE_SIZE as u32;
+    let largest_call = MAX_SQE_RECV_BYTES + 1 + RESPONSE_SIZE as u32;
     let rows = [
         ((1 << 20) + 1, (1 << 20) + 1),
         (largest_call, largest_call),
-        (MAX_STREAM_CHUNK_LEN + 1, MIN_RAISED_STREAM_WINDOW),
-        (MAX_STREAM_CHUNK_LEN, MAX_STREAM_CHUNK_LEN),
-        (MAX_STREAM_CHUNK_LEN - 1, MAX_STREAM_CHUNK_LEN),
+        (MAX_STREAM_CHUNK_BYTES + 1, MIN_RAISED_STREAM_WINDOW),
+        (MAX_STREAM_CHUNK_BYTES, MAX_STREAM_CHUNK_BYTES),
+        (MAX_STREAM_CHUNK_BYTES - 1, MAX_STREAM_CHUNK_BYTES),
     ];
     let streams = rows.map(|(window, _)| {
         let stream = pair.client.open(b"head".to_vec(), Bytes::new(), 0, window);
@@ -273,7 +273,7 @@ fn a_claim_after_the_unclaimed_chunk_arrived_opens_the_quic_window_for_the_rest(
     const CLAIMED: usize = 768 * 1024;
     let mut pair = QuicPair::connect();
     let stream = (pair.client)
-        .open(b"head".to_vec(), Bytes::new(), 0, MAX_STREAM_CHUNK_LEN)
+        .open(b"head".to_vec(), Bytes::new(), 0, MAX_STREAM_CHUNK_BYTES)
         .unwrap();
     let StreamKey::Quic(id) = stream else {
         unreachable!("a QUIC connection opens QUIC streams");
@@ -283,7 +283,7 @@ fn a_claim_after_the_unclaimed_chunk_arrived_opens_the_quic_window_for_the_rest(
     let piece = vec![b'd'; 64 * 1024];
     let mut sent = 0;
     let mut received = 0;
-    for end in [MAX_STREAM_CHUNK_LEN as usize, CLAIMED] {
+    for end in [MAX_STREAM_CHUNK_BYTES as usize, CLAIMED] {
         if end == CLAIMED {
             let window = (CLAIMED - received) as u32;
             pair.client.grant_claimed_window(stream, window, now);
@@ -327,7 +327,7 @@ fn a_quic_stream_and_a_held_picture_keep_their_window_while_their_reader_waits()
         }
         pair.pump();
     }
-    assert_eq!(sent, [MAX_STREAM_CHUNK_LEN as usize; 2]);
+    assert_eq!(sent, [MAX_STREAM_CHUNK_BYTES as usize; 2]);
 }
 
 // Catches a client QUIC window of one kind of response past the term of the bound of one View, which adds 3
@@ -337,9 +337,9 @@ fn a_quic_stream_and_a_held_picture_keep_their_window_while_their_reader_waits()
 fn the_windows_a_quic_client_opens_for_one_view_behind_a_server_that_holds_back_every_answer_add_up_to_194_mib() {
     let mut pair = QuicPair::connect();
     let jobs = [
-        build_call_job(WIRE_OP_QUERY, MAX_SQE_RECV_LEN),
+        build_call_job(WIRE_OP_QUERY, MAX_SQE_RECV_BYTES),
         build_call_job(WIRE_OP_ACTION, 1024),
-        build_call_job(WIRE_OP_STREAM, MAX_SQE_RECV_LEN),
+        build_call_job(WIRE_OP_STREAM, MAX_SQE_RECV_BYTES),
         build_picture_job(),
         build_picture_job(),
     ];
@@ -359,8 +359,8 @@ fn the_windows_a_quic_client_opens_for_one_view_behind_a_server_that_holds_back_
         }
         sent
     });
-    let chunk = u64::from(MAX_STREAM_CHUNK_LEN);
-    let largest = u64::from(MAX_SQE_RECV_LEN) + 1 + RESPONSE_SIZE as u64;
+    let chunk = u64::from(MAX_STREAM_CHUNK_BYTES);
+    let largest = u64::from(MAX_SQE_RECV_BYTES) + 1 + RESPONSE_SIZE as u64;
     let grown = u64::from(CLIENT_MAX_STREAM_WINDOW);
     assert_eq!(held, [largest, chunk, chunk, chunk, grown]);
     let view = 3 * held[0] + 117 * held[1] + 32 * held[2] + 15 * held[3] + held[4];
@@ -536,7 +536,7 @@ fn build_call_job(wire_op: u8, recv_len: u32) -> Job {
 }
 
 fn build_picture_job() -> Job {
-    let picture = PictureFetch::new(build_call(WIRE_OP_QUERY, MAX_SQE_RECV_LEN));
+    let picture = PictureFetch::new(build_call(WIRE_OP_QUERY, MAX_SQE_RECV_BYTES));
     Job::new(1, JobKind::Picture(Box::new(picture)), "/", Instant::now())
 }
 

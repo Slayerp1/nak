@@ -4,7 +4,8 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::nak_file::{
-    MAX_IMAGE_SIZE, NakHeader, PAYLOAD_HASH_SIZE, SectionLayout, TlvMetadata, parse_trailing_tlv, validate_metadata_str,
+    MAX_IMAGE_BYTES, NakHeader, PAYLOAD_HASH_BYTES, SectionLayout, TlvMetadata, parse_trailing_tlv,
+    validate_metadata_str,
 };
 
 /// TLS 1.3 and QUIC ALPN protocol identifier for `nak/1`.
@@ -113,20 +114,20 @@ pub const ERR_PROTOCOL: u32 = 6;
 pub const ERR_BUSY: u32 = 7;
 
 /// Maximum byte length of an app slug (`a-z`, `0-9`, `-`, `_`).
-pub const MAX_SLUG_LEN: usize = 64;
+pub const MAX_SLUG_BYTES: usize = 64;
 /// Maximum byte length of a route. On the wire it bounds the `/path?query` of a request, and in a client the path, the
 /// query and the fragment with their `?` and `#`, since the fragment stays in the client.
-pub const MAX_ROUTE_LEN: usize = 4096;
+pub const MAX_ROUTE_BYTES: usize = 4096;
 /// Maximum packed metadata byte length a client request may carry.
-pub const MAX_SQE_META_LEN: usize = 4096;
+pub const MAX_SQE_META_BYTES: usize = 4096;
 /// Maximum metadata size forwarded to a gateway, leaving headroom for `nakd`-appended pairs.
-pub const MAX_UPSTREAM_META_LEN: usize = MAX_SQE_META_LEN + 256;
+pub const MAX_UPSTREAM_META_BYTES: usize = MAX_SQE_META_BYTES + 256;
 /// Maximum metadata key-value pairs a client request may carry.
 pub const MAX_SQE_META_PAIRS: usize = 32;
 /// Maximum metadata pairs forwarded to a gateway, the pairs of a client and the two that `nakd` appends.
 pub const MAX_UPSTREAM_META_PAIRS: usize = MAX_SQE_META_PAIRS + 2;
 /// Byte length of the `(u16 key_len, u16 val_len)` prefix of one packed metadata pair.
-pub const META_PAIR_PREFIX_SIZE: usize = 2 * size_of::<u16>();
+pub const META_PAIR_PREFIX_BYTES: usize = 2 * size_of::<u16>();
 /// Reserved metadata key prefix (`b"nak-"`) forbidden on client requests and used by `nakd` for gateway-injected
 /// pairs (such as `nak-client-ip` and `nak-early-data`) forwarded to `--upstream` backends.
 pub const NAK_KEY_PREFIX: &[u8] = b"nak-";
@@ -135,22 +136,22 @@ pub const MAX_SQE_SEND_BYTES_PER_FRAME: u32 = 16 * 1024 * 1024;
 /// Maximum total outgoing request bytes held across open calls of one guest instance before new calls fail with `Busy`.
 pub const MAX_HELD_SEND_BYTES: u32 = 32 * 1024 * 1024;
 /// Maximum unary response body length a guest receives into its memory, in bytes (16 MiB).
-pub const MAX_SQE_RECV_LEN: u32 = 16 * 1024 * 1024;
+pub const MAX_SQE_RECV_BYTES: u32 = 16 * 1024 * 1024;
 /// Maximum response body length on the wire in bytes (512 MiB), matching the ceiling for host-fetched pictures by path.
-pub const MAX_RESPONSE_LEN: u32 = 512 * 1024 * 1024;
+pub const MAX_RESPONSE_BYTES: u32 = 512 * 1024 * 1024;
 /// Maximum byte size of a single streamed chunk delivered to a guest or file reader (512 KiB).
-pub const MAX_STREAM_CHUNK_LEN: u32 = 512 * 1024;
+pub const MAX_STREAM_CHUNK_BYTES: u32 = 512 * 1024;
 /// Maximum size of a 0-RTT early-data request (replayable by an on-path attacker).
 pub const MAX_0RTT_REPLAY_BYTES: usize = 16 * 1024;
 /// Maximum byte length of a serialized `CatalogBody` (4 MiB).
-pub const MAX_CATALOG_SIZE: usize = 4 * 1024 * 1024;
+pub const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum UTF-8 byte length of a peer URL entry in `CatalogBody`.
-pub const MAX_CATALOG_PEER_URL_LEN: usize = 255;
+pub const MAX_CATALOG_PEER_URL_BYTES: usize = 255;
 /// Maximum combined byte length of `RequestHeader`, slug, route, and client metadata.
 pub const MAX_REQUEST_HEADERS_BYTES: u32 =
-    (size_of::<RequestHeader>() + MAX_SLUG_LEN + MAX_ROUTE_LEN + MAX_SQE_META_LEN) as u32;
+    (size_of::<RequestHeader>() + MAX_SLUG_BYTES + MAX_ROUTE_BYTES + MAX_SQE_META_BYTES) as u32;
 /// Maximum combined byte length of `Flight1ResponseHeader` and its app slug.
-pub const MAX_RESPONSE_HEADERS_BYTES: u32 = (size_of::<Flight1ResponseHeader>() + MAX_SLUG_LEN) as u32;
+pub const MAX_RESPONSE_HEADERS_BYTES: u32 = (size_of::<Flight1ResponseHeader>() + MAX_SLUG_BYTES) as u32;
 
 /// TCP mux frame kind (`0`) carrying stream payload bytes (`field` holds payload length).
 pub const MUX_KIND_DATA: u8 = 0;
@@ -186,7 +187,7 @@ pub const CLIENT_MAX_STREAM_WINDOW: u32 = 64 << 20;
 /// Maximum response credit a client grants one stream on TCP.
 pub const MUX_MAX_RESP_STREAM_CREDIT: u32 = CLIENT_MAX_STREAM_WINDOW;
 /// Initial response credit granted for static file transfers (one stream chunk plus one sentinel byte).
-pub const MUX_FILE_INITIAL_CREDIT: u32 = MAX_STREAM_CHUNK_LEN + 1;
+pub const MUX_FILE_INITIAL_CREDIT: u32 = MAX_STREAM_CHUNK_BYTES + 1;
 /// Per-stream write quantum in the mux round-robin scheduler (one TLS record).
 pub const MUX_WRITE_SLICE_BYTES: usize = 16_384;
 /// Maximum 28-bit unsigned value stored in the low bits of `kind_and_len` (`0x0FFF_FFFF`).
@@ -211,9 +212,9 @@ pub struct RequestHeader {
     pub flags        : u16,
     /// Request body format (`CONTENT_*` up to `255`, a tag of the app from `256`, and `0` on control ops).
     pub content_type : u16,
-    /// Zero on `WIRE_OP_LIST_APPS` and gateway requests, up to `MAX_SLUG_LEN` otherwise.
+    /// Zero on `WIRE_OP_LIST_APPS` and gateway requests, up to `MAX_SLUG_BYTES` otherwise.
     pub slug_len     : u16,
-    /// Byte length of the UTF-8 route (`1..=MAX_ROUTE_LEN` for gateway ops, `0` for control ops).
+    /// Byte length of the UTF-8 route (`1..=MAX_ROUTE_BYTES` for gateway ops, `0` for control ops).
     pub path_len     : u16,
     /// Byte length of packed `(u16, u16, key, val)` metadata pairs following the route.
     pub meta_len     : u16,
@@ -275,7 +276,7 @@ pub struct Flight1RequestHeader {
     pub wire_op            : u8,
     /// Request flags bitmask (`REQ_FLAG_0RTT` or `0`).
     pub flags              : u16,
-    /// Byte length (`1..=MAX_ROUTE_LEN`) of `/path?query` after stripping `nak-key` and `#fragment`.
+    /// Byte length (`1..=MAX_ROUTE_BYTES`) of `/path?query` after stripping `nak-key` and `#fragment`.
     pub path_len           : u16,
     /// The `ABI_VERSION` of the client, which a server reads to know the newest image the client runs (`0` is refused).
     pub client_abi_version : u16,
@@ -305,7 +306,7 @@ pub struct Flight1ResponseHeader {
     pub status: u8,
     /// Flight 1 flags bitmask (`FLIGHT1_HAS_ROUTE_PAYLOAD` or `0`).
     pub flags: u8,
-    /// Byte length of the resolved app slug following this header (up to `MAX_SLUG_LEN`).
+    /// Byte length of the resolved app slug following this header (up to `MAX_SLUG_BYTES`).
     pub slug_len: u16,
     /// Byte length of the `.nak` image or `CatalogBody` following the slug (`0` when absent).
     pub nak_len: u32,
@@ -388,15 +389,15 @@ pub enum WireError {
     MissingClientAbiVersion,
     /// A control operation, a gateway error or a retry carried a nonzero `content_type`.
     ContentType(u16),
-    /// `slug_len` exceeded `MAX_SLUG_LEN` or was nonzero where forbidden.
+    /// `slug_len` exceeded `MAX_SLUG_BYTES` or was nonzero where forbidden.
     SlugLength(u16),
-    /// `path_len` was zero, exceeded `MAX_ROUTE_LEN`, or was nonzero on a control op.
+    /// `path_len` was zero, exceeded `MAX_ROUTE_BYTES`, or was nonzero on a control op.
     PathLength(u16),
     /// `meta_len` exceeded the client or upstream cap, or was nonzero on a control op.
     MetaLength(u16),
     /// `body_len` exceeded `MAX_SQE_SEND_BYTES_PER_FRAME` or was nonzero on a control op.
     BodyLength(u32),
-    /// `body_len_hint` exceeded `MAX_RESPONSE_LEN` (and was not `0xFFFF_FFFF`), or was nonzero on retry.
+    /// `body_len_hint` exceeded `MAX_RESPONSE_BYTES` (and was not `0xFFFF_FFFF`), or was nonzero on retry.
     BodyLengthHint(u32),
     /// Flight 1 `nak_len` fell outside the allowed range for its `status`.
     NakLength(u32),
@@ -451,7 +452,7 @@ impl<'a> Iterator for MetaPairs<'a> {
         }
         let rest = core::mem::take(&mut self.rest);
         let pair = rest
-            .split_first_chunk::<META_PAIR_PREFIX_SIZE>()
+            .split_first_chunk::<META_PAIR_PREFIX_BYTES>()
             .and_then(|(lens, tail)| {
                 let (key, tail) = tail.split_at_checked(usize::from(read_u16(lens, 0)))?;
                 let (value, tail) = tail.split_at_checked(usize::from(read_u16(lens, 2)))?;
@@ -471,7 +472,7 @@ impl<'a> Iterator for MetaPairs<'a> {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CatalogError {
-    /// Catalog payload exceeded `MAX_CATALOG_SIZE`.
+    /// Catalog payload exceeded `MAX_CATALOG_BYTES`.
     TooLarge(usize),
     /// Input ended before the declared app entries and peer URLs finished.
     Truncated,
@@ -481,7 +482,7 @@ pub enum CatalogError {
     InvalidSlug,
     /// Catalog app slugs are out of strictly ascending byte order or contain a duplicate.
     SlugOrder,
-    /// A peer URL was empty, exceeded `MAX_CATALOG_PEER_URL_LEN`, or failed metadata string validation.
+    /// A peer URL was empty, exceeded `MAX_CATALOG_PEER_URL_BYTES`, or failed metadata string validation.
     PeerUrl,
     /// Extra bytes remained after the declared app entries and peer URLs.
     TrailingBytes,
@@ -566,7 +567,7 @@ impl CatalogEntry<'_> {
     /// Total `.nak` image size in bytes (`NakHeader`, payload sections, and `trailing_tlv`).
     pub fn image_size(&self) -> u32 {
         // @INVARIANT `from_header` capped every section and `parse_trailing_tlv` capped the TLV records, keeping the sum
-        // within `MAX_IMAGE_SIZE`
+        // within `MAX_IMAGE_BYTES`
         size_of::<NakHeader>() as u32
             + self.header.code_size
             + self.header.rodata_size
@@ -575,9 +576,9 @@ impl CatalogEntry<'_> {
     }
 }
 
-/// Returns `true` for valid slugs (`a-z`, `0-9`, `-`, `_`, up to `MAX_SLUG_LEN` bytes, or empty for the root app).
+/// Returns `true` for valid slugs (`a-z`, `0-9`, `-`, `_`, up to `MAX_SLUG_BYTES` bytes, or empty for the root app).
 pub fn is_valid_slug(slug: &[u8]) -> bool {
-    slug.len() <= MAX_SLUG_LEN
+    slug.len() <= MAX_SLUG_BYTES
         && slug
             .iter()
             .all(|&byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_'))
@@ -585,11 +586,11 @@ pub fn is_valid_slug(slug: &[u8]) -> bool {
 
 /// Validates a client `RequestHeader` (excluding the variable-length slug, route, and metadata bytes).
 pub fn validate_request_header(header: &RequestHeader) -> Result<(), WireError> {
-    validate_header_fields(header, MAX_SQE_META_LEN)
+    validate_header_fields(header, MAX_SQE_META_BYTES)
 }
 
 /// Validates a `RequestHeader` that `nakd` forwards to an upstream, a `QUERY`, `ACTION` or `STREAM` without a slug or
-/// flags whose metadata may reach `MAX_UPSTREAM_META_LEN` with the pairs that `nakd` appends.
+/// flags whose metadata may reach `MAX_UPSTREAM_META_BYTES` with the pairs that `nakd` appends.
 ///
 /// # Upstream Hop Contract
 ///
@@ -603,7 +604,7 @@ pub fn validate_request_header(header: &RequestHeader) -> Result<(), WireError> 
 /// `flags == 0`, `slug_len == 0`), followed immediately by
 ///
 /// 1. `path_len` UTF-8 bytes of the request path verbatim with its prefix and optional `?query`.
-/// 2. `meta_len` bytes of packed metadata pairs, up to `MAX_UPSTREAM_META_LEN` bytes and `MAX_UPSTREAM_META_PAIRS`
+/// 2. `meta_len` bytes of packed metadata pairs, up to `MAX_UPSTREAM_META_BYTES` bytes and `MAX_UPSTREAM_META_PAIRS`
 ///    pairs. Each pair is a little-endian `u16` `key_len`, a little-endian `u16` `val_len`, `key_len` ASCII key bytes,
 ///    and `val_len` value bytes, validated with `validate_meta_bytes(meta, MAX_UPSTREAM_META_PAIRS, false)`.
 /// 3. `body_len` bytes of request body (at most `MAX_SQE_SEND_BYTES_PER_FRAME`, 16 MiB).
@@ -627,7 +628,7 @@ pub fn validate_request_header(header: &RequestHeader) -> Result<(), WireError> 
 ///   carried `nak-early-data` set to `"1"`. Answering `OUTCOME_RETRY_1RTT` to any other request closes the connection
 ///   and answers the client with `TRANSPORT_ERR_PROTOCOL_ERROR`.
 /// - Unary replies (`WIRE_OP_QUERY`, `WIRE_OP_ACTION`) and refused `WIRE_OP_STREAM` replies (any outcome other than
-///   `OUTCOME_OK`) cap the response body at `MAX_RESPONSE_LEN` (512 MiB).
+///   `OUTCOME_OK`) cap the response body at `MAX_RESPONSE_BYTES` (512 MiB).
 /// - A `WIRE_OP_STREAM` answered with `OUTCOME_OK` and `body_len_hint == 0xFFFF_FFFF` lifts the 512 MiB body cap and
 ///   runs without the 60 s progress timeout once the request body finishes writing.
 /// - A response with a finite `body_len_hint` (other than `0xFFFF_FFFF`) ends after `body_len_hint` bytes, leaving the
@@ -659,7 +660,7 @@ pub fn validate_upstream_request_header(header: &RequestHeader) -> Result<(), Wi
     if header.slug_len != 0 {
         return Err(WireError::SlugLength(header.slug_len));
     }
-    validate_header_fields(header, MAX_UPSTREAM_META_LEN)
+    validate_header_fields(header, MAX_UPSTREAM_META_BYTES)
 }
 
 /// Validates a 12-byte `ResponseHeader`, checking `reserved`, `outcome`, gateway error codes, and `body_len_hint`.
@@ -696,7 +697,7 @@ pub fn validate_response_header(header: &ResponseHeader) -> Result<(), WireError
         }
         outcome => return Err(WireError::UnknownOutcome(outcome)),
     }
-    if header.body_len_hint != u32::MAX && header.body_len_hint > MAX_RESPONSE_LEN {
+    if header.body_len_hint != u32::MAX && header.body_len_hint > MAX_RESPONSE_BYTES {
         return Err(WireError::BodyLengthHint(header.body_len_hint));
     }
     Ok(())
@@ -716,7 +717,7 @@ pub fn validate_flight1_request_header(header: &Flight1RequestHeader) -> Result<
     if header.client_abi_version == 0 {
         return Err(WireError::MissingClientAbiVersion);
     }
-    if !(1..=MAX_ROUTE_LEN).contains(&usize::from(header.path_len)) {
+    if !(1..=MAX_ROUTE_BYTES).contains(&usize::from(header.path_len)) {
         return Err(WireError::PathLength(header.path_len));
     }
     Ok(())
@@ -727,11 +728,11 @@ pub fn validate_flight1_response_header(header: &Flight1ResponseHeader) -> Resul
     if header.flags & !FLIGHT1_HAS_ROUTE_PAYLOAD != 0 {
         return Err(WireError::UnknownFlags(u16::from(header.flags)));
     }
-    if usize::from(header.slug_len) > MAX_SLUG_LEN {
+    if usize::from(header.slug_len) > MAX_SLUG_BYTES {
         return Err(WireError::SlugLength(header.slug_len));
     }
     let nak_lens = match header.status {
-        FLIGHT1_NAK_FOLLOWS => size_of::<NakHeader>() as u64..=MAX_IMAGE_SIZE,
+        FLIGHT1_NAK_FOLLOWS => size_of::<NakHeader>() as u64..=MAX_IMAGE_BYTES,
         FLIGHT1_NAK_UP_TO_DATE => 0..=0,
         FLIGHT1_CATALOG_FOLLOWS | FLIGHT1_NOT_FOUND | FLIGHT1_RETRY_1RTT => {
             if header.slug_len != 0 {
@@ -741,7 +742,7 @@ pub fn validate_flight1_response_header(header: &Flight1ResponseHeader) -> Resul
                 return Err(WireError::UnknownFlags(u16::from(header.flags)));
             }
             if header.status == FLIGHT1_CATALOG_FOLLOWS {
-                CATALOG_COUNTS_SIZE as u64..=MAX_CATALOG_SIZE as u64
+                CATALOG_COUNTS_SIZE as u64..=MAX_CATALOG_BYTES as u64
             } else {
                 0..=0
             }
@@ -784,7 +785,7 @@ pub fn validate_meta_bytes(bytes: &[u8], max_pairs: usize, forbid_nak_prefix: bo
 /// Parses an untrusted `CatalogBody` (`app_count`, `peer_count`, strictly ascending app entries, and peer URLs)
 /// without verifying Ed25519 signatures.
 pub fn parse_catalog(bytes: &[u8]) -> Result<CatalogView<'_>, CatalogError> {
-    if bytes.len() > MAX_CATALOG_SIZE {
+    if bytes.len() > MAX_CATALOG_BYTES {
         return Err(CatalogError::TooLarge(bytes.len()));
     }
     let Some((counts, mut rest)) = bytes.split_first_chunk::<CATALOG_COUNTS_SIZE>() else {
@@ -831,7 +832,7 @@ fn validate_header_fields(header: &RequestHeader, max_meta_len: usize) -> Result
     if header.flags & !REQ_FLAG_0RTT != 0 {
         return Err(WireError::UnknownFlags(header.flags));
     }
-    if usize::from(header.slug_len) > MAX_SLUG_LEN {
+    if usize::from(header.slug_len) > MAX_SLUG_BYTES {
         return Err(WireError::SlugLength(header.slug_len));
     }
     match header.wire_op {
@@ -853,7 +854,7 @@ fn validate_header_fields(header: &RequestHeader, max_meta_len: usize) -> Result
             }
         }
         WIRE_OP_QUERY | WIRE_OP_ACTION | WIRE_OP_STREAM => {
-            if !(1..=MAX_ROUTE_LEN).contains(&usize::from(header.path_len)) {
+            if !(1..=MAX_ROUTE_BYTES).contains(&usize::from(header.path_len)) {
                 return Err(WireError::PathLength(header.path_len));
             }
             if usize::from(header.meta_len) > max_meta_len {
@@ -897,7 +898,7 @@ fn split_catalog_entry(bytes: &[u8]) -> Result<SplitEntry<'_>, CatalogError> {
     let Some((header_bytes, rest)) = rest.split_first_chunk::<{ size_of::<NakHeader>() }>() else {
         return Err(CatalogError::Truncated);
     };
-    let Some((payload_hash, rest)) = rest.split_first_chunk::<PAYLOAD_HASH_SIZE>() else {
+    let Some((payload_hash, rest)) = rest.split_first_chunk::<PAYLOAD_HASH_BYTES>() else {
         return Err(CatalogError::Truncated);
     };
     let Some((slug, rest)) = rest.split_at_checked(slug_len) else {
@@ -938,13 +939,13 @@ fn split_catalog_peer(bytes: &[u8]) -> Result<SplitPeer<'_>, CatalogError> {
         return Err(CatalogError::Truncated);
     };
     let url_len = usize::from(read_u16(prefix, 0));
-    if !(1..=MAX_CATALOG_PEER_URL_LEN).contains(&url_len) {
+    if !(1..=MAX_CATALOG_PEER_URL_BYTES).contains(&url_len) {
         return Err(CatalogError::PeerUrl);
     }
     let Some((url, rest)) = rest.split_at_checked(url_len) else {
         return Err(CatalogError::Truncated);
     };
-    let url = validate_metadata_str(url, MAX_CATALOG_PEER_URL_LEN).map_err(|_| CatalogError::PeerUrl)?;
+    let url = validate_metadata_str(url, MAX_CATALOG_PEER_URL_BYTES).map_err(|_| CatalogError::PeerUrl)?;
     Ok(SplitPeer { url, rest })
 }
 
@@ -991,15 +992,15 @@ const _: () = {
     assert!(offset_of!(MuxFrameHeader, stream_id) == 0);
     assert!(offset_of!(MuxFrameHeader, kind_and_len) == 4);
     assert!(MAX_REQUEST_HEADERS_BYTES == 8272 && MAX_RESPONSE_HEADERS_BYTES == 72);
-    assert!(MAX_ROUTE_LEN <= u16::MAX as usize);
-    assert!(MAX_UPSTREAM_META_LEN <= u16::MAX as usize);
+    assert!(MAX_ROUTE_BYTES <= u16::MAX as usize);
+    assert!(MAX_UPSTREAM_META_BYTES <= u16::MAX as usize);
     assert!(MUX_MAX_RESP_STREAM_CREDIT <= MUX_MAX_FIELD);
-    assert!(MAX_SQE_RECV_LEN < MUX_MAX_RESP_STREAM_CREDIT);
+    assert!(MAX_SQE_RECV_BYTES < MUX_MAX_RESP_STREAM_CREDIT);
     assert!(MUX_MAX_DATA_PAYLOAD <= MUX_MAX_FIELD);
     assert!(MUX_INITIAL_REQ_STREAM_CREDIT >= MAX_REQUEST_HEADERS_BYTES);
     assert!(MUX_INITIAL_REQ_STREAM_CREDIT <= MUX_MAX_REQ_STREAM_CREDIT);
     assert!(MUX_MAX_REQ_STREAM_CREDIT <= MUX_INITIAL_REQ_CONN_CREDIT);
-    assert!(MAX_CATALOG_SIZE <= u32::MAX as usize);
+    assert!(MAX_CATALOG_BYTES <= u32::MAX as usize);
 };
 
 #[cfg(test)]

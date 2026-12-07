@@ -329,7 +329,7 @@ fn the_first_oversized_query_of_known_length_writes_one_console_line() {
     }
     let lines: Vec<&str> = (console.lines().iter()).map(|line| line.text.as_str()).collect();
     assert_eq!(lines.len(), 1);
-    let names = ["/a", "9000", "Query::reserve(9000)"];
+    let names = ["/a", "9000", "Query::set_buffer_bytes(9000)"];
     assert!(names.iter().all(|name| lines[0].contains(name)), "{lines:?}");
 }
 
@@ -605,7 +605,7 @@ fn the_answer_of_an_open_is_capped_at_one_chunk_whatever_its_outcome() {
     let app_error = CallResult {
         outcome: CQE_OUTCOME_APP_ERROR,
         code: 409,
-        body: vec![1; MAX_STREAM_CHUNK_LEN as usize + 1],
+        body: vec![1; MAX_STREAM_CHUNK_BYTES as usize + 1],
         ..CallResult::default()
     };
     assert!(net.complete(
@@ -948,11 +948,11 @@ fn a_stale_frame_keeps_the_reply_for_the_next_one_and_a_claim_behind_a_plain_cal
     let (mut net, sent) = build_route_net(false, false);
     for user_data in 1..=3 {
         let recv_len = match user_data {
-            3 => MAX_SQE_RECV_LEN - 72,
-            _ => MAX_SQE_RECV_LEN,
+            3 => MAX_SQE_RECV_BYTES - 72,
+            _ => MAX_SQE_RECV_BYTES,
         };
         let sqe = Sqe {
-            recv_ptr: user_data as u32 * MAX_SQE_RECV_LEN,
+            recv_ptr: user_data as u32 * MAX_SQE_RECV_BYTES,
             ..build_call(OP_QUERY, user_data, recv_len)
         };
         submit(&mut net, sqe, b"/a", b"", Vec::new()).unwrap();

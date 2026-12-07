@@ -18,7 +18,7 @@ use bytes::Bytes;
 
 use nak_abi::route::{decode_percent, split_query_params};
 use nak_abi::wire::{
-    CONTENT_BYTES, CONTENT_UTF8, MAX_SQE_RECV_LEN, MetaPairs, OUTCOME_APP_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT,
+    CONTENT_BYTES, CONTENT_UTF8, MAX_SQE_RECV_BYTES, MetaPairs, OUTCOME_APP_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT,
     TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
 };
 
@@ -412,7 +412,7 @@ impl RouteBound {
     pub(crate) fn raise(&self, len: usize) -> Option<usize> {
         let bucket = len
             .next_power_of_two()
-            .clamp(STATIC_CHUNK_SIZE, MAX_SQE_RECV_LEN as usize);
+            .clamp(STATIC_CHUNK_SIZE, MAX_SQE_RECV_BYTES as usize);
         (self.bytes.fetch_max(bucket, Ordering::SeqCst) < bucket).then_some(bucket)
     }
 }
@@ -755,7 +755,7 @@ fn build_outcome(result: Result<Reply, AppError>, is_0rtt: bool) -> BodyOutcome 
         Ok(reply) => (OUTCOME_OK, reply.content_type, reply.code, reply.body),
         Err(error) => (OUTCOME_APP_ERROR, error.content_type, error.code, error.body),
     };
-    if body.len() > MAX_SQE_RECV_LEN as usize {
+    if body.len() > MAX_SQE_RECV_BYTES as usize {
         return BodyOutcome::Failed(TRANSPORT_ERR_OVERSIZED);
     }
     BodyOutcome::Head {

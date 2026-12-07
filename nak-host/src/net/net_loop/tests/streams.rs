@@ -1,6 +1,6 @@
 use nak_abi::queue::{CQE_MORE, CQE_OUTCOME_OK, CQE_UTF8};
 use nak_abi::wire::{
-    CONTENT_UTF8, ERR_VIEW_CLOSED, MAX_STREAM_CHUNK_LEN, OUTCOME_APP_ERROR, OUTCOME_GATEWAY_ERROR, OUTCOME_OK,
+    CONTENT_UTF8, ERR_VIEW_CLOSED, MAX_STREAM_CHUNK_BYTES, OUTCOME_APP_ERROR, OUTCOME_GATEWAY_ERROR, OUTCOME_OK,
     ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_RESET_OR_TRUNCATED,
     TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS, WIRE_OP_QUERY, WIRE_OP_STREAM,
 };
@@ -51,12 +51,12 @@ fn a_tcp_stream_hands_on_what_each_read_asks_and_ends_after_its_last_byte() {
 fn a_tcp_stream_returns_its_credit_only_when_a_chunk_goes_to_the_guest() {
     let started = Instant::now();
     let mut rig = start_rig(vec![build_stream_job(1, 64, started)], started);
-    let sent = MAX_STREAM_CHUNK_LEN as usize + 88 * 1024;
+    let sent = MAX_STREAM_CHUNK_BYTES as usize + 88 * 1024;
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     rig.tcp.answer_calls(build_head(0), b"", false);
     rig.run_until(|rig| rig.calls.len() == 1);
     rig.tcp.answer_calls(build_head(0), &vec![b'd'; sent], false);
-    let window = size_of::<ResponseHeader>() + MAX_STREAM_CHUNK_LEN as usize;
+    let window = size_of::<ResponseHeader>() + MAX_STREAM_CHUNK_BYTES as usize;
     rig.run_until(|rig| rig.find_job(1).rx_bytes == window);
     rig.turn();
     rig.turn();

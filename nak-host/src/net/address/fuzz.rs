@@ -20,7 +20,7 @@ pub(crate) fn check_address(data: &[u8]) {
         return;
     };
     assert!(parsed.route().starts_with('/'));
-    assert!(parsed.route().len() <= MAX_ROUTE_LEN);
+    assert!(parsed.route().len() <= MAX_ROUTE_BYTES);
     assert!(!parsed.route().contains('#'));
     assert_ne!(parsed.port(), 0);
     let _ = parsed.format_title();

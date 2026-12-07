@@ -11,7 +11,6 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::vec;
 
-use nak_abi::RELEASE_DATE;
 use nak_abi::wire::{DEFAULT_DEV_PORT, DEFAULT_PORT};
 use nak_transport::{Clock, SystemClock};
 
@@ -22,6 +21,8 @@ use crate::startup::{
     DEFAULT_MAX_HANDSHAKES_PER_IP, DEFAULT_MAX_MEMORY_MIB, KeyFiles, ServeOptions, ServerLimits, Site,
 };
 
+// The date of the release, from `NAK_RELEASE_DATE` at build time, and `None` in a development build
+const RELEASE_DATE: Option<&str> = option_env!("NAK_RELEASE_DATE");
 const DAEMON_NAME: &str = "nakd";
 const USAGE_EXIT_CODE: u8 = 2;
 const DESCRIPTION: &str = "Serves signed .nak apps over nak://.";

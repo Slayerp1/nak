@@ -2,6 +2,7 @@
 
 use std::env;
 
+use crate::RELEASE_DATE;
 use crate::data_dir::{DataDirSignals, DownloadPlace};
 use crate::glyphs::DISCORD_ICON_TEXT;
 use crate::layout::{ClipRect, FontMetrics, LayoutSolver, measure_text_width};
@@ -20,7 +21,7 @@ use nak_abi::element::{DISABLED_ID, FONT_BOLD, FONT_MONO};
 use nak_abi::event::KeyEvent;
 use nak_abi::frame::WatchEntry;
 use nak_abi::route::decode_percent;
-use nak_abi::{RELEASE_DATE, encode_pubkey_hex, icon};
+use nak_abi::{encode_pubkey_hex, icon};
 use nak_ui::{
     Ext, Paint, Style, TOGGLE_WIDTH, Tone, Ui, Variant, VirtualList, VirtualRows, icon_text, id, slider_step_from_key,
     slider_step_from_pointer,

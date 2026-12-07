@@ -14,7 +14,6 @@ use std::vec;
 
 use ed25519_dalek::VerifyingKey;
 
-use nak_abi::RELEASE_DATE;
 use nak_abi::delegation::{DelegationSan, MAX_DELEGATION_SANS, NO_EXPIRATION_SECS, validate_dns_name};
 use nak_abi::rotation::has_chain_key;
 use nak_pack::{
@@ -22,6 +21,8 @@ use nak_pack::{
     pack_with_options, parse_pubkey_hex, parse_publisher_key_file, rotate_key,
 };
 
+// The date of the release, from `NAK_RELEASE_DATE` at build time, and `None` in a development build
+const RELEASE_DATE: Option<&str> = option_env!("NAK_RELEASE_DATE");
 const USAGE_EXIT_CODE: u8 = 2;
 const DESCRIPTION: &str = "Packs an rv32im ELF into a signed .nak app.";
 const ERROR_LABEL: &str = "error:";

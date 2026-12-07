@@ -16,7 +16,7 @@
 //! - [`icon`] holds built-in Private Use Area icon characters and `COUNT`.
 //! - [`id`] holds the ids of elements, which the Host also reads out of a `#name` fragment.
 //!
-//! The crate root holds `ABI_VERSION`, `MIN_ABI_VERSION`, `RELEASE_DATE`, and the Ed25519 hex key helpers.
+//! The crate root holds `ABI_VERSION`, `MIN_ABI_VERSION` and the Ed25519 hex key helpers.
 #![no_std]
 #![deny(missing_docs)]
 
@@ -41,9 +41,6 @@ pub mod fuzz;
 pub const MIN_ABI_VERSION: u16 = 2;
 /// The newest `abi_version` in [`nak_file`] (`NakHeader`) that the `nak` client runs and `nak-pack` writes.
 pub const ABI_VERSION: u16 = 2;
-
-/// Optional release date string stamped into release builds (`None` on development builds).
-pub const RELEASE_DATE: Option<&str> = None;
 
 /// Hex string length (`64` ASCII bytes) of a 32-byte Ed25519 public key.
 pub const PUBKEY_HEX_LEN: usize = 64;

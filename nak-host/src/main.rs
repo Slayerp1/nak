@@ -45,7 +45,6 @@ use std::sync::mpsc;
 use std::thread;
 
 use ash::vk;
-use nak_abi::RELEASE_DATE;
 use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 use winit::event_loop::EventLoop;
 
@@ -69,6 +68,8 @@ use crate::view::history::ViewAddress;
 use crate::view::{GuestAddress, ROOT_ROUTE, View};
 use crate::window::{App, VulkanStartup};
 
+/// The date of the release, from `NAK_RELEASE_DATE` at build time, and `None` in a development build.
+pub(crate) const RELEASE_DATE: Option<&str> = option_env!("NAK_RELEASE_DATE");
 const USAGE_EXIT_CODE: u8 = 2;
 const DESCRIPTION: &str = "Runs .nak apps from a file or a nak:// address.";
 const ADDRESS_USAGE: &str = "nak [options] [<file.nak> | nak://host[:port]/path[?nak-key=<key>]]";

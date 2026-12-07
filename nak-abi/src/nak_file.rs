@@ -16,8 +16,8 @@ pub const NAK_MAGIC: [u8; 4] = [0x15, b'N', b'A', b'K'];
 /// Domain separation prefix of the signed message, followed by `NakHeader[0..96]`, the SHA-256 of the payload and
 /// the trailing TLV.
 // @SECURITY Binds every signature to format 1 of the signed message, so a signature the same key made for another
-// protocol does not verify as a `.nak` image. The domain changes with the layout of that message, and a new
-// `ABI_VERSION` keeps it.
+// protocol does not verify as a `.nak` image. The domain changes with the layout of that message, while a new
+// `ABI_VERSION` keeps it unless that layout changes.
 pub const SIG_DOMAIN: &[u8; 7] = b"nak-v1\0";
 
 /// Leading `NakHeader` bytes covered by the signature (every field except `signature` itself).
@@ -223,7 +223,8 @@ pub enum MetadataTextError {
     TooLong(usize),
     /// Metadata bytes were invalid UTF-8.
     InvalidUtf8,
-    /// Metadata contained a control, BiDi, separator, or private-use character.
+    /// Metadata contained a control, BiDi, separator, private-use, or invisible formatting character rejected by
+    /// `is_forbidden_metadata_char`.
     ForbiddenChar(char),
     /// Zero-padded manifest field had nonzero bytes after the first NUL terminator.
     BytesAfterNul,
@@ -719,7 +720,7 @@ const fn decode_valid_char(bytes: &[u8], at: usize) -> (char, usize) {
 const fn write_padded_metadata(field: &mut [u8], text: &str) {
     if validate_metadata_str(text.as_bytes(), field.len()).is_err() {
         panic!(
-            "metadata title or description must be non-empty UTF-8 within its byte limit and contain no control, BiDi, separator, or private-use characters"
+            "metadata title or description must be non-empty UTF-8 within its byte limit and contain no control, BiDi, separator, private-use, or invisible formatting characters"
         );
     }
     let bytes = text.as_bytes();

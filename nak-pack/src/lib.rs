@@ -187,7 +187,7 @@ pub fn parse_pubkey_hex(text: &str) -> Result<[u8; 32], String> {
         nak_abi::PubkeyHexError::InvalidHexDigit => {
             format!("public key '{text}' contains a non-hex character")
         }
-        _ => format!("public key '{text}' is not a valid key"),
+        _ => format!("invalid public key '{text}'"),
     })
 }
 

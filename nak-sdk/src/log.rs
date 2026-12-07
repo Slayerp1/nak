@@ -5,7 +5,7 @@
 //! the stack. A frame holds up to 32 lines and 8 KB of text, a line holds up to `MAX_LOG_LEN` bytes and is cut at a
 //! character boundary past that, and an empty line is skipped. Lines past those limits are dropped, a log call made
 //! while the arguments of another one are formatted is dropped too, and the frame ends with a warning that counts them.
-//! The Host turns control, BiDi and private use characters into spaces.
+//! The Host turns control, BiDi, separator, private-use, and invisible formatting characters into spaces.
 //!
 //! `nak --log-stderr <app>` also writes the lines to the terminal. When the app panics, the lines its last frame wrote
 //! reach the `Console` too, followed by the error line `the app panicked`.

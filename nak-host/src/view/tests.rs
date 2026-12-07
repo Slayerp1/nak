@@ -4816,7 +4816,11 @@ fn a_catalog_of_newer_apps_only_counts_them_and_does_not_tell_of_an_empty_server
     };
     assert!(view.finish_load(Ok(Fetched::Catalog(catalog)), &mut pins, false));
     view.build_page(&SettingsState::default(), &mut DeterministicAtlas::default());
-    assert!(has_page_text(&view, "2 more apps need a newer version of nak"));
+    assert!(has_page_text(
+        &view,
+        "2 apps on this server require a newer version of nak"
+    ));
+    assert!(!has_page_text(&view, "0 apps on this server"));
     assert!(!has_page_text(&view, "does not list any apps"));
 }
 

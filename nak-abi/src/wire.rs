@@ -927,7 +927,7 @@ fn split_catalog_entry(bytes: &[u8]) -> Result<SplitEntry<'_>, CatalogError> {
 }
 
 // The caps and text rules belong to the `abi_version` of an image, so an app this client cannot read is hidden whatever
-// fails, and a later packer that breaks a rule hides one app of a catalog
+// fails, keeping a newer or malformed entry from breaking the whole catalog
 fn read_metadata<'a>(header: &NakHeader, trailing_tlv: &'a [u8]) -> Option<TlvMetadata<'a>> {
     SectionLayout::from_header(header).ok()?;
     parse_trailing_tlv(trailing_tlv).ok()

@@ -412,13 +412,25 @@ impl CatalogPage {
                     let title = Style::new().wrap().font_size(TITLE_FONT_PX);
                     ui.text(title, self.remote.format_host_with_port().as_str());
                     let count = self.apps.len();
-                    let noun = if count == 1 { "app" } else { "apps" };
-                    ui.text(Style::new(), format_args!("{count} {noun} on this server"));
-                    if self.hidden_apps > 0 {
-                        let hidden = self.hidden_apps;
-                        let noun = if hidden == 1 { "app needs" } else { "apps need" };
-                        let text = format_args!("{hidden} more {noun} a newer version of nak");
-                        ui.text(Style::new().wrap(), text);
+                    let hidden = self.hidden_apps;
+                    if count == 0 && hidden > 0 {
+                        let noun = if hidden == 1 {
+                            "app on this server requires"
+                        } else {
+                            "apps on this server require"
+                        };
+                        ui.text(
+                            Style::new().wrap(),
+                            format_args!("{hidden} {noun} a newer version of nak"),
+                        );
+                    } else {
+                        let noun = if count == 1 { "app" } else { "apps" };
+                        ui.text(Style::new(), format_args!("{count} {noun} on this server"));
+                        if hidden > 0 {
+                            let noun = if hidden == 1 { "app requires" } else { "apps require" };
+                            let text = format_args!("{hidden} more {noun} a newer version of nak");
+                            ui.text(Style::new().wrap(), text);
+                        }
                     }
                 });
                 let field = ui.style_text_field(CATALOG_FILTER);

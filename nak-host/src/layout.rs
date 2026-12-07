@@ -524,7 +524,7 @@ impl fmt::Display for LayoutError {
                 a11y_flags,
             } => write!(
                 f,
-                "element {index} has the role {role}, the direction and level {dir_and_level:#04x} and the accessibility flags {a11y_flags:#06x}, with a value this Host does not know"
+                "element {index} has role {role}, direction and level {dir_and_level:#04x}, and accessibility flags {a11y_flags:#06x}, with a value this Host does not support"
             ),
             Self::TextSliceOutOfBounds { index, offset, len } => write!(
                 f,
@@ -586,9 +586,13 @@ impl fmt::Display for LayoutError {
                     "the frame is valid for viewport {sizes} {min}..{end} and was built at {viewport}"
                 )
             }
+            Self::TitleOutOfBounds { offset, len: 0 } => write!(
+                f,
+                "the empty title has non-zero offset {offset:#010x} (must be 0 when title_len is 0)"
+            ),
             Self::TitleOutOfBounds { offset, len } => write!(
                 f,
-                "the title of {len} bytes at {offset:#010x} is too long or lies outside the readable memory of the guest"
+                "the title of {len} bytes at {offset:#010x} lies outside the readable memory of the guest"
             ),
             Self::InvalidTitleUtf8 => write!(f, "the title is no valid UTF-8 or holds a control character"),
             Self::InvalidWatch { index, reason } => match reason {

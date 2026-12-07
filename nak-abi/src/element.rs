@@ -246,7 +246,7 @@ pub const ROLE_BANNER: u8 = 9;
 pub const ROLE_PROGRESS: u8 = 10;
 /// Graphic or picture role (`11`).
 pub const ROLE_IMAGE: u8 = 11;
-/// Mutually exclusive radio option role (`12`), reporting selection via `A11Y_SELECTED`.
+/// Mutually exclusive radio option role (`12`), reporting its selected state via `A11Y_TOGGLED`.
 pub const ROLE_RADIO: u8 = 12;
 /// Container grouping related `ROLE_RADIO` options (`13`).
 pub const ROLE_RADIO_GROUP: u8 = 13;
@@ -286,9 +286,9 @@ pub const MAX_HEADING_LEVEL: u8 = 6;
 pub const DIR_AND_LEVEL_RESERVED_BITS: u8 = 0b111 << 5;
 /// Marks the control as disabled in accessibility metadata (`1 << 0`).
 pub const A11Y_DISABLED: u16 = 1 << 0;
-/// Marks a checkbox, switch, or toggle button as pressed or checked (`1 << 1`).
+/// Marks a checkbox, switch, radio button, or toggle button as checked, selected, or pressed (`1 << 1`).
 pub const A11Y_TOGGLED: u16 = 1 << 1;
-/// Marks a tab, radio button, or listbox option as selected (`1 << 2`).
+/// Marks a tab or listbox option as selected (`1 << 2`).
 pub const A11Y_SELECTED: u16 = 1 << 2;
 /// Marks a disclosure, dropdown trigger, or collapsible section as expanded (`1 << 3`).
 pub const A11Y_EXPANDED: u16 = 1 << 3;
@@ -303,7 +303,8 @@ pub const A11Y_READ_ONLY: u16 = 1 << 5;
 pub const A11Y_PASSWORD: u16 = 1 << 6;
 /// Marks a top-layer dialog as modal, trapping keyboard focus and blocking underlying interaction (`1 << 7`).
 pub const A11Y_MODAL: u16 = 1 << 7;
-/// Marks a region whose text updates announce dynamically to assistive technology (`1 << 8`).
+/// Marks a region whose text updates announce dynamically to assistive technology (`1 << 8`). The Host of this version
+/// exposes no accessibility tree.
 pub const A11Y_LIVE: u16 = 1 << 8;
 /// Marks a container or control as busy loading or updating (`1 << 9`).
 pub const A11Y_BUSY: u16 = 1 << 9;
@@ -637,7 +638,8 @@ pub struct UiElement {
     pub text_len      : u32,
     /// Explicit width in logical pixels (or permille with `LAYOUT_WIDTH_PERMILLE`), `0` for auto sizing.
     pub width         : u16,
-    /// Explicit height in logical pixels (or permille with `LAYOUT_HEIGHT_PERMILLE`), `0` for auto sizing.
+    /// Explicit height in logical pixels (`0` for auto sizing). `LAYOUT_HEIGHT_PERMILLE` is reserved and refused by Pass 0
+    /// of this version.
     pub height        : u16,
     /// `[top, right, bottom, left]` in LTR (block start, inline end, block end, inline start).
     pub padding       : [u16; 4],

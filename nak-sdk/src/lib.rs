@@ -999,8 +999,9 @@ pub const fn calculate_app_id(name: &str) -> [u8; 16] {
 /// `frame_arena_size` (default 1 MB, at least 64 KB, max 16 MB), `heap_size` (default 1 MB, max 64 MB), and
 /// `app_version` (default 1), with memory sizes rounded up to 16 KB pages by `nak-pack`.
 /// `title` (1 to 128 bytes) and `description` (1 to 512 bytes) name the app, and an empty literal
-/// or one with a control, BiDi, line or paragraph separator or private use character fails the
-/// build. `Ui::title` names the View frame by frame over the `title` of the manifest.
+/// or one containing a control, BiDi, line or paragraph separator, private-use, or invisible
+/// formatting character fails the build. `Ui::title` names the View frame by frame over the `title`
+/// of the manifest.
 /// `prefetch_route = true` lets a server that answers the route of the app from a `Router` route or an upstream send that
 /// reply together with the app. The first frame takes it when it calls `Query::fetch` with `frame.route()`, without meta
 /// or a body, so its data comes one round trip sooner.

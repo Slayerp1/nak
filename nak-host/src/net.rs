@@ -321,7 +321,7 @@ impl fmt::Display for LoadError {
             Self::Tls(alert) => write!(f, "TLS handshake failed ({alert})"),
             Self::KeyMismatch => f.write_str("server delegation key does not match the pinned nak-key in the URL"),
             Self::PublisherMismatch => f.write_str("app signature key does not match the server's publisher key"),
-            Self::Verify(error) if error.needs_newer_nak() => f.write_str("this app needs a newer version of nak"),
+            Self::Verify(error) if error.needs_newer_nak() => f.write_str("this app requires a newer version of nak"),
             Self::Verify(error) => write!(f, "app verification failed: {error:?}"),
             Self::Sandbox(error) => write!(f, "failed to initialize guest sandbox: {error}"),
             Self::PinStore(PinStoreError::Damaged(reason)) => {

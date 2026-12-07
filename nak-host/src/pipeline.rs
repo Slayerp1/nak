@@ -1988,7 +1988,7 @@ fn every_hostile_image_stops_at_its_guard_on_both_engines() {
     );
 }
 
-// Catches a Host that refuses an image asking for a permission a newer nak-pack grants
+// Catches a Host that refuses an image asking for a permission a newer nak-pack allows
 #[test]
 fn an_image_that_asks_for_a_permission_the_host_does_not_know_loads_and_renders() {
     let code = [NOP, ret()].map(u32::to_le_bytes);

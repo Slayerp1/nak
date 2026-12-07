@@ -124,7 +124,7 @@ Each request starts with a 16-byte little-endian `RequestHeader` (Python `struct
 | `0..1` | `wire_version` | `u8` | `1` (`NAK1_WIRE_VERSION`) |
 | `1..2` | `wire_op` | `u8` | `4` = `WIRE_OP_QUERY`, `5` = `WIRE_OP_ACTION`, `6` = `WIRE_OP_STREAM` |
 | `2..4` | `flags` | `u16` | `0` |
-| `4..6` | `content_type` | `u16` | The content type the client sent, `CONTENT_*` (`0` Bytes, `1` Utf8, `2` Pod, `3` Postcard, `4` Json, or custom tag) |
+| `4..6` | `content_type` | `u16` | The content type the client sent, a `CONTENT_*` of NAK in `0..=255` (`0` Bytes, `1` Utf8, `2` Pod, `3` Postcard, `4` Json) or an app-defined tag in `256..=65535` |
 | `6..8` | `slug_len` | `u16` | `0` (stripped before forwarding) |
 | `8..10` | `path_len` | `u16` | `1..=4096` |
 | `10..12` | `meta_len` | `u16` | `0..=4352` (`MAX_UPSTREAM_META_LEN`) |
@@ -146,8 +146,8 @@ Write one 12-byte little-endian `ResponseHeader` (Python `struct` format `"<BBHI
 | :--- | :--- | :--- | :--- |
 | `0..1` | `outcome` | `u8` | `0` = `OUTCOME_OK`, `1` = `OUTCOME_APP_ERROR`, `2` = `OUTCOME_GATEWAY_ERROR`, `3` = `OUTCOME_RETRY_1RTT` |
 | `1..2` | `reserved` | `u8` | `0` (`nakd` fails non-zero values with `ProtocolError`) |
-| `2..4` | `content_type` | `u16` | `0` = Bytes, `1` = Utf8, `2` = Pod, `3` = Postcard, `4` = Json (or custom tag) |
-| `4..8` | `code` | `u32` | App status code on `0` and `1`, or server `TRANSPORT_ERR_*` code on `2` |
+| `2..4` | `content_type` | `u16` | `0` = Bytes, `1` = Utf8, `2` = Pod, `3` = Postcard, `4` = Json (`0..=255` reserved for NAK, `256..=65535` for app-defined tags, must be `0` on `2` and `3`) |
+| `4..8` | `code` | `u32` | App status code on `0` and `1`, nonzero server `TRANSPORT_ERR_*` code on `2`, or `0` on `3` |
 | `8..12` | `body_len_hint` | `u32` | Exact body byte length, or `0xFFFF_FFFF` when streaming or unknown upfront |
 
 ### Outcomes and Error Codes
@@ -159,7 +159,7 @@ Write one 12-byte little-endian `ResponseHeader` (Python `struct` format `"<BBHI
   * Wire codes are `3` `Busy`, `5` `ConnectFailed`, `6` `Timeout`, `8` `ResetOrTruncated`, `9` `NotFound`, `10` `UpstreamUnavailable`, and `12` `ProtocolError`.
   * Clients retry `QUERY` on `3` (`Busy`), while `nakd` rewrites `3` on `ACTION` to `10` (`UpstreamUnavailable`).
   * Client-local codes (`4`, `13`, `14`) are invalid from an upstream and fail with `ProtocolError`.
-* `OUTCOME_RETRY_1RTT` (`3`) requires `body_len_hint == 0` and `nak-early-data == "1"`, asking the client to resend over 1-RTT.
+* `OUTCOME_RETRY_1RTT` (`3`) requires `content_type == 0`, `code == 0`, `body_len_hint == 0`, and `nak-early-data == "1"`, asking the client to resend over 1-RTT.
 
 ### Body Length, Limits, and Streaming
 

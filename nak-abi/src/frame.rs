@@ -219,8 +219,9 @@ pub struct FrameContext {
     /// the active View when neither the address bar nor the capture holds the keys, and refuses an element behind an
     /// open `A11Y_MODAL`.
     pub requested_focus_id : u64,
-    /// Guest address of the UTF-8 View title (must reside in a valid text section, same as `UiElement::text_offset`).
-    /// The Host truncates to `MAX_TITLE_SIZE` bytes on a UTF-8 boundary and strips `is_forbidden_metadata_char` codepoints.
+    /// Guest address of the UTF-8 View title (must reside in a valid text section, same as `UiElement::text_offset`),
+    /// or `0` when `title_len` is `0` (Pass 0 rejects a non-zero offset with a zero length). The Host truncates to
+    /// `MAX_TITLE_SIZE` bytes on a UTF-8 boundary and strips `is_forbidden_metadata_char` codepoints.
     pub title_offset       : u32,
     /// The bytes of the title. 0 drops the title of the frame, and the View shows the title of its manifest.
     pub title_len          : u16,

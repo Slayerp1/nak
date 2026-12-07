@@ -272,7 +272,7 @@ impl Request {
             .map(|(_, value)| decode_component(value))
     }
 
-    /// Wire content type (`CONTENT_*` constant) declared by the client.
+    /// Wire content type (`CONTENT_*` in `0..=255` or an app-defined tag in `256..=65535`) declared by the client.
     pub fn content_type(&self) -> u16 {
         self.head.content_type
     }

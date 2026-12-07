@@ -174,11 +174,11 @@ pub struct PointerEvent {
     pub pointer_kind : u8,
     /// The `POINTER_BUTTON_*` bits held after this event.
     pub buttons      : u8,
-    /// Normalized stylus or touch pressure (`0..=65535`), 0 from the Host of this version.
+    /// Normalized stylus or touch pressure (`0..=65535`), always `0` from the Host of this version.
     pub pressure     : u16,
-    /// Stylus X tilt angle in degrees (`-90..=90`, `0` when unavailable and from the Host of this version).
+    /// Stylus X tilt angle in degrees (`-90..=90`, `0` when unavailable or from the Host of this version).
     pub tilt_x       : i8,
-    /// Stylus Y tilt angle in degrees (`-90..=90`, `0` when unavailable and from the Host of this version).
+    /// Stylus Y tilt angle in degrees (`-90..=90`, `0` when unavailable or from the Host of this version).
     pub tilt_y       : i8,
     /// A `POINTER_ACTION_*`.
     pub action       : u8,

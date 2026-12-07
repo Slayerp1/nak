@@ -121,7 +121,7 @@ nak_main!(
 );
 ```
 
-`title` (1 to 128 UTF-8 bytes) appears in the tab and window title bar (defaulting to the filename without `.nak`). Both `title` and `description` (1 to 512 bytes) reject control, BiDi, line separator, and private-use characters at compile time. `prefetch_route = true` lets `nakd` send the initial route's `QUERY` reply alongside the app image so the first frame can display data immediately.
+`title` (1 to 128 UTF-8 bytes) appears in the tab and window title bar (defaulting to the filename without `.nak`). Both `title` and `description` (1 to 512 bytes) reject control, BiDi, line separator, private-use, and invisible formatting characters at compile time. `prefetch_route = true` lets `nakd` send the initial route's `QUERY` reply alongside the app image so the first frame can display data immediately.
 
 `nak_main!` hashes the binary name (`CARGO_BIN_NAME`) into `app_id`, so each binary in a crate gets its own identity. Clients track `app_version` per publisher and `app_id`. `nakd` refuses a folder where two apps share an `app_id`. Give each app under one publisher key a distinct package or binary name.
 

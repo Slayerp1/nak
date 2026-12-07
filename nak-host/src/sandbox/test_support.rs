@@ -961,7 +961,10 @@ fn build_storing_frame_image(
             let target = FRAME_ELEMENTS_OFFSET as i32 + 4 * word;
             [i(LW, T2, T0, source), s(SW, A0, T2, target)]
         });
-        let title_at = data_offset + (STATIC_FIELD_BYTES + 4 * words) as u32;
+        let title_at = match title.len() {
+            0 => 0,
+            _ => data_offset + (STATIC_FIELD_BYTES + 4 * words) as u32,
+        };
         li(T0, data_offset)
             .into_iter()
             .chain(copy)

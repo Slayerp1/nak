@@ -118,7 +118,7 @@ pub const LAYOUT_EXPAND_W: u32 = 1 << 14;
 pub const LAYOUT_EXPAND_H: u32 = 1 << 15;
 /// Reads `width` as thousandths (`0..=1000`) of the inner width of the parent, and a value above 1000 counts as 1000.
 pub const LAYOUT_WIDTH_PERMILLE: u32 = 1 << 16;
-/// Reads `height` as thousandths (`0..=1000`) of the parent inner height, clamping values above `1000` to `1000`.
+/// Held for `height` in thousandths (`0..=1000`) of the parent inner height. Pass 0 of this version refuses it.
 pub const LAYOUT_HEIGHT_PERMILLE: u32 = 1 << 17;
 /// Anchors an overlay to its parent's inline-end inner edge (right edge in LTR text).
 /// The four `ANCHOR_*` bits position overlays and sticky elements, while `LAYER_*` shares these bits for top layers.
@@ -272,9 +272,9 @@ pub const DIR_MASK: u8 = 0b11;
 pub const DIR_INHERIT: u8 = 0;
 /// Forces left-to-right writing direction (`1`).
 pub const DIR_LTR: u8 = 1;
-/// Forces right-to-left writing direction (`2`).
+/// Forces right-to-left writing direction (`2`). Pass 0 of this version refuses it.
 pub const DIR_RTL: u8 = 2;
-/// Derives writing direction from the element text content (`3`).
+/// Derives writing direction from the element text content (`3`). Pass 0 of this version refuses it.
 pub const DIR_AUTO: u8 = 3;
 /// Shift of the three bits of the heading level in `UiElement::dir_and_level`, 0 for none and 1 to 6 for the levels.
 pub const HEADING_LEVEL_SHIFT: u8 = 2;
@@ -536,7 +536,7 @@ pub const MAX_OFFSET_PERMILLE: i32 = 10_000;
 pub const MAX_VIEW_PERMILLE: u16 = 1000;
 /// The largest `above_h` and `below_h` of an `EXT_VIRTUAL_LIST` block in logical pixels.
 pub const MAX_VIRTUAL_PX: u32 = 1 << 29;
-/// The bits of an ext mask word the Host knows, and a mask with any other bit fails Pass 0.
+/// The bits of an ext mask word the Host knows, all 32 bits of the word since `EXT_MORE` took bit 31.
 pub const EXT_MASK_BITS: u32 = ((1 << 15) - 1)
     | EXT_CQ_LERP
     | EXT_OFFSET
@@ -580,8 +580,8 @@ pub const TEXT_INPUT_HEADER_SIZE: usize = size_of::<u32>();
 /// or `pressed_id`.
 pub const DISABLED_ID: u64 = u64::MAX;
 
-/// Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`) and the extension (`56..64B`).
-pub const UI_ELEMENT_HOT_SIZE: usize = 40;
+// Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`) and the extension (`56..64B`)
+const UI_ELEMENT_HOT_SIZE: usize = 40;
 
 const EXT_LAYOUT_COMPONENTS: u32 = EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_CQ_TRACK | EXT_VIRTUAL_LIST | EXT_IMAGE;
 const EXT_LAYOUT_SHIFT: u32 = EXT_LAYOUT_COMPONENTS.trailing_zeros();

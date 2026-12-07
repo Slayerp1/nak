@@ -1509,7 +1509,10 @@ impl<S: ElementSink> Ui<S> {
 
     /// The guest address and the bytes of the title of this frame, or `[0, 0]`.
     pub fn requested_title(&self) -> [u32; 2] {
-        [self.title.offset, self.title.len]
+        match self.title.len {
+            0 => [0, 0],
+            len => [self.title.offset, len],
+        }
     }
 
     /// The widths and then the heights at which this frame stays valid, each `[min, end]` as `FrameContext::valid_w_min`

@@ -1358,6 +1358,16 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             bad_utf8,
             LayoutError::InvalidTitleUtf8,
         ),
+        titled(
+            "empty title at an offset",
+            l.data_offset + 32,
+            0,
+            [0; PASS0_DATA_BYTES],
+            LayoutError::TitleOutOfBounds {
+                offset: l.data_offset + 32,
+                len: 0,
+            },
+        ),
         ranged("viewport range that leaves out the viewport", 0, [1, 0]),
         ranged("viewport range around a false viewport in the arena", 700, [600, 900]),
         row(

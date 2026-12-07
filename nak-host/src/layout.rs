@@ -1179,7 +1179,7 @@ impl CapturedFrame {
             });
         }
         self.title.clear();
-        if ctx.title_len != 0 {
+        if ctx.title_len != 0 || ctx.title_offset != 0 {
             capture_title(arena, &ctx, readable_tail, &mut self.title)?;
         }
         capture_sqes(arena, &ctx, readable_tail, sqes)?;
@@ -1563,7 +1563,7 @@ pub fn capture_header_output(
     }
     title.clear();
     let readable_tail = arena.calculate_readable_tail(ctx.frame_bytes_used);
-    if ctx.title_len != 0 {
+    if ctx.title_len != 0 || ctx.title_offset != 0 {
         capture_title(arena, &ctx, readable_tail, title)?;
     }
     capture_sqes(arena, &ctx, readable_tail, sqes)?;
@@ -7418,6 +7418,11 @@ fn capture_title(
     out: &mut String,
 ) -> Result<(), LayoutError> {
     let [offset, len] = [ctx.title_offset, u32::from(ctx.title_len)];
+    // An empty title holds the offset 0, as an empty ext table does
+    if len == 0 {
+        cold_path();
+        return Err(LayoutError::TitleOutOfBounds { offset, len });
+    }
     let mut bytes = [0; MAX_TITLE_SIZE];
     let Some(copied) = arena.read_prefix(offset, len, readable_tail, &mut bytes) else {
         cold_path();

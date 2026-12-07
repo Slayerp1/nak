@@ -29,9 +29,9 @@ pub const EVENT_DISMISSED: u16 = 9;
 
 /// Mouse pointer device kind (`0`) in `PointerEvent`.
 pub const POINTER_KIND_MOUSE: u8 = 0;
-/// Touch contact pointer device kind (`1`) in `PointerEvent`.
+/// Touch contact pointer device kind (`1`) in `PointerEvent`. The Host of this version does not send it.
 pub const POINTER_KIND_TOUCH: u8 = 1;
-/// Stylus or pen pointer device kind (`2`) in `PointerEvent`.
+/// Stylus or pen pointer device kind (`2`) in `PointerEvent`. The Host of this version does not send it.
 pub const POINTER_KIND_PEN: u8 = 2;
 /// Primary (left) pointer button bit (`1 << 0`) in `PointerEvent` button mask (button index `1`).
 pub const POINTER_BUTTON_PRIMARY: u8 = 1 << 0;
@@ -49,9 +49,9 @@ pub const POINTER_ACTION_MOVE: u8 = 0;
 pub const POINTER_ACTION_DOWN: u8 = 1;
 /// Pointer button release action (`2`) in `PointerEvent`.
 pub const POINTER_ACTION_UP: u8 = 2;
-/// Pointer entered the View action (`3`) in `PointerEvent`.
+/// Pointer entered the View action (`3`) in `PointerEvent`. The Host of this version does not send it.
 pub const POINTER_ACTION_ENTER: u8 = 3;
-/// Pointer left the View action (`4`) in `PointerEvent`.
+/// Pointer left the View action (`4`) in `PointerEvent`. The Host of this version does not send it.
 pub const POINTER_ACTION_LEAVE: u8 = 4;
 /// Pointer capture or touch sequence cancelled action (`5`) in `PointerEvent`.
 pub const POINTER_ACTION_CANCEL: u8 = 5;
@@ -62,7 +62,7 @@ pub const SUBPX_PER_UNIT: i32 = 16;
 pub const WHEEL_UNIT_PIXEL: u8 = 0;
 /// Wheel delta unit (`1`) measured in text lines (scaled by `SUBPX_PER_UNIT`).
 pub const WHEEL_UNIT_LINE: u8 = 1;
-/// Wheel delta unit (`2`) measured in viewport pages (scaled by `SUBPX_PER_UNIT`).
+/// Wheel delta unit (`2`) measured in viewport pages (scaled by `SUBPX_PER_UNIT`). The Host of this version does not send it.
 pub const WHEEL_UNIT_PAGE: u8 = 2;
 /// User prefers dark color scheme (`1 << 0`) in `EnvironmentEvent` flags.
 pub const ENV_DARK: u16 = 1 << 0;
@@ -174,11 +174,11 @@ pub struct PointerEvent {
     pub pointer_kind : u8,
     /// The `POINTER_BUTTON_*` bits held after this event.
     pub buttons      : u8,
-    /// Normalized stylus or touch pressure (`0..=65535`).
+    /// Normalized stylus or touch pressure (`0..=65535`), 0 from the Host of this version.
     pub pressure     : u16,
-    /// Stylus X tilt angle in degrees (`-90..=90`, `0` when unavailable).
+    /// Stylus X tilt angle in degrees (`-90..=90`, `0` when unavailable and from the Host of this version).
     pub tilt_x       : i8,
-    /// Stylus Y tilt angle in degrees (`-90..=90`, `0` when unavailable).
+    /// Stylus Y tilt angle in degrees (`-90..=90`, `0` when unavailable and from the Host of this version).
     pub tilt_y       : i8,
     /// A `POINTER_ACTION_*`.
     pub action       : u8,

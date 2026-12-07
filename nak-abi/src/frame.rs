@@ -53,7 +53,7 @@ pub const FRAME_INPUT_SHOWN: u32 = 1 << 4;
 /// only the fragment included, and after a link to the address on screen, which keeps the route. Frame 0 holds 0.
 pub const FRAME_INPUT_ROUTE_CHANGED: u32 = 1 << 5;
 /// Reserved for the last frame before the View closes.
-pub const FRAME_INPUT_CLOSING: u32 = 1 << 7;
+pub const FRAME_INPUT_CLOSING: u32 = 1 << 6;
 
 /// Set in `FrameContext::output_flags` when the guest exhausts `frame_arena_size` during `render()`.
 pub const FRAME_OUTPUT_ARENA_OVERFLOW: u32 = 1 << 0;

@@ -2401,7 +2401,7 @@ fn pass0_cuts_a_long_title_on_a_character_and_leaves_out_what_a_title_never_hold
     for (name, bytes, title) in accepted {
         let start = rodata as usize;
         arena.as_bytes_mut()[start..start + bytes.len()].copy_from_slice(bytes);
-        arena.title_offset = rodata;
+        arena.title_offset = if bytes.is_empty() { 0 } else { rodata };
         arena.title_len = bytes.len() as u16;
         assert_eq!(arena.capture(&mut solver, &root, 0), Ok(()), "{name}");
         assert_eq!(solver.get_title(), title, "{name}");

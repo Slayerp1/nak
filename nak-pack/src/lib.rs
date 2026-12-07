@@ -659,7 +659,7 @@ mod tests {
                 PackError::Header(HeaderError::InvalidHeapSize(MAX_HEAP_SIZE + OS_PAGE_SIZE)),
             ),
             (
-                "manifest of the 36 byte size of ABI v1",
+                "a manifest of 36 bytes",
                 manifest + offset_of!(Elf32Shdr, sh_size),
                 36,
                 PackError::ManifestSize(36),
